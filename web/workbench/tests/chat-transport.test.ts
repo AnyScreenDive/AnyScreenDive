@@ -7,6 +7,7 @@ import {
   CoreWSTransport,
   normalizePersistedMessage,
 } from "../src/chat/lib/coreWsTransport.ts";
+import { buildProcessTimeline } from "../src/chat/lib/processSummary.ts";
 import { getPlatformStarterPrompts } from "../src/chat/lib/starterPrompts.ts";
 import { INITIAL_STATE, type SwiftChatState } from "../src/chat/types.ts";
 
@@ -148,6 +149,36 @@ describe("chat transport AG-UI reducer and persistence", () => {
     const zhDesktop = getPlatformStarterPrompts("desktop", (_en, zh) => zh);
     assert.equal(enDesktop.length, 4);
     assert.equal(zhDesktop[0]?.title, "检查桌面状态");
+  });
+
+  it("inserts paragraph break after tool call across thinking and captures RUN_FINISHED metrics and cluster wallMs", () => {
+    let r = applyAgUiEventToState(INITIAL_STATE, null, { type: "RUN_STARTED" }, "t4", 1000);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TEXT_MESSAGE_CONTENT", delta: "Checking now." }, "t4", 1100);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TOOL_CALL_START", toolCallId: "tc-a", toolCallName: "read", argsSummary: "a" }, "t4", 1200);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TOOL_CALL_RESULT", toolCallId: "tc-a", ok: true, elapsedMs: 13 }, "t4", 1213);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TOOL_CALL_START", toolCallId: "tc-b", toolCallName: "read", argsSummary: "b" }, "t4", 5000);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TOOL_CALL_RESULT", toolCallId: "tc-b", ok: true, elapsedMs: 12 }, "t4", 5400);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "THINKING_CONTENT", delta: "Done checking." }, "t4", 5500);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TEXT_MESSAGE_CONTENT", delta: "## Verdict: PASS" }, "t4", 5600);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, {
+      type: "RUN_FINISHED",
+      durationMs: 4600,
+      usage: { input: 100, output: 20, cached: 50 },
+    }, "t4", 5650);
+
+    const msg = r.state.messages[0]!;
+    assert.equal(msg.text, "Checking now.\n\n## Verdict: PASS");
+    assert.equal(msg.needsParagraphBreak, false);
+    assert.equal(msg.turnDurationMs, 4600);
+    assert.deepEqual(msg.tokenUsage, { input: 100, output: 20, cached: 50 });
+
+    const tl = buildProcessTimeline(msg.toolCalls ?? []);
+    assert.equal(tl.entries.length, 1);
+    assert.equal(tl.entries[0]?.kind, "cluster");
+    if (tl.entries[0]?.kind === "cluster") {
+      assert.equal(tl.entries[0].cluster.wallMs, 4200);
+      assert.equal(tl.entries[0].cluster.totalMs, 4200);
+    }
   });
 
   it("posts submitAskUser to HTTP route and forwards model/thinkingLevel on send (loopback)", async () => {

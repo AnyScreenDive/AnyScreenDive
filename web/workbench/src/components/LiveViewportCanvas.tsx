@@ -482,7 +482,13 @@ export function LiveViewportCanvas({
         <span className={`w-1.5 h-1.5 rounded-full ${telemetry.connected ? "bg-wb-green" : errorText ? "bg-wb-red" : "bg-wb-orange"}`} />
         <span>{telemetry.connected && hasFrame ? dims : telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for frame") : t("viewport.connecting", "Connecting")}</span>
         <span className="opacity-70">· {tierLabel(telemetry.tier, t)}</span>
-        {telemetry.fps > 0 && <span className="opacity-70">· {telemetry.fps}fps</span>}
+        {hasFrame && (
+          <span className="opacity-70">
+            · {telemetry.fps > 1 || (telemetry.fps === 1 && !telemetry.tier.startsWith("webcodecs-"))
+              ? `${telemetry.fps}fps`
+              : t("viewport.live", "Live")}
+          </span>
+        )}
         {generation !== null && <span className="opacity-70">· {t("viewport.generationLabel", { gen: generation, defaultValue: `gen ${generation}` })}</span>}
       </div>
       {supportsResize && (() => {
@@ -512,8 +518,7 @@ export function LiveViewportCanvas({
   );
 
   const bottomCapsule = (
-    <div className="shrink-0 flex flex-col items-center gap-2">
-      {isAIActive && diveHUD}
+    <div className="shrink-0 flex flex-col items-center">
       <div
         className="wb-glass-capsule h-8 px-1.5"
         style={{
@@ -573,7 +578,7 @@ export function LiveViewportCanvas({
   );
 
   return (
-    <div ref={stageRef} className="flex flex-col items-center justify-between gap-2.5 px-4 py-3 w-full h-full min-h-0 bg-wb-canvas overflow-hidden">
+    <div ref={stageRef} className="relative flex flex-col items-center justify-between gap-2.5 px-4 py-3 w-full h-full min-h-0 bg-wb-canvas overflow-hidden">
       {topHudPill}
 
       <div className="flex-1 min-h-0 w-full flex flex-col items-center justify-center overflow-hidden">
@@ -582,7 +587,7 @@ export function LiveViewportCanvas({
             className="relative flex flex-col items-center transition-[box-shadow,border-color] duration-200"
             style={{
               padding: "9px",
-              borderRadius: isPortraitPhone ? "30px" : "24px",
+              borderRadius: isPortraitPhone ? "23px" : "22px",
               background: "linear-gradient(155deg, #2f3136 0%, #17181c 48%, #25272c 100%)",
               boxShadow: isAIActive
                 ? "0 0 0 2px color-mix(in srgb, var(--wb-accent) 60%, transparent), inset 0 1px 0.5px rgba(255,255,255,0.22), 0 22px 50px rgba(0,0,0,0.34)"
@@ -600,7 +605,7 @@ export function LiveViewportCanvas({
               style={{
                 width: fitted ? `${fitted.width}px` : "auto",
                 height: fitted ? `${fitted.height}px` : "auto",
-                borderRadius: isPortraitPhone ? "22px" : "16px",
+                borderRadius: isPortraitPhone ? "14px" : "14px",
               }}
             >
               {canvasElement}
@@ -650,6 +655,11 @@ export function LiveViewportCanvas({
         )}
       </div>
 
+      {isAIActive && diveHUD && (
+        <div className="pointer-events-none absolute inset-x-4 bottom-[52px] z-20 flex items-center justify-center">
+          <div className="pointer-events-auto">{diveHUD}</div>
+        </div>
+      )}
       {bottomCapsule}
     </div>
   );

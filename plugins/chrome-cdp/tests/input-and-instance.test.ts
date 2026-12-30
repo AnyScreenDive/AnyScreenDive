@@ -24,6 +24,7 @@ import {
   mapNormalizedToCssPoint,
   resolveLocateQueryCoords,
 } from "../src/input-map.ts";
+import { buildLocateElementsJs } from "../src/dom-helpers.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 import { hasExactUserDataDirArg, parseSingletonLockTarget } from "../src/process-safety.ts";
@@ -48,6 +49,10 @@ describe("input mapping", () => {
     assert.deepEqual(mapBinaryKeycodeToEvent(66), { type: "system_key", key: "enter" });
     assert.deepEqual(mapDeviceInputToCdp({ type: "resize", width: 2560, height: 1440 }, 1920, 1080), [
       { kind: "resize", width: 2560, height: 1440 },
+    ]);
+    assert.deepEqual(mapDeviceInputToCdp({ type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 0 }, 1000, 800), []);
+    assert.deepEqual(mapDeviceInputToCdp({ type: "scroll", x: 0.5, y: 0.5, deltaX: 10.9, deltaY: 120.7 }, 1000, 800), [
+      { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseWheel", x: 500, y: 400, deltaX: 10, deltaY: 120 } },
     ]);
     assert.deepEqual(mapDeviceInputToCdp({ type: "wait", durationMs: 250 }, 1920, 1080), [
       { kind: "wait", durationMs: 250 },
@@ -110,11 +115,17 @@ describe("input mapping", () => {
     const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
     assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);
     assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.includes("locate_elements"));
-    assert.equal(CHROME_TOOL_SPECS.length, 11);
+    assert.equal(CHROME_TOOL_SPECS.length, 12);
     for (const tool of CHROME_TOOL_SPECS) {
       assert.equal(tool.params.type, "object");
       assert.equal(typeof tool.params.properties, "object");
     }
+    assert.ok(CHROME_TOOL_SPECS.some((t) => t.name === "clear_network_log"));
+    const locateJs = buildLocateElementsJs({ query: "PAY-42", hasXY: false, cssX: -1, cssY: -1, cssRadius: 200, scaleX: 1, scaleY: 1, limit: 8 });
+    for (const tag of ["strong", "em", "p", "code", "h1", "h6", "footer", "mark", "summary"]) {
+      assert.ok(locateJs.includes(tag), `LOCATE_SEL missing ${tag}`);
+    }
+    assert.ok(locateJs.includes("ch.matches(LOCATE_SEL)"));
     const navTool = CHROME_TOOL_SPECS.find((t) => t.name === "navigate");
     assert.deepEqual(navTool?.params.required, ["url"]);
     const mockTool = CHROME_TOOL_SPECS.find((t) => t.name === "set_http_mock");

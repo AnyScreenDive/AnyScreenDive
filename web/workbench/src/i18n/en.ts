@@ -99,6 +99,7 @@ export const en = {
     connecting: "Connecting live stream…",
     waitingFirstFrame: "Waiting for first frame",
     connected: "Connected",
+    live: "Live",
     disconnected: "Disconnected",
     reconnect: "Reconnect",
     screenshot: "Screenshot",

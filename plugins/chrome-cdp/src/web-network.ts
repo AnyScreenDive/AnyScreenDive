@@ -315,6 +315,15 @@ export class WebNetworkState {
     this.pendingMockedResponses.clear();
   }
 
+  clearAll(): void {
+    this.networkLog.clear();
+    this.consoleErrors.length = 0;
+    this.uncaughtExceptions.length = 0;
+    this.failedRequests.length = 0;
+    this.inflight.clear();
+    this.pendingMockedResponses.clear();
+  }
+
   getActiveInflight(): Array<{ method: string; resourceType: string; url: string; elapsedS: number }> {
     const now = performance.now();
     const out: Array<{ method: string; resourceType: string; url: string; elapsedS: number }> = [];

@@ -23,11 +23,11 @@ const KV_SOURCE_LABELS: Record<string, string> = {
   device_runtime: "Device Runtime",
 };
 const STEP_STATUS_LABELS: Record<string, string> = {
-  pending: chatPick("Pending", "待执行"),
-  running: chatPick("Running", "执行中"),
-  done: chatPick("Done", "已完成"),
-  error: chatPick("Failed", "失败"),
-  skipped: chatPick("Skipped", "已跳过"),
+  get pending() { return chatPick("Pending", "待执行"); },
+  get running() { return chatPick("Running", "执行中"); },
+  get done() { return chatPick("Done", "已完成"); },
+  get error() { return chatPick("Failed", "失败"); },
+  get skipped() { return chatPick("Skipped", "已跳过"); },
 };
 
 function formatKvValue(key: string, value: string): string {
@@ -86,7 +86,9 @@ function AssertionMatrixRow({ item, onOpenFrame }: { item: AgUiAssertionItem; on
         {typeof item.videoTimeSec === "number" && Number.isFinite(item.videoTimeSec) && (
           <span className="assert-time-chip tabular">{item.videoTimeSec.toFixed(1)}s</span>
         )}
-        <span className={`assert-badge ${stCls}`}>{item.passed === true ? "通过" : item.passed === false ? "未通过" : "未审"}</span>
+        <span className={`assert-badge ${stCls}`}>
+          {item.passed === true ? chatPick("Pass", "通过") : item.passed === false ? chatPick("Fail", "未通过") : chatPick("Unreviewed", "未审")}
+        </span>
         {hasDetail && <ChevronRight className={cx("tool-call-chevron", expanded && "is-open")} size={11} strokeWidth={1.8} aria-hidden="true" />}
       </button>
       {expanded && hasDetail && (
@@ -95,9 +97,9 @@ function AssertionMatrixRow({ item, onOpenFrame }: { item: AgUiAssertionItem; on
             <div className={cx("text-[11.5px] leading-[1.48] select-text", item.passed === false ? "text-chat-red" : "text-chat-secondary")}>{item.reason}</div>
           )}
           {item.frameUrl && (
-            <button type="button" className="agui-assert-thumb-btn" onClick={onOpenFrame} title="点击放大查看证据帧">
+            <button type="button" className="agui-assert-thumb-btn" onClick={onOpenFrame} title={chatPick("View evidence frame", "点击放大查看证据帧")}>
               <img className="w-9 h-7 rounded-[5px] object-cover bg-[#0d1117] block" src={item.frameUrl} alt={`#${item.index} ${item.label}`} loading="lazy" draggable={false} />
-              <span>查看证据帧</span>
+              <span>{chatPick("Evidence frame", "查看证据帧")}</span>
             </button>
           )}
         </div>
@@ -114,7 +116,7 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
   switch (surface.kind) {
     case "metric_grid":
       return (
-        <section className={CARD_CLS} aria-label={surface.title || "指标概览"}>
+        <section className={CARD_CLS} aria-label={surface.title || chatPick("Metrics overview", "指标概览")}>
           {(surface.title || surface.subtitle) && (
             <div className="flex flex-col gap-0.5">
               {surface.title && <div className="text-[13px] font-semibold tracking-[-0.012em] text-chat-text">{surface.title}</div>}
@@ -139,9 +141,9 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
       );
     case "step_timeline":
       return (
-        <section className={CARD_CLS} aria-label={surface.title || "步骤进度"}>
+        <section className={CARD_CLS} aria-label={surface.title || chatPick("Step timeline", "步骤进度")}>
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="text-[13px] font-semibold tracking-[-0.012em] text-chat-text">{surface.title || "执行进度"}</div>
+            <div className="text-[13px] font-semibold tracking-[-0.012em] text-chat-text">{surface.title || chatPick("Execution progress", "执行进度")}</div>
             <span className="text-[11px] font-medium text-chat-tertiary tabular">
               {surface.steps.filter((s) => s.status === "done").length}/{surface.steps.length}
             </span>
@@ -183,11 +185,11 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
       );
     case "key_value_table":
       return (
-        <section className={CARD_CLS} aria-label={surface.title || "键值信息"}>
+        <section className={CARD_CLS} aria-label={surface.title || chatPick("Key-value details", "键值信息")}>
           {surface.title && (
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="text-[13px] font-semibold text-chat-text">{surface.title}</div>
-              <span className="text-[11px] font-medium text-chat-tertiary tabular">{surface.rows.length} 项</span>
+              <span className="text-[11px] font-medium text-chat-tertiary tabular">{chatPick(`${surface.rows.length} items`, `${surface.rows.length} 项`)}</span>
             </div>
           )}
           <div className="flex flex-col rounded-[10px] border border-chat-border bg-chat-surface overflow-hidden">
@@ -210,13 +212,13 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
         });
       });
       return (
-        <section className={CARD_CLS} aria-label={surface.title || "断言矩阵"}>
+        <section className={CARD_CLS} aria-label={surface.title || chatPick("Assertion matrix", "断言矩阵")}>
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="text-[13px] font-semibold text-chat-text">{surface.title || "断言核验"}</div>
+            <div className="text-[13px] font-semibold text-chat-text">{surface.title || chatPick("Assertions", "断言核验")}</div>
             <div className="flex gap-[5px] flex-wrap">
-              {pass > 0 && <span className="assert-chip is-pass tabular">通过 {pass}</span>}
-              {fail > 0 && <span className="assert-chip is-fail tabular">未通过 {fail}</span>}
-              {skip > 0 && <span className="assert-chip is-skip tabular">未审 {skip}</span>}
+              {pass > 0 && <span className="assert-chip is-pass tabular">{chatPick(`Pass ${pass}`, `通过 ${pass}`)}</span>}
+              {fail > 0 && <span className="assert-chip is-fail tabular">{chatPick(`Fail ${fail}`, `未通过 ${fail}`)}</span>}
+              {skip > 0 && <span className="assert-chip is-skip tabular">{chatPick(`Unreviewed ${skip}`, `未审 ${skip}`)}</span>}
             </div>
           </div>
           {surface.summary && <div className="text-[12px] leading-[1.48] text-chat-secondary">{surface.summary}</div>}
@@ -233,14 +235,14 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
         src: it.imageUrl, label: it.label, caption: it.caption ?? undefined, timestamp: it.timestamp ?? undefined,
       }));
       return (
-        <section className={CARD_CLS} aria-label={surface.title || "截图画廊"}>
+        <section className={CARD_CLS} aria-label={surface.title || chatPick("Screenshot gallery", "截图画廊")}>
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="text-[13px] font-semibold text-chat-text">{surface.title || "关键截图"}</div>
-            <span className="text-[11px] font-medium text-chat-tertiary tabular">{surface.items.length} 张</span>
+            <div className="text-[13px] font-semibold text-chat-text">{surface.title || chatPick("Key screenshots", "关键截图")}</div>
+            <span className="text-[11px] font-medium text-chat-tertiary tabular">{chatPick(`${surface.items.length} image${surface.items.length === 1 ? "" : "s"}`, `${surface.items.length} 张`)}</span>
           </div>
           <div className="agui-gallery-strip flex gap-[9px] overflow-x-auto pb-0.5">
             {surface.items.map((it, i) => (
-              <button key={`${surface.id}-s-${i}`} type="button" className="agui-gallery-tile" onClick={() => onOpenLightbox(imgs, i)} title={`点击放大查看 ${it.label}`}>
+              <button key={`${surface.id}-s-${i}`} type="button" className="agui-gallery-tile" onClick={() => onOpenLightbox(imgs, i)} title={chatPick(`Inspect ${it.label}`, `点击放大查看 ${it.label}`)}>
                 <div className="w-fit max-w-full rounded-[7px] overflow-hidden bg-chat-card border border-chat-border flex items-center justify-center mx-auto">
                   <img className="w-auto h-auto max-w-[232px] max-h-[176px] min-h-[64px] object-contain block" src={it.imageUrl} alt={it.label} loading="lazy" draggable={false} />
                 </div>
@@ -273,7 +275,7 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
     }
     case "action_chips":
       return (
-        <section className="flex flex-col gap-1.5" aria-label={surface.title || "快捷操作"}>
+        <section className="flex flex-col gap-1.5" aria-label={surface.title || chatPick("Quick actions", "快捷操作")}>
           {surface.title && <div className="text-[11.5px] font-medium text-chat-secondary">{surface.title}</div>}
           <div className="flex flex-wrap gap-[7px]">
             {surface.actions.map((act) => (

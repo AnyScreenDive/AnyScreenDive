@@ -342,6 +342,13 @@ function ActiveChatStage(p: {
         </div>
       </div>
       <div className={cx("composer-dock", readOnly && (cost ? "!pt-1.5 !pb-2.5" : "!p-0 !h-0 !bg-none !backdrop-blur-none"))}>
+        {!readOnly && !hasInlineStatus && !showPostRunSummary && (
+          <div className="pointer-events-none absolute left-7 right-7 bottom-[calc(100%-2px)] z-20 flex justify-center">
+            <div className="w-full max-w-[780px]">
+              <LivePhaseBar isBusy={isBusy} phase={state.activeTurnPhase} harnessStatus={state.harnessStatus} thinkingDurationMs={effThinkMs} thinkingStartedAtMs={p.thinkingStartedAtMs} compilingLabel={compLabel} busyStartedAtMs={compiling?.startedAtMs ?? null} />
+            </div>
+          </div>
+        )}
         <button
           type="button" className={cx("scroll-bottom-pill", away && "is-visible")}
           aria-hidden={!away} tabIndex={away ? 0 : -1} aria-label={pick("Scroll to bottom", "回到底部")} title={pick("Scroll to bottom", "回到底部")}
@@ -352,9 +359,6 @@ function ActiveChatStage(p: {
         </button>
         <div className="w-full max-w-[780px] mx-auto flex flex-col gap-2">
           {!readOnly && p.showAuthBanner && <ApiKeyPromptCard />}
-          {!readOnly && !hasInlineStatus && !showPostRunSummary && (
-            <LivePhaseBar isBusy={isBusy} phase={state.activeTurnPhase} harnessStatus={state.harnessStatus} thinkingDurationMs={effThinkMs} thinkingStartedAtMs={p.thinkingStartedAtMs} compilingLabel={compLabel} busyStartedAtMs={compiling?.startedAtMs ?? null} />
-          )}
           {!readOnly && (state.followUpQueue?.length ?? 0) > 0 && <FollowUpQueueBar items={state.followUpQueue ?? []} />}
           {!readOnly && p.composer}
           {cost && <div className="mt-[5px] text-center text-[11px] leading-[1.3] text-chat-tertiary select-none cursor-default tabular max-[480px]:hidden" title={cost.tooltip}>{cost.compactSummary}</div>}

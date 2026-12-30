@@ -319,6 +319,8 @@ export interface SwiftToolCallItem extends Omit<ChatToolCallItem, "runCard"> {
   stageIndex?: number | null;
   stageTotal?: number | null;
   phase?: string | null;
+  startedAtMs?: number | null;
+  finishedAtMs?: number | null;
 }
 
 export interface SwiftChatMessage {
@@ -331,6 +333,7 @@ export interface SwiftChatMessage {
   tokensBefore?: number | null;
   tokensAfter?: number | null;
   thinkingText?: string | null;
+  needsParagraphBreak?: boolean;
   toolCalls?: SwiftToolCallItem[];
   runCard?: SwiftRunCard | null;
   checkTitle?: string | null;

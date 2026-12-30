@@ -735,12 +735,47 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
       options?: OspCallOptions,
     ): Promise<OspStreamSession> {
       const session = getSession(deviceId);
+      let startupAborted = false;
+      const closeSinkAborted = () => {
+        if (startupAborted) return;
+        startupAborted = true;
+        try {
+          sink.close(1001, "aborted");
+        } catch {
+          // Best-effort sink close on startup abort.
+        }
+      };
+      if (options?.signal?.aborted) {
+        closeSinkAborted();
+        throw options.signal.reason instanceof Error
+          ? options.signal.reason
+          : new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Stream open aborted" });
+      }
+      const onStartupAbort = () => {
+        session.sinks.delete(sink);
+        closeSinkAborted();
+      };
+      options?.signal?.addEventListener("abort", onStartupAbort, { once: true });
+
       const wasReady = session.isConnected;
       session.sinks.add(sink);
-      const client = await session.ensureConnected(options?.signal).catch((err) => {
+      let client: RfbClient;
+      try {
+        client = await session.ensureConnected(options?.signal);
+        if (options?.signal?.aborted) {
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Stream open aborted" });
+        }
+      } catch (err) {
         session.sinks.delete(sink);
+        if (options?.signal?.aborted) closeSinkAborted();
         throw err;
-      });
+      } finally {
+        // Detach startup abort listener once openStream settles so late timeouts never kill live streams.
+        options?.signal?.removeEventListener("abort", onStartupAbort);
+      }
+
       if (wasReady) {
         // Already-connected session: emit fresh Session header + non-incremental REFRESH batch
         session.stream.emitSession(client.width, client.height, false);
@@ -751,17 +786,12 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
       const close = async () => {
         if (closed) return;
         closed = true;
-        options?.signal?.removeEventListener("abort", onAbort);
         session.sinks.delete(sink);
         const leased = session.leaseId !== null && Date.now() < session.leaseExpiresAtMs;
         if (session.sinks.size === 0 && !leased) {
           await session.disconnectRfbOnly();
         }
       };
-      const onAbort = () => {
-        void close();
-      };
-      options?.signal?.addEventListener("abort", onAbort, { once: true });
 
       return {
         async handleInput(event, opts) {

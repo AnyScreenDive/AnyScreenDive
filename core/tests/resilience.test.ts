@@ -736,3 +736,86 @@ test("StreamHub routes binary-input fallback to POST /devices/:id/input for exte
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("openStream cancels startup timer on resolve, detaches post-open abort, and closes 1001 on pre-open abort", async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ server, path: "/devices/d1/stream" });
+  wss.on("connection", (ws) => {
+    ws.send(encodeFramePacket("jpeg", 1, new Uint8Array([0xff, 0xd8])), { binary: true });
+    const later = setTimeout(() => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(encodeFramePacket("jpeg", 2, new Uint8Array([0xff, 0xd9])), { binary: true });
+      }
+    }, 300);
+    ws.once("close", () => clearTimeout(later));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const adapter = new HttpOspPluginAdapter({
+    pluginId: parsePluginId("long-stream"),
+    providerKind: "http-provider",
+    baseUrl: `http://127.0.0.1:${port}`,
+  });
+
+  let capturedSignal: AbortSignal | undefined;
+  const wrappedInner = createStubDriver({
+    pluginId: parsePluginId("long-stream"),
+    providerKind: "http-provider",
+    openStream: (id, sink, opts) => {
+      capturedSignal = opts?.signal;
+      return adapter.openStream(id, sink, opts);
+    },
+  });
+  const resilient = withDriverResilience(wrappedInner, { openStreamTimeoutMs: 120 });
+  const callerAc = new AbortController();
+  const gotFrames: number[] = [];
+  let closedCode: number | undefined;
+
+  try {
+    const session = await resilient.openStream(
+      parseDeviceId("d1"),
+      {
+        sendBinary: (bytes) => gotFrames.push(bytes.byteLength),
+        sendJson: () => {},
+        close: (code) => {
+          closedCode = code;
+        },
+      },
+      { signal: callerAc.signal },
+    );
+    assert.equal(capturedSignal?.aborted, false);
+    // Abort caller signal after startup resolves -> detached listener must NOT kill live stream.
+    callerAc.abort(new Error("late-caller-abort"));
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(capturedSignal?.aborted, false);
+    assert.equal(closedCode, undefined);
+    assert.deepEqual(gotFrames, [14, 14]);
+    await session.close();
+
+    // Pre-open abort closes sink with 1001.
+    const preAc = new AbortController();
+    let preCloseCode: number | undefined;
+    preAc.abort(new Error("pre-open-abort"));
+    await assert.rejects(() =>
+      adapter.openStream(
+        parseDeviceId("d1"),
+        {
+          sendBinary: () => {},
+          sendJson: () => {},
+          close: (code) => {
+            preCloseCode = code;
+          },
+        },
+        { signal: preAc.signal },
+      ),
+    );
+    assert.equal(preCloseCode, 1001);
+  } finally {
+    await adapter.stop();
+    await new Promise<void>((resolve) => wss.close(() => server.close(() => resolve())));
+  }
+});

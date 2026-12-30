@@ -1,5 +1,6 @@
 import { ChevronDown, Crop, Image as ImageIcon, Table2 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { chatPick } from "../lib/chatI18n.ts";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import type { SwiftCrossStageLedgerEntry, SwiftRoiCropItem, SwiftRunCard } from "../types";
@@ -46,14 +47,21 @@ export const formatScaleBadge = (scale?: number | null): string =>
 
 export function formatBoxNormTitle(boxNorm?: readonly number[] | null, scale?: number | null): string {
   const parts = isValidBox(boxNorm)
-    ? [`归一化区域 x ${Math.round(boxNorm[0] * 100)}%–${Math.round(boxNorm[2] * 100)}%, y ${Math.round(boxNorm[1] * 100)}%–${Math.round(boxNorm[3] * 100)}%`]
+    ? [chatPick(
+      `Normalized region x ${Math.round(boxNorm[0] * 100)}%–${Math.round(boxNorm[2] * 100)}%, y ${Math.round(boxNorm[1] * 100)}%–${Math.round(boxNorm[3] * 100)}%`,
+      `归一化区域 x ${Math.round(boxNorm[0] * 100)}%–${Math.round(boxNorm[2] * 100)}%, y ${Math.round(boxNorm[1] * 100)}%–${Math.round(boxNorm[3] * 100)}%`,
+    )]
     : [];
-  if (typeof scale === "number" && Number.isFinite(scale) && scale > 0) parts.push(`${formatScaleBadge(scale)} 原像素`);
+  if (typeof scale === "number" && Number.isFinite(scale) && scale > 0) {
+    parts.push(chatPick(`${formatScaleBadge(scale)} native`, `${formatScaleBadge(scale)} 原像素`));
+  }
   return parts.join(" · ");
 }
 
 export const formatLedgerSourceMeta = (source?: string | null) =>
-  typeof source === "string" && source.trim().toLowerCase() === "tool" ? { label: "工具", isTool: true } : { label: "视觉", isTool: false };
+  typeof source === "string" && source.trim().toLowerCase() === "tool"
+    ? { label: chatPick("Tool", "工具"), isTool: true }
+    : { label: chatPick("Visual", "视觉"), isTool: false };
 
 export function buildRoiCropLightboxImages(crops: readonly SwiftRoiCropItem[], resolveUrl: (r: string) => string = (r) => r) {
   const images: LightboxImage[] = [];
@@ -66,10 +74,10 @@ export function buildRoiCropLightboxImages(crops: readonly SwiftRoiCropItem[], r
     const purpose = c.purpose?.trim() || "";
     images.push({
       id: stableImageKey(`${c.cropPath}|${url}`, i, "m4-roi"), url,
-      badge: `${typeof c.stageIndex === "number" && c.stageIndex > 0 ? `阶段 ${c.stageIndex} · ` : ""}${formatScaleBadge(c.scale)} 高清`,
+      badge: `${typeof c.stageIndex === "number" && c.stageIndex > 0 ? chatPick(`Stage ${c.stageIndex} · `, `阶段 ${c.stageIndex} · `) : ""}${chatPick(`${formatScaleBadge(c.scale)} HD`, `${formatScaleBadge(c.scale)} 高清`)}`,
       timestamp: formatBoxNormHint(c.boxNorm) ?? undefined,
       label: purpose || c.cropPath,
-      caption: purpose ? undefined : (c.framePath && c.framePath !== c.cropPath ? `源帧 ${c.framePath}` : undefined),
+      caption: purpose ? undefined : (c.framePath && c.framePath !== c.cropPath ? chatPick(`Source frame ${c.framePath}`, `源帧 ${c.framePath}`) : undefined),
     });
   });
   return { images, indexByCropIdx };
@@ -85,7 +93,7 @@ export function buildLedgerFrameLightboxImages(entries: readonly SwiftCrossStage
     indexByEntryIdx.set(i, images.length);
     images.push({
       id: stableImageKey(`${e.key}|${e.stageIndex}|${url}`, i, "m4-ledger"), url,
-      badge: `${e.stageIndex > 0 ? `阶段 ${e.stageIndex}` : "跨页"} · ${formatLedgerSourceMeta(e.source).label}`,
+      badge: `${e.stageIndex > 0 ? chatPick(`Stage ${e.stageIndex}`, `阶段 ${e.stageIndex}`) : chatPick("Cross-stage", "跨页")} · ${formatLedgerSourceMeta(e.source).label}`,
       label: `${e.key} = ${e.value}`, caption: e.framePath || undefined,
     });
   });
@@ -136,7 +144,10 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
   const ledgerFade = useHorizontalFadeRight(ledgerExpanded ? `${ledger.length}:${ledgerLb.images.length}` : "");
   const stageSpan = useMemo(() => {
     const ss = ledger.map((e) => e.stageIndex).filter((n) => Number.isFinite(n) && n > 0);
-    return ss.length ? (Math.min(...ss) === Math.max(...ss) ? `阶段 ${Math.min(...ss)}` : `阶段 ${Math.min(...ss)}–${Math.max(...ss)}`) : null;
+    if (!ss.length) return null;
+    const lo = Math.min(...ss);
+    const hi = Math.max(...ss);
+    return lo === hi ? chatPick(`Stage ${lo}`, `阶段 ${lo}`) : chatPick(`Stages ${lo}–${hi}`, `阶段 ${lo}–${hi}`);
   }, [ledger]);
   const isSingleStageLedger = useMemo(() => {
     if (!ledger.length) return false;
@@ -147,14 +158,14 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
   if (!roiCrops.length && !ledger.length) return null;
 
   return (
-    <div className="m4-evidence-strip flex flex-col gap-2 min-w-0 max-w-full pt-2 border-t border-chat-border" role="region" aria-label="视觉取证与跨页账本">
+    <div className="m4-evidence-strip flex flex-col gap-2 min-w-0 max-w-full pt-2 border-t border-chat-border" role="region" aria-label={chatPick("Visual evidence and cross-stage ledger", "视觉取证与跨页账本")}>
       {roiCrops.length > 0 && (
-        <section className="flex flex-col gap-1.5 min-w-0" aria-label="1:1 高清裁切复核">
+        <section className="flex flex-col gap-1.5 min-w-0" aria-label={chatPick("1:1 HD crop review", "1:1 高清裁切复核")}>
           <div className="flex items-center gap-[5px] min-w-0 flex-wrap">
             <span className="inline-flex items-center justify-center shrink-0 text-(--m4-roi-accent)" aria-hidden="true"><Crop size={12} strokeWidth={1.7} /></span>
-            <span className="text-[11.5px] font-semibold text-chat-text">1:1 高清裁切复核</span>
+            <span className="text-[11.5px] font-semibold text-chat-text">{chatPick("1:1 HD crop review", "1:1 高清裁切复核")}</span>
             <span className="inline-flex items-center justify-center min-w-[18px] h-4 px-1.5 rounded-full bg-chat-pill text-chat-secondary text-[10px] font-semibold tabular">{roiCrops.length}</span>
-            {roiLb.images.length > 0 && <span className="ml-auto text-[10.5px] text-chat-tertiary">点击放大原图</span>}
+            {roiLb.images.length > 0 && <span className="ml-auto text-[10.5px] text-chat-tertiary">{chatPick("Click to zoom", "点击放大原图")}</span>}
           </div>
           <div
             ref={roiFade.ref}
@@ -169,7 +180,7 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
               const boxHint = formatBoxNormHint(crop.boxNorm);
               const scaleTag = formatScaleBadge(crop.scale);
               const label = crop.purpose || crop.cropPath;
-              const title = [label, formatBoxNormTitle(crop.boxNorm, crop.scale), crop.framePath ? `源帧：${crop.framePath}` : ""].filter(Boolean).join(" · ");
+              const title = [label, formatBoxNormTitle(crop.boxNorm, crop.scale), crop.framePath ? chatPick(`Source: ${crop.framePath}`, `源帧：${crop.framePath}`) : ""].filter(Boolean).join(" · ");
               const body = (
                 <>
                   <div className="relative w-full h-[68px] rounded-[6px] overflow-hidden bg-(--m4-thumb-bg) border border-chat-border flex items-center justify-center">
@@ -177,7 +188,7 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
                       : <span className="font-chat-mono text-[11px] font-semibold text-chat-tertiary" aria-hidden="true">{scaleTag}</span>}
                     <span className="absolute top-1 right-1 px-1 py-px rounded font-chat-mono text-[9.5px] font-semibold leading-[1.3] text-white bg-[#0f1014]/72 tabular">{scaleTag}</span>
                     {typeof crop.stageIndex === "number" && crop.stageIndex > 0 && (
-                      <span className="absolute top-1 left-1 px-1 py-px rounded text-[9.5px] font-semibold leading-[1.3] text-white bg-[#4f46e5]/86 tabular">阶段 {crop.stageIndex}</span>
+                      <span className="absolute top-1 left-1 px-1 py-px rounded text-[9.5px] font-semibold leading-[1.3] text-white bg-[#4f46e5]/86 tabular">{chatPick(`Stage ${crop.stageIndex}`, `阶段 ${crop.stageIndex}`)}</span>
                     )}
                   </div>
                   <div className="flex flex-col gap-0.5 min-w-0 px-px">
@@ -188,19 +199,19 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
               );
               const k = stableImageKey(crop.cropPath, idx, "roi-card");
               return lbIdx !== undefined ? (
-                <button key={k} type="button" role="listitem" className="m4-roi-card is-clickable" title={`点击查看大图 · ${title}`} aria-label={`放大查看 1:1 裁切：${label}`} onClick={() => setLightbox({ images: roiLb.images, initialIndex: lbIdx })}>{body}</button>
+                <button key={k} type="button" role="listitem" className="m4-roi-card is-clickable" title={chatPick(`Inspect full image · ${title}`, `点击查看大图 · ${title}`)} aria-label={chatPick(`Zoom 1:1 crop: ${label}`, `放大查看 1:1 裁切：${label}`)} onClick={() => setLightbox({ images: roiLb.images, initialIndex: lbIdx })}>{body}</button>
               ) : <div key={k} role="listitem" className="m4-roi-card" title={title}>{body}</div>;
             })}
           </div>
         </section>
       )}
       {ledger.length > 0 && (
-        <section className="flex flex-col gap-1.5 min-w-0" aria-label="跨页账本核对">
+        <section className="flex flex-col gap-1.5 min-w-0" aria-label={chatPick("Cross-stage ledger", "跨页账本核对")}>
           <div className="rounded-[9px] border border-chat-border bg-chat-card overflow-hidden min-w-0">
             <button type="button" className="m4-ledger-toggle w-full flex items-center gap-1.5 px-[9px] py-[7px] border-0 bg-transparent text-chat-text text-left cursor-pointer outline-none" aria-expanded={ledgerExpanded} onClick={() => setLedgerExpanded((p) => !p)}>
               <span className="inline-flex items-center justify-center shrink-0 text-(--m4-ledger-accent)" aria-hidden="true"><Table2 size={12} strokeWidth={1.6} /></span>
-              <span className="text-[11.5px] font-semibold text-chat-text">跨页账本核对</span>
-              <span className="inline-flex items-center justify-center min-w-[18px] h-4 px-1.5 rounded-full bg-chat-pill text-chat-secondary text-[10px] font-semibold tabular">{ledger.length} 项</span>
+              <span className="text-[11.5px] font-semibold text-chat-text">{chatPick("Cross-stage ledger", "跨页账本核对")}</span>
+              <span className="inline-flex items-center justify-center min-w-[18px] h-4 px-1.5 rounded-full bg-chat-pill text-chat-secondary text-[10px] font-semibold tabular">{chatPick(`${ledger.length} ${ledger.length === 1 ? "item" : "items"}`, `${ledger.length} 项`)}</span>
               {stageSpan && <span className="px-1.5 py-px rounded-full bg-(--m4-ledger-soft) text-(--m4-ledger-accent) text-[10px] font-semibold tabular">{stageSpan}</span>}
               <span className="spacer" />
               <ChevronDown className={cx("text-chat-tertiary shrink-0 transition-transform duration-150", ledgerExpanded && "rotate-180")} size={11} strokeWidth={1.8} aria-hidden="true" />
@@ -213,7 +224,7 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
               >
                 <table className="m4-ledger-table">
                   <thead>
-                    <tr><th scope="col">字段</th><th scope="col">核对值</th><th scope="col">{isSingleStageLedger ? "来源" : "阶段"}</th>{ledgerLb.images.length > 0 && <th scope="col">参考帧</th>}</tr>
+                    <tr><th scope="col">{chatPick("Key", "字段")}</th><th scope="col">{chatPick("Value", "核对值")}</th><th scope="col">{isSingleStageLedger ? chatPick("Source", "来源") : chatPick("Stage", "阶段")}</th>{ledgerLb.images.length > 0 && <th scope="col">{chatPick("Frame", "参考帧")}</th>}</tr>
                   </thead>
                   <tbody>
                     {ledger.map((e, i) => {
@@ -225,15 +236,15 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
                           <td className="m4-ledger-value tabular" title={e.value}>{e.value}</td>
                           <td className="whitespace-nowrap">
                             {!isSingleStageLedger && (
-                              <span className="inline-flex items-center px-[5px] py-px rounded bg-chat-pill text-chat-secondary text-[10px] font-semibold mr-1 tabular">{e.stageIndex > 0 ? `阶段 ${e.stageIndex}` : "—"}</span>
+                              <span className="inline-flex items-center px-[5px] py-px rounded bg-chat-pill text-chat-secondary text-[10px] font-semibold mr-1 tabular">{e.stageIndex > 0 ? chatPick(`Stage ${e.stageIndex}`, `阶段 ${e.stageIndex}`) : "—"}</span>
                             )}
-                            <span className={cx("inline-flex items-center px-[5px] py-px rounded text-[9.5px] font-semibold", sm.isTool ? "bg-(--m4-ledger-soft) text-(--m4-ledger-accent)" : "bg-chat-accent-soft text-chat-accent-text")} title={sm.isTool ? "来源：确定性工具返回" : "来源：多模态视觉提取"}>{sm.label}</span>
+                            <span className={cx("inline-flex items-center px-[5px] py-px rounded text-[9.5px] font-semibold", sm.isTool ? "bg-(--m4-ledger-soft) text-(--m4-ledger-accent)" : "bg-chat-accent-soft text-chat-accent-text")} title={sm.isTool ? chatPick("Source: deterministic tool output", "来源：确定性工具返回") : chatPick("Source: multimodal visual extraction", "来源：多模态视觉提取")}>{sm.label}</span>
                           </td>
                           {ledgerLb.images.length > 0 && (
                             <td className="whitespace-nowrap text-right">
                               {lbIdx !== undefined ? (
-                                <button type="button" className="m4-ledger-frame-btn" title={`查看参考帧：${e.framePath || `阶段 ${e.stageIndex}`}`} aria-label={`预览 ${e.key} 参考帧`} onClick={() => setLightbox({ images: ledgerLb.images, initialIndex: lbIdx })}>
-                                  <ImageIcon size={11} strokeWidth={1.6} aria-hidden="true" /><span>帧</span>
+                                <button type="button" className="m4-ledger-frame-btn" title={chatPick(`View frame: ${e.framePath || `Stage ${e.stageIndex}`}`, `查看参考帧：${e.framePath || `阶段 ${e.stageIndex}`}`)} aria-label={chatPick(`Preview frame for ${e.key}`, `预览 ${e.key} 参考帧`)} onClick={() => setLightbox({ images: ledgerLb.images, initialIndex: lbIdx })}>
+                                  <ImageIcon size={11} strokeWidth={1.6} aria-hidden="true" /><span>{chatPick("Frame", "帧")}</span>
                                 </button>
                               ) : <span className="text-chat-tertiary">—</span>}
                             </td>

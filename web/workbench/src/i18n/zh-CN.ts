@@ -99,6 +99,7 @@ export const zhCN = {
     connecting: "正在连接实时视频流…",
     waitingFirstFrame: "等待首帧",
     connected: "已连接",
+    live: "实时",
     disconnected: "已断开",
     reconnect: "重连",
     screenshot: "截图",

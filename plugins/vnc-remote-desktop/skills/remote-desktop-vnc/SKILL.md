@@ -7,6 +7,12 @@ description: Operate Linux/desktop VNC targets through AnyScreenDive OSP v1 dirt
 
 Use this skill only when controlling devices provided by the `vnc-remote-desktop` plugin.
 
+## Tool Routing Rule
+
+- **Default to calling `run_skydive_case` once** for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion. Set `hasWriteAction: true` on state-changing tasks and never retry them blindly.
+- Use direct `device_control`, `osp_*`, or deterministic VNC tools only when the user explicitly forbids `run_skydive_case`, or for single-step diagnostics, cleanup, clipboard/shortcut calls, or screenshots.
+- Never use `bash` to hunt for screenshots on disk.
+
 ## Connection & Security
 
 - Configure instances via `name`, `host`, `port` (default `5900`), and either `password` (stored privately with mode `0o600` on disk, never echoed in device listings) or `passwordEnv` (read from the environment at connect time).

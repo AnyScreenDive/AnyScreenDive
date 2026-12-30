@@ -123,4 +123,26 @@ describe("partitionCookiesForCdp", () => {
     state.recordResponseReceived({ requestId: "r3", type: "Fetch", response: { url: "http://127.0.0.1/api/old", status: 200 } }, 15_000);
     assert.equal(state.networkLog.count({ urlPattern: "/api/old", mocked: false }), 1);
   });
+
+  it("clears network log, console errors, failed requests, and inflight tracking via clearAll()", () => {
+    const state = new WebNetworkState();
+    state.recordRequestWillBeSent({ requestId: "r1", type: "Fetch", request: { url: "http://127.0.0.1/api/a", method: "GET" } });
+    state.recordResponseReceived({ requestId: "r1", type: "Fetch", response: { url: "http://127.0.0.1/api/a", status: 500 } }, 10);
+    state.recordLoadingFailed({ requestId: "r1", type: "Fetch", errorText: "net::ERR_FAILED" }, 20);
+    state.recordConsoleApi({ type: "error", args: [{ value: "boom" }] }, 30);
+    state.recordException({ exceptionDetails: { text: "ReferenceError" } }, 40);
+    state.markMockedResponse("http://127.0.0.1/api/m", "GET", 50);
+    state.recordRequestWillBeSent({ requestId: "r2", type: "XHR", request: { url: "http://127.0.0.1/api/b", method: "GET" } });
+
+    state.clearAll();
+    assert.equal(state.networkLog.size, 0);
+    assert.equal(state.consoleErrors.length, 0);
+    assert.equal(state.uncaughtExceptions.length, 0);
+    assert.equal(state.failedRequests.length, 0);
+    assert.equal(state.inflight.size, 0);
+    // Cleared pending mock marker must not swallow a fresh request.
+    state.recordRequestWillBeSent({ requestId: "r3", type: "Fetch", request: { url: "http://127.0.0.1/api/m", method: "GET" } });
+    state.recordResponseReceived({ requestId: "r3", type: "Fetch", response: { url: "http://127.0.0.1/api/m", status: 200 } }, 60);
+    assert.equal(state.networkLog.size, 1);
+  });
 });

@@ -156,6 +156,14 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     idempotent: true,
   },
   {
+    name: "clear_network_log",
+    description: "Clear captured HTTP responses, console errors, failed requests, and inflight tracking.",
+    params: toJsonSchema(EmptyArgs),
+    timeoutMs: 10_000,
+    readOnly: false,
+    idempotent: true,
+  },
+  {
     name: "set_cookies",
     description: "Inject cookies into the browser session via CDP with expired/invalid filtering.",
     params: toJsonSchema(SetCookiesArgs),
@@ -195,6 +203,7 @@ const STATEFUL_TOOLS = new Set([
   "switch_tab",
   "set_http_mock",
   "clear_http_mock",
+  "clear_network_log",
   "set_cookies",
   "set_headers",
 ]);
@@ -335,6 +344,10 @@ export async function executeChromeTool(
       case "clear_http_mock": {
         await session.clearHttpMocks();
         return { ok: true, summary: "Cleared all HTTP mock rules", data: { totalRules: 0 }, error: null, fatal: false };
+      }
+      case "clear_network_log": {
+        session.clearNetworkLog();
+        return { ok: true, summary: "Cleared network log, console errors, and failed requests", data: { cleared: true }, error: null, fatal: false };
       }
       case "set_cookies": {
         const parsed = SetCookiesArgs.safeParse(rawArgs);

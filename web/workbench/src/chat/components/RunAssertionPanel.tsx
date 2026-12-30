@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { chatPick } from "../lib/chatI18n";
 import { cx } from "../lib/ui";
 import {
   buildSeekEntries, collectAssertionDisplayRows, computeScaledVideoSec, decideVideoSeekAction,
@@ -231,7 +232,7 @@ function useRunVideoPlayer(
         clearPending();
         patch({ isSwitchingSource: false, isBuffering: false });
         if (el.readyState >= 2) clearPoster(el);
-        setVideoError(!Number.isFinite(el.duration) || el.duration <= 0 ? "回放时长异常，请重试" : null);
+        setVideoError(!Number.isFinite(el.duration) || el.duration <= 0 ? chatPick("Invalid video duration; please retry", "回放时长异常，请重试") : null);
       }
       return;
     }
@@ -442,7 +443,7 @@ function useRunVideoPlayer(
   const handleError = useCallback(() => {
     clearCachedCurrent();
     patch({ isBuffering: false, isSwitchingSource: false, isPlaying: false });
-    setVideoError("视频加载失败，请重试");
+    setVideoError(chatPick("Video failed to load; please retry", "视频加载失败，请重试"));
   }, [clearCachedCurrent, patch]);
 
   const handleRetryVideo = useCallback((e?: MouseEvent<HTMLButtonElement>) => {
@@ -554,7 +555,7 @@ export function RunAssertionSummary({
             className="run-video-wrap"
             onClick={p.togglePlay}
             role="group"
-            aria-label={p.activeSource ? `运行回放视频：${p.activeSource.label}` : "运行回放视频"}
+            aria-label={p.activeSource ? chatPick(`Replay video: ${p.activeSource.label}`, `运行回放视频：${p.activeSource.label}`) : chatPick("Replay video", "运行回放视频")}
           >
             <video
               key={p.retryNonce} ref={p.videoRef} muted playsInline
@@ -570,7 +571,7 @@ export function RunAssertionSummary({
             {p.previewFrameUrl && (
               <img
                 className="absolute inset-0 w-full h-full object-contain bg-[#0d1117] pointer-events-none"
-                src={p.previewFrameUrl} alt="选中关键帧预览" draggable={false}
+                src={p.previewFrameUrl} alt={chatPick("Selected keyframe preview", "选中关键帧预览")} draggable={false}
               />
             )}
             {p.isBuffering && (
@@ -593,7 +594,7 @@ export function RunAssertionSummary({
                   className="run-video-retry-btn px-2.5 py-[3px] rounded-full border border-white/28 bg-white/14 text-white text-[11px] cursor-pointer"
                   onClick={handleRetryVideo}
                 >
-                  重试
+                  {chatPick("Retry", "重试")}
                 </button>
               </div>
             )}

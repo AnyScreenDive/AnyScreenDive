@@ -43,7 +43,7 @@ import {
 } from "./adb.ts";
 import { toErrorMessage } from "./errors.ts";
 import { decodeBinaryInputPacket } from "./framing.ts";
-import { ScrcpyDeviceSession } from "./scrcpy-stream.ts";
+import { ScrcpyDeviceSession, resolveScrcpyServer } from "./scrcpy-stream.ts";
 import { ANDROID_USB_TOOLKIT, executeAndroidTool } from "./tools.ts";
 
 const PLUGIN_ID = parsePluginId("usb-android");
@@ -171,11 +171,16 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
 
   let stopped = false;
   let stopPromise: Promise<void> | null = null;
+  const prewarmAbort = new AbortController();
 
   await store.load();
   // Clean up any leftover `adb forward` mappings persisted by an unclean previous exit.
   void adb.cleanupStaleForwards().catch((err) => {
     ctx.logger.warn(`Stale adb forward cleanup skipped: ${toErrorMessage(err)}`);
+  });
+  // Asynchronously pre-warm scrcpy-server cache/verification so first viewer skips cold download delay.
+  void resolveScrcpyServer({ dataDir: ctx.dataDir, logger: ctx.logger, signal: prewarmAbort.signal }).catch((err) => {
+    if (!stopped) ctx.logger.warn(`scrcpy-server pre-warm skipped: ${toErrorMessage(err)}`);
   });
 
   const getOrCreateSession = (serial: string): ScrcpyDeviceSession => {
@@ -357,6 +362,8 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
     async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
       const session = getOrCreateSession(deviceId);
       let closed = false;
+      const startupController = new AbortController();
+      let detachAbort = (): void => {};
 
       const offPacket = session.onPacket((pkt) => {
         if (!closed) sink.sendBinary(pkt.rawPacket);
@@ -364,12 +371,16 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
       const offDims = session.onDimensions(() => {
         if (!closed) sink.sendJson({ type: "generation", generation: session.generation });
       });
-      const offDisconnect = session.onDisconnect((reason) => {
-        if (closed) return;
-        closed = true;
+      const cleanupListeners = () => {
+        detachAbort();
         offPacket();
         offDims();
         offDisconnect();
+      };
+      const offDisconnect = session.onDisconnect((reason) => {
+        if (closed) return;
+        closed = true;
+        cleanupListeners();
         sink.close(1011, reason);
       });
 
@@ -380,12 +391,43 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
       }
 
       if (!session.isReady) {
-        void session.ensureStarted(options?.signal).catch((err) => {
-          if (!closed) {
-            ctx.logger.warn(`Failed to start stream for ${deviceId}: ${toErrorMessage(err)}`);
-            sink.close(1011, "scrcpy start failed");
+        const callerSignal = options?.signal;
+        if (callerSignal) {
+          const onAbort = () => {
+            startupController.abort(callerSignal.reason);
+            if (!closed) {
+              closed = true;
+              cleanupListeners();
+              sink.close(1001, "aborted");
+            }
+          };
+          detachAbort = () => {
+            callerSignal.removeEventListener("abort", onAbort);
+            detachAbort = () => {};
+          };
+          if (callerSignal.aborted) {
+            onAbort();
+          } else {
+            callerSignal.addEventListener("abort", onAbort, { once: true });
           }
-        });
+        }
+        if (!closed) {
+          void session
+            .ensureStarted(startupController.signal)
+            .then(() => {
+              // Detach startup abort listener once stream startup succeeds so late aborts never kill the live stream.
+              detachAbort();
+            })
+            .catch((err) => {
+              detachAbort();
+              if (!closed) {
+                closed = true;
+                cleanupListeners();
+                ctx.logger.warn(`Failed to start stream for ${deviceId}: ${toErrorMessage(err)}`);
+                sink.close(1011, "scrcpy start failed");
+              }
+            });
+        }
       }
 
       return {
@@ -410,9 +452,7 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
         async close(): Promise<void> {
           if (closed) return;
           closed = true;
-          offPacket();
-          offDims();
-          offDisconnect();
+          cleanupListeners();
           const activeLease = leases.get(deviceId);
           const stillLeased = activeLease !== undefined && activeLease.expiresAtMs > Date.now();
           if (session.subscriberCount === 0 && !stillLeased) {
@@ -425,6 +465,7 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
     async stop(): Promise<void> {
       if (stopPromise) return stopPromise;
       stopped = true;
+      prewarmAbort.abort();
       stopPromise = (async () => {
         unsubscribeResume?.();
         const activeSessions = [...sessions.values()];

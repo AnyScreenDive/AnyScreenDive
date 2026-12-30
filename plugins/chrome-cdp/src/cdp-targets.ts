@@ -226,7 +226,24 @@ export async function executeMappedCdpInput(
   for (const cmd of cmds) {
     if (signal?.aborted) throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted before dispatch" });
     if (cmd.kind === "cdp") {
-      await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
+      if (cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mouseWheel") {
+        const dx = typeof cmd.params.deltaX === "number" ? cmd.params.deltaX : 0;
+        const dy = typeof cmd.params.deltaY === "number" ? cmd.params.deltaY : 0;
+        const x = typeof cmd.params.x === "number" ? cmd.params.x : 0;
+        const y = typeof cmd.params.y === "number" ? cmd.params.y : 0;
+        try {
+          await withCdpTimeout(
+            client.Input.dispatchMouseEvent(cmd.params as never),
+            2_000,
+            "Input.mouseWheel",
+          );
+        } catch {
+          const expr = `(()=>{let el=document.elementFromPoint(${x.toFixed(1)},${y.toFixed(1)});while(el&&el!==document.body&&el!==document.documentElement){const cs=getComputedStyle(el);const sy=(cs.overflowY==='auto'||cs.overflowY==='scroll')&&el.scrollHeight>el.clientHeight;const sx=(cs.overflowX==='auto'||cs.overflowX==='scroll')&&el.scrollWidth>el.clientWidth;if(sy||sx){el.scrollBy(${dx},${dy});return true;}el=el.parentElement;}window.scrollBy(${dx},${dy});return true;})()`;
+          await withCdpTimeout(client.Runtime.evaluate({ expression: expr, returnByValue: true }), 1_500, "Runtime.scrollFallback");
+        }
+      } else {
+        await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
+      }
       dispatched = true;
     } else if (cmd.kind === "history_back") {
       const hist = await client.Page.getNavigationHistory();

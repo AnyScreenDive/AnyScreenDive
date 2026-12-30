@@ -70,7 +70,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
 
   const aspectW = tel.width > 0 ? tel.width : logicalW || 1920;
   const aspectH = tel.height > 0 ? tel.height : logicalH || 1080;
-  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + (p.isAIActive && p.diveHUD ? 48 : 28));
+  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28);
 
   const supportsResize = p.device.capabilities.inputs.includes("resize");
   const connected = tel.connected;
@@ -94,7 +94,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   };
 
   return (
-    <div ref={stageRef} className="w-full h-full flex flex-col items-center justify-center gap-2.5 min-h-0 px-3.5 py-3 overflow-hidden bg-wb-canvas">
+    <div ref={stageRef} className="relative w-full h-full flex flex-col items-center justify-center min-h-0 px-3.5 py-3 overflow-hidden bg-wb-canvas">
       <div
         className={`max-w-full flex flex-col rounded-[11px] overflow-hidden transition-[box-shadow,border-color] duration-200 bg-wb-card ${
           p.isAIActive
@@ -213,9 +213,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
                 <span className={`w-[5.5px] h-[5.5px] rounded-full ${tel.decodedFrames > 0 ? "bg-wb-green" : "bg-wb-orange"}`} />
                 <span>
                   {tel.decodedFrames > 0
-                    ? tel.fps > 0
+                    ? tel.fps > 1 || (tel.fps === 1 && !tel.tier.startsWith("webcodecs-"))
                       ? `${tel.fps}fps`
-                      : t("viewport.connected", "Connected")
+                      : t("viewport.live", "Live")
                     : t("viewport.connecting", "Connecting")}
                 </span>
               </span>
@@ -279,7 +279,11 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           )}
         </div>
       </div>
-      {p.isAIActive && p.diveHUD && <div className="w-full flex items-center justify-center shrink-0 min-h-8">{p.diveHUD}</div>}
+      {p.isAIActive && p.diveHUD && (
+        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex items-center justify-center">
+          <div className="pointer-events-auto">{p.diveHUD}</div>
+        </div>
+      )}
     </div>
   );
 }

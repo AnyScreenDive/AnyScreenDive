@@ -77,7 +77,8 @@ const qx = ${opts.cssX.toFixed(2)}, qy = ${opts.cssY.toFixed(2)}, rad = ${Math.m
 const scaleX = ${opts.scaleX.toFixed(6)}, scaleY = ${opts.scaleY.toFixed(6)}, cap = ${cap};
 ${DOM_LIB_JS}
 const seen=new Map();
-for(const n of document.querySelectorAll('button,a,input,select,textarea,td,th,li,label,option,span,div,[role],svg,i,img,[aria-describedby],[aria-haspopup],[title]')){
+const LOCATE_SEL='button,a,input,select,textarea,td,th,li,label,option,span,div,strong,b,em,small,code,p,h1,h2,h3,h4,h5,h6,footer,mark,summary,[role],svg,i,img,[aria-describedby],[aria-haspopup],[title]';
+for(const n of document.querySelectorAll(LOCATE_SEL)){
   if(!n||n.nodeType!==1)continue;
   const nt=tagUp(n),it=String(n.getAttribute('type')||'').toLowerCase(),isToggleInput=nt==='INPUT'&&(it==='checkbox'||it==='radio');
   let gn=n,cs=getComputedStyle(n); if(cs.visibility==='hidden'||cs.display==='none')continue;
@@ -87,7 +88,7 @@ for(const n of document.querySelectorAll('button,a,input,select,textarea,td,th,l
   if(!lbl){if(!(hasXY&&!query&&inter))continue;const bt=nt.toLowerCase();lbl=isToggleInput?\`\${bt}[\${it}]:\${cs0?'checked':'unchecked'}\`:cs0!==null?\`\${bt}:\${cs0?'checked':'unchecked'}\`:(['svg','i','img'].includes(bt)||roleOf(n)==='img')?\`<\${bt}>(icon)\`:\`<\${bt}>(interactive)\`;}
   const low=lbl.toLowerCase(); let ex=false;
   if(query){if(low===query)ex=true;else if(!low.includes(query))continue;if(lbl.length>Math.max(80,query.length*4))continue;}else if(lbl.length>40)continue;
-  if(n.children&&Array.from(n.children).some((ch)=>{const t=labelOf(ch,true);if(!t)return false;if(!query)return t!==lbl;const cr=ch.getBoundingClientRect();return t.toLowerCase().includes(query)&&t.length<=lbl.length&&cr.width>=6&&cr.height>=6;}))continue;
+  if(n.children&&Array.from(n.children).some((ch)=>{if(!ch.matches||!ch.matches(LOCATE_SEL))return false;const t=labelOf(ch,true);if(!t)return false;if(!query)return t!==lbl;const cr=ch.getBoundingClientRect();return t.toLowerCase().includes(query)&&t.length<=lbl.length&&cr.width>=6&&cr.height>=6;}))continue;
   let ic=cs0; if(ic===null&&query&&n.closest){const l=nt==='LABEL'?n:n.closest('label');if(l)ic=chkOf(l.querySelector(TOGGLE_SEL));}
   const cx=r.left+r.width/2,cy=r.top+r.height/2,d=hasXY?Math.hypot(cx-qx,cy-qy):0; if(hasXY&&d>rad)continue;
   const e={text:lbl.slice(0,48),tag:tagRole(n),cx:Math.round(cx*scaleX),cy:Math.round(cy*scaleY),w:Math.round(r.width*scaleX),h:Math.round(r.height*scaleY),disabled:isDis(n),rank:ex?0:1,dist:d,area:r.width*r.height};

@@ -271,11 +271,6 @@ export interface ResilientDeviceDriverPort extends DeviceDriverPort {
   getActiveLeaseCount(): number;
 }
 
-function combineSignal(timeoutMs: number, outer?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  return outer ? AbortSignal.any([outer, timeoutSignal]) : timeoutSignal;
-}
-
 function isTimeoutError(err: unknown, signal: AbortSignal, outer?: AbortSignal): boolean {
   if (outer?.aborted) return false;
   if (signal.aborted) return true;
@@ -365,7 +360,7 @@ export function withDriverResilience(
     }
   };
 
-  // Race against AbortSignal so uncooperative plugins ignoring signal cannot stall the bulkhead.
+  // Controlled AbortController cleared on settle so post-open timeouts never kill live streams.
   const runTimed = async <T>(
     timeoutMs: number,
     outer: AbortSignal | undefined,
@@ -373,11 +368,32 @@ export function withDriverResilience(
     label: string,
     fn: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> => {
-    const signal = combineSignal(timeoutMs, outer);
+    const controller = new AbortController();
+    const signal = controller.signal;
     const makeAbortError = () =>
       outer?.aborted
         ? (outer.reason ?? new DOMException("Aborted", "AbortError"))
         : new PluginTimeoutError(timeoutCode, `${label} timed out after ${timeoutMs}ms`);
+
+    const onOuterAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(outer?.reason ?? new DOMException("Aborted", "AbortError"));
+      }
+    };
+    if (outer) {
+      if (outer.aborted) onOuterAbort();
+      else outer.addEventListener("abort", onOuterAbort, { once: true });
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!controller.signal.aborted) {
+      timer = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          controller.abort(new PluginTimeoutError(timeoutCode, `${label} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+    }
 
     let onAbort: (() => void) | undefined;
     const abortPromise = new Promise<never>((_resolve, reject) => {
@@ -400,6 +416,8 @@ export function withDriverResilience(
       }
       throw err;
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (outer) outer.removeEventListener("abort", onOuterAbort);
       if (onAbort) signal.removeEventListener("abort", onAbort);
     }
   };
@@ -549,7 +567,15 @@ export function withDriverResilience(
         (sum, ev) => sum + (ev.type === "wait" && Number.isFinite(ev.durationMs) ? Math.max(0, ev.durationMs) : 0),
         0,
       );
-      const budgetMs = computeInputTimeoutMs(maxInputTextLength(events), totalWaitMs);
+      const scrollCount = events.reduce((n, ev) => n + (ev.type === "scroll" ? 1 : 0), 0);
+      const scrollBudgetMs =
+        scrollCount > 0
+          ? Math.min(OSP_TIMEOUTS_MS.INPUT_MAX, 8_000 + (scrollCount - 1) * 500) + totalWaitMs
+          : 0;
+      const budgetMs = Math.max(
+        computeInputTimeoutMs(maxInputTextLength(events), totalWaitMs),
+        scrollBudgetMs,
+      );
       return runTimed(
         budgetMs,
         options?.signal,

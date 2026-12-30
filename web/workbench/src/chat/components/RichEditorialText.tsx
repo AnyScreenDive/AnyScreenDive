@@ -151,7 +151,7 @@ export const RichEditorialText = memo(function RichEditorialText({
     ol: ({ children }) => <ol className="ed-list flex flex-col gap-[5px] m-0 pl-5 list-decimal">{children}</ol>,
     li: ({ children }) => <li className="min-w-0">{decorate(children, "li")}</li>,
     table: ({ children }) => (
-      <div className="ed-table-wrap rounded-[10px] border border-chat-border overflow-x-auto">
+      <div className="ed-table-wrap w-full max-w-full rounded-[10px] border border-chat-border overflow-x-auto">
         <table className="ed-table tabular">{children}</table>
       </div>
     ),
@@ -194,7 +194,7 @@ export const RichEditorialText = memo(function RichEditorialText({
   }), [decorate, emphasizePlaceholders, richSemantics, transport]);
 
   const cls = cx(
-    "ed-text flex flex-col select-text break-words",
+    "ed-text flex flex-col min-w-0 max-w-full select-text break-words",
     SIZE_CLS[size],
     richSemantics && "ed-rich gap-[9px] leading-[1.62] text-chat-text",
     muted && "text-chat-secondary",

@@ -70,9 +70,9 @@ function StageRow({
           <span className="stage-title-inline">
             <RichEditorialText text={stage.act} size="sm" muted={pending} />
           </span>
-          {stage.segmentIndex != null && stage.segmentIndex > 1 && <span className="tier-badge align-middle ml-1.5" title={stage.segmentLabel || `续段 ${stage.segmentIndex}`}>续段 {stage.segmentIndex}</span>}
-          {stage.subActions && stage.subActions.length >= 2 && <>{"\u2060"}<span className="inline align-middle ml-1.5 text-[10.5px] font-medium text-chat-tertiary bg-(--surface-user) border border-chat-border rounded-full px-1.5 py-[1px] whitespace-nowrap tabular">{stage.subActions.length} 子步</span></>}
-          {stage.roiCrops && stage.roiCrops.length > 0 && <span className="tier-badge is-roi align-middle ml-1.5 tabular" title="已执行 1:1 高清裁切复核">1:1 裁切 ×{stage.roiCrops.length}</span>}
+          {stage.segmentIndex != null && stage.segmentIndex > 1 && <span className="tier-badge align-middle ml-1.5" title={stage.segmentLabel || chatPick(`Segment ${stage.segmentIndex}`, `续段 ${stage.segmentIndex}`)}>{chatPick(`Seg ${stage.segmentIndex}`, `续段 ${stage.segmentIndex}`)}</span>}
+          {stage.subActions && stage.subActions.length >= 2 && <>{"\u2060"}<span className="inline align-middle ml-1.5 text-[10.5px] font-medium text-chat-tertiary bg-(--surface-user) border border-chat-border rounded-full px-1.5 py-[1px] whitespace-nowrap tabular">{chatPick(`${stage.subActions.length} sub-steps`, `${stage.subActions.length} 子步`)}</span></>}
+          {stage.roiCrops && stage.roiCrops.length > 0 && <span className="tier-badge is-roi align-middle ml-1.5 tabular" title={chatPick("1:1 HD crop verified", "已执行 1:1 高清裁切复核")}>{chatPick(`1:1 crop ×${stage.roiCrops.length}`, `1:1 裁切 ×${stage.roiCrops.length}`)}</span>}
         </div>
         {showSubActions && stage.subActions && (
           <ol className="my-1 mb-0.5 pl-[18px] flex flex-col gap-0.5 text-chat-secondary text-[11.5px] leading-[1.45]">
@@ -85,14 +85,14 @@ function StageRow({
           </div>
         )}
       </div>
-      {isInc ? <span className="tier-badge is-inconclusive" title={stage.auditReason || "当前条件不足，无法判定"}>无法判定</span>
-        : stage.auditNeedsReview && isPass ? <span className="review-badge is-discrepant" title={stage.auditReviewReason || "弱证据通过，待 Pi 复核"}>待复核</span>
-          : stage.auditTier === "1" && isPass ? <span className="tier-badge is-passed" title="Tier 1 初审">已通过</span>
-            : stage.auditTier ? <span className="tier-badge" title={stage.auditTier === "1" ? "Tier 1 初审" : undefined}>{TIER_LABELS[stage.auditTier] ?? "视觉核验"}</span>
+      {isInc ? <span className="tier-badge is-inconclusive" title={stage.auditReason || chatPick("Insufficient evidence to judge", "当前条件不足，无法判定")}>{chatPick("Inconclusive", "无法判定")}</span>
+        : stage.auditNeedsReview && isPass ? <span className="review-badge is-discrepant" title={stage.auditReviewReason || chatPick("Weak evidence pass; pending Pi review", "弱证据通过，待 Pi 复核")}>{chatPick("Review", "待复核")}</span>
+          : stage.auditTier === "1" && isPass ? <span className="tier-badge is-passed" title={chatPick("Tier 1 review", "Tier 1 初审")}>{chatPick("Passed", "已通过")}</span>
+            : stage.auditTier ? <span className="tier-badge" title={stage.auditTier === "1" ? chatPick("Tier 1 review", "Tier 1 初审") : undefined}>{TIER_LABELS[stage.auditTier] ?? chatPick("Visual check", "视觉核验")}</span>
               : pending ? (
                 <span className="tier-badge is-auditing inline-flex items-center gap-1 bg-chat-accent-soft text-chat-accent-text">
                   <span className="mini-spinner mini-spinner-sm" aria-hidden="true" />
-                  <span>核验中</span>
+                  <span>{chatPick("Verifying", "核验中")}</span>
                 </span>
               ) : null}
     </div>
@@ -170,26 +170,32 @@ function ActiveSubRunPanel({ subRun, kind }: { subRun: SwiftActiveRetry | SwiftA
   const active = subRun.stages.filter((s) => !s.isSuperseded);
   const allDone = subRun.status === "running" && active.length > 0 && (subRun.totalStages <= 0 || active.length >= subRun.totalStages) && active.every((s) => s.execDone);
   const pending = allDone ? active.filter(isStagePendingAudit) : [];
-  const prefix = kind === "retry" ? "补跑" : "续段";
+  const prefix = kind === "retry" ? chatPick("Retry", "补跑") : chatPick("Segment", "续段");
   const retryRun = kind === "retry" ? (subRun as SwiftActiveRetry) : null;
   const segRun = kind === "segment" ? (subRun as SwiftActiveSegment) : null;
   const title = retryRun
-    ? `Pi 复核补跑中 · 针对阶段 ${retryRun.targetStageIndices.length ? retryRun.targetStageIndices.map((i) => `${i}`).join("、") : "失败阶段"}`
-    : `同任务续段 ${segRun!.segmentIndex} 执行中${segRun!.segmentLabel ? ` · ${segRun!.segmentLabel}` : ""}`;
+    ? chatPick(
+      `Pi targeted retry · Stage ${retryRun.targetStageIndices.length ? retryRun.targetStageIndices.join(", ") : "failed"}`,
+      `Pi 复核补跑中 · 针对阶段 ${retryRun.targetStageIndices.length ? retryRun.targetStageIndices.map((i) => `${i}`).join("、") : "失败阶段"}`,
+    )
+    : chatPick(
+      `Continuation segment ${segRun!.segmentIndex}${segRun!.segmentLabel ? ` · ${segRun!.segmentLabel}` : ""}`,
+      `同任务续段 ${segRun!.segmentIndex} 执行中${segRun!.segmentLabel ? ` · ${segRun!.segmentLabel}` : ""}`,
+    );
   return (
     <div className="flex flex-col gap-2 px-[13px] py-[11px] rounded-[10px] border border-[#0a84ff]/28 bg-[#0a84ff]/5" role="status" aria-live="polite">
       <div className="flex items-center gap-[7px] flex-wrap">
         <span className="mini-spinner" aria-hidden="true" />
         <span className="text-[12.5px] font-semibold text-chat-accent-text">{title}</span>
-        {subRun.totalStages > 0 && <span className="text-[12px] text-chat-secondary tabular">{subRun.stagesPassed}/{subRun.totalStages} 步</span>}
+        {subRun.totalStages > 0 && <span className="text-[12px] text-chat-secondary tabular">{chatPick(`${subRun.stagesPassed}/${subRun.totalStages} steps`, `${subRun.stagesPassed}/${subRun.totalStages} 步`)}</span>}
         {elapsedSec !== null && <span className="text-[12px] text-chat-tertiary tabular">{formatElapsedSec(elapsedSec)}</span>}
         <div className="spacer" />
-        <span className="text-[11px] text-chat-tertiary">{retryRun ? "完成后自动并入当前报告" : "完成后自动合并进当前报告"}</span>
+        <span className="text-[11px] text-chat-tertiary">{chatPick("Auto-merges into report", retryRun ? "完成后自动并入当前报告" : "完成后自动合并进当前报告")}</span>
       </div>
-      {retryRun?.reason && <div className="text-[12px] leading-[1.45] text-chat-secondary"><strong className="text-chat-text font-semibold">补跑原因：</strong>{retryRun.reason}</div>}
+      {retryRun?.reason && <div className="text-[12px] leading-[1.45] text-chat-secondary"><strong className="text-chat-text font-semibold">{chatPick("Retry reason: ", "补跑原因：")}</strong>{retryRun.reason}</div>}
       {subRun.status === "compiling" && (
         <div className="flex flex-col gap-0.5 text-[12px] text-chat-secondary">
-          <span>{formatCompilingHeadline(subRun.compilingMessage, retryRun ? "正在拆解定向补跑步骤…" : "正在拆解续段执行步骤…")}</span>
+          <span>{formatCompilingHeadline(subRun.compilingMessage, retryRun ? chatPick("Planning retry steps…", "正在拆解定向补跑步骤…") : chatPick("Planning segment steps…", "正在拆解续段执行步骤…"))}</span>
           {formatCompilingDetail(subRun.compilingDetail) && <span className="text-[11px] text-chat-tertiary">{formatCompilingDetail(subRun.compilingDetail)}</span>}
         </div>
       )}
@@ -198,13 +204,17 @@ function ActiveSubRunPanel({ subRun, kind }: { subRun: SwiftActiveRetry | SwiftA
         <div className="live-ticker">
           <span className="mini-spinner" aria-hidden="true" />
           <span className="flex-1 min-w-0 truncate">
-            {pending.length ? `${prefix}操作已完成，正在核验第 ${pending.map((s) => s.index).join("、")} 步断言…` : retryRun ? "补跑核验完成，正在合并回初次报告…" : "续段核验完成，正在合并进主报告…"}
+            {pending.length
+              ? chatPick(`${prefix} actions done; verifying step ${pending.map((s) => s.index).join(", ")}…`, `${prefix}操作已完成，正在核验第 ${pending.map((s) => s.index).join("、")} 步断言…`)
+              : retryRun
+                ? chatPick("Retry verified; merging into report…", "补跑核验完成，正在合并回初次报告…")
+                : chatPick("Segment verified; merging into report…", "续段核验完成，正在合并进主报告…")}
           </span>
         </div>
       ) : lastTick ? (
         <div className="live-ticker" title={lastTick.reasonNote || lastTick.actionSummary}>
           <span className="mini-spinner" aria-hidden="true" />
-          <span className="flex-1 min-w-0 truncate">{prefix}第 {lastTick.tick} 次操作 · {formatActionLabel(lastTick.verb, lastTick.actionSummary)}</span>
+          <span className="flex-1 min-w-0 truncate">{chatPick(`${prefix} #${lastTick.tick} · `, `${prefix}第 ${lastTick.tick} 次操作 · `)}{formatActionLabel(lastTick.verb, lastTick.actionSummary)}</span>
           {formatTickDurationMs(lastTick.durationMs) && (
             <span className="text-[11.5px] text-chat-tertiary tabular">{formatTickDurationMs(lastTick.durationMs)}</span>
           )}
@@ -376,9 +386,9 @@ export const RunCard = memo(function RunCard({
             {statusLabel}
           </span>
         )}
-        {!isAwaiting && !isInc && card.isTerminal && card.status === "passed" && !isSubRunLive && needsReview > 0 && <span className="review-badge is-discrepant tabular" title="存在弱证据通过阶段，等待 Pi 复核">待复核 {needsReview}</span>}
+        {!isAwaiting && !isInc && card.isTerminal && card.status === "passed" && !isSubRunLive && needsReview > 0 && <span className="review-badge is-discrepant tabular" title={chatPick("Weak-evidence stage awaiting Pi review", "存在弱证据通过阶段，等待 Pi 复核")}>{chatPick(`Review ${needsReview}`, `待复核 ${needsReview}`)}</span>}
         {!isAwaiting && !isInc && card.isTerminal && card.status === "passed" && !isSubRunLive && !needsReview && card.piReview?.verdict === "confirm_pass" && card.piReview?.overallPassed !== false && (
-          <span className="review-badge is-confirmed" title={card.piReview.summary || "Pi 复核确认通过"}>Pi 复核确认</span>
+          <span className="review-badge is-confirmed" title={card.piReview.summary || chatPick("Confirmed by Pi review", "Pi 复核确认通过")}>{chatPick("Pi confirmed", "Pi 复核确认")}</span>
         )}
         {card.hasWriteAction === true && (
           <span
@@ -393,7 +403,7 @@ export const RunCard = memo(function RunCard({
           </span>
         )}
         {card.segments && card.segments.length > 0 && (
-          <span className="text-[12px] text-chat-secondary tabular" title={card.segments.map((s) => `续段 ${s.segmentIndex}: ${s.segmentLabel}`).join(" / ")}>{card.segments.length + 1} 段合并</span>
+          <span className="text-[12px] text-chat-secondary tabular" title={card.segments.map((s) => chatPick(`Segment ${s.segmentIndex}: ${s.segmentLabel}`, `续段 ${s.segmentIndex}: ${s.segmentLabel}`)).join(" / ")}>{chatPick(`${card.segments.length + 1} segments merged`, `${card.segments.length + 1} 段合并`)}</span>
         )}
         {headerStepLabel && <span className="text-[12px] text-chat-secondary tabular">{headerStepLabel}</span>}
         {typeof card.wallSec === "number" ? <span className="text-[12px] text-chat-tertiary tabular">{card.wallSec.toFixed(1)}s</span>
@@ -402,12 +412,12 @@ export const RunCard = memo(function RunCard({
           <div className="inline-flex items-center gap-1.5 shrink-0 ml-auto">
             {card.isTerminal && card.stages.length > 0 && (
               <button type="button" className="tick-toggle tabular whitespace-nowrap" aria-expanded={stepsExpanded} onClick={() => setStepsExpanded((v) => !v)}>
-                <span>{card.stages.length} 步明细</span>{stepsExpanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
+                <span>{chatPick(`${card.stages.length} stage${card.stages.length === 1 ? "" : "s"}`, `${card.stages.length} 步明细`)}</span>{stepsExpanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
               </button>
             )}
             {card.ticks.length > 0 && (
               <button type="button" className="tick-toggle tabular whitespace-nowrap" aria-expanded={ticksExpanded} onClick={() => setTicksExpanded((v) => !v)}>
-                <span>{card.ticks.length} 次操作</span>{ticksExpanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
+                <span>{chatPick(`${card.ticks.length} action${card.ticks.length === 1 ? "" : "s"}`, `${card.ticks.length} 次操作`)}</span>{ticksExpanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
               </button>
             )}
           </div>
@@ -429,7 +439,7 @@ export const RunCard = memo(function RunCard({
             <span className="text-[12.5px] font-medium text-chat-text leading-[1.4] min-w-0 flex-1">{compilingHeadline}</span>
             {(repairRound > 0 || effortBadge) && (
               <div className="inline-flex items-center gap-[5px] shrink-0">
-                {repairRound > 0 && <span className="text-[10.5px] font-semibold px-1.5 py-[1.5px] rounded-full whitespace-nowrap bg-(--warn-pill-bg) text-(--warn-fg) tabular">自修复 {repairRound}/{card.compilingMaxRepairRounds || 5}</span>}
+                {repairRound > 0 && <span className="text-[10.5px] font-semibold px-1.5 py-[1.5px] rounded-full whitespace-nowrap bg-(--warn-pill-bg) text-(--warn-fg) tabular">{chatPick(`Repair ${repairRound}/${card.compilingMaxRepairRounds || 5}`, `自修复 ${repairRound}/${card.compilingMaxRepairRounds || 5}`)}</span>}
                 {effortBadge && <span className="text-[10.5px] font-semibold px-1.5 py-[1.5px] rounded-full whitespace-nowrap bg-chat-accent-soft text-chat-accent-text">{effortBadge}</span>}
               </div>
             )}
@@ -482,7 +492,7 @@ export const RunCard = memo(function RunCard({
           className="live-ticker"
           role="status"
           aria-live="polite"
-          aria-label="用例执行实时进度"
+          aria-label={chatPick("Live execution progress", "用例执行实时进度")}
           title={lastTick?.reasonNote || liveStatusText}
         >
           <span className="mini-spinner" aria-hidden="true" />

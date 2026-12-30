@@ -72,6 +72,7 @@ interface GroupCandidate {
 interface CachedEntry {
   readonly dir: string;
   readonly jsonlPath: string | null;
+  readonly boundJsonlPath: string | null;
   readonly jsonlMtimeMs: number;
   readonly jsonlSize: number;
   readonly projPath: string;
@@ -172,6 +173,7 @@ export class GlobalSessionIndex {
     return {
       dir: cand.dir,
       jsonlPath: cand.jsonl?.fullPath ?? null,
+      boundJsonlPath: typeof proj?.jsonlPath === "string" && proj.jsonlPath.trim() ? proj.jsonlPath.trim() : null,
       jsonlMtimeMs: cand.jsonl?.mtimeMs ?? -1,
       jsonlSize: cand.jsonl?.size ?? -1,
       projPath,
@@ -185,6 +187,8 @@ export class GlobalSessionIndex {
     const gen = this.generation;
     const dirs = await this.listTargetDirs();
     const groups = new Map<string, GroupCandidate>();
+    const projEntries: Array<{ targetDir: string; subdirName: string; sessionId: string; entry: StatEntry }> = [];
+    const jsonlEntries: StatEntry[] = [];
 
     for (const target of dirs) {
       let names: string[];
@@ -197,8 +201,6 @@ export class GlobalSessionIndex {
         const isProj = name.endsWith(PROJ_SUFFIX);
         const isJsonl = name.endsWith(".jsonl");
         if (!isProj && !isJsonl) continue;
-        const sessionId = isProj ? name.slice(0, -PROJ_SUFFIX.length) : extractJsonlSessionId(name);
-        if (!sessionId || !isValidSessionId(sessionId)) continue;
         const fullPath = path.join(target.dir, name);
         const info = await stat(fullPath).catch(() => null);
         if (!info?.isFile()) continue;
@@ -211,14 +213,73 @@ export class GlobalSessionIndex {
           mtimeMs: info.mtimeMs,
           size: info.size,
         };
-        const key = `${target.dir}\0${sessionId}`;
-        let group = groups.get(key);
+        if (isProj) {
+          const sessionId = name.slice(0, -PROJ_SUFFIX.length);
+          if (!isValidSessionId(sessionId)) continue;
+          projEntries.push({ targetDir: target.dir, subdirName: target.subdirName, sessionId, entry: statEntry });
+        } else {
+          jsonlEntries.push(statEntry);
+        }
+      }
+    }
+
+    // First pass: register `.ui.json` projections and collect bound `jsonlPath` mappings
+    // (canonical path + per-dir basename) so Pi UUID `.jsonl` files merge into their owning `sess-*` entry.
+    const byJsonlResolved = new Map<string, string>();
+    const byJsonlBase = new Map<string, string>();
+    const byJsonlAnyBase = new Map<string, string>();
+    for (const item of projEntries) {
+      const key = `${item.targetDir}\0${item.sessionId}`;
+      groups.set(key, {
+        dir: item.targetDir,
+        subdirName: item.subdirName,
+        sessionId: item.sessionId,
+        jsonl: null,
+        proj: item.entry,
+      });
+      const cached = this.cache.get(key);
+      let boundJsonlPath: string | null;
+      if (
+        cached &&
+        cached.projPath === item.entry.fullPath &&
+        cached.projMtimeMs === item.entry.mtimeMs &&
+        cached.projSize === item.entry.size
+      ) {
+        boundJsonlPath = cached.boundJsonlPath;
+      } else {
+        const proj = await readJsonFile<PiSessionUIProjection>(item.entry.fullPath);
+        boundJsonlPath =
+          typeof proj?.jsonlPath === "string" && proj.jsonlPath.trim() ? proj.jsonlPath.trim() : null;
+      }
+      if (boundJsonlPath) {
+        byJsonlResolved.set(path.resolve(boundJsonlPath), key);
+        const base = path.basename(boundJsonlPath);
+        byJsonlBase.set(`${item.targetDir}\0${base}`, key);
+        if (!byJsonlAnyBase.has(base)) byJsonlAnyBase.set(base, key);
+      }
+    }
+
+    // Second pass: merge `.jsonl` entries into their owning projection group when bound.
+    for (const statEntry of jsonlEntries) {
+      const boundKey =
+        byJsonlResolved.get(path.resolve(statEntry.fullPath)) ??
+        byJsonlBase.get(`${statEntry.dir}\0${statEntry.name}`) ??
+        byJsonlAnyBase.get(statEntry.name);
+      let group: GroupCandidate | undefined;
+      if (boundKey) {
+        group = groups.get(boundKey);
+      } else {
+        const sessionId = extractJsonlSessionId(statEntry.name);
+        if (!sessionId || !isValidSessionId(sessionId)) continue;
+        const key = `${statEntry.dir}\0${sessionId}`;
+        group = groups.get(key);
         if (!group) {
-          group = { dir: target.dir, subdirName: target.subdirName, sessionId, jsonl: null, proj: null };
+          group = { dir: statEntry.dir, subdirName: statEntry.subdirName, sessionId, jsonl: null, proj: null };
           groups.set(key, group);
         }
-        if (isProj) group.proj = statEntry;
-        else if (!group.jsonl || group.jsonl.mtimeMs <= statEntry.mtimeMs) group.jsonl = statEntry;
+      }
+      if (group && (!group.jsonl || group.jsonl.mtimeMs <= statEntry.mtimeMs)) {
+        group.jsonl = statEntry;
       }
     }
 

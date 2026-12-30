@@ -9,10 +9,11 @@ Operate a managed browser instance exposed via Open Screen Protocol (OSP v1). Ea
 
 ## Core Rules
 
-1. **Use normalized viewport interactions**: Click, hover, drag, and scroll with normalized coordinates `x, y in [0, 1]`. Positive `deltaY` scrolls downward.
-2. **Respect `generation`**: Multi-tab switches, new tabs, and foreground popups increment `generation` and emit `{"type":"generation","generation":N,"currentUrl":"..."}`. Pass `expectedGeneration` on input calls to prevent stale clicks from landing on the wrong tab (`409 STALE_TARGET_GENERATION`).
-3. **Diagnose before retrying**: When a page looks blank or slow, call `page_diagnostics` before reloading. It separates active slow network requests from real JavaScript errors and HTTP 4xx/5xx failures.
-4. **Target tiny controls accurately**: Use `locate_elements` (by `text` or pixel `x`/`y` + `radius`) to retrieve exact DOM bounding centers and disabled/checked states.
+1. **Default to `run_skydive_case` for multi-step UI work**: Call `run_skydive_case` **once** for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion (pass `hasWriteAction: true` on write actions, and never blindly retry). Use direct `device_control`/`osp_*`/`chrome-cdp` tools only when the user explicitly forbids `run_skydive_case` or for single-step deterministic diagnostics, setup (`set_cookies`, `set_headers`, `set_http_mock`, `clear_network_log`), cleanup, or screenshots. Never use `bash` to hunt screenshots on disk.
+2. **Use normalized viewport interactions**: Click, hover, drag, and scroll with normalized coordinates `x, y in [0, 1]`. Positive `deltaY` scrolls downward.
+3. **Respect `generation`**: Multi-tab switches, new tabs, and foreground popups increment `generation` and emit `{"type":"generation","generation":N,"currentUrl":"..."}`. Pass `expectedGeneration` on input calls to prevent stale clicks from landing on the wrong tab (`409 STALE_TARGET_GENERATION`).
+4. **Diagnose before retrying**: When a page looks blank or slow, call `page_diagnostics` before reloading. It separates active slow network requests from real JavaScript errors and HTTP 4xx/5xx failures.
+5. **Target tiny controls accurately**: Use `locate_elements` (by `text` or pixel `x`/`y` + `radius`) to retrieve exact DOM bounding centers and disabled/checked states.
 
 ## Available Tools (`toolkitId: "chrome-cdp"`)
 
@@ -27,6 +28,7 @@ Operate a managed browser instance exposed via Open Screen Protocol (OSP v1). Ea
 | `eval_console_errors` | Return recent console errors, warnings, asserts, and uncaught exceptions. | Read-only, Idempotent |
 | `set_http_mock` | Install `Fetch.enable` HTTP mock rules (`match.url/method/query/body`, `response.status/json/text/sequence/headers/delayMs/abort`). | Write, Idempotent |
 | `clear_http_mock` | Clear all active HTTP mock rules. | Write, Idempotent |
+| `clear_network_log` | Clear captured HTTP responses, console errors, failed requests, and inflight tracking (also auto-cleared on `about:blank`). | Write, Idempotent |
 | `set_cookies` | Inject cookies into the browser via CDP with expired/invalid partitioning and per-cookie fallback. | Write, Idempotent |
 | `set_headers` | Apply global or URL-pattern-scoped extra HTTP request headers via `Fetch.enable`. | Write, Idempotent |
 

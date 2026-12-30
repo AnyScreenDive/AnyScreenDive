@@ -462,6 +462,10 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     sink: OspStreamSink,
     options?: OspCallOptions,
   ): Promise<OspStreamSession> {
+    if (options?.signal?.aborted) {
+      sink.close(1001, "aborted");
+      throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
     const wsUrl = toWsUrl(`${this.baseUrl}/`, `devices/${encodeURIComponent(deviceId)}/stream`);
     let closed = false;
     let initialOpened = false;
@@ -502,6 +506,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         reconnectAttempt = 0;
         if (!initialOpened) {
           initialOpened = true;
+          options?.signal?.removeEventListener("abort", onAbort);
           resolveInitial?.();
           resolveInitial = null;
           rejectInitial = null;
@@ -581,7 +586,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
           }
           return;
         }
-        if (closed || options?.signal?.aborted) return;
+        if (closed) return;
         if (TERMINAL_WS_CLOSE_CODES.has(code)) {
           void closeInternal(true, code, reasonStr || `stream closed (${code})`);
           return;
@@ -652,13 +657,14 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     };
 
     const onAbort = () => {
-      if (!initialOpened && rejectInitial) {
+      if (initialOpened) return;
+      if (rejectInitial) {
         const reject = rejectInitial;
         resolveInitial = null;
         rejectInitial = null;
         reject(options?.signal?.reason ?? new DOMException("Aborted", "AbortError"));
       }
-      void closeInternal(true, 1000, "aborted");
+      void closeInternal(true, 1001, "aborted");
     };
     options?.signal?.addEventListener("abort", onAbort, { once: true });
     this.activeSessions.set(session, sink);
@@ -666,6 +672,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
 
     try {
       await initialOpenPromise;
+      options?.signal?.removeEventListener("abort", onAbort);
       return session;
     } catch (err) {
       await closeInternal(false);

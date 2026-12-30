@@ -750,4 +750,85 @@ describe("vnc-remote-desktop loopback integration", () => {
       await stream.dispose();
     }
   });
+
+  it("closes sink(1001) on startup abort and survives post-startup signal timeout", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-abort-"));
+    const password = "abortPw";
+    const jpeg = await sharp({
+      create: { width: 16, height: 16, channels: 3, background: { r: 40, g: 120, b: 220 } },
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const mock = await startMockRfbServer(password, jpeg);
+    const createPlugin = await loadBuiltPlugin();
+    const plugin = await createPlugin({
+      dataDir,
+      configDir: dataDir,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const device = await plugin.createDevice!({
+        name: "Abort Survival Desktop",
+        host: "127.0.0.1",
+        port: mock.port,
+        password,
+      });
+
+      // Pre-startup abort closes sink with 1001 "aborted" instead of silent delete.
+      const preAborted = new AbortController();
+      preAborted.abort(new Error("cancelled before open"));
+      const preClosed: Array<{ code?: number; reason?: string }> = [];
+      await assert.rejects(
+        () =>
+          plugin.openStream(
+            device.id,
+            {
+              sendBinary: () => {},
+              sendJson: () => {},
+              close: (code, reason) => preClosed.push({ code, reason }),
+            },
+            { signal: preAborted.signal },
+          ),
+        /cancelled before open/,
+      );
+      assert.deepEqual(preClosed, [{ code: 1001, reason: "aborted" }]);
+
+      // Post-startup AbortSignal.timeout must NOT kill the live stream.
+      const startupTimeout = AbortSignal.timeout(250);
+      let frames = 0;
+      let sinkClosed = false;
+      const stream = await plugin.openStream(
+        device.id,
+        {
+          sendBinary: () => {
+            frames += 1;
+          },
+          sendJson: () => {},
+          close: () => {
+            sinkClosed = true;
+          },
+        },
+        { signal: startupTimeout },
+      );
+
+      // Wait until well past the startup timeout fires.
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(startupTimeout.aborted, true);
+      assert.equal(sinkClosed, false);
+      const before = frames;
+      mock.pushFill(0, 0, 16, 16, 200, 100, 40);
+      await new Promise((r) => setTimeout(r, 150));
+      assert(frames > before, "expected live frames to keep arriving after startup timeout fired");
+      assert.equal(sinkClosed, false);
+
+      await stream.close();
+      await plugin.deleteDevice!(device.id);
+    } finally {
+      await plugin.stop();
+      await mock.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

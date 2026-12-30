@@ -32,6 +32,8 @@ describe("chrome-cdp live headless integration", async () => {
         `<!doctype html><html><body>
           <button id="go" style="position:fixed;left:40px;top:40px;width:120px;height:40px">Submit</button>
           <input id="inp" style="position:fixed;left:40px;top:100px;width:180px;height:32px" />
+          <p style="position:fixed;left:40px;top:150px">Order <strong>PAY-42</strong> ready</p>
+          <h2 style="position:fixed;left:40px;top:200px">Summary Title</h2>
           <div id="out"></div>
           <script>
             document.getElementById('go').onclick = async () => {
@@ -104,6 +106,13 @@ describe("chrome-cdp live headless integration", async () => {
       const elements = locRes.data?.elements as Array<{ cx: number; cy: number; text: string }>;
       assert.ok(elements.length >= 1);
       assert.equal(elements[0]?.text, "Submit");
+      const strongRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "PAY-42" } });
+      const strongEls = strongRes.data?.elements as Array<{ tag: string; text: string }>;
+      assert.equal(strongEls[0]?.tag, "strong");
+      assert.equal(strongEls[0]?.text, "PAY-42");
+      const h2Res = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "Summary Title" } });
+      const h2Els = h2Res.data?.elements as Array<{ tag: string }>;
+      assert.equal(h2Els[0]?.tag, "h2");
 
       const shot = await plugin.screenshot(device.id);
       assert.equal(shot.ok, true);
@@ -163,6 +172,8 @@ describe("chrome-cdp live headless integration", async () => {
       const frameKinds = new Set<string>();
       const jsonEvents: Array<Record<string, unknown>> = [];
       let clientResizeSeen = false;
+      let streamClosedByAbort = false;
+      const openAbort = new AbortController();
       const stream = await plugin.openStream(device.id, {
         sendBinary(frame) {
           const decoded = decodeFrameHeader(frame);
@@ -172,8 +183,10 @@ describe("chrome-cdp live headless integration", async () => {
         sendJson(msg) {
           jsonEvents.push(msg);
         },
-        close() {},
-      });
+        close() {
+          streamClosedByAbort = true;
+        },
+      }, { signal: openAbort.signal });
       const deadline = Date.now() + 5_000;
       while ((!frameKinds.has("session") || !frameKinds.has("jpeg")) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 100));
@@ -181,6 +194,10 @@ describe("chrome-cdp live headless integration", async () => {
       assert.ok(frameKinds.has("session"));
       assert.ok(frameKinds.has("jpeg"));
       assert.ok(jsonEvents.some((e) => e.type === "generation" && typeof e.generation === "number"));
+      // Post-startup signal abort must NOT tear down an active stream.
+      openAbort.abort();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(streamClosedByAbort, false);
 
       // Immediate unsubscribe must not trigger close/error.
       let ghostError = false;
@@ -221,6 +238,25 @@ describe("chrome-cdp live headless integration", async () => {
       const reloadedStore = await new BrowserInstanceStore(tmpDir).list();
       assert.equal(reloadedStore[0]?.viewportWidth, 1440);
       assert.equal(reloadedStore[0]?.viewportHeight, 900);
+
+      // URL change must immediately broadcast generation JSON with new currentUrl.
+      const nav2Res = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/page2` } });
+      assert.equal(nav2Res.ok, true);
+      assert.ok(jsonEvents.some((e) => e.type === "generation" && e.currentUrl === `${baseUrl}/page2`));
+
+      // clear_network_log resets captured HTTP entries.
+      const beforeClear = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: {} });
+      assert.ok(Number(beforeClear.data?.count ?? 0) >= 1);
+      const cleared = await plugin.callTool(device.id, "chrome-cdp", "clear_network_log", { args: {} });
+      assert.equal(cleared.ok, true);
+      assert.equal((await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: {} })).data?.count, 0);
+
+      // Re-populate via navigation, then verify about:blank auto-clears logs.
+      await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/page2` } });
+      assert.ok(Number((await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: {} })).data?.count ?? 0) >= 1);
+      await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: "about:blank" } });
+      assert.equal((await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: {} })).data?.count, 0);
+
       await stream.close();
 
       await plugin.releaseLease(device.id);

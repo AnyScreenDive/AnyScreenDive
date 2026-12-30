@@ -45,7 +45,7 @@ export function DeviceDetail({
   const defaultSplitRatio =
     device && (device.pluginId === "chrome-cdp" || device.pluginId === "vnc-remote-desktop" || device.platform.toLowerCase() === "web" || device.platform.toLowerCase() === "desktop")
       ? 0.6
-      : 0.44;
+      : 0.33;
   const [activeDetailTab, setActiveDetailTab] = useState<DetailTab>("ai");
   const [browserSplitRatio, setBrowserSplitRatio] = useState(defaultSplitRatio);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
@@ -76,7 +76,7 @@ export function DeviceDetail({
       device.pluginId === "vnc-remote-desktop" ||
       device.platform.toLowerCase() === "web" ||
       device.platform.toLowerCase() === "desktop";
-    setBrowserSplitRatio(isLandscape ? 0.6 : 0.44);
+    setBrowserSplitRatio(isLandscape ? 0.6 : 0.33);
   }, [device?.pluginId, device?.platform]);
   const skillSeqRef = useRef(0);
   const userRequestedNewSessionRef = useRef(false);
@@ -328,7 +328,7 @@ export function DeviceDetail({
       el.setPointerCapture(pid);
     } catch {}
     const onMove = (ev: PointerEvent) => {
-      setBrowserSplitRatio(Math.max(0.36, Math.min(0.68, startVal + (ev.clientX - startX) / totalW)));
+      setBrowserSplitRatio(Math.max(0.26, Math.min(0.68, startVal + (ev.clientX - startX) / totalW)));
     };
     const cleanup = () => {
       setIsDraggingSplit(false);
@@ -373,7 +373,7 @@ export function DeviceDetail({
   return (
     <div ref={containerRef} className="wb-detail-layout flex-1 min-h-0 flex overflow-hidden bg-wb-canvas">
       <div
-        className="flex flex-col h-full min-w-[320px] shrink-0 overflow-hidden bg-wb-canvas"
+        className="flex flex-col h-full min-w-[260px] shrink-0 overflow-hidden bg-wb-canvas"
         style={{ width: `${Math.round(browserSplitRatio * 100)}%` }}
       >
         {isBrowser ? (
@@ -418,7 +418,7 @@ export function DeviceDetail({
           if (e.key === "ArrowLeft") {
             e.preventDefault();
             userDraggedSplitRef.current = true;
-            setBrowserSplitRatio((r) => Math.max(0.36, Number((r - step).toFixed(3))));
+            setBrowserSplitRatio((r) => Math.max(0.26, Number((r - step).toFixed(3))));
           } else if (e.key === "ArrowRight") {
             e.preventDefault();
             userDraggedSplitRef.current = true;
@@ -429,7 +429,7 @@ export function DeviceDetail({
         tabIndex={0}
         aria-orientation="vertical"
         aria-label={t("viewport.resizeSplitPane", "Resize viewport and workspace")}
-        aria-valuemin={36}
+        aria-valuemin={26}
         aria-valuemax={68}
         aria-valuenow={Math.round(browserSplitRatio * 100)}
       />

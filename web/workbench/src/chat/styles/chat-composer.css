@@ -3,11 +3,10 @@
 @layer chat {
   /* === Thread Viewport, Composer Dock & Scroll-to-Bottom Pill === */
   .thread-viewport { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 20px 28px 16px; contain: layout style; }
-  .msg-user-wrap, .assistant-turn:not(.is-streaming), .msg-assistant-wrap, .run-card {
+  .msg-user-wrap, .msg-assistant-wrap {
     content-visibility: auto; contain-intrinsic-size: auto 120px;
   }
-  .run-card { contain-intrinsic-size: auto 440px; }
-  .assistant-turn.is-streaming, .run-card.is-live { content-visibility: visible; contain-intrinsic-size: none; }
+  .assistant-turn, .run-card { content-visibility: visible; contain-intrinsic-size: none; }
 
   .composer-dock {
     position: relative; z-index: 30; padding: 10px 28px 16px; contain: layout style;

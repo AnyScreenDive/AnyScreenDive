@@ -210,16 +210,24 @@ export function applyAgUiEventToState(
   if (type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
     const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
     const prev = msg.text ?? "";
-    // Insert a paragraph break when streaming resumes right after a tool call boundary (#251).
-    const needGap =
-      msg.turnPhase === "calling_tool" &&
-      prev.length > 0 &&
-      !/\s$/.test(prev) &&
-      ev.delta.length > 0 &&
-      !/^\s/.test(ev.delta);
-    const delta = needGap ? `\n\n${ev.delta}` : ev.delta;
+    const afterTool = Boolean(msg.needsParagraphBreak || msg.turnPhase === "calling_tool");
+    let delta = ev.delta;
+    if (afterTool && prev.length > 0 && !prev.endsWith("\n\n") && delta.length > 0) {
+      const stripped = delta.replace(/^[ \t]+/, "");
+      if (stripped.length > 0 && !stripped.startsWith("\n\n")) {
+        delta = prev.endsWith("\n") ? (stripped.startsWith("\n") ? stripped : `\n${stripped}`) : `\n\n${stripped}`;
+      }
+    }
+    const clearBreak = delta.trim().length > 0 ? false : msg.needsParagraphBreak;
     return {
-      state: applyMicroPatch(state, { messageUpsert: { ...msg, text: `${prev}${delta}`, turnPhase: "streaming" } }),
+      state: applyMicroPatch(state, {
+        messageUpsert: {
+          ...msg,
+          text: `${prev}${delta}`,
+          turnPhase: "streaming",
+          needsParagraphBreak: clearBreak,
+        },
+      }),
       activeAssistantMsgId: msgId,
       delta: { messageId: msg.id, textDelta: delta, turnPhase: "streaming" },
     };
@@ -233,9 +241,14 @@ export function applyAgUiEventToState(
       argsSummary: String(ev.argsSummary ?? ""),
       status: "running",
       category: (ev.category as SwiftToolCallItem["category"]) ?? null,
+      startedAtMs: nowMs,
     };
     return {
-      state: applyMicroPatch(state, { fields: { isRunning: true, activeTurnPhase: "calling_tool" }, toolCallUpsert: { messageId: msg.id, toolCall: tc } }),
+      state: applyMicroPatch(state, {
+        fields: { isRunning: true, activeTurnPhase: "calling_tool" },
+        messageUpsert: { ...msg, turnPhase: "calling_tool", needsParagraphBreak: true },
+        toolCallUpsert: { messageId: msg.id, toolCall: tc },
+      }),
       activeAssistantMsgId: msgId,
     };
   }
@@ -270,15 +283,23 @@ export function applyAgUiEventToState(
       }),
       status: ev.ok === false ? "error" : "done",
       outputPreview: typeof ev.content === "string" ? ev.content : existing?.outputPreview ?? null,
-      elapsedMs: typeof ev.elapsedMs === "number" ? ev.elapsedMs : existing?.elapsedMs,
+      finishedAtMs: nowMs,
+      elapsedMs:
+        typeof ev.elapsedMs === "number"
+          ? ev.elapsedMs
+          : typeof existing?.elapsedMs === "number"
+            ? existing.elapsedMs
+            : typeof existing?.startedAtMs === "number"
+              ? Math.max(0, nowMs - existing.startedAtMs)
+              : undefined,
       ...(typeof ev.mediaUrl === "string" ? { mediaUrl: ev.mediaUrl } : {}),
       ...(runCard ? { runCard } : {}),
     };
     return {
       state: applyMicroPatch(ensured.state, {
         ...(runCard
-          ? { messageUpsert: { ...ensured.msg, turnPhase: "calling_tool", runCard: ensured.msg.runCard ?? runCard } }
-          : { messageUpsert: { ...ensured.msg, turnPhase: "calling_tool" } }),
+          ? { messageUpsert: { ...ensured.msg, turnPhase: "calling_tool", needsParagraphBreak: true, runCard: ensured.msg.runCard ?? runCard } }
+          : { messageUpsert: { ...ensured.msg, turnPhase: "calling_tool", needsParagraphBreak: true } }),
         toolCallUpsert: { messageId: ensured.msg.id, toolCall: nextToolCall },
       }),
       activeAssistantMsgId: ensured.msgId,
@@ -287,7 +308,19 @@ export function applyAgUiEventToState(
   if (type === "RUN_FINISHED" || type === "RUN_ERROR") {
     const m = activeAssistantMsgId ? inputState.messages.find((x) => x.id === activeAssistantMsgId) : null;
     const errText = type === "RUN_ERROR" ? String(ev.message ?? "Run failed") : undefined;
-    const next = m ? applyMicroPatch(inputState, { messageUpsert: { ...m, turnPhase: type === "RUN_ERROR" ? "error" : "idle" } }) : inputState;
+    const usageRec = asRec(ev.usage);
+    const durationMs = typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs) ? ev.durationMs : undefined;
+    const next = m
+      ? applyMicroPatch(inputState, {
+          messageUpsert: {
+            ...m,
+            turnPhase: type === "RUN_ERROR" ? "error" : "idle",
+            needsParagraphBreak: false,
+            ...(durationMs !== undefined ? { turnDurationMs: durationMs } : {}),
+            ...(usageRec ? { tokenUsage: usageRec as unknown as SwiftChatMessage["tokenUsage"] } : {}),
+          },
+        })
+      : inputState;
     return {
       state: { ...next, isRunning: false, activeTurnPhase: type === "RUN_ERROR" ? "error" : "idle" },
       activeAssistantMsgId: null,

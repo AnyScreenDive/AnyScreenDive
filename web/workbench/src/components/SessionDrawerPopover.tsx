@@ -140,7 +140,7 @@ export function SessionDrawerPopover({
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger
-        className="wb-mac-select-trigger is-compact wb-session-select-trigger !min-w-[28px] @[480px]:!min-w-[64px] shrink"
+        className="wb-mac-select-trigger is-compact wb-session-select-trigger !min-w-[28px] @[480px]:!min-w-[88px] max-w-[180px] shrink-0"
         data-session-select="true"
         data-value={activeSessionId}
         aria-label={t("sessions.switchAria", "Switch session")}

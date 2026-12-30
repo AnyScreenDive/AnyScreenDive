@@ -28,7 +28,8 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
   const thinkingChip = cluster.thinking?.text
     ? (thinkingDur ? pick(`Thought ${thinkingDur}`, `已思考 ${thinkingDur}`) : pick("Thought", "已思考"))
     : null;
-  const elapsed = formatDurationMs(cluster.totalMs > 0 ? cluster.totalMs : null);
+  const spanMs = cluster.wallMs && cluster.wallMs > 0 ? cluster.wallMs : cluster.totalMs;
+  const elapsed = formatDurationMs(spanMs > 0 ? spanMs : null);
   const allChips = useMemo(() => {
     const list: Array<{ key: string; className: string; label: string }> = [];
     if (thinkingChip) list.push({ key: "thinking", className: "process-chip is-thinking tabular", label: thinkingChip });

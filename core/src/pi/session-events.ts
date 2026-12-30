@@ -213,7 +213,17 @@ export class TurnEventAccumulator {
     if (errMsg) {
       this.emitAgUi(AGUI_EVENT_TYPES.RUN_ERROR, { threadId, runId, message: String(errMsg) }, tid);
     } else {
-      this.emitAgUi(AGUI_EVENT_TYPES.RUN_FINISHED, { threadId, runId, result: { text, thinking, ...metrics } }, tid);
+      this.emitAgUi(
+        AGUI_EVENT_TYPES.RUN_FINISHED,
+        {
+          threadId,
+          runId,
+          durationMs: turnDurationMs,
+          ...(tokenUsage ? { usage: tokenUsage } : {}),
+          result: { text, thinking, ...metrics },
+        },
+        tid,
+      );
     }
     this.emitAgUi(
       AGUI_EVENT_TYPES.STATE_SNAPSHOT,
@@ -263,6 +273,19 @@ export class TurnEventAccumulator {
           this.state.textMsgId = `msg-${this.turnSeq}-${this.msgSeq}`;
           this.emitAgUi(AGUI_EVENT_TYPES.TEXT_MESSAGE_START, { messageId: this.state.textMsgId, role: "assistant" });
           this.emitSnapshot("streaming", null);
+          if (this.state.text.length > 0 && !this.state.text.endsWith("\n\n")) {
+            const trailingNl = this.state.text.endsWith("\n") ? 1 : 0;
+            const leadingNl = deltaEv.delta.startsWith("\n\n") ? 2 : deltaEv.delta.startsWith("\n") ? 1 : 0;
+            const needed = Math.max(0, 2 - trailingNl - leadingNl);
+            if (needed > 0) {
+              const sep = "\n".repeat(needed);
+              this.state.text += sep;
+              this.emitAgUi(AGUI_EVENT_TYPES.TEXT_MESSAGE_CONTENT, {
+                messageId: this.state.textMsgId,
+                delta: sep,
+              });
+            }
+          }
         }
         this.state.text += deltaEv.delta;
         this.emitAgUi(AGUI_EVENT_TYPES.TEXT_MESSAGE_CONTENT, {

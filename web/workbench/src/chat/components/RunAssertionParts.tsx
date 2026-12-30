@@ -1,5 +1,6 @@
 import { ChevronDown, Pause, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { chatPick } from "../lib/chatI18n";
 import { cx } from "../lib/ui";
 import {
   formatCompactTime, getSourceTimelineSec, hasMaskedMultiKeyPointFailure,
@@ -58,12 +59,12 @@ export const safeSetCurrentTime = (el: HTMLVideoElement, sec: number): boolean =
 };
 
 const STATUS_META = {
-  inconclusive: { cls: "assert-badge is-inconclusive", label: "无法判定" },
-  fail: { cls: "assert-badge is-fail", label: "未通过" },
-  pass: { cls: "assert-badge is-pass", label: "通过" },
-  skipped: { cls: "assert-badge is-skip", label: "已跳过" },
-  unexecuted: { cls: "assert-badge is-skip", label: "未执行" },
-  exempt: { cls: "assert-badge is-skip", label: "免审" },
+  inconclusive: { cls: "assert-badge is-inconclusive", get label() { return chatPick("Inconclusive", "无法判定"); } },
+  fail: { cls: "assert-badge is-fail", get label() { return chatPick("Fail", "未通过"); } },
+  pass: { cls: "assert-badge is-pass", get label() { return chatPick("Pass", "通过"); } },
+  skipped: { cls: "assert-badge is-skip", get label() { return chatPick("Skipped", "已跳过"); } },
+  unexecuted: { cls: "assert-badge is-skip", get label() { return chatPick("Not run", "未执行"); } },
+  exempt: { cls: "assert-badge is-skip", get label() { return chatPick("Exempt", "免审"); } },
 } as const;
 
 export const assertStatusMeta = (stage: SwiftStageItem) => STATUS_META[resolveStageVerdict(stage)];
@@ -122,15 +123,15 @@ export function EvidenceAssertionRow(p: EvidenceRowProps) {
         </div>
         <div className="flex items-center gap-[5px] shrink-0 flex-wrap justify-end">
           {p.segmentIndex != null && p.segmentIndex > 1 && (
-            <span className="assert-segment-tag tabular" title={p.segmentLabel || `续段 ${p.segmentIndex}`}>
-              续段 {p.segmentIndex}
+            <span className="assert-segment-tag tabular" title={p.segmentLabel || chatPick(`Segment ${p.segmentIndex}`, `续段 ${p.segmentIndex}`)}>
+              {chatPick(`Seg ${p.segmentIndex}`, `续段 ${p.segmentIndex}`)}
             </span>
           )}
           {interactive && (
             p.isRetryTarget ? (
-              <span className="assert-segment-tag inline-flex items-center gap-[3px]" title="点击切换到补跑录屏">
+              <span className="assert-segment-tag inline-flex items-center gap-[3px]" title={chatPick("Switch to retry recording", "点击切换到补跑录屏")}>
                 <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
-                <span>补跑</span>
+                <span>{chatPick("Retry", "补跑")}</span>
               </span>
             ) : p.targetSec !== null ? (
               <span className="assert-time-chip inline-flex items-center gap-[3px] tabular">
@@ -140,7 +141,7 @@ export function EvidenceAssertionRow(p: EvidenceRowProps) {
             ) : (
               <span className="assert-time-chip inline-flex items-center gap-[3px]">
                 <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
-                <span>关键帧</span>
+                <span>{chatPick("Keyframe", "关键帧")}</span>
               </span>
             )
           )}
@@ -150,28 +151,28 @@ export function EvidenceAssertionRow(p: EvidenceRowProps) {
               className="text-[10px] font-semibold px-1.5 py-[1.5px] rounded-full bg-(--warn-pill-bg) text-chat-orange whitespace-nowrap"
               title={p.reviewReason || undefined}
             >
-              终审→{p.reviewDiffLabel}
+              {chatPick(`Final → ${p.reviewDiffLabel}`, `终审→${p.reviewDiffLabel}`)}
             </span>
           )}
         </div>
       </div>
-      {p.observed && <div className="pl-[11px] text-[11px] leading-[1.38] text-chat-tertiary">所见：{p.observed}</div>}
+      {p.observed && <div className="pl-[11px] text-[11px] leading-[1.38] text-chat-tertiary">{chatPick(`Observed: ${p.observed}`, `所见：${p.observed}`)}</div>}
       {p.reasonText && (
         <div className={cx("pl-[11px] assert-item-reason", p.isInconclusive && "is-inconclusive")}>
           <RichEditorialText text={p.reasonText} size="xs" muted={!p.isFailed && !p.isInconclusive} danger={p.isFailed} />
         </div>
       )}
       {hasDiff && p.reviewReason && (
-        <div className="pl-[11px] text-[11px] leading-[1.4] text-chat-orange font-medium">终审：{p.reviewReason}</div>
+        <div className="pl-[11px] text-[11px] leading-[1.4] text-chat-orange font-medium">{chatPick(`Final review: ${p.reviewReason}`, `终审：${p.reviewReason}`)}</div>
       )}
     </>
   );
   if (!interactive) return <div className={cls}>{content}</div>;
   const title = p.isRetryTarget
-    ? "切换到补跑录屏播放"
+    ? chatPick("Switch to retry recording", "切换到补跑录屏播放")
     : p.targetSec !== null
-      ? `跳转到视频 ${p.targetSec.toFixed(2)}s`
-      : "查看对应关键帧";
+      ? chatPick(`Seek video to ${p.targetSec.toFixed(2)}s`, `跳转到视频 ${p.targetSec.toFixed(2)}s`)
+      : chatPick("View keyframe", "查看对应关键帧");
   return (
     <button type="button" className={cls} title={title} onClick={() => p.onSeek(p.rowKey, p.stageIndex, p.targetSec, p.frameUrl)}>
       {content}
@@ -205,11 +206,11 @@ export function buildAssertionEntries(params: {
     const meta = assertStatusMeta(st);
     const diff = Boolean(rev && !rev.agrees);
     const diffLbl = diff && rev
-      ? (isInconclusiveVerdict(rev.verdict) ? "无法判定" : rev.reviewedPassed ? "通过" : "未通过")
+      ? (isInconclusiveVerdict(rev.verdict) ? chatPick("Inconclusive", "无法判定") : rev.reviewedPassed ? chatPick("Pass", "通过") : chatPick("Fail", "未通过"))
       : null;
     return (
       <EvidenceAssertionRow
-        key={rowKey} rowKey={rowKey} stageTag={`阶段 ${st.index}`} stageIndex={st.index}
+        key={rowKey} rowKey={rowKey} stageTag={chatPick(`Stage ${st.index}`, `阶段 ${st.index}`)} stageIndex={st.index}
         segmentIndex={st.segmentIndex} segmentLabel={st.segmentLabel} bodyText={st.assertText?.trim() || st.act}
         badgeCls={meta.cls} badgeLabel={meta.label} statusTone={statusTone} isNonExecutable={isNonExecutable}
         isFailed={verdict === "fail"} isInconclusive={verdict === "inconclusive"}
@@ -233,14 +234,14 @@ export function buildAssertionEntries(params: {
     const diff = Boolean(rev && !rev.agrees);
     return (
       <EvidenceAssertionRow
-        key={rowKey} rowKey={rowKey} stageTag={`阶段 ${st.index}.${kp.index}`} stageIndex={st.index}
+        key={rowKey} rowKey={rowKey} stageTag={chatPick(`Stage ${st.index}.${kp.index}`, `阶段 ${st.index}.${kp.index}`)} stageIndex={st.index}
         segmentIndex={st.segmentIndex} segmentLabel={st.segmentLabel} bodyText={kp.point}
         badgeCls={inc ? "assert-badge is-inconclusive" : kp.ok ? "assert-badge is-pass" : "assert-badge is-fail"}
-        badgeLabel={inc ? "无法判定" : kp.ok ? "通过" : "未通过"}
+        badgeLabel={inc ? chatPick("Inconclusive", "无法判定") : kp.ok ? chatPick("Pass", "通过") : chatPick("Fail", "未通过")}
         statusTone={inc ? "inconclusive" : kp.ok ? "pass" : "fail"}
         isFailed={!kp.ok && !inc} isInconclusive={inc}
         observed={kp.observed?.trim() && kp.observed.trim() !== kp.evidence.trim() ? kp.observed : null}
-        reasonText={kp.evidence} reviewDiffLabel={diff && rev ? (rev.reviewedPassed ? "通过" : "未通过") : null}
+        reasonText={kp.evidence} reviewDiffLabel={diff && rev ? (rev.reviewedPassed ? chatPick("Pass", "通过") : chatPick("Fail", "未通过")) : null}
         reviewReason={diff ? rev?.reason : null} isActive={activeRowKey === rowKey} canSeek={canSeek}
         targetSec={resolveKeyPointTargetSec(st, kp, src)} frameUrl={kp.frameURLString ?? st.frameURLString ?? null}
         isRetryTarget={src?.kind === "retry"} onSeek={onSeek}
@@ -255,8 +256,8 @@ export function buildAssertionEntries(params: {
       const maskedInc = resolveStageVerdict(st) === "inconclusive" && !st.keyPoints.some(isKeyPointInconclusive);
       if (hasMaskedMultiKeyPointFailure(st) || maskedInc || Boolean(rev && !rev.agrees && !rev.keyPointReviews?.length)) {
         const fb = maskedInc
-          ? "当前条件不足，无法判定"
-          : hasMaskedMultiKeyPointFailure(st) ? "阶段断言核验未通过" : undefined;
+          ? chatPick("Insufficient evidence to judge", "当前条件不足，无法判定")
+          : hasMaskedMultiKeyPointFailure(st) ? chatPick("Stage assertion failed", "阶段断言核验未通过") : undefined;
         attentionEntries.push({ key: `stage-fail:${st.index}`, node: mkStage(`stage-fail:${st.index}`, st, rev, src, fb) });
       }
       const kpRevs = new Map((rev?.keyPointReviews ?? []).map((r) => [r.index, r]));
@@ -291,7 +292,7 @@ export function RunVideoControlsBar({
         className="run-video-scrub"
         onClick={onScrub}
         role="slider"
-        aria-label="回放进度"
+        aria-label={chatPick("Playback progress", "回放进度")}
         aria-valuemin={0}
         aria-valuemax={Math.round(displayDuration)}
         aria-valuenow={Math.round(currentTimeSec)}
@@ -303,8 +304,8 @@ export function RunVideoControlsBar({
           type="button"
           className="run-video-play-btn"
           onClick={onTogglePlay}
-          aria-label={isPlaying ? "暂停" : "播放"}
-          title={isPlaying ? "暂停" : "播放"}
+          aria-label={isPlaying ? chatPick("Pause", "暂停") : chatPick("Play", "播放")}
+          title={isPlaying ? chatPick("Pause", "暂停") : chatPick("Play", "播放")}
         >
           {isPlaying
             ? <Pause size={10} fill="currentColor" aria-hidden="true" />
@@ -380,20 +381,20 @@ export function RunAssertionListPanel(props: {
   return (
     <div className="assert-panel min-w-0 flex flex-col gap-[9px] bg-chat-surface border border-chat-border rounded-[11px] px-3 py-[11px]">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <span className="text-[12.5px] font-semibold text-chat-text">断言结果</span>
+        <span className="text-[12.5px] font-semibold text-chat-text">{chatPick("Assertions", "断言结果")}</span>
         {isZeroStageCrash ? (
           <span className={cx("assert-chip", card.status === "interrupted" ? "is-skip" : "is-fail")}>
-            {card.status === "interrupted" ? "启动中断" : "启动失败"}
+            {card.status === "interrupted" ? chatPick("Startup interrupted", "启动中断") : chatPick("Startup failed", "启动失败")}
           </span>
         ) : noExplicitChips ? (
-          <span className="assert-chip is-skip tabular">纯动作 · {card.stagesPassed}/{card.totalStages} 步到位</span>
+          <span className="assert-chip is-skip tabular">{chatPick(`Actions only · ${card.stagesPassed}/${card.totalStages} steps`, `纯动作 · ${card.stagesPassed}/${card.totalStages} 步到位`)}</span>
         ) : (
           <div className="flex gap-[5px] flex-wrap">
-            {counts.passedCount > 0 && <span className="assert-chip is-pass tabular">通过 {counts.passedCount}</span>}
-            {counts.inconclusiveCount > 0 && <span className="assert-chip is-inconclusive tabular">无法判定 {counts.inconclusiveCount}</span>}
-            {counts.failedCount > 0 && <span className="assert-chip is-fail tabular">未通过 {counts.failedCount}</span>}
-            {counts.skippedCount > 0 && <span className="assert-chip is-skip tabular">未执行 {counts.skippedCount}</span>}
-            {counts.exemptCount > 0 && <span className="assert-chip is-skip tabular">免审 {counts.exemptCount}</span>}
+            {counts.passedCount > 0 && <span className="assert-chip is-pass tabular">{chatPick(`Pass ${counts.passedCount}`, `通过 ${counts.passedCount}`)}</span>}
+            {counts.inconclusiveCount > 0 && <span className="assert-chip is-inconclusive tabular">{chatPick(`Inconclusive ${counts.inconclusiveCount}`, `无法判定 ${counts.inconclusiveCount}`)}</span>}
+            {counts.failedCount > 0 && <span className="assert-chip is-fail tabular">{chatPick(`Fail ${counts.failedCount}`, `未通过 ${counts.failedCount}`)}</span>}
+            {counts.skippedCount > 0 && <span className="assert-chip is-skip tabular">{chatPick(`Not run ${counts.skippedCount}`, `未执行 ${counts.skippedCount}`)}</span>}
+            {counts.exemptCount > 0 && <span className="assert-chip is-skip tabular">{chatPick(`Exempt ${counts.exemptCount}`, `免审 ${counts.exemptCount}`)}</span>}
           </div>
         )}
       </div>
@@ -403,7 +404,7 @@ export function RunAssertionListPanel(props: {
         onScroll={updateScrollFade}
       >
         {abortedBeforeFirst ? (
-          <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">前置阶段失败，后续 {card.stages.length} 个步骤未执行</div>
+          <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">{chatPick(`Earlier stage failed; ${card.stages.length} remaining step(s) did not run.`, `前置阶段失败，后续 ${card.stages.length} 个步骤未执行`)}</div>
         ) : displayRows.length > 0 ? (
           <>
             {attentionEntries.map((e) => e.node)}
@@ -417,7 +418,7 @@ export function RunAssertionListPanel(props: {
                     }
                   >
                     <span className="w-[6.5px] h-[6.5px] rounded-full bg-current shrink-0" aria-hidden="true" />
-                    <span className="tabular">全部 {passedEntries.length} 项断言已通过</span>
+                    <span className="tabular">{chatPick(`All ${passedEntries.length} assertions passed`, `全部 ${passedEntries.length} 项断言已通过`)}</span>
                   </div>
                 )}
                 <button
@@ -428,8 +429,8 @@ export function RunAssertionListPanel(props: {
                 >
                   <span>
                     {showPassedRows
-                      ? `收起已通过的 ${passedEntries.length} 项断言`
-                      : `展开已通过的 ${passedEntries.length} 项断言`}
+                      ? chatPick(`Hide ${passedEntries.length} passed assertions`, `收起已通过的 ${passedEntries.length} 项断言`)
+                      : chatPick(`Show ${passedEntries.length} passed assertions`, `展开已通过的 ${passedEntries.length} 项断言`)}
                   </span>
                   <ChevronDown
                     className={cx("tool-call-chevron", showPassedRows && "is-open")}
@@ -445,10 +446,10 @@ export function RunAssertionListPanel(props: {
         ) : (
           <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">
             {isRunCardInconclusive(card)
-              ? "存在环境或前置条件阻塞，当前结果无法判定"
+              ? chatPick("Blocked by environment or prerequisite; outcome inconclusive.", "存在环境或前置条件阻塞，当前结果无法判定")
               : isZeroStageCrash
-                ? (card.status === "interrupted" ? "执行已中断，未产生步骤断言" : "执行启动失败，未产生步骤断言")
-                : `全部 ${card.totalStages} 个执行步骤已到位，无显式断言项`}
+                ? (card.status === "interrupted" ? chatPick("Run interrupted before assertions.", "执行已中断，未产生步骤断言") : chatPick("Run failed to start before assertions.", "执行启动失败，未产生步骤断言"))
+                : chatPick(`All ${card.totalStages} step(s) completed with no explicit assertions.`, `全部 ${card.totalStages} 个执行步骤已到位，无显式断言项`)}
           </div>
         )}
         {toolNotes.map((st) => {
@@ -462,19 +463,19 @@ export function RunAssertionListPanel(props: {
             <>
               <span className="assert-stage tabular">
                 <span className="assert-status-dot is-neutral" aria-hidden="true" />
-                <span>阶段 {st.index}</span>
+                <span>{chatPick(`Stage ${st.index}`, `阶段 ${st.index}`)}</span>
               </span>
               <span className="flex-1 min-w-0 break-words">{st.auditReason}</span>
               {st.segmentIndex != null && st.segmentIndex > 1 && (
-                <span className="assert-segment-tag tabular" title={st.segmentLabel || `续段 ${st.segmentIndex}`}>
-                  续段 {st.segmentIndex}
+                <span className="assert-segment-tag tabular" title={st.segmentLabel || chatPick(`Segment ${st.segmentIndex}`, `续段 ${st.segmentIndex}`)}>
+                  {chatPick(`Seg ${st.segmentIndex}`, `续段 ${st.segmentIndex}`)}
                 </span>
               )}
               {interactive && (
                 isRetry ? (
                   <span className="assert-segment-tag inline-flex items-center gap-[3px]">
                     <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
-                    <span>补跑</span>
+                    <span>{chatPick("Retry", "补跑")}</span>
                   </span>
                 ) : sec !== null ? (
                   <span className="assert-time-chip inline-flex items-center gap-[3px] tabular">
@@ -484,7 +485,7 @@ export function RunAssertionListPanel(props: {
                 ) : (
                   <span className="assert-time-chip inline-flex items-center gap-[3px]">
                     <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
-                    <span>关键帧</span>
+                    <span>{chatPick("Keyframe", "关键帧")}</span>
                   </span>
                 )
               )}
@@ -492,8 +493,8 @@ export function RunAssertionListPanel(props: {
           );
           const cls = cx("assert-tool-note", interactive ? "is-clickable" : "is-static cursor-default", activeRowKey === key && "is-active");
           const title = isRetry
-            ? "切换到补跑录屏播放"
-            : sec !== null ? `跳转到视频 ${sec.toFixed(2)}s` : "查看对应关键帧";
+            ? chatPick("Switch to retry recording", "切换到补跑录屏播放")
+            : sec !== null ? chatPick(`Seek video to ${sec.toFixed(2)}s`, `跳转到视频 ${sec.toFixed(2)}s`) : chatPick("View keyframe", "查看对应关键帧");
           return interactive ? (
             <button key={key} type="button" className={cls} onClick={() => onSeek(key, st.index, sec, frameUrl)} title={title}>
               {inner}
@@ -526,7 +527,7 @@ export function RunVideoSourceSwitcher({
     <div
       className="run-video-switcher inline-flex items-center gap-0.5 p-0.5 max-w-full rounded-lg bg-chat-pill border border-chat-border overflow-x-auto"
       role="tablist"
-      aria-label="切换录屏片段"
+      aria-label={chatPick("Switch recording clip", "切换录屏片段")}
       onClick={(e) => e.stopPropagation()}
     >
       {sources.map((src) => {

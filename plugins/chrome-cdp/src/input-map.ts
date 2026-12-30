@@ -196,6 +196,9 @@ export function mapDeviceInputToCdp(
       ];
     }
     case "scroll": {
+      const dx = Number.isFinite(event.deltaX) ? Math.trunc(event.deltaX) : 0;
+      const dy = Number.isFinite(event.deltaY) ? Math.trunc(event.deltaY) : 0;
+      if (dx === 0 && dy === 0) return [];
       const { x, y } = mapNormalizedToCssPoint(event.x, event.y, w, h);
       return [
         {
@@ -205,8 +208,8 @@ export function mapDeviceInputToCdp(
             type: "mouseWheel",
             x,
             y,
-            deltaX: Number.isFinite(event.deltaX) ? event.deltaX : 0,
-            deltaY: Number.isFinite(event.deltaY) ? event.deltaY : 0,
+            deltaX: dx,
+            deltaY: dy,
           },
         },
       ];

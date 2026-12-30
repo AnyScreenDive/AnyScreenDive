@@ -1,4 +1,4 @@
-import { chatPick } from "./chatI18n";
+import { chatPick } from "./chatI18n.ts";
 import type { SwiftChatMessage, SwiftRunCard, SwiftToolCallItem } from "../types";
 
 export type ProcessIntentKind =
@@ -11,7 +11,7 @@ export interface ProcessIntentChip { kind: ProcessIntentKind; count: number; lab
 export interface ProcessThinkingInfo { text: string; durationMs?: number | null }
 export interface ProcessCluster {
   id: string; items: SwiftToolCallItem[]; chips: ProcessIntentChip[]; mediaItems: ProcessMediaItem[];
-  totalMs: number; thinking: ProcessThinkingInfo | null; mergedSubRunIds?: string[];
+  totalMs: number; wallMs?: number; thinking: ProcessThinkingInfo | null; mergedSubRunIds?: string[];
   hasRunning?: boolean; hasError?: boolean; errorCount?: number; runningCount?: number;
   activeLabel?: string | null; runningKinds?: ProcessIntentKind[];
 }
@@ -257,6 +257,8 @@ function buildCluster(
   const mergedIds: string[] = [];
   const runningKinds: ProcessIntentKind[] = [];
   let toolMs = 0;
+  let minStartMs = Number.POSITIVE_INFINITY;
+  let maxEndMs = 0;
   let shotSeq = 0;
   let runningCount = 0;
   let errorCount = 0;
@@ -279,6 +281,13 @@ function buildCluster(
     }
     counts.set(kind, (counts.get(kind) ?? 0) + 1);
     if (typeof item.elapsedMs === "number" && Number.isFinite(item.elapsedMs) && item.elapsedMs > 0) toolMs += item.elapsedMs;
+    if (typeof item.startedAtMs === "number" && Number.isFinite(item.startedAtMs) && item.startedAtMs > 0) {
+      minStartMs = Math.min(minStartMs, item.startedAtMs);
+      const endMs = typeof item.finishedAtMs === "number" && Number.isFinite(item.finishedAtMs) && item.finishedAtMs >= item.startedAtMs
+        ? item.finishedAtMs
+        : item.startedAtMs + (typeof item.elapsedMs === "number" && item.elapsedMs > 0 ? item.elapsedMs : 0);
+      maxEndMs = Math.max(maxEndMs, endMs);
+    }
     const url = item.mediaUrl?.trim();
     if (url && !seen.has(url)) {
       seen.add(url);
@@ -291,6 +300,7 @@ function buildCluster(
     }
   }
   const thinkMs = typeof thinking?.durationMs === "number" && Number.isFinite(thinking.durationMs) && thinking.durationMs > 0 ? thinking.durationMs : 0;
+  const wallMs = Number.isFinite(minStartMs) && maxEndMs >= minStartMs ? maxEndMs - minStartMs : 0;
   return {
     id: items.length ? `cluster-${items[0].id}` : "cluster-thinking-only", items,
     chips: order.map((k) => {
@@ -302,7 +312,7 @@ function buildCluster(
           : formatIntentChipLabel(k, count, deviceKind);
       return { kind: k, count, label };
     }),
-    mediaItems, totalMs: toolMs + thinkMs, thinking, hasRunning: runningCount > 0, hasError: errorCount > 0,
+    mediaItems, totalMs: wallMs > 0 ? wallMs : toolMs + thinkMs, ...(wallMs > 0 ? { wallMs } : {}), thinking, hasRunning: runningCount > 0, hasError: errorCount > 0,
     errorCount, runningCount,
     activeLabel: runningCount > 0 && lastRunning ? formatRunningIntentLabel(lastRunning, deviceKind) : null,
     runningKinds, ...(mergedIds.length ? { mergedSubRunIds: mergedIds } : {}),

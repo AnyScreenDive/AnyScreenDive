@@ -259,13 +259,16 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
       );
     },
 
-    async openStream(deviceId: DeviceId, sink: OspStreamSink): Promise<OspStreamSession> {
+    async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
       const session = getOrCreateSession(deviceId);
-      const unsubscribe = session.subscribe({
-        onBinaryFrame: (frame) => sink.sendBinary(frame),
-        onJsonEvent: (event) => sink.sendJson(event),
-        onError: (code, reason) => sink.close(code, reason),
-      });
+      const unsubscribe = session.subscribe(
+        {
+          onBinaryFrame: (frame) => sink.sendBinary(frame),
+          onJsonEvent: (event) => sink.sendJson(event),
+          onError: (code, reason) => sink.close(code, reason),
+        },
+        options?.signal,
+      );
       return {
         async handleInput(event, options) {
           await session.dispatchInput([event], { signal: options?.signal });

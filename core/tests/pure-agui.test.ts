@@ -22,6 +22,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { formatBridgedToolResultContent, formatSkydiveResultSummary } from "../src/pi/pure-output-trim.ts";
 import { buildSystemPrompt } from "../src/pi/prompt.ts";
 import { normalizePromptImages } from "../src/pi/pure-context-images.ts";
+import { GlobalSessionIndex } from "../src/pi/global-session-index.ts";
 import { TurnEventAccumulator } from "../src/pi/session-events.ts";
 import {
   classifyToolCategory,
@@ -342,4 +343,126 @@ test("writeUiProjectionAtomic stores compact JSON and deleteSessionArtifacts rem
     await rm(dir, { recursive: true, force: true });
     await rm(media, { recursive: true, force: true });
   }
+});
+
+test("GlobalSessionIndex merges bound Pi UUID jsonl into owning session entry", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-idx-dedupe-"));
+  try {
+    const uuidName = "2026-12-31T00-00-00Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
+    const uuidPath = path.join(dir, uuidName);
+    await writeFile(uuidPath, '{"type":"message","message":"orphan"}\n', "utf8");
+    await writeUiProjectionAtomic(dir, {
+      schemaVersion: 2,
+      sessionId: "sess-owner",
+      deviceKey: "chrome-cdp:d1",
+      title: "Owner session",
+      messages: [createPersistedMessage("user", { text: "hello" })],
+      lastOriginalUserPrompt: "hello",
+      modelId: "deepseek-chat",
+      thinkingLevel: "high",
+      pendingQuestion: null,
+      followUpQueue: [],
+      contextWindowState: null,
+      jsonlPath: uuidPath,
+      updatedAtMs: Date.now(),
+    });
+    const idx = new GlobalSessionIndex(dir);
+    const first = await idx.scan();
+    assert.equal(first.length, 1);
+    assert.equal(first[0]?.sessionId, "sess-owner");
+    assert.equal(first[0]?.jsonlPath, uuidPath);
+    const second = await idx.scan();
+    assert.equal(second.length, 1);
+    assert.equal(second[0]?.sessionId, "sess-owner");
+
+    // Basename match when moved/relocated to another directory path.
+    const movedDir = await mkdtemp(path.join(os.tmpdir(), "asd-idx-base-"));
+    try {
+      const movedJsonl = path.join(movedDir, uuidName);
+      await writeFile(movedJsonl, '{"type":"message","message":"moved"}\n', "utf8");
+      await writeUiProjectionAtomic(movedDir, {
+        schemaVersion: 2,
+        sessionId: "sess-moved",
+        deviceKey: "chrome-cdp:d1",
+        title: "Moved session",
+        messages: [createPersistedMessage("user", { text: "hi" })],
+        lastOriginalUserPrompt: "hi",
+        modelId: "deepseek-chat",
+        thinkingLevel: "high",
+        pendingQuestion: null,
+        followUpQueue: [],
+        contextWindowState: null,
+        jsonlPath: `/old/root/${uuidName}`,
+        updatedAtMs: Date.now(),
+      });
+      const moved = await new GlobalSessionIndex(movedDir).scan();
+      assert.equal(moved.length, 1);
+      assert.equal(moved[0]?.sessionId, "sess-moved");
+      assert.equal(moved[0]?.jsonlPath, movedJsonl);
+    } finally {
+      await rm(movedDir, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("TurnEventAccumulator inserts paragraph break after closeText and emits usage/durationMs on RUN_FINISHED", () => {
+  const emitted: Array<Record<string, unknown>> = [];
+  const acc = new TurnEventAccumulator({
+    getThreadId: () => "sess-fmt",
+    emit: (p) => emitted.push(p),
+    emitStatus: () => {},
+    onTurnFinalized: () => {},
+    onCompactionEnd: () => {},
+  });
+  acc.beginTurn("turn-fmt");
+  acc.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "First step." } });
+  acc.handleSessionEvent({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "run_skydive_case", args: { prompt: "go" } });
+  acc.handleSessionEvent({
+    type: "tool_execution_end",
+    toolCallId: "tc-1",
+    toolName: "run_skydive_case",
+    isError: false,
+    result: { content: [{ type: "text", text: "done" }], details: {} },
+  });
+  acc.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "## Verdict: pass" } });
+  acc.handleSessionEvent({
+    type: "message_end",
+    message: { role: "assistant", usage: { prompt_tokens: 120, completion_tokens: 30, cache_read_input_tokens: 40 } },
+  });
+  acc.handleSessionEvent({ type: "agent_end" });
+
+  const deltas = emitted
+    .filter((e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "TEXT_MESSAGE_CONTENT")
+    .map((e) => String((e.event as Record<string, unknown>).delta));
+  assert.deepEqual(deltas, ["First step.", "\n\n", "## Verdict: pass"]);
+
+  const turnEnd = emitted.find((e) => e.type === "turn_end");
+  assert.equal(turnEnd?.text, "First step.\n\n## Verdict: pass");
+
+  const runFinished = emitted.find(
+    (e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "RUN_FINISHED",
+  )?.event as Record<string, unknown> | undefined;
+  assert.deepEqual(runFinished?.usage, { input: 120, output: 30, cached: 40 });
+  assert.equal(typeof runFinished?.durationMs, "number");
+  assert.ok((runFinished?.durationMs as number) >= 0);
+
+  // Verify no double paragraph break when previous text already ends with "\n\n".
+  const emitted2: Array<Record<string, unknown>> = [];
+  const acc2 = new TurnEventAccumulator({
+    getThreadId: () => "sess-fmt2",
+    emit: (p) => emitted2.push(p),
+    emitStatus: () => {},
+    onTurnFinalized: () => {},
+    onCompactionEnd: () => {},
+  });
+  acc2.beginTurn("turn-fmt2");
+  acc2.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Done.\n\n" } });
+  acc2.handleSessionEvent({ type: "tool_execution_start", toolCallId: "tc-2", toolName: "read", args: {} });
+  acc2.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Next" } });
+  const deltas2 = emitted2
+    .filter((e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "TEXT_MESSAGE_CONTENT")
+    .map((e) => String((e.event as Record<string, unknown>).delta));
+  assert.deepEqual(deltas2, ["Done.\n\n", "Next"]);
 });

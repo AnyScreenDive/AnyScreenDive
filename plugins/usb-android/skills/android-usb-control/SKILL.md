@@ -7,6 +7,12 @@ description: Operate USB and wireless ADB Android devices via deterministic tool
 
 This skill applies only to devices managed by the `usb-android` OSP v1 plugin on macOS, Linux, and Windows.
 
+## Execution Routing Rule (Golden Rule)
+
+- Default to calling `run_skydive_case` **ONCE** for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion. Set `hasWriteAction: true` when the task mutates state, and never automatically retry a write task.
+- Use direct `device_control` / `osp_*` tool calls **only** when the user explicitly forbids `run_skydive_case` or for a single-step deterministic diagnostic, setup/cleanup, or screenshot call.
+- Never use `bash` to search or hunt for screenshots on disk.
+
 ## Deterministic Tools
 
 Prefer the deterministic `usb-android` tools over tapping through launcher icons or typing shell commands:
