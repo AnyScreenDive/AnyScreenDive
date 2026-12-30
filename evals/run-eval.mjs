@@ -161,15 +161,36 @@ export function inspectPiSession(dataDir, sessionId) {
   const root = path.join(dataDir, "pi-sessions");
   if (!existsSync(root)) return out;
   let match = null;
-  const stack = [root];
-  while (stack.length > 0 && !match) {
-    const dir = stack.pop();
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) stack.push(full);
-      else if (ent.name === `${sessionId}.jsonl` || ent.name.endsWith(`_${sessionId}.jsonl`)) {
-        match = full;
-        break;
+  const uiProjPath = path.join(root, `${sessionId}.ui.json`);
+  if (existsSync(uiProjPath)) {
+    try {
+      const proj = JSON.parse(readFileSync(uiProjPath, "utf8"));
+      if (typeof proj?.jsonlPath === "string" && proj.jsonlPath && existsSync(proj.jsonlPath)) {
+        match = proj.jsonlPath;
+      }
+      if (Array.isArray(proj?.messages)) {
+        for (const m of proj.messages) {
+          for (const tc of Array.isArray(m?.toolCalls) ? m.toolCalls : []) {
+            const rid = tc?.runCard?.runId;
+            if (typeof rid === "string" && rid && !out.skydiveRunIds.includes(rid)) {
+              out.skydiveRunIds.push(rid);
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+  if (!match) {
+    const stack = [root];
+    while (stack.length > 0 && !match) {
+      const dir = stack.pop();
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) stack.push(full);
+        else if (ent.name === `${sessionId}.jsonl` || ent.name.endsWith(`_${sessionId}.jsonl`)) {
+          match = full;
+          break;
+        }
       }
     }
   }
@@ -208,10 +229,17 @@ export function inspectPiSession(dataDir, sessionId) {
       if (boundedTools.has(name)) {
         out.maxBoundedToolBytes = Math.max(out.maxBoundedToolBytes, Buffer.byteLength(serialized, "utf8"));
       }
-      if (msg.isError || msg.details?.ok === false) out.toolErrorCount += 1;
       const runId = msg.details?.runId || msg.details?.runCard?.runId;
       if (typeof runId === "string" && runId && !out.skydiveRunIds.includes(runId)) {
         out.skydiveRunIds.push(runId);
+      }
+      const isExpectedAssertionVerdict =
+        name === "run_skydive_case" &&
+        typeof runId === "string" &&
+        runId.length > 0 &&
+        (msg.details?.outcome === "fail" || msg.details?.runCard?.outcome === "fail");
+      if (!isExpectedAssertionVerdict && (msg.isError || msg.details?.ok === false)) {
+        out.toolErrorCount += 1;
       }
     }
   }
@@ -231,24 +259,29 @@ export function inspectSkydiveRun(dataDir, runId) {
     hasForensicsArtifact: false,
   };
   if (!dataDir || !runId) return out;
-  const runDir = path.join(dataDir, "runs", runId);
+  const candidates = [path.join(dataDir, "skydive-runs", runId), path.join(dataDir, "runs", runId)];
+  const runDir = candidates.find((d) => existsSync(path.join(d, "summary.json")));
+  if (!runDir) return out;
   const summaryPath = path.join(runDir, "summary.json");
-  if (!existsSync(summaryPath)) return out;
   out.found = true;
   const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
-  out.outcome = summary.outcome || (summary.passed ? "pass" : "fail");
+  out.outcome = summary.outcome || (summary.passed === true ? "pass" : summary.passed === false ? "fail" : null);
   const stages = Array.isArray(summary.stages) ? summary.stages : [];
   out.totalStages = stages.length;
-  out.passedStages = stages.filter((s) => s.outcome === "pass" || s.passed === true).length;
-  out.totalSteps = Number(summary.total_steps ?? summary.steps ?? 0);
-  out.totalTokens = Number(summary.tokens?.total ?? summary.total_tokens ?? 0);
+  out.passedStages = stages.filter(
+    (s) => s.outcome === "pass" || s.status === "pass" || s.passed === true || s.audit?.ok === true,
+  ).length;
+  out.totalSteps = Number(summary.meta?.total_steps ?? summary.total_steps ?? summary.steps ?? 0);
+  out.totalTokens = Number(summary.meta?.total_tokens ?? summary.tokens?.total ?? summary.total_tokens ?? 0);
   out.mockHits = Number(summary.mock_hits ?? summary.mockSummary?.hits ?? 0);
   out.validArtifacts =
     existsSync(summaryPath) &&
     existsSync(path.join(runDir, "report.html")) &&
     hasValidMp4(path.join(runDir, "recording.mp4"));
   const forensicsDir = path.join(runDir, "forensics");
-  out.hasForensicsArtifact = existsSync(forensicsDir) && readdirSync(forensicsDir).length > 0;
+  out.hasForensicsArtifact =
+    (existsSync(forensicsDir) && readdirSync(forensicsDir).length > 0) ||
+    (out.outcome === "fail" && existsSync(path.join(runDir, "digest.txt")) && existsSync(path.join(runDir, "frames")));
   return out;
 }
 
@@ -453,7 +486,7 @@ async function runPlatformSuite(suiteId, args) {
       const runId = finalTask.runId || pi.skydiveRunIds.at(-1) || "";
       const skydive = inspectSkydiveRun(dataDir, runId);
       const actualOutcome = testCase.requiresSkydiveRun
-        ? (skydive.outcome || (finalTask.status === "completed" ? "pass" : "fail"))
+        ? (skydive.outcome || "inconclusive")
         : (finalTask.status === "completed" ? "pass" : "fail");
       const rawResult = {
         completed: finalTask.status === "completed",

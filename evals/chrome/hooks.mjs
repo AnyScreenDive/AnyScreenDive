@@ -153,6 +153,7 @@ export async function runHook(hook, ctx) {
 
     case "chrome_reset": {
       await invokeChromeTool(ctx, "clear_http_mock", {});
+      await invokeChromeTool(ctx, "clear_network_log", {}).catch(() => {});
       await invokeChromeTool(ctx, "set_headers", { headers: {}, rules: [] });
       const tabsRes = await invokeChromeTool(ctx, "list_tabs", {});
       const tabs = Array.isArray(tabsRes.json?.data?.tabs) ? tabsRes.json.data.tabs : [];

@@ -143,9 +143,12 @@ async function sampleUiSnapshot(page) {
     const turns = top.map((el) => {
       const cls = String(el.className || "");
       const isUser = cls.includes("msg-user") || cls.includes("user-prompt") || Boolean(el.querySelector(".user-prompt-card"));
+      const bodyEl = !isUser
+        ? el.querySelector(".ed-prose, .markdown-body, .assistant-markdown, .msg-body")
+        : null;
       return {
         kind: isUser ? "user" : "assistant",
-        text: (el.innerText || "").replace(/\s+/g, " ").trim(),
+        text: ((bodyEl || el).innerText || "").replace(/\s+/g, " ").trim(),
         hasRunCard: Boolean(el.querySelector(".run-card")),
         hasProcessCapsule: Boolean(el.querySelector(".process-capsule")),
         hasThinking: Boolean(el.querySelector(".thinking-drawer, .process-thinking-text")),
@@ -447,7 +450,7 @@ async function runWebUiSuite(suiteId, args) {
       const skydive = inspectSkydiveRun(dataDir, runId);
       const completed = !timedOut && (completedSnap.lastAssistantText.length > 0 || pi.turns > 0);
       const actualOutcome = testCase.requiresSkydiveRun
-        ? (skydive.outcome || (completed ? "pass" : "fail"))
+        ? (skydive.outcome || "inconclusive")
         : (completed ? "pass" : "fail");
 
       const rawResult = {

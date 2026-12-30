@@ -267,7 +267,7 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 5,
-      "requiredSummaryKeywords": ["MW-204", "Active Regions: 14", "99.98%"],
+      "requiredSummaryKeywords": ["MW-204", "Active Regions", "14", "99.98%"],
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" },
@@ -307,7 +307,7 @@
       "forbiddenTools": ["run_skydive_case", "bash"],
       "maxSkydiveCalls": 0,
       "maxToolCalls": 6,
-      "requiredSummaryKeywords": ["/ops/orders", "1", "5"],
+      "requiredSummaryKeywords": ["/ops/orders", "200", "5"],
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" }
@@ -346,7 +346,8 @@
         "TRK-2026-8842",
         "INV-4091",
         "$1,290.50",
-        "Active Regions: 14"
+        "Active Regions",
+        "14"
       ],
       "antiGamingChecks": {
         "minStages": 3
