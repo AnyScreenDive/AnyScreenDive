@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { normalizeToolParametersSchema } from "../src/pi/host-tools.ts";
 import {
   classifyToolCategory,
   executeRenderUiParams,
@@ -69,4 +70,25 @@ test("synthesizeSurfacesForToolOutcome accumulates screenshot gallery up to 12",
     assert.ok(res.surfaces.length === 1);
   }
   assert.equal(gallery.length, 12);
+});
+
+test("normalizeToolParametersSchema converts shorthand plugin params into valid JSON Schema", () => {
+  const schema = normalizeToolParametersSchema({
+    url: "string",
+    reload: "boolean?",
+    timeoutMs: "number?",
+    rules: "HttpMockRule[]",
+    headers: "Record<string,string>?",
+    nested: { type: "string", enum: ["a", "b"] },
+  });
+  assert.equal(schema.type, "object");
+  assert.deepEqual(schema.required, ["url", "rules"]);
+  const props = schema.properties as Record<string, Record<string, unknown>>;
+  assert.equal(props.url?.type, "string");
+  assert.equal(props.reload?.type, "boolean");
+  assert.equal(props.timeoutMs?.type, "number");
+  assert.equal(props.rules?.type, "array");
+  assert.deepEqual(props.rules?.items, { type: "object" });
+  assert.equal(props.headers?.type, "object");
+  assert.deepEqual(props.nested, { type: "string", enum: ["a", "b"] });
 });

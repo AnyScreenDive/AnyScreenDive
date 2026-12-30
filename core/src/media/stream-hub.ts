@@ -247,6 +247,9 @@ export class DeviceStreamHub {
       });
     } else if (decoded.type === "text") {
       await this.forwardJsonInput(pluginId, deviceId, { type: "text", text: decoded.text });
+    } else if (decoded.type === "keycode") {
+      const sysKey = ({ 3: "home", 4: "back", 66: "enter", 67: "backspace", 111: "escape", 187: "app_switch" } as const)[decoded.keycode];
+      if (sysKey) await this.forwardJsonInput(pluginId, deviceId, { type: "system_key", key: sysKey });
     }
   }
 

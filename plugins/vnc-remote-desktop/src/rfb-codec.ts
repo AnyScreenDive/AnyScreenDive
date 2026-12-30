@@ -6,9 +6,115 @@ export const RFB_ENCODINGS = {
   COPY_RECT: 1,
   TIGHT: 7,
   DESKTOP_SIZE: -223,
+  EXTENDED_DESKTOP_SIZE: -308,
   COMPRESS_LEVEL_6: -250,
   JPEG_QUALITY_8: -24,
 } as const;
+
+export const RFB_CLIENT_MSG = {
+  SET_PIXEL_FORMAT: 0,
+  SET_ENCODINGS: 2,
+  FRAMEBUFFER_UPDATE_REQUEST: 3,
+  KEY_EVENT: 4,
+  POINTER_EVENT: 5,
+  CLIENT_CUT_TEXT: 6,
+  SET_DESKTOP_SIZE: 251,
+} as const;
+
+export const DESKTOP_SIZE_BOUNDS = {
+  MIN_WIDTH: 320,
+  MAX_WIDTH: 3840,
+  MIN_HEIGHT: 240,
+  MAX_HEIGHT: 2160,
+} as const;
+
+export interface RfbScreenInfo {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  flags: number;
+}
+
+export interface ExtendedDesktopSizeRect {
+  reason: number;
+  status: number;
+  width: number;
+  height: number;
+  screens: RfbScreenInfo[];
+}
+
+export function clampDesktopSize(width: number, height: number): { width: number; height: number } {
+  const safeW = Number.isFinite(width) ? Math.round(width) : 1920;
+  const safeH = Number.isFinite(height) ? Math.round(height) : 1080;
+  return {
+    width: Math.max(DESKTOP_SIZE_BOUNDS.MIN_WIDTH, Math.min(DESKTOP_SIZE_BOUNDS.MAX_WIDTH, safeW)),
+    height: Math.max(DESKTOP_SIZE_BOUNDS.MIN_HEIGHT, Math.min(DESKTOP_SIZE_BOUNDS.MAX_HEIGHT, safeH)),
+  };
+}
+
+export function parseExtendedDesktopSizeBody(
+  reason: number,
+  status: number,
+  width: number,
+  height: number,
+  body: Uint8Array,
+): ExtendedDesktopSizeRect {
+  if (body.byteLength < 4) {
+    throw new Error(`ExtendedDesktopSize body too short: ${body.byteLength}`);
+  }
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const numScreens = view.getUint8(0);
+  const expectedLen = 4 + numScreens * 16;
+  if (body.byteLength < expectedLen) {
+    throw new Error(`ExtendedDesktopSize screen list truncated: got ${body.byteLength}, need ${expectedLen}`);
+  }
+  const screens: RfbScreenInfo[] = [];
+  for (let i = 0; i < numScreens; i++) {
+    const off = 4 + i * 16;
+    screens.push({
+      id: view.getUint32(off, false),
+      x: view.getUint16(off + 4, false),
+      y: view.getUint16(off + 6, false),
+      w: view.getUint16(off + 8, false),
+      h: view.getUint16(off + 10, false),
+      flags: view.getUint32(off + 12, false),
+    });
+  }
+  return { reason, status, width, height, screens };
+}
+
+export function encodeSetDesktopSizeMessage(
+  width: number,
+  height: number,
+  screens: readonly RfbScreenInfo[] = [],
+): Buffer {
+  const clamped = clampDesktopSize(width, height);
+  const list: RfbScreenInfo[] =
+    screens.length > 0
+      ? screens.map((s, idx) => (idx === 0 ? { ...s, x: 0, y: 0, w: clamped.width, h: clamped.height } : { ...s }))
+      : [{ id: 0, x: 0, y: 0, w: clamped.width, h: clamped.height, flags: 0 }];
+  const count = Math.min(255, list.length);
+  const buf = Buffer.alloc(8 + count * 16);
+  buf[0] = RFB_CLIENT_MSG.SET_DESKTOP_SIZE;
+  buf[1] = 0; // padding
+  buf.writeUInt16BE(clamped.width, 2);
+  buf.writeUInt16BE(clamped.height, 4);
+  buf[6] = count;
+  buf[7] = 0; // padding
+  for (let i = 0; i < count; i++) {
+    const s = list[i]!;
+    const off = 8 + i * 16;
+    buf.writeUInt32BE(s.id >>> 0, off);
+    buf.writeUInt16BE(s.x & 0xffff, off + 4);
+    buf.writeUInt16BE(s.y & 0xffff, off + 6);
+    buf.writeUInt16BE(s.w & 0xffff, off + 8);
+    buf.writeUInt16BE(s.h & 0xffff, off + 10);
+    buf.writeUInt32BE(s.flags >>> 0, off + 12);
+  }
+  return buf;
+}
 
 export const RFB_SECURITY = {
   INVALID: 0,

@@ -225,6 +225,7 @@ export async function executeMappedCdpInput(
   client: CdpClient,
   cmds: ReturnType<typeof import("./input-map.ts").mapDeviceInputToCdp>,
   signal?: AbortSignal,
+  onResize?: (width: number, height: number) => Promise<void>,
 ): Promise<boolean> {
   let dispatched = false;
   for (const cmd of cmds) {
@@ -239,6 +240,9 @@ export async function executeMappedCdpInput(
       dispatched = true;
     } else if (cmd.kind === "clipboard" && cmd.paste && cmd.text) {
       await client.Input.insertText({ text: cmd.text });
+      dispatched = true;
+    } else if (cmd.kind === "resize" && onResize) {
+      await onResize(cmd.width, cmd.height);
       dispatched = true;
     }
   }

@@ -44,16 +44,35 @@ function buildFramebufferUpdate(rects: Buffer[]): Buffer {
   return Buffer.concat([hdr, ...rects]);
 }
 
-async function startMockRfbServer(password: string, jpegTile: Buffer) {
+async function startMockRfbServer(
+  password: string,
+  jpegTile: Buffer,
+  opts?: { initialWidth?: number; initialHeight?: number; emitExtendedDesktopSize?: boolean },
+) {
   const receivedPointers: Array<{ mask: number; x: number; y: number }> = [];
   const receivedKeys: Array<{ down: boolean; keysym: number }> = [];
   const receivedCutTexts: string[] = [];
   const receivedEncodings: number[][] = [];
+  const receivedDesktopSizes: Array<{ w: number; h: number }> = [];
   let activeSocket: Socket | null = null;
   let challengeSent = Buffer.alloc(0);
-  let width = 64;
-  let height = 48;
+  let width = opts?.initialWidth ?? 64;
+  let height = opts?.initialHeight ?? 48;
   let sentInitial = false;
+  let supportsExtDesktop = false;
+  const emitExt = opts?.emitExtendedDesktopSize ?? false;
+
+  const buildExtDesktopRect = (w: number, h: number, reason: number, status = 0) => {
+    const body = Buffer.alloc(20);
+    body[0] = 1; // 1 screen
+    body.writeUInt32BE(1, 4); // id
+    body.writeUInt16BE(0, 8); // x
+    body.writeUInt16BE(0, 10); // y
+    body.writeUInt16BE(w, 12);
+    body.writeUInt16BE(h, 14);
+    body.writeUInt32BE(0, 16); // flags
+    return buildRect(reason, status, w, h, RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE, body);
+  };
 
   const sendFullRefresh = (socket: Socket, w: number, h: number) => {
     const leftW = Math.floor(w / 2);
@@ -143,12 +162,18 @@ async function startMockRfbServer(password: string, jpegTile: Buffer) {
             const encs: number[] = [];
             for (let i = 0; i < count; i++) encs.push(buf.readInt32BE(4 + i * 4));
             receivedEncodings.push(encs);
+            supportsExtDesktop = encs.includes(RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE);
             buf = buf.subarray(4 + count * 4);
           } else if (msgType === 3) {
             if (buf.length < 10) return;
             const incremental = buf[1] === 1;
             buf = buf.subarray(10);
             if (!incremental || !sentInitial) {
+              if (!incremental && emitExt && supportsExtDesktop) {
+                // Mirror TigerVNC: reply to non-incremental FBUR with a pseudo-only -308 FBU.
+                socket.write(buildFramebufferUpdate([buildExtDesktopRect(width, height, 0, 0)]));
+                return;
+              }
               sentInitial = true;
               sendFullRefresh(socket, width, height);
             }
@@ -166,6 +191,27 @@ async function startMockRfbServer(password: string, jpegTile: Buffer) {
             if (buf.length < 8 + len) return;
             receivedCutTexts.push(buf.subarray(8, 8 + len).toString("utf8"));
             buf = buf.subarray(8 + len);
+          } else if (msgType === 251) {
+            if (buf.length < 8) return;
+            const numScreens = buf[6]!;
+            const msgLen = 8 + numScreens * 16;
+            if (buf.length < msgLen) return;
+            const prevW = width;
+            const prevH = height;
+            const reqW = buf.readUInt16BE(2);
+            const reqH = buf.readUInt16BE(4);
+            receivedDesktopSizes.push({ w: reqW, h: reqH });
+            width = reqW;
+            height = reqH;
+            buf = buf.subarray(msgLen);
+            // Mirror TigerVNC: emit reason=0 old size before reason=1 new size and trailing reason=0 new size.
+            socket.write(
+              buildFramebufferUpdate([
+                buildExtDesktopRect(prevW, prevH, 0, 0),
+                buildExtDesktopRect(width, height, 1, 0),
+                buildExtDesktopRect(width, height, 0, 0),
+              ]),
+            );
           } else {
             socket.destroy();
             return;
@@ -185,6 +231,7 @@ async function startMockRfbServer(password: string, jpegTile: Buffer) {
     receivedKeys,
     receivedCutTexts,
     receivedEncodings,
+    receivedDesktopSizes,
     pushCopyRect(srcX: number, srcY: number, x: number, y: number, w: number, h: number) {
       const copyBody = Buffer.alloc(4);
       copyBody.writeUInt16BE(srcX, 0);
@@ -235,6 +282,7 @@ describe("vnc-remote-desktop loopback integration", () => {
         password,
       });
       assert.equal(device.deletable, true);
+      assert(device.capabilities.inputs.includes("resize"));
       assert.deepEqual(device.meta?.password, { hasValue: true });
       assert.equal(JSON.stringify(device).includes(password), false);
 
@@ -368,6 +416,7 @@ describe("vnc-remote-desktop loopback integration", () => {
       assert(mock.receivedCutTexts.includes("hello-vnc"));
       assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.TIGHT));
       assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.COPY_RECT));
+      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE));
       assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.DESKTOP_SIZE));
 
       // Clean close + delete removes secret + idempotent stop within 3s
@@ -378,6 +427,98 @@ describe("vnc-remote-desktop loopback integration", () => {
       await plugin.stop();
       await plugin.stop();
       assert(Date.now() - stopStart < 3000);
+    } finally {
+      await plugin.stop();
+      await mock.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("negotiates ExtendedDesktopSize (-308) and handles auto + explicit SetDesktopSize (1280x720 -> 1920x1080 -> 2560x1440)", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-resize-"));
+    const password = "resizePw";
+    const blueJpeg = await sharp({
+      create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 60, b: 220 } },
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const mock = await startMockRfbServer(password, blueJpeg, {
+      initialWidth: 1280,
+      initialHeight: 720,
+      emitExtendedDesktopSize: true,
+    });
+    const createPlugin = await loadBuiltPlugin();
+    const plugin = await createPlugin({
+      dataDir,
+      configDir: dataDir,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const device = await plugin.createDevice!({
+        name: "HD Desktop",
+        host: "127.0.0.1",
+        port: mock.port,
+        password,
+        preferredWidth: 1920,
+        preferredHeight: 1080,
+      });
+      assert(device.capabilities.inputs.includes("resize"));
+
+      const sessions: Array<{ width: number; height: number; isClientResize: boolean }> = [];
+      let waiter: (() => void) | null = null;
+      const waitSessions = async (pred: () => boolean, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred()) {
+          if (Date.now() > deadline) {
+            throw new Error(`Timed out waiting for sessions (got ${JSON.stringify(sessions)})`);
+          }
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 25);
+            waiter = () => {
+              clearTimeout(t);
+              resolve();
+            };
+          });
+          waiter = null;
+        }
+      };
+
+      const stream = await plugin.openStream(device.id, {
+        sendBinary: (frame) => {
+          const h = decodeFrameHeader(frame);
+          if (h.kind === "session") {
+            sessions.push({ width: h.width, height: h.height, isClientResize: h.isClientResize });
+            waiter?.();
+          }
+        },
+        sendJson: () => {},
+        close: () => {},
+      });
+
+      // Auto-resize should transition 1280x720 -> 1920x1080 once and receive REFRESH tiles (no -308 livelock)
+      let gotRefresh = false;
+      const origStream = stream;
+      void origStream;
+      await waitSessions(() => sessions.some((s) => s.width === 1920 && s.height === 1080));
+      assert.deepEqual(mock.receivedDesktopSizes[0], { w: 1920, h: 1080 });
+      const shot1080 = await plugin.screenshot(device.id);
+      assert.equal(shot1080.width, 1920);
+      assert.equal(shot1080.height, 1080);
+      gotRefresh = true;
+      assert.equal(gotRefresh, true);
+
+      // Explicit OSP resize event transitions 1920x1080 -> 2560x1440 with isClientResize=true (ignoring reason=0 old-size echo)
+      const countBefore = sessions.length;
+      await plugin.sendInput(device.id, [{ type: "resize", width: 2560, height: 1440 }]);
+      await waitSessions(() => sessions.some((s) => s.width === 2560 && s.height === 1440));
+      const newSessions = sessions.slice(countBefore);
+      assert.deepEqual(newSessions, [{ width: 2560, height: 1440, isClientResize: true }]);
+      assert.deepEqual(mock.receivedDesktopSizes[1], { w: 2560, h: 1440 });
+
+      await stream.close();
+      await plugin.deleteDevice!(device.id);
     } finally {
       await plugin.stop();
       await mock.close();

@@ -69,6 +69,15 @@ test("dirty-rect late joiner replays full REFRESH batch + delta, while synced vi
   const redundant = pushFrame(state, tile1, 50);
   const recipients = redundant.effects.filter((e) => e.type === "send").map((e) => e.viewerId);
   assert.deepEqual(recipients, ["v2"]);
+
+  // Client-initiated resize (0x81) clears tileLog, marks all viewers awaiting, and forwards 0x81 byte
+  const resized = pushFrame(redundant.nextState, encodeSessionPacket(2560, 1440, true), 60);
+  assert.equal(resized.nextState.width, 2560);
+  assert.equal(resized.nextState.height, 1440);
+  assert.equal(resized.nextState.tileLog.length, 0);
+  assert.equal(resized.nextState.viewers.v1.gate.phase, "awaiting");
+  assert.equal(resized.nextState.viewers.v2.gate.phase, "awaiting");
+  assert.equal(resized.effects.every((e) => e.type === "send" && e.packet[0] === 0x81), true);
 });
 
 test("tileLog truncation triggers awaiting + throttled request_keyframe", () => {

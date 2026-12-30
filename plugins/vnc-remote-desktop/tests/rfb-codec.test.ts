@@ -5,6 +5,7 @@ import { keyToKeySym, parseShortcut, systemKeyToKeySyms, textToKeySyms } from ".
 import {
   applyTightGradient,
   ByteQueue,
+  clampDesktopSize,
   coversFullFrame,
   decodeTightRect,
   encodeClientCutText,
@@ -12,7 +13,9 @@ import {
   encodeKeyEvent,
   encodePixelFormatMessage,
   encodePointerEvent,
+  encodeSetDesktopSizeMessage,
   isLoopbackHost,
+  parseExtendedDesktopSizeBody,
   readCompactLength,
   reverseBits,
   vncAuthResponse,
@@ -237,5 +240,62 @@ describe("KeySym mapping", () => {
     assert.deepEqual(systemKeyToKeySyms("app_switch"), [0xffe9, 0xff09]);
     assert.deepEqual(parseShortcut("Ctrl+Shift+T"), [0xffe3, 0xffe1, 0x54]);
     assert.deepEqual(parseShortcut("Alt+F4"), [0xffe9, 0xffc1]);
+  });
+});
+
+describe("ExtendedDesktopSize & SetDesktopSize", () => {
+  it("parses multi-screen ExtendedDesktopSize (-308) rects including non-zero error status", () => {
+    const body = Buffer.alloc(4 + 2 * 16);
+    body[0] = 2;
+    // Screen 0
+    body.writeUInt32BE(42, 4);
+    body.writeUInt16BE(0, 8);
+    body.writeUInt16BE(0, 10);
+    body.writeUInt16BE(1920, 12);
+    body.writeUInt16BE(1080, 14);
+    body.writeUInt32BE(0, 16);
+    // Screen 1
+    body.writeUInt32BE(99, 20);
+    body.writeUInt16BE(1920, 24);
+    body.writeUInt16BE(0, 26);
+    body.writeUInt16BE(1280, 28);
+    body.writeUInt16BE(720, 30);
+    body.writeUInt32BE(1, 32);
+
+    const parsed = parseExtendedDesktopSizeBody(1, 0, 3200, 1080, body);
+    assert.equal(parsed.reason, 1);
+    assert.equal(parsed.status, 0);
+    assert.equal(parsed.width, 3200);
+    assert.equal(parsed.height, 1080);
+    assert.deepEqual(parsed.screens, [
+      { id: 42, x: 0, y: 0, w: 1920, h: 1080, flags: 0 },
+      { id: 99, x: 1920, y: 0, w: 1280, h: 720, flags: 1 },
+    ]);
+
+    const errBody = Buffer.alloc(4);
+    errBody[0] = 0;
+    const errParsed = parseExtendedDesktopSizeBody(1, 3, 2560, 1440, errBody);
+    assert.equal(errParsed.status, 3);
+    assert.equal(errParsed.screens.length, 0);
+  });
+
+  it("encodes SetDesktopSize (251) clamping bounds and preserving screen IDs/flags", () => {
+    const msg = encodeSetDesktopSizeMessage(2560, 1440, [
+      { id: 7, x: 0, y: 0, w: 1280, h: 720, flags: 0x05 },
+      { id: 8, x: 1280, y: 0, w: 640, h: 480, flags: 0x02 },
+    ]);
+    assert.equal(msg[0], 251);
+    assert.equal(msg.readUInt16BE(2), 2560);
+    assert.equal(msg.readUInt16BE(4), 1440);
+    assert.equal(msg[6], 2);
+    assert.equal(msg.readUInt32BE(8), 7);
+    assert.equal(msg.readUInt16BE(16), 2560);
+    assert.equal(msg.readUInt16BE(18), 1440);
+    assert.equal(msg.readUInt32BE(20), 0x05);
+    assert.equal(msg.readUInt32BE(24), 8);
+    assert.equal(msg.readUInt16BE(32), 640);
+
+    assert.deepEqual(clampDesktopSize(100, 100), { width: 320, height: 240 });
+    assert.deepEqual(clampDesktopSize(9999, 9999), { width: 3840, height: 2160 });
   });
 });

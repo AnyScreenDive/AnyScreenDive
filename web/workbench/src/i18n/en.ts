@@ -116,6 +116,11 @@ export const en = {
     generationLabel: "gen {{gen}}",
     toggleToolsPane: "Toggle tools panel",
     staleGenerationError: "Target changed before input ran. Refreshing state.",
+    resizeLabel: "Resolution",
+    resize1080p: "1920×1080",
+    resize1440p: "2560×1440",
+    resizeFitWindow: "Fit Window",
+    resizeFailed: "Failed to resize viewport",
   },
   tools: {
     title: "Device tools",

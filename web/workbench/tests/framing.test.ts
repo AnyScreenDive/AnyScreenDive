@@ -13,6 +13,7 @@ import {
 import {
   ActivePointerTracker,
   BINARY_INPUT,
+  computeFitWindowSize,
   computeLetterboxRect,
   encodeKeyPacket,
   encodeScrollPacket,
@@ -124,5 +125,9 @@ describe("OSP v1 framing & H.264 helpers", () => {
     assert.equal(tracker.pointerMove(9, 0.5, 0.5), null);
     assert.equal(tracker.releaseAll().length, 1);
     assert.equal(tracker.releaseAll().length, 0);
+
+    assert.deepEqual(computeFitWindowSize(300, 200), { width: 640, height: 360 });
+    assert.deepEqual(computeFitWindowSize(1281, 723), { width: 1282, height: 724 });
+    assert.deepEqual(computeFitWindowSize(5000, 3000), { width: 3840, height: 2160 });
   });
 });

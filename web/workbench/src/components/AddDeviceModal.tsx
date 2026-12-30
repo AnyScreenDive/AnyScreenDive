@@ -160,7 +160,7 @@ export function AddDeviceModal() {
                   />
                 ) : field.type === "boolean" ? (
                   <div className="flex items-center justify-between py-0.5">
-                    <span className="text-[11.5px] text-wb-muted">{field.description ?? field.label}</span>
+                    <span className="text-[11.5px] text-wb-muted">{field.description ?? ""}</span>
                     <MacSwitch
                       checked={Boolean(values[field.key])}
                       onCheckedChange={(checked) => setFieldValue(field.key, checked)}

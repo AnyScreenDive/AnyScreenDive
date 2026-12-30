@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { decodeFrameHeader, encodeFramePacket, encodeSessionPacket } from "@anyscreendive/protocol";
 import { BrowserInstanceConfigSchema, normalizeBrowserUrl } from "../src/browser-discovery.ts";
-import { mapBinaryKeycodeToEvent, mapDeviceInputToCdp } from "../src/input-map.ts";
+import {
+  clampViewportSize,
+  computeScreencastSize,
+  mapBinaryKeycodeToEvent,
+  mapDeviceInputToCdp,
+  mapNormalizedToCssPoint,
+} from "../src/input-map.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 import { hasExactUserDataDirArg, parseSingletonLockTarget } from "../src/process-safety.ts";
 
@@ -24,6 +30,24 @@ describe("input mapping", () => {
     assert.deepEqual(mapDeviceInputToCdp({ type: "system_key", key: "back" }, 1000, 800), [{ kind: "history_back" }]);
     assert.deepEqual(mapDeviceInputToCdp({ type: "clipboard", text: "hi", paste: true }, 1000, 800), [{ kind: "clipboard", text: "hi", paste: true }]);
     assert.deepEqual(mapBinaryKeycodeToEvent(66), { type: "system_key", key: "enter" });
+    assert.deepEqual(mapDeviceInputToCdp({ type: "resize", width: 2560, height: 1440 }, 1920, 1080), [
+      { kind: "resize", width: 2560, height: 1440 },
+    ]);
+  });
+
+  it("maps normalized [0, 1] coords strictly to CSS logical pixels even at deviceScaleFactor=2", () => {
+    const parsed = BrowserInstanceConfigSchema.parse({ name: "Retina", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2 });
+    assert.equal(parsed.deviceScaleFactor, 2);
+    assert.equal(parsed.quality, 85);
+    assert.deepEqual(mapNormalizedToCssPoint(0.5, 0.25, parsed.viewportWidth, parsed.viewportHeight), { x: 960, y: 270 });
+    const click = mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.5, button: "left" }, 1920, 1080);
+    assert.deepEqual(click, [
+      { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 960, y: 540, button: "left", clickCount: 1, modifiers: 0 } },
+    ]);
+    assert.deepEqual(computeScreencastSize(1920, 1080, 2), { maxWidth: 2560, maxHeight: 1440 });
+    assert.deepEqual(computeScreencastSize(1920, 1080, 1), { maxWidth: 1920, maxHeight: 1080 });
+    assert.deepEqual(computeScreencastSize(1280, 720, 2), { maxWidth: 2560, maxHeight: 1440 });
+    assert.deepEqual(clampViewportSize(100, 9000), { width: 320, height: 2160 });
   });
 });
 
@@ -32,10 +56,15 @@ describe("browser config and process safety helpers", () => {
     assert.equal(normalizeBrowserUrl("127.0.0.1:8080"), "http://127.0.0.1:8080");
     assert.equal(normalizeBrowserUrl("example.org"), "https://example.org");
     assert.equal(normalizeBrowserUrl("about:blank"), "about:blank");
-    const parsed = BrowserInstanceConfigSchema.parse({ name: "Test Browser", viewportWidth: "1280", viewportHeight: "720" });
+    const parsed = BrowserInstanceConfigSchema.parse({ name: "Test Browser", viewportWidth: "1280", viewportHeight: "720", quality: "90", deviceScaleFactor: "1" });
     assert.equal(parsed.viewportWidth, 1280);
+    assert.equal(parsed.deviceScaleFactor, 1);
+    assert.equal(parsed.quality, 90);
     assert.equal(parsed.headless, true);
     assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "" }).success, false);
+    assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "Bad DSF", deviceScaleFactor: 3 }).success, false);
+    assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "Bad Quality", quality: 20 }).success, false);
+    assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "Bad Quality", quality: 101 }).success, false);
   });
 
   it("matches exact --user-data-dir path boundaries and parses SingletonLock targets", () => {

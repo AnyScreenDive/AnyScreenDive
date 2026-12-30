@@ -6,6 +6,7 @@ export type MappedCdpCommand =
   | { readonly kind: "cdp"; readonly method: string; readonly params: Record<string, unknown> }
   | { readonly kind: "history_back" }
   | { readonly kind: "clipboard"; readonly text: string; readonly paste: boolean }
+  | { readonly kind: "resize"; readonly width: number; readonly height: number }
   | { readonly kind: "noop" };
 
 const KEY_INFO: Record<string, { code: string; vk: number; text?: string }> = {
@@ -30,6 +31,47 @@ const KEY_INFO: Record<string, { code: string; vk: number; text?: string }> = {
 export function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+/**
+ * Maps normalized viewport coordinates (`[0, 1]`) strictly onto CSS logical pixels
+ * (`viewportWidth x viewportHeight`), never multiplying by `deviceScaleFactor`.
+ */
+export function mapNormalizedToCssPoint(
+  x: number,
+  y: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { x: number; y: number } {
+  return {
+    x: clamp01(x) * Math.max(1, viewportWidth),
+    y: clamp01(y) * Math.max(1, viewportHeight),
+  };
+}
+
+/** Computes screencast target pixel dimensions capped at 2560x1440 while preserving aspect ratio. */
+export function computeScreencastSize(
+  logicalWidth: number,
+  logicalHeight: number,
+  deviceScaleFactor: number,
+): { maxWidth: number; maxHeight: number } {
+  const dsf = deviceScaleFactor === 2 ? 2 : 1;
+  const physW = Math.max(1, Math.round(logicalWidth * dsf));
+  const physH = Math.max(1, Math.round(logicalHeight * dsf));
+  const scale = Math.min(1, 2560 / physW, 1440 / physH);
+  return {
+    maxWidth: Math.max(1, Math.round(physW * scale)),
+    maxHeight: Math.max(1, Math.round(physH * scale)),
+  };
+}
+
+export function clampViewportSize(width: number, height: number): { width: number; height: number } {
+  const w = Number.isFinite(width) ? Math.round(width) : 1920;
+  const h = Number.isFinite(height) ? Math.round(height) : 1080;
+  return {
+    width: Math.min(3840, Math.max(320, w)),
+    height: Math.min(2160, Math.max(240, h)),
+  };
 }
 
 export function modifiersBitmask(modifiers?: readonly InputModifier[]): number {
@@ -87,8 +129,7 @@ export function mapDeviceInputToCdp(
   const h = Math.max(1, viewportHeight);
   switch (event.type) {
     case "pointer": {
-      const x = clamp01(event.x) * w;
-      const y = clamp01(event.y) * h;
+      const { x, y } = mapNormalizedToCssPoint(event.x, event.y, w, h);
       if (event.action === "move" || event.action === "hover") {
         return [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, button: "none", modifiers: 0 } }];
       }
@@ -107,20 +148,22 @@ export function mapDeviceInputToCdp(
         },
       ];
     }
-    case "scroll":
+    case "scroll": {
+      const { x, y } = mapNormalizedToCssPoint(event.x, event.y, w, h);
       return [
         {
           kind: "cdp",
           method: "Input.dispatchMouseEvent",
           params: {
             type: "mouseWheel",
-            x: clamp01(event.x) * w,
-            y: clamp01(event.y) * h,
+            x,
+            y,
             deltaX: Number.isFinite(event.deltaX) ? event.deltaX : 0,
             deltaY: Number.isFinite(event.deltaY) ? event.deltaY : 0,
           },
         },
       ];
+    }
     case "text":
       return event.text ? [{ kind: "cdp", method: "Input.insertText", params: { text: event.text } }] : [];
     case "key": {
@@ -142,6 +185,10 @@ export function mapDeviceInputToCdp(
       return [{ kind: "noop" }];
     case "clipboard":
       return [{ kind: "clipboard", text: event.text, paste: event.paste !== false }];
+    case "resize": {
+      const clamped = clampViewportSize(event.width, event.height);
+      return [{ kind: "resize", width: clamped.width, height: clamped.height }];
+    }
   }
 }
 

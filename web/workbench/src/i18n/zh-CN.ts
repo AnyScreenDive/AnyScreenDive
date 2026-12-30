@@ -116,6 +116,11 @@ export const zhCN = {
     generationLabel: "代次 {{gen}}",
     toggleToolsPane: "切换工具面板",
     staleGenerationError: "目标页面已变化，操作已拒绝以防误点。",
+    resizeLabel: "分辨率",
+    resize1080p: "1920×1080",
+    resize1440p: "2560×1440",
+    resizeFitWindow: "适应窗口",
+    resizeFailed: "调整分辨率失败",
   },
   tools: {
     title: "设备工具",

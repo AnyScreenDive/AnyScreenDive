@@ -37,8 +37,6 @@ export function DevicesHome() {
   const [confirmRemove, setConfirmRemove] = useState<DeviceItemDTO | null>(null);
   const [removing, setRemoving] = useState(false);
 
-  const crudPlugins = plugins.filter(pluginSupportsCrud);
-
   const grouped = new Map<string, { plugin: PluginManifestDTO | null; items: DeviceItemDTO[] }>();
   for (const plugin of plugins) {
     grouped.set(plugin.pluginId, { plugin, items: [] });
@@ -93,17 +91,6 @@ export function DevicesHome() {
           <p className="m-0 text-[11.5px] text-wb-muted truncate">{t("devices.subtitle")}</p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {crudPlugins.map((plugin) => (
-            <button
-              key={plugin.pluginId}
-              type="button"
-              className="wb-pill-btn is-compact is-primary"
-              onClick={() => openAddDeviceModal(plugin)}
-            >
-              <Plus size={12.5} />
-              <span>{t("devices.addDeviceFor", { plugin: plugin.name })}</span>
-            </button>
-          ))}
           <MacTooltip content={t("common.refresh")}>
             <button
               type="button"
@@ -151,19 +138,7 @@ export function DevicesHome() {
 
                 <div className="wb-card">
                   {items.length === 0 ? (
-                    <div className="px-4 py-5 text-[12px] text-wb-muted flex items-center justify-between gap-2">
-                      <span>{t("devices.emptyTitle")}</span>
-                      {canAdd && plugin && (
-                        <button
-                          type="button"
-                          className="wb-pill-btn is-compact"
-                          onClick={() => openAddDeviceModal(plugin)}
-                        >
-                          <Plus size={12} />
-                          <span>{t("devices.addDevice")}</span>
-                        </button>
-                      )}
-                    </div>
+                    <div className="px-4 py-5 text-[12px] text-wb-muted">{t("devices.emptyTitle")}</div>
                   ) : (
                     items.map((device) => {
                       const online = device.state !== "offline";

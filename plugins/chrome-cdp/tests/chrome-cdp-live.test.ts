@@ -61,6 +61,9 @@ describe("chrome-cdp live headless integration", async () => {
         headless: true,
       });
       assert.equal(device.deletable, true);
+      assert.ok(device.capabilities.inputs.includes("resize"));
+      assert.equal(device.meta?.deviceScaleFactor, 2);
+      assert.equal(device.meta?.quality, 85);
       assert.equal((await plugin.listDevices()).length, 1);
 
       const lease = await plugin.lease(device.id, { ttlSeconds: 120 });
@@ -138,12 +141,15 @@ describe("chrome-cdp live headless integration", async () => {
       assert.equal(diag.ok, true);
       assert.equal(diag.data?.readyState, "complete");
 
-      // Stream check: must emit generation JSON + 0x80 Session + 0x10 JPEG frame.
+      // Stream check: must emit generation JSON + 0x80 Session + 0x10 JPEG frame + resize isClientResize: true.
       const frameKinds = new Set<string>();
       const jsonEvents: Array<Record<string, unknown>> = [];
+      let clientResizeSeen = false;
       const stream = await plugin.openStream(device.id, {
         sendBinary(frame) {
-          frameKinds.add(decodeFrameHeader(frame).kind);
+          const decoded = decodeFrameHeader(frame);
+          frameKinds.add(decoded.kind);
+          if (decoded.kind === "session" && decoded.isClientResize) clientResizeSeen = true;
         },
         sendJson(msg) {
           jsonEvents.push(msg);
@@ -157,6 +163,13 @@ describe("chrome-cdp live headless integration", async () => {
       assert.ok(frameKinds.has("session"));
       assert.ok(frameKinds.has("jpeg"));
       assert.ok(jsonEvents.some((e) => e.type === "generation" && typeof e.generation === "number"));
+
+      const resizeRes = await plugin.sendInput(device.id, [{ type: "resize", width: 1440, height: 900 }]);
+      assert.equal(resizeRes.ok, true);
+      assert.equal(clientResizeSeen, true);
+      const resizedShot = await plugin.screenshot(device.id);
+      assert.equal(resizedShot.meta?.logicalWidth, 1440);
+      assert.equal(resizedShot.meta?.logicalHeight, 900);
       await stream.close();
 
       await plugin.releaseLease(device.id);

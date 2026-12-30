@@ -62,7 +62,7 @@ export {
   urlMatchesPattern,
   WebNetworkState,
 } from "./web-network.ts";
-export { mapBinaryKeycodeToEvent, mapDeviceInputToCdp } from "./input-map.ts";
+export { clampViewportSize, computeScreencastSize, mapBinaryKeycodeToEvent, mapDeviceInputToCdp, mapNormalizedToCssPoint } from "./input-map.ts";
 export { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
 const PLUGIN_ID = parsePluginId("chrome-cdp");
@@ -80,14 +80,18 @@ function toDeviceDto(record: BrowserInstanceRecord, session: ChromeCdpSession | 
     capabilities: {
       platform: "web",
       codecs: ["jpeg"],
-      inputs: ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys"],
-      nativeWidth: session?.width ?? record.viewportWidth,
-      nativeHeight: session?.height ?? record.viewportHeight,
+      inputs: ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys", "resize"],
+      nativeWidth: session?.encodedWidth ?? record.viewportWidth,
+      nativeHeight: session?.encodedHeight ?? record.viewportHeight,
     },
     meta: {
       currentUrl: session?.url ?? record.lastURL,
       browserPath: record.browserPath,
       headless: record.headless,
+      logicalWidth: session?.width ?? record.viewportWidth,
+      logicalHeight: session?.height ?? record.viewportHeight,
+      deviceScaleFactor: record.deviceScaleFactor,
+      quality: record.quality,
       generation: session?.currentGeneration ?? 0,
     },
   };
@@ -115,6 +119,13 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
         initialUrl: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl },
         viewportWidth: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.viewportWidth },
         viewportHeight: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.viewportHeight },
+        deviceScaleFactor: {
+          type: INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.type,
+          enum: [...INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.enum],
+          default: INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.default,
+          title: INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.title,
+        },
+        quality: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.quality },
         headless: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.headless },
         browserPath: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.browserPath },
         profileDirectory: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.profileDirectory },

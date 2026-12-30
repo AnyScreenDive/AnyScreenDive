@@ -10,6 +10,7 @@ import {
 } from "./keysym-map.ts";
 import {
   ByteQueue,
+  clampDesktopSize,
   coversFullFrame,
   decodeTightRect,
   encodeClientCutText,
@@ -17,18 +18,21 @@ import {
   encodeKeyEvent,
   encodePixelFormatMessage,
   encodePointerEvent,
+  encodeSetDesktopSizeMessage,
   encodeSetEncodingsMessage,
   isLoopbackHost,
   MAX_RECT_DIM,
   MAX_RECT_PAYLOAD,
+  parseExtendedDesktopSizeBody,
   PersistentZlibStreams,
   RFB_ENCODINGS,
   RFB_SECURITY,
   type RfbRect,
+  type RfbScreenInfo,
   vncAuthResponse,
 } from "./rfb-codec.ts";
 
-export type { RfbRect } from "./rfb-codec.ts";
+export type { RfbRect, RfbScreenInfo } from "./rfb-codec.ts";
 export { isLoopbackHost, RFB_ENCODINGS, RFB_SECURITY } from "./rfb-codec.ts";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
@@ -52,10 +56,12 @@ export interface RfbClientOptions {
   password?: string;
   viewOnly?: boolean;
   securityHint?: string;
+  preferredWidth?: number;
+  preferredHeight?: number;
   connectTimeoutMs?: number;
   logger: RfbLogger;
   onUpdate: (update: RfbFramebufferUpdate) => void;
-  onResize: (width: number, height: number) => void;
+  onResize: (width: number, height: number, isClientResize: boolean) => void;
   onCutText?: (text: string) => void;
   onClose: (error?: Error) => void;
 }
@@ -82,6 +88,10 @@ export class RfbClient {
   private readonly writeQueue = new PQueue({ concurrency: 1 });
   private state: ConnectionState = { status: "idle" };
   private buttonMask = 0;
+  private supportsExtendedDesktopSize = false;
+  private screens: RfbScreenInfo[] = [];
+  private autoResizeAttempted = false;
+  private pendingClientResizeTarget: { width: number; height: number } | null = null;
   private readyPromise: Promise<void> | null = null;
   private resolveReady: (() => void) | null = null;
   private rejectReady: ((err: Error) => void) | null = null;
@@ -101,6 +111,10 @@ export class RfbClient {
 
   get isReady(): boolean {
     return this.state.status === "ready";
+  }
+
+  get canResizeDesktop(): boolean {
+    return this.supportsExtendedDesktopSize && !this.opts.viewOnly;
   }
 
   async connect(signal?: AbortSignal): Promise<{ width: number; height: number; desktopName: string }> {
@@ -165,6 +179,7 @@ export class RfbClient {
           RFB_ENCODINGS.TIGHT,
           RFB_ENCODINGS.COPY_RECT,
           RFB_ENCODINGS.RAW,
+          RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE,
           RFB_ENCODINGS.DESKTOP_SIZE,
           RFB_ENCODINGS.COMPRESS_LEVEL_6,
           RFB_ENCODINGS.JPEG_QUALITY_8,
@@ -275,6 +290,8 @@ export class RfbClient {
     const numRects = (await this.queue.readExact(3, signal)).readUInt16BE(1);
     const rects: RfbRect[] = [];
     let resized = false;
+    let sawExtDesktopSize = false;
+    let sawLegacyDesktopSize = false;
     let hasCopyRect = false;
 
     for (let i = 0; i < numRects; i++) {
@@ -285,10 +302,73 @@ export class RfbClient {
       const h = rh.readUInt16BE(6);
       const enc = rh.readInt32BE(8);
 
+      if (enc === RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE) {
+        const numScreensBuf = await this.queue.readExact(4, signal);
+        const numScreens = numScreensBuf[0]!;
+        const screenBytes = await this.queue.readExact(numScreens * 16, signal);
+        const body = Buffer.concat([numScreensBuf, screenBytes]);
+        const ext = parseExtendedDesktopSizeBody(x, y, w, h, body);
+        this.supportsExtendedDesktopSize = true;
+        sawExtDesktopSize = true;
+
+        if (ext.status !== 0) {
+          this.pendingClientResizeTarget = null;
+          this.opts.logger.warn(
+            `RFB ExtendedDesktopSize rejected (reason=${ext.reason}, status=${ext.status}, requested=${w}x${h})`,
+          );
+          continue;
+        }
+        if (ext.width === 0 || ext.height === 0 || ext.width > MAX_RECT_DIM || ext.height > MAX_RECT_DIM) {
+          throw new Error(`Invalid ExtendedDesktopSize dimensions: ${ext.width}x${ext.height}`);
+        }
+        this.screens = ext.screens;
+
+        const target = this.pendingClientResizeTarget;
+        const matchesTarget = target !== null && ext.width === target.width && ext.height === target.height;
+        const isClientResize = matchesTarget || (target !== null && ext.reason === 1);
+        const sizeChanged =
+          this.state.status === "ready" && (ext.width !== this.state.width || ext.height !== this.state.height);
+
+        // TigerVNC often echoes reason=0 with the old size before reason=1 with the new size.
+        // Only emit 0x80 when the size actually changes or the response matches our pending resize.
+        if (isClientResize || sizeChanged) {
+          if (isClientResize) this.pendingClientResizeTarget = null;
+          rects.length = 0;
+          hasCopyRect = false;
+          if (this.state.status === "ready") {
+            this.state.width = ext.width;
+            this.state.height = ext.height;
+            this.state.refreshPending = true;
+            this.state.awaitingInitial = false;
+            resized = true;
+          }
+          this.opts.onResize(ext.width, ext.height, isClientResize);
+        }
+
+        if (
+          !this.autoResizeAttempted &&
+          !this.opts.viewOnly &&
+          this.opts.preferredWidth !== undefined &&
+          this.opts.preferredHeight !== undefined
+        ) {
+          this.autoResizeAttempted = true;
+          const pref = clampDesktopSize(this.opts.preferredWidth, this.opts.preferredHeight);
+          if (ext.width !== pref.width || ext.height !== pref.height) {
+            void this.setDesktopSize(pref.width, pref.height, { isClientResize: false }).catch((err) => {
+              this.opts.logger.warn(`Auto SetDesktopSize(${pref.width}x${pref.height}) failed: ${String(err)}`);
+            });
+          }
+        }
+        continue;
+      }
+
       if (enc === RFB_ENCODINGS.DESKTOP_SIZE) {
         if (w === 0 || h === 0 || w > MAX_RECT_DIM || h > MAX_RECT_DIM) {
           throw new Error(`Invalid DesktopSize dimensions: ${w}x${h}`);
         }
+        const isClientResize = this.pendingClientResizeTarget !== null;
+        this.pendingClientResizeTarget = null;
+        sawLegacyDesktopSize = true;
         // Drop pre-resize drawable rects from the same message so they never paint on the new canvas.
         rects.length = 0;
         hasCopyRect = false;
@@ -299,7 +379,7 @@ export class RfbClient {
           this.state.awaitingInitial = false;
           resized = true;
         }
-        this.opts.onResize(w, h);
+        this.opts.onResize(w, h, isClientResize);
         continue;
       }
 
@@ -335,14 +415,16 @@ export class RfbClient {
     }
     if (rects.length > 0) this.opts.onUpdate({ rects, isRefresh });
 
+    // TigerVNC replies to FBUR(inc=false) with a pseudo-only ExtendedDesktopSize FBU (0 pixel rects).
+    // Sending inc=false again causes an infinite livelock; send inc=true so TigerVNC flushes the
+    // invalidated full framebuffer pixels on the very next FBU while keeping refreshPending=true.
+    const requestIncremental =
+      sawExtDesktopSize && rects.length === 0
+        ? true
+        : !(sawLegacyDesktopSize || resized || this.state.refreshPending);
+
     this.state.socket.write(
-      encodeFramebufferUpdateRequest(
-        0,
-        0,
-        this.state.width,
-        this.state.height,
-        !(resized || this.state.refreshPending),
-      ),
+      encodeFramebufferUpdateRequest(0, 0, this.state.width, this.state.height, requestIncremental),
     );
   }
 
@@ -490,6 +572,29 @@ export class RfbClient {
         socket.write(encodeKeyEvent(false, ctrl));
       }
     }, signal);
+  }
+
+  async setDesktopSize(
+    width: number,
+    height: number,
+    opts?: { isClientResize?: boolean; signal?: AbortSignal },
+  ): Promise<{ ok: boolean; width: number; height: number; reason?: string }> {
+    const target = clampDesktopSize(width, height);
+    if (opts?.signal?.aborted) {
+      throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("Resize aborted");
+    }
+    if (!this.supportsExtendedDesktopSize) {
+      const reason = "RFB server does not support ExtendedDesktopSize (-308)";
+      this.opts.logger.warn(reason);
+      return { ok: false, width: this.width, height: this.height, reason };
+    }
+    await this.enqueueWrite((socket) => {
+      if (opts?.isClientResize ?? true) {
+        this.pendingClientResizeTarget = target;
+      }
+      socket.write(encodeSetDesktopSizeMessage(target.width, target.height, this.screens));
+    }, opts?.signal);
+    return { ok: true, width: target.width, height: target.height };
   }
 
   private finishWithError(err: Error): void {

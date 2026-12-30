@@ -28,7 +28,7 @@ import {
   type ChromeTabInfo,
 } from "./cdp-targets.ts";
 import { buildLocateElementsJs, buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
-import { mapDeviceInputToCdp } from "./input-map.ts";
+import { clampViewportSize, computeScreencastSize, mapDeviceInputToCdp } from "./input-map.ts";
 import { parseImageDimensions } from "./jpeg-size.ts";
 import {
   buildManagedChromeLaunchArgs,
@@ -90,12 +90,19 @@ export class ChromeCdpSession {
   private currentUrl: string;
   private viewportWidth: number;
   private viewportHeight: number;
+  private frameWidth: number;
+  private frameHeight: number;
+  private readonly deviceScaleFactor: number;
+  private readonly quality: number;
   private lastJpeg: Uint8Array | null = null;
-  private lastAckMs = 0;
   private lastInputAtMs = 0;
   private screencastRunning = false;
+  private pendingResizeGuard: {
+    readonly prevWidth: number;
+    readonly prevHeight: number;
+    readonly expiresAtMs: number;
+  } | null = null;
   private tabs: ChromeTabInfo[] = [];
-  private ackTimer: ReturnType<typeof setTimeout> | null = null;
   private fetchEnabled = false;
 
   constructor(opts: {
@@ -113,12 +120,19 @@ export class ChromeCdpSession {
     this.currentUrl = opts.record.lastURL || "about:blank";
     this.viewportWidth = opts.record.viewportWidth;
     this.viewportHeight = opts.record.viewportHeight;
+    this.deviceScaleFactor = opts.record.deviceScaleFactor === 1 ? 1 : 2;
+    this.quality = Math.min(100, Math.max(40, Math.round(opts.record.quality || 85)));
+    const target = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
+    this.frameWidth = target.maxWidth;
+    this.frameHeight = target.maxHeight;
   }
 
   get currentGeneration(): number { return this.generation; }
   get url(): string { return this.currentUrl; }
   get width(): number { return this.viewportWidth; }
   get height(): number { return this.viewportHeight; }
+  get encodedWidth(): number { return this.frameWidth; }
+  get encodedHeight(): number { return this.frameHeight; }
   get isReady(): boolean { return this.state.phase === "ready" && this.client !== null; }
   get cdpPort(): number { return this.state.phase === "ready" ? this.state.cdpPort : 0; }
   get activeTargetId(): string | null { return this.state.phase === "ready" ? this.state.targetId : null; }
@@ -227,7 +241,12 @@ export class ChromeCdpSession {
       client.Runtime.enable(),
       client.Network.enable({}),
       client.Target.setDiscoverTargets({ discover: true }),
-      client.Emulation.setDeviceMetricsOverride({ width: this.viewportWidth, height: this.viewportHeight, deviceScaleFactor: 1, mobile: false }),
+      client.Emulation.setDeviceMetricsOverride({
+        width: this.viewportWidth,
+        height: this.viewportHeight,
+        deviceScaleFactor: this.deviceScaleFactor,
+        mobile: false,
+      }),
     ]);
     await this.syncFetchInterception();
     const list = await listDebuggableTabs(cdpPort, targetId);
@@ -235,7 +254,7 @@ export class ChromeCdpSession {
     if (targetUrl) this.applyUrl(targetUrl);
     if (isSwitch) {
       this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
-      this.broadcastBinary(encodeSessionPacket(this.viewportWidth, this.viewportHeight, false));
+      this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
       if (this.subscribers.size > 0) await this.startScreencast().catch(() => {});
     }
   }
@@ -245,15 +264,22 @@ export class ChromeCdpSession {
       client.on(event, (params: object) => fn(params as Record<string, unknown>));
     };
     on("Page.screencastFrame", (params) => {
-      if (typeof params.sessionId === "number") this.scheduleScreencastAck(client, params.sessionId);
+      if (typeof params.sessionId === "number" && this.client === client && this.screencastRunning) {
+        void client.Page.screencastFrameAck({ sessionId: params.sessionId }).catch(() => {});
+      }
       const data = nonEmptyStr(params.data);
       if (!data) return;
       const buf = Buffer.from(data, "base64");
       const dims = parseImageDimensions(buf);
-      if (dims && (dims.width !== this.viewportWidth || dims.height !== this.viewportHeight)) {
-        this.viewportWidth = dims.width;
-        this.viewportHeight = dims.height;
-        this.broadcastBinary(encodeSessionPacket(this.viewportWidth, this.viewportHeight, false));
+      if (this.pendingResizeGuard) {
+        const g = this.pendingResizeGuard;
+        if (dims && dims.width === g.prevWidth && dims.height === g.prevHeight && Date.now() < g.expiresAtMs) return;
+        this.pendingResizeGuard = null;
+      }
+      if (dims && (dims.width !== this.frameWidth || dims.height !== this.frameHeight)) {
+        this.frameWidth = dims.width;
+        this.frameHeight = dims.height;
+        this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
       }
       this.lastJpeg = buf;
       this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
@@ -300,22 +326,6 @@ export class ChromeCdpSession {
     };
     on("Inspector.targetCrashed", onLost);
     on("disconnect", onLost);
-  }
-
-  private scheduleScreencastAck(client: CdpClient, sessionId: number): void {
-    if (this.ackTimer) { clearTimeout(this.ackTimer); this.ackTimer = null; }
-    const minIntervalMs = 85;
-    const now = Date.now();
-    const elapsed = this.lastAckMs > 0 ? now - this.lastAckMs : minIntervalMs;
-    this.lastAckMs = now;
-    const send = () => {
-      if (this.client === client && this.screencastRunning) void client.Page.screencastFrameAck({ sessionId }).catch(() => {});
-    };
-    if (elapsed >= minIntervalMs) send();
-    else {
-      this.ackTimer = setTimeout(send, minIntervalMs - elapsed);
-      this.ackTimer.unref?.();
-    }
   }
 
   private maybeAutoFollowPopup(cdpPort: number, info: Record<string, unknown>): void {
@@ -406,7 +416,7 @@ export class ChromeCdpSession {
     void this.ensureStarted()
       .then(async () => {
         callbacks.onJsonEvent({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
-        callbacks.onBinaryFrame(encodeSessionPacket(this.viewportWidth, this.viewportHeight, false));
+        callbacks.onBinaryFrame(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
         if (this.lastJpeg) callbacks.onBinaryFrame(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), this.lastJpeg));
         await this.startScreencast();
       })
@@ -428,15 +438,20 @@ export class ChromeCdpSession {
   async startScreencast(): Promise<void> {
     const client = this.client;
     if (!client || this.screencastRunning) return;
+    const { maxWidth, maxHeight } = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
     this.screencastRunning = true;
     try {
-      await client.Page.startScreencast({
-        format: "jpeg",
-        quality: 90,
-        maxWidth: Math.min(1920, this.viewportWidth),
-        maxHeight: Math.min(1080, this.viewportHeight),
-        everyNthFrame: 1,
-      });
+      await client.send(
+        "Page.startScreencast" as Parameters<CdpClient["send"]>[0],
+        {
+          format: "jpeg",
+          quality: this.quality,
+          maxWidth,
+          maxHeight,
+          everyNthFrame: 1,
+          maxFramesInFlight: 3,
+        } as never,
+      );
     } catch (err) {
       this.screencastRunning = false;
       throw err;
@@ -444,10 +459,40 @@ export class ChromeCdpSession {
   }
 
   async stopScreencast(): Promise<void> {
-    if (this.ackTimer) { clearTimeout(this.ackTimer); this.ackTimer = null; }
     if (!this.screencastRunning) return;
     this.screencastRunning = false;
     await this.client?.Page.stopScreencast().catch(() => {});
+  }
+
+  async resize(width: number, height: number): Promise<void> {
+    await this.ensureStarted();
+    const client = this.client;
+    if (!client) throw new OspPluginError(503, "DEVICE_NOT_READY", "CDP client unavailable", { generation: this.generation });
+    const prevWidth = this.frameWidth;
+    const prevHeight = this.frameHeight;
+    const clamped = clampViewportSize(width, height);
+    this.viewportWidth = clamped.width;
+    this.viewportHeight = clamped.height;
+    const target = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
+    this.frameWidth = target.maxWidth;
+    this.frameHeight = target.maxHeight;
+    this.pendingResizeGuard =
+      prevWidth !== target.maxWidth || prevHeight !== target.maxHeight
+        ? { prevWidth, prevHeight, expiresAtMs: Date.now() + 1_500 }
+        : null;
+    this.lastJpeg = null;
+    await client.Emulation.setDeviceMetricsOverride({
+      width: this.viewportWidth,
+      height: this.viewportHeight,
+      deviceScaleFactor: this.deviceScaleFactor,
+      mobile: false,
+    });
+    const wasRunning = this.screencastRunning;
+    if (wasRunning) await this.stopScreencast();
+    this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, true));
+    if (wasRunning || this.subscribers.size > 0) {
+      await this.startScreencast().catch((err) => this.logger.warn(`Restart screencast after resize failed: ${String(err)}`));
+    }
   }
 
   async requestKeyframe(): Promise<void> {
@@ -462,18 +507,23 @@ export class ChromeCdpSession {
     if (signal?.aborted) throw new OspPluginError(504, "PLUGIN_TIMEOUT", "Screenshot aborted");
     const client = this.client;
     if (!client) throw new OspPluginError(503, "DEVICE_NOT_READY", "Chrome CDP client not connected");
-    const shot = await client.Page.captureScreenshot({ format: "jpeg", quality: 90, fromSurface: true });
+    const shot = await client.Page.captureScreenshot({ format: "jpeg", quality: this.quality, fromSurface: true });
     const buf = Buffer.from(shot.data, "base64");
     const dims = parseImageDimensions(buf);
     this.lastJpeg = buf;
     return {
       ok: true,
       mimeType: "image/jpeg",
-      width: dims?.width ?? this.viewportWidth,
-      height: dims?.height ?? this.viewportHeight,
+      width: dims?.width ?? this.frameWidth,
+      height: dims?.height ?? this.frameHeight,
       timestampMs: Date.now(),
       generation: parseGenerationId(this.generation),
-      meta: { currentUrl: this.currentUrl },
+      meta: {
+        currentUrl: this.currentUrl,
+        logicalWidth: this.viewportWidth,
+        logicalHeight: this.viewportHeight,
+        deviceScaleFactor: this.deviceScaleFactor,
+      },
       dataBase64: shot.data,
     };
   }
@@ -493,7 +543,14 @@ export class ChromeCdpSession {
       if (opts.expectedGeneration !== undefined && opts.expectedGeneration !== this.generation) {
         throw new OspPluginError(409, "STALE_TARGET_GENERATION", "Target generation changed mid-batch", { generation: this.generation });
       }
-      if (await executeMappedCdpInput(client, mapDeviceInputToCdp(event, this.viewportWidth, this.viewportHeight), opts.signal)) {
+      if (
+        await executeMappedCdpInput(
+          client,
+          mapDeviceInputToCdp(event, this.viewportWidth, this.viewportHeight),
+          opts.signal,
+          (w, h) => this.resize(w, h),
+        )
+      ) {
         this.lastInputAtMs = Date.now();
       }
     }
@@ -590,8 +647,8 @@ export class ChromeCdpSession {
   }
 
   private async disposeClientStack(): Promise<void> {
-    if (this.ackTimer) { clearTimeout(this.ackTimer); this.ackTimer = null; }
     this.screencastRunning = false;
+    this.pendingResizeGuard = null;
     this.client = null;
     const stack = this.stack;
     this.stack = null;

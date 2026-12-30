@@ -60,6 +60,20 @@ const INSTANCE_CONFIG_SCHEMA: InstanceConfig = {
       "x-envAlternative": "passwordEnv",
     },
     viewOnly: { type: "boolean", default: false, title: "View Only" },
+    preferredWidth: {
+      type: "number",
+      default: 1920,
+      minimum: 320,
+      maximum: 3840,
+      title: "Preferred Width",
+    },
+    preferredHeight: {
+      type: "number",
+      default: 1080,
+      minimum: 240,
+      maximum: 2160,
+      title: "Preferred Height",
+    },
     securityHint: {
       type: "string",
       title: "Security Hint (e.g. ssh-tunnel)",
@@ -76,6 +90,8 @@ const StoredInstanceSchema = z.object({
   hasPasswordSecret: z.boolean().default(false),
   passwordEnv: z.string().min(1).optional(),
   viewOnly: z.boolean().default(false),
+  preferredWidth: z.number().int().min(320).max(3840).default(1920),
+  preferredHeight: z.number().int().min(240).max(2160).default(1080),
   securityHint: z.string().optional(),
 });
 type StoredInstance = z.infer<typeof StoredInstanceSchema>;
@@ -159,11 +175,13 @@ class InstanceSession {
     const isLeased = this.leaseId !== null && Date.now() < this.leaseExpiresAtMs;
     const inputs: DeviceDTO["capabilities"]["inputs"] = this.record.viewOnly
       ? []
-      : ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys"];
+      : ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys", "resize"];
     const meta: Record<string, unknown> = {
       host: this.record.host,
       port: this.record.port,
       viewOnly: this.record.viewOnly,
+      preferredWidth: this.record.preferredWidth,
+      preferredHeight: this.record.preferredHeight,
     };
     if (this.record.hasPasswordSecret) {
       meta.password = { hasValue: true };
@@ -219,6 +237,8 @@ class InstanceSession {
         port: this.record.port,
         password,
         viewOnly: this.record.viewOnly,
+        preferredWidth: this.record.preferredWidth,
+        preferredHeight: this.record.preferredHeight,
         securityHint: this.record.securityHint,
         logger: this.ctx.logger,
         onUpdate: (update) => {
@@ -232,10 +252,10 @@ class InstanceSession {
               this.ctx.logger.error(`[vnc:${this.record.id}] tile encode failed: ${String(err)}`);
             });
         },
-        onResize: (w, h) => {
+        onResize: (w, h, isClientResize) => {
           this.width = w;
           this.height = h;
-          this.stream.emitSession(w, h, false);
+          this.stream.emitSession(w, h, isClientResize);
         },
         onClose: (err) => {
           if (this.client === client) this.client = null;
@@ -332,6 +352,9 @@ async function applyInputEvent(
       return;
     case "clipboard":
       await client.sendClipboard(event.text, event.paste ?? false, signal);
+      return;
+    case "resize":
+      await client.setDesktopSize(event.width, event.height, { isClientResize: true, signal });
       return;
   }
 }
@@ -448,6 +471,8 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
       const host = String(checked.value.host).trim();
       const port = Number(checked.value.port);
       const viewOnly = Boolean(checked.value.viewOnly ?? false);
+      const preferredWidth = Number(checked.value.preferredWidth ?? 1920);
+      const preferredHeight = Number(checked.value.preferredHeight ?? 1080);
       const securityHint =
         typeof checked.value.securityHint === "string" && checked.value.securityHint.trim()
           ? checked.value.securityHint.trim()
@@ -475,6 +500,8 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
         hasPasswordSecret,
         ...(passwordEnv ? { passwordEnv } : {}),
         viewOnly,
+        preferredWidth,
+        preferredHeight,
         ...(securityHint ? { securityHint } : {}),
       };
       const session = new InstanceSession(record, ctx, readSecret);

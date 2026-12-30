@@ -11,6 +11,10 @@ import type { ManagedChromeRuntime } from "./process-safety.ts";
 
 export const DEFAULT_VIEWPORT_WIDTH = 1920;
 export const DEFAULT_VIEWPORT_HEIGHT = 1080;
+export const DEFAULT_DEVICE_SCALE_FACTOR = 2;
+export const DEFAULT_SCREENCAST_QUALITY = 85;
+export const MAX_SCREENCAST_WIDTH = 2560;
+export const MAX_SCREENCAST_HEIGHT = 1440;
 
 export const BrowserInstanceConfigSchema = z.object({
   name: z.string().trim().min(1, "Display name is required").max(120),
@@ -22,8 +26,13 @@ export const BrowserInstanceConfigSchema = z.object({
     .refine((val) => !val || val === "about:blank" || /^(https?:\/\/|[A-Za-z0-9.-]+)/.test(val), {
       message: "Must be a valid HTTP(S) URL or hostname",
     }),
-  viewportWidth: z.coerce.number().int().min(640).max(4096).default(DEFAULT_VIEWPORT_WIDTH),
-  viewportHeight: z.coerce.number().int().min(480).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
+  viewportWidth: z.coerce.number().int().min(320).max(3840).default(DEFAULT_VIEWPORT_WIDTH),
+  viewportHeight: z.coerce.number().int().min(240).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
+  deviceScaleFactor: z.coerce
+    .number()
+    .refine((val) => val === 1 || val === 2, { message: "Must be 1 or 2" })
+    .default(DEFAULT_DEVICE_SCALE_FACTOR),
+  quality: z.coerce.number().int().min(40).max(100).default(DEFAULT_SCREENCAST_QUALITY),
   headless: z.boolean().default(true),
   browserPath: z.string().trim().max(1024).optional(),
   profileDirectory: z.string().trim().min(1).max(128).default("Default"),
@@ -37,8 +46,10 @@ export const INSTANCE_CONFIG_JSON_SCHEMA = {
   properties: {
     name: { type: "string", title: "Display Name" },
     initialUrl: { type: "string", format: "uri", default: "about:blank", title: "Initial URL" },
-    viewportWidth: { type: "number", default: DEFAULT_VIEWPORT_WIDTH, title: "Viewport Width" },
-    viewportHeight: { type: "number", default: DEFAULT_VIEWPORT_HEIGHT, title: "Viewport Height" },
+    viewportWidth: { type: "number", default: DEFAULT_VIEWPORT_WIDTH, minimum: 320, maximum: 3840, title: "Viewport Width" },
+    viewportHeight: { type: "number", default: DEFAULT_VIEWPORT_HEIGHT, minimum: 240, maximum: 2160, title: "Viewport Height" },
+    deviceScaleFactor: { type: "number", enum: [1, 2], default: DEFAULT_DEVICE_SCALE_FACTOR, title: "Device Scale Factor" },
+    quality: { type: "number", default: DEFAULT_SCREENCAST_QUALITY, minimum: 40, maximum: 100, title: "JPEG Quality" },
     headless: { type: "boolean", default: true, title: "Headless Mode" },
     browserPath: { type: "string", title: "Browser Executable Path (optional)" },
     profileDirectory: { type: "string", default: "Default", title: "Profile Directory" },
@@ -60,6 +71,8 @@ export interface BrowserInstanceRecord {
   readonly userDataDirPath: string;
   readonly viewportWidth: number;
   readonly viewportHeight: number;
+  readonly deviceScaleFactor: number;
+  readonly quality: number;
   readonly headless: boolean;
   readonly lastURL: string;
   readonly createdAt: string;
@@ -210,8 +223,10 @@ const StoredInstancesSchema = z.array(
     browserPath: z.string(),
     profileDirectory: z.string().default("Default"),
     userDataDirPath: z.string().min(1),
-    viewportWidth: z.number().int().min(640).max(4096).default(DEFAULT_VIEWPORT_WIDTH),
-    viewportHeight: z.number().int().min(480).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
+    viewportWidth: z.number().int().min(320).max(3840).default(DEFAULT_VIEWPORT_WIDTH),
+    viewportHeight: z.number().int().min(240).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
+    deviceScaleFactor: z.number().refine((v) => v === 1 || v === 2).default(DEFAULT_DEVICE_SCALE_FACTOR),
+    quality: z.number().int().min(40).max(100).default(DEFAULT_SCREENCAST_QUALITY),
     headless: z.boolean().default(true),
     lastURL: z.string().default("about:blank"),
     createdAt: z.string(),
@@ -300,6 +315,8 @@ export class BrowserInstanceStore {
         userDataDirPath,
         viewportWidth: config.viewportWidth,
         viewportHeight: config.viewportHeight,
+        deviceScaleFactor: config.deviceScaleFactor,
+        quality: config.quality,
         headless: config.headless,
         lastURL: normalizeBrowserUrl(config.initialUrl ?? "") || "about:blank",
         createdAt: toUtcIsoSecond(Date.now()),

@@ -39,6 +39,7 @@ import {
 } from "./pure-ask-user.ts";
 import {
   createContextImagesController,
+  defaultContextWindowForModel,
   pruneHistoricalContextImages,
   type ContextImagesController,
   type ContextMessageLike,
@@ -47,10 +48,14 @@ import { createToolResultTrimHandler } from "./pure-output-trim.ts";
 import { TurnEventAccumulator } from "./session-events.ts";
 import {
   buildIsolatedBashSpawnEnv,
+  createPersistedMessage,
   deleteSessionArtifacts,
   listSessionSummaries,
   normalizeThinkingLevel,
   readJsonlFileTolerant,
+  readUiProjection,
+  writeUiProjectionAtomic,
+  type PersistedChatMessage,
   type SessionSummaryItem,
 } from "./session-persistence.ts";
 
@@ -155,6 +160,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private activeAbort: AbortController | null = null;
   private hasWriteAction = false;
   private disposed = false;
+  private projectionHydrated = false;
+  private projectionMessages: PersistedChatMessage[] = [];
+  private activeAssistantTools: Array<{ id: string; toolName: string; argsSummary: string; status: "running" | "done" | "error"; outputPreview?: string | null; elapsedMs?: number | null }> = [];
+  private lastUserPrompt = "";
 
   constructor(opts: SessionControllerOptions) {
     super();
@@ -168,7 +177,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.askUserState = createAskUserRuntimeState(opts.interactionMode ?? "interactive");
     this.accumulator = new TurnEventAccumulator({
       getThreadId: () => this.sessionId,
-      emit: (payload) => this.emit("event", payload),
+      emit: (payload) => {
+        this.captureToolEvent(payload);
+        this.emit("event", payload);
+      },
       emitStatus: (text) => this.emit("event", { type: "status", text }),
       onTurnFinalized: () => {
         this.contextImages.emitContextState();
@@ -226,30 +238,76 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     });
   }
 
+  private captureToolEvent(payload: Record<string, unknown>): void {
+    const ev = payload.type === "agui" && typeof payload.event === "object" && payload.event !== null
+      ? (payload.event as Record<string, unknown>)
+      : null;
+    if (!ev) return;
+    if (ev.type === "TOOL_CALL_START") {
+      this.activeAssistantTools.push({
+        id: String(ev.toolCallId ?? ""),
+        toolName: String(ev.toolCallName ?? "tool"),
+        argsSummary: String(ev.argsSummary ?? ""),
+        status: "running",
+      });
+    } else if (ev.type === "TOOL_CALL_RESULT") {
+      const target = this.activeAssistantTools.find((t) => t.id === String(ev.toolCallId ?? ""));
+      if (target) {
+        target.status = ev.ok === false ? "error" : "done";
+        target.outputPreview = typeof ev.content === "string" ? ev.content : null;
+        target.elapsedMs = typeof ev.elapsedMs === "number" ? ev.elapsedMs : null;
+      }
+    }
+  }
+
+  private async persistProjection(): Promise<void> {
+    await writeUiProjectionAtomic(this.sessionDir, {
+      schemaVersion: 2,
+      sessionId: this.sessionId,
+      deviceKey: `${this.pluginId}:${this.deviceId}`,
+      pluginId: this.pluginId,
+      deviceId: this.deviceId,
+      platform: this.platform,
+      deviceLabel: this.opts.deviceName ?? this.deviceId,
+      title: (this.lastUserPrompt || this.sessionId).slice(0, 80),
+      messages: this.projectionMessages,
+      lastOriginalUserPrompt: this.lastUserPrompt,
+      modelId: this.opts.llmConfig.model,
+      thinkingLevel: normalizeThinkingLevel(this.opts.thinkingLevel),
+      pendingQuestion: this.askUserState.getPendingQuestion(),
+      followUpQueue: [],
+      contextWindowState: this.contextImages.getContextState(),
+      updatedAtMs: Date.now(),
+    }).catch(() => {});
+  }
+
   private async resolveDeviceScopedSkills(runtime: PiRuntime): Promise<{
     dirs: string[];
     skillNames: string[];
+    loadedSkills: ReturnType<PiRuntime["loadSkillsFromDir"]>["skills"];
   }> {
     const bundle = this.opts.getPluginSkills?.(this.pluginId) ?? null;
     if (!bundle || bundle.pluginId !== this.pluginId) {
-      return { dirs: [], skillNames: [] };
+      return { dirs: [], skillNames: [], loadedSkills: [] };
     }
     const dirs: string[] = [];
     const skillNames: string[] = [];
-    if (bundle.skillsDir) {
-      dirs.push(bundle.skillsDir);
+    const loadedSkills: ReturnType<PiRuntime["loadSkillsFromDir"]>["skills"] = [];
+    const ingestDir = (dir: string) => {
+      dirs.push(dir);
       try {
-        const loaded = runtime.loadSkillsFromDir({ dir: bundle.skillsDir, source: "plugin" }) as
-          | { skills?: Array<{ name?: string }> }
-          | Array<{ name?: string }>;
-        const list = Array.isArray(loaded) ? loaded : (loaded?.skills ?? []);
-        for (const item of list) {
-          if (item?.name) skillNames.push(item.name);
+        const loaded = runtime.loadSkillsFromDir({ dir, source: "plugin" });
+        for (const item of loaded.skills ?? []) {
+          if (item?.name) {
+            skillNames.push(item.name);
+            loadedSkills.push(item);
+          }
         }
       } catch {
         // Ignore unreadable optional plugin skills dir.
       }
-    }
+    };
+    if (bundle.skillsDir) ingestDir(bundle.skillsDir);
     if (bundle.skills?.length) {
       const targetDir = buildInlineSkillDir(this.sessionDir, this.pluginId, this.sessionId);
       await mkdir(targetDir, { recursive: true });
@@ -258,12 +316,11 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         const skillFolder = path.join(targetDir, safeName);
         await mkdir(skillFolder, { recursive: true });
         await writeFile(path.join(skillFolder, "SKILL.md"), inline.markdown, "utf8");
-        skillNames.push(inline.name);
       }
       this.inlineSkillDir = targetDir;
-      dirs.push(targetDir);
+      ingestDir(targetDir);
     }
-    return { dirs, skillNames };
+    return { dirs, skillNames, loadedSkills };
   }
 
   private async ensureSession(): Promise<PiAgentSessionLike> {
@@ -276,7 +333,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.disposables.defer(() => fetchHandle.dispose());
 
     const resolvedLlm = resolveLlmEndpoint(this.opts.llmConfig, this.opts.hostEnv ?? {});
-    const { dirs: skillDirs, skillNames } = await this.resolveDeviceScopedSkills(runtime);
+    const { skillNames, loadedSkills } = await this.resolveDeviceScopedSkills(runtime);
     const toolkits = await this.opts.port.listTools(this.deviceId).catch(() => []);
     const hostTools = createHostTools(
       {
@@ -350,18 +407,25 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       allowModelNetwork: false,
     });
     this.disposables.defer(() => modelRuntime.dispose());
+    const piApi = resolvedLlm.provider === "anthropic" ? "anthropic-messages" : "openai-completions";
     modelRuntime.registerProvider(resolvedLlm.provider, {
       baseUrl: resolvedLlm.baseUrl,
       apiKey: resolvedLlm.apiKey ?? "",
-      models: [{ id: resolvedLlm.model }],
-    } as Parameters<typeof modelRuntime.registerProvider>[1]);
+      api: piApi,
+      models: [
+        {
+          id: resolvedLlm.model,
+          name: resolvedLlm.model,
+          api: piApi,
+          input: ["text", "image"],
+          reasoning: false,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: defaultContextWindowForModel(resolvedLlm.model),
+          maxTokens: 8192,
+        },
+      ],
+    });
     const resolvedModel = modelRuntime.getModel(resolvedLlm.provider, resolvedLlm.model);
-
-    const perSessionStreamFn = runtime.markRuntimeStreamFunction(
-      async (reqUrl: string | URL | Request, init?: RequestInit) =>
-        fetchHandle.fetch(reqUrl, init),
-      modelRuntime,
-    );
 
     const hostHooksExt = {
       id: "anyscreendive-session-hooks",
@@ -376,12 +440,21 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       },
     };
 
+    const agentDir = path.join(this.sessionDir, "_agent");
+    await mkdir(agentDir, { recursive: true });
     const resourceLoader = new runtime.DefaultResourceLoader({
       cwd: this.opts.cwd,
-      additionalSkillPaths: skillDirs,
+      agentDir,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      noExtensions: true,
+      skillsOverride: () => ({ skills: loadedSkills, diagnostics: [] }),
       systemPromptOverride: () => systemPrompt,
       extensionFactories: [hostHooksExt.factory],
     } as unknown as ConstructorParameters<PiRuntime["DefaultResourceLoader"]>[0]);
+    await resourceLoader.reload();
 
     const sessionManager = runtime.SessionManager.create(this.opts.cwd, this.sessionDir);
     const settingsManager = runtime.SettingsManager.inMemory({
@@ -390,6 +463,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
 
     const created = await runtime.createAgentSession({
       cwd: this.opts.cwd,
+      agentDir,
       sessionManager,
       settingsManager,
       resourceLoader,
@@ -398,8 +472,17 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       model: resolvedModel,
       thinkingLevel: normalizeThinkingLevel(this.opts.thinkingLevel) as Parameters<PiRuntime["createAgentSession"]>[0] extends { thinkingLevel?: infer T } ? T : never,
     });
-    const agent = (created.session as unknown as { agent?: { streamFn?: unknown } }).agent;
-    if (agent) agent.streamFn = perSessionStreamFn;
+
+    const agent = (created.session as unknown as { agent?: { streamFunction?: unknown } }).agent;
+    const origStream = agent?.streamFunction as
+      | ((model: unknown, context: unknown, options?: Record<string, unknown>) => unknown)
+      | undefined;
+    if (agent && typeof origStream === "function") {
+      const wrapped = (model: unknown, context: unknown, options?: Record<string, unknown>) =>
+        origStream(model, context, { ...options, fetch: fetchHandle.fetch });
+      runtime.markRuntimeStreamFunction(wrapped, modelRuntime);
+      agent.streamFunction = wrapped;
+    }
 
     const session = created.session as unknown as PiAgentSessionLike;
     this.session = session;
@@ -428,6 +511,27 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.accumulator.beginTurn(tid);
     const abort = new AbortController();
     this.activeAbort = abort;
+    if (!this.projectionHydrated) {
+      this.projectionHydrated = true;
+      const existing = await readUiProjection(this.sessionDir, this.sessionId);
+      if (existing) {
+        this.projectionMessages = [...existing.messages];
+        this.lastUserPrompt = existing.lastOriginalUserPrompt || this.lastUserPrompt;
+      }
+    }
+    this.lastUserPrompt = input.prompt;
+    this.activeAssistantTools = [];
+    this.projectionMessages.push(createPersistedMessage("user", { text: input.prompt }));
+    await this.persistProjection();
+    let finalText = "";
+    let finalError: string | undefined;
+    const captureTurnEnd = (payload: Record<string, unknown>) => {
+      if (payload.type === "turn_end") {
+        if (typeof payload.text === "string") finalText = payload.text;
+        if (typeof payload.error === "string" && payload.error) finalError = payload.error;
+      }
+    };
+    this.on("event", captureTurnEnd);
     try {
       const session = await this.ensureSession();
       if (Array.isArray(session.messages) && session.messages.length > 0) {
@@ -442,11 +546,28 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       const images = this.contextImages.normalizePromptImages(input.images);
       await session.prompt(input.prompt, images.length ? { images } : undefined);
       this.accumulator.finalizeTurn();
+      this.projectionMessages.push(
+        createPersistedMessage("assistantTurn", {
+          text: finalText || (finalError ?? ""),
+          ...(this.activeAssistantTools.length ? { toolCalls: [...this.activeAssistantTools] } : {}),
+          ...(finalError ? { error: finalError } : {}),
+        }),
+      );
+      await this.persistProjection();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.accumulator.finalizeTurn(msg);
+      this.projectionMessages.push(
+        createPersistedMessage("assistantTurn", {
+          text: finalText || msg,
+          ...(this.activeAssistantTools.length ? { toolCalls: [...this.activeAssistantTools] } : {}),
+          error: msg,
+        }),
+      );
+      await this.persistProjection();
       throw err;
     } finally {
+      this.off("event", captureTurnEnd);
       if (this.activeAbort === abort) this.activeAbort = null;
     }
   }

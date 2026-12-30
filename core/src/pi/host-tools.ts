@@ -156,7 +156,11 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
       type: "object",
       properties: {
         action: { type: "string", enum: ["input", "screenshot"], description: "Operation to perform." },
-        events: { type: "array", description: "OSP v1 DeviceInputEvent list when action=input." },
+        events: {
+          type: "array",
+          items: { type: "object" },
+          description: "OSP v1 DeviceInputEvent list when action=input.",
+        },
         expectedGeneration: { type: "number", description: "Optional generation guard to prevent stale clicks." },
       },
       required: ["action"],
@@ -206,8 +210,8 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
         title: { type: "string" },
         prompt: { type: "string" },
         kind: { type: "string", enum: ["single_select", "multi_select", "text", "form"] },
-        options: { type: "array" },
-        fields: { type: "array" },
+        options: { type: "array", items: { type: "object" } },
+        fields: { type: "array", items: { type: "object" } },
         allowSkip: { type: "boolean" },
       },
       required: ["title", "prompt", "kind"],
@@ -293,6 +297,63 @@ export function createBridgedOspPluginTools(
   return defs;
 }
 
+function parseShorthandParamSchema(raw: string): { schema: Record<string, unknown>; required: boolean } {
+  const trimmed = raw.trim();
+  const optional = trimmed.endsWith("?");
+  const base = optional ? trimmed.slice(0, -1).trim() : trimmed;
+  const lower = base.toLowerCase();
+  if (base.endsWith("[]")) {
+    const elem = base.slice(0, -2).trim().toLowerCase();
+    const itemType =
+      elem === "string" || elem === "boolean" || elem === "number" || elem === "integer"
+        ? elem
+        : "object";
+    return { schema: { type: "array", items: { type: itemType }, description: trimmed }, required: !optional };
+  }
+  if (lower.startsWith("array<")) {
+    return { schema: { type: "array", items: { type: "object" }, description: trimmed }, required: !optional };
+  }
+  if (lower.startsWith("record<") || lower === "object" || lower === "json" || lower.startsWith("{")) {
+    return { schema: { type: "object", description: trimmed }, required: !optional };
+  }
+  if (lower === "boolean" || lower === "bool") {
+    return { schema: { type: "boolean" }, required: !optional };
+  }
+  if (lower === "number" || lower === "float") {
+    return { schema: { type: "number" }, required: !optional };
+  }
+  if (lower === "integer" || lower === "int") {
+    return { schema: { type: "integer" }, required: !optional };
+  }
+  return { schema: { type: "string", description: trimmed }, required: !optional };
+}
+
+/** Normalizes plugin `ToolSpec.params` shorthand strings (e.g. `"boolean?"`, `"Cookie[]"`) into valid JSON Schema. */
+export function normalizeToolParametersSchema(
+  rawParams: Readonly<Record<string, unknown>> | undefined,
+): Record<string, unknown> {
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  for (const [key, value] of Object.entries(rawParams ?? {})) {
+    if (typeof value === "string") {
+      const parsed = parseShorthandParamSchema(value);
+      properties[key] = parsed.schema;
+      if (parsed.required) required.push(key);
+    } else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const obj = { ...(value as Record<string, unknown>) };
+      if (obj.type === "array" && !obj.items) obj.items = { type: "object" };
+      properties[key] = obj;
+    } else {
+      properties[key] = { type: "string" };
+    }
+  }
+  return {
+    type: "object",
+    properties,
+    ...(required.length ? { required } : {}),
+  };
+}
+
 function buildSingleBridgedTool(
   toolkitId: string,
   spec: ToolSpec,
@@ -309,10 +370,7 @@ function buildSingleBridgedTool(
     name: safeName,
     label: `${toolkitId}.${spec.name}`,
     description: `${spec.description}${metaSuffix}`,
-    parameters: {
-      type: "object",
-      properties: spec.params ?? {},
-    },
+    parameters: normalizeToolParametersSchema(spec.params),
     execute: async (_callId, params, signal) => {
       if (!readOnly) ctx.onWriteActionLatched?.();
       const response = await ctx.toolDispatcher.dispatch({

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import {
   ActivePointerTracker,
   BINARY_INPUT,
+  computeFitWindowSize,
   encodeRequestKeyframeControl,
   encodeScrollPacket,
   encodeTouchPacket,
@@ -12,9 +13,11 @@ import {
   type DeviceInputEvent,
 } from "../lib/input-codec.ts";
 import { buildStreamWsUrl } from "../lib/routes.ts";
+import { coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import type { MainToWorkerMessage, MediaDecoderTier, MediaTelemetry, WorkerToMainMessage } from "../workers/media-worker.ts";
+import { MacSelect } from "./ui/MacPrimitives.tsx";
 
 const INITIAL_TELEMETRY: MediaTelemetry = {
   fps: 0,
@@ -56,6 +59,7 @@ export function LiveViewportCanvas({
   const { t } = useTranslation();
   const { addToast } = useWorkbenchStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const pointerTrackerRef = useRef(new ActivePointerTracker());
   const screenshotResolversRef = useRef(new Map<string, (blob: Blob | null, err?: string) => void>());
@@ -67,6 +71,7 @@ export function LiveViewportCanvas({
 
   const supportsHover = device.capabilities.inputs.includes("hover");
   const supportsMouse = device.capabilities.inputs.includes("mouse");
+  const supportsResize = device.capabilities.inputs.includes("resize");
   const supportsSystemKeys =
     device.capabilities.inputs.includes("system_keys") || device.platform.toLowerCase() === "android";
   const isDirtyRect = device.capabilities.codecs[0] === "dirty-rect";
@@ -219,6 +224,28 @@ export function LiveViewportCanvas({
     sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
   };
 
+  const handleResizePreset = async (preset: string) => {
+    let target: { width: number; height: number } | null = null;
+    if (preset === "1920x1080") target = { width: 1920, height: 1080 };
+    else if (preset === "2560x1440") target = { width: 2560, height: 1440 };
+    else if (preset === "fit") {
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      target = computeFitWindowSize(rect.width, rect.height);
+    }
+    if (!target) return;
+    const event: DeviceInputEvent = { type: "resize", width: target.width, height: target.height };
+    if (telemetry.connected && workerRef.current) {
+      sendJsonEvent(event);
+      return;
+    }
+    try {
+      await coreApi.sendDeviceInput(device.pluginId, device.id, [event], generation ?? undefined);
+    } catch (err) {
+      addToast("error", err instanceof Error ? err.message : t("viewport.resizeFailed"));
+    }
+  };
+
   const handleScreenshot = async () => {
     if (capturing) return;
     setCapturing(true);
@@ -266,9 +293,23 @@ export function LiveViewportCanvas({
           {telemetry.fps > 0 && <span className="opacity-70">· {telemetry.fps}fps</span>}
           {generation !== null && <span className="opacity-70">· {t("viewport.generationLabel", { gen: generation })}</span>}
         </div>
+        {supportsResize && (
+          <MacSelect
+            compact
+            value=""
+            onValueChange={(preset) => void handleResizePreset(preset)}
+            ariaLabel={t("viewport.resizeLabel")}
+            placeholder={dims || t("viewport.resizeLabel")}
+            options={[
+              { value: "1920x1080", label: t("viewport.resize1080p") },
+              { value: "2560x1440", label: t("viewport.resize1440p") },
+              { value: "fit", label: t("viewport.resizeFitWindow") },
+            ]}
+          />
+        )}
       </div>
 
-      <div className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden">
+      <div ref={stageRef} className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden">
         {telemetry.tier === "jpeg" && telemetry.insecureContext && (
           <div role="status" className="absolute top-1 z-10 inline-flex items-center gap-1.5 max-w-[92%] px-2.5 py-1 rounded-full text-[11px] text-wb-orange bg-wb-orange-soft border-[0.5px] border-wb-orange/35">
             <ShieldAlert size={13} className="shrink-0" />

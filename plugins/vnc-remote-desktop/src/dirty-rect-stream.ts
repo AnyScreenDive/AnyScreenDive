@@ -28,6 +28,7 @@ export class DirtyRectStream {
   private readonly pending = new Map<number, PendingWorkerRpc>();
   private nextRequestId = 1;
   private lastPtsUs = 0n;
+  private sessionEpoch = 0;
   private disposed = false;
 
   constructor(opts: DirtyRectStreamOptions) {
@@ -95,18 +96,20 @@ export class DirtyRectStream {
 
   emitSession(width: number, height: number, isClientResize = false): void {
     if (this.disposed) return;
+    this.sessionEpoch += 1;
     this.worker.postMessage({ type: "resize", width, height } satisfies WorkerRequest);
     this.opts.onFrame(encodeSessionPacket(width, height, isClientResize));
   }
 
   pushUpdate(update: RfbFramebufferUpdate): Promise<void> {
+    const epoch = this.sessionEpoch;
     return this.encodeQueue.add(async () => {
-      if (this.disposed || update.rects.length === 0) return;
+      if (this.disposed || epoch !== this.sessionEpoch || update.rects.length === 0) return;
       for (let i = 0; i < update.rects.length; i++) {
         const rect = update.rects[i]!;
         const isBatchEnd = i === update.rects.length - 1;
         const packet = await this.encodeTilePacket(rect, update.isRefresh, isBatchEnd);
-        if (this.disposed) return;
+        if (this.disposed || epoch !== this.sessionEpoch) return;
         this.worker.postMessage({ type: "tile", tile: rect } satisfies WorkerRequest);
         this.opts.onFrame(packet);
       }

@@ -529,8 +529,23 @@ function createWorkerRuntime() {
       dirtyEpoch += 1;
       dirtyQueue = [];
       if (pkt.width > 0 && pkt.height > 0) {
+        const sameSize = displayCanvas?.width === pkt.width && displayCanvas?.height === pkt.height;
         resizeDisplayCanvas(pkt.width, pkt.height);
-        if (tier === "dirty-rect") ensureBackingCanvas(pkt.width, pkt.height);
+        if (pkt.isClientResize && sameSize && displayCtx) {
+          displayCtx.clearRect(0, 0, pkt.width, pkt.height);
+        }
+        if (backingCanvas || tier === "dirty-rect") {
+          const bCtx = ensureBackingCanvas(pkt.width, pkt.height);
+          if (pkt.isClientResize && bCtx) {
+            bCtx.clearRect(0, 0, pkt.width, pkt.height);
+          }
+        }
+        if (pkt.isClientResize) {
+          pendingJpeg = null;
+          if (tier === "webcodecs-hw" || tier === "webcodecs-sw") {
+            awaitingKeyframe = true;
+          }
+        }
         emitTelemetry();
       }
       return;

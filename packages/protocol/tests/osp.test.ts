@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   CLI_EXIT_CODES,
   DeviceDTOSchema,
+  DeviceInputCapabilitySchema,
+  DeviceInputEventSchema,
   InstanceConfigSchema,
   LlmEndpointConfigSchema,
   OspManifestSchema,
@@ -213,4 +215,13 @@ test("LLM config defaults statefulKvCache to false and CLI exit codes are frozen
   });
   assert.equal(endpoint.statefulKvCache, false);
   assert.deepEqual(CLI_EXIT_CODES, { OK: 0, ERROR: 1, USAGE: 2, NEEDS_INPUT: 3 });
+});
+
+test("resize capability and input event enforce bounds and ignore unknown fields", () => {
+  assert.equal(DeviceInputCapabilitySchema.parse("resize"), "resize");
+  const ev = DeviceInputEventSchema.parse({ type: "resize", width: 2560, height: 1440, extra: true });
+  assert.deepEqual(ev, { type: "resize", width: 2560, height: 1440 });
+  assert.equal(DeviceInputEventSchema.safeParse({ type: "resize", width: 63, height: 720 }).success, false);
+  assert.equal(DeviceInputEventSchema.safeParse({ type: "resize", width: 7681, height: 720 }).success, false);
+  assert.equal(DeviceInputEventSchema.safeParse({ type: "resize", width: 1280, height: 4321 }).success, false);
 });

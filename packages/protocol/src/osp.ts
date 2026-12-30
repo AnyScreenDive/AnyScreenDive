@@ -211,6 +211,7 @@ export const DeviceInputCapabilitySchema = z.enum([
   "shortcut",
   "clipboard",
   "system_keys",
+  "resize",
 ]);
 export type DeviceInputCapability = z.infer<typeof DeviceInputCapabilitySchema>;
 
@@ -321,6 +322,11 @@ export const DeviceInputEventSchema = z.discriminatedUnion("type", [
     type: z.literal("clipboard"),
     text: z.string(),
     paste: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("resize"),
+    width: z.number().int().min(64).max(7680),
+    height: z.number().int().min(64).max(4320),
   }),
 ]);
 export type DeviceInputEvent = z.infer<typeof DeviceInputEventSchema>;

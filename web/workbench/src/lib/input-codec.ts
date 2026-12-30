@@ -49,6 +49,19 @@ export interface TrackedTouchEvent {
 
 export const clamp01 = (v: number): number => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
 
+const clampEven = (value: number, min: number, max: number): number => {
+  const safe = Number.isFinite(value) ? value : min;
+  const clamped = Math.max(min, Math.min(max, Math.round(safe)));
+  return clamped % 2 === 0 ? clamped : clamped === max ? clamped - 1 : clamped + 1;
+};
+
+export function computeFitWindowSize(containerWidth: number, containerHeight: number): { width: number; height: number } {
+  return {
+    width: clampEven(containerWidth, 640, 3840),
+    height: clampEven(containerHeight, 360, 2160),
+  };
+}
+
 const toOwnedBuffer = (bytes: Uint8Array): ArrayBuffer => {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
