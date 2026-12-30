@@ -35,12 +35,8 @@ class RunPlanEvent(BaseModel):
 
     @model_validator(mode="after")
     def _sync_write(self) -> RunPlanEvent:
-        hwa = normalize_has_write_action(
-            self.meta,
-            explicit=self.has_write_action if "has_write_action" in self.model_fields_set else None,
-        )
-        self.has_write_action = hwa
-        self.meta = {**self.meta, "has_write_action": hwa}
+        hwa = normalize_has_write_action(self.meta, explicit=self.has_write_action if "has_write_action" in self.model_fields_set else None)
+        self.has_write_action, self.meta = hwa, {**self.meta, "has_write_action": hwa}
         return self
 
 
@@ -161,64 +157,82 @@ class RunSummary(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def _sync_outcome(self) -> RunSummary:
-        hwa = normalize_has_write_action(
-            self.meta,
-            explicit=self.has_write_action if "has_write_action" in self.model_fields_set else None,
-        )
-        self.has_write_action = hwa
-        self.meta = {**self.meta, "has_write_action": hwa}
-        s_inc = sum(
-            1
-            for st in self.stages
-            if stage_outcome_class(st.status, st.audit.model_dump() if st.audit is not None else None) == "inconclusive"
-        )
-        inc = max(int(self.inconclusive_count or 0), int(self.impossible_stages or 0), s_inc)
-        if "outcome" in self.model_fields_set and self.outcome == "inconclusive":
-            inc = max(inc, 1)
-        derived = compute_run_outcome(
-            passed_stages=self.passed_stages,
-            failed_stages=self.failed_stages,
-            inconclusive_stages=inc,
-            total_stages=self.total_stages,
-            has_fatal_error=bool(self.meta.get("fatal_error")),
-            explicit_ok=self.ok if self.ok else False,
-        )
-        self.outcome = "fail" if (self.outcome == "fail" and not self.ok and inc == 0) else derived
-        self.inconclusive_count = inc
-        self.impossible_stages = max(self.impossible_stages, inc)
-        # Inconclusive is NEVER considered passed.
-        is_pass = self.outcome == "pass"
-        self.ok = is_pass
-        self.passed = is_pass
+    def _normalize(self) -> RunSummary:
+        s_inc = sum(stage_outcome_class(st.status, st.audit.model_dump() if st.audit else None) == "inconclusive" for st in self.stages)
+        fs = self.model_fields_set
+        if "inconclusive_count" not in fs:
+            self.inconclusive_count = max(int(self.impossible_stages), s_inc)
+        elif "impossible_stages" not in fs:
+            self.impossible_stages = int(self.inconclusive_count)
+        if "impossible_stages" not in fs:
+            self.impossible_stages = max(self.impossible_stages, s_inc)
+        if "outcome" not in fs:
+            has_fatal = bool(str(self.meta.get("fatal_error") or self.meta.get("error") or "").strip())
+            self.outcome = compute_run_outcome(
+                passed_stages=self.passed_stages, failed_stages=self.failed_stages,
+                inconclusive_stages=max(int(self.impossible_stages), int(self.inconclusive_count)),
+                total_stages=self.total_stages, has_fatal_error=has_fatal, explicit_ok=self.ok,
+            )
+        if self.outcome == "inconclusive" and self.inconclusive_count == 0:
+            self.inconclusive_count = max(1, int(self.impossible_stages))
+        self.ok = (True if "outcome" in fs else self.ok) if self.outcome == "pass" else False
+        self.passed = bool(self.ok)
+        hwa = normalize_has_write_action(self.meta, explicit=self.has_write_action if "has_write_action" in fs else None)
+        self.has_write_action, self.meta = hwa, {**self.meta, "has_write_action": hwa}
+        if not self.roi_crops:
+            self.roi_crops = [c for st in self.stages if st.audit for c in st.audit.roi_crops]
+        if not self.cross_stage_ledger:
+            seen: set[tuple[Any, ...]] = set()
+            for it in (x for st in self.stages if st.audit for x in st.audit.cross_stage_ledger if isinstance(x, dict)):
+                if (sig := (it.get("stageIndex"), it.get("key"), it.get("value"), it.get("source"))) not in seen:
+                    seen.add(sig)
+                    self.cross_stage_ledger.append(it)
         return self
+
+
+class CanonicalRunModel(BaseModel):
+    """Canonical `@anyscreendive/protocol` `RunCardSchema`-compatible run snapshot (`run-card.json`)."""
+
+    runId: str
+    status: RunCardStatus
+    statusLabel: str
+    outcome: RunOutcome | None = None
+    inconclusiveCount: int | None = 0
+    hasWriteAction: bool | None = False
+    isTerminal: bool = False
+    stages: list[dict[str, Any]] = Field(default_factory=list)
+    ticks: list[dict[str, Any]] = Field(default_factory=list)
+    wallSec: float | None = None
+    hasVideo: bool = False
+    has_video: bool = False
+    recording_path: str | None = None
+    errorText: str | None = None
+    stagesPassed: int = 0
+    totalStages: int = 0
+    reportURLString: str | None = None
+    videoURLString: str | None = None
+    posterURLString: str | None = None
+    runDirectoryPath: str = ""
+    sharedURLString: str | None = None
+    hasReportFile: bool = False
+    totalTimelineSec: float | None = None
+    strongReview: dict[str, Any] | None = None
+    piReview: dict[str, Any] | None = None
+    activeRetry: dict[str, Any] | None = None
+    segments: list[dict[str, Any]] = Field(default_factory=list)
+    activeSegment: dict[str, Any] | None = None
+    setupSteps: list[dict[str, Any]] = Field(default_factory=list)
+    roiCrops: list[dict[str, Any]] = Field(default_factory=list)
+    crossStageLedger: list[dict[str, Any]] = Field(default_factory=list)
+    startedAtMs: int | None = None
+    tokenUsage: dict[str, Any] | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.status == "passed" and self.outcome == "pass"
 
 
 ReportEvent = Annotated[
     RunPlanEvent | TickEvent | ToolEvent | CheckpointEvent | AuditResult | StageOutcome | RunSummary,
     Field(discriminator="event_type"),
 ]
-
-
-class RunCardModel(BaseModel):
-    """Canonical RunCard-compatible JSON snapshot (`run-card.json`)."""
-
-    run_id: str
-    case_name: str
-    platform: PlatformLiteral
-    status: RunCardStatus
-    outcome: RunOutcome | None = None
-    passed: bool = False
-    passed_stages: int = 0
-    failed_stages: int = 0
-    inconclusive_count: int = 0
-    total_stages: int = 0
-    total_steps: int = 0
-    wall_ms: float = 0.0
-    has_write_action: bool = False
-    has_video: bool = False
-    recording_path: str | None = None
-    report_path: str | None = None
-    digest_path: str | None = None
-    failure_reason: str = ""
-    meta: dict[str, Any] = Field(default_factory=dict)

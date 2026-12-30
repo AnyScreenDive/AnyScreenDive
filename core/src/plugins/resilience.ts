@@ -10,6 +10,7 @@ import {
   type DeviceLeaseResponse,
   type DeviceScreenshotResponse,
   type GenerationId,
+  type HostResumeEvent,
   type OspCallOptions,
   type OspManifest,
   type OspStreamSession,
@@ -129,30 +130,42 @@ export function reduceDiscoveryState(
     case "poll_failed": {
       const failures = state.consecutiveFailures + 1;
       const backoffMs = computeDiscoveryBackoffMs(failures);
-      const staleDevices = state.devices.map((d) => ({ ...d, stale: true }));
-      const nextState: DiscoveryState =
-        failures <= 3
-          ? {
-              status: "stale",
-              devices: staleDevices,
-              missingPollCounts: state.missingPollCounts,
-              consecutiveFailures: failures as 1 | 2 | 3,
-              backoffMs,
-              nextAllowedPollAtMs: event.nowMs + backoffMs,
-              lastError: event.error,
-            }
-          : {
-              status: "backing_off",
-              devices: staleDevices,
-              missingPollCounts: state.missingPollCounts,
-              consecutiveFailures: failures,
-              backoffMs,
-              nextAllowedPollAtMs: event.nowMs + backoffMs,
-              lastError: event.error,
-            };
+      if (failures <= 3) {
+        const staleDevices = state.devices.map((d) => ({ ...d, stale: true }));
+        return {
+          nextState: {
+            status: "stale",
+            devices: staleDevices,
+            missingPollCounts: state.missingPollCounts,
+            consecutiveFailures: failures as 1 | 2 | 3,
+            backoffMs,
+            nextAllowedPollAtMs: event.nowMs + backoffMs,
+            lastError: event.error,
+          },
+          effects: [{ type: "emit_devices", devices: staleDevices, stale: true }],
+        };
+      }
+      // Once entering backing_off (>3 consecutive failures), evict stale entries instead of clinging forever.
+      const effects: DiscoveryEffect[] = [];
+      const evictIds = new Set<string>([
+        ...state.devices.map((d) => d.id),
+        ...Object.keys(state.missingPollCounts),
+      ]);
+      for (const id of evictIds) {
+        effects.push({ type: "evict_device", deviceId: id as DeviceId });
+      }
+      effects.push({ type: "emit_devices", devices: [], stale: false });
       return {
-        nextState,
-        effects: [{ type: "emit_devices", devices: staleDevices, stale: true }],
+        nextState: {
+          status: "backing_off",
+          devices: [],
+          missingPollCounts: {},
+          consecutiveFailures: failures,
+          backoffMs,
+          nextAllowedPollAtMs: event.nowMs + backoffMs,
+          lastError: event.error,
+        },
+        effects,
       };
     }
   }
@@ -165,6 +178,7 @@ export interface DriverResiliencePolicy {
   readonly listDevicesTimeoutMs?: number;
   readonly leaseTimeoutMs?: number;
   readonly screenshotTimeoutMs?: number;
+  readonly openStreamTimeoutMs?: number;
   readonly defaultToolTimeoutMs?: number;
   readonly pollIntervalMs?: number;
   readonly onEvictDevice?: (deviceId: DeviceId) => void;
@@ -179,6 +193,9 @@ export interface ResilientDeviceDriverPort extends DeviceDriverPort {
   startDiscoveryPolling(): void;
   stopDiscoveryPolling(): void;
   startLeaseAutoRenew(deviceId: DeviceId, meta?: Record<string, unknown>): () => void;
+  ensureLease(deviceId: DeviceId, meta?: Record<string, unknown>): Promise<void>;
+  releaseActiveLease(deviceId: DeviceId): Promise<void>;
+  getActiveLeaseCount(): number;
 }
 
 function combineSignal(timeoutMs: number, outer?: AbortSignal): AbortSignal {
@@ -205,6 +222,27 @@ function maxInputTextLength(events: readonly DeviceInputEvent[]): number {
   return maxLen;
 }
 
+function raceCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export function withDriverResilience(
   inner: DeviceDriverPort,
   policy: DriverResiliencePolicy = {},
@@ -213,6 +251,7 @@ export function withDriverResilience(
   const listTimeoutMs = policy.listDevicesTimeoutMs ?? OSP_TIMEOUTS_MS.LIST_DEVICES;
   const leaseTimeoutMs = policy.leaseTimeoutMs ?? OSP_TIMEOUTS_MS.LEASE;
   const screenshotTimeoutMs = policy.screenshotTimeoutMs ?? OSP_TIMEOUTS_MS.SCREENSHOT;
+  const openStreamTimeoutMs = policy.openStreamTimeoutMs ?? 5_000;
   const defaultToolTimeoutMs = policy.defaultToolTimeoutMs ?? OSP_TIMEOUTS_MS.TOOL_DEFAULT;
   const pollIntervalMs = policy.pollIntervalMs ?? 5_000;
 
@@ -220,6 +259,7 @@ export function withDriverResilience(
   let inFlightList: Promise<DeviceDTO[]> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   const leaseTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const leaseRefCounts = new Map<string, number>();
 
   const applyEffects = (effects: readonly DiscoveryEffect[]): void => {
     for (const eff of effects) {
@@ -228,6 +268,7 @@ export function withDriverResilience(
     }
   };
 
+  // Race against AbortSignal so uncooperative plugins ignoring signal cannot stall the bulkhead.
   const runTimed = async <T>(
     timeoutMs: number,
     outer: AbortSignal | undefined,
@@ -236,52 +277,73 @@ export function withDriverResilience(
     fn: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> => {
     const signal = combineSignal(timeoutMs, outer);
+    const makeAbortError = () =>
+      outer?.aborted
+        ? (outer.reason ?? new DOMException("Aborted", "AbortError"))
+        : new PluginTimeoutError(timeoutCode, `${label} timed out after ${timeoutMs}ms`);
+
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      if (signal.aborted) {
+        reject(makeAbortError());
+        return;
+      }
+      onAbort = () => reject(makeAbortError());
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
     try {
-      return await fn(signal);
+      const work = Promise.resolve().then(() => fn(signal));
+      work.catch(() => {});
+      return await Promise.race([work, abortPromise]);
     } catch (err) {
       if (err instanceof PluginTimeoutError) throw err;
       if (isTimeoutError(err, signal, outer)) {
         throw new PluginTimeoutError(timeoutCode, `${label} timed out after ${timeoutMs}ms`);
       }
       throw err;
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
     }
   };
 
+  // Shared underlying poll never binds to an individual caller's AbortSignal.
   const listDevicesSingleflight = (options?: OspCallOptions): Promise<DeviceDTO[]> => {
-    if (inFlightList) return inFlightList;
-    const promise = (async () => {
-      try {
-        const devices = await runTimed(
-          listTimeoutMs,
-          options?.signal,
-          CORE_ERROR_CODES.PLUGIN_TIMEOUT,
-          `listDevices(${inner.pluginId})`,
-          (signal) => inner.listDevices({ signal }),
-        );
-        const { nextState, effects } = reduceDiscoveryState(discoveryState, {
-          type: "poll_succeeded",
-          devices,
-          nowMs: Date.now(),
-        });
-        discoveryState = nextState;
-        applyEffects(effects);
-        return [...discoveryState.devices];
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const { nextState, effects } = reduceDiscoveryState(discoveryState, {
-          type: "poll_failed",
-          error: msg,
-          nowMs: Date.now(),
-        });
-        discoveryState = nextState;
-        applyEffects(effects);
-        throw err;
-      } finally {
-        inFlightList = null;
-      }
-    })();
-    inFlightList = promise;
-    return promise;
+    if (!inFlightList) {
+      const promise = (async () => {
+        try {
+          const devices = await runTimed(
+            listTimeoutMs,
+            undefined,
+            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            `listDevices(${inner.pluginId})`,
+            (signal) => inner.listDevices({ signal }),
+          );
+          const { nextState, effects } = reduceDiscoveryState(discoveryState, {
+            type: "poll_succeeded",
+            devices,
+            nowMs: Date.now(),
+          });
+          discoveryState = nextState;
+          applyEffects(effects);
+          return [...discoveryState.devices];
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const { nextState, effects } = reduceDiscoveryState(discoveryState, {
+            type: "poll_failed",
+            error: msg,
+            nowMs: Date.now(),
+          });
+          discoveryState = nextState;
+          applyEffects(effects);
+          throw err;
+        } finally {
+          inFlightList = null;
+        }
+      })();
+      inFlightList = promise;
+    }
+    return raceCallerAbort(inFlightList, options?.signal);
   };
 
   const port: ResilientDeviceDriverPort = {
@@ -406,20 +468,33 @@ export function withDriverResilience(
       req: ToolCallRequest,
       options?: OspCallOptions,
     ): Promise<ToolCallResponse> {
-      const configured = policy.getToolTimeoutMs?.(deviceId, toolkitId, toolName) ?? defaultToolTimeoutMs;
+      const configured =
+        options?.timeoutMs ??
+        policy.getToolTimeoutMs?.(deviceId, toolkitId, toolName) ??
+        defaultToolTimeoutMs;
       const timeoutMs = Math.min(OSP_TIMEOUTS_MS.TOOL_MAX, Math.max(1, Math.trunc(configured)));
       return runTimed(
         timeoutMs,
         options?.signal,
         CORE_ERROR_CODES.TOOL_TIMEOUT,
         `tool(${inner.pluginId}:${deviceId}/${toolkitId}/${toolName})`,
-        (signal) => inner.callTool(deviceId, toolkitId, toolName, req, { signal }),
+        (signal) => inner.callTool(deviceId, toolkitId, toolName, req, { signal, timeoutMs }),
       );
     },
 
     openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
-      return inner.openStream(deviceId, sink, options);
+      return runTimed(
+        openStreamTimeoutMs,
+        options?.signal,
+        CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+        `openStream(${inner.pluginId}:${deviceId})`,
+        (signal) => inner.openStream(deviceId, sink, { signal }),
+      );
     },
+
+    notifyHostResume: inner.notifyHostResume
+      ? (ev: HostResumeEvent) => inner.notifyHostResume!(ev)
+      : undefined,
 
     getDiscoveryState(): DiscoveryState {
       return discoveryState;
@@ -447,6 +522,7 @@ export function withDriverResilience(
       }
       for (const timer of leaseTimers.values()) clearInterval(timer);
       leaseTimers.clear();
+      leaseRefCounts.clear();
     },
 
     startLeaseAutoRenew(deviceId: DeviceId, meta?: Record<string, unknown>): () => void {
@@ -465,6 +541,40 @@ export function withDriverResilience(
           leaseTimers.delete(deviceId);
         }
       };
+    },
+
+    async ensureLease(deviceId: DeviceId, meta?: Record<string, unknown>): Promise<void> {
+      const refs = leaseRefCounts.get(deviceId) ?? 0;
+      leaseRefCounts.set(deviceId, refs + 1);
+      if (refs === 0) {
+        try {
+          await port.lease(deviceId, {
+            ttlSeconds: OSP_TIMEOUTS_MS.DEFAULT_LEASE_TTL_SECONDS,
+            meta,
+          });
+          port.startLeaseAutoRenew(deviceId, meta);
+        } catch (err) {
+          const after = (leaseRefCounts.get(deviceId) ?? 1) - 1;
+          if (after <= 0) leaseRefCounts.delete(deviceId);
+          else leaseRefCounts.set(deviceId, after);
+          throw err;
+        }
+      }
+    },
+
+    async releaseActiveLease(deviceId: DeviceId): Promise<void> {
+      const refs = leaseRefCounts.get(deviceId);
+      if (refs === undefined) return;
+      if (refs > 1) {
+        leaseRefCounts.set(deviceId, refs - 1);
+        return;
+      }
+      leaseRefCounts.delete(deviceId);
+      await port.releaseLease(deviceId).catch(() => {});
+    },
+
+    getActiveLeaseCount(): number {
+      return leaseTimers.size;
     },
 
     async stop(): Promise<void> {

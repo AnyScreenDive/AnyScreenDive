@@ -52,6 +52,7 @@ export const BINARY_INPUT = {
   TOUCH_ACTION_UP: 1,
   TOUCH_ACTION_MOVE: 2,
   KEYCODE_PACKET_SIZE: 5,
+  TEXT_HEADER_SIZE: 5,
   TOUCH_PACKET_SIZE: 6,
   SCROLL_PACKET_SIZE: 14,
   COORD_MAX: 65535,
@@ -453,6 +454,154 @@ export function encodeBinaryScrollPacket(
   view.setInt32(6, clampI32(deltaX), false);
   view.setInt32(10, clampI32(deltaY), false);
   return buf;
+}
+
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const HIGH_PROFILES = new Set([44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244]);
+
+/** Encodes a unified `0x01` binary UTF-8 text packet: `[0x01, len_u32BE, ...utf8]`. */
+export function encodeBinaryTextPacket(text: string): Uint8Array {
+  const bytes = TEXT_ENCODER.encode(text);
+  const buf = new Uint8Array(BINARY_INPUT.TEXT_HEADER_SIZE + bytes.byteLength);
+  buf[0] = BINARY_INPUT.TYPE_TEXT;
+  new DataView(buf.buffer).setUint32(1, bytes.byteLength, false);
+  buf.set(bytes, BINARY_INPUT.TEXT_HEADER_SIZE);
+  return buf;
+}
+
+export function decodeBinaryTextPacket(
+  buf: Uint8Array,
+  offset = 0,
+): { text: string } | null {
+  const available = buf.byteLength - offset;
+  if (available < BINARY_INPUT.TEXT_HEADER_SIZE) return null;
+  if (buf[offset] !== BINARY_INPUT.TYPE_TEXT) return null;
+  const len = new DataView(buf.buffer, buf.byteOffset + offset, BINARY_INPUT.TEXT_HEADER_SIZE).getUint32(1, false);
+  if (available < BINARY_INPUT.TEXT_HEADER_SIZE + len) return null;
+  return {
+    text: TEXT_DECODER.decode(
+      buf.subarray(
+        offset + BINARY_INPUT.TEXT_HEADER_SIZE,
+        offset + BINARY_INPUT.TEXT_HEADER_SIZE + len,
+      ),
+    ),
+  };
+}
+
+/** Zero-copy Annex-B NALU splitter handling 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes. */
+export function splitAnnexBNalus(data: Uint8Array): Uint8Array[] {
+  const n = data.byteLength;
+  if (n < 4) return [];
+  const starts: Array<[number, number]> = [];
+  for (let i = 0; i + 3 <= n; ) {
+    if (
+      data[i] === 0 &&
+      data[i + 1] === 0 &&
+      (data[i + 2] === 1 || (i + 4 <= n && data[i + 2] === 0 && data[i + 3] === 1))
+    ) {
+      const len = data[i + 2] === 1 ? 3 : 4;
+      starts.push([i, i + len]);
+      i += len;
+    } else {
+      i += 1;
+    }
+  }
+  if (!starts.length) return [data];
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < starts.length; i += 1) {
+    const body = starts[i][1];
+    const end = i + 1 < starts.length ? starts[i + 1][0] : n;
+    if (end > body) out.push(data.subarray(body, end));
+  }
+  return out;
+}
+
+function parseSingleSpsBody(body: Uint8Array): { width: number; height: number } | null {
+  const rbsp: number[] = [];
+  for (let i = 0, zeros = 0; i < body.byteLength; i += 1) {
+    const b = body[i];
+    if (zeros === 2 && b === 0x03) {
+      zeros = 0;
+      continue;
+    }
+    rbsp.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  let pos = 0;
+  const bits = (count: number): number => {
+    let val = 0;
+    for (let i = 0; i < count; i += 1) {
+      if ((pos >> 3) >= rbsp.length) throw new RangeError("SPS EOF");
+      val = (val << 1) | ((rbsp[pos >> 3] >> (7 - (pos++ & 7))) & 1);
+    }
+    return val;
+  };
+  const ue = (): number => {
+    let zeros = 0;
+    while (bits(1) === 0) if (++zeros > 32) throw new RangeError("Invalid Exp-Golomb");
+    return zeros ? (1 << zeros) - 1 + bits(zeros) : 0;
+  };
+  const se = (): number => {
+    const k = ue();
+    return k & 1 ? (k + 1) >> 1 : -((k + 1) >> 1);
+  };
+
+  const profileIdc = bits(8);
+  bits(16);
+  ue();
+  let chroma = 1;
+  let sepPlane = 0;
+  if (HIGH_PROFILES.has(profileIdc)) {
+    chroma = ue();
+    if (chroma === 3) sepPlane = bits(1);
+    ue();
+    ue();
+    bits(1);
+    if (bits(1) === 1) {
+      for (let j = 0, count = chroma !== 3 ? 8 : 12; j < count; j += 1) {
+        if (bits(1) !== 1) continue;
+        for (let i = 0, last = 8, next = 8, sz = j < 6 ? 16 : 64; i < sz; i += 1) {
+          if (next !== 0) next = (last + se() + 256) % 256;
+          if (next !== 0) last = next;
+        }
+      }
+    }
+  }
+  ue();
+  const poc = ue();
+  if (poc === 0) ue();
+  else if (poc === 1) {
+    bits(1);
+    se();
+    se();
+    for (let i = 0, count = ue(); i < count; i += 1) se();
+  }
+  ue();
+  bits(1);
+  const mbW = ue();
+  const mbH = ue();
+  const frameMbsOnly = bits(1);
+  if (frameMbsOnly === 0) bits(1);
+  bits(1);
+  const [cL, cR, cT, cB] = bits(1) === 1 ? [ue(), ue(), ue(), ue()] : [0, 0, 0, 0];
+  const subX = sepPlane === 1 ? 1 : chroma === 1 || chroma === 2 ? 2 : 1;
+  const subY = (sepPlane === 0 && chroma === 1 ? 2 : 1) * (2 - frameMbsOnly);
+  const width = (mbW + 1) * 16 - (cL + cR) * subX;
+  const height = (2 - frameMbsOnly) * (mbH + 1) * 16 - (cT + cB) * subY;
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/** Extracts native video `(width, height)` from Annex-B H.264 SPS (NALU type 7). */
+export function parseH264SpsDimensions(annexb: Uint8Array): { width: number; height: number } | null {
+  for (const nalu of splitAnnexBNalus(annexb)) {
+    if (nalu.byteLength < 2 || (nalu[0] & 0x1f) !== 7) continue;
+    try {
+      const dims = parseSingleSpsBody(nalu.subarray(1));
+      if (dims) return dims;
+    } catch {}
+  }
+  return null;
 }
 
 export function decodeBinaryScrollPacket(

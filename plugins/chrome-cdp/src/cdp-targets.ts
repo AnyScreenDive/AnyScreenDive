@@ -1,7 +1,10 @@
-import type { Client as CdpClient } from "chrome-remote-interface";
+import { OspPluginError } from "@anyscreendive/protocol";
+import CDP, { type Client as CdpClient } from "chrome-remote-interface";
 import type { PageStateSnapshot } from "./dom-helpers.ts";
-import { directLoopbackJsonGet } from "./process-safety.ts";
+import { withCdpTimeout } from "./process-safety.ts";
 import { partitionCookiesForCdp, resolveMockPayload, type CookieInput, type WebNetworkState } from "./web-network.ts";
+
+export { OspPluginError } from "@anyscreendive/protocol";
 
 export interface ChromeTabInfo {
   readonly targetId: string;
@@ -9,27 +12,6 @@ export interface ChromeTabInfo {
   readonly title: string;
   readonly active: boolean;
   readonly openerId?: string;
-}
-
-export class OspPluginError extends Error {
-  readonly status: number;
-  readonly errorCode: string;
-  readonly generation?: number;
-  readonly fieldErrors?: Record<string, string>;
-
-  constructor(
-    status: number,
-    errorCode: string,
-    message: string,
-    extra: { generation?: number; fieldErrors?: Record<string, string> } = {},
-  ) {
-    super(message);
-    this.name = "OspPluginError";
-    this.status = status;
-    this.errorCode = errorCode;
-    this.generation = extra.generation;
-    this.fieldErrors = extra.fieldErrors;
-  }
 }
 
 export const isDebuggablePageUrl = (url: string): boolean => !/^(?:chrome-extension|devtools):\/\//i.test(url.trim());
@@ -56,23 +38,27 @@ export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> 
 }
 
 export async function listDebuggableTabs(cdpPort: number, activeId: string | null): Promise<ChromeTabInfo[] | null> {
-  const raw = await directLoopbackJsonGet(`http://127.0.0.1:${cdpPort}/json/list`, 2_000).catch(() => null);
+  const raw = await withCdpTimeout(
+    CDP.List({ host: "127.0.0.1", port: cdpPort }),
+    2_000,
+    "CDP.List",
+  ).catch(() => null);
   if (!Array.isArray(raw)) return null;
   const seen = new Set<string>();
   const out: ChromeTabInfo[] = [];
   for (const item of raw) {
-    const rec = asRecord(item);
-    if (!rec || rec.type !== "page") continue;
-    const tid = nonEmptyStr(rec.id);
-    const url = String(rec.url ?? "").trim();
+    if (item.type !== "page") continue;
+    const tid = nonEmptyStr(item.id);
+    const url = String(item.url ?? "").trim();
     if (!tid || !isDebuggablePageUrl(url) || seen.has(tid)) continue;
     seen.add(tid);
+    const openerId = nonEmptyStr(asRecord(item)?.openerId);
     out.push({
       targetId: tid,
       url,
-      title: String(rec.title ?? ""),
+      title: String(item.title ?? ""),
       active: tid === activeId,
-      ...(nonEmptyStr(rec.openerId) ? { openerId: nonEmptyStr(rec.openerId)! } : {}),
+      ...(openerId ? { openerId } : {}),
     });
   }
   return out;
@@ -208,15 +194,23 @@ export async function applyCookiesViaCdp(
 }
 
 export async function pickInitialPageTarget(cdpPort: number): Promise<{ targetId: string; url: string }> {
-  const raw = await directLoopbackJsonGet(`http://127.0.0.1:${cdpPort}/json/list`, 2_500);
+  const raw = await withCdpTimeout(
+    CDP.List({ host: "127.0.0.1", port: cdpPort }),
+    2_500,
+    "CDP.List",
+  );
   if (Array.isArray(raw)) {
-    const pages = raw.map(asRecord).filter((r): r is Record<string, unknown> => r !== null && r.type === "page");
+    const pages = raw.filter((r) => r.type === "page");
     const picked = pages.find((p) => isDebuggablePageUrl(String(p.url ?? ""))) ?? pages[0];
     const tid = nonEmptyStr(picked?.id);
     if (tid) return { targetId: tid, url: String(picked?.url ?? "about:blank") };
   }
-  const created = await directLoopbackJsonGet(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, 2_500).catch(() => null);
-  const tid = nonEmptyStr(asRecord(created)?.id);
+  const created = await withCdpTimeout(
+    CDP.New({ host: "127.0.0.1", port: cdpPort, url: "about:blank" }),
+    2_500,
+    "CDP.New",
+  ).catch(() => null);
+  const tid = nonEmptyStr(created?.id);
   if (!tid) throw new Error(`No debuggable page target on CDP port ${cdpPort}`);
   return { targetId: tid, url: "about:blank" };
 }
@@ -229,7 +223,7 @@ export async function executeMappedCdpInput(
 ): Promise<boolean> {
   let dispatched = false;
   for (const cmd of cmds) {
-    if (signal?.aborted) throw new OspPluginError(504, "PLUGIN_TIMEOUT", "Input aborted before dispatch");
+    if (signal?.aborted) throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted before dispatch" });
     if (cmd.kind === "cdp") {
       await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
       dispatched = true;

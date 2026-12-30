@@ -6,3 +6,4 @@ export * from "./llm.ts";
 export * from "./chat.ts";
 export * from "./control-events.ts";
 export * from "./cli.ts";
+export * from "./json-schema.ts";

@@ -48,7 +48,8 @@ export type StreamHubEvent =
   | { readonly type: "frame"; readonly header: DecodedFrameHeader; readonly rawPacket: Uint8Array; readonly nowMs: number }
   | { readonly type: "viewer_joined"; readonly viewerId: string; readonly bufferedAmount: number; readonly nowMs: number }
   | { readonly type: "viewer_left"; readonly viewerId: string }
-  | { readonly type: "viewer_buffer"; readonly viewerId: string; readonly bufferedAmount: number; readonly nowMs: number };
+  | { readonly type: "viewer_buffer"; readonly viewerId: string; readonly bufferedAmount: number; readonly nowMs: number }
+  | { readonly type: "upstream_reset" };
 
 export type StreamHubEffect =
   | { readonly type: "send"; readonly viewerId: string; readonly packet: Uint8Array }
@@ -119,6 +120,28 @@ export function reduceStreamHubState(
   const effects: StreamHubEffect[] = [];
 
   switch (event.type) {
+    case "upstream_reset":
+      return {
+        nextState: {
+          width: 0,
+          height: 0,
+          sessionPacket: null,
+          configPacket: null,
+          keyframePacket: null,
+          deltas: [],
+          gopBytes: 0,
+          gopTruncated: false,
+          latestJpegPacket: null,
+          tileLog: [],
+          tileLogBytes: 0,
+          tileLogTruncated: false,
+          refreshInProgress: false,
+          lastKeyframeRequestAtMs: -STREAM_LIMITS.KEYFRAME_THROTTLE_MS,
+          viewers: markAllAwaiting(state.viewers),
+        },
+        effects,
+      };
+
     case "viewer_left": {
       if (!Object.hasOwn(state.viewers, event.viewerId)) return { nextState: state, effects };
       const viewers = { ...state.viewers };
@@ -338,6 +361,11 @@ export function reduceStreamHubState(
                 nextRefreshRequestAtMs: nowMs + computeRefreshBackoffMs(lagCount),
               },
             };
+            continue;
+          }
+          // Enforce 128 KiB low-water hysteresis for awaiting JPEG viewers too.
+          if (v.gate.phase === "awaiting" && v.bufferedAmount > STREAM_LIMITS.LOW_WATER_BYTES) {
+            nextViewers[id] = v;
             continue;
           }
           effects.push({ type: "send", viewerId: id, packet: rawPacket });

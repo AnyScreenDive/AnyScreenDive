@@ -1,4 +1,4 @@
-"""Structured NDJSON event recorder, frame archiver, and canonical `run-card.json` emitter."""
+"""Structured NDJSON event recorder, frame archiver, post-login timer, and canonical `run-card.json` emitter."""
 
 from __future__ import annotations
 
@@ -25,12 +25,7 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARD_EMIT_EVENTS = frozenset({"run_plan", "stage_outcome", "audit_result", "run_summary"})
 
 
-def _encode_jpeg(
-    image: bytes | bytearray | memoryview,
-    *,
-    rgb_size: tuple[int, int] | None = None,
-    quality: int = 80,
-) -> bytes:
+def _encode_jpeg(image: bytes | bytearray | memoryview, *, rgb_size: tuple[int, int] | None = None, quality: int = 80) -> bytes:
     raw = bytes(image)
     if not raw and rgb_size is None:
         raise ValueError("Cannot encode empty image bytes without rgb_size")
@@ -49,33 +44,21 @@ def _encode_jpeg(
 
 
 class EventReporter:
-    """Writes masked JSONL telemetry, prompts, JPEG frames, summary, `run-card.json`, and HTML report."""
+    """Writes redacted JSONL telemetry, prompts, JPEG frames, summary, `run-card.json`, and HTML report."""
 
     def __init__(
-        self,
-        run_id: str,
-        output_dir: str | Path,
-        secrets: Sequence[str] = (),
-        stream_to_stderr: bool = False,
-        stream_prefix: str = "",
+        self, run_id: str, output_dir: str | Path, secrets: Sequence[str] = (),
+        stream_to_stderr: bool = False, stream_prefix: str = "",
     ) -> None:
-        self.run_id = run_id
-        self.output_dir = Path(output_dir)
+        self.run_id, self.output_dir = run_id, Path(output_dir)
         self.frames_dir = self.output_dir / "frames"
-        self.events_path = self.output_dir / "events.jsonl"
-        self.digest_path = self.output_dir / "digest.txt"
-        self.prompts_path = self.output_dir / "prompts.json"
-        self.summary_path = self.output_dir / "summary.json"
-        self.report_path = self.output_dir / "report.html"
-        self.run_card_path = self.output_dir / RUN_CARD_FILENAME
+        self.events_path, self.digest_path = self.output_dir / "events.jsonl", self.output_dir / "digest.txt"
+        self.prompts_path, self.summary_path = self.output_dir / "prompts.json", self.output_dir / "summary.json"
+        self.report_path, self.run_card_path = self.output_dir / "report.html", self.output_dir / RUN_CARD_FILENAME
         self.frames_dir.mkdir(parents=True, exist_ok=True)
-        self._secrets = [s for s in secrets if s]
-        self._stream_to_stderr = bool(stream_to_stderr)
-        self._stream_prefix = stream_prefix
-        self._lock = threading.Lock()
-        self._prompts: list[dict[str, Any]] = []
-        self._process_start_mono = time.monotonic()
-        self._process_start_ms = int(time.time() * 1000)
+        self._secrets, self._stream_to_stderr, self._stream_prefix = [s for s in secrets if s], bool(stream_to_stderr), stream_prefix
+        self._lock, self._prompts = threading.Lock(), []
+        self._process_start_mono, self._process_start_ms = time.monotonic(), int(time.time() * 1000)
         self._exec_start_mono: float | None = None
         self._exec_start_ms: int | None = None
         self._exec_start_reason: str | None = None
@@ -104,28 +87,18 @@ class EventReporter:
     def total_wall_sec(self) -> float:
         return round(max(0.0, time.monotonic() - self._process_start_mono), 3)
 
-    def mark_exec_timer_start(self, reason: str = "setup_complete") -> float:
+    def mark_exec_timer_start(self, reason: str = "post_login") -> float:
         now_m, now_ms = time.monotonic(), int(time.time() * 1000)
         with self._lock:
             self._exec_start_mono, self._exec_start_ms, self._exec_start_reason = now_m, now_ms, reason
             setup_s = round(max(0.0, now_m - self._process_start_mono), 3)
         self.emit_checkpoint(CheckpointEvent(
-            run_id=self.run_id,
-            stage_index=-1,
-            label="exec_timer_start",
-            ts_ms=now_ms,
+            run_id=self.run_id, stage_index=-1, label="exec_timer_start", ts_ms=now_ms,
             data={"reason": reason, "setup_sec": setup_s, "exec_start_ms": now_ms},
         ))
         return setup_s
 
-    def save_frame(
-        self,
-        image: bytes | bytearray | memoryview,
-        name: str,
-        *,
-        rgb_size: tuple[int, int] | None = None,
-        quality: int = 80,
-    ) -> str:
+    def save_frame(self, image: bytes | bytearray | memoryview, name: str, *, rgb_size: tuple[int, int] | None = None, quality: int = 80) -> str:
         jpeg = _encode_jpeg(image, rgb_size=rgb_size, quality=quality)
         safe = _SAFE_NAME_RE.sub("_", Path(name).name).strip("._") or "frame.jpg"
         safe = safe if safe.lower().endswith((".jpg", ".jpeg")) else f"{safe}.jpg"
@@ -133,32 +106,12 @@ class EventReporter:
             (self.frames_dir / safe).write_bytes(jpeg)
         return f"frames/{safe}"
 
-    def save_tick_frame(
-        self,
-        tick_index: int,
-        image: bytes | bytearray | memoryview,
-        *,
-        rgb_size: tuple[int, int] | None = None,
-        quality: int = 80,
-    ) -> str:
+    def save_tick_frame(self, tick_index: int, image: bytes | bytearray | memoryview, *, rgb_size: tuple[int, int] | None = None, quality: int = 80) -> str:
         return self.save_frame(image, f"tick_{tick_index:03d}.jpg", rgb_size=rgb_size, quality=quality)
 
-    def save_checkpoint_frame(
-        self,
-        stage_index: int,
-        image: bytes | bytearray | memoryview,
-        *,
-        rgb_size: tuple[int, int] | None = None,
-        suffix: str = "",
-        quality: int = 82,
-    ) -> str:
+    def save_checkpoint_frame(self, stage_index: int, image: bytes | bytearray | memoryview, *, rgb_size: tuple[int, int] | None = None, suffix: str = "", quality: int = 82) -> str:
         sfx = _SAFE_NAME_RE.sub("_", suffix).strip("_") if suffix else ""
-        return self.save_frame(
-            image,
-            f"ckpt_S{stage_index:02d}_{sfx}.jpg" if sfx else f"ckpt_S{stage_index:02d}.jpg",
-            rgb_size=rgb_size,
-            quality=quality,
-        )
+        return self.save_frame(image, f"ckpt_S{stage_index:02d}_{sfx}.jpg" if sfx else f"ckpt_S{stage_index:02d}.jpg", rgb_size=rgb_size, quality=quality)
 
     def _redact_model(self, event: ReportEvent) -> ReportEvent:
         with self._lock:
@@ -183,20 +136,11 @@ class EventReporter:
 
     emit_plan = emit_tick = emit_tool = emit_checkpoint = emit_audit = emit_stage_outcome = emit_event
 
-    def record_prompt(
-        self,
-        name: str,
-        content: str,
-        *,
-        stage_index: int | None = None,
-        meta: dict[str, Any] | None = None,
-    ) -> None:
+    def record_prompt(self, name: str, content: str, *, stage_index: int | None = None, meta: dict[str, Any] | None = None) -> None:
         with self._lock:
             sec = tuple(self._secrets)
             self._prompts.append({
-                "name": mask_secrets(name, sec),
-                "content": mask_secrets(content, sec),
-                "ts_ms": int(time.time() * 1000),
+                "name": mask_secrets(name, sec), "content": mask_secrets(content, sec), "ts_ms": int(time.time() * 1000),
                 **({"stage_index": stage_index} if stage_index is not None else {}),
                 **({"meta": redact_value(meta, sec)} if meta else {}),
             })
@@ -215,21 +159,26 @@ class EventReporter:
         if self._exec_start_mono is not None:
             meta.setdefault("setup_sec", self.setup_sec())
             meta.setdefault("exec_wall_sec", self.exec_wall_sec())
-            meta.setdefault("exec_timer_reason", self._exec_start_reason or "setup_complete")
+            meta.setdefault("exec_timer_reason", self._exec_start_reason or "post_login")
             meta.setdefault("exec_start_ms", self._exec_start_ms)
-        clean_summary = summary.model_copy(update={"meta": meta, "report_path": summary.report_path or "report.html"})
-        clean_summary = RunSummary.model_validate(redact_value(clean_summary.model_dump(mode="json"), tuple(self._secrets)))
-        atomic_write_text(self.summary_path, clean_summary.model_dump_json(indent=2) + "\n")
+        clean_summary = self._redact_model(summary.model_copy(update={
+            "meta": meta, "report_path": summary.report_path or "report.html",
+            "wall_ms": summary.wall_ms if summary.wall_ms > 0 or self._exec_start_mono is None else self.exec_wall_ms(),
+            "started_at_ms": summary.started_at_ms or self._process_start_ms,
+            "finished_at_ms": summary.finished_at_ms or int(time.time() * 1000),
+        }))
+        assert isinstance(clean_summary, RunSummary)
+        with self._lock:
+            sec = tuple(self._secrets)
+            atomic_write_text(self.summary_path, clean_summary.model_dump_json(indent=2) + "\n")
+            if self._prompts and not self.prompts_path.exists():
+                self.prompts_path.write_text(json.dumps(self._prompts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        html_path = write_html_report(self.output_dir)
+        write_run_digest(self.output_dir, secrets=sec)
+        write_agent_manifest(self.output_dir, secrets=sec)
+        write_run_card(self.output_dir)
         self.emit_event(clean_summary)
-        with contextlib.suppress(Exception):
-            write_run_digest(self.output_dir, secrets=tuple(self._secrets))
-        with contextlib.suppress(Exception):
-            write_agent_manifest(self.output_dir)
-        with contextlib.suppress(Exception):
-            write_html_report(self.output_dir)
-        with contextlib.suppress(Exception):
-            write_run_card(self.output_dir)
-        return self.summary_path
+        return html_path
 
     def write_interrupted(
         self,
@@ -257,12 +206,14 @@ class EventReporter:
             finished_at_ms=now_ms,
             meta={"interrupted": True, "fatal_error": reason, "status": "interrupted"},
         )
-        atomic_write_text(self.summary_path, summary.model_dump_json(indent=2) + "\n")
-        with contextlib.suppress(Exception), self.events_path.open("a", encoding="utf-8") as fp:
-            fp.write(summary.model_dump_json() + "\n")
-            fp.flush()
+        with self._lock:
+            sec = tuple(self._secrets)
+            atomic_write_text(self.summary_path, summary.model_dump_json(indent=2) + "\n")
+            with contextlib.suppress(Exception), self.events_path.open("a", encoding="utf-8") as fp:
+                fp.write(summary.model_dump_json() + "\n")
+                fp.flush()
         with contextlib.suppress(Exception):
-            write_run_digest(self.output_dir, secrets=tuple(self._secrets))
+            write_run_digest(self.output_dir, secrets=sec)
         with contextlib.suppress(Exception):
             write_html_report(self.output_dir)
         with contextlib.suppress(Exception):

@@ -1,0 +1,278 @@
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  Globe,
+  Lock,
+  Maximize2,
+  Minimize2,
+  RotateCw,
+  WifiOff,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import type { DeviceItemDTO } from "../store/types.ts";
+import type { MediaTelemetry } from "../workers/media-worker.ts";
+import { LiveStatusDot } from "./BrandLogo.tsx";
+import { INITIAL_MEDIA_TELEMETRY, LiveViewportCanvas, useFittedFrameBox, type LiveViewportHandle } from "./LiveViewportCanvas.tsx";
+import { MacSelect } from "./ui/MacPrimitives.tsx";
+
+export type BrowserStageAction = "back" | "forward" | "reload" | "delete";
+
+export interface BrowserStageCardProps {
+  readonly device: DeviceItemDTO;
+  readonly currentUrl: string;
+  readonly urlDraft: string;
+  readonly isWideCanvas: boolean;
+  readonly isAIActive: boolean;
+  readonly diveHUD?: ReactNode;
+  readonly onUrlDraftChange: (next: string) => void;
+  readonly onNavigate: (e: FormEvent) => void;
+  readonly onAction: (action: BrowserStageAction) => void;
+  readonly onResizePreset: (preset: string, containerRect: { width: number; height: number }) => void;
+  readonly onToggleWideCanvas: () => void;
+  readonly onGeneration?: (generation: number, currentUrl?: string) => void;
+  readonly onScreenshot: (blob?: Blob | null) => void;
+}
+
+const ICON_BTN =
+  "appearance-none w-[26px] h-[26px] inline-flex items-center justify-center border-0 rounded-md bg-transparent text-wb-muted hover:text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color,color] duration-150 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed";
+
+const CHROME_HEADERS_H = 78;
+
+export function BrowserStageCard(p: BrowserStageCardProps) {
+  const { t } = useTranslation();
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const handleRef = useRef<LiveViewportHandle | null>(null);
+  const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
+  const [capturing, setCapturing] = useState(false);
+
+  const rawDsf = Number(p.device.meta?.deviceScaleFactor);
+  const dsf = Number.isFinite(rawDsf) && rawDsf > 1 ? rawDsf : 1;
+  const metaLogicalW = Number(p.device.meta?.logicalWidth);
+  const metaLogicalH = Number(p.device.meta?.logicalHeight);
+  const logicalW =
+    Number.isFinite(metaLogicalW) && metaLogicalW > 0
+      ? Math.round(metaLogicalW)
+      : tel.width > 0
+        ? Math.round(tel.width / dsf)
+        : p.device.capabilities.nativeWidth || 0;
+  const logicalH =
+    Number.isFinite(metaLogicalH) && metaLogicalH > 0
+      ? Math.round(metaLogicalH)
+      : tel.height > 0
+        ? Math.round(tel.height / dsf)
+        : p.device.capabilities.nativeHeight || 0;
+
+  const aspectW = tel.width > 0 ? tel.width : logicalW || 1920;
+  const aspectH = tel.height > 0 ? tel.height : logicalH || 1080;
+  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + (p.isAIActive && p.diveHUD ? 48 : 28));
+
+  const supportsResize = p.device.capabilities.inputs.includes("resize");
+  const connected = tel.connected;
+  const trimmedUrl = (p.currentUrl || "").trim();
+  const isBlank = connected && tel.decodedFrames > 0 && trimmedUrl === "about:blank";
+  const statusColor = connected ? "var(--wb-green)" : "var(--wb-orange)";
+  const statusLabel = connected ? t("devices.stateAvailable", "Available") : t("viewport.connecting", "Connecting");
+
+  const handleCapture = async () => {
+    if (capturing || !handleRef.current) return;
+    setCapturing(true);
+    try {
+      p.onScreenshot(await handleRef.current.captureScreenshot());
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  return (
+    <div ref={stageRef} className="w-full h-full flex flex-col items-center justify-center gap-2.5 min-h-0 px-3.5 py-3 overflow-hidden bg-wb-canvas">
+      <div
+        className={`max-w-full flex flex-col rounded-[11px] overflow-hidden transition-[box-shadow,border-color] duration-200 bg-wb-card ${
+          p.isAIActive
+            ? "border-[0.75px] border-wb-accent/65"
+            : "border-[0.5px] border-wb-sep"
+        }`}
+        style={{
+          width: fitted ? `${fitted.width}px` : "100%",
+          boxShadow: p.isAIActive
+            ? "0 0 0 1.5px color-mix(in srgb, var(--wb-accent) 42%, transparent), var(--wb-shadow-modal)"
+            : "inset 0 0.5px 0 var(--wb-card-specular), var(--wb-shadow-modal)",
+        }}
+      >
+        <div
+          className="min-h-[38px] flex items-center gap-2 px-2.5 py-[5px] shrink-0 border-b-[0.5px] border-wb-sep"
+          style={{
+            background: "var(--wb-surface-bar)",
+            backdropFilter: "var(--wb-glass-filter)",
+            WebkitBackdropFilter: "var(--wb-glass-filter)",
+          }}
+        >
+          <div className="flex items-center gap-[6px] pr-1 shrink-0" aria-hidden="true">
+            <span className="w-[10px] h-[10px] rounded-full bg-[#ff5f57] border-[0.5px] border-black/10" />
+            <span className="w-[10px] h-[10px] rounded-full bg-[#febc2e] border-[0.5px] border-black/10" />
+            <span className="w-[10px] h-[10px] rounded-full bg-[#28c840] border-[0.5px] border-black/10" />
+          </div>
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            <LiveStatusDot color={statusColor} isActive={connected} />
+            <span className="text-[12.5px] font-semibold truncate min-w-0" title={p.device.name}>
+              {p.device.name}
+            </span>
+            <span className="text-[11px] whitespace-nowrap shrink-0 text-wb-muted">{statusLabel}</span>
+          </div>
+          <div className="flex items-center gap-[5px] shrink-0">
+            {supportsResize && (() => {
+              const currentSizeValue = logicalW > 0 && logicalH > 0 ? `${logicalW}x${logicalH}` : "";
+              const presetOptions = [
+                { value: "1920x1080", label: t("viewport.resize1080p", "1920×1080") },
+                { value: "2560x1440", label: t("viewport.resize1440p", "2560×1440") },
+                ...(currentSizeValue && currentSizeValue !== "1920x1080" && currentSizeValue !== "2560x1440"
+                  ? [{ value: currentSizeValue, label: `${logicalW}×${logicalH}` }]
+                  : []),
+                { value: "fit", label: t("viewport.resizeFitWindow", "Fit Window") },
+              ];
+              return (
+                <MacSelect
+                  compact
+                  value={currentSizeValue}
+                  onValueChange={(preset) => {
+                    if (preset === currentSizeValue) return;
+                    const rect = stageRef.current?.getBoundingClientRect();
+                    p.onResizePreset(preset, {
+                      width: Math.max(640, (rect?.width ?? 1280) - 28),
+                      height: Math.max(360, (rect?.height ?? 720) - CHROME_HEADERS_H - 28),
+                    });
+                  }}
+                  ariaLabel={t("viewport.resizeLabel", "Resolution")}
+                  placeholder={logicalW > 0 && logicalH > 0 ? `${logicalW}×${logicalH}` : t("viewport.resizeLabel", "Resolution")}
+                  options={presetOptions}
+                />
+              );
+            })()}
+          </div>
+        </div>
+
+        <form
+          className="h-10 flex items-center gap-1.5 px-2.5 shrink-0 border-b-[0.5px] border-wb-sep"
+          style={{
+            background: "var(--wb-surface-bar)",
+            backdropFilter: "var(--wb-glass-filter)",
+            WebkitBackdropFilter: "var(--wb-glass-filter)",
+          }}
+          onSubmit={p.onNavigate}
+        >
+          <div className="inline-flex items-center gap-0.5 shrink-0">
+            {(
+              [
+                ["back", t("viewport.browserBack", "Back"), !connected, <ChevronLeft key="b" size={13.5} />],
+                ["forward", t("viewport.browserForward", "Forward"), !connected, <ChevronRight key="f" size={13.5} />],
+                ["reload", t("viewport.browserReload", "Reload"), !connected, <RotateCw key="r" size={12} />],
+              ] as const
+            ).map(([action, label, disabled, icon]) => (
+              <button
+                key={action}
+                type="button"
+                className={ICON_BTN}
+                disabled={disabled}
+                onClick={() => p.onAction(action)}
+                title={label}
+                aria-label={label}
+              >
+                {icon}
+              </button>
+            ))}
+          </div>
+          <div className="flex-1 min-w-0 h-[26px] flex items-center gap-1.5 px-2 rounded-[7px] bg-wb-input border-[0.5px] border-wb-pill-border focus-within:border-wb-accent focus-within:ring-2 focus-within:ring-wb-accent/20">
+            <span className="inline-flex items-center shrink-0 text-wb-muted" aria-hidden="true">
+              {!connected ? (
+                <WifiOff size={11} className="text-wb-orange" />
+              ) : p.urlDraft.startsWith("https://") ? (
+                <Lock size={10.5} className="text-wb-green" />
+              ) : (
+                <Globe size={11} />
+              )}
+            </span>
+            <input
+              ref={urlInputRef}
+              className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text"
+              placeholder={t("viewport.urlPlaceholder", "Enter URL and press Enter…")}
+              value={p.urlDraft}
+              onChange={(e) => p.onUrlDraftChange(e.target.value)}
+              spellCheck={false}
+            />
+            {tel.decodedFrames > 0 || connected ? (
+              <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+                <span className={`w-[5.5px] h-[5.5px] rounded-full ${tel.decodedFrames > 0 ? "bg-wb-green" : "bg-wb-orange"}`} />
+                <span>
+                  {tel.decodedFrames > 0
+                    ? tel.fps > 0
+                      ? `${tel.fps}fps`
+                      : t("viewport.connected", "Connected")
+                    : t("viewport.connecting", "Connecting")}
+                </span>
+              </span>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            className={ICON_BTN}
+            disabled={!connected || capturing}
+            onClick={() => void handleCapture()}
+            title={t("viewport.screenshot", "Screenshot")}
+            aria-label={t("viewport.screenshot", "Screenshot")}
+          >
+            <Camera size={12.5} />
+          </button>
+          <button
+            type="button"
+            className={`${ICON_BTN}${p.isWideCanvas ? " !text-wb-accent !bg-wb-accent-soft" : ""}`}
+            onClick={p.onToggleWideCanvas}
+            title={p.isWideCanvas ? t("viewport.restoreSplit", "Restore split view") : t("viewport.maximizeCanvas", "Expand browser canvas")}
+            aria-label={p.isWideCanvas ? t("viewport.restoreSplit", "Restore split view") : t("viewport.maximizeCanvas", "Expand browser canvas")}
+          >
+            {p.isWideCanvas ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+          </button>
+        </form>
+
+        <div
+          className="relative overflow-hidden bg-wb-card"
+          style={{
+            width: fitted ? `${fitted.width}px` : "100%",
+            height: fitted ? `${fitted.height}px` : "auto",
+            aspectRatio: fitted ? undefined : `${aspectW} / ${aspectH}`,
+          }}
+        >
+          <LiveViewportCanvas
+            device={p.device}
+            variant="bare"
+            onGeneration={p.onGeneration}
+            onTelemetry={setTel}
+            onHandleReady={(h) => {
+              handleRef.current = h;
+            }}
+          />
+          {isBlank && (
+            <div className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-3 p-6 text-center bg-wb-card text-wb-text">
+              <div className="w-12 h-12 rounded-[13px] inline-flex items-center justify-center text-white shadow-md bg-gradient-to-br from-[#3d8ffa] to-[#145cd9]">
+                <Globe size={24} />
+              </div>
+              <div className="text-[14.5px] font-semibold">{t("viewport.browserNewTabTitle", "New Tab · Browser Ready")}</div>
+              <div className="text-[12px] max-w-[340px] leading-relaxed text-wb-muted">
+                {t("viewport.browserNewTabDesc", "Enter a URL in the address bar above, or ask the AI assistant to open a page.")}
+              </div>
+              <button
+                type="button"
+                className="appearance-none border-0 bg-transparent text-[12px] font-medium cursor-pointer px-1.5 py-0.5 text-wb-accent-text hover:underline"
+                onClick={() => urlInputRef.current?.focus()}
+              >
+                {t("viewport.focusAddressBar", "Focus address bar")}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+      {p.isAIActive && p.diveHUD && <div className="w-full flex items-center justify-center shrink-0 min-h-8">{p.diveHUD}</div>}
+    </div>
+  );
+}

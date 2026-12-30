@@ -1,5 +1,6 @@
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Duplex } from "node:stream";
+import type { ControlEvent } from "@anyscreendive/protocol";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import type { AuthCookieManager } from "./auth-cookie.ts";
 
@@ -10,10 +11,21 @@ export type CustomWsUpgradeHandler = (
   pathname: string,
 ) => boolean;
 
+export interface ChatSocketTarget {
+  readonly pluginId?: string;
+  readonly deviceId?: string;
+  readonly sessionId?: string;
+}
+
 export interface CoreWsHandlers {
   onControlConnection?: (ws: WebSocket, req: IncomingMessage) => void;
   onControlMessage?: (ws: WebSocket, raw: RawData, isBinary: boolean) => void;
-  onChatConnection?: (ws: WebSocket, sessionId: string | null, req: IncomingMessage) => void;
+  onChatConnection?: (
+    ws: WebSocket,
+    sessionId: string | null,
+    req: IncomingMessage,
+    target?: ChatSocketTarget,
+  ) => void;
   onStreamConnection?: (ws: WebSocket, pluginId: string, deviceId: string, req: IncomingMessage) => void;
 }
 
@@ -92,6 +104,7 @@ export class CoreWsHub implements AsyncDisposable {
   private readonly customUpgrades: CustomWsUpgradeHandler[] = [];
   private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   private readonly sockets = new Map<WebSocket, WsRole>();
+  private readonly chatTargets = new Map<WebSocket, ChatSocketTarget>();
   private readonly missedPongs = new WeakMap<WebSocket, number>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
 
@@ -155,6 +168,11 @@ export class CoreWsHub implements AsyncDisposable {
     }
   }
 
+  private dropSocket(ws: WebSocket): void {
+    this.sockets.delete(ws);
+    this.chatTargets.delete(ws);
+  }
+
   private upgrade(
     req: IncomingMessage,
     socket: Duplex,
@@ -166,7 +184,7 @@ export class CoreWsHub implements AsyncDisposable {
       this.sockets.set(ws, role);
       this.missedPongs.set(ws, 0);
       this.onActivity?.();
-      const drop = () => this.sockets.delete(ws);
+      const drop = () => this.dropSocket(ws);
       ws.on("pong", () => this.missedPongs.set(ws, 0))
         .on("close", drop)
         .on("error", drop);
@@ -201,7 +219,24 @@ export class CoreWsHub implements AsyncDisposable {
 
     if (pathname === "/ws/chat") {
       this.upgrade(req, socket, head, "chat", (ws) => {
-        this.handlers.onChatConnection?.(ws, null, req);
+        const target: ChatSocketTarget = {};
+        this.chatTargets.set(ws, target);
+        this.handlers.onChatConnection?.(ws, null, req, target);
+      });
+      return;
+    }
+    const chatDeviceMatch = /^\/ws\/chat\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (chatDeviceMatch) {
+      const pluginId = decodeSegment(chatDeviceMatch[1]!);
+      const deviceId = decodeSegment(chatDeviceMatch[2]!);
+      if (pluginId === null || deviceId === null) {
+        rejectUpgrade(socket, 400, "Invalid chat path encoding");
+        return;
+      }
+      this.upgrade(req, socket, head, "chat", (ws) => {
+        const target: ChatSocketTarget = { pluginId, deviceId };
+        this.chatTargets.set(ws, target);
+        this.handlers.onChatConnection?.(ws, null, req, target);
       });
       return;
     }
@@ -213,7 +248,9 @@ export class CoreWsHub implements AsyncDisposable {
         return;
       }
       this.upgrade(req, socket, head, "chat", (ws) => {
-        this.handlers.onChatConnection?.(ws, targetId, req);
+        const target: ChatSocketTarget = { sessionId: targetId };
+        this.chatTargets.set(ws, target);
+        this.handlers.onChatConnection?.(ws, targetId, req, target);
       });
       return;
     }
@@ -242,9 +279,9 @@ export class CoreWsHub implements AsyncDisposable {
     rejectUpgrade(socket, 404, `Unknown WebSocket endpoint: ${pathname}`);
   }
 
-  broadcastControl(event: unknown): void {
+  broadcastControl(event: ControlEvent): void {
     const isLog = isLogControlEvent(event);
-    const payload = typeof event === "string" ? event : JSON.stringify(event);
+    const payload = JSON.stringify(event);
     for (const [ws, role] of [...this.sockets.entries()]) {
       if (role !== "control") continue;
       if (ws.readyState >= WebSocket.CLOSING) {
@@ -268,6 +305,35 @@ export class CoreWsHub implements AsyncDisposable {
     }
   }
 
+  broadcastChat(event: unknown, target?: ChatSocketTarget): void {
+    const payload = typeof event === "string" ? event : JSON.stringify(event);
+    for (const [ws, sockTarget] of [...this.chatTargets.entries()]) {
+      if (ws.readyState >= WebSocket.CLOSING) {
+        this.dropSocket(ws);
+        continue;
+      }
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const isGlobal = !sockTarget.pluginId && !sockTarget.deviceId && !sockTarget.sessionId;
+      const matchesDevice =
+        Boolean(sockTarget.pluginId && sockTarget.deviceId) &&
+        target?.pluginId === sockTarget.pluginId &&
+        target?.deviceId === sockTarget.deviceId;
+      const matchesSession =
+        Boolean(sockTarget.sessionId) && target?.sessionId === sockTarget.sessionId;
+      if (!isGlobal && !matchesDevice && !matchesSession) continue;
+      if (ws.bufferedAmount > CONTROL_DISCONNECT_BYTES) {
+        safeClose(ws, 1009, "Chat socket backpressure exceeded 8 MiB");
+        this.dropSocket(ws);
+        continue;
+      }
+      try {
+        ws.send(payload);
+      } catch {
+        this.dropSocket(ws);
+      }
+    }
+  }
+
   closeAll(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -277,6 +343,7 @@ export class CoreWsHub implements AsyncDisposable {
       safeClose(ws, 1001, "Core server shutting down");
     }
     this.sockets.clear();
+    this.chatTargets.clear();
     this.wss.close();
   }
 

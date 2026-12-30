@@ -1,0 +1,328 @@
+/**
+ * Cross-device Pi session index with incremental `(mtimeMs, size)` cache.
+ * ZERO Pi SDK imports, ZERO sync fs I/O, ZERO `process.env` reads.
+ */
+
+import type { Dirent } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
+import path from "node:path";
+import type { PlatformKind } from "@anyscreendive/protocol";
+import { fileExists, readJsonFile } from "../shared/utils.ts";
+import {
+  isPathInsideDir,
+  isValidSessionId,
+  normalizeThinkingLevel,
+  readJsonlFileTolerant,
+  type PiSessionUIProjection,
+  type SessionSummaryItem,
+} from "./session-persistence.ts";
+
+export const GLOBAL_SESSIONS_SUBDIR = "_global";
+export const globalSessionsDir = (piSessionsRoot: string): string =>
+  path.join(piSessionsRoot, GLOBAL_SESSIONS_SUBDIR);
+
+export interface GlobalSessionSummaryItem extends SessionSummaryItem {
+  readonly pluginId?: string;
+  readonly deviceId: string;
+  readonly platform: PlatformKind;
+  readonly deviceLabel: string;
+  readonly sessionDir: string;
+  readonly jsonlPath: string | null;
+  readonly projectionPath: string;
+}
+
+export interface ResolvedSessionLocation {
+  readonly sessionId: string;
+  readonly sessionDir: string;
+  readonly jsonlPath: string | null;
+  readonly projectionPath: string;
+  readonly pluginId?: string;
+  readonly deviceId: string;
+  readonly platform: PlatformKind;
+  readonly deviceLabel: string;
+}
+
+export interface GlobalSessionListOptions {
+  readonly defaultModelId?: string;
+  readonly defaultThinkingLevel?: string;
+  readonly platform?: string;
+  readonly pluginId?: string;
+  readonly deviceId?: string;
+  readonly q?: string;
+}
+
+interface StatEntry {
+  readonly dir: string;
+  readonly subdirName: string;
+  readonly name: string;
+  readonly fullPath: string;
+  readonly isJsonl: boolean;
+  readonly mtimeMs: number;
+  readonly size: number;
+}
+
+interface GroupCandidate {
+  readonly dir: string;
+  readonly subdirName: string;
+  readonly sessionId: string;
+  jsonl: StatEntry | null;
+  proj: StatEntry | null;
+}
+
+interface CachedEntry {
+  readonly dir: string;
+  readonly jsonlPath: string | null;
+  readonly jsonlMtimeMs: number;
+  readonly jsonlSize: number;
+  readonly projPath: string;
+  readonly projMtimeMs: number;
+  readonly projSize: number;
+  readonly summary: GlobalSessionSummaryItem;
+}
+
+const PROJ_SUFFIX = ".ui.json";
+const TS_JSONL_RE = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)\.jsonl$/i;
+
+function extractJsonlSessionId(fileName: string): string | null {
+  const match = TS_JSONL_RE.exec(fileName);
+  if (match?.[1] && isValidSessionId(match[1])) return match[1];
+  const base = path.basename(fileName, ".jsonl");
+  return isValidSessionId(base) ? base : null;
+}
+
+export class GlobalSessionIndex {
+  readonly piSessionsRoot: string;
+  private readonly cache = new Map<string, CachedEntry>();
+  private readonly bySessionId = new Map<string, GlobalSessionSummaryItem>();
+  private generation = 0;
+  private hasScanned = false;
+
+  constructor(piSessionsRoot: string) {
+    this.piSessionsRoot = path.resolve(piSessionsRoot);
+  }
+
+  invalidate(sessionId?: string): void {
+    this.generation += 1;
+    if (sessionId) {
+      this.bySessionId.delete(sessionId);
+      for (const key of this.cache.keys()) {
+        if (key.endsWith(`\0${sessionId}`)) this.cache.delete(key);
+      }
+    } else {
+      this.cache.clear();
+      this.bySessionId.clear();
+      this.hasScanned = false;
+    }
+  }
+
+  private async listTargetDirs(): Promise<Array<{ dir: string; subdirName: string }>> {
+    const out: Array<{ dir: string; subdirName: string }> = [{ dir: this.piSessionsRoot, subdirName: "" }];
+    let entries: Dirent[];
+    try {
+      entries = await readdir(this.piSessionsRoot, { withFileTypes: true });
+    } catch {
+      return out;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith("_inline-skills")) continue;
+      out.push({ dir: path.join(this.piSessionsRoot, ent.name), subdirName: ent.name });
+    }
+    return out;
+  }
+
+  private async buildSummary(cand: GroupCandidate): Promise<CachedEntry | null> {
+    const projPath = cand.proj?.fullPath ?? path.join(cand.dir, `${cand.sessionId}${PROJ_SUFFIX}`);
+    const proj = cand.proj ? await readJsonFile<PiSessionUIProjection>(projPath) : null;
+    const jsonlRes = cand.jsonl && !proj ? await readJsonlFileTolerant(cand.jsonl.fullPath) : null;
+
+    const firstUser = proj?.messages?.find((m) => m.role === "user" && typeof m.text === "string" && m.text.trim());
+    const fallbackTitle = jsonlRes?.entries.find((e) => e.type === "message")?.message;
+    const title = (
+      proj?.title ||
+      (typeof firstUser?.text === "string" ? firstUser.text : "") ||
+      (typeof fallbackTitle === "string" ? fallbackTitle : "") ||
+      cand.sessionId
+    )
+      .trim()
+      .slice(0, 80);
+
+    const updatedAtMs = Math.max(cand.proj?.mtimeMs ?? 0, cand.jsonl?.mtimeMs ?? 0, proj?.updatedAtMs ?? 0);
+    const createdAtMs = proj?.messages?.[0]?.createdAtMs ?? updatedAtMs;
+    const pluginId = proj?.pluginId;
+    const deviceId = proj?.deviceId || cand.subdirName || "unknown";
+    const platform: PlatformKind = proj?.platform || "desktop";
+    const deviceLabel = proj?.deviceLabel || deviceId;
+
+    const summary: GlobalSessionSummaryItem = {
+      sessionId: cand.sessionId,
+      title,
+      createdAtMs,
+      updatedAtMs,
+      messageCount: proj?.messages?.length ?? jsonlRes?.entries.length ?? 0,
+      modelId: proj?.modelId ?? "",
+      thinkingLevel: proj?.thinkingLevel ?? "high",
+      ...(pluginId ? { pluginId } : {}),
+      deviceId,
+      platform,
+      deviceLabel,
+      sessionDir: cand.dir,
+      jsonlPath: cand.jsonl?.fullPath ?? null,
+      projectionPath: projPath,
+    };
+    return {
+      dir: cand.dir,
+      jsonlPath: cand.jsonl?.fullPath ?? null,
+      jsonlMtimeMs: cand.jsonl?.mtimeMs ?? -1,
+      jsonlSize: cand.jsonl?.size ?? -1,
+      projPath,
+      projMtimeMs: cand.proj?.mtimeMs ?? -1,
+      projSize: cand.proj?.size ?? -1,
+      summary,
+    };
+  }
+
+  async scan(): Promise<GlobalSessionSummaryItem[]> {
+    const gen = this.generation;
+    const dirs = await this.listTargetDirs();
+    const groups = new Map<string, GroupCandidate>();
+
+    for (const target of dirs) {
+      let names: string[];
+      try {
+        names = await readdir(target.dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const isProj = name.endsWith(PROJ_SUFFIX);
+        const isJsonl = name.endsWith(".jsonl");
+        if (!isProj && !isJsonl) continue;
+        const sessionId = isProj ? name.slice(0, -PROJ_SUFFIX.length) : extractJsonlSessionId(name);
+        if (!sessionId || !isValidSessionId(sessionId)) continue;
+        const fullPath = path.join(target.dir, name);
+        const info = await stat(fullPath).catch(() => null);
+        if (!info?.isFile()) continue;
+        const statEntry: StatEntry = {
+          dir: target.dir,
+          subdirName: target.subdirName,
+          name,
+          fullPath,
+          isJsonl,
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+        };
+        const key = `${target.dir}\0${sessionId}`;
+        let group = groups.get(key);
+        if (!group) {
+          group = { dir: target.dir, subdirName: target.subdirName, sessionId, jsonl: null, proj: null };
+          groups.set(key, group);
+        }
+        if (isProj) group.proj = statEntry;
+        else if (!group.jsonl || group.jsonl.mtimeMs <= statEntry.mtimeMs) group.jsonl = statEntry;
+      }
+    }
+
+    const seenKeys = new Set<string>();
+    const results: GlobalSessionSummaryItem[] = [];
+    for (const [key, cand] of groups.entries()) {
+      const cached = this.cache.get(key);
+      const projPath = cand.proj?.fullPath ?? path.join(cand.dir, `${cand.sessionId}${PROJ_SUFFIX}`);
+      if (
+        cached &&
+        cached.jsonlPath === (cand.jsonl?.fullPath ?? null) &&
+        cached.jsonlMtimeMs === (cand.jsonl?.mtimeMs ?? -1) &&
+        cached.jsonlSize === (cand.jsonl?.size ?? -1) &&
+        cached.projPath === projPath &&
+        cached.projMtimeMs === (cand.proj?.mtimeMs ?? -1) &&
+        cached.projSize === (cand.proj?.size ?? -1)
+      ) {
+        seenKeys.add(key);
+        results.push(cached.summary);
+        continue;
+      }
+      const built = await this.buildSummary(cand);
+      if (!built) continue;
+      seenKeys.add(key);
+      if (this.generation === gen) this.cache.set(key, built);
+      results.push(built.summary);
+    }
+
+    const deduped = new Map<string, GlobalSessionSummaryItem>();
+    for (const item of results) {
+      const prev = deduped.get(item.sessionId);
+      if (!prev || item.updatedAtMs > prev.updatedAtMs) deduped.set(item.sessionId, item);
+    }
+    if (this.generation === gen) {
+      for (const key of this.cache.keys()) if (!seenKeys.has(key)) this.cache.delete(key);
+      this.bySessionId.clear();
+      for (const [id, item] of deduped.entries()) this.bySessionId.set(id, item);
+      this.hasScanned = true;
+    }
+    return [...deduped.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs || b.sessionId.localeCompare(a.sessionId));
+  }
+
+  async listAll(opts: GlobalSessionListOptions = {}): Promise<GlobalSessionSummaryItem[]> {
+    const raw = await this.scan();
+    const defModel = opts.defaultModelId ?? "";
+    const defThink = normalizeThinkingLevel(opts.defaultThinkingLevel ?? "high", "high");
+    const q = opts.q?.trim().toLowerCase() ?? "";
+    return raw
+      .filter((s) => {
+        if (opts.platform && s.platform !== opts.platform) return false;
+        if (opts.pluginId && s.pluginId !== opts.pluginId) return false;
+        if (opts.deviceId && s.deviceId !== opts.deviceId) return false;
+        if (q && !`${s.title}\n${s.deviceLabel}\n${s.deviceId}\n${s.sessionId}\n${s.platform}`.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      })
+      .map((s) => ({
+        ...s,
+        modelId: s.modelId || defModel,
+        thinkingLevel: normalizeThinkingLevel(s.thinkingLevel || defThink, defThink),
+      }));
+  }
+
+  async resolveLocation(sessionId: string): Promise<ResolvedSessionLocation | null> {
+    if (!isValidSessionId(sessionId)) return null;
+    let hit = this.hasScanned ? (this.bySessionId.get(sessionId) ?? null) : null;
+    if (!hit || (hit.jsonlPath && !(await fileExists(hit.jsonlPath)))) {
+      await this.scan();
+      hit = this.bySessionId.get(sessionId) ?? null;
+    }
+    if (!hit) return null;
+    if (!isPathInsideDir(hit.projectionPath, this.piSessionsRoot) && path.dirname(hit.projectionPath) !== this.piSessionsRoot) {
+      return null;
+    }
+    return {
+      sessionId: hit.sessionId,
+      sessionDir: hit.sessionDir,
+      jsonlPath: hit.jsonlPath,
+      projectionPath: hit.projectionPath,
+      ...(hit.pluginId ? { pluginId: hit.pluginId } : {}),
+      deviceId: hit.deviceId,
+      platform: hit.platform,
+      deviceLabel: hit.deviceLabel,
+    };
+  }
+}
+
+const sharedIndexes = new Map<string, GlobalSessionIndex>();
+
+export function getSharedGlobalSessionIndex(piSessionsRoot: string): GlobalSessionIndex {
+  const key = path.resolve(piSessionsRoot);
+  let idx = sharedIndexes.get(key);
+  if (!idx) {
+    idx = new GlobalSessionIndex(key);
+    sharedIndexes.set(key, idx);
+  }
+  return idx;
+}
+
+export function resolveSessionLocation(
+  piSessionsRoot: string,
+  sessionId: string,
+): Promise<ResolvedSessionLocation | null> {
+  if (!piSessionsRoot || !isValidSessionId(sessionId)) return Promise.resolve(null);
+  return getSharedGlobalSessionIndex(piSessionsRoot).resolveLocation(sessionId);
+}

@@ -18,10 +18,11 @@ import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { HostEventsDetector } from "./host-events.ts";
-import { registerChatTaskRoutes, type ManagedTaskRecord } from "./routes-chat-tasks.ts";
+import { createTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
 import { registerDeviceRoutes } from "./routes-devices.ts";
-import { registerSystemRoutes } from "./routes-system.ts";
+import { registerSystemRoutes, type CoreLogEntry } from "./routes-system.ts";
 import type { CoreWsHub } from "./ws-hub.ts";
+import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 
 export interface CoreRuntimeOptions {
   readonly paths: CorePaths;
@@ -32,6 +33,7 @@ export interface CoreRuntimeOptions {
   readonly coreBuild: string;
   readonly token: string;
   readonly settingsStore: SettingsStore;
+  readonly hostEnv?: Readonly<Record<string, string | undefined>>;
   readonly wsHub: CoreWsHub;
   readonly logger: CoreLogger;
   readonly getPort: () => number;
@@ -49,11 +51,14 @@ export class CoreRuntime implements AsyncDisposable {
   readonly toolDispatcher: ToolDispatcher;
   readonly streamHub: DeviceStreamHub;
   readonly sessionRegistry: SessionRegistry;
-  readonly tasks = new Map<string, ManagedTaskRecord>();
+  readonly tasks: TaskStore = createTaskStore();
   private readonly opts: CoreRuntimeOptions;
   private cachedRuntimes: Awaited<ReturnType<typeof detectRuntimes>> | null = null;
   private allowedRemoteHosts: readonly string[] = [];
   private unsubscribeHostEvents: (() => void) | null = null;
+  private unsubscribeSettings: (() => void) | null = null;
+  private readonly recentLogs: CoreLogEntry[] = [];
+  private nextLogId = 1;
 
   constructor(opts: CoreRuntimeOptions) {
     this.opts = opts;
@@ -67,6 +72,10 @@ export class CoreRuntime implements AsyncDisposable {
     this.toolDispatcher = new ToolDispatcher();
     this.sessionRegistry = new SessionRegistry();
 
+    this.unsubscribeSettings = opts.settingsStore.onChange((settings) => {
+      this.allowedRemoteHosts = [...settings.allowedRemotePluginHosts];
+      opts.wsHub.broadcastControl({ type: "capabilities_changed" });
+    });
     void this.refreshAllowedRemoteHosts();
 
     this.pluginRegistry = new PluginRegistry({
@@ -89,22 +98,33 @@ export class CoreRuntime implements AsyncDisposable {
         },
         onDeviceEvicted: (pluginId, deviceId) => {
           void this.streamHub.evictDevice(pluginId, deviceId);
-          opts.wsHub.broadcastControl({ type: "device_evicted", pluginId, deviceId });
+          opts.wsHub.broadcastControl({ type: "devices_changed", pluginId });
         },
-        onDevicesUpdated: (pluginId, devices, stale) => {
-          opts.wsHub.broadcastControl({ type: "devices_updated", pluginId, count: devices.length, stale });
+        onDevicesUpdated: (pluginId) => {
+          opts.wsHub.broadcastControl({ type: "devices_changed", pluginId });
         },
-        onPluginStatusChanged: (pluginId, status, error) => {
-          opts.wsHub.broadcastControl({ type: "plugin_status", pluginId, status, ...(error ? { error } : {}) });
+        onPluginStatusChanged: (pluginId, status) => {
+          if (status === "failed" || status === "stopped") {
+            void this.streamHub.evictPlugin(pluginId);
+          }
+          this.recordLog(status === "failed" ? "error" : "info", "plugin", `${pluginId} status -> ${status}`);
+          opts.wsHub.broadcastControl({ type: "plugins_changed", pluginId, status });
+        },
+        onReadyAfterRestart: (pluginId) => {
+          void this.streamHub.resetChannels({ pluginId });
+        },
+        onPluginUnregistered: (pluginId) => {
+          void this.streamHub.evictPlugin(pluginId);
         },
       },
     });
     this.streamHub = new DeviceStreamHub(this.pluginRegistry);
 
     this.unsubscribeHostEvents = this.hostEvents.subscribe(async (ev) => {
+      this.recordLog("info", "host", `Host event '${ev.reason}' detected — reconciling plugins and streams`);
       opts.logger.info(`Host event '${ev.reason}' detected — reconciling plugins and streams`);
       await this.pluginRegistry.notifyHostResume({ reason: ev.reason });
-      await this.streamHub.reconnectChannels(
+      await this.streamHub.resetChannels(
         ev.reason === "network_shift" ? { onlyNonLoopback: true } : undefined,
       );
     });
@@ -112,8 +132,16 @@ export class CoreRuntime implements AsyncDisposable {
     opts.wsHub.setHandlers({
       onStreamConnection: (ws, pluginId, deviceId) => {
         let detach: (() => Promise<void>) | null = null;
+        let wsClosed = false;
+        let leaseAcquired = false;
+        let released = false;
         const pId = pluginId as PluginId;
         const dId = deviceId as DeviceId;
+        const releaseStreamLease = () => {
+          if (!leaseAcquired || released) return;
+          released = true;
+          void this.pluginRegistry.getPlugin(pId)?.releaseActiveLease(dId).catch(() => {});
+        };
         void this.streamHub
           .attachViewer(pId, dId, {
             get bufferedAmount() {
@@ -129,8 +157,26 @@ export class CoreRuntime implements AsyncDisposable {
               if (ws.readyState === ws.OPEN) ws.close(code, reason);
             },
           })
-          .then((fn) => {
+          .then(async (fn) => {
+            if (wsClosed) {
+              await fn();
+              return;
+            }
             detach = fn;
+            const driver = this.pluginRegistry.getPlugin(pId);
+            if (driver) {
+              await driver.ensureLease(dId, { source: "stream" }).then(
+                () => {
+                  leaseAcquired = true;
+                  if (wsClosed) releaseStreamLease();
+                },
+                (err) => {
+                  opts.logger.warn(
+                    `Stream lease acquire failed for ${pluginId}/${deviceId}: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                },
+              );
+            }
           })
           .catch((err) => {
             opts.logger.warn(`Stream attach failed for ${pluginId}/${deviceId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -164,6 +210,8 @@ export class CoreRuntime implements AsyncDisposable {
         });
 
         ws.once("close", () => {
+          wsClosed = true;
+          releaseStreamLease();
           void detach?.();
         });
       },
@@ -171,11 +219,29 @@ export class CoreRuntime implements AsyncDisposable {
   }
 
   getActiveTaskCount(): number {
-    let count = 0;
-    for (const t of this.tasks.values()) {
-      if (!t.isTerminal) count += 1;
+    return this.tasks.running.size;
+  }
+
+  getActiveLeaseCount(): number {
+    return this.pluginRegistry.getActiveLeaseCount();
+  }
+
+  recordLog(level: CoreLogEntry["level"], category: string, message: string): void {
+    this.recentLogs.push({
+      id: this.nextLogId++,
+      ts: toIsoTimestampUtc(Date.now()),
+      level,
+      category,
+      message,
+    });
+    if (this.recentLogs.length > 500) {
+      this.recentLogs.splice(0, this.recentLogs.length - 500);
     }
-    return count;
+  }
+
+  getRecentLogs(limit = 100): CoreLogEntry[] {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    return this.recentLogs.slice(-safeLimit);
   }
 
   getChildRegistryHook(): SkydiveChildRegistryHook {
@@ -221,10 +287,24 @@ export class CoreRuntime implements AsyncDisposable {
       pluginRegistry: this.pluginRegistry,
       toolDispatcher: this.toolDispatcher,
       onDeviceRemoved: async (pluginId, deviceId) => {
-        await this.streamHub.evictDevice(pluginId as PluginId, deviceId as DeviceId);
+        const pId = pluginId as PluginId;
+        const dId = deviceId as DeviceId;
+        await this.streamHub.evictDevice(pId, dId);
+        for (const task of this.tasks.running.values()) {
+          if (!task.isTerminal && task.pluginId === pId && task.deviceId === dId) {
+            task.abortController.abort();
+          }
+        }
+        this.sessionRegistry.markDeviceSessionsOffline(pId, dId);
       },
-      onPluginsChanged: () => {
-        this.opts.wsHub.broadcastControl({ type: "capabilities_changed" });
+      onDevicesChanged: (pluginId) => {
+        this.opts.wsHub.broadcastControl({ type: "devices_changed", pluginId: pluginId as PluginId });
+      },
+      onPluginsChanged: (pluginId) => {
+        this.opts.wsHub.broadcastControl({
+          type: "plugins_changed",
+          ...(pluginId ? { pluginId: pluginId as PluginId } : {}),
+        });
       },
       onActivity: this.opts.onActivity,
     });
@@ -233,10 +313,9 @@ export class CoreRuntime implements AsyncDisposable {
       settingsStore: this.settingsStore,
       pluginRegistry: this.pluginRegistry,
       getCapabilities: () => this.getCapabilities(),
-      onSettingsChanged: (settings) => {
-        this.allowedRemoteHosts = [...settings.allowedRemotePluginHosts];
-        this.opts.wsHub.broadcastControl({ type: "capabilities_changed" });
-      },
+      getRecentLogs: (limit) => this.getRecentLogs(limit),
+      getActiveSessionIds: () => this.sessionRegistry.list().map((s) => s.sessionId),
+      getActiveRunIds: () => new Set([...this.tasks.running.values()].filter((t) => !t.isTerminal).map((t) => t.taskId)),
     });
     registerChatTaskRoutes(app, {
       paths: this.paths,
@@ -245,6 +324,7 @@ export class CoreRuntime implements AsyncDisposable {
       pluginRegistry: this.pluginRegistry,
       toolDispatcher: this.toolDispatcher,
       sessionRegistry: this.sessionRegistry,
+      hostEnv: this.opts.hostEnv ?? {},
       getServerEndpoint: () => ({
         bindHost: this.opts.bindHost,
         port: this.opts.getPort(),
@@ -252,7 +332,31 @@ export class CoreRuntime implements AsyncDisposable {
       }),
       childRegistryHook: this.getChildRegistryHook(),
       tasks: this.tasks,
-      onTaskEvent: (ev) => this.opts.wsHub.broadcastControl(ev),
+      onTaskEvent: (ev) => {
+        if (ev.type === "log") {
+          this.recordLog(ev.level === "warn" ? "warning" : ev.level, ev.category, ev.message);
+        }
+        this.opts.wsHub.broadcastControl(ev);
+      },
+      onChatEvent: (ev, target) => this.opts.wsHub.broadcastChat(ev, target),
+      onTurnLease: async (pluginId, deviceId) => {
+        const driver = this.pluginRegistry.getPlugin(pluginId);
+        if (!driver) return async () => {};
+        try {
+          await driver.ensureLease(deviceId, { source: "turn" });
+        } catch (err) {
+          this.logger.warn(
+            `Turn lease acquire failed for ${pluginId}/${deviceId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return async () => {};
+        }
+        let released = false;
+        return async () => {
+          if (released) return;
+          released = true;
+          await driver.releaseActiveLease(deviceId).catch(() => {});
+        };
+      },
       onActivity: this.opts.onActivity,
     });
   }
@@ -281,7 +385,7 @@ export class CoreRuntime implements AsyncDisposable {
   }
 
   abortActiveTasks(): void {
-    for (const task of this.tasks.values()) {
+    for (const task of this.tasks.running.values()) {
       if (!task.isTerminal) task.abortController.abort();
     }
   }
@@ -294,6 +398,8 @@ export class CoreRuntime implements AsyncDisposable {
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
     this.unsubscribeHostEvents?.();
     this.unsubscribeHostEvents = null;
     await this.hostEvents[Symbol.asyncDispose]();

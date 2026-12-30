@@ -4,7 +4,9 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { resolveCorePaths } from "../src/config/paths.ts";
 import { ChildRegistry, probeProcessStartToken } from "../src/server/child-registry.ts";
+import { startCoreServer } from "../src/server/index.ts";
 import { acquireCoreLock } from "../src/server/instance-lock.ts";
 
 test("core.lock prevents concurrent holders and reclaims dead owner locks", async () => {
@@ -88,6 +90,49 @@ test("ChildRegistry tracks shard with 0o600 and reaps only verified dead-owner o
     orphan.kill("SIGKILL");
     unverified.kill("SIGKILL");
     await registry[Symbol.asyncDispose]();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("startCoreServer hands over live core.lock gracefully on same dataDir", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-handover-"));
+  const dataDir = path.join(dir, "data");
+  const cfgDir = path.join(dir, "cfg");
+  const first = spawn(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "-e",
+      [
+        `import { resolveCorePaths } from "./src/config/paths.ts";`,
+        `import { runStandaloneDaemon } from "./src/server/index.ts";`,
+        `const paths = resolveCorePaths({ baseDirs: { data: ${JSON.stringify(dataDir)}, config: ${JSON.stringify(cfgDir)}, cache: ${JSON.stringify(path.join(dir, "cache"))} } });`,
+        `await runStandaloneDaemon({ port: 0, paths, loadPlugins: false, acquireLock: true, writeAppControl: true });`,
+      ].join("\n"),
+    ],
+    { cwd: path.resolve(import.meta.dirname, ".."), stdio: "ignore" },
+  );
+
+  let second: Awaited<ReturnType<typeof startCoreServer>> | null = null;
+  try {
+    const ctrlPath = path.join(dataDir, "app-control.json");
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const ok = await readFile(ctrlPath, "utf8").then(() => true, () => false);
+      if (ok) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const firstExited = new Promise<number | null>((resolve) => first.once("exit", (c) => resolve(c)));
+    const paths = resolveCorePaths({
+      baseDirs: { data: dataDir, config: cfgDir, cache: path.join(dir, "cache") },
+    });
+    second = await startCoreServer({ port: 0, paths, loadPlugins: false, acquireLock: true, writeAppControl: true });
+    assert.equal(await firstExited, 0);
+    const lockRaw = JSON.parse(await readFile(paths.coreLockFile, "utf8")) as { pid: number };
+    assert.equal(lockRaw.pid, process.pid);
+  } finally {
+    first.kill("SIGKILL");
+    await second?.stop();
     await rm(dir, { recursive: true, force: true });
   }
 });

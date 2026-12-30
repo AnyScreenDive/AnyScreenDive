@@ -7,6 +7,7 @@ import {
   OSP_FEATURES,
   OSP_TIMEOUTS_MS,
   OSP_VERSION,
+  OspPluginError,
   parseDeviceId,
   parseGenerationId,
   parsePluginId,
@@ -40,7 +41,7 @@ import {
   type AdbDiscoveredDevice,
   type StoredWirelessDevice,
 } from "./adb.ts";
-import { UsbAndroidPluginError, toErrorMessage } from "./errors.ts";
+import { toErrorMessage } from "./errors.ts";
 import { decodeBinaryInputPacket } from "./framing.ts";
 import { ScrcpyDeviceSession } from "./scrcpy-stream.ts";
 import { ANDROID_USB_TOOLKIT, executeAndroidTool } from "./tools.ts";
@@ -76,6 +77,7 @@ function toDeviceDto(opts: {
     pluginId: PLUGIN_ID,
     name: opts.name,
     platform: "android",
+    transportScope: opts.kind === "wireless" ? "network" : "local",
     state: opts.state,
     deletable: opts.deletable,
     capabilities: {
@@ -162,7 +164,7 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
     name: "Android (USB & Wireless ADB)",
     version: PLUGIN_VERSION,
     providerKind: "in-process",
-    features: [OSP_FEATURES.INSTANCE_CRUD],
+    features: [OSP_FEATURES.INSTANCE_CRUD, OSP_FEATURES.BINARY_INPUT],
     skillsDir: resolveSkillsDir(),
     instanceConfigSchema: WIRELESS_INSTANCE_CONFIG_SCHEMA,
   };
@@ -263,11 +265,11 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
         const discovered = await adb.listDevices().catch(() => []);
         const physical = discovered.find((d) => d.serial === deviceId);
         if (physical) {
-          throw new UsbAndroidPluginError(
-            CORE_ERROR_CODES.NOT_DELETABLE,
-            `Device ${deviceId} is not a deletable wireless instance`,
-            { status: 405 },
-          );
+          throw new OspPluginError({
+            status: 405,
+            errorCode: CORE_ERROR_CODES.NOT_DELETABLE,
+            message: `Device ${deviceId} is not a deletable wireless instance`,
+          });
         }
         return;
       }
@@ -317,11 +319,12 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
     ): Promise<DeviceInputResponse> {
       const session = getOrCreateSession(deviceId);
       if (expectedGeneration !== undefined && session.generation !== expectedGeneration) {
-        throw new UsbAndroidPluginError(
-          CORE_ERROR_CODES.STALE_TARGET_GENERATION,
-          `Expected generation ${expectedGeneration}, current generation is ${session.generation}`,
-          { status: 409, generation: session.generation },
-        );
+        throw new OspPluginError({
+          status: 409,
+          errorCode: CORE_ERROR_CODES.STALE_TARGET_GENERATION,
+          message: `Expected generation ${expectedGeneration}, current generation is ${session.generation}`,
+          generation: session.generation,
+        });
       }
       await session.sendInput(events, options?.signal);
       return {

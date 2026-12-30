@@ -1,8 +1,9 @@
-"""CompositeMobileExecutor bridging DeviceBackend + AppToolkitRegistry with generation & alert safety."""
+"""CompositeMobileExecutor bridging DeviceBackend + AppToolkitRegistry for MiniSkydive."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import time
 from collections.abc import Callable
@@ -10,21 +11,53 @@ from typing import Any
 
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
-from skydive_ext.devices.protocol import (
-    DeviceBackend,
-    DeviceFrame,
-    SystemAlertAware,
-    extract_frame_target_meta,
-)
-from skydive_ext.devices.settle import MotionGate, resolve_settle_options, wait_for_settled_frame
+from skydive_ext.devices.protocol import DeviceBackend, SystemAlertAware, extract_frame_target_meta
+from skydive_ext.devices.settle import compute_proportional_scroll_span
 from skydive_ext.tools.protocol import AppToolkit, ToolResult
 
-from ._runtime_alerts import ExtActionResult, consume_pending_alert_note, format_system_alert_note
-from .credentials import DEFAULT_TOOL_TIMEOUT_S, mask_secret_args, mask_secrets
+from ._runtime_alerts import ExtActionResult, format_system_alert_note
+from .credentials import DEFAULT_TOOL_TIMEOUT_S, mask_secret_args, redact_text_secrets
 from .parser_ext import _URL_PLACEHOLDER_RE, resolve_url_placeholder
 
-_INTER_TAP_SPACING_S = 0.16
+_INTER_TAP_SPACING_S = 0.180
+_OPEN_URL_DWELL_S = 0.850
+DEFAULT_OPEN_URL_DEDUP_WINDOW_S = 6.0
+DEFAULT_OPEN_URL_DEDUP_SETTLE_S = 0.8
+_READONLY_APP_TOOLS = frozenset({
+    "get_app_context", "inspect_system_alert", "locate_elements", "page_diagnostics",
+    "query_network_log", "read_dom_text", "get_tabs", "list_tabs",
+})
 _BUILTIN_ALERT_TOOLS = frozenset({"inspect_system_alert", "dismiss_system_alert"})
+
+
+def _device_uses_pointer_scroll(device: DeviceBackend) -> bool:
+    """Route ``scroll`` to ``device.scroll()`` when capabilities declare ``scroll`` (or desktop fallback)."""
+    caps = getattr(device, "capabilities", None)
+    raw_inputs = getattr(caps, "inputs", None) if caps is not None else None
+    if raw_inputs:
+        inputs = {str(x).strip().lower() for x in raw_inputs}
+        if "scroll" in inputs:
+            return True
+        if inputs == {"touch"}:
+            return False
+    return getattr(device, "platform", "") in ("web", "desktop", "macos")
+
+
+def _resolve_target_url_tool(tk: AppToolkit | None) -> tuple[str, str] | None:
+    """Resolve the plugin tool bound to ``target_url`` via ``meta_arg_bindings`` (fallback: open_url/navigate)."""
+    if tk is None:
+        return None
+    tools = tk.list_tools()
+    for spec in tools:
+        for arg_name, meta_key in (getattr(spec, "meta_arg_bindings", None) or {}).items():
+            if meta_key == "target_url":
+                return spec.name, arg_name
+    by_name = {spec.name: spec for spec in tools}
+    if "open_url" in by_name:
+        return "open_url", "url"
+    if "navigate" in by_name:
+        return "navigate", "url"
+    return None
 
 
 def _has_valid_rgb(frame: Any) -> bool:
@@ -42,223 +75,362 @@ def _to_norm(x: float, y: float, frame: ScreenFrame | None, coord_space: str) ->
 
 
 async def _try_wait_settled(
-    device: DeviceBackend,
-    action_verb: str,
-    prev_frame: ScreenFrame | None,
-    *,
-    is_video_feed: bool = False,
+    device: DeviceBackend, action_verb: str, prev_frame: ScreenFrame | None, *, is_video_feed: bool = False
 ) -> ScreenFrame | None:
-    ref = prev_frame if (isinstance(prev_frame, DeviceFrame) and _has_valid_rgb(prev_frame)) else device.get_latest_frame()
-    if ref is None:
+    try:
+        from skydive_ext.devices.protocol import DeviceFrame
+        from skydive_ext.devices.settle import (
+            MotionGate,
+            resolve_settle_options,
+            wait_for_settled_frame,
+        )
+
+        ref = prev_frame if (isinstance(prev_frame, DeviceFrame) and _has_valid_rgb(prev_frame)) else device.get_latest_frame()
+        if ref is None:
+            return device.get_latest_frame()
+        opts = resolve_settle_options(action_verb, is_video_feed=is_video_feed, platform=device.platform)
+        return (await wait_for_settled_frame(device, MotionGate(), ref, opts)).frame
+    except (ImportError, TypeError):
+        if action_verb in ("open_url", "relaunch"):
+            await asyncio.sleep(_OPEN_URL_DWELL_S)
+        elif action_verb in ("type", "clear_text"):
+            await asyncio.sleep(0.42)
         return device.get_latest_frame()
-    opts = resolve_settle_options(action_verb, is_video_feed=is_video_feed, platform=device.platform)
-    return (await wait_for_settled_frame(device, MotionGate(), ref, opts)).frame
 
 
 class CompositeMobileExecutor:
-    """Routes GUI actions, generation checks, alert tools, and RemoteHttpToolkit calls."""
+    """ActionExecutor routing GUI, open_url, relaunch, and app_tool commands."""
 
     def __init__(
-        self,
-        device: DeviceBackend,
-        *,
-        registry: Any | None = None,
-        toolkit: AppToolkit | None = None,
-        target_package: str = "",
-        coord_space: str = "pixel",
-        global_urls: dict[str, str] | None = None,
-        tool_timeout_s: float = DEFAULT_TOOL_TIMEOUT_S,
-        inter_tap_spacing_s: float = _INTER_TAP_SPACING_S,
-        settle_after_action: bool = True,
-        on_tool_event: Callable[..., Any] | None = None,
+        self, device: DeviceBackend, *, registry: Any | None = None, toolkit: AppToolkit | None = None,
+        target_package: str = "", coord_space: str = "pixel", global_urls: dict[str, str] | None = None,
+        tool_timeout_s: float = DEFAULT_TOOL_TIMEOUT_S, inter_tap_spacing_s: float = _INTER_TAP_SPACING_S,
+        settle_after_action: bool = True, on_tool_event: Any | None = None,
         tool_arg_enricher: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        open_url_dedup_window_s: float = DEFAULT_OPEN_URL_DEDUP_WINDOW_S,
+        open_url_dedup_settle_s: float = DEFAULT_OPEN_URL_DEDUP_SETTLE_S,
     ) -> None:
-        self.device = device
-        self.registry = registry
-        self.toolkit = toolkit
-        self.target_package = target_package
-        self.coord_space = coord_space
-        self.global_urls = dict(global_urls or {})
-        self.tool_timeout_s = tool_timeout_s
-        self.inter_tap_spacing_s = inter_tap_spacing_s
-        self.settle_after_action = settle_after_action
-        self._on_tool_event = on_tool_event
-        self._tool_arg_enricher = tool_arg_enricher
-        self._last_tap_at = 0.0
+        self.device, self.registry, self.toolkit = device, registry, toolkit
+        self.target_package, self.coord_space, self.global_urls = target_package, coord_space, dict(global_urls or {})
+        self.tool_timeout_s, self.inter_tap_spacing_s, self.settle_after_action = tool_timeout_s, inter_tap_spacing_s, settle_after_action
+        self._on_tool_event, self._tool_arg_enricher = on_tool_event, tool_arg_enricher
+        self.open_url_dedup_window_s = max(0.0, float(open_url_dedup_window_s))
+        self.open_url_dedup_settle_s = max(0.0, float(open_url_dedup_settle_s))
+        self._last_tap_at, self._stage_opened_urls = 0.0, {}
         self.has_write_action = False
         self.last_settled_frame: ScreenFrame | None = None
-        self.last_action_is_video_feed = False
-        self.last_action_feedback = ""
+        self.last_action_is_video_feed, self.last_action_feedback = False, ""
 
     def reset_stage_state(self) -> None:
-        self.last_settled_frame = None
-        self.last_action_is_video_feed = False
-        self.last_action_feedback = ""
+        self.last_settled_frame, self.last_action_is_video_feed, self.last_action_feedback = None, False, ""
+        self._stage_opened_urls.clear()
 
-    def _resolve_toolkit_and_spec(self, tool_name: str) -> tuple[AppToolkit | None, Any | None]:
-        if self.toolkit is not None:
-            for spec in self.toolkit.list_tools():
-                if spec.name == tool_name:
-                    return self.toolkit, spec
-        if self.registry is not None and callable(fn := getattr(self.registry, "find_tool", None)):
-            hit = fn(tool_name)
-            if hit is not None:
-                return hit
-        if self.toolkit is not None:
-            return self.toolkit, None
-        if self.registry is not None and callable(res := getattr(self.registry, "resolve", None)):
-            tk = res(package_name=self.target_package)
-            return tk, None
-        return None, None
-
-    def _check_generation(self, frame: ScreenFrame | None, expected_target_generation: int | None) -> str | None:
-        cur_gen = getattr(self.device, "active_target_generation", None)
-        if not isinstance(cur_gen, int) or isinstance(cur_gen, bool):
+    def _resolve_canonical_url(self, raw_url: str) -> str | None:
+        if not (cleaned := (raw_url or "").strip()):
             return None
-        target_gen = expected_target_generation
-        if target_gen is None and frame is not None:
-            fg, _ = extract_frame_target_meta(frame)
-            target_gen = fg
-        if target_gen is not None and target_gen != cur_gen:
-            return "STALE_TARGET_GENERATION"
-        return None
-
-    def _capture_observed_alert(self) -> None:
-        if note := consume_pending_alert_note(self):
-            self.last_action_feedback = note
-
-    async def _call_toolkit_tool(
-        self,
-        cmd: ActionCommand,
-        tool_name: str,
-        params: dict[str, Any],
-        *,
-        t0: float,
-    ) -> ExtActionResult:
-        tk, spec = self._resolve_toolkit_and_spec(tool_name)
-        if tk is None:
-            return ExtActionResult(cmd, False, f"No toolkit registered for tool: {tool_name}", (time.perf_counter() - t0) * 1000.0)
-        enriched = self._tool_arg_enricher(tool_name, params) if self._tool_arg_enricher is not None else dict(params)
-        is_ro = bool(spec.read_only) if spec is not None else False
-        if not is_ro:
-            # Latch BEFORE dispatch so even timeouts prevent blind retry.
-            self.has_write_action = True
-        timeout_s = ((int(spec.timeout_ms) / 1000.0) + 5.0) if (spec is not None and hasattr(spec, "timeout_ms")) else self.tool_timeout_s
-        try:
-            res: ToolResult = await asyncio.wait_for(tk.call(tool_name, enriched, self.device), timeout=timeout_s)
-        except TimeoutError:
-            unk = not bool(spec is not None and (spec.read_only or spec.idempotent))
-            return ExtActionResult(
-                cmd,
-                False,
-                "outcome_unknown" if unk else "TOOL_TIMEOUT",
-                (time.perf_counter() - t0) * 1000.0,
-                fatal=unk,
-                outcome_unknown=unk,
-            )
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if getattr(tk, "has_write_action", False):
-            self.has_write_action = True
-        if self._on_tool_event is not None:
-            ev = self._on_tool_event(
-                toolkit=tk.app_id,
-                tool_name=tool_name,
-                args=mask_secret_args(enriched),
-                result=res,
-                elapsed_ms=elapsed_ms,
-            )
-            if inspect.isawaitable(ev):
-                await ev
-        self.last_action_feedback = mask_secrets(res.summary or "")
-        return ExtActionResult(
-            cmd,
-            res.ok,
-            None if res.ok else (res.error or res.summary),
-            elapsed_ms,
-            fatal=res.fatal,
-            outcome_unknown=bool(getattr(res, "outcome_unknown", False)),
-            meta=dict(res.data) if res.data else {},
+        return (
+            resolve_url_placeholder(cleaned, self.global_urls)
+            if (self.global_urls or _URL_PLACEHOLDER_RE.match(cleaned.strip('"').strip("'")))
+            else cleaned
         )
+
+    def _is_recent_stage_open_url(self, url: str) -> bool:
+        return bool(self.open_url_dedup_window_s > 0 and url and (t := self._stage_opened_urls.get(url)) is not None and (time.monotonic() - t) <= self.open_url_dedup_window_s)
+
+    def _active_toolkit(self) -> AppToolkit | None:
+        if self.toolkit is not None:
+            return self.toolkit
+        if self.registry is None or not self.target_package:
+            return None
+        if hasattr(self.registry, "resolve"):
+            return self.registry.resolve(package_name=self.target_package) or self.registry.resolve(app_id=self.target_package)
+        return self.registry.for_package(self.target_package) if hasattr(self.registry, "for_package") else None
+
+    async def _call_builtin_alert_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
+        timeout_s = float(args.get("timeout_s") or 5.0)
+        reason = str(args.get("reason") or "model")
+        if name == "inspect_system_alert":
+            fn = getattr(self.device, "inspect_system_alert", None)
+            if not callable(fn):
+                return ToolResult(ok=True, summary="no system alert present", data={"status": "no_alert", "present": False, "alert_text": "", "buttons": []})
+            data = await asyncio.wait_for(fn(reason=reason, timeout_s=timeout_s), timeout=min(self.tool_timeout_s, 15.0))
+            note = format_system_alert_note(data) if isinstance(data, dict) and data.get("present") else ""
+            if note:
+                self.last_action_feedback = note
+            return ToolResult(ok=True, summary=note or "no system alert present", data=data if isinstance(data, dict) else {})
+        fn = getattr(self.device, "dismiss_system_alert", None)
+        if not callable(fn):
+            return ToolResult(ok=True, summary="dismiss_system_alert status=no_alert", data={"status": "no_alert", "alert_text": "", "buttons": [], "clicked_button": ""})
+        try:
+            data = await asyncio.wait_for(
+                fn(
+                    button=(str(args["button"]) if args.get("button") is not None else None),
+                    expected_alert_text=(str(args["expected_alert_text"]) if args.get("expected_alert_text") is not None else None),
+                    reason=reason, timeout_s=timeout_s,
+                ),
+                timeout=min(self.tool_timeout_s, max(10.0, timeout_s * 3.0)),
+            )
+        except TimeoutError:
+            return ToolResult(ok=False, summary="dismiss_system_alert timeout (outcome_unknown)", error="outcome_unknown", data={"status": "outcome_unknown", "timeout": True}, fatal=True)
+        d = data if isinstance(data, dict) else {"status": "unknown"}
+        status = str(d.get("status") or "unknown")
+        ok = status in ("dismissed", "no_alert")
+        parts = [f"dismiss_system_alert status={status}"]
+        if cb := str(d.get("clicked_button") or "").strip():
+            parts.append(f'button="{cb}"')
+        if at := str(d.get("alert_text") or "").strip():
+            parts.append(f'alert="{at[:120]}"')
+        summary = " ".join(parts)
+        return ToolResult(ok=ok, summary=summary, data=d, error=None if ok else str(d.get("error") or status))
+
+    async def call_app_tool(self, tool_name: str, args: dict[str, Any]) -> ToolResult:
+        tkey = (tool_name or "").strip().lower()
+        safe_args = mask_secret_args({k: v for k, v in args.items() if not k.startswith("_")})
+        # Forward alert tools to RemoteHttpToolkit when the device is not SystemAlertAware (e.g. OspDeviceBackend).
+        if tkey in _BUILTIN_ALERT_TOOLS and isinstance(self.device, SystemAlertAware):
+            t0, tk_id = time.perf_counter(), "device"
+            try:
+                res = await self._call_builtin_alert_tool(tkey, args)
+            except TimeoutError:
+                res = (
+                    ToolResult(ok=False, summary="tool timeout", error="timeout")
+                    if tkey in _READONLY_APP_TOOLS
+                    else ToolResult(ok=False, summary="tool timeout (outcome_unknown)", error="outcome_unknown", data={"status": "outcome_unknown", "timeout": True}, fatal=True)
+                )
+            except Exception as exc:
+                res = ToolResult(ok=False, summary="tool error", error=redact_text_secrets(str(exc)))
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        else:
+            tk = self._active_toolkit()
+            if tk is None:
+                res, elapsed_ms, tk_id = ToolResult(ok=False, summary="no toolkit registered", error=f"no_toolkit_for:{tool_name}"), 0.0, "none"
+            else:
+                spec = next((s for s in tk.list_tools() if s.name == tool_name), None)
+                is_ro = bool(spec.read_only) if spec is not None and hasattr(spec, "read_only") else (tkey in _READONLY_APP_TOOLS)
+                if not is_ro:
+                    self.has_write_action = True
+                eff_timeout = ((int(spec.timeout_ms) / 1000.0) + 5.0) if (spec is not None and hasattr(spec, "timeout_ms")) else self.tool_timeout_s
+                t0, tk_id = time.perf_counter(), tk.app_id
+                try:
+                    res = await asyncio.wait_for(tk.call(tool_name, args, self.device), timeout=eff_timeout)
+                except TimeoutError:
+                    is_idemp = bool(spec.idempotent) if (spec is not None and hasattr(spec, "idempotent")) else False
+                    res = (
+                        ToolResult(ok=False, summary="tool timeout", error="timeout")
+                        if (is_ro or is_idemp)
+                        else ToolResult(ok=False, summary="tool timeout (outcome_unknown)", error="outcome_unknown", data={"status": "outcome_unknown", "timeout": True}, fatal=True)
+                    )
+                except Exception as exc:
+                    res = ToolResult(ok=False, summary="tool error", error=redact_text_secrets(str(exc)))
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if getattr(tk, "has_write_action", False):
+                    self.has_write_action = True
+        if self._on_tool_event is not None:
+            with contextlib.suppress(Exception):
+                self._on_tool_event(toolkit=tk_id, tool_name=tool_name, args=safe_args, result=res, elapsed_ms=elapsed_ms)
+        return res
+
+    def _snapshot_pre_action(self, fallback_frame: ScreenFrame | None) -> tuple[ScreenFrame | None, bool]:
+        pre_rgb = self.device.get_latest_frame()
+        ref, is_video = (pre_rgb if _has_valid_rgb(pre_rgb) else fallback_frame), False
+        if _has_valid_rgb(pre_rgb) and callable(get_ago := getattr(self.device, "get_frame_ago", None)):
+            with contextlib.suppress(Exception):
+                prev_ago = get_ago(120)
+                if prev_ago is not None and prev_ago is not pre_rgb and _has_valid_rgb(prev_ago):
+                    from skydive_ext.devices.protocol import DeviceFrame
+                    from skydive_ext.devices.settle import MotionGate
+
+                    if isinstance(pre_rgb, DeviceFrame) and isinstance(prev_ago, DeviceFrame):
+                        is_video = MotionGate().is_video_feed(prev_ago, pre_rgb)
+        self.last_action_is_video_feed = is_video
+        return ref, is_video
+
+    async def _finish(
+        self, cmd: ActionCommand, t0: float, verb: str, pre_ref: ScreenFrame | None, is_video: bool,
+        ok: bool, error: str | None = None, *, settle: bool = True, action_mono: float | None = None,
+        fatal: bool = False, outcome_unknown: bool = False, meta: dict[str, Any] | None = None,
+    ) -> ActionResult:
+        if self.settle_after_action and settle and error not in ("STALE_TARGET_GENERATION", "stale_target_generation") and not outcome_unknown and not fatal:
+            self.last_settled_frame = await _try_wait_settled(self.device, verb, pre_ref, is_video_feed=is_video)
+            if action_mono is not None and callable(wait_net := getattr(self.device, "wait_post_action_network", None)):
+                with contextlib.suppress(Exception):
+                    if (net_frame := await wait_net(action_mono)) is not None:
+                        self.last_settled_frame = net_frame
+        if not self.last_action_feedback and callable(consume_obs := getattr(self.device, "consume_observed_alert", None)):
+            with contextlib.suppress(Exception):
+                if obs_note := format_system_alert_note(consume_obs()):
+                    self.last_action_feedback = obs_note
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        if fatal or outcome_unknown or meta:
+            return ExtActionResult(command=cmd, ok=ok, error=error, elapsed_ms=elapsed, fatal=fatal, outcome_unknown=outcome_unknown, meta=dict(meta or {}))
+        return ActionResult(command=cmd, ok=ok, error=error, elapsed_ms=elapsed)
+
+    def _capture_web_click_feedback(self) -> None:
+        if self.device.platform == "web" and (fb := str(getattr(self.device, "last_click_feedback", "") or "").strip()):
+            self.last_action_feedback = fb
+
+    async def _dedup_open_url(self, cmd: ActionCommand, t0: float) -> ActionResult:
+        if self.open_url_dedup_settle_s > 0:
+            await asyncio.sleep(self.open_url_dedup_settle_s)
+        self.last_settled_frame = self.device.get_latest_frame()
+        return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+    async def _execute_app_tool(self, cmd: ActionCommand, frame: ScreenFrame | None, t0: float) -> ActionResult:
+        tool_name, params = str(cmd.args.get("name") or ""), dict(cmd.args.get("params") or {})
+        if self._tool_arg_enricher is not None:
+            with contextlib.suppress(Exception):
+                params = self._tool_arg_enricher(tool_name, params)
+        if tool_name.strip().lower() == "open_url":
+            raw_u = str(params.get("url") or "")
+            resolved_u = self._resolve_canonical_url(raw_u)
+            if raw_u.strip() and not resolved_u:
+                return ActionResult(command=cmd, ok=False, error="url_not_registered", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            if resolved_u and self._is_recent_stage_open_url(resolved_u):
+                return await self._dedup_open_url(cmd, t0)
+            if resolved_u:
+                params["url"] = resolved_u
+            if (target := _resolve_target_url_tool(self._active_toolkit())) is not None:
+                bound_name, bound_arg = target
+                if bound_name != tool_name:
+                    tool_name = bound_name
+                    if bound_arg != "url" and "url" in params:
+                        params[bound_arg] = params.pop("url")
+        pre_ref, is_video = self._snapshot_pre_action(frame)
+        tr = await self.call_app_tool(tool_name, params)
+        tkey = tool_name.strip().lower()
+        if tr.ok and tkey == "open_url" and (opened := self._resolve_canonical_url(str(params.get("url") or ""))):
+            self._stage_opened_urls[opened] = time.monotonic()
+        if (self.device.platform == "web" or tkey in _BUILTIN_ALERT_TOOLS) and tr.summary:
+            self.last_action_feedback = tr.summary[:400]
+        is_unk = (tr.error == "outcome_unknown") or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown")
+        is_fat = bool(tr.fatal or is_unk)
+        err = "outcome_unknown" if is_unk else (None if tr.ok else (tr.error or tr.summary or "app_tool_failed"))
+        meta = {"fatal": True, "outcome_unknown": is_unk} if is_fat else None
+        return await self._finish(cmd, t0, "app_tool", pre_ref, is_video, tr.ok, err, fatal=is_fat, outcome_unknown=is_unk, meta=meta)
+
+    def _is_stale_target_gen(self, expected_gen: int | None) -> bool:
+        if expected_gen is None:
+            return False
+        if callable(chk := getattr(self.device, "check_target_generation", None)):
+            return bool(chk(expected_gen))
+        act = getattr(self.device, "active_target_generation", None)
+        return act is not None and int(act) != int(expected_gen)
 
     async def execute(
-        self,
-        cmd: ActionCommand,
-        frame: ScreenFrame | None = None,
-        *,
-        expected_target_generation: int | None = None,
+        self, cmd: ActionCommand, frame: ScreenFrame | None = None, expected_target_generation: int | None = None
     ) -> ActionResult:
-        t0 = time.perf_counter()
-        verb = cmd.verb.strip().lower()
-        args = cmd.args or {}
-        if verb in ("done", "unreachable", "fail", "noop", "say", "escalate"):
-            return ExtActionResult(cmd, True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-        if verb == "wait":
-            await asyncio.sleep(max(0, min(5000, int(args.get("ms", 300)))) / 1000.0)
-            self.last_settled_frame = self.device.get_latest_frame()
-            return ExtActionResult(cmd, True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-
+        t0, self.last_action_feedback = time.perf_counter(), ""
+        verb, args = cmd.verb.lower(), cmd.args
+        if verb in ("done", "noop", "say", "escalate"):
+            return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         if verb == "app_tool":
-            tool_name = str(args.get("name") or "").strip()
-            params = dict(args.get("params") or {})
-            if tool_name in _BUILTIN_ALERT_TOOLS and isinstance(self.device, SystemAlertAware):
-                if tool_name == "inspect_system_alert":
-                    obs = await self.device.inspect_system_alert(reason=str(params.get("reason") or "model"))
-                else:
-                    obs = await self.device.dismiss_system_alert(
-                        button=params.get("button"),
-                        expected_alert_text=params.get("expected_alert_text"),
-                        reason=str(params.get("reason") or "model"),
-                    )
-                self.last_action_feedback = format_system_alert_note(obs)
-                return ExtActionResult(cmd, True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, meta=obs)
-            # When device is NOT SystemAlertAware (e.g., OspDeviceBackend), alert tools forward straight to RemoteHttpToolkit.
-            return await self._call_toolkit_tool(cmd, tool_name, params, t0=t0)
-
-        if (stale := self._check_generation(frame, expected_target_generation)) is not None:
-            return ExtActionResult(cmd, False, stale, (time.perf_counter() - t0) * 1000.0, meta={"errorCode": stale})
-
+            return await self._execute_app_tool(cmd, frame, t0)
         if verb == "open_url":
-            raw_url = str(args.get("text") or "").strip()
-            if _URL_PLACEHOLDER_RE.fullmatch(raw_url):
-                resolved = resolve_url_placeholder(raw_url, self.global_urls)
-                if resolved is None:
-                    return ExtActionResult(cmd, False, f"Unregistered URL placeholder: {raw_url}", (time.perf_counter() - t0) * 1000.0)
-                raw_url = resolved
-            tk, _ = self._resolve_toolkit_and_spec("navigate")
-            if tk is not None:
-                return await self._call_toolkit_tool(cmd, "navigate", {"url": raw_url}, t0=t0)
-            ctrl = await self.device.open_app(self.target_package, restart=False, schema=raw_url)
-            self._capture_observed_alert()
-            return ExtActionResult(cmd, ctrl.ok, ctrl.error, (time.perf_counter() - t0) * 1000.0, meta=dict(ctrl.raw))
-
-        ref_frame = frame or self.device.get_latest_frame()
-        if verb in ("click", "tap", "long_press"):
-            gap = time.monotonic() - self._last_tap_at
-            if gap < self.inter_tap_spacing_s:
-                await asyncio.sleep(self.inter_tap_spacing_s - gap)
-            nx, ny = _to_norm(float(args["x"]), float(args["y"]), ref_frame, self.coord_space)
-            hold = int(args.get("duration_ms", 650)) if verb == "long_press" else int(args.get("hold_ms", 80))
-            ctrl = await self.device.tap(nx, ny, hold_ms=hold)
-            self._last_tap_at = time.monotonic()
-        else:
-            res = await self.device.execute(cmd, ref_frame)
-            self._capture_observed_alert()
-            if self.settle_after_action and res.ok:
-                self.last_settled_frame = await _try_wait_settled(self.device, verb, ref_frame)
+            if args.get("rejected"):
+                return ActionResult(command=cmd, ok=False, error=str(args["rejected"]), elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            if not (resolved := self._resolve_canonical_url(str(args.get("text") or ""))):
+                return ActionResult(command=cmd, ok=False, error="url_not_registered", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            if self._is_recent_stage_open_url(resolved):
+                return await self._dedup_open_url(cmd, t0)
+            pre_ref, is_video = self._snapshot_pre_action(frame)
+            res = await self._execute_open_url(resolved, pre_ref, is_video_feed=is_video)
+            if res.ok:
+                self._stage_opened_urls[resolved] = time.monotonic()
+            elapsed = (time.perf_counter() - t0) * 1000.0
             if isinstance(res, ExtActionResult):
-                return res
-            return ExtActionResult(cmd, res.ok, res.error, res.elapsed_ms)
+                return ExtActionResult(command=cmd, ok=res.ok, error=res.error, elapsed_ms=elapsed, fatal=res.fatal, outcome_unknown=res.outcome_unknown, meta=dict(res.meta))
+            return ActionResult(command=cmd, ok=res.ok, error=res.error, elapsed_ms=elapsed)
+        if verb == "relaunch":
+            if not (pkg := str(args.get("package") or self.target_package)):
+                return ActionResult(command=cmd, ok=False, error="missing_package")
+            pre_ref, is_video = self._snapshot_pre_action(frame)
+            ctrl = await self.device.open_app(pkg, restart=True, schema=None)
+            await asyncio.sleep(_OPEN_URL_DWELL_S)
+            if not self.device.control_connected and hasattr(self.device, "reconnect_control") and inspect.isawaitable(rc_res := self.device.reconnect_control()):  # type: ignore[attr-defined]
+                await rc_res
+            return await self._finish(cmd, t0, "relaunch", pre_ref, is_video, ctrl.ok, ctrl.error)
 
-        self._capture_observed_alert()
-        outcome_unknown = bool(ctrl.raw.get("outcome_unknown"))
-        if self.settle_after_action and ctrl.ok:
-            self.last_settled_frame = await _try_wait_settled(self.device, verb, ref_frame)
-        return ExtActionResult(
-            cmd,
-            ctrl.ok,
-            ctrl.error,
-            (time.perf_counter() - t0) * 1000.0,
-            fatal=outcome_unknown,
-            outcome_unknown=outcome_unknown,
-            meta=dict(ctrl.raw),
-        )
+        exp_gen = expected_target_generation if expected_target_generation is not None else extract_frame_target_meta(frame)[0]
+        if self._is_stale_target_gen(exp_gen):
+            return ActionResult(command=cmd, ok=False, error="STALE_TARGET_GENERATION", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        guard_fn = getattr(self.device, "target_generation_guard", None)
+        with (guard_fn(exp_gen) if callable(guard_fn) else contextlib.nullcontext()):
+            pre_ref, is_video = self._snapshot_pre_action(frame)
+            if verb in ("long_press", "click", "tap", "right_click", "double_click"):
+                if self.inter_tap_spacing_s > 0:
+                    if self._last_tap_at > 0 and (elapsed := time.monotonic() - self._last_tap_at) < self.inter_tap_spacing_s:
+                        await asyncio.sleep(self.inter_tap_spacing_s - elapsed)
+                    self._last_tap_at = time.monotonic()
+                nx, ny = _to_norm(float(args["x"]), float(args["y"]), frame, self.coord_space)
+                is_ios_hm = self.device.platform in ("ios", "harmony")
+                if verb == "double_click":
+                    action_mono, h_ms = time.monotonic(), 65 if is_ios_hm else 40
+                    r1 = await self.device.tap(nx, ny, hold_ms=h_ms)
+                    if r1.error in ("STALE_TARGET_GENERATION", "stale_target_generation"):
+                        return ActionResult(command=cmd, ok=False, error="STALE_TARGET_GENERATION", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+                    await asyncio.sleep(0.06)
+                    r2 = await self.device.tap(nx, ny, hold_ms=h_ms)
+                    ok, err = (r1.ok and r2.ok), (None if (r1.ok and r2.ok) else (r2.error or r1.error))
+                else:
+                    if verb == "long_press":
+                        action_mono, h_ms = None, max(250, min(3000, int(args.get("duration_ms", 650))))
+                    else:
+                        btn = str(args.get("button", "left")).lower()
+                        action_mono, h_ms = time.monotonic(), (650 if (verb == "right_click" or btn == "right") else int(args.get("hold_ms", 75 if is_ios_hm else 40)))
+                    ctrl = await self.device.tap(nx, ny, hold_ms=h_ms)
+                    self._capture_web_click_feedback()
+                    ok, err = ctrl.ok, ctrl.error
+                return await self._finish(cmd, t0, verb, pre_ref, is_video, ok, err, action_mono=action_mono)
+
+            if verb in ("swipe", "scroll", "drag") and (verb != "scroll" or not _device_uses_pointer_scroll(self.device)):
+                if verb == "swipe" and args.get("normalized"):
+                    nx1, ny1, nx2, ny2, dur = float(args["nx1"]), float(args["ny1"]), float(args["nx2"]), float(args["ny2"]), int(args.get("duration_ms", 220))
+                elif verb == "scroll":
+                    nx, ny = _to_norm(float(args["x"]), float(args["y"]), frame, self.coord_space)
+                    is_px = self.coord_space == "pixel"
+                    nx1, ny1, nx2, ny2 = compute_proportional_scroll_span(
+                        nx, ny, float(args.get("dx", 0)), float(args.get("dy", 0)),
+                        (frame.width if frame and frame.width > 0 else 840) if is_px else None,
+                        (frame.height if frame and frame.height > 0 else 1800) if is_px else None,
+                    )
+                    dur = 220
+                else:
+                    nx1, ny1 = _to_norm(float(args["x1"]), float(args["y1"]), frame, self.coord_space)
+                    nx2, ny2 = _to_norm(float(args["x2"]), float(args["y2"]), frame, self.coord_space)
+                    dur = int(args.get("duration_ms", 220)) if verb == "swipe" else max(120, min(2000, int(args.get("duration_ms", 300))))
+                ctrl = await self.device.swipe(nx1, ny1, nx2, ny2, duration_ms=dur)
+                return await self._finish(cmd, t0, verb, pre_ref, is_video, ctrl.ok, ctrl.error)
+
+            if verb == "clear_text":
+                ctrl = await self.device.clear_text(max(1, min(64, int(args.get("count", 24)))))
+                return await self._finish(cmd, t0, "clear_text", pre_ref, is_video, ctrl.ok, ctrl.error)
+
+            action_mono = time.monotonic()
+            res, skip_settle = await self.device.execute(cmd, frame), False
+            if self.device.platform == "web" and verb == "scroll":
+                if scroll_fb := str(getattr(self.device, "last_scroll_feedback", "") or "").strip():
+                    self.last_action_feedback = scroll_fb
+                skip_settle = not bool(getattr(self.device, "last_scroll_moved", True))
+            elif self.device.platform == "web" and verb in ("move", "hover"):
+                self._capture_web_click_feedback()
+            return await self._finish(res.command, t0, verb, pre_ref, is_video, res.ok, res.error, settle=not skip_settle, action_mono=action_mono)
+
+    async def _execute_open_url(self, url: str, prev_frame: ScreenFrame | None, *, is_video_feed: bool = False) -> ActionResult:
+        cmd = ActionCommand(verb="open_url", args={"text": url}, raw=f"open_url {url}")
+        if (target := _resolve_target_url_tool(self._active_toolkit())) is not None:
+            tool_name, arg_name = target
+            tr = await self.call_app_tool(tool_name, {arg_name: url})
+            if tr.ok:
+                if self.settle_after_action:
+                    self.last_settled_frame = await _try_wait_settled(self.device, "open_url", prev_frame, is_video_feed=is_video_feed)
+                return ActionResult(command=cmd, ok=True)
+            is_unk = (tr.error in ("outcome_unknown", "timeout")) or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown")
+            if is_unk or tr.fatal:
+                err = "outcome_unknown" if is_unk else (tr.error or "open_url_failed")
+                return ExtActionResult(command=cmd, ok=False, error=err, fatal=True, outcome_unknown=is_unk, meta={"fatal": True, "outcome_unknown": is_unk})
+            if self.device.platform == "ios":
+                return ActionResult(command=cmd, ok=False, error=tr.error or "ios_open_url_failed")
+        ctrl = await self.device.open_app(self.target_package, restart=False, schema=(None if self.device.platform == "ios" else url))
+        if self.device.platform != "ios" and self.settle_after_action:
+            self.last_settled_frame = await _try_wait_settled(self.device, "open_url", prev_frame, is_video_feed=is_video_feed)
+        return ActionResult(command=cmd, ok=ctrl.ok, error=ctrl.error)

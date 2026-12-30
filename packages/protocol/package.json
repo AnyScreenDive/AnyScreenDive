@@ -43,6 +43,10 @@
     "./cli": {
       "types": "./dist/cli.d.ts",
       "import": "./dist/cli.js"
+    },
+    "./json-schema": {
+      "types": "./dist/json-schema.d.ts",
+      "import": "./dist/json-schema.js"
     }
   },
   "files": [
@@ -54,7 +58,8 @@
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
-    "zod": "^3.25.18"
+    "zod": "^3.25.18",
+    "zod-to-json-schema": "^3.25.2"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

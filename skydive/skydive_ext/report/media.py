@@ -1,4 +1,4 @@
-"""Pure-Python media inspection helpers."""
+"""Pure-Python media inspection helpers (zero external binary dependency)."""
 
 from __future__ import annotations
 
@@ -47,11 +47,7 @@ def _parse_mp4_mvhd_duration_ms(video_path: Path) -> float | None:
                     p = fh.read(min(36, c1 - c0))
                     if len(p) < 20 or p[0] not in (0, 1) or (p[0] == 1 and len(p) < 32):
                         return None
-                    ts, dur, sent = (
-                        (*struct.unpack(">II", p[12:20]), 0xFFFFFFFF)
-                        if p[0] == 0
-                        else (struct.unpack(">I", p[20:24])[0], struct.unpack(">Q", p[24:32])[0], 0xFFFFFFFFFFFFFFFF)
-                    )
+                    ts, dur, sent = (*struct.unpack(">II", p[12:20]), 0xFFFFFFFF) if p[0] == 0 else (struct.unpack(">I", p[20:24])[0], struct.unpack(">Q", p[24:32])[0], 0xFFFFFFFFFFFFFFFF)
                     return round((float(dur) / float(ts)) * 1000.0, 1) if (dur != sent and ts > 0 and dur > 0) else None
                 return None
     return None
@@ -71,9 +67,7 @@ def probe_video_duration_ms(video_path: Path) -> float | None:
     with contextlib.suppress(Exception):
         out = subprocess.check_output(
             [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
         ).strip()
         if out and (val := float(out)) > 0:
             return round(val * 1000.0, 1)

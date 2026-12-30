@@ -8,7 +8,7 @@ import contextlib
 import inspect
 import json
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -20,15 +20,17 @@ from skydive_agent.actions import parser as _upstream_parser
 from skydive_agent.agent.reflector import PostActionReflector, ReflectionReport
 from skydive_agent.config import LLMConfig, sanitize_ascii_field
 from skydive_agent.context.history_store import HistoryStore
+from skydive_agent.context.memory import SharedKVCacheMemory32K
 from skydive_agent.llm import client as _upstream_llm_client
-from skydive_agent.llm.client import LLMCallResult, UnifiedDualModeLLM
-from skydive_agent.types import ActionResult, ReflectionDecision, ScreenFrame
+from skydive_agent.llm.client import DualModeLLM, LLMCallResult, UnifiedDualModeLLM
+from skydive_agent.types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 
 from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 from skydive_ext.devices.protocol import extract_frame_target_meta
 
 from . import credentials as _cr
 from . import structured_llm as _sllm
+from .credentials import mask_secrets, redact_value
 from .parser_ext import parse_mobile_action_line
 from .profiles import ModelProfile, resolve_profile
 
@@ -36,6 +38,28 @@ _GUARDS_INSTALLED = False
 _ORIG_ESTIMATE_IMAGE_TOKENS = ScreenFrame.estimate_image_tokens
 _SCROLL_LIKE_VERBS = frozenset({"scroll", "swipe"})
 _POINTER_JITTER_VERBS = frozenset({"move", "hover", "click", "tap"})
+
+_REPLAN_REFLECT_GUIDANCE = (
+    "Critically verify from the screenshot whether the current stage Goal above is achieved. "
+    "Evaluate task_completed strictly for the current stage Goal (do NOT set task_completed=false "
+    "to execute future stages listed in [Original User Case] or Remaining planned steps). {tool_instr}"
+    "If this step omitted a concrete parameter value (code/password/phone/keyword/amount) that appears "
+    "in [Original User Case], extract the exact literal value directly into next_action_plan and "
+    "continue (should_continue: true, replan: false). "
+    "If execution hit a blocker or went off-track, first check [Execution Progress] (including any "
+    "[Recovery History]). Set replan=true ONLY when there is a concrete, immediately actionable UI "
+    "recovery path from the current screen that is STRICTLY DISTINCT from any prior failed recovery "
+    "attempt (e.g. switch method/entry, inspect an order to cancel if a cancel control may exist, "
+    "fix a missed prerequisite). NEVER set replan=true to passively wait or repeatedly "
+    "pull-to-refresh/poll for multi-minute external or backend async settlement (e.g. 'try again in "
+    "2-5 minutes'), and NEVER repeat a strategy that already failed; when no distinct immediately "
+    'actionable UI recovery exists, return {{"task_completed": false, "should_continue": false, '
+    '"next_action_plan": "<concise blocker reason>", "replan": false}}. When a distinct actionable '
+    'UI recovery DOES exist, return {{"task_completed": false, "should_continue": false, '
+    '"next_action_plan": "<reason>", "replan": true, '
+    '"replan_reason": "<concise root cause + distinct immediate UI recovery plan>"}}. '
+    "Otherwise write a clear next action in next_action_plan ({plan_hint}). {schema_line}"
+)
 
 
 class _ReflectionPayloadModel(_pyd.BaseModel):
@@ -54,17 +78,15 @@ def validate_reflection_payload(obj: dict[str, Any]) -> tuple[ReflectionDecision
         m = _ReflectionPayloadModel.model_validate(obj)
     except _pyd.ValidationError as exc:
         raise ValueError(_sllm.format_pydantic_error(exc)) from None
-    plan = m.next_action_plan.strip()
-    replan_flag = bool(m.replan)
-    replan_reason = (m.replan_reason or "").strip()
+    plan, replan_flag, replan_reason = m.next_action_plan.strip(), bool(m.replan), (m.replan_reason or "").strip()
     if m.task_completed and m.should_continue:
         raise ValueError("Self-consistency error: task_completed=true cannot have should_continue=true.")
     if replan_flag and m.task_completed:
         raise ValueError("Self-consistency error: replan=true cannot have task_completed=true.")
     if replan_flag and not replan_reason:
-        raise ValueError("replan=true requires a non-empty replan_reason string.")
+        raise ValueError("replan=true requires a non-empty `replan_reason` string explaining root cause and recovery plan.")
     if not m.task_completed and not replan_flag and not plan:
-        raise ValueError("Field next_action_plan must be non-empty when task_completed=false.")
+        raise ValueError("Field `next_action_plan` must be a non-empty string when task_completed=false.")
     dec = ReflectionDecision(
         task_completed=False if replan_flag else m.task_completed,
         should_continue=False if replan_flag else m.should_continue,
@@ -79,15 +101,11 @@ def _encode_data_url(jpeg_bytes: bytes, mime_type: str) -> str:
 
 
 class RedactedHistoryStore(HistoryStore):
-    """HistoryStore subclass masking secrets before disk persistence and preserving frame metadata."""
+    """HistoryStore subclass redacting infrastructure tokens before disk persistence."""
 
     def __init__(
-        self,
-        runs_dir: str | Path = "runs",
-        session_id: str | None = None,
-        *,
-        include_legacy_sessions: bool = False,
-        secrets: Sequence[str] = (),
+        self, runs_dir: str | Path = "runs", session_id: str | None = None, *,
+        include_legacy_sessions: bool = False, secrets: Sequence[str] = (),
     ) -> None:
         self._secrets: list[str] = [s for s in secrets if s]
         super().__init__(runs_dir, session_id=session_id, include_legacy_sessions=include_legacy_sessions)
@@ -96,27 +114,20 @@ class RedactedHistoryStore(HistoryStore):
         self._secrets.extend(s for s in secrets if s and s not in self._secrets)
 
     def _append_line(self, line: str) -> None:
-        super()._append_line(_cr.mask_secrets(line, tuple(self._secrets)))
+        super()._append_line(mask_secrets(line, tuple(self._secrets)))
 
     def _append_event(self, kind: str, *, ts: float | None = None, **fields: Any) -> None:
-        super()._append_event(kind, ts=ts, **_cr.redact_value(fields, tuple(self._secrets)))
+        super()._append_event(kind, ts=ts, **redact_value(fields, tuple(self._secrets)))
 
     def save_frame(self, frame: ScreenFrame, *, label: str = "frame") -> ScreenFrame:
         saved = super().save_frame(frame, label=label)
         tg, tid = extract_frame_target_meta(frame)
         if tg is not None or tid is not None or isinstance(frame, MobileScreenFrame):
             return MobileScreenFrame(
-                jpeg_bytes=saved.jpeg_bytes,
-                width=saved.width,
-                height=saved.height,
-                seq=saved.seq,
-                ts=saved.ts,
-                mime_type=saved.mime_type,
-                saved_path=saved.saved_path,
-                display_bounds=saved.display_bounds,
-                display_id=saved.display_id,
-                target_generation=tg,
-                target_id=tid,
+                jpeg_bytes=saved.jpeg_bytes, width=saved.width, height=saved.height,
+                seq=saved.seq, ts=saved.ts, mime_type=saved.mime_type, saved_path=saved.saved_path,
+                display_bounds=saved.display_bounds, display_id=saved.display_id,
+                target_generation=tg, target_id=tid,
             )
         return saved
 
@@ -166,40 +177,22 @@ def _wrap_mobile_frame(frame: ScreenFrame) -> MobileScreenFrame:
         ):
             return frame
         return MobileScreenFrame(
-            jpeg_bytes=frame.jpeg_bytes,
-            width=frame.width,
-            height=frame.height,
-            seq=frame.seq,
-            ts=frame.ts,
-            mime_type=frame.mime_type,
-            saved_path=frame.saved_path,
-            display_bounds=d_bounds,
-            display_id=d_id,
-            target_generation=tg,
-            target_id=tid,
+            jpeg_bytes=frame.jpeg_bytes, width=frame.width, height=frame.height,
+            seq=frame.seq, ts=frame.ts, mime_type=frame.mime_type, saved_path=frame.saved_path,
+            display_bounds=d_bounds, display_id=d_id,
+            target_generation=tg, target_id=tid,
         )
     s = ensure_jpeg_frame(frame) if (not frame.jpeg_bytes and getattr(frame, "rgb", None)) else frame
     return MobileScreenFrame(
-        jpeg_bytes=s.jpeg_bytes,
-        width=s.width,
-        height=s.height,
-        seq=s.seq,
-        ts=s.ts,
-        mime_type=s.mime_type,
-        saved_path=s.saved_path,
+        jpeg_bytes=s.jpeg_bytes, width=s.width, height=s.height,
+        seq=s.seq, ts=s.ts, mime_type=s.mime_type, saved_path=s.saved_path,
         display_bounds=getattr(s, "display_bounds", d_bounds),
         display_id=getattr(s, "display_id", d_id),
-        target_generation=tg,
-        target_id=tid,
+        target_generation=tg, target_id=tid,
     )
 
 
-async def _exec_with_target_gen(
-    executor: Any,
-    cmd: Any,
-    frame: ScreenFrame | None,
-    target_gen: int | None,
-) -> ActionResult:
+async def _exec_with_target_gen(executor: Any, cmd: Any, frame: ScreenFrame | None, target_gen: int | None) -> ActionResult:
     fn = executor.execute
     if target_gen is not None:
         with contextlib.suppress(TypeError, ValueError):
@@ -210,22 +203,17 @@ async def _exec_with_target_gen(
 
 
 class ExtDualModeLLM(UnifiedDualModeLLM):
-    """Standard OpenAI-compatible DualModeLLM with explicit ``stateful_kv`` gating (never guessed from IP)."""
+    """Extended DualModeLLM with explicit ``stateful_kv`` gating, profiles, and retry."""
 
     def __init__(
-        self,
-        cfg: LLMConfig,
-        *,
-        http_client: httpx.AsyncClient | None = None,
-        session_id: str | None = None,
-        profile: ModelProfile | None = None,
-        stateful_kv: bool = False,
-        max_retries: int = 2,
+        self, cfg: LLMConfig, *, profile: ModelProfile | None = None,
+        http_client: httpx.AsyncClient | None = None, session_id: str | None = None,
+        slot_id: int | None = None, stateful_kv: bool = False, max_retries: int = 1,
     ) -> None:
         install_upstream_guards()
         self.profile = profile or resolve_profile(cfg.dialect, cfg.model)
         self.stateful_kv = bool(stateful_kv)
-        self._max_retries = max(0, max_retries)
+        self.slot_id, self._max_retries = slot_id, max(0, max_retries)
         from .token_tracker import make_httpx_usage_hook
 
         client = http_client or httpx.AsyncClient(
@@ -247,34 +235,41 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
     def _completions_endpoint(self) -> str:
         return f"{sanitize_ascii_field(self.cfg.base_url).rstrip('/')}/chat/completions"
 
+    async def detect_max_model_len(self) -> int | None:
+        if isinstance(detected := await super().detect_max_model_len(), int) and detected > 0:
+            return detected
+        if not self.stateful_kv:
+            return None
+        with contextlib.suppress(Exception):
+            resp = await self._client.get(f"{self._base_root()}/props", headers=self._headers(), timeout=2.0)
+            if resp.status_code < 400 and isinstance(props := resp.json(), dict):
+                n_ctx = props.get("n_ctx")
+                if not isinstance(n_ctx, int) or n_ctx <= 0:
+                    dgs = props.get("default_generation_settings")
+                    n_ctx = dgs.get("n_ctx") if isinstance(dgs, dict) else None
+                if isinstance(n_ctx, int) and n_ctx > 0:
+                    return n_ctx
+        return None
+
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         extras = self.profile.build_fast_extras() if self._supports_template_kwargs() else {}
         return {
-            "model": self.cfg.model,
-            "messages": messages,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "max_tokens": self.profile.fast_max_tokens,
-            "temperature": self.profile.fast_temperature,
-            **extras,
+            "model": self.cfg.model, "messages": messages, "stream": True,
+            "stream_options": {"include_usage": True}, "max_tokens": self.profile.fast_max_tokens,
+            "temperature": self.profile.fast_temperature, **extras,
         }
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]], *, repair_attempt: int = 0) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "model": self.cfg.model,
-            "messages": messages,
-            "stream": False,
+            "model": self.cfg.model, "messages": messages, "stream": False,
             "response_format": {"type": "json_object"},
         }
         if repair_attempt > 0:
             payload.update(
                 _sllm.build_reasoning_payload_fields(
-                    base_url=self.cfg.base_url or "",
-                    model=self.cfg.model or "",
-                    dialect=self.cfg.dialect or "",
-                    attempt=repair_attempt,
-                    initial_reasoning="low",
-                    initial_max_tokens=self.profile.reflect_max_tokens,
+                    base_url=self.cfg.base_url or "", model=self.cfg.model or "",
+                    dialect=self.cfg.dialect or "", attempt=repair_attempt,
+                    initial_reasoning="low", initial_max_tokens=self.profile.reflect_max_tokens,
                     stateful_kv=self.stateful_kv,
                 )
             )
@@ -289,10 +284,8 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.last_usage, self.last_ttft_ms = {}, None
-        t0 = time.perf_counter()
-        endpoint = self._completions_endpoint()
-        total_attempts = self._max_retries + 1
-        for attempt in range(total_attempts):
+        t0, endpoint, total_attempts, attempt = time.perf_counter(), self._completions_endpoint(), self._max_retries + 1, 0
+        while attempt < total_attempts:
             yielded_any = False
             try:
                 async with self._client.stream(
@@ -301,6 +294,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                     if _sllm.is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts:
                         await resp.aread()
                         await asyncio.sleep(0.35 * (attempt + 1))
+                        attempt += 1
                         continue
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
@@ -315,6 +309,8 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                             ev = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+                        if ev.get("error") is not None:
+                            raise RuntimeError(f"Fast action LLM stream error: {ev['error']}")
                         if isinstance(ev.get("usage"), dict):
                             self.last_usage = ev["usage"]
                         if not (choices := ev.get("choices")):
@@ -336,114 +332,175 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
             except Exception as exc:
                 if not yielded_any and _sllm.is_transient_httpx_exc(exc) and attempt + 1 < total_attempts:
                     await asyncio.sleep(0.35 * (attempt + 1))
+                    attempt += 1
                     continue
                 raise
+            attempt += 1
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, repair_attempt: int = 0) -> LLMCallResult:
         content, reasoning, usage, elapsed_ms = await _sllm.post_chat_completion_with_retry(
-            self._client,
-            self._completions_endpoint(),
-            headers_fn=self._headers,
+            self._client, self._completions_endpoint(), headers_fn=self._headers,
             payload_fn=lambda: self.build_low_reflect_payload(messages, repair_attempt=repair_attempt),
-            max_retries=self._max_retries,
-            error_prefix="Reflection",
+            max_retries=self._max_retries, error_prefix="Reflection",
         )
+        self.last_usage = usage
         return LLMCallResult(content=content, reasoning_content=reasoning, elapsed_ms=elapsed_ms, usage=usage)
 
 
 class ExtPostActionReflector(PostActionReflector):
-    """Reflector validating strict JSON schema with bounded self-repair."""
+    """Reflector propagating coord_space & allow_tools=False with structured self-repair."""
 
-    def __init__(self, llm: Any) -> None:
+    def __init__(
+        self, llm: DualModeLLM, *, coord_space: str = "pixel", allow_tools: bool = False,
+        target_package: str = "", global_urls: dict[str, str] | None = None,
+        raw_goal: str = "", execution_context_provider: Callable[[], str] | None = None,
+    ) -> None:
         super().__init__(llm)
-        self.last_replan_requested = False
-        self.last_replan_reason = ""
+        self.coord_space, self.allow_tools = coord_space, allow_tools
+        self.target_package, self.global_urls = target_package, global_urls
+        self.raw_goal, self.execution_context_provider = raw_goal, execution_context_provider
+        self.last_replan_requested, self.last_replan_reason = False, ""
 
-    async def evaluate(
-        self,
-        *,
-        goal: str,
-        step: int,
-        action_results: list[ActionResult],
-        memory: Any,
-        post_action_frame: ScreenFrame | None = None,
-        history_path: str = "",
-        loop_note: str = "",
-        coord_space: str = "pixel",
-        allow_tools: bool = False,
+    async def evaluate(  # type: ignore[override]
+        self, *, goal: str, step: int, action_results: list[ActionResult],
+        memory: SharedKVCacheMemory32K, post_action_frame: ScreenFrame | None,
+        history_path: str, loop_note: str = "", history_bounds: tuple[str, str] | None = None,
+        session_index: str = "", frame_warning: str = "",
+        coord_space: str | None = None, allow_tools: bool | None = None,
     ) -> ReflectionReport:
-        del history_path, coord_space, allow_tools
-        self.last_replan_requested = False
-        self.last_replan_reason = ""
-        summary = ", ".join(f"{r.command.raw} -> {'OK' if r.ok else r.error}" for r in action_results) or "(none)"
-        note = f"\n{loop_note}" if loop_note else ""
-        prompt = (
-            f"[MODE: LOW_THINK_REFLECT]\nGoal: {goal}\nStep: {step}\nActions: {summary}{note}\n"
-            'Return strict JSON: {"task_completed": bool, "should_continue": bool, '
-            '"next_action_plan": string, "replan": bool, "replan_reason": string}.'
+        cs = coord_space or self.coord_space
+        tools_on = self.allow_tools if allow_tools is None else allow_tools
+        executed = "\n".join(
+            f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
+            for r in action_results
+        ) or "- (no commands executed)"
+        if post_action_frame is not None:
+            cdesc = (
+                "(Coordinates: normalized 0..1000)" if cs == "normalized"
+                else f"({post_action_frame.width}x{post_action_frame.height} px; use pixel coordinates "
+                f"X in 0..{post_action_frame.width}, Y in 0..{post_action_frame.height})"
+            )
+            fnote = f"Post-action screenshot seq={post_action_frame.seq} {cdesc} captured at {post_action_frame.ts_str} (saved in {history_path})."
+        else:
+            fnote = f"No new screenshot attached (full history archived in {history_path})."
+        if frame_warning:
+            fnote = f"{fnote}\n{frame_warning.strip()}"
+        bounds_note = tool_instr = ""
+        if tools_on and (session_index or history_bounds is not None):
+            bounds_note = (
+                f"\n{session_index}\n(Tools available via next_action_plan: `recall_history HH:MM:SS HH:MM:SS` | `run_bash <cmd>`.)"
+                if session_index
+                else f"\nArchived history time range: {history_bounds[0]} .. {history_bounds[1]} (Tools: `recall_history ...`, `run_bash <cmd>`.)"  # type: ignore[index]
+            )
+            tool_instr = "If you need earlier screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
+        plan_hint = (
+            "with exact normalized coordinates (0..1000) for the immediate next step" if cs == "normalized"
+            else "with exact pixel coordinates for the immediate next step"
         )
-        wrapped = _wrap_mobile_frame(post_action_frame) if post_action_frame is not None else None
-        evicted = memory.append_user(prompt, frame=wrapped, tag="reflect_prompt") or 0
-        messages = memory.messages()
-        total_elapsed = 0.0
-        last_usage: dict[str, Any] = {}
-        last_reasoning = ""
+        loop_block, raw_case = (f"\nWARNING: {loop_note}\n" if loop_note else "\n"), (self.raw_goal or "").strip()
+        header = (
+            f"[MODE: LOW_THINK_REFLECT]\nTimestamp: {format_ts()}\nGoal: {goal}\n"
+            f"Completed step: {step}\nActions executed:\n{executed}\n{fnote}{bounds_note}"
+        )
+        schema_line = (
+            "Return strict JSON with keys: task_completed, should_continue, next_action_plan (and optional replan: bool, replan_reason: str)."
+            if raw_case else "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+        )
+        compact = (
+            f"{header}{loop_block}Critically verify from the screenshot whether the operational goal is achieved. "
+            f"{tool_instr}Otherwise write a clear next action in next_action_plan ({plan_hint}). {schema_line}"
+        )
+        if not raw_case:
+            llm_prompt = compact
+        else:
+            prog = ""
+            if self.execution_context_provider is not None:
+                with contextlib.suppress(Exception):
+                    prog = str(self.execution_context_provider() or "").strip()
+            case_blk = f"\n[Original User Case]\n{raw_case[:3000]}\n" + (f"[Execution Progress]\n{prog[:2000]}\n" if prog else "")
+            body = _REPLAN_REFLECT_GUIDANCE.format(tool_instr=tool_instr, plan_hint=plan_hint, schema_line=schema_line)
+            llm_prompt = f"{header}{case_blk}{loop_block}{body}"
+        return await self._run_mobile_reflect_turn(
+            prompt=compact, llm_prompt=llm_prompt, memory=memory, frame=post_action_frame, tag_prefix=f"reflect_step_{step}"
+        )
+
+    async def _run_mobile_reflect_turn(
+        self, *, prompt: str, llm_prompt: str | None = None, memory: SharedKVCacheMemory32K,
+        frame: ScreenFrame | None, tag_prefix: str,
+    ) -> ReflectionReport:
+        wrapped = _wrap_mobile_frame(frame) if frame is not None else None
+        if wrapped is not None and not wrapped.jpeg_bytes:
+            wrapped = None
+        use_ephemeral = bool(llm_prompt and llm_prompt != prompt) and not bool(
+            getattr(self.llm, "stateful_kv", False)
+        )
+        evicted = memory.append_user(prompt if use_ephemeral else (llm_prompt or prompt), frame=wrapped, tag=f"{tag_prefix}_prompt")
+        messages = list(memory.messages())
+        if use_ephemeral and llm_prompt and messages:
+            last_msg = dict(messages[-1])
+            content = last_msg.get("content")
+            if isinstance(content, str):
+                last_msg["content"] = llm_prompt
+            elif isinstance(content, list):
+                last_msg["content"] = [
+                    {**p, "text": llm_prompt} if isinstance(p, dict) and p.get("type") == "text" else p for p in content
+                ]
+            messages[-1] = last_msg
+        reflect_fn = self.llm.reflect_low_thinking
         supports_repair = isinstance(self.llm, ExtDualModeLLM)
+        if not supports_repair:
+            with contextlib.suppress(TypeError, ValueError):
+                params = inspect.signature(reflect_fn).parameters
+                supports_repair = "repair_attempt" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        total_elapsed, last_usage, last_reasoning = 0.0, {}, ""
 
         async def _invoke(attempt_msgs: list[dict[str, Any]], att: int) -> tuple[str, str, dict[str, Any]]:
             nonlocal total_elapsed, last_usage, last_reasoning
-            res: LLMCallResult = await (
-                self.llm.reflect_low_thinking(attempt_msgs, repair_attempt=att)
-                if supports_repair
-                else self.llm.reflect_low_thinking(attempt_msgs)
-            )
+            res: LLMCallResult = await (reflect_fn(attempt_msgs, repair_attempt=att) if supports_repair else reflect_fn(attempt_msgs))
             total_elapsed += float(res.elapsed_ms or 0.0)
-            last_usage = res.usage or {}
-            last_reasoning = res.reasoning_content or ""
+            last_usage, last_reasoning = res.usage or {}, res.reasoning_content or ""
             return res.content, res.reasoning_content, last_usage
 
         try:
             rep = await _sllm.run_structured_repair_loop(
-                base_messages=messages,
-                invoke=_invoke,
-                validator=validate_reflection_payload,
-                max_repair_rounds=_sllm.DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS,
-                error_prefix="Reflection",
+                base_messages=messages, invoke=_invoke, validator=validate_reflection_payload,
+                max_repair_rounds=_sllm.DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS, error_prefix="Reflection",
+                extra_repair_hint="必须包含布尔字段 `task_completed`、`should_continue` 和非空字符串 `next_action_plan`（可选 `replan` 与 `replan_reason`；`replan=true` 时必须提供非空 `replan_reason`）。",
             )
             decision, replan_flag, replan_reason = rep.value
             reply = rep.raw_content.strip() or decision.model_dump_json()
         except ValueError as exc:
             replan_flag, replan_reason = False, ""
             decision = ReflectionDecision(
-                task_completed=False,
-                should_continue=False,
-                next_action_plan=f"reflection validation failed: {exc}",
+                task_completed=False, should_continue=False,
+                next_action_plan=f"reflection validation failed after {_sllm.DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS} repair rounds: {exc}",
             )
             reply = decision.model_dump_json()
+        except BaseException:
+            memory.append_assistant(
+                '{"task_completed": false, "should_continue": false, "next_action_plan": "interrupted"}',
+                tag=f"{tag_prefix}_interrupted",
+            )
+            raise
         memory.record_usage(last_usage)
-        self.last_replan_requested = replan_flag
-        self.last_replan_reason = replan_reason
-        memory.append_assistant(reply, tag="reflect_reply")
+        self.last_replan_requested, self.last_replan_reason = replan_flag, replan_reason
+        memory.append_assistant(reply, tag=f"{tag_prefix}_reply")
         return ReflectionReport(
-            decision=decision,
-            raw_content=reply,
-            reasoning_content=last_reasoning,
-            elapsed_ms=total_elapsed,
-            usage=last_usage,
-            messages_sent=len(messages),
-            evicted_before_call=evicted,
+            decision=decision, raw_content=reply, reasoning_content=last_reasoning,
+            elapsed_ms=total_elapsed, usage=last_usage, messages_sent=len(messages), evicted_before_call=evicted,
         )
 
 
 def _detect_mobile_cycle(
-    sigs: list[str],
-    verbs_history: list[frozenset[str]],
-    transitioned_history: list[bool] | None = None,
+    sigs: list[str], verbs_history: list[frozenset[str]], transitioned_history: list[bool] | None = None
 ) -> int:
     if not sigs:
         return 0
     if len(sigs) >= 2 and sigs[-1] == sigs[-2]:
-        exempt = bool(verbs_history[-1]) and verbs_history[-1].issubset(_SCROLL_LIKE_VERBS)
+        parts = [p.strip() for p in sigs[-1].split("|") if p.strip()]
+        exempt = (bool(verbs_history[-1]) and verbs_history[-1].issubset(_SCROLL_LIKE_VERBS)) or (
+            bool(parts) and all(p in ("back", "press back") for p in parts)
+        )
         if not (exempt or bool(transitioned_history and transitioned_history[-1])):
             return 1
         if len(sigs) >= 4 and sigs[-4:] == [sigs[-1]] * 4:
@@ -451,18 +508,27 @@ def _detect_mobile_cycle(
     for k in (2, 3, 4, 5):
         if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
             return k
-    if transitioned_history and len(sigs) >= 3 and not any(transitioned_history[-3:]):
+    if transitioned_history is None or len(transitioned_history) != len(sigs):
+        return 0
+    if len(sigs) >= 3 and not any(transitioned_history[-3:]):
         pts: list[tuple[str, float, float]] = []
         for s in sigs[-3:]:
             ps = s.strip().lower().replace(",", " ").split()
             if "|" not in s and len(ps) >= 3 and ps[0] in _POINTER_JITTER_VERBS:
                 with contextlib.suppress(ValueError):
                     pts.append((ps[0], float(ps[1]), float(ps[2])))
-        if (
-            len(pts) == 3
-            and ({p[0] for p in pts}.issubset({"click", "tap"}) or {p[0] for p in pts}.issubset({"move", "hover"}))
-            and (max(p[1] for p in pts) - min(p[1] for p in pts)) <= 24.0
-            and (max(p[2] for p in pts) - min(p[2] for p in pts)) <= 24.0
+        if len(pts) == 3:
+            v3 = {p[0] for p in pts}
+            if v3.issubset({"move", "hover"}) or v3.issubset({"click", "tap"}):
+                lim = 32.0 if v3.issubset({"move", "hover"}) else 24.0
+                if (max(p[1] for p in pts) - min(p[1] for p in pts)) <= lim and (
+                    max(p[2] for p in pts) - min(p[2] for p in pts)
+                ) <= lim:
+                    return 3
+    if len(sigs) >= 4 and len(verbs_history) >= 4 and not any(transitioned_history[-4:]):
+        last4 = verbs_history[-4:]
+        if all(v and v.issubset({"drag", "swipe", "scroll", "wait"}) for v in last4) and (
+            sum(1 for v in last4 if v & {"drag", "swipe", "scroll"}) >= 2
         ):
-            return 3
+            return 4
     return 0

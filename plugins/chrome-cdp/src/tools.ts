@@ -1,3 +1,4 @@
+import { toJsonSchema } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { ChromeCdpSession } from "./cdp-session.ts";
 import {
@@ -11,7 +12,9 @@ export const CHROME_CDP_TOOLKIT_ID = "chrome-cdp";
 
 export const CHROME_CDP_PROMPT_INSTRUCTIONS =
   "Desktop Web browser rules: interact with normalized coordinates (0..1); hover tooltips/menus via pointer hover; " +
-  "when a page looks blank or slow, call page_diagnostics before reloading; use locate_elements for dense or small controls; " +
+  "when a page looks blank or slow, call page_diagnostics before reloading; " +
+  "when targeting small, dense, or ambiguous DOM controls, call locate_elements(text=...) or locate_elements(x, y, coordSpace='normalized'|'frame'|'css') — " +
+  "it returns CSS pixel (cx, cy), normalized (nx, ny) for pointer clicks, and frame pixel (fx, fy); " +
   "configure set_cookies, set_headers, and set_http_mock before calling navigate.";
 
 export const CHROME_CDP_SPLITTER_HINTS = [
@@ -21,109 +24,7 @@ export const CHROME_CDP_SPLITTER_HINTS = [
   "Use set_http_mock, set_cookies, or set_headers before navigate when test prerequisites specify them.",
 ] as const;
 
-export interface ChromeToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly params: Record<string, string>;
-  readonly timeoutMs: number;
-  readonly readOnly: boolean;
-  readonly idempotent: boolean;
-  readonly isSetupTool?: boolean;
-  readonly metaArgBindings?: Record<string, string>;
-}
-
-export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
-  {
-    name: "navigate",
-    description: "Navigate the active browser tab to a URL (reload=true forces reload).",
-    params: { url: "string", reload: "boolean?" },
-    timeoutMs: 30_000,
-    readOnly: false,
-    idempotent: true,
-    isSetupTool: true,
-    metaArgBindings: { url: "target_url" },
-  },
-  {
-    name: "list_tabs",
-    description: "List open debuggable browser tabs and identify the active targetId.",
-    params: {},
-    timeoutMs: 10_000,
-    readOnly: true,
-    idempotent: true,
-  },
-  {
-    name: "switch_tab",
-    description: "Activate and switch screencast/CDP focus to a tab by targetId (increments generation).",
-    params: { targetId: "string" },
-    timeoutMs: 15_000,
-    readOnly: false,
-    idempotent: true,
-  },
-  {
-    name: "http_count",
-    description: "Count captured HTTP responses matching urlPattern, method, status, or mocked flag.",
-    params: { urlPattern: "string?", method: "string?", status: "number?", mocked: "boolean?", minCount: "number?" },
-    timeoutMs: 10_000,
-    readOnly: true,
-    idempotent: true,
-  },
-  {
-    name: "locate_elements",
-    description: "Locate visible DOM elements by visible text or near viewport coordinates (x, y).",
-    params: { text: "string?", x: "number?", y: "number?", radius: "number?", limit: "number?" },
-    timeoutMs: 10_000,
-    readOnly: true,
-    idempotent: true,
-  },
-  {
-    name: "page_diagnostics",
-    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors, and mock hit summary.",
-    params: {},
-    timeoutMs: 10_000,
-    readOnly: true,
-    idempotent: true,
-  },
-  {
-    name: "eval_console_errors",
-    description: "Return recent browser console errors, warnings, asserts, and uncaught exceptions.",
-    params: {},
-    timeoutMs: 10_000,
-    readOnly: true,
-    idempotent: true,
-  },
-  {
-    name: "set_http_mock",
-    description: "Install Fetch.enable HTTP mock rules for matching requests.",
-    params: { rules: "HttpMockRule[]", replace: "boolean?" },
-    timeoutMs: 10_000,
-    readOnly: false,
-    idempotent: true,
-  },
-  {
-    name: "clear_http_mock",
-    description: "Clear all active Fetch.enable HTTP mock rules.",
-    params: {},
-    timeoutMs: 10_000,
-    readOnly: false,
-    idempotent: true,
-  },
-  {
-    name: "set_cookies",
-    description: "Inject cookies into the browser session via CDP with expired/invalid filtering.",
-    params: { cookies: "Cookie[]" },
-    timeoutMs: 15_000,
-    readOnly: false,
-    idempotent: true,
-  },
-  {
-    name: "set_headers",
-    description: "Apply global and/or URL-pattern-scoped extra HTTP request headers via Fetch.enable.",
-    params: { headers: "Record<string,string>?", rules: "HeaderRule[]?" },
-    timeoutMs: 10_000,
-    readOnly: false,
-    idempotent: true,
-  },
-];
+const EmptyArgs = z.object({});
 
 const NavigateArgs = z.object({
   url: z.string().trim().min(1),
@@ -151,6 +52,7 @@ const LocateArgs = z.object({
   y: z.number().finite().optional(),
   radius: z.number().finite().positive().default(200),
   limit: z.number().int().min(1).max(32).default(16),
+  coordSpace: z.enum(["css", "frame", "normalized"]).optional(),
 });
 
 const SetMockArgs = z.object({
@@ -166,6 +68,110 @@ const SetHeadersArgs = z.object({
   headers: z.record(z.string(), z.string()).default({}),
   rules: z.array(HeaderRuleSchema).default([]),
 });
+
+export interface ChromeToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly params: Record<string, unknown>;
+  readonly timeoutMs: number;
+  readonly readOnly: boolean;
+  readonly idempotent: boolean;
+  readonly isSetupTool?: boolean;
+  readonly metaArgBindings?: Record<string, string>;
+}
+
+export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
+  {
+    name: "navigate",
+    description: "Navigate the active browser tab to a URL (reload=true forces reload).",
+    params: toJsonSchema(NavigateArgs),
+    timeoutMs: 30_000,
+    readOnly: false,
+    idempotent: true,
+    isSetupTool: true,
+    metaArgBindings: { url: "target_url" },
+  },
+  {
+    name: "list_tabs",
+    description: "List open debuggable browser tabs and identify the active targetId.",
+    params: toJsonSchema(EmptyArgs),
+    timeoutMs: 10_000,
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "switch_tab",
+    description: "Activate and switch screencast/CDP focus to a tab by targetId (increments generation).",
+    params: toJsonSchema(SwitchTabArgs),
+    timeoutMs: 15_000,
+    readOnly: false,
+    idempotent: true,
+  },
+  {
+    name: "http_count",
+    description: "Count captured HTTP responses matching urlPattern, method, status, or mocked flag.",
+    params: toJsonSchema(HttpCountArgs),
+    timeoutMs: 10_000,
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "locate_elements",
+    description: "Locate visible DOM elements by visible text or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace.",
+    params: toJsonSchema(LocateArgs),
+    timeoutMs: 10_000,
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "page_diagnostics",
+    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors, and mock hit summary.",
+    params: toJsonSchema(EmptyArgs),
+    timeoutMs: 10_000,
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "eval_console_errors",
+    description: "Return recent browser console errors, warnings, asserts, and uncaught exceptions.",
+    params: toJsonSchema(EmptyArgs),
+    timeoutMs: 10_000,
+    readOnly: true,
+    idempotent: true,
+  },
+  {
+    name: "set_http_mock",
+    description: "Install Fetch.enable HTTP mock rules for matching requests.",
+    params: toJsonSchema(SetMockArgs),
+    timeoutMs: 10_000,
+    readOnly: false,
+    idempotent: true,
+  },
+  {
+    name: "clear_http_mock",
+    description: "Clear all active Fetch.enable HTTP mock rules.",
+    params: toJsonSchema(EmptyArgs),
+    timeoutMs: 10_000,
+    readOnly: false,
+    idempotent: true,
+  },
+  {
+    name: "set_cookies",
+    description: "Inject cookies into the browser session via CDP with expired/invalid filtering.",
+    params: toJsonSchema(SetCookiesArgs),
+    timeoutMs: 15_000,
+    readOnly: false,
+    idempotent: true,
+  },
+  {
+    name: "set_headers",
+    description: "Apply global and/or URL-pattern-scoped extra HTTP request headers via Fetch.enable.",
+    params: toJsonSchema(SetHeadersArgs),
+    timeoutMs: 10_000,
+    readOnly: false,
+    idempotent: true,
+  },
+];
 
 export interface ChromeToolExecutionResult {
   readonly ok: boolean;
@@ -264,6 +270,7 @@ export async function executeChromeTool(
           y: parsed.data.y,
           radius: parsed.data.radius,
           limit: parsed.data.limit,
+          coordSpace: parsed.data.coordSpace,
         });
         return {
           ok: true,

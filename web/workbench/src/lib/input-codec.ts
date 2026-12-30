@@ -1,13 +1,22 @@
 import {
   BINARY_INPUT,
+  decodeBinaryTextPacket,
   encodeBinaryKeyPacket,
   encodeBinaryScrollPacket,
+  encodeBinaryTextPacket,
   encodeBinaryTouchPacket,
   type BinaryTouchAction,
 } from "@anyscreendive/protocol/framing";
 import type { DeviceInputEvent } from "@anyscreendive/protocol/osp";
 
-export { BINARY_INPUT, encodeBinaryKeyPacket, encodeBinaryScrollPacket, encodeBinaryTouchPacket };
+export {
+  BINARY_INPUT,
+  decodeBinaryTextPacket,
+  encodeBinaryKeyPacket,
+  encodeBinaryScrollPacket,
+  encodeBinaryTextPacket,
+  encodeBinaryTouchPacket,
+};
 export type { BinaryTouchAction, DeviceInputEvent };
 
 export const SYSTEM_KEYCODES = {
@@ -15,7 +24,6 @@ export const SYSTEM_KEYCODES = {
   BACK: 4,
   ENTER: 66,
   DEL: 67,
-  TAB: 61,
   ESCAPE: 111,
   APP_SWITCH: 187,
 } as const;
@@ -73,6 +81,9 @@ export const encodeTouchPacket = (action: BinaryTouchAction, nx: number, ny: num
 
 export const encodeScrollPacket = (nx: number, ny: number, deltaX: number, deltaY: number): ArrayBuffer =>
   toOwnedBuffer(encodeBinaryScrollPacket(nx, ny, deltaX, deltaY));
+
+export const encodeTextPacket = (text: string): ArrayBuffer =>
+  toOwnedBuffer(encodeBinaryTextPacket(text));
 
 export const encodeKeyPacket = (keycode: number): ArrayBuffer =>
   toOwnedBuffer(encodeBinaryKeyPacket(keycode));

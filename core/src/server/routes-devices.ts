@@ -25,7 +25,8 @@ export interface DeviceRoutesDeps {
   readonly pluginRegistry: PluginRegistry;
   readonly toolDispatcher: ToolDispatcher;
   readonly onDeviceRemoved?: (pluginId: string, deviceId: string) => Promise<void> | void;
-  readonly onPluginsChanged?: () => void;
+  readonly onDevicesChanged?: (pluginId: string) => void;
+  readonly onPluginsChanged?: (pluginId?: string) => void;
   readonly onActivity?: () => void;
 }
 
@@ -55,7 +56,7 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Invalid JSON body");
     }
     const plugin = await deps.pluginRegistry.registerDynamicPlugin(body);
-    deps.onPluginsChanged?.();
+    deps.onPluginsChanged?.(plugin.pluginId);
     return c.json({ ok: true, plugin });
   });
 
@@ -65,7 +66,7 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     if (!removed) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${id}' not found`);
     }
-    deps.onPluginsChanged?.();
+    deps.onPluginsChanged?.(id);
     return c.json({ ok: true, pluginId: id });
   });
 
@@ -92,6 +93,7 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     }
     const body = c.req.valid("json");
     const device = await plugin.createDevice(body, { signal: c.req.raw.signal });
+    deps.onDevicesChanged?.(pluginId);
     return c.json({ ok: true, device }, 201);
   });
 
@@ -103,8 +105,15 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     if (!plugin.deleteDevice) {
       throw new HttpRouteError(405, CORE_ERROR_CODES.NOT_DELETABLE, `Plugin '${pluginId}' does not support device deletion`);
     }
-    await deps.onDeviceRemoved?.(pluginId, deviceId);
+    const existing = (await plugin.listDevices({ signal: c.req.raw.signal }).catch(() => []))
+      .find((d) => d.id === deviceId);
+    if (existing && existing.deletable === false) {
+      throw new HttpRouteError(405, CORE_ERROR_CODES.NOT_DELETABLE, `Device '${pluginId}/${deviceId}' is not deletable`);
+    }
+    // Delete on plugin BEFORE evicting streams/tasks/sessions so rejected deletes never cut live streams.
     await plugin.deleteDevice(deviceId, { signal: c.req.raw.signal });
+    await deps.onDeviceRemoved?.(pluginId, deviceId);
+    deps.onDevicesChanged?.(pluginId);
     return c.json({ ok: true, pluginId, deviceId });
   });
 

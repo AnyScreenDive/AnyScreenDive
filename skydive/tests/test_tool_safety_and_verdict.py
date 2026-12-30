@@ -160,3 +160,116 @@ def test_ext_runtime_uses_upstream_memory_messages_api(tmp_path: object) -> None
     assert msgs[0]["role"] == "system"
     assert msgs[1]["role"] == "user"
     assert sum(1 for m in msgs if m["role"] == "system") == 1
+
+
+def test_remote_toolkit_prompt_desktop_scroll_escape_and_target_url_binding() -> None:
+    from skydive_ext.devices._dispatch import dispatch_mobile_action
+    from skydive_ext.devices.protocol import DeviceCapabilities
+    from skydive_ext.engine.prompts import build_mobile_system_prompt
+    from skydive_ext.tools.protocol import ToolkitSpec
+    from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
+
+    tk_spec = ToolkitSpec(
+        toolkit_id="custom",
+        tools=(
+            ToolSpec(
+                name="inspect_node",
+                description="Inspect widget",
+                params={"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+                read_only=True,
+            ),
+            ToolSpec(
+                name="goto_page",
+                description="Open page URL",
+                params={"type": "object", "properties": {"target": {"type": "string"}}, "required": ["target"]},
+                meta_arg_bindings={"target": "target_url"},
+            ),
+        ),
+    )
+    rtk = RemoteHttpToolkit(base_url="http://127.0.0.1:1", plugin_id="p", device_id="d", toolkits=[tk_spec])
+    instr = rtk.prompt_instructions()
+    assert "inspect_node(id: string) [read-only]: Inspect widget" in instr
+    assert "goto_page(target: string): Open page URL" in instr
+    asyncio.run(rtk.close())
+
+    desk_prompt = build_mobile_system_prompt(platform="desktop")
+    assert "Desktop" in desk_prompt
+    assert "Android navigation bar" not in desk_prompt
+    assert "scroll X Y DX DY" in desk_prompt and "press escape" in desk_prompt
+    assert "locate_elements" not in build_mobile_system_prompt(platform="web")
+
+    class _DesktopDev:
+        platform = "desktop"
+        serial = "vnc-1"
+        active_target_generation = 1
+        control_connected = True
+        capabilities = DeviceCapabilities(platform="desktop", inputs=("mouse", "keyboard", "scroll"))
+
+        def __init__(self) -> None:
+            self.scrolls: list[tuple[float, float, float, float]] = []
+            self.swipes: list[tuple[float, float, float, float]] = []
+            self.keys: list[str] = []
+            self.backs = 0
+
+        def get_latest_frame(self) -> DeviceFrame | None:
+            return DeviceFrame(b"\xff\xd8\xff\xd9", 1000, 800, seq=1)
+
+        async def scroll(self, nx: float, ny: float, dx: float, dy: float) -> ControlResult:
+            self.scrolls.append((nx, ny, dx, dy))
+            return ControlResult(True)
+
+        async def swipe(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int = 300) -> ControlResult:
+            del duration_ms
+            self.swipes.append((x1, y1, x2, y2))
+            return ControlResult(True)
+
+        async def press_key(self, key: str) -> ControlResult:
+            self.keys.append(key)
+            return ControlResult(True)
+
+        async def back(self) -> ControlResult:
+            self.backs += 1
+            return ControlResult(True)
+
+        async def execute(self, cmd: ActionCommand, frame: object = None) -> object:
+            return await dispatch_mobile_action(self, cmd, frame, coord_space="pixel")  # type: ignore[arg-type]
+
+    class _UrlToolkit:
+        app_id = "custom"
+        supported_packages = ("*",)
+        has_write_action = False
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        def list_tools(self) -> list[ToolSpec]:
+            return list(tk_spec.tools)
+
+        async def call(self, tool_name: str, args: dict[str, object], device: object = None) -> ToolResult:
+            del device
+            self.calls.append((tool_name, args))
+            return ToolResult(ok=True, summary="navigated")
+
+        def prompt_instructions(self) -> str:
+            return ""
+
+        async def close(self) -> None:
+            return None
+
+    desk, url_tk = _DesktopDev(), _UrlToolkit()
+    ex = CompositeMobileExecutor(desk, toolkit=url_tk, global_urls={"URL1": "https://example.org/"}, settle_after_action=False)  # type: ignore[arg-type]
+    assert asyncio.run(ex.execute(ActionCommand(verb="scroll", args={"x": 500, "y": 400, "dx": 0, "dy": 120}, raw="scroll 500 400 0 120"))).ok
+    assert len(desk.scrolls) == 1 and not desk.swipes
+    assert asyncio.run(ex.execute(ActionCommand(verb="press", args={"keys": ["escape"]}, raw="press escape"))).ok
+    assert desk.keys == ["Escape"] and desk.backs == 0
+    assert asyncio.run(ex.execute(ActionCommand(verb="open_url", args={"text": "URL1"}, raw="open_url URL1"))).ok
+    assert url_tk.calls == [("goto_page", {"target": "https://example.org/"})]
+
+    class _TouchOnlyDev(_DesktopDev):
+        platform = "android"
+        capabilities = DeviceCapabilities(platform="android", inputs=("touch",))
+
+    touch_dev = _TouchOnlyDev()
+    tex = CompositeMobileExecutor(touch_dev, settle_after_action=False)  # type: ignore[arg-type]
+    assert asyncio.run(tex.execute(ActionCommand(verb="scroll", args={"x": 500, "y": 400, "dx": 0, "dy": 120}, raw="scroll 500 400 0 120"))).ok
+    assert len(touch_dev.swipes) == 1 and not touch_dev.scrolls

@@ -1,22 +1,23 @@
-"""Public exports for `skydive_ext.report`."""
+"""Structured JSONL events, secret masking, recorder, canonical run-card, digests, and HTML/Markdown reports."""
 
+from skydive_ext.engine.credentials import mask_secrets
 from skydive_ext.report.digest import (
+    build_agent_manifest,
     collect_batch_records,
+    discover_run_dirs,
     format_event_line,
-    normalize_batch_record,
+    render_run_digest,
     write_agent_manifest,
     write_batch_digest,
     write_run_digest,
 )
-from skydive_ext.report.forensics import FrozenStageSnapshot, StageForensicsManager
 from skydive_ext.report.html_report import write_batch_report, write_html_report
-from skydive_ext.report.media import probe_video_duration_ms
 from skydive_ext.report.recorder import EventReporter
 from skydive_ext.report.run_loader import (
     RUN_CARD_FILENAME,
-    atomic_write_text,
+    CanonicalRunModel,
+    build_canonical_run_card,
     build_run_card,
-    load_run_artifacts,
     read_jsonl_events,
     write_run_card,
 )
@@ -24,10 +25,7 @@ from skydive_ext.report.schema import (
     AuditResult,
     AuditVerdict,
     CheckpointEvent,
-    PlatformLiteral,
     ReportEvent,
-    RunCardModel,
-    RunCardStatus,
     RunPlanEvent,
     RunSummary,
     StageOutcome,
@@ -35,59 +33,12 @@ from skydive_ext.report.schema import (
     TickEvent,
     ToolEvent,
 )
-from skydive_ext.report.verdict import (
-    RunOutcome,
-    StageOutcomeClass,
-    compute_run_outcome,
-    effective_stage_outcome,
-    is_inconclusive_verdict,
-    normalize_has_write_action,
-    outcome_to_digest_verdict,
-    outcome_to_exit_code,
-    resolve_summary_outcome,
-    stage_outcome_class,
-)
 
 __all__ = [
-    "RUN_CARD_FILENAME",
-    "AuditResult",
-    "AuditVerdict",
-    "CheckpointEvent",
-    "EventReporter",
-    "FrozenStageSnapshot",
-    "PlatformLiteral",
-    "ReportEvent",
-    "RunCardModel",
-    "RunCardStatus",
-    "RunOutcome",
-    "RunPlanEvent",
-    "RunSummary",
-    "StageForensicsManager",
-    "StageOutcome",
-    "StageOutcomeClass",
-    "StageStatus",
-    "TickEvent",
-    "ToolEvent",
-    "atomic_write_text",
-    "build_run_card",
-    "collect_batch_records",
-    "compute_run_outcome",
-    "effective_stage_outcome",
-    "format_event_line",
-    "is_inconclusive_verdict",
-    "load_run_artifacts",
-    "normalize_batch_record",
-    "normalize_has_write_action",
-    "outcome_to_digest_verdict",
-    "outcome_to_exit_code",
-    "probe_video_duration_ms",
-    "read_jsonl_events",
-    "resolve_summary_outcome",
-    "stage_outcome_class",
-    "write_agent_manifest",
-    "write_batch_digest",
-    "write_batch_report",
-    "write_html_report",
-    "write_run_card",
-    "write_run_digest",
+    "RUN_CARD_FILENAME", "AuditResult", "AuditVerdict", "CanonicalRunModel", "CheckpointEvent",
+    "EventReporter", "ReportEvent", "RunPlanEvent", "RunSummary", "StageOutcome", "StageStatus",
+    "TickEvent", "ToolEvent", "build_agent_manifest", "build_canonical_run_card", "build_run_card",
+    "collect_batch_records", "discover_run_dirs", "format_event_line", "mask_secrets", "read_jsonl_events",
+    "render_run_digest", "write_agent_manifest", "write_batch_digest", "write_batch_report",
+    "write_html_report", "write_run_card", "write_run_digest",
 ]

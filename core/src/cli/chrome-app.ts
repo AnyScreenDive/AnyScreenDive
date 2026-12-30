@@ -1,9 +1,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { findInDirs, pathDirs } from "./cli-io.ts";
+import { Launcher } from "chrome-launcher";
 
 export const WEB_SHELL_PROFILE_DIR_NAME = "web-shell-profile";
 
@@ -50,37 +49,15 @@ export function buildChromeAppArgs(opts: Pick<ChromeAppLaunchOptions, "dataDir" 
 export function findChromeOrEdgeBinary(
   opts: { readonly platform?: NodeJS.Platform; readonly env?: NodeJS.ProcessEnv } = {},
 ): string | null {
-  const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
   const explicit = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
-
-  if (platform === "darwin") {
-    const roots = [path.join(path.sep, "Applications"), path.join(os.homedir(), "Applications")];
-    const rels = ["Google Chrome", "Microsoft Edge", "Google Chrome Canary", "Chromium"].map((name) =>
-      path.join(`${name}.app`, "Contents", "MacOS", name),
-    );
-    return findInDirs(rels, roots);
+  try {
+    const installations = Launcher.getInstallations();
+    return installations.find((bin) => fs.existsSync(bin)) ?? null;
+  } catch {
+    return null;
   }
-  if (platform === "win32") {
-    const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter(
-      (v): v is string => Boolean(v?.trim()),
-    );
-    const rels = [
-      path.join("Google", "Chrome", "Application", "chrome.exe"),
-      path.join("Microsoft", "Edge", "Application", "msedge.exe"),
-    ];
-    return findInDirs(rels, roots) ?? findInDirs(["chrome.exe", "msedge.exe"], pathDirs(env));
-  }
-  const names = [
-    "google-chrome",
-    "google-chrome-stable",
-    "microsoft-edge",
-    "microsoft-edge-stable",
-    "chromium",
-    "chromium-browser",
-  ];
-  return findInDirs(names, pathDirs(env));
 }
 
 export async function launchChromeApp(opts: ChromeAppLaunchOptions): Promise<ChromeAppLaunchResult> {

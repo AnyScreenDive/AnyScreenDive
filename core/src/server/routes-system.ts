@@ -1,6 +1,7 @@
-import { readFile, rm } from "node:fs/promises";
+import { readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Hono } from "hono";
+import PQueue from "p-queue";
 import { z } from "zod";
 import {
   CORE_ERROR_CODES,
@@ -14,14 +15,31 @@ import {
 import type { CorePaths } from "../config/paths.ts";
 import type { SettingsStore } from "../config/settings.ts";
 import type { PluginRegistry } from "../plugins/registry.ts";
-import { listRunHistory } from "../skydive/report-history.ts";
+import { parseJsonlTolerant } from "../pi/session-persistence.ts";
+import { StorageBreakdownService } from "../services/storage-breakdown.ts";
+import { loadBuiltinSkills, parseSkillFrontmatter } from "../services/skills/skill-archive.ts";
+import { InstalledSkillStore } from "../services/skills/skill-store.ts";
+import { readJsonFile, writeJsonAtomic } from "../shared/utils.ts";
+import { checkDiskSpace, listRunHistory } from "../skydive/report-history.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
+import { serveStaticFile } from "./static.ts";
+
+export interface CoreLogEntry {
+  readonly id: number;
+  readonly ts: string;
+  readonly level: "info" | "success" | "warning" | "error";
+  readonly category: string;
+  readonly message: string;
+}
 
 export interface SystemRoutesDeps {
   readonly paths: CorePaths;
   readonly settingsStore: SettingsStore;
   readonly pluginRegistry: PluginRegistry;
   readonly getCapabilities: () => Promise<CapabilitiesSnapshot>;
+  readonly getRecentLogs?: (limit: number) => CoreLogEntry[];
+  readonly getActiveSessionIds?: () => string[];
+  readonly getActiveRunIds?: () => ReadonlySet<string>;
   readonly onSettingsChanged?: (settings: CoreSettings) => void;
 }
 
@@ -51,8 +69,177 @@ function resolveRunDir(runsDir: string, runId: string): string {
   return target;
 }
 
+const MAX_ARTIFACTS_LISTED = 500;
+
+async function readJsonOptional(filePath: string): Promise<unknown> {
+  const raw = await readFile(filePath, "utf8").catch(() => null);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function listRunArtifacts(runDir: string): Promise<string[]> {
+  const canonicalRoot = await realpath(runDir).catch(() => null);
+  if (!canonicalRoot) return [];
+  const out: string[] = [];
+  const walk = async (dir: string, relPrefix: string): Promise<void> => {
+    if (out.length >= MAX_ARTIFACTS_LISTED) return;
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries) {
+      if (out.length >= MAX_ARTIFACTS_LISTED) break;
+      if (ent.name.startsWith(".")) continue;
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        await walk(full, rel);
+      } else if (ent.isFile()) {
+        const real = await realpath(full).catch(() => null);
+        if (!real) continue;
+        const innerRel = path.relative(canonicalRoot, real);
+        if (innerRel && !innerRel.startsWith("..") && !path.isAbsolute(innerRel)) {
+          out.push(rel);
+        }
+      }
+    }
+  };
+  await walk(canonicalRoot, "");
+  out.sort();
+  return out;
+}
+
+function extractRawArtifactPath(rawUrl: string): string | null {
+  const qIdx = rawUrl.indexOf("?");
+  const noQuery = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const marker = "/artifacts/";
+  const idx = noQuery.indexOf(marker);
+  if (idx < 0) return null;
+  const tail = noQuery.slice(idx + marker.length);
+  return tail || null;
+}
+
+const ImportDirSchema = z.object({
+  dirPath: z.string().trim().min(1),
+});
+
+const ToggleSkillSchema = z.object({
+  enabled: z.boolean(),
+});
+
+const StorageCleanupSchema = z.object({
+  target: z.enum(["reports", "chat_media"]),
+});
+
+interface LocalSkillsState {
+  importDirs: string[];
+  disabledNames: string[];
+}
+
 export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
   installRouteErrorHandler(app);
+  const storageService = new StorageBreakdownService({
+    packagesDir: path.join(deps.paths.cacheRoot, "packages"),
+    skydiveRunsDir: deps.paths.runsDir,
+    chatMediaDir: deps.paths.chatMediaDir,
+    piSessionsDir: deps.paths.piSessionsDir,
+  });
+  const skillsRoot = path.join(deps.paths.dataRoot, "skills");
+  const localStateFile = path.join(skillsRoot, "local-state.json");
+  const skillStore = new InstalledSkillStore({
+    skillsDir: path.join(skillsRoot, "installed"),
+    activeDir: path.join(skillsRoot, "active"),
+    manifestFile: path.join(skillsRoot, "manifest.json"),
+  });
+  const localStateQueue = new PQueue({ concurrency: 1 });
+  let storeLoaded = false;
+
+  const ensureSkillStoreLoaded = async () => {
+    if (storeLoaded) return;
+    storeLoaded = true;
+    await skillStore.reload().catch(() => {});
+  };
+
+  const loadLocalState = async (): Promise<LocalSkillsState> => {
+    const raw = await readJsonFile<Partial<LocalSkillsState>>(localStateFile);
+    return {
+      importDirs: Array.isArray(raw?.importDirs) ? raw.importDirs.filter((d): d is string => typeof d === "string" && d.length > 0) : [],
+      disabledNames: Array.isArray(raw?.disabledNames) ? raw.disabledNames.filter((n): n is string => typeof n === "string" && n.length > 0) : [],
+    };
+  };
+
+  const saveLocalState = (next: LocalSkillsState): Promise<void> =>
+    writeJsonAtomic(localStateFile, next, 0o600);
+
+  const buildSkillsPayload = async (pluginFilter?: string) => {
+    await ensureSkillStoreLoaded();
+    const formatPluginSkill = (pluginId: string, s: { name: string; markdown: string; sourcePath?: string }) => {
+      const fm = parseSkillFrontmatter(s.markdown);
+      const description = (fm.description ?? "").replace(/`([^`]+)`/g, "$1").replace(/\s+/g, " ").trim();
+      return {
+        name: s.name,
+        description,
+        pluginId,
+        source: "plugin" as const,
+        enabled: true,
+        sourcePath: s.sourcePath ?? null,
+        bytes: Buffer.byteLength(s.markdown, "utf8"),
+      };
+    };
+
+    const localState = await loadLocalState();
+    const disabledSet = new Set(localState.disabledNames);
+    const localSkills = await loadBuiltinSkills(localState.importDirs);
+    const installed = [
+      ...skillStore.listInstalledSkills().map((s) => ({
+        name: s.name,
+        description: s.description,
+        version: s.version,
+        source: "installed" as const,
+        enabled: s.enabled,
+        directoryPath: s.directoryPath,
+        installedAt: s.installedAt,
+      })),
+      ...localSkills.map((s) => ({
+        name: s.name,
+        description: s.description,
+        version: "local",
+        source: "local" as const,
+        enabled: !disabledSet.has(s.name),
+        directoryPath: s.directoryPath,
+        installedAt: null as string | null,
+      })),
+    ];
+
+    if (pluginFilter) {
+      const docs = await deps.pluginRegistry.getPluginSkills(pluginFilter);
+      return {
+        ok: true,
+        pluginId: pluginFilter,
+        skills: docs.map((s) => formatPluginSkill(pluginFilter, s)),
+        installed,
+        importDirs: localState.importDirs,
+      };
+    }
+
+    const summaries = deps.pluginRegistry.listPluginSummaries();
+    const byPlugin: Record<string, Array<ReturnType<typeof formatPluginSkill>>> = {};
+    const flatPluginSkills: Array<ReturnType<typeof formatPluginSkill>> = [];
+    for (const p of summaries) {
+      const docs = await deps.pluginRegistry.getPluginSkills(p.pluginId);
+      const formatted = docs.map((s) => formatPluginSkill(p.pluginId, s));
+      byPlugin[p.pluginId] = formatted;
+      flatPluginSkills.push(...formatted);
+    }
+    return {
+      ok: true,
+      skills: flatPluginSkills,
+      byPlugin,
+      installed,
+      importDirs: localState.importDirs,
+    };
+  };
 
   app.get("/api/v1/capabilities", async (c) => {
     return c.json(await deps.getCapabilities());
@@ -62,8 +249,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     return c.json({ ok: true, settings: await deps.settingsStore.load() });
   });
 
-  app.put("/api/v1/settings", jsonValidator(SettingsPatchSchema), async (c) => {
-    const patch = c.req.valid("json");
+  const applySettingsPatch = async (patch: z.infer<typeof SettingsPatchSchema>) => {
     const current = await deps.settingsStore.load();
     const settings = await deps.settingsStore.patch({
       ...(patch.llm
@@ -82,7 +268,65 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
         : {}),
     });
     deps.onSettingsChanged?.(settings);
+    return settings;
+  };
+
+  app.put("/api/v1/settings", jsonValidator(SettingsPatchSchema), async (c) => {
+    const settings = await applySettingsPatch(c.req.valid("json"));
     return c.json({ ok: true, settings });
+  });
+
+  app.patch("/api/v1/settings", jsonValidator(SettingsPatchSchema), async (c) => {
+    const settings = await applySettingsPatch(c.req.valid("json"));
+    return c.json({ ok: true, settings });
+  });
+
+  app.get("/api/v1/storage", async (c) => {
+    const settings = await deps.settingsStore.load();
+    const [breakdown, runs, disk] = await Promise.all([
+      storageService.measure(),
+      listRunHistory(deps.paths.runsDir, 0),
+      checkDiskSpace(deps.paths.dataRoot, settings.storage.minFreeBytes),
+    ]);
+    const reportsBytes = runs.reduce((sum, r) => sum + r.sizeBytes, 0);
+    return c.json({
+      ok: true,
+      reportsBytes,
+      reportsCount: runs.length,
+      chatMediaBytes: breakdown.chatMediaBytes,
+      freeDiskBytes: disk.freeBytes,
+      maxRuns: settings.storage.maxRuns,
+      maxBytes: settings.storage.maxBytes,
+      minFreeBytes: settings.storage.minFreeBytes,
+      maxReportsBytes: settings.storage.maxBytes,
+    });
+  });
+
+  app.post("/api/v1/storage/cleanup", jsonValidator(StorageCleanupSchema), async (c) => {
+    const { target } = c.req.valid("json");
+    if (target === "chat_media") {
+      const res = await storageService.pruneOrphanedChatMedia(deps.getActiveSessionIds?.() ?? []);
+      return c.json({ ok: true, target, reclaimedBytes: res.freedBytes, removedSessions: res.removedSessions });
+    }
+    const activeRunIds = deps.getActiveRunIds?.() ?? new Set<string>();
+    const runs = await listRunHistory(deps.paths.runsDir, 0);
+    let reclaimedBytes = 0;
+    let removedRuns = 0;
+    for (const run of runs) {
+      if (activeRunIds.has(run.runId)) continue;
+      await rm(run.runDir, { recursive: true, force: true });
+      reclaimedBytes += run.sizeBytes;
+      removedRuns += 1;
+    }
+    return c.json({ ok: true, target, reclaimedBytes, removedRuns });
+  });
+
+  app.get("/api/v1/logs", (c) => {
+    const rawLimit = c.req.query("limit");
+    const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : 100;
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(500, parsedLimit) : 100;
+    const logs = deps.getRecentLogs?.(limit) ?? [];
+    return c.json({ ok: true, logs });
   });
 
   app.get("/api/v1/reports", async (c) => {
@@ -96,20 +340,32 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
   app.get("/api/v1/reports/:runId", async (c) => {
     const runId = parseDecodedParam(c, "runId");
     const runDir = resolveRunDir(deps.paths.runsDir, runId);
-    const summaryRaw = await readFile(path.join(runDir, "summary.json"), "utf8").catch(() => null);
-    const digest = await readFile(path.join(runDir, "digest.txt"), "utf8").catch(() => null);
-    if (summaryRaw === null && digest === null) {
+    const [summary, runCard, eventsRaw, digest, artifacts] = await Promise.all([
+      readJsonOptional(path.join(runDir, "summary.json")),
+      readJsonOptional(path.join(runDir, "run-card.json")),
+      readFile(path.join(runDir, "events.jsonl"), "utf8").catch(() => null),
+      readFile(path.join(runDir, "digest.txt"), "utf8").catch(() => null),
+      listRunArtifacts(runDir),
+    ]);
+    if (summary === null && runCard === null && eventsRaw === null && digest === null && artifacts.length === 0) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Report '${runId}' not found`);
     }
-    let summary: unknown = null;
-    if (summaryRaw) {
-      try {
-        summary = JSON.parse(summaryRaw);
-      } catch {
-        summary = null;
-      }
+    const events = eventsRaw ? parseJsonlTolerant(eventsRaw).entries : [];
+    const hasVideo = artifacts.includes("recording.mp4");
+    const videoUrl = hasVideo
+      ? `/api/v1/reports/${encodeURIComponent(runId)}/artifacts/recording.mp4`
+      : null;
+    return c.json({ ok: true, runId, summary, runCard, events, digest, artifacts, hasVideo, videoUrl });
+  });
+
+  app.all("/api/v1/reports/:runId/artifacts/*", async (c) => {
+    const runId = parseDecodedParam(c, "runId");
+    const runDir = resolveRunDir(deps.paths.runsDir, runId);
+    const relPath = extractRawArtifactPath(c.req.raw.url);
+    if (!relPath || relPath.endsWith("/")) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Missing artifact path");
     }
-    return c.json({ ok: true, runId, summary, digest });
+    return serveStaticFile(c.req.raw, runDir, relPath, { immutable: false });
   });
 
   app.delete("/api/v1/reports/:runId", async (c) => {
@@ -120,25 +376,88 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
   });
 
   app.get("/api/v1/skills", async (c) => {
-    const pluginFilter = c.req.query("pluginId")?.trim();
-    if (pluginFilter) {
-      const skills = await deps.pluginRegistry.getPluginSkills(pluginFilter);
-      return c.json({
-        ok: true,
-        pluginId: pluginFilter,
-        skills: skills.map((s) => ({ name: s.name, sourcePath: s.sourcePath ?? null, bytes: Buffer.byteLength(s.markdown, "utf8") })),
-      });
+    const pluginFilter = c.req.query("pluginId")?.trim() || undefined;
+    return c.json(await buildSkillsPayload(pluginFilter));
+  });
+
+  app.post("/api/v1/skills/import-dir", jsonValidator(ImportDirSchema), async (c) => {
+    const { dirPath } = c.req.valid("json");
+    const info = await stat(dirPath).catch(() => null);
+    if (!info || !info.isDirectory()) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Directory does not exist: ${dirPath}`);
+    }
+    const canonical = await realpath(dirPath);
+    await localStateQueue.add(async () => {
+      const state = await loadLocalState();
+      if (!state.importDirs.includes(canonical)) {
+        state.importDirs.push(canonical);
+        await saveLocalState(state);
+      }
+    });
+    return c.json(await buildSkillsPayload());
+  });
+
+  app.delete("/api/v1/skills/import-dir", async (c) => {
+    let rawDir = c.req.query("dirPath")?.trim() ?? "";
+    if (!rawDir) {
+      const body = await c.req.json().catch(() => null) as { dirPath?: unknown } | null;
+      if (typeof body?.dirPath === "string") rawDir = body.dirPath.trim();
+    }
+    if (!rawDir) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Missing dirPath");
+    }
+    const canonical = await realpath(rawDir).catch(() => path.resolve(rawDir));
+    await localStateQueue.add(async () => {
+      const state = await loadLocalState();
+      state.importDirs = state.importDirs.filter((d) => d !== rawDir && d !== canonical);
+      await saveLocalState(state);
+    });
+    return c.json(await buildSkillsPayload());
+  });
+
+  app.patch("/api/v1/skills/:name", jsonValidator(ToggleSkillSchema), async (c) => {
+    await ensureSkillStoreLoaded();
+    const name = parseDecodedParam(c, "name");
+    const { enabled } = c.req.valid("json");
+    if (skillStore.isInstalled(name)) {
+      await skillStore.setEnabled(name, enabled);
+      return c.json({ ok: true, name, enabled, source: "installed" });
+    }
+    const updated = await localStateQueue.add(async () => {
+      const state = await loadLocalState();
+      const local = await loadBuiltinSkills(state.importDirs);
+      if (!local.some((s) => s.name === name)) return false;
+      const set = new Set(state.disabledNames);
+      if (enabled) set.delete(name);
+      else set.add(name);
+      state.disabledNames = [...set].sort();
+      await saveLocalState(state);
+      return true;
+    });
+    if (!updated) {
+      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `External skill '${name}' not found`);
+    }
+    return c.json({ ok: true, name, enabled, source: "local" });
+  });
+
+  app.delete("/api/v1/skills/:name", async (c) => {
+    await ensureSkillStoreLoaded();
+    const name = parseDecodedParam(c, "name");
+    if (skillStore.isInstalled(name)) {
+      await skillStore.uninstall(name);
+      return c.json({ ok: true, name, removed: true });
     }
     const summaries = deps.pluginRegistry.listPluginSummaries();
-    const byPlugin: Record<string, Array<{ name: string; sourcePath: string | null; bytes: number }>> = {};
     for (const p of summaries) {
       const docs = await deps.pluginRegistry.getPluginSkills(p.pluginId);
-      byPlugin[p.pluginId] = docs.map((s) => ({
-        name: s.name,
-        sourcePath: s.sourcePath ?? null,
-        bytes: Buffer.byteLength(s.markdown, "utf8"),
-      }));
+      if (docs.some((s) => s.name === name)) {
+        throw new HttpRouteError(
+          405,
+          CORE_ERROR_CODES.NOT_DELETABLE,
+          `Built-in plugin skill '${name}' cannot be deleted`,
+        );
+      }
     }
-    return c.json({ ok: true, byPlugin });
+    throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Installed skill '${name}' not found`);
   });
 }

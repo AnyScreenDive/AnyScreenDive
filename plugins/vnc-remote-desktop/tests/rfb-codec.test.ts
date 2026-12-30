@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { deflateSync } from "node:zlib";
-import { keyToKeySym, parseShortcut, systemKeyToKeySyms, textToKeySyms } from "../src/keysym-map.ts";
+import {
+  keyToKeySym,
+  parseShortcut,
+  resolveBinaryKeyInput,
+  systemKeyToKeySyms,
+  textToKeySyms,
+} from "../src/keysym-map.ts";
+import { VNC_TOOLKIT_MANIFEST } from "../src/tools.ts";
 import {
   applyTightGradient,
   ByteQueue,
@@ -15,6 +22,7 @@ import {
   encodePointerEvent,
   encodeSetDesktopSizeMessage,
   isLoopbackHost,
+  layoutResizedScreens,
   parseExtendedDesktopSizeBody,
   readCompactLength,
   reverseBits,
@@ -240,6 +248,15 @@ describe("KeySym mapping", () => {
     assert.deepEqual(systemKeyToKeySyms("app_switch"), [0xffe9, 0xff09]);
     assert.deepEqual(parseShortcut("Ctrl+Shift+T"), [0xffe3, 0xffe1, 0x54]);
     assert.deepEqual(parseShortcut("Alt+F4"), [0xffe9, 0xffc1]);
+    assert.equal(resolveBinaryKeyInput(3), "home");
+    assert.equal(resolveBinaryKeyInput(4), "back");
+    assert.equal(resolveBinaryKeyInput(66), "enter");
+    assert.equal(resolveBinaryKeyInput(67), "backspace");
+    assert.equal(resolveBinaryKeyInput(111), "escape");
+    assert.equal(resolveBinaryKeyInput(187), "app_switch");
+    // Unknown numeric keycodes (e.g. Android TAB=61) must NOT leak into X11 KeySym '='
+    assert.equal(resolveBinaryKeyInput(61), null);
+    assert.equal(resolveBinaryKeyInput(0x61), null);
   });
 });
 
@@ -279,13 +296,32 @@ describe("ExtendedDesktopSize & SetDesktopSize", () => {
     assert.equal(errParsed.screens.length, 0);
   });
 
-  it("encodes SetDesktopSize (251) clamping bounds and preserving screen IDs/flags", () => {
+  it("encodes SetDesktopSize (251) with non-overlapping multi-screen layout and bounds clamping", () => {
+    const horiz = layoutResizedScreens(1920, 1080, [
+      { id: 7, x: 0, y: 0, w: 1280, h: 720, flags: 0x05 },
+      { id: 8, x: 1280, y: 0, w: 640, h: 480, flags: 0x02 },
+    ]);
+    assert.equal(horiz.fbWidth, 2560);
+    assert.equal(horiz.fbHeight, 1080);
+    assert.deepEqual(horiz.screens, [
+      { id: 7, x: 0, y: 0, w: 1920, h: 1080, flags: 0x05 },
+      { id: 8, x: 1920, y: 0, w: 640, h: 480, flags: 0x02 },
+    ]);
+
+    const vert = layoutResizedScreens(1920, 1080, [
+      { id: 1, x: 0, y: 0, w: 1280, h: 720, flags: 0 },
+      { id: 2, x: 0, y: 720, w: 1280, h: 720, flags: 0 },
+    ]);
+    assert.equal(vert.fbWidth, 1920);
+    assert.equal(vert.fbHeight, 1800);
+    assert.equal(vert.screens[1]?.y, 1080);
+
     const msg = encodeSetDesktopSizeMessage(2560, 1440, [
       { id: 7, x: 0, y: 0, w: 1280, h: 720, flags: 0x05 },
       { id: 8, x: 1280, y: 0, w: 640, h: 480, flags: 0x02 },
     ]);
     assert.equal(msg[0], 251);
-    assert.equal(msg.readUInt16BE(2), 2560);
+    assert.equal(msg.readUInt16BE(2), 3200); // 2560 + 640 shifted right
     assert.equal(msg.readUInt16BE(4), 1440);
     assert.equal(msg[6], 2);
     assert.equal(msg.readUInt32BE(8), 7);
@@ -293,9 +329,20 @@ describe("ExtendedDesktopSize & SetDesktopSize", () => {
     assert.equal(msg.readUInt16BE(18), 1440);
     assert.equal(msg.readUInt32BE(20), 0x05);
     assert.equal(msg.readUInt32BE(24), 8);
+    assert.equal(msg.readUInt16BE(28), 2560); // shifted right to avoid overlap!
     assert.equal(msg.readUInt16BE(32), 640);
 
     assert.deepEqual(clampDesktopSize(100, 100), { width: 320, height: 240 });
     assert.deepEqual(clampDesktopSize(9999, 9999), { width: 3840, height: 2160 });
+  });
+
+  it("derives VNC tool JSON Schemas from Zod without optional/required drift", () => {
+    const clip = VNC_TOOLKIT_MANIFEST.tools.find((t) => t.name === "clipboard_paste")!;
+    assert.equal(clip.params.type, "object");
+    assert.deepEqual(clip.params.required, ["text"]);
+    const clipProps = clip.params.properties as Record<string, { type?: string; default?: unknown }>;
+    assert.equal(clipProps.text?.type, "string");
+    assert.equal(clipProps.paste?.type, "boolean");
+    assert.equal(clipProps.paste?.default, true);
   });
 });

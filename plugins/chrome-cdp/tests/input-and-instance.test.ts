@@ -1,14 +1,30 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { decodeFrameHeader, encodeFramePacket, encodeSessionPacket } from "@anyscreendive/protocol";
-import { BrowserInstanceConfigSchema, normalizeBrowserUrl } from "../src/browser-discovery.ts";
+import { BrowserInstanceConfigSchema, BrowserInstanceStore, INSTANCE_CONFIG_JSON_SCHEMA, normalizeBrowserUrl } from "../src/browser-discovery.ts";
+import {
+  attachReady,
+  beginClosing,
+  beginConnecting,
+  evaluateResizeGuard,
+  finishClosed,
+  patchAttached,
+  releaseToIdle,
+  setConnectingProcess,
+  type SessionLifecycleState,
+} from "../src/session-state.ts";
 import {
   clampViewportSize,
   computeScreencastSize,
   mapBinaryKeycodeToEvent,
   mapDeviceInputToCdp,
   mapNormalizedToCssPoint,
+  resolveLocateQueryCoords,
 } from "../src/input-map.ts";
+import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 import { hasExactUserDataDirArg, parseSingletonLockTarget } from "../src/process-safety.ts";
 
@@ -48,6 +64,30 @@ describe("input mapping", () => {
     assert.deepEqual(computeScreencastSize(1920, 1080, 1), { maxWidth: 1920, maxHeight: 1080 });
     assert.deepEqual(computeScreencastSize(1280, 720, 2), { maxWidth: 2560, maxHeight: 1440 });
     assert.deepEqual(clampViewportSize(100, 9000), { width: 320, height: 2160 });
+    assert.deepEqual(
+      resolveLocateQueryCoords({ x: 0.5, y: 0.25, radius: 0.1, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440 }),
+      { cssX: 960, cssY: 270, cssRadius: 192, resolvedSpace: "normalized" },
+    );
+    assert.deepEqual(
+      resolveLocateQueryCoords({ x: 1280, y: 720, radius: 160, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, coordSpace: "frame" }),
+      { cssX: 960, cssY: 540, cssRadius: 120, resolvedSpace: "frame" },
+    );
+    assert.deepEqual(
+      resolveLocateQueryCoords({ x: 2560, y: 1440, radius: 200, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440 }),
+      { cssX: 1920, cssY: 1080, cssRadius: 150, resolvedSpace: "frame" },
+    );
+    const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
+    assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);
+    assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.includes("locate_elements"));
+    assert.equal(CHROME_TOOL_SPECS.length, 11);
+    for (const tool of CHROME_TOOL_SPECS) {
+      assert.equal(tool.params.type, "object");
+      assert.equal(typeof tool.params.properties, "object");
+    }
+    const navTool = CHROME_TOOL_SPECS.find((t) => t.name === "navigate");
+    assert.deepEqual(navTool?.params.required, ["url"]);
+    const mockTool = CHROME_TOOL_SPECS.find((t) => t.name === "set_http_mock");
+    assert.deepEqual(mockTool?.params.required, ["rules"]);
   });
 });
 
@@ -81,9 +121,96 @@ describe("browser config and process safety helpers", () => {
     assert.deepEqual(jpegHeader, { kind: "jpeg", ptsUs: 123456, payloadSize: 4 });
     const png = new Uint8Array(24);
     png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    png.set([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52], 8);
     const view = new DataView(png.buffer);
     view.setUint32(16, 640, false);
     view.setUint32(20, 480, false);
     assert.deepEqual(parseImageDimensions(png), { width: 640, height: 480 });
+  });
+
+  it("persists updated viewport dimensions via BrowserInstanceStore.updateViewport", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-store-"));
+    try {
+      const store = new BrowserInstanceStore(tmpDir);
+      const created = await store.create(BrowserInstanceConfigSchema.parse({ name: "Persist VP" }), "/usr/bin/chrome");
+      assert.equal(created.viewportWidth, 1920);
+      assert.equal(created.viewportHeight, 1080);
+
+      await store.updateViewport(created.id, 2560, 1440);
+      const reloaded = await new BrowserInstanceStore(tmpDir).list();
+      assert.equal(reloaded[0]?.viewportWidth, 2560);
+      assert.equal(reloaded[0]?.viewportHeight, 1440);
+
+      await store.updateViewport(created.id, 100, 9999);
+      const clamped = await new BrowserInstanceStore(tmpDir).list();
+      assert.equal(clamped[0]?.viewportWidth, 320);
+      assert.equal(clamped[0]?.viewportHeight, 2160);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});
+
+describe("session lifecycle discriminated union and resize guard", () => {
+  it("transitions idle -> connecting -> attached -> closing -> closed with no illegal combos", () => {
+    const startP = Promise.resolve();
+    const closeP = Promise.resolve();
+    const proc = { pid: 4242, proc: { id: "p" }, ownership: "owned" as const };
+    const client = { id: "c" };
+    const stack = { id: "s" };
+
+    let state: SessionLifecycleState<typeof client, typeof stack, { id: string }> = { phase: "idle" };
+    assert.deepEqual(patchAttached(state, { screencast: "running" }), state);
+    state = beginConnecting(state, startP);
+    assert.equal(state.phase, "connecting");
+    assert.equal(state.process, null);
+    state = setConnectingProcess(state, proc, 9222);
+    assert.equal(state.phase === "connecting" && state.cdpPort, 9222);
+    state = attachReady(state, { cdpPort: 9222, targetId: "tab-1", client, stack, process: proc });
+    assert.equal(state.phase, "attached");
+    assert.equal(state.phase === "attached" && state.screencast, "stopped");
+    assert.equal(state.phase === "attached" && state.fetch, "disabled");
+    assert.equal(state.phase === "attached" && state.pendingResizeGuard, null);
+
+    const guard = { prevWidth: 1920, prevHeight: 1080, expiresAtMs: 5_000 };
+    state = patchAttached(state, { screencast: "running", fetch: "enabled", pendingResizeGuard: guard });
+    assert.equal(state.phase === "attached" && state.screencast, "running");
+    assert.equal(state.phase === "attached" && state.fetch, "enabled");
+
+    // Re-attaching resets transient sub-states.
+    state = attachReady(state, { cdpPort: 9222, targetId: "tab-2", client, stack, process: proc });
+    assert.equal(state.phase === "attached" && state.targetId, "tab-2");
+    assert.equal(state.phase === "attached" && state.screencast, "stopped");
+    assert.equal(state.phase === "attached" && state.fetch, "disabled");
+
+    const closing = beginClosing(state, closeP);
+    assert.equal(closing.nextState.phase, "closing");
+    assert.equal(closing.stackToDispose, stack);
+    assert.equal(closing.processToHandle, proc);
+
+    // Once closing or closed, transitions cannot re-open the session.
+    assert.equal(beginClosing(closing.nextState, Promise.resolve()).nextState, closing.nextState);
+    assert.equal(releaseToIdle(closing.nextState), closing.nextState);
+    assert.equal(beginConnecting(closing.nextState, Promise.resolve()), closing.nextState);
+
+    state = finishClosed(closing.nextState);
+    assert.equal(state.phase, "closed");
+    assert.equal(beginConnecting(state, Promise.resolve()), state);
+    assert.equal(attachReady(state, { cdpPort: 9222, targetId: "tab-3", client, stack, process: proc }), state);
+  });
+
+  it("drops stale pre-resize frames only until new dimensions arrive or guard expires", () => {
+    const guard = { prevWidth: 1920, prevHeight: 1080, expiresAtMs: 2_000 };
+    const stale = evaluateResizeGuard(guard, { width: 1920, height: 1080 }, 1_500);
+    assert.equal(stale.drop, true);
+    assert.equal(stale.nextGuard, guard);
+
+    const fresh = evaluateResizeGuard(guard, { width: 2560, height: 1440 }, 1_500);
+    assert.equal(fresh.drop, false);
+    assert.equal(fresh.nextGuard, null);
+
+    const expired = evaluateResizeGuard(guard, { width: 1920, height: 1080 }, 2_000);
+    assert.equal(expired.drop, false);
+    assert.equal(expired.nextGuard, null);
   });
 });

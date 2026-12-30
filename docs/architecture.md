@@ -65,10 +65,10 @@ AnyScreenDive 是面向任意屏幕目标的跨平台 AI 自动化底座，技�
    - `plugins/chrome-cdp` 完整托管受管浏览器生命周期、实例新建与删除、Cookie/Header 注入、`Fetch.enable` 网络 Mock、页面诊断（`page_diagnostics`、`eval_console_errors`）、`_DOM_LIB_JS` `locate_elements`、多标签页 `generation` 递增，以及 2K/Retina 高帧率推流（`maxFramesInFlight: 3`、`everyNthFrame: 1`、`maxWidth/maxHeight <= 2560×1440`、默认 `deviceScaleFactor: 2` / `quality: 85`）与动态 `{ type: "resize" }`。
    - `plugins/vnc-remote-desktop` 采用纯 TS RFB 3.8（`node:net`）协商 `Tight` / `CopyRect` / `Raw` 与 `ExtendedDesktopSize (-308)`（支持 `SetDesktopSize (251)`、`preferredWidth/Height` 默认 `1920×1080` 及动态 `{ type: "resize" }`），支持声明式实例增删与 `0o600` 私有密钥存储，将服务端 Tight JPEG 与 CopyRect 零重编码封装为 OSP `0x30` `DirtyRectTile`（带 `REFRESH` 与 `BATCH_END` 批次标志）推送至前端 `OffscreenCanvas` 原地重绘，并在 `worker_threads` 中响应 `/screenshot` 全帧合成。
 3. **L3 媒体枢纽与插件注册层（`core/src/plugins`、`core/src/media`）**：
-   - `PluginRegistry` 与 `SpawnSupervisor` 统一管理内置 `plugins/`、`ANYSCREENDIVE_PLUGIN_DIRS`、`~/.config/anyscreendive/plugins.json` 与运行时 `POST /api/v1/plugins/register`，执行单飞超时隔板与子进程专用回环握手。
-   - `DeviceStreamHub` 是每台在线设备的唯一上游连接与唯一上游编码持有者，按需拉流（0 观众即 0 拉流）。对 H.264 流维护 GOP 关键帧缓存并在单连接背压超过 512 KB 时丢弃 P 帧；对 `0x30` `dirty-rect` 流维护 `tileLog`（最近一次完整 `REFRESH` 批次加后续增量瓦片，上限 4 MiB 或 600 块）、`awaiting` 开闸状态机及 `512 KB / 128 KB` 双阈值迟滞背压（触发后按 `1s -> 8s` 指数退避请求刷新）。
+   - `PluginRegistry` 与 `SpawnSupervisor` 统一管理内置 `plugins/`、`ANYSCREENDIVE_PLUGIN_DIRS`、`~/.config/anyscreendive/plugins.json` 与运行时 `POST /api/v1/plugins/register`（支持可选内联 `skills`；非回环 provider 忽略远端 `skillsDir`），执行单飞超时隔板与子进程专用回环握手。
+   - `DeviceStreamHub` 是每台在线设备的唯一上游连接与唯一上游编码持有者，按需拉流（0 观众即 0 拉流），并在上游未声明 `"binary-input"` 特性时自动将二进制输入（`0x00`/`0x01`/`0x02`/`0x03`）解码为 JSON `DeviceInputEvent`。对 H.264 流维护 GOP 关键帧缓存并在单连接背压超过 512 KB 时丢弃 P 帧；对 `0x30` `dirty-rect` 流维护 `tileLog`（最近一次完整 `REFRESH` 批次加后续增量瓦片，上限 4 MiB 或 600 块）、`awaiting` 开闸状态机及 `512 KB / 128 KB` 双阈值迟滞背压（触发后按 `1s -> 8s` 指数退避请求刷新）。
 4. **L4 视觉执行与审计层（`skydive/`）**：严格遵循上游零改动与 Model-First 宪法。`OspDeviceBackend` 通过回环 OSP v1 从 Core 获取视频帧、截屏、`generation` 与 `currentUrl` 并下发归一化操作；`RemoteHttpToolkit` 拉取插件工具清单、遵守单工具 `timeoutMs` 与 `readOnly`/`idempotent` 语义并透传 `ledger_entries`；`CompositeMobileExecutor` 对非 `SystemAlertAware` 设备自动将弹窗工具透传给 `RemoteHttpToolkit`；`SidecarAuditor` 异步独立完成三态（`pass`、`fail`、`inconclusive`）验收。
-5. **L5 控制面与编排层（`core/src/server`、`core/src/pi`、`core/src/skydive`）**：Hono 服务采用默认全拦截鉴权中间件（仅放行 `/health`、`/api/v1/health`、`/favicon.ico`、`/auth/bootstrap` 与前端静态文件），强制校验 `Host` 白名单与 `Origin`，持有进程终身 `<dataDir>/core.lock`；Pi Harness 采用异常自愈串行队列、通过 `spawnHook` 隔离会话环境变量并按设备作用域加载插件 Skill；`createCoreApp` 仅在入口处暴露 `registerRoutes(app, ctx)` 与 `ctx.registerWsUpgrade(handler)`（`ctx` 暴露只读 `pluginRegistry` 供入口扩展动态挂载进程内 OSP 插件）。
+5. **L5 控制面与编排层（`core/src/server`、`core/src/pi`、`core/src/skydive`）**：Hono 服务采用默认全拦截鉴权中间件（仅放行 `/health`、`/api/v1/health`、`/favicon.ico`、`/auth/bootstrap` 与前端静态文件），强制校验 `Host` 白名单与 `Origin`，持有进程终身 `<dataDir>/core.lock`（启动发现同 `dataDir` 旧实例时由 Core 自行请求平滑关闭并等待最多 10 秒）；内存态 `SessionRegistry` 与控制面 `tasks` 表均由 `lru-cache` 限制容量与 TTL（跳过活跃运行中的会话）。`SettingsStore` 经 `p-queue`（`concurrency: 1`）串行落盘、保留未知扩展字段，并通过 `onChange` 实时广播配置变更。Pi Harness 采用异常自愈串行队列、通过 `spawnHook` 隔离会话环境变量、每回合重读最新 `settingsStore` 模型配置并按设备作用域加载插件 Skill；`runStandaloneDaemon(opts)` 将 `extHooks` 传入 `createCoreApp`，仅暴露 `registerRoutes(app, ctx)` 与 `ctx.registerWsUpgrade(handler)`（`ctx.pluginRegistry` 为收窄的扩展接口，支持 `mountInProcessPlugin` 动态挂载并包裹 `withDriverResilience`）。
 6. **L6 客户端层（`web/workbench`、`core/src/cli`）**：`web/workbench` 为纯 React 19 单页应用，首期对高频主流程提供英/中双语切换（默认英文），根据插件 `manifest.instanceConfigSchema` 自动渲染通用「添加设备」表单，并用 `MediaWorker` 卸载全部视频解码与脏矩形贴图；CLI 自动检测并复用或拉起同版本 Core 守护进程，提供 `--json` 输出与稳定退出码（`0`、`1`、`2`、`3`）。
 
 ### 核心软件工程设计模式
@@ -132,10 +132,10 @@ Plugin (H.264 / JPEG / 0x30 DirtyRectTile[REFRESH|BATCH_END])
    - 崩溃隔离边界：进程内（`in-process`）插件与 Core 共享 V8 堆，不做内存耗尽或同步死循环隔离（仅对 `unhandledRejection` 按插件路径做堆栈归因记录）；需要进程级故障隔离的第三方与多语言插件统一采用 `spawn-provider`（专用随机回环 Token、崩溃 `1s -> 60s` 退避重启、5 分钟满 5 次置 `failed`）。
 2. **统一唤醒与切网检测器（`core/src/server/host-events.ts`）**：
    - 合并定时器跳变与宿主通知为单一事件源（2 秒防抖，恢复执行期间的新信号合并为尾部补跑一次）。POSIX 采用「墙钟增量减单调时钟增量 `> 5s`」识别系统挂起，Windows 采用墙钟跳变；网卡变更采用黑名单过滤（排除 `lo`、`awdl`、`llw`、`bridge`、`docker`、`veth`、`br-`、`virbr`、`vmnet`）。
-   - 系统唤醒时重置全部插件轮询熔断器、立即轮询并重连所有活跃上游；网络接口切换时仅重连非回环上游，不打断本地 USB 流。
+   - 系统唤醒时重置全部插件轮询熔断器、立即轮询并经 `upstream_reset` 事件重连所有活跃上游（清空 GOP/`tileLog`/分辨率，但保留全部已订阅 `viewers` 并将其统一置回 `awaiting: true`，避免断开重连风暴）；网络接口切换时按设备 `DeviceDTO.transportScope`（`"local" | "network"`）仅重连网络设备流而不打断本地 USB 流，同时向所有 `in-process` 监听器与实现可选 `POST /host-resume` 的外部 Provider 发送唤醒通知。
 3. **子进程自毁看门狗与按属主孤儿对账（`core/src/server/child-registry.ts`）**：
    - 主机制：Core 拉起的所有 Python `skydive` 与 `spawn-provider` 子进程一律设 `stdio[0] = "pipe"` 并注入 `ANYSCREENDIVE_PARENT_WATCHDOG=1`；子进程由单一 `stdin` 读取线程监听管道，Core 一旦被 `SIGKILL` 终止，子进程收到 EOF 后在 5 秒内刷盘退出。
-   - 兜底对账：按所属 Core 实例分文件写入 `<dataDir>/spawned/<ownerPid>-<ownerStartToken>.json`（记录 `{ pid, pgid, startToken, cmdHash, kind }` 及 `{ kind: "adb-forward", serial, port }`）。新 Core 启动后异步回收**属主已死**的分片（探测失败一律不杀；存活且响应的受管 Chrome 直接重挂接，删 `Singleton*` 锁前先确认锁属主已死；残留 `adb-forward` 执行 `adb forward --remove`）。
+   - 兜底对账：按所属 Core 实例分文件写入 `<dataDir>/spawned/<ownerPid>-<ownerStartToken>.json`（记录 `{ pid, pgid, startToken, cmdHash, kind }`）。新 Core 启动后异步回收**属主已死**的分片（探测失败一律不杀；存活且响应的受管 Chrome 直接重挂接，删 `Singleton*` 锁前先确认锁属主已死；`plugins/usb-android` 在自身 `<dataDir>/plugins/usb-android/active-forwards.json` 持久化并自洁 `adb forward`，`ChildRegistry` 保留 `TrackedAdbForwardEntry` 兼容与 `reconcileOrphans()` 残留 `adb forward --remove` 回收，不再暴露零调用 `registerAdbForward`/`unregisterAdbForward`）。
 4. **进程终身单例锁与有界优雅退出**：
    - Core 在整个存活期持有 `<dataDir>/core.lock`（记录 `pid` 与 `startToken`）。若默认端口被自家旧版本 Core 占用，先发平滑关闭请求并等待最多 10 秒，不再回退随机端口并发读写同一 `dataDir`；JSONL 读取端容忍末尾半行截断。
    - 收到退出信号（含 Windows `SIGBREAK`）按固定顺序在 **10 秒 `unref` 硬截止时间**内收尾：拒绝新任务（`503`）-> 中止活跃 `skydive` 并等最多 `3.5s` 写完报告 -> 排空会话落盘 -> 并行 `stop()` 各插件（单插件上限 `3s`）-> 删除 `app-control.json` 与 `core.lock` -> 退出；收到第二次信号立即退出。
@@ -353,7 +353,7 @@ AnyScreenDive/
 | `plugins/*` 边界与隔离 | 插件间互相导入、调用 `registerRoutes`、或假定进程内插件具备崩溃隔离 | 仅实现 OSP v1 四原语；需要崩溃与内存隔离的插件必须走 `spawn-provider` |
 | 子进程权限与锁安全 | 把 Core 管理 Bearer Token 传给插件子进程；从不可信/全局可写目录启动 `spawn-provider`；在属主 PID 存活时删 Chrome `Singleton*` 锁 | 为每个 `spawn-provider` 签发仅回环有效的独立 `ANYSCREENDIVE_OSP_TOKEN`；删锁或杀孤儿前必须先核实属主已死 |
 | `core/src/pi/` 环境与队列 | 读写 `process.env.ANYSCREENDIVE_*`、猴子补丁 `globalThis.fetch`、跨设备注入 Skill 或手写裸 `.then()` 串行 Promise 链 | 通过 `spawnHook`、`streamFn`、按设备 Skill 作用域与 `p-queue`（`concurrency: 1`）隔离 |
-| `core/src/server/` 鉴权边界 | 仅按路径前缀黑名单鉴权或默认放行远程插件自注册 | 采用默认全拦截鉴权白名单豁免；`/plugins/register` 拒绝 `mode`/`command` 且默认仅允许回环 `baseUrl` |
+| `core/src/server/` 鉴权边界 | 仅按路径前缀黑名单鉴权或默认放行远程插件自注册 | 采用默认全拦截鉴权白名单豁免；`/plugins/register` 拒绝 `mode`/`command`、冲突返回 `409 PLUGIN_ID_CONFLICT` 且默认仅允许回环 `baseUrl` |
 | `skydive/upstream/` 修改 | 直接编辑或提交任何 `skydive/upstream/` 内部改动 | 所有定制在 `skydive/skydive_ext/` 通过子类化与组合实现 |
 | `skydive/` 业务与 KV 规则 | 写死具体 App 包名/词表/OCR 门控，或按 `127.0.0.1` 猜测有状态 `llama-server` | 工具走 `RemoteHttpToolkit`，有状态 KV 由显式 `statefulKvCache` 开关控制 |
 | `web/workbench/` 扩展 | 在开源前端引入动态外部 JS 插件加载器或业务定制 Slot | 前端仅根据 `DeviceCapabilities` 与 `instanceConfigSchema` 渲染通用界面 |

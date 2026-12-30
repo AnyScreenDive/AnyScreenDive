@@ -5,7 +5,10 @@
  */
 
 import {
+  AskUserRequestSchema,
   DeviceInputEventSchema,
+  OSP_TIMEOUTS_MS,
+  toJsonSchema,
   type DeviceId,
   type GenerationId,
   type PluginId,
@@ -68,9 +71,37 @@ export interface HostToolsContext {
   }) => void;
   readonly emitSurface: (surface: AgUiSurface, mode: "upsert" | "remove") => void;
   readonly hasActiveRunCard?: () => boolean;
+  readonly onRunCard?: (toolCallId: string, runCard: SkydiveRunResult["card"]) => void;
   readonly onWriteActionLatched?: () => void;
   readonly getGeneration?: () => GenerationId | undefined;
 }
+
+export const RunSkydiveCaseParamsSchema = z.object({
+  prompt: z.string().min(1).describe("Goal and verification assertions to execute on the device."),
+  maxWallSec: z.number().optional().describe("Optional wall-clock timeout in seconds (default 600)."),
+  maxSteps: z.number().optional().describe("Optional max step count (default 25)."),
+  hasWriteAction: z.boolean().optional().describe("True if this task mutates external or device state."),
+  noSidecarAudit: z.boolean().optional().describe("Disable asynchronous sidecar audit."),
+});
+
+export const DeviceControlParamsSchema = z.object({
+  action: z.enum(["input", "screenshot"]).describe("Operation to perform."),
+  events: z
+    .array(DeviceInputEventSchema)
+    .min(1)
+    .optional()
+    .describe("OSP v1 DeviceInputEvent list when action=input."),
+  expectedGeneration: z.number().optional().describe("Optional generation guard to prevent stale clicks."),
+});
+
+export const AskUserParamsSchema = AskUserRequestSchema.omit({ requestId: true });
+
+export const RenderUiParamsSchema = z.object({
+  mode: z.enum(["upsert", "remove"]).optional(),
+  id: z.string().optional(),
+  surface: z.record(z.unknown()).optional(),
+  surfaces: z.array(z.record(z.unknown())).optional(),
+});
 
 function makeTextReply(text: string, details: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text }], details };
@@ -87,30 +118,26 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
     label: "Run Skydive Case",
     description:
       "Execute a multi-step visual UI automation and independent verification run via Skydive. Returns pass, fail, or inconclusive verdict plus recorded evidence path.",
-    parameters: {
-      type: "object",
-      properties: {
-        prompt: { type: "string", description: "Goal and verification assertions to execute on the device." },
-        maxWallSec: { type: "number", description: "Optional wall-clock timeout in seconds (default 600)." },
-        maxSteps: { type: "number", description: "Optional max step count (default 25)." },
-        hasWriteAction: { type: "boolean", description: "True if this task mutates external or device state." },
-        noSidecarAudit: { type: "boolean", description: "Disable asynchronous sidecar audit." },
-      },
-      required: ["prompt"],
-    },
+    parameters: toJsonSchema(RunSkydiveCaseParamsSchema),
     execute: async (callId, params, signal, onUpdate) => {
-      const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
-      if (!prompt) return makeTextReply("run_skydive_case requires a non-empty prompt", { ok: false, error: "MISSING_PROMPT" });
+      const parsed = RunSkydiveCaseParamsSchema.safeParse({
+        ...params,
+        prompt: typeof params.prompt === "string" ? params.prompt.trim() : params.prompt,
+      });
+      if (!parsed.success) {
+        return makeTextReply("run_skydive_case requires a non-empty prompt", { ok: false, error: "MISSING_PROMPT" });
+      }
+      const { prompt, maxWallSec, maxSteps, hasWriteAction, noSidecarAudit } = parsed.data;
       const defaults = ctx.getDefaultSkydiveConfig();
       const result = await ctx.runSkydive(
         {
           ...defaults,
           prompt,
           targetGeneration: ctx.getGeneration?.(),
-          maxWallSec: typeof params.maxWallSec === "number" ? params.maxWallSec : undefined,
-          maxSteps: typeof params.maxSteps === "number" ? params.maxSteps : undefined,
-          hasWriteAction: Boolean(params.hasWriteAction),
-          noSidecarAudit: Boolean(params.noSidecarAudit),
+          maxWallSec,
+          maxSteps,
+          hasWriteAction: Boolean(hasWriteAction),
+          noSidecarAudit: Boolean(noSidecarAudit),
         },
         signal,
         (text, stageIndex, stageTotal, phase) => {
@@ -121,6 +148,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
         },
       );
       if (result.hasWriteAction) ctx.onWriteActionLatched?.();
+      ctx.onRunCard?.(callId, result.card);
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
@@ -152,19 +180,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
     label: "Device Control",
     description:
       "Send normalized OSP v1 input events (`pointer`, `scroll`, `text`, `key`, `system_key`, `clipboard`) or capture a `screenshot` from the active device.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["input", "screenshot"], description: "Operation to perform." },
-        events: {
-          type: "array",
-          items: { type: "object" },
-          description: "OSP v1 DeviceInputEvent list when action=input.",
-        },
-        expectedGeneration: { type: "number", description: "Optional generation guard to prevent stale clicks." },
-      },
-      required: ["action"],
-    },
+    parameters: toJsonSchema(DeviceControlParamsSchema),
     execute: async (_callId, params, signal) => {
       if (params.action === "screenshot") {
         const shot = await ctx.port.screenshot(ctx.deviceId, { signal });
@@ -183,18 +199,21 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
           },
         };
       }
-      const parsed = z.array(DeviceInputEventSchema).min(1).safeParse(params.events);
-      if (!parsed.success) {
-        return makeTextReply(`Invalid events: ${parsed.error.issues[0]?.message ?? "bad input"}`, {
+      const parsed = DeviceControlParamsSchema.safeParse(params);
+      if (!parsed.success || !parsed.data.events?.length) {
+        const message = !parsed.success
+          ? (parsed.error.issues[0]?.message ?? "bad input")
+          : "events required when action=input";
+        return makeTextReply(`Invalid events: ${message}`, {
           ok: false,
           errorCode: "BAD_REQUEST",
         });
       }
       const expectedGen =
-        typeof params.expectedGeneration === "number"
-          ? (Math.trunc(params.expectedGeneration) as GenerationId)
+        parsed.data.expectedGeneration !== undefined
+          ? (Math.trunc(parsed.data.expectedGeneration) as GenerationId)
           : ctx.getGeneration?.();
-      const resp = await ctx.port.sendInput(ctx.deviceId, parsed.data, expectedGen, { signal });
+      const resp = await ctx.port.sendInput(ctx.deviceId, parsed.data.events, expectedGen, { signal });
       return makeTextReply(JSON.stringify(resp), { ...resp });
     },
   };
@@ -204,18 +223,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
     label: "Ask User",
     description:
       "Request missing credentials, parameters, or decisions from the caller. In interactive mode shows an inline card; in non_interactive mode terminates the turn with exit code 3 (`needs_input`).",
-    parameters: {
-      type: "object",
-      properties: {
-        title: { type: "string" },
-        prompt: { type: "string" },
-        kind: { type: "string", enum: ["single_select", "multi_select", "text", "form"] },
-        options: { type: "array", items: { type: "object" } },
-        fields: { type: "array", items: { type: "object" } },
-        allowSkip: { type: "boolean" },
-      },
-      required: ["title", "prompt", "kind"],
-    },
+    parameters: toJsonSchema(AskUserParamsSchema),
     execute: async (_callId, params, signal) => {
       const normalized = normalizeAskUserRequest(params);
       if (!normalized.ok) {
@@ -258,15 +266,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
     name: "render_ui",
     label: "Render UI",
     description: "Render declarative AG-UI surfaces (`metric_grid`, `key_value_table`, `screenshot_gallery`, `callout`, `action_chips`).",
-    parameters: {
-      type: "object",
-      properties: {
-        mode: { type: "string", enum: ["upsert", "remove"] },
-        id: { type: "string" },
-        surface: { type: "object" },
-        surfaces: { type: "array" },
-      },
-    },
+    parameters: toJsonSchema(RenderUiParamsSchema),
     execute: async (_callId, params) =>
       executeRenderUiParams(params, {
         emitSurface: ctx.emitSurface,
@@ -297,61 +297,44 @@ export function createBridgedOspPluginTools(
   return defs;
 }
 
-function parseShorthandParamSchema(raw: string): { schema: Record<string, unknown>; required: boolean } {
-  const trimmed = raw.trim();
-  const optional = trimmed.endsWith("?");
-  const base = optional ? trimmed.slice(0, -1).trim() : trimmed;
-  const lower = base.toLowerCase();
-  if (base.endsWith("[]")) {
-    const elem = base.slice(0, -2).trim().toLowerCase();
-    const itemType =
-      elem === "string" || elem === "boolean" || elem === "number" || elem === "integer"
-        ? elem
-        : "object";
-    return { schema: { type: "array", items: { type: itemType }, description: trimmed }, required: !optional };
-  }
-  if (lower.startsWith("array<")) {
-    return { schema: { type: "array", items: { type: "object" }, description: trimmed }, required: !optional };
-  }
-  if (lower.startsWith("record<") || lower === "object" || lower === "json" || lower.startsWith("{")) {
-    return { schema: { type: "object", description: trimmed }, required: !optional };
-  }
-  if (lower === "boolean" || lower === "bool") {
-    return { schema: { type: "boolean" }, required: !optional };
-  }
-  if (lower === "number" || lower === "float") {
-    return { schema: { type: "number" }, required: !optional };
-  }
-  if (lower === "integer" || lower === "int") {
-    return { schema: { type: "integer" }, required: !optional };
-  }
-  return { schema: { type: "string", description: trimmed }, required: !optional };
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Normalizes plugin `ToolSpec.params` shorthand strings (e.g. `"boolean?"`, `"Cookie[]"`) into valid JSON Schema. */
+function normalizePropertySchema(value: unknown): Record<string, unknown> {
+  if (!isPlainObject(value)) return { type: "string" };
+  const obj = { ...value };
+  if (obj.type === "array" && !obj.items) obj.items = { type: "object" };
+  return obj;
+}
+
+/**
+ * Passes through standard JSON Schema object definitions from OSP v1 plugins
+ * (e.g. derived via `toJsonSchema(zodSchema)`) and wraps flat property-schema maps.
+ */
 export function normalizeToolParametersSchema(
   rawParams: Readonly<Record<string, unknown>> | undefined,
 ): Record<string, unknown> {
-  const properties: Record<string, unknown> = {};
-  const required: string[] = [];
-  for (const [key, value] of Object.entries(rawParams ?? {})) {
-    if (typeof value === "string") {
-      const parsed = parseShorthandParamSchema(value);
-      properties[key] = parsed.schema;
-      if (parsed.required) required.push(key);
-    } else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-      const obj = { ...(value as Record<string, unknown>) };
-      if (obj.type === "array" && !obj.items) obj.items = { type: "object" };
-      properties[key] = obj;
-    } else {
-      properties[key] = { type: "string" };
+  if (!rawParams) return { type: "object", properties: {} };
+  if (
+    rawParams.type === "object" &&
+    (rawParams.properties === undefined || isPlainObject(rawParams.properties))
+  ) {
+    const out: Record<string, unknown> = { ...rawParams, type: "object" };
+    const properties: Record<string, unknown> = {};
+    if (isPlainObject(rawParams.properties)) {
+      for (const [key, value] of Object.entries(rawParams.properties)) {
+        properties[key] = normalizePropertySchema(value);
+      }
     }
+    out.properties = properties;
+    return out;
   }
-  return {
-    type: "object",
-    properties,
-    ...(required.length ? { required } : {}),
-  };
+  const properties: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawParams)) {
+    properties[key] = normalizePropertySchema(value);
+  }
+  return { type: "object", properties };
 }
 
 function buildSingleBridgedTool(
@@ -363,7 +346,11 @@ function buildSingleBridgedTool(
   const safeName = `osp_${toolkitId}_${spec.name}`.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 64);
   const readOnly = spec.readOnly === true;
   const idempotent = spec.idempotent === true;
-  const timeoutMs = spec.timeoutMs ?? 30_000;
+  const rawTimeoutMs = spec.timeoutMs ?? OSP_TIMEOUTS_MS.TOOL_DEFAULT;
+  const timeoutMs = Math.min(
+    OSP_TIMEOUTS_MS.TOOL_MAX,
+    Math.max(1, Number.isFinite(rawTimeoutMs) ? Math.trunc(rawTimeoutMs) : OSP_TIMEOUTS_MS.TOOL_DEFAULT),
+  );
   const metaSuffix = ` [timeoutMs=${timeoutMs}, readOnly=${readOnly}, idempotent=${idempotent}]`;
 
   return wrapWithPiDefineTool(runtime, {

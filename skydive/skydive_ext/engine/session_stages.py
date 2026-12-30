@@ -1,147 +1,406 @@
-"""Stage execution and setup-tool helpers for `SessionCoordinator`."""
+"""Stage execution, setup tools, runtime event recording, and timeline helpers for `SessionCoordinator`."""
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
+import hashlib
 import time
+from collections.abc import Sequence
 from typing import Any
 
-from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
+from skydive_agent.types import ActionCommand, EngineEvent, ScreenFrame
+
+from skydive_ext.devices import settle as _st
+from skydive_ext.devices.protocol import DeviceFrame
 from skydive_ext.report import schema as _rs
 from skydive_ext.tools.protocol import ToolResult
 
 from . import credentials as _cr
+from . import replan_policy as _rp
 from . import session_helpers as _sh
+from . import temporal_audit as _ta
+from .credentials import mask_secrets
 from .prompts import build_step_goal_prompt
 from .roi_review import capture_native_checkpoint
-from .session_helpers import STATUS_MAP
+from .session_helpers import DEFAULT_RECOVERY_STAGE_MAX_STEPS, STATUS_MAP, _enrich_tool_args
 from .splitter import SplitStep, bind_setup_tool_args
 
 
 class SessionStageMixin:
-    """Mixin implementing per-stage execution, setup tools, and telemetry emission."""
+    """Mixin implementing per-stage execution, setup tools, and event/timeline recording."""
 
     def _on_tool_event(
-        self: Any,
-        *,
-        toolkit: str,
-        tool_name: str,
-        args: dict[str, Any],
-        result: ToolResult,
-        elapsed_ms: float,
+        self: Any, *, toolkit: str, tool_name: str, args: dict[str, Any], result: ToolResult, elapsed_ms: float
     ) -> None:
         self.forensics.notify_stage_mutation()
         if result.ok and hasattr(self.active_auditor, "ledger"):
             _sh._safe_call(
-                self.active_auditor.ledger,
-                "record_tool_output",
-                tool_name,
-                result.data,
-                stage_index=self.current_stage_idx,
+                self.active_auditor.ledger, "record_tool_output", tool_name, result.data, stage_index=self.current_stage_idx
             )
-        if getattr(self.executor, "has_write_action", False) or getattr(self.primary_toolkit, "has_write_action", False):
-            self.run_has_write_action = True
         ev = _rs.ToolEvent(
-            run_id=self.run_id,
-            stage_index=self.current_stage_idx,
-            ts_ms=_sh._now_ms(),
-            elapsed_ms=round(elapsed_ms, 1),
-            toolkit=toolkit,
-            tool_name=tool_name,
-            args=_cr.mask_secret_args(args),
-            ok=result.ok,
-            fatal=result.fatal,
-            summary=result.summary,
-            error=result.error or None,
-            data=_cr.mask_secret_args(result.data),
+            run_id=self.run_id, stage_index=self.current_stage_idx, ts_ms=_sh._now_ms(), elapsed_ms=round(elapsed_ms, 1),
+            toolkit=toolkit, tool_name=tool_name, args=_cr.mask_secret_args(args), ok=result.ok, fatal=result.fatal,
+            summary=result.summary, error=result.error or None, data=_cr.mask_secret_args(result.data),
         )
         _sh._emit_to_reporter(self.active_reporter, ev)
 
-    async def _run_setup_tools(self: Any) -> None:
-        if not self.plan.setup_tools:
+    def _build_execution_context(self: Any, extra_note: str = "") -> str:
+        lines = [rb] if (rb := self.recovery.format_context_block()) else []
+        if self.executed_setup_tools:
+            lines.append("Executed setup_tools:")
+            for it in self.executed_setup_tools:
+                if it.get("ok"):
+                    st = "OK (skipped by caller)" if it.get("skipped_by_caller") else "OK"
+                else:
+                    st = f"ERR({it.get('error') or it.get('summary') or 'failed'})"
+                lines.append(f"- {it.get('tool')}({it.get('args')}) -> {st}")
+        else:
+            lines.append("Executed setup_tools: (none)")
+        if self.plan.meta.phone and not self.ran_login:
+            lines.append("NOTE: Account credentials are present in metadata, but login setup_tool has NOT been executed yet.")
+        if self.stage_outcomes:
+            lines.append("Completed / attempted stages:")
+            for o in self.stage_outcomes[-12:]:
+                parts = [f"S{o.stage_index} [{o.status}] {o.goal}"]
+                if o.error:
+                    parts.append(f"error={o.error}")
+                if o.audit is not None and o.audit.verdict != "skipped":
+                    parts.append(f"audit={o.audit.verdict}({o.audit.why or ''})")
+                lines.append("- " + " | ".join(parts))
+        if self.pending_steps:
+            lines.extend(["Remaining planned steps:", *(f"- S{st.index}: {st.action}" for st in self.pending_steps[:8])])
+        if extra_note.strip():
+            lines.append(extra_note.strip())
+        return "\n".join(lines)
+
+    def _track_stage_url(self: Any) -> None:
+        u = str(getattr(self.device, "current_url", "") or "").strip()
+        if u and (not self.stage_visited_urls or self.stage_visited_urls[-1] != u):
+            self.stage_visited_urls.append(u)
+
+    def _record_timeline_frame(
+        self: Any, frame_obj: ScreenFrame | None, frame_path: str | None, video_time_ms: float | None,
+        *, action: str = "", is_peak: bool = False, peak_score: float | None = None,
+        ts: float | None = None, offset_ms: float | None = None,
+    ) -> bool:
+        self._track_stage_url()
+        if frame_obj is None:
+            return False
+        needs_enc = not getattr(frame_obj, "jpeg_bytes", None) and _ta._has_encodable_image(frame_obj)
+        ready = self._enc(frame_obj) if needs_enc else frame_obj
+        if not (jpeg := getattr(ready, "jpeg_bytes", None)):
+            return False
+        sig = hashlib.sha1(jpeg).hexdigest()
+        if sig in self.stage_seen_sigs:
+            if is_peak:
+                for ex in self.stage_timeline:
+                    if ex.get("_sig") == sig:
+                        ex["is_peak"] = True
+                        if peak_score is not None:
+                            ex["peak_score"] = max(float(ex.get("peak_score") or 0.0), float(peak_score))
+                        break
+                return False
+            if action != "stage_settled" or (self.stage_timeline and self.stage_timeline[-1].get("_sig") == sig):
+                return False
+        self.stage_seen_sigs.add(sig)
+        entry: dict[str, Any] = {
+            "frame": ready, "frame_path": frame_path, "video_time_ms": video_time_ms, "action": action,
+            "_sig": sig, "_ts": float(ts) if ts is not None else float(getattr(ready, "ts", 0.0) or time.time()),
+        }
+        if is_peak:
+            entry["is_peak"] = True
+        if peak_score is not None:
+            entry["peak_score"] = float(peak_score)
+        if offset_ms is not None:
+            entry["offset_ms"] = round(float(offset_ms), 1)
+        self.stage_timeline.append(entry)
+        return True
+
+    async def _on_runtime_event(self: Any, ev: EngineEvent) -> None:
+        if ev.type == "action.emit":
+            self.forensics.notify_stage_mutation()
+            self.last_action_emit_vid_ms = self._video_offset_ms()
             return
-        for st in self.plan.setup_tools:
-            if self.stop_event.is_set():
-                return
-            t0 = time.perf_counter()
-            hit = self.registry.find_tool(st.tool) if self.registry is not None else None
-            if hit is None:
-                self.executed_setup_tools.append({"tool": st.tool, "args": st.args, "ok": False, "error": "UNKNOWN_TOOL"})
-                continue
-            tk, spec = hit
-            args = bind_setup_tool_args(spec, st.args, self.plan.meta)
-            if not spec.read_only:
-                self.run_has_write_action = True
-            res = await tk.call(spec.name, args, self.device)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.executed_setup_tools.append({"tool": spec.name, "args": _cr.mask_secret_args(args), "ok": res.ok, "summary": res.summary})
-            self._on_tool_event(toolkit=tk.app_id, tool_name=spec.name, args=args, result=res, elapsed_ms=elapsed_ms)
-            if not res.ok and res.fatal:
-                self.fatal_error = res.error or res.summary or f"setup tool {spec.name} failed"
-                return
-
-    async def _run_single_stage(self: Any, step: SplitStep, total_steps: int, deadline_mono: float) -> _rs.StageOutcome:
-        self.current_stage_idx = step.index
-        self.executor.reset_stage_state()
-        t0 = time.monotonic()
-        rem_s = max(1.0, deadline_mono - t0)
-        if hasattr(self.runtime, "set_stage_bounds"):
-            self.runtime.set_stage_bounds(max_steps=self.cfg.max_steps_per_stage, deadline_monotonic=deadline_mono)
-        goal = build_step_goal_prompt(
-            step.index,
-            total_steps,
-            step.action,
-            platform=self.device.platform,
-            coord_space=self.profile.coord_space,
-            urls=self.plan.meta.urls or None,
-            sub_actions=step.sub_actions or None,
+        if ev.type == "reflection.started":
+            return
+        if ev.type not in ("action.result", "reflection.json"):
+            return
+        assert self.executor is not None
+        self.stage_tick_counter += 1
+        self.global_tick_counter += 1
+        cur_frame = _sh._pick_freshest_frame(self.device, self.executor)
+        ready_cur = self._enc(cur_frame)
+        fp = self._save_frame(ready_cur, "tick", stage_index=self.current_stage_idx, tick_index=self.global_tick_counter)
+        meta: dict[str, Any] = {"coord_space": self.app_cfg.agent.coord_space}
+        if ready_cur is not None and ready_cur.width > 0 and ready_cur.height > 0:
+            meta["frame_width"], meta["frame_height"] = ready_cur.width, ready_cur.height
+        if isinstance(u := ev.data.get("usage"), dict) and u:
+            meta["usage"] = dict(u)
+        elapsed_ms = float(ev.data.get("elapsed_ms") or 0.0)
+        if ev.type == "action.result":
+            if isinstance(ttft := ev.data.get("ttft_ms"), (int, float)):
+                meta["ttft_ms"] = round(float(ttft), 1)
+            if fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip():
+                meta["feedback"] = fb[:160]
+            res_vid = self._video_offset_ms()
+            if self.last_action_emit_vid_ms is not None:
+                vid_ms, self.last_action_emit_vid_ms = self.last_action_emit_vid_ms, None
+            else:
+                vid_ms = round(max(0.0, res_vid - elapsed_ms), 1) if res_vid is not None else None
+            if res_vid is not None:
+                meta["result_video_time_ms"] = res_vid
+            verb = str(ev.data.get("verb") or "")
+            if verb not in ("say", "noop", "escalate"):
+                act_lbl = " ".join(str(ev.data.get("raw") or verb).split())[:48]
+                self._record_timeline_frame(ready_cur, fp, res_vid, action=act_lbl)
+            if self.peak_monitor is not None and cur_frame is not None and verb not in ("wait", "say", "noop", "escalate", "done"):
+                self.peak_monitor.set_baseline(cur_frame)
+            tk_kw: dict[str, Any] = {
+                "ts_ms": _sh._now_ms(), "video_time_ms": vid_ms, "action_raw": str(ev.data.get("raw") or ""),
+                "action_verb": verb, "action_args": _cr.mask_secret_args(dict(ev.data.get("args") or {})),
+                "action_ok": bool(ev.data.get("ok", True)),
+                "action_error": str(ev.data["error"]) if ev.data.get("error") else None, "reflection": None,
+            }
+        else:
+            dec = dict(d) if isinstance(d := ev.data.get("decision"), dict) else {}
+            plan_txt = mask_secrets(str(dec.get("next_action_plan") or "").strip())
+            if "next_action_plan" in dec:
+                dec["next_action_plan"] = plan_txt
+            meta.update({"mode": "S2", "step": ev.data.get("step")})
+            action_raw = "reflect: done" if dec.get("task_completed") else (f"reflect: {plan_txt}" if plan_txt else "reflect")
+            ts_ms, vid_ms = _sh._now_ms(), self._video_offset_ms()
+            self._record_timeline_frame(ready_cur, fp, vid_ms, action=action_raw[:48])
+            tk_kw = {
+                "ts_ms": ts_ms, "video_time_ms": vid_ms, "action_raw": action_raw, "action_verb": "reflect",
+                "action_args": {}, "action_ok": bool(dec.get("task_completed") or dec.get("should_continue")),
+                "action_error": None, "reflection": dec or None,
+            }
+        tick = _rs.TickEvent(
+            run_id=self.run_id, stage_index=self.current_stage_idx, tick_index=self.stage_tick_counter,
+            elapsed_ms=elapsed_ms, frame_path=fp, model=self.model, meta=meta, **tk_kw,
         )
-        res = await self.runtime.run_task(goal)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        status_raw = str(res.get("status") or "error").lower()
-        status = STATUS_MAP.get(status_raw, "fail")
-        steps_n = int(res.get("total_steps") or 0)
-        self.total_steps_count += steps_n
-        if getattr(self.executor, "has_write_action", False) or getattr(self.primary_toolkit, "has_write_action", False):
-            self.run_has_write_action = True
+        _sh._emit_to_reporter(self.active_reporter, tick)
 
-        latest = self.device.get_latest_frame()
-        if latest is None:
+    async def _run_setup_tools(self: Any, tools: list[dict[str, Any]]) -> str | None:
+        assert self.executor is not None
+        err_msg = None
+        skip_set = frozenset(x.strip().lower() for x in self.cfg.skip_setup_tools if x.strip())
+        declared_specs: dict[str, Any] | None = None
+        if self.active_tk is not None and hasattr(self.active_tk, "list_tools"):
             with contextlib.suppress(Exception):
-                latest = await asyncio.wait_for(self.device.capture_screen_frame(), timeout=min(5.0, rem_s))
-        ckpt_frame, ckpt_path = capture_native_checkpoint(latest, reporter=self.active_reporter, stage_index=step.index, device=self.device)
-        if ckpt_frame is not None and not ckpt_frame.jpeg_bytes:
-            ckpt_frame = ensure_jpeg_frame(ckpt_frame)
-        ckpts: list[_rs.CheckpointEvent] = []
-        if ckpt_path:
-            ck = _rs.CheckpointEvent(run_id=self.run_id, stage_index=step.index, label="stage_end", ts_ms=_sh._now_ms(), frame_path=ckpt_path)
-            ckpts.append(ck)
-            _sh._emit_to_reporter(self.active_reporter, ck)
+                declared_specs = {
+                    s: sp for sp in self.active_tk.list_tools() if (s := str(getattr(sp, "name", "")).strip().lower())
+                }
+        for st_tool in tools:
+            if not (tname := str(st_tool.get("tool") or "").strip()):
+                continue
+            tkey = tname.lower()
+            if tkey in skip_set or (declared_specs is not None and tkey not in declared_specs):
+                msg = "skipped (completed by caller)" if tkey in skip_set else f"skipped (not exposed by toolkit: {tname})"
+                self.executed_setup_tools.append({"tool": tname, "args": {}, "ok": True, "skipped_by_caller": True, "summary": msg})
+                continue
+            self.had_mutating_setup = True
+            targs = _enrich_tool_args(tname, dict(st_tool.get("args") or {}), self.plan)
+            if declared_specs is not None and (spec := declared_specs.get(tkey)) is not None:
+                targs = bind_setup_tool_args(spec, targs, self.plan.meta)
+            if isinstance(raw_u := targs.get("url"), str) and raw_u in self.plan.meta.urls:
+                targs["url"] = self.plan.meta.urls[raw_u]
+            self.forensics.notify_stage_mutation()
+            tr = await self.executor.call_app_tool(tname, targs)
+            self.executed_setup_tools.append({
+                "tool": tname, "args": _cr.mask_secret_args(targs), "ok": tr.ok,
+                "summary": mask_secrets(tr.summary), "error": mask_secrets(tr.error) if tr.error else None,
+            })
+            if not tr.ok and (tr.fatal or tr.error == "outcome_unknown"):
+                if tr.error == "outcome_unknown" or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown"):
+                    self.base_run_meta["outcome_unknown"] = True
+                err_msg = f"setup_tool {tname} failed: {tr.error or tr.summary}"
+                break
+        return err_msg
 
-        self.forensics.freeze_stage_boundary(step.index, self.device)
-        if self.cfg.enable_audit and step.assert_spec.strip() and self.active_auditor is not None and not self.stop_event.is_set():
-            self.audit_tasks[step.index] = self.active_auditor.submit(
-                stage_index=step.index,
-                assert_spec=step.assert_spec,
-                settled_frame=ckpt_frame,
-                frame_paths=[ckpt_path] if ckpt_path else [],
-                depends_on_prior_stage=step.depends_on_prior_stage,
-            )
-
-        err = str(res.get("error") or "") or None
-        meta: dict[str, Any] = {}
-        if res.get("outcome_unknown"):
-            meta["outcome_unknown"] = True
-        return _rs.StageOutcome(
-            run_id=self.run_id,
-            stage_index=step.index,
-            stage_name=f"S{step.index}",
-            goal=step.action,
-            status=status,
-            steps=steps_n,
-            elapsed_ms=round(elapsed_ms, 1),
-            error=err,
-            checkpoints=ckpts,
-            meta=meta,
+    async def _run_vlm_goal(
+        self: Any, step: SplitStep, action_text: str, *, sub_actions: list[str] | None = None, min_gui: int = 0,
+        sub_step_count: int = 0, max_steps: int | None = None, deadline_monotonic: float | None = None,
+    ) -> tuple[int, _rs.StageStatus, str | None, str]:
+        gp = build_step_goal_prompt(
+            step.index, self.current_total_stages, action_text, platform=self.device.platform,
+            coord_space=self.runtime.cfg.agent.coord_space, urls=self.plan.meta.urls, sub_actions=sub_actions,
         )
+        _sh._safe_call(
+            self.runtime, "set_next_stage_bounds", min_gui_actions=min_gui, sub_step_count=sub_step_count,
+            max_steps=max_steps, deadline_monotonic=deadline_monotonic,
+        )
+        _sh._safe_call(self.active_reporter, "record_prompt", f"stage_{step.index}_goal", gp, stage_index=step.index)
+        rt = await self.runtime.submit_text(gp, source="runner", wait=True)
+        steps_added, st = int(rt.get("total_steps") or 0), str(rt.get("status") or "error").strip().lower()
+        if rt.get("outcome_unknown") or str(rt.get("error") or "").strip().lower() == "outcome_unknown":
+            return steps_added, "error", "outcome_unknown", ""
+        if st == "replan":
+            reason = str(rt.get("replan_reason") or "replan requested").strip()
+            return steps_added, "fail", reason, reason
+        return steps_added, STATUS_MAP.get(st, "fail"), (str(rt["error"]) if rt.get("error") else None), ""
+
+    async def _execute_stage(
+        self: Any, step: SplitStep, *, deadline_monotonic: float | None, is_recovery: bool,
+        startup_peaks: Sequence[_st.PeakSample],
+    ) -> tuple[_rs.StageOutcome, str, ScreenFrame | None]:
+        assert self.executor is not None
+        self.forensics.notify_stage_mutation()
+        stage_t0, stage_start_ms, video_start_ms = time.perf_counter(), _sh._now_ms(), self._video_offset_ms()
+        self.executor.reset_stage_state()
+        checkpoints: list[_rs.CheckpointEvent] = []
+        steps_taken, stage_status, stage_error, replan_reason = 0, "pass", None, ""
+        max_edge, quality = self.runtime.cfg.agent.watch_max_edge, self.runtime.cfg.agent.jpeg_quality
+        raw_pre = self.device.get_latest_frame()
+        pre_frame = await _sh._capture_current_frame(self.device, step.index * 100, max_edge=max_edge, quality=quality)
+        ctx_frames = [pre_frame] if pre_frame is not None else []
+        if self.peak_monitor is not None:
+            base_fr = raw_pre if isinstance(raw_pre, DeviceFrame) else (pre_frame if isinstance(pre_frame, DeviceFrame) else None)
+            self.peak_monitor.reset(base_fr)
+        has_assert = bool(step.assert_spec or step.sub_assertions)
+        if pre_frame is not None and has_assert:
+            pre_path = self._save_frame(pre_frame, "checkpoint", stage_index=step.index, suffix="start", max_edge=max_edge, quality=quality) or pre_frame.saved_path
+            self._record_timeline_frame(pre_frame, pre_path, video_start_ms, action="stage_start")
+            if pre_path:
+                checkpoints.append(self._emit_checkpoint(
+                    step.index, "stage_start", ts_ms=stage_start_ms, video_time_ms=video_start_ms,
+                    frame_seq=pre_frame.seq, frame_path=pre_path, data={"phase": "start"},
+                ))
+
+        run_vlm, tool_cmd_raw, tool_summary, is_outcome_unknown = True, "", "", False
+        if step.tool_call and isinstance(step.tool_call, dict) and not step.conditional:
+            tname, raw_args = str(step.tool_call.get("tool") or "").strip(), dict(step.tool_call.get("args") or {})
+            targs = _enrich_tool_args(tname, raw_args, self.plan)
+            if tname == "open_url":
+                lbl = str(raw_args.get("url") or "URL")
+                run_vlm, tool_cmd_raw = False, f"open_url {lbl}"
+                cmd = ActionCommand(verb="open_url", args={"text": str(targs.get("url") or "")}, raw=f"open_url {targs.get('url', '')}")
+                res = await self.executor.execute(cmd, raw_pre if raw_pre is not None else pre_frame)
+                steps_taken += 1
+                if not res.ok:
+                    is_outcome_unknown = res.error == "outcome_unknown" or bool(getattr(res, "outcome_unknown", False))
+                    stage_status = "error" if is_outcome_unknown else "fail"
+                    stage_error = tool_summary = "outcome_unknown" if is_outcome_unknown else (res.error or "open_url_failed")
+                elif step.assert_spec or step.action:
+                    tool_cmd_raw = ""
+                    rec_max = min(self.cfg.max_steps_per_stage, DEFAULT_RECOVERY_STAGE_MAX_STEPS) if is_recovery else None
+                    handoff = _rp.build_deeplink_handoff_action(step.action)
+                    added, stage_status, stage_error, replan_reason = await self._run_vlm_goal(
+                        step, handoff, max_steps=rec_max, deadline_monotonic=deadline_monotonic
+                    )
+                    is_outcome_unknown = stage_error == "outcome_unknown"
+                    steps_taken += added
+            else:
+                call_args = targs
+                tr = await self.executor.call_app_tool(tname, call_args)
+                fallthrough = not tr.ok and tr.error in ("unknown_tool", f"no_toolkit_for:{tname}")
+                if getattr(self.executor, "has_write_action", False):
+                    self.run_has_write_action = True
+                if not fallthrough:
+                    safe = _cr.mask_secret_args({k: v for k, v in targs.items() if not k.startswith("_")})
+                    safe_kv = " ".join(f"{k}={v}" for k, v in safe.items())
+                    run_vlm, steps_taken = False, steps_taken + 1
+                    tool_cmd_raw = f"app_tool {tname}" + (f" {safe_kv}" if safe_kv else "")
+                    if tr.ok:
+                        tool_summary = tr.summary
+                    else:
+                        is_outcome_unknown = tr.error == "outcome_unknown" or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown")
+                        stage_status = "error" if is_outcome_unknown else "fail"
+                        stage_error = tool_summary = "outcome_unknown" if is_outcome_unknown else (tr.error or tr.summary)
+        if not run_vlm and tool_cmd_raw:
+            _sh._safe_call(
+                self.runtime, "record_tool_stage",
+                goal=f"Step {step.index}/{self.current_total_stages}: {step.action.strip() or tool_cmd_raw}",
+                command_raw=tool_cmd_raw, ok=(stage_status == "pass"), summary=tool_summary,
+            )
+        if run_vlm:
+            n_sub = len(step.sub_actions) if len(step.sub_actions) >= 2 else 0
+            st_max = max(self.cfg.max_steps_per_stage, n_sub * 5 + 4) if n_sub else self.cfg.max_steps_per_stage
+            min_gui = (2 if n_sub == 2 else max(2, n_sub - 1)) if n_sub else 0
+            added, stage_status, stage_error, replan_reason = await self._run_vlm_goal(
+                step, step.action, sub_actions=step.sub_actions, min_gui=min_gui, sub_step_count=n_sub,
+                max_steps=min(st_max, DEFAULT_RECOVERY_STAGE_MAX_STEPS) if is_recovery else st_max,
+                deadline_monotonic=deadline_monotonic,
+            )
+            is_outcome_unknown = stage_error == "outcome_unknown"
+            steps_taken += added
+
+        settled = _sh._pick_freshest_frame(self.device, self.executor) or await _sh._capture_current_frame(
+            self.device, step.index * 100 + 1, max_edge=max_edge, quality=quality
+        )
+        if stage_status == "pass" and isinstance(settled, DeviceFrame):
+            gate = g if isinstance(g := getattr(self.executor, "_motion", None), _st.MotionGate) else _st.MotionGate()
+            if gate.is_interior_blank_screen(settled):
+                with contextlib.suppress(Exception):
+                    opts = _st.SettleOptions(onset_timeout_ms=1100, settle_quiet_ms=120, max_total_ms=1300, onset_ratio=0.04, min_dwell_ms=0, is_video_feed=False)
+                    if (sr := await _st.wait_for_settled_frame(self.device, gate, settled, opts)).frame is not None:
+                        settled = sr.frame
+        native_frame, native_path = (
+            capture_native_checkpoint(settled, reporter=self.active_reporter, stage_index=step.index, device=self.device)
+            if (has_assert and stage_status == "pass" and settled is not None) else (None, None)
+        )
+        settled = self._enc(settled, max_edge=max_edge, quality=quality)
+        saved_ckpt = self._save_frame(settled, "checkpoint", stage_index=step.index, suffix="settled", max_edge=max_edge, quality=quality)
+        if settled is not None and saved_ckpt and not settled.saved_path:
+            with contextlib.suppress(Exception):
+                settled.saved_path = saved_ckpt
+
+        cp_ts_ms, cp_vid_ms, live_url = _sh._now_ms(), self._video_offset_ms(), ""
+        if callable(get_url := getattr(self.device, "get_current_url", None)):
+            with contextlib.suppress(Exception):
+                live_url = str(await get_url() or "").strip()
+        elif getattr(self.device, "current_url", ""):
+            live_url = str(getattr(self.device, "current_url", "") or "").strip()
+        visited = list(self.stage_visited_urls)
+        if live_url and (not visited or visited[-1] != live_url):
+            visited.append(live_url)
+        settled_sig = None
+        if settled is not None:
+            if sj := getattr(settled, "jpeg_bytes", None):
+                settled_sig = hashlib.sha1(sj).hexdigest()
+            elif (sq := int(getattr(settled, "seq", 0) or 0)) > 0:
+                settled_sig = f"seq:{sq}"
+        checkpoints.extend(_ta.collect_stage_temporal_checkpoints(
+            run_id=self.run_id, stage_index=step.index, startup_peaks=startup_peaks, peak_monitor=self.peak_monitor,
+            settled_sig=settled_sig, reporter=self.active_reporter, max_edge=max_edge, quality=quality,
+            record_timeline_frame=self._record_timeline_frame,
+            emit_checkpoint_fn=lambda ev: _sh._emit_to_reporter(self.active_reporter, ev),
+            save_frame_fn=_sh._save_frame_via_reporter,
+        ))
+        ckpt_fp = saved_ckpt or (settled.saved_path if settled is not None else None)
+        cp_data: dict[str, Any] = {"status": stage_status}
+        if live_url:
+            cp_data["current_url"] = live_url
+        if len(visited) >= 2:
+            cp_data["visited_urls"] = visited[-6:]
+        checkpoints.append(self._emit_checkpoint(
+            step.index, "stage_settled", ts_ms=cp_ts_ms, video_time_ms=cp_vid_ms,
+            frame_seq=settled.seq if settled is not None else 0, frame_path=ckpt_fp, data=cp_data,
+        ))
+        if has_assert and stage_status == "pass":
+            self._record_timeline_frame(settled, ckpt_fp, cp_vid_ms, action="stage_settled")
+            tl_list = _sh._sort_stage_timeline(list(self.stage_timeline))
+            all_paths = list(dict.fromkeys([*(e["frame_path"] for e in tl_list if e.get("frame_path")), *([ckpt_fp] if ckpt_fp else [])]))
+            extra_facts: dict[str, str] = {}
+            if live_url:
+                extra_facts["current_url"] = live_url
+            if len(visited) >= 2:
+                extra_facts["visited_urls"] = " -> ".join(visited[-6:])
+            self.active_auditor.enqueue(
+                stage_index=step.index, action=step.action, assert_spec=step.assert_spec, frame=settled,
+                context_frames=ctx_frames, frame_paths=all_paths, extra_facts=extra_facts,
+                sub_assertions=step.sub_assertions, sub_actions=step.sub_actions,
+                sub_assertion_anchors=step.sub_assertion_anchors, timeline_frames=tl_list,
+                native_frame=native_frame, native_frame_path=native_path,
+                wait_for_prior=bool(getattr(step, "depends_on_prior_stage", False)),
+            )
+        outcome = _rs.StageOutcome(
+            run_id=self.run_id, stage_index=step.index, stage_name=f"S{step.index}", goal=step.action,
+            status=stage_status, steps=steps_taken, elapsed_ms=round((time.perf_counter() - stage_t0) * 1000.0, 1),
+            video_start_ms=video_start_ms, video_end_ms=self._video_offset_ms(), error=stage_error,
+            checkpoints=checkpoints, meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
+        )
+        if self.cfg.capture_failure_forensics:
+            self.forensics.freeze_stage_boundary(step.index, self.device, run_context=self.run_context, current_url=live_url)
+            self.forensics.start_out_of_band_supplement(step.index, self.device)
+        return outcome, replan_reason, settled

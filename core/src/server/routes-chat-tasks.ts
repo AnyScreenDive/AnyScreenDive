@@ -1,14 +1,19 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { Hono } from "hono";
+import { LRUCache } from "lru-cache";
 import { z } from "zod";
 import {
   CORE_ERROR_CODES,
   DeviceIdSchema,
   InteractionModeSchema,
+  PiThinkingLevelSchema,
   PluginIdSchema,
   TaskRunRequestSchema,
   toIsoTimestampUtc,
   type AskUserRequest,
+  type ControlEvent,
   type DeviceId,
   type PluginId,
   type RunOutcome,
@@ -26,6 +31,7 @@ import {
 } from "../pi/session-persistence.ts";
 import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
+import { sanitizeSessionComponent } from "../services/storage-breakdown.ts";
 import { renderChatMarkdown } from "../skydive/markdown-export.ts";
 import { runSkydiveCase, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import { formatLoopbackHost } from "../shared/utils.ts";
@@ -52,6 +58,43 @@ export interface ManagedTaskRecord {
   isTerminal: boolean;
 }
 
+export interface TaskStore {
+  readonly running: Map<string, ManagedTaskRecord>;
+  readonly completed: LRUCache<string, ManagedTaskRecord>;
+}
+
+export function createTaskStore(maxCompleted = 500, ttlMs = 24 * 60 * 60 * 1000): TaskStore {
+  return {
+    running: new Map<string, ManagedTaskRecord>(),
+    completed: new LRUCache<string, ManagedTaskRecord>({ max: maxCompleted, ttl: ttlMs }),
+  };
+}
+
+function getTaskRecord(store: TaskStore, taskId: string): ManagedTaskRecord | undefined {
+  return store.running.get(taskId) ?? store.completed.get(taskId);
+}
+
+function listAllTasks(store: TaskStore): ManagedTaskRecord[] {
+  const seen = new Set<string>();
+  const out: ManagedTaskRecord[] = [];
+  for (const t of store.running.values()) {
+    seen.add(t.taskId);
+    out.push(t);
+  }
+  for (const t of store.completed.values()) {
+    if (!seen.has(t.taskId)) out.push(t);
+  }
+  return out;
+}
+
+async function resolveDevicePlatform(
+  plugin: { listDevices(): Promise<Array<{ id: string; platform: string }>> },
+  deviceId: string,
+): Promise<string> {
+  const devices = await plugin.listDevices().catch(() => []);
+  return devices.find((d) => d.id === deviceId)?.platform ?? "unknown";
+}
+
 export interface ChatTaskRoutesDeps {
   readonly paths: CorePaths;
   readonly repoRoot: string;
@@ -59,10 +102,16 @@ export interface ChatTaskRoutesDeps {
   readonly pluginRegistry: PluginRegistry;
   readonly toolDispatcher: ToolDispatcher;
   readonly sessionRegistry: SessionRegistry;
+  readonly hostEnv: Readonly<Record<string, string | undefined>>;
   readonly getServerEndpoint: () => { bindHost: string; port: number; token: string };
   readonly childRegistryHook: SkydiveChildRegistryHook;
-  readonly tasks: Map<string, ManagedTaskRecord>;
-  readonly onTaskEvent?: (event: Record<string, unknown>) => void;
+  readonly tasks: TaskStore;
+  readonly onTaskEvent?: (event: ControlEvent) => void;
+  readonly onChatEvent?: (
+    event: Record<string, unknown>,
+    target: { pluginId: string; deviceId: string; sessionId: string },
+  ) => void;
+  readonly onTurnLease?: (pluginId: PluginId, deviceId: DeviceId) => Promise<() => Promise<void>>;
   readonly onActivity?: () => void;
 }
 
@@ -70,17 +119,82 @@ const RenameSessionSchema = z.object({
   title: z.string().trim().min(1).max(200),
 });
 
-const StopTaskSchema = z.object({
-  pluginId: PluginIdSchema,
-  deviceId: DeviceIdSchema,
+const StopTaskSchema = z
+  .object({
+    pluginId: PluginIdSchema.optional(),
+    deviceId: DeviceIdSchema.optional(),
+    sessionId: z.string().trim().min(1).optional(),
+  })
+  .refine((v) => Boolean(v.sessionId || (v.pluginId && v.deviceId)), {
+    message: "Provide sessionId or both pluginId and deviceId",
+  });
+
+const ChatImageInputSchema = z.object({
+  data: z.string().min(1).max(14_000_000).optional(),
+  dataBase64: z.string().min(1).max(14_000_000).optional(),
+  url: z.string().min(1).max(14_000_000).optional(),
+  mimeType: z.string().trim().min(1).max(100).optional(),
+  name: z.string().trim().max(200).optional(),
 });
+
+const MAX_IMAGES_PER_SEND = 8;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
 
 const ChatSendSchema = z.object({
   pluginId: PluginIdSchema,
   deviceId: DeviceIdSchema,
   sessionId: z.string().trim().min(1).optional(),
   prompt: z.string().trim().min(1),
+  images: z.array(ChatImageInputSchema).max(MAX_IMAGES_PER_SEND).optional(),
   interactionMode: InteractionModeSchema.default("interactive"),
+  model: z.string().trim().min(1).optional(),
+  thinkingLevel: PiThinkingLevelSchema.optional(),
+});
+
+async function persistPromptImages(
+  chatMediaDir: string,
+  sessionId: string,
+  rawImages: ReadonlyArray<z.infer<typeof ChatImageInputSchema>>,
+): Promise<Array<{ type: "image"; data: string; mimeType: string }>> {
+  if (!rawImages.length) return [];
+  const dir = path.join(chatMediaDir, sanitizeSessionComponent(sessionId));
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const out: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  for (const item of rawImages) {
+    const raw = item.data ?? item.dataBase64 ?? item.url ?? "";
+    const match = /^data:([^;,]+);base64,(.+)$/i.exec(raw);
+    const mimeType = (item.mimeType || match?.[1] || "image/jpeg").trim().toLowerCase();
+    const ext = ALLOWED_IMAGE_EXT[mimeType];
+    if (!ext) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Unsupported image MIME type '${mimeType}'`);
+    }
+    const base64 = (match?.[2] ?? raw).trim();
+    if (!base64 || /^(?:https?:)?\/\//i.test(base64) || base64.startsWith("/")) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Images must be base64 or data URL payloads");
+    }
+    const bytes = Buffer.from(base64, "base64");
+    if (!bytes.byteLength || bytes.byteLength > MAX_IMAGE_BYTES) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Image payload exceeds 10 MiB limit");
+    }
+    const filePath = path.join(dir, `${randomUUID()}.${ext}`);
+    await writeFile(filePath, bytes, { mode: 0o600 });
+    out.push({ type: "image", data: base64, mimeType: mimeType === "image/jpg" ? "image/jpeg" : mimeType });
+  }
+  return out;
+}
+
+const AskUserAnswerSchema = z.object({
+  requestId: z.string().trim().min(1),
+  answer: z.string().optional(),
+  answers: z.record(z.unknown()).optional(),
+  cancelled: z.boolean().optional(),
 });
 
 export function toTaskSnapshot(rec: ManagedTaskRecord) {
@@ -105,18 +219,237 @@ export function toTaskSnapshot(rec: ManagedTaskRecord) {
   };
 }
 
+export function toControlTaskUpdated(
+  rec: ManagedTaskRecord,
+  busyDeviceKeys: string[],
+): Extract<ControlEvent, { type: "task_updated" }> {
+  return {
+    type: "task_updated",
+    pluginId: rec.pluginId,
+    deviceId: rec.deviceId,
+    taskId: rec.taskId,
+    status: rec.status,
+    isTerminal: rec.isTerminal,
+    isDeviceUIAutomationRunning: !rec.isTerminal && rec.status === "running",
+    intentText: rec.status === "needs_input" ? "Waiting for input" : rec.isTerminal ? null : "Running task",
+    actionText: rec.pendingQuestion?.title ?? rec.error ?? null,
+    harnessStatus: rec.status,
+    stagesPassed: rec.outcome === "pass" ? 1 : 0,
+    totalStages: rec.outcome ? 1 : 0,
+    tickCount: 0,
+    startedAtMs: Date.parse(rec.startedAt) || null,
+    busyDeviceKeys,
+  };
+}
+
+function listBusyKeys(store: TaskStore): string[] {
+  const keys = new Set<string>();
+  for (const t of store.running.values()) {
+    if (!t.isTerminal) keys.add(`${t.pluginId}:${t.deviceId}`);
+  }
+  return [...keys];
+}
+
 export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): void {
   installRouteErrorHandler(app);
+  const wiredControllers = new WeakSet<object>();
+  const turnLeaseStacks = new WeakMap<object, Array<() => Promise<void>>>();
+
+  const ensureDeviceController = async (opts: {
+    pluginId: PluginId;
+    deviceId: DeviceId;
+    sessionId: string;
+    interactionMode: "interactive" | "non_interactive";
+  }) => {
+    const plugin = deps.pluginRegistry.getPlugin(opts.pluginId);
+    if (!plugin) {
+      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${opts.pluginId}' not found`);
+    }
+    const settings = await deps.settingsStore.load();
+    const piCfg = resolvePiModelConfig(settings);
+    const skyCfg = resolveSkydiveModelConfig(settings);
+    const resolvedSky = resolveLlmEndpoint(skyCfg);
+    const ep = deps.getServerEndpoint();
+    const ospBaseUrl = `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
+    const platform = await resolveDevicePlatform(plugin, opts.deviceId);
+    const skills = await deps.pluginRegistry.getPluginSkills(opts.pluginId);
+    const firstSkillDir = skills.find((s) => s.sourcePath)?.sourcePath;
+
+    const controller = deps.sessionRegistry.getOrCreate({
+      sessionId: opts.sessionId,
+      pluginId: opts.pluginId,
+      deviceId: opts.deviceId,
+      platform,
+      cwd: deps.paths.dataRoot,
+      sessionDir: deps.paths.piSessionsDir,
+      mediaRoot: deps.paths.chatMediaDir,
+      port: plugin,
+      toolDispatcher: deps.toolDispatcher,
+      llmConfig: piCfg,
+      getLlmConfig: async () => resolvePiModelConfig(await deps.settingsStore.load()),
+      thinkingLevel: piCfg.thinkingLevel,
+      interactionMode: opts.interactionMode,
+      hostEnv: deps.hostEnv,
+      getPluginSkills: (pid) => {
+        if (pid !== opts.pluginId) return null;
+        return {
+          pluginId: opts.pluginId,
+          skillsDir: firstSkillDir ? firstSkillDir.replace(/[/\\][^/\\]+[/\\]SKILL\.md$/i, "") : undefined,
+          skills: skills.filter((s) => !s.sourcePath).map((s) => ({ name: s.name, markdown: s.markdown })),
+        };
+      },
+      onTurnStart: async (pid, did) => {
+        const release = deps.onTurnLease
+          ? await deps.onTurnLease(pid, did).catch(() => async () => {})
+          : async () => {};
+        const stack = turnLeaseStacks.get(controller) ?? [];
+        stack.push(release);
+        turnLeaseStacks.set(controller, stack);
+      },
+      onTurnEnd: async () => {
+        const stack = turnLeaseStacks.get(controller);
+        const release = stack?.shift();
+        await release?.().catch(() => {});
+      },
+      runSkydive: async (input, signal, onProgress) =>
+        runSkydiveCase({
+          ...input,
+          pluginId: opts.pluginId,
+          deviceId: opts.deviceId,
+          platform,
+          runsDir: deps.paths.runsDir,
+          repoRoot: deps.repoRoot,
+          ospBaseUrl,
+          ospToken: ep.token,
+          llm: {
+            baseUrl: resolvedSky.baseUrl,
+            model: resolvedSky.model,
+            apiKey: resolvedSky.apiKey,
+            dialect: skyCfg.dialect,
+            statefulKvCache: resolvedSky.statefulKvCache,
+          },
+          baseEnv: deps.hostEnv,
+          minFreeBytes: settings.storage.minFreeBytes,
+          maxRuns: settings.storage.maxRuns,
+          maxBytes: settings.storage.maxBytes,
+          childRegistry: deps.childRegistryHook,
+          signal,
+          onProgress: onProgress
+            ? (u) => onProgress(u.text, u.stageIndex, u.stageTotal, u.phase)
+            : undefined,
+        }),
+      getDefaultSkydiveConfig: () => ({
+        runsDir: deps.paths.runsDir,
+        repoRoot: deps.repoRoot,
+        ospBaseUrl,
+        ospToken: ep.token,
+        llm: {
+          baseUrl: resolvedSky.baseUrl,
+          model: resolvedSky.model,
+          apiKey: resolvedSky.apiKey,
+          dialect: skyCfg.dialect,
+          statefulKvCache: resolvedSky.statefulKvCache,
+        },
+        baseEnv: deps.hostEnv,
+      }),
+    });
+
+    if (!wiredControllers.has(controller)) {
+      wiredControllers.add(controller);
+      controller.on("event", (payload: Record<string, unknown>) => {
+        deps.onChatEvent?.(
+          {
+            pluginId: controller.pluginId,
+            deviceId: controller.deviceId,
+            sessionId: controller.sessionId,
+            ...payload,
+          },
+          {
+            pluginId: controller.pluginId,
+            deviceId: controller.deviceId,
+            sessionId: controller.sessionId,
+          },
+        );
+      });
+    }
+    return { controller, plugin, settings, skyCfg, resolvedSky, ep, ospBaseUrl, platform };
+  };
 
   app.get("/api/v1/sessions", async (c) => {
     const rawLimit = c.req.query("limit");
     const q = c.req.query("q")?.trim().toLowerCase();
+    const pluginFilter = c.req.query("pluginId")?.trim();
+    const deviceFilter = c.req.query("deviceId")?.trim();
+    const platformFilter = c.req.query("platform")?.trim().toLowerCase();
     const limit = rawLimit ? Math.max(1, Math.min(500, Number.parseInt(rawLimit, 10) || 50)) : 50;
     const all = await listSessionSummaries(deps.paths.piSessionsDir);
-    const filtered = q
-      ? all.filter((s) => s.title.toLowerCase().includes(q) || s.sessionId.toLowerCase().includes(q))
-      : all;
+    const enriched = await Promise.all(
+      all.map(async (s) => {
+        const proj = await readUiProjection(deps.paths.piSessionsDir, s.sessionId);
+        let lastOutcome: string | null = null;
+        if (proj?.messages) {
+          for (let i = proj.messages.length - 1; i >= 0; i -= 1) {
+            const msg = proj.messages[i];
+            const outcome =
+              msg?.runCard?.outcome ??
+              msg?.toolCalls?.findLast((tc) => tc.runCard?.outcome)?.runCard?.outcome ??
+              null;
+            if (outcome) {
+              lastOutcome = outcome;
+              break;
+            }
+          }
+        }
+        return {
+          ...s,
+          pluginId: proj?.pluginId ?? null,
+          deviceId: proj?.deviceId ?? proj?.deviceKey ?? null,
+          platform: proj?.platform ?? null,
+          deviceLabel: proj?.deviceLabel ?? null,
+          updatedAt: toIsoTimestampUtc(s.updatedAtMs),
+          readOnly: false,
+          lastOutcome,
+        };
+      }),
+    );
+    const filtered = enriched.filter((s) => {
+      if (pluginFilter && s.pluginId !== pluginFilter) return false;
+      if (deviceFilter && s.deviceId !== deviceFilter) return false;
+      if (platformFilter && platformFilter !== "all" && (s.platform ?? "").toLowerCase() !== platformFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        s.title.toLowerCase().includes(q) ||
+        s.sessionId.toLowerCase().includes(q) ||
+        (s.deviceId ?? "").toLowerCase().includes(q) ||
+        (s.pluginId ?? "").toLowerCase().includes(q)
+      );
+    });
     return c.json({ ok: true, total: filtered.length, sessions: filtered.slice(0, limit) });
+  });
+
+  app.post("/api/v1/sessions/:sessionId/compact", async (c) => {
+    deps.onActivity?.();
+    const sessionId = parseDecodedParam(c, "sessionId");
+    const controller = deps.sessionRegistry.get(sessionId);
+    if (!controller) {
+      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
+    }
+    const maybeCompact = (controller as { compactContext?: () => Promise<unknown> }).compactContext;
+    if (typeof maybeCompact !== "function") {
+      return c.json(
+        {
+          ok: false,
+          errorCode: "NOT_IMPLEMENTED",
+          error: "Context compaction is not implemented on this controller.",
+          sessionId,
+        },
+        501,
+      );
+    }
+    const result = await maybeCompact.call(controller);
+    return c.json({ ok: true, sessionId, result: result ?? null });
   });
 
   app.get("/api/v1/sessions/:sessionId", async (c) => {
@@ -174,102 +507,84 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   app.post("/api/v1/sessions/send", jsonValidator(ChatSendSchema), async (c) => {
     deps.onActivity?.();
     const req = c.req.valid("json");
-    const plugin = deps.pluginRegistry.getPlugin(req.pluginId);
-    if (!plugin) {
-      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${req.pluginId}' not found`);
-    }
     const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
-    const settings = await deps.settingsStore.load();
-    const piCfg = resolvePiModelConfig(settings);
-    const skyCfg = resolveSkydiveModelConfig(settings);
-    const resolvedSky = resolveLlmEndpoint(skyCfg);
-    const ep = deps.getServerEndpoint();
-    const ospBaseUrl = `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
-    const skills = await deps.pluginRegistry.getPluginSkills(req.pluginId);
-    const firstSkillDir = skills.find((s) => s.sourcePath)?.sourcePath;
-
-    const controller = deps.sessionRegistry.getOrCreate({
-      sessionId,
+    const { controller } = await ensureDeviceController({
       pluginId: req.pluginId,
       deviceId: req.deviceId,
-      platform: "unknown",
-      cwd: deps.paths.dataRoot,
-      sessionDir: deps.paths.piSessionsDir,
-      mediaRoot: deps.paths.chatMediaDir,
-      port: plugin,
-      toolDispatcher: deps.toolDispatcher,
-      llmConfig: piCfg,
-      thinkingLevel: piCfg.thinkingLevel,
+      sessionId,
       interactionMode: req.interactionMode,
-      hostEnv: process.env,
-      getPluginSkills: (pid) => {
-        if (pid !== req.pluginId) return null;
-        return {
-          pluginId: req.pluginId,
-          skillsDir: firstSkillDir ? firstSkillDir.replace(/[/\\][^/\\]+[/\\]SKILL\.md$/i, "") : undefined,
-          skills: skills.filter((s) => !s.sourcePath).map((s) => ({ name: s.name, markdown: s.markdown })),
-        };
-      },
-      runSkydive: async (input, signal, onProgress) =>
-        runSkydiveCase({
-          ...input,
-          pluginId: req.pluginId,
-          deviceId: req.deviceId,
-          platform: "unknown",
-          runsDir: deps.paths.runsDir,
-          repoRoot: deps.repoRoot,
-          ospBaseUrl,
-          ospToken: ep.token,
-          llm: {
-            baseUrl: resolvedSky.baseUrl,
-            model: resolvedSky.model,
-            apiKey: resolvedSky.apiKey,
-            dialect: skyCfg.dialect,
-            statefulKvCache: resolvedSky.statefulKvCache,
-          },
-          baseEnv: process.env,
-          minFreeBytes: settings.storage.minFreeBytes,
-          maxRuns: settings.storage.maxRuns,
-          maxBytes: settings.storage.maxBytes,
-          childRegistry: deps.childRegistryHook,
-          signal,
-          onProgress: onProgress
-            ? (u) => onProgress(u.text, u.stageIndex, u.stageTotal, u.phase)
-            : undefined,
-        }),
-      getDefaultSkydiveConfig: () => ({
-        runsDir: deps.paths.runsDir,
-        repoRoot: deps.repoRoot,
-        ospBaseUrl,
-        ospToken: ep.token,
-        llm: {
-          baseUrl: resolvedSky.baseUrl,
-          model: resolvedSky.model,
-          apiKey: resolvedSky.apiKey,
-          dialect: skyCfg.dialect,
-          statefulKvCache: resolvedSky.statefulKvCache,
-        },
-        baseEnv: process.env,
-      }),
     });
+    const images = req.images?.length
+      ? await persistPromptImages(deps.paths.chatMediaDir, sessionId, req.images)
+      : undefined;
 
     void controller
-      .enqueueTurn({ prompt: req.prompt, interactionMode: req.interactionMode })
+      .enqueueTurn({
+        prompt: req.prompt,
+        ...(images?.length ? { images } : {}),
+        interactionMode: req.interactionMode,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
+      })
       .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.onChatEvent?.(
+          {
+            type: "session_error",
+            pluginId: req.pluginId,
+            deviceId: req.deviceId,
+            sessionId,
+            error: msg,
+          },
+          { pluginId: req.pluginId, deviceId: req.deviceId, sessionId },
+        );
         deps.onTaskEvent?.({
-          type: "session_error",
-          sessionId,
-          error: err instanceof Error ? err.message : String(err),
+          type: "log",
+          category: "session",
+          level: "error",
+          message: `${req.pluginId}/${req.deviceId}: ${msg}`,
+          timestamp: toIsoTimestampUtc(Date.now()),
         });
       });
     return c.json({ ok: true, sessionId, interactionMode: req.interactionMode }, 202);
+  });
+
+  app.post("/api/v1/sessions/:sessionId/ask-user", jsonValidator(AskUserAnswerSchema), (c) => {
+    deps.onActivity?.();
+    const sessionId = parseDecodedParam(c, "sessionId");
+    const body = c.req.valid("json");
+    const controller = deps.sessionRegistry.get(sessionId);
+    if (!controller) {
+      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
+    }
+    const resolved = controller.resolveAskUser(body);
+    if (!resolved) {
+      throw new HttpRouteError(
+        404,
+        CORE_ERROR_CODES.NOT_FOUND,
+        `No pending ask_user request '${body.requestId}' for session '${sessionId}'`,
+      );
+    }
+    const cancelled = Boolean(body.cancelled);
+    deps.onChatEvent?.(
+      {
+        pluginId: controller.pluginId,
+        deviceId: controller.deviceId,
+        sessionId,
+        type: "CUSTOM",
+        name: "ask_user_dismiss",
+        value: { requestId: body.requestId, sessionId, cancelled },
+      },
+      { pluginId: controller.pluginId, deviceId: controller.deviceId, sessionId },
+    );
+    return c.json({ ok: true, sessionId, requestId: body.requestId, cancelled });
   });
 
   app.get("/api/v1/tasks", (c) => {
     const pluginId = c.req.query("pluginId")?.trim();
     const deviceId = c.req.query("deviceId")?.trim();
     const taskId = c.req.query("taskId")?.trim();
-    const tasks = [...deps.tasks.values()]
+    const tasks = listAllTasks(deps.tasks)
       .filter((t) => (!pluginId || t.pluginId === pluginId) && (!deviceId || t.deviceId === deviceId) && (!taskId || t.taskId === taskId))
       .map(toTaskSnapshot);
     return c.json({ ok: true, count: tasks.length, tasks });
@@ -277,7 +592,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
   app.get("/api/v1/tasks/:taskId", (c) => {
     const taskId = parseDecodedParam(c, "taskId");
-    const rec = deps.tasks.get(taskId);
+    const rec = getTaskRecord(deps.tasks, taskId);
     if (!rec) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Task '${taskId}' not found`);
     }
@@ -299,6 +614,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "prompt or answer is required");
     }
 
+    const settings = await deps.settingsStore.load();
+    const usePi = settings.usePiHarness || Boolean(req.sessionId) || Boolean(req.answer);
     const taskId = `task-${randomUUID()}`;
     const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
     const abortController = new AbortController();
@@ -307,7 +624,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       pluginId: req.pluginId,
       deviceId: req.deviceId,
       sessionId,
-      prompt,
+      prompt: req.prompt?.trim() ?? (req.answer?.trim() ? `[answer] ${req.answer.trim()}` : ""),
       interactionMode: "non_interactive",
       startedAt: toIsoTimestampUtc(Date.now()),
       abortController,
@@ -322,15 +639,124 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       videoPath: null,
       isTerminal: false,
     };
-    deps.tasks.set(taskId, rec);
+    deps.tasks.running.set(taskId, rec);
 
-    const settings = await deps.settingsStore.load();
+    const publishUpdate = () => {
+      deps.onTaskEvent?.(toControlTaskUpdated(rec, listBusyKeys(deps.tasks)));
+      deps.onChatEvent?.(
+        { type: "task_updated", task: toTaskSnapshot(rec) },
+        { pluginId: rec.pluginId, deviceId: rec.deviceId, sessionId: rec.sessionId },
+      );
+    };
+
+    if (usePi) {
+      const { controller } = await ensureDeviceController({
+        pluginId: req.pluginId,
+        deviceId: req.deviceId,
+        sessionId,
+        interactionMode: "non_interactive",
+      });
+      if (req.answer?.trim() && controller.pendingQuestion) {
+        controller.resolveAskUser({
+          requestId: controller.pendingQuestion.requestId,
+          answer: req.answer.trim(),
+        });
+      }
+      const turnPrompt = req.prompt?.trim() || `User answered: ${req.answer?.trim() ?? ""}`;
+      let needsInput = false;
+      let turnError: string | null = null;
+      const onEvent = (ev: Record<string, unknown>) => {
+        const agui =
+          ev.type === "agui" && ev.event && typeof ev.event === "object"
+            ? (ev.event as Record<string, unknown>)
+            : null;
+        if (ev.type === "needs_input" && ev.pendingQuestion && typeof ev.pendingQuestion === "object") {
+          needsInput = true;
+          rec.status = "needs_input";
+          rec.pendingQuestion = ev.pendingQuestion as AskUserRequest;
+          rec.isTerminal = false;
+        } else if (
+          (ev.type === "CUSTOM" && ev.name === "ask_user" && ev.value && typeof ev.value === "object") ||
+          (agui?.type === "CUSTOM" && agui.name === "ask_user" && agui.value && typeof agui.value === "object")
+        ) {
+          const val = ((agui ?? ev).value as { request?: AskUserRequest }) ?? {};
+          if (val.request) {
+            needsInput = true;
+            rec.status = "needs_input";
+            rec.pendingQuestion = val.request;
+            rec.isTerminal = false;
+          }
+        }
+        if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
+          rec.assistantText = (rec.assistantText ?? "") + ev.delta;
+        } else if (agui?.type === "TEXT_MESSAGE_CONTENT" && typeof agui.delta === "string") {
+          rec.assistantText = (rec.assistantText ?? "") + agui.delta;
+        } else if (ev.type === "turn_end") {
+          if (!rec.assistantText && typeof ev.text === "string" && ev.text) {
+            rec.assistantText = ev.text;
+          }
+          if (typeof ev.error === "string" && ev.error) {
+            turnError = ev.error;
+          }
+        }
+      };
+      const onAbort = () => {
+        void controller.abortActiveTurn();
+      };
+      abortController.signal.addEventListener("abort", onAbort, { once: true });
+      controller.on("event", onEvent);
+      publishUpdate();
+
+      void (async () => {
+        try {
+          await controller.enqueueTurn({
+            prompt: turnPrompt,
+            interactionMode: "non_interactive",
+          });
+          rec.hasWriteAction = controller.writeActionLatched;
+          if (!needsInput && controller.pendingQuestion) {
+            needsInput = true;
+            rec.status = "needs_input";
+            rec.pendingQuestion = controller.pendingQuestion;
+            rec.isTerminal = false;
+          } else if (!needsInput && turnError) {
+            rec.status = "failed";
+            rec.outcome = "fail";
+            rec.error = turnError;
+            rec.isTerminal = true;
+          } else if (!needsInput) {
+            rec.status = abortController.signal.aborted ? "cancelled" : "completed";
+            rec.outcome = abortController.signal.aborted ? "fail" : "pass";
+            rec.isTerminal = true;
+          }
+        } catch (err) {
+          rec.hasWriteAction = controller.writeActionLatched;
+          rec.status = "failed";
+          rec.outcome = "fail";
+          rec.error = err instanceof Error ? err.message : String(err);
+          rec.isTerminal = true;
+        } finally {
+          abortController.signal.removeEventListener("abort", onAbort);
+          controller.off("event", onEvent);
+          deps.tasks.running.delete(taskId);
+          deps.tasks.completed.set(taskId, rec);
+          publishUpdate();
+        }
+      })();
+      return c.json({ ok: true, task: toTaskSnapshot(rec) }, 202);
+    }
+
     const skyCfg = resolveSkydiveModelConfig(settings);
     const resolvedSky = resolveLlmEndpoint(skyCfg);
     const ep = deps.getServerEndpoint();
     const ospBaseUrl = `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
+    const platform = await resolveDevicePlatform(plugin, req.deviceId);
+    publishUpdate();
 
     void (async () => {
+      const releaseTurnLease = deps.onTurnLease
+        ? await deps.onTurnLease(req.pluginId!, req.deviceId!).catch(() => null)
+        : null;
       try {
         const result = await runSkydiveCase({
           runId: taskId,
@@ -341,7 +767,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           ospToken: ep.token,
           pluginId: req.pluginId!,
           deviceId: req.deviceId!,
-          platform: "unknown",
+          platform,
           maxWallSec: req.timeoutSec,
           llm: {
             baseUrl: resolvedSky.baseUrl,
@@ -350,7 +776,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             dialect: skyCfg.dialect,
             statefulKvCache: resolvedSky.statefulKvCache,
           },
-          baseEnv: process.env,
+          baseEnv: deps.hostEnv,
           minFreeBytes: settings.storage.minFreeBytes,
           maxRuns: settings.storage.maxRuns,
           maxBytes: settings.storage.maxBytes,
@@ -371,22 +797,48 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         rec.error = err instanceof Error ? err.message : String(err);
         rec.isTerminal = true;
       } finally {
-        deps.onTaskEvent?.({ type: "task_updated", task: toTaskSnapshot(rec) });
+        deps.tasks.running.delete(taskId);
+        deps.tasks.completed.set(taskId, rec);
+        void releaseTurnLease?.();
+        publishUpdate();
       }
     })();
 
     return c.json({ ok: true, task: toTaskSnapshot(rec) }, 202);
   });
 
-  app.post("/api/v1/tasks/stop", jsonValidator(StopTaskSchema), (c) => {
-    const { pluginId, deviceId } = c.req.valid("json");
-    let wasRunning = false;
-    for (const rec of deps.tasks.values()) {
-      if (!rec.isTerminal && rec.pluginId === pluginId && rec.deviceId === deviceId) {
+  app.post("/api/v1/tasks/stop", jsonValidator(StopTaskSchema), async (c) => {
+    const { pluginId, deviceId, sessionId } = c.req.valid("json");
+    let abortedTasks = 0;
+    for (const rec of deps.tasks.running.values()) {
+      if (rec.isTerminal) continue;
+      const matchesSession = Boolean(sessionId && rec.sessionId === sessionId);
+      const matchesDevice = Boolean(pluginId && deviceId && rec.pluginId === pluginId && rec.deviceId === deviceId);
+      if (matchesSession || matchesDevice) {
         rec.abortController.abort();
-        wasRunning = true;
+        abortedTasks += 1;
       }
     }
-    return c.json({ ok: true, pluginId, deviceId, wasRunning });
+    const aborts: Promise<void>[] = [];
+    for (const ctrl of deps.sessionRegistry.list()) {
+      const matchesSession = Boolean(sessionId && ctrl.sessionId === sessionId);
+      const matchesDevice = Boolean(pluginId && deviceId && ctrl.pluginId === pluginId && ctrl.deviceId === deviceId);
+      if ((matchesSession || matchesDevice) && ctrl.isTurnActive) {
+        aborts.push(ctrl.abortActiveTurn().catch(() => {}));
+      }
+    }
+    if (aborts.length) await Promise.allSettled(aborts);
+    const abortedSessions = aborts.length;
+    const abortedCount = abortedTasks + abortedSessions;
+    return c.json({
+      ok: true,
+      pluginId: pluginId ?? null,
+      deviceId: deviceId ?? null,
+      sessionId: sessionId ?? null,
+      wasRunning: abortedCount > 0,
+      abortedTasks,
+      abortedSessions,
+      abortedCount,
+    });
   });
 }

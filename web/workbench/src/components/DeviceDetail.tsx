@@ -1,35 +1,204 @@
-import { useCallback, useState } from "react";
-import { ArrowLeft, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { ChatApp } from "../chat/index.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
-import { PlatformBadge } from "./BrandLogo.tsx";
-import { ChatPanel } from "./ChatPanel.tsx";
+import { BrowserStageCard, type BrowserStageAction } from "./BrowserStageCard.tsx";
+import { DeviceDetailTopbar, type DetailTab } from "./DeviceDetailTopbar.tsx";
 import { DeviceToolsPane } from "./DeviceToolsPane.tsx";
+import { DiveHUD, deriveDiveHUDState } from "./DiveHUD.tsx";
 import { LiveViewportCanvas } from "./LiveViewportCanvas.tsx";
-import { MacDialog, MacSegmentedControl, MacTooltip } from "./ui/MacPrimitives.tsx";
+import type { SessionDrawerItem } from "./SessionDrawerPopover.tsx";
+import { MacDialog } from "./ui/MacPrimitives.tsx";
+
+function readInitialSessionIdFromHash(): string | null {
+  if (typeof window === "undefined") return null;
+  const queryIdx = window.location.hash.indexOf("?");
+  if (queryIdx < 0) return null;
+  const sid = new URLSearchParams(window.location.hash.slice(queryIdx + 1)).get("sessionId");
+  return sid && sid.trim() ? sid.trim() : null;
+}
+
+function updateHashSessionId(pluginId: string, deviceId: string, sessionId: string | null): void {
+  if (typeof window === "undefined") return;
+  const base = `#/devices/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}`;
+  const next = sessionId ? `${base}?sessionId=${encodeURIComponent(sessionId)}` : base;
+  if (window.location.hash !== next) {
+    window.history.replaceState(null, "", next);
+  }
+}
 
 export function DeviceDetail({
   pluginId,
   deviceId,
+  initialSessionId,
 }: {
   readonly pluginId: string;
   readonly deviceId: string;
+  readonly initialSessionId?: string;
 }) {
   const { t } = useTranslation();
   const { devices, navigate, refreshDevicesAndPlugins, addToast } = useWorkbenchStore();
   const device = devices.find((d) => d.pluginId === pluginId && d.id === deviceId) ?? null;
 
-  const [tab, setTab] = useState<"ai" | "tools">("ai");
+  const defaultSplitRatio =
+    device && (device.pluginId === "chrome-cdp" || device.pluginId === "vnc-remote-desktop" || device.platform.toLowerCase() === "web" || device.platform.toLowerCase() === "desktop")
+      ? 0.6
+      : 0.44;
+  const [activeDetailTab, setActiveDetailTab] = useState<DetailTab>("ai");
+  const [browserSplitRatio, setBrowserSplitRatio] = useState(defaultSplitRatio);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [generation, setGeneration] = useState<number | null>(null);
-  const [currentUrl, setCurrentUrl] = useState<string | null>(null);
+  const [currentUrl, setCurrentUrl] = useState<string>(() =>
+    typeof device?.meta?.currentUrl === "string" ? device.meta.currentUrl : "",
+  );
+  const [urlDraft, setUrlDraft] = useState<string>("");
+  const [runStatus, setRunStatus] = useState<"idle" | "running" | "needs_input" | "error">("idle");
+  const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(
+    () => initialSessionId?.trim() || readInitialSessionIdFromHash(),
+  );
+  const [chatResetNonce, setChatResetNonce] = useState(0);
+  const [deviceSessions, setDeviceSessions] = useState<SessionDrawerItem[]>([]);
+  const [skillInsertToken, setSkillInsertToken] = useState<{ readonly id: number; readonly text: string } | null>(null);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const skillSeqRef = useRef(0);
+  const userRequestedNewSessionRef = useRef(false);
+  const initialSessionCheckedRef = useRef(false);
+
+  useEffect(() => () => dragCleanupRef.current?.(), []);
+
+  const refreshDeviceSessions = useCallback(async () => {
+    try {
+      const qs = new URLSearchParams({ pluginId, deviceId, limit: "100" });
+      const res = await fetch(`/api/v1/sessions?${qs.toString()}`, { credentials: "same-origin" });
+      if (!res.ok) return;
+      const data = (await res.json()) as { sessions?: SessionDrawerItem[] };
+      const list = Array.isArray(data.sessions) ? data.sessions : [];
+      setDeviceSessions(list);
+      if (!initialSessionCheckedRef.current) {
+        initialSessionCheckedRef.current = true;
+        if (!initialSessionId && !readInitialSessionIdFromHash() && !userRequestedNewSessionRef.current && list.length > 0) {
+          const firstId = list[0]?.sessionId;
+          if (firstId) {
+            setActiveSessionId((prev) => {
+              if (prev !== null || userRequestedNewSessionRef.current) return prev;
+              updateHashSessionId(pluginId, deviceId, firstId);
+              return firstId;
+            });
+          }
+        }
+      }
+    } catch {
+      /* ignore transient fetch errors */
+    }
+  }, [pluginId, deviceId, initialSessionId]);
+
+  useEffect(() => {
+    void refreshDeviceSessions();
+  }, [refreshDeviceSessions]);
+
+  useEffect(() => {
+    const metaUrl = typeof device?.meta?.currentUrl === "string" ? device.meta.currentUrl.trim() : "";
+    if (!metaUrl) return;
+    setCurrentUrl((prev) => (prev.trim() ? prev : metaUrl));
+  }, [device?.meta?.currentUrl]);
+
+  useEffect(() => {
+    const clean = currentUrl === "about:blank" ? "" : currentUrl;
+    setUrlDraft(clean);
+  }, [currentUrl]);
 
   const handleGeneration = useCallback((gen: number, url?: string) => {
     setGeneration(gen);
     if (url !== undefined) setCurrentUrl(url);
   }, []);
+
+  const handleRunStatusChange = useCallback((status: "idle" | "running" | "needs_input" | "error") => {
+    setRunStatus(status);
+    setRunStartedAtMs((prev) => (status === "running" || status === "needs_input" ? (prev ?? Date.now()) : null));
+  }, []);
+
+  const handleOpenReport = useCallback(
+    (runId: string) => {
+      navigate({ page: "reports", reportId: runId });
+    },
+    [navigate],
+  );
+
+  const handleSessionChange = useCallback(
+    (nextSessionId: string | null) => {
+      if (nextSessionId) userRequestedNewSessionRef.current = false;
+      setActiveSessionId(nextSessionId);
+      if (nextSessionId) {
+        updateHashSessionId(pluginId, deviceId, nextSessionId);
+        void refreshDeviceSessions();
+      }
+    },
+    [pluginId, deviceId, refreshDeviceSessions],
+  );
+
+  const handleSwitchSession = useCallback(
+    (nextSessionId: string) => {
+      userRequestedNewSessionRef.current = false;
+      setActiveDetailTab("ai");
+      if (nextSessionId === activeSessionId) return;
+      setActiveSessionId(nextSessionId);
+      updateHashSessionId(pluginId, deviceId, nextSessionId);
+      setChatResetNonce((n) => n + 1);
+    },
+    [activeSessionId, pluginId, deviceId],
+  );
+
+  const handleNewSession = useCallback(() => {
+    userRequestedNewSessionRef.current = true;
+    setActiveDetailTab("ai");
+    setActiveSessionId(null);
+    updateHashSessionId(pluginId, deviceId, null);
+    setChatResetNonce((n) => n + 1);
+  }, [pluginId, deviceId]);
+
+  const handleOpenHistory = useCallback(
+    (sessionId?: string) => {
+      navigate({ page: "history", ...(sessionId ? { sessionId } : {}) });
+    },
+    [navigate],
+  );
+
+  const handleInsertSkill = useCallback((skillName: string) => {
+    setActiveDetailTab("ai");
+    skillSeqRef.current += 1;
+    setSkillInsertToken({ id: skillSeqRef.current, text: `/skill:${skillName} ` });
+  }, []);
+
+  const handleStopAI = useCallback(() => {
+    void fetch("/api/v1/tasks/stop", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pluginId, deviceId }),
+    }).catch(() => {});
+  }, [pluginId, deviceId]);
+
+  const hudState = useMemo(
+    () =>
+      deriveDiveHUDState(
+        {
+          isRunning: runStatus === "running" || runStatus === "needs_input",
+          hasPendingQuestion: runStatus === "needs_input",
+          activeTurnPhase: runStatus === "running" ? "automating" : undefined,
+          startedAtMs: runStartedAtMs,
+        },
+        runStartedAtMs,
+        (key, fallback, options) => t(key, fallback, options),
+      ),
+    [runStatus, runStartedAtMs, t],
+  );
 
   const handleRemove = async () => {
     if (!device || removing) return;
@@ -37,114 +206,256 @@ export function DeviceDetail({
     try {
       await coreApi.deleteDeviceInstance(device.pluginId, device.id);
       await refreshDevicesAndPlugins();
-      addToast("success", t("devices.removeSuccess"));
+      addToast("success", t("devices.removeSuccess", "Device removed"));
       setConfirmRemove(false);
       navigate({ page: "devices" });
     } catch (err) {
       if (err instanceof ApiError && err.errorCode) {
         addToast("error", t(`errors.${err.errorCode}`, { defaultValue: err.message }));
       } else {
-        addToast("error", err instanceof Error ? err.message : t("devices.removeFailed"));
+        addToast("error", err instanceof Error ? err.message : t("devices.removeFailed", "Failed to remove device"));
       }
     } finally {
       setRemoving(false);
     }
   };
 
+  const navigateUrl = async (raw: string) => {
+    if (!device) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    setUrlDraft(normalized);
+    try {
+      await coreApi.invokeDeviceTool(
+        device.pluginId,
+        device.id,
+        device.pluginId,
+        "navigate",
+        { url: normalized },
+        generation ?? undefined,
+      );
+      setCurrentUrl(normalized);
+    } catch (err) {
+      addToast("error", err instanceof Error ? err.message : t("tools.failed", "Navigation failed"));
+    }
+  };
+
+  const handleBrowserAction = (action: BrowserStageAction) => {
+    if (!device) return;
+    if (action === "delete") {
+      setConfirmRemove(true);
+      return;
+    }
+    const keyMap = {
+      back: { type: "system_key" as const, key: "back" as const },
+      forward: { type: "key" as const, key: "ArrowRight", modifiers: ["alt" as const] },
+      reload: { type: "key" as const, key: "r", modifiers: ["ctrl" as const] },
+    };
+    void coreApi
+      .sendDeviceInput(device.pluginId, device.id, [keyMap[action]], generation ?? undefined)
+      .catch((err) => addToast("error", err instanceof Error ? err.message : t("tools.failed", "Action failed")));
+  };
+
+  const handleBrowserResize = (preset: string, rect: { width: number; height: number }) => {
+    if (!device) return;
+    const target =
+      preset === "1920x1080"
+        ? { width: 1920, height: 1080 }
+        : preset === "2560x1440"
+          ? { width: 2560, height: 1440 }
+          : {
+              width: Math.max(640, Math.min(3840, Math.round(rect.width / 2) * 2)),
+              height: Math.max(360, Math.min(2160, Math.round(rect.height / 2) * 2)),
+            };
+    void coreApi
+      .sendDeviceInput(device.pluginId, device.id, [{ type: "resize", ...target }], generation ?? undefined)
+      .then(() => refreshDevicesAndPlugins())
+      .catch((err) => addToast("error", err instanceof Error ? err.message : t("viewport.resizeFailed", "Resize failed")));
+  };
+
+  const handleSaveScreenshot = useCallback(
+    (blob?: Blob | null) => {
+      if (!blob || !device) {
+        addToast("error", t("viewport.screenshotFailed", "Screenshot failed"));
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement("a"), {
+        href: url,
+        download: `${device.id}-${Date.now()}.jpg`,
+      });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      addToast("success", t("viewport.screenshotSaved", "Screenshot saved"));
+    },
+    [device, addToast, t],
+  );
+
+  const startSplitDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    dragCleanupRef.current?.();
+    const startX = e.clientX;
+    const startVal = browserSplitRatio;
+    const totalW = containerRef.current?.getBoundingClientRect().width || 1200;
+    const el = e.currentTarget;
+    const pid = e.pointerId;
+    setIsDraggingSplit(true);
+    try {
+      el.setPointerCapture(pid);
+    } catch {}
+    const onMove = (ev: PointerEvent) => {
+      setBrowserSplitRatio(Math.max(0.36, Math.min(0.68, startVal + (ev.clientX - startX) / totalW)));
+    };
+    const cleanup = () => {
+      setIsDraggingSplit(false);
+      window.removeEventListener("pointermove", onMove);
+      for (const evt of ["pointerup", "pointercancel", "blur"] as const) window.removeEventListener(evt, cleanup);
+      try {
+        if (el.hasPointerCapture(pid)) el.releasePointerCapture(pid);
+      } catch {}
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+    };
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    for (const evt of ["pointerup", "pointercancel", "blur"] as const) window.addEventListener(evt, cleanup);
+  };
+
   if (!device) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center gap-3 bg-wb-canvas p-6 text-center">
-        <div className="text-[14px] font-semibold">{t("devices.stateOffline")}</div>
+        <div className="text-[14px] font-semibold">{t("devices.stateOffline", "Device offline")}</div>
         <div className="text-[12px] text-wb-muted wb-mono">{pluginId}/{deviceId}</div>
-        <button type="button" className="wb-pill-btn" onClick={() => navigate({ page: "devices" })}>
+        <button type="button" className="wb-pill-btn active:scale-[0.97]" onClick={() => navigate({ page: "devices" })}>
           <ArrowLeft size={13} />
-          <span>{t("viewport.backToDevices")}</span>
+          <span>{t("viewport.backToDevices", "Back to Devices")}</span>
         </button>
       </div>
     );
   }
 
+  const isBrowser = device.pluginId === "chrome-cdp" || device.platform.toLowerCase() === "web";
+  const isDesktop = device.pluginId === "vnc-remote-desktop" || device.platform.toLowerCase() === "desktop";
+  const renderHUD = () =>
+    hudState.isActive ? (
+      <DiveHUD
+        intentText={hudState.intentText}
+        actionText={hudState.actionText}
+        isActive={hudState.isActive}
+        startedAtMs={hudState.startedAtMs}
+        onStop={handleStopAI}
+      />
+    ) : undefined;
+
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-wb-canvas">
-      <header className="h-[46px] px-3 flex items-center justify-between gap-2 shrink-0 border-b-[0.5px] border-wb-sep bg-wb-bar">
-        <div className="flex items-center gap-2 min-w-0">
-          <MacTooltip content={t("viewport.backToDevices")}>
-            <button
-              type="button"
-              className="wb-pill-btn is-icon-only"
-              onClick={() => navigate({ page: "devices" })}
-              aria-label={t("viewport.backToDevices")}
-            >
-              <ArrowLeft size={13} />
-            </button>
-          </MacTooltip>
-          <PlatformBadge platform={device.platform} />
-          <div className="min-w-0">
-            <div className="text-[13px] font-semibold truncate">{device.name}</div>
-            <div className="text-[10.5px] text-wb-muted wb-mono truncate">
-              {device.pluginId}/{device.id}
-              {currentUrl ? ` · ${currentUrl}` : ""}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <MacSegmentedControl
-            value={tab}
-            onValueChange={setTab}
-            ariaLabel={t("viewport.tabAutomation")}
-            options={[
-              { value: "ai", label: t("viewport.tabAutomation") },
-              { value: "tools", label: t("viewport.tabTools") },
-            ]}
+    <div ref={containerRef} className="wb-detail-layout flex-1 min-h-0 flex overflow-hidden bg-wb-canvas">
+      <div
+        className="flex flex-col h-full min-w-[320px] shrink-0 overflow-hidden bg-wb-canvas"
+        style={{ width: `${Math.round(browserSplitRatio * 100)}%` }}
+      >
+        {isBrowser ? (
+          <BrowserStageCard
+            device={device}
+            currentUrl={currentUrl}
+            urlDraft={urlDraft}
+            isWideCanvas={browserSplitRatio >= 0.62}
+            isAIActive={hudState.isActive}
+            diveHUD={renderHUD()}
+            onUrlDraftChange={setUrlDraft}
+            onNavigate={(e: FormEvent) => {
+              e.preventDefault();
+              void navigateUrl(urlDraft);
+            }}
+            onAction={handleBrowserAction}
+            onResizePreset={handleBrowserResize}
+            onToggleWideCanvas={() => setBrowserSplitRatio((r) => (r >= 0.62 ? 0.6 : 0.68))}
+            onGeneration={handleGeneration}
+            onScreenshot={handleSaveScreenshot}
           />
-          {device.deletable === true && (
-            <MacTooltip content={t("devices.deletableHint")}>
-              <button
-                type="button"
-                className="wb-pill-btn is-icon-only is-danger"
-                aria-label={t("common.remove")}
-                onClick={() => setConfirmRemove(true)}
-              >
-                <Trash2 size={13} />
-              </button>
-            </MacTooltip>
-          )}
-        </div>
-      </header>
-
-      <div className="flex-1 min-h-0 grid grid-cols-[minmax(320px,52%)_minmax(320px,1fr)] overflow-hidden">
-        <div className="min-w-0 min-h-0 border-r-[0.5px] border-wb-sep flex flex-col">
+        ) : (
           <LiveViewportCanvas
             device={device}
             generation={generation}
+            variant={isDesktop ? "display" : "phone"}
+            isAIActive={hudState.isActive}
+            diveHUD={renderHUD()}
             onGeneration={handleGeneration}
           />
-        </div>
-        <div className="min-w-0 min-h-0 flex flex-col bg-wb-card overflow-hidden">
-          {tab === "ai" ? (
-            <ChatPanel device={device} />
-          ) : (
-            <DeviceToolsPane device={device} generation={generation} />
-          )}
-        </div>
+        )}
       </div>
+
+      <div
+        className={`wb-split-divider${isDraggingSplit ? " is-dragging" : ""}`}
+        onPointerDown={startSplitDrag}
+        onKeyDown={(e) => {
+          const step = e.shiftKey ? 0.06 : 0.02;
+          if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            setBrowserSplitRatio((r) => Math.max(0.36, Number((r - step).toFixed(3))));
+          } else if (e.key === "ArrowRight") {
+            e.preventDefault();
+            setBrowserSplitRatio((r) => Math.min(0.68, Number((r + step).toFixed(3))));
+          }
+        }}
+        role="separator"
+        tabIndex={0}
+        aria-orientation="vertical"
+        aria-label={t("viewport.resizeSplitPane", "Resize viewport and workspace")}
+        aria-valuemin={36}
+        aria-valuemax={68}
+        aria-valuenow={Math.round(browserSplitRatio * 100)}
+      />
+
+      <section className="wb-right-workspace flex-1 min-w-[320px] min-h-0 flex flex-col bg-wb-card overflow-hidden" aria-label={device.name}>
+        <DeviceDetailTopbar
+          device={device}
+          currentUrl={currentUrl || undefined}
+          activeDetailTab={activeDetailTab}
+          onChangeDetailTab={setActiveDetailTab}
+          onBack={() => navigate({ page: "devices" })}
+          onRequestRemove={device.deletable === true ? () => setConfirmRemove(true) : undefined}
+          sessions={deviceSessions}
+          activeSessionId={activeSessionId ?? ""}
+          onSwitchSession={handleSwitchSession}
+          onOpenHistory={handleOpenHistory}
+          onNewSession={handleNewSession}
+          onInsertSkill={handleInsertSkill}
+        />
+
+        <div className={activeDetailTab === "ai" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
+          <ChatApp
+            key={`chat:${device.pluginId}:${device.id}:${chatResetNonce}`}
+            pluginId={device.pluginId}
+            deviceId={device.id}
+            device={device}
+            sessionId={activeSessionId}
+            onSessionChange={handleSessionChange}
+            onRunStatusChange={handleRunStatusChange}
+            onOpenReport={handleOpenReport}
+            skillInsertToken={skillInsertToken}
+          />
+        </div>
+        <div className={activeDetailTab === "tools" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
+          <DeviceToolsPane device={device} generation={generation} />
+        </div>
+      </section>
 
       <MacDialog
         open={confirmRemove}
         onOpenChange={(open) => {
           if (!open && !removing) setConfirmRemove(false);
         }}
-        title={t("devices.confirmRemoveTitle")}
-        closeAriaLabel={t("common.close")}
+        title={t("devices.confirmRemoveTitle", "Remove device instance?")}
+        closeAriaLabel={t("common.close", "Close")}
         maxWidth={420}
         footer={
           <>
-            <button type="button" className="wb-pill-btn" disabled={removing} onClick={() => setConfirmRemove(false)}>
-              {t("common.cancel")}
+            <button type="button" className="wb-pill-btn active:scale-[0.97]" disabled={removing} onClick={() => setConfirmRemove(false)}>
+              {t("common.cancel", "Cancel")}
             </button>
-            <button type="button" className="wb-pill-btn is-danger" disabled={removing} onClick={() => void handleRemove()}>
-              {removing ? t("common.deleting") : t("common.remove")}
+            <button type="button" className="wb-pill-btn is-danger active:scale-[0.97]" disabled={removing} onClick={() => void handleRemove()}>
+              {removing ? t("common.deleting", "Removing…") : t("common.remove", "Remove")}
             </button>
           </>
         }
@@ -154,6 +465,7 @@ export function DeviceDetail({
             name: device.name,
             pluginId: device.pluginId,
             deviceId: device.id,
+            defaultValue: `Remove ${device.name} (${device.pluginId}/${device.id})? Session history will be kept.`,
           })}
         </p>
       </MacDialog>

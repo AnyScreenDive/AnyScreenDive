@@ -1,15 +1,16 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
   encodeFramePacket,
   encodeSessionPacket,
+  OspPluginError,
   parseGenerationId,
   type DeviceInputEvent,
   type DeviceInputResponse,
   type DeviceScreenshotResponse,
 } from "@anyscreendive/protocol";
 import CDP, { type Client as CdpClient } from "chrome-remote-interface";
+import { execa } from "execa";
 import PQueue from "p-queue";
 import { normalizeBrowserUrl, toUtcIsoSecond, type BrowserInstanceRecord } from "./browser-discovery.ts";
 import {
@@ -22,23 +23,36 @@ import {
   isDebuggablePageUrl,
   listDebuggableTabs,
   nonEmptyStr,
-  OspPluginError,
   pickInitialPageTarget,
   upsertTab,
   type ChromeTabInfo,
 } from "./cdp-targets.ts";
 import { buildLocateElementsJs, buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
-import { clampViewportSize, computeScreencastSize, mapDeviceInputToCdp } from "./input-map.ts";
+import { clampViewportSize, computeScreencastSize, mapDeviceInputToCdp, resolveLocateQueryCoords, type LocateCoordSpace } from "./input-map.ts";
 import { parseImageDimensions } from "./jpeg-size.ts";
 import {
   buildManagedChromeLaunchArgs,
   cleanStaleSingletonLocks,
-  directLoopbackJsonGet,
   isChildAlive,
   probeLiveManagedChrome,
   terminateChildTreeAsync,
+  withCdpTimeout,
   type ManagedChromeRuntime,
+  type ManagedSubprocess,
 } from "./process-safety.ts";
+import {
+  attachReady,
+  beginClosing,
+  beginConnecting,
+  evaluateResizeGuard,
+  finishClosed,
+  patchAttached,
+  releaseToIdle,
+  setConnectingProcess,
+  type AttachedSessionState,
+  type ManagedProcessHandle,
+  type SessionLifecycleState,
+} from "./session-state.ts";
 import {
   normalizeMockRules,
   WebNetworkState,
@@ -48,11 +62,12 @@ import {
 } from "./web-network.ts";
 
 export type { ChromeTabInfo } from "./cdp-targets.ts";
-export { OspPluginError } from "./cdp-targets.ts";
+export { OspPluginError } from "@anyscreendive/protocol";
 
 export interface StreamEventCallbacks {
   readonly onBinaryFrame: (frame: Uint8Array) => void;
   readonly onJsonEvent: (event: Record<string, unknown>) => void;
+  readonly onError?: (code: number, reason: string) => void;
 }
 
 export interface SessionLogger {
@@ -61,17 +76,16 @@ export interface SessionLogger {
   error(msg: string): void;
 }
 
-type SessionState =
-  | { readonly phase: "idle" }
-  | { readonly phase: "starting"; readonly promise: Promise<void> }
-  | { readonly phase: "ready"; readonly cdpPort: number; readonly targetId: string }
-  | { readonly phase: "stopped" };
+type ChromeState = SessionLifecycleState<CdpClient, AsyncDisposableStack, ManagedSubprocess>;
+type ChromeAttached = AttachedSessionState<CdpClient, AsyncDisposableStack, ManagedSubprocess>;
+type ChromeProcess = ManagedProcessHandle<ManagedSubprocess>;
 
 export class ChromeCdpSession {
   readonly record: BrowserInstanceRecord;
   readonly network = new WebNetworkState();
   private readonly logger: SessionLogger;
   private readonly onUrlChanged: (url: string) => void;
+  private readonly onViewportChanged: (width: number, height: number) => Promise<void>;
   private readonly readRuntime: () => Promise<ManagedChromeRuntime | null>;
   private readonly writeRuntime: (runtime: ManagedChromeRuntime | null) => Promise<void>;
   private readonly lifecycleQueue = new PQueue({ concurrency: 1 });
@@ -80,12 +94,7 @@ export class ChromeCdpSession {
   private readonly navWaiters = new Set<{ gen: number; resolve: (url: string | null) => void }>();
   private readonly popupProbing = new Set<string>();
 
-  private state: SessionState = { phase: "idle" };
-  private stack: AsyncDisposableStack | null = null;
-  private proc: ChildProcess | null = null;
-  private client: CdpClient | null = null;
-  private attachedPid = 0;
-  private ownsProcess = false;
+  private state: ChromeState = { phase: "idle" };
   private generation = 0;
   private currentUrl: string;
   private viewportWidth: number;
@@ -96,25 +105,20 @@ export class ChromeCdpSession {
   private readonly quality: number;
   private lastJpeg: Uint8Array | null = null;
   private lastInputAtMs = 0;
-  private screencastRunning = false;
-  private pendingResizeGuard: {
-    readonly prevWidth: number;
-    readonly prevHeight: number;
-    readonly expiresAtMs: number;
-  } | null = null;
   private tabs: ChromeTabInfo[] = [];
-  private fetchEnabled = false;
 
   constructor(opts: {
     record: BrowserInstanceRecord;
     logger: SessionLogger;
     onUrlChanged: (url: string) => void;
+    onViewportChanged: (width: number, height: number) => Promise<void>;
     readRuntime: () => Promise<ManagedChromeRuntime | null>;
     writeRuntime: (runtime: ManagedChromeRuntime | null) => Promise<void>;
   }) {
     this.record = opts.record;
     this.logger = opts.logger;
     this.onUrlChanged = opts.onUrlChanged;
+    this.onViewportChanged = opts.onViewportChanged;
     this.readRuntime = opts.readRuntime;
     this.writeRuntime = opts.writeRuntime;
     this.currentUrl = opts.record.lastURL || "about:blank";
@@ -133,35 +137,53 @@ export class ChromeCdpSession {
   get height(): number { return this.viewportHeight; }
   get encodedWidth(): number { return this.frameWidth; }
   get encodedHeight(): number { return this.frameHeight; }
-  get isReady(): boolean { return this.state.phase === "ready" && this.client !== null; }
-  get cdpPort(): number { return this.state.phase === "ready" ? this.state.cdpPort : 0; }
-  get activeTargetId(): string | null { return this.state.phase === "ready" ? this.state.targetId : null; }
+  get isReady(): boolean { return this.state.phase === "attached"; }
+  get cdpPort(): number { return this.state.phase === "attached" ? this.state.cdpPort : 0; }
+  get activeTargetId(): string | null { return this.state.phase === "attached" ? this.state.targetId : null; }
+
+  private getAttached(): ChromeAttached | null {
+    return this.state.phase === "attached" ? this.state : null;
+  }
+
+  private isCurrentClient(client: CdpClient): boolean {
+    return this.state.phase === "attached" && this.state.client === client;
+  }
 
   async ensureStarted(timeoutMs = 15_000): Promise<void> {
-    if (this.state.phase === "ready" && this.client) return;
-    if (this.state.phase === "stopped") throw new Error("Chrome session has been stopped");
-    if (this.state.phase === "starting") return this.state.promise;
-    const promise = this.lifecycleQueue.add(() => this.startInternal(timeoutMs));
-    this.state = { phase: "starting", promise };
+    if (this.state.phase === "attached") return;
+    if (this.state.phase === "closing" || this.state.phase === "closed") {
+      throw new Error("Chrome session has been stopped");
+    }
+    if (this.state.phase === "connecting") return this.state.promise;
+    let resolveStart!: () => void;
+    let rejectStart!: (err: unknown) => void;
+    const startPromise = new Promise<void>((resolve, reject) => {
+      resolveStart = resolve;
+      rejectStart = reject;
+    });
+    this.state = beginConnecting(this.state, startPromise);
+    void this.lifecycleQueue.add(() => this.startInternal(timeoutMs)).then(resolveStart, rejectStart);
     try {
-      await promise;
+      await startPromise;
     } catch (err) {
-      if (this.state.phase === "starting") this.state = { phase: "idle" };
+      if (this.state.phase === "connecting" && this.state.promise === startPromise) {
+        this.state = releaseToIdle(this.state);
+      }
       throw err;
     }
   }
 
   private async startInternal(timeoutMs: number): Promise<void> {
-    if (this.state.phase === "ready" && this.client) return;
+    if (this.state.phase === "attached" || this.state.phase === "closing" || this.state.phase === "closed") return;
     await fs.mkdir(this.record.userDataDirPath, { recursive: true });
-    let cdpPort = 0;
-    let pid = 0;
+    let procHandle: ChromeProcess;
+    let cdpPort: number;
     const persisted = await this.readRuntime();
     if (persisted && (await probeLiveManagedChrome(persisted))) {
       this.logger.info(`Re-attaching to live Chrome ${this.record.id} (pid=${persisted.pid}, port=${persisted.cdpPort})`);
       cdpPort = persisted.cdpPort;
-      pid = persisted.pid;
-      this.ownsProcess = false;
+      procHandle = { pid: persisted.pid, proc: null, ownership: "reattached" };
+      this.state = setConnectingProcess(this.state, procHandle, cdpPort);
     } else {
       const clean = await cleanStaleSingletonLocks(this.record.userDataDirPath);
       if (!clean.cleaned) {
@@ -170,20 +192,32 @@ export class ChromeCdpSession {
       }
       const launched = await this.spawnManagedChrome(timeoutMs);
       cdpPort = launched.cdpPort;
-      pid = launched.pid;
-      this.ownsProcess = true;
-      await this.writeRuntime({ pid, cdpPort, userDataDir: this.record.userDataDirPath, updatedAt: toUtcIsoSecond(Date.now()) });
+      procHandle = { pid: launched.pid, proc: launched.proc, ownership: "owned" };
+      this.state = setConnectingProcess(this.state, procHandle, cdpPort);
+      await this.writeRuntime({
+        pid: launched.pid,
+        cdpPort,
+        userDataDir: this.record.userDataDirPath,
+        updatedAt: toUtcIsoSecond(Date.now()),
+      });
     }
-    this.attachedPid = pid;
-    const target = await pickInitialPageTarget(cdpPort);
-    await this.attachToTarget(cdpPort, target.targetId, target.url, false);
+    try {
+      const target = await pickInitialPageTarget(cdpPort);
+      await this.attachToTarget(cdpPort, target.targetId, target.url, false, procHandle);
+    } catch (err) {
+      if (procHandle.ownership === "owned" && !this.abortController.signal.aborted) {
+        await this.terminateProcess(procHandle, 1_500);
+        await this.writeRuntime(null).catch(() => {});
+      }
+      throw err;
+    }
     if (this.subscribers.size > 0) await this.startScreencast().catch((err) => this.logger.warn(String(err)));
-    if (this.record.lastURL && this.record.lastURL !== "about:blank" && target.url === "about:blank") {
+    if (this.record.lastURL && this.record.lastURL !== "about:blank" && this.currentUrl === "about:blank") {
       await this.navigate(this.record.lastURL, false).catch((err) => this.logger.warn(String(err)));
     }
   }
 
-  private async spawnManagedChrome(timeoutMs: number): Promise<{ pid: number; cdpPort: number }> {
+  private async spawnManagedChrome(timeoutMs: number): Promise<{ pid: number; cdpPort: number; proc: ManagedSubprocess }> {
     const args = buildManagedChromeLaunchArgs({
       userDataDir: this.record.userDataDirPath,
       profileDirectory: this.record.profileDirectory,
@@ -192,70 +226,117 @@ export class ChromeCdpSession {
       headless: this.record.headless,
       initialUrl: "about:blank",
     });
-    const proc = spawn(this.record.browserPath, args, { stdio: "ignore", detached: process.platform !== "win32" });
-    this.proc = proc;
+    const proc = execa(this.record.browserPath, args, {
+      stdio: "ignore",
+      detached: process.platform !== "win32",
+      reject: false,
+      cleanup: false,
+    });
+    const sub: ManagedSubprocess = proc;
+    this.state = setConnectingProcess(this.state, { pid: proc.pid ?? 0, proc: sub, ownership: "owned" }, null);
     let spawnError: Error | null = null;
     let exited = false;
-    proc.once("error", (err) => { spawnError = err; exited = true; });
-    proc.once("exit", () => { exited = true; });
+    void proc.then(
+      (res) => {
+        exited = true;
+        if (res.failed && res.isCanceled === false && !res.exitCode && res.cause instanceof Error) {
+          spawnError = res.cause;
+        }
+      },
+      (err) => {
+        spawnError = err instanceof Error ? err : new Error(String(err));
+        exited = true;
+      },
+    );
 
     const portFile = path.join(this.record.userDataDirPath, "DevToolsActivePort");
     const deadline = Date.now() + Math.max(3_000, timeoutMs);
     while (Date.now() < deadline) {
-      if (this.abortController.signal.aborted) throw new Error("Chrome launch aborted");
+      if (this.abortController.signal.aborted) {
+        await terminateChildTreeAsync(sub, process.platform, 1_500);
+        throw new Error("Chrome launch aborted");
+      }
       if (spawnError) throw spawnError;
       if (exited) throw new Error(`Chrome exited before exposing DevToolsActivePort (${this.record.browserPath})`);
       try {
         const port = Number((await fs.readFile(portFile, "utf8")).split(/\r?\n/)[0]?.trim());
         if (Number.isInteger(port) && port > 0 && port <= 65535) {
-          await directLoopbackJsonGet(`http://127.0.0.1:${port}/json/version`, 1_500);
-          return { pid: proc.pid ?? 0, cdpPort: port };
+          await withCdpTimeout(CDP.Version({ host: "127.0.0.1", port }), 1_500, "CDP.Version");
+          return { pid: proc.pid ?? 0, cdpPort: port, proc: sub };
         }
       } catch {}
       await abortableDelay(100, this.abortController.signal);
     }
-    await terminateChildTreeAsync(proc, process.platform, 1_500);
-    this.proc = null;
+    await terminateChildTreeAsync(sub, process.platform, 1_500);
     throw new Error(`Timed out waiting for Chrome DevToolsActivePort after ${timeoutMs}ms`);
   }
 
-  private async attachToTarget(cdpPort: number, targetId: string, targetUrl: string, isSwitch: boolean): Promise<void> {
-    await this.disposeClientStack();
-    const stack = new AsyncDisposableStack();
-    const client = await CDP({ host: "127.0.0.1", port: cdpPort, target: targetId, local: true });
-    stack.defer(async () => { await client.close().catch(() => {}); });
-    this.stack = stack;
-    this.client = client;
-    this.state = { phase: "ready", cdpPort, targetId };
-    this.fetchEnabled = false;
-    this.screencastRunning = false;
-    if (isSwitch) {
-      this.generation += 1;
-      this.network.clearInflight();
-    } else if (this.generation === 0) {
-      this.generation = 1;
+  private async attachToTarget(
+    cdpPort: number,
+    targetId: string,
+    targetUrl: string,
+    isSwitch: boolean,
+    processOverride?: ChromeProcess,
+  ): Promise<void> {
+    if (this.abortController.signal.aborted || this.state.phase === "closing" || this.state.phase === "closed") return;
+    const procHandle =
+      processOverride ??
+      (this.state.phase === "attached" || this.state.phase === "connecting" ? this.state.process : null);
+    if (!procHandle) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "No managed Chrome process available" });
+    const previousStack = this.state.phase === "attached" ? this.state.stack : null;
+    let resolveAttach = (): void => {};
+    if (this.state.phase !== "connecting") {
+      const attachPromise = new Promise<void>((resolve) => { resolveAttach = resolve; });
+      this.state = beginConnecting(this.state, attachPromise, { process: procHandle, cdpPort });
+    } else {
+      this.state = setConnectingProcess(this.state, procHandle, cdpPort);
     }
-    this.wireClientEvents(client, cdpPort, targetId);
-    await Promise.allSettled([
-      client.Page.enable(),
-      client.Runtime.enable(),
-      client.Network.enable({}),
-      client.Target.setDiscoverTargets({ discover: true }),
-      client.Emulation.setDeviceMetricsOverride({
-        width: this.viewportWidth,
-        height: this.viewportHeight,
-        deviceScaleFactor: this.deviceScaleFactor,
-        mobile: false,
-      }),
-    ]);
-    await this.syncFetchInterception();
-    const list = await listDebuggableTabs(cdpPort, targetId);
-    if (list) this.tabs = list;
-    if (targetUrl) this.applyUrl(targetUrl);
-    if (isSwitch) {
-      this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
-      this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
-      if (this.subscribers.size > 0) await this.startScreencast().catch(() => {});
+    try {
+      if (previousStack) await previousStack.disposeAsync().catch(() => {});
+      let client: CdpClient;
+      try {
+        client = await CDP({ host: "127.0.0.1", port: cdpPort, target: targetId, local: true });
+      } catch (err) {
+        if (this.state.phase === "connecting" && isSwitch) this.state = releaseToIdle(this.state);
+        throw err;
+      }
+      if (this.abortController.signal.aborted || this.state.phase !== "connecting") {
+        await client.close().catch(() => {});
+        return;
+      }
+      const stack = new AsyncDisposableStack();
+      stack.defer(async () => { await client.close().catch(() => {}); });
+      this.state = attachReady(this.state, { cdpPort, targetId, client, stack, process: procHandle });
+      if (isSwitch) {
+        this.generation += 1;
+        this.network.clearInflight();
+      } else if (this.generation === 0) {
+        this.generation = 1;
+      }
+      this.wireClientEvents(client, cdpPort, targetId);
+      await Promise.allSettled([
+        client.Page.enable(),
+        client.Runtime.enable(),
+        client.Network.enable({}),
+        client.Target.setDiscoverTargets({ discover: true }),
+        client.Emulation.setDeviceMetricsOverride({
+          width: this.viewportWidth,
+          height: this.viewportHeight,
+          deviceScaleFactor: this.deviceScaleFactor,
+          mobile: false,
+        }),
+      ]);
+      await this.syncFetchInterception();
+      const list = await listDebuggableTabs(cdpPort, targetId);
+      if (list) this.tabs = list;
+      if (targetUrl) this.applyUrl(targetUrl);
+      if (isSwitch) {
+        this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
+        this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
+        if (this.subscribers.size > 0) await this.startScreencast().catch(() => {});
+      }
+    } finally {
+      resolveAttach();
     }
   }
 
@@ -264,17 +345,19 @@ export class ChromeCdpSession {
       client.on(event, (params: object) => fn(params as Record<string, unknown>));
     };
     on("Page.screencastFrame", (params) => {
-      if (typeof params.sessionId === "number" && this.client === client && this.screencastRunning) {
+      if (typeof params.sessionId === "number" && this.state.phase === "attached" && this.state.client === client && this.state.screencast === "running") {
         void client.Page.screencastFrameAck({ sessionId: params.sessionId }).catch(() => {});
       }
       const data = nonEmptyStr(params.data);
       if (!data) return;
       const buf = Buffer.from(data, "base64");
       const dims = parseImageDimensions(buf);
-      if (this.pendingResizeGuard) {
-        const g = this.pendingResizeGuard;
-        if (dims && dims.width === g.prevWidth && dims.height === g.prevHeight && Date.now() < g.expiresAtMs) return;
-        this.pendingResizeGuard = null;
+      if (this.state.phase === "attached" && this.state.client === client && this.state.pendingResizeGuard) {
+        const evaluated = evaluateResizeGuard(this.state.pendingResizeGuard, dims, Date.now());
+        if (evaluated.nextGuard !== this.state.pendingResizeGuard) {
+          this.state = patchAttached(this.state, { pendingResizeGuard: evaluated.nextGuard });
+        }
+        if (evaluated.drop) return;
       }
       if (dims && (dims.width !== this.frameWidth || dims.height !== this.frameHeight)) {
         this.frameWidth = dims.width;
@@ -300,7 +383,7 @@ export class ChromeCdpSession {
     on("Network.loadingFinished", (p) => this.network.recordLoadingFinished(p));
     on("Network.loadingFailed", (p) => this.network.recordLoadingFailed(p));
     on("Fetch.requestPaused", (params) => {
-      void handleFetchRequestPaused({ client, params, network: this.network, isCurrentClient: () => this.client === client, signal: this.abortController.signal });
+      void handleFetchRequestPaused({ client, params, network: this.network, isCurrentClient: () => this.isCurrentClient(client), signal: this.abortController.signal });
     });
     const onTarget = (params: Record<string, unknown>) => {
       const info = asRecord(params.targetInfo);
@@ -319,10 +402,10 @@ export class ChromeCdpSession {
       const tid = nonEmptyStr(params.targetId);
       if (!tid) return;
       this.tabs = this.tabs.filter((t) => t.targetId !== tid);
-      if (tid === targetId && this.client === client && this.state.phase === "ready") void this.recoverToSurvivingTarget(cdpPort, tid);
+      if (tid === targetId && this.isCurrentClient(client)) void this.recoverToSurvivingTarget(cdpPort, tid);
     });
     const onLost = () => {
-      if (this.client === client && this.state.phase === "ready") void this.recoverToSurvivingTarget(cdpPort, targetId);
+      if (this.isCurrentClient(client)) void this.recoverToSurvivingTarget(cdpPort, targetId);
     };
     on("Inspector.targetCrashed", onLost);
     on("disconnect", onLost);
@@ -339,7 +422,9 @@ export class ChromeCdpSession {
         const probe = await CDP({ host: "127.0.0.1", port: cdpPort, target: tid, local: true });
         try {
           const res = await probe.Runtime.evaluate({ expression: "document.visibilityState", returnByValue: true });
-          if (res.result?.value === "visible" && this.activeTargetId !== tid && this.state.phase === "ready") await this.switchTab(tid);
+          if (res.result?.value === "visible" && this.activeTargetId !== tid && this.state.phase === "attached") {
+            await this.switchTab(tid);
+          }
         } finally {
           await probe.close().catch(() => {});
         }
@@ -351,17 +436,18 @@ export class ChromeCdpSession {
   }
 
   private async recoverToSurvivingTarget(cdpPort: number, deadTargetId: string): Promise<void> {
-    if (this.state.phase !== "ready") return;
+    if (this.state.phase !== "attached") return;
     await this.lifecycleQueue.add(async () => {
-      if (this.state.phase !== "ready") return;
+      const attached = this.getAttached();
+      if (!attached) return;
       const list = await listDebuggableTabs(cdpPort, null);
       const next = list?.find((t) => t.targetId !== deadTargetId);
       if (next) {
-        await this.attachToTarget(cdpPort, next.targetId, next.url, true).catch(() => {});
+        await this.attachToTarget(cdpPort, next.targetId, next.url, true, attached.process).catch(() => {});
         return;
       }
-      await this.disposeClientStack();
-      this.state = { phase: "idle" };
+      this.state = releaseToIdle(this.state);
+      await attached.stack.disposeAsync().catch(() => {});
     });
   }
 
@@ -400,15 +486,18 @@ export class ChromeCdpSession {
   }
 
   private async syncFetchInterception(): Promise<void> {
-    const client = this.client;
-    if (!client) return;
+    const attached = this.getAttached();
+    if (!attached) return;
     const patterns = this.network.getFetchPatterns();
     if (patterns.length === 0) {
-      if (this.fetchEnabled) { await client.Fetch.disable().catch(() => {}); this.fetchEnabled = false; }
+      if (attached.fetch === "enabled") {
+        await attached.client.Fetch.disable().catch(() => {});
+        if (this.isCurrentClient(attached.client)) this.state = patchAttached(this.state, { fetch: "disabled" });
+      }
       return;
     }
-    await client.Fetch.enable({ patterns });
-    this.fetchEnabled = true;
+    await attached.client.Fetch.enable({ patterns });
+    if (this.isCurrentClient(attached.client)) this.state = patchAttached(this.state, { fetch: "enabled" });
   }
 
   subscribe(callbacks: StreamEventCallbacks): () => void {
@@ -420,7 +509,12 @@ export class ChromeCdpSession {
         if (this.lastJpeg) callbacks.onBinaryFrame(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), this.lastJpeg));
         await this.startScreencast();
       })
-      .catch((err) => this.logger.warn(`Stream start failed for ${this.record.id}: ${String(err)}`));
+      .catch((err) => {
+        const msg = String(err);
+        this.logger.warn(`Stream start failed for ${this.record.id}: ${msg}`);
+        this.subscribers.delete(callbacks);
+        callbacks.onError?.(1011, msg);
+      });
     return () => {
       this.subscribers.delete(callbacks);
       if (this.subscribers.size === 0) void this.stopScreencast();
@@ -436,12 +530,12 @@ export class ChromeCdpSession {
   }
 
   async startScreencast(): Promise<void> {
-    const client = this.client;
-    if (!client || this.screencastRunning) return;
+    const attached = this.getAttached();
+    if (!attached || attached.screencast === "running") return;
     const { maxWidth, maxHeight } = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
-    this.screencastRunning = true;
+    this.state = patchAttached(this.state, { screencast: "running" });
     try {
-      await client.send(
+      await attached.client.send(
         "Page.startScreencast" as Parameters<CdpClient["send"]>[0],
         {
           format: "jpeg",
@@ -453,42 +547,49 @@ export class ChromeCdpSession {
         } as never,
       );
     } catch (err) {
-      this.screencastRunning = false;
+      if (this.isCurrentClient(attached.client)) this.state = patchAttached(this.state, { screencast: "stopped" });
       throw err;
     }
   }
 
   async stopScreencast(): Promise<void> {
-    if (!this.screencastRunning) return;
-    this.screencastRunning = false;
-    await this.client?.Page.stopScreencast().catch(() => {});
+    const attached = this.getAttached();
+    if (!attached || attached.screencast !== "running") return;
+    this.state = patchAttached(this.state, { screencast: "stopped" });
+    await attached.client.Page.stopScreencast().catch(() => {});
   }
 
   async resize(width: number, height: number): Promise<void> {
     await this.ensureStarted();
-    const client = this.client;
-    if (!client) throw new OspPluginError(503, "DEVICE_NOT_READY", "CDP client unavailable", { generation: this.generation });
-    const prevWidth = this.frameWidth;
-    const prevHeight = this.frameHeight;
+    const attached = this.getAttached();
+    if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "CDP client unavailable", generation: this.generation });
+    const prevFrameWidth = this.frameWidth;
+    const prevFrameHeight = this.frameHeight;
     const clamped = clampViewportSize(width, height);
-    this.viewportWidth = clamped.width;
-    this.viewportHeight = clamped.height;
-    const target = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
-    this.frameWidth = target.maxWidth;
-    this.frameHeight = target.maxHeight;
-    this.pendingResizeGuard =
-      prevWidth !== target.maxWidth || prevHeight !== target.maxHeight
-        ? { prevWidth, prevHeight, expiresAtMs: Date.now() + 1_500 }
-        : null;
-    this.lastJpeg = null;
-    await client.Emulation.setDeviceMetricsOverride({
-      width: this.viewportWidth,
-      height: this.viewportHeight,
+    const target = computeScreencastSize(clamped.width, clamped.height, this.deviceScaleFactor);
+    await attached.client.Emulation.setDeviceMetricsOverride({
+      width: clamped.width,
+      height: clamped.height,
       deviceScaleFactor: this.deviceScaleFactor,
       mobile: false,
     });
-    const wasRunning = this.screencastRunning;
+    if (!this.isCurrentClient(attached.client)) return;
+    this.viewportWidth = clamped.width;
+    this.viewportHeight = clamped.height;
+    this.frameWidth = target.maxWidth;
+    this.frameHeight = target.maxHeight;
+    this.generation += 1;
+    const guard =
+      prevFrameWidth !== target.maxWidth || prevFrameHeight !== target.maxHeight
+        ? { prevWidth: prevFrameWidth, prevHeight: prevFrameHeight, expiresAtMs: Date.now() + 1_500 }
+        : null;
+    this.state = patchAttached(this.state, { pendingResizeGuard: guard });
+    this.lastJpeg = null;
+    const wasRunning = this.state.phase === "attached" && this.state.screencast === "running";
     if (wasRunning) await this.stopScreencast();
+    await this.onViewportChanged(this.viewportWidth, this.viewportHeight);
+    if (!this.isCurrentClient(attached.client)) return;
+    this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
     this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, true));
     if (wasRunning || this.subscribers.size > 0) {
       await this.startScreencast().catch((err) => this.logger.warn(`Restart screencast after resize failed: ${String(err)}`));
@@ -504,10 +605,10 @@ export class ChromeCdpSession {
 
   async captureScreenshot(signal?: AbortSignal): Promise<DeviceScreenshotResponse> {
     await this.ensureStarted();
-    if (signal?.aborted) throw new OspPluginError(504, "PLUGIN_TIMEOUT", "Screenshot aborted");
-    const client = this.client;
-    if (!client) throw new OspPluginError(503, "DEVICE_NOT_READY", "Chrome CDP client not connected");
-    const shot = await client.Page.captureScreenshot({ format: "jpeg", quality: this.quality, fromSurface: true });
+    if (signal?.aborted) throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Screenshot aborted" });
+    const attached = this.getAttached();
+    if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "Chrome CDP client not connected" });
+    const shot = await attached.client.Page.captureScreenshot({ format: "jpeg", quality: this.quality, fromSurface: true });
     const buf = Buffer.from(shot.data, "base64");
     const dims = parseImageDimensions(buf);
     this.lastJpeg = buf;
@@ -534,18 +635,18 @@ export class ChromeCdpSession {
   ): Promise<DeviceInputResponse> {
     if (!this.isReady) await this.ensureStarted(2_500);
     if (opts.expectedGeneration !== undefined && opts.expectedGeneration !== this.generation) {
-      throw new OspPluginError(409, "STALE_TARGET_GENERATION", `Expected generation ${opts.expectedGeneration}, active is ${this.generation}`, { generation: this.generation });
+      throw new OspPluginError({ status: 409, errorCode: "STALE_TARGET_GENERATION", message: `Expected generation ${opts.expectedGeneration}, active is ${this.generation}`, generation: this.generation });
     }
-    const client = this.client;
-    if (!client) throw new OspPluginError(503, "DEVICE_NOT_READY", "CDP client unavailable", { generation: this.generation });
+    const attached = this.getAttached();
+    if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "CDP client unavailable", generation: this.generation });
     for (const event of events) {
-      if (opts.signal?.aborted) throw new OspPluginError(504, "PLUGIN_TIMEOUT", "Input aborted before dispatch", { generation: this.generation });
+      if (opts.signal?.aborted) throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted before dispatch", generation: this.generation });
       if (opts.expectedGeneration !== undefined && opts.expectedGeneration !== this.generation) {
-        throw new OspPluginError(409, "STALE_TARGET_GENERATION", "Target generation changed mid-batch", { generation: this.generation });
+        throw new OspPluginError({ status: 409, errorCode: "STALE_TARGET_GENERATION", message: "Target generation changed mid-batch", generation: this.generation });
       }
       if (
         await executeMappedCdpInput(
-          client,
+          attached.client,
           mapDeviceInputToCdp(event, this.viewportWidth, this.viewportHeight),
           opts.signal,
           (w, h) => this.resize(w, h),
@@ -559,13 +660,13 @@ export class ChromeCdpSession {
 
   async navigate(rawUrl: string, reload = false, signal?: AbortSignal): Promise<{ url: string; committed: boolean }> {
     await this.ensureStarted();
-    const client = this.client;
-    if (!client) throw new Error("CDP client unavailable");
+    const attached = this.getAttached();
+    if (!attached) throw new Error("CDP client unavailable");
     const targetUrl = normalizeBrowserUrl(rawUrl) || this.currentUrl;
     const waitCommit = this.waitForNavCommit(this.generation, 15_000, signal);
-    if (reload) await client.Page.reload({ ignoreCache: false });
+    if (reload) await attached.client.Page.reload({ ignoreCache: false });
     else {
-      const nav = await client.Page.navigate({ url: targetUrl });
+      const nav = await attached.client.Page.navigate({ url: targetUrl });
       if (nav.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
     }
     const committedUrl = await waitCommit;
@@ -587,7 +688,7 @@ export class ChromeCdpSession {
     if (!clean) throw new Error("Missing targetId");
     const port = this.cdpPort;
     await this.lifecycleQueue.add(async () => {
-      await directLoopbackJsonGet(`http://127.0.0.1:${port}/json/activate/${encodeURIComponent(clean)}`, 2_500).catch(() => {});
+      await withCdpTimeout(CDP.Activate({ host: "127.0.0.1", port, id: clean }), 2_500, "CDP.Activate").catch(() => {});
       const list = await listDebuggableTabs(port, null);
       const tab = list?.find((t) => t.targetId === clean);
       await this.attachToTarget(port, clean, tab?.url ?? this.currentUrl, true);
@@ -595,28 +696,60 @@ export class ChromeCdpSession {
     return { targetId: clean, generation: this.generation, currentUrl: this.currentUrl };
   }
 
-  async locateElements(opts: { text?: string; x?: number; y?: number; radius?: number; limit?: number }): Promise<LocatedElement[]> {
+  async locateElements(opts: {
+    text?: string;
+    x?: number;
+    y?: number;
+    radius?: number;
+    limit?: number;
+    coordSpace?: LocateCoordSpace;
+  }): Promise<Array<LocatedElement & { nx: number; ny: number; fx: number; fy: number }>> {
     await this.ensureStarted();
-    if (!this.client) throw new Error("CDP client unavailable");
+    const attached = this.getAttached();
+    if (!attached) throw new Error("CDP client unavailable");
     const hasXY = typeof opts.x === "number" && typeof opts.y === "number";
+    const resolved = hasXY
+      ? resolveLocateQueryCoords({
+          x: opts.x!,
+          y: opts.y!,
+          radius: opts.radius ?? 200,
+          viewportWidth: this.viewportWidth,
+          viewportHeight: this.viewportHeight,
+          frameWidth: this.frameWidth,
+          frameHeight: this.frameHeight,
+          coordSpace: opts.coordSpace,
+        })
+      : { cssX: -1, cssY: -1, cssRadius: opts.radius ?? 200 };
     const expr = buildLocateElementsJs({
       query: (opts.text ?? "").trim(),
       hasXY,
-      cssX: hasXY ? opts.x! : -1,
-      cssY: hasXY ? opts.y! : -1,
-      cssRadius: opts.radius ?? 200,
+      cssX: resolved.cssX,
+      cssY: resolved.cssY,
+      cssRadius: resolved.cssRadius,
       scaleX: 1,
       scaleY: 1,
       limit: opts.limit ?? 16,
     });
-    const res = await this.client.Runtime.evaluate({ expression: expr, returnByValue: true });
-    return Array.isArray(res.result?.value) ? (res.result.value as LocatedElement[]) : [];
+    const res = await attached.client.Runtime.evaluate({ expression: expr, returnByValue: true });
+    const raw = Array.isArray(res.result?.value) ? (res.result.value as LocatedElement[]) : [];
+    const vw = Math.max(1, this.viewportWidth);
+    const vh = Math.max(1, this.viewportHeight);
+    const fxScale = this.frameWidth / vw;
+    const fyScale = this.frameHeight / vh;
+    return raw.map((el) => ({
+      ...el,
+      nx: Number((el.cx / vw).toFixed(4)),
+      ny: Number((el.cy / vh).toFixed(4)),
+      fx: Math.round(el.cx * fxScale),
+      fy: Math.round(el.cy * fyScale),
+    }));
   }
 
   async diagnosePageHealth(): Promise<Record<string, unknown>> {
     await this.ensureStarted();
-    if (!this.client) throw new Error("CDP client unavailable");
-    const evalRes = await this.client.Runtime.evaluate({ expression: buildPageStateJs(), returnByValue: true }).catch(() => null);
+    const attached = this.getAttached();
+    if (!attached) throw new Error("CDP client unavailable");
+    const evalRes = await attached.client.Runtime.evaluate({ expression: buildPageStateJs(), returnByValue: true }).catch(() => null);
     const info = (evalRes?.result?.value ?? { href: this.currentUrl, ready: "unknown", len: 0, links: 0, title: "" }) as PageStateSnapshot;
     return buildPageDiagnosticsPayload(info, this.network, this.currentUrl, this.generation);
   }
@@ -630,13 +763,14 @@ export class ChromeCdpSession {
 
   async clearHttpMocks(): Promise<void> {
     this.network.clearMocks();
-    if (this.client) await this.syncFetchInterception();
+    if (this.state.phase === "attached") await this.syncFetchInterception();
   }
 
   async setCookies(cookies: readonly CookieInput[]) {
     await this.ensureStarted();
-    if (!this.client) throw new Error("CDP client unavailable");
-    return applyCookiesViaCdp(this.client, cookies, this.currentUrl !== "about:blank" ? this.currentUrl : "");
+    const attached = this.getAttached();
+    if (!attached) throw new Error("CDP client unavailable");
+    return applyCookiesViaCdp(attached.client, cookies, this.currentUrl !== "about:blank" ? this.currentUrl : "");
   }
 
   async setHeaders(globalHeaders: Record<string, string>, rules: readonly HeaderRule[]) {
@@ -646,28 +780,32 @@ export class ChromeCdpSession {
     return { fetchPatterns: this.network.getFetchPatterns().length };
   }
 
-  private async disposeClientStack(): Promise<void> {
-    this.screencastRunning = false;
-    this.pendingResizeGuard = null;
-    this.client = null;
-    const stack = this.stack;
-    this.stack = null;
-    if (stack) await stack.disposeAsync().catch(() => {});
+  private async terminateProcess(procHandle: ChromeProcess, timeoutMs: number): Promise<void> {
+    if (procHandle.proc && isChildAlive(procHandle.proc, process.platform)) {
+      await terminateChildTreeAsync(procHandle.proc, process.platform, timeoutMs);
+    } else if (!procHandle.proc && procHandle.pid > 1) {
+      try { process.kill(procHandle.pid, "SIGTERM"); } catch {}
+    }
   }
 
   async stop(opts: { killProcess?: boolean } = {}): Promise<void> {
-    if (this.state.phase === "stopped") return;
-    this.state = { phase: "stopped" };
-    this.abortController.abort();
-    for (const w of [...this.navWaiters]) { this.navWaiters.delete(w); w.resolve(null); }
-    await this.disposeClientStack();
-    const shouldKill = opts.killProcess ?? this.ownsProcess;
-    const proc = this.proc;
-    this.proc = null;
-    if (shouldKill && proc && isChildAlive(proc, process.platform)) await terminateChildTreeAsync(proc, process.platform, 2_000);
-    else if (shouldKill && !proc && this.attachedPid > 1) {
-      try { process.kill(this.attachedPid, "SIGTERM"); } catch {}
+    if (this.state.phase === "closed") return;
+    if (this.state.phase === "closing") return this.state.promise;
+    let resolveStop!: () => void;
+    const stopPromise = new Promise<void>((resolve) => { resolveStop = resolve; });
+    const { nextState, stackToDispose, processToHandle } = beginClosing(this.state, stopPromise);
+    this.state = nextState;
+    try {
+      this.abortController.abort();
+      for (const w of [...this.navWaiters]) { this.navWaiters.delete(w); w.resolve(null); }
+      if (stackToDispose) await stackToDispose.disposeAsync().catch(() => {});
+      if (processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
+        await this.terminateProcess(processToHandle, 2_000);
+      }
+      await this.writeRuntime(null).catch(() => {});
+    } finally {
+      this.state = finishClosed(this.state);
+      resolveStop();
     }
-    await this.writeRuntime(null).catch(() => {});
   }
 }

@@ -50,3 +50,32 @@ def test_scroll_span_bounds_and_peak_detector() -> None:
     peaks = det.drain_peaks()
     assert len(peaks) >= 1
     assert peaks[0].top_band_mad > 10.0
+
+
+def test_burst_frame_sampler_and_timeline_selection() -> None:
+    from skydive_ext.engine.temporal_audit import (
+        BurstFrameSampler,
+        frame_gray_thumb,
+        sample_timeline_frames,
+    )
+
+    base = DeviceFrame(b"", 72, 128, seq=1, ts=10.0, rgb=_split_frame((40, 40, 40), (120, 120, 120), seq=1).rgb)
+    mid = DeviceFrame(b"", 72, 128, seq=2, ts=10.3, rgb=_split_frame((250, 250, 250), (120, 120, 120), seq=2).rgb)
+    end = DeviceFrame(b"", 72, 128, seq=3, ts=10.6, rgb=_solid_frame((250, 250, 250), seq=3).rgb)
+    th_mid, th_end = frame_gray_thumb(mid), frame_gray_thumb(end)
+    assert th_mid is not None and th_mid[1] is False
+    assert th_end is not None and th_end[1] is True
+
+    sampler = BurstFrameSampler(max_frames=4, min_interval_ms=100.0)
+    sampler.reset(base)
+    assert sampler.observe(mid, video_time_ms=300.0) is not None
+    assert sampler.observe(end, video_time_ms=600.0) is not None
+    bursts = sampler.flush()
+    assert len(bursts) == 2 and bursts[0].luma_delta > 0.0
+
+    tl = sample_timeline_frames([
+        {"frame": base, "action": "stage_start"},
+        {"frame": mid, "action": "scroll down"},
+        {"frame": end, "action": "stage_settled"},
+    ], max_frames=3)
+    assert len(tl) == 3

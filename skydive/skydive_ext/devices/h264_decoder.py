@@ -7,7 +7,6 @@ import contextlib
 import dataclasses
 import hashlib
 import io
-import struct
 import subprocess
 import threading
 import time
@@ -25,7 +24,6 @@ PROBE_SIZE_BYTES = 32_768
 PRIME_TARGET_BYTES = 36_864
 DEEPSEEK_VISION_PATCH_STRIDE = 42
 _HIGH_PROFILES = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
-_JPEG_SOF = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
 _JPEG_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes | None, bytes, int, int]] = OrderedDict()
 _JPEG_LOCK = threading.Lock()
 _FFMPEG_FPS_CACHE: dict[str, bool] = {}
@@ -137,26 +135,12 @@ def compute_patch_aligned_stream_size(
 
 
 def parse_jpeg_dimensions(jpeg_bytes: bytes) -> tuple[int, int] | None:
-    n = len(jpeg_bytes)
-    if n < 4 or jpeg_bytes[:2] != b"\xff\xd8":
+    """Return ``(width, height)`` for JPEG (or any Pillow-supported image buffer) without pixel decode."""
+    if not jpeg_bytes:
         return None
-    i = 2
-    while i < n and jpeg_bytes[i] == 0xFF:
-        while i < n and jpeg_bytes[i] == 0xFF:
-            i += 1
-        if i >= n or (m := jpeg_bytes[i]) in (0xD9, 0xDA):
-            return None
-        i += 1
-        if m == 0x01 or 0xD0 <= m <= 0xD7:
-            continue
-        if i + 2 > n or (sl := struct.unpack_from(">H", jpeg_bytes, i)[0]) < 2 or i + sl > n:
-            return None
-        if m in _JPEG_SOF:
-            if sl < 7:
-                return None
-            h, w = struct.unpack_from(">HH", jpeg_bytes, i + 3)
-            return (w, h) if w > 0 and h > 0 else None
-        i += sl
+    with contextlib.suppress(Exception), Image.open(io.BytesIO(jpeg_bytes)) as img:
+        w, h = img.size
+        return (int(w), int(h)) if w > 0 and h > 0 else None
     return None
 
 
@@ -179,7 +163,26 @@ def encode_rgb_to_jpeg(
 
 def ensure_jpeg_frame(frame: ScreenFrame, *, max_edge: int = 1470, quality: int = 65) -> ScreenFrame:
     if frame.jpeg_bytes:
-        if (act := parse_jpeg_dimensions(frame.jpeg_bytes)) is not None and act != (int(frame.width), int(frame.height)):
+        raw_bytes = frame.jpeg_bytes
+        is_jpeg = raw_bytes[:2] == b"\xff\xd8" and str(getattr(frame, "mime_type", "image/jpeg") or "image/jpeg").lower() in ("image/jpeg", "image/jpg")
+        act = parse_jpeg_dimensions(raw_bytes) if is_jpeg else None
+        if not is_jpeg or (act is not None and max_edge > 0 and max(act) > max_edge):
+            with contextlib.suppress(Exception), Image.open(io.BytesIO(raw_bytes)) as opened:
+                img = opened.convert("RGB")
+                ow, oh = img.size
+                if max_edge > 0 and (longest := max(ow, oh)) > max_edge:
+                    scale = max_edge / float(longest)
+                    ow, oh = max(2, int(round(ow * scale))), max(2, int(round(oh * scale)))
+                    img = img.resize((ow, oh), Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=max(20, min(95, int(quality))))
+                extra = (
+                    {"rgb": frame.rgb if (isinstance(frame, DeviceFrame) and frame.rgb is not None and len(frame.rgb) == ow * oh * 3) else None, "meta": dict(frame.meta)}
+                    if isinstance(frame, DeviceFrame)
+                    else {}
+                )
+                return dataclasses.replace(frame, jpeg_bytes=buf.getvalue(), width=ow, height=oh, mime_type="image/jpeg", **extra)
+        if act is not None and act != (int(frame.width), int(frame.height)):
             jw, jh = act
             ok_rgb = isinstance(frame, DeviceFrame) and frame.rgb is not None and len(frame.rgb) == jw * jh * 3
             extra = {"rgb": frame.rgb if ok_rgb else None, "meta": dict(frame.meta)} if isinstance(frame, DeviceFrame) else {}

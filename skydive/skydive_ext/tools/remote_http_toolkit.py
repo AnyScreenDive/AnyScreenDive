@@ -70,6 +70,21 @@ class WriteActionLatch:
         return self._latched
 
 
+def _format_tool_params(params: dict[str, Any]) -> str:
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else None
+    required = set(params.get("required") or ()) if isinstance(params.get("required"), list) else set()
+    if props is not None:
+        items = []
+        for k, spec in props.items():
+            typ = spec.get("type", "any") if isinstance(spec, dict) else "any"
+            if isinstance(typ, list):
+                typ = "|".join(str(x) for x in typ)
+            req = "" if k in required else "?"
+            items.append(f"{k}{req}: {typ}")
+        return ", ".join(items)
+    return ", ".join(f"{k}: {v}" if not isinstance(v, dict) else str(k) for k, v in params.items())
+
+
 class RemoteHttpToolkit:
     """Generic OSP v1 HTTP JSON-RPC toolkit supporting per-tool timeouts and write safety."""
 
@@ -162,7 +177,16 @@ class RemoteHttpToolkit:
         return [spec for _, spec in self._tools_by_name.values() if spec.is_setup_tool]
 
     def prompt_instructions(self) -> str:
-        parts = [tk.prompt_instructions for tk in self._toolkits if tk.prompt_instructions]
+        lines: list[str] = []
+        for spec in self.list_tools():
+            sig = f"{spec.name}({_format_tool_params(spec.params)})"
+            flags = " [read-only]" if spec.read_only else ""
+            desc = f": {spec.description}" if spec.description else ""
+            lines.append(f"- {sig}{flags}{desc}")
+        parts: list[str] = []
+        if lines:
+            parts.append("\n".join(lines))
+        parts.extend(tk.prompt_instructions for tk in self._toolkits if tk.prompt_instructions)
         return "\n".join(parts)
 
     async def call(

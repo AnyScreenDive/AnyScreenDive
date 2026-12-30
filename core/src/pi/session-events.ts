@@ -29,6 +29,7 @@ interface TurnDeps {
   readonly emitStatus: (text: string) => void;
   readonly onTurnFinalized: () => void;
   readonly onCompactionEnd: (event: Record<string, unknown>) => void;
+  readonly getPendingRunCard?: (toolCallId: string) => unknown;
 }
 
 function asRec(value: unknown): Record<string, unknown> | null {
@@ -335,6 +336,8 @@ export class TurnEventAccumulator {
         this.deps.emit(wrapAgUiEnvelope(createSurfaceEvent({ surface }), this.activeTurnId));
       }
       const resRec = asRec(ev.result);
+      const detailsRec = asRec(resRec?.details);
+      const runCard = detailsRec?.runCard ?? this.deps.getPendingRunCard?.(toolCallId) ?? null;
       const preview = truncateUtf8(extractTextFromContent(resRec?.content ?? ev.result));
       this.emitAgUi(AGUI_EVENT_TYPES.TOOL_CALL_END, { toolCallId });
       this.emitAgUi(AGUI_EVENT_TYPES.TOOL_CALL_RESULT, {
@@ -345,6 +348,7 @@ export class TurnEventAccumulator {
         ok,
         elapsedMs,
         ...(synthesized.mediaUrl ? { mediaUrl: synthesized.mediaUrl } : {}),
+        ...(runCard ? { runCard } : {}),
       });
       this.emitAgUi(AGUI_EVENT_TYPES.STEP_FINISHED, { stepName: toolName });
       if (toolName === "run_skydive_case") this.state.hasRunCard = true;

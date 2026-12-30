@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
+import { InstanceConfigSchema, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
 import { Launcher } from "chrome-launcher";
 import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
+import { clampViewportSize } from "./input-map.ts";
 import type { ManagedChromeRuntime } from "./process-safety.ts";
 
 export const DEFAULT_VIEWPORT_WIDTH = 1920;
@@ -40,21 +41,37 @@ export const BrowserInstanceConfigSchema = z.object({
 
 export type BrowserInstanceConfig = z.infer<typeof BrowserInstanceConfigSchema>;
 
-export const INSTANCE_CONFIG_JSON_SCHEMA = {
-  type: "object",
-  required: ["name"],
-  properties: {
-    name: { type: "string", title: "Display Name" },
-    initialUrl: { type: "string", format: "uri", default: "about:blank", title: "Initial URL" },
-    viewportWidth: { type: "number", default: DEFAULT_VIEWPORT_WIDTH, minimum: 320, maximum: 3840, title: "Viewport Width" },
-    viewportHeight: { type: "number", default: DEFAULT_VIEWPORT_HEIGHT, minimum: 240, maximum: 2160, title: "Viewport Height" },
-    deviceScaleFactor: { type: "number", enum: [1, 2], default: DEFAULT_DEVICE_SCALE_FACTOR, title: "Device Scale Factor" },
-    quality: { type: "number", default: DEFAULT_SCREENCAST_QUALITY, minimum: 40, maximum: 100, title: "JPEG Quality" },
-    headless: { type: "boolean", default: true, title: "Headless Mode" },
-    browserPath: { type: "string", title: "Browser Executable Path (optional)" },
-    profileDirectory: { type: "string", default: "Default", title: "Profile Directory" },
-  },
-} as const;
+const FIELD_TITLES: Readonly<Record<string, string>> = {
+  name: "Display Name",
+  initialUrl: "Initial URL",
+  viewportWidth: "Viewport Width",
+  viewportHeight: "Viewport Height",
+  deviceScaleFactor: "Device Scale Factor",
+  quality: "JPEG Quality",
+  headless: "Headless Mode",
+  browserPath: "Browser Executable Path (optional)",
+  profileDirectory: "Profile Directory",
+};
+
+/** Single-source JSON Schema derived from `BrowserInstanceConfigSchema` and validated against OSP v1. */
+export const INSTANCE_CONFIG_JSON_SCHEMA: InstanceConfig = (() => {
+  const raw = toJsonSchema(BrowserInstanceConfigSchema) as {
+    required?: string[];
+    properties?: Record<string, Record<string, unknown>>;
+  };
+  const properties: Record<string, Record<string, unknown>> = {};
+  for (const [key, prop] of Object.entries(raw.properties ?? {})) {
+    const normalized: Record<string, unknown> = {
+      ...prop,
+      type: prop.type === "integer" ? "number" : prop.type,
+      ...(FIELD_TITLES[key] ? { title: FIELD_TITLES[key] } : {}),
+    };
+    if (key === "initialUrl") normalized.default = "about:blank";
+    if (key === "deviceScaleFactor") normalized.enum = [1, 2];
+    properties[key] = normalized;
+  }
+  return InstanceConfigSchema.parse({ type: "object", required: raw.required, properties });
+})();
 
 export interface LocalBrowserBuild {
   readonly name: string;
@@ -93,38 +110,9 @@ export function normalizeBrowserUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
-const MAC_BUNDLE_NAMES: Record<string, string> = {
-  "com.google.Chrome": "Google Chrome",
-  "com.google.Chrome.beta": "Google Chrome Beta",
-  "com.google.Chrome.dev": "Google Chrome Dev",
-  "com.google.Chrome.canary": "Google Chrome Canary",
-  "com.google.chrome.for.testing": "Google Chrome for Testing",
-  "org.chromium.Chromium": "Chromium",
-  "com.microsoft.edgemac": "Microsoft Edge",
-};
-
-function plistValue(xml: string, key: string): string | null {
-  const m = xml.match(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`));
-  return m?.[1]?.trim() || null;
-}
-
-async function inspectMacAppBundle(bundlePath: string, source: string): Promise<LocalBrowserBuild | null> {
-  const xml = await fs.readFile(path.join(bundlePath, "Contents", "Info.plist"), "utf8").catch(() => null);
-  if (!xml) return null;
-  const id = plistValue(xml, "CFBundleIdentifier");
-  const name = id ? MAC_BUNDLE_NAMES[id] : undefined;
-  const version = plistValue(xml, "CFBundleShortVersionString");
-  const executable = plistValue(xml, "CFBundleExecutable");
-  if (!name || !version || !executable) return null;
-  const binPath = path.join(bundlePath, "Contents", "MacOS", executable);
-  return existsSync(binPath) ? { name, version, path: binPath, source } : null;
-}
-
 export async function discoverBrowserBuilds(
-  opts: { platform?: NodeJS.Platform; homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+  opts: { env?: NodeJS.ProcessEnv } = {},
 ): Promise<LocalBrowserBuild[]> {
-  const platform = opts.platform ?? process.platform;
-  const homeDir = opts.homeDir ?? os.homedir();
   const env = opts.env ?? process.env;
   const builds: LocalBrowserBuild[] = [];
   const seen = new Set<string>();
@@ -134,65 +122,25 @@ export async function discoverBrowserBuilds(
     builds.push(b);
   };
 
-  if (platform === process.platform) {
-    try {
-      for (const found of Launcher.getInstallations()) {
-        if (found && existsSync(found)) {
-          add({ name: inferBrowserName(found), version: "system", path: found, source: "chrome-launcher" });
-        }
-      }
-    } catch {}
+  const envBin = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
+  if (envBin && existsSync(envBin)) {
+    add({ name: inferBrowserName(envBin), version: "env", path: path.resolve(envBin), source: "env" });
   }
 
-  if (platform === "darwin") {
-    const roots = [
-      { dir: "/Applications", source: "applications" },
-      { dir: path.join(homeDir, "Applications"), source: "user-applications" },
-    ];
-    for (const root of roots) {
-      const entries = await fs.readdir(root.dir, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries) {
-        if (entry.name.endsWith(".app") && /chrome|chromium|edge/i.test(entry.name)) {
-          add(await inspectMacAppBundle(path.join(root.dir, entry.name), root.source));
-        }
+  try {
+    for (const found of Launcher.getInstallations()) {
+      if (found && existsSync(found)) {
+        add({ name: inferBrowserName(found), version: "system", path: found, source: "chrome-launcher" });
       }
     }
-  } else if (platform === "win32") {
-    const dirs = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter(
-      (v): v is string => Boolean(v?.trim()),
-    );
-    const defs: Array<[string[], string]> = [
-      [["Google", "Chrome", "Application", "chrome.exe"], "Google Chrome"],
-      [["Microsoft", "Edge", "Application", "msedge.exe"], "Microsoft Edge"],
-      [["Chromium", "Application", "chrome.exe"], "Chromium"],
-    ];
-    for (const dir of dirs) {
-      for (const [rel, name] of defs) {
-        const full = path.join(dir, ...rel);
-        if (existsSync(full)) add({ name, version: "system", path: full, source: "system" });
-      }
-    }
-  } else {
-    const dirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
-    const defs: Array<[string, string]> = [
-      ["google-chrome", "Google Chrome"],
-      ["google-chrome-stable", "Google Chrome"],
-      ["chromium", "Chromium"],
-      ["chromium-browser", "Chromium"],
-      ["microsoft-edge", "Microsoft Edge"],
-    ];
-    for (const dir of dirs) {
-      for (const [bin, name] of defs) {
-        const full = path.join(dir, bin);
-        if (existsSync(full)) add({ name, version: "system", path: full, source: "PATH" });
-      }
-    }
-  }
+  } catch {}
 
   return builds.sort((a, b) => {
+    const aEnv = a.source === "env" ? 0 : 1;
+    const bEnv = b.source === "env" ? 0 : 1;
     const aChrome = a.name === "Google Chrome" ? 0 : 1;
     const bChrome = b.name === "Google Chrome" ? 0 : 1;
-    return aChrome - bChrome || b.version.localeCompare(a.version, undefined, { numeric: true });
+    return aEnv - bEnv || aChrome - bChrome || a.path.localeCompare(b.path);
   });
 }
 
@@ -203,13 +151,22 @@ function inferBrowserName(binPath: string): string {
   return "Google Chrome";
 }
 
-export async function resolveBrowserExecutable(explicitPath?: string): Promise<string> {
+export async function resolveBrowserExecutable(
+  explicitPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
   if (explicitPath?.trim()) {
     const resolved = path.resolve(explicitPath.trim());
     if (!existsSync(resolved)) throw new Error(`Browser executable not found: ${resolved}`);
     return resolved;
   }
-  const builds = await discoverBrowserBuilds();
+  const envBin = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
+  if (envBin) {
+    const resolved = path.resolve(envBin);
+    if (!existsSync(resolved)) throw new Error(`ANYSCREENDIVE_BROWSER_BIN not found: ${resolved}`);
+    return resolved;
+  }
+  const builds = await discoverBrowserBuilds({ env });
   if (!builds[0]) {
     throw new Error("No Chrome, Chromium, or Microsoft Edge installation found");
   }
@@ -339,6 +296,22 @@ export class BrowserInstanceStore {
       });
       if (changed) await this.writeUnlocked(next);
     });
+  }
+
+  async updateViewport(id: string, viewportWidth: number, viewportHeight: number): Promise<void> {
+    const clamped = clampViewportSize(viewportWidth, viewportHeight);
+    await this.queue.add(async () => {
+      const list = await this.readUnlocked();
+      let changed = false;
+      const next = list.map((rec) => {
+        if (rec.id !== id || (rec.viewportWidth === clamped.width && rec.viewportHeight === clamped.height)) {
+          return rec;
+        }
+        changed = true;
+        return { ...rec, viewportWidth: clamped.width, viewportHeight: clamped.height };
+      });
+      if (changed) await this.writeUnlocked(next);
+    }, { throwOnTimeout: true });
   }
 
   async delete(id: string): Promise<boolean> {

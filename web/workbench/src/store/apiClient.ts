@@ -10,6 +10,7 @@ import type {
   LogEntryDTO,
   PluginManifestDTO,
   ReportSummaryDTO,
+  SkillsInventoryDTO,
   StorageQuotaDTO,
   ToolInvocationResultDTO,
   ToolkitDTO,
@@ -184,10 +185,69 @@ export const coreApi = {
     return Array.isArray(res.sessions) ? res.sessions : [];
   },
 
-  getSession: (sessionId: string) =>
-    requestJson<{ meta: ChatSessionSummaryDTO; state: ChatSessionStateDTO }>(
+  async getSession(sessionId: string): Promise<{ meta: ChatSessionSummaryDTO; state: ChatSessionStateDTO; rawMessages: readonly Record<string, unknown>[] }> {
+    const raw = await requestJson<Record<string, unknown>>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
-    ),
+    );
+    if (raw.meta && typeof raw.meta === "object" && raw.state && typeof raw.state === "object") {
+      const st = raw.state as { messages?: readonly Record<string, unknown>[] };
+      return {
+        ...(raw as { meta: ChatSessionSummaryDTO; state: ChatSessionStateDTO }),
+        rawMessages: Array.isArray(st.messages) ? st.messages : [],
+      };
+    }
+    const proj = (raw.session && typeof raw.session === "object" ? raw.session : raw) as Record<string, unknown>;
+    const rawMessages = Array.isArray(proj.messages) ? (proj.messages as Array<Record<string, unknown>>) : [];
+    const messages = rawMessages.map((m, idx) => {
+      let text = "";
+      if (typeof m.text === "string") text = m.text;
+      else if (typeof m.content === "string") text = m.content;
+      else if (Array.isArray(m.content)) {
+        text = m.content
+          .map((part) => (typeof part === "string" ? part : (part as { text?: string })?.text ?? ""))
+          .filter(Boolean)
+          .join("\n");
+      }
+      const role: "user" | "assistant" | "system" =
+        m.role === "user" || m.role === "assistant" || m.role === "system" ? m.role : "assistant";
+      return {
+        id: typeof m.id === "string" ? m.id : `msg-${idx}`,
+        role,
+        text,
+        thinking: typeof m.thinking === "string" ? m.thinking : undefined,
+        createdAt: typeof m.createdAt === "string" ? m.createdAt : undefined,
+      };
+    });
+    const resolvedId = typeof proj.sessionId === "string" ? proj.sessionId : sessionId;
+    const updatedMs = typeof proj.updatedAtMs === "number" ? proj.updatedAtMs : undefined;
+    const meta: ChatSessionSummaryDTO = {
+      sessionId: resolvedId,
+      title: typeof proj.title === "string" && proj.title.trim() ? proj.title : resolvedId,
+      pluginId: typeof proj.pluginId === "string" ? proj.pluginId : undefined,
+      deviceId: typeof proj.deviceId === "string" ? proj.deviceId : undefined,
+      platform: typeof proj.platform === "string" ? proj.platform : undefined,
+      updatedAt:
+        typeof proj.updatedAt === "string"
+          ? proj.updatedAt
+          : updatedMs
+            ? new Date(updatedMs).toISOString()
+            : undefined,
+      messageCount: messages.length,
+      status: typeof proj.status === "string" ? proj.status : undefined,
+      lastRunOutcome:
+        proj.lastRunOutcome === "pass" || proj.lastRunOutcome === "fail" || proj.lastRunOutcome === "inconclusive"
+          ? proj.lastRunOutcome
+          : null,
+    };
+    const state: ChatSessionStateDTO = {
+      sessionId: resolvedId,
+      title: meta.title,
+      isRunning: Boolean(proj.isRunning),
+      messages,
+      pendingQuestion: (proj.pendingQuestion as ChatSessionStateDTO["pendingQuestion"]) ?? null,
+    };
+    return { meta, state, rawMessages };
+  },
 
   deleteSession: (sessionId: string) =>
     requestJson<{ ok: boolean }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
@@ -200,13 +260,20 @@ export const coreApi = {
   deleteReport: (reportId: string) =>
     requestJson<{ ok: boolean }>(`/api/v1/reports/${encodeURIComponent(reportId)}`, { method: "DELETE" }),
 
-  getSettings: () => requestJson<WorkbenchSettingsDTO>("/api/v1/settings"),
+  async getSettings(): Promise<WorkbenchSettingsDTO> {
+    const res = await requestJson<WorkbenchSettingsDTO | { settings?: WorkbenchSettingsDTO }>("/api/v1/settings");
+    if (res && typeof res === "object" && "settings" in res && res.settings) return res.settings;
+    return res as WorkbenchSettingsDTO;
+  },
 
-  patchSettings: (patch: Record<string, unknown>) =>
-    requestJson<WorkbenchSettingsDTO>("/api/v1/settings", {
-      method: "PATCH",
+  async patchSettings(patch: Record<string, unknown>): Promise<WorkbenchSettingsDTO> {
+    const res = await requestJson<WorkbenchSettingsDTO | { settings?: WorkbenchSettingsDTO }>("/api/v1/settings", {
+      method: "PUT",
       body: JSON.stringify(patch),
-    }),
+    });
+    if (res && typeof res === "object" && "settings" in res && res.settings) return res.settings;
+    return res as WorkbenchSettingsDTO;
+  },
 
   getStorage: () => requestJson<StorageQuotaDTO>("/api/v1/storage"),
 
@@ -220,6 +287,58 @@ export const coreApi = {
     const res = await requestJson<{ logs?: LogEntryDTO[] }>(`/api/v1/logs?limit=${limit}`);
     return Array.isArray(res.logs) ? res.logs : [];
   },
+
+  async listSkills(pluginId?: string): Promise<SkillsInventoryDTO> {
+    const qs = pluginId ? `?pluginId=${encodeURIComponent(pluginId)}` : "";
+    const res = await requestJson<Partial<SkillsInventoryDTO>>(`/api/v1/skills${qs}`);
+    return {
+      ok: res.ok ?? true,
+      skills: Array.isArray(res.skills) ? res.skills : [],
+      byPlugin: res.byPlugin && typeof res.byPlugin === "object" ? res.byPlugin : undefined,
+      installed: Array.isArray(res.installed) ? res.installed : [],
+      importDirs: Array.isArray(res.importDirs) ? res.importDirs.map(String) : [],
+    };
+  },
+
+  async importSkillDir(dirPath: string): Promise<SkillsInventoryDTO> {
+    const res = await requestJson<Partial<SkillsInventoryDTO>>("/api/v1/skills/import-dir", {
+      method: "POST",
+      body: JSON.stringify({ dirPath }),
+    });
+    return {
+      ok: res.ok ?? true,
+      skills: Array.isArray(res.skills) ? res.skills : [],
+      byPlugin: res.byPlugin && typeof res.byPlugin === "object" ? res.byPlugin : undefined,
+      installed: Array.isArray(res.installed) ? res.installed : [],
+      importDirs: Array.isArray(res.importDirs) ? res.importDirs.map(String) : [],
+    };
+  },
+
+  async removeSkillDir(dirPath: string): Promise<SkillsInventoryDTO> {
+    const res = await requestJson<Partial<SkillsInventoryDTO>>("/api/v1/skills/import-dir", {
+      method: "DELETE",
+      body: JSON.stringify({ dirPath }),
+    });
+    return {
+      ok: res.ok ?? true,
+      skills: Array.isArray(res.skills) ? res.skills : [],
+      byPlugin: res.byPlugin && typeof res.byPlugin === "object" ? res.byPlugin : undefined,
+      installed: Array.isArray(res.installed) ? res.installed : [],
+      importDirs: Array.isArray(res.importDirs) ? res.importDirs.map(String) : [],
+    };
+  },
+
+  toggleSkill: (name: string, enabled: boolean) =>
+    requestJson<{ ok: boolean; name: string; enabled: boolean; source?: string }>(
+      `/api/v1/skills/${encodeURIComponent(name)}`,
+      { method: "PATCH", body: JSON.stringify({ enabled }) },
+    ),
+
+  uninstallSkill: (name: string) =>
+    requestJson<{ ok: boolean; name: string; removed: boolean }>(
+      `/api/v1/skills/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
 };
 
 export class ControlEventSubscriber {
@@ -271,76 +390,6 @@ export class ControlEventSubscriber {
       this.buffer = [];
       this.onBatch(batch);
     });
-  }
-
-  disconnect(): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    if (this.ws) {
-      try {
-        this.ws.close(1000, "client_dispose");
-      } catch {
-        /* ignore */
-      }
-      this.ws = null;
-    }
-  }
-}
-
-export class ChatSessionSocket {
-  private ws: ReconnectingWebSocket | null = null;
-  private rafId: number | null = null;
-  private pendingState: ChatSessionStateDTO | null = null;
-
-  constructor(
-    private readonly pluginId: string,
-    private readonly deviceId: string,
-    private readonly onState: (state: ChatSessionStateDTO) => void,
-    private readonly onConnectionChange: (connected: boolean) => void,
-    private readonly onError: (message: string) => void,
-  ) {}
-
-  connect(): void {
-    if (this.ws) return;
-    const path = `/ws/chat?pluginId=${encodeURIComponent(this.pluginId)}&deviceId=${encodeURIComponent(this.deviceId)}`;
-    const socket = new ReconnectingWebSocket(buildWsUrl(path), undefined, {
-      minReconnectionDelay: 600,
-      maxReconnectionDelay: 8_000,
-    });
-    socket.addEventListener("open", () => this.onConnectionChange(true));
-    socket.addEventListener("close", () => this.onConnectionChange(false));
-    socket.addEventListener("message", (ev) => {
-      if (typeof ev.data !== "string") return;
-      try {
-        const msg = JSON.parse(ev.data) as Record<string, unknown>;
-        if (msg.type === "state" && msg.state && typeof msg.state === "object") {
-          this.pendingState = msg.state as ChatSessionStateDTO;
-          if (this.rafId === null) {
-            this.rafId = requestAnimationFrame(() => {
-              this.rafId = null;
-              if (this.pendingState) {
-                const next = this.pendingState;
-                this.pendingState = null;
-                this.onState(next);
-              }
-            });
-          }
-        } else if (msg.type === "error" && typeof msg.message === "string") {
-          this.onError(msg.message);
-        }
-      } catch {
-        /* ignore malformed messages */
-      }
-    });
-    this.ws = socket;
-  }
-
-  sendAction(action: Record<string, unknown>): boolean {
-    if (!this.ws || this.ws.readyState !== 1) return false;
-    this.ws.send(JSON.stringify(action));
-    return true;
   }
 
   disconnect(): void {

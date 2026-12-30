@@ -1,5 +1,6 @@
 import type * as React from "react";
 import { Dialog } from "@base-ui/react/dialog";
+import { Menu } from "@base-ui/react/menu";
 import { Select } from "@base-ui/react/select";
 import { Switch } from "@base-ui/react/switch";
 import { Tabs } from "@base-ui/react/tabs";
@@ -14,6 +15,19 @@ export interface MacSelectOption {
   readonly description?: string;
   readonly disabled?: boolean;
 }
+export interface MacSelectProps {
+  readonly value: string;
+  readonly onValueChange: (value: string) => void;
+  readonly options: readonly MacSelectOption[];
+  readonly ariaLabel?: string;
+  readonly placeholder?: string;
+  readonly className?: string;
+  readonly style?: React.CSSProperties;
+  readonly title?: string;
+  readonly disabled?: boolean;
+  readonly compact?: boolean;
+  readonly dataSessionSelect?: boolean;
+}
 
 export function MacSelect({
   value,
@@ -22,18 +36,12 @@ export function MacSelect({
   ariaLabel,
   placeholder,
   className,
+  style,
+  title,
   disabled = false,
   compact = false,
-}: {
-  readonly value: string;
-  readonly onValueChange: (value: string) => void;
-  readonly options: readonly MacSelectOption[];
-  readonly ariaLabel?: string;
-  readonly placeholder?: string;
-  readonly className?: string;
-  readonly disabled?: boolean;
-  readonly compact?: boolean;
-}) {
+  dataSessionSelect = false,
+}: MacSelectProps) {
   const activeOption = options.find((o) => o.value === value);
   return (
     <Select.Root
@@ -46,14 +54,17 @@ export function MacSelect({
     >
       <Select.Trigger
         className={cx("wb-mac-select-trigger", compact && "is-compact", className)}
+        style={style}
         aria-label={ariaLabel}
-        title={activeOption?.label ?? placeholder ?? ariaLabel}
+        title={title ?? activeOption?.label ?? placeholder ?? ariaLabel}
+        data-session-select={dataSessionSelect ? "true" : undefined}
+        data-value={value}
       >
         <Select.Value className="flex-1 min-w-0 truncate text-left" placeholder={placeholder}>
           {(sel: string | null) => options.find((o) => o.value === (sel ?? ""))?.label ?? placeholder ?? sel ?? ""}
         </Select.Value>
         <Select.Icon className="wb-mac-select-icon inline-flex items-center shrink-0 transition-transform text-wb-muted">
-          <ChevronDown size={12} strokeWidth={2.2} aria-hidden="true" />
+          <ChevronDown size={11.5} strokeWidth={2.2} aria-hidden="true" />
         </Select.Icon>
       </Select.Trigger>
       <Select.Portal>
@@ -61,7 +72,7 @@ export function MacSelect({
           <Select.Popup className="wb-mac-select-popup">
             <Select.List className="flex flex-col gap-px wb-scroll-hidden">
               {options.map((o) => (
-                <Select.Item key={o.value} value={o.value} disabled={o.disabled} className="wb-mac-select-item">
+                <Select.Item key={o.value} value={o.value} disabled={o.disabled} className="wb-mac-select-item" data-value={o.value}>
                   <span className="w-3.5 h-3.5 inline-flex items-center justify-center shrink-0" aria-hidden="true">
                     <Select.ItemIndicator className="inline-flex items-center justify-center text-wb-accent">
                       <Check size={12} strokeWidth={2.5} />
@@ -84,6 +95,7 @@ export function MacSelect({
 export interface MacSegmentedOption<T extends string = string> {
   readonly value: T;
   readonly label: React.ReactNode;
+  readonly title?: string;
   readonly disabled?: boolean;
 }
 
@@ -93,12 +105,14 @@ export function MacSegmentedControl<T extends string>({
   options,
   ariaLabel,
   className,
+  style,
 }: {
   readonly value: T;
   readonly onValueChange: (value: T) => void;
   readonly options: readonly MacSegmentedOption<T>[];
   readonly ariaLabel?: string;
   readonly className?: string;
+  readonly style?: React.CSSProperties;
 }) {
   return (
     <Tabs.Root
@@ -107,11 +121,18 @@ export function MacSegmentedControl<T extends string>({
         if (typeof next === "string") onValueChange(next as T);
       }}
       className="wb-segmented-root"
+      style={style}
     >
       <Tabs.List className={cx("wb-segmented", className)} aria-label={ariaLabel}>
         <Tabs.Indicator className="wb-segmented-indicator" />
         {options.map((o) => (
-          <Tabs.Tab key={o.value} value={o.value} disabled={o.disabled} className="wb-segmented-tab">
+          <Tabs.Tab
+            key={o.value}
+            value={o.value}
+            disabled={o.disabled}
+            title={o.title}
+            className={cx("wb-segmented-item", value === o.value && "is-active")}
+          >
             {o.label}
           </Tabs.Tab>
         ))}
@@ -123,41 +144,32 @@ export function MacSegmentedControl<T extends string>({
 export function MacSwitch({
   checked,
   onCheckedChange,
-  ariaLabel,
   disabled = false,
+  ariaLabel,
+  title,
+  className,
+  id,
 }: {
   readonly checked: boolean;
   readonly onCheckedChange: (checked: boolean) => void;
-  readonly ariaLabel: string;
   readonly disabled?: boolean;
+  readonly ariaLabel?: string;
+  readonly title?: string;
+  readonly className?: string;
+  readonly id?: string;
 }) {
   return (
     <Switch.Root
+      id={id}
       checked={checked}
-      disabled={disabled}
       onCheckedChange={onCheckedChange}
+      disabled={disabled}
       aria-label={ariaLabel}
-      className="wb-mac-switch-root"
+      title={title}
+      className={cx("wb-mac-switch-root", checked && "is-on", className)}
     >
       <Switch.Thumb className="wb-mac-switch-thumb" />
     </Switch.Root>
-  );
-}
-
-export function MacTooltipProvider({ delay = 420, children }: { readonly delay?: number; readonly children: React.ReactNode }) {
-  return <Tooltip.Provider delay={delay}>{children}</Tooltip.Provider>;
-}
-
-export function MacTooltip({ content, children }: { readonly content: string; readonly children: React.ReactElement }) {
-  return (
-    <Tooltip.Root>
-      <Tooltip.Trigger render={children} />
-      <Tooltip.Portal>
-        <Tooltip.Positioner side="top" sideOffset={6} className="z-[1100]">
-          <Tooltip.Popup className="wb-mac-tooltip-popup">{content}</Tooltip.Popup>
-        </Tooltip.Positioner>
-      </Tooltip.Portal>
-    </Tooltip.Root>
   );
 }
 
@@ -166,48 +178,215 @@ export function MacDialog({
   onOpenChange,
   title,
   subtitle,
+  titleIcon,
   closeAriaLabel = "Close",
-  maxWidth = 500,
+  disableDismiss = false,
+  maxWidth,
+  className,
   children,
   footer,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly title: string;
-  readonly subtitle?: string;
+  readonly title?: React.ReactNode;
+  readonly subtitle?: React.ReactNode;
+  readonly titleIcon?: React.ReactNode;
   readonly closeAriaLabel?: string;
+  readonly disableDismiss?: boolean;
   readonly maxWidth?: number;
+  readonly className?: string;
   readonly children: React.ReactNode;
   readonly footer?: React.ReactNode;
 }) {
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && disableDismiss) return;
+        onOpenChange(next);
+      }}
+      disablePointerDismissal={disableDismiss}
+    >
       <Dialog.Portal>
         <Dialog.Backdrop className="wb-modal-scrim" />
-        <div className="fixed inset-0 z-[910] flex items-center justify-center p-4 pointer-events-none">
-          <Dialog.Popup className="wb-modal-card" style={{ maxWidth }}>
-            <div className="flex items-start justify-between gap-3 px-4 py-3.5 border-b-[0.5px] border-wb-sep shrink-0">
-              <div className="min-w-0">
-                <Dialog.Title className="m-0 text-[14px] font-semibold tracking-[-0.01em]">{title}</Dialog.Title>
-                {subtitle && (
-                  <Dialog.Description className="mt-0.5 mb-0 text-[11.5px] text-wb-muted">
-                    {subtitle}
-                  </Dialog.Description>
-                )}
+        <Dialog.Viewport className="fixed inset-0 z-[901] flex items-center justify-center p-5 pointer-events-none">
+          <Dialog.Popup className={cx("wb-modal-card", className)} style={maxWidth ? { maxWidth } : undefined}>
+            {title !== undefined && (
+              <div className="wb-page-header min-h-[46px] px-4 py-2.5 items-start">
+                {titleIcon}
+                <div className="min-w-0 flex-1">
+                  <Dialog.Title className="wb-page-title">{title}</Dialog.Title>
+                  {subtitle && (
+                    <Dialog.Description className="mt-0.5 mb-0 text-[11.5px] text-wb-muted">
+                      {subtitle}
+                    </Dialog.Description>
+                  )}
+                </div>
+                <Dialog.Close className="wb-pill-btn is-icon-only ml-auto" disabled={disableDismiss} aria-label={closeAriaLabel}>
+                  <X size={13} />
+                </Dialog.Close>
               </div>
-              <Dialog.Close className="wb-pill-btn is-icon-only !border-0 !bg-transparent !shadow-none shrink-0" aria-label={closeAriaLabel}>
-                <X size={14} />
-              </Dialog.Close>
-            </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5">{children}</div>
+            )}
+            <div className={footer ? "flex-1 min-h-0 overflow-y-auto px-4 py-3.5" : "contents"}>{children}</div>
             {footer && (
               <div className="flex items-center justify-end gap-2 px-4 py-3 border-t-[0.5px] border-wb-sep bg-wb-bar shrink-0">
                 {footer}
               </div>
             )}
           </Dialog.Popup>
-        </div>
+        </Dialog.Viewport>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+
+export const MacTabs = MacSegmentedControl;
+
+export function MacBadge({
+  tone = "neutral",
+  className,
+  children,
+}: {
+  readonly tone?: "neutral" | "accent" | "green" | "red" | "orange" | "purple";
+  readonly className?: string;
+  readonly children: React.ReactNode;
+}) {
+  return <span className={cx("wb-badge", `is-${tone}`, className)}>{children}</span>;
+}
+
+export function MacButton({
+  variant = "default",
+  compact = false,
+  className,
+  type = "button",
+  ...rest
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+  readonly variant?: "default" | "primary" | "danger";
+  readonly compact?: boolean;
+}) {
+  return (
+    <button
+      type={type}
+      className={cx(
+        "wb-pill-btn",
+        compact && "is-compact",
+        variant === "primary" && "is-primary",
+        variant === "danger" && "is-danger",
+        className,
+      )}
+      {...rest}
+    />
+  );
+}
+
+export function MacIconButton({
+  danger = false,
+  className,
+  type = "button",
+  ...rest
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { readonly danger?: boolean }) {
+  return <button type={type} className={cx("wb-pill-btn is-icon-only", danger && "is-danger", className)} {...rest} />;
+}
+
+export function MacCard({ className, children }: { readonly className?: string; readonly children: React.ReactNode }) {
+  return <div className={cx("wb-card", className)}>{children}</div>;
+}
+
+export type MacMenuItemSpec =
+  | { readonly type: "separator"; readonly id: string }
+  | {
+      readonly type?: "item";
+      readonly id: string;
+      readonly label: string;
+      readonly description?: string;
+      readonly icon?: React.ReactNode;
+      readonly disabled?: boolean;
+      readonly danger?: boolean;
+      readonly onSelect: () => void;
+    };
+
+export function MacMenu({
+  trigger,
+  triggerClassName = "wb-pill-btn is-compact",
+  triggerTitle,
+  triggerAriaLabel,
+  disabled = false,
+  align = "end",
+  sideOffset = 5,
+  items,
+}: {
+  readonly trigger: React.ReactNode;
+  readonly triggerClassName?: string;
+  readonly triggerTitle?: string;
+  readonly triggerAriaLabel?: string;
+  readonly disabled?: boolean;
+  readonly align?: "start" | "center" | "end";
+  readonly sideOffset?: number;
+  readonly items: readonly MacMenuItemSpec[];
+}) {
+  return (
+    <Menu.Root>
+      <Menu.Trigger className={triggerClassName} disabled={disabled} title={triggerTitle} aria-label={triggerAriaLabel}>
+        {trigger}
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Positioner side="bottom" align={align} sideOffset={sideOffset} className="z-[1050] outline-none">
+          <Menu.Popup className="wb-mac-menu-popup wb-scroll-hidden">
+            {items.map((item) =>
+              item.type === "separator" ? (
+                <Menu.Separator key={item.id} className="h-[0.5px] my-1 mx-1.5 bg-wb-sep" />
+              ) : (
+                <Menu.Item
+                  key={item.id}
+                  disabled={item.disabled}
+                  className={cx("wb-mac-menu-item", item.danger && "is-danger")}
+                  onClick={() => item.onSelect()}
+                >
+                  {item.icon && <span className="inline-flex items-center justify-center w-3.5 shrink-0 opacity-75">{item.icon}</span>}
+                  <span className="flex flex-col min-w-0 flex-1">
+                    <span className="font-medium truncate">{item.label}</span>
+                    {item.description && <span className="text-[10.5px] truncate opacity-75">{item.description}</span>}
+                  </span>
+                </Menu.Item>
+              ),
+            )}
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
+  );
+}
+
+export function MacTooltipProvider({ delay = 420, children }: { readonly delay?: number; readonly children: React.ReactNode }) {
+  return (
+    <Tooltip.Provider delay={delay} closeDelay={0} timeout={360}>
+      {children}
+    </Tooltip.Provider>
+  );
+}
+
+export function MacTooltip({
+  content,
+  side = "bottom",
+  sideOffset = 6,
+  disabled = false,
+  children,
+}: {
+  readonly content: React.ReactNode;
+  readonly side?: "top" | "bottom" | "left" | "right";
+  readonly sideOffset?: number;
+  readonly disabled?: boolean;
+  readonly children: React.ReactElement;
+}) {
+  if (disabled || !content) return children;
+  return (
+    <Tooltip.Root>
+      <Tooltip.Trigger render={children} />
+      <Tooltip.Portal>
+        <Tooltip.Positioner side={side} sideOffset={sideOffset} className="z-[1100] pointer-events-none">
+          <Tooltip.Popup className="wb-mac-tooltip-popup">{content}</Tooltip.Popup>
+        </Tooltip.Positioner>
+      </Tooltip.Portal>
+    </Tooltip.Root>
   );
 }

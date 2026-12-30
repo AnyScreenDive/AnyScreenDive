@@ -173,6 +173,31 @@ def test_strong_endpoint_env_vars_applied_to_session_auditor(monkeypatch: pytest
             model="fast-model",
         ),
     )
+    coord.plan = make_direct_plan("Open page")
+    coord.base_url = "https://fast.example.org/v1"
+    coord.api_key = "fast-key"
+    coord.model = "fast-model"
+    coord._init_components()
+    assert coord.active_auditor is not None
     assert coord.active_auditor._base_url == "https://strong.example.org/v1"
     assert coord.active_auditor._model == "strong-vision-model"
     assert coord.active_auditor._api_key == "strong-key-123"
+
+
+def test_ensure_jpeg_frame_converts_png_and_downscales_to_max_edge() -> None:
+    import io
+
+    from PIL import Image
+
+    from skydive_ext.devices.h264_decoder import ensure_jpeg_frame, parse_jpeg_dimensions
+    from skydive_ext.devices.protocol import DeviceFrame
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2000, 1000), (20, 120, 220)).save(buf, format="PNG")
+    src = DeviceFrame(buf.getvalue(), 2000, 1000, seq=1, mime_type="image/png")
+    out = ensure_jpeg_frame(src, max_edge=1470, quality=75)
+    assert out.mime_type == "image/jpeg"
+    assert out.jpeg_bytes.startswith(b"\xff\xd8")
+    dims = parse_jpeg_dimensions(out.jpeg_bytes)
+    assert dims is not None and max(dims) == 1470
+    assert (out.width, out.height) == dims

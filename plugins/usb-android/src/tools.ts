@@ -1,9 +1,8 @@
 import { access } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import type { ToolCallResponse, ToolkitSpec } from "@anyscreendive/protocol";
+import { OspPluginError, toJsonSchema, type ToolCallResponse, type ToolkitSpec } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { AdbClient } from "./adb.ts";
-import { UsbAndroidPluginError } from "./errors.ts";
 
 export const TOOLKIT_ID = "usb-android";
 
@@ -36,6 +35,8 @@ const OpenUrlArgsSchema = z.object({
     }, "Must be a valid URL or URI with scheme"),
 });
 
+const AdbShellInfoArgsSchema = z.object({});
+
 function quotePosixArg(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
@@ -53,7 +54,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
     {
       name: "install_app",
       description: "Install a local APK file on the Android device via adb install",
-      params: { apkPath: "string", replace: "boolean?", grantPermissions: "boolean?" },
+      params: toJsonSchema(InstallAppArgsSchema),
       timeoutMs: 120_000,
       readOnly: false,
       idempotent: true,
@@ -61,7 +62,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
     {
       name: "open_app",
       description: "Launch an installed Android app by package name (and optional activity)",
-      params: { packageName: "string", activity: "string?" },
+      params: toJsonSchema(OpenAppArgsSchema),
       timeoutMs: 15_000,
       readOnly: false,
       idempotent: true,
@@ -70,7 +71,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
     {
       name: "open_url",
       description: "Open an HTTP/HTTPS URL or app deep link on the Android device",
-      params: { url: "string" },
+      params: toJsonSchema(OpenUrlArgsSchema),
       timeoutMs: 15_000,
       readOnly: false,
       idempotent: true,
@@ -80,7 +81,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
     {
       name: "adb_shell_info",
       description: "Return Android model, release, SDK level, ABI, screen size, density, and foreground activity",
-      params: {},
+      params: toJsonSchema(AdbShellInfoArgsSchema),
       timeoutMs: 10_000,
       readOnly: true,
       idempotent: true,
@@ -97,7 +98,7 @@ export async function executeAndroidTool(opts: {
   signal?: AbortSignal;
 }): Promise<ToolCallResponse> {
   if (opts.toolkitId !== TOOLKIT_ID) {
-    throw new UsbAndroidPluginError("TOOLKIT_NOT_FOUND", `Unknown toolkit: ${opts.toolkitId}`, { status: 404 });
+    throw new OspPluginError({ status: 404, errorCode: "TOOLKIT_NOT_FOUND", message: `Unknown toolkit: ${opts.toolkitId}` });
   }
 
   switch (opts.toolName) {
@@ -231,6 +232,6 @@ export async function executeAndroidTool(opts: {
     }
 
     default:
-      throw new UsbAndroidPluginError("TOOL_NOT_FOUND", `Unknown tool: ${opts.toolName}`, { status: 404 });
+      throw new OspPluginError({ status: 404, errorCode: "TOOL_NOT_FOUND", message: `Unknown tool: ${opts.toolName}` });
   }
 }

@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { VIDEO_FRAME_HEADER, decodeFrameHeader, encodeBinaryScrollPacket, encodeBinaryTouchPacket, encodeBinaryKeyPacket, BINARY_INPUT } from "@anyscreendive/protocol";
+import {
+  BINARY_INPUT,
+  VIDEO_FRAME_HEADER,
+  decodeFrameHeader,
+  encodeBinaryKeyPacket,
+  encodeBinaryScrollPacket,
+  encodeBinaryTextPacket,
+  encodeBinaryTouchPacket,
+  parseH264SpsDimensions,
+  splitAnnexBNalus,
+} from "@anyscreendive/protocol";
 import { AndroidKeyCode, AndroidKeyEventMeta } from "@yume-chan/scrcpy";
 import {
   ANDROID_KEYCODE_APP_SWITCH,
@@ -12,11 +22,9 @@ import {
   mapSystemKeyToAndroid,
   mapW3cKeyToAndroid,
   normalizePointerCoords,
-  parseH264SpsDimensions,
   parsePngDimensions,
   parseScrcpyPacketHeader,
   reduceTouchContact,
-  splitAnnexBNalus,
 } from "../src/framing.ts";
 
 class BitWriter {
@@ -207,6 +215,12 @@ test("coordinate mapping, touch reducer, scroll sign, key mapping, and binary in
 
   const key = decodeBinaryInputPacket(encodeBinaryKeyPacket(AndroidKeyCode.AndroidBack));
   assert.deepEqual(key, { kind: "keycode", keycode: AndroidKeyCode.AndroidBack });
+
+  const textPkt = encodeBinaryTextPacket("hello 中文");
+  assert.deepEqual(decodeBinaryInputPacket(textPkt), { kind: "event", event: { type: "text", text: "hello 中文" } });
+  // Truncated 0x01 header or payload must return null instead of emitting length bytes as text.
+  assert.equal(decodeBinaryInputPacket(new Uint8Array([BINARY_INPUT.TYPE_TEXT, 0, 0, 0, 10, 0x61])), null);
+  assert.equal(decodeBinaryInputPacket(new Uint8Array([BINARY_INPUT.TYPE_TEXT, 0x61])), null);
 });
 
 test("createScrcpyOptions, buildScrcpyServerArgs, and parsePngDimensions", () => {

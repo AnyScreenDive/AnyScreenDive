@@ -87,9 +87,20 @@ export function normalizePromptImages(raw: unknown): PromptImagePart[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((entry) => {
     const obj = asRec(entry);
-    const data = nonEmpty(obj?.data) ?? nonEmpty(obj?.dataBase64);
-    if (!obj || !data) return [];
-    return [{ type: "image" as const, data, mimeType: nonEmpty(obj.mimeType) || "image/jpeg" }];
+    const rawData = nonEmpty(obj?.data) ?? nonEmpty(obj?.dataBase64) ?? nonEmpty(obj?.url);
+    if (!obj || !rawData) return [];
+    const dataUrlMatch = /^data:([^;,]+);base64,(.+)$/i.exec(rawData);
+    if (dataUrlMatch) {
+      return [
+        {
+          type: "image" as const,
+          data: dataUrlMatch[2]!.trim(),
+          mimeType: nonEmpty(obj.mimeType) || dataUrlMatch[1]!.trim().toLowerCase(),
+        },
+      ];
+    }
+    if (/^(?:https?:)?\/\//i.test(rawData) || rawData.startsWith("/")) return [];
+    return [{ type: "image" as const, data: rawData, mimeType: nonEmpty(obj.mimeType) || "image/jpeg" }];
   });
 }
 

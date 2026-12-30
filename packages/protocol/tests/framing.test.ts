@@ -6,16 +6,19 @@ import {
   VIDEO_FRAME_HEADER,
   decodeBinaryKeyPacket,
   decodeBinaryScrollPacket,
+  decodeBinaryTextPacket,
   decodeBinaryTouchPacket,
   decodeDirtyRectPayload,
   decodeFrameHeader,
   encodeBinaryKeyPacket,
   encodeBinaryScrollPacket,
+  encodeBinaryTextPacket,
   encodeBinaryTouchPacket,
   encodeDirtyRectTilePacket,
   encodeFrameHeader,
   encodeFramePacket,
   encodeSessionPacket,
+  parseH264SpsDimensions,
 } from "../src/framing.ts";
 
 test("session packet encodes dimensions and isClientResize flag", () => {
@@ -199,4 +202,18 @@ test("binary input packets round-trip touch (6B), scroll (14B), and key (5B)", (
   assert.equal(key.byteLength, 5);
   assert.deepEqual(decodeBinaryKeyPacket(key), { keycode: 66 });
   assert.equal(decodeBinaryKeyPacket(new Uint8Array([0x01, 0, 0, 0, 1])), null);
+
+  const textPkt = encodeBinaryTextPacket("hello 世界");
+  assert.equal(textPkt[0], BINARY_INPUT.TYPE_TEXT);
+  assert.deepEqual(decodeBinaryTextPacket(textPkt), { text: "hello 世界" });
+  assert.equal(decodeBinaryTextPacket(textPkt.subarray(0, textPkt.byteLength - 1)), null);
+
+  // Baseline 1280x720 Annex-B SPS (cropped from 1280x720 macroblocks)
+  const sps = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f,
+    0xd9, 0x00, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00,
+    0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03,
+    0x20, 0xf1, 0x83, 0x2a,
+  ]);
+  assert.deepEqual(parseH264SpsDimensions(sps), { width: 1280, height: 720 });
 });

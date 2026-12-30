@@ -1,4 +1,4 @@
-"""Qwen4 normalized-coordinate model profile."""
+"""Local Qwen4 normalized-coordinate model profile."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ class Qwen4Profile(ModelProfile):
     id_slot: int | None = 0
 
     def _qwen_extras(self) -> dict[str, Any]:
+        # Keep enable_thinking=False uniformly to protect llama.cpp Qwen4 Jinja KV prefix cache.
         extras: dict[str, Any] = {"cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}}
         if self.id_slot is not None:
             extras["id_slot"] = self.id_slot

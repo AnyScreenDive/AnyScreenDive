@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Camera, ChevronLeft, Circle, CornerDownLeft, RotateCw, ShieldAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
@@ -19,7 +19,9 @@ import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import type { MainToWorkerMessage, MediaDecoderTier, MediaTelemetry, WorkerToMainMessage } from "../workers/media-worker.ts";
 import { MacSelect } from "./ui/MacPrimitives.tsx";
 
-const INITIAL_TELEMETRY: MediaTelemetry = {
+export type ViewportFrameVariant = "auto" | "bare" | "phone" | "display";
+
+export const INITIAL_MEDIA_TELEMETRY: MediaTelemetry = {
   fps: 0,
   width: 0,
   height: 0,
@@ -34,28 +36,87 @@ const INITIAL_TELEMETRY: MediaTelemetry = {
   fallbackReason: null,
 };
 
-function tierLabel(tier: MediaDecoderTier, t: (key: string) => string): string {
+export interface LiveViewportHandle {
+  sendControl(event: DeviceInputEvent): void;
+  reconnect(): void;
+  captureScreenshot(): Promise<Blob | null>;
+}
+
+function tierLabel(tier: MediaDecoderTier, t: (key: string, fallback: string) => string): string {
   switch (tier) {
     case "webcodecs-hw":
-      return t("viewport.tierHw");
+      return t("viewport.tierHw", "H.264 HW");
     case "webcodecs-sw":
-      return t("viewport.tierSw");
+      return t("viewport.tierSw", "H.264 SW");
     case "dirty-rect":
-      return t("viewport.tierDirtyRect");
+      return t("viewport.tierDirtyRect", "DirtyRect");
     case "jpeg":
-      return t("viewport.tierJpeg");
+      return t("viewport.tierJpeg", "JPEG");
   }
+}
+
+/** Computes snug fitted pixel dimensions preserving the stream's real aspect ratio with zero black filler. */
+export function useFittedFrameBox(
+  containerRef: React.RefObject<HTMLElement | null>,
+  aspectWidth: number,
+  aspectHeight: number,
+  insetX = 0,
+  insetY = 0,
+): { width: number; height: number } | null {
+  const [box, setBox] = useState<{ width: number; height: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ratio = Math.max(0.25, Math.min(4.0, (aspectWidth || 16) / Math.max(1, aspectHeight || 9)));
+
+    const update = () => {
+      const availW = Math.max(120, el.clientWidth - insetX);
+      const availH = Math.max(120, el.clientHeight - insetY);
+      let width = availW;
+      let height = width / ratio;
+      if (height > availH) {
+        height = availH;
+        width = height * ratio;
+      }
+      const next = { width: Math.max(120, Math.floor(width)), height: Math.max(120, Math.floor(height)) };
+      setBox((prev) =>
+        prev && Math.abs(prev.width - next.width) <= 1 && Math.abs(prev.height - next.height) <= 1
+          ? prev
+          : next,
+      );
+    };
+
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [containerRef, aspectWidth, aspectHeight, insetX, insetY]);
+
+  return box;
+}
+
+export interface LiveViewportCanvasProps {
+  readonly device: DeviceItemDTO;
+  readonly generation?: number | null;
+  readonly variant?: ViewportFrameVariant;
+  readonly isAIActive?: boolean;
+  readonly diveHUD?: ReactNode;
+  readonly onGeneration?: (generation: number, currentUrl?: string) => void;
+  readonly onTelemetry?: (telemetry: MediaTelemetry) => void;
+  readonly onHandleReady?: (handle: LiveViewportHandle | null) => void;
 }
 
 export function LiveViewportCanvas({
   device,
-  generation,
+  generation = null,
+  variant = "auto",
+  isAIActive = false,
+  diveHUD,
   onGeneration,
-}: {
-  readonly device: DeviceItemDTO;
-  readonly generation: number | null;
-  readonly onGeneration?: (generation: number, currentUrl?: string) => void;
-}) {
+  onTelemetry,
+  onHandleReady,
+}: LiveViewportCanvasProps) {
   const { t } = useTranslation();
   const { addToast } = useWorkbenchStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -64,17 +125,38 @@ export function LiveViewportCanvas({
   const pointerTrackerRef = useRef(new ActivePointerTracker());
   const screenshotResolversRef = useRef(new Map<string, (blob: Blob | null, err?: string) => void>());
 
-  const [telemetry, setTelemetry] = useState<MediaTelemetry>(INITIAL_TELEMETRY);
+  const [telemetry, setTelemetry] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
   const [capturing, setCapturing] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [noOffscreen, setNoOffscreen] = useState(false);
+  const [canvasFocused, setCanvasFocused] = useState(false);
+  const [cues, setCues] = useState<Array<{ id: number; kind: "tap" | "swipe"; x: number; y: number; x2?: number; y2?: number }>>([]);
+  const cueSeqRef = useRef(0);
 
   const supportsHover = device.capabilities.inputs.includes("hover");
   const supportsMouse = device.capabilities.inputs.includes("mouse");
   const supportsResize = device.capabilities.inputs.includes("resize");
-  const supportsSystemKeys =
-    device.capabilities.inputs.includes("system_keys") || device.platform.toLowerCase() === "android";
   const isDirtyRect = device.capabilities.codecs[0] === "dirty-rect";
+
+  const resolvedVariant: Exclude<ViewportFrameVariant, "auto"> =
+    variant !== "auto"
+      ? variant
+      : device.platform.toLowerCase() === "desktop" || isDirtyRect
+        ? "display"
+        : "phone";
+
+  const supportsSystemKeys =
+    resolvedVariant !== "display" &&
+    (device.capabilities.inputs.includes("system_keys") || device.platform.toLowerCase() === "android");
+
+  const defaultAspectW = resolvedVariant === "phone" ? 9 : 16;
+  const defaultAspectH = resolvedVariant === "phone" ? 19.5 : 9;
+  const aspectW = telemetry.width > 0 ? telemetry.width : device.capabilities.nativeWidth || defaultAspectW;
+  const aspectH = telemetry.height > 0 ? telemetry.height : device.capabilities.nativeHeight || defaultAspectH;
+
+  const insetX = resolvedVariant === "phone" ? 56 : resolvedVariant === "display" ? 52 : 0;
+  const insetY = resolvedVariant === "phone" ? 128 : resolvedVariant === "display" ? 142 : 0;
+  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, insetX, insetY);
 
   const sendWorker = useCallback((msg: MainToWorkerMessage, transfer?: Transferable[]) => {
     workerRef.current?.postMessage(msg, transfer ?? []);
@@ -87,6 +169,31 @@ export function LiveViewportCanvas({
     [sendWorker],
   );
 
+  const handleReconnect = useCallback(() => {
+    setErrorText(null);
+    sendWorker({ type: "connect", wsUrl: buildStreamWsUrl(device.pluginId, device.id) });
+    sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
+  }, [device.pluginId, device.id, sendWorker]);
+
+  const captureScreenshot = useCallback(async (): Promise<Blob | null> => {
+    const requestId = `shot-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise<Blob | null>((resolve) => {
+      screenshotResolversRef.current.set(requestId, (b) => resolve(b));
+      sendWorker({ type: "screenshot", requestId });
+      window.setTimeout(() => {
+        if (screenshotResolversRef.current.has(requestId)) {
+          screenshotResolversRef.current.delete(requestId);
+          resolve(null);
+        }
+      }, 4500);
+    });
+  }, [sendWorker]);
+
+  useEffect(() => {
+    onHandleReady?.({ sendControl: sendJsonEvent, reconnect: handleReconnect, captureScreenshot });
+    return () => onHandleReady?.(null);
+  }, [onHandleReady, sendJsonEvent, handleReconnect, captureScreenshot]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -98,6 +205,7 @@ export function LiveViewportCanvas({
       const msg = ev.data;
       if (msg.type === "telemetry") {
         setTelemetry(msg.telemetry);
+        onTelemetry?.(msg.telemetry);
         if (msg.telemetry.connected) setErrorText(null);
       } else if (msg.type === "generation") {
         onGeneration?.(msg.generation, msg.currentUrl);
@@ -115,6 +223,18 @@ export function LiveViewportCanvas({
           ctx.drawImage(msg.bitmap, 0, 0);
         }
         msg.bitmap.close();
+      } else if (msg.type === "visualCue") {
+        const cue = msg.cue;
+        const x = typeof cue.nx === "number" ? cue.nx : typeof cue.x === "number" ? cue.x : null;
+        const y = typeof cue.ny === "number" ? cue.ny : typeof cue.y === "number" ? cue.y : null;
+        if (x !== null && y !== null) {
+          cueSeqRef.current += 1;
+          const id = cueSeqRef.current;
+          setCues((prev) => [...prev.slice(-5), { id, kind: cue.kind, x, y, x2: cue.x2, y2: cue.y2 }]);
+          window.setTimeout(() => {
+            setCues((prev) => prev.filter((item) => item.id !== id));
+          }, cue.kind === "swipe" ? 860 : 720);
+        }
       } else if (msg.type === "error") {
         setErrorText(msg.message);
       }
@@ -140,14 +260,15 @@ export function LiveViewportCanvas({
       workerRef.current = null;
       screenshotResolversRef.current.clear();
     };
-  }, [device.pluginId, device.id, onGeneration]);
+  }, [device.pluginId, device.id, onGeneration, onTelemetry]);
 
   const mapPointer = (e: React.PointerEvent<HTMLCanvasElement> | React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
-    const fw = telemetry.width || device.capabilities.nativeWidth;
-    const fh = telemetry.height || device.capabilities.nativeHeight;
-    return mapClientPointToNormalized(e.clientX, e.clientY, canvas.getBoundingClientRect(), fw, fh, true);
+    const rect = canvas.getBoundingClientRect();
+    const fw = telemetry.width || device.capabilities.nativeWidth || rect.width;
+    const fh = telemetry.height || device.capabilities.nativeHeight || rect.height;
+    return mapClientPointToNormalized(e.clientX, e.clientY, rect, fw, fh, true);
   };
 
   const buttonName = (button: number): "left" | "middle" | "right" =>
@@ -207,8 +328,15 @@ export function LiveViewportCanvas({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (e.shiftKey && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.blur();
+      return;
+    }
     if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
     e.preventDefault();
+    e.stopPropagation();
     const modifiers = extractModifiers(e);
     sendJsonEvent({
       type: "key",
@@ -218,12 +346,6 @@ export function LiveViewportCanvas({
     });
   };
 
-  const handleReconnect = () => {
-    setErrorText(null);
-    sendWorker({ type: "connect", wsUrl: buildStreamWsUrl(device.pluginId, device.id) });
-    sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
-  };
-
   const handleResizePreset = async (preset: string) => {
     let target: { width: number; height: number } | null = null;
     if (preset === "1920x1080") target = { width: 1920, height: 1080 };
@@ -231,7 +353,7 @@ export function LiveViewportCanvas({
     else if (preset === "fit") {
       const rect = stageRef.current?.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
-      target = computeFitWindowSize(rect.width, rect.height);
+      target = computeFitWindowSize(rect.width - insetX, rect.height - insetY);
     }
     if (!target) return;
     const event: DeviceInputEvent = { type: "resize", width: target.width, height: target.height };
@@ -242,7 +364,7 @@ export function LiveViewportCanvas({
     try {
       await coreApi.sendDeviceInput(device.pluginId, device.id, [event], generation ?? undefined);
     } catch (err) {
-      addToast("error", err instanceof Error ? err.message : t("viewport.resizeFailed"));
+      addToast("error", err instanceof Error ? err.message : t("viewport.resizeFailed", "Resize failed"));
     }
   };
 
@@ -250,19 +372,9 @@ export function LiveViewportCanvas({
     if (capturing) return;
     setCapturing(true);
     try {
-      const requestId = `shot-${Date.now()}`;
-      const blob = await new Promise<Blob | null>((resolve) => {
-        screenshotResolversRef.current.set(requestId, (b) => resolve(b));
-        sendWorker({ type: "screenshot", requestId });
-        setTimeout(() => {
-          if (screenshotResolversRef.current.has(requestId)) {
-            screenshotResolversRef.current.delete(requestId);
-            resolve(null);
-          }
-        }, 4000);
-      });
+      const blob = await captureScreenshot();
       if (!blob) {
-        addToast("error", t("viewport.screenshotFailed"));
+        addToast("error", t("viewport.screenshotFailed", "Screenshot failed"));
         return;
       }
       const url = URL.createObjectURL(blob);
@@ -274,7 +386,7 @@ export function LiveViewportCanvas({
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1500);
-      addToast("success", t("viewport.screenshotSaved"));
+      addToast("success", t("viewport.screenshotSaved", "Screenshot saved"));
     } finally {
       setCapturing(false);
     }
@@ -283,121 +395,264 @@ export function LiveViewportCanvas({
   const hasFrame = telemetry.decodedFrames > 0;
   const dims = telemetry.width > 0 && telemetry.height > 0 ? `${telemetry.width}×${telemetry.height}` : "";
 
-  return (
-    <div className="flex flex-col items-center justify-between gap-2.5 px-3 py-2.5 w-full h-full min-h-0 bg-wb-canvas">
-      <div className="w-full flex items-center justify-center gap-2 shrink-0 min-h-[24px]">
-        <div className="inline-flex items-center gap-1.5 h-[22px] px-2.5 rounded-full text-[11px] font-medium wb-tabular bg-wb-subtle border-[0.5px] border-wb-sep text-wb-muted">
-          <span className={`w-1.5 h-1.5 rounded-full ${telemetry.connected ? "bg-wb-green" : errorText ? "bg-wb-red" : "bg-wb-orange"}`} />
-          <span>{telemetry.connected && hasFrame ? dims : telemetry.connected ? t("viewport.waitingFirstFrame") : t("viewport.connecting")}</span>
-          <span className="opacity-70">· {tierLabel(telemetry.tier, t)}</span>
-          {telemetry.fps > 0 && <span className="opacity-70">· {telemetry.fps}fps</span>}
-          {generation !== null && <span className="opacity-70">· {t("viewport.generationLabel", { gen: generation })}</span>}
+  const canvasElement = (
+    <div className="relative w-full h-full overflow-hidden bg-wb-card">
+      <canvas
+        ref={canvasRef}
+        tabIndex={0}
+        aria-label={t("viewport.canvasAria", "Live screen for {{name}}", { name: device.name })}
+        onFocus={() => setCanvasFocused(true)}
+        onBlur={() => setCanvasFocused(false)}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onWheel={handleWheel}
+        onKeyDown={handleKeyDown}
+        onContextMenu={(e) => e.preventDefault()}
+        className="block w-full h-full outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-wb-accent"
+      />
+      {cues.length > 0 && (
+        <div className="pointer-events-none absolute inset-0 z-[5] overflow-hidden" aria-hidden="true">
+          {cues.map((cue) =>
+            cue.kind === "swipe" && typeof cue.x2 === "number" && typeof cue.y2 === "number" ? (
+              <svg key={cue.id} className="wb-cue-swipe-svg absolute inset-0 w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+                <line x1={cue.x * 100} y1={cue.y * 100} x2={cue.x2 * 100} y2={cue.y2 * 100} stroke="var(--wb-halo-cyan)" strokeWidth="1.4" strokeLinecap="round" />
+                <circle cx={cue.x * 100} cy={cue.y * 100} r="1.8" fill="var(--wb-halo-cyan)" />
+              </svg>
+            ) : (
+              <div key={cue.id} className="wb-cue-tap" style={{ left: `${cue.x * 100}%`, top: `${cue.y * 100}%` }}>
+                <span className="wb-cue-tap-ring absolute w-9 h-9 rounded-full border-2 border-wb-halo-cyan" />
+                <span className="wb-cue-tap-core absolute w-3 h-3 rounded-full bg-wb-halo-cyan/80" />
+              </div>
+            ),
+          )}
         </div>
-        {supportsResize && (
+      )}
+      {canvasFocused && (
+        <div className="pointer-events-none absolute bottom-2 right-2 z-[6] px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/60 text-white/90">
+          {t("viewport.releaseFocusHint", "Shift+Esc to release focus")}
+        </div>
+      )}
+
+      {telemetry.tier === "jpeg" && telemetry.insecureContext && (
+        <div role="status" className="absolute top-2 left-1/2 -translate-x-1/2 z-10 inline-flex items-center gap-1.5 max-w-[92%] px-2.5 py-1 rounded-full text-[11px] text-wb-orange bg-wb-orange-soft border-[0.5px] border-wb-orange/35">
+          <ShieldAlert size={13} className="shrink-0" />
+          <span className="truncate">{t("viewport.insecureBanner", "Hardware decode requires HTTPS or localhost")}</span>
+        </div>
+      )}
+      {noOffscreen && (
+        <div role="status" className="absolute top-9 right-2 z-10 px-2 py-0.5 rounded-full text-[10px] text-wb-muted bg-wb-bar border-[0.5px] border-wb-sep">
+          {t("viewport.noOffscreenWarning", "Main-thread fallback")}
+        </div>
+      )}
+
+      {!hasFrame && (
+        <div
+          className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 px-4 text-center pointer-events-none text-wb-muted text-[12px]"
+          style={{ background: "var(--wb-surface-subtle)" }}
+        >
+          {!errorText && <span className="w-5 h-5 rounded-full border-2 border-wb-sep border-t-wb-accent animate-spin" aria-hidden="true" />}
+          <span>{errorText ?? (telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for first frame") : t("viewport.connecting", "Connecting"))}</span>
+          {errorText && (
+            <button type="button" className="pointer-events-auto wb-pill-btn is-compact active:scale-[0.97]" onClick={handleReconnect}>
+              {t("viewport.reconnect", "Reconnect")}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  if (resolvedVariant === "bare") {
+    return canvasElement;
+  }
+
+  const isPortraitPhone = resolvedVariant === "phone" && aspectH >= aspectW;
+
+  const topHudPill = (
+    <div className="w-full flex items-center justify-center gap-2 shrink-0 min-h-[26px]">
+      <div
+        className="inline-flex items-center gap-1.5 h-[24px] px-2.5 rounded-full text-[11px] font-medium wb-tabular border-[0.5px] border-wb-sep text-wb-muted"
+        style={{
+          background: "var(--wb-glass-bg)",
+          backdropFilter: "var(--wb-glass-filter)",
+          WebkitBackdropFilter: "var(--wb-glass-filter)",
+          boxShadow: "var(--wb-shadow-pill)",
+        }}
+      >
+        <span className={`w-1.5 h-1.5 rounded-full ${telemetry.connected ? "bg-wb-green" : errorText ? "bg-wb-red" : "bg-wb-orange"}`} />
+        <span>{telemetry.connected && hasFrame ? dims : telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for frame") : t("viewport.connecting", "Connecting")}</span>
+        <span className="opacity-70">· {tierLabel(telemetry.tier, t)}</span>
+        {telemetry.fps > 0 && <span className="opacity-70">· {telemetry.fps}fps</span>}
+        {generation !== null && <span className="opacity-70">· {t("viewport.generationLabel", { gen: generation, defaultValue: `gen ${generation}` })}</span>}
+      </div>
+      {supportsResize && (() => {
+        const currentSizeValue = telemetry.width > 0 && telemetry.height > 0 ? `${telemetry.width}x${telemetry.height}` : "";
+        const presetOptions = [
+          { value: "1920x1080", label: t("viewport.resize1080p", "1920×1080") },
+          { value: "2560x1440", label: t("viewport.resize1440p", "2560×1440") },
+          ...(currentSizeValue && currentSizeValue !== "1920x1080" && currentSizeValue !== "2560x1440"
+            ? [{ value: currentSizeValue, label: dims }]
+            : []),
+          { value: "fit", label: t("viewport.resizeFitWindow", "Fit Window") },
+        ];
+        return (
           <MacSelect
             compact
-            value=""
-            onValueChange={(preset) => void handleResizePreset(preset)}
-            ariaLabel={t("viewport.resizeLabel")}
-            placeholder={dims || t("viewport.resizeLabel")}
-            options={[
-              { value: "1920x1080", label: t("viewport.resize1080p") },
-              { value: "2560x1440", label: t("viewport.resize1440p") },
-              { value: "fit", label: t("viewport.resizeFitWindow") },
-            ]}
+            value={currentSizeValue}
+            onValueChange={(preset) => {
+              if (preset !== currentSizeValue) void handleResizePreset(preset);
+            }}
+            ariaLabel={t("viewport.resizeLabel", "Resolution")}
+            placeholder={dims || t("viewport.resizeLabel", "Resolution")}
+            options={presetOptions}
           />
-        )}
-      </div>
+        );
+      })()}
+    </div>
+  );
 
-      <div ref={stageRef} className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden">
-        {telemetry.tier === "jpeg" && telemetry.insecureContext && (
-          <div role="status" className="absolute top-1 z-10 inline-flex items-center gap-1.5 max-w-[92%] px-2.5 py-1 rounded-full text-[11px] text-wb-orange bg-wb-orange-soft border-[0.5px] border-wb-orange/35">
-            <ShieldAlert size={13} className="shrink-0" />
-            <span>{t("viewport.insecureBanner")}</span>
-          </div>
-        )}
-        {noOffscreen && (
-          <div role="status" className="absolute top-9 z-10 px-2.5 py-1 rounded-full text-[10.5px] text-wb-muted bg-wb-bar border-[0.5px] border-wb-sep">
-            {t("viewport.noOffscreenWarning")}
-          </div>
-        )}
-
-        <canvas
-          ref={canvasRef}
-          tabIndex={0}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          onWheel={handleWheel}
-          onKeyDown={handleKeyDown}
-          onContextMenu={(e) => e.preventDefault()}
-          className="max-w-full max-h-full w-full h-full object-contain rounded-[10px] bg-black outline-none focus-visible:ring-2 focus-visible:ring-wb-accent"
-        />
-
-        {!hasFrame && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none text-white/80 text-[12px]">
-            <span>{errorText ?? t("viewport.connecting")}</span>
-            {errorText && (
-              <button
-                type="button"
-                className="pointer-events-auto wb-pill-btn is-compact"
-                onClick={handleReconnect}
-              >
-                {t("viewport.reconnect")}
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      <div className="shrink-0 wb-glass-capsule h-8 px-1.5">
+  const bottomCapsule = (
+    <div className="shrink-0 flex flex-col items-center gap-2">
+      {isAIActive && diveHUD}
+      <div
+        className="wb-glass-capsule h-8 px-1.5"
+        style={{
+          background: "var(--wb-glass-bg)",
+          backdropFilter: "var(--wb-glass-filter)",
+          WebkitBackdropFilter: "var(--wb-glass-filter)",
+          boxShadow: "inset 0 0.5px 0 var(--wb-glass-rim-top), var(--wb-shadow-glass)",
+        }}
+      >
         {supportsSystemKeys && (
           <>
             <button
               type="button"
-              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover cursor-pointer"
+              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
               onClick={() => sendJsonEvent({ type: "system_key", key: "back" })}
             >
               <ChevronLeft size={12} />
-              <span>{t("viewport.backKey")}</span>
+              <span>{t("viewport.backKey", "Back")}</span>
             </button>
             <button
               type="button"
-              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover cursor-pointer"
+              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
               onClick={() => sendJsonEvent({ type: "system_key", key: "home" })}
             >
               <Circle size={10} />
-              <span>{t("viewport.homeKey")}</span>
+              <span>{t("viewport.homeKey", "Home")}</span>
+            </button>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
+              onClick={() => sendJsonEvent({ type: "system_key", key: "enter" })}
+            >
+              <CornerDownLeft size={11.5} />
+              <span>{t("viewport.enterKey", "Enter")}</span>
             </button>
           </>
         )}
         <button
           type="button"
-          className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover cursor-pointer"
-          onClick={() => sendJsonEvent({ type: "system_key", key: "enter" })}
-        >
-          <CornerDownLeft size={11.5} />
-          <span>{t("viewport.enterKey")}</span>
-        </button>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover cursor-pointer disabled:opacity-50"
+          className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer disabled:opacity-50"
           disabled={capturing}
           onClick={() => void handleScreenshot()}
         >
           <Camera size={12} />
-          <span>{capturing ? t("viewport.capturing") : t("viewport.screenshot")}</span>
+          <span>{capturing ? t("viewport.capturing", "Saving…") : t("viewport.screenshot", "Screenshot")}</span>
         </button>
         <button
           type="button"
-          className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover cursor-pointer"
+          className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
           onClick={handleReconnect}
         >
           <RotateCw size={11.5} />
-          <span>{t("viewport.reconnect")}</span>
+          <span>{t("viewport.reconnect", "Reconnect")}</span>
         </button>
       </div>
+    </div>
+  );
+
+  return (
+    <div ref={stageRef} className="flex flex-col items-center justify-between gap-2.5 px-4 py-3 w-full h-full min-h-0 bg-wb-canvas overflow-hidden">
+      {topHudPill}
+
+      <div className="flex-1 min-h-0 w-full flex flex-col items-center justify-center overflow-hidden">
+        {resolvedVariant === "phone" ? (
+          <div
+            className="relative flex flex-col items-center transition-[box-shadow,border-color] duration-200"
+            style={{
+              padding: "9px",
+              borderRadius: isPortraitPhone ? "30px" : "24px",
+              background: "linear-gradient(155deg, #2f3136 0%, #17181c 48%, #25272c 100%)",
+              boxShadow: isAIActive
+                ? "0 0 0 2px color-mix(in srgb, var(--wb-accent) 60%, transparent), inset 0 1px 0.5px rgba(255,255,255,0.22), 0 22px 50px rgba(0,0,0,0.34)"
+                : "inset 0 1px 0.5px rgba(255,255,255,0.22), inset 0 0 0 1px rgba(255,255,255,0.08), 0 22px 46px rgba(0,0,0,0.26), 0 4px 12px rgba(0,0,0,0.14)",
+            }}
+          >
+            {isPortraitPhone && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute top-[15px] left-1/2 -translate-x-1/2 z-[6] w-[42px] h-[5px] rounded-full bg-black/55 border-[0.5px] border-white/10"
+              />
+            )}
+            <div
+              className="relative overflow-hidden bg-wb-card"
+              style={{
+                width: fitted ? `${fitted.width}px` : "auto",
+                height: fitted ? `${fitted.height}px` : "auto",
+                borderRadius: isPortraitPhone ? "22px" : "16px",
+              }}
+            >
+              {canvasElement}
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center">
+            <div
+              className="relative transition-[box-shadow,border-color] duration-200"
+              style={{
+                padding: "9px",
+                borderRadius: "14px",
+                background: "linear-gradient(160deg, #2a2c31 0%, #18191d 55%, #23252a 100%)",
+                boxShadow: isAIActive
+                  ? "0 0 0 2px color-mix(in srgb, var(--wb-accent) 60%, transparent), inset 0 1px 0.5px rgba(255,255,255,0.2), 0 22px 52px rgba(0,0,0,0.3)"
+                  : "inset 0 1px 0.5px rgba(255,255,255,0.2), inset 0 0 0 1px rgba(255,255,255,0.08), 0 20px 48px rgba(0,0,0,0.24), 0 4px 12px rgba(0,0,0,0.12)",
+              }}
+            >
+              <div
+                className="relative overflow-hidden rounded-[6px] bg-wb-card"
+                style={{
+                  width: fitted ? `${fitted.width}px` : "auto",
+                  height: fitted ? `${fitted.height}px` : "auto",
+                }}
+              >
+                {canvasElement}
+              </div>
+            </div>
+            {/* Subtle Apple Studio Display aluminum neck & foot */}
+            <div
+              aria-hidden="true"
+              className="w-[64px] h-[20px]"
+              style={{
+                background: "linear-gradient(180deg, #b8bcc4 0%, #d9dde4 55%, #c5c9d1 100%)",
+                clipPath: "polygon(12% 0%, 88% 0%, 100% 100%, 0% 100%)",
+              }}
+            />
+            <div
+              aria-hidden="true"
+              className="w-[128px] h-[6px] rounded-full"
+              style={{
+                background: "linear-gradient(180deg, #e5e8ee 0%, #b6bac2 100%)",
+                boxShadow: "0 4px 10px rgba(0,0,0,0.18)",
+              }}
+            />
+          </div>
+        )}
+      </div>
+
+      {bottomCapsule}
     </div>
   );
 }

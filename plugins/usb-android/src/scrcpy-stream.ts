@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   CORE_ERROR_CODES,
   OSP_TIMEOUTS_MS,
+  OspPluginError,
   type DeviceInputEvent,
   type PluginLogger,
 } from "@anyscreendive/protocol";
@@ -16,7 +17,7 @@ import PQueue from "p-queue";
 import pRetry, { AbortError } from "p-retry";
 import writeFileAtomic from "write-file-atomic";
 import { type AdbClient, findBinaryOnPath } from "./adb.ts";
-import { UsbAndroidPluginError, isAbortError, toErrorMessage } from "./errors.ts";
+import { isAbortError, toErrorMessage } from "./errors.ts";
 import {
   ScrcpyStreamNormalizer,
   androidDigitKeycode,
@@ -82,8 +83,10 @@ export async function resolveScrcpyServer(opts: {
   const explicit = process.env.SCRCPY_SERVER_PATH?.trim();
   if (explicit) {
     if (!(await fileExists(explicit))) {
-      throw new UsbAndroidPluginError("SCRCPY_SERVER_NOT_FOUND", `SCRCPY_SERVER_PATH does not exist: ${explicit}`, {
+      throw new OspPluginError({
         status: 503,
+        errorCode: "SCRCPY_SERVER_NOT_FOUND",
+        message: `SCRCPY_SERVER_PATH does not exist: ${explicit}`,
       });
     }
     return { path: explicit, version };
@@ -109,11 +112,11 @@ export async function resolveScrcpyServer(opts: {
   }
 
   if (process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD === "0") {
-    throw new UsbAndroidPluginError(
-      "SCRCPY_SERVER_NOT_FOUND",
-      `scrcpy-server v${version} not found. Set SCRCPY_SERVER_PATH or run: npx @yume-chan/fetch-scrcpy-server ${version}`,
-      { status: 503 },
-    );
+    throw new OspPluginError({
+      status: 503,
+      errorCode: "SCRCPY_SERVER_NOT_FOUND",
+      message: `scrcpy-server v${version} not found. Set SCRCPY_SERVER_PATH or run: npx @yume-chan/fetch-scrcpy-server ${version}`,
+    });
   }
 
   const existing = downloadInFlight.get(cachedPath);
@@ -124,22 +127,36 @@ export async function resolveScrcpyServer(opts: {
     opts.logger.info(`Downloading scrcpy-server v${version} (Apache-2.0) to ${cachedPath}`);
     const timeoutSig = AbortSignal.timeout(30_000);
     const sig = opts.signal ? AbortSignal.any([opts.signal, timeoutSig]) : timeoutSig;
-    const response = await fetch(url, { signal: sig });
-    if (!response.ok) {
-      throw new UsbAndroidPluginError(
-        "SCRCPY_SERVER_DOWNLOAD_FAILED",
-        `Failed to download scrcpy-server v${version} (HTTP ${response.status}). Set SCRCPY_SERVER_PATH to a local jar.`,
-        { status: 503 },
-      );
-    }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength < 10_000) {
-      throw new UsbAndroidPluginError("SCRCPY_SERVER_DOWNLOAD_FAILED", "Downloaded scrcpy-server archive is unexpectedly small.", {
-        status: 503,
-      });
-    }
+    const bytes = await pRetry(
+      async () => {
+        const response = await fetch(url, { signal: sig });
+        if (!response.ok) {
+          const err = new OspPluginError({
+            status: 503,
+            errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
+            message: `Failed to download scrcpy-server v${version} (HTTP ${response.status}). Set SCRCPY_SERVER_PATH to a local jar.`,
+          });
+          if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+            throw new AbortError(err);
+          }
+          throw err;
+        }
+        const payload = new Uint8Array(await response.arrayBuffer());
+        if (payload.byteLength < 10_000) {
+          throw new AbortError(
+            new OspPluginError({
+              status: 503,
+              errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
+              message: "Downloaded scrcpy-server archive is unexpectedly small.",
+            }),
+          );
+        }
+        return payload;
+      },
+      { retries: 2, minTimeout: 400, maxTimeout: 1_200, signal: sig },
+    );
     await mkdir(opts.dataDir, { recursive: true });
-    await writeFileAtomic(cachedPath, bytes, { mode: 0o644 });
+    await writeFileAtomic(cachedPath, Buffer.from(bytes), { mode: 0o644 });
     return { path: cachedPath, version };
   })().finally(() => {
     downloadInFlight.delete(cachedPath);
@@ -302,7 +319,7 @@ export class ScrcpyDeviceSession {
 
   ensureStarted(signal?: AbortSignal): Promise<void> {
     if (this.disposed) {
-      return Promise.reject(new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, "usb-android plugin has been stopped", { status: 503 }));
+      return Promise.reject(new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: "usb-android plugin has been stopped" }));
     }
     if (this.isReady) return Promise.resolve();
     if (!this.startPromise) {
@@ -332,19 +349,22 @@ export class ScrcpyDeviceSession {
       };
       const onAbort = () => {
         waiter.reject(
-          new UsbAndroidPluginError(CORE_ERROR_CODES.PLUGIN_TIMEOUT, "Aborted while waiting for scrcpy control channel", {
+          new OspPluginError({
             status: 504,
+            errorCode: CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            message: "Aborted while waiting for scrcpy control channel",
             outcomeUnknown: false,
           }),
         );
       };
       const timer = setTimeout(() => {
         waiter.reject(
-          new UsbAndroidPluginError(
-            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
-            `Timed out waiting ${timeoutMs}ms for scrcpy channel on ${this.serial}`,
-            { status: 504, outcomeUnknown: false },
-          ),
+          new OspPluginError({
+            status: 504,
+            errorCode: CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            message: `Timed out waiting ${timeoutMs}ms for scrcpy channel on ${this.serial}`,
+            outcomeUnknown: false,
+          }),
         );
       }, timeoutMs);
       timer.unref?.();
@@ -378,7 +398,7 @@ export class ScrcpyDeviceSession {
 
   async stop(): Promise<void> {
     this.disposed = true;
-    const stopErr = new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, `Session stopped for ${this.serial}`, { status: 503 });
+    const stopErr = new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: `Session stopped for ${this.serial}` });
     for (const waiter of [...this.readyWaiters]) waiter.reject(stopErr);
     this.inputQueue.clear();
     await Promise.race([
@@ -414,8 +434,10 @@ export class ScrcpyDeviceSession {
       signal,
     });
     if (res.exitCode !== 0 || res.stdout.byteLength === 0) {
-      throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, res.stderr.trim() || `screencap failed for ${this.serial}`, {
+      throw new OspPluginError({
         status: 500,
+        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+        message: res.stderr.trim() || `screencap failed for ${this.serial}`,
       });
     }
     const dims = parsePngDimensions(res.stdout);
@@ -458,11 +480,11 @@ export class ScrcpyDeviceSession {
         signal: combinedSignal,
       });
       if (fwd.exitCode !== 0) {
-        throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, fwd.stderr.trim() || "adb forward failed", { status: 500 });
+        throw new OspPluginError({ status: 500, errorCode: CORE_ERROR_CODES.INTERNAL_ERROR, message: fwd.stderr.trim() || "adb forward failed" });
       }
       const port = Number.parseInt(fwd.stdout.trim(), 10);
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, `Invalid forwarded port: ${fwd.stdout.trim()}`, { status: 500 });
+        throw new OspPluginError({ status: 500, errorCode: CORE_ERROR_CODES.INTERNAL_ERROR, message: `Invalid forwarded port: ${fwd.stdout.trim()}` });
       }
       await this.opts.adb.trackForward(this.serial, port);
       let forwardRemoved = false;
@@ -478,8 +500,10 @@ export class ScrcpyDeviceSession {
         signal: combinedSignal,
       });
       if (push.exitCode !== 0) {
-        throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, push.stderr.trim() || "Failed to push scrcpy-server jar", {
+        throw new OspPluginError({
           status: 500,
+          errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+          message: push.stderr.trim() || "Failed to push scrcpy-server jar",
         });
       }
       stack.defer(async () => {
@@ -564,13 +588,13 @@ export class ScrcpyDeviceSession {
     } catch (err) {
       await stack.disposeAsync().catch(() => {});
       const wrapped =
-        err instanceof UsbAndroidPluginError
+        err instanceof OspPluginError
           ? err
-          : new UsbAndroidPluginError(
-              isAbortError(err) ? CORE_ERROR_CODES.PLUGIN_TIMEOUT : CORE_ERROR_CODES.INTERNAL_ERROR,
-              `Failed to start scrcpy on ${this.serial}: ${toErrorMessage(err)}`,
-              { status: isAbortError(err) ? 504 : 500, cause: err },
-            );
+          : new OspPluginError({
+              status: isAbortError(err) ? 504 : 500,
+              errorCode: isAbortError(err) ? CORE_ERROR_CODES.PLUGIN_TIMEOUT : CORE_ERROR_CODES.INTERNAL_ERROR,
+              message: `Failed to start scrcpy on ${this.serial}: ${toErrorMessage(err)}`,
+            });
       for (const waiter of [...this.readyWaiters]) waiter.reject(wrapped);
       throw wrapped;
     }
@@ -632,8 +656,10 @@ export class ScrcpyDeviceSession {
     throwIfAborted(signal);
     const active = this.active;
     if (!active || active.controlSocket.destroyed) {
-      throw new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, `scrcpy control socket is not connected for ${this.serial}`, {
+      throw new OspPluginError({
         status: 503,
+        errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
+        message: `scrcpy control socket is not connected for ${this.serial}`,
       });
     }
     active.controlSocket.write(bytes);
@@ -642,8 +668,10 @@ export class ScrcpyDeviceSession {
   private getSerializer(): ScrcpyControlMessageSerializer {
     const active = this.active;
     if (!active) {
-      throw new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, `scrcpy control channel unavailable for ${this.serial}`, {
+      throw new OspPluginError({
         status: 503,
+        errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
+        message: `scrcpy control channel unavailable for ${this.serial}`,
       });
     }
     return active.serializer;

@@ -1,0 +1,558 @@
+import { ChevronDown, Pause, Play } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { cx } from "../lib/ui";
+import {
+  formatCompactTime, getSourceTimelineSec, hasMaskedMultiKeyPointFailure,
+  resolveKeyPointTargetSec, resolveStageTargetSec, type RunVideoSource,
+} from "../lib/videoSourceResolver";
+import {
+  isInconclusiveVerdict, isKeyPointInconclusive, isRunCardInconclusive, resolveStageVerdict,
+  type SwiftKeyPointItem, type SwiftKeyPointReviewItem, type SwiftRunCard,
+  type SwiftStageItem, type SwiftStageReviewItem,
+} from "../types";
+import { AuditEvidenceStrip } from "./AuditEvidenceStrip";
+import { RichEditorialText } from "./RichEditorialText";
+
+export type SeekHandler = (
+  rowKey: string,
+  stageIdx: number,
+  sec: number | null,
+  frameUrl: string | null,
+) => void;
+
+export interface PlayerViewState {
+  activeSourceId: string | null;
+  blobVersion: number;
+  activeRowKey: string | null;
+  posterCleared: boolean;
+  previewFrameUrl: string | null;
+  isPlaying: boolean;
+  hasInteracted: boolean;
+  isBuffering: boolean;
+  isSwitchingSource: boolean;
+  retryNonce: number;
+  currentTimeSec: number;
+  durationSec: number;
+}
+
+export const initPlayerState = (srcId: string | null): PlayerViewState => ({
+  activeSourceId: srcId, blobVersion: 0, activeRowKey: null, posterCleared: false,
+  previewFrameUrl: null, isPlaying: false, hasInteracted: false, isBuffering: false,
+  isSwitchingSource: false, retryNonce: 0, currentTimeSec: 0, durationSec: 0,
+});
+
+export const toTimelineSec = (el: HTMLVideoElement, src: RunVideoSource) => {
+  const tl = getSourceTimelineSec(src);
+  return tl > 0 && Number.isFinite(el.duration) && el.duration > 0
+    ? el.currentTime * (tl / el.duration)
+    : el.currentTime;
+};
+
+export const safeSetCurrentTime = (el: HTMLVideoElement, sec: number): boolean => {
+  try {
+    el.currentTime = sec;
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const STATUS_META = {
+  inconclusive: { cls: "assert-badge is-inconclusive", label: "无法判定" },
+  fail: { cls: "assert-badge is-fail", label: "未通过" },
+  pass: { cls: "assert-badge is-pass", label: "通过" },
+  skipped: { cls: "assert-badge is-skip", label: "已跳过" },
+  unexecuted: { cls: "assert-badge is-skip", label: "未执行" },
+  exempt: { cls: "assert-badge is-skip", label: "免审" },
+} as const;
+
+export const assertStatusMeta = (stage: SwiftStageItem) => STATUS_META[resolveStageVerdict(stage)];
+
+export type EvidenceDotTone = "pass" | "fail" | "inconclusive" | "neutral";
+
+export interface EvidenceRowProps {
+  rowKey: string;
+  stageTag: string;
+  stageIndex: number;
+  segmentIndex?: number | null;
+  segmentLabel?: string | null;
+  bodyText: string;
+  badgeCls: string;
+  badgeLabel: string;
+  statusTone?: EvidenceDotTone;
+  isNonExecutable?: boolean;
+  isFailed: boolean;
+  isInconclusive: boolean;
+  observed?: string | null;
+  reasonText: string;
+  reviewDiffLabel?: string | null;
+  reviewReason?: string | null;
+  isActive: boolean;
+  canSeek: boolean;
+  targetSec: number | null;
+  frameUrl: string | null;
+  isRetryTarget?: boolean;
+  onSeek: SeekHandler;
+}
+
+export function EvidenceAssertionRow(p: EvidenceRowProps) {
+  const interactive = p.canSeek && !p.isNonExecutable && (p.targetSec !== null || Boolean(p.frameUrl));
+  const hasDiff = Boolean(p.reviewDiffLabel);
+  const dotTone: EvidenceDotTone = p.statusTone
+    ?? (p.isInconclusive ? "inconclusive"
+      : p.isFailed ? "fail"
+        : p.badgeCls.includes("is-pass") ? "pass"
+          : "neutral");
+  const cls = cx(
+    "assert-item",
+    interactive ? "is-clickable" : "is-static cursor-default",
+    p.isActive && "is-active",
+    hasDiff && "is-review-diff",
+    p.isInconclusive && "is-inconclusive",
+  );
+  const content = (
+    <>
+      <div className="assert-item-top">
+        <span className="assert-stage tabular">
+          <span className={`assert-status-dot is-${dotTone}`} aria-hidden="true" />
+          <span>{p.stageTag}</span>
+        </span>
+        <div className="flex-1 min-w-0">
+          <RichEditorialText text={p.bodyText} size="xs" />
+        </div>
+        <div className="flex items-center gap-[5px] shrink-0 flex-wrap justify-end">
+          {p.segmentIndex != null && p.segmentIndex > 1 && (
+            <span className="assert-segment-tag tabular" title={p.segmentLabel || `续段 ${p.segmentIndex}`}>
+              续段 {p.segmentIndex}
+            </span>
+          )}
+          {interactive && (
+            p.isRetryTarget ? (
+              <span className="assert-segment-tag inline-flex items-center gap-[3px]" title="点击切换到补跑录屏">
+                <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
+                <span>补跑</span>
+              </span>
+            ) : p.targetSec !== null ? (
+              <span className="assert-time-chip inline-flex items-center gap-[3px] tabular">
+                <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
+                <span>{p.targetSec.toFixed(1)}s</span>
+              </span>
+            ) : (
+              <span className="assert-time-chip inline-flex items-center gap-[3px]">
+                <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
+                <span>关键帧</span>
+              </span>
+            )
+          )}
+          <span className={p.badgeCls}>{p.badgeLabel}</span>
+          {hasDiff && (
+            <span
+              className="text-[10px] font-semibold px-1.5 py-[1.5px] rounded-full bg-(--warn-pill-bg) text-chat-orange whitespace-nowrap"
+              title={p.reviewReason || undefined}
+            >
+              终审→{p.reviewDiffLabel}
+            </span>
+          )}
+        </div>
+      </div>
+      {p.observed && <div className="pl-[11px] text-[11px] leading-[1.38] text-chat-tertiary">所见：{p.observed}</div>}
+      {p.reasonText && (
+        <div className={cx("pl-[11px] assert-item-reason", p.isInconclusive && "is-inconclusive")}>
+          <RichEditorialText text={p.reasonText} size="xs" muted={!p.isFailed && !p.isInconclusive} danger={p.isFailed} />
+        </div>
+      )}
+      {hasDiff && p.reviewReason && (
+        <div className="pl-[11px] text-[11px] leading-[1.4] text-chat-orange font-medium">终审：{p.reviewReason}</div>
+      )}
+    </>
+  );
+  if (!interactive) return <div className={cls}>{content}</div>;
+  const title = p.isRetryTarget
+    ? "切换到补跑录屏播放"
+    : p.targetSec !== null
+      ? `跳转到视频 ${p.targetSec.toFixed(2)}s`
+      : "查看对应关键帧";
+  return (
+    <button type="button" className={cls} title={title} onClick={() => p.onSeek(p.rowKey, p.stageIndex, p.targetSec, p.frameUrl)}>
+      {content}
+    </button>
+  );
+}
+
+export function buildAssertionEntries(params: {
+  displayRows: readonly SwiftStageItem[];
+  reviewByStage: Map<number, SwiftStageReviewItem>;
+  targetByStage: Map<number, RunVideoSource | null>;
+  activeRowKey: string | null;
+  canSeek: boolean;
+  onSeek: SeekHandler;
+}) {
+  const { displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, onSeek } = params;
+  const attentionEntries: Array<{ key: string; node: ReactNode }> = [];
+  const passedEntries: Array<{ key: string; node: ReactNode }> = [];
+
+  const mkStage = (
+    rowKey: string,
+    st: SwiftStageItem,
+    rev: SwiftStageReviewItem | undefined,
+    src: RunVideoSource | null,
+    fb?: string,
+  ) => {
+    const verdict = resolveStageVerdict(st);
+    const isNonExecutable = verdict === "unexecuted" || verdict === "skipped";
+    const statusTone: EvidenceDotTone =
+      verdict === "pass" ? "pass" : verdict === "fail" ? "fail" : verdict === "inconclusive" ? "inconclusive" : "neutral";
+    const meta = assertStatusMeta(st);
+    const diff = Boolean(rev && !rev.agrees);
+    const diffLbl = diff && rev
+      ? (isInconclusiveVerdict(rev.verdict) ? "无法判定" : rev.reviewedPassed ? "通过" : "未通过")
+      : null;
+    return (
+      <EvidenceAssertionRow
+        key={rowKey} rowKey={rowKey} stageTag={`阶段 ${st.index}`} stageIndex={st.index}
+        segmentIndex={st.segmentIndex} segmentLabel={st.segmentLabel} bodyText={st.assertText?.trim() || st.act}
+        badgeCls={meta.cls} badgeLabel={meta.label} statusTone={statusTone} isNonExecutable={isNonExecutable}
+        isFailed={verdict === "fail"} isInconclusive={verdict === "inconclusive"}
+        reasonText={st.auditReason?.trim() || fb || ""} reviewDiffLabel={diffLbl} reviewReason={diff ? rev?.reason : null}
+        isActive={activeRowKey === rowKey} canSeek={canSeek}
+        targetSec={isNonExecutable ? null : resolveStageTargetSec(st, src)}
+        frameUrl={isNonExecutable ? null : (st.frameURLString ?? null)}
+        isRetryTarget={src?.kind === "retry"} onSeek={onSeek}
+      />
+    );
+  };
+
+  const mkKp = (
+    rowKey: string,
+    st: SwiftStageItem,
+    kp: SwiftKeyPointItem,
+    rev: SwiftKeyPointReviewItem | undefined,
+    src: RunVideoSource | null,
+  ) => {
+    const inc = isKeyPointInconclusive(kp);
+    const diff = Boolean(rev && !rev.agrees);
+    return (
+      <EvidenceAssertionRow
+        key={rowKey} rowKey={rowKey} stageTag={`阶段 ${st.index}.${kp.index}`} stageIndex={st.index}
+        segmentIndex={st.segmentIndex} segmentLabel={st.segmentLabel} bodyText={kp.point}
+        badgeCls={inc ? "assert-badge is-inconclusive" : kp.ok ? "assert-badge is-pass" : "assert-badge is-fail"}
+        badgeLabel={inc ? "无法判定" : kp.ok ? "通过" : "未通过"}
+        statusTone={inc ? "inconclusive" : kp.ok ? "pass" : "fail"}
+        isFailed={!kp.ok && !inc} isInconclusive={inc}
+        observed={kp.observed?.trim() && kp.observed.trim() !== kp.evidence.trim() ? kp.observed : null}
+        reasonText={kp.evidence} reviewDiffLabel={diff && rev ? (rev.reviewedPassed ? "通过" : "未通过") : null}
+        reviewReason={diff ? rev?.reason : null} isActive={activeRowKey === rowKey} canSeek={canSeek}
+        targetSec={resolveKeyPointTargetSec(st, kp, src)} frameUrl={kp.frameURLString ?? st.frameURLString ?? null}
+        isRetryTarget={src?.kind === "retry"} onSeek={onSeek}
+      />
+    );
+  };
+
+  for (const st of displayRows) {
+    const rev = reviewByStage.get(st.index);
+    const src = targetByStage.get(st.index) ?? null;
+    if (st.keyPoints && st.keyPoints.length >= 2) {
+      const maskedInc = resolveStageVerdict(st) === "inconclusive" && !st.keyPoints.some(isKeyPointInconclusive);
+      if (hasMaskedMultiKeyPointFailure(st) || maskedInc || Boolean(rev && !rev.agrees && !rev.keyPointReviews?.length)) {
+        const fb = maskedInc
+          ? "当前条件不足，无法判定"
+          : hasMaskedMultiKeyPointFailure(st) ? "阶段断言核验未通过" : undefined;
+        attentionEntries.push({ key: `stage-fail:${st.index}`, node: mkStage(`stage-fail:${st.index}`, st, rev, src, fb) });
+      }
+      const kpRevs = new Map((rev?.keyPointReviews ?? []).map((r) => [r.index, r]));
+      for (const kp of st.keyPoints) {
+        const k = `kp:${st.index}:${kp.index}`;
+        const r = kpRevs.get(kp.index);
+        (!isKeyPointInconclusive(kp) && kp.ok && (!r || r.agrees) ? passedEntries : attentionEntries)
+          .push({ key: k, node: mkKp(k, st, kp, r, src) });
+      }
+    } else {
+      const k = `stage:${st.index}`;
+      (resolveStageVerdict(st) === "pass" && (!rev || rev.agrees) ? passedEntries : attentionEntries)
+        .push({ key: k, node: mkStage(k, st, rev, src) });
+    }
+  }
+  return { attentionEntries, passedEntries };
+}
+
+export function RunVideoControlsBar({
+  isPlaying, currentTimeSec, displayDuration, progressPct, onScrub, onTogglePlay,
+}: {
+  isPlaying: boolean;
+  currentTimeSec: number;
+  displayDuration: number;
+  progressPct: number;
+  onScrub: (e: MouseEvent<HTMLDivElement>) => void;
+  onTogglePlay: () => void;
+}) {
+  return (
+    <div className="run-video-bar" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="run-video-scrub"
+        onClick={onScrub}
+        role="slider"
+        aria-label="回放进度"
+        aria-valuemin={0}
+        aria-valuemax={Math.round(displayDuration)}
+        aria-valuenow={Math.round(currentTimeSec)}
+      >
+        <div className="run-video-scrub-fill" style={{ width: `${progressPct}%` }} />
+      </div>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          className="run-video-play-btn"
+          onClick={onTogglePlay}
+          aria-label={isPlaying ? "暂停" : "播放"}
+          title={isPlaying ? "暂停" : "播放"}
+        >
+          {isPlaying
+            ? <Pause size={10} fill="currentColor" aria-hidden="true" />
+            : <Play size={10} fill="currentColor" aria-hidden="true" />}
+        </button>
+        <span className="text-[10px] font-medium text-white/92 whitespace-nowrap truncate tabular">
+          {formatCompactTime(currentTimeSec)}
+          {displayDuration > 0 ? ` / ${formatCompactTime(displayDuration)}` : ""}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export function RunAssertionListPanel(props: {
+  card: SwiftRunCard;
+  displayRows: readonly SwiftStageItem[];
+  assertStages: readonly SwiftStageItem[];
+  toolNotes: readonly SwiftStageItem[];
+  targetByStage: Map<number, RunVideoSource | null>;
+  counts: {
+    passedCount: number;
+    failedCount: number;
+    inconclusiveCount: number;
+    skippedCount: number;
+    exemptCount: number;
+  };
+  abortedBeforeFirst: boolean;
+  attentionEntries: ReadonlyArray<{ key: string; node: ReactNode }>;
+  passedEntries: ReadonlyArray<{ key: string; node: ReactNode }>;
+  activeRowKey: string | null;
+  canSeek: boolean;
+  onSeek: SeekHandler;
+}) {
+  const {
+    card, displayRows, assertStages, toolNotes, targetByStage, counts,
+    abortedBeforeFirst, attentionEntries, passedEntries, activeRowKey, canSeek, onSeek,
+  } = props;
+  const assertListRef = useRef<HTMLDivElement | null>(null);
+  const [hasMoreBelow, setHasMoreBelow] = useState(false);
+  const [showPassedRows, setShowPassedRows] = useState(false);
+
+  const updateScrollFade = useCallback(() => {
+    const el = assertListRef.current;
+    if (el) setHasMoreBelow(el.scrollHeight - el.clientHeight - el.scrollTop > 4);
+  }, []);
+
+  useEffect(() => {
+    updateScrollFade();
+    const raf = window.requestAnimationFrame(updateScrollFade);
+    return () => window.cancelAnimationFrame(raf);
+  }, [displayRows.length, toolNotes.length, showPassedRows, updateScrollFade]);
+
+  const shouldCollapsePassed =
+    card.isTerminal && passedEntries.length > 0 && (attentionEntries.length > 0 || passedEntries.length > 4);
+
+  useEffect(() => {
+    if (shouldCollapsePassed && activeRowKey && !showPassedRows && passedEntries.some((e) => e.key === activeRowKey)) {
+      setShowPassedRows(true);
+    }
+  }, [shouldCollapsePassed, activeRowKey, showPassedRows, passedEntries]);
+
+  const isZeroStageCrash =
+    card.totalStages === 0 && (card.status === "failed" || card.status === "interrupted");
+  const hasEvidence = Boolean(card.roiCrops?.length || card.crossStageLedger?.length);
+  if (isZeroStageCrash && !abortedBeforeFirst && displayRows.length === 0 && toolNotes.length === 0 && !hasEvidence) {
+    return null;
+  }
+
+  const noExplicitChips =
+    !isZeroStageCrash && !assertStages.length && !counts.skippedCount && !counts.failedCount && !counts.inconclusiveCount;
+
+  return (
+    <div className="assert-panel min-w-0 flex flex-col gap-[9px] bg-chat-surface border border-chat-border rounded-[11px] px-3 py-[11px]">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <span className="text-[12.5px] font-semibold text-chat-text">断言结果</span>
+        {isZeroStageCrash ? (
+          <span className={cx("assert-chip", card.status === "interrupted" ? "is-skip" : "is-fail")}>
+            {card.status === "interrupted" ? "启动中断" : "启动失败"}
+          </span>
+        ) : noExplicitChips ? (
+          <span className="assert-chip is-skip tabular">纯动作 · {card.stagesPassed}/{card.totalStages} 步到位</span>
+        ) : (
+          <div className="flex gap-[5px] flex-wrap">
+            {counts.passedCount > 0 && <span className="assert-chip is-pass tabular">通过 {counts.passedCount}</span>}
+            {counts.inconclusiveCount > 0 && <span className="assert-chip is-inconclusive tabular">无法判定 {counts.inconclusiveCount}</span>}
+            {counts.failedCount > 0 && <span className="assert-chip is-fail tabular">未通过 {counts.failedCount}</span>}
+            {counts.skippedCount > 0 && <span className="assert-chip is-skip tabular">未执行 {counts.skippedCount}</span>}
+            {counts.exemptCount > 0 && <span className="assert-chip is-skip tabular">免审 {counts.exemptCount}</span>}
+          </div>
+        )}
+      </div>
+      <div
+        ref={assertListRef}
+        className={cx("assert-list flex flex-col gap-[7px] max-h-[276px] overflow-y-auto pb-1", hasMoreBelow && "has-fade-bottom")}
+        onScroll={updateScrollFade}
+      >
+        {abortedBeforeFirst ? (
+          <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">前置阶段失败，后续 {card.stages.length} 个步骤未执行</div>
+        ) : displayRows.length > 0 ? (
+          <>
+            {attentionEntries.map((e) => e.node)}
+            {shouldCollapsePassed ? (
+              <>
+                {!attentionEntries.length && !counts.inconclusiveCount && !isRunCardInconclusive(card) && (
+                  <div
+                    className={
+                      "assert-all-pass-banner flex items-center gap-[7px] px-2.5 py-[7px] rounded-lg " +
+                      "border border-(--green-border) bg-(--green-bg) text-chat-green text-[12px] font-semibold"
+                    }
+                  >
+                    <span className="w-[6.5px] h-[6.5px] rounded-full bg-current shrink-0" aria-hidden="true" />
+                    <span className="tabular">全部 {passedEntries.length} 项断言已通过</span>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="assert-passed-toggle tabular"
+                  aria-expanded={showPassedRows}
+                  onClick={() => setShowPassedRows((v) => !v)}
+                >
+                  <span>
+                    {showPassedRows
+                      ? `收起已通过的 ${passedEntries.length} 项断言`
+                      : `展开已通过的 ${passedEntries.length} 项断言`}
+                  </span>
+                  <ChevronDown
+                    className={cx("tool-call-chevron", showPassedRows && "is-open")}
+                    size={11}
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+                {showPassedRows && passedEntries.map((e) => e.node)}
+              </>
+            ) : passedEntries.map((e) => e.node)}
+          </>
+        ) : (
+          <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">
+            {isRunCardInconclusive(card)
+              ? "存在环境或前置条件阻塞，当前结果无法判定"
+              : isZeroStageCrash
+                ? (card.status === "interrupted" ? "执行已中断，未产生步骤断言" : "执行启动失败，未产生步骤断言")
+                : `全部 ${card.totalStages} 个执行步骤已到位，无显式断言项`}
+          </div>
+        )}
+        {toolNotes.map((st) => {
+          const key = `tool:${st.index}`;
+          const src = targetByStage.get(st.index) ?? null;
+          const isRetry = src?.kind === "retry";
+          const sec = resolveStageTargetSec(st, src);
+          const frameUrl = st.frameURLString ?? null;
+          const interactive = canSeek && (sec !== null || Boolean(frameUrl));
+          const inner = (
+            <>
+              <span className="assert-stage tabular">
+                <span className="assert-status-dot is-neutral" aria-hidden="true" />
+                <span>阶段 {st.index}</span>
+              </span>
+              <span className="flex-1 min-w-0 break-words">{st.auditReason}</span>
+              {st.segmentIndex != null && st.segmentIndex > 1 && (
+                <span className="assert-segment-tag tabular" title={st.segmentLabel || `续段 ${st.segmentIndex}`}>
+                  续段 {st.segmentIndex}
+                </span>
+              )}
+              {interactive && (
+                isRetry ? (
+                  <span className="assert-segment-tag inline-flex items-center gap-[3px]">
+                    <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
+                    <span>补跑</span>
+                  </span>
+                ) : sec !== null ? (
+                  <span className="assert-time-chip inline-flex items-center gap-[3px] tabular">
+                    <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
+                    <span>{sec.toFixed(1)}s</span>
+                  </span>
+                ) : (
+                  <span className="assert-time-chip inline-flex items-center gap-[3px]">
+                    <Play size={8} fill="currentColor" className="assert-play-icon" aria-hidden="true" />
+                    <span>关键帧</span>
+                  </span>
+                )
+              )}
+            </>
+          );
+          const cls = cx("assert-tool-note", interactive ? "is-clickable" : "is-static cursor-default", activeRowKey === key && "is-active");
+          const title = isRetry
+            ? "切换到补跑录屏播放"
+            : sec !== null ? `跳转到视频 ${sec.toFixed(2)}s` : "查看对应关键帧";
+          return interactive ? (
+            <button key={key} type="button" className={cls} onClick={() => onSeek(key, st.index, sec, frameUrl)} title={title}>
+              {inner}
+            </button>
+          ) : (
+            <div key={key} className={cls}>{inner}</div>
+          );
+        })}
+      </div>
+      <AuditEvidenceStrip card={card} />
+    </div>
+  );
+}
+
+export function RunVideoSourceSwitcher({
+  sources, activeSourceId, onSelect,
+}: {
+  sources: RunVideoSource[];
+  activeSourceId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  useEffect(() => {
+    if (activeSourceId) {
+      tabRefs.current.get(activeSourceId)?.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
+    }
+  }, [activeSourceId]);
+  if (sources.length <= 1) return null;
+  return (
+    <div
+      className="run-video-switcher inline-flex items-center gap-0.5 p-0.5 max-w-full rounded-lg bg-chat-pill border border-chat-border overflow-x-auto"
+      role="tablist"
+      aria-label="切换录屏片段"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {sources.map((src) => {
+        const isActive = src.id === activeSourceId;
+        return (
+          <button
+            key={src.id}
+            ref={(el) => {
+              if (el) tabRefs.current.set(src.id, el);
+              else tabRefs.current.delete(src.id);
+            }}
+            type="button"
+            role="tab"
+            aria-selected={isActive}
+            title={src.label}
+            className={cx("run-video-tab tabular", isActive && "is-active")}
+            onClick={() => onSelect(src.id)}
+          >
+            {src.kind !== "primary" && src.passed === false && (
+              <span className="w-[5px] h-[5px] rounded-full shrink-0 bg-chat-red" aria-hidden="true" />
+            )}
+            <span>{src.shortLabel}</span>
+            {src.detailLabel && <span className="run-video-tab-detail"> · {src.detailLabel}</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}

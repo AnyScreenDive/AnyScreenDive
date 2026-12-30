@@ -258,37 +258,6 @@ export class ChildRegistry implements AsyncDisposable {
     });
   }
 
-  async registerAdbForward(serial: string, port: number): Promise<TrackedAdbForwardEntry> {
-    await this.ensureInit();
-    const entry: TrackedAdbForwardEntry = {
-      kind: "adb-forward",
-      serial,
-      port,
-      registeredAt: toIsoTimestampUtc(Date.now()),
-    };
-    await this.writeQueue.add(async () => {
-      const idx = this.entries.findIndex(
-        (e) => isAdbForwardEntry(e) && e.serial === serial && e.port === port,
-      );
-      if (idx >= 0) this.entries[idx] = entry;
-      else this.entries.push(entry);
-      await this.persistLocked();
-    });
-    return entry;
-  }
-
-  async unregisterAdbForward(serial: string, port: number): Promise<void> {
-    await this.ensureInit();
-    await this.writeQueue.add(async () => {
-      const idx = this.entries.findIndex(
-        (e) => isAdbForwardEntry(e) && e.serial === serial && e.port === port,
-      );
-      if (idx < 0) return;
-      this.entries.splice(idx, 1);
-      await this.persistLocked();
-    });
-  }
-
   async reconcileOrphans(opts: { readonly adbBin?: string } = {}): Promise<ReconcileReport> {
     await this.ensureInit();
     const report: {

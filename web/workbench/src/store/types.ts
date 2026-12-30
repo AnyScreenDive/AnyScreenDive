@@ -215,10 +215,36 @@ export interface ChatSessionSummaryDTO {
   readonly updatedAt?: string;
   readonly messageCount?: number;
   readonly status?: "running" | "needs_input" | "idle" | string;
+  readonly lastOutcome?: "pass" | "fail" | "inconclusive" | null;
   readonly lastRunOutcome?: "pass" | "fail" | "inconclusive" | null;
 }
 
-export interface ControlEventDTO {
-  readonly type: string;
-  readonly [key: string]: unknown;
+export type { ControlEvent, ControlEvent as ControlEventDTO } from "@anyscreendive/protocol/control-events";
+
+export interface PluginSkillDTO {
+  readonly name: string;
+  readonly description: string;
+  readonly pluginId?: string;
+  readonly source: "plugin" | "builtin" | string;
+  readonly enabled?: boolean;
+  readonly sourcePath?: string;
+  readonly bytes?: number;
+}
+
+export interface ExternalSkillDTO {
+  readonly name: string;
+  readonly description: string;
+  readonly version?: string;
+  readonly source: "installed" | "local" | string;
+  readonly enabled: boolean;
+  readonly directoryPath?: string;
+  readonly installedAt?: string;
+}
+
+export interface SkillsInventoryDTO {
+  readonly ok?: boolean;
+  readonly skills: readonly PluginSkillDTO[];
+  readonly byPlugin?: Readonly<Record<string, readonly PluginSkillDTO[]>>;
+  readonly installed: readonly ExternalSkillDTO[];
+  readonly importDirs: readonly string[];
 }

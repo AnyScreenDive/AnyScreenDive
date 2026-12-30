@@ -23,6 +23,7 @@ import {
   type OspCallOptions,
   type OspDevicePlugin,
   type OspManifest,
+  OspPluginError,
   type OspStreamSession,
   type OspStreamSink,
   parseDeviceId,
@@ -37,6 +38,7 @@ import {
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
 import { DirtyRectStream } from "./dirty-rect-stream.ts";
+import { resolveBinaryKeyInput } from "./keysym-map.ts";
 import { isLoopbackHost, RfbClient } from "./rfb-client.ts";
 import { executeVncTool, VNC_TOOLKIT_ID, VNC_TOOLKIT_MANIFEST } from "./tools.ts";
 
@@ -100,21 +102,8 @@ const StoredInstancesFileSchema = z.object({
   instances: z.array(StoredInstanceSchema).default([]),
 });
 
-interface PluginHttpError extends Error {
-  status: number;
-  errorCode: string;
-  fieldErrors?: Record<string, string>;
-  generation?: GenerationId;
-}
-
-function makeError(
-  status: number,
-  errorCode: string,
-  message: string,
-  extra?: Partial<Pick<PluginHttpError, "fieldErrors" | "generation">>,
-): PluginHttpError {
-  return Object.assign(new Error(message), { status, errorCode, ...extra });
-}
+const RECONNECT_BASE_MS = 500;
+const RECONNECT_MAX_MS = 8_000;
 
 function makeInstanceId(name: string): DeviceId {
   const slug = name
@@ -128,7 +117,11 @@ function makeInstanceId(name: string): DeviceId {
 
 function assertSafeSecretId(id: string): string {
   if (!/^[A-Za-z0-9._-]+$/.test(id) || id.includes("..")) {
-    throw makeError(400, "INVALID_DEVICE_ID", `Unsafe device id for secret lookup: ${id}`);
+    throw new OspPluginError({
+      status: 400,
+      errorCode: "INVALID_DEVICE_ID",
+      message: `Unsafe device id for secret lookup: ${id}`,
+    });
   }
   return id;
 }
@@ -146,6 +139,9 @@ class InstanceSession {
   readonly generation: GenerationId = INITIAL_GENERATION;
   private firstFramePromise: Promise<void> | null = null;
   private resolveFirstFrame: (() => void) | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private disposed = false;
   private readonly ctx: InProcessPluginContext;
   private readonly readSecret: (id: string) => Promise<string | undefined>;
 
@@ -197,6 +193,7 @@ class InstanceSession {
       pluginId: PLUGIN_ID,
       name: this.width > 0 && this.height > 0 ? `${this.record.name} (${this.width}x${this.height})` : this.record.name,
       platform: "desktop",
+      transportScope: "network",
       state: isLeased ? "leased" : "available",
       deletable: true,
       capabilities: {
@@ -220,7 +217,37 @@ class InstanceSession {
     return undefined;
   }
 
+  private cancelReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.sinks.size === 0 || this.reconnectTimer !== null) return;
+    const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempts);
+    const delayMs = Math.round(base * (0.8 + Math.random() * 0.4));
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 8);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed || this.sinks.size === 0 || this.client?.isReady) return;
+      void this.ensureConnected().catch((err) => {
+        this.ctx.logger.warn(`[vnc:${this.record.id}] reconnect attempt failed: ${String(err)}`);
+        this.scheduleReconnect();
+      });
+    }, delayMs);
+  }
+
   async ensureConnected(signal?: AbortSignal): Promise<RfbClient> {
+    if (this.disposed) {
+      throw new OspPluginError({
+        status: 503,
+        errorCode: "DEVICE_NOT_READY",
+        message: `VNC device "${this.record.id}" is disposed`,
+      });
+    }
+    this.cancelReconnect();
     if (this.client?.isReady) return this.client;
     if (this.connectPromise) {
       const client = await this.connectPromise;
@@ -262,13 +289,18 @@ class InstanceSession {
           this.resolveFirstFrame?.();
           this.resolveFirstFrame = null;
           this.firstFramePromise = null;
-          if (err && this.sinks.size > 0) {
-            this.ctx.logger.warn(`[vnc:${this.record.id}] RFB disconnected: ${err.message}`);
+          void this.stream.releaseWorker();
+          if (this.sinks.size > 0 && !this.disposed && !this.connectPromise) {
+            if (err) {
+              this.ctx.logger.warn(`[vnc:${this.record.id}] RFB disconnected: ${err.message}; scheduling reconnect`);
+            }
+            this.scheduleReconnect();
           }
         },
       });
       this.client = client;
       const init = await client.connect(signal);
+      this.reconnectAttempts = 0;
       this.width = init.width;
       this.height = init.height;
       this.stream.emitSession(init.width, init.height, false);
@@ -310,15 +342,19 @@ class InstanceSession {
   }
 
   async disconnectRfbOnly(): Promise<void> {
+    this.cancelReconnect();
     const prev = this.client;
     this.client = null;
     this.resolveFirstFrame?.();
     this.resolveFirstFrame = null;
     this.firstFramePromise = null;
     await prev?.dispose();
+    await this.stream.releaseWorker();
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    this.cancelReconnect();
     for (const sink of this.sinks) sink.close(1001, "VNC instance removed");
     this.sinks.clear();
     await this.disconnectRfbOnly();
@@ -332,7 +368,9 @@ async function applyInputEvent(
   signal?: AbortSignal,
 ): Promise<void> {
   if (signal?.aborted) {
-    throw signal.reason instanceof Error ? signal.reason : makeError(504, "PLUGIN_TIMEOUT", "Input aborted");
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted" });
   }
   switch (event.type) {
     case "pointer":
@@ -413,7 +451,11 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
   const getSession = (deviceId: string): InstanceSession => {
     const session = instances.get(deviceId);
     if (!session) {
-      throw makeError(404, "DEVICE_NOT_FOUND", `VNC device "${deviceId}" not found`);
+      throw new OspPluginError({
+        status: 404,
+        errorCode: "DEVICE_NOT_FOUND",
+        message: `VNC device "${deviceId}" not found`,
+      });
     }
     return session;
   };
@@ -463,7 +505,10 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
     async createDevice(rawConfig: Record<string, unknown>): Promise<DeviceDTO> {
       const checked = validateInstanceConfig(INSTANCE_CONFIG_SCHEMA, rawConfig);
       if (!checked.ok) {
-        throw makeError(400, "INVALID_INSTANCE_CONFIG", "Invalid VNC instance configuration", {
+        throw new OspPluginError({
+          status: 400,
+          errorCode: "INVALID_INSTANCE_CONFIG",
+          message: "Invalid VNC instance configuration",
           fieldErrors: checked.fieldErrors,
         });
       }
@@ -551,7 +596,10 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
     ): Promise<DeviceInputResponse> {
       const session = getSession(deviceId);
       if (expectedGeneration !== undefined && expectedGeneration !== session.generation) {
-        throw makeError(409, "STALE_TARGET_GENERATION", "Target generation mismatch", {
+        throw new OspPluginError({
+          status: 409,
+          errorCode: "STALE_TARGET_GENERATION",
+          message: "Target generation mismatch",
           generation: session.generation,
         });
       }
@@ -642,7 +690,10 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
           }
           const key = decodeBinaryKeyPacket(packet);
           if (key) {
-            await active.sendShortcut([key.keycode], opts?.signal);
+            const sysKey = resolveBinaryKeyInput(key.keycode);
+            if (sysKey !== null) {
+              await active.sendSystemKey(sysKey, opts?.signal);
+            }
           }
         },
         async handleControl(msg) {

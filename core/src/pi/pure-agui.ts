@@ -287,6 +287,28 @@ export const createSurfaceEvent = (opts: {
     opts.timestamp,
   );
 
+export const createAskUserEvent = (opts: {
+  request: Record<string, unknown>;
+  sessionId: string;
+  timestamp?: number;
+}) =>
+  createAgUiEvent(
+    AGUI_EVENT_TYPES.CUSTOM,
+    { name: "ask_user", value: { request: opts.request, sessionId: opts.sessionId } },
+    opts.timestamp,
+  );
+
+export const createAskUserDismissEvent = (opts: {
+  requestId: string;
+  status: string;
+  timestamp?: number;
+}) =>
+  createAgUiEvent(
+    AGUI_EVENT_TYPES.CUSTOM,
+    { name: "ask_user_dismiss", value: { requestId: opts.requestId, status: opts.status } },
+    opts.timestamp,
+  );
+
 export function createToolCallProgressEvent(
   opts: {
     toolCallId?: string;

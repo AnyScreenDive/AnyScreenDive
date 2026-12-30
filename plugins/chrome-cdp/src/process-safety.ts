@@ -1,10 +1,12 @@
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
-import http from "node:http";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
+import CDP from "chrome-remote-interface";
 import { execa } from "execa";
 import treeKill from "tree-kill";
+
+export type ManagedSubprocess = Pick<ChildProcess, "pid" | "exitCode" | "signalCode" | "kill">;
 
 export const DEFAULT_PROXY_BYPASS = "localhost;127.0.0.1;[::1];<-loopback>";
 
@@ -36,7 +38,7 @@ export function isPidAlive(pidOrGroup: number): boolean {
   }
 }
 
-export function isChildAlive(child: ChildProcess, platform: NodeJS.Platform = process.platform): boolean {
+export function isChildAlive(child: ManagedSubprocess, platform: NodeJS.Platform = process.platform): boolean {
   if (child.exitCode === null && child.signalCode == null) return true;
   return Boolean(child.pid && platform !== "win32" && isPidAlive(-child.pid));
 }
@@ -51,7 +53,7 @@ async function waitUntilDead(alive: () => boolean, timeoutMs: number, pollMs = 4
   }
 }
 
-export function killChildTree(child: ChildProcess, platform: NodeJS.Platform, sig: NodeJS.Signals): void {
+export function killChildTree(child: ManagedSubprocess, platform: NodeJS.Platform, sig: NodeJS.Signals): void {
   if (platform === "win32") {
     if (child.pid) treeKill(child.pid, "SIGKILL", () => {});
     else {
@@ -73,7 +75,7 @@ export function killChildTree(child: ChildProcess, platform: NodeJS.Platform, si
 }
 
 export async function terminateChildTreeAsync(
-  child: ChildProcess,
+  child: ManagedSubprocess,
   platform: NodeJS.Platform = process.platform,
   killTimeoutMs = 1_500,
 ): Promise<void> {
@@ -229,46 +231,19 @@ export async function cleanStaleSingletonLocks(
   return { cleaned: true, removed };
 }
 
-/** Direct loopback HTTP GET bypassing HTTP_PROXY/HTTPS_PROXY env vars. */
-export function directLoopbackJsonGet(urlStr: string, timeoutMs = 2_500): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const url = new URL(urlStr);
-    if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost" && url.hostname !== "::1") {
-      reject(new Error(`Refusing non-loopback CDP endpoint: ${url.hostname}`));
-      return;
-    }
-    const req = http.request(
-      {
-        hostname: url.hostname,
-        port: url.port || 80,
-        path: `${url.pathname}${url.search}`,
-        method: "GET",
-        agent: false,
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          const status = res.statusCode ?? 0;
-          if (status < 200 || status >= 300) {
-            reject(new Error(`HTTP ${status} from ${urlStr}`));
-            return;
-          }
-          try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-          } catch (err) {
-            reject(err);
-          }
-        });
-      },
-    );
-    req.on("timeout", () => {
-      req.destroy(new Error(`Loopback GET timed out after ${timeoutMs}ms: ${urlStr}`));
-    });
-    req.on("error", reject);
-    req.end();
-  });
+export async function withCdpTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** Verifies whether a previously persisted managed Chrome instance is still alive and responsive. */
@@ -284,8 +259,12 @@ export async function probeLiveManagedChrome(
     if (!row || !hasExactUserDataDirArg(row.command, runtime.userDataDir)) return false;
   }
   try {
-    const version = await directLoopbackJsonGet(`http://127.0.0.1:${runtime.cdpPort}/json/version`, 1_500);
-    return Boolean(version && typeof version === "object" && "webSocketDebuggerUrl" in version);
+    const version = await withCdpTimeout(
+      CDP.Version({ host: "127.0.0.1", port: runtime.cdpPort }),
+      1_500,
+      "CDP.Version",
+    );
+    return Boolean(version && typeof version.webSocketDebuggerUrl === "string");
   } catch {
     return false;
   }

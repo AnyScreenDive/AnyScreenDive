@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import { parse as parseCookies, serialize as serializeCookie } from "hono/utils/cookie";
+import { LRUCache } from "lru-cache";
 import {
   APP_CONTROL_TOKEN_HEADER,
   CORE_ERROR_CODES,
@@ -52,7 +54,9 @@ interface TicketEntry {
 }
 
 const MAX_PENDING_TICKETS = 256;
+const MAX_ACTIVE_SESSIONS = 256;
 const DEFAULT_TICKET_TTL_MS = 30_000;
+const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 function sha256Digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -69,31 +73,13 @@ function sanitizeRedirectTarget(raw: string | undefined): string {
   return trimmed;
 }
 
-function parseCookieHeader(header: string, name: string): string | undefined {
-  for (const part of header.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    const k = part.slice(0, idx).trim();
-    if (k !== name) continue;
-    const raw = part.slice(idx + 1).trim();
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
-  }
-  return undefined;
-}
-
 function serializeSessionCookie(value: string, secure: boolean): string {
-  const attrs = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Strict",
-  ];
-  if (secure) attrs.push("Secure");
-  return attrs.join("; ");
+  return serializeCookie(SESSION_COOKIE_NAME, value, {
+    path: "/",
+    httpOnly: true,
+    sameSite: "Strict",
+    ...(secure ? { secure: true } : {}),
+  });
 }
 
 export class AuthCookieManager {
@@ -103,8 +89,8 @@ export class AuthCookieManager {
   private readonly extraOrigins: Set<string>;
   private readonly secureCookie: boolean;
   private readonly ticketTtlMs: number;
-  private readonly tickets = new Map<string, TicketEntry>();
-  private readonly sessions = new Set<string>();
+  private readonly tickets: LRUCache<string, TicketEntry>;
+  private readonly sessions: LRUCache<string, true>;
   private port = 0;
   private allowedHosts = new Set<string>();
 
@@ -117,6 +103,8 @@ export class AuthCookieManager {
     );
     this.secureCookie = opts.secureCookie ?? false;
     this.ticketTtlMs = Math.max(1_000, opts.ticketTtlMs ?? DEFAULT_TICKET_TTL_MS);
+    this.tickets = new LRUCache<string, TicketEntry>({ max: MAX_PENDING_TICKETS, ttl: this.ticketTtlMs });
+    this.sessions = new LRUCache<string, true>({ max: MAX_ACTIVE_SESSIONS, ttl: DEFAULT_SESSION_TTL_MS });
     this.setPort(opts.port ?? 0);
   }
 
@@ -159,26 +147,19 @@ export class AuthCookieManager {
     return Boolean(match && safeEqual(match[1]!.trim(), this.token));
   }
 
-  private pruneTickets(nowMs: number): void {
-    for (const [ticket, entry] of this.tickets) {
-      if (nowMs >= entry.expiresAtMs) this.tickets.delete(ticket);
-    }
-  }
-
   issueBootstrapTicket(redirectTo?: string, ttlMs = this.ticketTtlMs): BootstrapTicket {
     const nowMs = Date.now();
-    this.pruneTickets(nowMs);
-    while (this.tickets.size >= MAX_PENDING_TICKETS) {
-      const oldest = this.tickets.keys().next().value;
-      if (oldest === undefined) break;
-      this.tickets.delete(oldest);
-    }
+    const safeTtlMs = Math.max(1_000, ttlMs);
     const ticket = randomBytes(24).toString("base64url");
-    const expiresAtMs = nowMs + Math.max(1_000, ttlMs);
-    this.tickets.set(ticket, {
-      redirectTo: sanitizeRedirectTarget(redirectTo),
-      expiresAtMs,
-    });
+    const expiresAtMs = nowMs + safeTtlMs;
+    this.tickets.set(
+      ticket,
+      {
+        redirectTo: sanitizeRedirectTarget(redirectTo),
+        expiresAtMs,
+      },
+      { ttl: safeTtlMs },
+    );
     return {
       ticket,
       expiresAt: toIsoTimestampUtc(expiresAtMs),
@@ -191,7 +172,6 @@ export class AuthCookieManager {
     const nowMs = Date.now();
     const entry = this.tickets.get(ticket);
     this.tickets.delete(ticket);
-    this.pruneTickets(nowMs);
     if (!entry || nowMs >= entry.expiresAtMs) return null;
     const session = this.createSessionForBearer();
     return { ...session, redirectTo: entry.redirectTo };
@@ -199,7 +179,7 @@ export class AuthCookieManager {
 
   createSessionForBearer(): { sessionId: string; setCookieHeader: string } {
     const sessionId = randomBytes(32).toString("hex");
-    this.sessions.add(sessionId);
+    this.sessions.set(sessionId, true);
     return {
       sessionId,
       setCookieHeader: serializeSessionCookie(sessionId, this.secureCookie),
@@ -208,7 +188,8 @@ export class AuthCookieManager {
 
   validateSessionCookie(cookieHeader: string | undefined): boolean {
     if (!cookieHeader) return false;
-    const sessionId = parseCookieHeader(cookieHeader, SESSION_COOKIE_NAME);
+    const parsed = parseCookies(cookieHeader, SESSION_COOKIE_NAME);
+    const sessionId = parsed[SESSION_COOKIE_NAME];
     return Boolean(sessionId && this.sessions.has(sessionId));
   }
 

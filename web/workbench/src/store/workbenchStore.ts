@@ -9,6 +9,7 @@ import type {
   DeviceItemDTO,
   LogEntryDTO,
   PluginManifestDTO,
+  SkillsInventoryDTO,
   StorageQuotaDTO,
   WorkbenchSettingsDTO,
 } from "./types.ts";
@@ -49,6 +50,8 @@ export interface WorkbenchStoreState {
   capabilities: CapabilitiesDTO | null;
   plugins: PluginManifestDTO[];
   devices: DeviceItemDTO[];
+  busyDeviceKeys: string[];
+  skills: SkillsInventoryDTO;
   settings: WorkbenchSettingsDTO | null;
   storage: StorageQuotaDTO | null;
   logs: LogEntryDTO[];
@@ -71,6 +74,7 @@ export interface WorkbenchStoreState {
   clearLogs: () => void;
   hydrateInitial: () => Promise<void>;
   refreshDevicesAndPlugins: () => Promise<void>;
+  refreshSkills: () => Promise<SkillsInventoryDTO>;
   refreshSettingsAndStorage: () => Promise<void>;
   fetchRecentLogs: (limit?: number) => Promise<void>;
   applyControlEventBatch: (events: ControlEventDTO[]) => void;
@@ -88,6 +92,8 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     capabilities: null,
     plugins: [],
     devices: [],
+    busyDeviceKeys: [],
+    skills: { skills: [], installed: [], importDirs: [] },
     settings: null,
     storage: null,
     logs: [],
@@ -160,13 +166,14 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     },
 
     async hydrateInitial() {
-      const [caps, plugins, devices] = await Promise.all([
+      const [caps, plugins, devices, skills] = await Promise.all([
         coreApi.getCapabilities().catch(() => null),
         coreApi.listPlugins().catch(() => [] as PluginManifestDTO[]),
         coreApi.listDevices().catch(() => [] as DeviceItemDTO[]),
+        coreApi.listSkills().catch(() => ({ skills: [], installed: [], importDirs: [] } as SkillsInventoryDTO)),
       ]);
       const resolvedPlugins = plugins.length > 0 ? plugins : (caps?.plugins ? [...caps.plugins] : []);
-      set({ capabilities: caps, plugins: resolvedPlugins, devices, hydrated: true });
+      set({ capabilities: caps, plugins: resolvedPlugins, devices, skills, hydrated: true });
     },
 
     async refreshDevicesAndPlugins() {
@@ -175,6 +182,12 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
         coreApi.listDevices().catch(() => get().devices),
       ]);
       set({ plugins, devices });
+    },
+
+    async refreshSkills() {
+      const next = await coreApi.listSkills().catch(() => get().skills);
+      set({ skills: next });
+      return next;
     },
 
     async refreshSettingsAndStorage() {
@@ -192,29 +205,58 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
 
     applyControlEventBatch(events) {
       let shouldRefreshDevices = false;
+      let shouldRefreshSkills = false;
+      let shouldHydrate = false;
+      let nextBusyKeys: string[] | null = null;
       const incomingLogs: LogEntryDTO[] = [];
 
       for (const ev of events) {
-        if (ev.type === "devices_changed" || ev.type === "device_updated" || ev.type === "plugins_changed") {
-          shouldRefreshDevices = true;
-        } else if (ev.type === "log") {
-          const level =
-            ev.level === "error" || ev.level === "warning" || ev.level === "success" ? ev.level : "info";
-          incomingLogs.push({
-            id: typeof ev.id === "number" ? ev.id : nextLocalLogId++,
-            ts: typeof ev.ts === "string" ? ev.ts : new Date().toISOString().slice(11, 19),
-            level,
-            category: typeof ev.category === "string" ? ev.category : "core",
-            message: typeof ev.message === "string" ? ev.message : "",
-          });
+        switch (ev.type) {
+          case "devices_changed":
+          case "plugins_changed":
+          case "host_wake_jump":
+            shouldRefreshDevices = true;
+            break;
+          case "capabilities_changed":
+            shouldHydrate = true;
+            break;
+          case "skills_changed":
+            shouldRefreshSkills = true;
+            break;
+          case "task_updated":
+          case "control_snapshot":
+          case "busy_devices_changed":
+            nextBusyKeys = [...ev.busyDeviceKeys];
+            break;
+          case "reports_changed":
+            break;
+          case "log":
+            incomingLogs.push({
+              id: nextLocalLogId++,
+              ts: ev.timestamp.length >= 19 ? ev.timestamp.slice(11, 19) : ev.timestamp,
+              level: ev.level === "warn" ? "warning" : ev.level,
+              category: ev.category,
+              message: ev.message,
+            });
+            break;
+          default: {
+            const _exhaustive: never = ev;
+            void _exhaustive;
+          }
         }
       }
 
-      if (incomingLogs.length > 0) {
-        set((s) => ({ logs: [...s.logs, ...incomingLogs].slice(-MAX_LOGS) }));
+      if (incomingLogs.length > 0 || nextBusyKeys !== null) {
+        set((s) => ({
+          ...(incomingLogs.length > 0 ? { logs: [...s.logs, ...incomingLogs].slice(-MAX_LOGS) } : {}),
+          ...(nextBusyKeys !== null ? { busyDeviceKeys: nextBusyKeys } : {}),
+        }));
       }
-      if (shouldRefreshDevices) {
-        void get().refreshDevicesAndPlugins();
+      if (shouldHydrate) {
+        void get().hydrateInitial();
+      } else {
+        if (shouldRefreshDevices) void get().refreshDevicesAndPlugins();
+        if (shouldRefreshSkills) void get().refreshSkills();
       }
     },
   };

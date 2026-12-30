@@ -16,7 +16,9 @@ import type {
   LlmEndpointConfig,
   OspSkillInline,
   PluginId,
+  RunCard,
 } from "@anyscreendive/protocol";
+import { LRUCache } from "lru-cache";
 import PQueue from "p-queue";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { createSessionFetch, type SessionFetchHandle } from "../llm/stream-fetch.ts";
@@ -30,7 +32,13 @@ import {
 } from "./host-tools.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
-import { createSurfaceEvent, type AgUiSurface } from "./pure-agui.ts";
+import {
+  createAskUserDismissEvent,
+  createAskUserEvent,
+  createSurfaceEvent,
+  wrapAgUiEnvelope,
+  type AgUiSurface,
+} from "./pure-agui.ts";
 import {
   createAskUserRuntimeState,
   type AskUserRequest,
@@ -47,6 +55,7 @@ import {
 import { createToolResultTrimHandler } from "./pure-output-trim.ts";
 import { TurnEventAccumulator } from "./session-events.ts";
 import {
+  applyAgUiSurfaceUpdate,
   buildIsolatedBashSpawnEnv,
   createPersistedMessage,
   deleteSessionArtifacts,
@@ -77,6 +86,8 @@ export interface SessionControllerOptions {
   readonly port: DeviceDriverPort;
   readonly toolDispatcher: ToolDispatcher;
   readonly llmConfig: LlmEndpointConfig;
+  /** Optional per-turn settings hook so hot model/context/endpoint updates apply without recreating sessions. */
+  readonly getLlmConfig?: () => Promise<LlmEndpointConfig> | LlmEndpointConfig;
   readonly thinkingLevel?: string;
   readonly interactionMode?: InteractionMode;
   /** Explicit host env snapshot supplied by Core server (never read from `process.env` inside `core/src/pi/`). */
@@ -100,6 +111,8 @@ export interface SessionControllerOptions {
     signal?: AbortSignal,
   ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
   readonly onWriteActionLatched?: () => void;
+  readonly onTurnStart?: (pluginId: PluginId, deviceId: DeviceId) => Promise<void> | void;
+  readonly onTurnEnd?: (pluginId: PluginId, deviceId: DeviceId) => Promise<void> | void;
 }
 
 const DEFAULT_ALLOWED_DEVICE_ENV_KEYS = Object.freeze([
@@ -154,20 +167,48 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private readonly disposables = new AsyncDisposableStack();
   private runtime: PiRuntime | null = null;
   private session: PiAgentSessionLike | null = null;
+  private sessionModelRuntime: { dispose?: () => Promise<void> | void } | null = null;
   private sessionFetch: SessionFetchHandle | null = null;
   private inlineSkillDir: string | null = null;
   private unsubscribeSession: (() => void) | null = null;
   private activeAbort: AbortController | null = null;
+  private activeLlmConfig: LlmEndpointConfig;
+  private activeThinkingLevel: string;
+  private activeLlmSig = "";
+  private activeTurnCount = 0;
   private hasWriteAction = false;
+  private offline = false;
   private disposed = false;
   private projectionHydrated = false;
   private projectionMessages: PersistedChatMessage[] = [];
-  private activeAssistantTools: Array<{ id: string; toolName: string; argsSummary: string; status: "running" | "done" | "error"; outputPreview?: string | null; elapsedMs?: number | null }> = [];
+  private activeAssistantTools: Array<{
+    id: string;
+    toolName: string;
+    argsSummary: string;
+    status: "running" | "done" | "error";
+    outputPreview?: string | null;
+    elapsedMs?: number | null;
+    progressText?: string | null;
+    stageIndex?: number | null;
+    stageTotal?: number | null;
+    phase?: string | null;
+    liveTailLines?: string[] | null;
+    runCard?: RunCard | null;
+  }> = [];
+  private activeAssistantSurfaces: AgUiSurface[] = [];
+  private activeRunCard: RunCard | null = null;
+  private readonly pendingRunCards = new Map<string, RunCard>();
+  private readonly pendingAskUserResolvers = new Map<
+    string,
+    (reply: { ok: boolean; result?: unknown; error?: string }) => void
+  >();
   private lastUserPrompt = "";
 
   constructor(opts: SessionControllerOptions) {
     super();
     this.opts = opts;
+    this.activeLlmConfig = opts.llmConfig;
+    this.activeThinkingLevel = normalizeThinkingLevel(opts.thinkingLevel);
     this.sessionId = opts.sessionId;
     this.pluginId = opts.pluginId;
     this.deviceId = opts.deviceId;
@@ -188,20 +229,46 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       onCompactionEnd: (event) => {
         this.contextImages.handleCompactionEnd(event);
       },
+      getPendingRunCard: (toolCallId) => this.pendingRunCards.get(toolCallId),
     });
     this.contextImages = createContextImagesController({
       getSession: () => this.session as Parameters<typeof createContextImagesController>[0]["getSession"] extends () => infer R ? R : never,
-      getState: () => ({ provider: opts.llmConfig.provider, modelId: opts.llmConfig.model }),
+      getState: () => ({ provider: this.activeLlmConfig.provider, modelId: this.activeLlmConfig.model }),
       emit: (payload) => this.emit("event", payload),
     });
+  }
+
+  get currentLlmConfig(): LlmEndpointConfig {
+    return this.activeLlmConfig;
+  }
+
+  get isTurnActive(): boolean {
+    return this.activeTurnCount > 0 || this.serialQueue.size > 0 || this.serialQueue.pending > 0;
   }
 
   get writeActionLatched(): boolean {
     return this.hasWriteAction;
   }
 
+  get isOffline(): boolean {
+    return this.offline;
+  }
+
   get pendingQuestion(): AskUserRequest | null {
     return this.askUserState.getPendingQuestion();
+  }
+
+  /** Marks this session offline after device deletion without removing persisted `.ui.json`/JSONL history. */
+  markOffline(reason = "Device removed; session is now offline"): void {
+    this.offline = true;
+    for (const [id, resolver] of this.pendingAskUserResolvers.entries()) {
+      this.pendingAskUserResolvers.delete(id);
+      resolver({ ok: false, error: reason });
+    }
+    this.activeAbort?.abort();
+    void this.session?.abort?.();
+    this.emit("event", { type: "status", text: reason });
+    void this.persistProjection();
   }
 
   /** Serializes turns through a self-healing `p-queue` so one rejected turn never deadlocks later turns. */
@@ -210,11 +277,48 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly prompt: string;
     readonly images?: unknown;
     readonly interactionMode?: InteractionMode;
+    readonly model?: string;
+    readonly thinkingLevel?: string;
   }): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("SessionController is disposed"));
+    if (this.offline) return Promise.reject(new Error("Device was removed; session is offline"));
     return this.serialQueue.add(async () => {
       await this.runTurn(input);
     });
+  }
+
+  /** Resolves a pending `ask_user` question (interactive wait or `needs_input` state) and emits dismissal. */
+  resolveAskUser(input: {
+    readonly requestId: string;
+    readonly answer?: string;
+    readonly answers?: Record<string, unknown>;
+    readonly cancelled?: boolean;
+  }): boolean {
+    const pending = this.askUserState.getPendingQuestion();
+    const resolver = this.pendingAskUserResolvers.get(input.requestId);
+    if (!resolver && pending?.requestId !== input.requestId) return false;
+    const status = input.cancelled ? "cancelled" : "submitted";
+    const fieldValues = input.answers
+      ? Object.fromEntries(Object.entries(input.answers).map(([k, v]) => [k, String(v ?? "")]))
+      : undefined;
+    const resultPayload = {
+      requestId: input.requestId,
+      status,
+      ...(typeof input.answer === "string" ? { text: input.answer } : {}),
+      ...(fieldValues ? { fieldValues } : {}),
+    };
+    if (resolver) {
+      this.pendingAskUserResolvers.delete(input.requestId);
+      resolver({ ok: !input.cancelled, result: resultPayload, ...(input.cancelled ? { error: "Cancelled by user" } : {}) });
+    } else {
+      this.askUserState.dispatch({
+        type: "respond",
+        response: { requestId: input.requestId, status, ...(typeof input.answer === "string" ? { text: input.answer } : {}), ...(fieldValues ? { fieldValues } : {}) },
+      });
+    }
+    this.emit("event", wrapAgUiEnvelope(createAskUserDismissEvent({ requestId: input.requestId, status })));
+    void this.persistProjection();
+    return true;
   }
 
   async abortActiveTurn(): Promise<void> {
@@ -239,9 +343,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 
   private captureToolEvent(payload: Record<string, unknown>): void {
-    const ev = payload.type === "agui" && typeof payload.event === "object" && payload.event !== null
-      ? (payload.event as Record<string, unknown>)
-      : null;
+    const ev =
+      payload.type === "agui" && typeof payload.event === "object" && payload.event !== null
+        ? (payload.event as Record<string, unknown>)
+        : null;
     if (!ev) return;
     if (ev.type === "TOOL_CALL_START") {
       this.activeAssistantTools.push({
@@ -250,12 +355,44 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         argsSummary: String(ev.argsSummary ?? ""),
         status: "running",
       });
-    } else if (ev.type === "TOOL_CALL_RESULT") {
-      const target = this.activeAssistantTools.find((t) => t.id === String(ev.toolCallId ?? ""));
+      return;
+    }
+    if (ev.type === "CUSTOM" && ev.name === "tool_call_progress" && typeof ev.value === "object" && ev.value !== null) {
+      const val = ev.value as Record<string, unknown>;
+      const target = this.activeAssistantTools.find((t) => t.id === String(val.toolCallId ?? ""));
+      if (target) {
+        if (typeof val.text === "string") target.progressText = val.text;
+        if (typeof val.stageIndex === "number") target.stageIndex = val.stageIndex;
+        if (typeof val.stageTotal === "number") target.stageTotal = val.stageTotal;
+        if (typeof val.phase === "string") target.phase = val.phase;
+        if (Array.isArray(val.liveTailLines)) target.liveTailLines = val.liveTailLines.map(String);
+      }
+      return;
+    }
+    if (ev.type === "CUSTOM" && ev.name === "agui.surface" && typeof ev.value === "object" && ev.value !== null) {
+      const val = ev.value as { mode?: string; surface?: AgUiSurface };
+      if (val.surface && typeof val.surface === "object" && "id" in val.surface) {
+        this.activeAssistantSurfaces = applyAgUiSurfaceUpdate(
+          this.activeAssistantSurfaces,
+          val.surface,
+          val.mode === "remove" ? "remove" : "upsert",
+        );
+      }
+      return;
+    }
+    if (ev.type === "TOOL_CALL_RESULT") {
+      const id = String(ev.toolCallId ?? "");
+      const target = this.activeAssistantTools.find((t) => t.id === id);
       if (target) {
         target.status = ev.ok === false ? "error" : "done";
         target.outputPreview = typeof ev.content === "string" ? ev.content : null;
         target.elapsedMs = typeof ev.elapsedMs === "number" ? ev.elapsedMs : null;
+        const card = (ev.runCard as RunCard | undefined) ?? this.pendingRunCards.get(id) ?? null;
+        if (card) {
+          target.runCard = card;
+          this.activeRunCard = card;
+          this.pendingRunCards.delete(id);
+        }
       }
     }
   }
@@ -272,8 +409,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       title: (this.lastUserPrompt || this.sessionId).slice(0, 80),
       messages: this.projectionMessages,
       lastOriginalUserPrompt: this.lastUserPrompt,
-      modelId: this.opts.llmConfig.model,
-      thinkingLevel: normalizeThinkingLevel(this.opts.thinkingLevel),
+      modelId: this.activeLlmConfig.model,
+      thinkingLevel: this.activeThinkingLevel,
       pendingQuestion: this.askUserState.getPendingQuestion(),
       followUpQueue: [],
       contextWindowState: this.contextImages.getContextState(),
@@ -323,8 +460,35 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     return { dirs, skillNames, loadedSkills };
   }
 
+  private async refreshLlmConfig(): Promise<LlmEndpointConfig> {
+    const next = this.opts.getLlmConfig ? await this.opts.getLlmConfig() : this.opts.llmConfig;
+    this.activeLlmConfig = next;
+    return next;
+  }
+
   private async ensureSession(): Promise<PiAgentSessionLike> {
-    if (this.session) return this.session;
+    const llmCfg = this.activeLlmConfig;
+    const llmSig = JSON.stringify([
+      llmCfg.provider,
+      llmCfg.baseUrl,
+      llmCfg.model,
+      llmCfg.apiKeyEnv ?? "",
+      llmCfg.apiKey ?? "",
+      Boolean(llmCfg.statefulKvCache),
+    ]);
+    if (this.session && llmSig === this.activeLlmSig) return this.session;
+    if (this.session && llmSig !== this.activeLlmSig) {
+      // Tear down stale runtime/session so hot model/endpoint changes take effect cleanly.
+      this.unsubscribeSession?.();
+      this.unsubscribeSession = null;
+      await this.session.dispose?.();
+      this.session = null;
+      await this.sessionModelRuntime?.dispose?.();
+      this.sessionModelRuntime = null;
+      await this.sessionFetch?.dispose();
+      this.sessionFetch = null;
+    }
+    this.activeLlmSig = llmSig;
     const runtime = (this.runtime ??= await loadLazyPiRuntime());
     await mkdir(this.sessionDir, { recursive: true });
 
@@ -332,7 +496,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.sessionFetch = fetchHandle;
     this.disposables.defer(() => fetchHandle.dispose());
 
-    const resolvedLlm = resolveLlmEndpoint(this.opts.llmConfig, this.opts.hostEnv ?? {});
+    const resolvedLlm = resolveLlmEndpoint(llmCfg, this.opts.hostEnv ?? {});
     const { skillNames, loadedSkills } = await this.resolveDeviceScopedSkills(runtime);
     const toolkits = await this.opts.port.listTools(this.deviceId).catch(() => []);
     const hostTools = createHostTools(
@@ -346,10 +510,38 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         askUserState: this.askUserState,
         runSkydive: this.opts.runSkydive,
         getDefaultSkydiveConfig: this.opts.getDefaultSkydiveConfig,
-        promptAskUser: this.opts.promptAskUser,
+        promptAskUser:
+          this.opts.promptAskUser ??
+          ((request, sig) =>
+            new Promise((resolve) => {
+              this.pendingAskUserResolvers.set(request.requestId, resolve);
+              this.emit(
+                "event",
+                wrapAgUiEnvelope(
+                  createAskUserEvent({
+                    request: request as unknown as Record<string, unknown>,
+                    sessionId: this.sessionId,
+                  }),
+                ),
+              );
+              void this.persistProjection();
+              sig?.addEventListener(
+                "abort",
+                () => {
+                  if (this.pendingAskUserResolvers.delete(request.requestId)) {
+                    resolve({ ok: false, error: "Aborted" });
+                  }
+                },
+                { once: true },
+              );
+            })),
         emitNeedsInput: (payload) => this.emit("event", payload),
         emitSurface: (surface: AgUiSurface, mode) => {
-          this.emit("event", { type: "agui", event: createSurfaceEvent({ surface, mode }) });
+          this.emit("event", wrapAgUiEnvelope(createSurfaceEvent({ surface, mode })));
+        },
+        onRunCard: (toolCallId, runCard) => {
+          this.pendingRunCards.set(toolCallId, runCard);
+          this.activeRunCard = runCard;
         },
         hasActiveRunCard: () => this.accumulator.hasRunCard,
         onWriteActionLatched: () => {
@@ -406,6 +598,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       refreshOnCreate: false,
       allowModelNetwork: false,
     });
+    this.sessionModelRuntime = modelRuntime;
     this.disposables.defer(() => modelRuntime.dispose());
     const piApi = resolvedLlm.provider === "anthropic" ? "anthropic-messages" : "openai-completions";
     modelRuntime.registerProvider(resolvedLlm.provider, {
@@ -458,7 +651,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
 
     const sessionManager = runtime.SessionManager.create(this.opts.cwd, this.sessionDir);
     const settingsManager = runtime.SettingsManager.inMemory({
-      defaultThinkingLevel: normalizeThinkingLevel(this.opts.thinkingLevel),
+      defaultThinkingLevel: this.activeThinkingLevel,
     } as unknown as Parameters<PiRuntime["SettingsManager"]["inMemory"]>[0]);
 
     const created = await runtime.createAgentSession({
@@ -470,7 +663,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       customTools: [bashTool, ...allCustomTools] as unknown as Parameters<PiRuntime["createAgentSession"]>[0] extends { customTools?: infer T } ? T : never,
       modelRuntime,
       model: resolvedModel,
-      thinkingLevel: normalizeThinkingLevel(this.opts.thinkingLevel) as Parameters<PiRuntime["createAgentSession"]>[0] extends { thinkingLevel?: infer T } ? T : never,
+      thinkingLevel: this.activeThinkingLevel as Parameters<PiRuntime["createAgentSession"]>[0] extends { thinkingLevel?: infer T } ? T : never,
     });
 
     const agent = (created.session as unknown as { agent?: { streamFunction?: unknown } }).agent;
@@ -502,6 +695,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly prompt: string;
     readonly images?: unknown;
     readonly interactionMode?: InteractionMode;
+    readonly model?: string;
+    readonly thinkingLevel?: string;
   }): Promise<void> {
     if (input.interactionMode) {
       this.askUserState.setInteractionMode(input.interactionMode);
@@ -509,72 +704,114 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.askUserState.resetForTurn();
     const tid = input.turnId ?? null;
     this.accumulator.beginTurn(tid);
+    this.activeTurnCount += 1;
     const abort = new AbortController();
     this.activeAbort = abort;
-    if (!this.projectionHydrated) {
-      this.projectionHydrated = true;
-      const existing = await readUiProjection(this.sessionDir, this.sessionId);
-      if (existing) {
-        this.projectionMessages = [...existing.messages];
-        this.lastUserPrompt = existing.lastOriginalUserPrompt || this.lastUserPrompt;
-      }
-    }
-    this.lastUserPrompt = input.prompt;
-    this.activeAssistantTools = [];
-    this.projectionMessages.push(createPersistedMessage("user", { text: input.prompt }));
-    await this.persistProjection();
-    let finalText = "";
-    let finalError: string | undefined;
-    const captureTurnEnd = (payload: Record<string, unknown>) => {
-      if (payload.type === "turn_end") {
-        if (typeof payload.text === "string") finalText = payload.text;
-        if (typeof payload.error === "string" && payload.error) finalError = payload.error;
-      }
-    };
-    this.on("event", captureTurnEnd);
     try {
-      const session = await this.ensureSession();
-      if (Array.isArray(session.messages) && session.messages.length > 0) {
-        const pruned = pruneHistoricalContextImages(session.messages, {
-          statefulKvCache: this.opts.llmConfig.statefulKvCache,
-          keepRecentTurns: 1,
-        });
-        if (pruned.replacedCount > 0) {
-          session.messages.splice(0, session.messages.length, ...pruned.messages);
+      await Promise.resolve(this.opts.onTurnStart?.(this.pluginId, this.deviceId)).catch(() => {});
+      const baseCfg = await this.refreshLlmConfig();
+      if (input.model?.trim()) {
+        this.activeLlmConfig = { ...baseCfg, model: input.model.trim() };
+      }
+      this.activeThinkingLevel = normalizeThinkingLevel(input.thinkingLevel ?? this.opts.thinkingLevel);
+      if (!this.projectionHydrated) {
+        this.projectionHydrated = true;
+        const existing = await readUiProjection(this.sessionDir, this.sessionId);
+        if (existing) {
+          this.projectionMessages = [...existing.messages];
+          this.lastUserPrompt = existing.lastOriginalUserPrompt || this.lastUserPrompt;
         }
       }
-      const images = this.contextImages.normalizePromptImages(input.images);
-      await session.prompt(input.prompt, images.length ? { images } : undefined);
-      this.accumulator.finalizeTurn();
+      this.lastUserPrompt = input.prompt;
+      this.activeAssistantTools = [];
+      this.activeAssistantSurfaces = [];
+      this.activeRunCard = null;
+      this.pendingRunCards.clear();
+      const userImages = Array.isArray(input.images)
+        ? input.images
+            .filter((img): img is Record<string, unknown> => typeof img === "object" && img !== null)
+            .map((img, i) => ({
+              id: typeof img.id === "string" ? img.id : `img-${Date.now()}-${i}`,
+              name: typeof img.name === "string" ? img.name : `image-${i + 1}`,
+              mimeType: typeof img.mimeType === "string" ? img.mimeType : "image/jpeg",
+              ...(typeof img.relativePath === "string" ? { relativePath: img.relativePath } : {}),
+              ...(typeof img.url === "string" && !img.url.startsWith("data:") ? { url: img.url } : {}),
+              ...(typeof img.byteSize === "number" ? { byteSize: img.byteSize } : {}),
+            }))
+            .filter((img) => Boolean(img.relativePath || img.url))
+        : [];
       this.projectionMessages.push(
-        createPersistedMessage("assistantTurn", {
-          text: finalText || (finalError ?? ""),
-          ...(this.activeAssistantTools.length ? { toolCalls: [...this.activeAssistantTools] } : {}),
-          ...(finalError ? { error: finalError } : {}),
+        createPersistedMessage("user", {
+          text: input.prompt,
+          ...(userImages.length ? { images: userImages } : {}),
         }),
       );
       await this.persistProjection();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.accumulator.finalizeTurn(msg);
-      this.projectionMessages.push(
-        createPersistedMessage("assistantTurn", {
-          text: finalText || msg,
-          ...(this.activeAssistantTools.length ? { toolCalls: [...this.activeAssistantTools] } : {}),
-          error: msg,
-        }),
-      );
-      await this.persistProjection();
-      throw err;
+      let finalText = "";
+      let finalError: string | undefined;
+      const captureTurnEnd = (payload: Record<string, unknown>) => {
+        if (payload.type === "turn_end") {
+          if (typeof payload.text === "string") finalText = payload.text;
+          if (typeof payload.error === "string" && payload.error) finalError = payload.error;
+        }
+      };
+      this.on("event", captureTurnEnd);
+      try {
+        const session = await this.ensureSession();
+        if (Array.isArray(session.messages) && session.messages.length > 0) {
+          const pruned = pruneHistoricalContextImages(session.messages, {
+            statefulKvCache: this.activeLlmConfig.statefulKvCache,
+            keepRecentTurns: 1,
+          });
+          if (pruned.replacedCount > 0) {
+            session.messages.splice(0, session.messages.length, ...pruned.messages);
+          }
+        }
+        const images = this.contextImages.normalizePromptImages(input.images);
+        await session.prompt(input.prompt, images.length ? { images } : undefined);
+        this.accumulator.finalizeTurn();
+        this.projectionMessages.push(
+          createPersistedMessage("assistantTurn", {
+            text: finalText || (finalError ?? ""),
+            ...(this.activeAssistantTools.length ? { toolCalls: [...this.activeAssistantTools] } : {}),
+            ...(this.activeAssistantSurfaces.length ? { aguiSurfaces: [...this.activeAssistantSurfaces] } : {}),
+            ...(this.activeRunCard ? { runCard: this.activeRunCard } : {}),
+            ...(finalError ? { error: finalError } : {}),
+          }),
+        );
+        await this.persistProjection();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.accumulator.finalizeTurn(msg);
+        this.projectionMessages.push(
+          createPersistedMessage("assistantTurn", {
+            text: finalText || msg,
+            ...(this.activeAssistantTools.length ? { toolCalls: [...this.activeAssistantTools] } : {}),
+            ...(this.activeAssistantSurfaces.length ? { aguiSurfaces: [...this.activeAssistantSurfaces] } : {}),
+            ...(this.activeRunCard ? { runCard: this.activeRunCard } : {}),
+            error: msg,
+          }),
+        );
+        await this.persistProjection();
+        throw err;
+      } finally {
+        this.off("event", captureTurnEnd);
+      }
     } finally {
-      this.off("event", captureTurnEnd);
+      await Promise.resolve(this.opts.onTurnEnd?.(this.pluginId, this.deviceId)).catch(() => {});
+      this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
       if (this.activeAbort === abort) this.activeAbort = null;
+      this.emit("turn_idle", this.sessionId);
     }
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    for (const [id, resolver] of this.pendingAskUserResolvers.entries()) {
+      this.pendingAskUserResolvers.delete(id);
+      resolver({ ok: false, error: "Session disposed" });
+    }
     await this.abortActiveTurn().catch(() => {});
     this.serialQueue.clear();
     await this.serialQueue.onIdle().catch(() => {});
@@ -593,35 +830,96 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 }
 
+export interface SessionRegistryOptions {
+  readonly maxSessions?: number;
+  readonly idleTtlMs?: number;
+}
+
 export class SessionRegistry implements AsyncDisposable {
-  private readonly controllers = new Map<string, SessionController>();
+  private readonly controllers: LRUCache<string, SessionController>;
+  private readonly deferredDispose = new Map<string, SessionController>();
+
+  constructor(opts: SessionRegistryOptions = {}) {
+    this.controllers = new LRUCache<string, SessionController>({
+      max: Math.max(1, opts.maxSessions ?? 32),
+      ttl: Math.max(1, opts.idleTtlMs ?? 30 * 60_000),
+      allowStale: false,
+      dispose: (ctrl, key, reason) => {
+        if (reason === "set") return;
+        if (ctrl.isTurnActive && (reason === "evict" || reason === "expire")) {
+          // Never tear down an in-flight turn; dispose deterministically once idle.
+          this.deferredDispose.set(key, ctrl);
+          ctrl.once("turn_idle", () => {
+            if (!ctrl.isTurnActive && this.deferredDispose.get(key) === ctrl) {
+              this.deferredDispose.delete(key);
+              void ctrl.dispose();
+            }
+          });
+          return;
+        }
+        void ctrl.dispose();
+      },
+    });
+  }
+
+  get size(): number {
+    return this.controllers.size + this.deferredDispose.size;
+  }
+
+  getActiveSessionCount(): number {
+    let active = 0;
+    for (const ctrl of this.list()) {
+      if (ctrl.isTurnActive) active += 1;
+    }
+    return active;
+  }
+
+  markDeviceSessionsOffline(pluginId: PluginId, deviceId: DeviceId): number {
+    let count = 0;
+    for (const ctrl of this.list()) {
+      if (ctrl.pluginId === pluginId && ctrl.deviceId === deviceId) {
+        ctrl.markOffline();
+        count += 1;
+      }
+    }
+    return count;
+  }
 
   get(sessionId: string): SessionController | undefined {
-    return this.controllers.get(sessionId);
+    return this.controllers.get(sessionId) ?? this.deferredDispose.get(sessionId);
   }
 
   getOrCreate(opts: SessionControllerOptions): SessionController {
-    const existing = this.controllers.get(opts.sessionId);
-    if (existing) return existing;
+    const existing = this.get(opts.sessionId);
+    if (existing) {
+      this.controllers.set(opts.sessionId, existing);
+      this.deferredDispose.delete(opts.sessionId);
+      return existing;
+    }
     const ctrl = new SessionController(opts);
     this.controllers.set(opts.sessionId, ctrl);
     return ctrl;
   }
 
   list(): SessionController[] {
-    return [...this.controllers.values()];
+    return [...new Set([...this.controllers.values(), ...this.deferredDispose.values()])];
+  }
+
+  purgeStale(): void {
+    this.controllers.purgeStale();
   }
 
   async remove(sessionId: string): Promise<void> {
-    const ctrl = this.controllers.get(sessionId);
-    if (!ctrl) return;
+    const ctrl = this.controllers.get(sessionId) ?? this.deferredDispose.get(sessionId);
     this.controllers.delete(sessionId);
-    await ctrl.dispose();
+    this.deferredDispose.delete(sessionId);
+    if (ctrl) await ctrl.dispose();
   }
 
   async dispose(): Promise<void> {
-    const all = [...this.controllers.values()];
+    const all = this.list();
     this.controllers.clear();
+    this.deferredDispose.clear();
     await Promise.allSettled(all.map((ctrl) => ctrl.dispose()));
   }
 

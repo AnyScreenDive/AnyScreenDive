@@ -1,17 +1,30 @@
-import { useEffect, useState } from "react";
-import { Download, RefreshCw, Search, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, MessageSquare, Play, Search, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { ReadOnlyThreadReplay } from "../chat/index.ts";
 import { coreApi } from "../store/apiClient.ts";
 import type { ChatSessionStateDTO, ChatSessionSummaryDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
+import { MacDialog, MacTooltip } from "./ui/MacPrimitives.tsx";
 
-function exportSessionMarkdown(meta: ChatSessionSummaryDTO, state: ChatSessionStateDTO) {
-  const lines = [`# ${meta.title || meta.sessionId}`, ""];
-  for (const m of state.messages) {
-    lines.push(`## ${m.role.toUpperCase()}`, "", m.text ?? "", "");
-  }
-  const safe = (meta.title || meta.sessionId).replace(/[/\\:*?"<>|]+/g, "_").slice(0, 60);
-  const url = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" }));
+type PlatformFilter = "all" | "android" | "web" | "desktop";
+const FILTERS: ReadonlyArray<{ readonly id: PlatformFilter; readonly labelKey: string; readonly fallback: string }> = [
+  { id: "all", labelKey: "common.all", fallback: "All" },
+  { id: "android", labelKey: "devices.platformAndroid", fallback: "Android" },
+  { id: "web", labelKey: "devices.platformWeb", fallback: "Web" },
+  { id: "desktop", labelKey: "devices.platformDesktop", fallback: "Desktop" },
+];
+
+const OUTCOME_DOT = {
+  pass: { cls: "bg-wb-green", key: "chat.verdictPass" },
+  fail: { cls: "bg-wb-red", key: "chat.verdictFail" },
+  inconclusive: { cls: "bg-wb-orange", key: "chat.verdictInconclusive" },
+} as const;
+
+function downloadMd(markdown: string, title: string, sessionId: string) {
+  if (typeof document === "undefined" || typeof Blob === "undefined") return;
+  const safe = (title || sessionId.slice(0, 8) || "anyscreendive-chat").replace(/[/\\:*?"<>|]+/g, "_").slice(0, 64);
+  const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
   const a = Object.assign(document.createElement("a"), { href: url, download: `${safe}.md` });
   document.body.appendChild(a);
   a.click();
@@ -19,155 +32,316 @@ function exportSessionMarkdown(meta: ChatSessionSummaryDTO, state: ChatSessionSt
   setTimeout(() => URL.revokeObjectURL(url), 1200);
 }
 
+function formatSessionMarkdown(meta: ChatSessionSummaryDTO, state: ChatSessionStateDTO): string {
+  const lines = [`# ${meta.title || meta.sessionId}`, ""];
+  for (const m of state.messages) {
+    lines.push(`## ${m.role.toUpperCase()}`, "", m.text ?? "", "");
+  }
+  return lines.join("\n");
+}
+
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
+
 export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: string }) {
   const { t } = useTranslation();
-  const { addToast, navigate } = useWorkbenchStore();
+  const { resolvedTheme, navigate, addToast } = useWorkbenchStore();
   const [sessions, setSessions] = useState<ChatSessionSummaryDTO[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [listLoading, setListLoading] = useState(true);
   const [query, setQuery] = useState("");
-  const [selectedId, setSelectedId] = useState(initialSessionId ?? "");
-  const [detail, setDetail] = useState<{ meta: ChatSessionSummaryDTO; state: ChatSessionStateDTO } | null>(null);
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [platformFilter, setPlatformFilter] = useState<PlatformFilter>("all");
+  const [selectedId, setSelectedId] = useState(() => initialSessionId ?? "");
+  const [detail, setDetail] = useState<{
+    readonly meta: ChatSessionSummaryDTO;
+    readonly state: ChatSessionStateDTO;
+    readonly rawMessages: readonly Record<string, unknown>[];
+  } | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailNonce, setDetailNonce] = useState(0);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [busyDelete, setBusyDelete] = useState(false);
 
-  const loadList = async (q?: string) => {
-    setLoading(true);
-    try {
-      const items = await coreApi.listSessions({ q: q?.trim() || undefined });
-      setSessions(items);
-      setSelectedId((prev) => prev || items[0]?.sessionId || "");
-    } catch (err) {
-      addToast("error", err instanceof Error ? err.message : t("chat.historyLoadFailed"));
-    } finally {
-      setLoading(false);
-    }
-  };
+  const listReqRef = useRef(0);
+  const detailReqRef = useRef(0);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void loadList(query), 180);
+    if (initialSessionId) setSelectedId(initialSessionId);
+  }, [initialSessionId]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 180);
     return () => window.clearTimeout(timer);
   }, [query]);
 
   useEffect(() => {
+    const reqId = ++listReqRef.current;
+    setListLoading(true);
+    void coreApi
+      .listSessions({ platform: platformFilter === "all" ? undefined : platformFilter, q: debouncedQuery || undefined })
+      .then((items) => {
+        if (reqId !== listReqRef.current) return;
+        setSessions(items);
+        setSelectedId((prev) => prev || items[0]?.sessionId || "");
+      })
+      .catch((e) => {
+        if (reqId === listReqRef.current) addToast("error", e instanceof Error ? e.message : t("chat.historyLoadFailed"));
+      })
+      .finally(() => {
+        if (reqId === listReqRef.current) setListLoading(false);
+      });
+  }, [platformFilter, debouncedQuery, addToast, t]);
+
+  useEffect(() => {
+    setConfirmDeleteOpen(false);
     if (!selectedId) {
       setDetail(null);
+      setDetailError(null);
+      setDetailLoading(false);
       return;
     }
+    const reqId = ++detailReqRef.current;
+    setDetailLoading(true);
+    setDetailError(null);
     void coreApi
       .getSession(selectedId)
-      .then((res) => setDetail(res))
-      .catch(() => setDetail(null));
-  }, [selectedId]);
+      .then((res) => {
+        if (reqId !== detailReqRef.current) return;
+        setDetail(res);
+      })
+      .catch((e) => {
+        if (reqId === detailReqRef.current) {
+          setDetail(null);
+          setDetailError(e instanceof Error ? e.message : t("chat.historyLoadFailed"));
+        }
+      })
+      .finally(() => {
+        if (reqId === detailReqRef.current) setDetailLoading(false);
+      });
+  }, [selectedId, detailNonce, t]);
 
-  const handleDelete = async (sessionId: string) => {
-    if (!window.confirm(t("chat.historyDeleteConfirm"))) return;
+  const activeMeta = useMemo(
+    () => (detail?.meta?.sessionId === selectedId ? detail.meta : sessions.find((s) => s.sessionId === selectedId) ?? null),
+    [detail, sessions, selectedId],
+  );
+
+  const visibleSessions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return sessions.filter((s) =>
+      (platformFilter === "all" || (s.platform ?? "").toLowerCase() === platformFilter) &&
+      (!q || `${s.title} ${s.sessionId} ${s.pluginId ?? ""} ${s.deviceId ?? ""} ${s.platform ?? ""}`.toLowerCase().includes(q)),
+    );
+  }, [sessions, platformFilter, query]);
+
+  const handleExport = useCallback(() => {
+    if (!detail) return;
+    downloadMd(formatSessionMarkdown(detail.meta, detail.state), detail.meta.title, detail.meta.sessionId);
+    addToast("success", t("common.copied"));
+  }, [detail, addToast, t]);
+
+  const handleConfirmDelete = async () => {
+    if (!activeMeta || busyDelete) return;
+    setBusyDelete(true);
     try {
-      await coreApi.deleteSession(sessionId);
-      setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
-      if (selectedId === sessionId) setSelectedId("");
-    } catch (err) {
-      addToast("error", err instanceof Error ? err.message : t("chat.historyLoadFailed"));
+      await coreApi.deleteSession(activeMeta.sessionId);
+      const remaining = sessions.filter((s) => s.sessionId !== activeMeta.sessionId);
+      const nextId = remaining[0]?.sessionId ?? "";
+      setConfirmDeleteOpen(false);
+      setSessions(remaining);
+      setSelectedId(nextId);
+      navigate(nextId ? { page: "history", sessionId: nextId } : { page: "history" });
+      addToast("info", t("common.delete"));
+    } catch (e) {
+      addToast("error", e instanceof Error ? e.message : t("chat.historyLoadFailed"));
+    } finally {
+      setBusyDelete(false);
     }
   };
 
+  const activeTitle = activeMeta?.title?.trim() || (activeMeta ? activeMeta.sessionId.slice(0, 8) : "");
+
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-wb-canvas">
-      <header className="h-[52px] px-5 flex items-center justify-between gap-3 shrink-0 border-b-[0.5px] border-wb-sep bg-wb-bar">
-        <h1 className="m-0 text-[15px] font-semibold">{t("chat.historyTitle")}</h1>
-        <div className="flex items-center gap-2">
-          <div className="relative flex items-center">
-            <Search size={13} className="absolute left-2.5 text-wb-faint pointer-events-none" />
-            <input
-              type="text"
-              className="wb-input pl-8 h-[28px] w-[220px]"
-              placeholder={t("chat.historySearch")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
+    <div className="flex flex-1 min-h-0 overflow-hidden bg-wb-canvas">
+      <aside className="w-[300px] shrink-0 flex flex-col min-h-0 border-r-[0.5px] border-wb-sep bg-wb-canvas" aria-label={t("chat.historyTitle")}>
+        <div className="px-3.5 pt-3 pb-2.5 flex flex-col gap-2 border-b-[0.5px] border-wb-sep bg-wb-bar shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="m-0 text-[14px] font-semibold tracking-[-0.015em] text-wb-text">{t("chat.historyTitle")}</h1>
+            <span className="text-[11px] font-medium wb-tabular px-1.5 py-px rounded-full text-wb-muted bg-wb-subtle">{sessions.length}</span>
           </div>
-          <button type="button" className="wb-pill-btn is-icon-only" onClick={() => void loadList(query)} aria-label={t("common.refresh")}>
-            <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
-          </button>
-        </div>
-      </header>
-
-      <div className="flex-1 min-h-0 grid grid-cols-[300px_1fr] overflow-hidden">
-        <div className="border-r-[0.5px] border-wb-sep overflow-y-auto bg-wb-card wb-scroll-hidden">
-          {loading ? (
-            <div className="p-4 text-[12px] text-wb-muted">{t("common.loading")}</div>
-          ) : sessions.length === 0 ? (
-            <div className="p-6 text-[12px] text-wb-muted text-center">{t("chat.historyEmpty")}</div>
-          ) : (
-            sessions.map((s) => (
-              <div
-                key={s.sessionId}
-                className={`px-3.5 py-2.5 border-b-[0.5px] border-wb-sep cursor-pointer transition ${
-                  s.sessionId === selectedId ? "bg-wb-accent-soft" : "hover:bg-wb-hover"
+          <div className="relative">
+            <Search size={12.5} className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none text-wb-faint" />
+            <input className="wb-input !pl-7 !pr-7" placeholder={t("chat.historySearch")} value={query} onChange={(e) => setQuery(e.target.value)} />
+            {query && (
+              <button type="button" className="appearance-none border-0 bg-transparent p-0.5 text-wb-faint hover:text-wb-text absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer" aria-label={t("common.close")} onClick={() => setQuery("")}>
+                <X size={12} />
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-1 flex-wrap">
+            {FILTERS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setPlatformFilter(f.id)}
+                className={`appearance-none border-0 px-2 py-[3px] rounded-full text-[11px] font-medium cursor-pointer transition-colors active:scale-[0.97] ${
+                  platformFilter === f.id ? "bg-wb-accent text-white" : "bg-wb-subtle text-wb-muted hover:bg-wb-hover hover:text-wb-text"
                 }`}
-                onClick={() => setSelectedId(s.sessionId)}
               >
-                <div className="text-[12.5px] font-medium truncate">{s.title || s.sessionId}</div>
-                <div className="mt-0.5 text-[11px] text-wb-muted wb-mono flex items-center gap-1.5">
-                  <span>{s.pluginId && s.deviceId ? `${s.pluginId}/${s.deviceId}` : s.platform ?? ""}</span>
-                  {s.lastRunOutcome && (
-                    <span className={`wb-badge ${s.lastRunOutcome === "pass" ? "is-green" : s.lastRunOutcome === "fail" ? "is-red" : "is-orange"}`}>
-                      {s.lastRunOutcome}
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))
-          )}
+                {t(f.labelKey, f.fallback)}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-wb-canvas">
-          {!detail ? (
-            <div className="my-auto text-center text-[12px] text-wb-muted">{t("chat.historyEmpty")}</div>
-          ) : (
-            <>
-              <div className="px-5 py-3 border-b-[0.5px] border-wb-sep bg-wb-bar flex items-center justify-between gap-2 shrink-0">
-                <div className="min-w-0">
-                  <div className="text-[13.5px] font-semibold truncate">{detail.meta.title || detail.meta.sessionId}</div>
-                  <div className="text-[11px] text-wb-muted wb-mono">{detail.meta.sessionId}</div>
+        <div className="flex-1 min-h-0 overflow-y-auto wb-scroll-hidden p-2 flex flex-col gap-1">
+          {listLoading && visibleSessions.length === 0 ? (
+            <div className="px-3 py-8 text-center text-[12px] text-wb-muted">{t("common.loading")}</div>
+          ) : visibleSessions.length === 0 ? (
+            <div className="px-3 py-8 text-center text-[12px] text-wb-muted">{t("chat.historyEmpty")}</div>
+          ) : visibleSessions.map((item) => {
+            const active = item.sessionId === selectedId;
+            const resolvedOutcome = item.lastOutcome ?? item.lastRunOutcome ?? null;
+            const outcome = resolvedOutcome ? OUTCOME_DOT[resolvedOutcome] : null;
+            return (
+              <button
+                key={item.sessionId}
+                type="button"
+                className={`appearance-none w-full text-left flex flex-col gap-1 px-2.5 py-2 rounded-[9px] border-[0.5px] cursor-pointer transition-colors active:scale-[0.99] ${
+                  active ? "bg-wb-accent-soft border-wb-accent/30" : "bg-transparent border-transparent hover:bg-wb-hover"
+                }`}
+                onClick={() => {
+                  setSelectedId(item.sessionId);
+                  navigate({ page: "history", sessionId: item.sessionId });
+                }}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {item.status === "running" && <span className="w-[7px] h-[7px] rounded-full bg-wb-green shrink-0 shadow-[0_0_6px_var(--wb-green)]" />}
+                  <span className="text-[12.5px] font-medium text-wb-text truncate flex-1 min-w-0">{item.title || item.sessionId.slice(0, 8)}</span>
+                  <span className="text-[10.5px] text-wb-faint wb-tabular shrink-0">{formatRelativeTime(item.updatedAt)}</span>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {detail.meta.pluginId && detail.meta.deviceId && (
-                    <button
-                      type="button"
-                      className="wb-pill-btn is-compact"
-                      onClick={() => navigate({ page: "device", pluginId: detail.meta.pluginId!, deviceId: detail.meta.deviceId! })}
-                    >
-                      {t("chat.historyContinue")}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="wb-pill-btn is-compact"
-                    onClick={() => exportSessionMarkdown(detail.meta, detail.state)}
-                  >
-                    <Download size={12} />
-                    <span>{t("chat.historyExportMd")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="wb-pill-btn is-compact is-danger"
-                    onClick={() => void handleDelete(detail.meta.sessionId)}
-                  >
-                    <Trash2 size={12} />
-                    <span>{t("common.delete")}</span>
-                  </button>
+                <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] text-wb-muted wb-tabular">
+                  {item.platform && <span className="wb-badge is-neutral !py-0 !px-1.5 !text-[10px] shrink-0">{item.platform}</span>}
+                  {item.messageCount !== undefined && <span className="shrink-0">{t("sessions.messageCount", { count: item.messageCount })}</span>}
+                  {item.pluginId && item.deviceId && <span className="wb-mono text-wb-faint truncate">{item.pluginId}/{item.deviceId}</span>}
+                  {outcome && <span className={`ml-auto w-1.5 h-1.5 rounded-full shrink-0 ${outcome.cls}`} title={t(outcome.key)} />}
                 </div>
-              </div>
-              <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 flex flex-col gap-3 wb-scroll-hidden">
-                {detail.state.messages.map((m) => (
-                  <div key={m.id} className="wb-card px-3.5 py-2.5">
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wide text-wb-faint mb-1">{m.role}</div>
-                    <div className="text-[12.5px] whitespace-pre-wrap break-words">{m.text ?? ""}</div>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
+              </button>
+            );
+          })}
         </div>
-      </div>
+      </aside>
+
+      <section className="flex-1 min-w-0 flex flex-col min-h-0 bg-wb-card" aria-label={t("chat.historyTitle")}>
+        {!activeMeta ? (
+          <div className="flex-1 flex flex-col items-center justify-center gap-2 text-wb-muted p-8 select-none">
+            <MessageSquare size={26} strokeWidth={1.5} className="text-wb-faint" />
+            <span className="text-[13px]">{listLoading ? t("common.loading") : t("chat.historyEmpty")}</span>
+          </div>
+        ) : (
+          <>
+            <header className="min-h-[48px] px-4 py-2 flex items-center gap-2 border-b-[0.5px] border-wb-sep bg-wb-bar shrink-0 min-w-0">
+              <div className="flex-1 min-w-0 flex items-center gap-2">
+                <h2 className="m-0 text-[14px] font-semibold tracking-[-0.015em] text-wb-text truncate" title={activeTitle}>{activeTitle}</h2>
+                {activeMeta.pluginId && activeMeta.deviceId && (
+                  <span className="wb-badge is-green wb-mono shrink-0">{activeMeta.platform || activeMeta.pluginId} · {activeMeta.deviceId}</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {activeMeta.pluginId && activeMeta.deviceId && (
+                  <button
+                    type="button"
+                    className="wb-pill-btn is-compact is-primary"
+                    onClick={() =>
+                      navigate({
+                        page: "device",
+                        pluginId: activeMeta.pluginId!,
+                        deviceId: activeMeta.deviceId!,
+                        sessionId: activeMeta.sessionId,
+                      })
+                    }
+                  >
+                    <Play size={11} fill="currentColor" />
+                    <span>{t("chat.historyContinue")}</span>
+                  </button>
+                )}
+                <MacTooltip content={t("chat.historyExportMd")}>
+                  <button type="button" className="wb-pill-btn is-icon-only" disabled={!detail} aria-label={t("chat.historyExportMd")} onClick={handleExport}>
+                    <Download size={12} />
+                  </button>
+                </MacTooltip>
+                <MacTooltip content={t("common.delete")}>
+                  <button type="button" className="wb-pill-btn is-icon-only is-danger" aria-label={t("common.delete")} onClick={() => setConfirmDeleteOpen(true)}>
+                    <Trash2 size={12} />
+                  </button>
+                </MacTooltip>
+              </div>
+            </header>
+
+            <div className="chat-root chat-scope flex-1 min-h-0 flex flex-col" data-theme={resolvedTheme}>
+              {detailLoading ? (
+                <div className="w-full h-full flex items-center justify-center gap-2 text-[12.5px] text-wb-muted">{t("common.loading")}</div>
+              ) : detailError ? (
+                <div className="w-full h-full flex flex-col items-center justify-center gap-2.5 p-6 text-center">
+                  <span className="text-[12.5px] text-wb-red">{detailError}</span>
+                  <button type="button" className="wb-pill-btn is-compact" onClick={() => setDetailNonce((n) => n + 1)}>{t("common.retry")}</button>
+                </div>
+              ) : detail ? (
+                <ReadOnlyThreadReplay
+                  sessionId={detail.meta.sessionId}
+                  messages={detail.rawMessages}
+                  platform={detail.meta.platform}
+                  deviceLabel={
+                    detail.meta.pluginId && detail.meta.deviceId
+                      ? `${detail.meta.pluginId}/${detail.meta.deviceId}`
+                      : undefined
+                  }
+                  onOpenReport={(runId) => navigate({ page: "reports", reportId: runId })}
+                  className="w-full h-full"
+                />
+              ) : null}
+            </div>
+          </>
+        )}
+      </section>
+
+      <MacDialog
+        open={confirmDeleteOpen}
+        onOpenChange={(open) => {
+          if (!open && !busyDelete) setConfirmDeleteOpen(false);
+        }}
+        title={t("chat.historyDeleteTitle")}
+        closeAriaLabel={t("common.close")}
+        maxWidth={420}
+        disableDismiss={busyDelete}
+        footer={
+          <>
+            <button type="button" className="wb-pill-btn" disabled={busyDelete} onClick={() => setConfirmDeleteOpen(false)}>
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="wb-pill-btn !bg-wb-red !text-white !border-transparent"
+              disabled={busyDelete}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {busyDelete ? t("common.deleting") : t("common.delete")}
+            </button>
+          </>
+        }
+      >
+        <p className="m-0 text-[12.5px] leading-relaxed text-wb-muted">
+          {t("chat.historyDeleteConfirmBody", { title: activeTitle })}
+        </p>
+      </MacDialog>
     </div>
   );
 }

@@ -123,7 +123,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     has_write = bool(args.has_write_action)
     target_url = (args.url or "").strip()
     if args.case:
-        entries = _cl.load_case_entries(args.case)
+        entries = _cl.load_cases_file(args.case)
         if not entries:
             print("Error: no case entries found", file=sys.stderr)
             return 2
@@ -131,7 +131,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         case_name = args.case_name or entry.id
         goal = goal or entry.raw_goal
         has_write = has_write or entry.has_write_action
-        target_url = target_url or entry.target_url
+        target_url = target_url or str(entry.extra.get("url") or entry.extra.get("target_url") or "")
     if not goal and not args.hold_for_watchdog:
         print("Error: provide --goal or --case", file=sys.stderr)
         return 2
@@ -141,6 +141,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
     interrupted_flag = threading.Event()
+    flush_done = threading.Event()
     watchdog: ParentStdinWatchdog | None = None
     capture_ref: list[StartupCaptureHandle | None] = [None]
 
@@ -148,21 +149,24 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         if interrupted_flag.is_set():
             return
         interrupted_flag.set()
-        rec_rel: str | None = None
-        if (cap := capture_ref[0]) is not None:
-            rec_rel = resolve_recording_rel(run_dir, cap.stop_sync(timeout_s=3.0))
-        with contextlib.suppress(Exception):
-            reporter.write_interrupted(
-                case_name=case_name,
-                platform=platform,
-                serial=args.device_id or args.serial or "",
-                reason="parent_stdin_eof",
-                recording_path=rec_rel,
-            )
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(stop_event.set)
-        if watchdog is not None:
-            watchdog.mark_flushed()
+        try:
+            rec_rel: str | None = None
+            if (cap := capture_ref[0]) is not None:
+                rec_rel = resolve_recording_rel(run_dir, cap.stop_sync(timeout_s=3.0))
+            with contextlib.suppress(Exception):
+                reporter.write_interrupted(
+                    case_name=case_name,
+                    platform=platform,
+                    serial=args.device_id or args.serial or "",
+                    reason="parent_stdin_eof",
+                    recording_path=rec_rel,
+                )
+        finally:
+            flush_done.set()
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(stop_event.set)
+            if watchdog is not None:
+                watchdog.mark_flushed()
 
     def _on_cmd(cmd: dict[str, Any]) -> None:
         if str(cmd.get("type") or cmd.get("cmd") or "").lower() in ("stop", "abort", "cancel"):
@@ -270,6 +274,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             return 1
         return outcome_to_exit_code(summary.outcome)
     finally:
+        if interrupted_flag.is_set():
+            flush_done.wait(timeout=4.0)
         if (cap := capture_ref[0]) is not None:
             with contextlib.suppress(Exception):
                 await cap.stop(timeout_s=3.5)

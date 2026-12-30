@@ -4,7 +4,6 @@ import { LlmEndpointConfigSchema, parseDeviceId, parsePluginId } from "@anyscree
 import { resolveRuntimeIdentity } from "../src/config/identity.ts";
 import { resolveLlmEndpoint } from "../src/llm/registry.ts";
 import { extractJsonObject } from "../src/llm/structured-llm.ts";
-import { buildOspBridgeTarget } from "../src/media/osp-bridge.ts";
 import {
   captureNetworkInterfaceSnapshot,
   diffNetworkInterfaceSnapshots,
@@ -82,20 +81,4 @@ test("network interface snapshot ignores virtual/loopback NICs and detects chang
     en0: [{ address: "203.0.113.20", netmask: "255.255.255.0", family: "IPv4", mac: "", internal: false, cidr: null }],
   });
   assert.deepEqual(diffNetworkInterfaceSnapshots(a, b), { changedInterfaces: ["en0"] });
-});
-
-test("osp-bridge directs dirty-rect devices to /screenshot", () => {
-  const target = buildOspBridgeTarget(
-    "http://127.0.0.1:19627",
-    {
-      id: parseDeviceId("host:1"),
-      name: "VNC",
-      platform: "desktop",
-      state: "available",
-      capabilities: { platform: "desktop", codecs: ["dirty-rect", "jpeg"], inputs: ["mouse"], nativeWidth: 1920, nativeHeight: 1080 },
-    },
-    parsePluginId("vnc-remote-desktop"),
-  );
-  assert.equal(target.frameMode, "screenshot");
-  assert.equal(target.wsStreamUrl, "ws://127.0.0.1:19627/ws/stream/vnc-remote-desktop/host%3A1");
 });

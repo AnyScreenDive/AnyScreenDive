@@ -1,6 +1,7 @@
 {
   "name": "@anyscreendive/plugin-usb-android",
   "version": "1.0.0",
+  "private": true,
   "description": "Official OSP v1 in-process plugin for USB and wireless ADB Android devices (macOS, Linux, Windows).",
   "license": "MIT",
   "type": "module",
@@ -27,6 +28,7 @@
     "@anyscreendive/protocol": "file:../../packages/protocol",
     "@yume-chan/scrcpy": "2.3.0",
     "execa": "10.2.1",
+    "image-size": "^2.4.0",
     "p-queue": "10.0.0",
     "p-retry": "9.0.0",
     "write-file-atomic": "8.0.0",
@@ -34,6 +36,7 @@
   },
   "devDependencies": {
     "@types/node": "24.19.5",
+    "@types/write-file-atomic": "^4.0.3",
     "esbuild": "0.28.2",
     "typescript": "5.9.3"
   },

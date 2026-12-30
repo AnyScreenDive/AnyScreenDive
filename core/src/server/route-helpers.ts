@@ -134,6 +134,15 @@ export function installRouteErrorHandler(app: Hono): void {
     if (err instanceof HttpRouteError) {
       return jsonError(c, err.status, err.errorCode, err.message, err.extra);
     }
+    if (err instanceof Error && err.name === "ZodError" && Array.isArray((err as { issues?: unknown }).issues)) {
+      const issues = (err as unknown as { issues: Array<{ path: Array<string | number>; message: string }> }).issues;
+      return jsonError(
+        c,
+        400,
+        CORE_ERROR_CODES.BAD_REQUEST,
+        issues.map((i) => `${i.path.join(".") || "root"}: ${i.message}`).join("; "),
+      );
+    }
     const pluginErr = err instanceof OspHttpError ? err : asPluginErrorLike(err);
     if (pluginErr) {
       const rawStatus = pluginErr.status ?? 502;

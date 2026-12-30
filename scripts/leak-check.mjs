@@ -56,8 +56,25 @@ const INTERNAL_PRODUCT_TERMS = [
   j("放", "心借"),
   j("零", "钱罐"),
   j("抖", "分期"),
+  j("字", "节跳动"),
+  j("字", "节内部"),
+  j("字", "节系"),
+  j("字", "节云"),
+  j("字", "节仓"),
 ];
 
+const INTERNAL_CI_TERMS = [
+  j("by", "tedcli"),
+  j("dou", "bao-seed"),
+  j("co", "ze-2.2"),
+  j("feed", "_cli"),
+  j("agent", "-lynx"),
+  j("lynx", "-sandbox"),
+  j("gpt-6.1", "-sol"),
+  j("gpt-6.2", "-astra"),
+  j("qwen4-35b-a3b", "-skydive-q8"),
+];
+const INTERNAL_CI_RE = new RegExp(`(${INTERNAL_CI_TERMS.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "i");
 const INTERNAL_WORD_RE = new RegExp(`\\b(${j("buy", "in")})\\b`, "i");
 
 const TRAILER_PREFIX_RE = new RegExp(`\\b${j("by", "ted")}-[a-z0-9][a-z0-9-]*`, "gi");
@@ -201,6 +218,10 @@ function scanFiles(findings) {
         const termHit = INTERNAL_TERM_RE.exec(line);
         if (termHit) {
           findings.push(`${loc}: internal/non-public term '${termHit[0]}'`);
+        }
+        const ciHit = INTERNAL_CI_RE.exec(line);
+        if (ciHit) {
+          findings.push(`${loc}: internal/non-public term '${ciHit[1]}'`);
         }
         const wordHit = INTERNAL_WORD_RE.exec(line);
         if (wordHit) {

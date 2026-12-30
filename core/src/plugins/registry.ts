@@ -11,7 +11,9 @@ import {
   type HostResumeEvent,
   type LoadedPluginStatus,
   type LoadedPluginSummary,
+  type OspDevicePlugin,
   type OspManifest,
+  type OspSkillInline,
   type PluginFileManifest,
   type PluginId,
 } from "@anyscreendive/protocol";
@@ -22,6 +24,7 @@ import { withDriverResilience, type ResilientDeviceDriverPort } from "./resilien
 import { SpawnSupervisor, verifyTrustedPluginPath } from "./spawn-supervisor.ts";
 import {
   OspHttpError,
+  PLUGIN_ID_CONFLICT_ERROR_CODE,
   PluginsConfigFileSchema,
   type DeviceDriverPort,
   type PluginLifecycleHooks,
@@ -33,12 +36,23 @@ interface RegisteredPluginEntry {
   readonly driver: ResilientDeviceDriverPort;
   readonly manifest: OspManifest;
   readonly skillsDir?: string;
+  readonly inlineSkills?: readonly OspSkillInline[];
   readonly supervisor?: SpawnSupervisor;
   readonly isDynamic: boolean;
+  readonly dynamicBaseUrl?: string;
   status: LoadedPluginStatus;
   lastError?: string;
   ttlTimer?: ReturnType<typeof setTimeout>;
   resumeListeners: Set<(ev: HostResumeEvent) => Promise<void> | void>;
+}
+
+/** Safe narrowed registry surface passed to server `registerRoutes(app, ctx)` hooks. */
+export interface PluginExtensionRegistry {
+  listPluginSummaries(): LoadedPluginSummary[];
+  getPlugin(pluginId: string): ResilientDeviceDriverPort | null;
+  listAllDevices(): Promise<DeviceDTO[]>;
+  getPluginSkills(pluginId: string): Promise<PluginSkillDocument[]>;
+  mountInProcessPlugin(plugin: OspDevicePlugin, opts?: { skillsDir?: string }): Promise<void>;
 }
 
 export interface PluginRegistryOptions {
@@ -47,6 +61,26 @@ export interface PluginRegistryOptions {
   readonly logger: CoreLogger;
   readonly getAllowedRemoteHosts: () => readonly string[];
   readonly hooks?: PluginLifecycleHooks;
+}
+
+function adaptInProcessPlugin(plugin: OspDevicePlugin): DeviceDriverPort {
+  return {
+    pluginId: plugin.manifest.pluginId,
+    providerKind: "in-process",
+    isLoopback: true,
+    getManifest: () => Promise.resolve(plugin.manifest),
+    listDevices: (opts) => plugin.listDevices(opts),
+    lease: (id, req, opts) => plugin.lease(id, req, opts),
+    releaseLease: (id, opts) => plugin.releaseLease(id, opts),
+    screenshot: (id, opts) => plugin.screenshot(id, opts),
+    createDevice: plugin.createDevice ? (cfg, opts) => plugin.createDevice!(cfg, opts) : undefined,
+    deleteDevice: plugin.deleteDevice ? (id, opts) => plugin.deleteDevice!(id, opts) : undefined,
+    sendInput: (id, evs, gen, opts) => plugin.sendInput(id, evs, gen, opts),
+    listTools: (id, opts) => plugin.listTools(id, opts),
+    callTool: (id, tk, tool, req, opts) => plugin.callTool(id, tk, tool, req, opts),
+    openStream: (id, sink, opts) => plugin.openStream(id, sink, opts),
+    stop: () => plugin.stop(),
+  };
 }
 
 /**
@@ -62,8 +96,31 @@ export class PluginRegistry {
     this.opts = opts;
   }
 
+  asExtensionRegistry(): PluginExtensionRegistry {
+    return {
+      listPluginSummaries: () => this.listPluginSummaries(),
+      getPlugin: (pluginId) => this.getPlugin(pluginId),
+      listAllDevices: () => this.listAllDevices(),
+      getPluginSkills: (pluginId) => this.getPluginSkills(pluginId),
+      mountInProcessPlugin: (plugin, opts) => this.mountInProcessPlugin(plugin, opts),
+    };
+  }
+
   getPlugin(pluginId: string): ResilientDeviceDriverPort | null {
     return this.entries.get(pluginId as PluginId)?.driver ?? null;
+  }
+
+  hasFeature(pluginId: string, feature: string): boolean {
+    const entry = this.entries.get(pluginId as PluginId);
+    return entry ? entry.manifest.features.includes(feature) : false;
+  }
+
+  getActiveLeaseCount(): number {
+    let total = 0;
+    for (const entry of this.entries.values()) {
+      total += entry.driver.getActiveLeaseCount();
+    }
+    return total;
   }
 
   listPluginSummaries(): LoadedPluginSummary[] {
@@ -158,23 +215,7 @@ export class PluginRegistry {
           return () => resumeListeners.delete(listener);
         },
       });
-      baseDriver = {
-        pluginId: fileManifest.id,
-        providerKind: "in-process",
-        isLoopback: true,
-        getManifest: () => Promise.resolve(plugin.manifest),
-        listDevices: (opts) => plugin.listDevices(opts),
-        lease: (id, req, opts) => plugin.lease(id, req, opts),
-        releaseLease: (id, opts) => plugin.releaseLease(id, opts),
-        screenshot: (id, opts) => plugin.screenshot(id, opts),
-        createDevice: plugin.createDevice ? (cfg, opts) => plugin.createDevice!(cfg, opts) : undefined,
-        deleteDevice: plugin.deleteDevice ? (id, opts) => plugin.deleteDevice!(id, opts) : undefined,
-        sendInput: (id, evs, gen, opts) => plugin.sendInput(id, evs, gen, opts),
-        listTools: (id, opts) => plugin.listTools(id, opts),
-        callTool: (id, tk, tool, req, opts) => plugin.callTool(id, tk, tool, req, opts),
-        openStream: (id, sink, opts) => plugin.openStream(id, sink, opts),
-        stop: () => plugin.stop(),
-      };
+      baseDriver = adaptInProcessPlugin(plugin);
     } else if (fileManifest.mode === "spawn-provider") {
       supervisor = new SpawnSupervisor({
         manifest: fileManifest,
@@ -184,7 +225,8 @@ export class PluginRegistry {
         logger: this.opts.logger,
         hooks: this.opts.hooks,
       });
-      baseDriver = await supervisor.start();
+      await supervisor.start();
+      baseDriver = supervisor;
     } else {
       const token = fileManifest.tokenEnv ? process.env[fileManifest.tokenEnv] : undefined;
       baseDriver = new HttpOspPluginAdapter({
@@ -199,6 +241,13 @@ export class PluginRegistry {
     await this.mountDriver(baseDriver, { skillsDir, supervisor, isDynamic: false, resumeListeners });
   }
 
+  async mountInProcessPlugin(
+    plugin: OspDevicePlugin,
+    opts?: { skillsDir?: string },
+  ): Promise<void> {
+    await this.mountInProcessDriver(adaptInProcessPlugin(plugin), opts?.skillsDir);
+  }
+
   async mountInProcessDriver(driver: DeviceDriverPort, skillsDir?: string): Promise<void> {
     if (this.entries.has(driver.pluginId)) {
       await this.unregisterPlugin(driver.pluginId);
@@ -210,8 +259,10 @@ export class PluginRegistry {
     baseDriver: DeviceDriverPort,
     meta: {
       skillsDir?: string;
+      inlineSkills?: readonly OspSkillInline[];
       supervisor?: SpawnSupervisor;
       isDynamic: boolean;
+      dynamicBaseUrl?: string;
       resumeListeners: Set<(ev: HostResumeEvent) => Promise<void> | void>;
       ttlSeconds?: number;
     },
@@ -222,13 +273,17 @@ export class PluginRegistry {
         this.opts.hooks?.onDevicesUpdated?.(baseDriver.pluginId, [...devices], stale),
     });
     const manifest = await resilient.getManifest();
+    // Never read a remote plugin's manifest.skillsDir as a local Core filesystem path.
+    const resolvedSkillsDir = meta.skillsDir ?? (baseDriver.isLoopback ? manifest.skillsDir : undefined);
     const entry: RegisteredPluginEntry = {
       pluginId: baseDriver.pluginId,
       driver: resilient,
       manifest,
-      skillsDir: meta.skillsDir ?? manifest.skillsDir,
+      skillsDir: resolvedSkillsDir,
+      inlineSkills: meta.inlineSkills,
       supervisor: meta.supervisor,
       isDynamic: meta.isDynamic,
+      dynamicBaseUrl: meta.dynamicBaseUrl,
       status: "healthy",
       resumeListeners: meta.resumeListeners,
     };
@@ -268,7 +323,8 @@ export class PluginRegistry {
       });
     }
     const req = parsed.data;
-    const hostname = new URL(req.baseUrl).hostname.toLowerCase();
+    const normalizedBaseUrl = req.baseUrl.replace(/\/+$/, "");
+    const hostname = new URL(normalizedBaseUrl).hostname.toLowerCase();
     const allowedHosts = new Set(this.opts.getAllowedRemoteHosts().map((h) => h.trim().toLowerCase()));
     if (!isLoopbackHostname(hostname) && !allowedHosts.has(hostname)) {
       throw new OspHttpError({
@@ -279,7 +335,14 @@ export class PluginRegistry {
     }
 
     const existing = this.entries.get(req.id);
-    if (existing?.isDynamic) {
+    if (existing) {
+      if (!existing.isDynamic || existing.dynamicBaseUrl !== normalizedBaseUrl) {
+        throw new OspHttpError({
+          status: 409,
+          errorCode: PLUGIN_ID_CONFLICT_ERROR_CODE,
+          message: `Plugin ID '${req.id}' conflicts with an existing registered plugin`,
+        });
+      }
       if (existing.ttlTimer) clearTimeout(existing.ttlTimer);
       existing.ttlTimer = this.scheduleTtlExpiry(req.id, req.ttlSeconds);
       return this.listPluginSummaries().find((p) => p.pluginId === req.id)!;
@@ -288,12 +351,14 @@ export class PluginRegistry {
     const adapter = new HttpOspPluginAdapter({
       pluginId: req.id,
       providerKind: "http-provider",
-      baseUrl: req.baseUrl,
+      baseUrl: normalizedBaseUrl,
       token: req.token,
     });
     await this.mountDriver(adapter, {
-      skillsDir: req.skillsDir,
+      skillsDir: adapter.isLoopback ? req.skillsDir : undefined,
+      inlineSkills: req.skills,
       isDynamic: true,
+      dynamicBaseUrl: normalizedBaseUrl,
       resumeListeners: new Set(),
       ttlSeconds: req.ttlSeconds,
     });
@@ -306,11 +371,9 @@ export class PluginRegistry {
     this.entries.delete(pluginId as PluginId);
     this.skillsCache.delete(pluginId);
     if (entry.ttlTimer) clearTimeout(entry.ttlTimer);
+    this.opts.hooks?.onPluginUnregistered?.(entry.pluginId);
     await Promise.race([
-      (async () => {
-        await entry.driver.stop();
-        await entry.supervisor?.stop();
-      })(),
+      entry.driver.stop(),
       new Promise<void>((resolve) => {
         const t = setTimeout(resolve, 3_000);
         t.unref?.();
@@ -352,10 +415,8 @@ export class PluginRegistry {
     if (!entry) return [];
 
     const docs: PluginSkillDocument[] = [];
-    if (entry.manifest.skills?.length) {
-      for (const s of entry.manifest.skills) {
-        docs.push({ name: s.name, markdown: s.markdown });
-      }
+    for (const s of [...(entry.manifest.skills ?? []), ...(entry.inlineSkills ?? [])]) {
+      docs.push({ name: s.name, markdown: s.markdown });
     }
     if (entry.skillsDir) {
       const subdirs = await readdir(entry.skillsDir, { withFileTypes: true }).catch(() => []);
@@ -375,11 +436,13 @@ export class PluginRegistry {
     for (const entry of this.entries.values()) {
       if (ev.reason === "wake") {
         entry.driver.notifyHostWake();
-      } else if (entry.driver.isLoopback) {
-        continue;
       }
+      // Always notify registered listeners; plugins filter local vs remote targets themselves.
       for (const listener of entry.resumeListeners) {
         tasks.push(Promise.resolve(listener(ev)).catch(() => {}));
+      }
+      if (entry.driver.notifyHostResume) {
+        tasks.push(entry.driver.notifyHostResume(ev).catch(() => {}));
       }
     }
     await Promise.allSettled(tasks);

@@ -1,11 +1,11 @@
-import { useState } from "react";
-import { ChevronRight, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { ChevronRight, Globe, Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isSupportedInstanceSchema } from "../lib/instance-schema.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO, PluginManifestDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
-import { LiveStatusDot, PlatformBadge } from "./BrandLogo.tsx";
+import { AnyScreenDiveOrbLogo, BrandSquircleIcon, LiveStatusDot } from "./OrbLogo.tsx";
 import { MacDialog, MacTooltip } from "./ui/MacPrimitives.tsx";
 
 function stateBadgeClass(state: string): string {
@@ -21,21 +21,82 @@ function pluginSupportsCrud(plugin: PluginManifestDTO): boolean {
   );
 }
 
+function pluginEmptyIcon(pluginId: string) {
+  if (pluginId.includes("chrome") || pluginId.includes("web")) return <Globe size={15} />;
+  if (pluginId.includes("vnc") || pluginId.includes("desktop")) return <Monitor size={15} />;
+  return <Smartphone size={15} />;
+}
+
+function DeviceRow({ icon, title, badges, meta, actions, disabled, onOpen, openLabel }: {
+  readonly icon: ReactNode;
+  readonly title: string;
+  readonly badges?: ReactNode;
+  readonly meta: ReactNode;
+  readonly actions?: ReactNode;
+  readonly disabled?: boolean;
+  readonly openLabel: string;
+  readonly onOpen: () => void;
+}) {
+  return (
+    <div className={disabled ? "wb-row" : "wb-row is-clickable"}>
+      {icon}
+      <div className={disabled ? "wb-row-main" : "wb-row-main cursor-pointer"} onClick={disabled ? undefined : onOpen}>
+        <div className="wb-row-title-line">
+          <span className="wb-row-title">{title}</span>
+          {badges}
+        </div>
+        <div className="wb-row-meta wb-tabular">{meta}</div>
+      </div>
+      <div className="wb-row-actions">
+        {actions}
+        <button type="button" className="wb-detail-cta" disabled={disabled} onClick={onOpen}>
+          <span>{openLabel}</span>
+          <ChevronRight size={12} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function DevicesHome() {
   const { t } = useTranslation();
   const {
+    hydrated,
     plugins,
     devices,
-    hydrated,
-    refreshDevicesAndPlugins,
-    openAddDeviceModal,
     navigate,
+    openAddDeviceModal,
+    refreshDevicesAndPlugins,
     addToast,
   } = useWorkbenchStore();
 
-  const [refreshing, setRefreshing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<DeviceItemDTO | null>(null);
   const [removing, setRemoving] = useState(false);
+
+  // Silent background polling (no manual refresh button)
+  useEffect(() => {
+    let timer: number | undefined;
+    let stopped = false;
+    let inFlight = false;
+    const poll = async () => {
+      window.clearTimeout(timer);
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      await refreshDevicesAndPlugins().catch(() => {});
+      inFlight = false;
+      if (!stopped && !document.hidden) timer = window.setTimeout(poll, 4000);
+    };
+    const onVis = () => {
+      if (!document.hidden) void poll();
+    };
+    timer = window.setTimeout(poll, 4000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [refreshDevicesAndPlugins]);
 
   const grouped = new Map<string, { plugin: PluginManifestDTO | null; items: DeviceItemDTO[] }>();
   for (const plugin of plugins) {
@@ -47,13 +108,18 @@ export function DevicesHome() {
     grouped.set(device.pluginId, bucket);
   }
 
-  const handleRefresh = async () => {
-    setRefreshing(true);
-    try {
-      await refreshDevicesAndPlugins();
-    } finally {
-      setRefreshing(false);
-    }
+  const orderedGroups = Array.from(grouped.entries()).sort((a, b) => Number(b[1].items.length > 0) - Number(a[1].items.length > 0));
+  const onlineCount = devices.filter((d) => d.state !== "offline").length;
+  const subtitle = devices.length > 0
+    ? t("devices.homeSummary", { total: devices.length, online: onlineCount, plugins: grouped.size })
+    : t("devices.subtitle");
+
+  const stateLabel = (state: string) => {
+    if (state === "available") return t("devices.stateAvailable");
+    if (state === "leased") return t("devices.stateLeased");
+    if (state === "busy") return t("devices.stateBusy");
+    if (state === "offline") return t("devices.stateOffline");
+    return state;
   };
 
   const handleConfirmRemove = async () => {
@@ -75,131 +141,138 @@ export function DevicesHome() {
     }
   };
 
-  const stateLabel = (state: string) => {
-    if (state === "available") return t("devices.stateAvailable");
-    if (state === "leased") return t("devices.stateLeased");
-    if (state === "busy") return t("devices.stateBusy");
-    if (state === "offline") return t("devices.stateOffline");
-    return state;
-  };
-
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-wb-canvas">
-      <header className="h-[52px] px-5 flex items-center justify-between gap-3 shrink-0 border-b-[0.5px] border-wb-sep bg-wb-bar">
-        <div className="min-w-0">
-          <h1 className="m-0 text-[15px] font-semibold tracking-[-0.015em]">{t("devices.title")}</h1>
-          <p className="m-0 text-[11.5px] text-wb-muted truncate">{t("devices.subtitle")}</p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <MacTooltip content={t("common.refresh")}>
-            <button
-              type="button"
-              className="wb-pill-btn is-icon-only"
-              disabled={refreshing}
-              onClick={() => void handleRefresh()}
-              aria-label={t("common.refresh")}
-            >
-              <RefreshCw size={13} className={refreshing ? "animate-spin" : ""} />
-            </button>
-          </MacTooltip>
+    <div className="flex flex-col flex-1 min-h-0">
+      <header className="wb-page-header">
+        <div className="flex flex-col min-w-0">
+          <h1 className="wb-page-title">{t("devices.title")}</h1>
+          <span className="wb-page-subtitle wb-tabular">{hydrated ? subtitle : "\u00a0"}</span>
         </div>
       </header>
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 flex flex-col gap-5 wb-scroll-hidden">
-        {!hydrated ? (
-          <div className="text-[12.5px] text-wb-muted py-12 text-center">{t("common.loading")}</div>
-        ) : grouped.size === 0 ? (
-          <div className="wb-card px-6 py-10 text-center">
-            <div className="text-[14px] font-semibold text-wb-text">{t("devices.noPluginsTitle")}</div>
-            <div className="mt-1 text-[12px] text-wb-muted">{t("devices.noPluginsBody")}</div>
-          </div>
-        ) : (
-          Array.from(grouped.entries()).map(([pluginId, { plugin, items }]) => {
-            const canAdd = plugin ? pluginSupportsCrud(plugin) : false;
-            return (
-              <section key={pluginId}>
-                <div className="wb-section-head">
-                  <h2 className="wb-section-title">{plugin?.name ?? pluginId}</h2>
-                  {plugin?.providerKind && (
-                    <span className="wb-badge is-neutral">{plugin.providerKind}</span>
-                  )}
-                  <span className="wb-badge is-neutral wb-tabular">{items.length}</span>
-                  {canAdd && plugin && (
-                    <button
-                      type="button"
-                      className="ml-auto wb-pill-btn is-compact"
-                      onClick={() => openAddDeviceModal(plugin)}
-                    >
-                      <Plus size={12} />
-                      <span>{t("devices.addDevice")}</span>
-                    </button>
-                  )}
+      <div className="wb-scroll-page wb-scroll-hidden">
+        {hydrated && (
+          <div className="wb-centered-col wb-home-fade">
+            {devices.length === 0 && (
+              <div className="wb-welcome-hero">
+                <div className="wb-welcome-orb-wrap">
+                  <AnyScreenDiveOrbLogo size={46} />
                 </div>
+                <div className="min-w-0">
+                  <h2 className="wb-welcome-title">{t("devices.welcomeTitle")}</h2>
+                  <p className="wb-welcome-sub">{t("devices.welcomeSub")}</p>
+                </div>
+              </div>
+            )}
 
-                <div className="wb-card">
-                  {items.length === 0 ? (
-                    <div className="px-4 py-5 text-[12px] text-wb-muted">{t("devices.emptyTitle")}</div>
-                  ) : (
-                    items.map((device) => {
-                      const online = device.state !== "offline";
-                      const dims =
-                        device.capabilities.nativeWidth > 0 && device.capabilities.nativeHeight > 0
-                          ? `${device.capabilities.nativeWidth}×${device.capabilities.nativeHeight}`
-                          : "";
-                      return (
-                        <div
-                          key={`${device.pluginId}:${device.id}`}
-                          className="wb-row is-clickable"
-                          onClick={() => navigate({ page: "device", pluginId: device.pluginId, deviceId: device.id })}
-                        >
-                          <PlatformBadge platform={device.platform} />
-                          <div className="wb-row-main">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <LiveStatusDot
-                                color={online ? "var(--wb-green)" : "var(--wb-text-tertiary)"}
-                                isActive={online}
-                              />
-                              <span className="wb-row-title truncate">{device.name}</span>
-                              <span className={`wb-badge ${stateBadgeClass(device.state)}`}>
-                                {stateLabel(device.state)}
-                              </span>
-                              {device.stale && <span className="wb-badge is-orange">{t("devices.staleBadge")}</span>}
-                            </div>
-                            <div className="wb-row-meta wb-mono flex items-center gap-2 flex-wrap">
-                              <span>{device.pluginId}/{device.id}</span>
-                              {dims && <span className="wb-tabular">· {dims}</span>}
-                              {device.capabilities.codecs.length > 0 && (
-                                <span>· {device.capabilities.codecs.join(", ")}</span>
-                              )}
-                            </div>
+            {orderedGroups.length === 0 ? (
+              <div className="wb-source-empty">
+                <span className="wb-source-empty-icon" aria-hidden="true"><Smartphone size={15} /></span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13.5px] font-semibold leading-snug">{t("devices.noPluginsTitle")}</div>
+                  <div className="text-[12px] text-wb-muted mt-0.5">{t("devices.noPluginsBody")}</div>
+                </div>
+              </div>
+            ) : (
+              orderedGroups.map(([pluginId, { plugin, items }]) => {
+                const canAdd = plugin ? pluginSupportsCrud(plugin) : false;
+                const displayName = plugin?.name ?? pluginId;
+                if (items.length === 0) {
+                  return (
+                    <section key={pluginId} aria-label={displayName}>
+                      <div className="wb-source-empty">
+                        <span className="wb-source-empty-icon" aria-hidden="true">{pluginEmptyIcon(pluginId)}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[13.5px] font-semibold leading-snug">{displayName}</span>
                           </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {device.deletable === true && (
-                              <MacTooltip content={t("devices.deletableHint")}>
-                                <button
-                                  type="button"
-                                  className="wb-pill-btn is-icon-only is-danger"
-                                  aria-label={t("common.remove")}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setConfirmRemove(device);
-                                  }}
-                                >
-                                  <Trash2 size={13} />
-                                </button>
-                              </MacTooltip>
-                            )}
-                            <ChevronRight size={15} className="text-wb-faint" />
-                          </div>
+                          <div className="text-[12px] text-wb-muted mt-0.5">{t("devices.emptyTitle")}</div>
                         </div>
-                      );
-                    })
-                  )}
-                </div>
-              </section>
-            );
-          })
+                        {canAdd && plugin && (
+                          <button type="button" className="wb-pill-btn is-compact is-primary" onClick={() => openAddDeviceModal(plugin)}>
+                            <Plus size={12} />
+                            <span>{t("devices.addDevice")}</span>
+                          </button>
+                        )}
+                      </div>
+                    </section>
+                  );
+                }
+
+                return (
+                  <section key={pluginId} aria-label={displayName}>
+                    <div className="wb-section-head">
+                      <h2 className="wb-section-title">{displayName}</h2>
+                      <span className="wb-badge is-neutral wb-tabular">{items.length}</span>
+                      {canAdd && plugin && (
+                        <button
+                          type="button"
+                          className="ml-auto wb-pill-btn is-compact"
+                          onClick={() => openAddDeviceModal(plugin)}
+                        >
+                          <Plus size={12} />
+                          <span>{t("devices.addDevice")}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="wb-card">
+                      {items.map((device) => {
+                        const online = device.state !== "offline";
+                        const dims =
+                          device.capabilities.nativeWidth > 0 && device.capabilities.nativeHeight > 0
+                            ? `${device.capabilities.nativeWidth}×${device.capabilities.nativeHeight}`
+                            : "";
+                        return (
+                          <DeviceRow
+                            key={`${device.pluginId}:${device.id}`}
+                            icon={<BrandSquircleIcon platform={device.platform} size={38} radius={10} />}
+                            title={device.name}
+                            openLabel={t("devices.openWorkspace")}
+                            onOpen={() => navigate({ page: "device", pluginId: device.pluginId, deviceId: device.id })}
+                            badges={
+                              <>
+                                <span className={`wb-badge ${stateBadgeClass(device.state)}`}>
+                                  {stateLabel(device.state)}
+                                </span>
+                                {device.stale && <span className="wb-badge is-orange">{t("devices.staleBadge")}</span>}
+                                <span className="inline-flex items-center gap-1 text-[11.5px] whitespace-nowrap shrink-0 text-wb-muted">
+                                  <LiveStatusDot color={online ? "var(--wb-green)" : "var(--wb-text-tertiary)"} isActive={online} />
+                                </span>
+                              </>
+                            }
+                            meta={
+                              <>
+                                <span className="wb-mono truncate">{device.id}</span>
+                                {dims && <span>· {dims}</span>}
+                              </>
+                            }
+                            actions={
+                              device.deletable === true ? (
+                                <MacTooltip content={t("devices.deletableHint")}>
+                                  <button
+                                    type="button"
+                                    className="wb-pill-btn is-icon-only is-danger wb-row-subtle-action"
+                                    aria-label={t("common.remove")}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setConfirmRemove(device);
+                                    }}
+                                  >
+                                    <Trash2 size={12.5} />
+                                  </button>
+                                </MacTooltip>
+                              ) : undefined
+                            }
+                          />
+                        );
+                      })}
+                    </div>
+                  </section>
+                );
+              })
+            )}
+          </div>
         )}
       </div>
 
@@ -213,20 +286,10 @@ export function DevicesHome() {
         maxWidth={420}
         footer={
           <>
-            <button
-              type="button"
-              className="wb-pill-btn"
-              disabled={removing}
-              onClick={() => setConfirmRemove(null)}
-            >
+            <button type="button" className="wb-pill-btn" disabled={removing} onClick={() => setConfirmRemove(null)}>
               {t("common.cancel")}
             </button>
-            <button
-              type="button"
-              className="wb-pill-btn is-danger"
-              disabled={removing}
-              onClick={() => void handleConfirmRemove()}
-            >
+            <button type="button" className="wb-pill-btn is-danger" disabled={removing} onClick={() => void handleConfirmRemove()}>
               {removing ? t("common.deleting") : t("common.remove")}
             </button>
           </>

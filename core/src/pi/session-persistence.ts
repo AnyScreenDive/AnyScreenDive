@@ -10,6 +10,7 @@ import path from "node:path";
 import {
   PiThinkingLevelSchema,
   toIsoTimestampUtc,
+  type AgUiSurface,
   type ChatImageAttachment,
   type ChatToolCallItem,
   type ContextWindowState,
@@ -46,10 +47,28 @@ export interface PersistedChatMessage {
   readonly text?: string;
   readonly createdAt: string;
   readonly createdAtMs?: number;
-  readonly toolCalls?: ChatToolCallItem[];
+  readonly toolCalls?: Array<ChatToolCallItem & { stageIndex?: number | null; stageTotal?: number | null; phase?: string | null }>;
+  readonly aguiSurfaces?: AgUiSurface[];
   readonly runCard?: RunCard | null;
   readonly images?: ChatImageAttachment[];
   readonly [key: string]: unknown;
+}
+
+/** Pure upsert/remove reducer for persisted `aguiSurfaces` on a message. */
+export function applyAgUiSurfaceUpdate(
+  existing: readonly AgUiSurface[] | undefined,
+  surface: AgUiSurface,
+  mode: "upsert" | "remove" = "upsert",
+): AgUiSurface[] {
+  const list = existing ? [...existing] : [];
+  const idx = list.findIndex((item) => item.id === surface.id);
+  if (mode === "remove") {
+    if (idx >= 0) list.splice(idx, 1);
+    return list;
+  }
+  if (idx >= 0) list[idx] = surface;
+  else list.push(surface);
+  return list;
 }
 
 export interface PiSessionUIProjection {

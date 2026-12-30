@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import re
@@ -14,9 +15,11 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ValidationError
 
-DEFAULT_BATCH_MAX_REPAIR_ROUNDS = 4
+from . import credentials as _cr
+
+DEFAULT_BATCH_MAX_REPAIR_ROUNDS = 5
 DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS = 3
-REPAIR_SCHEDULE: tuple[tuple[str, int], ...] = (("low", 8192), ("medium", 10240), ("medium", 12288), ("high", 16384))
+REPAIR_SCHEDULE: tuple[tuple[str, int], ...] = (("low", 8192), ("medium", 10240), ("medium", 12288), ("high", 16384), ("high", 16384))
 _EFFORT_RANK = {"": 0, "none": 0, "off": 0, "low": 1, "medium": 2, "high": 3}
 _EFFORT_MIN_TOKENS = {"low": 8192, "medium": 10240, "high": 16384}
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
@@ -39,11 +42,7 @@ def extract_chat_completion_reply(data: Any) -> tuple[str, str, dict[str, Any]]:
     msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
     if not isinstance(msg, dict):
         return "", "", usage
-    return (
-        str(msg.get("content") or "").strip(),
-        str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip(),
-        usage,
-    )
+    return str(msg.get("content") or "").strip(), str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip(), usage
 
 
 def normalize_thinking_level(raw: str | None) -> str:
@@ -130,105 +129,172 @@ def validate_pydantic_model[ModelT: BaseModel](model_cls: type[ModelT], obj: dic
         raise ValueError(format_pydantic_error(exc)) from None
 
 
+def attempt_reasoning_config(attempt: int, *, initial_reasoning: str, initial_max_tokens: int) -> tuple[str, int]:
+    norm_initial = normalize_thinking_level(initial_reasoning) or "none"
+    if attempt == 0:
+        return norm_initial, initial_max_tokens
+    sched_effort, sched_tokens = REPAIR_SCHEDULE[min(attempt - 1, len(REPAIR_SCHEDULE) - 1)]
+    effort = norm_initial if _EFFORT_RANK.get(norm_initial, 0) >= _EFFORT_RANK.get(sched_effort, 0) else sched_effort
+    return effort, max(initial_max_tokens, sched_tokens, recommended_max_tokens(initial_max_tokens, effort))
+
+
+def build_repair_feedback(attempt: int, max_rounds: int, error: str, *, extra_hint: str = "") -> str:
+    hint = f" {extra_hint.strip()}" if extra_hint and extra_hint.strip() else ""
+    return (
+        f"上一次输出未通过格式或自洽性校验（第 {attempt}/{max_rounds} 次修正）：\n{error}\n\n"
+        f"请针对上述报错逐项修正，仅输出严格合法的完整 JSON 对象（禁止 Markdown 代码块或多余说明）。{hint}"
+    )
+
+
 def build_reasoning_payload_fields(
-    *,
-    base_url: str,
-    model: str,
-    dialect: str = "",
-    attempt: int = 0,
-    initial_reasoning: str = "none",
-    initial_max_tokens: int = 4096,
-    stateful_kv: bool = False,
+    *, base_url: str, model: str, dialect: str, attempt: int, initial_reasoning: str,
+    initial_max_tokens: int, enable_thinking_flag: bool = False, stateful_kv: bool = False,
 ) -> dict[str, Any]:
-    del base_url, model
-    if attempt <= 0:
-        effort = normalize_thinking_level(initial_reasoning) or "none"
-        max_tok = recommended_max_tokens(initial_max_tokens, effort)
-    else:
-        idx = min(attempt - 1, len(REPAIR_SCHEDULE) - 1)
-        sched_eff, sched_tok = REPAIR_SCHEDULE[idx]
-        init_rank = _EFFORT_RANK.get(normalize_thinking_level(initial_reasoning), 0)
-        effort = sched_eff if _EFFORT_RANK.get(sched_eff, 0) >= init_rank else normalize_thinking_level(initial_reasoning)
-        max_tok = max(initial_max_tokens, sched_tok)
-    fields: dict[str, Any] = {"max_tokens": max_tok}
-    if stateful_kv or dialect.strip().lower() == "qwen4":
-        fields["chat_template_kwargs"] = {"enable_thinking": effort != "none"}
-    if effort != "none":
-        fields["reasoning_effort"] = effort
+    del base_url
+    effort, max_tokens = attempt_reasoning_config(attempt, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens)
+    effort_norm = (effort or "").strip().lower()
+    thinking_active, lower_m = effort_norm not in ("none", "off", ""), (model or "").strip().lower()
+    if stateful_kv or (dialect or "").strip().lower() == "qwen4":
+        return {"temperature": 0.0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
+    if lower_m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+        return {"max_completion_tokens": max(max_tokens, 6144), **({"reasoning_effort": effort_norm} if thinking_active else {})}
+    fields: dict[str, Any] = {
+        "temperature": 0.0, "max_tokens": max(max_tokens, 8192) if lower_m.startswith("gemini") else max_tokens,
+        "reasoning_effort": effort_norm or "none",
+    }
+    if enable_thinking_flag and thinking_active and not lower_m.startswith("gemini"):
+        fields["thinking"] = {"type": "enabled"}
     return fields
 
 
-async def post_chat_completion_with_retry(
-    client: httpx.AsyncClient,
-    endpoint: str,
-    *,
-    headers_fn: Callable[[], dict[str, str]],
-    payload_fn: Callable[[], dict[str, Any]],
-    max_retries: int = 2,
-    error_prefix: str = "LLM",
-) -> tuple[str, str, dict[str, Any], float]:
-    t0 = time.perf_counter()
-    total_attempts = max(1, max_retries + 1)
+async def run_structured_repair_loop[T](
+    *, base_messages: list[dict[str, Any]],
+    invoke: Callable[[list[dict[str, Any]], int], Awaitable[tuple[str, str, dict[str, Any]]]],
+    validator: Callable[[dict[str, Any]], T], max_repair_rounds: int, error_prefix: str = "Structured LLM",
+    extra_repair_hint: str = "", on_attempt: Callable[[StructuredAttemptEvent], Awaitable[None] | None] | None = None,
+    reasoning_for_attempt: Callable[[int], tuple[str, int]] | None = None,
+) -> StructuredLLMResult[T]:
+    rounds = max(0, int(max_repair_rounds))
+    total_attempts, last_err, last_content, last_effort, last_max_tokens, t0 = 1 + rounds, "", "", "", 0, time.perf_counter()
+
+    async def _emit(stage: str, att: int, rep: int, eff: str, tok: int, err: str = "") -> None:
+        if on_attempt is None:
+            return
+        with contextlib.suppress(Exception):
+            ev = StructuredAttemptEvent(stage, att, total_attempts, rep, rounds, eff, tok, (time.perf_counter() - t0) * 1000.0, err)
+            if inspect.isawaitable(res := on_attempt(ev)):
+                await res
+
     for attempt in range(total_attempts):
+        last_effort, last_max_tokens = reasoning_for_attempt(attempt) if reasoning_for_attempt is not None else ("", 0)
+        attempt_msgs = list(base_messages)
+        if attempt > 0:
+            attempt_msgs.extend([
+                {"role": "assistant", "content": last_content[:8000] or "(empty)"},
+                {"role": "user", "content": build_repair_feedback(attempt, rounds, last_err, extra_hint=extra_repair_hint)},
+            ])
+        await _emit("attempt_start", attempt + 1, attempt, last_effort, last_max_tokens, last_err if attempt > 0 else "")
+        raw_content, reasoning_content, usage = await invoke(attempt_msgs, attempt)
+        try:
+            val = validator(extract_json_object(raw_content))
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            await _emit("succeeded", attempt + 1, attempt, last_effort, last_max_tokens)
+            return StructuredLLMResult(val, raw_content, reasoning_content, usage, attempt + 1, elapsed_ms)
+        except ValueError as exc:
+            last_err, last_content = str(exc), raw_content
+            if attempt + 1 < total_attempts:
+                n_eff, n_tok = reasoning_for_attempt(attempt + 1) if reasoning_for_attempt is not None else ("", 0)
+                await _emit("repair_retry", attempt + 1, attempt + 1, n_eff, n_tok, last_err)
+    await _emit("failed", total_attempts, rounds, last_effort, last_max_tokens, last_err)
+    raise ValueError(f"{error_prefix} failed after {rounds} repair rounds: {last_err}")
+
+
+async def post_chat_completion_with_retry(
+    client: httpx.AsyncClient, endpoint: str, *, headers_fn: Callable[[], dict[str, str]],
+    payload_fn: Callable[[], dict[str, Any]], max_retries: int = 0,
+    fallback_fn: Callable[[int, str], bool] | None = None, error_prefix: str = "LLM",
+) -> tuple[str, str, dict[str, Any], float]:
+    t0, total_attempts, attempt, resp = time.perf_counter(), max(0, max_retries) + 1, 0, None
+    while attempt < total_attempts:
         try:
             resp = await client.post(endpoint, headers=headers_fn(), json=payload_fn())
         except Exception as exc:
             if is_transient_httpx_exc(exc) and attempt + 1 < total_attempts:
                 await asyncio.sleep(0.35 * (attempt + 1))
+                attempt += 1
                 continue
             raise
         if is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts:
             await asyncio.sleep(0.35 * (attempt + 1))
+            attempt += 1
             continue
-        if resp.status_code >= 400:
-            body = resp.text[:300]
-            raise RuntimeError(f"{error_prefix} HTTP {resp.status_code}: {body}")
-        content, reasoning, usage = extract_chat_completion_reply(resp.json())
-        from .token_tracker import record_active_usage
-
-        if usage:
-            record_active_usage(usage)
-        return content, reasoning, usage, (time.perf_counter() - t0) * 1000.0
-    raise RuntimeError(f"{error_prefix} request exhausted retries")
+        if resp.status_code >= 400 and fallback_fn is not None and fallback_fn(resp.status_code, resp.text[:300]):
+            continue
+        break
+    assert resp is not None
+    if resp.status_code >= 400:
+        raise RuntimeError(f"{error_prefix} LLM HTTP {resp.status_code}: {resp.text[:300]}")
+    return *extract_chat_completion_reply(resp.json()), (time.perf_counter() - t0) * 1000.0
 
 
-async def run_structured_repair_loop[T](
-    *,
-    base_messages: list[dict[str, Any]],
-    invoke: Callable[[list[dict[str, Any]], int], Awaitable[tuple[str, str, dict[str, Any]]]],
-    validator: Callable[[dict[str, Any]], T],
-    max_repair_rounds: int = DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS,
-    error_prefix: str = "StructuredLLM",
-    extra_repair_hint: str = "",
+async def call_structured_json_with_repair[T](
+    *, base_messages: list[dict[str, Any]], validator: Callable[[dict[str, Any]], T], base_url: str, api_key: str,
+    model: str, dialect: str = "", slot_id: int | None = None, initial_reasoning: str = "none",
+    initial_max_tokens: int = 4096, enable_thinking_flag: bool = False, stateful_kv: bool = False,
+    max_repair_rounds: int = DEFAULT_BATCH_MAX_REPAIR_ROUNDS, client: httpx.AsyncClient | None = None,
+    timeout_s: float = 45.0, error_prefix: str = "Structured LLM", extra_repair_hint: str = "",
     on_attempt: Callable[[StructuredAttemptEvent], Awaitable[None] | None] | None = None,
 ) -> StructuredLLMResult[T]:
-    t0 = time.perf_counter()
-    messages = list(base_messages)
-    total = max(1, max_repair_rounds + 1)
-    last_err = ""
-    for attempt in range(total):
-        at0 = time.perf_counter()
-        raw, reasoning, usage = await invoke(messages, attempt)
-        try:
-            obj = extract_json_object(raw)
-            value = validator(obj)
-            if on_attempt is not None:
-                res = on_attempt(StructuredAttemptEvent(error_prefix, attempt + 1, total, attempt, max_repair_rounds, elapsed_ms=(time.perf_counter() - at0) * 1000.0))
-                if inspect.isawaitable(res):
-                    await res
-            return StructuredLLMResult(value=value, raw_content=raw, reasoning_content=reasoning, usage=usage, attempts=attempt + 1, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-        except ValueError as exc:
-            last_err = str(exc)
-            if on_attempt is not None:
-                res = on_attempt(StructuredAttemptEvent(error_prefix, attempt + 1, total, attempt, max_repair_rounds, elapsed_ms=(time.perf_counter() - at0) * 1000.0, error=last_err))
-                if inspect.isawaitable(res):
-                    await res
-            if attempt + 1 >= total:
-                break
-            hint = f"\n{extra_repair_hint}" if extra_repair_hint else ""
-            messages = [
-                *messages,
-                {"role": "assistant", "content": raw or "(empty)"},
-                {"role": "user", "content": f"Your previous JSON output was invalid:\n{last_err}{hint}\nReturn ONLY a corrected JSON object."},
-            ]
-    raise ValueError(f"{error_prefix} validation failed after {max_repair_rounds} repair rounds: {last_err}")
+    del slot_id
+    resolved_base = base_url.rstrip("/")
+    endpoint, active_model, active_key = f"{resolved_base}/chat/completions", model, api_key
+    headers = _cr.build_llm_headers(resolved_base, active_key, model=active_model)
+    owns_client = client is None
+    http = client or httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout_s, connect=10.0),
+        trust_env=False,
+        proxy=_cr.resolve_http_proxy(resolved_base),
+    )
+
+    async def _invoke(attempt_messages: list[dict[str, Any]], attempt: int) -> tuple[str, str, dict[str, Any]]:
+        raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
+            http, endpoint, headers_fn=lambda: headers,
+            payload_fn=lambda: {
+                "model": active_model, "messages": attempt_messages, "stream": False,
+                "response_format": {"type": "json_object"},
+                **build_reasoning_payload_fields(
+                    base_url=resolved_base, model=active_model, dialect=dialect, attempt=attempt,
+                    initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens,
+                    enable_thinking_flag=enable_thinking_flag, stateful_kv=stateful_kv,
+                ),
+            },
+            max_retries=0, error_prefix=error_prefix,
+        )
+        from .token_tracker import record_active_usage
+
+        record_active_usage(usage)
+        return raw_content, reasoning, usage
+
+    try:
+        return await run_structured_repair_loop(
+            base_messages=base_messages, invoke=_invoke, validator=validator, max_repair_rounds=max_repair_rounds,
+            error_prefix=error_prefix, extra_repair_hint=extra_repair_hint, on_attempt=on_attempt,
+            reasoning_for_attempt=lambda att: attempt_reasoning_config(att, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens),
+        )
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def call_structured_model[ModelT: BaseModel](model_cls: type[ModelT], **kwargs: Any) -> StructuredLLMResult[ModelT]:
+    return await call_structured_json_with_repair(validator=lambda obj: validate_pydantic_model(model_cls, obj), **kwargs)
+
+
+__all__ = [
+    "DEFAULT_BATCH_MAX_REPAIR_ROUNDS", "DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS", "REPAIR_SCHEDULE",
+    "StructuredAttemptEvent", "StructuredLLMResult", "attempt_reasoning_config", "build_reasoning_payload_fields",
+    "build_repair_feedback", "call_structured_json_with_repair", "call_structured_model",
+    "extract_chat_completion_reply", "extract_json_object", "format_json_error", "format_pydantic_error",
+    "is_transient_http_status", "is_transient_httpx_exc", "normalize_thinking_level",
+    "post_chat_completion_with_retry", "recommended_max_tokens", "run_structured_repair_loop", "validate_pydantic_model",
+]

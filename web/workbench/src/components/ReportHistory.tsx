@@ -1,36 +1,135 @@
-import { useEffect, useState } from "react";
-import { ExternalLink, RefreshCw, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  CheckCircle2,
+  ExternalLink,
+  FileText,
+  Film,
+  HelpCircle,
+  Image as ImageIcon,
+  Search,
+  Trash2,
+  XCircle,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { coreApi } from "../store/apiClient.ts";
 import type { ReportSummaryDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
-import { MacSegmentedControl } from "./ui/MacPrimitives.tsx";
+import { MacDialog, MacSegmentedControl } from "./ui/MacPrimitives.tsx";
 
-type VerdictFilter = "all" | "pass" | "fail" | "inconclusive";
+type StatusFilter = "all" | "pass" | "fail" | "inconclusive";
+type PlatformFilter = "all" | "android" | "ios" | "web" | "desktop";
+type DetailTab = "overview" | "timeline" | "artifacts";
 
-function badgeClass(verdict: string): string {
-  if (verdict === "pass") return "is-green";
-  if (verdict === "fail") return "is-red";
-  if (verdict === "inconclusive") return "is-orange";
-  return "is-neutral";
+interface ReportDetailPayload {
+  readonly runId: string;
+  readonly summary?: Record<string, unknown> | null;
+  readonly runCard?: Record<string, unknown> | null;
+  readonly events?: readonly Record<string, unknown>[];
+  readonly digest?: string | null;
+  readonly artifacts?: readonly string[];
+  readonly hasVideo?: boolean;
+  readonly videoUrl?: string | null;
 }
+
+type ReportListItem = ReportSummaryDTO & {
+  readonly runId?: string;
+  readonly outcome?: string;
+  readonly status?: string;
+  readonly platform?: string;
+  readonly hasVideo?: boolean;
+  readonly hasRecording?: boolean;
+  readonly totalSteps?: number;
+  readonly stagesPassed?: number;
+  readonly passed_stages?: number;
+  readonly diskSizeBytes?: number;
+  readonly createdAtMs?: number;
+};
+
+const OUTCOME_META = {
+  pass: { badge: "is-green", Icon: CheckCircle2, cls: "text-wb-green" },
+  fail: { badge: "is-red", Icon: XCircle, cls: "text-wb-red" },
+  inconclusive: { badge: "is-orange", Icon: HelpCircle, cls: "text-wb-orange" },
+  interrupted: { badge: "is-orange", Icon: HelpCircle, cls: "text-wb-orange" },
+} as const;
+
+const resolveOutcome = (
+  input: Pick<ReportListItem, "verdict" | "outcome" | "status"> | string | undefined,
+): keyof typeof OUTCOME_META => {
+  const raw = typeof input === "string" ? input : (input?.verdict ?? input?.outcome ?? input?.status ?? "inconclusive");
+  const v = String(raw ?? "").toLowerCase();
+  if (v === "pass" || v === "passed") return "pass";
+  if (v === "fail" || v === "failed" || v === "error") return "fail";
+  if (v === "interrupted") return "interrupted";
+  return "inconclusive";
+};
+
+const fmtBytes = (b?: number) =>
+  !b || !Number.isFinite(b) || b <= 0
+    ? ""
+    : b < 1048576
+      ? `${(b / 1024).toFixed(0)} KB`
+      : b < 1073741824
+        ? `${(b / 1048576).toFixed(1)} MB`
+        : `${(b / 1073741824).toFixed(2)} GB`;
+
+const fmtTime = (item: ReportListItem) => {
+  const ms = item.createdAtMs ?? (item.createdAt ? Date.parse(item.createdAt) : 0);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+
+const artifactUrl = (runId: string, relPath: string): string => {
+  const encodedRel = relPath
+    .split("/")
+    .filter((s) => s.length > 0)
+    .map(encodeURIComponent)
+    .join("/");
+  return `/api/v1/reports/${encodeURIComponent(runId)}/artifacts/${encodedRel}`;
+};
+
+const isImageArtifact = (rel: string): boolean => /\.(png|jpe?g|webp)$/i.test(rel);
 
 export function ReportHistory({ initialReportId }: { readonly initialReportId?: string }) {
   const { t } = useTranslation();
-  const { addToast } = useWorkbenchStore();
-  const [reports, setReports] = useState<ReportSummaryDTO[]>([]);
+  const { addToast, resolvedTheme } = useWorkbenchStore();
+  const reportIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [reports, setReports] = useState<ReportListItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<VerdictFilter>("all");
-  const [selectedId, setSelectedId] = useState(initialReportId ?? "");
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [platformFilter, setPlatformFilter] = useState<PlatformFilter>("all");
+  const [selectedRunId, setSelectedRunId] = useState(initialReportId ?? "");
+  const [detail, setDetail] = useState<ReportDetailPayload | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
+  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
+  const [batchDeleting, setBatchDeleting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingDelete, setPendingDelete] = useState<
+    | { readonly kind: "single"; readonly item: ReportListItem }
+    | { readonly kind: "batch"; readonly items: readonly ReportListItem[] }
+    | null
+  >(null);
+
+  useEffect(() => {
+    const doc = reportIframeRef.current?.contentDocument;
+    if (doc?.documentElement) doc.documentElement.dataset.theme = resolvedTheme;
+  }, [resolvedTheme]);
 
   const loadReports = async () => {
     setLoading(true);
     try {
-      const items = await coreApi.listReports();
+      const rawItems = (await coreApi.listReports()) as ReportListItem[];
+      const items = rawItems.map((r) => ({ ...r, id: r.id || r.runId || "" }));
       setReports(items);
-      setSelectedId((prev) => prev || items[0]?.id || "");
+      setSelectedRunId((prev) => {
+        if (prev && items.some((r) => (r.runId || r.id) === prev)) return prev;
+        return items[0] ? items[0].runId || items[0].id : "";
+      });
     } catch (err) {
-      addToast("error", err instanceof Error ? err.message : t("reports.loadFailed"));
+      addToast("error", err instanceof Error ? err.message : t("reports.loadFailed", "Failed to load reports"));
     } finally {
       setLoading(false);
     }
@@ -40,122 +139,514 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
     void loadReports();
   }, []);
 
-  const visible = filter === "all" ? reports : reports.filter((r) => r.verdict === filter);
-  const active = reports.find((r) => r.id === selectedId) ?? visible[0] ?? null;
-
-  const handleDelete = async (report: ReportSummaryDTO) => {
-    if (!window.confirm(t("reports.deleteConfirm", { title: report.title }))) return;
-    try {
-      await coreApi.deleteReport(report.id);
-      setReports((prev) => prev.filter((r) => r.id !== report.id));
-      addToast("success", t("reports.deleted"));
-    } catch (err) {
-      addToast("error", err instanceof Error ? err.message : t("reports.deleteFailed"));
+  useEffect(() => {
+    if (!selectedRunId) {
+      setDetail(null);
+      return;
     }
+    let cancelled = false;
+    setDetailLoading(true);
+    fetch(`/api/v1/reports/${encodeURIComponent(selectedRunId)}`, { credentials: "same-origin" })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as ReportDetailPayload;
+      })
+      .then((payload) => {
+        if (!cancelled) setDetail(payload);
+      })
+      .catch(() => {
+        if (!cancelled) setDetail(null);
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRunId]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return reports.filter((i) => {
+      const outcome = resolveOutcome(i);
+      const statusOk =
+        statusFilter === "all" ||
+        outcome === statusFilter ||
+        (statusFilter === "inconclusive" && outcome === "interrupted");
+      const plat = (i.platform ?? "").toLowerCase();
+      const platOk = platformFilter === "all" || plat === platformFilter;
+      const haystack = `${i.title ?? ""} ${i.id ?? ""} ${i.runId ?? ""} ${i.pluginId ?? ""} ${i.deviceId ?? ""}`.toLowerCase();
+      return statusOk && platOk && (!q || haystack.includes(q));
+    });
+  }, [reports, query, statusFilter, platformFilter]);
+
+  const active =
+    reports.find((r) => (r.runId || r.id) === selectedRunId) ?? filtered[0] ?? null;
+  const activeRunId = active ? active.runId || active.id : "";
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const virtualizer = useVirtualizer({
+    count: filtered.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 74,
+    overscan: 6,
+  });
+
+  const selectedItems = useMemo(
+    () => filtered.filter((r) => selectedIds.has(r.id)),
+    [filtered, selectedIds],
+  );
+  const allSelected = filtered.length > 0 && selectedItems.length === filtered.length;
+
+  const confirmBusy = pendingDelete
+    ? pendingDelete.kind === "single"
+      ? Boolean(deletingIds[pendingDelete.item.id])
+      : batchDeleting
+    : false;
+
+  const handleConfirmDelete = async () => {
+    if (!pendingDelete || confirmBusy) return;
+    const target = pendingDelete;
+    if (target.kind === "single") {
+      const item = target.item;
+      const id = item.runId || item.id;
+      setDeletingIds((p) => ({ ...p, [item.id]: true }));
+      try {
+        await coreApi.deleteReport(id);
+        setSelectedIds((p) => {
+          const n = new Set(p);
+          n.delete(item.id);
+          return n;
+        });
+        await loadReports();
+        addToast("info", t("reports.deleted", "Report deleted"));
+      } catch (e) {
+        addToast("error", e instanceof Error ? e.message : t("reports.deleteFailed", "Failed to delete report"));
+      } finally {
+        setDeletingIds((p) => {
+          const n = { ...p };
+          delete n[item.id];
+          return n;
+        });
+      }
+    } else {
+      setBatchDeleting(true);
+      try {
+        for (const item of target.items) {
+          await coreApi.deleteReport(item.runId || item.id);
+        }
+        setSelectedIds(new Set());
+        await loadReports();
+        addToast("info", t("reports.deletedBatch", "Deleted selected reports"));
+      } catch (e) {
+        addToast("error", e instanceof Error ? e.message : t("reports.deleteFailed", "Failed to delete report"));
+      } finally {
+        setBatchDeleting(false);
+      }
+    }
+    setPendingDelete(null);
   };
 
+  const detailArtifacts = detail?.artifacts ?? [];
+  const hasHtmlArtifact = detailArtifacts.includes("report.html");
+  const detailHtmlUrl = hasHtmlArtifact && activeRunId ? artifactUrl(activeRunId, "report.html") : active?.htmlUrl;
+  const detailVideoUrl = detail?.videoUrl ?? active?.videoUrl ?? null;
+  const imageArtifacts = detailArtifacts.filter(isImageArtifact);
+  const events = detail?.events ?? [];
+
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-wb-canvas">
-      <header className="h-[52px] px-5 flex items-center justify-between gap-3 shrink-0 border-b-[0.5px] border-wb-sep bg-wb-bar">
-        <div className="min-w-0">
-          <h1 className="m-0 text-[15px] font-semibold">{t("reports.title")}</h1>
-          <p className="m-0 text-[11.5px] text-wb-muted truncate">{t("reports.subtitle")}</p>
+    <div className="flex flex-col flex-1 min-h-0 bg-wb-canvas">
+      <header className="wb-page-header">
+        <div className="flex flex-col min-w-0">
+          <h1 className="wb-page-title">{t("reports.title", "Reports")}</h1>
+          <span className="wb-page-subtitle wb-tabular">
+            {filtered.length} / {reports.length} {t("reports.subtitle", "recorded runs")}
+          </span>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <MacSegmentedControl<VerdictFilter>
-            value={filter}
-            onValueChange={setFilter}
-            ariaLabel={t("reports.title")}
+        <div className="ml-auto flex items-center gap-2">
+          <MacSegmentedControl<StatusFilter>
+            value={statusFilter}
+            onValueChange={setStatusFilter}
+            ariaLabel={t("reports.title", "Filter reports by outcome")}
+            style={{ minWidth: 0 }}
             options={[
-              { value: "all", label: t("reports.filterAll") },
-              { value: "pass", label: t("reports.filterPass") },
-              { value: "fail", label: t("reports.filterFail") },
-              { value: "inconclusive", label: t("reports.filterInconclusive") },
+              { value: "all", label: t("reports.filterAll", "All") },
+              { value: "pass", label: t("reports.filterPass", "Pass") },
+              { value: "fail", label: t("reports.filterFail", "Fail") },
+              { value: "inconclusive", label: t("reports.filterInconclusive", "Inconclusive") },
             ]}
           />
-          <button type="button" className="wb-pill-btn is-icon-only" onClick={() => void loadReports()} aria-label={t("reports.refresh")}>
-            <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
-          </button>
         </div>
       </header>
 
-      <div className="flex-1 min-h-0 grid grid-cols-[320px_1fr] overflow-hidden">
-        <div className="border-r-[0.5px] border-wb-sep overflow-y-auto bg-wb-card wb-scroll-hidden">
-          {loading ? (
-            <div className="p-4 text-[12px] text-wb-muted">{t("common.loading")}</div>
-          ) : visible.length === 0 ? (
-            <div className="p-6 text-[12px] text-wb-muted text-center">{t("reports.empty")}</div>
-          ) : (
-            visible.map((r) => (
-              <div
-                key={r.id}
-                className={`px-3.5 py-2.5 border-b-[0.5px] border-wb-sep cursor-pointer transition ${
-                  active?.id === r.id ? "bg-wb-accent-soft" : "hover:bg-wb-hover"
-                }`}
-                onClick={() => setSelectedId(r.id)}
-              >
-                <div className="flex items-center gap-2">
-                  <span className={`wb-badge ${badgeClass(r.verdict)}`}>{r.verdict}</span>
-                  <span className="text-[12.5px] font-medium truncate">{r.title}</span>
+      <div className="flex-1 min-h-0 grid grid-cols-[minmax(290px,340px)_1fr] overflow-hidden">
+        <aside className="min-h-0 flex flex-col border-r-[0.5px] border-wb-sep bg-wb-sidebar">
+          <div className="p-3 flex flex-col gap-2 border-b-[0.5px] border-wb-sep">
+            <div className="relative">
+              <Search size={13} className="absolute left-[9px] top-1/2 -translate-y-1/2 pointer-events-none text-wb-faint" />
+              <input
+                className="wb-input !pl-7"
+                placeholder={t("reports.searchPlaceholder", "Search runs or devices...")}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <MacSegmentedControl<PlatformFilter>
+                value={platformFilter}
+                onValueChange={setPlatformFilter}
+                ariaLabel={t("reports.platformFilter", "Filter by platform")}
+                style={{ minWidth: 0 }}
+                options={[
+                  { value: "all", label: t("reports.filterAll", "All") },
+                  { value: "android", label: "Android" },
+                  { value: "web", label: "Web" },
+                  { value: "desktop", label: "Desktop" },
+                ]}
+              />
+            </div>
+            {filtered.length > 0 && (
+              <div className="flex items-center gap-2 text-[11.5px]">
+                <button
+                  type="button"
+                  className="wb-link-btn is-muted"
+                  onClick={() => setSelectedIds(allSelected ? new Set() : new Set(filtered.map((r) => r.id)))}
+                >
+                  {allSelected ? t("reports.unselectAll", "Clear") : t("reports.selectAll", "Select all")}
+                </button>
+                {selectedItems.length > 0 && (
+                  <button
+                    type="button"
+                    className="wb-link-btn is-danger"
+                    disabled={batchDeleting}
+                    onClick={() => setPendingDelete({ kind: "batch", items: selectedItems })}
+                  >
+                    <Trash2 size={11} />
+                    <span>{t("reports.deleteSelected", "Delete")} ({selectedItems.length})</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto wb-scroll-hidden">
+            {loading ? (
+              <div className="p-4 text-[12px] text-wb-muted">{t("common.loading", "Loading...")}</div>
+            ) : filtered.length === 0 ? (
+              <div className="p-6 text-center flex flex-col items-center gap-2 text-wb-muted">
+                <FileText size={18} className="opacity-60" />
+                <div className="text-[12.5px] font-medium text-wb-text">
+                  {t("reports.empty", "No matching reports")}
                 </div>
-                <div className="mt-1 text-[11px] text-wb-muted wb-tabular flex items-center gap-2">
-                  {r.totalStages !== undefined && <span>{t("reports.stagesCount", { count: r.totalStages })}</span>}
-                  {r.durationMs !== undefined && <span>· {(r.durationMs / 1000).toFixed(1)}s</span>}
+                <div className="text-[11.5px]">
+                  {t("reports.emptyHint", "Run an automation task to archive recordings and evidence here.")}
                 </div>
               </div>
-            ))
-          )}
-        </div>
+            ) : (
+              <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+                {virtualizer.getVirtualItems().map((vRow) => {
+                  const item = filtered[vRow.index];
+                  if (!item) return null;
+                  const itemRunId = item.runId || item.id;
+                  const outcome = resolveOutcome(item);
+                  const meta = OUTCOME_META[outcome];
+                  const isActive = itemRunId === activeRunId;
+                  const sizeLabel = fmtBytes(item.diskSizeBytes);
+                  const timeLabel = fmtTime(item);
+                  return (
+                    <div
+                      key={item.id}
+                      ref={virtualizer.measureElement}
+                      data-index={vRow.index}
+                      className={`wb-row is-clickable absolute top-0 left-0 w-full min-h-[70px] ${
+                        isActive ? "bg-wb-accent-soft" : ""
+                      }`}
+                      style={{
+                        borderBottom: vRow.index === filtered.length - 1 ? "none" : undefined,
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(item.id)}
+                        aria-label={`Select ${item.title || itemRunId}`}
+                        onChange={() =>
+                          setSelectedIds((p) => {
+                            const n = new Set(p);
+                            if (n.has(item.id)) n.delete(item.id);
+                            else n.add(item.id);
+                            return n;
+                          })
+                        }
+                        className="shrink-0 cursor-pointer accent-wb-accent"
+                      />
+                      <span className="shrink-0 inline-flex">
+                        <meta.Icon size={16} className={meta.cls} />
+                      </span>
+                      <div className="wb-row-main cursor-pointer" onClick={() => setSelectedRunId(itemRunId)}>
+                        <div className="wb-row-title-line">
+                          <span className="wb-row-title">{item.title || itemRunId}</span>
+                          {(item.hasVideo || item.hasRecording || item.videoUrl) && (
+                            <Film size={12} className="shrink-0 text-wb-faint" />
+                          )}
+                        </div>
+                        <div className="wb-row-meta wb-tabular">
+                          <span className={meta.cls}>{outcome}</span>
+                          {item.platform && <span>· {item.platform}</span>}
+                          {item.totalStages !== undefined && (
+                            <span>· {item.passedStages ?? item.passed_stages ?? item.stagesPassed ?? 0}/{item.totalStages}</span>
+                          )}
+                          {item.durationMs !== undefined && <span>· {(item.durationMs / 1000).toFixed(1)}s</span>}
+                          {sizeLabel && <span>· {sizeLabel}</span>}
+                          {timeLabel && <span>· {timeLabel}</span>}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </aside>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 flex flex-col gap-4 wb-scroll-hidden">
+        <section className="flex-1 min-h-0 overflow-y-auto p-5 flex flex-col gap-4 wb-scroll-hidden">
           {!active ? (
-            <div className="my-auto text-center text-[12px] text-wb-muted">{t("reports.noPreview")}</div>
+            <div className="my-auto text-center text-[12.5px] text-wb-muted">
+              {t("reports.noPreview", "Select a report to inspect replay video, timeline, and evidence.")}
+            </div>
           ) : (
             <>
-              <div className="wb-card p-4 flex items-center justify-between gap-3 flex-wrap">
+              <div className="wb-card p-4 flex items-center justify-between gap-3 flex-wrap shrink-0">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className={`wb-badge ${badgeClass(active.verdict)}`}>{active.verdict}</span>
-                    <h2 className="m-0 text-[15px] font-semibold truncate">{active.title}</h2>
+                    <span className={`wb-badge ${OUTCOME_META[resolveOutcome(active)].badge}`}>
+                      {resolveOutcome(active)}
+                    </span>
+                    <h2 className="m-0 text-[15px] font-semibold truncate">{active.title || activeRunId}</h2>
                   </div>
                   <div className="mt-1.5 text-[11.5px] text-wb-muted wb-mono flex items-center gap-3 flex-wrap">
                     {active.pluginId && active.deviceId && (
-                      <span>{t("reports.deviceLabel")}: {active.pluginId}/{active.deviceId}</span>
+                      <span>{active.pluginId}/{active.deviceId}</span>
                     )}
                     {active.durationMs !== undefined && (
-                      <span className="wb-tabular">{t("reports.durationLabel")}: {(active.durationMs / 1000).toFixed(1)}s</span>
+                      <span className="wb-tabular">{(active.durationMs / 1000).toFixed(1)}s</span>
                     )}
-                    {active.createdAt && <span>{active.createdAt}</span>}
+                    {fmtTime(active) && <span>{fmtTime(active)}</span>}
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  {active.htmlUrl && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <MacSegmentedControl<DetailTab>
+                    value={detailTab}
+                    onValueChange={setDetailTab}
+                    ariaLabel={t("reports.detailTabs", "Report detail view")}
+                    style={{ minWidth: 0 }}
+                    options={[
+                      { value: "overview", label: t("reports.tabOverview", "Replay") },
+                      { value: "timeline", label: `${t("reports.tabTimeline", "Timeline")} (${events.length})` },
+                      { value: "artifacts", label: `${t("reports.tabArtifacts", "Artifacts")} (${detailArtifacts.length})` },
+                    ]}
+                  />
+                  {detailHtmlUrl && (
                     <button
                       type="button"
                       className="wb-pill-btn is-compact is-primary"
-                      onClick={() => window.open(active.htmlUrl!, "_blank", "noopener,noreferrer")}
+                      onClick={() => window.open(detailHtmlUrl, "_blank", "noopener,noreferrer")}
                     >
                       <ExternalLink size={12} />
-                      <span>{t("reports.openHtml")}</span>
+                      <span>{t("reports.openHtml", "Open HTML")}</span>
                     </button>
                   )}
-                  <button type="button" className="wb-pill-btn is-compact is-danger" onClick={() => void handleDelete(active)}>
+                  <button
+                    type="button"
+                    className="wb-pill-btn is-compact is-danger"
+                    disabled={Boolean(deletingIds[active.id])}
+                    onClick={() => setPendingDelete({ kind: "single", item: active })}
+                  >
                     <Trash2 size={12} />
-                    <span>{t("reports.delete")}</span>
+                    <span>{t("reports.delete", "Delete")}</span>
                   </button>
                 </div>
               </div>
 
-              {active.videoUrl && (
-                <div className="wb-card p-3">
-                  <div className="text-[12px] font-medium text-wb-muted mb-2">{t("reports.recording")}</div>
-                  <video src={active.videoUrl} controls className="w-full max-h-[420px] rounded-lg bg-black" />
+              {detailLoading ? (
+                <div className="wb-card p-6 text-[12px] text-wb-muted">{t("common.loading", "Loading...")}</div>
+              ) : detailTab === "overview" ? (
+                <>
+                  {detailVideoUrl && (
+                    <div className="wb-card p-3 shrink-0">
+                      <div className="text-[11.5px] font-medium text-wb-muted mb-2 flex items-center gap-1.5">
+                        <Film size={13} />
+                        <span>{t("reports.recording", "Recording")}</span>
+                      </div>
+                      <video
+                        key={detailVideoUrl}
+                        src={detailVideoUrl}
+                        controls
+                        preload="metadata"
+                        className="w-full h-auto max-h-[360px] object-contain rounded-xl bg-black"
+                      />
+                    </div>
+                  )}
+                  {detail?.digest && (
+                    <div className="wb-card p-4 shrink-0">
+                      <div className="text-[11.5px] font-medium text-wb-muted mb-2">
+                        {t("reports.digest", "Summary Digest")}
+                      </div>
+                      <pre className="m-0 text-[11.5px] leading-relaxed wb-mono whitespace-pre-wrap break-words text-wb-text">
+                        {detail.digest}
+                      </pre>
+                    </div>
+                  )}
+                  {detailHtmlUrl && (
+                    <div className="wb-card overflow-hidden shrink-0">
+                      <div className="px-3.5 py-2 border-b-[0.5px] border-wb-sep text-[11.5px] font-medium text-wb-muted flex items-center justify-between">
+                        <span>{t("reports.interactiveReport", "Interactive Report Preview")}</span>
+                        <a
+                          href={detailHtmlUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="wb-link-btn"
+                        >
+                          {t("reports.openFullscreen", "Fullscreen")}
+                        </a>
+                      </div>
+                      <iframe
+                        ref={reportIframeRef}
+                        title={active.title || activeRunId}
+                        src={detailHtmlUrl}
+                        sandbox="allow-scripts allow-same-origin allow-popups"
+                        onLoad={() => {
+                          const doc = reportIframeRef.current?.contentDocument;
+                          if (doc?.documentElement) doc.documentElement.dataset.theme = resolvedTheme;
+                        }}
+                        className="w-full h-[540px] border-0 bg-wb-card"
+                      />
+                    </div>
+                  )}
+                </>
+              ) : detailTab === "timeline" ? (
+                <div className="wb-card divide-y divide-wb-sep">
+                  {events.length === 0 ? (
+                    <div className="p-6 text-[12px] text-wb-muted text-center">
+                      {t("reports.noEvents", "No timeline events recorded.")}
+                    </div>
+                  ) : (
+                    events.map((ev, idx) => {
+                      const evType = String(ev.type ?? ev.kind ?? "event");
+                      const msg = String(ev.summary ?? ev.why ?? ev.action ?? ev.message ?? "");
+                      const stageIdx = ev.stage_index ?? ev.stageIndex;
+                      const ok = typeof ev.ok === "boolean" ? ev.ok : undefined;
+                      return (
+                        <div key={idx} className="px-4 py-2.5 flex items-start gap-3 text-[12px]">
+                          <span className="wb-badge is-neutral wb-mono shrink-0">{evType}</span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {stageIdx !== undefined && (
+                                <span className="wb-mono text-[11px] text-wb-muted">S{String(stageIdx)}</span>
+                              )}
+                              {ok !== undefined && (
+                                <span className={`wb-badge ${ok ? "is-green" : "is-red"}`}>
+                                  {ok ? "ok" : "fail"}
+                                </span>
+                              )}
+                              {msg && <span className="text-wb-text break-words">{msg}</span>}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-4">
+                  {imageArtifacts.length > 0 && (
+                    <div className="wb-card p-4">
+                      <div className="text-[11.5px] font-medium text-wb-muted mb-3 flex items-center gap-1.5">
+                        <ImageIcon size={13} />
+                        <span>{t("reports.screenshots", "Evidence Screenshots")}</span>
+                      </div>
+                      <div className="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3">
+                        {imageArtifacts.map((rel) => {
+                          const url = artifactUrl(activeRunId, rel);
+                          return (
+                            <a
+                              key={rel}
+                              href={url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="group rounded-xl overflow-hidden border-[0.5px] border-wb-sep bg-wb-canvas block"
+                            >
+                              <img src={url} alt={rel} loading="lazy" className="w-full h-32 object-cover" />
+                              <div className="px-2 py-1 text-[10.5px] wb-mono truncate text-wb-muted group-hover:text-wb-text">
+                                {rel}
+                              </div>
+                            </a>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  <div className="wb-card divide-y divide-wb-sep">
+                    {detailArtifacts.length === 0 ? (
+                      <div className="p-6 text-[12px] text-wb-muted text-center">
+                        {t("reports.noArtifacts", "No artifacts found.")}
+                      </div>
+                    ) : (
+                      detailArtifacts.map((rel) => (
+                        <a
+                          key={rel}
+                          href={artifactUrl(activeRunId, rel)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-4 py-2.5 flex items-center justify-between gap-3 text-[12px] hover:bg-wb-hover transition"
+                        >
+                          <span className="wb-mono truncate text-wb-text">{rel}</span>
+                          <ExternalLink size={12} className="shrink-0 text-wb-faint" />
+                        </a>
+                      ))
+                    )}
+                  </div>
                 </div>
               )}
             </>
           )}
-        </div>
+        </section>
       </div>
+
+      <MacDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => { if (!open && !confirmBusy) setPendingDelete(null); }}
+        title={pendingDelete?.kind === "batch" ? t("reports.confirmBatchDelete", "Delete Selected Reports") : t("reports.confirmDelete", "Delete Report")}
+        maxWidth={420}
+        disableDismiss={confirmBusy}
+      >
+        {pendingDelete && (
+          <div className="p-4 flex flex-col gap-3.5">
+            <div className="text-[12.5px] leading-relaxed text-wb-muted">
+              {pendingDelete.kind === "single"
+                ? t("reports.deleteConfirmBody", "Permanently delete \"{{title}}\" and all its recordings and evidence files?", {
+                    title: pendingDelete.item.title || pendingDelete.item.runId || pendingDelete.item.id,
+                  })
+                : t("reports.deleteBatchConfirmBody", "Permanently delete {{count}} selected reports and all their files?", {
+                    count: pendingDelete.items.length,
+                  })}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="wb-pill-btn" disabled={confirmBusy} onClick={() => setPendingDelete(null)}>
+                {t("common.cancel", "Cancel")}
+              </button>
+              <button
+                type="button"
+                className="wb-pill-btn !bg-wb-red !text-white !border-transparent"
+                disabled={confirmBusy}
+                onClick={() => void handleConfirmDelete()}
+              >
+                {confirmBusy ? t("common.deleting", "Deleting...") : t("reports.delete", "Delete")}
+              </button>
+            </div>
+          </div>
+        )}
+      </MacDialog>
     </div>
   );
 }

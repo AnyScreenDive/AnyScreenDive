@@ -20,8 +20,8 @@ DIRECTION_SWIPES: dict[str, tuple[float, float, float, float]] = {
 _NOOP_VERBS = frozenset({"noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear", "move"})
 _PRESS_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "back": ("back", {}),
-    "esc": ("back", {}),
-    "escape": ("back", {}),
+    "esc": ("press_key", {"key": "Escape"}),
+    "escape": ("press_key", {"key": "Escape"}),
     "home": ("home", {}),
     "enter": ("press_enter", {}),
     "return": ("press_enter", {}),

@@ -18,16 +18,28 @@ const fastCompress = cliArgs.has("--fast-compress") || process.env.WEB_COMPRESS_
 
 fs.mkdirSync(outDir, { recursive: true });
 
+function buildScallopedOrbPath(cx = 32, cy = 32, lobes = 8, amplitude = 0.095, rMax = 29) {
+  const baseRadius = rMax / (1 + amplitude);
+  const parts = [];
+  for (let i = 0; i <= 96; i++) {
+    const theta = (i / 96) * Math.PI * 2;
+    const r = baseRadius * (1 + amplitude * Math.cos(lobes * theta));
+    parts.push(`${i === 0 ? "M" : "L"}${(cx + Math.cos(theta) * r).toFixed(2)} ${(cy + Math.sin(theta) * r).toFixed(2)}`);
+  }
+  return `${parts.join(" ")} Z`;
+}
+
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <defs>
-    <linearGradient id="asdFrame" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#007aff"/>
+    <radialGradient id="asdOrbFill" cx="36%" cy="28%" r="68%">
+      <stop offset="0%" stop-color="#b8f5ff"/><stop offset="48%" stop-color="#2eadff"/><stop offset="100%" stop-color="#055cdb"/>
+    </radialGradient>
+    <linearGradient id="asdOrbRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.9"/><stop offset="100%" stop-color="#85e0ff" stop-opacity="0.3"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="10" width="52" height="44" rx="12" fill="url(#asdFrame)"/>
-  <rect x="13" y="17" width="38" height="30" rx="6" fill="#0f172a" fill-opacity="0.24"/>
-  <path d="M22 25 L42 32 L31 35.5 L28 43 Z" fill="#ffffff"/>
+  <path d="${buildScallopedOrbPath()}" fill="url(#asdOrbFill)" stroke="url(#asdOrbRim)" stroke-width="2.2"/>
+  <path d="M20.2 20.2 L44.3 29.7 L33.4 33.6 L29.5 44.5 Z" fill="#ffffff" fill-opacity="0.96"/>
 </svg>\n`;
 
 const MANIFEST_JSON = JSON.stringify(
@@ -83,15 +95,28 @@ function renderIndexHtml(jsHash, cssHash) {
 }
 
 const workerEntry = path.join(__dirname, "src", "workers", "media-worker.ts");
+const chatCssEntry = path.join(__dirname, "src", "chat", "styles", "index.css");
+const reportViewerEntry = path.join(__dirname, "src", "report-viewer", "index.ts");
+const reportViewerCssEntry = path.join(__dirname, "src", "report-viewer", "styles.css");
+const hasChatCss = fs.existsSync(chatCssEntry);
+const hasReportViewer = fs.existsSync(reportViewerEntry);
+const hasReportViewerCss = fs.existsSync(reportViewerCssEntry);
+
+async function runTailwind(inputPath, cwd = __dirname) {
+  const { stdout } = await execFileAsync(tailwindBin, ["-i", inputPath, "--minify"], {
+    cwd,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return stdout;
+}
 
 async function buildCombinedCss() {
   const tokensCss = fs.readFileSync(path.join(__dirname, "src", "styles", "tokens.css"), "utf8");
-  const { stdout: compiledWorkbenchCss } = await execFileAsync(
-    tailwindBin,
-    ["-i", path.join(__dirname, "src", "styles", "workbench.css"), "--minify"],
-    { cwd: __dirname, maxBuffer: 16 * 1024 * 1024 },
-  );
-  const combinedCssSource = `@layer tokens, workbench;\n${tokensCss}\n${compiledWorkbenchCss}\n`;
+  const [compiledChatCss, compiledWorkbenchCss] = await Promise.all([
+    hasChatCss ? runTailwind(chatCssEntry, path.join(__dirname, "src", "chat")) : Promise.resolve(""),
+    runTailwind(path.join(__dirname, "src", "styles", "workbench.css"), __dirname),
+  ]);
+  const combinedCssSource = `@layer tokens, chat, workbench;\n${tokensCss}\n${compiledChatCss}\n${compiledWorkbenchCss}\n`;
   await build({
     stdin: {
       contents: combinedCssSource,
@@ -105,6 +130,39 @@ async function buildCombinedCss() {
   });
 }
 
+async function buildReportViewer() {
+  if (!hasReportViewer) return;
+  const tasks = [
+    build({
+      entryPoints: [reportViewerEntry],
+      bundle: true,
+      minify: true,
+      format: "iife",
+      platform: "browser",
+      target: ["safari17", "chrome115", "es2022"],
+      define: { "process.env.NODE_ENV": '"production"' },
+      outfile: path.join(outDir, "report-viewer.js"),
+    }),
+  ];
+  if (hasReportViewerCss) {
+    tasks.push(
+      runTailwind(reportViewerCssEntry, path.join(__dirname, "src", "report-viewer")).then((css) => {
+        fs.writeFileSync(path.join(outDir, "report-viewer.css"), css, "utf8");
+      }),
+    );
+  }
+  await Promise.all(tasks);
+}
+
+// CSS is compiled via Tailwind above, so skip direct `.css` imports inside JS bundling.
+const ignoreCssPlugin = {
+  name: "ignore-css-imports",
+  setup(b) {
+    b.onResolve({ filter: /\.css$/ }, (args) => ({ path: args.path, namespace: "ignore-css" }));
+    b.onLoad({ filter: /.*/, namespace: "ignore-css" }, () => ({ contents: "", loader: "js" }));
+  },
+};
+
 const [workbenchResult] = await Promise.all([
   build({
     entryPoints: [path.join(__dirname, "src", "main.tsx")],
@@ -117,6 +175,7 @@ const [workbenchResult] = await Promise.all([
     jsx: "automatic",
     jsxImportSource: "react",
     define: { "process.env.NODE_ENV": '"production"' },
+    plugins: [ignoreCssPlugin],
     outfile: path.join(outDir, "workbench.js"),
   }),
   build({
@@ -130,6 +189,7 @@ const [workbenchResult] = await Promise.all([
     outfile: path.join(outDir, "media-worker.js"),
   }),
   buildCombinedCss(),
+  buildReportViewer(),
 ]);
 
 // Ensure strictly ONE React 19 copy is bundled
@@ -160,6 +220,7 @@ const assetFiles = [
   "index.html",
   "favicon.svg",
   "manifest.webmanifest",
+  ...(hasReportViewer ? ["report-viewer.js", ...(hasReportViewerCss ? ["report-viewer.css"] : [])] : []),
 ];
 
 const brotliQuality = fastCompress ? 4 : 11;
@@ -184,5 +245,6 @@ if (precompress) {
 const kb = (f) => `${(fs.statSync(path.join(outDir, f)).size / 1024).toFixed(1)}KB`;
 console.log(
   `[build-workbench] js=${kb("workbench.js")} css=${kb("workbench.css")} worker=${kb("media-worker.js")}` +
+    (hasReportViewer ? ` report=${kb("report-viewer.js")}` : "") +
     (precompress ? ` (br=${(totalBr / 1024).toFixed(1)}KB gz=${(totalGz / 1024).toFixed(1)}KB)` : ""),
 );

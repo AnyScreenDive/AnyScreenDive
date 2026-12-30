@@ -15,8 +15,10 @@ import {
   BINARY_INPUT,
   computeFitWindowSize,
   computeLetterboxRect,
+  decodeBinaryTextPacket,
   encodeKeyPacket,
   encodeScrollPacket,
+  encodeTextPacket,
   encodeTouchPacket,
   mapClientPointToNormalized,
 } from "../src/lib/input-codec.ts";
@@ -114,6 +116,12 @@ describe("OSP v1 framing & H.264 helpers", () => {
     assert.equal(key.byteLength, 5);
     assert.equal(key.getUint8(0), 0x00);
     assert.equal(key.getUint32(1, false), 66);
+
+    const textBuf = new Uint8Array(encodeTextPacket("hello 你好"));
+    const textView = new DataView(textBuf.buffer);
+    assert.equal(textBuf[0], BINARY_INPUT.TYPE_TEXT);
+    assert.equal(textView.getUint32(1, false), textBuf.byteLength - BINARY_INPUT.TEXT_HEADER_SIZE);
+    assert.deepEqual(decodeBinaryTextPacket(textBuf), { text: "hello 你好" });
 
     const box = computeLetterboxRect(1000, 500, 500, 500);
     assert.deepEqual(box, { x: 250, y: 0, width: 500, height: 500 });

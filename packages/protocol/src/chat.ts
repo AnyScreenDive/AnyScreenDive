@@ -437,3 +437,62 @@ export const TaskSnapshotDTOSchema = z.object({
   stages: z.array(TaskStageSnapshotDTOSchema),
 });
 export type TaskSnapshotDTO = z.infer<typeof TaskSnapshotDTOSchema>;
+
+export const SkydiveBackendSchema = z.enum([
+  "openai-compatible",
+  "anthropic",
+  "deepseek",
+  "ollama",
+]);
+export type SkydiveBackend = z.infer<typeof SkydiveBackendSchema>;
+
+export const MentionSourcesSchema = z.object({
+  deeplinks: z
+    .array(
+      z.object({
+        id: z.string().optional(),
+        name: z.string().optional(),
+        label: z.string().optional(),
+        schema: z.string().optional(),
+        url: z.string().optional(),
+        note: z.string().optional(),
+      }),
+    )
+    .default([]),
+  runs: z
+    .array(
+      z.object({
+        runId: z.string(),
+        title: z.string(),
+        status: z.string().optional(),
+        outcome: z.string().nullable().optional(),
+        passed: z.boolean().nullable().optional(),
+        platform: z.string().optional(),
+        updatedAt: z.string().optional(),
+      }),
+    )
+    .default([]),
+  devices: z
+    .array(
+      z.object({
+        serial: z.string(),
+        label: z.string(),
+        platform: z.string().optional(),
+        kind: z.string().optional(),
+        status: z.string().optional(),
+        state: z.string().optional(),
+      }),
+    )
+    .default([]),
+  caseFiles: z
+    .array(
+      z.object({
+        path: z.string(),
+        name: z.string(),
+        platform: z.string().optional(),
+        summary: z.string().optional(),
+      }),
+    )
+    .default([]),
+});
+export type MentionSources = z.infer<typeof MentionSourcesSchema>;

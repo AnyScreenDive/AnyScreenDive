@@ -6,11 +6,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAdaptorServer } from "@hono/node-server";
 import type { Hono } from "hono";
-import { toIsoTimestampUtc, type BuildChannel, type CoreEndpointInfo } from "@anyscreendive/protocol";
+import {
+  APP_CONTROL_TOKEN_HEADER,
+  toIsoTimestampUtc,
+  type BuildChannel,
+  type CoreEndpointInfo,
+} from "@anyscreendive/protocol";
 import { buildCapabilitiesSnapshot } from "../config/capabilities.ts";
 import { resolveRuntimeIdentity } from "../config/identity.ts";
 import {
   ensureCoreDirs,
+  readAppControl,
   readBundledCoreVersion,
   removeAppControlIfOwned,
   resolveCorePaths,
@@ -43,6 +49,7 @@ export interface StartCoreServerOptions {
   readonly extraAllowedOrigins?: readonly string[];
   readonly writeAppControl?: boolean;
   readonly acquireLock?: boolean;
+  readonly handoverExisting?: boolean;
   readonly idleTimeoutMs?: number;
   readonly wsPingIntervalMs?: number;
   readonly loadPlugins?: boolean;
@@ -67,6 +74,40 @@ export interface CoreServerHandle {
 }
 
 const SHUTDOWN_HARD_DEADLINE_MS = 10_000;
+const LOCK_HANDOVER_WAIT_MS = 10_000;
+
+async function requestLockOwnerShutdown(
+  appControlFile: string,
+  ownerPid: number,
+  logger: CoreLogger,
+): Promise<boolean> {
+  const info = await readAppControl(appControlFile);
+  if (!info || info.pid !== ownerPid) return false;
+  const host = formatLoopbackHost(info.bindHost);
+  const url = `http://${host}:${info.port}/api/v1/core/shutdown`;
+  logger.info(`Requesting graceful shutdown of existing Core (pid=${ownerPid}, port=${info.port}) for lock handover`);
+  await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${info.token}`,
+      [APP_CONTROL_TOKEN_HEADER]: info.token,
+      "Content-Type": "application/json",
+    },
+    body: "{}",
+    signal: AbortSignal.timeout(3_000),
+  }).catch(() => null);
+
+  const deadline = Date.now() + LOCK_HANDOVER_WAIT_MS;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(ownerPid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ESRCH") return true;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return false;
+}
 
 function listenServer(server: HttpServer, port: number, host: string): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -109,6 +150,12 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   let lockHandle: Awaited<ReturnType<typeof acquireCoreLock>> | null = null;
   if (shouldLock) {
     lockHandle = await acquireCoreLock(paths.coreLockFile, { waitTimeoutMs: 500 });
+    if (!lockHandle.ok && lockHandle.reason === "held" && lockHandle.owner && options.handoverExisting !== false) {
+      const exited = await requestLockOwnerShutdown(paths.appControlFile, lockHandle.owner.pid, logger);
+      if (exited) {
+        lockHandle = await acquireCoreLock(paths.coreLockFile, { waitTimeoutMs: 1_500 });
+      }
+    }
     if (!lockHandle.ok) {
       throw new Error(
         lockHandle.reason === "held"
@@ -148,6 +195,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     coreBuild,
     token,
     settingsStore,
+    hostEnv: process.env,
     wsHub,
     logger,
     getPort: () => boundPort,
@@ -157,8 +205,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   const idleWatchdog = new IdleWatchdog({
     idleTimeoutMs: options.idleTimeoutMs ?? 0,
     getActivity: () => ({
-      activeTasks: runtime.getActiveTaskCount(),
-      activeLeases: 0,
+      activeTasks: runtime.getActiveTaskCount() + runtime.sessionRegistry.getActiveSessionCount(),
+      activeLeases: runtime.getActiveLeaseCount(),
       attachedClients: wsHub.attachedClientCount,
     }),
     onIdleShutdown: () => {
@@ -190,6 +238,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
       staticDirs,
       getCapabilities: () => runtime.getCapabilities(),
       getActiveTasks: () => runtime.getActiveTaskCount(),
+      getActiveLeases: () => runtime.getActiveLeaseCount(),
       getPiLoaded: () => false,
       isShuttingDown: () => shuttingDown,
       onActivity: () => idleWatchdog.touchActivity(),
@@ -290,7 +339,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   };
 }
 
-export async function runStandaloneDaemon(): Promise<void> {
+export async function runStandaloneDaemon(options: StartCoreServerOptions = {}): Promise<void> {
   let signalCount = 0;
   let activeHandle: CoreServerHandle | null = null;
   let pendingShutdown = false;
@@ -325,7 +374,7 @@ export async function runStandaloneDaemon(): Promise<void> {
     process.on("SIGBREAK", onSignal);
   }
 
-  activeHandle = await startCoreServer();
+  activeHandle = await startCoreServer(options);
   if (pendingShutdown) {
     beginShutdown(firstSignal);
     return;

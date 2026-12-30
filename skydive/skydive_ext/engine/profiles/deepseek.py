@@ -41,8 +41,7 @@ class DeepSeekProfile(ModelProfile):
 
     def build_reflect_extras(self) -> dict[str, Any]:
         return {
-            "reasoning_effort": "low",
-            "thinking": {"type": "enabled"},
+            "reasoning_effort": "low", "thinking": {"type": "enabled"},
             "chat_template_kwargs": {"enable_thinking": True, "thinking_mode": "thinking", "reasoning_effort": "low"},
         }
 

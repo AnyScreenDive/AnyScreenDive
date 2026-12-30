@@ -4,55 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from skydive_agent.config import AppConfig
+from skydive_agent.types import ScreenFrame
+
+from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 from skydive_ext.devices.protocol import DeviceBackend
 from skydive_ext.report.schema import StageStatus
 from skydive_ext.tools.protocol import AppToolkit
 
+from .composite_executor import CompositeMobileExecutor
 from .credentials import DEFAULT_MAX_STEPS_PER_TASK, DEFAULT_TOOL_TIMEOUT_S, redact_value
-from .splitter import SplitPlan
+from .profiles import ModelProfile
+from .splitter import SplitPlan, normalize_swimlane_args
 
 DEFAULT_SHUTDOWN_TIMEOUT_S = 5.0
 DEFAULT_RECOVERY_STAGE_MAX_STEPS = 16
 STATUS_MAP: dict[str, StageStatus] = {
     "completed": "pass",
-    "impossible": "inconclusive",
-    "inconclusive": "inconclusive",
+    "impossible": "impossible",
     "max_steps": "max_steps",
     "timeout": "timeout",
     "wall_budget": "timeout",
     "error": "error",
-    "stopped": "interrupted",
+    "stopped": "fail",
     "paused": "fail",
 }
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def _redact_report_model(model: Any, secrets: tuple[str, ...] = ()) -> Any:
-    return type(model).model_validate(redact_value(model.model_dump(mode="json"), secrets))
-
-
-def _emit_to_reporter(reporter: Any, event: Any) -> None:
-    if reporter is None:
-        return
-    with contextlib.suppress(Exception):
-        if callable(fn := getattr(reporter, "emit_event", None)):
-            fn(event)
-
-
-def _safe_call(obj: Any, method: str, *args: Any, **kwargs: Any) -> Any:
-    if obj is None or not callable(fn := getattr(obj, method, None)):
-        return None
-    with contextlib.suppress(Exception):
-        return fn(*args, **kwargs)
-    return None
 
 
 @dataclass
@@ -83,21 +66,40 @@ class _RecoveryState:
         if not self.original_blocker and not self.attempted_strategies:
             return ""
         rem = max(0, self.max_consecutive_attempts - self.consecutive_attempts)
-        lines = [f"[Recovery History] ({self.consecutive_attempts}/{self.max_consecutive_attempts}, remaining: {rem})"]
+        lines = [
+            f"[Recovery History] (consecutive attempts for current blocker: "
+            f"{self.consecutive_attempts}/{self.max_consecutive_attempts}, remaining: {rem})"
+        ]
         if self.original_blocker:
             lines.append(f"- Original blocker: {self.original_blocker[:200]}")
         lines.extend(f"- Attempt #{i}: {s[:240]}" for i, s in enumerate(self.attempted_strategies, start=1))
+        if rem > 0 and self.attempted_strategies:
+            lines.append(
+                "- Rule: Any further recovery MUST use a strictly distinct, immediately actionable "
+                "UI path (NO passive waiting or pull-to-refresh loops); otherwise stop with replan=false."
+            )
         return "\n".join(lines)
+
+    def format_terminal_summary(self, latest_error: str | None) -> str:
+        parts = [f"原始阻断：{self.original_blocker[:180]}"] if self.original_blocker else []
+        if self.attempted_strategies:
+            tried = "；".join(f"尝试{i}：{s[:120]}" for i, s in enumerate(self.attempted_strategies, start=1))
+            parts.append(f"已尝试恢复（{len(self.attempted_strategies)}次均未解除）：{tried}")
+        elif latest_error:
+            parts.append(str(latest_error)[:200])
+        return " | ".join(parts) if parts else (latest_error or "recovery_exhausted")
 
 
 @dataclass
 class SessionConfig:
     case_name: str
     target_package: str = ""
+    app_mode: str = "auto"
     run_id: str = ""
-    runs_dir: str = ""
+    runs_dir: str = "/tmp/skydive_runs"
     max_wall_sec: int = 120
     max_steps_per_stage: int = DEFAULT_MAX_STEPS_PER_TASK
+    reflect_mode: str = "on_trouble"
     dialect: str = "deepseek"
     base_url: str | None = None
     api_key: str | None = None
@@ -107,14 +109,124 @@ class SessionConfig:
     strong_model: str | None = None
     stateful_kv: bool = False
     thinking_level: str | None = None
+    slot_id: int | None = None
     enable_audit: bool = True
     audit_concurrency: int = 4
     save_video: bool = False
     stream_digest: bool = True
     tool_timeout_s: float = DEFAULT_TOOL_TIMEOUT_S
     shutdown_timeout_s: float = DEFAULT_SHUTDOWN_TIMEOUT_S
+    pre_setup_settle_s: float = 1.0
+    pre_open_app: bool = True
+    capture_failure_forensics: bool = True
+    max_replans: int = 2
+    chunk_steps: bool = False
+    skip_setup_tools: frozenset[str] = field(default_factory=frozenset)
     has_write_action: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _safe_call(obj: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+    if obj is not None and hasattr(obj, method):
+        with contextlib.suppress(Exception):
+            return getattr(obj, method)(*args, **kwargs)
+    return None
+
+
+def _build_app_config(
+    cfg: SessionConfig, p: ModelProfile, *, base_url: str, api_key: str, model: str, run_dir: Path
+) -> AppConfig:
+    app_cfg = AppConfig()
+    updates = (
+        (app_cfg.llm, {"dialect": cfg.dialect, "base_url": base_url, "model": model}),
+        (app_cfg.agent, {
+            "coord_space": p.coord_space, "watch_max_edge": p.watch_max_edge, "jpeg_quality": p.jpeg_quality,
+            "max_steps_per_task": cfg.max_steps_per_stage, "reflect_mode": cfg.reflect_mode,
+            "allow_slow_bash": False, "dry_run": False,
+        }),
+        (app_cfg.context, {
+            "max_tokens": p.context_max_tokens, "reserve_output_tokens": p.reserve_output_tokens,
+            "evict_high_ratio": p.evict_high_ratio, "image_token_estimate": p.image_token_estimate,
+            "runs_dir": str(run_dir), "persistent_desktop_memory": False, "restore_recent_memory": False,
+        }),
+    )
+    for obj, upd in updates:
+        for k, v in upd.items():
+            setattr(obj, k, v)
+    if api_key:
+        app_cfg.llm.api_key_value = api_key
+    return app_cfg
+
+
+def _redact_report_model(event: Any, secrets: Sequence[str] = ()) -> Any:
+    if hasattr(event, "model_dump") and hasattr(type(event), "model_validate"):
+        return type(event).model_validate(redact_value(event.model_dump(mode="json"), secrets))
+    return event
+
+
+def _emit_to_reporter(reporter: Any | None, event: Any, *, secrets: Sequence[str] = ()) -> None:
+    if reporter is None:
+        return
+    with contextlib.suppress(Exception):
+        if (fn := getattr(reporter, "emit_event", None) or getattr(reporter, "emit", None)) is not None:
+            fn(_redact_report_model(event, secrets))
+
+
+def _save_frame_via_reporter(
+    reporter: Any | None, frame: ScreenFrame | None, *, kind: str, stage_index: int = 0,
+    tick_index: int = 0, suffix: str = "", max_edge: int = 1470, quality: int = 65,
+) -> str | None:
+    if reporter is None or frame is None:
+        return None
+    ready = ensure_jpeg_frame(frame, max_edge=max_edge, quality=quality)
+    if not (jpeg := getattr(ready, "jpeg_bytes", None)):
+        return getattr(ready, "saved_path", None)
+    with contextlib.suppress(Exception):
+        if kind == "tick" and hasattr(reporter, "save_tick_frame"):
+            return str(reporter.save_tick_frame(tick_index, jpeg))
+        if kind == "checkpoint" and hasattr(reporter, "save_checkpoint_frame"):
+            return str(reporter.save_checkpoint_frame(stage_index, jpeg, suffix=suffix))
+        if hasattr(reporter, "save_frame"):
+            if kind == "peak":
+                tag = f"_{suffix}" if suffix else ""
+                name = f"peak_S{stage_index:02d}{tag}_{tick_index:03d}.jpg"
+            else:
+                name = f"tick_{tick_index:03d}.jpg" if kind == "tick" else f"ckpt_S{stage_index:02d}.jpg"
+            return str(reporter.save_frame(jpeg, name))
+    return getattr(ready, "saved_path", None)
+
+
+async def _call_recorder(recorder: Any, method: str, *args: Any) -> Any:
+    fn, use_args = getattr(recorder, method), False
+    if args:
+        with contextlib.suppress(ValueError, TypeError):
+            kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            use_args = any(p.kind in kinds for p in inspect.signature(fn).parameters.values())
+    res = fn(*args) if use_args else fn()
+    return await res if inspect.isawaitable(res) else res
+
+
+async def _safe_shutdown(coros: list[Any], timeout_s: float = DEFAULT_SHUTDOWN_TIMEOUT_S) -> None:
+    async def _one(item: Any) -> None:
+        if callable(item) and not inspect.isawaitable(item):
+            with contextlib.suppress(Exception):
+                item = item()
+        if inspect.isawaitable(item):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(item, timeout=timeout_s)
+
+    if coros:
+        await asyncio.gather(*(_one(c) for c in coros if c is not None), return_exceptions=True)
+
+
+def make_run_dir(runs_dir: str | Path, run_id: str) -> Path:
+    d = Path(runs_dir) / run_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def resolve_recording_rel(run_dir: Path | str, raw_path: str | None) -> str | None:
@@ -128,6 +240,15 @@ def resolve_recording_rel(run_dir: Path | str, raw_path: str | None) -> str | No
         except ValueError:
             return target.name
     return None
+
+
+def should_retry_session(*, has_write_action: bool, toolkit: AppToolkit | None = None, executor: Any | None = None) -> bool:
+    """Never auto-retry a session once any write action has been declared or attempted."""
+    if has_write_action:
+        return False
+    if toolkit is not None and bool(getattr(toolkit, "has_write_action", False)):
+        return False
+    return not (executor is not None and bool(getattr(executor, "has_write_action", False)))
 
 
 @dataclass
@@ -168,40 +289,52 @@ class StartupCaptureHandle:
         return self._result_path
 
 
-def make_run_dir(runs_dir: str | Path, run_id: str) -> Path:
-    d = Path(runs_dir) / run_id
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def _enrich_tool_args(tool_name: str, args: dict[str, Any], plan: SplitPlan) -> dict[str, Any]:
+    out = dict(args)
+    if tool_name == "login":
+        for k in ("phone", "password", "code"):
+            if not out.get(k) and (v := getattr(plan.meta, k, "")):
+                out[k] = v
+    elif tool_name == "switch_swimlane":
+        return normalize_swimlane_args(out, meta_env=plan.meta.env, meta_swimlane=plan.meta.swimlane)
+    elif tool_name == "open_url" and (raw_url := str(out.get("url") or "")) in plan.meta.urls:
+        out["url"] = plan.meta.urls[raw_url]
+    return out
 
 
-def should_retry_session(*, has_write_action: bool, toolkit: AppToolkit | None = None, executor: Any | None = None) -> bool:
-    """Never auto-retry a session once any write action has been declared or attempted."""
-    if has_write_action:
-        return False
-    if toolkit is not None and bool(getattr(toolkit, "has_write_action", False)):
-        return False
-    return not (executor is not None and bool(getattr(executor, "has_write_action", False)))
+async def _capture_current_frame(
+    device: DeviceBackend, seq: int, *, max_edge: int = 1470, quality: int = 65
+) -> ScreenFrame | None:
+    if (latest := device.get_latest_frame()) is not None:
+        return ensure_jpeg_frame(latest, max_edge=max_edge, quality=quality)
+    with contextlib.suppress(Exception):
+        if (fr := await device.capture_screen_frame(seq=seq, max_edge=max_edge, quality=quality)) is not None:
+            return ensure_jpeg_frame(fr, max_edge=max_edge, quality=quality)
+    return None
 
 
-def bind_device_ledger_hook(device: DeviceBackend, toolkit: Any | None, auditor: Any | None, stage_getter: Any) -> None:
-    """Wire optional ledger callback from RemoteHttpToolkit straight into auditor.ledger."""
-    if toolkit is None or auditor is None or not hasattr(auditor, "ledger"):
-        return
-    del device
-    if hasattr(toolkit, "_on_ledger_entries"):
-        toolkit._on_ledger_entries = lambda tool_name, entries: auditor.ledger.record_tool_output(
-            tool_name, {"ledger_entries": entries}, stage_index=int(stage_getter())
-        )
+def _pick_freshest_frame(device: DeviceBackend, executor: CompositeMobileExecutor) -> ScreenFrame | None:
+    latest, settled = device.get_latest_frame(), executor.last_settled_frame
+    if latest is None or settled is None:
+        return latest or settled
+    l_seq, s_seq = int(getattr(latest, "seq", 0) or 0), int(getattr(settled, "seq", 0) or 0)
+    l_ts, s_ts = float(getattr(latest, "ts", 0.0) or 0.0), float(getattr(settled, "ts", 0.0) or 0.0)
+    if l_seq == 0 and s_seq == 0:
+        return latest if l_ts >= s_ts else settled
+    return latest if (l_seq >= s_seq or (l_seq == 0 and l_ts >= s_ts)) else settled
 
 
-def serialize_split_plan(plan: SplitPlan) -> list[dict[str, Any]]:
-    return [
-        {
-            "index": st.index,
-            "action": st.action,
-            "assert": st.assert_spec,
-            "conditional": st.conditional,
-            "depends_on_prior_stage": st.depends_on_prior_stage,
-        }
-        for st in plan.steps
-    ]
+def _sort_stage_timeline(raw_tl: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(raw_tl) < 3:
+        return raw_tl
+    head = [raw_tl[0]] if raw_tl[0].get("action") == "stage_start" else []
+    tail = [raw_tl[-1]] if raw_tl[-1].get("action") == "stage_settled" else []
+    mid = sorted(
+        enumerate(raw_tl[len(head) : len(raw_tl) - len(tail)]),
+        key=lambda p: (
+            0 if str(p[1].get("action") or "").startswith("startup_peak") else 1,
+            float(p[1].get("_ts") or 0.0),
+            p[0],
+        ),
+    )
+    return [*head, *(item for _, item in mid), *tail]

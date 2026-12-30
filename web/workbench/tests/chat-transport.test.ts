@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { describe, it } from "node:test";
+import {
+  applyAgUiEventToState,
+  buildAskUserHttpPayload,
+  CoreWSTransport,
+  normalizePersistedMessage,
+} from "../src/chat/lib/coreWsTransport.ts";
+import { getPlatformStarterPrompts } from "../src/chat/lib/starterPrompts.ts";
+import { INITIAL_STATE, type SwiftChatState } from "../src/chat/types.ts";
+
+describe("chat transport AG-UI reducer and persistence", () => {
+  it("handles CUSTOM agui.surface upsert/remove and surface alias", () => {
+    const surface = { id: "surf-1", kind: "callout", tone: "info", title: "Note", body: "Hello" };
+    let r = applyAgUiEventToState(INITIAL_STATE, null, { type: "RUN_STARTED" }, "t1", 1000);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, {
+      type: "CUSTOM",
+      name: "agui.surface",
+      value: { mode: "upsert", surface },
+    }, "t1", 1001);
+    assert.equal(r.state.messages[0]?.aguiSurfaces?.length, 1);
+    assert.equal(r.state.messages[0]?.aguiSurfaces?.[0]?.id, "surf-1");
+
+    // Alias `surface` updates in place.
+    const updated = { ...surface, body: "Updated" };
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, {
+      type: "CUSTOM",
+      name: "surface",
+      value: { mode: "upsert", surface: updated },
+    }, "t1", 1002);
+    assert.equal(r.state.messages[0]?.aguiSurfaces?.length, 1);
+    const first = r.state.messages[0]?.aguiSurfaces?.[0];
+    assert.equal(first?.kind === "callout" && first.body, "Updated");
+
+    // `mode: "remove"` clears the surface by ID.
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, {
+      type: "CUSTOM",
+      name: "agui.surface",
+      value: { mode: "remove", surface: { id: "surf-1" } },
+    }, "t1", 1003);
+    assert.equal(r.state.messages[0]?.aguiSurfaces?.length, 0);
+  });
+
+  it("updates matching tool call on CUSTOM tool_call_progress and attaches runCard on TOOL_CALL_RESULT", () => {
+    let r = applyAgUiEventToState(INITIAL_STATE, null, {
+      type: "TOOL_CALL_START",
+      toolCallId: "tc-run-1",
+      toolCallName: "run_skydive_case",
+      argsSummary: "Verify button",
+    }, "t2", 2000);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, {
+      type: "CUSTOM",
+      name: "tool_call_progress",
+      value: {
+        toolCallId: "tc-run-1",
+        text: "Stage 2/3 running",
+        stageIndex: 2,
+        stageTotal: 3,
+        phase: "executing",
+        liveTailLines: ["click Activate", "wait settle"],
+      },
+    }, "t2", 2001);
+    const tcProgress = r.state.messages[0]?.toolCalls?.[0];
+    assert.equal(tcProgress?.progressText, "Stage 2/3 running");
+    assert.equal(tcProgress?.stageIndex, 2);
+    assert.equal(tcProgress?.stageTotal, 3);
+    assert.equal(tcProgress?.phase, "executing");
+    assert.deepEqual(tcProgress?.liveTailLines, ["click Activate", "wait settle"]);
+
+    const runCard = { runId: "run-42", status: "passed", isTerminal: true, stagesPassed: 3, totalStages: 3, stages: [], ticks: [] };
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, {
+      type: "TOOL_CALL_RESULT",
+      toolCallId: "tc-run-1",
+      content: "Passed 3/3",
+      ok: true,
+      elapsedMs: 4200,
+      runCard,
+    }, "t2", 2002);
+    const tcDone = r.state.messages[0]?.toolCalls?.[0];
+    assert.equal(tcDone?.status, "done");
+    assert.equal(tcDone?.runCard?.runId, "run-42");
+    assert.equal(r.state.messages[0]?.runCard?.runId, "run-42");
+  });
+
+  it("handles CUSTOM ask_user and ask_user_dismiss events", () => {
+    const req = { requestId: "ask-1", title: "Confirm", prompt: "Continue?", kind: "text" as const };
+    let r = applyAgUiEventToState(INITIAL_STATE, null, {
+      type: "CUSTOM",
+      name: "ask_user",
+      value: { request: req, sessionId: "sess-1" },
+    }, "t3", 3000);
+    assert.equal(r.state.pendingQuestion?.requestId, "ask-1");
+    assert.equal(r.runStatus, "needs_input");
+
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, {
+      type: "CUSTOM",
+      name: "ask_user_dismiss",
+      value: { requestId: "ask-1", cancelled: false },
+    }, "t3", 3001);
+    assert.equal(r.state.pendingQuestion, null);
+  });
+
+  it("preserves aguiSurfaces, toolCalls, and runCard in normalizePersistedMessage", () => {
+    const surface = { id: "s1", kind: "callout", tone: "success", title: "OK", body: "Done" };
+    const runCard = { runId: "r1", status: "passed", stages: [], ticks: [] };
+    const msg = normalizePersistedMessage({
+      id: "m1",
+      role: "assistantTurn",
+      createdAtMs: 1234,
+      text: "Completed",
+      aguiSurfaces: [surface],
+      runCard,
+      toolCalls: [{ id: "tc-1", toolName: "run_skydive_case", argsSummary: "s", status: "done", stageIndex: 1, stageTotal: 2, runCard }],
+    }, 0);
+    assert.deepEqual(msg.aguiSurfaces, [surface]);
+    assert.equal(msg.runCard?.runId, "r1");
+    assert.equal(msg.toolCalls?.[0]?.runCard?.runId, "r1");
+    assert.equal(msg.toolCalls?.[0]?.stageIndex, 1);
+  });
+
+  it("maps submitAskUser action cleanly to HTTP payload and localizes starter prompts", () => {
+    assert.deepEqual(buildAskUserHttpPayload({
+      type: "submitAskUser",
+      requestId: "q1",
+      status: "submitted",
+      text: "yes",
+    }), { requestId: "q1", answer: "yes" });
+    assert.deepEqual(buildAskUserHttpPayload({
+      type: "submitAskUser",
+      requestId: "q2",
+      status: "skipped",
+    }), { requestId: "q2", cancelled: true });
+    assert.deepEqual(buildAskUserHttpPayload({
+      type: "submitAskUser",
+      requestId: "q3",
+      status: "submitted",
+      fieldValues: { user: "demo" },
+    }), { requestId: "q3", answers: { user: "demo" } });
+
+    const enWeb = getPlatformStarterPrompts("web", (en) => en);
+    const zhWeb = getPlatformStarterPrompts("web", (_en, zh) => zh);
+    assert.equal(enWeb.length, 4);
+    assert.equal(zhWeb.length, 4);
+    assert.equal(enWeb[0]?.title, "Open & Diagnose Page");
+    assert.equal(zhWeb[0]?.title, "打开并诊断页面");
+    const enDesktop = getPlatformStarterPrompts("desktop", (en) => en);
+    const zhDesktop = getPlatformStarterPrompts("desktop", (_en, zh) => zh);
+    assert.equal(enDesktop.length, 4);
+    assert.equal(zhDesktop[0]?.title, "检查桌面状态");
+  });
+
+  it("posts submitAskUser to HTTP route and forwards model/thinkingLevel on send (loopback)", async () => {
+    const received: Array<{ method?: string; url?: string; body: Record<string, unknown> }> = [];
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const body = chunks.length ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>) : {};
+      received.push({ method: req.method, url: req.url, body });
+      res.writeHead(req.url === "/api/v1/sessions/send" ? 202 : 200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, sessionId: "sess-loop-1" }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const transport = new CoreWSTransport({
+      serial: "chrome-cdp/dev-1",
+      pluginId: "chrome-cdp",
+      deviceId: "dev-1",
+      sessionId: "sess-loop-1",
+      baseUrl,
+      autoReconnect: false,
+    });
+    const seenStates: SwiftChatState[] = [];
+    transport.subscribeState((s) => seenStates.push(s));
+    try {
+      transport.dispatch({ type: "setPiModel", model: "qwen4-test" });
+      transport.dispatch({ type: "setPiThinkingLevel", level: "high" });
+      transport.dispatch({ type: "send", text: "Check page" });
+      transport.dispatch({
+        type: "submitAskUser",
+        requestId: "req-loop-1",
+        status: "submitted",
+        text: "Proceed",
+      });
+      transport.dispatch({ type: "compactContext" });
+
+      const deadline = Date.now() + 2_000;
+      while (received.length < 3 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const sendReq = received.find((r) => r.url === "/api/v1/sessions/send");
+      const askReq = received.find((r) => r.url === "/api/v1/sessions/sess-loop-1/ask-user");
+      const compactReq = received.find((r) => r.url === "/api/v1/sessions/sess-loop-1/compact");
+      assert.ok(sendReq);
+      assert.equal(sendReq.method, "POST");
+      assert.equal(sendReq.body.model, "qwen4-test");
+      assert.equal(sendReq.body.thinkingLevel, "high");
+      assert.ok(askReq);
+      assert.equal(askReq.method, "POST");
+      assert.deepEqual(askReq.body, { requestId: "req-loop-1", answer: "Proceed" });
+      assert.ok(compactReq);
+      assert.equal(compactReq.method, "POST");
+      assert.ok(seenStates.length > 0);
+    } finally {
+      transport.disconnect();
+      server.close();
+    }
+  });
+});

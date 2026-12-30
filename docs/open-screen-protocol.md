@@ -85,6 +85,7 @@
 | `platform` | `string` | 标准推荐值 `"android"`、`"ios"`、`"harmony"`、`"web"`、`"desktop"`，允许扩展字符串 |
 | `state` | `string` | `"available"`、`"leased"`、`"busy"`、`"offline"` |
 | `deletable` | `boolean?` | 为 `true` 时前端展示移除入口并允许调用 `DELETE /devices/:id`；物理插线硬件省略或填 `false` |
+| `transportScope` | `string?` | 可选 `"local"` \| `"network"`，声明设备物理链路属性（独立于插件进程 IPC 地址）：`network_shift` 切网恢复仅重连 `"network"` 设备流（如无线 ADB、VNC、云真机），不打断本地 `"local"` USB 流 |
 | `codecs` | `string[]` | 非空数组，取 `"h264"`、`"jpeg"`、`"dirty-rect"`；每个流通道固定采用首个激活上游编码 |
 | `inputs` | `string[]` | 声明支持的输入子集：`"touch"`、`"mouse"`、`"hover"`、`"scroll"`、`"keyboard"`、`"shortcut"`、`"clipboard"`、`"system_keys"`、`"resize"` |
 | `nativeWidth` / `nativeHeight` | `number` | 逻辑/物理帧像素尺寸，未知时填 `0` 并在首帧头更新 |
@@ -154,7 +155,7 @@
 
 ## 4. 原语三：统一超集操作流
 
-客户端可通过 `/devices/:id/stream` WebSocket 发送 JSON 文本帧（Core 的 `/ws/stream/:pluginId/:deviceId` 同时兼容高频 6B 触控 `0x02`、14B 滚轮 `0x03`、5B 按键 `0x00` 二进制输入帧），或通过 HTTP `POST /devices/:id/input` 发送单个事件或 `{ "events": DeviceInputEvent[], "expectedGeneration"?: number }`。
+客户端可通过 `/devices/:id/stream` WebSocket 发送 JSON 文本帧（Core 的 `/ws/stream/:pluginId/:deviceId` 同时兼容高频二进制输入帧），或通过 HTTP `POST /devices/:id/input` 发送单个事件或 `{ "events": DeviceInputEvent[], "expectedGeneration"?: number }`。若插件未在 `manifest.features` 中声明 `"binary-input"`，Core `DeviceStreamHub` 会在转发前自动将二进制输入帧解码为标准 JSON `DeviceInputEvent`，第三方插件仅需实现 JSON 输入即可完整交互。
 
 ### 4.1 输入事件联合类型
 
@@ -210,6 +211,17 @@ export type DeviceInputEvent =
 - **防旧页误点**：若请求携带 `expectedGeneration` 且与当前设备 `generation` 不一致，插件立即拒绝执行并返回 HTTP `409` `{ "ok": false, "errorCode": "STALE_TARGET_GENERATION", "generation": currentGen }`。
 - **返回附带系统弹窗观测**：成功响应 `{ "ok": true, "generation"?: number, "observedAlert"?: string }` 可选回传操作前后探测到的系统权限弹窗摘要。
 - **平台兼容映射**：无物理返回键的移动平台（如 iOS），插件收到 `{"type":"system_key","key":"back"}` 时必须在内部代执行左边缘右滑手势（`(0.01, 0.50)` 到 `(0.68, 0.50)`）。正 `deltaY` 表示页面向下滚动；`key` 遵循 W3C `KeyboardEvent.key` 命名，`action` 省略时等价于 `"press"`。
+
+### 4.3 上行二进制输入帧布局与 `"binary-input"` 能力协商
+
+仅在 `manifest.features` 中显式声明 `"binary-input"` 的插件会直接收到以下大端二进制上行帧；未声明该特性的第三方 `spawn-provider` / `http-provider` 会由 Core 自动转为 4.1 节 JSON 事件：
+
+| 首字节 | 名称 | 总长度 | 字节布局（大端序） |
+| --- | --- | --- | --- |
+| `0x00` | `KEYCODE` | `5 B` | `u8 type=0x00` + `u32BE keycode`（仅用于显式系统键枚举；普通按键一律走 JSON `key` 事件与 W3C `KeyboardEvent.key`） |
+| `0x01` | `TYPE_TEXT` | `5 + len B` | `u8 type=0x01` + `u32BE byteLen` + `UTF-8` 文本字节（Core 与插件统一带 4 字节长度头） |
+| `0x02` | `TOUCH` | `6 B` | `u8 type=0x02` + `u8 action`（`0=down`、`1=move`、`2=up`）+ `u16BE nx` + `u16BE ny`（`0..65535` 映射 `[0.0, 1.0]`） |
+| `0x03` | `SCROLL` | `14 B` | `u8 type=0x03` + `u8 reserved=0` + `u16BE nx` + `u16BE ny`（`0..65535`）+ `i32BE deltaX` + `i32BE deltaY` |
 
 ## 5. 原语四：确定性工具与 Agent Skills
 
@@ -334,8 +346,10 @@ export type DeviceInputEvent =
 
 ### 6.2 运行时动态自注册
 
-- `POST /api/v1/plugins/register`（须通过 Core 默认全拦截 Bearer 鉴权）：请求体仅允许 `{ "ospVersion": "1", "id", "name", "baseUrl", "token"?, "skillsDir"?, "ttlSeconds"?: 30 }`，**显式拒绝 `mode` 与 `command` 字段**（防止借注册接口触发子进程命令执行），并强制校验 `ospVersion === "1"`。
-- SSRF 防护：`baseUrl` 默认仅允许回环地址（`127.0.0.1`、`localhost`、`::1`）；远程主机须先在 `settings.json` 的 `allowedRemotePluginHosts` 白名单中显式配置。
+- `POST /api/v1/plugins/register`（须通过 Core 默认全拦截 Bearer 鉴权）：请求体仅允许 `{ "ospVersion": "1", "id", "name", "baseUrl", "token"?, "skillsDir"?, "skills"?, "ttlSeconds"?: 30 }`（`skills` 为可选内联 `[{ "name", "markdown" }]` 数组），**显式拒绝 `mode` 与 `command` 字段**（防止借注册接口触发子进程命令执行），强制校验 `ospVersion === "1"`；若 `id` 与已注册内置或同名插件冲突，则返回 HTTP `409` `{ "ok": false, "errorCode": "PLUGIN_ID_CONFLICT", "error": "..." }`。
+- **远端 Skill 路径隔离**：非回环 `http-provider` 返回或注册的 `skillsDir` 会被 Core 忽略（严禁将远端路径当作 Core 宿主机本地目录读取），远端服务须通过内联 `skills` 字段下发 Skill（本机 `plugins.json` 显式配置的本地 `skillsDir` 仍可生效）。
+- **可选宿主唤醒通知（`POST /host-resume`）**：外部 `spawn-provider` / `http-provider` 可选实现 `POST /host-resume`（请求体 `{ "reason": "wake" | "network_shift" }`），供 Core 在系统休眠唤醒或切网后通知插件自愈；未实现时返回 `404`/`405` 将被 Core 静默忽略。
+- SSRF 防护：`baseUrl` 默认仅允许回环地址（`127.0.0.1`、`localhost`、`::1`）；远程主机须先在 `settings.json` 的 `allowedRemotePluginHosts` 白名单中显式配置（Core 通过 `SettingsStore.onChange` 实时刷新白名单并保留未知扩展字段）。
 - 宿主须在 `ttlSeconds / 2` 内重发保活请求，超时未续租时 Core 自动下线该 Provider 下全部设备；`DELETE /api/v1/plugins/:id` 优雅注销。
 
 ### 6.3 进程内设备插件导出签名

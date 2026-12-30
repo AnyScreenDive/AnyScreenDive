@@ -8,13 +8,35 @@ import {
   OSP_TOKEN_ENV,
   PARENT_WATCHDOG_ENV,
   SpawnReadyLineSchema,
+  type DeviceDTO,
+  type DeviceId,
+  type DeviceInputEvent,
+  type DeviceInputResponse,
+  type DeviceLeaseRequest,
+  type DeviceLeaseResponse,
+  type DeviceScreenshotResponse,
+  type GenerationId,
+  type HostResumeEvent,
   type LoadedPluginStatus,
+  type OspCallOptions,
+  type OspManifest,
+  type OspStreamSession,
+  type OspStreamSink,
+  type PluginId,
   type SpawnProviderManifest,
+  type ToolCallRequest,
+  type ToolCallResponse,
+  type ToolkitSpec,
 } from "@anyscreendive/protocol";
 import { type CoreLogger } from "../shared/utils.ts";
 import { buildLoopbackSafeEnv } from "../llm/stream-fetch.ts";
 import { HttpOspPluginAdapter } from "./http-provider-adapter.ts";
-import type { PluginLifecycleHooks } from "./types.ts";
+import {
+  DEVICE_NOT_READY_ERROR_CODE,
+  OspHttpError,
+  type DeviceDriverPort,
+  type PluginLifecycleHooks,
+} from "./types.ts";
 
 const LOG_MAX_BYTES = 5 * 1024 * 1024;
 const CRASH_WINDOW_MS = 5 * 60 * 1000;
@@ -35,6 +57,22 @@ const BASE_ENV_ALLOWLIST = [
   "SystemRoot",
   "WINDIR",
 ] as const;
+
+type SupervisorState =
+  | { readonly phase: "stopped"; readonly lastError?: string }
+  | { readonly phase: "starting"; readonly child: ResultPromise }
+  | {
+      readonly phase: "ready";
+      readonly child: ResultPromise;
+      readonly adapter: HttpOspPluginAdapter;
+      readonly stableTimer: ReturnType<typeof setTimeout>;
+    }
+  | {
+      readonly phase: "restarting";
+      readonly restartTimer: ReturnType<typeof setTimeout>;
+      readonly lastError: string;
+    }
+  | { readonly phase: "failed"; readonly lastError: string };
 
 export async function verifyTrustedPluginPath(
   pluginDir: string,
@@ -123,6 +161,20 @@ function killProcessTree(pid: number, signal: NodeJS.Signals): Promise<void> {
   });
 }
 
+function phaseToPluginStatus(phase: SupervisorState["phase"]): LoadedPluginStatus {
+  switch (phase) {
+    case "ready":
+      return "healthy";
+    case "starting":
+    case "restarting":
+      return "degraded";
+    case "failed":
+      return "failed";
+    case "stopped":
+      return "stopped";
+  }
+}
+
 export interface SpawnSupervisorOptions {
   readonly manifest: SpawnProviderManifest;
   readonly pluginDir: string;
@@ -133,50 +185,119 @@ export interface SpawnSupervisorOptions {
 }
 
 /**
- * Supervises a single trusted `spawn-provider` OSP v1 child process:
- * dedicated loopback token, `stdin` EOF watchdog, `{"osp":"ready","port":N}`
- * handshake, rotating 5 MiB x 2 logs, and 1s->60s crash backoff (5 in 5m => failed).
+ * Supervises a trusted `spawn-provider` child and implements `DeviceDriverPort`
+ * directly so callers always route through the latest active port/token adapter
+ * after crash-restarts without leaking prior `undici.Agent` instances.
  */
-export class SpawnSupervisor {
+export class SpawnSupervisor implements DeviceDriverPort {
+  readonly pluginId: PluginId;
+  readonly providerKind = "spawn-provider" as const;
+  readonly isLoopback = true;
+
   private readonly opts: SpawnSupervisorOptions;
   private readonly logWriter: RotatingLogWriter;
-  private child: ResultPromise | null = null;
-  private adapter: HttpOspPluginAdapter | null = null;
-  private status: LoadedPluginStatus = "stopped";
-  private lastError: string | undefined;
-  private stopping = false;
+  private state: SupervisorState = { phase: "stopped" };
   private crashTimestamps: number[] = [];
-  private restartTimer: ReturnType<typeof setTimeout> | null = null;
-  private stableTimer: ReturnType<typeof setTimeout> | null = null;
+  private hadReadyOnce = false;
 
   constructor(opts: SpawnSupervisorOptions) {
     this.opts = opts;
+    this.pluginId = opts.manifest.id;
     this.logWriter = new RotatingLogWriter(opts.logFile);
   }
 
   getStatus(): { status: LoadedPluginStatus; lastError?: string } {
-    return { status: this.status, lastError: this.lastError };
+    const lastError =
+      this.state.phase === "restarting" || this.state.phase === "failed" || this.state.phase === "stopped"
+        ? this.state.lastError
+        : undefined;
+    return { status: phaseToPluginStatus(this.state.phase), lastError };
   }
 
   getAdapter(): HttpOspPluginAdapter | null {
-    return this.adapter;
+    return this.state.phase === "ready" ? this.state.adapter : null;
   }
 
-  async start(): Promise<HttpOspPluginAdapter> {
-    this.stopping = false;
+  private transition(next: SupervisorState): void {
+    this.state = next;
+    const { status, lastError } = this.getStatus();
+    this.opts.hooks?.onPluginStatusChanged?.(this.pluginId, status, lastError);
+  }
+
+  private requireAdapter(): HttpOspPluginAdapter {
+    if (this.state.phase === "ready") return this.state.adapter;
+    throw new OspHttpError({
+      status: 503,
+      errorCode: DEVICE_NOT_READY_ERROR_CODE,
+      message: `spawn-provider '${this.pluginId}' is not ready (phase=${this.state.phase})`,
+    });
+  }
+
+  async start(): Promise<void> {
+    if (this.state.phase === "ready" || this.state.phase === "starting") return;
     await verifyTrustedPluginPath(this.opts.pluginDir, this.opts.manifestFile);
     await this.logWriter.open();
-    return this.spawnAndHandshake();
+    await this.spawnAndHandshake();
   }
 
-  private setStatus(status: LoadedPluginStatus, error?: string): void {
-    this.status = status;
-    this.lastError = error;
-    this.opts.hooks?.onPluginStatusChanged?.(this.opts.manifest.id, status, error);
+  // DeviceDriverPort forwarding to the currently active HttpOspPluginAdapter
+  async getManifest(options?: OspCallOptions): Promise<OspManifest> {
+    return this.requireAdapter().getManifest(options);
+  }
+  async listDevices(options?: OspCallOptions): Promise<DeviceDTO[]> {
+    return this.requireAdapter().listDevices(options);
+  }
+  async lease(deviceId: DeviceId, req: DeviceLeaseRequest, options?: OspCallOptions): Promise<DeviceLeaseResponse> {
+    return this.requireAdapter().lease(deviceId, req, options);
+  }
+  async releaseLease(deviceId: DeviceId, options?: OspCallOptions): Promise<void> {
+    return this.requireAdapter().releaseLease(deviceId, options);
+  }
+  async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
+    return this.requireAdapter().screenshot(deviceId, options);
+  }
+  async createDevice(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO> {
+    return this.requireAdapter().createDevice(config, options);
+  }
+  async deleteDevice(deviceId: DeviceId, options?: OspCallOptions): Promise<void> {
+    return this.requireAdapter().deleteDevice(deviceId, options);
+  }
+  async sendInput(
+    deviceId: DeviceId,
+    events: DeviceInputEvent[],
+    expectedGeneration?: GenerationId,
+    options?: OspCallOptions,
+  ): Promise<DeviceInputResponse> {
+    return this.requireAdapter().sendInput(deviceId, events, expectedGeneration, options);
+  }
+  async listTools(deviceId: DeviceId, options?: OspCallOptions): Promise<ToolkitSpec[]> {
+    return this.requireAdapter().listTools(deviceId, options);
+  }
+  async callTool(
+    deviceId: DeviceId,
+    toolkitId: string,
+    toolName: string,
+    req: ToolCallRequest,
+    options?: OspCallOptions,
+  ): Promise<ToolCallResponse> {
+    return this.requireAdapter().callTool(deviceId, toolkitId, toolName, req, options);
+  }
+  async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
+    return this.requireAdapter().openStream(deviceId, sink, options);
+  }
+  async notifyHostResume(ev: HostResumeEvent): Promise<void> {
+    if (this.state.phase === "ready") {
+      await this.state.adapter.notifyHostResume(ev);
+    }
   }
 
-  private async spawnAndHandshake(): Promise<HttpOspPluginAdapter> {
+  private async spawnAndHandshake(): Promise<void> {
     const { manifest, pluginDir, logger, hooks } = this.opts;
+    if (this.state.phase === "ready") {
+      clearTimeout(this.state.stableTimer);
+      await this.state.adapter.stop().catch(() => {});
+    }
+
     const commandPath = path.resolve(pluginDir, manifest.command);
     if (process.platform === "win32" && !commandPath.toLowerCase().endsWith(".exe")) {
       throw new Error(`spawn-provider command on Windows must be .exe: ${manifest.command}`);
@@ -195,7 +316,7 @@ export class SpawnSupervisor {
       buffer: false,
       detached: process.platform !== "win32",
     });
-    this.child = proc;
+    this.transition({ phase: "starting", child: proc });
 
     const pid = proc.pid;
     if (pid) {
@@ -206,7 +327,7 @@ export class SpawnSupervisor {
       await hooks?.onChildSpawned?.({
         pid,
         pgid: process.platform !== "win32" ? pid : null,
-        startToken: `${Date.now()}`,
+        startToken: "",
         cmdHash,
         kind: "spawn-provider",
         pluginId: manifest.id,
@@ -215,46 +336,63 @@ export class SpawnSupervisor {
 
     proc.stderr?.on("data", (chunk: Buffer) => this.logWriter.write(chunk));
 
-    const readyPort = await this.awaitReadyLine(proc, manifest.readyTimeoutMs);
-    const baseUrl = `http://127.0.0.1:${readyPort}`;
+    let readyPort: number;
+    try {
+      readyPort = await this.awaitReadyLine(proc, manifest.readyTimeoutMs);
+    } catch (err) {
+      await this.terminateChild(proc);
+      if (this.state.phase === "starting" && this.state.child === proc) {
+        this.transition({ phase: "stopped", lastError: err instanceof Error ? err.message : String(err) });
+      }
+      throw err;
+    }
+
     const adapter = new HttpOspPluginAdapter({
       pluginId: manifest.id,
       providerKind: "spawn-provider",
-      baseUrl,
+      baseUrl: `http://127.0.0.1:${readyPort}`,
       token,
     });
     try {
       await adapter.getManifest({ signal: AbortSignal.timeout(3_000) });
     } catch (err) {
       await this.terminateChild(proc);
-      await adapter.stop();
+      await adapter.stop().catch(() => {});
+      if (this.state.phase === "starting" && this.state.child === proc) {
+        this.transition({ phase: "stopped", lastError: err instanceof Error ? err.message : String(err) });
+      }
       throw err;
     }
 
-    this.adapter = adapter;
-    this.setStatus("healthy");
-    this.stableTimer = setTimeout(() => {
+    if (this.state.phase === "stopped" || (this.state.phase === "starting" && this.state.child !== proc)) {
+      await adapter.stop().catch(() => {});
+      await this.terminateChild(proc);
+      return;
+    }
+
+    const stableTimer = setTimeout(() => {
       this.crashTimestamps = [];
     }, STABLE_RESET_MS);
-    this.stableTimer.unref?.();
+    stableTimer.unref?.();
+
+    const isRestart = this.hadReadyOnce;
+    this.hadReadyOnce = true;
+    this.transition({ phase: "ready", child: proc, adapter, stableTimer });
+    if (isRestart) {
+      this.opts.hooks?.onReadyAfterRestart?.(this.pluginId);
+    }
 
     void proc.then(async (result) => {
-      if (this.stableTimer) {
-        clearTimeout(this.stableTimer);
-        this.stableTimer = null;
-      }
       if (pid) await hooks?.onChildExited?.(pid);
-      if (this.child === proc) this.child = null;
-      if (this.stopping) {
-        this.setStatus("stopped");
+      if (this.state.phase !== "ready" || this.state.child !== proc) {
         return;
       }
+      clearTimeout(this.state.stableTimer);
+      await this.state.adapter.stop().catch(() => {});
       const errMsg = `spawn-provider '${manifest.id}' exited (code=${String(result.exitCode)}, signal=${String(result.signal)})`;
       logger.warn(errMsg);
       this.scheduleRestart(errMsg);
     });
-
-    return adapter;
   }
 
   private awaitReadyLine(proc: ResultPromise, timeoutMs: number): Promise<number> {
@@ -264,7 +402,7 @@ export class SpawnSupervisor {
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        reject(new Error(`spawn-provider '${this.opts.manifest.id}' did not emit ready line within ${timeoutMs}ms`));
+        reject(new Error(`spawn-provider '${this.pluginId}' did not emit ready line within ${timeoutMs}ms`));
         void this.terminateChild(proc);
       }, timeoutMs);
       timer.unref?.();
@@ -298,7 +436,7 @@ export class SpawnSupervisor {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        reject(new Error(`spawn-provider '${this.opts.manifest.id}' exited before ready handshake`));
+        reject(new Error(`spawn-provider '${this.pluginId}' exited before ready handshake`));
       });
     });
   }
@@ -308,22 +446,22 @@ export class SpawnSupervisor {
     this.crashTimestamps = this.crashTimestamps.filter((ts) => now - ts <= CRASH_WINDOW_MS);
     this.crashTimestamps.push(now);
     if (this.crashTimestamps.length >= CRASH_MAX_COUNT) {
-      this.setStatus("failed", `${reason} (max crashes reached)`);
-      this.opts.logger.error(`Plugin '${this.opts.manifest.id}' marked failed after ${CRASH_MAX_COUNT} crashes in 5m`);
+      this.transition({ phase: "failed", lastError: `${reason} (max crashes reached)` });
+      this.opts.logger.error(`Plugin '${this.pluginId}' marked failed after ${CRASH_MAX_COUNT} crashes in 5m`);
       return;
     }
     const backoffMs = Math.min(60_000, 1_000 * 2 ** (this.crashTimestamps.length - 1));
-    this.setStatus("degraded", reason);
-    this.restartTimer = setTimeout(() => {
-      this.restartTimer = null;
-      if (this.stopping) return;
+    const restartTimer = setTimeout(() => {
+      if (this.state.phase !== "restarting") return;
       void this.spawnAndHandshake().catch((err) => {
+        if (this.state.phase === "stopped") return;
         const msg = err instanceof Error ? err.message : String(err);
-        this.opts.logger.error(`Restart failed for '${this.opts.manifest.id}': ${msg}`);
+        this.opts.logger.error(`Restart failed for '${this.pluginId}': ${msg}`);
         this.scheduleRestart(msg);
       });
     }, backoffMs);
-    this.restartTimer.unref?.();
+    restartTimer.unref?.();
+    this.transition({ phase: "restarting", restartTimer, lastError: reason });
   }
 
   private async terminateChild(proc: ResultPromise): Promise<void> {
@@ -354,23 +492,18 @@ export class SpawnSupervisor {
   }
 
   async stop(): Promise<void> {
-    this.stopping = true;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-    if (this.stableTimer) {
-      clearTimeout(this.stableTimer);
-      this.stableTimer = null;
-    }
-    await this.adapter?.stop();
-    this.adapter = null;
-    const proc = this.child;
-    this.child = null;
-    if (proc) {
-      await this.terminateChild(proc);
+    const prev = this.state;
+    if (prev.phase === "stopped") return;
+    this.transition({ phase: "stopped" });
+    if (prev.phase === "restarting") {
+      clearTimeout(prev.restartTimer);
+    } else if (prev.phase === "ready") {
+      clearTimeout(prev.stableTimer);
+      await prev.adapter.stop().catch(() => {});
+      await this.terminateChild(prev.child);
+    } else if (prev.phase === "starting") {
+      await this.terminateChild(prev.child);
     }
     this.logWriter.close();
-    this.setStatus("stopped");
   }
 }

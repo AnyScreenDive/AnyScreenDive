@@ -1,7 +1,8 @@
 export type WorkbenchRoute =
   | { readonly page: "devices" }
-  | { readonly page: "device"; readonly pluginId: string; readonly deviceId: string }
+  | { readonly page: "device"; readonly pluginId: string; readonly deviceId: string; readonly sessionId?: string }
   | { readonly page: "history"; readonly sessionId?: string }
+  | { readonly page: "skills" }
   | { readonly page: "reports"; readonly reportId?: string }
   | { readonly page: "settings" };
 
@@ -13,10 +14,12 @@ export function parseHashRoute(hash: string): WorkbenchRoute {
 
   if (segments[0] === "devices" && segments.length >= 3) {
     try {
+      const sessionId = params.get("sessionId") ?? undefined;
       return {
         page: "device",
         pluginId: decodeURIComponent(segments[1]),
         deviceId: decodeURIComponent(segments[2]),
+        ...(sessionId ? { sessionId } : {}),
       };
     } catch {
       return { page: "devices" };
@@ -24,6 +27,9 @@ export function parseHashRoute(hash: string): WorkbenchRoute {
   }
   if (segments[0] === "history") {
     return { page: "history", sessionId: params.get("sessionId") ?? undefined };
+  }
+  if (segments[0] === "skills") {
+    return { page: "skills" };
   }
   if (segments[0] === "reports") {
     return { page: "reports", reportId: params.get("reportId") ?? undefined };
@@ -38,10 +44,14 @@ export function formatHashRoute(route: WorkbenchRoute): string {
   switch (route.page) {
     case "devices":
       return "#/devices";
-    case "device":
-      return `#/devices/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.deviceId)}`;
+    case "device": {
+      const base = `#/devices/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.deviceId)}`;
+      return route.sessionId ? `${base}?sessionId=${encodeURIComponent(route.sessionId)}` : base;
+    }
     case "history":
       return route.sessionId ? `#/history?sessionId=${encodeURIComponent(route.sessionId)}` : "#/history";
+    case "skills":
+      return "#/skills";
     case "reports":
       return route.reportId ? `#/reports?reportId=${encodeURIComponent(route.reportId)}` : "#/reports";
     case "settings":

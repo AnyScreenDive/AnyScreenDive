@@ -80,6 +80,64 @@ test("dirty-rect late joiner replays full REFRESH batch + delta, while synced vi
   assert.equal(resized.effects.every((e) => e.type === "send" && e.packet[0] === 0x81), true);
 });
 
+test("upstream_reset clears caches while preserving all viewers in awaiting", () => {
+  let state = createInitialStreamHubState();
+  state = pushFrame(state, encodeSessionPacket(1280, 720), 0).nextState;
+  state = pushFrame(state, encodeFramePacket("jpeg", 1, new Uint8Array([0xff, 0xd8])), 1).nextState;
+  state = reduceStreamHubState(state, { type: "viewer_joined", viewerId: "v1", bufferedAmount: 0, nowMs: 2 }).nextState;
+  state = reduceStreamHubState(state, { type: "viewer_joined", viewerId: "v2", bufferedAmount: 0, nowMs: 3 }).nextState;
+  assert.equal(state.viewers.v1.gate.phase, "synced");
+  assert.equal(state.viewers.v2.gate.phase, "synced");
+
+  const reset = reduceStreamHubState(state, { type: "upstream_reset" });
+  assert.equal(reset.nextState.width, 0);
+  assert.equal(reset.nextState.height, 0);
+  assert.equal(reset.nextState.latestJpegPacket, null);
+  assert.equal(reset.nextState.tileLog.length, 0);
+  assert.deepEqual(Object.keys(reset.nextState.viewers).sort(), ["v1", "v2"]);
+  assert.equal(reset.nextState.viewers.v1.gate.phase, "awaiting");
+  assert.equal(reset.nextState.viewers.v2.gate.phase, "awaiting");
+});
+
+test("JPEG stream enforces 512KiB/128KiB hysteresis before resuming awaiting viewer", () => {
+  let state = createInitialStreamHubState();
+  const jpeg = encodeFramePacket("jpeg", 1, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+  state = reduceStreamHubState(state, { type: "viewer_joined", viewerId: "j1", bufferedAmount: 0, nowMs: 0 }).nextState;
+  state = pushFrame(state, jpeg, 10).nextState;
+  assert.equal(state.viewers.j1.gate.phase, "synced");
+
+  // Exceed high-water -> drop JPEG and enter awaiting
+  state = reduceStreamHubState(state, {
+    type: "viewer_buffer",
+    viewerId: "j1",
+    bufferedAmount: STREAM_LIMITS.HIGH_WATER_BYTES + 10,
+    nowMs: 20,
+  }).nextState;
+  assert.equal(state.viewers.j1.gate.phase, "awaiting");
+
+  // Still above low-water (300 KiB) -> MUST stay awaiting and drop JPEG
+  state = reduceStreamHubState(state, {
+    type: "viewer_buffer",
+    viewerId: "j1",
+    bufferedAmount: 300 * 1024,
+    nowMs: 30,
+  }).nextState;
+  const droppedMid = pushFrame(state, jpeg, 40);
+  assert.equal(droppedMid.effects.length, 0);
+  assert.equal(droppedMid.nextState.viewers.j1.gate.phase, "awaiting");
+
+  // Drain to <= 128 KiB -> resumes and clears awaiting
+  state = reduceStreamHubState(droppedMid.nextState, {
+    type: "viewer_buffer",
+    viewerId: "j1",
+    bufferedAmount: STREAM_LIMITS.LOW_WATER_BYTES,
+    nowMs: 50,
+  }).nextState;
+  const resumed = pushFrame(state, jpeg, 60);
+  assert.equal(resumed.effects.length, 1);
+  assert.equal(resumed.nextState.viewers.j1.gate.phase, "synced");
+});
+
 test("tileLog truncation triggers awaiting + throttled request_keyframe", () => {
   let state = createInitialStreamHubState();
   state = pushFrame(state, encodeSessionPacket(800, 600), 0).nextState;

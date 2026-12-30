@@ -2,6 +2,7 @@
   "name": "@anyscreendive/workbench",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
@@ -10,14 +11,19 @@
   },
   "dependencies": {
     "@anyscreendive/protocol": "file:../../packages/protocol",
-    "@base-ui/react": "^1.0.0",
+    "@assistant-ui/react": "^0.15.46",
+    "@base-ui/react": "^1.10.0",
     "@tanstack/react-virtual": "^3.13.0",
+    "fast-json-patch": "^3.2.1",
     "i18next": "^25.0.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-i18next": "^15.5.0",
+    "react-markdown": "^10.1.0",
+    "react-textarea-autosize": "^8.5.9",
     "reconnecting-websocket": "^4.4.0",
+    "remark-gfm": "^4.0.1",
     "sonner": "^2.0.3",
     "zustand": "^5.0.5"
   },

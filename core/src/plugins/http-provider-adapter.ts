@@ -21,6 +21,7 @@ import {
   type DeviceLeaseResponse,
   type DeviceScreenshotResponse,
   type GenerationId,
+  type HostResumeEvent,
   type OspCallOptions,
   type OspManifest,
   type OspStreamSession,
@@ -68,7 +69,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   readonly isLoopback: boolean;
   private readonly token: string | null;
   private readonly agent: Agent;
-  private readonly activeSessions = new Set<OspStreamSession>();
+  private readonly activeSessions = new Map<OspStreamSession, OspStreamSink>();
 
   constructor(opts: HttpOspPluginAdapterOptions) {
     this.pluginId = opts.pluginId;
@@ -261,6 +262,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   ): Promise<OspStreamSession> {
     const wsUrl = toWsUrl(`${this.baseUrl}/`, `devices/${encodeURIComponent(deviceId)}/stream`);
     let closed = false;
+    let initialOpened = false;
     let ws: WebSocket | null = null;
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -278,6 +280,13 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       }
     };
 
+    let resolveInitial: (() => void) | null = null;
+    let rejectInitial: ((err: Error) => void) | null = null;
+    const initialOpenPromise = new Promise<void>((resolve, reject) => {
+      resolveInitial = resolve;
+      rejectInitial = reject;
+    });
+
     const connect = () => {
       if (closed || options?.signal?.aborted) return;
       const socket = new WebSocket(wsUrl, {
@@ -289,6 +298,12 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       socket.on("open", () => {
         missedPongs = 0;
         reconnectAttempt = 0;
+        if (!initialOpened) {
+          initialOpened = true;
+          resolveInitial?.();
+          resolveInitial = null;
+          rejectInitial = null;
+        }
         pingTimer = setInterval(() => {
           if (socket.readyState !== WebSocket.OPEN) return;
           if (missedPongs >= WS_MAX_MISSED_PONGS) {
@@ -323,24 +338,53 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         } catch {}
       });
 
-      socket.on("close", () => {
+      socket.on("close", (code, reasonBuf) => {
         if (pingTimer) {
           clearInterval(pingTimer);
           pingTimer = null;
         }
         if (ws === socket) ws = null;
+        if (!initialOpened) {
+          const reject = rejectInitial;
+          resolveInitial = null;
+          rejectInitial = null;
+          if (reject) {
+            const msg = reasonBuf?.toString() || `WebSocket closed before open (code=${code})`;
+            reject(new Error(`OSP stream '${this.pluginId}:${deviceId}' handshake failed: ${msg}`));
+          }
+          return;
+        }
         if (closed || options?.signal?.aborted) return;
         reconnectAttempt += 1;
         reconnectTimer = setTimeout(connect, jitteredBackoffMs(reconnectAttempt));
         reconnectTimer.unref?.();
       });
 
-      socket.on("error", () => {
-        // Error is followed by close; reconnect handles recovery.
+      socket.on("error", (err) => {
+        if (!initialOpened && rejectInitial) {
+          const reject = rejectInitial;
+          resolveInitial = null;
+          rejectInitial = null;
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
       });
     };
 
-    connect();
+    const closeInternal = async (notifySink: boolean, code = 1000, reason = "stream closed") => {
+      if (closed) return;
+      closed = true;
+      clearTimers();
+      options?.signal?.removeEventListener("abort", onAbort);
+      this.activeSessions.delete(session);
+      const socket = ws;
+      ws = null;
+      if (socket && socket.readyState !== WebSocket.CLOSED) {
+        socket.terminate();
+      }
+      if (notifySink) {
+        sink.close(code, reason);
+      }
+    };
 
     const session: OspStreamSession = {
       handleInput: async (event, opts) => {
@@ -367,32 +411,50 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
           ws.send(JSON.stringify({ type: "request_keyframe" }));
         }
       },
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        clearTimers();
-        options?.signal?.removeEventListener("abort", onAbort);
-        this.activeSessions.delete(session);
-        const socket = ws;
-        ws = null;
-        if (socket && socket.readyState !== WebSocket.CLOSED) {
-          socket.terminate();
-        }
-      },
+      close: () => closeInternal(false),
     };
 
     const onAbort = () => {
-      void session.close();
-      sink.close(1000, "aborted");
+      if (!initialOpened && rejectInitial) {
+        const reject = rejectInitial;
+        resolveInitial = null;
+        rejectInitial = null;
+        reject(options?.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+      }
+      void closeInternal(true, 1000, "aborted");
     };
     options?.signal?.addEventListener("abort", onAbort, { once: true });
-    this.activeSessions.add(session);
-    return session;
+    this.activeSessions.set(session, sink);
+    connect();
+
+    try {
+      await initialOpenPromise;
+      return session;
+    } catch (err) {
+      await closeInternal(false);
+      throw err;
+    }
+  }
+
+  async notifyHostResume(ev: HostResumeEvent): Promise<void> {
+    try {
+      await this.requestJson("POST", "host-resume", { reason: ev.reason }, {
+        signal: AbortSignal.timeout(3_000),
+      });
+    } catch {
+      // Optional OSP endpoint: swallow 404/405/network errors.
+    }
   }
 
   async stop(): Promise<void> {
-    await Promise.allSettled([...this.activeSessions].map((s) => s.close()));
+    const entries = [...this.activeSessions.entries()];
     this.activeSessions.clear();
+    await Promise.allSettled(
+      entries.map(async ([session, sink]) => {
+        await session.close();
+        sink.close(1000, "adapter stopped");
+      }),
+    );
     await this.agent.close();
   }
 }

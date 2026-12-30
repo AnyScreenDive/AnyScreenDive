@@ -66,9 +66,18 @@ export interface RfbClientOptions {
   onClose: (error?: Error) => void;
 }
 
-type ConnectionState =
-  | { status: "idle" }
+type ResizeSyncState =
+  | { kind: "none" }
+  | { kind: "awaiting-client"; width: number; height: number };
+
+type DesktopExtensionState =
+  | { supported: false }
+  | { supported: true; screens: RfbScreenInfo[]; autoResizeAttempted: boolean };
+
+type RfbLifecycleState =
+  | { status: "disconnected" }
   | { status: "connecting"; socket: Socket }
+  | { status: "handshaking"; socket: Socket }
   | {
       status: "ready";
       socket: Socket;
@@ -77,8 +86,11 @@ type ConnectionState =
       desktopName: string;
       refreshPending: boolean;
       awaitingInitial: boolean;
+      ext: DesktopExtensionState;
+      pendingResize: ResizeSyncState;
     }
-  | { status: "closed" };
+  | { status: "closing"; socket: Socket; notified: boolean }
+  | { status: "closed"; notified: boolean };
 
 export class RfbClient {
   private readonly opts: RfbClientOptions;
@@ -86,16 +98,13 @@ export class RfbClient {
   private readonly zlib = new PersistentZlibStreams();
   private readonly abortController = new AbortController();
   private readonly writeQueue = new PQueue({ concurrency: 1 });
-  private state: ConnectionState = { status: "idle" };
+  private state: RfbLifecycleState = { status: "disconnected" };
   private buttonMask = 0;
-  private supportsExtendedDesktopSize = false;
-  private screens: RfbScreenInfo[] = [];
-  private autoResizeAttempted = false;
-  private pendingClientResizeTarget: { width: number; height: number } | null = null;
-  private readyPromise: Promise<void> | null = null;
-  private resolveReady: (() => void) | null = null;
-  private rejectReady: ((err: Error) => void) | null = null;
-  private closedNotified = false;
+  private readyDeferred: {
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (err: Error) => void;
+  } | null = null;
 
   constructor(opts: RfbClientOptions) {
     this.opts = opts;
@@ -114,11 +123,11 @@ export class RfbClient {
   }
 
   get canResizeDesktop(): boolean {
-    return this.supportsExtendedDesktopSize && !this.opts.viewOnly;
+    return this.state.status === "ready" && this.state.ext.supported && !this.opts.viewOnly;
   }
 
   async connect(signal?: AbortSignal): Promise<{ width: number; height: number; desktopName: string }> {
-    if (this.state.status !== "idle") {
+    if (this.state.status !== "disconnected") {
       throw new Error(`RfbClient already in state "${this.state.status}"`);
     }
     if (!isLoopbackHost(this.opts.host) && !this.opts.securityHint?.toLowerCase().includes("ssh")) {
@@ -134,10 +143,13 @@ export class RfbClient {
 
     const socket = new Socket();
     this.state = { status: "connecting", socket };
-    this.readyPromise = new Promise<void>((resolve, reject) => {
-      this.resolveReady = resolve;
-      this.rejectReady = reject;
+    let resolveReady!: () => void;
+    let rejectReady!: (err: Error) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
     });
+    this.readyDeferred = { promise, resolve: resolveReady, reject: rejectReady };
 
     socket.setNoDelay(true);
     socket.on("data", (chunk: Buffer) => this.queue.append(chunk));
@@ -159,6 +171,7 @@ export class RfbClient {
         socket.connect(this.opts.port, this.opts.host);
       });
 
+      this.state = { status: "handshaking", socket };
       const init = await this.performHandshake(socket, connectSignal);
       this.state = {
         status: "ready",
@@ -168,10 +181,11 @@ export class RfbClient {
         desktopName: init.desktopName,
         refreshPending: true,
         awaitingInitial: true,
+        ext: { supported: false },
+        pendingResize: { kind: "none" },
       };
-      this.resolveReady?.();
-      this.resolveReady = null;
-      this.rejectReady = null;
+      this.readyDeferred.resolve();
+      this.readyDeferred = null;
 
       socket.write(encodePixelFormatMessage());
       socket.write(
@@ -308,11 +322,14 @@ export class RfbClient {
         const screenBytes = await this.queue.readExact(numScreens * 16, signal);
         const body = Buffer.concat([numScreensBuf, screenBytes]);
         const ext = parseExtendedDesktopSizeBody(x, y, w, h, body);
-        this.supportsExtendedDesktopSize = true;
         sawExtDesktopSize = true;
+        if (this.state.status !== "ready") continue;
+
+        const prevAutoResize = this.state.ext.supported ? this.state.ext.autoResizeAttempted : false;
+        this.state.ext = { supported: true, screens: ext.screens, autoResizeAttempted: prevAutoResize };
 
         if (ext.status !== 0) {
-          this.pendingClientResizeTarget = null;
+          this.state.pendingResize = { kind: "none" };
           this.opts.logger.warn(
             `RFB ExtendedDesktopSize rejected (reason=${ext.reason}, status=${ext.status}, requested=${w}x${h})`,
           );
@@ -321,37 +338,34 @@ export class RfbClient {
         if (ext.width === 0 || ext.height === 0 || ext.width > MAX_RECT_DIM || ext.height > MAX_RECT_DIM) {
           throw new Error(`Invalid ExtendedDesktopSize dimensions: ${ext.width}x${ext.height}`);
         }
-        this.screens = ext.screens;
 
-        const target = this.pendingClientResizeTarget;
-        const matchesTarget = target !== null && ext.width === target.width && ext.height === target.height;
-        const isClientResize = matchesTarget || (target !== null && ext.reason === 1);
-        const sizeChanged =
-          this.state.status === "ready" && (ext.width !== this.state.width || ext.height !== this.state.height);
+        const pending = this.state.pendingResize;
+        const matchesTarget =
+          pending.kind === "awaiting-client" && ext.width === pending.width && ext.height === pending.height;
+        const isClientResize = matchesTarget || (pending.kind === "awaiting-client" && ext.reason === 1);
+        const sizeChanged = ext.width !== this.state.width || ext.height !== this.state.height;
 
         // TigerVNC often echoes reason=0 with the old size before reason=1 with the new size.
         // Only emit 0x80 when the size actually changes or the response matches our pending resize.
         if (isClientResize || sizeChanged) {
-          if (isClientResize) this.pendingClientResizeTarget = null;
+          if (isClientResize) this.state.pendingResize = { kind: "none" };
           rects.length = 0;
           hasCopyRect = false;
-          if (this.state.status === "ready") {
-            this.state.width = ext.width;
-            this.state.height = ext.height;
-            this.state.refreshPending = true;
-            this.state.awaitingInitial = false;
-            resized = true;
-          }
+          this.state.width = ext.width;
+          this.state.height = ext.height;
+          this.state.refreshPending = true;
+          this.state.awaitingInitial = false;
+          resized = true;
           this.opts.onResize(ext.width, ext.height, isClientResize);
         }
 
         if (
-          !this.autoResizeAttempted &&
+          !this.state.ext.autoResizeAttempted &&
           !this.opts.viewOnly &&
           this.opts.preferredWidth !== undefined &&
           this.opts.preferredHeight !== undefined
         ) {
-          this.autoResizeAttempted = true;
+          this.state.ext.autoResizeAttempted = true;
           const pref = clampDesktopSize(this.opts.preferredWidth, this.opts.preferredHeight);
           if (ext.width !== pref.width || ext.height !== pref.height) {
             void this.setDesktopSize(pref.width, pref.height, { isClientResize: false }).catch((err) => {
@@ -366,13 +380,14 @@ export class RfbClient {
         if (w === 0 || h === 0 || w > MAX_RECT_DIM || h > MAX_RECT_DIM) {
           throw new Error(`Invalid DesktopSize dimensions: ${w}x${h}`);
         }
-        const isClientResize = this.pendingClientResizeTarget !== null;
-        this.pendingClientResizeTarget = null;
         sawLegacyDesktopSize = true;
         // Drop pre-resize drawable rects from the same message so they never paint on the new canvas.
         rects.length = 0;
         hasCopyRect = false;
+        let isClientResize = false;
         if (this.state.status === "ready") {
+          isClientResize = this.state.pendingResize.kind === "awaiting-client";
+          this.state.pendingResize = { kind: "none" };
           this.state.width = w;
           this.state.height = h;
           this.state.refreshPending = true;
@@ -438,14 +453,15 @@ export class RfbClient {
 
   async waitUntilReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     if (this.state.status === "ready") return;
-    if (!this.readyPromise) throw new Error("RFB client not started");
+    const deferred = this.readyDeferred;
+    if (!deferred) throw new Error("RFB client not started");
     const waitSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       : AbortSignal.timeout(timeoutMs);
     await new Promise<void>((resolve, reject) => {
       const onAbort = () => reject(waitSignal.reason ?? new Error("RFB ready wait timed out"));
       waitSignal.addEventListener("abort", onAbort, { once: true });
-      this.readyPromise!.then(
+      deferred.promise.then(
         () => {
           waitSignal.removeEventListener("abort", onAbort);
           resolve();
@@ -550,6 +566,19 @@ export class RfbClient {
     }, signal);
   }
 
+  sendKeySym(keysym: number, action: "down" | "up" | "press" = "press", signal?: AbortSignal): Promise<void> {
+    return this.enqueueWrite((socket) => {
+      if (action === "down") {
+        socket.write(encodeKeyEvent(true, keysym));
+      } else if (action === "up") {
+        socket.write(encodeKeyEvent(false, keysym));
+      } else {
+        socket.write(encodeKeyEvent(true, keysym));
+        socket.write(encodeKeyEvent(false, keysym));
+      }
+    }, signal);
+  }
+
   sendShortcut(keysyms: readonly number[], signal?: AbortSignal): Promise<void> {
     return this.enqueueWrite((socket) => {
       for (const sym of keysyms) socket.write(encodeKeyEvent(true, sym));
@@ -583,55 +612,57 @@ export class RfbClient {
     if (opts?.signal?.aborted) {
       throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error("Resize aborted");
     }
-    if (!this.supportsExtendedDesktopSize) {
+    if (this.state.status !== "ready" || !this.state.ext.supported) {
       const reason = "RFB server does not support ExtendedDesktopSize (-308)";
       this.opts.logger.warn(reason);
       return { ok: false, width: this.width, height: this.height, reason };
     }
     await this.enqueueWrite((socket) => {
+      if (this.state.status !== "ready" || !this.state.ext.supported) return;
       if (opts?.isClientResize ?? true) {
-        this.pendingClientResizeTarget = target;
+        this.state.pendingResize = { kind: "awaiting-client", width: target.width, height: target.height };
       }
-      socket.write(encodeSetDesktopSizeMessage(target.width, target.height, this.screens));
+      socket.write(encodeSetDesktopSizeMessage(target.width, target.height, this.state.ext.screens));
     }, opts?.signal);
     return { ok: true, width: target.width, height: target.height };
   }
 
   private finishWithError(err: Error): void {
     const prev = this.state;
-    this.state = { status: "closed" };
+    const alreadyNotified = (prev.status === "closing" || prev.status === "closed") && prev.notified;
+    this.state = { status: "closed", notified: true };
     if (!this.abortController.signal.aborted) this.abortController.abort(err);
     this.zlib.dispose();
-    if (prev.status === "connecting" || prev.status === "ready") {
+    if (prev.status === "connecting" || prev.status === "handshaking" || prev.status === "ready" || prev.status === "closing") {
       prev.socket.removeAllListeners();
       prev.socket.destroy();
     }
-    if (this.rejectReady) {
-      this.rejectReady(err);
-      this.resolveReady = null;
-      this.rejectReady = null;
+    if (this.readyDeferred) {
+      this.readyDeferred.reject(err);
+      this.readyDeferred = null;
     }
-    if (!this.closedNotified) {
-      this.closedNotified = true;
+    if (!alreadyNotified) {
       this.opts.onClose(err);
     }
   }
 
   async dispose(): Promise<void> {
-    if (this.state.status === "closed") return;
+    if (this.state.status === "closed" || this.state.status === "disconnected") {
+      this.state = { status: "closed", notified: true };
+      return;
+    }
+    if (this.state.status === "closing") return;
     const prev = this.state;
-    this.state = { status: "closed" };
-    this.closedNotified = true;
+    this.state = { status: "closing", socket: prev.socket, notified: true };
     this.abortController.abort(new Error("RfbClient disposed"));
     this.writeQueue.clear();
     this.zlib.dispose();
-    if (prev.status === "connecting" || prev.status === "ready") {
-      await new Promise<void>((resolve) => {
-        prev.socket.removeAllListeners();
-        prev.socket.once("close", () => resolve());
-        prev.socket.destroy();
-        if (prev.socket.destroyed) resolve();
-      });
-    }
+    await new Promise<void>((resolve) => {
+      prev.socket.removeAllListeners();
+      prev.socket.once("close", () => resolve());
+      prev.socket.destroy();
+      if (prev.socket.destroyed) resolve();
+    });
+    this.state = { status: "closed", notified: true };
   }
 }

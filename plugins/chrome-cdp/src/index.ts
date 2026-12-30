@@ -6,6 +6,7 @@ import {
   decodeBinaryTouchPacket,
   OSP_FEATURES,
   OSP_VERSION,
+  OspPluginError,
   parseDeviceId,
   parsePluginId,
   toIsoTimestampUtc,
@@ -35,11 +36,11 @@ import {
   resolveBrowserExecutable,
   type BrowserInstanceRecord,
 } from "./browser-discovery.ts";
-import { ChromeCdpSession, OspPluginError } from "./cdp-session.ts";
+import { ChromeCdpSession } from "./cdp-session.ts";
 import { mapBinaryKeycodeToEvent } from "./input-map.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
-export { OspPluginError } from "./cdp-session.ts";
+export { OspPluginError } from "@anyscreendive/protocol";
 export {
   BrowserInstanceConfigSchema,
   BrowserInstanceStore,
@@ -62,7 +63,7 @@ export {
   urlMatchesPattern,
   WebNetworkState,
 } from "./web-network.ts";
-export { clampViewportSize, computeScreencastSize, mapBinaryKeycodeToEvent, mapDeviceInputToCdp, mapNormalizedToCssPoint } from "./input-map.ts";
+export { clampViewportSize, computeScreencastSize, mapBinaryKeycodeToEvent, mapDeviceInputToCdp, mapNormalizedToCssPoint, resolveLocateQueryCoords } from "./input-map.ts";
 export { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
 const PLUGIN_ID = parsePluginId("chrome-cdp");
@@ -76,6 +77,7 @@ function toDeviceDto(record: BrowserInstanceRecord, session: ChromeCdpSession | 
     name: record.name,
     platform: "web",
     state: leased ? "leased" : "available",
+    transportScope: "local",
     deletable: true,
     capabilities: {
       platform: "web",
@@ -111,26 +113,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
     providerKind: "in-process",
     features: [OSP_FEATURES.INSTANCE_CRUD],
     skillsDir: SKILLS_DIR,
-    instanceConfigSchema: {
-      type: "object",
-      required: [...INSTANCE_CONFIG_JSON_SCHEMA.required],
-      properties: {
-        name: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.name },
-        initialUrl: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl },
-        viewportWidth: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.viewportWidth },
-        viewportHeight: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.viewportHeight },
-        deviceScaleFactor: {
-          type: INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.type,
-          enum: [...INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.enum],
-          default: INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.default,
-          title: INSTANCE_CONFIG_JSON_SCHEMA.properties.deviceScaleFactor.title,
-        },
-        quality: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.quality },
-        headless: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.headless },
-        browserPath: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.browserPath },
-        profileDirectory: { ...INSTANCE_CONFIG_JSON_SCHEMA.properties.profileDirectory },
-      },
-    },
+    instanceConfigSchema: INSTANCE_CONFIG_JSON_SCHEMA,
   };
 
   for (const rec of await store.list()) {
@@ -141,7 +124,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
     const existing = sessions.get(deviceId);
     if (existing) return existing;
     const record = recordsById.get(deviceId);
-    if (!record) throw new OspPluginError(404, "DEVICE_NOT_FOUND", `Unknown Chrome instance: ${deviceId}`);
+    if (!record) throw new OspPluginError({ status: 404, errorCode: "DEVICE_NOT_FOUND", message: `Unknown Chrome instance: ${deviceId}` });
     const session = new ChromeCdpSession({
       record,
       logger: ctx.logger,
@@ -149,6 +132,11 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
         void store.updateLastURL(record.id, url).catch(() => {});
         const cur = recordsById.get(record.id);
         if (cur && cur.lastURL !== url) recordsById.set(record.id, { ...cur, lastURL: url });
+      },
+      onViewportChanged: async (viewportWidth, viewportHeight) => {
+        await store.updateViewport(record.id, viewportWidth, viewportHeight);
+        const cur = recordsById.get(record.id);
+        if (cur) recordsById.set(record.id, { ...cur, viewportWidth, viewportHeight });
       },
       readRuntime: () => store.readRuntime(record.id),
       writeRuntime: (rt) => store.writeRuntime(record.id, rt),
@@ -183,7 +171,10 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
           const key = issue.path.join(".") || "_";
           if (!fieldErrors[key]) fieldErrors[key] = issue.message;
         }
-        throw new OspPluginError(400, "INVALID_INSTANCE_CONFIG", "Invalid Chrome instance configuration", {
+        throw new OspPluginError({
+          status: 400,
+          errorCode: "INVALID_INSTANCE_CONFIG",
+          message: "Invalid Chrome instance configuration",
           fieldErrors,
         });
       }
@@ -204,7 +195,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
 
     async lease(deviceId: DeviceId, req: DeviceLeaseRequest): Promise<DeviceLeaseResponse> {
       if (!recordsById.has(deviceId)) {
-        throw new OspPluginError(404, "DEVICE_NOT_FOUND", `Unknown Chrome instance: ${deviceId}`);
+        throw new OspPluginError({ status: 404, errorCode: "DEVICE_NOT_FOUND", message: `Unknown Chrome instance: ${deviceId}` });
       }
       const ttlSeconds = req.ttlSeconds ?? 120;
       const existing = leases.get(deviceId);
@@ -260,6 +251,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
       const unsubscribe = session.subscribe({
         onBinaryFrame: (frame) => sink.sendBinary(frame),
         onJsonEvent: (event) => sink.sendJson(event),
+        onError: (code, reason) => sink.close(code, reason),
       });
       return {
         async handleInput(event, options) {

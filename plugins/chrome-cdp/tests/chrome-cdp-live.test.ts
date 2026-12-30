@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { decodeFrameHeader, parseGenerationId } from "@anyscreendive/protocol";
-import { createPlugin, discoverBrowserBuilds, OspPluginError } from "../src/index.ts";
+import { BrowserInstanceStore, createPlugin, discoverBrowserBuilds, OspPluginError } from "../src/index.ts";
 
 describe("chrome-cdp live headless integration", async () => {
   const builds = await discoverBrowserBuilds();
@@ -164,12 +164,23 @@ describe("chrome-cdp live headless integration", async () => {
       assert.ok(frameKinds.has("jpeg"));
       assert.ok(jsonEvents.some((e) => e.type === "generation" && typeof e.generation === "number"));
 
+      const genBeforeResize = jsonEvents
+        .filter((e) => e.type === "generation" && typeof e.generation === "number")
+        .at(-1)?.generation as number;
       const resizeRes = await plugin.sendInput(device.id, [{ type: "resize", width: 1440, height: 900 }]);
       assert.equal(resizeRes.ok, true);
+      assert.equal(resizeRes.generation, genBeforeResize + 1);
       assert.equal(clientResizeSeen, true);
+      assert.ok(jsonEvents.some((e) => e.type === "generation" && e.generation === genBeforeResize + 1));
       const resizedShot = await plugin.screenshot(device.id);
       assert.equal(resizedShot.meta?.logicalWidth, 1440);
       assert.equal(resizedShot.meta?.logicalHeight, 900);
+      const persistedList = await plugin.listDevices();
+      assert.equal(persistedList[0]?.meta?.logicalWidth, 1440);
+      assert.equal(persistedList[0]?.meta?.logicalHeight, 900);
+      const reloadedStore = await new BrowserInstanceStore(tmpDir).list();
+      assert.equal(reloadedStore[0]?.viewportWidth, 1440);
+      assert.equal(reloadedStore[0]?.viewportHeight, 900);
       await stream.close();
 
       await plugin.releaseLease(device.id);

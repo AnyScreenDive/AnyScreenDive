@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Info, WifiOff } from "lucide-react";
+import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { AlertTriangle, CheckCircle2, Info, RotateCcw, WifiOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Toaster } from "sonner";
 import { AddDeviceModal } from "./components/AddDeviceModal.tsx";
@@ -10,9 +10,52 @@ import { LogDrawer } from "./components/LogDrawer.tsx";
 import { ReportHistory } from "./components/ReportHistory.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
+import { SkillCenter } from "./components/SkillCenter.tsx";
 import { MacTooltipProvider } from "./components/ui/MacPrimitives.tsx";
 import { ControlEventSubscriber } from "./store/apiClient.ts";
 import { useWorkbenchStore } from "./store/workbenchStore.ts";
+
+class RouteErrorBoundary extends Component<
+  { resetKey: string; children: ReactNode; retryLabel: string; titleLabel: string },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[RouteErrorBoundary]", error, info.componentStack);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="flex-1 flex items-center justify-center p-6">
+        <div className="wb-card max-w-[440px] w-full p-5 flex flex-col gap-3 !border-wb-red-border">
+          <div className="flex items-center gap-2 text-wb-red font-semibold text-[14px]">
+            <AlertTriangle size={16} />
+            <span>{this.props.titleLabel}</span>
+          </div>
+          <p className="m-0 text-[12px] text-wb-muted wb-mono break-words">{this.state.error.message}</p>
+          <div>
+            <button type="button" className="wb-pill-btn is-primary is-compact" onClick={() => this.setState({ error: null })}>
+              <RotateCcw size={12} />
+              <span>{this.props.retryLabel}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
 
 export function App() {
   const { t } = useTranslation();
@@ -28,6 +71,8 @@ export function App() {
     toggleLogDrawer,
     setWsConnected,
     applyControlEventBatch,
+    addToast,
+    navigate,
   } = useWorkbenchStore();
 
   const hadConnectedRef = useRef(false);
@@ -58,17 +103,26 @@ export function App() {
         toggleLogDrawer();
       }
     };
+    const onChatToast = (e: Event) => {
+      const detail = (e as CustomEvent<{ level?: "info" | "success" | "error"; message?: string }>).detail;
+      if (detail?.message) addToast(detail.level ?? "info", detail.message);
+    };
+    const onOpenSettings = () => navigate({ page: "settings" });
     window.addEventListener("hashchange", onHash);
     window.addEventListener("popstate", onHash);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("anyscreendive:chat-toast", onChatToast);
+    window.addEventListener("anyscreendive:open-settings", onOpenSettings);
     mq?.addEventListener("change", syncSystemTheme);
     return () => {
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("popstate", onHash);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("anyscreendive:chat-toast", onChatToast);
+      window.removeEventListener("anyscreendive:open-settings", onOpenSettings);
       mq?.removeEventListener("change", syncSystemTheme);
     };
-  }, [setRouteFromHash, syncSystemTheme, toggleLogDrawer]);
+  }, [setRouteFromHash, syncSystemTheme, toggleLogDrawer, addToast, navigate]);
 
   const showSidebar = route.page !== "device";
 
@@ -87,13 +141,25 @@ export function App() {
             </div>
           )}
           <div className="flex-1 min-h-0 relative flex flex-col overflow-hidden">
-            {route.page === "devices" && <DevicesHome />}
-            {route.page === "device" && (
-              <DeviceDetail key={`${route.pluginId}:${route.deviceId}`} pluginId={route.pluginId} deviceId={route.deviceId} />
-            )}
-            {route.page === "history" && <ChatHistory initialSessionId={route.sessionId} />}
-            {route.page === "reports" && <ReportHistory initialReportId={route.reportId} />}
-            {route.page === "settings" && <SettingsView />}
+            <RouteErrorBoundary
+              resetKey={route.page === "device" ? `${route.page}:${route.pluginId}:${route.deviceId}` : route.page}
+              titleLabel={t("common.pageErrorTitle", "This view ran into an error")}
+              retryLabel={t("common.retry")}
+            >
+              {route.page === "devices" && <DevicesHome />}
+              {route.page === "device" && (
+                <DeviceDetail
+                  key={`${route.pluginId}:${route.deviceId}`}
+                  pluginId={route.pluginId}
+                  deviceId={route.deviceId}
+                  initialSessionId={route.sessionId}
+                />
+              )}
+              {route.page === "history" && <ChatHistory initialSessionId={route.sessionId} />}
+              {route.page === "skills" && <SkillCenter />}
+              {route.page === "reports" && <ReportHistory initialReportId={route.reportId} />}
+              {route.page === "settings" && <SettingsView />}
+            </RouteErrorBoundary>
           </div>
           {showSidebar && <LogDrawer />}
         </main>

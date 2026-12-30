@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import fsSync from "node:fs";
-import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Agent, request as undiciRequest } from "undici";
 import {
   APP_CONTROL_TOKEN_HEADER,
   CoreHealthResponseSchema,
@@ -60,7 +60,7 @@ function parseJsonSafe(raw: string): unknown {
   }
 }
 
-function loopbackHttpRequest(opts: {
+async function loopbackHttpRequest(opts: {
   readonly host: string;
   readonly port: number;
   readonly method: string;
@@ -69,39 +69,27 @@ function loopbackHttpRequest(opts: {
   readonly body?: string;
   readonly timeoutMs: number;
 }): Promise<HttpResult> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: opts.host,
-        port: opts.port,
-        method: opts.method,
-        path: opts.path,
-        headers: {
-          Connection: "close",
-          ...opts.headers,
-          ...(opts.body !== undefined ? { "Content-Length": String(Buffer.byteLength(opts.body)) } : {}),
-        },
-        timeout: opts.timeoutMs,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          resolve({
-            status: res.statusCode ?? 0,
-            body: Buffer.concat(chunks).toString("utf8"),
-          });
-        });
-        res.on("error", reject);
-      },
-    );
-    req.on("timeout", () => {
-      req.destroy(new Error(`Loopback request timed out after ${opts.timeoutMs}ms`));
-    });
-    req.on("error", reject);
-    if (opts.body !== undefined) req.write(opts.body);
-    req.end();
+  const agent = new Agent({
+    connections: 1,
+    connectTimeout: opts.timeoutMs,
+    headersTimeout: opts.timeoutMs,
+    bodyTimeout: opts.timeoutMs,
   });
+  try {
+    const res = await undiciRequest(`http://${opts.host}:${opts.port}${opts.path}`, {
+      method: opts.method,
+      headers: {
+        ...opts.headers,
+        ...(opts.body !== undefined ? { "content-length": String(Buffer.byteLength(opts.body)) } : {}),
+      },
+      body: opts.body,
+      dispatcher: agent,
+      signal: AbortSignal.timeout(opts.timeoutMs),
+    });
+    return { status: res.statusCode, body: await res.body.text() };
+  } finally {
+    await agent.close().catch(() => {});
+  }
 }
 
 function resolveCoreEntryCommand(): { command: string; args: string[] } {

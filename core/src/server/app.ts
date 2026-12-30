@@ -13,7 +13,7 @@ import {
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
 import type { SettingsStore } from "../config/settings.ts";
-import type { PluginRegistry } from "../plugins/registry.ts";
+import type { PluginExtensionRegistry, PluginRegistry } from "../plugins/registry.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import type { AuthCookieManager } from "./auth-cookie.ts";
 import { installRouteErrorHandler, jsonError, jsonValidator } from "./route-helpers.ts";
@@ -32,7 +32,7 @@ export interface CoreStaticDirs {
  * Deliberately excludes `authProvider` so auth stays default-deny behind Core middleware.
  */
 export interface CoreExtensionContext {
-  readonly pluginRegistry: PluginRegistry;
+  readonly pluginRegistry: PluginExtensionRegistry;
   readonly settingsStore: SettingsStore;
   readonly wsHub: CoreWsHub;
   readonly logger: CoreLogger;
@@ -231,7 +231,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
 
   if (extHooks?.registerRoutes) {
     const extCtx: CoreExtensionContext = Object.freeze({
-      pluginRegistry: runtime.pluginRegistry,
+      pluginRegistry: runtime.pluginRegistry.asExtensionRegistry(),
       settingsStore: runtime.settingsStore,
       wsHub: runtime.wsHub,
       logger: runtime.logger,

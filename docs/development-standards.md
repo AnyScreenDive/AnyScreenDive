@@ -56,12 +56,12 @@
 | 子进程托管与进程树清理 | `execa`、`tree-kill` | 裸拼 shell 命令串、手写跨平台 `taskkill` / 信号树递归包装 |
 | HTTP/WS 服务、客户端与校验 | `hono`、`@hono/node-server`、`@hono/zod-validator`、`ws`、`reconnecting-websocket`、`undici` | 手写请求体 `asRecord` 判空链、手写前端 WS 断线重连状态机 |
 | 单一契约与 JSON Schema 派生 | `zod`、`zod-to-json-schema`、`pydantic>=2.6` | 手写与 Zod 平行的 TypeScript `interface` 或手写重复 JSON Schema 字面量 |
-| 原子写盘、系统路径与缓存归档 | `write-file-atomic`、`env-paths`、`lru-cache`、`fflate`、`tar` | 自写临时文件加 `rename`（易漏 Windows 重试与权限同步）、手写各 OS 目录矩阵 |
-| 服务端图像与脏块合成 | `sharp`（Node `worker_threads`）、`Pillow`（Python `skydive_ext`） | 在 Node 中手写纯 JS 像素编解码循环合成 `/screenshot` |
-| 设备连接协议辅助 | `chrome-remote-interface`、`@puppeteer/browsers`（或 `chrome-launcher`）、`@yume-chan/scrcpy`（配合 `execa` 调 `adb`，完整支持 macOS / Linux / Windows） | 手写 CDP JSON-RPC `Map<id, Promise>` 挂起表、人为限制 Linux USB Android |
-| 前端无障碍组件与国际化 | React 19、`@base-ui/react`、`zustand`、`@assistant-ui/react`、`@tanstack/react-virtual`、`i18next` + `react-i18next`、`sonner`、`lucide-react`、Tailwind v4 | 手写模态框焦点陷阱、菜单键盘导航或散装字符串拼接国际化 |
+| 原子写盘、系统路径、配置与归档 | `write-file-atomic`、`env-paths`、`lru-cache`、`fflate`、`yaml` | 自写临时文件加 `rename`（易漏 Windows 重试与权限同步）、手写各 OS 目录矩阵、手写 YAML 子集解析 |
+| 服务端图像、尺寸探测与脏块合成 | `sharp`（Node `worker_threads`）、`image-size`（Node 纯 JS 头探测）、`Pillow`（Python `skydive_ext`） | 在 Node 中手写纯 JS 像素编解码循环合成 `/screenshot` 或手写 PNG/JPEG 头偏移解析 |
+| 设备连接协议辅助 | `chrome-remote-interface`、`chrome-launcher`、`@yume-chan/scrcpy`（配合 `execa` 调 `adb`，完整支持 macOS / Linux / Windows） | 手写 CDP JSON-RPC `Map<id, Promise>` 挂起表、手写各 OS 浏览器路径与 `Info.plist` 正则解析 |
+| 前端无障碍组件、渲染与国际化 | React 19、`@base-ui/react`、`zustand`、`@assistant-ui/react`、`@tanstack/react-virtual`、`fast-json-patch`、`react-markdown`、`remark-gfm`、`react-textarea-autosize`、`i18next` + `react-i18next`、`sonner`、`lucide-react`、Tailwind v4 | 手写模态框焦点陷阱、菜单键盘导航、三层重叠 Markdown 解析或散装字符串拼接国际化 |
 
-> **审慎自研边界说明**：`plugins/vnc-remote-desktop` 的 RFB 3.8 协议帧读取层采用约 250 行精简 TypeScript（基于 `node:net` 与 `node:zlib`），原因是 npm 既有 VNC 客户端包（如停更于 2017 年的 `rfb2`）均为旧版 CommonJS 且强制把服务端 Tight JPEG 解码为原始 RGB 像素，会破坏 `0x30` 脏矩形零重编码直通架构；其 `/screenshot` 按需全帧合成仍交由 `sharp` 完成。
+> **审慎自研边界说明**：`plugins/vnc-remote-desktop` 的 RFB 3.8 零重编码协议层（`rfb-client.ts` 668 行 + `rfb-codec.ts` 624 行 + `keysym-map.ts` 181 行，基于 `node:net`、`node:zlib` 4 路持久 `Inflate` 与 OpenSSL 3 `des-ede3-ecb`）保留自研。尽管 `rfb2`（v1.1.0，MIT）已现代化为零依赖 TS/ESM 并支持 Tight、`ExtendedDesktopSize` 与 `SetDesktopSize`，但其 Tight JPEG 接口要求同步传入 `decodeJpeg(buf) -> RGBA` 将压缩块解码为原始像素，无法向 OSP v1 `0x30` `DirtyRectTile` 直接透传未解码的 Tight JPEG（`0x90`）/ Tight PNG（`0xA0`）原始字节；其 `/screenshot` 按需全帧合成仍交由 `sharp` 完成。
 
 ### 3.2 新增第三方依赖四条准入红线
 

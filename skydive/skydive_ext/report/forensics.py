@@ -1,4 +1,4 @@
-"""Stage-boundary forensics fence: synchronous memory freeze, cancellable supplement, failure-only promotion."""
+"""Stage-boundary forensics fence: <=50ms synchronous memory freeze, cancellable supplement, failure-only promotion."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _SUMMARY_ERR_ITEMS = 10
 
 
 def _now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).isoformat()
 
 
 def _copy_json_safe(val: Any) -> Any:
@@ -37,31 +37,39 @@ def _freeze_web_state(device: Any) -> dict[str, Any]:
     uncaught_src = getattr(device, "_uncaught_exceptions", None) or getattr(device, "uncaught_exceptions", ()) or ()
     uncaught = [str(e)[:240] for e in list(uncaught_src)[-_MAX_ERR_ITEMS:]]
     failed_src = getattr(device, "_failed_requests", None) or getattr(device, "failed_requests", ()) or ()
-    failed_requests = [
-        _copy_json_safe(dict(x)) if isinstance(x, Mapping) else {"error": str(x)[:200]}
-        for x in list(failed_src)[-_MAX_ERR_ITEMS:]
-    ]
+    failed_requests = [_copy_json_safe(dict(x)) if isinstance(x, Mapping) else {"error": str(x)[:200]} for x in list(failed_src)[-_MAX_ERR_ITEMS:]]
     mock_summary: dict[str, Any] = {}
     if (mt := getattr(device, "mock_tracker", None)) is not None and callable(getattr(mt, "summary", None)):
         with contextlib.suppress(Exception):
             if isinstance(raw_ms := mt.summary(), Mapping):
                 mock_summary = _copy_json_safe(dict(raw_ms))
     http_errors: list[dict[str, Any]] = []
-    if isinstance(raw_he := getattr(device, "http_errors", None), list):
+    if (nl := getattr(device, "network_log", None)) is not None and callable(getattr(nl, "query", None)):
+        with contextlib.suppress(Exception):
+            recs = [r for r in nl.query() if int(getattr(r, "status", 0) or 0) >= 400][-_MAX_ERR_ITEMS:]
+            http_errors = [
+                {"status": int(getattr(r, "status", 0) or 0), "method": str(getattr(r, "method", "") or ""), "resource_type": str(getattr(r, "resource_type", "") or ""), "url": str(getattr(r, "url", "") or "")[:160], "mocked": bool(getattr(r, "mocked", False))}
+                for r in recs
+            ]
+    elif isinstance(raw_he := getattr(device, "http_errors", None), list):
         http_errors = [_copy_json_safe(x) for x in raw_he[-_MAX_ERR_ITEMS:]]
+    inflight_count = len(getattr(device, "_inflight_requests", ()) or ())
+    if callable(act_fn := getattr(device, "_active_inflight", None)):
+        with contextlib.suppress(Exception):
+            inflight_count = len(act_fn())
     return {
-        "cookie_warnings": cookie_warnings,
-        "mock_summary": mock_summary,
-        "console_errors": console_errors,
-        "http_errors": http_errors,
-        "failed_requests": failed_requests,
-        "uncaught_exceptions": uncaught,
+        "cookie_warnings": cookie_warnings, "mock_summary": mock_summary, "console_errors": console_errors,
+        "http_errors": http_errors, "failed_requests": failed_requests, "uncaught_exceptions": uncaught,
+        "inflight_count": int(inflight_count),
     }
 
 
-def _freeze_device_state(device: Any, run_context: Mapping[str, Any] | None) -> dict[str, Any]:
+def _freeze_mobile_state(device: Any, run_context: Mapping[str, Any] | None) -> dict[str, Any]:
     ctx = _copy_json_safe(dict(run_context or {}))
-    out: dict[str, Any] = {"run_context": ctx}
+    out: dict[str, Any] = {
+        "env": str(ctx.get("env") or ""), "swimlane": str(ctx.get("swimlane") or ""),
+        "route": str(ctx.get("route") or getattr(device, "current_route", "") or ""), "run_context": ctx,
+    }
     if pkg := str(getattr(device, "package_name", "") or "").strip():
         out["package_name"] = pkg
     return out
@@ -69,6 +77,8 @@ def _freeze_device_state(device: Any, run_context: Mapping[str, Any] | None) -> 
 
 @dataclass
 class FrozenStageSnapshot:
+    """Immutable-after-freeze stage boundary telemetry with optional verified supplement."""
+
     run_id: str
     stage_index: int
     target_id: str
@@ -84,30 +94,19 @@ class FrozenStageSnapshot:
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "run_id": self.run_id,
-            "stage_index": self.stage_index,
-            "target_id": self.target_id,
-            "target_generation": self.target_generation,
-            "captured_at": self.captured_at,
-            "mutation_seq_at_freeze": self.mutation_seq_at_freeze,
-            "platform": self.platform,
-            "serial": self.serial,
-            "current_url": self.current_url,
-            "web": self.web,
-            "mobile": self.mobile,
-            "supplement": self.supplement,
+            "run_id": self.run_id, "stage_index": self.stage_index, "target_id": self.target_id,
+            "target_generation": self.target_generation, "captured_at": self.captured_at,
+            "mutation_seq_at_freeze": self.mutation_seq_at_freeze, "platform": self.platform,
+            "serial": self.serial, "current_url": self.current_url, "web": self.web,
+            "mobile": self.mobile, "supplement": self.supplement,
         }
 
     def to_summary(self, rel_path: str) -> dict[str, Any]:
         supp = self.supplement if isinstance(self.supplement, Mapping) else {}
         summary: dict[str, Any] = {
-            "path": rel_path,
-            "stage_index": self.stage_index,
-            "target_id": self.target_id,
-            "target_generation": self.target_generation,
-            "captured_at": self.captured_at,
-            "platform": self.platform,
-            "current_url": self.current_url[:240],
+            "path": rel_path, "stage_index": self.stage_index, "target_id": self.target_id,
+            "target_generation": self.target_generation, "captured_at": self.captured_at,
+            "platform": self.platform, "current_url": self.current_url[:240],
             "cookie_warnings": list(self.web.get("cookie_warnings") or ())[:_SUMMARY_ERR_ITEMS],
             "mock_summary": _copy_json_safe(self.web.get("mock_summary") or {}),
             "console_errors": list(self.web.get("console_errors") or ())[:_SUMMARY_ERR_ITEMS],
@@ -120,12 +119,10 @@ class FrozenStageSnapshot:
 
 
 class StageForensicsManager:
-    """Manages synchronous boundary snapshots, cancellable supplements, and failure-only disk promotion."""
+    """Manages <=50ms synchronous boundary snapshots, cancellable supplements, and failure-only disk promotion."""
 
     def __init__(self, *, run_id: str, platform: str, serial: str = "") -> None:
-        self.run_id = run_id
-        self.platform = platform
-        self.serial = serial
+        self.run_id, self.platform, self.serial = run_id, platform, serial
         self.stage_mutation_seq: int = 0
         self._snapshots: dict[int, FrozenStageSnapshot] = {}
         self._supplement_tasks: dict[int, asyncio.Task[None]] = {}
@@ -138,6 +135,7 @@ class StageForensicsManager:
         return self._snapshots.get(int(stage_index))
 
     def notify_stage_mutation(self) -> int:
+        """Advance mutation fence and immediately cancel all in-flight prior-stage supplement tasks."""
         self.stage_mutation_seq += 1
         for si, task in list(self._supplement_tasks.items()):
             if not task.done():
@@ -148,66 +146,65 @@ class StageForensicsManager:
         return self.stage_mutation_seq
 
     def freeze_stage_boundary(
-        self,
-        stage_index: int,
-        device: Any,
-        *,
-        run_context: Mapping[str, Any] | None = None,
-        current_url: str = "",
+        self, stage_index: int, device: Any, *, run_context: Mapping[str, Any] | None = None, current_url: str = ""
     ) -> FrozenStageSnapshot:
+        """Synchronously freeze in-memory stage telemetry (<=50ms, zero awaits or subprocesses)."""
         si = int(stage_index)
         snap = FrozenStageSnapshot(
-            run_id=self.run_id,
-            stage_index=si,
-            target_id=str(getattr(device, "active_target_id", "") or ""),
-            target_generation=int(getattr(device, "active_target_generation", 0) or 0),
-            captured_at=_now_iso(),
-            mutation_seq_at_freeze=self.stage_mutation_seq,
-            platform=self.platform,
-            serial=self.serial,
+            run_id=self.run_id, stage_index=si, target_id=str(getattr(device, "active_target_id", "") or ""),
+            target_generation=int(getattr(device, "active_target_generation", 0) or 0), captured_at=_now_iso(),
+            mutation_seq_at_freeze=self.stage_mutation_seq, platform=self.platform, serial=self.serial,
             current_url=str(current_url or getattr(device, "current_url", "") or "").strip(),
             web=_freeze_web_state(device) if self.platform == "web" else {},
-            mobile={} if self.platform == "web" else _freeze_device_state(device, run_context),
+            mobile={} if self.platform == "web" else _freeze_mobile_state(device, run_context),
         )
         self._snapshots[si] = snap
         return snap
 
     def start_out_of_band_supplement(
-        self,
-        stage_index: int,
-        device: Any,
-        *,
-        budget_s: float = 1.2,
+        self, stage_index: int, device: Any, *, budget_s: float = 1.2
     ) -> asyncio.Task[None] | None:
+        """Launch bounded async DOM/health supplement cancelled immediately on next-stage mutation."""
         si = int(stage_index)
         if (snap := self._snapshots.get(si)) is None:
             return None
         diag_fn = getattr(device, "diagnose_page_health", None)
-        if not callable(diag_fn):
+        if self.platform != "web" or not callable(diag_fn):
             snap.supplement = {"status": "skipped", "reason": "not_applicable", "sampled_at": _now_iso()}
             return None
         if (old := self._supplement_tasks.pop(si, None)) is not None and not old.done():
             old.cancel()
-        self._supplement_budgets[si] = float(budget_s)
-        seq_before = self.stage_mutation_seq
+        seq_before, tid_before, tgen_before = self.stage_mutation_seq, snap.target_id, snap.target_generation
+        eff_budget = max(0.05, float(budget_s))
+        self._supplement_budgets[si] = eff_budget
 
         async def _collect() -> None:
             try:
-                res = await asyncio.wait_for(diag_fn(), timeout=budget_s)
-                snap.supplement = _superseded() if self.stage_mutation_seq != seq_before else {
-                    "status": "ok",
-                    "data": _copy_json_safe(res),
-                    "sampled_at": _now_iso(),
-                }
-            except asyncio.CancelledError:
-                if snap.supplement is None:
+                async with asyncio.timeout(eff_budget):
+                    data = await diag_fn(timeout=min(1.0, eff_budget))
+                cur_tid = str(getattr(device, "active_target_id", "") or "")
+                cur_gen = int(getattr(device, "active_target_generation", 0) or 0)
+                if self.stage_mutation_seq != seq_before or cur_tid != tid_before or cur_gen != tgen_before:
                     snap.supplement = _superseded()
+                    return
+                if isinstance(data, Mapping):
+                    snap.supplement = {
+                        "status": "ok", "sampled_at": _now_iso(),
+                        "page_health": {
+                            "status": data.get("status"), "url": str(data.get("url") or "")[:240],
+                            "ready_state": data.get("ready_state"), "body_text_len": data.get("body_text_len"),
+                            "interactive_elements": data.get("interactive_elements"), "inflight_count": data.get("inflight_count"),
+                            "summary": str(data.get("summary") or "")[:1200],
+                        },
+                    }
+                else:
+                    snap.supplement = {"status": "ok", "sampled_at": _now_iso()}
+            except asyncio.CancelledError:
+                snap.supplement = _superseded()
+            except TimeoutError:
+                snap.supplement = _superseded() if self.stage_mutation_seq != seq_before else {"status": "timeout", "reason": "budget_exceeded", "sampled_at": _now_iso()}
             except Exception as exc:
-                snap.supplement = _superseded() if self.stage_mutation_seq != seq_before else {
-                    "status": "partial",
-                    "reason": str(exc)[:160] or "supplement_error",
-                    "sampled_at": _now_iso(),
-                }
+                snap.supplement = _superseded() if self.stage_mutation_seq != seq_before else {"status": "partial", "reason": str(exc)[:160] or "supplement_error", "sampled_at": _now_iso()}
             finally:
                 if self._supplement_tasks.get(si) is asyncio.current_task():
                     self._supplement_tasks.pop(si, None)
@@ -217,6 +214,7 @@ class StageForensicsManager:
         return task
 
     async def promote_stage_forensics(self, stage_index: int, out_dir: Path | str) -> dict[str, Any] | None:
+        """Promote ONLY the verified frozen snapshot for ``stage_index`` to disk on failure/audit flip."""
         si = int(stage_index)
         if (snap := self._snapshots.get(si)) is None:
             return None

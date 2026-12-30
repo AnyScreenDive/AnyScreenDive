@@ -1,3 +1,4 @@
+import { toJsonSchema } from "@anyscreendive/protocol";
 import { z } from "zod";
 import { parseShortcut } from "./keysym-map.ts";
 import type { RfbClient } from "./rfb-client.ts";
@@ -13,10 +14,12 @@ const SendShortcutArgsSchema = z.object({
   shortcut: z.string().min(1),
 });
 
+const ReconnectArgsSchema = z.object({});
+
 export interface VncToolDefinition {
   name: string;
   description: string;
-  params: Record<string, string>;
+  params: Record<string, unknown>;
   timeoutMs: number;
   readOnly: boolean;
   idempotent: boolean;
@@ -34,7 +37,7 @@ export const VNC_TOOLKIT_MANIFEST = {
     {
       name: "clipboard_paste",
       description: "Send text to the remote desktop clipboard via RFB ClientCutText and optionally press Ctrl+V",
-      params: { text: "string", paste: "boolean" },
+      params: toJsonSchema(ClipboardPasteArgsSchema),
       timeoutMs: 10000,
       readOnly: false,
       idempotent: false,
@@ -42,7 +45,7 @@ export const VNC_TOOLKIT_MANIFEST = {
     {
       name: "send_shortcut",
       description: "Send a keyboard shortcut chord (e.g. Ctrl+Shift+T, Alt+F4, Super+d) to the remote desktop",
-      params: { shortcut: "string" },
+      params: toJsonSchema(SendShortcutArgsSchema),
       timeoutMs: 10000,
       readOnly: false,
       idempotent: false,
@@ -50,7 +53,7 @@ export const VNC_TOOLKIT_MANIFEST = {
     {
       name: "reconnect",
       description: "Disconnect and re-establish the RFB TCP session, triggering a full REFRESH batch",
-      params: {},
+      params: toJsonSchema(ReconnectArgsSchema),
       timeoutMs: 15000,
       readOnly: false,
       idempotent: true,

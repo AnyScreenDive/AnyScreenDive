@@ -2,10 +2,11 @@ import { access, mkdir, readFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { OspPluginError, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
 import { execa } from "execa";
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
-import { UsbAndroidPluginError, toErrorMessage, toUtcIsoSecond } from "./errors.ts";
+import { toErrorMessage, toUtcIsoSecond } from "./errors.ts";
 
 export type AdbDeviceState = "device" | "unauthorized" | "offline";
 export type AdbDeviceKind = "usb" | "wireless" | "emulator";
@@ -71,16 +72,40 @@ export interface ForwardRecord {
   readonly port: number;
 }
 
-/** OSP v1 `instanceConfigSchema` subset describing wireless ADB device creation. */
-export const WIRELESS_INSTANCE_CONFIG_SCHEMA = {
-  type: "object" as const,
-  required: ["name", "host"],
-  properties: {
-    name: { type: "string" as const, title: "Display Name" },
-    host: { type: "string" as const, format: "hostname" as const, title: "Device Host / IP" },
-    port: { type: "number" as const, default: 5555, title: "ADB TCP Port" },
-  },
-};
+/** OSP v1 `instanceConfigSchema` derived from `WirelessInstanceConfigSchema` via `toJsonSchema`. */
+function buildWirelessInstanceConfigSchema(): InstanceConfig {
+  const derived = toJsonSchema(WirelessInstanceConfigSchema);
+  const props = (derived.properties ?? {}) as Record<string, Record<string, unknown>>;
+  const required = Array.isArray(derived.required) ? derived.required.map(String) : ["name", "host"];
+  return {
+    type: "object",
+    required,
+    properties: {
+      name: {
+        type: "string",
+        title: "Display Name",
+        ...(typeof props.name?.minLength === "number" ? { minLength: props.name.minLength } : {}),
+        ...(typeof props.name?.maxLength === "number" ? { maxLength: props.name.maxLength } : {}),
+      },
+      host: {
+        type: "string",
+        format: "hostname",
+        title: "Device Host / IP",
+        ...(typeof props.host?.minLength === "number" ? { minLength: props.host.minLength } : {}),
+        ...(typeof props.host?.maxLength === "number" ? { maxLength: props.host.maxLength } : {}),
+      },
+      port: {
+        type: "number",
+        title: "ADB TCP Port",
+        default: typeof props.port?.default === "number" ? props.port.default : 5555,
+        ...(typeof props.port?.minimum === "number" ? { minimum: props.port.minimum } : {}),
+        ...(typeof props.port?.maximum === "number" ? { maximum: props.port.maximum } : {}),
+      },
+    },
+  };
+}
+
+export const WIRELESS_INSTANCE_CONFIG_SCHEMA: InstanceConfig = buildWirelessInstanceConfigSchema();
 
 export function formatWirelessSerial(host: string, port: number): string {
   return `${host.trim().toLowerCase()}:${port}`;
@@ -124,8 +149,10 @@ export function parseWirelessInstanceInput(raw: unknown): WirelessInstanceConfig
     const key = issue.path.join(".") || "config";
     fieldErrors[key] ??= issue.message;
   }
-  throw new UsbAndroidPluginError("INVALID_INSTANCE_CONFIG", "Invalid wireless ADB device configuration", {
+  throw new OspPluginError({
     status: 400,
+    errorCode: "INVALID_INSTANCE_CONFIG",
+    message: "Invalid wireless ADB device configuration",
     fieldErrors,
   });
 }
@@ -322,8 +349,10 @@ export class AdbClient {
     }
     const resolved = await resolveAdbPath();
     if (!resolved) {
-      throw new UsbAndroidPluginError("ADB_NOT_FOUND", "Android platform-tools (adb) not found. Install Android SDK platform-tools or set ADB_PATH.", {
+      throw new OspPluginError({
         status: 503,
+        errorCode: "ADB_NOT_FOUND",
+        message: "Android platform-tools (adb) not found. Install Android SDK platform-tools or set ADB_PATH.",
       });
     }
     this.cachedAdbPath = resolved;
@@ -392,7 +421,11 @@ export class AdbClient {
       encoding: "utf8",
     });
     if (res.exitCode !== 0) {
-      throw new UsbAndroidPluginError("ADB_ERROR", res.stderr.trim() || "adb devices -l failed", { status: 500 });
+      throw new OspPluginError({
+        status: 500,
+        errorCode: "ADB_ERROR",
+        message: res.stderr.trim() || "adb devices -l failed",
+      });
     }
     return parseAdbDevices(res.stdout);
   }

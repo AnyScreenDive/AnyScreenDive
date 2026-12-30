@@ -74,6 +74,50 @@ export function clampViewportSize(width: number, height: number): { width: numbe
   };
 }
 
+export type LocateCoordSpace = "css" | "frame" | "normalized";
+
+export function resolveLocateQueryCoords(opts: {
+  x: number;
+  y: number;
+  radius: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  coordSpace?: LocateCoordSpace;
+}): { cssX: number; cssY: number; cssRadius: number; resolvedSpace: LocateCoordSpace } {
+  const vw = Math.max(1, opts.viewportWidth);
+  const vh = Math.max(1, opts.viewportHeight);
+  const fw = Math.max(1, opts.frameWidth);
+  const fh = Math.max(1, opts.frameHeight);
+  const inferred: LocateCoordSpace =
+    opts.coordSpace ??
+    (opts.x >= 0 && opts.x <= 1 && opts.y >= 0 && opts.y <= 1
+      ? "normalized"
+      : opts.x > vw || opts.y > vh
+        ? "frame"
+        : "css");
+  if (inferred === "normalized") {
+    return {
+      cssX: clamp01(opts.x) * vw,
+      cssY: clamp01(opts.y) * vh,
+      cssRadius: opts.radius > 0 && opts.radius <= 1 ? Math.max(16, opts.radius * Math.max(vw, vh)) : Math.max(16, opts.radius),
+      resolvedSpace: "normalized",
+    };
+  }
+  if (inferred === "frame") {
+    const sx = vw / fw;
+    const sy = vh / fh;
+    return {
+      cssX: opts.x * sx,
+      cssY: opts.y * sy,
+      cssRadius: Math.max(16, opts.radius * Math.min(sx, sy)),
+      resolvedSpace: "frame",
+    };
+  }
+  return { cssX: opts.x, cssY: opts.y, cssRadius: Math.max(16, opts.radius), resolvedSpace: "css" };
+}
+
 export function modifiersBitmask(modifiers?: readonly InputModifier[]): number {
   let mask = 0;
   if (!modifiers) return mask;

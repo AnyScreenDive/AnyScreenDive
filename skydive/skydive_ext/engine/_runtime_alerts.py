@@ -1,4 +1,4 @@
-"""System alert observation projection and fatal write-action detection helpers."""
+"""System alert observation projection and fatal write-action detection helpers for ExtSkyDiveRuntime."""
 
 from __future__ import annotations
 
@@ -77,6 +77,18 @@ def find_fatal_write_action(step_results: Sequence[ActionResult]) -> tuple[Actio
     return None
 
 
+def supports_device_system_alert(device: Any) -> bool:
+    if device is None:
+        return False
+    caps = getattr(device, "capabilities", None)
+    if caps is not None and bool(getattr(caps, "supports_system_alert", False)):
+        return True
+    plat = str(getattr(device, "platform", "") or "").strip().lower()
+    if plat in ("ios", "harmony"):
+        return True
+    return getattr(device, "_ios_alert_guard", None) is not None or getattr(device, "_harmony_alert_guard", None) is not None
+
+
 def luma_diff_64x36(prev_jpg: bytes, curr_jpg: bytes) -> bytes:
     with Image.open(io.BytesIO(prev_jpg)) as a, Image.open(io.BytesIO(curr_jpg)) as b:
         return ImageChops.difference(
@@ -86,12 +98,7 @@ def luma_diff_64x36(prev_jpg: bytes, curr_jpg: bytes) -> bytes:
 
 
 def local_patch_diff_ratio(
-    prev_jpg: bytes | None,
-    curr_jpg: bytes,
-    pt: tuple[int, int] | None,
-    *,
-    radius: int = 48,
-    channel_threshold: int = 25,
+    prev_jpg: bytes | None, curr_jpg: bytes, pt: tuple[int, int] | None, *, radius: int = 48, channel_threshold: int = 25
 ) -> float:
     if prev_jpg is None or pt is None or prev_jpg == curr_jpg:
         return 0.0
@@ -113,20 +120,24 @@ def local_patch_diff_ratio(
     return 0.0
 
 
-def visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes, *, threshold: int = 20) -> float:
+def visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
     if prev_jpg is None or prev_jpg == curr_jpg:
-        return 0.0
+        return 1.0 if prev_jpg is None else 0.0
     with contextlib.suppress(Exception):
-        diff = luma_diff_64x36(prev_jpg, curr_jpg)
-        return sum(1 for px in diff if px >= threshold) / float(max(1, len(diff)))
-    return 0.0
+        raw = luma_diff_64x36(prev_jpg, curr_jpg)
+        bar_y, x0, x1 = int(36 * 0.76), int(64 * 0.22), int(64 * 0.78)
+        changed = sum(
+            sum(1 for v in (raw[y * 64 : y * 64 + x0] + raw[y * 64 + x1 : y * 64 + 64] if y >= bar_y else raw[y * 64 : y * 64 + 64]) if v >= 15)
+            for y in range(1, 36)
+        )
+        return float(changed) / float(35 * 64)
+    return 1.0
 
 
-def chrome_bar_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes, *, threshold: int = 18) -> float:
+def chrome_bar_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
     if prev_jpg is None or prev_jpg == curr_jpg:
-        return 0.0
+        return 1.0 if prev_jpg is None else 0.0
     with contextlib.suppress(Exception):
-        diff = luma_diff_64x36(prev_jpg, curr_jpg)
-        band = [*diff[: 64 * 5], *diff[64 * 31 :]]
-        return sum(1 for px in band if px >= threshold) / float(max(1, len(band)))
-    return 0.0
+        raw = luma_diff_64x36(prev_jpg, curr_jpg)
+        return max(sum(1 for v in raw[64 : 5 * 64] if v >= 15), sum(1 for v in raw[32 * 64 : 36 * 64] if v >= 15)) / 256.0
+    return 1.0

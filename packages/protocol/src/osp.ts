@@ -14,6 +14,7 @@ export const OSP_VERSION = "1" as const;
 
 export const OSP_FEATURES = {
   INSTANCE_CRUD: "instance-crud",
+  BINARY_INPUT: "binary-input",
 } as const;
 
 export const OSP_TIMEOUTS_MS = {
@@ -227,12 +228,16 @@ export const DeviceCapabilitiesSchema = z.object({
 });
 export type DeviceCapabilities = z.infer<typeof DeviceCapabilitiesSchema>;
 
+export const DeviceTransportScopeSchema = z.enum(["local", "network"]);
+export type DeviceTransportScope = z.infer<typeof DeviceTransportScopeSchema>;
+
 export const DeviceDTOSchema = z.object({
   id: DeviceIdSchema,
   pluginId: PluginIdSchema.optional(),
   name: z.string().min(1),
   platform: PlatformKindSchema,
   state: DeviceStateSchema,
+  transportScope: DeviceTransportScopeSchema.optional(),
   deletable: z.boolean().optional(),
   stale: z.boolean().optional(),
   capabilities: DeviceCapabilitiesSchema,
@@ -496,6 +501,7 @@ const PluginRegisterBodySchema = z.object({
   baseUrl: z.string().url(),
   token: z.string().min(1).optional(),
   skillsDir: z.string().min(1).optional(),
+  skills: z.array(OspSkillInlineSchema).optional(),
   ttlSeconds: z.number().int().positive().default(30),
 });
 
@@ -538,8 +544,38 @@ export interface InProcessPluginContext {
   readonly onHostResume?: (listener: (ev: HostResumeEvent) => Promise<void> | void) => () => void;
 }
 
+export interface OspPluginErrorOptions {
+  status: number;
+  errorCode: string;
+  message: string;
+  outcomeUnknown?: boolean;
+  generation?: number;
+  fieldErrors?: Record<string, string>;
+}
+
+/** Shared structured error across Core and in-process OSP v1 plugins. */
+export class OspPluginError extends Error {
+  readonly status: number;
+  readonly errorCode: string;
+  readonly outcomeUnknown: boolean;
+  readonly generation?: number;
+  readonly fieldErrors?: Record<string, string>;
+
+  constructor(opts: OspPluginErrorOptions) {
+    super(opts.message);
+    this.name = "OspPluginError";
+    this.status = opts.status;
+    this.errorCode = opts.errorCode;
+    this.outcomeUnknown = Boolean(opts.outcomeUnknown);
+    this.generation = opts.generation;
+    this.fieldErrors = opts.fieldErrors;
+  }
+}
+
 export interface OspCallOptions {
   signal?: AbortSignal;
+  /** Optional per-call timeout override in ms (clamped <= 240_000 for tools). */
+  timeoutMs?: number;
 }
 
 export interface OspStreamSink {

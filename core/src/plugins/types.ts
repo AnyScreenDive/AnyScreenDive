@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  OspPluginError,
   PluginFileManifestSchema,
   PluginIdSchema,
   type DeviceDTO,
@@ -10,9 +11,11 @@ import {
   type DeviceLeaseResponse,
   type DeviceScreenshotResponse,
   type GenerationId,
+  type HostResumeEvent,
   type LoadedPluginStatus,
   type OspCallOptions,
   type OspManifest,
+  type OspPluginErrorOptions,
   type OspStreamSession,
   type OspStreamSink,
   type PluginId,
@@ -21,6 +24,7 @@ import {
   type ToolkitSpec,
 } from "@anyscreendive/protocol";
 
+export { OspPluginError };
 export type {
   DeviceDTO,
   DeviceId,
@@ -30,9 +34,11 @@ export type {
   DeviceLeaseResponse,
   DeviceScreenshotResponse,
   GenerationId,
+  HostResumeEvent,
   LoadedPluginStatus,
   OspCallOptions,
   OspManifest,
+  OspPluginErrorOptions,
   OspStreamSession,
   OspStreamSink,
   PluginId,
@@ -79,31 +85,14 @@ export interface DeviceDriverPort {
     sink: OspStreamSink,
     options?: OspCallOptions,
   ): Promise<OspStreamSession>;
+  notifyHostResume?(ev: HostResumeEvent): Promise<void>;
   stop(): Promise<void>;
 }
 
-export class OspHttpError extends Error {
-  readonly status: number;
-  readonly errorCode: string;
-  readonly outcomeUnknown: boolean;
-  readonly generation?: number;
-  readonly fieldErrors?: Record<string, string>;
-
-  constructor(opts: {
-    status: number;
-    errorCode: string;
-    message: string;
-    outcomeUnknown?: boolean;
-    generation?: number;
-    fieldErrors?: Record<string, string>;
-  }) {
-    super(opts.message);
+export class OspHttpError extends OspPluginError {
+  constructor(opts: OspPluginErrorOptions) {
+    super(opts);
     this.name = "OspHttpError";
-    this.status = opts.status;
-    this.errorCode = opts.errorCode;
-    this.outcomeUnknown = Boolean(opts.outcomeUnknown);
-    this.generation = opts.generation;
-    this.fieldErrors = opts.fieldErrors;
   }
 }
 
@@ -113,6 +102,9 @@ export class PluginTimeoutError extends OspHttpError {
     this.name = "PluginTimeoutError";
   }
 }
+
+export const PLUGIN_ID_CONFLICT_ERROR_CODE = "PLUGIN_ID_CONFLICT" as const;
+export const DEVICE_NOT_READY_ERROR_CODE = "DEVICE_NOT_READY" as const;
 
 export interface SpawnedChildRecord {
   readonly pid: number;
@@ -129,6 +121,8 @@ export interface PluginLifecycleHooks {
   onDeviceEvicted?(pluginId: PluginId, deviceId: DeviceId): void;
   onDevicesUpdated?(pluginId: PluginId, devices: DeviceDTO[], stale: boolean): void;
   onPluginStatusChanged?(pluginId: PluginId, status: LoadedPluginStatus, error?: string): void;
+  onReadyAfterRestart?(pluginId: PluginId): void;
+  onPluginUnregistered?(pluginId: PluginId): void;
 }
 
 export interface PluginSkillDocument {

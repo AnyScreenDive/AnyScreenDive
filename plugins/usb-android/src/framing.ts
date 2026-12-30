@@ -3,9 +3,11 @@ import {
   VIDEO_FRAME_HEADER,
   decodeBinaryKeyPacket,
   decodeBinaryScrollPacket,
+  decodeBinaryTextPacket,
   decodeBinaryTouchPacket,
   encodeFramePacket,
   encodeSessionPacket,
+  parseH264SpsDimensions,
   type BinaryTouchAction,
   type DeviceInputEvent,
 } from "@anyscreendive/protocol";
@@ -17,13 +19,12 @@ import {
   AndroidMotionEventButton,
   ScrcpyOptions3_3_3,
 } from "@yume-chan/scrcpy";
+import { imageSize } from "image-size";
 
 const SCRCPY_FLAG_CONFIG = 0x80;
 const SCRCPY_FLAG_KEYFRAME = 0x40;
 const SCRCPY_PTS_MASK = (1n << 62n) - 1n;
 const SCRCPY_NO_PTS = SCRCPY_PTS_MASK;
-const HIGH_PROFILES = new Set([44, 83, 86, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244]);
-const TEXT_DECODER = new TextDecoder();
 
 export interface OspSessionPacket {
   readonly kind: "session";
@@ -101,125 +102,6 @@ export function clamp01(value: number): number {
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return value < min ? min : value > max ? max : value;
-}
-
-/** Zero-copy Annex-B NALU splitter handling 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes. */
-export function splitAnnexBNalus(data: Uint8Array): Uint8Array[] {
-  const n = data.byteLength;
-  if (n < 4) return [];
-  const starts: Array<[number, number]> = [];
-  for (let i = 0; i + 3 <= n; ) {
-    if (data[i] === 0 && data[i + 1] === 0 && (data[i + 2] === 1 || (i + 4 <= n && data[i + 2] === 0 && data[i + 3] === 1))) {
-      const startCodeLen = data[i + 2] === 1 ? 3 : 4;
-      starts.push([i, i + startCodeLen]);
-      i += startCodeLen;
-    } else {
-      i += 1;
-    }
-  }
-  if (starts.length === 0) return [data];
-  const out: Uint8Array[] = [];
-  for (let i = 0; i < starts.length; i++) {
-    const bodyStart = starts[i]![1];
-    const bodyEnd = i + 1 < starts.length ? starts[i + 1]![0] : n;
-    if (bodyEnd > bodyStart) out.push(data.subarray(bodyStart, bodyEnd));
-  }
-  return out;
-}
-
-function parseSingleSpsBody(body: Uint8Array): { width: number; height: number } | null {
-  const rbsp: number[] = [];
-  for (let i = 0, zeros = 0; i < body.byteLength; i++) {
-    const b = body[i]!;
-    if (zeros === 2 && b === 0x03) {
-      zeros = 0;
-      continue;
-    }
-    rbsp.push(b);
-    zeros = b === 0 ? zeros + 1 : 0;
-  }
-  let pos = 0;
-  const readBits = (count: number): number => {
-    let value = 0;
-    for (let i = 0; i < count; i++) {
-      const byteIdx = pos >> 3;
-      if (byteIdx >= rbsp.length) throw new RangeError("Unexpected SPS EOF");
-      value = (value << 1) | ((rbsp[byteIdx]! >> (7 - (pos++ & 7))) & 1);
-    }
-    return value;
-  };
-  const readUe = (): number => {
-    let zeros = 0;
-    while (readBits(1) === 0) {
-      if (++zeros > 32) throw new RangeError("Invalid Exp-Golomb code");
-    }
-    return zeros > 0 ? (1 << zeros) - 1 + readBits(zeros) : 0;
-  };
-  const readSe = (): number => {
-    const k = readUe();
-    return (k & 1) !== 0 ? (k + 1) >> 1 : -((k + 1) >> 1);
-  };
-
-  const profileIdc = readBits(8);
-  readBits(16);
-  readUe();
-  let chromaFormatIdc = 1;
-  let separateColourPlane = 0;
-  if (HIGH_PROFILES.has(profileIdc)) {
-    chromaFormatIdc = readUe();
-    if (chromaFormatIdc === 3) separateColourPlane = readBits(1);
-    readUe();
-    readUe();
-    readBits(1);
-    if (readBits(1) === 1) {
-      const listCount = chromaFormatIdc !== 3 ? 8 : 12;
-      for (let j = 0; j < listCount; j++) {
-        if (readBits(1) !== 1) continue;
-        const size = j < 6 ? 16 : 64;
-        for (let i = 0, last = 8, next = 8; i < size; i++) {
-          if (next !== 0) next = (last + readSe() + 256) % 256;
-          if (next !== 0) last = next;
-        }
-      }
-    }
-  }
-  readUe();
-  const picOrderCntType = readUe();
-  if (picOrderCntType === 0) {
-    readUe();
-  } else if (picOrderCntType === 1) {
-    readBits(1);
-    readSe();
-    readSe();
-    for (let i = 0, n = readUe(); i < n; i++) readSe();
-  }
-  readUe();
-  readBits(1);
-  const picWidthInMbsMinus1 = readUe();
-  const picHeightInMapUnitsMinus1 = readUe();
-  const frameMbsOnlyFlag = readBits(1);
-  if (frameMbsOnlyFlag === 0) readBits(1);
-  readBits(1);
-  const [cropLeft, cropRight, cropTop, cropBottom] = readBits(1) === 1 ? [readUe(), readUe(), readUe(), readUe()] : [0, 0, 0, 0];
-  const subWidthC = separateColourPlane === 1 ? 1 : chromaFormatIdc === 1 || chromaFormatIdc === 2 ? 2 : 1;
-  const subHeightC = (separateColourPlane === 0 && chromaFormatIdc === 1 ? 2 : 1) * (2 - frameMbsOnlyFlag);
-  const width = (picWidthInMbsMinus1 + 1) * 16 - (cropLeft + cropRight) * subWidthC;
-  const height = (2 - frameMbsOnlyFlag) * (picHeightInMapUnitsMinus1 + 1) * 16 - (cropTop + cropBottom) * subHeightC;
-  return width > 0 && height > 0 ? { width, height } : null;
-}
-
-/** Parses `(width, height)` from Annex-B H.264 SPS (NALU type 7), including High Profile scaling lists and crop offsets. */
-export function parseH264SpsDimensions(annexb: Uint8Array): { width: number; height: number } | null {
-  for (const nalu of splitAnnexBNalus(annexb)) {
-    if (nalu.byteLength < 2 || (nalu[0]! & 0x1f) !== 7) continue;
-    try {
-      const dims = parseSingleSpsBody(nalu.subarray(1));
-      if (dims) return dims;
-    } catch {
-      // Ignore malformed candidate NALU and keep scanning.
-    }
-  }
-  return null;
 }
 
 export function parseScrcpyPacketHeader(buf: Uint8Array, offset = 0): ScrcpyPacketHeader {
@@ -474,8 +356,10 @@ export function decodeBinaryInputPacket(packet: Uint8Array): DecodedBinaryInput 
       const k = decodeBinaryKeyPacket(packet);
       return k ? { kind: "keycode", keycode: k.keycode } : null;
     }
-    case BINARY_INPUT.TYPE_TEXT:
-      return { kind: "event", event: { type: "text", text: TEXT_DECODER.decode(packet.subarray(1)) } };
+    case BINARY_INPUT.TYPE_TEXT: {
+      const decoded = decodeBinaryTextPacket(packet);
+      return decoded ? { kind: "event", event: { type: "text", text: decoded.text } } : null;
+    }
     default:
       return null;
   }
@@ -635,23 +519,12 @@ export function androidDigitKeycode(ch: string): number | null {
   return AndroidKeyCode.Digit0 + (ch.charCodeAt(0) - 48);
 }
 
-/** Reads width and height from a PNG IHDR chunk without decoding pixels. */
+/** Reads width and height from an image buffer (PNG/JPEG/WebP) via `image-size` without decoding pixels. */
 export function parsePngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
-  if (bytes.byteLength < 24) return null;
-  if (
-    bytes[0] !== 0x89 ||
-    bytes[1] !== 0x50 ||
-    bytes[2] !== 0x4e ||
-    bytes[3] !== 0x47 ||
-    bytes[12] !== 0x49 ||
-    bytes[13] !== 0x48 ||
-    bytes[14] !== 0x44 ||
-    bytes[15] !== 0x52
-  ) {
+  try {
+    const result = imageSize(bytes);
+    return result.width > 0 && result.height > 0 ? { width: result.width, height: result.height } : null;
+  } catch {
     return null;
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const width = view.getUint32(16, false);
-  const height = view.getUint32(20, false);
-  return width > 0 && height > 0 ? { width, height } : null;
 }

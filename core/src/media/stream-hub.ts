@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import PQueue from "p-queue";
 import {
+  OSP_FEATURES,
   type DeviceId,
   type DeviceInputEvent,
   type OspStreamSession,
@@ -113,8 +114,10 @@ export class DeviceStreamHub {
       throw new Error(`Plugin '${channel.pluginId}' is not registered`);
     }
     channel.parser.reset();
-    const session = await driver.openStream(channel.deviceId, {
+    let session!: OspStreamSession;
+    session = await driver.openStream(channel.deviceId, {
       sendBinary: (chunk) => {
+        if (channel.upstream !== session) return;
         const nowMs = Date.now();
         for (const pkt of channel.parser.append(chunk)) {
           const { nextState, effects } = reduceStreamHubState(channel.state, {
@@ -128,6 +131,7 @@ export class DeviceStreamHub {
         }
       },
       sendJson: (message) => {
+        if (channel.upstream !== session) return;
         if (message.type === "generation" && typeof message.generation === "number") {
           channel.lastGeneration = {
             generation: message.generation,
@@ -139,6 +143,7 @@ export class DeviceStreamHub {
         }
       },
       close: (code, reason) => {
+        if (channel.upstream !== session) return;
         channel.upstream = null;
         for (const sock of channel.viewerSockets.values()) {
           sock.close(code ?? 1011, reason ?? "upstream closed");
@@ -175,7 +180,28 @@ export class DeviceStreamHub {
       socket.sendJson({ type: "generation", ...channel.lastGeneration });
     }
 
-    await channel.queue.add(() => this.ensureUpstream(channel));
+    try {
+      await channel.queue.add(() => this.ensureUpstream(channel));
+    } catch (err) {
+      channel.viewerSockets.delete(viewerId);
+      const { nextState: afterFail } = reduceStreamHubState(channel.state, {
+        type: "viewer_left",
+        viewerId,
+      });
+      channel.state = afterFail;
+      if (channel.viewerSockets.size === 0) {
+        if (channel.bufferTimer) {
+          clearInterval(channel.bufferTimer);
+          channel.bufferTimer = null;
+        }
+        if (channel.graceTimer) {
+          clearTimeout(channel.graceTimer);
+          channel.graceTimer = null;
+        }
+        this.channels.delete(channel.key);
+      }
+      throw err;
+    }
 
     let detached = false;
     return async () => {
@@ -223,7 +249,11 @@ export class DeviceStreamHub {
     packet: Uint8Array,
   ): Promise<void> {
     const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
-    if (channel?.upstream?.handleBinaryInput) {
+    const driver = this.registry.getPlugin(pluginId);
+    const acceptsBinary =
+      driver?.providerKind === "in-process" ||
+      this.registry.hasFeature(pluginId, OSP_FEATURES.BINARY_INPUT);
+    if (acceptsBinary && channel?.upstream?.handleBinaryInput) {
       await channel.upstream.handleBinaryInput(packet);
       return;
     }
@@ -279,6 +309,10 @@ export class DeviceStreamHub {
     return this.channels.get(makeDeviceKey(pluginId, deviceId))?.viewerSockets.size ?? 0;
   }
 
+  getActiveChannelCount(): number {
+    return this.channels.size;
+  }
+
   async teardownChannel(key: string): Promise<void> {
     const channel = this.channels.get(key);
     if (!channel) return;
@@ -303,12 +337,22 @@ export class DeviceStreamHub {
     await this.teardownChannel(key);
   }
 
-  async reconnectChannels(filter?: { onlyNonLoopback?: boolean }): Promise<void> {
+  async evictPlugin(pluginId: string): Promise<void> {
+    const targets = [...this.channels.values()].filter((ch) => ch.pluginId === pluginId);
+    await Promise.allSettled(targets.map((ch) => this.evictDevice(ch.pluginId, ch.deviceId)));
+  }
+
+  async resetChannels(filter?: { pluginId?: string; onlyNonLoopback?: boolean }): Promise<void> {
     const targets = [...this.channels.values()].filter((ch) => {
       if (ch.viewerSockets.size === 0) return false;
+      if (filter?.pluginId && ch.pluginId !== filter.pluginId) return false;
       if (!filter?.onlyNonLoopback) return true;
       const driver = this.registry.getPlugin(ch.pluginId);
-      return driver ? !driver.isLoopback : false;
+      if (!driver) return false;
+      const scope = driver.getDiscoveryState().devices.find((d) => d.id === ch.deviceId)?.transportScope;
+      if (scope === "network") return true;
+      if (scope === "local") return false;
+      return !driver.isLoopback;
     });
     await Promise.allSettled(
       targets.map((ch) =>
@@ -316,13 +360,18 @@ export class DeviceStreamHub {
           const old = ch.upstream;
           ch.upstream = null;
           await Promise.resolve(old?.close()).catch(() => {});
-          ch.state = createInitialStreamHubState();
+          // Clear GOP/tileLog/resolution while preserving all attached viewers in `awaiting`.
+          ch.state = reduceStreamHubState(ch.state, { type: "upstream_reset" }).nextState;
           if (ch.viewerSockets.size > 0) {
             await this.ensureUpstream(ch);
           }
         }),
       ),
     );
+  }
+
+  async reconnectChannels(filter?: { onlyNonLoopback?: boolean }): Promise<void> {
+    await this.resetChannels(filter);
   }
 
   async dispose(): Promise<void> {

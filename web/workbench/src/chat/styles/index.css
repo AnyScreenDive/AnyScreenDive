@@ -1,0 +1,30 @@
+@import "tailwindcss/theme.css" layer(chat);
+@import "./chat.css";
+@import "./chat-composer.css";
+@import "./chat-runs.css";
+@import "./chat-editorial.css";
+@import "tailwindcss/utilities.css" layer(chat) source("..");
+
+@theme inline {
+  --color-chat-surface: var(--surface);
+  --color-chat-card: var(--surface-card);
+  --color-chat-elevated: var(--surface-elevated);
+  --color-chat-pill: var(--surface-pill);
+  --color-chat-hover: var(--surface-hover);
+  --color-chat-border: var(--border);
+  --color-chat-border-strong: var(--border-strong);
+  --color-chat-text: var(--text);
+  --color-chat-secondary: var(--text-secondary);
+  --color-chat-tertiary: var(--text-tertiary);
+  --color-chat-accent: var(--accent);
+  --color-chat-accent-text: var(--accent-text);
+  --color-chat-accent-soft: var(--accent-soft);
+  --color-chat-green: var(--green);
+  --color-chat-red: var(--red);
+  --color-chat-orange: var(--orange);
+  --color-chat-amber: var(--amber);
+  --font-chat-mono: "SF Mono", ui-monospace, Menlo, monospace;
+  --ease-chat-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-chat-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-chat-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+}

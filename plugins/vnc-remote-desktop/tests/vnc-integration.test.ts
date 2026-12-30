@@ -238,6 +238,10 @@ async function startMockRfbServer(
       copyBody.writeUInt16BE(srcY, 2);
       activeSocket?.write(buildFramebufferUpdate([buildRect(x, y, w, h, RFB_ENCODINGS.COPY_RECT, copyBody)]));
     },
+    pushFill(x: number, y: number, w: number, h: number, r: number, g: number, b: number) {
+      const fillBody = Buffer.from([0x80, r, g, b]);
+      activeSocket?.write(buildFramebufferUpdate([buildRect(x, y, w, h, RFB_ENCODINGS.TIGHT, fillBody)]));
+    },
     pushResize(newW: number, newH: number) {
       width = newW;
       height = newH;
@@ -248,6 +252,10 @@ async function startMockRfbServer(
         activeSocket?.destroy();
         server.close(() => resolve());
       }),
+    dropActiveClient() {
+      activeSocket?.destroy();
+      activeSocket = null;
+    },
   };
 }
 
@@ -282,6 +290,7 @@ describe("vnc-remote-desktop loopback integration", () => {
         password,
       });
       assert.equal(device.deletable, true);
+      assert.equal(device.transportScope, "network");
       assert(device.capabilities.inputs.includes("resize"));
       assert.deepEqual(device.meta?.password, { hasValue: true });
       assert.equal(JSON.stringify(device).includes(password), false);
@@ -348,7 +357,11 @@ describe("vnc-remote-desktop loopback integration", () => {
       assert.equal(t3.srcX, 0);
       assert.equal(t3.srcY, 0);
 
-      // worker_threads + sharp /screenshot full-frame composition (both halves now red!)
+      // Overwrite source (0,0) with green AFTER CopyRect so lazy replay order is strictly verified
+      mock.pushFill(0, 0, 32, 48, 20, 220, 40);
+      await waitFrames(() => frames.length >= 5);
+
+      // worker_threads + sharp lazy batched /screenshot composition (left green, right red from copied JPEG!)
       const shot = await plugin.screenshot(device.id);
       assert.equal(shot.ok, true);
       assert.equal(shot.mimeType, "image/jpeg");
@@ -359,8 +372,8 @@ describe("vnc-remote-desktop loopback integration", () => {
         .toBuffer({ resolveWithObject: true });
       const leftPx = (24 * info.width + 10) * info.channels;
       const rightPx = (24 * info.width + 48) * info.channels;
-      assert(rawPixels[leftPx]! > 180 && rawPixels[leftPx + 2]! < 80, "left half should be red from Tight JPEG");
-      assert(rawPixels[rightPx]! > 180 && rawPixels[rightPx + 2]! < 80, "right half should be red after CopyRect");
+      assert(rawPixels[leftPx + 1]! > 180 && rawPixels[leftPx]! < 80, "left half should be green after post-CopyRect fill");
+      assert(rawPixels[rightPx]! > 180 && rawPixels[rightPx + 2]! < 80, "right half should stay red from CopyRect of Tight JPEG");
 
       // DesktopSize resize emits new 0x80 Session + fresh non-incremental REFRESH batch
       const beforeResize = frames.length;
@@ -427,6 +440,78 @@ describe("vnc-remote-desktop loopback integration", () => {
       await plugin.stop();
       await plugin.stop();
       assert(Date.now() - stopStart < 3000);
+    } finally {
+      await plugin.stop();
+      await mock.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reconnects with backoff when RFB TCP drops while a viewer is attached", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-reconnect-"));
+    const password = "reconnectPw";
+    const greenJpeg = await sharp({
+      create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 200, b: 60 } },
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const mock = await startMockRfbServer(password, greenJpeg);
+    const createPlugin = await loadBuiltPlugin();
+    const plugin = await createPlugin({
+      dataDir,
+      configDir: dataDir,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const device = await plugin.createDevice!({
+        name: "Reconnect Desktop",
+        host: "127.0.0.1",
+        port: mock.port,
+        password,
+      });
+      let sessionCount = 0;
+      let waiter: (() => void) | null = null;
+      const waitSessions = async (min: number, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (sessionCount < min) {
+          if (Date.now() > deadline) {
+            throw new Error(`Timed out waiting for ${min} sessions (got ${sessionCount})`);
+          }
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 25);
+            waiter = () => {
+              clearTimeout(t);
+              resolve();
+            };
+          });
+          waiter = null;
+        }
+      };
+
+      const stream = await plugin.openStream(device.id, {
+        sendBinary: (frame) => {
+          if (decodeFrameHeader(frame).kind === "session") {
+            sessionCount += 1;
+            waiter?.();
+          }
+        },
+        sendJson: () => {},
+        close: () => {},
+      });
+
+      await waitSessions(1);
+      mock.dropActiveClient();
+      await waitSessions(2);
+
+      // Unknown binary keycode (Android TAB=61) must not emit X11 KeySym 61 ('=')
+      await stream.handleBinaryInput!(Uint8Array.from([0x00, 0x00, 0x00, 0x00, 61]));
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(mock.receivedKeys.some((k) => k.keysym === 61), false);
+
+      await stream.close();
+      await plugin.deleteDevice!(device.id);
     } finally {
       await plugin.stop();
       await mock.close();

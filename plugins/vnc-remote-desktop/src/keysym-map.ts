@@ -113,6 +113,24 @@ export function systemKeyToKeySyms(key: SystemKeyName): readonly number[] {
   return SYSTEM_KEY_CHORDS[key];
 }
 
+const ANDROID_KEYCODE_TO_SYSTEM_KEY: Record<number, SystemKeyName> = {
+  3: "home",
+  4: "back",
+  66: "enter",
+  67: "backspace",
+  111: "escape",
+  187: "app_switch",
+};
+
+/**
+ * Maps OSP binary `0x00` key packets strictly to explicit protocol system keys.
+ * Unknown numeric keycodes (e.g. Android TAB=61) return `null` so they never leak
+ * into X11 KeySyms (regular keys travel as JSON `KeyboardEvent.key` events).
+ */
+export function resolveBinaryKeyInput(keycode: number): SystemKeyName | null {
+  return ANDROID_KEYCODE_TO_SYSTEM_KEY[keycode] ?? null;
+}
+
 export function textToKeySyms(text: string): number[] {
   const keysyms: number[] = [];
   for (const ch of text) {

@@ -7,8 +7,12 @@ import {
   DeviceInputEventSchema,
   InstanceConfigSchema,
   LlmEndpointConfigSchema,
+  MentionSourcesSchema,
+  OSP_FEATURES,
   OspManifestSchema,
+  OspPluginError,
   PluginRegisterRequestSchema,
+  SkydiveBackendSchema,
   ToolSpecSchema,
   computeInputTimeoutMs,
   parseDeviceId,
@@ -17,6 +21,7 @@ import {
   parsePluginId,
   parsePts53,
   toIsoTimestampUtc,
+  toJsonSchema,
   validateInstanceConfig,
 } from "../src/index.ts";
 
@@ -224,4 +229,32 @@ test("resize capability and input event enforce bounds and ignore unknown fields
   assert.equal(DeviceInputEventSchema.safeParse({ type: "resize", width: 63, height: 720 }).success, false);
   assert.equal(DeviceInputEventSchema.safeParse({ type: "resize", width: 7681, height: 720 }).success, false);
   assert.equal(DeviceInputEventSchema.safeParse({ type: "resize", width: 1280, height: 4321 }).success, false);
+  assert.equal(OSP_FEATURES.BINARY_INPUT, "binary-input");
+  const err = new OspPluginError({ status: 409, errorCode: "STALE_TARGET_GENERATION", message: "stale", generation: 2 });
+  assert.equal(err.status, 409);
+  assert.equal(err.generation, 2);
+  const reg = PluginRegisterRequestSchema.parse({
+    ospVersion: "1",
+    id: "ext-inline",
+    name: "Inline",
+    baseUrl: "http://127.0.0.1:19800",
+    skills: [{ name: "demo", markdown: "# Demo" }],
+  });
+  assert.equal(reg.skills?.length, 1);
+  const netDev = DeviceDTOSchema.parse({
+    id: "vnc-1",
+    name: "VNC",
+    platform: "desktop",
+    state: "available",
+    transportScope: "network",
+    capabilities: { platform: "desktop", codecs: ["dirty-rect"], inputs: ["mouse"], nativeWidth: 1280, nativeHeight: 720 },
+  });
+  assert.equal(netDev.transportScope, "network");
+
+  assert.equal(SkydiveBackendSchema.parse("deepseek"), "deepseek");
+  assert.deepEqual(MentionSourcesSchema.parse({}), { deeplinks: [], runs: [], devices: [], caseFiles: [] });
+  const js = toJsonSchema(ToolSpecSchema.pick({ name: true, readOnly: true }));
+  assert.equal(js.type, "object");
+  assert.equal("additionalProperties" in js, false);
+  assert.ok(js.properties && typeof js.properties === "object" && "name" in js.properties);
 });

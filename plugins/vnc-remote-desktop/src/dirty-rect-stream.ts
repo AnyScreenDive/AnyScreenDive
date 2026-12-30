@@ -21,9 +21,13 @@ export interface DirtyRectStreamOptions {
   onError?: (err: Error) => void;
 }
 
+/**
+ * Encodes RFB rectangles as OSP `0x30` DirtyRectTile packets and lazily manages
+ * a `worker_threads` + `sharp` compositor so idle instances consume zero worker RAM.
+ */
 export class DirtyRectStream {
   private readonly opts: DirtyRectStreamOptions;
-  private readonly worker: Worker;
+  private worker: Worker | null = null;
   private readonly encodeQueue = new PQueue({ concurrency: 1 });
   private readonly pending = new Map<number, PendingWorkerRpc>();
   private nextRequestId = 1;
@@ -33,8 +37,19 @@ export class DirtyRectStream {
 
   constructor(opts: DirtyRectStreamOptions) {
     this.opts = opts;
-    this.worker = new Worker(new URL("./screenshot-worker.mjs", import.meta.url));
-    this.worker.on("message", (resp: WorkerResponse) => {
+  }
+
+  get hasActiveWorker(): boolean {
+    return this.worker !== null;
+  }
+
+  private ensureWorker(): Worker {
+    if (this.disposed) {
+      throw new Error("DirtyRectStream disposed");
+    }
+    if (this.worker) return this.worker;
+    const worker = new Worker(new URL("./screenshot-worker.mjs", import.meta.url));
+    worker.on("message", (resp: WorkerResponse) => {
       const waiter = this.pending.get(resp.requestId);
       if (!waiter) return;
       this.pending.delete(resp.requestId);
@@ -44,17 +59,22 @@ export class DirtyRectStream {
         waiter.resolve(resp);
       }
     });
-    this.worker.on("error", (err) => {
+    worker.on("error", (err) => {
+      if (this.worker === worker) this.worker = null;
       this.rejectAll(err instanceof Error ? err : new Error(String(err)));
       this.opts.onError?.(err instanceof Error ? err : new Error(String(err)));
     });
-    this.worker.on("exit", (code) => {
-      if (!this.disposed && code !== 0) {
+    worker.on("exit", (code) => {
+      const isCurrent = this.worker === worker;
+      if (isCurrent) this.worker = null;
+      if (isCurrent && !this.disposed && code !== 0) {
         const err = new Error(`screenshot-worker exited unexpectedly with code ${code}`);
         this.rejectAll(err);
         this.opts.onError?.(err);
       }
     });
+    this.worker = worker;
+    return worker;
   }
 
   private rejectAll(err: Error): void {
@@ -74,6 +94,7 @@ export class DirtyRectStream {
     if (signal?.aborted) {
       return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("ABORTED"));
     }
+    const worker = this.ensureWorker();
     return new Promise<WorkerResponse>((resolve, reject) => {
       const onAbort = () => {
         this.pending.delete(requestId);
@@ -90,14 +111,14 @@ export class DirtyRectStream {
         },
       });
       signal?.addEventListener("abort", onAbort, { once: true });
-      this.worker.postMessage(msg);
+      worker.postMessage(msg);
     });
   }
 
   emitSession(width: number, height: number, isClientResize = false): void {
     if (this.disposed) return;
     this.sessionEpoch += 1;
-    this.worker.postMessage({ type: "resize", width, height } satisfies WorkerRequest);
+    this.ensureWorker().postMessage({ type: "resize", width, height } satisfies WorkerRequest);
     this.opts.onFrame(encodeSessionPacket(width, height, isClientResize));
   }
 
@@ -110,7 +131,12 @@ export class DirtyRectStream {
         const isBatchEnd = i === update.rects.length - 1;
         const packet = await this.encodeTilePacket(rect, update.isRefresh, isBatchEnd);
         if (this.disposed || epoch !== this.sessionEpoch) return;
-        this.worker.postMessage({ type: "tile", tile: rect } satisfies WorkerRequest);
+        this.ensureWorker().postMessage({
+          type: "tile",
+          tile: rect,
+          isRefresh: update.isRefresh && rect.kind !== "copy-rect",
+          isBatchEnd,
+        } satisfies WorkerRequest);
         this.opts.onFrame(packet);
       }
     });
@@ -124,7 +150,6 @@ export class DirtyRectStream {
     const ptsUs = this.nextPts();
 
     if (rect.kind === "jpeg") {
-      // Zero-reencode Tight JPEG passthrough
       return encodeDirtyRectTilePacket({
         ptsUs,
         x: rect.x,
@@ -139,7 +164,6 @@ export class DirtyRectStream {
     }
 
     if (rect.kind === "png") {
-      // Zero-reencode Tight PNG passthrough
       return encodeDirtyRectTilePacket({
         ptsUs,
         x: rect.x,
@@ -154,7 +178,6 @@ export class DirtyRectStream {
     }
 
     if (rect.kind === "copy-rect") {
-      // Zero-reencode CopyRect; OSP forbids codec=3 inside REFRESH batches
       return encodeDirtyRectTilePacket({
         ptsUs,
         x: rect.x,
@@ -183,7 +206,6 @@ export class DirtyRectStream {
       });
     }
 
-    // Solid Fill and large Raw/Basic tiles compress cleanly via sharp in worker_threads
     const requestId = this.nextRequestId++;
     const resp = await this.callWorker(
       {
@@ -227,16 +249,25 @@ export class DirtyRectStream {
     return { width: resp.width, height: resp.height, data: resp.data };
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
+  /** Terminates the background worker and frees canvas RAM while allowing later lazy restart. */
+  async releaseWorker(): Promise<void> {
+    this.sessionEpoch += 1;
     this.encodeQueue.clear();
-    this.rejectAll(new Error("DirtyRectStream disposed"));
+    this.rejectAll(new Error("DirtyRectStream worker released"));
+    const worker = this.worker;
+    this.worker = null;
+    if (!worker) return;
     try {
-      this.worker.postMessage({ type: "dispose" } satisfies WorkerRequest);
+      worker.postMessage({ type: "dispose" } satisfies WorkerRequest);
     } catch {
       // Worker may already be exiting
     }
-    await this.worker.terminate();
+    await worker.terminate();
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    await this.releaseWorker();
   }
 }

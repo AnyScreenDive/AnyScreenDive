@@ -85,26 +85,79 @@ export function parseExtendedDesktopSizeBody(
   return { reason, status, width, height, screens };
 }
 
+export interface DesktopResizeLayout {
+  fbWidth: number;
+  fbHeight: number;
+  screens: RfbScreenInfo[];
+}
+
+/**
+ * Computes a valid non-overlapping RFB multi-screen layout when resizing the primary screen.
+ * Screens positioned strictly to the right or below the old primary screen shift by the size
+ * delta so they never overlap or leave dead gaps, and fbWidth/fbHeight tightly enclose all screens.
+ */
+export function layoutResizedScreens(
+  width: number,
+  height: number,
+  screens: readonly RfbScreenInfo[] = [],
+): DesktopResizeLayout {
+  const clamped = clampDesktopSize(width, height);
+  if (screens.length === 0) {
+    return {
+      fbWidth: clamped.width,
+      fbHeight: clamped.height,
+      screens: [{ id: 0, x: 0, y: 0, w: clamped.width, h: clamped.height, flags: 0 }],
+    };
+  }
+
+  const primary = screens[0]!;
+  const oldRight = primary.x + primary.w;
+  const oldBottom = primary.y + primary.h;
+  const deltaW = clamped.width - primary.w;
+  const deltaH = clamped.height - primary.h;
+
+  const updated: RfbScreenInfo[] = [];
+  let fbWidth = primary.x + clamped.width;
+  let fbHeight = primary.y + clamped.height;
+
+  for (let i = 0; i < Math.min(255, screens.length); i++) {
+    const s = screens[i]!;
+    if (i === 0) {
+      updated.push({ ...s, w: clamped.width, h: clamped.height });
+      continue;
+    }
+    const nextX = s.x >= oldRight ? Math.max(0, s.x + deltaW) : s.x;
+    const nextY = s.y >= oldBottom ? Math.max(0, s.y + deltaH) : s.y;
+    const clampedX = Math.min(0xffff, nextX);
+    const clampedY = Math.min(0xffff, nextY);
+    updated.push({ ...s, x: clampedX, y: clampedY });
+    fbWidth = Math.max(fbWidth, clampedX + s.w);
+    fbHeight = Math.max(fbHeight, clampedY + s.h);
+  }
+
+  return {
+    fbWidth: Math.min(MAX_RECT_DIM, fbWidth),
+    fbHeight: Math.min(MAX_RECT_DIM, fbHeight),
+    screens: updated,
+  };
+}
+
 export function encodeSetDesktopSizeMessage(
   width: number,
   height: number,
   screens: readonly RfbScreenInfo[] = [],
 ): Buffer {
-  const clamped = clampDesktopSize(width, height);
-  const list: RfbScreenInfo[] =
-    screens.length > 0
-      ? screens.map((s, idx) => (idx === 0 ? { ...s, x: 0, y: 0, w: clamped.width, h: clamped.height } : { ...s }))
-      : [{ id: 0, x: 0, y: 0, w: clamped.width, h: clamped.height, flags: 0 }];
-  const count = Math.min(255, list.length);
+  const layout = layoutResizedScreens(width, height, screens);
+  const count = layout.screens.length;
   const buf = Buffer.alloc(8 + count * 16);
   buf[0] = RFB_CLIENT_MSG.SET_DESKTOP_SIZE;
   buf[1] = 0; // padding
-  buf.writeUInt16BE(clamped.width, 2);
-  buf.writeUInt16BE(clamped.height, 4);
+  buf.writeUInt16BE(layout.fbWidth, 2);
+  buf.writeUInt16BE(layout.fbHeight, 4);
   buf[6] = count;
   buf[7] = 0; // padding
   for (let i = 0; i < count; i++) {
-    const s = list[i]!;
+    const s = layout.screens[i]!;
     const off = 8 + i * 16;
     buf.writeUInt32BE(s.id >>> 0, off);
     buf.writeUInt16BE(s.x & 0xffff, off + 4);

@@ -6,6 +6,7 @@ import {
   encodeDirtyRectTilePacket,
   encodeFramePacket,
   encodeSessionPacket,
+  splitAnnexBNalus,
   type DecodedFrameHeader,
   type DirtyRectCodec,
   type EncodeDirtyRectTileOptions,
@@ -19,6 +20,7 @@ export {
   encodeDirtyRectTilePacket,
   encodeFramePacket,
   encodeSessionPacket,
+  splitAnnexBNalus,
   type DecodedFrameHeader,
   type DirtyRectCodec,
   type EncodeDirtyRectTileOptions,
@@ -160,35 +162,14 @@ export function parseMediaPacket(input: ArrayBuffer | Uint8Array, offset = 0): D
 }
 
 export function parseAnnexBNalus(data: Uint8Array): AnnexBNalu[] {
-  const n = data.byteLength;
-  if (n === 0) return [];
-  const starts: Array<{ prefixStart: number; naluStart: number; startCodeLength: 3 | 4 }> = [];
-  for (let i = 0; i + 3 <= n; ) {
-    if (data[i] === 0 && data[i + 1] === 0) {
-      if (data[i + 2] === 1) {
-        starts.push({ prefixStart: i, naluStart: i + 3, startCodeLength: 3 });
-        i += 3;
-        continue;
-      }
-      if (i + 4 <= n && data[i + 2] === 0 && data[i + 3] === 1) {
-        starts.push({ prefixStart: i, naluStart: i + 4, startCodeLength: 4 });
-        i += 4;
-        continue;
-      }
-    }
-    i += 1;
-  }
-  if (!starts.length) return [{ type: data[0] & 0x1f, startCodeLength: 0, data }];
-  const nalus: AnnexBNalu[] = [];
-  for (let idx = 0; idx < starts.length; idx++) {
-    const start = starts[idx].naluStart;
-    const end = idx + 1 < starts.length ? starts[idx + 1].prefixStart : n;
-    if (end > start) {
-      const slice = data.subarray(start, end);
-      nalus.push({ type: slice[0] & 0x1f, startCodeLength: starts[idx].startCodeLength, data: slice });
-    }
-  }
-  return nalus;
+  if (data.byteLength === 0) return [];
+  const parts = splitAnnexBNalus(data);
+  if (!parts.length) return [{ type: data[0] & 0x1f, startCodeLength: 0, data }];
+  return parts.map((slice) => {
+    const start = slice.byteOffset - data.byteOffset;
+    const is4B = start >= 4 && data[start - 4] === 0 && data[start - 3] === 0 && data[start - 2] === 0 && data[start - 1] === 1;
+    return { type: slice[0] & 0x1f, startCodeLength: is4B ? 4 : 3, data: slice };
+  });
 }
 
 export function packAnnexBNalus4B(naluPayloads: ReadonlyArray<Uint8Array>): Uint8Array {

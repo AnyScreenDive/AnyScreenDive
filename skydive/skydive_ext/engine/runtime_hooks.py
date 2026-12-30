@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from PIL import Image, ImageDraw
-from skydive_agent.actions.executor import ActionExecutor
+from skydive_agent.actions.executor import ActionExecutor, _catmull_rom_smooth
 from skydive_agent.agent.runtime import SkyDiveRuntime
 from skydive_agent.audio.asr import FastASR
 from skydive_agent.config import AppConfig
@@ -20,8 +21,11 @@ from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame, format
 from skydive_ext.devices.protocol import extract_frame_target_meta
 
 from ._runtime_alerts import (
+    chrome_bar_diff_ratio,
     consume_pending_alert_note,
     find_fatal_write_action,
+    local_patch_diff_ratio,
+    luma_diff_64x36,
     visual_diff_ratio,
 )
 from .credentials import DEFAULT_MAX_STEPS_PER_TASK, mask_secrets, redact_value
@@ -40,36 +44,31 @@ from .parser_ext import MobileLineActionParser
 from .profiles import ModelProfile, resolve_profile
 from .prompts import build_mobile_system_prompt
 
-_MARKER_VERBS = frozenset({"click", "tap", "double_click", "right_click", "long_press", "move", "scroll"})
+_OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+_EARLY_SKIP_VERBS = frozenset({"done", "unreachable", "fail", "wait", "noop", "say", "escalate"})
+_POINTER_VERBS = frozenset({"click", "tap", "double_click", "right_click", "long_press", "move", "hover"})
+_MARKER_VERBS = frozenset({"click", "double_click", "right_click", "long_press", "move", "scroll"})
+_FAST_OUTPUT_HINT = 'Emit EXACTLY ONE command line (or `done "ok"` once visually complete). No thinking, prose, or markdown.'
 
 
 class ExtSkyDiveRuntime(SkyDiveRuntime):
-    """App-agnostic S1 fast-action + S2 reflection runtime with explicit stateful_kv gating."""
+    """Zero-intrusion mobile SkyDiveRuntime with on_trouble reflection, WAN prefix cache, and red crosshair."""
 
     def __init__(
-        self,
-        cfg: AppConfig | None = None,
-        *,
-        llm: DualModeLLM | None = None,
-        asr: FastASR | None = None,
-        executor: ActionExecutor | None = None,
-        history: HistoryStore | None = None,
+        self, cfg: AppConfig | None = None, *, llm: DualModeLLM | None = None, asr: FastASR | None = None,
+        executor: ActionExecutor | None = None, history: HistoryStore | None = None,
         frame_provider: Callable[[int], ScreenFrame] | None = None,
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
-        platform: str = "desktop",
-        target_package: str = "",
-        global_urls: dict[str, str] | None = None,
-        toolkit_instructions: str = "",
-        system_prompt: str | None = None,
-        profile: ModelProfile | None = None,
-        stateful_kv: bool = False,
-        supports_system_alert: bool | None = None,
-        secrets: Sequence[str] = (),
+        platform: str = "android", target_package: str = "", global_urls: dict[str, str] | None = None,
+        toolkit_instructions: str = "", system_prompt: str | None = None, profile: ModelProfile | None = None,
+        allow_reflect_tools: bool = False, single_action_per_turn: bool = True, raw_goal: str = "",
+        execution_context_provider: Callable[[], str] | None = None,
+        page_health_provider: Callable[[], Awaitable[str | None]] | None = None,
+        supports_system_alert: bool | None = None, stateful_kv: bool = False, secrets: Sequence[str] = (),
     ) -> None:
         install_upstream_guards()
-        self._secrets = [s for s in secrets if s]
         self.stateful_kv = bool(stateful_kv)
-        app_cfg = cfg or AppConfig()
+        self._secrets, app_cfg = [s for s in secrets if s], cfg or AppConfig()
         if app_cfg.agent.max_steps_per_task == 36:
             app_cfg.agent.max_steps_per_task = DEFAULT_MAX_STEPS_PER_TASK
         if app_cfg.vad.backend == "silero":
@@ -77,235 +76,627 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         if app_cfg.asr.mode == "local":
             app_cfg.asr.mode = "mock"
         self.profile = profile or resolve_profile(app_cfg.llm.dialect, app_cfg.llm.model)
-        self.platform = platform
-        self.target_package = target_package
+        self.platform, self.target_package = platform, target_package
         self.global_urls = dict(global_urls) if global_urls is not None else None
-        if app_cfg.agent.coord_space not in ("pixel", "normalized"):
+        self.allow_reflect_tools, self.single_action_per_turn = allow_reflect_tools, single_action_per_turn
+        if app_cfg.agent.coord_space not in ("pixel", "normalized") or (
+            self.profile.dialect == "qwen4" and app_cfg.agent.coord_space == "pixel"
+        ):
             app_cfg.agent.coord_space = self.profile.coord_space
+        if self.profile.dialect == "qwen4":
+            for attr, dv, pa in (
+                ("max_tokens", 131072, "context_max_tokens"), ("reserve_output_tokens", 4096, "reserve_output_tokens"),
+                ("evict_high_ratio", 0.90, "evict_high_ratio"), ("image_token_estimate", 900, "image_token_estimate"),
+            ):
+                if getattr(app_cfg.context, attr) == dv:
+                    setattr(app_cfg.context, attr, getattr(self.profile, pa))
         hist = history or RedactedHistoryStore(app_cfg.context.runs_dir, include_legacy_sessions=False, secrets=self._secrets)
         eff_llm = llm or ExtDualModeLLM(app_cfg.llm, profile=self.profile, stateful_kv=self.stateful_kv)
-        super().__init__(app_cfg, llm=eff_llm, asr=asr, executor=executor, history=hist)
-        self.reflector = ExtPostActionReflector(eff_llm)
-        self._frame_provider = frame_provider
-        self._fresh_frame_provider = fresh_frame_provider
-        self._sys_prompt = system_prompt or build_mobile_system_prompt(
-            platform=platform,  # type: ignore[arg-type]
-            coord_space=app_cfg.agent.coord_space,
-            urls=self.global_urls,
-            toolkit_instructions=toolkit_instructions,
-            supports_system_alert=supports_system_alert,
+        super().__init__(
+            app_cfg, llm=eff_llm, asr=asr, executor=executor, history=hist,
+            frame_provider=frame_provider, fresh_frame_provider=fresh_frame_provider,
         )
-        self.memory.set_system_prompt(self._sys_prompt)
-        self._stage_bounds: tuple[int | None, float | None] = (None, None)
+        self.memory.set_system_prompt(
+            system_prompt or build_mobile_system_prompt(
+                platform=platform, coord_space=self.cfg.agent.coord_space,
+                toolkit_instructions=toolkit_instructions, urls=self.global_urls,
+                supports_system_alert=supports_system_alert,
+            )
+        )  # type: ignore[arg-type]
+        self.reflector = ExtPostActionReflector(
+            self.llm, coord_space=self.cfg.agent.coord_space, allow_tools=allow_reflect_tools,
+            target_package=target_package, global_urls=self.global_urls, raw_goal=raw_goal,
+            execution_context_provider=execution_context_provider,
+        )
+        self._page_health_provider = page_health_provider
+        self._next_stage_bounds: tuple[int, int, int | None, float | None] = (0, 0, None, None)
+        self._finalized_turn_idx, self._prior_stages_summary, self._last_stage_goal = 0, "", ""
+        self._last_visual_target_gen: int | None = None
 
-    def set_stage_bounds(self, *, max_steps: int | None = None, deadline_monotonic: float | None = None) -> None:
-        self._stage_bounds = (
+    def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
+        self._frame_seq += 1
+        tg, tid = extract_frame_target_meta(frame)
+        seq_fr = MobileScreenFrame(
+            frame.jpeg_bytes, frame.width, frame.height, self._frame_seq, frame.ts, frame.mime_type,
+            display_bounds=getattr(frame, "display_bounds", None), display_id=getattr(frame, "display_id", None),
+            target_generation=tg, target_id=tid,
+        )
+        self._latest_frame = saved = self.history.save_frame(seq_fr, label=label)
+        self._notify_frame_sync(saved, label)
+        return saved
+
+    def add_secrets(self, secrets: Sequence[str]) -> None:
+        if new_items := [s for s in secrets if s and s not in self._secrets]:
+            self._secrets.extend(new_items)
+            if hasattr(self.history, "add_secrets"):
+                self.history.add_secrets(self._secrets)  # type: ignore[attr-defined]
+
+    async def _collect_page_health_note(self) -> str:
+        if self._page_health_provider is None:
+            return ""
+        with contextlib.suppress(Exception):
+            return str(await asyncio.wait_for(self._page_health_provider(), timeout=2.0) or "").strip()
+        return ""
+
+    def _consume_pending_alert_note(self) -> str:
+        return consume_pending_alert_note(self.executor)
+
+    async def diagnose_for_replan(
+        self, *, goal: str, failure_status: str, failure_error: str = "", frame: ScreenFrame | None = None
+    ) -> tuple[bool, str]:
+        loop_note = (
+            f"Stage ended with status={failure_status} ({failure_error or 'no error'}). Inspect the live screenshot "
+            "against [Original User Case] and [Execution Progress] (including any [Recovery History]). "
+            "Set replan=true ONLY if there is a concrete, immediately actionable UI recovery strategy that has NOT "
+            "already been tried and failed (e.g. switch payment/entry option, inspect an order to cancel if a cancel "
+            "control may exist, or repair a missed prerequisite). Set replan=false immediately if the blocker is an "
+            "objective account/permission/asset lock, requires passively waiting or repeatedly refreshing for "
+            "multi-minute external/backend settlement, or if no distinct actionable UI alternative remains."
+        )
+        if health_note := await self._collect_page_health_note():
+            loop_note = f"{loop_note}\n{health_note}"
+        if alert_note := self._consume_pending_alert_note():
+            loop_note = f"{loop_note}\n{alert_note}"
+        wrapped = _wrap_mobile_frame(frame) if frame is not None else None
+        report = await self.reflector.evaluate(
+            goal=goal, step=0, action_results=[], memory=self.memory,
+            post_action_frame=wrapped if (wrapped and wrapped.jpeg_bytes) else None,
+            history_path=str(self.history.history_path), loop_note=loop_note,
+            coord_space=self.cfg.agent.coord_space, allow_tools=self.allow_reflect_tools,
+        )
+        self._last_reflection = report.decision
+        req = bool(getattr(self.reflector, "last_replan_requested", False))
+        reason = str(getattr(self.reflector, "last_replan_reason", "") or report.decision.next_action_plan or "")
+        return req, reason
+
+    def set_next_stage_bounds(
+        self, *, min_gui_actions: int = 0, sub_step_count: int = 0,
+        max_steps: int | None = None, deadline_monotonic: float | None = None,
+    ) -> None:
+        self._next_stage_bounds = (
+            max(0, int(min_gui_actions)), max(0, int(sub_step_count)),
             max(1, int(max_steps)) if max_steps is not None else None,
             float(deadline_monotonic) if deadline_monotonic is not None else None,
         )
 
+    def _is_lan_llm(self) -> bool:
+        return bool(self.stateful_kv or getattr(self.llm, "stateful_kv", False))
+
     def _can_prune_images(self, min_attached: int) -> bool:
-        if self.stateful_kv:
+        if self._is_lan_llm() or getattr(self.llm, "_dedup_enabled", False):
             return False
         return self.memory.stats()["attached_images"] > min_attached
+
+    def _maybe_prune_images(self) -> int:
+        thresh = max(20, getattr(self.profile, "wan_prune_threshold", 20))
+        return self.memory.prune_old_images(keep_recent_frames=3) if self._can_prune_images(thresh) else 0
 
     def prune_stage_images(self, keep_recent_frames: int = 3) -> int:
         keep = max(1, int(keep_recent_frames))
         return self.memory.prune_old_images(keep_recent_frames=keep) if self._can_prune_images(keep + 1) else 0
 
+    def _memory_turns(self, start_idx: int = 0) -> list[Any]:
+        turns = getattr(self.memory, "_turns", None)
+        return turns[max(0, min(start_idx, len(turns))) :] if isinstance(turns, list) and turns else []
+
+    def _redact_memory_turns(self, *, start_idx: int = 0) -> int:
+        mutated = 0
+        for turn in self._memory_turns(start_idx):
+            if isinstance(old := getattr(turn, "text", ""), str) and old and (new := mask_secrets(old)) != old:
+                turn.text, mutated = new, mutated + 1
+        return mutated
+
+    def finalize_session_memory(self) -> int:
+        return self._redact_memory_turns(start_idx=0)
+
+    def record_tool_stage(self, *, goal: str, command_raw: str, ok: bool = True, summary: str = "") -> None:
+        cg, cc, cs = mask_secrets(goal.strip()), mask_secrets(command_raw.strip()) or "noop", mask_secrets(summary.strip())
+        prior = f"Completed prior stages: {self._prior_stages_summary}\n" if self._prior_stages_summary else ""
+        self._prior_stages_summary = ""
+        st = f"OK ({cs})" if (ok and cs) else ("OK" if ok else f"ERR ({cs or 'failed'})")
+        self.memory.append_user(
+            f"[MODE: FAST_ACTION]\nTimestamp: {format_ts()}\n{prior}Goal: {cg}\nDeterministic stage tool executed: {cc} -> {st}",
+            frame=None, tag="tool_stage_prompt",
+        )
+        self.memory.append_assistant(cc, tag="tool_stage_reply")
+        with contextlib.suppress(Exception):
+            self.history.log_user_input(f"[TOOL_STAGE] {cg} -> {cc} ({st})", source="runner")
+
     def reset_stage_context(self, completed_summary: str = "", *, clear_turns: bool = False) -> int:
-        del completed_summary
-        if self.stateful_kv:
+        if self._is_lan_llm():
             return 0
+        turns = getattr(self.memory, "_turns", None)
+        cur_len = len(turns) if isinstance(turns, list) else 0
         if clear_turns:
             dropped = int(self.memory.stats().get("kept_turns", 0))
             if dropped > 0:
                 self.memory.clear()
+            self._finalized_turn_idx, self._last_stage_goal = 0, ""
+            self._prior_stages_summary = mask_secrets(completed_summary.strip(), tuple(self._secrets))
             return dropped
-        return self.memory.prune_old_images(keep_recent_frames=0)
+        if self._finalized_turn_idx > cur_len:
+            self._finalized_turn_idx = 0
+        self._redact_memory_turns(start_idx=self._finalized_turn_idx)
+        if "\n" in self._last_stage_goal and "\n" in (mg := mask_secrets(self._last_stage_goal)) and (head := mg.splitlines()[0].strip()):
+            target_blk, short_blk, seen = f"Goal: {mg}\n", f"Goal: {head}\n", False
+            for t in self._memory_turns(self._finalized_turn_idx):
+                if isinstance(old := getattr(t, "text", ""), str) and target_blk in old:
+                    if not seen:
+                        seen = True
+                    else:
+                        t.text = old.replace(target_blk, short_blk, 1)
+        pruned = 0 if getattr(self.llm, "_dedup_enabled", False) else self.memory.prune_old_images(keep_recent_frames=0)
+        self._finalized_turn_idx = len(turns) if isinstance(turns, list) else 0
+        return pruned
 
-    def record_tool_stage(self, *, goal: str, command_raw: str, ok: bool = True, summary: str = "") -> None:
-        st = f"OK ({mask_secrets(summary.strip())})" if (ok and summary.strip()) else ("OK" if ok else f"ERR ({mask_secrets(summary.strip()) or 'failed'})")
-        self.memory.append_user(
-            f"[MODE: FAST_ACTION]\nTimestamp: {format_ts()}\nGoal: {mask_secrets(goal.strip())}\nExecuted tool: {mask_secrets(command_raw.strip())} -> {st}",
-            frame=None,
-            tag="tool_stage_prompt",
-        )
-        self.memory.append_assistant(mask_secrets(command_raw.strip()) or "noop", tag="tool_stage_reply")
+    _luma_diff_64x36 = staticmethod(luma_diff_64x36)
+    _local_patch_diff_ratio = staticmethod(local_patch_diff_ratio)
+    _visual_diff_ratio = staticmethod(visual_diff_ratio)
+    _chrome_bar_diff_ratio = staticmethod(chrome_bar_diff_ratio)
 
     @staticmethod
     def _annotate_pointer_marker(
-        frame: ScreenFrame | None,
-        step_results: list[ActionResult],
-        *,
-        coord_space: str = "pixel",
+        frame: ScreenFrame | None, step_results: list[ActionResult], *, coord_space: str = "pixel"
     ) -> tuple[ScreenFrame | None, tuple[int, int] | None]:
-        if frame is None or not frame.jpeg_bytes:
-            return frame, None
+        if frame is None:
+            return None, None
         pt: tuple[int, int] | None = None
         for r in reversed(step_results):
-            if r.command.verb.lower() in _MARKER_VERBS and "x" in r.command.args and "y" in r.command.args:
-                rx, ry = float(r.command.args["x"]), float(r.command.args["y"])
-                if coord_space == "normalized":
-                    pt = (int(round(rx * frame.width / 1000.0)), int(round(ry * frame.height / 1000.0)))
-                else:
-                    pt = (int(round(rx)), int(round(ry)))
+            v, a = r.command.verb.lower(), r.command.args
+            if v in _MARKER_VERBS and "x" in a and "y" in a:
+                pt = (int(a["x"]), int(a["y"]))
                 break
-        if pt is None:
-            return frame, None
+            if v == "drag" and "x2" in a and "y2" in a:
+                pt = (int(a["x2"]), int(a["y2"]))
+                break
+        ink = [r.command for r in step_results if r.ok and r.command.verb.lower() in ("circle", "ellipse", "stroke")]
+        if pt is None and not ink:
+            return _wrap_mobile_frame(frame), None
         try:
-            with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
-                rgb = im.convert("RGB")
-                draw = ImageDraw.Draw(rgb)
-                x, y = pt
-                r = 12
-                draw.ellipse((x - r, y - r, x + r, y + r), outline=(239, 68, 68), width=3)
-                draw.line((x - r - 6, y, x + r + 6, y), fill=(239, 68, 68), width=2)
-                draw.line((x, y - r - 6, x, y + r + 6), fill=(239, 68, 68), width=2)
-                buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=80)
-                jpg = buf.getvalue()
+            rgb = getattr(frame, "rgb", None)
+            if rgb is not None and frame.width > 0 and frame.height > 0 and len(rgb) == int(frame.width) * int(frame.height) * 3:
+                im = Image.frombytes("RGB", (int(frame.width), int(frame.height)), rgb).copy()
+            else:
+                with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
+                    im = raw_im.convert("RGB")
+            w, h, draw = im.size[0], im.size[1], ImageDraw.Draw(im)
+
+            def _map_xy(x: float, y: float) -> tuple[float, float]:
+                if coord_space == "pixel":
+                    return max(0.0, min(float(w - 1), float(x))), max(0.0, min(float(h - 1), float(y)))
+                return max(0.0, min(1000.0, float(x))) / 1000.0 * max(1, w - 1), max(0.0, min(1000.0, float(y))) / 1000.0 * max(1, h - 1)
+
+            for cmd in ink:
+                if cmd.verb.lower() == "stroke":
+                    pts = [_map_xy(float(p[0]), float(p[1])) for p in (cmd.args.get("points") or ()) if len(p) >= 2]
+                    if len(smooth := _catmull_rom_smooth(pts)) >= 2:
+                        draw.line(smooth, fill=(56, 189, 248), width=5)
+            if pt is not None:
+                mx, my = _map_xy(pt[0], pt[1])
+                cx, cy, rad = int(round(mx)), int(round(my)), 15
+                draw.ellipse((cx - rad - 1, cy - rad - 1, cx + rad + 1, cy + rad + 1), outline=(255, 255, 255), width=2)
+                draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=(255, 32, 32), width=2)
+                for seg in ((cx - rad - 8, cy, cx - rad - 1, cy), (cx + rad + 1, cy, cx + rad + 8, cy),
+                            (cx, cy - rad - 8, cx, cy - rad - 1), (cx, cy + rad + 1, cx, cy + rad + 8)):
+                    draw.line(seg, fill=(255, 32, 32), width=2)
+                draw.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), fill=(255, 32, 32))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=70)
             tg, tid = extract_frame_target_meta(frame)
-            return (
-                MobileScreenFrame(
-                    jpeg_bytes=jpg,
-                    width=frame.width,
-                    height=frame.height,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                    saved_path=frame.saved_path,
-                    display_bounds=frame.display_bounds,
-                    display_id=frame.display_id,
-                    target_generation=tg,
-                    target_id=tid,
-                ),
-                pt,
-            )
+            return MobileScreenFrame(
+                jpeg_bytes=buf.getvalue(), width=w, height=h, seq=frame.seq, ts=frame.ts,
+                mime_type="image/jpeg", saved_path=frame.saved_path,
+                display_bounds=getattr(frame, "display_bounds", None),
+                display_id=getattr(frame, "display_id", None),
+                target_generation=tg, target_id=tid,
+            ), pt
         except Exception:
-            return frame, pt
+            return _wrap_mobile_frame(frame), pt
 
-    async def _capture_current_frame(self, max_edge: int) -> ScreenFrame | None:
-        if self._fresh_frame_provider is not None:
-            fr = self._fresh_frame_provider(max_edge)
-            if asyncio.iscoroutine(fr) or hasattr(fr, "__await__"):
-                fr = await fr  # type: ignore[misc]
-            if fr is not None:
-                return _wrap_mobile_frame(fr)  # type: ignore[arg-type]
-        if self._frame_provider is not None:
-            fr = self._frame_provider(max_edge)
-            if fr is not None:
-                return _wrap_mobile_frame(fr)
-        return None
+    def _res_note(self, fr: ScreenFrame | None) -> str:
+        if fr is None:
+            return ""
+        if self.cfg.agent.coord_space == "pixel":
+            return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
+        return "Coordinates: normalized 0..1000.\n"
 
-    async def run_task(self, goal: str, *, initial_frame: ScreenFrame | None = None) -> dict[str, Any]:
-        step = 0
-        all_steps: list[dict[str, Any]] = []
-        sigs: list[str] = []
-        verbs_hist: list[frozenset[str]] = []
-        trans_hist: list[bool] = []
-        max_steps_bound, deadline_mono = self._stage_bounds
-        max_steps = max_steps_bound or self.cfg.agent.max_steps_per_task
+    async def _ensure_server_max_model_len(self) -> None:
+        if getattr(self, "_server_len_checked", False):
+            return
+        self._server_len_checked = True
+        if not hasattr(self.llm, "detect_max_model_len"):
+            return
+        with contextlib.suppress(Exception):
+            detected = await asyncio.wait_for(self.llm.detect_max_model_len(), timeout=3.5)  # type: ignore[attr-defined]
+            if isinstance(detected, int) and detected > 0:
+                if detected >= 4096 and (self.profile.dialect == "qwen4" or self._is_lan_llm()) and detected > self.memory.cfg.max_tokens:
+                    self.memory.cfg.max_tokens = min(detected, 262144)
+                self.memory.set_server_max_model_len(detected)
+
+    async def _stream_fast_turn(
+        self, step: int, *, turn_target_gen: int | None = None
+    ) -> tuple[list[ActionCommand], list[str], ActionCommand | None, asyncio.Task[ActionResult] | None, float]:
         parser = MobileLineActionParser(
-            target_package=self.target_package,
-            global_urls=self.global_urls,
-            max_wait_ms=self.profile.wait_clamp_ms,
+            target_package=self.target_package, global_urls=self.global_urls, max_wait_ms=self.profile.wait_clamp_ms
         )
-        pending_frame = _wrap_mobile_frame(initial_frame) if initial_frame is not None else None
-        final_status = "max_steps"
-        final_error = ""
-        outcome_unknown_hit = False
-        replan_reason = ""
-        last_alert = ""
+        raw_chunks: list[str] = []
+        parsed_cmds: list[ActionCommand] = []
+        early_cmd: ActionCommand | None = None
+        early_task: asyncio.Task[ActionResult] | None = None
+        early_at, early_checked, aborted = 0.0, False, True
+        try:
+            async for delta in self.llm.stream_fast_action(self.memory.messages()):
+                if self._cancel_event.is_set():
+                    break
+                raw_chunks.append(delta)
+                if newly := parser.feed(delta):
+                    parsed_cmds.extend(newly)
+                    if self.single_action_per_turn and not early_checked:
+                        early_checked = True
+                        if parsed_cmds[0].verb.lower() not in _EARLY_SKIP_VERBS:
+                            early_cmd, early_at = parsed_cmds[0], time.time()
+                            await self._emit("action.emit", step=step, raw=early_cmd.raw, verb=early_cmd.verb, args=early_cmd.args)
+                            early_task = asyncio.create_task(_exec_with_target_gen(self.executor, early_cmd, self._latest_frame, turn_target_gen))
+            if not self._cancel_event.is_set():
+                parsed_cmds.extend(parser.flush())
+                aborted = False
+        finally:
+            if aborted and early_task is not None and not early_task.done():
+                early_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await early_task
+                early_task = None
+        if self.single_action_per_turn and len(parsed_cmds) > 1:
+            parsed_cmds = [early_cmd if early_cmd is not None else parsed_cmds[0]]
+        return parsed_cmds, raw_chunks, early_cmd, early_task, early_at
+
+    def _compute_page_changed(self, pre_jpg: bytes, curr_jpg: bytes, step_results: list[ActionResult]) -> bool:
+        if self.platform == "web":
+            act_pt, rad = None, 48
+            for r in reversed(step_results):
+                v, a = r.command.verb.lower(), r.command.args
+                if v in _POINTER_VERBS and "x" in a and "y" in a:
+                    act_pt, rad = (int(a["x"]), int(a["y"])), (120 if v in ("move", "hover") else 48)
+                    break
+            return (
+                self._visual_diff_ratio(pre_jpg, curr_jpg) >= 0.03
+                or self._local_patch_diff_ratio(pre_jpg, curr_jpg, act_pt, radius=rad) >= 0.008
+            )
+        if getattr(self.executor, "last_action_is_video_feed", False):
+            return self._chrome_bar_diff_ratio(pre_jpg, curr_jpg) >= 0.08
+        return self._visual_diff_ratio(pre_jpg, curr_jpg) >= 0.15
+
+    async def _build_loop_note(
+        self, *, premature: bool, web_zero_later: bool, gui_actions_count: int, stage_sub_count: int,
+        hit_wait_cap: bool, consecutive_waits: int, cycle_len: int, recent_sigs: list[str], has_real: bool,
+    ) -> str:
+        if premature:
+            note = (
+                "Executor emitted done immediately on step 1 with 0 GUI actions in a later stage. Verify strictly "
+                "from the LIVE screenshot (not earlier stages in history) whether this stage's operational goal is "
+                "ALREADY visibly satisfied; if not, set task_completed=false, should_continue=true, and specify the exact next action."
+                if web_zero_later else
+                f"Executor emitted done after only {gui_actions_count} GUI actions, but this stage has {stage_sub_count} "
+                "sequential sub-steps. Verify from the screenshot and history whether ALL sub-steps were genuinely "
+                "completed; if any sub-step was skipped, set task_completed=false, should_continue=true, and specify the exact next action."
+            )
+        elif hit_wait_cap:
+            note = (
+                f"Fast executor waited {consecutive_waits} times in a row. Check the live screenshot against the "
+                "stage goal: if the stage intentionally requires continuing to wait/observe for an async update "
+                "or timer, set should_continue=true with a concise wait instruction; otherwise inspect whether "
+                "the page is stuck loading, blocked by a modal, or needs a different action."
+            )
+        elif cycle_len > 0:
+            note = f"Fast executor repeated the same action pattern ({' -> '.join(recent_sigs[-cycle_len:])}). Choose a different strategy."
+        else:
+            note = "" if has_real else "Fast executor emitted noop without completing the goal."
+        if health_note := await self._collect_page_health_note():
+            g = (
+                "Use [Browser Page Health] to distinguish slow network loading (inflight > 0 or recent responses "
+                "arriving -> keep waiting without navigating away from the target URL) from a real idle error/white-screen "
+                "(reload current URL or stop)."
+            )
+            if "[Browser Recent Clicks" in health_note:
+                g += " Use [Browser Recent Clicks] exact DOM center coordinates when correcting mis-clicks on small or dense controls."
+            note = f"{note}\n{g}\n{health_note}" if note else f"{g}\n{health_note}"
+        if alert_note := self._consume_pending_alert_note():
+            note = f"{note}\n{alert_note}" if note else alert_note
+        return note
+
+    async def _run_goal(
+        self, goal: str, *, source: str, proactive_watch: bool = False, watch_frame: ScreenFrame | None = None,
+        change_ratio: float = 0.0, early_partial: bool = False,
+    ) -> dict[str, Any]:
+        del proactive_watch, watch_frame, change_ratio, early_partial
+        await self._ensure_server_max_model_len()
+        self._tasks_processed += 1
+        self._user_request_count += 1
+        self._last_stage_goal = goal
+        await self._emit("task.started", goal=goal, source=source)
+        need_init = self._frame_provider is not None or self.cfg.agent.auto_capture_screen or self._latest_frame is None
+        raw_init = await asyncio.to_thread(self._capture_if_enabled, "initial") if need_init else self._latest_frame
+        initial_frame = _wrap_mobile_frame(raw_init) if raw_init is not None else None
+        init_tg = initial_frame.target_generation if initial_frame is not None else None
+        self._last_visual_target_gen = init_tg if init_tg is not None else getattr(getattr(self.executor, "device", None), "active_target_generation", None)
+        step = action_steps = wait_steps = burst_steps = consecutive_waits = gui_actions_count = 0
+        all_steps: list[dict[str, Any]] = []
+        burst_results: list[ActionResult] = []
+        recent_sigs, recent_verbs, recent_trans = [], [], []
+        any_gui = from_reflect = premature_reflected = outcome_unknown_hit = False
+        active_plan = pending_summary = final_error = replan_reason = ""
+        final_status, pending_frame, last_dims = "max_steps", None, None
+        last_clean_jpg = initial_frame.jpeg_bytes if (initial_frame and initial_frame.jpeg_bytes) else None
+        stage_min_gui, stage_sub_count, override_max_steps, stage_deadline = self._next_stage_bounds
+        self._next_stage_bounds = (0, 0, None, None)
+        max_steps = max(1, int(override_max_steps if override_max_steps is not None else self.cfg.agent.max_steps_per_task))
+        max_wait_steps, wait_reflect_thresh, burst_cap = max(12, max_steps), 4, max(1, int(self.cfg.agent.fast_burst_max_steps))
 
         try:
-            await self._emit("task.started", goal=goal)
-            while step < max_steps:
-                if deadline_mono is not None and time.monotonic() >= deadline_mono:
-                    final_status = "wall_budget"
+            while action_steps < max_steps and wait_steps < max_wait_steps:
+                if self._cancel_event.is_set():
+                    final_status = "stopped"
                     break
-                frame = pending_frame or await self._capture_current_frame(self.profile.watch_max_edge)
-                if frame is None:
-                    final_status, final_error = "error", "No frame available"
+                if stage_deadline is not None and time.monotonic() >= stage_deadline:
+                    final_status, final_error = "timeout", "wall_budget_exceeded"
                     break
                 step += 1
-                alert_prefix = f"{last_alert}\n" if last_alert else ""
-                last_alert = ""
-                prompt = (
-                    f"[MODE: FAST_ACTION]\nTimestamp: {format_ts()}\n"
-                    f"Screen: {frame.width}x{frame.height}\n{alert_prefix}Goal: {goal}"
+                attach = initial_frame if step == 1 else pending_frame
+                if step > 1:
+                    pending_frame = None
+                if step == 1:
+                    if attach is not None:
+                        last_dims = (attach.width, attach.height)
+                    prior = f"Completed prior stages: {self._prior_stages_summary}\n" if self._prior_stages_summary else ""
+                    self._prior_stages_summary = ""
+                    fast_text = (
+                        f"[MODE: FAST_ACTION]\nTimestamp: {format_ts()}\n{prior}Goal: {goal}\n"
+                        f"{self._res_note(attach)}Step: {action_steps + 1}/{max_steps}\n{_FAST_OUTPUT_HINT}"
+                    )
+                else:
+                    res_line = ""
+                    if attach is not None and (attach.width, attach.height) != last_dims:
+                        last_dims, res_line = (attach.width, attach.height), self._res_note(attach)
+                    if from_reflect:
+                        fast_text = f"[MODE: FAST_ACTION]\nGoal: {goal}\n{res_line}Step: {step}/{max_steps}\nExecute next_action_plan: {active_plan}\n"
+                    else:
+                        plan_line = f"Active plan: {active_plan}\n" if active_plan else ""
+                        fast_text = (
+                            f"[MODE: FAST_ACTION]\nGoal: {goal}\n{res_line}Step: {action_steps + 1}/{max_steps} "
+                            f"(fast {burst_steps + 1}/{burst_cap})\nPrevious action: {pending_summary}\n{plan_line}"
+                        )
+                pending_summary, from_reflect = "", False
+                if alert_note := self._consume_pending_alert_note():
+                    fast_text = f"{fast_text.rstrip()}\n{alert_note}\n"
+                wrapped_attach = _wrap_mobile_frame(attach) if attach is not None else None
+                if wrapped_attach is not None:
+                    self._last_visual_seq_seen = wrapped_attach.seq
+                    if wrapped_attach.target_generation is not None:
+                        self._last_visual_target_gen = wrapped_attach.target_generation
+                turn_target_gen = wrapped_attach.target_generation if (wrapped_attach is not None and wrapped_attach.target_generation is not None) else self._last_visual_target_gen
+                self.memory.append_user(fast_text, frame=wrapped_attach, tag=f"fast_prompt_step_{step}")
+
+                parsed_cmds, raw_chunks, early_cmd, early_task, early_at = await self._stream_fast_turn(step, turn_target_gen=turn_target_gen)
+                if self._cancel_event.is_set():
+                    final_status = "stopped"
+                    break
+                fast_usage, ttft_ms, step_results = dict(self.llm.last_usage), self.llm.last_ttft_ms, []
+                action_started_at = early_at if early_task is not None else time.time()
+                for cmd in parsed_cmds:
+                    if early_task is not None and cmd is early_cmd:
+                        res, early_task = await early_task, None
+                    else:
+                        await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+                        if cmd.verb == "wait":
+                            tw0 = time.perf_counter()
+                            await asyncio.sleep(max(50, min(int(cmd.args.get("ms", 600)), 2500)) / 1000.0)
+                            if hasattr(self.executor, "last_settled_frame"):
+                                self.executor.last_settled_frame = None
+                            res = ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - tw0) * 1000.0)
+                        elif cmd.verb in ("unreachable", "fail"):
+                            res = ActionResult(command=cmd, ok=False, error=str(cmd.args.get("text") or cmd.verb))
+                        else:
+                            res = await _exec_with_target_gen(self.executor, cmd, self._latest_frame, turn_target_gen)
+                    step_results.append(res)
+                    await self._emit(
+                        "action.result", step=step, usage=fast_usage,
+                        ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None, **res.to_dict(),
+                    )
+
+                self.memory.record_usage(fast_usage)
+                raw_act = "\n".join(c.raw for c in parsed_cmds).strip() or mask_secrets("".join(raw_chunks).strip()) or "noop"
+                self.history.log_actions(step, raw_act, step_results, ttft_ms=ttft_ms)
+                self.memory.append_assistant(raw_act, tag=f"fast_reply_step_{step}")
+                step_rec: dict[str, Any] = {
+                    "step": step, "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                    "fast_usage": fast_usage, "actions": [r.to_dict() for r in step_results], "reflection": None,
+                }
+                if (term := next((r for r in step_results if r.command.verb in ("unreachable", "fail")), None)) is not None:
+                    all_steps.append(step_rec)
+                    final_status = "impossible" if term.command.verb == "unreachable" else "error"
+                    final_error = str(term.error or "").strip()
+                    break
+                if (fw := find_fatal_write_action(step_results)) is not None:
+                    all_steps.append(step_rec)
+                    final_status, outcome_unknown_hit = "error", fw[1]
+                    final_error = "outcome_unknown" if fw[1] else (str(fw[0].error or "").strip() or "fatal_tool_error")
+                    break
+
+                had_gui = any(r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results)
+                is_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
+                fast_esc = any(r.command.verb == "escalate" for r in step_results)
+                fast_done = any(r.command.verb == "done" for r in step_results)
+                has_real = any(r.command.verb != "noop" for r in step_results)
+                if is_wait:
+                    consecutive_waits, wait_steps = consecutive_waits + 1, wait_steps + 1
+                else:
+                    consecutive_waits, wait_reflect_thresh = 0, 4
+                    burst_steps, action_steps = burst_steps + 1, action_steps + 1
+                if had_gui:
+                    any_gui, gui_actions_count = True, gui_actions_count + int(not is_wait)
+
+                stale_gen = any(r.error in ("STALE_TARGET_GENERATION", "stale_target_generation") for r in step_results)
+                pre_jpg, raw_post, post_frame = last_clean_jpg, None, None
+                if had_gui:
+                    sf = getattr(self.executor, "last_settled_frame", None)
+                    sf_ts = float(getattr(sf, "ts", 0.0) or 0.0) if sf is not None else 0.0
+                    fresh_after = 0.0 if stale_gen else (sf_ts - 1e-3 if (sf is not None and sf_ts >= action_started_at) else time.time())
+                    raw_post, _ = await self._capture_post_action_frame(f"after_step_{step}", fresh_after=fresh_after)
+                    if raw_post is not None and raw_post.jpeg_bytes:
+                        if is_wait and pre_jpg is not None and (
+                            self._visual_diff_ratio(pre_jpg, raw_post.jpeg_bytes) >= 0.05
+                            or self._chrome_bar_diff_ratio(pre_jpg, raw_post.jpeg_bytes) >= 0.08
+                        ):
+                            consecutive_waits = 0
+                        last_clean_jpg = raw_post.jpeg_bytes
+                    post_frame = _wrap_mobile_frame(raw_post) if raw_post is not None else None
+                    if post_frame is not None and post_frame.target_generation is not None:
+                        self._last_visual_target_gen = post_frame.target_generation
+
+                page_changed = (
+                    self._compute_page_changed(pre_jpg, raw_post.jpeg_bytes, step_results)
+                    if (had_gui and not is_wait and pre_jpg is not None and raw_post is not None and raw_post.jpeg_bytes)
+                    else False
                 )
-                self.memory.set_system_prompt(self._sys_prompt)
-                self.memory.append_user(prompt, frame=frame, tag=f"step_{step}")
-                messages = self.memory.messages()
-                chunks: list[str] = []
-                async for tok in self.llm.stream_fast_action(messages):
-                    chunks.append(tok)
-                raw_reply = "".join(chunks).strip()
-                self.memory.append_assistant(raw_reply, tag=f"reply_{step}")
-                cmds = [*parser.feed(raw_reply), *parser.flush()]
-                if not cmds:
+
+                marker_pt: tuple[int, int] | None = None
+                if post_frame is not None and had_gui and not is_wait and not stale_gen:
+                    src = raw_post if raw_post is not None else post_frame
+                    sf = getattr(self.executor, "last_settled_frame", None)
+                    if sf is not None and getattr(sf, "rgb", None) is not None and (
+                        int(getattr(sf, "seq", -1)), int(getattr(sf, "width", 0)), int(getattr(sf, "height", 0))
+                    ) == (int(src.seq), int(src.width), int(src.height)):
+                        src = sf
+                    post_frame, marker_pt = self._annotate_pointer_marker(src, step_results, coord_space=self.cfg.agent.coord_space)
+                    if post_frame is not None and raw_post is not None and not post_frame.saved_path and raw_post.saved_path:
+                        ptg, ptid = extract_frame_target_meta(post_frame)
+                        rtg, rtid = extract_frame_target_meta(raw_post)
+                        post_frame = MobileScreenFrame(
+                            jpeg_bytes=post_frame.jpeg_bytes, width=post_frame.width, height=post_frame.height,
+                            seq=post_frame.seq, ts=raw_post.ts, mime_type=post_frame.mime_type, saved_path=raw_post.saved_path,
+                            display_bounds=getattr(post_frame, "display_bounds", None) or getattr(raw_post, "display_bounds", None),
+                            display_id=getattr(post_frame, "display_id", None) or getattr(raw_post, "display_id", None),
+                            target_generation=ptg if ptg is not None else rtg, target_id=ptid or rtid,
+                        )
+
+                burst_results.extend(step_results)
+                if had_gui and not is_wait and not stale_gen and (sig := "|".join(r.command.raw.strip().lower() for r in step_results)):
+                    recent_sigs = [*recent_sigs, sig][-12:]
+                    recent_verbs = [*recent_verbs, frozenset(r.command.verb.lower() for r in step_results)][-12:]
+                    recent_trans = [*recent_trans, page_changed][-12:]
+                cycle_len = _detect_mobile_cycle(recent_sigs, recent_verbs, recent_trans) if (had_gui and not is_wait and not stale_gen) else 0
+                hit_step_cap = ((action_steps >= max_steps) or (wait_steps >= max_wait_steps)) and not fast_done
+                hit_burst_cap, hit_wait_cap = (burst_steps >= burst_cap) and not fast_done, consecutive_waits >= wait_reflect_thresh
+                if not ((not step_results) or fast_done or fast_esc or (not had_gui) or cycle_len > 0 or hit_burst_cap or hit_wait_cap or hit_step_cap):
+                    pending_frame, from_reflect = post_frame, False
+                    summary = "; ".join(f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results)
+                    if marker_pt is not None:
+                        summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                    if self.platform == "web" and (fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip()):
+                        summary += f" [{fb}]"
+                    pending_summary = summary
+                    all_steps.append(step_rec)
                     continue
-                cmd = cmds[0]
-                if cmd.verb == "done":
+
+                web_zero_later = (
+                    self.platform == "web" and fast_done and step == 1 and gui_actions_count == 0
+                    and len(getattr(self.memory, "_turns", ())) > 4 and not premature_reflected
+                )
+                premature = (fast_done and stage_min_gui >= 2 and gui_actions_count < stage_min_gui and not premature_reflected) or web_zero_later
+                trouble = (
+                    any(not r.ok and r.error not in ("STALE_TARGET_GENERATION", "stale_target_generation") for r in burst_results) or cycle_len > 0 or fast_esc or not has_real
+                    or not step_results or hit_burst_cap or hit_wait_cap or premature
+                )
+                mode_low = self.cfg.agent.reflect_mode.lower()
+                if not (trouble if mode_low == "on_trouble" else (mode_low == "always" or any_gui or trouble)):
+                    all_steps.append(step_rec)
+                    final_status = "max_steps" if hit_step_cap else "completed"
+                    break
+
+                premature_reflected = premature_reflected or premature
+                loop_note = await self._build_loop_note(
+                    premature=premature, web_zero_later=web_zero_later, gui_actions_count=gui_actions_count,
+                    stage_sub_count=stage_sub_count, hit_wait_cap=hit_wait_cap, consecutive_waits=consecutive_waits,
+                    cycle_len=cycle_len, recent_sigs=recent_sigs, has_real=has_real,
+                )
+                await self._emit("reflection.started", step=step)
+                report = await self.reflector.evaluate(
+                    goal=goal, step=step, action_results=burst_results, memory=self.memory,
+                    post_action_frame=post_frame, history_path=str(self.history.history_path),
+                    loop_note=loop_note, coord_space=self.cfg.agent.coord_space, allow_tools=self.allow_reflect_tools,
+                )
+                burst_was_wait = bool(burst_results) and all(r.command.verb == "wait" for r in burst_results)
+                burst_results.clear()
+                burst_steps = consecutive_waits = 0
+                from_reflect = True
+                recent_sigs.clear()
+                recent_verbs.clear()
+                recent_trans.clear()
+                decision = report.decision
+                replan_req = bool(getattr(self.reflector, "last_replan_requested", False))
+                req_reason = str(getattr(self.reflector, "last_replan_reason", "") or "")
+                if hit_wait_cap and burst_was_wait and decision.should_continue and not decision.task_completed and not replan_req:
+                    wait_reflect_thresh = min(24, wait_reflect_thresh * 3)
+                    if stage_deadline is not None:
+                        max_wait_steps = max(max_wait_steps, 40)
+                self._last_reflection = decision
+                self.history.log_reflection(step, decision, elapsed_ms=report.elapsed_ms, reasoning_preview=report.reasoning_content)
+                ev_extra = {"replan": True, "replan_reason": req_reason} if replan_req else {}
+                await self._emit(
+                    "reflection.json", step=step, decision=decision.model_dump(),
+                    elapsed_ms=round(report.elapsed_ms, 1), usage=report.usage, **ev_extra,
+                )
+                all_steps.append({**step_rec, "reflection": decision.model_dump(), "reflection_elapsed_ms": round(report.elapsed_ms, 1)})
+                if replan_req:
+                    final_status, replan_reason = "replan", req_reason or decision.next_action_plan
+                    break
+                if decision.task_completed:
                     final_status = "completed"
                     break
-                if cmd.verb in ("unreachable", "fail"):
-                    final_status = "impossible" if cmd.verb == "unreachable" else "error"
-                    final_error = str(cmd.args.get("text") or cmd.verb)
+                if not decision.should_continue:
+                    plan_txt = str(decision.next_action_plan or "").strip()
+                    final_status = "impossible" if plan_txt.lower().startswith("unreachable") else "paused"
+                    final_error = plan_txt
                     break
+                active_plan, live = decision.next_action_plan, self._latest_frame
+                if (
+                    live is not None and post_frame is not None and live.seq > post_frame.seq
+                    and live.jpeg_bytes and post_frame.jpeg_bytes
+                    and self._visual_diff_ratio(post_frame.jpeg_bytes, live.jpeg_bytes) >= 0.05
+                ):
+                    pending_frame, last_clean_jpg = _wrap_mobile_frame(live), live.jpeg_bytes
+                else:
+                    pending_frame = None
 
-                prev_jpg = frame.jpeg_bytes
-                tg, _ = extract_frame_target_meta(frame)
-                res = await _exec_with_target_gen(self.executor, cmd, frame, tg)
-                step_results = [res]
-                all_steps.append({"step": step, "command": cmd.raw, "ok": res.ok, "error": res.error})
-                await self._emit("action.result", step=step, result=res.to_dict())
-                last_alert = consume_pending_alert_note(self.executor)
-                if (fatal_hit := find_fatal_write_action(step_results)) is not None:
-                    f_res, is_unk = fatal_hit
-                    outcome_unknown_hit = is_unk
-                    final_status = "error"
-                    final_error = "outcome_unknown" if is_unk else str(f_res.error or "fatal_tool_error")
-                    break
-
-                post_raw = await self._capture_current_frame(self.profile.watch_max_edge)
-                transitioned = bool(post_raw and visual_diff_ratio(prev_jpg, post_raw.jpeg_bytes) >= 0.03)
-                sigs.append(cmd.raw.strip().lower())
-                verbs_hist.append(frozenset({cmd.verb.lower()}))
-                trans_hist.append(transitioned)
-                cycle = _detect_mobile_cycle(sigs, verbs_hist, trans_hist)
-                if cycle > 0 or not res.ok:
-                    report = await self.reflector.evaluate(
-                        goal=goal,
-                        step=step,
-                        action_results=step_results,
-                        memory=self.memory,
-                        post_action_frame=post_raw,
-                        loop_note=f"Loop detected (period={cycle})." if cycle > 0 else "",
-                    )
-                    if getattr(self.reflector, "last_replan_requested", False):
-                        final_status = "replan"
-                        replan_reason = str(getattr(self.reflector, "last_replan_reason", "") or "")
-                        break
-                    if report.decision.task_completed:
-                        final_status = "completed"
-                        break
-                    if not report.decision.should_continue:
-                        plan_txt = report.decision.next_action_plan.strip()
-                        final_status = "impossible" if plan_txt.lower().startswith("unreachable") else "paused"
-                        final_error = plan_txt
-                        break
-                pending_frame, _ = self._annotate_pointer_marker(post_raw, step_results, coord_space=self.cfg.agent.coord_space)
-
+            if final_status != "stopped":
+                self._maybe_prune_images()
             result: dict[str, Any] = {
-                "status": final_status,
-                "goal": goal,
-                "total_steps": step,
-                "steps": all_steps,
+                "status": final_status, "goal": goal, "total_steps": step,
+                "history_file": str(self.history.history_path), "steps": all_steps,
+                "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
                 "context": self.memory.stats(),
             }
-            if replan_reason:
+            if final_status == "replan":
                 result["replan_reason"] = replan_reason
             if final_error:
                 result["error"] = final_error
@@ -317,18 +708,17 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             raise
         except Exception as exc:
             await self._emit("error", message=str(exc), goal=goal, step=step)
-            return {"status": "error", "goal": goal, "total_steps": step, "error": str(exc), "steps": all_steps}
+            await self._emit("task.completed", status="error", goal=goal, total_steps=step)
+            return {
+                "status": "error", "goal": goal, "total_steps": step, "error": str(exc),
+                "history_file": str(self.history.history_path), "steps": all_steps, "context": self.memory.stats(),
+            }
+        finally:
+            self.last_action_finished_at, self._state, self._current_goal = time.monotonic(), "idle", None
 
 
 __all__ = [
-    "ActionCommand",
-    "ExtDualModeLLM",
-    "ExtPostActionReflector",
-    "ExtSkyDiveRuntime",
-    "MobileScreenFrame",
-    "RedactedHistoryStore",
-    "_detect_mobile_cycle",
-    "_wrap_mobile_frame",
-    "install_upstream_guards",
-    "validate_reflection_payload",
+    "ExtDualModeLLM", "ExtPostActionReflector", "ExtSkyDiveRuntime", "MobileScreenFrame",
+    "RedactedHistoryStore", "_detect_mobile_cycle", "_wrap_mobile_frame",
+    "install_upstream_guards", "validate_reflection_payload",
 ]

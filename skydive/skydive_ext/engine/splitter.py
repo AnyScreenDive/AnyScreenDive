@@ -1,4 +1,4 @@
-"""Model-first Action/Assert Intent Splitter folding plugin splitterHints/setupTools into cache hash."""
+"""Model-first Action/Assert Intent Splitter with strict format validation & self-repair."""
 
 from __future__ import annotations
 
@@ -7,55 +7,105 @@ import hashlib
 import inspect
 import json
 import os
-import tempfile
+import re
+import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from skydive_ext.tools.protocol import ToolSpec
 
 from . import structured_llm as _sllm
-from .credentials import build_llm_headers, resolve_http_proxy, resolve_llm_credentials
-from .plan_validation import _missing_input_values, plan_hint
+from .credentials import resolve_llm_credentials
+from .plan_validation import _missing_guarded_actions, _missing_input_values, plan_hint
 
-DEFAULT_SPLIT_CACHE_DIR = Path(tempfile.gettempdir()) / "skydive_runs" / ".split_cache_v1"
+DEFAULT_SPLIT_CACHE_DIR = Path("/tmp/skydive_runs/.split_cache_v4")
 DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
 
+_GUEST_OR_UNLOGGED_RE = re.compile(r"未登录|退出登录|游客模式|不登录|免登录")
+_MULTI_STEP_MARKER_RE = re.compile(r"(?:^|\n)\s*(?:\d+\s*[.、)）]|step\s*\d+)", re.IGNORECASE)
+_MOBILE_ONLY_SETUP_TOOLS = frozenset({"switch_swimlane", "login"})
+_PROD_ENV_TOKENS = frozenset({"prod", "product", "production", "online", "线上", "生产", "线上环境", "生产环境"})
+_PROD_PHRASE_TOKENS = _PROD_ENV_TOKENS | frozenset({"环境", "正式", "主线"})
+_GUI_ACTION_TOOL_NAMES = frozenset({
+    "press_back", "back", "press_home", "home", "press_enter", "enter", "click", "tap", "double_click",
+    "long_press", "swipe", "scroll", "drag", "type", "input_text", "clear_text", "wait", "sleep",
+    "done", "noop", "unreachable", "fail",
+})
+
 _PLAN_JSON_SCHEMA = (
-    '{\n'
-    '  "meta": {"urls": {}, "extra": {}},\n'
-    '  "setup_tools": [{"tool": "tool_name", "args": {}}],\n'
+    '{\n  "meta": {"phone": "", "password": "", "code": "", "payment_password": "", "accounts": [], '
+    '"swimlane": "", "env": "", "domain": "", "urls": {}},\n'
+    '  "setup_tools": [{"tool": "<plugin setup tool name>", "args": {}}],\n'
     '  "superseded_stages": [],\n'
-    '  "steps": [{"index": 1, "action": "operational instruction only", '
-    '"assert_spec": "visual assertion criteria (empty if none)", '
-    '"conditional": false, "depends_on_prior_stage": false, "tool_call": null}]\n'
-    '}'
+    '  "steps": [{"index": 1, "action": "纯操作指令+最小视觉停止锚点（不含断言校验）", '
+    '"assert_spec": "纯视觉断言验收标准（无断言留空）", "conditional": false, '
+    '"depends_on_prior_stage": false, "tool_call": null}]\n}'
 )
 
-BASE_SPLITTER_PROMPT = (
-    "You split natural-language UI automation cases into operational steps and independent visual assertions. "
-    f"Return strict JSON matching:\n{_PLAN_JSON_SCHEMA}\n"
-    "Rules:\n"
-    "1. Store explicit URLs in meta.urls as URL1, URL2, ... and keep operational actions separate from assert_spec.\n"
-    "2. Put prerequisite setup tool calls in setup_tools without duplicating them as GUI steps.\n"
-    "3. Set depends_on_prior_stage=true only when assert_spec compares against values observed in earlier stages.\n"
-    "4. Preserve exact literal input values and explicit scroll/stop targets verbatim.\n"
-)
+SPLITTER_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「动作/断言分离器」。请把自然语言测试用例拆解为严格 JSON：
+{_PLAN_JSON_SCHEMA}
+规则：
+1. 若某步包含 DeepLink / URL（如 https://... 或 custom://...），将其存入 meta.urls（键名为 URL1、URL2...），并在该步设置 tool_call={{"tool":"open_url","args":{{"url":"URL1"}}}}。仅当某步的 assert_spec 需要跨阶段比对前序页面出现的数值/单号/状态时，才将 `depends_on_prior_stage` 设为 `true`（其余独立视觉核验步骤保持 `false`）。
+2. 仅使用当前设备插件明确声明的 `setup_tools`；若未声明任何前置工具，`setup_tools` 必须为空数组 `[]`。
+3. 普通 UI 交互步骤保持 `tool_call` 为 `null`（仅当某步明确调用已注册工具或打开 URL 时设置 `tool_call`）。
+4. 若原始用例的上下/左右滑动或表格横向滚动步骤明确给出了视觉停止目标或边界（如标题、模块名、底部卡片、最右侧表头列名「…」），**必须**在 action 中原样保留方向、边界与该视觉停止目标，严禁压缩成空泛的「向下滑动浏览」；反之若仅要求有限次数或幅度滑动且未指定底部停止锚点，严禁自行编造无限流中不可达的底部停止条件。
+5. 若某步点击/悬停/返回操作本身预期会触发弹窗、半屏、抽屉、提示气泡出现或回到特定上一级页面，必须在 action 中保留最小视觉停止锚点（如「直到提示弹窗/气泡出现」「返回上一页，直到回到「…」页」），避免执行器过早结束或把目标弹层误判为干扰遮挡而主动关闭；仍严禁将具体文案核对、金额比对等断言细节塞入 action。
+6. 若某一步引用了用例头部或正文中给出的具体参数值（验证码、手机号、密码、金额、搜索关键词等），**必须**将具体字面值原样展开写入该步的 action，严禁只保留「上述验证码/密码/手机号」等未展开的指代。
+7. **严禁编造断言**：仅提取原始用例中**明确写出**的验收/核对要求写入 assert_spec；纯导航、点击、输入、打开页面步骤的 assert_spec **必须**为空字符串 `""`；严禁自行编造「页面正常加载展示」「进入XX页，页面正常展示」等泛化断言。
+8. **异步/终态结果停止锚点与观察窗口内聚**：触发页面跳转、异步状态更新或终态结果页时，**必须**在 action / sub_actions 中写入可观察的**视觉完成条件**（脱离骨架屏/加载占位并渲染稳定），同时将具体文案、金额、数值核对保留在 assert_spec。持续等待/观察异步事件及其伴随的弹窗关闭/返回分支**必须**合并在同一观察阶段内，**严禁**拆成尾随无断言（`assert_spec=""`）步骤；`conditional=true` 仅用于排在前置阶段之后的独立条件分支。
+9. 严格只输出 JSON 对象，禁止 Markdown 代码块或解释文本。所有字符串字段缺失时填 `""`，`sub_actions` 数组内每一项必须是纯字符串。"""
 
-REPLAN_SYSTEM_PROMPT = (
-    "You generate a concise recovery plan from the current UI screen state. "
-    f"Return strict JSON matching:\n{_PLAN_JSON_SCHEMA}\n"
-    "Emit only remaining unexecuted steps and avoid repeating already-failed strategies."
-)
+SPLITTER_WEB_ADDENDUM = """
+
+【桌面 Web 浏览器专项规则】
+当前目标为桌面 Web 浏览器页面（并非手机 App）：
+1. `setup_tools` **必须**为空数组 `[]`（严禁输出移动端工具）。用例开头列出的「前置配置」（视口、Cookie、请求头/泳道、HTTP Mock、初始 URL）已由外部注入，**严禁**拆成 UI 步骤。
+2. 悬停查看提示气泡：在 action / sub_actions 中保留「将鼠标悬停在…上，直到提示气泡出现」，不写气泡具体文案。
+3. 表格横向/纵向滚动：完整保留方向、滚动到底意图与视觉停止列名。
+4. 弹窗/抽屉「打开→核对→关闭」同句步骤：在 `sub_actions` 中拆成相邻两条子动作（先打开直到弹窗出现，再关闭弹窗），并将对应核对分别绑定到各自子动作。
+5. 若需核对页面 URL 路径或查询参数，完整保留在 `assert_spec` / `sub_assertions` 中（独立审计员会结合 `current_url` 核验）。"""
+
+SPLITTER_GENERIC_APP_ADDENDUM = """
+
+【通用 App 模式】
+当前目标为通用第三方/系统 App（未声明专属前置工具时）：
+1. 仅可输出当前设备插件显式注册的 `setup_tools`；若未注册则 `setup_tools` **必须**为空数组 `[]`。
+2. 所有步骤使用纯 UI 交互指令（`tool_call` 保持为 `null`，仅当步骤明确给出外部 URL/DeepLink 时可设 `open_url`）。"""
+
+SPLITTER_CHUNK_ADDENDUM = """
+
+【长任务语义聚合模式】
+优先将同一语义子流程内连续的纯 GUI 操作步骤聚合为 **4~6 个连续子动作的长任务块**：
+1. **硬切分边界**：遇到包含 `tool_call` 或独立后置 `conditional=true` 分支的步骤时独立成步，严禁跨越合并；同一持续等待/观察窗口内的伴随条件关闭/返回必须保留在该观察阶段内，严禁拆成尾随无断言清理阶段。
+2. **避免 2 步微块与断言过载**：除非被硬边界隔断或整段仅剩 ≤2 步，严禁拆成 2 步微块；单块 `sub_assertions` 控制在 **≤ 6~8 条**。
+3. 长任务块字段：`action` 为 8~24 字纯动作摘要（不含校验词）；`sub_actions` 为 1~6 条纯操作指令字符串（末尾写清可观察的视觉完成条件以及异步或结果跳转过渡的稳定等待，展开所有具体字面参数值）；`sub_assertions` **仅列出原始用例中明确写出**的纯视觉断言（推荐对象 `{"text": "...", "after_step": 1}`，纯操作块必须留空数组 `[]` 且 `assert_spec = ""`，严禁为中间导航页面自行编造断言）；`assert_spec` 为 `sub_assertions` 用 `；` 拼接。
+4. 单个工具步或 1 步块可省略 `sub_actions` / `sub_assertions`。紧跟操作后的纯等待/纯校验步不要单独写入 `sub_actions`，应将其视觉完成条件并入上一条子动作并将验收并入 `sub_assertions`（首步本身为初始等待/首屏核对时保留极简首步）。
+5. **状态切换与离场保护**：会触发异步状态变化或打开待验收新页/弹层的步骤，若紧接关闭/返回等破坏性离场操作，必须将离场拆分到下一阶段或写明等待状态/内容渲染完成后再离场。"""
+
+REPLAN_SYSTEM_PROMPT = f"""你是移动端测试用例「异常诊断重编译规划器」。请根据 [Original User Case]、[Replan Reason] 和 [Execution Context]，输出从当前屏幕恢复并完成原始用例的严格 JSON：
+{_PLAN_JSON_SCHEMA}
+规则：
+1. setup_tools 仅填写缺失或必须补跑的恢复前置工具，不重复已成功的工具；仅当上下文明确提供登录密码或验证码时才可输出 `login`（若仅提及已登录手机号而无登录密码/验证码，严禁输出 `login`）；switch_swimlane 必须排在 login 之前。
+2. steps 仅输出剩余/修正步骤；若重规划从入口/更早步骤重新覆盖执行了之前已跑过的阶段，必须在 `superseded_stages` 中列出所有被替代作废的旧阶段编号；DeepLink 存入 meta.urls 并设 tool_call={{"tool":"open_url","args":{{"url":"URL1"}}}}；普通 UI 交互的 tool_call 必须为 null。
+3. 所有引用的具体参数值必须原样展开写入对应步骤 action；严格分离 action 与 assert_spec，保留最小视觉停止锚点与视觉完成条件（持续观察窗口及伴随关闭/返回合并在同一阶段内，勿拆出尾随无断言清理步）；**严禁编造断言**，纯操作步骤 assert_spec 必须为空字符串 `""`。
+4. 严格只输出 JSON 对象，禁止 Markdown 代码块或解释文本；字符串缺失填 `""`，`sub_actions` 均为纯字符串。"""
 
 
 class SplitMeta(BaseModel):
+    phone: str = ""
+    password: str = ""
+    code: str = ""
+    payment_password: str = ""
+    accounts: list[dict[str, Any]] = Field(default_factory=list)
+    swimlane: str = ""
+    env: str = ""
+    domain: str = ""
     urls: dict[str, str] = Field(default_factory=dict)
-    extra: dict[str, Any] = Field(default_factory=dict)
 
 
 class SplitToolCall(BaseModel):
@@ -69,311 +119,436 @@ class SplitStep(BaseModel):
     assert_spec: str = ""
     conditional: bool = False
     depends_on_prior_stage: bool = False
-    tool_call: SplitToolCall | None = None
+    tool_call: dict[str, Any] | None = None
     sub_actions: list[str] = Field(default_factory=list)
     sub_assertions: list[str] = Field(default_factory=list)
-    sub_assertion_anchors: list[str] = Field(default_factory=list)
+    sub_assertion_anchors: list[int] = Field(default_factory=list)
 
 
 class SplitPlan(BaseModel):
     meta: SplitMeta = Field(default_factory=SplitMeta)
-    setup_tools: list[SplitToolCall] = Field(default_factory=list)
-    superseded_stages: list[int] = Field(default_factory=list)
+    setup_tools: list[dict[str, Any]] = Field(default_factory=list)
     steps: list[SplitStep] = Field(default_factory=list)
+    superseded_stages: list[int] = Field(default_factory=list)
+    raw_goal: str = ""
 
 
-def _normalize_setup_tools(setup_tools: Sequence[ToolSpec | str | dict[str, Any]] | None) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for item in setup_tools or ():
-        if isinstance(item, ToolSpec):
-            normalized.append({
-                "name": item.name,
-                "description": item.description,
-                "metaArgBindings": dict(sorted(item.meta_arg_bindings.items())),
-                "readOnly": item.read_only,
-                "idempotent": item.idempotent,
-            })
-        elif isinstance(item, dict):
-            name = str(item.get("name") or item.get("tool") or "").strip()
-            if name:
-                bindings = item.get("metaArgBindings") or item.get("meta_arg_bindings") or {}
-                normalized.append({
-                    "name": name,
-                    "description": str(item.get("description") or "").strip(),
-                    "metaArgBindings": dict(sorted(bindings.items())) if isinstance(bindings, dict) else {},
-                    "readOnly": bool(item.get("readOnly", item.get("read_only", False))),
-                    "idempotent": bool(item.get("idempotent", False)),
-                })
-        elif isinstance(item, str) and item.strip():
-            normalized.append({"name": item.strip(), "description": "", "metaArgBindings": {}})
-    normalized.sort(key=lambda x: x["name"])
-    return normalized
+_extract_json = _sllm.extract_json_object
+_format_validation_error = _sllm.format_pydantic_error
 
 
-def _normalize_hints(splitter_hints: Sequence[str] | None) -> list[str]:
-    return sorted({str(h).strip() for h in (splitter_hints or ()) if str(h).strip()})
+def make_direct_plan(text: str, *, meta: SplitMeta | None = None) -> SplitPlan:
+    if not (cleaned := text.strip()):
+        raise ValueError("raw task text cannot be empty")
+    return SplitPlan(meta=meta or SplitMeta(), setup_tools=[], steps=[SplitStep(index=1, action=cleaned)], raw_goal=cleaned)
 
 
-def build_splitter_system_prompt(
-    *,
-    base_prompt: str = BASE_SPLITTER_PROMPT,
-    platform: str = "",
-    splitter_hints: Sequence[str] | None = None,
-    setup_tools: Sequence[ToolSpec | str | dict[str, Any]] | None = None,
+def _is_generic_app_mode(platform: str, package_name: str = "", app_mode: str = "auto") -> bool:
+    if platform.strip().lower() == "web":
+        return False
+    if (app_mode or "auto").strip().lower() == "generic":
+        return True
+    del package_name
+    return True
+
+
+def _format_plugin_splitter_context(
+    *, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = ()
 ) -> str:
-    parts = [base_prompt.strip()]
-    if platform.strip():
-        parts.append(f"Target platform: {platform.strip().lower()}")
-    norm_tools = _normalize_setup_tools(setup_tools)
-    if norm_tools:
-        tool_lines = []
-        for t in norm_tools:
-            binds = f" bindings={json.dumps(t['metaArgBindings'], ensure_ascii=False)}" if t.get("metaArgBindings") else ""
-            desc = f": {t['description']}" if t.get("description") else ""
-            tool_lines.append(f"- {t['name']}{desc}{binds}")
-        parts.append("Available setup tools:\n" + "\n".join(tool_lines))
-    norm_hints = _normalize_hints(splitter_hints)
-    if norm_hints:
-        parts.append("Plugin splitter hints:\n" + "\n".join(f"- {h}" for h in norm_hints))
-    return "\n\n".join(parts)
+    parts: list[str] = []
+    hints = sorted({str(h).strip() for h in splitter_hints if str(h).strip()})
+    if hints:
+        parts.append("\n\n【插件拆分提示】\n" + "\n".join(f"- {h}" for h in hints))
+    if setup_tools:
+        lines = []
+        for spec in sorted(setup_tools, key=lambda s: s.name):
+            bind_txt = f" bindings={json.dumps(spec.meta_arg_bindings, sort_keys=True, ensure_ascii=False)}" if spec.meta_arg_bindings else ""
+            lines.append(f"- {spec.name}: {spec.description.strip()}{bind_txt}")
+        parts.append("\n\n【插件声明的 setup_tools】\n" + "\n".join(lines))
+    return "".join(parts)
+
+
+def _build_splitter_system_prompt(
+    *, base_prompt: str, chunk_steps: bool = False, platform: str = "", package_name: str = "", app_mode: str = "auto",
+    splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
+) -> str:
+    if platform.strip().lower() == "web":
+        sys_p = f"{base_prompt}{SPLITTER_WEB_ADDENDUM}"
+    elif _is_generic_app_mode(platform, package_name, app_mode):
+        sys_p = f"{base_prompt}{SPLITTER_GENERIC_APP_ADDENDUM}"
+    else:
+        sys_p = base_prompt
+    if chunk_steps:
+        sys_p = f"{sys_p}{SPLITTER_CHUNK_ADDENDUM}"
+    return f"{sys_p}{_format_plugin_splitter_context(splitter_hints=splitter_hints, setup_tools=setup_tools)}"
 
 
 def compute_split_cache_key(
-    raw_goal: str,
+    content: str,
     model: str,
     *,
-    system_prompt: str = "",
+    system_prompt: str = SPLITTER_SYSTEM_PROMPT,
     thinking_level: str = "",
-    splitter_hints: Sequence[str] | None = None,
-    setup_tools: Sequence[ToolSpec | str | dict[str, Any]] | None = None,
+    splitter_hints: Sequence[str] = (),
+    setup_tools: Sequence[ToolSpec] = (),
 ) -> str:
-    """Deterministic SHA-256 cache key folding plugin ``splitterHints`` and ``setupTools``."""
-    payload = {
-        "goal": raw_goal.strip(),
-        "model": model.strip(),
-        "thinking_level": thinking_level.strip().lower(),
-        "system_prompt": system_prompt,
-        "splitter_hints": _normalize_hints(splitter_hints),
-        "setup_tools": _normalize_setup_tools(setup_tools),
-    }
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:24]
+    """Compute a deterministic cache key folding plugin ``splitter_hints`` and ``setup_tools`` order-independently."""
+    norm_hints = sorted({str(h).strip() for h in splitter_hints if str(h).strip()})
+    norm_tools = sorted(
+        (
+            {
+                "name": s.name,
+                "description": s.description,
+                "bindings": dict(sorted(s.meta_arg_bindings.items())),
+            }
+            for s in setup_tools
+        ),
+        key=lambda item: item["name"],
+    )
+    plugin_blob = json.dumps({"hints": norm_hints, "setup_tools": norm_tools}, sort_keys=True, ensure_ascii=False)
+    tpart = f"\nthinking={thinking_level}" if thinking_level else ""
+    return hashlib.sha256(f"{model}\n{system_prompt}{tpart}\n{plugin_blob}\n{content}".encode()).hexdigest()[:24]
+
+
+def bind_setup_tool_args(spec: ToolSpec, raw_args: dict[str, Any], meta: SplitMeta) -> dict[str, Any]:
+    """Bind declared plugin ``meta_arg_bindings`` and resolve ``meta.urls`` placeholders without overwriting explicit values."""
+    out = dict(raw_args)
+    for arg_name, meta_key in spec.meta_arg_bindings.items():
+        cur = out.get(arg_name)
+        if meta_key == "target_url":
+            if isinstance(cur, str) and cur in meta.urls:
+                out[arg_name] = meta.urls[cur]
+            elif not cur:
+                url = meta.urls.get("URL1") or next(iter(meta.urls.values()), "")
+                if url:
+                    out[arg_name] = url
+        elif not cur and (val := getattr(meta, meta_key, None)):
+            out[arg_name] = val
+    return out
 
 
 def _cache_path(
-    cache_dir: Path,
-    raw_goal: str,
-    model: str,
-    *,
-    system_prompt: str = "",
-    thinking_level: str = "",
-    splitter_hints: Sequence[str] | None = None,
-    setup_tools: Sequence[ToolSpec | str | dict[str, Any]] | None = None,
+    cache_dir: Path, content: str, model: str, *, system_prompt: str = SPLITTER_SYSTEM_PROMPT, thinking_level: str = "",
+    splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
 ) -> Path:
-    key = compute_split_cache_key(
-        raw_goal,
-        model,
-        system_prompt=system_prompt,
-        thinking_level=thinking_level,
-        splitter_hints=splitter_hints,
-        setup_tools=setup_tools,
+    digest = compute_split_cache_key(
+        content, model, system_prompt=system_prompt, thinking_level=thinking_level,
+        splitter_hints=splitter_hints, setup_tools=setup_tools,
     )
-    return cache_dir / f"{key}.json"
+    return cache_dir / f"{digest}.json"
 
 
-def bind_setup_tool_args(
-    tool_spec: ToolSpec,
-    explicit_args: dict[str, Any],
-    meta: SplitMeta | None,
-) -> dict[str, Any]:
-    """Bind metadata values declared in ``ToolSpec.meta_arg_bindings`` when omitted by caller."""
-    merged = dict(explicit_args or {})
-    if meta is None or not tool_spec.meta_arg_bindings:
-        return merged
-    meta_dict = meta.model_dump()
-    extra = meta.extra if isinstance(meta.extra, dict) else {}
-    for arg_name, meta_key in tool_spec.meta_arg_bindings.items():
-        if merged.get(arg_name):
-            continue
-        val = meta_dict.get(meta_key) if meta_key in meta_dict else extra.get(meta_key)
-        if not val and meta_key == "target_url" and meta.urls:
-            val = next(iter(meta.urls.values()), None)
-        if val not in (None, ""):
-            merged[arg_name] = val
-    return merged
+def _is_prod_label(value: str) -> bool:
+    cleaned = re.sub(r"[\s_\-()（）]+", " ", str(value or "").strip().lower()).strip()
+    tokens = cleaned.split()
+    return bool(cleaned) and (
+        cleaned in _PROD_ENV_TOKENS or (any(t in _PROD_ENV_TOKENS for t in tokens) and all(t in _PROD_PHRASE_TOKENS for t in tokens))
+    )
 
 
-def make_direct_plan(
-    action_text: str,
-    *,
-    assert_spec: str = "",
-    meta: SplitMeta | None = None,
+def normalize_swimlane_args(args: dict[str, Any], *, meta_env: str = "", meta_swimlane: str = "") -> dict[str, Any]:
+    out = dict(args)
+    lane = str(out.get("lane") or out.get("swimlane") or meta_swimlane or "").strip()
+    env = str(out.get("env") or "").strip()
+    parts = lane.split("/", 1) if "/" in lane else (lane.split(None, 1) if not env and lane else [])
+    if len(parts) == 2 and (p0 := parts[0].strip().lower()) in ("boe", "ppe", "prod", "product"):
+        env, lane = env or ("prod" if p0 in ("prod", "product") else p0), parts[1].strip()
+    env = env or meta_env.strip()
+    env = "prod" if _is_prod_label(env) else (env.lower() if env.lower() in ("boe", "ppe") else env)
+    if not env and lane:
+        if _is_prod_label(lane):
+            env, lane = "prod", ""
+        elif lane.lower() in ("ppe", "boe"):
+            env, lane = lane.lower(), ""
+        elif lane.lower().startswith("ppe_"):
+            env = "ppe"
+    elif (env == "prod" and _is_prod_label(lane)) or (env in ("boe", "ppe") and lane.lower() == env):
+        lane = ""
+    out.pop("swimlane", None)
+    if lane or "lane" in args or "swimlane" in args or env == "prod":
+        out["lane"] = lane
+    if env:
+        out["env"] = env
+    return out
+
+
+def _parse_raw_sub_assertions(raw_items: Any, raw_anchors: Any = None, *, step_idx: int = 0) -> tuple[list[str], list[int]]:
+    if raw_items is None:
+        return [], []
+    if not isinstance(raw_items, list):
+        raise ValueError(f"steps[{step_idx}].sub_assertions must be a list (got {type(raw_items).__name__}: {raw_items!r})")
+    exp_anc: list[int] = []
+    if raw_anchors is not None:
+        if not isinstance(raw_anchors, list):
+            raise ValueError(f"steps[{step_idx}].sub_assertion_anchors must be a list of integers (got {type(raw_anchors).__name__})")
+        for i, a in enumerate(raw_anchors):
+            if isinstance(a, bool) or not isinstance(a, int):
+                raise ValueError(f"steps[{step_idx}].sub_assertion_anchors[{i}] must be an integer (got {a!r})")
+            exp_anc.append(max(0, a))
+    texts, anchors = [], []
+    for i, item in enumerate(raw_items):
+        if isinstance(item, dict):
+            raw_txt = next((item[k] for k in ("text", "assertion", "point") if item.get(k) is not None), None)
+            if not isinstance(raw_txt, str) or not raw_txt.strip():
+                raise ValueError(f"steps[{step_idx}].sub_assertions[{i}] object must contain non-empty string 'text' (got {item!r})")
+            raw_step = next((item[k] for k in ("after_step", "step", "sub_action_index") if item.get(k) is not None), None)
+            if raw_step is not None and (isinstance(raw_step, bool) or not isinstance(raw_step, int)):
+                raise ValueError(f"steps[{step_idx}].sub_assertions[{i}].after_step must be an integer (got {raw_step!r})")
+            texts.append(raw_txt.strip())
+            anchors.append(max(0, raw_step) if raw_step is not None else (exp_anc[i] if i < len(exp_anc) else 0))
+        elif isinstance(item, str):
+            if txt := item.strip():
+                texts.append(txt)
+                anchors.append(exp_anc[i] if i < len(exp_anc) else 0)
+        else:
+            raise ValueError(f"steps[{step_idx}].sub_assertions[{i}] must be a string or {{text, after_step}} object (got {item!r})")
+    return texts, anchors
+
+
+def _normalize_plan(
+    raw_obj: dict[str, Any], defaults: SplitMeta | None, *, raw_goal: str = "", ensure_login: bool = True,
+    platform: str = "", package_name: str = "", app_mode: str = "auto",
+    allowed_setup_tools: frozenset[str] | None = None,
 ) -> SplitPlan:
-    return SplitPlan(
-        meta=meta or SplitMeta(),
-        steps=[SplitStep(index=1, action=action_text.strip(), assert_spec=assert_spec.strip())],
-    )
+    is_web = platform.strip().lower() == "web"
+    strip_mobile = is_web or _is_generic_app_mode(platform, package_name, app_mode)
+    prep = dict(raw_obj)
+    if isinstance(raw_steps := prep.get("steps"), list):
+        norm_raw_steps = []
+        for idx, st in enumerate(raw_steps):
+            if isinstance(st, dict) and "sub_assertions" in st:
+                t, a = _parse_raw_sub_assertions(st.get("sub_assertions"), st.get("sub_assertion_anchors"), step_idx=idx)
+                norm_raw_steps.append({**st, "sub_assertions": t, "sub_assertion_anchors": a if any(x > 0 for x in a) else []})
+            else:
+                norm_raw_steps.append(st)
+        prep["steps"] = norm_raw_steps
+    try:
+        plan = SplitPlan.model_validate(prep)
+    except ValidationError as exc:
+        raise ValueError(_format_validation_error(exc)) from None
+
+    plan.raw_goal = raw_goal.strip() or plan.raw_goal.strip()
+    if defaults is not None:
+        for attr in ("phone", "password", "code", "payment_password", "swimlane", "env", "domain"):
+            if not getattr(plan.meta, attr) and (dv := getattr(defaults, attr)):
+                setattr(plan.meta, attr, dv)
+    if _is_prod_label(plan.meta.env):
+        plan.meta.env = "prod"
+    if plan.meta.env == "prod" and _is_prod_label(plan.meta.swimlane):
+        plan.meta.swimlane = ""
+    elif not plan.meta.env and _is_prod_label(plan.meta.swimlane):
+        plan.meta.env, plan.meta.swimlane = "prod", ""
+
+    cleaned_setup: list[dict[str, Any]] = []
+    for item in plan.setup_tools:
+        tname = str(item.get("tool") or "").strip()
+        tnorm = tname.lower().replace("-", "_").replace(" ", "_")
+        targs = item.get("args") if isinstance(item.get("args"), dict) else {}
+        if not tname:
+            continue
+        if allowed_setup_tools is not None and tnorm not in allowed_setup_tools:
+            continue
+        if allowed_setup_tools is None and strip_mobile and tnorm in _MOBILE_ONLY_SETUP_TOOLS:
+            continue
+        if tnorm == "switch_swimlane":
+            item = {**item, "args": normalize_swimlane_args(targs, meta_env=plan.meta.env, meta_swimlane=plan.meta.swimlane)}
+        cleaned_setup.append(item)
+
+    if (
+        ensure_login and not strip_mobile and plan.meta.phone and (plan.meta.password or plan.meta.code)
+        and not (plan.raw_goal and _GUEST_OR_UNLOGGED_RE.search(plan.raw_goal))
+    ):
+        has_login = any(str(i.get("tool") or "").strip() == "login" for i in cleaned_setup) or any(
+            isinstance(st.tool_call, dict) and str(st.tool_call.get("tool") or "").strip() == "login" for st in plan.steps
+        )
+        if not has_login:
+            cleaned_setup.append({
+                "tool": "login",
+                "args": {"phone": plan.meta.phone, **({"password": plan.meta.password} if plan.meta.password else {}), **({"code": plan.meta.code} if plan.meta.code else {})},
+            })
+
+    swim_idxs = [i for i, it in enumerate(cleaned_setup) if str(it.get("tool") or "").strip() == "switch_swimlane"]
+    login_idxs = {i for i, it in enumerate(cleaned_setup) if str(it.get("tool") or "").strip() == "login"}
+    if swim_idxs and login_idxs and min(login_idxs) < (last_swim := max(swim_idxs)):
+        moved = [it for i, it in enumerate(cleaned_setup) if i < last_swim and i in login_idxs]
+        rem = [it for i, it in enumerate(cleaned_setup) if not (i < last_swim and i in login_idxs)]
+        ins = max(i for i, it in enumerate(rem) if str(it.get("tool") or "").strip() == "switch_swimlane") + 1
+        cleaned_setup = rem[:ins] + moved + rem[ins:]
+    plan.setup_tools = cleaned_setup
+
+    fixed_steps: list[SplitStep] = []
+    for i, st in enumerate(plan.steps, start=1):
+        sub_acts = [x.strip() for x in st.sub_actions if x.strip()]
+        sub_asserts = [x.strip() for x in st.sub_assertions if x.strip()]
+        norm_anc = (
+            [max(0, min(max(1, len(sub_acts)) if sub_acts else 1, a)) for a in st.sub_assertion_anchors]
+            if (sub_asserts and len(st.sub_assertion_anchors) == len(sub_asserts) and any(a > 0 for a in st.sub_assertion_anchors))
+            else []
+        )
+        norm_tc = st.tool_call if isinstance(st.tool_call, dict) else None
+        if norm_tc is not None:
+            tc_name = str(norm_tc.get("tool") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            if not tc_name or tc_name in _GUI_ACTION_TOOL_NAMES or (strip_mobile and tc_name in _MOBILE_ONLY_SETUP_TOOLS):
+                norm_tc = None
+            elif tc_name == "switch_swimlane":
+                tc_args = norm_tc.get("args") if isinstance(norm_tc.get("args"), dict) else {}
+                norm_tc = {**norm_tc, "args": normalize_swimlane_args(tc_args, meta_env=plan.meta.env, meta_swimlane=plan.meta.swimlane)}
+        if not (action_clean := st.action.strip()) and not norm_tc:
+            raise ValueError(f"Schema validation failed:\n- steps[{i - 1}].action: must be a non-empty string")
+        fixed_steps.append(SplitStep(
+            index=i, action=action_clean, assert_spec=st.assert_spec.strip() or "；".join(sub_asserts),
+            conditional=bool(st.conditional), depends_on_prior_stage=bool(st.depends_on_prior_stage),
+            tool_call=norm_tc, sub_actions=sub_acts, sub_assertions=sub_asserts, sub_assertion_anchors=norm_anc,
+        ))
+    plan.steps = fixed_steps
+    if not plan.steps and not plan.setup_tools:
+        raise ValueError("Schema validation failed:\n- steps: must contain at least one step when setup_tools is empty")
+    return plan
 
 
-def _normalize_plan(obj: dict[str, Any], default_meta: SplitMeta | None) -> SplitPlan:
-    plan = _sllm.validate_pydantic_model(SplitPlan, obj)
-    if default_meta is not None:
-        merged_urls = {**default_meta.urls, **plan.meta.urls}
-        merged_extra = {**default_meta.extra, **plan.meta.extra}
-        plan = plan.model_copy(update={"meta": SplitMeta(urls=merged_urls, extra=merged_extra)})
-    steps = [st.model_copy(update={"index": i}) for i, st in enumerate(plan.steps, start=1)]
-    return plan.model_copy(update={"steps": steps})
+def _format_meta_hint(default_meta: SplitMeta | None) -> str:
+    if default_meta is None:
+        return ""
+    hint = {k: v for k, v in default_meta.model_dump().items() if v and k not in ("password", "payment_password", "code")}
+    return f"\n\nKnown metadata:\n{json.dumps(hint, ensure_ascii=False)}" if hint else ""
+
+
+def _compact_split_error(error: str, max_len: int = 96) -> str:
+    cleaned = " ".join((error or "").replace("\r", "\n").splitlines()).strip()
+    if cleaned.startswith("Schema validation failed:"):
+        rest = cleaned[len("Schema validation failed:") :].strip().lstrip("- ").strip()
+        cleaned = f"格式校验未通过：{rest}" if rest else "格式校验未通过"
+    elif cleaned.startswith("JSON syntax error"):
+        cleaned = f"JSON 语法错误：{cleaned[len('JSON syntax error') :].lstrip(' :')}"
+    elif cleaned.startswith("Empty response"):
+        cleaned = "模型返回为空，正在重试"
+    return cleaned if len(cleaned) <= max_len else cleaned[: max_len - 1].rstrip() + "…"
 
 
 async def _emit_split_progress(
-    on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None,
-    payload: dict[str, Any],
+    on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None, payload: dict[str, Any]
 ) -> None:
     if on_progress is None:
         return
     with contextlib.suppress(Exception):
-        res = on_progress(payload)
-        if inspect.isawaitable(res):
+        if inspect.isawaitable(res := on_progress(payload)):
             await res
 
 
 async def _call_splitter_with_repair(
-    *,
-    sys_prompt: str,
-    user_content: str,
-    default_meta: SplitMeta | None,
-    resolved_base: str,
-    resolved_key: str,
-    resolved_model: str,
-    dialect: str,
-    stateful_kv: bool,
-    initial_reasoning: str,
-    initial_max_tokens: int,
-    client: httpx.AsyncClient | None,
-    timeout_s: float,
-    max_repair_rounds: int,
-    error_prefix: str,
+    *, sys_prompt: str, user_content: str, raw_goal: str, default_meta: SplitMeta | None, ensure_login: bool,
+    platform: str, resolved_base: str, resolved_key: str, resolved_model: str, dialect: str, slot_id: int | None,
+    initial_reasoning: str, initial_max_tokens: int, client: httpx.AsyncClient | None, timeout_s: float,
+    max_repair_rounds: int, error_prefix: str, package_name: str = "", app_mode: str = "auto",
+    stateful_kv: bool = False, allowed_setup_tools: frozenset[str] | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
-    owns_client = client is None
-    hc = client or httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout_s, connect=10.0),
-        trust_env=False,
-        proxy=resolve_http_proxy(resolved_base),
+    is_replan = error_prefix.strip().lower() == "replan"
+    mode, verb, short_model = ("replan" if is_replan else "split"), ("重新规划" if is_replan else "拆解任务"), (resolved_model or "LLM").strip()
+
+    async def _on_attempt(ev: _sllm.StructuredAttemptEvent) -> None:
+        if ev.stage == "succeeded":
+            return
+        eff = (ev.reasoning_effort or "").strip().lower()
+        if ev.stage == "attempt_start" and ev.repair_round == 0:
+            msg = f"正在调用 {short_model} {verb}{f' · {eff} 思考' if eff and eff not in ('none', 'off') else ''}…"
+            detail = f"首轮{verb}（上限 {ev.max_tokens} tokens）"
+        elif ev.stage == "attempt_start":
+            msg, detail = f"第 {ev.repair_round}/{ev.max_repair_rounds} 次格式自修复（{eff or 'low'} 思考）…", _compact_split_error(ev.error)
+        elif ev.stage == "repair_retry":
+            msg, detail = f"校验未通过，准备第 {ev.repair_round}/{ev.max_repair_rounds} 次自修复（{eff or 'low'} 思考）…", _compact_split_error(ev.error)
+        else:
+            msg, detail = f"{verb}失败（已自修复 {ev.max_repair_rounds} 次）", _compact_split_error(ev.error)
+        await _emit_split_progress(on_progress, {
+            "kind": ev.stage, "mode": mode, "attempt": ev.attempt, "total_attempts": ev.total_attempts,
+            "repair_round": ev.repair_round, "max_repair_rounds": ev.max_repair_rounds, "reasoning_effort": eff,
+            "max_tokens": ev.max_tokens, "model": short_model, "elapsed_ms": round(ev.elapsed_ms, 1), "message": msg, "detail": detail,
+        })
+
+    result = await _sllm.call_structured_json_with_repair(
+        base_messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_content}],
+        validator=lambda obj: _normalize_plan(
+            obj, default_meta, raw_goal=raw_goal, ensure_login=ensure_login, platform=platform,
+            package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed_setup_tools,
+        ),
+        base_url=resolved_base, api_key=resolved_key, model=resolved_model, dialect=dialect, slot_id=slot_id,
+        initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
+        max_repair_rounds=max_repair_rounds,
+        client=client, timeout_s=timeout_s, error_prefix=error_prefix,
+        extra_repair_hint='确保所有字符串字段非 null（缺失填 ""），`sub_actions` 数组内每项均为非空纯字符串。',
+        on_attempt=_on_attempt if on_progress is not None else None,
     )
-    endpoint = f"{resolved_base.rstrip('/')}/chat/completions"
-
-    async def _invoke(msgs: list[dict[str, Any]], attempt: int) -> tuple[str, str, dict[str, Any]]:
-        fields = _sllm.build_reasoning_payload_fields(
-            base_url=resolved_base,
-            model=resolved_model,
-            dialect=dialect,
-            attempt=attempt,
-            initial_reasoning=initial_reasoning,
-            initial_max_tokens=initial_max_tokens,
-            stateful_kv=stateful_kv,
-        )
-        content, reasoning, usage, _ = await _sllm.post_chat_completion_with_retry(
-            hc,
-            endpoint,
-            headers_fn=lambda: build_llm_headers(resolved_base, resolved_key, model=resolved_model),
-            payload_fn=lambda: {
-                "model": resolved_model,
-                "messages": msgs,
-                "stream": False,
-                "temperature": 0.0,
-                "response_format": {"type": "json_object"},
-                **fields,
-            },
-            error_prefix=error_prefix,
-        )
-        return content, reasoning, usage
-
-    try:
-        res = await _sllm.run_structured_repair_loop(
-            base_messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_content}],
-            invoke=_invoke,
-            validator=lambda obj: _normalize_plan(obj, default_meta),
-            max_repair_rounds=max_repair_rounds,
-            error_prefix=error_prefix,
-        )
-        return res.value
-    finally:
-        if owns_client:
-            await hc.aclose()
+    n, rounds = len(result.value.steps), max(0, int(max_repair_rounds))
+    repair_note = f"，经 {result.attempts - 1} 次自修复" if result.attempts > 1 else ""
+    await _emit_split_progress(on_progress, {
+        "kind": "succeeded", "mode": mode, "attempt": result.attempts, "total_attempts": 1 + rounds,
+        "repair_round": max(0, result.attempts - 1), "max_repair_rounds": rounds, "reasoning_effort": "",
+        "max_tokens": 0, "model": short_model, "stages": n, "elapsed_ms": round(result.elapsed_ms, 1),
+        "message": f"{verb}完成（{n} 阶段，{result.elapsed_ms / 1000.0:.1f}s{repair_note}）", "detail": "",
+    })
+    return result.value
 
 
 async def split_case_intent(
-    raw_goal: str,
-    *,
-    base_url: str | None = None,
-    api_key: str | None = None,
-    model: str | None = None,
-    dialect: str = "deepseek",
-    stateful_kv: bool = False,
-    platform: str = "",
-    splitter_hints: Sequence[str] | None = None,
-    setup_tools: Sequence[ToolSpec | str | dict[str, Any]] | None = None,
-    default_meta: SplitMeta | None = None,
-    cache_dir: str | Path = DEFAULT_SPLIT_CACHE_DIR,
-    use_cache: bool = True,
-    client: httpx.AsyncClient | None = None,
-    timeout_s: float = 45.0,
-    max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS,
-    thinking_level: str | None = None,
+    raw_goal: str, *, default_meta: SplitMeta | None = None, base_url: str | None = None, api_key: str | None = None,
+    model: str | None = None, dialect: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto",
+    slot_id: int | None = None, cache_dir: Path = DEFAULT_SPLIT_CACHE_DIR, use_cache: bool = True,
+    client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
+    max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
+    stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
-    if not (text := raw_goal.strip()):
+    t0, text = time.perf_counter(), raw_goal.strip()
+    if not text:
         raise ValueError("Cannot split empty case text")
-    t0 = time.perf_counter()
     rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, require_key=client is None)
-    sys_prompt = build_splitter_system_prompt(
-        platform=platform,
-        splitter_hints=splitter_hints,
-        setup_tools=setup_tools,
+    eff_chunk = bool(chunk_steps and not (len(text) < 180 and len(_MULTI_STEP_MARKER_RE.findall(text)) < 2))
+    sys_prompt = _build_splitter_system_prompt(
+        base_prompt=SPLITTER_SYSTEM_PROMPT, chunk_steps=eff_chunk, platform=platform,
+        package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
     )
+    allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
     exp_think = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL"))
-    init_reason = exp_think or ("low" if len(text) >= 180 else "none")
-    init_tokens = _sllm.recommended_max_tokens(4096, init_reason)
-    cdir = Path(cache_dir)
+    init_reason = exp_think or ("low" if (eff_chunk and len(text) >= 180) else "none")
+    init_tokens = _sllm.recommended_max_tokens(6144 if eff_chunk else 4096, init_reason)
+    cdir, hint = Path(cache_dir), plan_hint(text)
     cpath = _cache_path(
-        cdir,
-        text,
-        rm,
-        system_prompt=sys_prompt,
-        thinking_level=exp_think,
-        splitter_hints=splitter_hints,
-        setup_tools=setup_tools,
+        cdir, text, rm, system_prompt=sys_prompt, thinking_level=exp_think,
+        splitter_hints=splitter_hints, setup_tools=setup_tools,
     )
     if use_cache and cpath.is_file():
         with contextlib.suppress(Exception):
-            cached = json.loads(cpath.read_text(encoding="utf-8"))
-            if isinstance(cached, dict):
-                plan = _normalize_plan(cached, default_meta)
-                if not _missing_input_values(text, plan):
-                    await _emit_split_progress(on_progress, {
-                        "kind": "cache_hit",
-                        "stages": len(plan.steps),
-                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                    })
-                    return plan
-    meta_hint = f"\n\n[Metadata]\n{default_meta.model_dump_json()}" if default_meta is not None else ""
-    hint = plan_hint(text)
-    plan = await _call_splitter_with_repair(
-        sys_prompt=sys_prompt,
-        user_content=text + meta_hint + hint,
-        default_meta=default_meta,
-        resolved_base=rb,
-        resolved_key=rk,
-        resolved_model=rm,
-        dialect=dialect,
-        stateful_kv=stateful_kv,
-        initial_reasoning=init_reason,
-        initial_max_tokens=init_tokens,
-        client=client,
-        timeout_s=timeout_s,
-        max_repair_rounds=max_repair_rounds,
-        error_prefix="Splitter",
-    )
+            if isinstance(cached := json.loads(cpath.read_text(encoding="utf-8")), dict):
+                plan = _normalize_plan(cached, default_meta, raw_goal=text, platform=platform, package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed)
+                if missing := plan_hint(text, plan):
+                    hint = missing
+                    raise ValueError("Incomplete cached plan")
+                await _emit_split_progress(on_progress, {
+                    "kind": "cache_hit", "mode": "split", "attempt": 1, "total_attempts": 1, "repair_round": 0,
+                    "max_repair_rounds": max(0, int(max_repair_rounds)), "reasoning_effort": init_reason, "max_tokens": 0,
+                    "model": rm, "stages": len(plan.steps), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "message": f"命中拆分缓存（{len(plan.steps)} 阶段）", "detail": "",
+                })
+                return plan
+    for _ in range(2):
+        plan = await _call_splitter_with_repair(
+            sys_prompt=sys_prompt, user_content=text + _format_meta_hint(default_meta) + hint, raw_goal=text,
+            default_meta=default_meta, ensure_login=True, platform=platform, package_name=package_name, app_mode=app_mode,
+            resolved_base=rb, resolved_key=rk, resolved_model=rm, dialect=dialect, slot_id=slot_id,
+            initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
+            max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
+            allowed_setup_tools=allowed, on_progress=on_progress,
+        )
+        if not (hint := plan_hint(text, plan)):
+            break
+    else:
+        if not _missing_input_values(text, plan) and plan.steps:
+            print(
+                f"[splitter] WARNING: proceeding after retry with remaining guarded-action diff: {_missing_guarded_actions(text, plan)}",
+                file=sys.stderr,
+            )
+            return plan
+        raise ValueError("Splitter omitted guarded actions or explicit numeric input values after retry")
     if use_cache:
         with contextlib.suppress(OSError):
             cdir.mkdir(parents=True, exist_ok=True)
@@ -382,51 +557,32 @@ async def split_case_intent(
 
 
 async def replan_case_intent(
-    raw_goal: str,
-    *,
-    replan_reason: str,
-    execution_context: str = "",
-    default_meta: SplitMeta | None = None,
-    base_url: str | None = None,
-    api_key: str | None = None,
-    model: str | None = None,
-    dialect: str = "deepseek",
-    stateful_kv: bool = False,
-    platform: str = "",
-    splitter_hints: Sequence[str] | None = None,
-    setup_tools: Sequence[ToolSpec | str | dict[str, Any]] | None = None,
-    client: httpx.AsyncClient | None = None,
-    timeout_s: float = 45.0,
-    max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS,
-    thinking_level: str | None = None,
+    raw_goal: str, *, replan_reason: str, execution_context: str = "", default_meta: SplitMeta | None = None,
+    already_ran_login: bool = False, base_url: str | None = None, api_key: str | None = None, model: str | None = None,
+    dialect: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto", slot_id: int | None = None,
+    client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
+    max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
+    stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
+    on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
         raise ValueError("Cannot replan empty case text")
     rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, require_key=client is None)
-    sys_prompt = build_splitter_system_prompt(
-        base_prompt=REPLAN_SYSTEM_PROMPT,
-        platform=platform,
-        splitter_hints=splitter_hints,
-        setup_tools=setup_tools,
-    )
     user_content = (
-        f"[Original Case]\n{text}\n\n[Replan Reason]\n{replan_reason.strip() or 'execution went off-track'}\n\n"
-        f"[Execution Context]\n{execution_context.strip() or '(none)'}{plan_hint(text, recovery=True)}"
+        f"[Original User Case]\n{text}\n\n[Replan Reason]\n{replan_reason.strip() or 'execution went off-track'}\n\n"
+        f"[Execution Context]\n{execution_context.strip() or '(no execution history yet)'}{_format_meta_hint(default_meta)}{plan_hint(text, recovery=True)}"
     )
+    allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
     init_reason = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL")) or "none"
     return await _call_splitter_with_repair(
-        sys_prompt=sys_prompt,
-        user_content=user_content,
-        default_meta=default_meta,
-        resolved_base=rb,
-        resolved_key=rk,
-        resolved_model=rm,
-        dialect=dialect,
-        stateful_kv=stateful_kv,
-        initial_reasoning=init_reason,
-        initial_max_tokens=_sllm.recommended_max_tokens(4096, init_reason),
-        client=client,
-        timeout_s=timeout_s,
-        max_repair_rounds=max_repair_rounds,
-        error_prefix="Replan",
+        sys_prompt=_build_splitter_system_prompt(
+            base_prompt=REPLAN_SYSTEM_PROMPT, chunk_steps=chunk_steps, platform=platform,
+            package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
+        ),
+        user_content=user_content, raw_goal=text, default_meta=default_meta, ensure_login=not already_ran_login,
+        platform=platform, package_name=package_name, app_mode=app_mode, resolved_base=rb, resolved_key=rk, resolved_model=rm,
+        dialect=dialect, slot_id=slot_id, initial_reasoning=init_reason,
+        initial_max_tokens=_sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason),
+        client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
+        stateful_kv=stateful_kv, allowed_setup_tools=allowed, on_progress=on_progress,
     )

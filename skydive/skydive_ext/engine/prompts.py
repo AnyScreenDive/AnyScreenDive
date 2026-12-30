@@ -1,75 +1,79 @@
-"""Minimal, app-agnostic Model-First system and stage prompts for Skydive."""
+"""Mobile system prompt and per-step execution prompt builders (pure executor, ZERO assert_spec)."""
 
 from __future__ import annotations
 
 from skydive_ext.devices.protocol import DevicePlatform
 
-SYSTEM_ALERT_TOOL_INSTRUCTIONS = (
-    "- `inspect_system_alert` — inspect whether a native OS permission or system alert dialog is blocking the screen.\n"
-    "- `dismiss_system_alert button=\"Allow\"` — dismiss the active OS alert dialog using the exact button label."
-)
-
-_OS_LABELS: dict[str, str] = {
-    "android": "Android",
-    "ios": "iOS",
-    "harmony": "HarmonyOS",
-    "macos": "macOS",
-    "desktop": "desktop GUI",
-    "web": "web browser",
+_OS_LABELS = {"ios": "iOS", "harmony": "HarmonyOS", "macos": "macOS", "desktop": "Desktop", "web": "Web browser"}
+_NAV_RULES = {
+    "ios": "iOS navigation: iOS has NO hardware back key — tap the top-left '<' / close button inside the page or emit `press back` to perform a left-edge swipe.",
+    "harmony": "HarmonyOS navigation: HarmonyOS uses gesture navigation (no hardware back key and no 3-button system bar) — tap the top-left '<' / close button inside the page or emit `press back` to perform a left-edge swipe; the thin bottom indicator bar is system gesture only.",
+    "macos": "macOS navigation: use explicit window buttons, app menus, or shortcuts inside the target app.",
+    "desktop": "Desktop navigation: use explicit window buttons, menus, taskbar/dock controls, links, or shortcuts inside the target window; do NOT assume a mobile navigation bar.",
+    "web": "Web browser navigation: there is NO mobile system navigation bar — interact directly with in-page links, tabs, buttons, and menus, and use `press back` for browser history back.",
 }
+_ANDROID_NAV = {
+    "normalized": "Android navigation bar warning: the bottom-most black Android system bar (◁ ○ □, y>950 in 0..1000) is NEVER the app tab bar — app bottom tabs sit strictly above it (y≈910-930 in 0..1000). Use `press back` for system back.",
+    "pixel": "Android navigation bar warning: the bottom-most black Android system bar (◁ ○ □, bottom 5%, e.g. y>1400 on 1470px) is NEVER the app tab bar — app bottom tabs sit strictly above it (~91-93%, e.g. y≈1350 on 1470px). Use `press back` for system back.",
+}
+_WEB_READINESS = (
+    "Judge screen readiness strictly from the live screenshot: post-action network & visible-image settle runs automatically after every action. "
+    'When the live screenshot already shows rendered content, proceed directly to the next action or `done "ok"` — do NOT emit precautionary `wait 600`; '
+    "only emit `wait 600` when the live screenshot visibly shows an active loading spinner, skeleton placeholder, or blank container."
+)
+_MOBILE_READINESS = (
+    "Judge screen readiness strictly from the live screenshot: if a transition, loading spinner, or skeleton placeholder is still rendering — "
+    "or the current step asks to wait/observe for an async update — emit `wait 600` until the expected content is visible."
+)
+_DESKTOP_PLATFORMS = frozenset({"web", "desktop", "macos"})
+_COMMON_HEAD = ("click X Y", "double_click X Y", "long_press X Y", "drag X1 Y1 X2 Y2")
+_DESKTOP_MID = ("scroll X Y DX DY", "move X Y", 'type "text"', "clear_text", "press back", "press enter", "press escape")
+_MOBILE_MID = ("swipe up", "swipe down", "swipe left", "swipe right", 'type "text"', "clear_text", "press back", "press enter", "press home", 'open_app "Package"')
+_COMMON_TAIL = ("app_tool tool_name key=value", "wait 600", 'done "ok"', 'unreachable "brief reason"')
+SYSTEM_ALERT_TOOL_INSTRUCTIONS = (
+    "- app_tool inspect_system_alert  (read-only check for an out-of-band OS system alert and its exact button labels)\n"
+    '- app_tool dismiss_system_alert button="<exact>" [expected_alert_text="<text>"]  (explicitly click the chosen OS system alert button and verify dismissal)'
+)
 
 
 def _fast_action_commands(platform: DevicePlatform, has_urls: bool) -> str:
-    open_line = '   - `open_url URL1` (registered placeholder only)\n' if has_urls else ""
-    nav_line = (
-        '   - `press back` | `press enter` | `press escape` | `press backspace`\n'
-        if platform == "web"
-        else '   - `back` | `home` | `press enter` | `press escape` | `press backspace`\n'
+    url_cmds = ("open_url URL1",) if has_urls else ()
+    cmds = (
+        (*_COMMON_HEAD, *_DESKTOP_MID, *url_cmds, *_COMMON_TAIL)
+        if platform in _DESKTOP_PLATFORMS
+        else (*_COMMON_HEAD, *_MOBILE_MID, *url_cmds, "relaunch", *_COMMON_TAIL)
     )
-    return (
-        "   - `click X Y` | `double_click X Y` | `long_press X Y [MS]`\n"
-        "   - `drag X1 Y1 X2 Y2` | `swipe up|down|left|right`\n"
-        "   - `scroll X Y DX DY`\n"
-        '   - `type "text"` | `clear_text [COUNT]`\n'
-        f"{nav_line}{open_line}"
-        '   - `app_tool <name> key=val`\n'
-        "   - `wait MS`\n"
-        '   - `done "ok"` | `unreachable "reason"` | `fail "reason"`\n'
-    )
+    return "".join(f"   {c}\n" for c in cmds)
 
 
 def build_mobile_system_prompt(
-    *,
-    platform: DevicePlatform = "android",
-    coord_space: str = "pixel",
-    urls: dict[str, str] | None = None,
-    toolkit_instructions: str = "",
+    platform: DevicePlatform = "android", coord_space: str = "pixel", *,
+    toolkit_instructions: str = "", urls: dict[str, str] | None = None,
     supports_system_alert: bool | None = None,
 ) -> str:
-    os_label = _OS_LABELS.get(platform, "screen")
+    """Build the immutable Message 0 system prompt for mobile/web pure-execution runs."""
+    os_label = _OS_LABELS.get(platform, "Android")
+    nav_rule = _NAV_RULES.get(platform) or _ANDROID_NAV["normalized" if coord_space == "normalized" else "pixel"]
     coord_rule = (
-        "Coordinates: normalized `[0, 1000]` integers matching the screen (`0 0` = top-left, `1000 1000` = bottom-right). After each pointer action, a red crosshair marks where the last action landed."
+        "Coordinates: normalized 0..1000 (`0 0` = top-left, `1000 1000` = bottom-right). After each pointer action, a red crosshair marks where the last action landed."
         if coord_space == "normalized"
         else "Coordinates: exact screenshot pixel coordinates matching the stated `W×H` resolution (`0 0` = top-left, `W H` = bottom-right). After each pointer action, a red crosshair marks where the last action landed."
     )
-    url_block = (
-        "Registered URL placeholders (call `open_url URL1`, do NOT spell out full URLs):\n"
-        + "\n".join(f"- {k}" for k in sorted(urls))
-        + "\n"
-        if urls
-        else ""
-    )
+    url_block = ("Registered URL placeholders (call `open_url URL1`, do NOT spell out full URLs):\n" + "\n".join(f"- {k}" for k in sorted(urls)) + "\n") if urls else ""
+    inc_alert = (platform in ("ios", "harmony")) if supports_system_alert is None else bool(supports_system_alert)
     tk_parts = [s] if (s := toolkit_instructions.strip()) else []
-    if supports_system_alert and "inspect_system_alert" not in toolkit_instructions:
+    if inc_alert and "inspect_system_alert" not in toolkit_instructions:
         tk_parts.append(SYSTEM_ALERT_TOOL_INSTRUCTIONS)
-    tool_block = f"\nRegistered Tools (invoke via `app_tool <name> key=val`):\n{'\n'.join(tk_parts)}\n" if tk_parts else ""
+    tool_block = f"\nRegistered App Tools (invoke via `app_tool <name> key=val`):\n{'\n'.join(tk_parts)}\n" if tk_parts else ""
     return (
         f"You are a fast, precise {os_label} UI executor.\n"
-        'Perform the requested step on the screen and stop with `done "ok"` as soon as the target state visibly completes.\n\n'
-        f"Core Rules:\n- {coord_rule}\n"
-        "- Operate strictly 1 action per turn so you see the updated screenshot and red crosshair after every action.\n"
-        '- `type "text"` sends text via the OS/browser input channel to a focused text field; click the field first if not focused.\n'
-        "- Only emit `wait 600` when the view is actively transitioning or still rendering.\n"
+        'Your ONLY job is to perform the requested operational step on the screen and stop with `done "ok"` as soon as the target screen or action visibly completes.\n\n'
+        f"Core Rules:\n- {coord_rule}\n- {nav_rule}\n"
+        "- Stay inside the current target app: NEVER switch to unrelated external apps or system settings unless the step explicitly asks for them.\n"
+        "- Operate in a strict 1-action-per-step closed loop: emit ONE action line and stop so you see the updated screenshot and red crosshair after EVERY action — including on compact multi-row or 6-digit numeric keypads. Verify each tap with the red crosshair; if a click lands on the wrong target or a neighboring row/column, NEVER repeat the same coordinate — compute the offset and adjust immediately.\n"
+        "- Act directly on visible in-page controls; for horizontal tab bars, click the visible or partially clipped tab directly instead of full-screen `swipe left` or `swipe right`.\n"
+        '- Text input vs custom in-app keypads: `type "text"` sends text through the OS input method to a focused text field (if an on-screen system keyboard is already open, emit `type "text"` directly; otherwise tap the input field first to focus it). Custom in-app numeric/amount keypads drawn inside the page are touch buttons that ignore OS `type` input — tap their on-screen keys directly.\n'
+        f"- {_WEB_READINESS if platform == 'web' else _MOBILE_READINESS}\n"
         "- Do not output markdown fences, explanations, XML tags, or extra prose.\n"
         f"{url_block}{tool_block}\nTwo modes signaled by the final user message tag:\n"
         f"1. `[MODE: FAST_ACTION]` — emit EXACTLY ONE plain-text command:\n{_fast_action_commands(platform, bool(urls))}"
@@ -79,26 +83,24 @@ def build_mobile_system_prompt(
 
 
 def build_step_goal_prompt(
-    step_index: int,
-    total_steps: int,
-    action_text: str,
-    *,
-    platform: DevicePlatform = "web",
-    coord_space: str = "pixel",
-    urls: dict[str, str] | None = None,
-    sub_actions: list[str] | None = None,
+    step_index: int, total_steps: int, action_text: str, *, platform: DevicePlatform = "android",
+    coord_space: str = "pixel", urls: dict[str, str] | None = None, sub_actions: list[str] | None = None,
 ) -> str:
-    """Build a pure operational goal string for one stage (zero assert_spec)."""
-    del platform, coord_space
+    """Build a pure operational goal string for one stage (ZERO assert_spec ever)."""
+    _ = coord_space
     clean_subs = [str(s).strip() for s in (sub_actions or []) if str(s).strip()]
     joined = action_text + " " + " ".join(clean_subs)
     url_hint = f" (available placeholders: {', '.join(sorted(urls))})" if (urls and "URL" in joined) else ""
     if len(clean_subs) >= 2:
+        preamble = (
+            f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; post-action CDP network & visible-image settle runs automatically — when content is already visible, proceed directly without precautionary `wait 600`, and only emit `wait 600` if an active loading spinner, skeleton placeholder, or blank container is visible):"
+            if platform == "web"
+            else f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; if a sub-step's view is still loading or showing skeleton placeholders, emit `wait 600` until its content renders before advancing to the next sub-step):"
+        )
         checklist = "\n".join(f"{i}. {item}" for i, item in enumerate(clean_subs, start=1))
         return (
-            f"Stage {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n"
-            f"Execute ALL {len(clean_subs)} sub-steps in order (1 action per turn):\n{checklist}\n"
-            f'Do NOT emit `done "ok"` until EVERY numbered sub-step (1..{len(clean_subs)}) is complete.'
+            f"Stage {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n{preamble}\n{checklist}\n"
+            f'CRITICAL: Do NOT emit `done "ok"` until EVERY numbered sub-step above (1..{len(clean_subs)}) has been completed in order.'
         )
     return (
         f"Step {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n"

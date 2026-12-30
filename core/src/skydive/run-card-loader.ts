@@ -1,0 +1,170 @@
+/** Cached run-card loader and asset URL rewriter honoring canonical `run-card.json` and `recording_path`. */
+
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import { RunCardSchema, type RunCard, type SkydiveRunStatus } from "@anyscreendive/protocol";
+import { LRUCache } from "lru-cache";
+import { readJsonFile } from "../shared/utils.ts";
+import { isInconclusiveToken, normalizeVerdict, resolveRunStatus, runStatusOutcome } from "./live-reducer.ts";
+import { isBlockedUriScheme, normalizeRunRelativePath, readSummaryMetadata } from "./models.ts";
+
+export type RunFileUrlBuilder = (runId: string, encodedRelativePath: string, runsKey: string | null) => string | null;
+export type FileProbeFn = (absPath: string, minBytes: number) => Promise<boolean> | boolean;
+
+export interface RunCardBuildOptions {
+  readonly runsRoot?: string;
+  readonly runsKey?: string | null;
+  readonly buildRunFileUrl?: RunFileUrlBuilder;
+  readonly fileProbeCache?: RunCardFileProbeCache;
+}
+
+export const sanitizeRunsSerialSegment = (raw: string): string =>
+  raw.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "device";
+
+export const defaultFileProbe = (absPath: string, minBytes = 0): Promise<boolean> =>
+  stat(absPath).then((s) => s.isFile() && (minBytes > 0 ? s.size > minBytes : true), () => false);
+
+export class RunCardFileProbeCache {
+  private readonly cache: LRUCache<string, boolean>;
+  private readonly probe: FileProbeFn;
+
+  constructor(opts: { maxEntries?: number; ttlMs?: number; probe?: FileProbeFn } = {}) {
+    this.probe = opts.probe ?? defaultFileProbe;
+    this.cache = new LRUCache<string, boolean>({
+      max: Math.max(16, opts.maxEntries ?? 1024),
+      ttl: Math.max(100, opts.ttlMs ?? 5_000),
+    });
+  }
+
+  async exists(absPath: string, minBytes = 0): Promise<boolean> {
+    const key = `${path.resolve(absPath)}:${minBytes}`;
+    const hit = this.cache.get(key);
+    if (hit !== undefined) return hit;
+    const result = await this.probe(absPath, minBytes);
+    this.cache.set(key, result);
+    return result;
+  }
+
+  clear(): void {
+    this.cache.clear();
+  }
+}
+
+export function resolveCanonicalRunsSerial(input: {
+  readonly runDir?: string | null;
+  readonly runsSerial?: string | null;
+  readonly runsRoot?: string | null;
+}): string | null {
+  const runDir = input.runDir?.trim() || null;
+  const serial = input.runsSerial?.trim() || null;
+  if (runDir && input.runsRoot?.trim()) {
+    const rel = path.relative(path.resolve(input.runsRoot), path.resolve(runDir)).replace(/\\/g, "/");
+    if (rel && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      const parts = rel.split("/").filter(Boolean);
+      if (parts.length >= 2) return parts[0]!;
+    }
+  }
+  if (serial && !/[^a-zA-Z0-9._-]/.test(serial)) return serial;
+  if (runDir) {
+    const parent = path.basename(path.dirname(path.resolve(runDir)));
+    if (parent && parent !== "." && parent !== path.sep) return sanitizeRunsSerialSegment(parent);
+  }
+  return serial ? sanitizeRunsSerialSegment(serial) : null;
+}
+
+function encodeRelPath(rel: string): string {
+  return rel
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+export async function rewriteRunCardUrls(
+  card: RunCard,
+  runDir: string,
+  opts: RunCardBuildOptions = {},
+): Promise<RunCard> {
+  const probe = opts.fileProbeCache ?? new RunCardFileProbeCache();
+  const buildUrl = opts.buildRunFileUrl;
+  const runsKey = opts.runsKey ?? null;
+  const resolveAsset = async (raw: string | null | undefined, minBytes = 1): Promise<string | null> => {
+    if (!raw || isBlockedUriScheme(raw)) return null;
+    if (/^https?:\/\//i.test(raw)) return raw;
+    const rel = normalizeRunRelativePath(raw, runDir);
+    if (!rel) return null;
+    if (!(await probe.exists(path.join(runDir, rel), minBytes))) return null;
+    return buildUrl ? buildUrl(card.runId, encodeRelPath(rel), runsKey) : `/${rel}`;
+  };
+
+  const reportURLString = card.reportURLString ?? (await resolveAsset("report.html", 1));
+  const videoURLString = card.videoURLString ?? (await resolveAsset("recording.mp4", 1));
+  const hasReportFile = card.hasReportFile || (await probe.exists(path.join(runDir, "report.html"), 1));
+  const stages = await Promise.all(
+    card.stages.map(async (st) => ({
+      ...st,
+      frameURLString: st.frameURLString ?? (await resolveAsset(st.frameRelativePath, 1)),
+    })),
+  );
+  return {
+    ...card,
+    hasReportFile,
+    reportURLString,
+    videoURLString,
+    stages,
+  };
+}
+
+/** Loads a validated `RunCard` from canonical `run-card.json` (with `summary.json` fallback). */
+export async function loadRunCardFromDirectory(
+  runDir: string,
+  opts: RunCardBuildOptions = {},
+): Promise<RunCard | null> {
+  const absDir = path.resolve(runDir);
+  const rawCard = (await readJsonFile<Record<string, unknown>>(path.join(absDir, "run-card.json"))) ?? null;
+  const meta = await readSummaryMetadata(absDir);
+  if (!rawCard && !meta.outcome && !meta.hasVideo && !meta.recordingPath) return null;
+
+  const runId = typeof rawCard?.run_id === "string" && rawCard.run_id.trim()
+    ? rawCard.run_id.trim()
+    : typeof rawCard?.runId === "string" && rawCard.runId.trim()
+      ? rawCard.runId.trim()
+      : path.basename(absDir);
+  const rawStatus = normalizeVerdict(rawCard?.status ?? meta.outcome);
+  const status: SkydiveRunStatus =
+    rawCard?.status === "interrupted" || rawCard?.status === "stopped"
+      ? (rawCard.status as SkydiveRunStatus)
+      : isInconclusiveToken(rawCard?.status) || rawStatus === "inconclusive"
+        ? "inconclusive"
+        : resolveRunStatus({
+            ok: typeof rawCard?.ok === "boolean" ? rawCard.ok : undefined,
+            rawOutcome: meta.outcome ?? rawCard?.outcome ?? rawCard?.status,
+            reportedInconclusiveCount: meta.inconclusiveCount,
+          });
+  const baseDoc = {
+    runId,
+    title: typeof rawCard?.title === "string" ? rawCard.title : typeof rawCard?.case_name === "string" ? rawCard.case_name : runId,
+    status,
+    outcome: runStatusOutcome(status),
+    hasWriteAction: meta.hasWriteAction,
+    errorText: typeof rawCard?.errorText === "string" ? rawCard.errorText : typeof rawCard?.error === "string" ? rawCard.error : null,
+    stagesPassed: typeof rawCard?.stagesPassed === "number" ? rawCard.stagesPassed : typeof rawCard?.passed_stages === "number" ? rawCard.passed_stages : 0,
+    totalStages: typeof rawCard?.totalStages === "number" ? rawCard.totalStages : typeof rawCard?.total_stages === "number" ? rawCard.total_stages : 0,
+    runDirectoryPath: absDir,
+    hasReportFile: await defaultFileProbe(path.join(absDir, "report.html"), 1),
+    totalTimelineSec: meta.wallSec,
+    stages: Array.isArray(rawCard?.stages) ? rawCard.stages : [],
+    ticks: Array.isArray(rawCard?.ticks) ? rawCard.ticks : [],
+    roiCrops: meta.roiCrops,
+    crossStageLedger: meta.crossStageLedger,
+    tokenUsage: meta.tokenUsage,
+  };
+  const parsed = RunCardSchema.safeParse(baseDoc);
+  if (!parsed.success) return null;
+  const videoRel = meta.recordingPath ?? "recording.mp4";
+  const hasRealVideo = await defaultFileProbe(path.join(absDir, videoRel), 1);
+  const card: RunCard = hasRealVideo && opts.buildRunFileUrl
+    ? { ...parsed.data, videoURLString: opts.buildRunFileUrl(runId, encodeRelPath(videoRel), opts.runsKey ?? null) }
+    : parsed.data;
+  return rewriteRunCardUrls(card, absDir, opts);
+}

@@ -1,368 +1,755 @@
-"""Async three-state SidecarAuditor (`pass` / `fail` / `inconclusive`) with ROI review & ledger."""
+"""Pure async SidecarAuditor verifying checkpoint frames against `assert_spec` without blocking execution."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import contextlib
+import os
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pydantic as _pyd
 from skydive_agent.types import ScreenFrame
 
-from skydive_ext.devices.settle import frame_gray_thumb as _frame_gray_thumb
-from skydive_ext.devices.settle import thumb_diff_metrics as _thumb_diff_metrics
+from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 from skydive_ext.report.schema import AuditResult, AuditVerdict
 
 from . import credentials as _cr
+from . import cross_stage_ledger as _csl
+from . import roi_review as _roi
 from . import structured_llm as _sllm
-from .cross_stage_ledger import CrossStageLedger
-from .roi_review import parse_roi_requests, run_roi_followup_audit
-from .temporal_audit import sample_timeline_frames as _sample_timeline_frames
+from . import temporal_audit as _ta
 
-AUDIT_SYSTEM_PROMPT = (
-    "You are an independent visual verification auditor.\n"
-    "Judge the stage strictly from the attached screenshot(s) and cross-stage ledger.\n"
-    "Return strict JSON:\n"
-    '{"verdict": "pass" | "fail" | "inconclusive", "ok": boolean, "why": string, '
-    '"key_points_checked": [{"point": string, "ok": boolean, "verdict": "pass"|"fail"|"inconclusive", "evidence": string}], '
-    '"roi_requests": [{"boxNorm": [x1,y1,x2,y2], "purpose": string}], '
-    '"ledger_extracts": [{"key": string, "value": string}]}\n'
-    'Never mark "pass" when evidence is missing, obscured, or contradictory; use "inconclusive" when unverifiable.'
+_frame_gray_thumb = _ta.frame_gray_thumb
+_has_temporal_regression = _ta.has_temporal_regression
+_is_explicit_peak_entry = _ta.is_explicit_peak_entry
+_sample_timeline_frames = _ta.sample_timeline_frames
+_thumb_diff_metrics = _ta.thumb_diff_metrics
+
+DEFAULT_TIER2_STRONG_MODEL = ""
+DEFAULT_TIER2_FALLBACK_MODEL = ""
+
+_LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{10,36}(?!\d)")
+_MONEY_RE = re.compile(r"(?:¥\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*元)")
+_RETRYABLE_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(429|500|502|503|504)\b")
+
+_AUDIT_CORE_RULES = (
+    "- **观察先行与精确词铁律**：先将截图中真实看到的文字/状态写入 `observed` 再判定 `ok`；引号「精确词」（短文案/按钮名/页签名/列名/标题词）"
+    "必须在所选截图中逐字真实存在且用词一致（允许紧跟单位/括号/计数后缀），严禁用近义词放水（如要求「我的资产」但画面为「总资产」必须判 fail）；整句被引号包裹按整句语义核验。\n"
+    "- **目标页身份与非骨架屏就绪红线**：涉及进入/打开目标页或「页面加载无报错 / 加载完成 / 展示页面 / 正常展示」时，必须同时确认：(a) 画面真实到达对应目标页"
+    "（而非错页、通用信息流/通用分享面板或被登录/验密/权限/错误页拦截）；(b) 核心区已渲染真实业务内容（仍显灰色骨架条、`--` 占位或半截过渡动画属未加载完成）。"
+    "凡停留在骨架屏、占位、错页或拦截页，必须判 `ok=false`（`verdict=\"fail\"`），严禁仅因“未看到报错文案”放行。\n"
+    "- **数值、状态与环境容错**：保留完整单号、编号、金额在 `why` 中便于跨步对账；严格核验复选框内部勾选标记、弹窗关闭、列完整可见且不折行、负向要求。"
+    "条件断言（「若…则…」）前提客观不存在时判 `ok=true`；BOE/PPE 等测试环境下，未在断言中要求且不阻碍目标结果完成的非关键占位图标（如 `?` 兜底图标）或瞬时系统权限弹窗，严禁判为失败。\n"
+    "- **控件禁用态**：断言中的「置灰 / 禁用 / 不可点击」在彩色主题按钮体系中常呈低饱和度/低透明度的淡化主题色（如红按钮呈淡粉色、蓝按钮呈淡蓝色）而非纯灰像素，须结合低对比度样式与表单提示综合判定。\n"
+    "- **弱证据 PASS 复核标记（`needs_review`）**：当 `ok=true` 但缺乏明确引号精确词与目标页身份证据、或画面疑似半加载/过渡态/存在意外拦截层、证据处于临界状态时，"
+    "设 `\"needs_review\": true` 并写简短 `\"review_reason\"`（<=32字）；证据确凿的常规通过设 `\"needs_review\": false`。\n"
+    "- 三态 verdict：pass=全部满足；fail=未满足断言；impossible=明确环境/账号/权限/业务前置不可达成；严禁 `observed`/`evidence` 与 `ok` 结论自相矛盾。"
+)
+
+AUDIT_TIER1_SYSTEM_PROMPT = (
+    "你是跨端 UI 视觉断言审计员（Tier-1）。结合原始用例、全局阶段概览、带编号标签的关键帧序列 `[截图 F1..Fk]`（及前序已记录事实），"
+    f"严格仅针对当前明确给出的断言判断是否满足。\n{_AUDIT_CORE_RULES}\n只能输出一行严格 JSON（禁止 Markdown）：\n"
+    '{"ok":true|false,"verdict":"pass"|"fail"|"impossible","observed":"<=40字客观画面所见(不带结论)",'
+    '"why":"<=48字具体证据(保留完整单号/金额)","needs_review":false|true,"review_reason":"<=32字(仅needs_review=true时填写，否则空串)"}'
+)
+
+AUDIT_TIER2_SYSTEM_PROMPT = (
+    "你是跨端 UI 视觉断言复核专家（Tier-2 逐项核验）。结合原始用例、全局阶段概览、全部带编号标签的时间序列截图 `[截图 F1..Fk]` 与前序已记录事实，"
+    f"严格仅针对明确给出的断言逐条独立核验；任意非条件跳过要点 `ok=false` 时顶层 `ok` 必须为 `false`。\n{_AUDIT_CORE_RULES}\n"
+    "严格只输出 JSON（禁止 Markdown）：\n"
+    '{"ok":true|false,"verdict":"pass"|"fail"|"impossible","why":"<=48字证据","needs_review":false|true,'
+    '"review_reason":"<=32字(仅needs_review=true时填写，否则空串)","key_points_checked":[{"point":"要点",'
+    '"observed":"<=32字客观画面文字或状态","ok":true|false,"evidence":"<=32字判定依据"}]}'
+)
+
+AUDIT_MULTI_ASSERT_SYSTEM_PROMPT = (
+    "你是跨端 UI 序列断言审计员。附带原始用例、全局阶段概览、本阶段子步骤顺序、按时间顺序显式标注的关键帧 `[截图 F1 (...)] .. [截图 Fk (...)]`，"
+    "以及多条明确断言（A1..Am）。\n请以每张图上方紧邻的 `[截图 Fi (...)]` 为帧号依据，先客观抄录 `observed` 再逐条判定，返回严格 JSON（禁止 Markdown）：\n"
+    '{"ok":true|false,"verdict":"pass"|"fail"|"impossible","why":"<=60字总结证据","needs_review":false|true,"review_reason":"<=32字",'
+    '"key_points_checked":[{"point":"断言原意","observed":"<=36字客观可见文字/状态","ok":true|false,"evidence":"<=40字证据",'
+    '"frame_index":1,"frame_indices":[1],"needs_review":false}]}\n规则：\n'
+    "- `key_points_checked` 按 A1..Am 顺序输出（数量严格一致），`frame_index` 为命中帧号（1..k，与 `[截图 Fi]` 一致），可附 `frame_indices` 多帧佐证；"
+    "任意非条件断言 `ok=false` 时顶层 `ok` 必须为 `false`；每条断言在对应子步页签/弹窗/滚动位置帧上判定。\n"
+    "- **时序单调与操作后归属**：涉及滑动/横向滚动、筛选/重置、跳转、切换、弹窗开关或返回类断言，`frame_index` **必须**指向对应操作执行之后的新状态帧，"
+    "**严禁**指向操作前偶然含相同词的旧帧；后序子步断言的主证据帧不得倒退回前序子步操作之前的旧帧。\n"
+    f"{_AUDIT_CORE_RULES}"
+)
+
+_WEB_AUDIT_URL_RULE = (
+    "\nWeb 桌面端补充规则：\n"
+    "- 无头浏览器截图不含地址栏，若断言涉及 URL 路径或查询参数，以「前序已记录事实」中的 current_url / visited_urls 为准，勿因截图无地址栏判 impossible。\n"
+    "- 核验宽表横向滚动列、悬停气泡文案、复选框勾选状态与弹窗内容时，请仔细逐像素查看对应 `[截图 Fi]`，区分真实列缺失与未滚动到位，并核对每个复选框内部是否真实存在勾选标记。"
 )
 
 
-def _frame_to_data_url(frame: ScreenFrame) -> str:
-    return f"data:{frame.mime_type};base64,{base64.b64encode(frame.jpeg_bytes).decode('ascii')}"
+def _extract_facts(text: str) -> list[str]:
+    return list(dict.fromkeys([*_LONG_DIGITS_RE.findall(text), *(m.replace(" ", "") for m in _MONEY_RE.findall(text))]))
 
 
-def _parse_audit_json(raw: str) -> dict[str, Any] | None:
+def _norm_verdict_token(raw: Any) -> str:
+    tok = raw.strip().lower() if isinstance(raw, str) else ""
+    return "inconclusive" if tok in ("impossible", "inconclusive") else tok
+
+
+def _alias(snake: str, camel: str) -> Any:
+    return _pyd.Field(default=None, validation_alias=_pyd.AliasChoices(snake, camel))
+
+
+class _AuditKeyPointModel(_pyd.BaseModel):
+    model_config = _pyd.ConfigDict(extra="ignore")
+    point: _pyd.StrictStr
+    ok: _pyd.StrictBool
+    evidence: _pyd.StrictStr
+    verdict: Any = None
+    observed: _pyd.StrictStr | None = None
+    needs_review: _pyd.StrictBool | None = _alias("needs_review", "needsReview")
+    review_reason: _pyd.StrictStr | None = _alias("review_reason", "reviewReason")
+    frame_index: _pyd.StrictInt | None = _alias("frame_index", "frameIndex")
+    frame_indices: list[_pyd.StrictInt] | None = _alias("frame_indices", "frameIndices")
+
+    def to_normalized_dict(self, top_verdict: str) -> dict[str, Any]:
+        point, evidence = self.point.strip(), self.evidence.strip()
+        if not point or not evidence:
+            raise ValueError("key_points_checked items require non-empty `point` and `evidence`.")
+        out: dict[str, Any] = {"point": point, "ok": self.ok, "evidence": evidence}
+        kp_v = _norm_verdict_token(self.verdict)
+        if kp_v in ("pass", "fail", "inconclusive"):
+            out["verdict"] = kp_v
+        elif top_verdict == "inconclusive" and not self.ok:
+            out["verdict"] = "inconclusive"
+        if self.observed and self.observed.strip():
+            out["observed"] = self.observed.strip()
+        if self.needs_review and self.ok:
+            out["needs_review"] = True
+        if self.review_reason and self.review_reason.strip():
+            out["review_reason"] = self.review_reason.strip()
+        dedup = list(dict.fromkeys(self.frame_indices or ()))
+        if self.frame_index is not None:
+            out["frame_index"] = self.frame_index
+        elif dedup:
+            out["frame_index"] = dedup[-1]
+        if dedup:
+            out["frame_indices"] = dedup
+        return out
+
+
+class _AuditPayloadModel(_pyd.BaseModel):
+    model_config = _pyd.ConfigDict(extra="ignore")
+    ok: _pyd.StrictBool
+    verdict: _pyd.StrictStr
+    why: _pyd.StrictStr
+    observed: _pyd.StrictStr | None = None
+    needs_review: _pyd.StrictBool | None = _alias("needs_review", "needsReview")
+    review_reason: _pyd.StrictStr | None = _alias("review_reason", "reviewReason")
+    key_points_checked: list[_AuditKeyPointModel] | None = _alias("key_points_checked", "keyPointsChecked")
+    roi_requests: list[Any] | None = _alias("roi_requests", "roiRequests")
+    ledger_extracts: list[Any] | None = _alias("ledger_extracts", "ledgerExtracts")
+
+
+def validate_audit_payload(
+    obj: dict[str, Any], *, expected_key_points: int = 0, require_key_points: bool = False
+) -> dict[str, Any]:
+    """Strictly validate audit JSON schema, completeness, and self-consistency via Pydantic v2."""
+    if not isinstance(obj, dict):
+        raise ValueError(f"Top-level JSON must be an object (got {type(obj).__name__}).")
     try:
-        obj = _sllm.extract_json_object(raw)
-    except ValueError:
-        return None
-    return validate_audit_payload(obj)
+        model = _AuditPayloadModel.model_validate(obj)
+    except _pyd.ValidationError as exc:
+        raise ValueError(_sllm.format_pydantic_error(exc)) from None
+    norm_v = _norm_verdict_token(model.verdict)
+    if norm_v not in ("pass", "fail", "inconclusive"):
+        raise ValueError(f"Field `verdict` must be 'pass', 'fail', 'impossible', or 'inconclusive' (got {model.verdict!r}).")
+    verdict: AuditVerdict = norm_v  # type: ignore[assignment]
+    # Three-state safety invariant: inconclusive/impossible verdicts are never ok=True.
+    eff_ok = False if verdict == "inconclusive" else model.ok
+    if verdict != "inconclusive" and (verdict == "pass") != eff_ok:
+        raise ValueError(f"Self-consistency error: ok={model.ok} contradicts verdict='{verdict}'.")
+    if not (why := model.why.strip()):
+        raise ValueError("Field `why` must be a non-empty string.")
+    if expected_key_points > 0 or require_key_points:
+        if model.key_points_checked is None:
+            raise ValueError(f"Field `key_points_checked` must be an array with {expected_key_points} item(s).")
+        if expected_key_points > 0 and len(model.key_points_checked) != expected_key_points:
+            raise ValueError(
+                f"key_points_checked must contain exactly {expected_key_points} items matching A1..A{expected_key_points}, "
+                f"got {len(model.key_points_checked)}."
+            )
+    kps = [kp.to_normalized_dict(verdict) for kp in (model.key_points_checked or ())]
+    if kps:
+        failed = [i + 1 for i, kp in enumerate(kps) if not kp["ok"]]
+        if failed and eff_ok:
+            raise ValueError(f"Self-consistency error: top-level ok=true contradicts failed key_points_checked item(s) {failed}.")
+        if not failed and not eff_ok and verdict != "inconclusive":
+            raise ValueError("Self-consistency error: all key_points_checked items have ok=true, but top-level ok=false.")
+    needs_review = bool(model.needs_review) or any(kp.get("needs_review") for kp in kps)
+    review_reason = (model.review_reason or "").strip() or next(
+        (str(kp.get("review_reason") or "") for kp in kps if kp.get("needs_review") and kp.get("review_reason")), ""
+    )
+    out: dict[str, Any] = {"ok": eff_ok, "verdict": verdict, "why": why, "key_points_checked": kps, "needs_review": False}
+    if model.observed and model.observed.strip():
+        out["observed"] = model.observed.strip()
+    if eff_ok and needs_review:
+        out["needs_review"] = True
+        if review_reason:
+            out["review_reason"] = review_reason
+        elif flagged := [kp["point"] for kp in kps if kp.get("needs_review")]:
+            out["review_reason"] = f"弱证据通过需复核：{flagged[0][:24]}"
+    if model.roi_requests is not None and (roi_reqs := _roi.parse_roi_requests(model.roi_requests)):
+        out["roi_requests"] = roi_reqs
+    if model.ledger_extracts is not None and (ledger_ext := _csl.parse_ledger_extracts(model.ledger_extracts)):
+        out["ledger_extracts"] = ledger_ext
+    return out
 
 
-def validate_audit_payload(obj: dict[str, Any]) -> dict[str, Any]:
-    raw_v = str(obj.get("verdict") or "").strip().lower()
-    if raw_v in ("impossible", "inconclusive"):
-        verdict: AuditVerdict = "inconclusive"
-    elif raw_v == "pass":
-        verdict = "pass"
-    elif raw_v == "fail":
-        verdict = "fail"
-    else:
-        verdict = "pass" if obj.get("ok") is True else "fail"
-    # Invariant: only "pass" may have ok=True; "inconclusive" and "fail" always yield ok=False.
-    ok = verdict == "pass" and obj.get("ok") is not False
-    if not ok and verdict == "pass":
-        verdict = "fail"
-    kps_raw = obj.get("key_points_checked") if isinstance(obj.get("key_points_checked"), list) else []
-    kps: list[dict[str, Any]] = []
-    for kp in kps_raw:
-        if not isinstance(kp, dict):
-            continue
-        kv = str(kp.get("verdict") or ("pass" if kp.get("ok") is True else "fail")).strip().lower()
-        if kv in ("impossible", "inconclusive"):
-            kv = "inconclusive"
-        elif kv != "pass":
-            kv = "fail"
-        kps.append({
-            "point": str(kp.get("point") or ""),
-            "ok": kv == "pass",
-            "verdict": kv,
-            "evidence": str(kp.get("evidence") or ""),
-        })
-    return {
-        "verdict": verdict,
-        "ok": ok,
-        "why": str(obj.get("why") or "").strip(),
-        "key_points_checked": kps,
-        "roi_requests": parse_roi_requests(obj.get("roi_requests")),
-        "ledger_extracts": obj.get("ledger_extracts") if isinstance(obj.get("ledger_extracts"), list) else [],
-    }
+def _parse_audit_json(raw: str, *, expected_key_points: int = 0, require_key_points: bool = False) -> dict[str, Any]:
+    return validate_audit_payload(_sllm.extract_json_object(raw), expected_key_points=expected_key_points, require_key_points=require_key_points)
 
 
-def _has_temporal_regression(kps: list[dict[str, Any]], anchors_valid: bool) -> str | None:
-    if not anchors_valid or not kps:
-        return None
-    prev_idx = -1
-    for kp in kps:
-        fi = kp.get("frame_index")
-        if isinstance(fi, int) and not isinstance(fi, bool):
-            if fi < prev_idx:
-                return f"frame_index regressed {prev_idx}->{fi}"
-            prev_idx = fi
-    return None
+def _is_valid_image_bytes(data: bytes | None) -> bool:
+    if not data or len(data) < 4:
+        return False
+    return (
+        (data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9")
+        or data[:8] == b"\x89PNG\r\n\x1a\n"
+        or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+    )
+
+
+def _frame_to_data_url(frame: ScreenFrame, *, max_edge: int = 1470, quality: int = 65) -> str:
+    ready = ensure_jpeg_frame(frame, max_edge=max_edge, quality=quality)
+    return f"data:{ready.mime_type or 'image/jpeg'};base64,{base64.b64encode(ready.jpeg_bytes).decode('ascii')}"
 
 
 def _is_retryable_audit_exc(exc: BaseException) -> bool:
-    return _sllm.is_transient_httpx_exc(exc)
+    if _sllm.is_transient_httpx_exc(exc):
+        return True
+    msg, low = str(exc), str(exc).lower()
+    if any(tok in low for tok in ("invalidparameter", "invalid base64", "invalid_request_error")):
+        return False
+    return bool(_RETRYABLE_HTTP_STATUS_RE.search(msg)) or ("HTTP 400" in msg and "upstream error" in low)
 
 
 class SidecarAuditor:
-    """Bounded async visual auditor producing three-state `pass`/`fail`/`inconclusive` verdicts."""
+    """Async bounded visual auditor sharing zero mutable state with MiniSkydive's execution loop."""
 
     def __init__(
-        self,
-        *,
-        run_id: str,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        model: str | None = None,
-        tier2_base_url: str | None = None,
-        tier2_api_key: str | None = None,
-        tier2_model: str | None = None,
-        dialect: str = "deepseek",
+        self, *, run_id: str = "run", base_url: str | None = None, api_key: str | None = None,
+        model: str | None = None, dialect: str = "", slot_id: int | None = None, concurrency: int = 4,
+        enabled: bool = True, max_edge: int = 1470, quality: int = 65, defer_until_drain: bool = False,
+        client: httpx.AsyncClient | None = None, timeout_s: float = 90.0, on_result: Any | None = None,
+        raw_goal: str = "", run_context: dict[str, Any] | None = None,
+        stage_outline: list[dict[str, Any]] | None = None, tier2_model: str | None = None,
+        thinking_level: str | None = None, transient_retries: int = 2, transient_retry_delay_s: float = 0.6,
         stateful_kv: bool = False,
-        max_concurrency: int = 4,
-        run_dir: Path | None = None,
-        ledger: CrossStageLedger | None = None,
-        timeout_s: float = 45.0,
+        ledger: _csl.CrossStageLedger | None = None, reporter: Any | None = None, run_dir: str | Path | None = None,
     ) -> None:
-        self.run_id = run_id
-        self.dialect = dialect
-        self.stateful_kv = bool(stateful_kv)
-        self._base_url, self._api_key, self._model = _cr.resolve_llm_credentials(
-            api_key=api_key, base_url=base_url, model=model, dialect=dialect, require_key=False
-        )
-        self._t2_base = (tier2_base_url or self._base_url).rstrip("/")
-        self._t2_key = tier2_api_key if tier2_api_key is not None else self._api_key
-        self._t2_model = tier2_model or self._model
-        self._run_dir = Path(run_dir) if run_dir is not None else None
-        self.ledger = ledger or CrossStageLedger(run_dir=self._run_dir)
-        self._sem = asyncio.Semaphore(max(1, int(max_concurrency)))
-        self._tasks: list[asyncio.Task[AuditResult]] = []
-        self._results: list[AuditResult] = []
-        self._client = httpx.AsyncClient(
+        self.run_id, self.enabled, self.defer_until_drain = run_id, enabled, defer_until_drain
+        self._stateful_kv = bool(stateful_kv)
+        self._base_url, self._api_key, self._model, self._tier2_model = base_url, api_key, model, tier2_model
+        self._thinking_level = _sllm.normalize_thinking_level(thinking_level)
+        self._transient_retries, self._transient_retry_delay_s = max(0, int(transient_retries)), max(0.0, float(transient_retry_delay_s))
+        self._dialect, self._slot_id, self._max_edge, self._quality = dialect, slot_id, max_edge, quality
+        self._resolved: tuple[str, str, str] | None = None
+        self._semaphore, self._owns_client = asyncio.Semaphore(max(1, concurrency)), client is None
+        proxy_target = base_url or os.environ.get("ANYSCREENDIVE_LLM_BASE_URL") or os.environ.get("SKYDIVE_STRONG_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+        self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_s, connect=10.0),
             trust_env=False,
-            proxy=_cr.resolve_http_proxy(self._base_url),
+            proxy=_cr.resolve_http_proxy(proxy_target),
         )
+        self._on_result, self._reporter, self._run_dir = on_result, reporter, run_dir
+        self._tasks: list[asyncio.Task[AuditResult]] = []
+        self._tasks_by_stage: dict[int, asyncio.Task[AuditResult]] = {}
+        self._deferred: list[dict[str, Any]] = []
+        self._results: list[AuditResult] = []
+        self._cancelled_stages: set[int] = set()
+        self._pending_stages: set[int] = set()
+        self._verified_facts: dict[str, str] = {}
+        self._stage_done: dict[int, asyncio.Event] = {}
+        self.ledger = ledger if ledger is not None else _csl.CrossStageLedger(run_dir=run_dir)
+        self._raw_goal = str(raw_goal or "").strip()
+        self._run_context = dict(run_context) if run_context else {}
+        self._stage_outline = [dict(i) for i in (stage_outline or ()) if isinstance(i, dict)]
+
+    def set_run_context(
+        self, *, raw_goal: str | None = None, run_context: dict[str, Any] | None = None,
+        stage_outline: list[dict[str, Any]] | None = None,
+    ) -> None:
+        if raw_goal is not None:
+            self._raw_goal = str(raw_goal).strip()
+        if run_context is not None:
+            self._run_context = dict(run_context)
+        if stage_outline is not None:
+            self._stage_outline = [dict(i) for i in stage_outline if isinstance(i, dict)]
+
+    def _build_global_context_block(self, current_stage_index: int) -> str:
+        sections: list[str] = []
+        if self._run_context:
+            parts = [str(self._run_context.get("platform") or "").strip()]
+            parts.extend(f"{k}={v}" for k in ("env", "swimlane") if (v := str(self._run_context.get(k) or "").strip()))
+            if clean := [p for p in parts if p]:
+                sections.append("运行环境：" + " · ".join(clean))
+        if self._raw_goal:
+            g = self._raw_goal.strip()
+            sections.append(f"原始用例：{g[:600].rstrip() + '…' if len(g) > 600 else g}")
+        if self._stage_outline:
+            lines = [
+                f"- S{it.get('index')} {'[含断言]' if it.get('has_assert') else '[操作]'} "
+                f"{str(it.get('action') or '').strip()}{' ← 当前' if it.get('index') == current_stage_index else ''}"
+                for it in self._stage_outline
+            ]
+            sections.append("全局阶段概览：\n" + "\n".join(lines))
+        return "\n".join(sections)
+
+    @staticmethod
+    def _format_frame_label_items(selected_timeline: list[dict[str, Any]]) -> list[str]:
+        out: list[str] = []
+        for i, e in enumerate(selected_timeline):
+            if isinstance(off_ms := e.get("offset_ms"), (int, float)):
+                out.append(f"F{i + 1} (+{max(0.0, float(off_ms)) / 1000.0:.1f}s)")
+                continue
+            bits = ([f"t={vts / 1000.0:.1f}s"] if isinstance(vts := e.get("video_time_ms"), (int, float)) else []) + (
+                [act] if (act := str(e.get("action") or "").strip()) else []
+            )
+            out.append(f"F{i + 1}({' · '.join(bits)})" if bits else f"F{i + 1}")
+        return out
+
+    @classmethod
+    def _format_frame_legend(cls, selected_timeline: list[dict[str, Any]]) -> str:
+        return ", ".join(cls._format_frame_label_items(selected_timeline))
+
+    def _effective_jpeg_quality(self) -> int:
+        return max(self._quality, 80) if str(self._run_context.get("platform") or "").strip().lower() == "web" else self._quality
+
+    @property
+    def pending_stage_indices(self) -> list[int]:
+        return sorted(self._pending_stages)
+
+    def _resolve_tier2_model(self, _base_url: str, primary_model: str) -> str:
+        return str(self._tier2_model or os.environ.get("SKYDIVE_AUDIT_TIER2_MODEL") or "").strip() or primary_model
 
     def _has_distinct_tier2_model(self) -> bool:
-        return (self._t2_model, self._t2_base) != (self._model, self._base_url)
+        base_url, _, primary_model = self._creds()
+        return self._resolve_tier2_model(base_url, primary_model) != primary_model
 
-    def _build_content(
-        self,
-        prompt_text: str,
-        frame: ScreenFrame,
-        context_frames: list[ScreenFrame],
-        frame_labels: list[str] | None,
-    ) -> list[dict[str, Any]]:
-        parts: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-        all_frames = [*context_frames, frame]
-        for idx, fr in enumerate(all_frames):
-            if not getattr(fr, "jpeg_bytes", None):
+    def _creds(self) -> tuple[str, str, str]:
+        if self._resolved is None:
+            self._resolved = _cr.resolve_llm_credentials(
+                api_key=self._api_key, base_url=self._base_url, model=self._model,
+                dialect=self._dialect, require_key=self._owns_client,
+            )
+        return self._resolved
+
+    def completed_results(self) -> list[AuditResult]:
+        return sorted((r for r in self._results if r.stage_index not in self._cancelled_stages), key=lambda r: r.stage_index)
+
+    def cancel_stages(self, stage_indices: set[int] | list[int]) -> None:
+        if not (targets := {int(s) for s in stage_indices}):
+            return
+        self._cancelled_stages.update(targets)
+        self._deferred = [j for j in self._deferred if int(j.get("stage_index", -1)) not in targets]
+        for s in targets:
+            self._pending_stages.discard(s)
+            if (ev := self._stage_done.get(s)) is not None:
+                ev.set()
+            if (t := self._tasks_by_stage.pop(s, None)) is not None and not t.done():
+                t.cancel()
+
+    def enqueue(
+        self, *, stage_index: int, action: str, assert_spec: str, frame: ScreenFrame | None,
+        context_frames: list[ScreenFrame] | None = None, frame_paths: list[str] | None = None,
+        extra_facts: dict[str, str] | None = None, sub_assertions: list[str] | None = None,
+        sub_actions: list[str] | None = None, sub_assertion_anchors: list[int] | None = None,
+        timeline_frames: list[dict[str, Any]] | None = None, native_frame: ScreenFrame | None = None,
+        native_frame_path: str | None = None, wait_for_prior: bool | None = None,
+    ) -> None:
+        clean_subs = [str(s).strip() for s in (sub_assertions or ()) if str(s).strip()]
+        spec, fpaths = assert_spec.strip() or "；".join(clean_subs), list(frame_paths or ())
+        if not self.enabled or not spec:
+            self._record(AuditResult(
+                run_id=self.run_id, stage_index=stage_index, ok=True, verdict="skipped",
+                why="pure action step (no assertion)" if not spec else "auditor disabled", tier=0, frame_paths=fpaths,
+            ))
+            return
+        eff_q = self._effective_jpeg_quality()
+
+        def _ready(fr: ScreenFrame | None) -> ScreenFrame | None:
+            if fr is None:
+                return None
+            r = ensure_jpeg_frame(fr, max_edge=self._max_edge, quality=eff_q)
+            return r if _is_valid_image_bytes(getattr(r, "jpeg_bytes", None)) else None
+
+        safe_tl: list[dict[str, Any]] = []
+        for e in timeline_frames or ():
+            if (rfr := _ready(e.get("frame"))) is None:
                 continue
-            lbl = frame_labels[idx] if (frame_labels and idx < len(frame_labels)) else f"F{idx + 1}"
-            parts.append({"type": "text", "text": f"[{lbl}]"})
-            parts.append({"type": "image_url", "image_url": {"url": _frame_to_data_url(fr)}})
-        return parts
-
-    async def _call_tier(
-        self,
-        *,
-        is_tier2: bool,
-        prompt_text: str,
-        frame: ScreenFrame,
-        context_frames: list[ScreenFrame],
-        system_prompt: str,
-        max_tokens: int = 2048,
-        frame_labels: list[str] | None = None,
-    ) -> tuple[str, dict[str, Any] | None, str]:
-        base = self._t2_base if is_tier2 else self._base_url
-        key = self._t2_key if is_tier2 else self._api_key
-        model = self._t2_model if is_tier2 else self._model
-        endpoint = f"{base.rstrip('/')}/chat/completions"
-        msgs = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": self._build_content(prompt_text, frame, context_frames, frame_labels)},
-        ]
-        fields = _sllm.build_reasoning_payload_fields(
-            base_url=base,
-            model=model,
-            dialect=self.dialect,
-            initial_reasoning="low" if is_tier2 else "none",
-            initial_max_tokens=max_tokens,
-            stateful_kv=self.stateful_kv,
-        )
-        raw, _, _, _ = await _sllm.post_chat_completion_with_retry(
-            self._client,
-            endpoint,
-            headers_fn=lambda: _cr.build_llm_headers(base, key, model=model),
-            payload_fn=lambda: {
-                "model": model,
-                "messages": msgs,
-                "stream": False,
-                "temperature": 0.0,
-                "response_format": {"type": "json_object"},
-                **fields,
-            },
-            error_prefix="Audit",
-        )
-        return raw, _parse_audit_json(raw), model
-
-    def submit(self, **kwargs: Any) -> asyncio.Task[AuditResult]:
-        task = asyncio.create_task(self.audit_stage(**kwargs), name=f"skydive-audit-s{kwargs.get('stage_index', 0)}")
+            se: dict[str, Any] = {
+                "frame": rfr, "frame_path": e.get("frame_path"),
+                "video_time_ms": e.get("video_time_ms"), "action": str(e.get("action") or "").strip(),
+            }
+            if e.get("is_peak"):
+                se["is_peak"] = True
+            for fk in ("peak_score", "offset_ms"):
+                if e.get(fk) is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        se[fk] = float(e[fk])
+            safe_tl.append(se)
+        ready_main = _ready(frame)
+        if ready_main is None and not safe_tl:
+            self._record(AuditResult(
+                run_id=self.run_id, stage_index=stage_index, ok=False, verdict="fail",
+                why="missing settled checkpoint frame for audit", tier=1, frame_paths=fpaths,
+            ))
+            return
+        job: dict[str, Any] = {
+            "stage_index": stage_index, "action": action, "assert_spec": spec,
+            "frame": ready_main or safe_tl[-1]["frame"],
+            "context_frames": [r for cf in (context_frames or ())[:3] if (r := _ready(cf)) is not None],
+            "frame_paths": fpaths, "extra_facts": dict(extra_facts or {}), "sub_assertions": clean_subs,
+            "sub_actions": [str(s).strip() for s in (sub_actions or ()) if str(s).strip()],
+            "sub_assertion_anchors": [int(a) for a in (sub_assertion_anchors or ()) if not isinstance(a, bool)],
+            "timeline_frames": safe_tl, "native_frame": native_frame, "native_frame_path": native_frame_path,
+        }
+        self._pending_stages.add(stage_index)
+        if self.defer_until_drain:
+            self._deferred.append(job)
+            return
+        wait_prior = True if wait_for_prior is None else bool(wait_for_prior)
+        job["prior_events"] = [ev for s, ev in self._stage_done.items() if s < stage_index and not ev.is_set()] if wait_prior else []
+        job["stage_done_event"] = self._stage_done[stage_index] = asyncio.Event()
+        task = asyncio.create_task(self._run_audit(**job))
         self._tasks.append(task)
-        return task
+        self._tasks_by_stage[stage_index] = task
 
     async def drain(self) -> list[AuditResult]:
-        pending = list(self._tasks)
-        self._tasks.clear()
-        if pending:
-            done = await asyncio.gather(*pending, return_exceptions=True)
-            for item in done:
-                if isinstance(item, AuditResult) and item not in self._results:
-                    self._results.append(item)
-        return list(self._results)
+        if self._deferred:
+            batch, self._deferred = list(self._deferred), []
+            for job in batch:
+                await self._run_audit(**job)
+        while self._tasks:
+            batch, self._tasks = list(self._tasks), []
+            await asyncio.gather(*batch, return_exceptions=True)
+        self._tasks_by_stage.clear()
+        return self.completed_results()
 
-    async def audit_stage(
-        self,
-        *,
-        stage_index: int,
-        assert_spec: str,
-        settled_frame: ScreenFrame | None,
-        context_frames: list[ScreenFrame] | None = None,
-        frame_paths: list[str] | None = None,
-        frame_labels: list[str] | None = None,
-        depends_on_prior_stage: bool = False,
-        stage_done_event: asyncio.Event | None = None,
+    async def aclose(self) -> None:
+        await self.drain()
+        if self._owns_client:
+            await self._client.aclose()
+
+    def _record(self, res: AuditResult) -> None:
+        self._pending_stages.discard(res.stage_index)
+        if res.stage_index in self._cancelled_stages:
+            return
+        self._results.append(res)
+        if res.ok and res.verdict == "pass":
+            for fact in _extract_facts(res.why):
+                self._verified_facts[f"S{res.stage_index}_{len(self._verified_facts)}"] = fact
+            if res.why:
+                self._verified_facts[f"S{res.stage_index}_why"] = res.why[:96]
+        if self._on_result is not None:
+            with contextlib.suppress(Exception):
+                self._on_result(res)
+
+    async def _call_tier(
+        self, *, is_tier2: bool, prompt_text: str, frame: ScreenFrame, context_frames: list[ScreenFrame],
+        system_prompt: str | None = None, max_tokens: int | None = None, frame_labels: list[str] | None = None,
+        enable_tier1_thinking: bool = False, model_override: str | None = None, expected_key_points: int = 0,
+        require_key_points: bool = False, max_repair_rounds: int = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS,
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        base_url, api_key, primary_model = self._creds()
+        target_model = (model_override or "").strip() or (
+            self._resolve_tier2_model(base_url, primary_model) if is_tier2 else primary_model
+        )
+        eff_q, all_frames = self._effective_jpeg_quality(), [*context_frames, frame]
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        for idx, fr in enumerate(all_frames):
+            ready_fr = ensure_jpeg_frame(fr, max_edge=self._max_edge, quality=eff_q)
+            if _is_valid_image_bytes(getattr(ready_fr, "jpeg_bytes", None)):
+                lbl = (
+                    frame_labels[idx] if frame_labels and idx < len(frame_labels)
+                    else f"F{idx + 1}{'（终态帧）' if idx == len(all_frames) - 1 else ''}"
+                )
+                url = _frame_to_data_url(ready_fr, max_edge=self._max_edge, quality=eff_q)
+                content.extend([{"type": "text", "text": f"[截图 {lbl}]"}, {"type": "image_url", "image_url": {"url": url}}])
+        sys_prompt = system_prompt or (AUDIT_TIER2_SYSTEM_PROMPT if is_tier2 else AUDIT_TIER1_SYSTEM_PROMPT)
+        if str(self._run_context.get("platform") or "").strip().lower() == "web":
+            sys_prompt = f"{sys_prompt}{_WEB_AUDIT_URL_RULE}"
+        base_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": content}]
+        base_out = max_tokens if max_tokens is not None else (1024 if is_tier2 else 512)
+        cfg_think = self._thinking_level or _sllm.normalize_thinking_level(os.environ.get("SKYDIVE_THINKING_LEVEL"))
+        if cfg_think:
+            init_reason = "low" if (not is_tier2 and cfg_think in ("high", "medium")) else cfg_think
+            out_tokens, enable_think = _sllm.recommended_max_tokens(base_out, init_reason), init_reason != "none"
+        else:
+            init_reason, out_tokens, enable_think = ("low" if (is_tier2 or enable_tier1_thinking) else "none"), base_out, is_tier2
+        extra_hint = "请确保 `ok` 为布尔值、`verdict` 为 pass/fail/impossible 且与 `ok` 一致、`why` 非空" + (
+            f"，`key_points_checked` 严格包含 {expected_key_points} 项且与顶层 `ok` 自洽。" if expected_key_points > 0 else "。"
+        )
+
+        async def _invoke(active_model: str, *, retries: int = 0) -> tuple[str, dict[str, Any]]:
+            for att in range(retries + 1):
+                try:
+                    res = await _sllm.call_structured_json_with_repair(
+                        base_messages=base_messages,
+                        validator=lambda obj: validate_audit_payload(
+                            obj, expected_key_points=expected_key_points, require_key_points=require_key_points
+                        ),
+                        base_url=base_url, api_key=api_key, model=active_model, dialect=self._dialect,
+                        slot_id=self._slot_id, initial_reasoning=init_reason, initial_max_tokens=out_tokens,
+                        enable_thinking_flag=enable_think, stateful_kv=self._stateful_kv,
+                        max_repair_rounds=max_repair_rounds,
+                        client=self._client, error_prefix="Audit", extra_repair_hint=extra_hint,
+                    )
+                    return res.raw_content, res.value
+                except Exception as exc:
+                    if att < retries and _is_retryable_audit_exc(exc):
+                        if self._transient_retry_delay_s > 0:
+                            await asyncio.sleep(self._transient_retry_delay_s * (att + 1))
+                        continue
+                    raise
+            raise RuntimeError("Audit retry loop exhausted unexpectedly")
+
+        last_err = ""
+        if is_tier2 and target_model != primary_model:
+            try:
+                return *(await _invoke(target_model)), target_model
+            except Exception as exc:
+                last_err = str(exc)
+            target_model = primary_model
+        try:
+            return *(await _invoke(target_model, retries=self._transient_retries)), target_model
+        except ValueError as exc:
+            return str(exc), None, target_model
+        except Exception as exc:
+            if last_err:
+                raise RuntimeError(f"{exc} (prior tier2 error: {last_err[:120]})") from exc
+            raise
+
+    @staticmethod
+    def _enrich_kps_with_timeline(kps: list[dict[str, Any]], selected_timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not selected_timeline:
+            return kps
+        n, enriched = len(selected_timeline), []
+        for idx, kp in enumerate(kps):
+            item = dict(kp)
+            raw_list = item.get("frame_indices") if isinstance(item.get("frame_indices"), list) else ()
+            fidxs = list(dict.fromkeys(max(1, min(n, fi)) for fi in raw_list if isinstance(fi, int) and not isinstance(fi, bool)))
+            raw_fi = item.get("frame_index")
+            clamped = (
+                max(1, min(n, raw_fi)) if (isinstance(raw_fi, int) and not isinstance(raw_fi, bool))
+                else (fidxs[-1] if fidxs else min(n, idx + 1))
+            )
+            entry = selected_timeline[clamped - 1]
+            item["frame_index"] = clamped
+            if fidxs:
+                item["frame_indices"] = fidxs
+            for k in ("frame_path", "video_time_ms"):
+                if entry.get(k) is not None and entry.get(k) != "":
+                    item[k] = entry[k]
+            enriched.append(item)
+        return enriched
+
+    def _finalize_audit_result(
+        self, *, stage_index: int, parsed: dict[str, Any] | None, raw_fallback: str, tier: int,
+        used_model: str, t0: float, frame_paths: list[str], settled_frame: ScreenFrame,
+        kps: list[dict[str, Any]] | None = None, multi_assert: bool = False,
+        roi_crops: list[dict[str, Any]] | None = None, fallback_ledger_extracts: Any | None = None,
+    ) -> AuditResult:
+        elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+        ckpt_fp = frame_paths[-1] if frame_paths else (settled_frame.saved_path or f"frames/ckpt_S{stage_index:02d}.jpg")
+        if raw_ext := ((parsed or {}).get("ledger_extracts") or fallback_ledger_extracts):
+            self.ledger.record_model_extracts(raw_ext, stage_index=stage_index, frame_path=ckpt_fp, frame=settled_frame)
+        stage_ledger = [e.to_dict() for e in self.ledger.entries_for_stage(stage_index)]
+        meta: dict[str, Any] = {"facts": [], "audit_model": used_model}
+        if multi_assert:
+            meta["multi_assert"] = True
+        if parsed is None:
+            ok_out, verdict, why, out_kps = False, "fail", f"audit validation failed: {raw_fallback[:160]}", []
+        else:
+            ok_out, verdict, why = bool(parsed["ok"]), parsed["verdict"], parsed["why"]
+            out_kps = list(kps if kps is not None else (parsed["key_points_checked"] or ()))
+            meta["facts"] = _extract_facts(why)
+            if parsed.get("observed"):
+                meta["observed"] = parsed["observed"]
+            if ok_out and parsed.get("needs_review"):
+                meta["needs_review"] = True
+                if parsed.get("review_reason"):
+                    meta["review_reason"] = parsed["review_reason"]
+        res = AuditResult(
+            run_id=self.run_id, stage_index=stage_index, ok=ok_out, verdict=verdict, why=why, tier=tier,
+            key_points_checked=out_kps, elapsed_ms=elapsed, frame_paths=frame_paths,
+            roi_crops=list(roi_crops or ()), cross_stage_ledger=stage_ledger, meta=meta,
+        )
+        self._record(res)
+        return res
+
+    async def _run_audit(
+        self, *, stage_index: int, action: str, assert_spec: str, frame: ScreenFrame,
+        context_frames: list[ScreenFrame], frame_paths: list[str], extra_facts: dict[str, str],
+        sub_assertions: list[str] | None = None, sub_actions: list[str] | None = None,
+        sub_assertion_anchors: list[int] | None = None, timeline_frames: list[dict[str, Any]] | None = None,
+        native_frame: ScreenFrame | None = None, native_frame_path: str | None = None,
+        prior_events: list[asyncio.Event] | None = None, stage_done_event: asyncio.Event | None = None,
     ) -> AuditResult:
         t0 = time.perf_counter()
-        eff_paths = list(frame_paths or ())
         try:
-            if not assert_spec.strip():
-                res = AuditResult(run_id=self.run_id, stage_index=stage_index, ok=True, verdict="skipped", why="no assertion")
-                self._results.append(res)
-                return res
-            if settled_frame is None or not settled_frame.jpeg_bytes:
-                res = AuditResult(
-                    run_id=self.run_id,
-                    stage_index=stage_index,
-                    ok=False,
-                    verdict="inconclusive",
-                    why="no screenshot available for audit",
-                    frame_paths=eff_paths,
+            for ev in prior_events or ():
+                await ev.wait()
+            async with self._semaphore:
+                clean_subs = [str(s).strip() for s in (sub_assertions or ()) if str(s).strip()]
+                is_multi, tl = len(clean_subs) >= 2, list(timeline_frames or ())
+                if is_multi and not tl:
+                    tl = [{"frame": frame, "frame_path": frame_paths[-1] if frame_paths else None, "video_time_ms": None}]
+                facts = {**self._verified_facts, **extra_facts}
+                facts_block = (
+                    "\n前序已记录事实（供跨步数值/单号对照）：\n" + "\n".join(f"- {k}: {v}" for k, v in list(facts.items())[-12:])
+                    if facts else ""
                 )
-                self._results.append(res)
-                return res
-            async with self._sem:
-                ledger_block = self.ledger.format_prompt_block(before_stage=stage_index) if depends_on_prior_stage else ""
-                prompt = f"Stage {stage_index} assertion:\n{assert_spec.strip()}"
-                if ledger_block:
-                    prompt += f"\n\n{ledger_block}"
-                ctx = list(context_frames or ())
-                _, parsed1, _ = await self._call_tier(
-                    is_tier2=False,
-                    prompt_text=prompt,
-                    frame=settled_frame,
-                    context_frames=ctx,
-                    system_prompt=AUDIT_SYSTEM_PROMPT,
-                    frame_labels=frame_labels,
-                )
-                chosen = parsed1
-                tier = 1
-                roi_crops: list[dict[str, Any]] = []
-                if chosen is not None and chosen.get("roi_requests") and self._run_dir is not None:
-                    tier = 2
-                    fp, _, roi_crops = await run_roi_followup_audit(
-                        stage_index=stage_index,
-                        roi_requests=chosen["roi_requests"],
-                        base_prompt=prompt,
-                        main_frame=settled_frame,
-                        context_frames=ctx,
-                        frame_labels=frame_labels or [],
-                        call_tier_fn=self._call_tier,
-                        system_prompt=AUDIT_SYSTEM_PROMPT,
-                        max_tokens=2048,
-                        run_dir=self._run_dir,
-                    )
-                    if fp is not None:
-                        chosen = fp
-                elif chosen is not None and not chosen["ok"] and self._has_distinct_tier2_model():
-                    tier = 2
-                    _, parsed2, _ = await self._call_tier(
-                        is_tier2=True,
-                        prompt_text=prompt + "\nRe-verify carefully from the attached evidence.",
-                        frame=settled_frame,
-                        context_frames=ctx,
-                        system_prompt=AUDIT_SYSTEM_PROMPT,
-                        frame_labels=frame_labels,
-                    )
-                    chosen = parsed2 or chosen
-
-                if chosen is None:
-                    res = AuditResult(
-                        run_id=self.run_id,
-                        stage_index=stage_index,
-                        ok=False,
-                        verdict="inconclusive",
-                        why="audit response could not be parsed as JSON",
-                        tier=tier,
-                        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                        frame_paths=eff_paths,
+                ledger_block, ref_frames, ref_labels = _csl.prepare_ledger_prompt_and_refs(self.ledger, stage_index)
+                global_prefix = f"{ctx}\n" if (ctx := self._build_global_context_block(stage_index)) else ""
+                sub_acts = [s.strip() for s in (sub_actions or ()) if s.strip()]
+                max_tl = 16 if (is_multi or any(_is_explicit_peak_entry(e) for e in tl)) else 12
+                selected_tl = _sample_timeline_frames(tl, max_frames=max_tl) if (is_multi or len(tl) >= 2) else []
+                if selected_tl:
+                    stage_ctx, eff_last = [e["frame"] for e in selected_tl[:-1]], selected_tl[-1]["frame"]
+                    stage_labels: list[str] | None = self._format_frame_label_items(selected_tl)
+                    eff_paths = list(dict.fromkeys(e["frame_path"] for e in selected_tl if e.get("frame_path"))) or (
+                        [] if is_multi else list(frame_paths)
                     )
                 else:
-                    extracts = chosen.get("ledger_extracts") or []
-                    recorded = self.ledger.record_model_extracts(
-                        extracts,
-                        stage_index=stage_index,
-                        frame_path=eff_paths[-1] if eff_paths else "",
-                        frame=settled_frame,
+                    stage_ctx, eff_last, stage_labels, eff_paths = context_frames, frame, None, list(frame_paths)
+                eff_ctx = [*ref_frames, *stage_ctx]
+                if ref_labels:
+                    s_lbls = stage_labels or [f"F{i + 1}{'（终态帧）' if i == len(stage_ctx) else ''}" for i in range(len(stage_ctx) + 1)]
+                    call_labels: list[str] | None = [*ref_labels, *s_lbls]
+                else:
+                    call_labels = stage_labels
+
+                def _anchor_tag(anc: int) -> str:
+                    if anc <= 0:
+                        return ""
+                    sa = f"（{sub_acts[anc - 1][:24]}）" if 1 <= anc <= len(sub_acts) else ""
+                    return f" [对应子步 {anc}{sa}]"
+
+                anchors_valid = (
+                    sub_assertion_anchors if (is_multi and sub_assertion_anchors and len(sub_assertion_anchors) == len(clean_subs)) else []
+                )
+                sub_acts_block = (
+                    "本阶段子步骤顺序：\n" + "\n".join(f"{i + 1}. {sa}" for i, sa in enumerate(sub_acts)) + "\n"
+                    if (sub_acts if is_multi else len(sub_acts) >= 2) else ""
+                )
+                if is_multi:
+                    ref_note = (
+                        f"（前 {len(ref_frames)} 张 `[截图 REF_S...]` 为前序阶段账本参考帧，本阶段帧号仍以 `F1..F{len(selected_tl)}` 为准）"
+                        if ref_frames else ""
                     )
-                    verdict: AuditVerdict = chosen["verdict"]
+                    assert_lines = "\n".join(
+                        f"A{i + 1}{_anchor_tag(anchors_valid[i] if i < len(anchors_valid) else 0)}: {a}"
+                        for i, a in enumerate(clean_subs)
+                    )
+                    base_prompt = (
+                        f"{global_prefix}长任务阶段 S{stage_index}\n阶段概要：{action}\n{sub_acts_block}"
+                        f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，每张图上方均已标明 `[截图 Fi(...)]`{ref_note}）："
+                        f"{', '.join(stage_labels or ())}\n待核验断言清单（共 {len(clean_subs)} 条）：\n{assert_lines}{facts_block}{ledger_block}"
+                    )
+                    sys_p: str | None = AUDIT_MULTI_ASSERT_SYSTEM_PROMPT
+                    exp_kps, req_kps, t1_think = len(clean_subs), True, True
+                    t1_tok: int | None = min(6144, max(4096, 1536 + 260 * len(clean_subs)))
+                    t2_tok: int | None = min(8192, max(6144, 2048 + 320 * len(clean_subs)))
+                else:
+                    frames_line = (
+                        f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，最后一张为本步稳定后终态帧）：{', '.join(stage_labels or ())}"
+                        if selected_tl else f"共附 {len(context_frames) + 1} 张截图，最后一张为本步稳定后终态帧。"
+                    )
+                    sa_sec = f"\n{sub_acts_block.rstrip()}" if sub_acts_block else ""
+                    anc0 = sub_assertion_anchors[0] if sub_assertion_anchors else 0
+                    base_prompt = (
+                        f"{global_prefix}步骤 S{stage_index}\n操作动作：{action}{sa_sec}\n"
+                        f"断言要求{_anchor_tag(anc0)}：{assert_spec}{facts_block}{ledger_block}\n{frames_line}"
+                    )
+                    sys_p, exp_kps, req_kps, t1_tok, t2_tok, t1_think = None, 0, False, None, None, (len(eff_ctx) + 1) >= 4
+                dims = (native_frame.width, native_frame.height) if native_frame is not None else None
+                prompt_text = f"{base_prompt}{_roi.build_roi_prompt_hint(native_frame_path, dims)}"
+                has_native = native_frame is not None and bool(native_frame_path)
+
+                def _kps_for(p: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+                    return (self._enrich_kps_with_timeline(p["key_points_checked"], selected_tl) if p else []) if is_multi else None
+
+                async def _roi_followup(p_obj: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str | None, list[dict[str, Any]]]:
+                    return await _roi.maybe_run_roi_followup(
+                        parsed=p_obj, stage_index=stage_index, native_frame=native_frame, native_frame_path=native_frame_path,
+                        base_prompt=base_prompt, main_frame=eff_last, context_frames=eff_ctx, frame_labels=call_labels,
+                        call_tier_fn=self._call_tier, system_prompt=sys_p, max_tokens=t2_tok,
+                        expected_key_points=exp_kps, require_key_points=req_kps, reporter=self._reporter, run_dir=self._run_dir,
+                    )
+
+                tier = 1
+                try:
+                    raw1, parsed1, model1 = await self._call_tier(
+                        is_tier2=False, prompt_text=prompt_text, frame=eff_last, context_frames=eff_ctx,
+                        system_prompt=sys_p, max_tokens=t1_tok, frame_labels=call_labels,
+                        enable_tier1_thinking=t1_think, expected_key_points=exp_kps, require_key_points=req_kps,
+                    )
+                    kps1 = _kps_for(parsed1)
+                    twarn = _has_temporal_regression(kps1 or [], anchors_valid) if (is_multi and parsed1) else None
+                    wants_roi1 = bool(parsed1 and parsed1.get("roi_requests") and has_native)
+                    chosen, used_model, raw_fb, roi_crops = parsed1, model1, raw1, []
+                    clean_pass = bool(parsed1 and parsed1["ok"] and (not is_multi or parsed1["verdict"] == "pass") and not twarn and not wants_roi1)
+                    if not clean_pass:
+                        if wants_roi1 and not twarn:
+                            tier = 2
+                            fp, fm, roi_crops = await _roi_followup(parsed1)
+                            chosen, used_model = fp or parsed1, fm or model1
+                        elif twarn or self._has_distinct_tier2_model():
+                            tier = 2
+                            extra_t2 = (
+                                f"\n【复核提示】初审疑似存在时序帧号倒退（{twarn}），请严格核对对应操作完成之后的真实画面帧，严禁引用操作前旧帧。"
+                                if twarn else (
+                                    "\n【复核提示】初审判定存在未通过项，请二次逐帧仔细核验并确认最终结论，避免误判或漏检。"
+                                    if (is_multi and parsed1 and not parsed1["ok"]) else ""
+                                )
+                            )
+                            raw2, parsed2, model2 = await self._call_tier(
+                                is_tier2=True, prompt_text=prompt_text + extra_t2, frame=eff_last, context_frames=eff_ctx,
+                                system_prompt=sys_p, max_tokens=t2_tok, frame_labels=call_labels,
+                                expected_key_points=exp_kps, require_key_points=req_kps,
+                            )
+                            chosen, used_model, raw_fb = parsed2 or parsed1, (model2 if parsed2 is not None else model1), raw2 or raw1
+                            if chosen is not None and chosen.get("roi_requests") and has_native:
+                                fp, fm, roi_crops = await _roi_followup(chosen)
+                                if fp is not None:
+                                    chosen, used_model = fp, fm or used_model
+                    return self._finalize_audit_result(
+                        stage_index=stage_index, parsed=chosen, raw_fallback=raw_fb, tier=tier, used_model=used_model,
+                        t0=t0, frame_paths=eff_paths, settled_frame=eff_last,
+                        kps=_kps_for(chosen) if chosen is not None else kps1, multi_assert=is_multi,
+                        roi_crops=roi_crops, fallback_ledger_extracts=(parsed1 or {}).get("ledger_extracts"),
+                    )
+                except Exception as exc:
+                    cleaned = " ".join(_cr.redact_text_secrets(str(exc)).split())
+                    meta_err: dict[str, Any] = {"facts": [], **({"multi_assert": True} if is_multi else {})}
                     res = AuditResult(
-                        run_id=self.run_id,
-                        stage_index=stage_index,
-                        ok=(verdict == "pass"),
-                        verdict=verdict,
-                        why=str(chosen.get("why") or ""),
-                        tier=tier,
-                        key_points_checked=list(chosen.get("key_points_checked") or ()),
-                        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                        frame_paths=eff_paths,
-                        roi_crops=roi_crops,
-                        cross_stage_ledger=[e.to_dict() for e in recorded],
+                        run_id=self.run_id, stage_index=stage_index, ok=False, verdict="fail",
+                        why=f"audit error: {cleaned[:239].rstrip() + '…' if len(cleaned) > 240 else cleaned}",
+                        tier=tier, elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                        frame_paths=eff_paths, meta=meta_err,
                     )
-                self._results.append(res)
-                return res
-        except Exception as exc:
-            cleaned = " ".join(_cr.mask_secrets(str(exc)).split())[:240]
-            res = AuditResult(
-                run_id=self.run_id,
-                stage_index=stage_index,
-                ok=False,
-                verdict="fail",
-                why=f"audit error: {cleaned}",
-                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
-                frame_paths=eff_paths,
-            )
-            self._results.append(res)
-            return res
+                    self._record(res)
+                    return res
         finally:
             if stage_done_event is not None:
                 stage_done_event.set()
 
-    async def aclose(self) -> None:
-        with contextlib.suppress(Exception):
-            await self.drain()
-        await self._client.aclose()
-
 
 __all__ = [
-    "AUDIT_SYSTEM_PROMPT",
-    "SidecarAuditor",
-    "_frame_gray_thumb",
-    "_frame_to_data_url",
-    "_has_temporal_regression",
-    "_is_retryable_audit_exc",
-    "_parse_audit_json",
-    "_sample_timeline_frames",
-    "_thumb_diff_metrics",
-    "validate_audit_payload",
+    "AUDIT_MULTI_ASSERT_SYSTEM_PROMPT", "AUDIT_TIER1_SYSTEM_PROMPT", "AUDIT_TIER2_SYSTEM_PROMPT",
+    "DEFAULT_TIER2_FALLBACK_MODEL", "DEFAULT_TIER2_STRONG_MODEL", "SidecarAuditor",
+    "_frame_gray_thumb", "_frame_to_data_url", "_has_temporal_regression", "_is_retryable_audit_exc",
+    "_parse_audit_json", "_sample_timeline_frames", "_thumb_diff_metrics", "validate_audit_payload",
 ]

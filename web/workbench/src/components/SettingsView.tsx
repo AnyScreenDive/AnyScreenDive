@@ -1,44 +1,33 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { Languages, Monitor, Moon, Sun, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { Languages, Monitor, Moon, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { SupportedLocale } from "../i18n/index.ts";
 import { coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore, type ThemePreference } from "../store/workbenchStore.ts";
-import { LiveStatusDot } from "./BrandLogo.tsx";
+import { LiveStatusDot } from "./OrbLogo.tsx";
 import { MacSegmentedControl, MacSelect, MacSwitch } from "./ui/MacPrimitives.tsx";
 
-function fmtBytes(bytes?: number): string {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "0 MB";
-  if (bytes < 1048576) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MB`;
-  return `${(bytes / 1073741824).toFixed(2)} GB`;
-}
+const fmtBytes = (b?: number) =>
+  !b || !Number.isFinite(b) || b <= 0 ? "0 MB" : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
 
-function Section({ title, children }: { readonly title: string; readonly children: ReactNode }) {
+function Section({ id, title, extra, children }: { readonly id: string; readonly title: string; readonly extra?: ReactNode; readonly children: ReactNode }) {
   return (
-    <section>
+    <section id={id} className="scroll-mt-4">
       <div className="wb-section-head">
         <h2 className="wb-section-title">{title}</h2>
+        {extra && <div className="ml-auto flex items-center gap-1.5">{extra}</div>}
       </div>
       <div className="wb-card">{children}</div>
     </section>
   );
 }
 
-function SettingRow({
-  title,
-  meta,
-  right,
-}: {
-  readonly title: ReactNode;
-  readonly meta?: ReactNode;
-  readonly right?: ReactNode;
-}) {
+function SettingRow({ title, meta, metaClass = "", right }: { readonly title: ReactNode; readonly meta?: ReactNode; readonly metaClass?: string; readonly right?: ReactNode }) {
   return (
     <div className="wb-row">
       <div className="wb-row-main">
-        <div className="wb-row-title">{title}</div>
-        {meta && <div className="wb-row-meta">{meta}</div>}
+        {typeof title === "string" ? <div className="wb-row-title">{title}</div> : title}
+        {meta && <div className={`wb-row-meta ${metaClass}`}>{meta}</div>}
       </div>
       {right}
     </div>
@@ -48,16 +37,8 @@ function SettingRow({
 export function SettingsView() {
   const { t } = useTranslation();
   const {
-    capabilities,
-    wsConnected,
-    settings,
-    storage,
-    themePref,
-    language,
-    setThemePref,
-    setLanguage,
-    refreshSettingsAndStorage,
-    addToast,
+    capabilities, wsConnected, settings, storage, themePref, language,
+    setThemePref, setLanguage, refreshSettingsAndStorage, addToast,
   } = useWorkbenchStore();
 
   const [provider, setProvider] = useState("openai-compatible");
@@ -65,13 +46,14 @@ export function SettingsView() {
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [statefulKvCache, setStatefulKvCache] = useState(false);
   const [piModel, setPiModel] = useState("");
-  const [piThinkingLevel, setPiThinkingLevel] = useState("medium");
+  const [piThinkingLevel, setPiThinkingLevel] = useState("high");
   const [skydiveModel, setSkydiveModel] = useState("");
   const [skydiveBaseUrl, setSkydiveBaseUrl] = useState("");
   const [skydiveApiKeyDraft, setSkydiveApiKeyDraft] = useState("");
   const [skydiveDialect, setSkydiveDialect] = useState<"deepseek" | "qwen4">("deepseek");
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState<string | null>(null);
+  const [activeGroup, setActiveGroup] = useState("settings-appearance");
 
   useEffect(() => {
     void refreshSettingsAndStorage();
@@ -92,6 +74,22 @@ export function SettingsView() {
     setSkydiveBaseUrl(sk?.baseUrl ?? llm.skydiveBaseUrl ?? "");
     setSkydiveDialect((sk?.dialect ?? llm.skydiveDialect) === "qwen4" ? "qwen4" : "deepseek");
   }, [settings]);
+
+  const indexGroups = useMemo(
+    () => [
+      { id: "settings-appearance", label: t("settings.navAppearance") },
+      { id: "settings-llm", label: t("settings.navProviders") },
+      { id: "settings-models", label: t("settings.navModels") },
+      { id: "settings-storage", label: t("settings.navStorage") },
+      { id: "settings-runtime", label: t("settings.navRuntime") },
+    ],
+    [t],
+  );
+
+  const jumpTo = (id: string) => {
+    setActiveGroup(id);
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   const handleSaveLlm = async (e: FormEvent) => {
     e.preventDefault();
@@ -119,9 +117,7 @@ export function SettingsView() {
       };
       if (skydiveApiKeyDraft.trim()) skydivePatch.apiKey = skydiveApiKeyDraft.trim();
 
-      await coreApi.patchSettings({
-        llm: { default: defPatch, pi: piPatch, skydive: skydivePatch },
-      });
+      await coreApi.patchSettings({ llm: { default: defPatch, pi: piPatch, skydive: skydivePatch } });
       setApiKeyDraft("");
       setSkydiveApiKeyDraft("");
       await refreshSettingsAndStorage();
@@ -147,256 +143,287 @@ export function SettingsView() {
   };
 
   const quota = storage ?? settings?.storage;
-  const hasDefaultApiKey = Boolean(settings?.llm.default?.hasApiKey ?? settings?.llm.hasApiKey);
-  const hasSkydiveApiKey = Boolean(settings?.llm.skydive?.hasApiKey ?? settings?.llm.hasSkydiveApiKey);
+  const hasDefaultApiKey = Boolean(settings?.llm?.default?.hasApiKey ?? settings?.llm?.hasApiKey);
+  const hasSkydiveApiKey = Boolean(settings?.llm?.skydive?.hasApiKey ?? settings?.llm?.hasSkydiveApiKey);
   const maxReportBytes = quota?.maxBytes ?? quota?.maxReportsBytes;
+  const coreOnline = wsConnected && Boolean(capabilities);
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-wb-canvas">
-      <header className="h-[52px] px-5 flex items-center justify-between gap-3 shrink-0 border-b-[0.5px] border-wb-sep bg-wb-bar">
-        <div className="min-w-0">
-          <h1 className="m-0 text-[15px] font-semibold">{t("settings.title")}</h1>
-          <p className="m-0 text-[11.5px] text-wb-muted truncate">{t("settings.subtitle")}</p>
+    <div className="flex flex-col flex-1 min-h-0">
+      <header className="wb-page-header">
+        <div className="flex flex-col min-w-0">
+          <h1 className="wb-page-title">{t("settings.title")}</h1>
+          <span className="wb-page-subtitle">{t("settings.subtitle")}</span>
         </div>
       </header>
+      <nav className="wb-settings-index wb-scroll-hidden" aria-label={t("settings.title")}>
+        <div className="wb-settings-index-inner">
+          {indexGroups.map((g) => (
+            <button key={g.id} type="button" className={`wb-index-btn${activeGroup === g.id ? " is-active" : ""}`} onClick={() => jumpTo(g.id)}>
+              {g.label}
+            </button>
+          ))}
+        </div>
+      </nav>
+      <div className="wb-scroll-page wb-scroll-hidden">
+        <div className="wb-settings-layout pb-8">
+          <nav className="wb-settings-rail" aria-label={t("settings.title")}>
+            {indexGroups.map((g) => (
+              <button key={g.id} type="button" className={`wb-index-btn${activeGroup === g.id ? " is-active" : ""}`} onClick={() => jumpTo(g.id)}>
+                {g.label}
+              </button>
+            ))}
+          </nav>
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 wb-scroll-hidden">
-        <div className="max-w-[760px] flex flex-col gap-5 pb-6">
-          <Section title={t("settings.sectionAppearance")}>
-            <SettingRow
-              title={t("settings.themeLabel")}
-              right={
-                <MacSegmentedControl<ThemePreference>
-                  value={themePref}
-                  onValueChange={setThemePref}
-                  ariaLabel={t("settings.themeLabel")}
-                  options={[
-                    { value: "system", label: <span className="inline-flex items-center gap-1"><Monitor size={11.5} />{t("settings.themeSystem")}</span> },
-                    { value: "light", label: <span className="inline-flex items-center gap-1"><Sun size={11.5} />{t("settings.themeLight")}</span> },
-                    { value: "dark", label: <span className="inline-flex items-center gap-1"><Moon size={11.5} />{t("settings.themeDark")}</span> },
-                  ]}
-                />
-              }
-            />
-            <SettingRow
-              title={t("settings.languageLabel")}
-              right={
-                <MacSegmentedControl<SupportedLocale>
-                  value={language}
-                  onValueChange={setLanguage}
-                  ariaLabel={t("settings.languageLabel")}
-                  options={[
-                    { value: "en", label: <span className="inline-flex items-center gap-1"><Languages size={11.5} />{t("common.langEn")}</span> },
-                    { value: "zh-CN", label: t("common.langZh") },
-                  ]}
-                />
-              }
-            />
-          </Section>
-
-          <form onSubmit={(e) => void handleSaveLlm(e)} className="flex flex-col gap-5">
-            <Section title={t("settings.sectionLlm")}>
+          <div className="wb-settings-main">
+            <Section id="settings-appearance" title={t("settings.sectionAppearance")}>
               <SettingRow
-                title={t("settings.llmProvider")}
+                title={t("settings.themeLabel")}
+                meta={t("settings.themeHint")}
                 right={
-                  <MacSelect
-                    value={provider}
-                    onValueChange={setProvider}
-                    ariaLabel={t("settings.llmProvider")}
+                  <MacSegmentedControl<ThemePreference>
+                    value={themePref}
+                    onValueChange={setThemePref}
+                    ariaLabel={t("settings.themeLabel")}
+                    style={{ minWidth: 236 }}
                     options={[
-                      { value: "openai-compatible", label: "OpenAI-Compatible" },
-                      { value: "anthropic", label: "Anthropic" },
-                      { value: "deepseek", label: "DeepSeek" },
-                      { value: "ollama", label: "Ollama" },
+                      { value: "system", label: <><Monitor size={11.5} /><span>{t("settings.themeSystem")}</span></> },
+                      { value: "light", label: <><Sun size={11.5} /><span>{t("settings.themeLight")}</span></> },
+                      { value: "dark", label: <><Moon size={11.5} /><span>{t("settings.themeDark")}</span></> },
                     ]}
                   />
                 }
               />
-              <div className="wb-row flex-col items-stretch gap-1.5">
-                <div className="wb-row-title">{t("settings.llmBaseUrl")}</div>
-                <div className="wb-row-meta">{t("settings.llmBaseUrlHint")}</div>
-                <input
-                  type="url"
-                  className="wb-input wb-mono mt-1"
-                  placeholder="https://api.openai.com/v1"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                />
-              </div>
-              <div className="wb-row flex-col items-stretch gap-1.5">
-                <div className="flex items-center gap-2">
-                  <span className="wb-row-title">{t("settings.llmApiKey")}</span>
-                  <span className={`wb-badge ${hasDefaultApiKey ? "is-green" : "is-neutral"}`}>
-                    {hasDefaultApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
-                  </span>
-                </div>
-                <div className="wb-row-meta">{t("settings.llmApiKeyHint")}</div>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  className="wb-input wb-mono mt-1"
-                  placeholder={hasDefaultApiKey ? "••••••••" : "sk-..."}
-                  value={apiKeyDraft}
-                  onChange={(e) => setApiKeyDraft(e.target.value)}
-                />
-              </div>
               <SettingRow
-                title={t("settings.statefulKvCache")}
-                meta={t("settings.statefulKvCacheHint")}
+                title={t("settings.languageLabel")}
                 right={
-                  <MacSwitch
-                    checked={statefulKvCache}
-                    onCheckedChange={setStatefulKvCache}
-                    ariaLabel={t("settings.statefulKvCache")}
+                  <MacSegmentedControl<SupportedLocale>
+                    value={language}
+                    onValueChange={setLanguage}
+                    ariaLabel={t("settings.languageLabel")}
+                    style={{ minWidth: 180 }}
+                    options={[
+                      { value: "en", label: <><Languages size={11.5} /><span>{t("common.langEn")}</span></> },
+                      { value: "zh-CN", label: t("common.langZh") },
+                    ]}
                   />
                 }
               />
             </Section>
 
-            <Section title={t("settings.sectionModels")}>
-              <div className="wb-row flex-col items-stretch gap-1.5">
-                <div className="wb-row-title">{t("settings.piModel")}</div>
-                <div className="wb-row-meta">{t("settings.piModelHint")}</div>
-                <input
-                  type="text"
-                  className="wb-input wb-mono mt-1"
-                  placeholder="deepseek-chat"
-                  value={piModel}
-                  onChange={(e) => setPiModel(e.target.value)}
+            <form onSubmit={(e) => void handleSaveLlm(e)} className="flex flex-col gap-6">
+              <Section id="settings-llm" title={t("settings.sectionLlm")}>
+                <SettingRow
+                  title={t("settings.llmProvider")}
+                  right={
+                    <MacSelect
+                      style={{ width: 200 }}
+                      ariaLabel={t("settings.llmProvider")}
+                      value={provider}
+                      onValueChange={setProvider}
+                      options={[
+                        { value: "openai-compatible", label: "OpenAI-Compatible" },
+                        { value: "anthropic", label: "Anthropic" },
+                        { value: "deepseek", label: "DeepSeek" },
+                        { value: "ollama", label: "Ollama" },
+                      ]}
+                    />
+                  }
                 />
-              </div>
+                <SettingRow
+                  title={t("settings.llmBaseUrl")}
+                  meta={t("settings.llmBaseUrlHint")}
+                  right={
+                    <input
+                      type="url"
+                      className="wb-input wb-mono !w-[280px]"
+                      placeholder="https://api.openai.com/v1"
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={
+                    <div className="wb-row-title-line">
+                      <span className="wb-row-title">{t("settings.llmApiKey")}</span>
+                      <span className={`wb-badge ${hasDefaultApiKey ? "is-green" : "is-neutral"}`}>
+                        {hasDefaultApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
+                      </span>
+                    </div>
+                  }
+                  meta={t("settings.llmApiKeyHint")}
+                  right={
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      className="wb-input wb-mono !w-[220px]"
+                      placeholder={hasDefaultApiKey ? "••••••••" : "sk-..."}
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={t("settings.statefulKvCache")}
+                  meta={t("settings.statefulKvCacheHint")}
+                  right={
+                    <MacSwitch
+                      checked={statefulKvCache}
+                      onCheckedChange={setStatefulKvCache}
+                      ariaLabel={t("settings.statefulKvCache")}
+                    />
+                  }
+                />
+              </Section>
+
+              <Section
+                id="settings-models"
+                title={t("settings.sectionModels")}
+                extra={
+                  <button type="submit" className="wb-pill-btn is-compact is-primary" disabled={saving}>
+                    {saving ? t("common.saving") : t("settings.saveLlm")}
+                  </button>
+                }
+              >
+                <SettingRow
+                  title={t("settings.piModel")}
+                  meta={t("settings.piModelHint")}
+                  right={
+                    <input
+                      type="text"
+                      className="wb-input wb-mono !w-[240px]"
+                      placeholder="deepseek-chat"
+                      value={piModel}
+                      onChange={(e) => setPiModel(e.target.value)}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={t("settings.piThinkingLevel")}
+                  right={
+                    <MacSelect
+                      style={{ width: 150 }}
+                      ariaLabel={t("settings.piThinkingLevel")}
+                      value={piThinkingLevel}
+                      onValueChange={setPiThinkingLevel}
+                      options={[
+                        { value: "off", label: t("settings.thinkingOff") },
+                        { value: "minimal", label: t("settings.thinkingMinimal") },
+                        { value: "low", label: t("settings.thinkingLow") },
+                        { value: "medium", label: t("settings.thinkingMedium") },
+                        { value: "high", label: t("settings.thinkingHigh") },
+                        { value: "xhigh", label: t("settings.thinkingXHigh") },
+                      ]}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={t("settings.skydiveModel")}
+                  meta={t("settings.skydiveModelHint")}
+                  right={
+                    <input
+                      type="text"
+                      className="wb-input wb-mono !w-[240px]"
+                      placeholder="qwen-vl-max"
+                      value={skydiveModel}
+                      onChange={(e) => setSkydiveModel(e.target.value)}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={t("settings.skydiveDialect")}
+                  right={
+                    <MacSegmentedControl<"deepseek" | "qwen4">
+                      value={skydiveDialect}
+                      onValueChange={setSkydiveDialect}
+                      ariaLabel={t("settings.skydiveDialect")}
+                      style={{ minWidth: 168 }}
+                      options={[
+                        { value: "deepseek", label: t("settings.dialectDeepseek") },
+                        { value: "qwen4", label: t("settings.dialectQwen4") },
+                      ]}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={t("settings.skydiveBaseUrl")}
+                  right={
+                    <input
+                      type="url"
+                      className="wb-input wb-mono !w-[260px]"
+                      placeholder="https://api.example.org/v1"
+                      value={skydiveBaseUrl}
+                      onChange={(e) => setSkydiveBaseUrl(e.target.value)}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={
+                    <div className="wb-row-title-line">
+                      <span className="wb-row-title">{t("settings.skydiveApiKey")}</span>
+                      <span className={`wb-badge ${hasSkydiveApiKey ? "is-green" : "is-neutral"}`}>
+                        {hasSkydiveApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
+                      </span>
+                    </div>
+                  }
+                  right={
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      className="wb-input wb-mono !w-[220px]"
+                      placeholder={hasSkydiveApiKey ? "••••••••" : "sk-..."}
+                      value={skydiveApiKeyDraft}
+                      onChange={(e) => setSkydiveApiKeyDraft(e.target.value)}
+                    />
+                  }
+                />
+              </Section>
+            </form>
+
+            <Section id="settings-storage" title={t("settings.sectionStorage")}>
               <SettingRow
-                title={t("settings.piThinkingLevel")}
+                title={t("settings.reportsUsage")}
+                meta={`${fmtBytes(quota?.reportsBytes)}${quota?.reportsCount !== undefined ? ` · ${quota.reportsCount} / ${quota.maxRuns ?? 200}` : ""}${maxReportBytes ? ` · max ${fmtBytes(maxReportBytes)}` : ""}`}
+                metaClass="wb-tabular"
                 right={
-                  <MacSelect
-                    value={piThinkingLevel}
-                    onValueChange={setPiThinkingLevel}
-                    ariaLabel={t("settings.piThinkingLevel")}
-                    options={[
-                      { value: "off", label: t("settings.thinkingOff") },
-                      { value: "minimal", label: t("settings.thinkingMinimal") },
-                      { value: "low", label: t("settings.thinkingLow") },
-                      { value: "medium", label: t("settings.thinkingMedium") },
-                      { value: "high", label: t("settings.thinkingHigh") },
-                    ]}
-                  />
+                  <button type="button" className="wb-link-btn is-danger" disabled={cleaning !== null} onClick={() => void handleCleanup("reports")}>
+                    {cleaning === "reports" ? t("common.deleting") : t("settings.cleanupReports")}
+                  </button>
                 }
               />
-              <div className="wb-row flex-col items-stretch gap-1.5">
-                <div className="wb-row-title">{t("settings.skydiveModel")}</div>
-                <div className="wb-row-meta">{t("settings.skydiveModelHint")}</div>
-                <input
-                  type="text"
-                  className="wb-input wb-mono mt-1"
-                  placeholder="qwen-vl-max"
-                  value={skydiveModel}
-                  onChange={(e) => setSkydiveModel(e.target.value)}
-                />
-              </div>
               <SettingRow
-                title={t("settings.skydiveDialect")}
+                title={t("settings.chatMediaUsage")}
+                meta={fmtBytes(quota?.chatMediaBytes)}
+                metaClass="wb-tabular"
                 right={
-                  <MacSegmentedControl<"deepseek" | "qwen4">
-                    value={skydiveDialect}
-                    onValueChange={setSkydiveDialect}
-                    ariaLabel={t("settings.skydiveDialect")}
-                    options={[
-                      { value: "deepseek", label: t("settings.dialectDeepseek") },
-                      { value: "qwen4", label: t("settings.dialectQwen4") },
-                    ]}
-                  />
+                  <button type="button" className="wb-link-btn is-danger" disabled={cleaning !== null} onClick={() => void handleCleanup("chat_media")}>
+                    {cleaning === "chat_media" ? t("common.deleting") : t("settings.cleanupMedia")}
+                  </button>
                 }
               />
-              <div className="wb-row flex-col items-stretch gap-1.5">
-                <div className="wb-row-title">{t("settings.skydiveBaseUrl")}</div>
-                <input
-                  type="url"
-                  className="wb-input wb-mono"
-                  placeholder="https://api.example.org/v1"
-                  value={skydiveBaseUrl}
-                  onChange={(e) => setSkydiveBaseUrl(e.target.value)}
-                />
-              </div>
-              <div className="wb-row flex-col items-stretch gap-1.5">
-                <div className="flex items-center gap-2">
-                  <span className="wb-row-title">{t("settings.skydiveApiKey")}</span>
-                  <span className={`wb-badge ${hasSkydiveApiKey ? "is-green" : "is-neutral"}`}>
-                    {hasSkydiveApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
-                  </span>
-                </div>
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  className="wb-input wb-mono"
-                  placeholder="sk-..."
-                  value={skydiveApiKeyDraft}
-                  onChange={(e) => setSkydiveApiKeyDraft(e.target.value)}
-                />
-              </div>
-              <div className="wb-row justify-end bg-wb-bar">
-                <button type="submit" className="wb-pill-btn is-primary" disabled={saving}>
-                  {saving ? t("common.saving") : t("settings.saveLlm")}
-                </button>
-              </div>
+              <SettingRow
+                title={t("settings.diskFree")}
+                meta={quota?.freeDiskBytes !== undefined ? fmtBytes(quota.freeDiskBytes) : "—"}
+                metaClass="wb-tabular"
+              />
             </Section>
-          </form>
 
-          <Section title={t("settings.sectionStorage")}>
-            <SettingRow
-              title={t("settings.reportsUsage")}
-              meta={
-                <span className="wb-tabular">
-                  {fmtBytes(quota?.reportsBytes)}
-                  {quota?.reportsCount !== undefined ? ` · ${quota.reportsCount} / ${quota.maxRuns ?? 200}` : ""}
-                  {maxReportBytes ? ` · max ${fmtBytes(maxReportBytes)}` : ""}
-                </span>
-              }
-              right={
-                <button
-                  type="button"
-                  className="wb-pill-btn is-compact is-danger"
-                  disabled={cleaning !== null}
-                  onClick={() => void handleCleanup("reports")}
-                >
-                  <Trash2 size={12} />
-                  <span>{t("settings.cleanupReports")}</span>
-                </button>
-              }
-            />
-            <SettingRow
-              title={t("settings.chatMediaUsage")}
-              meta={<span className="wb-tabular">{fmtBytes(quota?.chatMediaBytes)}</span>}
-              right={
-                <button
-                  type="button"
-                  className="wb-pill-btn is-compact is-danger"
-                  disabled={cleaning !== null}
-                  onClick={() => void handleCleanup("chat_media")}
-                >
-                  <Trash2 size={12} />
-                  <span>{t("settings.cleanupMedia")}</span>
-                </button>
-              }
-            />
-            <SettingRow
-              title={t("settings.diskFree")}
-              meta={<span className="wb-tabular">{quota?.freeDiskBytes !== undefined ? fmtBytes(quota.freeDiskBytes) : "—"}</span>}
-            />
-          </Section>
-
-          <Section title={t("settings.sectionCore")}>
-            <SettingRow
-              title={t("settings.coreStatus")}
-              right={
-                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium">
-                  <LiveStatusDot color={wsConnected ? "var(--wb-green)" : "var(--wb-orange)"} isActive={wsConnected} />
-                  <span>{wsConnected ? t("settings.coreConnected") : t("settings.coreDisconnected")}</span>
-                </span>
-              }
-            />
-            <SettingRow title={t("settings.coreVersion")} meta={<span className="wb-mono">{capabilities?.version ?? "—"}</span>} />
-            <SettingRow title={t("settings.coreChannel")} meta={<span className="wb-mono">{capabilities?.channel ?? "stable"}</span>} />
-          </Section>
+            <Section id="settings-runtime" title={t("settings.sectionCore")}>
+              <SettingRow
+                title={t("settings.coreStatus")}
+                meta={capabilities?.version ? `v${capabilities.version} · ${capabilities.channel ?? "stable"}` : "—"}
+                metaClass="wb-mono wb-tabular"
+                right={
+                  <span className={`inline-flex items-center gap-1.5 wb-badge ${coreOnline ? "is-green" : "is-orange"}`}>
+                    <LiveStatusDot color={coreOnline ? "var(--wb-green)" : "var(--wb-orange)"} isActive={coreOnline} />
+                    <span>{coreOnline ? t("settings.coreConnected") : t("settings.coreDisconnected")}</span>
+                  </span>
+                }
+              />
+              <SettingRow title={t("settings.coreChannel")} meta={capabilities?.channel ?? "stable"} metaClass="wb-mono" />
+            </Section>
+          </div>
         </div>
       </div>
     </div>
