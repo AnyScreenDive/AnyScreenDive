@@ -1,0 +1,165 @@
+"""Global Escape monitoring on macOS, Windows and Linux X11."""
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+import time
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from .x11_esc import X11EscMonitor
+
+SYNTHETIC_EVENT_TAG = 0x534B5944  # "SKYD"
+_ESC_KEYCODE = 53
+
+
+class GlobalEscMonitor:
+    """Listen for Escape without grabbing the key from the foreground application."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        on_esc: Callable[[bool], None],
+        *,
+        double_window_s: float = 0.65,
+    ) -> None:
+        self._loop = loop
+        self._on_esc = on_esc
+        self._double_window_s = double_window_s
+        self._thread: threading.Thread | None = None
+        self._runloop: object | None = None
+        self._tap: object | None = None
+        self._stop_flag = threading.Event()
+        self._last_esc_ts: float = 0.0
+        self._x11: X11EscMonitor | None = None
+
+    def start(self) -> bool:
+        if self._thread is not None or self._x11 is not None:
+            return False
+        if sys.platform.startswith("linux"):
+            from .x11_esc import X11EscMonitor
+
+            monitor = X11EscMonitor(self._loop, self._on_esc, self._double_window_s)
+            if not monitor.start():
+                return False
+            self._x11 = monitor
+            return True
+        if sys.platform == "win32":
+            return self._start_windows()
+        if sys.platform != "darwin":
+            return False
+        self._stop_flag.clear()
+        ready = threading.Event()
+        ok_box = [False]
+
+        def _worker() -> None:
+            try:
+                import Quartz
+
+                def _cb(proxy, ev_type, event, refcon):  # type: ignore[no-untyped-def]
+                    try:
+                        if ev_type in (
+                            Quartz.kCGEventTapDisabledByTimeout,
+                            Quartz.kCGEventTapDisabledByUserInput,
+                        ):
+                            if self._tap is not None:
+                                Quartz.CGEventTapEnable(self._tap, True)
+                            return event
+                        if ev_type != Quartz.kCGEventKeyDown:
+                            return event
+                        keycode = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode))
+                        if keycode != _ESC_KEYCODE:
+                            return event
+                        tag = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData))
+                        if tag == SYNTHETIC_EVENT_TAG:
+                            return event
+                        now = time.monotonic()
+                        is_double = (now - self._last_esc_ts) <= self._double_window_s
+                        self._last_esc_ts = now
+                        if not self._loop.is_closed():
+                            self._loop.call_soon_threadsafe(self._on_esc, is_double)
+                    except Exception:
+                        pass
+                    return event
+
+                tap = Quartz.CGEventTapCreate(
+                    Quartz.kCGSessionEventTap,
+                    Quartz.kCGHeadInsertEventTap,
+                    Quartz.kCGEventTapOptionListenOnly,
+                    Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown),
+                    _cb,
+                    None,
+                )
+                if tap is None:
+                    ready.set()
+                    return
+                self._tap = tap
+                src = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+                rl = Quartz.CFRunLoopGetCurrent()
+                self._runloop = rl
+                Quartz.CFRunLoopAddSource(rl, src, Quartz.kCFRunLoopCommonModes)
+                Quartz.CGEventTapEnable(tap, True)
+                ok_box[0] = True
+                ready.set()
+                Quartz.CFRunLoopRun()
+            except Exception:
+                ready.set()
+            finally:
+                self._tap = None
+                self._runloop = None
+
+        self._thread = threading.Thread(target=_worker, name="skydive-esc-monitor", daemon=True)
+        self._thread.start()
+        ready.wait(timeout=1.0)
+        return ok_box[0]
+
+    def _start_windows(self) -> bool:
+        """Poll Win32 `GetAsyncKeyState(VK_ESCAPE)` without installing a global low-level hook that can stall UI."""
+        self._stop_flag.clear()
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        except Exception:
+            return False
+
+        from .windows_executor import recent_synthetic_esc
+
+        def _win_worker() -> None:
+            was_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+            while not self._stop_flag.is_set():
+                try:
+                    is_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+                    if is_down and not was_down and not recent_synthetic_esc():
+                        now = time.monotonic()
+                        is_double = (now - self._last_esc_ts) <= self._double_window_s
+                        self._last_esc_ts = now
+                        if not self._loop.is_closed():
+                            self._loop.call_soon_threadsafe(self._on_esc, is_double)
+                    was_down = is_down
+                except Exception:
+                    pass
+                self._stop_flag.wait(0.025)
+
+        self._thread = threading.Thread(target=_win_worker, name="skydive-win-esc-monitor", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        if self._x11 is not None:
+            self._x11.stop()
+            self._x11 = None
+        self._stop_flag.set()
+        rl = self._runloop
+        if rl is not None:
+            try:
+                import Quartz
+
+                Quartz.CFRunLoopStop(rl)
+            except Exception:
+                pass
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=0.5)
