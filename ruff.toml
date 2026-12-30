@@ -1,0 +1,10 @@
+target-version = "py312"
+line-length = 100
+extend-exclude = ["skydive/upstream", "upstream"]
+
+[lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC110", "ASYNC220", "RUF006", "RUF021", "RUF100"]
+ignore = ["E501"]
+
+[lint.isort]
+known-first-party = ["skydive_ext"]

@@ -1,0 +1,25 @@
+{
+  "name": "anyscreendive",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform AI screen automation powered by Open Screen Protocol (OSP v1)",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sydeEvans/AnyScreenDive.git"
+  },
+  "scripts": {
+    "build": "npm --prefix packages/protocol run build && npm --prefix core run build && npm --prefix web/workbench run build",
+    "typecheck": "npm --prefix packages/protocol run typecheck && npm --prefix core run typecheck && npm --prefix web/workbench run typecheck",
+    "test": "npm --prefix packages/protocol test && npm --prefix core test && npm --prefix web/workbench test",
+    "lint": "bash scripts/repo-lint.sh",
+    "lint:upstream": "bash scripts/repo-lint.sh --check-upstream",
+    "leak-check": "node scripts/leak-check.mjs",
+    "check:cli-skill": "node scripts/check-cli-skill-sync.mjs",
+    "verify:e2e": "node scripts/verify-oss-e2e.mjs"
+  }
+}

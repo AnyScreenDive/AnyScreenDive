@@ -1,0 +1,40 @@
+# Build & packaging outputs
+dist/
+node_modules/
+packages/*/node_modules/
+packages/*/dist/
+core/node_modules/
+core/dist/
+plugins/*/node_modules/
+plugins/*/dist/
+web/*/node_modules/
+web/*/dist/
+*.tsbuildinfo
+
+# OS & IDE metadata
+.DS_Store
+.vscode/
+.idea/
+
+# Runtime state, logs, recordings & local secrets
+*.log
+*.tmp
+runs/
+chat-media/
+app-control.json
+core.lock
+spawned/
+temp_data/
+.env
+.env.*
+!.env.example
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv*/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.dist-info/
+scrcpy-server*.jar
