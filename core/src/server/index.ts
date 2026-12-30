@@ -445,4 +445,11 @@ if (isDirectEntry()) {
 }
 
 // Keep unused imports clean (re-export convenience for embedders).
+export {
+  createCoreApp,
+  serveStaticFile,
+  type CoreExtensionContext,
+  type CoreExtensionHooks,
+  type DeviceActivitySnapshot,
+} from "./app.ts";
 export { buildCapabilitiesSnapshot, detectRuntimes };

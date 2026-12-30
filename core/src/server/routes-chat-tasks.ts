@@ -518,7 +518,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     if (!proj) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
     }
-    return c.json({ ok: true, session: proj });
+    const isRunning = deps.sessionRegistry.get(sessionId)?.isTurnActive ?? false;
+    return c.json({ ok: true, session: { ...proj, isRunning } });
   });
 
   app.patch("/api/v1/sessions/:sessionId", jsonValidator(RenameSessionSchema), async (c) => {

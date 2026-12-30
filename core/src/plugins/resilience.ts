@@ -545,7 +545,11 @@ export function withDriverResilience(
       expectedGeneration?: GenerationId,
       options?: OspCallOptions,
     ): Promise<DeviceInputResponse> {
-      const budgetMs = computeInputTimeoutMs(maxInputTextLength(events));
+      const totalWaitMs = events.reduce(
+        (sum, ev) => sum + (ev.type === "wait" && Number.isFinite(ev.durationMs) ? Math.max(0, ev.durationMs) : 0),
+        0,
+      );
+      const budgetMs = computeInputTimeoutMs(maxInputTextLength(events), totalWaitMs);
       return runTimed(
         budgetMs,
         options?.signal,

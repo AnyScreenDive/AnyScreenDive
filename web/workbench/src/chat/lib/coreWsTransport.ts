@@ -152,10 +152,13 @@ export class CoreWSTransport implements HostTransport {
       };
       const proj = json.session;
       if (!proj || this.disposed || this.currentState.activeSessionId !== targetSessionId) return;
-      if (!forceReconcile && (this.currentState.isRunning || this.currentState.messages.length > 0)) return;
+      if (this.currentState.isRunning) return;
+      if (!forceReconcile && this.currentState.messages.length > 0) return;
+      const persistedMessages = (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i));
+      if (forceReconcile && persistedMessages.length < this.currentState.messages.length) return;
       this.emitState({
         ...this.currentState,
-        messages: (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i)),
+        messages: persistedMessages,
         isRunning: Boolean(proj.isRunning),
         pendingQuestion: proj.pendingQuestion ?? null,
         contextWindowState: proj.contextWindowState ?? null,
@@ -597,9 +600,10 @@ export class CoreWSTransport implements HostTransport {
       if (queue.length > 0) {
         const [next, ...rest] = queue;
         this.emitState({ ...this.currentState, followUpQueue: rest });
+        if (next) void this.sendPrompt(next.text, next.images);
+      } else {
         const sid = this.currentState.activeSessionId;
         if (sid) void this.fetchSessionSnapshot(sid, true);
-        if (next) void this.sendPrompt(next.text, next.images);
       }
     }
   }
