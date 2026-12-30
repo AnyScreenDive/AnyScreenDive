@@ -1,0 +1,286 @@
+import type { IncomingMessage, Server as HttpServer } from "node:http";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer, type RawData } from "ws";
+import type { AuthCookieManager } from "./auth-cookie.ts";
+
+export type CustomWsUpgradeHandler = (
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  pathname: string,
+) => boolean;
+
+export interface CoreWsHandlers {
+  onControlConnection?: (ws: WebSocket, req: IncomingMessage) => void;
+  onControlMessage?: (ws: WebSocket, raw: RawData, isBinary: boolean) => void;
+  onChatConnection?: (ws: WebSocket, sessionId: string | null, req: IncomingMessage) => void;
+  onStreamConnection?: (ws: WebSocket, pluginId: string, deviceId: string, req: IncomingMessage) => void;
+}
+
+export interface CoreWsHubOptions {
+  readonly authManager: AuthCookieManager;
+  readonly handlers?: CoreWsHandlers;
+  readonly pingIntervalMs?: number;
+  readonly onActivity?: () => void;
+}
+
+type WsRole = "control" | "stream" | "chat";
+
+const CONTROL_DROP_LOG_BYTES = 1 * 1024 * 1024;
+const CONTROL_DISCONNECT_BYTES = 8 * 1024 * 1024;
+const MAX_MISSED_PONGS = 2;
+
+const STATUS_LABELS: Record<number, string> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+};
+
+function decodeSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
+function safeClose(ws: WebSocket, code?: number, reason?: string): void {
+  try {
+    if (code) ws.close(code, reason);
+    else ws.terminate();
+  } catch {
+    try {
+      ws.terminate();
+    } catch {
+      // Ignore already-closed socket teardown errors.
+    }
+  }
+}
+
+function rejectUpgrade(socket: Duplex, status: number, error: string): void {
+  if (socket.destroyed || !socket.writable) return;
+  const body = JSON.stringify({ ok: false, error });
+  const label = STATUS_LABELS[status] ?? "Error";
+  try {
+    socket.write(
+      `HTTP/1.1 ${status} ${label}\r\nContent-Type: application/json\r\n` +
+        `Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+    );
+  } catch {
+    // Socket may already be reset by peer.
+  }
+  socket.destroy();
+}
+
+function isLogControlEvent(event: unknown): boolean {
+  if (typeof event === "object" && event !== null && "type" in event) {
+    return (event as { type?: unknown }).type === "log";
+  }
+  if (typeof event === "string") {
+    return /"type"\s*:\s*"log"/.test(event);
+  }
+  return false;
+}
+
+export class CoreWsHub implements AsyncDisposable {
+  readonly binaryStreamPerMessageDeflate = false as const;
+  private readonly authManager: AuthCookieManager;
+  private readonly pingIntervalMs: number;
+  private readonly onActivity?: () => void;
+  private handlers: CoreWsHandlers;
+  private readonly customUpgrades: CustomWsUpgradeHandler[] = [];
+  private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  private readonly sockets = new Map<WebSocket, WsRole>();
+  private readonly missedPongs = new WeakMap<WebSocket, number>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+
+  constructor(opts: CoreWsHubOptions) {
+    this.authManager = opts.authManager;
+    this.handlers = opts.handlers ?? {};
+    this.pingIntervalMs = opts.pingIntervalMs ?? 15_000;
+    this.onActivity = opts.onActivity;
+  }
+
+  setHandlers(handlers: CoreWsHandlers): void {
+    this.handlers = { ...this.handlers, ...handlers };
+  }
+
+  registerWsUpgrade(handler: CustomWsUpgradeHandler): () => void {
+    this.customUpgrades.push(handler);
+    return () => {
+      const idx = this.customUpgrades.indexOf(handler);
+      if (idx >= 0) this.customUpgrades.splice(idx, 1);
+    };
+  }
+
+  get attachedClientCount(): number {
+    return this.sockets.size;
+  }
+
+  get controlClientCount(): number {
+    let count = 0;
+    for (const role of this.sockets.values()) {
+      if (role === "control") count += 1;
+    }
+    return count;
+  }
+
+  attach(server: HttpServer): void {
+    server.on("upgrade", (req, socket, head) => this.handleUpgrade(req, socket, head));
+    if (this.heartbeatTimer || this.pingIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => this.heartbeatTick(), this.pingIntervalMs);
+    this.heartbeatTimer.unref();
+  }
+
+  private heartbeatTick(): void {
+    for (const ws of [...this.sockets.keys()]) {
+      if (ws.readyState >= WebSocket.CLOSING) {
+        this.sockets.delete(ws);
+        continue;
+      }
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const missed = this.missedPongs.get(ws) ?? 0;
+      if (missed >= MAX_MISSED_PONGS) {
+        safeClose(ws);
+        this.sockets.delete(ws);
+        continue;
+      }
+      this.missedPongs.set(ws, missed + 1);
+      try {
+        ws.ping();
+      } catch {
+        this.sockets.delete(ws);
+      }
+    }
+  }
+
+  private upgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    role: WsRole,
+    onOpen: (ws: WebSocket) => void,
+  ): void {
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.sockets.set(ws, role);
+      this.missedPongs.set(ws, 0);
+      this.onActivity?.();
+      const drop = () => this.sockets.delete(ws);
+      ws.on("pong", () => this.missedPongs.set(ws, 0))
+        .on("close", drop)
+        .on("error", drop);
+      onOpen(ws);
+    });
+  }
+
+  private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const auth = this.authManager.verifyWebSocketUpgrade(req);
+    if (!auth.ok) {
+      rejectUpgrade(socket, auth.status, auth.error ?? "Unauthorized");
+      return;
+    }
+    let pathname: string;
+    try {
+      pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    } catch {
+      rejectUpgrade(socket, 400, "Invalid WebSocket URL");
+      return;
+    }
+
+    if (pathname === "/ws/control") {
+      this.upgrade(req, socket, head, "control", (ws) => {
+        ws.on("message", (data, isBinary) => {
+          this.onActivity?.();
+          this.handlers.onControlMessage?.(ws, data, isBinary);
+        });
+        this.handlers.onControlConnection?.(ws, req);
+      });
+      return;
+    }
+
+    if (pathname === "/ws/chat") {
+      this.upgrade(req, socket, head, "chat", (ws) => {
+        this.handlers.onChatConnection?.(ws, null, req);
+      });
+      return;
+    }
+    const chatMatch = /^\/ws\/chat\/([^/]+)$/.exec(pathname);
+    if (chatMatch) {
+      const targetId = decodeSegment(chatMatch[1]!);
+      if (targetId === null) {
+        rejectUpgrade(socket, 400, "Invalid chat path encoding");
+        return;
+      }
+      this.upgrade(req, socket, head, "chat", (ws) => {
+        this.handlers.onChatConnection?.(ws, targetId, req);
+      });
+      return;
+    }
+
+    const streamMatch = /^\/ws\/stream\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (streamMatch) {
+      const pluginId = decodeSegment(streamMatch[1]!);
+      const deviceId = decodeSegment(streamMatch[2]!);
+      if (pluginId === null || deviceId === null) {
+        rejectUpgrade(socket, 400, "Invalid stream path encoding");
+        return;
+      }
+      this.upgrade(req, socket, head, "stream", (ws) => {
+        this.handlers.onStreamConnection?.(ws, pluginId, deviceId, req);
+      });
+      return;
+    }
+
+    for (const handler of this.customUpgrades) {
+      if (handler(req, socket, head, pathname)) {
+        this.onActivity?.();
+        return;
+      }
+    }
+
+    rejectUpgrade(socket, 404, `Unknown WebSocket endpoint: ${pathname}`);
+  }
+
+  broadcastControl(event: unknown): void {
+    const isLog = isLogControlEvent(event);
+    const payload = typeof event === "string" ? event : JSON.stringify(event);
+    for (const [ws, role] of [...this.sockets.entries()]) {
+      if (role !== "control") continue;
+      if (ws.readyState >= WebSocket.CLOSING) {
+        this.sockets.delete(ws);
+        continue;
+      }
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (ws.bufferedAmount > CONTROL_DISCONNECT_BYTES) {
+        safeClose(ws, 1009, "Control socket backpressure exceeded 8 MiB");
+        this.sockets.delete(ws);
+        continue;
+      }
+      if (isLog && ws.bufferedAmount > CONTROL_DROP_LOG_BYTES) {
+        continue;
+      }
+      try {
+        ws.send(payload);
+      } catch {
+        this.sockets.delete(ws);
+      }
+    }
+  }
+
+  closeAll(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    for (const ws of this.sockets.keys()) {
+      safeClose(ws, 1001, "Core server shutting down");
+    }
+    this.sockets.clear();
+    this.wss.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    this.closeAll();
+  }
+}

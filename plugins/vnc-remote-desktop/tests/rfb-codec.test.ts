@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { deflateSync } from "node:zlib";
+import { keyToKeySym, parseShortcut, systemKeyToKeySyms, textToKeySyms } from "../src/keysym-map.ts";
+import {
+  applyTightGradient,
+  ByteQueue,
+  coversFullFrame,
+  decodeTightRect,
+  encodeClientCutText,
+  encodeFramebufferUpdateRequest,
+  encodeKeyEvent,
+  encodePixelFormatMessage,
+  encodePointerEvent,
+  isLoopbackHost,
+  readCompactLength,
+  reverseBits,
+  vncAuthResponse,
+} from "../src/rfb-codec.ts";
+import { createInflate, constants as zlibConstants, type Inflate } from "node:zlib";
+
+function encodeCompactLength(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  if (len < 0x4000) return Buffer.from([(len & 0x7f) | 0x80, len >> 7]);
+  return Buffer.from([(len & 0x7f) | 0x80, ((len >> 7) & 0x7f) | 0x80, len >> 14]);
+}
+
+function makeTestZlibPool() {
+  const streams: Array<Inflate | null> = [null, null, null, null];
+  return {
+    inflate(id: number, reset: boolean, compressed: Uint8Array, expectedLen: number): Promise<Buffer> {
+      if (reset || !streams[id]) {
+        streams[id]?.close();
+        streams[id] = createInflate({ flush: zlibConstants.Z_SYNC_FLUSH });
+      }
+      const s = streams[id]!;
+      return new Promise<Buffer>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        const onData = (c: Buffer) => chunks.push(c);
+        const onErr = (e: Error) => {
+          s.off("data", onData);
+          s.off("error", onErr);
+          reject(e);
+        };
+        s.on("data", onData);
+        s.on("error", onErr);
+        s.write(compressed, (err) => {
+          if (err) return onErr(err);
+          s.flush(zlibConstants.Z_SYNC_FLUSH, () => {
+            s.off("data", onData);
+            s.off("error", onErr);
+            resolve(Buffer.concat(chunks).subarray(0, expectedLen));
+          });
+        });
+      });
+    },
+    dispose() {
+      for (const s of streams) s?.close();
+    },
+  };
+}
+
+describe("RFB auth & helpers", () => {
+  it("reverses bit order per RFB VNC Auth spec and computes DES-ECB challenge response", () => {
+    assert.equal(reverseBits(0b1000_0001), 0b1000_0001);
+    assert.equal(reverseBits(0b0000_0001), 0b1000_0000);
+    assert.equal(reverseBits(0b0101_0011), 0b1100_1010);
+
+    // FIPS 46-3 vector (pre-bit-reversed bytes matching 0x133457799bbcdff1)
+    const rawKey = Buffer.from("133457799bbcdff1", "hex");
+    const password = Buffer.from(Array.from(rawKey, reverseBits)).toString("latin1");
+    const challenge = Buffer.concat([
+      Buffer.from("0123456789abcdef", "hex"),
+      Buffer.from("0123456789abcdef", "hex"),
+    ]);
+    const resp = vncAuthResponse(password, challenge);
+    assert.equal(resp.toString("hex"), "85e813540f0ab40585e813540f0ab405");
+  });
+
+  it("classifies loopback vs remote hosts accurately", () => {
+    assert.equal(isLoopbackHost("127.0.0.1"), true);
+    assert.equal(isLoopbackHost("localhost"), true);
+    assert.equal(isLoopbackHost("::1"), true);
+    assert.equal(isLoopbackHost("[::1]"), true);
+    assert.equal(isLoopbackHost("127.0.1.1"), true);
+    assert.equal(isLoopbackHost("vnc.example.org"), false);
+  });
+
+  it("encodes compact lengths and RFB client messages", () => {
+    assert.deepEqual(readCompactLength(encodeCompactLength(0), 0), { length: 0, bytesRead: 1 });
+    assert.deepEqual(readCompactLength(encodeCompactLength(127), 0), { length: 127, bytesRead: 1 });
+    assert.deepEqual(readCompactLength(encodeCompactLength(128), 0), { length: 128, bytesRead: 2 });
+    assert.deepEqual(readCompactLength(encodeCompactLength(16384), 0), { length: 16384, bytesRead: 3 });
+
+    const pf = encodePixelFormatMessage();
+    assert.equal(pf.length, 20);
+    assert.equal(pf[4], 32);
+    assert.equal(pf[5], 24);
+    assert.equal(pf[14], 0);
+    assert.equal(pf[15], 8);
+    assert.equal(pf[16], 16);
+
+    const req = encodeFramebufferUpdateRequest(0, 0, 1920, 1080, false);
+    assert.equal(req[0], 3);
+    assert.equal(req[1], 0);
+    assert.equal(req.readUInt16BE(6), 1920);
+    assert.equal(req.readUInt16BE(8), 1080);
+
+    const ptr = encodePointerEvent(0x05, 100, 200);
+    assert.equal(ptr[0], 5);
+    assert.equal(ptr[1], 5);
+    assert.equal(ptr.readUInt16BE(2), 100);
+    assert.equal(ptr.readUInt16BE(4), 200);
+
+    const key = encodeKeyEvent(true, 0xff0d);
+    assert.equal(key[0], 4);
+    assert.equal(key[1], 1);
+    assert.equal(key.readUInt32BE(4), 0xff0d);
+
+    const cut = encodeClientCutText("hello");
+    assert.equal(cut[0], 6);
+    assert.equal(cut.readUInt32BE(4), 5);
+    assert.equal(cut.subarray(8).toString("utf8"), "hello");
+  });
+
+  it("detects full-frame coverage across tiled rects without false positives", () => {
+    assert.equal(coversFullFrame([{ x: 0, y: 0, w: 100, h: 100 }], 100, 100), true);
+    assert.equal(
+      coversFullFrame(
+        [
+          { x: 0, y: 0, w: 50, h: 100 },
+          { x: 50, y: 0, w: 50, h: 50 },
+          { x: 50, y: 50, w: 50, h: 50 },
+        ],
+        100,
+        100,
+      ),
+      true,
+    );
+    assert.equal(
+      coversFullFrame(
+        [
+          { x: 0, y: 0, w: 50, h: 100 },
+          { x: 51, y: 0, w: 49, h: 100 },
+        ],
+        100,
+        100,
+      ),
+      false,
+    );
+    assert.equal(coversFullFrame([{ x: 10, y: 10, w: 16, h: 16 }], 100, 100), false);
+  });
+});
+
+describe("Tight rect decoding", () => {
+  it("passes Tight JPEG (0x90), PNG (0xA0), and Fill (0x80) through accurately", async () => {
+    const zlibPool = makeTestZlibPool();
+    const ac = new AbortController();
+    try {
+      const q = new ByteQueue();
+      const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9]);
+      q.append(Buffer.concat([Buffer.from([0x90]), encodeCompactLength(fakeJpeg.length), fakeJpeg]));
+      const jpegRect = await decodeTightRect(q, zlibPool as never, 10, 20, 64, 48, ac.signal);
+      assert.equal(jpegRect.kind, "jpeg");
+      assert.deepEqual(Buffer.from(jpegRect.data), fakeJpeg);
+
+      const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      q.append(Buffer.concat([Buffer.from([0xa0]), encodeCompactLength(fakePng.length), fakePng]));
+      const pngRect = await decodeTightRect(q, zlibPool as never, 0, 0, 32, 32, ac.signal);
+      assert.equal(pngRect.kind, "png");
+      assert.deepEqual(Buffer.from(pngRect.data), fakePng);
+
+      q.append(Buffer.from([0x80, 0x11, 0x22, 0x33]));
+      const fillRect = await decodeTightRect(q, zlibPool as never, 5, 6, 100, 80, ac.signal);
+      assert.deepEqual(fillRect, { kind: "fill", x: 5, y: 6, w: 100, h: 80, r: 0x11, g: 0x22, b: 0x33 });
+    } finally {
+      zlibPool.dispose();
+    }
+  });
+
+  it("decodes Tight Basic Copy, Palette (1-bit and 8-bit), and Gradient filters", async () => {
+    const zlibPool = makeTestZlibPool();
+    const ac = new AbortController();
+    try {
+      const q = new ByteQueue();
+      // Copy filter raw (< 12 bytes): 2x1 RGB
+      q.append(Buffer.from([0x00, 10, 20, 30, 40, 50, 60]));
+      const copyRect = await decodeTightRect(q, zlibPool as never, 0, 0, 2, 1, ac.signal);
+      assert.equal(copyRect.kind, "raw-rgba");
+      assert.deepEqual(Array.from(copyRect.data), [10, 20, 30, 255, 40, 50, 60, 255]);
+
+      // Copy filter zlib (>= 12 bytes): 4x2 RGB (24 bytes)
+      const rgb24 = Buffer.alloc(24);
+      for (let i = 0; i < 8; i++) {
+        rgb24[i * 3] = i * 20;
+        rgb24[i * 3 + 1] = 100;
+        rgb24[i * 3 + 2] = 200;
+      }
+      const compCopy = deflateSync(rgb24, { finishFlush: zlibConstants.Z_SYNC_FLUSH });
+      q.append(Buffer.concat([Buffer.from([0x01]), encodeCompactLength(compCopy.length), compCopy]));
+      const zlibRect = await decodeTightRect(q, zlibPool as never, 0, 0, 4, 2, ac.signal);
+      assert.equal(zlibRect.kind, "raw-rgba");
+      assert.equal(zlibRect.data.length, 32);
+      assert.equal(zlibRect.data[0], 0);
+      assert.equal(zlibRect.data[28], 140);
+      assert.equal(zlibRect.data[31], 255);
+
+      // 1-bit palette (2 colors, 4x1)
+      q.append(Buffer.from([0x40, 0x01, 0x01, 255, 0, 0, 0, 0, 255, 0b1010_0000]));
+      const palRect = await decodeTightRect(q, zlibPool as never, 0, 0, 4, 1, ac.signal);
+      assert.equal(palRect.kind, "raw-rgba");
+      assert.deepEqual(Array.from(palRect.data), [
+        0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255,
+      ]);
+
+      // Gradient filter helper: constant RGB (10, 20, 30) across 2x2
+      const gradRes = Buffer.from([10, 20, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      const gradOut = applyTightGradient(gradRes, 2, 2);
+      assert.deepEqual(Array.from(gradOut), [
+        10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255,
+      ]);
+    } finally {
+      zlibPool.dispose();
+    }
+  });
+});
+
+describe("KeySym mapping", () => {
+  it("maps W3C keys, Unicode text, system keys, and shortcuts to X11 KeySyms", () => {
+    assert.equal(keyToKeySym("Enter"), 0xff0d);
+    assert.equal(keyToKeySym("ArrowLeft"), 0xff51);
+    assert.equal(keyToKeySym("F5"), 0xffc2);
+    assert.equal(keyToKeySym("a"), 0x61);
+    assert.equal(keyToKeySym("中"), 0x01004e2d);
+    assert.deepEqual(textToKeySyms("Hi\n中"), [0x48, 0x69, 0xff0d, 0x01004e2d]);
+    assert.deepEqual(systemKeyToKeySyms("back"), [0xffe9, 0xff51]);
+    assert.deepEqual(systemKeyToKeySyms("app_switch"), [0xffe9, 0xff09]);
+    assert.deepEqual(parseShortcut("Ctrl+Shift+T"), [0xffe3, 0xffe1, 0x54]);
+    assert.deepEqual(parseShortcut("Alt+F4"), [0xffe9, 0xffc1]);
+  });
+});

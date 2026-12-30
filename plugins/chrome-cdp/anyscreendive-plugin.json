@@ -1,0 +1,9 @@
+{
+  "ospVersion": "1",
+  "id": "chrome-cdp",
+  "name": "Chrome CDP",
+  "version": "1.0.0",
+  "mode": "in-process",
+  "entry": "./dist/index.mjs",
+  "skillsDir": "./skills"
+}

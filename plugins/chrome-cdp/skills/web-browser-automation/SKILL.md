@@ -1,0 +1,37 @@
+---
+name: web-browser-automation
+description: Automate managed Chrome/Chromium/Edge instances through the AnyScreenDive chrome-cdp OSP v1 plugin using normalized viewport input, multi-tab generation tracking, HTTP mocking, cookie/header injection, DOM element location, and page diagnostics.
+---
+
+# Web Browser Automation (`chrome-cdp`)
+
+Operate a managed browser instance exposed via Open Screen Protocol (OSP v1). Each instance runs with its own isolated profile under the plugin's private data directory and streams live JPEG frames over `/ws/stream/chrome-cdp/<deviceId>`.
+
+## Core Rules
+
+1. **Use normalized viewport interactions**: Click, hover, drag, and scroll with normalized coordinates `x, y in [0, 1]`. Positive `deltaY` scrolls downward.
+2. **Respect `generation`**: Multi-tab switches, new tabs, and foreground popups increment `generation` and emit `{"type":"generation","generation":N,"currentUrl":"..."}`. Pass `expectedGeneration` on input calls to prevent stale clicks from landing on the wrong tab (`409 STALE_TARGET_GENERATION`).
+3. **Diagnose before retrying**: When a page looks blank or slow, call `page_diagnostics` before reloading. It separates active slow network requests from real JavaScript errors and HTTP 4xx/5xx failures.
+4. **Target tiny controls accurately**: Use `locate_elements` (by `text` or pixel `x`/`y` + `radius`) to retrieve exact DOM bounding centers and disabled/checked states.
+
+## Available Tools (`toolkitId: "chrome-cdp"`)
+
+| Tool | Purpose | Safety |
+| --- | --- | --- |
+| `navigate` | Navigate the active tab to a URL (`reload: true` forces reload). Setup tool bound to `target_url`. | Write, Idempotent |
+| `list_tabs` | List open debuggable browser tabs and which `targetId` is active. | Read-only, Idempotent |
+| `switch_tab` | Activate and rebind the screencast/CDP session to a tab by `targetId` (increments `generation`). | Write, Idempotent |
+| `http_count` | Count captured HTTP responses in the 2,000-entry ring buffer matching `urlPattern`, `method`, `status`, or `minCount`. | Read-only, Idempotent |
+| `locate_elements` | Find visible DOM elements by `text` or near `(x, y)` within `radius` pixels. | Read-only, Idempotent |
+| `page_diagnostics` | Inspect `readyState`, active URL, body text length, inflight requests, failed requests, HTTP errors, and console exceptions. | Read-only, Idempotent |
+| `eval_console_errors` | Return recent console errors, warnings, asserts, and uncaught exceptions. | Read-only, Idempotent |
+| `set_http_mock` | Install `Fetch.enable` HTTP mock rules (`match.url/method/query/body`, `response.status/json/text/sequence/headers/delayMs/abort`). | Write, Idempotent |
+| `clear_http_mock` | Clear all active HTTP mock rules. | Write, Idempotent |
+| `set_cookies` | Inject cookies into the browser via CDP with expired/invalid partitioning and per-cookie fallback. | Write, Idempotent |
+| `set_headers` | Apply global or URL-pattern-scoped extra HTTP request headers via `Fetch.enable`. | Write, Idempotent |
+
+## Workflow Tips
+
+- Configure `set_cookies`, `set_headers`, and `set_http_mock` before calling `navigate` so the initial document request observes them.
+- Verify mock expectations with `http_count` (`mocked: true` or `urlPattern` + `minCount`).
+- Prefer `list_tabs` + `switch_tab` over opening duplicate browser instances.

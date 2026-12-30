@@ -1,0 +1,195 @@
+import type { Hono } from "hono";
+import { z } from "zod";
+import {
+  CORE_ERROR_CODES,
+  DeviceInputRequestSchema,
+  DeviceLeaseRequestSchema,
+  OSP_FEATURES,
+  ToolCallRequestSchema,
+  type DeviceInputEvent,
+  type GenerationId,
+} from "@anyscreendive/protocol";
+import type { PluginRegistry } from "../plugins/registry.ts";
+import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
+import type { ResilientDeviceDriverPort } from "../plugins/resilience.ts";
+import {
+  HttpRouteError,
+  installRouteErrorHandler,
+  jsonValidator,
+  parseDecodedParam,
+  parseDeviceParam,
+  parsePluginParam,
+} from "./route-helpers.ts";
+
+export interface DeviceRoutesDeps {
+  readonly pluginRegistry: PluginRegistry;
+  readonly toolDispatcher: ToolDispatcher;
+  readonly onDeviceRemoved?: (pluginId: string, deviceId: string) => Promise<void> | void;
+  readonly onPluginsChanged?: () => void;
+  readonly onActivity?: () => void;
+}
+
+const InstanceConfigBodySchema = z.record(z.unknown());
+
+function requirePlugin(registry: PluginRegistry, pluginId: string): ResilientDeviceDriverPort {
+  const plugin = registry.getPlugin(pluginId);
+  if (!plugin) {
+    throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${pluginId}' not found`);
+  }
+  return plugin;
+}
+
+export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
+  installRouteErrorHandler(app);
+
+  app.get("/api/v1/plugins", (c) => {
+    return c.json({ ok: true, plugins: deps.pluginRegistry.listPluginSummaries() });
+  });
+
+  app.post("/api/v1/plugins/register", async (c) => {
+    deps.onActivity?.();
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Invalid JSON body");
+    }
+    const plugin = await deps.pluginRegistry.registerDynamicPlugin(body);
+    deps.onPluginsChanged?.();
+    return c.json({ ok: true, plugin });
+  });
+
+  app.delete("/api/v1/plugins/:id", async (c) => {
+    const id = parsePluginParam(c, "id");
+    const removed = await deps.pluginRegistry.unregisterPlugin(id);
+    if (!removed) {
+      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${id}' not found`);
+    }
+    deps.onPluginsChanged?.();
+    return c.json({ ok: true, pluginId: id });
+  });
+
+  app.get("/api/v1/devices", async (c) => {
+    const pluginFilter = c.req.query("pluginId")?.trim();
+    const all = await deps.pluginRegistry.listAllDevices();
+    const devices = pluginFilter
+      ? all.filter((d) => (d as { pluginId?: string }).pluginId === pluginFilter)
+      : all;
+    return c.json({ ok: true, devices });
+  });
+
+  app.post("/api/v1/devices/:pluginId", jsonValidator(InstanceConfigBodySchema), async (c) => {
+    deps.onActivity?.();
+    const pluginId = parsePluginParam(c);
+    const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+    const manifest = await plugin.getManifest({ signal: c.req.raw.signal });
+    if (!manifest.features.includes(OSP_FEATURES.INSTANCE_CRUD) || !plugin.createDevice) {
+      throw new HttpRouteError(
+        405,
+        CORE_ERROR_CODES.BAD_REQUEST,
+        `Plugin '${pluginId}' does not support instance creation`,
+      );
+    }
+    const body = c.req.valid("json");
+    const device = await plugin.createDevice(body, { signal: c.req.raw.signal });
+    return c.json({ ok: true, device }, 201);
+  });
+
+  app.delete("/api/v1/devices/:pluginId/:deviceId", async (c) => {
+    deps.onActivity?.();
+    const pluginId = parsePluginParam(c);
+    const deviceId = parseDeviceParam(c);
+    const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+    if (!plugin.deleteDevice) {
+      throw new HttpRouteError(405, CORE_ERROR_CODES.NOT_DELETABLE, `Plugin '${pluginId}' does not support device deletion`);
+    }
+    await deps.onDeviceRemoved?.(pluginId, deviceId);
+    await plugin.deleteDevice(deviceId, { signal: c.req.raw.signal });
+    return c.json({ ok: true, pluginId, deviceId });
+  });
+
+  app.post(
+    "/api/v1/devices/:pluginId/:deviceId/lease",
+    jsonValidator(DeviceLeaseRequestSchema),
+    async (c) => {
+      deps.onActivity?.();
+      const pluginId = parsePluginParam(c);
+      const deviceId = parseDeviceParam(c);
+      const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+      const req = c.req.valid("json");
+      const lease = await plugin.lease(deviceId, req, { signal: c.req.raw.signal });
+      return c.json(lease);
+    },
+  );
+
+  app.delete("/api/v1/devices/:pluginId/:deviceId/lease", async (c) => {
+    const pluginId = parsePluginParam(c);
+    const deviceId = parseDeviceParam(c);
+    const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+    await plugin.releaseLease(deviceId, { signal: c.req.raw.signal });
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/v1/devices/:pluginId/:deviceId/screenshot", async (c) => {
+    const pluginId = parsePluginParam(c);
+    const deviceId = parseDeviceParam(c);
+    const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+    const shot = await plugin.screenshot(deviceId, { signal: c.req.raw.signal });
+    return c.json(shot);
+  });
+
+  app.post(
+    "/api/v1/devices/:pluginId/:deviceId/input",
+    jsonValidator(DeviceInputRequestSchema),
+    async (c) => {
+      deps.onActivity?.();
+      const pluginId = parsePluginParam(c);
+      const deviceId = parseDeviceParam(c);
+      const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+      const body = c.req.valid("json");
+      const events: DeviceInputEvent[] = "events" in body ? body.events : [body];
+      const expectedGeneration: GenerationId | undefined =
+        "events" in body ? body.expectedGeneration : undefined;
+      const result = await plugin.sendInput(deviceId, events, expectedGeneration, {
+        signal: c.req.raw.signal,
+      });
+      return c.json(result);
+    },
+  );
+
+  app.get("/api/v1/devices/:pluginId/:deviceId/tools", async (c) => {
+    const pluginId = parsePluginParam(c);
+    const deviceId = parseDeviceParam(c);
+    const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+    const toolkits = await plugin.listTools(deviceId, { signal: c.req.raw.signal });
+    return c.json({ ok: true, toolkits });
+  });
+
+  app.post(
+    "/api/v1/devices/:pluginId/:deviceId/tools/:toolkitId/:toolName",
+    jsonValidator(ToolCallRequestSchema),
+    async (c) => {
+      deps.onActivity?.();
+      const pluginId = parsePluginParam(c);
+      const deviceId = parseDeviceParam(c);
+      const toolkitId = parseDecodedParam(c, "toolkitId");
+      const toolName = parseDecodedParam(c, "toolName");
+      const plugin = requirePlugin(deps.pluginRegistry, pluginId);
+      const req = c.req.valid("json");
+      const toolkits = await plugin.listTools(deviceId, { signal: c.req.raw.signal }).catch(() => []);
+      const spec = toolkits
+        .find((tk) => tk.toolkitId === toolkitId)
+        ?.tools.find((t) => t.name === toolName);
+      const result = await deps.toolDispatcher.dispatch({
+        port: plugin,
+        deviceId,
+        toolkitId,
+        toolName,
+        req,
+        spec,
+        signal: c.req.raw.signal,
+      });
+      return c.json(result);
+    },
+  );
+}

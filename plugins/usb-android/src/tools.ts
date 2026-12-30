@@ -1,0 +1,236 @@
+import { access } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import type { ToolCallResponse, ToolkitSpec } from "@anyscreendive/protocol";
+import { z } from "zod";
+import type { AdbClient } from "./adb.ts";
+import { UsbAndroidPluginError } from "./errors.ts";
+
+export const TOOLKIT_ID = "usb-android";
+
+const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
+const ACTIVITY_RE = /^[A-Za-z0-9_.$]+$/;
+
+const InstallAppArgsSchema = z.object({
+  apkPath: z.string().trim().min(1),
+  replace: z.boolean().default(true),
+  grantPermissions: z.boolean().default(false),
+});
+
+const OpenAppArgsSchema = z.object({
+  packageName: z.string().trim().regex(PACKAGE_RE, "Invalid Android package name"),
+  activity: z.string().trim().regex(ACTIVITY_RE, "Invalid Android activity name").optional(),
+});
+
+const OpenUrlArgsSchema = z.object({
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((raw) => {
+      try {
+        const parsed = new URL(raw);
+        return Boolean(parsed.protocol && parsed.protocol.length > 1);
+      } catch {
+        return false;
+      }
+    }, "Must be a valid URL or URI with scheme"),
+});
+
+function quotePosixArg(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
+  toolkitId: TOOLKIT_ID,
+  promptInstructions:
+    "Prefer install_app, open_app, open_url, and adb_shell_info for deterministic Android setup and inspection before falling back to UI taps.",
+  splitterHints: [
+    "When a task specifies a URL or deep link to open, prefer open_url",
+    "When a task asks to launch an app by package name, prefer open_app",
+    "When inspecting device model, Android version, screen size, or foreground activity, use adb_shell_info",
+  ],
+  tools: [
+    {
+      name: "install_app",
+      description: "Install a local APK file on the Android device via adb install",
+      params: { apkPath: "string", replace: "boolean?", grantPermissions: "boolean?" },
+      timeoutMs: 120_000,
+      readOnly: false,
+      idempotent: true,
+    },
+    {
+      name: "open_app",
+      description: "Launch an installed Android app by package name (and optional activity)",
+      params: { packageName: "string", activity: "string?" },
+      timeoutMs: 15_000,
+      readOnly: false,
+      idempotent: true,
+      isSetupTool: true,
+    },
+    {
+      name: "open_url",
+      description: "Open an HTTP/HTTPS URL or app deep link on the Android device",
+      params: { url: "string" },
+      timeoutMs: 15_000,
+      readOnly: false,
+      idempotent: true,
+      isSetupTool: true,
+      metaArgBindings: { url: "target_url" },
+    },
+    {
+      name: "adb_shell_info",
+      description: "Return Android model, release, SDK level, ABI, screen size, density, and foreground activity",
+      params: {},
+      timeoutMs: 10_000,
+      readOnly: true,
+      idempotent: true,
+    },
+  ],
+};
+
+export async function executeAndroidTool(opts: {
+  adb: AdbClient;
+  serial: string;
+  toolkitId: string;
+  toolName: string;
+  args: unknown;
+  signal?: AbortSignal;
+}): Promise<ToolCallResponse> {
+  if (opts.toolkitId !== TOOLKIT_ID) {
+    throw new UsbAndroidPluginError("TOOLKIT_NOT_FOUND", `Unknown toolkit: ${opts.toolkitId}`, { status: 404 });
+  }
+
+  switch (opts.toolName) {
+    case "install_app": {
+      const parsed = InstallAppArgsSchema.safeParse(opts.args);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          summary: "Invalid install_app arguments",
+          data: {},
+          error: parsed.error.issues.map((i) => i.message).join("; "),
+          fatal: false,
+        };
+      }
+      try {
+        await access(parsed.data.apkPath, fsConstants.R_OK);
+      } catch {
+        return {
+          ok: false,
+          summary: `APK not readable: ${parsed.data.apkPath}`,
+          data: { apkPath: parsed.data.apkPath },
+          error: `APK file does not exist or is not readable: ${parsed.data.apkPath}`,
+          fatal: false,
+        };
+      }
+      const adbArgs = ["-s", opts.serial, "install"];
+      if (parsed.data.replace) adbArgs.push("-r");
+      if (parsed.data.grantPermissions) adbArgs.push("-g");
+      adbArgs.push(parsed.data.apkPath);
+      const res = await opts.adb.exec(adbArgs, { timeoutMs: 118_000, signal: opts.signal });
+      const ok = res.exitCode === 0 && !res.stdout.includes("Failure [");
+      return {
+        ok,
+        summary: ok ? `Installed ${parsed.data.apkPath}` : `Failed to install ${parsed.data.apkPath}`,
+        data: { stdout: res.stdout.trim(), stderr: res.stderr.trim() },
+        error: ok ? null : res.stderr.trim() || res.stdout.trim() || `adb install exited ${res.exitCode}`,
+        fatal: false,
+      };
+    }
+
+    case "open_app": {
+      const parsed = OpenAppArgsSchema.safeParse(opts.args);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          summary: "Invalid open_app arguments",
+          data: {},
+          error: parsed.error.issues.map((i) => i.message).join("; "),
+          fatal: false,
+        };
+      }
+      const { packageName, activity } = parsed.data;
+      const shellCmd = activity
+        ? ["am", "start", "-n", `${packageName}/${activity}`]
+        : ["monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1"];
+      const res = await opts.adb.execDevice(opts.serial, ["shell", ...shellCmd], {
+        timeoutMs: 13_000,
+        signal: opts.signal,
+      });
+      const ok = res.exitCode === 0 && !res.stdout.includes("Error:") && !res.stdout.includes("No activities found");
+      return {
+        ok,
+        summary: ok ? `Launched ${packageName}` : `Failed to launch ${packageName}`,
+        data: { packageName, activity: activity ?? null, stdout: res.stdout.trim() },
+        error: ok ? null : res.stderr.trim() || res.stdout.trim() || `launch exited ${res.exitCode}`,
+        fatal: false,
+      };
+    }
+
+    case "open_url": {
+      const parsed = OpenUrlArgsSchema.safeParse(opts.args);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          summary: "Invalid open_url arguments",
+          data: {},
+          error: parsed.error.issues.map((i) => i.message).join("; "),
+          fatal: false,
+        };
+      }
+      const res = await opts.adb.execDevice(
+        opts.serial,
+        ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", quotePosixArg(parsed.data.url)],
+        { timeoutMs: 13_000, signal: opts.signal },
+      );
+      const ok = res.exitCode === 0 && !res.stdout.includes("Error:");
+      return {
+        ok,
+        summary: ok ? `Opened ${parsed.data.url}` : `Failed to open ${parsed.data.url}`,
+        data: { url: parsed.data.url, stdout: res.stdout.trim() },
+        error: ok ? null : res.stderr.trim() || res.stdout.trim() || `open_url exited ${res.exitCode}`,
+        fatal: false,
+      };
+    }
+
+    case "adb_shell_info": {
+      const infoCmd = [
+        "echo MODEL=$(getprop ro.product.model)",
+        "echo RELEASE=$(getprop ro.build.version.release)",
+        "echo SDK=$(getprop ro.build.version.sdk)",
+        "echo ABI=$(getprop ro.product.cpu.abi)",
+        "echo SIZE=$(wm size | tail -n 1)",
+        "echo DENSITY=$(wm density | tail -n 1)",
+        "echo FOCUS=$(dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity' | head -n 1)",
+      ].join("; ");
+      const res = await opts.adb.execDevice(opts.serial, ["shell", infoCmd], {
+        timeoutMs: 9_000,
+        signal: opts.signal,
+      });
+      if (res.exitCode !== 0) {
+        return {
+          ok: false,
+          summary: "Failed to query adb_shell_info",
+          data: {},
+          error: res.stderr.trim() || `adb_shell_info exited ${res.exitCode}`,
+          fatal: false,
+        };
+      }
+      const fields: Record<string, string> = {};
+      for (const line of res.stdout.split(/\r?\n/)) {
+        const eq = line.indexOf("=");
+        if (eq > 0) fields[line.slice(0, eq).trim().toLowerCase()] = line.slice(eq + 1).trim();
+      }
+      return {
+        ok: true,
+        summary: `${fields.model || "Android"} (Android ${fields.release || "?"}, SDK ${fields.sdk || "?"})`,
+        data: fields,
+        error: null,
+        fatal: false,
+      };
+    }
+
+    default:
+      throw new UsbAndroidPluginError("TOOL_NOT_FOUND", `Unknown tool: ${opts.toolName}`, { status: 404 });
+  }
+}

@@ -1,0 +1,465 @@
+import { createCipheriv } from "node:crypto";
+import { constants as zlibConstants, createInflate, type Inflate } from "node:zlib";
+
+export const RFB_ENCODINGS = {
+  RAW: 0,
+  COPY_RECT: 1,
+  TIGHT: 7,
+  DESKTOP_SIZE: -223,
+  COMPRESS_LEVEL_6: -250,
+  JPEG_QUALITY_8: -24,
+} as const;
+
+export const RFB_SECURITY = {
+  INVALID: 0,
+  NONE: 1,
+  VNC_AUTH: 2,
+} as const;
+
+export const MAX_RECT_DIM = 16384;
+export const MAX_RECT_PAYLOAD = 32 * 1024 * 1024;
+
+export type RfbRect =
+  | { kind: "jpeg"; x: number; y: number; w: number; h: number; data: Uint8Array }
+  | { kind: "png"; x: number; y: number; w: number; h: number; data: Uint8Array }
+  | { kind: "copy-rect"; x: number; y: number; w: number; h: number; srcX: number; srcY: number }
+  | { kind: "fill"; x: number; y: number; w: number; h: number; r: number; g: number; b: number }
+  | { kind: "raw-rgba"; x: number; y: number; w: number; h: number; data: Uint8Array };
+
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized.startsWith("127.")
+  );
+}
+
+export function reverseBits(byte: number): number {
+  let v = byte & 0xff;
+  v = ((v & 0xf0) >> 4) | ((v & 0x0f) << 4);
+  v = ((v & 0xcc) >> 2) | ((v & 0x33) << 2);
+  v = ((v & 0xaa) >> 1) | ((v & 0x55) << 1);
+  return v;
+}
+
+/**
+ * RFB 3.8 §7.2.2 VNC Authentication.
+ * Uses OpenSSL 3 `des-ede3-ecb` with `K||K||K` because single `des-ecb` is omitted
+ * in Node 24's default provider while 3-key EDE with identical keys is identical to DES-ECB.
+ */
+export function vncAuthResponse(password: string, challenge: Uint8Array): Buffer {
+  if (challenge.byteLength !== 16) {
+    throw new Error(`Invalid VNC auth challenge length: ${challenge.byteLength}`);
+  }
+  const rawPass = Buffer.from(password, "latin1");
+  const key8 = Buffer.alloc(8);
+  for (let i = 0; i < 8; i++) {
+    key8[i] = reverseBits(i < rawPass.length ? rawPass[i]! : 0);
+  }
+  const cipher = createCipheriv("des-ede3-ecb", Buffer.concat([key8, key8, key8]), null);
+  cipher.setAutoPadding(false);
+  return Buffer.concat([cipher.update(challenge), cipher.final()]);
+}
+
+export function encodePixelFormatMessage(): Buffer {
+  const buf = Buffer.alloc(20);
+  buf[0] = 0; // SetPixelFormat
+  buf[4] = 32; // bitsPerPixel
+  buf[5] = 24; // depth
+  buf[6] = 0; // bigEndian = false
+  buf[7] = 1; // trueColor = true
+  buf.writeUInt16BE(255, 8);
+  buf.writeUInt16BE(255, 10);
+  buf.writeUInt16BE(255, 12);
+  buf[14] = 0; // redShift -> byte 0 (R)
+  buf[15] = 8; // greenShift -> byte 1 (G)
+  buf[16] = 16; // blueShift -> byte 2 (B)
+  return buf;
+}
+
+export function encodeSetEncodingsMessage(encodings: readonly number[]): Buffer {
+  const buf = Buffer.alloc(4 + encodings.length * 4);
+  buf[0] = 2; // SetEncodings
+  buf.writeUInt16BE(encodings.length, 2);
+  for (let i = 0; i < encodings.length; i++) {
+    buf.writeInt32BE(encodings[i]!, 4 + i * 4);
+  }
+  return buf;
+}
+
+export function encodeFramebufferUpdateRequest(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  incremental: boolean,
+): Buffer {
+  const buf = Buffer.alloc(10);
+  buf[0] = 3; // FramebufferUpdateRequest
+  buf[1] = incremental ? 1 : 0;
+  buf.writeUInt16BE(x, 2);
+  buf.writeUInt16BE(y, 4);
+  buf.writeUInt16BE(w, 6);
+  buf.writeUInt16BE(h, 8);
+  return buf;
+}
+
+export function encodePointerEvent(buttonMask: number, x: number, y: number): Buffer {
+  const buf = Buffer.alloc(6);
+  buf[0] = 5; // PointerEvent
+  buf[1] = buttonMask & 0xff;
+  buf.writeUInt16BE(Math.max(0, Math.min(0xffff, Math.round(x))), 2);
+  buf.writeUInt16BE(Math.max(0, Math.min(0xffff, Math.round(y))), 4);
+  return buf;
+}
+
+export function encodeKeyEvent(down: boolean, keysym: number): Buffer {
+  const buf = Buffer.alloc(8);
+  buf[0] = 4; // KeyEvent
+  buf[1] = down ? 1 : 0;
+  buf.writeUInt32BE(keysym >>> 0, 4);
+  return buf;
+}
+
+export function encodeClientCutText(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const buf = Buffer.alloc(8 + payload.length);
+  buf[0] = 6; // ClientCutText
+  buf.writeUInt32BE(payload.length, 4);
+  payload.copy(buf, 8);
+  return buf;
+}
+
+export function readCompactLength(
+  buf: Uint8Array,
+  offset: number,
+): { length: number; bytesRead: number } | null {
+  if (offset >= buf.byteLength) return null;
+  const b0 = buf[offset]!;
+  let len = b0 & 0x7f;
+  if ((b0 & 0x80) === 0) return { length: len, bytesRead: 1 };
+  if (offset + 1 >= buf.byteLength) return null;
+  const b1 = buf[offset + 1]!;
+  len |= (b1 & 0x7f) << 7;
+  if ((b1 & 0x80) === 0) return { length: len, bytesRead: 2 };
+  if (offset + 2 >= buf.byteLength) return null;
+  return { length: len | (buf[offset + 2]! << 14), bytesRead: 3 };
+}
+
+export function coversFullFrame(
+  rects: readonly { x: number; y: number; w: number; h: number }[],
+  width: number,
+  height: number,
+): boolean {
+  if (width <= 0 || height <= 0 || rects.length === 0) return false;
+  for (const r of rects) {
+    if (r.x <= 0 && r.y <= 0 && r.x + r.w >= width && r.y + r.h >= height) return true;
+  }
+  const ySet = new Set<number>([0, height]);
+  for (const r of rects) {
+    if (r.w <= 0 || r.h <= 0) continue;
+    const y0 = Math.max(0, Math.min(height, r.y));
+    const y1 = Math.max(0, Math.min(height, r.y + r.h));
+    if (y0 < y1) {
+      ySet.add(y0);
+      ySet.add(y1);
+    }
+  }
+  const ys = Array.from(ySet).sort((a, b) => a - b);
+  for (let i = 0; i < ys.length - 1; i++) {
+    const bandTop = ys[i]!;
+    const bandBottom = ys[i + 1]!;
+    const intervals: Array<[number, number]> = [];
+    for (const r of rects) {
+      if (r.y <= bandTop && r.y + r.h >= bandBottom && r.w > 0) {
+        const x0 = Math.max(0, Math.min(width, r.x));
+        const x1 = Math.max(0, Math.min(width, r.x + r.w));
+        if (x0 < x1) intervals.push([x0, x1]);
+      }
+    }
+    if (intervals.length === 0) return false;
+    intervals.sort((a, b) => a[0] - b[0]);
+    let covered = 0;
+    for (const [x0, x1] of intervals) {
+      if (x0 > covered) return false;
+      if (x1 > covered) covered = x1;
+      if (covered >= width) break;
+    }
+    if (covered < width) return false;
+  }
+  return true;
+}
+
+export class PersistentZlibStreams {
+  private readonly streams: Array<Inflate | null> = [null, null, null, null];
+
+  private ensure(id: number, reset: boolean): Inflate {
+    if (reset || this.streams[id] === null) {
+      this.streams[id]?.close();
+      const s = createInflate({ flush: zlibConstants.Z_SYNC_FLUSH });
+      this.streams[id] = s;
+      return s;
+    }
+    return this.streams[id]!;
+  }
+
+  inflate(id: number, reset: boolean, compressed: Uint8Array, expectedLen: number): Promise<Buffer> {
+    const stream = this.ensure(id, reset);
+    return new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+      const cleanup = () => {
+        stream.off("data", onData);
+        stream.off("error", onError);
+      };
+      const onData = (chunk: Buffer) => {
+        chunks.push(chunk);
+        total += chunk.length;
+      };
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        stream.close();
+        this.streams[id] = null;
+        reject(err);
+      };
+      stream.on("data", onData);
+      stream.on("error", onError);
+      stream.write(compressed, (writeErr) => {
+        if (writeErr) {
+          onError(writeErr);
+          return;
+        }
+        stream.flush(zlibConstants.Z_SYNC_FLUSH, () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          const out = Buffer.concat(chunks, total);
+          if (out.length < expectedLen) {
+            reject(new Error(`Tight zlib underflow: got ${out.length}, expected ${expectedLen}`));
+            return;
+          }
+          resolve(out.subarray(0, expectedLen));
+        });
+      });
+    });
+  }
+
+  dispose(): void {
+    for (let i = 0; i < 4; i++) {
+      this.streams[i]?.close();
+      this.streams[i] = null;
+    }
+  }
+}
+
+export class ByteQueue {
+  private chunks: Buffer[] = [];
+  private headOffset = 0;
+  private totalBytes = 0;
+  private waiters: Array<() => void> = [];
+
+  get available(): number {
+    return this.totalBytes;
+  }
+
+  append(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    this.chunks.push(Buffer.from(chunk));
+    this.totalBytes += chunk.byteLength;
+    const pending = this.waiters;
+    this.waiters = [];
+    for (const wake of pending) wake();
+  }
+
+  private waitForData(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new Error("RFB stream closed"));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(onData);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(signal.reason ?? new Error("RFB stream closed"));
+      };
+      const onData = () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      this.waiters.push(onData);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  async readExact(n: number, signal: AbortSignal): Promise<Buffer> {
+    while (this.totalBytes < n) {
+      await this.waitForData(signal);
+    }
+    if (n === 0) return Buffer.alloc(0);
+    const first = this.chunks[0]!;
+    if (first.length - this.headOffset >= n) {
+      const slice = first.subarray(this.headOffset, this.headOffset + n);
+      this.headOffset += n;
+      this.totalBytes -= n;
+      if (this.headOffset === first.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+      return Buffer.from(slice);
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n) {
+      const head = this.chunks[0]!;
+      const avail = head.length - this.headOffset;
+      const take = Math.min(avail, n - written);
+      head.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.headOffset += take;
+      this.totalBytes -= take;
+      if (this.headOffset === head.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+    }
+    return out;
+  }
+
+  async readCompactLength(signal: AbortSignal): Promise<number> {
+    const b0 = (await this.readExact(1, signal))[0]!;
+    let len = b0 & 0x7f;
+    if ((b0 & 0x80) === 0) return len;
+    const b1 = (await this.readExact(1, signal))[0]!;
+    len |= (b1 & 0x7f) << 7;
+    if ((b1 & 0x80) === 0) return len;
+    const b2 = (await this.readExact(1, signal))[0]!;
+    return len | (b2 << 14);
+  }
+}
+
+export function rgb24ToRgba(rgb: Uint8Array, pixelCount: number): Buffer {
+  const rgba = Buffer.allocUnsafe(pixelCount * 4);
+  for (let i = 0; i < pixelCount; i++) {
+    const s = i * 3;
+    const d = i * 4;
+    rgba[d] = rgb[s]!;
+    rgba[d + 1] = rgb[s + 1]!;
+    rgba[d + 2] = rgb[s + 2]!;
+    rgba[d + 3] = 255;
+  }
+  return rgba;
+}
+
+export function applyTightGradient(residuals: Uint8Array, width: number, height: number): Buffer {
+  const rgba = Buffer.allocUnsafe(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const d = idx * 4;
+      const s = idx * 3;
+      for (let c = 0; c < 3; c++) {
+        const left = x > 0 ? rgba[d - 4 + c]! : 0;
+        const above = y > 0 ? rgba[d - width * 4 + c]! : 0;
+        const aboveLeft = x > 0 && y > 0 ? rgba[d - width * 4 - 4 + c]! : 0;
+        const pred = Math.max(0, Math.min(255, left + above - aboveLeft));
+        rgba[d + c] = (pred + residuals[s + c]!) & 0xff;
+      }
+      rgba[d + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+export async function decodeTightRect(
+  queue: ByteQueue,
+  zlib: PersistentZlibStreams,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  signal: AbortSignal,
+): Promise<RfbRect> {
+  const ctrl = (await queue.readExact(1, signal))[0]!;
+  if ((ctrl & 0x80) !== 0) {
+    const type = ctrl & 0xf0;
+    if (type === 0x80) {
+      const rgb = await queue.readExact(3, signal);
+      return { kind: "fill", x, y, w, h, r: rgb[0]!, g: rgb[1]!, b: rgb[2]! };
+    }
+    if (type === 0x90) {
+      const len = await queue.readCompactLength(signal);
+      if (len > MAX_RECT_PAYLOAD) throw new Error(`Tight JPEG exceeds limit: ${len}`);
+      return { kind: "jpeg", x, y, w, h, data: await queue.readExact(len, signal) };
+    }
+    if (type === 0xa0) {
+      const len = await queue.readCompactLength(signal);
+      if (len > MAX_RECT_PAYLOAD) throw new Error(`Tight PNG exceeds limit: ${len}`);
+      return { kind: "png", x, y, w, h, data: await queue.readExact(len, signal) };
+    }
+    throw new Error(`Unsupported Tight compression control: 0x${ctrl.toString(16)}`);
+  }
+
+  const streamId = (ctrl >> 4) & 0x03;
+  const reset = (ctrl & (1 << streamId)) !== 0;
+  const filterId = (ctrl & 0x40) !== 0 ? (await queue.readExact(1, signal))[0]! : 0;
+
+  const readPixels = async (uncompressedLen: number): Promise<Buffer> => {
+    if (uncompressedLen > MAX_RECT_PAYLOAD) {
+      throw new Error(`Tight uncompressed rect exceeds limit: ${uncompressedLen}`);
+    }
+    if (uncompressedLen < 12) return queue.readExact(uncompressedLen, signal);
+    const compLen = await queue.readCompactLength(signal);
+    if (compLen > MAX_RECT_PAYLOAD) {
+      throw new Error(`Tight compressed length exceeds limit: ${compLen}`);
+    }
+    return zlib.inflate(streamId, reset, await queue.readExact(compLen, signal), uncompressedLen);
+  };
+
+  if (filterId === 0) {
+    return { kind: "raw-rgba", x, y, w, h, data: rgb24ToRgba(await readPixels(w * h * 3), w * h) };
+  }
+  if (filterId === 1) {
+    const numColors = (await queue.readExact(1, signal))[0]! + 1;
+    const palette = await queue.readExact(numColors * 3, signal);
+    if (numColors === 1) {
+      return { kind: "fill", x, y, w, h, r: palette[0]!, g: palette[1]!, b: palette[2]! };
+    }
+    const rgba = Buffer.allocUnsafe(w * h * 4);
+    if (numColors === 2) {
+      const rowBytes = Math.ceil(w / 8);
+      const bits = await readPixels(rowBytes * h);
+      for (let py = 0; py < h; py++) {
+        for (let px = 0; px < w; px++) {
+          const idx = (bits[py * rowBytes + (px >> 3)]! >> (7 - (px & 7))) & 1;
+          const d = (py * w + px) * 4;
+          const p = idx * 3;
+          rgba[d] = palette[p]!;
+          rgba[d + 1] = palette[p + 1]!;
+          rgba[d + 2] = palette[p + 2]!;
+          rgba[d + 3] = 255;
+        }
+      }
+    } else {
+      const indices = await readPixels(w * h);
+      for (let i = 0; i < w * h; i++) {
+        const idx = indices[i]!;
+        if (idx >= numColors) throw new Error(`Tight palette index out of bounds: ${idx}`);
+        const p = idx * 3;
+        const d = i * 4;
+        rgba[d] = palette[p]!;
+        rgba[d + 1] = palette[p + 1]!;
+        rgba[d + 2] = palette[p + 2]!;
+        rgba[d + 3] = 255;
+      }
+    }
+    return { kind: "raw-rgba", x, y, w, h, data: rgba };
+  }
+  if (filterId === 2) {
+    return { kind: "raw-rgba", x, y, w, h, data: applyTightGradient(await readPixels(w * h * 3), w, h) };
+  }
+  throw new Error(`Unsupported Tight filter ID: ${filterId}`);
+}

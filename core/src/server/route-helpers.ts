@@ -1,0 +1,149 @@
+import { zValidator } from "@hono/zod-validator";
+import type { Context, Hono } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+import type { ZodTypeAny } from "zod";
+import {
+  CORE_ERROR_CODES,
+  parseDeviceId,
+  parsePluginId,
+  type DeviceId,
+  type PluginId,
+} from "@anyscreendive/protocol";
+import { OspHttpError } from "../plugins/types.ts";
+import { errorMessage } from "../shared/utils.ts";
+
+export class HttpRouteError extends Error {
+  readonly status: ContentfulStatusCode;
+  readonly errorCode: string;
+  readonly extra?: Record<string, unknown>;
+
+  constructor(
+    status: ContentfulStatusCode,
+    errorCode: string,
+    message: string,
+    extra?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.status = status;
+    this.errorCode = errorCode;
+    this.extra = extra;
+  }
+}
+
+export function jsonError(
+  c: Context,
+  status: ContentfulStatusCode,
+  errorCode: string,
+  error: string,
+  extra?: Record<string, unknown>,
+): Response {
+  return c.json({ ok: false, errorCode, error, ...(extra ?? {}) }, status);
+}
+
+export function parsePluginParam(c: Context, key = "pluginId"): PluginId {
+  let raw: string;
+  try {
+    raw = decodeURIComponent(c.req.param(key) ?? "").trim();
+  } catch {
+    throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Invalid encoding for '${key}'`);
+  }
+  try {
+    return parsePluginId(raw);
+  } catch (err) {
+    throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, errorMessage(err));
+  }
+}
+
+export function parseDeviceParam(c: Context, key = "deviceId"): DeviceId {
+  let raw: string;
+  try {
+    raw = decodeURIComponent(c.req.param(key) ?? "").trim();
+  } catch {
+    throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Invalid encoding for '${key}'`);
+  }
+  try {
+    return parseDeviceId(raw);
+  } catch (err) {
+    throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, errorMessage(err));
+  }
+}
+
+export function parseDecodedParam(c: Context, key: string): string {
+  try {
+    const val = decodeURIComponent(c.req.param(key) ?? "").trim();
+    if (!val) throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Missing '${key}'`);
+    return val;
+  } catch (err) {
+    if (err instanceof HttpRouteError) throw err;
+    throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Invalid encoding for '${key}'`);
+  }
+}
+
+export const jsonValidator = <S extends ZodTypeAny>(schema: S) =>
+  zValidator("json", schema, (res, c) => {
+    if (!res.success) {
+      return c.json(
+        {
+          ok: false,
+          errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+          error: res.error.issues[0]?.message ?? "Invalid request body",
+        },
+        400,
+      );
+    }
+  });
+
+const installedErrorHandlers = new WeakSet<Hono>();
+
+interface PluginErrorLike {
+  readonly errorCode: string;
+  readonly status?: number;
+  readonly statusCode?: number;
+  readonly outcomeUnknown?: boolean;
+  readonly generation?: number;
+  readonly fieldErrors?: Record<string, string>;
+}
+
+function asPluginErrorLike(err: unknown): PluginErrorLike | null {
+  if (!err || typeof err !== "object") return null;
+  const rec = err as Record<string, unknown>;
+  if (typeof rec.errorCode !== "string" || !rec.errorCode) return null;
+  const status =
+    typeof rec.status === "number"
+      ? rec.status
+      : typeof rec.statusCode === "number"
+        ? rec.statusCode
+        : undefined;
+  if (status === undefined) return null;
+  return {
+    errorCode: rec.errorCode,
+    status,
+    outcomeUnknown: rec.outcomeUnknown === true,
+    generation: typeof rec.generation === "number" ? rec.generation : undefined,
+    fieldErrors:
+      rec.fieldErrors && typeof rec.fieldErrors === "object" && !Array.isArray(rec.fieldErrors)
+        ? (rec.fieldErrors as Record<string, string>)
+        : undefined,
+  };
+}
+
+export function installRouteErrorHandler(app: Hono): void {
+  if (installedErrorHandlers.has(app)) return;
+  installedErrorHandlers.add(app);
+  app.onError((err, c) => {
+    if (err instanceof HttpRouteError) {
+      return jsonError(c, err.status, err.errorCode, err.message, err.extra);
+    }
+    const pluginErr = err instanceof OspHttpError ? err : asPluginErrorLike(err);
+    if (pluginErr) {
+      const rawStatus = pluginErr.status ?? 502;
+      const status = (rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 502) as ContentfulStatusCode;
+      return jsonError(c, status, pluginErr.errorCode, errorMessage(err), {
+        ...(pluginErr.outcomeUnknown ? { outcomeUnknown: true } : {}),
+        ...(pluginErr.generation !== undefined ? { generation: pluginErr.generation } : {}),
+        ...(pluginErr.fieldErrors ? { fieldErrors: pluginErr.fieldErrors } : {}),
+      });
+    }
+    return jsonError(c, 500, CORE_ERROR_CODES.INTERNAL_ERROR, errorMessage(err));
+  });
+}

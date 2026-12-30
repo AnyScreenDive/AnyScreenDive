@@ -1,0 +1,278 @@
+/** Pure tool-output trimming, progress formatting, and bounded summary serialization. */
+
+export const MAX_OUTPUT_PREVIEW_BYTES = 4096;
+export const MAX_SKYDIVE_SUMMARY_BYTES = 4096;
+export const DEFAULT_TRIM_HEAD_LINES = 30;
+export const DEFAULT_TRIM_TAIL_LINES = 30;
+const MAX_LIVE_TAIL_LINES = 3;
+
+export interface HostToolProgressUpdate {
+  readonly callId: string;
+  readonly text: string;
+  readonly liveTailLines: string[];
+  readonly stageIndex?: number;
+  readonly stageTotal?: number;
+  readonly phase?: string;
+}
+
+const NOISY_CLIS: ReadonlyArray<[string, RegExp]> = [
+  ["adb", /(?:^|[\s/"'=;|(&])adb(?:$|[\s"';|)&:])/i],
+  ["pytest", /(?:^|[\s/"'=;|(&])pytest(?:$|[\s"';|)&:])/i],
+  ["ffmpeg", /(?:^|[\s/"'=;|(&])ffmpeg(?:$|[\s"';|)&:])/i],
+  ["curl", /(?:^|[\s/"'=;|(&])curl(?:$|[\s"';|)&:])/i],
+];
+
+const STAGE_PREFIX_RE = /^(?:\[?\s*S\d+|Stage\s+\d+)/i;
+
+function asRec(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function nonEmpty(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function posInt(value: unknown): number | null {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+  return Number.isFinite(n) && n >= 1 ? Math.round(n) : null;
+}
+
+function capText(value: unknown, max: number): string {
+  const s = String(value ?? "").trim();
+  return !s ? "" : s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
+}
+
+export function truncateUtf8(text: unknown, maxBytes = MAX_OUTPUT_PREVIEW_BYTES): string {
+  if (typeof text !== "string") return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  const suffix = "\n…(truncated)";
+  let end = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString("utf8") + suffix;
+}
+
+export function detectNoisyCliTool(command: unknown, fallback = "bash"): string {
+  const cmd = nonEmpty(command);
+  return (cmd && NOISY_CLIS.find(([, re]) => re.test(cmd))?.[0]) || nonEmpty(fallback) || "bash";
+}
+
+function takeBudget(lines: string[], maxChars: number, fromEnd: boolean): string[] {
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of fromEnd ? [...lines].reverse() : lines) {
+    const need = (kept.length ? 1 : 0) + line.length;
+    if (used + need <= maxChars) {
+      kept.push(line);
+      used += need;
+    } else {
+      if (!kept.length) {
+        kept.push(fromEnd ? line.slice(-Math.max(1, maxChars)) : line.slice(0, Math.max(1, maxChars)));
+      }
+      break;
+    }
+  }
+  return fromEnd ? kept.reverse() : kept;
+}
+
+export function trimNoisyCliOutput(
+  text: unknown,
+  opts: {
+    command?: string;
+    toolLabel?: string;
+    maxChars?: number;
+    maxLines?: number;
+    headLines?: number;
+    tailLines?: number;
+  } = {},
+) {
+  const exp = nonEmpty(opts.toolLabel);
+  const toolLabel = exp && exp !== "bash" ? exp : detectNoisyCliTool(opts.command, exp || "bash");
+  if (typeof text !== "string" || !text) {
+    return { text: typeof text === "string" ? text : "", trimmed: false, trimmedLines: 0, trimmedChars: 0, toolLabel };
+  }
+  const maxC = posInt(opts.maxChars) ?? 6000;
+  const maxL = posInt(opts.maxLines) ?? 120;
+  const hL = posInt(opts.headLines) ?? DEFAULT_TRIM_HEAD_LINES;
+  const tL = posInt(opts.tailLines) ?? DEFAULT_TRIM_TAIL_LINES;
+  const norm = text.replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  if (norm.length <= maxC && lines.length <= maxL) {
+    return { text, trimmed: false, trimmedLines: 0, trimmedChars: 0, toolLabel };
+  }
+  const mark = (l: number, c: number) => `\n... [trimmed ${l} lines / ${c} chars of ${toolLabel} output] ...\n`;
+  if (lines.length > hL + tL) {
+    let head = lines.slice(0, hL);
+    let tail = lines.slice(-tL);
+    const budget = Math.max(200, Math.floor(maxC * 0.9));
+    if (head.join("\n").length + tail.join("\n").length > budget) {
+      head = takeBudget(head, Math.floor(budget / 2), false);
+      tail = takeBudget(tail, Math.floor(budget / 2), true);
+    }
+    const h = head.join("\n");
+    const t = tail.join("\n");
+    const trimmedLines = Math.max(0, lines.length - head.length - tail.length);
+    const trimmedChars = Math.max(0, norm.length - h.length - t.length);
+    return { text: `${h}${mark(trimmedLines, trimmedChars)}${t}`, trimmed: true, trimmedLines, trimmedChars, toolLabel };
+  }
+  const half = Math.max(100, Math.floor(maxC * 0.45));
+  const omitted = norm.slice(half, Math.max(half, norm.length - half));
+  const trimmedLines = (omitted.match(/\n/g) || []).length;
+  return {
+    text: `${norm.slice(0, half)}${mark(trimmedLines, omitted.length)}${norm.slice(-half)}`,
+    trimmed: true,
+    trimmedLines,
+    trimmedChars: omitted.length,
+    toolLabel,
+  };
+}
+
+export const createToolResultTrimHandler =
+  (options: Parameters<typeof trimNoisyCliOutput>[1] = {}) =>
+  (ev: {
+    toolName?: string;
+    input?: Record<string, unknown>;
+    content?: Array<{ type?: string; text?: string; [k: string]: unknown }>;
+    structuredContent?: Record<string, unknown>;
+  }) => {
+    if (!ev || !["bash", "shell", "exec"].includes(ev.toolName ?? "") || !Array.isArray(ev.content) || !ev.content.length) {
+      return undefined;
+    }
+    const opts = { ...options, command: typeof ev.input?.command === "string" ? ev.input.command : "", toolLabel: "bash" };
+    let any = false;
+    const content = ev.content.map((block) => {
+      if (block?.type !== "text" || typeof block.text !== "string") return block;
+      const res = trimNoisyCliOutput(block.text, opts);
+      if (!res.trimmed) return block;
+      any = true;
+      return { ...block, text: res.text };
+    });
+    if (!any) return undefined;
+    const sc = asRec(ev.structuredContent);
+    const outRes = typeof sc?.output === "string" ? trimNoisyCliOutput(sc.output, opts) : null;
+    return {
+      content,
+      ...(sc ? { structuredContent: { ...sc, ...(outRes?.trimmed ? { output: outRes.text, truncated: true } : {}) } } : {}),
+    };
+  };
+
+function mergeTail(prev: unknown[], incoming: unknown[]): string[] {
+  const out: string[] = [];
+  for (const raw of [...prev, ...incoming]) {
+    const line = capText(raw, 240);
+    if (line && out.at(-1) !== line) out.push(line);
+  }
+  return out.slice(-MAX_LIVE_TAIL_LINES);
+}
+
+export function formatHostToolProgress(msg: unknown, prevTail: string[] = []): HostToolProgressUpdate | null {
+  const safe = asRec(msg) ?? {};
+  const stageIndex = posInt(safe.stageIndex);
+  const stageTotal = posInt(safe.stageTotal);
+  const phase = nonEmpty(safe.phase);
+  const pfx = stageIndex !== null ? `[S${stageIndex}${stageTotal ? `/${stageTotal}` : ""}]` : "";
+  const rawMsg = nonEmpty(safe.message);
+  let text =
+    nonEmpty(safe.text) ??
+    (rawMsg ? (pfx && !STAGE_PREFIX_RE.test(rawMsg) ? `${pfx} ${rawMsg}` : rawMsg) : [pfx, phase].filter(Boolean).join(" ").trim());
+  const liveTailLines =
+    Array.isArray(safe.liveTailLines) && safe.liveTailLines.length
+      ? mergeTail([], safe.liveTailLines)
+      : mergeTail(prevTail, text.replace(/\r\n/g, "\n").split("\n").map((l) => capText(l, 240)).filter(Boolean));
+  if (!text && liveTailLines.length) text = liveTailLines.at(-1)!;
+  if (!text && !liveTailLines.length) return null;
+  return {
+    callId: nonEmpty(safe.callId) ?? "",
+    text,
+    liveTailLines,
+    ...(stageIndex !== null ? { stageIndex } : {}),
+    ...(stageTotal !== null ? { stageTotal } : {}),
+    ...(phase ? { phase } : {}),
+  };
+}
+
+export function buildToolUpdateEventPayloads(
+  event: { toolCallId?: string; partialResult?: unknown } | undefined,
+  truncatePreview?: (s: string) => string,
+) {
+  const toolCallId = nonEmpty(event?.toolCallId) ?? "";
+  const pr = asRec(event?.partialResult);
+  const det = asRec(pr?.details);
+  const contentText = (Array.isArray(pr?.content) ? pr.content : [])
+    .map((b) => {
+      const r = asRec(b);
+      return r?.type === "text" && typeof r.text === "string" ? r.text : "";
+    })
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  const structured = Boolean(
+    det &&
+      (typeof det.callId === "string" ||
+        Array.isArray(det.liveTailLines) ||
+        det.stageIndex !== undefined ||
+        det.phase !== undefined),
+  );
+  const formatted = formatHostToolProgress({
+    ...(structured ? det : {}),
+    text: (structured ? nonEmpty(det?.text) : null) || contentText || nonEmpty(event?.partialResult) || "",
+  });
+  if (!formatted) return null;
+  const { callId, text, ...rest } = formatted;
+  const shared = { ...(callId ? { callId } : {}), ...rest };
+  return {
+    progress: { toolCallId, text, ...shared },
+    legacyUpdate: {
+      type: "tool_update" as const,
+      toolCallId,
+      outputPreview: truncatePreview ? truncatePreview(text) : text,
+      ...shared,
+    },
+  };
+}
+
+export function safeStringifyArgs(args: unknown, maxBytes = MAX_OUTPUT_PREVIEW_BYTES): string {
+  try {
+    return truncateUtf8(JSON.stringify(args ?? {}, null, 2), maxBytes);
+  } catch {
+    return "{}";
+  }
+}
+
+export function summarizeToolArgs(toolName: string, args: unknown): string {
+  const rec = asRec(args);
+  if (!rec) return "";
+  if (toolName === "bash" && typeof rec.command === "string") return capText(rec.command, 120);
+  if (toolName === "run_skydive_case" && typeof rec.prompt === "string") return capText(rec.prompt, 120);
+  if (typeof rec.url === "string") return capText(rec.url, 120);
+  if (typeof rec.path === "string") return capText(rec.path, 120);
+  if (typeof rec.action === "string") return capText(rec.action, 80);
+  const keys = Object.keys(rec);
+  return keys.length ? capText(keys.join(", "), 100) : "";
+}
+
+export function formatSkydiveResultSummary(payload: Record<string, unknown>): string {
+  const status = String(payload.status ?? "unknown");
+  const passed = typeof payload.stagesPassed === "number" ? payload.stagesPassed : 0;
+  const total = typeof payload.totalStages === "number" ? payload.totalStages : 0;
+  const outcome = typeof payload.outcome === "string" ? payload.outcome : status;
+  const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total})`;
+  const compact = `${header}\n${JSON.stringify(payload)}`;
+  if (Buffer.byteLength(compact, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return compact;
+  const minimal: Record<string, unknown> = {
+    ok: Boolean(payload.ok),
+    status,
+    outcome,
+    runId: payload.runId,
+    stagesPassed: passed,
+    totalStages: total,
+    hasWriteAction: Boolean(payload.hasWriteAction),
+    inconclusiveCount: payload.inconclusiveCount ?? 0,
+    wallSec: payload.wallSec ?? 0,
+    runDirectoryPath: payload.runDirectoryPath,
+    ...(typeof payload.error === "string" ? { error: capText(payload.error, 200) } : {}),
+  };
+  return truncateUtf8(`${header}\n${JSON.stringify(minimal)}`, MAX_SKYDIVE_SUMMARY_BYTES);
+}

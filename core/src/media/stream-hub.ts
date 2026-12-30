@@ -1,0 +1,332 @@
+import { randomUUID } from "node:crypto";
+import PQueue from "p-queue";
+import {
+  type DeviceId,
+  type DeviceInputEvent,
+  type OspStreamSession,
+  type PluginId,
+} from "@anyscreendive/protocol";
+import type { PluginRegistry } from "../plugins/registry.ts";
+import { OspStreamParser, decodeBinaryInputPacket } from "./framing.ts";
+import {
+  createInitialStreamHubState,
+  reduceStreamHubState,
+  type StreamHubEffect,
+  type StreamHubState,
+} from "./pure-stream-state.ts";
+
+export interface StreamViewerSocket {
+  readonly bufferedAmount: number;
+  sendBinary(data: Uint8Array): void;
+  sendJson(payload: Record<string, unknown>): void;
+  close(code?: number, reason?: string): void;
+}
+
+interface ActiveDeviceChannel {
+  readonly key: string;
+  readonly pluginId: PluginId;
+  readonly deviceId: DeviceId;
+  readonly queue: PQueue;
+  readonly parser: OspStreamParser;
+  readonly viewerSockets: Map<string, StreamViewerSocket>;
+  state: StreamHubState;
+  upstream: OspStreamSession | null;
+  graceTimer: ReturnType<typeof setTimeout> | null;
+  bufferTimer: ReturnType<typeof setInterval> | null;
+  lastGeneration: { generation: number; currentUrl?: string } | null;
+}
+
+const UPSTREAM_IDLE_GRACE_MS = 2_000;
+const BUFFER_CHECK_INTERVAL_MS = 250;
+
+export function makeDeviceKey(pluginId: string, deviceId: string): string {
+  return `${pluginId}:${deviceId}`;
+}
+
+/**
+ * Demand-driven ref-counted Pub/Sub hub: holds at most ONE upstream OSP v1 stream
+ * per `pluginId:deviceId` (0 viewers = 0 upstream pull), delegating GOP/TileLog
+ * and hysteresis backpressure decisions to `pure-stream-state.ts`.
+ */
+export class DeviceStreamHub {
+  private readonly registry: PluginRegistry;
+  private readonly channels = new Map<string, ActiveDeviceChannel>();
+
+  constructor(registry: PluginRegistry) {
+    this.registry = registry;
+  }
+
+  private getOrCreateChannel(pluginId: PluginId, deviceId: DeviceId): ActiveDeviceChannel {
+    const key = makeDeviceKey(pluginId, deviceId);
+    const existing = this.channels.get(key);
+    if (existing) return existing;
+
+    const channel: ActiveDeviceChannel = {
+      key,
+      pluginId,
+      deviceId,
+      queue: new PQueue({ concurrency: 1 }),
+      parser: new OspStreamParser(),
+      viewerSockets: new Map(),
+      state: createInitialStreamHubState(),
+      upstream: null,
+      graceTimer: null,
+      bufferTimer: null,
+      lastGeneration: null,
+    };
+    this.channels.set(key, channel);
+    return channel;
+  }
+
+  private applyEffects(channel: ActiveDeviceChannel, effects: readonly StreamHubEffect[]): void {
+    for (const eff of effects) {
+      if (eff.type === "send") {
+        channel.viewerSockets.get(eff.viewerId)?.sendBinary(eff.packet);
+      } else if (eff.type === "request_keyframe") {
+        void channel.upstream?.requestKeyframe?.();
+      }
+    }
+  }
+
+  private ensureBufferMonitor(channel: ActiveDeviceChannel): void {
+    if (channel.bufferTimer) return;
+    channel.bufferTimer = setInterval(() => {
+      const nowMs = Date.now();
+      for (const [viewerId, sock] of channel.viewerSockets) {
+        const { nextState, effects } = reduceStreamHubState(channel.state, {
+          type: "viewer_buffer",
+          viewerId,
+          bufferedAmount: sock.bufferedAmount,
+          nowMs,
+        });
+        channel.state = nextState;
+        this.applyEffects(channel, effects);
+      }
+    }, BUFFER_CHECK_INTERVAL_MS);
+    channel.bufferTimer.unref?.();
+  }
+
+  private async ensureUpstream(channel: ActiveDeviceChannel): Promise<void> {
+    if (channel.upstream) return;
+    const driver = this.registry.getPlugin(channel.pluginId);
+    if (!driver) {
+      throw new Error(`Plugin '${channel.pluginId}' is not registered`);
+    }
+    channel.parser.reset();
+    const session = await driver.openStream(channel.deviceId, {
+      sendBinary: (chunk) => {
+        const nowMs = Date.now();
+        for (const pkt of channel.parser.append(chunk)) {
+          const { nextState, effects } = reduceStreamHubState(channel.state, {
+            type: "frame",
+            header: pkt.header,
+            rawPacket: pkt.rawPacket,
+            nowMs,
+          });
+          channel.state = nextState;
+          this.applyEffects(channel, effects);
+        }
+      },
+      sendJson: (message) => {
+        if (message.type === "generation" && typeof message.generation === "number") {
+          channel.lastGeneration = {
+            generation: message.generation,
+            currentUrl: typeof message.currentUrl === "string" ? message.currentUrl : undefined,
+          };
+        }
+        for (const sock of channel.viewerSockets.values()) {
+          sock.sendJson(message);
+        }
+      },
+      close: (code, reason) => {
+        channel.upstream = null;
+        for (const sock of channel.viewerSockets.values()) {
+          sock.close(code ?? 1011, reason ?? "upstream closed");
+        }
+      },
+    });
+    channel.upstream = session;
+  }
+
+  async attachViewer(
+    pluginId: PluginId,
+    deviceId: DeviceId,
+    socket: StreamViewerSocket,
+  ): Promise<() => Promise<void>> {
+    const channel = this.getOrCreateChannel(pluginId, deviceId);
+    if (channel.graceTimer) {
+      clearTimeout(channel.graceTimer);
+      channel.graceTimer = null;
+    }
+
+    const viewerId = randomUUID();
+    channel.viewerSockets.set(viewerId, socket);
+    this.ensureBufferMonitor(channel);
+
+    const { nextState, effects } = reduceStreamHubState(channel.state, {
+      type: "viewer_joined",
+      viewerId,
+      bufferedAmount: socket.bufferedAmount,
+      nowMs: Date.now(),
+    });
+    channel.state = nextState;
+    this.applyEffects(channel, effects);
+    if (channel.lastGeneration) {
+      socket.sendJson({ type: "generation", ...channel.lastGeneration });
+    }
+
+    await channel.queue.add(() => this.ensureUpstream(channel));
+
+    let detached = false;
+    return async () => {
+      if (detached) return;
+      detached = true;
+      channel.viewerSockets.delete(viewerId);
+      const { nextState: afterLeave } = reduceStreamHubState(channel.state, {
+        type: "viewer_left",
+        viewerId,
+      });
+      channel.state = afterLeave;
+      if (channel.viewerSockets.size === 0) {
+        if (channel.bufferTimer) {
+          clearInterval(channel.bufferTimer);
+          channel.bufferTimer = null;
+        }
+        channel.graceTimer = setTimeout(() => {
+          channel.graceTimer = null;
+          if (channel.viewerSockets.size === 0) {
+            void this.teardownChannel(channel.key);
+          }
+        }, UPSTREAM_IDLE_GRACE_MS);
+        channel.graceTimer.unref?.();
+      }
+    };
+  }
+
+  async forwardJsonInput(
+    pluginId: PluginId,
+    deviceId: DeviceId,
+    event: DeviceInputEvent,
+  ): Promise<void> {
+    const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
+    if (channel?.upstream?.handleInput) {
+      await channel.upstream.handleInput(event);
+      return;
+    }
+    const driver = this.registry.getPlugin(pluginId);
+    if (driver) await driver.sendInput(deviceId, [event]);
+  }
+
+  async forwardBinaryInput(
+    pluginId: PluginId,
+    deviceId: DeviceId,
+    packet: Uint8Array,
+  ): Promise<void> {
+    const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
+    if (channel?.upstream?.handleBinaryInput) {
+      await channel.upstream.handleBinaryInput(packet);
+      return;
+    }
+    const decoded = decodeBinaryInputPacket(packet);
+    if (!decoded) return;
+    if (decoded.type === "touch") {
+      const action = decoded.action === 0 ? "down" : decoded.action === 1 ? "up" : "move";
+      await this.forwardJsonInput(pluginId, deviceId, {
+        type: "pointer",
+        action,
+        x: decoded.nx,
+        y: decoded.ny,
+      });
+    } else if (decoded.type === "scroll") {
+      await this.forwardJsonInput(pluginId, deviceId, {
+        type: "scroll",
+        x: decoded.nx,
+        y: decoded.ny,
+        deltaX: decoded.deltaX,
+        deltaY: decoded.deltaY,
+      });
+    } else if (decoded.type === "text") {
+      await this.forwardJsonInput(pluginId, deviceId, { type: "text", text: decoded.text });
+    }
+  }
+
+  async forwardControl(
+    pluginId: PluginId,
+    deviceId: DeviceId,
+    message: Record<string, unknown>,
+  ): Promise<void> {
+    const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
+    if (!channel) return;
+    if (message.type === "request_keyframe") {
+      await channel.upstream?.requestKeyframe?.();
+      return;
+    }
+    await channel.upstream?.handleControl?.(message);
+  }
+
+  broadcastJson(pluginId: PluginId, deviceId: DeviceId, message: Record<string, unknown>): void {
+    const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
+    if (!channel) return;
+    for (const sock of channel.viewerSockets.values()) {
+      sock.sendJson(message);
+    }
+  }
+
+  getActiveViewerCount(pluginId: PluginId, deviceId: DeviceId): number {
+    return this.channels.get(makeDeviceKey(pluginId, deviceId))?.viewerSockets.size ?? 0;
+  }
+
+  async teardownChannel(key: string): Promise<void> {
+    const channel = this.channels.get(key);
+    if (!channel) return;
+    this.channels.delete(key);
+    if (channel.graceTimer) clearTimeout(channel.graceTimer);
+    if (channel.bufferTimer) clearInterval(channel.bufferTimer);
+    await channel.queue.add(async () => {
+      const upstream = channel.upstream;
+      channel.upstream = null;
+      await Promise.resolve(upstream?.close()).catch(() => {});
+    });
+  }
+
+  async evictDevice(pluginId: PluginId, deviceId: DeviceId): Promise<void> {
+    const key = makeDeviceKey(pluginId, deviceId);
+    const channel = this.channels.get(key);
+    if (!channel) return;
+    for (const sock of channel.viewerSockets.values()) {
+      sock.close(1000, "device evicted");
+    }
+    channel.viewerSockets.clear();
+    await this.teardownChannel(key);
+  }
+
+  async reconnectChannels(filter?: { onlyNonLoopback?: boolean }): Promise<void> {
+    const targets = [...this.channels.values()].filter((ch) => {
+      if (ch.viewerSockets.size === 0) return false;
+      if (!filter?.onlyNonLoopback) return true;
+      const driver = this.registry.getPlugin(ch.pluginId);
+      return driver ? !driver.isLoopback : false;
+    });
+    await Promise.allSettled(
+      targets.map((ch) =>
+        ch.queue.add(async () => {
+          const old = ch.upstream;
+          ch.upstream = null;
+          await Promise.resolve(old?.close()).catch(() => {});
+          ch.state = createInitialStreamHubState();
+          if (ch.viewerSockets.size > 0) {
+            await this.ensureUpstream(ch);
+          }
+        }),
+      ),
+    );
+  }
+
+  async dispose(): Promise<void> {
+    await Promise.allSettled([...this.channels.keys()].map((k) => this.teardownChannel(k)));
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.dispose();
+  }
+}

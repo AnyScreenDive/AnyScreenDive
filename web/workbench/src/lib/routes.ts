@@ -1,0 +1,80 @@
+export type WorkbenchRoute =
+  | { readonly page: "devices" }
+  | { readonly page: "device"; readonly pluginId: string; readonly deviceId: string }
+  | { readonly page: "history"; readonly sessionId?: string }
+  | { readonly page: "reports"; readonly reportId?: string }
+  | { readonly page: "settings" };
+
+export function parseHashRoute(hash: string): WorkbenchRoute {
+  const cleaned = hash.replace(/^#/, "").trim();
+  const [rawPath, rawQuery = ""] = cleaned.split("?");
+  const params = new URLSearchParams(rawQuery);
+  const segments = rawPath.split("/").filter(Boolean);
+
+  if (segments[0] === "devices" && segments.length >= 3) {
+    try {
+      return {
+        page: "device",
+        pluginId: decodeURIComponent(segments[1]),
+        deviceId: decodeURIComponent(segments[2]),
+      };
+    } catch {
+      return { page: "devices" };
+    }
+  }
+  if (segments[0] === "history") {
+    return { page: "history", sessionId: params.get("sessionId") ?? undefined };
+  }
+  if (segments[0] === "reports") {
+    return { page: "reports", reportId: params.get("reportId") ?? undefined };
+  }
+  if (segments[0] === "settings") {
+    return { page: "settings" };
+  }
+  return { page: "devices" };
+}
+
+export function formatHashRoute(route: WorkbenchRoute): string {
+  switch (route.page) {
+    case "devices":
+      return "#/devices";
+    case "device":
+      return `#/devices/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.deviceId)}`;
+    case "history":
+      return route.sessionId ? `#/history?sessionId=${encodeURIComponent(route.sessionId)}` : "#/history";
+    case "reports":
+      return route.reportId ? `#/reports?reportId=${encodeURIComponent(route.reportId)}` : "#/reports";
+    case "settings":
+      return "#/settings";
+  }
+}
+
+/** Build 2-segment OSP control route: /api/v1/devices/:pluginId/:deviceId/<suffix> */
+export function buildDeviceApiPath(pluginId: string, deviceId: string, suffix = ""): string {
+  const base = `/api/v1/devices/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}`;
+  if (!suffix) return base;
+  return `${base}${suffix.startsWith("/") ? suffix : `/${suffix}`}`;
+}
+
+/** Build 2-segment OSP tool route: /api/v1/devices/:pluginId/:deviceId/tools/:toolkitId/:toolName */
+export function buildDeviceToolPath(pluginId: string, deviceId: string, toolkitId: string, toolName: string): string {
+  return buildDeviceApiPath(
+    pluginId,
+    deviceId,
+    `/tools/${encodeURIComponent(toolkitId)}/${encodeURIComponent(toolName)}`,
+  );
+}
+
+/** Build 2-segment WebSocket stream URL: ws(s)://host/ws/stream/:pluginId/:deviceId */
+export function buildStreamWsUrl(pluginId: string, deviceId: string, locationLike?: { protocol: string; host: string }): string {
+  const loc = locationLike ?? window.location;
+  const wsProto = loc.protocol === "https:" ? "wss:" : "ws:";
+  return `${wsProto}//${loc.host}/ws/stream/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}`;
+}
+
+/** Build WebSocket URL for control events or chat session */
+export function buildWsUrl(path: string, locationLike?: { protocol: string; host: string }): string {
+  const loc = locationLike ?? window.location;
+  const wsProto = loc.protocol === "https:" ? "wss:" : "ws:";
+  return `${wsProto}//${loc.host}${path.startsWith("/") ? path : `/${path}`}`;
+}

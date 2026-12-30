@@ -1,0 +1,497 @@
+import { access, mkdir, readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execa } from "execa";
+import writeFileAtomic from "write-file-atomic";
+import { z } from "zod";
+import { UsbAndroidPluginError, toErrorMessage, toUtcIsoSecond } from "./errors.ts";
+
+export type AdbDeviceState = "device" | "unauthorized" | "offline";
+export type AdbDeviceKind = "usb" | "wireless" | "emulator";
+
+export interface AdbDiscoveredDevice {
+  readonly serial: string;
+  readonly kind: AdbDeviceKind;
+  readonly model: string;
+  readonly state: AdbDeviceState;
+  readonly isReady: boolean;
+  readonly transportId?: string;
+}
+
+const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
+const DEVICE_STATES = new Set<string>(["device", "unauthorized", "offline"]);
+
+export const WirelessInstanceConfigSchema = z.object({
+  name: z.string().trim().min(1, "Display name is required").max(80, "Display name is too long"),
+  host: z
+    .string()
+    .trim()
+    .min(1, "Host is required")
+    .max(253, "Host is too long")
+    .refine(
+      (v) => HOST_LABEL_RE.test(v) && !v.includes(".."),
+      "Host must be a valid hostname or IPv4 address (no spaces, colons, or brackets)",
+    ),
+  port: z.coerce
+    .number()
+    .int("Port must be an integer")
+    .min(1, "Port must be between 1 and 65535")
+    .max(65535, "Port must be between 1 and 65535")
+    .default(5555),
+});
+
+export type WirelessInstanceConfig = z.infer<typeof WirelessInstanceConfigSchema>;
+
+export interface StoredWirelessDevice extends WirelessInstanceConfig {
+  readonly id: string;
+  readonly createdAt: string;
+}
+
+const StoredWirelessListSchema = z.object({
+  devices: z.array(
+    WirelessInstanceConfigSchema.extend({
+      id: z.string().min(1),
+      createdAt: z.string().min(1),
+    }),
+  ),
+});
+
+const ForwardRecordListSchema = z.object({
+  forwards: z.array(
+    z.object({
+      serial: z.string().min(1),
+      port: z.number().int().min(1).max(65535),
+    }),
+  ),
+});
+
+export interface ForwardRecord {
+  readonly serial: string;
+  readonly port: number;
+}
+
+/** OSP v1 `instanceConfigSchema` subset describing wireless ADB device creation. */
+export const WIRELESS_INSTANCE_CONFIG_SCHEMA = {
+  type: "object" as const,
+  required: ["name", "host"],
+  properties: {
+    name: { type: "string" as const, title: "Display Name" },
+    host: { type: "string" as const, format: "hostname" as const, title: "Device Host / IP" },
+    port: { type: "number" as const, default: 5555, title: "ADB TCP Port" },
+  },
+};
+
+export function formatWirelessSerial(host: string, port: number): string {
+  return `${host.trim().toLowerCase()}:${port}`;
+}
+
+export function isLoopbackHostname(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "::1" ||
+    normalized === "[::1]" ||
+    normalized.startsWith("127.")
+  );
+}
+
+export function parseWirelessHostPort(serial: string): { host: string; port: number } | null {
+  const trimmed = serial.trim();
+  const idx = trimmed.lastIndexOf(":");
+  if (idx <= 0) return null;
+  const host = trimmed.slice(0, idx).trim();
+  const portStr = trimmed.slice(idx + 1).trim();
+  if (!host || !/^\d+$/.test(portStr)) return null;
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+export function classifyAdbSerial(serial: string): AdbDeviceKind {
+  if (serial.startsWith("emulator-")) return "emulator";
+  if (parseWirelessHostPort(serial) !== null || serial.includes("._adb-") || serial.includes("._tcp")) {
+    return "wireless";
+  }
+  return "usb";
+}
+
+export function parseWirelessInstanceInput(raw: unknown): WirelessInstanceConfig {
+  const parsed = WirelessInstanceConfigSchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  const fieldErrors: Record<string, string> = {};
+  for (const issue of parsed.error.issues) {
+    const key = issue.path.join(".") || "config";
+    fieldErrors[key] ??= issue.message;
+  }
+  throw new UsbAndroidPluginError("INVALID_INSTANCE_CONFIG", "Invalid wireless ADB device configuration", {
+    status: 400,
+    fieldErrors,
+  });
+}
+
+/**
+ * Cross-platform `adb devices -l` parser supporting macOS, Linux, and Windows WinUSB
+ * (WinUSB often omits the `usb:` metadata token). Filters duplicate serials only when
+ * distinct `transport_id` values indicate an ambiguous transport conflict.
+ */
+export function parseAdbDevices(output: string): AdbDiscoveredDevice[] {
+  const bySerial = new Map<string, AdbDiscoveredDevice[]>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("List of devices") || line.startsWith("*")) continue;
+    const [serial, state, ...meta] = line.split(/\s+/);
+    if (!serial || !state || !DEVICE_STATES.has(state) || serial.startsWith("-") || serial.includes("?")) {
+      continue;
+    }
+    const typedState = state as AdbDeviceState;
+    const modelToken = meta.find((token) => token.startsWith("model:"))?.slice(6).replaceAll("_", " ");
+    const transportId = meta.find((token) => token.startsWith("transport_id:"))?.slice(13);
+    const list = bySerial.get(serial) ?? [];
+    list.push({
+      serial,
+      kind: classifyAdbSerial(serial),
+      model: modelToken && modelToken.length > 0 ? modelToken : "Android",
+      state: typedState,
+      isReady: typedState === "device",
+      transportId,
+    });
+    bySerial.set(serial, list);
+  }
+  return [...bySerial.values()]
+    .filter((entries) => entries.length === 1 || new Set(entries.map((d) => d.transportId ?? "")).size <= 1)
+    .map((entries) => entries[0]!);
+}
+
+export function classifyAdbConnectOutput(exitCode: number, combinedOutput: string):
+  | { kind: "connected" }
+  | { kind: "already_connected" }
+  | { kind: "offline" }
+  | { kind: "failed"; message: string } {
+  const lower = combinedOutput.trim().toLowerCase();
+  if (lower.includes("already connected to")) return { kind: "already_connected" };
+  if (lower.includes("offline")) return { kind: "offline" };
+  if (exitCode === 0 && lower.includes("connected to")) return { kind: "connected" };
+  return { kind: "failed", message: combinedOutput.trim() || `adb connect exited with code ${exitCode}` };
+}
+
+async function isExecutableFile(candidate: string): Promise<boolean> {
+  try {
+    await access(candidate, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function findBinaryOnPath(name: string, platform: NodeJS.Platform = process.platform): Promise<string | null> {
+  const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const candidates = platform === "win32" && !name.toLowerCase().endsWith(".exe") ? [`${name}.exe`, name] : [name];
+  for (const dir of dirs) {
+    for (const file of candidates) {
+      const full = path.join(dir, file);
+      if (await isExecutableFile(full)) return full;
+    }
+  }
+  return null;
+}
+
+/** Resolves `adb` across macOS, Linux, and Windows without platform restrictions. */
+export async function resolveAdbPath(platform: NodeJS.Platform = process.platform): Promise<string | null> {
+  const override = process.env.ADB_PATH?.trim();
+  if (override && (await isExecutableFile(override))) return override;
+
+  const fromPath = await findBinaryOnPath("adb", platform);
+  if (fromPath) return fromPath;
+
+  const home = os.homedir();
+  const sdkCandidates: string[] = [];
+  for (const envKey of ["ANDROID_HOME", "ANDROID_SDK_ROOT"]) {
+    const val = process.env[envKey]?.trim();
+    if (val) sdkCandidates.push(path.join(val, "platform-tools", platform === "win32" ? "adb.exe" : "adb"));
+  }
+  if (platform === "darwin") {
+    sdkCandidates.push(
+      path.join(home, "Library", "Android", "sdk", "platform-tools", "adb"),
+      "/opt/homebrew/bin/adb",
+      "/usr/local/bin/adb",
+    );
+  } else if (platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA?.trim();
+    if (localAppData) sdkCandidates.push(path.join(localAppData, "Android", "Sdk", "platform-tools", "adb.exe"));
+    sdkCandidates.push(path.join(home, "AppData", "Local", "Android", "Sdk", "platform-tools", "adb.exe"));
+  } else {
+    sdkCandidates.push(
+      path.join(home, "Android", "Sdk", "platform-tools", "adb"),
+      "/usr/lib/android-sdk/platform-tools/adb",
+      "/usr/local/bin/adb",
+      "/usr/bin/adb",
+    );
+  }
+
+  for (const candidate of sdkCandidates) {
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** Atomically persists user-added wireless ADB instances in the plugin's private dataDir. */
+export class WirelessInstanceStore {
+  private readonly dataDir: string;
+  private readonly filePath: string;
+  private items: StoredWirelessDevice[] = [];
+
+  constructor(dataDir: string) {
+    this.dataDir = dataDir;
+    this.filePath = path.join(dataDir, "wireless-devices.json");
+  }
+
+  async load(): Promise<StoredWirelessDevice[]> {
+    try {
+      const raw = await readFile(this.filePath, "utf8");
+      const parsed = StoredWirelessListSchema.safeParse(JSON.parse(raw));
+      this.items = parsed.success ? parsed.data.devices : [];
+    } catch {
+      this.items = [];
+    }
+    return this.list();
+  }
+
+  list(): StoredWirelessDevice[] {
+    return this.items.map((item) => ({ ...item }));
+  }
+
+  get(id: string): StoredWirelessDevice | undefined {
+    return this.items.find((item) => item.id === id);
+  }
+
+  async upsert(config: WirelessInstanceConfig): Promise<StoredWirelessDevice> {
+    const id = formatWirelessSerial(config.host, config.port);
+    const existing = this.items.find((item) => item.id === id);
+    const record: StoredWirelessDevice = {
+      ...config,
+      host: config.host.trim().toLowerCase(),
+      id,
+      createdAt: existing?.createdAt ?? toUtcIsoSecond(),
+    };
+    const next = [...this.items.filter((item) => item.id !== id), record];
+    await this.save(next);
+    this.items = next;
+    return record;
+  }
+
+  async remove(id: string): Promise<boolean> {
+    const next = this.items.filter((item) => item.id !== id);
+    if (next.length === this.items.length) return false;
+    await this.save(next);
+    this.items = next;
+    return true;
+  }
+
+  private async save(devices: StoredWirelessDevice[]): Promise<void> {
+    await mkdir(this.dataDir, { recursive: true });
+    await writeFileAtomic(this.filePath, `${JSON.stringify({ devices }, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  }
+}
+
+export interface AdbExecResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+/** Thin `execa`-backed ADB client with active `adb forward` persistence and cleanup. */
+export class AdbClient {
+  private readonly dataDir: string;
+  private readonly forwardsFile: string;
+  private readonly activeForwards = new Map<string, ForwardRecord>();
+  private cachedAdbPath: string | null = null;
+
+  constructor(dataDir: string) {
+    this.dataDir = dataDir;
+    this.forwardsFile = path.join(dataDir, "active-forwards.json");
+  }
+
+  async requireAdbPath(): Promise<string> {
+    if (this.cachedAdbPath && (await isExecutableFile(this.cachedAdbPath))) {
+      return this.cachedAdbPath;
+    }
+    const resolved = await resolveAdbPath();
+    if (!resolved) {
+      throw new UsbAndroidPluginError("ADB_NOT_FOUND", "Android platform-tools (adb) not found. Install Android SDK platform-tools or set ADB_PATH.", {
+        status: 503,
+      });
+    }
+    this.cachedAdbPath = resolved;
+    return resolved;
+  }
+
+  async exec(args: string[], opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<AdbExecResult> {
+    const adb = await this.requireAdbPath();
+    const res = await execa(adb, args, {
+      timeout: opts.timeoutMs ?? 6_000,
+      cancelSignal: opts.signal,
+      reject: false,
+      windowsHide: true,
+      encoding: "utf8",
+    });
+    if (res.isCanceled) {
+      const err = new Error(`adb ${args[0] ?? ""} aborted`);
+      err.name = "AbortError";
+      throw err;
+    }
+    return {
+      exitCode: res.exitCode ?? 1,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    };
+  }
+
+  async execBuffer(args: string[], opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<{
+    exitCode: number;
+    stdout: Uint8Array;
+    stderr: string;
+  }> {
+    const adb = await this.requireAdbPath();
+    const res = await execa(adb, args, {
+      timeout: opts.timeoutMs ?? 5_000,
+      cancelSignal: opts.signal,
+      reject: false,
+      windowsHide: true,
+      encoding: "buffer",
+    });
+    if (res.isCanceled) {
+      const err = new Error(`adb ${args[0] ?? ""} aborted`);
+      err.name = "AbortError";
+      throw err;
+    }
+    return {
+      exitCode: res.exitCode ?? 1,
+      stdout: res.stdout,
+      stderr: Buffer.from(res.stderr).toString("utf8"),
+    };
+  }
+
+  async execDevice(serial: string, args: string[], opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<AdbExecResult> {
+    return this.exec(["-s", serial, ...args], opts);
+  }
+
+  async listDevices(signal?: AbortSignal): Promise<AdbDiscoveredDevice[]> {
+    const adb = await resolveAdbPath();
+    if (!adb) return [];
+    this.cachedAdbPath = adb;
+    const res = await execa(adb, ["devices", "-l"], {
+      timeout: 4_000,
+      cancelSignal: signal,
+      reject: false,
+      windowsHide: true,
+      encoding: "utf8",
+    });
+    if (res.exitCode !== 0) {
+      throw new UsbAndroidPluginError("ADB_ERROR", res.stderr.trim() || "adb devices -l failed", { status: 500 });
+    }
+    return parseAdbDevices(res.stdout);
+  }
+
+  async connectWireless(serial: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<boolean> {
+    const timeoutMs = opts.timeoutMs ?? 4_000;
+    const res = await this.exec(["connect", serial], { timeoutMs, signal: opts.signal });
+    const outcome = classifyAdbConnectOutput(res.exitCode, `${res.stdout}\n${res.stderr}`);
+    if (outcome.kind === "connected" || outcome.kind === "already_connected") return true;
+    if (outcome.kind === "offline") {
+      await this.exec(["disconnect", serial], { timeoutMs: 2_500 }).catch(() => {});
+      const retry = await this.exec(["connect", serial], { timeoutMs, signal: opts.signal });
+      const retryOutcome = classifyAdbConnectOutput(retry.exitCode, `${retry.stdout}\n${retry.stderr}`);
+      return retryOutcome.kind === "connected" || retryOutcome.kind === "already_connected";
+    }
+    return false;
+  }
+
+  async disconnectWireless(serial: string): Promise<void> {
+    await this.exec(["disconnect", serial], { timeoutMs: 3_000 }).catch(() => {});
+  }
+
+  async pruneOfflineAndReconnect(serials: readonly string[], signal?: AbortSignal): Promise<void> {
+    const adb = await resolveAdbPath();
+    if (!adb) return;
+    this.cachedAdbPath = adb;
+    try {
+      const devices = await this.listDevices(signal);
+      for (const dev of devices) {
+        if (dev.kind === "wireless" && dev.state === "offline" && !isLoopbackHostname(parseWirelessHostPort(dev.serial)?.host ?? "")) {
+          await this.disconnectWireless(dev.serial);
+        }
+      }
+    } catch {
+      return;
+    }
+    for (const serial of serials) {
+      if (signal?.aborted) return;
+      const hp = parseWirelessHostPort(serial);
+      if (!hp || isLoopbackHostname(hp.host)) continue;
+      const probe = await this.execDevice(serial, ["shell", "true"], { timeoutMs: 2_000, signal }).catch(() => null);
+      if (probe?.exitCode === 0) continue;
+      await this.disconnectWireless(serial);
+      await this.connectWireless(serial, { timeoutMs: 4_000, signal }).catch(() => {});
+    }
+  }
+
+  async trackForward(serial: string, port: number): Promise<void> {
+    this.activeForwards.set(forwardKey(serial, port), { serial, port });
+    await this.persistForwards();
+  }
+
+  async removeForward(serial: string, port: number): Promise<void> {
+    this.activeForwards.delete(forwardKey(serial, port));
+    await this.execDevice(serial, ["forward", "--remove", `tcp:${port}`], { timeoutMs: 2_500 }).catch(() => {});
+    await this.persistForwards();
+  }
+
+  /** Reconciles any stale `adb forward` mappings persisted by a previous crashed run. */
+  async cleanupStaleForwards(): Promise<number> {
+    let records: ForwardRecord[] = [];
+    try {
+      const raw = await readFile(this.forwardsFile, "utf8");
+      const parsed = ForwardRecordListSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) records = parsed.data.forwards;
+    } catch {
+      return 0;
+    }
+    if (records.length === 0) return 0;
+    let removed = 0;
+    for (const rec of records) {
+      const res = await this.execDevice(rec.serial, ["forward", "--remove", `tcp:${rec.port}`], { timeoutMs: 2_000 }).catch(() => null);
+      if (res && res.exitCode === 0) removed += 1;
+    }
+    this.activeForwards.clear();
+    await this.persistForwards();
+    return removed;
+  }
+
+  async removeAllTrackedForwards(): Promise<void> {
+    const records = [...this.activeForwards.values()];
+    this.activeForwards.clear();
+    await Promise.allSettled(
+      records.map((rec) => this.execDevice(rec.serial, ["forward", "--remove", `tcp:${rec.port}`], { timeoutMs: 2_000 })),
+    );
+    await this.persistForwards().catch(() => {});
+  }
+
+  private async persistForwards(): Promise<void> {
+    try {
+      await mkdir(this.dataDir, { recursive: true });
+      const forwards = [...this.activeForwards.values()];
+      await writeFileAtomic(this.forwardsFile, `${JSON.stringify({ forwards })}\n`, { encoding: "utf8", mode: 0o600 });
+    } catch (err) {
+      void toErrorMessage(err);
+    }
+  }
+}
+
+function forwardKey(serial: string, port: number): string {
+  return `${serial}#${port}`;
+}

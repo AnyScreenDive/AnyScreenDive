@@ -1,0 +1,145 @@
+import { chmod, mkdir, readFile, rm, access } from "node:fs/promises";
+import path from "node:path";
+import writeFileAtomic from "write-file-atomic";
+
+export const errorMessage = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
+
+export const fileExists = (targetPath: string): Promise<boolean> =>
+  access(targetPath).then(
+    () => true,
+    () => false,
+  );
+
+export async function readJsonFile<T = unknown>(filePath: string): Promise<T | null> {
+  try {
+    return JSON.parse(await readFile(filePath, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeJsonAtomic(
+  filePath: string,
+  data: unknown,
+  mode = 0o600,
+): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  await writeFileAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`, {
+    encoding: "utf8",
+    mode,
+  });
+  if (process.platform !== "win32") {
+    await chmod(filePath, mode).catch(() => {});
+  }
+}
+
+export async function writeTextAtomic(
+  filePath: string,
+  content: string,
+  mode = 0o600,
+): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  await writeFileAtomic(filePath, content, { encoding: "utf8", mode });
+  if (process.platform !== "win32") {
+    await chmod(filePath, mode).catch(() => {});
+  }
+}
+
+export async function removeWithRetry(
+  targetPath: string,
+  delays: readonly number[] = [0, 80, 200, 400],
+): Promise<boolean> {
+  for (const delay of delays) {
+    if (delay > 0) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, delay);
+        timer.unref?.();
+      });
+    }
+    try {
+      await rm(targetPath, { recursive: true, force: true });
+      return true;
+    } catch (err: unknown) {
+      const code = (err as { code?: string }).code;
+      if (code !== "EBUSY" && code !== "EPERM") return false;
+    }
+  }
+  return false;
+}
+
+export function isLoopbackHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1";
+}
+
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function formatLoopbackHost(bindHost?: string | null): string {
+  const raw = !bindHost || bindHost === "0.0.0.0" || bindHost === "::" ? "127.0.0.1" : bindHost.trim();
+  return raw.includes(":") && !raw.startsWith("[") ? `[${raw}]` : raw;
+}
+
+export function normalizeNoProxyForNode(existing?: string): string {
+  const items = new Set(
+    (existing ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  items.add("127.0.0.1");
+  items.add("localhost");
+  items.add("::1");
+  return [...items].join(",");
+}
+
+export function sanitizeNoProxyForPython(existing?: string): string {
+  const items = new Set<string>();
+  for (const raw of (existing ?? "").split(",")) {
+    const token = raw.trim();
+    if (!token) continue;
+    items.add(token === "::1" ? "[::1]" : token);
+  }
+  items.add("127.0.0.1");
+  items.add("localhost");
+  items.add("[::1]");
+  return [...items].join(",");
+}
+
+export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export interface CoreLogger {
+  info(msg: string): void;
+  warn(msg: string): void;
+  error(msg: string): void;
+}
+
+export function createConsoleLogger(scope: string): CoreLogger {
+  return {
+    info: (msg) => console.log(`[${scope}] ${msg}`),
+    warn: (msg) => console.warn(`[${scope}] ${msg}`),
+    error: (msg) => console.error(`[${scope}] ${msg}`),
+  };
+}

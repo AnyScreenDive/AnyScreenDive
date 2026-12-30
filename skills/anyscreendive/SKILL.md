@@ -1,0 +1,84 @@
+---
+name: anyscreendive
+description: "Control AnyScreenDive devices (USB Android, managed Chrome CDP, VNC remote desktops, and OSP v1 plugins) via the anyscreendive/asd CLI: list/add/remove devices, run non-interactive AI tasks, manage sessions and plugins, check status, and open the workbench UI."
+license: MIT
+metadata:
+  requires:
+    bins: ["anyscreendive"]
+---
+
+# anyscreendive
+
+CLI entrypoint (`anyscreendive` or alias `asd`) for the headless AnyScreenDive Node 24 Core daemon and Skydive automation engine.
+
+## 1. Defaults, Daemon & Interaction Modes
+
+- Default port: `19627` (dev: `19628`), config dir: `~/.config/anyscreendive`.
+- Overrides: `ANYSCREENDIVE_APP_NAME`, `ANYSCREENDIVE_PORT`, `ANYSCREENDIVE_DATA_DIR`, `ANYSCREENDIVE_CONFIG_DIR`.
+- First CLI invocation reuses or starts the matching Core daemon automatically.
+- Interaction mode:
+  - Web Workbench UI runs with `interactionMode: "interactive"` (supports inline `ask_user` prompts).
+  - CLI (`task run`) and `POST /api/v1/tasks` always run with `interactionMode: "non_interactive"` and never block waiting for a GUI prompt.
+
+## 2. Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (`ok: true`, `outcome: "pass"` for tasks) |
+| `1` | Failure, `inconclusive` verdict (`outcome: "inconclusive"`, never treated as pass), `DEVICE_BUSY`, or runtime error |
+| `2` | Invalid arguments or configuration error |
+| `3` | `needs_input` (`status: "needs_input"`, `ok: false`); JSON includes `status`, `sessionId`, and `pendingQuestion` |
+
+## 3. Devices (`devices`)
+
+Device addresses use two segments (`<pluginId>` and `<deviceId>`) so IDs containing colons (such as wireless ADB endpoints) remain unambiguous.
+
+```bash
+anyscreendive devices list --json
+anyscreendive devices add --plugin <PLUGIN_ID> --config-json '{"name":"Desktop","host":"example.local","port":5900}' --json
+anyscreendive devices remove --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
+```
+
+## 4. AI Tasks (`task`)
+
+```bash
+anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --prompt "Verify home page loads" --timeout 900 --json
+anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --prompt-file ./case.txt --async --json
+anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --session-id <SESSION_ID> --answer "value" --json
+anyscreendive task status --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
+anyscreendive task stop --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
+```
+
+- Always pass `--json` for structured automation output on `stdout` (progress logs stream to `stderr`).
+- On exit code `3`, read `pendingQuestion` and resume with `--session-id <SESSION_ID> --answer <TEXT>` (or `--answer-file <PATH>`).
+- Do not blindly retry tasks when `hasWriteAction` is `true` or after a `504` `outcomeUnknown: true` timeout.
+
+## 5. Sessions (`sessions`)
+
+```bash
+anyscreendive sessions list --limit 20 --json
+anyscreendive sessions show <SESSION_ID> --json
+anyscreendive sessions export <SESSION_ID> --out ./session.md --json
+anyscreendive sessions rename <SESSION_ID> --title "Regression run" --json
+anyscreendive sessions delete <SESSION_ID> --json
+```
+
+## 6. Plugins (`plugins`)
+
+```bash
+anyscreendive plugins list --json
+anyscreendive plugins register --id <PLUGIN_ID> --name "My Plugin" --base-url http://127.0.0.1:19700 --json
+anyscreendive plugins remove <PLUGIN_ID> --json
+```
+
+- Runtime registration enforces `ospVersion: "1"`, rejects `mode`/`command`, and restricts `baseUrl` to loopback unless allowlisted in `settings.json` (`allowedRemotePluginHosts`).
+
+## 7. Open Workbench & Status (`open`, `status`)
+
+```bash
+anyscreendive open --json
+anyscreendive open --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
+anyscreendive status --json
+```
+
+- `asd` is a drop-in alias for `anyscreendive` across all commands above.

@@ -1,0 +1,9 @@
+{
+  "ospVersion": "1",
+  "id": "vnc-remote-desktop",
+  "name": "VNC Remote Desktop",
+  "version": "1.0.0",
+  "mode": "in-process",
+  "entry": "./dist/index.mjs",
+  "skillsDir": "./skills"
+}

@@ -1,0 +1,502 @@
+/**
+ * Skydive Python subprocess runner (`skydive/.venv/bin/python -m skydive_ext`, fallback `python3`).
+ * Enforces `stdio[0]="pipe"` + `ANYSCREENDIVE_PARENT_WATCHDOG=1`, Python-safe `NO_PROXY` (`[::1]`),
+ * disk space gate (`DISK_LOW`), child-registry registration, bounded <=3.5s shutdown flush,
+ * and post-run quota eviction (keeping active run directories untouched).
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { execa } from "execa";
+import treeKill from "tree-kill";
+import {
+  CORE_ERROR_CODES,
+  PARENT_WATCHDOG_ENV,
+  type CoreErrorCode,
+  type DeviceId,
+  type GenerationId,
+  type PluginId,
+  type RunOutcome,
+  type SkydiveDialect,
+  type SkydiveRunStatus,
+} from "@anyscreendive/protocol";
+import { sanitizeNoProxyForPython } from "../shared/utils.ts";
+import { EventsJsonlTailer } from "./events-tail.ts";
+import {
+  applySkydiveEvent,
+  countInconclusiveStages,
+  createInitialRunCard,
+  isRunStatusTerminal,
+  resolveRunStatus,
+  runStatusOutcome,
+  type SkydiveProgressUpdate,
+  type SkydiveRunCardState,
+  type SkydiveVisualCue,
+} from "./live-reducer.ts";
+import {
+  checkDiskSpace,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_RUNS,
+  DEFAULT_MIN_FREE_BYTES,
+  evictOldRuns,
+} from "./report-history.ts";
+
+export const SHUTDOWN_FLUSH_GRACE_MS = 3_500;
+
+export interface SkydiveChildRegistration {
+  readonly kind: "skydive";
+  readonly pid: number;
+  readonly pgid?: number;
+  readonly startToken: string;
+  readonly cmdHash: string;
+}
+
+export interface SkydiveChildRegistryHook {
+  register(entry: SkydiveChildRegistration): Promise<void> | void;
+  unregister(pid: number): Promise<void> | void;
+  probeStartToken?(pid: number): Promise<string>;
+}
+
+export interface SkydiveLlmConfig {
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey?: string | null;
+  readonly dialect?: SkydiveDialect;
+  readonly statefulKvCache?: boolean;
+  readonly strongBaseUrl?: string;
+  readonly strongModel?: string;
+  readonly strongApiKey?: string | null;
+}
+
+export interface SkydiveRunRequest {
+  readonly runId?: string;
+  readonly prompt: string;
+  readonly runsDir: string;
+  readonly repoRoot?: string;
+  readonly pythonPath?: string;
+  readonly ospBaseUrl: string;
+  readonly ospToken?: string;
+  readonly pluginId: PluginId;
+  readonly deviceId: DeviceId;
+  readonly platform: string;
+  readonly targetGeneration?: GenerationId;
+  readonly maxWallSec?: number;
+  readonly maxSteps?: number;
+  readonly hasWriteAction?: boolean;
+  readonly noSidecarAudit?: boolean;
+  readonly saveVideo?: boolean;
+  readonly llm: SkydiveLlmConfig;
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>;
+  readonly minFreeBytes?: number;
+  readonly maxRuns?: number;
+  readonly maxBytes?: number;
+  readonly activeDirs?: ReadonlySet<string>;
+  readonly childRegistry?: SkydiveChildRegistryHook;
+  readonly pollIntervalMs?: number;
+  readonly signal?: AbortSignal;
+  readonly onCardUpdate?: (card: SkydiveRunCardState) => void;
+  readonly onProgress?: (update: SkydiveProgressUpdate) => void;
+  readonly onVisualCue?: (cue: SkydiveVisualCue) => void;
+  readonly getStreamDimensions?: () => { width: number; height: number } | null;
+}
+
+export interface SkydiveRunResult {
+  readonly ok: boolean;
+  readonly errorCode?: CoreErrorCode;
+  readonly runId: string;
+  readonly status: SkydiveRunStatus;
+  readonly outcome: RunOutcome;
+  readonly inconclusiveCount: number;
+  readonly hasWriteAction: boolean;
+  readonly stagesPassed: number;
+  readonly totalStages: number;
+  readonly wallSec: number;
+  readonly exitCode: number | null;
+  readonly error: string | null;
+  readonly runDirectoryPath: string;
+  readonly hasVideo: boolean;
+  readonly card: SkydiveRunCardState;
+}
+
+const activeRunDirs = new Set<string>();
+
+function computeCmdHash(args: readonly string[]): string {
+  return createHash("sha256").update(args.join(" "), "utf8").digest("hex").slice(0, 16);
+}
+
+async function isExecutable(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveSkydivePython(
+  explicitPath?: string,
+  repoRoot?: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
+  if (explicitPath?.trim()) return explicitPath.trim();
+  if (repoRoot) {
+    const venvPython =
+      platform === "win32"
+        ? path.join(repoRoot, "skydive", ".venv", "Scripts", "python.exe")
+        : path.join(repoRoot, "skydive", ".venv", "bin", "python");
+    if (await isExecutable(venvPython)) return venvPython;
+  }
+  return platform === "win32" ? "python" : "python3";
+}
+
+export function buildSkydiveCliArgs(req: SkydiveRunRequest, _goalFile: string, runId: string): string[] {
+  const args = [
+    "-m",
+    "skydive_ext",
+    "run",
+    "--platform",
+    req.platform,
+    "--osp-url",
+    req.ospBaseUrl,
+    "--plugin-id",
+    req.pluginId,
+    "--device-id",
+    req.deviceId,
+    "--goal",
+    req.prompt,
+    "--runs-dir",
+    req.runsDir,
+    "--run-id",
+    runId,
+    "--max-wall-sec",
+    String(req.maxWallSec ?? 600),
+    "--max-steps",
+    String(req.maxSteps ?? 25),
+    "--dialect",
+    req.llm.dialect ?? "deepseek",
+    "--base-url",
+    req.llm.baseUrl,
+    "--model",
+    req.llm.model,
+  ];
+  if (req.ospToken) args.push("--core-token-env", "ANYSCREENDIVE_CORE_TOKEN");
+  if (req.saveVideo !== false) args.push("--save-video");
+  if (req.hasWriteAction) args.push("--has-write-action");
+  if (req.noSidecarAudit) args.push("--no-audit");
+  if (req.llm.statefulKvCache === true) args.push("--stateful-kv");
+  return args;
+}
+
+export function buildSkydiveEnv(req: SkydiveRunRequest): Record<string, string> {
+  const base = req.baseEnv ?? process.env;
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (typeof v === "string") env[k] = v;
+  }
+  const existingNoProxy = env.NO_PROXY ?? env.no_proxy ?? "";
+  const safeNoProxy = sanitizeNoProxyForPython(existingNoProxy);
+  env.NO_PROXY = safeNoProxy;
+  env.no_proxy = safeNoProxy;
+  env[PARENT_WATCHDOG_ENV] = "1";
+  env.PYTHONUTF8 = "1";
+  env.PYTHONDONTWRITEBYTECODE = "1";
+  if (req.ospToken) {
+    env.ANYSCREENDIVE_OSP_TOKEN = req.ospToken;
+    env.ANYSCREENDIVE_CORE_TOKEN = req.ospToken;
+  }
+  if (req.llm.apiKey) env.ANYSCREENDIVE_LLM_API_KEY = req.llm.apiKey;
+  if (req.llm.strongBaseUrl) env.SKYDIVE_STRONG_BASE_URL = req.llm.strongBaseUrl;
+  if (req.llm.strongModel) env.SKYDIVE_STRONG_MODEL = req.llm.strongModel;
+  if (req.llm.strongApiKey) env.SKYDIVE_STRONG_API_KEY = req.llm.strongApiKey;
+  return env;
+}
+
+function killTreeAsync(pid: number, signal: NodeJS.Signals): Promise<void> {
+  return new Promise((resolve) => {
+    treeKill(pid, signal, () => resolve());
+  });
+}
+
+async function stopChildGracefully(opts: {
+  pid: number | undefined;
+  pgid: number | undefined;
+  stdin: NodeJS.WritableStream | null | undefined;
+  exitPromise: Promise<unknown>;
+  graceMs?: number;
+}): Promise<void> {
+  const graceMs = opts.graceMs ?? SHUTDOWN_FLUSH_GRACE_MS;
+  try {
+    if (opts.stdin && !("destroyed" in opts.stdin && opts.stdin.destroyed)) {
+      opts.stdin.end();
+    }
+  } catch {
+    // ignore broken pipe
+  }
+  if (!opts.pid || opts.pid <= 1) return;
+
+  const waitExit = async (ms: number): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        opts.exitPromise.then(() => true, () => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), ms);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  if (await waitExit(graceMs)) return;
+
+  if (process.platform !== "win32" && opts.pgid && opts.pgid > 1 && opts.pgid !== process.pid) {
+    try {
+      process.kill(-opts.pgid, "SIGTERM");
+    } catch {
+      await killTreeAsync(opts.pid, "SIGTERM");
+    }
+  } else {
+    await killTreeAsync(opts.pid, "SIGTERM");
+  }
+  if (await waitExit(800)) return;
+
+  if (process.platform !== "win32" && opts.pgid && opts.pgid > 1 && opts.pgid !== process.pid) {
+    try {
+      process.kill(-opts.pgid, "SIGKILL");
+    } catch {
+      await killTreeAsync(opts.pid, "SIGKILL");
+    }
+  } else {
+    await killTreeAsync(opts.pid, "SIGKILL");
+  }
+}
+
+async function readSummaryMetadata(runDir: string): Promise<{
+  outcome: string | null;
+  hasWriteAction: boolean;
+  inconclusiveCount: number | null;
+  wallSec: number | null;
+  recordingPath: string | null;
+}> {
+  try {
+    const raw = await readFile(path.join(runDir, "summary.json"), "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const wallSec =
+      typeof parsed.wall_sec === "number"
+        ? parsed.wall_sec
+        : typeof parsed.wall_ms === "number"
+          ? parsed.wall_ms / 1000
+          : null;
+    const recordingPath =
+      typeof parsed.recording_path === "string" && parsed.recording_path.trim()
+        ? parsed.recording_path.trim()
+        : null;
+    return {
+      outcome: typeof parsed.outcome === "string" ? parsed.outcome : null,
+      hasWriteAction: parsed.has_write_action === true || parsed.hasWriteAction === true,
+      inconclusiveCount:
+        typeof parsed.inconclusive_count === "number" ? Math.trunc(parsed.inconclusive_count) : null,
+      wallSec,
+      recordingPath,
+    };
+  } catch {
+    return { outcome: null, hasWriteAction: false, inconclusiveCount: null, wallSec: null, recordingPath: null };
+  }
+}
+
+async function hasNonEmptyFile(filePath: string, minBytes = 1024): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    return info.isFile() && info.size >= minBytes;
+  } catch {
+    return false;
+  }
+}
+
+export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRunResult> {
+  const runId = req.runId?.trim() || `run-${Date.now()}-${randomUUID().slice(0, 8)}`;
+  const runDir = path.resolve(req.runsDir, runId);
+  const startedAtMs = Date.now();
+  const card = createInitialRunCard({
+    runId,
+    title: req.prompt.slice(0, 80),
+    runDirectoryPath: runDir,
+    startedAtMs,
+    hasWriteAction: req.hasWriteAction,
+  });
+
+  const buildResult = (exitCode: number | null, errorCode?: CoreErrorCode): SkydiveRunResult => ({
+    ok: card.status === "passed",
+    ...(errorCode ? { errorCode } : {}),
+    runId: card.runId,
+    status: card.status,
+    outcome: runStatusOutcome(card.status) ?? "fail",
+    inconclusiveCount: countInconclusiveStages(card),
+    hasWriteAction: card.hasWriteAction,
+    stagesPassed: card.stagesPassed,
+    totalStages: card.totalStages,
+    wallSec: card.wallSec ?? Math.max(0, (Date.now() - startedAtMs) / 1000),
+    exitCode,
+    error: card.errorText ?? null,
+    runDirectoryPath: card.runDirectoryPath,
+    hasVideo: card.hasVideo,
+    card,
+  });
+
+  if (req.signal?.aborted) {
+    card.status = "interrupted";
+    card.errorText = "Cancelled before start";
+    card.wallSec = 0;
+    req.onCardUpdate?.(card);
+    return buildResult(null);
+  }
+
+  await mkdir(runDir, { recursive: true });
+  const diskCheck = await checkDiskSpace(runDir, req.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES);
+  if (!diskCheck.ok) {
+    card.status = "failed";
+    card.errorText = `Insufficient disk space (${diskCheck.freeBytes} bytes free)`;
+    card.wallSec = 0;
+    req.onCardUpdate?.(card);
+    return buildResult(null, CORE_ERROR_CODES.DISK_LOW);
+  }
+
+  activeRunDirs.add(runDir);
+  let childPid: number | undefined;
+  let tailer: EventsJsonlTailer | null = null;
+  let stopPromise: Promise<void> | null = null;
+  let aborted = false;
+  const stderrChunks: string[] = [];
+
+  try {
+    const goalFile = path.join(runDir, "goal.txt");
+    await writeFile(goalFile, req.prompt, "utf8");
+    const pythonPath = await resolveSkydivePython(req.pythonPath, req.repoRoot);
+    const args = buildSkydiveCliArgs(req, goalFile, runId);
+    const env = buildSkydiveEnv(req);
+
+    tailer = new EventsJsonlTailer({
+      filePath: path.join(runDir, "events.jsonl"),
+      pollIntervalMs: req.pollIntervalMs ?? 100,
+      onBatch: (events) => {
+        for (const ev of events) {
+          applySkydiveEvent(card, ev, {
+            onProgress: req.onProgress,
+            onVisualCue: req.onVisualCue,
+            getStreamDimensions: req.getStreamDimensions,
+          });
+        }
+        req.onCardUpdate?.(card);
+      },
+    });
+
+    const subprocess = execa(pythonPath, args, {
+      env,
+      cwd: req.repoRoot ? path.join(req.repoRoot, "skydive") : undefined,
+      stdio: ["pipe", "ignore", "pipe"],
+      detached: process.platform !== "win32",
+      reject: false,
+      buffer: false,
+    });
+
+    childPid = subprocess.pid;
+    const pgid = process.platform !== "win32" ? subprocess.pid : undefined;
+    subprocess.stdin?.on("error", () => {});
+    subprocess.stderr?.setEncoding("utf8");
+    subprocess.stderr?.on("data", (chunk: string) => {
+      stderrChunks.push(chunk);
+      if (stderrChunks.length > 64) stderrChunks.shift();
+    });
+
+    if (childPid && req.childRegistry) {
+      const startToken = req.childRegistry.probeStartToken
+        ? await req.childRegistry.probeStartToken(childPid)
+        : String(startedAtMs);
+      await req.childRegistry.register({
+        kind: "skydive",
+        pid: childPid,
+        ...(pgid ? { pgid } : {}),
+        startToken,
+        cmdHash: computeCmdHash([pythonPath, ...args]),
+      });
+    }
+
+    const triggerStop = () => {
+      if (stopPromise) return;
+      aborted = true;
+      stopPromise = stopChildGracefully({
+        pid: childPid,
+        pgid,
+        stdin: subprocess.stdin,
+        exitPromise: subprocess,
+        graceMs: SHUTDOWN_FLUSH_GRACE_MS,
+      });
+    };
+
+    if (req.signal?.aborted) triggerStop();
+    else req.signal?.addEventListener("abort", triggerStop, { once: true });
+
+    tailer.start();
+    req.onCardUpdate?.(card);
+
+    const exitResult = await subprocess;
+    req.signal?.removeEventListener("abort", triggerStop);
+    if (stopPromise) await stopPromise;
+    await tailer.stop({ flushRemainder: true });
+
+    const meta = await readSummaryMetadata(runDir);
+    if (meta.wallSec !== null && card.wallSec === null) card.wallSec = meta.wallSec;
+    if (meta.hasWriteAction) card.hasWriteAction = true;
+    if (meta.inconclusiveCount !== null) {
+      card.reportedInconclusiveCount = Math.max(card.reportedInconclusiveCount ?? 0, meta.inconclusiveCount);
+    }
+
+    if (aborted && card.status !== "passed") {
+      card.status = "interrupted";
+      card.errorText ||= "Run interrupted by abort signal";
+    } else if (!isRunStatusTerminal(card.status)) {
+      card.status = resolveRunStatus({
+        ok: exitResult.exitCode === 0,
+        rawOutcome: meta.outcome,
+        reportedInconclusiveCount: card.reportedInconclusiveCount,
+        stages: card.stages,
+        fatalError: card.errorText,
+      });
+      if (card.status === "failed" && !card.errorText) {
+        const stderrTail = stderrChunks.join("").trim().split("\n").slice(-3).join(" | ");
+        if (stderrTail) card.errorText = stderrTail;
+      }
+    }
+
+    const videoRel = meta.recordingPath ?? "recording.mp4";
+    const resolvedVideo = path.resolve(runDir, videoRel);
+    const isInsideRun = resolvedVideo.startsWith(`${runDir}${path.sep}`);
+    card.hasVideo = isInsideRun ? await hasNonEmptyFile(resolvedVideo, 1) : false;
+    card.wallSec ??= Math.max(0, (Date.now() - startedAtMs) / 1000);
+    card.outcome = runStatusOutcome(card.status);
+    req.onCardUpdate?.(card);
+    return buildResult(exitResult.exitCode ?? null);
+  } catch (err) {
+    card.status = "failed";
+    card.errorText = err instanceof Error ? err.message : String(err);
+    card.wallSec = Math.max(0, (Date.now() - startedAtMs) / 1000);
+    req.onCardUpdate?.(card);
+    return buildResult(null);
+  } finally {
+    if (tailer?.isRunning) await tailer.stop({ flushRemainder: true }).catch(() => {});
+    if (childPid && req.childRegistry) {
+      await Promise.resolve(req.childRegistry.unregister(childPid)).catch(() => {});
+    }
+    activeRunDirs.delete(runDir);
+    const mergedActive = new Set<string>([...activeRunDirs, ...(req.activeDirs ?? [])]);
+    await evictOldRuns({
+      runsDir: req.runsDir,
+      maxRuns: req.maxRuns ?? DEFAULT_MAX_RUNS,
+      maxBytes: req.maxBytes ?? DEFAULT_MAX_BYTES,
+      activeDirs: mergedActive,
+    }).catch(() => {});
+  }
+}

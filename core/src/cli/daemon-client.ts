@@ -1,0 +1,341 @@
+import { spawn } from "node:child_process";
+import fsSync from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  APP_CONTROL_TOKEN_HEADER,
+  CoreHealthResponseSchema,
+  type BuildChannel,
+  type CoreEndpointInfo,
+  type CoreHealthResponse,
+} from "@anyscreendive/protocol";
+import { readAppControl, resolveRepoRoot } from "../config/paths.ts";
+import { abortableDelay, formatLoopbackHost } from "../shared/utils.ts";
+import { EXIT_ERROR, CliExitError } from "./cli-io.ts";
+
+export interface DaemonClientOptions {
+  readonly dataDir: string;
+  readonly configDir: string;
+  readonly channel: BuildChannel;
+  readonly preferredPort: number;
+  readonly ephemeral: boolean;
+  readonly expectedCoreVersion: string;
+  readonly expectedCoreBuild: string;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface RequestJsonOptions {
+  readonly query?: Record<string, string | number | undefined>;
+  readonly body?: unknown;
+  readonly timeoutMs?: number;
+  readonly autoLaunch?: boolean;
+  readonly allowErrorPayload?: boolean;
+}
+
+interface HttpResult {
+  readonly status: number;
+  readonly body: string;
+}
+
+const OLD_CORE_WAIT_MS = 10_000;
+const NEW_CORE_READY_MS = 15_000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function parseJsonSafe(raw: string): unknown {
+  if (!raw.trim()) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function loopbackHttpRequest(opts: {
+  readonly host: string;
+  readonly port: number;
+  readonly method: string;
+  readonly path: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+  readonly timeoutMs: number;
+}): Promise<HttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: opts.host,
+        port: opts.port,
+        method: opts.method,
+        path: opts.path,
+        headers: {
+          Connection: "close",
+          ...opts.headers,
+          ...(opts.body !== undefined ? { "Content-Length": String(Buffer.byteLength(opts.body)) } : {}),
+        },
+        timeout: opts.timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error(`Loopback request timed out after ${opts.timeoutMs}ms`));
+    });
+    req.on("error", reject);
+    if (opts.body !== undefined) req.write(opts.body);
+    req.end();
+  });
+}
+
+function resolveCoreEntryCommand(): { command: string; args: string[] } {
+  const selfDir = path.dirname(fileURLToPath(import.meta.url));
+  const distCandidate = path.join(selfDir, "core.mjs");
+  if (fsSync.existsSync(distCandidate)) {
+    return { command: process.execPath, args: [distCandidate] };
+  }
+  const repoRoot = resolveRepoRoot(import.meta.url);
+  const builtCore = path.join(repoRoot, "core", "dist", "core.mjs");
+  if (fsSync.existsSync(builtCore)) {
+    return { command: process.execPath, args: [builtCore] };
+  }
+  const srcCore = path.join(repoRoot, "core", "src", "server", "index.ts");
+  return { command: process.execPath, args: ["--experimental-strip-types", srcCore] };
+}
+
+export class DaemonClient {
+  readonly appControlFile: string;
+  private readonly opts: DaemonClientOptions;
+
+  constructor(opts: DaemonClientOptions) {
+    this.opts = opts;
+    this.appControlFile = path.join(opts.dataDir, "app-control.json");
+  }
+
+  async readControlFile(): Promise<CoreEndpointInfo | null> {
+    return readAppControl(this.appControlFile);
+  }
+
+  async fetchHealth(ep: Pick<CoreEndpointInfo, "bindHost" | "port">): Promise<CoreHealthResponse | null> {
+    try {
+      const res = await loopbackHttpRequest({
+        host: formatLoopbackHost(ep.bindHost),
+        port: ep.port,
+        method: "GET",
+        path: "/api/v1/health",
+        timeoutMs: 1_500,
+      });
+      if (res.status !== 200) return null;
+      const parsed = CoreHealthResponseSchema.safeParse(parseJsonSafe(res.body));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private matchesVersion(health: CoreHealthResponse): boolean {
+    const versionOk = !this.opts.expectedCoreVersion || health.coreVersion === this.opts.expectedCoreVersion;
+    const buildOk = !this.opts.expectedCoreBuild || health.coreBuild === this.opts.expectedCoreBuild;
+    return versionOk && buildOk && health.channel === this.opts.channel;
+  }
+
+  async discoverRunningCore(): Promise<{ endpoint: CoreEndpointInfo; health: CoreHealthResponse; versionMatch: boolean } | null> {
+    const ep = await this.readControlFile();
+    if (!ep || !isProcessAlive(ep.pid)) return null;
+    const health = await this.fetchHealth(ep);
+    if (!health || health.pid !== ep.pid) return null;
+    return {
+      endpoint: ep,
+      health,
+      versionMatch: this.matchesVersion(health),
+    };
+  }
+
+  private async waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isProcessAlive(pid)) return true;
+      await abortableDelay(100);
+    }
+    return !isProcessAlive(pid);
+  }
+
+  private async stopRunningCore(ep: CoreEndpointInfo): Promise<boolean> {
+    await loopbackHttpRequest({
+      host: formatLoopbackHost(ep.bindHost),
+      port: ep.port,
+      method: "POST",
+      path: "/api/v1/core/shutdown",
+      headers: {
+        Authorization: `Bearer ${ep.token}`,
+        [APP_CONTROL_TOKEN_HEADER]: ep.token,
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      body: "{}",
+      timeoutMs: 3_000,
+    }).catch(() => null);
+
+    if (await this.waitForExit(ep.pid, OLD_CORE_WAIT_MS)) return true;
+    try {
+      process.kill(ep.pid, "SIGTERM");
+    } catch {
+      return !isProcessAlive(ep.pid);
+    }
+    return this.waitForExit(ep.pid, 2_000);
+  }
+
+  private spawnDaemon(): void {
+    const entry = resolveCoreEntryCommand();
+    let logFd: number | null = null;
+    try {
+      fsSync.mkdirSync(this.opts.dataDir, { recursive: true, mode: 0o700 });
+      const logPath = path.join(this.opts.dataDir, "core-daemon.log");
+      if (fsSync.existsSync(logPath) && fsSync.statSync(logPath).size > 2 * 1024 * 1024) {
+        fsSync.truncateSync(logPath, 0);
+      }
+      logFd = fsSync.openSync(logPath, "a");
+    } catch {
+      logFd = null;
+    }
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...(this.opts.env ?? process.env),
+      ANYSCREENDIVE_CHANNEL: this.opts.channel,
+      ANYSCREENDIVE_DATA_DIR: this.opts.dataDir,
+      ANYSCREENDIVE_CONFIG_DIR: this.opts.configDir,
+      ...(this.opts.preferredPort >= 0 ? { ANYSCREENDIVE_PORT: String(this.opts.preferredPort) } : {}),
+    };
+    const child = spawn(entry.command, entry.args, {
+      detached: true,
+      stdio: logFd !== null ? ["ignore", logFd, logFd] : "ignore",
+      env: childEnv,
+    });
+    child.unref();
+    if (logFd !== null) {
+      try {
+        fsSync.closeSync(logFd);
+      } catch {
+        // Ignore close error on detached fd.
+      }
+    }
+  }
+
+  async ensureCoreRunning(opts: { readonly allowSpawn?: boolean } = {}): Promise<CoreEndpointInfo> {
+    const discovered = await this.discoverRunningCore();
+    if (discovered?.versionMatch) return discovered.endpoint;
+
+    if (this.opts.ephemeral || opts.allowSpawn === false) {
+      throw new CliExitError(EXIT_ERROR, "AnyScreenDive Core is not running.");
+    }
+
+    // If an older/mismatched Core holds the same dataDir/port, shut it down cleanly and wait <= 10s.
+    // Never fall back to a random port sharing the same dataDir.
+    if (discovered && !discovered.versionMatch) {
+      const stopped = await this.stopRunningCore(discovered.endpoint);
+      if (!stopped) {
+        throw new CliExitError(
+          EXIT_ERROR,
+          `Existing Core (pid=${discovered.endpoint.pid}, v${discovered.health.coreVersion}) did not exit within 10s.`,
+        );
+      }
+    }
+
+    this.spawnDaemon();
+    const deadline = Date.now() + NEW_CORE_READY_MS;
+    while (Date.now() < deadline) {
+      const ready = await this.discoverRunningCore();
+      if (ready?.versionMatch) return ready.endpoint;
+      await abortableDelay(150);
+    }
+    throw new CliExitError(EXIT_ERROR, "AnyScreenDive Core did not become ready within 15s.");
+  }
+
+  async requestJsonWithStatus<T>(
+    method: string,
+    pathname: string,
+    opts: RequestJsonOptions = {},
+  ): Promise<{ status: number; data: T }> {
+    const ep =
+      opts.autoLaunch === false
+        ? (await this.discoverRunningCore())?.endpoint
+        : await this.ensureCoreRunning();
+    if (!ep) {
+      throw new CliExitError(EXIT_ERROR, "AnyScreenDive Core is not running.");
+    }
+
+    const sp = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts.query ?? {})) {
+      if (v !== undefined && v !== "") sp.set(k, String(v));
+    }
+    const fullPath = sp.size > 0 ? `${pathname}?${sp.toString()}` : pathname;
+    const serialized = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${ep.token}`,
+      [APP_CONTROL_TOKEN_HEADER]: ep.token,
+      ...(serialized !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : {}),
+    };
+
+    const res = await loopbackHttpRequest({
+      host: formatLoopbackHost(ep.bindHost),
+      port: ep.port,
+      method,
+      path: fullPath,
+      headers,
+      body: serialized,
+      timeoutMs: opts.timeoutMs ?? 20_000,
+    });
+    const parsed = parseJsonSafe(res.body);
+    if (parsed !== null && ((res.status >= 200 && res.status < 300) || opts.allowErrorPayload)) {
+      return { status: res.status, data: parsed as T };
+    }
+    const errObj =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    if (typeof errObj?.error === "string" && errObj.error.trim()) {
+      const codePrefix =
+        typeof errObj.errorCode === "string" && errObj.errorCode ? `[${errObj.errorCode}] ` : "";
+      throw new CliExitError(EXIT_ERROR, `${codePrefix}${errObj.error}`);
+    }
+    throw new CliExitError(EXIT_ERROR, `Core HTTP ${res.status}${res.body.trim() ? `: ${res.body.trim()}` : ""}`);
+  }
+
+  async requestJson<T>(method: string, pathname: string, opts: RequestJsonOptions = {}): Promise<T> {
+    return (await this.requestJsonWithStatus<T>(method, pathname, opts)).data;
+  }
+
+  async createBootstrapUrl(redirectTo = "/"): Promise<{ url: string; ticket: string; port: number }> {
+    const ep = await this.ensureCoreRunning();
+    const resp = await this.requestJson<{ ticket?: string; bootstrapPath?: string }>(
+      "POST",
+      "/api/v1/auth/ticket",
+      { body: { redirectTo }, autoLaunch: false },
+    );
+    const ticket = resp.ticket?.trim();
+    if (!ticket) {
+      throw new CliExitError(EXIT_ERROR, "Failed to obtain bootstrap ticket from Core.");
+    }
+    const tail = resp.bootstrapPath || `/auth/bootstrap?ticket=${encodeURIComponent(ticket)}`;
+    return {
+      url: `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}${tail}`,
+      ticket,
+      port: ep.port,
+    };
+  }
+}

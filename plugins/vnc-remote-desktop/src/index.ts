@@ -1,0 +1,643 @@
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  type CreateInProcessPlugin,
+  decodeBinaryKeyPacket,
+  decodeBinaryScrollPacket,
+  decodeBinaryTouchPacket,
+  type DeviceDTO,
+  type DeviceId,
+  type DeviceInputEvent,
+  type DeviceInputResponse,
+  type DeviceLeaseRequest,
+  type DeviceLeaseResponse,
+  type DeviceScreenshotResponse,
+  type GenerationId,
+  type InProcessPluginContext,
+  type InstanceConfig,
+  OSP_FEATURES,
+  OSP_VERSION,
+  type OspCallOptions,
+  type OspDevicePlugin,
+  type OspManifest,
+  type OspStreamSession,
+  type OspStreamSink,
+  parseDeviceId,
+  parseGenerationId,
+  parsePluginId,
+  toIsoTimestampUtc,
+  type ToolCallRequest,
+  type ToolCallResponse,
+  type ToolkitSpec,
+  validateInstanceConfig,
+} from "@anyscreendive/protocol";
+import writeFileAtomic from "write-file-atomic";
+import { z } from "zod";
+import { DirtyRectStream } from "./dirty-rect-stream.ts";
+import { isLoopbackHost, RfbClient } from "./rfb-client.ts";
+import { executeVncTool, VNC_TOOLKIT_ID, VNC_TOOLKIT_MANIFEST } from "./tools.ts";
+
+const PLUGIN_ID = parsePluginId("vnc-remote-desktop");
+const PLUGIN_VERSION = "1.0.0";
+const READY_WAIT_TIMEOUT_MS = 2_500;
+const INITIAL_GENERATION = parseGenerationId(1);
+const SKILLS_DIR = fileURLToPath(new URL("../skills", import.meta.url));
+
+const INSTANCE_CONFIG_SCHEMA: InstanceConfig = {
+  type: "object",
+  required: ["name", "host", "port"],
+  properties: {
+    name: { type: "string", title: "Display Name", minLength: 1, maxLength: 120 },
+    host: { type: "string", format: "hostname", title: "VNC Host" },
+    port: { type: "number", default: 5900, minimum: 1, maximum: 65535, title: "TCP Port" },
+    password: {
+      type: "string",
+      format: "secret",
+      title: "VNC Password",
+      "x-envAlternative": "passwordEnv",
+    },
+    viewOnly: { type: "boolean", default: false, title: "View Only" },
+    securityHint: {
+      type: "string",
+      title: "Security Hint (e.g. ssh-tunnel)",
+      maxLength: 120,
+    },
+  },
+};
+
+const StoredInstanceSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  host: z.string().min(1),
+  port: z.number().int().min(1).max(65535),
+  hasPasswordSecret: z.boolean().default(false),
+  passwordEnv: z.string().min(1).optional(),
+  viewOnly: z.boolean().default(false),
+  securityHint: z.string().optional(),
+});
+type StoredInstance = z.infer<typeof StoredInstanceSchema>;
+
+const StoredInstancesFileSchema = z.object({
+  instances: z.array(StoredInstanceSchema).default([]),
+});
+
+interface PluginHttpError extends Error {
+  status: number;
+  errorCode: string;
+  fieldErrors?: Record<string, string>;
+  generation?: GenerationId;
+}
+
+function makeError(
+  status: number,
+  errorCode: string,
+  message: string,
+  extra?: Partial<Pick<PluginHttpError, "fieldErrors" | "generation">>,
+): PluginHttpError {
+  return Object.assign(new Error(message), { status, errorCode, ...extra });
+}
+
+function makeInstanceId(name: string): DeviceId {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  const suffix = randomBytes(3).toString("hex");
+  return parseDeviceId(slug ? `${slug}-${suffix}` : `vnc-${suffix}`);
+}
+
+function assertSafeSecretId(id: string): string {
+  if (!/^[A-Za-z0-9._-]+$/.test(id) || id.includes("..")) {
+    throw makeError(400, "INVALID_DEVICE_ID", `Unsafe device id for secret lookup: ${id}`);
+  }
+  return id;
+}
+
+class InstanceSession {
+  readonly record: StoredInstance;
+  readonly stream: DirtyRectStream;
+  readonly sinks = new Set<OspStreamSink>();
+  client: RfbClient | null = null;
+  connectPromise: Promise<RfbClient> | null = null;
+  leaseId: string | null = null;
+  leaseExpiresAtMs = 0;
+  width = 0;
+  height = 0;
+  readonly generation: GenerationId = INITIAL_GENERATION;
+  private firstFramePromise: Promise<void> | null = null;
+  private resolveFirstFrame: (() => void) | null = null;
+  private readonly ctx: InProcessPluginContext;
+  private readonly readSecret: (id: string) => Promise<string | undefined>;
+
+  constructor(
+    record: StoredInstance,
+    ctx: InProcessPluginContext,
+    readSecret: (id: string) => Promise<string | undefined>,
+  ) {
+    this.record = record;
+    this.ctx = ctx;
+    this.readSecret = readSecret;
+    this.stream = new DirtyRectStream({
+      onFrame: (packet) => {
+        for (const sink of this.sinks) sink.sendBinary(packet);
+      },
+      onError: (err) => {
+        this.ctx.logger.error(`[vnc:${record.id}] screenshot-worker error: ${err.message}`);
+      },
+    });
+  }
+
+  get isConnected(): boolean {
+    return this.client?.isReady === true;
+  }
+
+  toDeviceDTO(): DeviceDTO {
+    const isLeased = this.leaseId !== null && Date.now() < this.leaseExpiresAtMs;
+    const inputs: DeviceDTO["capabilities"]["inputs"] = this.record.viewOnly
+      ? []
+      : ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys"];
+    const meta: Record<string, unknown> = {
+      host: this.record.host,
+      port: this.record.port,
+      viewOnly: this.record.viewOnly,
+    };
+    if (this.record.hasPasswordSecret) {
+      meta.password = { hasValue: true };
+    }
+    if (this.record.passwordEnv) {
+      meta.passwordEnv = this.record.passwordEnv;
+    }
+    if (this.record.securityHint) {
+      meta.securityHint = this.record.securityHint;
+    }
+    return {
+      id: parseDeviceId(this.record.id),
+      pluginId: PLUGIN_ID,
+      name: this.width > 0 && this.height > 0 ? `${this.record.name} (${this.width}x${this.height})` : this.record.name,
+      platform: "desktop",
+      state: isLeased ? "leased" : "available",
+      deletable: true,
+      capabilities: {
+        platform: "desktop",
+        codecs: ["dirty-rect", "jpeg"],
+        inputs,
+        nativeWidth: this.width,
+        nativeHeight: this.height,
+      },
+      meta,
+    };
+  }
+
+  private async resolvePassword(): Promise<string | undefined> {
+    if (this.record.passwordEnv) {
+      return process.env[this.record.passwordEnv];
+    }
+    if (this.record.hasPasswordSecret) {
+      return this.readSecret(this.record.id);
+    }
+    return undefined;
+  }
+
+  async ensureConnected(signal?: AbortSignal): Promise<RfbClient> {
+    if (this.client?.isReady) return this.client;
+    if (this.connectPromise) {
+      const client = await this.connectPromise;
+      await client.waitUntilReady(READY_WAIT_TIMEOUT_MS, signal);
+      return client;
+    }
+    const promise = (async () => {
+      const password = await this.resolvePassword();
+      this.firstFramePromise = new Promise<void>((resolve) => {
+        this.resolveFirstFrame = resolve;
+      });
+      const client = new RfbClient({
+        host: this.record.host,
+        port: this.record.port,
+        password,
+        viewOnly: this.record.viewOnly,
+        securityHint: this.record.securityHint,
+        logger: this.ctx.logger,
+        onUpdate: (update) => {
+          void this.stream
+            .pushUpdate(update)
+            .then(() => {
+              this.resolveFirstFrame?.();
+              this.resolveFirstFrame = null;
+            })
+            .catch((err) => {
+              this.ctx.logger.error(`[vnc:${this.record.id}] tile encode failed: ${String(err)}`);
+            });
+        },
+        onResize: (w, h) => {
+          this.width = w;
+          this.height = h;
+          this.stream.emitSession(w, h, false);
+        },
+        onClose: (err) => {
+          if (this.client === client) this.client = null;
+          this.resolveFirstFrame?.();
+          this.resolveFirstFrame = null;
+          this.firstFramePromise = null;
+          if (err && this.sinks.size > 0) {
+            this.ctx.logger.warn(`[vnc:${this.record.id}] RFB disconnected: ${err.message}`);
+          }
+        },
+      });
+      this.client = client;
+      const init = await client.connect(signal);
+      this.width = init.width;
+      this.height = init.height;
+      this.stream.emitSession(init.width, init.height, false);
+      return client;
+    })();
+    this.connectPromise = promise;
+    try {
+      return await promise;
+    } catch (err) {
+      this.client = null;
+      throw err;
+    } finally {
+      if (this.connectPromise === promise) this.connectPromise = null;
+    }
+  }
+
+  async reconnect(signal?: AbortSignal): Promise<{ width: number; height: number }> {
+    const prev = this.client;
+    this.client = null;
+    await prev?.dispose();
+    const next = await this.ensureConnected(signal);
+    next.requestRefresh(true);
+    return { width: next.width, height: next.height };
+  }
+
+  async waitForFirstFrame(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (!this.firstFramePromise || !this.resolveFirstFrame) return;
+    const waitSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs);
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(waitSignal.reason ?? new Error("Timed out waiting for initial VNC frame"));
+      waitSignal.addEventListener("abort", onAbort, { once: true });
+      this.firstFramePromise!.then(() => {
+        waitSignal.removeEventListener("abort", onAbort);
+        resolve();
+      });
+    });
+  }
+
+  async disconnectRfbOnly(): Promise<void> {
+    const prev = this.client;
+    this.client = null;
+    this.resolveFirstFrame?.();
+    this.resolveFirstFrame = null;
+    this.firstFramePromise = null;
+    await prev?.dispose();
+  }
+
+  async dispose(): Promise<void> {
+    for (const sink of this.sinks) sink.close(1001, "VNC instance removed");
+    this.sinks.clear();
+    await this.disconnectRfbOnly();
+    await this.stream.dispose();
+  }
+}
+
+async function applyInputEvent(
+  client: RfbClient,
+  event: DeviceInputEvent,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : makeError(504, "PLUGIN_TIMEOUT", "Input aborted");
+  }
+  switch (event.type) {
+    case "pointer":
+      await client.sendPointer(event.action, event.x, event.y, event.button ?? "left", signal);
+      return;
+    case "scroll":
+      await client.sendScroll(event.x, event.y, event.deltaX, event.deltaY, signal);
+      return;
+    case "key":
+      await client.sendKey(event.key, event.action ?? "press", event.modifiers ?? [], signal);
+      return;
+    case "text":
+      await client.sendText(event.text, signal);
+      return;
+    case "system_key":
+      await client.sendSystemKey(event.key, signal);
+      return;
+    case "clipboard":
+      await client.sendClipboard(event.text, event.paste ?? false, signal);
+      return;
+  }
+}
+
+const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin> => {
+  const instancesFile = join(ctx.dataDir, "instances.json");
+  const secretsDir = join(ctx.dataDir, "secrets");
+  const instances = new Map<string, InstanceSession>();
+  const disposables = new AsyncDisposableStack();
+
+  await mkdir(ctx.dataDir, { recursive: true, mode: 0o700 });
+  await mkdir(secretsDir, { recursive: true, mode: 0o700 });
+
+  const secretPath = (id: string) => join(secretsDir, `${assertSafeSecretId(id)}.secret`);
+
+  const readSecret = async (id: string): Promise<string | undefined> => {
+    const file = secretPath(id);
+    if (!existsSync(file)) return undefined;
+    return readFile(file, "utf8");
+  };
+
+  const writeSecret = async (id: string, value: string): Promise<void> => {
+    await mkdir(secretsDir, { recursive: true, mode: 0o700 });
+    await writeFileAtomic(secretPath(id), value, { encoding: "utf8", mode: 0o600 });
+  };
+
+  const persistInstances = async (): Promise<void> => {
+    const payload = { instances: Array.from(instances.values(), (s) => s.record) };
+    await writeFileAtomic(instancesFile, JSON.stringify(payload, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  };
+
+  if (existsSync(instancesFile)) {
+    const raw = JSON.parse(await readFile(instancesFile, "utf8"));
+    const parsed = StoredInstancesFileSchema.parse(raw);
+    for (const rec of parsed.instances) {
+      instances.set(rec.id, new InstanceSession(rec, ctx, readSecret));
+    }
+  }
+
+  if (ctx.onHostResume) {
+    const offResume = ctx.onHostResume(async ({ reason }) => {
+      for (const session of instances.values()) {
+        if (!session.isConnected && session.sinks.size === 0) continue;
+        if (reason === "network_shift" && isLoopbackHost(session.record.host)) continue;
+        await session.reconnect().catch((err) => {
+          ctx.logger.warn(`[vnc:${session.record.id}] resume reconnect failed: ${String(err)}`);
+        });
+      }
+    });
+    disposables.defer(offResume);
+  }
+
+  const getSession = (deviceId: string): InstanceSession => {
+    const session = instances.get(deviceId);
+    if (!session) {
+      throw makeError(404, "DEVICE_NOT_FOUND", `VNC device "${deviceId}" not found`);
+    }
+    return session;
+  };
+
+  const manifest: OspManifest = {
+    ospVersion: OSP_VERSION,
+    pluginId: PLUGIN_ID,
+    name: "VNC Remote Desktop",
+    version: PLUGIN_VERSION,
+    providerKind: "in-process",
+    features: [OSP_FEATURES.INSTANCE_CRUD],
+    skillsDir: SKILLS_DIR,
+    instanceConfigSchema: INSTANCE_CONFIG_SCHEMA,
+  };
+
+  let stopped = false;
+
+  return {
+    manifest,
+
+    async listDevices(): Promise<DeviceDTO[]> {
+      return Array.from(instances.values(), (s) => s.toDeviceDTO());
+    },
+
+    async lease(deviceId: DeviceId, req: DeviceLeaseRequest): Promise<DeviceLeaseResponse> {
+      const session = getSession(deviceId);
+      const ttl = req.ttlSeconds ?? 120;
+      session.leaseId ??= `vnc-lease-${randomBytes(6).toString("hex")}`;
+      session.leaseExpiresAtMs = Date.now() + ttl * 1000;
+      return {
+        ok: true,
+        leaseId: session.leaseId,
+        expiresAt: toIsoTimestampUtc(session.leaseExpiresAtMs),
+      };
+    },
+
+    async releaseLease(deviceId: DeviceId): Promise<void> {
+      const session = instances.get(deviceId);
+      if (!session) return;
+      session.leaseId = null;
+      session.leaseExpiresAtMs = 0;
+      if (session.sinks.size === 0) {
+        await session.disconnectRfbOnly();
+      }
+    },
+
+    async createDevice(rawConfig: Record<string, unknown>): Promise<DeviceDTO> {
+      const checked = validateInstanceConfig(INSTANCE_CONFIG_SCHEMA, rawConfig);
+      if (!checked.ok) {
+        throw makeError(400, "INVALID_INSTANCE_CONFIG", "Invalid VNC instance configuration", {
+          fieldErrors: checked.fieldErrors,
+        });
+      }
+      const name = String(checked.value.name).trim();
+      const host = String(checked.value.host).trim();
+      const port = Number(checked.value.port);
+      const viewOnly = Boolean(checked.value.viewOnly ?? false);
+      const securityHint =
+        typeof checked.value.securityHint === "string" && checked.value.securityHint.trim()
+          ? checked.value.securityHint.trim()
+          : undefined;
+      const passwordEnv =
+        typeof checked.value.passwordEnv === "string" && checked.value.passwordEnv.trim()
+          ? checked.value.passwordEnv.trim()
+          : undefined;
+      const passwordPlain =
+        typeof checked.value.password === "string" && checked.value.password.length > 0
+          ? checked.value.password
+          : undefined;
+
+      const id = makeInstanceId(name);
+      const hasPasswordSecret = Boolean(!passwordEnv && passwordPlain);
+      if (hasPasswordSecret && passwordPlain) {
+        await writeSecret(id, passwordPlain);
+      }
+
+      const record: StoredInstance = {
+        id,
+        name,
+        host,
+        port,
+        hasPasswordSecret,
+        ...(passwordEnv ? { passwordEnv } : {}),
+        viewOnly,
+        ...(securityHint ? { securityHint } : {}),
+      };
+      const session = new InstanceSession(record, ctx, readSecret);
+      instances.set(id, session);
+      try {
+        await persistInstances();
+      } catch (err) {
+        instances.delete(id);
+        await session.dispose();
+        if (hasPasswordSecret) await rm(secretPath(id), { force: true });
+        throw err;
+      }
+      return session.toDeviceDTO();
+    },
+
+    async deleteDevice(deviceId: DeviceId): Promise<void> {
+      const session = instances.get(deviceId);
+      if (!session) return;
+      instances.delete(deviceId);
+      await session.dispose();
+      await rm(secretPath(deviceId), { force: true });
+      await persistInstances();
+    },
+
+    async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
+      const session = getSession(deviceId);
+      await session.ensureConnected(options?.signal);
+      await session.waitForFirstFrame(READY_WAIT_TIMEOUT_MS, options?.signal);
+      const shot = await session.stream.captureScreenshot(82, options?.signal);
+      return {
+        ok: true,
+        mimeType: "image/jpeg",
+        width: shot.width,
+        height: shot.height,
+        timestampMs: Date.now(),
+        generation: session.generation,
+        meta: { host: session.record.host, port: session.record.port },
+        dataBase64: Buffer.from(shot.data).toString("base64"),
+      };
+    },
+
+    async sendInput(
+      deviceId: DeviceId,
+      events: DeviceInputEvent[],
+      expectedGeneration?: GenerationId,
+      options?: OspCallOptions,
+    ): Promise<DeviceInputResponse> {
+      const session = getSession(deviceId);
+      if (expectedGeneration !== undefined && expectedGeneration !== session.generation) {
+        throw makeError(409, "STALE_TARGET_GENERATION", "Target generation mismatch", {
+          generation: session.generation,
+        });
+      }
+      const client = await session.ensureConnected(options?.signal);
+      for (const ev of events) {
+        await applyInputEvent(client, ev, options?.signal);
+      }
+      return { ok: true, generation: session.generation };
+    },
+
+    async listTools(): Promise<ToolkitSpec[]> {
+      return [VNC_TOOLKIT_MANIFEST];
+    },
+
+    async callTool(
+      deviceId: DeviceId,
+      toolkitId: string,
+      toolName: string,
+      req: ToolCallRequest,
+      options?: OspCallOptions,
+    ): Promise<ToolCallResponse> {
+      if (toolkitId !== VNC_TOOLKIT_ID) {
+        return { ok: false, summary: `Unknown toolkit "${toolkitId}"`, error: "UNKNOWN_TOOLKIT", fatal: false };
+      }
+      const session = getSession(deviceId);
+      return executeVncTool(
+        toolName,
+        req.args ?? {},
+        {
+          ensureClient: (sig) => session.ensureConnected(sig),
+          reconnect: (sig) => session.reconnect(sig),
+        },
+        options?.signal,
+      );
+    },
+
+    async openStream(
+      deviceId: DeviceId,
+      sink: OspStreamSink,
+      options?: OspCallOptions,
+    ): Promise<OspStreamSession> {
+      const session = getSession(deviceId);
+      const wasReady = session.isConnected;
+      session.sinks.add(sink);
+      const client = await session.ensureConnected(options?.signal).catch((err) => {
+        session.sinks.delete(sink);
+        throw err;
+      });
+      if (wasReady) {
+        // Already-connected session: emit fresh Session header + non-incremental REFRESH batch
+        session.stream.emitSession(client.width, client.height, false);
+        client.requestRefresh(true);
+      }
+
+      let closed = false;
+      const close = async () => {
+        if (closed) return;
+        closed = true;
+        options?.signal?.removeEventListener("abort", onAbort);
+        session.sinks.delete(sink);
+        const leased = session.leaseId !== null && Date.now() < session.leaseExpiresAtMs;
+        if (session.sinks.size === 0 && !leased) {
+          await session.disconnectRfbOnly();
+        }
+      };
+      const onAbort = () => {
+        void close();
+      };
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+      return {
+        async handleInput(event, opts) {
+          const active = await session.ensureConnected(opts?.signal);
+          await applyInputEvent(active, event, opts?.signal);
+        },
+        async handleBinaryInput(packet, opts) {
+          const active = await session.ensureConnected(opts?.signal);
+          const touch = decodeBinaryTouchPacket(packet);
+          if (touch) {
+            const action = touch.action === 0 ? "down" : touch.action === 1 ? "up" : "move";
+            await active.sendPointer(action, touch.nx, touch.ny, "left", opts?.signal);
+            return;
+          }
+          const scroll = decodeBinaryScrollPacket(packet);
+          if (scroll) {
+            await active.sendScroll(scroll.nx, scroll.ny, scroll.deltaX, scroll.deltaY, opts?.signal);
+            return;
+          }
+          const key = decodeBinaryKeyPacket(packet);
+          if (key) {
+            await active.sendShortcut([key.keycode], opts?.signal);
+          }
+        },
+        async handleControl(msg) {
+          if (msg.type === "request_keyframe") {
+            session.client?.requestRefresh(true);
+          }
+        },
+        async requestKeyframe() {
+          session.client?.requestRefresh(true);
+        },
+        close,
+      };
+    },
+
+    async stop(): Promise<void> {
+      if (stopped) return;
+      stopped = true;
+      await disposables.disposeAsync();
+      await Promise.allSettled(Array.from(instances.values(), (s) => s.dispose()));
+      instances.clear();
+    },
+  };
+};
+
+export default createPlugin;

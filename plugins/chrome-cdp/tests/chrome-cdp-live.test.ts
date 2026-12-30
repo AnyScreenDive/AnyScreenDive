@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { decodeFrameHeader, parseGenerationId } from "@anyscreendive/protocol";
+import { createPlugin, discoverBrowserBuilds, OspPluginError } from "../src/index.ts";
+
+describe("chrome-cdp live headless integration", async () => {
+  const builds = await discoverBrowserBuilds();
+  const hasBrowser = builds.length > 0;
+
+  it("runs full lifecycle, mock, cookie/header, locate_elements, screenshot, stream, and generation guard", { skip: !hasBrowser, timeout: 60_000 }, async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-test-"));
+    const receivedHeaders: Record<string, string | undefined> = {};
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/real") {
+        receivedHeaders["x-test-header"] = String(req.headers["x-test-header"] ?? "");
+        receivedHeaders.cookie = String(req.headers.cookie ?? "");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ real: true }));
+        return;
+      }
+      if (req.url === "/page2") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html><body><h1>Page Two</h1><button id='b2'>Second</button></body></html>");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        `<!doctype html><html><body>
+          <button id="go" style="position:fixed;left:40px;top:40px;width:120px;height:40px">Submit</button>
+          <input id="inp" style="position:fixed;left:40px;top:100px;width:180px;height:32px" />
+          <div id="out"></div>
+          <script>
+            document.getElementById('go').onclick = async () => {
+              const r = await fetch('/api/mock').then(x => x.json());
+              const r2 = await fetch('/api/real').then(x => x.json());
+              document.getElementById('out').textContent = JSON.stringify({ mock: r, real: r2 });
+            };
+          </script>
+        </body></html>`,
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const plugin = await createPlugin({
+      dataDir: tmpDir,
+      configDir: tmpDir,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    try {
+      const device = await plugin.createDevice!({
+        name: "Integration Chrome",
+        viewportWidth: 1280,
+        viewportHeight: 720,
+        headless: true,
+      });
+      assert.equal(device.deletable, true);
+      assert.equal((await plugin.listDevices()).length, 1);
+
+      const lease = await plugin.lease(device.id, { ttlSeconds: 120 });
+      assert.equal(lease.ok, true);
+      const leaseAgain = await plugin.lease(device.id, { ttlSeconds: 120 });
+      assert.equal(leaseAgain.leaseId, lease.leaseId);
+
+      // Install mock, header, and cookie before navigate.
+      const mockRes = await plugin.callTool(device.id, "chrome-cdp", "set_http_mock", {
+        args: { rules: [{ name: "mock_api", match: { url: "/api/mock" }, response: { status: 200, json: { mocked: 42 } } }] },
+      });
+      assert.equal(mockRes.ok, true);
+
+      const hdrRes = await plugin.callTool(device.id, "chrome-cdp", "set_headers", {
+        args: { rules: [{ match: "/api/real", headers: { "X-Test-Header": "osp-ok" } }] },
+      });
+      assert.equal(hdrRes.ok, true);
+
+      const ckRes = await plugin.callTool(device.id, "chrome-cdp", "set_cookies", {
+        args: { cookies: [{ name: "session_id", value: "xyz123", url: baseUrl }] },
+      });
+      assert.equal(ckRes.ok, true);
+      assert.equal(ckRes.data?.applied, 1);
+
+      const navRes = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
+      assert.equal(navRes.ok, true);
+
+      // Locate Submit button and click via normalized pointer coordinates.
+      const locRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "Submit" } });
+      assert.equal(locRes.ok, true);
+      const elements = locRes.data?.elements as Array<{ cx: number; cy: number; text: string }>;
+      assert.ok(elements.length >= 1);
+      assert.equal(elements[0]?.text, "Submit");
+
+      const shot = await plugin.screenshot(device.id);
+      assert.equal(shot.ok, true);
+      assert.equal(shot.mimeType, "image/jpeg");
+      assert.equal(shot.meta?.currentUrl, `${baseUrl}/`);
+      assert.ok(shot.dataBase64.length > 100);
+
+      // Wrong expectedGeneration must fail with 409 STALE_TARGET_GENERATION.
+      await assert.rejects(
+        () => plugin.sendInput(device.id, [{ type: "pointer", action: "down", x: 0.1, y: 0.1 }], parseGenerationId(999)),
+        (err: unknown) => err instanceof OspPluginError && err.status === 409 && err.errorCode === "STALE_TARGET_GENERATION",
+      );
+
+      // Pre-aborted signal must fail without dispatching.
+      const aborted = AbortSignal.abort();
+      await assert.rejects(
+        () => plugin.sendInput(device.id, [{ type: "text", text: "nope" }], undefined, { signal: aborted }),
+        (err: unknown) => err instanceof OspPluginError && err.errorCode === "PLUGIN_TIMEOUT",
+      );
+
+      // Click Submit button to trigger mocked + real fetch.
+      const nx = elements[0]!.cx / 1280;
+      const ny = elements[0]!.cy / 720;
+      const clickRes = await plugin.sendInput(device.id, [
+        { type: "pointer", action: "hover", x: nx, y: ny },
+        { type: "pointer", action: "down", x: nx, y: ny, button: "left" },
+        { type: "pointer", action: "up", x: nx, y: ny, button: "left" },
+      ]);
+      assert.equal(clickRes.ok, true);
+
+      // Allow fetch round-trip.
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(receivedHeaders["x-test-header"], "osp-ok");
+      assert.ok(receivedHeaders.cookie?.includes("session_id=xyz123"));
+
+      const mockCount = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/api/mock", mocked: true, minCount: 1 } });
+      assert.equal(mockCount.ok, true);
+      const realCount = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/api/real", minCount: 1 } });
+      assert.equal(realCount.ok, true);
+
+      const diag = await plugin.callTool(device.id, "chrome-cdp", "page_diagnostics", { args: {} });
+      assert.equal(diag.ok, true);
+      assert.equal(diag.data?.readyState, "complete");
+
+      // Stream check: must emit generation JSON + 0x80 Session + 0x10 JPEG frame.
+      const frameKinds = new Set<string>();
+      const jsonEvents: Array<Record<string, unknown>> = [];
+      const stream = await plugin.openStream(device.id, {
+        sendBinary(frame) {
+          frameKinds.add(decodeFrameHeader(frame).kind);
+        },
+        sendJson(msg) {
+          jsonEvents.push(msg);
+        },
+        close() {},
+      });
+      const deadline = Date.now() + 5_000;
+      while ((!frameKinds.has("session") || !frameKinds.has("jpeg")) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(frameKinds.has("session"));
+      assert.ok(frameKinds.has("jpeg"));
+      assert.ok(jsonEvents.some((e) => e.type === "generation" && typeof e.generation === "number"));
+      await stream.close();
+
+      await plugin.releaseLease(device.id);
+      await plugin.deleteDevice!(device.id);
+      // Idempotent delete.
+      await plugin.deleteDevice!(device.id);
+      assert.equal((await plugin.listDevices()).length, 0);
+    } finally {
+      await plugin.stop();
+      server.close();
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});

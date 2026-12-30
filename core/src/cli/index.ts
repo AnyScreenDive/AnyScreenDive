@@ -1,0 +1,199 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveRuntimeIdentity } from "../config/identity.ts";
+import { readBundledCoreVersion, resolveCorePaths } from "../config/paths.ts";
+import { errorMessage } from "../shared/utils.ts";
+import { launchChromeApp } from "./chrome-app.ts";
+import {
+  CliExitError,
+  EXIT_ERROR,
+  EXIT_OK,
+  EXIT_USAGE,
+  cliBinName,
+  writeErr,
+  writeOut,
+  type CliContext,
+  type CliExitCode,
+} from "./cli-io.ts";
+import { runDevicesCommand } from "./commands/devices.ts";
+import { runOpenCommand } from "./commands/open.ts";
+import { runPluginsCommand } from "./commands/plugins.ts";
+import { runSessionsCommand } from "./commands/sessions.ts";
+import { runStatusCommand } from "./commands/status.ts";
+import { runTaskCommand } from "./commands/task.ts";
+import { DaemonClient } from "./daemon-client.ts";
+
+export { CliExitError, EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE } from "./cli-io.ts";
+export type { CliContext, CliExitCode } from "./cli-io.ts";
+
+export const SUPPORTED_CLI_FLAGS = [
+  "--plugin",
+  "--device",
+  "--config-json",
+  "--prompt",
+  "--prompt-file",
+  "--session-id",
+  "--answer",
+  "--answer-file",
+  "--timeout",
+  "--async",
+  "--new-session",
+  "--force",
+  "--task-id",
+  "--limit",
+  "--q",
+  "--out",
+  "--title",
+  "--id",
+  "--name",
+  "--base-url",
+  "--token",
+  "--skills-dir",
+  "--ttl-seconds",
+  "--json",
+  "--ephemeral",
+  "--version",
+  "--help",
+] as const;
+
+async function readStdinText(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function formatHelp(bin: string, version: string): string {
+  return [
+    `${bin} v${version} — AnyScreenDive headless Core & AI automation CLI`,
+    "",
+    "Usage:",
+    `  ${bin} <command> [subcommand] [options]`,
+    "",
+    "Commands:",
+    "  devices   list | add | remove",
+    "  task      run | status | stop",
+    "  sessions  list | show | export | rename | delete",
+    "  plugins   list | register | remove",
+    "  open      Launch the Workbench window",
+    "  status    Show Core daemon status",
+    "  version   Show CLI version",
+    "",
+    "Global flags:",
+    "  --ephemeral   Do not auto-spawn the Core daemon",
+    "  --version     Show version",
+    "  --help        Show help",
+  ].join("\n");
+}
+
+export async function runCli(rawArgv: string[], overrides: Partial<CliContext> = {}): Promise<CliExitCode> {
+  const hasEphemeralFlag = rawArgv.includes("--ephemeral");
+  const args = rawArgv.filter((arg) => arg !== "--ephemeral");
+  const env = overrides.env ?? process.env;
+  const platform = overrides.platform ?? process.platform;
+  const argv0 = overrides.argv0 ?? process.argv[1] ?? "anyscreendive";
+  const identity = resolveRuntimeIdentity({ env, argv0 });
+  const paths = resolveCorePaths({ identity, env, platform });
+  const dataDir = overrides.dataDir ?? paths.dataRoot;
+  const configDir = overrides.configDir ?? paths.configRoot;
+  const versionInfo = overrides.versionInfo ?? readBundledCoreVersion();
+  const ephemeral = overrides.ephemeral ?? hasEphemeralFlag;
+  const daemon =
+    overrides.daemon ??
+    new DaemonClient({
+      dataDir,
+      configDir,
+      channel: identity.channel,
+      preferredPort: identity.port,
+      ephemeral,
+      expectedCoreVersion: versionInfo.version,
+      expectedCoreBuild: versionInfo.build,
+      env,
+    });
+
+  const ctx: CliContext = {
+    stdout: (chunk) => process.stdout.write(chunk),
+    stderr: (chunk) => process.stderr.write(chunk),
+    cwd: process.cwd(),
+    readFile: (p) => fsp.readFile(p, "utf8"),
+    readStdin: readStdinText,
+    launchChromeApp,
+    ...overrides,
+    env,
+    platform,
+    argv0,
+    appName: identity.appName,
+    channel: identity.channel,
+    ephemeral,
+    dataDir,
+    configDir,
+    versionInfo,
+    daemon,
+  };
+
+  const bin = cliBinName(ctx.appName, ctx.channel);
+  const cmd = args[0];
+  const rest = args.slice(1);
+
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
+    writeOut(ctx, formatHelp(bin, versionInfo.version));
+    return EXIT_OK;
+  }
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    writeOut(ctx, `${bin} ${versionInfo.version}`);
+    return EXIT_OK;
+  }
+
+  try {
+    switch (cmd) {
+      case "devices":
+        await runDevicesCommand(rest, ctx);
+        return EXIT_OK;
+      case "task":
+        await runTaskCommand(rest, ctx);
+        return EXIT_OK;
+      case "sessions":
+        await runSessionsCommand(rest, ctx);
+        return EXIT_OK;
+      case "plugins":
+        await runPluginsCommand(rest, ctx);
+        return EXIT_OK;
+      case "open":
+        await runOpenCommand(rest, ctx);
+        return EXIT_OK;
+      case "status":
+        await runStatusCommand(rest, ctx);
+        return EXIT_OK;
+      default:
+        writeErr(ctx, `Unknown command '${cmd}'. Run '${bin} --help' for usage.`);
+        return EXIT_USAGE;
+    }
+  } catch (err) {
+    if (err instanceof CliExitError) {
+      if (err.message) writeErr(ctx, `Error: ${err.message}`);
+      return err.exitCode;
+    }
+    if (err && typeof err === "object" && "code" in err && String((err as { code?: unknown }).code).startsWith("ERR_PARSE_ARGS_")) {
+      writeErr(ctx, `Error: ${errorMessage(err)}`);
+      return EXIT_USAGE;
+    }
+    writeErr(ctx, `Error: ${errorMessage(err)}`);
+    return EXIT_ERROR;
+  }
+}
+
+function isDirectEntry(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectEntry()) {
+  process.exit(await runCli(process.argv.slice(2)));
+}

@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  DIRTY_RECT_CODEC,
+  decodeFrameHeader,
+  encodeDirtyRectTilePacket,
+  encodeFramePacket,
+  encodeSessionPacket,
+} from "@anyscreendive/protocol";
+import {
+  STREAM_LIMITS,
+  computeRefreshBackoffMs,
+  createInitialStreamHubState,
+  reduceStreamHubState,
+} from "../src/media/pure-stream-state.ts";
+
+function pushFrame(state: ReturnType<typeof createInitialStreamHubState>, rawPacket: Uint8Array, nowMs: number) {
+  return reduceStreamHubState(state, {
+    type: "frame",
+    header: decodeFrameHeader(rawPacket),
+    rawPacket,
+    nowMs,
+  });
+}
+
+test("dirty-rect late joiner replays full REFRESH batch + delta, while synced viewers skip REFRESH", () => {
+  let state = createInitialStreamHubState();
+  state = pushFrame(state, encodeSessionPacket(1280, 720), 0).nextState;
+
+  const tile1 = encodeDirtyRectTilePacket({
+    ptsUs: 1, x: 0, y: 0, width: 640, height: 720, codec: DIRTY_RECT_CODEC.JPEG,
+    data: new Uint8Array([1, 2]), isRefresh: true, isBatchEnd: false,
+  });
+  const tile2 = encodeDirtyRectTilePacket({
+    ptsUs: 2, x: 640, y: 0, width: 640, height: 720, codec: DIRTY_RECT_CODEC.JPEG,
+    data: new Uint8Array([3, 4]), isRefresh: true, isBatchEnd: true,
+  });
+  const deltaTile = encodeDirtyRectTilePacket({
+    ptsUs: 3, x: 10, y: 10, width: 32, height: 32, codec: DIRTY_RECT_CODEC.COPY_RECT,
+    srcX: 0, srcY: 0, isBatchEnd: true,
+  });
+
+  state = pushFrame(state, tile1, 10).nextState;
+  state = pushFrame(state, tile2, 11).nextState;
+  state = pushFrame(state, deltaTile, 12).nextState;
+
+  const join = reduceStreamHubState(state, {
+    type: "viewer_joined", viewerId: "v1", bufferedAmount: 0, nowMs: 20,
+  });
+  state = join.nextState;
+  assert.equal(state.viewers.v1.gate.phase, "synced");
+  assert.equal(join.effects.filter((e) => e.type === "send").length, 4); // session + tile1 + tile2 + delta
+  assert.equal(join.effects.filter((e) => e.type === "request_keyframe").length, 0);
+
+  // New viewer v2 joins while v1 is synced; REFRESH goes to v2 only, NOT v1!
+  state = pushFrame(state, encodeSessionPacket(1280, 720), 30).nextState;
+  const r1 = pushFrame(state, tile1, 31);
+  assert.equal(r1.effects.length, 1);
+  assert.equal(r1.nextState.viewers.v1.gate.phase, "awaiting");
+  const r2 = pushFrame(r1.nextState, tile2, 32);
+  state = r2.nextState;
+  assert.equal(state.viewers.v1.gate.phase, "synced");
+
+  // Join v2 after refresh completes (synced), trip high-water, drain <=128KiB, then emit redundant REFRESH
+  state = reduceStreamHubState(state, { type: "viewer_joined", viewerId: "v2", bufferedAmount: 0, nowMs: 40 }).nextState;
+  state = reduceStreamHubState(state, { type: "viewer_buffer", viewerId: "v2", bufferedAmount: STREAM_LIMITS.HIGH_WATER_BYTES + 1, nowMs: 45 }).nextState;
+  assert.equal(state.viewers.v2.gate.phase, "awaiting");
+  state = reduceStreamHubState(state, { type: "viewer_buffer", viewerId: "v2", bufferedAmount: STREAM_LIMITS.LOW_WATER_BYTES, nowMs: 48 }).nextState;
+  const redundant = pushFrame(state, tile1, 50);
+  const recipients = redundant.effects.filter((e) => e.type === "send").map((e) => e.viewerId);
+  assert.deepEqual(recipients, ["v2"]);
+});
+
+test("tileLog truncation triggers awaiting + throttled request_keyframe", () => {
+  let state = createInitialStreamHubState();
+  state = pushFrame(state, encodeSessionPacket(800, 600), 0).nextState;
+
+  // Overflow 600-tile cap
+  for (let i = 0; i <= STREAM_LIMITS.TILE_LOG_MAX_TILES; i += 1) {
+    const t = encodeDirtyRectTilePacket({
+      ptsUs: i, x: 0, y: 0, width: 10, height: 10, codec: DIRTY_RECT_CODEC.JPEG,
+      data: new Uint8Array([1]), isRefresh: i === 0, isBatchEnd: i === 0 || i === STREAM_LIMITS.TILE_LOG_MAX_TILES,
+    });
+    state = pushFrame(state, t, i).nextState;
+  }
+  assert.equal(state.tileLogTruncated, true);
+
+  const j1 = reduceStreamHubState(state, { type: "viewer_joined", viewerId: "a", bufferedAmount: 0, nowMs: 2_000 });
+  assert.equal(j1.nextState.viewers.a.gate.phase, "awaiting");
+  assert.equal(j1.effects.some((e) => e.type === "request_keyframe"), true);
+
+  // Within 1000ms throttle window => coalesced (no duplicate request_keyframe)
+  const j2 = reduceStreamHubState(j1.nextState, { type: "viewer_joined", viewerId: "b", bufferedAmount: 0, nowMs: 2_500 });
+  assert.equal(j2.effects.some((e) => e.type === "request_keyframe"), false);
+});
+
+test("H.264 hysteresis drops deltas >512KiB and waits for <=128KiB with 1s->8s backoff", () => {
+  let state = createInitialStreamHubState();
+  const sps = encodeFramePacket("config", 1, new Uint8Array([0, 0, 0, 1, 0x67]));
+  const idr = encodeFramePacket("keyframe", 2, new Uint8Array([0, 0, 0, 1, 0x65]));
+  const pframe = encodeFramePacket("delta", 3, new Uint8Array([0, 0, 0, 1, 0x41]));
+
+  state = reduceStreamHubState(state, { type: "viewer_joined", viewerId: "v", bufferedAmount: 0, nowMs: 1_000 }).nextState;
+  state = pushFrame(state, sps, 1_010).nextState;
+  state = pushFrame(state, idr, 1_020).nextState;
+  assert.equal(state.viewers.v.gate.phase, "synced");
+
+  state = reduceStreamHubState(state, { type: "viewer_buffer", viewerId: "v", bufferedAmount: STREAM_LIMITS.HIGH_WATER_BYTES + 100, nowMs: 1_100 }).nextState;
+  assert.equal(state.viewers.v.gate.phase, "awaiting");
+  const dropped = pushFrame(state, pframe, 1_110);
+  assert.equal(dropped.effects.length, 0);
+
+  // Still above 128 KiB => no refresh request
+  const mid = reduceStreamHubState(dropped.nextState, { type: "viewer_buffer", viewerId: "v", bufferedAmount: STREAM_LIMITS.LOW_WATER_BYTES + 1, nowMs: 5_000 });
+  assert.equal(mid.effects.length, 0);
+
+  // Below 128 KiB after backoff elapsed => emits request_keyframe
+  const low = reduceStreamHubState(mid.nextState, { type: "viewer_buffer", viewerId: "v", bufferedAmount: STREAM_LIMITS.LOW_WATER_BYTES, nowMs: 5_000 });
+  assert.equal(low.effects.some((e) => e.type === "request_keyframe"), true);
+
+  assert.equal(computeRefreshBackoffMs(1), 1_000);
+  assert.equal(computeRefreshBackoffMs(2), 2_000);
+  assert.equal(computeRefreshBackoffMs(3), 4_000);
+  assert.equal(computeRefreshBackoffMs(4), 8_000);
+  assert.equal(computeRefreshBackoffMs(10), 8_000);
+});

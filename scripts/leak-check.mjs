@@ -1,0 +1,243 @@
+#!/usr/bin/env node
+// Scans git metadata (author/committer emails & commit messages) and repository files
+// for corporate domains, internal prefixes/trailers, private registries, private RFC1918 IPs,
+// secrets/tokens, and non-public product names.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SELF_REL = "scripts/leak-check.mjs";
+const SKIP_PREFIXES = ["skydive/upstream/"];
+const SKIP_SEGMENTS = new Set(["node_modules", "dist", ".venv", ".venv312", "__pycache__", ".git", ".pytest_cache", ".ruff_cache"]);
+const BINARY_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
+  ".mp4", ".mov", ".webm", ".wav", ".mp3", ".ogg",
+  ".pdf", ".zip", ".gz", ".br", ".tar", ".tgz", ".jar", ".whl", ".so", ".dylib", ".dll", ".exe", ".wasm", ".ttf", ".woff", ".woff2",
+]);
+
+const j = (...parts) => parts.join("");
+
+const CORP_DOMAINS = [
+  j("byte", "dance"),
+  j("tik", "tok", ".com"),
+  j("fei", "shu", ".cn"),
+  j("lark", "suite", ".com"),
+  j("byted", ".org"),
+  j("tou", "tiao", ".com"),
+  j("sns", "sdk", ".com"),
+  j("am", "emv", ".com"),
+];
+
+const PRIVATE_REGISTRIES = [
+  j("bn", "pm", ".", "byted"),
+  j("npm", ".", "byted"),
+  j("pip", ".", "byted"),
+  j("pypi", ".", "byted"),
+  j("code", ".", "byted"),
+  j("arti", "factory", "."),
+];
+
+const INTERNAL_PRODUCT_TERMS = [
+  j("Mobile", "Dive"),
+  j("mobile", "dive"),
+  j("Sim", "Box"),
+  j("sim", "-box"),
+  j("Agent", "Plan"),
+  j("llm", "box"),
+  j("lynx", "_"),
+  j("dou", "yin"),
+  j("pay", "_password"),
+  j("vphone", "_client"),
+  j("Fei", "shu"),
+  j("飞", "书"),
+  j("抖", "音"),
+  j("放", "心借"),
+  j("零", "钱罐"),
+  j("抖", "分期"),
+];
+
+const INTERNAL_WORD_RE = new RegExp(`\\b(${j("buy", "in")})\\b`, "i");
+
+const TRAILER_PREFIX_RE = new RegExp(`\\b${j("by", "ted")}-[a-z0-9][a-z0-9-]*`, "gi");
+const AI_CONTRIB_RE = new RegExp(`AI-Contribution:\\s*${j("by", "ted")}-`, "i");
+const CORP_EMAIL_RE = new RegExp(`@(${CORP_DOMAINS.map((d) => d.replaceAll(".", "\\.")).join("|")})`, "i");
+const CORP_DOMAIN_RE = new RegExp(`\\b(${CORP_DOMAINS.map((d) => d.replaceAll(".", "\\.")).join("|")})\\b`, "i");
+const PRIVATE_REGISTRY_RE = new RegExp(`(${PRIVATE_REGISTRIES.map((d) => d.replaceAll(".", "\\.")).join("|")})`, "i");
+const INTERNAL_TERM_RE = new RegExp(`(${INTERNAL_PRODUCT_TERMS.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`);
+
+const SECRET_PATTERNS = [
+  { name: "github-token", re: /\bgh[pousr]_[A-Za-z0-9]{30,}\b/ },
+  { name: "github-pat", re: /\bgithub_pat_[A-Za-z0-9_]{30,}\b/ },
+  { name: "api-key-sk", re: /\bsk-[A-Za-z0-9_-]{32,}\b/ },
+  { name: "aws-access-key", re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { name: "private-key-pem", re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |)?PRIVATE KEY-----/ },
+];
+
+const RFC1918_RE = /\b(10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})\b/g;
+
+// Narrow, exact file+IP allowlist for documentation examples only.
+const DOC_EXAMPLE_IPS = new Map([
+  ["docs/open-screen-protocol.md", new Set(["192.168.1.5"])],
+]);
+
+// Only leak-check.mjs itself is skipped; no allowlist needed for other scripts.
+const POLICY_SELF_FILES = new Set([SELF_REL]);
+
+function isValidIpv4(ip) {
+  return ip.split(".").every((octet) => {
+    const n = Number(octet);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function runGit(args) {
+  try {
+    return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  } catch {
+    return null;
+  }
+}
+
+function shouldSkipPath(relPath) {
+  if (relPath === SELF_REL) return true;
+  if (SKIP_PREFIXES.some((p) => relPath.startsWith(p))) return true;
+  const parts = relPath.split("/");
+  if (parts.some((p) => SKIP_SEGMENTS.has(p))) return true;
+  if (BINARY_EXTS.has(path.extname(relPath).toLowerCase())) return true;
+  return false;
+}
+
+function scanGitHistory(findings) {
+  const head = runGit(["rev-parse", "--verify", "HEAD"]);
+  if (head === null) return 0;
+
+  const meta = runGit(["log", "--format=%H%x09%ae%x09%ce"]);
+  let commits = 0;
+  if (meta) {
+    for (const line of meta.split("\n")) {
+      if (!line.trim()) continue;
+      commits += 1;
+      const [sha, ae, ce] = line.split("\t");
+      for (const email of [ae, ce]) {
+        if (!email) continue;
+        if (CORP_EMAIL_RE.test(email) || new RegExp(j("by", "ted"), "i").test(email)) {
+          findings.push(`git:${sha.slice(0, 12)}: corporate/internal email '${email}'`);
+        }
+      }
+    }
+  }
+
+  const msgs = runGit(["log", "--format=%x1e%H%x1f%B"]);
+  if (msgs) {
+    for (const rec of msgs.split("\x1e")) {
+      if (!rec.trim()) continue;
+      const sep = rec.indexOf("\x1f");
+      if (sep < 0) continue;
+      const sha = rec.slice(0, sep).trim();
+      const body = rec.slice(sep + 1);
+      if (AI_CONTRIB_RE.test(body)) {
+        findings.push(`git:${sha.slice(0, 12)}: forbidden internal AI-Contribution trailer`);
+      }
+      if (TRAILER_PREFIX_RE.test(body)) {
+        TRAILER_PREFIX_RE.lastIndex = 0;
+        const m = body.match(TRAILER_PREFIX_RE);
+        findings.push(`git:${sha.slice(0, 12)}: forbidden prefix '${m[0]}' in commit message`);
+      }
+      if (CORP_DOMAIN_RE.test(body)) {
+        findings.push(`git:${sha.slice(0, 12)}: corporate domain in commit message`);
+      }
+    }
+  }
+
+  return commits;
+}
+
+function scanFiles(findings) {
+  const tracked = (runGit(["ls-files"]) ?? "").split("\n").filter(Boolean);
+  const untracked = (runGit(["ls-files", "--others", "--exclude-standard"]) ?? "").split("\n").filter(Boolean);
+  const files = [...new Set([...tracked, ...untracked])].sort();
+  let scanned = 0;
+
+  for (const relPath of files) {
+    if (shouldSkipPath(relPath)) continue;
+    const absPath = path.join(REPO_ROOT, relPath);
+    let stat;
+    try {
+      stat = fs.statSync(absPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) continue;
+    const buf = fs.readFileSync(absPath);
+    if (buf.includes(0)) continue; // binary content
+    scanned += 1;
+
+    const text = buf.toString("utf8");
+    const lines = text.split("\n");
+    const isPolicyFile = POLICY_SELF_FILES.has(relPath);
+    const allowedIps = DOC_EXAMPLE_IPS.get(relPath);
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const loc = `${relPath}:${i + 1}`;
+
+      if (!isPolicyFile) {
+        if (CORP_EMAIL_RE.test(line) || CORP_DOMAIN_RE.test(line)) {
+          findings.push(`${loc}: corporate domain or email match`);
+        }
+        if (PRIVATE_REGISTRY_RE.test(line)) {
+          findings.push(`${loc}: private registry reference`);
+        }
+        if (AI_CONTRIB_RE.test(line)) {
+          findings.push(`${loc}: forbidden internal AI-Contribution trailer`);
+        }
+        TRAILER_PREFIX_RE.lastIndex = 0;
+        const prefixHit = TRAILER_PREFIX_RE.exec(line);
+        if (prefixHit) {
+          findings.push(`${loc}: forbidden internal prefix '${prefixHit[0]}'`);
+        }
+        const termHit = INTERNAL_TERM_RE.exec(line);
+        if (termHit) {
+          findings.push(`${loc}: internal/non-public term '${termHit[0]}'`);
+        }
+        const wordHit = INTERNAL_WORD_RE.exec(line);
+        if (wordHit) {
+          findings.push(`${loc}: internal/non-public term '${wordHit[1]}'`);
+        }
+      }
+
+      for (const sec of SECRET_PATTERNS) {
+        if (sec.re.test(line)) {
+          findings.push(`${loc}: potential secret (${sec.name})`);
+        }
+      }
+
+      RFC1918_RE.lastIndex = 0;
+      let ipMatch;
+      while ((ipMatch = RFC1918_RE.exec(line)) !== null) {
+        const ip = ipMatch[1];
+        if (!isValidIpv4(ip)) continue;
+        if (allowedIps?.has(ip)) continue;
+        findings.push(`${loc}: private RFC1918 IP '${ip}'`);
+      }
+    }
+  }
+
+  return scanned;
+}
+
+const findings = [];
+const commits = scanGitHistory(findings);
+const files = scanFiles(findings);
+
+if (findings.length > 0) {
+  for (const item of findings) {
+    console.error(`LEAK: ${item}`);
+  }
+  console.error(`FAILED: ${findings.length} leak finding(s) across ${files} files and ${commits} commit(s).`);
+  process.exit(1);
+}
+
+console.log(`OK: leak-check clean (${files} files scanned, ${commits} commit(s) checked).`);

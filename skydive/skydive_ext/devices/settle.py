@@ -1,0 +1,525 @@
+"""Pure-pixel MotionGate, TransientPeakDetector, luma thumbs, and event-driven settle wait."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import io
+import math
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from PIL import Image, ImageChops, ImageStat
+
+from skydive_ext.devices.protocol import DeviceFrame, DevicePlatform
+
+_THUMB_W, _THUMB_H, _THUMB_TOP, _THUMB_BOT = 36, 80, 4, 76
+_LAND_W, _LAND_H, _BLK = 72, 42, 6
+
+
+@dataclass(frozen=True)
+class MotionDiffResult:
+    changed_ratio: float
+    changed_blocks: int
+    total_blocks: int
+    mean_l1: float
+
+
+@dataclass(frozen=True)
+class SettleOptions:
+    onset_timeout_ms: int = 720
+    settle_quiet_ms: int = 200
+    max_total_ms: int = 1450
+    onset_ratio: float = 0.05
+    inter_motion_max: float = 0.055
+    min_dwell_ms: int = 0
+    target_norm: tuple[float, float] | None = None
+    is_video_feed: bool = False
+
+
+@dataclass(frozen=True)
+class SettleResult:
+    frame: DeviceFrame
+    diff_from_ref: float
+    peak_frame: DeviceFrame | None
+    onset_detected: bool
+    elapsed_ms: float
+
+
+@dataclass(frozen=True)
+class PeakSample:
+    frame: DeviceFrame
+    score: float
+    full_mad: float
+    top_band_mad: float
+    top_band_ratio: float
+    max_block_mad: float
+    ts: float
+    video_time_ms: float | None = None
+
+
+def _valid_plane(buf: Any, w: int, h: int) -> tuple[bytes, int, int] | None:
+    return (buf, w, h) if (buf is not None and w > 0 and h > 0 and len(buf) in (w * h * 3, w * h * 4)) else None
+
+
+def _frame_image(
+    frame: Any, *, prefer_motion: bool = True, allow_jpeg: bool = False, scale_motion: bool = True
+) -> Image.Image | None:
+    if frame is None:
+        return None
+    m = _valid_plane(getattr(frame, "motion_rgb", None), int(getattr(frame, "motion_width", 0) or 0), int(getattr(frame, "motion_height", 0) or 0))
+    f = _valid_plane(getattr(frame, "rgb", None), int(getattr(frame, "width", 0) or 0), int(getattr(frame, "height", 0) or 0))
+    if (plane := (m or f) if prefer_motion else (f or m)) is not None:
+        buf, w, h = plane
+        raw = bytes(buf) if not isinstance(buf, bytes) else buf
+        img = Image.frombytes("RGB", (w, h), raw) if len(raw) == w * h * 3 else Image.frombytes("RGBA", (w, h), raw).convert("RGB")
+        return img.resize((64, 128), Image.Resampling.NEAREST) if (scale_motion and (w > 96 or h > 160)) else img
+    if allow_jpeg and (jpeg := getattr(frame, "jpeg_bytes", None)):
+        try:
+            with Image.open(io.BytesIO(jpeg)) as opened:
+                return opened.convert("RGB")
+        except Exception:
+            return None
+    return None
+
+
+def _as_motion_image(frame: DeviceFrame, *, allow_jpeg: bool = False) -> Image.Image | None:
+    return _frame_image(frame, prefer_motion=True, allow_jpeg=allow_jpeg, scale_motion=True)
+
+
+def _is_uniform_luma(img: Image.Image, *, hi: float = 244.0, lo: float = 12.0, max_std: float = 6.5, max_area: int = 0) -> bool:
+    if max_area > 0 and img.width * img.height > max_area:
+        img = img.resize((40, 40), Image.Resampling.NEAREST)
+    st = ImageStat.Stat(img if img.mode == "L" else img.convert("L"))
+    return bool((float(st.mean[0]) >= hi or float(st.mean[0]) <= lo) and float(st.stddev[0]) < max_std)
+
+
+def _block_diff(
+    diff: Image.Image, cols: int, rows: int, *, channels: int = 3, thresh: float = 10.0, step_div: int = 4
+) -> tuple[int, float, int, float]:
+    w, h = diff.size
+    bw, bh = max(1, w // cols), max(1, h // rows)
+    sx, sy = (max(1, bw // step_div), max(1, bh // step_div)) if step_div > 0 else (1, 1)
+    raw, stride, ch, samples, l1_tot, max_blk = diff.tobytes(), w * channels, 0, 0, 0.0, 0.0
+    for gy in range(rows):
+        ys = range(gy * bh, min(h, (gy + 1) * bh), sy)
+        if not ys:
+            continue
+        for gx in range(cols):
+            x0, x1 = gx * bw, min(w, (gx + 1) * bw)
+            xs = range(x0, x1, sx)
+            if not (cnt := len(ys) * len(xs)):
+                continue
+            if sx == 1:
+                off, rl = x0 * channels, (x1 - x0) * channels
+                l1 = sum(sum(raw[y * stride + off : y * stride + off + rl]) for y in ys)
+            else:
+                l1 = sum(sum(raw[y * stride + x * channels : y * stride + (x + 1) * channels]) for y in ys for x in xs)
+            bm = l1 / float(channels * cnt)
+            ch, max_blk, l1_tot, samples = ch + int(bm >= thresh), max(max_blk, bm), l1_tot + bm * cnt, samples + cnt
+    return ch, l1_tot, samples, max_blk
+
+
+def _luma_diff_stats(
+    a_img: Image.Image, b_img: Image.Image, *, top_rows: int, bot_rows: int = 0
+) -> tuple[float, float, float, float, float]:
+    if a_img.size != b_img.size:
+        b_img = b_img.resize(a_img.size, Image.Resampling.BILINEAR)
+    w, h = a_img.size
+    raw = ImageChops.difference(a_img, b_img).tobytes()
+    full_mad = sum(raw) / float(len(raw)) if raw else 0.0
+    tr = max(1, min(h, top_rows))
+    top_bytes = raw[: tr * w]
+    top_mad = sum(top_bytes) / float(len(top_bytes)) if top_bytes else 0.0
+    top_ratio = (sum(1 for v in top_bytes if v >= 16) / float(len(top_bytes))) if top_bytes else 0.0
+    if bot_rows > 0 and tr < h - bot_rows:
+        mid_bytes = raw[tr * w : (h - bot_rows) * w]
+        mid_mad = sum(mid_bytes) / float(len(mid_bytes)) if mid_bytes else full_mad
+    else:
+        mid_mad = full_mad
+    max_blk = 0.0
+    diff_img = Image.frombytes("L", (w, h), raw)
+    _, _, _, max_blk = _block_diff(diff_img, max(1, w // _BLK), max(1, h // _BLK), channels=1, thresh=10.0, step_div=0)
+    return full_mad, top_mad, top_ratio, max_blk, mid_mad
+
+
+def frame_gray_thumb(frame: Any) -> tuple[bytes, int, int, int] | None:
+    img = _frame_image(frame, prefer_motion=True, allow_jpeg=True, scale_motion=False)
+    if img is None:
+        return None
+    w, h = img.size
+    if w >= h:
+        tw, th = _LAND_W, _LAND_H
+    else:
+        tw, th = _THUMB_W, _THUMB_H
+    gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
+    return gray.tobytes(), tw * th, tw, th
+
+
+def thumb_diff_metrics(
+    a_bytes: bytes, b_bytes: bytes, *, width: int = _THUMB_W, height: int = _THUMB_H
+) -> tuple[float, float, float]:
+    if not a_bytes or len(a_bytes) != len(b_bytes) or width <= 0 or height <= 0:
+        return 0.0, 0.0, 0.0
+    ia = Image.frombytes("L", (width, height), a_bytes)
+    ib = Image.frombytes("L", (width, height), b_bytes)
+    fm, tm, _, mb, _ = _luma_diff_stats(ia, ib, top_rows=max(4, height // 5), bot_rows=max(2, height // 10))
+    return fm, mb, tm
+
+
+def compute_luma_delta(a: DeviceFrame | None, b: DeviceFrame | None) -> float:
+    ta, tb = frame_gray_thumb(a), frame_gray_thumb(b)
+    if ta is None or tb is None or ta[2:] != tb[2:]:
+        return 0.0
+    fm, _, _ = thumb_diff_metrics(ta[0], tb[0], width=ta[2], height=ta[3])
+    return round(fm, 3)
+
+
+class MotionGate:
+    """Pure-Pillow macroblock luma/RGB motion detector (zero NumPy/OpenCV)."""
+
+    def __init__(self, cols: int = 8, rows: int = 16, block_thresh: float = 10.0) -> None:
+        self.cols = max(2, int(cols))
+        self.rows = max(2, int(rows))
+        self.block_thresh = float(block_thresh)
+
+    def compare(self, a: DeviceFrame | None, b: DeviceFrame | None) -> MotionDiffResult:
+        ia = _as_motion_image(a, allow_jpeg=True) if a is not None else None
+        ib = _as_motion_image(b, allow_jpeg=True) if b is not None else None
+        if ia is None or ib is None:
+            return MotionDiffResult(0.0, 0, self.cols * self.rows, 0.0)
+        if ia.size != ib.size:
+            ib = ib.resize(ia.size, Image.Resampling.BILINEAR)
+        diff = ImageChops.difference(ia, ib)
+        changed, l1_tot, samples, _ = _block_diff(diff, self.cols, self.rows, channels=3, thresh=self.block_thresh, step_div=4)
+        total_blocks = self.cols * self.rows
+        return MotionDiffResult(
+            changed_ratio=changed / float(max(1, total_blocks)),
+            changed_blocks=changed,
+            total_blocks=total_blocks,
+            mean_l1=(l1_tot / float(max(1, samples * 3))),
+        )
+
+    def compute_band_changed_ratio(self, a: DeviceFrame, b: DeviceFrame, y0_norm: float, y1_norm: float) -> float:
+        ia, ib = _as_motion_image(a, allow_jpeg=True), _as_motion_image(b, allow_jpeg=True)
+        if ia is None or ib is None:
+            return 0.0
+        if ia.size != ib.size:
+            ib = ib.resize(ia.size, Image.Resampling.BILINEAR)
+        w, h = ia.size
+        py0, py1 = max(0, int(round(h * y0_norm))), min(h, int(round(h * y1_norm)))
+        if py1 <= py0:
+            return 0.0
+        diff = ImageChops.difference(ia.crop((0, py0, w, py1)), ib.crop((0, py0, w, py1)))
+        rows = max(1, int(math.ceil((py1 - py0) / max(1, h // self.rows))))
+        ch, _, _, _ = _block_diff(diff, self.cols, rows, channels=3, thresh=self.block_thresh, step_div=4)
+        return ch / float(max(1, self.cols * rows))
+
+    def _blank(
+        self,
+        frame: DeviceFrame,
+        crop: tuple[float, float, float, float] | None = None,
+        *,
+        hi: float = 244.0,
+        lo: float = 12.0,
+        std: float = 6.5,
+        motion: bool = False,
+        default: bool = False,
+        min_crop: bool = False,
+    ) -> bool:
+        if (img := _frame_image(frame, prefer_motion=motion, allow_jpeg=True, scale_motion=motion)) is None:
+            return default
+        w, h = img.size
+        if crop is not None:
+            if w < 20 or h < 20:
+                if min_crop:
+                    return False
+            else:
+                x0, y0 = int(round(w * crop[0])), int(round(h * crop[1]))
+                img = img.crop((x0, y0, max(x0 + 1, int(round(w * crop[2]))), max(y0 + 1, int(round(h * crop[3])))))
+        return _is_uniform_luma(img, hi=hi, lo=lo, max_std=std, max_area=1600 if motion else 4096)
+
+    def is_visual_blank_screen(self, frame: DeviceFrame) -> bool:
+        return self._blank(frame, default=True)
+
+    def is_interior_blank_screen(self, frame: DeviceFrame) -> bool:
+        return self._blank(frame, (0.15, 0.08, 0.95, 0.88), std=5.0, motion=True)
+
+    def is_body_blank(self, frame: DeviceFrame) -> bool:
+        return self._blank(frame, (0.18, 0.30, 0.82, 0.84), hi=238.0, lo=18.0, std=2.5, motion=True, min_crop=True)
+
+    def chrome_band_max(self, a: DeviceFrame, b: DeviceFrame) -> float:
+        return max(self.compute_band_changed_ratio(a, b, 0.03, 0.13), self.compute_band_changed_ratio(a, b, 0.89, 0.98))
+
+    def is_video_feed(self, prev_frame: DeviceFrame, curr_frame: DeviceFrame) -> bool:
+        ia, ib = _as_motion_image(prev_frame, allow_jpeg=True), _as_motion_image(curr_frame, allow_jpeg=True)
+        if ia is None or ib is None or ia.size != ib.size:
+            return False
+        return (
+            self.compute_band_changed_ratio(prev_frame, curr_frame, 0.15, 0.85) >= 0.18
+            and self.chrome_band_max(prev_frame, curr_frame) < 0.08
+        )
+
+
+def has_feed_nav_onset(motion: MotionGate, ref_frame: DeviceFrame, next_frame: DeviceFrame, net_diff: float) -> bool:
+    return net_diff >= 0.22 or motion.chrome_band_max(ref_frame, next_frame) >= 0.08
+
+
+_SETTLE_PROFILES = {
+    (True, "type"): (180, 60, 350, 0.005, 0, False),
+    (True, "open"): (1200, 120, 2200, 0.02, 200, True),
+    (True, "tap"): (220, 80, 650, 0.015, 60, True),
+    (True, "scroll"): (260, 80, 650, 0.015, 0, True),
+    (False, "type"): (420, 110, 650, 0.015, 0, False),
+    (False, "open"): (2400, 150, 3600, 0.05, 850, True),
+    (False, "tap"): (720, 100, 1450, 0.05, 240, True),
+    (False, "scroll"): (720, 100, 1450, 0.05, 0, True),
+}
+
+
+def resolve_settle_options(verb: str, is_video_feed: bool = False, platform: DevicePlatform = "android") -> SettleOptions:
+    if (v := verb.strip().lower()) == "back":
+        return SettleOptions(720 if platform == "android" else 780, 100, 1450, 0.05, 0.055, 0, None, is_video_feed)
+    b = (
+        "type" if v in ("type", "clear_text")
+        else "open" if v in ("open_url", "relaunch", "open_app")
+        else "tap" if v in ("click", "tap", "long_press")
+        else "scroll"
+    )
+    o, q, t, r, dw, av = _SETTLE_PROFILES[(platform == "web", b)]
+    return SettleOptions(o, q, t, r, 0.055, dw, None, is_video_feed if av else False)
+
+
+def compute_proportional_scroll_span(
+    anchor_x: float,
+    anchor_y: float,
+    dx: float,
+    dy: float,
+    frame_w: int | None = None,
+    frame_h: int | None = None,
+) -> tuple[float, float, float, float]:
+    ax, ay = max(0.08, min(0.92, anchor_x)), max(0.10, min(0.90, anchor_y))
+
+    def _span(d: float, dim: int | None, anc: float, lo: float, hi: float) -> tuple[float, float]:
+        frac = abs(d) / 10.0 if abs(d) <= 10 else abs(d) / float(dim if (dim and dim > 0) else 1000.0)
+        half, s = max(0.06, min(0.39, frac * 0.58 if frac > 0 else 0.22)), (-1.0 if d >= 0 else 1.0)
+        return max(lo, min(hi, anc - s * half)), max(lo, min(hi, anc + s * half))
+
+    if abs(dy) >= abs(dx):
+        ny1, ny2 = _span(dy, frame_h, ay, 0.10, 0.90)
+        return ax, ny1, ax, ny2
+    nx1, nx2 = _span(dx, frame_w, ax, 0.08, 0.92)
+    return nx1, ay, nx2, ay
+
+
+async def wait_for_settled_frame(
+    device: Any, motion: MotionGate, ref_frame: DeviceFrame, opts: SettleOptions | None = None
+) -> SettleResult:
+    cfg = opts or SettleOptions()
+    t0 = time.monotonic()
+    cur = ref_frame
+    peak_frame: DeviceFrame | None = None
+    peak_diff = 0.0
+    onset = False
+    quiet_since: float | None = None
+    max_s = max(0.01, cfg.max_total_ms / 1000.0)
+    dwell_s = max(0.0, cfg.min_dwell_ms / 1000.0)
+    onset_s = max(0.01, cfg.onset_timeout_ms / 1000.0)
+    quiet_s = max(0.04, cfg.settle_quiet_ms / 1000.0)
+    wait_fn = getattr(device, "wait_for_frame", None)
+    has_wait = callable(wait_fn) and bool(inspect.signature(wait_fn).parameters) if callable(wait_fn) else False
+    while (elapsed := time.monotonic() - t0) < max_s:
+        rem_ms = max(25, int((max_s - elapsed) * 1000.0))
+        nxt = await wait_fn(cur.seq, timeout_ms=min(180, rem_ms)) if has_wait else None
+        if nxt is None:
+            await asyncio.sleep(min(0.06, max(0.01, max_s - (time.monotonic() - t0))))
+            nxt = device.get_latest_frame() if callable(getattr(device, "get_latest_frame", None)) else None
+        if nxt is None or nxt.seq == cur.seq:
+            if not onset and (time.monotonic() - t0) >= onset_s:
+                break
+            if onset and quiet_since is not None and (time.monotonic() - quiet_since) >= quiet_s and (time.monotonic() - t0) >= dwell_s:
+                break
+            continue
+        inter = motion.compare(cur, nxt).changed_ratio
+        net = motion.compare(ref_frame, nxt).changed_ratio
+        cur = nxt
+        if net > peak_diff:
+            peak_diff, peak_frame = net, nxt
+        if net >= cfg.onset_ratio:
+            onset = True
+        if onset:
+            if inter <= cfg.inter_motion_max:
+                quiet_since = quiet_since or time.monotonic()
+                if (time.monotonic() - quiet_since) >= quiet_s and (time.monotonic() - t0) >= dwell_s:
+                    break
+            else:
+                quiet_since = None
+        elif (time.monotonic() - t0) >= onset_s:
+            break
+    return SettleResult(
+        frame=cur,
+        diff_from_ref=round(motion.compare(ref_frame, cur).changed_ratio, 4),
+        peak_frame=peak_frame,
+        onset_detected=onset,
+        elapsed_ms=round((time.monotonic() - t0) * 1000.0, 1),
+    )
+
+
+class TransientPeakDetector:
+    """Tracks short-lived visual peaks (banners, toasts, dialogs) using pure-Pillow luma thumbs."""
+
+    def __init__(
+        self,
+        *,
+        max_peaks: int = 4,
+        baseline_adapt_s: float = 0.65,
+        top_mad: float = 6.0,
+        top_ratio: float = 0.14,
+        full_mad: float = 12.0,
+        local_block_mad: float = 28.0,
+        local_full_min: float = 2.0,
+        dedup_dist: tuple[float, float, float] = (3.5, 4.5, 16.0),
+    ) -> None:
+        self.max_peaks = max(1, int(max_peaks))
+        self.baseline_adapt_s = max(0.1, float(baseline_adapt_s))
+        self._th = (top_mad, top_ratio, full_mad, local_block_mad, local_full_min)
+        self._dist = dedup_dist
+        self._lock = threading.Lock()
+        self._base: tuple[Image.Image, bool, bool] | None = None
+        self._prev: tuple[Image.Image, bool, bool] | None = None
+        self._last_seq = -1
+        self._vid_streak = 0
+        self._active: tuple[PeakSample, tuple[Image.Image, bool, bool]] | None = None
+        self._quiet_since: float | None = None
+        self._peaks: list[tuple[PeakSample, tuple[Image.Image, bool, bool]]] = []
+
+    @staticmethod
+    def _to_thumb(frame: DeviceFrame | None) -> tuple[Image.Image, bool, bool] | None:
+        if (img := _frame_image(frame, prefer_motion=True, allow_jpeg=True, scale_motion=False)) is None:
+            return None
+        w, h = img.size
+        is_land = w >= h
+        tw, th = (_LAND_W, _LAND_H) if is_land else (_THUMB_W, _THUMB_H)
+        gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
+        return gray, _is_uniform_luma(gray), is_land
+
+    @staticmethod
+    def _cmp(a: tuple[Image.Image, bool, bool], b: tuple[Image.Image, bool, bool]) -> tuple[float, float, float, float, float]:
+        return _luma_diff_stats(a[0], b[0], top_rows=18 if a[2] else 12, bot_rows=12 if a[2] else 6)
+
+    def reset(self, baseline_frame: DeviceFrame | None = None) -> None:
+        th = self._to_thumb(baseline_frame)
+        with self._lock:
+            self._base = self._prev = th
+            self._last_seq = int(getattr(baseline_frame, "seq", 0) or 0) if baseline_frame is not None else -1
+            self._vid_streak, self._active, self._quiet_since = 0, None, None
+            self._peaks.clear()
+
+    def set_baseline(self, frame: DeviceFrame | None) -> None:
+        if (th := self._to_thumb(frame)) is None or th[1]:
+            return
+        with self._lock:
+            self._commit_locked()
+            self._base, self._prev, self._quiet_since, self._vid_streak = th, th, None, 0
+            if (seq := int(getattr(frame, "seq", 0) or 0)) > 0:
+                self._last_seq = seq
+
+    def _commit_locked(self) -> PeakSample | None:
+        active, self._active, self._quiet_since = self._active, None, None
+        if active is None:
+            return None
+        cs, ct = active
+        for i, (es, et) in enumerate(self._peaks):
+            if ct[0].size == et[0].size:
+                fm, tm, _, mb, _ = self._cmp(ct, et)
+                if fm < self._dist[0] and tm < self._dist[1] and mb < self._dist[2]:
+                    if cs.score > es.score:
+                        self._peaks[i] = (cs, ct)
+                        return cs
+                    return None
+        self._peaks.append((cs, ct))
+        if len(self._peaks) > self.max_peaks:
+            self._peaks.pop(min(range(len(self._peaks)), key=lambda i: self._peaks[i][0].score))
+        return cs
+
+    def observe(
+        self,
+        frame: DeviceFrame | None,
+        *,
+        video_time_ms: float | None = None,
+        now: float | None = None,
+    ) -> PeakSample | None:
+        if frame is None or not (
+            getattr(frame, "jpeg_bytes", None)
+            or _valid_plane(getattr(frame, "rgb", None), int(getattr(frame, "width", 0) or 0), int(getattr(frame, "height", 0) or 0))
+        ):
+            return None
+        seq = int(getattr(frame, "seq", 0) or 0)
+        with self._lock:
+            if seq > 0 and seq == self._last_seq:
+                return None
+            if seq > 0:
+                self._last_seq = seq
+        if (th := self._to_thumb(frame)) is None:
+            return None
+        t_now = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self._base is None:
+                self._base, self._prev = (None if th[1] else th), th
+                return None
+            inf, itop, _, _, imid = self._cmp(self._prev or self._base, th)
+            self._prev = th
+            if imid >= 7.0 and itop < 4.0:
+                self._vid_streak = min(10, self._vid_streak + 1)
+            elif imid < 3.0:
+                self._vid_streak = max(0, self._vid_streak - 1)
+            if th[1]:
+                self._quiet_since = None
+                return None
+            is_vid = self._vid_streak >= 3
+            fm, tm, tr, mb, _ = self._cmp(self._base, th)
+            t_mad, t_rat, f_mad, lb_mad, lf_min = self._th
+            hit = (
+                (tr >= t_rat and tm >= t_mad)
+                or fm >= (22.0 if is_vid else f_mad)
+                or (not is_vid and mb >= lb_mad and fm >= lf_min)
+            )
+            if not hit:
+                return self._commit_locked() if self._active is not None else None
+            score = round(max(tm * 1.4, fm * 1.2, mb * 0.45) * (1.15 if inf < 4.0 else 1.0), 2)
+            sample = PeakSample(
+                frame,
+                score,
+                round(fm, 2),
+                round(tm, 2),
+                round(tr, 3),
+                round(mb, 2),
+                float(getattr(frame, "ts", 0.0) or time.time()),
+                video_time_ms,
+            )
+            if self._active is None or sample.score > self._active[0].score:
+                self._active = (sample, th)
+            if inf >= 3.0:
+                self._quiet_since = None
+            elif self._quiet_since is None:
+                self._quiet_since = t_now
+            elif (t_now - self._quiet_since) >= self.baseline_adapt_s:
+                committed, self._base = self._commit_locked(), th
+                return committed
+            return None
+
+    def _collect(self, *, clear: bool) -> list[PeakSample]:
+        with self._lock:
+            self._commit_locked()
+            ordered = sorted((s for s, _ in self._peaks), key=lambda s: (s.ts, int(getattr(s.frame, "seq", 0) or 0)))
+            if clear:
+                self._peaks.clear()
+            return ordered
+
+    def flush_peaks(self) -> list[PeakSample]:
+        return self._collect(clear=False)
+
+    def drain_peaks(self) -> list[PeakSample]:
+        return self._collect(clear=True)

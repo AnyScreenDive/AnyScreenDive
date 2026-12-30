@@ -1,0 +1,251 @@
+"""Remote HTTP JSON-RPC AppToolkit speaking OSP v1 tool primitives."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Sequence
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from skydive_ext.devices.protocol import DeviceBackend
+from skydive_ext.engine.credentials import resolve_http_proxy, sanitize_no_proxy
+from skydive_ext.tools.protocol import ToolkitSpec, ToolResult, ToolSpec, clamp_tool_timeout_ms
+
+
+def should_retry_tool(spec: ToolSpec | None) -> bool:
+    """Only ``readOnly`` or ``idempotent`` tools may be retried after transient failure/timeout."""
+    return bool(spec is not None and (spec.read_only or spec.idempotent))
+
+
+def tool_http_timeout_s(spec: ToolSpec | None) -> float:
+    """Client HTTP timeout equals ``timeoutMs + 5000 ms`` safety margin."""
+    ms = clamp_tool_timeout_ms(spec.timeout_ms if spec is not None else None)
+    return (ms / 1000.0) + 5.0
+
+
+def build_device_tools_url(base_url: str, plugin_id: str, device_id: str) -> str:
+    root = base_url.rstrip("/")
+    return f"{root}/api/v1/devices/{quote(plugin_id, safe='')}/{quote(device_id, safe='')}/tools"
+
+
+def build_tool_call_url(base_url: str, plugin_id: str, device_id: str, toolkit_id: str, tool_name: str) -> str:
+    base = build_device_tools_url(base_url, plugin_id, device_id)
+    return f"{base}/{quote(toolkit_id, safe='')}/{quote(tool_name, safe='')}"
+
+
+def extract_ledger_entries(data: Any) -> list[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("ledger_entries")
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+class WriteActionLatch:
+    """Monotonic latch recording any attempted non-read-only tool call (including timeouts)."""
+
+    def __init__(self, initial: bool = False) -> None:
+        self._latched: bool = bool(initial)
+        self._attempted_tools: list[str] = []
+
+    @property
+    def has_write_action(self) -> bool:
+        return self._latched
+
+    @property
+    def attempted_write_tools(self) -> tuple[str, ...]:
+        return tuple(self._attempted_tools)
+
+    def record_attempt(self, spec: ToolSpec | None, fallback_name: str = "") -> bool:
+        """Record an invocation attempt BEFORE transport dispatch; returns updated latch value."""
+        is_ro = bool(spec.read_only) if spec is not None else False
+        if not is_ro:
+            self._latched = True
+            name = (spec.name if spec is not None else fallback_name).strip()
+            if name and name not in self._attempted_tools:
+                self._attempted_tools.append(name)
+        return self._latched
+
+
+class RemoteHttpToolkit:
+    """Generic OSP v1 HTTP JSON-RPC toolkit supporting per-tool timeouts and write safety."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        plugin_id: str,
+        device_id: str,
+        auth_token: str = "",
+        app_id: str = "osp-remote",
+        supported_packages: tuple[str, ...] = ("*",),
+        toolkits: Sequence[ToolkitSpec] = (),
+        on_ledger_entries: Callable[[str, list[dict[str, Any]]], None] | None = None,
+        write_latch: WriteActionLatch | None = None,
+    ) -> None:
+        sanitize_no_proxy()
+        self.base_url = base_url.rstrip("/")
+        self.plugin_id = plugin_id
+        self.device_id = device_id
+        self._auth_token = auth_token.strip()
+        self.app_id = app_id
+        self.supported_packages = supported_packages
+        self._on_ledger_entries = on_ledger_entries
+        self._latch = write_latch or WriteActionLatch()
+        self._toolkits: list[ToolkitSpec] = list(toolkits)
+        self._tools_by_name: dict[str, tuple[ToolkitSpec, ToolSpec]] = {}
+        self._rebuild_index()
+        self._client = httpx.AsyncClient(
+            trust_env=False,
+            proxy=resolve_http_proxy(self.base_url),
+            timeout=httpx.Timeout(35.0, connect=5.0),
+        )
+
+    def _headers(self) -> dict[str, str]:
+        hdrs = {"Content-Type": "application/json"}
+        if self._auth_token:
+            hdrs["Authorization"] = f"Bearer {self._auth_token}"
+        return hdrs
+
+    def _rebuild_index(self) -> None:
+        self._tools_by_name.clear()
+        for tk in self._toolkits:
+            for spec in tk.tools:
+                self._tools_by_name[spec.name] = (tk, spec)
+
+    @property
+    def has_write_action(self) -> bool:
+        return self._latch.has_write_action
+
+    @property
+    def attempted_write_tools(self) -> tuple[str, ...]:
+        return self._latch.attempted_write_tools
+
+    @property
+    def write_latch(self) -> WriteActionLatch:
+        return self._latch
+
+    def load_toolkits_payload(self, payload: dict[str, Any]) -> list[ToolkitSpec]:
+        raw_tks = payload.get("toolkits") or ()
+        self._toolkits = [ToolkitSpec.from_osp(tk) for tk in raw_tks if isinstance(tk, dict)]
+        self._rebuild_index()
+        return list(self._toolkits)
+
+    async def fetch_manifest(self, *, timeout_s: float = 5.0) -> list[ToolkitSpec]:
+        url = build_device_tools_url(self.base_url, self.plugin_id, self.device_id)
+        resp = await self._client.get(url, headers=self._headers(), timeout=timeout_s)
+        resp.raise_for_status()
+        data = resp.json()
+        return self.load_toolkits_payload(data if isinstance(data, dict) else {})
+
+    def list_tools(self) -> list[ToolSpec]:
+        return [spec for _, spec in self._tools_by_name.values()]
+
+    def get_tool_spec(self, tool_name: str) -> ToolSpec | None:
+        hit = self._tools_by_name.get(tool_name.strip())
+        return hit[1] if hit is not None else None
+
+    def is_read_only_tool(self, tool_name: str) -> bool:
+        spec = self.get_tool_spec(tool_name)
+        return bool(spec.read_only) if spec is not None else False
+
+    def splitter_hints(self) -> list[str]:
+        hints: list[str] = []
+        for tk in self._toolkits:
+            hints.extend(tk.splitter_hints)
+        return list(dict.fromkeys(hints))
+
+    def setup_tools(self) -> list[ToolSpec]:
+        return [spec for _, spec in self._tools_by_name.values() if spec.is_setup_tool]
+
+    def prompt_instructions(self) -> str:
+        parts = [tk.prompt_instructions for tk in self._toolkits if tk.prompt_instructions]
+        return "\n".join(parts)
+
+    async def call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        device: DeviceBackend | None = None,
+    ) -> ToolResult:
+        hit = self._tools_by_name.get(tool_name.strip())
+        if hit is None:
+            return ToolResult(ok=False, summary=f"Unknown remote tool: {tool_name}", error="UNKNOWN_TOOL")
+        tk, spec = hit
+        # Always latch write-action BEFORE dispatching so timeouts/disconnects still prevent blind retries.
+        self._latch.record_attempt(spec, fallback_name=tool_name)
+
+        url = build_tool_call_url(self.base_url, self.plugin_id, self.device_id, tk.toolkit_id, spec.name)
+        frame = device.get_latest_frame() if device is not None else None
+        screen_w = int(frame.width) if frame is not None and frame.width > 0 else 0
+        screen_h = int(frame.height) if frame is not None and frame.height > 0 else 0
+        gen = getattr(device, "active_target_generation", None) if device is not None else None
+        body: dict[str, Any] = {"args": dict(args or {})}
+        if screen_w > 0 and screen_h > 0:
+            body["screenSize"] = {"width": screen_w, "height": screen_h}
+        if isinstance(gen, int) and not isinstance(gen, bool):
+            body["generation"] = gen
+
+        timeout_s = tool_http_timeout_s(spec)
+        max_attempts = 2 if should_retry_tool(spec) else 1
+        last_err: str | None = None
+        last_unknown = False
+        for attempt in range(max_attempts):
+            try:
+                resp = await self._client.post(url, headers=self._headers(), json=body, timeout=timeout_s)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                is_timeout = isinstance(exc, httpx.TimeoutException)
+                last_err = "TOOL_TIMEOUT" if is_timeout else f"TRANSPORT_ERROR: {exc}"
+                last_unknown = is_timeout and not should_retry_tool(spec)
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(0.25)
+                    continue
+                return ToolResult(
+                    ok=False,
+                    summary=f"Tool {spec.name} failed: {last_err}",
+                    error=last_err,
+                    fatal=last_unknown,
+                    outcome_unknown=last_unknown,
+                )
+
+            if resp.status_code in (429, 502, 503, 504) and attempt + 1 < max_attempts:
+                await asyncio.sleep(0.25)
+                continue
+
+            try:
+                payload = resp.json()
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            if resp.status_code == 504 or payload.get("outcomeUnknown") is True:
+                err_code = str(payload.get("errorCode") or payload.get("error") or "TOOL_TIMEOUT")
+                return ToolResult(
+                    ok=False,
+                    summary=str(payload.get("summary") or f"Tool {spec.name} timed out"),
+                    data=data,
+                    error=err_code,
+                    fatal=not should_retry_tool(spec),
+                    outcome_unknown=True,
+                )
+            ok = bool(payload.get("ok", 200 <= resp.status_code < 300))
+            entries = extract_ledger_entries(data)
+            if ok and entries and self._on_ledger_entries is not None:
+                self._on_ledger_entries(spec.name, entries)
+            return ToolResult(
+                ok=ok,
+                summary=str(payload.get("summary") or ("ok" if ok else f"HTTP {resp.status_code}")),
+                data=data,
+                error=None if ok else str(payload.get("error") or payload.get("errorCode") or f"HTTP {resp.status_code}"),
+                fatal=bool(payload.get("fatal", False)),
+                outcome_unknown=bool(payload.get("outcomeUnknown", False)),
+            )
+
+        return ToolResult(ok=False, summary=f"Tool {spec.name} failed", error=last_err or "TOOL_ERROR", outcome_unknown=last_unknown)
+
+    async def close(self) -> None:
+        await self._client.aclose()

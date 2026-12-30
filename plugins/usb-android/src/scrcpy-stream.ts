@@ -1,0 +1,783 @@
+import { randomBytes } from "node:crypto";
+import { access, mkdir } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  CORE_ERROR_CODES,
+  OSP_TIMEOUTS_MS,
+  type DeviceInputEvent,
+  type PluginLogger,
+} from "@anyscreendive/protocol";
+import { AndroidMotionEventAction, ScrcpyControlMessageSerializer } from "@yume-chan/scrcpy";
+import { execa } from "execa";
+import PQueue from "p-queue";
+import pRetry, { AbortError } from "p-retry";
+import writeFileAtomic from "write-file-atomic";
+import { type AdbClient, findBinaryOnPath } from "./adb.ts";
+import { UsbAndroidPluginError, isAbortError, toErrorMessage } from "./errors.ts";
+import {
+  ScrcpyStreamNormalizer,
+  androidDigitKeycode,
+  androidKeyEventAction,
+  buildScrcpyServerArgs,
+  computeScrollSegment,
+  createScrcpyOptions,
+  isAllDigits,
+  isPrintableAscii,
+  mapPointerButton,
+  mapSystemKeyToAndroid,
+  mapW3cKeyToAndroid,
+  normalizePointerCoords,
+  parsePngDimensions,
+  reduceTouchContact,
+  type OspVideoPacket,
+  type ScrcpyQualityPreset,
+  type TouchContactState,
+} from "./framing.ts";
+
+export const DEFAULT_SCRCPY_SERVER_VERSION = "3.3.3";
+export const READY_WAIT_TIMEOUT_MS = OSP_TIMEOUTS_MS.INPUT_BASE;
+const HANDSHAKE_TIMEOUT_MS = 4_500;
+const STOP_TIMEOUT_MS = 2_500;
+
+export interface ScrcpyServerInfo {
+  readonly path: string;
+  readonly version: string;
+}
+
+const downloadInFlight = new Map<string, Promise<ScrcpyServerInfo>>();
+
+async function fileExists(target: string): Promise<boolean> {
+  try {
+    await access(target, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function detectSystemScrcpyVersion(): Promise<string | null> {
+  const bin = await findBinaryOnPath("scrcpy");
+  if (!bin) return null;
+  const res = await execa(bin, ["--version"], { timeout: 2_000, reject: false, windowsHide: true });
+  const match = res.stdout.match(/^scrcpy\s+(\d+\.\d+\.\d+)/m);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Resolves `scrcpy-server` (Apache-2.0) without committing binary jars:
+ * 1. `SCRCPY_SERVER_PATH` override
+ * 2. `<dataDir>/scrcpy-server-v<version>.jar`
+ * 3. Version-matched system `scrcpy` share path (macOS / Linux / Windows)
+ * 4. One-time atomic download from `Genymobile/scrcpy` releases (unless disabled)
+ */
+export async function resolveScrcpyServer(opts: {
+  dataDir: string;
+  logger: PluginLogger;
+  signal?: AbortSignal;
+}): Promise<ScrcpyServerInfo> {
+  const version = process.env.SCRCPY_SERVER_VERSION?.trim() || DEFAULT_SCRCPY_SERVER_VERSION;
+  const explicit = process.env.SCRCPY_SERVER_PATH?.trim();
+  if (explicit) {
+    if (!(await fileExists(explicit))) {
+      throw new UsbAndroidPluginError("SCRCPY_SERVER_NOT_FOUND", `SCRCPY_SERVER_PATH does not exist: ${explicit}`, {
+        status: 503,
+      });
+    }
+    return { path: explicit, version };
+  }
+
+  const cachedPath = path.join(opts.dataDir, `scrcpy-server-v${version}.jar`);
+  if (await fileExists(cachedPath)) return { path: cachedPath, version };
+
+  const installedVersion = await detectSystemScrcpyVersion().catch(() => null);
+  if (installedVersion && installedVersion.startsWith(`${version.split(".").slice(0, 2).join(".")}.`)) {
+    const shareCandidates: string[] = [];
+    if (process.platform === "darwin") {
+      shareCandidates.push("/opt/homebrew/share/scrcpy/scrcpy-server", "/usr/local/share/scrcpy/scrcpy-server");
+    } else if (process.platform === "win32") {
+      const bin = await findBinaryOnPath("scrcpy");
+      if (bin) shareCandidates.push(path.join(path.dirname(bin), "scrcpy-server"));
+    } else {
+      shareCandidates.push("/usr/share/scrcpy/scrcpy-server", "/usr/local/share/scrcpy/scrcpy-server");
+    }
+    for (const candidate of shareCandidates) {
+      if (await fileExists(candidate)) return { path: candidate, version: installedVersion };
+    }
+  }
+
+  if (process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD === "0") {
+    throw new UsbAndroidPluginError(
+      "SCRCPY_SERVER_NOT_FOUND",
+      `scrcpy-server v${version} not found. Set SCRCPY_SERVER_PATH or run: npx @yume-chan/fetch-scrcpy-server ${version}`,
+      { status: 503 },
+    );
+  }
+
+  const existing = downloadInFlight.get(cachedPath);
+  if (existing) return existing;
+
+  const task = (async (): Promise<ScrcpyServerInfo> => {
+    const url = `https://github.com/Genymobile/scrcpy/releases/download/v${version}/scrcpy-server-v${version}`;
+    opts.logger.info(`Downloading scrcpy-server v${version} (Apache-2.0) to ${cachedPath}`);
+    const timeoutSig = AbortSignal.timeout(30_000);
+    const sig = opts.signal ? AbortSignal.any([opts.signal, timeoutSig]) : timeoutSig;
+    const response = await fetch(url, { signal: sig });
+    if (!response.ok) {
+      throw new UsbAndroidPluginError(
+        "SCRCPY_SERVER_DOWNLOAD_FAILED",
+        `Failed to download scrcpy-server v${version} (HTTP ${response.status}). Set SCRCPY_SERVER_PATH to a local jar.`,
+        { status: 503 },
+      );
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength < 10_000) {
+      throw new UsbAndroidPluginError("SCRCPY_SERVER_DOWNLOAD_FAILED", "Downloaded scrcpy-server archive is unexpectedly small.", {
+        status: 503,
+      });
+    }
+    await mkdir(opts.dataDir, { recursive: true });
+    await writeFileAtomic(cachedPath, bytes, { mode: 0o644 });
+    return { path: cachedPath, version };
+  })().finally(() => {
+    downloadInFlight.delete(cachedPath);
+  });
+
+  downloadInFlight.set(cachedPath, task);
+  return task;
+}
+
+type PacketListener = (packet: OspVideoPacket) => void;
+type DimensionListener = (width: number, height: number) => void;
+
+interface ActiveTransport {
+  readonly stack: AsyncDisposableStack;
+  readonly controller: AbortController;
+  readonly videoSocket: net.Socket;
+  readonly controlSocket: net.Socket;
+  readonly serializer: ScrcpyControlMessageSerializer;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = signal.reason instanceof Error ? signal.reason : new Error("Operation aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+}
+
+function destroySocket(socket: net.Socket): void {
+  socket.removeAllListeners();
+  socket.on("error", () => {});
+  socket.destroy();
+}
+
+function generateScid(): string {
+  // scrcpy v3 expects a positive 31-bit hex session ID.
+  return (randomBytes(4).readUInt32BE(0) & 0x7fff_ffff).toString(16).padStart(8, "0");
+}
+
+function monotonicUs(): bigint {
+  return process.hrtime.bigint() / 1_000n;
+}
+
+function tryConnectVideoDummyByte(port: number, signal?: AbortSignal): Promise<{ socket: net.Socket; remainder: Uint8Array } | null> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return void resolve(null);
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    sock.setNoDelay(true);
+    let settled = false;
+    const finish = (result: { socket: net.Socket; remainder: Uint8Array } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (!result) destroySocket(sock);
+      resolve(result);
+    };
+    const onAbort = () => finish(null);
+    const onFail = () => finish(null);
+    const onData = (chunk: Buffer) => {
+      if (chunk.byteLength === 0) return;
+      if (chunk[0] !== 0x00) return void finish(null);
+      sock.off("data", onData);
+      sock.off("error", onFail);
+      sock.off("close", onFail);
+      finish({ socket: sock, remainder: chunk.subarray(1) });
+    };
+    const timer = setTimeout(() => finish(null), 1_500);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    sock.on("data", onData);
+    sock.on("error", onFail);
+    sock.on("close", onFail);
+  });
+}
+
+/**
+ * Per-device scrcpy session managing H.264 video streaming, normalized input dispatch,
+ * dynamic rotation re-emission, and deterministic `AsyncDisposableStack` teardown.
+ */
+export class ScrcpyDeviceSession {
+  private readonly normalizer = new ScrcpyStreamNormalizer(monotonicUs());
+  private readonly lifecycleQueue = new PQueue({ concurrency: 1 });
+  private readonly inputQueue = new PQueue({ concurrency: 1 });
+  private readonly packetListeners = new Set<PacketListener>();
+  private readonly dimensionListeners = new Set<DimensionListener>();
+
+  private active: ActiveTransport | null = null;
+  private startPromise: Promise<void> | null = null;
+  private readyWaiters = new Set<{ resolve: () => void; reject: (err: Error) => void }>();
+  private contact: TouchContactState = { phase: "idle", generation: 0 };
+  private latestSession: OspVideoPacket | null = null;
+  private latestConfig: OspVideoPacket | null = null;
+  private latestKeyframe: OspVideoPacket | null = null;
+  private targetGeneration = 1;
+  private disposed = false;
+
+  readonly serial: string;
+  private readonly opts: {
+    adb: AdbClient;
+    dataDir: string;
+    logger: PluginLogger;
+    quality?: ScrcpyQualityPreset;
+  };
+
+  constructor(
+    serial: string,
+    opts: {
+      adb: AdbClient;
+      dataDir: string;
+      logger: PluginLogger;
+      quality?: ScrcpyQualityPreset;
+    },
+  ) {
+    this.serial = serial;
+    this.opts = opts;
+  }
+
+  get width(): number {
+    return this.normalizer.width;
+  }
+
+  get height(): number {
+    return this.normalizer.height;
+  }
+
+  get generation(): number {
+    return this.targetGeneration;
+  }
+
+  get subscriberCount(): number {
+    return this.packetListeners.size;
+  }
+
+  get isReady(): boolean {
+    return this.active !== null && !this.active.videoSocket.destroyed && !this.active.controlSocket.destroyed;
+  }
+
+  onPacket(listener: PacketListener): () => void {
+    this.packetListeners.add(listener);
+    return () => {
+      this.packetListeners.delete(listener);
+    };
+  }
+
+  onDimensions(listener: DimensionListener): () => void {
+    this.dimensionListeners.add(listener);
+    return () => {
+      this.dimensionListeners.delete(listener);
+    };
+  }
+
+  getInitialSyncPackets(): OspVideoPacket[] {
+    const out: OspVideoPacket[] = [];
+    if (this.latestSession) out.push(this.latestSession);
+    if (this.latestConfig) out.push(this.latestConfig);
+    if (this.latestKeyframe) out.push(this.latestKeyframe);
+    return out;
+  }
+
+  ensureStarted(signal?: AbortSignal): Promise<void> {
+    if (this.disposed) {
+      return Promise.reject(new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, "usb-android plugin has been stopped", { status: 503 }));
+    }
+    if (this.isReady) return Promise.resolve();
+    if (!this.startPromise) {
+      this.startPromise = this.lifecycleQueue
+        .add(() => this.boot(signal))
+        .finally(() => {
+          this.startPromise = null;
+        });
+    }
+    return this.startPromise;
+  }
+
+  async waitReady(timeoutMs = READY_WAIT_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    if (this.isReady) return;
+    void this.ensureStarted().catch(() => {});
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          cleanup();
+          resolve();
+        },
+        reject: (err: Error) => {
+          cleanup();
+          reject(err);
+        },
+      };
+      const onAbort = () => {
+        waiter.reject(
+          new UsbAndroidPluginError(CORE_ERROR_CODES.PLUGIN_TIMEOUT, "Aborted while waiting for scrcpy control channel", {
+            status: 504,
+            outcomeUnknown: false,
+          }),
+        );
+      };
+      const timer = setTimeout(() => {
+        waiter.reject(
+          new UsbAndroidPluginError(
+            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            `Timed out waiting ${timeoutMs}ms for scrcpy channel on ${this.serial}`,
+            { status: 504, outcomeUnknown: false },
+          ),
+        );
+      }, timeoutMs);
+      timer.unref?.();
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.readyWaiters.delete(waiter);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.readyWaiters.add(waiter);
+    });
+  }
+
+  requestKeyframe(): void {
+    const active = this.active;
+    if (!active || active.controlSocket.destroyed) return;
+    try {
+      active.controlSocket.write(active.serializer.resetVideo());
+    } catch (err) {
+      this.opts.logger.warn(`Failed to send resetVideo to ${this.serial}: ${toErrorMessage(err)}`);
+    }
+  }
+
+  async restart(): Promise<void> {
+    if (this.disposed) return;
+    await this.lifecycleQueue.add(async () => {
+      await this.teardownActive();
+      if (!this.disposed) await this.boot();
+    });
+  }
+
+  async stop(): Promise<void> {
+    this.disposed = true;
+    const stopErr = new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, `Session stopped for ${this.serial}`, { status: 503 });
+    for (const waiter of [...this.readyWaiters]) waiter.reject(stopErr);
+    this.inputQueue.clear();
+    await Promise.race([
+      this.lifecycleQueue.add(() => this.teardownActive()),
+      delay(STOP_TIMEOUT_MS, undefined, { ref: false }),
+    ]);
+  }
+
+  async sendInput(events: readonly DeviceInputEvent[], signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    await this.waitReady(READY_WAIT_TIMEOUT_MS, signal);
+    await this.inputQueue.add(async () => {
+      for (const ev of events) {
+        throwIfAborted(signal);
+        await this.dispatchSingleInput(ev, signal);
+      }
+    });
+  }
+
+  async sendRawAndroidKeycode(keycode: number, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    await this.waitReady(READY_WAIT_TIMEOUT_MS, signal);
+    await this.inputQueue.add(async () => {
+      throwIfAborted(signal);
+      await this.pressKeyCode(keycode, 0, 30, signal);
+    });
+  }
+
+  async captureScreenshot(signal?: AbortSignal): Promise<{ mimeType: "image/png"; width: number; height: number; dataBase64: string; generation: number }> {
+    throwIfAborted(signal);
+    const res = await this.opts.adb.execBuffer(["-s", this.serial, "exec-out", "screencap", "-p"], {
+      timeoutMs: OSP_TIMEOUTS_MS.SCREENSHOT,
+      signal,
+    });
+    if (res.exitCode !== 0 || res.stdout.byteLength === 0) {
+      throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, res.stderr.trim() || `screencap failed for ${this.serial}`, {
+        status: 500,
+      });
+    }
+    const dims = parsePngDimensions(res.stdout);
+    return {
+      mimeType: "image/png",
+      width: dims?.width ?? this.width,
+      height: dims?.height ?? this.height,
+      dataBase64: Buffer.from(res.stdout).toString("base64"),
+      generation: this.targetGeneration,
+    };
+  }
+
+  private async boot(signal?: AbortSignal): Promise<void> {
+    if (this.disposed || this.isReady) return;
+    this.normalizer.reset();
+    this.latestSession = this.latestConfig = this.latestKeyframe = null;
+    this.contact = { phase: "idle", generation: this.contact.generation + 1 };
+
+    const stack = new AsyncDisposableStack();
+    const controller = new AbortController();
+    const combinedSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    stack.defer(() => {
+      controller.abort();
+    });
+
+    try {
+      const server = await resolveScrcpyServer({
+        dataDir: this.opts.dataDir,
+        logger: this.opts.logger,
+        signal: combinedSignal,
+      });
+      const adbPath = await this.opts.adb.requireAdbPath();
+      const scid = generateScid();
+      const remoteJar = `/data/local/tmp/anyscreendive-${scid}.jar`;
+      const options = createScrcpyOptions(scid, this.opts.quality ?? "sharp");
+      const serializer = new ScrcpyControlMessageSerializer(options);
+
+      const fwd = await this.opts.adb.execDevice(this.serial, ["forward", "tcp:0", `localabstract:scrcpy_${scid}`], {
+        timeoutMs: 5_000,
+        signal: combinedSignal,
+      });
+      if (fwd.exitCode !== 0) {
+        throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, fwd.stderr.trim() || "adb forward failed", { status: 500 });
+      }
+      const port = Number.parseInt(fwd.stdout.trim(), 10);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, `Invalid forwarded port: ${fwd.stdout.trim()}`, { status: 500 });
+      }
+      await this.opts.adb.trackForward(this.serial, port);
+      let forwardRemoved = false;
+      const removeForward = async () => {
+        if (forwardRemoved) return;
+        forwardRemoved = true;
+        await this.opts.adb.removeForward(this.serial, port);
+      };
+      stack.defer(removeForward);
+
+      const push = await this.opts.adb.execDevice(this.serial, ["push", server.path, remoteJar], {
+        timeoutMs: 10_000,
+        signal: combinedSignal,
+      });
+      if (push.exitCode !== 0) {
+        throw new UsbAndroidPluginError(CORE_ERROR_CODES.INTERNAL_ERROR, push.stderr.trim() || "Failed to push scrcpy-server jar", {
+          status: 500,
+        });
+      }
+      stack.defer(async () => {
+        await this.opts.adb.execDevice(this.serial, ["shell", "rm", "-f", remoteJar], { timeoutMs: 2_000 }).catch(() => {});
+      });
+
+      const serverProc = execa(adbPath, buildScrcpyServerArgs(this.serial, remoteJar, server.version, options), {
+        stdio: "ignore",
+        windowsHide: true,
+        reject: false,
+        cancelSignal: controller.signal,
+      });
+      let procExited = false;
+      void serverProc.finally(() => {
+        procExited = true;
+      });
+      stack.defer(async () => {
+        if (!procExited) {
+          serverProc.kill("SIGTERM");
+          await Promise.race([serverProc.catch(() => {}), delay(800, undefined, { ref: false })]);
+          if (!procExited) serverProc.kill("SIGKILL");
+        }
+      });
+
+      const handshake = await pRetry(
+        async () => {
+          if (this.disposed || combinedSignal.aborted || procExited) {
+            throw new AbortError(`scrcpy-server exited before handshake on ${this.serial}`);
+          }
+          const attempt = await tryConnectVideoDummyByte(port, combinedSignal);
+          if (!attempt) throw new Error(`scrcpy dummy byte not ready on ${this.serial}`);
+          const controlSocket = net.createConnection({ host: "127.0.0.1", port });
+          controlSocket.setNoDelay(true);
+          controlSocket.on("error", () => {});
+          return { videoSocket: attempt.socket, controlSocket, initialBytes: attempt.remainder };
+        },
+        {
+          retries: 100,
+          factor: 1,
+          minTimeout: 60,
+          maxTimeout: 60,
+          maxRetryTime: HANDSHAKE_TIMEOUT_MS,
+          signal: combinedSignal,
+        },
+      );
+
+      stack.defer(() => destroySocket(handshake.videoSocket));
+      stack.defer(() => destroySocket(handshake.controlSocket));
+
+      // Remove adb forward now that both abstract sockets are connected.
+      await removeForward();
+      if (this.disposed || handshake.videoSocket.destroyed || handshake.controlSocket.destroyed) {
+        await stack.disposeAsync();
+        return;
+      }
+
+      const active: ActiveTransport = {
+        stack,
+        controller,
+        videoSocket: handshake.videoSocket,
+        controlSocket: handshake.controlSocket,
+        serializer,
+      };
+      this.active = active;
+
+      const onDisconnect = () => {
+        if (this.active !== active) return;
+        this.active = null;
+        this.contact = { phase: "idle", generation: this.contact.generation + 1 };
+        void stack.disposeAsync().catch(() => {});
+      };
+      handshake.videoSocket.on("data", (chunk: Buffer) => {
+        if (this.active === active) this.consumeVideoBytes(chunk);
+      });
+      handshake.videoSocket.on("close", onDisconnect);
+      handshake.videoSocket.on("error", onDisconnect);
+      handshake.controlSocket.on("close", onDisconnect);
+      handshake.controlSocket.on("error", onDisconnect);
+
+      if (handshake.initialBytes.byteLength > 0) this.consumeVideoBytes(handshake.initialBytes);
+      for (const waiter of [...this.readyWaiters]) waiter.resolve();
+    } catch (err) {
+      await stack.disposeAsync().catch(() => {});
+      const wrapped =
+        err instanceof UsbAndroidPluginError
+          ? err
+          : new UsbAndroidPluginError(
+              isAbortError(err) ? CORE_ERROR_CODES.PLUGIN_TIMEOUT : CORE_ERROR_CODES.INTERNAL_ERROR,
+              `Failed to start scrcpy on ${this.serial}: ${toErrorMessage(err)}`,
+              { status: isAbortError(err) ? 504 : 500, cause: err },
+            );
+      for (const waiter of [...this.readyWaiters]) waiter.reject(wrapped);
+      throw wrapped;
+    }
+  }
+
+  private async teardownActive(): Promise<void> {
+    const active = this.active;
+    this.active = null;
+    if (active && this.contact.phase === "down") {
+      try {
+        const pt = normalizePointerCoords(this.contact.x, this.contact.y, this.width || 1080, this.height || 2400);
+        active.controlSocket.write(
+          active.serializer.injectTouch({
+            action: AndroidMotionEventAction.Up,
+            pointerId: 0n,
+            pointerX: pt.x,
+            pointerY: pt.y,
+            videoWidth: pt.videoWidth,
+            videoHeight: pt.videoHeight,
+            pressure: 0,
+            actionButton: 0,
+            buttons: 0,
+          }),
+        );
+      } catch {
+        // Ignore teardown write failures.
+      }
+    }
+    this.contact = { phase: "idle", generation: this.contact.generation + 1 };
+    if (active) {
+      await Promise.race([active.stack.disposeAsync().catch(() => {}), delay(STOP_TIMEOUT_MS, undefined, { ref: false })]);
+    }
+  }
+
+  private consumeVideoBytes(chunk: Uint8Array): void {
+    let packets: OspVideoPacket[];
+    try {
+      packets = this.normalizer.append(chunk, monotonicUs());
+    } catch (err) {
+      this.opts.logger.warn(`Resetting scrcpy normalizer for ${this.serial}: ${toErrorMessage(err)}`);
+      this.normalizer.reset();
+      return;
+    }
+    for (const pkt of packets) {
+      if (pkt.kind === "session") {
+        this.latestSession = pkt;
+        this.targetGeneration += 1;
+        for (const listener of this.dimensionListeners) listener(pkt.width, pkt.height);
+      } else if (pkt.kind === "config") {
+        this.latestConfig = pkt;
+      } else if (pkt.kind === "keyframe") {
+        this.latestKeyframe = pkt;
+      }
+      for (const listener of this.packetListeners) listener(pkt);
+    }
+  }
+
+  private writeControl(bytes: Uint8Array, signal?: AbortSignal): void {
+    throwIfAborted(signal);
+    const active = this.active;
+    if (!active || active.controlSocket.destroyed) {
+      throw new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, `scrcpy control socket is not connected for ${this.serial}`, {
+        status: 503,
+      });
+    }
+    active.controlSocket.write(bytes);
+  }
+
+  private getSerializer(): ScrcpyControlMessageSerializer {
+    const active = this.active;
+    if (!active) {
+      throw new UsbAndroidPluginError(CORE_ERROR_CODES.SERVICE_UNAVAILABLE, `scrcpy control channel unavailable for ${this.serial}`, {
+        status: 503,
+      });
+    }
+    return active.serializer;
+  }
+
+  private async dispatchSingleInput(event: DeviceInputEvent, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
+    switch (event.type) {
+      case "pointer": {
+        if (event.action === "hover") return;
+        const reduced = reduceTouchContact(this.contact, { type: event.action, x: event.x, y: event.y });
+        if (!reduced.accept || reduced.action === undefined) return;
+        this.contact = reduced.nextState;
+        const coords = normalizePointerCoords(event.x, event.y, this.width || 1080, this.height || 2400);
+        const pressed = event.action === "down" || event.action === "move";
+        const btn = mapPointerButton(event.button);
+        const buf = this.getSerializer().injectTouch({
+          action: reduced.action,
+          pointerId: BigInt(event.pointerId ?? 0),
+          pointerX: coords.x,
+          pointerY: coords.y,
+          videoWidth: coords.videoWidth,
+          videoHeight: coords.videoHeight,
+          pressure: pressed ? 1 : 0,
+          actionButton: btn,
+          buttons: pressed ? btn : 0,
+        });
+        this.writeControl(buf, signal);
+        return;
+      }
+      case "scroll": {
+        if (this.contact.phase === "down") return;
+        const seg = computeScrollSegment(event.x, event.y, event.deltaX, event.deltaY);
+        if (!seg) return;
+        await this.performSwipe(seg.nx1, seg.ny1, seg.nx2, seg.ny2, signal);
+        return;
+      }
+      case "text": {
+        if (!event.text.length) return;
+        if (isAllDigits(event.text)) {
+          for (const ch of event.text) {
+            const keyCode = androidDigitKeycode(ch);
+            if (keyCode !== null) await this.pressKeyCode(keyCode, 0, 25, signal);
+          }
+          return;
+        }
+        if (isPrintableAscii(event.text)) {
+          this.writeControl(this.getSerializer().injectText(event.text), signal);
+          return;
+        }
+        const packet = this.getSerializer().setClipboard({ sequence: 0n, paste: true, content: event.text });
+        this.writeControl(Array.isArray(packet) ? packet[0] : packet, signal);
+        return;
+      }
+      case "key": {
+        const mapped = mapW3cKeyToAndroid(event.key, event.modifiers);
+        if (!mapped) return;
+        const act = event.action ?? "press";
+        if (act === "press") {
+          await this.pressKeyCode(mapped.keyCode, mapped.metaState, 30, signal);
+        } else {
+          this.writeControl(
+            this.getSerializer().injectKeyCode({
+              action: androidKeyEventAction(act),
+              keyCode: mapped.keyCode as never,
+              repeat: 0,
+              metaState: mapped.metaState as never,
+            }),
+            signal,
+          );
+        }
+        return;
+      }
+      case "system_key": {
+        if (event.key === "home" && this.contact.phase === "down") {
+          await this.dispatchSingleInput(
+            { type: "pointer", action: "up", x: this.contact.x, y: this.contact.y },
+            signal,
+          );
+        }
+        await this.pressKeyCode(mapSystemKeyToAndroid(event.key), 0, 30, signal);
+        return;
+      }
+      case "clipboard": {
+        const packet = this.getSerializer().setClipboard({
+          sequence: 0n,
+          paste: event.paste ?? false,
+          content: event.text,
+        });
+        this.writeControl(Array.isArray(packet) ? packet[0] : packet, signal);
+        return;
+      }
+    }
+  }
+
+  private async pressKeyCode(keyCode: number, metaState: number, pauseMs: number, signal?: AbortSignal): Promise<void> {
+    this.writeControl(
+      this.getSerializer().injectKeyCode({
+        action: androidKeyEventAction("down"),
+        keyCode: keyCode as never,
+        repeat: 0,
+        metaState: metaState as never,
+      }),
+      signal,
+    );
+    await delay(pauseMs, undefined, { signal });
+    this.writeControl(
+      this.getSerializer().injectKeyCode({
+        action: androidKeyEventAction("up"),
+        keyCode: keyCode as never,
+        repeat: 0,
+        metaState: metaState as never,
+      }),
+      signal,
+    );
+  }
+
+  private async performSwipe(nx1: number, ny1: number, nx2: number, ny2: number, signal?: AbortSignal): Promise<void> {
+    const startGen = this.contact.generation;
+    await this.dispatchSingleInput({ type: "pointer", action: "down", x: nx1, y: ny1 }, signal);
+    const steps = 4;
+    for (let i = 1; i <= steps; i++) {
+      await delay(16, undefined, { signal });
+      if (this.contact.generation !== startGen + 1) return;
+      const t = i / steps;
+      await this.dispatchSingleInput(
+        {
+          type: "pointer",
+          action: i === steps ? "up" : "move",
+          x: nx1 + (nx2 - nx1) * t,
+          y: ny1 + (ny2 - ny1) * t,
+        },
+        signal,
+      );
+    }
+  }
+}

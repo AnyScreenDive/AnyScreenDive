@@ -1,0 +1,431 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  CORE_ERROR_CODES,
+  OSP_FEATURES,
+  OSP_TIMEOUTS_MS,
+  OSP_VERSION,
+  parseDeviceId,
+  parseGenerationId,
+  parsePluginId,
+  toIsoTimestampUtc,
+  type DeviceDTO,
+  type DeviceId,
+  type DeviceInputEvent,
+  type DeviceInputResponse,
+  type DeviceLeaseRequest,
+  type DeviceLeaseResponse,
+  type DeviceScreenshotResponse,
+  type GenerationId,
+  type HostResumeEvent,
+  type InProcessPluginContext,
+  type OspCallOptions,
+  type OspDevicePlugin,
+  type OspManifest,
+  type OspStreamSession,
+  type OspStreamSink,
+  type ToolCallRequest,
+  type ToolCallResponse,
+  type ToolkitSpec,
+} from "@anyscreendive/protocol";
+import {
+  AdbClient,
+  WIRELESS_INSTANCE_CONFIG_SCHEMA,
+  WirelessInstanceStore,
+  isLoopbackHostname,
+  parseWirelessHostPort,
+  parseWirelessInstanceInput,
+  type AdbDiscoveredDevice,
+  type StoredWirelessDevice,
+} from "./adb.ts";
+import { UsbAndroidPluginError, toErrorMessage } from "./errors.ts";
+import { decodeBinaryInputPacket } from "./framing.ts";
+import { ScrcpyDeviceSession } from "./scrcpy-stream.ts";
+import { ANDROID_USB_TOOLKIT, executeAndroidTool } from "./tools.ts";
+
+const PLUGIN_ID = parsePluginId("usb-android");
+const PLUGIN_VERSION = "1.0.0";
+const STOP_DEADLINE_MS = 2_500;
+const ANDROID_INPUT_CAPS = ["touch", "scroll", "keyboard", "clipboard", "system_keys"] as const;
+
+interface ActiveLease {
+  readonly leaseId: string;
+  expiresAtMs: number;
+}
+
+function resolveSkillsDir(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(here, "../skills");
+}
+
+function toDeviceDto(opts: {
+  serial: string;
+  name: string;
+  kind: "usb" | "wireless" | "emulator";
+  state: "available" | "leased" | "offline";
+  deletable: boolean;
+  adbState?: string;
+  transportId?: string;
+  width: number;
+  height: number;
+}): DeviceDTO {
+  return {
+    id: parseDeviceId(opts.serial),
+    pluginId: PLUGIN_ID,
+    name: opts.name,
+    platform: "android",
+    state: opts.state,
+    deletable: opts.deletable,
+    capabilities: {
+      platform: "android",
+      codecs: ["h264"],
+      inputs: [...ANDROID_INPUT_CAPS],
+      nativeWidth: opts.width,
+      nativeHeight: opts.height,
+    },
+    meta: {
+      transport: opts.kind,
+      ...(opts.adbState ? { adbState: opts.adbState } : {}),
+      ...(opts.transportId ? { transportId: opts.transportId } : {}),
+    },
+  };
+}
+
+function buildDeviceList(
+  discovered: readonly AdbDiscoveredDevice[],
+  configured: readonly StoredWirelessDevice[],
+  leases: ReadonlyMap<string, ActiveLease>,
+  sessions: ReadonlyMap<string, ScrcpyDeviceSession>,
+  nowMs: number,
+): DeviceDTO[] {
+  const bySerial = new Map<string, AdbDiscoveredDevice>();
+  for (const dev of discovered) bySerial.set(dev.serial, dev);
+
+  const isLeased = (serial: string): boolean => {
+    const lease = leases.get(serial);
+    return lease !== undefined && lease.expiresAtMs > nowMs;
+  };
+
+  const results: DeviceDTO[] = [];
+  const handled = new Set<string>();
+
+  for (const dev of discovered) {
+    const saved = configured.find((item) => item.id === dev.serial);
+    const session = sessions.get(dev.serial);
+    const online = dev.isReady;
+    results.push(
+      toDeviceDto({
+        serial: dev.serial,
+        name: saved?.name ?? (dev.kind === "usb" ? `${dev.model} (USB)` : `${dev.model} (${dev.serial})`),
+        kind: dev.kind,
+        state: online ? (isLeased(dev.serial) ? "leased" : "available") : "offline",
+        deletable: saved !== undefined,
+        adbState: dev.state,
+        transportId: dev.transportId,
+        width: session?.width ?? 0,
+        height: session?.height ?? 0,
+      }),
+    );
+    handled.add(dev.serial);
+  }
+
+  for (const saved of configured) {
+    if (handled.has(saved.id)) continue;
+    const session = sessions.get(saved.id);
+    results.push(
+      toDeviceDto({
+        serial: saved.id,
+        name: saved.name,
+        kind: "wireless",
+        state: bySerial.get(saved.id)?.isReady ? (isLeased(saved.id) ? "leased" : "available") : "offline",
+        deletable: true,
+        adbState: "offline",
+        width: session?.width ?? 0,
+        height: session?.height ?? 0,
+      }),
+    );
+  }
+
+  return results;
+}
+
+export default async function createPlugin(ctx: InProcessPluginContext): Promise<OspDevicePlugin> {
+  const adb = new AdbClient(ctx.dataDir);
+  const store = new WirelessInstanceStore(ctx.dataDir);
+  const leases = new Map<string, ActiveLease>();
+  const sessions = new Map<string, ScrcpyDeviceSession>();
+  const manifest: OspManifest = {
+    ospVersion: OSP_VERSION,
+    pluginId: PLUGIN_ID,
+    name: "Android (USB & Wireless ADB)",
+    version: PLUGIN_VERSION,
+    providerKind: "in-process",
+    features: [OSP_FEATURES.INSTANCE_CRUD],
+    skillsDir: resolveSkillsDir(),
+    instanceConfigSchema: WIRELESS_INSTANCE_CONFIG_SCHEMA,
+  };
+
+  let stopped = false;
+  let stopPromise: Promise<void> | null = null;
+
+  await store.load();
+  // Clean up any leftover `adb forward` mappings persisted by an unclean previous exit.
+  void adb.cleanupStaleForwards().catch((err) => {
+    ctx.logger.warn(`Stale adb forward cleanup skipped: ${toErrorMessage(err)}`);
+  });
+
+  const getOrCreateSession = (serial: string): ScrcpyDeviceSession => {
+    let session = sessions.get(serial);
+    if (!session) {
+      session = new ScrcpyDeviceSession(serial, { adb, dataDir: ctx.dataDir, logger: ctx.logger });
+      sessions.set(serial, session);
+    }
+    return session;
+  };
+
+  const disposeSession = async (serial: string): Promise<void> => {
+    const session = sessions.get(serial);
+    if (!session) return;
+    sessions.delete(serial);
+    await session.stop();
+  };
+
+  const handleResume = async (ev: HostResumeEvent): Promise<void> => {
+    if (stopped) return;
+    const activeSerials = [...sessions.keys()];
+    if (ev.reason === "network_shift") {
+      const wirelessSerials = store
+        .list()
+        .map((item) => item.id)
+        .filter((serial) => !isLoopbackHostname(parseWirelessHostPort(serial)?.host ?? ""));
+      await adb.pruneOfflineAndReconnect(wirelessSerials);
+      await Promise.allSettled(
+        activeSerials
+          .filter((serial) => {
+            const hp = parseWirelessHostPort(serial);
+            return hp !== null && !isLoopbackHostname(hp.host);
+          })
+          .map((serial) => sessions.get(serial)?.restart()),
+      );
+      return;
+    }
+    // System wake: restart all active scrcpy sessions so stale USB/wireless pipes heal cleanly.
+    const wirelessSerials = store
+      .list()
+      .map((item) => item.id)
+      .filter((serial) => !isLoopbackHostname(parseWirelessHostPort(serial)?.host ?? ""));
+    if (wirelessSerials.length > 0) await adb.pruneOfflineAndReconnect(wirelessSerials);
+    await Promise.allSettled(activeSerials.map((serial) => sessions.get(serial)?.restart()));
+  };
+
+  const unsubscribeResume = ctx.onHostResume?.(handleResume);
+
+  const plugin: OspDevicePlugin = {
+    manifest,
+
+    async listDevices(options?: OspCallOptions): Promise<DeviceDTO[]> {
+      let discovered: AdbDiscoveredDevice[] = [];
+      try {
+        discovered = await adb.listDevices(options?.signal);
+      } catch (err) {
+        ctx.logger.warn(`adb listDevices failed: ${toErrorMessage(err)}`);
+      }
+      return buildDeviceList(discovered, store.list(), leases, sessions, Date.now());
+    },
+
+    async createDevice(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO> {
+      const parsed = parseWirelessInstanceInput(config);
+      const saved = await store.upsert(parsed);
+      let connected = false;
+      try {
+        connected = await adb.connectWireless(saved.id, { timeoutMs: 4_000, signal: options?.signal });
+      } catch (err) {
+        ctx.logger.warn(`adb connect ${saved.id} failed after saving: ${toErrorMessage(err)}`);
+      }
+      return toDeviceDto({
+        serial: saved.id,
+        name: saved.name,
+        kind: "wireless",
+        state: connected ? "available" : "offline",
+        deletable: true,
+        adbState: connected ? "device" : "offline",
+        width: 0,
+        height: 0,
+      });
+    },
+
+    async deleteDevice(deviceId: DeviceId): Promise<void> {
+      const saved = store.get(deviceId);
+      if (!saved) {
+        // Distinguish non-deletable hardware devices from idempotent deletion of absent wireless records.
+        const discovered = await adb.listDevices().catch(() => []);
+        const physical = discovered.find((d) => d.serial === deviceId);
+        if (physical) {
+          throw new UsbAndroidPluginError(
+            CORE_ERROR_CODES.NOT_DELETABLE,
+            `Device ${deviceId} is not a deletable wireless instance`,
+            { status: 405 },
+          );
+        }
+        return;
+      }
+      leases.delete(deviceId);
+      await disposeSession(deviceId);
+      await adb.disconnectWireless(deviceId);
+      await store.remove(deviceId);
+    },
+
+    async lease(deviceId: DeviceId, req: DeviceLeaseRequest): Promise<DeviceLeaseResponse> {
+      const ttlSeconds = req.ttlSeconds ?? OSP_TIMEOUTS_MS.DEFAULT_LEASE_TTL_SECONDS;
+      const nowMs = Date.now();
+      const expiresAtMs = nowMs + ttlSeconds * 1000;
+      const existing = leases.get(deviceId);
+      const leaseId = existing && existing.expiresAtMs > nowMs ? existing.leaseId : `lease-${randomUUID()}`;
+      leases.set(deviceId, { leaseId, expiresAtMs });
+      return {
+        ok: true,
+        leaseId,
+        expiresAt: toIsoTimestampUtc(expiresAtMs),
+      };
+    },
+
+    async releaseLease(deviceId: DeviceId): Promise<void> {
+      leases.delete(deviceId);
+    },
+
+    async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
+      const session = getOrCreateSession(deviceId);
+      const shot = await session.captureScreenshot(options?.signal);
+      return {
+        ok: true,
+        mimeType: shot.mimeType,
+        width: shot.width,
+        height: shot.height,
+        timestampMs: Date.now(),
+        generation: parseGenerationId(shot.generation),
+        dataBase64: shot.dataBase64,
+      };
+    },
+
+    async sendInput(
+      deviceId: DeviceId,
+      events: DeviceInputEvent[],
+      expectedGeneration?: GenerationId,
+      options?: OspCallOptions,
+    ): Promise<DeviceInputResponse> {
+      const session = getOrCreateSession(deviceId);
+      if (expectedGeneration !== undefined && session.generation !== expectedGeneration) {
+        throw new UsbAndroidPluginError(
+          CORE_ERROR_CODES.STALE_TARGET_GENERATION,
+          `Expected generation ${expectedGeneration}, current generation is ${session.generation}`,
+          { status: 409, generation: session.generation },
+        );
+      }
+      await session.sendInput(events, options?.signal);
+      return {
+        ok: true,
+        generation: parseGenerationId(session.generation),
+      };
+    },
+
+    async listTools(): Promise<ToolkitSpec[]> {
+      return [ANDROID_USB_TOOLKIT];
+    },
+
+    async callTool(
+      deviceId: DeviceId,
+      toolkitId: string,
+      toolName: string,
+      req: ToolCallRequest,
+      options?: OspCallOptions,
+    ): Promise<ToolCallResponse> {
+      return executeAndroidTool({
+        adb,
+        serial: deviceId,
+        toolkitId,
+        toolName,
+        args: req.args,
+        signal: options?.signal,
+      });
+    },
+
+    async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
+      const session = getOrCreateSession(deviceId);
+      let closed = false;
+
+      const offPacket = session.onPacket((pkt) => {
+        if (!closed) sink.sendBinary(pkt.rawPacket);
+      });
+      const offDims = session.onDimensions(() => {
+        if (!closed) sink.sendJson({ type: "generation", generation: session.generation });
+      });
+
+      const syncPackets = session.getInitialSyncPackets();
+      if (syncPackets.length > 0) {
+        for (const pkt of syncPackets) sink.sendBinary(pkt.rawPacket);
+        sink.sendJson({ type: "generation", generation: session.generation });
+      }
+
+      if (!session.isReady) {
+        void session.ensureStarted(options?.signal).catch((err) => {
+          if (!closed) {
+            ctx.logger.warn(`Failed to start stream for ${deviceId}: ${toErrorMessage(err)}`);
+            sink.close(1011, "scrcpy start failed");
+          }
+        });
+      }
+
+      return {
+        async handleInput(event: DeviceInputEvent, callOpts?: OspCallOptions): Promise<void> {
+          await session.sendInput([event], callOpts?.signal);
+        },
+        async handleBinaryInput(packet: Uint8Array, callOpts?: OspCallOptions): Promise<void> {
+          const decoded = decodeBinaryInputPacket(packet);
+          if (!decoded) return;
+          if (decoded.kind === "keycode") {
+            await session.sendRawAndroidKeycode(decoded.keycode, callOpts?.signal);
+            return;
+          }
+          await session.sendInput([decoded.event], callOpts?.signal);
+        },
+        async handleControl(message: Record<string, unknown>): Promise<void> {
+          if (message.type === "request_keyframe") session.requestKeyframe();
+        },
+        async requestKeyframe(): Promise<void> {
+          session.requestKeyframe();
+        },
+        async close(): Promise<void> {
+          if (closed) return;
+          closed = true;
+          offPacket();
+          offDims();
+          const activeLease = leases.get(deviceId);
+          const stillLeased = activeLease !== undefined && activeLease.expiresAtMs > Date.now();
+          if (session.subscriberCount === 0 && !stillLeased) {
+            await disposeSession(deviceId);
+          }
+        },
+      };
+    },
+
+    async stop(): Promise<void> {
+      if (stopPromise) return stopPromise;
+      stopped = true;
+      stopPromise = (async () => {
+        unsubscribeResume?.();
+        const activeSessions = [...sessions.values()];
+        sessions.clear();
+        leases.clear();
+        await Promise.race([
+          Promise.allSettled([...activeSessions.map((s) => s.stop()), adb.removeAllTrackedForwards()]),
+          delay(STOP_DEADLINE_MS, undefined, { ref: false }),
+        ]);
+      })();
+      return stopPromise;
+    },
+  };
+
+  return plugin;
+}

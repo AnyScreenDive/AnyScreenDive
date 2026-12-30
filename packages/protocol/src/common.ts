@@ -1,0 +1,187 @@
+import { z } from "zod";
+
+export const ANYSCREENDIVE_APP_NAME = "anyscreendive" as const;
+
+export const DEFAULT_PORTS = {
+  release: 19627,
+  dev: 19628,
+} as const;
+
+export const APP_CONTROL_TOKEN_HEADER = "X-AnyScreenDive-Token" as const;
+export const SESSION_COOKIE_NAME = "anyscreendive_session" as const;
+export const OSP_TOKEN_ENV = "ANYSCREENDIVE_OSP_TOKEN" as const;
+export const PARENT_WATCHDOG_ENV = "ANYSCREENDIVE_PARENT_WATCHDOG" as const;
+
+export const PLUGIN_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,62}$/;
+export const PluginIdSchema = z
+  .string()
+  .regex(PLUGIN_ID_REGEX, "Expected pluginId matching ^[a-z0-9][a-z0-9-]{0,62}$")
+  .brand<"PluginId">();
+export type PluginId = z.infer<typeof PluginIdSchema>;
+
+export function parsePluginId(value: string): PluginId {
+  return PluginIdSchema.parse(value);
+}
+
+export const DEVICE_ID_REGEX = /^[A-Za-z0-9._:-]+$/;
+export const DeviceIdSchema = z
+  .string()
+  .regex(DEVICE_ID_REGEX, "Expected deviceId matching ^[A-Za-z0-9._:-]+$")
+  .brand<"DeviceId">();
+export type DeviceId = z.infer<typeof DeviceIdSchema>;
+
+export function parseDeviceId(value: string): DeviceId {
+  return DeviceIdSchema.parse(value);
+}
+
+export const PTS_53_MASK = 0x001f_ffff_ffff_ffffn;
+export const PTS_53_MAX = 0x001f_ffff_ffff_ffff;
+
+export const Pts53Schema = z
+  .number()
+  .int()
+  .min(0)
+  .max(PTS_53_MAX, "Expected 53-bit unsigned safe integer PTS")
+  .brand<"Pts53">();
+export type Pts53 = z.infer<typeof Pts53Schema>;
+
+export function parsePts53(value: number): Pts53 {
+  return Pts53Schema.parse(value);
+}
+
+export const GenerationIdSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(Number.MAX_SAFE_INTEGER)
+  .brand<"GenerationId">();
+export type GenerationId = z.infer<typeof GenerationIdSchema>;
+
+export function parseGenerationId(value: number): GenerationId {
+  return GenerationIdSchema.parse(value);
+}
+
+export const WHOLE_SECOND_ISO_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+
+export const IsoTimestampUtcSchema = z
+  .string()
+  .regex(WHOLE_SECOND_ISO_REGEX, "Expected whole-second UTC ISO8601 (YYYY-MM-DDTHH:mm:ssZ)")
+  .refine((value) => {
+    const ms = Date.parse(value);
+    if (!Number.isFinite(ms)) return false;
+    return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z") === value;
+  }, "Expected valid calendar UTC ISO8601 timestamp")
+  .brand<"IsoTimestampUtc">();
+export type IsoTimestampUtc = z.infer<typeof IsoTimestampUtcSchema>;
+
+export function parseIsoTimestampUtc(value: string): IsoTimestampUtc {
+  return IsoTimestampUtcSchema.parse(value);
+}
+
+export function toIsoTimestampUtc(input: Date | number | string = new Date()): IsoTimestampUtc {
+  const date = input instanceof Date ? input : new Date(input);
+  const ms = date.getTime();
+  if (!Number.isFinite(ms)) {
+    throw new RangeError(`Invalid date input for toIsoTimestampUtc: ${String(input)}`);
+  }
+  const truncatedMs = Math.floor(ms / 1000) * 1000;
+  return new Date(truncatedMs).toISOString().replace(/\.\d{3}Z$/, "Z") as IsoTimestampUtc;
+}
+
+export const BuildChannelSchema = z.enum(["release", "dev"]);
+export type BuildChannel = z.infer<typeof BuildChannelSchema>;
+
+export const HostOSSchema = z.enum(["darwin", "win32", "linux"]);
+export type HostOS = z.infer<typeof HostOSSchema>;
+
+export const HostArchSchema = z.enum(["arm64", "x64"]);
+export type HostArch = z.infer<typeof HostArchSchema>;
+
+export const STANDARD_PLATFORMS = ["android", "ios", "harmony", "web", "desktop"] as const;
+export const StandardPlatformSchema = z.enum(STANDARD_PLATFORMS);
+export type StandardPlatform = z.infer<typeof StandardPlatformSchema>;
+
+/** Open platform string per OSP v1; recommended values are in STANDARD_PLATFORMS. */
+export const PlatformKindSchema = z.string().min(1);
+export type PlatformKind = z.infer<typeof PlatformKindSchema>;
+
+export const CORE_ERROR_CODES = {
+  UNAUTHORIZED: "UNAUTHORIZED",
+  FORBIDDEN_ORIGIN: "FORBIDDEN_ORIGIN",
+  INVALID_HOST: "INVALID_HOST",
+  INVALID_TICKET: "INVALID_TICKET",
+  NOT_FOUND: "NOT_FOUND",
+  BAD_REQUEST: "BAD_REQUEST",
+  INTERNAL_ERROR: "INTERNAL_ERROR",
+  SERVICE_UNAVAILABLE: "SERVICE_UNAVAILABLE",
+  DEVICE_BUSY: "DEVICE_BUSY",
+  DISK_LOW: "DISK_LOW",
+  UNSUPPORTED_OSP_VERSION: "UNSUPPORTED_OSP_VERSION",
+  INVALID_INSTANCE_CONFIG: "INVALID_INSTANCE_CONFIG",
+  NOT_DELETABLE: "NOT_DELETABLE",
+  PLUGIN_TIMEOUT: "PLUGIN_TIMEOUT",
+  TOOL_TIMEOUT: "TOOL_TIMEOUT",
+  STALE_TARGET_GENERATION: "STALE_TARGET_GENERATION",
+  FORBIDDEN_PLUGIN_FIELD: "FORBIDDEN_PLUGIN_FIELD",
+  REMOTE_PLUGIN_HOST_NOT_ALLOWED: "REMOTE_PLUGIN_HOST_NOT_ALLOWED",
+  PLUGIN_NOT_FOUND: "PLUGIN_NOT_FOUND",
+  DEVICE_NOT_FOUND: "DEVICE_NOT_FOUND",
+} as const;
+export type CoreErrorCode = (typeof CORE_ERROR_CODES)[keyof typeof CORE_ERROR_CODES];
+
+export const CoreEndpointInfoSchema = z.object({
+  pid: z.number().int().positive(),
+  port: z.number().int().min(1).max(65535),
+  token: z.string().min(1),
+  version: z.string().min(1),
+  coreVersion: z.string().min(1),
+  coreBuild: z.string().min(1),
+  channel: BuildChannelSchema,
+  bindHost: z.string().min(1).default("127.0.0.1"),
+  startedAt: IsoTimestampUtcSchema,
+});
+export type CoreEndpointInfo = z.infer<typeof CoreEndpointInfoSchema>;
+
+export const EventLoopDelayStatsSchema = z.object({
+  min: z.number().nonnegative(),
+  mean: z.number().nonnegative(),
+  max: z.number().nonnegative(),
+  p50: z.number().nonnegative(),
+  p95: z.number().nonnegative(),
+  p99: z.number().nonnegative(),
+});
+export type EventLoopDelayStats = z.infer<typeof EventLoopDelayStatsSchema>;
+
+export const CoreHealthResponseSchema = z.object({
+  ok: z.literal(true),
+  pid: z.number().int().positive(),
+  port: z.number().int().min(0).max(65535),
+  channel: BuildChannelSchema,
+  version: z.string().min(1),
+  coreVersion: z.string().min(1),
+  build: z.string().min(1),
+  coreBuild: z.string().min(1),
+  startedAt: IsoTimestampUtcSchema,
+  uptimeSec: z.number().nonnegative(),
+  rssMB: z.number().nonnegative(),
+  heapUsedMB: z.number().nonnegative(),
+  piLoaded: z.boolean(),
+  activeTasks: z.number().int().nonnegative(),
+  activeLeases: z.number().int().nonnegative(),
+  attachedClients: z.number().int().nonnegative(),
+  activePlugins: z.number().int().nonnegative(),
+  onlineDeviceCount: z.number().int().nonnegative(),
+  eventLoopDelayMs: EventLoopDelayStatsSchema,
+});
+export type CoreHealthResponse = z.infer<typeof CoreHealthResponseSchema>;
+
+export const ApiErrorResponseSchema = z.object({
+  ok: z.literal(false),
+  errorCode: z.string().min(1),
+  error: z.string().min(1),
+  outcomeUnknown: z.boolean().optional(),
+  generation: GenerationIdSchema.optional(),
+  fieldErrors: z.record(z.string()).optional(),
+  details: z.unknown().optional(),
+});
+export type ApiErrorResponse = z.infer<typeof ApiErrorResponseSchema>;

@@ -1,0 +1,387 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import {
+  type CreateInProcessPlugin,
+  decodeDirtyRectPayload,
+  decodeFrameHeader,
+  DIRTY_RECT_CODEC,
+  parseGenerationId,
+  VIDEO_FRAME_HEADER,
+} from "@anyscreendive/protocol";
+import sharp from "sharp";
+import { RFB_ENCODINGS, vncAuthResponse } from "../src/rfb-codec.ts";
+
+async function loadBuiltPlugin(): Promise<CreateInProcessPlugin> {
+  const mod = (await import("../dist/index.mjs" as string)) as { default: CreateInProcessPlugin };
+  return mod.default;
+}
+
+function encodeCompactLen(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  if (len < 0x4000) return Buffer.from([(len & 0x7f) | 0x80, len >> 7]);
+  return Buffer.from([(len & 0x7f) | 0x80, ((len >> 7) & 0x7f) | 0x80, len >> 14]);
+}
+
+function buildRect(x: number, y: number, w: number, h: number, encoding: number, body: Buffer): Buffer {
+  const hdr = Buffer.alloc(12);
+  hdr.writeUInt16BE(x, 0);
+  hdr.writeUInt16BE(y, 2);
+  hdr.writeUInt16BE(w, 4);
+  hdr.writeUInt16BE(h, 6);
+  hdr.writeInt32BE(encoding, 8);
+  return Buffer.concat([hdr, body]);
+}
+
+function buildFramebufferUpdate(rects: Buffer[]): Buffer {
+  const hdr = Buffer.alloc(4);
+  hdr[0] = 0; // FramebufferUpdate
+  hdr.writeUInt16BE(rects.length, 2);
+  return Buffer.concat([hdr, ...rects]);
+}
+
+async function startMockRfbServer(password: string, jpegTile: Buffer) {
+  const receivedPointers: Array<{ mask: number; x: number; y: number }> = [];
+  const receivedKeys: Array<{ down: boolean; keysym: number }> = [];
+  const receivedCutTexts: string[] = [];
+  const receivedEncodings: number[][] = [];
+  let activeSocket: Socket | null = null;
+  let challengeSent = Buffer.alloc(0);
+  let width = 64;
+  let height = 48;
+  let sentInitial = false;
+
+  const sendFullRefresh = (socket: Socket, w: number, h: number) => {
+    const leftW = Math.floor(w / 2);
+    const rightW = w - leftW;
+    const tightJpegBody = Buffer.concat([
+      Buffer.from([0x90]),
+      encodeCompactLen(jpegTile.length),
+      jpegTile,
+    ]);
+    const tightFillBody = Buffer.from([0x80, 0x00, 0x00, 0xff]);
+    socket.write(
+      buildFramebufferUpdate([
+        buildRect(0, 0, leftW, h, RFB_ENCODINGS.TIGHT, tightJpegBody),
+        buildRect(leftW, 0, rightW, h, RFB_ENCODINGS.TIGHT, tightFillBody),
+      ]),
+    );
+  };
+
+  const server: Server = createServer((socket) => {
+    activeSocket = socket;
+    sentInitial = false;
+    let stage: "version" | "sec-choice" | "auth-resp" | "client-init" | "ready" = "version";
+    let buf = Buffer.alloc(0);
+
+    socket.write("RFB 003.008\n", "ascii");
+
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length > 0) {
+        if (stage === "version") {
+          if (buf.length < 12) return;
+          buf = buf.subarray(12);
+          socket.write(Buffer.from([1, 2])); // 1 type: VNC Auth (2)
+          stage = "sec-choice";
+        } else if (stage === "sec-choice") {
+          if (buf.length < 1) return;
+          buf = buf.subarray(1);
+          challengeSent = randomBytes(16);
+          socket.write(challengeSent);
+          stage = "auth-resp";
+        } else if (stage === "auth-resp") {
+          if (buf.length < 16) return;
+          const resp = buf.subarray(0, 16);
+          buf = buf.subarray(16);
+          const expected = vncAuthResponse(password, challengeSent);
+          if (!resp.equals(expected)) {
+            const fail = Buffer.alloc(4);
+            fail.writeUInt32BE(1, 0);
+            const reason = Buffer.from("Bad password", "utf8");
+            const rlen = Buffer.alloc(4);
+            rlen.writeUInt32BE(reason.length, 0);
+            socket.write(Buffer.concat([fail, rlen, reason]));
+            socket.end();
+            return;
+          }
+          socket.write(Buffer.alloc(4)); // SecurityResult OK
+          stage = "client-init";
+        } else if (stage === "client-init") {
+          if (buf.length < 1) return;
+          buf = buf.subarray(1);
+          const name = Buffer.from("MockDesktop", "utf8");
+          const init = Buffer.alloc(24 + name.length);
+          init.writeUInt16BE(width, 0);
+          init.writeUInt16BE(height, 2);
+          init[4] = 32;
+          init[5] = 24;
+          init[7] = 1;
+          init.writeUInt16BE(255, 8);
+          init.writeUInt16BE(255, 10);
+          init.writeUInt16BE(255, 12);
+          init[14] = 0;
+          init[15] = 8;
+          init[16] = 16;
+          init.writeUInt32BE(name.length, 20);
+          name.copy(init, 24);
+          socket.write(init);
+          stage = "ready";
+        } else {
+          const msgType = buf[0]!;
+          if (msgType === 0) {
+            if (buf.length < 20) return;
+            buf = buf.subarray(20);
+          } else if (msgType === 2) {
+            if (buf.length < 4) return;
+            const count = buf.readUInt16BE(2);
+            if (buf.length < 4 + count * 4) return;
+            const encs: number[] = [];
+            for (let i = 0; i < count; i++) encs.push(buf.readInt32BE(4 + i * 4));
+            receivedEncodings.push(encs);
+            buf = buf.subarray(4 + count * 4);
+          } else if (msgType === 3) {
+            if (buf.length < 10) return;
+            const incremental = buf[1] === 1;
+            buf = buf.subarray(10);
+            if (!incremental || !sentInitial) {
+              sentInitial = true;
+              sendFullRefresh(socket, width, height);
+            }
+          } else if (msgType === 4) {
+            if (buf.length < 8) return;
+            receivedKeys.push({ down: buf[1] === 1, keysym: buf.readUInt32BE(4) });
+            buf = buf.subarray(8);
+          } else if (msgType === 5) {
+            if (buf.length < 6) return;
+            receivedPointers.push({ mask: buf[1]!, x: buf.readUInt16BE(2), y: buf.readUInt16BE(4) });
+            buf = buf.subarray(6);
+          } else if (msgType === 6) {
+            if (buf.length < 8) return;
+            const len = buf.readUInt32BE(4);
+            if (buf.length < 8 + len) return;
+            receivedCutTexts.push(buf.subarray(8, 8 + len).toString("utf8"));
+            buf = buf.subarray(8 + len);
+          } else {
+            socket.destroy();
+            return;
+          }
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+
+  return {
+    port: addr.port,
+    receivedPointers,
+    receivedKeys,
+    receivedCutTexts,
+    receivedEncodings,
+    pushCopyRect(srcX: number, srcY: number, x: number, y: number, w: number, h: number) {
+      const copyBody = Buffer.alloc(4);
+      copyBody.writeUInt16BE(srcX, 0);
+      copyBody.writeUInt16BE(srcY, 2);
+      activeSocket?.write(buildFramebufferUpdate([buildRect(x, y, w, h, RFB_ENCODINGS.COPY_RECT, copyBody)]));
+    },
+    pushResize(newW: number, newH: number) {
+      width = newW;
+      height = newH;
+      activeSocket?.write(buildFramebufferUpdate([buildRect(0, 0, newW, newH, RFB_ENCODINGS.DESKTOP_SIZE, Buffer.alloc(0))]));
+    },
+    close: () =>
+      new Promise<void>((resolve) => {
+        activeSocket?.destroy();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+describe("vnc-remote-desktop loopback integration", () => {
+  it("runs auth, 0o600 secret storage, Tight JPEG passthrough, CopyRect, resize, input, tools, and sharp screenshot", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-test-"));
+    const password = "s3cr3tPw";
+    const redJpeg = await sharp({
+      create: { width: 32, height: 48, channels: 3, background: { r: 240, g: 20, b: 20 } },
+    })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+
+    const mock = await startMockRfbServer(password, redJpeg);
+    const logs: string[] = [];
+    const createPlugin = await loadBuiltPlugin();
+    const plugin = await createPlugin({
+      dataDir,
+      configDir: dataDir,
+      logger: {
+        info: (m) => logs.push(`info:${m}`),
+        warn: (m) => logs.push(`warn:${m}`),
+        error: (m) => logs.push(`error:${m}`),
+      },
+    });
+
+    try {
+      const device = await plugin.createDevice!({
+        name: "Lab Desktop",
+        host: "127.0.0.1",
+        port: mock.port,
+        password,
+      });
+      assert.equal(device.deletable, true);
+      assert.deepEqual(device.meta?.password, { hasValue: true });
+      assert.equal(JSON.stringify(device).includes(password), false);
+
+      // Secret file must be 0o600 on POSIX
+      if (process.platform !== "win32") {
+        const st = await stat(join(dataDir, "secrets", `${device.id}.secret`));
+        assert.equal(st.mode & 0o777, 0o600);
+      }
+
+      const frames: Uint8Array[] = [];
+      let waiter: (() => void) | null = null;
+      const waitFrames = async (predicate: () => boolean, timeoutMs = 4000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) throw new Error(`Timed out waiting for frames (got ${frames.length})`);
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 25);
+            waiter = () => {
+              clearTimeout(t);
+              resolve();
+            };
+          });
+          waiter = null;
+        }
+      };
+
+      const session = await plugin.openStream(device.id, {
+        sendBinary: (frame) => {
+          frames.push(frame);
+          waiter?.();
+        },
+        sendJson: () => {},
+        close: () => {},
+      });
+
+      // Wait for initial 0x80 Session + 2 REFRESH dirty-rect tiles (Tight JPEG + Tight Fill)
+      await waitFrames(() => frames.length >= 3);
+      const h0 = decodeFrameHeader(frames[0]!);
+      assert.deepEqual(h0, { kind: "session", width: 64, height: 48, isClientResize: false, payloadSize: 0 });
+
+      const h1 = decodeFrameHeader(frames[1]!);
+      assert.equal(h1.kind, "dirty-rect");
+      assert.equal(h1.isRefresh, true);
+      assert.equal(h1.isBatchEnd, false);
+      const t1 = decodeDirtyRectPayload(frames[1]!, VIDEO_FRAME_HEADER.HEADER_SIZE, h1.payloadSize);
+      assert.equal(t1.codec, DIRTY_RECT_CODEC.JPEG);
+      assert.deepEqual(Buffer.from(t1.data), redJpeg); // exact zero-reencode passthrough!
+
+      const h2 = decodeFrameHeader(frames[2]!);
+      assert.equal(h2.kind, "dirty-rect");
+      assert.equal(h2.isRefresh, true);
+      assert.equal(h2.isBatchEnd, true);
+
+      // CopyRect incremental update: codec=3 and REFRESH MUST be false
+      mock.pushCopyRect(0, 0, 32, 0, 32, 48);
+      await waitFrames(() => frames.length >= 4);
+      const h3 = decodeFrameHeader(frames[3]!);
+      assert.equal(h3.kind, "dirty-rect");
+      assert.equal(h3.isRefresh, false);
+      assert.equal(h3.isBatchEnd, true);
+      const t3 = decodeDirtyRectPayload(frames[3]!, VIDEO_FRAME_HEADER.HEADER_SIZE, h3.payloadSize);
+      assert.equal(t3.codec, DIRTY_RECT_CODEC.COPY_RECT);
+      assert.equal(t3.srcX, 0);
+      assert.equal(t3.srcY, 0);
+
+      // worker_threads + sharp /screenshot full-frame composition (both halves now red!)
+      const shot = await plugin.screenshot(device.id);
+      assert.equal(shot.ok, true);
+      assert.equal(shot.mimeType, "image/jpeg");
+      assert.equal(shot.width, 64);
+      assert.equal(shot.height, 48);
+      const { data: rawPixels, info } = await sharp(Buffer.from(shot.dataBase64, "base64"))
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const leftPx = (24 * info.width + 10) * info.channels;
+      const rightPx = (24 * info.width + 48) * info.channels;
+      assert(rawPixels[leftPx]! > 180 && rawPixels[leftPx + 2]! < 80, "left half should be red from Tight JPEG");
+      assert(rawPixels[rightPx]! > 180 && rawPixels[rightPx + 2]! < 80, "right half should be red after CopyRect");
+
+      // DesktopSize resize emits new 0x80 Session + fresh non-incremental REFRESH batch
+      const beforeResize = frames.length;
+      mock.pushResize(80, 60);
+      await waitFrames(() => frames.length >= beforeResize + 3);
+      assert.deepEqual(decodeFrameHeader(frames[beforeResize]!), {
+        kind: "session",
+        width: 80,
+        height: 60,
+        isClientResize: false,
+        payloadSize: 0,
+      });
+      const resizeTile = decodeFrameHeader(frames[beforeResize + 1]!);
+      assert.equal(resizeTile.kind, "dirty-rect");
+      assert.equal(resizeTile.isRefresh, true);
+
+      // Input events + generation guard + AbortSignal check
+      await plugin.sendInput(
+        device.id,
+        [
+          { type: "pointer", action: "hover", x: 0.5, y: 0.5 },
+          { type: "pointer", action: "down", x: 0.5, y: 0.5, button: "left" },
+          { type: "pointer", action: "up", x: 0.5, y: 0.5, button: "left" },
+          { type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 120 },
+          { type: "key", key: "Enter", action: "press" },
+          { type: "clipboard", text: "hello-vnc", paste: false },
+        ],
+        parseGenerationId(1),
+      );
+      await assert.rejects(
+        () =>
+          plugin.sendInput(device.id, [{ type: "key", key: "a" }], parseGenerationId(99)),
+        (err: { errorCode?: string; status?: number }) =>
+          err.errorCode === "STALE_TARGET_GENERATION" && err.status === 409,
+      );
+      const aborted = new AbortController();
+      aborted.abort(new Error("timed out"));
+      await assert.rejects(() =>
+        plugin.sendInput(device.id, [{ type: "key", key: "b" }], undefined, { signal: aborted.signal }),
+      );
+
+      // Tools: send_shortcut & clipboard_paste
+      const shortcutRes = await plugin.callTool(device.id, "vnc-remote-desktop", "send_shortcut", {
+        args: { shortcut: "Ctrl+Shift+T" },
+      });
+      assert.equal(shortcutRes.ok, true);
+
+      // Wait briefly for loopback socket flush
+      await new Promise((r) => setTimeout(r, 80));
+      assert(mock.receivedPointers.some((p) => p.mask === 1));
+      assert(mock.receivedPointers.some((p) => p.mask === 1 << 4)); // scroll down btn 5
+      assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0xff0d)); // Enter
+      assert(mock.receivedCutTexts.includes("hello-vnc"));
+      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.TIGHT));
+      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.COPY_RECT));
+      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.DESKTOP_SIZE));
+
+      // Clean close + delete removes secret + idempotent stop within 3s
+      await session.close();
+      await plugin.deleteDevice!(device.id);
+      assert.deepEqual(await plugin.listDevices(), []);
+      const stopStart = Date.now();
+      await plugin.stop();
+      await plugin.stop();
+      assert(Date.now() - stopStart < 3000);
+    } finally {
+      await plugin.stop();
+      await mock.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});

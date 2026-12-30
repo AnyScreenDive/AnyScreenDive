@@ -1,0 +1,600 @@
+"""OSP v1 loopback DeviceBackend using 2-segment routes, 12B/53-bit framing, and generation guard."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import struct
+import time
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote, urlparse, urlunparse
+
+import httpx
+import websockets
+
+from skydive_ext.devices._dispatch import dispatch_mobile_action
+from skydive_ext.devices.h264_decoder import (
+    FrameRingBuffer,
+    H264StreamDecoder,
+    parse_h264_sps_dimensions,
+    parse_jpeg_dimensions,
+)
+from skydive_ext.devices.protocol import (
+    ControlResult,
+    DeviceCapabilities,
+    DeviceFrame,
+    DevicePlatform,
+)
+from skydive_ext.engine.credentials import is_loopback_url, resolve_http_proxy, sanitize_no_proxy
+
+PTS53_MAX = 0x001F_FFFF_FFFF_FFFF
+MAX_FRAME_PAYLOAD = 32 * 1024 * 1024
+FRAME_HEADER_BYTES = 12
+
+FRAME_H264_DELTA = 0x00
+FRAME_JPEG = 0x10
+FRAME_H264_KEY = 0x20
+FRAME_DIRTY_RECT = 0x30
+FRAME_H264_CONFIG = 0x40
+FRAME_SESSION = 0x80
+
+SESSION_CLIENT_RESIZE = 0x01
+DIRTY_REFRESH = 0x01
+DIRTY_BATCH_END = 0x02
+
+DIRTY_CODEC_JPEG = 0
+DIRTY_CODEC_PNG = 1
+DIRTY_CODEC_RAW_RGBA = 2
+DIRTY_CODEC_COPY_RECT = 3
+
+OSP_LEASE_TTL_SECONDS = 120
+_VALID_PLATFORMS = frozenset({"android", "ios", "harmony", "macos", "desktop", "web"})
+
+
+@dataclass(frozen=True)
+class DirtyRectPayload:
+    x: int
+    y: int
+    width: int
+    height: int
+    codec: int
+    data: bytes
+    src_x: int | None = None
+    src_y: int | None = None
+
+
+@dataclass(frozen=True)
+class OspFrame:
+    kind: int
+    flags: int
+    pts_us: int
+    payload: bytes
+    width: int = 0
+    height: int = 0
+    is_client_resize: bool = False
+    dirty_refresh: bool = False
+    dirty_batch_end: bool = False
+    dirty_rect: DirtyRectPayload | None = None
+
+
+def decode_dirty_rect_payload(payload: bytes) -> DirtyRectPayload | None:
+    """Decode ``0x30`` DirtyRectTile payload: 8B ``x,y,w,h`` + 1B codec + tile bytes."""
+    if len(payload) < 9:
+        return None
+    x, y, w, h, codec = struct.unpack_from(">HHHHB", payload, 0)
+    data = payload[9:]
+    if codec == DIRTY_CODEC_COPY_RECT:
+        if len(data) < 4:
+            return None
+        sx, sy = struct.unpack_from(">HH", data, 0)
+        return DirtyRectPayload(x=x, y=y, width=w, height=h, codec=codec, data=data, src_x=sx, src_y=sy)
+    return DirtyRectPayload(x=x, y=y, width=w, height=h, codec=codec, data=data)
+
+
+def encode_osp_frame(
+    *,
+    kind: int,
+    payload: bytes = b"",
+    pts_us: int = 0,
+    flags: int = 0,
+    width: int = 0,
+    height: int = 0,
+) -> bytes:
+    """Encode a 12-byte big-endian OSP v1 binary frame with 53-bit safe PTS."""
+    masked_kind = kind & 0xF0
+    b0 = masked_kind | (flags & 0x0F)
+    if masked_kind == FRAME_SESSION:
+        header = struct.pack(">B3xII", b0, max(0, int(width)), max(0, int(height)))
+        return header
+    if len(payload) > MAX_FRAME_PAYLOAD:
+        raise ValueError(f"OSP frame payload exceeds 32 MiB limit: {len(payload)}")
+    pts = int(pts_us)
+    if pts < 0 or pts > PTS53_MAX:
+        raise ValueError(f"PTS must fit within unsigned 53-bit range [0, {PTS53_MAX}], got {pts}")
+    first_u64 = ((b0 & 0xFF) << 56) | pts
+    return struct.pack(">QI", first_u64, len(payload)) + payload
+
+
+def decode_osp_frame(raw: bytes | bytearray | memoryview) -> OspFrame | None:
+    """Decode a 12-byte big-endian OSP v1 binary frame using exact ``b0 & 0xF0`` matching."""
+    buf = bytes(raw)
+    if len(buf) < FRAME_HEADER_BYTES:
+        return None
+    b0 = buf[0]
+    kind = b0 & 0xF0
+    flags = b0 & 0x0F
+    if kind == FRAME_SESSION:
+        width, height = struct.unpack_from(">II", buf, 4)
+        return OspFrame(
+            kind=FRAME_SESSION,
+            flags=flags,
+            pts_us=0,
+            payload=b"",
+            width=width,
+            height=height,
+            is_client_resize=bool(flags & SESSION_CLIENT_RESIZE),
+        )
+    if kind not in (FRAME_H264_DELTA, FRAME_JPEG, FRAME_H264_KEY, FRAME_DIRTY_RECT, FRAME_H264_CONFIG):
+        return None
+    first_u64, payload_len = struct.unpack_from(">QI", buf, 0)
+    if payload_len > MAX_FRAME_PAYLOAD or len(buf) < FRAME_HEADER_BYTES + payload_len:
+        return None
+    pts = first_u64 & PTS53_MAX
+    payload = buf[FRAME_HEADER_BYTES : FRAME_HEADER_BYTES + payload_len]
+    if kind == FRAME_DIRTY_RECT:
+        dirty = decode_dirty_rect_payload(payload)
+        return OspFrame(
+            kind=FRAME_DIRTY_RECT,
+            flags=flags,
+            pts_us=pts,
+            payload=payload,
+            dirty_refresh=bool(flags & DIRTY_REFRESH),
+            dirty_batch_end=bool(flags & DIRTY_BATCH_END),
+            dirty_rect=dirty,
+        )
+    return OspFrame(kind=kind, flags=flags, pts_us=pts, payload=payload)
+
+
+def compute_input_timeout_s(events: list[dict[str, Any]]) -> float:
+    """Match OSP v1 input timeout formula: ``min(15s, 2.5s + 1s + 20ms * textLength)``."""
+    text_len = sum(len(str(ev.get("text") or "")) for ev in events if ev.get("type") == "text")
+    return min(15.0, 2.5 + 1.0 + 0.02 * text_len)
+
+
+def build_device_http_url(base_url: str, plugin_id: str, device_id: str, suffix: str = "") -> str:
+    root = base_url.rstrip("/")
+    path = f"{root}/api/v1/devices/{quote(plugin_id, safe='')}/{quote(device_id, safe='')}"
+    return f"{path}{suffix}" if suffix else path
+
+
+def build_device_ws_url(base_url: str, plugin_id: str, device_id: str) -> str:
+    parsed = urlparse(base_url)
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    path = f"/ws/stream/{quote(plugin_id, safe='')}/{quote(device_id, safe='')}"
+    return urlunparse((scheme, parsed.netloc, path, "", "", ""))
+
+
+def _norm_platform(raw: Any) -> DevicePlatform:
+    val = str(raw or "desktop").strip().lower()
+    return val if val in _VALID_PLATFORMS else "desktop"  # type: ignore[return-value]
+
+
+class OspDeviceBackend:
+    """Primary OSP v1 DeviceBackend talking 2-segment HTTP/WS endpoints on Core."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        plugin_id: str,
+        device_id: str,
+        auth_token: str = "",
+        platform: DevicePlatform | None = None,
+        coord_space: str = "pixel",
+        max_edge: int = 1470,
+        jpeg_quality: int = 65,
+        acquire_lease: bool = True,
+    ) -> None:
+        sanitize_no_proxy()
+        self.base_url = base_url.rstrip("/")
+        self.plugin_id = plugin_id
+        self.device_id = device_id
+        self.serial = f"{plugin_id}:{device_id}"
+        self._auth_token = auth_token.strip()
+        self.platform: DevicePlatform = platform or "desktop"
+        self.coord_space = coord_space
+        self.max_edge = max_edge
+        self.jpeg_quality = jpeg_quality
+        self._acquire_lease = acquire_lease
+        self._is_loopback = is_loopback_url(self.base_url)
+        self.ring = FrameRingBuffer(max_frames=16)
+        self.capabilities = DeviceCapabilities(platform=self.platform)
+        self._generation = 0
+        self._target_id = device_id
+        self._current_url = ""
+        self._pending_alert: dict[str, Any] | None = None
+        self._lease_id: str | None = None
+        self._control_connected = False
+        self._stopping = False
+        self._h264_config = b""
+        self._stream_size: tuple[int, int] = (0, 0)
+        self._decoder: H264StreamDecoder | None = None
+        self._stream_task: asyncio.Task[None] | None = None
+        self._lease_task: asyncio.Task[None] | None = None
+        self._client = httpx.AsyncClient(
+            trust_env=False,
+            proxy=resolve_http_proxy(self.base_url),
+            timeout=httpx.Timeout(10.0, connect=5.0),
+        )
+
+    def _headers(self) -> dict[str, str]:
+        hdrs = {"Content-Type": "application/json"}
+        if self._auth_token:
+            hdrs["Authorization"] = f"Bearer {self._auth_token}"
+        return hdrs
+
+    @property
+    def control_connected(self) -> bool:
+        return self._control_connected
+
+    @property
+    def active_target_generation(self) -> int:
+        return self._generation
+
+    @property
+    def active_target_id(self) -> str:
+        return self._target_id
+
+    @property
+    def current_url(self) -> str:
+        return self._current_url
+
+    @property
+    def uses_dirty_rect(self) -> bool:
+        return bool(self.capabilities.codecs and self.capabilities.codecs[0] == "dirty-rect")
+
+    def consume_observed_alert(self) -> dict[str, Any] | None:
+        obs, self._pending_alert = self._pending_alert, None
+        return obs
+
+    def _record_observed_alert(self, raw_alert: Any) -> None:
+        if isinstance(raw_alert, dict):
+            self._pending_alert = dict(raw_alert)
+        elif isinstance(raw_alert, str) and raw_alert.strip():
+            self._pending_alert = {"text": raw_alert.strip(), "buttons": [], "source": f"osp:{self.plugin_id}"}
+
+    def _apply_meta(self, meta: Any, generation: Any = None) -> None:
+        if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0:
+            self._generation = generation
+        if isinstance(meta, dict):
+            url = str(meta.get("currentUrl") or meta.get("current_url") or "").strip()
+            if url:
+                self._current_url = url
+            if "observedAlert" in meta:
+                self._record_observed_alert(meta.get("observedAlert"))
+
+    async def _probe_device_meta(self) -> None:
+        list_url = f"{self.base_url}/api/v1/devices?pluginId={quote(self.plugin_id, safe='')}"
+        with contextlib.suppress(Exception):
+            resp = await self._client.get(list_url, headers=self._headers(), timeout=3.0)
+            if resp.status_code != 200:
+                return
+            payload = resp.json()
+            dev: dict[str, Any] | None = None
+            if isinstance(payload, dict) and isinstance(payload.get("devices"), list):
+                for item in payload["devices"]:
+                    if isinstance(item, dict) and str(item.get("id") or "") == self.device_id:
+                        dev = item
+                        break
+            elif isinstance(payload, dict) and isinstance(payload.get("device"), dict):
+                dev = payload["device"]
+            if dev is not None:
+                self.platform = _norm_platform(dev.get("platform") or self.platform)
+                caps = dev.get("capabilities") if isinstance(dev.get("capabilities"), dict) else {}
+                codecs = tuple(str(c).strip().lower() for c in (caps.get("codecs") or ("jpeg",)) if str(c).strip())
+                inputs = tuple(str(i).strip().lower() for i in (caps.get("inputs") or ()) if str(i).strip())
+                self.capabilities = DeviceCapabilities(
+                    platform=_norm_platform(caps.get("platform") or self.platform),
+                    codecs=codecs or ("jpeg",),
+                    inputs=inputs or ("touch", "mouse", "keyboard", "system_keys"),
+                    supports_clipboard_text="clipboard" in inputs,
+                    supports_hardware_back="system_keys" in inputs,
+                    native_width=int(caps.get("nativeWidth") or 0),
+                    native_height=int(caps.get("nativeHeight") or 0),
+                )
+                self._apply_meta(dev.get("meta"), dev.get("generation"))
+
+    async def _acquire_or_renew_lease(self) -> None:
+        url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/lease")
+        resp = await self._client.post(url, headers=self._headers(), json={"ttlSeconds": OSP_LEASE_TTL_SECONDS}, timeout=5.0)
+        if resp.status_code < 400:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("leaseId"):
+                self._lease_id = str(data["leaseId"])
+
+    async def _lease_loop(self) -> None:
+        interval_s = OSP_LEASE_TTL_SECONDS / 2.0
+        while not self._stopping:
+            await asyncio.sleep(interval_s)
+            if self._stopping:
+                break
+            with contextlib.suppress(Exception):
+                await self._acquire_or_renew_lease()
+
+    async def start(self) -> None:
+        self._stopping = False
+        await self._probe_device_meta()
+        if self._acquire_lease:
+            with contextlib.suppress(Exception):
+                await self._acquire_or_renew_lease()
+            self._lease_task = asyncio.create_task(self._lease_loop(), name=f"osp-lease-{self.plugin_id}")
+        self._control_connected = True
+        if self.uses_dirty_rect:
+            with contextlib.suppress(Exception):
+                await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+        else:
+            self._stream_task = asyncio.create_task(self._stream_loop(), name=f"osp-stream-{self.plugin_id}")
+            with contextlib.suppress(Exception):
+                await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self._control_connected = False
+        for task in (self._stream_task, self._lease_task):
+            if task is not None and not task.done():
+                task.cancel()
+        for task in (self._stream_task, self._lease_task):
+            if task is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        self._stream_task = self._lease_task = None
+        if self._decoder is not None:
+            self._decoder.stop()
+            self._decoder = None
+        if self._acquire_lease:
+            url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/lease")
+            with contextlib.suppress(Exception):
+                await self._client.delete(url, headers=self._headers(), timeout=3.0)
+        await self._client.aclose()
+
+    def _on_decoded_rgb(self, rgb: bytes, width: int, height: int) -> None:
+        meta = {"target_generation": self._generation, "target_id": self._target_id}
+        if self._current_url:
+            meta["currentUrl"] = self._current_url
+        self.ring.push(rgb=rgb, width=width, height=height, jpeg_bytes=b"", source="osp-h264", meta=meta)
+
+    def _handle_binary_frame(self, raw: bytes) -> None:
+        fr = decode_osp_frame(raw)
+        if fr is None:
+            return
+        if fr.kind == FRAME_SESSION:
+            self._stream_size = (fr.width, fr.height)
+            if self._decoder is not None:
+                self._decoder.stop()
+                self._decoder = None
+            return
+        if fr.kind == FRAME_JPEG and fr.payload:
+            dims = parse_jpeg_dimensions(fr.payload) or self._stream_size
+            w, h = dims if (dims[0] > 0 and dims[1] > 0) else (self.capabilities.native_width, self.capabilities.native_height)
+            meta = {"target_generation": self._generation, "target_id": self._target_id}
+            if self._current_url:
+                meta["currentUrl"] = self._current_url
+            self.ring.push(jpeg_bytes=fr.payload, width=w, height=h, source="osp-jpeg", meta=meta)
+            return
+        if fr.kind == FRAME_H264_CONFIG and fr.payload:
+            self._h264_config = fr.payload
+            if dims := parse_h264_sps_dimensions(fr.payload):
+                self._stream_size = dims
+            return
+        if fr.kind in (FRAME_H264_KEY, FRAME_H264_DELTA) and fr.payload:
+            if self._decoder is None and self._stream_size[0] > 0 and self._stream_size[1] > 0:
+                self._decoder = H264StreamDecoder(
+                    self._stream_size[0], self._stream_size[1], on_frame=self._on_decoded_rgb
+                )
+                self._decoder.start()
+            if self._decoder is not None:
+                chunk = (self._h264_config + fr.payload) if (fr.kind == FRAME_H264_KEY and self._h264_config) else fr.payload
+                self._decoder.feed(chunk)
+
+    def _handle_text_message(self, text: str) -> None:
+        import json
+
+        with contextlib.suppress(ValueError):
+            msg = json.loads(text)
+            if isinstance(msg, dict) and msg.get("type") == "generation":
+                self._apply_meta(msg, msg.get("generation"))
+
+    async def _stream_loop(self) -> None:
+        ws_url = build_device_ws_url(self.base_url, self.plugin_id, self.device_id)
+        hdrs = {"Authorization": f"Bearer {self._auth_token}"} if self._auth_token else None
+        backoff = 0.75
+        while not self._stopping:
+            try:
+                connect_kw: dict[str, Any] = {"max_size": MAX_FRAME_PAYLOAD + 64, "ping_interval": 15, "ping_timeout": 15}
+                if hdrs:
+                    connect_kw["additional_headers"] = hdrs
+                if self._is_loopback:
+                    connect_kw["proxy"] = None
+                async with websockets.connect(ws_url, **connect_kw) as ws:
+                    backoff = 0.75
+                    self._control_connected = True
+                    async for msg in ws:
+                        if self._stopping:
+                            return
+                        if isinstance(msg, bytes):
+                            self._handle_binary_frame(msg)
+                        elif isinstance(msg, str):
+                            self._handle_text_message(msg)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                if self._stopping:
+                    return
+                await asyncio.sleep(backoff)
+                backoff = min(4.0, backoff * 1.6)
+
+    def get_latest_frame(self) -> DeviceFrame | None:
+        return self.ring.get_latest()
+
+    def get_frame_ago(self, delta_ms: float) -> DeviceFrame | None:
+        return self.ring.get_frame_ago(delta_ms)
+
+    async def wait_for_frame(self, after_seq: int, timeout_ms: int = 2000) -> DeviceFrame | None:
+        if self.uses_dirty_rect:
+            await self.capture_screen_frame(seq=after_seq + 1, max_edge=self.max_edge, quality=self.jpeg_quality)
+            return self.get_latest_frame()
+        return await self.ring.wait_for_frame(after_seq, timeout_ms=timeout_ms)
+
+    async def capture_screen_frame(self, seq: int = 0, max_edge: int = 1470, quality: int = 65) -> DeviceFrame:
+        del seq, max_edge, quality
+        url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/screenshot")
+        resp = await self._client.get(url, headers=self._headers(), timeout=5.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_b64 = str(payload.get("dataBase64") or "")
+        img_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+        dims = parse_jpeg_dimensions(img_bytes) if img_bytes else None
+        w = int(payload.get("width") or (dims[0] if dims else 0))
+        h = int(payload.get("height") or (dims[1] if dims else 0))
+        self._apply_meta(payload.get("meta"), payload.get("generation"))
+        meta: dict[str, Any] = {"target_generation": self._generation, "target_id": self._target_id}
+        if self._current_url:
+            meta["currentUrl"] = self._current_url
+        mime = str(payload.get("mimeType") or "image/jpeg")
+        return self.ring.push(jpeg_bytes=img_bytes, width=w, height=h, mime_type=mime, source="osp-screenshot", meta=meta)
+
+    async def send_input(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        expected_generation: int | None = None,
+    ) -> ControlResult:
+        t0 = time.perf_counter()
+        url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/input")
+        body: dict[str, Any] = {"events": events}
+        eff_gen = self._generation if expected_generation is None else expected_generation
+        if eff_gen is not None and eff_gen > 0:
+            body["expectedGeneration"] = int(eff_gen)
+        timeout_s = compute_input_timeout_s(events)
+        try:
+            resp = await self._client.post(url, headers=self._headers(), json=body, timeout=timeout_s)
+        except httpx.TimeoutException:
+            return ControlResult(
+                False,
+                "PLUGIN_TIMEOUT",
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                raw={"errorCode": "PLUGIN_TIMEOUT", "outcome_unknown": True},
+            )
+        except httpx.HTTPError as exc:
+            return ControlResult(False, str(exc), elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        if resp.status_code == 409 or data.get("errorCode") == "STALE_TARGET_GENERATION":
+            if isinstance(data.get("generation"), int):
+                self._generation = int(data["generation"])
+            return ControlResult(
+                False,
+                "STALE_TARGET_GENERATION",
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                raw=data,
+            )
+        if resp.status_code == 504 or data.get("outcomeUnknown") is True:
+            return ControlResult(
+                False,
+                str(data.get("errorCode") or "PLUGIN_TIMEOUT"),
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                raw={**data, "outcome_unknown": True},
+            )
+        self._apply_meta(data.get("meta"), data.get("generation"))
+        if "observedAlert" in data:
+            self._record_observed_alert(data.get("observedAlert"))
+        ok = bool(data.get("ok", 200 <= resp.status_code < 300))
+        return ControlResult(
+            ok,
+            None if ok else str(data.get("errorCode") or data.get("error") or f"HTTP {resp.status_code}"),
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            raw=data,
+        )
+
+    async def tap(self, nx: float, ny: float, hold_ms: int = 80) -> ControlResult:
+        cx, cy = max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
+        btn = "right" if hold_ms >= 500 and self.platform in ("desktop", "macos", "web") else "left"
+        return await self.send_input([
+            {"type": "pointer", "action": "down", "x": cx, "y": cy, "button": btn},
+            {"type": "pointer", "action": "up", "x": cx, "y": cy, "button": btn},
+        ])
+
+    async def swipe(self, nx1: float, ny1: float, nx2: float, ny2: float, duration_ms: int = 300) -> ControlResult:
+        del duration_ms
+        x1, y1 = max(0.0, min(1.0, float(nx1))), max(0.0, min(1.0, float(ny1)))
+        x2, y2 = max(0.0, min(1.0, float(nx2))), max(0.0, min(1.0, float(ny2)))
+        steps = 6
+        events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": x1, "y": y1, "button": "left"}]
+        for i in range(1, steps):
+            t = i / float(steps)
+            events.append({"type": "pointer", "action": "move", "x": x1 + (x2 - x1) * t, "y": y1 + (y2 - y1) * t, "button": "left"})
+        events.append({"type": "pointer", "action": "up", "x": x2, "y": y2, "button": "left"})
+        return await self.send_input(events)
+
+    async def scroll(self, nx: float, ny: float, delta_x: float, delta_y: float) -> ControlResult:
+        return await self.send_input([{
+            "type": "scroll",
+            "x": max(0.0, min(1.0, float(nx))),
+            "y": max(0.0, min(1.0, float(ny))),
+            "deltaX": float(delta_x),
+            "deltaY": float(delta_y),
+        }])
+
+    async def back(self) -> ControlResult:
+        return await self.send_input([{"type": "system_key", "key": "back"}])
+
+    async def home(self) -> ControlResult:
+        return await self.send_input([{"type": "system_key", "key": "home"}])
+
+    async def press_enter(self) -> ControlResult:
+        return await self.send_input([{"type": "system_key", "key": "enter"}])
+
+    async def press_key(self, key: str) -> ControlResult:
+        mapped = {"back": "back", "home": "home", "enter": "enter", "escape": "escape", "backspace": "backspace"}.get(key.lower())
+        if mapped:
+            return await self.send_input([{"type": "system_key", "key": mapped}])
+        return await self.send_input([{"type": "key", "key": key, "action": "press"}])
+
+    async def type_text(self, text: str) -> ControlResult:
+        return await self.send_input([{"type": "text", "text": str(text)}])
+
+    async def clear_text(self, count: int = 20) -> ControlResult:
+        events = [{"type": "system_key", "key": "backspace"} for _ in range(max(1, min(64, int(count))))]
+        return await self.send_input(events)
+
+    async def open_app(self, package_name: str, restart: bool = False, schema: str | None = None) -> ControlResult:
+        del package_name, restart, schema
+        return ControlResult(False, "Use RemoteHttpToolkit tools (open_app/open_url/navigate) for OSP devices")
+
+    async def execute(
+        self,
+        cmd: Any,
+        frame: Any = None,
+        *,
+        expected_target_generation: int | None = None,
+    ) -> Any:
+        prev_gen = self._generation
+        if expected_target_generation is not None and expected_target_generation != prev_gen:
+            from skydive_agent.types import ActionResult
+
+            return ActionResult(cmd, False, "STALE_TARGET_GENERATION", 0.0)
+        return await dispatch_mobile_action(self, cmd, frame or self.get_latest_frame(), coord_space=self.coord_space)
+
+    async def start_recording(self, output_path: str) -> bool:
+        del output_path
+        return False
+
+    async def stop_recording(self) -> str | None:
+        return None

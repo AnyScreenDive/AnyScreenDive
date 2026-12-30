@@ -1,0 +1,285 @@
+"""Standard LLM credentials, explicit stateful_kv flag, NO_PROXY normalization, and minimal secret masking."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import urllib.request
+from collections.abc import Mapping, MutableMapping
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+DEFAULT_QWEN4_MODEL = "qwen4"
+DEFAULT_AUTH_FILE = Path.home() / ".config" / "anyscreendive" / "auth.json"
+DEFAULT_TOOL_TIMEOUT_S = 180.0
+DEFAULT_CONNECT_TIMEOUT_S = 10.0
+DEFAULT_MAX_STEPS_PER_TASK = 20
+SECRET_KEY_SUBSTRINGS = (
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "core_token",
+    "osp_token",
+    "client_secret",
+    "authorization",
+    "password",
+    "passwd",
+    "secret",
+)
+_EXACT_SECRET_KEYS = frozenset({"cookie", "cookies", "set-cookie", "set_cookie", "token", "x-api-key"})
+_NON_SECRET_KEYS = frozenset({
+    "token_usage",
+    "tokenusage",
+    "total_tokens",
+    "totaltokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "max_tokens",
+    "reserve_output_tokens",
+    "image_token_estimate",
+    "context_max_tokens",
+    "token_count",
+    "cookie_warnings",
+    "cookiewarnings",
+    "cookie_count",
+})
+_TRUE_TOKENS = frozenset({"1", "true", "yes", "on"})
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+
+
+def _clean_str(val: Any) -> str:
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _first_env(*names: str) -> str:
+    return next((val for name in names if (val := _clean_str(os.environ.get(name)))), "")
+
+
+def parse_bool_flag(raw: Any, default: bool = False) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in _TRUE_TOKENS:
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def resolve_stateful_kv(*, explicit: bool | None = None, file_cfg: Mapping[str, Any] | None = None) -> bool:
+    """Resolve explicit ``stateful_kv`` flag (default ``False``; NEVER inferred from host/IP)."""
+    if explicit is not None:
+        return bool(explicit)
+    env_val = _first_env("ANYSCREENDIVE_STATEFUL_KV", "SKYDIVE_STATEFUL_KV")
+    if env_val:
+        return parse_bool_flag(env_val, default=False)
+    if isinstance(file_cfg, Mapping):
+        for key in ("statefulKvCache", "stateful_kv_cache", "stateful_kv"):
+            if key in file_cfg:
+                return parse_bool_flag(file_cfg.get(key), default=False)
+    return False
+
+
+def sanitize_no_proxy(environ: MutableMapping[str, str] | None = None) -> None:
+    """Normalize bare ``::1`` entries in ``NO_PROXY`` / ``no_proxy`` to ``[::1]``."""
+    env = os.environ if environ is None else environ
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = env.get(key)
+        if not raw:
+            continue
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+        if "::1" not in items:
+            continue
+        cleaned: list[str] = []
+        for item in items:
+            norm = "[::1]" if item == "::1" else item
+            if norm not in cleaned:
+                cleaned.append(norm)
+        env[key] = ",".join(cleaned)
+
+
+def is_loopback_url(url: str) -> bool:
+    """Return True strictly for loopback hosts (used ONLY to bypass HTTP proxies, never for KV inference)."""
+    if not url:
+        return False
+    try:
+        host = (urlparse(url if "://" in url else f"http://{url}").hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "localhost.localdomain", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_http_proxy(url: str) -> str | None:
+    """Resolve an HTTP(S) proxy via stdlib while bypassing loopback and safely handling ``[::1]``."""
+    if not url or is_loopback_url(url):
+        return None
+    parsed = urlparse(url if "://" in url else f"http://{url}")
+    host = parsed.hostname or ""
+    if host and urllib.request.proxy_bypass(host):
+        return None
+    proxies = urllib.request.getproxies()
+    return proxies.get(parsed.scheme) or proxies.get("all") or None
+
+
+def read_auth_file(auth_file: str | Path | None = None) -> dict[str, Any]:
+    paths = [Path(auth_file).expanduser()] if auth_file else [DEFAULT_AUTH_FILE]
+    for path in paths:
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Failed to read auth config ({path}): {exc}") from exc
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def resolve_llm_credentials(
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    dialect: str = "",
+    auth_file: str | Path | None = None,
+    require_key: bool = True,
+) -> tuple[str, str, str]:
+    """Resolve standard OpenAI-compatible ``(base_url, api_key, model)`` credentials."""
+    explicit_key, explicit_model = _clean_str(api_key), _clean_str(model)
+    env_key = explicit_key or _first_env(
+        "ANYSCREENDIVE_LLM_API_KEY",
+        "SKYDIVE_STRONG_API_KEY",
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "SKYDIVE_LLM_API_KEY",
+        "SKYDIVE_API_TOKEN",
+    )
+    env_base = _clean_str(base_url) or _first_env(
+        "ANYSCREENDIVE_LLM_BASE_URL",
+        "SKYDIVE_STRONG_BASE_URL",
+        "OPENAI_BASE_URL",
+        "SKYDIVE_API_BASE_URL",
+    )
+    env_model = explicit_model or _first_env(
+        "ANYSCREENDIVE_LLM_MODEL",
+        "SKYDIVE_STRONG_MODEL",
+        "SKYDIVE_MODEL",
+    )
+    file_cfg = read_auth_file(auth_file) if not (env_key and env_base and env_model) else {}
+    file_base = _clean_str(file_cfg.get("baseUrl")) or _clean_str(file_cfg.get("base_url"))
+    fallback_base = DEFAULT_DEEPSEEK_BASE_URL if _first_env("DEEPSEEK_API_KEY") and not _first_env("OPENAI_API_KEY") else DEFAULT_OPENAI_BASE_URL
+    resolved_base = (env_base or file_base or fallback_base).rstrip("/")
+    resolved_key = env_key or _clean_str(file_cfg.get("apiKey")) or _clean_str(file_cfg.get("api_key"))
+    fallback_model = DEFAULT_QWEN4_MODEL if (dialect or "").strip().lower() == "qwen4" else DEFAULT_DEEPSEEK_MODEL
+    resolved_model = env_model or _clean_str(file_cfg.get("model")) or fallback_model
+    if require_key and not resolved_key and not is_loopback_url(resolved_base):
+        raise RuntimeError(
+            "Missing LLM API key. Set ANYSCREENDIVE_LLM_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY, or configure auth.json."
+        )
+    return resolved_base, resolved_key, resolved_model
+
+
+def resolve_strong_endpoint_args(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    dialect: str = "",
+    strong_base_url: str | None = None,
+    strong_api_key: str | None = None,
+    strong_model: str | None = None,
+) -> tuple[str | None, str | None, str | None, str]:
+    eff_base = _clean_str(strong_base_url) or _first_env("SKYDIVE_STRONG_BASE_URL") or _clean_str(base_url) or None
+    eff_key = _clean_str(strong_api_key) or _first_env("SKYDIVE_STRONG_API_KEY") or _clean_str(api_key) or None
+    eff_model = _clean_str(strong_model) or _first_env("SKYDIVE_STRONG_MODEL") or _clean_str(model) or None
+    return eff_base, eff_key, eff_model, (dialect or "deepseek").strip().lower()
+
+
+def build_llm_headers(
+    base_url: str,
+    api_key: str,
+    extra: dict[str, str] | None = None,
+    *,
+    model: str = "",
+) -> dict[str, str]:
+    del base_url, model
+    headers: dict[str, str] = {"Content-Type": "application/json", **(extra or {})}
+    if resolved_key := _clean_str(api_key):
+        headers["Authorization"] = f"Bearer {resolved_key}"
+    return headers
+
+
+def is_secret_key(key: str) -> bool:
+    low = key.strip().lower()
+    if low in _NON_SECRET_KEYS:
+        return False
+    if low in _EXACT_SECRET_KEYS:
+        return True
+    return any(tok in low for tok in SECRET_KEY_SUBSTRINGS)
+
+
+def mask_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    if not text:
+        return text
+    out = _BEARER_RE.sub(r"\1***", str(text))
+    out = _SK_TOKEN_RE.sub("sk-***", out)
+    for sec in extra_secrets:
+        if sec and len(sec) >= 4 and sec in out:
+            out = out.replace(sec, "***")
+    return out
+
+
+def redact_value(value: Any, extra_secrets: tuple[str, ...] = ()) -> Any:
+    if isinstance(value, str):
+        return mask_secrets(value, extra_secrets)
+    if isinstance(value, dict):
+        return {
+            k: ("***" if isinstance(k, str) and is_secret_key(k) else redact_value(v, extra_secrets))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_value(v, extra_secrets) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(v, extra_secrets) for v in value)
+    return value
+
+
+def redact_text_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    return mask_secrets(text, extra_secrets)
+
+
+def mask_secret_args(args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: (
+            "***"
+            if is_secret_key(k)
+            else (
+                mask_secret_args(v)
+                if isinstance(v, dict)
+                else (mask_secrets(v) if isinstance(v, str) else v)
+            )
+        )
+        for k, v in args.items()
+    }

@@ -1,0 +1,33 @@
+/* AnyScreenDive Web Workbench — Tailwind CSS v4 Stylesheet */
+@import "tailwindcss/theme.css" layer(workbench);
+@import "./workbench-base.css";
+@import "tailwindcss/utilities.css" layer(workbench) source("../components");
+@source "../App.tsx";
+
+@theme inline {
+  --color-wb-canvas: var(--wb-canvas);
+  --color-wb-card: var(--wb-surface-card);
+  --color-wb-bar: var(--wb-surface-bar);
+  --color-wb-control: var(--wb-surface-control);
+  --color-wb-subtle: var(--wb-surface-subtle);
+  --color-wb-hover: var(--wb-surface-hover);
+  --color-wb-input: var(--wb-surface-input);
+  --color-wb-sep: var(--wb-separator);
+  --color-wb-pill-border: var(--wb-pill-border);
+  --color-wb-text: var(--wb-text-primary);
+  --color-wb-muted: var(--wb-text-secondary);
+  --color-wb-faint: var(--wb-text-tertiary);
+  --color-wb-accent: var(--wb-accent);
+  --color-wb-accent-text: var(--wb-accent-text);
+  --color-wb-accent-soft: var(--wb-accent-soft);
+  --color-wb-green: var(--wb-green);
+  --color-wb-green-soft: var(--wb-green-soft);
+  --color-wb-red: var(--wb-red);
+  --color-wb-red-soft: var(--wb-red-soft);
+  --color-wb-red-border: var(--wb-red-border);
+  --color-wb-orange: var(--wb-orange);
+  --color-wb-orange-soft: var(--wb-orange-soft);
+  --color-wb-purple: var(--wb-purple);
+  --color-wb-purple-soft: var(--wb-purple-soft);
+  --color-wb-indigo: var(--wb-indigo);
+}

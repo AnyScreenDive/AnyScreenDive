@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-gates:
+    name: Offline Gates (Node 24 + Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify skydive/upstream zero-diff contract
+        run: bash scripts/repo-lint.sh --check-upstream
+
+      - name: Run leak check (authors, commit trailers, files)
+        run: node scripts/leak-check.mjs
+
+      - name: Verify CLI <-> SKILL.md contract sync
+        run: node scripts/check-cli-skill-sync.mjs
+
+      - name: Run hermetic repository governance lint
+        run: bash scripts/repo-lint.sh --hermetic
+
+      - name: Install, build, and test @anyscreendive/protocol
+        run: |
+          npm --prefix packages/protocol ci
+          npm --prefix packages/protocol run build
+          npm --prefix packages/protocol test
+
+      - name: Install, typecheck, and test core
+        run: |
+          npm --prefix core ci
+          npm --prefix core run typecheck
+          npm --prefix core test
+
+      - name: Install, typecheck, and test web/workbench
+        run: |
+          npm --prefix web/workbench ci
+          npm --prefix web/workbench run typecheck
+          npm --prefix web/workbench test
+
+      - name: Install, typecheck, and test built-in plugins
+        run: |
+          for dir in plugins/*; do
+            if [[ -f "${dir}/package.json" ]]; then
+              echo "==> Testing ${dir}"
+              npm --prefix "${dir}" ci
+              npm --prefix "${dir}" run build
+              npm --prefix "${dir}" run typecheck
+              npm --prefix "${dir}" test
+            fi
+          done
+
+      - name: Create Python 3.12 venv and run Skydive ruff + pytest
+        run: |
+          python3 -m venv skydive/.venv
+          skydive/.venv/bin/pip install --upgrade pip
+          skydive/.venv/bin/pip install -e "skydive[dev]"
+          skydive/.venv/bin/ruff check --config ruff.toml skydive/skydive_ext skydive/tests
+          skydive/.venv/bin/pytest skydive/tests
+
+      - name: Run tool-backed linters (ruff, tsc, biome)
+        run: bash scripts/repo-lint.sh --tools

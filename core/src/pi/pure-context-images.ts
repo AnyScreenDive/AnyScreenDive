@@ -1,0 +1,216 @@
+/** Pure context-window telemetry, explicit statefulKvCache handling, and turn-boundary image pruning. */
+
+import { randomUUID } from "node:crypto";
+import type { ContextWindowState } from "@anyscreendive/protocol";
+
+export type { ContextWindowState };
+
+export interface PromptImagePart {
+  readonly type: "image";
+  readonly data: string;
+  readonly mimeType: string;
+}
+
+export interface ContextMessageLike {
+  readonly role?: string;
+  readonly content?: string | ReadonlyArray<Record<string, unknown>>;
+  readonly [key: string]: unknown;
+}
+
+interface ModelLike {
+  provider?: string;
+  id?: string;
+  modelId?: string;
+  baseUrl?: string;
+  contextWindow?: number;
+}
+
+interface CompactionResult {
+  summary?: string;
+  tokensBefore?: number;
+  estimatedTokensAfter?: number;
+  tokensAfter?: number;
+  firstKeptEntryId?: string;
+}
+
+interface SessionLike {
+  sessionId?: string;
+  model?: ModelLike | null;
+  messages?: ContextMessageLike[];
+  getContextUsage?: () => { tokens?: number | null; contextWindow?: number | null } | undefined;
+  getSessionStats?: () => { tokens?: { input?: number; cacheRead?: number } } | undefined;
+  settingsManager?: {
+    getCompactionSettings?: (m?: unknown) => { reserveTokens?: number; keepRecentTokens?: number } | null;
+  };
+  sessionManager?: {
+    getBranch?: () => Array<{ id?: string; type?: string; timestamp?: string; message?: { role?: string } }>;
+  };
+}
+
+function asRec(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function nonEmpty(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function finite(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nonNegInt(value: unknown): number | null {
+  const n = finite(value);
+  return n !== null ? Math.max(0, Math.round(n)) : null;
+}
+
+export function defaultContextWindowForModel(modelId: unknown): number {
+  const id = String(modelId || "").trim().toLowerCase();
+  if (/^(deepseek|gemini)/.test(id)) return 1_000_000;
+  if (/^gpt-4o/.test(id)) return 128_000;
+  if (/^claude/.test(id)) return 200_000;
+  if (/qwen/.test(id)) return 131_072;
+  return 128_000;
+}
+
+/**
+ * Stateful KV cache MUST be explicitly enabled via `statefulKvCache: true`.
+ * Never infer stateful KV behavior from `127.0.0.1`, private IPs, or model names.
+ */
+export function isStatefulKvCacheEnabled(opts: { statefulKvCache?: boolean } = {}): boolean {
+  return opts.statefulKvCache === true;
+}
+
+export function normalizePromptImages(raw: unknown): PromptImagePart[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    const obj = asRec(entry);
+    const data = nonEmpty(obj?.data) ?? nonEmpty(obj?.dataBase64);
+    if (!obj || !data) return [];
+    return [{ type: "image" as const, data, mimeType: nonEmpty(obj.mimeType) || "image/jpeg" }];
+  });
+}
+
+/**
+ * Prunes inline image blocks from older user/tool turns to save tokens on stateless endpoints.
+ * When `statefulKvCache` is `true`, messages are returned untouched to preserve prefix KV cache.
+ */
+export function pruneHistoricalContextImages<T extends ContextMessageLike>(
+  messages: readonly T[],
+  opts: { statefulKvCache?: boolean; keepRecentTurns?: number } = {},
+): { messages: T[]; replacedCount: number } {
+  if (isStatefulKvCacheEnabled(opts) || messages.length === 0) {
+    return { messages: [...messages], replacedCount: 0 };
+  }
+  const keepRecentTurns = Math.max(1, Math.trunc(opts.keepRecentTurns ?? 1));
+  const userIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role === "user") userIndices.push(i);
+  }
+  const cutoffIdx =
+    userIndices.length >= keepRecentTurns
+      ? userIndices[userIndices.length - keepRecentTurns]!
+      : 0;
+
+  let replacedCount = 0;
+  const out = messages.map((msg, idx) => {
+    if (idx >= cutoffIdx || !Array.isArray(msg.content)) return msg;
+    let changed = false;
+    const nextContent = msg.content.map((block) => {
+      if (block?.type !== "image") return block;
+      changed = true;
+      replacedCount += 1;
+      const mime = nonEmpty(block.mimeType) || "image/jpeg";
+      return { type: "text", text: `[historical image omitted: ${mime}]` };
+    });
+    return changed ? { ...msg, content: nextContent } : msg;
+  });
+  return { messages: out, replacedCount };
+}
+
+export function buildContextWindowState(
+  opts: { session?: SessionLike | null; fallbackModelId?: string } = {},
+): ContextWindowState {
+  const model = opts.session?.model ?? null;
+  const modelId = nonEmpty(model?.id) || nonEmpty(opts.fallbackModelId) || "";
+  const usage = opts.session?.getContextUsage?.();
+  const stats = opts.session?.getSessionStats?.();
+  const rawWin = finite(usage?.contextWindow) ?? finite(model?.contextWindow);
+  const contextWindow = Math.max(1, Math.round(rawWin && rawWin > 0 ? rawWin : defaultContextWindowForModel(modelId)));
+  const usedTokens = nonNegInt(usage?.tokens);
+  const cmp = opts.session?.settingsManager?.getCompactionSettings?.(model ?? undefined);
+  const input = Math.max(0, finite(stats?.tokens?.input) ?? 0);
+  const cacheRead = Math.max(0, finite(stats?.tokens?.cacheRead) ?? 0);
+  return {
+    usedTokens,
+    contextWindow,
+    fillRatio: usedTokens === null ? null : Math.max(0, usedTokens / contextWindow),
+    reserveTokens: nonNegInt(cmp?.reserveTokens) ?? 16_384,
+    keepRecentTokens: nonNegInt(cmp?.keepRecentTokens) ?? 20_000,
+    cacheHitRate: input + cacheRead > 0 ? cacheRead / (input + cacheRead) : null,
+  };
+}
+
+export function buildCompactionEventPayload(opts: {
+  session?: SessionLike | null;
+  event?: { result?: CompactionResult } | null;
+  nowMs?: number;
+}) {
+  const result = asRec(opts.event?.result) as CompactionResult | null;
+  if (!result) return null;
+  const branch = opts.session?.sessionManager?.getBranch?.() ?? [];
+  const latest = [...branch].reverse().find((e) => e?.type === "compaction");
+  const startIdx = result.firstKeptEntryId ? branch.findIndex((e) => e?.id === result.firstKeptEntryId) : -1;
+  const keptTurns =
+    startIdx >= 0
+      ? branch.slice(startIdx).filter((e) => e?.type === "message" && e?.message?.role === "user").length
+      : (opts.session?.messages ?? []).filter((m) => m?.role === "user").length;
+  const ts = latest?.timestamp ? Date.parse(latest.timestamp) : Number.NaN;
+  const summary = nonEmpty(result.summary);
+  const tokensBefore = nonNegInt(result.tokensBefore);
+  const tokensAfter = nonNegInt(result.estimatedTokensAfter ?? result.tokensAfter);
+  return {
+    type: "compaction_event" as const,
+    id: nonEmpty(latest?.id) || `compaction-${randomUUID()}`,
+    timestampMs: Number.isFinite(ts) ? Math.round(ts) : Math.round(opts.nowMs ?? Date.now()),
+    keptTurns,
+    ...(summary ? { summary } : {}),
+    ...(tokensBefore !== null ? { tokensBefore } : {}),
+    ...(tokensAfter !== null ? { tokensAfter } : {}),
+  };
+}
+
+export type ContextImagesController = ReturnType<typeof createContextImagesController>;
+
+export function createContextImagesController(deps: {
+  getSession: () => SessionLike | null;
+  getState: () => { provider?: string; modelId?: string };
+  emit: (event: Record<string, unknown>) => void;
+}) {
+  let lastCompactionId = "";
+
+  const getContextState = (): ContextWindowState =>
+    buildContextWindowState({ session: deps.getSession(), fallbackModelId: deps.getState()?.modelId || "" });
+  const emitContextState = () => {
+    const state = getContextState();
+    deps.emit({ type: "context_state", ...state });
+    return state;
+  };
+
+  return {
+    normalizePromptImages,
+    getContextState,
+    emitContextState,
+    handleCompactionEnd: (ev: { aborted?: boolean; errorMessage?: string; result?: CompactionResult } | undefined) => {
+      if (!ev || ev.aborted || ev.errorMessage || !ev.result) return;
+      const payload = buildCompactionEventPayload({ session: deps.getSession(), event: ev });
+      if (payload && payload.id !== lastCompactionId) {
+        lastCompactionId = payload.id;
+        deps.emit(payload as unknown as Record<string, unknown>);
+      }
+      emitContextState();
+    },
+  };
+}

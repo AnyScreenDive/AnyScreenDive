@@ -1,0 +1,391 @@
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { LRUCache } from "lru-cache";
+import {
+  CORE_ERROR_CODES,
+  PluginFileManifestSchema,
+  PluginRegisterRequestSchema,
+  type CreateInProcessPlugin,
+  type DeviceDTO,
+  type HostResumeEvent,
+  type LoadedPluginStatus,
+  type LoadedPluginSummary,
+  type OspManifest,
+  type PluginFileManifest,
+  type PluginId,
+} from "@anyscreendive/protocol";
+import type { CorePaths } from "../config/paths.ts";
+import { isLoopbackHostname, readJsonFile, type CoreLogger } from "../shared/utils.ts";
+import { HttpOspPluginAdapter } from "./http-provider-adapter.ts";
+import { withDriverResilience, type ResilientDeviceDriverPort } from "./resilience.ts";
+import { SpawnSupervisor, verifyTrustedPluginPath } from "./spawn-supervisor.ts";
+import {
+  OspHttpError,
+  PluginsConfigFileSchema,
+  type DeviceDriverPort,
+  type PluginLifecycleHooks,
+  type PluginSkillDocument,
+} from "./types.ts";
+
+interface RegisteredPluginEntry {
+  readonly pluginId: PluginId;
+  readonly driver: ResilientDeviceDriverPort;
+  readonly manifest: OspManifest;
+  readonly skillsDir?: string;
+  readonly supervisor?: SpawnSupervisor;
+  readonly isDynamic: boolean;
+  status: LoadedPluginStatus;
+  lastError?: string;
+  ttlTimer?: ReturnType<typeof setTimeout>;
+  resumeListeners: Set<(ev: HostResumeEvent) => Promise<void> | void>;
+}
+
+export interface PluginRegistryOptions {
+  readonly paths: CorePaths;
+  readonly repoRoot: string;
+  readonly logger: CoreLogger;
+  readonly getAllowedRemoteHosts: () => readonly string[];
+  readonly hooks?: PluginLifecycleHooks;
+}
+
+/**
+ * Central L3 registry for `in-process`, `spawn-provider`, `http-provider`, and
+ * runtime-registered OSP v1 device plugins.
+ */
+export class PluginRegistry {
+  private readonly opts: PluginRegistryOptions;
+  private readonly entries = new Map<PluginId, RegisteredPluginEntry>();
+  private readonly skillsCache = new LRUCache<string, PluginSkillDocument[]>({ max: 64 });
+
+  constructor(opts: PluginRegistryOptions) {
+    this.opts = opts;
+  }
+
+  getPlugin(pluginId: string): ResilientDeviceDriverPort | null {
+    return this.entries.get(pluginId as PluginId)?.driver ?? null;
+  }
+
+  listPluginSummaries(): LoadedPluginSummary[] {
+    const out: LoadedPluginSummary[] = [];
+    for (const entry of this.entries.values()) {
+      const supState = entry.supervisor?.getStatus();
+      const status = supState?.status ?? entry.status;
+      const lastError = supState?.lastError ?? entry.lastError;
+      const skillsCount = entry.manifest.skills?.length ?? this.skillsCache.get(entry.pluginId)?.length ?? 0;
+      out.push({
+        pluginId: entry.pluginId,
+        name: entry.manifest.name,
+        version: entry.manifest.version,
+        providerKind: entry.driver.providerKind,
+        status,
+        features: [...entry.manifest.features],
+        deviceCount: entry.driver.getDiscoveryState().devices.length,
+        skillsCount,
+        instanceConfigSchema: entry.manifest.instanceConfigSchema,
+        ...(lastError ? { lastError } : {}),
+      });
+    }
+    return out;
+  }
+
+  async loadConfiguredPlugins(): Promise<void> {
+    const candidateDirs = new Set<string>();
+    const builtInDir = path.join(this.opts.repoRoot, "plugins");
+    for (const child of await readdir(builtInDir, { withFileTypes: true }).catch(() => [])) {
+      if (child.isDirectory()) candidateDirs.add(path.join(builtInDir, child.name));
+    }
+    for (const extraDir of this.opts.paths.identity.extraPluginDirs) {
+      candidateDirs.add(extraDir);
+    }
+
+    const cfgRaw = await readJsonFile(this.opts.paths.pluginsConfigFile);
+    const cfg = cfgRaw ? PluginsConfigFileSchema.safeParse(cfgRaw) : null;
+    if (cfg?.success) {
+      for (const item of cfg.data.plugins) {
+        if ("dir" in item) {
+          candidateDirs.add(item.dir);
+        } else {
+          await this.loadFromManifest(item, this.opts.paths.configRoot, this.opts.paths.pluginsConfigFile).catch(
+            (err) => this.opts.logger.error(`Failed loading configured plugin '${item.id}': ${err instanceof Error ? err.message : String(err)}`),
+          );
+        }
+      }
+    }
+
+    for (const dir of candidateDirs) {
+      const manifestFile = path.join(dir, "anyscreendive-plugin.json");
+      const raw = await readJsonFile(manifestFile);
+      if (!raw) continue;
+      const parsed = PluginFileManifestSchema.safeParse(raw);
+      if (!parsed.success) {
+        this.opts.logger.warn(`Skipping invalid plugin manifest at ${manifestFile}: ${parsed.error.message}`);
+        continue;
+      }
+      await this.loadFromManifest(parsed.data, dir, manifestFile).catch((err) => {
+        this.opts.logger.error(
+          `Failed loading plugin '${parsed.data.id}' from ${dir}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
+  }
+
+  async loadFromManifest(
+    fileManifest: PluginFileManifest,
+    pluginDir: string,
+    manifestFile: string,
+  ): Promise<void> {
+    if (this.entries.has(fileManifest.id)) {
+      await this.unregisterPlugin(fileManifest.id);
+    }
+    const resumeListeners = new Set<(ev: HostResumeEvent) => Promise<void> | void>();
+    let baseDriver: DeviceDriverPort;
+    let supervisor: SpawnSupervisor | undefined;
+
+    if (fileManifest.mode === "in-process") {
+      await verifyTrustedPluginPath(pluginDir, manifestFile);
+      const entryPath = path.resolve(pluginDir, fileManifest.entry);
+      const mod = (await import(pathToFileURL(entryPath).href)) as { default?: CreateInProcessPlugin };
+      if (typeof mod.default !== "function") {
+        throw new Error(`in-process plugin '${fileManifest.id}' missing default createPlugin export`);
+      }
+      const plugin = await mod.default({
+        dataDir: this.opts.paths.pluginDataDir(fileManifest.id),
+        configDir: this.opts.paths.configRoot,
+        logger: this.opts.logger,
+        onHostResume: (listener) => {
+          resumeListeners.add(listener);
+          return () => resumeListeners.delete(listener);
+        },
+      });
+      baseDriver = {
+        pluginId: fileManifest.id,
+        providerKind: "in-process",
+        isLoopback: true,
+        getManifest: () => Promise.resolve(plugin.manifest),
+        listDevices: (opts) => plugin.listDevices(opts),
+        lease: (id, req, opts) => plugin.lease(id, req, opts),
+        releaseLease: (id, opts) => plugin.releaseLease(id, opts),
+        screenshot: (id, opts) => plugin.screenshot(id, opts),
+        createDevice: plugin.createDevice ? (cfg, opts) => plugin.createDevice!(cfg, opts) : undefined,
+        deleteDevice: plugin.deleteDevice ? (id, opts) => plugin.deleteDevice!(id, opts) : undefined,
+        sendInput: (id, evs, gen, opts) => plugin.sendInput(id, evs, gen, opts),
+        listTools: (id, opts) => plugin.listTools(id, opts),
+        callTool: (id, tk, tool, req, opts) => plugin.callTool(id, tk, tool, req, opts),
+        openStream: (id, sink, opts) => plugin.openStream(id, sink, opts),
+        stop: () => plugin.stop(),
+      };
+    } else if (fileManifest.mode === "spawn-provider") {
+      supervisor = new SpawnSupervisor({
+        manifest: fileManifest,
+        pluginDir,
+        manifestFile,
+        logFile: this.opts.paths.pluginLogFile(fileManifest.id),
+        logger: this.opts.logger,
+        hooks: this.opts.hooks,
+      });
+      baseDriver = await supervisor.start();
+    } else {
+      const token = fileManifest.tokenEnv ? process.env[fileManifest.tokenEnv] : undefined;
+      baseDriver = new HttpOspPluginAdapter({
+        pluginId: fileManifest.id,
+        providerKind: "http-provider",
+        baseUrl: fileManifest.baseUrl,
+        token,
+      });
+    }
+
+    const skillsDir = fileManifest.skillsDir ? path.resolve(pluginDir, fileManifest.skillsDir) : undefined;
+    await this.mountDriver(baseDriver, { skillsDir, supervisor, isDynamic: false, resumeListeners });
+  }
+
+  async mountInProcessDriver(driver: DeviceDriverPort, skillsDir?: string): Promise<void> {
+    if (this.entries.has(driver.pluginId)) {
+      await this.unregisterPlugin(driver.pluginId);
+    }
+    await this.mountDriver(driver, { skillsDir, isDynamic: false, resumeListeners: new Set() });
+  }
+
+  private async mountDriver(
+    baseDriver: DeviceDriverPort,
+    meta: {
+      skillsDir?: string;
+      supervisor?: SpawnSupervisor;
+      isDynamic: boolean;
+      resumeListeners: Set<(ev: HostResumeEvent) => Promise<void> | void>;
+      ttlSeconds?: number;
+    },
+  ): Promise<RegisteredPluginEntry> {
+    const resilient = withDriverResilience(baseDriver, {
+      onEvictDevice: (deviceId) => this.opts.hooks?.onDeviceEvicted?.(baseDriver.pluginId, deviceId),
+      onDevicesUpdated: (devices, stale) =>
+        this.opts.hooks?.onDevicesUpdated?.(baseDriver.pluginId, [...devices], stale),
+    });
+    const manifest = await resilient.getManifest();
+    const entry: RegisteredPluginEntry = {
+      pluginId: baseDriver.pluginId,
+      driver: resilient,
+      manifest,
+      skillsDir: meta.skillsDir ?? manifest.skillsDir,
+      supervisor: meta.supervisor,
+      isDynamic: meta.isDynamic,
+      status: "healthy",
+      resumeListeners: meta.resumeListeners,
+    };
+    if (meta.ttlSeconds) {
+      entry.ttlTimer = this.scheduleTtlExpiry(baseDriver.pluginId, meta.ttlSeconds);
+    }
+    this.entries.set(baseDriver.pluginId, entry);
+    this.skillsCache.delete(baseDriver.pluginId);
+    await this.getPluginSkills(baseDriver.pluginId).catch(() => {});
+    resilient.startDiscoveryPolling();
+    this.opts.hooks?.onPluginStatusChanged?.(baseDriver.pluginId, "healthy");
+    return entry;
+  }
+
+  private scheduleTtlExpiry(pluginId: PluginId, ttlSeconds: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      this.opts.logger.info(`Dynamic plugin '${pluginId}' lease expired after ${ttlSeconds}s`);
+      void this.unregisterPlugin(pluginId);
+    }, ttlSeconds * 1000);
+    timer.unref?.();
+    return timer;
+  }
+
+  async registerDynamicPlugin(rawBody: unknown): Promise<LoadedPluginSummary> {
+    const parsed = PluginRegisterRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const hasForbidden = parsed.error.issues.some((i) => i.path[0] === "mode" || i.path[0] === "command");
+      const hasVersion = parsed.error.issues.some((i) => i.path[0] === "ospVersion");
+      throw new OspHttpError({
+        status: 400,
+        errorCode: hasForbidden
+          ? CORE_ERROR_CODES.FORBIDDEN_PLUGIN_FIELD
+          : hasVersion
+            ? CORE_ERROR_CODES.UNSUPPORTED_OSP_VERSION
+            : CORE_ERROR_CODES.BAD_REQUEST,
+        message: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+      });
+    }
+    const req = parsed.data;
+    const hostname = new URL(req.baseUrl).hostname.toLowerCase();
+    const allowedHosts = new Set(this.opts.getAllowedRemoteHosts().map((h) => h.trim().toLowerCase()));
+    if (!isLoopbackHostname(hostname) && !allowedHosts.has(hostname)) {
+      throw new OspHttpError({
+        status: 403,
+        errorCode: CORE_ERROR_CODES.REMOTE_PLUGIN_HOST_NOT_ALLOWED,
+        message: `Remote plugin host '${hostname}' is not in allowedRemotePluginHosts`,
+      });
+    }
+
+    const existing = this.entries.get(req.id);
+    if (existing?.isDynamic) {
+      if (existing.ttlTimer) clearTimeout(existing.ttlTimer);
+      existing.ttlTimer = this.scheduleTtlExpiry(req.id, req.ttlSeconds);
+      return this.listPluginSummaries().find((p) => p.pluginId === req.id)!;
+    }
+
+    const adapter = new HttpOspPluginAdapter({
+      pluginId: req.id,
+      providerKind: "http-provider",
+      baseUrl: req.baseUrl,
+      token: req.token,
+    });
+    await this.mountDriver(adapter, {
+      skillsDir: req.skillsDir,
+      isDynamic: true,
+      resumeListeners: new Set(),
+      ttlSeconds: req.ttlSeconds,
+    });
+    return this.listPluginSummaries().find((p) => p.pluginId === req.id)!;
+  }
+
+  async unregisterPlugin(pluginId: string): Promise<boolean> {
+    const entry = this.entries.get(pluginId as PluginId);
+    if (!entry) return false;
+    this.entries.delete(pluginId as PluginId);
+    this.skillsCache.delete(pluginId);
+    if (entry.ttlTimer) clearTimeout(entry.ttlTimer);
+    await Promise.race([
+      (async () => {
+        await entry.driver.stop();
+        await entry.supervisor?.stop();
+      })(),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 3_000);
+        t.unref?.();
+      }),
+    ]);
+    this.opts.hooks?.onPluginStatusChanged?.(entry.pluginId, "stopped");
+    return true;
+  }
+
+  /** Polls all plugins in parallel; healthy plugins return even if one hangs. */
+  async listAllDevices(): Promise<DeviceDTO[]> {
+    const entries = [...this.entries.values()];
+    const results = await Promise.allSettled(
+      entries.map(async (entry) => {
+        try {
+          const devices = await entry.driver.listDevices();
+          return devices.map((d) => ({ ...d, pluginId: entry.pluginId }));
+        } catch {
+          return entry.driver.getDiscoveryState().devices.map((d) => ({
+            ...d,
+            pluginId: entry.pluginId,
+            stale: true,
+          }));
+        }
+      }),
+    );
+    const out: DeviceDTO[] = [];
+    for (const res of results) {
+      if (res.status === "fulfilled") out.push(...res.value);
+    }
+    return out;
+  }
+
+  /** Loads plugin skills strictly scoped to `pluginId` (never merged globally). */
+  async getPluginSkills(pluginId: string): Promise<PluginSkillDocument[]> {
+    const cached = this.skillsCache.get(pluginId);
+    if (cached) return cached;
+    const entry = this.entries.get(pluginId as PluginId);
+    if (!entry) return [];
+
+    const docs: PluginSkillDocument[] = [];
+    if (entry.manifest.skills?.length) {
+      for (const s of entry.manifest.skills) {
+        docs.push({ name: s.name, markdown: s.markdown });
+      }
+    }
+    if (entry.skillsDir) {
+      const subdirs = await readdir(entry.skillsDir, { withFileTypes: true }).catch(() => []);
+      for (const dirent of subdirs) {
+        if (!dirent.isDirectory()) continue;
+        const skillPath = path.join(entry.skillsDir, dirent.name, "SKILL.md");
+        const markdown = await readFile(skillPath, "utf8").catch(() => null);
+        if (markdown) docs.push({ name: dirent.name, markdown, sourcePath: skillPath });
+      }
+    }
+    this.skillsCache.set(pluginId, docs);
+    return docs;
+  }
+
+  async notifyHostResume(ev: HostResumeEvent): Promise<void> {
+    const tasks: Promise<unknown>[] = [];
+    for (const entry of this.entries.values()) {
+      if (ev.reason === "wake") {
+        entry.driver.notifyHostWake();
+      } else if (entry.driver.isLoopback) {
+        continue;
+      }
+      for (const listener of entry.resumeListeners) {
+        tasks.push(Promise.resolve(listener(ev)).catch(() => {}));
+      }
+    }
+    await Promise.allSettled(tasks);
+  }
+
+  async stopAll(): Promise<void> {
+    await Promise.allSettled([...this.entries.keys()].map((id) => this.unregisterPlugin(id)));
+  }
+}
