@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import {
   decodeBinaryKeyPacket,
   decodeBinaryScrollPacket,
+  decodeBinaryTextPacket,
   decodeBinaryTouchPacket,
   OSP_FEATURES,
   OSP_VERSION,
@@ -37,7 +38,7 @@ import {
   type BrowserInstanceRecord,
 } from "./browser-discovery.ts";
 import { ChromeCdpSession } from "./cdp-session.ts";
-import { mapBinaryKeycodeToEvent } from "./input-map.ts";
+import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
 export { OspPluginError } from "@anyscreendive/protocol";
@@ -71,6 +72,11 @@ const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKILLS_DIR = path.resolve(PLUGIN_DIR, "../skills");
 
 function toDeviceDto(record: BrowserInstanceRecord, session: ChromeCdpSession | undefined, leased: boolean): DeviceDTO {
+  const logicalWidth = session?.width ?? record.viewportWidth;
+  const logicalHeight = session?.height ?? record.viewportHeight;
+  const dims = session
+    ? { maxWidth: session.encodedWidth, maxHeight: session.encodedHeight }
+    : computeScreencastSize(logicalWidth, logicalHeight, record.deviceScaleFactor);
   return {
     id: parseDeviceId(record.id),
     pluginId: PLUGIN_ID,
@@ -83,18 +89,21 @@ function toDeviceDto(record: BrowserInstanceRecord, session: ChromeCdpSession | 
       platform: "web",
       codecs: ["jpeg"],
       inputs: ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys", "resize"],
-      nativeWidth: session?.encodedWidth ?? record.viewportWidth,
-      nativeHeight: session?.encodedHeight ?? record.viewportHeight,
+      nativeWidth: dims.maxWidth,
+      nativeHeight: dims.maxHeight,
+      logicalWidth,
+      logicalHeight,
+      scaleFactor: record.deviceScaleFactor,
     },
     meta: {
       currentUrl: session?.url ?? record.lastURL,
       browserPath: record.browserPath,
       headless: record.headless,
-      logicalWidth: session?.width ?? record.viewportWidth,
-      logicalHeight: session?.height ?? record.viewportHeight,
+      logicalWidth,
+      logicalHeight,
       deviceScaleFactor: record.deviceScaleFactor,
       quality: record.quality,
-      generation: session?.currentGeneration ?? 0,
+      generation: session?.currentGeneration ?? 1,
     },
   };
 }
@@ -111,7 +120,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
     name: "Chrome CDP",
     version: "1.0.0",
     providerKind: "in-process",
-    features: [OSP_FEATURES.INSTANCE_CRUD],
+    features: [OSP_FEATURES.INSTANCE_CRUD, OSP_FEATURES.BINARY_INPUT],
     skillsDir: SKILLS_DIR,
     instanceConfigSchema: INSTANCE_CONFIG_JSON_SCHEMA,
   };
@@ -157,10 +166,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
 
     async listDevices(): Promise<DeviceDTO[]> {
       cleanupExpiredLeases();
-      const records = await store.list();
-      recordsById.clear();
-      for (const r of records) recordsById.set(r.id, r);
-      return records.map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id)));
+      return [...recordsById.values()].map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id)));
     },
 
     async createDevice(rawConfig: Record<string, unknown>): Promise<DeviceDTO> {
@@ -243,7 +249,14 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
       if (toolkitId !== "chrome-cdp") {
         return { ok: false, summary: `Unknown toolkit: ${toolkitId}`, error: "UNKNOWN_TOOLKIT", fatal: false };
       }
-      return executeChromeTool(getOrCreateSession(deviceId), toolName, req.args, options?.signal);
+      return executeChromeTool(
+        getOrCreateSession(deviceId),
+        toolName,
+        req.args,
+        options?.signal,
+        req.expectedGeneration,
+        req.screenSize,
+      );
     },
 
     async openStream(deviceId: DeviceId, sink: OspStreamSink): Promise<OspStreamSession> {
@@ -258,6 +271,11 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
           await session.dispatchInput([event], { signal: options?.signal });
         },
         async handleBinaryInput(packet, options) {
+          const textPkt = decodeBinaryTextPacket(packet);
+          if (textPkt) {
+            await session.dispatchInput([{ type: "text", text: textPkt.text }], { signal: options?.signal });
+            return;
+          }
           const touch = decodeBinaryTouchPacket(packet);
           if (touch) {
             const action = touch.action === 0 ? "down" : touch.action === 1 ? "up" : "move";

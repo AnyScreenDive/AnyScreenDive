@@ -149,21 +149,25 @@ export class CoreWsHub implements AsyncDisposable {
   private heartbeatTick(): void {
     for (const ws of [...this.sockets.keys()]) {
       if (ws.readyState >= WebSocket.CLOSING) {
-        this.sockets.delete(ws);
+        this.dropSocket(ws);
         continue;
       }
       if (ws.readyState !== WebSocket.OPEN) continue;
       const missed = this.missedPongs.get(ws) ?? 0;
       if (missed >= MAX_MISSED_PONGS) {
-        safeClose(ws);
-        this.sockets.delete(ws);
+        try {
+          ws.terminate();
+        } catch {
+          // Ignore already-closed socket teardown errors.
+        }
+        this.dropSocket(ws);
         continue;
       }
       this.missedPongs.set(ws, missed + 1);
       try {
         ws.ping();
       } catch {
-        this.sockets.delete(ws);
+        this.dropSocket(ws);
       }
     }
   }
@@ -285,13 +289,13 @@ export class CoreWsHub implements AsyncDisposable {
     for (const [ws, role] of [...this.sockets.entries()]) {
       if (role !== "control") continue;
       if (ws.readyState >= WebSocket.CLOSING) {
-        this.sockets.delete(ws);
+        this.dropSocket(ws);
         continue;
       }
       if (ws.readyState !== WebSocket.OPEN) continue;
       if (ws.bufferedAmount > CONTROL_DISCONNECT_BYTES) {
         safeClose(ws, 1009, "Control socket backpressure exceeded 8 MiB");
-        this.sockets.delete(ws);
+        this.dropSocket(ws);
         continue;
       }
       if (isLog && ws.bufferedAmount > CONTROL_DROP_LOG_BYTES) {
@@ -300,7 +304,7 @@ export class CoreWsHub implements AsyncDisposable {
       try {
         ws.send(payload);
       } catch {
-        this.sockets.delete(ws);
+        this.dropSocket(ws);
       }
     }
   }

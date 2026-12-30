@@ -1,6 +1,8 @@
 export type WorkbenchRoute =
   | { readonly page: "devices" }
   | { readonly page: "device"; readonly pluginId: string; readonly deviceId: string; readonly sessionId?: string }
+  | { readonly page: "chat"; readonly pluginId: string; readonly deviceId: string; readonly sessionId?: string }
+  | { readonly page: "logs" }
   | { readonly page: "history"; readonly sessionId?: string }
   | { readonly page: "skills" }
   | { readonly page: "reports"; readonly reportId?: string }
@@ -25,7 +27,23 @@ export function parseHashRoute(hash: string): WorkbenchRoute {
       return { page: "devices" };
     }
   }
-  if (segments[0] === "history") {
+  if (segments[0] === "chat" && segments.length >= 3) {
+    try {
+      const sessionId = params.get("sessionId") ?? undefined;
+      return {
+        page: "chat",
+        pluginId: decodeURIComponent(segments[1]),
+        deviceId: decodeURIComponent(segments[2]),
+        ...(sessionId ? { sessionId } : {}),
+      };
+    } catch {
+      return { page: "devices" };
+    }
+  }
+  if (segments[0] === "logs") {
+    return { page: "logs" };
+  }
+  if (segments[0] === "history" || segments[0] === "sessions") {
     return { page: "history", sessionId: params.get("sessionId") ?? undefined };
   }
   if (segments[0] === "skills") {
@@ -48,6 +66,12 @@ export function formatHashRoute(route: WorkbenchRoute): string {
       const base = `#/devices/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.deviceId)}`;
       return route.sessionId ? `${base}?sessionId=${encodeURIComponent(route.sessionId)}` : base;
     }
+    case "chat": {
+      const base = `#/chat/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.deviceId)}`;
+      return route.sessionId ? `${base}?sessionId=${encodeURIComponent(route.sessionId)}` : base;
+    }
+    case "logs":
+      return "#/logs";
     case "history":
       return route.sessionId ? `#/history?sessionId=${encodeURIComponent(route.sessionId)}` : "#/history";
     case "skills":

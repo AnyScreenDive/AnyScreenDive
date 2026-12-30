@@ -6,6 +6,7 @@ import { coreApi } from "../store/apiClient.ts";
 import type { ChatSessionStateDTO, ChatSessionSummaryDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { MacDialog, MacTooltip } from "./ui/MacPrimitives.tsx";
+import { formatSessionTitle } from "./SessionDrawerPopover.tsx";
 
 type PlatformFilter = "all" | "android" | "web" | "desktop";
 const FILTERS: ReadonlyArray<{ readonly id: PlatformFilter; readonly labelKey: string; readonly fallback: string }> = [
@@ -32,8 +33,8 @@ function downloadMd(markdown: string, title: string, sessionId: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1200);
 }
 
-function formatSessionMarkdown(meta: ChatSessionSummaryDTO, state: ChatSessionStateDTO): string {
-  const lines = [`# ${meta.title || meta.sessionId}`, ""];
+function formatSessionMarkdown(meta: ChatSessionSummaryDTO, state: ChatSessionStateDTO, fallbackTitle: string): string {
+  const lines = [`# ${formatSessionTitle(meta.title, meta.sessionId, fallbackTitle)}`, ""];
   for (const m of state.messages) {
     lines.push(`## ${m.role.toUpperCase()}`, "", m.text ?? "", "");
   }
@@ -144,7 +145,8 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
 
   const handleExport = useCallback(() => {
     if (!detail) return;
-    downloadMd(formatSessionMarkdown(detail.meta, detail.state), detail.meta.title, detail.meta.sessionId);
+    const displayTitle = formatSessionTitle(detail.meta.title, detail.meta.sessionId, t("chat.newSession", "New session"));
+    downloadMd(formatSessionMarkdown(detail.meta, detail.state, displayTitle), displayTitle, detail.meta.sessionId);
     addToast("success", t("common.copied"));
   }, [detail, addToast, t]);
 
@@ -167,7 +169,9 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
     }
   };
 
-  const activeTitle = activeMeta?.title?.trim() || (activeMeta ? activeMeta.sessionId.slice(0, 8) : "");
+  const activeTitle = activeMeta
+    ? formatSessionTitle(activeMeta.title, activeMeta.sessionId, t("chat.newSession", "New session"))
+    : "";
 
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden bg-wb-canvas">
@@ -225,7 +229,9 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
               >
                 <div className="flex items-center gap-1.5 min-w-0">
                   {item.status === "running" && <span className="w-[7px] h-[7px] rounded-full bg-wb-green shrink-0 shadow-[0_0_6px_var(--wb-green)]" />}
-                  <span className="text-[12.5px] font-medium text-wb-text truncate flex-1 min-w-0">{item.title || item.sessionId.slice(0, 8)}</span>
+                  <span className="text-[12.5px] font-medium text-wb-text truncate flex-1 min-w-0">
+                    {formatSessionTitle(item.title, item.sessionId, t("chat.newSession", "New session"))}
+                  </span>
                   <span className="text-[10.5px] text-wb-faint wb-tabular shrink-0">{formatRelativeTime(item.updatedAt)}</span>
                 </div>
                 <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] text-wb-muted wb-tabular">

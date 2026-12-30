@@ -41,6 +41,7 @@ import {
   DEFAULT_MIN_FREE_BYTES,
   evictOldRuns,
 } from "./report-history.ts";
+import { rewriteRunCardUrls } from "./run-card-loader.ts";
 
 export const SHUTDOWN_FLUSH_GRACE_MS = 3_500;
 
@@ -64,6 +65,7 @@ export interface SkydiveLlmConfig {
   readonly apiKey?: string | null;
   readonly dialect?: SkydiveDialect;
   readonly statefulKvCache?: boolean;
+  readonly headers?: Readonly<Record<string, string>>;
   readonly strongBaseUrl?: string;
   readonly strongModel?: string;
   readonly strongApiKey?: string | null;
@@ -74,6 +76,7 @@ export interface SkydiveRunRequest {
   readonly prompt: string;
   readonly runsDir: string;
   readonly repoRoot?: string;
+  readonly skydiveDir?: string;
   readonly pythonPath?: string;
   readonly ospBaseUrl: string;
   readonly ospToken?: string;
@@ -134,23 +137,64 @@ async function isExecutable(filePath: string): Promise<boolean> {
   }
 }
 
+const SKYDIVE_BASE_ENV_ALLOWLIST = [
+  "PATH",
+  "Path",
+  "HOME",
+  "USERPROFILE",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SystemRoot",
+  "SystemDrive",
+  "WINDIR",
+  "COMSPEC",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "XDG_RUNTIME_DIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "REQUESTS_CA_BUNDLE",
+] as const;
+
+export function resolveSkydiveDir(req: Pick<SkydiveRunRequest, "skydiveDir" | "repoRoot" | "baseEnv">): string | undefined {
+  const base = req.baseEnv ?? process.env;
+  const fromOpt = req.skydiveDir?.trim() || base.ANYSCREENDIVE_SKYDIVE_DIR?.trim();
+  if (fromOpt) return path.resolve(fromOpt);
+  if (req.repoRoot) return path.join(req.repoRoot, "skydive");
+  return undefined;
+}
+
 export async function resolveSkydivePython(
   explicitPath?: string,
   repoRoot?: string,
   platform: NodeJS.Platform = process.platform,
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+  skydiveDir?: string,
 ): Promise<string> {
   if (explicitPath?.trim()) return explicitPath.trim();
-  if (repoRoot) {
+  const envPy = baseEnv.ANYSCREENDIVE_PYTHON_BIN?.trim();
+  if (envPy) return envPy;
+  const resolvedSkydive = skydiveDir?.trim() || baseEnv.ANYSCREENDIVE_SKYDIVE_DIR?.trim() || (repoRoot ? path.join(repoRoot, "skydive") : undefined);
+  if (resolvedSkydive) {
     const venvPython =
       platform === "win32"
-        ? path.join(repoRoot, "skydive", ".venv", "Scripts", "python.exe")
-        : path.join(repoRoot, "skydive", ".venv", "bin", "python");
+        ? path.join(resolvedSkydive, ".venv", "Scripts", "python.exe")
+        : path.join(resolvedSkydive, ".venv", "bin", "python");
     if (await isExecutable(venvPython)) return venvPython;
   }
   return platform === "win32" ? "python" : "python3";
 }
 
-export function buildSkydiveCliArgs(req: SkydiveRunRequest, _goalFile: string, runId: string): string[] {
+export function buildSkydiveCliArgs(req: SkydiveRunRequest, goalFile: string, runId: string): string[] {
   const args = [
     "-m",
     "skydive_ext",
@@ -163,8 +207,8 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, _goalFile: string, r
     req.pluginId,
     "--device-id",
     req.deviceId,
-    "--goal",
-    req.prompt,
+    "--goal-file",
+    goalFile,
     "--runs-dir",
     req.runsDir,
     "--run-id",
@@ -181,6 +225,7 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, _goalFile: string, r
     req.llm.model,
   ];
   if (req.ospToken) args.push("--core-token-env", "ANYSCREENDIVE_CORE_TOKEN");
+  if (req.llm.apiKey?.trim()) args.push("--api-key-env", "ANYSCREENDIVE_LLM_API_KEY");
   if (req.saveVideo !== false) args.push("--save-video");
   if (req.hasWriteAction) args.push("--has-write-action");
   if (req.noSidecarAudit) args.push("--no-audit");
@@ -191,21 +236,31 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, _goalFile: string, r
 export function buildSkydiveEnv(req: SkydiveRunRequest): Record<string, string> {
   const base = req.baseEnv ?? process.env;
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(base)) {
-    if (typeof v === "string") env[k] = v;
+  for (const key of SKYDIVE_BASE_ENV_ALLOWLIST) {
+    const val = base[key];
+    if (typeof val === "string" && val.length > 0) env[key] = val;
   }
-  const existingNoProxy = env.NO_PROXY ?? env.no_proxy ?? "";
+  const existingNoProxy = base.NO_PROXY ?? base.no_proxy ?? "";
   const safeNoProxy = sanitizeNoProxyForPython(existingNoProxy);
   env.NO_PROXY = safeNoProxy;
   env.no_proxy = safeNoProxy;
   env[PARENT_WATCHDOG_ENV] = "1";
   env.PYTHONUTF8 = "1";
   env.PYTHONDONTWRITEBYTECODE = "1";
+  const skydiveDir = resolveSkydiveDir(req);
+  if (skydiveDir) {
+    const upstreamSrc = path.join(skydiveDir, "upstream", "src");
+    const prevPyPath = base.PYTHONPATH?.trim();
+    env.PYTHONPATH = [skydiveDir, upstreamSrc, ...(prevPyPath ? [prevPyPath] : [])].join(path.delimiter);
+  }
   if (req.ospToken) {
     env.ANYSCREENDIVE_OSP_TOKEN = req.ospToken;
     env.ANYSCREENDIVE_CORE_TOKEN = req.ospToken;
   }
-  if (req.llm.apiKey) env.ANYSCREENDIVE_LLM_API_KEY = req.llm.apiKey;
+  if (req.llm.apiKey?.trim()) env.ANYSCREENDIVE_LLM_API_KEY = req.llm.apiKey.trim();
+  if (req.llm.headers && Object.keys(req.llm.headers).length > 0) {
+    env.ANYSCREENDIVE_LLM_HEADERS_JSON = JSON.stringify(req.llm.headers);
+  }
   if (req.llm.strongBaseUrl) env.SKYDIVE_STRONG_BASE_URL = req.llm.strongBaseUrl;
   if (req.llm.strongModel) env.SKYDIVE_STRONG_MODEL = req.llm.strongModel;
   if (req.llm.strongApiKey) env.SKYDIVE_STRONG_API_KEY = req.llm.strongApiKey;
@@ -370,11 +425,19 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
   let stopPromise: Promise<void> | null = null;
   let aborted = false;
   const stderrChunks: string[] = [];
+  const stdoutChunks: string[] = [];
 
   try {
     const goalFile = path.join(runDir, "goal.txt");
     await writeFile(goalFile, req.prompt, "utf8");
-    const pythonPath = await resolveSkydivePython(req.pythonPath, req.repoRoot);
+    const skydiveDir = resolveSkydiveDir(req);
+    const pythonPath = await resolveSkydivePython(
+      req.pythonPath,
+      req.repoRoot,
+      process.platform,
+      req.baseEnv ?? process.env,
+      skydiveDir,
+    );
     const args = buildSkydiveCliArgs(req, goalFile, runId);
     const env = buildSkydiveEnv(req);
 
@@ -395,8 +458,8 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
 
     const subprocess = execa(pythonPath, args, {
       env,
-      cwd: req.repoRoot ? path.join(req.repoRoot, "skydive") : undefined,
-      stdio: ["pipe", "ignore", "pipe"],
+      cwd: skydiveDir,
+      stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
       reject: false,
       buffer: false,
@@ -405,6 +468,11 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     childPid = subprocess.pid;
     const pgid = process.platform !== "win32" ? subprocess.pid : undefined;
     subprocess.stdin?.on("error", () => {});
+    subprocess.stdout?.setEncoding("utf8");
+    subprocess.stdout?.on("data", (chunk: string) => {
+      stdoutChunks.push(chunk);
+      if (stdoutChunks.length > 32) stdoutChunks.shift();
+    });
     subprocess.stderr?.setEncoding("utf8");
     subprocess.stderr?.on("data", (chunk: string) => {
       stderrChunks.push(chunk);
@@ -467,16 +535,21 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       });
       if (card.status === "failed" && !card.errorText) {
         const stderrTail = stderrChunks.join("").trim().split("\n").slice(-3).join(" | ");
-        if (stderrTail) card.errorText = stderrTail;
+        const stdoutTail = stdoutChunks.join("").trim().split("\n").slice(-3).join(" | ");
+        if (stderrTail || stdoutTail) card.errorText = stderrTail || stdoutTail;
       }
     }
 
     const videoRel = meta.recordingPath ?? "recording.mp4";
     const resolvedVideo = path.resolve(runDir, videoRel);
     const isInsideRun = resolvedVideo.startsWith(`${runDir}${path.sep}`);
-    card.hasVideo = isInsideRun ? await hasNonEmptyFile(resolvedVideo, 1) : false;
+    card.hasVideo = isInsideRun ? await hasNonEmptyFile(resolvedVideo, 1024) : false;
     card.wallSec ??= Math.max(0, (Date.now() - startedAtMs) / 1000);
     card.outcome = runStatusOutcome(card.status);
+    const rewritten = await rewriteRunCardUrls(card, runDir, {
+      buildRunFileUrl: (rid, encodedRel) => `/api/v1/reports/${encodeURIComponent(rid)}/artifacts/${encodedRel}`,
+    });
+    Object.assign(card, rewritten);
     req.onCardUpdate?.(card);
     return buildResult(exitResult.exitCode ?? null);
   } catch (err) {
@@ -492,7 +565,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     }
     activeRunDirs.delete(runDir);
     const mergedActive = new Set<string>([...activeRunDirs, ...(req.activeDirs ?? [])]);
-    await evictOldRuns({
+    void evictOldRuns({
       runsDir: req.runsDir,
       maxRuns: req.maxRuns ?? DEFAULT_MAX_RUNS,
       maxBytes: req.maxBytes ?? DEFAULT_MAX_BYTES,

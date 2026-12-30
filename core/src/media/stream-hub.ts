@@ -108,7 +108,7 @@ export class DeviceStreamHub {
   }
 
   private async ensureUpstream(channel: ActiveDeviceChannel): Promise<void> {
-    if (channel.upstream) return;
+    if (channel.upstream || channel.viewerSockets.size === 0) return;
     const driver = this.registry.getPlugin(channel.pluginId);
     if (!driver) {
       throw new Error(`Plugin '${channel.pluginId}' is not registered`);
@@ -132,7 +132,10 @@ export class DeviceStreamHub {
       },
       sendJson: (message) => {
         if (channel.upstream !== session) return;
-        if (message.type === "generation" && typeof message.generation === "number") {
+        if (message.type === "error" && message.errorCode === "STREAM_RECONNECTING") {
+          channel.parser.reset();
+          channel.state = reduceStreamHubState(channel.state, { type: "upstream_reset" }).nextState;
+        } else if (message.type === "generation" && typeof message.generation === "number") {
           channel.lastGeneration = {
             generation: message.generation,
             currentUrl: typeof message.currentUrl === "string" ? message.currentUrl : undefined,
@@ -150,6 +153,10 @@ export class DeviceStreamHub {
         }
       },
     });
+    if (channel.viewerSockets.size === 0) {
+      await Promise.resolve(session.close()).catch(() => {});
+      return;
+    }
     channel.upstream = session;
   }
 
@@ -249,38 +256,33 @@ export class DeviceStreamHub {
     packet: Uint8Array,
   ): Promise<void> {
     const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
-    const driver = this.registry.getPlugin(pluginId);
-    const acceptsBinary =
-      driver?.providerKind === "in-process" ||
-      this.registry.hasFeature(pluginId, OSP_FEATURES.BINARY_INPUT);
+    const acceptsBinary = this.registry.hasFeature(pluginId, OSP_FEATURES.BINARY_INPUT);
     if (acceptsBinary && channel?.upstream?.handleBinaryInput) {
       await channel.upstream.handleBinaryInput(packet);
       return;
     }
     const decoded = decodeBinaryInputPacket(packet);
     if (!decoded) return;
+    let event: DeviceInputEvent | null = null;
     if (decoded.type === "touch") {
       const action = decoded.action === 0 ? "down" : decoded.action === 1 ? "up" : "move";
-      await this.forwardJsonInput(pluginId, deviceId, {
-        type: "pointer",
-        action,
-        x: decoded.nx,
-        y: decoded.ny,
-      });
+      event = { type: "pointer", action, x: decoded.nx, y: decoded.ny };
     } else if (decoded.type === "scroll") {
-      await this.forwardJsonInput(pluginId, deviceId, {
-        type: "scroll",
-        x: decoded.nx,
-        y: decoded.ny,
-        deltaX: decoded.deltaX,
-        deltaY: decoded.deltaY,
-      });
+      event = { type: "scroll", x: decoded.nx, y: decoded.ny, deltaX: decoded.deltaX, deltaY: decoded.deltaY };
     } else if (decoded.type === "text") {
-      await this.forwardJsonInput(pluginId, deviceId, { type: "text", text: decoded.text });
+      event = { type: "text", text: decoded.text };
     } else if (decoded.type === "keycode") {
       const sysKey = ({ 3: "home", 4: "back", 66: "enter", 67: "backspace", 111: "escape", 187: "app_switch" } as const)[decoded.keycode];
-      if (sysKey) await this.forwardJsonInput(pluginId, deviceId, { type: "system_key", key: sysKey });
+      if (sysKey) event = { type: "system_key", key: sysKey };
     }
+    if (!event) return;
+    const driver = this.registry.getPlugin(pluginId);
+    // External providers without `binary-input` receive fallback JSON over POST /input, never WS text.
+    if (driver && driver.providerKind !== "in-process") {
+      await driver.sendInput(deviceId, [event]);
+      return;
+    }
+    await this.forwardJsonInput(pluginId, deviceId, event);
   }
 
   async forwardControl(

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LlmEndpointConfigSchema, parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
+import { CoreSettingsSchema, LlmEndpointConfigSchema, parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
 import { resolveRuntimeIdentity } from "../src/config/identity.ts";
+import { resolveRepoRoot } from "../src/config/paths.ts";
+import { resolvePiModelConfig, resolveSkydiveModelConfig } from "../src/config/settings.ts";
 import { resolveLlmEndpoint } from "../src/llm/registry.ts";
 import { extractJsonObject } from "../src/llm/structured-llm.ts";
 import {
@@ -9,7 +11,7 @@ import {
   diffNetworkInterfaceSnapshots,
   isIgnoredNetworkInterface,
 } from "../src/media/network-recovery.ts";
-import { normalizeNoProxyForNode, sanitizeNoProxyForPython } from "../src/shared/utils.ts";
+import { abortableDelay, normalizeNoProxyForNode, sanitizeNoProxyForPython } from "../src/shared/utils.ts";
 
 test("identity resolves ANYSCREENDIVE_* overrides and default ports", () => {
   const def = resolveRuntimeIdentity({ env: {} });
@@ -81,4 +83,42 @@ test("network interface snapshot ignores virtual/loopback NICs and detects chang
     en0: [{ address: "203.0.113.20", netmask: "255.255.255.0", family: "IPv4", mac: "", internal: false, cidr: null }],
   });
   assert.deepEqual(diffNetworkInterfaceSnapshots(a, b), { changedInterfaces: ["en0"] });
+});
+
+test("abortableDelay keeps event loop alive by default and resolveRepoRoot handles core/dist", async () => {
+  await abortableDelay(5);
+  assert.equal(resolveRepoRoot("file:///opt/app/core/dist/core.mjs"), "/opt/app");
+  assert.equal(resolveRepoRoot("file:///opt/app/core/src/config/paths.ts"), "/opt/app");
+});
+
+test("resolvePiModelConfig and resolveSkydiveModelConfig inherit llm.default cleanly", () => {
+  const settings = CoreSettingsSchema.parse({
+    schemaVersion: 1,
+    llm: {
+      default: {
+        provider: "deepseek",
+        baseUrl: "http://127.0.0.1:18123/v1",
+        model: "ds",
+        apiKey: "sk-local",
+        statefulKvCache: true,
+      },
+      pi: { thinkingLevel: "low" },
+      skydive: { dialect: "qwen4" },
+    },
+    updatedAt: "2026-12-30T00:00:00Z",
+  });
+  const pi = resolvePiModelConfig(settings);
+  const sky = resolveSkydiveModelConfig(settings);
+  assert.equal(pi.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(pi.model, "ds");
+  assert.equal(pi.provider, "deepseek");
+  assert.equal(pi.apiKey, "sk-local");
+  assert.equal(pi.statefulKvCache, true);
+  assert.equal(pi.thinkingLevel, "low");
+  assert.equal(sky.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(sky.model, "ds");
+  assert.equal(sky.provider, "deepseek");
+  assert.equal(sky.apiKey, "sk-local");
+  assert.equal(sky.statefulKvCache, true);
+  assert.equal(sky.dialect, "qwen4");
 });

@@ -1,6 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ChevronUp, Copy, Terminal, Trash2 } from "lucide-react";
+import { ChevronUp, Copy, Search, Terminal, Trash2, WrapText } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import type { LogEntryDTO } from "../store/types.ts";
@@ -12,6 +12,8 @@ const LEVEL_COLORS: Record<LogEntryDTO["level"], string> = {
   info: "var(--wb-text-primary)",
 };
 
+type LogFilterLevel = "all" | "error" | "warning" | "info";
+
 export function LogDrawer({ standalone = false }: { readonly standalone?: boolean }) {
   const { t } = useTranslation();
   const logs = useWorkbenchStore((s) => s.logs);
@@ -19,36 +21,61 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
   const { toggleLogDrawer, clearLogs, fetchRecentLogs, addToast } = useWorkbenchStore();
   const open = standalone || drawerOpen;
 
+  const [levelFilter, setLevelFilter] = useState<LogFilterLevel>("all");
+  const [search, setSearch] = useState("");
+  const [wrapLines, setWrapLines] = useState(true);
+  const stickToBottomRef = useRef(true);
+
   useEffect(() => {
     if (open && useWorkbenchStore.getState().logs.length === 0) void fetchRecentLogs(100);
   }, [open, fetchRecentLogs]);
 
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return logs.filter((entry) => {
+      if (levelFilter !== "all" && entry.level !== levelFilter) return false;
+      if (q && !`${entry.category} ${entry.message} ${entry.ts}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [logs, levelFilter, search]);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const virtualizer = useVirtualizer({
-    count: logs.length,
+    count: filtered.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 22,
     overscan: 8,
   });
+
   useEffect(() => {
-    if (open && logs.length > 0) virtualizer.scrollToIndex(logs.length - 1, { align: "end" });
-  }, [open, logs.length, virtualizer]);
+    if (open && stickToBottomRef.current && filtered.length > 0) {
+      virtualizer.scrollToIndex(filtered.length - 1, { align: "end" });
+    }
+  }, [open, filtered.length, virtualizer]);
 
   const lastLog = logs[logs.length - 1] ?? null;
+  const lastError = [...logs].reverse().find((l) => l.level === "error") ?? null;
   const collapsedSummary = !lastLog
     ? t("logs.summaryEmpty")
-    : lastLog.level === "error"
-      ? t("logs.summaryError")
+    : lastError
+      ? `${lastError.category}: ${lastError.message}`
       : lastLog.level === "warning"
-        ? t("logs.summaryWarning")
+        ? `${lastLog.category}: ${lastLog.message}`
         : lastLog.level === "success"
           ? t("logs.summarySuccess")
-          : t("logs.summaryDefault");
+          : `${lastLog.category}: ${lastLog.message}`;
+
   const handleCopyAll = async () => {
-    if (!logs.length) return;
-    const text = logs.map((l) => `${l.ts} [${l.category}] ${l.message}`).join("\n");
+    if (!filtered.length) return;
+    const text = filtered.map((l) => `${l.ts} [${l.category}] ${l.message}`).join("\n");
     const ok = await navigator.clipboard.writeText(text).then(() => true, () => false);
     addToast(ok ? "info" : "error", ok ? t("common.copied") : t("common.copyFailed"));
+  };
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
   };
 
   return (
@@ -57,8 +84,8 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
       aria-label={t("logs.title")}
       style={{ backdropFilter: "var(--wb-glass-filter)", WebkitBackdropFilter: "var(--wb-glass-filter)" }}
     >
-      {!standalone && (
-        <div className="h-[30px] px-2.5 flex items-center gap-2">
+      <div className="h-[30px] px-2.5 flex items-center gap-2">
+        {!standalone && (
           <button
             type="button"
             className="wb-pill-btn is-compact !border-0 !bg-transparent !shadow-none !px-1.5 !h-[22px]"
@@ -70,34 +97,69 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
             <span>{t("logs.title")}</span>
             {logs.length > 0 && <span className="wb-badge is-neutral wb-tabular !px-[5px] !py-0">{logs.length}</span>}
           </button>
-          {!open ? (
-            <span className="text-[11px] text-wb-muted truncate">{collapsedSummary}</span>
-          ) : lastLog ? (
-            <div className="flex items-center gap-1.5 min-w-0 flex-1 text-[11px] text-wb-muted">
-              <span className="w-[5.5px] h-[5.5px] rounded-full shrink-0" style={{ background: LEVEL_COLORS[lastLog.level] }} />
-              <span className="wb-mono truncate">[{lastLog.category}] {lastLog.message}</span>
+        )}
+        {!open ? (
+          <span className={`text-[11px] truncate ${lastError ? "text-wb-red" : "text-wb-muted"}`}>{collapsedSummary}</span>
+        ) : (
+          <>
+            <div className="inline-flex items-center gap-0.5 shrink-0">
+              {(["all", "error", "warning", "info"] as const).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setLevelFilter(lvl)}
+                  className={`appearance-none border-0 px-1.5 py-[1.5px] rounded-[5px] text-[10.5px] font-medium cursor-pointer transition-[background-color,color] duration-150 ${
+                    levelFilter === lvl
+                      ? "bg-wb-accent-soft text-wb-accent-text"
+                      : "bg-transparent text-wb-muted hover:bg-wb-hover hover:text-wb-text"
+                  }`}
+                >
+                  {lvl === "all" ? t("common.all") : lvl === "warning" ? t("common.warning", "Warn") : lvl}
+                </button>
+              ))}
             </div>
-          ) : null}
-          {open && (
+            <div className="relative w-[140px] max-w-[30vw] shrink-0">
+              <Search size={10.5} className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none text-wb-faint" />
+              <input
+                type="text"
+                className="wb-input !h-[20px] !pl-6 !pr-2 !text-[10.5px]"
+                placeholder={t("common.search")}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
             <div className="ml-auto flex items-center gap-1">
-              <button type="button" className="wb-pill-btn is-icon-only !w-6 !h-[22px] !border-0 !bg-transparent !shadow-none" disabled={!logs.length} onClick={() => void handleCopyAll()} title={t("logs.copyAll")} aria-label={t("logs.copyAll")}>
+              <button
+                type="button"
+                className={`wb-pill-btn is-icon-only !w-6 !h-[22px] !border-0 !shadow-none ${wrapLines ? "!bg-wb-accent-soft !text-wb-accent-text" : "!bg-transparent"}`}
+                onClick={() => setWrapLines((v) => !v)}
+                title={t("logs.wrapToggle", "Toggle line wrap")}
+                aria-label={t("logs.wrapToggle", "Toggle line wrap")}
+              >
+                <WrapText size={11.5} />
+              </button>
+              <button type="button" className="wb-pill-btn is-icon-only !w-6 !h-[22px] !border-0 !bg-transparent !shadow-none" disabled={!filtered.length} onClick={() => void handleCopyAll()} title={t("logs.copyAll")} aria-label={t("logs.copyAll")}>
                 <Copy size={11.5} />
               </button>
               <button type="button" className="wb-pill-btn is-icon-only !w-6 !h-[22px] !border-0 !bg-transparent !shadow-none" disabled={!logs.length} onClick={clearLogs} title={t("logs.clear")} aria-label={t("logs.clear")}>
                 <Trash2 size={11.5} />
               </button>
             </div>
-          )}
-        </div>
-      )}
+          </>
+        )}
+      </div>
       {open && (
-        <div ref={scrollRef} className={`wb-log-console wb-scroll-hidden wb-mono text-[11px] overflow-y-auto border-t-[0.5px] border-wb-sep bg-wb-input ${standalone ? "flex-1 h-full" : "h-[158px]"}`}>
-          {logs.length === 0 ? (
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className={`wb-log-console wb-mono text-[11px] overflow-auto border-t-[0.5px] border-wb-sep bg-wb-input ${standalone ? "flex-1 h-full" : "h-[158px]"}`}
+        >
+          {filtered.length === 0 ? (
             <div className="px-3.5 py-3 text-wb-faint">{t("logs.empty")}</div>
           ) : (
-            <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+            <div className="relative w-full min-w-max" style={{ height: virtualizer.getTotalSize() }}>
               {virtualizer.getVirtualItems().map((vRow) => {
-                const e = logs[vRow.index];
+                const e = filtered[vRow.index];
                 if (!e) return null;
                 return (
                   <div
@@ -107,9 +169,9 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
                     className="absolute top-0 left-0 w-full flex items-baseline gap-2 px-3.5 py-[2.5px] leading-[1.45]"
                     style={{ transform: `translateY(${vRow.start}px)`, background: vRow.index % 2 === 1 ? "var(--wb-surface-zebra)" : undefined }}
                   >
-                    <span className="wb-tabular w-[62px] shrink-0 text-wb-faint">{e.ts}</span>
-                    <span className="font-medium shrink-0 text-wb-muted">[{e.category}]</span>
-                    <span className="break-words" style={{ color: LEVEL_COLORS[e.level] }}>{e.message}</span>
+                    <span className="wb-tabular whitespace-nowrap shrink-0 text-wb-faint">{e.ts}</span>
+                    <span className="font-medium whitespace-nowrap shrink-0 text-wb-muted">[{e.category}]</span>
+                    <span className={wrapLines ? "break-words" : "whitespace-nowrap"} style={{ color: LEVEL_COLORS[e.level] }}>{e.message}</span>
                   </div>
                 );
               })}

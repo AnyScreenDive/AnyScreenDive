@@ -19,7 +19,7 @@ import { MacDialog, MacSegmentedControl } from "./ui/MacPrimitives.tsx";
 
 type StatusFilter = "all" | "pass" | "fail" | "inconclusive";
 type PlatformFilter = "all" | "android" | "ios" | "web" | "desktop";
-type DetailTab = "overview" | "timeline" | "artifacts";
+type DetailTab = "overview" | "digest" | "timeline" | "artifacts";
 
 interface ReportDetailPayload {
   readonly runId: string;
@@ -43,6 +43,9 @@ type ReportListItem = ReportSummaryDTO & {
   readonly stagesPassed?: number;
   readonly passed_stages?: number;
   readonly diskSizeBytes?: number;
+  readonly sizeBytes?: number;
+  readonly wallSec?: number;
+  readonly updatedAt?: string;
   readonly createdAtMs?: number;
 };
 
@@ -74,7 +77,9 @@ const fmtBytes = (b?: number) =>
         : `${(b / 1073741824).toFixed(2)} GB`;
 
 const fmtTime = (item: ReportListItem) => {
-  const ms = item.createdAtMs ?? (item.createdAt ? Date.parse(item.createdAt) : 0);
+  const ms =
+    (item.createdAtMs ?? (item.createdAt ? Date.parse(item.createdAt) : 0)) ||
+    (item.updatedAt ? Date.parse(item.updatedAt) : 0);
   if (!Number.isFinite(ms) || ms <= 0) return "";
   const d = new Date(ms);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -232,14 +237,18 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
     } else {
       setBatchDeleting(true);
       try {
-        for (const item of target.items) {
-          await coreApi.deleteReport(item.runId || item.id);
-        }
+        const results = await Promise.allSettled(
+          target.items.map((item) => coreApi.deleteReport(item.runId || item.id)),
+        );
+        const succeeded = results.filter((r) => r.status === "fulfilled").length;
+        const failed = results.length - succeeded;
         setSelectedIds(new Set());
         await loadReports();
-        addToast("info", t("reports.deletedBatch", "Deleted selected reports"));
-      } catch (e) {
-        addToast("error", e instanceof Error ? e.message : t("reports.deleteFailed", "Failed to delete report"));
+        if (failed === 0) {
+          addToast("info", t("reports.deletedBatch", { count: succeeded, defaultValue: `Deleted ${succeeded} reports` }));
+        } else {
+          addToast("error", `${succeeded} deleted, ${failed} failed`);
+        }
       } finally {
         setBatchDeleting(false);
       }
@@ -390,15 +399,17 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                             <Film size={12} className="shrink-0 text-wb-faint" />
                           )}
                         </div>
-                        <div className="wb-row-meta wb-tabular">
-                          <span className={meta.cls}>{outcome}</span>
-                          {item.platform && <span>· {item.platform}</span>}
+                        <div className="wb-row-meta wb-tabular !flex-wrap gap-x-2 gap-y-0.5">
+                          <span className={`${meta.cls} whitespace-nowrap`}>{outcome}</span>
+                          {item.platform && <span className="whitespace-nowrap">{item.platform}</span>}
                           {item.totalStages !== undefined && (
-                            <span>· {item.passedStages ?? item.passed_stages ?? item.stagesPassed ?? 0}/{item.totalStages}</span>
+                            <span className="whitespace-nowrap">{item.passedStages ?? item.passed_stages ?? item.stagesPassed ?? 0}/{item.totalStages}</span>
                           )}
-                          {item.durationMs !== undefined && <span>· {(item.durationMs / 1000).toFixed(1)}s</span>}
-                          {sizeLabel && <span>· {sizeLabel}</span>}
-                          {timeLabel && <span>· {timeLabel}</span>}
+                          {(item.durationMs !== undefined || item.wallSec !== undefined) && (
+                            <span className="whitespace-nowrap">{((item.durationMs !== undefined ? item.durationMs / 1000 : item.wallSec ?? 0)).toFixed(1)}s</span>
+                          )}
+                          {(sizeLabel || fmtBytes(item.sizeBytes)) && <span className="whitespace-nowrap">{sizeLabel || fmtBytes(item.sizeBytes)}</span>}
+                          {timeLabel && <span className="whitespace-nowrap">{timeLabel}</span>}
                         </div>
                       </div>
                     </div>
@@ -442,6 +453,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                     style={{ minWidth: 0 }}
                     options={[
                       { value: "overview", label: t("reports.tabOverview", "Replay") },
+                      ...(detail?.digest ? [{ value: "digest" as const, label: t("reports.digest", "Digest") }] : []),
                       { value: "timeline", label: `${t("reports.tabTimeline", "Timeline")} (${events.length})` },
                       { value: "artifacts", label: `${t("reports.tabArtifacts", "Artifacts")} (${detailArtifacts.length})` },
                     ]}
@@ -472,7 +484,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                 <div className="wb-card p-6 text-[12px] text-wb-muted">{t("common.loading", "Loading...")}</div>
               ) : detailTab === "overview" ? (
                 <>
-                  {detailVideoUrl && (
+                  {!detailHtmlUrl && detailVideoUrl && (
                     <div className="wb-card p-3 shrink-0">
                       <div className="text-[11.5px] font-medium text-wb-muted mb-2 flex items-center gap-1.5">
                         <Film size={13} />
@@ -487,7 +499,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                       />
                     </div>
                   )}
-                  {detail?.digest && (
+                  {!detailHtmlUrl && detail?.digest && (
                     <div className="wb-card p-4 shrink-0">
                       <div className="text-[11.5px] font-medium text-wb-muted mb-2">
                         {t("reports.digest", "Summary Digest")}
@@ -498,8 +510,8 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                     </div>
                   )}
                   {detailHtmlUrl && (
-                    <div className="wb-card overflow-hidden shrink-0">
-                      <div className="px-3.5 py-2 border-b-[0.5px] border-wb-sep text-[11.5px] font-medium text-wb-muted flex items-center justify-between">
+                    <div className="wb-card overflow-hidden flex-1 min-h-[540px] flex flex-col">
+                      <div className="px-3.5 py-2 border-b-[0.5px] border-wb-sep text-[11.5px] font-medium text-wb-muted flex items-center justify-between shrink-0">
                         <span>{t("reports.interactiveReport", "Interactive Report Preview")}</span>
                         <a
                           href={detailHtmlUrl}
@@ -519,11 +531,20 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                           const doc = reportIframeRef.current?.contentDocument;
                           if (doc?.documentElement) doc.documentElement.dataset.theme = resolvedTheme;
                         }}
-                        className="w-full h-[540px] border-0 bg-wb-card"
+                        className="w-full flex-1 min-h-[480px] border-0 bg-wb-card"
                       />
                     </div>
                   )}
                 </>
+              ) : detailTab === "digest" ? (
+                <div className="wb-card p-4 shrink-0">
+                  <div className="text-[11.5px] font-medium text-wb-muted mb-2">
+                    {t("reports.digest", "Summary Digest")}
+                  </div>
+                  <pre className="m-0 text-[11.5px] leading-relaxed wb-mono whitespace-pre-wrap break-words text-wb-text">
+                    {detail?.digest || t("common.none", "None")}
+                  </pre>
+                </div>
               ) : detailTab === "timeline" ? (
                 <div className="wb-card divide-y divide-wb-sep">
                   {events.length === 0 ? (
@@ -617,6 +638,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
         open={pendingDelete !== null}
         onOpenChange={(open) => { if (!open && !confirmBusy) setPendingDelete(null); }}
         title={pendingDelete?.kind === "batch" ? t("reports.confirmBatchDelete", "Delete Selected Reports") : t("reports.confirmDelete", "Delete Report")}
+        closeAriaLabel={t("common.close")}
         maxWidth={420}
         disableDismiss={confirmBusy}
       >

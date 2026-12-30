@@ -24,6 +24,7 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
         "ro_hits": 0,
         "rw_hits": 0,
         "last_input": None,
+        "last_screenshot_path": "",
         "ledger_sent": False,
     }
     tiny_jpg = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9").decode("ascii")
@@ -53,7 +54,8 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
                         "meta": {"currentUrl": "https://example.org/home"},
                     }],
                 })
-            if self.path.endswith("/screenshot"):
+            if self.path.split("?", 1)[0].endswith("/screenshot"):
+                state["last_screenshot_path"] = self.path
                 return self._send_json(200, {
                     "ok": True,
                     "mimeType": "image/jpeg",
@@ -83,7 +85,7 @@ def _start_loopback_osp_server() -> tuple[ThreadingHTTPServer, dict[str, Any]]:
                 return self._send_json(200, {"ok": True, "leaseId": "lease-1"})
             if self.path.endswith("/input"):
                 state["last_input"] = body
-                if body.get("expectedGeneration") != state["generation"]:
+                if "expectedGeneration" in body and body.get("expectedGeneration") != state["generation"]:
                     return self._send_json(409, {"ok": False, "errorCode": "STALE_TARGET_GENERATION", "generation": state["generation"]})
                 return self._send_json(200, {"ok": True, "generation": state["generation"], "observedAlert": "Permission requested"})
             if self.path.endswith("/tools/demo/read_state"):
@@ -131,6 +133,37 @@ def test_osp_loopback_generation_alert_dirty_rect_and_tool_safety() -> None:
             assert state["last_input"]["expectedGeneration"] == 3
             alert = dev.consume_observed_alert()
             assert alert is not None and alert["text"] == "Permission requested"
+
+            # expectedGeneration < 1 is omitted; screenshot forwards maxEdge/quality query params.
+            await dev.capture_screen_frame(max_edge=960, quality=70)
+            assert "maxEdge=960" in state["last_screenshot_path"] and "quality=70" in state["last_screenshot_path"]
+            assert (await dev.send_input([{"type": "system_key", "key": "enter"}], expected_generation=0)).ok is True
+            assert "expectedGeneration" not in state["last_input"]
+
+            # Desktop tap(hold_ms>=500) stays left button + emits wait; swipe emits waits summing to duration_ms.
+            assert (await dev.tap(0.5, 0.5, hold_ms=700)).ok is True
+            assert state["last_input"]["events"] == [
+                {"type": "pointer", "action": "down", "x": 0.5, "y": 0.5, "button": "left"},
+                {"type": "wait", "durationMs": 700},
+                {"type": "pointer", "action": "up", "x": 0.5, "y": 0.5, "button": "left"},
+            ]
+            assert (await dev.swipe(0.1, 0.2, 0.9, 0.2, duration_ms=300)).ok is True
+            waits = [e["durationMs"] for e in state["last_input"]["events"] if e["type"] == "wait"]
+            assert waits and sum(waits) == 300
+
+            assert (await dev.clear_text()).ok is True
+            assert state["last_input"]["events"] == [
+                {"type": "key", "key": "a", "action": "press", "modifiers": ["ctrl"]},
+                {"type": "system_key", "key": "backspace"},
+            ]
+            dev.platform = "macos"
+            assert (await dev.clear_text()).ok is True
+            assert state["last_input"]["events"][0]["modifiers"] == ["meta"]
+
+            assert (await dev.hover(0.25, 0.75)).ok is True
+            assert state["last_input"]["events"] == [
+                {"type": "pointer", "action": "hover", "x": 0.25, "y": 0.75},
+            ]
 
             await tk.fetch_manifest()
             assert tk.splitter_hints() == ["Prefer navigate for URLs"]

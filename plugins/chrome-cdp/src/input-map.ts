@@ -7,6 +7,7 @@ export type MappedCdpCommand =
   | { readonly kind: "history_back" }
   | { readonly kind: "clipboard"; readonly text: string; readonly paste: boolean }
   | { readonly kind: "resize"; readonly width: number; readonly height: number }
+  | { readonly kind: "wait"; readonly durationMs: number }
   | { readonly kind: "noop" };
 
 const KEY_INFO: Record<string, { code: string; vk: number; text?: string }> = {
@@ -84,17 +85,19 @@ export function resolveLocateQueryCoords(opts: {
   viewportHeight: number;
   frameWidth: number;
   frameHeight: number;
+  screenSize?: { readonly width: number; readonly height: number };
   coordSpace?: LocateCoordSpace;
 }): { cssX: number; cssY: number; cssRadius: number; resolvedSpace: LocateCoordSpace } {
   const vw = Math.max(1, opts.viewportWidth);
   const vh = Math.max(1, opts.viewportHeight);
-  const fw = Math.max(1, opts.frameWidth);
-  const fh = Math.max(1, opts.frameHeight);
+  const hasScreenSize = Boolean(opts.screenSize && opts.screenSize.width > 0 && opts.screenSize.height > 0);
+  const fw = Math.max(1, hasScreenSize ? opts.screenSize!.width : opts.frameWidth);
+  const fh = Math.max(1, hasScreenSize ? opts.screenSize!.height : opts.frameHeight);
   const inferred: LocateCoordSpace =
     opts.coordSpace ??
     (opts.x >= 0 && opts.x <= 1 && opts.y >= 0 && opts.y <= 1
       ? "normalized"
-      : opts.x > vw || opts.y > vh
+      : hasScreenSize || opts.x > vw || opts.y > vh
         ? "frame"
         : "css");
   if (inferred === "normalized") {
@@ -233,6 +236,8 @@ export function mapDeviceInputToCdp(
       const clamped = clampViewportSize(event.width, event.height);
       return [{ kind: "resize", width: clamped.width, height: clamped.height }];
     }
+    case "wait":
+      return event.durationMs > 0 ? [{ kind: "wait", durationMs: event.durationMs }] : [];
   }
 }
 

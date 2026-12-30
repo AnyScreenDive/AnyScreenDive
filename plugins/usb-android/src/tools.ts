@@ -37,6 +37,20 @@ const OpenUrlArgsSchema = z.object({
 
 const AdbShellInfoArgsSchema = z.object({});
 
+export function parseResolvedActivity(stdout: string): string | null {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (/^[A-Za-z][A-Za-z0-9_.]*\/[A-Za-z0-9_.$]+$/.test(line)) {
+      return line;
+    }
+  }
+  return null;
+}
+
 function quotePosixArg(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
@@ -151,18 +165,35 @@ export async function executeAndroidTool(opts: {
         };
       }
       const { packageName, activity } = parsed.data;
-      const shellCmd = activity
-        ? ["am", "start", "-n", `${packageName}/${activity}`]
-        : ["monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1"];
-      const res = await opts.adb.execDevice(opts.serial, ["shell", ...shellCmd], {
+      let resolvedComponent = activity ? `${packageName}/${activity}` : null;
+      if (!resolvedComponent) {
+        const resolved = await opts.adb.execDevice(
+          opts.serial,
+          ["shell", "cmd", "package", "resolve-activity", "--brief", packageName],
+          { timeoutMs: 5_000, signal: opts.signal },
+        );
+        if (resolved.exitCode === 0) {
+          resolvedComponent = parseResolvedActivity(resolved.stdout);
+        }
+      }
+      if (!resolvedComponent) {
+        return {
+          ok: false,
+          summary: `No launchable activity found for ${packageName}`,
+          data: { packageName, activity: null },
+          error: `Could not resolve launcher activity for ${packageName}`,
+          fatal: false,
+        };
+      }
+      const res = await opts.adb.execDevice(opts.serial, ["shell", "am", "start", "-n", resolvedComponent], {
         timeoutMs: 13_000,
         signal: opts.signal,
       });
-      const ok = res.exitCode === 0 && !res.stdout.includes("Error:") && !res.stdout.includes("No activities found");
+      const ok = res.exitCode === 0 && !res.stdout.includes("Error:") && !res.stdout.includes("does not exist");
       return {
         ok,
         summary: ok ? `Launched ${packageName}` : `Failed to launch ${packageName}`,
-        data: { packageName, activity: activity ?? null, stdout: res.stdout.trim() },
+        data: { packageName, activity: resolvedComponent, stdout: res.stdout.trim() },
         error: ok ? null : res.stderr.trim() || res.stdout.trim() || `launch exited ${res.exitCode}`,
         fatal: false,
       };
@@ -202,7 +233,7 @@ export async function executeAndroidTool(opts: {
         "echo ABI=$(getprop ro.product.cpu.abi)",
         "echo SIZE=$(wm size | tail -n 1)",
         "echo DENSITY=$(wm density | tail -n 1)",
-        "echo FOCUS=$(dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity' | head -n 1)",
+        "echo FOCUS=$(dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2)",
       ].join("; ");
       const res = await opts.adb.execDevice(opts.serial, ["shell", infoCmd], {
         timeoutMs: 9_000,

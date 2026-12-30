@@ -11,8 +11,11 @@ import {
   DeviceToolsResponseSchema,
   OSP_TIMEOUTS_MS,
   OSP_VERSION,
+  OspInstanceSchemaResponseSchema,
   OspManifestSchema,
   ToolCallResponseSchema,
+  ToolProgressEventSchema,
+  decodeFrameHeader,
   type DeviceDTO,
   type DeviceId,
   type DeviceInputEvent,
@@ -22,6 +25,7 @@ import {
   type DeviceScreenshotResponse,
   type GenerationId,
   type HostResumeEvent,
+  type InstanceConfig,
   type OspCallOptions,
   type OspManifest,
   type OspStreamSession,
@@ -31,7 +35,7 @@ import {
   type ToolCallResponse,
   type ToolkitSpec,
 } from "@anyscreendive/protocol";
-import { isLoopbackUrl } from "../shared/utils.ts";
+import { isLoopbackUrl, type CoreLogger } from "../shared/utils.ts";
 import { OspHttpError, type DeviceDriverPort } from "./types.ts";
 
 export interface HttpOspPluginAdapterOptions {
@@ -39,12 +43,15 @@ export interface HttpOspPluginAdapterOptions {
   readonly providerKind: "spawn-provider" | "http-provider";
   readonly baseUrl: string;
   readonly token?: string | null;
+  readonly logger?: CoreLogger;
 }
 
 const WS_PING_INTERVAL_MS = 15_000;
 const WS_MAX_MISSED_PONGS = 2;
 const RECONNECT_MIN_MS = 750;
 const RECONNECT_MAX_MS = 4_000;
+const OSP_HEADER_BYTES = 12;
+const TERMINAL_WS_CLOSE_CODES = new Set([4404, 4401, 4403, 1008]);
 
 function toWsUrl(baseUrl: string, pathSuffix: string): string {
   const url = new URL(pathSuffix, baseUrl);
@@ -68,6 +75,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   readonly baseUrl: string;
   readonly isLoopback: boolean;
   private readonly token: string | null;
+  private readonly logger?: CoreLogger;
   private readonly agent: Agent;
   private readonly activeSessions = new Map<OspStreamSession, OspStreamSink>();
 
@@ -76,6 +84,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     this.providerKind = opts.providerKind;
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
     this.token = opts.token?.trim() || null;
+    this.logger = opts.logger;
     this.isLoopback = isLoopbackUrl(this.baseUrl);
     const maxTimeout = OSP_TIMEOUTS_MS.TOOL_MAX + OSP_TIMEOUTS_MS.TOOL_CLIENT_MARGIN;
     this.agent = new Agent({
@@ -92,19 +101,40 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     };
   }
 
-  private async requestJson(
+  private toHttpError(status: number, parsed: unknown): OspHttpError {
+    const apiErr = ApiErrorResponseSchema.safeParse(parsed);
+    if (apiErr.success) {
+      return new OspHttpError({
+        status,
+        errorCode: apiErr.data.errorCode,
+        message: apiErr.data.error,
+        outcomeUnknown: apiErr.data.outcomeUnknown,
+        generation: apiErr.data.generation,
+        fieldErrors: apiErr.data.fieldErrors,
+      });
+    }
+    return new OspHttpError({
+      status,
+      errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+      message: `OSP provider ${this.pluginId} returned HTTP ${status}`,
+      outcomeUnknown: status === 504,
+    });
+  }
+
+  private async requestJsonWithStatus(
     method: string,
     pathSuffix: string,
     body: unknown | undefined,
     options?: OspCallOptions,
-  ): Promise<unknown> {
+    allowStatuses: readonly number[] = [],
+  ): Promise<{ status: number; ok: boolean; parsed: unknown }> {
     const url = new URL(pathSuffix, `${this.baseUrl}/`);
     const init: UndiciRequestInit = {
       method,
       headers: this.authHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: options?.signal,
-      ...(this.isLoopback ? { dispatcher: this.agent } : { dispatcher: this.agent }),
+      dispatcher: this.agent,
     };
     const resp = await undiciFetch(url, init);
     const text = await resp.text();
@@ -116,26 +146,30 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         parsed = null;
       }
     }
-    if (!resp.ok) {
-      const apiErr = ApiErrorResponseSchema.safeParse(parsed);
-      if (apiErr.success) {
-        throw new OspHttpError({
-          status: resp.status,
-          errorCode: apiErr.data.errorCode,
-          message: apiErr.data.error,
-          outcomeUnknown: apiErr.data.outcomeUnknown,
-          generation: apiErr.data.generation,
-          fieldErrors: apiErr.data.fieldErrors,
-        });
-      }
-      throw new OspHttpError({
-        status: resp.status,
-        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
-        message: `OSP provider ${this.pluginId} returned HTTP ${resp.status}`,
-        outcomeUnknown: resp.status === 504,
-      });
+    if (!resp.ok && !allowStatuses.includes(resp.status)) {
+      throw this.toHttpError(resp.status, parsed);
     }
-    return parsed;
+    return { status: resp.status, ok: resp.ok, parsed };
+  }
+
+  private async requestJson(
+    method: string,
+    pathSuffix: string,
+    body: unknown | undefined,
+    options?: OspCallOptions,
+  ): Promise<unknown> {
+    return (await this.requestJsonWithStatus(method, pathSuffix, body, options)).parsed;
+  }
+
+  private handleNonOkToolResponse(status: number, parsed: unknown): ToolCallResponse {
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      if (rec.ok === false && (typeof rec.summary === "string" || typeof rec.fatal === "boolean")) {
+        const toolRes = ToolCallResponseSchema.safeParse(parsed);
+        if (toolRes.success) return toolRes.data;
+      }
+    }
+    throw this.toHttpError(status, parsed);
   }
 
   async getManifest(options?: OspCallOptions): Promise<OspManifest> {
@@ -158,6 +192,20 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     return manifest;
   }
 
+  async getInstanceSchema(options?: OspCallOptions): Promise<InstanceConfig | null> {
+    const res = await this.requestJsonWithStatus(
+      "GET",
+      "instance-schema",
+      undefined,
+      options,
+      [404, 405, 501],
+    );
+    if (res.ok) {
+      return OspInstanceSchemaResponseSchema.parse(res.parsed).instanceConfigSchema;
+    }
+    return (await this.getManifest(options)).instanceConfigSchema ?? null;
+  }
+
   async listDevices(options?: OspCallOptions): Promise<DeviceDTO[]> {
     const raw = await this.requestJson("GET", "devices", undefined, options);
     return DeviceListResponseSchema.parse(raw).devices.map((d) => ({
@@ -171,21 +219,24 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     req: DeviceLeaseRequest,
     options?: OspCallOptions,
   ): Promise<DeviceLeaseResponse> {
-    const raw = await this.requestJson(
+    const res = await this.requestJsonWithStatus(
       "POST",
       `devices/${encodeURIComponent(deviceId)}/lease`,
       req,
       options,
+      [404, 501],
     );
-    return DeviceLeaseResponseSchema.parse(raw);
+    if (!res.ok) return { ok: true, leaseId: "noop" };
+    return DeviceLeaseResponseSchema.parse(res.parsed);
   }
 
   async releaseLease(deviceId: DeviceId, options?: OspCallOptions): Promise<void> {
-    await this.requestJson(
+    await this.requestJsonWithStatus(
       "DELETE",
       `devices/${encodeURIComponent(deviceId)}/lease`,
       undefined,
       options,
+      [404, 501],
     );
   }
 
@@ -200,8 +251,16 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   }
 
   async createDevice(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO> {
-    const raw = await this.requestJson("POST", "devices", config, options);
-    const created = CreateDeviceResponseSchema.parse(raw).device;
+    const signal = options?.signal
+      ? options.timeoutMs
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)])
+        : options.signal
+      : options?.timeoutMs
+        ? AbortSignal.timeout(options.timeoutMs)
+        : undefined;
+    // HTTP 200/201/202 are all accepted (202 = asynchronous provisioning).
+    const res = await this.requestJsonWithStatus("POST", "devices", config, { ...options, signal });
+    const created = CreateDeviceResponseSchema.parse(res.parsed).device;
     return { ...created, pluginId: created.pluginId ?? this.pluginId };
   }
 
@@ -230,13 +289,15 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   }
 
   async listTools(deviceId: DeviceId, options?: OspCallOptions): Promise<ToolkitSpec[]> {
-    const raw = await this.requestJson(
+    const res = await this.requestJsonWithStatus(
       "GET",
       `devices/${encodeURIComponent(deviceId)}/tools`,
       undefined,
       options,
+      [404, 501],
     );
-    return DeviceToolsResponseSchema.parse(raw).toolkits;
+    if (!res.ok) return [];
+    return DeviceToolsResponseSchema.parse(res.parsed).toolkits;
   }
 
   async callTool(
@@ -246,13 +307,154 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     req: ToolCallRequest,
     options?: OspCallOptions,
   ): Promise<ToolCallResponse> {
-    const raw = await this.requestJson(
-      "POST",
-      `devices/${encodeURIComponent(deviceId)}/tools/${encodeURIComponent(toolkitId)}/${encodeURIComponent(toolName)}`,
-      req,
-      options,
-    );
-    return ToolCallResponseSchema.parse(raw);
+    const pathSuffix = `devices/${encodeURIComponent(deviceId)}/tools/${encodeURIComponent(toolkitId)}/${encodeURIComponent(toolName)}`;
+    const url = new URL(pathSuffix, `${this.baseUrl}/`);
+    const resp = await undiciFetch(url, {
+      method: "POST",
+      headers: this.authHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/x-ndjson, application/json",
+      }),
+      body: JSON.stringify(req),
+      signal: options?.signal,
+      dispatcher: this.agent,
+    });
+    const contentType = resp.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/x-ndjson") && resp.body) {
+      let finalRaw: unknown = null;
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: false });
+      let buffer = "";
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let obj: unknown;
+        try {
+          obj = JSON.parse(trimmed);
+        } catch {
+          this.logger?.warn(`OSP provider '${this.pluginId}' emitted malformed NDJSON tool frame`);
+          return;
+        }
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+        const rec = obj as Record<string, unknown>;
+        if (rec.type === "progress" || (typeof rec.ok !== "boolean" && typeof rec.text === "string")) {
+          const ev = ToolProgressEventSchema.safeParse(rec);
+          if (ev.success) options?.onProgress?.(ev.data);
+          return;
+        }
+        if (typeof rec.ok === "boolean") {
+          finalRaw = rec;
+        } else if (rec.type === "result" && rec.result && typeof rec.result === "object") {
+          finalRaw = rec.result;
+        }
+      };
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nl = buffer.indexOf("\n");
+          while (nl >= 0) {
+            processLine(buffer.slice(0, nl));
+            buffer = buffer.slice(nl + 1);
+            nl = buffer.indexOf("\n");
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) processLine(buffer);
+      } finally {
+        reader.releaseLock();
+      }
+      if (finalRaw === null) {
+        throw new OspHttpError({
+          status: resp.ok ? 502 : resp.status,
+          errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+          message: `OSP provider ${this.pluginId} ended NDJSON tool stream without a result`,
+          outcomeUnknown: true,
+        });
+      }
+      return resp.ok
+        ? ToolCallResponseSchema.parse(finalRaw)
+        : this.handleNonOkToolResponse(resp.status, finalRaw);
+    }
+
+    const text = await resp.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    return resp.ok
+      ? ToolCallResponseSchema.parse(parsed)
+      : this.handleNonOkToolResponse(resp.status, parsed);
+  }
+
+  subscribeDeviceEvents(onChange: () => void, signal: AbortSignal): void {
+    const run = async () => {
+      let attempt = 0;
+      while (!signal.aborted) {
+        try {
+          const url = new URL("events", `${this.baseUrl}/`);
+          const resp = await undiciFetch(url, {
+            method: "GET",
+            headers: this.authHeaders({ Accept: "text/event-stream" }),
+            signal,
+            dispatcher: this.agent,
+          });
+          if (resp.status === 404 || resp.status === 405 || resp.status === 501) return;
+          if (!resp.ok || !resp.body) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          attempt = 0;
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder("utf-8", { fatal: false });
+          let buffer = "";
+          let hasEventData = false;
+          try {
+            while (!signal.aborted) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              let nl = buffer.indexOf("\n");
+              while (nl >= 0) {
+                const line = buffer.slice(0, nl).replace(/\r$/, "");
+                buffer = buffer.slice(nl + 1);
+                if (!line) {
+                  if (hasEventData) {
+                    hasEventData = false;
+                    onChange();
+                  }
+                } else if (line.startsWith("data:") || line.startsWith("event:")) {
+                  hasEventData = true;
+                }
+                nl = buffer.indexOf("\n");
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        } catch {
+          if (signal.aborted) return;
+        }
+        attempt += 1;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, jitteredBackoffMs(attempt));
+          timer.unref?.();
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    };
+    void run();
   }
 
   async openStream(
@@ -329,13 +531,37 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
               : Array.isArray(data)
                 ? new Uint8Array(Buffer.concat(data))
                 : new Uint8Array(data);
+          if (bytes.byteLength < OSP_HEADER_BYTES) {
+            this.logger?.warn(
+              `Dropping short binary OSP frame (${bytes.byteLength}B) from '${this.pluginId}:${deviceId}'`,
+            );
+            return;
+          }
+          try {
+            const header = decodeFrameHeader(bytes, 0);
+            if (OSP_HEADER_BYTES + header.payloadSize !== bytes.byteLength) {
+              this.logger?.warn(
+                `Dropping misaligned binary OSP frame (header=${OSP_HEADER_BYTES + header.payloadSize}B, got=${bytes.byteLength}B) from '${this.pluginId}:${deviceId}'`,
+              );
+              return;
+            }
+          } catch (err) {
+            this.logger?.warn(
+              `Dropping invalid binary OSP frame from '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return;
+          }
           sink.sendBinary(bytes);
           return;
         }
         try {
           const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
           sink.sendJson(parsed);
-        } catch {}
+        } catch (err) {
+          this.logger?.warn(
+            `Dropping malformed JSON frame from '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       });
 
       socket.on("close", (code, reasonBuf) => {
@@ -344,17 +570,28 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
           pingTimer = null;
         }
         if (ws === socket) ws = null;
+        const reasonStr = reasonBuf?.toString() || "";
         if (!initialOpened) {
           const reject = rejectInitial;
           resolveInitial = null;
           rejectInitial = null;
           if (reject) {
-            const msg = reasonBuf?.toString() || `WebSocket closed before open (code=${code})`;
+            const msg = reasonStr || `WebSocket closed before open (code=${code})`;
             reject(new Error(`OSP stream '${this.pluginId}:${deviceId}' handshake failed: ${msg}`));
           }
           return;
         }
         if (closed || options?.signal?.aborted) return;
+        if (TERMINAL_WS_CLOSE_CODES.has(code)) {
+          void closeInternal(true, code, reasonStr || `stream closed (${code})`);
+          return;
+        }
+        sink.sendJson({
+          type: "error",
+          errorCode: "STREAM_RECONNECTING",
+          message: reasonStr || `Upstream stream dropped (code=${code}); reconnecting`,
+          recoverable: true,
+        });
         reconnectAttempt += 1;
         reconnectTimer = setTimeout(connect, jitteredBackoffMs(reconnectAttempt));
         reconnectTimer.unref?.();

@@ -157,13 +157,19 @@ export function parseWirelessInstanceInput(raw: unknown): WirelessInstanceConfig
   });
 }
 
+const DEVICE_STATE_RANK: Record<AdbDeviceState, number> = {
+  device: 3,
+  unauthorized: 2,
+  offline: 1,
+};
+
 /**
  * Cross-platform `adb devices -l` parser supporting macOS, Linux, and Windows WinUSB
- * (WinUSB often omits the `usb:` metadata token). Filters duplicate serials only when
- * distinct `transport_id` values indicate an ambiguous transport conflict.
+ * (WinUSB often omits the `usb:` metadata token). When a serial appears multiple times
+ * during an ADB daemon flap, prefer `device` > `unauthorized` > `offline`.
  */
 export function parseAdbDevices(output: string): AdbDiscoveredDevice[] {
-  const bySerial = new Map<string, AdbDiscoveredDevice[]>();
+  const bySerial = new Map<string, AdbDiscoveredDevice>();
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("List of devices") || line.startsWith("*")) continue;
@@ -174,20 +180,20 @@ export function parseAdbDevices(output: string): AdbDiscoveredDevice[] {
     const typedState = state as AdbDeviceState;
     const modelToken = meta.find((token) => token.startsWith("model:"))?.slice(6).replaceAll("_", " ");
     const transportId = meta.find((token) => token.startsWith("transport_id:"))?.slice(13);
-    const list = bySerial.get(serial) ?? [];
-    list.push({
+    const candidate: AdbDiscoveredDevice = {
       serial,
       kind: classifyAdbSerial(serial),
       model: modelToken && modelToken.length > 0 ? modelToken : "Android",
       state: typedState,
       isReady: typedState === "device",
       transportId,
-    });
-    bySerial.set(serial, list);
+    };
+    const existing = bySerial.get(serial);
+    if (!existing || DEVICE_STATE_RANK[typedState] > DEVICE_STATE_RANK[existing.state]) {
+      bySerial.set(serial, candidate);
+    }
   }
-  return [...bySerial.values()]
-    .filter((entries) => entries.length === 1 || new Set(entries.map((d) => d.transportId ?? "")).size <= 1)
-    .map((entries) => entries[0]!);
+  return [...bySerial.values()];
 }
 
 export function classifyAdbConnectOutput(exitCode: number, combinedOutput: string):
@@ -452,11 +458,15 @@ export class AdbClient {
     const adb = await resolveAdbPath();
     if (!adb) return;
     this.cachedAdbPath = adb;
+    const managed = new Set(serials);
     try {
       const devices = await this.listDevices(signal);
       for (const dev of devices) {
         if (dev.kind === "wireless" && dev.state === "offline" && !isLoopbackHostname(parseWirelessHostPort(dev.serial)?.host ?? "")) {
           await this.disconnectWireless(dev.serial);
+          if (!managed.has(dev.serial)) {
+            await this.connectWireless(dev.serial, { timeoutMs: 3_000, signal }).catch(() => {});
+          }
         }
       }
     } catch {

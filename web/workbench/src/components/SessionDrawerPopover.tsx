@@ -24,6 +24,14 @@ export function getPlatformBadge(
   return { label: platform?.trim() || t("common.unknown", "Unknown"), cls: "is-neutral" };
 }
 
+const GENERIC_SESSION_ID_RE = /^(?:sess-[0-9a-f-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function formatSessionTitle(rawTitle: string | undefined, sessionId: string, fallback: string): string {
+  const trimmed = rawTitle?.trim() ?? "";
+  if (!trimmed || trimmed === sessionId || GENERIC_SESSION_ID_RE.test(trimmed)) return fallback;
+  return trimmed;
+}
+
 export function formatShortDeviceId(raw?: string | null): string {
   const s = (raw ?? "").trim();
   if (!s) return "";
@@ -112,9 +120,9 @@ export function SessionDrawerPopover({
   }, [open, scope, t]);
 
   const activeObj = activeSessionId ? sessions.find((s) => s.sessionId === activeSessionId) : undefined;
-  const triggerLabel =
-    activeObj?.title?.trim() ||
-    (activeSessionId ? activeSessionId.slice(0, 8) : t("sessions.drawerTrigger", "Sessions"));
+  const triggerLabel = activeSessionId
+    ? formatSessionTitle(activeObj?.title, activeSessionId, t("chat.newSession", "New session"))
+    : t("sessions.drawerTrigger", "Sessions");
   const q = query.trim().toLowerCase();
 
   const matchesQuery = (s: SessionDrawerItem) =>
@@ -218,7 +226,7 @@ export function SessionDrawerPopover({
                       </span>
                       <span className="flex-1 min-w-0 flex flex-col gap-0.5">
                         <span className="text-[12px] font-medium text-wb-text truncate">
-                          {s.title || sid.slice(0, 8) || t("chat.newSession", "New session")}
+                          {formatSessionTitle(s.title, sid, t("chat.newSession", "New session"))}
                         </span>
                         <span className="flex items-center gap-1.5 text-[10.5px] text-wb-faint wb-tabular">
                           {typeof s.messageCount === "number" && (
@@ -273,7 +281,7 @@ export function SessionDrawerPopover({
                     <span className="flex-1 min-w-0 flex flex-col gap-0.5">
                       <span className="flex items-center gap-1.5 min-w-0">
                         <span className="text-[12px] font-medium text-wb-text truncate flex-1 min-w-0">
-                          {item.title || item.sessionId.slice(0, 8)}
+                          {formatSessionTitle(item.title, item.sessionId, t("chat.newSession", "New session"))}
                         </span>
                         {isCrossDevice && (
                           <span className="wb-badge is-orange shrink-0">

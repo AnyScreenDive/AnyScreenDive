@@ -295,6 +295,9 @@ class CompositeMobileExecutor:
                     tool_name = bound_name
                     if bound_arg != "url" and "url" in params:
                         params[bound_arg] = params.pop("url")
+                    if self._tool_arg_enricher is not None:
+                        with contextlib.suppress(Exception):
+                            params = self._tool_arg_enricher(tool_name, params)
         pre_ref, is_video = self._snapshot_pre_action(frame)
         tr = await self.call_app_tool(tool_name, params)
         tkey = tool_name.strip().lower()
@@ -381,6 +384,12 @@ class CompositeMobileExecutor:
                     self._capture_web_click_feedback()
                     ok, err = ctrl.ok, ctrl.error
                 return await self._finish(cmd, t0, verb, pre_ref, is_video, ok, err, action_mono=action_mono)
+
+            if verb in ("move", "hover") and callable(hover_fn := getattr(self.device, "hover", None)):
+                nx, ny = _to_norm(float(args["x"]), float(args["y"]), frame, self.coord_space)
+                ctrl = await hover_fn(nx, ny)
+                self._capture_web_click_feedback()
+                return await self._finish(cmd, t0, verb, pre_ref, is_video, ctrl.ok, ctrl.error)
 
             if verb in ("swipe", "scroll", "drag") and (verb != "scroll" or not _device_uses_pointer_scroll(self.device)):
                 if verb == "swipe" and args.get("normalized"):

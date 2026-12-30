@@ -206,6 +206,7 @@ def test_remote_toolkit_prompt_desktop_scroll_escape_and_target_url_binding() ->
         capabilities = DeviceCapabilities(platform="desktop", inputs=("mouse", "keyboard", "scroll"))
 
         def __init__(self) -> None:
+            self.hovers: list[tuple[float, float]] = []
             self.scrolls: list[tuple[float, float, float, float]] = []
             self.swipes: list[tuple[float, float, float, float]] = []
             self.keys: list[str] = []
@@ -213,6 +214,10 @@ def test_remote_toolkit_prompt_desktop_scroll_escape_and_target_url_binding() ->
 
         def get_latest_frame(self) -> DeviceFrame | None:
             return DeviceFrame(b"\xff\xd8\xff\xd9", 1000, 800, seq=1)
+
+        async def hover(self, nx: float, ny: float) -> ControlResult:
+            self.hovers.append((nx, ny))
+            return ControlResult(True)
 
         async def scroll(self, nx: float, ny: float, dx: float, dy: float) -> ControlResult:
             self.scrolls.append((nx, ny, dx, dy))
@@ -260,6 +265,11 @@ def test_remote_toolkit_prompt_desktop_scroll_escape_and_target_url_binding() ->
     ex = CompositeMobileExecutor(desk, toolkit=url_tk, global_urls={"URL1": "https://example.org/"}, settle_after_action=False)  # type: ignore[arg-type]
     assert asyncio.run(ex.execute(ActionCommand(verb="scroll", args={"x": 500, "y": 400, "dx": 0, "dy": 120}, raw="scroll 500 400 0 120"))).ok
     assert len(desk.scrolls) == 1 and not desk.swipes
+    move_cmd = ActionCommand(verb="move", args={"x": 500, "y": 400}, raw="move 500 400")
+    desk_frame = desk.get_latest_frame()
+    assert asyncio.run(ex.execute(move_cmd, desk_frame)).ok
+    assert asyncio.run(dispatch_mobile_action(desk, move_cmd, desk_frame, coord_space="pixel")).ok
+    assert desk.hovers == [(0.5, 0.5), (0.5, 0.5)]
     assert asyncio.run(ex.execute(ActionCommand(verb="press", args={"keys": ["escape"]}, raw="press escape"))).ok
     assert desk.keys == ["Escape"] and desk.backs == 0
     assert asyncio.run(ex.execute(ActionCommand(verb="open_url", args={"text": "URL1"}, raw="open_url URL1"))).ok

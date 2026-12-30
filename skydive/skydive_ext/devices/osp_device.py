@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
+import logging
 import struct
 import time
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ from skydive_ext.devices.protocol import (
 )
 from skydive_ext.engine.credentials import is_loopback_url, resolve_http_proxy, sanitize_no_proxy
 
+_log = logging.getLogger(__name__)
 PTS53_MAX = 0x001F_FFFF_FFFF_FFFF
 MAX_FRAME_PAYLOAD = 32 * 1024 * 1024
 FRAME_HEADER_BYTES = 12
@@ -158,9 +161,10 @@ def decode_osp_frame(raw: bytes | bytearray | memoryview) -> OspFrame | None:
 
 
 def compute_input_timeout_s(events: list[dict[str, Any]]) -> float:
-    """Match OSP v1 input timeout formula: ``min(15s, 2.5s + 1s + 20ms * textLength)``."""
+    """Match OSP v1 input timeout formula: ``min(15s, 2.5s + 1s + 20ms * textLength + sum(wait.durationMs))``."""
     text_len = sum(len(str(ev.get("text") or "")) for ev in events if ev.get("type") == "text")
-    return min(15.0, 2.5 + 1.0 + 0.02 * text_len)
+    wait_ms = sum(max(0, int(ev.get("durationMs") or 0)) for ev in events if ev.get("type") == "wait")
+    return min(15.0, 2.5 + 1.0 + 0.02 * text_len + wait_ms / 1000.0)
 
 
 def build_device_http_url(base_url: str, plugin_id: str, device_id: str, suffix: str = "") -> str:
@@ -195,7 +199,7 @@ class OspDeviceBackend:
         coord_space: str = "pixel",
         max_edge: int = 1470,
         jpeg_quality: int = 65,
-        acquire_lease: bool = True,
+        acquire_lease: bool | None = None,
     ) -> None:
         sanitize_no_proxy()
         self.base_url = base_url.rstrip("/")
@@ -207,8 +211,8 @@ class OspDeviceBackend:
         self.coord_space = coord_space
         self.max_edge = max_edge
         self.jpeg_quality = jpeg_quality
-        self._acquire_lease = acquire_lease
         self._is_loopback = is_loopback_url(self.base_url)
+        self._acquire_lease = (not self._is_loopback) if acquire_lease is None else bool(acquire_lease)
         self.ring = FrameRingBuffer(max_frames=16)
         self.capabilities = DeviceCapabilities(platform=self.platform)
         self._generation = 0
@@ -277,34 +281,44 @@ class OspDeviceBackend:
 
     async def _probe_device_meta(self) -> None:
         list_url = f"{self.base_url}/api/v1/devices?pluginId={quote(self.plugin_id, safe='')}"
-        with contextlib.suppress(Exception):
+        try:
             resp = await self._client.get(list_url, headers=self._headers(), timeout=3.0)
-            if resp.status_code != 200:
-                return
+        except httpx.HTTPError as exc:
+            _log.warning("Failed to probe device metadata for %s: %s", self.serial, exc)
+            return
+        if resp.status_code in (401, 403, 404):
+            resp.raise_for_status()
+        if resp.status_code != 200:
+            _log.warning("Device metadata probe returned HTTP %s for %s", resp.status_code, self.serial)
+            return
+        try:
             payload = resp.json()
-            dev: dict[str, Any] | None = None
-            if isinstance(payload, dict) and isinstance(payload.get("devices"), list):
-                for item in payload["devices"]:
-                    if isinstance(item, dict) and str(item.get("id") or "") == self.device_id:
-                        dev = item
-                        break
-            elif isinstance(payload, dict) and isinstance(payload.get("device"), dict):
-                dev = payload["device"]
-            if dev is not None:
-                self.platform = _norm_platform(dev.get("platform") or self.platform)
-                caps = dev.get("capabilities") if isinstance(dev.get("capabilities"), dict) else {}
-                codecs = tuple(str(c).strip().lower() for c in (caps.get("codecs") or ("jpeg",)) if str(c).strip())
-                inputs = tuple(str(i).strip().lower() for i in (caps.get("inputs") or ()) if str(i).strip())
-                self.capabilities = DeviceCapabilities(
-                    platform=_norm_platform(caps.get("platform") or self.platform),
-                    codecs=codecs or ("jpeg",),
-                    inputs=inputs or ("touch", "mouse", "keyboard", "system_keys"),
-                    supports_clipboard_text="clipboard" in inputs,
-                    supports_hardware_back="system_keys" in inputs,
-                    native_width=int(caps.get("nativeWidth") or 0),
-                    native_height=int(caps.get("nativeHeight") or 0),
-                )
-                self._apply_meta(dev.get("meta"), dev.get("generation"))
+        except ValueError as exc:
+            _log.warning("Invalid JSON from device metadata probe for %s: %s", self.serial, exc)
+            return
+        dev: dict[str, Any] | None = None
+        if isinstance(payload, dict) and isinstance(payload.get("devices"), list):
+            for item in payload["devices"]:
+                if isinstance(item, dict) and str(item.get("id") or "") == self.device_id:
+                    dev = item
+                    break
+        elif isinstance(payload, dict) and isinstance(payload.get("device"), dict):
+            dev = payload["device"]
+        if dev is not None:
+            self.platform = _norm_platform(dev.get("platform") or self.platform)
+            caps = dev.get("capabilities") if isinstance(dev.get("capabilities"), dict) else {}
+            codecs = tuple(str(c).strip().lower() for c in (caps.get("codecs") or ("jpeg",)) if str(c).strip())
+            inputs = tuple(str(i).strip().lower() for i in (caps.get("inputs") or ()) if str(i).strip())
+            self.capabilities = DeviceCapabilities(
+                platform=_norm_platform(caps.get("platform") or self.platform),
+                codecs=codecs or ("jpeg",),
+                inputs=inputs or ("touch", "mouse", "keyboard", "system_keys"),
+                supports_clipboard_text="clipboard" in inputs,
+                supports_hardware_back="system_keys" in inputs,
+                native_width=int(caps.get("nativeWidth") or 0),
+                native_height=int(caps.get("nativeHeight") or 0),
+            )
+            self._apply_meta(dev.get("meta"), dev.get("generation"))
 
     async def _acquire_or_renew_lease(self) -> None:
         url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/lease")
@@ -399,8 +413,6 @@ class OspDeviceBackend:
                 self._decoder.feed(chunk)
 
     def _handle_text_message(self, text: str) -> None:
-        import json
-
         with contextlib.suppress(ValueError):
             msg = json.loads(text)
             if isinstance(msg, dict) and msg.get("type") == "generation":
@@ -429,9 +441,15 @@ class OspDeviceBackend:
                             self._handle_text_message(msg)
             except asyncio.CancelledError:
                 return
-            except Exception:
+            except Exception as exc:
                 if self._stopping:
                     return
+                status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status_code", None)
+                if status in (401, 403, 404):
+                    _log.warning("Stopping OSP stream loop for %s due to fatal HTTP %s", self.serial, status)
+                    self._control_connected = False
+                    return
+                _log.warning("OSP stream disconnected for %s (%s); retrying in %.2fs", self.serial, exc, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(4.0, backoff * 1.6)
 
@@ -448,9 +466,14 @@ class OspDeviceBackend:
         return await self.ring.wait_for_frame(after_seq, timeout_ms=timeout_ms)
 
     async def capture_screen_frame(self, seq: int = 0, max_edge: int = 1470, quality: int = 65) -> DeviceFrame:
-        del seq, max_edge, quality
+        del seq
         url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/screenshot")
-        resp = await self._client.get(url, headers=self._headers(), timeout=5.0)
+        params: dict[str, int] = {}
+        if max_edge > 0:
+            params["maxEdge"] = int(max_edge)
+        if quality > 0:
+            params["quality"] = int(quality)
+        resp = await self._client.get(url, headers=self._headers(), params=params or None, timeout=5.0)
         resp.raise_for_status()
         payload = resp.json()
         raw_b64 = str(payload.get("dataBase64") or "")
@@ -475,8 +498,8 @@ class OspDeviceBackend:
         url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/input")
         body: dict[str, Any] = {"events": events}
         eff_gen = self._generation if expected_generation is None else expected_generation
-        if eff_gen is not None and eff_gen > 0:
-            body["expectedGeneration"] = int(eff_gen)
+        if isinstance(eff_gen, int) and not isinstance(eff_gen, bool) and eff_gen >= 1:
+            body["expectedGeneration"] = eff_gen
         timeout_s = compute_input_timeout_s(events)
         try:
             resp = await self._client.post(url, headers=self._headers(), json=body, timeout=timeout_s)
@@ -525,23 +548,33 @@ class OspDeviceBackend:
 
     async def tap(self, nx: float, ny: float, hold_ms: int = 80) -> ControlResult:
         cx, cy = max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
-        btn = "right" if hold_ms >= 500 and self.platform in ("desktop", "macos", "web") else "left"
-        return await self.send_input([
-            {"type": "pointer", "action": "down", "x": cx, "y": cy, "button": btn},
-            {"type": "pointer", "action": "up", "x": cx, "y": cy, "button": btn},
-        ])
+        clamped_hold = max(0, min(10_000, int(hold_ms)))
+        events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": cx, "y": cy, "button": "left"}]
+        if clamped_hold > 0:
+            events.append({"type": "wait", "durationMs": clamped_hold})
+        events.append({"type": "pointer", "action": "up", "x": cx, "y": cy, "button": "left"})
+        return await self.send_input(events)
 
     async def swipe(self, nx1: float, ny1: float, nx2: float, ny2: float, duration_ms: int = 300) -> ControlResult:
-        del duration_ms
         x1, y1 = max(0.0, min(1.0, float(nx1))), max(0.0, min(1.0, float(ny1)))
         x2, y2 = max(0.0, min(1.0, float(nx2))), max(0.0, min(1.0, float(ny2)))
+        clamped_dur = max(0, min(10_000, int(duration_ms)))
         steps = 6
+        base_wait, rem = divmod(clamped_dur, steps)
         events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": x1, "y": y1, "button": "left"}]
         for i in range(1, steps):
+            if (w_ms := base_wait + (1 if i - 1 < rem else 0)) > 0:
+                events.append({"type": "wait", "durationMs": w_ms})
             t = i / float(steps)
             events.append({"type": "pointer", "action": "move", "x": x1 + (x2 - x1) * t, "y": y1 + (y2 - y1) * t, "button": "left"})
+        if (w_ms := base_wait + (1 if steps - 1 < rem else 0)) > 0:
+            events.append({"type": "wait", "durationMs": w_ms})
         events.append({"type": "pointer", "action": "up", "x": x2, "y": y2, "button": "left"})
         return await self.send_input(events)
+
+    async def hover(self, nx: float, ny: float) -> ControlResult:
+        cx, cy = max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
+        return await self.send_input([{"type": "pointer", "action": "hover", "x": cx, "y": cy}])
 
     async def scroll(self, nx: float, ny: float, delta_x: float, delta_y: float) -> ControlResult:
         return await self.send_input([{
@@ -571,6 +604,12 @@ class OspDeviceBackend:
         return await self.send_input([{"type": "text", "text": str(text)}])
 
     async def clear_text(self, count: int = 20) -> ControlResult:
+        if self.platform in ("desktop", "macos", "web"):
+            mod = "meta" if self.platform == "macos" else "ctrl"
+            return await self.send_input([
+                {"type": "key", "key": "a", "action": "press", "modifiers": [mod]},
+                {"type": "system_key", "key": "backspace"},
+            ])
         events = [{"type": "system_key", "key": "backspace"} for _ in range(max(1, min(64, int(count))))]
         return await self.send_input(events)
 

@@ -105,7 +105,7 @@ export const ContextUsagePopover = memo(function ContextUsagePopover({
               )}
               {contextState && (
                 <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                  <span className="text-wb-muted">{pick("Reserve / Keep recent", "压缩预留 / 保留最近")}</span>
+                  <span className="text-wb-muted">{pick("Reserved / Keep recent", "预留空间 / 保留最近")}</span>
                   <span className="font-medium text-wb-text tabular">
                     {formatCompactTokenCount(contextState.reserveTokens)} / {formatCompactTokenCount(contextState.keepRecentTokens)}
                   </span>
@@ -117,10 +117,6 @@ export const ContextUsagePopover = memo(function ContextUsagePopover({
                   <span className="font-medium text-wb-green tabular">{cacheHit}</span>
                 </div>
               )}
-              <div className="flex items-center justify-between gap-2 text-[11.5px] pt-1.5 border-t border-wb-sep">
-                <span className="text-wb-muted">{pick("Context images", "上下文图片")}</span>
-                <span className="font-medium text-wb-faint tabular">0 / 0</span>
-              </div>
             </div>
           </Popover.Popup>
         </Popover.Positioner>

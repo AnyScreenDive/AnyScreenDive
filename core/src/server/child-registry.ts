@@ -131,19 +131,25 @@ async function terminateVerifiedProcess(entry: TrackedProcessEntry): Promise<boo
   };
 
   await sendSig("SIGTERM");
+  let delayMs = 250;
   const deadline = Date.now() + 2_500;
   while (Date.now() < deadline) {
     const check = await probeProcessStartToken(entry.pid);
     if (check.status === "dead" || (check.status === "alive" && check.startToken !== entry.startToken)) {
       return true;
     }
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, delayMs));
+    delayMs = Math.min(500, delayMs * 2);
   }
   const stillSame = await probeProcessStartToken(entry.pid);
-  if (stillSame.status === "alive" && stillSame.startToken === entry.startToken) {
-    await sendSig("SIGKILL");
+  if (stillSame.status === "dead" || (stillSame.status === "alive" && stillSame.startToken !== entry.startToken)) {
+    return true;
   }
-  return true;
+  if (stillSame.status === "unknown") return false;
+  await sendSig("SIGKILL");
+  await new Promise((r) => setTimeout(r, 250));
+  const afterKill = await probeProcessStartToken(entry.pid);
+  return afterKill.status === "dead" || (afterKill.status === "alive" && afterKill.startToken !== entry.startToken);
 }
 
 function parseShardFile(raw: string): SpawnShardFile | null {
@@ -333,6 +339,9 @@ export class ChildRegistry implements AsyncDisposable {
         if (childProbe.startToken !== entry.startToken) continue;
         if (await terminateVerifiedProcess(entry)) {
           report.processesTerminated += 1;
+        } else {
+          report.unknownSkipped += 1;
+          keepShard = true;
         }
       }
 

@@ -71,3 +71,74 @@ def test_bind_setup_tool_args_resolves_target_url() -> None:
         ("goto_page", {"dest": "https://example.org/"}),
         ("open_entry", {"url": "https://example.org/"}),
     ]
+
+
+def test_normalize_plan_preserves_declared_tools_and_runtime_meta_bindings() -> None:
+    import asyncio
+
+    from skydive_agent.types import ActionCommand
+
+    from skydive_ext.devices.protocol import DeviceFrame
+    from skydive_ext.engine.composite_executor import CompositeMobileExecutor
+    from skydive_ext.engine.session_helpers import _enrich_tool_args
+    from skydive_ext.engine.splitter import SplitPlan, _normalize_plan
+    from skydive_ext.tools.protocol import ToolResult
+
+    raw = {
+        "steps": [
+            {"index": 1, "action": "run custom", "tool_call": {"tool": "switch_swimlane", "args": {"env": "ppe"}}},
+            {"index": 2, "action": "scroll widget", "tool_call": {"tool": "scroll", "args": {"id": "main"}}},
+            {"index": 3, "action": "bad gui", "tool_call": {"tool": "click", "args": {}}},
+        ]
+    }
+    plan = _normalize_plan(raw, None, declared_tools=frozenset({"switch_swimlane", "scroll"}))
+    assert plan.steps[0].tool_call == {"tool": "switch_swimlane", "args": {"env": "ppe"}}
+    assert plan.steps[1].tool_call == {"tool": "scroll", "args": {"id": "main"}}
+    assert plan.steps[2].tool_call is None
+
+    pay_spec = ToolSpec(
+        name="enter_pin",
+        description="Enter payment password",
+        meta_arg_bindings={"pin": "payment_password"},
+    )
+    seen: list[tuple[str, dict[str, object]]] = []
+
+    class _Dev:
+        platform = "desktop"
+        serial = "d1"
+        active_target_generation = 1
+        control_connected = True
+
+        def get_latest_frame(self) -> DeviceFrame | None:
+            return DeviceFrame(b"\xff\xd8\xff\xd9", 100, 100, seq=1)
+
+    class _Tk:
+        app_id = "pay"
+        supported_packages = ("*",)
+        has_write_action = False
+
+        def list_tools(self) -> list[ToolSpec]:
+            return [pay_spec]
+
+        async def call(self, tool_name: str, args: dict[str, object], device: object = None) -> ToolResult:
+            del device
+            seen.append((tool_name, dict(args)))
+            return ToolResult(ok=True, summary="ok")
+
+        def prompt_instructions(self) -> str:
+            return ""
+
+        async def close(self) -> None:
+            return None
+
+    tk = _Tk()
+    run_plan = SplitPlan(meta=SplitMeta(payment_password="246810"))
+    ex = CompositeMobileExecutor(
+        _Dev(),  # type: ignore[arg-type]
+        toolkit=tk,
+        settle_after_action=False,
+        tool_arg_enricher=lambda name, args: _enrich_tool_args(name, args, run_plan, toolkit=tk),
+    )
+    res = asyncio.run(ex.execute(ActionCommand(verb="app_tool", args={"name": "enter_pin", "params": {}}, raw="app_tool enter_pin")))
+    assert res.ok is True
+    assert seen == [("enter_pin", {"pin": "246810"})]

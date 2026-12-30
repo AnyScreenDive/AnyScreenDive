@@ -17,6 +17,7 @@ import {
   type DeviceId,
   type PluginId,
   type RunOutcome,
+  type StreamVisualCueEvent,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
 import { resolvePiModelConfig, resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
@@ -98,6 +99,7 @@ async function resolveDevicePlatform(
 export interface ChatTaskRoutesDeps {
   readonly paths: CorePaths;
   readonly repoRoot: string;
+  readonly skydiveDir?: string;
   readonly settingsStore: SettingsStore;
   readonly pluginRegistry: PluginRegistry;
   readonly toolDispatcher: ToolDispatcher;
@@ -111,6 +113,7 @@ export interface ChatTaskRoutesDeps {
     event: Record<string, unknown>,
     target: { pluginId: string; deviceId: string; sessionId: string },
   ) => void;
+  readonly onVisualCue?: (pluginId: PluginId, deviceId: DeviceId, cue: StreamVisualCueEvent) => void;
   readonly onTurnLease?: (pluginId: PluginId, deviceId: DeviceId) => Promise<() => Promise<void>>;
   readonly onActivity?: () => void;
 }
@@ -158,16 +161,29 @@ const ChatSendSchema = z.object({
   thinkingLevel: PiThinkingLevelSchema.optional(),
 });
 
+interface PersistedPromptImage {
+  readonly type: "image";
+  readonly id: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly relativePath: string;
+  readonly url: string;
+  readonly byteSize: number;
+  readonly data: string;
+}
+
 async function persistPromptImages(
   chatMediaDir: string,
   sessionId: string,
   rawImages: ReadonlyArray<z.infer<typeof ChatImageInputSchema>>,
-): Promise<Array<{ type: "image"; data: string; mimeType: string }>> {
+): Promise<PersistedPromptImage[]> {
   if (!rawImages.length) return [];
-  const dir = path.join(chatMediaDir, sanitizeSessionComponent(sessionId));
+  const safeSession = sanitizeSessionComponent(sessionId);
+  const dir = path.join(chatMediaDir, safeSession);
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const out: Array<{ type: "image"; data: string; mimeType: string }> = [];
-  for (const item of rawImages) {
+  const out: PersistedPromptImage[] = [];
+  for (let idx = 0; idx < rawImages.length; idx += 1) {
+    const item = rawImages[idx]!;
     const raw = item.data ?? item.dataBase64 ?? item.url ?? "";
     const match = /^data:([^;,]+);base64,(.+)$/i.exec(raw);
     const mimeType = (item.mimeType || match?.[1] || "image/jpeg").trim().toLowerCase();
@@ -183,9 +199,21 @@ async function persistPromptImages(
     if (!bytes.byteLength || bytes.byteLength > MAX_IMAGE_BYTES) {
       throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Image payload exceeds 10 MiB limit");
     }
-    const filePath = path.join(dir, `${randomUUID()}.${ext}`);
+    const id = randomUUID();
+    const filename = `${id}.${ext}`;
+    const filePath = path.join(dir, filename);
     await writeFile(filePath, bytes, { mode: 0o600 });
-    out.push({ type: "image", data: base64, mimeType: mimeType === "image/jpg" ? "image/jpeg" : mimeType });
+    const relativePath = `chat-media/${safeSession}/${filename}`;
+    out.push({
+      type: "image",
+      id,
+      name: item.name?.trim() || `image-${idx + 1}.${ext}`,
+      mimeType: mimeType === "image/jpg" ? "image/jpeg" : mimeType,
+      relativePath,
+      url: `/${relativePath}`,
+      byteSize: bytes.byteLength,
+      data: base64,
+    });
   }
   return out;
 }
@@ -253,7 +281,7 @@ function listBusyKeys(store: TaskStore): string[] {
 export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): void {
   installRouteErrorHandler(app);
   const wiredControllers = new WeakSet<object>();
-  const turnLeaseStacks = new WeakMap<object, Array<() => Promise<void>>>();
+  const activeTurnLeases = new WeakMap<object, () => Promise<void>>();
 
   const ensureDeviceController = async (opts: {
     pluginId: PluginId;
@@ -267,13 +295,31 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     }
     const settings = await deps.settingsStore.load();
     const piCfg = resolvePiModelConfig(settings);
-    const skyCfg = resolveSkydiveModelConfig(settings);
-    const resolvedSky = resolveLlmEndpoint(skyCfg);
+    let latestSkyCfg = resolveSkydiveModelConfig(settings);
+    let latestResolvedSky = resolveLlmEndpoint(latestSkyCfg, deps.hostEnv);
     const ep = deps.getServerEndpoint();
     const ospBaseUrl = `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
     const platform = await resolveDevicePlatform(plugin, opts.deviceId);
     const skills = await deps.pluginRegistry.getPluginSkills(opts.pluginId);
     const firstSkillDir = skills.find((s) => s.sourcePath)?.sourcePath;
+    const emitNormalizedCue = (cue: {
+      kind: "tap" | "swipe";
+      nx: number;
+      ny: number;
+      nx2?: number;
+      ny2?: number;
+      label?: string;
+    }) => {
+      deps.onVisualCue?.(opts.pluginId, opts.deviceId, {
+        type: "visual_cue",
+        kind: cue.kind,
+        nx: cue.nx,
+        ny: cue.ny,
+        ...(cue.nx2 !== undefined ? { nx2: cue.nx2 } : {}),
+        ...(cue.ny2 !== undefined ? { ny2: cue.ny2 } : {}),
+        ...(cue.label ? { label: cue.label } : {}),
+      });
+    };
 
     const controller = deps.sessionRegistry.getOrCreate({
       sessionId: opts.sessionId,
@@ -302,53 +348,66 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         const release = deps.onTurnLease
           ? await deps.onTurnLease(pid, did).catch(() => async () => {})
           : async () => {};
-        const stack = turnLeaseStacks.get(controller) ?? [];
-        stack.push(release);
-        turnLeaseStacks.set(controller, stack);
+        const prev = activeTurnLeases.get(controller);
+        activeTurnLeases.set(controller, release);
+        if (prev) await prev().catch(() => {});
       },
       onTurnEnd: async () => {
-        const stack = turnLeaseStacks.get(controller);
-        const release = stack?.shift();
+        const release = activeTurnLeases.get(controller);
+        activeTurnLeases.delete(controller);
         await release?.().catch(() => {});
       },
-      runSkydive: async (input, signal, onProgress) =>
-        runSkydiveCase({
+      runSkydive: async (input, signal, onProgress) => {
+        const freshSettings = await deps.settingsStore.load();
+        const freshSkyCfg = resolveSkydiveModelConfig(freshSettings);
+        const freshResolvedSky = resolveLlmEndpoint(freshSkyCfg, deps.hostEnv);
+        latestSkyCfg = freshSkyCfg;
+        latestResolvedSky = freshResolvedSky;
+        const freshEp = deps.getServerEndpoint();
+        const freshOspUrl = `http://${formatLoopbackHost(freshEp.bindHost)}:${freshEp.port}`;
+        return runSkydiveCase({
           ...input,
           pluginId: opts.pluginId,
           deviceId: opts.deviceId,
           platform,
           runsDir: deps.paths.runsDir,
           repoRoot: deps.repoRoot,
-          ospBaseUrl,
-          ospToken: ep.token,
+          skydiveDir: deps.skydiveDir,
+          ospBaseUrl: freshOspUrl,
+          ospToken: freshEp.token,
           llm: {
-            baseUrl: resolvedSky.baseUrl,
-            model: resolvedSky.model,
-            apiKey: resolvedSky.apiKey,
-            dialect: skyCfg.dialect,
-            statefulKvCache: resolvedSky.statefulKvCache,
+            baseUrl: freshResolvedSky.baseUrl,
+            model: freshResolvedSky.model,
+            apiKey: freshResolvedSky.apiKey,
+            dialect: freshSkyCfg.dialect,
+            statefulKvCache: freshResolvedSky.statefulKvCache,
+            ...(freshSkyCfg.headers ? { headers: freshSkyCfg.headers } : {}),
           },
           baseEnv: deps.hostEnv,
-          minFreeBytes: settings.storage.minFreeBytes,
-          maxRuns: settings.storage.maxRuns,
-          maxBytes: settings.storage.maxBytes,
+          minFreeBytes: freshSettings.storage.minFreeBytes,
+          maxRuns: freshSettings.storage.maxRuns,
+          maxBytes: freshSettings.storage.maxBytes,
           childRegistry: deps.childRegistryHook,
           signal,
+          onVisualCue: emitNormalizedCue,
           onProgress: onProgress
             ? (u) => onProgress(u.text, u.stageIndex, u.stageTotal, u.phase)
             : undefined,
-        }),
+        });
+      },
       getDefaultSkydiveConfig: () => ({
         runsDir: deps.paths.runsDir,
         repoRoot: deps.repoRoot,
+        skydiveDir: deps.skydiveDir,
         ospBaseUrl,
         ospToken: ep.token,
         llm: {
-          baseUrl: resolvedSky.baseUrl,
-          model: resolvedSky.model,
-          apiKey: resolvedSky.apiKey,
-          dialect: skyCfg.dialect,
-          statefulKvCache: resolvedSky.statefulKvCache,
+          baseUrl: latestResolvedSky.baseUrl,
+          model: latestResolvedSky.model,
+          apiKey: latestResolvedSky.apiKey,
+          dialect: latestSkyCfg.dialect,
+          statefulKvCache: latestResolvedSky.statefulKvCache,
+          ...(latestSkyCfg.headers ? { headers: latestSkyCfg.headers } : {}),
         },
         baseEnv: deps.hostEnv,
       }),
@@ -372,7 +431,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         );
       });
     }
-    return { controller, plugin, settings, skyCfg, resolvedSky, ep, ospBaseUrl, platform };
+    await controller.hydrateProjection();
+    return { controller, plugin, settings, skyCfg: latestSkyCfg, resolvedSky: latestResolvedSky, ep, ospBaseUrl, platform };
   };
 
   app.get("/api/v1/sessions", async (c) => {
@@ -743,11 +803,11 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           publishUpdate();
         }
       })();
-      return c.json({ ok: true, task: toTaskSnapshot(rec) }, 202);
+      return c.json({ ok: true, taskId: rec.taskId, sessionId: rec.sessionId, task: toTaskSnapshot(rec) }, 202);
     }
 
     const skyCfg = resolveSkydiveModelConfig(settings);
-    const resolvedSky = resolveLlmEndpoint(skyCfg);
+    const resolvedSky = resolveLlmEndpoint(skyCfg, deps.hostEnv);
     const ep = deps.getServerEndpoint();
     const ospBaseUrl = `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
     const platform = await resolveDevicePlatform(plugin, req.deviceId);
@@ -763,6 +823,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           prompt,
           runsDir: deps.paths.runsDir,
           repoRoot: deps.repoRoot,
+          skydiveDir: deps.skydiveDir,
           ospBaseUrl,
           ospToken: ep.token,
           pluginId: req.pluginId!,
@@ -775,6 +836,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             apiKey: resolvedSky.apiKey,
             dialect: skyCfg.dialect,
             statefulKvCache: resolvedSky.statefulKvCache,
+            ...(skyCfg.headers ? { headers: skyCfg.headers } : {}),
           },
           baseEnv: deps.hostEnv,
           minFreeBytes: settings.storage.minFreeBytes,
@@ -782,6 +844,17 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           maxBytes: settings.storage.maxBytes,
           childRegistry: deps.childRegistryHook,
           signal: abortController.signal,
+          onVisualCue: (cue) => {
+            deps.onVisualCue?.(req.pluginId!, req.deviceId!, {
+              type: "visual_cue",
+              kind: cue.kind,
+              nx: cue.nx,
+              ny: cue.ny,
+              ...(cue.nx2 !== undefined ? { nx2: cue.nx2 } : {}),
+              ...(cue.ny2 !== undefined ? { ny2: cue.ny2 } : {}),
+              ...(cue.label ? { label: cue.label } : {}),
+            });
+          },
         });
         rec.status = result.status;
         rec.outcome = result.outcome;
@@ -804,7 +877,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       }
     })();
 
-    return c.json({ ok: true, task: toTaskSnapshot(rec) }, 202);
+    return c.json({ ok: true, taskId: rec.taskId, sessionId: rec.sessionId, task: toTaskSnapshot(rec) }, 202);
   });
 
   app.post("/api/v1/tasks/stop", jsonValidator(StopTaskSchema), async (c) => {

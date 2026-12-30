@@ -76,6 +76,7 @@ const INTERNAL_CI_TERMS = [
 ];
 const INTERNAL_CI_RE = new RegExp(`(${INTERNAL_CI_TERMS.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "i");
 const INTERNAL_WORD_RE = new RegExp(`\\b(${j("buy", "in")})\\b`, "i");
+const INTERNAL_ENV_RE = new RegExp(`\\b(${j("B", "OE")}|${j("P", "PE")})\\b`);
 
 const TRAILER_PREFIX_RE = new RegExp(`\\b${j("by", "ted")}-[a-z0-9][a-z0-9-]*`, "gi");
 const AI_CONTRIB_RE = new RegExp(`AI-Contribution:\\s*${j("by", "ted")}-`, "i");
@@ -226,6 +227,10 @@ function scanFiles(findings) {
         const wordHit = INTERNAL_WORD_RE.exec(line);
         if (wordHit) {
           findings.push(`${loc}: internal/non-public term '${wordHit[1]}'`);
+        }
+        const envHit = INTERNAL_ENV_RE.exec(line);
+        if (envHit) {
+          findings.push(`${loc}: internal environment term '${envHit[1]}'`);
         }
       }
 

@@ -52,6 +52,7 @@ export const isCoreAction = (a: ChatAction): a is ChatCoreAction => CORE_ACTION_
 export const isShellAction = (a: ChatAction): a is HostShellAction => SHELL_ACTION_TYPES.has(a.type as HostShellAction["type"]);
 
 export function dispatchToShell(shell: HostShellCapabilities, action: HostShellAction): void {
+  postToEmbedHost(action);
   switch (action.type) {
     case "ready": shell.ready?.(); return;
     case "openReport": shell.openReport(action); return;
@@ -65,9 +66,21 @@ export function dispatchToShell(shell: HostShellCapabilities, action: HostShellA
   }
 }
 
+declare global {
+  interface Window {
+    __ANYSCREENDIVE_HOST__?: { postMessage(action: unknown): void };
+  }
+}
+
 const emitEvent = (name: string, detail?: unknown) => {
   if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
     try { window.dispatchEvent(new CustomEvent(name, { detail })); } catch {}
+  }
+};
+
+const postToEmbedHost = (action: HostShellAction | { type: string; [key: string]: unknown }) => {
+  if (typeof window !== "undefined") {
+    try { window.__ANYSCREENDIVE_HOST__?.postMessage(action); } catch {}
   }
 };
 

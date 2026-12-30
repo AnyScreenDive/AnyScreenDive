@@ -6,6 +6,7 @@ import {
   DeviceLeaseRequestSchema,
   OSP_FEATURES,
   ToolCallRequestSchema,
+  toIsoTimestampUtc,
   type DeviceInputEvent,
   type GenerationId,
 } from "@anyscreendive/protocol";
@@ -70,6 +71,22 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     return c.json({ ok: true, pluginId: id });
   });
 
+  app.get("/api/v1/plugins/:id/instance-schema", async (c) => {
+    const id = parsePluginParam(c, "id");
+    requirePlugin(deps.pluginRegistry, id);
+    const schema = await deps.pluginRegistry.getInstanceSchema(id);
+    return c.json({ ok: true, pluginId: id, instanceConfigSchema: schema ?? null });
+  });
+
+  app.post("/api/v1/plugins/:id/refresh", async (c) => {
+    deps.onActivity?.();
+    const id = parsePluginParam(c, "id");
+    requirePlugin(deps.pluginRegistry, id);
+    const devices = await deps.pluginRegistry.refreshDevices(id);
+    deps.onDevicesChanged?.(id);
+    return c.json({ ok: true, pluginId: id, devices });
+  });
+
   app.get("/api/v1/devices", async (c) => {
     const pluginFilter = c.req.query("pluginId")?.trim();
     const all = await deps.pluginRegistry.listAllDevices();
@@ -83,8 +100,7 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     deps.onActivity?.();
     const pluginId = parsePluginParam(c);
     const plugin = requirePlugin(deps.pluginRegistry, pluginId);
-    const manifest = await plugin.getManifest({ signal: c.req.raw.signal });
-    if (!manifest.features.includes(OSP_FEATURES.INSTANCE_CRUD) || !plugin.createDevice) {
+    if (!deps.pluginRegistry.hasFeature(pluginId, OSP_FEATURES.INSTANCE_CRUD) || !plugin.createDevice) {
       throw new HttpRouteError(
         405,
         CORE_ERROR_CODES.BAD_REQUEST,
@@ -94,7 +110,7 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     const body = c.req.valid("json");
     const device = await plugin.createDevice(body, { signal: c.req.raw.signal });
     deps.onDevicesChanged?.(pluginId);
-    return c.json({ ok: true, device }, 201);
+    return c.json({ ok: true, device }, device.state === "provisioning" ? 202 : 201);
   });
 
   app.delete("/api/v1/devices/:pluginId/:deviceId", async (c) => {
@@ -102,11 +118,11 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     const pluginId = parsePluginParam(c);
     const deviceId = parseDeviceParam(c);
     const plugin = requirePlugin(deps.pluginRegistry, pluginId);
-    if (!plugin.deleteDevice) {
+    if (!deps.pluginRegistry.hasFeature(pluginId, OSP_FEATURES.INSTANCE_CRUD) || !plugin.deleteDevice) {
       throw new HttpRouteError(405, CORE_ERROR_CODES.NOT_DELETABLE, `Plugin '${pluginId}' does not support device deletion`);
     }
-    const existing = (await plugin.listDevices({ signal: c.req.raw.signal }).catch(() => []))
-      .find((d) => d.id === deviceId);
+    // Fail closed on listDevices error so transient plugin hiccups never bypass deletable: false.
+    const existing = (await plugin.listDevices({ signal: c.req.raw.signal })).find((d) => d.id === deviceId);
     if (existing && existing.deletable === false) {
       throw new HttpRouteError(405, CORE_ERROR_CODES.NOT_DELETABLE, `Device '${pluginId}/${deviceId}' is not deletable`);
     }
@@ -126,8 +142,13 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       const deviceId = parseDeviceParam(c);
       const plugin = requirePlugin(deps.pluginRegistry, pluginId);
       const req = c.req.valid("json");
-      const lease = await plugin.lease(deviceId, req, { signal: c.req.raw.signal });
-      return c.json(lease);
+      await plugin.ensureLease(deviceId, req.meta);
+      const ttlSeconds = req.ttlSeconds ?? 120;
+      return c.json({
+        ok: true,
+        leaseId: `lease:${pluginId}:${deviceId}`,
+        expiresAt: toIsoTimestampUtc(Date.now() + ttlSeconds * 1000),
+      });
     },
   );
 
@@ -135,7 +156,7 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     const pluginId = parsePluginParam(c);
     const deviceId = parseDeviceParam(c);
     const plugin = requirePlugin(deps.pluginRegistry, pluginId);
-    await plugin.releaseLease(deviceId, { signal: c.req.raw.signal });
+    await plugin.releaseActiveLease(deviceId);
     return c.json({ ok: true });
   });
 

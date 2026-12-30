@@ -62,13 +62,22 @@ export function DevicesHome() {
   const { t } = useTranslation();
   const {
     hydrated,
+    authRequired,
     plugins,
     devices,
+    settings,
     navigate,
     openAddDeviceModal,
     refreshDevicesAndPlugins,
+    refreshSettingsAndStorage,
     addToast,
   } = useWorkbenchStore();
+
+  useEffect(() => {
+    if (!settings) void refreshSettingsAndStorage();
+  }, [settings, refreshSettingsAndStorage]);
+
+  const hasLlmKey = Boolean(settings?.llm?.default?.hasApiKey ?? settings?.llm?.hasApiKey);
 
   const [confirmRemove, setConfirmRemove] = useState<DeviceItemDTO | null>(null);
   const [removing, setRemoving] = useState(false);
@@ -158,14 +167,30 @@ export function DevicesHome() {
                 <div className="wb-welcome-orb-wrap">
                   <AnyScreenDiveOrbLogo size={46} />
                 </div>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <h2 className="wb-welcome-title">{t("devices.welcomeTitle")}</h2>
                   <p className="wb-welcome-sub">{t("devices.welcomeSub")}</p>
                 </div>
+                {settings && !hasLlmKey && (
+                  <button
+                    type="button"
+                    className="wb-pill-btn is-compact shrink-0"
+                    onClick={() => navigate({ page: "settings" })}
+                  >
+                    {t("devices.configureLlmCta", "Configure AI model")}
+                  </button>
+                )}
               </div>
             )}
 
-            {orderedGroups.length === 0 ? (
+            {authRequired ? (
+              <div className="wb-card p-5 flex items-center gap-3 !border-wb-orange/40 bg-wb-orange-soft/50">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13.5px] font-semibold text-wb-text">{t("errors.UNAUTHORIZED")}</div>
+                  <div className="text-[12px] text-wb-muted mt-0.5">{t("devices.authRequiredHint", "Run `anyscreendive open` or open the authenticated bootstrap URL.")}</div>
+                </div>
+              </div>
+            ) : orderedGroups.length === 0 ? (
               <div className="wb-source-empty">
                 <span className="wb-source-empty-icon" aria-hidden="true"><Smartphone size={15} /></span>
                 <div className="min-w-0 flex-1">

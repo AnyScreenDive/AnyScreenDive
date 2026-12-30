@@ -68,7 +68,8 @@ function nonNegInt(value: unknown): number | null {
 
 export function defaultContextWindowForModel(modelId: unknown): number {
   const id = String(modelId || "").trim().toLowerCase();
-  if (/^(deepseek|gemini)/.test(id)) return 1_000_000;
+  if (/^gemini/.test(id)) return 1_000_000;
+  if (/^deepseek/.test(id)) return 128_000;
   if (/^gpt-4o/.test(id)) return 128_000;
   if (/^claude/.test(id)) return 200_000;
   if (/qwen/.test(id)) return 131_072;
@@ -139,6 +140,56 @@ export function pruneHistoricalContextImages<T extends ContextMessageLike>(
     return changed ? { ...msg, content: nextContent } : msg;
   });
   return { messages: out, replacedCount };
+}
+
+/**
+ * Prunes older inline screenshots from `toolResult`/`tool` messages inside the active turn
+ * when `statefulKvCache` is `false`, keeping only the most recent `keepRecentImages` tool screenshots.
+ */
+export function pruneInTurnScreenshots<T extends ContextMessageLike>(
+  messages: readonly T[],
+  opts: { statefulKvCache?: boolean; keepRecentImages?: number } = {},
+): { messages: T[]; replacedCount: number } {
+  if (isStatefulKvCacheEnabled(opts) || messages.length === 0) {
+    return { messages: [...messages], replacedCount: 0 };
+  }
+  const keepRecentImages = Math.max(0, Math.trunc(opts.keepRecentImages ?? 2));
+  const refs: Array<{ msgIdx: number; blockIdx: number; mimeType: string }> = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg || (msg.role !== "toolResult" && msg.role !== "tool") || !Array.isArray(msg.content)) continue;
+    for (let j = 0; j < msg.content.length; j++) {
+      const block = msg.content[j];
+      if (block?.type === "image") {
+        refs.push({ msgIdx: i, blockIdx: j, mimeType: nonEmpty(block.mimeType) || "image/jpeg" });
+      }
+    }
+  }
+  const dropCount = refs.length - keepRecentImages;
+  if (dropCount <= 0) return { messages: [...messages], replacedCount: 0 };
+  const dropByMsg = new Map<number, Set<number>>();
+  for (let i = 0; i < dropCount; i++) {
+    const ref = refs[i]!;
+    let set = dropByMsg.get(ref.msgIdx);
+    if (!set) {
+      set = new Set();
+      dropByMsg.set(ref.msgIdx, set);
+    }
+    set.add(ref.blockIdx);
+  }
+  const out = messages.map((msg, idx) => {
+    const dropSet = dropByMsg.get(idx);
+    if (!dropSet || !Array.isArray(msg.content)) return msg;
+    return {
+      ...msg,
+      content: msg.content.map((block, bIdx) =>
+        dropSet.has(bIdx)
+          ? { type: "text", text: `[earlier screenshot omitted: ${nonEmpty(block.mimeType) || "image/jpeg"}]` }
+          : block,
+      ),
+    };
+  });
+  return { messages: out, replacedCount: dropCount };
 }
 
 export function buildContextWindowState(

@@ -2,6 +2,7 @@ import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode 
 import { AlertTriangle, CheckCircle2, Info, RotateCcw, WifiOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Toaster } from "sonner";
+import { ChatApp } from "./chat/App.tsx";
 import { AddDeviceModal } from "./components/AddDeviceModal.tsx";
 import { ChatHistory } from "./components/ChatHistory.tsx";
 import { DeviceDetail } from "./components/DeviceDetail.tsx";
@@ -57,6 +58,12 @@ class RouteErrorBoundary extends Component<
   }
 }
 
+function readHashOrSearchParam(name: string): string | null {
+  if (typeof window === "undefined") return null;
+  const hashQuery = window.location.hash.split("?")[1] ?? "";
+  return new URLSearchParams(hashQuery).get(name) ?? new URLSearchParams(window.location.search).get(name);
+}
+
 export function App() {
   const { t } = useTranslation();
   const {
@@ -67,13 +74,18 @@ export function App() {
     hydrateInitial,
     refreshDevicesAndPlugins,
     setRouteFromHash,
+    setThemePref,
     syncSystemTheme,
     toggleLogDrawer,
     setWsConnected,
     applyControlEventBatch,
     addToast,
     navigate,
+    devices,
   } = useWorkbenchStore();
+
+  const [embedInsertToken, setEmbedInsertToken] = useState<{ id: number; text: string } | null>(null);
+  const [embedMode, setEmbedMode] = useState(() => readHashOrSearchParam("embed") === "1");
 
   const hadConnectedRef = useRef(false);
   const [wsDisconnected, setWsDisconnected] = useState(false);
@@ -95,7 +107,18 @@ export function App() {
   }, [hydrateInitial, refreshDevicesAndPlugins, applyControlEventBatch, setWsConnected]);
 
   useEffect(() => {
-    const onHash = () => setRouteFromHash(window.location.hash);
+    const syncUrlParams = () => {
+      setEmbedMode(readHashOrSearchParam("embed") === "1");
+      const themeParam = readHashOrSearchParam("theme");
+      if (themeParam === "light" || themeParam === "dark" || themeParam === "system") {
+        setThemePref(themeParam);
+      }
+    };
+    syncUrlParams();
+    const onHash = () => {
+      setRouteFromHash(window.location.hash);
+      syncUrlParams();
+    };
     const mq = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "l") {
@@ -108,11 +131,21 @@ export function App() {
       if (detail?.message) addToast(detail.level ?? "info", detail.message);
     };
     const onOpenSettings = () => navigate({ page: "settings" });
+    const onHostMessage = (e: MessageEvent) => {
+      const data = e.data && typeof e.data === "object" ? (e.data as { type?: string; theme?: string; text?: string }) : null;
+      if (!data?.type) return;
+      if (data.type === "asd:set-theme" && (data.theme === "light" || data.theme === "dark" || data.theme === "system")) {
+        setThemePref(data.theme);
+      } else if (data.type === "asd:insert-composer-text" && typeof data.text === "string" && data.text.trim()) {
+        setEmbedInsertToken((prev) => ({ id: (prev?.id ?? 0) + 1, text: data.text! }));
+      }
+    };
     window.addEventListener("hashchange", onHash);
     window.addEventListener("popstate", onHash);
     window.addEventListener("keydown", onKey);
     window.addEventListener("anyscreendive:chat-toast", onChatToast);
     window.addEventListener("anyscreendive:open-settings", onOpenSettings);
+    window.addEventListener("message", onHostMessage);
     mq?.addEventListener("change", syncSystemTheme);
     return () => {
       window.removeEventListener("hashchange", onHash);
@@ -120,11 +153,13 @@ export function App() {
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("anyscreendive:chat-toast", onChatToast);
       window.removeEventListener("anyscreendive:open-settings", onOpenSettings);
+      window.removeEventListener("message", onHostMessage);
       mq?.removeEventListener("change", syncSystemTheme);
     };
-  }, [setRouteFromHash, syncSystemTheme, toggleLogDrawer, addToast, navigate]);
+  }, [setRouteFromHash, setThemePref, syncSystemTheme, toggleLogDrawer, addToast, navigate]);
 
-  const showSidebar = route.page !== "device";
+  const showSidebar = !embedMode && route.page !== "device" && route.page !== "chat" && route.page !== "logs";
+  const showLogDrawer = !embedMode && route.page !== "logs";
 
   return (
     <MacTooltipProvider delay={420}>
@@ -155,13 +190,33 @@ export function App() {
                   initialSessionId={route.sessionId}
                 />
               )}
+              {route.page === "chat" && (
+                <ChatApp
+                  pluginId={route.pluginId}
+                  deviceId={route.deviceId}
+                  device={
+                    devices.find((d) => d.pluginId === route.pluginId && d.id === route.deviceId) ?? {
+                      pluginId: route.pluginId,
+                      id: route.deviceId,
+                      name: route.deviceId,
+                      platform: route.pluginId.includes("chrome") ? "web" : route.pluginId.includes("vnc") ? "desktop" : "android",
+                      state: "available",
+                      capabilities: { platform: "desktop", codecs: [], inputs: [], nativeWidth: 0, nativeHeight: 0 },
+                    }
+                  }
+                  sessionId={route.sessionId}
+                  skillInsertToken={embedInsertToken}
+                  className="flex-1 min-h-0"
+                />
+              )}
+              {route.page === "logs" && <LogDrawer standalone />}
               {route.page === "history" && <ChatHistory initialSessionId={route.sessionId} />}
               {route.page === "skills" && <SkillCenter />}
               {route.page === "reports" && <ReportHistory initialReportId={route.reportId} />}
               {route.page === "settings" && <SettingsView />}
             </RouteErrorBoundary>
           </div>
-          {showSidebar && <LogDrawer />}
+          {showLogDrawer && <LogDrawer />}
         </main>
         <AddDeviceModal />
         <Toaster

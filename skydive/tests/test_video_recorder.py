@@ -119,7 +119,7 @@ def test_cli_save_video_dirty_rect_watchdog_flushes_playable_mp4(tmp_path: Path)
                         "capabilities": {"platform": "desktop", "codecs": ["dirty-rect"], "inputs": ["mouse"], "nativeWidth": 160, "nativeHeight": 120},
                     }],
                 })
-            if self.path.endswith("/screenshot"):
+            if self.path.split("?", 1)[0].endswith("/screenshot"):
                 return self._json(200, {
                     "ok": True,
                     "mimeType": "image/jpeg",
@@ -195,3 +195,29 @@ def test_cli_save_video_dirty_rect_watchdog_flushes_playable_mp4(tmp_path: Path)
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_stream_video_recorder_dedups_by_hash_and_downscales_once(tmp_path: Path) -> None:
+    from skydive_ext.devices.video_recorder import _frame_dedup_key
+
+    # Identical bytes in distinct objects produce the same dedup key even with seq=0.
+    raw_a = bytes([10, 20, 30]) * (1920 * 1080)
+    raw_b = bytearray(raw_a)
+    f1 = DeviceFrame(b"", 1920, 1080, seq=0, rgb=raw_a)
+    f2 = DeviceFrame(b"", 1920, 1080, seq=0, rgb=bytes(raw_b))
+    assert f1.rgb is not f2.rgb
+    assert _frame_dedup_key(f1, f1.rgb or b"") == _frame_dedup_key(f2, f2.rgb or b"")
+
+    rec = StreamVideoRecorder(lambda: None, str(tmp_path / "scaled.mp4"), fps=4, max_width=864)
+    assert rec._target_dims(1920, 1080) == (864, 486)
+    rec._out_size = (864, 486)
+    rec._proc = None
+    # Verify _ingest_frame dedups identical frames without invoking ffmpeg resize twice.
+    if shutil.which("ffmpeg"):
+        rec._ingest_frame(f1)
+        first_payload = rec._payload
+        assert first_payload is not None and len(first_payload) == 864 * 486 * 3
+        rec._payload = None
+        rec._ingest_frame(f2)
+        assert rec._payload is None
+        rec.stop(timeout_s=2.5)

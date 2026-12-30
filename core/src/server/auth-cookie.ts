@@ -14,6 +14,7 @@ export interface AuthCookieManagerOptions {
   readonly token: string;
   readonly bindHost?: string;
   readonly port?: number;
+  readonly appName?: string;
   readonly extraAllowedHosts?: readonly string[];
   readonly extraAllowedOrigins?: readonly string[];
   readonly secureCookie?: boolean;
@@ -85,6 +86,8 @@ function serializeSessionCookie(value: string, secure: boolean): string {
 export class AuthCookieManager {
   private readonly token: string;
   private readonly bindHost: string;
+  private readonly compatCookieName: string | null;
+  private readonly compatTokenHeader: string | null;
   private readonly extraHosts: Set<string>;
   private readonly extraOrigins: Set<string>;
   private readonly secureCookie: boolean;
@@ -97,6 +100,10 @@ export class AuthCookieManager {
   constructor(opts: AuthCookieManagerOptions) {
     this.token = opts.token;
     this.bindHost = (opts.bindHost ?? "127.0.0.1").trim().toLowerCase();
+    const rawApp = opts.appName?.trim();
+    const isCustomApp = Boolean(rawApp && rawApp !== "anyscreendive" && /^[A-Za-z0-9._-]+$/.test(rawApp));
+    this.compatCookieName = isCustomApp ? `${rawApp}_session` : null;
+    this.compatTokenHeader = isCustomApp ? `x-${rawApp!.toLowerCase()}-token` : null;
     this.extraHosts = new Set((opts.extraAllowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean));
     this.extraOrigins = new Set(
       (opts.extraAllowedOrigins ?? []).map((o) => o.trim().toLowerCase().replace(/\/+$/, "")).filter(Boolean),
@@ -188,8 +195,10 @@ export class AuthCookieManager {
 
   validateSessionCookie(cookieHeader: string | undefined): boolean {
     if (!cookieHeader) return false;
-    const parsed = parseCookies(cookieHeader, SESSION_COOKIE_NAME);
-    const sessionId = parsed[SESSION_COOKIE_NAME];
+    const parsed = parseCookies(cookieHeader);
+    const sessionId =
+      parsed[SESSION_COOKIE_NAME] ??
+      (this.compatCookieName ? parsed[this.compatCookieName] : undefined);
     return Boolean(sessionId && this.sessions.has(sessionId));
   }
 
@@ -238,12 +247,13 @@ export class AuthCookieManager {
   verifyWebSocketUpgrade(req: IncomingMessage): AuthCheckResult {
     const headerStr = (value: string | string[] | undefined) => (typeof value === "string" ? value : undefined);
     const hdr = req.headers;
+    const compatTok = this.compatTokenHeader ? headerStr(hdr[this.compatTokenHeader]) : undefined;
     return this.verify(
       {
         host: headerStr(hdr.host),
         origin: headerStr(hdr.origin),
         authorization: headerStr(hdr.authorization),
-        tokenHeader: headerStr(hdr[APP_CONTROL_TOKEN_HEADER.toLowerCase()]),
+        tokenHeader: headerStr(hdr[APP_CONTROL_TOKEN_HEADER.toLowerCase()]) ?? compatTok,
         cookie: headerStr(hdr.cookie),
       },
       true,

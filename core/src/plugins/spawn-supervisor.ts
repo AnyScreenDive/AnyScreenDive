@@ -3,6 +3,7 @@ import { createWriteStream, type WriteStream } from "node:fs";
 import { mkdir, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import { execa, type ResultPromise } from "execa";
+import PQueue from "p-queue";
 import treeKill from "tree-kill";
 import {
   OSP_TOKEN_ENV,
@@ -56,6 +57,11 @@ const BASE_ENV_ALLOWLIST = [
   "TMP",
   "SystemRoot",
   "WINDIR",
+  "SystemDrive",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "COMSPEC",
+  "XDG_RUNTIME_DIR",
 ] as const;
 
 type SupervisorState =
@@ -94,14 +100,17 @@ export async function verifyTrustedPluginPath(
 
 class RotatingLogWriter {
   private readonly filePath: string;
+  private readonly queue = new PQueue({ concurrency: 1 });
   private stream: WriteStream | null = null;
   private bytes = 0;
+  private closed = false;
 
   constructor(filePath: string) {
     this.filePath = filePath;
   }
 
   async open(): Promise<void> {
+    this.closed = false;
     await mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
     try {
       this.bytes = (await stat(this.filePath)).size;
@@ -113,31 +122,46 @@ class RotatingLogWriter {
 
   write(chunk: Uint8Array | string): void {
     const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk);
-    if (this.bytes + buf.byteLength > LOG_MAX_BYTES) {
-      void this.rotate();
-    }
-    this.bytes += buf.byteLength;
-    this.stream?.write(buf);
+    void this.queue.add(async () => {
+      if (this.closed || !this.stream) return;
+      if (this.bytes + buf.byteLength > LOG_MAX_BYTES) {
+        await this.rotate();
+      }
+      if (this.closed || !this.stream) return;
+      this.bytes += buf.byteLength;
+      this.stream.write(buf);
+    });
   }
 
   private async rotate(): Promise<void> {
-    this.stream?.end();
+    const oldStream = this.stream;
     this.stream = null;
     this.bytes = 0;
+    if (oldStream) {
+      await new Promise<void>((resolve) => oldStream.end(() => resolve()));
+    }
     await rename(`${this.filePath}.1`, `${this.filePath}.2`).catch(() => {});
     await rename(this.filePath, `${this.filePath}.1`).catch(() => {});
-    this.stream = createWriteStream(this.filePath, { flags: "w", mode: 0o600 });
+    if (!this.closed) {
+      this.stream = createWriteStream(this.filePath, { flags: "w", mode: 0o600 });
+    }
   }
 
-  close(): void {
-    this.stream?.end();
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.queue.onIdle();
+    const oldStream = this.stream;
     this.stream = null;
+    if (oldStream) {
+      await new Promise<void>((resolve) => oldStream.end(() => resolve()));
+    }
   }
 }
 
 function buildSanitizedChildEnv(
   manifest: SpawnProviderManifest,
   ospToken: string,
+  extra: { dataDir?: string; configDir?: string },
   hostEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const out: Record<string, string> = {};
@@ -152,7 +176,33 @@ function buildSanitizedChildEnv(
   Object.assign(out, buildLoopbackSafeEnv(hostEnv, "python"));
   out[OSP_TOKEN_ENV] = ospToken;
   out[PARENT_WATCHDOG_ENV] = "1";
+  out.ANYSCREENDIVE_PLUGIN_ID = manifest.id;
+  if (extra.dataDir) out.ANYSCREENDIVE_PLUGIN_DATA_DIR = extra.dataDir;
+  if (extra.configDir) out.ANYSCREENDIVE_CONFIG_DIR = extra.configDir;
+  out.PYTHONUNBUFFERED = "1";
   return out;
+}
+
+function resolveSpawnInvocation(
+  manifest: SpawnProviderManifest,
+  pluginDir: string,
+): { command: string; args: string[] } {
+  const targetPath = path.resolve(pluginDir, manifest.command);
+  const extraArgs = manifest.args ?? [];
+  const runtime = manifest.runtime ?? "binary";
+  if (runtime === "node") {
+    return { command: process.execPath, args: [targetPath, ...extraArgs] };
+  }
+  if (runtime === "python") {
+    const pyBin =
+      process.env.ANYSCREENDIVE_PYTHON_BIN?.trim() ||
+      (process.platform === "win32" ? "python" : "python3");
+    return { command: pyBin, args: [targetPath, ...extraArgs] };
+  }
+  if (process.platform === "win32" && !targetPath.toLowerCase().endsWith(".exe")) {
+    throw new Error(`spawn-provider command on Windows must be .exe: ${manifest.command}`);
+  }
+  return { command: targetPath, args: extraArgs };
 }
 
 function killProcessTree(pid: number, signal: NodeJS.Signals): Promise<void> {
@@ -180,6 +230,8 @@ export interface SpawnSupervisorOptions {
   readonly pluginDir: string;
   readonly manifestFile: string;
   readonly logFile: string;
+  readonly dataDir?: string;
+  readonly configDir?: string;
   readonly logger: CoreLogger;
   readonly hooks?: PluginLifecycleHooks;
 }
@@ -298,13 +350,16 @@ export class SpawnSupervisor implements DeviceDriverPort {
       await this.state.adapter.stop().catch(() => {});
     }
 
-    const commandPath = path.resolve(pluginDir, manifest.command);
-    if (process.platform === "win32" && !commandPath.toLowerCase().endsWith(".exe")) {
-      throw new Error(`spawn-provider command on Windows must be .exe: ${manifest.command}`);
+    const { command, args } = resolveSpawnInvocation(manifest, pluginDir);
+    if (this.opts.dataDir) {
+      await mkdir(this.opts.dataDir, { recursive: true, mode: 0o700 });
     }
     const token = randomBytes(32).toString("hex");
-    const env = buildSanitizedChildEnv(manifest, token);
-    const proc = execa(commandPath, manifest.args ?? [], {
+    const env = buildSanitizedChildEnv(manifest, token, {
+      dataDir: this.opts.dataDir,
+      configDir: this.opts.configDir,
+    });
+    const proc = execa(command, args, {
       cwd: pluginDir,
       env,
       extendEnv: false,
@@ -321,17 +376,28 @@ export class SpawnSupervisor implements DeviceDriverPort {
     const pid = proc.pid;
     if (pid) {
       const cmdHash = createHash("sha256")
-        .update(`${commandPath} ${(manifest.args ?? []).join(" ")}`)
+        .update(`${command} ${args.join(" ")}`)
         .digest("hex")
         .slice(0, 16);
-      await hooks?.onChildSpawned?.({
-        pid,
-        pgid: process.platform !== "win32" ? pid : null,
-        startToken: "",
-        cmdHash,
-        kind: "spawn-provider",
-        pluginId: manifest.id,
-      });
+      try {
+        await hooks?.onChildSpawned?.({
+          pid,
+          pgid: process.platform !== "win32" ? pid : null,
+          startToken: "",
+          cmdHash,
+          kind: "spawn-provider",
+          pluginId: manifest.id,
+        });
+      } catch (err) {
+        await this.terminateChild(proc);
+        if (this.state.phase === "starting" && this.state.child === proc) {
+          this.transition({
+            phase: "stopped",
+            lastError: err instanceof Error ? err.message : String(err),
+          });
+        }
+        throw err;
+      }
     }
 
     proc.stderr?.on("data", (chunk: Buffer) => this.logWriter.write(chunk));
@@ -352,6 +418,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
       providerKind: "spawn-provider",
       baseUrl: `http://127.0.0.1:${readyPort}`,
       token,
+      logger,
     });
     try {
       await adapter.getManifest({ signal: AbortSignal.timeout(3_000) });
@@ -413,21 +480,25 @@ export class SpawnSupervisor implements DeviceDriverPort {
           return;
         }
         buffer += chunk.toString("utf8");
-        const nlIdx = buffer.indexOf("\n");
-        if (nlIdx < 0) return;
-        const firstLine = buffer.slice(0, nlIdx).trim();
-        const remainder = buffer.slice(nlIdx + 1);
-        try {
-          const parsed = SpawnReadyLineSchema.parse(JSON.parse(firstLine));
-          settled = true;
-          clearTimeout(timer);
-          if (remainder) this.logWriter.write(remainder);
-          resolve(parsed.port);
-        } catch (err) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`Invalid OSP ready line '${firstLine}': ${err instanceof Error ? err.message : String(err)}`));
-          void this.terminateChild(proc);
+        while (!settled) {
+          const nlIdx = buffer.indexOf("\n");
+          if (nlIdx < 0) break;
+          const line = buffer.slice(0, nlIdx);
+          buffer = buffer.slice(nlIdx + 1);
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const parsed = SpawnReadyLineSchema.parse(JSON.parse(trimmed));
+            settled = true;
+            clearTimeout(timer);
+            if (buffer) this.logWriter.write(buffer);
+            buffer = "";
+            resolve(parsed.port);
+            return;
+          } catch {
+            // Forward pre-ready stdout lines to the plugin log instead of failing on line 1.
+            this.logWriter.write(`${line}\n`);
+          }
         }
       };
 
@@ -504,6 +575,6 @@ export class SpawnSupervisor implements DeviceDriverPort {
     } else if (prev.phase === "starting") {
       await this.terminateChild(prev.child);
     }
-    this.logWriter.close();
+    await this.logWriter.close();
   }
 }

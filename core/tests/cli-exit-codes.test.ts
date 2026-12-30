@@ -11,7 +11,7 @@ import { EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE, runCli } from "../sr
 
 let tmpDir = "";
 let server: http.Server;
-let mode: "pass" | "inconclusive" | "needs_input" = "pass";
+let mode: "pass" | "inconclusive" | "needs_input" | "stuck" = "pass";
 
 async function invokeCli(args: string[]) {
   let stdout = "";
@@ -98,14 +98,23 @@ before(async () => {
         JSON.stringify({
           ok: true,
           task: {
-            taskId: mode === "pass" ? "t-0" : "t-1",
+            taskId: mode === "pass" ? "t-0" : mode === "stuck" ? "t-stuck" : "t-1",
             pluginId: "demo-plug",
             deviceId: "dev-1",
             sessionId: "sess-1",
-            status: mode === "pass" ? "completed" : "inconclusive",
-            outcome: mode === "pass" ? "pass" : "inconclusive",
-            isTerminal: true,
+            status: mode === "pass" ? "completed" : mode === "stuck" ? "running" : "inconclusive",
+            ...(mode === "stuck" ? {} : { outcome: mode === "pass" ? "pass" : "inconclusive" }),
+            isTerminal: mode !== "stuck",
           },
+        }),
+      );
+      return;
+    }
+    if (req.url === "/api/v1/tasks/t-stuck") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          task: { taskId: "t-stuck", pluginId: "demo-plug", deviceId: "dev-1", status: "running", isTerminal: false },
         }),
       );
       return;
@@ -156,4 +165,18 @@ test("CLI returns exact exit codes 0, 1, 2, 3 with structured JSON", async () =>
   assert.equal(needsJson.status, "needs_input");
   assert.equal(needsJson.sessionId, "sess-3");
   assert.equal(needsJson.pendingQuestion.title, "OTP");
+
+  mode = "stuck";
+  const timedOut = await invokeCli(["task", "run", "--plugin", "demo-plug", "--device", "dev-1", "--prompt", "hi", "--timeout", "0.2", "--json"]);
+  assert.equal(timedOut.code, EXIT_ERROR);
+  const timeoutJson = JSON.parse(timedOut.stdout) as { ok: boolean; errorCode?: string; error?: string };
+  assert.equal(timeoutJson.ok, false);
+  assert.equal(timeoutJson.errorCode, "TASK_POLL_TIMEOUT");
+  assert.match(timeoutJson.error ?? "", /Timed out/);
+
+  const doc = await invokeCli(["doctor", "--json"]);
+  assert.equal(doc.code, EXIT_OK);
+  const docJson = JSON.parse(doc.stdout) as { checks: Array<{ id: string }> };
+  assert.ok(docJson.checks.some((c) => c.id === "node"));
+  assert.ok(docJson.checks.some((c) => c.id === "llm"));
 });

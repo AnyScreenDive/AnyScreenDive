@@ -44,17 +44,17 @@ _AUDIT_CORE_RULES = (
     "（而非错页、通用信息流/通用分享面板或被登录/验密/权限/错误页拦截）；(b) 核心区已渲染真实业务内容（仍显灰色骨架条、`--` 占位或半截过渡动画属未加载完成）。"
     "凡停留在骨架屏、占位、错页或拦截页，必须判 `ok=false`（`verdict=\"fail\"`），严禁仅因“未看到报错文案”放行。\n"
     "- **数值、状态与环境容错**：保留完整单号、编号、金额在 `why` 中便于跨步对账；严格核验复选框内部勾选标记、弹窗关闭、列完整可见且不折行、负向要求。"
-    "条件断言（「若…则…」）前提客观不存在时判 `ok=true`；BOE/PPE 等测试环境下，未在断言中要求且不阻碍目标结果完成的非关键占位图标（如 `?` 兜底图标）或瞬时系统权限弹窗，严禁判为失败。\n"
+    "条件断言（「若…则…」）前提客观不存在时判 `ok=true`；在测试/预发环境下，未在断言中要求且不阻碍目标结果完成的非关键占位图标（如 `?` 兜底图标）或瞬时系统权限弹窗，严禁判为失败。\n"
     "- **控件禁用态**：断言中的「置灰 / 禁用 / 不可点击」在彩色主题按钮体系中常呈低饱和度/低透明度的淡化主题色（如红按钮呈淡粉色、蓝按钮呈淡蓝色）而非纯灰像素，须结合低对比度样式与表单提示综合判定。\n"
     "- **弱证据 PASS 复核标记（`needs_review`）**：当 `ok=true` 但缺乏明确引号精确词与目标页身份证据、或画面疑似半加载/过渡态/存在意外拦截层、证据处于临界状态时，"
     "设 `\"needs_review\": true` 并写简短 `\"review_reason\"`（<=32字）；证据确凿的常规通过设 `\"needs_review\": false`。\n"
-    "- 三态 verdict：pass=全部满足；fail=未满足断言；impossible=明确环境/账号/权限/业务前置不可达成；严禁 `observed`/`evidence` 与 `ok` 结论自相矛盾。"
+    "- 三态 verdict：pass=全部满足；fail=未满足断言；inconclusive=明确环境/账号/权限/业务前置不可达成或证据不足；严禁 `observed`/`evidence` 与 `ok` 结论自相矛盾。"
 )
 
 AUDIT_TIER1_SYSTEM_PROMPT = (
     "你是跨端 UI 视觉断言审计员（Tier-1）。结合原始用例、全局阶段概览、带编号标签的关键帧序列 `[截图 F1..Fk]`（及前序已记录事实），"
     f"严格仅针对当前明确给出的断言判断是否满足。\n{_AUDIT_CORE_RULES}\n只能输出一行严格 JSON（禁止 Markdown）：\n"
-    '{"ok":true|false,"verdict":"pass"|"fail"|"impossible","observed":"<=40字客观画面所见(不带结论)",'
+    '{"ok":true|false,"verdict":"pass"|"fail"|"inconclusive","observed":"<=40字客观画面所见(不带结论)",'
     '"why":"<=48字具体证据(保留完整单号/金额)","needs_review":false|true,"review_reason":"<=32字(仅needs_review=true时填写，否则空串)"}'
 )
 
@@ -62,7 +62,7 @@ AUDIT_TIER2_SYSTEM_PROMPT = (
     "你是跨端 UI 视觉断言复核专家（Tier-2 逐项核验）。结合原始用例、全局阶段概览、全部带编号标签的时间序列截图 `[截图 F1..Fk]` 与前序已记录事实，"
     f"严格仅针对明确给出的断言逐条独立核验；任意非条件跳过要点 `ok=false` 时顶层 `ok` 必须为 `false`。\n{_AUDIT_CORE_RULES}\n"
     "严格只输出 JSON（禁止 Markdown）：\n"
-    '{"ok":true|false,"verdict":"pass"|"fail"|"impossible","why":"<=48字证据","needs_review":false|true,'
+    '{"ok":true|false,"verdict":"pass"|"fail"|"inconclusive","why":"<=48字证据","needs_review":false|true,'
     '"review_reason":"<=32字(仅needs_review=true时填写，否则空串)","key_points_checked":[{"point":"要点",'
     '"observed":"<=32字客观画面文字或状态","ok":true|false,"evidence":"<=32字判定依据"}]}'
 )
@@ -70,7 +70,7 @@ AUDIT_TIER2_SYSTEM_PROMPT = (
 AUDIT_MULTI_ASSERT_SYSTEM_PROMPT = (
     "你是跨端 UI 序列断言审计员。附带原始用例、全局阶段概览、本阶段子步骤顺序、按时间顺序显式标注的关键帧 `[截图 F1 (...)] .. [截图 Fk (...)]`，"
     "以及多条明确断言（A1..Am）。\n请以每张图上方紧邻的 `[截图 Fi (...)]` 为帧号依据，先客观抄录 `observed` 再逐条判定，返回严格 JSON（禁止 Markdown）：\n"
-    '{"ok":true|false,"verdict":"pass"|"fail"|"impossible","why":"<=60字总结证据","needs_review":false|true,"review_reason":"<=32字",'
+    '{"ok":true|false,"verdict":"pass"|"fail"|"inconclusive","why":"<=60字总结证据","needs_review":false|true,"review_reason":"<=32字",'
     '"key_points_checked":[{"point":"断言原意","observed":"<=36字客观可见文字/状态","ok":true|false,"evidence":"<=40字证据",'
     '"frame_index":1,"frame_indices":[1],"needs_review":false}]}\n规则：\n'
     "- `key_points_checked` 按 A1..Am 顺序输出（数量严格一致），`frame_index` 为命中帧号（1..k，与 `[截图 Fi]` 一致），可附 `frame_indices` 多帧佐证；"
@@ -82,7 +82,7 @@ AUDIT_MULTI_ASSERT_SYSTEM_PROMPT = (
 
 _WEB_AUDIT_URL_RULE = (
     "\nWeb 桌面端补充规则：\n"
-    "- 无头浏览器截图不含地址栏，若断言涉及 URL 路径或查询参数，以「前序已记录事实」中的 current_url / visited_urls 为准，勿因截图无地址栏判 impossible。\n"
+    "- 无头浏览器截图不含地址栏，若断言涉及 URL 路径或查询参数，以「前序已记录事实」中的 current_url / visited_urls 为准，勿因截图无地址栏判 inconclusive。\n"
     "- 核验宽表横向滚动列、悬停气泡文案、复选框勾选状态与弹窗内容时，请仔细逐像素查看对应 `[截图 Fi]`，区分真实列缺失与未滚动到位，并核对每个复选框内部是否真实存在勾选标记。"
 )
 
@@ -488,7 +488,7 @@ class SidecarAuditor:
             out_tokens, enable_think = _sllm.recommended_max_tokens(base_out, init_reason), init_reason != "none"
         else:
             init_reason, out_tokens, enable_think = ("low" if (is_tier2 or enable_tier1_thinking) else "none"), base_out, is_tier2
-        extra_hint = "请确保 `ok` 为布尔值、`verdict` 为 pass/fail/impossible 且与 `ok` 一致、`why` 非空" + (
+        extra_hint = "请确保 `ok` 为布尔值、`verdict` 为 pass/fail/inconclusive 且与 `ok` 一致、`why` 非空" + (
             f"，`key_points_checked` 严格包含 {expected_key_points} 项且与顶层 `ok` 自洽。" if expected_key_points > 0 else "。"
         )
 

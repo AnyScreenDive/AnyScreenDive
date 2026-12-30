@@ -28,12 +28,12 @@ import { detectRuntimes } from "../config/runtimes.ts";
 import { SettingsStore } from "../config/settings.ts";
 import { PluginRegistry } from "../plugins/registry.ts";
 import { createConsoleLogger, formatLoopbackHost, type CoreLogger } from "../shared/utils.ts";
-import { createCoreApp, type CoreExtensionHooks, type CoreStaticDirs } from "./app.ts";
+import { createCoreApp, type CoreExtensionContext, type CoreExtensionHooks, type CoreStaticDirs } from "./app.ts";
 import { AuthCookieManager } from "./auth-cookie.ts";
 import { acquireCoreLock } from "./instance-lock.ts";
 import { CoreRuntime } from "./runtime-wiring.ts";
 import { EventLoopMonitor, IdleWatchdog } from "./sleep-watchdog.ts";
-import { CoreWsHub } from "./ws-hub.ts";
+import { CoreWsHub, type CustomWsUpgradeHandler } from "./ws-hub.ts";
 
 export interface StartCoreServerOptions {
   readonly port?: number;
@@ -42,6 +42,8 @@ export interface StartCoreServerOptions {
   readonly channel?: BuildChannel;
   readonly paths?: CorePaths;
   readonly repoRoot?: string;
+  readonly skydiveDir?: string;
+  readonly builtInPluginsDir?: string;
   readonly coreVersion?: string;
   readonly coreBuild?: string;
   readonly staticDirs?: CoreStaticDirs;
@@ -170,13 +172,19 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     token,
     bindHost,
     port: preferredPort,
+    appName: identity.appName,
     extraAllowedHosts: options.extraAllowedHosts,
     extraAllowedOrigins: options.extraAllowedOrigins,
   });
+  const compatTokenHeader =
+    identity.appName !== "anyscreendive" && /^[A-Za-z0-9._-]+$/.test(identity.appName)
+      ? `x-${identity.appName.toLowerCase()}-token`
+      : null;
   const eventLoopMonitor = new EventLoopMonitor();
   eventLoopMonitor.start();
 
   let shuttingDown = false;
+  let pluginsReady = false;
   let boundPort = preferredPort;
   let stopPromise: Promise<void> | null = null;
 
@@ -189,6 +197,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   const runtime = new CoreRuntime({
     paths,
     repoRoot,
+    skydiveDir: options.skydiveDir,
+    builtInPluginsDir: options.builtInPluginsDir,
     channel,
     bindHost,
     coreVersion,
@@ -221,6 +231,30 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     chatMediaDir: paths.chatMediaDir,
   };
 
+  const buildEndpointInfo = (): CoreEndpointInfo => ({
+    pid: process.pid,
+    port: boundPort,
+    bindHost,
+    token,
+    channel,
+    version: coreVersion,
+    coreVersion,
+    coreBuild,
+    startedAt: toIsoTimestampUtc(startedAtMs),
+  });
+
+  const extContext: CoreExtensionContext = Object.freeze({
+    paths,
+    pluginRegistry: runtime.pluginRegistry.asExtensionRegistry(),
+    settingsStore,
+    wsHub,
+    logger: runtime.logger,
+    getEndpointInfo: () => buildEndpointInfo(),
+    getDeviceActivity: (pluginId: string, deviceId: string) => runtime.getDeviceActivity(pluginId, deviceId),
+    triggerHostResume: (reason: "wake" | "network_shift") => runtime.triggerHostResume(reason),
+    registerWsUpgrade: (handler: CustomWsUpgradeHandler) => wsHub.registerWsUpgrade(handler),
+  });
+
   const app = createCoreApp(
     {
       paths,
@@ -234,12 +268,15 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
       pluginRegistry: runtime.pluginRegistry,
       wsHub,
       eventLoopMonitor,
-      logger,
+      logger: runtime.logger,
       staticDirs,
+      compatTokenHeader,
+      extContext,
       getCapabilities: () => runtime.getCapabilities(),
       getActiveTasks: () => runtime.getActiveTaskCount(),
       getActiveLeases: () => runtime.getActiveLeaseCount(),
       getPiLoaded: () => false,
+      isPluginsReady: () => pluginsReady,
       isShuttingDown: () => shuttingDown,
       onActivity: () => idleWatchdog.touchActivity(),
       onRequestShutdown: () => {
@@ -286,6 +323,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     await runtime.childRegistry.init();
     runtime.hostEvents.start();
   }
+  pluginsReady = true;
+  await options.extHooks?.onReady?.(extContext);
 
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;
@@ -301,12 +340,19 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
         idleWatchdog.stop();
         runtime.abortActiveTasks();
         await runtime.waitForActiveTasks(3_500);
+        await Promise.resolve(options.extHooks?.onStop?.()).catch(() => {});
         await runtime[Symbol.asyncDispose]();
         wsHub.closeAll();
         await new Promise<void>((resolve) => {
-          server.close(() => resolve());
+          const drainTimer = setTimeout(() => {
+            server.closeAllConnections?.();
+          }, 500);
+          drainTimer.unref?.();
+          server.close(() => {
+            clearTimeout(drainTimer);
+            resolve();
+          });
           server.closeIdleConnections?.();
-          server.closeAllConnections?.();
         });
         if (shouldWriteControl) {
           await removeAppControlIfOwned(paths.appControlFile, process.pid).catch(() => {});

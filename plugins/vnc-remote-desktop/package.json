@@ -21,15 +21,15 @@
   },
   "dependencies": {
     "@anyscreendive/protocol": "file:../../packages/protocol",
-    "p-queue": "^10.0.0",
+    "p-queue": "^8.1.0",
     "sharp": "^0.35.6",
-    "write-file-atomic": "^8.0.0",
+    "write-file-atomic": "^6.0.0",
     "zod": "^3.25.18"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/write-file-atomic": "^4.0.3",
-    "esbuild": "^0.28.2",
+    "esbuild": "^0.25.0",
     "typescript": "^5.8.3"
   },
   "engines": {

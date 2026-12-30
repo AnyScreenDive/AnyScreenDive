@@ -311,44 +311,49 @@ export const RunCard = memo(function RunCard({
 
   const cleanedStatusLabel = stripInconclusiveSuffix(card.statusLabel);
   const transitional = isAwaiting
-    ? isRunCardInconclusive(card) ? { label: "初审无法判定 · Pi 复核中", tone: "is-trans-review" }
-      : needsReview > 0 && !card.piReview ? { label: "初审完成 · Pi 复核中", tone: "is-trans-review" }
-        : card.status === "passed" ? { label: "阶段已完成 · Pi 处理中", tone: "is-trans-accent" }
-          : card.status === "failed" ? { label: "初审未通过 · Pi 排查中", tone: "is-trans-danger" }
-            : { label: `${cleanedStatusLabel || card.statusLabel} · Pi 处理中`, tone: "is-trans-neutral" }
+    ? isRunCardInconclusive(card) ? { label: chatPick("Inconclusive · Pi reviewing", "初审无法判定 · Pi 复核中"), tone: "is-trans-review" }
+      : needsReview > 0 && !card.piReview ? { label: chatPick("Initial pass · Pi reviewing", "初审完成 · Pi 复核中"), tone: "is-trans-review" }
+        : card.status === "passed" ? { label: chatPick("Stages done · Pi finalizing", "阶段已完成 · Pi 处理中"), tone: "is-trans-accent" }
+          : card.status === "failed" ? { label: chatPick("Failed · Pi inspecting", "初审未通过 · Pi 排查中"), tone: "is-trans-danger" }
+            : { label: chatPick(`${cleanedStatusLabel || card.statusLabel} · Pi processing`, `${cleanedStatusLabel || card.statusLabel} · Pi 处理中`), tone: "is-trans-neutral" }
     : null;
   const repairRound = typeof card.compilingRepairRound === "number" && card.compilingRepairRound > 0 ? card.compilingRepairRound : 0;
   const statusLabel = normalizeChineseEllipsis(
     !card.isTerminal && card.status === "compiling" && repairRound > 0
-      ? `自修复拆解 (${repairRound}/${card.compilingMaxRepairRounds ?? 5})…`
+      ? chatPick(`Repairing plan (${repairRound}/${card.compilingMaxRepairRounds ?? 5})…`, `自修复拆解 (${repairRound}/${card.compilingMaxRepairRounds ?? 5})…`)
       : !card.isTerminal && card.status === "running" && allExecDone
-        ? (pendingAudit.length ? "断言核验中…" : "生成报告中…")
+        ? (pendingAudit.length ? chatPick("Verifying assertions…", "断言核验中…") : chatPick("Generating report…", "生成报告中…"))
         : isInc
-          ? (/无法判定/.test(cleanedStatusLabel) ? cleanedStatusLabel : "无法判定")
+          ? (/无法判定/.test(cleanedStatusLabel) ? chatPick("Inconclusive", cleanedStatusLabel) : chatPick("Inconclusive", "无法判定"))
           : cleanedStatusLabel || card.statusLabel || card.status,
   );
+  const assertedStages = activeStages.filter((s) => Boolean(s.assertText?.trim()));
+  const passedAssertions = assertedStages.filter((s) => s.auditPassed === true).length;
+  const hasPureActionStages = assertedStages.length > 0 && assertedStages.length < totalSteps;
   const headerStepLabel = totalSteps > 0
     ? card.isTerminal
-      ? `${card.stagesPassed}/${totalSteps} 步通过`
+      ? hasPureActionStages
+        ? chatPick(`${passedAssertions}/${assertedStages.length} assertions · ${totalSteps} stages`, `${passedAssertions}/${assertedStages.length} 断言 · ${totalSteps} 阶段`)
+        : chatPick(`${card.stagesPassed}/${totalSteps} passed`, `${card.stagesPassed}/${totalSteps} 步通过`)
       : pendingAudit.length > 0
-        ? `已执行 ${execDoneCount}/${totalSteps} 步 · 核验中 ${pendingAudit.length}`
+        ? chatPick(`${execDoneCount}/${totalSteps} executed · ${pendingAudit.length} verifying`, `已执行 ${execDoneCount}/${totalSteps} 步 · 核验中 ${pendingAudit.length}`)
         : execDoneCount >= totalSteps
-          ? `已执行 ${totalSteps}/${totalSteps} 步`
-          : `第 ${activeStageIndex > 0 ? Math.min(activeStageIndex, totalSteps) : Math.min(execDoneCount + 1, totalSteps)}/${totalSteps} 步`
+          ? chatPick(`${totalSteps}/${totalSteps} executed`, `已执行 ${totalSteps}/${totalSteps} 步`)
+          : chatPick(`Step ${activeStageIndex > 0 ? Math.min(activeStageIndex, totalSteps) : Math.min(execDoneCount + 1, totalSteps)}/${totalSteps}`, `第 ${activeStageIndex > 0 ? Math.min(activeStageIndex, totalSteps) : Math.min(execDoneCount + 1, totalSteps)}/${totalSteps} 步`)
     : null;
   const liveStatusText = allExecDone
     ? (pendingAudit.length
-      ? `全部 ${activeStages.length} 步操作已完成，正在核验第 ${pendingAudit.map((s) => s.index).join("、")} 步断言…`
-      : `全部 ${activeStages.length} 步操作已完成，正在生成回放报告…`)
+      ? chatPick(`All ${activeStages.length} step(s) executed; verifying step ${pendingAudit.map((s) => s.index).join(", ")}…`, `全部 ${activeStages.length} 步操作已完成，正在核验第 ${pendingAudit.map((s) => s.index).join("、")} 步断言…`)
+      : chatPick(`All ${activeStages.length} step(s) executed; generating report…`, `全部 ${activeStages.length} 步操作已完成，正在生成回放报告…`))
     : latestTailLine && (card.status !== "compiling" || Boolean(lastTick) || latestTailLine !== normalizeChineseEllipsis(card.compilingMessage?.trim() ?? ""))
       ? latestTailLine
       : lastTick
-        ? normalizeLiveLine(`${totalSteps > 0 && lastTick.stage > 0 ? `第 ${lastTick.stage}/${totalSteps} 步 · ` : ""}${formatActionLabel(lastTick.verb, lastTick.actionSummary)}`)
+        ? normalizeLiveLine(`${totalSteps > 0 && lastTick.stage > 0 ? chatPick(`Step ${lastTick.stage}/${totalSteps} · `, `第 ${lastTick.stage}/${totalSteps} 步 · `) : ""}${formatActionLabel(lastTick.verb, lastTick.actionSummary)}`)
         : null;
   const liveStatusMeta = allExecDone
     ? (liveElapsedSec !== null ? formatElapsedSec(liveElapsedSec) : null)
     : lastTick
-      ? (lastTickDurationLabel ? `第 ${lastTick.tick} 次 · ${lastTickDurationLabel}` : `第 ${lastTick.tick} 次`)
+      ? (lastTickDurationLabel ? chatPick(`Action ${lastTick.tick} · ${lastTickDurationLabel}`, `第 ${lastTick.tick} 次 · ${lastTickDurationLabel}`) : chatPick(`Action ${lastTick.tick}`, `第 ${lastTick.tick} 次`))
       : (liveElapsedSec !== null ? formatElapsedSec(liveElapsedSec) : null);
   const reportUrl = transport.resolveMediaUrl(
     card.runId ? `/api/v1/reports/${encodeURIComponent(card.runId)}/artifacts/report.html` : (card.reportURLString ?? ""),
@@ -376,8 +381,15 @@ export const RunCard = memo(function RunCard({
           <span className="review-badge is-confirmed" title={card.piReview.summary || "Pi 复核确认通过"}>Pi 复核确认</span>
         )}
         {card.hasWriteAction === true && (
-          <span className="run-write-guard-badge" title="该用例包含写操作（如提交、支付或修改状态），禁止盲目自动重试">
-            <ShieldAlert size={11} strokeWidth={1.8} aria-hidden="true" /><span>含写操作 · 禁止盲目重试</span>
+          <span
+            className="run-write-guard-badge"
+            title={chatPick(
+              "Contains write actions (e.g. submit, payment, or state change); do not blindly auto-retry",
+              "该用例包含写操作（如提交、支付或修改状态），禁止盲目自动重试",
+            )}
+          >
+            <ShieldAlert size={11} strokeWidth={1.8} aria-hidden="true" />
+            <span>{chatPick("Write actions · No blind retry", "含写操作 · 禁止盲目重试")}</span>
           </span>
         )}
         {card.segments && card.segments.length > 0 && (
@@ -439,7 +451,11 @@ export const RunCard = memo(function RunCard({
                 onClick={() => setStartupVideoExpanded((v) => !v)}
               >
                 <Play size={11} strokeWidth={1.8} aria-hidden="true" />
-                <span>{startupVideoExpanded ? "收起启动录屏" : "查看启动录屏"}</span>
+                <span>
+                  {startupVideoExpanded
+                    ? chatPick("Hide startup video", "收起启动录屏")
+                    : chatPick("View startup video", "查看启动录屏")}
+                </span>
                 {startupVideoExpanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
               </button>
               {startupVideoExpanded && (

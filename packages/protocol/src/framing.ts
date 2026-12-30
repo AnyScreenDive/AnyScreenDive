@@ -347,6 +347,10 @@ export function decodeDirtyRectPayload(
   const height = view.getUint16(6, false);
   const codec = view.getUint8(8);
 
+  if (width === 0 || height === 0) {
+    throw new RangeError(`Dirty-rect dimensions must be positive, got ${width}x${height}`);
+  }
+
   if (codec === DIRTY_RECT_CODEC.COPY_RECT) {
     if (
       byteLength <
@@ -372,14 +376,16 @@ export function decodeDirtyRectPayload(
     codec === DIRTY_RECT_CODEC.RAW_RGBA
   ) {
     const dataStart = offset + VIDEO_FRAME_HEADER.DIRTY_RECT_SUBHEADER_SIZE;
-    return {
-      x,
-      y,
-      width,
-      height,
-      codec,
-      data: buf.subarray(dataStart, offset + byteLength),
-    };
+    const data = buf.subarray(dataStart, offset + byteLength);
+    if (codec === DIRTY_RECT_CODEC.RAW_RGBA) {
+      const expected = width * height * 4;
+      if (data.byteLength !== expected) {
+        throw new RangeError(
+          `RAW_RGBA payload length ${data.byteLength} does not match ${width}x${height}x4 (${expected})`,
+        );
+      }
+    }
+    return { x, y, width, height, codec, data };
   }
 
   throw new RangeError(`Unknown dirty-rect codec: ${codec}`);

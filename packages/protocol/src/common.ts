@@ -23,10 +23,10 @@ export function parsePluginId(value: string): PluginId {
   return PluginIdSchema.parse(value);
 }
 
-export const DEVICE_ID_REGEX = /^[A-Za-z0-9._:-]+$/;
+export const DEVICE_ID_REGEX = /^[A-Za-z0-9._:[\]-]+$/;
 export const DeviceIdSchema = z
   .string()
-  .regex(DEVICE_ID_REGEX, "Expected deviceId matching ^[A-Za-z0-9._:-]+$")
+  .regex(DEVICE_ID_REGEX, "Expected deviceId matching ^[A-Za-z0-9._:[\\]-]+$")
   .brand<"DeviceId">();
 export type DeviceId = z.infer<typeof DeviceIdSchema>;
 
@@ -62,10 +62,16 @@ export function parseGenerationId(value: number): GenerationId {
 }
 
 export const WHOLE_SECOND_ISO_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+export const RFC3339_UTC_ISO_REGEX =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)$/;
 
 export const IsoTimestampUtcSchema = z
   .string()
-  .regex(WHOLE_SECOND_ISO_REGEX, "Expected whole-second UTC ISO8601 (YYYY-MM-DDTHH:mm:ssZ)")
+  .regex(
+    RFC3339_UTC_ISO_REGEX,
+    "Expected RFC 3339 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.frac](Z|+00:00))",
+  )
+  .transform((value) => `${value.slice(0, 19)}Z`)
   .refine((value) => {
     const ms = Date.parse(value);
     if (!Number.isFinite(ms)) return false;

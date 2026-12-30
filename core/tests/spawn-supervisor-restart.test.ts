@@ -46,11 +46,22 @@ const server = http.createServer((req, res) => {
     });
   }
   if (req.url?.startsWith("/devices/") && req.url.endsWith("/tools/t/ping")) {
-    return send({ ok: true, summary: "pong", data: { pid: process.pid } });
+    return send({
+      ok: true,
+      summary: "pong",
+      data: {
+        pid: process.pid,
+        pluginIdEnv: process.env.ANYSCREENDIVE_PLUGIN_ID,
+        dataDirEnv: process.env.ANYSCREENDIVE_PLUGIN_DATA_DIR,
+        configDirEnv: process.env.ANYSCREENDIVE_CONFIG_DIR,
+        pyUnbuf: process.env.PYTHONUNBUFFERED,
+      },
+    });
   }
   res.writeHead(404); res.end();
 });
-server.listen(0, "127.0.0.1", () => {
+    server.listen(0, "127.0.0.1", () => {
+  process.stdout.write("pre-ready diagnostic line\\n");
   process.stdout.write(JSON.stringify({ osp: "ready", port: server.address().port }) + "\\n");
 });
 process.stdin.resume();
@@ -60,6 +71,8 @@ process.stdin.on("end", () => server.close(() => process.exit(0)));
   );
   await chmod(dir, 0o700);
 
+  const dataDir = path.join(dir, "plugin-data");
+  const configDir = path.join(dir, "config");
   const spawnedPids: number[] = [];
   const supervisor = new SpawnSupervisor({
     manifest: {
@@ -67,12 +80,15 @@ process.stdin.on("end", () => server.close(() => process.exit(0)));
       id: pluginId,
       name: "Restart Probe",
       mode: "spawn-provider",
+      runtime: "node",
       command: "./provider.mjs",
       readyTimeoutMs: 5_000,
     },
     pluginDir: dir,
     manifestFile,
     logFile,
+    dataDir,
+    configDir,
     logger: { info() {}, warn() {}, error() {} },
     hooks: {
       onChildSpawned: (rec) => {
@@ -119,6 +135,14 @@ process.stdin.on("end", () => server.close(() => process.exit(0)));
     const toolResp = await handle.callTool(parseDeviceId(`dev-${secondPid}`), "t", "ping", { args: {} });
     assert.equal(toolResp.ok, true);
     assert.equal(toolResp.data?.pid, secondPid);
+    assert.equal(toolResp.data?.pluginIdEnv, "restart-probe");
+    assert.equal(toolResp.data?.dataDirEnv, dataDir);
+    assert.equal(toolResp.data?.configDirEnv, configDir);
+    assert.equal(toolResp.data?.pyUnbuf, "1");
+    await handle.stop();
+    const { readFile } = await import("node:fs/promises");
+    const logText = await readFile(logFile, "utf8");
+    assert.match(logText, /pre-ready diagnostic line/);
   } finally {
     await handle.stop();
     await rm(dir, { recursive: true, force: true });

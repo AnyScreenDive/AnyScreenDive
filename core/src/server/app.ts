@@ -3,13 +3,16 @@ import path from "node:path";
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
+import type {
+  BuildChannel,
+  CapabilitiesSnapshot,
+  CoreEndpointInfo,
+  CoreHealthResponse,
+} from "@anyscreendive/protocol";
 import {
   APP_CONTROL_TOKEN_HEADER,
   CORE_ERROR_CODES,
   toIsoTimestampUtc,
-  type BuildChannel,
-  type CapabilitiesSnapshot,
-  type CoreHealthResponse,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
 import type { SettingsStore } from "../config/settings.ts";
@@ -21,10 +24,18 @@ import type { EventLoopMonitor } from "./sleep-watchdog.ts";
 import { serveStaticFile } from "./static.ts";
 import type { CoreWsHub, CustomWsUpgradeHandler } from "./ws-hub.ts";
 
+export { serveStaticFile };
+
 export interface CoreStaticDirs {
   readonly workbenchDir?: string | null;
   readonly runsDir?: string | null;
   readonly chatMediaDir?: string | null;
+}
+
+export interface DeviceActivitySnapshot {
+  readonly viewers: number;
+  readonly tasks: number;
+  readonly activeSessions: number;
 }
 
 /**
@@ -32,15 +43,21 @@ export interface CoreStaticDirs {
  * Deliberately excludes `authProvider` so auth stays default-deny behind Core middleware.
  */
 export interface CoreExtensionContext {
+  readonly paths: CorePaths;
   readonly pluginRegistry: PluginExtensionRegistry;
   readonly settingsStore: SettingsStore;
   readonly wsHub: CoreWsHub;
   readonly logger: CoreLogger;
+  getEndpointInfo(): CoreEndpointInfo;
+  getDeviceActivity(pluginId: string, deviceId: string): DeviceActivitySnapshot;
+  triggerHostResume(reason: "wake" | "network_shift"): Promise<void>;
   registerWsUpgrade(handler: CustomWsUpgradeHandler): () => void;
 }
 
 export interface CoreExtensionHooks {
   registerRoutes?(app: Hono, ctx: CoreExtensionContext): void;
+  onReady?(ctx: CoreExtensionContext): Promise<void> | void;
+  onStop?(): Promise<void> | void;
 }
 
 export interface CoreAppRuntime {
@@ -57,10 +74,13 @@ export interface CoreAppRuntime {
   readonly eventLoopMonitor: EventLoopMonitor;
   readonly logger: CoreLogger;
   readonly staticDirs?: CoreStaticDirs;
+  readonly compatTokenHeader?: string | null;
+  readonly extContext?: CoreExtensionContext;
   getCapabilities(): Promise<CapabilitiesSnapshot>;
   getActiveTasks?(): number;
   getActiveLeases?(): number;
   getPiLoaded?(): boolean;
+  isPluginsReady?(): boolean;
   isShuttingDown?(): boolean;
   onActivity?(): void;
   onRequestShutdown?(): void;
@@ -80,26 +100,39 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-async function isStaticWorkbenchFile(rootDir: string | null | undefined, reqPath: string, method: string): Promise<boolean> {
-  if (!rootDir || (method !== "GET" && method !== "HEAD")) return false;
-  if (reqPath === "/" || reqPath === "/index.html") return true;
-  if (/^\/(?:api|ws|auth|runs|chat-media|internal)(?:\/|$)/.test(reqPath)) return false;
+interface ResolvedStaticMatch {
+  readonly canonicalRoot: string;
+  readonly resolvedPath: string | null;
+}
+
+const RESERVED_PREFIX_RE = /^\/(?:api|ws|auth|runs|chat-media|internal)(?:\/|$)/;
+
+async function resolveStaticWorkbenchFile(
+  rootDir: string | null | undefined,
+  reqPath: string,
+  method: string,
+): Promise<ResolvedStaticMatch | null> {
+  if (!rootDir || (method !== "GET" && method !== "HEAD")) return null;
+  if (RESERVED_PREFIX_RE.test(reqPath)) return null;
+  const canonicalRoot = await realpath(rootDir).catch(() => null);
+  if (!canonicalRoot) return null;
+  if (reqPath === "/" || reqPath === "/index.html") {
+    return { canonicalRoot, resolvedPath: null };
+  }
   let decoded: string;
   try {
     decoded = decodeURIComponent(reqPath);
   } catch {
-    return false;
+    return null;
   }
-  if (decoded.includes("\0") || decoded.includes("\\")) return false;
-  const canonicalRoot = await realpath(rootDir).catch(() => null);
-  if (!canonicalRoot) return false;
+  if (decoded.includes("\0") || decoded.includes("\\")) return null;
   const candidate = path.resolve(canonicalRoot, decoded.replace(/^\/+/, ""));
   const realCandidate = await realpath(candidate).catch(() => null);
-  if (!realCandidate) return false;
+  if (!realCandidate) return null;
   const rel = path.relative(canonicalRoot, realCandidate);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
   const info = await stat(realCandidate).catch(() => null);
-  return Boolean(info?.isFile());
+  return info?.isFile() ? { canonicalRoot, resolvedPath: realCandidate } : null;
 }
 
 function isAuthAllowlisted(pathname: string, method: string): boolean {
@@ -116,26 +149,30 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
   const app = new Hono();
   installRouteErrorHandler(app);
 
+  const staticMatches = new WeakMap<Request, ResolvedStaticMatch>();
+  const getTokenHeader = (c: Context) =>
+    c.req.header(APP_CONTROL_TOKEN_HEADER) ??
+    (runtime.compatTokenHeader ? c.req.header(runtime.compatTokenHeader) : undefined);
+
   const hasBearer = (c: Context) =>
-    runtime.authManager.verifyBearerToken(
-      c.req.header("authorization"),
-      c.req.header(APP_CONTROL_TOKEN_HEADER),
-    );
+    runtime.authManager.verifyBearerToken(c.req.header("authorization"), getTokenHeader(c));
 
   // Default-deny Host/Origin + Auth middleware protecting EVERY route including extension routes.
   app.use("*", async (c, next) => {
     const pathname = c.req.path;
     const method = c.req.method.toUpperCase();
-    const allowNoAuth =
-      isAuthAllowlisted(pathname, method) ||
-      (await isStaticWorkbenchFile(runtime.staticDirs?.workbenchDir, pathname, method));
+    const staticMatch = isAuthAllowlisted(pathname, method)
+      ? null
+      : await resolveStaticWorkbenchFile(runtime.staticDirs?.workbenchDir, pathname, method);
+    if (staticMatch) staticMatches.set(c.req.raw, staticMatch);
+    const allowNoAuth = isAuthAllowlisted(pathname, method) || staticMatch !== null;
 
     const check = runtime.authManager.verifyHttpHeaders(
       {
         host: c.req.header("host"),
         origin: c.req.header("origin"),
         authorization: c.req.header("authorization"),
-        tokenHeader: c.req.header(APP_CONTROL_TOKEN_HEADER),
+        tokenHeader: getTokenHeader(c),
         cookie: c.req.header("cookie"),
       },
       { requireAuth: !allowNoAuth },
@@ -154,7 +191,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     await next();
   });
 
-  const buildHealth = (): CoreHealthResponse => {
+  const buildHealth = (): CoreHealthResponse & { pluginsReady?: boolean } => {
     const mem = process.memoryUsage();
     return {
       ok: true,
@@ -176,6 +213,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       onlineDeviceCount: runtime.pluginRegistry.listPluginSummaries().reduce((sum, p) => sum + p.deviceCount, 0),
       attachedClients: runtime.wsHub.attachedClientCount,
       eventLoopDelayMs: runtime.eventLoopMonitor.snapshot(),
+      ...(runtime.isPluginsReady ? { pluginsReady: runtime.isPluginsReady() } : {}),
     };
   };
 
@@ -230,13 +268,29 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
   runtime.mountCoreRoutes?.(app);
 
   if (extHooks?.registerRoutes) {
-    const extCtx: CoreExtensionContext = Object.freeze({
-      pluginRegistry: runtime.pluginRegistry.asExtensionRegistry(),
-      settingsStore: runtime.settingsStore,
-      wsHub: runtime.wsHub,
-      logger: runtime.logger,
-      registerWsUpgrade: (handler: CustomWsUpgradeHandler) => runtime.wsHub.registerWsUpgrade(handler),
-    });
+    const extCtx: CoreExtensionContext =
+      runtime.extContext ??
+      Object.freeze({
+        paths: runtime.paths,
+        pluginRegistry: runtime.pluginRegistry.asExtensionRegistry(),
+        settingsStore: runtime.settingsStore,
+        wsHub: runtime.wsHub,
+        logger: runtime.logger,
+        getEndpointInfo: () => ({
+          pid: process.pid,
+          port: runtime.authManager.getPort(),
+          bindHost: runtime.bindHost,
+          token: "",
+          channel: runtime.channel,
+          version: runtime.coreVersion,
+          coreVersion: runtime.coreVersion,
+          coreBuild: runtime.coreBuild,
+          startedAt: toIsoTimestampUtc(runtime.startedAtMs),
+        }),
+        getDeviceActivity: () => ({ viewers: 0, tasks: 0, activeSessions: 0 }),
+        triggerHostResume: async () => {},
+        registerWsUpgrade: (handler: CustomWsUpgradeHandler) => runtime.wsHub.registerWsUpgrade(handler),
+      });
     extHooks.registerRoutes(app, extCtx);
   }
 
@@ -256,12 +310,21 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
   );
   if (dirs.workbenchDir) {
     const workbenchDir = dirs.workbenchDir;
-    app.all("/*", (c) =>
-      serveStaticFile(c.req.raw, workbenchDir, c.req.path.replace(/^\/+/, ""), {
-        immutable: c.req.path.startsWith("/assets/") || Boolean(c.req.query("v")),
-        directoryIndex: "index.html",
-      }),
-    );
+    app.all("/*", (c, next) => {
+      const method = c.req.method.toUpperCase();
+      const pathname = c.req.path;
+      if ((method !== "GET" && method !== "HEAD") || RESERVED_PREFIX_RE.test(pathname)) {
+        return next();
+      }
+      const isAsset = pathname.startsWith("/assets/");
+      const hasExtension = path.posix.extname(pathname).length > 0;
+      const match = staticMatches.get(c.req.raw);
+      return serveStaticFile(c.req.raw, workbenchDir, pathname.replace(/^\/+/, ""), {
+        immutable: isAsset || Boolean(c.req.query("v")),
+        directoryIndex: !isAsset && (!hasExtension || pathname === "/index.html") ? "index.html" : undefined,
+        ...(match ? { canonicalRoot: match.canonicalRoot, ...(match.resolvedPath ? { resolvedPath: match.resolvedPath } : {}) } : {}),
+      });
+    });
   }
 
   app.notFound((c) => jsonError(c, 404, CORE_ERROR_CODES.NOT_FOUND, `Route not found: ${c.req.method} ${c.req.path}`));

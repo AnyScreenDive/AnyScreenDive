@@ -15,6 +15,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from skydive_ext.devices.cdp_web import CdpWebDeviceBackend
 from skydive_ext.devices.local_adb import LocalAdbDeviceBackend
 from skydive_ext.devices.osp_device import OspDeviceBackend
@@ -113,6 +115,16 @@ def _resolve_core_token(args: argparse.Namespace) -> str:
     return os.environ.get("ANYSCREENDIVE_CORE_TOKEN", "").strip()
 
 
+def _resolve_llm_api_key(args: argparse.Namespace) -> str | None:
+    if key := str(getattr(args, "api_key", "") or "").strip():
+        return key
+    if (env_name := str(getattr(args, "api_key_env", "") or "").strip()) and (
+        val := os.environ.get(env_name, "").strip()
+    ):
+        return val
+    return os.environ.get("ANYSCREENDIVE_LLM_API_KEY", "").strip() or None
+
+
 async def _cmd_run(args: argparse.Namespace) -> int:
     _cr.sanitize_no_proxy()
     run_id = args.run_id or f"run_{uuid.uuid4().hex[:10]}"
@@ -120,6 +132,12 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     run_dir = make_run_dir(runs_dir, run_id)
     case_name = args.case_name or "adhoc"
     goal = (args.goal or "").strip()
+    if not goal and args.goal_file:
+        try:
+            goal = Path(args.goal_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            print(f"Error: failed to read --goal-file {args.goal_file}: {exc}", file=sys.stderr)
+            return 2
     has_write = bool(args.has_write_action)
     target_url = (args.url or "").strip()
     if args.case:
@@ -133,7 +151,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         has_write = has_write or entry.has_write_action
         target_url = target_url or str(entry.extra.get("url") or entry.extra.get("target_url") or "")
     if not goal and not args.hold_for_watchdog:
-        print("Error: provide --goal or --case", file=sys.stderr)
+        print("Error: provide --goal, --goal-file, or --case", file=sys.stderr)
         return 2
 
     platform = args.platform
@@ -216,17 +234,26 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         if args.save_video:
             capture_ref[0] = await begin_startup_capture(device, out_mp4=str(run_dir / "recording.mp4"))
         if toolkit is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await toolkit.fetch_manifest()
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if code in (401, 403):
+                    print(f"Error: unauthorized fetching tool manifest (HTTP {code}): {exc}", file=sys.stderr)
+                    return 1
+                print(f"Warning: failed to fetch tool manifest (HTTP {code}): {exc}", file=sys.stderr)
+            except Exception as exc:
+                print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
         registry = create_default_registry([toolkit] if toolkit is not None else ())
         stateful_kv = _cr.resolve_stateful_kv(explicit=True if args.stateful_kv else None)
+        llm_api_key = _resolve_llm_api_key(args)
         meta = SplitMeta(urls={"URL1": target_url} if target_url else {})
         if args.direct:
             plan = make_direct_plan(goal, meta=meta)
         else:
             sb, sk, sm, sd = _cr.resolve_strong_endpoint_args(
                 base_url=args.base_url,
-                api_key=args.api_key,
+                api_key=llm_api_key,
                 model=args.model,
                 dialect=args.dialect,
             )
@@ -240,6 +267,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 platform=device.platform,
                 splitter_hints=registry.splitter_hints(),
                 setup_tools=registry.setup_tools(),
+                declared_tools=[sp for specs in registry.list_all_tools().values() for sp in specs],
                 default_meta=meta,
             )
         cfg = SessionConfig(
@@ -251,7 +279,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             max_steps_per_stage=args.max_steps,
             dialect=args.dialect,
             base_url=args.base_url,
-            api_key=args.api_key,
+            api_key=llm_api_key,
             model=args.model,
             stateful_kv=stateful_kv,
             save_video=bool(args.save_video),
@@ -330,11 +358,13 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--case", default="")
     r.add_argument("--case-name", default="")
     r.add_argument("--goal", default="")
+    r.add_argument("--goal-file", default="")
     r.add_argument("--url", default="")
     r.add_argument("--run-id", default="")
     r.add_argument("--runs-dir", default="")
     r.add_argument("--base-url", default=None)
     r.add_argument("--api-key", default=None)
+    r.add_argument("--api-key-env", default="")
     r.add_argument("--model", default=None)
     r.add_argument("--dialect", default="deepseek")
     r.add_argument("--stateful-kv", action="store_true")

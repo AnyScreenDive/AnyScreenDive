@@ -71,7 +71,7 @@ export function DeviceDetailTopbar(p: DeviceDetailTopbarProps) {
         />
       </div>
 
-      <div className="wb-topbar-right flex items-center justify-end gap-[5px] min-w-0 flex-1 overflow-visible">
+      <div className="wb-topbar-right flex items-center justify-end gap-[5px] min-w-0 flex-1 max-w-[60%] overflow-visible">
         {p.activeDetailTab === "ai" && (
           <>
             <SessionDrawerPopover

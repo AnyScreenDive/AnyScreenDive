@@ -6,11 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import {
   encodeBinaryTextPacket,
+  encodeFramePacket,
   parseDeviceId,
   parsePluginId,
   type DeviceDTO,
   type DeviceInputEvent,
 } from "@anyscreendive/protocol";
+import { WebSocketServer } from "ws";
 import { SettingsStore } from "../src/config/settings.ts";
 import { DeviceStreamHub } from "../src/media/stream-hub.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
@@ -378,5 +380,359 @@ test("HttpOspPluginAdapter.openStream rejects on WS handshake failure", async ()
   } finally {
     await adapter.stop();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("resilience suppresses unchanged snapshots, guards active devices, and caches listTools", async () => {
+  const d1 = makeDevice("d1");
+  let state = createInitialDiscoveryState();
+  state = reduceDiscoveryState(state, { type: "poll_succeeded", devices: [d1], nowMs: 0 }).nextState;
+  const unchanged = reduceDiscoveryState(state, { type: "poll_succeeded", devices: [d1], nowMs: 100 });
+  assert.equal(unchanged.effects.some((e) => e.type === "emit_devices"), false);
+
+  // Active device stays stale instead of evicting after 2 misses.
+  const active = new Set(["d1"]);
+  state = reduceDiscoveryState(unchanged.nextState, { type: "poll_succeeded", devices: [], nowMs: 200, activeDeviceIds: active }).nextState;
+  const miss2 = reduceDiscoveryState(state, { type: "poll_succeeded", devices: [], nowMs: 300, activeDeviceIds: active });
+  assert.equal(miss2.effects.some((e) => e.type === "evict_device"), false);
+  assert.equal(miss2.nextState.devices[0]?.stale, true);
+
+  let listToolsCalls = 0;
+  let released = 0;
+  const driver = createStubDriver({
+    listTools: async () => {
+      listToolsCalls += 1;
+      return [{ toolkitId: "tk", tools: [] }];
+    },
+    releaseLease: async () => {
+      released += 1;
+    },
+  });
+  const resilient = withDriverResilience(driver, { toolsCacheTtlMs: 30_000, createDeviceTimeoutMs: 120_000 });
+  await resilient.listTools(parseDeviceId("d1"));
+  await resilient.listTools(parseDeviceId("d1"));
+  assert.equal(listToolsCalls, 1);
+  resilient.invalidateToolsCache(parseDeviceId("d1"));
+  await resilient.listTools(parseDeviceId("d1"));
+  assert.equal(listToolsCalls, 2);
+
+  await resilient.ensureLease(parseDeviceId("d1"));
+  assert.equal(resilient.getActiveLeaseCount(), 1);
+  resilient.stopDiscoveryPolling();
+  assert.equal(resilient.getActiveLeaseCount(), 0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(released, 1);
+});
+
+test("HttpOspPluginAdapter handles NDJSON progress, non-2xx tool summary/fatal, 202 create, 404/501 fallbacks, and WS 4404", async () => {
+  const seenProgress: string[] = [];
+  const server = createServer((req, res) => {
+    if (req.url === "/devices" && req.method === "POST") {
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, device: { ...makeDevice("prov-1"), state: "provisioning" } }));
+      return;
+    }
+    if (req.url === "/devices/d1/lease" || req.url === "/devices/d1/tools") {
+      res.writeHead(501, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, errorCode: "NOT_IMPLEMENTED", error: "unsupported" }));
+      return;
+    }
+    if (req.url === "/instance-schema") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    if (req.url === "/manifest") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ospVersion: "1",
+          pluginId: "http-ext",
+          name: "HTTP Ext",
+          version: "1.0.0",
+          instanceConfigSchema: { type: "object", properties: { host: { type: "string" } } },
+        }),
+      );
+      return;
+    }
+    if (req.url === "/devices/d1/tools/tk/stream") {
+      assert.match(String(req.headers.accept), /application\/x-ndjson/);
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.write(`${JSON.stringify({ type: "progress", text: "step 1", percent: 50 })}\n`);
+      res.end(`${JSON.stringify({ ok: true, summary: "done" })}\n`);
+      return;
+    }
+    if (req.url === "/devices/d1/tools/tk/fail") {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          summary: "device crashed",
+          fatal: true,
+          errorCode: "DEVICE_ERR",
+          outcomeUnknown: true,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ server, path: "/devices/d1/stream" });
+  wss.on("connection", (ws) => {
+    ws.send(Buffer.from([0x10, 0x00]), { binary: true }); // short corrupt frame (dropped)
+    ws.send(encodeFramePacket("jpeg", 1, new Uint8Array([0xff, 0xd8])), { binary: true });
+    setTimeout(() => ws.close(4404, "gone"), 20);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const adapter = new HttpOspPluginAdapter({
+    pluginId: parsePluginId("http-ext"),
+    providerKind: "http-provider",
+    baseUrl: `http://127.0.0.1:${port}`,
+  });
+
+  try {
+    const created = await adapter.createDevice({});
+    assert.equal(created.id, "prov-1");
+    assert.equal(created.state, "provisioning");
+    assert.equal((await adapter.lease(parseDeviceId("d1"), { ttlSeconds: 60 })).leaseId, "noop");
+    await adapter.releaseLease(parseDeviceId("d1"));
+    assert.deepEqual(await adapter.listTools(parseDeviceId("d1")), []);
+    assert.deepEqual(await adapter.getInstanceSchema(), { type: "object", properties: { host: { type: "string" } } });
+
+    const okRes = await adapter.callTool(
+      parseDeviceId("d1"),
+      "tk",
+      "stream",
+      { args: {} },
+      { onProgress: (ev) => seenProgress.push(ev.text) },
+    );
+    assert.equal(okRes.summary, "done");
+    assert.deepEqual(seenProgress, ["step 1"]);
+
+    const failRes = await adapter.callTool(parseDeviceId("d1"), "tk", "fail", { args: {} });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.summary, "device crashed");
+    assert.equal(failRes.fatal, true);
+    assert.equal(failRes.errorCode, "DEVICE_ERR");
+    assert.equal(failRes.outcomeUnknown, true);
+
+    const gotFrames: number[] = [];
+    const closedCode = await new Promise<number | undefined>((resolve, reject) => {
+      void adapter
+        .openStream(parseDeviceId("d1"), {
+          sendBinary: (bytes) => gotFrames.push(bytes.byteLength),
+          sendJson: () => {},
+          close: (code) => resolve(code),
+        })
+        .catch(reject);
+    });
+    assert.equal(closedCode, 4404);
+    assert.deepEqual(gotFrames, [14]);
+  } finally {
+    await adapter.stop();
+    await new Promise<void>((resolve) => wss.close(() => server.close(() => resolve())));
+  }
+});
+
+test("StreamHub enforces binary-input feature uniformly and aborts openStream if viewer leaves during attach", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-hub-gate-"));
+  let binaryCalls = 0;
+  let closedLate = 0;
+  let resolveOpen!: () => void;
+  const openGate = new Promise<void>((r) => {
+    resolveOpen = r;
+  });
+  const inputs: DeviceInputEvent[] = [];
+  const driver = createStubDriver({
+    providerKind: "in-process",
+    sendInput: async (_id, evs) => {
+      inputs.push(...evs);
+      return { ok: true };
+    },
+    openStream: async () => {
+      await openGate;
+      return {
+        handleBinaryInput: () => {
+          binaryCalls += 1;
+        },
+        close: async () => {
+          closedLate += 1;
+        },
+      };
+    },
+  });
+  try {
+    const registry = new PluginRegistry({
+      paths: {
+        identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
+        channel: "dev",
+        platform: process.platform,
+        dataRoot: dir,
+        configRoot: dir,
+        cacheRoot: dir,
+        coreLockFile: path.join(dir, "core.lock"),
+        appControlFile: path.join(dir, "app-control.json"),
+        settingsFile: path.join(dir, "settings.json"),
+        pluginsConfigFile: path.join(dir, "plugins.json"),
+        pluginsDataDir: path.join(dir, "plugins"),
+        pluginLogsDir: path.join(dir, "logs"),
+        spawnedDir: path.join(dir, "spawned"),
+        runsDir: path.join(dir, "runs"),
+        piAgentDir: path.join(dir, "pi"),
+        piSessionsDir: path.join(dir, "sessions"),
+        chatMediaDir: path.join(dir, "media"),
+        webShellProfileDir: path.join(dir, "web"),
+        pluginDataDir: (id) => path.join(dir, "plugins", id),
+        pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
+      },
+      repoRoot: dir,
+      logger: { info() {}, warn() {}, error() {} },
+      getAllowedRemoteHosts: () => [],
+    });
+    await registry.mountInProcessDriver(driver);
+    const hub = new DeviceStreamHub(registry);
+    const sock = { bufferedAmount: 0, sendBinary() {}, sendJson() {}, close() {} };
+
+    const attachPromise = hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), sock);
+    await new Promise((r) => setTimeout(r, 15));
+    // Open completes with 1 viewer -> attach succeeds; without binary-input feature, binary falls back to JSON.
+    resolveOpen();
+    const detach = await attachPromise;
+    await hub.forwardBinaryInput(parsePluginId("stub-plugin"), parseDeviceId("d1"), encodeBinaryTextPacket("xyz"));
+    assert.equal(binaryCalls, 0);
+    assert.deepEqual(inputs, [{ type: "text", text: "xyz" }]);
+    await detach();
+    await hub.evictDevice(parsePluginId("stub-plugin"), parseDeviceId("d1"));
+
+    // Second attach: viewer leaves while queued behind a pending openStream -> ensureUpstream closes/skips.
+    let resolveGate2!: () => void;
+    const gate2 = new Promise<void>((r) => {
+      resolveGate2 = r;
+    });
+    let openedLate = 0;
+    let closedLate2 = 0;
+    await registry.mountInProcessDriver(
+      createStubDriver({
+        openStream: async () => {
+          openedLate += 1;
+          await gate2;
+          return {
+            close: async () => {
+              closedLate2 += 1;
+            },
+          };
+        },
+      }),
+    );
+    const p1 = hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), sock);
+    await new Promise((r) => setTimeout(r, 15));
+    const evictP = hub.evictDevice(parsePluginId("stub-plugin"), parseDeviceId("d1"));
+    resolveGate2();
+    const d1 = await p1;
+    await evictP;
+    await d1();
+    assert.equal(openedLate, 1);
+    assert.equal(closedLate2, 1);
+    await registry.stopAll();
+    assert.equal(closedLate, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("StreamHub routes binary-input fallback to POST /devices/:id/input for external HTTP plugins", async () => {
+  const httpInputs: unknown[] = [];
+  const wsMessages: string[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.url === "/manifest") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ospVersion: "1",
+          pluginId: "http-no-bin",
+          name: "HTTP No Binary",
+          version: "1.0.0",
+          features: [],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/devices") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ devices: [{ ...makeDevice("d1"), pluginId: "http-no-bin" }] }));
+      return;
+    }
+    if (req.url === "/devices/d1/input" && req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk.toString();
+      httpInputs.push(JSON.parse(body));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const wss = new WebSocketServer({ server, path: "/devices/d1/stream" });
+  wss.on("connection", (ws) => {
+    ws.on("message", (data) => wsMessages.push(data.toString()));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-http-fb-"));
+  const registry = new PluginRegistry({
+    paths: {
+      identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
+      channel: "dev",
+      platform: process.platform,
+      dataRoot: dir,
+      configRoot: dir,
+      cacheRoot: dir,
+      coreLockFile: path.join(dir, "core.lock"),
+      appControlFile: path.join(dir, "app-control.json"),
+      settingsFile: path.join(dir, "settings.json"),
+      pluginsConfigFile: path.join(dir, "plugins.json"),
+      pluginsDataDir: path.join(dir, "plugins"),
+      pluginLogsDir: path.join(dir, "logs"),
+      spawnedDir: path.join(dir, "spawned"),
+      runsDir: path.join(dir, "runs"),
+      piAgentDir: path.join(dir, "pi"),
+      piSessionsDir: path.join(dir, "sessions"),
+      chatMediaDir: path.join(dir, "media"),
+      webShellProfileDir: path.join(dir, "web"),
+      pluginDataDir: (id) => path.join(dir, "plugins", id),
+      pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
+    },
+    repoRoot: dir,
+    logger: { info() {}, warn() {}, error() {} },
+    getAllowedRemoteHosts: () => [],
+  });
+  const hub = new DeviceStreamHub(registry);
+  try {
+    await registry.registerDynamicPlugin({
+      ospVersion: "1",
+      id: "http-no-bin",
+      name: "HTTP No Binary",
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    const detach = await hub.attachViewer(parsePluginId("http-no-bin"), parseDeviceId("d1"), {
+      bufferedAmount: 0,
+      sendBinary() {},
+      sendJson() {},
+      close() {},
+    });
+    await hub.forwardBinaryInput(parsePluginId("http-no-bin"), parseDeviceId("d1"), encodeBinaryTextPacket("hello"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(wsMessages, []);
+    assert.deepEqual(httpInputs, [{ events: [{ type: "text", text: "hello" }] }]);
+    await detach();
+    await hub.dispose();
+    await registry.stopAll();
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => server.close(() => resolve())));
+    await rm(dir, { recursive: true, force: true });
   }
 });

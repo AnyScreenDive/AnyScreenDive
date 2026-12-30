@@ -3,10 +3,8 @@ import { BuildChannelSchema, HostArchSchema, HostOSSchema, PluginIdSchema } from
 import { InstanceConfigSchema, OspProviderKindSchema } from "./osp.ts";
 
 export const HostFeaturesSchema = z.object({
-  usbAndroid: z.boolean(),
-  managedChrome: z.boolean(),
-  vncRemoteDesktop: z.boolean(),
   hasGuiDisplay: z.boolean(),
+  plugins: z.record(z.string(), z.boolean()).optional(),
 });
 export type HostFeatures = z.infer<typeof HostFeaturesSchema>;
 

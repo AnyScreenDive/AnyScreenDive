@@ -7,8 +7,8 @@ import {
   type CoreSettings,
   type LlmConfig,
   type LlmEndpointConfig,
-  type PiModelConfig,
-  type SkydiveModelConfig,
+  type PiThinkingLevel,
+  type SkydiveDialect,
 } from "@anyscreendive/protocol";
 import { fileExists, readJsonFile, writeJsonAtomic } from "../shared/utils.ts";
 
@@ -67,29 +67,43 @@ export interface CoreSettingsPatch {
 
 export type SettingsChangeListener = (settings: PersistedCoreSettings) => void;
 
-export function resolvePiModelConfig(settings: CoreSettings): PiModelConfig {
+function mergeDefined<T extends object>(base: T, override: Partial<T>): T {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(override)) {
+    if (v !== undefined) {
+      (out as Record<string, unknown>)[k] = v;
+    }
+  }
+  return out;
+}
+
+export function resolvePiModelConfig(
+  settings: CoreSettings,
+): LlmEndpointConfig & { thinkingLevel: PiThinkingLevel } {
   const base = settings.llm.default;
   const override = settings.llm.pi;
   if (!override) {
     return { ...base, thinkingLevel: "high" };
   }
   return {
-    ...base,
-    ...override,
-    statefulKvCache: override.statefulKvCache,
+    ...mergeDefined(base, override),
+    statefulKvCache: override.statefulKvCache ?? base.statefulKvCache,
+    thinkingLevel: override.thinkingLevel ?? "high",
   };
 }
 
-export function resolveSkydiveModelConfig(settings: CoreSettings): SkydiveModelConfig {
+export function resolveSkydiveModelConfig(
+  settings: CoreSettings,
+): LlmEndpointConfig & { dialect: SkydiveDialect } {
   const base = settings.llm.default;
   const override = settings.llm.skydive;
   if (!override) {
     return { ...base, dialect: "deepseek" };
   }
   return {
-    ...base,
-    ...override,
-    statefulKvCache: override.statefulKvCache,
+    ...mergeDefined(base, override),
+    statefulKvCache: override.statefulKvCache ?? base.statefulKvCache,
+    dialect: override.dialect ?? "deepseek",
   };
 }
 

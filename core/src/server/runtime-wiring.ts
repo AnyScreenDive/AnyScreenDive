@@ -27,6 +27,8 @@ import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 export interface CoreRuntimeOptions {
   readonly paths: CorePaths;
   readonly repoRoot: string;
+  readonly skydiveDir?: string;
+  readonly builtInPluginsDir?: string;
   readonly channel: BuildChannel;
   readonly bindHost: string;
   readonly coreVersion: string;
@@ -57,7 +59,9 @@ export class CoreRuntime implements AsyncDisposable {
   private allowedRemoteHosts: readonly string[] = [];
   private unsubscribeHostEvents: (() => void) | null = null;
   private unsubscribeSettings: (() => void) | null = null;
-  private readonly recentLogs: CoreLogEntry[] = [];
+  private readonly logRing: Array<CoreLogEntry | undefined> = new Array(500);
+  private logWriteIdx = 0;
+  private logCount = 0;
   private nextLogId = 1;
 
   constructor(opts: CoreRuntimeOptions) {
@@ -65,7 +69,21 @@ export class CoreRuntime implements AsyncDisposable {
     this.paths = opts.paths;
     this.repoRoot = opts.repoRoot;
     this.settingsStore = opts.settingsStore;
-    this.logger = opts.logger;
+    const rawLogger = opts.logger;
+    this.logger = {
+      info: (msg) => {
+        this.recordLog("info", "core", msg);
+        rawLogger.info(msg);
+      },
+      warn: (msg) => {
+        this.recordLog("warning", "core", msg);
+        rawLogger.warn(msg);
+      },
+      error: (msg) => {
+        this.recordLog("error", "core", msg);
+        rawLogger.error(msg);
+      },
+    };
 
     this.childRegistry = new ChildRegistry(opts.paths.dataRoot);
     this.hostEvents = new HostEventsDetector();
@@ -81,8 +99,13 @@ export class CoreRuntime implements AsyncDisposable {
     this.pluginRegistry = new PluginRegistry({
       paths: opts.paths,
       repoRoot: opts.repoRoot,
-      logger: opts.logger,
+      builtInPluginsDir: opts.builtInPluginsDir,
+      logger: this.logger,
       getAllowedRemoteHosts: () => this.allowedRemoteHosts,
+      hasActiveDevice: (pluginId, deviceId) => {
+        const act = this.getDeviceActivity(pluginId, deviceId);
+        return act.viewers > 0 || act.tasks > 0 || act.activeSessions > 0;
+      },
       hooks: {
         onChildSpawned: async (rec) => {
           // Omit caller-supplied epoch timestamp so ChildRegistry probes OS startToken (lstart / CreationDate).
@@ -121,12 +144,7 @@ export class CoreRuntime implements AsyncDisposable {
     this.streamHub = new DeviceStreamHub(this.pluginRegistry);
 
     this.unsubscribeHostEvents = this.hostEvents.subscribe(async (ev) => {
-      this.recordLog("info", "host", `Host event '${ev.reason}' detected — reconciling plugins and streams`);
-      opts.logger.info(`Host event '${ev.reason}' detected — reconciling plugins and streams`);
-      await this.pluginRegistry.notifyHostResume({ reason: ev.reason });
-      await this.streamHub.resetChannels(
-        ev.reason === "network_shift" ? { onlyNonLoopback: true } : undefined,
-      );
+      await this.triggerHostResume(ev.reason);
     });
 
     opts.wsHub.setHandlers({
@@ -142,8 +160,19 @@ export class CoreRuntime implements AsyncDisposable {
           released = true;
           void this.pluginRegistry.getPlugin(pId)?.releaseActiveLease(dId).catch(() => {});
         };
-        void this.streamHub
-          .attachViewer(pId, dId, {
+        void (async () => {
+          const driver = this.pluginRegistry.getPlugin(pId);
+          if (!driver) {
+            if (ws.readyState === ws.OPEN) ws.close(1011, "Plugin not registered");
+            return;
+          }
+          await driver.ensureLease(dId, { source: "stream" });
+          leaseAcquired = true;
+          if (wsClosed) {
+            releaseStreamLease();
+            return;
+          }
+          const fn = await this.streamHub.attachViewer(pId, dId, {
             get bufferedAmount() {
               return ws.bufferedAmount;
             },
@@ -156,32 +185,18 @@ export class CoreRuntime implements AsyncDisposable {
             close: (code, reason) => {
               if (ws.readyState === ws.OPEN) ws.close(code, reason);
             },
-          })
-          .then(async (fn) => {
-            if (wsClosed) {
-              await fn();
-              return;
-            }
-            detach = fn;
-            const driver = this.pluginRegistry.getPlugin(pId);
-            if (driver) {
-              await driver.ensureLease(dId, { source: "stream" }).then(
-                () => {
-                  leaseAcquired = true;
-                  if (wsClosed) releaseStreamLease();
-                },
-                (err) => {
-                  opts.logger.warn(
-                    `Stream lease acquire failed for ${pluginId}/${deviceId}: ${err instanceof Error ? err.message : String(err)}`,
-                  );
-                },
-              );
-            }
-          })
-          .catch((err) => {
-            opts.logger.warn(`Stream attach failed for ${pluginId}/${deviceId}: ${err instanceof Error ? err.message : String(err)}`);
-            if (ws.readyState === ws.OPEN) ws.close(1011, "Stream unavailable");
           });
+          if (wsClosed) {
+            releaseStreamLease();
+            await fn();
+            return;
+          }
+          detach = fn;
+        })().catch((err) => {
+          releaseStreamLease();
+          this.logger.warn(`Stream attach failed for ${pluginId}/${deviceId}: ${err instanceof Error ? err.message : String(err)}`);
+          if (ws.readyState === ws.OPEN) ws.close(1011, "Stream unavailable");
+        });
 
         ws.on("message", (raw, isBinary) => {
           opts.onActivity?.();
@@ -227,21 +242,53 @@ export class CoreRuntime implements AsyncDisposable {
   }
 
   recordLog(level: CoreLogEntry["level"], category: string, message: string): void {
-    this.recentLogs.push({
+    this.logRing[this.logWriteIdx] = {
       id: this.nextLogId++,
       ts: toIsoTimestampUtc(Date.now()),
       level,
       category,
       message,
-    });
-    if (this.recentLogs.length > 500) {
-      this.recentLogs.splice(0, this.recentLogs.length - 500);
-    }
+    };
+    this.logWriteIdx = (this.logWriteIdx + 1) % this.logRing.length;
+    if (this.logCount < this.logRing.length) this.logCount += 1;
   }
 
   getRecentLogs(limit = 100): CoreLogEntry[] {
-    const safeLimit = Math.max(1, Math.min(500, limit));
-    return this.recentLogs.slice(-safeLimit);
+    const safeLimit = Math.max(1, Math.min(this.logRing.length, limit));
+    const count = Math.min(safeLimit, this.logCount);
+    const out: CoreLogEntry[] = [];
+    const start = (this.logWriteIdx - count + this.logRing.length) % this.logRing.length;
+    for (let i = 0; i < count; i += 1) {
+      const entry = this.logRing[(start + i) % this.logRing.length];
+      if (entry) out.push(entry);
+    }
+    return out;
+  }
+
+  getDeviceActivity(pluginId: string, deviceId: string): { viewers: number; tasks: number; activeSessions: number } {
+    const pId = pluginId as PluginId;
+    const dId = deviceId as DeviceId;
+    let tasks = 0;
+    for (const t of this.tasks.running.values()) {
+      if (!t.isTerminal && t.pluginId === pId && t.deviceId === dId) tasks += 1;
+    }
+    let activeSessions = 0;
+    for (const ctrl of this.sessionRegistry.list()) {
+      if (ctrl.pluginId === pId && ctrl.deviceId === dId && ctrl.isTurnActive) activeSessions += 1;
+    }
+    return {
+      viewers: this.streamHub.getActiveViewerCount(pId, dId),
+      tasks,
+      activeSessions,
+    };
+  }
+
+  async triggerHostResume(reason: "wake" | "network_shift"): Promise<void> {
+    this.logger.info(`Host event '${reason}' detected — reconciling plugins and streams`);
+    await this.pluginRegistry.notifyHostResume({ reason });
+    await this.streamHub.resetChannels(
+      reason === "network_shift" ? { onlyNonLoopback: true } : undefined,
+    );
   }
 
   getChildRegistryHook(): SkydiveChildRegistryHook {
@@ -295,6 +342,13 @@ export class CoreRuntime implements AsyncDisposable {
             task.abortController.abort();
           }
         }
+        const aborts: Promise<void>[] = [];
+        for (const ctrl of this.sessionRegistry.list()) {
+          if (ctrl.pluginId === pId && ctrl.deviceId === dId && ctrl.isTurnActive) {
+            aborts.push(ctrl.abortActiveTurn().catch(() => {}));
+          }
+        }
+        if (aborts.length) await Promise.allSettled(aborts);
         this.sessionRegistry.markDeviceSessionsOffline(pId, dId);
       },
       onDevicesChanged: (pluginId) => {
@@ -316,10 +370,12 @@ export class CoreRuntime implements AsyncDisposable {
       getRecentLogs: (limit) => this.getRecentLogs(limit),
       getActiveSessionIds: () => this.sessionRegistry.list().map((s) => s.sessionId),
       getActiveRunIds: () => new Set([...this.tasks.running.values()].filter((t) => !t.isTerminal).map((t) => t.taskId)),
+      onSkillsChanged: () => this.opts.wsHub.broadcastControl({ type: "skills_changed" }),
     });
     registerChatTaskRoutes(app, {
       paths: this.paths,
       repoRoot: this.repoRoot,
+      skydiveDir: this.opts.skydiveDir,
       settingsStore: this.settingsStore,
       pluginRegistry: this.pluginRegistry,
       toolDispatcher: this.toolDispatcher,
@@ -339,6 +395,7 @@ export class CoreRuntime implements AsyncDisposable {
         this.opts.wsHub.broadcastControl(ev);
       },
       onChatEvent: (ev, target) => this.opts.wsHub.broadcastChat(ev, target),
+      onVisualCue: (pluginId, deviceId, cue) => this.streamHub.broadcastJson(pluginId, deviceId, cue),
       onTurnLease: async (pluginId, deviceId) => {
         const driver = this.pluginRegistry.getPlugin(pluginId);
         if (!driver) return async () => {};
@@ -388,11 +445,17 @@ export class CoreRuntime implements AsyncDisposable {
     for (const task of this.tasks.running.values()) {
       if (!task.isTerminal) task.abortController.abort();
     }
+    for (const ctrl of this.sessionRegistry.list()) {
+      if (ctrl.isTurnActive) void ctrl.abortActiveTurn().catch(() => {});
+    }
   }
 
   async waitForActiveTasks(maxMs = 3_500): Promise<void> {
     const deadline = Date.now() + maxMs;
-    while (this.getActiveTaskCount() > 0 && Date.now() < deadline) {
+    while (
+      (this.getActiveTaskCount() > 0 || this.sessionRegistry.getActiveSessionCount() > 0) &&
+      Date.now() < deadline
+    ) {
       await new Promise((r) => setTimeout(r, 100));
     }
   }

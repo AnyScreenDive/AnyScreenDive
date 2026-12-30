@@ -26,9 +26,7 @@ from .plan_validation import _missing_guarded_actions, _missing_input_values, pl
 DEFAULT_SPLIT_CACHE_DIR = Path("/tmp/skydive_runs/.split_cache_v4")
 DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
 
-_GUEST_OR_UNLOGGED_RE = re.compile(r"未登录|退出登录|游客模式|不登录|免登录")
 _MULTI_STEP_MARKER_RE = re.compile(r"(?:^|\n)\s*(?:\d+\s*[.、)）]|step\s*\d+)", re.IGNORECASE)
-_MOBILE_ONLY_SETUP_TOOLS = frozenset({"switch_swimlane", "login"})
 _PROD_ENV_TOKENS = frozenset({"prod", "product", "production", "online", "线上", "生产", "线上环境", "生产环境"})
 _PROD_PHRASE_TOKENS = _PROD_ENV_TOKENS | frozenset({"环境", "正式", "主线"})
 _GUI_ACTION_TOOL_NAMES = frozenset({
@@ -90,7 +88,7 @@ SPLITTER_CHUNK_ADDENDUM = """
 REPLAN_SYSTEM_PROMPT = f"""你是移动端测试用例「异常诊断重编译规划器」。请根据 [Original User Case]、[Replan Reason] 和 [Execution Context]，输出从当前屏幕恢复并完成原始用例的严格 JSON：
 {_PLAN_JSON_SCHEMA}
 规则：
-1. setup_tools 仅填写缺失或必须补跑的恢复前置工具，不重复已成功的工具；仅当上下文明确提供登录密码或验证码时才可输出 `login`（若仅提及已登录手机号而无登录密码/验证码，严禁输出 `login`）；switch_swimlane 必须排在 login 之前。
+1. setup_tools 仅填写缺失或必须补跑且由当前设备插件明确声明的恢复前置工具，不重复已成功的工具；若未声明前置工具，`setup_tools` 必须为空数组 `[]`。
 2. steps 仅输出剩余/修正步骤；若重规划从入口/更早步骤重新覆盖执行了之前已跑过的阶段，必须在 `superseded_stages` 中列出所有被替代作废的旧阶段编号；DeepLink 存入 meta.urls 并设 tool_call={{"tool":"open_url","args":{{"url":"URL1"}}}}；普通 UI 交互的 tool_call 必须为 null。
 3. 所有引用的具体参数值必须原样展开写入对应步骤 action；严格分离 action 与 assert_spec，保留最小视觉停止锚点与视觉完成条件（持续观察窗口及伴随关闭/返回合并在同一阶段内，勿拆出尾随无断言清理步）；**严禁编造断言**，纯操作步骤 assert_spec 必须为空字符串 `""`。
 4. 严格只输出 JSON 对象，禁止 Markdown 代码块或解释文本；字符串缺失填 `""`，`sub_actions` 均为纯字符串。"""
@@ -246,32 +244,6 @@ def _is_prod_label(value: str) -> bool:
     )
 
 
-def normalize_swimlane_args(args: dict[str, Any], *, meta_env: str = "", meta_swimlane: str = "") -> dict[str, Any]:
-    out = dict(args)
-    lane = str(out.get("lane") or out.get("swimlane") or meta_swimlane or "").strip()
-    env = str(out.get("env") or "").strip()
-    parts = lane.split("/", 1) if "/" in lane else (lane.split(None, 1) if not env and lane else [])
-    if len(parts) == 2 and (p0 := parts[0].strip().lower()) in ("boe", "ppe", "prod", "product"):
-        env, lane = env or ("prod" if p0 in ("prod", "product") else p0), parts[1].strip()
-    env = env or meta_env.strip()
-    env = "prod" if _is_prod_label(env) else (env.lower() if env.lower() in ("boe", "ppe") else env)
-    if not env and lane:
-        if _is_prod_label(lane):
-            env, lane = "prod", ""
-        elif lane.lower() in ("ppe", "boe"):
-            env, lane = lane.lower(), ""
-        elif lane.lower().startswith("ppe_"):
-            env = "ppe"
-    elif (env == "prod" and _is_prod_label(lane)) or (env in ("boe", "ppe") and lane.lower() == env):
-        lane = ""
-    out.pop("swimlane", None)
-    if lane or "lane" in args or "swimlane" in args or env == "prod":
-        out["lane"] = lane
-    if env:
-        out["env"] = env
-    return out
-
-
 def _parse_raw_sub_assertions(raw_items: Any, raw_anchors: Any = None, *, step_idx: int = 0) -> tuple[list[str], list[int]]:
     if raw_items is None:
         return [], []
@@ -306,12 +278,12 @@ def _parse_raw_sub_assertions(raw_items: Any, raw_anchors: Any = None, *, step_i
 
 
 def _normalize_plan(
-    raw_obj: dict[str, Any], defaults: SplitMeta | None, *, raw_goal: str = "", ensure_login: bool = True,
+    raw_obj: dict[str, Any], defaults: SplitMeta | None, *, raw_goal: str = "",
     platform: str = "", package_name: str = "", app_mode: str = "auto",
     allowed_setup_tools: frozenset[str] | None = None,
+    declared_tools: frozenset[str] | None = None,
 ) -> SplitPlan:
-    is_web = platform.strip().lower() == "web"
-    strip_mobile = is_web or _is_generic_app_mode(platform, package_name, app_mode)
+    del platform, package_name, app_mode
     prep = dict(raw_obj)
     if isinstance(raw_steps := prep.get("steps"), list):
         norm_raw_steps = []
@@ -343,39 +315,14 @@ def _normalize_plan(
     for item in plan.setup_tools:
         tname = str(item.get("tool") or "").strip()
         tnorm = tname.lower().replace("-", "_").replace(" ", "_")
-        targs = item.get("args") if isinstance(item.get("args"), dict) else {}
         if not tname:
             continue
         if allowed_setup_tools is not None and tnorm not in allowed_setup_tools:
             continue
-        if allowed_setup_tools is None and strip_mobile and tnorm in _MOBILE_ONLY_SETUP_TOOLS:
-            continue
-        if tnorm == "switch_swimlane":
-            item = {**item, "args": normalize_swimlane_args(targs, meta_env=plan.meta.env, meta_swimlane=plan.meta.swimlane)}
         cleaned_setup.append(item)
-
-    if (
-        ensure_login and not strip_mobile and plan.meta.phone and (plan.meta.password or plan.meta.code)
-        and not (plan.raw_goal and _GUEST_OR_UNLOGGED_RE.search(plan.raw_goal))
-    ):
-        has_login = any(str(i.get("tool") or "").strip() == "login" for i in cleaned_setup) or any(
-            isinstance(st.tool_call, dict) and str(st.tool_call.get("tool") or "").strip() == "login" for st in plan.steps
-        )
-        if not has_login:
-            cleaned_setup.append({
-                "tool": "login",
-                "args": {"phone": plan.meta.phone, **({"password": plan.meta.password} if plan.meta.password else {}), **({"code": plan.meta.code} if plan.meta.code else {})},
-            })
-
-    swim_idxs = [i for i, it in enumerate(cleaned_setup) if str(it.get("tool") or "").strip() == "switch_swimlane"]
-    login_idxs = {i for i, it in enumerate(cleaned_setup) if str(it.get("tool") or "").strip() == "login"}
-    if swim_idxs and login_idxs and min(login_idxs) < (last_swim := max(swim_idxs)):
-        moved = [it for i, it in enumerate(cleaned_setup) if i < last_swim and i in login_idxs]
-        rem = [it for i, it in enumerate(cleaned_setup) if not (i < last_swim and i in login_idxs)]
-        ins = max(i for i, it in enumerate(rem) if str(it.get("tool") or "").strip() == "switch_swimlane") + 1
-        cleaned_setup = rem[:ins] + moved + rem[ins:]
     plan.setup_tools = cleaned_setup
 
+    eff_declared = declared_tools if declared_tools is not None else allowed_setup_tools
     fixed_steps: list[SplitStep] = []
     for i, st in enumerate(plan.steps, start=1):
         sub_acts = [x.strip() for x in st.sub_actions if x.strip()]
@@ -388,11 +335,9 @@ def _normalize_plan(
         norm_tc = st.tool_call if isinstance(st.tool_call, dict) else None
         if norm_tc is not None:
             tc_name = str(norm_tc.get("tool") or "").strip().lower().replace("-", "_").replace(" ", "_")
-            if not tc_name or tc_name in _GUI_ACTION_TOOL_NAMES or (strip_mobile and tc_name in _MOBILE_ONLY_SETUP_TOOLS):
+            is_declared = eff_declared is not None and tc_name in eff_declared
+            if not tc_name or (not is_declared and tc_name in _GUI_ACTION_TOOL_NAMES):
                 norm_tc = None
-            elif tc_name == "switch_swimlane":
-                tc_args = norm_tc.get("args") if isinstance(norm_tc.get("args"), dict) else {}
-                norm_tc = {**norm_tc, "args": normalize_swimlane_args(tc_args, meta_env=plan.meta.env, meta_swimlane=plan.meta.swimlane)}
         if not (action_clean := st.action.strip()) and not norm_tc:
             raise ValueError(f"Schema validation failed:\n- steps[{i - 1}].action: must be a non-empty string")
         fixed_steps.append(SplitStep(
@@ -436,11 +381,12 @@ async def _emit_split_progress(
 
 
 async def _call_splitter_with_repair(
-    *, sys_prompt: str, user_content: str, raw_goal: str, default_meta: SplitMeta | None, ensure_login: bool,
+    *, sys_prompt: str, user_content: str, raw_goal: str, default_meta: SplitMeta | None,
     platform: str, resolved_base: str, resolved_key: str, resolved_model: str, dialect: str, slot_id: int | None,
     initial_reasoning: str, initial_max_tokens: int, client: httpx.AsyncClient | None, timeout_s: float,
     max_repair_rounds: int, error_prefix: str, package_name: str = "", app_mode: str = "auto",
     stateful_kv: bool = False, allowed_setup_tools: frozenset[str] | None = None,
+    declared_tools: frozenset[str] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     is_replan = error_prefix.strip().lower() == "replan"
@@ -468,8 +414,9 @@ async def _call_splitter_with_repair(
     result = await _sllm.call_structured_json_with_repair(
         base_messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_content}],
         validator=lambda obj: _normalize_plan(
-            obj, default_meta, raw_goal=raw_goal, ensure_login=ensure_login, platform=platform,
+            obj, default_meta, raw_goal=raw_goal, platform=platform,
             package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed_setup_tools,
+            declared_tools=declared_tools,
         ),
         base_url=resolved_base, api_key=resolved_key, model=resolved_model, dialect=dialect, slot_id=slot_id,
         initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
@@ -496,6 +443,7 @@ async def split_case_intent(
     client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
+    declared_tools: Sequence[ToolSpec] = (),
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     t0, text = time.perf_counter(), raw_goal.strip()
@@ -508,6 +456,8 @@ async def split_case_intent(
         package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
     )
     allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
+    all_decl_specs = (*setup_tools, *declared_tools)
+    declared = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in all_decl_specs) if all_decl_specs else None
     exp_think = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL"))
     init_reason = exp_think or ("low" if (eff_chunk and len(text) >= 180) else "none")
     init_tokens = _sllm.recommended_max_tokens(6144 if eff_chunk else 4096, init_reason)
@@ -519,7 +469,7 @@ async def split_case_intent(
     if use_cache and cpath.is_file():
         with contextlib.suppress(Exception):
             if isinstance(cached := json.loads(cpath.read_text(encoding="utf-8")), dict):
-                plan = _normalize_plan(cached, default_meta, raw_goal=text, platform=platform, package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed)
+                plan = _normalize_plan(cached, default_meta, raw_goal=text, platform=platform, package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed, declared_tools=declared)
                 if missing := plan_hint(text, plan):
                     hint = missing
                     raise ValueError("Incomplete cached plan")
@@ -533,11 +483,11 @@ async def split_case_intent(
     for _ in range(2):
         plan = await _call_splitter_with_repair(
             sys_prompt=sys_prompt, user_content=text + _format_meta_hint(default_meta) + hint, raw_goal=text,
-            default_meta=default_meta, ensure_login=True, platform=platform, package_name=package_name, app_mode=app_mode,
+            default_meta=default_meta, platform=platform, package_name=package_name, app_mode=app_mode,
             resolved_base=rb, resolved_key=rk, resolved_model=rm, dialect=dialect, slot_id=slot_id,
             initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
             max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
-            allowed_setup_tools=allowed, on_progress=on_progress,
+            allowed_setup_tools=allowed, declared_tools=declared, on_progress=on_progress,
         )
         if not (hint := plan_hint(text, plan)):
             break
@@ -558,11 +508,12 @@ async def split_case_intent(
 
 async def replan_case_intent(
     raw_goal: str, *, replan_reason: str, execution_context: str = "", default_meta: SplitMeta | None = None,
-    already_ran_login: bool = False, base_url: str | None = None, api_key: str | None = None, model: str | None = None,
+    base_url: str | None = None, api_key: str | None = None, model: str | None = None,
     dialect: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto", slot_id: int | None = None,
     client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
+    declared_tools: Sequence[ToolSpec] = (),
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
@@ -573,16 +524,18 @@ async def replan_case_intent(
         f"[Execution Context]\n{execution_context.strip() or '(no execution history yet)'}{_format_meta_hint(default_meta)}{plan_hint(text, recovery=True)}"
     )
     allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
+    all_decl_specs = (*setup_tools, *declared_tools)
+    declared = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in all_decl_specs) if all_decl_specs else None
     init_reason = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL")) or "none"
     return await _call_splitter_with_repair(
         sys_prompt=_build_splitter_system_prompt(
             base_prompt=REPLAN_SYSTEM_PROMPT, chunk_steps=chunk_steps, platform=platform,
             package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
         ),
-        user_content=user_content, raw_goal=text, default_meta=default_meta, ensure_login=not already_ran_login,
+        user_content=user_content, raw_goal=text, default_meta=default_meta,
         platform=platform, package_name=package_name, app_mode=app_mode, resolved_base=rb, resolved_key=rk, resolved_model=rm,
         dialect=dialect, slot_id=slot_id, initial_reasoning=init_reason,
         initial_max_tokens=_sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason),
         client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
-        stateful_kv=stateful_kv, allowed_setup_tools=allowed, on_progress=on_progress,
+        stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, on_progress=on_progress,
     )

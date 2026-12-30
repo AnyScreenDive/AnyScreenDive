@@ -12,6 +12,13 @@ const STATUS_ZH: Record<string, string> = {
   pass: "通过", fail: "失败", impossible: "无法判定", inconclusive: "无法判定",
   skipped: "已重规划", timeout: "超时", max_steps: "达步数上限", error: "异常",
 };
+const STATUS_EN: Record<string, string> = {
+  pass: "Pass", fail: "Fail", impossible: "Inconclusive", inconclusive: "Inconclusive",
+  skipped: "Replanned", timeout: "Timeout", max_steps: "Max steps", error: "Error",
+};
+const isEn = () => !(typeof document !== "undefined" ? (document.documentElement.lang || "zh-CN") : "zh-CN").toLowerCase().startsWith("zh");
+const L = (en: string, zh: string) => (isEn() ? en : zh);
+const STATUS_LABEL = (key: string) => (isEn() ? STATUS_EN[key] : STATUS_ZH[key]) ?? key;
 const bannerHtml = (cls: string, tag: string, txt: string, title = txt, meta = "", jump = "") =>
   `<div class="slim-banner ${cls}"><span class="pill b">${tag}</span><span class="trunc f1" title="${esc(title)}">${esc(txt)}</span>${meta}${jump}</div>`;
 
@@ -22,9 +29,9 @@ export function renderLedger(): void {
   const trs = rows.map((e: Rec) => {
     const fp = String(e.framePath ?? e.frame_path ?? "").trim();
     const cell = fp ? `<a href="${esc(relUrl(fp))}" target="_blank" rel="noopener">${esc(fp)}</a>` : "—";
-    return `<tr><td class="tnum">S${String(Number(e.stageIndex ?? e.stage_index ?? 0)).padStart(2, "0")}</td><td class="ledger-key">${esc(e.key)}</td><td class="tnum ledger-val">${esc(e.value)}</td><td>${e.source === "tool" ? "工具输出" : "模型视觉"}</td><td>${cell}</td></tr>`;
+    return `<tr><td class="tnum">S${String(Number(e.stageIndex ?? e.stage_index ?? 0)).padStart(2, "0")}</td><td class="ledger-key">${esc(e.key)}</td><td class="tnum ledger-val">${esc(e.value)}</td><td>${e.source === "tool" ? L("Tool output", "工具输出") : L("Vision", "模型视觉")}</td><td>${cell}</td></tr>`;
   }).join("");
-  slot.innerHTML = `<details class="forensics-box ledger-panel"><summary>跨页账本核对（${rows.length} 条记录）</summary><div class="ledger-scroll"><table class="ledger-table"><thead><tr><th>阶段</th><th>字段</th><th>记录值</th><th>来源</th><th>参考帧</th></tr></thead><tbody>${trs}</tbody></table></div></details>`;
+  slot.innerHTML = `<details class="forensics-box ledger-panel"><summary>${L(`Cross-stage ledger (${rows.length})`, `跨页账本核对（${rows.length} 条记录）`)}</summary><div class="ledger-scroll"><table class="ledger-table"><thead><tr><th>${L("Stage", "阶段")}</th><th>${L("Key", "字段")}</th><th>${L("Value", "记录值")}</th><th>${L("Source", "来源")}</th><th>${L("Frame", "参考帧")}</th></tr></thead><tbody>${trs}</tbody></table></div></details>`;
 }
 
 export function renderBanners(): void {
@@ -70,21 +77,27 @@ export function renderTopbar(): void {
   setText("runTitle", M.title || M.run_id || "");
   const vp = $("verdictPill");
   if (vp) {
-    const passLbl = M.retried_passed_count > 0 ? `✓ 全部通过（含 ${M.retried_passed_count} 项补跑）` : M.overridden_count > 0 ? "✓ 全部通过（含 Pi 复核改判）" : M.confirmed_pass_count > 0 ? "✓ 全部通过（Pi 复核确认）" : "✓ 全部通过";
+    const passLbl = M.retried_passed_count > 0
+      ? L(`✓ All passed (${M.retried_passed_count} retried)`, `✓ 全部通过（含 ${M.retried_passed_count} 项补跑）`)
+      : M.overridden_count > 0
+        ? L("✓ All passed (Pi override)", "✓ 全部通过（含 Pi 复核改判）")
+        : M.confirmed_pass_count > 0
+          ? L("✓ All passed (Pi confirmed)", "✓ 全部通过（Pi 复核确认）")
+          : L("✓ All passed", "✓ 全部通过");
     const [cls, txt] = M.outcome === "inconclusive"
-      ? ["is-inconclusive", M.inconclusive_count > 0 ? `? INCONCLUSIVE · 无法判定 (${M.inconclusive_count})` : "? INCONCLUSIVE · 无法判定"]
+      ? ["is-inconclusive", M.inconclusive_count > 0 ? L(`? INCONCLUSIVE (${M.inconclusive_count})`, `? INCONCLUSIVE · 无法判定 (${M.inconclusive_count})`) : L("? INCONCLUSIVE", "? INCONCLUSIVE · 无法判定")]
       : M.failed_assertions > 0 || !M.ok
-        ? ["is-fail", M.failed_assertions > 0 ? `✕ 未通过 · ${M.failed_assertions} 项失败` : "✕ 未通过"]
+        ? ["is-fail", M.failed_assertions > 0 ? L(`✕ Failed · ${M.failed_assertions}`, `✕ 未通过 · ${M.failed_assertions} 项失败`) : L("✕ Failed", "✕ 未通过")]
         : ["is-pass", passLbl];
     vp.className = `verdict-pill ${cls}`;
     vp.textContent = txt;
   }
   setText("topStats", [
-    `${M.passed_assertions || 0}/${M.total_assertions || 0} 断言`,
-    `${M.passed_stages || 0}/${M.total_stages || 0} 阶段`,
+    L(`${M.passed_assertions || 0}/${M.total_assertions || 0} assertions`, `${M.passed_assertions || 0}/${M.total_assertions || 0} 断言`),
+    L(`${M.passed_stages || 0}/${M.total_stages || 0} stages`, `${M.passed_stages || 0}/${M.total_stages || 0} 阶段`),
     `${((M.wall_ms || 0) / 1000).toFixed(1)}s`,
-    ...(M.has_write_action ? ["含写操作"] : []),
-    ...(M.segments?.length ? [`${M.segments.length + 1} 段合并`] : []),
+    ...(M.has_write_action ? [L("mutating", "含写操作")] : []),
+    ...(M.segments?.length ? [L(`${M.segments.length + 1} segments`, `${M.segments.length + 1} 段合并`)] : []),
     ...(M.total_tokens > 0 ? [`${Number(M.total_tokens).toLocaleString()} tok`] : []),
   ].join(" · "));
   const fj = $("failJumper");
@@ -94,7 +107,7 @@ export function renderTopbar(): void {
       const idx = Math.max(0, FAILED_ASSERTIONS.findIndex((a) => a.id === state.activeAssertionId));
       const onlyInc = FAILED_ASSERTIONS.every((a) => !!a.inconclusive);
       fj.classList.toggle("is-inconclusive", onlyInc);
-      fj.textContent = `${onlyInc ? "下一处无法判定" : "下一处失败"} (${idx + 1}/${FAILED_ASSERTIONS.length}) →`;
+      fj.textContent = `${onlyInc ? L("Next inconclusive", "下一处无法判定") : L("Next failure", "下一处失败")} (${idx + 1}/${FAILED_ASSERTIONS.length}) →`;
     }
   }
   setText("themeBtn", state.theme === "dark" ? "☀" : "☾");
@@ -286,7 +299,7 @@ export function renderDrawer(): void {
   });
 
   const titleTxt = String(st.goal || st.title || "").replace(/\s+/g, " ").trim();
-  const stLbl = st.status_label || STATUS_ZH[st.status] || st.status;
+  const stLbl = st.status_label || STATUS_LABEL(st.status);
   const segTag = (st.segment_index || 1) > 1 ? `续段 ${st.segment_index}${st.segment_label ? ` · ${st.segment_label}` : ""} · ` : "";
   setText("stageHeadlineTxt", titleTxt && titleTxt !== `阶段 ${st.index}` ? `${segTag}阶段 ${st.index} · ${stLbl} · ${titleTxt}` : `${segTag}阶段 ${st.index} · ${stLbl}`);
   setText("stageHeadlineMeta", `${st.passed_assertions}/${st.total_assertions} 断言 · ${(st.elapsed_ms / 1000).toFixed(1)}s${st.pi_review?.disposition === "confirm_pass" && !st.pi_review.retry_run_id ? " · 已复核" : ""}`);

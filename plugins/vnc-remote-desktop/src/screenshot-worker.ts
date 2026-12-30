@@ -3,7 +3,7 @@ import PQueue from "p-queue";
 import sharp, { type OverlayOptions } from "sharp";
 
 const MAX_PENDING_TILES = 600;
-const MAX_PENDING_BYTES = 4 * 1024 * 1024;
+const MAX_PENDING_BYTES = 16 * 1024 * 1024;
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 export type WorkerTile =
@@ -44,6 +44,7 @@ let pendingTiles: WorkerTile[] = [];
 let pendingBytes = 0;
 let activeRefreshTiles: WorkerTile[] | null = null;
 let activeRefreshBytes = 0;
+let logOverflowed = false;
 
 function fillRgbaBuffer(width: number, height: number, r: number, g: number, b: number, a = 255): Buffer {
   const count = width * height;
@@ -188,14 +189,13 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
     pendingBytes = 0;
     activeRefreshTiles = null;
     activeRefreshBytes = 0;
+    logOverflowed = false;
     return;
   }
 
   if (msg.type === "tile") {
     if (canvasW <= 0 || canvasH <= 0) return;
     const size = estimateTileBytes(msg.tile);
-    pendingTiles.push(msg.tile);
-    pendingBytes += size;
 
     // Track full REFRESH batches so completed refreshes discard stale prior tiles without decoding them.
     if (msg.isRefresh && msg.tile.kind !== "copy-rect") {
@@ -210,6 +210,8 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         pendingBytes = activeRefreshBytes;
         activeRefreshTiles = null;
         activeRefreshBytes = 0;
+        canvas = null;
+        logOverflowed = false;
         return;
       }
     } else if (activeRefreshTiles !== null) {
@@ -217,10 +219,18 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
       activeRefreshBytes = 0;
     }
 
+    if (logOverflowed) return;
+    pendingTiles.push(msg.tile);
+    pendingBytes += size;
+
+    // Avoid running sharp.composite during live streaming when no /screenshot request is pending;
+    // cap TileLog memory and request a fresh full REFRESH lazily if /screenshot is ever called.
     if (pendingTiles.length > MAX_PENDING_TILES || pendingBytes > MAX_PENDING_BYTES) {
+      pendingTiles = [];
+      pendingBytes = 0;
       activeRefreshTiles = null;
       activeRefreshBytes = 0;
-      await flushPendingTiles();
+      logOverflowed = true;
     }
     return;
   }
@@ -262,6 +272,14 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         } satisfies WorkerResponse);
         return;
       }
+      if (logOverflowed) {
+        port.postMessage({
+          type: "error",
+          requestId: msg.requestId,
+          error: "TILE_LOG_OVERFLOW",
+        } satisfies WorkerResponse);
+        return;
+      }
       await flushPendingTiles();
       if (!canvas) {
         throw new Error("Framebuffer canvas unavailable");
@@ -298,11 +316,24 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
     pendingBytes = 0;
     activeRefreshTiles = null;
     activeRefreshBytes = 0;
+    logOverflowed = false;
     queue.clear();
     port.close();
   }
 }
 
 port.on("message", (msg: WorkerRequest) => {
-  void queue.add(() => handleMessage(msg));
+  void queue.add(() =>
+    handleMessage(msg).catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error(`[screenshot-worker] failed handling ${msg.type}: ${detail}`);
+      if ("requestId" in msg) {
+        port.postMessage({
+          type: "error",
+          requestId: msg.requestId,
+          error: detail,
+        } satisfies WorkerResponse);
+      }
+    }),
+  );
 });

@@ -184,6 +184,7 @@ export function ToolCategoryIcon({ category, toolName }: { category: ToolCallCat
 export const ToolCallCard = memo(function ToolCallCard({
   item, deviceKind, isTurnActive, isLatestRun = false, isMergedSubRun,
 }: { item: SwiftToolCallItem; deviceKind?: "mobile" | "browser" | "desktop"; isTurnActive?: boolean; isLatestRun?: boolean; isMergedSubRun?: boolean }) {
+  const { pick } = useChatLang();
   const transport = useHostTransport();
   const isMerged = useMemo(() => Boolean(isMergedSubRun || describeMergedSubRun(item)), [isMergedSubRun, item]);
   const isUnmergedErr = item.status === "error" && !isMerged;
@@ -251,7 +252,6 @@ export const ToolCallCard = memo(function ToolCallCard({
     );
   }
 
-  const { pick } = useChatLang();
   const category = inferToolCategory(item.toolName ?? "", item.category);
   const label = item.toolName === "ask_user"
     ? (item.status === "running" ? pick("Awaiting user input", "等待用户确认") : item.status === "done" ? pick("User confirmed", "已确认需求") : pick("User input failed", "用户确认失败"))

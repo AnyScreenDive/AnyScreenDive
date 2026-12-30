@@ -1,4 +1,4 @@
-import { toJsonSchema } from "@anyscreendive/protocol";
+import { OspPluginError, toJsonSchema } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { ChromeCdpSession } from "./cdp-session.ts";
 import {
@@ -190,14 +190,33 @@ export function getChromeToolkitManifest() {
   };
 }
 
+const STATEFUL_TOOLS = new Set([
+  "navigate",
+  "switch_tab",
+  "set_http_mock",
+  "clear_http_mock",
+  "set_cookies",
+  "set_headers",
+]);
+
 export async function executeChromeTool(
   session: ChromeCdpSession,
   toolName: string,
   rawArgs: Record<string, unknown>,
   signal?: AbortSignal,
+  expectedGeneration?: number,
+  screenSize?: { readonly width: number; readonly height: number },
 ): Promise<ChromeToolExecutionResult> {
   if (signal?.aborted) {
     return { ok: false, summary: `${toolName} aborted`, error: "TOOL_ABORTED", fatal: false };
+  }
+  if (expectedGeneration !== undefined && STATEFUL_TOOLS.has(toolName) && expectedGeneration !== session.currentGeneration) {
+    throw new OspPluginError({
+      status: 409,
+      errorCode: "STALE_TARGET_GENERATION",
+      message: `Expected generation ${expectedGeneration}, active is ${session.currentGeneration}`,
+      generation: session.currentGeneration,
+    });
   }
   try {
     switch (toolName) {
@@ -271,6 +290,7 @@ export async function executeChromeTool(
           radius: parsed.data.radius,
           limit: parsed.data.limit,
           coordSpace: parsed.data.coordSpace,
+          screenSize,
         });
         return {
           ok: true,

@@ -10,6 +10,8 @@ import {
   parseAdbDevices,
   parseWirelessInstanceInput,
 } from "../src/adb.ts";
+import { DEFAULT_SCRCPY_SERVER_SHA256, isValidScrcpyJar } from "../src/scrcpy-stream.ts";
+import { parseResolvedActivity } from "../src/tools.ts";
 
 test("parseAdbDevices supports macOS, Linux, Windows WinUSB (no usb: token), wireless, and emulator", () => {
   const output = [
@@ -20,12 +22,12 @@ test("parseAdbDevices supports macOS, Linux, Windows WinUSB (no usb: token), wir
     "LINDEV4455             unauthorized transport_id:3",
     "198.51.100.20:5555    device product:qcom model:Test_Phone transport_id:4",
     "emulator-5554          device model:sdk_gphone64 transport_id:5",
-    "DUP_SERIAL             device transport_id:6",
+    "DUP_SERIAL             offline transport_id:6",
     "DUP_SERIAL             device transport_id:7",
   ].join("\n");
 
   const devices = parseAdbDevices(output);
-  assert.equal(devices.length, 5);
+  assert.equal(devices.length, 6);
   assert.deepEqual(devices[0], {
     serial: "R5CT123456A",
     kind: "usb",
@@ -40,6 +42,9 @@ test("parseAdbDevices supports macOS, Linux, Windows WinUSB (no usb: token), wir
   assert.equal(devices[2]?.isReady, false);
   assert.equal(devices[3]?.kind, "wireless");
   assert.equal(devices[4]?.kind, "emulator");
+  assert.equal(devices[5]?.serial, "DUP_SERIAL");
+  assert.equal(devices[5]?.state, "device");
+  assert.equal(devices[5]?.transportId, "7");
 });
 
 test("wireless ADB config validation matches OSP instanceConfigSchema and rejects invalid hosts/ports", () => {
@@ -83,4 +88,21 @@ test("classifyAdbSerial, isLoopbackHostname, and classifyAdbConnectOutput", () =
   });
   assert.deepEqual(classifyAdbConnectOutput(0, "device offline"), { kind: "offline" });
   assert.equal(classifyAdbConnectOutput(1, "failed to connect").kind, "failed");
+});
+
+test("isValidScrcpyJar and parseResolvedActivity enforce integrity and avoid monkey fallback", () => {
+  assert.equal(isValidScrcpyJar(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0])), false);
+  const fakeZip = new Uint8Array(12_000);
+  fakeZip.set([0x50, 0x4b, 0x03, 0x04], 0);
+  assert.equal(isValidScrcpyJar(fakeZip), true);
+  assert.equal(isValidScrcpyJar(fakeZip, DEFAULT_SCRCPY_SERVER_SHA256), false);
+
+  const nonZip = new Uint8Array(12_000);
+  assert.equal(isValidScrcpyJar(nonZip), false);
+
+  assert.equal(
+    parseResolvedActivity("priority=0 preferredOrder=0 match=0x108000\ncom.android.settings/.Settings\n"),
+    "com.android.settings/.Settings",
+  );
+  assert.equal(parseResolvedActivity("No activity found"), null);
 });

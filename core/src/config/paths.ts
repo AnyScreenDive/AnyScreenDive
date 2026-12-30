@@ -96,7 +96,8 @@ export async function ensureCoreDirs(paths: CorePaths): Promise<void> {
 }
 
 export function resolveRepoRoot(fromMetaUrl: string = import.meta.url): string {
-  let cursor = path.dirname(fileURLToPath(fromMetaUrl));
+  const startDir = path.dirname(fileURLToPath(fromMetaUrl));
+  let cursor = startDir;
   for (let i = 0; i < 6; i += 1) {
     if (existsSync(path.join(cursor, "packages", "protocol")) && existsSync(path.join(cursor, "plugins"))) {
       return cursor;
@@ -105,7 +106,14 @@ export function resolveRepoRoot(fromMetaUrl: string = import.meta.url): string {
     if (parent === cursor) break;
     cursor = parent;
   }
-  return path.resolve(path.dirname(fileURLToPath(fromMetaUrl)), "..", "..", "..");
+  // Bundled core/dist/core.mjs sits 2 levels below repo root, not 3.
+  if (path.basename(startDir) === "dist" && path.basename(path.dirname(startDir)) === "core") {
+    return path.resolve(startDir, "..", "..");
+  }
+  if (path.basename(startDir) === "core") {
+    return path.resolve(startDir, "..");
+  }
+  return path.resolve(startDir, "..", "..", "..");
 }
 
 export function readBundledCoreVersion(repoRoot = resolveRepoRoot()): {

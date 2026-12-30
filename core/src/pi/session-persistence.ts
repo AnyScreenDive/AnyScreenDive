@@ -18,6 +18,7 @@ import {
   type RunCard,
 } from "@anyscreendive/protocol";
 import writeFileAtomic from "write-file-atomic";
+import { getSharedGlobalSessionIndex } from "./global-session-index.ts";
 import type { AskUserRequest } from "./pure-ask-user.ts";
 
 const MEDIA_PREFIX = "chat-media";
@@ -87,6 +88,7 @@ export interface PiSessionUIProjection {
   pendingQuestion: AskUserRequest | null;
   followUpQueue: FollowUpQueueItem[];
   contextWindowState: ContextWindowState | null;
+  jsonlPath?: string | null;
   updatedAtMs: number;
 }
 
@@ -170,7 +172,8 @@ export async function writeUiProjectionAtomic(
     schemaVersion: 2,
     updatedAtMs: projection.updatedAtMs || Date.now(),
   };
-  await writeFileAtomic(targetPath, JSON.stringify(payload, null, 2), { encoding: "utf8" });
+  await writeFileAtomic(targetPath, JSON.stringify(payload), { encoding: "utf8" });
+  getSharedGlobalSessionIndex(sessionDir).invalidate(projection.sessionId);
   return targetPath;
 }
 
@@ -191,54 +194,44 @@ export async function readUiProjection(
 }
 
 export async function listSessionSummaries(sessionDir: string): Promise<SessionSummaryItem[]> {
-  let names: string[];
-  try {
-    names = await readdir(sessionDir);
-  } catch {
-    return [];
-  }
-  const summaries: SessionSummaryItem[] = [];
-  for (const name of names) {
-    if (!name.endsWith(PROJ_SUFFIX)) continue;
-    const sessionId = name.slice(0, -PROJ_SUFFIX.length);
-    if (!isValidSessionId(sessionId)) continue;
-    const proj = await readUiProjection(sessionDir, sessionId);
-    if (!proj) continue;
-    const firstUser = proj.messages.find((m) => m.role === "user" && typeof m.text === "string" && m.text.trim());
-    const title = (proj.title || (typeof firstUser?.text === "string" ? firstUser.text : "") || sessionId).trim().slice(0, 80);
-    const createdAtMs =
-      proj.messages[0]?.createdAtMs ??
-      (proj.messages[0]?.createdAt ? Date.parse(proj.messages[0].createdAt) : proj.updatedAtMs);
-    summaries.push({
-      sessionId,
-      title,
-      createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : proj.updatedAtMs,
-      updatedAtMs: proj.updatedAtMs,
-      messageCount: proj.messages.length,
-      modelId: proj.modelId ?? "",
-      thinkingLevel: proj.thinkingLevel ?? "high",
-    });
-  }
-  return summaries.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  const targetDir = path.resolve(sessionDir);
+  const all = await getSharedGlobalSessionIndex(sessionDir).scan();
+  return all
+    .filter((item) => path.resolve(item.sessionDir) === targetDir)
+    .map((item) => ({
+      sessionId: item.sessionId,
+      title: item.title,
+      createdAtMs: item.createdAtMs,
+      updatedAtMs: item.updatedAtMs,
+      messageCount: item.messageCount,
+      modelId: item.modelId,
+      thinkingLevel: item.thinkingLevel,
+    }))
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 }
 
 /**
- * Deletes a session's `.ui.json`, `.jsonl` primary log(s), and any linked `chat-media/<sessionId>/` folder.
+ * Deletes a session's `.ui.json`, `.jsonl` primary log(s) (including Pi UUID `jsonlPath`),
+ * and any linked `chat-media/<sessionId>/` folder.
  */
 export async function deleteSessionArtifacts(opts: {
   sessionDir: string;
   mediaRoot: string;
   sessionId: string;
+  jsonlPath?: string | null;
 }): Promise<{ removedFiles: string[]; removedMediaDir: string | null }> {
   if (!isValidSessionId(opts.sessionId)) {
     throw new Error(`Invalid sessionId: ${opts.sessionId}`);
   }
+  const existingProj = await readUiProjection(opts.sessionDir, opts.sessionId);
+  const linkedJsonl = opts.jsonlPath ?? existingProj?.jsonlPath ?? null;
   const removedFiles: string[] = [];
   const candidates = [
     path.join(opts.sessionDir, `${opts.sessionId}${PROJ_SUFFIX}`),
     path.join(opts.sessionDir, `${opts.sessionId}.jsonl`),
+    ...(linkedJsonl ? [linkedJsonl] : []),
   ];
-  for (const file of candidates) {
+  for (const file of new Set(candidates)) {
     if (!isPathInsideDir(file, opts.sessionDir)) continue;
     try {
       await unlink(file);
@@ -279,6 +272,7 @@ export async function deleteSessionArtifacts(opts: {
       // ignore missing media folder
     }
   }
+  getSharedGlobalSessionIndex(opts.sessionDir).invalidate(opts.sessionId);
   return { removedFiles, removedMediaDir };
 }
 

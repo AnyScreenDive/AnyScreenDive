@@ -17,6 +17,7 @@ export function SkillCenter() {
     skills: { installed, skills: builtin, importDirs },
     devices,
     refreshSkills,
+    requestSkillInsert,
     addToast,
     navigate,
   } = useWorkbenchStore();
@@ -42,6 +43,12 @@ export function SkillCenter() {
   };
 
   const handleUseSkill = async (skillName: string) => {
+    const target = devices.find((d) => d.state !== "offline") ?? devices[0];
+    if (target) {
+      requestSkillInsert(skillName);
+      navigate({ page: "device", pluginId: target.pluginId, deviceId: target.id });
+      return;
+    }
     const token = `/skill:${skillName} `;
     const copied = await navigator.clipboard.writeText(token).then(
       () => true,
@@ -53,10 +60,6 @@ export function SkillCenter() {
         ? t("skillsCenter.useCopiedOpening", { name: skillName })
         : t("skillsCenter.useFallback", { name: skillName }),
     );
-    const target = devices.find((d) => d.state !== "offline") ?? devices[0];
-    if (target) {
-      navigate({ page: "device", pluginId: target.pluginId, deviceId: target.id });
-    }
   };
 
   const handleAddLocalDir = async (e: FormEvent) => {
@@ -121,14 +124,6 @@ export function SkillCenter() {
           <section>
             <div className="wb-section-head">
               <h2 className="wb-section-title">{t("skillsCenter.installedSection")}</h2>
-              <button
-                type="button"
-                className="ml-auto wb-pill-btn is-compact"
-                onClick={() => setImportOpen((v) => !v)}
-              >
-                <FolderPlus size={12.5} />
-                <span>{t("skillsCenter.localImport")}</span>
-              </button>
             </div>
             {importOpen && (
               <form className="wb-card p-3 mb-2.5 flex gap-2 items-center" onSubmit={(e) => void handleAddLocalDir(e)}>
@@ -182,7 +177,9 @@ export function SkillCenter() {
                       <div className="wb-row-title-line">
                         <span className="wb-row-title">{skill.name}</span>
                         {skill.version && (
-                          <span className="text-[11px] text-wb-muted wb-mono shrink-0">v{skill.version}</span>
+                          <span className="text-[11px] text-wb-muted wb-mono shrink-0">
+                            {/^\d/.test(skill.version) ? `v${skill.version}` : skill.version}
+                          </span>
                         )}
                         <span className="wb-badge is-accent">
                           {skill.source === "local" ? t("skillsCenter.sourceLocal") : t("skillsCenter.sourceInstalled")}
@@ -240,11 +237,19 @@ export function SkillCenter() {
             )}
           </section>
 
-          {importDirs.length > 0 && (
-            <section>
-              <div className="wb-section-head">
-                <h2 className="wb-section-title">{t("skillsCenter.localDirsSection")}</h2>
-              </div>
+          <section>
+            <div className="wb-section-head">
+              <h2 className="wb-section-title">{t("skillsCenter.localDirsSection")}</h2>
+              <button
+                type="button"
+                className="ml-auto wb-pill-btn is-compact"
+                onClick={() => setImportOpen((v) => !v)}
+              >
+                <FolderPlus size={12.5} />
+                <span>{t("skillsCenter.localImport")}</span>
+              </button>
+            </div>
+            {importDirs.length > 0 && (
               <div className="wb-card">
                 {importDirs.map((dir) => (
                   <div key={dir} className="wb-row">
@@ -264,8 +269,8 @@ export function SkillCenter() {
                   </div>
                 ))}
               </div>
-            </section>
-          )}
+            )}
+          </section>
 
           {builtin.length > 0 && (
             <section>

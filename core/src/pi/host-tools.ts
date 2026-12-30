@@ -28,7 +28,7 @@ import {
   type AskUserRequest,
   type AskUserRuntimeState,
 } from "./pure-ask-user.ts";
-import { formatSkydiveResultSummary, truncateUtf8 } from "./pure-output-trim.ts";
+import { formatBridgedToolResultContent, formatSkydiveResultSummary } from "./pure-output-trim.ts";
 
 export interface HostToolDefinition {
   readonly name: string;
@@ -129,11 +129,13 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
       }
       const { prompt, maxWallSec, maxSteps, hasWriteAction, noSidecarAudit } = parsed.data;
       const defaults = ctx.getDefaultSkydiveConfig();
+      const rawGen = ctx.getGeneration?.();
+      const targetGeneration = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
       const result = await ctx.runSkydive(
         {
           ...defaults,
           prompt,
-          targetGeneration: ctx.getGeneration?.(),
+          targetGeneration,
           maxWallSec,
           maxSteps,
           hasWriteAction: Boolean(hasWriteAction),
@@ -301,7 +303,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const PRIMITIVE_PARAM_TYPES = new Set(["string", "number", "integer", "boolean"]);
+
 function normalizePropertySchema(value: unknown): Record<string, unknown> {
+  if (typeof value === "string" && PRIMITIVE_PARAM_TYPES.has(value.trim().toLowerCase())) {
+    return { type: value.trim().toLowerCase() };
+  }
   if (!isPlainObject(value)) return { type: "string" };
   const obj = { ...value };
   if (obj.type === "array" && !obj.items) obj.items = { type: "object" };
@@ -358,32 +365,48 @@ function buildSingleBridgedTool(
     label: `${toolkitId}.${spec.name}`,
     description: `${spec.description}${metaSuffix}`,
     parameters: normalizeToolParametersSchema(spec.params),
-    execute: async (_callId, params, signal) => {
+    execute: async (callId, params, signal, onUpdate) => {
       if (!readOnly) ctx.onWriteActionLatched?.();
-      const response = await ctx.toolDispatcher.dispatch({
-        port: ctx.port,
-        deviceId: ctx.deviceId,
-        toolkitId,
-        toolName: spec.name,
-        spec: { timeoutMs, readOnly, idempotent },
-        req: {
-          args: params ?? {},
-          generation: ctx.getGeneration?.(),
-        },
-        signal,
-      });
-      const text = truncateUtf8(
-        response.summary || JSON.stringify(response),
-      );
-      return makeTextReply(text, {
-        ok: response.ok,
+      const rawGen = ctx.getGeneration?.();
+      const gen = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
+      const req = {
+        args: params ?? {},
+        ...(gen !== undefined ? { generation: gen, expectedGeneration: gen } : {}),
+      };
+      const onProgress = onUpdate
+        ? (ev: { text: string; percent?: number; phase?: string }) => {
+            onUpdate({
+              content: [{ type: "text", text: ev.text }],
+              details: {
+                callId,
+                text: ev.text,
+                ...(ev.percent !== undefined ? { percent: ev.percent } : {}),
+                ...(ev.phase ? { phase: ev.phase } : {}),
+              },
+            });
+          }
+        : undefined;
+      const response = onProgress
+        ? await ctx.port.callTool(ctx.deviceId, toolkitId, spec.name, req, {
+            signal,
+            timeoutMs,
+            onProgress,
+          })
+        : await ctx.toolDispatcher.dispatch({
+            port: ctx.port,
+            deviceId: ctx.deviceId,
+            toolkitId,
+            toolName: spec.name,
+            spec: { timeoutMs, readOnly, idempotent },
+            req,
+            signal,
+          });
+      return formatBridgedToolResultContent(response, {
         toolkitId,
         toolName: spec.name,
         readOnly,
         idempotent,
         timeoutMs,
-        ...(response.data ? { data: response.data } : {}),
-        ...(response.error ? { error: response.error } : {}),
       });
     },
   });

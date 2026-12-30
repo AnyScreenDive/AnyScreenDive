@@ -9,6 +9,7 @@ import {
   textToKeySyms,
 } from "./keysym-map.ts";
 import {
+  assertRfbLength,
   ByteQueue,
   clampDesktopSize,
   coversFullFrame,
@@ -23,6 +24,8 @@ import {
   isLoopbackHost,
   MAX_RECT_DIM,
   MAX_RECT_PAYLOAD,
+  MAX_RFB_CUT_TEXT_LEN,
+  MAX_RFB_TEXT_LEN,
   parseExtendedDesktopSizeBody,
   PersistentZlibStreams,
   RFB_ENCODINGS,
@@ -149,10 +152,18 @@ export class RfbClient {
       resolveReady = resolve;
       rejectReady = reject;
     });
+    // Suppress unhandledRejection when connect() fails before any concurrent waiter calls waitUntilReady().
+    promise.catch(() => {});
     this.readyDeferred = { promise, resolve: resolveReady, reject: rejectReady };
 
     socket.setNoDelay(true);
-    socket.on("data", (chunk: Buffer) => this.queue.append(chunk));
+    socket.on("data", (chunk: Buffer) => {
+      try {
+        this.queue.append(chunk);
+      } catch (err) {
+        this.finishWithError(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
     socket.on("error", (err: Error) => this.finishWithError(err));
     socket.on("close", () => this.finishWithError(new Error("RFB socket closed")));
 
@@ -228,13 +239,21 @@ export class RfbClient {
     if (protoMinor === 3) {
       chosenSecurity = (await this.queue.readExact(4, signal)).readUInt32BE(0);
       if (chosenSecurity === RFB_SECURITY.INVALID) {
-        const reasonLen = (await this.queue.readExact(4, signal)).readUInt32BE(0);
+        const reasonLen = assertRfbLength(
+          "RFB rejection reason",
+          (await this.queue.readExact(4, signal)).readUInt32BE(0),
+          MAX_RFB_TEXT_LEN,
+        );
         throw new Error(`RFB rejected: ${(await this.queue.readExact(reasonLen, signal)).toString("utf8")}`);
       }
     } else {
       const count = (await this.queue.readExact(1, signal))[0]!;
       if (count === 0) {
-        const reasonLen = (await this.queue.readExact(4, signal)).readUInt32BE(0);
+        const reasonLen = assertRfbLength(
+          "RFB rejection reason",
+          (await this.queue.readExact(4, signal)).readUInt32BE(0),
+          MAX_RFB_TEXT_LEN,
+        );
         throw new Error(`RFB rejected: ${(await this.queue.readExact(reasonLen, signal)).toString("utf8")}`);
       }
       const types = await this.queue.readExact(count, signal);
@@ -259,7 +278,11 @@ export class RfbClient {
       if (result !== 0) {
         let reason = `SecurityResult=${result}`;
         if (protoMinor >= 8) {
-          const len = (await this.queue.readExact(4, signal)).readUInt32BE(0);
+          const len = assertRfbLength(
+            "RFB auth error reason",
+            (await this.queue.readExact(4, signal)).readUInt32BE(0),
+            MAX_RFB_TEXT_LEN,
+          );
           reason = (await this.queue.readExact(len, signal)).toString("utf8");
         }
         throw new Error(`RFB authentication failed: ${reason}`);
@@ -270,7 +293,7 @@ export class RfbClient {
     const serverInit = await this.queue.readExact(24, signal);
     const width = serverInit.readUInt16BE(0);
     const height = serverInit.readUInt16BE(2);
-    const nameLen = serverInit.readUInt32BE(20);
+    const nameLen = assertRfbLength("RFB desktop name", serverInit.readUInt32BE(20), MAX_RFB_TEXT_LEN);
     const desktopName = (await this.queue.readExact(nameLen, signal)).toString("utf8");
     if (width === 0 || height === 0 || width > MAX_RECT_DIM || height > MAX_RECT_DIM) {
       throw new Error(`Invalid RFB framebuffer size: ${width}x${height}`);
@@ -292,7 +315,11 @@ export class RfbClient {
         // Bell
       } else if (msgType === 3) {
         await this.queue.readExact(3, signal);
-        const len = (await this.queue.readExact(4, signal)).readUInt32BE(0);
+        const len = assertRfbLength(
+          "RFB cut text",
+          (await this.queue.readExact(4, signal)).readUInt32BE(0),
+          MAX_RFB_CUT_TEXT_LEN,
+        );
         this.opts.onCutText?.((await this.queue.readExact(len, signal)).toString("utf8"));
       } else {
         throw new Error(`Unsupported RFB server message type: ${msgType}`);
@@ -507,7 +534,7 @@ export class RfbClient {
       const bit = button === "middle" ? 1 << 1 : button === "right" ? 1 << 2 : 1;
       if (action === "down") this.buttonMask |= bit;
       else if (action === "up") this.buttonMask &= ~bit;
-      else if (action === "hover") this.buttonMask = 0;
+      // Preserve buttonMask on "move" and "hover" so stray hover events never cancel an active drag.
       const { x, y } = this.normToPixel(nx, ny);
       socket.write(encodePointerEvent(this.buttonMask, x, y));
     }, signal);

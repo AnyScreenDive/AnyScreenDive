@@ -7,6 +7,7 @@ import {
   type CreateInProcessPlugin,
   decodeBinaryKeyPacket,
   decodeBinaryScrollPacket,
+  decodeBinaryTextPacket,
   decodeBinaryTouchPacket,
   type DeviceDTO,
   type DeviceId,
@@ -104,6 +105,7 @@ const StoredInstancesFileSchema = z.object({
 
 const RECONNECT_BASE_MS = 500;
 const RECONNECT_MAX_MS = 8_000;
+const SCREENSHOT_IDLE_RELEASE_MS = 10_000;
 
 function makeInstanceId(name: string): DeviceId {
   const slug = name
@@ -140,7 +142,9 @@ class InstanceSession {
   private firstFramePromise: Promise<void> | null = null;
   private resolveFirstFrame: (() => void) | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
+  private connectionEpoch = 0;
   private disposed = false;
   private readonly ctx: InProcessPluginContext;
   private readonly readSecret: (id: string) => Promise<string | undefined>;
@@ -155,12 +159,43 @@ class InstanceSession {
     this.readSecret = readSecret;
     this.stream = new DirtyRectStream({
       onFrame: (packet) => {
-        for (const sink of this.sinks) sink.sendBinary(packet);
+        for (const sink of this.sinks) {
+          try {
+            sink.sendBinary(packet);
+          } catch (err) {
+            this.ctx.logger.warn(`[vnc:${record.id}] sink.sendBinary failed: ${String(err)}`);
+          }
+        }
       },
       onError: (err) => {
         this.ctx.logger.error(`[vnc:${record.id}] screenshot-worker error: ${err.message}`);
       },
+      onRequestFullRefresh: () => {
+        this.client?.requestRefresh(true);
+      },
     });
+  }
+
+  get isLeased(): boolean {
+    return this.leaseId !== null && Date.now() < this.leaseExpiresAtMs;
+  }
+
+  cancelIdleRelease(): void {
+    if (this.idleReleaseTimer !== null) {
+      clearTimeout(this.idleReleaseTimer);
+      this.idleReleaseTimer = null;
+    }
+  }
+
+  scheduleIdleRelease(): void {
+    this.cancelIdleRelease();
+    if (this.disposed || this.sinks.size > 0 || this.isLeased) return;
+    this.idleReleaseTimer = setTimeout(() => {
+      this.idleReleaseTimer = null;
+      if (this.disposed || this.sinks.size > 0 || this.isLeased) return;
+      void this.disconnectRfbOnly();
+    }, SCREENSHOT_IDLE_RELEASE_MS);
+    this.idleReleaseTimer.unref?.();
   }
 
   get isConnected(): boolean {
@@ -248,12 +283,14 @@ class InstanceSession {
       });
     }
     this.cancelReconnect();
+    this.cancelIdleRelease();
     if (this.client?.isReady) return this.client;
     if (this.connectPromise) {
       const client = await this.connectPromise;
       await client.waitUntilReady(READY_WAIT_TIMEOUT_MS, signal);
       return client;
     }
+    const connEpoch = ++this.connectionEpoch;
     const promise = (async () => {
       const password = await this.resolvePassword();
       this.firstFramePromise = new Promise<void>((resolve) => {
@@ -269,9 +306,11 @@ class InstanceSession {
         securityHint: this.record.securityHint,
         logger: this.ctx.logger,
         onUpdate: (update) => {
+          if (connEpoch !== this.connectionEpoch) return;
           void this.stream
             .pushUpdate(update)
             .then(() => {
+              if (connEpoch !== this.connectionEpoch) return;
               this.resolveFirstFrame?.();
               this.resolveFirstFrame = null;
             })
@@ -280,17 +319,20 @@ class InstanceSession {
             });
         },
         onResize: (w, h, isClientResize) => {
+          if (connEpoch !== this.connectionEpoch) return;
           this.width = w;
           this.height = h;
           this.stream.emitSession(w, h, isClientResize);
         },
         onClose: (err) => {
           if (this.client === client) this.client = null;
+          // Ignore stale closes from a superseded connection so they cannot kill a newer worker.
+          if (connEpoch !== this.connectionEpoch) return;
           this.resolveFirstFrame?.();
           this.resolveFirstFrame = null;
           this.firstFramePromise = null;
           void this.stream.releaseWorker();
-          if (this.sinks.size > 0 && !this.disposed && !this.connectPromise) {
+          if (this.sinks.size > 0 && !this.disposed) {
             if (err) {
               this.ctx.logger.warn(`[vnc:${this.record.id}] RFB disconnected: ${err.message}; scheduling reconnect`);
             }
@@ -300,6 +342,14 @@ class InstanceSession {
       });
       this.client = client;
       const init = await client.connect(signal);
+      if (connEpoch !== this.connectionEpoch) {
+        await client.dispose();
+        throw new OspPluginError({
+          status: 503,
+          errorCode: "DEVICE_NOT_READY",
+          message: `VNC connection superseded for "${this.record.id}"`,
+        });
+      }
       this.reconnectAttempts = 0;
       this.width = init.width;
       this.height = init.height;
@@ -310,7 +360,12 @@ class InstanceSession {
     try {
       return await promise;
     } catch (err) {
-      this.client = null;
+      if (connEpoch === this.connectionEpoch) {
+        this.client = null;
+        if (this.sinks.size > 0 && !this.disposed) {
+          this.scheduleReconnect();
+        }
+      }
       throw err;
     } finally {
       if (this.connectPromise === promise) this.connectPromise = null;
@@ -342,7 +397,9 @@ class InstanceSession {
   }
 
   async disconnectRfbOnly(): Promise<void> {
+    this.connectionEpoch += 1;
     this.cancelReconnect();
+    this.cancelIdleRelease();
     const prev = this.client;
     this.client = null;
     this.resolveFirstFrame?.();
@@ -355,11 +412,42 @@ class InstanceSession {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.cancelReconnect();
-    for (const sink of this.sinks) sink.close(1001, "VNC instance removed");
+    for (const sink of this.sinks) {
+      try {
+        sink.close(1001, "VNC instance removed");
+      } catch {
+        // Best-effort sink close during teardown.
+      }
+    }
     this.sinks.clear();
     await this.disconnectRfbOnly();
     await this.stream.dispose();
   }
+}
+
+function waitWithSignal(durationMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Wait aborted" }),
+    );
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, durationMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Wait aborted" }),
+      );
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function applyInputEvent(
@@ -393,6 +481,9 @@ async function applyInputEvent(
       return;
     case "resize":
       await client.setDesktopSize(event.width, event.height, { isClientResize: true, signal });
+      return;
+    case "wait":
+      await waitWithSignal(event.durationMs, signal);
       return;
   }
 }
@@ -466,7 +557,7 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
     name: "VNC Remote Desktop",
     version: PLUGIN_VERSION,
     providerKind: "in-process",
-    features: [OSP_FEATURES.INSTANCE_CRUD],
+    features: [OSP_FEATURES.INSTANCE_CRUD, OSP_FEATURES.BINARY_INPUT],
     skillsDir: SKILLS_DIR,
     instanceConfigSchema: INSTANCE_CONFIG_SCHEMA,
   };
@@ -482,6 +573,7 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
 
     async lease(deviceId: DeviceId, req: DeviceLeaseRequest): Promise<DeviceLeaseResponse> {
       const session = getSession(deviceId);
+      session.cancelIdleRelease?.();
       const ttl = req.ttlSeconds ?? 120;
       session.leaseId ??= `vnc-lease-${randomBytes(6).toString("hex")}`;
       session.leaseExpiresAtMs = Date.now() + ttl * 1000;
@@ -576,6 +668,7 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
       await session.ensureConnected(options?.signal);
       await session.waitForFirstFrame(READY_WAIT_TIMEOUT_MS, options?.signal);
       const shot = await session.stream.captureScreenshot(82, options?.signal);
+      session.scheduleIdleRelease();
       return {
         ok: true,
         mimeType: "image/jpeg",
@@ -677,6 +770,11 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
         },
         async handleBinaryInput(packet, opts) {
           const active = await session.ensureConnected(opts?.signal);
+          const textPkt = decodeBinaryTextPacket(packet);
+          if (textPkt !== null) {
+            if (textPkt.text.length > 0) await active.sendText(textPkt.text, opts?.signal);
+            return;
+          }
           const touch = decodeBinaryTouchPacket(packet);
           if (touch) {
             const action = touch.action === 0 ? "down" : touch.action === 1 ? "up" : "move";

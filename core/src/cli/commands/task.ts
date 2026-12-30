@@ -161,6 +161,7 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
     }
 
     const deadline = Date.now() + timeoutSec * 1_000;
+    let finished = false;
     while (Date.now() < deadline) {
       await abortableDelay(800);
       const poll = await ctx.daemon.requestJson<{ ok: boolean; task?: TaskSnapshotPayload; error?: string }>(
@@ -176,8 +177,14 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
         writeErr(ctx, `[task ${snap.taskId}] status=${snap.status}`);
       }
       if (snap.isTerminal || snap.status === "needs_input" || snap.status === "completed" || snap.status === "failed" || snap.status === "inconclusive" || snap.status === "cancelled") {
+        finished = true;
         break;
       }
+    }
+
+    if (!finished && !snap.isTerminal && snap.status !== "needs_input") {
+      const timeoutMsg = `Timed out waiting ${timeoutSec}s for task ${snap.taskId} (last status=${snap.status}).`;
+      failWithResponse(ctx, asJson, { ...snap, error: timeoutMsg, errorCode: "TASK_POLL_TIMEOUT" }, timeoutMsg);
     }
 
     const code = exitCodeForTaskResult(snap);

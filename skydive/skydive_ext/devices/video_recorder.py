@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import subprocess
 import threading
@@ -21,9 +22,9 @@ DEFAULT_VIDEO_MAX_WIDTH = 864
 
 def stop_subprocess(
     proc: subprocess.Popen[bytes] | None,
-    stderr_info: tuple[threading.Thread | None, float] = (None, 1.5),
+    stderr_info: tuple[threading.Thread | None, float] = (None, 0.8),
     *,
-    timeout_s: float = 8.0,
+    timeout_s: float = 2.5,
 ) -> None:
     if proc is not None:
         if proc.stdin is not None:
@@ -32,22 +33,22 @@ def stop_subprocess(
             with contextlib.suppress(Exception):
                 proc.stdin.close()
         try:
-            proc.wait(timeout=max(1.0, timeout_s))
+            proc.wait(timeout=max(0.5, min(2.5, timeout_s)))
         except subprocess.TimeoutExpired:
             with contextlib.suppress(Exception):
                 proc.terminate()
             try:
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=0.7)
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(Exception):
                     proc.kill()
-                    proc.wait(timeout=1.0)
+                    proc.wait(timeout=0.3)
         if proc.stderr is not None:
             with contextlib.suppress(Exception):
                 proc.stderr.close()
     st, join_t = stderr_info
     if st is not None:
-        st.join(timeout=join_t)
+        st.join(timeout=min(0.8, max(0.1, join_t)))
 
 
 def _drain_stderr_pipe(proc: subprocess.Popen[bytes], on_error: Callable[[str], None]) -> None:
@@ -232,25 +233,32 @@ class _BasePipeVideoRecorder:
                 break
             self._stop_event.wait(sleep_s)
 
-    def stop(self, timeout_s: float = 8.0) -> str | None:
+    def stop(self, timeout_s: float = 2.5) -> str | None:
         self._stop_event.set()
         if (thread := self._thread) is not None:
             self._thread = None
-            thread.join(timeout=min(2.0, timeout_s))
+            thread.join(timeout=min(0.8, timeout_s))
         with self._lock:
             proc, self._proc, st, self._stderr_thread = self._proc, None, self._stderr_thread, None
-        stop_subprocess(proc, (st, min(1.5, max(0.2, timeout_s))), timeout_s=timeout_s)
+        stop_subprocess(proc, (st, min(0.8, max(0.1, timeout_s))), timeout_s=timeout_s)
         out = Path(self.output_path)
         return self.output_path if (self.frames_written > 0 and out.is_file() and out.stat().st_size > 0) else None
 
 
+def _frame_dedup_key(frame: DeviceFrame, payload: bytes) -> tuple[int, bytes]:
+    seq = int(getattr(frame, "seq", 0) or 0)
+    if seq > 0:
+        return (seq, b"")
+    return (0, hashlib.blake2b(payload, digest_size=8).digest())
+
+
 class StreamVideoRecorder(_BasePipeVideoRecorder):
-    """Zero-blocking periodic RGB24/JPEG frame recorder backed by ``ffmpeg libx264``."""
+    """Zero-blocking periodic RGB24/JPEG frame recorder downscaled once before piping to ``ffmpeg``."""
 
     def __init__(self, get_frame: Callable[[], DeviceFrame | None], output_path: str, **kwargs: object) -> None:
         super().__init__(get_frame, output_path, **kwargs)  # type: ignore[arg-type]
         self._out_size: tuple[int, int] | None = None
-        self._last_src: tuple[bytes | None, tuple[int, int] | None] = (None, None)
+        self._last_key: tuple[int, bytes] | None = None
 
     def _extract_rgb(self, frame: DeviceFrame) -> tuple[bytes, int, int] | None:
         if frame.rgb is not None and frame.width > 0 and frame.height > 0 and len(frame.rgb) == frame.width * frame.height * 3:
@@ -263,31 +271,37 @@ class StreamVideoRecorder(_BasePipeVideoRecorder):
                     return rgb_im.tobytes(), w, h
         return None
 
+    def _target_dims(self, sw: int, sh: int) -> tuple[int, int]:
+        if self.max_width > 0 and sw > self.max_width:
+            scale = self.max_width / float(sw)
+            return max(2, int(round(sw * scale)) & ~1), max(2, int(round(sh * scale)) & ~1)
+        return max(2, sw & ~1), max(2, sh & ~1)
+
     def _ingest_frame(self, frame: DeviceFrame | None) -> None:
         if frame is None:
             return
-        src_key = frame.rgb if (frame.rgb is not None and frame.width > 0 and frame.height > 0) else frame.jpeg_bytes
-        if not src_key:
+        src_bytes = frame.rgb if (frame.rgb is not None and frame.width > 0 and frame.height > 0) else frame.jpeg_bytes
+        if not src_bytes:
             return
-        if self._out_size is not None and src_key is self._last_src[0]:
+        key = _frame_dedup_key(frame, src_bytes)
+        if self._out_size is not None and key == self._last_key:
             return
         extracted = self._extract_rgb(frame)
         if extracted is None:
             return
         rgb, sw, sh = extracted
-        sz = (sw, sh)
         if self._proc is None:
-            # Ensure even dimensions for yuv420p compatibility.
-            ow, oh = max(2, sw & ~1), max(2, sh & ~1)
+            ow, oh = self._target_dims(sw, sh)
             self._spawn_pipe(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{ow}x{oh}", "-r", str(self.fps)])
             with self._lock:
                 self._out_size = (ow, oh)
         if self._out_size is not None:
-            if self._out_size == sz and len(rgb) == sz[0] * sz[1] * 3:
+            ow, oh = self._out_size
+            if (sw, sh) == (ow, oh) and len(rgb) == ow * oh * 3:
                 self._payload = rgb
-            elif (fitted := _letterbox_rgb(rgb, sw, sh, *self._out_size)) is not None:
+            elif (fitted := _letterbox_rgb(rgb, sw, sh, ow, oh)) is not None:
                 self._payload = fitted
-            self._last_src = (src_key, sz)
+            self._last_key = key
 
 
 class MjpegPipeVideoRecorder(_BasePipeVideoRecorder):
@@ -298,8 +312,16 @@ class MjpegPipeVideoRecorder(_BasePipeVideoRecorder):
     _DEFAULT_CRF = 24
     _DEFAULT_MAX_WIDTH = 1080
 
+    def __init__(self, get_frame: Callable[[], DeviceFrame | None], output_path: str, **kwargs: object) -> None:
+        super().__init__(get_frame, output_path, **kwargs)  # type: ignore[arg-type]
+        self._last_key: tuple[int, bytes] | None = None
+
     def _ingest_frame(self, frame: DeviceFrame | None) -> None:
-        if frame is not None and frame.jpeg_bytes:
+        if frame is not None and frame.jpeg_bytes and frame.jpeg_bytes[:2] == b"\xff\xd8":
+            key = _frame_dedup_key(frame, frame.jpeg_bytes)
+            if self._proc is not None and key == self._last_key:
+                return
             self._payload = frame.jpeg_bytes
+            self._last_key = key
             if self._proc is None:
                 self._spawn_pipe(["-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(self.fps)])

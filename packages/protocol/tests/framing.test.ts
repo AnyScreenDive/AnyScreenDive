@@ -177,6 +177,40 @@ test("dirty-rect tiles round-trip jpeg and copy-rect and forbid copy-rect in REF
       }),
     RangeError,
   );
+
+  // Reject zero width/height and mismatched RAW_RGBA byteLength
+  const zeroDim = encodeDirtyRectTilePacket({
+    ptsUs: 101,
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 10,
+    codec: DIRTY_RECT_CODEC.JPEG,
+    data: jpegBytes,
+  });
+  assert.throws(() => decodeDirtyRectPayload(zeroDim, 12, zeroDim.byteLength - 12), RangeError);
+
+  const badRgba = encodeDirtyRectTilePacket({
+    ptsUs: 102,
+    x: 0,
+    y: 0,
+    width: 2,
+    height: 2,
+    codec: DIRTY_RECT_CODEC.RAW_RGBA,
+    data: new Uint8Array(12), // expected 2*2*4 = 16
+  });
+  assert.throws(() => decodeDirtyRectPayload(badRgba, 12, badRgba.byteLength - 12), RangeError);
+
+  const goodRgba = encodeDirtyRectTilePacket({
+    ptsUs: 103,
+    x: 0,
+    y: 0,
+    width: 2,
+    height: 2,
+    codec: DIRTY_RECT_CODEC.RAW_RGBA,
+    data: new Uint8Array(16),
+  });
+  assert.equal(decodeDirtyRectPayload(goodRgba, 12, goodRgba.byteLength - 12).codec, DIRTY_RECT_CODEC.RAW_RGBA);
 });
 
 test("binary input packets round-trip touch (6B), scroll (14B), and key (5B)", () => {

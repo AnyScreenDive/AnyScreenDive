@@ -68,56 +68,56 @@ export function getBrowserStarterPrompts(pick: PickFn): readonly StarterPromptCa
     {
       id: "web-navigate-diagnose",
       title: pick("Open & Diagnose Page", "打开并诊断页面"),
-      subtitle: pick("Check DOM readiness, HTTP status, and console logs", "检查 DOM 就绪状态、HTTP 响应与控制台日志"),
+      subtitle: pick("Check loading state, HTTP responses, and console logs", "检查页面加载状态、网络响应与控制台日志"),
       icon: "inspect",
       stepCount: 3,
       prompt: pick(
-        "1. Navigate to https://example.org and wait for load.\n" +
-          "2. Run page_diagnostics and eval_console_errors.\n" +
-          "3. Summarize page title, readiness status, and any HTTP or JS errors.",
-        "1. 打开 https://example.org 并等待加载完成。\n" +
-          "2. 调用 page_diagnostics 与 eval_console_errors。\n" +
-          "3. 汇总页面标题、就绪状态及任何 HTTP 或 JS 错误。",
+        "1. Open the target page and wait for it to finish loading.\n" +
+          "2. Check DOM readiness, HTTP responses, and any console errors.\n" +
+          "3. Summarize the page title, loading status, and any issues found.",
+        "1. 打开目标页面并等待加载完成。\n" +
+          "2. 检查页面就绪状态、HTTP 响应与控制台报错。\n" +
+          "3. 汇总页面标题、就绪状态及发现的问题。",
       ),
     },
     {
       id: "web-locate-interact",
       title: pick("Locate & Click Control", "定位并点击控件"),
-      subtitle: pick("Use locate_elements to target controls precisely", "使用 locate_elements 精准定位后执行点击"),
+      subtitle: pick("Inspect the page and interact with the main button", "检查当前页面并点击主操作按钮或链接"),
       icon: "play",
       stepCount: 3,
       prompt: pick(
-        "1. Inspect the active browser page using page_diagnostics.\n" +
-          "2. Locate the primary visible link or button with locate_elements.\n" +
-          "3. Click it and verify the resulting page state.",
-        "1. 调用 page_diagnostics 检查当前浏览器页面。\n" +
-          "2. 使用 locate_elements 定位主可见链接或按钮。\n" +
-          "3. 点击并验证操作后的页面状态。",
+        "1. Inspect the active browser page and identify its primary controls.\n" +
+          "2. Click the main visible button or link.\n" +
+          "3. Verify the resulting page state and report what changed.",
+        "1. 检查当前浏览器页面并识别核心控件。\n" +
+          "2. 点击最主要的可点击按钮或链接。\n" +
+          "3. 验证操作后的页面变化并汇报结果。",
       ),
     },
     {
       id: "web-network-check",
       title: pick("Audit Network Log", "检查网络请求"),
-      subtitle: pick("Inspect HTTP counts and verify zero 4xx/5xx errors", "查看已捕获的 HTTP 响应并排查 4xx/5xx 异常"),
+      subtitle: pick("Inspect captured HTTP responses for errors", "查看已捕获的网络响应并排查 4xx/5xx 异常"),
       icon: "bug",
       stepCount: 2,
       prompt: pick(
-        "1. Run http_count on the active tab to inspect captured HTTP responses.\n" +
-          "2. Report total requests, any 4xx/5xx responses, and console errors.",
-        "1. 对当前标签页调用 http_count 检查 HTTP 响应。\n" +
+        "1. Review captured HTTP responses on the active tab.\n" +
+          "2. Report total requests, any 4xx/5xx failures, and JavaScript console errors.",
+        "1. 检查当前标签页捕获的 HTTP 响应。\n" +
           "2. 汇总总请求数、4xx/5xx 异常及控制台报错。",
       ),
     },
     {
       id: "web-multi-tab",
       title: pick("Review Open Tabs", "核验标签页状态"),
-      subtitle: pick("List active tabs and verify the focused target URL", "列出所有标签页并确认当前聚焦页面地址"),
+      subtitle: pick("List active tabs and verify the focused URL", "列出所有标签页并确认当前聚焦页面地址"),
       icon: "layers",
       stepCount: 2,
       prompt: pick(
-        "1. Call list_tabs to inspect all open pages in this browser instance.\n" +
+        "1. Inspect all open tabs in this browser window.\n" +
           "2. Summarize each tab title, URL, and which tab is currently active.",
-        "1. 调用 list_tabs 获取当前浏览器全部标签页。\n" +
+        "1. 查看当前浏览器窗口中的全部标签页。\n" +
           "2. 汇总每个标签页的标题、地址及当前激活页。",
       ),
     },

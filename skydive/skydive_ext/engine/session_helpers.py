@@ -22,7 +22,7 @@ from skydive_ext.tools.protocol import AppToolkit
 from .composite_executor import CompositeMobileExecutor
 from .credentials import DEFAULT_MAX_STEPS_PER_TASK, DEFAULT_TOOL_TIMEOUT_S, redact_value
 from .profiles import ModelProfile
-from .splitter import SplitPlan, normalize_swimlane_args
+from .splitter import SplitPlan, bind_setup_tool_args
 
 DEFAULT_SHUTDOWN_TIMEOUT_S = 5.0
 DEFAULT_RECOVERY_STAGE_MAX_STEPS = 16
@@ -289,15 +289,17 @@ class StartupCaptureHandle:
         return self._result_path
 
 
-def _enrich_tool_args(tool_name: str, args: dict[str, Any], plan: SplitPlan) -> dict[str, Any]:
+def _enrich_tool_args(
+    tool_name: str, args: dict[str, Any], plan: SplitPlan, *, toolkit: AppToolkit | None = None
+) -> dict[str, Any]:
     out = dict(args)
-    if tool_name == "login":
-        for k in ("phone", "password", "code"):
-            if not out.get(k) and (v := getattr(plan.meta, k, "")):
-                out[k] = v
-    elif tool_name == "switch_swimlane":
-        return normalize_swimlane_args(out, meta_env=plan.meta.env, meta_swimlane=plan.meta.swimlane)
-    elif tool_name == "open_url" and (raw_url := str(out.get("url") or "")) in plan.meta.urls:
+    if toolkit is not None and hasattr(toolkit, "list_tools"):
+        with contextlib.suppress(Exception):
+            wanted = tool_name.strip().lower()
+            spec = next((s for s in toolkit.list_tools() if str(getattr(s, "name", "")).strip().lower() == wanted), None)
+            if spec is not None:
+                out = bind_setup_tool_args(spec, out, plan.meta)
+    if tool_name.strip().lower() == "open_url" and (raw_url := str(out.get("url") or "")) in plan.meta.urls:
         out["url"] = plan.meta.urls[raw_url]
     return out
 

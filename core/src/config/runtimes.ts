@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Launcher } from "chrome-launcher";
 import type { RuntimeReadiness } from "@anyscreendive/protocol";
 import { resolveRepoRoot } from "./paths.ts";
 
@@ -60,25 +61,35 @@ export async function detectChromeBinaries(
   homeDir = os.homedir(),
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<readonly string[]> {
-  const candidates =
-    platform === "darwin"
-      ? [
-          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-          path.join(homeDir, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-          "/Applications/Chromium.app/Contents/MacOS/Chromium",
-          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ]
-      : platform === "win32"
-        ? [
-            path.win32.join(env.PROGRAMFILES ?? "C:\\Program Files", "Google\\Chrome\\Application\\chrome.exe"),
-            path.win32.join(env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "Google\\Chrome\\Application\\chrome.exe"),
-            path.win32.join(env.LOCALAPPDATA ?? homeDir, "Google\\Chrome\\Application\\chrome.exe"),
-            path.win32.join(env.PROGRAMFILES ?? "C:\\Program Files", "Microsoft\\Edge\\Application\\msedge.exe"),
-          ]
-        : fromPath(["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"], env, platform);
+  const candidates: string[] = [];
+  const override = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
+  if (override) candidates.push(override);
 
+  if (platform === process.platform) {
+    try {
+      candidates.push(...Launcher.getInstallations());
+    } catch {
+      // Ignore launcher probe errors and return any accessible override.
+    }
+  } else if (platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      path.join(homeDir, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    );
+  } else if (platform === "win32") {
+    candidates.push(
+      path.win32.join(env.PROGRAMFILES ?? "C:\\Program Files", "Google\\Chrome\\Application\\chrome.exe"),
+      path.win32.join(env.LOCALAPPDATA ?? homeDir, "Google\\Chrome\\Application\\chrome.exe"),
+    );
+  } else {
+    candidates.push(...fromPath(["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"], env, platform));
+  }
+
+  const seen = new Set<string>();
   const found: string[] = [];
   for (const cand of candidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
     if (await isAccessible(cand, platform !== "win32")) found.push(cand);
   }
   return found;

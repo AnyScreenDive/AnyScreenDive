@@ -5,7 +5,7 @@ import PQueue from "p-queue";
 import { z } from "zod";
 import {
   CORE_ERROR_CODES,
-  LlmEndpointConfigSchema,
+  LlmEndpointOverrideSchema,
   PiModelConfigSchema,
   SkydiveModelConfigSchema,
   StorageQuotaConfigSchema,
@@ -41,12 +41,13 @@ export interface SystemRoutesDeps {
   readonly getActiveSessionIds?: () => string[];
   readonly getActiveRunIds?: () => ReadonlySet<string>;
   readonly onSettingsChanged?: (settings: CoreSettings) => void;
+  readonly onSkillsChanged?: () => void;
 }
 
 const SettingsPatchSchema = z.object({
   llm: z
     .object({
-      default: LlmEndpointConfigSchema.partial().optional(),
+      default: LlmEndpointOverrideSchema.optional(),
       pi: PiModelConfigSchema.optional(),
       skydive: SkydiveModelConfigSchema.optional(),
     })
@@ -55,6 +56,45 @@ const SettingsPatchSchema = z.object({
   allowedRemotePluginHosts: z.array(z.string().min(1)).optional(),
   storage: StorageQuotaConfigSchema.partial().optional(),
 });
+
+function mergeEndpointPreserveSecret<T extends { apiKey?: string }>(
+  current: T | undefined,
+  incoming: Partial<T> | undefined,
+): T | undefined {
+  if (!incoming) return current;
+  const merged = { ...(current ?? {}), ...incoming } as T;
+  const incomingKey = typeof incoming.apiKey === "string" ? incoming.apiKey.trim() : "";
+  if (incomingKey) {
+    merged.apiKey = incomingKey;
+  } else if (current?.apiKey?.trim()) {
+    merged.apiKey = current.apiKey;
+  } else {
+    delete merged.apiKey;
+  }
+  return merged;
+}
+
+function redactEndpoint<T extends { apiKey?: string }>(ep: T | undefined) {
+  if (!ep) return undefined;
+  const { apiKey, ...rest } = ep;
+  return { ...rest, hasApiKey: Boolean(apiKey?.trim()) };
+}
+
+function redactSettingsForHttp(settings: CoreSettings) {
+  const def = redactEndpoint(settings.llm.default);
+  const pi = redactEndpoint(settings.llm.pi);
+  const skydive = redactEndpoint(settings.llm.skydive);
+  return {
+    ...settings,
+    llm: {
+      default: def,
+      ...(pi ? { pi } : {}),
+      ...(skydive ? { skydive } : {}),
+      hasApiKey: Boolean(def?.hasApiKey || pi?.hasApiKey),
+      hasSkydiveApiKey: Boolean(skydive?.hasApiKey || def?.hasApiKey),
+    },
+  };
+}
 
 function resolveRunDir(runsDir: string, runId: string): string {
   if (!runId || runId.includes("/") || runId.includes("\\") || runId.includes("..") || runId.includes("\0")) {
@@ -157,8 +197,8 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
 
   const ensureSkillStoreLoaded = async () => {
     if (storeLoaded) return;
+    await skillStore.reload();
     storeLoaded = true;
-    await skillStore.reload().catch(() => {});
   };
 
   const loadLocalState = async (): Promise<LocalSkillsState> => {
@@ -246,7 +286,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
   });
 
   app.get("/api/v1/settings", async (c) => {
-    return c.json({ ok: true, settings: await deps.settingsStore.load() });
+    return c.json({ ok: true, settings: redactSettingsForHttp(await deps.settingsStore.load()) });
   });
 
   const applySettingsPatch = async (patch: z.infer<typeof SettingsPatchSchema>) => {
@@ -255,9 +295,9 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
       ...(patch.llm
         ? {
             llm: {
-              default: { ...current.llm.default, ...patch.llm.default },
-              pi: patch.llm.pi ?? current.llm.pi,
-              skydive: patch.llm.skydive ?? current.llm.skydive,
+              default: mergeEndpointPreserveSecret(current.llm.default, patch.llm.default)!,
+              pi: mergeEndpointPreserveSecret(current.llm.pi, patch.llm.pi),
+              skydive: mergeEndpointPreserveSecret(current.llm.skydive, patch.llm.skydive),
             },
           }
         : {}),
@@ -268,7 +308,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
         : {}),
     });
     deps.onSettingsChanged?.(settings);
-    return settings;
+    return redactSettingsForHttp(settings);
   };
 
   app.put("/api/v1/settings", jsonValidator(SettingsPatchSchema), async (c) => {
@@ -350,12 +390,30 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     if (summary === null && runCard === null && eventsRaw === null && digest === null && artifacts.length === 0) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Report '${runId}' not found`);
     }
-    const events = eventsRaw ? parseJsonlTolerant(eventsRaw).entries : [];
+    const rawOffset = c.req.query("offset");
+    const rawLimit = c.req.query("limit");
+    const offset = rawOffset ? Math.max(0, Number.parseInt(rawOffset, 10) || 0) : 0;
+    const limit = rawLimit ? Math.max(1, Math.min(2000, Number.parseInt(rawLimit, 10) || 500)) : 500;
+    const allEvents = eventsRaw ? parseJsonlTolerant(eventsRaw).entries : [];
+    const events = allEvents.slice(offset, offset + limit);
     const hasVideo = artifacts.includes("recording.mp4");
     const videoUrl = hasVideo
       ? `/api/v1/reports/${encodeURIComponent(runId)}/artifacts/recording.mp4`
       : null;
-    return c.json({ ok: true, runId, summary, runCard, events, digest, artifacts, hasVideo, videoUrl });
+    return c.json({
+      ok: true,
+      runId,
+      summary,
+      runCard,
+      events,
+      eventsTotal: allEvents.length,
+      eventsOffset: offset,
+      eventsLimit: limit,
+      digest,
+      artifacts,
+      hasVideo,
+      videoUrl,
+    });
   });
 
   app.all("/api/v1/reports/:runId/artifacts/*", async (c) => {
@@ -370,6 +428,9 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
 
   app.delete("/api/v1/reports/:runId", async (c) => {
     const runId = parseDecodedParam(c, "runId");
+    if (deps.getActiveRunIds?.().has(runId)) {
+      throw new HttpRouteError(409, CORE_ERROR_CODES.DEVICE_BUSY, `Report '${runId}' belongs to an active run`);
+    }
     const runDir = resolveRunDir(deps.paths.runsDir, runId);
     await rm(runDir, { recursive: true, force: true });
     return c.json({ ok: true, runId });
@@ -394,6 +455,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
         await saveLocalState(state);
       }
     });
+    deps.onSkillsChanged?.();
     return c.json(await buildSkillsPayload());
   });
 
@@ -412,15 +474,19 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
       state.importDirs = state.importDirs.filter((d) => d !== rawDir && d !== canonical);
       await saveLocalState(state);
     });
+    deps.onSkillsChanged?.();
     return c.json(await buildSkillsPayload());
   });
 
   app.patch("/api/v1/skills/:name", jsonValidator(ToggleSkillSchema), async (c) => {
-    await ensureSkillStoreLoaded();
+    await ensureSkillStoreLoaded().catch(() => {
+      throw new HttpRouteError(500, CORE_ERROR_CODES.INTERNAL_ERROR, "Failed to load installed skill store");
+    });
     const name = parseDecodedParam(c, "name");
     const { enabled } = c.req.valid("json");
     if (skillStore.isInstalled(name)) {
       await skillStore.setEnabled(name, enabled);
+      deps.onSkillsChanged?.();
       return c.json({ ok: true, name, enabled, source: "installed" });
     }
     const updated = await localStateQueue.add(async () => {
@@ -437,14 +503,18 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     if (!updated) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `External skill '${name}' not found`);
     }
+    deps.onSkillsChanged?.();
     return c.json({ ok: true, name, enabled, source: "local" });
   });
 
   app.delete("/api/v1/skills/:name", async (c) => {
-    await ensureSkillStoreLoaded();
+    await ensureSkillStoreLoaded().catch(() => {
+      throw new HttpRouteError(500, CORE_ERROR_CODES.INTERNAL_ERROR, "Failed to load installed skill store");
+    });
     const name = parseDecodedParam(c, "name");
     if (skillStore.isInstalled(name)) {
       await skillStore.uninstall(name);
+      deps.onSkillsChanged?.();
       return c.json({ ok: true, name, removed: true });
     }
     const summaries = deps.pluginRegistry.listPluginSummaries();

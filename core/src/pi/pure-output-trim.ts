@@ -1,6 +1,7 @@
 /** Pure tool-output trimming, progress formatting, and bounded summary serialization. */
 
 export const MAX_OUTPUT_PREVIEW_BYTES = 4096;
+export const MAX_TOOL_DATA_BYTES = 16_384;
 export const MAX_SKYDIVE_SUMMARY_BYTES = 4096;
 export const DEFAULT_TRIM_HEAD_LINES = 30;
 export const DEFAULT_TRIM_TAIL_LINES = 30;
@@ -261,18 +262,137 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
   const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total})`;
   const compact = `${header}\n${JSON.stringify(payload)}`;
   if (Buffer.byteLength(compact, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return compact;
-  const minimal: Record<string, unknown> = {
-    ok: Boolean(payload.ok),
-    status,
-    outcome,
-    runId: payload.runId,
-    stagesPassed: passed,
-    totalStages: total,
-    hasWriteAction: Boolean(payload.hasWriteAction),
-    inconclusiveCount: payload.inconclusiveCount ?? 0,
-    wallSec: payload.wallSec ?? 0,
-    runDirectoryPath: payload.runDirectoryPath,
-    ...(typeof payload.error === "string" ? { error: capText(payload.error, 200) } : {}),
+
+  const buildMinimal = (errorMaxChars: number) => {
+    const minimal: Record<string, unknown> = {
+      ok: Boolean(payload.ok),
+      status,
+      outcome,
+      runId: payload.runId,
+      stagesPassed: passed,
+      totalStages: total,
+      hasWriteAction: Boolean(payload.hasWriteAction),
+      inconclusiveCount: payload.inconclusiveCount ?? 0,
+      wallSec: payload.wallSec ?? 0,
+      runDirectoryPath: payload.runDirectoryPath,
+      ...(typeof payload.error === "string" && errorMaxChars > 0
+        ? { error: capText(payload.error, errorMaxChars) }
+        : {}),
+    };
+    return `${header}\n${JSON.stringify(minimal)}`;
   };
-  return truncateUtf8(`${header}\n${JSON.stringify(minimal)}`, MAX_SKYDIVE_SUMMARY_BYTES);
+
+  for (const limit of [400, 160, 64, 0]) {
+    const candidate = buildMinimal(limit);
+    if (Buffer.byteLength(candidate, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return candidate;
+  }
+  return buildMinimal(0);
+}
+
+export interface BridgedToolReplyContent {
+  readonly content: Array<
+    | { type: "text"; text: string }
+    | { type: "image"; data: string; mimeType: string }
+  >;
+  readonly details: Record<string, unknown>;
+}
+
+/**
+ * Formats an OSP v1 `ToolCallResponse` for Pi Harness:
+ * - Includes `summary` plus head+tail trimmed serialized `data` (`<= 16 KiB`) so structured
+ *   outputs (`locate_elements`, `list_tabs`, `eval_console_errors`) reach the model intact.
+ * - Maps `content` `image` blocks into Pi multimodal blocks and `artifact` blocks to text refs.
+ * - Preserves `ledgerEntries` (compat `data.ledger_entries`), `errorCode`, `outcomeUnknown`, `fatal`.
+ */
+export function formatBridgedToolResultContent(
+  response: {
+    readonly ok: boolean;
+    readonly summary?: string;
+    readonly data?: Record<string, unknown>;
+    readonly content?: ReadonlyArray<Record<string, unknown>>;
+    readonly ledgerEntries?: ReadonlyArray<Record<string, unknown>>;
+    readonly errorCode?: string;
+    readonly error?: string | null;
+    readonly outcomeUnknown?: boolean;
+    readonly fatal?: boolean;
+  },
+  meta: {
+    readonly toolkitId: string;
+    readonly toolName: string;
+    readonly readOnly: boolean;
+    readonly idempotent: boolean;
+    readonly timeoutMs: number;
+  },
+): BridgedToolReplyContent {
+  const parts: string[] = [];
+  const headline = nonEmpty(response.summary) ?? (response.ok ? "ok" : nonEmpty(response.error) ?? "error");
+  parts.push(headline);
+  if (response.error && nonEmpty(response.summary) && response.error !== response.summary) {
+    parts.push(`error: ${response.error}`);
+  }
+
+  const contentBlocks: BridgedToolReplyContent["content"] = [];
+  if (Array.isArray(response.content)) {
+    for (const block of response.content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+        parts.push(block.text);
+      } else if (block.type === "image" && typeof block.dataBase64 === "string" && typeof block.mimeType === "string") {
+        if (typeof block.label === "string" && block.label.trim()) parts.push(`[image: ${block.label.trim()}]`);
+        contentBlocks.push({ type: "image", data: block.dataBase64, mimeType: block.mimeType });
+      } else if (block.type === "artifact" && typeof block.name === "string") {
+        const loc = nonEmpty(block.uri) ?? nonEmpty(block.path) ?? "";
+        const size = typeof block.byteSize === "number" ? `, ${block.byteSize}B` : "";
+        parts.push(`[artifact: ${block.name} (${String(block.mimeType ?? "application/octet-stream")}${size})${loc ? ` ${loc}` : ""}]`);
+      }
+    }
+  }
+
+  if (response.data && Object.keys(response.data).length > 0) {
+    let serialized = "";
+    try {
+      serialized = JSON.stringify(response.data);
+    } catch {
+      serialized = "";
+    }
+    if (serialized) {
+      const trimmed = trimNoisyCliOutput(serialized, {
+        toolLabel: meta.toolName,
+        maxChars: MAX_TOOL_DATA_BYTES,
+        maxLines: 200,
+      });
+      parts.push(trimmed.text);
+    }
+  }
+
+  const rawText = parts.join("\n");
+  const finalText = trimNoisyCliOutput(rawText, {
+    toolLabel: meta.toolName,
+    maxChars: MAX_TOOL_DATA_BYTES + 2048,
+    maxLines: 240,
+  }).text;
+
+  const compatLedger =
+    response.ledgerEntries ??
+    (Array.isArray(response.data?.ledger_entries)
+      ? (response.data.ledger_entries as Record<string, unknown>[])
+      : undefined);
+
+  return {
+    content: [{ type: "text", text: finalText }, ...contentBlocks],
+    details: {
+      ok: response.ok,
+      toolkitId: meta.toolkitId,
+      toolName: meta.toolName,
+      readOnly: meta.readOnly,
+      idempotent: meta.idempotent,
+      timeoutMs: meta.timeoutMs,
+      ...(response.data ? { data: response.data } : {}),
+      ...(compatLedger ? { ledgerEntries: compatLedger } : {}),
+      ...(response.errorCode ? { errorCode: response.errorCode } : {}),
+      ...(response.error !== undefined && response.error !== null ? { error: response.error } : {}),
+      ...(response.outcomeUnknown !== undefined ? { outcomeUnknown: response.outcomeUnknown } : {}),
+      ...(response.fatal !== undefined ? { fatal: response.fatal } : {}),
+    },
+  };
 }

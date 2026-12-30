@@ -49,6 +49,9 @@ describe("input mapping", () => {
     assert.deepEqual(mapDeviceInputToCdp({ type: "resize", width: 2560, height: 1440 }, 1920, 1080), [
       { kind: "resize", width: 2560, height: 1440 },
     ]);
+    assert.deepEqual(mapDeviceInputToCdp({ type: "wait", durationMs: 250 }, 1920, 1080), [
+      { kind: "wait", durationMs: 250 },
+    ]);
   });
 
   it("maps normalized [0, 1] coords strictly to CSS logical pixels even at deviceScaleFactor=2", () => {
@@ -75,6 +78,34 @@ describe("input mapping", () => {
     assert.deepEqual(
       resolveLocateQueryCoords({ x: 2560, y: 1440, radius: 200, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440 }),
       { cssX: 1920, cssY: 1080, cssRadius: 150, resolvedSpace: "frame" },
+    );
+    const fromModelShot = resolveLocateQueryCoords({
+      x: 735,
+      y: 413.5,
+      radius: 147,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      frameWidth: 2560,
+      frameHeight: 1440,
+      screenSize: { width: 1470, height: 827 },
+    });
+    assert.equal(fromModelShot.resolvedSpace, "frame");
+    assert.ok(Math.abs(fromModelShot.cssX - 960) < 0.01);
+    assert.ok(Math.abs(fromModelShot.cssY - 540) < 0.01);
+    assert.ok(Math.abs(fromModelShot.cssRadius - 192) < 0.2);
+    assert.deepEqual(
+      resolveLocateQueryCoords({
+        x: 735,
+        y: 413.5,
+        radius: 147,
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        frameWidth: 2560,
+        frameHeight: 1440,
+        screenSize: { width: 1470, height: 827 },
+        coordSpace: "css",
+      }),
+      { cssX: 735, cssY: 413.5, cssRadius: 147, resolvedSpace: "css" },
     );
     const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
     assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);

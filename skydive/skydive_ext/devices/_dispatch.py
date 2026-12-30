@@ -17,7 +17,7 @@ DIRECTION_SWIPES: dict[str, tuple[float, float, float, float]] = {
     "left": (0.82, 0.50, 0.18, 0.50),
     "right": (0.18, 0.50, 0.82, 0.50),
 }
-_NOOP_VERBS = frozenset({"noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear", "move"})
+_NOOP_VERBS = frozenset({"noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"})
 _PRESS_MAP: dict[str, tuple[str, dict[str, Any]]] = {
     "back": ("back", {}),
     "esc": ("press_key", {"key": "Escape"}),
@@ -84,6 +84,11 @@ async def dispatch_mobile_action(
             dur = max(120 if is_drag else 100, min(2_000, int(args.get("duration_ms", 300 if is_drag else 240))))
             pts = None if is_drag else DIRECTION_SWIPES.get(str(args.get("direction", "")).strip().lower())
             ctrl = await backend.swipe(*(pts or (*_xy("x1", "y1"), *_xy("x2", "y2"))), duration_ms=dur)
+        elif verb in ("move", "hover"):
+            if callable(hover_fn := getattr(backend, "hover", None)):
+                ctrl = await hover_fn(*_xy())
+            else:
+                ctrl = ControlResult(False, f"hover not supported on {getattr(backend, 'platform', 'device')}")
         elif verb == "scroll":
             is_px = coord_space == "pixel"
             fw = frame.width if (is_px and frame and frame.width > 0) else None

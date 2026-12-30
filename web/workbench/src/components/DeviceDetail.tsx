@@ -65,13 +65,34 @@ export function DeviceDetail({
   const [deviceSessions, setDeviceSessions] = useState<SessionDrawerItem[]>([]);
   const [skillInsertToken, setSkillInsertToken] = useState<{ readonly id: number; readonly text: string } | null>(null);
 
+  const userDraggedSplitRef = useRef(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (userDraggedSplitRef.current || !device) return;
+    const isLandscape =
+      device.pluginId === "chrome-cdp" ||
+      device.pluginId === "vnc-remote-desktop" ||
+      device.platform.toLowerCase() === "web" ||
+      device.platform.toLowerCase() === "desktop";
+    setBrowserSplitRatio(isLandscape ? 0.6 : 0.44);
+  }, [device?.pluginId, device?.platform]);
   const skillSeqRef = useRef(0);
   const userRequestedNewSessionRef = useRef(false);
   const initialSessionCheckedRef = useRef(false);
 
   useEffect(() => () => dragCleanupRef.current?.(), []);
+
+  const pendingSkillInsert = useWorkbenchStore((s) => s.pendingSkillInsert);
+  const clearPendingSkillInsert = useWorkbenchStore((s) => s.clearPendingSkillInsert);
+  useEffect(() => {
+    if (!pendingSkillInsert) return;
+    skillSeqRef.current += 1;
+    setActiveDetailTab("ai");
+    setSkillInsertToken({ id: skillSeqRef.current, text: pendingSkillInsert.text });
+    clearPendingSkillInsert();
+  }, [pendingSkillInsert, clearPendingSkillInsert]);
 
   const refreshDeviceSessions = useCallback(async () => {
     try {
@@ -295,6 +316,7 @@ export function DeviceDetail({
   );
 
   const startSplitDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    userDraggedSplitRef.current = true;
     dragCleanupRef.current?.();
     const startX = e.clientX;
     const startVal = browserSplitRatio;
@@ -369,7 +391,10 @@ export function DeviceDetail({
             }}
             onAction={handleBrowserAction}
             onResizePreset={handleBrowserResize}
-            onToggleWideCanvas={() => setBrowserSplitRatio((r) => (r >= 0.62 ? 0.6 : 0.68))}
+            onToggleWideCanvas={() => {
+              userDraggedSplitRef.current = true;
+              setBrowserSplitRatio((r) => (r >= 0.62 ? 0.6 : 0.68));
+            }}
             onGeneration={handleGeneration}
             onScreenshot={handleSaveScreenshot}
           />
@@ -392,9 +417,11 @@ export function DeviceDetail({
           const step = e.shiftKey ? 0.06 : 0.02;
           if (e.key === "ArrowLeft") {
             e.preventDefault();
+            userDraggedSplitRef.current = true;
             setBrowserSplitRatio((r) => Math.max(0.36, Number((r - step).toFixed(3))));
           } else if (e.key === "ArrowRight") {
             e.preventDefault();
+            userDraggedSplitRef.current = true;
             setBrowserSplitRatio((r) => Math.min(0.68, Number((r + step).toFixed(3))));
           }
         }}

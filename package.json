@@ -13,9 +13,9 @@
     "url": "https://github.com/sydeEvans/AnyScreenDive.git"
   },
   "scripts": {
-    "build": "npm --prefix packages/protocol run build && npm --prefix core run build && npm --prefix web/workbench run build",
-    "typecheck": "npm --prefix packages/protocol run typecheck && npm --prefix core run typecheck && npm --prefix web/workbench run typecheck",
-    "test": "npm --prefix packages/protocol test && npm --prefix core test && npm --prefix web/workbench test",
+    "build": "npm --prefix packages/protocol run build && npm --prefix plugins/usb-android run build && npm --prefix plugins/chrome-cdp run build && npm --prefix plugins/vnc-remote-desktop run build && npm --prefix core run build && npm --prefix web/workbench run build",
+    "typecheck": "npm --prefix packages/protocol run typecheck && npm --prefix plugins/usb-android run typecheck && npm --prefix plugins/chrome-cdp run typecheck && npm --prefix plugins/vnc-remote-desktop run typecheck && npm --prefix core run typecheck && npm --prefix web/workbench run typecheck",
+    "test": "npm --prefix packages/protocol test && npm --prefix plugins/usb-android test && npm --prefix plugins/chrome-cdp test && npm --prefix plugins/vnc-remote-desktop test && npm --prefix core test && npm --prefix web/workbench test",
     "lint": "bash scripts/repo-lint.sh",
     "lint:upstream": "bash scripts/repo-lint.sh --check-upstream",
     "leak-check": "node scripts/leak-check.mjs",

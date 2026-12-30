@@ -16,6 +16,23 @@ export const PiThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", 
 export type PiThinkingLevel = z.infer<typeof PiThinkingLevelSchema>;
 
 /**
+ * Partial endpoint override with zero `.default()` values so nested `llm.pi` /
+ * `llm.skydive` (and HTTP PATCH payloads) inherit `llm.default` cleanly.
+ */
+export const LlmEndpointOverrideSchema = z.object({
+  provider: LlmProviderKindSchema.optional(),
+  baseUrl: z.string().url().optional(),
+  model: z.string().min(1).optional(),
+  apiKeyEnv: z.string().min(1).optional(),
+  apiKey: z.string().optional(),
+  statefulKvCache: z.boolean().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxTokens: z.number().int().positive().optional(),
+  headers: z.record(z.string()).optional(),
+});
+export type LlmEndpointOverride = z.infer<typeof LlmEndpointOverrideSchema>;
+
+/**
  * Standard multi-provider LLM endpoint configuration.
  * `statefulKvCache` MUST be opted into explicitly (never inferred from loopback IPs).
  */
@@ -26,16 +43,19 @@ export const LlmEndpointConfigSchema = z.object({
   apiKeyEnv: z.string().min(1).optional(),
   apiKey: z.string().optional(),
   statefulKvCache: z.boolean().default(false),
+  contextWindow: z.number().int().positive().optional(),
+  maxTokens: z.number().int().positive().optional(),
+  headers: z.record(z.string()).optional(),
 });
 export type LlmEndpointConfig = z.infer<typeof LlmEndpointConfigSchema>;
 
-export const PiModelConfigSchema = LlmEndpointConfigSchema.extend({
-  thinkingLevel: PiThinkingLevelSchema.default("high"),
+export const PiModelConfigSchema = LlmEndpointOverrideSchema.extend({
+  thinkingLevel: PiThinkingLevelSchema.optional(),
 });
 export type PiModelConfig = z.infer<typeof PiModelConfigSchema>;
 
-export const SkydiveModelConfigSchema = LlmEndpointConfigSchema.extend({
-  dialect: SkydiveDialectSchema.default("deepseek"),
+export const SkydiveModelConfigSchema = LlmEndpointOverrideSchema.extend({
+  dialect: SkydiveDialectSchema.optional(),
 });
 export type SkydiveModelConfig = z.infer<typeof SkydiveModelConfigSchema>;
 

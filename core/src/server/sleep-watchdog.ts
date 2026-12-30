@@ -25,7 +25,7 @@ export class EventLoopMonitor {
   private readonly histogram: ReturnType<typeof monitorEventLoopDelay>;
   private running = false;
 
-  constructor(resolutionMs = 1) {
+  constructor(resolutionMs = 10) {
     this.histogram = monitorEventLoopDelay({ resolution: resolutionMs });
   }
 

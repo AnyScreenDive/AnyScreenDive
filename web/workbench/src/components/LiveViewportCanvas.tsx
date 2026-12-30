@@ -225,12 +225,10 @@ export function LiveViewportCanvas({
         msg.bitmap.close();
       } else if (msg.type === "visualCue") {
         const cue = msg.cue;
-        const x = typeof cue.nx === "number" ? cue.nx : typeof cue.x === "number" ? cue.x : null;
-        const y = typeof cue.ny === "number" ? cue.ny : typeof cue.y === "number" ? cue.y : null;
-        if (x !== null && y !== null) {
+        if (typeof cue.nx === "number" && typeof cue.ny === "number") {
           cueSeqRef.current += 1;
           const id = cueSeqRef.current;
-          setCues((prev) => [...prev.slice(-5), { id, kind: cue.kind, x, y, x2: cue.x2, y2: cue.y2 }]);
+          setCues((prev) => [...prev.slice(-5), { id, kind: cue.kind, x: cue.nx, y: cue.ny, x2: cue.nx2, y2: cue.ny2 }]);
           window.setTimeout(() => {
             setCues((prev) => prev.filter((item) => item.id !== id));
           }, cue.kind === "swipe" ? 860 : 720);

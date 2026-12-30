@@ -100,4 +100,27 @@ describe("partitionCookiesForCdp", () => {
     assert.deepEqual(res.expired.map((c) => c.name), ["old"]);
     assert.equal(res.invalid.length, 1);
   });
+
+  it("deduplicates Network.responseReceived for fulfilled mocks without suppressing real requests", () => {
+    const state = new WebNetworkState();
+    state.markMockedResponse("http://127.0.0.1/api/mock", "GET", 1_000);
+    state.networkLog.record({ url: "http://127.0.0.1/api/mock", method: "GET", status: 200, resourceType: "Fetch", mocked: true, tsMs: 1_000 });
+    state.recordRequestWillBeSent({ requestId: "r1", type: "Fetch", request: { url: "http://127.0.0.1/api/mock", method: "GET" } });
+    state.recordResponseReceived({ requestId: "r1", type: "Fetch", response: { url: "http://127.0.0.1/api/mock", status: 200 } }, 1_050);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/mock" }), 1);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/mock", mocked: true }), 1);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/mock", mocked: false }), 0);
+
+    // Subsequent unmocked request to the same URL is recorded normally.
+    state.recordRequestWillBeSent({ requestId: "r2", type: "Fetch", request: { url: "http://127.0.0.1/api/mock", method: "GET" } });
+    state.recordResponseReceived({ requestId: "r2", type: "Fetch", response: { url: "http://127.0.0.1/api/mock", status: 200 } }, 1_100);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/mock" }), 2);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/mock", mocked: false }), 1);
+
+    // Expired mock markers are ignored.
+    state.markMockedResponse("http://127.0.0.1/api/old", "GET", 1_000);
+    state.recordRequestWillBeSent({ requestId: "r3", type: "Fetch", request: { url: "http://127.0.0.1/api/old", method: "GET" } });
+    state.recordResponseReceived({ requestId: "r3", type: "Fetch", response: { url: "http://127.0.0.1/api/old", status: 200 } }, 15_000);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/old", mocked: false }), 1);
+  });
 });

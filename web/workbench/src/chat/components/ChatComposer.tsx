@@ -318,7 +318,12 @@ export function ChatComposer(props: ChatComposerProps) {
     const imgs = files.filter(isSupportedImg);
     if (imgs.length) void appendImages(imgs);
     const textFile = files.find((f) => /\.(txt|md)$/i.test(f.name));
-    if (!textFile) return;
+    if (!textFile) {
+      if (!imgs.length) {
+        transport.shell.notify("info", chatPick("Supported files: .png, .jpg, .webp, .txt, .md", "支持的文件类型：.png, .jpg, .webp, .txt, .md"));
+      }
+      return;
+    }
     if (!isTextFileWithinSizeLimit(textFile.size)) {
       return transport.shell.notify("error", chatPick(`File too large (${textFile.name} exceeds ${Math.round(MAX_TEXT_FILE_BYTES / 1024)} KB)`, `用例文件过大（${textFile.name} 超过 ${Math.round(MAX_TEXT_FILE_BYTES / 1024)} KB 上限），请精简后再导入`));
     }

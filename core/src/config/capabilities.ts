@@ -35,7 +35,10 @@ export function buildCapabilitiesSnapshot(input: BuildCapabilitiesInput): Capabi
   const hasGuiDisplay =
     os === "darwin" || os === "win32" || Boolean(env.DISPLAY?.trim() || env.WAYLAND_DISPLAY?.trim());
 
-  const pluginIds = new Set<string>(input.plugins.map((p) => p.pluginId));
+  const plugins: Record<string, boolean> = {};
+  for (const p of input.plugins) {
+    plugins[p.pluginId] = p.status === "healthy";
+  }
   return CapabilitiesSnapshotSchema.parse({
     schemaVersion: 1,
     coreVersion: input.coreVersion,
@@ -47,10 +50,8 @@ export function buildCapabilitiesSnapshot(input: BuildCapabilitiesInput): Capabi
     port: input.port,
     bindHost: input.bindHost,
     features: {
-      usbAndroid: pluginIds.has("usb-android") && input.runtimes.adbPath !== null,
-      managedChrome: pluginIds.has("chrome-cdp") && input.runtimes.chromePaths.length > 0,
-      vncRemoteDesktop: pluginIds.has("vnc-remote-desktop"),
       hasGuiDisplay,
+      plugins,
     },
     runtimes: toRuntimeReadiness(input.runtimes),
     plugins: input.plugins,

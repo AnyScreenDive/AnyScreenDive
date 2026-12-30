@@ -2,17 +2,32 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CLI_EXIT_CODES,
+  ControlEventSchema,
   DeviceDTOSchema,
+  DeviceInputBatchRequestSchema,
   DeviceInputCapabilitySchema,
   DeviceInputEventSchema,
+  DeviceStateSchema,
+  HostResumeEventSchema,
   InstanceConfigSchema,
+  LlmConfigSchema,
   LlmEndpointConfigSchema,
+  LlmEndpointOverrideSchema,
   MentionSourcesSchema,
   OSP_FEATURES,
+  OSP_TIMEOUTS_MS,
+  OspInstanceSchemaResponseSchema,
   OspManifestSchema,
   OspPluginError,
   PluginRegisterRequestSchema,
   SkydiveBackendSchema,
+  SpawnProviderManifestSchema,
+  StreamErrorEventSchema,
+  StreamVisualCueEventSchema,
+  ToolCallRequestSchema,
+  ToolCallResponseSchema,
+  ToolContentBlockSchema,
+  ToolProgressEventSchema,
   ToolSpecSchema,
   computeInputTimeoutMs,
   parseDeviceId,
@@ -32,6 +47,7 @@ test("branded types parse valid inputs and reject invalid boundaries", () => {
   assert.throws(() => parsePluginId("UpperCase"));
 
   assert.equal(parseDeviceId("192.0.2.10:5555"), "192.0.2.10:5555");
+  assert.equal(parseDeviceId("[fe80::1]:5555"), "[fe80::1]:5555");
   assert.throws(() => parseDeviceId("bad id with spaces"));
 
   assert.equal(parsePts53(0), 0);
@@ -44,7 +60,9 @@ test("branded types parse valid inputs and reject invalid boundaries", () => {
   assert.throws(() => parseGenerationId(1.5));
 
   assert.equal(parseIsoTimestampUtc("2026-12-30T12:34:56Z"), "2026-12-30T12:34:56Z");
-  assert.throws(() => parseIsoTimestampUtc("2026-12-30T12:34:56.123Z"));
+  assert.equal(parseIsoTimestampUtc("2026-12-30T12:34:56.123Z"), "2026-12-30T12:34:56Z");
+  assert.equal(parseIsoTimestampUtc("2026-12-30T12:34:56.123456+00:00"), "2026-12-30T12:34:56Z");
+  assert.throws(() => parseIsoTimestampUtc("2026-12-30T12:34:56+08:00"));
   assert.throws(() => parseIsoTimestampUtc("2026-02-30T00:00:00Z"));
   assert.equal(toIsoTimestampUtc("2026-12-30T12:34:56.987Z"), "2026-12-30T12:34:56Z");
 });
@@ -220,6 +238,22 @@ test("LLM config defaults statefulKvCache to false and CLI exit codes are frozen
   });
   assert.equal(endpoint.statefulKvCache, false);
   assert.deepEqual(CLI_EXIT_CODES, { OK: 0, ERROR: 1, USAGE: 2, NEEDS_INPUT: 3 });
+
+  const cfg = LlmConfigSchema.parse({
+    default: { baseUrl: "http://127.0.0.1:18123/v1", model: "ds" },
+    skydive: { dialect: "deepseek" },
+    pi: { thinkingLevel: "low" },
+  });
+  assert.equal(cfg.default.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(cfg.skydive?.baseUrl, undefined);
+  assert.equal(cfg.skydive?.model, undefined);
+  assert.equal(cfg.skydive?.provider, undefined);
+  assert.equal(cfg.skydive?.statefulKvCache, undefined);
+  assert.equal(cfg.pi?.baseUrl, undefined);
+  assert.equal(cfg.pi?.model, undefined);
+  assert.equal(cfg.pi?.provider, undefined);
+  assert.equal(cfg.pi?.statefulKvCache, undefined);
+  assert.deepEqual(LlmEndpointOverrideSchema.parse({ model: "only-model" }), { model: "only-model" });
 });
 
 test("resize capability and input event enforce bounds and ignore unknown fields", () => {
@@ -257,4 +291,62 @@ test("resize capability and input event enforce bounds and ignore unknown fields
   assert.equal(js.type, "object");
   assert.equal("additionalProperties" in js, false);
   assert.ok(js.properties && typeof js.properties === "object" && "name" in js.properties);
+});
+
+test("v1.0 freeze additions validate aliases, 7-state fallback, wait timeout, tools, and events", () => {
+  assert.equal(OSP_FEATURES.DEVICE_EVENTS, "device-events");
+  assert.equal(OSP_FEATURES.HOST_RESUME, "host-resume");
+  assert.equal(OSP_TIMEOUTS_MS.LIST_DEVICES, 3_000);
+  assert.equal(OSP_TIMEOUTS_MS.LIST_DEVICES_MAX, 5_000);
+  assert.equal(OSP_TIMEOUTS_MS.CREATE_DEVICE, 120_000);
+  assert.equal(OSP_TIMEOUTS_MS.DELETE_DEVICE, 30_000);
+
+  const m = OspManifestSchema.parse({
+    ospVersion: "1",
+    id: "alias-plugin",
+    name: "Alias Plugin",
+    version: "1.0.0",
+    listDevicesTimeoutMs: 4_500,
+    createDeviceTimeoutMs: 180_000,
+  });
+  assert.equal(m.pluginId, "alias-plugin");
+  assert.equal(m.listDevicesTimeoutMs, 4_500);
+  assert.equal(
+    OspManifestSchema.safeParse({ ospVersion: "1", id: "bad", name: "x", version: "1", listDevicesTimeoutMs: 5_001 }).success,
+    false,
+  );
+  assert.equal(SpawnProviderManifestSchema.parse({
+    ospVersion: "1", id: "py-plug", name: "Py", mode: "spawn-provider", runtime: "python", command: "./run.py",
+  }).runtime, "python");
+
+  assert.equal(DeviceStateSchema.parse("provisioning"), "provisioning");
+  assert.equal(DeviceStateSchema.parse("future-unknown-state"), "offline");
+  const dto = DeviceDTOSchema.parse({
+    id: "d1", name: "D1", platform: "desktop", state: "provisioning", statusMessage: "Booting", progress: 42, skills: ["demo"],
+    capabilities: { codecs: ["jpeg"], inputs: ["mouse"], nativeWidth: 2560, nativeHeight: 1440, logicalWidth: 1280, logicalHeight: 720, scaleFactor: 2 },
+  });
+  assert.equal(dto.capabilities.platform, "desktop");
+  assert.equal(dto.capabilities.scaleFactor, 2);
+
+  assert.deepEqual(DeviceInputEventSchema.parse({ type: "wait", durationMs: 500 }), { type: "wait", durationMs: 500 });
+  assert.equal(computeInputTimeoutMs(10, 2_000), 5_700);
+  assert.equal(DeviceInputBatchRequestSchema.parse({
+    events: [{ type: "wait", durationMs: 100 }], idempotencyKey: "k1", requestId: "r1",
+  }).idempotencyKey, "k1");
+
+  const toolReq = ToolCallRequestSchema.parse({ args: {}, expectedGeneration: 2, idempotencyKey: "tk1", requestId: "tr1" });
+  assert.equal(toolReq.expectedGeneration, 2);
+  const block = ToolContentBlockSchema.parse({ type: "artifact", name: "log.txt", mimeType: "text/plain", byteSize: 12 });
+  assert.equal(block.type, "artifact");
+  assert.equal(ToolProgressEventSchema.parse({ text: "Installing", percent: 50, phase: "push" }).percent, 50);
+  const toolResp = ToolCallResponseSchema.parse({ ok: false, errorCode: "BAD_ARG", error: "bad", content: [block], ledgerEntries: [{ k: "v" }], outcomeUnknown: false });
+  assert.equal(toolResp.errorCode, "BAD_ARG");
+
+  const cue = StreamVisualCueEventSchema.parse({ type: "visual_cue", kind: "tap", nx: 0.5, ny: 0.25, x: 999, frameWidth: 1920 });
+  assert.equal("x" in cue, false);
+  assert.equal(StreamErrorEventSchema.parse({ type: "error", errorCode: "DROPPED", message: "lost", recoverable: true }).recoverable, true);
+  assert.equal(HostResumeEventSchema.parse({ reason: "network_shift" }).reason, "network_shift");
+  assert.equal(OspInstanceSchemaResponseSchema.parse({ instanceConfigSchema: null }).instanceConfigSchema, null);
+  assert.equal(ControlEventSchema.parse({ type: "custom", event: "my_ext", data: { n: 1 } }).type, "custom");
+  assert.equal(LlmEndpointConfigSchema.parse({ contextWindow: 128000, maxTokens: 4096, headers: { "X-Test": "1" } }).contextWindow, 128000);
 });

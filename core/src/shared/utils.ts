@@ -112,7 +112,11 @@ export function sanitizeNoProxyForPython(existing?: string): string {
   return [...items].join(",");
 }
 
-export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+export function abortableDelay(
+  ms: number,
+  signal?: AbortSignal,
+  opts?: { unref?: boolean },
+): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
   }
@@ -121,7 +125,9 @@ export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> 
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
+    if (opts?.unref === true) {
+      timer.unref?.();
+    }
     const onAbort = () => {
       clearTimeout(timer);
       reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));

@@ -177,6 +177,17 @@ export const RFB_SECURITY = {
 
 export const MAX_RECT_DIM = 16384;
 export const MAX_RECT_PAYLOAD = 32 * 1024 * 1024;
+export const MAX_RFB_TEXT_LEN = 64 * 1024;
+export const MAX_RFB_CUT_TEXT_LEN = 4 * 1024 * 1024;
+export const MAX_BYTE_QUEUE_BYTES = 64 * 1024 * 1024;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+export function assertRfbLength(label: string, length: number, maxLength: number): number {
+  if (!Number.isInteger(length) || length < 0 || length > maxLength) {
+    throw new Error(`${label} length ${length} exceeds limit (${maxLength} bytes)`);
+  }
+  return length;
+}
 
 export type RfbRect =
   | { kind: "jpeg"; x: number; y: number; w: number; h: number; data: Uint8Array }
@@ -421,6 +432,11 @@ export class ByteQueue {
   private headOffset = 0;
   private totalBytes = 0;
   private waiters: Array<() => void> = [];
+  private readonly maxBytes: number;
+
+  constructor(maxBytes = MAX_BYTE_QUEUE_BYTES) {
+    this.maxBytes = maxBytes;
+  }
 
   get available(): number {
     return this.totalBytes;
@@ -428,8 +444,16 @@ export class ByteQueue {
 
   append(chunk: Uint8Array): void {
     if (chunk.byteLength === 0) return;
-    this.chunks.push(Buffer.from(chunk));
-    this.totalBytes += chunk.byteLength;
+    if (this.totalBytes + chunk.byteLength > this.maxBytes) {
+      throw new Error(
+        `RFB receive queue exceeded ceiling (${this.totalBytes + chunk.byteLength} > ${this.maxBytes} bytes)`,
+      );
+    }
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    this.chunks.push(buf);
+    this.totalBytes += buf.byteLength;
     const pending = this.waiters;
     this.waiters = [];
     for (const wake of pending) wake();
@@ -455,6 +479,7 @@ export class ByteQueue {
   }
 
   async readExact(n: number, signal: AbortSignal): Promise<Buffer> {
+    assertRfbLength("RFB readExact", n, this.maxBytes);
     while (this.totalBytes < n) {
       await this.waitForData(signal);
     }
@@ -468,7 +493,8 @@ export class ByteQueue {
         this.chunks.shift();
         this.headOffset = 0;
       }
-      return Buffer.from(slice);
+      // Return a zero-copy view over the queued chunk; copy only if a tiny slice would pin a huge buffer.
+      return first.length > 64 * 1024 && n * 4 < first.length ? Buffer.from(slice) : slice;
     }
     const out = Buffer.allocUnsafe(n);
     let written = 0;
@@ -514,20 +540,53 @@ export function rgb24ToRgba(rgb: Uint8Array, pixelCount: number): Buffer {
 }
 
 export function applyTightGradient(residuals: Uint8Array, width: number, height: number): Buffer {
-  const rgba = Buffer.allocUnsafe(width * height * 4);
+  const pixelCount = width * height;
+  const rgba = Buffer.allocUnsafe(pixelCount * 4);
+  const out32 = new Uint32Array(rgba.buffer, rgba.byteOffset, pixelCount);
+  const rowStride = width * 4;
+  let s = 0;
+  let d = 0;
+  let idx = 0;
+
   for (let y = 0; y < height; y++) {
+    const hasAbove = y > 0;
     for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const d = idx * 4;
-      const s = idx * 3;
-      for (let c = 0; c < 3; c++) {
-        const left = x > 0 ? rgba[d - 4 + c]! : 0;
-        const above = y > 0 ? rgba[d - width * 4 + c]! : 0;
-        const aboveLeft = x > 0 && y > 0 ? rgba[d - width * 4 - 4 + c]! : 0;
-        const pred = Math.max(0, Math.min(255, left + above - aboveLeft));
-        rgba[d + c] = (pred + residuals[s + c]!) & 0xff;
+      const hasLeft = x > 0;
+      let pr = 0;
+      let pg = 0;
+      let pb = 0;
+      if (hasLeft && hasAbove) {
+        const l = d - 4;
+        const a = d - rowStride;
+        const al = a - 4;
+        pr = rgba[l]! + rgba[a]! - rgba[al]!;
+        pg = rgba[l + 1]! + rgba[a + 1]! - rgba[al + 1]!;
+        pb = rgba[l + 2]! + rgba[a + 2]! - rgba[al + 2]!;
+        if (pr < 0) pr = 0;
+        else if (pr > 255) pr = 255;
+        if (pg < 0) pg = 0;
+        else if (pg > 255) pg = 255;
+        if (pb < 0) pb = 0;
+        else if (pb > 255) pb = 255;
+      } else if (hasLeft) {
+        const l = d - 4;
+        pr = rgba[l]!;
+        pg = rgba[l + 1]!;
+        pb = rgba[l + 2]!;
+      } else if (hasAbove) {
+        const a = d - rowStride;
+        pr = rgba[a]!;
+        pg = rgba[a + 1]!;
+        pb = rgba[a + 2]!;
       }
-      rgba[d + 3] = 255;
+      const r = (pr + residuals[s]!) & 0xff;
+      const g = (pg + residuals[s + 1]!) & 0xff;
+      const b = (pb + residuals[s + 2]!) & 0xff;
+      out32[idx++] = IS_LITTLE_ENDIAN
+        ? (0xff000000 | (b << 16) | (g << 8) | r) >>> 0
+        : ((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0;
+      s += 3;
+      d += 4;
     }
   }
   return rgba;

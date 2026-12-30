@@ -486,7 +486,7 @@ class StartupCaptureHandle:
 
 
 async def begin_startup_capture(device: DeviceBackend, *, out_mp4: str | None = None, max_peaks: int = 8) -> StartupCaptureHandle:
-    from skydive_ext.devices.video_recorder import StreamVideoRecorder
+    from skydive_ext.devices.video_recorder import MjpegPipeVideoRecorder, StreamVideoRecorder
 
     rec_path, rec_started_ms, dev_started = None, None, False
     recorder: Any | None = None
@@ -500,7 +500,12 @@ async def begin_startup_capture(device: DeviceBackend, *, out_mp4: str | None = 
                     dev_started, rec_path, rec_started_ms = True, "recording.mp4", int(time.time() * 1000)
         if not dev_started:
             with contextlib.suppress(Exception):
-                stream_rec = StreamVideoRecorder(device.get_latest_frame, out_mp4, fps=12)
+                codecs = {str(c).lower() for c in (getattr(getattr(device, "capabilities", None), "codecs", ()) or ())}
+                is_jpeg_only = bool(getattr(device, "uses_dirty_rect", False)) or (
+                    bool(codecs) and "h264" not in codecs and bool(codecs & {"jpeg", "mjpeg", "dirty-rect"})
+                )
+                rec_cls = MjpegPipeVideoRecorder if is_jpeg_only else StreamVideoRecorder
+                stream_rec = rec_cls(device.get_latest_frame, out_mp4, fps=12)
                 if stream_rec.start():
                     recorder, rec_path, rec_started_ms = stream_rec, "recording.mp4", int(time.time() * 1000)
         if (dev_started or recorder is not None) and bool(getattr(device, "uses_dirty_rect", False)):

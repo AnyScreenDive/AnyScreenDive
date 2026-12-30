@@ -5,11 +5,18 @@ import {
   type ChatAction,
   type SwiftChatMessage,
   type SwiftChatState,
-  type SwiftRunCard,
   type SwiftSkillDescriptor,
   type SwiftStreamDelta,
-  type SwiftToolCallItem,
 } from "../types.ts";
+import {
+  applyAgUiEventToState,
+  applyMicroPatch,
+  asRec,
+  buildAskUserHttpPayload,
+  normalizePersistedMessage,
+  type AgUiReductionResult,
+  type ChatStateMicroPatch,
+} from "./coreWsEventReducer.ts";
 import {
   createWebShellCapabilities,
   dispatchToShell,
@@ -21,6 +28,14 @@ import {
   type ToastLevel,
 } from "./hostShell.ts";
 
+export {
+  applyAgUiEventToState,
+  buildAskUserHttpPayload,
+  normalizePersistedMessage,
+  type AgUiReductionResult,
+  type ChatStateMicroPatch,
+};
+
 export interface WebSocketLike {
   readonly readyState: number;
   onopen: ((ev: unknown) => void) | null;
@@ -29,14 +44,6 @@ export interface WebSocketLike {
   onclose: ((ev: { code?: number; reason?: string }) => void) | null;
   send(data: string): void;
   close(code?: number, reason?: string): void;
-}
-
-export interface ChatStateMicroPatch {
-  fields?: Partial<SwiftChatState>;
-  messageUpsert?: SwiftChatMessage;
-  messageRemoveId?: string;
-  toolCallUpsert?: { messageId: string; toolCall: SwiftToolCallItem };
-  runCardPatch?: { runId: string; patch: Partial<SwiftRunCard> };
 }
 
 export interface CoreWSTransportOptions {
@@ -61,338 +68,6 @@ const WS_OPEN = 1;
 const RwsCtor =
   (ReconnectingWebSocket as unknown as { default?: typeof ReconnectingWebSocket }).default ??
   ReconnectingWebSocket;
-
-function applyMicroPatch(prev: SwiftChatState, rawPatch: Partial<SwiftChatState> & ChatStateMicroPatch): SwiftChatState {
-  const { fields, messageUpsert, messageRemoveId, toolCallUpsert, runCardPatch, ...topLevel } = rawPatch;
-  let next: SwiftChatState = { ...prev, ...topLevel, ...(fields ?? {}) };
-  if (messageUpsert) {
-    const list = (next.messages ?? []).slice();
-    const idx = list.findIndex((m) => m.id === messageUpsert.id);
-    if (idx >= 0) list[idx] = messageUpsert;
-    else list.push(messageUpsert);
-    next = { ...next, messages: list };
-  }
-  if (messageRemoveId) next = { ...next, messages: (next.messages ?? []).filter((m) => m.id !== messageRemoveId) };
-  if (toolCallUpsert) {
-    const list = (next.messages ?? []).slice();
-    const mi = list.findIndex((m) => m.id === toolCallUpsert.messageId);
-    if (mi >= 0) {
-      const tcs = (list[mi].toolCalls ?? []).slice();
-      const ti = tcs.findIndex((t) => t.id === toolCallUpsert.toolCall.id);
-      if (ti >= 0) tcs[ti] = toolCallUpsert.toolCall;
-      else tcs.push(toolCallUpsert.toolCall);
-      list[mi] = { ...list[mi], toolCalls: tcs };
-      next = { ...next, messages: list };
-    }
-  }
-  if (runCardPatch) {
-    next = {
-      ...next,
-      messages: (next.messages ?? []).map((msg) => {
-        let cur = msg;
-        if (msg.runCard?.runId === runCardPatch.runId) cur = { ...cur, runCard: { ...msg.runCard, ...runCardPatch.patch } };
-        if (msg.toolCalls?.some((tc) => tc.runCard?.runId === runCardPatch.runId)) {
-          cur = {
-            ...cur,
-            toolCalls: msg.toolCalls.map((tc) =>
-              tc.runCard?.runId === runCardPatch.runId ? { ...tc, runCard: { ...tc.runCard, ...runCardPatch.patch } } : tc,
-            ),
-          };
-        }
-        return cur;
-      }),
-    };
-  }
-  return next;
-}
-
-function asRec(v: unknown): Record<string, unknown> | null {
-  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
-export function normalizePersistedMessage(raw: Record<string, unknown>, idx: number): SwiftChatMessage {
-  const roleRaw = String(raw.role ?? "assistantText");
-  const role =
-    roleRaw === "user" || roleRaw === "assistantRun" || roleRaw === "assistantText" || roleRaw === "assistantTurn" || roleRaw === "compaction"
-      ? roleRaw
-      : roleRaw === "assistant"
-        ? "assistantText"
-        : "assistantText";
-  const createdAtMs = typeof raw.createdAtMs === "number" ? raw.createdAtMs : Date.parse(String(raw.createdAt ?? "")) || Date.now();
-  return {
-    id: typeof raw.id === "string" && raw.id ? raw.id : `msg-persisted-${idx}`,
-    role,
-    createdAtMs,
-    text: typeof raw.text === "string" ? raw.text : "",
-    thinkingText: typeof raw.thinkingText === "string" ? raw.thinkingText : typeof raw.thinking === "string" ? raw.thinking : null,
-    toolCalls: Array.isArray(raw.toolCalls) ? (raw.toolCalls as SwiftToolCallItem[]) : [],
-    runCard: (raw.runCard as SwiftRunCard | null | undefined) ?? null,
-    images: Array.isArray(raw.images) ? (raw.images as SwiftChatMessage["images"]) : [],
-    aguiSurfaces: Array.isArray(raw.aguiSurfaces) ? (raw.aguiSurfaces as SwiftChatMessage["aguiSurfaces"]) : [],
-    ...(typeof raw.thinkingDurationMs === "number" ? { thinkingDurationMs: raw.thinkingDurationMs } : {}),
-    ...(typeof raw.turnDurationMs === "number" ? { turnDurationMs: raw.turnDurationMs } : {}),
-    ...(asRec(raw.tokenUsage) ? { tokenUsage: raw.tokenUsage as SwiftChatMessage["tokenUsage"] } : {}),
-    ...(typeof raw.modelId === "string" ? { modelId: raw.modelId } : {}),
-    ...(typeof raw.model === "string" ? { model: raw.model } : {}),
-    ...(typeof raw.turnPhase === "string" ? { turnPhase: raw.turnPhase as SwiftChatMessage["turnPhase"] } : {}),
-    ...(typeof raw.compactionSummary === "string" ? { compactionSummary: raw.compactionSummary } : {}),
-    ...(typeof raw.tokensBefore === "number" ? { tokensBefore: raw.tokensBefore } : {}),
-    ...(typeof raw.tokensAfter === "number" ? { tokensAfter: raw.tokensAfter } : {}),
-  };
-}
-
-export function buildAskUserHttpPayload(action: Extract<ChatAction, { type: "submitAskUser" }>): {
-  requestId: string;
-  answer?: string;
-  answers?: Record<string, unknown>;
-  cancelled?: boolean;
-} {
-  const cancelled = action.status === "skipped" || action.status === "cancelled";
-  const answer = !cancelled
-    ? action.text ?? (action.selectedIds?.length === 1 ? action.selectedIds[0] : undefined)
-    : undefined;
-  const answers = !cancelled
-    ? action.fieldValues ?? (action.selectedIds?.length ? { selectedIds: action.selectedIds } : undefined)
-    : undefined;
-  return {
-    requestId: action.requestId,
-    ...(answer !== undefined ? { answer } : {}),
-    ...(answers !== undefined ? { answers } : {}),
-    ...(cancelled ? { cancelled: true } : {}),
-  };
-}
-
-export interface AgUiReductionResult {
-  state: SwiftChatState;
-  activeAssistantMsgId: string | null;
-  delta?: SwiftStreamDelta;
-  runStatus?: "idle" | "running" | "needs_input" | "error";
-  errorMessage?: string;
-}
-
-function ensureMsgInState(
-  state: SwiftChatState,
-  activeAssistantMsgId: string | null,
-  turnId?: string,
-  nowMs = Date.now(),
-): { state: SwiftChatState; msg: SwiftChatMessage; msgId: string } {
-  const targetId = activeAssistantMsgId ?? (turnId ? `asst-${turnId}` : `asst-${nowMs}`);
-  const existing = state.messages.find((m) => m.id === targetId);
-  if (existing) return { state, msg: existing, msgId: targetId };
-  const created: SwiftChatMessage = {
-    id: targetId,
-    role: "assistantTurn",
-    createdAtMs: nowMs,
-    text: "",
-    thinkingText: "",
-    toolCalls: [],
-    aguiSurfaces: [],
-    turnPhase: "thinking",
-  };
-  return { state: { ...state, messages: [...state.messages, created] }, msg: created, msgId: targetId };
-}
-
-function applyToolProgress(
-  state: SwiftChatState,
-  activeAssistantMsgId: string | null,
-  raw: Record<string, unknown>,
-  turnId?: string,
-): AgUiReductionResult {
-  const id = String(raw.toolCallId ?? raw.callId ?? "").trim();
-  if (!id) return { state, activeAssistantMsgId };
-  const holder = state.messages.find((msg) => msg.toolCalls?.some((t) => t.id === id));
-  const ensured = holder
-    ? { state, msg: holder, msgId: activeAssistantMsgId ?? holder.id }
-    : ensureMsgInState(state, activeAssistantMsgId, turnId);
-  const existing = ensured.msg.toolCalls?.find((t) => t.id === id);
-  if (!existing) return { state: ensured.state, activeAssistantMsgId: ensured.msgId };
-  const line = typeof raw.text === "string" ? raw.text : typeof raw.delta === "string" ? raw.delta : undefined;
-  const stageIndex = typeof raw.stageIndex === "number" && Number.isFinite(raw.stageIndex) ? raw.stageIndex : undefined;
-  const stageTotal = typeof raw.stageTotal === "number" && Number.isFinite(raw.stageTotal) ? raw.stageTotal : undefined;
-  const phase = typeof raw.phase === "string" && raw.phase.trim() ? raw.phase : undefined;
-  const liveTailLines = Array.isArray(raw.liveTailLines)
-    ? raw.liveTailLines.map((l) => String(l ?? "").trim()).filter(Boolean)
-    : undefined;
-  const runCardRec = asRec(raw.runCard);
-  const nextToolCall: SwiftToolCallItem = {
-    ...existing,
-    ...(line !== undefined ? { progressText: line } : {}),
-    ...(stageIndex !== undefined ? { stageIndex } : {}),
-    ...(stageTotal !== undefined ? { stageTotal } : {}),
-    ...(phase !== undefined ? { phase } : {}),
-    ...(liveTailLines !== undefined ? { liveTailLines } : {}),
-    ...(runCardRec ? { runCard: runCardRec as unknown as SwiftRunCard } : {}),
-  };
-  return {
-    state: applyMicroPatch(ensured.state, { toolCallUpsert: { messageId: ensured.msg.id, toolCall: nextToolCall } }),
-    activeAssistantMsgId: ensured.msgId,
-  };
-}
-
-export function applyAgUiEventToState(
-  inputState: SwiftChatState,
-  activeAssistantMsgId: string | null,
-  ev: Record<string, unknown>,
-  turnId?: string,
-  nowMs = Date.now(),
-): AgUiReductionResult {
-  const type = String(ev.type ?? "");
-  if (type === "RUN_STARTED") {
-    const { state, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    return { state: { ...state, isRunning: true, activeTurnPhase: "thinking" }, activeAssistantMsgId: msgId, runStatus: "running" };
-  }
-  if (type === "THINKING_CONTENT" && typeof ev.delta === "string") {
-    const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    return {
-      state: applyMicroPatch(state, { messageUpsert: { ...msg, thinkingText: `${msg.thinkingText ?? ""}${ev.delta}`, turnPhase: "thinking" } }),
-      activeAssistantMsgId: msgId,
-      delta: { messageId: msg.id, thinkingDelta: ev.delta, turnPhase: "thinking" },
-    };
-  }
-  if (type === "THINKING_END" && typeof ev.durationMs === "number") {
-    const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    return {
-      state: applyMicroPatch(state, { messageUpsert: { ...msg, thinkingDurationMs: ev.durationMs } }),
-      activeAssistantMsgId: msgId,
-    };
-  }
-  if (type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
-    const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    return {
-      state: applyMicroPatch(state, { messageUpsert: { ...msg, text: `${msg.text ?? ""}${ev.delta}`, turnPhase: "streaming" } }),
-      activeAssistantMsgId: msgId,
-      delta: { messageId: msg.id, textDelta: ev.delta, turnPhase: "streaming" },
-    };
-  }
-  if (type === "TOOL_CALL_START") {
-    const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    const id = String(ev.toolCallId ?? `tc-${nowMs}`);
-    const tc: SwiftToolCallItem = {
-      id,
-      toolName: String(ev.toolCallName ?? "tool"),
-      argsSummary: String(ev.argsSummary ?? ""),
-      status: "running",
-      category: (ev.category as SwiftToolCallItem["category"]) ?? null,
-    };
-    return {
-      state: applyMicroPatch(state, { fields: { isRunning: true, activeTurnPhase: "calling_tool" }, toolCallUpsert: { messageId: msg.id, toolCall: tc } }),
-      activeAssistantMsgId: msgId,
-    };
-  }
-  if (type === "TOOL_CALL_ARGS" && typeof ev.delta === "string") {
-    const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    const id = String(ev.toolCallId ?? "");
-    const existing = msg.toolCalls?.find((t) => t.id === id);
-    if (!existing) return { state, activeAssistantMsgId: msgId };
-    return {
-      state: applyMicroPatch(state, { toolCallUpsert: { messageId: msg.id, toolCall: { ...existing, argsJson: `${existing.argsJson ?? ""}${ev.delta}` } } }),
-      activeAssistantMsgId: msgId,
-    };
-  }
-  if (type === "TOOL_CALL_PROGRESS") {
-    return applyToolProgress(inputState, activeAssistantMsgId, ev, turnId);
-  }
-  if (type === "TOOL_CALL_RESULT") {
-    const id = String(ev.toolCallId ?? "");
-    const holder = inputState.messages.find((msg) => msg.toolCalls?.some((t) => t.id === id));
-    const ensured = holder
-      ? { state: inputState, msg: holder, msgId: activeAssistantMsgId ?? holder.id }
-      : ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    const existing = ensured.msg.toolCalls?.find((t) => t.id === id);
-    const runCardRec = asRec(ev.runCard) ?? asRec(asRec(ev.details)?.runCard);
-    const runCard = runCardRec ? (runCardRec as unknown as SwiftRunCard) : undefined;
-    if (!existing && !runCard) return { state: ensured.state, activeAssistantMsgId: ensured.msgId };
-    const nextToolCall: SwiftToolCallItem = {
-      ...(existing ?? {
-        id: id || `tc-${nowMs}`,
-        toolName: String(ev.toolCallName ?? (runCard ? "run_skydive_case" : "tool")),
-        argsSummary: "",
-      }),
-      status: ev.ok === false ? "error" : "done",
-      outputPreview: typeof ev.content === "string" ? ev.content : existing?.outputPreview ?? null,
-      elapsedMs: typeof ev.elapsedMs === "number" ? ev.elapsedMs : existing?.elapsedMs,
-      ...(typeof ev.mediaUrl === "string" ? { mediaUrl: ev.mediaUrl } : {}),
-      ...(runCard ? { runCard } : {}),
-    };
-    return {
-      state: applyMicroPatch(ensured.state, {
-        ...(runCard ? { messageUpsert: { ...ensured.msg, runCard: ensured.msg.runCard ?? runCard } } : {}),
-        toolCallUpsert: { messageId: ensured.msg.id, toolCall: nextToolCall },
-      }),
-      activeAssistantMsgId: ensured.msgId,
-    };
-  }
-  if (type === "RUN_FINISHED" || type === "RUN_ERROR") {
-    const m = activeAssistantMsgId ? inputState.messages.find((x) => x.id === activeAssistantMsgId) : null;
-    const errText = type === "RUN_ERROR" ? String(ev.message ?? "Run failed") : undefined;
-    const next = m ? applyMicroPatch(inputState, { messageUpsert: { ...m, turnPhase: type === "RUN_ERROR" ? "error" : "idle" } }) : inputState;
-    return {
-      state: { ...next, isRunning: false, activeTurnPhase: type === "RUN_ERROR" ? "error" : "idle" },
-      activeAssistantMsgId: null,
-      runStatus: type === "RUN_ERROR" ? "error" : "idle",
-      errorMessage: errText,
-    };
-  }
-  if (type === "STATE_SNAPSHOT") {
-    const snap = asRec(ev.snapshot);
-    if (snap && typeof snap.turnPhase === "string") {
-      return {
-        state: { ...inputState, activeTurnPhase: snap.turnPhase as SwiftChatState["activeTurnPhase"] },
-        activeAssistantMsgId,
-      };
-    }
-    return { state: inputState, activeAssistantMsgId };
-  }
-  if (type === "CUSTOM") {
-    const val = asRec(ev.value);
-    if (ev.name === "agui.surface" || ev.name === "surface") {
-      const surface = asRec(val?.surface);
-      const mode = val?.mode === "remove" ? "remove" : "upsert";
-      const sid = typeof surface?.id === "string" ? surface.id : typeof val?.id === "string" ? val.id : null;
-      if (!sid) return { state: inputState, activeAssistantMsgId };
-      if (mode === "remove") {
-        const nextMessages = inputState.messages.map((msg) =>
-          msg.aguiSurfaces?.some((s) => s.id === sid)
-            ? { ...msg, aguiSurfaces: msg.aguiSurfaces.filter((s) => s.id !== sid) }
-            : msg,
-        );
-        return { state: { ...inputState, messages: nextMessages }, activeAssistantMsgId };
-      }
-      if (!surface) return { state: inputState, activeAssistantMsgId };
-      const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-      const cur = msg.aguiSurfaces ?? [];
-      const nextSurfaces = [...cur.filter((s) => s.id !== sid), surface as NonNullable<SwiftChatMessage["aguiSurfaces"]>[number]];
-      return {
-        state: applyMicroPatch(state, { messageUpsert: { ...msg, aguiSurfaces: nextSurfaces } }),
-        activeAssistantMsgId: msgId,
-      };
-    }
-    if (ev.name === "tool_call_progress" && val) {
-      return applyToolProgress(inputState, activeAssistantMsgId, val, turnId);
-    }
-    if (ev.name === "ask_user" && val) {
-      const req = (val.request ?? val.question ?? val.pendingQuestion) as SwiftChatState["pendingQuestion"];
-      if (req) {
-        return {
-          state: { ...inputState, pendingQuestion: req },
-          activeAssistantMsgId,
-          runStatus: "needs_input",
-        };
-      }
-    }
-    if (ev.name === "ask_user_dismiss") {
-      const rid = typeof val?.requestId === "string" ? val.requestId : null;
-      const cur = inputState.pendingQuestion;
-      if (!cur || (rid && cur.requestId !== rid)) return { state: inputState, activeAssistantMsgId };
-      return {
-        state: { ...inputState, pendingQuestion: null },
-        activeAssistantMsgId,
-        runStatus: inputState.isRunning ? "running" : "idle",
-      };
-    }
-  }
-  return { state: inputState, activeAssistantMsgId };
-}
 
 export class CoreWSTransport implements HostTransport {
   readonly serial: string;
@@ -436,7 +111,7 @@ export class CoreWSTransport implements HostTransport {
       ...INITIAL_STATE,
       activeSessionId: options.sessionId ?? null,
       platform: options.platform,
-      deviceKind: options.platform === "web" ? "browser" : "mobile",
+      deviceKind: options.platform === "web" ? "browser" : options.platform === "desktop" ? "desktop" : "mobile",
       deviceLabel: options.deviceLabel ?? null,
     };
   }
@@ -462,7 +137,7 @@ export class CoreWSTransport implements HostTransport {
     if (normalized) void this.fetchSessionSnapshot(normalized);
   }
 
-  private async fetchSessionSnapshot(targetSessionId: string): Promise<void> {
+  private async fetchSessionSnapshot(targetSessionId: string, forceReconcile = false): Promise<void> {
     try {
       const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, { credentials: "same-origin" });
       if (!res.ok) return;
@@ -472,14 +147,16 @@ export class CoreWSTransport implements HostTransport {
           pendingQuestion?: SwiftChatState["pendingQuestion"];
           contextWindowState?: SwiftChatState["contextWindowState"];
           modelId?: string | null;
+          isRunning?: boolean;
         };
       };
       const proj = json.session;
       if (!proj || this.disposed || this.currentState.activeSessionId !== targetSessionId) return;
-      if (this.currentState.isRunning || this.currentState.messages.length > 0) return;
+      if (!forceReconcile && (this.currentState.isRunning || this.currentState.messages.length > 0)) return;
       this.emitState({
         ...this.currentState,
         messages: (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i)),
+        isRunning: Boolean(proj.isRunning),
         pendingQuestion: proj.pendingQuestion ?? null,
         contextWindowState: proj.contextWindowState ?? null,
         ...(proj.modelId ? { piModel: proj.modelId } : {}),
@@ -518,6 +195,16 @@ export class CoreWSTransport implements HostTransport {
       maxEnqueuedMessages: 0,
     });
     this.ws = rws;
+    rws.onopen = () => {
+      if (this.disposed || this.ws !== rws) return;
+      const sid = this.currentState.activeSessionId;
+      if (sid && this.currentState.isRunning) void this.fetchSessionSnapshot(sid, true);
+      this.emitState({ ...this.currentState });
+    };
+    rws.onclose = () => {
+      if (this.disposed || this.ws !== rws) return;
+      this.emitState({ ...this.currentState });
+    };
     rws.onmessage = (ev) => { if (!this.disposed && this.ws === rws) this.handleInboundRaw(ev.data); };
     rws.onerror = () => {};
   }
@@ -533,6 +220,7 @@ export class CoreWSTransport implements HostTransport {
 
   private async hydrateFromHttp(): Promise<void> {
     const initialSid = this.currentState.activeSessionId;
+    let hasApiKey: boolean | null = null;
     let skills: SwiftSkillDescriptor[] | null = null;
     let loadedSession: {
       messages: SwiftChatMessage[];
@@ -541,6 +229,15 @@ export class CoreWSTransport implements HostTransport {
       modelId?: string | null;
     } | null = null;
     try {
+      const srSettings = await fetch(`${this.apiBase()}/api/v1/settings`, { credentials: "same-origin" });
+      if (srSettings.ok) {
+        const raw = (await srSettings.json()) as {
+          settings?: { llm?: { default?: { hasApiKey?: boolean }; hasApiKey?: boolean } };
+          llm?: { default?: { hasApiKey?: boolean }; hasApiKey?: boolean };
+        };
+        const llm = raw.settings?.llm ?? raw.llm;
+        hasApiKey = Boolean(llm?.default?.hasApiKey ?? llm?.hasApiKey);
+      }
       if (this.pluginId) {
         const sr = await fetch(`${this.apiBase()}/api/v1/skills?pluginId=${encodeURIComponent(this.pluginId)}`, { credentials: "same-origin" });
         if (sr.ok) {
@@ -561,7 +258,14 @@ export class CoreWSTransport implements HostTransport {
       if (initialSid) {
         const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(initialSid)}`, { credentials: "same-origin" });
         if (res.ok) {
-          const json = (await res.json()) as { session?: { messages?: Array<Record<string, unknown>>; pendingQuestion?: SwiftChatState["pendingQuestion"]; contextWindowState?: SwiftChatState["contextWindowState"]; modelId?: string | null } };
+          const json = (await res.json()) as {
+            session?: {
+              messages?: Array<Record<string, unknown>>;
+              pendingQuestion?: SwiftChatState["pendingQuestion"];
+              contextWindowState?: SwiftChatState["contextWindowState"];
+              modelId?: string | null;
+            };
+          };
           const proj = json.session;
           if (proj) {
             loadedSession = {
@@ -578,13 +282,9 @@ export class CoreWSTransport implements HostTransport {
     }
     if (this.disposed) return;
     let next = this.currentState;
+    if (hasApiKey !== null) next = { ...next, hasApiKey };
     if (skills) next = { ...next, skills };
-    if (
-      loadedSession &&
-      next.activeSessionId === initialSid &&
-      !next.isRunning &&
-      next.messages.length === 0
-    ) {
+    if (loadedSession && next.activeSessionId === initialSid && !next.isRunning && next.messages.length === 0) {
       next = {
         ...next,
         messages: loadedSession.messages,
@@ -594,6 +294,23 @@ export class CoreWSTransport implements HostTransport {
       };
     }
     this.emitState(next);
+  }
+
+  private enqueueFollowUpItem(text: string, images?: SwiftChatMessage["images"]): void {
+    const trimmed = text.trim();
+    if (!trimmed && (!images || images.length === 0)) return;
+    this.emitState({
+      ...this.currentState,
+      followUpQueue: [
+        ...(this.currentState.followUpQueue ?? []),
+        {
+          id: `fq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          text: trimmed,
+          images: images ?? [],
+          createdAtMs: Date.now(),
+        },
+      ],
+    });
   }
 
   dispatch(action: ChatAction): void {
@@ -609,44 +326,36 @@ export class CoreWSTransport implements HostTransport {
     if (!isCoreAction(action)) return;
     switch (action.type) {
       case "send":
-      case "sendPrompt":
-        void this.sendPrompt(action.text ?? action.prompt ?? "", action.images);
+      case "sendPrompt": {
+        const txt = action.text ?? action.prompt ?? "";
+        if (this.currentState.isRunning) this.enqueueFollowUpItem(txt, action.images);
+        else void this.sendPrompt(txt, action.images);
         return;
+      }
       case "steer":
         void this.steerActiveTurn(action.text ?? action.prompt ?? "", action.images);
         return;
-      case "enqueueFollowUp": {
-        const text = (action.text ?? action.prompt ?? "").trim();
-        if (!text && (!action.images || action.images.length === 0)) return;
-        const item = {
-          id: `fq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          text,
-          images: action.images ?? [],
-          createdAtMs: Date.now(),
-        };
+      case "enqueueFollowUp":
+        this.enqueueFollowUpItem(action.text ?? action.prompt ?? "", action.images);
+        return;
+      case "editFollowUp":
         this.emitState({
           ...this.currentState,
-          followUpQueue: [...(this.currentState.followUpQueue ?? []), item],
+          followUpQueue: (this.currentState.followUpQueue ?? []).map((item) =>
+            item.id === action.id ? { ...item, text: action.text ?? item.text } : item,
+          ),
         });
         return;
-      }
-      case "editFollowUp": {
-        const queue = (this.currentState.followUpQueue ?? []).map((item) =>
-          item.id === action.id ? { ...item, text: action.text ?? item.text } : item,
-        );
-        this.emitState({ ...this.currentState, followUpQueue: queue });
+      case "removeFollowUp":
+        this.emitState({
+          ...this.currentState,
+          followUpQueue: (this.currentState.followUpQueue ?? []).filter((item) => item.id !== action.id),
+        });
         return;
-      }
-      case "removeFollowUp": {
-        const queue = (this.currentState.followUpQueue ?? []).filter((item) => item.id !== action.id);
-        this.emitState({ ...this.currentState, followUpQueue: queue });
-        return;
-      }
       case "moveFollowUp": {
         const queue = [...(this.currentState.followUpQueue ?? [])];
         const idx = queue.findIndex((item) => item.id === action.id);
-        const dir = action.direction === "up" ? -1 : 1;
-        const target = idx + dir;
+        const target = idx + (action.direction === "up" ? -1 : 1);
         if (idx >= 0 && target >= 0 && target < queue.length) {
           const [moved] = queue.splice(idx, 1);
           if (moved) queue.splice(target, 0, moved);
@@ -655,8 +364,20 @@ export class CoreWSTransport implements HostTransport {
         return;
       }
       case "retryTurn": {
-        const lastUser = [...this.currentState.messages].reverse().find((m) => m.role === "user");
-        if (lastUser?.text) void this.sendPrompt(lastUser.text, lastUser.images);
+        const msgs = this.currentState.messages;
+        const targetIdx = action.messageId ? msgs.findIndex((m) => m.id === action.messageId) : -1;
+        let userMsg: SwiftChatMessage | undefined;
+        if (targetIdx > 0) {
+          for (let i = targetIdx - 1; i >= 0; i--) {
+            if (msgs[i]?.role === "user") { userMsg = msgs[i]; break; }
+          }
+        }
+        if (!userMsg) userMsg = [...msgs].reverse().find((m) => m.role === "user");
+        const prompt = (action.prompt ?? userMsg?.text ?? "").trim();
+        if (prompt || (userMsg?.images?.length ?? 0) > 0) {
+          const skipDuplicate = Boolean(msgs.length > 0 && msgs[msgs.length - 1]?.role === "user");
+          void this.sendPrompt(prompt, userMsg?.images, skipDuplicate);
+        }
         return;
       }
       case "stop":
@@ -743,7 +464,7 @@ export class CoreWSTransport implements HostTransport {
     await this.sendPrompt(text, images);
   }
 
-  private async sendPrompt(text: string, images?: SwiftChatMessage["images"]): Promise<void> {
+  private async sendPrompt(text: string, images?: SwiftChatMessage["images"], skipUserAppend = false): Promise<void> {
     const prompt = text.trim();
     if (!prompt && (!images || images.length === 0)) return;
     if (!this.pluginId || !this.deviceId) return;
@@ -765,7 +486,8 @@ export class CoreWSTransport implements HostTransport {
       images: images ?? [],
     };
     this.activeAssistantMsgId = null;
-    this.emitState({ ...this.currentState, messages: [...this.currentState.messages, userMsg], isRunning: true, activeTurnPhase: "thinking" });
+    const nextMessages = skipUserAppend ? this.currentState.messages : [...this.currentState.messages, userMsg];
+    this.emitState({ ...this.currentState, messages: nextMessages, isRunning: true, activeTurnPhase: "thinking" });
     this.onRunStatusChange?.("running");
     try {
       const res = await fetch(`${this.apiBase()}/api/v1/sessions/send`, {
@@ -793,22 +515,41 @@ export class CoreWSTransport implements HostTransport {
       const msg = err instanceof Error ? err.message : String(err);
       this.shell.notify("error", msg);
       this.onRunStatusChange?.("error");
-      this.emitState({ ...this.currentState, isRunning: false, activeTurnPhase: "error" });
+      const errAssistant: SwiftChatMessage = {
+        id: `err-${Date.now()}`,
+        role: "assistant",
+        createdAtMs: Date.now(),
+        text: `Request failed: ${msg}`,
+        images: [],
+      };
+      this.emitState({
+        ...this.currentState,
+        messages: [...this.currentState.messages, errAssistant],
+        isRunning: false,
+        activeTurnPhase: "error",
+      });
+      if (prompt) this.injectExternalComposerInsert(prompt);
     }
   }
 
   private async stopActiveTask(): Promise<void> {
     if (!this.pluginId || !this.deviceId) return;
     try {
-      await fetch(`${this.apiBase()}/api/v1/tasks/stop`, {
+      const res = await fetch(`${this.apiBase()}/api/v1/tasks/stop`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pluginId: this.pluginId, deviceId: this.deviceId }),
       });
-    } catch {}
-    this.emitState({ ...this.currentState, isRunning: false, activeTurnPhase: "idle" });
-    this.onRunStatusChange?.("idle");
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(json.error ?? `HTTP ${res.status}`);
+      }
+      this.emitState({ ...this.currentState, isRunning: false, activeTurnPhase: "idle" });
+      this.onRunStatusChange?.("idle");
+    } catch (err) {
+      this.shell.notify("error", err instanceof Error ? err.message : "Failed to stop active task");
+    }
   }
 
   private async exportActiveSession(): Promise<void> {
@@ -851,15 +592,15 @@ export class CoreWSTransport implements HostTransport {
     if (reduced.errorMessage) this.shell.notify("error", reduced.errorMessage);
     if (reduced.runStatus) this.onRunStatusChange?.(reduced.runStatus);
     if (reduced.state !== this.currentState) this.emitState(reduced.state);
-    if (
-      ev.type === "RUN_FINISHED" &&
-      !reduced.state.isRunning &&
-      !reduced.state.pendingQuestion &&
-      (this.currentState.followUpQueue?.length ?? 0) > 0
-    ) {
-      const [next, ...rest] = this.currentState.followUpQueue!;
-      this.emitState({ ...this.currentState, followUpQueue: rest });
-      if (next) void this.sendPrompt(next.text, next.images);
+    if (ev.type === "RUN_FINISHED" && !reduced.state.isRunning && !reduced.state.pendingQuestion) {
+      const queue = this.currentState.followUpQueue ?? [];
+      if (queue.length > 0) {
+        const [next, ...rest] = queue;
+        this.emitState({ ...this.currentState, followUpQueue: rest });
+        const sid = this.currentState.activeSessionId;
+        if (sid) void this.fetchSessionSnapshot(sid, true);
+        if (next) void this.sendPrompt(next.text, next.images);
+      }
     }
   }
 

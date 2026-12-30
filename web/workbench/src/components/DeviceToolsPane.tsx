@@ -96,6 +96,7 @@ function ToolCard({
   const fields = parseParamFields(tool.params);
   const [rawJsonMode, setRawJsonMode] = useState(false);
   const [fieldValues, setFieldValues] = useState<Record<string, unknown>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [rawJson, setRawJson] = useState("{}");
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ToolInvocationResultDTO | null>(null);
@@ -115,20 +116,20 @@ function ToolCard({
       }
     }
     const out: Record<string, unknown> = {};
+    const nextErrs: Record<string, string> = {};
     for (const field of fields) {
       const val = fieldValues[field.name];
       if (val === undefined || val === "") {
         if (field.required && field.kind !== "boolean") {
-          addToast("error", t("tools.requiredFieldError", "{{field}} is required", { field: field.name }));
-          return null;
+          nextErrs[field.name] = t("tools.requiredFieldError", "{{field}} is required", { field: field.name });
         }
         continue;
       }
       if (field.kind === "number") {
         const num = Number(val);
         if (!Number.isFinite(num)) {
-          addToast("error", t("tools.invalidNumber", "{{field}}: expected a valid number", { field: field.name }));
-          return null;
+          nextErrs[field.name] = t("tools.invalidNumber", "{{field}}: expected a valid number", { field: field.name });
+          continue;
         }
         out[field.name] = num;
       } else if (field.kind === "boolean") {
@@ -137,12 +138,17 @@ function ToolCard({
         try {
           out[field.name] = JSON.parse(String(val));
         } catch {
-          addToast("error", t("tools.invalidFieldJson", "{{field}}: invalid JSON", { field: field.name }));
-          return null;
+          nextErrs[field.name] = t("tools.invalidFieldJson", "{{field}}: invalid JSON", { field: field.name });
         }
       } else {
         out[field.name] = String(val);
       }
+    }
+    setFieldErrors(nextErrs);
+    const firstErr = Object.values(nextErrs)[0];
+    if (firstErr) {
+      addToast("error", firstErr);
+      return null;
     }
     return out;
   };
@@ -266,13 +272,28 @@ function ToolCard({
                     </span>
                     <input
                       type={field.kind === "number" ? "number" : "text"}
-                      className="h-[30px] px-2.5 rounded-[8px] border-[0.5px] border-wb-sep bg-wb-input text-[12px] text-wb-text outline-none focus:border-wb-accent focus:ring-2 focus:ring-wb-accent/20 wb-mono"
+                      aria-invalid={Boolean(fieldErrors[field.name])}
+                      className={`h-[30px] px-2.5 rounded-[8px] border-[0.5px] bg-wb-input text-[12px] text-wb-text outline-none focus:ring-2 wb-mono ${
+                        fieldErrors[field.name]
+                          ? "border-wb-red focus:border-wb-red focus:ring-wb-red/20"
+                          : "border-wb-sep focus:border-wb-accent focus:ring-wb-accent/20"
+                      }`}
                       placeholder={buildFieldPlaceholder(field, (k, o) => (typeof o === "string" ? t(k, o) : t(k, o)))}
                       value={value === undefined ? "" : String(value)}
-                      onChange={(e) =>
-                        setFieldValues((prev) => ({ ...prev, [field.name]: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        setFieldValues((prev) => ({ ...prev, [field.name]: e.target.value }));
+                        if (fieldErrors[field.name]) {
+                          setFieldErrors((prev) => {
+                            const next = { ...prev };
+                            delete next[field.name];
+                            return next;
+                          });
+                        }
+                      }}
                     />
+                    {fieldErrors[field.name] && (
+                      <span className="text-[10.5px] text-wb-red font-medium">{fieldErrors[field.name]}</span>
+                    )}
                   </label>
                 );
               })}
@@ -388,7 +409,7 @@ export function DeviceToolsPane({
             <button
               type="button"
               className="wb-pill-btn is-compact active:scale-[0.97]"
-              disabled={!clipboardText}
+              disabled={!clipboardText.trim()}
               onClick={() => void handleClipboard(false)}
             >
               {t("tools.clipboardSend", "Copy")}
@@ -396,7 +417,7 @@ export function DeviceToolsPane({
             <button
               type="button"
               className="wb-pill-btn is-compact is-primary active:scale-[0.97]"
-              disabled={!clipboardText}
+              disabled={!clipboardText.trim()}
               onClick={() => void handleClipboard(true)}
             >
               {t("tools.clipboardPaste", "Paste")}

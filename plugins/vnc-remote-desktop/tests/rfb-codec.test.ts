@@ -11,6 +11,7 @@ import {
 import { VNC_TOOLKIT_MANIFEST } from "../src/tools.ts";
 import {
   applyTightGradient,
+  assertRfbLength,
   ByteQueue,
   clampDesktopSize,
   coversFullFrame,
@@ -344,5 +345,39 @@ describe("ExtendedDesktopSize & SetDesktopSize", () => {
     assert.equal(clipProps.text?.type, "string");
     assert.equal(clipProps.paste?.type, "boolean");
     assert.equal(clipProps.paste?.default, true);
+  });
+
+  it("caps untrusted RFB lengths and ByteQueue buffering", async () => {
+    assert.equal(assertRfbLength("name", 64, 128), 64);
+    assert.throws(() => assertRfbLength("name", 0x7fffffff, 65536), /exceeds limit/);
+    assert.throws(() => assertRfbLength("name", -1, 65536), /exceeds limit/);
+
+    const q = new ByteQueue(8);
+    q.append(Buffer.from([1, 2, 3, 4]));
+    assert.throws(() => q.append(Buffer.from([5, 6, 7, 8, 9])), /exceeded ceiling/);
+    const ctrl = new AbortController();
+    const out = await q.readExact(4, ctrl.signal);
+    assert.deepEqual(Array.from(out), [1, 2, 3, 4]);
+    await assert.rejects(() => q.readExact(9, ctrl.signal), /exceeds limit/);
+  });
+
+  it("decodes multi-row Tight gradient residuals accurately via Uint32Array", () => {
+    // 2x2 residuals with clamped left + above - aboveLeft predictor:
+    // (0,0): res (10,20,30) -> (10,20,30)
+    // (1,0): pred (10,20,30) + res (250,5,0) -> (4,25,30)
+    // (0,1): pred (10,20,30) + res (5,240,10) -> (15,4,40)
+    // (1,1): pred clamp(4+15-10=9, 25+4-20=9, 30+40-30=40) + res (1,2,3) -> (10,11,43)
+    const residuals = Uint8Array.from([
+      10, 20, 30, 250, 5, 0,
+      5, 240, 10, 1, 2, 3,
+    ]);
+    const rgba = applyTightGradient(residuals, 2, 2);
+    assert.deepEqual(
+      Array.from(rgba),
+      [
+        10, 20, 30, 255, 4, 25, 30, 255,
+        15, 4, 40, 255, 10, 11, 43, 255,
+      ],
+    );
   });
 });

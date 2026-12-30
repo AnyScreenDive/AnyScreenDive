@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { access, mkdir } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { access, mkdir, readFile, rm } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -39,9 +39,23 @@ import {
 } from "./framing.ts";
 
 export const DEFAULT_SCRCPY_SERVER_VERSION = "3.3.3";
+export const DEFAULT_SCRCPY_SERVER_SHA256 = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0";
 export const READY_WAIT_TIMEOUT_MS = OSP_TIMEOUTS_MS.INPUT_BASE;
 const HANDSHAKE_TIMEOUT_MS = 4_500;
 const STOP_TIMEOUT_MS = 2_500;
+const MIN_SCRCPY_JAR_BYTES = 10_000;
+
+export function isValidScrcpyJar(bytes: Uint8Array, expectedSha256?: string): boolean {
+  if (bytes.byteLength < MIN_SCRCPY_JAR_BYTES) return false;
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
+    return false;
+  }
+  if (expectedSha256) {
+    const actual = createHash("sha256").update(bytes).digest("hex");
+    if (actual !== expectedSha256.trim().toLowerCase()) return false;
+  }
+  return true;
+}
 
 export interface ScrcpyServerInfo {
   readonly path: string;
@@ -80,6 +94,23 @@ export async function resolveScrcpyServer(opts: {
   signal?: AbortSignal;
 }): Promise<ScrcpyServerInfo> {
   const version = process.env.SCRCPY_SERVER_VERSION?.trim() || DEFAULT_SCRCPY_SERVER_VERSION;
+  const expectedSha256 =
+    process.env.SCRCPY_SERVER_SHA256?.trim() ||
+    (version === DEFAULT_SCRCPY_SERVER_VERSION ? DEFAULT_SCRCPY_SERVER_SHA256 : undefined);
+  const compatMajor = DEFAULT_SCRCPY_SERVER_VERSION.split(".")[0]!;
+  const compatMinor = DEFAULT_SCRCPY_SERVER_VERSION.split(".").slice(0, 2).join(".");
+  if (!version.startsWith(`${compatMajor}.`)) {
+    throw new OspPluginError({
+      status: 500,
+      errorCode: "SCRCPY_SERVER_VERSION_MISMATCH",
+      message: `SCRCPY_SERVER_VERSION "${version}" is incompatible with ScrcpyOptions3_3_3 (expected ${compatMinor}.x).`,
+    });
+  }
+  if (!version.startsWith(`${compatMinor}.`)) {
+    opts.logger.warn(
+      `SCRCPY_SERVER_VERSION "${version}" differs from ScrcpyOptions3_3_3 (${compatMinor}.x); handshake or framing may fail.`,
+    );
+  }
   const explicit = process.env.SCRCPY_SERVER_PATH?.trim();
   if (explicit) {
     if (!(await fileExists(explicit))) {
@@ -89,11 +120,26 @@ export async function resolveScrcpyServer(opts: {
         message: `SCRCPY_SERVER_PATH does not exist: ${explicit}`,
       });
     }
+    const explicitBytes = await readFile(explicit).catch(() => null);
+    if (!explicitBytes || !isValidScrcpyJar(explicitBytes)) {
+      throw new OspPluginError({
+        status: 503,
+        errorCode: "SCRCPY_SERVER_INVALID",
+        message: `SCRCPY_SERVER_PATH is not a valid scrcpy-server jar: ${explicit}`,
+      });
+    }
     return { path: explicit, version };
   }
 
   const cachedPath = path.join(opts.dataDir, `scrcpy-server-v${version}.jar`);
-  if (await fileExists(cachedPath)) return { path: cachedPath, version };
+  if (await fileExists(cachedPath)) {
+    const cachedBytes = await readFile(cachedPath).catch(() => null);
+    if (cachedBytes && isValidScrcpyJar(cachedBytes, expectedSha256)) {
+      return { path: cachedPath, version };
+    }
+    opts.logger.warn(`Removing invalid/corrupted cached scrcpy-server jar: ${cachedPath}`);
+    await rm(cachedPath, { force: true }).catch(() => {});
+  }
 
   const installedVersion = await detectSystemScrcpyVersion().catch(() => null);
   if (installedVersion && installedVersion.startsWith(`${version.split(".").slice(0, 2).join(".")}.`)) {
@@ -142,12 +188,14 @@ export async function resolveScrcpyServer(opts: {
           throw err;
         }
         const payload = new Uint8Array(await response.arrayBuffer());
-        if (payload.byteLength < 10_000) {
+        if (!isValidScrcpyJar(payload, expectedSha256)) {
           throw new AbortError(
             new OspPluginError({
               status: 503,
               errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
-              message: "Downloaded scrcpy-server archive is unexpectedly small.",
+              message: expectedSha256
+                ? `Downloaded scrcpy-server v${version} failed ZIP/SHA-256 verification.`
+                : "Downloaded scrcpy-server archive is invalid or unexpectedly small.",
             }),
           );
         }
@@ -168,6 +216,7 @@ export async function resolveScrcpyServer(opts: {
 
 type PacketListener = (packet: OspVideoPacket) => void;
 type DimensionListener = (width: number, height: number) => void;
+type DisconnectListener = (reason: string) => void;
 
 interface ActiveTransport {
   readonly stack: AsyncDisposableStack;
@@ -243,6 +292,7 @@ export class ScrcpyDeviceSession {
   private readonly inputQueue = new PQueue({ concurrency: 1 });
   private readonly packetListeners = new Set<PacketListener>();
   private readonly dimensionListeners = new Set<DimensionListener>();
+  private readonly disconnectListeners = new Set<DisconnectListener>();
 
   private active: ActiveTransport | null = null;
   private startPromise: Promise<void> | null = null;
@@ -306,6 +356,13 @@ export class ScrcpyDeviceSession {
     this.dimensionListeners.add(listener);
     return () => {
       this.dimensionListeners.delete(listener);
+    };
+  }
+
+  onDisconnect(listener: DisconnectListener): () => void {
+    this.disconnectListeners.add(listener);
+    return () => {
+      this.disconnectListeners.delete(listener);
     };
   }
 
@@ -464,6 +521,23 @@ export class ScrcpyDeviceSession {
     });
 
     try {
+      const discovered = await this.opts.adb.listDevices(combinedSignal).catch(() => null);
+      const targetInfo = discovered?.find((d) => d.serial === this.serial);
+      if (targetInfo?.state === "unauthorized") {
+        throw new OspPluginError({
+          status: 409,
+          errorCode: CORE_ERROR_CODES.DEVICE_NOT_READY,
+          message: `Device ${this.serial} is unauthorized. Accept the USB debugging prompt on the device screen.`,
+        });
+      }
+      if (targetInfo?.state === "offline") {
+        throw new OspPluginError({
+          status: 409,
+          errorCode: CORE_ERROR_CODES.DEVICE_NOT_READY,
+          message: `Device ${this.serial} is offline.`,
+        });
+      }
+
       const server = await resolveScrcpyServer({
         dataDir: this.opts.dataDir,
         logger: this.opts.logger,
@@ -506,8 +580,10 @@ export class ScrcpyDeviceSession {
           message: push.stderr.trim() || "Failed to push scrcpy-server jar",
         });
       }
+      let transportAlive = true;
       stack.defer(async () => {
-        await this.opts.adb.execDevice(this.serial, ["shell", "rm", "-f", remoteJar], { timeoutMs: 2_000 }).catch(() => {});
+        if (!transportAlive || this.disposed) return;
+        await this.opts.adb.execDevice(this.serial, ["shell", "rm", "-f", remoteJar], { timeoutMs: 1_500 }).catch(() => {});
       });
 
       const serverProc = execa(adbPath, buildScrcpyServerArgs(this.serial, remoteJar, server.version, options), {
@@ -571,9 +647,11 @@ export class ScrcpyDeviceSession {
 
       const onDisconnect = () => {
         if (this.active !== active) return;
+        transportAlive = false;
         this.active = null;
         this.contact = { phase: "idle", generation: this.contact.generation + 1 };
         void stack.disposeAsync().catch(() => {});
+        for (const listener of [...this.disconnectListeners]) listener("scrcpy disconnected");
       };
       handshake.videoSocket.on("data", (chunk: Buffer) => {
         if (this.active === active) this.consumeVideoBytes(chunk);
@@ -603,7 +681,7 @@ export class ScrcpyDeviceSession {
   private async teardownActive(): Promise<void> {
     const active = this.active;
     this.active = null;
-    if (active && this.contact.phase === "down") {
+    if (active && this.contact.phase === "down" && !active.controlSocket.destroyed && active.controlSocket.writable) {
       try {
         const pt = normalizePointerCoords(this.contact.x, this.contact.y, this.width || 1080, this.height || 2400);
         active.controlSocket.write(
@@ -655,7 +733,7 @@ export class ScrcpyDeviceSession {
   private writeControl(bytes: Uint8Array, signal?: AbortSignal): void {
     throwIfAborted(signal);
     const active = this.active;
-    if (!active || active.controlSocket.destroyed) {
+    if (!active || active.controlSocket.destroyed || !active.controlSocket.writable) {
       throw new OspPluginError({
         status: 503,
         errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
@@ -762,6 +840,11 @@ export class ScrcpyDeviceSession {
           content: event.text,
         });
         this.writeControl(Array.isArray(packet) ? packet[0] : packet, signal);
+        return;
+      }
+      case "wait": {
+        const ms = Math.max(1, Math.min(10_000, Math.round(event.durationMs)));
+        await delay(ms, undefined, { signal });
         return;
       }
     }

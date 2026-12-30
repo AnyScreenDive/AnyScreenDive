@@ -2,7 +2,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import { getAppLanguage, setAppLanguage, type SupportedLocale } from "../i18n/index.ts";
 import { formatHashRoute, parseHashRoute, type WorkbenchRoute } from "../lib/routes.ts";
-import { coreApi } from "./apiClient.ts";
+import { ApiError, coreApi } from "./apiClient.ts";
 import type {
   CapabilitiesDTO,
   ControlEventDTO,
@@ -46,6 +46,7 @@ function applyThemeToDom(pref: ThemePreference, resolved: "light" | "dark"): voi
 export interface WorkbenchStoreState {
   route: WorkbenchRoute;
   hydrated: boolean;
+  authRequired: boolean;
   wsConnected: boolean;
   capabilities: CapabilitiesDTO | null;
   plugins: PluginManifestDTO[];
@@ -56,6 +57,7 @@ export interface WorkbenchStoreState {
   storage: StorageQuotaDTO | null;
   logs: LogEntryDTO[];
   addDevicePlugin: PluginManifestDTO | null;
+  pendingSkillInsert: { readonly id: number; readonly text: string } | null;
   themePref: ThemePreference;
   resolvedTheme: "light" | "dark";
   language: SupportedLocale;
@@ -70,6 +72,8 @@ export interface WorkbenchStoreState {
   setWsConnected: (connected: boolean) => void;
   openAddDeviceModal: (plugin: PluginManifestDTO) => void;
   closeAddDeviceModal: () => void;
+  requestSkillInsert: (skillName: string) => void;
+  clearPendingSkillInsert: () => void;
   addToast: (kind: "success" | "error" | "info", message: string) => void;
   clearLogs: () => void;
   hydrateInitial: () => Promise<void>;
@@ -81,6 +85,7 @@ export interface WorkbenchStoreState {
 }
 
 let nextLocalLogId = 1;
+let nextSkillInsertId = 1;
 
 export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
   const initialPref = readThemePref();
@@ -88,6 +93,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
   return {
     route: typeof window !== "undefined" ? parseHashRoute(window.location.hash) : { page: "devices" },
     hydrated: false,
+    authRequired: false,
     wsConnected: false,
     capabilities: null,
     plugins: [],
@@ -98,6 +104,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     storage: null,
     logs: [],
     addDevicePlugin: null,
+    pendingSkillInsert: null,
     themePref: initialPref,
     resolvedTheme: initialResolved,
     language: getAppLanguage(),
@@ -155,6 +162,14 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
       set({ addDevicePlugin: null });
     },
 
+    requestSkillInsert(skillName) {
+      set({ pendingSkillInsert: { id: nextSkillInsertId++, text: `/skill:${skillName} ` } });
+    },
+
+    clearPendingSkillInsert() {
+      set({ pendingSkillInsert: null });
+    },
+
     addToast(kind, message) {
       if (kind === "success") toast.success(message);
       else if (kind === "error") toast.error(message);
@@ -166,14 +181,18 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     },
 
     async hydrateInitial() {
+      let authRequired = false;
+      const onErr = (err: unknown) => {
+        if (err instanceof ApiError && err.status === 401) authRequired = true;
+      };
       const [caps, plugins, devices, skills] = await Promise.all([
-        coreApi.getCapabilities().catch(() => null),
-        coreApi.listPlugins().catch(() => [] as PluginManifestDTO[]),
-        coreApi.listDevices().catch(() => [] as DeviceItemDTO[]),
-        coreApi.listSkills().catch(() => ({ skills: [], installed: [], importDirs: [] } as SkillsInventoryDTO)),
+        coreApi.getCapabilities().catch((e) => { onErr(e); return null; }),
+        coreApi.listPlugins().catch((e) => { onErr(e); return [] as PluginManifestDTO[]; }),
+        coreApi.listDevices().catch((e) => { onErr(e); return [] as DeviceItemDTO[]; }),
+        coreApi.listSkills().catch((e) => { onErr(e); return { skills: [], installed: [], importDirs: [] } as SkillsInventoryDTO; }),
       ]);
       const resolvedPlugins = plugins.length > 0 ? plugins : (caps?.plugins ? [...caps.plugins] : []);
-      set({ capabilities: caps, plugins: resolvedPlugins, devices, skills, hydrated: true });
+      set({ capabilities: caps, plugins: resolvedPlugins, devices, skills, authRequired, hydrated: true });
     },
 
     async refreshDevicesAndPlugins() {
@@ -229,6 +248,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
             nextBusyKeys = [...ev.busyDeviceKeys];
             break;
           case "reports_changed":
+          case "custom":
             break;
           case "log":
             incomingLogs.push({

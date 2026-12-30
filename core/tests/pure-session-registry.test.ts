@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
+import { parseDeviceId, parsePluginId, type GenerationId } from "@anyscreendive/protocol";
 import { createBridgedOspPluginTools } from "../src/pi/host-tools.ts";
+import { readUiProjection, writeUiProjectionAtomic } from "../src/pi/session-persistence.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../src/plugins/types.ts";
 import { SessionRegistry, type SessionControllerOptions } from "../src/pi/session-controller.ts";
@@ -119,14 +123,23 @@ test("SessionRegistry tracks active sessions and marks device sessions offline w
   await reg.dispose();
 });
 
-test("createBridgedOspPluginTools propagates and clamps ToolSpec.timeoutMs through OspCallOptions", async () => {
-  const seen: Array<number | undefined> = [];
+test("createBridgedOspPluginTools propagates timeoutMs, expectedGeneration, and onProgress", async () => {
+  const seen: Array<{ timeoutMs?: number; expectedGeneration?: number; progress?: string[] }> = [];
   const port = {
-    callTool: async (_d: unknown, _tk: unknown, _t: unknown, _req: unknown, opts?: { timeoutMs?: number }) => {
-      seen.push(opts?.timeoutMs);
+    callTool: async (
+      _d: unknown,
+      _tk: unknown,
+      _t: unknown,
+      req: { expectedGeneration?: number },
+      opts?: { timeoutMs?: number; onProgress?: (ev: { text: string; percent?: number; phase?: string }) => void },
+    ) => {
+      const progress: string[] = [];
+      opts?.onProgress?.({ text: "Working...", percent: 50, phase: "exec" });
+      seen.push({ timeoutMs: opts?.timeoutMs, expectedGeneration: req.expectedGeneration, progress });
       return { ok: true, summary: "ok" };
     },
   } as unknown as DeviceDriverPort;
+  const updates: unknown[] = [];
   const tools = createBridgedOspPluginTools(
     [
       {
@@ -141,9 +154,59 @@ test("createBridgedOspPluginTools propagates and clamps ToolSpec.timeoutMs throu
       deviceId: parseDeviceId("dev-1"),
       port,
       toolDispatcher: new ToolDispatcher(),
+      getGeneration: () => 3 as GenerationId,
     },
   );
-  await tools[0]!.execute("c1", {});
+  await tools[0]!.execute("c1", {}, undefined, (partial) => updates.push(partial));
   await tools[1]!.execute("c2", {});
-  assert.deepEqual(seen, [120_000, 240_000]);
+  assert.equal(seen[0]?.timeoutMs, 120_000);
+  assert.equal(seen[0]?.expectedGeneration, 3);
+  assert.equal(updates.length, 1);
+  assert.equal(seen[1]?.timeoutMs, 240_000);
+  assert.equal(seen[1]?.expectedGeneration, 3);
+});
+
+test("SessionController hydrateProjection restores pendingQuestion and emitAgUiSurface records surfaces", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-hydrate-"));
+  try {
+    await writeUiProjectionAtomic(dir, {
+      schemaVersion: 2,
+      sessionId: "s-resume",
+      deviceKey: "chrome-cdp:dev-1",
+      messages: [],
+      lastOriginalUserPrompt: "login",
+      modelId: "deepseek-chat",
+      thinkingLevel: "high",
+      pendingQuestion: {
+        requestId: "req-1",
+        title: "Need OTP",
+        prompt: "Enter code",
+        kind: "text",
+      },
+      followUpQueue: [],
+      contextWindowState: null,
+      updatedAtMs: Date.now(),
+    });
+    const reg = new SessionRegistry({ maxSessions: 2, idleTtlMs: 60_000 });
+    const ctrl = reg.getOrCreate({ ...makeSessionOpts("s-resume"), sessionDir: dir });
+    await ctrl.hydrateProjection();
+    assert.equal(ctrl.pendingQuestion?.requestId, "req-1");
+    assert.equal(ctrl.resolveAskUser({ requestId: "req-1", answer: "123456" }), true);
+    assert.equal(ctrl.pendingQuestion, null);
+
+    const emitted: Array<Record<string, unknown>> = [];
+    ctrl.on("event", (ev: Record<string, unknown>) => emitted.push(ev));
+    ctrl.accumulator.beginTurn("turn-surf-1");
+    ctrl.emitAgUiSurface({ id: "surf-1", kind: "callout", tone: "info", title: "Note", body: "Saved" }, "upsert");
+    assert.equal(emitted[0]?.turnId, "turn-surf-1");
+    assert.equal(ctrl.currentAgUiSurfaces.length, 1);
+    assert.equal(ctrl.currentAgUiSurfaces[0]?.id, "surf-1");
+    ctrl.emitAgUiSurface({ id: "surf-1", kind: "callout", tone: "info", title: "", body: "" }, "remove");
+    assert.equal(ctrl.currentAgUiSurfaces.length, 0);
+    await reg.dispose();
+    const loaded = await readUiProjection(dir, "s-resume");
+    assert.equal(loaded?.pendingQuestion, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

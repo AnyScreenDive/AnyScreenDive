@@ -14,9 +14,13 @@ import {
 import {
   applyAgUiSurfaceUpdate,
   createPersistedMessage,
+  deleteSessionArtifacts,
   readUiProjection,
   writeUiProjectionAtomic,
 } from "../src/pi/session-persistence.ts";
+import { readFile, writeFile } from "node:fs/promises";
+import { formatBridgedToolResultContent, formatSkydiveResultSummary } from "../src/pi/pure-output-trim.ts";
+import { buildSystemPrompt } from "../src/pi/prompt.ts";
 import { normalizePromptImages } from "../src/pi/pure-context-images.ts";
 import { TurnEventAccumulator } from "../src/pi/session-events.ts";
 import {
@@ -237,4 +241,105 @@ test("TurnEventAccumulator attaches runCard on live TOOL_CALL_RESULT and normali
     { type: "image", data: "QUJD", mimeType: "image/png" },
     { type: "image", data: "REVG", mimeType: "image/jpeg" },
   ]);
+});
+
+test("formatBridgedToolResultContent, formatSkydiveResultSummary, and primitive params preserve key metadata", () => {
+  const prim = normalizeToolParametersSchema({ url: "string", count: "integer", ok: "boolean", ratio: "number" });
+  assert.deepEqual(prim.properties, {
+    url: { type: "string" },
+    count: { type: "integer" },
+    ok: { type: "boolean" },
+    ratio: { type: "number" },
+  });
+
+  const bridged = formatBridgedToolResultContent(
+    {
+      ok: false,
+      summary: "Element scan failed",
+      errorCode: "STALE_TARGET_GENERATION",
+      error: "gen mismatch",
+      outcomeUnknown: true,
+      fatal: false,
+      data: { elements: [{ text: "Login" }], ledger_entries: [{ key: "order", value: "42" }] },
+      content: [
+        { type: "image", mimeType: "image/png", dataBase64: "QUJD", label: "after" },
+        { type: "artifact", name: "trace.json", mimeType: "application/json", path: "/tmp/trace.json", byteSize: 128 },
+      ],
+    },
+    { toolkitId: "chrome", toolName: "locate_elements", readOnly: true, idempotent: true, timeoutMs: 15_000 },
+  );
+  assert.equal(bridged.content.length, 2);
+  assert.equal(bridged.content[0]?.type, "text");
+  if (bridged.content[0]?.type === "text") {
+    assert.ok(bridged.content[0].text.includes("Login"));
+    assert.ok(bridged.content[0].text.includes("[artifact: trace.json"));
+  }
+  assert.deepEqual(bridged.content[1], { type: "image", data: "QUJD", mimeType: "image/png" });
+  assert.equal(bridged.details.errorCode, "STALE_TARGET_GENERATION");
+  assert.equal(bridged.details.outcomeUnknown, true);
+  assert.deepEqual(bridged.details.ledgerEntries, [{ key: "order", value: "42" }]);
+
+  const bigSummary = formatSkydiveResultSummary({
+    ok: false,
+    runId: "r-big",
+    status: "failed",
+    outcome: "fail",
+    stagesPassed: 0,
+    totalStages: 1,
+    hasWriteAction: true,
+    inconclusiveCount: 0,
+    wallSec: 12,
+    runDirectoryPath: "/tmp/r-big",
+    error: "E".repeat(6000),
+    extra: "X".repeat(6000),
+  });
+  const jsonLine = bigSummary.split("\n")[1]!;
+  const parsed = JSON.parse(jsonLine) as Record<string, unknown>;
+  assert.equal(parsed.runId, "r-big");
+  assert.equal(parsed.runDirectoryPath, "/tmp/r-big");
+  assert.equal(typeof parsed.error, "string");
+
+  const prompt = buildSystemPrompt({
+    pluginId: "chrome-cdp",
+    deviceId: "d1",
+    platform: "web",
+    nativeWidth: 2560,
+    nativeHeight: 1440,
+    logicalWidth: 1280,
+    logicalHeight: 720,
+    scaleFactor: 2,
+    inputCapabilities: ["mouse", "keyboard"],
+  });
+  assert.ok(prompt.includes("viewport=2560x1440 (logical=1280x720@2x)"));
+  assert.ok(prompt.includes("inputs=mouse,keyboard"));
+});
+
+test("writeUiProjectionAtomic stores compact JSON and deleteSessionArtifacts removes linked jsonlPath", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-jsonl-del-"));
+  const media = await mkdtemp(path.join(os.tmpdir(), "asd-media-del-"));
+  try {
+    const uuidJsonl = path.join(dir, "2026-12-31T00-00-00Z_pi-uuid-999.jsonl");
+    await writeFile(uuidJsonl, '{"type":"session"}\n', "utf8");
+    const uiPath = await writeUiProjectionAtomic(dir, {
+      schemaVersion: 2,
+      sessionId: "sess-del",
+      deviceKey: "chrome-cdp:d1",
+      messages: [createPersistedMessage("user", { text: "hi" })],
+      lastOriginalUserPrompt: "hi",
+      modelId: "deepseek-chat",
+      thinkingLevel: "high",
+      pendingQuestion: null,
+      followUpQueue: [],
+      contextWindowState: null,
+      jsonlPath: uuidJsonl,
+      updatedAtMs: Date.now(),
+    });
+    const raw = await readFile(uiPath, "utf8");
+    assert.equal(raw.includes("\n  "), false);
+    const res = await deleteSessionArtifacts({ sessionDir: dir, mediaRoot: media, sessionId: "sess-del" });
+    assert.ok(res.removedFiles.includes(uuidJsonl));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(media, { recursive: true, force: true });
+  }
 });

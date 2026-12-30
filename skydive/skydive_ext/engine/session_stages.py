@@ -23,7 +23,7 @@ from .credentials import mask_secrets
 from .prompts import build_step_goal_prompt
 from .roi_review import capture_native_checkpoint
 from .session_helpers import DEFAULT_RECOVERY_STAGE_MAX_STEPS, STATUS_MAP, _enrich_tool_args
-from .splitter import SplitStep, bind_setup_tool_args
+from .splitter import SplitStep
 
 
 class SessionStageMixin:
@@ -200,9 +200,7 @@ class SessionStageMixin:
                 self.executed_setup_tools.append({"tool": tname, "args": {}, "ok": True, "skipped_by_caller": True, "summary": msg})
                 continue
             self.had_mutating_setup = True
-            targs = _enrich_tool_args(tname, dict(st_tool.get("args") or {}), self.plan)
-            if declared_specs is not None and (spec := declared_specs.get(tkey)) is not None:
-                targs = bind_setup_tool_args(spec, targs, self.plan.meta)
+            targs = _enrich_tool_args(tname, dict(st_tool.get("args") or {}), self.plan, toolkit=self.active_tk)
             if isinstance(raw_u := targs.get("url"), str) and raw_u in self.plan.meta.urls:
                 targs["url"] = self.plan.meta.urls[raw_u]
             self.forensics.notify_stage_mutation()
@@ -252,7 +250,12 @@ class SessionStageMixin:
         steps_taken, stage_status, stage_error, replan_reason = 0, "pass", None, ""
         max_edge, quality = self.runtime.cfg.agent.watch_max_edge, self.runtime.cfg.agent.jpeg_quality
         raw_pre = self.device.get_latest_frame()
-        pre_frame = await _sh._capture_current_frame(self.device, step.index * 100, max_edge=max_edge, quality=quality)
+        act_gen = getattr(self.device, "active_target_generation", None)
+        pre_gen = (raw_pre.meta or {}).get("target_generation") if raw_pre is not None and isinstance(getattr(raw_pre, "meta", None), dict) else None
+        if raw_pre is not None and (act_gen is None or pre_gen is None or int(pre_gen) == int(act_gen)):
+            pre_frame = self._enc(raw_pre, max_edge=max_edge, quality=quality)
+        else:
+            pre_frame = await _sh._capture_current_frame(self.device, step.index * 100, max_edge=max_edge, quality=quality)
         ctx_frames = [pre_frame] if pre_frame is not None else []
         if self.peak_monitor is not None:
             base_fr = raw_pre if isinstance(raw_pre, DeviceFrame) else (pre_frame if isinstance(pre_frame, DeviceFrame) else None)
@@ -270,7 +273,7 @@ class SessionStageMixin:
         run_vlm, tool_cmd_raw, tool_summary, is_outcome_unknown = True, "", "", False
         if step.tool_call and isinstance(step.tool_call, dict) and not step.conditional:
             tname, raw_args = str(step.tool_call.get("tool") or "").strip(), dict(step.tool_call.get("args") or {})
-            targs = _enrich_tool_args(tname, raw_args, self.plan)
+            targs = _enrich_tool_args(tname, raw_args, self.plan, toolkit=self.active_tk)
             if tname == "open_url":
                 lbl = str(raw_args.get("url") or "URL")
                 run_vlm, tool_cmd_raw = False, f"open_url {lbl}"

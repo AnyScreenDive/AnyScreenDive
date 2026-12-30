@@ -48,6 +48,7 @@ export const normalizeChineseEllipsis = (raw: string): string => raw.replace(/\.
 
 export function formatRunErrorText(raw: string): string {
   const trimmed = raw.trim();
+  if (/parent_stdin_eof/i.test(trimmed)) return chatPick("Stopped by user", "已手动停止");
   if (!trimmed || !PY_TRACEBACK_RE.test(trimmed)) return trimmed;
   const lines = trimmed.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {

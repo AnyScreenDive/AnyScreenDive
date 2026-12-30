@@ -59,5 +59,10 @@ export const ControlEventSchema = z.discriminatedUnion("type", [
     message: z.string(),
     timestamp: z.string(),
   }),
+  z.object({
+    type: z.literal("custom"),
+    event: z.string().min(1),
+    data: z.record(z.unknown()).optional(),
+  }),
 ]);
 export type ControlEvent = z.infer<typeof ControlEventSchema>;

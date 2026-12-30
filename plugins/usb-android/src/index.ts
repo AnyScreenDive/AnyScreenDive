@@ -364,6 +364,14 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
       const offDims = session.onDimensions(() => {
         if (!closed) sink.sendJson({ type: "generation", generation: session.generation });
       });
+      const offDisconnect = session.onDisconnect((reason) => {
+        if (closed) return;
+        closed = true;
+        offPacket();
+        offDims();
+        offDisconnect();
+        sink.close(1011, reason);
+      });
 
       const syncPackets = session.getInitialSyncPackets();
       if (syncPackets.length > 0) {
@@ -404,6 +412,7 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
           closed = true;
           offPacket();
           offDims();
+          offDisconnect();
           const activeLease = leases.get(deviceId);
           const stillLeased = activeLease !== undefined && activeLease.expiresAtMs > Date.now();
           if (session.subscriberCount === 0 && !stillLeased) {

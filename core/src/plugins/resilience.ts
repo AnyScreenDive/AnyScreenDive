@@ -52,14 +52,50 @@ export type DiscoveryState =
     };
 
 export type DiscoveryEvent =
-  | { readonly type: "poll_succeeded"; readonly devices: readonly DeviceDTO[]; readonly nowMs: number }
-  | { readonly type: "poll_failed"; readonly error: string; readonly nowMs: number }
+  | {
+      readonly type: "poll_succeeded";
+      readonly devices: readonly DeviceDTO[];
+      readonly nowMs: number;
+      readonly activeDeviceIds?: ReadonlySet<string>;
+    }
+  | {
+      readonly type: "poll_failed";
+      readonly error: string;
+      readonly nowMs: number;
+      readonly activeDeviceIds?: ReadonlySet<string>;
+    }
   | { readonly type: "host_wake" };
 
 export type DiscoveryEffect =
   | { readonly type: "evict_device"; readonly deviceId: DeviceId }
   | { readonly type: "emit_devices"; readonly devices: readonly DeviceDTO[]; readonly stale: boolean }
   | { readonly type: "poll_now" };
+
+function deviceSnapshotKey(d: DeviceDTO): string {
+  return JSON.stringify({
+    id: d.id,
+    pluginId: d.pluginId,
+    name: d.name,
+    platform: d.platform,
+    state: d.state,
+    statusMessage: d.statusMessage,
+    progress: d.progress,
+    skills: d.skills,
+    transportScope: d.transportScope,
+    deletable: d.deletable,
+    stale: d.stale ?? false,
+    capabilities: d.capabilities,
+    meta: d.meta,
+  });
+}
+
+function areDeviceSnapshotsEqual(a: readonly DeviceDTO[], b: readonly DeviceDTO[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (deviceSnapshotKey(a[i]) !== deviceSnapshotKey(b[i])) return false;
+  }
+  return true;
+}
 
 export function createInitialDiscoveryState(): DiscoveryState {
   return {
@@ -96,16 +132,24 @@ export function reduceDiscoveryState(
       };
     case "poll_succeeded": {
       const incomingIds = new Set(event.devices.map((d) => d.id));
+      const prevById = new Map<string, DeviceDTO>(state.devices.map((d) => [d.id, d]));
       const candidateIds = new Set<string>([
         ...state.devices.map((d) => d.id),
         ...Object.keys(state.missingPollCounts),
       ]);
       const nextMissing: Record<string, number> = {};
       const effects: DiscoveryEffect[] = [];
+      const preservedActive: DeviceDTO[] = [];
 
       for (const id of candidateIds) {
         if (incomingIds.has(id as DeviceId)) continue;
         const misses = (state.missingPollCounts[id] ?? 0) + 1;
+        if (event.activeDeviceIds?.has(id)) {
+          nextMissing[id] = Math.min(misses, 2);
+          const existing = prevById.get(id);
+          if (existing) preservedActive.push({ ...existing, stale: true });
+          continue;
+        }
         if (misses >= 2) {
           effects.push({ type: "evict_device", deviceId: id as DeviceId });
         } else {
@@ -113,8 +157,13 @@ export function reduceDiscoveryState(
         }
       }
 
-      const normalized = event.devices.map((d) => ({ ...d, stale: false }));
-      effects.push({ type: "emit_devices", devices: normalized, stale: false });
+      const normalized = [
+        ...event.devices.map((d) => ({ ...d, stale: false })),
+        ...preservedActive,
+      ];
+      if (!areDeviceSnapshotsEqual(state.devices, normalized) || state.status !== "healthy") {
+        effects.push({ type: "emit_devices", devices: normalized, stale: false });
+      }
       return {
         nextState: {
           status: "healthy",
@@ -132,6 +181,10 @@ export function reduceDiscoveryState(
       const backoffMs = computeDiscoveryBackoffMs(failures);
       if (failures <= 3) {
         const staleDevices = state.devices.map((d) => ({ ...d, stale: true }));
+        const effects: DiscoveryEffect[] = [];
+        if (!areDeviceSnapshotsEqual(state.devices, staleDevices) || state.status !== "stale") {
+          effects.push({ type: "emit_devices", devices: staleDevices, stale: true });
+        }
         return {
           nextState: {
             status: "stale",
@@ -142,24 +195,39 @@ export function reduceDiscoveryState(
             nextAllowedPollAtMs: event.nowMs + backoffMs,
             lastError: event.error,
           },
-          effects: [{ type: "emit_devices", devices: staleDevices, stale: true }],
+          effects,
         };
       }
-      // Once entering backing_off (>3 consecutive failures), evict stale entries instead of clinging forever.
+      // Once entering backing_off (>3 consecutive failures), evict idle stale entries while preserving active ones.
       const effects: DiscoveryEffect[] = [];
+      const prevById = new Map<string, DeviceDTO>(state.devices.map((d) => [d.id, d]));
       const evictIds = new Set<string>([
         ...state.devices.map((d) => d.id),
         ...Object.keys(state.missingPollCounts),
       ]);
+      const preservedActive: DeviceDTO[] = [];
+      const nextMissing: Record<string, number> = {};
       for (const id of evictIds) {
+        if (event.activeDeviceIds?.has(id)) {
+          const existing = prevById.get(id);
+          if (existing) preservedActive.push({ ...existing, stale: true });
+          nextMissing[id] = state.missingPollCounts[id] ?? 1;
+          continue;
+        }
         effects.push({ type: "evict_device", deviceId: id as DeviceId });
       }
-      effects.push({ type: "emit_devices", devices: [], stale: false });
+      if (!areDeviceSnapshotsEqual(state.devices, preservedActive) || state.status !== "backing_off") {
+        effects.push({
+          type: "emit_devices",
+          devices: preservedActive,
+          stale: preservedActive.length > 0,
+        });
+      }
       return {
         nextState: {
           status: "backing_off",
-          devices: [],
-          missingPollCounts: {},
+          devices: preservedActive,
+          missingPollCounts: nextMissing,
           consecutiveFailures: failures,
           backoffMs,
           nextAllowedPollAtMs: event.nowMs + backoffMs,
@@ -176,11 +244,15 @@ export function reduceDiscoveryState(
 export interface DriverResiliencePolicy {
   readonly manifestTimeoutMs?: number;
   readonly listDevicesTimeoutMs?: number;
+  readonly createDeviceTimeoutMs?: number;
+  readonly deleteDeviceTimeoutMs?: number;
   readonly leaseTimeoutMs?: number;
   readonly screenshotTimeoutMs?: number;
   readonly openStreamTimeoutMs?: number;
   readonly defaultToolTimeoutMs?: number;
   readonly pollIntervalMs?: number;
+  readonly toolsCacheTtlMs?: number;
+  readonly hasActiveDevice?: (deviceId: DeviceId) => boolean;
   readonly onEvictDevice?: (deviceId: DeviceId) => void;
   readonly onDevicesUpdated?: (devices: readonly DeviceDTO[], stale: boolean) => void;
   readonly getToolTimeoutMs?: (deviceId: DeviceId, toolkitId: string, toolName: string) => number | undefined;
@@ -189,6 +261,7 @@ export interface DriverResiliencePolicy {
 export interface ResilientDeviceDriverPort extends DeviceDriverPort {
   getDiscoveryState(): DiscoveryState;
   pollDevicesOnce(options?: OspCallOptions): Promise<DeviceDTO[]>;
+  invalidateToolsCache(deviceId?: DeviceId): void;
   notifyHostWake(): void;
   startDiscoveryPolling(): void;
   stopDiscoveryPolling(): void;
@@ -248,23 +321,47 @@ export function withDriverResilience(
   policy: DriverResiliencePolicy = {},
 ): ResilientDeviceDriverPort {
   const manifestTimeoutMs = policy.manifestTimeoutMs ?? OSP_TIMEOUTS_MS.MANIFEST;
-  const listTimeoutMs = policy.listDevicesTimeoutMs ?? OSP_TIMEOUTS_MS.LIST_DEVICES;
+  const listTimeoutMs = Math.min(
+    OSP_TIMEOUTS_MS.LIST_DEVICES_MAX,
+    Math.max(1, Math.trunc(policy.listDevicesTimeoutMs ?? OSP_TIMEOUTS_MS.LIST_DEVICES)),
+  );
+  const createDeviceTimeoutMs = policy.createDeviceTimeoutMs ?? OSP_TIMEOUTS_MS.CREATE_DEVICE;
+  const deleteDeviceTimeoutMs = policy.deleteDeviceTimeoutMs ?? OSP_TIMEOUTS_MS.DELETE_DEVICE;
   const leaseTimeoutMs = policy.leaseTimeoutMs ?? OSP_TIMEOUTS_MS.LEASE;
   const screenshotTimeoutMs = policy.screenshotTimeoutMs ?? OSP_TIMEOUTS_MS.SCREENSHOT;
   const openStreamTimeoutMs = policy.openStreamTimeoutMs ?? 5_000;
   const defaultToolTimeoutMs = policy.defaultToolTimeoutMs ?? OSP_TIMEOUTS_MS.TOOL_DEFAULT;
   const pollIntervalMs = policy.pollIntervalMs ?? 5_000;
+  const toolsCacheTtlMs = policy.toolsCacheTtlMs ?? 30_000;
 
   let discoveryState = createInitialDiscoveryState();
   let inFlightList: Promise<DeviceDTO[]> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   const leaseTimers = new Map<string, ReturnType<typeof setInterval>>();
   const leaseRefCounts = new Map<string, number>();
+  const toolsCache = new Map<string, { value: ToolkitSpec[]; expiresAtMs: number }>();
+
+  const collectActiveDeviceIds = (): ReadonlySet<string> => {
+    const active = new Set<string>(leaseRefCounts.keys());
+    if (policy.hasActiveDevice) {
+      for (const dev of discoveryState.devices) {
+        if (policy.hasActiveDevice(dev.id)) active.add(dev.id);
+      }
+      for (const id of Object.keys(discoveryState.missingPollCounts)) {
+        if (policy.hasActiveDevice(id as DeviceId)) active.add(id);
+      }
+    }
+    return active;
+  };
 
   const applyEffects = (effects: readonly DiscoveryEffect[]): void => {
     for (const eff of effects) {
-      if (eff.type === "evict_device") policy.onEvictDevice?.(eff.deviceId);
-      else if (eff.type === "emit_devices") policy.onDevicesUpdated?.(eff.devices, eff.stale);
+      if (eff.type === "evict_device") {
+        toolsCache.delete(eff.deviceId);
+        policy.onEvictDevice?.(eff.deviceId);
+      } else if (eff.type === "emit_devices") {
+        policy.onDevicesUpdated?.(eff.devices, eff.stale);
+      }
     }
   };
 
@@ -323,6 +420,7 @@ export function withDriverResilience(
             type: "poll_succeeded",
             devices,
             nowMs: Date.now(),
+            activeDeviceIds: collectActiveDeviceIds(),
           });
           discoveryState = nextState;
           applyEffects(effects);
@@ -333,6 +431,7 @@ export function withDriverResilience(
             type: "poll_failed",
             error: msg,
             nowMs: Date.now(),
+            activeDeviceIds: collectActiveDeviceIds(),
           });
           discoveryState = nextState;
           applyEffects(effects);
@@ -394,6 +493,7 @@ export function withDriverResilience(
         clearInterval(timer);
         leaseTimers.delete(deviceId);
       }
+      leaseRefCounts.delete(deviceId);
       return runTimed(
         leaseTimeoutMs,
         options?.signal,
@@ -414,25 +514,29 @@ export function withDriverResilience(
     },
 
     createDevice: inner.createDevice
-      ? (config: Record<string, unknown>, options?: OspCallOptions) =>
-          runTimed(
-            leaseTimeoutMs,
+      ? (config: Record<string, unknown>, options?: OspCallOptions) => {
+          const timeoutMs = options?.timeoutMs ?? createDeviceTimeoutMs;
+          return runTimed(
+            timeoutMs,
             options?.signal,
             CORE_ERROR_CODES.PLUGIN_TIMEOUT,
             `createDevice(${inner.pluginId})`,
-            (signal) => inner.createDevice!(config, { signal }),
-          )
+            (signal) => inner.createDevice!(config, { signal, timeoutMs }),
+          );
+        }
       : undefined,
 
     deleteDevice: inner.deleteDevice
-      ? (deviceId: DeviceId, options?: OspCallOptions) =>
-          runTimed(
-            leaseTimeoutMs,
+      ? (deviceId: DeviceId, options?: OspCallOptions) => {
+          const timeoutMs = options?.timeoutMs ?? deleteDeviceTimeoutMs;
+          return runTimed(
+            timeoutMs,
             options?.signal,
             CORE_ERROR_CODES.PLUGIN_TIMEOUT,
             `deleteDevice(${inner.pluginId}:${deviceId})`,
-            (signal) => inner.deleteDevice!(deviceId, { signal }),
-          )
+            (signal) => inner.deleteDevice!(deviceId, { signal, timeoutMs }),
+          );
+        }
       : undefined,
 
     sendInput(
@@ -451,14 +555,27 @@ export function withDriverResilience(
       );
     },
 
-    listTools(deviceId: DeviceId, options?: OspCallOptions): Promise<ToolkitSpec[]> {
-      return runTimed(
+    async listTools(deviceId: DeviceId, options?: OspCallOptions): Promise<ToolkitSpec[]> {
+      const cached = toolsCache.get(deviceId);
+      if (cached && Date.now() < cached.expiresAtMs) {
+        return cached.value;
+      }
+      const toolkits = await runTimed(
         leaseTimeoutMs,
         options?.signal,
         CORE_ERROR_CODES.PLUGIN_TIMEOUT,
         `listTools(${inner.pluginId}:${deviceId})`,
         (signal) => inner.listTools(deviceId, { signal }),
       );
+      if (toolsCacheTtlMs > 0) {
+        toolsCache.set(deviceId, { value: toolkits, expiresAtMs: Date.now() + toolsCacheTtlMs });
+      }
+      return toolkits;
+    },
+
+    invalidateToolsCache(deviceId?: DeviceId): void {
+      if (deviceId === undefined) toolsCache.clear();
+      else toolsCache.delete(deviceId);
     },
 
     callTool(
@@ -478,7 +595,12 @@ export function withDriverResilience(
         options?.signal,
         CORE_ERROR_CODES.TOOL_TIMEOUT,
         `tool(${inner.pluginId}:${deviceId}/${toolkitId}/${toolName})`,
-        (signal) => inner.callTool(deviceId, toolkitId, toolName, req, { signal, timeoutMs }),
+        (signal) =>
+          inner.callTool(deviceId, toolkitId, toolName, req, {
+            signal,
+            timeoutMs,
+            onProgress: options?.onProgress,
+          }),
       );
     },
 
@@ -501,6 +623,7 @@ export function withDriverResilience(
     },
 
     notifyHostWake(): void {
+      toolsCache.clear();
       const { nextState, effects } = reduceDiscoveryState(discoveryState, { type: "host_wake" });
       discoveryState = nextState;
       applyEffects(effects);
@@ -522,7 +645,13 @@ export function withDriverResilience(
       }
       for (const timer of leaseTimers.values()) clearInterval(timer);
       leaseTimers.clear();
+      const activeIds = [...leaseRefCounts.keys()];
       leaseRefCounts.clear();
+      for (const id of activeIds) {
+        void inner
+          .releaseLease(id as DeviceId, { signal: AbortSignal.timeout(leaseTimeoutMs) })
+          .catch(() => {});
+      }
     },
 
     startLeaseAutoRenew(deviceId: DeviceId, meta?: Record<string, unknown>): () => void {
@@ -574,7 +703,7 @@ export function withDriverResilience(
     },
 
     getActiveLeaseCount(): number {
-      return leaseTimers.size;
+      return leaseRefCounts.size;
     },
 
     async stop(): Promise<void> {

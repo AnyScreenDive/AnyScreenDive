@@ -5,15 +5,33 @@ export interface SystemPromptOptions {
   readonly deviceId?: string;
   readonly platform?: string;
   readonly deviceName?: string;
+  readonly nativeWidth?: number;
+  readonly nativeHeight?: number;
+  readonly logicalWidth?: number;
+  readonly logicalHeight?: number;
+  readonly scaleFactor?: number;
+  readonly inputCapabilities?: readonly string[];
   readonly toolNames?: readonly string[];
   readonly skillNames?: readonly string[];
 }
 
 export function buildSystemPrompt(opts: SystemPromptOptions = {}): string {
+  const viewport =
+    opts.nativeWidth && opts.nativeHeight
+      ? `viewport=${opts.nativeWidth}x${opts.nativeHeight}` +
+        (opts.logicalWidth &&
+        opts.logicalHeight &&
+        (opts.logicalWidth !== opts.nativeWidth || opts.logicalHeight !== opts.nativeHeight)
+          ? ` (logical=${opts.logicalWidth}x${opts.logicalHeight}${opts.scaleFactor ? `@${opts.scaleFactor}x` : ""})`
+          : "")
+      : "";
+  const inputs = opts.inputCapabilities?.length ? `inputs=${opts.inputCapabilities.join(",")}` : "";
   const targetParts = [
     opts.deviceName,
     opts.platform ? `platform=${opts.platform}` : "",
     opts.pluginId && opts.deviceId ? `device=${opts.pluginId}:${opts.deviceId}` : "",
+    viewport,
+    inputs,
   ].filter(Boolean);
 
   const toolsList = (opts.toolNames ?? ["run_skydive_case", "device_control", "ask_user", "render_ui", "read", "grep", "find", "bash"]).join(", ");

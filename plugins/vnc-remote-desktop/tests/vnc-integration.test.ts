@@ -10,10 +10,13 @@ import {
   decodeDirtyRectPayload,
   decodeFrameHeader,
   DIRTY_RECT_CODEC,
+  encodeBinaryTextPacket,
+  OSP_FEATURES,
   parseGenerationId,
   VIDEO_FRAME_HEADER,
 } from "@anyscreendive/protocol";
 import sharp from "sharp";
+import { DirtyRectStream } from "../src/dirty-rect-stream.ts";
 import { RFB_ENCODINGS, vncAuthResponse } from "../src/rfb-codec.ts";
 
 async function loadBuiltPlugin(): Promise<CreateInProcessPlugin> {
@@ -390,19 +393,24 @@ describe("vnc-remote-desktop loopback integration", () => {
       assert.equal(resizeTile.kind, "dirty-rect");
       assert.equal(resizeTile.isRefresh, true);
 
-      // Input events + generation guard + AbortSignal check
+      // Input events + generation guard + AbortSignal check + wait + hover preserves drag mask
+      const ptrStart = mock.receivedPointers.length;
       await plugin.sendInput(
         device.id,
         [
-          { type: "pointer", action: "hover", x: 0.5, y: 0.5 },
           { type: "pointer", action: "down", x: 0.5, y: 0.5, button: "left" },
-          { type: "pointer", action: "up", x: 0.5, y: 0.5, button: "left" },
+          { type: "pointer", action: "hover", x: 0.6, y: 0.5 },
+          { type: "wait", durationMs: 10 },
+          { type: "pointer", action: "up", x: 0.6, y: 0.5, button: "left" },
           { type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 120 },
           { type: "key", key: "Enter", action: "press" },
           { type: "clipboard", text: "hello-vnc", paste: false },
         ],
         parseGenerationId(1),
       );
+      assert(plugin.manifest.features.includes(OSP_FEATURES.BINARY_INPUT));
+      assert.equal(shot.generation, parseGenerationId(1));
+      await session.handleBinaryInput!(encodeBinaryTextPacket("Hi"));
       await assert.rejects(
         () =>
           plugin.sendInput(device.id, [{ type: "key", key: "a" }], parseGenerationId(99)),
@@ -423,6 +431,13 @@ describe("vnc-remote-desktop loopback integration", () => {
 
       // Wait briefly for loopback socket flush
       await new Promise((r) => setTimeout(r, 80));
+      const dragPtrs = mock.receivedPointers.slice(ptrStart);
+      assert(dragPtrs.length >= 3);
+      assert.equal(dragPtrs[0]?.mask, 1); // down
+      assert.equal(dragPtrs[1]?.mask, 1); // hover preserved active drag mask!
+      assert.equal(dragPtrs[2]?.mask, 0); // up
+      assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x48)); // 'H' from 0x01 TYPE_TEXT
+      assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x69)); // 'i' from 0x01 TYPE_TEXT
       assert(mock.receivedPointers.some((p) => p.mask === 1));
       assert(mock.receivedPointers.some((p) => p.mask === 1 << 4)); // scroll down btn 5
       assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0xff0d)); // Enter
@@ -608,6 +623,131 @@ describe("vnc-remote-desktop loopback integration", () => {
       await plugin.stop();
       await mock.close();
       await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates throwing sinks and rejects oversized RFB ServerInit nameLen safely", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-hardening-"));
+    const password = "safePw";
+    const tealJpeg = await sharp({
+      create: { width: 16, height: 16, channels: 3, background: { r: 10, g: 160, b: 160 } },
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const mock = await startMockRfbServer(password, tealJpeg);
+    const badServer = createServer((sock) => {
+      sock.write("RFB 003.008\n", "ascii");
+      sock.once("data", () => {
+        sock.write(Buffer.from([1, 1])); // Security: None
+        sock.once("data", () => {
+          sock.write(Buffer.alloc(4)); // SecurityResult OK
+          sock.once("data", () => {
+            const init = Buffer.alloc(24);
+            init.writeUInt16BE(64, 0);
+            init.writeUInt16BE(64, 2);
+            init.writeUInt32BE(0x7fffffff, 20); // hostile desktop nameLen
+            sock.write(init);
+          });
+        });
+      });
+    });
+    await new Promise<void>((resolve) => badServer.listen(0, "127.0.0.1", resolve));
+    const badPort = (badServer.address() as { port: number }).port;
+
+    const createPlugin = await loadBuiltPlugin();
+    const plugin = await createPlugin({
+      dataDir,
+      configDir: dataDir,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      const good = await plugin.createDevice!({
+        name: "Sink Isolation",
+        host: "127.0.0.1",
+        port: mock.port,
+        password,
+      });
+      const bad = await plugin.createDevice!({
+        name: "Hostile Banner",
+        host: "127.0.0.1",
+        port: badPort,
+      });
+
+      let healthyFrames = 0;
+      const badStream = await plugin.openStream(good.id, {
+        sendBinary: () => {
+          throw new Error("viewer crashed");
+        },
+        sendJson: () => {},
+        close: () => {},
+      });
+      const goodStream = await plugin.openStream(good.id, {
+        sendBinary: () => {
+          healthyFrames += 1;
+        },
+        sendJson: () => {},
+        close: () => {},
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      assert(healthyFrames > 0);
+      await goodStream.close();
+      await badStream.close();
+
+      await assert.rejects(() => plugin.screenshot(bad.id), /exceeds limit/);
+      await plugin.deleteDevice!(good.id);
+      await plugin.deleteDevice!(bad.id);
+    } finally {
+      await plugin.stop();
+      await mock.close();
+      await new Promise<void>((resolve) => badServer.close(() => resolve()));
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("spawns .ts screenshot-worker, survives corrupt tiles, and refreshes after TileLog overflow", async () => {
+    let refreshRequests = 0;
+    const workerErrors: string[] = [];
+    const stream = new DirtyRectStream({
+      onFrame: () => {},
+      onError: (err) => workerErrors.push(err.message),
+      onRequestFullRefresh: () => {
+        refreshRequests += 1;
+        void stream.pushUpdate({
+          isRefresh: true,
+          rects: [{ kind: "fill", x: 0, y: 0, w: 32, h: 32, r: 10, g: 180, b: 90 }],
+        });
+      },
+    });
+    try {
+      stream.emitSession(32, 32, false);
+      // Corrupt JPEG tile must return an error without crashing the worker.
+      await stream.pushUpdate({
+        isRefresh: false,
+        rects: [{ kind: "jpeg", x: 0, y: 0, w: 16, h: 16, data: Buffer.from("not-a-jpeg") }],
+      });
+      await assert.rejects(() => stream.captureScreenshot(80));
+      assert.equal(stream.hasActiveWorker, true);
+      assert.deepEqual(workerErrors, []);
+
+      // Overflow TileLog (>600 tiles) without triggering eager sharp.composite, then recover via REFRESH.
+      for (let i = 0; i < 610; i++) {
+        await stream.pushUpdate({
+          isRefresh: false,
+          rects: [{ kind: "fill", x: 0, y: 0, w: 4, h: 4, r: 200, g: 10, b: 10 }],
+        });
+      }
+      const shot = await stream.captureScreenshot(80);
+      assert.equal(refreshRequests, 1);
+      assert.equal(shot.width, 32);
+      assert.equal(shot.height, 32);
+      const { data, info } = await sharp(Buffer.from(shot.data)).raw().toBuffer({ resolveWithObject: true });
+      const center = (16 * info.width + 16) * info.channels;
+      assert(data[center + 1]! > 140 && data[center]! < 60, "expected recovered green fill frame");
+      assert.deepEqual(workerErrors, []);
+    } finally {
+      await stream.dispose();
     }
   });
 });

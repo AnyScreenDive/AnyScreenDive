@@ -6,6 +6,8 @@ import { Readable } from "node:stream";
 export interface StaticServeOptions {
   readonly immutable?: boolean;
   readonly directoryIndex?: string;
+  readonly canonicalRoot?: string;
+  readonly resolvedPath?: string;
 }
 
 const MIME_BY_EXT = new Map<string, string>([
@@ -110,13 +112,14 @@ export async function serveStaticFile(
     return new Response("Method Not Allowed", { status: 405 });
   }
 
-  let target = resolveUnder(rootDir, relativePath);
+  let target = opts.resolvedPath ?? resolveUnder(rootDir, relativePath);
   if (!target) return new Response("Forbidden", { status: 403 });
 
-  const canonicalRoot = await realpath(rootDir).catch(() => null);
+  const canonicalRoot = opts.canonicalRoot ?? (await realpath(rootDir).catch(() => null));
   if (!canonicalRoot) return new Response("Not Found", { status: 404 });
 
-  let fileStat = await statRegularFile(target);
+  let realTarget = opts.resolvedPath && isContained(canonicalRoot, opts.resolvedPath) ? opts.resolvedPath : null;
+  let fileStat = await statRegularFile(realTarget ?? target);
   if (!fileStat && opts.directoryIndex) {
     const idxTarget = resolveUnder(rootDir, path.posix.join(relativePath.replace(/^\/+/, ""), opts.directoryIndex));
     let idxStat = idxTarget ? await statRegularFile(idxTarget) : null;
@@ -128,11 +131,12 @@ export async function serveStaticFile(
     if (resolvedIdx && idxStat) {
       target = resolvedIdx;
       fileStat = idxStat;
+      realTarget = null;
     }
   }
   if (!fileStat) return new Response("Not Found", { status: 404 });
 
-  const realTarget = await safeRealPath(canonicalRoot, target);
+  realTarget ??= await safeRealPath(canonicalRoot, target);
   if (!realTarget) return new Response("Forbidden", { status: 403 });
 
   const mime = mimeTypeForPath(target);

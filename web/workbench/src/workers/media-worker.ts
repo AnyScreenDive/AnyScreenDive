@@ -9,7 +9,7 @@ import {
   prepareKeyChunkAnnexB,
   type DecodedFramePacket,
 } from "../lib/framing.ts";
-import { encodeModeControl, encodeRequestKeyframeControl } from "../lib/input-codec.ts";
+import { encodeRequestKeyframeControl } from "../lib/input-codec.ts";
 
 export type MediaDecoderTier = "webcodecs-hw" | "webcodecs-sw" | "jpeg" | "dirty-rect";
 export type MediaRenderPath = "offscreen" | "bitmap-fallback";
@@ -42,7 +42,7 @@ export type WorkerToMainMessage =
   | { type: "telemetry"; telemetry: MediaTelemetry }
   | { type: "tier"; tier: MediaDecoderTier; insecureContext: boolean; reason: string | null }
   | { type: "generation"; generation: number; currentUrl?: string }
-  | { type: "visualCue"; cue: { kind: "tap" | "swipe"; x?: number; y?: number; x2?: number; y2?: number; nx?: number; ny?: number } }
+  | { type: "visualCue"; cue: { kind: "tap" | "swipe"; nx: number; ny: number; nx2?: number; ny2?: number } }
   | { type: "screenshotResult"; requestId: string; blob: Blob | null; error?: string }
   | { type: "frame"; bitmap: ImageBitmap; width: number; height: number }
   | { type: "error"; message: string };
@@ -53,6 +53,8 @@ const HW_WATCHDOG_MS = 2_000;
 const SW_WATCHDOG_MS = 1_500;
 const TELEMETRY_INTERVAL_MS = 500;
 const IDLE_FPS_MS = 1_500;
+const MAX_DIRTY_QUEUE = 600;
+const MAX_DIRTY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CODEC = "avc1.42E01E";
 const WS_OPEN = 1;
 
@@ -80,7 +82,6 @@ function createWorkerRuntime() {
   let configuring = false;
   let awaitingKeyframe = true;
   let pendingReplay = false;
-  let jpegModeRequested = false;
   let jpegBusy = false;
   let configEpoch = 0;
   let fedKeyframes = 0;
@@ -92,6 +93,7 @@ function createWorkerRuntime() {
   let fpsWindowFrames = 0;
   let currentFps = 0;
   let fpsWindowStartMs = performance.now();
+  let lastFrameAtMs = 0;
   let lastTelemetrySentMs = -Infinity;
   let firstFrameAtMs: number | null = null;
   let tier: MediaDecoderTier = initialTier;
@@ -113,12 +115,13 @@ function createWorkerRuntime() {
   let ws: ReconnectingWebSocket | null = null;
   let decoder: VideoDecoder | null = null;
   let dirtyQueue: DirtyRectPacket[] = [];
+  let dirtyQueueBytes = 0;
   let drainingDirty = false;
   let dirtyEpoch = 0;
 
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let telemetryTimer: ReturnType<typeof setTimeout> | null = null;
-  let idleFpsTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleFpsTimer: ReturnType<typeof setInterval> | null = null;
 
   const post = (msg: WorkerToMainMessage, transfer?: Transferable[]) => {
     (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg, transfer ?? []);
@@ -132,7 +135,7 @@ function createWorkerRuntime() {
       clearTimeout(telemetryTimer);
       telemetryTimer = null;
     } else if (kind === "idle" && idleFpsTimer !== null) {
-      clearTimeout(idleFpsTimer);
+      clearInterval(idleFpsTimer);
       idleFpsTimer = null;
     }
   };
@@ -227,24 +230,31 @@ function createWorkerRuntime() {
 
   const recordFrame = (w: number, h: number) => {
     clearTimer("watchdog");
-    clearTimer("idle");
+    const now = performance.now();
+    lastFrameAtMs = now;
     decodedFrames += 1;
     fpsWindowFrames += 1;
-    if (firstFrameAtMs === null) firstFrameAtMs = performance.now();
+    if (firstFrameAtMs === null) firstFrameAtMs = now;
     if (w > 0 && h > 0) {
       width = w;
       height = h;
     }
-    if (!disposed) {
-      idleFpsTimer = setTimeout(() => {
-        idleFpsTimer = null;
-        if (!disposed && (currentFps > 0 || fpsWindowFrames > 0)) {
-          currentFps = 0;
-          fpsWindowFrames = 0;
-          fpsWindowStartMs = performance.now();
-          emitTelemetry(true);
+    if (!disposed && idleFpsTimer === null) {
+      idleFpsTimer = setInterval(() => {
+        if (disposed) {
+          clearTimer("idle");
+          return;
         }
-      }, IDLE_FPS_MS);
+        if (performance.now() - lastFrameAtMs >= IDLE_FPS_MS) {
+          clearTimer("idle");
+          if (currentFps > 0 || fpsWindowFrames > 0) {
+            currentFps = 0;
+            fpsWindowFrames = 0;
+            fpsWindowStartMs = performance.now();
+            emitTelemetry(true);
+          }
+        }
+      }, 500);
     }
     emitTelemetry();
   };
@@ -275,13 +285,6 @@ function createWorkerRuntime() {
       .finally(() => src.close());
   };
 
-  const requestJpegMode = () => {
-    if (tier === "jpeg" && !jpegModeRequested && ws?.readyState === WS_OPEN) {
-      jpegModeRequested = true;
-      sendCtrl(encodeModeControl("jpeg"));
-    }
-  };
-
   const enterJpeg = (reason: string) => {
     clearTimer("watchdog");
     closeDecoder();
@@ -289,7 +292,6 @@ function createWorkerRuntime() {
     tier = "jpeg";
     fallbackReason = reason;
     notifyTier(reason);
-    requestJpegMode();
     emitTelemetry();
   };
 
@@ -449,8 +451,8 @@ function createWorkerRuntime() {
     }
   };
 
-  const flushDirtyBacking = async () => {
-    if (!backingCanvas || width <= 0 || height <= 0) return;
+  const flushDirtyBacking = async (epoch: number) => {
+    if (disposed || epoch !== dirtyEpoch || !backingCanvas || width <= 0 || height <= 0) return;
     if (displayCanvas && displayCtx) {
       resizeDisplayCanvas(width, height);
       displayCtx.drawImage(backingCanvas, 0, 0);
@@ -458,48 +460,53 @@ function createWorkerRuntime() {
       return;
     }
     const bm = await createImageBitmap(backingCanvas);
+    if (disposed || epoch !== dirtyEpoch) {
+      bm.close();
+      return;
+    }
     recordFrame(bm.width, bm.height);
     post({ type: "frame", bitmap: bm, width: bm.width, height: bm.height }, [bm]);
   };
 
-  const processDirtyTile = async (tile: DirtyRectPacket, epoch: number) => {
-    if (disposed || epoch !== dirtyEpoch) return;
-    const neededW = Math.max(width, tile.x + tile.width);
-    const neededH = Math.max(height, tile.y + tile.height);
-    if (neededW <= 0 || neededH <= 0) return;
-    const ctx = ensureBackingCanvas(neededW, neededH);
-    if (!ctx || !backingCanvas) return;
-    width = neededW;
-    height = neededH;
+  const enqueueDirtyTile = (pkt: DirtyRectPacket) => {
+    if (pkt.isRefresh && pkt.isBatchEnd) {
+      // Completed single-tile refresh replaces all prior queued tiles.
+      dirtyQueue = [pkt];
+      dirtyQueueBytes = pkt.tileData.byteLength;
+      return;
+    }
+    dirtyQueue.push(pkt);
+    dirtyQueueBytes += pkt.tileData.byteLength;
 
-    if (tile.width > 0 && tile.height > 0) {
-      if (tile.codec === DIRTY_RECT_CODEC.COPY_RECT) {
-        if (!tile.isRefresh) {
-          applyCopyRect(ctx, backingCanvas, tile.srcX ?? 0, tile.srcY ?? 0, tile.x, tile.y, tile.width, tile.height);
-        }
-      } else if (tile.codec === DIRTY_RECT_CODEC.RAW_RGBA) {
-        const expectedLen = tile.width * tile.height * 4;
-        if (tile.tileData.byteLength >= expectedLen) {
-          const copy = new Uint8ClampedArray(tile.tileData.subarray(0, expectedLen));
-          ctx.putImageData(new ImageData(copy, tile.width, tile.height), tile.x, tile.y);
-        }
-      } else {
-        const mime = tile.codec === DIRTY_RECT_CODEC.PNG ? "image/png" : "image/jpeg";
-        const copy = new Uint8Array(tile.tileData);
-        const bm = await createImageBitmap(new Blob([copy], { type: mime }));
-        try {
-          if (disposed || epoch !== dirtyEpoch) return;
-          ctx.drawImage(bm, tile.x, tile.y, tile.width, tile.height);
-        } finally {
-          bm.close();
-        }
+    if (pkt.isRefresh && pkt.isBatchEnd) return;
+    if (pkt.isBatchEnd) {
+      // If a full REFRESH..BATCH_END span sits inside dirtyQueue, drop everything before it.
+      let refreshStart = -1;
+      for (let i = dirtyQueue.length - 1; i >= 0; i--) {
+        const cur = dirtyQueue[i]!;
+        if (i < dirtyQueue.length - 1 && cur.isBatchEnd) break;
+        if (cur.isRefresh) refreshStart = i;
       }
-      dirtyRectTiles += 1;
+      if (refreshStart > 0) {
+        dirtyQueue = dirtyQueue.slice(refreshStart);
+        dirtyQueueBytes = dirtyQueue.reduce((acc, t) => acc + t.tileData.byteLength, 0);
+      }
     }
 
-    if (tile.isBatchEnd && !disposed && epoch === dirtyEpoch) {
-      await flushDirtyBacking();
+    if (dirtyQueue.length > MAX_DIRTY_QUEUE || dirtyQueueBytes > MAX_DIRTY_BYTES) {
+      dirtyEpoch += 1;
+      dirtyQueue = [];
+      dirtyQueueBytes = 0;
+      sendCtrl(encodeRequestKeyframeControl());
     }
+  };
+
+  const decodeTileBitmap = async (tile: DirtyRectPacket): Promise<ImageBitmap | null> => {
+    if (tile.width <= 0 || tile.height <= 0) return null;
+    if (tile.codec === DIRTY_RECT_CODEC.COPY_RECT || tile.codec === DIRTY_RECT_CODEC.RAW_RGBA) return null;
+    const mime = tile.codec === DIRTY_RECT_CODEC.PNG ? "image/png" : "image/jpeg";
+    const copy = new Uint8Array(tile.tileData);
+    return createImageBitmap(new Blob([copy], { type: mime }));
   };
 
   const drainDirtyQueue = async () => {
@@ -507,12 +514,74 @@ function createWorkerRuntime() {
     drainingDirty = true;
     try {
       while (dirtyQueue.length > 0 && !disposed) {
-        const next = dirtyQueue.shift()!;
         const epoch = dirtyEpoch;
+        // Take a contiguous batch up through the next isBatchEnd (or end of queue).
+        let endIdx = dirtyQueue.findIndex((t) => t.isBatchEnd);
+        if (endIdx < 0) endIdx = dirtyQueue.length - 1;
+        const batch = dirtyQueue.splice(0, endIdx + 1);
+        for (const t of batch) dirtyQueueBytes = Math.max(0, dirtyQueueBytes - t.tileData.byteLength);
+
+        const decoded: Array<ImageBitmap | null> = await Promise.all(
+          batch.map((t) => decodeTileBitmap(t).catch(() => null)),
+        );
+        if (disposed || epoch !== dirtyEpoch) {
+          for (const bm of decoded) bm?.close();
+          continue;
+        }
         try {
-          await processDirtyTile(next, epoch);
+          for (let i = 0; i < batch.length; i++) {
+            const tile = batch[i]!;
+            const bm = decoded[i];
+            decoded[i] = null;
+            if (disposed || epoch !== dirtyEpoch) {
+              bm?.close();
+              continue;
+            }
+            const neededW = Math.max(width, tile.x + tile.width);
+            const neededH = Math.max(height, tile.y + tile.height);
+            if (neededW <= 0 || neededH <= 0) {
+              bm?.close();
+              continue;
+            }
+            const ctx = ensureBackingCanvas(neededW, neededH);
+            if (!ctx || !backingCanvas) {
+              bm?.close();
+              continue;
+            }
+            width = neededW;
+            height = neededH;
+
+            if (tile.width > 0 && tile.height > 0) {
+              if (tile.codec === DIRTY_RECT_CODEC.COPY_RECT) {
+                if (!tile.isRefresh) {
+                  applyCopyRect(ctx, backingCanvas, tile.srcX ?? 0, tile.srcY ?? 0, tile.x, tile.y, tile.width, tile.height);
+                }
+              } else if (tile.codec === DIRTY_RECT_CODEC.RAW_RGBA) {
+                const expectedLen = tile.width * tile.height * 4;
+                if (tile.tileData.byteLength >= expectedLen) {
+                  const copy = new Uint8ClampedArray(tile.tileData.subarray(0, expectedLen));
+                  ctx.putImageData(new ImageData(copy, tile.width, tile.height), tile.x, tile.y);
+                }
+              } else if (bm) {
+                try {
+                  ctx.drawImage(bm, tile.x, tile.y, tile.width, tile.height);
+                } finally {
+                  bm.close();
+                }
+              }
+              dirtyRectTiles += 1;
+            } else {
+              bm?.close();
+            }
+
+            if (tile.isBatchEnd && !disposed && epoch === dirtyEpoch) {
+              await flushDirtyBacking(epoch);
+            }
+          }
         } catch (err) {
           post({ type: "error", message: err instanceof Error ? err.message : String(err) });
+        } finally {
+          for (const bm of decoded) bm?.close();
         }
       }
     } finally {
@@ -528,6 +597,7 @@ function createWorkerRuntime() {
     if (pkt.kind === "session") {
       dirtyEpoch += 1;
       dirtyQueue = [];
+      dirtyQueueBytes = 0;
       if (pkt.width > 0 && pkt.height > 0) {
         const sameSize = displayCanvas?.width === pkt.width && displayCanvas?.height === pkt.height;
         resizeDisplayCanvas(pkt.width, pkt.height);
@@ -561,7 +631,7 @@ function createWorkerRuntime() {
         notifyTier(null);
         emitTelemetry();
       }
-      dirtyQueue.push(pkt);
+      enqueueDirtyTile(pkt);
       void drainDirtyQueue();
       return;
     }
@@ -573,7 +643,6 @@ function createWorkerRuntime() {
     }
 
     if (tier === "jpeg") {
-      requestJpegMode();
       return;
     }
     if (tier === "dirty-rect") return;
@@ -631,6 +700,7 @@ function createWorkerRuntime() {
   const disconnect = () => {
     dirtyEpoch += 1;
     dirtyQueue = [];
+    dirtyQueueBytes = 0;
     if (ws) {
       try {
         ws.close(1000, "client_disconnect");
@@ -645,7 +715,6 @@ function createWorkerRuntime() {
 
   const connect = (wsUrl: string) => {
     disconnect();
-    jpegModeRequested = false;
     const socket = new ReconnectingWebSocket(wsUrl, undefined, {
       minReconnectionDelay: 500,
       maxReconnectionDelay: 8_000,
@@ -656,10 +725,6 @@ function createWorkerRuntime() {
       if (disposed || ws !== socket) return;
       connected = true;
       awaitingKeyframe = true;
-      if (tier === "jpeg") {
-        jpegModeRequested = true;
-        sendCtrl(encodeModeControl("jpeg"));
-      }
       sendCtrl(encodeRequestKeyframeControl());
       emitTelemetry(true);
     });
@@ -679,17 +744,20 @@ function createWorkerRuntime() {
               generation: msg.generation,
               currentUrl: typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
             });
-          } else if (msg.type === "visual_cue" && (msg.kind === "tap" || msg.kind === "swipe")) {
+          } else if (
+            msg.type === "visual_cue" &&
+            (msg.kind === "tap" || msg.kind === "swipe") &&
+            typeof msg.nx === "number" &&
+            typeof msg.ny === "number"
+          ) {
             post({
               type: "visualCue",
               cue: {
                 kind: msg.kind,
-                x: typeof msg.x === "number" ? msg.x : undefined,
-                y: typeof msg.y === "number" ? msg.y : undefined,
-                x2: typeof msg.x2 === "number" ? msg.x2 : undefined,
-                y2: typeof msg.y2 === "number" ? msg.y2 : undefined,
-                nx: typeof msg.nx === "number" ? msg.nx : undefined,
-                ny: typeof msg.ny === "number" ? msg.ny : undefined,
+                nx: msg.nx,
+                ny: msg.ny,
+                ...(typeof msg.nx2 === "number" ? { nx2: msg.nx2 } : {}),
+                ...(typeof msg.ny2 === "number" ? { ny2: msg.ny2 } : {}),
               },
             });
           }
@@ -755,6 +823,14 @@ function createWorkerRuntime() {
         clearTimer("idle");
         disconnect();
         closeDecoder();
+        pendingJpeg = null;
+        lastIDR = null;
+        cachedConfig = null;
+        lastConfig = null;
+        configuring = false;
+        configured = false;
+        dirtyQueue = [];
+        dirtyQueueBytes = 0;
         backingCanvas = null;
         backingCtx = null;
         copyScratch = null;

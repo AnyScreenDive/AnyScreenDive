@@ -333,7 +333,9 @@ class SessionCoordinator(SessionStageMixin):
             self.device, registry=self._registry, toolkit=self._toolkit, target_package=cfg.target_package,
             coord_space=self.app_cfg.agent.coord_space, global_urls=self.plan.meta.urls,
             tool_timeout_s=cfg.tool_timeout_s, on_tool_event=self._on_tool_event,
-            tool_arg_enricher=lambda name, args: _enrich_tool_args(name, args, self.plan),
+            tool_arg_enricher=lambda name, args: _enrich_tool_args(
+                name, args, self.plan, toolkit=self.active_tk or (self.executor._active_toolkit() if self.executor else None)
+            ),
         )
         self.active_tk = self.executor._active_toolkit()
         tk_instr = self.active_tk.prompt_instructions() if self.active_tk is not None else ""
@@ -428,16 +430,28 @@ class SessionCoordinator(SessionStageMixin):
         self.replan_count += 1
         self.recovery.record_attempt(replan_reason)
         rb, rk, rm, rd = self._strong_endpoint()
-        skip_set = frozenset(x.strip().lower() for x in self.cfg.skip_setup_tools if x.strip())
         extra_note = f"Triggering stage S{step.index}: status={outcome.status}, error={outcome.error or ''}"
         rkw: dict[str, Any] = {
             "raw_goal": self.plan.raw_goal, "replan_reason": replan_reason,
             "execution_context": self._build_execution_context(extra_note=extra_note),
-            "default_meta": self.plan.meta, "already_ran_login": self.ran_login or ("login" in skip_set),
+            "default_meta": self.plan.meta,
             "base_url": rb, "api_key": rk, "model": rm, "dialect": rd, "slot_id": self.cfg.slot_id,
             "stateful_kv": self.cfg.stateful_kv,
             **({"chunk_steps": True} if self.cfg.chunk_steps else {}),
         }
+        if self._registry is not None:
+            if callable(hints_fn := getattr(self._registry, "splitter_hints", None)):
+                rkw["splitter_hints"] = hints_fn()
+            if callable(setup_fn := getattr(self._registry, "setup_tools", None)):
+                rkw["setup_tools"] = setup_fn()
+            if callable(all_fn := getattr(self._registry, "list_all_tools", None)):
+                rkw["declared_tools"] = [sp for specs in all_fn().values() for sp in specs]
+        elif self.active_tk is not None:
+            if callable(hints_fn := getattr(self.active_tk, "splitter_hints", None)):
+                rkw["splitter_hints"] = hints_fn()
+            tools = list(self.active_tk.list_tools())
+            rkw["setup_tools"] = [sp for sp in tools if sp.is_setup_tool]
+            rkw["declared_tools"] = tools
         if self._replan_fn is None:
             async def _on_prog(ev_data: dict[str, Any], *, _idx: int = step.index) -> None:
                 self._emit_checkpoint(_idx, "replan_progress", ts_ms=_sh._now_ms(), data=dict(ev_data))
@@ -675,14 +689,26 @@ class SessionCoordinator(SessionStageMixin):
             )
             if hasattr(self.active_reporter, "write_final"):
                 wrote = False
-                with contextlib.suppress(Exception):
+                write_err: str | None = None
+                try:
                     wrote = self.active_reporter.write_final(summary) is not None or (self.run_dir / "report.html").exists()
+                except Exception as exc:
+                    write_err = str(exc)
+                    _log.exception("Failed to write final report artifacts for %s", self.run_id)
                 if wrote:
                     if not summary.report_path:
                         summary = summary.model_copy(update={"report_path": "report.html"})
                     if (self.run_dir / "summary.json").exists():
                         with contextlib.suppress(Exception):
                             summary = _rs.RunSummary.model_validate_json((self.run_dir / "summary.json").read_text(encoding="utf-8"))
+                else:
+                    err_meta = dict(summary.meta)
+                    err_meta["report_write_error"] = write_err or "write_final returned None without creating report.html"
+                    summary = summary.model_copy(update={"report_path": None, "meta": err_meta})
+                    with contextlib.suppress(OSError):
+                        (self.run_dir / "summary.json").write_text(
+                            summary.model_dump_json(indent=2), encoding="utf-8"
+                        )
             else:
                 _sh._emit_to_reporter(self.active_reporter, summary)
             return _sh._redact_report_model(summary)

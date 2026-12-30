@@ -15,11 +15,16 @@ export const OSP_VERSION = "1" as const;
 export const OSP_FEATURES = {
   INSTANCE_CRUD: "instance-crud",
   BINARY_INPUT: "binary-input",
+  DEVICE_EVENTS: "device-events",
+  HOST_RESUME: "host-resume",
 } as const;
 
 export const OSP_TIMEOUTS_MS = {
   MANIFEST: 3_000,
-  LIST_DEVICES: 1_500,
+  LIST_DEVICES: 3_000,
+  LIST_DEVICES_MAX: 5_000,
+  CREATE_DEVICE: 120_000,
+  DELETE_DEVICE: 30_000,
   LEASE: 5_000,
   SCREENSHOT: 5_000,
   INPUT_BASE: 2_500,
@@ -33,13 +38,16 @@ export const OSP_TIMEOUTS_MS = {
   DEFAULT_LEASE_TTL_SECONDS: 120,
 } as const;
 
-export function computeInputTimeoutMs(textLength: number): number {
+export function computeInputTimeoutMs(textLength: number, waitMs = 0): number {
   const safeLen = Number.isFinite(textLength) ? Math.max(0, Math.trunc(textLength)) : 0;
-  return Math.min(
-    OSP_TIMEOUTS_MS.INPUT_MAX,
-    OSP_TIMEOUTS_MS.INPUT_BASE +
-      OSP_TIMEOUTS_MS.INPUT_OVERHEAD +
-      OSP_TIMEOUTS_MS.INPUT_PER_CHAR * safeLen,
+  const safeWait = Number.isFinite(waitMs) ? Math.max(0, Math.trunc(waitMs)) : 0;
+  return (
+    Math.min(
+      OSP_TIMEOUTS_MS.INPUT_MAX,
+      OSP_TIMEOUTS_MS.INPUT_BASE +
+        OSP_TIMEOUTS_MS.INPUT_OVERHEAD +
+        OSP_TIMEOUTS_MS.INPUT_PER_CHAR * safeLen,
+    ) + safeWait
   );
 }
 
@@ -54,6 +62,7 @@ const InstanceConfigStringPropertySchema = z.object({
   description: z.string().optional(),
   default: z.string().optional(),
   enum: z.array(z.string()).min(1).optional(),
+  enumLabels: z.array(z.string()).optional(),
   format: InstanceConfigFormatSchema.optional(),
   "x-envAlternative": z.string().min(1).optional(),
   placeholder: z.string().optional(),
@@ -67,6 +76,7 @@ const InstanceConfigNumberPropertySchema = z.object({
   description: z.string().optional(),
   default: z.number().finite().optional(),
   enum: z.array(z.number().finite()).min(1).optional(),
+  enumLabels: z.array(z.string()).optional(),
   minimum: z.number().finite().optional(),
   maximum: z.number().finite().optional(),
 });
@@ -77,6 +87,7 @@ const InstanceConfigBooleanPropertySchema = z.object({
   description: z.string().optional(),
   default: z.boolean().optional(),
   enum: z.array(z.boolean()).min(1).optional(),
+  enumLabels: z.array(z.string()).optional(),
 });
 
 export const InstanceConfigPropertySchema = z.discriminatedUnion("type", [
@@ -187,7 +198,7 @@ export type OspSkillInline = z.infer<typeof OspSkillInlineSchema>;
 export const OspProviderKindSchema = z.enum(["in-process", "spawn-provider", "http-provider"]);
 export type OspProviderKind = z.infer<typeof OspProviderKindSchema>;
 
-export const OspManifestSchema = z.object({
+const OspManifestObjectSchema = z.object({
   ospVersion: z.literal(OSP_VERSION),
   pluginId: PluginIdSchema,
   name: z.string().min(1),
@@ -197,8 +208,25 @@ export const OspManifestSchema = z.object({
   skillsDir: z.string().min(1).optional(),
   skills: z.array(OspSkillInlineSchema).optional(),
   instanceConfigSchema: InstanceConfigSchema.optional(),
+  listDevicesTimeoutMs: z.number().int().positive().max(OSP_TIMEOUTS_MS.LIST_DEVICES_MAX).optional(),
+  createDeviceTimeoutMs: z.number().int().positive().max(OSP_TIMEOUTS_MS.TOOL_MAX).optional(),
 });
-export type OspManifest = z.infer<typeof OspManifestSchema>;
+
+export const OspManifestSchema = z.preprocess((raw) => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  if (obj.pluginId === undefined && typeof obj.id === "string") {
+    return { ...obj, pluginId: obj.id };
+  }
+  return obj;
+}, OspManifestObjectSchema);
+export type OspManifest = z.infer<typeof OspManifestObjectSchema>;
+
+export const OspInstanceSchemaResponseSchema = z.object({
+  ok: z.literal(true).optional(),
+  instanceConfigSchema: InstanceConfigSchema.nullable(),
+});
+export type OspInstanceSchemaResponse = z.infer<typeof OspInstanceSchemaResponseSchema>;
 
 export const DeviceCodecSchema = z.enum(["h264", "jpeg", "dirty-rect"]);
 export type DeviceCodec = z.infer<typeof DeviceCodecSchema>;
@@ -216,34 +244,71 @@ export const DeviceInputCapabilitySchema = z.enum([
 ]);
 export type DeviceInputCapability = z.infer<typeof DeviceInputCapabilitySchema>;
 
-export const DeviceStateSchema = z.enum(["available", "leased", "busy", "offline"]);
-export type DeviceState = z.infer<typeof DeviceStateSchema>;
+export const DEVICE_STATES = [
+  "provisioning",
+  "available",
+  "leased",
+  "busy",
+  "offline",
+  "deleting",
+  "error",
+] as const;
+export const DeviceStateSchema = z.preprocess(
+  (value) =>
+    typeof value === "string" && (DEVICE_STATES as readonly string[]).includes(value)
+      ? value
+      : "offline",
+  z.enum(DEVICE_STATES),
+);
+export type DeviceState = (typeof DEVICE_STATES)[number];
 
 export const DeviceCapabilitiesSchema = z.object({
-  platform: PlatformKindSchema,
+  platform: PlatformKindSchema.optional(),
   codecs: z.array(DeviceCodecSchema).min(1),
   inputs: z.array(DeviceInputCapabilitySchema),
   nativeWidth: z.number().int().nonnegative(),
   nativeHeight: z.number().int().nonnegative(),
+  logicalWidth: z.number().int().nonnegative().optional(),
+  logicalHeight: z.number().int().nonnegative().optional(),
+  scaleFactor: z.number().positive().optional(),
 });
 export type DeviceCapabilities = z.infer<typeof DeviceCapabilitiesSchema>;
 
 export const DeviceTransportScopeSchema = z.enum(["local", "network"]);
 export type DeviceTransportScope = z.infer<typeof DeviceTransportScopeSchema>;
 
-export const DeviceDTOSchema = z.object({
+const DeviceDTOObjectSchema = z.object({
   id: DeviceIdSchema,
   pluginId: PluginIdSchema.optional(),
   name: z.string().min(1),
   platform: PlatformKindSchema,
   state: DeviceStateSchema,
+  statusMessage: z.string().optional(),
+  progress: z.number().min(0).max(100).optional(),
+  skills: z.array(z.string()).optional(),
   transportScope: DeviceTransportScopeSchema.optional(),
   deletable: z.boolean().optional(),
   stale: z.boolean().optional(),
   capabilities: DeviceCapabilitiesSchema,
   meta: z.record(z.unknown()).optional(),
 });
-export type DeviceDTO = z.infer<typeof DeviceDTOSchema>;
+
+export const DeviceDTOSchema = z.preprocess((raw) => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  const caps = obj.capabilities;
+  if (
+    typeof caps === "object" &&
+    caps !== null &&
+    !Array.isArray(caps) &&
+    (caps as Record<string, unknown>).platform === undefined &&
+    typeof obj.platform === "string"
+  ) {
+    return { ...obj, capabilities: { ...(caps as Record<string, unknown>), platform: obj.platform } };
+  }
+  return obj;
+}, DeviceDTOObjectSchema);
+export type DeviceDTO = z.infer<typeof DeviceDTOObjectSchema>;
 
 export const DeviceListResponseSchema = z.object({
   devices: z.array(DeviceDTOSchema),
@@ -333,12 +398,18 @@ export const DeviceInputEventSchema = z.discriminatedUnion("type", [
     width: z.number().int().min(64).max(7680),
     height: z.number().int().min(64).max(4320),
   }),
+  z.object({
+    type: z.literal("wait"),
+    durationMs: z.number().int().min(1).max(10_000),
+  }),
 ]);
 export type DeviceInputEvent = z.infer<typeof DeviceInputEventSchema>;
 
 export const DeviceInputBatchRequestSchema = z.object({
   events: z.array(DeviceInputEventSchema).min(1),
   expectedGeneration: GenerationIdSchema.optional(),
+  idempotencyKey: z.string().min(1).optional(),
+  requestId: z.string().min(1).optional(),
 });
 export type DeviceInputBatchRequest = z.infer<typeof DeviceInputBatchRequestSchema>;
 
@@ -396,14 +467,47 @@ export const ToolCallRequestSchema = z.object({
     })
     .optional(),
   generation: GenerationIdSchema.optional(),
+  expectedGeneration: GenerationIdSchema.optional(),
+  idempotencyKey: z.string().min(1).optional(),
+  requestId: z.string().min(1).optional(),
 });
 export type ToolCallRequest = z.infer<typeof ToolCallRequestSchema>;
+
+export const ToolContentBlockSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text"), text: z.string() }),
+  z.object({
+    type: z.literal("image"),
+    mimeType: z.string().min(1),
+    dataBase64: z.string(),
+    label: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("artifact"),
+    name: z.string().min(1),
+    mimeType: z.string().min(1),
+    path: z.string().optional(),
+    uri: z.string().optional(),
+    byteSize: z.number().int().nonnegative().optional(),
+  }),
+]);
+export type ToolContentBlock = z.infer<typeof ToolContentBlockSchema>;
+
+export const ToolProgressEventSchema = z.object({
+  text: z.string(),
+  percent: z.number().min(0).max(100).optional(),
+  phase: z.string().optional(),
+});
+export type ToolProgressEvent = z.infer<typeof ToolProgressEventSchema>;
 
 export const ToolCallResponseSchema = z.object({
   ok: z.boolean(),
   summary: z.string().optional(),
   data: z.record(z.unknown()).optional(),
+  content: z.array(ToolContentBlockSchema).optional(),
+  ledgerEntries: z.array(z.record(z.unknown())).optional(),
+  errorCode: z.string().min(1).optional(),
   error: z.string().nullable().optional(),
+  outcomeUnknown: z.boolean().optional(),
   fatal: z.boolean().optional(),
 });
 export type ToolCallResponse = z.infer<typeof ToolCallResponseSchema>;
@@ -422,25 +526,21 @@ export const StreamKeyframeRequestSchema = z.object({
 });
 export type StreamKeyframeRequest = z.infer<typeof StreamKeyframeRequestSchema>;
 
-export const StreamCodecControlSchema = z.object({
-  type: z.literal("mode"),
-  codec: DeviceCodecSchema,
+export const StreamErrorEventSchema = z.object({
+  type: z.literal("error"),
+  errorCode: z.string().min(1),
+  message: z.string(),
+  recoverable: z.boolean().optional(),
 });
-export type StreamCodecControl = z.infer<typeof StreamCodecControlSchema>;
+export type StreamErrorEvent = z.infer<typeof StreamErrorEventSchema>;
 
 export const StreamVisualCueEventSchema = z.object({
   type: z.literal("visual_cue"),
   kind: z.enum(["tap", "swipe"]),
-  x: z.number(),
-  y: z.number(),
-  x2: z.number().optional(),
-  y2: z.number().optional(),
-  nx: z.number(),
-  ny: z.number(),
-  nx2: z.number().optional(),
-  ny2: z.number().optional(),
-  frameWidth: z.number().int().positive(),
-  frameHeight: z.number().int().positive(),
+  nx: z.number().min(0).max(1),
+  ny: z.number().min(0).max(1),
+  nx2: z.number().min(0).max(1).optional(),
+  ny2: z.number().min(0).max(1).optional(),
   durationMs: z.number().int().positive().optional(),
   label: z.string().optional(),
 });
@@ -463,9 +563,13 @@ export const InProcessPluginManifestSchema = z.object({
 });
 export type InProcessPluginManifest = z.infer<typeof InProcessPluginManifestSchema>;
 
+export const SpawnProviderRuntimeSchema = z.enum(["binary", "python", "node"]);
+export type SpawnProviderRuntime = z.infer<typeof SpawnProviderRuntimeSchema>;
+
 export const SpawnProviderManifestSchema = z.object({
   ...BasePluginFileManifestFields,
   mode: z.literal("spawn-provider"),
+  runtime: SpawnProviderRuntimeSchema.optional(),
   command: z.string().min(1),
   args: z.array(z.string()).optional(),
   envPassthrough: z.array(z.string()).optional(),
@@ -533,15 +637,17 @@ export interface PluginLogger {
   error(msg: string): void;
 }
 
-export interface HostResumeEvent {
-  reason: "wake" | "network_shift";
-}
+export const HostResumeEventSchema = z.object({
+  reason: z.enum(["wake", "network_shift"]),
+});
+export type HostResumeEvent = z.infer<typeof HostResumeEventSchema>;
 
 export interface InProcessPluginContext {
   readonly dataDir: string;
   readonly configDir: string;
   readonly logger: PluginLogger;
   readonly onHostResume?: (listener: (ev: HostResumeEvent) => Promise<void> | void) => () => void;
+  readonly notifyDevicesChanged?: () => void;
 }
 
 export interface OspPluginErrorOptions {
@@ -576,6 +682,8 @@ export interface OspCallOptions {
   signal?: AbortSignal;
   /** Optional per-call timeout override in ms (clamped <= 240_000 for tools). */
   timeoutMs?: number;
+  /** Optional streaming progress callback for long-running tool calls. */
+  onProgress?: (ev: ToolProgressEvent) => void;
 }
 
 export interface OspStreamSink {
@@ -623,6 +731,7 @@ export interface OspDevicePlugin {
     sink: OspStreamSink,
     options?: OspCallOptions,
   ): Promise<OspStreamSession>;
+  onHostResume?(ev: HostResumeEvent): Promise<void> | void;
   stop(): Promise<void>;
 }
 

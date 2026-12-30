@@ -88,6 +88,7 @@ def test_two_segment_urls_encode_colons_and_input_timeout() -> None:
     assert http_url == "http://127.0.0.1:19627/api/v1/devices/usb-android/192.0.2.5%3A5555/input"
     assert ws_url == "wss://example.org/ws/stream/usb-android/192.0.2.5%3A5555"
     assert compute_input_timeout_s([{"type": "text", "text": "hello"}]) == pytest.approx(3.6)
+    assert compute_input_timeout_s([{"type": "wait", "durationMs": 700}]) == pytest.approx(4.2)
     assert compute_input_timeout_s([{"type": "text", "text": "a" * 2000}]) == 15.0
 
 
@@ -201,3 +202,60 @@ def test_ensure_jpeg_frame_converts_png_and_downscales_to_max_edge() -> None:
     dims = parse_jpeg_dimensions(out.jpeg_bytes)
     assert dims is not None and max(dims) == 1470
     assert (out.width, out.height) == dims
+
+
+def test_llm_headers_env_and_osp_loopback_default_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from skydive_ext.devices.osp_device import OspDeviceBackend
+    from skydive_ext.engine.credentials import build_llm_headers
+
+    monkeypatch.setenv(
+        "ANYSCREENDIVE_LLM_HEADERS_JSON",
+        '{"X-Custom": "abc", "Authorization": "Bearer wrong", "X-Num": 42}',
+    )
+    hdrs = build_llm_headers("https://api.example.org/v1", "real-key", extra={"X-Extra": "1"})
+    assert hdrs["X-Custom"] == "abc"
+    assert hdrs["X-Num"] == "42"
+    assert hdrs["X-Extra"] == "1"
+    assert hdrs["Authorization"] == "Bearer real-key"
+
+    monkeypatch.setenv("ANYSCREENDIVE_LLM_HEADERS_JSON", "{not-json")
+    assert build_llm_headers("https://api.example.org/v1", "k")["Authorization"] == "Bearer k"
+
+    async def _check_lease_defaults() -> None:
+        local_dev = OspDeviceBackend(base_url="http://127.0.0.1:19627", plugin_id="p", device_id="d")
+        remote_dev = OspDeviceBackend(base_url="https://core.example.org", plugin_id="p", device_id="d")
+        assert local_dev._acquire_lease is False
+        assert remote_dev._acquire_lease is True
+        await local_dev.stop()
+        await remote_dev.stop()
+
+    asyncio.run(_check_lease_defaults())
+
+
+def test_anyscreendive_llm_api_key_and_cli_api_key_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skydive_ext.engine.cli import _build_parser, _resolve_llm_api_key
+    from skydive_ext.engine.credentials import build_llm_headers, resolve_llm_credentials
+
+    for name in (
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "SKYDIVE_STRONG_API_KEY",
+        "SKYDIVE_LLM_API_KEY",
+        "SKYDIVE_API_TOKEN",
+        "ANYSCREENDIVE_LLM_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setenv("ANYSCREENDIVE_LLM_API_KEY", "asd-live-token-xyz")
+    base, key, model = resolve_llm_credentials(base_url="http://127.0.0.1:18123/v1", model="demo-model")
+    assert (base, key, model) == ("http://127.0.0.1:18123/v1", "asd-live-token-xyz", "demo-model")
+    assert build_llm_headers(base, key)["Authorization"] == "Bearer asd-live-token-xyz"
+
+    parser = _build_parser()
+    assert _resolve_llm_api_key(parser.parse_args(["run", "--goal", "demo"])) == "asd-live-token-xyz"
+    monkeypatch.setenv("CUSTOM_KEY_ENV", "custom-env-key")
+    assert _resolve_llm_api_key(parser.parse_args(["run", "--goal", "demo", "--api-key-env", "CUSTOM_KEY_ENV"])) == "custom-env-key"
+    assert _resolve_llm_api_key(parser.parse_args(["run", "--goal", "demo", "--api-key", "direct-key"])) == "direct-key"

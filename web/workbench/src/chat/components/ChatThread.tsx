@@ -468,7 +468,7 @@ export function ChatThread({
     <ChatComposer
       placeholder={isBusy && usePi ? pick("Running · Enter to queue · ⌘↵ to steer", "执行中，回车加入排队 · ⌘↵ 立即插话") : pick("Describe actions and expected outcomes, / commands, @ mentions…", "描述操作和预期结果，/ 命令，@ 引用…")}
       isCentered={isCentered} isBusy={isBusy} usePiHarness={usePi} hasPendingQuestion={Boolean(state.pendingQuestion)}
-      piModel={state.piModel ?? "deepseek-v4.1-flash-1214"} availablePiModels={state.availablePiModels}
+      piModel={state.piModel ?? state.availablePiModels?.[0] ?? ""} availablePiModels={state.availablePiModels}
       piThinkingLevel={state.piThinkingLevel ?? "medium"}
       skills={Array.isArray(state.skills) ? state.skills : []} userHistory={userHistory}
       fillSignal={fillSignal} insertSignal={insertSignal} onConsumeFillSignal={consumeFill}

@@ -18,7 +18,12 @@ export interface DiskSpaceCheckResult {
 export interface RunHistoryEntry {
   readonly runId: string;
   readonly runDir: string;
+  readonly title: string | null;
+  readonly platform: string | null;
+  readonly pluginId: string | null;
+  readonly deviceId: string | null;
   readonly mtimeMs: number;
+  readonly createdAtMs: number;
   readonly updatedAt: string;
   readonly sizeBytes: number;
   readonly outcome: RunOutcome | null;
@@ -26,6 +31,7 @@ export interface RunHistoryEntry {
   readonly stagesPassed: number;
   readonly totalStages: number;
   readonly wallSec: number | null;
+  readonly durationMs: number | null;
   readonly hasVideo: boolean;
   readonly hasReport: boolean;
 }
@@ -98,10 +104,54 @@ export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS):
     if (!info) continue;
     let outcome: RunOutcome | null = null;
     let status = "unknown";
+    let title: string | null = null;
+    let platform: string | null = null;
+    let pluginId: string | null = null;
+    let deviceId: string | null = null;
+    let createdAtMs: number | null = null;
     let stagesPassed = 0;
     let totalStages = 0;
     let wallSec: number | null = null;
     let recordingRel = "recording.mp4";
+    const pickStr = (obj: Record<string, unknown>, ...keys: string[]): string | null => {
+      for (const key of keys) {
+        const val = obj[key];
+        if (typeof val === "string" && val.trim()) return val.trim();
+      }
+      return null;
+    };
+    const pickMeta = (obj: Record<string, unknown>) => {
+      const meta = obj.meta && typeof obj.meta === "object" && !Array.isArray(obj.meta)
+        ? (obj.meta as Record<string, unknown>)
+        : {};
+      title ??= pickStr(obj, "title", "goal", "prompt") ?? pickStr(meta, "title", "goal", "prompt");
+      if (title === null) {
+        const caseName = pickStr(obj, "case_name", "caseName") ?? pickStr(meta, "case_name", "caseName");
+        if (caseName && caseName.toLowerCase() !== "adhoc") title = caseName;
+      }
+      platform ??= pickStr(obj, "platform") ?? pickStr(meta, "platform");
+      pluginId ??= pickStr(obj, "pluginId", "plugin_id") ?? pickStr(meta, "pluginId", "plugin_id");
+      deviceId ??= pickStr(obj, "deviceId", "device_id") ?? pickStr(meta, "deviceId", "device_id");
+      if (pluginId === null || deviceId === null) {
+        const serial = pickStr(obj, "serial") ?? pickStr(meta, "serial");
+        const sepIdx = serial ? serial.indexOf(":") : -1;
+        if (serial && sepIdx > 0 && sepIdx < serial.length - 1) {
+          pluginId ??= serial.slice(0, sepIdx).trim() || null;
+          deviceId ??= serial.slice(sepIdx + 1).trim() || null;
+        }
+      }
+      if (createdAtMs === null) {
+        const rawTs = obj.createdAtMs ?? obj.startedAtMs ?? obj.started_at_ms ?? meta.started_at_ms;
+        if (typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 0) createdAtMs = Math.trunc(rawTs);
+      }
+      if (wallSec === null) {
+        if (typeof obj.wall_sec === "number") wallSec = obj.wall_sec;
+        else if (typeof obj.wallSec === "number") wallSec = obj.wallSec;
+        else if (typeof obj.wall_ms === "number") wallSec = obj.wall_ms / 1000;
+        else if (typeof obj.durationMs === "number") wallSec = obj.durationMs / 1000;
+        else if (typeof obj.duration_ms === "number") wallSec = obj.duration_ms / 1000;
+      }
+    };
     try {
       const raw = await readFile(path.join(runDir, "summary.json"), "utf8");
       const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -113,39 +163,46 @@ export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS):
       if (typeof parsed.passed_stages === "number") stagesPassed = parsed.passed_stages;
       else if (typeof parsed.stages_passed === "number") stagesPassed = parsed.stages_passed;
       if (typeof parsed.total_stages === "number") totalStages = parsed.total_stages;
-      if (typeof parsed.wall_sec === "number") wallSec = parsed.wall_sec;
-      else if (typeof parsed.wall_ms === "number") wallSec = parsed.wall_ms / 1000;
       if (typeof parsed.recording_path === "string" && parsed.recording_path.trim()) {
         recordingRel = parsed.recording_path.trim();
       }
+      pickMeta(parsed);
     } catch {
       // summary.json may not exist for interrupted/in-progress runs
     }
     const resolvedVideo = path.resolve(runDir, recordingRel);
     const safeVideo = resolvedVideo.startsWith(`${path.resolve(runDir)}${path.sep}`) ? resolvedVideo : null;
     let hasVideo = safeVideo ? await nonEmptyFileExists(safeVideo) : false;
-    if (!hasVideo) {
-      try {
-        const cardRaw = await readFile(path.join(runDir, "run-card.json"), "utf8");
-        const card = JSON.parse(cardRaw) as Record<string, unknown>;
-        if (card.has_video === true && typeof card.recording_path === "string" && card.recording_path.trim()) {
-          const cardVideo = path.resolve(runDir, card.recording_path.trim());
-          if (cardVideo.startsWith(`${path.resolve(runDir)}${path.sep}`)) {
-            hasVideo = await nonEmptyFileExists(cardVideo);
-          }
-        }
-      } catch {
-        // run-card.json optional
+    let cardSizeBytes: number | null = null;
+    try {
+      const cardRaw = await readFile(path.join(runDir, "run-card.json"), "utf8");
+      const card = JSON.parse(cardRaw) as Record<string, unknown>;
+      pickMeta(card);
+      if (typeof card.size_bytes === "number" && Number.isFinite(card.size_bytes) && card.size_bytes >= 0) {
+        cardSizeBytes = Math.trunc(card.size_bytes);
       }
+      if (!hasVideo && card.has_video === true && typeof card.recording_path === "string" && card.recording_path.trim()) {
+        const cardVideo = path.resolve(runDir, card.recording_path.trim());
+        if (cardVideo.startsWith(`${path.resolve(runDir)}${path.sep}`)) {
+          hasVideo = await nonEmptyFileExists(cardVideo);
+        }
+      }
+    } catch {
+      // run-card.json optional
     }
     const [hasReport, sizeBytes] = await Promise.all([
       nonEmptyFileExists(path.join(runDir, "report.html")),
-      computeDirSizeBytes(runDir),
+      cardSizeBytes !== null ? Promise.resolve(cardSizeBytes) : computeDirSizeBytes(runDir),
     ]);
     results.push({
       runId: entry.name,
       runDir,
+      title: title ?? entry.name,
+      platform,
+      pluginId,
+      deviceId,
       mtimeMs: info.mtimeMs,
+      createdAtMs: createdAtMs ?? Math.trunc(info.mtimeMs),
       updatedAt: toIsoTimestampUtc(info.mtimeMs),
       sizeBytes,
       outcome,
@@ -153,6 +210,7 @@ export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS):
       stagesPassed,
       totalStages,
       wallSec,
+      durationMs: wallSec !== null ? Math.round(wallSec * 1000) : null,
       hasVideo,
       hasReport,
     });

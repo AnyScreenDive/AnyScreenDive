@@ -18,6 +18,7 @@ import {
   type CliExitCode,
 } from "./cli-io.ts";
 import { runDevicesCommand } from "./commands/devices.ts";
+import { runDoctorCommand } from "./commands/doctor.ts";
 import { runOpenCommand } from "./commands/open.ts";
 import { runPluginsCommand } from "./commands/plugins.ts";
 import { runSessionsCommand } from "./commands/sessions.ts";
@@ -80,6 +81,7 @@ function formatHelp(bin: string, version: string): string {
     "  plugins   list | register | remove",
     "  open      Launch the Workbench window",
     "  status    Show Core daemon status",
+    "  doctor    Check runtime, browser, ffmpeg, adb, and LLM readiness",
     "  version   Show CLI version",
     "",
     "Global flags:",
@@ -166,6 +168,9 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
         return EXIT_OK;
       case "status":
         await runStatusCommand(rest, ctx);
+        return EXIT_OK;
+      case "doctor":
+        await runDoctorCommand(rest, ctx);
         return EXIT_OK;
       default:
         writeErr(ctx, `Unknown command '${cmd}'. Run '${bin} --help' for usage.`);

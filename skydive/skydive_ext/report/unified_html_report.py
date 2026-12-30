@@ -523,7 +523,7 @@ _SHELL_HTML = (
     '<meta name="anyscreendive-agent-entry" content="./agent-manifest.json" /><meta name="anyscreendive-agent-digest" content="./digest.txt" />\n'
     '<link rel="alternate" type="application/json" title="Agent Manifest" href="./agent-manifest.json" /><link rel="alternate" type="text/plain" title="Agent Digest" href="./digest.txt" />'
     '<link rel="alternate" type="application/json" title="Run Summary" href="./summary.json" /><link rel="alternate" type="application/json" title="Run Card" href="./run-card.json" />'
-    '<link rel="alternate" type="application/x-ndjson" title="Run Events" href="./events.jsonl" /><link rel="alternate" type="application/json" title="Pi Review" href="./pi-review.json" /><link rel="alternate" type="application/json" title="Strong Review" href="./strong-review.json" />\n'
+    '<link rel="alternate" type="application/x-ndjson" title="Run Events" href="./events.jsonl" />__OPTIONAL_ALT_LINKS__\n'
     "<title>__PAGE_TITLE__</title>\n<style>__VIEWER_CSS__</style>\n</head>\n<body>\n"
     "<!-- ANYSCREENDIVE_AGENT_DATA: Read ./agent-manifest.json, ./digest.txt, or ./run-card.json directly. -->\n"
     '<div class="app" data-layout="unified-cinema" data-platform="__PLATFORM__" data-outcome="__OUTCOME__">'
@@ -621,9 +621,14 @@ def render_unified_html_report(run_dir: Path | str, *, title: str | None = None,
     sr_js = f"<script>window.__STRONG_REVIEW__ = {sr_json};</script>" if sr_json else ""
     sr_script = '<script src="./strong-review.js"></script>' if ((run_path / "strong-review.js").is_file() or bool(sr)) else ""
     sr_block = f"{sr_js}{sr_script}\n" if (sr_js or sr_script) else ""
+    alt_links = (
+        ('<link rel="alternate" type="application/json" title="Pi Review" href="./pi-review.json" />' if (run_path / "pi-review.json").is_file() else "")
+        + ('<link rel="alternate" type="application/json" title="Strong Review" href="./strong-review.json" />' if (run_path / "strong-review.json").is_file() else "")
+    )
     vcss, vjs = _load_report_viewer_assets()
     return (
         _SHELL_HTML.replace("__PAGE_TITLE__", html.escape(f"{data['meta']['title']} · Skydive Report", quote=True))
+        .replace("__OPTIONAL_ALT_LINKS__", alt_links)
         .replace("__VIEWER_CSS__", vcss).replace("__PLATFORM__", html.escape(str(data["meta"]["platform"] or "unknown"), quote=True))
         .replace("__OUTCOME__", html.escape(str(data["meta"].get("outcome") or "fail"), quote=True))
         .replace("__VERDICT_CLS__", vcls).replace("__VERDICT_TEXT__", html.escape(vtxt, quote=True))

@@ -111,7 +111,7 @@ export async function acquireCoreLock(
 ): Promise<AcquireCoreLockResult> {
   await mkdir(path.dirname(lockPath), { recursive: true, mode: 0o700 });
   const probedSelf = await probeProcessStartToken(process.pid);
-  const selfToken = probedSelf.status === "alive" ? probedSelf.startToken : `boot-${Date.now()}`;
+  const selfToken = probedSelf.status === "alive" ? probedSelf.startToken : "unknown";
   const waitTimeoutMs = Math.max(0, opts.waitTimeoutMs ?? 0);
   const pollIntervalMs = Math.max(25, opts.pollIntervalMs ?? 50);
   const deadline = Date.now() + waitTimeoutMs;

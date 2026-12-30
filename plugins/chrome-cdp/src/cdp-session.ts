@@ -95,7 +95,7 @@ export class ChromeCdpSession {
   private readonly popupProbing = new Set<string>();
 
   private state: ChromeState = { phase: "idle" };
-  private generation = 0;
+  private generation = 1;
   private currentUrl: string;
   private viewportWidth: number;
   private viewportHeight: number;
@@ -295,7 +295,11 @@ export class ChromeCdpSession {
       if (previousStack) await previousStack.disposeAsync().catch(() => {});
       let client: CdpClient;
       try {
-        client = await CDP({ host: "127.0.0.1", port: cdpPort, target: targetId, local: true });
+        client = await withCdpTimeout(
+          CDP({ host: "127.0.0.1", port: cdpPort, target: targetId, local: true }),
+          5_000,
+          "CDP.connect",
+        );
       } catch (err) {
         if (this.state.phase === "connecting" && isSwitch) this.state = releaseToIdle(this.state);
         throw err;
@@ -309,9 +313,8 @@ export class ChromeCdpSession {
       this.state = attachReady(this.state, { cdpPort, targetId, client, stack, process: procHandle });
       if (isSwitch) {
         this.generation += 1;
+        this.lastJpeg = null;
         this.network.clearInflight();
-      } else if (this.generation === 0) {
-        this.generation = 1;
       }
       this.wireClientEvents(client, cdpPort, targetId);
       await Promise.allSettled([
@@ -348,6 +351,7 @@ export class ChromeCdpSession {
       if (typeof params.sessionId === "number" && this.state.phase === "attached" && this.state.client === client && this.state.screencast === "running") {
         void client.Page.screencastFrameAck({ sessionId: params.sessionId }).catch(() => {});
       }
+      if (this.subscribers.size === 0) return;
       const data = nonEmptyStr(params.data);
       if (!data) return;
       const buf = Buffer.from(data, "base64");
@@ -419,9 +423,17 @@ export class ChromeCdpSession {
     this.popupProbing.add(tid);
     void (async () => {
       try {
-        const probe = await CDP({ host: "127.0.0.1", port: cdpPort, target: tid, local: true });
+        const probe = await withCdpTimeout(
+          CDP({ host: "127.0.0.1", port: cdpPort, target: tid, local: true }),
+          3_000,
+          "CDP.popupProbe",
+        );
         try {
-          const res = await probe.Runtime.evaluate({ expression: "document.visibilityState", returnByValue: true });
+          const res = await withCdpTimeout(
+            probe.Runtime.evaluate({ expression: "document.visibilityState", returnByValue: true }),
+            2_000,
+            "Runtime.evaluate(visibilityState)",
+          );
           if (res.result?.value === "visible" && this.activeTargetId !== tid && this.state.phase === "attached") {
             await this.switchTab(tid);
           }
@@ -501,21 +513,26 @@ export class ChromeCdpSession {
   }
 
   subscribe(callbacks: StreamEventCallbacks): () => void {
+    let unsubscribed = false;
     this.subscribers.add(callbacks);
     void this.ensureStarted()
       .then(async () => {
+        if (unsubscribed || !this.subscribers.has(callbacks)) return;
         callbacks.onJsonEvent({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
         callbacks.onBinaryFrame(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
         if (this.lastJpeg) callbacks.onBinaryFrame(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), this.lastJpeg));
+        if (unsubscribed || !this.subscribers.has(callbacks)) return;
         await this.startScreencast();
       })
       .catch((err) => {
+        if (unsubscribed) return;
         const msg = String(err);
         this.logger.warn(`Stream start failed for ${this.record.id}: ${msg}`);
         this.subscribers.delete(callbacks);
         callbacks.onError?.(1011, msg);
       });
     return () => {
+      unsubscribed = true;
       this.subscribers.delete(callbacks);
       if (this.subscribers.size === 0) void this.stopScreencast();
     };
@@ -587,20 +604,47 @@ export class ChromeCdpSession {
     this.lastJpeg = null;
     const wasRunning = this.state.phase === "attached" && this.state.screencast === "running";
     if (wasRunning) await this.stopScreencast();
-    await this.onViewportChanged(this.viewportWidth, this.viewportHeight);
-    if (!this.isCurrentClient(attached.client)) return;
     this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
     this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, true));
     if (wasRunning || this.subscribers.size > 0) {
-      await this.startScreencast().catch((err) => this.logger.warn(`Restart screencast after resize failed: ${String(err)}`));
+      let restarted = false;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await this.startScreencast();
+          restarted = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) await abortableDelay(150, this.abortController.signal);
+        }
+      }
+      if (!restarted) {
+        const msg = `Restart screencast after resize failed: ${String(lastErr)}`;
+        this.logger.error(msg);
+        const failedSubs = [...this.subscribers];
+        this.subscribers.clear();
+        for (const sub of failedSubs) {
+          try { sub.onError?.(1011, msg); } catch {}
+        }
+      }
     }
+    await this.onViewportChanged(this.viewportWidth, this.viewportHeight);
   }
 
   async requestKeyframe(): Promise<void> {
     if (!this.isReady) return;
-    const shot = await this.captureScreenshot();
-    const buf = Buffer.from(shot.dataBase64, "base64");
-    this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
+    if (this.lastJpeg) {
+      this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), this.lastJpeg));
+      return;
+    }
+    try {
+      const shot = await this.captureScreenshot();
+      const buf = Buffer.from(shot.dataBase64, "base64");
+      this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
+    } catch (err) {
+      this.logger.warn(`requestKeyframe failed for ${this.record.id}: ${String(err)}`);
+    }
   }
 
   async captureScreenshot(signal?: AbortSignal): Promise<DeviceScreenshotResponse> {
@@ -608,7 +652,21 @@ export class ChromeCdpSession {
     if (signal?.aborted) throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Screenshot aborted" });
     const attached = this.getAttached();
     if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "Chrome CDP client not connected" });
-    const shot = await attached.client.Page.captureScreenshot({ format: "jpeg", quality: this.quality, fromSurface: true });
+    const physW = this.viewportWidth * this.deviceScaleFactor;
+    const physH = this.viewportHeight * this.deviceScaleFactor;
+    const scale = Math.min(1, this.frameWidth / physW, this.frameHeight / physH);
+    const shot = await withCdpTimeout(
+      attached.client.Page.captureScreenshot({
+        format: "jpeg",
+        quality: this.quality,
+        fromSurface: true,
+        ...(scale < 0.999
+          ? { clip: { x: 0, y: 0, width: this.viewportWidth, height: this.viewportHeight, scale } }
+          : {}),
+      }),
+      10_000,
+      "Page.captureScreenshot",
+    );
     const buf = Buffer.from(shot.data, "base64");
     const dims = parseImageDimensions(buf);
     this.lastJpeg = buf;
@@ -703,6 +761,7 @@ export class ChromeCdpSession {
     radius?: number;
     limit?: number;
     coordSpace?: LocateCoordSpace;
+    screenSize?: { readonly width: number; readonly height: number };
   }): Promise<Array<LocatedElement & { nx: number; ny: number; fx: number; fy: number }>> {
     await this.ensureStarted();
     const attached = this.getAttached();
@@ -717,6 +776,7 @@ export class ChromeCdpSession {
           viewportHeight: this.viewportHeight,
           frameWidth: this.frameWidth,
           frameHeight: this.frameHeight,
+          screenSize: opts.screenSize,
           coordSpace: opts.coordSpace,
         })
       : { cssX: -1, cssY: -1, cssRadius: opts.radius ?? 200 };

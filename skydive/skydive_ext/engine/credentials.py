@@ -217,6 +217,23 @@ def resolve_strong_endpoint_args(
     return eff_base, eff_key, eff_model, (dialect or "deepseek").strip().lower()
 
 
+def _load_extra_llm_headers_from_env() -> dict[str, str]:
+    raw = _clean_str(os.environ.get("ANYSCREENDIVE_LLM_HEADERS_JSON"))
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        str(k).strip(): str(v)
+        for k, v in parsed.items()
+        if str(k).strip() and isinstance(v, (str, int, float, bool))
+    }
+
+
 def build_llm_headers(
     base_url: str,
     api_key: str,
@@ -225,7 +242,11 @@ def build_llm_headers(
     model: str = "",
 ) -> dict[str, str]:
     del base_url, model
-    headers: dict[str, str] = {"Content-Type": "application/json", **(extra or {})}
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        **_load_extra_llm_headers_from_env(),
+        **(extra or {}),
+    }
     if resolved_key := _clean_str(api_key):
         headers["Authorization"] = f"Bearer {resolved_key}"
     return headers

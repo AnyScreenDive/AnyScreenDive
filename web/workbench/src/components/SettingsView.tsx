@@ -54,6 +54,7 @@ export function SettingsView() {
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState<string | null>(null);
   const [activeGroup, setActiveGroup] = useState("settings-appearance");
+  const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
     void refreshSettingsAndStorage();
@@ -73,6 +74,7 @@ export function SettingsView() {
     setSkydiveModel(sk?.model ?? llm.skydiveModel ?? "");
     setSkydiveBaseUrl(sk?.baseUrl ?? llm.skydiveBaseUrl ?? "");
     setSkydiveDialect((sk?.dialect ?? llm.skydiveDialect) === "qwen4" ? "qwen4" : "deepseek");
+    setDirty(false);
   }, [settings]);
 
   const indexGroups = useMemo(
@@ -93,25 +95,30 @@ export function SettingsView() {
 
   const handleSaveLlm = async (e: FormEvent) => {
     e.preventDefault();
+    const resolvedModel = piModel.trim() || skydiveModel.trim();
+    if (!resolvedModel) {
+      addToast("error", t("settings.modelRequired", "Please enter a model name before saving."));
+      return;
+    }
     setSaving(true);
     try {
       const defPatch: Record<string, unknown> = {
         provider,
         baseUrl: baseUrl.trim(),
-        model: piModel.trim() || skydiveModel.trim() || "gpt-4o",
+        model: resolvedModel,
         statefulKvCache,
       };
       if (apiKeyDraft.trim()) defPatch.apiKey = apiKeyDraft.trim();
 
       const piPatch: Record<string, unknown> = {
         ...defPatch,
-        model: piModel.trim() || String(defPatch.model),
+        model: piModel.trim() || resolvedModel,
         thinkingLevel: piThinkingLevel,
       };
       const skydivePatch: Record<string, unknown> = {
         provider,
         baseUrl: skydiveBaseUrl.trim() || baseUrl.trim(),
-        model: skydiveModel.trim() || String(defPatch.model),
+        model: skydiveModel.trim() || resolvedModel,
         statefulKvCache,
         dialect: skydiveDialect,
       };
@@ -120,6 +127,7 @@ export function SettingsView() {
       await coreApi.patchSettings({ llm: { default: defPatch, pi: piPatch, skydive: skydivePatch } });
       setApiKeyDraft("");
       setSkydiveApiKeyDraft("");
+      setDirty(false);
       await refreshSettingsAndStorage();
       addToast("success", t("settings.saved"));
     } catch (err) {
@@ -211,7 +219,7 @@ export function SettingsView() {
               />
             </Section>
 
-            <form onSubmit={(e) => void handleSaveLlm(e)} className="flex flex-col gap-6">
+            <form onSubmit={(e) => void handleSaveLlm(e)} onChangeCapture={() => setDirty(true)} className="flex flex-col gap-6">
               <Section id="settings-llm" title={t("settings.sectionLlm")}>
                 <SettingRow
                   title={t("settings.llmProvider")}
@@ -220,7 +228,7 @@ export function SettingsView() {
                       style={{ width: 200 }}
                       ariaLabel={t("settings.llmProvider")}
                       value={provider}
-                      onValueChange={setProvider}
+                      onValueChange={(v) => { setProvider(v); setDirty(true); }}
                       options={[
                         { value: "openai-compatible", label: "OpenAI-Compatible" },
                         { value: "anthropic", label: "Anthropic" },
@@ -264,28 +272,9 @@ export function SettingsView() {
                     />
                   }
                 />
-                <SettingRow
-                  title={t("settings.statefulKvCache")}
-                  meta={t("settings.statefulKvCacheHint")}
-                  right={
-                    <MacSwitch
-                      checked={statefulKvCache}
-                      onCheckedChange={setStatefulKvCache}
-                      ariaLabel={t("settings.statefulKvCache")}
-                    />
-                  }
-                />
               </Section>
 
-              <Section
-                id="settings-models"
-                title={t("settings.sectionModels")}
-                extra={
-                  <button type="submit" className="wb-pill-btn is-compact is-primary" disabled={saving}>
-                    {saving ? t("common.saving") : t("settings.saveLlm")}
-                  </button>
-                }
-              >
+              <Section id="settings-models" title={t("settings.sectionModels")}>
                 <SettingRow
                   title={t("settings.piModel")}
                   meta={t("settings.piModelHint")}
@@ -306,7 +295,7 @@ export function SettingsView() {
                       style={{ width: 150 }}
                       ariaLabel={t("settings.piThinkingLevel")}
                       value={piThinkingLevel}
-                      onValueChange={setPiThinkingLevel}
+                      onValueChange={(v) => { setPiThinkingLevel(v); setDirty(true); }}
                       options={[
                         { value: "off", label: t("settings.thinkingOff") },
                         { value: "minimal", label: t("settings.thinkingMinimal") },
@@ -328,21 +317,6 @@ export function SettingsView() {
                       placeholder="qwen-vl-max"
                       value={skydiveModel}
                       onChange={(e) => setSkydiveModel(e.target.value)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title={t("settings.skydiveDialect")}
-                  right={
-                    <MacSegmentedControl<"deepseek" | "qwen4">
-                      value={skydiveDialect}
-                      onValueChange={setSkydiveDialect}
-                      ariaLabel={t("settings.skydiveDialect")}
-                      style={{ minWidth: 168 }}
-                      options={[
-                        { value: "deepseek", label: t("settings.dialectDeepseek") },
-                        { value: "qwen4", label: t("settings.dialectQwen4") },
-                      ]}
                     />
                   }
                 />
@@ -378,7 +352,55 @@ export function SettingsView() {
                     />
                   }
                 />
+                <div className="px-4 py-2.5 border-t-[0.5px] border-wb-sep">
+                  <details className="wb-details">
+                    <summary>{t("settings.advancedOptions", "Advanced options")}</summary>
+                    <div className="mt-2 -mx-4 border-t-[0.5px] border-wb-sep">
+                      <SettingRow
+                        title={t("settings.statefulKvCache")}
+                        meta={t("settings.statefulKvCacheHint")}
+                        right={
+                          <MacSwitch
+                            checked={statefulKvCache}
+                            onCheckedChange={(v) => { setStatefulKvCache(v); setDirty(true); }}
+                            ariaLabel={t("settings.statefulKvCache")}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title={t("settings.skydiveDialect")}
+                        right={
+                          <MacSegmentedControl<"deepseek" | "qwen4">
+                            value={skydiveDialect}
+                            onValueChange={(v) => { setSkydiveDialect(v); setDirty(true); }}
+                            ariaLabel={t("settings.skydiveDialect")}
+                            style={{ minWidth: 168 }}
+                            options={[
+                              { value: "deepseek", label: t("settings.dialectDeepseek") },
+                              { value: "qwen4", label: t("settings.dialectQwen4") },
+                            ]}
+                          />
+                        }
+                      />
+                    </div>
+                  </details>
+                </div>
               </Section>
+
+              <div
+                className="sticky bottom-3 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-[12px] border-[0.5px] border-wb-sep"
+                style={{
+                  background: "var(--wb-popover-bg)",
+                  boxShadow: "var(--wb-shadow-popover)",
+                }}
+              >
+                <span className="text-[12px] text-wb-muted">
+                  {dirty ? t("settings.unsavedChanges", "Unsaved changes") : t("settings.saved")}
+                </span>
+                <button type="submit" className="wb-pill-btn is-compact is-primary" disabled={saving || !dirty}>
+                  {saving ? t("common.saving") : t("settings.saveLlm")}
+                </button>
+              </div>
             </form>
 
             <Section id="settings-storage" title={t("settings.sectionStorage")}>

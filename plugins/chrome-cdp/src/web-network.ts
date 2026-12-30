@@ -101,6 +101,41 @@ export class WebNetworkState {
   private mockHits = new Map<string, number>();
   private globalHeaders: Record<string, string> = {};
   private headerRules: HeaderRule[] = [];
+  private readonly pendingMockedResponses = new Map<string, number[]>();
+
+  private mockKey(url: string, method: string): string {
+    return `${method.toUpperCase()} ${capString(url, 300)}`;
+  }
+
+  markMockedResponse(url: string, method: string, nowMs = Date.now()): void {
+    const key = this.mockKey(url, method);
+    const expiresAt = nowMs + 10_000;
+    const queue = this.pendingMockedResponses.get(key);
+    if (queue) {
+      queue.push(expiresAt);
+      if (queue.length > 64) queue.splice(0, queue.length - 64);
+    } else {
+      if (this.pendingMockedResponses.size >= MAX_INFLIGHT_REQUESTS) {
+        const oldest = this.pendingMockedResponses.keys().next().value;
+        if (oldest !== undefined) this.pendingMockedResponses.delete(oldest);
+      }
+      this.pendingMockedResponses.set(key, [expiresAt]);
+    }
+  }
+
+  private consumeMockedResponse(url: string, method: string, nowMs = Date.now()): boolean {
+    const key = this.mockKey(url, method);
+    const queue = this.pendingMockedResponses.get(key);
+    if (!queue) return false;
+    while (queue.length > 0 && queue[0]! < nowMs) queue.shift();
+    if (queue.length === 0) {
+      this.pendingMockedResponses.delete(key);
+      return false;
+    }
+    queue.shift();
+    if (queue.length === 0) this.pendingMockedResponses.delete(key);
+    return true;
+  }
 
   getMockSummary(): {
     totalRules: number;
@@ -237,10 +272,13 @@ export class WebNetworkState {
     if (!requestId || !resp) return;
     const inf = this.inflight.get(requestId);
     const status = typeof resp.status === "number" ? resp.status : 0;
+    const url = capString(resp.url ?? inf?.url ?? "", 300);
+    const method = inf?.method ?? "GET";
     this.lastActivityMonoMs = performance.now();
+    if (this.consumeMockedResponse(url, method, nowMs)) return;
     this.networkLog.record({
-      url: capString(resp.url ?? inf?.url ?? "", 300),
-      method: inf?.method ?? "GET",
+      url,
+      method,
       status,
       resourceType: typeof params.type === "string" ? params.type : (inf?.resourceType ?? "Other"),
       mocked: false,
@@ -274,6 +312,7 @@ export class WebNetworkState {
 
   clearInflight(): void {
     this.inflight.clear();
+    this.pendingMockedResponses.clear();
   }
 
   getActiveInflight(): Array<{ method: string; resourceType: string; url: string; elapsedS: number }> {

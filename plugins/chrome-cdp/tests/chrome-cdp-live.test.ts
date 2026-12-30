@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { decodeFrameHeader, parseGenerationId } from "@anyscreendive/protocol";
+import { decodeFrameHeader, encodeBinaryTextPacket, OSP_FEATURES, parseGenerationId } from "@anyscreendive/protocol";
 import { BrowserInstanceStore, createPlugin, discoverBrowserBuilds, OspPluginError } from "../src/index.ts";
 
 describe("chrome-cdp live headless integration", async () => {
@@ -61,9 +61,16 @@ describe("chrome-cdp live headless integration", async () => {
         headless: true,
       });
       assert.equal(device.deletable, true);
+      assert.ok(plugin.manifest.features?.includes(OSP_FEATURES.BINARY_INPUT));
       assert.ok(device.capabilities.inputs.includes("resize"));
+      assert.equal(device.capabilities.nativeWidth, 2560);
+      assert.equal(device.capabilities.nativeHeight, 1440);
+      assert.equal(device.capabilities.logicalWidth, 1280);
+      assert.equal(device.capabilities.logicalHeight, 720);
+      assert.equal(device.capabilities.scaleFactor, 2);
       assert.equal(device.meta?.deviceScaleFactor, 2);
       assert.equal(device.meta?.quality, 85);
+      assert.equal(device.meta?.generation, 1);
       assert.equal((await plugin.listDevices()).length, 1);
 
       const lease = await plugin.lease(device.id, { ttlSeconds: 120 });
@@ -101,12 +108,19 @@ describe("chrome-cdp live headless integration", async () => {
       const shot = await plugin.screenshot(device.id);
       assert.equal(shot.ok, true);
       assert.equal(shot.mimeType, "image/jpeg");
+      assert.equal(shot.width, 2560);
+      assert.equal(shot.height, 1440);
+      assert.equal(shot.generation, 1);
       assert.equal(shot.meta?.currentUrl, `${baseUrl}/`);
       assert.ok(shot.dataBase64.length > 100);
 
-      // Wrong expectedGeneration must fail with 409 STALE_TARGET_GENERATION.
+      // Wrong expectedGeneration must fail with 409 STALE_TARGET_GENERATION on input and stateful tools.
       await assert.rejects(
         () => plugin.sendInput(device.id, [{ type: "pointer", action: "down", x: 0.1, y: 0.1 }], parseGenerationId(999)),
+        (err: unknown) => err instanceof OspPluginError && err.status === 409 && err.errorCode === "STALE_TARGET_GENERATION",
+      );
+      await assert.rejects(
+        () => plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/page2` }, expectedGeneration: parseGenerationId(999) }),
         (err: unknown) => err instanceof OspPluginError && err.status === 409 && err.errorCode === "STALE_TARGET_GENERATION",
       );
 
@@ -132,8 +146,12 @@ describe("chrome-cdp live headless integration", async () => {
       assert.equal(receivedHeaders["x-test-header"], "osp-ok");
       assert.ok(receivedHeaders.cookie?.includes("session_id=xyz123"));
 
-      const mockCount = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/api/mock", mocked: true, minCount: 1 } });
+      const mockCount = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/api/mock", minCount: 1 } });
       assert.equal(mockCount.ok, true);
+      assert.equal(mockCount.data?.count, 1);
+      const mockCountFlag = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/api/mock", mocked: true, minCount: 1 } });
+      assert.equal(mockCountFlag.ok, true);
+      assert.equal(mockCountFlag.data?.count, 1);
       const realCount = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/api/real", minCount: 1 } });
       assert.equal(realCount.ok, true);
 
@@ -164,6 +182,26 @@ describe("chrome-cdp live headless integration", async () => {
       assert.ok(frameKinds.has("jpeg"));
       assert.ok(jsonEvents.some((e) => e.type === "generation" && typeof e.generation === "number"));
 
+      // Immediate unsubscribe must not trigger close/error.
+      let ghostError = false;
+      const ghostStream = await plugin.openStream(device.id, {
+        sendBinary() {},
+        sendJson() {},
+        close() { ghostError = true; },
+      });
+      await ghostStream.close();
+      assert.equal(ghostError, false);
+
+      // Focus input and send binary 0x01 TYPE_TEXT + wait event.
+      const inpRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { x: 130, y: 116, coordSpace: "css" } });
+      assert.equal(inpRes.ok, true);
+      await plugin.sendInput(device.id, [
+        { type: "pointer", action: "down", x: 130 / 1280, y: 116 / 720, button: "left" },
+        { type: "pointer", action: "up", x: 130 / 1280, y: 116 / 720, button: "left" },
+        { type: "wait", durationMs: 60 },
+      ]);
+      await stream.handleBinaryInput?.(encodeBinaryTextPacket("hello-bin"));
+
       const genBeforeResize = jsonEvents
         .filter((e) => e.type === "generation" && typeof e.generation === "number")
         .at(-1)?.generation as number;
@@ -173,6 +211,8 @@ describe("chrome-cdp live headless integration", async () => {
       assert.equal(clientResizeSeen, true);
       assert.ok(jsonEvents.some((e) => e.type === "generation" && e.generation === genBeforeResize + 1));
       const resizedShot = await plugin.screenshot(device.id);
+      assert.equal(resizedShot.width, 2304);
+      assert.equal(resizedShot.height, 1440);
       assert.equal(resizedShot.meta?.logicalWidth, 1440);
       assert.equal(resizedShot.meta?.logicalHeight, 900);
       const persistedList = await plugin.listDevices();

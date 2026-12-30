@@ -103,6 +103,7 @@ export async function handleFetchRequestPaused(opts: {
     for (const [k, v] of Object.entries(rule.response.headers)) {
       headerMap.set(k.toLowerCase(), { name: k, value: v });
     }
+    opts.network.markMockedResponse(url, method);
     opts.network.networkLog.record({ url, method, status: rule.response.status, resourceType, mocked: true, tsMs: Date.now() });
     await opts.client.Fetch.fulfillRequest({
       requestId,
@@ -237,6 +238,12 @@ export async function executeMappedCdpInput(
       dispatched = true;
     } else if (cmd.kind === "resize" && onResize) {
       await onResize(cmd.width, cmd.height);
+      dispatched = true;
+    } else if (cmd.kind === "wait") {
+      await abortableDelay(cmd.durationMs, signal);
+      if (signal?.aborted) {
+        throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted during wait" });
+      }
       dispatched = true;
     }
   }

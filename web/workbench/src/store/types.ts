@@ -19,6 +19,9 @@ export interface DeviceCapabilitiesDTO {
   readonly inputs: readonly DeviceInputCapability[];
   readonly nativeWidth: number;
   readonly nativeHeight: number;
+  readonly logicalWidth?: number;
+  readonly logicalHeight?: number;
+  readonly scaleFactor?: number;
 }
 
 export interface DeviceItemDTO {

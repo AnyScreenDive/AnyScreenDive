@@ -92,10 +92,6 @@ export function encodeRequestKeyframeControl(): string {
   return JSON.stringify({ type: "request_keyframe" });
 }
 
-export function encodeModeControl(mode: "h264" | "jpeg"): string {
-  return JSON.stringify({ type: "mode", mode });
-}
-
 export function computeLetterboxRect(
   containerW: number,
   containerH: number,

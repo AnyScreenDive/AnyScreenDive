@@ -21,6 +21,10 @@ _WEB_READINESS = (
     'When the live screenshot already shows rendered content, proceed directly to the next action or `done "ok"` — do NOT emit precautionary `wait 600`; '
     "only emit `wait 600` when the live screenshot visibly shows an active loading spinner, skeleton placeholder, or blank container."
 )
+_DESKTOP_READINESS = (
+    "Judge window readiness strictly from the live screenshot: if a transition, loading spinner, or blank window is still rendering — "
+    "or the current step asks to wait/observe for an async update — emit `wait 600` until the expected content is visible."
+)
 _MOBILE_READINESS = (
     "Judge screen readiness strictly from the live screenshot: if a transition, loading spinner, or skeleton placeholder is still rendering — "
     "or the current step asks to wait/observe for an async update — emit `wait 600` until the expected content is visible."
@@ -65,15 +69,25 @@ def build_mobile_system_prompt(
     if inc_alert and "inspect_system_alert" not in toolkit_instructions:
         tk_parts.append(SYSTEM_ALERT_TOOL_INSTRUCTIONS)
     tool_block = f"\nRegistered App Tools (invoke via `app_tool <name> key=val`):\n{'\n'.join(tk_parts)}\n" if tk_parts else ""
+    readiness = (
+        _WEB_READINESS
+        if platform == "web"
+        else (_DESKTOP_READINESS if platform in ("desktop", "macos") else _MOBILE_READINESS)
+    )
+    input_rule = (
+        '- Text input: `type "text"` sends text to a focused text field (tap/click the input field first if it is not focused).'
+        if platform in _DESKTOP_PLATFORMS
+        else '- Text input vs custom on-screen keypads: `type "text"` sends text through the OS input method to a focused text field (tap the field first if unfocused). Custom on-screen keypads drawn inside the app ignore OS `type` input — tap their keys directly.'
+    )
     return (
         f"You are a fast, precise {os_label} UI executor.\n"
         'Your ONLY job is to perform the requested operational step on the screen and stop with `done "ok"` as soon as the target screen or action visibly completes.\n\n'
         f"Core Rules:\n- {coord_rule}\n- {nav_rule}\n"
         "- Stay inside the current target app: NEVER switch to unrelated external apps or system settings unless the step explicitly asks for them.\n"
-        "- Operate in a strict 1-action-per-step closed loop: emit ONE action line and stop so you see the updated screenshot and red crosshair after EVERY action — including on compact multi-row or 6-digit numeric keypads. Verify each tap with the red crosshair; if a click lands on the wrong target or a neighboring row/column, NEVER repeat the same coordinate — compute the offset and adjust immediately.\n"
+        "- Operate in a strict 1-action-per-step closed loop: emit ONE action line and stop so you see the updated screenshot and red crosshair after EVERY action. Verify each tap with the red crosshair; if a click lands on the wrong target, compute the offset and adjust immediately instead of repeating the same coordinate.\n"
         "- Act directly on visible in-page controls; for horizontal tab bars, click the visible or partially clipped tab directly instead of full-screen `swipe left` or `swipe right`.\n"
-        '- Text input vs custom in-app keypads: `type "text"` sends text through the OS input method to a focused text field (if an on-screen system keyboard is already open, emit `type "text"` directly; otherwise tap the input field first to focus it). Custom in-app numeric/amount keypads drawn inside the page are touch buttons that ignore OS `type` input — tap their on-screen keys directly.\n'
-        f"- {_WEB_READINESS if platform == 'web' else _MOBILE_READINESS}\n"
+        f"{input_rule}\n"
+        f"- {readiness}\n"
         "- Do not output markdown fences, explanations, XML tags, or extra prose.\n"
         f"{url_block}{tool_block}\nTwo modes signaled by the final user message tag:\n"
         f"1. `[MODE: FAST_ACTION]` — emit EXACTLY ONE plain-text command:\n{_fast_action_commands(platform, bool(urls))}"
@@ -93,7 +107,7 @@ def build_step_goal_prompt(
     url_hint = f" (available placeholders: {', '.join(sorted(urls))})" if (urls and "URL" in joined) else ""
     if len(clean_subs) >= 2:
         preamble = (
-            f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; post-action CDP network & visible-image settle runs automatically — when content is already visible, proceed directly without precautionary `wait 600`, and only emit `wait 600` if an active loading spinner, skeleton placeholder, or blank container is visible):"
+            f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; post-action network & visible-image settle runs automatically — when content is already visible, proceed directly without precautionary `wait 600`, and only emit `wait 600` if an active loading spinner, skeleton placeholder, or blank container is visible):"
             if platform == "web"
             else f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; if a sub-step's view is still loading or showing skeleton placeholders, emit `wait 600` until its content renders before advancing to the next sub-step):"
         )

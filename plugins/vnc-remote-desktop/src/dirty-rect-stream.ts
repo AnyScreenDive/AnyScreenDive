@@ -19,6 +19,7 @@ interface PendingWorkerRpc {
 export interface DirtyRectStreamOptions {
   onFrame: (packet: Uint8Array) => void;
   onError?: (err: Error) => void;
+  onRequestFullRefresh?: () => void;
 }
 
 /**
@@ -32,7 +33,12 @@ export class DirtyRectStream {
   private readonly pending = new Map<number, PendingWorkerRpc>();
   private nextRequestId = 1;
   private lastPtsUs = 0n;
+  private lastWidth = 0;
+  private lastHeight = 0;
+  private workerNeedsRefresh = false;
+  private refreshWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private sessionEpoch = 0;
+  private barrierAbort = new AbortController();
   private disposed = false;
 
   constructor(opts: DirtyRectStreamOptions) {
@@ -43,12 +49,20 @@ export class DirtyRectStream {
     return this.worker !== null;
   }
 
-  private ensureWorker(): Worker {
+  private ensureWorker(sendCachedResize = true): Worker {
     if (this.disposed) {
       throw new Error("DirtyRectStream disposed");
     }
     if (this.worker) return this.worker;
-    const worker = new Worker(new URL("./screenshot-worker.mjs", import.meta.url));
+    const isTsSource = import.meta.url.endsWith(".ts");
+    const workerUrl = new URL(
+      isTsSource ? "./screenshot-worker.ts" : "./screenshot-worker.mjs",
+      import.meta.url,
+    );
+    const worker = new Worker(
+      workerUrl,
+      isTsSource ? { execArgv: ["--experimental-strip-types"] } : undefined,
+    );
     worker.on("message", (resp: WorkerResponse) => {
       const waiter = this.pending.get(resp.requestId);
       if (!waiter) return;
@@ -60,26 +74,48 @@ export class DirtyRectStream {
       }
     });
     worker.on("error", (err) => {
-      if (this.worker === worker) this.worker = null;
+      if (this.worker === worker) {
+        this.worker = null;
+        this.workerNeedsRefresh = true;
+      }
       this.rejectAll(err instanceof Error ? err : new Error(String(err)));
       this.opts.onError?.(err instanceof Error ? err : new Error(String(err)));
+      this.opts.onRequestFullRefresh?.();
     });
     worker.on("exit", (code) => {
       const isCurrent = this.worker === worker;
-      if (isCurrent) this.worker = null;
+      if (isCurrent) {
+        this.worker = null;
+        if (!this.disposed) this.workerNeedsRefresh = true;
+      }
       if (isCurrent && !this.disposed && code !== 0) {
         const err = new Error(`screenshot-worker exited unexpectedly with code ${code}`);
         this.rejectAll(err);
         this.opts.onError?.(err);
+        this.opts.onRequestFullRefresh?.();
       }
     });
     this.worker = worker;
+    if (sendCachedResize && this.lastWidth > 0 && this.lastHeight > 0) {
+      worker.postMessage({
+        type: "resize",
+        width: this.lastWidth,
+        height: this.lastHeight,
+      } satisfies WorkerRequest);
+      if (this.workerNeedsRefresh) {
+        this.workerNeedsRefresh = false;
+        this.opts.onRequestFullRefresh?.();
+      }
+    }
     return worker;
   }
 
   private rejectAll(err: Error): void {
     for (const waiter of this.pending.values()) waiter.reject(err);
     this.pending.clear();
+    const waiters = this.refreshWaiters;
+    this.refreshWaiters = [];
+    for (const w of waiters) w.reject(err);
   }
 
   private nextPts(): bigint {
@@ -118,7 +154,10 @@ export class DirtyRectStream {
   emitSession(width: number, height: number, isClientResize = false): void {
     if (this.disposed) return;
     this.sessionEpoch += 1;
-    this.ensureWorker().postMessage({ type: "resize", width, height } satisfies WorkerRequest);
+    this.lastWidth = width;
+    this.lastHeight = height;
+    this.workerNeedsRefresh = false;
+    this.ensureWorker(false).postMessage({ type: "resize", width, height } satisfies WorkerRequest);
     this.opts.onFrame(encodeSessionPacket(width, height, isClientResize));
   }
 
@@ -138,6 +177,11 @@ export class DirtyRectStream {
           isBatchEnd,
         } satisfies WorkerRequest);
         this.opts.onFrame(packet);
+      }
+      if (update.isRefresh) {
+        const waiters = this.refreshWaiters;
+        this.refreshWaiters = [];
+        for (const w of waiters) w.resolve();
       }
     });
   }
@@ -236,13 +280,59 @@ export class DirtyRectStream {
     });
   }
 
+  private waitForNextRefresh(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("ABORTED"));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const entry = {
+        resolve: () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        reject: (err: Error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      };
+      const onAbort = () => {
+        const idx = this.refreshWaiters.indexOf(entry);
+        if (idx >= 0) this.refreshWaiters.splice(idx, 1);
+        reject(signal.reason instanceof Error ? signal.reason : new Error("ABORTED"));
+      };
+      this.refreshWaiters.push(entry);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   async captureScreenshot(
     quality = 82,
     signal?: AbortSignal,
   ): Promise<{ width: number; height: number; data: Uint8Array }> {
-    await this.encodeQueue.onIdle();
-    const requestId = this.nextRequestId++;
-    const resp = await this.callWorker({ type: "screenshot", requestId, quality }, requestId, signal);
+    const barrierSignal = signal
+      ? AbortSignal.any([signal, this.barrierAbort.signal])
+      : this.barrierAbort.signal;
+    // FIFO barrier waits for updates already queued without starving behind continuous 24fps updates.
+    await this.encodeQueue.add(() => {}, { signal: barrierSignal });
+    const requestScreenshot = async () => {
+      const requestId = this.nextRequestId++;
+      return this.callWorker({ type: "screenshot", requestId, quality }, requestId, barrierSignal);
+    };
+    let resp: WorkerResponse;
+    try {
+      resp = await requestScreenshot();
+    } catch (err) {
+      if (err instanceof Error && err.message === "TILE_LOG_OVERFLOW" && this.opts.onRequestFullRefresh) {
+        const refreshWait = this.waitForNextRefresh(
+          AbortSignal.any([barrierSignal, AbortSignal.timeout(2_500)]),
+        );
+        this.opts.onRequestFullRefresh();
+        await refreshWait;
+        resp = await requestScreenshot();
+      } else {
+        throw err;
+      }
+    }
     if (resp.type !== "screenshot") {
       throw new Error(`Unexpected worker response for screenshot: ${resp.type}`);
     }
@@ -252,6 +342,8 @@ export class DirtyRectStream {
   /** Terminates the background worker and frees canvas RAM while allowing later lazy restart. */
   async releaseWorker(): Promise<void> {
     this.sessionEpoch += 1;
+    this.barrierAbort.abort(new Error("DirtyRectStream worker released"));
+    this.barrierAbort = new AbortController();
     this.encodeQueue.clear();
     this.rejectAll(new Error("DirtyRectStream worker released"));
     const worker = this.worker;

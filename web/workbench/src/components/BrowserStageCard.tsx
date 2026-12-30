@@ -48,10 +48,13 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
   const [capturing, setCapturing] = useState(false);
 
-  const rawDsf = Number(p.device.meta?.deviceScaleFactor);
+  const capScale = Number(p.device.capabilities.scaleFactor);
+  const rawDsf = Number.isFinite(capScale) && capScale > 0 ? capScale : Number(p.device.meta?.deviceScaleFactor);
   const dsf = Number.isFinite(rawDsf) && rawDsf > 1 ? rawDsf : 1;
-  const metaLogicalW = Number(p.device.meta?.logicalWidth);
-  const metaLogicalH = Number(p.device.meta?.logicalHeight);
+  const capLogicalW = Number(p.device.capabilities.logicalWidth);
+  const capLogicalH = Number(p.device.capabilities.logicalHeight);
+  const metaLogicalW = Number.isFinite(capLogicalW) && capLogicalW > 0 ? capLogicalW : Number(p.device.meta?.logicalWidth);
+  const metaLogicalH = Number.isFinite(capLogicalH) && capLogicalH > 0 ? capLogicalH : Number(p.device.meta?.logicalHeight);
   const logicalW =
     Number.isFinite(metaLogicalW) && metaLogicalW > 0
       ? Math.round(metaLogicalW)
@@ -74,7 +77,11 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const trimmedUrl = (p.currentUrl || "").trim();
   const isBlank = connected && tel.decodedFrames > 0 && trimmedUrl === "about:blank";
   const statusColor = connected ? "var(--wb-green)" : "var(--wb-orange)";
-  const statusLabel = connected ? t("devices.stateAvailable", "Available") : t("viewport.connecting", "Connecting");
+  const statusLabel = !connected
+    ? t("viewport.connecting", "Connecting")
+    : p.isAIActive
+      ? t("devices.stateLeased", "In use")
+      : t("devices.stateAvailable", "Available");
 
   const handleCapture = async () => {
     if (capturing || !handleRef.current) return;

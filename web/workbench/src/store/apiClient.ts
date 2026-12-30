@@ -123,7 +123,7 @@ export const coreApi = {
 
   createDeviceInstance: (pluginId: string, config: Record<string, unknown>) =>
     requestJson<{ ok: boolean; device?: DeviceItemDTO }>(
-      `/api/v1/plugins/${encodeURIComponent(pluginId)}/devices`,
+      `/api/v1/devices/${encodeURIComponent(pluginId)}`,
       { method: "POST", body: JSON.stringify(config) },
     ),
 
