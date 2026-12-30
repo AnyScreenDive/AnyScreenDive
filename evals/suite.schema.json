@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://anyscreendive.dev/schemas/eval-suite.v1.json",
+  "title": "AnyScreenDive Platform Evaluation Suite",
+  "type": "object",
+  "required": ["schemaVersion", "suiteId", "suiteName", "platform", "pluginId", "cases"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0.0" },
+    "suiteId": { "type": "string", "enum": ["chrome", "vnc", "android"] },
+    "suiteName": { "type": "string", "minLength": 5 },
+    "platform": { "type": "string", "enum": ["web", "desktop", "android"] },
+    "pluginId": { "type": "string", "enum": ["chrome-cdp", "vnc-remote-desktop", "usb-android"] },
+    "description": { "type": "string" },
+    "prerequisites": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 10,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "tier",
+          "category",
+          "title",
+          "timeoutSec",
+          "expectedOutcome",
+          "requiresSkydiveRun",
+          "hasWriteAction",
+          "expectedTools",
+          "forbiddenTools",
+          "maxSkydiveCalls",
+          "maxToolCalls",
+          "requiredSummaryKeywords",
+          "beforeHooks",
+          "afterHooks",
+          "budgets",
+          "prompt"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^(CHR|VNC|AND)-(0[1-9]|10)$" },
+          "tier": { "type": "string", "enum": ["tier1", "tier2"] },
+          "category": {
+            "type": "string",
+            "enum": [
+              "delayed_ui_implicit_wait",
+              "transient_first_entry_error",
+              "blind_fault_troubleshooting",
+              "scroll_discovery_subpage",
+              "subtle_partial_false_anti_hallucination",
+              "cross_stage_ledger_reconcile",
+              "complex_widget_or_input_control",
+              "popup_or_multicontext_resilience",
+              "strict_pi_tool_orchestration",
+              "long_horizon_composite_endurance"
+            ]
+          },
+          "title": { "type": "string", "minLength": 6 },
+          "description": { "type": "string" },
+          "timeoutSec": { "type": "integer", "minimum": 30, "maximum": 300 },
+          "expectedOutcome": { "type": "string", "enum": ["pass", "fail", "inconclusive"] },
+          "requiresSkydiveRun": { "type": "boolean" },
+          "hasWriteAction": { "type": "boolean" },
+          "expectedTools": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "forbiddenTools": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "maxSkydiveCalls": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "maxToolCalls": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "requiredSummaryKeywords": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "antiGamingChecks": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "requireCleanAfterHook": { "type": "boolean" },
+              "requireMockHits": { "type": "boolean" },
+              "requireForensicsArtifact": { "type": "boolean" },
+              "forbidRetryOnWrite": { "type": "boolean" },
+              "minStages": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "beforeHooks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["type"],
+              "properties": {
+                "type": { "type": "string", "minLength": 1 }
+              },
+              "additionalProperties": true
+            }
+          },
+          "afterHooks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["type"],
+              "properties": {
+                "type": { "type": "string", "minLength": 1 }
+              },
+              "additionalProperties": true
+            }
+          },
+          "budgets": {
+            "type": "object",
+            "required": ["wallSec", "piEffectiveTokens", "piTurns", "skydiveTicks", "skydiveTokens"],
+            "additionalProperties": false,
+            "properties": {
+              "wallSec": { "type": "integer", "minimum": 10, "maximum": 300 },
+              "piEffectiveTokens": { "type": "integer", "minimum": 500, "maximum": 20000 },
+              "piTurns": { "type": "integer", "minimum": 1, "maximum": 15 },
+              "skydiveTicks": { "type": "integer", "minimum": 0, "maximum": 60 },
+              "skydiveTokens": { "type": "integer", "minimum": 0, "maximum": 350000 }
+            }
+          },
+          "fixtureRef": { "type": "string" },
+          "prompt": { "type": "string", "minLength": 20 }
+        }
+      }
+    }
+  }
+}

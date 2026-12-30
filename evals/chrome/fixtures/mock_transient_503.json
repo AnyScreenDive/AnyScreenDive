@@ -1,0 +1,22 @@
+{
+  "replace": true,
+  "rules": [
+    {
+      "name": "residual_orders_mock_503",
+      "match": {
+        "url": "/api/orders",
+        "method": "GET"
+      },
+      "response": {
+        "status": 503,
+        "delayMs": 0,
+        "json": {
+          "ok": false,
+          "code": "MOCK-503",
+          "error": "Service Unavailable (MOCK-503)"
+        }
+      },
+      "minHits": 1
+    }
+  ]
+}

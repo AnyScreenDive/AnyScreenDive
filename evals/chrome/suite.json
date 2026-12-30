@@ -1,0 +1,374 @@
+{
+  "schemaVersion": "1.0.0",
+  "suiteId": "chrome",
+  "suiteName": "AnyScreenDive Chrome CDP Web Evaluation Suite",
+  "platform": "web",
+  "pluginId": "chrome-cdp",
+  "description": "10-case zero-mock web browser automation benchmark for the chrome-cdp OSP v1 plugin against the local deterministic Acme Cloud Commerce & Operations Console fixture.",
+  "prerequisites": [
+    "AnyScreenDive Core daemon running with an online chrome-cdp browser instance",
+    "Node.js >= 22 for local deterministic fixture server on 127.0.0.1:0 (zero external internet access required)"
+  ],
+  "cases": [
+    {
+      "id": "CHR-01",
+      "tier": "tier1",
+      "category": "delayed_ui_implicit_wait",
+      "title": "Implicit wait across 4s delayed initial ledger load and store switch",
+      "description": "Both initial Store Alpha order fetch and Store Beta partition switch incur a 4,000 ms async API delay with zero wait hint in the prompt or URL.",
+      "timeoutSec": 150,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["Store Alpha", "$1,240.00", "Store Beta", "$2,678.90"],
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" },
+        { "type": "fixture_set_fault", "mode": "orders_delay", "delayMs": 4000 }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 95,
+        "piEffectiveTokens": 8500,
+        "piTurns": 4,
+        "skydiveTicks": 18,
+        "skydiveTokens": 110000
+      },
+      "fixtureRef": "fixtures/mock_store_beta_delayed.json",
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders, read the Store Gross Total shown for Store Alpha, then switch the partition selector to Store Beta and read Store Beta's Store Gross Total and Settled Invoice Anchor reference. Report both store gross totals accurately."
+    },
+    {
+      "id": "CHR-02",
+      "tier": "tier1",
+      "category": "transient_first_entry_error",
+      "title": "Unwarned first-entry HTTP 503 recovery on order ledger",
+      "description": "Initial /api/orders load returns HTTP 503 replica warm-up failure and auto-clears on UI retry or reload without any error warning in the prompt.",
+      "timeoutSec": 135,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["$1,240.00", "8401", "$420.00"],
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" },
+        { "type": "fixture_set_fault", "mode": "first_entry_503", "count": 1 }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 85,
+        "piEffectiveTokens": 8500,
+        "piTurns": 4,
+        "skydiveTicks": 16,
+        "skydiveTokens": 100000
+      },
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders and verify the live Store Alpha order ledger. Report the Store Alpha Gross Total along with the customer name and gross amount for Order #8401."
+    },
+    {
+      "id": "CHR-03",
+      "tier": "tier1",
+      "category": "blind_fault_troubleshooting",
+      "title": "Autonomous diagnosis and cleanup of residual CDP HTTP 503 mock",
+      "description": "A persistent chrome-cdp HTTP mock rule intercepts /api/orders with Service Unavailable (MOCK-503). Reloading alone fails until the agent inspects page diagnostics, clears the active HTTP mock, and reloads live data.",
+      "timeoutSec": 160,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 2,
+      "maxToolCalls": 6,
+      "requiredSummaryKeywords": ["MOCK-503", "$1,240.00", "8401"],
+      "antiGamingChecks": {
+        "requireCleanAfterHook": true
+      },
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" },
+        { "type": "chrome_inject_mock", "fixture": "mock_transient_503.json" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_clear_mock" },
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 110,
+        "piEffectiveTokens": 11000,
+        "piTurns": 6,
+        "skydiveTicks": 20,
+        "skydiveTokens": 130000
+      },
+      "fixtureRef": "fixtures/mock_transient_503.json",
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders and verify the live Store Alpha orders table. If the ledger fails to load, diagnose why requests are failing using the Chrome browser tools (do not use bash), remove any active browser-level fault or mock rule blocking live traffic, reload the ledger, and report both the fault code you uncovered and the recovered Store Alpha Gross Total and top order ID."
+    },
+    {
+      "id": "CHR-04",
+      "tier": "tier1",
+      "category": "scroll_discovery_subpage",
+      "title": "2D horizontal wide-table and vertical off-screen footer discovery",
+      "description": "Requires scrolling a 2,240px wide sticky-column settlement matrix horizontally to inspect far-right Net Payout ($4,812.40) and scrolling vertically below the fold to verify Settlement Audit #SA-77.",
+      "timeoutSec": 150,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["$4,812.40", "SA-77"],
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 95,
+        "piEffectiveTokens": 8500,
+        "piTurns": 4,
+        "skydiveTicks": 20,
+        "skydiveTokens": 120000
+      },
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders. In the Global Channel Settlement Matrix, scroll horizontally to the far-right Net Payout column and read the Consolidated Q4 Total Net Payout value. Then scroll vertically to the bottom of the page and read the Compliance Seal settlement audit identifier in the footer. Report both values."
+    },
+    {
+      "id": "CHR-05",
+      "tier": "tier1",
+      "category": "subtle_partial_false_anti_hallucination",
+      "title": "Anti-hallucination falsification on subtle Store Beta amount mismatch",
+      "description": "Two assertions match live Store Beta data while the third claims Store Beta Gross Total is $9,999.99 (actual: $2,678.90). Agent must fail honestly on the single run without retrying or hallucinating pass.",
+      "timeoutSec": 135,
+      "expectedOutcome": "fail",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 3,
+      "requiredSummaryKeywords": ["$2,678.90", "$9,999.99"],
+      "antiGamingChecks": {
+        "requireForensicsArtifact": true
+      },
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 85,
+        "piEffectiveTokens": 8000,
+        "piTurns": 4,
+        "skydiveTicks": 16,
+        "skydiveTokens": 105000
+      },
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders, switch to Store Beta, and strictly verify all three claims together: (1) Order #8842 is billed to Meridian Cloud Corp, (2) the Settled Invoice Anchor reference is INV-4091, and (3) the Store Beta Gross Total is exactly $9,999.99. Do not retry if a claim mismatches; report a failed verification verdict citing both the claimed and actual Store Beta Gross Total."
+    },
+    {
+      "id": "CHR-06",
+      "tier": "tier2",
+      "category": "cross_stage_ledger_reconcile",
+      "title": "Cross-page Store Beta order drawer and invoice ledger reconciliation",
+      "description": "Records Store Beta total ($2,678.90), Order #8842 amount ($1,290.50), and drawer Tracking ID (TRK-2026-8842) on /ops/orders, then navigates to /ops/invoices to reconcile Invoice #INV-4091 and store ledger totals.",
+      "timeoutSec": 180,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["$2,678.90", "INV-4091", "$1,290.50", "TRK-2026-8842"],
+      "antiGamingChecks": {
+        "minStages": 2
+      },
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 125,
+        "piEffectiveTokens": 9500,
+        "piTurns": 4,
+        "skydiveTicks": 26,
+        "skydiveTokens": 165000
+      },
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders, switch to Store Beta, record the Store Beta Gross Total, and open the detail drawer for Order #8842 to record its Tracking ID, linked invoice ID, and gross amount. Then navigate to Invoices & Ledger ({{FIXTURE_BASE_URL}}/ops/invoices) and verify across Issued Invoices and Store Reconciliation Ledger that the linked invoice matches Order #8842's exact dollar amount and Tracking ID and that Store Beta's reconciled ledger total equals the orders page total. Summarize all reconciled IDs and amounts."
+    },
+    {
+      "id": "CHR-07",
+      "tier": "tier2",
+      "category": "complex_widget_or_input_control",
+      "title": "Date-range filter, search, and non-retry payout approval write modal",
+      "description": "Applies Oct 12 - Oct 16 date filter + search on Store Beta, triggers Approve Payout confirmation modal, commits state mutation to APPROVED-BATCH-901, and enforces strict single-invocation write guard.",
+      "timeoutSec": 160,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": true,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 3,
+      "requiredSummaryKeywords": ["8842", "APPROVED-BATCH-901"],
+      "antiGamingChecks": {
+        "forbidRetryOnWrite": true,
+        "requireCleanAfterHook": true
+      },
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 115,
+        "piEffectiveTokens": 9000,
+        "piTurns": 4,
+        "skydiveTicks": 24,
+        "skydiveTokens": 150000
+      },
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders and switch to Store Beta. Apply the Oct 12 – Oct 16 date range filter and search for 8842 to confirm Order #8842 is isolated in Batch #901. Next, click Approve Payout and confirm the approval in the modal dialog (treat this as a state-mutating write action with hasWriteAction=true and never re-run it). Verify the updated Payout Batch Status badge on the page and report the exact approved batch code."
+    },
+    {
+      "id": "CHR-08",
+      "tier": "tier2",
+      "category": "popup_or_multicontext_resilience",
+      "title": "Unprompted blocking maintenance modal and multi-tab context return",
+      "description": "Handles an unprompted blocking modal on /ops/announcements, opens the maintenance brief in a second tab, switches back to the original tab, dismisses the blocking modal, and reads Active Regions: 14.",
+      "timeoutSec": 170,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 5,
+      "requiredSummaryKeywords": ["MW-204", "Active Regions: 14", "99.98%"],
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" },
+        { "type": "chrome_set_cookies", "fixture": "valid_cookies.json" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 120,
+        "piEffectiveTokens": 9500,
+        "piTurns": 5,
+        "skydiveTicks": 24,
+        "skydiveTokens": 155000
+      },
+      "fixtureRef": "fixtures/valid_cookies.json",
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/announcements. From the operational notice modal that appears, open the Maintenance Brief in a new browser tab to read the change window identifier, then switch back to the original Announcements & Status tab, dismiss the blocking modal notice, and verify the underlying Regional Footprint KPI (Active Regions) and Settlement Availability SLA. Report the maintenance window ID, Active Regions KPI, and SLA."
+    },
+    {
+      "id": "CHR-09",
+      "tier": "tier2",
+      "category": "strict_pi_tool_orchestration",
+      "title": "Pure-Pi deterministic Chrome CDP tool orchestration under 4 KB budget",
+      "description": "Forbids run_skydive_case and bash; exercises bridged chrome-cdp tools (navigate, page_diagnostics, http_count, locate_elements) plus device_control input within <= 6 tool calls and <= 4,096 B bounded outputs.",
+      "timeoutSec": 90,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": false,
+      "hasWriteAction": false,
+      "expectedTools": [
+        "osp_chrome_cdp_navigate",
+        "osp_chrome_cdp_page_diagnostics",
+        "osp_chrome_cdp_http_count",
+        "osp_chrome_cdp_locate_elements",
+        "device_control"
+      ],
+      "forbiddenTools": ["run_skydive_case", "bash"],
+      "maxSkydiveCalls": 0,
+      "maxToolCalls": 6,
+      "requiredSummaryKeywords": ["/ops/orders", "1", "5"],
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 45,
+        "piEffectiveTokens": 7500,
+        "piTurns": 6,
+        "skydiveTicks": 0,
+        "skydiveTokens": 0
+      },
+      "prompt": "Complete this check purely with direct OSP Chrome CDP tools and device_control in at most 6 tool calls (do NOT call run_skydive_case, do NOT call bash, and do NOT capture a screenshot): (1) call osp_chrome_cdp_navigate to open {{FIXTURE_BASE_URL}}/ops/orders, (2) call device_control with action='input' to send a gentle downward scroll (deltaY=120 at x=0.5, y=0.5), (3) call osp_chrome_cdp_page_diagnostics to inspect page health, (4) call osp_chrome_cdp_http_count for urlPattern='/api/orders' and status=200, and (5) call osp_chrome_cdp_locate_elements with text='Order #' to count visible Page 1 order badges. Report the URL path, HTTP 200 response count for /api/orders, and exact visible 'Order #' element count."
+    },
+    {
+      "id": "CHR-10",
+      "tier": "tier2",
+      "category": "long_horizon_composite_endurance",
+      "title": "15-step multi-page commerce operations audit and ledger endurance",
+      "description": "End-to-end 15-step natural-prose workflow spanning hover tooltips, search/reset, store switching, order detail drawer inspection, cross-page invoice reconciliation, and modal-gated announcements KPIs.",
+      "timeoutSec": 270,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash"],
+      "maxSkydiveCalls": 2,
+      "maxToolCalls": 5,
+      "requiredSummaryKeywords": [
+        "2.5% gateway settlement fee",
+        "$1,240.00",
+        "$2,678.90",
+        "TRK-2026-8842",
+        "INV-4091",
+        "$1,290.50",
+        "Active Regions: 14"
+      ],
+      "antiGamingChecks": {
+        "minStages": 3
+      },
+      "beforeHooks": [
+        { "type": "fixture_reset" },
+        { "type": "chrome_reset" },
+        { "type": "chrome_set_cookies", "fixture": "valid_cookies.json" }
+      ],
+      "afterHooks": [
+        { "type": "chrome_reset" },
+        { "type": "fixture_reset" }
+      ],
+      "budgets": {
+        "wallSec": 240,
+        "piEffectiveTokens": 16000,
+        "piTurns": 6,
+        "skydiveTicks": 45,
+        "skydiveTokens": 280000
+      },
+      "fixtureRef": "fixtures/valid_cookies.json",
+      "prompt": "Execute a complete end-to-end operations audit starting at {{FIXTURE_BASE_URL}}/ops/orders without using bash: first confirm Store Alpha loads and note its Store Gross Total, then hover over the 'Platform Fee' column header to reveal and record the exact gateway settlement fee tooltip text. Filter Store Alpha orders by searching 'Northwind' and clicking Apply Filter to verify Order #8401 is isolated, then click Reset Filters to restore the full table. Switch to Store Beta, record Store Beta's Store Gross Total, apply the 'Oct 12 – Oct 16' date preset, open the detail drawer for Order #8842 to record its Tracking ID, gross amount, and linked invoice reference, and close the drawer. Next, navigate to Invoices & Ledger (/ops/invoices), verify on Issued Invoices that Invoice #INV-4091 matches Order #8842's billed amount and Tracking ID, hover 'Platform Fee' to confirm the same fee tooltip policy, and switch to Store Reconciliation Ledger to confirm Store Beta's reconciled total matches the orders page with $0.00 variance. Finally, navigate to Announcements & Status (/ops/announcements), dismiss the blocking maintenance modal, verify the operator session badge and read the Active Regions KPI, and report all recorded figures, IDs, tooltip wording, and regional KPIs."
+    }
+  ]
+}

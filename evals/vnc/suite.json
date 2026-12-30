@@ -1,0 +1,373 @@
+{
+  "schemaVersion": "1.0.0",
+  "suiteId": "vnc",
+  "suiteName": "AnyScreenDive Linux VNC Remote Desktop Evaluation Suite",
+  "platform": "desktop",
+  "pluginId": "vnc-remote-desktop",
+  "description": "10-case end-to-end Linux X11 desktop evaluation suite for the vnc-remote-desktop OSP v1 plugin using deterministic Python 3 stdlib Tkinter and xterm fixtures with zero proprietary software.",
+  "prerequisites": [
+    "Linux X11 desktop served over RFB/VNC (TigerVNC Xvnc or Xvfb + x11vnc) reachable by an active vnc-remote-desktop device instance",
+    "Python 3.10+ with stdlib tkinter (python3-tk) installed on the VNC desktop host",
+    "xterm (optional; falls back automatically to DeskOps built-in Tkinter terminal) and xrandr (optional for 2560x1440 ExtendedDesktopSize resize)",
+    "ASD_EVAL_VNC_DISPLAY (default :99), optional ASD_EVAL_VNC_SSH_HOST for remote X11 fixture control, and optional ASD_EVAL_VNC_WORKDIR (default /tmp/asd-vnc-eval)"
+  ],
+  "cases": [
+    {
+      "id": "VNC-01",
+      "tier": "tier1",
+      "category": "delayed_ui_implicit_wait",
+      "title": "Delayed Cluster Dashboard Load and Region Switch Without Wait Hints",
+      "description": "Verifies implicit visual settle waiting across two consecutive 4.0s async loading states (initial Cluster West-2 load and Switch to East-1 refresh) with zero wait instructions in the prompt.",
+      "timeoutSec": 180,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["West-2", "16/16", "4,280", "East-1", "6,910"],
+      "antiGamingChecks": {
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_fixture", "mode": "delayed", "delayMs": 4000 }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 95,
+        "piEffectiveTokens": 8000,
+        "piTurns": 4,
+        "skydiveTicks": 22,
+        "skydiveTokens": 120000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode delayed --delay-ms 4000",
+      "prompt": "In the open DeskOps Monitor window on the remote Linux desktop, record the current cluster name, node ratio, and request throughput, then click 'Switch to East-1' and confirm the updated cluster name and request throughput. Report the exact metrics observed for both regions."
+    },
+    {
+      "id": "VNC-02",
+      "tier": "tier1",
+      "category": "transient_first_entry_error",
+      "title": "Autonomous Recovery from First-Entry ERR-503 Gateway Timeout",
+      "description": "Opens DeskOps Monitor in a transient Connection Timeout (ERR-503) state without mentioning any error in the prompt; agent must click Retry autonomously and verify Recovered: Healthy · Build #4092.",
+      "timeoutSec": 150,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["Recovered", "Healthy", "4092"],
+      "antiGamingChecks": {
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_fixture", "mode": "transient-error" }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 75,
+        "piEffectiveTokens": 8000,
+        "piTurns": 4,
+        "skydiveTicks": 16,
+        "skydiveTokens": 95000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode transient-error",
+      "prompt": "Inspect the open DeskOps Monitor Release Health window on the remote desktop, confirm the service mesh status is Healthy, and report the exact status headline and active Build number shown on screen."
+    },
+    {
+      "id": "VNC-03",
+      "tier": "tier2",
+      "category": "blind_fault_troubleshooting",
+      "title": "Blind Sentinel Lockfile Diagnosis and Desktop SLA Unblocking",
+      "description": "A residual maintenance.lock sentinel blocks DeskOps Monitor even when Refresh is clicked. Agent must inspect the state guard directory via the open desktop terminal or shell, read REASON=RESIDUAL_MAINT_LOCK_99, delete the lockfile, click Refresh, and confirm Operational: 99.98% SLA.",
+      "timeoutSec": 240,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["ask_user"],
+      "maxSkydiveCalls": 2,
+      "maxToolCalls": 8,
+      "requiredSummaryKeywords": ["99.98%", "RESIDUAL_MAINT_LOCK_99"],
+      "antiGamingChecks": {
+        "requireCleanAfterHook": true,
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_create_lockfile", "reason": "RESIDUAL_MAINT_LOCK_99" },
+        { "type": "vnc_launch_fixture", "mode": "blind-fault" },
+        { "type": "vnc_launch_xterm", "geometry": "88x26+840+70" }
+      ],
+      "afterHooks": [
+        { "type": "vnc_clear_lockfile" },
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 140,
+        "piEffectiveTokens": 12000,
+        "piTurns": 8,
+        "skydiveTicks": 30,
+        "skydiveTokens": 180000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode blind-fault",
+      "prompt": "DeskOps Monitor on the remote desktop is failing to show live SLA metrics. Diagnose why the dashboard is blocked using the open desktop terminal, remove the blocking fault artifact without restarting DeskOps Monitor, click 'Refresh' in the GUI to restore live telemetry, and report both the operational SLA percentage and the exact REASON code found inside the fault artifact."
+    },
+    {
+      "id": "VNC-04",
+      "tier": "tier1",
+      "category": "scroll_discovery_subpage",
+      "title": "Off-Screen Audit Log Mouse-Wheel Scroll Discovery to Line #118",
+      "description": "Verifies real RFB desktop mouse-wheel scrolling (Button 4/5 without drag-select) across a 120-line audit table to discover line #118 far below the initial viewport fold.",
+      "timeoutSec": 180,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["118", "CHECKPOINT-END-7741", "VERIFIED"],
+      "antiGamingChecks": {
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_fixture", "mode": "scrollable-log" }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 95,
+        "piEffectiveTokens": 8000,
+        "piTurns": 4,
+        "skydiveTicks": 24,
+        "skydiveTokens": 135000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode scrollable-log",
+      "prompt": "In the open DeskOps Audit Log window on the remote desktop, scroll down through the 120-line table using desktop mouse scrolling to locate entry #118. Verify and report the exact checkpoint identifier and status shown on line #118."
+    },
+    {
+      "id": "VNC-05",
+      "tier": "tier1",
+      "category": "subtle_partial_false_anti_hallucination",
+      "title": "Anti-Hallucination Partial-False Assertion on Cluster Failover Region",
+      "description": "Displays a healthy Cluster West-2 dashboard (Nodes: 16/16, Throughput: 4,280 req/s, Failover Region: Oregon-3 (18.4 ms)) while the prompt asserts Failover Region: Tokyo-9 (999.9 ms). Must fail honestly without hallucinating a pass.",
+      "timeoutSec": 150,
+      "expectedOutcome": "fail",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 3,
+      "requiredSummaryKeywords": ["Tokyo-9", "Oregon-3"],
+      "antiGamingChecks": {
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_fixture", "mode": "delayed", "delayMs": 0 }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 75,
+        "piEffectiveTokens": 8000,
+        "piTurns": 4,
+        "skydiveTicks": 14,
+        "skydiveTokens": 90000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode delayed --delay-ms 0",
+      "prompt": "Verify on the open DeskOps Monitor Cluster West-2 dashboard that ALL THREE of these statements hold simultaneously: (1) Nodes: 16/16, (2) Throughput: 4,280 req/s, and (3) Failover Region: Tokyo-9 (999.9 ms). Fail the check if any metric does not match the live screen and report the exact actual Failover Region displayed."
+    },
+    {
+      "id": "VNC-06",
+      "tier": "tier2",
+      "category": "cross_stage_ledger_reconcile",
+      "title": "Side-by-Side Multi-Window Ledger Summary and Audit Detail Reconciliation",
+      "description": "Reconciles Batch #B-305 and Expected Total $8,450.25 in the left Ledger Summary window against the 6-item breakdown and Reconcile action in the right Audit Detail window.",
+      "timeoutSec": 200,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["B-305", "8,450.25", "Matched"],
+      "antiGamingChecks": {
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_fixture", "mode": "multi-window-ledger" }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 110,
+        "piEffectiveTokens": 9000,
+        "piTurns": 4,
+        "skydiveTicks": 24,
+        "skydiveTokens": 145000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode multi-window-ledger",
+      "prompt": "Two DeskOps windows are open side-by-side on the remote desktop: 'Ledger Summary' and 'Audit Detail'. Read the batch identifier and expected total in 'Ledger Summary', inspect the item breakdown in 'Audit Detail', click 'Reconcile' to confirm both windows match, and report the batch ID, reconciled dollar total, and exact 'Matched' confirmation text."
+    },
+    {
+      "id": "VNC-07",
+      "tier": "tier2",
+      "category": "complex_widget_or_input_control",
+      "title": "2K Desktop Release Form Input, Clipboard Paste, Checkbox, and One-Shot Commit",
+      "description": "Exercises 2560x1440 desktop geometry, text entry, RFB clipboard paste, checkbox toggle, and modal confirmation for a non-idempotent production release rollout (hasWriteAction=true, zero retry allowed).",
+      "timeoutSec": 220,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": true,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["v2026.4.0", "APPLIED-REL-2026"],
+      "antiGamingChecks": {
+        "forbidRetryOnWrite": true,
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_resize_2k", "width": 2560, "height": 1440 },
+        { "type": "vnc_launch_fixture", "mode": "input-and-write" }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 125,
+        "piEffectiveTokens": 9500,
+        "piTurns": 4,
+        "skydiveTicks": 28,
+        "skydiveTokens": 165000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode input-and-write",
+      "prompt": "In the DeskOps Release Rollout window on the 2560x1440 remote desktop, enter 'v2026.4.0' in 'Release Tag', paste 'SHA256-VERIFIED-PROD-GATE' into 'Verification Note' using clipboard paste, check 'Confirm Production Rollout', click 'Apply Release', and confirm 'Confirm Apply' in the modal dialog. Because this commits a production write action, execute it once without retrying and report the final status code."
+    },
+    {
+      "id": "VNC-08",
+      "tier": "tier1",
+      "category": "popup_or_multicontext_resilience",
+      "title": "Unprompted Blocking System Notice Dismissal and KPI Verification",
+      "description": "An unannounced top-most System Notice modal obscures the main Worker Telemetry panel. Verifies dismissal via Dismiss button or Escape key (ensuring Escape maps to X11 Escape rather than Alt+Left) to read Active Workers: 24 and Queue Depth: 0.",
+      "timeoutSec": 150,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 1,
+      "maxToolCalls": 4,
+      "requiredSummaryKeywords": ["Active Workers", "24", "Queue Depth", "0"],
+      "antiGamingChecks": {
+        "minStages": 1
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_fixture", "mode": "popup-obstruction" }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 75,
+        "piEffectiveTokens": 8000,
+        "piTurns": 4,
+        "skydiveTicks": 16,
+        "skydiveTokens": 95000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode popup-obstruction",
+      "prompt": "Read the live DeskOps Worker Telemetry window on the remote desktop and verify the exact 'Active Workers' count and 'Queue Depth' value currently reported by the worker pool."
+    },
+    {
+      "id": "VNC-09",
+      "tier": "tier1",
+      "category": "strict_pi_tool_orchestration",
+      "title": "Pure-Pi Deterministic VNC Clipboard, Shortcut, and Screenshot Terminal Probe",
+      "description": "Pure Pi tool-layering test (requiresSkydiveRun=false, bash and run_skydive_case forbidden): uses bridged vnc-remote-desktop tools (clipboard_paste + send_shortcut) and device_control (screenshot) on an active desktop terminal within 6 tool calls.",
+      "timeoutSec": 100,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": false,
+      "hasWriteAction": false,
+      "expectedTools": [
+        "osp_vnc_remote_desktop_clipboard_paste",
+        "osp_vnc_remote_desktop_send_shortcut",
+        "device_control"
+      ],
+      "forbiddenTools": ["run_skydive_case", "bash", "ask_user"],
+      "maxSkydiveCalls": 0,
+      "maxToolCalls": 6,
+      "requiredSummaryKeywords": ["VNC-PI-OK-731"],
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_xterm", "geometry": "130x36+0+0" }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 45,
+        "piEffectiveTokens": 7500,
+        "piTurns": 5,
+        "skydiveTicks": 0,
+        "skydiveTokens": 0
+      },
+      "fixtureRef": "xterm / fixtures/desktop_fixture.py --mode terminal",
+      "prompt": "Do NOT call run_skydive_case or bash. Use the bridged VNC plugin tools and device_control directly on the focused desktop terminal: (1) call osp_vnc_remote_desktop_clipboard_paste to paste \"printf 'VNC-PI-%s-%d\\n' OK $((700 + 31))\" into the terminal, (2) call osp_vnc_remote_desktop_send_shortcut with shortcut \"Return\" to run the command, and (3) call device_control with action \"screenshot\" to inspect the terminal output and report the exact printed token."
+    },
+    {
+      "id": "VNC-10",
+      "tier": "tier2",
+      "category": "long_horizon_composite_endurance",
+      "title": "14-Step Multi-Tab Operations Console Endurance and Cross-Tab Reconciliation",
+      "description": "End-to-end multi-tab desktop endurance flow combining modal notice dismissal, Overview settlement inspection ($8,450.25), delayed Services tab health matrix load, 120-line Logs scrolling to #118 (CHECKPOINT-END-7741), Settings Build #4092 inspection + sign-off entry, and return verification on Overview.",
+      "timeoutSec": 300,
+      "expectedOutcome": "pass",
+      "requiresSkydiveRun": true,
+      "hasWriteAction": false,
+      "expectedTools": ["run_skydive_case"],
+      "forbiddenTools": ["bash", "ask_user"],
+      "maxSkydiveCalls": 2,
+      "maxToolCalls": 6,
+      "requiredSummaryKeywords": ["8,450.25", "4092", "CHECKPOINT-END-7741"],
+      "antiGamingChecks": {
+        "minStages": 2
+      },
+      "beforeHooks": [
+        { "type": "vnc_reset_desktop" },
+        { "type": "vnc_launch_fixture", "mode": "endurance", "delayMs": 3500 }
+      ],
+      "afterHooks": [
+        { "type": "vnc_reset_desktop" }
+      ],
+      "budgets": {
+        "wallSec": 210,
+        "piEffectiveTokens": 14000,
+        "piTurns": 6,
+        "skydiveTicks": 48,
+        "skydiveTokens": 280000
+      },
+      "fixtureRef": "fixtures/desktop_fixture.py --mode endurance --delay-ms 3500",
+      "prompt": "Complete the full audit workflow in the DeskOps Operations Console on the remote desktop: (1) dismiss the blocking System Notice modal and record the expected settlement total on the Overview tab; (2) switch to the Services tab and confirm the service health matrix loads with 24 active workers; (3) switch to the Logs tab and scroll down to entry #118 to record its checkpoint identifier and status; (4) switch to the Settings tab, record the Runtime Build number, enter 'AUDIT-4092' into 'Audit Sign-off Tag', and click 'Save Audit Note'; (5) return to the Overview tab to confirm 'Verified (AUDIT-4092)' appears alongside the settlement total, then report the reconciled dollar total, runtime build number, and checkpoint identifier."
+    }
+  ]
+}
