@@ -19,7 +19,12 @@ import {
   writeUiProjectionAtomic,
 } from "../src/pi/session-persistence.ts";
 import { readFile, writeFile } from "node:fs/promises";
-import { formatBridgedToolResultContent, formatSkydiveResultSummary } from "../src/pi/pure-output-trim.ts";
+import {
+  formatBridgedToolResultContent,
+  formatSkydiveResultSummary,
+  MAX_SKYDIVE_SUMMARY_BYTES,
+  SKYDIVE_SUMMARY_NOTE,
+} from "../src/pi/pure-output-trim.ts";
 import { buildSystemPrompt } from "../src/pi/prompt.ts";
 import { normalizePromptImages } from "../src/pi/pure-context-images.ts";
 import { GlobalSessionIndex } from "../src/pi/global-session-index.ts";
@@ -285,19 +290,42 @@ test("formatBridgedToolResultContent, formatSkydiveResultSummary, and primitive 
     runId: "r-big",
     status: "failed",
     outcome: "fail",
-    stagesPassed: 0,
-    totalStages: 1,
+    stagesPassed: 1,
+    totalStages: 2,
     hasWriteAction: true,
     inconclusiveCount: 0,
     wallSec: 12,
     runDirectoryPath: "/tmp/r-big",
     error: "E".repeat(6000),
-    extra: "X".repeat(6000),
+    stages: [
+      {
+        stageIndex: 1,
+        name: "Open settings",
+        status: "done",
+        outcome: "pass",
+        evidence: "S1 ".repeat(1500),
+        assertions: [{ point: "Settings visible", ok: true, verdict: "pass", evidence: "A1 ".repeat(800) }],
+      },
+      {
+        stageIndex: 2,
+        name: "Verify badge",
+        status: "done",
+        outcome: "fail",
+        evidence: "Short note",
+      },
+    ],
+    ledger: [{ key: "order_id", value: "ORD-77", stageIndex: 1 }],
   });
-  const jsonLine = bigSummary.split("\n")[1]!;
-  const parsed = JSON.parse(jsonLine) as Record<string, unknown>;
+  assert.ok(Buffer.byteLength(bigSummary, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
+  const bigLines = bigSummary.split("\n");
+  assert.equal(bigLines[2], SKYDIVE_SUMMARY_NOTE);
+  const parsed = JSON.parse(bigLines[1]!) as Record<string, unknown>;
   assert.equal(parsed.runId, "r-big");
+  assert.equal(parsed.status, "failed");
+  assert.equal(parsed.outcome, "fail");
   assert.equal(parsed.runDirectoryPath, "/tmp/r-big");
+  assert.deepEqual(parsed.ledger, [{ key: "order_id", value: "ORD-77", stageIndex: 1 }]);
+  assert.equal((parsed.stages as Array<Record<string, unknown>>)[1]?.evidence, "Short note");
   assert.equal(typeof parsed.error, "string");
 
   const prompt = buildSystemPrompt({

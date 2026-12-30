@@ -258,8 +258,10 @@
   @media (max-width: 520px) {
     .run-summary-grid.has-video { grid-template-columns: minmax(0, 1fr); gap: 10px; }
     .run-summary-grid.has-video > .run-video-column { width: min(172px, 100%); margin-inline: auto; }
-    .thread-root[data-device-kind="browser"] .run-summary-grid.has-video { gap: 10px; }
-    .thread-root[data-device-kind="browser"] .run-summary-grid.has-video > .run-video-column { width: 100%; }
+    .thread-root[data-device-kind="browser"] .run-summary-grid.has-video,
+    .thread-root[data-device-kind="desktop"] .run-summary-grid.has-video { gap: 10px; }
+    .thread-root[data-device-kind="browser"] .run-summary-grid.has-video > .run-video-column,
+    .thread-root[data-device-kind="desktop"] .run-summary-grid.has-video > .run-video-column { width: 100%; }
   }
 
   @media (max-width: 480px) {

@@ -24,6 +24,7 @@ export interface ChatRunHint {
   readonly compilingMaxRepairRounds?: number | null;
   readonly latestTickSummary?: string | null;
   readonly startedAtMs?: number | null;
+  readonly deviceKind?: "mobile" | "browser" | "desktop";
 }
 
 export type DiveHUDTranslator = (key: string, defaultValue: string, options?: Record<string, unknown>) => string;
@@ -63,7 +64,11 @@ export function deriveDiveHUDState(
   const startedAtMs = posMs(chatHint?.startedAtMs) ?? fallbackStartedAtMs;
   const auto = Boolean(chatHint?.activeTurnPhase === "automating");
   const phaseSpec = chatHint?.activeTurnPhase ? PHASE_HEADLINES[chatHint.activeTurnPhase] : undefined;
-  const phase = phaseSpec ? tr(phaseSpec.key, phaseSpec.fallback) : tr("hud.running", "AI running");
+  const phase = chatHint?.activeTurnPhase === "automating" && chatHint.deviceKind === "desktop"
+    ? tr("hud.automatingDesktop", "Operating desktop")
+    : chatHint?.activeTurnPhase === "automating" && chatHint.deviceKind === "browser"
+      ? tr("hud.automatingBrowser", "Operating browser")
+      : phaseSpec ? tr(phaseSpec.key, phaseSpec.fallback) : tr("hud.running", "AI running");
   const mk = (intentText: string, actionText: string | null, isDeviceUIAutomationRunning = auto): DerivedDiveHUDState => ({
     isActive: true,
     isDeviceUIAutomationRunning,

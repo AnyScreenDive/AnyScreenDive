@@ -111,7 +111,14 @@ export class CoreWSTransport implements HostTransport {
       ...INITIAL_STATE,
       activeSessionId: options.sessionId ?? null,
       platform: options.platform,
-      deviceKind: options.platform === "web" ? "browser" : options.platform === "desktop" ? "desktop" : "mobile",
+      deviceKind:
+        options.platform === "web"
+          ? "browser"
+          : options.platform === "desktop"
+            ? "desktop"
+            : options.platform
+              ? "mobile"
+              : undefined,
       deviceLabel: options.deviceLabel ?? null,
     };
   }

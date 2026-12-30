@@ -183,6 +183,8 @@ export const en = {
     thinking: "Agent thinking",
     callingTool: "Calling tool",
     automating: "Operating device",
+    automatingBrowser: "Operating browser",
+    automatingDesktop: "Operating desktop",
     streaming: "Generating response",
     waitingInput: "Waiting for input",
     repairingPlan: "Repairing plan {{round}}/{{max}}",

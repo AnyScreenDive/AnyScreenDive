@@ -214,11 +214,17 @@ export function DeviceDetail({
           hasPendingQuestion: runStatus === "needs_input",
           activeTurnPhase: runStatus === "running" ? "automating" : undefined,
           startedAtMs: runStartedAtMs,
+          deviceKind:
+            device?.pluginId === "vnc-remote-desktop" || device?.platform.toLowerCase() === "desktop"
+              ? "desktop"
+              : device?.pluginId === "chrome-cdp" || device?.platform.toLowerCase() === "web"
+                ? "browser"
+                : "mobile",
         },
         runStartedAtMs,
         (key, fallback, options) => t(key, fallback, options),
       ),
-    [runStatus, runStartedAtMs, t],
+    [runStatus, runStartedAtMs, device?.pluginId, device?.platform, t],
   );
 
   const handleRemove = async () => {

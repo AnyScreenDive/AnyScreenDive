@@ -48,7 +48,8 @@ _AUDIT_CORE_RULES = (
     "- **控件禁用态**：断言中的「置灰 / 禁用 / 不可点击」在彩色主题按钮体系中常呈低饱和度/低透明度的淡化主题色（如红按钮呈淡粉色、蓝按钮呈淡蓝色）而非纯灰像素，须结合低对比度样式与表单提示综合判定。\n"
     "- **弱证据 PASS 复核标记（`needs_review`）**：当 `ok=true` 但缺乏明确引号精确词与目标页身份证据、或画面疑似半加载/过渡态/存在意外拦截层、证据处于临界状态时，"
     "设 `\"needs_review\": true` 并写简短 `\"review_reason\"`（<=32字）；证据确凿的常规通过设 `\"needs_review\": false`。\n"
-    "- 三态 verdict：pass=全部满足；fail=未满足断言；inconclusive=明确环境/账号/权限/业务前置不可达成或证据不足；严禁 `observed`/`evidence` 与 `ok` 结论自相矛盾。"
+    "- 三态 verdict：pass=全部满足；fail=未满足断言；inconclusive=明确环境/账号/权限/业务前置不可达成或证据不足；严禁 `observed`/`evidence` 与 `ok` 结论自相矛盾。\n"
+    "- **语言一致**：`observed`、`why`、`evidence`、`review_reason` 及账本 `ledger` 标签必须与原始用例/目标使用同一种语言（英文目标用英文，中文目标用中文）。"
 )
 
 AUDIT_TIER1_SYSTEM_PROMPT = (

@@ -151,6 +151,35 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
       );
       if (result.hasWriteAction) ctx.onWriteActionLatched?.();
       ctx.onRunCard?.(callId, result.card);
+      const stages = result.card?.stages.map((st) => {
+        const verdict =
+          st.auditVerdict ?? (st.auditPassed === true ? "pass" : st.auditPassed === false ? "fail" : st.stageStatus ?? null);
+        const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
+        const assertions = st.keyPoints?.length
+          ? st.keyPoints.map((kp) => ({
+              point: kp.point,
+              ok: kp.ok,
+              ...(kp.verdict ? { verdict: kp.verdict } : {}),
+              ...(kp.inconclusive ? { inconclusive: true } : {}),
+              ...(kp.observed || kp.evidence ? { evidence: (kp.observed || kp.evidence).slice(0, 220) } : {}),
+            }))
+          : undefined;
+        return {
+          stageIndex: st.index,
+          name: st.act.slice(0, 140),
+          status: st.stageStatus ?? (st.execDone ? "done" : "pending"),
+          ...(verdict ? { outcome: verdict } : {}),
+          ...(rawEvidence ? { evidence: rawEvidence.slice(0, 220) } : {}),
+          ...(assertions ? { assertions } : {}),
+        };
+      });
+      const ledger = result.card?.crossStageLedger?.length
+        ? result.card.crossStageLedger.map((entry) => ({
+            key: entry.key,
+            value: entry.value,
+            stageIndex: entry.stageIndex,
+          }))
+        : undefined;
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
@@ -165,6 +194,8 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
         runDirectoryPath: result.runDirectoryPath,
         hasVideo: result.hasVideo,
         error: result.error,
+        ...(stages?.length ? { stages } : {}),
+        ...(ledger ? { ledger } : {}),
       });
       return makeTextReply(summary, {
         ok: result.ok,

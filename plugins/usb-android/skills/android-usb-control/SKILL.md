@@ -10,8 +10,9 @@ This skill applies only to devices managed by the `usb-android` OSP v1 plugin on
 ## Execution Routing Rule (Golden Rule)
 
 - Default to calling `run_skydive_case` **ONCE** for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion. Set `hasWriteAction: true` when the task mutates state, and never automatically retry a write task.
-- Use direct `device_control` / `osp_*` tool calls **only** when the user explicitly forbids `run_skydive_case` or for a single-step deterministic diagnostic, setup/cleanup, or screenshot call.
-- Never use `bash` to search or hunt for screenshots on disk.
+- Use direct `device_control` / `osp_*` tool calls **only** when the user explicitly forbids `run_skydive_case` or for a single-step deterministic diagnostic, setup/cleanup, or screenshot call. Even after a single setup, diagnostic, or cleanup tool (`open_app`, `open_url`, `install_app`, `adb_shell_info`, etc.), any subsequent multi-step UI interaction or visual verification **must** be delegated to `run_skydive_case` rather than looping with `device_control`.
+- For read-only verification prompts, do **not** inject `"Do not modify anything"` into `run_skydive_case` prompts when transient error screens, retry buttons, or blocking popups may need to be clicked or dismissed.
+- Never use `bash` (e.g., `ls`, `cat`, `find`, `python`) to inspect `runDirectoryPath`, `digest.txt`, `summary.json`, or screenshots on disk; all stage verdicts, observed evidence, and cross-stage ledger entries are returned in the summary and `RunCard`. If an extra frame is ever needed on a failed/inconclusive stage, use the `read` tool directly.
 
 ## Deterministic Tools
 

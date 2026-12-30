@@ -2,7 +2,9 @@
 
 export const MAX_OUTPUT_PREVIEW_BYTES = 4096;
 export const MAX_TOOL_DATA_BYTES = 16_384;
-export const MAX_SKYDIVE_SUMMARY_BYTES = 4096;
+export const MAX_SKYDIVE_SUMMARY_BYTES = 8192;
+export const SKYDIVE_SUMMARY_NOTE =
+  "All stage verdicts, observed evidence, and cross-stage ledger entries are included above and shown in the RunCard. Do NOT run bash (ls/cat/find/python) on runDirectoryPath or digest.txt; if an extra frame is ever needed on a failed/inconclusive stage, use the read tool directly.";
 export const DEFAULT_TRIM_HEAD_LINES = 30;
 export const DEFAULT_TRIM_TAIL_LINES = 30;
 const MAX_LIVE_TAIL_LINES = 3;
@@ -260,33 +262,86 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
   const total = typeof payload.totalStages === "number" ? payload.totalStages : 0;
   const outcome = typeof payload.outcome === "string" ? payload.outcome : status;
   const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total})`;
-  const compact = `${header}\n${JSON.stringify(payload)}`;
+  const render = (body: Record<string, unknown>) => `${header}\n${JSON.stringify(body)}\n${SKYDIVE_SUMMARY_NOTE}`;
+
+  const compact = render(payload);
   if (Buffer.byteLength(compact, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return compact;
 
-  const buildMinimal = (errorMaxChars: number) => {
-    const minimal: Record<string, unknown> = {
-      ok: Boolean(payload.ok),
-      status,
-      outcome,
-      runId: payload.runId,
-      stagesPassed: passed,
-      totalStages: total,
-      hasWriteAction: Boolean(payload.hasWriteAction),
-      inconclusiveCount: payload.inconclusiveCount ?? 0,
-      wallSec: payload.wallSec ?? 0,
-      runDirectoryPath: payload.runDirectoryPath,
-      ...(typeof payload.error === "string" && errorMaxChars > 0
-        ? { error: capText(payload.error, errorMaxChars) }
-        : {}),
-    };
-    return `${header}\n${JSON.stringify(minimal)}`;
+  const workingStages = Array.isArray(payload.stages)
+    ? payload.stages.map((raw) => {
+        const rec = asRec(raw);
+        if (!rec) return null;
+        const copy: Record<string, unknown> = { ...rec };
+        if (Array.isArray(rec.assertions)) {
+          copy.assertions = rec.assertions.map((a) => (asRec(a) ? { ...asRec(a)! } : a));
+        }
+        return copy;
+      }).filter((x): x is Record<string, unknown> => x !== null)
+    : undefined;
+
+  const body: Record<string, unknown> = {
+    ok: Boolean(payload.ok),
+    status,
+    outcome,
+    runId: payload.runId,
+    stagesPassed: passed,
+    totalStages: total,
+    hasWriteAction: Boolean(payload.hasWriteAction),
+    inconclusiveCount: payload.inconclusiveCount ?? 0,
+    wallSec: payload.wallSec ?? 0,
+    runDirectoryPath: payload.runDirectoryPath,
+    ...(payload.hasVideo !== undefined ? { hasVideo: Boolean(payload.hasVideo) } : {}),
+    ...(payload.errorCode ? { errorCode: payload.errorCode } : {}),
+    ...(typeof payload.error === "string" ? { error: capText(payload.error, 400) } : {}),
+    ...(workingStages?.length ? { stages: workingStages } : {}),
+    ...(Array.isArray(payload.ledger) && payload.ledger.length ? { ledger: payload.ledger } : {}),
   };
 
-  for (const limit of [400, 160, 64, 0]) {
-    const candidate = buildMinimal(limit);
-    if (Buffer.byteLength(candidate, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return candidate;
+  let out = render(body);
+  if (Buffer.byteLength(out, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return out;
+
+  // Gracefully trim the longest stage note first so `ledger` and verdicts remain intact.
+  const shrinkLongestStageField = (fields: readonly string[]): boolean => {
+    let best: { obj: Record<string, unknown>; key: string; len: number } | null = null;
+    const visit = (obj: Record<string, unknown>) => {
+      for (const key of fields) {
+        const val = obj[key];
+        if (typeof val === "string" && val.length > (best?.len ?? 0)) {
+          best = { obj, key, len: val.length };
+        }
+      }
+    };
+    for (const st of workingStages ?? []) {
+      visit(st);
+      if (Array.isArray(st.assertions)) {
+        for (const a of st.assertions) {
+          const ar = asRec(a);
+          if (ar) visit(ar);
+        }
+      }
+    }
+    if (!best) return false;
+    const target: { obj: Record<string, unknown>; key: string; len: number } = best;
+    if (target.len <= 24) delete target.obj[target.key];
+    else target.obj[target.key] = capText(target.obj[target.key], Math.max(24, Math.floor(target.len / 2)));
+    return true;
+  };
+
+  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > MAX_SKYDIVE_SUMMARY_BYTES; i++) {
+    if (!shrinkLongestStageField(["evidence", "auditReason", "why", "observed"])) break;
+    out = render(body);
   }
-  return buildMinimal(0);
+  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > MAX_SKYDIVE_SUMMARY_BYTES; i++) {
+    if (!shrinkLongestStageField(["point", "name"])) break;
+    out = render(body);
+  }
+  for (const limit of [160, 64, 0]) {
+    if (Buffer.byteLength(out, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return out;
+    if (limit === 0) delete body.error;
+    else if (typeof payload.error === "string") body.error = capText(payload.error, limit);
+    out = render(body);
+  }
+  return out;
 }
 
 export interface BridgedToolReplyContent {

@@ -115,49 +115,101 @@ export class DeviceStreamHub {
     }
     channel.parser.reset();
     let session!: OspStreamSession;
-    session = await driver.openStream(channel.deviceId, {
-      sendBinary: (chunk) => {
-        if (channel.upstream !== session) return;
-        const nowMs = Date.now();
-        for (const pkt of channel.parser.append(chunk)) {
-          const { nextState, effects } = reduceStreamHubState(channel.state, {
-            type: "frame",
-            header: pkt.header,
-            rawPacket: pkt.rawPacket,
-            nowMs,
-          });
-          channel.state = nextState;
-          this.applyEffects(channel, effects);
-        }
-      },
-      sendJson: (message) => {
-        if (channel.upstream !== session) return;
-        if (message.type === "error" && message.errorCode === "STREAM_RECONNECTING") {
-          channel.parser.reset();
-          channel.state = reduceStreamHubState(channel.state, { type: "upstream_reset" }).nextState;
-        } else if (message.type === "generation" && typeof message.generation === "number") {
-          channel.lastGeneration = {
-            generation: message.generation,
-            currentUrl: typeof message.currentUrl === "string" ? message.currentUrl : undefined,
-          };
-        }
-        for (const sock of channel.viewerSockets.values()) {
-          sock.sendJson(message);
-        }
-      },
-      close: (code, reason) => {
-        if (channel.upstream !== session) return;
-        channel.upstream = null;
-        for (const sock of channel.viewerSockets.values()) {
-          sock.close(code ?? 1011, reason ?? "upstream closed");
-        }
-      },
-    });
+    let opening = true;
+    let failed = false;
+    const pendingEvents: Array<
+      | { readonly kind: "binary"; readonly chunk: Uint8Array }
+      | { readonly kind: "json"; readonly message: Record<string, unknown> }
+      | { readonly kind: "close"; readonly code?: number; readonly reason?: string }
+    > = [];
+
+    const handleBinary = (chunk: Uint8Array) => {
+      const nowMs = Date.now();
+      for (const pkt of channel.parser.append(chunk)) {
+        const { nextState, effects } = reduceStreamHubState(channel.state, {
+          type: "frame",
+          header: pkt.header,
+          rawPacket: pkt.rawPacket,
+          nowMs,
+        });
+        channel.state = nextState;
+        this.applyEffects(channel, effects);
+      }
+    };
+
+    const handleJson = (message: Record<string, unknown>) => {
+      if (message.type === "error" && message.errorCode === "STREAM_RECONNECTING") {
+        channel.parser.reset();
+        channel.state = reduceStreamHubState(channel.state, { type: "upstream_reset" }).nextState;
+      } else if (message.type === "generation" && typeof message.generation === "number") {
+        channel.lastGeneration = {
+          generation: message.generation,
+          currentUrl: typeof message.currentUrl === "string" ? message.currentUrl : undefined,
+        };
+      }
+      for (const sock of channel.viewerSockets.values()) {
+        sock.sendJson(message);
+      }
+    };
+
+    const handleClose = (code?: number, reason?: string) => {
+      channel.upstream = null;
+      for (const sock of channel.viewerSockets.values()) {
+        sock.close(code ?? 1011, reason ?? "upstream closed");
+      }
+    };
+
+    try {
+      session = await driver.openStream(channel.deviceId, {
+        sendBinary: (chunk) => {
+          if (failed) return;
+          if (opening) {
+            pendingEvents.push({ kind: "binary", chunk: chunk.slice() });
+            return;
+          }
+          if (channel.upstream !== session) return;
+          handleBinary(chunk);
+        },
+        sendJson: (message) => {
+          if (failed) return;
+          if (opening) {
+            pendingEvents.push({ kind: "json", message });
+            return;
+          }
+          if (channel.upstream !== session) return;
+          handleJson(message);
+        },
+        close: (code, reason) => {
+          if (failed) return;
+          if (opening) {
+            pendingEvents.push({ kind: "close", code, reason });
+            return;
+          }
+          if (channel.upstream !== session) return;
+          handleClose(code, reason);
+        },
+      });
+    } catch (err) {
+      opening = false;
+      failed = true;
+      pendingEvents.length = 0;
+      throw err;
+    }
+
+    opening = false;
     if (channel.viewerSockets.size === 0) {
+      failed = true;
+      pendingEvents.length = 0;
       await Promise.resolve(session.close()).catch(() => {});
       return;
     }
     channel.upstream = session;
+    for (const ev of pendingEvents.splice(0)) {
+      if (channel.upstream !== session) break;
+      if (ev.kind === "binary") handleBinary(ev.chunk);
+      else if (ev.kind === "json") handleJson(ev.message);
+      else handleClose(ev.code, ev.reason);
+    }
   }
 
   async attachViewer(

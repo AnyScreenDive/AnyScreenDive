@@ -53,7 +53,7 @@ export function DeviceDetailTopbar(p: DeviceDetailTopbarProps) {
         <div className="hidden @[620px]:flex items-center gap-1.5 min-w-0 shrink" title={subtitle}>
           <BrandSquircleIcon platform={p.device.platform} size={22} radius={6} />
           {!isBrowser && (
-            <span className="text-[12.5px] font-semibold tracking-[-0.015em] truncate max-w-[220px] text-wb-text">
+            <span className="text-[12.5px] font-semibold tracking-[-0.015em] min-w-0 truncate max-w-[340px] lg:max-w-[420px] text-wb-text">
               {p.device.name}
             </span>
           )}

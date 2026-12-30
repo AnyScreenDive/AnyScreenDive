@@ -82,9 +82,9 @@
   .ed-code-pre { margin: 0; padding: 10px 12px; font-family: var(--font-mono); font-size: 12px; line-height: 1.52; color: var(--text); overflow-x: auto; user-select: text; }
   .ed-table-wrap { width: 100%; max-width: 100%; border-radius: 10px; border: 0.75px solid var(--border); overflow-x: auto; }
   .ed-table {
-    width: max-content; min-width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.48;
+    width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.48;
     & th { padding: 7px 11px; background: var(--surface-card); color: var(--text-secondary); font-weight: 600; border-bottom: 0.75px solid var(--border-strong); white-space: nowrap; text-align: left; }
-    & td { padding: 7px 11px; border-bottom: 0.75px solid var(--border); color: var(--text); vertical-align: top; overflow-wrap: normal; }
+    & td { padding: 7px 11px; border-bottom: 0.75px solid var(--border); color: var(--text); vertical-align: top; overflow-wrap: break-word; }
     & th:first-child, & td:first-child { min-width: 84px; }
     & td:has(> .ed-status-badge:only-child) { white-space: nowrap; width: 1%; }
     & tbody tr:last-child td { border-bottom: 0; }

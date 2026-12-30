@@ -271,9 +271,17 @@ function useRunVideoPlayer(
     }
     patch({ isBuffering: false });
     if (el.readyState >= 2 && el.currentTime < 0.04 && !userPlayRef.current) {
-      initialPosterSeekRef.current = safeSetCurrentTime(el, 0.08);
+      const firstSettledSec = (card.stages ?? [])
+        .filter((s) => !s.isSuperseded && s.execDone)
+        .map((s) => s.ckptTimeSec ?? s.tEndSec ?? s.tStartSec)
+        .find((t): t is number => typeof t === "number" && Number.isFinite(t) && t >= 0.5);
+      const maxSeek = Math.max(el.duration - 0.5, 0.08);
+      const initialSeekSec = firstSettledSec !== undefined
+        ? Math.min(maxSeek, firstSettledSec)
+        : Math.min(maxSeek, Math.max(1.5, el.duration * 0.25));
+      initialPosterSeekRef.current = safeSetCurrentTime(el, Math.min(Math.max(el.duration - 0.05, 0.08), initialSeekSec));
     }
-  }, [clearPending, clearPoster, deferOrUpgradeSeek, patch, seekElement]);
+  }, [card.stages, clearPending, clearPoster, deferOrUpgradeSeek, patch, seekElement]);
 
   const handleSeek = useCallback((
     rowKey: string | null, stageIdx: number, sec: number | null,
@@ -542,8 +550,13 @@ export function RunAssertionSummary({
     [displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, handleSeek],
   );
 
+  const fallbackStagePoster = useMemo(() => {
+    const settled = [...activeStages].reverse().find((s) => s.execDone && s.frameURLString?.trim());
+    return settled?.frameURLString ? resolveMediaUrl(settled.frameURLString.trim()) : undefined;
+  }, [activeStages, resolveMediaUrl]);
+  const coverUrlRaw = (card as { coverUrl?: string | null }).coverUrl?.trim();
   const activePoster = p.activeSource?.kind === "primary" && !p.posterCleared && !p.previewFrameUrl
-    ? (p.activeSource.posterUrl ?? undefined)
+    ? (p.activeSource.posterUrl ?? (coverUrlRaw ? resolveMediaUrl(coverUrlRaw) : undefined) ?? fallbackStagePoster)
     : undefined;
 
   return (

@@ -410,7 +410,11 @@ export function ChatThread({
     [knownPlatform, state.platform, state.deviceKind, transport.serial, initialPlatform],
   );
   const effectiveDeviceKind: "mobile" | "browser" | "desktop" =
-    state.deviceKind ?? deviceKind ?? (platform === "web" ? "browser" : "mobile");
+    deviceKind === "desktop" || platform === "desktop"
+      ? "desktop"
+      : deviceKind === "browser" || platform === "web"
+        ? "browser"
+        : state.deviceKind ?? deviceKind ?? "mobile";
   const showAuth = useMemo(() => shouldShowAuthBanner(state, isHydrated), [state, isHydrated]);
   const msgMap = useMemo(() => new Map(msgs.map((m) => [m.id, m])), [msgs]);
   const prevPromptMap = useMemo(() => {

@@ -183,6 +183,8 @@ export const zhCN = {
     thinking: "正在思考",
     callingTool: "正在调用工具",
     automating: "正在操作设备",
+    automatingBrowser: "正在操作浏览器",
+    automatingDesktop: "正在操作桌面",
     streaming: "正在生成回复",
     waitingInput: "等待输入",
     repairingPlan: "修正计划 {{round}}/{{max}}",

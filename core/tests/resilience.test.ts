@@ -5,8 +5,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  DIRTY_RECT_CODEC,
+  decodeFrameHeader,
   encodeBinaryTextPacket,
+  encodeDirtyRectTilePacket,
   encodeFramePacket,
+  encodeSessionPacket,
   parseDeviceId,
   parsePluginId,
   type DeviceDTO,
@@ -817,5 +821,115 @@ test("openStream cancels startup timer on resolve, detaches post-open abort, and
   } finally {
     await adapter.stop();
     await new Promise<void>((resolve) => wss.close(() => server.close(() => resolve())));
+  }
+});
+
+test("StreamHub buffers synchronous 0x80 Session, dirty-rect, and JSON emitted inside openStream", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-hub-sync-"));
+  const registry = new PluginRegistry({
+    paths: {
+      identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
+      channel: "dev",
+      platform: process.platform,
+      dataRoot: dir,
+      configRoot: dir,
+      cacheRoot: dir,
+      coreLockFile: path.join(dir, "core.lock"),
+      appControlFile: path.join(dir, "app-control.json"),
+      settingsFile: path.join(dir, "settings.json"),
+      pluginsConfigFile: path.join(dir, "plugins.json"),
+      pluginsDataDir: path.join(dir, "plugins"),
+      pluginLogsDir: path.join(dir, "logs"),
+      spawnedDir: path.join(dir, "spawned"),
+      runsDir: path.join(dir, "runs"),
+      piAgentDir: path.join(dir, "pi"),
+      piSessionsDir: path.join(dir, "sessions"),
+      chatMediaDir: path.join(dir, "media"),
+      webShellProfileDir: path.join(dir, "web"),
+      pluginDataDir: (id) => path.join(dir, "plugins", id),
+      pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
+    },
+    repoRoot: dir,
+    logger: { info() {}, warn() {}, error() {} },
+    getAllowedRemoteHosts: () => [],
+  });
+  const hub = new DeviceStreamHub(registry);
+  const v1Frames: Uint8Array[] = [];
+  const v1Json: Record<string, unknown>[] = [];
+  const v2Frames: Uint8Array[] = [];
+  const v2Json: Record<string, unknown>[] = [];
+  const failFrames: Uint8Array[] = [];
+
+  try {
+    await registry.mountInProcessDriver(
+      createStubDriver({
+        openStream: async (_id, sink) => {
+          sink.sendBinary(encodeSessionPacket(1280, 720));
+          sink.sendBinary(
+            encodeDirtyRectTilePacket({
+              ptsUs: 1, x: 0, y: 0, width: 1280, height: 720,
+              codec: DIRTY_RECT_CODEC.JPEG, data: new Uint8Array([0xff, 0xd8]),
+              isRefresh: true, isBatchEnd: true,
+            }),
+          );
+          sink.sendJson({ type: "generation", generation: 1, currentUrl: "https://example.org" });
+          return { close: async () => {} };
+        },
+      }),
+    );
+
+    const d1 = await hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
+      bufferedAmount: 0,
+      sendBinary: (b) => v1Frames.push(b),
+      sendJson: (m) => v1Json.push(m),
+      close() {},
+    });
+    assert.equal(v1Frames.length, 2);
+    const hdr1 = decodeFrameHeader(v1Frames[0]);
+    assert.equal(hdr1.kind, "session");
+    assert.equal(hdr1.width, 1280);
+    assert.equal(hdr1.height, 720);
+    assert.equal(decodeFrameHeader(v1Frames[1]).kind, "dirty-rect");
+    assert.deepEqual(v1Json, [{ type: "generation", generation: 1, currentUrl: "https://example.org" }]);
+
+    // Late joiner must also receive the cached 0x80 session + dirty-rect + generation.
+    const d2 = await hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
+      bufferedAmount: 0,
+      sendBinary: (b) => v2Frames.push(b),
+      sendJson: (m) => v2Json.push(m),
+      close() {},
+    });
+    assert.equal(v2Frames.length, 2);
+    assert.equal(decodeFrameHeader(v2Frames[0]).kind, "session");
+    assert.equal(decodeFrameHeader(v2Frames[1]).kind, "dirty-rect");
+    assert.deepEqual(v2Json, [{ type: "generation", generation: 1, currentUrl: "https://example.org" }]);
+    await d1();
+    await d2();
+    await hub.dispose();
+
+    // Failed openStream must discard buffered synchronous packets instead of leaking them.
+    await registry.mountInProcessDriver(
+      createStubDriver({
+        openStream: async (_id, sink) => {
+          sink.sendBinary(encodeSessionPacket(800, 600));
+          throw new Error("sync-emit-then-fail");
+        },
+      }),
+    );
+    await assert.rejects(
+      () =>
+        hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
+          bufferedAmount: 0,
+          sendBinary: (b) => failFrames.push(b),
+          sendJson() {},
+          close() {},
+        }),
+      /sync-emit-then-fail/,
+    );
+    assert.equal(failFrames.length, 0);
+    await registry.stopAll();
+  } finally {
+    await hub.dispose();
+    await rm(dir, { recursive: true, force: true });
   }
 });

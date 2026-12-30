@@ -115,7 +115,8 @@ export function ChatWorkbenchView({
     () => inferPlatformHint({ platform: propPlatform, deviceKind: propDeviceKind, serial }),
     [propPlatform, propDeviceKind, serial],
   );
-  const inferredDeviceKind = propDeviceKind ?? (inferredPlatform === "web" ? "browser" : undefined);
+  const inferredDeviceKind =
+    propDeviceKind ?? (inferredPlatform === "web" ? "browser" : inferredPlatform === "desktop" ? "desktop" : undefined);
   const onSessionChangeRef = useRef(onSessionChange);
   onSessionChangeRef.current = onSessionChange;
   const onRunStatusChangeRef = useRef(onRunStatusChange);
@@ -329,7 +330,7 @@ export function ChatWorkbenchView({
       <HostTransportProvider transport={activeTransport}>
         <ChatErrorBoundary resetKey={stateEpoch} transport={activeTransport}>
           <ChatThread
-            state={state} isHydrated={isHydrated} initialPlatform={inferredPlatform} initialDeviceLabel={propDeviceLabel}
+            state={state} isHydrated={isHydrated} initialPlatform={inferredPlatform} deviceKind={inferredDeviceKind} initialDeviceLabel={propDeviceLabel}
             thinkingStartedAtMs={thinkingMatches ? thinkingTimer.startedAtMs : null} thinkingFloorMs={liveThinkingFloorMs}
             insertSignal={composerInsertSignal} onConsumeInsertSignal={handleConsumeInsertSignal}
           />
