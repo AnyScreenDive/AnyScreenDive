@@ -88,7 +88,10 @@ anyscreendive plugins remove <PLUGIN_ID> --json
 ```bash
 anyscreendive browser install --with-deps --json
 anyscreendive serve --remote --port 19627
+anyscreendive serve --remote --password <PASSCODE> --port 19627
 anyscreendive serve --remote --domain asd.example.com --acme-email admin@example.com
+anyscreendive auth set-password --password <PASSCODE> --json
+anyscreendive auth reset-password --json
 anyscreendive tls info --json
 anyscreendive tls trust-cmd --json
 anyscreendive open --print-url --json
@@ -98,7 +101,8 @@ anyscreendive doctor --json
 ```
 
 - `browser install` auto-probes Playwright CDN (`cdn.playwright.dev`, `playwright.azureedge.net`, `npmmirror.com/mirrors/playwright`) and npm registries, installs Chromium (pass `--force` to reinstall or `--with-deps` on Linux), checks Linux shared libraries via `ldd` (auto-running `install-deps` and re-checking when root/passwordless sudo is available, otherwise reporting missing `.so` names), and respects `PLAYWRIGHT_DOWNLOAD_HOST` / `NPM_CONFIG_REGISTRY`.
-- `serve --remote` defaults to `--host 0.0.0.0 --tls auto` (custom -> ACME HTTP-01/DNS-01 -> Tailscale -> auto Local CA). Use `open --print-url` (or `open` on headless Linux with no `DISPLAY`/`WAYLAND_DISPLAY`) to print an HTTPS bootstrap URL without launching a browser.
+- `serve --remote` defaults to `--host 0.0.0.0 --tls auto` (custom -> ACME HTTP-01/DNS-01 -> Tailscale -> auto Local CA). In `local-ca` mode, plaintext HTTP `/` redirects (`302`) to the built-in `/setup` onboarding page and serves `/tls/ca.crt` directly. Pass optional `--password <pw>` (or `ANYSCREENDIVE_PASSWORD`); otherwise the first remote HTTPS browser visit prompts to create a passcode (`>= 6` chars).
+- `auth set-password` / `auth reset-password` manage the persisted scrypt passcode hash (`<configDir>/remote-auth.json`, `0o600`); `reset-password` returns the server to first-run setup.
 - `tls trust-cmd` prints the CA SHA-256 fingerprint and ready-to-paste client trust one-liners (remote `/tls/ca.crt` fetch+verify when Core is running).
 - `doctor` checks Node 24, Core status, Python 3.12+ (`.venv` + imports), `chrome` (incl. `CHROME_PATH`, Playwright cache, and Linux userns sandbox auto-mode), `adb` (incl. `unauthorized`/`no permissions` udev hints), `scrcpy-server`, `ffmpeg`, `tls` (tier, SANs, expiry, SHA-256 fingerprint), and LLM configuration, exiting `1` on required blockers (`node < 24` or missing Python/Skydive).
 - `asd` is a drop-in alias for `anyscreendive` across all commands above.

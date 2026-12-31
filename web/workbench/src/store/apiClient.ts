@@ -27,6 +27,8 @@ export interface AuthStatusDTO {
   readonly caAvailable: boolean;
   readonly caCertUrl: string | null;
   readonly caFingerprintSha256?: string | null;
+  readonly passwordConfigured?: boolean;
+  readonly setupRequired?: boolean;
 }
 
 export class ApiError extends Error {
@@ -137,6 +139,24 @@ export const coreApi = {
     requestJson<{ ok: boolean }>("/api/v1/auth/session", {
       method: "POST",
       body: JSON.stringify({ token }),
+    }),
+
+  loginWithPassword: (password: string) =>
+    requestJson<{ ok: boolean }>("/api/v1/auth/session", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+
+  setupPassword: (password: string, confirmPassword: string) =>
+    requestJson<{ ok: boolean }>("/api/v1/auth/setup-password", {
+      method: "POST",
+      body: JSON.stringify({ password, confirmPassword }),
+    }),
+
+  changePassword: (currentPassword: string, newPassword: string, confirmPassword: string) =>
+    requestJson<{ ok: boolean }>("/api/v1/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword, confirmPassword }),
     }),
 
   getCapabilities: () => requestJson<CapabilitiesDTO>("/api/v1/capabilities"),

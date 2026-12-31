@@ -117,12 +117,13 @@ Run Core remotely with zero-touch TLS (`custom` -> Let's Encrypt `acme` HTTP-01/
 
 ```bash
 anyscreendive serve --remote
+anyscreendive auth reset-password
 anyscreendive tls info
 anyscreendive tls trust-cmd
 anyscreendive open --print-url
 ```
 
-`install.sh` supports `--dir`, `--branch`, `--repo-url`, `--no-browser`, `--remote`, and `--dev`. `open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` and `ANYSCREENDIVE_SCRCPY_MIRROR_URL`. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust one-liners.
+In `local-ca` mode, opening `http://<host>:<port>` lands on a built-in dual-tab `/setup` guide (download `ca.crt` + verify SHA-256, or proceed directly with an inline SVG walkthrough). First-run HTTPS visits prompt you to set a remote passcode (`>= 6` chars, persisted as salted `scrypt` in `<configDir>/remote-auth.json`; reset anytime with `anyscreendive auth reset-password`). `install.sh` supports `--dir`, `--branch`, `--repo-url`, `--no-browser`, `--remote`, and `--dev`. `open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` and `ANYSCREENDIVE_SCRCPY_MIRROR_URL`. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust one-liners.
 
 ## Quick Checks
 

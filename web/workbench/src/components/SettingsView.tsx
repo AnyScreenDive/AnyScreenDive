@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "re
 import { Languages, Monitor, Moon, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { SupportedLocale } from "../i18n/index.ts";
-import { coreApi } from "../store/apiClient.ts";
+import { coreApi, ApiError } from "../store/apiClient.ts";
 import { useWorkbenchStore, type ThemePreference } from "../store/workbenchStore.ts";
 import { LiveStatusDot } from "./OrbLogo.tsx";
 import { MacSegmentedControl, MacSelect, MacSwitch } from "./ui/MacPrimitives.tsx";
@@ -72,8 +72,10 @@ export function SettingsView({
   const { t } = useTranslation();
   const {
     capabilities, wsConnected, settings, storage, themePref, language,
-    setThemePref, setLanguage, refreshSettingsAndStorage, addToast,
+    tlsEnabled, passwordConfigured, setupRequired,
+    setThemePref, setLanguage, refreshSettingsAndStorage, hydrateInitial, addToast,
   } = useWorkbenchStore();
+  const showSecuritySection = tlsEnabled || passwordConfigured || setupRequired;
 
   const [provider, setProvider] = useState("openai-compatible");
   const [baseUrl, setBaseUrl] = useState("");
@@ -91,6 +93,11 @@ export function SettingsView({
   const [cleaning, setCleaning] = useState<string | null>(null);
   const [activeGroup, setActiveGroup] = useState("settings-appearance");
   const [dirty, setDirty] = useState(false);
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwStatus, setPwStatus] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   useEffect(() => {
     void refreshSettingsAndStorage();
@@ -121,10 +128,11 @@ export function SettingsView({
       { id: "settings-llm", label: t("settings.navProviders") },
       { id: "settings-models", label: t("settings.navModels") },
       { id: "settings-storage", label: t("settings.navStorage") },
+      ...(showSecuritySection ? [{ id: "settings-security", label: t("settings.navSecurity") }] : []),
       { id: "settings-runtime", label: t("settings.navRuntime") },
       ...(extraSections ?? []).map((sec) => ({ id: sec.id, label: sec.label })),
     ],
-    [t, extraSections],
+    [t, extraSections, showSecuritySection],
   );
 
   const jumpTo = (id: string) => {
@@ -474,6 +482,122 @@ export function SettingsView({
               />
               {extraStorageRows}
             </Section>
+
+            {showSecuritySection && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (pwSaving) return;
+                  if (newPw.length < 6) {
+                    setPwStatus({ kind: "err", text: t("auth.passcodeTooShort", { min: 6 }) });
+                    return;
+                  }
+                  if (newPw !== confirmPw) {
+                    setPwStatus({ kind: "err", text: t("auth.passcodeMismatch") });
+                    return;
+                  }
+                  setPwSaving(true);
+                  setPwStatus(null);
+                  const op = passwordConfigured
+                    ? coreApi.changePassword(currentPw, newPw, confirmPw)
+                    : coreApi.setupPassword(newPw, confirmPw);
+                  void op
+                    .then(async () => {
+                      setCurrentPw("");
+                      setNewPw("");
+                      setConfirmPw("");
+                      const msg = passwordConfigured ? t("auth.changePasscodeSuccess") : t("auth.setupPasscodeSuccess");
+                      setPwStatus({ kind: "ok", text: msg });
+                      addToast("success", msg);
+                      await hydrateInitial();
+                    })
+                    .catch((err) => {
+                      const msg =
+                        err instanceof ApiError && err.status === 401
+                          ? t("auth.wrongCurrentPasscode")
+                          : err instanceof ApiError && err.status === 429
+                            ? t("auth.rateLimited", { seconds: err.retryAfterSec ?? 60 })
+                            : err instanceof Error
+                              ? err.message
+                              : t("errors.NETWORK_ERROR");
+                      setPwStatus({ kind: "err", text: msg });
+                    })
+                    .finally(() => setPwSaving(false));
+                }}
+              >
+                <Section
+                  id="settings-security"
+                  title={passwordConfigured ? t("auth.changePasscodeTitle") : t("auth.setupTitle")}
+                >
+                  {passwordConfigured && (
+                    <SettingRow
+                      title={t("auth.currentPasscodeLabel")}
+                      right={
+                        <input
+                          id="asd-pw-current"
+                          type="password"
+                          autoComplete="current-password"
+                          className="wb-input wb-mono !h-[32px] w-[220px]"
+                          placeholder={t("auth.currentPasscodePlaceholder")}
+                          value={currentPw}
+                          onChange={(e) => { setCurrentPw(e.target.value); setPwStatus(null); }}
+                        />
+                      }
+                    />
+                  )}
+                  <SettingRow
+                    title={t("auth.newPasscodeLabel")}
+                    right={
+                      <input
+                        id="asd-pw-new"
+                        type="password"
+                        autoComplete="new-password"
+                        className="wb-input wb-mono !h-[32px] w-[220px]"
+                        placeholder={t("auth.newPasscodePlaceholder")}
+                        value={newPw}
+                        onChange={(e) => { setNewPw(e.target.value); setPwStatus(null); }}
+                      />
+                    }
+                  />
+                  <SettingRow
+                    title={t("auth.confirmPasscodeLabel")}
+                    right={
+                      <input
+                        id="asd-pw-confirm"
+                        type="password"
+                        autoComplete="new-password"
+                        className="wb-input wb-mono !h-[32px] w-[220px]"
+                        placeholder={t("auth.confirmPasscodePlaceholder")}
+                        value={confirmPw}
+                        onChange={(e) => { setConfirmPw(e.target.value); setPwStatus(null); }}
+                      />
+                    }
+                  />
+                  <div className="wb-row flex-wrap gap-2">
+                    <div className="wb-row-main">
+                      {pwStatus ? (
+                        <div className={`text-[12px] ${pwStatus.kind === "ok" ? "text-wb-green" : "text-wb-red"}`}>
+                          {pwStatus.text}
+                        </div>
+                      ) : (
+                        <div className="wb-row-meta">{t("auth.forgotHint")}</div>
+                      )}
+                    </div>
+                    <button
+                      type="submit"
+                      className="wb-pill-btn is-compact is-primary"
+                      disabled={pwSaving || newPw.length < 6 || !confirmPw || (passwordConfigured && !currentPw)}
+                    >
+                      {pwSaving
+                        ? t("common.saving")
+                        : passwordConfigured
+                          ? t("auth.changePasscodeSubmit")
+                          : t("auth.setupSubmit")}
+                    </button>
+                  </div>
+                </Section>
+              </form>
+            )}
 
             <Section id="settings-runtime" title={t("settings.sectionCore")}>
               <SettingRow

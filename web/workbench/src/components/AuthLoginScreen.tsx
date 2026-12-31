@@ -6,6 +6,7 @@ import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { AnyScreenDiveOrbLogo } from "./BrandLogo.tsx";
 
 type TrustOs = "macos" | "linux" | "windows";
+const MIN_PASSCODE_LENGTH = 6;
 
 function buildTrustCommand(os: TrustOs, caUrl: string, fingerprintSha256: string | null): string {
   const safeUrl = caUrl.replace(/'/g, "%27");
@@ -45,6 +46,7 @@ export function AuthLoginScreen() {
     caAvailable,
     caCertUrl,
     caFingerprintSha256,
+    setupRequired,
     language,
     setLanguage,
     hydrateInitial,
@@ -52,8 +54,10 @@ export function AuthLoginScreen() {
   } = useWorkbenchStore();
 
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const [token, setToken] = useState("");
-  const [showToken, setShowToken] = useState(false);
+  const [credential, setCredential] = useState("");
+  const [confirmCredential, setConfirmCredential] = useState("");
+  const [showSecret, setShowSecret] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [trustOs, setTrustOs] = useState<TrustOs>(() => {
@@ -66,27 +70,58 @@ export function AuthLoginScreen() {
 
   useEffect(() => {
     inputRef.current?.focus();
-  }, []);
+  }, [setupRequired]);
 
   const safeCaHref = tlsEnabled && caAvailable ? resolveSafeCaUrl(caCertUrl) : null;
   const trustCmd = safeCaHref ? buildTrustCommand(trustOs, safeCaHref, caFingerprintSha256) : "";
 
-  const handleSubmit = async (e: FormEvent) => {
+  const handleSetupSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const trimmed = token.trim();
+    if (submitting) return;
+    if (credential.length < MIN_PASSCODE_LENGTH) {
+      setErrorText(t("auth.passcodeTooShort", { min: MIN_PASSCODE_LENGTH }));
+      return;
+    }
+    if (credential !== confirmCredential) {
+      setErrorText(t("auth.passcodeMismatch"));
+      return;
+    }
+    setSubmitting(true);
+    setErrorText(null);
+    try {
+      await coreApi.setupPassword(credential, confirmCredential);
+      setCredential("");
+      setConfirmCredential("");
+      await hydrateInitial();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        setErrorText(t("auth.rateLimited", { seconds: err.retryAfterSec ?? 60 }));
+      } else if (err instanceof ApiError && err.status === 409) {
+        setErrorText(t("auth.alreadyConfigured"));
+        await hydrateInitial();
+      } else {
+        setErrorText(err instanceof Error ? err.message : t("errors.NETWORK_ERROR"));
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLoginSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = credential.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
     setErrorText(null);
     try {
-      await coreApi.loginWithToken(trimmed);
-      setToken("");
+      await coreApi.loginWithPassword(trimmed);
+      setCredential("");
       await hydrateInitial();
     } catch (err) {
       if (err instanceof ApiError && err.status === 429) {
-        const seconds = err.retryAfterSec ?? 60;
-        setErrorText(t("auth.rateLimited", { seconds }));
+        setErrorText(t("auth.rateLimited", { seconds: err.retryAfterSec ?? 60 }));
       } else if (err instanceof ApiError && err.status === 401) {
-        setErrorText(t("auth.invalidToken"));
+        setErrorText(t("auth.invalidCredential"));
       } else {
         setErrorText(err instanceof Error ? err.message : t("errors.NETWORK_ERROR"));
       }
@@ -105,6 +140,10 @@ export function AuthLoginScreen() {
       addToast("error", t("errors.NETWORK_ERROR"));
     }
   };
+
+  const canSubmit = setupRequired
+    ? credential.length >= MIN_PASSCODE_LENGTH && confirmCredential.length > 0
+    : Boolean(credential.trim());
 
   return (
     <div className="wb-shell !flex-col items-center justify-center p-5 text-wb-text relative overflow-y-auto">
@@ -128,9 +167,9 @@ export function AuthLoginScreen() {
           <div className="w-11 h-11 rounded-[12px] flex items-center justify-center bg-wb-subtle border-[0.5px] border-wb-sep">
             <AnyScreenDiveOrbLogo size={26} />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap justify-center">
             <h1 className="m-0 text-[18px] font-semibold tracking-[-0.02em] text-wb-text">
-              {t("auth.title")}
+              {setupRequired ? t("auth.setupTitle") : t("auth.loginTitle")}
             </h1>
             {tlsEnabled && (
               <span className="wb-badge is-green">
@@ -139,42 +178,77 @@ export function AuthLoginScreen() {
               </span>
             )}
           </div>
-          <p className="m-0 text-[12.5px] leading-relaxed text-wb-muted max-w-[340px]">
-            {t("auth.subtitle")}
+          <p className="m-0 text-[12.5px] leading-relaxed text-wb-muted max-w-[372px] text-balance">
+            {setupRequired ? t("auth.setupSubtitle") : t("auth.loginSubtitle")}
           </p>
         </div>
 
-        <form className="flex flex-col gap-3" onSubmit={(e) => void handleSubmit(e)}>
+        <form
+          className="flex flex-col gap-3"
+          onSubmit={(e) => void (setupRequired ? handleSetupSubmit(e) : handleLoginSubmit(e))}
+        >
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="asd-auth-token" className="text-[12px] font-medium text-wb-text">
-              {t("auth.tokenLabel")}
+            <label htmlFor="asd-auth-credential" className="text-[12px] font-medium text-wb-text">
+              {setupRequired ? t("auth.newPasscodeLabel") : t("auth.passcodeOrTokenLabel")}
             </label>
             <div className="relative flex items-center">
               <input
                 ref={inputRef}
-                id="asd-auth-token"
-                type={showToken ? "text" : "password"}
-                autoComplete="current-password"
+                id="asd-auth-credential"
+                type={showSecret ? "text" : "password"}
+                autoComplete={setupRequired ? "new-password" : "current-password"}
                 spellCheck={false}
                 className="wb-input wb-mono !h-[36px] !pr-9 w-full"
-                placeholder={t("auth.tokenPlaceholder")}
-                value={token}
+                placeholder={setupRequired ? t("auth.newPasscodePlaceholder") : t("auth.passcodePlaceholder")}
+                value={credential}
                 aria-invalid={Boolean(errorText)}
                 onChange={(e) => {
-                  setToken(e.target.value);
+                  setCredential(e.target.value);
                   if (errorText) setErrorText(null);
                 }}
               />
               <button
                 type="button"
                 className="appearance-none border-0 bg-transparent p-1.5 text-wb-muted hover:text-wb-text absolute right-1 cursor-pointer rounded-md"
-                aria-label={showToken ? t("auth.hideToken") : t("auth.showToken")}
-                onClick={() => setShowToken((v) => !v)}
+                aria-label={showSecret ? t("auth.hideSecret") : t("auth.showSecret")}
+                onClick={() => setShowSecret((v) => !v)}
               >
-                {showToken ? <EyeOff size={14} /> : <Eye size={14} />}
+                {showSecret ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             </div>
           </div>
+
+          {setupRequired && (
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="asd-auth-confirm" className="text-[12px] font-medium text-wb-text">
+                {t("auth.confirmPasscodeLabel")}
+              </label>
+              <div className="relative flex items-center">
+                <input
+                  id="asd-auth-confirm"
+                  type={showConfirm ? "text" : "password"}
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  className="wb-input wb-mono !h-[36px] !pr-9 w-full"
+                  placeholder={t("auth.confirmPasscodePlaceholder")}
+                  value={confirmCredential}
+                  aria-invalid={Boolean(errorText)}
+                  onChange={(e) => {
+                    setConfirmCredential(e.target.value);
+                    if (errorText) setErrorText(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="appearance-none border-0 bg-transparent p-1.5 text-wb-muted hover:text-wb-text absolute right-1 cursor-pointer rounded-md"
+                  aria-label={showConfirm ? t("auth.hideSecret") : t("auth.showSecret")}
+                  onClick={() => setShowConfirm((v) => !v)}
+                >
+                  {showConfirm ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
+            </div>
+          )}
 
           {errorText && (
             <div
@@ -188,14 +262,22 @@ export function AuthLoginScreen() {
           <button
             type="submit"
             className="wb-pill-btn is-primary !h-[36px] w-full justify-center active:scale-[0.98]"
-            disabled={submitting || !token.trim()}
+            disabled={submitting || !canSubmit}
           >
-            <span>{submitting ? t("auth.signingIn") : t("auth.signIn")}</span>
+            <span>
+              {setupRequired
+                ? submitting
+                  ? t("auth.settingUp")
+                  : t("auth.setupSubmit")
+                : submitting
+                  ? t("auth.signingIn")
+                  : t("auth.signIn")}
+            </span>
           </button>
         </form>
 
-        <p className="m-0 text-[11.5px] leading-relaxed text-wb-faint text-center">
-          {t("auth.bootstrapHint")}
+        <p className="m-0 text-[11.5px] leading-relaxed text-wb-faint text-center text-balance">
+          {setupRequired ? t("auth.setupRuleHint") : t("auth.forgotHint")}
         </p>
 
         {safeCaHref && (

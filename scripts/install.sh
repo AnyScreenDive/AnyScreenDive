@@ -133,6 +133,12 @@ if [ "$START_REMOTE" -eq 1 ]; then
   done
   if [ "$READY" -eq 1 ]; then
     echo "[ok] Remote daemon started (pid=${DAEMON_PID})."
+    SETUP_URL="$(sed -n 's/.*"setupUrl"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${LOG_DIR}/serve.log" | head -n1 || true)"
+    if [ -n "$SETUP_URL" ]; then
+      echo ""
+      echo "  Setup Guide (HTTP): ${SETUP_URL}"
+      echo ""
+    fi
     "$LAUNCHER" open --print-url || true
     "$LAUNCHER" tls trust-cmd || true
   else

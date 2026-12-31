@@ -16,6 +16,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as x509 from "@peculiar/x509";
 import { isLoopbackHostname, writeTextAtomic, type CoreLogger } from "../shared/utils.ts";
 import { provisionAcmeCert, tryTailscaleCert, type AcmeDnsProvider } from "./acme.ts";
+import { extractSetupHostAndPort, renderLocalCaSetupHtml } from "./setup-page.ts";
 import type { CoreWsHub } from "./ws-hub.ts";
 
 export type TlsMode = "auto" | "custom" | "off";
@@ -74,6 +75,11 @@ export interface MultiplexedTlsServerOptions {
   readonly requestHandler: (req: IncomingMessage, res: ServerResponse) => void;
   readonly wsHub: CoreWsHub;
   readonly isAllowedHost: (host: string | undefined) => boolean;
+  readonly tlsTier?: TlsTier;
+  readonly caCertPem?: string | null;
+  readonly caFingerprintSha256?: string | null;
+  readonly brandName?: string;
+  readonly certFileName?: string;
 }
 
 export interface MultiplexedTlsServer {
@@ -642,23 +648,36 @@ export async function inspectTlsMaterial(configDir: string): Promise<TlsMaterial
   return null;
 }
 
-function respondPlainHttp(socket: Socket, status: number, label: string, extraHeaders: string[] = []): void {
+function respondPlainHttp(
+  socket: Socket,
+  status: number,
+  label: string,
+  extraHeaders: string[] = [],
+  body?: string,
+  headOnly = false,
+): void {
   if (socket.destroyed || !socket.writable) return;
+  const payload = body !== undefined ? Buffer.from(body, "utf8") : null;
   const lines = [
     `HTTP/1.1 ${status} ${label}`,
     ...extraHeaders,
-    "Content-Length: 0",
+    `Content-Length: ${payload ? payload.length : 0}`,
     "Connection: close",
     "",
     "",
   ];
-  socket.end(lines.join("\r\n"));
+  if (payload && !headOnly) {
+    socket.end(Buffer.concat([Buffer.from(lines.join("\r\n"), "latin1"), payload]));
+  } else {
+    socket.end(lines.join("\r\n"));
+  }
 }
 
 function handlePlainHttpRedirect(
   socket: Socket,
   firstChunk: Buffer,
-  isAllowedHost: (host: string | undefined) => boolean,
+  opts: MultiplexedTlsServerOptions,
+  getListenPort: () => number,
 ): void {
   const chunks: Buffer[] = [firstChunk];
   let total = firstChunk.length;
@@ -680,28 +699,85 @@ function handlePlainHttpRedirect(
     const headText = buf.subarray(0, headerEnd).toString("latin1");
     const lines = headText.split("\r\n");
     const reqLine = lines[0] ?? "";
-    const match = /^[A-Z]+\s+(\S+)\s+HTTP\/1\.[01]$/i.exec(reqLine);
+    const match = /^([A-Z]+)\s+(\S+)\s+HTTP\/1\.[01]$/i.exec(reqLine);
     if (!match) {
       respondPlainHttp(socket, 400, "Bad Request");
       return true;
     }
-    const rawTarget = match[1]!;
+    const method = match[1]!.toUpperCase();
+    const rawTarget = match[2]!;
     const safePath = rawTarget.startsWith("/") && !rawTarget.startsWith("//") && !/[\r\n]/.test(rawTarget)
       ? rawTarget
       : "/";
     let hostHeader: string | undefined;
+    let acceptLanguage: string | undefined;
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i]!;
       const idx = line.indexOf(":");
       if (idx <= 0) continue;
-      if (line.slice(0, idx).trim().toLowerCase() === "host") {
-        hostHeader = line.slice(idx + 1).trim();
-        break;
-      }
+      const key = line.slice(0, idx).trim().toLowerCase();
+      const val = line.slice(idx + 1).trim();
+      if (key === "host" && hostHeader === undefined) hostHeader = val;
+      else if (key === "accept-language" && acceptLanguage === undefined) acceptLanguage = val;
     }
-    if (!hostHeader || !isAllowedHost(hostHeader) || /[\r\n]/.test(hostHeader)) {
+    if (!hostHeader || !opts.isAllowedHost(hostHeader) || /[\r\n]/.test(hostHeader)) {
       respondPlainHttp(socket, 403, "Forbidden");
       return true;
+    }
+    if (opts.tlsTier === "local-ca" && (method === "GET" || method === "HEAD")) {
+      const parsed = new URL(safePath, "http://placeholder.local");
+      const headOnly = method === "HEAD";
+      if (parsed.pathname === "/") {
+        respondPlainHttp(socket, 302, "Found", [
+          `Location: /setup${parsed.search}`,
+          "Cache-Control: no-store",
+        ]);
+        return true;
+      }
+      if (parsed.pathname === "/setup") {
+        const { host, port } = extractSetupHostAndPort(hostHeader, getListenPort());
+        const html = renderLocalCaSetupHtml({
+          host,
+          port,
+          caFingerprintSha256: opts.caFingerprintSha256 ?? null,
+          brandName: opts.brandName,
+          certFileName: opts.certFileName,
+          acceptLanguage,
+        });
+        respondPlainHttp(
+          socket,
+          200,
+          "OK",
+          [
+            "Content-Type: text/html; charset=utf-8",
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: SAMEORIGIN",
+            "Referrer-Policy: no-referrer",
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src https:; base-uri 'none'; form-action 'none'",
+          ],
+          html,
+          headOnly,
+        );
+        return true;
+      }
+      if (parsed.pathname === "/tls/ca.crt" && opts.caCertPem) {
+        const fileName = (opts.certFileName ?? "anyscreendive-ca.crt").replace(/[^A-Za-z0-9._-]/g, "") || "anyscreendive-ca.crt";
+        respondPlainHttp(
+          socket,
+          200,
+          "OK",
+          [
+            "Content-Type: application/x-x509-ca-cert",
+            `Content-Disposition: attachment; filename="${fileName}"`,
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+          ],
+          opts.caCertPem,
+          headOnly,
+        );
+        return true;
+      }
     }
     respondPlainHttp(socket, 308, "Permanent Redirect", [
       `Location: https://${hostHeader}${safePath}`,
@@ -821,7 +897,10 @@ export function createMultiplexedTlsServer(opts: MultiplexedTlsServerOptions): M
         const bridge = createTlsPeekBridge(socket, chunk);
         httpsServer.emit("connection", bridge);
       } else {
-        handlePlainHttpRedirect(socket, chunk, opts.isAllowedHost);
+        handlePlainHttpRedirect(socket, chunk, opts, () => {
+          const addr = rawServer.address() as AddressInfo | null;
+          return addr?.port ?? 443;
+        });
       }
     });
   });

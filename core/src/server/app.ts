@@ -14,7 +14,9 @@ import type {
 import {
   APP_CONTROL_TOKEN_HEADER,
   AuthSessionRequestSchema,
+  ChangePasswordRequestSchema,
   CORE_ERROR_CODES,
+  SetupPasswordRequestSchema,
   toIsoTimestampUtc,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
@@ -22,6 +24,12 @@ import type { SettingsStore } from "../config/settings.ts";
 import type { PluginExtensionRegistry, PluginRegistry } from "../plugins/registry.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import type { AuthCookieManager } from "./auth-cookie.ts";
+import {
+  MAX_PASSWORD_LENGTH,
+  MIN_PASSWORD_LENGTH,
+  PasswordStoreError,
+  type PasswordStore,
+} from "./password-store.ts";
 import { installRouteErrorHandler, jsonError, jsonValidator } from "./route-helpers.ts";
 import type { EventLoopMonitor } from "./sleep-watchdog.ts";
 import { serveStaticFile } from "./static.ts";
@@ -80,6 +88,8 @@ export interface CoreAppRuntime {
   readonly staticDirs?: CoreStaticDirs;
   readonly compatTokenHeader?: string | null;
   readonly extContext?: CoreExtensionContext;
+  readonly passwordStore?: PasswordStore;
+  isRemoteMode?(): boolean;
   getCapabilities(): Promise<CapabilitiesSnapshot>;
   getActiveTasks?(): number;
   getActiveLeases?(): number;
@@ -160,7 +170,7 @@ function isAuthAllowlisted(pathname: string, method: string): boolean {
   if (method === "GET" && pathname === "/auth/bootstrap") {
     return true;
   }
-  if (method === "POST" && pathname === "/api/v1/auth/session") {
+  if (method === "POST" && (pathname === "/api/v1/auth/session" || pathname === "/api/v1/auth/setup-password")) {
     return true;
   }
   return false;
@@ -279,6 +289,12 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     return c.body(pem, 200);
   });
 
+  const resolveAuthFlags = () => {
+    const passwordConfigured = runtime.passwordStore?.isConfigured() ?? false;
+    const setupRequired = Boolean((runtime.isRemoteMode?.() ?? false) && runtime.passwordStore && !passwordConfigured);
+    return { passwordConfigured, setupRequired };
+  };
+
   app.get("/api/v1/auth/status", (c) => {
     const authenticated =
       hasBearer(c) || runtime.authManager.validateSessionCookie(c.req.header("cookie"));
@@ -290,7 +306,8 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     };
     const caPem = runtime.getTlsCaCertPem?.() ?? null;
     const caFingerprintSha256 = caPem ? computeCertSha256Fingerprint(caPem) : null;
-    const body: AuthStatusResponse & { caFingerprintSha256?: string } = {
+    const { passwordConfigured, setupRequired } = resolveAuthFlags();
+    const body: AuthStatusResponse = {
       ok: true,
       authenticated,
       tlsEnabled: tlsInfo.tlsEnabled,
@@ -298,12 +315,65 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       caAvailable: tlsInfo.caAvailable,
       caCertUrl: tlsInfo.caCertUrl,
       ...(caFingerprintSha256 ? { caFingerprintSha256 } : {}),
+      passwordConfigured,
+      setupRequired,
     };
     c.header("Cache-Control", "no-store");
     return c.json(body);
   });
 
-  app.post("/api/v1/auth/session", jsonValidator(AuthSessionRequestSchema), (c) => {
+  app.post("/api/v1/auth/setup-password", jsonValidator(SetupPasswordRequestSchema), async (c) => {
+    const clientIp = getClientIp(c);
+    const rate = runtime.authManager.checkLoginRateLimit(clientIp);
+    if (!rate.allowed) {
+      c.header("Retry-After", String(rate.retryAfterSec));
+      return jsonError(
+        c,
+        429,
+        "RATE_LIMITED",
+        `Too many failed attempts. Retry in ${rate.retryAfterSec}s.`,
+      );
+    }
+    const store = runtime.passwordStore;
+    if (!store) {
+      return jsonError(c, 404, CORE_ERROR_CODES.NOT_FOUND, "Remote passcode setup is not enabled.");
+    }
+    if (store.isConfigured()) {
+      return jsonError(c, 409, "PASSWORD_ALREADY_SET", "Remote passcode has already been configured.");
+    }
+    if (!runtime.isRemoteMode?.()) {
+      return jsonError(c, 403, "SETUP_NOT_REQUIRED", "Initial passcode setup is only available in remote mode.");
+    }
+    const { password, confirmPassword } = c.req.valid("json");
+    if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+      return jsonError(
+        c,
+        400,
+        "INVALID_PASSWORD",
+        `Passcode must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters.`,
+      );
+    }
+    if (password !== confirmPassword) {
+      return jsonError(c, 400, "PASSWORD_MISMATCH", "Passcodes do not match.");
+    }
+    try {
+      await store.setupInitialPassword(password);
+    } catch (err) {
+      if (err instanceof PasswordStoreError && err.code === "PASSWORD_ALREADY_SET") {
+        return jsonError(c, 409, "PASSWORD_ALREADY_SET", err.message);
+      }
+      if (err instanceof PasswordStoreError) {
+        return jsonError(c, 400, err.code, err.message);
+      }
+      throw err;
+    }
+    runtime.authManager.clearLoginFailures(clientIp);
+    c.header("Set-Cookie", runtime.authManager.createSessionForBearer().setCookieHeader);
+    c.header("Cache-Control", "no-store");
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/v1/auth/session", jsonValidator(AuthSessionRequestSchema), async (c) => {
     const clientIp = getClientIp(c);
     const rate = runtime.authManager.checkLoginRateLimit(clientIp);
     if (!rate.allowed) {
@@ -315,13 +385,72 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
         `Too many failed login attempts. Retry in ${rate.retryAfterSec}s.`,
       );
     }
-    const { token } = c.req.valid("json");
-    if (!runtime.authManager.verifyTokenValue(token)) {
+    const { password, token } = c.req.valid("json");
+    let valid = false;
+    if (password !== undefined) {
+      if (runtime.passwordStore?.isConfigured()) {
+        valid = await runtime.passwordStore.verifyPassword(password);
+      }
+      if (!valid) {
+        valid = runtime.authManager.verifyTokenValue(password);
+      }
+    } else if (token !== undefined) {
+      valid = runtime.authManager.verifyTokenValue(token);
+    }
+    if (!valid) {
       runtime.authManager.recordLoginFailure(clientIp);
-      return jsonError(c, 401, CORE_ERROR_CODES.UNAUTHORIZED, "Invalid authentication token.");
+      return jsonError(c, 401, CORE_ERROR_CODES.UNAUTHORIZED, "Invalid passcode or access token.");
     }
     runtime.authManager.clearLoginFailures(clientIp);
     c.header("Set-Cookie", runtime.authManager.createSessionForBearer().setCookieHeader);
+    c.header("Cache-Control", "no-store");
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/v1/auth/change-password", jsonValidator(ChangePasswordRequestSchema), async (c) => {
+    const clientIp = getClientIp(c);
+    const rate = runtime.authManager.checkLoginRateLimit(clientIp);
+    if (!rate.allowed) {
+      c.header("Retry-After", String(rate.retryAfterSec));
+      return jsonError(
+        c,
+        429,
+        "RATE_LIMITED",
+        `Too many failed attempts. Retry in ${rate.retryAfterSec}s.`,
+      );
+    }
+    const store = runtime.passwordStore;
+    if (!store) {
+      return jsonError(c, 404, CORE_ERROR_CODES.NOT_FOUND, "Remote passcode store is not available.");
+    }
+    const { currentPassword, newPassword, confirmPassword } = c.req.valid("json");
+    if (newPassword.length < MIN_PASSWORD_LENGTH || newPassword.length > MAX_PASSWORD_LENGTH) {
+      return jsonError(
+        c,
+        400,
+        "INVALID_PASSWORD",
+        `Passcode must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters.`,
+      );
+    }
+    if (newPassword !== confirmPassword) {
+      return jsonError(c, 400, "PASSWORD_MISMATCH", "New passcodes do not match.");
+    }
+    try {
+      await store.changePassword(currentPassword, newPassword);
+    } catch (err) {
+      if (err instanceof PasswordStoreError && err.code === "WRONG_CURRENT_PASSWORD") {
+        runtime.authManager.recordLoginFailure(clientIp);
+        return jsonError(c, 401, "WRONG_CURRENT_PASSWORD", err.message);
+      }
+      if (err instanceof PasswordStoreError && err.code === "PASSWORD_NOT_SET") {
+        return jsonError(c, 409, "PASSWORD_NOT_SET", err.message);
+      }
+      if (err instanceof PasswordStoreError) {
+        return jsonError(c, 400, err.code, err.message);
+      }
+      throw err;
+    }
+    runtime.authManager.clearLoginFailures(clientIp);
     c.header("Cache-Control", "no-store");
     return c.json({ ok: true });
   });

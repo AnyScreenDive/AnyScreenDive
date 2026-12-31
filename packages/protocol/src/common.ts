@@ -191,10 +191,28 @@ export const CoreEndpointInfoSchema = z.object({
 });
 export type CoreEndpointInfo = z.infer<typeof CoreEndpointInfoSchema>;
 
-export const AuthSessionRequestSchema = z.object({
-  token: z.string().min(1),
-});
+export const AuthSessionRequestSchema = z
+  .object({
+    password: z.string().min(1).optional(),
+    token: z.string().min(1).optional(),
+  })
+  .refine((v) => Boolean(v.password || v.token), {
+    message: "Either password or token is required.",
+  });
 export type AuthSessionRequest = z.infer<typeof AuthSessionRequestSchema>;
+
+export const SetupPasswordRequestSchema = z.object({
+  password: z.string(),
+  confirmPassword: z.string(),
+});
+export type SetupPasswordRequest = z.infer<typeof SetupPasswordRequestSchema>;
+
+export const ChangePasswordRequestSchema = z.object({
+  currentPassword: z.string(),
+  newPassword: z.string(),
+  confirmPassword: z.string(),
+});
+export type ChangePasswordRequest = z.infer<typeof ChangePasswordRequestSchema>;
 
 export const AuthStatusResponseSchema = z.object({
   ok: z.literal(true),
@@ -203,6 +221,9 @@ export const AuthStatusResponseSchema = z.object({
   tlsTier: TlsTierSchema,
   caAvailable: z.boolean(),
   caCertUrl: z.string().nullable(),
+  caFingerprintSha256: z.string().nullable().optional(),
+  passwordConfigured: z.boolean().optional(),
+  setupRequired: z.boolean().optional(),
 });
 export type AuthStatusResponse = z.infer<typeof AuthStatusResponseSchema>;
 

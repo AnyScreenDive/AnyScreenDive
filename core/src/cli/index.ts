@@ -17,6 +17,7 @@ import {
   type CliContext,
   type CliExitCode,
 } from "./cli-io.ts";
+import { runAuthCommand } from "./commands/auth.ts";
 import { runBrowserCommand } from "./commands/browser.ts";
 import { runDevicesCommand } from "./commands/devices.ts";
 import { runDoctorCommand } from "./commands/doctor.ts";
@@ -77,6 +78,7 @@ export const SUPPORTED_CLI_FLAGS = [
   "--acme-dns-hook",
   "--allow-insecure-http",
   "--secure-cookie",
+  "--password",
   "--print-token",
   "--print-url",
   "--json",
@@ -107,6 +109,7 @@ function formatHelp(bin: string, version: string): string {
     "  plugins   list | register | remove",
     "  browser   install [--with-deps] [--force]",
     "  serve     Start Core daemon (supports --remote auto-HTTPS / ACME)",
+    "  auth      set-password | reset-password",
     "  tls       info | trust-cmd",
     "  open      Launch the Workbench window (or --print-url)",
     "  status    Show Core daemon status",
@@ -200,6 +203,9 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
         return EXIT_OK;
       case "serve":
         await runServeCommand(rest, ctx);
+        return EXIT_OK;
+      case "auth":
+        await runAuthCommand(rest, ctx);
         return EXIT_OK;
       case "tls":
         await runTlsCommand(rest, ctx);

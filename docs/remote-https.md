@@ -144,12 +144,22 @@ When using Tier 4, download the public CA certificate from `https://<server-host
 
 The exact platform commands with your current CA path are always available via `anyscreendive tls trust-cmd`.
 
-## 4. Browser Authentication
+## 4. First-Run HTTP `/setup` & Browser Authentication
 
-Remote servers keep default-deny Bearer/Cookie auth enabled:
+In `local-ca` mode, plaintext HTTP on the same multiplexed port offers a frictionless first-run flow:
 
-- Use the short-lived (300 s) bootstrap link printed by `serve` or `open --print-url`.
-- Or open `https://<server-host>:<port>` directly in a browser and sign in via the token login screen (`POST /api/v1/auth/session`, rate-limited to 10 failed attempts per minute per IP, issuing an `HttpOnly; SameSite=Strict; Secure` cookie).
+- `GET /` redirects (`302 Found`) to `/setup`.
+- `GET /setup` serves a zero-dependency dual-tab onboarding guide (auto-detects `zh-CN`/`en` and light/dark, and auto-redirects to `https://` once the browser trusts the CA unless `?stay=1` is passed):
+  - **Trust Certificate** (default): download `ca.crt`, view/copy SHA-256 fingerprint, copy per-OS trust commands fetching `http://<host>:<port>/tls/ca.crt`, and probe HTTPS trust live.
+  - **Open Directly**: inline SVG walkthrough replicating Chrome's certificate warning page with the real `<host>` and **① Advanced → ② Proceed** highlights.
+- `GET /tls/ca.crt` serves the public Root CA PEM directly over plaintext HTTP (`Content-Disposition: attachment`).
+- All other plaintext paths return `308 Permanent Redirect` to `https://`. Tiers `acme`, `custom`, and `tailscale` keep full `308 -> https://`.
+
+Remote servers keep default-deny auth enabled:
+
+- Pass `--password <pw>` (or `ANYSCREENDIVE_PASSWORD`) to pre-configure a passcode, or simply open `https://<server-host>:<port>` on first run to create a passcode (`>= 6` characters, persisted as a salted `scrypt` hash in `<configDir>/remote-auth.json`, `0o600`). Once configured, `POST /api/v1/auth/setup-password` locks permanently (`409 PASSWORD_ALREADY_SET`).
+- Manage the passcode from the host anytime with `anyscreendive auth set-password` or `anyscreendive auth reset-password`, or change it inside **Settings → Access / Remote Access Passcode**.
+- Machine automation continues using Bearer tokens (`app-control.json`) and one-time bootstrap links (300 s) printed by `serve` or `open --print-url`. `POST /api/v1/auth/session` accepts either `{ password }` or `{ token }` (rate-limited to 10 failed attempts per minute per IP, issuing an `HttpOnly; SameSite=Strict; Secure` cookie).
 
 ## 5. `systemd --user` Service Setup
 

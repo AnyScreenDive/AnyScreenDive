@@ -772,6 +772,8 @@ test("startCoreServer TLS mux: 308 redirect, Host 403, /tls/ca.crt, auth/session
       caAvailable: true,
       caCertUrl: "/tls/ca.crt",
       caFingerprintSha256: computeCertSha256Fingerprint(caPem),
+      passwordConfigured: false,
+      setupRequired: false,
     });
 
     const loginOk = await undiciFetch(`${originUrl}/api/v1/auth/session`, {

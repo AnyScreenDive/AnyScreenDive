@@ -61,6 +61,7 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
       "acme-dns-hook": { type: "string" },
       "allow-insecure-http": { type: "boolean", default: false },
       "secure-cookie": { type: "boolean", default: false },
+      password: { type: "string" },
       "print-token": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
@@ -94,6 +95,9 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
     ...(parsed.values["acme-dns-hook"]?.trim() ? { acmeDnsHook: parsed.values["acme-dns-hook"].trim() } : {}),
     ...(parsed.values["allow-insecure-http"] ? { allowInsecureHttp: true } : {}),
     ...(parsed.values["secure-cookie"] ? { secureCookie: true } : {}),
+    ...(parsed.values.password !== undefined && parsed.values.password.length > 0
+      ? { initialPassword: parsed.values.password }
+      : {}),
     ...(asJson
       ? {
           logger: {
@@ -116,6 +120,9 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
   const ticket = handle.authManager.issueBootstrapTicket("/", 300_000);
   const bootstrapUrl = `${primaryUrl}/auth/bootstrap?ticket=${encodeURIComponent(ticket.ticket)}`;
   const caCertUrl = handle.endpointInfo.caCertPath ? `${primaryUrl}/tls/ca.crt` : null;
+  const setupUrl = handle.setupUrl;
+  const passwordConfigured = handle.passwordStore.isConfigured();
+  const setupRequired = (remote || !/^(127\.0\.0\.1|localhost|\[?::1\]?)$/i.test(handle.bindHost)) && !passwordConfigured;
 
   const payload = {
     ok: true,
@@ -127,6 +134,9 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
     urls,
     bootstrapUrl,
     bootstrapExpiresAt: ticket.expiresAt,
+    passwordConfigured,
+    setupRequired,
+    ...(setupUrl ? { setupUrl } : {}),
     ...(caCertUrl ? { caCertUrl, caCertPath: handle.endpointInfo.caCertPath } : {}),
     ...(showToken ? { token: handle.token } : {}),
   };
@@ -134,6 +144,7 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
   emitResult(ctx, asJson, payload, () => {
     const lines = [
       `AnyScreenDive Core listening (pid=${process.pid}, port=${handle.port}, tlsTier=${tlsTier})`,
+      ...(setupUrl ? [`  Setup Guide (HTTP): ${setupUrl}`] : []),
       ...urls.map((u) => `  URL: ${u}`),
       `  Bootstrap (300s): ${bootstrapUrl}`,
     ];

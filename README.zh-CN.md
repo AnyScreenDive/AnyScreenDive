@@ -111,16 +111,17 @@ bash scripts/setup-linux.sh --install-browser
 bash scripts/setup-linux.sh --print-systemd
 ```
 
-在远端 Linux 或无头主机上一键启用自动 HTTPS（同端口复用 HTTP `308` 跳转与 HTTPS，按 `custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` 依次回退）：
+在远端 Linux 或无头主机上一键启用自动 HTTPS（按 `custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` 依次回退）：
 
 ```bash
 anyscreendive serve --remote
+anyscreendive auth reset-password
 anyscreendive tls info
 anyscreendive tls trust-cmd
 anyscreendive open --print-url
 ```
 
-`install.sh` 支持 `--dir`、`--branch`、`--repo-url`、`--no-browser`、`--remote` 与 `--dev`。无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存；Android `scrcpy-server` 下载支持 `SCRCPY_SERVER_PATH` 离线覆盖与 `ANYSCREENDIVE_SCRCPY_MIRROR_URL` 镜像回退。Cloudflare DNS-01、`systemd --user` 配置与带 SHA-256 指纹校验的 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
+在 `local-ca` 模式下，直接访问 `http://<host>:<port>` 会自动跳转至内置双 Tab `/setup` 安全引导页（支持一键下载 `ca.crt` + SHA-256 校验，或内联 SVG 图示直接前往）。首次打开 HTTPS 工作台会提示设置远程访问口令（至少 6 位，加盐 `scrypt` 持久化于 `<configDir>/remote-auth.json`；忘记口令可在宿主机执行 `anyscreendive auth reset-password` 重置）。`install.sh` 支持 `--dir`、`--branch`、`--repo-url`、`--no-browser`、`--remote` 与 `--dev`。无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存；Android `scrcpy-server` 下载支持 `SCRCPY_SERVER_PATH` 离线覆盖与 `ANYSCREENDIVE_SCRCPY_MIRROR_URL` 镜像回退。Cloudflare DNS-01、`systemd --user` 配置与带 SHA-256 指纹校验的 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
 
 ## 常用校验命令
 

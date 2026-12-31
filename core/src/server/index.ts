@@ -34,10 +34,12 @@ import { createCoreApp, type CoreExtensionContext, type CoreExtensionHooks, type
 import { AuthCookieManager } from "./auth-cookie.ts";
 import { probeProcessStartToken } from "./child-registry.ts";
 import { acquireCoreLock } from "./instance-lock.ts";
+import { PasswordStore } from "./password-store.ts";
 import { CoreRuntime } from "./runtime-wiring.ts";
 import { EventLoopMonitor, IdleWatchdog } from "./sleep-watchdog.ts";
 import {
   collectLocalLanIps,
+  computeCertSha256Fingerprint,
   createMultiplexedTlsServer,
   resolveTlsMode,
   resolveTlsRuntime,
@@ -65,6 +67,7 @@ export interface StartCoreServerOptions {
   readonly acmeDnsProvider?: AcmeDnsProvider;
   readonly acmeDnsHook?: string;
   readonly secureCookie?: boolean;
+  readonly initialPassword?: string;
   readonly token?: string;
   readonly channel?: BuildChannel;
   readonly paths?: CorePaths;
@@ -94,6 +97,8 @@ export interface CoreServerHandle {
   readonly protocol: "http" | "https";
   readonly tlsTier: TlsTier;
   readonly caCertPath: string | null;
+  readonly setupUrl: string | null;
+  readonly passwordStore: PasswordStore;
   readonly publicUrls: string[];
   readonly baseUrl: string;
   readonly token: string;
@@ -282,6 +287,13 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   ];
 
   const settingsStore = new SettingsStore(paths.settingsFile);
+  const passwordStore = new PasswordStore(paths.configRoot);
+  await passwordStore.load();
+  if (options.initialPassword !== undefined && options.initialPassword.length > 0) {
+    await passwordStore.setPasswordForce(options.initialPassword);
+  }
+  const isRemoteMode = Boolean(options.remote) || !isLoopbackHostname(bindHost);
+  const caFingerprintSha256 = tlsRuntime.caCertPem ? computeCertSha256Fingerprint(tlsRuntime.caCertPem) : null;
   const authManager = new AuthCookieManager({
     token,
     bindHost,
@@ -405,6 +417,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
       staticDirs,
       compatTokenHeader,
       extContext,
+      passwordStore,
+      isRemoteMode: () => isRemoteMode,
       getCapabilities: () => runtime.getCapabilities(),
       getActiveTasks: () => runtime.getActiveTaskCount(),
       getActiveLeases: () => runtime.getActiveLeaseCount(),
@@ -438,6 +452,9 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
         requestHandler: getRequestListener(app.fetch),
         wsHub,
         isAllowedHost: (host) => authManager.isAllowedHost(host),
+        tlsTier: tlsRuntime.tier,
+        caCertPem: tlsRuntime.caCertPem,
+        caFingerprintSha256,
       });
       boundPort = await muxServer.listen(preferredPort, bindHost);
     } else {
@@ -464,6 +481,17 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     publicHost: options.publicHost,
   });
   const baseUrl = publicUrls[0] ?? `${protocol}://${formatLoopbackHost(bindHost)}:${boundPort}`;
+  const setupUrl =
+    tlsRuntime.tier === "local-ca"
+      ? (() => {
+          try {
+            const u = new URL(baseUrl);
+            return `http://${u.host}/setup`;
+          } catch {
+            return `http://${formatLoopbackHost(bindHost)}:${boundPort}/setup`;
+          }
+        })()
+      : null;
   let endpointInfo: CoreEndpointInfo = {
     pid: process.pid,
     port: boundPort,
@@ -551,6 +579,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     protocol,
     tlsTier: tlsRuntime.tier,
     caCertPath: tlsRuntime.caCertPath,
+    setupUrl,
+    passwordStore,
     publicUrls,
     baseUrl,
     token,
@@ -594,6 +624,7 @@ export function readEnvTlsOptions(options: StartCoreServerOptions): StartCoreSer
     acmeIp: options.acmeIp ?? (env.ANYSCREENDIVE_ACME_IP?.trim() || undefined),
     acmeDnsProvider,
     acmeDnsHook: options.acmeDnsHook ?? (env.ANYSCREENDIVE_ACME_DNS_HOOK?.trim() || undefined),
+    initialPassword: options.initialPassword ?? (env.ANYSCREENDIVE_PASSWORD || undefined),
   };
 }
 

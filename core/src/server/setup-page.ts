@@ -1,0 +1,630 @@
+/**
+ * Self-contained, zero-external-dependency plaintext HTTP `/setup` onboarding page
+ * served exclusively when `tlsTier === "local-ca"`. Reusable by downstream brands
+ * via `brandName` and `certFileName`.
+ */
+
+export type SetupPageLang = "zh-CN" | "en";
+
+export interface LocalCaSetupPageOptions {
+  /** Bare host or bracketed IPv6 literal (e.g. `198.51.100.5` or `[::1]`). */
+  readonly host: string;
+  /** Listening port on this host. */
+  readonly port: number;
+  /** Colon-separated or hex SHA-256 fingerprint of the local Root CA cert. */
+  readonly caFingerprintSha256?: string | null;
+  /** Display product name (defaults to `AnyScreenDive`). */
+  readonly brandName?: string;
+  /** Downloaded CA certificate filename (defaults to `anyscreendive-ca.crt`). */
+  readonly certFileName?: string;
+  /** Optional initial locale override (auto-detected from Accept-Language / browser otherwise). */
+  readonly initialLang?: SetupPageLang;
+  /** Raw `Accept-Language` header used for flicker-free initial SSR language selection. */
+  readonly acceptLanguage?: string;
+}
+
+export function extractSetupHostAndPort(hostHeader: string, fallbackPort: number): { host: string; port: number } {
+  const trimmed = hostHeader.trim();
+  const ipv6Match = /^(\[[^\]]+\])(?::(\d+))?$/.exec(trimmed);
+  if (ipv6Match) {
+    const parsedPort = ipv6Match[2] ? Number.parseInt(ipv6Match[2], 10) : fallbackPort;
+    return {
+      host: ipv6Match[1]!,
+      port: Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : fallbackPort,
+    };
+  }
+  const colonIdx = trimmed.lastIndexOf(":");
+  if (colonIdx > 0 && /^\d+$/.test(trimmed.slice(colonIdx + 1))) {
+    const parsedPort = Number.parseInt(trimmed.slice(colonIdx + 1), 10);
+    return {
+      host: trimmed.slice(0, colonIdx),
+      port: Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : fallbackPort,
+    };
+  }
+  return { host: trimmed, port: fallbackPort };
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
+}
+
+function sanitizeCertFileName(raw: string | undefined): string {
+  const base = (raw ?? "anyscreendive-ca.crt").trim().replace(/[^A-Za-z0-9._-]/g, "");
+  return base.length > 0 ? base : "anyscreendive-ca.crt";
+}
+
+function normalizeFingerprint(raw: string | null | undefined): { display: string; hex: string } {
+  const hex = (raw ?? "").replace(/[:\s]/g, "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) return { display: (raw ?? "").trim(), hex: "" };
+  const display = hex.match(/.{2}/g)?.join(":").toUpperCase() ?? hex.toUpperCase();
+  return { display, hex };
+}
+
+function resolveInitialLang(opts: LocalCaSetupPageOptions): SetupPageLang {
+  if (opts.initialLang === "zh-CN" || opts.initialLang === "en") return opts.initialLang;
+  if (opts.acceptLanguage && /\bzh\b/i.test(opts.acceptLanguage)) return "zh-CN";
+  return "en";
+}
+
+function buildTrustCommands(
+  httpOrigin: string,
+  certFileName: string,
+  fpHex: string,
+): { macos: string; windows: string; linux: string } {
+  const caUrl = `${httpOrigin}/tls/ca.crt`;
+  const hasFp = /^[0-9a-f]{64}$/.test(fpHex);
+  const macCheck = hasFp ? ` && echo '${fpHex}  '"$TMP" | shasum -a 256 -c -` : "";
+  const linuxCheck = hasFp ? ` && echo '${fpHex}  '"$TMP" | sha256sum -c -` : "";
+  const winCheck = hasFp
+    ? `; if ((Get-FileHash $p -Algorithm SHA256).Hash -ine '${fpHex}') { Remove-Item $p; throw 'SHA-256 mismatch' }`
+    : "";
+  return {
+    macos: `TMP=$(mktemp) && curl -fsSL '${caUrl}' -o "$TMP"${macCheck} && sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$TMP"; rm -f "$TMP"`,
+    linux: `TMP=$(mktemp) && curl -fsSL '${caUrl}' -o "$TMP"${linuxCheck} && sudo install -m 0644 "$TMP" /usr/local/share/ca-certificates/${certFileName} && sudo update-ca-certificates; rm -f "$TMP"`,
+    windows: `$p="$env:TEMP\\${certFileName}"; curl.exe -fsSL '${caUrl}' -o $p${winCheck}; certutil -addstore -user Root $p; Remove-Item $p`,
+  };
+}
+
+function renderChromeWarningSvg(host: string, port: number, lang: SetupPageLang): string {
+  const isZh = lang === "zh-CN";
+  const hostDisplay = escapeHtml(host);
+  const hostWithPort = escapeHtml(`${host}:${port}`);
+  const tNotSecure = isZh ? "不安全" : "Not secure";
+  const tTitle = isZh ? "您的连接不是私密连接" : "Your connection is not private";
+  const tBody1 = isZh
+    ? `攻击者可能会试图从 ${hostDisplay} 窃取您的信息`
+    : `Attackers might be trying to steal your information from ${hostDisplay}`;
+  const tBody2 = isZh
+    ? "（例如：密码、通讯内容或信用卡信息）。"
+    : "(for example, passwords, messages, or credit cards).";
+  const tHide = isZh ? "高级 / 隐藏详情" : "Advanced / Hide";
+  const tBack = isZh ? "返回安全连接" : "Back to safety";
+  const tExplain1 = isZh
+    ? `此服务器无法证明它是 ${hostDisplay}；您计算机的操作系统`
+    : `This server could not prove that it is ${hostDisplay};`;
+  const tExplain2 = isZh
+    ? "不信任它的安全证书。这可能是配置问题或本地签发证书。"
+    : "its security certificate is not trusted by your operating system.";
+  const tProceed = isZh ? `继续前往 ${hostDisplay}（不安全）` : `Proceed to ${hostDisplay} (unsafe)`;
+  const tStep1 = isZh ? "1" : "1";
+  const tStep2 = isZh ? "2" : "2";
+  const tBtnLabelW = isZh ? 114 : 118;
+  const tProceedW = Math.min(390, Math.max(198, tProceed.length * 8.6 + 26));
+
+  return `<svg id="chromeWarnSvg" viewBox="0 0 640 378" width="100%" role="img" aria-label="${escapeHtml(tTitle)}" xmlns="http://www.w3.org/2000/svg">
+  <rect x="1" y="1" width="638" height="376" rx="12" fill="var(--svg-bg)" stroke="var(--svg-border)" stroke-width="1.5"/>
+  <rect x="1.5" y="1.5" width="637" height="44" rx="11" fill="var(--svg-bar)"/>
+  <rect x="1.5" y="34" width="637" height="12" fill="var(--svg-bar)"/>
+  <line x1="1.5" y1="46" x2="638.5" y2="46" stroke="var(--svg-border)" stroke-width="1"/>
+  <circle cx="22" cy="23" r="5" fill="#ff5f57"/>
+  <circle cx="38" cy="23" r="5" fill="#febc2e"/>
+  <circle cx="54" cy="23" r="5" fill="#28c840"/>
+  <rect x="78" y="10" width="536" height="26" rx="13" fill="var(--svg-url-bg)" stroke="var(--svg-border)" stroke-width="1"/>
+  <path d="M98 18 L104 28 L92 28 Z" fill="none" stroke="var(--svg-err)" stroke-width="1.35" stroke-linejoin="round"/>
+  <line x1="98" y1="21.5" x2="98" y2="24.5" stroke="var(--svg-err)" stroke-width="1.35" stroke-linecap="round"/>
+  <text id="svgAddrLabel" x="110" y="27" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="11.5" font-weight="500" fill="var(--svg-err)">${tNotSecure}</text>
+  <line x1="158" y1="16" x2="158" y2="30" stroke="var(--svg-border)" stroke-width="1"/>
+  <text id="svgAddrUrl" x="168" y="27" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="var(--svg-muted)">https://${hostWithPort}/</text>
+  <g transform="translate(88,78)">
+    <path d="M22 4 L41 37 L3 37 Z" fill="var(--svg-tri-fill)" stroke="var(--svg-tri-stroke)" stroke-width="2" stroke-linejoin="round"/>
+    <line x1="22" y1="15" x2="22" y2="26" stroke="var(--svg-tri-fg)" stroke-width="2.6" stroke-linecap="round"/>
+    <circle cx="22" cy="31.5" r="1.7" fill="var(--svg-tri-fg)"/>
+    <text id="svgHeading" x="0" y="72" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="21" font-weight="600" fill="var(--svg-text)">${escapeHtml(tTitle)}</text>
+    <text id="svgBody1" x="0" y="96" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12.5" fill="var(--svg-muted)">${escapeHtml(tBody1)}</text>
+    <text id="svgBody2" x="0" y="114" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12.5" fill="var(--svg-muted)">${escapeHtml(tBody2)}</text>
+    <text x="0" y="136" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="var(--svg-faint)">NET::ERR_CERT_AUTHORITY_INVALID</text>
+    <rect x="-4" y="150" width="${tBtnLabelW + 8}" height="38" rx="9" fill="var(--svg-hl-bg)" stroke="#ef4444" stroke-width="2" stroke-dasharray="4 2"/>
+    <rect id="svgAdvRect" x="0" y="154" width="${tBtnLabelW}" height="30" rx="15" fill="var(--svg-bg)" stroke="var(--svg-btn-border)" stroke-width="1"/>
+    <text id="svgAdvText" x="${tBtnLabelW / 2}" y="173.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12" font-weight="500" fill="var(--svg-blue)">${escapeHtml(tHide)}</text>
+    <circle cx="-16" cy="169" r="11" fill="#ef4444"/>
+    <text x="-16" y="173.5" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="12" font-weight="700" fill="#ffffff">${tStep1}</text>
+    <rect x="334" y="154" width="124" height="30" rx="15" fill="#1a73e8"/>
+    <text id="svgBackText" x="396" y="173.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12" font-weight="500" fill="#ffffff">${escapeHtml(tBack)}</text>
+    <line x1="0" y1="201" x2="458" y2="201" stroke="var(--svg-border)" stroke-width="1"/>
+    <text id="svgExplain1" x="0" y="220" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="11.5" fill="var(--svg-muted)">${escapeHtml(tExplain1)}</text>
+    <text id="svgExplain2" x="0" y="236" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="11.5" fill="var(--svg-muted)">${escapeHtml(tExplain2)}</text>
+    <rect id="svgProceedHl" x="-4" y="246" width="${tProceedW}" height="34" rx="8" fill="var(--svg-hl-bg)" stroke="#ef4444" stroke-width="2" stroke-dasharray="4 2"/>
+    <text id="svgProceedText" x="4" y="267.5" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif" font-size="12.5" font-weight="600" text-decoration="underline" fill="var(--svg-blue)">${escapeHtml(tProceed)}</text>
+    <circle cx="-16" cy="263" r="11" fill="#ef4444"/>
+    <text x="-16" y="267.5" text-anchor="middle" font-family="-apple-system, sans-serif" font-size="12" font-weight="700" fill="#ffffff">${tStep2}</text>
+  </g>
+</svg>`;
+}
+
+export function renderLocalCaSetupHtml(opts: LocalCaSetupPageOptions): string {
+  const brandName = (opts.brandName ?? "AnyScreenDive").trim() || "AnyScreenDive";
+  const certFileName = sanitizeCertFileName(opts.certFileName);
+  const host = opts.host.trim();
+  const port = opts.port;
+  const hostPort = `${host}:${port}`;
+  const httpOrigin = `http://${hostPort}`;
+  const httpsOrigin = `https://${hostPort}`;
+  const httpsUrl = `${httpsOrigin}/`;
+  const lang = resolveInitialLang(opts);
+  const isZh = lang === "zh-CN";
+  const fp = normalizeFingerprint(opts.caFingerprintSha256);
+  const commands = buildTrustCommands(httpOrigin, certFileName, fp.hex);
+
+  const clientData = safeJsonForScript({
+    host,
+    port,
+    httpOrigin,
+    httpsOrigin,
+    httpsUrl,
+    certFileName,
+    brandName,
+    initialLang: lang,
+    fpDisplay: fp.display,
+    commands,
+  });
+
+  const t = isZh
+    ? {
+        title: `${brandName} · 安全连接引导`,
+        heading: `连接到 ${brandName}`,
+        subtitle: "检测到本地签发证书。安装一次根证书消除警告，或直接前往工作台。",
+        tabTrust: "信任证书",
+        tabDirect: "直接打开",
+        trustDesc: "安装一次本地根证书，之后访问不再出现浏览器安全警告。",
+        directDesc: "免装证书，点击进入后按下方图示在浏览器警告页点「高级 → 继续前往」即可。",
+        downloadBtn: `下载根证书 (${certFileName})`,
+        fpLabel: "CA SHA-256 指纹",
+        copyBtn: "复制",
+        cmdLabel: "一键安装并校验命令",
+        checkBtn: "检测并进入 HTTPS 工作台",
+        openBtn: "前往 HTTPS 工作台 →",
+        stayHint: "已通过自动跳转保护停留在引导页。",
+        step1Label: "点击「高级」展开详情",
+        step2Label: `点击「继续前往 ${host}（不安全）」`,
+        langToggle: "EN",
+      }
+    : {
+        title: `${brandName} · HTTPS Setup Guide`,
+        heading: `Connect to ${brandName}`,
+        subtitle: "This server uses a local Root CA certificate. Trust it once or continue directly.",
+        tabTrust: "Trust Certificate",
+        tabDirect: "Open Directly",
+        trustDesc: "Install the local root certificate once to remove browser security warnings.",
+        directDesc: "Skip installation and click Advanced → Proceed on the browser warning shown below.",
+        downloadBtn: `Download Root CA (${certFileName})`,
+        fpLabel: "CA SHA-256 Fingerprint",
+        copyBtn: "Copy",
+        cmdLabel: "Install & verify command",
+        checkBtn: "Check & Enter HTTPS Workbench",
+        openBtn: "Go to HTTPS Workbench →",
+        stayHint: "Auto-redirect paused for this view.",
+        step1Label: "Click Advanced to show details",
+        step2Label: `Click Proceed to ${host} (unsafe)`,
+        langToggle: "中文",
+      };
+
+  return `<!doctype html>
+<html lang="${lang}">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>${escapeHtml(t.title)}</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f5f5f7;
+  --card: rgba(255, 255, 255, 0.88);
+  --subtle: rgba(118, 118, 128, 0.1);
+  --border: rgba(60, 60, 67, 0.14);
+  --text: #1d1d1f;
+  --muted: #5e5e66;
+  --faint: #86868b;
+  --accent: #0071e3;
+  --accent-hover: #0077ed;
+  --green: #248a3d;
+  --amber: #9a6700;
+  --amber-bg: rgba(245, 158, 11, 0.12);
+  --shadow: 0 20px 50px rgba(0, 0, 0, 0.08), 0 2px 8px rgba(0, 0, 0, 0.04);
+  --spec: rgba(255, 255, 255, 0.9);
+  --svg-bg: #ffffff;
+  --svg-bar: #f1f3f4;
+  --svg-url-bg: #e8eaed;
+  --svg-border: #dadce0;
+  --svg-text: #202124;
+  --svg-muted: #5f6368;
+  --svg-faint: #80868b;
+  --svg-err: #c5221f;
+  --svg-blue: #1a73e8;
+  --svg-btn-border: #dadce0;
+  --svg-tri-fill: #fce8e6;
+  --svg-tri-stroke: #c5221f;
+  --svg-tri-fg: #c5221f;
+  --svg-hl-bg: rgba(239, 68, 68, 0.07);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f0f12;
+    --card: rgba(28, 28, 32, 0.88);
+    --subtle: rgba(142, 142, 147, 0.18);
+    --border: rgba(235, 235, 245, 0.14);
+    --text: #f5f5f7;
+    --muted: #aeaeb2;
+    --faint: #7e7e86;
+    --accent: #0a84ff;
+    --accent-hover: #2997ff;
+    --green: #30d158;
+    --amber: #ffd60a;
+    --amber-bg: rgba(255, 214, 10, 0.12);
+    --shadow: 0 24px 64px rgba(0, 0, 0, 0.52);
+    --spec: rgba(255, 255, 255, 0.1);
+    --svg-bg: #202124;
+    --svg-bar: #292a2d;
+    --svg-url-bg: #35363a;
+    --svg-border: #3c4043;
+    --svg-text: #e8eaed;
+    --svg-muted: #9aa0a6;
+    --svg-faint: #80868b;
+    --svg-err: #f28b82;
+    --svg-blue: #8ab4f8;
+    --svg-btn-border: #5f6368;
+    --svg-tri-fill: #3c2626;
+    --svg-tri-stroke: #f28b82;
+    --svg-tri-fg: #f28b82;
+    --svg-hl-bg: rgba(239, 68, 68, 0.12);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; min-height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
+body { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 28px 18px 40px; }
+.topbar { width: 100%; max-width: 720px; display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
+.logo { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(145deg, #1d1d1f, #3a3a42); display: inline-flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,0.18); }
+.lang-btn { appearance: none; border: 0.75px solid var(--border); background: var(--card); color: var(--text); border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 500; cursor: pointer; backdrop-filter: blur(18px); }
+.lang-btn:active { transform: scale(0.97); }
+.card { width: 100%; max-width: 720px; background: var(--card); backdrop-filter: blur(22px) saturate(180%); border: 0.75px solid var(--border); border-radius: 20px; padding: 28px; box-shadow: inset 0 0.5px 0 var(--spec), var(--shadow); }
+h1 { margin: 0 0 6px; font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -0.025em; }
+.subtitle { margin: 0 0 18px; font-size: 14px; line-height: 1.5; color: var(--muted); }
+.host-pill { display: inline-flex; align-items: center; gap: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); background: var(--subtle); padding: 4px 10px; border-radius: 999px; margin-bottom: 14px; }
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--subtle); padding: 4px; border-radius: 12px; margin-bottom: 20px; }
+.tab { appearance: none; border: 0; background: transparent; color: var(--muted); font-size: 13.5px; font-weight: 550; padding: 9px 12px; border-radius: 9px; cursor: pointer; transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease; }
+.tab.active { background: var(--svg-bg); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+.panel { display: none; flex-direction: column; gap: 16px; }
+.panel.active { display: flex; }
+.desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--muted); }
+.primary-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 0; text-decoration: none; background: var(--accent); color: #fff; font-size: 14px; font-weight: 580; padding: 11px 18px; border-radius: 11px; cursor: pointer; transition: background 0.15s ease, transform 0.12s ease; }
+.primary-btn:hover { background: var(--accent-hover); }
+.primary-btn:active { transform: scale(0.98); }
+.primary-btn:disabled { opacity: 0.65; cursor: wait; }
+.secondary-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 0.75px solid var(--border); background: var(--svg-bg); color: var(--text); font-size: 13.5px; font-weight: 550; padding: 10px 16px; border-radius: 11px; cursor: pointer; transition: transform 0.12s ease; }
+.secondary-btn:active { transform: scale(0.98); }
+.os-row { display: inline-flex; gap: 4px; background: var(--subtle); padding: 3px; border-radius: 9px; width: fit-content; }
+.os-btn { appearance: none; border: 0; background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 550; padding: 5px 12px; border-radius: 7px; cursor: pointer; }
+.os-btn.active { background: var(--svg-bg); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+.box { background: var(--subtle); border: 0.75px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.box-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 580; color: var(--muted); }
+.copy-btn { appearance: none; border: 0.75px solid var(--border); background: var(--svg-bg); color: var(--text); border-radius: 7px; padding: 3px 10px; font-size: 11.5px; font-weight: 550; cursor: pointer; }
+.copy-btn.ok { color: var(--green); border-color: var(--green); }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; word-break: normal; white-space: pre-wrap; color: var(--text); user-select: all; }
+#fpCode { font-size: 11px; letter-spacing: 0.01em; }
+.status-msg { font-size: 12.5px; line-height: 1.5; padding: 9px 12px; border-radius: 10px; background: var(--amber-bg); color: var(--amber); display: none; }
+.status-msg.show { display: block; }
+.status-msg.ok { background: rgba(48, 209, 88, 0.14); color: var(--green); }
+.svg-wrap { border-radius: 12px; overflow: hidden; }
+.svg-wrap svg { display: block; width: 100%; height: auto; }
+.steps { display: flex; flex-wrap: wrap; gap: 12px 20px; font-size: 12.5px; color: var(--muted); }
+.step { display: inline-flex; align-items: center; gap: 7px; }
+.dot { width: 20px; height: 20px; border-radius: 999px; background: #ef4444; color: #fff; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.foot { margin-top: 14px; font-size: 12px; color: var(--faint); text-align: center; }
+@media (max-width: 520px) {
+  .card { padding: 20px 16px; border-radius: 16px; }
+  h1 { font-size: 20px; }
+  .actions > * { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M5 6.5L19 11L12.5 13L10 19.5L5 6.5Z" fill="#38bdf8"/></svg>
+    </span>
+    <span>${escapeHtml(brandName)}</span>
+  </div>
+  <button type="button" class="lang-btn" id="langBtn">${escapeHtml(t.langToggle)}</button>
+</div>
+<main class="card">
+  <div class="host-pill"><span>HTTPS</span><span>${escapeHtml(hostPort)}</span></div>
+  <h1 id="pageHeading">${escapeHtml(t.heading)}</h1>
+  <p class="subtitle" id="pageSubtitle">${escapeHtml(t.subtitle)}</p>
+
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="trust" id="tabTrust">${escapeHtml(t.tabTrust)}</button>
+    <button type="button" class="tab" role="tab" aria-selected="false" data-tab="direct" id="tabDirect">${escapeHtml(t.tabDirect)}</button>
+  </div>
+
+  <section class="panel active" id="panelTrust" role="tabpanel">
+    <p class="desc" id="trustDesc">${escapeHtml(t.trustDesc)}</p>
+    <div class="actions">
+      <a class="primary-btn" id="downloadBtn" href="/tls/ca.crt" download="${escapeHtml(certFileName)}">↓ ${escapeHtml(t.downloadBtn)}</a>
+      <button type="button" class="secondary-btn" id="checkBtn">${escapeHtml(t.checkBtn)}</button>
+    </div>
+    <div class="status-msg" id="probeStatus" role="status"></div>
+    <div class="os-row" role="group" aria-label="Operating system">
+      <button type="button" class="os-btn" data-os="macos">macOS</button>
+      <button type="button" class="os-btn" data-os="windows">Windows</button>
+      <button type="button" class="os-btn" data-os="linux">Linux</button>
+    </div>
+    ${fp.display ? `<div class="box">
+      <div class="box-head">
+        <span id="fpLabel">${escapeHtml(t.fpLabel)}</span>
+        <button type="button" class="copy-btn" id="copyFpBtn">${escapeHtml(t.copyBtn)}</button>
+      </div>
+      <code id="fpCode">${escapeHtml(fp.display)}</code>
+    </div>` : ""}
+    <div class="box">
+      <div class="box-head">
+        <span id="cmdLabel">${escapeHtml(t.cmdLabel)}</span>
+        <button type="button" class="copy-btn" id="copyCmdBtn">${escapeHtml(t.copyBtn)}</button>
+      </div>
+      <code id="cmdCode">${escapeHtml(commands.macos)}</code>
+    </div>
+  </section>
+
+  <section class="panel" id="panelDirect" role="tabpanel">
+    <p class="desc" id="directDesc">${escapeHtml(t.directDesc)}</p>
+    <div class="svg-wrap">${renderChromeWarningSvg(host, port, lang)}</div>
+    <div class="steps">
+      <span class="step"><span class="dot">1</span><span id="step1Label">${escapeHtml(t.step1Label)}</span></span>
+      <span class="step"><span class="dot">2</span><span id="step2Label">${escapeHtml(t.step2Label)}</span></span>
+    </div>
+    <div class="actions">
+      <a class="primary-btn" id="openBtn" href="${escapeHtml(httpsUrl)}">${escapeHtml(t.openBtn)}</a>
+    </div>
+  </section>
+</main>
+<div class="foot" id="stayHint"></div>
+<script>
+(() => {
+  const DATA = ${clientData};
+  const COPY = {
+    "zh-CN": {
+      title: DATA.brandName + " · 安全连接引导",
+      heading: "连接到 " + DATA.brandName,
+      subtitle: "检测到本地签发证书。安装一次根证书消除警告，或直接前往工作台。",
+      tabTrust: "信任证书",
+      tabDirect: "直接打开",
+      trustDesc: "安装一次本地根证书，之后访问不再出现浏览器安全警告。",
+      directDesc: "免装证书，点击进入后按下方图示在浏览器警告页点「高级 → 继续前往」即可。",
+      downloadBtn: "↓ 下载根证书 (" + DATA.certFileName + ")",
+      fpLabel: "CA SHA-256 指纹",
+      copyBtn: "复制",
+      copied: "已复制",
+      cmdLabel: "一键安装并校验命令",
+      checkBtn: "检测并进入 HTTPS 工作台",
+      checking: "正在检测 HTTPS 连接…",
+      probeOk: "HTTPS 已受信任，正在跳转…",
+      probeFail: "当前浏览器尚未信任该根证书。请先完成安装并重启/刷新浏览器，或切换到「直接打开」Tab。",
+      openBtn: "前往 HTTPS 工作台 →",
+      step1Label: "点击「高级」展开详情",
+      step2Label: "点击「继续前往 " + DATA.host + "（不安全）」",
+      langToggle: "EN",
+      notSecure: "不安全",
+      svgTitle: "您的连接不是私密连接",
+      svgBody1: "攻击者可能会试图从 " + DATA.host + " 窃取您的信息",
+      svgBody2: "（例如：密码、通讯内容或信用卡信息）。",
+      svgHide: "高级 / 隐藏详情",
+      svgBack: "返回安全连接",
+      svgExplain1: "此服务器无法证明它是 " + DATA.host + "；您计算机的操作系统",
+      svgExplain2: "不信任它的安全证书。这可能是配置问题或本地签发证书。",
+      svgProceed: "继续前往 " + DATA.host + "（不安全）",
+      stayHint: "已暂停自动跳转，可随时选择方案进入。"
+    },
+    "en": {
+      title: DATA.brandName + " · HTTPS Setup Guide",
+      heading: "Connect to " + DATA.brandName,
+      subtitle: "This server uses a local Root CA certificate. Trust it once or continue directly.",
+      tabTrust: "Trust Certificate",
+      tabDirect: "Open Directly",
+      trustDesc: "Install the local root certificate once to remove browser security warnings.",
+      directDesc: "Skip installation and click Advanced → Proceed on the browser warning shown below.",
+      downloadBtn: "↓ Download Root CA (" + DATA.certFileName + ")",
+      fpLabel: "CA SHA-256 Fingerprint",
+      copyBtn: "Copy",
+      copied: "Copied",
+      cmdLabel: "Install & verify command",
+      checkBtn: "Check & Enter HTTPS Workbench",
+      checking: "Checking HTTPS trust…",
+      probeOk: "HTTPS is trusted. Redirecting…",
+      probeFail: "This browser does not trust the local CA yet. Install it and restart/refresh your browser, or switch to Open Directly.",
+      openBtn: "Go to HTTPS Workbench →",
+      step1Label: "Click Advanced to show details",
+      step2Label: "Click Proceed to " + DATA.host + " (unsafe)",
+      langToggle: "中文",
+      notSecure: "Not secure",
+      svgTitle: "Your connection is not private",
+      svgBody1: "Attackers might be trying to steal your information from " + DATA.host,
+      svgBody2: "(for example, passwords, messages, or credit cards).",
+      svgHide: "Advanced / Hide",
+      svgBack: "Back to safety",
+      svgExplain1: "This server could not prove that it is " + DATA.host + ";",
+      svgExplain2: "its security certificate is not trusted by your operating system.",
+      svgProceed: "Proceed to " + DATA.host + " (unsafe)",
+      stayHint: "Auto-redirect paused for this view."
+    }
+  };
+
+  const qs = new URLSearchParams(window.location.search);
+  const stayMode = qs.get("stay") === "1";
+  const urlLang = qs.get("lang");
+  let lang = urlLang === "zh-CN" || urlLang === "en"
+    ? urlLang
+    : (navigator.language && navigator.language.toLowerCase().startsWith("zh") ? "zh-CN" : DATA.initialLang);
+
+  const ua = (navigator.userAgent || "").toLowerCase();
+  let os = ua.includes("win") ? "windows" : (ua.includes("linux") ? "linux" : "macos");
+
+  const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+
+  const applyLang = () => {
+    const c = COPY[lang];
+    document.documentElement.lang = lang;
+    document.title = c.title;
+    setText("langBtn", c.langToggle);
+    setText("pageHeading", c.heading);
+    setText("pageSubtitle", c.subtitle);
+    setText("tabTrust", c.tabTrust);
+    setText("tabDirect", c.tabDirect);
+    setText("trustDesc", c.trustDesc);
+    setText("directDesc", c.directDesc);
+    setText("downloadBtn", c.downloadBtn);
+    setText("fpLabel", c.fpLabel);
+    setText("copyFpBtn", c.copyBtn);
+    setText("cmdLabel", c.cmdLabel);
+    setText("copyCmdBtn", c.copyBtn);
+    setText("checkBtn", c.checkBtn);
+    setText("openBtn", c.openBtn);
+    setText("step1Label", c.step1Label);
+    setText("step2Label", c.step2Label);
+    setText("svgAddrLabel", c.notSecure);
+    setText("svgHeading", c.svgTitle);
+    setText("svgBody1", c.svgBody1);
+    setText("svgBody2", c.svgBody2);
+    setText("svgAdvText", c.svgHide);
+    setText("svgBackText", c.svgBack);
+    setText("svgExplain1", c.svgExplain1);
+    setText("svgExplain2", c.svgExplain2);
+    setText("svgProceedText", c.svgProceed);
+    const hl = document.getElementById("svgProceedHl");
+    if (hl) hl.setAttribute("width", String(Math.min(390, Math.max(198, c.svgProceed.length * 8.6 + 26))));
+    setText("stayHint", stayMode ? c.stayHint : "");
+  };
+
+  const applyOs = () => {
+    document.querySelectorAll(".os-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.os === os);
+    });
+    setText("cmdCode", DATA.commands[os] || DATA.commands.macos);
+  };
+
+  const copyText = async (text, btn) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    const prev = COPY[lang].copyBtn;
+    btn.textContent = COPY[lang].copied;
+    btn.classList.add("ok");
+    setTimeout(() => { btn.textContent = prev; btn.classList.remove("ok"); }, 1400);
+  };
+
+  const probeHttps = async (manual) => {
+    const statusEl = document.getElementById("probeStatus");
+    const checkBtn = document.getElementById("checkBtn");
+    if (manual && statusEl && checkBtn) {
+      checkBtn.disabled = true;
+      checkBtn.textContent = COPY[lang].checking;
+      statusEl.className = "status-msg";
+      statusEl.textContent = "";
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    try {
+      await fetch(DATA.httpsOrigin + "/api/v1/health", { mode: "no-cors", cache: "no-store", signal: ctrl.signal });
+      if (statusEl) {
+        statusEl.textContent = COPY[lang].probeOk;
+        statusEl.className = "status-msg show ok";
+      }
+      window.location.replace(DATA.httpsUrl);
+      return true;
+    } catch {
+      if (manual && statusEl) {
+        statusEl.textContent = COPY[lang].probeFail;
+        statusEl.className = "status-msg show";
+      }
+      return false;
+    } finally {
+      clearTimeout(timer);
+      if (manual && checkBtn) {
+        checkBtn.disabled = false;
+        checkBtn.textContent = COPY[lang].checkBtn;
+      }
+    }
+  };
+
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll(".tab").forEach((t) => {
+        const active = t.dataset.tab === target;
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      document.getElementById("panelTrust").classList.toggle("active", target === "trust");
+      document.getElementById("panelDirect").classList.toggle("active", target === "direct");
+    });
+  });
+
+  document.querySelectorAll(".os-btn").forEach((btn) => {
+    btn.addEventListener("click", () => { os = btn.dataset.os; applyOs(); });
+  });
+
+  document.getElementById("langBtn").addEventListener("click", () => {
+    lang = lang === "zh-CN" ? "en" : "zh-CN";
+    applyLang();
+  });
+
+  const copyFpBtn = document.getElementById("copyFpBtn");
+  if (copyFpBtn) copyFpBtn.addEventListener("click", () => void copyText(DATA.fpDisplay, copyFpBtn));
+  const copyCmdBtn = document.getElementById("copyCmdBtn");
+  if (copyCmdBtn) copyCmdBtn.addEventListener("click", () => void copyText(DATA.commands[os] || DATA.commands.macos, copyCmdBtn));
+  document.getElementById("checkBtn").addEventListener("click", () => void probeHttps(true));
+
+  applyLang();
+  applyOs();
+  if (!stayMode) void probeHttps(false);
+})();
+</script>
+</body>
+</html>`;
+}
