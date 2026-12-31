@@ -14,6 +14,13 @@ AnyScreenDive treats every interactive screen target—USB Android phones, manag
 - **Upstream zero-diff Skydive engine**: `skydive/upstream/` tracks [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) (Apache 2.0, baseline `f64c032`) via `git subtree`; all extensions live in `skydive/skydive_ext/`.
 - **Process lifecycle & fault isolation**: Lifetime `core.lock`, `stdin` EOF parent watchdog (`ANYSCREENDIVE_PARENT_WATCHDOG=1`), per-owner orphan reconciliation, singleflight polling with bulkhead timeouts, and bounded 10s graceful shutdown.
 
+![AnyScreenDive Workbench — Live Chrome Browser](docs/assets/workbench-chrome-live.png)
+
+<p>
+  <img src="docs/assets/workbench-home.png" width="49%" alt="AnyScreenDive Devices Home" />
+  <img src="docs/assets/remote-https-setup.png" width="49%" alt="AnyScreenDive Remote HTTPS Setup Guide" />
+</p>
+
 ## Repository Layout
 
 - `packages/protocol/` — `@anyscreendive/protocol`: shared Zod schemas, TS types, and 12B/53-bit frame codecs
@@ -32,7 +39,25 @@ AnyScreenDive treats every interactive screen target—USB Android phones, manag
 
 ## Quick Start
 
-### 1. Clone, install dependencies & build all 6 packages
+### One-line install (macOS & Linux, recommended)
+
+Zero-prerequisite installer supporting **macOS (Apple Silicon & Intel)** and **Linux (x64 & arm64)** — downloads the SHA-256-verified prebuilt release archive (zero `git` required), auto-provisions Node >= 24 & Python 3.12 if missing, and installs `~/.local/bin/{anyscreendive,asd}`:
+
+```bash
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash
+```
+
+Start immediately with remote auto-HTTPS (Linux headless servers):
+
+```bash
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash -s -- --remote
+```
+
+Then run `anyscreendive open` (or `anyscreendive doctor`). Pass `--from-source` to clone & build from git instead.
+
+### Build from source
+
+#### 1. Clone, install dependencies & build all 6 packages
 
 ```bash
 git clone https://github.com/AnyScreenDive/AnyScreenDive.git
@@ -96,21 +121,19 @@ node core/dist/cli.mjs task run \
   --json
 ```
 
-## Remote Linux Auto-HTTPS
+## Remote Auto-HTTPS
 
-Zero-prerequisite one-line install on Linux (auto-provisions Node >= 24, Python 3.12 via standalone `uv`, `~/.local/bin/{anyscreendive,asd}`, Chromium + `ldd` shared-lib auto-install, and mirror selection — zero `sudo` needed for runtimes):
+Zero-prerequisite install on macOS & Linux (`install.sh` auto-provisions Node >= 24, Python 3.12 via standalone `uv`, `~/.local/bin/{anyscreendive,asd}`, and Chromium when no browser is found — zero `sudo` needed for runtimes):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash
-# Or install and immediately start remote HTTPS:
-curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash -s -- --remote
 ```
 
-From an existing clone (supports `--dev`, `--install-browser`, `--print-systemd`):
+From an existing clone (`setup-linux.sh` forwards to `setup.sh`; supports `--prebuilt`, `--dev`, `--install-browser`, `--print-systemd` on Linux):
 
 ```bash
-bash scripts/setup-linux.sh --install-browser
-bash scripts/setup-linux.sh --print-systemd
+bash scripts/setup.sh --install-browser
+bash scripts/setup.sh --print-systemd   # Linux only
 ```
 
 Run Core remotely with zero-touch TLS (`custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` fallback) on a single multiplexed port:
@@ -123,7 +146,7 @@ anyscreendive tls trust-cmd
 anyscreendive open --print-url
 ```
 
-In `local-ca` mode, opening `http://<host>:<port>` lands on a built-in dual-tab `/setup` guide (download `ca.crt` + verify SHA-256, or proceed directly with an inline SVG walkthrough). First-run HTTPS visits prompt you to set a remote passcode (`>= 6` chars, persisted as salted `scrypt` in `<configDir>/remote-auth.json`; reset anytime with `anyscreendive auth reset-password`). `install.sh` supports `--dir`, `--branch`, `--repo-url`, `--no-browser`, `--remote`, and `--dev`. `open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` and `ANYSCREENDIVE_SCRCPY_MIRROR_URL`. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust one-liners.
+In `local-ca` mode, `http://<host>:<port>` redirects (`302 /setup?from=root`) to a minimal dual-tab `/setup` guide (auto-jumping straight to `https://` without flashing once your browser trusts the cert, while opening `http://<host>:<port>/setup` directly always stays put). Install the root CA with one command (`curl -fsSL http://<host>:<port>/tls/trust.sh | bash` on macOS/Linux, `irm http://<host>:<port>/tls/trust.ps1 | iex` on Windows), or continue directly via the inline Chrome warning walkthrough (`?cert=bypass` shows a dismissible banner inside the Workbench, and **Settings → Access** keeps a permanent cert-trust row). First-run HTTPS visits prompt you to set a sign-in password (`>= 6` chars, persisted as salted `scrypt` in `<configDir>/remote-auth.json`; reset anytime with `anyscreendive auth reset-password`). `install.sh` supports `--version`, `--dir`, `--from-source`, `--branch`, `--repo-url`, `--install-browser`, `--no-browser`, `--remote`, and `--dev`. `open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` and `ANYSCREENDIVE_SCRCPY_MIRROR_URL`. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust details.
 
 ## Quick Checks
 

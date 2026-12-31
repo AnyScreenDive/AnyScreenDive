@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-package:
+    name: Package (${{ matrix.platform }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: darwin
+            arch: arm64
+          - runner: macos-15-intel
+            platform: darwin
+            arch: x64
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            packages/protocol/package-lock.json
+            plugins/usb-android/package-lock.json
+            plugins/chrome-cdp/package-lock.json
+            plugins/vnc-remote-desktop/package-lock.json
+            core/package-lock.json
+            web/workbench/package-lock.json
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies and build all 6 packages
+        run: |
+          npm run setup
+          npm run build
+
+      - name: Pack and smoke-test release archive
+        run: node scripts/package-release.mjs --version "${{ steps.meta.outputs.tag }}" --out-dir release-dist --platform "${{ matrix.platform }}" --arch "${{ matrix.arch }}" --smoke
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}-${{ matrix.arch }}
+          path: release-dist/anyscreendive-*-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all 4 platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Copy installer and generate SHA256SUMS.txt
+        run: |
+          cp scripts/install.sh release-dist/install.sh
+          chmod +x release-dist/install.sh
+          cd release-dist
+          sha256sum anyscreendive-*.tar.gz install.sh > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          cat > /tmp/release-notes.md <<EOF
+          ## AnyScreenDive ${TAG}
+
+          ### One-Line Install (macOS & Linux)
+
+          \`\`\`bash
+          curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash
+          \`\`\`
+
+          Start immediately with remote auto-HTTPS (Linux headless servers):
+
+          \`\`\`bash
+          curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash -s -- --remote
+          \`\`\`
+
+          ### Prebuilt Archives
+
+          - \`anyscreendive-${TAG}-darwin-arm64.tar.gz\` (macOS Apple Silicon)
+          - \`anyscreendive-${TAG}-darwin-x64.tar.gz\` (macOS Intel)
+          - \`anyscreendive-${TAG}-linux-x64.tar.gz\` (Linux x64)
+          - \`anyscreendive-${TAG}-linux-arm64.tar.gz\` (Linux arm64)
+          - \`install.sh\` (cross-platform installer, auto-verifies \`SHA256SUMS.txt\`)
+          - \`SHA256SUMS.txt\` (SHA-256 checksums)
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-dist/* --clobber
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" release-dist/* --title "AnyScreenDive ${TAG}" --notes-file /tmp/release-notes.md
+          fi

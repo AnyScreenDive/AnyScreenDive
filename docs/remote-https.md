@@ -1,6 +1,6 @@
-# Remote Linux Auto-HTTPS & Free ACME Setup
+# Remote Auto-HTTPS & Free ACME Setup
 
-AnyScreenDive Core supports zero-touch HTTPS when running remotely on a Linux server or headless workstation. Both HTTP and HTTPS share the same port: plain HTTP requests receive a `308 Permanent Redirect` to HTTPS (ACME HTTP-01 runs an ephemeral responder on port `80`, or `--acme-http-port`).
+AnyScreenDive Core supports zero-touch HTTPS when running remotely on a Linux server or headless workstation. Both HTTP and HTTPS share the same port: plain HTTP requests receive a `308 Permanent Redirect` to HTTPS (in `local-ca` mode, `/`, `/setup`, `/tls/ca.crt`, `/tls/trust.sh`, and `/tls/trust.ps1` are served directly over HTTP for first-run onboarding; ACME HTTP-01 uses an ephemeral responder on port `80` or `--acme-http-port`).
 
 Loopback runs (`127.0.0.1` / `localhost`) stay plain HTTP by default (`--tls off`). Passing `--remote` (or binding to a non-loopback host) defaults to `--tls auto`.
 
@@ -21,30 +21,30 @@ If Tier 2 ACME fails transiently at startup, Core logs a warning and falls back 
 
 ## 2. Quick Start Commands
 
-### One-command Linux bootstrap (zero prerequisites)
+### One-command macOS & Linux install (zero prerequisites)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash
-curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash -s -- --remote
 ```
 
-Or from an existing checkout:
+Or from an existing checkout (`scripts/setup-linux.sh` forwards directly to `scripts/setup.sh`):
 
 ```bash
-bash scripts/setup-linux.sh --install-browser
-bash scripts/setup-linux.sh --print-systemd
+bash scripts/setup.sh --install-browser
+bash scripts/setup.sh --print-systemd   # Linux only
 ```
 
-`install.sh` checks `curl`/`git`, clones or fast-forwards the repository (supports `--dir`, `--branch`, `--repo-url`, `--no-browser`, `--remote`, `--dev`), and invokes `scripts/setup-linux.sh`.
+By default, `install.sh` downloads the prebuilt release archive for your platform (`darwin-arm64`, `darwin-x64`, `linux-x64`, or `linux-arm64`), verifies `SHA256SUMS.txt` (zero `git` required), and runs `scripts/setup.sh --prebuilt`. Pass `--from-source`, `--branch <name>`, `--repo-url <url>`, or `--dev` to build from git instead (it also falls back gracefully to git if GitHub Releases are unreachable).
 
-`setup-linux.sh` requires zero `sudo` for runtimes:
-- If Node.js >= 24 is missing (and not found under `~/.local/share/anyscreendive/node` or `nvm`), it probes `npmmirror.com/mirrors/node` vs `nodejs.org/dist`, downloads the official `node-v24.x-linux-<x64|arm64>.tar.{xz,gz}`, verifies `SHASUMS256.txt`, and extracts it privately into `~/.local/share/anyscreendive/node`.
-- Runs mirror-probed `npm run setup && npm run build`.
+`setup.sh` requires zero `sudo` for runtimes on both macOS and Linux:
+- If Node.js >= 24 is missing (and not found under `~/.local/share/anyscreendive/node` or `nvm`), it probes `npmmirror.com/mirrors/node` vs `nodejs.org/dist`, downloads the official `node-v24.x-<darwin|linux>-<arm64|x64>.tar.{gz,xz}`, verifies `SHASUMS256.txt`, and extracts it privately into `~/.local/share/anyscreendive/node`.
+- In source mode, runs mirror-probed `npm run setup && npm run build`. In `--prebuilt` mode, skips straight to Python setup and launchers.
 - If system Python >= 3.12 with `venv`/`ensurepip` is available, reuses it; otherwise bootstraps standalone `uv` from the fastest ranked PyPI wheel into `~/.local/share/anyscreendive/bin/uv`, runs `uv python install 3.12` (using `npmmirror.com/mirrors/python-build-standalone` automatically when `github.com` is unreachable, or `UV_PYTHON_INSTALL_MIRROR`), and creates a lean `skydive/.venv` (`--no-deps` on `skydive/upstream` to skip ~100 MB of unused voice/ONNX wheels; pass `--dev` for test extras).
 - Writes executable launchers `~/.local/bin/anyscreendive` and `~/.local/bin/asd` pinned to the resolved Node binary.
-- When `--install-browser` is passed, runs `anyscreendive browser install`, which probes Playwright CDN mirrors, runs `ldd` on the installed Chromium binary, auto-installs missing shared libraries when running as root or with passwordless `sudo`, and re-checks `ldd` (printing the exact missing `.so` list if `sudo` is unavailable).
+- Auto-skips Chromium download when Chrome/Edge/Chromium/Brave or Playwright cache is already present (pass `--install-browser` to force or `--no-browser` to skip). On Linux, `anyscreendive browser install` checks shared libraries via `ldd` and auto-installs missing deps when root or passwordless `sudo` is available.
 - Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` (offline jar) and `ANYSCREENDIVE_SCRCPY_MIRROR_URL` (comma-separated mirror URLs/templates with SHA-256 verification and bounded timeouts).
-- `--print-systemd` outputs a ready-to-use `systemd --user` unit using your resolved `node` binary and repo path.
+- `--print-systemd` outputs a ready-to-use `systemd --user` unit on Linux using your resolved `node` binary and app directory.
 
 ### Remote LAN server (zero config, Auto Local CA or Tailscale)
 
@@ -144,21 +144,22 @@ When using Tier 4, download the public CA certificate from `https://<server-host
 
 The exact platform commands with your current CA path are always available via `anyscreendive tls trust-cmd`.
 
-## 4. First-Run HTTP `/setup` & Browser Authentication
+## 4. First-Run HTTP `/setup` & Sign-in Password
 
 In `local-ca` mode, plaintext HTTP on the same multiplexed port offers a frictionless first-run flow:
 
-- `GET /` redirects (`302 Found`) to `/setup`.
-- `GET /setup` serves a zero-dependency dual-tab onboarding guide (auto-detects `zh-CN`/`en` and light/dark, and auto-redirects to `https://` once the browser trusts the CA unless `?stay=1` is passed):
-  - **Trust Certificate** (default): download `ca.crt`, view/copy SHA-256 fingerprint, copy per-OS trust commands fetching `http://<host>:<port>/tls/ca.crt`, and probe HTTPS trust live.
-  - **Open Directly**: inline SVG walkthrough replicating Chrome's certificate warning page with the real `<host>` and **① Advanced → ② Proceed** highlights.
-- `GET /tls/ca.crt` serves the public Root CA PEM directly over plaintext HTTP (`Content-Disposition: attachment`).
+- **`GET /` -> `302 /setup?from=root`**: When your browser already trusts the certificate (or previously bypassed it), the page probes HTTPS silently without flashing and jumps straight to `https://<host>:<port>/`. Otherwise it reveals the setup guide.
+- **Direct `GET /setup`**: Always stays open (never auto-redirects), letting you install the certificate or re-copy the command anytime. If HTTPS is already reachable, the button naturally reads `Open Workbench →`.
+  - **Trust Certificate** (default): one-line command for your OS (`curl -fsSL http://<host>:<port>/tls/trust.sh | bash` on macOS/Linux, `irm http://<host>:<port>/tls/trust.ps1 | iex` on Windows). Clicking **I've run it — Open Workbench →** redirects to `https://<host>:<port>/?cert=trusted`, clearing any bypass notice across tabs. Manual `ca.crt` download and SHA-256 fingerprint sit collapsed in a disclosure row.
+  - **Open Directly**: inline SVG walkthrough replicating Chrome's warning page with the real `<host>` and **① Advanced → ② Proceed** highlights; its button links to `https://<host>:<port>/?cert=bypass`, showing a dismissible one-line banner in the Workbench (plus a permanent **Trust HTTPS Certificate** row in **Settings → Access**).
+- **`GET /tls/trust.sh` & `GET /tls/trust.ps1`**: Serve SHA-256-verified one-line trust scripts (macOS System Keychain, Debian/Ubuntu `update-ca-certificates`, RHEL/Fedora `update-ca-trust`, Windows `CurrentUser\Root`).
+- **`GET /tls/ca.crt`**: Serves the public Root CA PEM directly over plaintext HTTP (`Content-Disposition: attachment`).
 - All other plaintext paths return `308 Permanent Redirect` to `https://`. Tiers `acme`, `custom`, and `tailscale` keep full `308 -> https://`.
 
 Remote servers keep default-deny auth enabled:
 
-- Pass `--password <pw>` (or `ANYSCREENDIVE_PASSWORD`) to pre-configure a passcode, or simply open `https://<server-host>:<port>` on first run to create a passcode (`>= 6` characters, persisted as a salted `scrypt` hash in `<configDir>/remote-auth.json`, `0o600`). Once configured, `POST /api/v1/auth/setup-password` locks permanently (`409 PASSWORD_ALREADY_SET`).
-- Manage the passcode from the host anytime with `anyscreendive auth set-password` or `anyscreendive auth reset-password`, or change it inside **Settings → Access / Remote Access Passcode**.
+- Pass `--password <pw>` (or `ANYSCREENDIVE_PASSWORD`) to pre-configure a password, or open `https://<server-host>:<port>` on first run to create a sign-in password (`>= 6` characters, persisted as a salted `scrypt` hash in `<configDir>/remote-auth.json`, `0o600`). Once configured, `POST /api/v1/auth/setup-password` locks permanently (`409 PASSWORD_ALREADY_SET`).
+- Manage the password anytime from the host with `anyscreendive auth set-password` or `anyscreendive auth reset-password`, or change it inside **Settings → Access / Sign-in Password**.
 - Machine automation continues using Bearer tokens (`app-control.json`) and one-time bootstrap links (300 s) printed by `serve` or `open --print-url`. `POST /api/v1/auth/session` accepts either `{ password }` or `{ token }` (rate-limited to 10 failed attempts per minute per IP, issuing an `HttpOnly; SameSite=Strict; Secure` cookie).
 
 ## 5. `systemd --user` Service Setup
@@ -167,7 +168,7 @@ Generate a unit file tailored to your actual `node` binary and checkout director
 
 ```bash
 mkdir -p ~/.config/systemd/user
-bash scripts/setup-linux.sh --print-systemd > ~/.config/systemd/user/anyscreendive.service
+bash scripts/setup.sh --print-systemd > ~/.config/systemd/user/anyscreendive.service
 systemctl --user daemon-reload
 systemctl --user enable --now anyscreendive
 journalctl --user -u anyscreendive -f

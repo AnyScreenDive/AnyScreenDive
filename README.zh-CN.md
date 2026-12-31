@@ -12,6 +12,13 @@
 - **上游零侵入**：`skydive/upstream/` 通过 `git subtree` 跟踪 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive)（Apache 2.0，基线 `f64c032`），定制扩展全部位于 `skydive/skydive_ext/`。
 - **进程生命周期与故障隔离**：终身 `core.lock`、`stdin` EOF 父死子退看门狗（`ANYSCREENDIVE_PARENT_WATCHDOG=1`）、按属主孤儿回收、单飞超时隔板与 10 秒有界优雅退出。
 
+![AnyScreenDive 工作台 — 实时 Chrome 画面](docs/assets/workbench-chrome-live.png)
+
+<p>
+  <img src="docs/assets/workbench-home.png" width="49%" alt="AnyScreenDive 设备首页" />
+  <img src="docs/assets/remote-https-setup-zh.png" width="49%" alt="AnyScreenDive 远程 HTTPS 引导页" />
+</p>
+
 ## 目录结构
 
 - `packages/protocol/` — `@anyscreendive/protocol`：单一事实源 Zod Schema、TS 类型与 12B/53-bit 帧编解码
@@ -30,7 +37,25 @@
 
 ## 快速开始
 
-### 1. 克隆仓库、安装依赖并构建全部 6 个包
+### 一行命令开箱安装（macOS 与 Linux，推荐）
+
+支持 **macOS（Apple Silicon / Intel）** 与 **Linux（x64 / arm64）**——直接下载经 SHA-256 校验的预构建 Release 包（无需 `git`），缺运行时会自动补齐 Node >= 24 与 Python 3.12，并安装 `~/.local/bin/{anyscreendive,asd}`：
+
+```bash
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash
+```
+
+安装完成后直接启动远程自动 HTTPS（适合无头 Linux 服务器）：
+
+```bash
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash -s -- --remote
+```
+
+之后运行 `anyscreendive open` 或 `anyscreendive doctor` 即可。如需从源码构建，传入 `--from-source`。
+
+### 从源码构建
+
+#### 1. 克隆仓库、安装依赖并构建全部 6 个包
 
 ```bash
 git clone https://github.com/AnyScreenDive/AnyScreenDive.git
@@ -94,21 +119,19 @@ node core/dist/cli.mjs task run \
   --json
 ```
 
-## 远程 Linux 自动 HTTPS
+## 远程自动 HTTPS
 
-在干净 Linux 上一条命令零前置安装（自动下载并校验 Node >= 24、通过独立 `uv` 自动补齐 Python 3.12 精简 `.venv`、生成 `~/.local/bin/{anyscreendive,asd}` 快捷命令、自动测速安装 Chromium 并用 `ldd` 检查/补齐共享库，运行时安装全程无需 `sudo`）：
+在干净的 macOS 或 Linux 上一行命令零前置安装（自动下载并校验预构建 Release 包、补齐 Node >= 24 与 Python 3.12 精简 `.venv`、生成 `~/.local/bin/{anyscreendive,asd}` 快捷命令，无现有浏览器时自动安装 Chromium，运行时全程无需 `sudo`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash
-# 安装完成后直接启动远程自动 HTTPS：
-curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+curl -fsSL https://github.com/AnyScreenDive/AnyScreenDive/releases/latest/download/install.sh | bash -s -- --remote
 ```
 
-在已有克隆目录内初始化（支持 `--dev`、`--install-browser`、`--print-systemd`）：
+在已有克隆目录内初始化（`setup-linux.sh` 已作为薄转发指向 `setup.sh`，支持 `--prebuilt`、`--dev`、`--install-browser`、Linux `--print-systemd`）：
 
 ```bash
-bash scripts/setup-linux.sh --install-browser
-bash scripts/setup-linux.sh --print-systemd
+bash scripts/setup.sh --install-browser
+bash scripts/setup.sh --print-systemd   # 仅 Linux
 ```
 
 在远端 Linux 或无头主机上一键启用自动 HTTPS（按 `custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` 依次回退）：
@@ -121,7 +144,7 @@ anyscreendive tls trust-cmd
 anyscreendive open --print-url
 ```
 
-在 `local-ca` 模式下，直接访问 `http://<host>:<port>` 会自动跳转至内置双 Tab `/setup` 安全引导页（支持一键下载 `ca.crt` + SHA-256 校验，或内联 SVG 图示直接前往）。首次打开 HTTPS 工作台会提示设置远程访问口令（至少 6 位，加盐 `scrypt` 持久化于 `<configDir>/remote-auth.json`；忘记口令可在宿主机执行 `anyscreendive auth reset-password` 重置）。`install.sh` 支持 `--dir`、`--branch`、`--repo-url`、`--no-browser`、`--remote` 与 `--dev`。无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存；Android `scrcpy-server` 下载支持 `SCRCPY_SERVER_PATH` 离线覆盖与 `ANYSCREENDIVE_SCRCPY_MIRROR_URL` 镜像回退。Cloudflare DNS-01、`systemd --user` 配置与带 SHA-256 指纹校验的 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
+在 `local-ca` 模式下，访问 `http://<host>:<port>` 会跳转至 `/setup?from=root`（已信任/放行 HTTPS 时无闪烁秒跳进入；直接访问 `http://<host>:<port>/setup` 则永远停留，随时可回来装证书）。支持一行命令自动校验 SHA-256 并信任证书（macOS/Linux：`curl -fsSL http://<host>:<port>/tls/trust.sh | bash`；Windows：`irm http://<host>:<port>/tls/trust.ps1 | iex`），也可按内联图示直接进入（`?cert=bypass` 会在工作台顶部显示可关闭轻提示条，且**设置 → 访问安全**保留常驻入口；安装完成返回 `?cert=trusted` 自动清除提示）。首次打开 HTTPS 工作台会提示设置登录密码（至少 6 位，加盐 `scrypt` 持久化于 `<configDir>/remote-auth.json`；忘记密码可在宿主机执行 `anyscreendive auth reset-password` 重置）。`install.sh` 支持 `--version`、`--dir`、`--from-source`、`--branch`、`--repo-url`、`--install-browser`、`--no-browser`、`--remote` 与 `--dev`。无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存；Android `scrcpy-server` 下载支持 `SCRCPY_SERVER_PATH` 离线覆盖与 `ANYSCREENDIVE_SCRCPY_MIRROR_URL` 镜像回退。Cloudflare DNS-01、`systemd --user` 配置与证书信任细节见 [docs/remote-https.md](docs/remote-https.md)。
 
 ## 常用校验命令
 
