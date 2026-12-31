@@ -4,6 +4,8 @@ import {
 } from "@assistant-ui/react";
 import { ArrowDown, Bug, Camera, Layers, Monitor, Play, User } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useWorkbenchExtension } from "../../extensions/context.tsx";
+import { normalizeStarterPromptItems } from "../../extensions/types.ts";
 import { canUseLlm } from "../../store/llmProvider.ts";
 import { useWorkbenchStore } from "../../store/workbenchStore.ts";
 import { useChatLang } from "../lib/chatI18n";
@@ -456,7 +458,8 @@ export function ChatThread({
   authBanner, showAuthBanner, formatDeviceBadge, summarizeCost, composerOverride, starterItems, renderStarterCard,
   composerFooterNote, starterHeader, emptyStateSubtitle,
 }: ChatThreadProps) {
-  const { pick } = useChatLang();
+  const { pick, isZh } = useChatLang();
+  const extension = useWorkbenchExtension();
   const llm = useWorkbenchStore((store) => store.settings?.llm);
   const transport = useHostTransport();
   const [fillSignal, setFillSignal] = useState<FillSignal | null>(null);
@@ -572,7 +575,18 @@ export function ChatThread({
   const isVmSession = routeHash.startsWith("#/device/vm/");
   const copySubtitle = emptyStateCopy(platform, isUsbSession, isVmSession, pick);
   const defaultStarters = useMemo(() => getPlatformStarterPrompts(platform, pick), [platform, pick]);
-  const starters = starterItems ?? defaultStarters;
+  const extensionStarters = useMemo(() => {
+    if (!extension?.getStarterPrompts) return null;
+    const custom = extension.getStarterPrompts({
+      platform,
+      deviceKind: effectiveDeviceKind,
+      serial: transport.serial,
+      deviceLabel: state.deviceLabel ?? initialDeviceLabel,
+      isZh,
+    });
+    return custom && custom.length > 0 ? normalizeStarterPromptItems(custom) : null;
+  }, [extension, platform, effectiveDeviceKind, transport.serial, state.deviceLabel, initialDeviceLabel, isZh]);
+  const starters = starterItems ?? extensionStarters ?? defaultStarters;
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>

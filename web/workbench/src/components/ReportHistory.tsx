@@ -12,6 +12,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useWorkbenchExtension } from "../extensions/context.tsx";
 import { coreApi } from "../store/apiClient.ts";
 import type { ReportSummaryDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
@@ -98,6 +99,7 @@ const isImageArtifact = (rel: string): boolean => /\.(png|jpe?g|webp)$/i.test(re
 
 export function ReportHistory({ initialReportId }: { readonly initialReportId?: string }) {
   const { t } = useTranslation();
+  const extension = useWorkbenchExtension();
   const { addToast, language, resolvedTheme } = useWorkbenchStore();
   const [reports, setReports] = useState<ReportListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -475,6 +477,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                       { value: "artifacts", label: `${t("reports.tabArtifacts", "Artifacts")} (${detailArtifacts.length})` },
                     ]}
                   />
+                  {extension?.renderReportActions?.(active)}
                   {detailHtmlUrl && (
                     <button
                       type="button"

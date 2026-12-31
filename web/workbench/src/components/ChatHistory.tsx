@@ -179,7 +179,9 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
         <div className="px-3.5 pt-3 pb-2.5 flex flex-col gap-2 border-b-[0.5px] border-wb-sep bg-wb-bar shrink-0">
           <div className="flex items-center justify-between gap-2">
             <h1 className="m-0 text-[14px] font-semibold tracking-[-0.015em] text-wb-text">{t("chat.historyTitle")}</h1>
-            <span className="text-[11px] font-medium wb-tabular px-1.5 py-px rounded-full text-wb-muted bg-wb-subtle">{sessions.length}</span>
+            {(!listLoading || sessions.length > 0) && (
+              <span className="text-[11px] font-medium wb-tabular px-1.5 py-px rounded-full text-wb-muted bg-wb-subtle">{sessions.length}</span>
+            )}
           </div>
           <div className="relative">
             <Search size={12.5} className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none text-wb-faint" />
@@ -208,7 +210,20 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
 
         <div className="flex-1 min-h-0 overflow-y-auto wb-scroll-hidden p-2 flex flex-col gap-1">
           {listLoading && visibleSessions.length === 0 ? (
-            <div className="px-3 py-8 text-center text-[12px] text-wb-muted">{t("common.loading")}</div>
+            <div className="flex flex-col gap-1.5 p-1" aria-busy="true" aria-label={t("common.loading")}>
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="flex flex-col gap-2 px-2.5 py-2.5 rounded-[9px] bg-wb-subtle/55 animate-pulse">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="h-3 rounded bg-wb-sep w-[68%]" />
+                    <span className="h-2.5 rounded bg-wb-sep/70 w-7 shrink-0" />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="h-2.5 rounded-full bg-wb-sep/80 w-11" />
+                    <span className="h-2.5 rounded bg-wb-sep/60 w-20" />
+                  </div>
+                </div>
+              ))}
+            </div>
           ) : visibleSessions.length === 0 ? (
             <div className="px-3 py-8 text-center text-[12px] text-wb-muted">{t("chat.historyEmpty")}</div>
           ) : visibleSessions.map((item) => {
@@ -248,10 +263,18 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
 
       <section className="flex-1 min-w-0 flex flex-col min-h-0 bg-wb-card" aria-label={t("chat.historyTitle")}>
         {!activeMeta ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-2 text-wb-muted p-8 select-none">
-            <MessageSquare size={26} strokeWidth={1.5} className="text-wb-faint" />
-            <span className="text-[13px]">{listLoading ? t("common.loading") : t("chat.historyEmpty")}</span>
-          </div>
+          listLoading ? (
+            <div className="flex-1 flex flex-col gap-4 p-8 max-w-[680px] w-full mx-auto justify-center" aria-busy="true">
+              <div className="h-4 w-44 rounded bg-wb-subtle animate-pulse" />
+              <div className="h-16 w-full rounded-[11px] bg-wb-subtle/60 animate-pulse" />
+              <div className="h-24 w-[88%] rounded-[11px] bg-wb-subtle/45 animate-pulse" />
+            </div>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center gap-2 text-wb-muted p-8 select-none">
+              <MessageSquare size={26} strokeWidth={1.5} className="text-wb-faint" />
+              <span className="text-[13px]">{t("chat.historyEmpty")}</span>
+            </div>
+          )
         ) : (
           <>
             <header className="min-h-[48px] px-4 py-2 flex items-center gap-2 border-b-[0.5px] border-wb-sep bg-wb-bar shrink-0 min-w-0">

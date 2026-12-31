@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, Settings2, Smartphone, Sparkles, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useWorkbenchExtension } from "../extensions/context.tsx";
+import { orderHomeSectionIds, type HomeSectionContext } from "../extensions/types.ts";
 import { isSupportedInstanceSchema } from "../lib/instance-schema.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO, PluginManifestDTO } from "../store/types.ts";
@@ -69,18 +71,25 @@ function DeviceRow({ icon, title, badges, meta, actions, disabled, onOpen, openL
 
 export function DevicesHome() {
   const { t } = useTranslation();
+  const extension = useWorkbenchExtension();
   const {
+    route,
     hydrated,
     authRequired,
+    capabilities,
     plugins,
     devices,
+    skills,
     profilesRevision,
     settings,
+    language,
+    resolvedTheme,
     llmOnboardingDismissed,
     navigate,
     openAddDeviceModal,
     openLlmOnboarding,
     refreshDevicesAndPlugins,
+    refreshSkills,
     refreshSettingsAndStorage,
     addToast,
   } = useWorkbenchStore();
@@ -183,7 +192,17 @@ export function DevicesHome() {
     grouped.set(device.pluginId, bucket);
   }
 
-  const orderedGroups = Array.from(grouped.entries()).sort((a, b) => Number(b[1].items.length > 0) - Number(a[1].items.length > 0));
+  const deviceCountByPlugin: Record<string, number> = {};
+  for (const [pid, entry] of grouped.entries()) {
+    deviceCountByPlugin[pid] = entry.items.length;
+  }
+  const customSections = extension?.homeSections ?? {};
+  const orderedSectionIds = orderHomeSectionIds({
+    pluginIds: Array.from(grouped.keys()),
+    customSectionIds: Object.keys(customSections),
+    deviceCountByPlugin,
+    homeSectionOrder: extension?.homeSectionOrder,
+  });
   const onlineCount = devices.filter((d) => d.state !== "offline").length;
   const subtitle = devices.length > 0
     ? t("devices.homeSummary", { total: devices.length, online: onlineCount, plugins: grouped.size })
@@ -248,7 +267,7 @@ export function DevicesHome() {
             {devices.length === 0 && (
               <div className="wb-welcome-hero">
                 <div className="wb-welcome-orb-wrap">
-                  <AnyScreenDiveOrbLogo size={46} />
+                  {extension?.brand?.logo ?? <AnyScreenDiveOrbLogo size={46} />}
                 </div>
                 <div className="min-w-0 flex-1">
                   <h2 className="wb-welcome-title">{t("devices.welcomeTitle")}</h2>
@@ -264,7 +283,7 @@ export function DevicesHome() {
                   <div className="text-[12px] text-wb-muted mt-0.5">{t("devices.authRequiredHint")}</div>
                 </div>
               </div>
-            ) : orderedGroups.length === 0 ? (
+            ) : orderedSectionIds.length === 0 ? (
               <div className="wb-source-empty">
                 <span className="wb-source-empty-icon" aria-hidden="true"><Smartphone size={15} /></span>
                 <div className="min-w-0 flex-1">
@@ -273,7 +292,36 @@ export function DevicesHome() {
                 </div>
               </div>
             ) : (
-              orderedGroups.map(([pluginId, { plugin, items }]) => {
+              orderedSectionIds.map((pluginId) => {
+                const groupEntry = grouped.get(pluginId);
+                const plugin = groupEntry?.plugin ?? null;
+                const items = groupEntry?.items ?? [];
+                const customRenderer = customSections[pluginId];
+                if (customRenderer) {
+                  const sectionCtx: HomeSectionContext = {
+                    sectionId: pluginId,
+                    plugin,
+                    sectionDevices: items,
+                    route,
+                    capabilities,
+                    plugins,
+                    devices,
+                    skills,
+                    settings,
+                    language,
+                    resolvedTheme,
+                    navigate,
+                    openDevice: (pid, did, sid) =>
+                      navigate({ page: "device", pluginId: pid, deviceId: did, ...(sid ? { sessionId: sid } : {}) }),
+                    openAddDeviceModal,
+                    refreshDevices: refreshDevicesAndPlugins,
+                    refreshSkills,
+                    refreshSettings: refreshSettingsAndStorage,
+                    addToast,
+                  };
+                  return <div key={pluginId}>{customRenderer(sectionCtx)}</div>;
+                }
+                if (!groupEntry) return null;
                 const canAdd = plugin ? pluginSupportsCrud(plugin) : false;
                 const supportsProfiles = Boolean(plugin?.features?.includes("instance-profiles"));
                 const pluginProfiles = supportsProfiles ? (profilesByPlugin[pluginId] ?? []) : [];

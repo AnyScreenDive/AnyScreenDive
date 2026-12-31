@@ -12,6 +12,8 @@ import {
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ChatApp } from "../chat/index.ts";
+import { useWorkbenchExtension } from "../extensions/context.tsx";
+import type { DeviceDetailSlotContext } from "../extensions/types.ts";
 import { computeFitWindowSize } from "../lib/input-codec.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
@@ -84,7 +86,23 @@ export function DeviceDetail({
   onRemoveDevice,
 }: DeviceDetailProps) {
   const { t } = useTranslation();
-  const { devices, navigate, refreshDevicesAndPlugins, addToast } = useWorkbenchStore();
+  const extension = useWorkbenchExtension();
+  const {
+    route,
+    capabilities,
+    plugins,
+    devices,
+    skills,
+    settings,
+    language,
+    resolvedTheme,
+    navigate,
+    openAddDeviceModal,
+    refreshDevicesAndPlugins,
+    refreshSkills,
+    refreshSettingsAndStorage,
+    addToast,
+  } = useWorkbenchStore();
   const device = devices.find((d) => d.pluginId === pluginId && d.id === deviceId) ?? null;
 
   const normalizedPlatform = device?.platform.toLowerCase() ?? "";
@@ -495,12 +513,51 @@ export function DeviceDetail({
       />
     ) : undefined;
 
-  const effectiveDetailTab =
-    secondaryTab && activeDetailTab === secondaryTab.id
-      ? secondaryTab.id
-      : activeDetailTab === "tools"
-        ? "tools"
-        : ("ai" as DetailTab);
+  const slotContributor = extension?.deviceDetailSlots?.[pluginId] ?? extension?.deviceDetailSlots?.["*"];
+  const slotCtx: DeviceDetailSlotContext = {
+    pluginId,
+    deviceId,
+    device,
+    generation,
+    currentUrl,
+    activeSessionId,
+    isAIActive: hudState.isActive,
+    insertSkill: handleInsertSkill,
+    route,
+    capabilities,
+    plugins,
+    devices,
+    skills,
+    settings,
+    language,
+    resolvedTheme,
+    navigate,
+    openAddDeviceModal,
+    refreshDevices: refreshDevicesAndPlugins,
+    refreshSkills,
+    refreshSettings: refreshSettingsAndStorage,
+    addToast,
+  };
+  const slotRightTabs = slotContributor?.rightPaneTabs ?? [];
+  const allExtraTabs: Array<{ readonly id: string; readonly label: ReactNode; readonly content: ReactNode }> = [
+    ...(secondaryTab ? [secondaryTab] : []),
+    ...slotRightTabs.map((tab) => ({ id: tab.id, label: tab.label, content: tab.render(slotCtx) })),
+  ];
+  const matchedExtraTab = allExtraTabs.find((tab) => tab.id === activeDetailTab);
+  const effectiveDetailTab = matchedExtraTab
+    ? matchedExtraTab.id
+    : activeDetailTab === "tools"
+      ? "tools"
+      : ("ai" as DetailTab);
+  const resolvedLeftPane = leftPaneSlot !== undefined ? leftPaneSlot : slotContributor?.renderLeftPane?.(slotCtx);
+  const resolvedTopStrip = slotContributor?.renderTopStrip?.(slotCtx);
+  const resolvedTopbarExtra =
+    topbarExtra || slotContributor?.renderTopbarActions ? (
+      <>
+        {topbarExtra}
+        {slotContributor?.renderTopbarActions?.(slotCtx)}
+      </>
+    ) : undefined;
 
   return (
     <div ref={containerRef} className="wb-detail-layout flex-1 min-h-0 flex overflow-hidden bg-wb-canvas">
@@ -508,8 +565,8 @@ export function DeviceDetail({
         className="wb-detail-stage-pane"
         style={{ width: `${Math.round(browserSplitRatio * 100)}%` }}
       >
-        {leftPaneSlot !== undefined ? (
-          leftPaneSlot
+        {resolvedLeftPane !== undefined ? (
+          resolvedLeftPane
         ) : renderViewport ? (
           renderViewport({
             generation,
@@ -608,8 +665,8 @@ export function DeviceDetail({
           currentUrl={currentUrl || undefined}
           activeDetailTab={effectiveDetailTab}
           onChangeDetailTab={setActiveDetailTab}
-          secondaryTab={secondaryTab ? { id: secondaryTab.id, label: secondaryTab.label } : undefined}
-          topbarExtra={topbarExtra}
+          extraTabs={allExtraTabs.map((tab) => ({ id: tab.id, label: tab.label }))}
+          topbarExtra={resolvedTopbarExtra}
           onBack={() => navigate({ page: "devices" })}
           onRequestRemove={device.deletable === true ? () => setConfirmRemove(true) : undefined}
           sessions={deviceSessions}
@@ -619,6 +676,7 @@ export function DeviceDetail({
           onNewSession={handleNewSession}
           onInsertSkill={handleInsertSkill}
         />
+        {resolvedTopStrip}
 
         <div className={effectiveDetailTab === "ai" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
           {renderChat ? (
@@ -645,11 +703,11 @@ export function DeviceDetail({
         <div className={effectiveDetailTab === "tools" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
           <DeviceToolsPane device={device} generation={generation} />
         </div>
-        {secondaryTab && (
-          <div className={effectiveDetailTab === secondaryTab.id ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
-            {secondaryTab.content}
+        {allExtraTabs.map((tab) => (
+          <div key={tab.id} className={effectiveDetailTab === tab.id ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
+            {tab.content}
           </div>
-        )}
+        ))}
       </section>
 
       <MacDialog

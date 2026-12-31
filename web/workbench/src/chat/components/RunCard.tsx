@@ -3,6 +3,8 @@ import {
   ExternalLink, Play, Share, ShieldAlert, XCircle,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useWorkbenchExtension } from "../../extensions/context.tsx";
+import { toRunCardActionDTO } from "../../extensions/types.ts";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import {
   formatActionLabel, formatCompilingDetail, formatCompilingHeadline, formatEffortBadge,
@@ -241,6 +243,7 @@ export const RunCard = memo(function RunCard({
   resolveReportUrl?: (card: SwiftRunCard) => string | undefined;
 }) {
   const { isZh } = useChatLang();
+  const extension = useWorkbenchExtension();
   const transport = useHostTransport();
   const [stepsExpanded, setStepsExpanded] = useState(false);
   const [ticksExpanded, setTicksExpanded] = useState(false);
@@ -568,7 +571,9 @@ export const RunCard = memo(function RunCard({
       {(() => {
         if (!card.isTerminal || isSubRunLive || isAwaiting) return null;
         const showReportActions = Boolean(card.hasReportFile && reportUrl);
-        const extraActionNodes = extraActions?.(card);
+        const extraActionNodes = extraActions
+          ? extraActions(card)
+          : extension?.renderRunCardActions?.(toRunCardActionDTO(card, reportUrl));
         if (!showReportActions && !extraActionNodes) return null;
         return (
           <div className="run-card-actions border-t border-chat-border pt-[11px] flex flex-wrap gap-2">

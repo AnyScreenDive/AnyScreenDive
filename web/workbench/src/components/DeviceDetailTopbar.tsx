@@ -15,6 +15,7 @@ export interface DeviceDetailTopbarProps<TTab extends string = DetailTab> {
   readonly activeDetailTab: TTab;
   readonly onChangeDetailTab: (tab: TTab) => void;
   readonly secondaryTab?: { readonly id: TTab; readonly label: ReactNode };
+  readonly extraTabs?: ReadonlyArray<{ readonly id: TTab; readonly label: ReactNode }>;
   readonly topbarExtra?: ReactNode;
   readonly onBack: () => void;
   readonly onRequestRemove?: () => void;
@@ -71,6 +72,7 @@ export function DeviceDetailTopbar<TTab extends string = DetailTab>(p: DeviceDet
             { value: "ai" as TTab, label: t("viewport.tabAutomation", "AI Automation") },
             { value: "tools" as TTab, label: t("viewport.tabTools", "Tools") },
             ...(p.secondaryTab ? [{ value: p.secondaryTab.id, label: p.secondaryTab.label }] : []),
+            ...(p.extraTabs ?? []).map((tab) => ({ value: tab.id, label: tab.label })),
           ]}
         />
       </div>

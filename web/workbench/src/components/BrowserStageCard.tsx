@@ -312,7 +312,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             </button>
           </div>
           <div
-            className={`flex-1 min-w-0 h-[26px] flex items-center gap-1.5 px-2 rounded-[7px] bg-wb-input border-[0.5px] ${
+            className={`flex-1 min-w-0 h-[26px] flex items-center gap-2 px-2 rounded-[7px] bg-wb-input border-[0.5px] ${
               navError ? "border-wb-red/70" : isNavLoading ? "border-wb-accent/60" : "border-wb-pill-border"
             } focus-within:border-wb-accent focus-within:ring-2 focus-within:ring-wb-accent/20 transition-colors duration-150 ${
               !isLiveReady ? "opacity-60" : ""
@@ -331,8 +331,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             </span>
             <input
               ref={urlInputRef}
-              className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text disabled:cursor-not-allowed"
+              className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text truncate disabled:cursor-not-allowed"
               placeholder={t("viewport.urlPlaceholder", "Enter URL…")}
+              title={displayedUrl || undefined}
               disabled={!isLiveReady}
               value={displayedUrl}
               onFocus={() => {

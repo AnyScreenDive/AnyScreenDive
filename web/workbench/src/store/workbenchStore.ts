@@ -88,6 +88,7 @@ export interface WorkbenchStoreState {
   caFingerprintSha256: string | null;
   passwordConfigured: boolean;
   setupRequired: boolean;
+  authExtensions: Readonly<Record<string, unknown>> | null;
   wsConnected: boolean;
   capabilities: CapabilitiesDTO | null;
   plugins: PluginManifestDTO[];
@@ -157,6 +158,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     caFingerprintSha256: null,
     passwordConfigured: false,
     setupRequired: false,
+    authExtensions: null,
     wsConnected: false,
     capabilities: null,
     plugins: [],
@@ -285,6 +287,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
       let caFingerprintSha256 = get().caFingerprintSha256;
       let passwordConfigured = get().passwordConfigured;
       let setupRequired = get().setupRequired;
+      let authExtensions = get().authExtensions;
       let authRequired = false;
 
       try {
@@ -299,6 +302,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
             : null;
         passwordConfigured = Boolean(auth.passwordConfigured);
         setupRequired = Boolean(auth.setupRequired);
+        authExtensions = auth.extensions && typeof auth.extensions === "object" ? auth.extensions : null;
         if (auth.authenticated === false) {
           set({
             authRequired: true,
@@ -309,6 +313,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
             caFingerprintSha256,
             passwordConfigured,
             setupRequired,
+            authExtensions,
             hydrated: true,
           });
           return;
@@ -346,6 +351,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
         caFingerprintSha256,
         passwordConfigured,
         setupRequired,
+        authExtensions,
         hydrated: true,
       });
     },

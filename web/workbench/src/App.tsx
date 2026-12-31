@@ -15,6 +15,9 @@ import { SettingsView } from "./components/SettingsView.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { SkillCenter } from "./components/SkillCenter.tsx";
 import { MacTooltipProvider } from "./components/ui/MacPrimitives.tsx";
+import { WorkbenchExtensionProvider } from "./extensions/context.tsx";
+import type { WorkbenchAuthContext, WorkbenchContext, WorkbenchExtensionPack } from "./extensions/types.ts";
+import { applyI18nOverrides, hasExplicitLocalePreference, type SupportedLocale } from "./i18n/index.ts";
 import {
   buildSetupGuideUrl,
   consumeCertQueryMarker,
@@ -24,7 +27,7 @@ import {
 } from "./lib/certSetup.ts";
 import { ControlEventSubscriber } from "./store/apiClient.ts";
 import { canUseLlm } from "./store/llmProvider.ts";
-import { useWorkbenchStore } from "./store/workbenchStore.ts";
+import { setCustomControlEventHandler, useWorkbenchStore } from "./store/workbenchStore.ts";
 
 class RouteErrorBoundary extends Component<
   { resetKey: string; children: ReactNode; retryLabel: string; titleLabel: string },
@@ -74,24 +77,43 @@ function readHashOrSearchParam(name: string): string | null {
   return new URLSearchParams(hashQuery).get(name) ?? new URLSearchParams(window.location.search).get(name);
 }
 
-export function App() {
+export interface WorkbenchAppProps {
+  readonly extension?: WorkbenchExtensionPack;
+  readonly defaultLocale?: SupportedLocale;
+}
+
+export function App({ extension, defaultLocale }: WorkbenchAppProps = {}) {
   const { t } = useTranslation();
   const {
     route,
     hydrated,
     authRequired,
+    tlsEnabled,
     tlsTier,
     caAvailable,
+    caCertUrl,
+    caFingerprintSha256,
+    passwordConfigured,
+    setupRequired,
+    authExtensions,
     resolvedTheme,
+    language,
     logDrawerOpen,
+    capabilities,
+    plugins,
+    skills,
     hydrateInitial,
     refreshDevicesAndPlugins,
+    refreshSkills,
+    refreshSettingsAndStorage,
     setRouteFromHash,
     setThemePref,
+    setLanguage,
     syncSystemTheme,
     toggleLogDrawer,
     setWsConnected,
     applyControlEventBatch,
+    openAddDeviceModal,
     addToast,
     navigate,
     openSettingsToSection,
@@ -103,6 +125,22 @@ export function App() {
     dismissLlmHealthBanner,
     devices,
   } = useWorkbenchStore();
+
+  useEffect(() => {
+    applyI18nOverrides(extension?.i18nOverrides);
+  }, [extension?.i18nOverrides]);
+
+  const effectiveDefaultLocale = defaultLocale ?? extension?.defaultLocale;
+  useEffect(() => {
+    if (effectiveDefaultLocale && !hasExplicitLocalePreference()) {
+      setLanguage(effectiveDefaultLocale);
+    }
+  }, [effectiveDefaultLocale, setLanguage]);
+
+  useEffect(() => {
+    if (!extension?.onExtensionControlEvent) return;
+    return setCustomControlEventHandler(extension.onExtensionControlEvent);
+  }, [extension?.onExtensionControlEvent]);
 
   const [embedInsertToken, setEmbedInsertToken] = useState<{ id: number; text: string } | null>(null);
   const [embedMode, setEmbedMode] = useState(() => readHashOrSearchParam("embed") === "1");
@@ -224,32 +262,69 @@ export function App() {
   const setupGuideUrl =
     typeof window !== "undefined" ? buildSetupGuideUrl(window.location) : "http://127.0.0.1/setup";
 
+  const wbCtx: WorkbenchContext = {
+    route,
+    capabilities,
+    plugins,
+    devices,
+    skills,
+    settings,
+    language,
+    resolvedTheme,
+    navigate,
+    refreshDevices: refreshDevicesAndPlugins,
+    refreshSkills,
+    refreshSettings: refreshSettingsAndStorage,
+    openAddDeviceModal,
+    addToast,
+  };
+
+  const authCtx: WorkbenchAuthContext = {
+    authenticated: !authRequired,
+    authRequired,
+    setupRequired,
+    passwordConfigured,
+    tlsEnabled,
+    tlsTier,
+    caAvailable,
+    caCertUrl,
+    caFingerprintSha256,
+    extensions: authExtensions,
+    refreshAuth: hydrateInitial,
+  };
+
   if (!hydrated) {
     return <div className="wb-shell items-center justify-center bg-wb-canvas" aria-busy="true" />;
   }
 
   if (authRequired) {
+    const customAuthGate = extension?.renderAuthGate?.(authCtx);
     return (
-      <MacTooltipProvider delay={420}>
-        <AuthLoginScreen />
-        <Toaster
-          position="bottom-right"
-          theme={resolvedTheme}
-          offset={{ bottom: 20, right: 16 }}
-          gap={8}
-          duration={3400}
-          icons={{
-            success: <CheckCircle2 size={14} className="text-wb-green" />,
-            error: <AlertTriangle size={14} className="text-wb-red" />,
-            info: <Info size={14} className="text-wb-accent" />,
-          }}
-          toastOptions={{ unstyled: true, className: "wb-toast-item wb-glass-capsule" }}
-        />
-      </MacTooltipProvider>
+      <WorkbenchExtensionProvider extension={extension}>
+        <MacTooltipProvider delay={420}>
+          {customAuthGate ?? <AuthLoginScreen />}
+          <Toaster
+            position="bottom-right"
+            theme={resolvedTheme}
+            offset={{ bottom: 20, right: 16 }}
+            gap={8}
+            duration={3400}
+            icons={{
+              success: <CheckCircle2 size={14} className="text-wb-green" />,
+              error: <AlertTriangle size={14} className="text-wb-red" />,
+              info: <Info size={14} className="text-wb-accent" />,
+            }}
+            toastOptions={{ unstyled: true, className: "wb-toast-item wb-glass-capsule" }}
+          />
+        </MacTooltipProvider>
+      </WorkbenchExtensionProvider>
     );
   }
 
+  const postAuthGate = extension?.renderAuthGate?.(authCtx) ?? null;
+
   return (
+    <WorkbenchExtensionProvider extension={extension}>
     <MacTooltipProvider delay={420}>
       <div className="wb-shell" data-hydrated={hydrated ? "true" : "false"}>
         {showSidebar && <Sidebar />}
@@ -358,6 +433,8 @@ export function App() {
         </main>
         <AddDeviceModal />
         <LlmOnboardingModal open={showOnboardingModal} />
+        {postAuthGate}
+        {extension?.renderGlobalOverlays?.(wbCtx)}
         <Toaster
           position={route.page === "device" || route.page === "chat" ? "top-right" : "bottom-right"}
           theme={resolvedTheme}
@@ -377,5 +454,6 @@ export function App() {
         />
       </div>
     </MacTooltipProvider>
+    </WorkbenchExtensionProvider>
   );
 }

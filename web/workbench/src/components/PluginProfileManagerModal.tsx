@@ -3,6 +3,7 @@ import { ArrowLeft, Pencil, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { InstanceConfig } from "@anyscreendive/protocol/osp";
 import { isSupportedInstanceSchema, parseInstanceSchemaFields, type InstanceDraftValues } from "../lib/instance-schema.ts";
+import { localizeSchemaFieldLabel, localizeSchemaOptionLabel } from "../extensions/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import {
   formatProfileDisplayName,
@@ -387,7 +388,7 @@ export function PluginProfileManagerModal({ open, pluginId, pluginName, onOpenCh
 
             {fieldGroups.map((g) => {
               const renderField = (field: (typeof schemaFields)[number]) => {
-                const label = t(`devices.field_${field.key}`, { defaultValue: field.label });
+                const label = localizeSchemaFieldLabel(field.key, field.label, t);
                 const dynamicOpts = fieldOptions[field.key];
                 if (field.type === "boolean") {
                   return (
@@ -411,10 +412,13 @@ export function PluginProfileManagerModal({ open, pluginId, pluginName, onOpenCh
                         value={String(editValues[field.key] ?? "")}
                         onValueChange={(next) => setEditValues((prev) => ({ ...prev, [field.key]: next }))}
                         ariaLabel={label}
-                        placeholder={t("profiles.browserDefaultOption", "Auto-detect")}
+                        placeholder={localizeSchemaOptionLabel("", "Auto-detect", t)}
                         options={[
-                          { value: "", label: t("profiles.browserDefaultOption", "Auto-detect") },
-                          ...dynamicOpts.map((opt) => ({ value: opt.value, label: opt.label })),
+                          { value: "", label: localizeSchemaOptionLabel("", "Auto-detect", t) },
+                          ...dynamicOpts.map((opt) => ({
+                            value: opt.value,
+                            label: localizeSchemaOptionLabel(opt.value, opt.label, t),
+                          })),
                         ]}
                         className="w-full"
                       />

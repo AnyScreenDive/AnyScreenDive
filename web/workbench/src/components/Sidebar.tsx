@@ -1,5 +1,6 @@
 import { FileText, Languages, MessageSquare, Monitor, Moon, Puzzle, Settings, Smartphone, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useWorkbenchExtension } from "../extensions/context.tsx";
 import { useWorkbenchStore, type ThemePreference } from "../store/workbenchStore.ts";
 import { AnyScreenDiveOrbLogo, LiveStatusDot } from "./OrbLogo.tsx";
 
@@ -7,6 +8,7 @@ const THEME_CYCLE: readonly ThemePreference[] = ["system", "light", "dark"];
 
 export function Sidebar() {
   const { t } = useTranslation();
+  const extension = useWorkbenchExtension();
   const { route, capabilities, devices, skills, themePref, language, setThemePref, setLanguage, navigate } = useWorkbenchStore();
   const runningTotal = devices.filter((d) => d.state !== "offline").length;
   const activeNav =
@@ -41,8 +43,10 @@ export function Sidebar() {
     >
       <div className="wb-sidebar-drag-spacer hidden" aria-hidden="true" />
       <div className="wb-sidebar-brand flex items-center gap-2 px-3 pt-[13px] pb-2.5">
-        <AnyScreenDiveOrbLogo size={22} />
-        <span className="text-[13.5px] font-semibold tracking-[-0.015em] truncate">{t("brand.name")}</span>
+        {extension?.brand?.logo ?? <AnyScreenDiveOrbLogo size={22} />}
+        <span className="text-[13.5px] font-semibold tracking-[-0.015em] truncate">
+          {extension?.brand?.name ?? t("brand.name")}
+        </span>
       </div>
       <nav className="flex-1 px-2 py-1 flex flex-col gap-0.5 overflow-y-auto wb-scroll-hidden">
         {navItems.map((item) => {
@@ -97,7 +101,7 @@ export function Sidebar() {
         <span className="text-[11px] font-medium wb-tabular truncate text-wb-muted">
           {runningTotal > 0 ? t("nav.runningCount", { count: runningTotal }) : t("nav.idleStatus")}
         </span>
-        {capabilities?.channel === "dev" && (
+        {(extension?.brand?.devBadge ?? capabilities?.channel === "dev") && (
           <span
             className="ml-auto text-[9px] font-bold tracking-[0.35px] text-white px-[5.5px] py-[1.5px] rounded-full shrink-0 bg-wb-orange border-[0.5px] border-white/25"
             title={t("brand.devTitle")}

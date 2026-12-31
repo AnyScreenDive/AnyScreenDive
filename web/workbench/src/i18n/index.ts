@@ -64,4 +64,27 @@ export function getAppLanguage(): SupportedLocale {
   return i18n.language === "zh-CN" ? "zh-CN" : "en";
 }
 
+export function hasExplicitLocalePreference(): boolean {
+  try {
+    if (typeof window !== "undefined") {
+      const fromQuery = normalizeLocale(new URLSearchParams(window.location.search).get("lang"));
+      if (fromQuery) return true;
+    }
+    return normalizeLocale(localStorage.getItem(LANG_STORAGE_KEY)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function applyI18nOverrides(
+  overrides: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined,
+): void {
+  if (!overrides) return;
+  for (const [lng, bundle] of Object.entries(overrides)) {
+    if (bundle && typeof bundle === "object") {
+      i18n.addResourceBundle(lng, "translation", bundle, true, true);
+    }
+  }
+}
+
 export { i18n };

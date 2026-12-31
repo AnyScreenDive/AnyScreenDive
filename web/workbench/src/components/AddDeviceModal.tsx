@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { localizeSchemaFieldLabel, localizeSchemaOptionLabel } from "../extensions/types.ts";
 import {
   createInitialDraft,
   isSupportedInstanceSchema,
@@ -321,7 +322,7 @@ export function AddDeviceModal() {
               const isSecret = field.format === "secret";
               const isRevealed = Boolean(revealed[field.key]);
               const dynamicOptions = fieldOptions[field.key];
-              const fieldLabel = t(`devices.field_${field.key}`, { defaultValue: field.label });
+              const fieldLabel = localizeSchemaFieldLabel(field.key, field.label, t);
               const effectiveRequired = field.key === "name" && selectedProfileId ? false : field.required;
 
               return (
@@ -383,8 +384,11 @@ export function AddDeviceModal() {
                           value={String(values[field.key] ?? "")}
                           onValueChange={(next) => setFieldValue(field.key, next)}
                           ariaLabel={fieldLabel}
-                          placeholder={t("profiles.browserDefaultOption", "Auto-detect")}
-                          options={dynamicOptions.map((opt) => ({ value: opt.value, label: opt.label }))}
+                          placeholder={localizeSchemaOptionLabel("", "Auto-detect", t)}
+                          options={dynamicOptions.map((opt) => ({
+                            value: opt.value,
+                            label: localizeSchemaOptionLabel(opt.value, opt.label, t),
+                          }))}
                           className="w-full"
                         />
                       ) : field.enumValues ? (

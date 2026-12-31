@@ -1,9 +1,11 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ArrowUpRight, FolderPlus, Puzzle, Sparkles, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useWorkbenchExtension } from "../extensions/context.tsx";
+import type { WorkbenchContext } from "../extensions/types.ts";
 import { coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
-import { MacDialog, MacSwitch } from "./ui/MacPrimitives.tsx";
+import { MacDialog, MacSegmentedControl, MacSwitch } from "./ui/MacPrimitives.tsx";
 
 const cleanDesc = (raw: string | null | undefined, fallback: string) =>
   (raw ?? "")
@@ -13,15 +15,28 @@ const cleanDesc = (raw: string | null | undefined, fallback: string) =>
 
 export function SkillCenter() {
   const { t } = useTranslation();
+  const extension = useWorkbenchExtension();
   const {
+    route,
+    capabilities,
+    plugins,
+    skills,
     skills: { installed, skills: builtin, importDirs },
     devices,
+    settings,
+    language,
+    resolvedTheme,
+    refreshDevicesAndPlugins,
     refreshSkills,
+    refreshSettingsAndStorage,
+    openAddDeviceModal,
     requestSkillInsert,
     addToast,
     navigate,
   } = useWorkbenchStore();
 
+  const extraTabs = extension?.skillCenterTabs ?? [];
+  const [activeTab, setActiveTab] = useState<string>("installed");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [localDirDraft, setLocalDirDraft] = useState("");
@@ -107,6 +122,23 @@ export function SkillCenter() {
   };
 
   const noDesc = t("skillsCenter.noDesc");
+  const activeCustomTab = extraTabs.find((tab) => tab.id === activeTab) ?? null;
+  const wbCtx: WorkbenchContext = {
+    route,
+    capabilities,
+    plugins,
+    devices,
+    skills,
+    settings,
+    language,
+    resolvedTheme,
+    navigate,
+    refreshDevices: refreshDevicesAndPlugins,
+    refreshSkills,
+    refreshSettings: refreshSettingsAndStorage,
+    openAddDeviceModal,
+    addToast,
+  };
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -117,9 +149,25 @@ export function SkillCenter() {
             {t("skillsCenter.subtitle", { installed: installed.length, builtin: builtin.length })}
           </span>
         </div>
+        {extraTabs.length > 0 && (
+          <div className="ml-auto flex items-center gap-2 shrink-0">
+            <MacSegmentedControl
+              value={activeCustomTab ? activeCustomTab.id : "installed"}
+              onValueChange={setActiveTab}
+              ariaLabel={t("skillsCenter.title")}
+              options={[
+                { value: "installed", label: t("skillsCenter.installedTab", "Installed") },
+                ...extraTabs.map((tab) => ({ value: tab.id, label: tab.label })),
+              ]}
+            />
+          </div>
+        )}
       </header>
 
       <div className="wb-scroll-page wb-scroll-hidden">
+        {activeCustomTab ? (
+          <div className="wb-centered-col !max-w-[920px]">{activeCustomTab.render(wbCtx)}</div>
+        ) : (
         <div className="wb-centered-col !max-w-[920px]">
           <section>
             <div className="wb-section-head">
@@ -175,17 +223,17 @@ export function SkillCenter() {
                     </span>
                     <div className="wb-row-main">
                       <div className="wb-row-title-line">
-                        <span className="wb-row-title">{skill.name}</span>
+                        <span className="wb-row-title font-semibold text-[13.5px] text-wb-text">{skill.name}</span>
                         {skill.version && (
-                          <span className="text-[11px] text-wb-muted wb-mono shrink-0">
+                          <span className="wb-badge is-neutral wb-mono shrink-0">
                             {/^\d/.test(skill.version) ? `v${skill.version}` : skill.version}
                           </span>
                         )}
-                        <span className="wb-badge is-accent">
+                        <span className="wb-badge is-accent shrink-0">
                           {skill.source === "local" ? t("skillsCenter.sourceLocal") : t("skillsCenter.sourceInstalled")}
                         </span>
                       </div>
-                      <div className="wb-row-desc">{cleanDesc(skill.description, noDesc)}</div>
+                      <div className="wb-row-desc text-[12px] font-normal text-wb-muted">{cleanDesc(skill.description, noDesc)}</div>
                     </div>
                     <div className="wb-row-actions">
                       {skill.enabled && (
@@ -285,12 +333,12 @@ export function SkillCenter() {
                     </span>
                     <div className="wb-row-main">
                       <div className="wb-row-title-line">
-                        <span className="wb-row-title">{b.name}</span>
-                        <span className="wb-badge is-green">
+                        <span className="wb-row-title font-semibold text-[13.5px] text-wb-text">{b.name}</span>
+                        <span className="wb-badge is-green shrink-0">
                           {b.source === "plugin" ? t("skillsCenter.sourcePlugin") : t("skillsCenter.sourceBuiltin")}
                         </span>
                       </div>
-                      <div className="wb-row-desc">{cleanDesc(b.description, noDesc)}</div>
+                      <div className="wb-row-desc text-[12px] font-normal text-wb-muted">{cleanDesc(b.description, noDesc)}</div>
                     </div>
                     <div className="wb-row-actions">
                       <button
@@ -309,6 +357,7 @@ export function SkillCenter() {
             </section>
           )}
         </div>
+        )}
       </div>
 
       <MacDialog

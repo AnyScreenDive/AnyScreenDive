@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Languages, Loader2, Monitor, Moon, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useWorkbenchExtension } from "../extensions/context.tsx";
+import type { WorkbenchContext } from "../extensions/types.ts";
 import type { SupportedLocale } from "../i18n/index.ts";
 import {
   formatProbeError,
@@ -73,10 +75,12 @@ export function SettingsView({
   runtimeExtra,
 }: SettingsViewProps = {}) {
   const { t } = useTranslation();
+  const extension = useWorkbenchExtension();
   const {
-    capabilities, wsConnected, settings, storage, themePref, language,
+    route, capabilities, plugins, devices, skills, wsConnected, settings, storage, themePref, language, resolvedTheme,
     tlsEnabled, tlsTier, caAvailable, passwordConfigured, setupRequired,
     settingsFocusRequest, clearSettingsFocusRequest,
+    navigate, openAddDeviceModal, refreshDevicesAndPlugins, refreshSkills,
     setThemePref, setLanguage, refreshSettingsAndStorage, refreshLlmHealth, addToast,
   } = useWorkbenchStore();
   const showCertTrustRow = tlsTier === "local-ca" && caAvailable;
@@ -174,8 +178,18 @@ export function SettingsView({
     setDirty(false);
   }, [settings]);
 
+  const extSections = extension?.settingsSections ?? [];
+  const extBefore = useMemo(() => extSections.filter((s) => s.placement === "before"), [extSections]);
+  const extAfter = useMemo(() => extSections.filter((s) => s.placement !== "before"), [extSections]);
+  const wbCtx: WorkbenchContext = {
+    route, capabilities, plugins, devices, skills, settings, language, resolvedTheme,
+    navigate, refreshDevices: refreshDevicesAndPlugins, refreshSkills,
+    refreshSettings: refreshSettingsAndStorage, openAddDeviceModal, addToast,
+  };
+
   const indexGroups = useMemo(
     () => [
+      ...extBefore.map((sec) => ({ id: sec.id, label: sec.label })),
       { id: "settings-appearance", label: t("settings.navAppearance") },
       { id: "settings-llm", label: t("settings.navLlmPi") },
       { id: "settings-models", label: t("settings.navLlmSkydive") },
@@ -183,8 +197,9 @@ export function SettingsView({
       ...(showSecuritySection ? [{ id: "settings-security", label: t("settings.navSecurity") }] : []),
       { id: "settings-runtime", label: t("settings.navRuntime") },
       ...(extraSections ?? []).map((sec) => ({ id: sec.id, label: sec.label })),
+      ...extAfter.map((sec) => ({ id: sec.id, label: sec.label })),
     ],
-    [t, extraSections, showSecuritySection],
+    [t, extraSections, showSecuritySection, extBefore, extAfter],
   );
 
   const jumpTo = (id: string) => {
@@ -387,6 +402,11 @@ export function SettingsView({
 
           <div className="wb-settings-main">
             {sectionsBefore}
+            {extBefore.map((sec) => (
+              <div key={sec.id} id={sec.id} className="scroll-mt-4">
+                {sec.render(wbCtx)}
+              </div>
+            ))}
             <Section id="settings-appearance" title={t("settings.sectionAppearance")}>
               <SettingRow
                 title={t("settings.themeLabel")}
@@ -396,7 +416,8 @@ export function SettingsView({
                     value={themePref}
                     onValueChange={setThemePref}
                     ariaLabel={t("settings.themeLabel")}
-                    style={{ minWidth: 236 }}
+                    className="w-[220px]"
+                    style={{ width: 220 }}
                     options={[
                       { value: "system", label: <><Monitor size={11.5} /><span>{t("settings.themeSystem")}</span></> },
                       { value: "light", label: <><Sun size={11.5} /><span>{t("settings.themeLight")}</span></> },
@@ -412,7 +433,8 @@ export function SettingsView({
                     value={language}
                     onValueChange={setLanguage}
                     ariaLabel={t("settings.languageLabel")}
-                    style={{ minWidth: 180 }}
+                    className="w-[220px]"
+                    style={{ width: 220 }}
                     options={[
                       { value: "en", label: <><Languages size={11.5} /><span>{t("common.langEn")}</span></> },
                       { value: "zh-CN", label: t("common.langZh") },
@@ -445,7 +467,7 @@ export function SettingsView({
                   title={t("llm.protocolLabel")}
                   right={
                     <MacSelect
-                      style={{ width: 280 }}
+                      style={{ width: 220 }}
                       ariaLabel={t("llm.protocolLabel")}
                       value={provider}
                       onValueChange={(v) => {
@@ -468,7 +490,7 @@ export function SettingsView({
                   right={
                     <input
                       type="url"
-                      className="wb-input wb-mono !w-[280px]"
+                      className="wb-input wb-mono !w-[220px]"
                       placeholder={PI_PROVIDER_OPTIONS.find((o) => o.value === provider)?.defaultBaseUrl ?? "https://api.openai.com/v1"}
                       value={baseUrl}
                       onChange={(e) => { setBaseUrl(e.target.value); setPiTestResult(null); }}
@@ -490,7 +512,7 @@ export function SettingsView({
                     <input
                       type="password"
                       autoComplete="new-password"
-                      className="wb-input wb-mono !w-[280px]"
+                      className="wb-input wb-mono !w-[220px]"
                       placeholder={hasDefaultApiKey ? "••••••••" : keyOptional ? "" : "sk-..."}
                       value={apiKeyDraft}
                       onChange={(e) => { setApiKeyDraft(e.target.value); setPiTestResult(null); }}
@@ -503,7 +525,7 @@ export function SettingsView({
                   title={t("settings.piModel")}
                   meta={t("settings.piModelHint")}
                   right={
-                    <div className="w-[280px] max-w-full">
+                    <div className="w-[220px] max-w-full">
                       <ModelComboboxField
                         value={piModel}
                         onChange={(val) => { setPiModel(val); setPiTestResult(null); setDirty(true); }}
@@ -522,7 +544,7 @@ export function SettingsView({
                   title={t("settings.piThinkingLevel")}
                   right={
                     <MacSelect
-                      style={{ width: 280 }}
+                      style={{ width: 220 }}
                       ariaLabel={t("settings.piThinkingLevel")}
                       value={piThinkingLevel}
                       onValueChange={(v) => { setPiThinkingLevel(v); setDirty(true); }}
@@ -594,7 +616,7 @@ export function SettingsView({
                       title={t("llm.protocolLabel")}
                       right={
                         <MacSelect
-                          style={{ width: 280 }}
+                          style={{ width: 220 }}
                           ariaLabel={t("llm.protocolLabel")}
                           value={skydiveProvider}
                           onValueChange={(v) => {
@@ -616,7 +638,7 @@ export function SettingsView({
                       right={
                         <input
                           type="url"
-                          className="wb-input wb-mono !w-[280px]"
+                          className="wb-input wb-mono !w-[220px]"
                           placeholder={baseUrl || "https://api.deepseek.com/v1"}
                           value={skydiveBaseUrl}
                           onChange={(e) => { setSkydiveBaseUrl(e.target.value); setSkyTestResult(null); }}
@@ -637,7 +659,7 @@ export function SettingsView({
                         <input
                           type="password"
                           autoComplete="new-password"
-                          className="wb-input wb-mono !w-[280px]"
+                          className="wb-input wb-mono !w-[220px]"
                           placeholder={hasSkydiveApiKey ? "••••••••" : effectiveSkyProvider === "ollama" ? "" : "sk-..."}
                           value={skydiveApiKeyDraft}
                           onChange={(e) => { setSkydiveApiKeyDraft(e.target.value); setSkyTestResult(null); }}
@@ -650,7 +672,7 @@ export function SettingsView({
                 <SettingRow
                   title={t("settings.skydiveModel")}
                   right={
-                    <div className="w-[280px] max-w-full">
+                    <div className="w-[220px] max-w-full">
                       <ModelComboboxField
                         value={skydiveModel}
                         onChange={(val) => {
@@ -719,7 +741,8 @@ export function SettingsView({
                             value={skydiveDialect}
                             onValueChange={(v) => { setDialectOverride(v); setDirty(true); }}
                             ariaLabel={t("settings.skydiveDialect")}
-                            style={{ minWidth: 168 }}
+                            className="w-[220px]"
+                            style={{ width: 220 }}
                             options={[
                               { value: "deepseek", label: t("settings.dialectDeepseek") },
                               { value: "qwen4", label: t("settings.dialectQwen4") },
@@ -819,6 +842,11 @@ export function SettingsView({
             {extraSections?.map((sec) => (
               <div key={sec.id} id={sec.id} className="scroll-mt-4">
                 {sec.content}
+              </div>
+            ))}
+            {extAfter.map((sec) => (
+              <div key={sec.id} id={sec.id} className="scroll-mt-4">
+                {sec.render(wbCtx)}
               </div>
             ))}
             {sectionsAfter}
