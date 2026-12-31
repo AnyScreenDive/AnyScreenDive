@@ -1,6 +1,6 @@
 {
   "name": "anyscreendive",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Cross-platform AI screen automation powered by Open Screen Protocol (OSP v1)",
   "license": "MIT",

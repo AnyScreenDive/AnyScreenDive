@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skydive-ext"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open-source Python extension layer for MiG-NJU/MiniSkydive targeting AnyScreenDive OSP v1 devices"
 readme = "README.md"
 license = { text = "MIT" }
