@@ -197,7 +197,14 @@
   .wb-viewport-host { --surface-canvas: var(--wb-canvas); --surface-card: var(--wb-surface-card); --text-primary: var(--wb-text-primary); --text-secondary: var(--wb-text-secondary); display: flex; flex-direction: column; min-height: 0; }
   .wb-split-divider { width: 7px; flex-shrink: 0; cursor: col-resize; display: flex; align-items: center; justify-content: center; touch-action: none; &::after { content: ""; width: 1px; height: 100%; background: var(--wb-separator); transition: width 140ms var(--wb-ease-out), background-color 140ms var(--wb-ease-out); } &:hover::after, &.is-dragging::after { width: 2px; background: var(--wb-accent); } }
   .wb-app-tile-wrap { position: relative; min-width: 0; &:hover .wb-app-tile-menu, &:focus-within .wb-app-tile-menu { opacity: 1; } }
+  .wb-detail-stage-pane { display: flex; flex-direction: column; height: 100%; min-width: 260px; flex-shrink: 0; overflow: hidden; background: var(--wb-canvas); }
   .wb-right-workspace { flex: 1; min-width: 420px; display: flex; flex-direction: column; height: 100%; overflow: hidden; background: var(--wb-surface-card); container-type: inline-size; container-name: right-pane; }
+  @media (max-width: 780px) {
+    .wb-detail-layout { flex-direction: column; }
+    .wb-detail-stage-pane { width: 100% !important; min-width: 0; flex: 0 0 42%; height: 42%; }
+    .wb-split-divider { display: none; }
+    .wb-right-workspace { min-width: 0 !important; width: 100%; height: auto; flex: 1 1 0%; min-height: 0; }
+  }
   .wb-topbar-segmented { min-width: 132px; }
   .wb-session-select-trigger { min-width: 64px; max-width: 132px; flex-shrink: 1; }
   .wb-env-strip-wrap { position: relative; min-width: 0; max-width: 152px; flex: 0 1 auto; }

@@ -371,7 +371,7 @@ export function DeviceDetail({
   return (
     <div ref={containerRef} className="wb-detail-layout flex-1 min-h-0 flex overflow-hidden bg-wb-canvas">
       <div
-        className="flex flex-col h-full min-w-[260px] shrink-0 overflow-hidden bg-wb-canvas"
+        className="wb-detail-stage-pane"
         style={{ width: `${Math.round(browserSplitRatio * 100)}%` }}
       >
         {isBrowser ? (
@@ -432,7 +432,7 @@ export function DeviceDetail({
         aria-valuenow={Math.round(browserSplitRatio * 100)}
       />
 
-      <section className="wb-right-workspace flex-1 min-w-[320px] min-h-0 flex flex-col bg-wb-card overflow-hidden" aria-label={device.name}>
+      <section className="wb-right-workspace flex-1 min-h-0 flex flex-col bg-wb-card overflow-hidden" aria-label={device.name}>
         <DeviceDetailTopbar
           device={device}
           currentUrl={currentUrl || undefined}

@@ -63,8 +63,11 @@ fi
 probe_speed() {
   local url="$1"
   local max_time="${2:-4}"
+  local range="${3:-}"
   local out code spd
-  out="$(curl -fsSL --connect-timeout 2 --max-time "$max_time" -o /dev/null -w '%{http_code} %{speed_download}' "$url" 2>/dev/null)" || { echo "0"; return 0; }
+  local -a extra=()
+  [ -n "$range" ] && extra=(-r "$range")
+  out="$(curl -fsSL "${extra[@]}" --connect-timeout 2 --max-time "$max_time" -o /dev/null -w '%{http_code} %{speed_download}' "$url" 2>/dev/null)" || { echo "0"; return 0; }
   code="${out%% *}"
   spd="${out##* }"
   spd="${spd%%.*}"
@@ -75,6 +78,46 @@ probe_speed() {
   fi
 }
 
+resolve_pypi_wheel_url() {
+  local index_url="$1"
+  local body href origin
+  body="$(curl --http1.1 -fsSL --connect-timeout 2 --max-time 4 "${index_url}pillow/" 2>/dev/null || true)"
+  [ -n "$body" ] || return 1
+  href="$(printf '%s' "$body" | grep -oE 'href="[^"]*manylinux[^"]*\.whl' | tail -n 1 | sed 's/^href="//; s/#.*$//' || true)"
+  [ -n "$href" ] || href="$(printf '%s' "$body" | grep -oE 'href="[^"]+\.whl' | tail -n 1 | sed 's/^href="//; s/#.*$//' || true)"
+  [ -n "$href" ] || return 1
+  case "$href" in
+    http://*|https://*) printf '%s\n' "$href" ;;
+    /*)
+      origin="$(printf '%s' "$index_url" | sed -E 's|^(https?://[^/]+).*|\1|')"
+      printf '%s%s\n' "$origin" "$href"
+      ;;
+    *) printf '%spillow/%s\n' "$index_url" "$href" ;;
+  esac
+}
+
+pick_ranked_pypi_mirrors() {
+  local cand whl_url spd
+  local -a entries=()
+  for cand in "$@"; do
+    whl_url="$(resolve_pypi_wheel_url "$cand" || true)"
+    if [ -z "$whl_url" ]; then
+      echo "[warn] PyPI index unreachable or no wheel link: ${cand}" >&2
+      continue
+    fi
+    spd="$( { curl --http1.1 -fsSL -A "pip/25.0.1" -r 0-1048575 --connect-timeout 2 --max-time 4 -o /dev/null -w '%{http_code} %{speed_download} %{size_download}' "$whl_url" 2>/dev/null || true; } \
+      | awk '$1>=200 && $1<400 && $3>=1048576 {split($2,a,"."); print a[1]+0; ok=1} END {if(!ok) print 0}')"
+    if [ "${spd:-0}" -gt 0 ]; then
+      echo "  [probe] ${cand} http1.1_wheel=${spd} B/s" >&2
+      entries+=("${spd} ${cand}")
+    else
+      echo "[warn] PyPI wheel slow/unreachable: ${cand}" >&2
+    fi
+  done
+  [ "${#entries[@]}" -gt 0 ] || return 1
+  printf '%s\n' "${entries[@]}" | sort -rn | awk '{print $2}'
+}
+
 pick_fastest_mirror() {
   local suffix="$1"; shift
   local best_url="" best_spd=0 spd cand
@@ -83,9 +126,6 @@ pick_fastest_mirror() {
     if [ "$spd" -gt "$best_spd" ]; then
       best_spd="$spd"
       best_url="$cand"
-      if [ "$best_spd" -ge 1048576 ]; then
-        break
-      fi
     elif [ "$spd" -eq 0 ]; then
       echo "[warn] mirror unreachable/slow: ${cand}" >&2
     fi
@@ -104,7 +144,7 @@ NPM_REGISTRY="${NPM_CONFIG_REGISTRY:-${npm_config_registry:-}}"
 if [ -n "$NPM_REGISTRY" ]; then
   echo "[ok] npm registry (from env): ${NPM_REGISTRY}"
 else
-  NPM_REGISTRY="$(pick_fastest_mirror "/zod" "https://registry.npmjs.org" "https://registry.npmmirror.com" || true)"
+  NPM_REGISTRY="$(pick_fastest_mirror "/zod/latest" "https://registry.npmjs.org" "https://registry.npmmirror.com" || true)"
   if [ -z "$NPM_REGISTRY" ]; then
     echo "ERROR: No reachable npm registry found. Set HTTPS_PROXY or NPM_CONFIG_REGISTRY and retry." >&2
     exit 1
@@ -146,39 +186,54 @@ if PY_BIN="$(find_python)"; then
     PIP_BIN="${VENV_DIR}/bin/pip"
     PIP_TIMEOUT="${PIP_DEFAULT_TIMEOUT:-20}"
     PIP_ARGS=(--default-timeout="$PIP_TIMEOUT" --retries=2)
+    PIP_MAJOR="$("${VENV_DIR}/bin/python" -c 'import pip; print(int(pip.__version__.split(".")[0]))' 2>/dev/null || echo 0)"
+    local_pypi_candidates=()
     SELECTED_PYPI="${PIP_INDEX_URL:-}"
     if [ -n "$SELECTED_PYPI" ]; then
       echo "[ok] PyPI index (from env): ${SELECTED_PYPI}"
+      local_pypi_candidates=("$SELECTED_PYPI")
     else
-      SELECTED_PYPI="$(pick_fastest_mirror "pillow/" \
-        "https://pypi.org/simple/" \
-        "https://mirrors.aliyun.com/pypi/simple/" \
+      while IFS= read -r mirror; do
+        [ -n "$mirror" ] && local_pypi_candidates+=("$mirror")
+      done < <(pick_ranked_pypi_mirrors \
         "https://mirrors.ustc.edu.cn/pypi/simple/" \
-        "https://pypi.tuna.tsinghua.edu.cn/simple/" || true)"
-      if [ -z "$SELECTED_PYPI" ]; then
+        "https://mirrors.aliyun.com/pypi/simple/" \
+        "https://pypi.tuna.tsinghua.edu.cn/simple/" \
+        "https://pypi.org/simple/" || true)
+      if [ "${#local_pypi_candidates[@]}" -eq 0 ]; then
         echo "ERROR: No reachable PyPI index found. Set HTTPS_PROXY or PIP_INDEX_URL and retry." >&2
         exit 1
       fi
+    fi
+
+    install_py_ok=0
+    for SELECTED_PYPI in "${local_pypi_candidates[@]}"; do
       echo "[ok] PyPI index selected: ${SELECTED_PYPI}"
-    fi
-    PIP_HOST="$(url_host "$SELECTED_PYPI")"
-    PIP_ARGS+=(-i "$SELECTED_PYPI" --trusted-host "$PIP_HOST")
-
-    PIP_MAJOR="$("${VENV_DIR}/bin/python" -c 'import pip; print(int(pip.__version__.split(".")[0]))' 2>/dev/null || echo 0)"
-    if [ "$PIP_MAJOR" -lt 23 ]; then
-      echo "==> Upgrading pip (found major=${PIP_MAJOR})"
-      "$PIP_BIN" install "${PIP_ARGS[@]}" --upgrade pip
-    fi
-
-    # Install skydive/upstream with --no-deps to skip ~100 MB of unused voice/ONNX wheels (sherpa-onnx, onnxruntime, sounddevice).
-    echo "==> Installing skydive/upstream (--no-deps, keeps upstream 0-diff)"
-    "$PIP_BIN" install "${PIP_ARGS[@]}" --no-deps -e "${REPO_ROOT}/skydive/upstream"
-    if [ "$INSTALL_DEV" -eq 1 ]; then
-      echo "==> Installing skydive_ext[dev] runtime + test deps"
-      "$PIP_BIN" install "${PIP_ARGS[@]}" -e "${REPO_ROOT}/skydive[dev]"
-    else
-      echo "==> Installing skydive_ext runtime deps"
-      "$PIP_BIN" install "${PIP_ARGS[@]}" -e "${REPO_ROOT}/skydive"
+      PIP_HOST="$(url_host "$SELECTED_PYPI")"
+      PIP_ARGS=(--default-timeout="$PIP_TIMEOUT" --retries=2 -i "$SELECTED_PYPI" --trusted-host "$PIP_HOST")
+      if [ "$PIP_MAJOR" -lt 23 ]; then
+        echo "==> Upgrading pip (found major=${PIP_MAJOR})"
+        "$PIP_BIN" install "${PIP_ARGS[@]}" --upgrade pip || { echo "[warn] pip upgrade failed on ${SELECTED_PYPI}; trying next mirror" >&2; continue; }
+      fi
+      # Install skydive/upstream with --no-deps to skip ~100 MB of unused voice/ONNX wheels (sherpa-onnx, onnxruntime, sounddevice).
+      echo "==> Installing skydive/upstream (--no-deps, keeps upstream 0-diff)"
+      if ! "$PIP_BIN" install "${PIP_ARGS[@]}" --no-deps -e "${REPO_ROOT}/skydive/upstream"; then
+        echo "[warn] skydive/upstream install failed on ${SELECTED_PYPI}; trying next mirror" >&2
+        continue
+      fi
+      if [ "$INSTALL_DEV" -eq 1 ]; then
+        echo "==> Installing skydive_ext[dev] runtime + test deps"
+        "$PIP_BIN" install "${PIP_ARGS[@]}" -e "${REPO_ROOT}/skydive[dev]" || { echo "[warn] skydive[dev] failed on ${SELECTED_PYPI}; trying next mirror" >&2; continue; }
+      else
+        echo "==> Installing skydive_ext runtime deps"
+        "$PIP_BIN" install "${PIP_ARGS[@]}" -e "${REPO_ROOT}/skydive" || { echo "[warn] skydive failed on ${SELECTED_PYPI}; trying next mirror" >&2; continue; }
+      fi
+      install_py_ok=1
+      break
+    done
+    if [ "$install_py_ok" -ne 1 ]; then
+      echo "ERROR: Python dependency installation failed across all PyPI mirrors." >&2
+      exit 1
     fi
     "${VENV_DIR}/bin/python" -c "import skydive_agent, skydive_ext; print('[ok] skydive/.venv ready (lean runtime)')"
   fi
