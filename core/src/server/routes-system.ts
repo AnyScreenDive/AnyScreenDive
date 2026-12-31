@@ -16,6 +16,7 @@ import type { CorePaths } from "../config/paths.ts";
 import { resolvePiModelConfig, resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
 import {
   isEndpointConfigured,
+  listLlmModels,
   LlmEndpointDraftSchema,
   probeLlmHealth,
   testLlmEndpoint,
@@ -151,6 +152,7 @@ function redactEndpoint<
     headers?: Record<string, string>;
     thinkingLevel?: string;
     dialect?: string;
+    availableModels?: string[];
   },
 >(ep: T | undefined) {
   if (!ep) return undefined;
@@ -168,6 +170,7 @@ function redactEndpoint<
     ...(ep.maxTokens !== undefined ? { maxTokens: ep.maxTokens } : {}),
     ...(ep.thinkingLevel !== undefined ? { thinkingLevel: ep.thinkingLevel } : {}),
     ...(ep.dialect !== undefined ? { dialect: ep.dialect } : {}),
+    ...(ep.availableModels?.length ? { availableModels: ep.availableModels } : {}),
     hasApiKey,
     hasHeaders,
     keyOptional,
@@ -460,6 +463,11 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
       testLlmEndpoint("skydive", body.skydive, settings),
     ]);
     return c.json({ ok: pi.ok && skydive.ok, pi, skydive });
+  });
+
+  app.post("/api/v1/settings/list-models", jsonValidator(LlmEndpointDraftSchema), async (c) => {
+    const settings = await deps.settingsStore.load();
+    return c.json(await listLlmModels(c.req.valid("json"), settings));
   });
 
   app.get("/api/v1/storage", async (c) => {

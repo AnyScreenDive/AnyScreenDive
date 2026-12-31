@@ -42,6 +42,14 @@ export interface LlmTestTargetResult {
   readonly visionChecked?: boolean;
 }
 
+export interface LlmListModelsResult {
+  readonly ok: boolean;
+  readonly models: string[];
+  readonly latencyMs: number;
+  readonly errorCode?: LlmProbeErrorCode;
+  readonly detail?: string;
+}
+
 export const LlmEndpointDraftSchema = z.object({
   provider: LlmProviderKindSchema.optional(),
   baseUrl: z.string().trim().optional(),
@@ -49,6 +57,7 @@ export const LlmEndpointDraftSchema = z.object({
   apiKey: z.string().nullable().optional(),
   apiKeyEnv: z.string().trim().nullable().optional(),
   headers: z.record(z.string()).nullable().optional(),
+  target: z.enum(["pi", "skydive"]).optional(),
 });
 export type LlmEndpointDraft = z.infer<typeof LlmEndpointDraftSchema>;
 
@@ -57,6 +66,7 @@ const ONE_PX_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 const HEALTH_TIMEOUT_MS = 3_500;
+const LIST_MODELS_TIMEOUT_MS = 8_000;
 const TEST_TIMEOUT_MS = 15_000;
 
 function extractHostLabel(rawUrl: string | undefined): string {
@@ -394,5 +404,125 @@ export async function testLlmEndpoint(
       return { ok: false, latencyMs, errorCode: "UNREACHABLE", detail: info.message || "Endpoint unreachable" };
     }
     return { ok: false, latencyMs, errorCode: "UNKNOWN", detail: info.message || "Request failed" };
+  }
+}
+
+function stripEndpointSuffix(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "").replace(/\/(?:chat\/completions|responses|messages|models)$/i, "");
+}
+
+function extractModelIds(payload: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (val: unknown) => {
+    if (typeof val !== "string") return;
+    const id = val.trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(id);
+  };
+  if (payload && typeof payload === "object") {
+    const obj = payload as { data?: unknown; models?: unknown };
+    if (Array.isArray(obj.data)) {
+      for (const item of obj.data) {
+        if (typeof item === "string") push(item);
+        else if (item && typeof item === "object") {
+          const rec = item as { id?: unknown; name?: unknown };
+          push(rec.id ?? rec.name);
+        }
+      }
+    }
+    if (Array.isArray(obj.models)) {
+      for (const item of obj.models) {
+        if (typeof item === "string") push(item);
+        else if (item && typeof item === "object") {
+          const rec = item as { id?: unknown; name?: unknown };
+          push(rec.id ?? rec.name);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export async function listLlmModels(
+  draft: LlmEndpointDraft | undefined,
+  savedSettings: CoreSettings,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<LlmListModelsResult> {
+  const target = draft?.target === "skydive" ? "skydive" : "pi";
+  const savedTarget =
+    target === "pi" ? resolvePiModelConfig(savedSettings) : resolveSkydiveModelConfig(savedSettings);
+  const config = mergeDraftWithSaved({ ...draft, model: draft?.model || "probe" }, savedTarget, savedSettings.llm.default);
+
+  if (!config.baseUrl.trim()) {
+    return { ok: false, models: [], latencyMs: 0, errorCode: "BAD_REQUEST", detail: "Base URL is required" };
+  }
+  let resolved;
+  try {
+    resolved = resolveLlmEndpoint(config, env);
+  } catch (err) {
+    return {
+      ok: false,
+      models: [],
+      latencyMs: 0,
+      errorCode: "BAD_REQUEST",
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (!resolved.apiKey && resolved.provider !== "ollama") {
+    return { ok: false, models: [], latencyMs: 0, errorCode: "MISSING_KEY", detail: "API key is required" };
+  }
+
+  const stripped = stripEndpointSuffix(resolved.baseUrl);
+  const primaryUrl =
+    resolved.provider === "anthropic"
+      ? stripped.endsWith("/v1")
+        ? `${stripped}/models`
+        : `${stripped}/v1/models`
+      : resolved.provider === "ollama"
+        ? `${new URL(resolved.baseUrl).origin}/v1/models`
+        : `${stripped}/models`;
+
+  const reqHeaders: Record<string, string> = { ...resolved.headers };
+  delete reqHeaders["Content-Type"];
+
+  const startedAt = Date.now();
+  const fetchIds = async (url: string) => {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json", ...reqHeaders },
+      signal: AbortSignal.timeout(LIST_MODELS_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      return { ok: false as const, status: res.status, txt };
+    }
+    const json = await res.json().catch(() => null);
+    return { ok: true as const, models: extractModelIds(json) };
+  };
+
+  try {
+    let outcome = await fetchIds(primaryUrl);
+    if (!outcome.ok && resolved.provider === "ollama") {
+      const tagsUrl = `${new URL(resolved.baseUrl).origin}/api/tags`;
+      outcome = await fetchIds(tagsUrl);
+    }
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (outcome.ok) {
+      return { ok: true, models: outcome.models, latencyMs };
+    }
+    const classified = classifyHttpError(outcome.status, outcome.txt);
+    return { ok: false, models: [], latencyMs, ...classified };
+  } catch (err) {
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const info = isNetworkFailure(err);
+    if (info.timeout) {
+      return { ok: false, models: [], latencyMs, errorCode: "TIMEOUT", detail: info.message || "Request timed out" };
+    }
+    if (info.unreachable) {
+      return { ok: false, models: [], latencyMs, errorCode: "UNREACHABLE", detail: info.message || "Endpoint unreachable" };
+    }
+    return { ok: false, models: [], latencyMs, errorCode: "UNKNOWN", detail: info.message || "Failed to list models" };
   }
 }

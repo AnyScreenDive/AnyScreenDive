@@ -6,32 +6,33 @@ import {
   inferSkydiveDialect,
   isAdaptedSkydiveModel,
   mapPiProviderForSkydive,
-  PI_RECOMMENDED_PRESETS,
+  PI_PROVIDER_OPTIONS,
   shouldDedupeToast,
-  SKYDIVE_RECOMMENDED_PRESETS,
+  sortSkydiveModels,
 } from "../src/lib/llmCatalog.ts";
 import { canUseLlm } from "../src/store/llmProvider.ts";
 
-test("2026 recommended presets cover required Pi and Skydive models", () => {
-  const piModels = new Set(PI_RECOMMENDED_PRESETS.map((p) => p.model));
-  for (const m of [
+test("sortSkydiveModels deduplicates and ranks DeepSeek > Kimi > Qwen > others", () => {
+  const ranked = sortSkydiveModels([
     "gpt-6.2-sol",
-    "gpt-6.3-astra",
-    "claude-sonnet-5-6",
-    "claude-opus-5-6",
-    "gemini-4-neon",
-    "gemini-4-carbon",
-    "deepseek-v4-pro",
+    "qwen3-vl-plus",
+    "kimi-k3",
     "deepseek-flash",
-    "qwen3",
-  ]) {
-    assert.ok(piModels.has(m), `Missing Pi preset ${m}`);
-  }
-  assert.equal(SKYDIVE_RECOMMENDED_PRESETS[0]?.model, "deepseek-flash");
-  assert.equal(SKYDIVE_RECOMMENDED_PRESETS[0]?.recommended, true);
-  assert.ok(SKYDIVE_RECOMMENDED_PRESETS.some((p) => p.model === "kimi-k3"));
-  assert.ok(SKYDIVE_RECOMMENDED_PRESETS.some((p) => p.model === "qwen3-vl-plus"));
-  assert.ok(SKYDIVE_RECOMMENDED_PRESETS.some((p) => p.model === "qwen4-vl"));
+    "claude-sonnet-5-6",
+    "deepseek-flash",
+    "qwen4-vl",
+  ]);
+  assert.deepEqual(ranked, [
+    { id: "deepseek-flash", recommended: true },
+    { id: "kimi-k3", recommended: true },
+    { id: "qwen3-vl-plus", recommended: true },
+    { id: "qwen4-vl", recommended: true },
+    { id: "gpt-6.2-sol" },
+    { id: "claude-sonnet-5-6" },
+  ]);
+  assert.ok(PI_PROVIDER_OPTIONS.some((p) => p.value === "openai-responses"));
+  assert.ok(PI_PROVIDER_OPTIONS.some((p) => p.value === "anthropic"));
+  assert.ok(PI_PROVIDER_OPTIONS.some((p) => p.value === "ollama"));
 });
 
 test("isAdaptedSkydiveModel and inferSkydiveDialect classify models accurately", () => {

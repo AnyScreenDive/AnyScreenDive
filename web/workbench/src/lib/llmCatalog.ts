@@ -5,110 +5,58 @@ export type PiProviderKind = "openai-responses" | "openai-compatible" | "anthrop
 export type SkydiveProviderKind = "deepseek" | "openai-compatible" | "anthropic" | "ollama";
 export type SkydiveDialectKind = "deepseek" | "qwen4";
 
-export interface PiModelPreset {
-  readonly id: string;
+export interface ProviderOption<T extends string> {
+  readonly value: T;
   readonly label: string;
-  readonly provider: PiProviderKind;
-  readonly baseUrl: string;
-  readonly model: string;
-  readonly recommended?: boolean;
-  readonly keyOptional?: boolean;
+  readonly defaultBaseUrl: string;
 }
 
-export interface SkydiveModelPreset {
+export const PI_PROVIDER_OPTIONS: ReadonlyArray<ProviderOption<PiProviderKind>> = [
+  { value: "openai-responses", label: "OpenAI Responses", defaultBaseUrl: "https://api.openai.com/v1" },
+  { value: "anthropic", label: "Anthropic", defaultBaseUrl: "https://api.anthropic.com" },
+  { value: "openai-compatible", label: "OpenAI Chat", defaultBaseUrl: "https://api.openai.com/v1" },
+  { value: "deepseek", label: "DeepSeek", defaultBaseUrl: "https://api.deepseek.com/v1" },
+  { value: "ollama", label: "Ollama", defaultBaseUrl: "http://localhost:11434/v1" },
+];
+
+export const SKYDIVE_PROVIDER_OPTIONS: ReadonlyArray<ProviderOption<SkydiveProviderKind>> = [
+  { value: "deepseek", label: "DeepSeek", defaultBaseUrl: "https://api.deepseek.com/v1" },
+  { value: "openai-compatible", label: "OpenAI Chat", defaultBaseUrl: "https://api.moonshot.cn/v1" },
+  { value: "anthropic", label: "Anthropic", defaultBaseUrl: "https://api.anthropic.com" },
+  { value: "ollama", label: "Ollama", defaultBaseUrl: "http://localhost:11434/v1" },
+];
+
+export interface ModelChoiceItem {
   readonly id: string;
-  readonly label: string;
-  readonly noteZh: string;
-  readonly noteEn: string;
-  readonly provider: SkydiveProviderKind;
-  readonly baseUrl: string;
-  readonly model: string;
-  readonly dialect: SkydiveDialectKind;
   readonly recommended?: boolean;
-  readonly keyOptional?: boolean;
 }
 
-export const PI_PROVIDER_OPTIONS: ReadonlyArray<{ readonly value: PiProviderKind; readonly label: string; readonly defaultBaseUrl: string; readonly defaultModel: string }> = [
-  { value: "openai-responses", label: "OpenAI Responses", defaultBaseUrl: "https://api.openai.com/v1", defaultModel: "gpt-6.2-sol" },
-  { value: "anthropic", label: "Anthropic", defaultBaseUrl: "https://api.anthropic.com", defaultModel: "claude-sonnet-5-6" },
-  { value: "openai-compatible", label: "OpenAI Chat", defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", defaultModel: "gemini-4-neon" },
-  { value: "deepseek", label: "DeepSeek", defaultBaseUrl: "https://api.deepseek.com/v1", defaultModel: "deepseek-v4-pro" },
-  { value: "ollama", label: "Ollama", defaultBaseUrl: "http://localhost:11434/v1", defaultModel: "qwen3" },
-];
+function skydiveRank(id: string): number {
+  const low = id.toLowerCase();
+  if (low.includes("deepseek")) return 0;
+  if (low.includes("kimi")) return 1;
+  if (low.includes("qwen")) return 2;
+  return 3;
+}
 
-export const SKYDIVE_PROVIDER_OPTIONS: ReadonlyArray<{ readonly value: SkydiveProviderKind; readonly label: string; readonly defaultBaseUrl: string; readonly defaultModel: string }> = [
-  { value: "deepseek", label: "DeepSeek", defaultBaseUrl: "https://api.deepseek.com/v1", defaultModel: "deepseek-flash" },
-  { value: "openai-compatible", label: "OpenAI Chat", defaultBaseUrl: "https://api.moonshot.cn/v1", defaultModel: "kimi-k3" },
-  { value: "anthropic", label: "Anthropic", defaultBaseUrl: "https://api.anthropic.com", defaultModel: "" },
-  { value: "ollama", label: "Ollama", defaultBaseUrl: "http://localhost:11434/v1", defaultModel: "qwen3-vl" },
-];
-
-export const PI_RECOMMENDED_PRESETS: ReadonlyArray<PiModelPreset> = [
-  { id: "pi-gpt-6.2-sol", label: "gpt-6.2-sol", provider: "openai-responses", baseUrl: "https://api.openai.com/v1", model: "gpt-6.2-sol", recommended: true },
-  { id: "pi-gpt-6.3-astra", label: "gpt-6.3-astra", provider: "openai-responses", baseUrl: "https://api.openai.com/v1", model: "gpt-6.3-astra" },
-  { id: "pi-claude-sonnet-5-6", label: "claude-sonnet-5-6", provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-5-6", recommended: true },
-  { id: "pi-claude-opus-5-6", label: "claude-opus-5-6", provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-opus-5-6" },
-  { id: "pi-gemini-4-neon", label: "gemini-4-neon", provider: "openai-compatible", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-4-neon" },
-  { id: "pi-gemini-4-carbon", label: "gemini-4-carbon", provider: "openai-compatible", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-4-carbon" },
-  { id: "pi-deepseek-v4-pro", label: "deepseek-v4-pro", provider: "deepseek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-v4-pro" },
-  { id: "pi-deepseek-flash", label: "deepseek-flash", provider: "deepseek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-flash" },
-  { id: "pi-ollama-qwen3", label: "Ollama qwen3", provider: "ollama", baseUrl: "http://localhost:11434/v1", model: "qwen3", keyOptional: true },
-];
-
-export const SKYDIVE_RECOMMENDED_PRESETS: ReadonlyArray<SkydiveModelPreset> = [
-  {
-    id: "sky-deepseek-flash",
-    label: "DeepSeek V4.1 Flash",
-    noteZh: "推荐 · 速度与定位最优",
-    noteEn: "Recommended · Best speed & grounding",
-    provider: "deepseek",
-    baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-flash",
-    dialect: "deepseek",
-    recommended: true,
-  },
-  {
-    id: "sky-kimi-k3",
-    label: "Kimi K3",
-    noteZh: "DeepSeek 方言适配",
-    noteEn: "DeepSeek dialect",
-    provider: "openai-compatible",
-    baseUrl: "https://api.moonshot.cn/v1",
-    model: "kimi-k3",
-    dialect: "deepseek",
-  },
-  {
-    id: "sky-qwen3-vl-plus",
-    label: "qwen3-vl-plus",
-    noteZh: "Qwen4 方言",
-    noteEn: "Qwen4 dialect",
-    provider: "openai-compatible",
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    model: "qwen3-vl-plus",
-    dialect: "qwen4",
-  },
-  {
-    id: "sky-qwen4-vl",
-    label: "qwen4-vl",
-    noteZh: "Qwen4 方言",
-    noteEn: "Qwen4 dialect",
-    provider: "openai-compatible",
-    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    model: "qwen4-vl",
-    dialect: "qwen4",
-  },
-  {
-    id: "sky-ollama-qwen3-vl",
-    label: "Ollama qwen3-vl",
-    noteZh: "本地免 Key",
-    noteEn: "Local, no key",
-    provider: "ollama",
-    baseUrl: "http://localhost:11434/v1",
-    model: "qwen3-vl",
-    dialect: "qwen4",
-    keyOptional: true,
-  },
-];
+/**
+ * Deduplicates and prioritizes Skydive-adapted models (DeepSeek > Kimi > Qwen > others),
+ * flagging adapted families with `recommended: true`.
+ */
+export function sortSkydiveModels(models: readonly string[]): ModelChoiceItem[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of models) {
+    const id = raw.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    unique.push(id);
+  }
+  return unique
+    .map((id, idx) => ({ id, rank: skydiveRank(id), idx }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map(({ id, rank }) => ({ id, ...(rank < 3 ? { recommended: true } : {}) }));
+}
 
 export function isAdaptedSkydiveModel(model: string): boolean {
   const m = model.trim().toLowerCase();
@@ -202,7 +150,7 @@ export function classifyLlmError(rawError: string, locale: SupportedLocale): Cla
       isModelError: true,
       code: "VISION_UNSUPPORTED",
       title: isZh ? "当前模型不支持图像输入" : "Model does not support image input",
-      description: isZh ? "Skydive 需要视觉模型，建议选用 DeepSeek V4.1 Flash / Kimi K3 / Qwen-VL。" : "Skydive requires vision input (DeepSeek V4.1 Flash / Kimi K3 / Qwen-VL).",
+      description: isZh ? "Skydive 需要视觉模型，优选 DeepSeek（如 DeepSeek V4.1 Flash），同时适配 Kimi 与 Qwen。" : "Skydive requires vision input (DeepSeek preferred, plus Kimi and Qwen).",
     };
   }
   return { isModelError: false, title: raw };

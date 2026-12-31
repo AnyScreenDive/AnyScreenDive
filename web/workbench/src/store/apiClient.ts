@@ -9,6 +9,7 @@ import type {
   DeviceItemDTO,
   LlmEndpointDraftDTO,
   LlmHealthDTO,
+  LlmListModelsResponseDTO,
   LlmTestResponseDTO,
   LogEntryDTO,
   PluginManifestDTO,
@@ -335,6 +336,12 @@ export const coreApi = {
     requestJson<LlmTestResponseDTO>("/api/v1/settings/test-llm", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  listLlmModels: (draft: LlmEndpointDraftDTO) =>
+    requestJson<LlmListModelsResponseDTO>("/api/v1/settings/list-models", {
+      method: "POST",
+      body: JSON.stringify(draft),
     }),
 
   getStorage: () => requestJson<StorageQuotaDTO>("/api/v1/storage"),

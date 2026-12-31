@@ -92,7 +92,10 @@ export interface LlmEndpointViewDTO {
 
 export interface LlmModelConfigDTO {
   readonly default?: LlmEndpointViewDTO;
-  readonly pi?: LlmEndpointViewDTO & { readonly thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" };
+  readonly pi?: LlmEndpointViewDTO & {
+    readonly thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+    readonly availableModels?: readonly string[];
+  };
   readonly skydive?: LlmEndpointViewDTO & { readonly dialect?: "deepseek" | "qwen4" };
   // Convenience flat fallback if a server returns flattened fields
   readonly provider?: "openai-compatible" | "openai-responses" | "anthropic" | "deepseek" | "ollama" | string;
@@ -143,6 +146,15 @@ export interface LlmEndpointDraftDTO {
   readonly model?: string;
   readonly apiKey?: string | null;
   readonly apiKeyEnv?: string | null;
+  readonly target?: "pi" | "skydive";
+}
+
+export interface LlmListModelsResponseDTO {
+  readonly ok: boolean;
+  readonly models: string[];
+  readonly latencyMs: number;
+  readonly errorCode?: LlmProbeErrorCode;
+  readonly detail?: string;
 }
 
 export interface LlmTestTargetDTO {

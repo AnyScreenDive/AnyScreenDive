@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createDefaultCoreSettings } from "../src/config/settings.ts";
-import { probeLlmHealth, testLlmEndpoint } from "../src/llm/probe.ts";
+import { listLlmModels, probeLlmHealth, testLlmEndpoint } from "../src/llm/probe.ts";
 import { resolveLlmEndpoint } from "../src/llm/registry.ts";
 import { startCoreServer } from "../src/server/index.ts";
 
@@ -312,6 +312,95 @@ test("llm-health and test-llm classify loopback responses across all 3 protocols
         (await testLlmEndpoint("skydive", { provider: "openai-compatible", baseUrl: `${baseUrl}/v1`, model: "m", apiKey: "k" }, saved, {})).errorCode,
         "VISION_UNSUPPORTED",
       );
+    },
+  );
+});
+
+test("listLlmModels supports OpenAI /models, Anthropic /v1/models, Ollama /api/tags fallback, 404 degradation, and same-origin key reuse", async () => {
+  const baseSettings = createDefaultCoreSettings();
+  let mode: "openai" | "anthropic" | "ollama_tags" | "404" = "openai";
+
+  await withLoopbackServer(
+    (req, res) => {
+      if (mode === "404") {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not found" }));
+        return;
+      }
+      if (mode === "anthropic") {
+        assert.equal(req.url, "/v1/models");
+        assert.equal(req.headers["x-api-key"], "sk-ant-list");
+        assert.equal(req.headers["anthropic-version"], "2023-06-01");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "claude-sonnet-5-6" }, { id: "claude-opus-5-6" }, { id: "claude-sonnet-5-6" }] }));
+        return;
+      }
+      if (mode === "ollama_tags") {
+        if (req.url === "/v1/models") {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        assert.equal(req.url, "/api/tags");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ models: [{ name: "qwen3-vl:8b" }, { name: "llama3:8b" }] }));
+        return;
+      }
+      assert.equal(req.url, "/v1/models");
+      assert.equal(req.headers.authorization, "Bearer sk-saved-list");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "gpt-6.2-sol" }, { id: "deepseek-flash" }, { id: "deepseek-flash" }] }));
+    },
+    async (baseUrl) => {
+      const saved = {
+        ...baseSettings,
+        llm: {
+          default: {
+            provider: "openai-compatible" as const,
+            baseUrl: `${baseUrl}/v1`,
+            model: "gpt-6.2-sol",
+            apiKey: "sk-saved-list",
+            statefulKvCache: false,
+          },
+        },
+      };
+
+      // OpenAI /models strips /chat/completions suffix and reuses saved same-origin key.
+      const oai = await listLlmModels(
+        { target: "pi", provider: "openai-compatible", baseUrl: `${baseUrl}/v1/chat/completions` },
+        saved,
+        {},
+      );
+      assert.equal(oai.ok, true);
+      assert.deepEqual(oai.models, ["gpt-6.2-sol", "deepseek-flash"]);
+
+      mode = "anthropic";
+      const anth = await listLlmModels(
+        { target: "pi", provider: "anthropic", baseUrl, apiKey: "sk-ant-list" },
+        saved,
+        {},
+      );
+      assert.equal(anth.ok, true);
+      assert.deepEqual(anth.models, ["claude-sonnet-5-6", "claude-opus-5-6"]);
+
+      mode = "ollama_tags";
+      const oll = await listLlmModels(
+        { target: "pi", provider: "ollama", baseUrl },
+        saved,
+        {},
+      );
+      assert.equal(oll.ok, true);
+      assert.deepEqual(oll.models, ["qwen3-vl:8b", "llama3:8b"]);
+
+      mode = "404";
+      const missing = await listLlmModels(
+        { target: "pi", provider: "openai-compatible", baseUrl: `${baseUrl}/v1`, apiKey: "sk-saved-list" },
+        saved,
+        {},
+      );
+      assert.equal(missing.ok, false);
+      assert.deepEqual(missing.models, []);
+      assert.equal(missing.errorCode, "MODEL_NOT_FOUND");
     },
   );
 });

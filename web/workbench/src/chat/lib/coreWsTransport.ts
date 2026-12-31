@@ -241,6 +241,8 @@ export class CoreWSTransport implements HostTransport {
   private async hydrateFromHttp(): Promise<void> {
     const initialSid = this.currentState.activeSessionId;
     let hasApiKey: boolean | null = null;
+    let availablePiModels: string[] | null = null;
+    let configuredPiModel: string | null = null;
     let skills: SwiftSkillDescriptor[] | null = null;
     let loadedSession: {
       messages: SwiftChatMessage[];
@@ -257,6 +259,11 @@ export class CoreWSTransport implements HostTransport {
         };
         const llm = raw.settings?.llm ?? raw.llm;
         hasApiKey = canUseLlm(llm);
+        const primary = llm?.pi?.model?.trim() || llm?.default?.model?.trim() || "";
+        const avail = llm?.pi?.availableModels ?? [];
+        const merged = [...new Set([primary, ...avail].map((m) => m.trim()).filter(Boolean))];
+        if (primary) configuredPiModel = primary;
+        if (merged.length > 0) availablePiModels = merged;
       }
       if (this.pluginId) {
         const sr = await fetch(`${this.apiBase()}/api/v1/skills?pluginId=${encodeURIComponent(this.pluginId)}`, { credentials: "same-origin" });
@@ -303,6 +310,8 @@ export class CoreWSTransport implements HostTransport {
     if (this.disposed) return;
     let next = this.currentState;
     if (hasApiKey !== null) next = { ...next, hasApiKey };
+    if (availablePiModels) next = { ...next, availablePiModels };
+    if (configuredPiModel && !next.piModel) next = { ...next, piModel: configuredPiModel };
     if (skills) next = { ...next, skills };
     if (loadedSession && next.activeSessionId === initialSid && !next.isRunning && next.messages.length === 0) {
       next = {

@@ -52,6 +52,7 @@ export type LlmEndpointConfig = z.infer<typeof LlmEndpointConfigSchema>;
 
 export const PiModelConfigSchema = LlmEndpointOverrideSchema.extend({
   thinkingLevel: PiThinkingLevelSchema.optional(),
+  availableModels: z.array(z.string().min(1)).max(200).optional(),
 });
 export type PiModelConfig = z.infer<typeof PiModelConfigSchema>;
 

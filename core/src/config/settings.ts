@@ -109,7 +109,7 @@ function mergeEndpointOverride(
 
 export function resolvePiModelConfig(
   settings: CoreSettings,
-): LlmEndpointConfig & { thinkingLevel: PiThinkingLevel } {
+): LlmEndpointConfig & { thinkingLevel: PiThinkingLevel; availableModels?: string[] } {
   const base = settings.llm.default;
   const override = settings.llm.pi;
   if (!override) {
@@ -119,6 +119,7 @@ export function resolvePiModelConfig(
     ...mergeEndpointOverride(base, override),
     statefulKvCache: override.statefulKvCache ?? base.statefulKvCache,
     thinkingLevel: override.thinkingLevel ?? "high",
+    ...(override.availableModels?.length ? { availableModels: override.availableModels } : {}),
   };
 }
 

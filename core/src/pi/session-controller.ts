@@ -52,9 +52,11 @@ export interface SessionControllerOptions {
   readonly mediaRoot: string;
   readonly port: DeviceDriverPort;
   readonly toolDispatcher: ToolDispatcher;
-  readonly llmConfig: LlmEndpointConfig;
+  readonly llmConfig: LlmEndpointConfig & { readonly availableModels?: readonly string[] };
   /** Optional per-turn settings hook so hot model/context/endpoint updates apply without recreating sessions. */
-  readonly getLlmConfig?: () => Promise<LlmEndpointConfig> | LlmEndpointConfig;
+  readonly getLlmConfig?: () =>
+    | Promise<LlmEndpointConfig & { readonly availableModels?: readonly string[] }>
+    | (LlmEndpointConfig & { readonly availableModels?: readonly string[] });
   readonly thinkingLevel?: string;
   readonly interactionMode?: InteractionMode;
   /** Explicit host env snapshot supplied by Core server (never read from `process.env` inside `core/src/pi/`). */
@@ -144,7 +146,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private inlineSkillDir: string | null = null;
   private activeAbort: AbortController | null = null;
   private pendingPersist: Promise<void> = Promise.resolve();
-  private activeLlmConfig: LlmEndpointConfig;
+  private activeLlmConfig: LlmEndpointConfig & { readonly availableModels?: readonly string[] };
   private activeThinkingLevel: string;
   private activeLocale: string | undefined;
   private activeLlmSig = "";
@@ -547,6 +549,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       llmCfg.contextWindow ?? 0,
       llmCfg.maxTokens ?? 0,
       llmCfg.headers ?? null,
+      llmCfg.availableModels ?? null,
       this.activeLocale ?? "",
     ]);
     if (this.session && llmSig === this.activeLlmSig) return this.session;
@@ -694,23 +697,22 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         : resolvedLlm.provider === "openai-responses"
           ? "openai-responses"
           : "openai-completions";
+    const registeredIds = [...new Set([resolvedLlm.model, ...(llmCfg.availableModels ?? [])].map((m) => m.trim()).filter(Boolean))];
     modelRuntime.registerProvider(resolvedLlm.provider, {
       baseUrl: resolvedLlm.baseUrl,
       apiKey: resolvePiProviderApiKey(resolvedLlm.provider, resolvedLlm.apiKey),
       api: piApi,
       ...(llmCfg.headers ? { headers: llmCfg.headers } : {}),
-      models: [
-        {
-          id: resolvedLlm.model,
-          name: resolvedLlm.model,
-          api: piApi,
-          input: ["text", "image"],
-          reasoning: false,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: llmCfg.contextWindow ?? defaultContextWindowForModel(resolvedLlm.model),
-          maxTokens: llmCfg.maxTokens ?? 8192,
-        },
-      ],
+      models: registeredIds.map((id) => ({
+        id,
+        name: id,
+        api: piApi,
+        input: ["text", "image"],
+        reasoning: false,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: llmCfg.contextWindow ?? defaultContextWindowForModel(id),
+        maxTokens: llmCfg.maxTokens ?? 8192,
+      })),
     });
     const resolvedModel = modelRuntime.getModel(resolvedLlm.provider, resolvedLlm.model);
 
