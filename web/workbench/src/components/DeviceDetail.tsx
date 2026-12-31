@@ -16,7 +16,6 @@ import { computeFitWindowSize } from "../lib/input-codec.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { BrowserStageCard, type BrowserStageAction } from "./BrowserStageCard.tsx";
-import { clearSelkiesLocalStorage } from "./useSelkiesLiveView.ts";
 import { DeviceDetailTopbar, type DetailTab } from "./DeviceDetailTopbar.tsx";
 import { DeviceToolsPane } from "./DeviceToolsPane.tsx";
 import { DiveHUD, deriveDiveHUDState, type ChatRunHint } from "./DiveHUD.tsx";
@@ -88,8 +87,9 @@ export function DeviceDetail({
   const { devices, navigate, refreshDevicesAndPlugins, addToast } = useWorkbenchStore();
   const device = devices.find((d) => d.pluginId === pluginId && d.id === deviceId) ?? null;
 
+  const normalizedPlatform = device?.platform.toLowerCase() ?? "";
   const defaultSplitRatio =
-    device && (device.pluginId === "chrome-cdp" || device.pluginId === "vnc-remote-desktop" || device.platform.toLowerCase() === "web" || device.platform.toLowerCase() === "desktop")
+    device && (normalizedPlatform === "web" || normalizedPlatform === "desktop")
       ? 0.6
       : 0.33;
   const [activeDetailTab, setActiveDetailTab] = useState<string>("ai");
@@ -257,9 +257,9 @@ export function DeviceDetail({
   }, []);
 
   const deviceKind =
-    device?.pluginId === "vnc-remote-desktop" || device?.platform.toLowerCase() === "desktop"
+    normalizedPlatform === "desktop"
       ? "desktop"
-      : device?.pluginId === "chrome-cdp" || device?.platform.toLowerCase() === "web"
+      : normalizedPlatform === "web"
         ? "browser"
         : "mobile";
 
@@ -284,14 +284,12 @@ export function DeviceDetail({
   const handleRemove = async () => {
     if (!device || removing) return;
     setRemoving(true);
-    const liveViewPath = typeof device.meta?.liveViewPath === "string" ? device.meta.liveViewPath : null;
     try {
       if (onRemoveDevice) {
         await onRemoveDevice();
       } else {
         await coreApi.deleteDeviceInstance(device.pluginId, device.id);
       }
-      clearSelkiesLocalStorage(liveViewPath);
       await refreshDevicesAndPlugins();
       addToast("success", t("devices.removeSuccess", "Device removed"));
       setConfirmRemove(false);
@@ -481,8 +479,11 @@ export function DeviceDetail({
     );
   }
 
-  const isBrowser = device.pluginId === "chrome-cdp" || device.platform.toLowerCase() === "web";
-  const isDesktop = device.pluginId === "vnc-remote-desktop" || device.platform.toLowerCase() === "desktop";
+  const isBrowser = normalizedPlatform === "web";
+  const isDesktop = normalizedPlatform === "desktop";
+  const devtoolsPath = typeof device.meta?.devtoolsPath === "string" && device.meta.devtoolsPath.trim()
+    ? device.meta.devtoolsPath.trim()
+    : null;
   const renderHUD = () =>
     hudState.isActive ? (
       <DiveHUD
@@ -542,25 +543,28 @@ export function DeviceDetail({
             }}
             onGeneration={handleGeneration}
             onScreenshot={handleSaveScreenshot}
-            onOpenDevTools={() => {
-              const enc = encodeURIComponent(device.id);
-              void fetch(`/devtools/chrome/${enc}/json/list`, { credentials: "same-origin" })
-                .then(async (r) => {
-                  if (!r.ok) {
-                    addToast(
-                      "error",
-                      r.status === 401
-                        ? t("errors.UNAUTHORIZED", "Authentication required. Open via AnyScreenDive bootstrap URL.")
-                        : t("viewport.devToolsUnavailable", "Start the browser stream first to open DevTools"),
-                    );
-                    return;
+            onOpenDevTools={
+              devtoolsPath
+                ? () => {
+                    void fetch(devtoolsPath, { credentials: "same-origin" })
+                      .then(async (r) => {
+                        if (!r.ok) {
+                          addToast(
+                            "error",
+                            r.status === 401
+                              ? t("errors.UNAUTHORIZED", "Authentication required. Open via AnyScreenDive bootstrap URL.")
+                              : t("viewport.devToolsUnavailable", "Start the browser stream first to open DevTools"),
+                          );
+                          return;
+                        }
+                        const tabs = (await r.json()) as Array<{ devtoolsFrontendUrl?: string }>;
+                        const target = tabs.find((x) => x.devtoolsFrontendUrl)?.devtoolsFrontendUrl ?? devtoolsPath;
+                        window.open(target, "_blank", "noopener,noreferrer");
+                      })
+                      .catch(() => addToast("error", t("viewport.devToolsUnavailable", "Start the browser stream first to open DevTools")));
                   }
-                  const tabs = (await r.json()) as Array<{ devtoolsFrontendUrl?: string }>;
-                  const target = tabs.find((x) => x.devtoolsFrontendUrl)?.devtoolsFrontendUrl ?? `/devtools/chrome/${enc}/json/list`;
-                  window.open(target, "_blank", "noopener,noreferrer");
-                })
-                .catch(() => addToast("error", t("viewport.devToolsUnavailable", "Start the browser stream first to open DevTools")));
-            }}
+                : undefined
+            }
           />
         ) : (
           <LiveViewportCanvas

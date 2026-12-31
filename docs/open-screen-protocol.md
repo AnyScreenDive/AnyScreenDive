@@ -49,8 +49,8 @@
 }
 ```
 
-- `pluginId`（兼容 `id` 别名，入口规范化为 `pluginId`）；`listDevicesTimeoutMs`（可选，上限 `5000 ms`）、`createDeviceTimeoutMs`（可选，上限 `240000 ms`）。
-- `features` 可选特性：`"instance-crud"`、`"binary-input"`、`"device-events"`（开启 `GET /events` SSE 推送）、`"host-resume"`（支持 `POST /host-resume` 唤醒通知）。
+- `pluginId`（兼容 `id` 别名，入口规范化为 `pluginId`）；`listDevicesTimeoutMs`（可选，上限 `5000 ms`）、`createDeviceTimeoutMs`（可选，上限 `240000 ms`）、`openStreamTimeoutMs`（可选，默认 `5000 ms`，上限 `30000 ms`）。
+- `features` 可选特性：`"instance-crud"`、`"instance-profiles"`、`"binary-input"`、`"live-view"`（声明支持同源回环交互式实时视图代理）、`"device-events"`（开启 `GET /events` SSE 推送）、`"host-resume"`（支持 `POST /host-resume` 唤醒通知）。
 - `skillsDir` / `skills`：远程服务无法共享本机路径时可省略 `skillsDir`，改为在 `skills` 返回 `{ "name": "string", "markdown": "string" }[]`。插件 Skill 仅挂载到**该插件所属设备的会话**，严禁跨设备污染其他会话提示词。
 - `instanceConfigSchema`（可选）：受限扁平 JSON Schema 子集。顶层固定 `type: "object"`，属性类型仅限 `"string"`、`"number"`、`"boolean"` 或带 `enum` 的单选值，支持 `required`、`default`、`title`、`enumLabels`（与 `enum` 等长的展示文案数组），`format` 仅限 `"hostname"`、`"uri"`、`"secret"`，禁止嵌套对象或动态脚本。声明该字段且 `features` 含 `"instance-crud"` 时，Web Workbench 自动渲染通用「添加设备」表单；支持动态表单的插件可额外实现 `GET /instance-schema` 返回实时 Schema。
 
@@ -92,6 +92,7 @@
 | `statusMessage` / `progress` | `string?` / `number?` | 可选状态说明文本与进度百分比（`0..100`，用于 `provisioning` / `deleting` 过渡态） |
 | `skills` | `string[]?` | 可选设备级 Skill 名称过滤列表 |
 | `deletable` | `boolean?` | 为 `true` 时前端展示移除入口并允许调用 `DELETE /devices/:id`；物理插线硬件省略或填 `false` |
+| `liveView` | `{ path, state, error? }?` | 可选交互式实时视图描述符（配合 `"live-view"` 特性，`path` 指向 Core 同源代理前缀 `/stream/live/:pluginId/:deviceId/`，`state` 取 `"ready"` \| `"preparing"` \| `"unavailable"`；供应商通过 `resolveLiveView` / `GET /devices/:id/live-view?ensure=0\|1` 返回仅限回环的 `upstreamOrigin`、`basePath` 与可选 `injectHeadHtml`） |
 | `transportScope` | `string?` | 可选 `"local"` \| `"network"`，声明设备物理链路属性（独立于插件进程 IPC 地址）：`network_shift` 切网恢复仅重连 `"network"` 设备流（如无线 ADB、VNC、云真机），不打断本地 `"local"` USB 流 |
 | `codecs` | `string[]` | 非空数组，取 `"h264"`、`"jpeg"`、`"dirty-rect"`；每个流通道固定采用首个激活上游编码 |
 | `inputs` | `string[]` | 声明支持的输入子集：`"touch"`、`"mouse"`、`"hover"`、`"scroll"`、`"keyboard"`、`"shortcut"`、`"clipboard"`、`"system_keys"`、`"resize"` |

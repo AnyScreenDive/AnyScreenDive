@@ -14,6 +14,7 @@ import {
   OspImportProfilesResponseSchema,
   OspInstanceSchemaResponseSchema,
   OspListProfilesResponseSchema,
+  OspLiveViewEndpointSchema,
   OspManifestSchema,
   OspUpdateProfileResponseSchema,
   ToolCallResponseSchema,
@@ -32,8 +33,10 @@ import {
   type OspCallOptions,
   type OspImportProfilesResponse,
   type OspListProfilesResponse,
+  type OspLiveViewEndpoint,
   type OspManifest,
   type OspProfileImportInput,
+  type OspResolveLiveViewOptions,
   type OspStreamSession,
   type OspUpdateProfileRequest,
   type OspUpdateProfileResponse,
@@ -253,6 +256,23 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       return OspInstanceSchemaResponseSchema.parse(res.parsed).instanceConfigSchema;
     }
     return (await this.getManifest(options)).instanceConfigSchema ?? null;
+  }
+
+  async resolveLiveView(
+    deviceId: DeviceId,
+    options?: OspResolveLiveViewOptions,
+  ): Promise<OspLiveViewEndpoint | null> {
+    if (!this.isLoopback) return null;
+    const ensure = options?.ensureStarted ? "1" : "0";
+    const res = await this.requestJsonWithStatus(
+      "GET",
+      `devices/${encodeURIComponent(deviceId)}/live-view?ensure=${ensure}`,
+      undefined,
+      options,
+      [404, 405, 501],
+    );
+    if (!res.ok || res.parsed === null) return null;
+    return OspLiveViewEndpointSchema.parse(res.parsed);
   }
 
   async listDevices(options?: OspCallOptions): Promise<DeviceDTO[]> {

@@ -3,22 +3,15 @@ import { buildStreamWsUrl } from "../lib/routes.ts";
 import type { NavigationMeta } from "../workers/media-worker.ts";
 import type { ViewportVisualCue } from "./LiveViewportCanvas.tsx";
 
-export type SelkiesViewState = "ready" | "preparing" | "unavailable" | "unauthorized";
+export type DeviceLiveViewStatus = "ready" | "preparing" | "unavailable" | "unauthorized";
 
-export interface SelkiesProbeClassification {
-  readonly nextState: SelkiesViewState;
+export interface LiveViewProbeClassification {
+  readonly nextState: DeviceLiveViewStatus;
   readonly refreshDevices: boolean;
   readonly retry: boolean;
 }
 
-const SELKIES_RES_KEYS = ["manual_resolution", "manual_width", "manual_height"] as const;
 const MAX_ERROR_LEN = 240;
-
-export function getSelkiesStoragePrefix(liveViewPath: string, origin: string): string {
-  const resolved = new URL(liveViewPath, origin);
-  const normalizedPath = resolved.pathname.endsWith("/") ? resolved.pathname : `${resolved.pathname}/`;
-  return `${resolved.origin}${normalizedPath}`.replace(/[^a-zA-Z0-9._-]/g, "_");
-}
 
 export function sanitizeLiveViewError(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -28,17 +21,17 @@ export function sanitizeLiveViewError(raw: unknown): string | null {
   return cleaned.length > MAX_ERROR_LEN ? `${cleaned.slice(0, MAX_ERROR_LEN)}…` : cleaned;
 }
 
-export function initialSelkiesViewState(metaLiveState: string | null): SelkiesViewState {
-  if (metaLiveState === "preparing") return "preparing";
-  if (metaLiveState === "unavailable") return "unavailable";
-  if (metaLiveState === "unauthorized") return "unauthorized";
+export function initialDeviceLiveViewState(declaredState: string | null | undefined): DeviceLiveViewStatus {
+  if (declaredState === "preparing") return "preparing";
+  if (declaredState === "unavailable") return "unavailable";
+  if (declaredState === "unauthorized") return "unauthorized";
   return "ready";
 }
 
-export function classifySelkiesProbeResponse(
+export function classifyLiveViewProbeResponse(
   status: number,
   body?: { preparing?: unknown } | null,
-): SelkiesProbeClassification {
+): LiveViewProbeClassification {
   if (status >= 200 && status < 300) {
     return { nextState: "ready", refreshDevices: false, retry: false };
   }
@@ -54,8 +47,7 @@ export function classifySelkiesProbeResponse(
   return { nextState: "unavailable", refreshDevices: false, retry: false };
 }
 
-export function syncSelkiesResolution(
-  liveViewPath: string,
+export function syncLiveViewResolution(
   width: number,
   height: number,
   iframe?: HTMLIFrameElement | null,
@@ -63,16 +55,8 @@ export function syncSelkiesResolution(
   const evenW = Math.max(2, Math.round(width / 2) * 2);
   const evenH = Math.max(2, Math.round(height / 2) * 2);
   try {
-    const prefix = getSelkiesStoragePrefix(liveViewPath, window.location.origin);
-    window.localStorage.setItem(`${prefix}_manual_resolution`, "true");
-    window.localStorage.setItem(`${prefix}_manual_width`, String(evenW));
-    window.localStorage.setItem(`${prefix}_manual_height`, String(evenH));
-  } catch {
-    // Ignore storage quota or private-mode restrictions.
-  }
-  try {
     iframe?.contentWindow?.postMessage(
-      { type: "setManualResolution", width: evenW, height: evenH },
+      { type: "osp:live-view-resize", width: evenW, height: evenH },
       window.location.origin,
     );
   } catch {
@@ -80,49 +64,32 @@ export function syncSelkiesResolution(
   }
 }
 
-export function clearSelkiesLocalStorage(liveViewPath: string | null | undefined): void {
-  if (!liveViewPath || typeof window === "undefined") return;
-  try {
-    const prefix = getSelkiesStoragePrefix(liveViewPath, window.location.origin);
-    const keyPrefix = `${prefix}_`;
-    for (const suffix of SELKIES_RES_KEYS) {
-      window.localStorage.removeItem(`${keyPrefix}${suffix}`);
-    }
-    for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
-      const k = window.localStorage.key(i);
-      if (k && k.startsWith(keyPrefix)) window.localStorage.removeItem(k);
-    }
-  } catch {
-    // Ignore storage restrictions.
-  }
-}
-
-export interface UseSelkiesLiveViewOptions {
+export interface UseDeviceLiveViewOptions {
   readonly pluginId: string;
   readonly deviceId: string;
   readonly liveViewPath: string | null;
-  readonly metaLiveState: string | null;
+  readonly declaredState: string | null;
   readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
   readonly onRefreshDevices?: () => void;
 }
 
-export interface UseSelkiesLiveViewResult {
-  readonly viewState: SelkiesViewState;
+export interface UseDeviceLiveViewResult {
+  readonly viewState: DeviceLiveViewStatus;
   readonly iframeEpoch: number;
   readonly liveConnected: boolean;
   readonly cues: ViewportVisualCue[];
   readonly retryProbe: () => void;
 }
 
-export function useSelkiesLiveView(opts: UseSelkiesLiveViewOptions): UseSelkiesLiveViewResult {
-  const { pluginId, deviceId, liveViewPath, metaLiveState } = opts;
-  const [viewState, setViewState] = useState<SelkiesViewState>(() => initialSelkiesViewState(metaLiveState));
+export function useDeviceLiveView(opts: UseDeviceLiveViewOptions): UseDeviceLiveViewResult {
+  const { pluginId, deviceId, liveViewPath, declaredState } = opts;
+  const [viewState, setViewState] = useState<DeviceLiveViewStatus>(() => initialDeviceLiveViewState(declaredState));
   const [iframeEpoch, setIframeEpoch] = useState(0);
   const [retrySeq, setRetrySeq] = useState(0);
   const [liveConnected, setLiveConnected] = useState(false);
   const [cues, setCues] = useState<ViewportVisualCue[]>([]);
 
-  const viewStateRef = useRef<SelkiesViewState>(viewState);
+  const viewStateRef = useRef<DeviceLiveViewStatus>(viewState);
   viewStateRef.current = viewState;
   const lastTargetKeyRef = useRef<string>("");
   const cueSeqRef = useRef(0);
@@ -138,8 +105,8 @@ export function useSelkiesLiveView(opts: UseSelkiesLiveViewOptions): UseSelkiesL
   }, []);
 
   useEffect(() => {
-    const nextInitial = initialSelkiesViewState(metaLiveState);
-    const targetKey = `${pluginId}\0${deviceId}\0${liveViewPath ?? ""}\0${metaLiveState ?? ""}`;
+    const nextInitial = initialDeviceLiveViewState(declaredState);
+    const targetKey = `${pluginId}\0${deviceId}\0${liveViewPath ?? ""}\0${declaredState ?? ""}`;
     if (lastTargetKeyRef.current !== targetKey) {
       lastTargetKeyRef.current = targetKey;
       setViewState(nextInitial);
@@ -162,7 +129,7 @@ export function useSelkiesLiveView(opts: UseSelkiesLiveViewOptions): UseSelkiesL
         } else {
           void res.body?.cancel().catch(() => {});
         }
-        const verdict = classifySelkiesProbeResponse(res.status, body);
+        const verdict = classifyLiveViewProbeResponse(res.status, body);
         const prev = viewStateRef.current;
         setViewState(verdict.nextState);
         viewStateRef.current = verdict.nextState;
@@ -191,7 +158,7 @@ export function useSelkiesLiveView(opts: UseSelkiesLiveViewOptions): UseSelkiesL
       controller.abort();
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [liveViewPath, metaLiveState, retrySeq, pluginId, deviceId]);
+  }, [liveViewPath, declaredState, retrySeq, pluginId, deviceId]);
 
   useEffect(() => {
     setLiveConnected(false);

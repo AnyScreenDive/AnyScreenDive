@@ -24,6 +24,7 @@ import {
 import {
   SelkiesFramePump,
   buildSelkiesBasePath,
+  buildSelkiesBridgeHeadScript,
   buildSelkiesEnv,
   buildSelkiesLaunchArgs,
   resolveSelkiesXdgRuntimeDir,
@@ -168,9 +169,14 @@ process.stdout.write("(1440, 900)\\n");
       await fs.rm(tmp, { recursive: true, force: true });
     }
 
-    assert.equal(hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/selkies/chrome-1 --port=8080", "chrome-1"), true);
-    assert.equal(hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/selkies/chrome-10 --port=8080", "chrome-1"), false);
-    assert.equal(hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/selkies/chrome-1", "chrome-1"), true);
+    assert.equal(hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/live/chrome-cdp/chrome-1 --port=8080", "chrome-1"), true);
+    assert.equal(hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/live/chrome-cdp/chrome-10 --port=8080", "chrome-1"), false);
+    assert.equal(hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/live/chrome-cdp/chrome-1", "chrome-1"), true);
+    assert.equal(hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/selkies/chrome-1 --port=8080", "chrome-1"), false);
+    assert.equal(
+      hasExactSelkiesSubfolderArg("selkies --subfolder=/stream/selkies/chrome-1 --port=8080", "chrome-1", { allowLegacy: true }),
+      true,
+    );
 
     const cleanEnv = stripSensitiveEnv({
       PATH: "/usr/bin",
@@ -198,13 +204,13 @@ process.stdout.write("(1440, 900)\\n");
 
   it("builds loopback-only Wayland Selkies args and keeps XDG_RUNTIME_DIR socket path under SUN_LEN", () => {
     const basePath = buildSelkiesBasePath("chrome-123");
-    assert.equal(basePath, "/stream/selkies/chrome-123");
+    assert.equal(basePath, "/stream/live/chrome-cdp/chrome-123");
     const args = buildSelkiesLaunchArgs({ port: 43210, basePath, width: 1920, height: 1080 });
     assert.ok(args.includes("--wayland"));
     assert.ok(args.includes("--wm=false"));
     assert.ok(args.includes("--addr=127.0.0.1"));
     assert.ok(args.includes("--port=43210"));
-    assert.ok(args.includes("--subfolder=/stream/selkies/chrome-123"));
+    assert.ok(args.includes("--subfolder=/stream/live/chrome-cdp/chrome-123"));
     assert.ok(args.includes("--enable-basic-auth=false"));
     assert.ok(args.includes("--ui-show-sidebar=false"));
     assert.ok(args.includes("--use-css-scaling=true"));
@@ -225,6 +231,12 @@ process.stdout.write("(1440, 900)\\n");
 
     const shortDir = resolveSelkiesXdgRuntimeDir("/tmp/c1", "c1");
     assert.equal(shortDir, "/tmp/c1/.selkies-xdg");
+
+    const bridge = buildSelkiesBridgeHeadScript(1441, 901);
+    assert.ok(bridge.startsWith("<script>"));
+    assert.ok(bridge.includes("var w=1442,h=902;"));
+    assert.ok(bridge.includes("osp:live-view-resize"));
+    assert.ok(bridge.includes("setManualResolution"));
 
     const deepDir = "/home/very-long-username/anyscreendive-remote/data/plugins/chrome-cdp/instances/chrome-8c059bfa/user-data";
     const safeDir = resolveSelkiesXdgRuntimeDir(deepDir, "chrome-8c059bfa");

@@ -17,6 +17,7 @@ export const OSP_VERSION = "1" as const;
 export const OSP_FEATURES = {
   INSTANCE_CRUD: "instance-crud",
   INSTANCE_PROFILES: "instance-profiles",
+  LIVE_VIEW: "live-view",
   BINARY_INPUT: "binary-input",
   DEVICE_EVENTS: "device-events",
   HOST_RESUME: "host-resume",
@@ -30,6 +31,9 @@ export const OSP_TIMEOUTS_MS = {
   DELETE_DEVICE: 30_000,
   LEASE: 5_000,
   SCREENSHOT: 5_000,
+  OPEN_STREAM: 5_000,
+  OPEN_STREAM_MAX: 30_000,
+  LIVE_VIEW_RESOLVE: 60_000,
   INPUT_BASE: 2_500,
   INPUT_OVERHEAD: 1_000,
   INPUT_PER_CHAR: 20,
@@ -225,6 +229,7 @@ const OspManifestObjectSchema = z.object({
   instanceConfigSchema: InstanceConfigSchema.optional(),
   listDevicesTimeoutMs: z.number().int().positive().max(OSP_TIMEOUTS_MS.LIST_DEVICES_MAX).optional(),
   createDeviceTimeoutMs: z.number().int().positive().max(OSP_TIMEOUTS_MS.TOOL_MAX).optional(),
+  openStreamTimeoutMs: z.number().int().positive().max(OSP_TIMEOUTS_MS.OPEN_STREAM_MAX).optional(),
 });
 
 export const OspManifestSchema = z.preprocess((raw) => {
@@ -292,6 +297,25 @@ export type DeviceCapabilities = z.infer<typeof DeviceCapabilitiesSchema>;
 export const DeviceTransportScopeSchema = z.enum(["local", "network"]);
 export type DeviceTransportScope = z.infer<typeof DeviceTransportScopeSchema>;
 
+export const DeviceLiveViewStateSchema = z.enum(["ready", "preparing", "unavailable"]);
+export type DeviceLiveViewState = z.infer<typeof DeviceLiveViewStateSchema>;
+
+export const DeviceLiveViewSchema = z.object({
+  path: z.string().min(1),
+  state: DeviceLiveViewStateSchema,
+  error: z.string().max(240).optional(),
+});
+export type DeviceLiveView = z.infer<typeof DeviceLiveViewSchema>;
+
+export const OspLiveViewEndpointSchema = z.object({
+  state: DeviceLiveViewStateSchema,
+  upstreamOrigin: HttpUrlSchema.optional(),
+  basePath: z.string().min(1).optional(),
+  injectHeadHtml: z.string().max(16_384).optional(),
+  error: z.string().max(240).optional(),
+});
+export type OspLiveViewEndpoint = z.infer<typeof OspLiveViewEndpointSchema>;
+
 const DeviceDTOObjectSchema = z.object({
   id: DeviceIdSchema,
   pluginId: PluginIdSchema.optional(),
@@ -305,6 +329,7 @@ const DeviceDTOObjectSchema = z.object({
   deletable: z.boolean().optional(),
   stale: z.boolean().optional(),
   capabilities: DeviceCapabilitiesSchema,
+  liveView: DeviceLiveViewSchema.optional(),
   meta: z.record(z.unknown()).optional(),
 });
 
@@ -704,6 +729,10 @@ export interface OspCallOptions {
   onProgress?: (ev: ToolProgressEvent) => void;
 }
 
+export interface OspResolveLiveViewOptions extends OspCallOptions {
+  readonly ensureStarted?: boolean;
+}
+
 export interface OspStreamSink {
   sendBinary(frame: Uint8Array): void;
   sendJson(message: Record<string, unknown>): void;
@@ -833,6 +862,10 @@ export interface OspDevicePlugin {
     sink: OspStreamSink,
     options?: OspCallOptions,
   ): Promise<OspStreamSession>;
+  resolveLiveView?(
+    deviceId: DeviceId,
+    options?: OspResolveLiveViewOptions,
+  ): Promise<OspLiveViewEndpoint | null>;
   onHostResume?(ev: HostResumeEvent): Promise<void> | void;
   stop(): Promise<void>;
 }

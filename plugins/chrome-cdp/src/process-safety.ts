@@ -282,10 +282,20 @@ function readProcFlag(filePath: string): string | null {
   }
 }
 
-export function hasExactSelkiesSubfolderArg(command: string, deviceId: string): boolean {
-  const subfolderArg = `--subfolder=/stream/selkies/${encodeURIComponent(deviceId)}`;
-  const escaped = subfolderArg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(command);
+export function hasExactSelkiesSubfolderArg(
+  command: string,
+  deviceId: string,
+  opts: { readonly allowLegacy?: boolean } = {},
+): boolean {
+  const enc = encodeURIComponent(deviceId);
+  const candidates = [
+    `--subfolder=/stream/live/chrome-cdp/${enc}`,
+    ...(opts.allowLegacy ? [`--subfolder=/stream/selkies/${enc}`] : []),
+  ];
+  return candidates.some((arg) => {
+    const escaped = arg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(command);
+  });
 }
 
 const SENSITIVE_ENV_KEY_RE =
@@ -360,7 +370,7 @@ export async function cleanupPersistedChromeRuntime(
       if (
         selkiesRow &&
         selkiesRow.command.includes("selkies") &&
-        hasExactSelkiesSubfolderArg(selkiesRow.command, deviceId)
+        hasExactSelkiesSubfolderArg(selkiesRow.command, deviceId, { allowLegacy: true })
       ) {
         await killVerifiedProcess(selkiesRow, platform);
       }

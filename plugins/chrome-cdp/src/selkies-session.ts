@@ -150,7 +150,18 @@ export async function runSelkiesResizeWithRetry(
 }
 
 export function buildSelkiesBasePath(deviceId: string): string {
-  return `/stream/selkies/${encodeURIComponent(deviceId)}`;
+  return `/stream/live/chrome-cdp/${encodeURIComponent(deviceId)}`;
+}
+
+/**
+ * Self-contained `<head>` bridge injected into Selkies' HTML by the live-view proxy.
+ * Keeps Selkies-specific `localStorage` keys (`Ve()`) and `setManualResolution`
+ * encapsulated inside `plugins/chrome-cdp` so Core and Workbench stay 100% vendor-neutral.
+ */
+export function buildSelkiesBridgeHeadScript(width: number, height: number): string {
+  const evenW = Math.max(2, Math.round((Number.isFinite(width) ? width : 1920) / 2) * 2);
+  const evenH = Math.max(2, Math.round((Number.isFinite(height) ? height : 1080) / 2) * 2);
+  return `<script>(function(){var w=${evenW},h=${evenH};function seed(sw,sh){try{var p=(location.origin+location.pathname).replace(/[^a-zA-Z0-9._-]/g,"_");localStorage.setItem(p+"_manual_resolution","true");localStorage.setItem(p+"_manual_width",String(sw));localStorage.setItem(p+"_manual_height",String(sh));}catch(e){}}seed(w,h);window.addEventListener("message",function(ev){if(ev.origin!==location.origin||!ev.data||ev.data.type!=="osp:live-view-resize")return;var nw=Math.max(2,Math.round(Number(ev.data.width)/2)*2);var nh=Math.max(2,Math.round(Number(ev.data.height)/2)*2);if(!Number.isFinite(nw)||!Number.isFinite(nh))return;seed(nw,nh);window.postMessage({type:"setManualResolution",width:nw,height:nh},location.origin);});})();</script>`;
 }
 
 /**
@@ -283,7 +294,7 @@ export function createReattachedSelkiesHandle(opts: {
       if (pid > 1) {
         const procs = await listSystemProcesses("linux");
         const row = procs?.find((r) => r.pid === pid);
-        if (row && row.command.includes("selkies") && hasExactSelkiesSubfolderArg(row.command, opts.deviceId)) {
+        if (row && row.command.includes("selkies") && hasExactSelkiesSubfolderArg(row.command, opts.deviceId, { allowLegacy: true })) {
           await killVerifiedProcess(row, "linux");
         }
       }

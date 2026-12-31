@@ -42,6 +42,7 @@ import {
   PLUGIN_ID_CONFLICT_ERROR_CODE,
   PluginsConfigFileSchema,
   type DeviceDriverPort,
+  type LoopbackDebugEndpoint,
   type PluginLifecycleHooks,
   type PluginSkillDocument,
 } from "./types.ts";
@@ -54,7 +55,6 @@ interface RegisteredPluginEntry {
   readonly inlineSkills?: readonly OspSkillInline[];
   readonly supervisor?: SpawnSupervisor;
   readonly rawAdapter?: HttpOspPluginAdapter;
-  readonly rawInProcessPlugin?: OspDevicePlugin;
   readonly isDynamic: boolean;
   readonly dynamicBaseUrl?: string;
   status: LoadedPluginStatus;
@@ -92,6 +92,9 @@ export interface PluginRegistryOptions {
 }
 
 function adaptInProcessPlugin(plugin: OspDevicePlugin): DeviceDriverPort {
+  const withDebug = plugin as OspDevicePlugin & {
+    getDebugEndpoint?: (deviceId: string) => LoopbackDebugEndpoint | null;
+  };
   return {
     pluginId: plugin.manifest.pluginId,
     providerKind: "in-process",
@@ -111,6 +114,9 @@ function adaptInProcessPlugin(plugin: OspDevicePlugin): DeviceDriverPort {
     listTools: (id, opts) => plugin.listTools(id, opts),
     callTool: (id, tk, tool, req, opts) => plugin.callTool(id, tk, tool, req, opts),
     openStream: (id, sink, opts) => plugin.openStream(id, sink, opts),
+    resolveLiveView: plugin.resolveLiveView ? (id, opts) => plugin.resolveLiveView!(id, opts) : undefined,
+    getLoopbackDebugEndpoint:
+      typeof withDebug.getDebugEndpoint === "function" ? (id) => withDebug.getDebugEndpoint!(id) : undefined,
     notifyHostResume: plugin.onHostResume ? async (ev) => { await plugin.onHostResume!(ev); } : undefined,
     stop: () => plugin.stop(),
   };
@@ -148,10 +154,6 @@ export class PluginRegistry {
 
   getPlugin(pluginId: string): ResilientDeviceDriverPort | null {
     return this.entries.get(pluginId as PluginId)?.driver ?? null;
-  }
-
-  getRawInProcessPlugin(pluginId: string): OspDevicePlugin | null {
-    return this.entries.get(pluginId as PluginId)?.rawInProcessPlugin ?? null;
   }
 
   hasFeature(pluginId: string, feature: string): boolean {
@@ -394,7 +396,6 @@ export class PluginRegistry {
       skillsDir,
       supervisor,
       rawAdapter,
-      rawInProcessPlugin,
       isDynamic: false,
       resumeListeners,
     });
@@ -434,7 +435,6 @@ export class PluginRegistry {
       inlineSkills?: readonly OspSkillInline[];
       supervisor?: SpawnSupervisor;
       rawAdapter?: HttpOspPluginAdapter;
-      rawInProcessPlugin?: OspDevicePlugin;
       isDynamic: boolean;
       dynamicBaseUrl?: string;
       resumeListeners: Set<(ev: HostResumeEvent) => Promise<void> | void>;
@@ -467,7 +467,7 @@ export class PluginRegistry {
     const resilient = withDriverResilience(baseDriver, {
       listDevicesTimeoutMs: manifest.listDevicesTimeoutMs,
       createDeviceTimeoutMs: manifest.createDeviceTimeoutMs,
-      ...(baseDriver.pluginId === "chrome-cdp" ? { openStreamTimeoutMs: 15_000 } : {}),
+      openStreamTimeoutMs: manifest.openStreamTimeoutMs,
       hasActiveDevice: (deviceId) => this.opts.hasActiveDevice?.(baseDriver.pluginId, deviceId) ?? false,
       onEvictDevice: (deviceId) => this.opts.hooks?.onDeviceEvicted?.(baseDriver.pluginId, deviceId),
       onDevicesUpdated: (devices, stale) =>
@@ -484,7 +484,6 @@ export class PluginRegistry {
       inlineSkills: meta.inlineSkills,
       supervisor: meta.supervisor,
       rawAdapter: meta.rawAdapter,
-      rawInProcessPlugin: meta.rawInProcessPlugin,
       isDynamic: meta.isDynamic,
       dynamicBaseUrl: meta.dynamicBaseUrl,
       status: "healthy",

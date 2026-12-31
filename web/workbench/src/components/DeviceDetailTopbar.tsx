@@ -29,7 +29,7 @@ export interface DeviceDetailTopbarProps<TTab extends string = DetailTab> {
 export function DeviceDetailTopbar<TTab extends string = DetailTab>(p: DeviceDetailTopbarProps<TTab>) {
   const { t } = useTranslation();
   const isOnline = p.device.state !== "offline";
-  const isBrowser = p.device.pluginId === "chrome-cdp" || p.device.platform.toLowerCase() === "web";
+  const isBrowser = p.device.platform.toLowerCase() === "web";
   const subtitle = `${p.device.name} · ${p.device.pluginId}/${p.device.id}${p.currentUrl ? ` · ${p.currentUrl}` : ""}`;
 
   return (

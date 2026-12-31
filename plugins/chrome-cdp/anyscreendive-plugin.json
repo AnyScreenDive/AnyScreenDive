@@ -5,5 +5,6 @@
   "version": "1.0.0",
   "mode": "in-process",
   "entry": "./dist/index.mjs",
-  "skillsDir": "./skills"
+  "skillsDir": "./skills",
+  "openStreamTimeoutMs": 15000
 }

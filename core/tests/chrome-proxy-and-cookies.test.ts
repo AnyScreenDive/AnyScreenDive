@@ -10,12 +10,15 @@ import test from "node:test";
 import { execa } from "execa";
 import { Hono } from "hono";
 import { WebSocket } from "ws";
-import { APP_CONTROL_TOKEN_HEADER, parsePluginId } from "@anyscreendive/protocol";
+import { APP_CONTROL_TOKEN_HEADER, OSP_FEATURES, parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
+import { DeviceStreamHub } from "../src/media/stream-hub.ts";
 import {
-  createSelkiesWsUpgradeHandler,
-  registerChromeSelkiesProxy,
+  createLiveViewWsUpgradeHandler,
+  injectHtmlHeadSnippet,
+  registerLiveViewProxy,
   toSafeWsCloseCode,
-} from "../src/server/chrome-selkies-proxy.ts";
+  validateLoopbackUpstreamOrigin,
+} from "../src/server/live-view-proxy.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
 import {
   rewriteDevToolsHtml,
@@ -157,6 +160,17 @@ test("HttpOspPluginAdapter maps listProfiles, importProfiles, and deleteProfile 
       res.end(JSON.stringify({ ok: true }));
       return;
     }
+    if (req.method === "GET" && req.url === "/devices/c1/live-view?ensure=1") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          state: "ready",
+          upstreamOrigin: "http://127.0.0.1:43210",
+          basePath: "/stream/live/remote-chrome/c1",
+        }),
+      );
+      return;
+    }
     res.writeHead(404);
     res.end();
   });
@@ -176,7 +190,16 @@ test("HttpOspPluginAdapter maps listProfiles, importProfiles, and deleteProfile 
     const patched = await adapter.updateProfile("imp-2", { name: "studio-v2", defaultConfig: { viewportWidth: 1440 } });
     assert.equal(patched.profile.name, "studio-v2");
     await adapter.deleteProfile("imp-2");
-    assert.deepEqual(seen, ["GET /profiles", "POST /profiles/import", "PATCH /profiles/imp-2", "DELETE /profiles/imp-2"]);
+    const lv = await adapter.resolveLiveView(parseDeviceId("c1"), { ensureStarted: true });
+    assert.equal(lv?.state, "ready");
+    assert.equal(lv?.upstreamOrigin, "http://127.0.0.1:43210");
+    assert.deepEqual(seen, [
+      "GET /profiles",
+      "POST /profiles/import",
+      "PATCH /profiles/imp-2",
+      "DELETE /profiles/imp-2",
+      "GET /devices/c1/live-view?ensure=1",
+    ]);
   } finally {
     await adapter.stop();
     server.close();
@@ -285,7 +308,13 @@ test("profile push.sh packages multiple synthetic dbVersion=24 profiles with PNG
   }
 });
 
-test("registerChromeSelkiesProxy rejects encoded traversal (400), oversized bodies (413), and unreachable upstream (502)", async () => {
+test("registerLiveViewProxy rejects encoded traversal (400), non-loopback SSRF (502), oversized bodies (413), and unreachable upstream (502)", async () => {
+  assert.equal(validateLoopbackUpstreamOrigin("http://127.0.0.1:8080")?.origin, "http://127.0.0.1:8080");
+  assert.equal(validateLoopbackUpstreamOrigin("http://[::1]:8080")?.origin, "http://[::1]:8080");
+  assert.equal(validateLoopbackUpstreamOrigin("http://169.254.169.254:80"), null);
+  assert.equal(validateLoopbackUpstreamOrigin("http://127.0.0.1"), null);
+  assert.equal(validateLoopbackUpstreamOrigin("ftp://127.0.0.1:8080"), null);
+
   const app = new Hono();
   // Pick a closed loopback port for deterministic 502 without mocks.
   const probe = http.createServer();
@@ -293,36 +322,47 @@ test("registerChromeSelkiesProxy rejects encoded traversal (400), oversized bodi
   const closedPort = (probe.address() as { port: number }).port;
   await new Promise<void>((r) => probe.close(() => r()));
 
-  registerChromeSelkiesProxy(app, {
-    resolveEndpoint: () => ({ host: "127.0.0.1", port: closedPort, basePath: "/stream/selkies/c1" }),
-    ensureEndpoint: async () => ({ host: "127.0.0.1", port: closedPort, basePath: "/stream/selkies/c1" }),
+  registerLiveViewProxy(app, {
+    resolveLiveView: async () => ({
+      state: "ready",
+      upstreamOrigin: `http://127.0.0.1:${closedPort}`,
+      basePath: "/stream/live/chrome-cdp/c1",
+    }),
   });
 
-  const encTraversal = await app.request("http://localhost/stream/selkies/c1/%2e%2e%2fsecret");
+  const encTraversal = await app.request("http://localhost/stream/live/chrome-cdp/c1/%2e%2e%2fsecret");
   assert.equal(encTraversal.status, 400);
-  const encSlash = await app.request("http://localhost/stream/selkies/c1/a%5cb");
+  const encSlash = await app.request("http://localhost/stream/live/chrome-cdp/c1/a%5cb");
   assert.equal(encSlash.status, 400);
-  const badPercent = await app.request("http://localhost/stream/selkies/c1/%E0%A4%A");
+  const badPercent = await app.request("http://localhost/stream/live/chrome-cdp/c1/%E0%A4%A");
   assert.equal(badPercent.status, 400);
 
-  const tooLarge = await app.request("http://localhost/stream/selkies/c1/upload", {
+  const tooLarge = await app.request("http://localhost/stream/live/chrome-cdp/c1/upload", {
     method: "POST",
     headers: { "content-length": String(9 * 1024 * 1024) },
     body: "x",
   });
   assert.equal(tooLarge.status, 413);
 
-  const unreachable = await app.request("http://localhost/stream/selkies/c1/index.html");
+  const unreachable = await app.request("http://localhost/stream/live/chrome-cdp/c1/index.html");
   assert.equal(unreachable.status, 502);
 
-  const prepApp = new Hono();
-  registerChromeSelkiesProxy(prepApp, {
-    resolveEndpoint: () => null,
-    ensureEndpoint: async () => {
-      throw Object.assign(new Error("Remote browser runtime is preparing"), { status: 503, preparing: true });
-    },
+  const ssrfApp = new Hono();
+  registerLiveViewProxy(ssrfApp, {
+    resolveLiveView: async () => ({
+      state: "ready",
+      upstreamOrigin: "http://198.51.100.10:8080",
+      basePath: "/stream/live/chrome-cdp/c1",
+    }),
   });
-  const prepRes = await prepApp.request("http://localhost/stream/selkies/c1/");
+  const ssrfRes = await ssrfApp.request("http://localhost/stream/live/chrome-cdp/c1/");
+  assert.equal(ssrfRes.status, 502);
+
+  const prepApp = new Hono();
+  registerLiveViewProxy(prepApp, {
+    resolveLiveView: async () => ({ state: "preparing" }),
+  });
+  const prepRes = await prepApp.request("http://localhost/stream/live/chrome-cdp/c1/");
   assert.equal(prepRes.status, 503);
   assert.equal(prepRes.headers.get("retry-after"), "2");
   assert.equal(prepRes.headers.get("cache-control"), "no-store");
@@ -330,13 +370,12 @@ test("registerChromeSelkiesProxy rejects encoded traversal (400), oversized bodi
   assert.equal(prepBody.preparing, true);
 
   const bare503App = new Hono();
-  registerChromeSelkiesProxy(bare503App, {
-    resolveEndpoint: () => null,
-    ensureEndpoint: async () => {
+  registerLiveViewProxy(bare503App, {
+    resolveLiveView: async () => {
       throw Object.assign(new Error("internal stack secret /tmp/leak"), { status: 503 });
     },
   });
-  const bare503Res = await bare503App.request("http://localhost/stream/selkies/c1/");
+  const bare503Res = await bare503App.request("http://localhost/stream/live/chrome-cdp/c1/");
   assert.equal(bare503Res.status, 503);
   assert.equal(bare503Res.headers.get("cache-control"), "no-store");
   const bare503Body = (await bare503Res.json()) as { preparing?: boolean; error?: string };
@@ -344,7 +383,8 @@ test("registerChromeSelkiesProxy rejects encoded traversal (400), oversized bodi
   assert.equal(bare503Body.error?.includes("/tmp/leak"), false);
 });
 
-test("registerChromeSelkiesProxy strips tokens and Set-Cookie, sets no-store on HTML, and hardens encoded paths", async () => {
+test("registerLiveViewProxy strips tokens and Set-Cookie, injects injectHeadHtml into HTML, sets no-store, and hardens encoded paths", async () => {
+  assert.equal(injectHtmlHeadSnippet("<html><HEAD lang=\"en\"><title>x</title></HEAD></html>", "<script>1</script>"), "<html><HEAD lang=\"en\"><script>1</script><title>x</title></HEAD></html>");
   let seenUrl = "";
   let seenHeaders: http.IncomingHttpHeaders = {};
   const upstream = http.createServer((req, res) => {
@@ -354,25 +394,29 @@ test("registerChromeSelkiesProxy strips tokens and Set-Cookie, sets no-store on 
       "content-type": "text/html; charset=utf-8",
       "set-cookie": "upstream_sid=evil; Path=/",
     });
-    res.end("<html>ok</html>");
+    res.end("<!doctype html><html><head><title>live</title></head><body>ok</body></html>");
   });
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
   const port = (upstream.address() as { port: number }).port;
   try {
     const app = new Hono();
-    registerChromeSelkiesProxy(app, {
+    registerLiveViewProxy(app, {
       compatTokenHeader: "x-custom-app-token",
-      resolveEndpoint: () => ({ host: "127.0.0.1", port, basePath: "/stream/selkies/chrome-1" }),
-      ensureEndpoint: async () => ({ host: "127.0.0.1", port, basePath: "/stream/selkies/chrome-1" }),
+      resolveLiveView: async () => ({
+        state: "ready",
+        upstreamOrigin: `http://127.0.0.1:${port}`,
+        basePath: "/stream/live/chrome-cdp/chrome-1",
+        injectHeadHtml: "<script>window.__OSP_BRIDGE__=1;</script>",
+      }),
     });
 
     for (const bad of ["%252e%252e%252f", "%255cfoo", "%2500", "a%2fb"]) {
-      const badRes = await app.request(`http://localhost/stream/selkies/chrome-1/${bad}`);
+      const badRes = await app.request(`http://localhost/stream/live/chrome-cdp/chrome-1/${bad}`);
       assert.equal(badRes.status, 400, `expected 400 for ${bad}`);
       assert.equal(badRes.headers.get("cache-control"), "no-store");
     }
 
-    const okRes = await app.request("http://localhost/stream/selkies/%63hrome-1/assets/app.html?v=1", {
+    const okRes = await app.request("http://localhost/stream/live/chrome-cdp/%63hrome-1/assets/app.html?v=1", {
       headers: {
         [APP_CONTROL_TOKEN_HEADER]: "super-secret",
         "X-Custom-App-Token": "compat-secret",
@@ -380,18 +424,22 @@ test("registerChromeSelkiesProxy strips tokens and Set-Cookie, sets no-store on 
       },
     });
     assert.equal(okRes.status, 200);
-    assert.equal(seenUrl, "/stream/selkies/chrome-1/assets/app.html?v=1");
+    assert.equal(seenUrl, "/stream/live/chrome-cdp/chrome-1/assets/app.html?v=1");
     assert.equal(seenHeaders[APP_CONTROL_TOKEN_HEADER.toLowerCase()], undefined);
     assert.equal(seenHeaders["x-custom-app-token"], undefined);
     assert.equal(seenHeaders["x-safe-header"], "keep-me");
     assert.equal(okRes.headers.get("set-cookie"), null);
     assert.equal(okRes.headers.get("cache-control"), "no-store");
+    assert.equal(
+      await okRes.text(),
+      "<!doctype html><html><head><script>window.__OSP_BRIDGE__=1;</script><title>live</title></head><body>ok</body></html>",
+    );
   } finally {
     await new Promise<void>((r) => upstream.close(() => r()));
   }
 });
 
-test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (1009), and invalid close codes", async () => {
+test("createLiveViewWsUpgradeHandler handles preparing 503, pending overflow (1009), and invalid close codes", async () => {
   assert.equal(toSafeWsCloseCode(1004), 1011);
   assert.equal(toSafeWsCloseCode(1005), 1011);
   assert.equal(toSafeWsCloseCode(1006), 1011);
@@ -403,10 +451,8 @@ test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (100
 
   // 1) preparing -> 503 + Retry-After: 2 + Cache-Control: no-store
   const prepServer = http.createServer();
-  const prepUpgrade = createSelkiesWsUpgradeHandler({
-    resolveEndpoint: () => null,
-    ensureEndpoint: async () => null,
-    getEndpointState: () => "preparing",
+  const prepUpgrade = createLiveViewWsUpgradeHandler({
+    resolveLiveView: async () => ({ state: "preparing" }),
   });
   prepServer.on("upgrade", (req, socket, head) => {
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
@@ -418,7 +464,7 @@ test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (100
     const rawRes = await new Promise<string>((resolve, reject) => {
       const sock = net.connect(prepPort, "127.0.0.1", () => {
         sock.write(
-          "GET /stream/selkies/c1/websockets HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+          "GET /stream/live/chrome-cdp/c1/websockets HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         );
       });
       let out = "";
@@ -443,10 +489,12 @@ test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (100
   await new Promise<void>((r) => stalledUpstream.listen(0, "127.0.0.1", () => r()));
   const stalledPort = (stalledUpstream.address() as { port: number }).port;
   const overflowServer = http.createServer();
-  const overflowUpgrade = createSelkiesWsUpgradeHandler({
-    resolveEndpoint: () => ({ host: "127.0.0.1", port: stalledPort, basePath: "/stream/selkies/c1" }),
-    ensureEndpoint: async () => null,
-    getEndpointState: () => "ready",
+  const overflowUpgrade = createLiveViewWsUpgradeHandler({
+    resolveLiveView: async () => ({
+      state: "ready",
+      upstreamOrigin: `http://127.0.0.1:${stalledPort}`,
+      basePath: "/stream/live/chrome-cdp/c1",
+    }),
   });
   overflowServer.on("upgrade", (req, socket, head) => {
     overflowUpgrade(req, socket, head, new URL(req.url ?? "/", "http://127.0.0.1").pathname);
@@ -455,7 +503,7 @@ test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (100
   const overflowPort = (overflowServer.address() as { port: number }).port;
   try {
     const closeCode = await new Promise<number>((resolve, reject) => {
-      const client = new WebSocket(`ws://127.0.0.1:${overflowPort}/stream/selkies/c1/websockets`);
+      const client = new WebSocket(`ws://127.0.0.1:${overflowPort}/stream/live/chrome-cdp/c1/websockets`);
       const timer = setTimeout(() => reject(new Error("Timed out waiting for 1009 close")), 5_000);
       client.on("open", () => {
         for (let i = 0; i < 260; i += 1) {
@@ -496,10 +544,12 @@ test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (100
   await new Promise<void>((r) => rawCloseUpstream.listen(0, "127.0.0.1", () => r()));
   const rawClosePort = (rawCloseUpstream.address() as { port: number }).port;
   const closeProxyServer = http.createServer();
-  const closeUpgrade = createSelkiesWsUpgradeHandler({
-    resolveEndpoint: () => ({ host: "127.0.0.1", port: rawClosePort, basePath: "/stream/selkies/c1" }),
-    ensureEndpoint: async () => null,
-    getEndpointState: () => "ready",
+  const closeUpgrade = createLiveViewWsUpgradeHandler({
+    resolveLiveView: async () => ({
+      state: "ready",
+      upstreamOrigin: `http://127.0.0.1:${rawClosePort}`,
+      basePath: "/stream/live/chrome-cdp/c1",
+    }),
   });
   closeProxyServer.on("upgrade", (req, socket, head) => {
     closeUpgrade(req, socket, head, new URL(req.url ?? "/", "http://127.0.0.1").pathname);
@@ -508,7 +558,7 @@ test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (100
   const closeProxyPort = (closeProxyServer.address() as { port: number }).port;
   try {
     const closeCode = await new Promise<number>((resolve, reject) => {
-      const client = new WebSocket(`ws://127.0.0.1:${closeProxyPort}/stream/selkies/c1/websockets`);
+      const client = new WebSocket(`ws://127.0.0.1:${closeProxyPort}/stream/live/chrome-cdp/c1/websockets`);
       const timer = setTimeout(() => reject(new Error("Timed out waiting for close after upstream 1015")), 5_000);
       client.on("close", (code) => {
         clearTimeout(timer);
@@ -521,4 +571,42 @@ test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (100
     await new Promise<void>((r) => closeProxyServer.close(() => r()));
     await new Promise<void>((r) => rawCloseUpstream.close(() => r()));
   }
+});
+
+test("DeviceStreamHub reports orthogonal hasMediaViewers and hasControlViewers demand on dual attach/detach", async () => {
+  const demands: Array<Record<string, unknown>> = [];
+  const fakeDriver = {
+    pluginId: parsePluginId("chrome-cdp"),
+    providerKind: "in-process" as const,
+    async openStream() {
+      return {
+        async handleInput() {},
+        async handleControl(msg: Record<string, unknown>) {
+          demands.push(msg);
+        },
+        async requestKeyframe() {},
+        async close() {},
+      };
+    },
+  };
+  const hub = new DeviceStreamHub({
+    getPlugin: () => fakeDriver as never,
+    hasFeature: (_pid: string, f: string) => f === OSP_FEATURES.LIVE_VIEW,
+  } as never);
+  const noopViewer = { bufferedAmount: 0, sendBinary() {}, sendJson() {}, close() {} };
+  const detachControl = await hub.attachViewer(parsePluginId("chrome-cdp"), parseDeviceId("d1"), noopViewer, { mode: "control" });
+  const detachMedia = await hub.attachViewer(parsePluginId("chrome-cdp"), parseDeviceId("d1"), noopViewer, { mode: "media" });
+  await detachMedia();
+  await detachControl();
+  await hub.dispose();
+
+  assert.deepEqual(
+    demands.map((d) => ({ mode: d.mode, media: d.hasMediaViewers, control: d.hasControlViewers })),
+    [
+      { mode: "control", media: false, control: true },
+      { mode: "media", media: true, control: true },
+      { mode: "control", media: false, control: true },
+      { mode: "control", media: false, control: false },
+    ],
+  );
 });

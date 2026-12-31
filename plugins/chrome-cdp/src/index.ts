@@ -17,6 +17,7 @@ import {
   type DeviceInputResponse,
   type DeviceLeaseRequest,
   type DeviceLeaseResponse,
+  type DeviceLiveView,
   type DeviceScreenshotResponse,
   type GenerationId,
   type InProcessPluginContext,
@@ -24,8 +25,10 @@ import {
   type OspDevicePlugin,
   type OspImportProfilesResponse,
   type OspListProfilesResponse,
+  type OspLiveViewEndpoint,
   type OspManifest,
   type OspProfileImportInput,
+  type OspResolveLiveViewOptions,
   type OspStreamSession,
   type OspStreamSink,
   type OspUpdateProfileRequest,
@@ -61,7 +64,7 @@ import {
   resolveSelkiesWheelSpec,
   sweepStaleSelkiesTemps,
 } from "./selkies-runtime.ts";
-import { buildSelkiesBasePath } from "./selkies-session.ts";
+import { buildSelkiesBasePath, buildSelkiesBridgeHeadScript } from "./selkies-session.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
 export { OspPluginError } from "@anyscreendive/protocol";
@@ -118,31 +121,13 @@ export interface ChromeCdpPluginOptions {
   readonly extractHostProfileCookies?: (directoryName: string) => Promise<CdpCookieInput[]>;
 }
 
-export interface ChromeLiveViewEndpoint {
-  readonly host: string;
-  readonly port: number;
-  readonly basePath: string;
-}
-
 export interface ChromeCdpInProcessPlugin extends OspDevicePlugin {
   getDebugEndpoint(deviceId: string): ChromeDebugEndpoint | null;
-  getLiveViewEndpoint(deviceId: string): ChromeLiveViewEndpoint | null;
-  ensureLiveViewEndpoint(deviceId: string): Promise<ChromeLiveViewEndpoint | null>;
 }
 
 const PLUGIN_ID = parsePluginId("chrome-cdp");
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKILLS_DIR = path.resolve(PLUGIN_DIR, "../skills");
-
-function createSelkiesPreparingError(): OspPluginError & { readonly preparing: true } {
-  const err = new OspPluginError({
-    status: 503,
-    errorCode: "SERVICE_UNAVAILABLE",
-    message: "Remote browser runtime is preparing",
-  }) as OspPluginError & { preparing: true };
-  err.preparing = true;
-  return err;
-}
 
 function toDeviceDto(
   record: BrowserInstanceRecord,
@@ -150,7 +135,6 @@ function toDeviceDto(
   leased: boolean,
   defaultBackend: ChromeStreamBackend,
   pluginDataDir?: string,
-  invalidConfiguredSelkiesBin = false,
 ): DeviceDTO {
   const activeBackend = session?.streamBackend ?? defaultBackend;
   const effectiveDsf = activeBackend === "selkies" ? 1 : record.deviceScaleFactor;
@@ -161,13 +145,18 @@ function toDeviceDto(
     : computeScreencastSize(logicalWidth, logicalHeight, effectiveDsf);
   const runtimeStatus = activeBackend === "selkies" && pluginDataDir
     ? getSelkiesRuntimeStatus(pluginDataDir)
-    : invalidConfiguredSelkiesBin
-      ? { state: "unavailable" as const, error: INVALID_SELKIES_BIN_ERROR }
-      : undefined;
+    : undefined;
   const hasLiveSelkies = Boolean(session && session.streamBackend === "selkies" && session.selkiesPort > 0);
-  const liveViewPath =
+  const liveView: DeviceLiveView | undefined =
     activeBackend === "selkies" && (hasLiveSelkies || !runtimeStatus?.error)
-      ? `${buildSelkiesBasePath(record.id)}/`
+      ? {
+          path: `${buildSelkiesBasePath(record.id)}/`,
+          state: hasLiveSelkies
+            ? "ready"
+            : runtimeStatus?.state === "preparing"
+              ? "preparing"
+              : "ready",
+        }
       : undefined;
   return {
     id: parseDeviceId(record.id),
@@ -177,6 +166,7 @@ function toDeviceDto(
     state: leased ? "leased" : "available",
     transportScope: "local",
     deletable: true,
+    ...(liveView ? { liveView } : {}),
     capabilities: {
       platform: "web",
       codecs: ["jpeg"],
@@ -192,9 +182,7 @@ function toDeviceDto(
       browserPath: record.browserPath,
       headless: record.headless,
       streamBackend: activeBackend,
-      ...(liveViewPath ? { liveViewPath } : {}),
-      ...(runtimeStatus && runtimeStatus.state !== "disabled" ? { liveViewState: runtimeStatus.state } : {}),
-      ...(runtimeStatus?.error ? { liveViewError: runtimeStatus.error } : {}),
+      devtoolsPath: `/devtools/chrome/${encodeURIComponent(record.id)}/json/list`,
       logicalWidth,
       logicalHeight,
       deviceScaleFactor: effectiveDsf,
@@ -250,7 +238,13 @@ export const createPlugin = async (
     name: "Chrome CDP",
     version: "1.0.0",
     providerKind: "in-process",
-    features: [OSP_FEATURES.INSTANCE_CRUD, OSP_FEATURES.INSTANCE_PROFILES, OSP_FEATURES.BINARY_INPUT],
+    features: [
+      OSP_FEATURES.INSTANCE_CRUD,
+      OSP_FEATURES.INSTANCE_PROFILES,
+      OSP_FEATURES.BINARY_INPUT,
+      OSP_FEATURES.LIVE_VIEW,
+    ],
+    openStreamTimeoutMs: 15_000,
     skillsDir: options.skillsDir?.trim() || SKILLS_DIR,
     instanceConfigSchema: INSTANCE_CONFIG_JSON_SCHEMA,
   };
@@ -321,7 +315,7 @@ export const createPlugin = async (
 
     async listDevices(): Promise<DeviceDTO[]> {
       cleanupExpiredLeases();
-      return [...recordsById.values()].map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id), defaultBackend, ctx.dataDir, invalidConfiguredSelkiesBin));
+      return [...recordsById.values()].map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id), defaultBackend, ctx.dataDir));
     },
 
     async createDevice(rawConfig: Record<string, unknown>): Promise<DeviceDTO> {
@@ -366,7 +360,7 @@ export const createPlugin = async (
         formatUniqueBrowserName(profileMeta.profileName, existingNames);
       const record = await store.create(parsed.data, browserPath, profileMeta, resolvedName);
       recordsById.set(record.id, record);
-      return toDeviceDto(record, undefined, false, defaultBackend, ctx.dataDir, invalidConfiguredSelkiesBin);
+      return toDeviceDto(record, undefined, false, defaultBackend, ctx.dataDir);
     },
 
     async listProfiles(): Promise<OspListProfilesResponse> {
@@ -478,7 +472,11 @@ export const createPlugin = async (
       const existingSession = sessions.get(deviceId);
       const effectiveBackend = existingSession?.streamBackend ?? defaultBackend;
       if (effectiveBackend === "selkies" && !existingSession?.isReady && getSelkiesRuntimeStatus(ctx.dataDir).state === "preparing") {
-        throw createSelkiesPreparingError();
+        throw new OspPluginError({
+          status: 503,
+          errorCode: "SERVICE_UNAVAILABLE",
+          message: "Remote browser runtime is preparing",
+        });
       }
       const session = getOrCreateSession(deviceId);
       const { unsubscribe, ready } = session.subscribe(
@@ -530,9 +528,18 @@ export const createPlugin = async (
           }
         },
         async handleControl(message) {
-          if (message.type === "set_stream_mode" && (message.mode === "media" || message.mode === "control")) {
-            session.setStreamMode(message.mode);
-            return;
+          if (message.type === "set_stream_mode") {
+            if (typeof message.hasMediaViewers === "boolean" && typeof message.hasControlViewers === "boolean") {
+              session.setStreamDemand({
+                hasMediaViewers: message.hasMediaViewers,
+                hasControlViewers: message.hasControlViewers,
+              });
+              return;
+            }
+            if (message.mode === "media" || message.mode === "control") {
+              session.setStreamMode(message.mode);
+              return;
+            }
           }
           if (message.type === "request_keyframe") await session.requestKeyframe();
         },
@@ -552,33 +559,27 @@ export const createPlugin = async (
       await Promise.allSettled(active.map((s) => s.stop({ killProcess: true })));
     },
 
-    getDebugEndpoint(deviceId: string): ChromeDebugEndpoint | null {
-      const session = sessions.get(deviceId);
-      if (!session || session.cdpPort <= 0) return null;
-      return {
-        cdpPort: session.cdpPort,
-        activeTargetId: session.activeTargetId,
-        isScreencasting: session.isScreencasting,
-      };
-    },
-
-    getLiveViewEndpoint(deviceId: string): ChromeLiveViewEndpoint | null {
-      const session = sessions.get(deviceId);
-      if (!session || session.streamBackend !== "selkies" || session.selkiesPort <= 0) return null;
-      return {
-        host: "127.0.0.1",
-        port: session.selkiesPort,
-        basePath: session.selkiesBasePath,
-      };
-    },
-
-    async ensureLiveViewEndpoint(deviceId: string): Promise<ChromeLiveViewEndpoint | null> {
+    async resolveLiveView(deviceId: DeviceId, options?: OspResolveLiveViewOptions): Promise<OspLiveViewEndpoint | null> {
       if (!recordsById.has(deviceId)) return null;
-      const existingSession = sessions.get(deviceId);
-      const effectiveBackend = existingSession?.streamBackend ?? defaultBackend;
-      if (effectiveBackend === "screencast") return null;
-      if (effectiveBackend === "selkies" && !existingSession?.isReady && getSelkiesRuntimeStatus(ctx.dataDir).state === "preparing") {
-        throw createSelkiesPreparingError();
+      const existing = sessions.get(deviceId);
+      const effectiveBackend = existing?.streamBackend ?? defaultBackend;
+      if (effectiveBackend !== "selkies") return null;
+      const runtime = getSelkiesRuntimeStatus(ctx.dataDir);
+      if (!existing?.isReady && runtime.state === "preparing") {
+        return { state: "preparing" };
+      }
+      if (!options?.ensureStarted) {
+        if (!existing || existing.streamBackend !== "selkies" || existing.selkiesPort <= 0) {
+          return runtime.state === "unavailable"
+            ? { state: "unavailable", ...(runtime.error ? { error: runtime.error } : {}) }
+            : { state: "preparing" };
+        }
+        return {
+          state: "ready",
+          upstreamOrigin: `http://127.0.0.1:${existing.selkiesPort}`,
+          basePath: existing.selkiesBasePath,
+          injectHeadHtml: buildSelkiesBridgeHeadScript(existing.width, existing.height),
+        };
       }
       const session = getOrCreateSession(deviceId);
       try {
@@ -590,9 +591,20 @@ export const createPlugin = async (
       if (!recordsById.has(deviceId) || sessions.get(deviceId) !== session) return null;
       if (session.streamBackend !== "selkies" || session.selkiesPort <= 0) return null;
       return {
-        host: "127.0.0.1",
-        port: session.selkiesPort,
+        state: "ready",
+        upstreamOrigin: `http://127.0.0.1:${session.selkiesPort}`,
         basePath: session.selkiesBasePath,
+        injectHeadHtml: buildSelkiesBridgeHeadScript(session.width, session.height),
+      };
+    },
+
+    getDebugEndpoint(deviceId: string): ChromeDebugEndpoint | null {
+      const session = sessions.get(deviceId);
+      if (!session || session.cdpPort <= 0) return null;
+      return {
+        cdpPort: session.cdpPort,
+        activeTargetId: session.activeTargetId,
+        isScreencasting: session.isScreencasting,
       };
     },
   };

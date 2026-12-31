@@ -101,7 +101,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (parsed ?? {}) as T;
 }
 
-function normalizeDeviceList(raw: unknown): DeviceItemDTO[] {
+export function normalizeDeviceList(raw: unknown): DeviceItemDTO[] {
   if (!raw || typeof raw !== "object") return [];
   const list = Array.isArray((raw as { devices?: unknown }).devices)
     ? ((raw as { devices: unknown[] }).devices)
@@ -115,6 +115,18 @@ function normalizeDeviceList(raw: unknown): DeviceItemDTO[] {
         entry.capabilities && typeof entry.capabilities === "object"
           ? (entry.capabilities as Record<string, unknown>)
           : {};
+      const rawLive =
+        entry.liveView && typeof entry.liveView === "object"
+          ? (entry.liveView as Record<string, unknown>)
+          : null;
+      const liveView =
+        rawLive && typeof rawLive.path === "string" && rawLive.path.trim()
+          ? {
+              path: rawLive.path.trim(),
+              state: typeof rawLive.state === "string" ? rawLive.state : "ready",
+              ...(typeof rawLive.error === "string" ? { error: rawLive.error } : {}),
+            }
+          : undefined;
       return {
         pluginId: String(entry.pluginId ?? ""),
         id: String(entry.id ?? entry.deviceId ?? ""),
@@ -123,6 +135,7 @@ function normalizeDeviceList(raw: unknown): DeviceItemDTO[] {
         state: String(entry.state ?? "available"),
         deletable: entry.deletable === true,
         stale: entry.stale === true,
+        ...(liveView ? { liveView } : {}),
         capabilities: {
           platform: String(caps.platform ?? entry.platform ?? "desktop"),
           codecs: Array.isArray(caps.codecs) ? caps.codecs.map(String) : ["jpeg"],
@@ -418,11 +431,16 @@ export class ControlEventSubscriber {
   private buffer: ControlEventDTO[] = [];
   private rafId: number | null = null;
   private hasOpenedOnce = false;
+  private readonly onBatch: (events: ControlEventDTO[]) => void;
+  private readonly onConnectionChange: (connected: boolean, reconnected: boolean) => void;
 
   constructor(
-    private readonly onBatch: (events: ControlEventDTO[]) => void,
-    private readonly onConnectionChange: (connected: boolean, reconnected: boolean) => void,
-  ) {}
+    onBatch: (events: ControlEventDTO[]) => void,
+    onConnectionChange: (connected: boolean, reconnected: boolean) => void,
+  ) {
+    this.onBatch = onBatch;
+    this.onConnectionChange = onConnectionChange;
+  }
 
   connect(): void {
     if (this.ws) return;

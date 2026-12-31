@@ -1,0 +1,461 @@
+import {
+  encodeSessionPacket,
+  OspPluginError,
+  parseGenerationId,
+  type DeviceInputEvent,
+  type DeviceInputResponse,
+  type DeviceScreenshotResponse,
+} from "@anyscreendive/protocol";
+import CDP, { type Client as CdpClient } from "chrome-remote-interface";
+import {
+  abortableDelay,
+  applyChromeViewport,
+  applyCookiesViaCdp,
+  buildPageDiagnosticsPayload,
+  executeMappedCdpInput,
+  runCdpCaptureScreenshot,
+  runCdpLocateElements,
+  runCdpNavigate,
+} from "./cdp-targets.ts";
+import { importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
+import { buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
+import { mapDeviceInputToCdp, type LocateCoordSpace } from "./input-map.ts";
+import { withCdpTimeout } from "./process-safety.ts";
+import type { CookieInput, WebNetworkState } from "./web-network.ts";
+
+export interface StreamEventCallbacks {
+  readonly onBinaryFrame: (frame: Uint8Array) => void;
+  readonly onJsonEvent: (event: Record<string, unknown>) => void;
+  readonly onError?: (code: number, reason: string) => void;
+}
+
+export interface CachedJpegFrame {
+  readonly buf: Uint8Array;
+  atMs: number;
+  readonly width: number;
+  readonly height: number;
+  readonly generation: number;
+  readonly url: string;
+}
+
+export function isCachedJpegFrameValid(
+  frame: CachedJpegFrame | null,
+  expected: { readonly generation: number; readonly url: string; readonly frameWidth: number; readonly frameHeight: number },
+): frame is CachedJpegFrame {
+  return Boolean(
+    frame &&
+      frame.generation === expected.generation &&
+      frame.url === expected.url &&
+      frame.width === expected.frameWidth &&
+      frame.height === expected.frameHeight,
+  );
+}
+
+export async function startCdpPageScreencast(opts: {
+  readonly client: CdpClient;
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+  readonly quality: number;
+}): Promise<void> {
+  const liveScale = Math.min(1, 1920 / opts.maxWidth, 1080 / opts.maxHeight);
+  const maxWidth = Math.max(2, Math.round(opts.maxWidth * liveScale));
+  const maxHeight = Math.max(2, Math.round(opts.maxHeight * liveScale));
+  const liveQuality = Math.min(72, opts.quality);
+  await opts.client.send(
+    "Page.startScreencast" as Parameters<CdpClient["send"]>[0],
+    {
+      format: "jpeg",
+      quality: liveQuality,
+      maxWidth,
+      maxHeight,
+      everyNthFrame: 1,
+      maxFramesInFlight: 2,
+    } as never,
+  );
+}
+
+export async function captureSessionJpegScreenshot(opts: {
+  readonly deviceId: string;
+  readonly client: CdpClient;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly frameWidth: number;
+  readonly frameHeight: number;
+  readonly deviceScaleFactor: number;
+  readonly quality: number;
+  readonly generation: number;
+  readonly currentUrl: string;
+  readonly cachedFrame: CachedJpegFrame | null;
+  readonly setCachedFrame: (frame: CachedJpegFrame) => void;
+  readonly warn: (msg: string) => void;
+  readonly signal?: AbortSignal;
+}): Promise<DeviceScreenshotResponse> {
+  if (opts.signal?.aborted) {
+    throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Screenshot aborted" });
+  }
+  const buildResponse = (frame: CachedJpegFrame, dataBase64?: string): DeviceScreenshotResponse => ({
+    ok: true,
+    mimeType: "image/jpeg",
+    width: frame.width,
+    height: frame.height,
+    timestampMs: frame.atMs || Date.now(),
+    generation: parseGenerationId(opts.generation),
+    meta: {
+      currentUrl: opts.currentUrl,
+      logicalWidth: opts.viewportWidth,
+      logicalHeight: opts.viewportHeight,
+      deviceScaleFactor: opts.deviceScaleFactor,
+    },
+    dataBase64:
+      dataBase64 ?? Buffer.from(frame.buf.buffer, frame.buf.byteOffset, frame.buf.byteLength).toString("base64"),
+  });
+
+  const validCache = isCachedJpegFrameValid(opts.cachedFrame, {
+    generation: opts.generation,
+    url: opts.currentUrl,
+    frameWidth: opts.frameWidth,
+    frameHeight: opts.frameHeight,
+  })
+    ? opts.cachedFrame
+    : null;
+  if (validCache && Date.now() - validCache.atMs < 400) {
+    return buildResponse(validCache);
+  }
+  try {
+    const res = await runCdpCaptureScreenshot({
+      client: opts.client,
+      viewportWidth: opts.viewportWidth,
+      viewportHeight: opts.viewportHeight,
+      frameWidth: opts.frameWidth,
+      frameHeight: opts.frameHeight,
+      deviceScaleFactor: opts.deviceScaleFactor,
+      quality: opts.quality,
+    });
+    const frame: CachedJpegFrame = {
+      buf: res.buf,
+      atMs: res.atMs,
+      width: res.width,
+      height: res.height,
+      generation: opts.generation,
+      url: opts.currentUrl,
+    };
+    if (frame.width === opts.frameWidth && frame.height === opts.frameHeight) {
+      opts.setCachedFrame(frame);
+    }
+    return buildResponse(frame, res.dataBase64);
+  } catch (err) {
+    if (validCache) {
+      opts.warn(`captureScreenshot fell back to cached frame for ${opts.deviceId}: ${String(err)}`);
+      return buildResponse(validCache);
+    }
+    throw err;
+  }
+}
+
+export async function dispatchSessionInputBatch(opts: {
+  readonly client: CdpClient;
+  readonly events: readonly DeviceInputEvent[];
+  readonly expectedGeneration?: number;
+  readonly signal?: AbortSignal;
+  readonly getGeneration: () => number;
+  readonly getViewport: () => { readonly width: number; readonly height: number };
+  readonly onResize: (width: number, height: number) => Promise<void>;
+  readonly onInputApplied: () => void;
+}): Promise<DeviceInputResponse> {
+  let guardGen =
+    opts.expectedGeneration !== undefined && opts.expectedGeneration >= 1 ? opts.expectedGeneration : undefined;
+  const initialGen = opts.getGeneration();
+  if (guardGen !== undefined && guardGen !== initialGen) {
+    throw new OspPluginError({
+      status: 409,
+      errorCode: "STALE_TARGET_GENERATION",
+      message: `Expected generation ${guardGen}, active is ${initialGen}`,
+      generation: initialGen,
+    });
+  }
+  for (const event of opts.events) {
+    const curGen = opts.getGeneration();
+    if (opts.signal?.aborted) {
+      throw new OspPluginError({
+        status: 504,
+        errorCode: "PLUGIN_TIMEOUT",
+        message: "Input aborted before dispatch",
+        generation: curGen,
+      });
+    }
+    if (guardGen !== undefined && guardGen !== curGen) {
+      throw new OspPluginError({
+        status: 409,
+        errorCode: "STALE_TARGET_GENERATION",
+        message: "Target generation changed mid-batch",
+        generation: curGen,
+      });
+    }
+    const { width, height } = opts.getViewport();
+    const applied = await executeMappedCdpInput(
+      opts.client,
+      mapDeviceInputToCdp(event, width, height),
+      opts.signal,
+      opts.onResize,
+    );
+    if (applied) {
+      const nextGen = opts.getGeneration();
+      if (event.type === "resize" && guardGen !== undefined && nextGen > curGen) {
+        guardGen = nextGen;
+      }
+      opts.onInputApplied();
+    }
+  }
+  return { ok: true, generation: parseGenerationId(opts.getGeneration()) };
+}
+
+export async function navigateSessionTarget(opts: {
+  readonly client: CdpClient;
+  readonly targetUrl: string;
+  readonly reload: boolean;
+  readonly waitCommit: Promise<string | null>;
+  readonly signal?: AbortSignal;
+  readonly isCurrentClient: () => boolean;
+  readonly getCurrentUrl: () => string;
+  readonly getGeneration: () => number;
+  readonly broadcastJson: (ev: Record<string, unknown>) => void;
+  readonly applyUrl: (url: string) => void;
+}): Promise<{ url: string; committed: boolean; pendingUrl?: string; error?: string }> {
+  const res = await runCdpNavigate({
+    client: opts.client,
+    targetUrl: opts.targetUrl,
+    reload: opts.reload,
+    waitCommit: opts.waitCommit,
+    signal: opts.signal,
+    isCurrentClient: opts.isCurrentClient,
+    onState: (navigationState, extra) =>
+      opts.broadcastJson({
+        type: "generation",
+        generation: opts.getGeneration(),
+        currentUrl: opts.getCurrentUrl(),
+        navigationState,
+        ...extra,
+      }),
+    onCommit: opts.applyUrl,
+  });
+  return res.committed ? res : { ...res, url: opts.getCurrentUrl() };
+}
+
+export async function locateSessionElements(opts: {
+  readonly client: CdpClient;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly frameWidth: number;
+  readonly frameHeight: number;
+  readonly text?: string;
+  readonly x?: number;
+  readonly y?: number;
+  readonly radius?: number;
+  readonly limit?: number;
+  readonly coordSpace?: LocateCoordSpace;
+  readonly screenSize?: { readonly width: number; readonly height: number };
+}): Promise<Array<LocatedElement & { nx: number; ny: number; fx: number; fy: number }>> {
+  return runCdpLocateElements(opts);
+}
+
+export async function diagnoseSessionHealth(opts: {
+  readonly client: CdpClient;
+  readonly network: WebNetworkState;
+  readonly currentUrl: string;
+  readonly generation: number;
+}): Promise<Record<string, unknown>> {
+  const evalRes = await opts.client.Runtime.evaluate({
+    expression: buildPageStateJs(),
+    returnByValue: true,
+  }).catch(() => null);
+  const info = (evalRes?.result?.value ?? {
+    href: opts.currentUrl,
+    ready: "unknown",
+    len: 0,
+    links: 0,
+    title: "",
+  }) as PageStateSnapshot;
+  return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation);
+}
+
+export function setSessionCookies(client: CdpClient, cookies: readonly CookieInput[], currentUrl: string) {
+  return applyCookiesViaCdp(client, cookies, currentUrl !== "about:blank" ? currentUrl : "");
+}
+
+export function importSessionCookies(client: CdpClient, cookies: readonly CdpCookieInput[]) {
+  return importCookiesInBatches(client, cookies);
+}
+
+export async function connectCdpPageTarget(opts: {
+  readonly cdpPort: number;
+  readonly targetId: string;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly deviceScaleFactor: number;
+  readonly isSelkies: boolean;
+}): Promise<CdpClient> {
+  const client = await withCdpTimeout(
+    CDP({ host: "127.0.0.1", port: opts.cdpPort, target: opts.targetId, local: true }),
+    5_000,
+    "CDP.connect",
+  );
+  await applyChromeViewport(
+    client,
+    opts.viewportWidth,
+    opts.viewportHeight,
+    opts.deviceScaleFactor,
+    opts.isSelkies,
+  ).catch(async (err) => {
+    await client.close().catch(() => {});
+    throw err;
+  });
+  return client;
+}
+
+export async function enableCdpDomains(client: CdpClient): Promise<void> {
+  await Promise.allSettled([
+    client.Page.enable(),
+    client.Runtime.enable(),
+    client.Network.enable({}),
+    client.Target.setDiscoverTargets({ discover: true }),
+  ]);
+}
+
+export function waitForGenerationNavCommit(
+  navWaiters: Set<{ gen: number; resolve: (url: string | null) => void }>,
+  gen: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (url: string | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      navWaiters.delete(waiter);
+      resolve(url);
+    };
+    const waiter = { gen, resolve: finish };
+    const onAbort = () => finish(null);
+    const timer = setTimeout(() => finish(null), Math.max(200, timeoutMs));
+    timer.unref?.();
+    navWaiters.add(waiter);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function restartScreencastAfterResize(opts: {
+  readonly start: () => Promise<void>;
+  readonly signal: AbortSignal;
+  readonly logger: { error(msg: string): void };
+  readonly subscribers: Set<StreamEventCallbacks>;
+}): Promise<void> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await opts.start();
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) await abortableDelay(150, opts.signal);
+    }
+  }
+  const msg = `Restart stream after resize failed: ${String(lastErr)}`;
+  opts.logger.error(msg);
+  const failedSubs = [...opts.subscribers];
+  opts.subscribers.clear();
+  for (const sub of failedSubs) {
+    try {
+      sub.onError?.(1011, msg);
+    } catch {}
+  }
+}
+
+export function createSessionStreamSubscription(opts: {
+  readonly deviceId: string;
+  readonly subscribers: Set<StreamEventCallbacks>;
+  readonly callbacks: StreamEventCallbacks;
+  readonly startupSignal?: AbortSignal;
+  readonly ensureStarted: () => Promise<void>;
+  readonly startScreencast: () => Promise<void>;
+  readonly onZeroSubscribers: () => void;
+  readonly getSnapshot: () => {
+    readonly backend: "selkies" | "screencast";
+    readonly generation: number;
+    readonly currentUrl: string;
+    readonly streamWidth: number;
+    readonly streamHeight: number;
+    readonly cachedFrame: CachedJpegFrame | null;
+  };
+  readonly publishCachedFrame: (frame: CachedJpegFrame) => void;
+  readonly warn: (msg: string) => void;
+}): { unsubscribe: () => void; ready: Promise<void> } {
+  let unsubscribed = false;
+  let resolveReady!: () => void;
+  let rejectReady!: (err: unknown) => void;
+  const ready = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  ready.catch(() => {});
+  opts.subscribers.add(opts.callbacks);
+  const onStartupAbort = () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    opts.subscribers.delete(opts.callbacks);
+    if (opts.subscribers.size === 0) opts.onZeroSubscribers();
+    const err = new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Stream startup aborted" });
+    opts.callbacks.onError?.(1001, "aborted");
+    rejectReady(err);
+  };
+  const detachAbort = () => opts.startupSignal?.removeEventListener("abort", onStartupAbort);
+  if (opts.startupSignal?.aborted) {
+    onStartupAbort();
+    return { unsubscribe: () => {}, ready };
+  }
+  opts.startupSignal?.addEventListener("abort", onStartupAbort, { once: true });
+  void opts.ensureStarted()
+    .then(async () => {
+      if (unsubscribed || !opts.subscribers.has(opts.callbacks)) {
+        resolveReady();
+        return;
+      }
+      detachAbort();
+      const snap = opts.getSnapshot();
+      opts.callbacks.onJsonEvent({ type: "generation", generation: snap.generation, currentUrl: snap.currentUrl });
+      if (snap.backend === "selkies") {
+        resolveReady();
+        return;
+      }
+      opts.callbacks.onBinaryFrame(encodeSessionPacket(snap.streamWidth, snap.streamHeight, false));
+      if (snap.cachedFrame) opts.publishCachedFrame(snap.cachedFrame);
+      if (unsubscribed || !opts.subscribers.has(opts.callbacks)) {
+        resolveReady();
+        return;
+      }
+      await opts.startScreencast();
+      resolveReady();
+    })
+    .catch((err) => {
+      if (unsubscribed) return;
+      const msg = String(err);
+      opts.warn(`Stream start failed for ${opts.deviceId}: ${msg}`);
+      opts.subscribers.delete(opts.callbacks);
+      opts.callbacks.onError?.(1011, msg);
+      rejectReady(err);
+    })
+    .finally(detachAbort);
+  return {
+    unsubscribe: () => {
+      detachAbort();
+      unsubscribed = true;
+      opts.subscribers.delete(opts.callbacks);
+      if (opts.subscribers.size === 0) opts.onZeroSubscribers();
+      resolveReady();
+    },
+    ready,
+  };
+}

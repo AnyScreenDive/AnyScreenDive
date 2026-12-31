@@ -432,7 +432,7 @@ test("DeviceStreamHub isolates control viewers from binary frames and toggles se
         };
       },
     }),
-    hasFeature: () => false,
+    hasFeature: (_pid: string, feature: string) => feature === "live-view",
   } as unknown as PluginRegistry;
 
   const hub = new DeviceStreamHub(fakeRegistry);

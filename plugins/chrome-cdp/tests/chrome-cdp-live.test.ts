@@ -133,6 +133,8 @@ describe("chrome-cdp live headless integration", async () => {
       });
       assert.equal(device.deletable, true);
       assert.ok(plugin.manifest.features?.includes(OSP_FEATURES.BINARY_INPUT));
+      assert.ok(plugin.manifest.features?.includes(OSP_FEATURES.LIVE_VIEW));
+      assert.equal(plugin.manifest.openStreamTimeoutMs, 15_000);
       assert.ok(device.capabilities.inputs.includes("resize"));
       const isSelkies = device.meta?.streamBackend === "selkies";
       assert.equal(device.capabilities.nativeWidth, isSelkies ? 1280 : 2560);
@@ -141,7 +143,9 @@ describe("chrome-cdp live headless integration", async () => {
       assert.equal(device.capabilities.logicalHeight, 720);
       assert.equal(device.capabilities.scaleFactor, isSelkies ? 1 : 2);
       assert.equal(device.meta?.deviceScaleFactor, isSelkies ? 1 : 2);
-      if (isSelkies) assert.equal(typeof device.meta?.liveViewPath, "string");
+      assert.equal(device.meta?.devtoolsPath, `/devtools/chrome/${encodeURIComponent(device.id)}/json/list`);
+      if (isSelkies) assert.equal(typeof device.liveView?.path, "string");
+      else assert.equal(device.liveView, undefined);
       assert.equal(device.meta?.quality, 85);
       assert.equal(device.meta?.generation, 1);
       assert.equal((await plugin.listDevices()).length, 1);

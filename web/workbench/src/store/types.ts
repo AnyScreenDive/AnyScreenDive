@@ -24,6 +24,12 @@ export interface DeviceCapabilitiesDTO {
   readonly scaleFactor?: number;
 }
 
+export interface DeviceLiveViewDTO {
+  readonly path: string;
+  readonly state: "ready" | "preparing" | "unavailable" | string;
+  readonly error?: string;
+}
+
 export interface DeviceItemDTO {
   readonly pluginId: string;
   readonly id: string;
@@ -32,6 +38,7 @@ export interface DeviceItemDTO {
   readonly state: DeviceState;
   readonly deletable?: boolean;
   readonly stale?: boolean;
+  readonly liveView?: DeviceLiveViewDTO;
   readonly capabilities: DeviceCapabilitiesDTO;
   readonly meta?: Readonly<Record<string, unknown>>;
 }

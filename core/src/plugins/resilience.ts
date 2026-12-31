@@ -90,6 +90,7 @@ function deviceSnapshotKey(d: DeviceDTO): string {
     deletable: d.deletable,
     stale: d.stale ?? false,
     capabilities: d.capabilities,
+    liveView: d.liveView,
     meta: d.meta,
   });
 }
@@ -324,7 +325,10 @@ export function withDriverResilience(
   const deleteDeviceTimeoutMs = policy.deleteDeviceTimeoutMs ?? OSP_TIMEOUTS_MS.DELETE_DEVICE;
   const leaseTimeoutMs = policy.leaseTimeoutMs ?? OSP_TIMEOUTS_MS.LEASE;
   const screenshotTimeoutMs = policy.screenshotTimeoutMs ?? OSP_TIMEOUTS_MS.SCREENSHOT;
-  const openStreamTimeoutMs = policy.openStreamTimeoutMs ?? 5_000;
+  const openStreamTimeoutMs = Math.min(
+    OSP_TIMEOUTS_MS.OPEN_STREAM_MAX,
+    Math.max(1, Math.trunc(policy.openStreamTimeoutMs ?? OSP_TIMEOUTS_MS.OPEN_STREAM)),
+  );
   const defaultToolTimeoutMs = policy.defaultToolTimeoutMs ?? OSP_TIMEOUTS_MS.TOOL_DEFAULT;
   const pollIntervalMs = policy.pollIntervalMs ?? 5_000;
   const toolsCacheTtlMs = policy.toolsCacheTtlMs ?? 30_000;
@@ -702,6 +706,22 @@ export function withDriverResilience(
         (signal) => inner.openStream(deviceId, sink, { signal }),
       );
     },
+
+    resolveLiveView: inner.resolveLiveView
+      ? (deviceId, options) =>
+          runTimed(
+            options?.ensureStarted ? OSP_TIMEOUTS_MS.LIVE_VIEW_RESOLVE : manifestTimeoutMs,
+            options?.signal,
+            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            `resolveLiveView(${inner.pluginId}:${deviceId})`,
+            (signal) => inner.resolveLiveView!(deviceId, { ...options, signal }),
+          )
+      : undefined,
+
+    getLoopbackDebugEndpoint:
+      inner.isLoopback && inner.getLoopbackDebugEndpoint
+        ? (deviceId) => inner.getLoopbackDebugEndpoint!(deviceId)
+        : undefined,
 
     notifyHostResume: inner.notifyHostResume
       ? (ev: HostResumeEvent) => inner.notifyHostResume!(ev)

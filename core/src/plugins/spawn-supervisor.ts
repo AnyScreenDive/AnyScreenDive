@@ -22,8 +22,10 @@ import {
   type OspCallOptions,
   type OspImportProfilesResponse,
   type OspListProfilesResponse,
+  type OspLiveViewEndpoint,
   type OspManifest,
   type OspProfileImportInput,
+  type OspResolveLiveViewOptions,
   type OspUpdateProfileRequest,
   type OspUpdateProfileResponse,
   type OspStreamSession,
@@ -381,6 +383,12 @@ export class SpawnSupervisor implements DeviceDriverPort {
   }
   async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
     return this.requireAdapter().openStream(deviceId, sink, options);
+  }
+  async resolveLiveView(
+    deviceId: DeviceId,
+    options?: OspResolveLiveViewOptions,
+  ): Promise<OspLiveViewEndpoint | null> {
+    return this.requireAdapter().resolveLiveView(deviceId, options);
   }
   async notifyHostResume(ev: HostResumeEvent): Promise<void> {
     if (this.state.phase === "ready") {

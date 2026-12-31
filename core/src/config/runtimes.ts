@@ -125,12 +125,20 @@ async function discoverPlaywrightChromePaths(
 
 async function findCachedScrcpyJars(dataDir?: string): Promise<string[]> {
   if (!dataDir?.trim()) return [];
-  const dir = path.join(dataDir, "plugins", "usb-android");
-  const entries = await readdir(dir).catch(() => [] as string[]);
-  return entries
-    .filter((name) => /^scrcpy-server-v.*\.jar$/i.test(name))
-    .sort((a, b) => b.localeCompare(a))
-    .map((name) => path.join(dir, name));
+  const pluginsRoot = path.join(dataDir, "plugins");
+  const pluginDirs = await readdir(pluginsRoot, { withFileTypes: true }).catch(() => []);
+  const found: Array<{ name: string; fullPath: string }> = [];
+  for (const entry of pluginDirs) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(pluginsRoot, entry.name);
+    const files = await readdir(dir).catch(() => [] as string[]);
+    for (const name of files) {
+      if (/^scrcpy-server-v.*\.jar$/i.test(name)) {
+        found.push({ name, fullPath: path.join(dir, name) });
+      }
+    }
+  }
+  return found.sort((a, b) => b.name.localeCompare(a.name)).map((f) => f.fullPath);
 }
 
 export async function detectChromeBinaries(

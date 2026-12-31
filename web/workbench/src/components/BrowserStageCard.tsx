@@ -28,9 +28,9 @@ import {
 import { MacSelect } from "./ui/MacPrimitives.tsx";
 import {
   sanitizeLiveViewError,
-  syncSelkiesResolution,
-  useSelkiesLiveView,
-} from "./useSelkiesLiveView.ts";
+  syncLiveViewResolution,
+  useDeviceLiveView,
+} from "./useDeviceLiveView.ts";
 
 function base64ToBlob(b64: string, mimeType: string): Blob {
   const bin = atob(b64);
@@ -79,18 +79,19 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const [capturing, setCapturing] = useState(false);
   const [isUrlFocused, setIsUrlFocused] = useState(false);
 
+  const liveView = p.device.liveView ?? null;
   const liveViewPath =
-    typeof p.device.meta?.liveViewPath === "string" && p.device.meta.liveViewPath.trim()
-      ? p.device.meta.liveViewPath.trim()
+    typeof liveView?.path === "string" && liveView.path.trim()
+      ? liveView.path.trim()
       : null;
-  const metaLiveState = typeof p.device.meta?.liveViewState === "string" ? p.device.meta.liveViewState : null;
-  const sanitizedLiveError = sanitizeLiveViewError(p.device.meta?.liveViewError);
+  const declaredLiveState = typeof liveView?.state === "string" ? liveView.state : null;
+  const sanitizedLiveError = sanitizeLiveViewError(liveView?.error);
 
-  const { viewState, iframeEpoch, liveConnected, cues, retryProbe } = useSelkiesLiveView({
+  const { viewState, iframeEpoch, liveConnected, cues, retryProbe } = useDeviceLiveView({
     pluginId: p.device.pluginId,
     deviceId: p.device.id,
     liveViewPath,
-    metaLiveState,
+    declaredState: declaredLiveState,
     onGeneration: p.onGeneration,
     onRefreshDevices: p.onRefreshDevices,
   });
@@ -133,7 +134,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
 
   useLayoutEffect(() => {
     if (!liveViewPath || logicalW <= 0 || logicalH <= 0) return;
-    syncSelkiesResolution(liveViewPath, logicalW, logicalH, iframeRef.current);
+    syncLiveViewResolution(logicalW, logicalH, iframeRef.current);
   }, [liveViewPath, logicalW, logicalH]);
 
   const supportsResize = p.device.capabilities.inputs.includes("resize");
@@ -493,7 +494,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
                   allow="clipboard-read; clipboard-write"
                   onLoad={() => {
                     if (liveViewPath && logicalW > 0 && logicalH > 0) {
-                      syncSelkiesResolution(liveViewPath, logicalW, logicalH, iframeRef.current);
+                      syncLiveViewResolution(logicalW, logicalH, iframeRef.current);
                     }
                   }}
                   className="block w-full h-full border-0 bg-wb-card"

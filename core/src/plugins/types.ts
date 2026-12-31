@@ -9,6 +9,8 @@ import {
   type DeviceInputResponse,
   type DeviceLeaseRequest,
   type DeviceLeaseResponse,
+  type DeviceLiveView,
+  type DeviceLiveViewState,
   type DeviceScreenshotResponse,
   type GenerationId,
   type HostResumeEvent,
@@ -17,10 +19,12 @@ import {
   type OspImportProfilesResponse,
   type OspInstanceProfile,
   type OspListProfilesResponse,
+  type OspLiveViewEndpoint,
   type OspManifest,
   type OspPluginErrorOptions,
   type OspProfileFieldOption,
   type OspProfileImportInput,
+  type OspResolveLiveViewOptions,
   type OspStreamSession,
   type OspUpdateProfileRequest,
   type OspUpdateProfileResponse,
@@ -39,6 +43,8 @@ export type {
   DeviceInputResponse,
   DeviceLeaseRequest,
   DeviceLeaseResponse,
+  DeviceLiveView,
+  DeviceLiveViewState,
   DeviceScreenshotResponse,
   GenerationId,
   HostResumeEvent,
@@ -47,10 +53,12 @@ export type {
   OspImportProfilesResponse,
   OspInstanceProfile,
   OspListProfilesResponse,
+  OspLiveViewEndpoint,
   OspManifest,
   OspPluginErrorOptions,
   OspProfileFieldOption,
   OspProfileImportInput,
+  OspResolveLiveViewOptions,
   OspStreamSession,
   OspUpdateProfileRequest,
   OspUpdateProfileResponse,
@@ -60,6 +68,13 @@ export type {
   ToolCallResponse,
   ToolkitSpec,
 };
+
+/** Optional loopback-only debug target metadata exposed by local browser drivers. */
+export interface LoopbackDebugEndpoint {
+  readonly cdpPort: number;
+  readonly activeTargetId: string | null;
+  readonly isScreencasting: boolean;
+}
 
 /**
  * Uniform L3 driver port implemented identically by `in-process`, `spawn-provider`,
@@ -110,6 +125,11 @@ export interface DeviceDriverPort {
     sink: OspStreamSink,
     options?: OspCallOptions,
   ): Promise<OspStreamSession>;
+  resolveLiveView?(
+    deviceId: DeviceId,
+    options?: OspResolveLiveViewOptions,
+  ): Promise<OspLiveViewEndpoint | null>;
+  getLoopbackDebugEndpoint?(deviceId: DeviceId): LoopbackDebugEndpoint | null;
   notifyHostResume?(ev: HostResumeEvent): Promise<void>;
   stop(): Promise<void>;
 }
