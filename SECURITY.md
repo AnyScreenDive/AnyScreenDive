@@ -4,7 +4,7 @@
 
 Please do **not** report security vulnerabilities through public GitHub issues.
 
-Use GitHub's private vulnerability reporting (**Security -> Advisories -> Report a vulnerability**) on `https://github.com/sydeEvans/AnyScreenDive` and include:
+Use GitHub's private vulnerability reporting (**Security -> Advisories -> Report a vulnerability**) on `https://github.com/AnyScreenDive/AnyScreenDive` and include:
 
 - Affected component (`core/`, `plugins/*`, `skydive/`, or `web/workbench/`) and commit SHA
 - Minimal reproduction steps or proof-of-concept

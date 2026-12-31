@@ -35,7 +35,7 @@ AnyScreenDive treats every interactive screen target—USB Android phones, manag
 ### 1. Clone, install dependencies & build all 6 packages
 
 ```bash
-git clone https://github.com/sydeEvans/AnyScreenDive.git
+git clone https://github.com/AnyScreenDive/AnyScreenDive.git
 cd AnyScreenDive
 npm run setup
 npm run build
@@ -101,9 +101,9 @@ node core/dist/cli.mjs task run \
 Zero-prerequisite one-line install on Linux (auto-provisions Node >= 24, Python 3.12 via standalone `uv`, `~/.local/bin/{anyscreendive,asd}`, Chromium + `ldd` shared-lib auto-install, and mirror selection — zero `sudo` needed for runtimes):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash
 # Or install and immediately start remote HTTPS:
-curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
 ```
 
 From an existing clone (supports `--dev`, `--install-browser`, `--print-systemd`):

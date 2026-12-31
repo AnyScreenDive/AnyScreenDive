@@ -7,7 +7,7 @@
   "description": "Official OSP v1 in-process VNC Remote Desktop plugin with zero-reencode Tight JPEG dirty-rect streaming",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sydeEvans/AnyScreenDive.git"
+    "url": "https://github.com/AnyScreenDive/AnyScreenDive.git"
   },
   "main": "./dist/index.mjs",
   "exports": {

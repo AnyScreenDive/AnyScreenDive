@@ -3,7 +3,7 @@ set -euo pipefail
 
 INSTALL_DIR="${ANYSCREENDIVE_INSTALL_DIR:-${HOME}/AnyScreenDive}"
 BRANCH="${ANYSCREENDIVE_BRANCH:-main}"
-REPO_URL="${ANYSCREENDIVE_REPO_URL:-https://github.com/sydeEvans/AnyScreenDive.git}"
+REPO_URL="${ANYSCREENDIVE_REPO_URL:-https://github.com/AnyScreenDive/AnyScreenDive.git}"
 INSTALL_BROWSER=1
 INSTALL_DEV=0
 START_REMOTE=0
@@ -14,8 +14,8 @@ usage() {
 Usage: install.sh [--dir <path>] [--branch <name>] [--repo-url <url>] [--no-browser] [--remote] [--dev]
 
 One-line zero-prerequisite Linux installer for AnyScreenDive:
-  curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+  curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
 
 Options:
   --dir <path>       Target directory (default: ~/AnyScreenDive or $ANYSCREENDIVE_INSTALL_DIR)

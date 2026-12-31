@@ -24,8 +24,8 @@ If Tier 2 ACME fails transiently at startup, Core logs a warning and falls back 
 ### One-command Linux bootstrap (zero prerequisites)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash
-curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
 ```
 
 Or from an existing checkout:

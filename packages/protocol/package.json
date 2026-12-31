@@ -7,7 +7,7 @@
   "description": "Shared Zod schemas, OSP v1 wire framing, branded types, and control-plane contracts for AnyScreenDive",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sydeEvans/AnyScreenDive.git"
+    "url": "https://github.com/AnyScreenDive/AnyScreenDive.git"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

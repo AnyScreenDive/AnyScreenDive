@@ -7,7 +7,7 @@
   "engines": { "node": ">=24.0.0" },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sydeEvans/AnyScreenDive.git",
+    "url": "git+https://github.com/AnyScreenDive/AnyScreenDive.git",
     "directory": "web/workbench"
   },
   "scripts": {

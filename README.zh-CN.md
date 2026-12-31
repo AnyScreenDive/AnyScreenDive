@@ -33,7 +33,7 @@
 ### 1. 克隆仓库、安装依赖并构建全部 6 个包
 
 ```bash
-git clone https://github.com/sydeEvans/AnyScreenDive.git
+git clone https://github.com/AnyScreenDive/AnyScreenDive.git
 cd AnyScreenDive
 npm run setup
 npm run build
@@ -99,9 +99,9 @@ node core/dist/cli.mjs task run \
 在干净 Linux 上一条命令零前置安装（自动下载并校验 Node >= 24、通过独立 `uv` 自动补齐 Python 3.12 精简 `.venv`、生成 `~/.local/bin/{anyscreendive,asd}` 快捷命令、自动测速安装 Chromium 并用 `ldd` 检查/补齐共享库，运行时安装全程无需 `sudo`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash
 # 安装完成后直接启动远程自动 HTTPS：
-curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+curl -fsSL https://raw.githubusercontent.com/AnyScreenDive/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
 ```
 
 在已有克隆目录内初始化（支持 `--dev`、`--install-browser`、`--print-systemd`）：

@@ -10,7 +10,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/sydeEvans/AnyScreenDive.git"
+    "url": "https://github.com/AnyScreenDive/AnyScreenDive.git"
   },
   "scripts": {
     "setup": "npm --prefix packages/protocol ci && npm --prefix plugins/usb-android ci && npm --prefix plugins/chrome-cdp ci && npm --prefix plugins/vnc-remote-desktop ci && npm --prefix core ci && npm --prefix web/workbench ci",
