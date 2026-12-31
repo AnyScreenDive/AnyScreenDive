@@ -227,6 +227,26 @@ export async function waitForRafCommits(client: CdpClient, timeoutMs = 400): Pro
   ).catch(() => {});
 }
 
+export async function applyChromeViewport(
+  client: CdpClient,
+  width: number,
+  height: number,
+  deviceScaleFactor: number,
+): Promise<void> {
+  try {
+    const { windowId } = await withCdpTimeout(client.Browser.getWindowForTarget({}), 2_500, "Browser.getWindowForTarget");
+    await withCdpTimeout(client.send("Browser.setContentsSize", { windowId, width, height }), 2_500, "Browser.setContentsSize");
+  } catch (error) {
+    if (asRecord(asRecord(error)?.response)?.code !== -32601) throw error;
+  }
+  await withCdpTimeout(
+    client.Emulation.setDeviceMetricsOverride({ width, height, deviceScaleFactor, mobile: false }),
+    2_500,
+    "Emulation.setDeviceMetricsOverride",
+  );
+  await waitForRafCommits(client);
+}
+
 export async function executeMappedCdpInput(
   client: CdpClient,
   cmds: ReturnType<typeof import("./input-map.ts").mapDeviceInputToCdp>,

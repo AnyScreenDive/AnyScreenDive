@@ -9,3 +9,11 @@ export function parseImageDimensions(buf: Uint8Array): { width: number; height: 
     return null;
   }
 }
+
+export function matchesViewportAspect(
+  image: { width: number; height: number },
+  width: number,
+  height: number,
+): boolean {
+  return Math.abs(image.width * height - image.height * width) <= Math.max(width, height);
+}
