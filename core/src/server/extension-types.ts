@@ -154,6 +154,8 @@ export interface AuthStatusRequestInfo {
 
 export interface CoreExtensionHooks {
   registerPlugins?(ctx: CoreExtensionContext): Promise<void> | void;
+  /** Register authenticated compatibility routes before Core's runtime routes. */
+  registerPreCoreRoutes?(app: Hono, ctx: CoreExtensionContext): void;
   registerRoutes?(app: Hono, ctx: CoreExtensionContext): void;
   onReady?(ctx: CoreExtensionContext): Promise<void> | void;
   onStop?(): Promise<void> | void;

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CLI_EXIT_CODES, type BuildChannel } from "@anyscreendive/protocol";
+import type { RuntimeIdentity } from "../config/identity.ts";
 import type { DaemonClient } from "./daemon-client.ts";
 import type { ChromeAppLaunchOptions, ChromeAppLaunchResult } from "./chrome-app.ts";
 
@@ -43,6 +44,7 @@ export interface CliContext {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
   readonly argv0: string;
+  readonly identity?: RuntimeIdentity;
   readonly appName: string;
   readonly channel: BuildChannel;
   readonly ephemeral: boolean;

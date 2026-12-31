@@ -10,6 +10,7 @@ import {
   type CoreEndpointInfo,
   type CoreHealthResponse,
 } from "@anyscreendive/protocol";
+import type { RuntimeIdentity } from "../config/identity.ts";
 import { readAppControl, resolveRepoRoot } from "../config/paths.ts";
 import { probeProcessStartToken } from "../server/child-registry.ts";
 import { abortableDelay, formatLoopbackHost } from "../shared/utils.ts";
@@ -25,6 +26,7 @@ export interface DaemonClientOptions {
   readonly expectedCoreBuild: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly envPrefix?: string;
+  readonly identity?: RuntimeIdentity;
   readonly brandName?: string;
   readonly preserveActiveTasks?: boolean;
   readonly retryOn401?: boolean;
@@ -251,8 +253,15 @@ export class DaemonClient {
     }
 
     const prefix = this.envPrefix;
+    const identity = this.opts.identity;
     const childEnv: NodeJS.ProcessEnv = {
       ...(this.opts.env ?? process.env),
+      ...(identity
+        ? {
+            [`${prefix}_APP_NAME`]: identity.appName,
+            [`${prefix}_PLUGIN_DIRS`]: identity.extraPluginDirs.join(path.delimiter),
+          }
+        : {}),
       [`${prefix}_CHANNEL`]: this.opts.channel,
       [`${prefix}_DATA_DIR`]: this.opts.dataDir,
       [`${prefix}_CONFIG_DIR`]: this.opts.configDir,

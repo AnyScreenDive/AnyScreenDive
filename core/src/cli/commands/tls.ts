@@ -1,5 +1,4 @@
 import { parseArgs } from "node:util";
-import { getTlsTrustCommands, inspectTlsMaterial } from "../../server/tls.ts";
 import { formatLoopbackHost } from "../../shared/utils.ts";
 import { CliExitError, EXIT_ERROR, EXIT_USAGE, emitResult, type CliContext } from "../cli-io.ts";
 
@@ -32,6 +31,7 @@ export async function runTlsCommand(args: string[], ctx: CliContext): Promise<vo
       options: { json: { type: "boolean", default: false } },
     });
     const asJson = Boolean(parsed.values.json);
+    const { inspectTlsMaterial } = await import("../../server/tls.ts");
     const info = await inspectTlsMaterial(ctx.configDir);
     if (!info) {
       emitResult(
@@ -64,6 +64,7 @@ export async function runTlsCommand(args: string[], ctx: CliContext): Promise<vo
       options: { json: { type: "boolean", default: false } },
     });
     const asJson = Boolean(parsed.values.json);
+    const { getTlsTrustCommands, inspectTlsMaterial } = await import("../../server/tls.ts");
     const info = await inspectTlsMaterial(ctx.configDir);
     if (!info?.caCertPath) {
       throw new CliExitError(

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -8,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import {
+  APP_CONTROL_TOKEN_HEADER,
   AuthStatusResponseSchema,
   CapabilitiesSnapshotSchema,
   CORE_ERROR_CODES,
@@ -15,6 +17,7 @@ import {
   parseGenerationId,
   parsePluginId,
   RunCardSchema,
+  SESSION_COOKIE_NAME,
   type DeviceDTO,
   type OspDevicePlugin,
 } from "@anyscreendive/protocol";
@@ -23,6 +26,7 @@ import {
   EXIT_OK,
   normalizeCliArgvAliases,
   resolveCorePaths,
+  resolveRuntimeIdentity,
   runCli,
   startCoreServer,
   type CoreExtensionHooks,
@@ -59,6 +63,103 @@ function makeDevice(pluginId: string, id: string, platform: string, aliases?: st
     ...(aliases ? { meta: { aliases } } : {}),
   };
 }
+
+test("Core and CLI share custom identity, and pre-Core routes require authentication", async () => {
+  await using cleanup = new AsyncDisposableStack();
+  const root = await mkdtemp(path.join(os.tmpdir(), "asd-edition-hooks-"));
+  cleanup.defer(() => rm(root, { recursive: true, force: true }));
+  const workbenchDir = path.join(root, "workbench");
+  await mkdir(workbenchDir);
+  await writeFile(path.join(workbenchDir, "index.html"), "<main>Fixture</main>");
+  await writeFile(path.join(workbenchDir, "public.txt"), "Public asset");
+
+  const identity = resolveRuntimeIdentity({
+    appName: "Fixture",
+    env: {
+      ANYSCREENDIVE_CHANNEL: "dev",
+      ANYSCREENDIVE_PORT: "0",
+      ANYSCREENDIVE_DATA_DIR: path.join(root, "data"),
+      ANYSCREENDIVE_CONFIG_DIR: path.join(root, "config"),
+    },
+  });
+  const taskRoute = "/api/v1/tasks/status";
+  const handle = await startCoreServer({
+    identity,
+    appName: "Fallback",
+    loadPlugins: false,
+    staticDirs: { workbenchDir },
+    extHooks: {
+      registerPreCoreRoutes(app, ctx) {
+        assert.equal(ctx.paths.identity, identity);
+        app.get(taskRoute, (c) => c.json({ edition: ctx.paths.identity.appName }));
+        app.get("/public.txt", (c) => c.text("Authenticated extension"));
+      },
+    },
+  });
+  cleanup.defer(() => handle.stop());
+  assert.equal(handle.endpointInfo.channel, "dev");
+  assert.equal(handle.paths.dataRoot, identity.dataDirOverride);
+  assert.equal(handle.paths.configRoot, identity.configDirOverride);
+  const request = (route: string, options?: RequestInit) => fetch(`${handle.baseUrl}${route}`, options);
+
+  assert.equal((await request(taskRoute)).status, 401);
+  assert.equal((await request("/public.txt")).status, 401);
+  assert.equal((await request("/")).status, 200);
+  const editionHeaders = { "X-Fixture-Token": handle.token };
+  const status = await request(taskRoute, { headers: editionHeaders });
+  assert.equal(status.status, 200);
+  assert.deepEqual(await status.json(), { edition: "Fixture" });
+
+  const bootstrap = await request("/auth/bootstrap", { method: "POST", headers: editionHeaders });
+  assert.equal(bootstrap.status, 200);
+  const setCookie = bootstrap.headers.getSetCookie()[0]!;
+  assert.match(setCookie, /^Fixture_session=/);
+  assert.match(setCookie, /; HttpOnly(?:;|$)/i);
+  const [cookie] = setCookie.split(";", 1);
+  assert.equal((await request(taskRoute, { headers: { Cookie: cookie! } })).status, 200);
+  const legacyCookie = cookie!.replace(/^Fixture_session=/, `${SESSION_COOKIE_NAME}=`);
+  assert.equal((await request(taskRoute, { headers: { Cookie: legacyCookie } })).status, 401);
+  assert.equal((await request(taskRoute, { headers: { [APP_CONTROL_TOKEN_HEADER]: handle.token } })).status, 200);
+
+  const control = new WebSocket(`${handle.baseUrl.replace(/^http/, "ws")}/ws/control`, {
+    headers: editionHeaders,
+  });
+  try {
+    await once(control, "open");
+  } finally {
+    control.terminate();
+  }
+
+  let contextChecked = false;
+  const exitCode = await runCli(["fixture-check"], {
+    identity,
+    ephemeral: true,
+    cliExtension: {
+      registerCliCommands(registry) {
+        registry.register("fixture-check", async (_args, ctx) => {
+          assert.equal(ctx.identity, identity);
+          assert.equal(ctx.appName, "Fixture");
+          assert.equal(ctx.channel, "dev");
+          const health = await ctx.daemon.requestJson<{ channel: string }>("GET", "/api/v1/health");
+          assert.equal(health.channel, "dev");
+          contextChecked = true;
+        });
+      },
+    },
+  });
+  assert.equal(exitCode, EXIT_OK);
+  assert.equal(contextChecked, true);
+});
+
+const daemonBundle = new URL("../dist/core.mjs", import.meta.url);
+test("built Core defers certificate libraries to TLS and ACME chunks", { skip: !existsSync(daemonBundle) }, async () => {
+  const core = await readFile(daemonBundle, "utf8");
+  assert.doesNotMatch(core, /@peculiar\/x509|acme-client/);
+  assert.match(core, /import\(["']\.\/tls-chunk\.mjs["']\)/);
+  const tls = await readFile(new URL("../dist/tls-chunk.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(tls, /acme-client/);
+  assert.match(tls, /import\(["']\.\/acme-chunk\.mjs["']\)/);
+});
 
 test("Protocol schemas accept optional extensions records on capabilities, authStatus, and RunCard", () => {
   const auth = AuthStatusResponseSchema.parse({

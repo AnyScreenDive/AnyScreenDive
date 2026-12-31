@@ -4,13 +4,14 @@ import os from "node:os";
 import { parse as parseCookies, serialize as serializeCookie } from "hono/utils/cookie";
 import { LRUCache } from "lru-cache";
 import {
+  ANYSCREENDIVE_APP_NAME,
   APP_CONTROL_TOKEN_HEADER,
   CORE_ERROR_CODES,
   SESSION_COOKIE_NAME,
   toIsoTimestampUtc,
   type IsoTimestampUtc,
 } from "@anyscreendive/protocol";
-import { collectLocalLanIps } from "./tls.ts";
+import { collectLocalLanIps } from "./tls-helpers.ts";
 
 export interface AuthCookieManagerOptions {
   readonly token: string;
@@ -112,11 +113,11 @@ function serializeClearedSessionCookie(secure: boolean, cookieName: string): str
 
 export class AuthCookieManager {
   readonly token: string;
+  readonly compatTokenHeader: string | null;
   private readonly bindHost: string;
   private readonly primaryCookieName: string;
   private readonly primaryTokenHeader: string;
   private readonly compatCookieName: string | null;
-  private readonly compatTokenHeader: string | null;
   private readonly now: () => number;
   private readonly allowPortlessLoopbackHost: boolean;
   private readonly extraHosts: Set<string>;
@@ -134,12 +135,13 @@ export class AuthCookieManager {
   constructor(opts: AuthCookieManagerOptions) {
     this.token = opts.token;
     this.bindHost = (opts.bindHost ?? "127.0.0.1").trim().toLowerCase();
-    this.primaryCookieName = opts.cookieName?.trim() || SESSION_COOKIE_NAME;
-    this.primaryTokenHeader = (opts.tokenHeader?.trim() || APP_CONTROL_TOKEN_HEADER).toLowerCase();
     const rawApp = opts.appName?.trim();
-    const isCustomApp = Boolean(rawApp && rawApp !== "anyscreendive" && /^[A-Za-z0-9._-]+$/.test(rawApp));
-    this.compatCookieName = isCustomApp ? `${rawApp}_session` : null;
-    this.compatTokenHeader = isCustomApp ? `x-${rawApp!.toLowerCase()}-token` : null;
+    const edition = rawApp && rawApp !== ANYSCREENDIVE_APP_NAME && /^[A-Za-z0-9._-]+$/.test(rawApp) ? rawApp : null;
+    const editionCookieName = edition ? `${edition}_session` : null;
+    this.primaryCookieName = opts.cookieName?.trim() || editionCookieName || SESSION_COOKIE_NAME;
+    this.compatCookieName = editionCookieName === this.primaryCookieName ? null : editionCookieName;
+    this.primaryTokenHeader = (opts.tokenHeader?.trim() || APP_CONTROL_TOKEN_HEADER).toLowerCase();
+    this.compatTokenHeader = edition ? `x-${edition.toLowerCase()}-token` : null;
     this.now = opts.now ?? Date.now;
     this.allowPortlessLoopbackHost = opts.allowPortlessLoopbackHost ?? false;
     this.extraHosts = new Set((opts.extraAllowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean));

@@ -14,7 +14,7 @@ import {
   type CoreEndpointInfo,
 } from "@anyscreendive/protocol";
 import { buildCapabilitiesSnapshot } from "../config/capabilities.ts";
-import { resolveRuntimeIdentity } from "../config/identity.ts";
+import { resolveRuntimeIdentity, type RuntimeIdentity } from "../config/identity.ts";
 import {
   ensureCoreDirs,
   readAppControl,
@@ -41,15 +41,15 @@ import {
   collectLocalLanIps,
   computeCertSha256Fingerprint,
   computePemFileSha256,
-  createMultiplexedTlsServer,
+  createDisabledTlsRuntime,
   resolveTlsMode,
-  resolveTlsRuntime,
-  type TlsMode,
-  type TlsTier,
-} from "./tls.ts";
+} from "./tls-helpers.ts";
+import type { MultiplexedTlsServer, TlsMode, TlsTier } from "./tls.ts";
 import { CoreWsHub, type CustomWsUpgradeHandler, type RegisterWsUpgradeOptions } from "./ws-hub.ts";
 
 export interface StartCoreServerOptions {
+  readonly identity?: RuntimeIdentity;
+  readonly appName?: string;
   readonly port?: number;
   readonly bindHost?: string;
   readonly remote?: boolean;
@@ -210,7 +210,7 @@ function resolveDefaultWorkbenchDir(repoRoot: string): string | null {
 
 export async function startCoreServer(options: StartCoreServerOptions = {}): Promise<CoreServerHandle> {
   const startedAtMs = Date.now();
-  const identity = resolveRuntimeIdentity();
+  const identity = options.identity ?? resolveRuntimeIdentity({ appName: options.appName });
   const channel = options.channel ?? identity.channel;
   const paths = options.paths ?? resolveCorePaths({ identity });
   const repoRoot = options.repoRoot ?? resolveRepoRoot(import.meta.url);
@@ -241,6 +241,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     );
   }
 
+  const tls = tlsMode === "off" ? null : await import("./tls.ts");
   await ensureCoreDirs(paths);
 
   let lockHandle: Awaited<ReturnType<typeof acquireCoreLock>> | null = null;
@@ -261,22 +262,24 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     }
   }
 
-  const tlsRuntime = await resolveTlsRuntime({
-    configDir: paths.configRoot,
-    tlsMode,
-    tlsCertPath: options.tlsCertPath,
-    tlsKeyPath: options.tlsKeyPath,
-    publicHost: options.publicHost,
-    allowedHosts: options.allowedHosts,
-    domain: options.domain,
-    acmeDirectory: options.acmeDirectory,
-    acmeEmail: options.acmeEmail,
-    acmeHttpPort: options.acmeHttpPort,
-    acmeIp: options.acmeIp,
-    acmeDnsProvider: options.acmeDnsProvider,
-    acmeDnsHook: options.acmeDnsHook,
-    logger,
-  });
+  const tlsRuntime = tls
+    ? await tls.resolveTlsRuntime({
+        configDir: paths.configRoot,
+        tlsMode,
+        tlsCertPath: options.tlsCertPath,
+        tlsKeyPath: options.tlsKeyPath,
+        publicHost: options.publicHost,
+        allowedHosts: options.allowedHosts,
+        domain: options.domain,
+        acmeDirectory: options.acmeDirectory,
+        acmeEmail: options.acmeEmail,
+        acmeHttpPort: options.acmeHttpPort,
+        acmeIp: options.acmeIp,
+        acmeDnsProvider: options.acmeDnsProvider,
+        acmeDnsHook: options.acmeDnsHook,
+        logger,
+      })
+    : createDisabledTlsRuntime();
   const protocol: "http" | "https" = tlsRuntime.enabled ? "https" : "http";
   const isWildcardBind = bindHost === "0.0.0.0" || bindHost === "::";
   const combinedExtraHosts = [
@@ -307,10 +310,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     extraAllowedHosts: combinedExtraHosts,
     extraAllowedOrigins: options.extraAllowedOrigins,
   });
-  const compatTokenHeader =
-    identity.appName !== "anyscreendive" && /^[A-Za-z0-9._-]+$/.test(identity.appName)
-      ? `x-${identity.appName.toLowerCase()}-token`
-      : null;
+  const { compatTokenHeader } = authManager;
   const eventLoopMonitor = new EventLoopMonitor();
   eventLoopMonitor.start();
 
@@ -406,50 +406,51 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
       wsHub.registerWsUpgrade(handler, opts),
   });
 
-  const app = createCoreApp(
-    {
-      paths,
-      channel,
-      bindHost,
-      coreVersion,
-      coreBuild,
-      startedAtMs,
-      authManager,
-      settingsStore,
-      pluginRegistry: runtime.pluginRegistry,
-      wsHub,
-      eventLoopMonitor,
-      logger: runtime.logger,
-      staticDirs,
-      compatTokenHeader,
-      extContext,
-      passwordStore,
-      isRemoteMode: () => isRemoteMode,
-      getCapabilities: () => runtime.getCapabilities(),
-      getActiveTasks: () => runtime.getActiveTaskCount(),
-      getActiveLeases: () => runtime.getActiveLeaseCount(),
-      getPiLoaded: () => runtime.sessionRegistry.size > 0,
-      isPluginsReady: () => pluginsReady,
-      isShuttingDown: () => shuttingDown,
-      getTlsCaCertPem: () => tlsRuntime.caCertPem,
-      getTlsStatus: () => ({
-        tlsEnabled: tlsRuntime.enabled,
-        tlsTier: tlsRuntime.tier,
-        caAvailable: Boolean(tlsRuntime.caCertPem),
-        caCertUrl: tlsRuntime.caCertPem ? "/tls/ca.crt" : null,
-      }),
-      onActivity: () => idleWatchdog.touchActivity(),
-      onRequestShutdown: () => {
-        void stop();
-      },
-      mountCoreRoutes: (honoApp) => runtime.mountRoutes(honoApp),
-    },
-    options.extHooks,
-  );
-
+  let app: Hono;
   let httpServer: HttpServer | null = null;
-  let muxServer: ReturnType<typeof createMultiplexedTlsServer> | null = null;
+  let muxServer: MultiplexedTlsServer | null = null;
   try {
+    app = createCoreApp(
+      {
+        paths,
+        channel,
+        bindHost,
+        coreVersion,
+        coreBuild,
+        startedAtMs,
+        authManager,
+        settingsStore,
+        pluginRegistry: runtime.pluginRegistry,
+        wsHub,
+        eventLoopMonitor,
+        logger: runtime.logger,
+        staticDirs,
+        compatTokenHeader,
+        extContext,
+        passwordStore,
+        isRemoteMode: () => isRemoteMode,
+        getCapabilities: () => runtime.getCapabilities(),
+        getActiveTasks: () => runtime.getActiveTaskCount(),
+        getActiveLeases: () => runtime.getActiveLeaseCount(),
+        getPiLoaded: () => runtime.sessionRegistry.size > 0,
+        isPluginsReady: () => pluginsReady,
+        isShuttingDown: () => shuttingDown,
+        getTlsCaCertPem: () => tlsRuntime.caCertPem,
+        getTlsStatus: () => ({
+          tlsEnabled: tlsRuntime.enabled,
+          tlsTier: tlsRuntime.tier,
+          caAvailable: Boolean(tlsRuntime.caCertPem),
+          caCertUrl: tlsRuntime.caCertPem ? "/tls/ca.crt" : null,
+        }),
+        onActivity: () => idleWatchdog.touchActivity(),
+        onRequestShutdown: () => {
+          void stop();
+        },
+        mountCoreRoutes: (honoApp) => runtime.mountRoutes(honoApp),
+      },
+      options.extHooks,
+    );
+
     if (options.loadPlugins !== false) {
       await runtime.startBackgroundServices();
     } else {
@@ -459,8 +460,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     await options.extHooks?.registerPlugins?.(extContext);
     pluginsReady = true;
 
-    if (tlsRuntime.enabled && tlsRuntime.certPem && tlsRuntime.keyPem) {
-      muxServer = createMultiplexedTlsServer({
+    if (tls && tlsRuntime.enabled && tlsRuntime.certPem && tlsRuntime.keyPem) {
+      muxServer = tls.createMultiplexedTlsServer({
         certPem: tlsRuntime.certPem,
         keyPem: tlsRuntime.keyPem,
         getSecureContext: () => tlsRuntime.getSecureContext(),

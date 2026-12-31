@@ -78,6 +78,12 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
   const showToken = Boolean(parsed.values["print-token"]) || (!asJson && Boolean(process.stdout.isTTY));
 
   const serverOpts: StartCoreServerOptions = {
+    appName: ctx.appName,
+    identity: ctx.identity && {
+      ...ctx.identity,
+      dataDirOverride: ctx.dataDir,
+      configDirOverride: ctx.configDir,
+    },
     remote,
     ...(bindHost ? { bindHost } : {}),
     ...(port !== undefined ? { port } : {}),

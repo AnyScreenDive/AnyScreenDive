@@ -1,6 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { Hono, type Context } from "hono";
+import { matchedRoutes } from "hono/route";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import type {
@@ -52,7 +53,7 @@ import {
 import { installRouteErrorHandler, jsonError, jsonValidator } from "./route-helpers.ts";
 import type { EventLoopMonitor } from "./sleep-watchdog.ts";
 import { serveStaticFile } from "./static.ts";
-import { computeCertSha256Fingerprint } from "./tls.ts";
+import { computeCertSha256Fingerprint } from "./tls-helpers.ts";
 import type { CoreWsHub, CustomWsUpgradeHandler, RegisterWsUpgradeOptions } from "./ws-hub.ts";
 
 export { serveStaticFile };
@@ -205,6 +206,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
   installRouteErrorHandler(app);
 
   const staticMatches = new WeakMap<Request, ResolvedStaticMatch>();
+  const authExemptRequests = new WeakSet<Request>();
   const getTokenHeader = (c: Context) =>
     c.req.header(APP_CONTROL_TOKEN_HEADER) ??
     (runtime.compatTokenHeader ? c.req.header(runtime.compatTokenHeader) : undefined);
@@ -225,6 +227,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       : await resolveStaticWorkbenchFile(runtime.staticDirs?.workbenchDir, pathname, method);
     if (staticMatch) staticMatches.set(c.req.raw, staticMatch);
     const allowNoAuth = isAuthAllowlisted(pathname, method, hasPushTicket) || staticMatch !== null;
+    if (allowNoAuth && extHooks?.registerPreCoreRoutes) authExemptRequests.add(c.req.raw);
 
     const check = runtime.authManager.verifyHttpHeaders(
       {
@@ -585,10 +588,9 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     return c.json({ ok: true, shuttingDown: true });
   });
 
-  runtime.mountCoreRoutes?.(app);
-
-  if (extHooks?.registerRoutes) {
-    const extCtx: CoreExtensionContext =
+  let extCtx: CoreExtensionContext | undefined;
+  if (extHooks?.registerPreCoreRoutes || extHooks?.registerRoutes) {
+    extCtx =
       runtime.extContext ??
       Object.freeze({
         paths: runtime.paths,
@@ -612,8 +614,28 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
         registerWsUpgrade: (handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions) =>
           runtime.wsHub.registerWsUpgrade(handler, opts),
       });
-    extHooks.registerRoutes(app, extCtx);
   }
+
+  if (extCtx && extHooks?.registerPreCoreRoutes) {
+    const preCoreRoutes = new Set<(typeof app.routes)[number]>();
+    app.use("*", async (c, next) => {
+      // Public Core and static paths must not confer an exemption on an extension handler.
+      if (
+        authExemptRequests.has(c.req.raw) &&
+        matchedRoutes(c).some((route) => preCoreRoutes.has(route)) &&
+        !hasBearer(c) &&
+        !runtime.authManager.validateSessionCookie(c.req.header("cookie"))
+      ) {
+        return jsonError(c, 401, CORE_ERROR_CODES.UNAUTHORIZED, "Authentication required.");
+      }
+      await next();
+    });
+    const routeStart = app.routes.length;
+    extHooks.registerPreCoreRoutes(app, extCtx);
+    for (const route of app.routes.slice(routeStart)) preCoreRoutes.add(route);
+  }
+  runtime.mountCoreRoutes?.(app);
+  if (extCtx) extHooks?.registerRoutes?.(app, extCtx);
 
   const dirs = runtime.staticDirs ?? {};
   app.all("/runs/*", (c) =>

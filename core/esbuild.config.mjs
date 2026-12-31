@@ -17,6 +17,23 @@ const ESM_CJS_SHIM_BANNER = [
   "const __dirname = __asdDirname(__filename);",
 ].join("\n");
 
+// Preserve dynamic imports across the independent entry builds.
+const tlsChunks = {
+  name: "tls-chunks",
+  setup({ onResolve }) {
+    onResolve({ filter: /\/(tls|acme)\.ts$/ }, ({ kind, path: importPath, resolveDir }) => {
+      if (kind !== "dynamic-import") return;
+      const source = path.resolve(resolveDir, importPath);
+      if (source === path.join(coreDir, "src", "server", "tls.ts")) {
+        return { path: "./tls-chunk.mjs", external: true };
+      }
+      if (source === path.join(coreDir, "src", "server", "acme.ts")) {
+        return { path: "./acme-chunk.mjs", external: true };
+      }
+    });
+  },
+};
+
 const commonBuildOptions = {
   bundle: true,
   platform: "node",
@@ -25,6 +42,7 @@ const commonBuildOptions = {
   sourcemap: false,
   minify: false,
   treeShaking: true,
+  plugins: [tlsChunks],
   logLevel: "info",
   alias: {
     // Ensure a single copy of zod across core/ and packages/protocol/.
@@ -131,6 +149,16 @@ async function main() {
         entryPoints: [piChunkEntry],
         outfile: path.join(distDir, "pi-chunk.mjs"),
         external: ["sharp"],
+      }),
+    );
+  }
+
+  for (const name of ["tls", "acme"]) {
+    buildTasks.push(
+      build({
+        ...commonBuildOptions,
+        entryPoints: [path.join(coreDir, "src", "server", `${name}.ts`)],
+        outfile: path.join(distDir, `${name}-chunk.mjs`),
       }),
     );
   }

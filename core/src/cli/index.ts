@@ -177,7 +177,7 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
   const env = overrides.env ?? process.env;
   const platform = overrides.platform ?? process.platform;
   const argv0 = overrides.argv0 ?? process.argv[1] ?? "anyscreendive";
-  const identity = resolveRuntimeIdentity({ env, argv0 });
+  const identity = overrides.identity ?? resolveRuntimeIdentity({ env, argv0, appName: overrides.appName });
   const paths = resolveCorePaths({ identity, env, platform });
   const dataDir = overrides.dataDir ?? paths.dataRoot;
   const configDir = overrides.configDir ?? paths.configRoot;
@@ -194,6 +194,7 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
       expectedCoreVersion: versionInfo.version,
       expectedCoreBuild: versionInfo.build,
       env,
+      identity,
     });
 
   const ctx: CliContext = {
@@ -207,6 +208,7 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
     env,
     platform,
     argv0,
+    identity,
     appName: identity.appName,
     channel: identity.channel,
     ephemeral,

@@ -7,7 +7,6 @@ import { execa } from "execa";
 import { resolveRepoRoot } from "../../config/paths.ts";
 import { detectRuntimes } from "../../config/runtimes.ts";
 import { SettingsStore } from "../../config/settings.ts";
-import { inspectTlsMaterial } from "../../server/tls.ts";
 import { stripUrlUserinfo } from "../../shared/utils.ts";
 import { resolveSkydiveDir, resolveSkydivePython } from "../../skydive/runner.ts";
 import { findChromeOrEdgeBinary } from "../chrome-app.ts";
@@ -224,6 +223,7 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
     ...(!ffmpegVer ? { hint: "Install ffmpeg for --save-video MP4 recording" } : {}),
   });
 
+  const { inspectTlsMaterial } = await import("../../server/tls.ts");
   const tlsInfo = await inspectTlsMaterial(ctx.configDir);
   if (!tlsInfo) {
     checks.push({

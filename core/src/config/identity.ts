@@ -10,6 +10,7 @@ export interface RuntimeIdentity {
 }
 
 export interface ResolveIdentityInput {
+  appName?: string;
   env?: NodeJS.ProcessEnv;
   argv0?: string;
   pathDelimiter?: string;
@@ -35,7 +36,7 @@ function parsePort(raw: string | undefined, fallback: number): number {
 export function resolveRuntimeIdentity(input: ResolveIdentityInput = {}): RuntimeIdentity {
   const env = input.env ?? process.env;
   const channel = resolveBuildChannel(env, input.argv0 ?? process.argv[1] ?? "");
-  const rawName = env.ANYSCREENDIVE_APP_NAME?.trim();
+  const rawName = (input.appName ?? env.ANYSCREENDIVE_APP_NAME)?.trim();
   const appName = rawName && /^[A-Za-z0-9._-]+$/.test(rawName) ? rawName : ANYSCREENDIVE_APP_NAME;
   const defaultPort = channel === "dev" ? DEFAULT_PORTS.dev : DEFAULT_PORTS.release;
   const port = parsePort(env.ANYSCREENDIVE_PORT, defaultPort);
