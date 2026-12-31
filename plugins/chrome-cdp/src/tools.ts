@@ -253,10 +253,19 @@ export async function executeChromeTool(
         const parsed = NavigateArgs.safeParse(rawArgs);
         if (!parsed.success) return { ok: false, summary: "navigate requires url", error: "INVALID_ARGS", fatal: false };
         const res = await session.navigate(parsed.data.url, parsed.data.reload, signal);
+        if (!res.committed) {
+          return {
+            ok: false,
+            summary: res.error ?? `Navigation to ${res.pendingUrl ?? parsed.data.url} did not commit`,
+            data: { url: res.url, pendingUrl: res.pendingUrl, committed: false, generation: session.currentGeneration },
+            error: res.error ?? "NAVIGATION_TIMEOUT",
+            fatal: false,
+          };
+        }
         return {
           ok: true,
           summary: `Navigated to ${res.url}`,
-          data: { url: res.url, committed: res.committed, generation: session.currentGeneration },
+          data: { url: res.url, committed: true, generation: session.currentGeneration },
           error: null,
           fatal: false,
         };
@@ -266,7 +275,7 @@ export async function executeChromeTool(
         return {
           ok: true,
           summary: `${tabs.length} open tab(s)`,
-          data: { tabs, activeTargetId: session.activeTargetId, generation: session.currentGeneration },
+          data: { tabs, committedUrl: session.url, activeTargetId: session.activeTargetId, generation: session.currentGeneration },
           error: null,
           fatal: false,
         };

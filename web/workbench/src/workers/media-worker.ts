@@ -53,10 +53,16 @@ export type MainToWorkerMessage =
   | { type: "screenshot"; requestId: string }
   | { type: "dispose" };
 
+export interface NavigationMeta {
+  readonly navigatingUrl?: string;
+  readonly navigationState?: "loading" | "idle" | "failed";
+  readonly navigationError?: string;
+}
+
 export type WorkerToMainMessage =
   | { type: "telemetry"; telemetry: MediaTelemetry }
   | { type: "tier"; tier: MediaDecoderTier; insecureContext: boolean; reason: string | null }
-  | { type: "generation"; generation: number; currentUrl?: string }
+  | ({ type: "generation"; generation: number; currentUrl?: string } & NavigationMeta)
   | { type: "visualCue"; cue: { kind: "tap" | "swipe"; nx: number; ny: number; nx2?: number; ny2?: number } }
   | { type: "screenshotResult"; requestId: string; blob: Blob | null; error?: string }
   | { type: "frame"; bitmap: ImageBitmap; width: number; height: number }
@@ -724,6 +730,11 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
               type: "generation",
               generation: msg.generation,
               currentUrl: typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
+              ...(typeof msg.navigatingUrl === "string" ? { navigatingUrl: msg.navigatingUrl } : {}),
+              ...(msg.navigationState === "loading" || msg.navigationState === "idle" || msg.navigationState === "failed"
+                ? { navigationState: msg.navigationState }
+                : {}),
+              ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
             });
           } else if (
             msg.type === "visual_cue" &&

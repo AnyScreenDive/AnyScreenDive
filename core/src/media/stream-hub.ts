@@ -34,7 +34,13 @@ interface ActiveDeviceChannel {
   upstream: OspStreamSession | null;
   graceTimer: ReturnType<typeof setTimeout> | null;
   bufferTimer: ReturnType<typeof setInterval> | null;
-  lastGeneration: { generation: number; currentUrl?: string } | null;
+  lastGeneration: {
+    generation: number;
+    currentUrl?: string;
+    navigatingUrl?: string;
+    navigationState?: "loading" | "idle" | "failed";
+    navigationError?: string;
+  } | null;
 }
 
 const UPSTREAM_IDLE_GRACE_MS = 2_000;
@@ -228,7 +234,12 @@ export class DeviceStreamHub {
       } else if (message.type === "generation" && typeof message.generation === "number") {
         channel.lastGeneration = {
           generation: message.generation,
-          currentUrl: typeof message.currentUrl === "string" ? message.currentUrl : undefined,
+          ...(typeof message.currentUrl === "string" ? { currentUrl: message.currentUrl } : {}),
+          ...(typeof message.navigatingUrl === "string" ? { navigatingUrl: message.navigatingUrl } : {}),
+          ...(message.navigationState === "loading" || message.navigationState === "idle" || message.navigationState === "failed"
+            ? { navigationState: message.navigationState }
+            : {}),
+          ...(typeof message.navigationError === "string" ? { navigationError: message.navigationError } : {}),
         };
       }
       for (const viewerId of [...channel.viewerSockets.keys()]) {

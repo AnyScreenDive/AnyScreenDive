@@ -1,6 +1,8 @@
 import { OspPluginError } from "@anyscreendive/protocol";
 import CDP, { type Client as CdpClient } from "chrome-remote-interface";
-import type { PageStateSnapshot } from "./dom-helpers.ts";
+import { buildLocateElementsJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
+import { resolveLocateQueryCoords, type LocateCoordSpace } from "./input-map.ts";
+import { parseImageDimensions } from "./jpeg-size.ts";
 import { withCdpTimeout } from "./process-safety.ts";
 import { partitionCookiesForCdp, resolveMockPayload, type CookieInput, type WebNetworkState } from "./web-network.ts";
 
@@ -232,10 +234,22 @@ export async function applyChromeViewport(
   width: number,
   height: number,
   deviceScaleFactor: number,
+  x11WindowBounds = false,
 ): Promise<void> {
   try {
     const { windowId } = await withCdpTimeout(client.Browser.getWindowForTarget({}), 2_500, "Browser.getWindowForTarget");
-    await withCdpTimeout(client.send("Browser.setContentsSize", { windowId, width, height }), 2_500, "Browser.setContentsSize");
+    if (x11WindowBounds) {
+      await withCdpTimeout(
+        client.Browser.setWindowBounds({
+          windowId,
+          bounds: { windowState: "fullscreen" },
+        }),
+        2_500,
+        "Browser.setWindowBounds",
+      ).catch(() => {});
+    } else {
+      await withCdpTimeout(client.send("Browser.setContentsSize", { windowId, width, height }), 2_500, "Browser.setContentsSize");
+    }
   } catch (error) {
     if (asRecord(asRecord(error)?.response)?.code !== -32601) throw error;
   }
@@ -245,6 +259,246 @@ export async function applyChromeViewport(
     "Emulation.setDeviceMetricsOverride",
   );
   await waitForRafCommits(client);
+}
+
+export async function raceWithAbort<T>(promise: Promise<T>, timeoutMs: number, label: string, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw new Error(`${label} aborted`);
+  if (!signal) return withCdpTimeout(promise, timeoutMs, label);
+  return withCdpTimeout(
+    new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new Error(`${label} aborted`));
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
+        (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+      );
+    }),
+    timeoutMs,
+    label,
+  );
+}
+
+export async function stopPageLoadingSafe(client: CdpClient): Promise<void> {
+  await withCdpTimeout(client.Page.stopLoading(), 1_500, "Page.stopLoading").catch(() => {});
+}
+
+export async function runCdpLocateElements(opts: {
+  client: CdpClient;
+  viewportWidth: number;
+  viewportHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  text?: string;
+  x?: number;
+  y?: number;
+  radius?: number;
+  limit?: number;
+  coordSpace?: LocateCoordSpace;
+  screenSize?: { readonly width: number; readonly height: number };
+}): Promise<Array<LocatedElement & { nx: number; ny: number; fx: number; fy: number }>> {
+  const hasXY = typeof opts.x === "number" && typeof opts.y === "number";
+  const resolved = hasXY
+    ? resolveLocateQueryCoords({
+        x: opts.x!,
+        y: opts.y!,
+        radius: opts.radius ?? 200,
+        viewportWidth: opts.viewportWidth,
+        viewportHeight: opts.viewportHeight,
+        frameWidth: opts.frameWidth,
+        frameHeight: opts.frameHeight,
+        screenSize: opts.screenSize,
+        coordSpace: opts.coordSpace,
+      })
+    : { cssX: -1, cssY: -1, cssRadius: opts.radius ?? 200 };
+  const expr = buildLocateElementsJs({
+    query: (opts.text ?? "").trim(),
+    hasXY,
+    cssX: resolved.cssX,
+    cssY: resolved.cssY,
+    cssRadius: resolved.cssRadius,
+    scaleX: 1,
+    scaleY: 1,
+    limit: opts.limit ?? 16,
+  });
+  const res = await opts.client.Runtime.evaluate({ expression: expr, returnByValue: true });
+  const raw = Array.isArray(res.result?.value) ? (res.result.value as LocatedElement[]) : [];
+  const vw = Math.max(1, opts.viewportWidth);
+  const vh = Math.max(1, opts.viewportHeight);
+  const fxScale = opts.frameWidth / vw;
+  const fyScale = opts.frameHeight / vh;
+  return raw.map((el) => ({
+    ...el,
+    nx: Number((el.cx / vw).toFixed(4)),
+    ny: Number((el.cy / vh).toFixed(4)),
+    fx: Math.round(el.cx * fxScale),
+    fy: Math.round(el.cy * fyScale),
+  }));
+}
+
+export async function runCdpCaptureScreenshot(opts: {
+  client: CdpClient;
+  viewportWidth: number;
+  viewportHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  deviceScaleFactor: number;
+  quality: number;
+}): Promise<{ buf: Uint8Array; dataBase64: string; width: number; height: number; atMs: number }> {
+  const physW = opts.viewportWidth * opts.deviceScaleFactor;
+  const physH = opts.viewportHeight * opts.deviceScaleFactor;
+  const scale = Math.min(1, opts.frameWidth / physW, opts.frameHeight / physH);
+  const capOpts = {
+    format: "jpeg" as const,
+    quality: opts.quality,
+    fromSurface: true,
+    ...(scale < 0.999 ? { clip: { x: 0, y: 0, width: opts.viewportWidth, height: opts.viewportHeight, scale } } : {}),
+  };
+  let shot = await withCdpTimeout(opts.client.Page.captureScreenshot(capOpts), 3_500, "Page.captureScreenshot");
+  let buf = Buffer.from(shot.data, "base64");
+  let dims = parseImageDimensions(buf);
+  if (dims && (dims.width !== opts.frameWidth || dims.height !== opts.frameHeight)) {
+    await waitForRafCommits(opts.client, 300);
+    shot = await withCdpTimeout(opts.client.Page.captureScreenshot(capOpts), 3_500, "Page.captureScreenshot");
+    buf = Buffer.from(shot.data, "base64");
+    dims = parseImageDimensions(buf);
+  }
+  return {
+    buf,
+    dataBase64: shot.data,
+    width: dims?.width ?? opts.frameWidth,
+    height: dims?.height ?? opts.frameHeight,
+    atMs: Date.now(),
+  };
+}
+
+export async function runCdpNavigate(opts: {
+  client: CdpClient;
+  targetUrl: string;
+  reload: boolean;
+  waitCommit: Promise<string | null>;
+  signal?: AbortSignal;
+  onState: (state: "loading" | "idle" | "failed", extra?: { navigatingUrl?: string; navigationError?: string }) => void;
+  onCommit: (committedUrl: string) => void;
+  isCurrentClient: () => boolean;
+}): Promise<{ url: string; committed: boolean; pendingUrl?: string; error?: string }> {
+  opts.onState("loading", { navigatingUrl: opts.targetUrl });
+  try {
+    if (opts.reload) await raceWithAbort(opts.client.Page.reload({ ignoreCache: false }), 12_000, "Page.reload", opts.signal);
+    else {
+      const nav = await raceWithAbort(opts.client.Page.navigate({ url: opts.targetUrl }), 12_000, "Page.navigate", opts.signal);
+      if (nav.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
+    }
+  } catch (err) {
+    await stopPageLoadingSafe(opts.client);
+    const msg = err instanceof Error ? err.message : String(err);
+    const detail = /timed out/i.test(msg)
+      ? `Navigation to ${opts.targetUrl} timed out (${msg}); check network connectivity or proxy settings`
+      : msg;
+    opts.onState("failed", { navigatingUrl: opts.targetUrl, navigationError: detail });
+    return { url: opts.targetUrl, committed: false, pendingUrl: opts.targetUrl, error: detail };
+  }
+  const committedUrl = await opts.waitCommit;
+  if (committedUrl === null) {
+    await stopPageLoadingSafe(opts.client);
+    const detail = `Navigation to ${opts.targetUrl} did not commit within timeout; pending load stopped`;
+    opts.onState("failed", { navigatingUrl: opts.targetUrl, navigationError: detail });
+    return { url: opts.targetUrl, committed: false, pendingUrl: opts.targetUrl, error: detail };
+  }
+  opts.onCommit(committedUrl);
+  opts.onState("idle");
+  if (committedUrl !== "about:blank" && opts.isCurrentClient()) {
+    await withCdpTimeout(
+      opts.client.Runtime.evaluate({
+        expression:
+          "new Promise((r) => { if (document.readyState !== 'loading') return r(true); const done = () => r(true); document.addEventListener('DOMContentLoaded', done, { once: true }); setTimeout(done, 1500); })",
+        awaitPromise: true,
+      }),
+      2_000,
+      "Runtime.waitDomReady",
+    ).catch(() => {});
+  }
+  return { url: committedUrl, committed: true };
+}
+
+export function bindCdpClientEvents(opts: {
+  client: CdpClient;
+  cdpPort: number;
+  targetId: string;
+  network: WebNetworkState;
+  isCurrentClient: () => boolean;
+  onScreencastFrame: (params: Record<string, unknown>) => void;
+  onNavigated: (url: string, clearInflight: boolean) => void;
+  onFetchPaused: (params: Record<string, unknown>) => void;
+  onTargetUpsert: (info: Record<string, unknown>, targetId: string, url: string) => void;
+  onTargetDestroyed: (targetId: string) => void;
+  onTargetLost: () => void;
+}): void {
+  const on = (event: string, fn: (params: Record<string, unknown>) => void) => {
+    opts.client.on(event, (params: object) => fn(params as Record<string, unknown>));
+  };
+  on("Page.screencastFrame", opts.onScreencastFrame);
+  on("Page.frameNavigated", (params) => {
+    const frame = asRecord(params.frame);
+    const url = frame && frame.parentId == null ? nonEmptyStr(frame.url) : null;
+    if (url) opts.onNavigated(url, true);
+  });
+  on("Page.navigatedWithinDocument", (params) => {
+    const url = nonEmptyStr(params.url);
+    if (url) opts.onNavigated(url, false);
+  });
+  on("Runtime.consoleAPICalled", (p) => opts.network.recordConsoleApi(p));
+  on("Runtime.exceptionThrown", (p) => opts.network.recordException(p));
+  on("Network.requestWillBeSent", (p) => opts.network.recordRequestWillBeSent(p));
+  on("Network.responseReceived", (p) => opts.network.recordResponseReceived(p));
+  on("Network.loadingFinished", (p) => opts.network.recordLoadingFinished(p));
+  on("Network.loadingFailed", (p) => opts.network.recordLoadingFailed(p));
+  on("Fetch.requestPaused", opts.onFetchPaused);
+  const onTarget = (params: Record<string, unknown>) => {
+    const info = asRecord(params.targetInfo);
+    const tid = info && info.type === "page" ? nonEmptyStr(info.targetId) : null;
+    const url = String(info?.url ?? "");
+    if (!info || !tid || !isDebuggablePageUrl(url)) return;
+    opts.onTargetUpsert(info, tid, url);
+  };
+  on("Target.targetCreated", onTarget);
+  on("Target.targetInfoChanged", onTarget);
+  on("Target.targetDestroyed", (params) => {
+    const tid = nonEmptyStr(params.targetId);
+    if (tid) opts.onTargetDestroyed(tid);
+  });
+  on("Inspector.targetCrashed", () => { if (opts.isCurrentClient()) opts.onTargetLost(); });
+  on("disconnect", () => { if (opts.isCurrentClient()) opts.onTargetLost(); });
+}
+
+export async function probePopupVisible(cdpPort: number, targetId: string): Promise<boolean> {
+  const probe = await withCdpTimeout(
+    CDP({ host: "127.0.0.1", port: cdpPort, target: targetId, local: true }),
+    3_000,
+    "CDP.popupProbe",
+  );
+  try {
+    const res = await withCdpTimeout(
+      probe.Runtime.evaluate({ expression: "document.visibilityState", returnByValue: true }),
+      2_000,
+      "Runtime.evaluate(visibilityState)",
+    );
+    return res.result?.value === "visible";
+  } finally {
+    await probe.close().catch(() => {});
+  }
+}
+
+export function decodeScreencastPayload(
+  params: Record<string, unknown>,
+  viewportWidth: number,
+  viewportHeight: number,
+): { buf: Buffer; dims: { width: number; height: number } | null; aspectOk: boolean } | null {
+  const data = nonEmptyStr(params.data);
+  if (!data) return null;
+  const buf = Buffer.from(data, "base64");
+  const dims = parseImageDimensions(buf);
+  const aspectOk = Boolean(dims && Math.abs(dims.width * viewportHeight - dims.height * viewportWidth) <= Math.max(viewportWidth, viewportHeight));
+  return { buf, dims, aspectOk };
 }
 
 export async function executeMappedCdpInput(

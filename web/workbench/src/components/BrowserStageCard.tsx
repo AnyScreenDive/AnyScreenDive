@@ -1,5 +1,6 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
+  AlertCircle,
   Camera,
   ChevronLeft,
   ChevronRight,
@@ -9,10 +10,11 @@ import {
   Minimize2,
   RotateCw,
   WifiOff,
+  X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { DeviceItemDTO } from "../store/types.ts";
-import type { MediaTelemetry } from "../workers/media-worker.ts";
+import type { MediaTelemetry, NavigationMeta } from "../workers/media-worker.ts";
 import { LiveStatusDot } from "./BrandLogo.tsx";
 import { INITIAL_MEDIA_TELEMETRY, LiveViewportCanvas, useFittedFrameBox, type LiveViewportHandle } from "./LiveViewportCanvas.tsx";
 import { MacSelect } from "./ui/MacPrimitives.tsx";
@@ -23,6 +25,8 @@ export interface BrowserStageCardProps {
   readonly device: DeviceItemDTO;
   readonly currentUrl: string;
   readonly urlDraft: string;
+  readonly navState?: NavigationMeta | null;
+  readonly onDismissNavError?: () => void;
   readonly isWideCanvas: boolean;
   readonly isAIActive: boolean;
   readonly diveHUD?: ReactNode;
@@ -31,7 +35,7 @@ export interface BrowserStageCardProps {
   readonly onAction: (action: BrowserStageAction) => void;
   readonly onResizePreset: (preset: string, containerRect: { width: number; height: number }) => void;
   readonly onToggleWideCanvas: () => void;
-  readonly onGeneration?: (generation: number, currentUrl?: string) => void;
+  readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
   readonly onScreenshot: (blob?: Blob | null) => void;
 }
 
@@ -47,6 +51,14 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const handleRef = useRef<LiveViewportHandle | null>(null);
   const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
   const [capturing, setCapturing] = useState(false);
+  const [isUrlFocused, setIsUrlFocused] = useState(false);
+  const isNavLoading = p.navState?.navigationState === "loading";
+  const navError = p.navState?.navigationState === "failed" ? p.navState.navigationError || t("viewport.navFailed", "Failed to open page") : null;
+  const displayedUrl = isUrlFocused
+    ? p.urlDraft
+    : isNavLoading && p.navState?.navigatingUrl
+      ? p.navState.navigatingUrl
+      : p.urlDraft;
 
   const capScale = Number(p.device.capabilities.scaleFactor);
   const rawDsf = Number.isFinite(capScale) && capScale > 0 ? capScale : Number(p.device.meta?.deviceScaleFactor);
@@ -161,7 +173,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
         </div>
 
         <form
-          className="h-10 flex items-center gap-1.5 px-2.5 shrink-0 border-b-[0.5px] border-wb-sep"
+          className="relative h-10 flex items-center gap-1.5 px-2.5 shrink-0 border-b-[0.5px] border-wb-sep overflow-hidden"
           style={{
             background: "var(--wb-surface-bar)",
             backdropFilter: "var(--wb-glass-filter)",
@@ -169,12 +181,21 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           }}
           onSubmit={p.onNavigate}
         >
+          {isNavLoading && (
+            <div
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-wb-accent/15"
+              role="progressbar"
+              aria-label={t("viewport.navLoading", "Loading…")}
+            >
+              <div className="wb-nav-progress-bar h-full w-[42%] rounded-full bg-wb-accent" />
+            </div>
+          )}
           <div className="inline-flex items-center gap-0.5 shrink-0">
             {(
               [
                 ["back", t("viewport.browserBack", "Back"), !connected, <ChevronLeft key="b" size={13.5} />],
                 ["forward", t("viewport.browserForward", "Forward"), !connected, <ChevronRight key="f" size={13.5} />],
-                ["reload", t("viewport.browserReload", "Reload"), !connected, <RotateCw key="r" size={12} />],
+                ["reload", t("viewport.browserReload", "Reload"), !connected, <RotateCw key="r" size={12} className={isNavLoading ? "animate-spin text-wb-accent" : undefined} />],
               ] as const
             ).map(([action, label, disabled, icon]) => (
               <button
@@ -190,11 +211,15 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               </button>
             ))}
           </div>
-          <div className="flex-1 min-w-0 h-[26px] flex items-center gap-1.5 px-2 rounded-[7px] bg-wb-input border-[0.5px] border-wb-pill-border focus-within:border-wb-accent focus-within:ring-2 focus-within:ring-wb-accent/20">
+          <div
+            className={`flex-1 min-w-0 h-[26px] flex items-center gap-1.5 px-2 rounded-[7px] bg-wb-input border-[0.5px] ${
+              navError ? "border-wb-red/70" : isNavLoading ? "border-wb-accent/60" : "border-wb-pill-border"
+            } focus-within:border-wb-accent focus-within:ring-2 focus-within:ring-wb-accent/20 transition-colors duration-150`}
+          >
             <span className="inline-flex items-center shrink-0 text-wb-muted" aria-hidden="true">
               {!connected ? (
                 <WifiOff size={11} className="text-wb-orange" />
-              ) : p.urlDraft.startsWith("https://") ? (
+              ) : displayedUrl.startsWith("https://") ? (
                 <Lock size={10.5} className="text-wb-green" />
               ) : (
                 <Globe size={11} />
@@ -204,7 +229,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               ref={urlInputRef}
               className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text"
               placeholder={t("viewport.urlPlaceholder", "Enter URL and press Enter…")}
-              value={p.urlDraft}
+              value={displayedUrl}
+              onFocus={() => setIsUrlFocused(true)}
+              onBlur={() => setIsUrlFocused(false)}
               onChange={(e) => p.onUrlDraftChange(e.target.value)}
               spellCheck={false}
             />
@@ -259,7 +286,26 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               handleRef.current = h;
             }}
           />
-          {isBlank && (
+          {navError && (
+            <div
+              className="absolute inset-x-3 top-3 z-[12] flex items-center gap-2 px-3 py-1.5 rounded-[10px] border-[0.5px] border-wb-red/35 bg-wb-card/95 text-[11.5px] text-wb-text shadow-md backdrop-blur-md"
+              role="alert"
+            >
+              <AlertCircle size={13} className="text-wb-red shrink-0" />
+              <span className="flex-1 min-w-0 truncate" title={navError}>{navError}</span>
+              {p.onDismissNavError && (
+                <button
+                  type="button"
+                  className="appearance-none border-0 bg-transparent text-wb-muted hover:text-wb-text cursor-pointer p-0.5 rounded"
+                  aria-label={t("viewport.dismiss", "Dismiss")}
+                  onClick={p.onDismissNavError}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          )}
+          {isBlank && !navError && (
             <div className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-3 p-6 text-center bg-wb-card text-wb-text">
               <div className="w-12 h-12 rounded-[13px] inline-flex items-center justify-center text-white shadow-md bg-gradient-to-br from-[#3d8ffa] to-[#145cd9]">
                 <Globe size={24} />

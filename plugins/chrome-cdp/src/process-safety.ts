@@ -22,6 +22,8 @@ export interface ManagedChromeRuntime {
   readonly cdpPort: number;
   readonly userDataDir: string;
   readonly updatedAt: string;
+  readonly xvfbDisplay?: number;
+  readonly xvfbPid?: number;
 }
 
 export type LockCleanResult =
@@ -302,6 +304,7 @@ export function buildManagedChromeLaunchArgs(opts: {
   viewportWidth: number;
   viewportHeight: number;
   headless?: boolean;
+  x11AppMode?: boolean;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   logger?: { warn(msg: string): void };
@@ -313,8 +316,13 @@ export function buildManagedChromeLaunchArgs(opts: {
   if (sandbox.disable) {
     opts.logger?.warn(`Launching Chromium with --no-sandbox (reason=${sandbox.reason})`);
   }
+  const initialUrl = opts.initialUrl || "about:blank";
   return [
-    ...(opts.headless !== false ? ["--headless=new"] : []),
+    ...(opts.x11AppMode
+      ? ["--kiosk", "--window-position=0,0", "--test-type", "--disable-infobars", "--disable-session-crashed-bubble", "--hide-crash-restore-bubble"]
+      : opts.headless !== false
+        ? ["--headless=new"]
+        : []),
     "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
     `--user-data-dir=${opts.userDataDir}`,
@@ -329,6 +337,6 @@ export function buildManagedChromeLaunchArgs(opts: {
     "--disable-dev-shm-usage",
     `--proxy-bypass-list=${DEFAULT_PROXY_BYPASS}`,
     ...(sandbox.disable ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
-    opts.initialUrl || "about:blank",
+    initialUrl,
   ];
 }

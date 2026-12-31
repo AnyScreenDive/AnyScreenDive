@@ -5,6 +5,7 @@ import type {
   MainToWorkerMessage,
   MediaDecoderTier,
   MediaTelemetry,
+  NavigationMeta,
   WorkerToMainMessage,
 } from "../workers/media-worker.ts";
 
@@ -71,7 +72,7 @@ export interface UseMediaWorkerCanvasOptions {
   readonly deviceId: string;
   readonly workerUrl: string;
   readonly initialTier: MediaDecoderTier;
-  readonly onGeneration?: (generation: number, currentUrl?: string) => void;
+  readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
   readonly onTelemetry?: (telemetry: MediaTelemetry) => void;
   readonly onDispose?: () => void;
 }
@@ -221,7 +222,11 @@ export function useMediaWorkerCanvas({
           setErrorText(null);
         }
       } else if (msg.type === "generation") {
-        callbacks.current.onGeneration?.(msg.generation, msg.currentUrl);
+        callbacks.current.onGeneration?.(msg.generation, msg.currentUrl, {
+          ...(msg.navigatingUrl !== undefined ? { navigatingUrl: msg.navigatingUrl } : {}),
+          ...(msg.navigationState !== undefined ? { navigationState: msg.navigationState } : {}),
+          ...(msg.navigationError !== undefined ? { navigationError: msg.navigationError } : {}),
+        });
       } else if (msg.type === "screenshotResult") {
         const resolver = screenshotResolversRef.current.get(msg.requestId);
         screenshotResolversRef.current.delete(msg.requestId);

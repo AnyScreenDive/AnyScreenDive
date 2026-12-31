@@ -532,6 +532,9 @@ export const StreamGenerationEventSchema = z.object({
   type: z.literal("generation"),
   generation: GenerationIdSchema,
   currentUrl: z.string().optional(),
+  navigatingUrl: z.string().optional(),
+  navigationState: z.enum(["loading", "idle", "failed"]).optional(),
+  navigationError: z.string().optional(),
 });
 export type StreamGenerationEvent = z.infer<typeof StreamGenerationEventSchema>;
 

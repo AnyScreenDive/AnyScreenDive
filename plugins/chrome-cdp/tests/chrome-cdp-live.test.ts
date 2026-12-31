@@ -126,12 +126,13 @@ describe("chrome-cdp live headless integration", async () => {
       assert.equal(device.deletable, true);
       assert.ok(plugin.manifest.features?.includes(OSP_FEATURES.BINARY_INPUT));
       assert.ok(device.capabilities.inputs.includes("resize"));
-      assert.equal(device.capabilities.nativeWidth, 2560);
-      assert.equal(device.capabilities.nativeHeight, 1440);
+      const isX11H264 = device.meta?.streamBackend === "x11-h264";
+      assert.equal(device.capabilities.nativeWidth, isX11H264 ? 1280 : 2560);
+      assert.equal(device.capabilities.nativeHeight, isX11H264 ? 720 : 1440);
       assert.equal(device.capabilities.logicalWidth, 1280);
       assert.equal(device.capabilities.logicalHeight, 720);
-      assert.equal(device.capabilities.scaleFactor, 2);
-      assert.equal(device.meta?.deviceScaleFactor, 2);
+      assert.equal(device.capabilities.scaleFactor, isX11H264 ? 1 : 2);
+      assert.equal(device.meta?.deviceScaleFactor, isX11H264 ? 1 : 2);
       assert.equal(device.meta?.quality, 85);
       assert.equal(device.meta?.generation, 1);
       assert.equal((await plugin.listDevices()).length, 1);

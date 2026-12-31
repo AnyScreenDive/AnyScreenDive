@@ -38,6 +38,7 @@ import {
   type BrowserInstanceRecord,
 } from "./browser-discovery.ts";
 import { ChromeCdpSession } from "./cdp-session.ts";
+import { probeX11H264Support, type ChromeStreamBackend } from "./h264-x11-stream.ts";
 import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
 import { withCdpTimeout } from "./process-safety.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
@@ -72,12 +73,19 @@ const PLUGIN_ID = parsePluginId("chrome-cdp");
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SKILLS_DIR = path.resolve(PLUGIN_DIR, "../skills");
 
-function toDeviceDto(record: BrowserInstanceRecord, session: ChromeCdpSession | undefined, leased: boolean): DeviceDTO {
+function toDeviceDto(
+  record: BrowserInstanceRecord,
+  session: ChromeCdpSession | undefined,
+  leased: boolean,
+  defaultBackend: ChromeStreamBackend,
+): DeviceDTO {
+  const activeBackend = session?.streamBackend ?? defaultBackend;
+  const effectiveDsf = activeBackend === "x11-h264" ? 1 : record.deviceScaleFactor;
   const logicalWidth = session?.width ?? record.viewportWidth;
   const logicalHeight = session?.height ?? record.viewportHeight;
   const dims = session
     ? { maxWidth: session.encodedWidth, maxHeight: session.encodedHeight }
-    : computeScreencastSize(logicalWidth, logicalHeight, record.deviceScaleFactor);
+    : computeScreencastSize(logicalWidth, logicalHeight, effectiveDsf);
   return {
     id: parseDeviceId(record.id),
     pluginId: PLUGIN_ID,
@@ -88,21 +96,22 @@ function toDeviceDto(record: BrowserInstanceRecord, session: ChromeCdpSession | 
     deletable: true,
     capabilities: {
       platform: "web",
-      codecs: ["jpeg"],
+      codecs: activeBackend === "x11-h264" ? ["h264", "jpeg"] : ["jpeg"],
       inputs: ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys", "resize"],
       nativeWidth: dims.maxWidth,
       nativeHeight: dims.maxHeight,
       logicalWidth,
       logicalHeight,
-      scaleFactor: record.deviceScaleFactor,
+      scaleFactor: effectiveDsf,
     },
     meta: {
       currentUrl: session?.url ?? record.lastURL,
       browserPath: record.browserPath,
       headless: record.headless,
+      streamBackend: activeBackend,
       logicalWidth,
       logicalHeight,
-      deviceScaleFactor: record.deviceScaleFactor,
+      deviceScaleFactor: effectiveDsf,
       quality: record.quality,
       generation: session?.currentGeneration ?? 1,
     },
@@ -111,6 +120,7 @@ function toDeviceDto(record: BrowserInstanceRecord, session: ChromeCdpSession | 
 
 export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginContext): Promise<OspDevicePlugin> => {
   const store = new BrowserInstanceStore(ctx.dataDir);
+  const defaultBackend: ChromeStreamBackend = (await probeX11H264Support()) ? "x11-h264" : "screencast";
   const sessions = new Map<string, ChromeCdpSession>();
   const leases = new Map<string, { leaseId: string; expiresAtMs: number }>();
   const recordsById = new Map<string, BrowserInstanceRecord>();
@@ -138,6 +148,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
     const session = new ChromeCdpSession({
       record,
       logger: ctx.logger,
+      streamBackend: defaultBackend,
       onUrlChanged: (url) => {
         void store.updateLastURL(record.id, url).catch(() => {});
         const cur = recordsById.get(record.id);
@@ -167,7 +178,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
 
     async listDevices(): Promise<DeviceDTO[]> {
       cleanupExpiredLeases();
-      return [...recordsById.values()].map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id)));
+      return [...recordsById.values()].map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id), defaultBackend));
     },
 
     async createDevice(rawConfig: Record<string, unknown>): Promise<DeviceDTO> {
@@ -188,7 +199,7 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
       const browserPath = await resolveBrowserExecutable(parsed.data.browserPath);
       const record = await store.create(parsed.data, browserPath);
       recordsById.set(record.id, record);
-      return toDeviceDto(record, undefined, false);
+      return toDeviceDto(record, undefined, false, defaultBackend);
     },
 
     async deleteDevice(deviceId: DeviceId): Promise<void> {

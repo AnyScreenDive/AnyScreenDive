@@ -395,6 +395,11 @@
     &[data-disabled] { opacity: 0.45; cursor: not-allowed; }
   }
   .wb-mac-switch-thumb { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.24); transition: transform 180ms var(--wb-ease-spring); }
+  .wb-nav-progress-bar { animation: wb-nav-slide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite; transform: translateX(-100%); }
+  @keyframes wb-nav-slide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(340%); }
+  }
 
   @media (hover: hover) and (pointer: fine) {
     .wb-row.is-clickable:hover, .wb-app-tile:hover { background: var(--wb-surface-hover); }
@@ -422,7 +427,7 @@
     .wb-row-actions { flex-wrap: wrap; margin-left: auto; max-width: 100%; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .wb-shell *, .wb-modal-scrim, .wb-modal-card, .wb-llm-modal-card, .wb-mac-select-popup, .wb-mac-menu-popup, .wb-mac-tooltip-popup, .wb-toast-item {
+    .wb-shell *, .wb-modal-scrim, .wb-modal-card, .wb-llm-modal-card, .wb-mac-select-popup, .wb-mac-menu-popup, .wb-mac-tooltip-popup, .wb-toast-item, .wb-nav-progress-bar {
       transition-property: opacity, background-color, color, border-color !important;
       transition-duration: 120ms !important;
       animation-duration: 0.01ms !important;

@@ -18,6 +18,7 @@ import { BrowserStageCard, type BrowserStageAction } from "./BrowserStageCard.ts
 import { DeviceDetailTopbar, type DetailTab } from "./DeviceDetailTopbar.tsx";
 import { DeviceToolsPane } from "./DeviceToolsPane.tsx";
 import { DiveHUD, deriveDiveHUDState, type ChatRunHint } from "./DiveHUD.tsx";
+import type { NavigationMeta } from "../workers/media-worker.ts";
 import { LiveViewportCanvas } from "./LiveViewportCanvas.tsx";
 import type { SessionDrawerItem } from "./SessionDrawerPopover.tsx";
 import { MacDialog } from "./ui/MacPrimitives.tsx";
@@ -97,6 +98,7 @@ export function DeviceDetail({
     typeof device?.meta?.currentUrl === "string" ? device.meta.currentUrl : "",
   );
   const [urlDraft, setUrlDraft] = useState<string>("");
+  const [navState, setNavState] = useState<NavigationMeta | null>(null);
   const [runStatus, setRunStatus] = useState<"idle" | "running" | "needs_input" | "error">("idle");
   const [chatRunHint, setChatRunHint] = useState<ChatRunHint | null>(null);
   const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(null);
@@ -173,9 +175,12 @@ export function DeviceDetail({
     setUrlDraft(clean);
   }, [currentUrl]);
 
-  const handleGeneration = useCallback((gen: number, url?: string) => {
+  const handleGeneration = useCallback((gen: number, url?: string, meta?: NavigationMeta) => {
     setGeneration(gen);
     if (url !== undefined) setCurrentUrl(url);
+    if (meta?.navigationState) {
+      setNavState(meta);
+    }
   }, []);
 
   const handleRunStatusChange = useCallback((status: "idle" | "running" | "needs_input" | "error") => {
@@ -292,8 +297,9 @@ export function DeviceDetail({
     if (!trimmed) return;
     const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     setUrlDraft(normalized);
+    setNavState({ navigationState: "loading", navigatingUrl: normalized });
     try {
-      await coreApi.invokeDeviceTool(
+      const res = await coreApi.invokeDeviceTool(
         device.pluginId,
         device.id,
         device.pluginId,
@@ -301,9 +307,17 @@ export function DeviceDetail({
         { url: normalized },
         generation ?? undefined,
       );
+      if (res && typeof res === "object" && (res as { ok?: boolean }).ok === false) {
+        const errText = (res as { error?: string; summary?: string }).error ?? (res as { summary?: string }).summary ?? t("viewport.navFailed", "Failed to open page");
+        setNavState({ navigationState: "failed", navigatingUrl: normalized, navigationError: errText });
+        return;
+      }
       setCurrentUrl(normalized);
+      setNavState({ navigationState: "idle" });
     } catch (err) {
-      addToast("error", err instanceof Error ? err.message : t("tools.failed", "Navigation failed"));
+      const msg = err instanceof Error ? err.message : t("tools.failed", "Navigation failed");
+      setNavState({ navigationState: "failed", navigatingUrl: normalized, navigationError: msg });
+      addToast("error", msg);
     }
   };
 
@@ -442,6 +456,8 @@ export function DeviceDetail({
             device={device}
             currentUrl={currentUrl}
             urlDraft={urlDraft}
+            navState={navState}
+            onDismissNavError={() => setNavState((prev) => (prev?.navigationState === "failed" ? { navigationState: "idle" } : prev))}
             isWideCanvas={browserSplitRatio >= 0.62}
             isAIActive={hudState.isActive}
             diveHUD={renderHUD()}

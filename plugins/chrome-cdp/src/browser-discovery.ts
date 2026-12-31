@@ -418,6 +418,8 @@ export class BrowserInstanceStore {
           cdpPort: parsed.cdpPort,
           userDataDir: parsed.userDataDir,
           updatedAt: parsed.updatedAt,
+          ...(typeof parsed.xvfbDisplay === "number" ? { xvfbDisplay: parsed.xvfbDisplay } : {}),
+          ...(typeof parsed.xvfbPid === "number" ? { xvfbPid: parsed.xvfbPid } : {}),
         };
       }
       return null;

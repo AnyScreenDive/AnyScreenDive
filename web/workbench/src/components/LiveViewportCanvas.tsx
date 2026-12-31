@@ -14,7 +14,7 @@ import {
 import { coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
-import type { MediaDecoderTier, MediaTelemetry } from "../workers/media-worker.ts";
+import type { MediaDecoderTier, MediaTelemetry, NavigationMeta } from "../workers/media-worker.ts";
 import { MacSelect, MacTooltip } from "./ui/MacPrimitives.tsx";
 import {
   INITIAL_MEDIA_TELEMETRY,
@@ -123,7 +123,7 @@ export interface LiveViewportCanvasProps {
   readonly onManualInterrupt?: () => void;
   readonly workerUrl?: string;
   readonly className?: string;
-  readonly onGeneration?: (generation: number, currentUrl?: string) => void;
+  readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
   readonly onTelemetry?: (telemetry: MediaTelemetry) => void;
   readonly onHandleReady?: (handle: LiveViewportHandle | null) => void;
 }
