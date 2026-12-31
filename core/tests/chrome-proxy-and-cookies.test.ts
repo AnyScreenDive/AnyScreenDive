@@ -3,13 +3,19 @@ import { createCipheriv, createHash, pbkdf2Sync } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execa } from "execa";
 import { Hono } from "hono";
-import { parsePluginId } from "@anyscreendive/protocol";
-import { registerChromeSelkiesProxy } from "../src/server/chrome-selkies-proxy.ts";
+import { WebSocket } from "ws";
+import { APP_CONTROL_TOKEN_HEADER, parsePluginId } from "@anyscreendive/protocol";
+import {
+  createSelkiesWsUpgradeHandler,
+  registerChromeSelkiesProxy,
+  toSafeWsCloseCode,
+} from "../src/server/chrome-selkies-proxy.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
 import {
   rewriteDevToolsHtml,
@@ -313,12 +319,206 @@ test("registerChromeSelkiesProxy rejects encoded traversal (400), oversized bodi
   registerChromeSelkiesProxy(prepApp, {
     resolveEndpoint: () => null,
     ensureEndpoint: async () => {
-      throw Object.assign(new Error("Remote browser runtime is preparing"), { status: 503 });
+      throw Object.assign(new Error("Remote browser runtime is preparing"), { status: 503, preparing: true });
     },
   });
   const prepRes = await prepApp.request("http://localhost/stream/selkies/c1/");
   assert.equal(prepRes.status, 503);
   assert.equal(prepRes.headers.get("retry-after"), "2");
+  assert.equal(prepRes.headers.get("cache-control"), "no-store");
   const prepBody = (await prepRes.json()) as { preparing?: boolean };
   assert.equal(prepBody.preparing, true);
+
+  const bare503App = new Hono();
+  registerChromeSelkiesProxy(bare503App, {
+    resolveEndpoint: () => null,
+    ensureEndpoint: async () => {
+      throw Object.assign(new Error("internal stack secret /tmp/leak"), { status: 503 });
+    },
+  });
+  const bare503Res = await bare503App.request("http://localhost/stream/selkies/c1/");
+  assert.equal(bare503Res.status, 503);
+  assert.equal(bare503Res.headers.get("cache-control"), "no-store");
+  const bare503Body = (await bare503Res.json()) as { preparing?: boolean; error?: string };
+  assert.equal(bare503Body.preparing, undefined);
+  assert.equal(bare503Body.error?.includes("/tmp/leak"), false);
+});
+
+test("registerChromeSelkiesProxy strips tokens and Set-Cookie, sets no-store on HTML, and hardens encoded paths", async () => {
+  let seenUrl = "";
+  let seenHeaders: http.IncomingHttpHeaders = {};
+  const upstream = http.createServer((req, res) => {
+    seenUrl = req.url ?? "";
+    seenHeaders = req.headers;
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "set-cookie": "upstream_sid=evil; Path=/",
+    });
+    res.end("<html>ok</html>");
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+  const port = (upstream.address() as { port: number }).port;
+  try {
+    const app = new Hono();
+    registerChromeSelkiesProxy(app, {
+      compatTokenHeader: "x-custom-app-token",
+      resolveEndpoint: () => ({ host: "127.0.0.1", port, basePath: "/stream/selkies/chrome-1" }),
+      ensureEndpoint: async () => ({ host: "127.0.0.1", port, basePath: "/stream/selkies/chrome-1" }),
+    });
+
+    for (const bad of ["%252e%252e%252f", "%255cfoo", "%2500", "a%2fb"]) {
+      const badRes = await app.request(`http://localhost/stream/selkies/chrome-1/${bad}`);
+      assert.equal(badRes.status, 400, `expected 400 for ${bad}`);
+      assert.equal(badRes.headers.get("cache-control"), "no-store");
+    }
+
+    const okRes = await app.request("http://localhost/stream/selkies/%63hrome-1/assets/app.html?v=1", {
+      headers: {
+        [APP_CONTROL_TOKEN_HEADER]: "super-secret",
+        "X-Custom-App-Token": "compat-secret",
+        "X-Safe-Header": "keep-me",
+      },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(seenUrl, "/stream/selkies/chrome-1/assets/app.html?v=1");
+    assert.equal(seenHeaders[APP_CONTROL_TOKEN_HEADER.toLowerCase()], undefined);
+    assert.equal(seenHeaders["x-custom-app-token"], undefined);
+    assert.equal(seenHeaders["x-safe-header"], "keep-me");
+    assert.equal(okRes.headers.get("set-cookie"), null);
+    assert.equal(okRes.headers.get("cache-control"), "no-store");
+  } finally {
+    await new Promise<void>((r) => upstream.close(() => r()));
+  }
+});
+
+test("createSelkiesWsUpgradeHandler handles preparing 503, pending overflow (1009), and invalid close codes", async () => {
+  assert.equal(toSafeWsCloseCode(1004), 1011);
+  assert.equal(toSafeWsCloseCode(1005), 1011);
+  assert.equal(toSafeWsCloseCode(1006), 1011);
+  assert.equal(toSafeWsCloseCode(1015), 1011);
+  assert.equal(toSafeWsCloseCode(999), 1011);
+  assert.equal(toSafeWsCloseCode(5000), 1011);
+  assert.equal(toSafeWsCloseCode(1000), 1000);
+  assert.equal(toSafeWsCloseCode(1009), 1009);
+
+  // 1) preparing -> 503 + Retry-After: 2 + Cache-Control: no-store
+  const prepServer = http.createServer();
+  const prepUpgrade = createSelkiesWsUpgradeHandler({
+    resolveEndpoint: () => null,
+    ensureEndpoint: async () => null,
+    getEndpointState: () => "preparing",
+  });
+  prepServer.on("upgrade", (req, socket, head) => {
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    prepUpgrade(req, socket, head, pathname);
+  });
+  await new Promise<void>((r) => prepServer.listen(0, "127.0.0.1", () => r()));
+  const prepPort = (prepServer.address() as { port: number }).port;
+  try {
+    const rawRes = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(prepPort, "127.0.0.1", () => {
+        sock.write(
+          "GET /stream/selkies/c1/websockets HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      let out = "";
+      sock.on("data", (d) => { out += d.toString("utf8"); });
+      sock.on("end", () => resolve(out));
+      sock.on("error", reject);
+    });
+    assert.match(rawRes, /^HTTP\/1\.1 503 Service Unavailable\r\n/i);
+    assert.match(rawRes, /Retry-After:\s*2/i);
+    assert.match(rawRes, /Cache-Control:\s*no-store/i);
+  } finally {
+    await new Promise<void>((r) => prepServer.close(() => r()));
+  }
+
+  // 2) pending overflow -> closes client socket with 1009
+  const stalledSockets = new Set<net.Socket>();
+  const stalledUpstream = net.createServer((sock) => {
+    stalledSockets.add(sock);
+    sock.on("close", () => stalledSockets.delete(sock));
+    // Hold TCP open without completing WS handshake so upstreamWs stays CONNECTING.
+  });
+  await new Promise<void>((r) => stalledUpstream.listen(0, "127.0.0.1", () => r()));
+  const stalledPort = (stalledUpstream.address() as { port: number }).port;
+  const overflowServer = http.createServer();
+  const overflowUpgrade = createSelkiesWsUpgradeHandler({
+    resolveEndpoint: () => ({ host: "127.0.0.1", port: stalledPort, basePath: "/stream/selkies/c1" }),
+    ensureEndpoint: async () => null,
+    getEndpointState: () => "ready",
+  });
+  overflowServer.on("upgrade", (req, socket, head) => {
+    overflowUpgrade(req, socket, head, new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+  });
+  await new Promise<void>((r) => overflowServer.listen(0, "127.0.0.1", () => r()));
+  const overflowPort = (overflowServer.address() as { port: number }).port;
+  try {
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const client = new WebSocket(`ws://127.0.0.1:${overflowPort}/stream/selkies/c1/websockets`);
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for 1009 close")), 5_000);
+      client.on("open", () => {
+        for (let i = 0; i < 260; i += 1) {
+          if (client.readyState === WebSocket.OPEN) client.send("m");
+        }
+      });
+      client.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      client.on("error", () => {});
+    });
+    assert.equal(closeCode, 1009);
+  } finally {
+    for (const s of stalledSockets) s.destroy();
+    await new Promise<void>((r) => overflowServer.close(() => r()));
+    await new Promise<void>((r) => stalledUpstream.close(() => r()));
+  }
+
+  // 3) invalid upstream close code 1015 frame -> client socket closes cleanly as 1011
+  const rawCloseUpstream = net.createServer((sock) => {
+    let buf = "";
+    sock.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      if (!buf.includes("\r\n\r\n")) return;
+      const keyMatch = /sec-websocket-key:\s*([^\r\n]+)/i.exec(buf);
+      if (!keyMatch) return;
+      const accept = createHash("sha1")
+        .update(`${keyMatch[1]!.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      sock.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      // Unmasked server close frame with reserved code 1015 (0x03f7).
+      setTimeout(() => sock.write(Buffer.from([0x88, 0x02, 0x03, 0xf7])), 20);
+    });
+  });
+  await new Promise<void>((r) => rawCloseUpstream.listen(0, "127.0.0.1", () => r()));
+  const rawClosePort = (rawCloseUpstream.address() as { port: number }).port;
+  const closeProxyServer = http.createServer();
+  const closeUpgrade = createSelkiesWsUpgradeHandler({
+    resolveEndpoint: () => ({ host: "127.0.0.1", port: rawClosePort, basePath: "/stream/selkies/c1" }),
+    ensureEndpoint: async () => null,
+    getEndpointState: () => "ready",
+  });
+  closeProxyServer.on("upgrade", (req, socket, head) => {
+    closeUpgrade(req, socket, head, new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+  });
+  await new Promise<void>((r) => closeProxyServer.listen(0, "127.0.0.1", () => r()));
+  const closeProxyPort = (closeProxyServer.address() as { port: number }).port;
+  try {
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const client = new WebSocket(`ws://127.0.0.1:${closeProxyPort}/stream/selkies/c1/websockets`);
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for close after upstream 1015")), 5_000);
+      client.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      client.on("error", () => {});
+    });
+    assert.equal(closeCode, 1011);
+  } finally {
+    await new Promise<void>((r) => closeProxyServer.close(() => r()));
+    await new Promise<void>((r) => rawCloseUpstream.close(() => r()));
+  }
 });

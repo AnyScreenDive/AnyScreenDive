@@ -282,6 +282,63 @@ function readProcFlag(filePath: string): string | null {
   }
 }
 
+export function hasExactSelkiesSubfolderArg(command: string, deviceId: string): boolean {
+  const subfolderArg = `--subfolder=/stream/selkies/${encodeURIComponent(deviceId)}`;
+  const escaped = subfolderArg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(command);
+}
+
+const SENSITIVE_ENV_KEY_RE =
+  /(^|_)(TOKEN|API_KEY|APIKEY|SECRET|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_KEY|AUTH_KEY|ACCESS_KEY|SESSION_KEY)($|_)/i;
+
+/** Removes Core/admin/credential env vars before spawning Chrome or Selkies. */
+export function stripSensitiveEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (key.startsWith("ANYSCREENDIVE_")) continue;
+    if (SENSITIVE_ENV_KEY_RE.test(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+export async function safeRemoveOwnedDir(dirPath: string): Promise<void> {
+  try {
+    const st = await fs.lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return;
+    if (typeof process.geteuid === "function" && st.uid !== process.geteuid()) return;
+    await fs.rm(dirPath, { recursive: true, force: true });
+  } catch {}
+}
+
+export async function killVerifiedProcess(row: ProcessRow, platform: NodeJS.Platform = process.platform): Promise<void> {
+  const useGroup = platform !== "win32" && row.pgid === row.pid && row.pid > 1;
+  const target = useGroup ? -row.pid : row.pid;
+  const send = (sig: NodeJS.Signals): boolean => {
+    try {
+      process.kill(target, sig);
+      return true;
+    } catch {
+      if (useGroup) {
+        try {
+          process.kill(row.pid, sig);
+          return true;
+        } catch {}
+      }
+      return false;
+    }
+  };
+  if (!send(platform === "win32" ? "SIGKILL" : "SIGTERM")) return;
+  if (platform !== "win32") {
+    await waitUntilDead(() => isPidAlive(target) || isPidAlive(row.pid), 1_500, 40);
+    if (isPidAlive(target) || isPidAlive(row.pid)) {
+      send("SIGKILL");
+      await waitUntilDead(() => isPidAlive(target) || isPidAlive(row.pid), 250, 30);
+    }
+  }
+}
+
 export async function cleanupPersistedChromeRuntime(
   deviceId: string,
   userDataDir: string,
@@ -289,37 +346,29 @@ export async function cleanupPersistedChromeRuntime(
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
   if (!runtime) return;
-  const procs = await listSystemProcesses(platform);
-  if (!procs) return;
-  const safeKillPid = async (pid: number) => {
-    try {
-      process.kill(pid, platform === "win32" ? "SIGKILL" : "SIGTERM");
-    } catch {
-      return;
-    }
-    if (platform !== "win32") {
-      await waitUntilDead(() => isPidAlive(pid), 1_500, 40);
-      if (isPidAlive(pid)) {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-        await waitUntilDead(() => isPidAlive(pid), 250, 30);
+  try {
+    const procs = await listSystemProcesses(platform);
+    if (!procs) return;
+    if (runtime.pid > 1) {
+      const chromeRow = procs.find((r) => r.pid === runtime.pid);
+      if (chromeRow && hasExactUserDataDirArg(chromeRow.command, userDataDir)) {
+        await killVerifiedProcess(chromeRow, platform);
       }
     }
-  };
-  if (runtime.pid > 1) {
-    const chromeRow = procs.find((r) => r.pid === runtime.pid);
-    if (chromeRow && hasExactUserDataDirArg(chromeRow.command, userDataDir)) {
-      await safeKillPid(runtime.pid);
+    if (runtime.selkiesPid && runtime.selkiesPid > 1) {
+      const selkiesRow = procs.find((r) => r.pid === runtime.selkiesPid);
+      if (
+        selkiesRow &&
+        selkiesRow.command.includes("selkies") &&
+        hasExactSelkiesSubfolderArg(selkiesRow.command, deviceId)
+      ) {
+        await killVerifiedProcess(selkiesRow, platform);
+      }
     }
-  }
-  if (runtime.selkiesPid && runtime.selkiesPid > 1) {
-    const subfolderArg = `--subfolder=/stream/selkies/${encodeURIComponent(deviceId)}`;
-    const selkiesRow = procs.find((r) => r.pid === runtime.selkiesPid);
-    if (selkiesRow && selkiesRow.command.includes("selkies") && selkiesRow.command.includes(subfolderArg)) {
-      await safeKillPid(runtime.selkiesPid);
+  } finally {
+    if (runtime.xdgRuntimeDir) {
+      await safeRemoveOwnedDir(runtime.xdgRuntimeDir);
     }
-  }
-  if (runtime.xdgRuntimeDir) {
-    await fs.rm(runtime.xdgRuntimeDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -393,4 +442,91 @@ export function buildManagedChromeLaunchArgs(opts: {
     ...(sandbox.disable ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
     initialUrl,
   ];
+}
+
+export async function spawnManagedChromeProcess(opts: {
+  readonly browserPath: string;
+  readonly userDataDir: string;
+  readonly profileDirectory?: string;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly headless?: boolean;
+  readonly wayland?: { readonly xdgRuntimeDir: string; readonly waylandDisplay: string } | null;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+  readonly logger?: { warn(msg: string): void };
+  readonly onSpawned?: (proc: ManagedSubprocess) => void;
+}): Promise<{ pid: number; cdpPort: number; proc: ManagedSubprocess }> {
+  const useWayland = Boolean(opts.wayland);
+  const args = buildManagedChromeLaunchArgs({
+    userDataDir: opts.userDataDir,
+    profileDirectory: opts.profileDirectory,
+    viewportWidth: opts.viewportWidth,
+    viewportHeight: opts.viewportHeight,
+    headless: useWayland ? false : opts.headless,
+    waylandKiosk: useWayland,
+    logger: opts.logger,
+    initialUrl: "about:blank",
+  });
+  const proc = execa(opts.browserPath, args, {
+    stdio: "ignore",
+    detached: process.platform !== "win32",
+    reject: false,
+    cleanup: false,
+    extendEnv: false,
+    env: {
+      ...stripSensitiveEnv(process.env),
+      ...(opts.wayland
+        ? {
+            XDG_RUNTIME_DIR: opts.wayland.xdgRuntimeDir,
+            WAYLAND_DISPLAY: opts.wayland.waylandDisplay,
+            XCURSOR_THEME: "Adwaita",
+            XCURSOR_SIZE: "48",
+          }
+        : {}),
+    },
+  });
+  const sub: ManagedSubprocess = proc;
+  opts.onSpawned?.(sub);
+  let spawnError: Error | null = null;
+  let exited = false;
+  void proc.then(
+    (res) => {
+      exited = true;
+      if (res.failed && res.isCanceled === false && !res.exitCode && res.cause instanceof Error) {
+        spawnError = res.cause;
+      }
+    },
+    (err) => {
+      spawnError = err instanceof Error ? err : new Error(String(err));
+      exited = true;
+    },
+  );
+
+  const portFile = path.join(opts.userDataDir, "DevToolsActivePort");
+  const deadline = Date.now() + Math.max(3_000, opts.timeoutMs);
+  while (Date.now() < deadline) {
+    if (opts.signal.aborted) {
+      await terminateChildTreeAsync(sub, process.platform, 1_500);
+      throw new Error("Chrome launch aborted");
+    }
+    if (spawnError) throw spawnError;
+    if (exited) throw new Error(`Chrome exited before exposing DevToolsActivePort (${opts.browserPath})`);
+    try {
+      const port = Number((await fs.readFile(portFile, "utf8")).split(/\r?\n/)[0]?.trim());
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        await withCdpTimeout(CDP.Version({ host: "127.0.0.1", port }), 1_500, "CDP.Version");
+        return { pid: proc.pid ?? 0, cdpPort: port, proc: sub };
+      }
+    } catch {}
+    await new Promise<void>((resolve) => {
+      if (opts.signal.aborted) return resolve();
+      const onAbort = () => { clearTimeout(t); resolve(); };
+      const t = setTimeout(() => { opts.signal.removeEventListener("abort", onAbort); resolve(); }, 100);
+      t.unref?.();
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  await terminateChildTreeAsync(sub, process.platform, 1_500);
+  throw new Error(`Timed out waiting for Chrome DevToolsActivePort after ${opts.timeoutMs}ms`);
 }

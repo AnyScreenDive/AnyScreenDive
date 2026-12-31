@@ -17,7 +17,7 @@ export interface MacSelectOption {
   readonly disabled?: boolean;
 }
 export interface MacSelectProps {
-  readonly value: string;
+  readonly value: string | null;
   readonly onValueChange: (value: string) => void;
   readonly options: readonly MacSelectOption[];
   readonly ariaLabel?: string;
@@ -59,7 +59,7 @@ export function MacSelect({
         aria-label={ariaLabel}
         title={title ?? activeOption?.label ?? placeholder ?? ariaLabel}
         data-session-select={dataSessionSelect ? "true" : undefined}
-        data-value={value}
+        data-value={value ?? ""}
       >
         <Select.Value className="flex-1 min-w-0 truncate text-left" placeholder={placeholder}>
           {(sel: string | null) => options.find((o) => o.value === (sel ?? ""))?.label ?? placeholder ?? sel ?? ""}

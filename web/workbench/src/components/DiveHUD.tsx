@@ -36,8 +36,8 @@ export function DiveHUD({ intentText, actionText, isActive, startedAtMs, maxWidt
   const stopLabel = t("viewport.stopAutomation", "Stop AI control");
   return (
     <div
-      className="inline-flex items-center gap-[7px] h-[30px] max-w-full min-w-0 px-1.5 rounded-full text-white overflow-hidden select-none bg-[#181a20]/90 border-[0.65px] border-white/16 shadow-[inset_0_0.5px_0_rgba(255,255,255,0.18),0_4px_14px_rgba(0,0,0,0.28)]"
-      style={{ backdropFilter: "blur(18px) saturate(180%)", WebkitBackdropFilter: "blur(18px) saturate(180%)", maxWidth }}
+      className="wb-dive-hud inline-flex items-center gap-[7px] h-[30px] max-w-full min-w-0 px-1.5 rounded-full text-white overflow-hidden select-none bg-[#181a20]/90 border-[0.65px] border-white/16 shadow-[inset_0_0.5px_0_rgba(255,255,255,0.18),0_4px_14px_rgba(0,0,0,0.28)]"
+      style={{ maxWidth }}
       role="status"
       aria-live="polite"
       title={act ? `${intentText} · ${act}` : intentText}

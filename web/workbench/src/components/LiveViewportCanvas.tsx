@@ -329,7 +329,6 @@ export function LiveViewportCanvas({
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const logicalW = device.capabilities.logicalWidth || telemetry.width || device.capabilities.nativeWidth || rect.width;
-    const logicalH = device.capabilities.logicalHeight || telemetry.height || device.capabilities.nativeHeight || rect.height;
     const fw = telemetry.width || device.capabilities.nativeWidth || rect.width;
     const fh = telemetry.height || device.capabilities.nativeHeight || rect.height;
     const mapped = mapClientPointToNormalized(e.clientX, e.clientY, rect, fw, fh, true);
@@ -349,7 +348,6 @@ export function LiveViewportCanvas({
       deltaY: (prev?.deltaY ?? 0) + dy,
       isMouse: supportsMouse || isDirtyRect,
     };
-    void logicalH;
     scheduleInputFlush();
   };
 
@@ -554,7 +552,7 @@ export function LiveViewportCanvas({
         return (
           <MacSelect
             compact
-            value={currentSizeValue}
+            value={currentSizeValue || null}
             onValueChange={(preset) => {
               if (preset !== currentSizeValue) void handleResizePreset(preset);
             }}

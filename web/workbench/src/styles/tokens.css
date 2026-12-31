@@ -19,6 +19,7 @@
     --wb-surface-scrim: rgba(0, 0, 0, 0.28);
     --wb-separator: rgba(0, 0, 0, 0.085);
     --wb-card-border-bottom: rgba(0, 0, 0, 0.1);
+    --wb-traffic-border: rgba(0, 0, 0, 0.1);
     --wb-card-specular: rgba(255, 255, 255, 0.85);
     --wb-pill-border: rgba(0, 0, 0, 0.11);
     --wb-pill-border-hover: rgba(0, 0, 0, 0.17);
@@ -70,6 +71,7 @@
     --wb-surface-scrim: rgba(0, 0, 0, 0.56);
     --wb-separator: rgba(255, 255, 255, 0.11);
     --wb-card-border-bottom: rgba(255, 255, 255, 0.06);
+    --wb-traffic-border: rgba(255, 255, 255, 0.15);
     --wb-card-specular: rgba(255, 255, 255, 0.1);
     --wb-pill-border: rgba(255, 255, 255, 0.13);
     --wb-pill-border-hover: rgba(255, 255, 255, 0.21);
@@ -112,11 +114,13 @@
       --wb-separator: rgba(0, 0, 0, 0.24);
       --wb-pill-border: rgba(0, 0, 0, 0.28);
       --wb-text-secondary: rgba(29, 29, 31, 0.82);
+      --wb-text-tertiary: rgba(29, 29, 31, 0.64);
     }
     html[data-theme="dark"] {
       --wb-separator: rgba(255, 255, 255, 0.28);
       --wb-pill-border: rgba(255, 255, 255, 0.34);
       --wb-text-secondary: rgba(245, 245, 247, 0.86);
+      --wb-text-tertiary: rgba(245, 245, 247, 0.68);
     }
   }
 }

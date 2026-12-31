@@ -457,7 +457,7 @@ export class BrowserInstanceStore {
       await fs.unlink(file).catch(() => {});
       return;
     }
-    await fs.mkdir(path.dirname(file), { recursive: true });
+    if (!existsSync(path.dirname(file))) return;
     await writeFileAtomic(file, JSON.stringify(runtime, null, 2), { encoding: "utf8", mode: 0o600 });
   }
 

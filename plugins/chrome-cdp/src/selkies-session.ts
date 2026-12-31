@@ -6,7 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { execa } from "execa";
 import { abortableDelay } from "./cdp-targets.ts";
-import { terminateChildTreeAsync, type ManagedSubprocess } from "./process-safety.ts";
+import { clampViewportSize } from "./input-map.ts";
+import {
+  hasExactSelkiesSubfolderArg,
+  killVerifiedProcess,
+  listSystemProcesses,
+  stripSensitiveEnv,
+  terminateChildTreeAsync,
+  type ManagedSubprocess,
+} from "./process-safety.ts";
 import { ensureSelkiesBinary } from "./selkies-runtime.ts";
 
 export interface SelkiesWaylandHandle {
@@ -27,15 +35,15 @@ export class SelkiesFramePump {
   private dirty = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly intervalMs: number;
-  private readonly capture: () => Promise<{ buf: Uint8Array; width: number; height: number } | null>;
+  private readonly capture: () => Promise<{ buf: Uint8Array; width: number; height: number; generation?: number } | null>;
   private readonly onSession: () => void;
-  private readonly onFrame: (buf: Uint8Array, dims: { width: number; height: number }) => void;
+  private readonly onFrame: (buf: Uint8Array, dims: { width: number; height: number; generation?: number }) => void;
 
   constructor(opts: {
     readonly intervalMs?: number;
-    readonly capture: () => Promise<{ buf: Uint8Array; width: number; height: number } | null>;
+    readonly capture: () => Promise<{ buf: Uint8Array; width: number; height: number; generation?: number } | null>;
     readonly onSession: () => void;
-    readonly onFrame: (buf: Uint8Array, dims: { width: number; height: number }) => void;
+    readonly onFrame: (buf: Uint8Array, dims: { width: number; height: number; generation?: number }) => void;
   }) {
     this.intervalMs = Math.max(80, opts.intervalMs ?? 220);
     this.capture = opts.capture;
@@ -80,7 +88,13 @@ export class SelkiesFramePump {
     this.dirty = false;
     try {
       const frame = await this.capture();
-      if (this.running && frame) this.onFrame(frame.buf, { width: frame.width, height: frame.height });
+      if (this.running && frame) {
+        this.onFrame(frame.buf, {
+          width: frame.width,
+          height: frame.height,
+          ...(frame.generation !== undefined ? { generation: frame.generation } : {}),
+        });
+      }
     } catch {
       // Transient CDP screenshot errors retry on the next interval.
     } finally {
@@ -101,7 +115,7 @@ export class SelkiesFramePump {
   }
 }
 
-async function runSelkiesResize(
+export async function runSelkiesResize(
   binaryPath: string | undefined,
   xdgRuntimeDir: string,
   waylandDisplay: string,
@@ -111,10 +125,28 @@ async function runSelkiesResize(
   if (!binaryPath) return false;
   const res = await execa(binaryPath, ["resize", `${Math.round(width)}x${Math.round(height)}`], {
     env: { ...buildSelkiesEnv(xdgRuntimeDir), WAYLAND_DISPLAY: waylandDisplay },
+    extendEnv: false,
     reject: false,
     timeout: 4_000,
   });
   return res.exitCode === 0 && res.stdout.trim() !== "None";
+}
+
+export async function runSelkiesResizeWithRetry(
+  resizeFn: () => Promise<boolean>,
+  opts: { readonly retryWindowMs?: number; readonly backoffMs?: number; readonly signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const retryWindowMs = Math.max(0, opts.retryWindowMs ?? 4_000);
+  const backoffMs = Math.max(20, opts.backoffMs ?? 200);
+  const deadline = Date.now() + retryWindowMs;
+  while (true) {
+    if (opts.signal?.aborted) return false;
+    const ok = await resizeFn().catch(() => false);
+    if (ok) return true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || opts.signal?.aborted) return false;
+    await abortableDelay(Math.min(backoffMs, remaining), opts.signal);
+  }
 }
 
 export function buildSelkiesBasePath(deviceId: string): string {
@@ -131,7 +163,46 @@ export function resolveSelkiesXdgRuntimeDir(userDataDir: string, deviceId: strin
     return preferred;
   }
   const tag = createHash("sha256").update(`${deviceId}:${userDataDir}`).digest("hex").slice(0, 10);
-  return path.join(os.tmpdir(), `asd-sk-${tag}`);
+  const fallback = path.join(os.tmpdir(), `asd-sk-${tag}`);
+  if (Buffer.byteLength(path.join(fallback, `wayland-${socketIndex}`), "utf8") <= 107) {
+    return fallback;
+  }
+  const shortTmp = path.join("/tmp", `asd-sk-${tag}`);
+  if (Buffer.byteLength(path.join(shortTmp, `wayland-${socketIndex}`), "utf8") <= 107) {
+    return shortTmp;
+  }
+  throw new Error(`Selkies XDG_RUNTIME_DIR socket path exceeds 107-byte SUN_LEN limit (${deviceId})`);
+}
+
+export async function isOwnedNonSymlinkDir(dirPath: string): Promise<boolean> {
+  try {
+    const st = await fs.lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (typeof process.geteuid === "function" && st.uid !== process.geteuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function prepareSelkiesXdgRuntimeDir(xdgRuntimeDir: string): Promise<void> {
+  try {
+    const st = await fs.lstat(xdgRuntimeDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing to use non-directory or symlink XDG_RUNTIME_DIR: ${xdgRuntimeDir}`);
+    }
+    if (typeof process.geteuid === "function" && st.uid !== process.geteuid()) {
+      throw new Error(`Refusing to use XDG_RUNTIME_DIR owned by another user: ${xdgRuntimeDir}`);
+    }
+    await fs.rm(xdgRuntimeDir, { recursive: true, force: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+  await fs.mkdir(xdgRuntimeDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(xdgRuntimeDir, 0o700);
+  if (!(await isOwnedNonSymlinkDir(xdgRuntimeDir))) {
+    throw new Error(`Selkies XDG_RUNTIME_DIR validation failed: ${xdgRuntimeDir}`);
+  }
 }
 
 export function buildSelkiesLaunchArgs(opts: {
@@ -183,7 +254,7 @@ export function buildSelkiesLaunchArgs(opts: {
 
 export function buildSelkiesEnv(xdgRuntimeDir: string, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return {
-    ...baseEnv,
+    ...stripSensitiveEnv(baseEnv),
     XDG_RUNTIME_DIR: xdgRuntimeDir,
     XCURSOR_THEME: "Adwaita",
     XCURSOR_SIZE: "48",
@@ -210,11 +281,15 @@ export function createReattachedSelkiesHandle(opts: {
     resize: (w, h) => runSelkiesResize(opts.binaryPath, opts.xdgRuntimeDir, waylandDisplay, w, h),
     stop: async () => {
       if (pid > 1) {
-        try { process.kill(pid, "SIGTERM"); } catch {}
-        await abortableDelay(300);
-        try { process.kill(pid, "SIGKILL"); } catch {}
+        const procs = await listSystemProcesses("linux");
+        const row = procs?.find((r) => r.pid === pid);
+        if (row && row.command.includes("selkies") && hasExactSelkiesSubfolderArg(row.command, opts.deviceId)) {
+          await killVerifiedProcess(row, "linux");
+        }
       }
-      await fs.rm(opts.xdgRuntimeDir, { recursive: true, force: true }).catch(() => {});
+      if (await isOwnedNonSymlinkDir(opts.xdgRuntimeDir)) {
+        await fs.rm(opts.xdgRuntimeDir, { recursive: true, force: true }).catch(() => {});
+      }
     },
   };
 }
@@ -235,14 +310,34 @@ export async function allocateLoopbackPort(): Promise<number> {
   });
 }
 
-async function probeSelkiesHttp(port: number, basePath: string): Promise<boolean> {
+export async function probeSelkiesHttp(port: number, basePath: string): Promise<boolean> {
   const url = `http://127.0.0.1:${port}${basePath}/`;
   try {
     const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(1_000) });
-    return res.status < 500;
+    await res.body?.cancel().catch(() => {});
+    return res.status < 400;
   } catch {
     return false;
   }
+}
+
+function raceCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(new Error("Selkies launch aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => {});
+      reject(new Error("Selkies launch aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
+      (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
 }
 
 export async function tryStartSelkiesWayland(opts: {
@@ -251,16 +346,19 @@ export async function tryStartSelkiesWayland(opts: {
   readonly userDataDir: string;
   readonly width: number;
   readonly height: number;
-  readonly logger: { info(msg: string): void; warn(msg: string): void };
+  readonly logger: { info(msg: string): void; warn(msg: string): void; error?(msg: string): void };
   readonly signal?: AbortSignal;
 }): Promise<SelkiesWaylandHandle | null> {
   try {
-    const binPath = await ensureSelkiesBinary({
-      dataDir: opts.pluginDataDir,
-      logger: opts.logger,
-      signal: opts.signal,
-    });
-    if (!binPath) return null;
+    // Do NOT pass per-device AbortSignal into the shared inflight install task.
+    const binPath = await raceCallerAbort(
+      ensureSelkiesBinary({
+        dataDir: opts.pluginDataDir,
+        logger: opts.logger,
+      }),
+      opts.signal,
+    );
+    if (!binPath || opts.signal?.aborted) return null;
     return await spawnSelkiesWayland({
       binaryPath: binPath,
       deviceId: opts.deviceId,
@@ -292,14 +390,13 @@ export async function spawnSelkiesWayland(opts: {
   const xdgRuntimeDir = resolveSelkiesXdgRuntimeDir(opts.userDataDir, opts.deviceId, socketIndex);
   const waylandDisplay = `wayland-${socketIndex}`;
   const waylandSocket = path.join(xdgRuntimeDir, waylandDisplay);
-  await fs.rm(xdgRuntimeDir, { recursive: true, force: true }).catch(() => {});
-  await fs.mkdir(xdgRuntimeDir, { recursive: true, mode: 0o700 });
-  await fs.chmod(xdgRuntimeDir, 0o700).catch(() => {});
+  await prepareSelkiesXdgRuntimeDir(xdgRuntimeDir);
 
   const port = await allocateLoopbackPort();
   const args = buildSelkiesLaunchArgs({ port, basePath, width: opts.width, height: opts.height, socketIndex });
   const proc = execa(opts.binaryPath, args, {
     env: buildSelkiesEnv(xdgRuntimeDir),
+    extendEnv: false,
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
     reject: false,
@@ -318,7 +415,9 @@ export async function spawnSelkiesWayland(opts: {
 
   const stop = async () => {
     await terminateChildTreeAsync(proc, "linux", 2_000).catch(() => {});
-    await fs.rm(xdgRuntimeDir, { recursive: true, force: true }).catch(() => {});
+    if (await isOwnedNonSymlinkDir(xdgRuntimeDir)) {
+      await fs.rm(xdgRuntimeDir, { recursive: true, force: true }).catch(() => {});
+    }
   };
 
   const deadline = Date.now() + Math.max(5_000, opts.timeoutMs ?? 15_000);
@@ -332,10 +431,14 @@ export async function spawnSelkiesWayland(opts: {
       throw new Error(`Selkies exited prematurely: ${logTail.trim() || "no output"}`);
     }
     if (existsSync(waylandSocket) && (await probeSelkiesHttp(port, basePath))) {
-      const initW = Math.max(640, Math.round(opts.width ?? 1920));
-      const initH = Math.max(360, Math.round(opts.height ?? 1080));
+      const clamped = clampViewportSize(opts.width ?? 1920, opts.height ?? 1080);
+      const initW = clamped.width & ~1;
+      const initH = clamped.height & ~1;
       if (initW !== 1920 || initH !== 1080) {
-        const ok = await runSelkiesResize(opts.binaryPath, xdgRuntimeDir, waylandDisplay, initW, initH).catch(() => false);
+        const ok = await runSelkiesResizeWithRetry(
+          () => runSelkiesResize(opts.binaryPath, xdgRuntimeDir, waylandDisplay, initW, initH),
+          { retryWindowMs: 3_000, backoffMs: 200, signal: opts.signal },
+        );
         if (!ok) opts.logger.warn(`Initial Selkies resize ${initW}x${initH} returned non-zero for ${opts.deviceId}`);
       }
       opts.logger.info(`Started Selkies Wayland for ${opts.deviceId} on 127.0.0.1:${port}${basePath}/ (${waylandDisplay}, ${initW}x${initH})`);

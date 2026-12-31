@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   Camera,
@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { buildStreamWsUrl } from "../lib/routes.ts";
+import { coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import type { MediaTelemetry, NavigationMeta } from "../workers/media-worker.ts";
 import { LiveStatusDot } from "./BrandLogo.tsx";
@@ -24,9 +24,13 @@ import {
   VisualCueOverlay,
   useFittedFrameBox,
   type LiveViewportHandle,
-  type ViewportVisualCue,
 } from "./LiveViewportCanvas.tsx";
 import { MacSelect } from "./ui/MacPrimitives.tsx";
+import {
+  sanitizeLiveViewError,
+  syncSelkiesResolution,
+  useSelkiesLiveView,
+} from "./useSelkiesLiveView.ts";
 
 function base64ToBlob(b64: string, mimeType: string): Blob {
   const bin = atob(b64);
@@ -43,6 +47,9 @@ export interface BrowserStageCardProps {
   readonly urlDraft: string;
   readonly navState?: NavigationMeta | null;
   readonly onDismissNavError?: () => void;
+  readonly onUrlFocusChange?: (focused: boolean) => void;
+  readonly onRefreshDevices?: () => void;
+  readonly resizingPreset?: boolean;
   readonly isWideCanvas: boolean;
   readonly isAIActive: boolean;
   readonly diveHUD?: ReactNode;
@@ -56,37 +63,11 @@ export interface BrowserStageCardProps {
   readonly onOpenDevTools?: () => void;
 }
 
-const ICON_BTN =
-  "appearance-none w-[26px] h-[26px] inline-flex items-center justify-center border-0 rounded-md bg-transparent text-wb-muted hover:text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color,color] duration-150 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed";
+const ICON_BTN_BASE =
+  "appearance-none w-[26px] h-[26px] items-center justify-center border-0 rounded-md bg-transparent text-wb-muted hover:text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color,color] duration-150 cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed";
+const ICON_BTN = `inline-flex ${ICON_BTN_BASE}`;
 
 const CHROME_HEADERS_H = 78;
-
-function syncSelkiesResolution(
-  liveViewPath: string,
-  width: number,
-  height: number,
-  iframe?: HTMLIFrameElement | null,
-): void {
-  const evenW = Math.max(2, Math.round(width / 2) * 2);
-  const evenH = Math.max(2, Math.round(height / 2) * 2);
-  try {
-    const resolved = new URL(liveViewPath, window.location.origin);
-    const prefix = `${resolved.origin}${resolved.pathname}`.replace(/[^a-zA-Z0-9._-]/g, "_");
-    window.localStorage.setItem(`${prefix}_manual_resolution`, "true");
-    window.localStorage.setItem(`${prefix}_manual_width`, String(evenW));
-    window.localStorage.setItem(`${prefix}_manual_height`, String(evenH));
-  } catch {
-    // Ignore storage quota or private-mode restrictions.
-  }
-  try {
-    iframe?.contentWindow?.postMessage(
-      { type: "setManualResolution", width: evenW, height: evenH },
-      window.location.origin,
-    );
-  } catch {
-    // Ignore if iframe is not ready yet.
-  }
-}
 
 export function BrowserStageCard(p: BrowserStageCardProps) {
   const { t } = useTranslation();
@@ -97,147 +78,29 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
   const [capturing, setCapturing] = useState(false);
   const [isUrlFocused, setIsUrlFocused] = useState(false);
-  const [liveConnected, setLiveConnected] = useState(false);
-  const [cues, setCues] = useState<ViewportVisualCue[]>([]);
-  const cueSeqRef = useRef(0);
-  const onGenRef = useRef(p.onGeneration);
-  onGenRef.current = p.onGeneration;
 
   const liveViewPath =
     typeof p.device.meta?.liveViewPath === "string" && p.device.meta.liveViewPath.trim()
       ? p.device.meta.liveViewPath.trim()
       : null;
   const metaLiveState = typeof p.device.meta?.liveViewState === "string" ? p.device.meta.liveViewState : null;
-  const [livePreparing, setLivePreparing] = useState(metaLiveState === "preparing");
-  const [iframeEpoch, setIframeEpoch] = useState(0);
+  const sanitizedLiveError = sanitizeLiveViewError(p.device.meta?.liveViewError);
 
-  useEffect(() => {
-    setLivePreparing(metaLiveState === "preparing");
-  }, [metaLiveState, liveViewPath]);
+  const { viewState, iframeEpoch, liveConnected, cues, retryProbe } = useSelkiesLiveView({
+    pluginId: p.device.pluginId,
+    deviceId: p.device.id,
+    liveViewPath,
+    metaLiveState,
+    onGeneration: p.onGeneration,
+    onRefreshDevices: p.onRefreshDevices,
+  });
 
-  useEffect(() => {
-    if (!liveViewPath || !livePreparing) return;
-    let cancelled = false;
-    let timer: number | null = null;
-    const probe = async () => {
-      try {
-        const res = await fetch(liveViewPath, { credentials: "same-origin" });
-        if (cancelled) return;
-        if (res.ok) {
-          setLivePreparing(false);
-          setIframeEpoch((n) => n + 1);
-          return;
-        }
-        if (res.status !== 503) {
-          setLivePreparing(false);
-          return;
-        }
-      } catch {
-        // Retry cleanly on next tick while runtime finishes preparing.
-      }
-      if (!cancelled) timer = window.setTimeout(() => void probe(), 2_000);
-    };
-    timer = window.setTimeout(() => void probe(), 800);
-    return () => {
-      cancelled = true;
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [liveViewPath, livePreparing]);
-
-  useEffect(() => {
-    if (!liveViewPath) {
-      setLiveConnected(false);
-      setCues([]);
-      return;
-    }
-    let closed = false;
-    let retryDelayMs = 1_000;
-    let reconnectTimer: number | null = null;
-    let ws: WebSocket | null = null;
-    const cueTimers = new Set<number>();
-
-    const connect = () => {
-      if (closed) return;
-      const socket = new WebSocket(`${buildStreamWsUrl(p.device.pluginId, p.device.id)}?mode=control`);
-      ws = socket;
-      socket.addEventListener("open", () => {
-        if (closed || ws !== socket) return;
-        retryDelayMs = 1_000;
-        setLiveConnected(true);
-      });
-      socket.addEventListener("close", () => {
-        if (ws === socket) ws = null;
-        if (closed) return;
-        setLiveConnected(false);
-        const delay = retryDelayMs;
-        retryDelayMs = Math.min(4_000, retryDelayMs * 2);
-        reconnectTimer = window.setTimeout(() => {
-          reconnectTimer = null;
-          connect();
-        }, delay);
-      });
-      socket.addEventListener("message", (ev) => {
-        if (closed || typeof ev.data !== "string") return;
-        try {
-          const msg = JSON.parse(ev.data) as Record<string, unknown>;
-          if (msg.type === "generation" && typeof msg.generation === "number") {
-            onGenRef.current?.(
-              msg.generation,
-              typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
-              {
-                ...(typeof msg.navigatingUrl === "string" ? { navigatingUrl: msg.navigatingUrl } : {}),
-                ...(msg.navigationState === "loading" || msg.navigationState === "idle" || msg.navigationState === "failed"
-                  ? { navigationState: msg.navigationState }
-                  : {}),
-                ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
-              },
-            );
-          } else if (
-            msg.type === "visual_cue" &&
-            (msg.kind === "tap" || msg.kind === "swipe") &&
-            typeof msg.nx === "number" &&
-            typeof msg.ny === "number"
-          ) {
-            cueSeqRef.current += 1;
-            const id = cueSeqRef.current;
-            setCues((prev) => [
-              ...prev.slice(-5),
-              {
-                id,
-                kind: msg.kind as "tap" | "swipe",
-                x: msg.nx as number,
-                y: msg.ny as number,
-                ...(typeof msg.nx2 === "number" ? { x2: msg.nx2 } : {}),
-                ...(typeof msg.ny2 === "number" ? { y2: msg.ny2 } : {}),
-              },
-            ]);
-            const timer = window.setTimeout(() => {
-              cueTimers.delete(timer);
-              setCues((prev) => prev.filter((item) => item.id !== id));
-            }, msg.kind === "swipe" ? 860 : 720);
-            cueTimers.add(timer);
-          }
-        } catch {
-          // Ignore malformed control payloads.
-        }
-      });
-    };
-
-    connect();
-    return () => {
-      closed = true;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      for (const timer of cueTimers) window.clearTimeout(timer);
-      cueTimers.clear();
-      try { ws?.close(1000, "stage_unmount"); } catch {}
-      ws = null;
-    };
-  }, [liveViewPath, p.device.pluginId, p.device.id]);
+  const isLiveReady = !liveViewPath || viewState === "ready";
   const isNavLoading = p.navState?.navigationState === "loading";
-  const navError = p.navState?.navigationState === "failed" ? p.navState.navigationError || t("viewport.navFailed", "Failed to open page") : null;
+  const navError =
+    p.navState?.navigationState === "failed"
+      ? p.navState.navigationError || t("viewport.navFailed", "Failed to open page")
+      : null;
   const displayedUrl = isUrlFocused
     ? p.urlDraft
     : isNavLoading && p.navState?.navigatingUrl
@@ -274,34 +137,42 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   }, [liveViewPath, logicalW, logicalH]);
 
   const supportsResize = p.device.capabilities.inputs.includes("resize");
-  const connected = liveViewPath ? liveConnected : tel.connected;
+  const connected = liveViewPath ? isLiveReady && liveConnected : tel.connected;
   const trimmedUrl = (p.currentUrl || "").trim();
   const isBlank =
-    !livePreparing && !isNavLoading && connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl === "about:blank";
-  const statusColor = livePreparing ? "var(--wb-accent)" : connected ? "var(--wb-green)" : "var(--wb-orange)";
-  const statusLabel = livePreparing
+    isLiveReady && !isNavLoading && connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl === "about:blank";
+
+  const statusColor = liveViewPath && viewState === "preparing"
+    ? "var(--wb-accent)"
+    : liveViewPath && (viewState === "unavailable" || viewState === "unauthorized")
+      ? "var(--wb-red)"
+      : connected
+        ? "var(--wb-green)"
+        : "var(--wb-orange)";
+
+  const statusLabel = liveViewPath && viewState === "preparing"
     ? t("viewport.preparingRuntimeTitle", "Preparing remote display")
-    : !connected
-      ? t("viewport.connecting", "Connecting")
-      : p.isAIActive
-        ? t("devices.stateLeased", "In use")
-        : t("devices.stateAvailable", "Available");
+    : liveViewPath && viewState === "unauthorized"
+      ? t("viewport.unauthorizedTitle", "Sign in required")
+      : liveViewPath && viewState === "unavailable"
+        ? t("viewport.unavailableTitle", "Remote display unavailable")
+        : !connected
+          ? t("viewport.connectingShort", "Connecting")
+          : p.isAIActive
+            ? t("devices.stateLeased", "In use")
+            : t("devices.stateAvailable", "Available");
 
   const handleCapture = async () => {
     if (capturing) return;
     setCapturing(true);
     try {
       if (liveViewPath) {
-        const res = await fetch(
-          `/api/v1/devices/${encodeURIComponent(p.device.pluginId)}/${encodeURIComponent(p.device.id)}/screenshot`,
-          { credentials: "same-origin" },
-        );
-        if (!res.ok) {
+        try {
+          const data = await coreApi.getDeviceScreenshot(p.device.pluginId, p.device.id);
+          p.onScreenshot(data.dataBase64 ? base64ToBlob(data.dataBase64, data.mimeType ?? "image/jpeg") : null);
+        } catch {
           p.onScreenshot(null);
-          return;
         }
-        const data = (await res.json()) as { dataBase64?: string; mimeType?: string };
-        p.onScreenshot(data.dataBase64 ? base64ToBlob(data.dataBase64, data.mimeType ?? "image/jpeg") : null);
         return;
       }
       if (!handleRef.current) return;
@@ -311,10 +182,16 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
     }
   };
 
+  const glassStyle = {
+    background: "var(--wb-glass-bg)",
+    backdropFilter: "var(--wb-glass-filter)",
+    WebkitBackdropFilter: "var(--wb-glass-filter)",
+  };
+
   return (
     <div ref={stageRef} className="relative w-full h-full flex flex-col items-center justify-center min-h-0 px-3.5 py-3 overflow-hidden bg-wb-canvas">
       <div
-        className={`max-w-full flex flex-col rounded-[11px] overflow-hidden transition-[box-shadow,border-color] duration-200 bg-wb-card ${
+        className={`@container max-w-full flex flex-col rounded-[11px] overflow-hidden transition-[box-shadow,border-color] duration-200 bg-wb-card ${
           p.isAIActive
             ? "border-[0.75px] border-wb-accent/65"
             : "border-[0.5px] border-wb-sep"
@@ -327,24 +204,26 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
         }}
       >
         <div
-          className="min-h-[38px] flex items-center gap-2 px-2.5 py-[5px] shrink-0 border-b-[0.5px] border-wb-sep"
+          className="min-h-[38px] flex items-center gap-1.5 @[360px]:gap-2 px-2 @[360px]:px-2.5 py-[5px] shrink-0 border-b-[0.5px] border-wb-sep"
           style={{
             background: "var(--wb-surface-bar)",
             backdropFilter: "var(--wb-glass-filter)",
             WebkitBackdropFilter: "var(--wb-glass-filter)",
           }}
         >
-          <div className="flex items-center gap-[6px] pr-1 shrink-0" aria-hidden="true">
-            <span className="w-[10px] h-[10px] rounded-full bg-[#ff5f57] border-[0.5px] border-black/10" />
-            <span className="w-[10px] h-[10px] rounded-full bg-[#febc2e] border-[0.5px] border-black/10" />
-            <span className="w-[10px] h-[10px] rounded-full bg-[#28c840] border-[0.5px] border-black/10" />
+          <div className="hidden @[320px]:flex items-center gap-[6px] pr-1 shrink-0" aria-hidden="true">
+            <span className="w-[10px] h-[10px] rounded-full bg-[#ff5f57] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
+            <span className="w-[10px] h-[10px] rounded-full bg-[#febc2e] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
+            <span className="w-[10px] h-[10px] rounded-full bg-[#28c840] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
           </div>
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <LiveStatusDot color={statusColor} isActive={connected} />
             <span className="text-[12.5px] font-semibold truncate min-w-0" title={p.device.name}>
               {p.device.name}
             </span>
-            <span className="text-[11px] whitespace-nowrap shrink-0 text-wb-muted">{statusLabel}</span>
+            <span className="hidden @[420px]:inline text-[11px] whitespace-nowrap shrink-0 text-wb-muted">
+              {statusLabel}
+            </span>
           </div>
           <div className="flex items-center gap-[5px] shrink-0">
             {supportsResize && (() => {
@@ -361,13 +240,14 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               return (
                 <MacSelect
                   compact
-                  value={currentSizeValue}
+                  disabled={!isLiveReady || Boolean(p.resizingPreset)}
+                  value={currentSizeValue || null}
                   onValueChange={(preset) => {
                     if (preset === currentSizeValue) return;
                     const rect = stageRef.current?.getBoundingClientRect();
                     p.onResizePreset(preset, {
-                      width: Math.max(640, (rect?.width ?? 1280) - 28),
-                      height: Math.max(360, (rect?.height ?? 720) - CHROME_HEADERS_H - 28),
+                      width: Math.max(0, (rect?.width ?? 1280) - 28),
+                      height: Math.max(0, (rect?.height ?? 720) - CHROME_HEADERS_H - 28),
                     });
                   }}
                   ariaLabel={t("viewport.resizeLabel", "Resolution")}
@@ -380,7 +260,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
         </div>
 
         <form
-          className="relative h-10 flex items-center gap-1.5 px-2.5 shrink-0 border-b-[0.5px] border-wb-sep overflow-hidden"
+          className="relative h-10 flex items-center gap-1 @[360px]:gap-1.5 px-1.5 @[360px]:px-2.5 shrink-0 border-b-[0.5px] border-wb-sep overflow-hidden"
           style={{
             background: "var(--wb-surface-bar)",
             backdropFilter: "var(--wb-glass-filter)",
@@ -398,33 +278,48 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             </div>
           )}
           <div className="inline-flex items-center gap-0.5 shrink-0">
-            {(
-              [
-                ["back", t("viewport.browserBack", "Back"), !connected, <ChevronLeft key="b" size={13.5} />],
-                ["forward", t("viewport.browserForward", "Forward"), !connected, <ChevronRight key="f" size={13.5} />],
-                ["reload", t("viewport.browserReload", "Reload"), !connected, <RotateCw key="r" size={12} className={isNavLoading ? "animate-spin text-wb-accent" : undefined} />],
-              ] as const
-            ).map(([action, label, disabled, icon]) => (
-              <button
-                key={action}
-                type="button"
-                className={ICON_BTN}
-                disabled={disabled}
-                onClick={() => p.onAction(action)}
-                title={label}
-                aria-label={label}
-              >
-                {icon}
-              </button>
-            ))}
+            <button
+              type="button"
+              className={`hidden @[340px]:inline-flex ${ICON_BTN_BASE}`}
+              disabled={!connected || !isLiveReady}
+              onClick={() => p.onAction("back")}
+              title={t("viewport.browserBack", "Back")}
+              aria-label={t("viewport.browserBack", "Back")}
+            >
+              <ChevronLeft size={13.5} />
+            </button>
+            <button
+              type="button"
+              className={`hidden @[340px]:inline-flex ${ICON_BTN_BASE}`}
+              disabled={!connected || !isLiveReady}
+              onClick={() => p.onAction("forward")}
+              title={t("viewport.browserForward", "Forward")}
+              aria-label={t("viewport.browserForward", "Forward")}
+            >
+              <ChevronRight size={13.5} />
+            </button>
+            <button
+              type="button"
+              className={ICON_BTN}
+              disabled={!connected || !isLiveReady}
+              onClick={() => p.onAction("reload")}
+              title={t("viewport.browserReload", "Reload")}
+              aria-label={t("viewport.browserReload", "Reload")}
+            >
+              <RotateCw size={12} className={isNavLoading ? "animate-spin text-wb-accent" : undefined} />
+            </button>
           </div>
           <div
             className={`flex-1 min-w-0 h-[26px] flex items-center gap-1.5 px-2 rounded-[7px] bg-wb-input border-[0.5px] ${
               navError ? "border-wb-red/70" : isNavLoading ? "border-wb-accent/60" : "border-wb-pill-border"
-            } focus-within:border-wb-accent focus-within:ring-2 focus-within:ring-wb-accent/20 transition-colors duration-150`}
+            } focus-within:border-wb-accent focus-within:ring-2 focus-within:ring-wb-accent/20 transition-colors duration-150 ${
+              !isLiveReady ? "opacity-60" : ""
+            }`}
           >
             <span className="inline-flex items-center shrink-0 text-wb-muted" aria-hidden="true">
-              {!connected && !livePreparing ? (
+              {liveViewPath && (viewState === "unavailable" || viewState === "unauthorized") ? (
+                <AlertCircle size={11} className="text-wb-red" />
+              ) : !connected && isLiveReady ? (
                 <WifiOff size={11} className="text-wb-orange" />
               ) : displayedUrl.startsWith("https://") ? (
                 <Lock size={10.5} className="text-wb-green" />
@@ -434,30 +329,37 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             </span>
             <input
               ref={urlInputRef}
-              className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text"
-              placeholder={t("viewport.urlPlaceholder", "Enter URL and press Enter…")}
+              className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text disabled:cursor-not-allowed"
+              placeholder={t("viewport.urlPlaceholder", "Enter URL…")}
+              disabled={!isLiveReady}
               value={displayedUrl}
-              onFocus={() => setIsUrlFocused(true)}
-              onBlur={() => setIsUrlFocused(false)}
+              onFocus={() => {
+                setIsUrlFocused(true);
+                p.onUrlFocusChange?.(true);
+              }}
+              onBlur={() => {
+                setIsUrlFocused(false);
+                p.onUrlFocusChange?.(false);
+              }}
               onChange={(e) => p.onUrlDraftChange(e.target.value)}
               spellCheck={false}
             />
             {liveViewPath ? (
-              livePreparing ? null : (
-                <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+              viewState === "ready" ? (
+                <span className="hidden @[400px]:inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
                   <span className={`w-[5.5px] h-[5.5px] rounded-full ${liveConnected ? "bg-wb-green" : "bg-wb-orange"}`} />
-                  <span>{liveConnected ? t("viewport.live", "Live") : t("viewport.connecting", "Connecting")}</span>
+                  <span>{liveConnected ? t("viewport.live", "Live") : t("viewport.connectingShort", "Connecting")}</span>
                 </span>
-              )
+              ) : null
             ) : tel.decodedFrames > 0 || connected ? (
-              <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+              <span className="hidden @[400px]:inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
                 <span className={`w-[5.5px] h-[5.5px] rounded-full ${tel.decodedFrames > 0 ? "bg-wb-green" : "bg-wb-orange"}`} />
                 <span>
                   {tel.decodedFrames > 0
                     ? tel.fps > 1 || (tel.fps === 1 && !tel.tier.startsWith("webcodecs-"))
                       ? `${tel.fps}fps`
                       : t("viewport.live", "Live")
-                    : t("viewport.connecting", "Connecting")}
+                    : t("viewport.connectingShort", "Connecting")}
                 </span>
               </span>
             ) : null}
@@ -465,7 +367,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           <button
             type="button"
             className={ICON_BTN}
-            disabled={!connected || capturing}
+            disabled={!connected || !isLiveReady || capturing}
             onClick={() => void handleCapture()}
             title={t("viewport.screenshot", "Screenshot")}
             aria-label={t("viewport.screenshot", "Screenshot")}
@@ -476,6 +378,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             <button
               type="button"
               className={ICON_BTN}
+              disabled={!isLiveReady}
               onClick={p.onOpenDevTools}
               title={t("viewport.openDevTools", "Open DevTools")}
               aria-label={t("viewport.openDevTools", "Open DevTools")}
@@ -485,10 +388,10 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           )}
           <button
             type="button"
-            className={`${ICON_BTN}${p.isWideCanvas ? " !text-wb-accent !bg-wb-accent-soft" : ""}`}
+            className={`hidden @[320px]:inline-flex ${ICON_BTN_BASE}${p.isWideCanvas ? " !text-wb-accent !bg-wb-accent-soft" : ""}`}
             onClick={p.onToggleWideCanvas}
-            title={p.isWideCanvas ? t("viewport.restoreSplit", "Restore split view") : t("viewport.maximizeCanvas", "Expand browser canvas")}
-            aria-label={p.isWideCanvas ? t("viewport.restoreSplit", "Restore split view") : t("viewport.maximizeCanvas", "Expand browser canvas")}
+            title={p.isWideCanvas ? t("viewport.restoreSplit", "Restore split view") : t("viewport.maximizeCanvas", "Maximize canvas")}
+            aria-label={p.isWideCanvas ? t("viewport.restoreSplit", "Restore split view") : t("viewport.maximizeCanvas", "Maximize canvas")}
           >
             {p.isWideCanvas ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
           </button>
@@ -503,15 +406,10 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           }}
         >
           {liveViewPath ? (
-            livePreparing ? (
+            viewState === "preparing" ? (
               <div
                 className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 p-6 text-center text-wb-text transition-opacity duration-200"
-                style={{
-                  background: "var(--wb-glass-bg)",
-                  backdropFilter: "var(--wb-glass-filter)",
-                  WebkitBackdropFilter: "var(--wb-glass-filter)",
-                  borderTop: "1px solid var(--wb-glass-rim-top)",
-                }}
+                style={{ ...glassStyle, borderTop: "1px solid var(--wb-glass-rim-top)" }}
                 role="status"
                 aria-live="polite"
               >
@@ -525,6 +423,65 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
                     "Downloading the lightweight display engine on first run. It will connect automatically.",
                   )}
                 </div>
+              </div>
+            ) : viewState === "unauthorized" ? (
+              <div
+                className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 p-6 text-center text-wb-text transition-opacity duration-200"
+                style={{ ...glassStyle, borderTop: "1px solid var(--wb-glass-rim-top)" }}
+                role="alert"
+              >
+                <div className="w-10 h-10 rounded-full inline-flex items-center justify-center bg-wb-red-soft text-wb-red">
+                  <Lock size={18} />
+                </div>
+                <div className="text-[14px] font-semibold tracking-[-0.015em]">
+                  {t("viewport.unauthorizedTitle", "Sign in required")}
+                </div>
+                <div className="text-[12px] max-w-[320px] leading-relaxed text-wb-muted">
+                  {t("viewport.unauthorizedDesc", "Your session expired. Refresh this page to sign in again.")}
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    className="wb-pill-btn is-primary is-compact active:scale-[0.97]"
+                    onClick={() => window.location.reload()}
+                  >
+                    {t("common.refresh", "Refresh")}
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-pill-btn is-compact active:scale-[0.97]"
+                    onClick={retryProbe}
+                  >
+                    {t("common.retry", "Retry")}
+                  </button>
+                </div>
+              </div>
+            ) : viewState === "unavailable" ? (
+              <div
+                className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 p-6 text-center text-wb-text transition-opacity duration-200"
+                style={{ ...glassStyle, borderTop: "1px solid var(--wb-glass-rim-top)" }}
+                role="alert"
+              >
+                <div className="w-10 h-10 rounded-full inline-flex items-center justify-center bg-wb-red-soft text-wb-red">
+                  <AlertCircle size={18} />
+                </div>
+                <div className="text-[14px] font-semibold tracking-[-0.015em]">
+                  {t("viewport.unavailableTitle", "Remote display unavailable")}
+                </div>
+                <div className="text-[12px] max-w-[340px] leading-relaxed text-wb-muted break-words">
+                  {sanitizedLiveError ??
+                    t(
+                      "viewport.unavailableDesc",
+                      "The browser display stream could not be reached. Retry or check server logs.",
+                    )}
+                </div>
+                <button
+                  type="button"
+                  className="wb-pill-btn is-compact active:scale-[0.97] mt-0.5"
+                  onClick={retryProbe}
+                >
+                  {t("common.retry", "Retry")}
+                </button>
               </div>
             ) : (
               <>
@@ -557,7 +514,8 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           )}
           {navError && (
             <div
-              className="absolute inset-x-3 top-3 z-[12] flex items-center gap-2 px-3 py-1.5 rounded-[10px] border-[0.5px] border-wb-red/35 bg-wb-card/95 text-[11.5px] text-wb-text shadow-md backdrop-blur-md"
+              className="absolute inset-x-3 top-3 z-[12] flex items-center gap-2 px-3 py-1.5 rounded-[10px] border-[0.5px] border-wb-red/35 text-[11.5px] text-wb-text shadow-md"
+              style={glassStyle}
               role="alert"
             >
               <AlertCircle size={13} className="text-wb-red shrink-0" />
@@ -579,9 +537,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               <div className="w-12 h-12 rounded-[13px] inline-flex items-center justify-center text-white shadow-md bg-gradient-to-br from-[#3d8ffa] to-[#145cd9]">
                 <Globe size={24} />
               </div>
-              <div className="text-[14.5px] font-semibold">{t("viewport.browserNewTabTitle", "New Tab · Browser Ready")}</div>
+              <div className="text-[14.5px] font-semibold">{t("viewport.browserNewTabTitle", "Open a URL to begin")}</div>
               <div className="text-[12px] max-w-[340px] leading-relaxed text-wb-muted">
-                {t("viewport.browserNewTabDesc", "Enter a URL in the address bar above, or ask the AI assistant to open a page.")}
+                {t("viewport.browserNewTabDesc", "Type an address in the toolbar or start an AI task on the right.")}
               </div>
               <button
                 type="button"

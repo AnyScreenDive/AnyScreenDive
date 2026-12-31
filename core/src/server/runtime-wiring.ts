@@ -18,7 +18,12 @@ import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy, type ChromeDebugEndpointInfo } from "./chrome-devtools-proxy.ts";
-import { createSelkiesWsUpgradeHandler, registerChromeSelkiesProxy, type ChromeLiveViewEndpointInfo } from "./chrome-selkies-proxy.ts";
+import {
+  createSelkiesWsUpgradeHandler,
+  registerChromeSelkiesProxy,
+  type ChromeLiveViewEndpointInfo,
+  type ChromeLiveViewEndpointState,
+} from "./chrome-selkies-proxy.ts";
 import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfilePushShellScript } from "./profile-push.ts";
 import { registerPluginProfileRoutes } from "./routes-plugin-profiles.ts";
 import { extractSetupHostAndPort } from "./setup-page.ts";
@@ -39,6 +44,7 @@ export interface CoreRuntimeOptions {
   readonly coreVersion: string;
   readonly coreBuild: string;
   readonly token: string;
+  readonly compatTokenHeader?: string | null;
   readonly protocol?: "http" | "https";
   readonly caCertPath?: string;
   readonly caPemSha256?: string | null;
@@ -456,6 +462,7 @@ export class CoreRuntime implements AsyncDisposable {
       this.pluginRegistry.getRawInProcessPlugin("chrome-cdp") as {
         getDebugEndpoint?: (id: string) => ChromeDebugEndpointInfo | null;
         getLiveViewEndpoint?: (id: string) => ChromeLiveViewEndpointInfo | null;
+        getLiveViewEndpointState?: (id: string) => ChromeLiveViewEndpointState;
         ensureLiveViewEndpoint?: (id: string) => Promise<ChromeLiveViewEndpointInfo | null>;
       } | null;
     const devToolsDeps = {
@@ -465,8 +472,18 @@ export class CoreRuntime implements AsyncDisposable {
     registerChromeDevToolsProxy(app, devToolsDeps);
     this.opts.wsHub.registerWsUpgrade(createDevToolsWsUpgradeHandler(devToolsDeps));
     const selkiesDeps = {
+      compatTokenHeader: this.opts.compatTokenHeader ?? null,
       resolveEndpoint: (deviceId: string) => resolveChromePlugin()?.getLiveViewEndpoint?.(deviceId) ?? null,
       ensureEndpoint: async (deviceId: string) => (await resolveChromePlugin()?.ensureLiveViewEndpoint?.(deviceId)) ?? null,
+      getEndpointState: (deviceId: string): ChromeLiveViewEndpointState => {
+        const plugin = resolveChromePlugin();
+        if (plugin?.getLiveViewEndpointState) return plugin.getLiveViewEndpointState(deviceId);
+        const dev = this.pluginRegistry.getPlugin("chrome-cdp")?.getDiscoveryState().devices.find((d) => d.id === deviceId);
+        if (!dev) return "not_found";
+        const ep = plugin?.getLiveViewEndpoint?.(deviceId);
+        if (ep && ep.port > 0) return "ready";
+        return (dev.meta as Record<string, unknown> | undefined)?.liveViewState === "preparing" ? "preparing" : "unavailable";
+      },
     };
     registerChromeSelkiesProxy(app, selkiesDeps);
     this.opts.wsHub.registerWsUpgrade(createSelkiesWsUpgradeHandler(selkiesDeps));

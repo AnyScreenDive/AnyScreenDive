@@ -467,6 +467,7 @@ export class PluginRegistry {
     const resilient = withDriverResilience(baseDriver, {
       listDevicesTimeoutMs: manifest.listDevicesTimeoutMs,
       createDeviceTimeoutMs: manifest.createDeviceTimeoutMs,
+      ...(baseDriver.pluginId === "chrome-cdp" ? { openStreamTimeoutMs: 15_000 } : {}),
       hasActiveDevice: (deviceId) => this.opts.hasActiveDevice?.(baseDriver.pluginId, deviceId) ?? false,
       onEvictDevice: (deviceId) => this.opts.hooks?.onDeviceEvicted?.(baseDriver.pluginId, deviceId),
       onDevicesUpdated: (devices, stale) =>

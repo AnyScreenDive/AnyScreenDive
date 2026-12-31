@@ -12,9 +12,11 @@ import {
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ChatApp } from "../chat/index.ts";
+import { computeFitWindowSize } from "../lib/input-codec.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { BrowserStageCard, type BrowserStageAction } from "./BrowserStageCard.tsx";
+import { clearSelkiesLocalStorage } from "./useSelkiesLiveView.ts";
 import { DeviceDetailTopbar, type DetailTab } from "./DeviceDetailTopbar.tsx";
 import { DeviceToolsPane } from "./DeviceToolsPane.tsx";
 import { DiveHUD, deriveDiveHUDState, type ChatRunHint } from "./DiveHUD.tsx";
@@ -114,6 +116,19 @@ export function DeviceDetail({
   const userDraggedSplitRef = useRef(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const urlFocusedRef = useRef(false);
+  const resizeInFlightRef = useRef(false);
+  const queuedResizeRef = useRef<{ preset: string; rect: { width: number; height: number } } | null>(null);
+  const mountedRef = useRef(true);
+  const [resizingPreset, setResizingPreset] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dragCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!userDraggedSplitRef.current) setBrowserSplitRatio(defaultSplitRatio);
@@ -121,8 +136,6 @@ export function DeviceDetail({
   const skillSeqRef = useRef(0);
   const userRequestedNewSessionRef = useRef(false);
   const initialSessionCheckedRef = useRef(false);
-
-  useEffect(() => () => dragCleanupRef.current?.(), []);
 
   const pendingSkillInsert = useWorkbenchStore((s) => s.pendingSkillInsert);
   const clearPendingSkillInsert = useWorkbenchStore((s) => s.clearPendingSkillInsert);
@@ -171,6 +184,7 @@ export function DeviceDetail({
   }, [device?.meta?.currentUrl]);
 
   useEffect(() => {
+    if (urlFocusedRef.current) return;
     const clean = currentUrl === "about:blank" ? "" : currentUrl;
     setUrlDraft(clean);
   }, [currentUrl]);
@@ -270,12 +284,14 @@ export function DeviceDetail({
   const handleRemove = async () => {
     if (!device || removing) return;
     setRemoving(true);
+    const liveViewPath = typeof device.meta?.liveViewPath === "string" ? device.meta.liveViewPath : null;
     try {
       if (onRemoveDevice) {
         await onRemoveDevice();
       } else {
         await coreApi.deleteDeviceInstance(device.pluginId, device.id);
       }
+      clearSelkiesLocalStorage(liveViewPath);
       await refreshDevicesAndPlugins();
       addToast("success", t("devices.removeSuccess", "Device removed"));
       setConfirmRemove(false);
@@ -295,7 +311,7 @@ export function DeviceDetail({
     if (!device) return;
     const trimmed = raw.trim();
     if (!trimmed) return;
-    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const normalized = /^(?:https?:\/\/|about:)/i.test(trimmed) ? trimmed : `https://${trimmed}`;
     setUrlDraft(normalized);
     setNavState({ navigationState: "loading", navigatingUrl: normalized });
     try {
@@ -338,9 +354,19 @@ export function DeviceDetail({
           { url: currentUrl || "about:blank", reload: true },
           generation ?? undefined,
         )
-        .then(() => setNavState({ navigationState: "idle" }))
+        .then((res) => {
+          if (res && typeof res === "object" && (res as { ok?: boolean }).ok === false) {
+            const errObj = res as { error?: string; summary?: string };
+            setNavState({
+              navigationState: "failed",
+              navigationError: errObj.error ?? errObj.summary ?? t("viewport.navFailed", "Failed to open page"),
+            });
+            return;
+          }
+          setNavState({ navigationState: "idle" });
+        })
         .catch((err) => {
-          const msg = err instanceof Error ? err.message : t("tools.failed", "Reload failed");
+          const msg = err instanceof Error ? err.message : t("tools.failed", "Tool execution failed");
           setNavState({ navigationState: "failed", navigationError: msg });
           addToast("error", msg);
         });
@@ -352,32 +378,51 @@ export function DeviceDetail({
     };
     void coreApi
       .sendDeviceInput(device.pluginId, device.id, [keyMap[action]], generation ?? undefined)
-      .catch((err) => addToast("error", err instanceof Error ? err.message : t("tools.failed", "Action failed")));
+      .catch((err) => addToast("error", err instanceof Error ? err.message : t("tools.failed", "Tool execution failed")));
   };
 
   const handleBrowserResize = (preset: string, rect: { width: number; height: number }) => {
     if (!device) return;
-    const target =
-      preset === "1440x900"
-        ? { width: 1440, height: 900 }
-        : preset === "1920x1080"
-          ? { width: 1920, height: 1080 }
-          : preset === "2560x1440"
-            ? { width: 2560, height: 1440 }
-            : {
-                width: Math.max(640, Math.min(3840, Math.round(rect.width / 2) * 2)),
-                height: Math.max(360, Math.min(2160, Math.round(rect.height / 2) * 2)),
-              };
-    void coreApi
-      .sendDeviceInput(device.pluginId, device.id, [{ type: "resize", ...target }], generation ?? undefined)
-      .then(() => refreshDevicesAndPlugins())
-      .catch((err) => addToast("error", err instanceof Error ? err.message : t("viewport.resizeFailed", "Resize failed")));
+    if (resizeInFlightRef.current) {
+      queuedResizeRef.current = { preset, rect };
+      return;
+    }
+    const run = async (nextPreset: string, nextRect: { width: number; height: number }) => {
+      resizeInFlightRef.current = true;
+      if (mountedRef.current) setResizingPreset(true);
+      try {
+        const target =
+          nextPreset === "1440x900"
+            ? { width: 1440, height: 900 }
+            : nextPreset === "1920x1080"
+              ? { width: 1920, height: 1080 }
+              : nextPreset === "2560x1440"
+                ? { width: 2560, height: 1440 }
+                : computeFitWindowSize(nextRect.width, nextRect.height);
+        await coreApi.sendDeviceInput(device.pluginId, device.id, [{ type: "resize", ...target }]);
+        await refreshDevicesAndPlugins();
+      } catch (err) {
+        if (mountedRef.current) {
+          addToast("error", err instanceof Error ? err.message : t("viewport.resizeFailed", "Failed to resize viewport"));
+        }
+      } finally {
+        resizeInFlightRef.current = false;
+        const queued = queuedResizeRef.current;
+        queuedResizeRef.current = null;
+        if (queued && mountedRef.current) {
+          void run(queued.preset, queued.rect);
+        } else if (mountedRef.current) {
+          setResizingPreset(false);
+        }
+      }
+    };
+    void run(preset, rect);
   };
 
   const handleSaveScreenshot = useCallback(
     (blob?: Blob | null) => {
       if (!blob || !device) {
-        addToast("error", t("viewport.screenshotFailed", "Screenshot failed"));
+        addToast("error", t("viewport.screenshotFailed", "Failed to capture screenshot"));
         return;
       }
       const url = URL.createObjectURL(blob);
@@ -478,6 +523,9 @@ export function DeviceDetail({
             urlDraft={urlDraft}
             navState={navState}
             onDismissNavError={() => setNavState((prev) => (prev?.navigationState === "failed" ? { navigationState: "idle" } : prev))}
+            onUrlFocusChange={(focused) => { urlFocusedRef.current = focused; }}
+            onRefreshDevices={() => void refreshDevicesAndPlugins()}
+            resizingPreset={resizingPreset}
             isWideCanvas={browserSplitRatio >= 0.62}
             isAIActive={hudState.isActive}
             diveHUD={renderHUD()}
@@ -497,12 +545,21 @@ export function DeviceDetail({
             onOpenDevTools={() => {
               const enc = encodeURIComponent(device.id);
               void fetch(`/devtools/chrome/${enc}/json/list`, { credentials: "same-origin" })
-                .then((r) => r.json())
-                .then((tabs: Array<{ devtoolsFrontendUrl?: string }>) => {
+                .then(async (r) => {
+                  if (!r.ok) {
+                    addToast(
+                      "error",
+                      r.status === 401
+                        ? t("errors.UNAUTHORIZED", "Authentication required. Open via AnyScreenDive bootstrap URL.")
+                        : t("viewport.devToolsUnavailable", "Start the browser stream first to open DevTools"),
+                    );
+                    return;
+                  }
+                  const tabs = (await r.json()) as Array<{ devtoolsFrontendUrl?: string }>;
                   const target = tabs.find((x) => x.devtoolsFrontendUrl)?.devtoolsFrontendUrl ?? `/devtools/chrome/${enc}/json/list`;
                   window.open(target, "_blank", "noopener,noreferrer");
                 })
-                .catch(() => addToast("error", t("viewport.devToolsUnavailable", "DevTools unavailable until Chrome is running")));
+                .catch(() => addToast("error", t("viewport.devToolsUnavailable", "Start the browser stream first to open DevTools")));
             }}
           />
         ) : (

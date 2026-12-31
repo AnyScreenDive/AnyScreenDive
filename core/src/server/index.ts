@@ -335,6 +335,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     coreVersion,
     coreBuild,
     token,
+    compatTokenHeader,
     protocol,
     caCertPath: tlsRuntime.caCertPath ?? undefined,
     caPemSha256,

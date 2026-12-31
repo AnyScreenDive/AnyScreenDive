@@ -179,7 +179,8 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       const plugin = requirePlugin(deps.pluginRegistry, pluginId);
       const body = c.req.valid("json");
       const events: DeviceInputEvent[] = "events" in body ? body.events : [body];
-      if (events.some((ev) => ev.type === "resize")) {
+      const hasResize = events.some((ev) => ev.type === "resize");
+      if (hasResize) {
         const dev = plugin.getDiscoveryState().devices.find((d) => d.id === deviceId);
         if (dev && !dev.capabilities.inputs.includes("resize")) {
           throw new HttpRouteError(
@@ -194,6 +195,9 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       const result = await plugin.sendInput(deviceId, events, expectedGeneration, {
         signal: c.req.raw.signal,
       });
+      if (hasResize && result.ok) {
+        deps.onDevicesChanged?.(pluginId);
+      }
       return c.json(result);
     },
   );

@@ -97,6 +97,24 @@ async function resolveDevicePlatform(
   return devices.find((d) => d.id === deviceId)?.platform ?? "unknown";
 }
 
+function getDeviceStreamDimensions(
+  plugin: {
+    getDiscoveryState(): {
+      devices: readonly {
+        id: string;
+        capabilities: { nativeWidth: number; nativeHeight: number; logicalWidth?: number; logicalHeight?: number };
+      }[];
+    };
+  },
+  deviceId: string,
+): { width: number; height: number } | null {
+  const dev = plugin.getDiscoveryState().devices.find((d) => d.id === deviceId);
+  if (!dev) return null;
+  const width = dev.capabilities.nativeWidth || dev.capabilities.logicalWidth || 0;
+  const height = dev.capabilities.nativeHeight || dev.capabilities.logicalHeight || 0;
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
 export interface ChatTaskRoutesDeps {
   readonly paths: CorePaths;
   readonly repoRoot: string;
@@ -442,6 +460,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           maxBytes: freshSettings.storage.maxBytes,
           childRegistry: deps.childRegistryHook,
           signal,
+          getStreamDimensions: () => getDeviceStreamDimensions(plugin, opts.deviceId),
           onVisualCue: emitNormalizedCue,
           onProgress: onProgress
             ? (u) => onProgress(u.text, u.stageIndex, u.stageTotal, u.phase)
@@ -892,6 +911,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           maxBytes: settings.storage.maxBytes,
           childRegistry: deps.childRegistryHook,
           signal: abortController.signal,
+          getStreamDimensions: () => getDeviceStreamDimensions(plugin, req.deviceId!),
           onVisualCue: (cue) => {
             deps.onVisualCue?.(req.pluginId!, req.deviceId!, {
               type: "visual_cue",
