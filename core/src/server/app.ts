@@ -126,7 +126,7 @@ interface ResolvedStaticMatch {
   readonly resolvedPath: string | null;
 }
 
-const RESERVED_PREFIX_RE = /^\/(?:api|ws|auth|runs|chat-media|internal)(?:\/|$)/;
+const RESERVED_PREFIX_RE = /^\/(?:api|ws|auth|runs|chat-media|internal|stream|devtools)(?:\/|$)/;
 
 async function resolveStaticWorkbenchFile(
   rootDir: string | null | undefined,

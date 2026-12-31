@@ -18,6 +18,7 @@ import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy, type ChromeDebugEndpointInfo } from "./chrome-devtools-proxy.ts";
+import { createSelkiesWsUpgradeHandler, registerChromeSelkiesProxy, type ChromeLiveViewEndpointInfo } from "./chrome-selkies-proxy.ts";
 import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfilePushShellScript } from "./profile-push.ts";
 import { registerPluginProfileRoutes } from "./routes-plugin-profiles.ts";
 import { extractSetupHostAndPort } from "./setup-page.ts";
@@ -441,6 +442,8 @@ export class CoreRuntime implements AsyncDisposable {
     const resolveChromePlugin = () =>
       this.pluginRegistry.getRawInProcessPlugin("chrome-cdp") as {
         getDebugEndpoint?: (id: string) => ChromeDebugEndpointInfo | null;
+        getLiveViewEndpoint?: (id: string) => ChromeLiveViewEndpointInfo | null;
+        ensureLiveViewEndpoint?: (id: string) => Promise<ChromeLiveViewEndpointInfo | null>;
       } | null;
     const devToolsDeps = {
       resolveEndpoint: (instanceId: string) => resolveChromePlugin()?.getDebugEndpoint?.(instanceId) ?? null,
@@ -448,6 +451,12 @@ export class CoreRuntime implements AsyncDisposable {
     };
     registerChromeDevToolsProxy(app, devToolsDeps);
     this.opts.wsHub.registerWsUpgrade(createDevToolsWsUpgradeHandler(devToolsDeps));
+    const selkiesDeps = {
+      resolveEndpoint: (deviceId: string) => resolveChromePlugin()?.getLiveViewEndpoint?.(deviceId) ?? null,
+      ensureEndpoint: async (deviceId: string) => (await resolveChromePlugin()?.ensureLiveViewEndpoint?.(deviceId)) ?? null,
+    };
+    registerChromeSelkiesProxy(app, selkiesDeps);
+    this.opts.wsHub.registerWsUpgrade(createSelkiesWsUpgradeHandler(selkiesDeps));
     const serveProfilePushScript = (isPs: boolean, hostHeader: string | undefined, pluginId?: string) => {
       const port = this.opts.getPort();
       const { host, port: effPort } = extractSetupHostAndPort(hostHeader ?? `127.0.0.1:${port}`, port);

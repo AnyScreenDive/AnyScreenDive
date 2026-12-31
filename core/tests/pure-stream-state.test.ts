@@ -17,6 +17,7 @@ import {
   IdleWatchdog,
   type WakeJumpEvent,
 } from "../src/server/sleep-watchdog.ts";
+import { CoalescingInputQueue } from "../src/media/pure-input-queue.ts";
 import {
   STREAM_LIMITS,
   computeRefreshBackoffMs,
@@ -363,4 +364,43 @@ test("IdleWatchdog starts for onWakeJump with idleTimeoutMs=0 and resets idleSin
   assert.equal(idleJumps.length, 1);
   assert.equal(idleShutdowns, 0);
   assert.equal(idleWatchdog.getIdleSinceMs(), null);
+});
+
+test("CoalescingInputQueue merges 30 scroll micro-steps and 20 hovers without dropping discrete events", async () => {
+  const queue = new CoalescingInputQueue();
+  const dispatched: Array<{ type: string; action?: string; deltaY?: number; key?: string }> = [];
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>((r) => {
+    releaseFirst = r;
+  });
+
+  const dispatch = async (ev: Parameters<CoalescingInputQueue["enqueueJson"]>[0]) => {
+    if (ev.type === "pointer" && ev.action === "down") await gate;
+    if (ev.type === "scroll") dispatched.push({ type: "scroll", deltaY: ev.deltaY });
+    else if (ev.type === "pointer") dispatched.push({ type: "pointer", action: ev.action });
+    else if (ev.type === "key") dispatched.push({ type: "key", key: ev.key });
+  };
+
+  const tasks: Array<Promise<void>> = [];
+  // Hold the queue busy with a discrete pointer down.
+  tasks.push(queue.enqueueJson({ type: "pointer", action: "down", x: 0.1, y: 0.1, button: "left" }, dispatch));
+  for (let i = 0; i < 30; i += 1) {
+    tasks.push(queue.enqueueJson({ type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 5 }, dispatch));
+  }
+  for (let i = 0; i < 20; i += 1) {
+    tasks.push(queue.enqueueJson({ type: "pointer", action: "hover", x: i / 20, y: 0.2 }, dispatch));
+  }
+  tasks.push(queue.enqueueJson({ type: "pointer", action: "up", x: 0.9, y: 0.2, button: "left" }, dispatch));
+  tasks.push(queue.enqueueJson({ type: "key", key: "Enter", action: "press" }, dispatch));
+
+  releaseFirst();
+  await Promise.all(tasks);
+
+  assert.deepEqual(dispatched, [
+    { type: "pointer", action: "down" },
+    { type: "scroll", deltaY: 150 },
+    { type: "pointer", action: "hover" },
+    { type: "pointer", action: "up" },
+    { type: "key", key: "Enter" },
+  ]);
 });
