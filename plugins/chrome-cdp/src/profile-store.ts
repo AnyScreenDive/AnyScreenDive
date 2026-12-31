@@ -23,7 +23,7 @@ import {
   type OspUpdateProfileRequest,
   type OspUpdateProfileResponse,
 } from "@anyscreendive/protocol";
-import { normalizeBrowserUrl } from "./browser-discovery.ts";
+import { normalizeBrowserUrl, resolveBrowserExecutable } from "./browser-discovery.ts";
 import { dedupeAndNormalizeCookies, importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 
 export const MAX_AVATAR_FILE_BYTES = 96 * 1024;
@@ -483,6 +483,17 @@ export class BrowserProfileStore {
 
   async updateProfile(profileId: string, patch: OspUpdateProfileRequest): Promise<OspUpdateProfileResponse> {
     const clean = profileId.trim();
+    if (patch.name !== undefined && patch.name.trim().length === 0) {
+      throw new OspPluginError({
+        status: 400,
+        errorCode: "BAD_REQUEST",
+        message: "Profile name cannot be empty",
+      });
+    }
+    const rawBrowserPath = patch.defaultConfig?.browserPath;
+    if (typeof rawBrowserPath === "string" && rawBrowserPath.trim().length > 0) {
+      await resolveBrowserExecutable(rawBrowserPath.trim());
+    }
     const nowIso = toIsoTimestampUtc(Date.now());
     if (clean === BUILTIN_BLANK_PROFILE_ID || clean.startsWith("host:")) {
       let hostBase: OspInstanceProfile | undefined;

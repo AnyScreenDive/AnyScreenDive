@@ -155,6 +155,21 @@ function keyMeta(key: string): { key: string; code: string; vk: number; text?: s
   return { key, code: key, vk: 0 };
 }
 
+function resolveEditCommands(key: string, modifiers: number): readonly string[] | undefined {
+  const hasCtrlOrMeta = (modifiers & (2 | 4)) !== 0;
+  const hasAlt = (modifiers & 1) !== 0;
+  const hasShift = (modifiers & 8) !== 0;
+  if (!hasCtrlOrMeta || hasAlt) return undefined;
+  const lower = key.toLowerCase();
+  if (lower === "a" && !hasShift) return ["selectAll"];
+  if (lower === "c" && !hasShift) return ["copy"];
+  if (lower === "x" && !hasShift) return ["cut"];
+  if (lower === "v" && !hasShift) return ["paste"];
+  if (lower === "z") return [hasShift ? "redo" : "undo"];
+  if (lower === "y" && !hasShift) return ["redo"];
+  return undefined;
+}
+
 function keyDownUpParams(
   type: "keyDown" | "keyUp",
   meta: { key: string; code: string; vk: number; text?: string },
@@ -162,6 +177,7 @@ function keyDownUpParams(
 ): Record<string, unknown> {
   const hasAccel = (modifiers & (1 | 2 | 4)) !== 0;
   const emitText = type === "keyDown" && !hasAccel && meta.text ? meta.text : undefined;
+  const commands = type === "keyDown" ? resolveEditCommands(meta.key, modifiers) : undefined;
   return {
     type,
     key: meta.key,
@@ -169,6 +185,7 @@ function keyDownUpParams(
     ...(meta.code ? { code: meta.code } : {}),
     ...(meta.vk > 0 ? { windowsVirtualKeyCode: meta.vk, nativeVirtualKeyCode: meta.vk } : {}),
     ...(emitText ? { text: emitText, unmodifiedText: emitText } : {}),
+    ...(commands ? { commands: [...commands] } : {}),
   };
 }
 

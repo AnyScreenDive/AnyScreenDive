@@ -7,7 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execa } from "execa";
+import { Hono } from "hono";
 import { parsePluginId } from "@anyscreendive/protocol";
+import { registerChromeSelkiesProxy } from "../src/server/chrome-selkies-proxy.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
 import {
   rewriteDevToolsHtml,
@@ -275,4 +277,35 @@ test("profile push.sh packages multiple synthetic dbVersion=24 profiles with PNG
     server.close();
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("registerChromeSelkiesProxy rejects encoded traversal (400), oversized bodies (413), and unreachable upstream (502)", async () => {
+  const app = new Hono();
+  // Pick a closed loopback port for deterministic 502 without mocks.
+  const probe = http.createServer();
+  await new Promise<void>((r) => probe.listen(0, "127.0.0.1", () => r()));
+  const closedPort = (probe.address() as { port: number }).port;
+  await new Promise<void>((r) => probe.close(() => r()));
+
+  registerChromeSelkiesProxy(app, {
+    resolveEndpoint: () => ({ host: "127.0.0.1", port: closedPort, basePath: "/stream/selkies/c1" }),
+    ensureEndpoint: async () => ({ host: "127.0.0.1", port: closedPort, basePath: "/stream/selkies/c1" }),
+  });
+
+  const encTraversal = await app.request("http://localhost/stream/selkies/c1/%2e%2e%2fsecret");
+  assert.equal(encTraversal.status, 400);
+  const encSlash = await app.request("http://localhost/stream/selkies/c1/a%5cb");
+  assert.equal(encSlash.status, 400);
+  const badPercent = await app.request("http://localhost/stream/selkies/c1/%E0%A4%A");
+  assert.equal(badPercent.status, 400);
+
+  const tooLarge = await app.request("http://localhost/stream/selkies/c1/upload", {
+    method: "POST",
+    headers: { "content-length": String(9 * 1024 * 1024) },
+    body: "x",
+  });
+  assert.equal(tooLarge.status, 413);
+
+  const unreachable = await app.request("http://localhost/stream/selkies/c1/index.html");
+  assert.equal(unreachable.status, 502);
 });

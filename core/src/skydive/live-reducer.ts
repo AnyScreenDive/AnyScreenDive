@@ -339,7 +339,11 @@ function ensureStage(card: SkydiveRunCardState, index: number): SkydiveStageStat
 function recountStages(card: SkydiveRunCardState): void {
   const active = card.stages.filter((s) => !s.isSuperseded);
   card.totalStages = Math.max(card.totalStages, active.length);
-  card.stagesPassed = active.filter((s) => s.auditPassed === true && !isStageInconclusive(s)).length;
+  card.stagesPassed = active.filter(
+    (s) =>
+      !isStageInconclusive(s) &&
+      (s.auditPassed === true || (s.auditPassed === null && s.auditVerdict === null && s.stageStatus === "pass")),
+  ).length;
 }
 
 /** Pure extractor converting a tick/action event into a normalized visual cue overlay. */
@@ -347,27 +351,48 @@ export function extractVisualCueFromTickEvent(
   ev: Record<string, unknown>,
   dims?: { readonly width: number; readonly height: number } | null,
 ): SkydiveVisualCue | null {
-  const action = asRec(ev.action) ?? ev;
-  const verb = asStr(action.verb ?? ev.verb).toLowerCase();
-  if (verb !== "tap" && verb !== "click" && verb !== "swipe" && verb !== "drag") return null;
-  const nx = finiteNum(action.nx ?? action.x);
-  const ny = finiteNum(action.ny ?? action.y);
-  if (nx === null || ny === null) return null;
+  const args = asRec(ev.action_args) ?? asRec(ev.action) ?? ev;
+  const meta = asRec(ev.meta) ?? {};
+  const verb = asStr(ev.action_verb ?? args.verb ?? ev.verb).trim().toLowerCase();
+  const isTapLike =
+    verb === "tap" || verb === "click" || verb === "double_click" || verb === "right_click" || verb === "long_press";
+  const isSwipeLike = verb === "swipe" || verb === "drag";
+  if (!isTapLike && !isSwipeLike) return null;
+
+  const rawX = finiteNum(args.nx ?? args.x ?? args.x1 ?? meta.x);
+  const rawY = finiteNum(args.ny ?? args.y ?? args.y1 ?? meta.y);
+  if (rawX === null || rawY === null) return null;
+  const rawX2 = finiteNum(args.nx2 ?? args.x2);
+  const rawY2 = finiteNum(args.ny2 ?? args.y2);
+
   const baseDims = dims ?? { width: 1080, height: 1920 };
-  const frameWidth = Math.max(1, finiteInt(ev.frame_width) ?? baseDims.width);
-  const frameHeight = Math.max(1, finiteInt(ev.frame_height) ?? baseDims.height);
-  const nx2 = finiteNum(action.nx2 ?? action.x2);
-  const ny2 = finiteNum(action.ny2 ?? action.y2);
-  const label = asStr(ev.summary ?? action.summary).trim();
+  const frameWidth = Math.max(1, finiteInt(ev.frame_width ?? meta.frame_width) ?? baseDims.width);
+  const frameHeight = Math.max(1, finiteInt(ev.frame_height ?? meta.frame_height) ?? baseDims.height);
+  const coordSpace = asStr(args.coord_space ?? meta.coord_space ?? ev.coord_space).trim().toLowerCase();
+  const hasExplicitNorm = args.nx !== undefined && args.ny !== undefined;
+  const toNorm = (val: number, extent: number): number => {
+    if (coordSpace === "pixel") return clamp01(val / extent);
+    if (hasExplicitNorm) return clamp01(val);
+    if (coordSpace === "normalized" || coordSpace === "norm") {
+      return clamp01(Math.max(rawX, rawY) > 1 ? val / 1000 : val);
+    }
+    return clamp01(Math.max(rawX, rawY) > 1 ? val / extent : val);
+  };
+
+  const nx = toNorm(rawX, frameWidth);
+  const ny = toNorm(rawY, frameHeight);
+  const nx2 = rawX2 !== null ? toNorm(rawX2, frameWidth) : null;
+  const ny2 = rawY2 !== null ? toNorm(rawY2, frameHeight) : null;
+  const label = asStr(ev.summary ?? ev.action_raw ?? args.summary).trim();
   return {
     type: "visual_cue",
-    kind: verb === "swipe" || verb === "drag" ? "swipe" : "tap",
-    x: clamp01(nx) * frameWidth,
-    y: clamp01(ny) * frameHeight,
-    nx: clamp01(nx),
-    ny: clamp01(ny),
-    ...(nx2 !== null ? { x2: clamp01(nx2) * frameWidth, nx2: clamp01(nx2) } : {}),
-    ...(ny2 !== null ? { y2: clamp01(ny2) * frameHeight, ny2: clamp01(ny2) } : {}),
+    kind: isSwipeLike ? "swipe" : "tap",
+    x: nx * frameWidth,
+    y: ny * frameHeight,
+    nx,
+    ny,
+    ...(nx2 !== null ? { x2: nx2 * frameWidth, nx2 } : {}),
+    ...(ny2 !== null ? { y2: ny2 * frameHeight, ny2 } : {}),
     frameWidth,
     frameHeight,
     ...(label ? { label } : {}),
@@ -571,8 +596,12 @@ export function applySkydiveEvent(
       if (typeof event.has_video === "boolean") card.hasVideo = event.has_video;
       else if (typeof event.recording_path === "string" && event.recording_path.trim()) card.hasVideo = true;
       const totalStagesEv = finiteInt(event.total_stages);
-      if (totalStagesEv !== null) card.totalStages = Math.max(card.totalStages, totalStagesEv);
+      const passedStagesEv = finiteInt(event.passed_stages ?? event.stages_passed);
       recountStages(card);
+      if (totalStagesEv !== null && totalStagesEv >= 0) card.totalStages = totalStagesEv;
+      if (passedStagesEv !== null && passedStagesEv >= 0) {
+        card.stagesPassed = card.totalStages > 0 ? Math.min(passedStagesEv, card.totalStages) : passedStagesEv;
+      }
       const customStatus = ctx?.resolveOutcome?.(card, event);
       const status =
         customStatus ??

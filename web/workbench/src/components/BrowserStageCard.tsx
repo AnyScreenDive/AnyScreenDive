@@ -87,63 +87,89 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
       return;
     }
     let closed = false;
+    let retryDelayMs = 1_000;
+    let reconnectTimer: number | null = null;
+    let ws: WebSocket | null = null;
     const cueTimers = new Set<number>();
-    const ws = new WebSocket(`${buildStreamWsUrl(p.device.pluginId, p.device.id)}?mode=control`);
-    ws.addEventListener("open", () => {
-      if (!closed) setLiveConnected(true);
-    });
-    ws.addEventListener("close", () => {
-      if (!closed) setLiveConnected(false);
-    });
-    ws.addEventListener("message", (ev) => {
-      if (closed || typeof ev.data !== "string") return;
-      try {
-        const msg = JSON.parse(ev.data) as Record<string, unknown>;
-        if (msg.type === "generation" && typeof msg.generation === "number") {
-          onGenRef.current?.(
-            msg.generation,
-            typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
-            {
-              ...(typeof msg.navigatingUrl === "string" ? { navigatingUrl: msg.navigatingUrl } : {}),
-              ...(msg.navigationState === "loading" || msg.navigationState === "idle" || msg.navigationState === "failed"
-                ? { navigationState: msg.navigationState }
-                : {}),
-              ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
-            },
-          );
-        } else if (
-          msg.type === "visual_cue" &&
-          (msg.kind === "tap" || msg.kind === "swipe") &&
-          typeof msg.nx === "number" &&
-          typeof msg.ny === "number"
-        ) {
-          cueSeqRef.current += 1;
-          const id = cueSeqRef.current;
-          setCues((prev) => [
-            ...prev.slice(-5),
-            {
-              id,
-              kind: msg.kind as "tap" | "swipe",
-              x: msg.nx as number,
-              y: msg.ny as number,
-              ...(typeof msg.nx2 === "number" ? { x2: msg.nx2 } : {}),
-              ...(typeof msg.ny2 === "number" ? { y2: msg.ny2 } : {}),
-            },
-          ]);
-          const timer = window.setTimeout(() => {
-            cueTimers.delete(timer);
-            setCues((prev) => prev.filter((item) => item.id !== id));
-          }, msg.kind === "swipe" ? 860 : 720);
-          cueTimers.add(timer);
+
+    const connect = () => {
+      if (closed) return;
+      const socket = new WebSocket(`${buildStreamWsUrl(p.device.pluginId, p.device.id)}?mode=control`);
+      ws = socket;
+      socket.addEventListener("open", () => {
+        if (closed || ws !== socket) return;
+        retryDelayMs = 1_000;
+        setLiveConnected(true);
+      });
+      socket.addEventListener("close", () => {
+        if (ws === socket) ws = null;
+        if (closed) return;
+        setLiveConnected(false);
+        const delay = retryDelayMs;
+        retryDelayMs = Math.min(4_000, retryDelayMs * 2);
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, delay);
+      });
+      socket.addEventListener("message", (ev) => {
+        if (closed || typeof ev.data !== "string") return;
+        try {
+          const msg = JSON.parse(ev.data) as Record<string, unknown>;
+          if (msg.type === "generation" && typeof msg.generation === "number") {
+            onGenRef.current?.(
+              msg.generation,
+              typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
+              {
+                ...(typeof msg.navigatingUrl === "string" ? { navigatingUrl: msg.navigatingUrl } : {}),
+                ...(msg.navigationState === "loading" || msg.navigationState === "idle" || msg.navigationState === "failed"
+                  ? { navigationState: msg.navigationState }
+                  : {}),
+                ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
+              },
+            );
+          } else if (
+            msg.type === "visual_cue" &&
+            (msg.kind === "tap" || msg.kind === "swipe") &&
+            typeof msg.nx === "number" &&
+            typeof msg.ny === "number"
+          ) {
+            cueSeqRef.current += 1;
+            const id = cueSeqRef.current;
+            setCues((prev) => [
+              ...prev.slice(-5),
+              {
+                id,
+                kind: msg.kind as "tap" | "swipe",
+                x: msg.nx as number,
+                y: msg.ny as number,
+                ...(typeof msg.nx2 === "number" ? { x2: msg.nx2 } : {}),
+                ...(typeof msg.ny2 === "number" ? { y2: msg.ny2 } : {}),
+              },
+            ]);
+            const timer = window.setTimeout(() => {
+              cueTimers.delete(timer);
+              setCues((prev) => prev.filter((item) => item.id !== id));
+            }, msg.kind === "swipe" ? 860 : 720);
+            cueTimers.add(timer);
+          }
+        } catch {
+          // Ignore malformed control payloads.
         }
-      } catch {
-        // Ignore malformed control payloads.
-      }
-    });
+      });
+    };
+
+    connect();
     return () => {
       closed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       for (const timer of cueTimers) window.clearTimeout(timer);
-      try { ws.close(1000, "stage_unmount"); } catch {}
+      cueTimers.clear();
+      try { ws?.close(1000, "stage_unmount"); } catch {}
+      ws = null;
     };
   }, [liveViewPath, p.device.pluginId, p.device.id]);
   const isNavLoading = p.navState?.navigationState === "loading";

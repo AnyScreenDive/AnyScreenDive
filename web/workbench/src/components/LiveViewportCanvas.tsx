@@ -374,7 +374,12 @@ export function LiveViewportCanvas({
     flushPendingInputs();
     if (isAIActive && NAV_KEYS.has(e.key)) onManualInterrupt?.();
     const lower = e.key.toLowerCase();
-    if (e.metaKey && !e.ctrlKey && !e.altKey && (lower === "v" || lower === "c" || lower === "x" || lower === "a" || lower === "z")) {
+    if (
+      e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (lower === "v" || lower === "c" || lower === "x" || lower === "a" || lower === "z" || lower === "y")
+    ) {
       if (lower === "v" && typeof navigator !== "undefined" && navigator.clipboard?.readText) {
         void navigator.clipboard.readText().then(
           (text) => {

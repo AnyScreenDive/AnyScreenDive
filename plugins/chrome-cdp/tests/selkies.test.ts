@@ -48,7 +48,7 @@ describe("Selkies runtime helpers and Wayland launch config", () => {
     assert.equal(basePath, "/stream/selkies/chrome-123");
     const args = buildSelkiesLaunchArgs({ port: 43210, basePath, width: 1920, height: 1080 });
     assert.ok(args.includes("--wayland"));
-    assert.ok(args.includes("--wm=true"));
+    assert.ok(args.includes("--wm=false"));
     assert.ok(args.includes("--addr=127.0.0.1"));
     assert.ok(args.includes("--port=43210"));
     assert.ok(args.includes("--subfolder=/stream/selkies/chrome-123"));

@@ -101,6 +101,18 @@ describe("BrowserProfileStore and host discovery", () => {
       });
       assert.equal(updatedStudio.profile.name, "Studio Renamed");
       assert.equal(updatedStudio.profile.defaultConfig?.viewportWidth, 1280);
+      await assert.rejects(
+        () => reloadedStore.updateProfile(studioId, { name: "   " }),
+        /Profile name cannot be empty/,
+      );
+      await assert.rejects(
+        () => reloadedStore.updateProfile(BUILTIN_BLANK_PROFILE_ID, { name: "" }),
+        /Profile name cannot be empty/,
+      );
+      await assert.rejects(
+        () => reloadedStore.updateProfile(studioId, { defaultConfig: { browserPath: "/nonexistent/evil-bin" } }),
+        /not found|not allowed/i,
+      );
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

@@ -45,7 +45,7 @@ import {
 import { ChromeCdpSession, type ChromeStreamBackend, type ChromeTargetSwitchEvent } from "./cdp-session.ts";
 import { type CdpCookieInput } from "./cookie-import.ts";
 import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
-import { withCdpTimeout } from "./process-safety.ts";
+import { cleanupPersistedChromeRuntime, withCdpTimeout } from "./process-safety.ts";
 import {
   BUILTIN_BLANK_PROFILE_ID,
   BrowserProfileStore,
@@ -340,9 +340,15 @@ export const createPlugin = async (
 
     async deleteDevice(deviceId: DeviceId): Promise<void> {
       leases.delete(deviceId);
+      const record = recordsById.get(deviceId);
       const session = sessions.get(deviceId);
       sessions.delete(deviceId);
-      if (session) await session.stop({ killProcess: true });
+      if (session) {
+        await session.stop({ killProcess: true });
+      } else if (record) {
+        const rt = await store.readRuntime(deviceId);
+        await cleanupPersistedChromeRuntime(deviceId, record.userDataDirPath, rt);
+      }
       recordsById.delete(deviceId);
       await store.delete(deviceId);
     },

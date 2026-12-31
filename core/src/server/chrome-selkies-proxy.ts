@@ -40,10 +40,14 @@ const STRIPPED_RES_HEADERS = new Set([
   "content-length",
 ]);
 
+const MAX_PROXY_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_WS_PENDING_MESSAGES = 256;
+const MAX_WS_PENDING_BYTES = 2 * 1024 * 1024;
+
 function decodeSafeSegment(raw: string): string | null {
   try {
     const val = decodeURIComponent(raw);
-    return !val || val.includes("/") || val.includes("\\") || val.includes("..") ? null : val;
+    return !val || val.includes("/") || val.includes("\\") || val.includes("..") || val.includes("\0") ? null : val;
   } catch {
     return null;
   }
@@ -51,7 +55,18 @@ function decodeSafeSegment(raw: string): string | null {
 
 function sanitizeSubPath(raw: string | undefined): string | null {
   const sub = raw && raw.length > 0 ? raw : "/";
-  if (!sub.startsWith("/") || sub.includes("\\") || sub.includes("..")) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(sub);
+  } catch {
+    return null;
+  }
+  if (!decoded.startsWith("/") || decoded.includes("\\") || decoded.includes("..") || decoded.includes("\0")) {
+    return null;
+  }
+  if (!sub.startsWith("/") || sub.includes("\\") || sub.includes("..") || sub.includes("\0")) {
+    return null;
+  }
   return sub;
 }
 
@@ -91,13 +106,34 @@ export function registerChromeSelkiesProxy(app: Hono, deps: ChromeSelkiesProxyDe
       }
     });
     const method = c.req.method.toUpperCase();
-    const res = await fetch(upstreamUrl, {
-      method,
-      headers: fwdHeaders,
-      redirect: "manual",
-      ...(method === "GET" || method === "HEAD" ? {} : { body: await c.req.arrayBuffer() }),
-      signal: AbortSignal.timeout(30_000),
-    });
+    let reqBody: ArrayBuffer | undefined;
+    if (method !== "GET" && method !== "HEAD") {
+      const lenHeader = Number(c.req.header("content-length") ?? "");
+      if (Number.isFinite(lenHeader) && lenHeader > MAX_PROXY_BODY_BYTES) {
+        return jsonError(c, 413, CORE_ERROR_CODES.BAD_REQUEST, "Selkies proxy request body exceeds 8 MiB limit");
+      }
+      reqBody = await c.req.arrayBuffer();
+      if (reqBody.byteLength > MAX_PROXY_BODY_BYTES) {
+        return jsonError(c, 413, CORE_ERROR_CODES.BAD_REQUEST, "Selkies proxy request body exceeds 8 MiB limit");
+      }
+    }
+    let res: globalThis.Response;
+    try {
+      res = await fetch(upstreamUrl, {
+        method,
+        headers: fwdHeaders,
+        redirect: "manual",
+        ...(reqBody !== undefined ? { body: reqBody } : {}),
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (err) {
+      return jsonError(
+        c,
+        502,
+        CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
+        `Upstream Selkies unreachable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
 
     const outHeaders = new Headers();
     res.headers.forEach((value, key) => {
@@ -141,11 +177,14 @@ export function createSelkiesWsUpgradeHandler(deps: ChromeSelkiesProxyDeps): Cus
       const upstreamWs = protocols?.length
         ? new WebSocket(upstreamUrl, protocols, { perMessageDeflate: false })
         : new WebSocket(upstreamUrl, { perMessageDeflate: false });
-      const pending: Array<{ data: Buffer | string; isBinary: boolean }> = [];
+      const pending: Array<{ data: Buffer | string; isBinary: boolean; bytes: number }> = [];
+      let pendingBytes = 0;
       let closed = false;
       const closeBoth = (code?: number, reason?: string) => {
         if (closed) return;
         closed = true;
+        pending.length = 0;
+        pendingBytes = 0;
         try { if (clientWs.readyState === WebSocket.OPEN) clientWs.close(code, reason); } catch {}
         try {
           if (upstreamWs.readyState === WebSocket.OPEN || upstreamWs.readyState === WebSocket.CONNECTING) {
@@ -154,6 +193,7 @@ export function createSelkiesWsUpgradeHandler(deps: ChromeSelkiesProxyDeps): Cus
         } catch {}
       };
       upstreamWs.on("open", () => {
+        pendingBytes = 0;
         for (const item of pending.splice(0)) {
           try { upstreamWs.send(item.data, { binary: item.isBinary }); } catch {}
         }
@@ -167,10 +207,16 @@ export function createSelkiesWsUpgradeHandler(deps: ChromeSelkiesProxyDeps): Cus
         const payload = isBinary
           ? (Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data))
           : data.toString();
+        const bytes = typeof payload === "string" ? Buffer.byteLength(payload, "utf8") : payload.byteLength;
         if (upstreamWs.readyState === WebSocket.OPEN) {
           try { upstreamWs.send(payload, { binary: isBinary }); } catch { closeBoth(); }
-        } else if (upstreamWs.readyState === WebSocket.CONNECTING && pending.length < 256) {
-          pending.push({ data: payload, isBinary });
+        } else if (
+          upstreamWs.readyState === WebSocket.CONNECTING &&
+          pending.length < MAX_WS_PENDING_MESSAGES &&
+          pendingBytes + bytes <= MAX_WS_PENDING_BYTES
+        ) {
+          pending.push({ data: payload, isBinary, bytes });
+          pendingBytes += bytes;
         }
       });
       upstreamWs.on("close", (code, reason) => closeBoth(code === 1005 || code === 1006 ? 1011 : code, reason.toString()));

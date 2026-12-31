@@ -146,8 +146,7 @@ export function buildSelkiesLaunchArgs(opts: {
   const height = Math.max(360, Math.round(opts.height ?? 1080));
   return [
     "--wayland",
-    "--wm=true",
-    "--wm-decorations=false",
+    "--wm=false",
     `--wayland-socket-index=${socketIndex}`,
     "--addr=127.0.0.1",
     `--port=${opts.port}`,

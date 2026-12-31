@@ -52,6 +52,21 @@ describe("input mapping", () => {
     assert.equal(keyPress.length, 2);
     assert.equal(keyPress[0]?.kind === "cdp" && keyPress[0].params.modifiers, 10);
     assert.equal(keyPress[0]?.kind === "cdp" && "text" in keyPress[0].params, false);
+    const editCases: Array<[string, Array<"ctrl" | "meta" | "shift" | "alt">, string[] | undefined]> = [
+      ["a", ["meta"], ["selectAll"]],
+      ["c", ["meta"], ["copy"]],
+      ["x", ["meta"], ["cut"]],
+      ["v", ["meta"], ["paste"]],
+      ["z", ["meta"], ["undo"]],
+      ["z", ["meta", "shift"], ["redo"]],
+      ["y", ["ctrl"], ["redo"]],
+      ["a", ["ctrl", "alt"], undefined],
+    ];
+    for (const [k, mods, expected] of editCases) {
+      const mapped = mapDeviceInputToCdp({ type: "key", key: k, action: "down", modifiers: mods }, 1000, 800);
+      assert.equal(mapped[0]?.kind, "cdp");
+      assert.deepEqual(mapped[0]?.kind === "cdp" ? mapped[0].params.commands : undefined, expected);
+    }
     assert.deepEqual(mapDeviceInputToCdp({ type: "system_key", key: "back" }, 1000, 800), [{ kind: "history_back" }]);
     assert.deepEqual(mapDeviceInputToCdp({ type: "clipboard", text: "hi", paste: true }, 1000, 800), [{ kind: "clipboard", text: "hi", paste: true }]);
     assert.deepEqual(mapBinaryKeycodeToEvent(66), { type: "system_key", key: "enter" });

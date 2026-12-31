@@ -181,6 +181,47 @@ test("extractVisualCueFromTickEvent and applySkydiveEvent extension hooks work c
   assert.equal(swipe?.frameWidth, 1080);
   assert.equal(extractVisualCueFromTickEvent({ verb: "wait" }), null);
 
+  const realClick = extractVisualCueFromTickEvent({
+    event_type: "tick",
+    action_raw: "click 395 73",
+    action_verb: "click",
+    action_args: { x: 395, y: 73 },
+    meta: { coord_space: "pixel", frame_width: 1470, frame_height: 827 },
+  });
+  assert.equal(realClick?.kind, "tap");
+  assert.ok(realClick && Math.abs(realClick.nx - 395 / 1470) < 1e-6);
+  assert.ok(realClick && Math.abs(realClick.ny - 73 / 827) < 1e-6);
+  assert.equal(realClick?.frameWidth, 1470);
+  assert.equal(realClick?.frameHeight, 827);
+
+  const realDrag = extractVisualCueFromTickEvent({
+    event_type: "tick",
+    action_raw: "drag 600 763 1160 763",
+    action_verb: "drag",
+    action_args: { x1: 600, y1: 763, x2: 1160, y2: 763 },
+    meta: { coord_space: "pixel", frame_width: 1470, frame_height: 827 },
+  });
+  assert.equal(realDrag?.kind, "swipe");
+  assert.ok(realDrag && Math.abs(realDrag.nx - 600 / 1470) < 1e-6);
+  assert.ok(realDrag && Math.abs(realDrag.nx2! - 1160 / 1470) < 1e-6);
+
+  const realLongPress = extractVisualCueFromTickEvent({
+    event_type: "tick",
+    action_verb: "long_press",
+    action_args: { x: 666, y: 469, duration_ms: 650 },
+    meta: { coord_space: "pixel", frame_width: 1470, frame_height: 827 },
+  });
+  assert.equal(realLongPress?.kind, "tap");
+
+  const norm1000 = extractVisualCueFromTickEvent({
+    event_type: "tick",
+    action_verb: "tap",
+    action_args: { x: 500, y: 250 },
+    meta: { coord_space: "normalized" },
+  });
+  assert.equal(norm1000?.nx, 0.5);
+  assert.equal(norm1000?.ny, 0.25);
+
   const customSeen: string[] = [];
   const progressSeen: string[] = [];
   const card = createInitialRunCard({ runId: "r-hook", title: "Hooks", runDirectoryPath: "/tmp/r-hook" });
@@ -197,4 +238,41 @@ test("extractVisualCueFromTickEvent and applySkydiveEvent extension hooks work c
   assert.equal(card.status, "inconclusive");
   assert.equal(card.outcome, "inconclusive");
   assert.deepEqual(progressSeen, ["[done] Run LABEL:inconclusive"]);
+});
+
+test("live-reducer counts action-only passed stages and reconciles pruned run_summary totals", () => {
+  let card = createInitialRunCard({ runId: "r-stage-fix", title: "Stage counts", runDirectoryPath: "/tmp/r-stage-fix" });
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_plan",
+    stages: [
+      { index: 1, action: "Open URL" },
+      { index: 2, action: "Verify metric" },
+      { index: 3, action: "Optional extra" },
+    ],
+  });
+  card = reduceSkydiveEvent(card, { event_type: "stage_outcome", stage_index: 1, status: "pass", audit: null });
+  assert.equal(card.stagesPassed, 1);
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 2,
+    status: "pass",
+    audit: { verdict: "pass", ok: true },
+  });
+  assert.equal(card.stagesPassed, 2);
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 3,
+    status: "pass",
+    audit: { verdict: "fail", ok: false },
+  });
+  assert.equal(card.stagesPassed, 2);
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_summary",
+    ok: true,
+    outcome: "pass",
+    passed_stages: 2,
+    total_stages: 2,
+  });
+  assert.equal(card.stagesPassed, 2);
+  assert.equal(card.totalStages, 2);
 });

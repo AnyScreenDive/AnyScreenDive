@@ -282,6 +282,47 @@ function readProcFlag(filePath: string): string | null {
   }
 }
 
+export async function cleanupPersistedChromeRuntime(
+  deviceId: string,
+  userDataDir: string,
+  runtime: ManagedChromeRuntime | null,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  if (!runtime) return;
+  const procs = await listSystemProcesses(platform);
+  if (!procs) return;
+  const safeKillPid = async (pid: number) => {
+    try {
+      process.kill(pid, platform === "win32" ? "SIGKILL" : "SIGTERM");
+    } catch {
+      return;
+    }
+    if (platform !== "win32") {
+      await waitUntilDead(() => isPidAlive(pid), 1_500, 40);
+      if (isPidAlive(pid)) {
+        try { process.kill(pid, "SIGKILL"); } catch {}
+        await waitUntilDead(() => isPidAlive(pid), 250, 30);
+      }
+    }
+  };
+  if (runtime.pid > 1) {
+    const chromeRow = procs.find((r) => r.pid === runtime.pid);
+    if (chromeRow && hasExactUserDataDirArg(chromeRow.command, userDataDir)) {
+      await safeKillPid(runtime.pid);
+    }
+  }
+  if (runtime.selkiesPid && runtime.selkiesPid > 1) {
+    const subfolderArg = `--subfolder=/stream/selkies/${encodeURIComponent(deviceId)}`;
+    const selkiesRow = procs.find((r) => r.pid === runtime.selkiesPid);
+    if (selkiesRow && selkiesRow.command.includes("selkies") && selkiesRow.command.includes(subfolderArg)) {
+      await safeKillPid(runtime.selkiesPid);
+    }
+  }
+  if (runtime.xdgRuntimeDir) {
+    await fs.rm(runtime.xdgRuntimeDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export function shouldDisableChromeSandbox(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
