@@ -323,20 +323,43 @@ export function LiveViewportCanvas({
     }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    const mapped = mapPointer(e);
+  const handleWheelRef = useRef<(e: WheelEvent) => void>(() => {});
+  handleWheelRef.current = (e: WheelEvent) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const logicalW = device.capabilities.logicalWidth || telemetry.width || device.capabilities.nativeWidth || rect.width;
+    const logicalH = device.capabilities.logicalHeight || telemetry.height || device.capabilities.nativeHeight || rect.height;
+    const fw = telemetry.width || device.capabilities.nativeWidth || rect.width;
+    const fh = telemetry.height || device.capabilities.nativeHeight || rect.height;
+    const mapped = mapClientPointToNormalized(e.clientX, e.clientY, rect, fw, fh, true);
     if (!mapped) return;
+    e.preventDefault();
+    const modeMul = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? Math.max(120, rect.height) : 1;
+    const scale = supportsMouse && rect.width > 0 ? Math.max(1, Math.min(2.4, logicalW / rect.width)) : 1;
+    const dx = e.deltaX * modeMul * scale;
+    const dy = e.deltaY * modeMul * scale;
+    if (dx === 0 && dy === 0) return;
     const pending = pendingInputRef.current;
     const prev = pending.scroll;
     pending.scroll = {
       x: mapped.nx,
       y: mapped.ny,
-      deltaX: (prev?.deltaX ?? 0) + e.deltaX,
-      deltaY: (prev?.deltaY ?? 0) + e.deltaY,
+      deltaX: (prev?.deltaX ?? 0) + dx,
+      deltaY: (prev?.deltaY ?? 0) + dy,
       isMouse: supportsMouse || isDirtyRect,
     };
+    void logicalH;
     scheduleInputFlush();
   };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const listener = (ev: WheelEvent) => handleWheelRef.current(ev);
+    canvas.addEventListener("wheel", listener, { passive: false });
+    return () => canvas.removeEventListener("wheel", listener);
+  }, [canvasRef, canvasEpoch]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (e.shiftKey && e.key === "Escape") {
@@ -350,6 +373,26 @@ export function LiveViewportCanvas({
     e.stopPropagation();
     flushPendingInputs();
     if (isAIActive && NAV_KEYS.has(e.key)) onManualInterrupt?.();
+    const lower = e.key.toLowerCase();
+    if (e.metaKey && !e.ctrlKey && !e.altKey && (lower === "v" || lower === "c" || lower === "x" || lower === "a" || lower === "z")) {
+      if (lower === "v" && typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+        void navigator.clipboard.readText().then(
+          (text) => {
+            if (text) sendJsonEvent({ type: "clipboard", text, paste: true });
+            else sendJsonEvent({ type: "key", key: "v", action: "press", modifiers: ["ctrl"] });
+          },
+          () => sendJsonEvent({ type: "key", key: "v", action: "press", modifiers: ["ctrl"] }),
+        );
+        return;
+      }
+      sendJsonEvent({
+        type: "key",
+        key: lower,
+        action: "press",
+        modifiers: e.shiftKey ? ["ctrl", "shift"] : ["ctrl"],
+      });
+      return;
+    }
     const modifiers = extractModifiers(e);
     sendJsonEvent({
       type: "key",
@@ -421,7 +464,6 @@ export function LiveViewportCanvas({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        onWheel={handleWheel}
         onKeyDown={handleKeyDown}
         onContextMenu={(e) => e.preventDefault()}
         className="block w-full h-full outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-wb-accent"

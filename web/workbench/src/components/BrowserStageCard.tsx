@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   Camera,
@@ -14,11 +14,19 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { buildStreamWsUrl } from "../lib/routes.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import type { MediaTelemetry, NavigationMeta } from "../workers/media-worker.ts";
 import { LiveStatusDot } from "./BrandLogo.tsx";
 import { INITIAL_MEDIA_TELEMETRY, LiveViewportCanvas, useFittedFrameBox, type LiveViewportHandle } from "./LiveViewportCanvas.tsx";
 import { MacSelect } from "./ui/MacPrimitives.tsx";
+
+function base64ToBlob(b64: string, mimeType: string): Blob {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mimeType || "image/jpeg" });
+}
 
 export type BrowserStageAction = "back" | "forward" | "reload" | "delete";
 
@@ -54,6 +62,54 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
   const [capturing, setCapturing] = useState(false);
   const [isUrlFocused, setIsUrlFocused] = useState(false);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const onGenRef = useRef(p.onGeneration);
+  onGenRef.current = p.onGeneration;
+
+  const liveViewPath =
+    typeof p.device.meta?.liveViewPath === "string" && p.device.meta.liveViewPath.trim()
+      ? p.device.meta.liveViewPath.trim()
+      : null;
+
+  useEffect(() => {
+    if (!liveViewPath) {
+      setLiveConnected(false);
+      return;
+    }
+    let closed = false;
+    const ws = new WebSocket(buildStreamWsUrl(p.device.pluginId, p.device.id));
+    ws.addEventListener("open", () => {
+      if (!closed) setLiveConnected(true);
+    });
+    ws.addEventListener("close", () => {
+      if (!closed) setLiveConnected(false);
+    });
+    ws.addEventListener("message", (ev) => {
+      if (closed || typeof ev.data !== "string") return;
+      try {
+        const msg = JSON.parse(ev.data) as Record<string, unknown>;
+        if (msg.type === "generation" && typeof msg.generation === "number") {
+          onGenRef.current?.(
+            msg.generation,
+            typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
+            {
+              ...(typeof msg.navigatingUrl === "string" ? { navigatingUrl: msg.navigatingUrl } : {}),
+              ...(msg.navigationState === "loading" || msg.navigationState === "idle" || msg.navigationState === "failed"
+                ? { navigationState: msg.navigationState }
+                : {}),
+              ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
+            },
+          );
+        }
+      } catch {
+        // Ignore malformed control payloads.
+      }
+    });
+    return () => {
+      closed = true;
+      try { ws.close(1000, "stage_unmount"); } catch {}
+    };
+  }, [liveViewPath, p.device.pluginId, p.device.id]);
   const isNavLoading = p.navState?.navigationState === "loading";
   const navError = p.navState?.navigationState === "failed" ? p.navState.navigationError || t("viewport.navFailed", "Failed to open page") : null;
   const displayedUrl = isUrlFocused
@@ -87,9 +143,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28);
 
   const supportsResize = p.device.capabilities.inputs.includes("resize");
-  const connected = tel.connected;
+  const connected = liveViewPath ? liveConnected : tel.connected;
   const trimmedUrl = (p.currentUrl || "").trim();
-  const isBlank = connected && tel.decodedFrames > 0 && trimmedUrl === "about:blank";
+  const isBlank = connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl === "about:blank";
   const statusColor = connected ? "var(--wb-green)" : "var(--wb-orange)";
   const statusLabel = !connected
     ? t("viewport.connecting", "Connecting")
@@ -98,9 +154,23 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
       : t("devices.stateAvailable", "Available");
 
   const handleCapture = async () => {
-    if (capturing || !handleRef.current) return;
+    if (capturing) return;
     setCapturing(true);
     try {
+      if (liveViewPath) {
+        const res = await fetch(
+          `/api/v1/devices/${encodeURIComponent(p.device.pluginId)}/${encodeURIComponent(p.device.id)}/screenshot`,
+          { credentials: "same-origin" },
+        );
+        if (!res.ok) {
+          p.onScreenshot(null);
+          return;
+        }
+        const data = (await res.json()) as { dataBase64?: string; mimeType?: string };
+        p.onScreenshot(data.dataBase64 ? base64ToBlob(data.dataBase64, data.mimeType ?? "image/jpeg") : null);
+        return;
+      }
+      if (!handleRef.current) return;
       p.onScreenshot(await handleRef.current.captureScreenshot());
     } finally {
       setCapturing(false);
@@ -237,7 +307,12 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               onChange={(e) => p.onUrlDraftChange(e.target.value)}
               spellCheck={false}
             />
-            {tel.decodedFrames > 0 || connected ? (
+            {liveViewPath ? (
+              <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+                <span className={`w-[5.5px] h-[5.5px] rounded-full ${liveConnected ? "bg-wb-green" : "bg-wb-orange"}`} />
+                <span>{liveConnected ? t("viewport.live", "Live") : t("viewport.connecting", "Connecting")}</span>
+              </span>
+            ) : tel.decodedFrames > 0 || connected ? (
               <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
                 <span className={`w-[5.5px] h-[5.5px] rounded-full ${tel.decodedFrames > 0 ? "bg-wb-green" : "bg-wb-orange"}`} />
                 <span>
@@ -290,15 +365,24 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             aspectRatio: fitted ? undefined : `${aspectW} / ${aspectH}`,
           }}
         >
-          <LiveViewportCanvas
-            device={p.device}
-            variant="bare"
-            onGeneration={p.onGeneration}
-            onTelemetry={setTel}
-            onHandleReady={(h) => {
-              handleRef.current = h;
-            }}
-          />
+          {liveViewPath ? (
+            <iframe
+              src={liveViewPath}
+              title={p.device.name}
+              allow="clipboard-read; clipboard-write"
+              className="block w-full h-full border-0 bg-wb-card"
+            />
+          ) : (
+            <LiveViewportCanvas
+              device={p.device}
+              variant="bare"
+              onGeneration={p.onGeneration}
+              onTelemetry={setTel}
+              onHandleReady={(h) => {
+                handleRef.current = h;
+              }}
+            />
+          )}
           {navError && (
             <div
               className="absolute inset-x-3 top-3 z-[12] flex items-center gap-2 px-3 py-1.5 rounded-[10px] border-[0.5px] border-wb-red/35 bg-wb-card/95 text-[11.5px] text-wb-text shadow-md backdrop-blur-md"
