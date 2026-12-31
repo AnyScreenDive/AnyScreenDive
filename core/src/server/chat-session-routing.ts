@@ -1,13 +1,16 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { CORE_ERROR_CODES, type DeviceId, type PluginId } from "@anyscreendive/protocol";
+import { CORE_ERROR_CODES, toIsoTimestampUtc, type DeviceId, type PluginId } from "@anyscreendive/protocol";
 import { resolvePiModelConfig, resolveSkydiveModelConfig } from "../config/settings.ts";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import type { SessionDeviceBinding } from "../pi/session-controller-options.ts";
+import type { SessionController } from "../pi/session-controller.ts";
 import { runSkydiveCase } from "../skydive/runner.ts";
 import { formatLoopbackHost } from "../shared/utils.ts";
 import { assertSessionTargetCompatible } from "./device-target-guard.ts";
 import { HttpRouteError } from "./route-helpers.ts";
 import type { ChatTaskRoutesDeps } from "./routes-chat-tasks.ts";
+import { collectBusyDeviceKeys, toControlTaskUpdated } from "./task-control-events.ts";
 
 export async function resolveDevicePlatform(
   plugin: { listDevices(): Promise<Array<{ id: string; platform: string }>> },
@@ -40,6 +43,50 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
   const activeTurnLeases = new WeakMap<object, { key: string; release: () => Promise<void> }>();
   const activeDeviceTurns = new Map<string, string>();
   const splitterCacheDir = path.join(deps.paths.dataRoot, "cache", "splitter");
+  type ChatTurn = { startedAt: string; signature?: string };
+  const chatTurns = new Map<string, ChatTurn>();
+  const waitingChatTurns = new WeakMap<SessionController, ChatTurn>();
+  const busyDeviceKeys = () => collectBusyDeviceKeys(deps.tasks, deps.sessionRegistry);
+
+  const publishChatTurn = (controller: SessionController, turn: ChatTurn, result?: { error: string | null }) => {
+    const pendingQuestion = controller.pendingQuestion;
+    const isTerminal = result !== undefined && !pendingQuestion;
+    const status = pendingQuestion ? "needs_input" : result ? (result.error ? "failed" : "completed") : "running";
+    const { pluginId, deviceId } = controller;
+    const signature = JSON.stringify([pluginId, deviceId, status, pendingQuestion?.requestId]);
+    if (turn.signature === signature) return;
+    turn.signature = signature;
+    deps.onTaskEvent?.(toControlTaskUpdated({
+      pluginId, deviceId, taskId: null, status, isTerminal, pendingQuestion,
+      error: result?.error ?? null, outcome: null, startedAt: turn.startedAt,
+    }, busyDeviceKeys()));
+  };
+
+  const enqueueChatTurn = (controller: SessionController, input: Parameters<SessionController["enqueueTurn"]>[0]) => {
+    const id = `turn-${randomUUID()}`;
+    const turn: ChatTurn = { startedAt: toIsoTimestampUtc(Date.now()) };
+    chatTurns.set(id, turn);
+    let failure: string | null = null;
+    const onEvent = (event: Record<string, unknown>) => {
+      if (event.turnId === id && event.type === "turn_end" && typeof event.error === "string") failure = event.error;
+    };
+    controller.on("event", onEvent);
+    const finish = () => {
+      controller.off("event", onEvent);
+      chatTurns.delete(id);
+      if (controller.pendingQuestion) {
+        waitingChatTurns.set(controller, turn);
+      }
+      publishChatTurn(controller, turn, { error: failure });
+    };
+    return controller.enqueueTurn({ ...input, turnId: id }).then(() => {
+      finish();
+    }, (err: unknown) => {
+      failure = err instanceof Error ? err.message : String(err);
+      finish();
+      throw err;
+    });
+  };
 
   const assertDeviceTurnAvailable = (pluginId: PluginId, deviceId: DeviceId, sessionId: string) => {
     const deviceKey = `${pluginId}:${deviceId}`;
@@ -154,9 +201,16 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
         }
         activeTurnLeases.set(controller, { key: nextKey, release });
         activeDeviceTurns.delete(previousLease.key);
+        if (task) deps.onTaskEvent?.(toControlTaskUpdated(task, busyDeviceKeys()));
+        else {
+          const chat = chatTurns.get(turnId);
+          if (chat) publishChatTurn(controller, chat);
+        }
         await previousLease.release().catch(() => {});
       }),
-      onTurnStart: async (pid, did) => {
+      onTurnStart: async (pid, did, turnId) => {
+        const chat = chatTurns.get(turnId);
+        if (chat) publishChatTurn(controller, chat);
         const deviceKey = `${pid}:${did}`;
         const owner = activeDeviceTurns.get(deviceKey);
         if (owner && owner !== opts.sessionId) {
@@ -248,6 +302,18 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
 
     if (!wiredControllers.has(controller)) {
       wiredControllers.add(controller);
+      controller.on("pending_question_changed", () => {
+        const id = controller.accumulator.activeTurnId;
+        const active = id ? chatTurns.get(id) : undefined;
+        const waiting = waitingChatTurns.get(controller);
+        if (active) publishChatTurn(controller, active);
+        else if (waiting && !controller.pendingQuestion) {
+          waitingChatTurns.delete(controller);
+          publishChatTurn(controller, waiting, { error: null });
+        } else {
+          deps.onTaskEvent?.({ type: "busy_devices_changed", busyDeviceKeys: busyDeviceKeys() });
+        }
+      });
       controller.on("event", (payload: Record<string, unknown>) => {
         deps.onChatEvent?.(
           {
@@ -268,5 +334,5 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
     return controller;
   };
 
-  return { activeDeviceTurns, assertDeviceTurnAvailable, ensureDeviceController, splitterCacheDir };
+  return { activeDeviceTurns, assertDeviceTurnAvailable, ensureDeviceController, enqueueChatTurn, splitterCacheDir };
 }

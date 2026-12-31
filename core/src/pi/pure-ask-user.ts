@@ -234,28 +234,36 @@ export function reduceAskUserState(
   }
 }
 
-export function createAskUserRuntimeState(initialMode: unknown = "interactive"): AskUserRuntimeState {
+export function createAskUserRuntimeState(
+  initialMode: unknown = "interactive",
+  onPendingChange?: () => void,
+): AskUserRuntimeState {
   let state: AskUserState = { phase: "idle", mode: normalizeInteractionMode(initialMode) };
+  function pendingQuestion() {
+    return state.phase === "awaiting_user" || state.phase === "needs_input" ? state.pendingQuestion : null;
+  }
+  function dispatch(event: AskUserEvent) {
+    const previous = pendingQuestion();
+    const result = reduceAskUserState(state, event);
+    state = result.nextState;
+    if (previous !== pendingQuestion()) onPendingChange?.();
+    return result.effects;
+  }
 
   return {
     getState: () => state,
     getInteractionMode: () => state.mode,
     setInteractionMode: (mode, fallback) => {
       const nextMode = normalizeInteractionMode(mode, fallback ?? state.mode);
-      state = reduceAskUserState(state, { type: "set_mode", mode: nextMode }).nextState;
+      dispatch({ type: "set_mode", mode: nextMode });
       return state.mode;
     },
     resetForTurn: () => {
-      state = reduceAskUserState(state, { type: "reset_turn" }).nextState;
+      dispatch({ type: "reset_turn" });
     },
-    dispatch: (event) => {
-      const result = reduceAskUserState(state, event);
-      state = result.nextState;
-      return result.effects;
-    },
+    dispatch,
     isNeedsInputTriggered: () => state.phase === "needs_input",
-    getPendingQuestion: () =>
-      state.phase === "awaiting_user" || state.phase === "needs_input" ? state.pendingQuestion : null,
+    getPendingQuestion: pendingQuestion,
     onBeforeToolCall: () =>
       state.phase === "needs_input"
         ? { block: true, reason: NEEDS_INPUT_TOOL_TEXT, terminate: true }

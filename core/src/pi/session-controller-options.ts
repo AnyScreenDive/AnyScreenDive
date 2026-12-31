@@ -57,7 +57,7 @@ export interface SessionControllerOptions extends SessionDeviceBinding {
     turnId: string,
     commit: (binding: SessionDeviceBinding) => void,
   ) => Promise<void>;
-  readonly onTurnStart?: (pluginId: PluginId, deviceId: DeviceId) => Promise<void> | void;
+  readonly onTurnStart?: (pluginId: PluginId, deviceId: DeviceId, turnId: string) => Promise<void> | void;
   readonly onTurnEnd?: (pluginId: PluginId, deviceId: DeviceId) => Promise<void> | void;
   readonly piExtension?: CorePiExtensionHooks;
 }

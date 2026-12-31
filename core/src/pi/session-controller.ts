@@ -113,7 +113,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.binding = opts;
     this.sessionDir = opts.sessionDir;
     this.mediaRoot = opts.mediaRoot;
-    this.askUserState = createAskUserRuntimeState(opts.interactionMode ?? "interactive");
+    this.askUserState = createAskUserRuntimeState(opts.interactionMode ?? "interactive", () => this.emit("pending_question_changed"));
     this.serialQueue.on("idle", () => {
       if (!this.isTurnActive) this.emit("turn_idle", this.sessionId);
     });
@@ -812,7 +812,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     const abort = new AbortController();
     this.activeAbort = abort;
     try {
-      await this.opts.onTurnStart?.(this.pluginId, this.deviceId);
+      await this.opts.onTurnStart?.(this.pluginId, this.deviceId, tid);
       const baseCfg = await this.refreshLlmConfig();
       if (input.model?.trim()) {
         this.activeLlmConfig = { ...baseCfg, model: input.model.trim() };

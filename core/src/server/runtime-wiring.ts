@@ -32,6 +32,7 @@ import { HostEventsDetector } from "./host-events.ts";
 import { createTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
 import { registerDeviceRoutes } from "./routes-devices.ts";
 import { registerSystemRoutes, type CoreLogEntry } from "./routes-system.ts";
+import { collectBusyDeviceKeys } from "./task-control-events.ts";
 import type { ChatSocketTarget, CoreWsHub } from "./ws-hub.ts";
 import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 
@@ -181,6 +182,12 @@ export class CoreRuntime implements AsyncDisposable {
     });
 
     opts.wsHub.setHandlers({
+      onControlConnection: (ws) => {
+        ws.send(JSON.stringify({
+          type: "control_snapshot",
+          busyDeviceKeys: collectBusyDeviceKeys(this.tasks, this.sessionRegistry),
+        }));
+      },
       onChatConnection: (ws, _sessionId, _req, target) => {
         if (!target?.sessionId && !(target?.pluginId && target.deviceId)) return;
         const onMessage = (raw: RawData, isBinary: boolean) => {

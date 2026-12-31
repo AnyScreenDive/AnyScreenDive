@@ -47,6 +47,9 @@ import {
 } from "./device-target-guard.ts";
 import type { CoreExtensionHooks } from "./extension-types.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
+import { collectBusyDeviceKeys, toControlTaskUpdated } from "./task-control-events.ts";
+
+export { toControlTaskUpdated };
 
 export interface ManagedTaskRecord {
   readonly taskId: string;
@@ -180,37 +183,6 @@ export function toTaskSnapshot(rec: ManagedTaskRecord) {
   };
 }
 
-export function toControlTaskUpdated(
-  rec: ManagedTaskRecord,
-  busyDeviceKeys: string[],
-): Extract<ControlEvent, { type: "task_updated" }> {
-  return {
-    type: "task_updated",
-    pluginId: rec.pluginId,
-    deviceId: rec.deviceId,
-    taskId: rec.taskId,
-    status: rec.status,
-    isTerminal: rec.isTerminal,
-    isDeviceUIAutomationRunning: !rec.isTerminal && rec.status === "running",
-    intentText: rec.status === "needs_input" ? "Waiting for input" : rec.isTerminal ? null : "Running task",
-    actionText: rec.pendingQuestion?.title ?? rec.error ?? null,
-    harnessStatus: rec.status,
-    stagesPassed: rec.outcome === "pass" ? 1 : 0,
-    totalStages: rec.outcome ? 1 : 0,
-    tickCount: 0,
-    startedAtMs: Date.parse(rec.startedAt) || null,
-    busyDeviceKeys,
-  };
-}
-
-function listBusyKeys(store: TaskStore): string[] {
-  const keys = new Set<string>();
-  for (const t of store.running.values()) {
-    if (!t.isTerminal) keys.add(`${t.pluginId}:${t.deviceId}`);
-  }
-  return [...keys];
-}
-
 function parseSessionIdParam(c: Context): string {
   const raw = parseDecodedParam(c, "sessionId");
   const parsed = SessionIdSchema.safeParse(raw);
@@ -222,7 +194,7 @@ function parseSessionIdParam(c: Context): string {
 
 export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): void {
   installRouteErrorHandler(app);
-  const { activeDeviceTurns, assertDeviceTurnAvailable, ensureDeviceController, splitterCacheDir } = createChatSessionRouting(deps);
+  const { activeDeviceTurns, assertDeviceTurnAvailable, ensureDeviceController, enqueueChatTurn, splitterCacheDir } = createChatSessionRouting(deps);
 
   app.get("/api/v1/sessions", async (c) => {
     const rawLimit = c.req.query("limit");
@@ -325,6 +297,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       mediaRoot: deps.paths.chatMediaDir,
       sessionId,
     });
+    deps.onTaskEvent?.({ type: "busy_devices_changed", busyDeviceKeys: collectBusyDeviceKeys(deps.tasks, deps.sessionRegistry) });
     return c.json({ ok: true, sessionId, ...removed });
   });
 
@@ -380,7 +353,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         ? await persistPromptImages(deps.paths.chatMediaDir, sessionId, req.images)
         : undefined;
       return {
-        turnPromise: controller.enqueueTurn({
+        turnPromise: enqueueChatTurn(controller, {
           prompt: req.prompt,
           ...(images?.length ? { images } : {}),
           interactionMode: req.interactionMode,
@@ -446,7 +419,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const tasks = listAllTasks(deps.tasks)
       .filter((t) => (!pluginId || t.pluginId === pluginId) && (!deviceId || t.deviceId === deviceId) && (!taskId || t.taskId === taskId))
       .map(toTaskSnapshot);
-    return c.json({ ok: true, count: tasks.length, tasks });
+    return c.json({ ok: true, count: tasks.length, tasks, busyDeviceKeys: collectBusyDeviceKeys(deps.tasks, deps.sessionRegistry) });
   });
 
   app.get("/api/v1/tasks/:taskId", (c) => {
@@ -506,7 +479,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     };
 
     const publishUpdate = () => {
-      deps.onTaskEvent?.(toControlTaskUpdated(rec, listBusyKeys(deps.tasks)));
+      deps.onTaskEvent?.(toControlTaskUpdated(rec, collectBusyDeviceKeys(deps.tasks, deps.sessionRegistry)));
       deps.onChatEvent?.(
         { type: "task_updated", task: toTaskSnapshot(rec) },
         { pluginId: rec.pluginId, deviceId: rec.deviceId, sessionId: rec.sessionId },
