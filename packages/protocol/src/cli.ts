@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { CapabilitiesSnapshotSchema } from "./capabilities.ts";
 import { AskUserRequestSchema, InteractionModeSchema, RunOutcomeSchema } from "./chat.ts";
-import { BuildChannelSchema, DeviceIdSchema, PluginIdSchema } from "./common.ts";
+import { BuildChannelSchema, DeviceIdSchema, GenerationIdSchema, PluginIdSchema } from "./common.ts";
 
 /** Frozen CLI exit codes (synced with `skills/anyscreendive/SKILL.md`). */
 export const CLI_EXIT_CODES = {
@@ -46,6 +46,11 @@ export const TaskRunRequestSchema = z.object({
   async: z.boolean().optional(),
   timeoutSec: z.number().positive().optional(),
   interactionMode: InteractionModeSchema.default("non_interactive"),
+  cookiesFile: z.string().min(1).optional(),
+  headersFile: z.string().min(1).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  httpMockFiles: z.array(z.string().min(1)).optional(),
+  targetGeneration: GenerationIdSchema.optional(),
 });
 export type TaskRunRequest = z.infer<typeof TaskRunRequestSchema>;
 

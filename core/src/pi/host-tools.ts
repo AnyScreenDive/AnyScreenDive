@@ -82,6 +82,10 @@ export const RunSkydiveCaseParamsSchema = z.object({
   maxSteps: z.number().optional().describe("Optional max step count (default 25)."),
   hasWriteAction: z.boolean().optional().describe("True if this task mutates external or device state."),
   noSidecarAudit: z.boolean().optional().describe("Disable asynchronous sidecar audit."),
+  cookiesFile: z.string().min(1).optional().describe("Optional path to pre-navigation cookies JSON fixture."),
+  headersFile: z.string().min(1).optional().describe("Optional path to pre-navigation headers JSON fixture."),
+  headers: z.record(z.string(), z.string()).optional().describe("Optional pre-navigation HTTP headers map."),
+  httpMockFiles: z.array(z.string().min(1)).optional().describe("Optional HTTP mock rule files to apply."),
 });
 
 export const DeviceControlParamsSchema = z.object({
@@ -116,7 +120,7 @@ function makeTextReply(text: string, details: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text }], details };
 }
 
-function wrapWithPiDefineTool(runtime: PiRuntime | undefined, def: HostToolDefinition): HostToolDefinition {
+export function wrapWithPiDefineTool(runtime: PiRuntime | undefined, def: HostToolDefinition): HostToolDefinition {
   if (!runtime?.defineTool) return def;
   return runtime.defineTool(def as unknown as Parameters<PiRuntime["defineTool"]>[0]) as unknown as HostToolDefinition;
 }
@@ -136,7 +140,17 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
       if (!parsed.success) {
         return makeTextReply("run_skydive_case requires a non-empty prompt", { ok: false, error: "MISSING_PROMPT" });
       }
-      const { prompt, maxWallSec, maxSteps, hasWriteAction, noSidecarAudit } = parsed.data;
+      const {
+        prompt,
+        maxWallSec,
+        maxSteps,
+        hasWriteAction,
+        noSidecarAudit,
+        cookiesFile,
+        headersFile,
+        headers,
+        httpMockFiles,
+      } = parsed.data;
       const defaults = ctx.getDefaultSkydiveConfig();
       const rawGen = ctx.getGeneration?.();
       const targetGeneration = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
@@ -149,6 +163,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
           maxSteps,
           hasWriteAction: Boolean(hasWriteAction),
           noSidecarAudit: Boolean(noSidecarAudit),
+          ...(cookiesFile ? { cookiesFile } : {}),
+          ...(headersFile ? { headersFile } : {}),
+          ...(headers ? { headers } : {}),
+          ...(httpMockFiles?.length ? { httpMockFiles } : {}),
         },
         signal,
         (text, stageIndex, stageTotal, phase) => {

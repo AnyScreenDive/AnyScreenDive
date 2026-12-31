@@ -44,6 +44,7 @@ export interface AuthCheckResult {
   readonly ok: boolean;
   readonly status: 101 | 200 | 401 | 403;
   readonly authMethod?: "bearer" | "cookie";
+  readonly sessionId?: string;
   readonly errorCode?: string;
   readonly error?: string;
 }
@@ -94,6 +95,17 @@ function serializeSessionCookie(value: string, secure: boolean, cookieName: stri
     path: "/",
     httpOnly: true,
     sameSite: "Strict",
+    ...(secure ? { secure: true } : {}),
+  });
+}
+
+function serializeClearedSessionCookie(secure: boolean, cookieName: string): string {
+  return serializeCookie(cookieName, "", {
+    path: "/",
+    httpOnly: true,
+    sameSite: "Strict",
+    maxAge: 0,
+    expires: new Date(0),
     ...(secure ? { secure: true } : {}),
   });
 }
@@ -301,13 +313,42 @@ export class AuthCookieManager {
     };
   }
 
-  validateSessionCookie(cookieHeader: string | undefined): boolean {
-    if (!cookieHeader) return false;
+  extractSessionIdFromCookie(cookieHeader: string | undefined): string | null {
+    if (!cookieHeader) return null;
     const parsed = parseCookies(cookieHeader);
     const sessionId =
       parsed[this.primaryCookieName] ??
       (this.compatCookieName ? parsed[this.compatCookieName] : undefined);
-    return Boolean(sessionId && this.sessions.has(sessionId));
+    return sessionId && this.sessions.has(sessionId) ? sessionId : null;
+  }
+
+  validateSessionCookie(cookieHeader: string | undefined): boolean {
+    return this.extractSessionIdFromCookie(cookieHeader) !== null;
+  }
+
+  revokeSessionFromCookie(cookieHeader: string | undefined): {
+    readonly revokedSessionId: string | null;
+    readonly clearCookieHeaders: string[];
+  } {
+    let revokedSessionId: string | null = null;
+    if (cookieHeader) {
+      const parsed = parseCookies(cookieHeader);
+      for (const name of [this.primaryCookieName, this.compatCookieName]) {
+        if (!name) continue;
+        const candidate = parsed[name];
+        if (candidate) {
+          if (this.sessions.has(candidate) && !revokedSessionId) {
+            revokedSessionId = candidate;
+          }
+          this.sessions.delete(candidate);
+        }
+      }
+    }
+    const clearCookieHeaders = [serializeClearedSessionCookie(this.secureCookie, this.primaryCookieName)];
+    if (this.compatCookieName) {
+      clearCookieHeaders.push(serializeClearedSessionCookie(this.secureCookie, this.compatCookieName));
+    }
+    return { revokedSessionId, clearCookieHeaders };
   }
 
   revokeAllSessions(): void {
@@ -337,8 +378,11 @@ export class AuthCookieManager {
     if (this.verifyBearerToken(headers.authorization, headers.tokenHeader)) {
       return { ok: true, status: okStatus, authMethod: "bearer" };
     }
-    if ((!isWs || headers.origin !== undefined) && this.validateSessionCookie(headers.cookie)) {
-      return { ok: true, status: okStatus, authMethod: "cookie" };
+    if (!isWs || headers.origin !== undefined) {
+      const sessionId = this.extractSessionIdFromCookie(headers.cookie);
+      if (sessionId) {
+        return { ok: true, status: okStatus, authMethod: "cookie", sessionId };
+      }
     }
     return {
       ok: false,

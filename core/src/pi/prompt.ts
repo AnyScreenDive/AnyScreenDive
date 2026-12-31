@@ -14,6 +14,7 @@ export interface SystemPromptOptions {
   readonly toolNames?: readonly string[];
   readonly skillNames?: readonly string[];
   readonly locale?: string;
+  readonly appendix?: string;
 }
 
 function buildLanguageGuideline(rawLocale: string | undefined): string {
@@ -69,5 +70,6 @@ export function buildSystemPrompt(opts: SystemPromptOptions = {}): string {
     "- Call `ask_user` only when blocked by missing credentials, target parameters, or user decisions.",
     buildLanguageGuideline(opts.locale),
     "- Keep responses concise, factual, and grounded strictly in observed tool results and screenshots.",
+    ...(opts.appendix?.trim() ? ["", opts.appendix.trim()] : []),
   ].join("\n");
 }

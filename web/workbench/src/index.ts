@@ -10,7 +10,10 @@ export {
   type TlsTier,
 } from "./store/apiClient.ts";
 export {
+  setCustomControlEventHandler,
   useWorkbenchStore,
+  type CustomControlEventHandler,
+  type CustomControlEventPayload,
   type ThemePreference,
   type WorkbenchStoreState,
 } from "./store/workbenchStore.ts";

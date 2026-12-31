@@ -22,6 +22,23 @@ export class CliExitError extends Error {
   }
 }
 
+export type CliCommandHandler = (args: string[], ctx: CliContext) => Promise<void> | void;
+
+export interface RegisteredCliCommand {
+  readonly name: string;
+  readonly summary?: string;
+  readonly run: CliCommandHandler;
+}
+
+export interface CliCommandRegistry {
+  register(name: string, handler: CliCommandHandler, opts?: { readonly summary?: string }): void;
+}
+
+export interface CoreCliExtension {
+  registerCliCommands?(registry: CliCommandRegistry): void;
+  readonly flagAliases?: Readonly<Record<string, string>>;
+}
+
 export interface CliContext {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
@@ -39,6 +56,7 @@ export interface CliContext {
   readonly readFile: (filePath: string) => Promise<string>;
   readonly readStdin: () => Promise<string>;
   readonly launchChromeApp: (opts: ChromeAppLaunchOptions) => Promise<ChromeAppLaunchResult>;
+  readonly cliExtension?: CoreCliExtension;
 }
 
 export function cliBinName(appName: string, channel: BuildChannel): string {

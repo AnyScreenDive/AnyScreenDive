@@ -35,6 +35,11 @@ export interface CoreWsHubOptions {
   readonly handlers?: CoreWsHandlers;
   readonly pingIntervalMs?: number;
   readonly onActivity?: () => void;
+  readonly isStreamPluginRegistered?: (pluginId: string) => boolean;
+  readonly isKnownChatSessionId?: (sessionId: string) => Promise<boolean> | boolean;
+  readonly resolveChatWsTarget?: (
+    rawSegment: string,
+  ) => Promise<ChatSocketTarget | null | undefined> | ChatSocketTarget | null | undefined;
 }
 
 export type WsRole = "control" | "stream" | "chat";
@@ -187,15 +192,26 @@ function isLogControlEvent(event: unknown): boolean {
   return false;
 }
 
+interface SocketAuthMeta {
+  readonly authMethod?: "bearer" | "cookie";
+  readonly sessionId?: string;
+}
+
 export class CoreWsHub implements AsyncDisposable {
   readonly binaryStreamPerMessageDeflate = false as const;
   private readonly authManager: AuthCookieManager;
   private readonly pingIntervalMs: number;
   private readonly onActivity?: () => void;
+  private isStreamPluginRegistered?: (pluginId: string) => boolean;
+  private isKnownChatSessionId?: (sessionId: string) => Promise<boolean> | boolean;
+  private resolveChatWsTarget?: (
+    rawSegment: string,
+  ) => Promise<ChatSocketTarget | null | undefined> | ChatSocketTarget | null | undefined;
   private handlers: CoreWsHandlers;
   private readonly customUpgrades: CustomUpgradeEntry[] = [];
   private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   private readonly sockets = new Map<WebSocket, WsRole>();
+  private readonly socketAuth = new WeakMap<WebSocket, SocketAuthMeta>();
   private readonly chatTargets = new Map<WebSocket, ChatSocketTarget>();
   private readonly missedPongs = new WeakMap<WebSocket, number>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -205,6 +221,27 @@ export class CoreWsHub implements AsyncDisposable {
     this.handlers = opts.handlers ?? {};
     this.pingIntervalMs = opts.pingIntervalMs ?? 15_000;
     this.onActivity = opts.onActivity;
+    this.isStreamPluginRegistered = opts.isStreamPluginRegistered;
+    this.isKnownChatSessionId = opts.isKnownChatSessionId;
+    this.resolveChatWsTarget = opts.resolveChatWsTarget;
+  }
+
+  setRoutingHooks(hooks: {
+    readonly isStreamPluginRegistered?: (pluginId: string) => boolean;
+    readonly isKnownChatSessionId?: (sessionId: string) => Promise<boolean> | boolean;
+    readonly resolveChatWsTarget?: (
+      rawSegment: string,
+    ) => Promise<ChatSocketTarget | null | undefined> | ChatSocketTarget | null | undefined;
+  }): void {
+    if (hooks.isStreamPluginRegistered !== undefined) {
+      this.isStreamPluginRegistered = hooks.isStreamPluginRegistered;
+    }
+    if (hooks.isKnownChatSessionId !== undefined) {
+      this.isKnownChatSessionId = hooks.isKnownChatSessionId;
+    }
+    if (hooks.resolveChatWsTarget !== undefined) {
+      this.resolveChatWsTarget = hooks.resolveChatWsTarget;
+    }
   }
 
   setHandlers(handlers: CoreWsHandlers): void {
@@ -281,9 +318,11 @@ export class CoreWsHub implements AsyncDisposable {
     head: Buffer,
     role: WsRole,
     onOpen: (ws: WebSocket) => void,
+    authMeta?: SocketAuthMeta,
   ): void {
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       this.sockets.set(ws, role);
+      if (authMeta) this.socketAuth.set(ws, authMeta);
       this.missedPongs.set(ws, 0);
       this.onActivity?.();
       const drop = () => this.dropSocket(ws);
@@ -294,12 +333,28 @@ export class CoreWsHub implements AsyncDisposable {
     });
   }
 
+  private tryCustomUpgrades(req: IncomingMessage, socket: Duplex, head: Buffer, pathname: string): boolean {
+    const normPath = normalizeUpgradePath(pathname);
+    for (const entry of this.customUpgrades) {
+      if (entry.aliasPaths && !entry.aliasPaths.has(normPath)) continue;
+      if (entry.handler(req, socket, head, pathname)) {
+        this.onActivity?.();
+        return true;
+      }
+    }
+    return false;
+  }
+
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const auth = this.authManager.verifyWebSocketUpgrade(req);
     if (!auth.ok) {
       rejectUpgrade(socket, auth.status, auth.error ?? "Unauthorized");
       return;
     }
+    const authMeta: SocketAuthMeta = {
+      ...(auth.authMethod ? { authMethod: auth.authMethod } : {}),
+      ...(auth.sessionId ? { sessionId: auth.sessionId } : {}),
+    };
     let pathname: string;
     try {
       pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
@@ -309,22 +364,36 @@ export class CoreWsHub implements AsyncDisposable {
     }
 
     if (pathname === "/ws/control") {
-      this.upgrade(req, socket, head, "control", (ws) => {
-        ws.on("message", (data, isBinary) => {
-          this.onActivity?.();
-          this.handlers.onControlMessage?.(ws, data, isBinary);
-        });
-        this.handlers.onControlConnection?.(ws, req);
-      });
+      this.upgrade(
+        req,
+        socket,
+        head,
+        "control",
+        (ws) => {
+          ws.on("message", (data, isBinary) => {
+            this.onActivity?.();
+            this.handlers.onControlMessage?.(ws, data, isBinary);
+          });
+          this.handlers.onControlConnection?.(ws, req);
+        },
+        authMeta,
+      );
       return;
     }
 
     if (pathname === "/ws/chat") {
-      this.upgrade(req, socket, head, "chat", (ws) => {
-        const target: ChatSocketTarget = {};
-        this.chatTargets.set(ws, target);
-        this.handlers.onChatConnection?.(ws, null, req, target);
-      });
+      this.upgrade(
+        req,
+        socket,
+        head,
+        "chat",
+        (ws) => {
+          const target: ChatSocketTarget = {};
+          this.chatTargets.set(ws, target);
+          this.handlers.onChatConnection?.(ws, null, req, target);
+        },
+        authMeta,
+      );
       return;
     }
     const chatDeviceMatch = /^\/ws\/chat\/([^/]+)\/([^/]+)$/.exec(pathname);
@@ -335,11 +404,18 @@ export class CoreWsHub implements AsyncDisposable {
         rejectUpgrade(socket, 400, "Invalid chat path encoding");
         return;
       }
-      this.upgrade(req, socket, head, "chat", (ws) => {
-        const target: ChatSocketTarget = { pluginId, deviceId };
-        this.chatTargets.set(ws, target);
-        this.handlers.onChatConnection?.(ws, null, req, target);
-      });
+      this.upgrade(
+        req,
+        socket,
+        head,
+        "chat",
+        (ws) => {
+          const target: ChatSocketTarget = { pluginId, deviceId };
+          this.chatTargets.set(ws, target);
+          this.handlers.onChatConnection?.(ws, null, req, target);
+        },
+        authMeta,
+      );
       return;
     }
     const chatMatch = /^\/ws\/chat\/([^/]+)$/.exec(pathname);
@@ -349,11 +425,49 @@ export class CoreWsHub implements AsyncDisposable {
         rejectUpgrade(socket, 400, "Invalid chat path encoding");
         return;
       }
-      this.upgrade(req, socket, head, "chat", (ws) => {
-        const target: ChatSocketTarget = { sessionId: targetId };
-        this.chatTargets.set(ws, target);
-        this.handlers.onChatConnection?.(ws, targetId, req, target);
-      });
+      if (!this.resolveChatWsTarget) {
+        this.upgrade(
+          req,
+          socket,
+          head,
+          "chat",
+          (ws) => {
+            const target: ChatSocketTarget = { sessionId: targetId };
+            this.chatTargets.set(ws, target);
+            this.handlers.onChatConnection?.(ws, targetId, req, target);
+          },
+          authMeta,
+        );
+        return;
+      }
+      const noopErr = () => {};
+      socket.on("error", noopErr);
+      void (async () => {
+        let resolved: ChatSocketTarget | null = null;
+        try {
+          const isSession = this.isKnownChatSessionId ? await this.isKnownChatSessionId(targetId) : false;
+          if (!isSession && this.resolveChatWsTarget) {
+            resolved = (await this.resolveChatWsTarget(targetId)) ?? null;
+          }
+        } catch {
+          resolved = null;
+        } finally {
+          socket.off("error", noopErr);
+        }
+        if (socket.destroyed || !socket.writable) return;
+        const target: ChatSocketTarget = resolved ?? { sessionId: targetId };
+        this.upgrade(
+          req,
+          socket,
+          head,
+          "chat",
+          (ws) => {
+            this.chatTargets.set(ws, target);
+            this.handlers.onChatConnection?.(ws, target.sessionId ?? null, req, target);
+          },
+          authMeta,
+        );
+      })();
       return;
     }
 
@@ -365,22 +479,48 @@ export class CoreWsHub implements AsyncDisposable {
         rejectUpgrade(socket, 400, "Invalid stream path encoding");
         return;
       }
-      this.upgrade(req, socket, head, "stream", (ws) => {
-        this.handlers.onStreamConnection?.(ws, pluginId, deviceId, req);
-      });
+      if (this.isStreamPluginRegistered && !this.isStreamPluginRegistered(pluginId)) {
+        if (this.tryCustomUpgrades(req, socket, head, pathname)) {
+          return;
+        }
+      }
+      this.upgrade(
+        req,
+        socket,
+        head,
+        "stream",
+        (ws) => {
+          this.handlers.onStreamConnection?.(ws, pluginId, deviceId, req);
+        },
+        authMeta,
+      );
       return;
     }
 
-    const normPath = normalizeUpgradePath(pathname);
-    for (const entry of this.customUpgrades) {
-      if (entry.aliasPaths && !entry.aliasPaths.has(normPath)) continue;
-      if (entry.handler(req, socket, head, pathname)) {
-        this.onActivity?.();
-        return;
-      }
+    if (this.tryCustomUpgrades(req, socket, head, pathname)) {
+      return;
     }
 
     rejectUpgrade(socket, 404, `Unknown WebSocket endpoint: ${pathname}`);
+  }
+
+  closeAuthenticatedBrowserSockets(opts: {
+    readonly sessionId?: string;
+    readonly code?: number;
+    readonly reason?: string;
+  } = {}): number {
+    const code = opts.code ?? 4001;
+    const reason = opts.reason ?? "Session ended";
+    let closed = 0;
+    for (const ws of [...this.sockets.keys()]) {
+      const meta = this.socketAuth.get(ws);
+      if (meta?.authMethod !== "cookie") continue;
+      if (opts.sessionId && meta.sessionId && meta.sessionId !== opts.sessionId) continue;
+      safeClose(ws, code, reason);
+      this.dropSocket(ws);
+      closed += 1;
+    }
+    return closed;
   }
 
   broadcastControl(event: ControlEvent): void {

@@ -33,6 +33,7 @@ export interface AuthStatusDTO {
   readonly caFingerprintSha256?: string | null;
   readonly passwordConfigured?: boolean;
   readonly setupRequired?: boolean;
+  readonly extensions?: Readonly<Record<string, unknown>>;
 }
 
 export class ApiError extends Error {

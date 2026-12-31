@@ -17,6 +17,20 @@ import type {
 } from "./types.ts";
 
 export type ThemePreference = "system" | "light" | "dark";
+export type CustomControlEventPayload = Extract<ControlEventDTO, { type: "custom" }>;
+export type CustomControlEventHandler = (event: CustomControlEventPayload) => void;
+
+let customControlEventHandler: CustomControlEventHandler | null = null;
+
+/** Registers a listener for generic `ControlEvent` `type === "custom"` events. */
+export function setCustomControlEventHandler(handler: CustomControlEventHandler | null): () => void {
+  customControlEventHandler = handler;
+  return () => {
+    if (customControlEventHandler === handler) {
+      customControlEventHandler = null;
+    }
+  };
+}
 
 const THEME_STORAGE_KEY = "anyscreendive.theme";
 const LLM_ONBOARDING_DISMISSED_KEY = "anyscreendive.llmOnboardingDismissed";
@@ -418,7 +432,9 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
             nextBusyKeys = [...ev.busyDeviceKeys];
             break;
           case "reports_changed":
+            break;
           case "custom":
+            customControlEventHandler?.(ev);
             break;
           case "log":
             incomingLogs.push({

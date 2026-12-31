@@ -135,6 +135,8 @@ export const CORE_ERROR_CODES = {
   BROWSER_NOT_FOUND: "BROWSER_NOT_FOUND",
   PLUGIN_NOT_FOUND: "PLUGIN_NOT_FOUND",
   DEVICE_NOT_FOUND: "DEVICE_NOT_FOUND",
+  INCOMPATIBLE_DEVICE_KIND: "INCOMPATIBLE_DEVICE_KIND",
+  SESSION_ACTIVE_ON_OTHER_DEVICE: "SESSION_ACTIVE_ON_OTHER_DEVICE",
 } as const;
 export type CoreErrorCode = (typeof CORE_ERROR_CODES)[keyof typeof CORE_ERROR_CODES];
 
@@ -224,6 +226,7 @@ export const AuthStatusResponseSchema = z.object({
   caFingerprintSha256: z.string().nullable().optional(),
   passwordConfigured: z.boolean().optional(),
   setupRequired: z.boolean().optional(),
+  extensions: z.record(z.string(), z.unknown()).optional(),
 });
 export type AuthStatusResponse = z.infer<typeof AuthStatusResponseSchema>;
 

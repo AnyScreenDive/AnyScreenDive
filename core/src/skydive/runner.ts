@@ -22,6 +22,7 @@ import {
   type SkydiveDialect,
   type SkydiveRunStatus,
 } from "@anyscreendive/protocol";
+import type { CoreSkydiveExtensionHooks } from "../server/extension-types.ts";
 import { sanitizeNoProxyForPython } from "../shared/utils.ts";
 import { EventsJsonlTailer } from "./events-tail.ts";
 import {
@@ -88,6 +89,11 @@ export interface SkydiveRunRequest {
   readonly deviceId: DeviceId;
   readonly platform: string;
   readonly targetGeneration?: GenerationId;
+  readonly cookiesFile?: string;
+  readonly headersFile?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly httpMockFiles?: readonly string[];
+  readonly resolveLaunch?: CoreSkydiveExtensionHooks["resolveLaunch"];
   readonly maxWallSec?: number;
   readonly maxSteps?: number;
   readonly hasWriteAction?: boolean;
@@ -442,15 +448,61 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     const goalFile = path.join(runDir, "goal.txt");
     await writeFile(goalFile, req.prompt, { encoding: "utf8", mode: 0o600 });
     const skydiveDir = resolveSkydiveDir(req);
-    const pythonPath = await resolveSkydivePython(
+    const defaultPython = await resolveSkydivePython(
       req.pythonPath,
       req.repoRoot,
       process.platform,
       req.baseEnv ?? process.env,
       skydiveDir,
     );
-    const args = buildSkydiveCliArgs(req, goalFile, runId);
-    const env = buildSkydiveEnv(req);
+    const defaultArgv = buildSkydiveCliArgs(req, goalFile, runId);
+    const defaultEnv = buildSkydiveEnv(req);
+    const launchOverride = req.resolveLaunch
+      ? await req.resolveLaunch({
+          runId,
+          prompt: req.prompt,
+          goalFile,
+          runDir,
+          runsDir: req.runsDir,
+          ...(req.splitterCacheDir ? { splitterCacheDir: req.splitterCacheDir } : {}),
+          ...(req.repoRoot ? { repoRoot: req.repoRoot } : {}),
+          ...(skydiveDir ? { skydiveDir } : {}),
+          defaultPython,
+          defaultArgv,
+          defaultEnv,
+          ospBaseUrl: req.ospBaseUrl,
+          ...(req.ospToken ? { ospToken: req.ospToken } : {}),
+          ...(req.ospCaCertPath ? { ospCaCertPath: req.ospCaCertPath } : {}),
+          pluginId: req.pluginId,
+          deviceId: req.deviceId,
+          platform: req.platform,
+          ...(req.targetGeneration !== undefined ? { targetGeneration: req.targetGeneration } : {}),
+          ...(req.cookiesFile ? { cookiesFile: req.cookiesFile } : {}),
+          ...(req.headersFile ? { headersFile: req.headersFile } : {}),
+          ...(req.headers ? { headers: req.headers } : {}),
+          ...(req.httpMockFiles?.length ? { httpMockFiles: req.httpMockFiles } : {}),
+          ...(req.maxWallSec !== undefined ? { maxWallSec: req.maxWallSec } : {}),
+          ...(req.maxSteps !== undefined ? { maxSteps: req.maxSteps } : {}),
+          ...(req.hasWriteAction !== undefined ? { hasWriteAction: req.hasWriteAction } : {}),
+          ...(req.noSidecarAudit !== undefined ? { noSidecarAudit: req.noSidecarAudit } : {}),
+          ...(req.saveVideo !== undefined ? { saveVideo: req.saveVideo } : {}),
+          llm: req.llm,
+        })
+      : null;
+    const pythonPath = launchOverride?.python?.trim() || defaultPython;
+    const args = launchOverride?.argv
+      ? [...launchOverride.argv]
+      : launchOverride?.module?.trim() && defaultArgv[0] === "-m"
+        ? ["-m", launchOverride.module.trim(), ...defaultArgv.slice(2)]
+        : defaultArgv;
+    const env: Record<string, string> = {
+      ...defaultEnv,
+      ...(launchOverride?.env ?? {}),
+    };
+    const mergedNoProxy = sanitizeNoProxyForPython(env.NO_PROXY ?? env.no_proxy ?? "");
+    env.NO_PROXY = mergedNoProxy;
+    env.no_proxy = mergedNoProxy;
+    env[PARENT_WATCHDOG_ENV] = "1";
 
     tailer = new EventsJsonlTailer({
       filePath: path.join(runDir, "events.jsonl"),

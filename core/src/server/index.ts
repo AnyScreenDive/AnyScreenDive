@@ -346,6 +346,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     logger,
     getPort: () => boundPort,
     onActivity: () => idleWatchdog.touchActivity(),
+    extHooks: options.extHooks,
   });
 
   const idleWatchdog = new IdleWatchdog({
@@ -449,6 +450,15 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   let httpServer: HttpServer | null = null;
   let muxServer: ReturnType<typeof createMultiplexedTlsServer> | null = null;
   try {
+    if (options.loadPlugins !== false) {
+      await runtime.startBackgroundServices();
+    } else {
+      await runtime.childRegistry.init();
+      runtime.hostEvents.start();
+    }
+    await options.extHooks?.registerPlugins?.(extContext);
+    pluginsReady = true;
+
     if (tlsRuntime.enabled && tlsRuntime.certPem && tlsRuntime.keyPem) {
       muxServer = createMultiplexedTlsServer({
         certPem: tlsRuntime.certPem,
@@ -467,14 +477,21 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
       wsHub.attach(httpServer);
       boundPort = await listenServer(httpServer, preferredPort, bindHost);
     }
+    authManager.setPort(boundPort);
+    await options.extHooks?.onReady?.(extContext);
   } catch (err) {
-    tlsRuntime.dispose();
-    eventLoopMonitor.stop();
+    await runtime[Symbol.asyncDispose]().catch(() => {});
     wsHub.closeAll();
+    tlsRuntime.dispose();
+    if (muxServer) {
+      await muxServer.close().catch(() => {});
+    } else if (httpServer?.listening) {
+      await new Promise<void>((resolve) => httpServer!.close(() => resolve()));
+    }
+    eventLoopMonitor.stop();
     if (lockHandle?.ok) await lockHandle.handle.release();
     throw err;
   }
-  authManager.setPort(boundPort);
 
   const selfProbe = await probeProcessStartToken(process.pid);
   const selfStartToken = selfProbe.status === "alive" ? selfProbe.startToken : undefined;
@@ -519,14 +536,6 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   }
 
   idleWatchdog.start();
-  if (options.loadPlugins !== false) {
-    await runtime.startBackgroundServices();
-  } else {
-    await runtime.childRegistry.init();
-    runtime.hostEvents.start();
-  }
-  pluginsReady = true;
-  await options.extHooks?.onReady?.(extContext);
 
   const stop = (): Promise<void> => {
     if (stopPromise) return stopPromise;

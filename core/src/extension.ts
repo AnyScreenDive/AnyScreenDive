@@ -16,7 +16,28 @@ export {
   type DeviceActivitySnapshot,
   type StartCoreServerOptions,
 } from "./server/index.ts";
-export type { CoreAppRuntime, CoreStaticDirs } from "./server/app.ts";
+export type {
+  CoreAppRuntime,
+  CorePiExtensionHooks,
+  CoreSkydiveExtensionHooks,
+  CoreStaticDirs,
+  CoreWsExtensionHooks,
+  PiOutputTrimPolicy,
+  PiSessionFetchContext,
+  PiSystemPromptContext,
+  ResolvedDeviceAlias,
+  SkydiveLaunchOverride,
+  SkydiveLaunchRequest,
+  SkydiveWebFixtureContext,
+  WrappedSessionFetchHandle,
+} from "./server/app.ts";
+export {
+  assertSessionTargetCompatible,
+  classifySessionDeviceKind,
+  resolveTargetDevice,
+  type ResolvedTargetDevice,
+  type SessionDeviceKind,
+} from "./server/device-target-guard.ts";
 
 export {
   HttpRouteError,
@@ -85,10 +106,15 @@ export {
   EXIT_NEEDS_INPUT,
   EXIT_OK,
   EXIT_USAGE,
+  normalizeCliArgvAliases,
   runCli,
   SUPPORTED_CLI_FLAGS,
+  type CliCommandHandler,
+  type CliCommandRegistry,
   type CliContext,
   type CliExitCode,
+  type CoreCliExtension,
+  type RegisteredCliCommand,
 } from "./cli/index.ts";
 
 export {
@@ -202,6 +228,7 @@ export {
 
 export {
   buildToolUpdateEventPayloads,
+  createToolResultTrimHandler,
   DEFAULT_TRIM_HEAD_LINES,
   DEFAULT_TRIM_TAIL_LINES,
   formatBridgedToolResultContent,
@@ -210,7 +237,9 @@ export {
   MAX_TOOL_DATA_BYTES,
   truncateUtf8,
   type HostToolProgressUpdate,
+  type ToolResultCustomTrimPolicy,
 } from "./pi/pure-output-trim.ts";
+export type { HostToolDefinition, HostToolsContext } from "./pi/host-tools.ts";
 export {
   AGUI_EVENT_TYPES,
   AGUI_SURFACE_KINDS,

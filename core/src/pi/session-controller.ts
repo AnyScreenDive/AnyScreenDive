@@ -1,33 +1,19 @@
-/**
- * Multi-session Pi Harness `SessionController` + `SessionRegistry`.
- * - Lazy-loads `@earendil-works/pi-coding-agent` via `pi-chunk.ts`.
- * - Self-healing serial execution via `p-queue` (`concurrency: 1`).
- * - ZERO `process.env` reads/mutations inside `core/src/pi/`.
- * - Injects per-session env strictly via `createBashToolDefinition(cwd, { spawnHook })`.
- * - Injects per-session LLM `fetch` strictly via `streamFn` (never patches `globalThis.fetch`).
- * - Device-scoped plugin skills: ONLY loads `skillsDir`/`skills` belonging to the session's `pluginId`.
- */
+/** Multi-session Pi Harness `SessionController` + `SessionRegistry` (zero `process.env` reads/mutations, zero `globalThis.fetch` patching). */
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type {
-  DeviceCapabilities,
-  DeviceId,
-  GenerationId,
-  LlmEndpointConfig,
-  PluginId,
-  RunCard,
-} from "@anyscreendive/protocol";
+import type { DeviceCapabilities, DeviceId, GenerationId, LlmEndpointConfig, PluginId, RunCard } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { createSessionFetch } from "../llm/stream-fetch.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
+import type { CorePiExtensionHooks } from "../server/extension-types.ts";
 import { fileExists } from "../shared/utils.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
-import { createBridgedOspPluginTools, createHostTools, type HostToolDefinition } from "./host-tools.ts";
+import { createBridgedOspPluginTools, createHostTools, wrapWithPiDefineTool, type HostToolDefinition, type HostToolsContext } from "./host-tools.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { createAskUserDismissEvent, createAskUserEvent, createSurfaceEvent, wrapAgUiEnvelope, type AgUiSurface } from "./pure-agui.ts";
@@ -84,15 +70,10 @@ export interface SessionControllerOptions {
   readonly onTurnEnd?: (pluginId: PluginId, deviceId: DeviceId) => Promise<void> | void;
   readonly getGeneration?: () => GenerationId | undefined;
   readonly deviceCapabilities?: DeviceCapabilities;
+  readonly piExtension?: CorePiExtensionHooks;
 }
 
-const DEFAULT_ALLOWED_DEVICE_ENV_KEYS = Object.freeze([
-  "ANYSCREENDIVE_PLUGIN_ID",
-  "ANYSCREENDIVE_DEVICE_ID",
-  "ANYSCREENDIVE_PLATFORM",
-  "NO_PROXY",
-  "no_proxy",
-]);
+const DEFAULT_ALLOWED_DEVICE_ENV_KEYS = Object.freeze(["ANYSCREENDIVE_PLUGIN_ID", "ANYSCREENDIVE_DEVICE_ID", "ANYSCREENDIVE_PLATFORM", "NO_PROXY", "no_proxy"]);
 
 interface PiAgentSessionLike {
   readonly sessionId?: string;
@@ -140,6 +121,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private readonly serialQueue = new PQueue({ concurrency: 1 });
   private readonly queuedTurnRejecters = new Set<(err: Error) => void>();
   private sessionDisposables: AsyncDisposableStack | null = null;
+  private activeSessionFetchFlush: (() => Promise<void> | void) | null = null;
   private runtime: PiRuntime | null = null;
   private session: PiAgentSessionLike | null = null;
   private jsonlPath: string | null = null;
@@ -159,27 +141,15 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private hydratePromise: Promise<void> | null = null;
   private projectionMessages: PersistedChatMessage[] = [];
   private activeAssistantTools: Array<{
-    id: string;
-    toolName: string;
-    argsSummary: string;
-    status: "running" | "done" | "error";
-    outputPreview?: string | null;
-    elapsedMs?: number | null;
-    progressText?: string | null;
-    stageIndex?: number | null;
-    stageTotal?: number | null;
-    phase?: string | null;
-    liveTailLines?: string[] | null;
-    precedingText?: string | null;
-    runCard?: RunCard | null;
+    id: string; toolName: string; argsSummary: string; status: "running" | "done" | "error";
+    outputPreview?: string | null; elapsedMs?: number | null; progressText?: string | null;
+    stageIndex?: number | null; stageTotal?: number | null; phase?: string | null;
+    liveTailLines?: string[] | null; precedingText?: string | null; runCard?: RunCard | null;
   }> = [];
   private activeAssistantSurfaces: AgUiSurface[] = [];
   private activeRunCard: RunCard | null = null;
   private readonly pendingRunCards = new Map<string, RunCard>();
-  private readonly pendingAskUserResolvers = new Map<
-    string,
-    (reply: { ok: boolean; result?: unknown; error?: string }) => void
-  >();
+  private readonly pendingAskUserResolvers = new Map<string, (reply: { ok: boolean; result?: unknown; error?: string }) => void>();
   private lastUserPrompt = "";
 
   constructor(opts: SessionControllerOptions) {
@@ -283,25 +253,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 
   /** Resolves a pending `ask_user` question (interactive wait or `needs_input` state) and emits dismissal. */
-  resolveAskUser(input: {
-    readonly requestId: string;
-    readonly answer?: string;
-    readonly answers?: Record<string, unknown>;
-    readonly cancelled?: boolean;
-  }): boolean {
+  resolveAskUser(input: { readonly requestId: string; readonly answer?: string; readonly answers?: Record<string, unknown>; readonly cancelled?: boolean }): boolean {
     const pending = this.askUserState.getPendingQuestion();
     const resolver = this.pendingAskUserResolvers.get(input.requestId);
     if (!resolver && pending?.requestId !== input.requestId) return false;
     const status = input.cancelled ? "cancelled" : "submitted";
-    const fieldValues = input.answers
-      ? Object.fromEntries(Object.entries(input.answers).map(([k, v]) => [k, String(v ?? "")]))
-      : undefined;
-    const resultPayload = {
-      requestId: input.requestId,
-      status,
-      ...(typeof input.answer === "string" ? { text: input.answer } : {}),
-      ...(fieldValues ? { fieldValues } : {}),
-    };
+    const fieldValues = input.answers ? Object.fromEntries(Object.entries(input.answers).map(([k, v]) => [k, String(v ?? "")])) : undefined;
+    const resultPayload = { requestId: input.requestId, status, ...(typeof input.answer === "string" ? { text: input.answer } : {}), ...(fieldValues ? { fieldValues } : {}) };
     if (resolver) {
       this.pendingAskUserResolvers.delete(input.requestId);
       resolver({ ok: !input.cancelled, result: resultPayload, ...(input.cancelled ? { error: "Cancelled by user" } : {}) });
@@ -566,6 +524,25 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
 
     const fetchHandle = createSessionFetch();
     stack.defer(() => fetchHandle.dispose());
+    let effectiveFetch: typeof fetch = fetchHandle.fetch;
+    this.activeSessionFetchFlush = null;
+    if (this.opts.piExtension?.wrapSessionFetch) {
+      const wrappedFetch = await this.opts.piExtension.wrapSessionFetch(fetchHandle.fetch, {
+        sessionId: this.sessionId,
+        sessionDir: this.sessionDir,
+        pluginId: this.pluginId,
+        deviceId: this.deviceId,
+        platform: this.platform,
+      });
+      effectiveFetch = wrappedFetch.fetch;
+      this.activeSessionFetchFlush = wrappedFetch.flush ?? null;
+      if (wrappedFetch.dispose) {
+        stack.defer(async () => {
+          this.activeSessionFetchFlush = null;
+          await wrappedFetch.dispose?.();
+        });
+      }
+    }
 
     const resolvedLlm = resolveLlmEndpoint(llmCfg, this.opts.hostEnv ?? {});
     const devices = await this.opts.port.listDevices().catch(() => []);
@@ -582,57 +559,48 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     });
     if (inlineSkillDir) this.inlineSkillDir = inlineSkillDir;
     const toolkits = await this.opts.port.listTools(this.deviceId).catch(() => []);
-    const hostTools = createHostTools(
-      {
-        sessionId: this.sessionId,
-        pluginId: this.pluginId,
-        deviceId: this.deviceId,
-        platform: this.platform,
-        port: this.opts.port,
-        toolDispatcher: this.opts.toolDispatcher,
-        askUserState: this.askUserState,
-        runSkydive: this.opts.runSkydive,
-        getDefaultSkydiveConfig: this.opts.getDefaultSkydiveConfig,
-        getGeneration: this.opts.getGeneration,
-        promptAskUser:
-          this.opts.promptAskUser ??
-          ((request, sig) =>
-            new Promise((resolve) => {
-              this.pendingAskUserResolvers.set(request.requestId, resolve);
-              this.emit(
-                "event",
-                wrapAgUiEnvelope(
-                  createAskUserEvent({
-                    request: request as unknown as Record<string, unknown>,
-                    sessionId: this.sessionId,
-                  }),
-                ),
-              );
-              void this.persistProjection();
-              sig?.addEventListener(
-                "abort",
-                () => {
-                  if (this.pendingAskUserResolvers.delete(request.requestId)) {
-                    resolve({ ok: false, error: "Aborted" });
-                  }
-                },
-                { once: true },
-              );
-            })),
-        emitNeedsInput: (payload) => this.emit("event", payload),
-        emitSurface: (surface: AgUiSurface, mode) => this.emitAgUiSurface(surface, mode),
-        onRunCard: (toolCallId, runCard) => {
-          this.pendingRunCards.set(toolCallId, runCard);
-          this.activeRunCard = runCard;
-        },
-        hasActiveRunCard: () => this.accumulator.hasRunCard,
-        onWriteActionLatched: () => {
-          this.hasWriteAction = true;
-          this.opts.onWriteActionLatched?.();
-        },
+    const hostToolsCtx: HostToolsContext = {
+      sessionId: this.sessionId,
+      pluginId: this.pluginId,
+      deviceId: this.deviceId,
+      platform: this.platform,
+      port: this.opts.port,
+      toolDispatcher: this.opts.toolDispatcher,
+      askUserState: this.askUserState,
+      runSkydive: this.opts.runSkydive,
+      getDefaultSkydiveConfig: this.opts.getDefaultSkydiveConfig,
+      getGeneration: this.opts.getGeneration,
+      promptAskUser:
+        this.opts.promptAskUser ??
+        ((request, sig) =>
+          new Promise((resolve) => {
+            this.pendingAskUserResolvers.set(request.requestId, resolve);
+            this.emit(
+              "event",
+              wrapAgUiEnvelope(createAskUserEvent({ request: request as unknown as Record<string, unknown>, sessionId: this.sessionId })),
+            );
+            void this.persistProjection();
+            sig?.addEventListener(
+              "abort",
+              () => {
+                if (this.pendingAskUserResolvers.delete(request.requestId)) resolve({ ok: false, error: "Aborted" });
+              },
+              { once: true },
+            );
+          })),
+      emitNeedsInput: (payload) => this.emit("event", payload),
+      emitSurface: (surface: AgUiSurface, mode) => this.emitAgUiSurface(surface, mode),
+      onRunCard: (toolCallId, runCard) => {
+        this.pendingRunCards.set(toolCallId, runCard);
+        this.activeRunCard = runCard;
       },
-      runtime,
-    );
+      hasActiveRunCard: () => this.accumulator.hasRunCard,
+      onWriteActionLatched: () => {
+        this.hasWriteAction = true;
+        this.opts.onWriteActionLatched?.();
+      },
+    };
+    const hostTools = createHostTools(hostToolsCtx, runtime);
     const pluginTools = createBridgedOspPluginTools(
       toolkits,
       {
@@ -647,7 +615,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       },
       runtime,
     );
-    const allCustomTools: HostToolDefinition[] = [...hostTools, ...pluginTools];
+    const extraTools = this.opts.piExtension?.registerHostTools
+      ? (await this.opts.piExtension.registerHostTools(hostToolsCtx)).map((t) => wrapWithPiDefineTool(runtime, t))
+      : [];
+    const allCustomTools: HostToolDefinition[] = [...hostTools, ...pluginTools, ...extraTools];
     const allowedEnvKeys = this.opts.allowedDeviceEnvKeys ?? DEFAULT_ALLOWED_DEVICE_ENV_KEYS;
     const isolatedEnv = buildIsolatedBashSpawnEnv(
       this.opts.hostEnv ?? {},
@@ -663,27 +634,39 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     const bashCwd = this.opts.bashCwd ?? path.join(this.opts.cwd, "scratch");
     await mkdir(bashCwd, { recursive: true, mode: 0o700 });
     const bashTool = runtime.createBashToolDefinition(bashCwd, {
-      spawnHook: (spawnCtx) => ({
-        ...spawnCtx,
-        env: { ...isolatedEnv },
-      }),
+      spawnHook: (spawnCtx) => ({ ...spawnCtx, env: { ...isolatedEnv } }),
     });
 
-    const trimHandler = createToolResultTrimHandler();
+    const trimHandler = createToolResultTrimHandler({ customPolicy: this.opts.piExtension?.outputTrimPolicy });
+    const toolNames = allCustomTools.map((t) => t.name);
+    const deviceName = this.opts.deviceName ?? matchedDevice?.name;
+    const appendix = this.opts.piExtension?.buildSystemPromptAppendix
+      ? await this.opts.piExtension.buildSystemPromptAppendix({
+          sessionId: this.sessionId,
+          pluginId: this.pluginId,
+          deviceId: this.deviceId,
+          platform: this.platform,
+          deviceName,
+          locale: this.activeLocale,
+          toolNames,
+          skillNames,
+        })
+      : undefined;
     const systemPrompt = buildSystemPrompt({
       pluginId: this.pluginId,
       deviceId: this.deviceId,
       platform: this.platform,
-      deviceName: this.opts.deviceName ?? matchedDevice?.name,
+      deviceName,
       nativeWidth: deviceCaps?.nativeWidth,
       nativeHeight: deviceCaps?.nativeHeight,
       logicalWidth: deviceCaps?.logicalWidth,
       logicalHeight: deviceCaps?.logicalHeight,
       scaleFactor: deviceCaps?.scaleFactor,
       inputCapabilities: deviceCaps?.inputs,
-      toolNames: allCustomTools.map((t) => t.name),
+      toolNames,
       skillNames,
       locale: this.activeLocale,
+      appendix,
     });
 
     const modelRuntime = await runtime.ModelRuntime.create({
@@ -797,7 +780,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
           });
           if (pruned.replacedCount > 0) nextContext = { ...ctxObj, messages: pruned.messages };
         }
-        return origStream(model, nextContext, { ...options, fetch: fetchHandle.fetch });
+        return origStream(model, nextContext, { ...options, fetch: effectiveFetch });
       };
       runtime.markRuntimeStreamFunction(wrapped, modelRuntime);
       agent.streamFunction = wrapped;
@@ -945,6 +928,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         this.off("event", captureTurnEnd);
       }
     } finally {
+      await Promise.resolve(this.activeSessionFetchFlush?.()).catch(() => {});
       await Promise.resolve(this.opts.onTurnEnd?.(this.pluginId, this.deviceId)).catch(() => {});
       this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
       if (this.activeAbort === abort) this.activeAbort = null;

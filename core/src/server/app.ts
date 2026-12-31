@@ -21,9 +21,25 @@ import {
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
 import type { SettingsStore } from "../config/settings.ts";
-import type { PluginExtensionRegistry, PluginRegistry } from "../plugins/registry.ts";
+import type { PluginRegistry } from "../plugins/registry.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import type { AuthCookieManager } from "./auth-cookie.ts";
+import type {
+  CoreExtensionContext,
+  CoreExtensionHooks,
+  CorePiExtensionHooks,
+  CoreSkydiveExtensionHooks,
+  CoreWsExtensionHooks,
+  DeviceActivitySnapshot,
+  PiOutputTrimPolicy,
+  PiSessionFetchContext,
+  PiSystemPromptContext,
+  ResolvedDeviceAlias,
+  SkydiveLaunchOverride,
+  SkydiveLaunchRequest,
+  SkydiveWebFixtureContext,
+  WrappedSessionFetchHandle,
+} from "./extension-types.ts";
 import {
   MAX_PASSWORD_LENGTH,
   MIN_PASSWORD_LENGTH,
@@ -37,39 +53,27 @@ import { computeCertSha256Fingerprint } from "./tls.ts";
 import type { CoreWsHub, CustomWsUpgradeHandler, RegisterWsUpgradeOptions } from "./ws-hub.ts";
 
 export { serveStaticFile };
+export type {
+  CoreExtensionContext,
+  CoreExtensionHooks,
+  CorePiExtensionHooks,
+  CoreSkydiveExtensionHooks,
+  CoreWsExtensionHooks,
+  DeviceActivitySnapshot,
+  PiOutputTrimPolicy,
+  PiSessionFetchContext,
+  PiSystemPromptContext,
+  ResolvedDeviceAlias,
+  SkydiveLaunchOverride,
+  SkydiveLaunchRequest,
+  SkydiveWebFixtureContext,
+  WrappedSessionFetchHandle,
+};
 
 export interface CoreStaticDirs {
   readonly workbenchDir?: string | null;
   readonly runsDir?: string | null;
   readonly chatMediaDir?: string | null;
-}
-
-export interface DeviceActivitySnapshot {
-  readonly viewers: number;
-  readonly tasks: number;
-  readonly activeSessions: number;
-}
-
-/**
- * Narrow read-only context passed to the sole server extension hook (`registerRoutes`).
- * Deliberately excludes `authProvider` so auth stays default-deny behind Core middleware.
- */
-export interface CoreExtensionContext {
-  readonly paths: CorePaths;
-  readonly pluginRegistry: PluginExtensionRegistry;
-  readonly settingsStore: SettingsStore;
-  readonly wsHub: CoreWsHub;
-  readonly logger: CoreLogger;
-  getEndpointInfo(): CoreEndpointInfo;
-  getDeviceActivity(pluginId: string, deviceId: string): DeviceActivitySnapshot;
-  triggerHostResume(reason: "wake" | "network_shift"): Promise<void>;
-  registerWsUpgrade(handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions): () => void;
-}
-
-export interface CoreExtensionHooks {
-  registerRoutes?(app: Hono, ctx: CoreExtensionContext): void;
-  onReady?(ctx: CoreExtensionContext): Promise<void> | void;
-  onStop?(): Promise<void> | void;
 }
 
 export interface CoreAppRuntime {
@@ -305,7 +309,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     return { passwordConfigured, setupRequired };
   };
 
-  app.get("/api/v1/auth/status", (c) => {
+  app.get("/api/v1/auth/status", async (c) => {
     const authenticated =
       hasBearer(c) || runtime.authManager.validateSessionCookie(c.req.header("cookie"));
     const tlsInfo = runtime.getTlsStatus?.() ?? {
@@ -317,6 +321,13 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     const caPem = runtime.getTlsCaCertPem?.() ?? null;
     const caFingerprintSha256 = caPem ? computeCertSha256Fingerprint(caPem) : null;
     const { passwordConfigured, setupRequired } = resolveAuthFlags();
+    let extensions: Record<string, unknown> | undefined;
+    if (extHooks?.contributeAuthStatusExtensions) {
+      const contributed = await extHooks.contributeAuthStatusExtensions(c, { authenticated });
+      if (contributed && typeof contributed === "object" && !Array.isArray(contributed) && Object.keys(contributed).length > 0) {
+        extensions = { ...contributed };
+      }
+    }
     const body: AuthStatusResponse = {
       ok: true,
       authenticated,
@@ -327,9 +338,40 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       ...(caFingerprintSha256 ? { caFingerprintSha256 } : {}),
       passwordConfigured,
       setupRequired,
+      ...(extensions ? { extensions } : {}),
     };
     c.header("Cache-Control", "no-store");
     return c.json(body);
+  });
+
+  app.get("/api/v1/auth/session", (c) => {
+    const bearer = hasBearer(c);
+    const sessionId = bearer ? null : runtime.authManager.extractSessionIdFromCookie(c.req.header("cookie"));
+    c.header("Cache-Control", "no-store");
+    return c.json({
+      ok: true,
+      authenticated: true,
+      authMethod: bearer ? "bearer" : "cookie",
+      ...(sessionId ? { sessionId } : {}),
+    });
+  });
+
+  app.delete("/api/v1/auth/session", (c) => {
+    const cookieHeader = c.req.header("cookie");
+    const revoked = runtime.authManager.revokeSessionFromCookie(cookieHeader);
+    if (!revoked.revokedSessionId && hasBearer(c)) {
+      runtime.authManager.revokeAllSessions();
+    }
+    for (const hdr of revoked.clearCookieHeaders) {
+      c.header("Set-Cookie", hdr, { append: true });
+    }
+    const closedSockets = runtime.wsHub.closeAuthenticatedBrowserSockets({
+      ...(revoked.revokedSessionId ? { sessionId: revoked.revokedSessionId } : {}),
+      code: 4001,
+      reason: "Session ended",
+    });
+    c.header("Cache-Control", "no-store");
+    return c.json({ ok: true, authenticated: false, closedSockets });
   });
 
   app.post("/api/v1/auth/setup-password", jsonValidator(SetupPasswordRequestSchema), async (c) => {

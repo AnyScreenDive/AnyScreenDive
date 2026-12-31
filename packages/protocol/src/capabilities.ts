@@ -49,5 +49,6 @@ export const CapabilitiesSnapshotSchema = z.object({
   runtimes: RuntimeReadinessSchema,
   plugins: z.array(LoadedPluginSummarySchema).default([]),
   allowedRemotePluginHosts: z.array(z.string()).default([]),
+  extensions: z.record(z.string(), z.unknown()).optional(),
 });
 export type CapabilitiesSnapshot = z.infer<typeof CapabilitiesSnapshotSchema>;

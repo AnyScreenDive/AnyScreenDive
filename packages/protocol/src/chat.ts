@@ -295,6 +295,7 @@ export const RunCardSchema = z.object({
   crossStageLedger: z.array(CrossStageLedgerEntrySchema).optional(),
   startedAtMs: z.number().nullable().optional(),
   tokenUsage: TokenUsageSchema.nullable().optional(),
+  extensions: z.record(z.string(), z.unknown()).optional(),
 });
 export type RunCard = z.infer<typeof RunCardSchema>;
 

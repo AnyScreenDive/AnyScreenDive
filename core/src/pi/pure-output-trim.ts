@@ -85,6 +85,13 @@ export function truncateUtf8(text: unknown, maxBytes = MAX_OUTPUT_PREVIEW_BYTES)
 
 export type SkydiveOutcome = "pass" | "fail" | "inconclusive";
 
+export type ToolResultCustomTrimPolicy = (input: {
+  readonly toolName: string;
+  readonly command?: string;
+  readonly input?: Readonly<Record<string, unknown>>;
+  readonly text: string;
+}) => string | null | undefined;
+
 export interface TrimNoisyCliOptions {
   readonly command?: string;
   readonly toolLabel?: string;
@@ -93,6 +100,7 @@ export interface TrimNoisyCliOptions {
   readonly headLines?: number;
   readonly tailLines?: number;
   readonly extraNoisyClis?: ReadonlyArray<readonly [string, RegExp]>;
+  readonly customPolicy?: ToolResultCustomTrimPolicy;
 }
 
 export interface FormatProgressOptions {
@@ -236,28 +244,50 @@ export function trimNoisyCliOutput(
 }
 
 export const createToolResultTrimHandler =
-  (options: Parameters<typeof trimNoisyCliOutput>[1] = {}) =>
+  (options: TrimNoisyCliOptions = {}) =>
   (ev: {
     toolName?: string;
     input?: Record<string, unknown>;
     content?: Array<{ type?: string; text?: string; [k: string]: unknown }>;
     structuredContent?: Record<string, unknown>;
   }) => {
-    if (!ev || !["bash", "shell", "exec"].includes(ev.toolName ?? "") || !Array.isArray(ev.content) || !ev.content.length) {
+    if (!ev || !Array.isArray(ev.content) || !ev.content.length) {
       return undefined;
     }
-    const opts = { ...options, command: typeof ev.input?.command === "string" ? ev.input.command : "", toolLabel: "bash" };
+    const toolName = ev.toolName ?? "";
+    const isShellTool = ["bash", "shell", "exec"].includes(toolName);
+    if (!isShellTool && !options.customPolicy) {
+      return undefined;
+    }
+    const command = typeof ev.input?.command === "string" ? ev.input.command : "";
+    const opts = { ...options, command, toolLabel: isShellTool ? "bash" : toolName || "tool" };
     let any = false;
+    const trimBlockText = (rawText: string): { text: string; trimmed: boolean } => {
+      if (options.customPolicy) {
+        const custom = options.customPolicy({
+          toolName,
+          ...(command ? { command } : {}),
+          ...(ev.input ? { input: ev.input } : {}),
+          text: rawText,
+        });
+        if (typeof custom === "string" && custom !== rawText) {
+          return { text: custom, trimmed: true };
+        }
+      }
+      if (!isShellTool) return { text: rawText, trimmed: false };
+      const res = trimNoisyCliOutput(rawText, opts);
+      return { text: res.text, trimmed: res.trimmed };
+    };
     const content = ev.content.map((block) => {
       if (block?.type !== "text" || typeof block.text !== "string") return block;
-      const res = trimNoisyCliOutput(block.text, opts);
+      const res = trimBlockText(block.text);
       if (!res.trimmed) return block;
       any = true;
       return { ...block, text: res.text };
     });
     if (!any) return undefined;
     const sc = asRec(ev.structuredContent);
-    const outRes = typeof sc?.output === "string" ? trimNoisyCliOutput(sc.output, opts) : null;
+    const outRes = typeof sc?.output === "string" ? trimBlockText(sc.output) : null;
     return {
       content,
       ...(sc ? { structuredContent: { ...sc, ...(outRes?.trimmed ? { output: outRes.text, truncated: true } : {}) } } : {}),

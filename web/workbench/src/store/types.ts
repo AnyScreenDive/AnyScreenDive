@@ -58,6 +58,7 @@ export interface CapabilitiesDTO {
   readonly version?: string;
   readonly channel?: "stable" | "dev" | string;
   readonly plugins?: readonly PluginManifestDTO[];
+  readonly extensions?: Readonly<Record<string, unknown>>;
 }
 
 export interface ToolSpecDTO {
@@ -254,6 +255,7 @@ export interface RunCardDTO {
   readonly reportId?: string;
   readonly reportUrl?: string;
   readonly stages?: readonly RunStageSummaryDTO[];
+  readonly extensions?: Readonly<Record<string, unknown>>;
 }
 
 export interface ChatMessageDTO {

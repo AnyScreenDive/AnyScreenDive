@@ -11,13 +11,16 @@ import type { CorePaths } from "../config/paths.ts";
 import { detectRuntimes } from "../config/runtimes.ts";
 import type { SettingsStore } from "../config/settings.ts";
 import { DeviceStreamHub } from "../media/stream-hub.ts";
+import { resolveSessionLocation } from "../pi/global-session-index.ts";
 import { SessionRegistry } from "../pi/session-controller.ts";
+import { readUiProjection } from "../pi/session-persistence.ts";
 import { PluginRegistry } from "../plugins/registry.ts";
 import { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy } from "./chrome-devtools-proxy.ts";
+import type { CoreExtensionHooks } from "./extension-types.ts";
 import { createLiveViewWsUpgradeHandler, registerLiveViewProxy } from "./live-view-proxy.ts";
 import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfilePushShellScript } from "./profile-push.ts";
 import { registerPluginProfileRoutes } from "./routes-plugin-profiles.ts";
@@ -50,6 +53,7 @@ export interface CoreRuntimeOptions {
   readonly logger: CoreLogger;
   readonly getPort: () => number;
   readonly onActivity?: () => void;
+  readonly extHooks?: CoreExtensionHooks;
 }
 
 const HOST_WAKE_COOLDOWN_MS = 3_000;
@@ -163,6 +167,16 @@ export class CoreRuntime implements AsyncDisposable {
       await this.triggerHostResume(ev.reason, ev.jumpMs);
     };
     this.unsubscribeHostEvents = this.hostEvents.subscribe(hostEventsHandler);
+
+    opts.wsHub.setRoutingHooks({
+      isStreamPluginRegistered: (pluginId) => Boolean(this.pluginRegistry.getPlugin(pluginId)),
+      isKnownChatSessionId: async (sessionId) => {
+        if (this.sessionRegistry.get(sessionId)) return true;
+        if (await readUiProjection(this.paths.piSessionsDir, sessionId)) return true;
+        return (await resolveSessionLocation(this.paths.piSessionsDir, sessionId)) !== null;
+      },
+      resolveChatWsTarget: opts.extHooks?.wsExtension?.resolveChatWsTarget,
+    });
 
     opts.wsHub.setHandlers({
       onStreamConnection: (ws, pluginId, deviceId, req) => {
@@ -396,7 +410,7 @@ export class CoreRuntime implements AsyncDisposable {
   async getCapabilities(): Promise<CapabilitiesSnapshot> {
     this.cachedRuntimes ??= await detectRuntimes({ repoRoot: this.repoRoot });
     const settings = await this.settingsStore.load();
-    return buildCapabilitiesSnapshot({
+    const base = buildCapabilitiesSnapshot({
       coreVersion: this.opts.coreVersion,
       coreBuild: this.opts.coreBuild,
       channel: this.opts.channel,
@@ -408,6 +422,13 @@ export class CoreRuntime implements AsyncDisposable {
       allowedRemotePluginHosts: settings.allowedRemotePluginHosts,
       platform: this.paths.platform,
     });
+    if (this.opts.extHooks?.contributeCapabilitiesExtensions) {
+      const contributed = await this.opts.extHooks.contributeCapabilitiesExtensions(base);
+      if (contributed && typeof contributed === "object" && !Array.isArray(contributed) && Object.keys(contributed).length > 0) {
+        return { ...base, extensions: { ...contributed } };
+      }
+    }
+    return base;
   }
 
   mountRoutes(app: Hono): void {
@@ -515,6 +536,7 @@ export class CoreRuntime implements AsyncDisposable {
       }),
       childRegistryHook: this.getChildRegistryHook(),
       tasks: this.tasks,
+      extHooks: this.opts.extHooks,
       onTaskEvent: (ev) => {
         if (ev.type === "log") {
           this.recordLog(ev.level === "warn" ? "warning" : ev.level, ev.category, ev.message);

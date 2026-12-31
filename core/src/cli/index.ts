@@ -31,7 +31,14 @@ import { runTlsCommand } from "./commands/tls.ts";
 import { DaemonClient } from "./daemon-client.ts";
 
 export { CliExitError, EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE } from "./cli-io.ts";
-export type { CliContext, CliExitCode } from "./cli-io.ts";
+export type {
+  CliCommandHandler,
+  CliCommandRegistry,
+  CliContext,
+  CliExitCode,
+  CoreCliExtension,
+  RegisteredCliCommand,
+} from "./cli-io.ts";
 
 export const SUPPORTED_CLI_FLAGS = [
   "--plugin",
@@ -95,7 +102,46 @@ async function readStdinText(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function formatHelp(bin: string, version: string): string {
+export function normalizeCliArgvAliases(
+  rawArgv: readonly string[],
+  flagAliases?: Readonly<Record<string, string>>,
+): string[] {
+  if (!flagAliases || Object.keys(flagAliases).length === 0) return [...rawArgv];
+  const out: string[] = [];
+  for (let i = 0; i < rawArgv.length; i += 1) {
+    const arg = rawArgv[i]!;
+    if (arg === "--") {
+      out.push(...rawArgv.slice(i));
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 2) {
+        const head = arg.slice(0, eqIdx);
+        const mapped = flagAliases[head];
+        if (mapped) {
+          out.push(`${mapped}=${arg.slice(eqIdx + 1)}`);
+          continue;
+        }
+      } else {
+        const mapped = flagAliases[arg];
+        if (mapped) {
+          out.push(mapped);
+          continue;
+        }
+      }
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+function formatHelp(
+  bin: string,
+  version: string,
+  extraCommands: ReadonlyArray<{ readonly name: string; readonly summary?: string }> = [],
+): string {
+  const extraLines = extraCommands.map((c) => `  ${c.name.padEnd(9)} ${c.summary ?? "Extension command"}`);
   return [
     `${bin} v${version} — AnyScreenDive headless Core & AI automation CLI`,
     "",
@@ -115,6 +161,7 @@ function formatHelp(bin: string, version: string): string {
     "  status    Show Core daemon status",
     "  doctor    Check runtime, browser, ffmpeg, adb, and LLM readiness",
     "  version   Show CLI version",
+    ...extraLines,
     "",
     "Global flags:",
     "  --ephemeral   Do not auto-spawn the Core daemon",
@@ -124,8 +171,9 @@ function formatHelp(bin: string, version: string): string {
 }
 
 export async function runCli(rawArgv: string[], overrides: Partial<CliContext> = {}): Promise<CliExitCode> {
-  const hasEphemeralFlag = rawArgv.includes("--ephemeral");
-  const args = rawArgv.filter((arg) => arg !== "--ephemeral");
+  const normalizedArgv = normalizeCliArgvAliases(rawArgv, overrides.cliExtension?.flagAliases);
+  const hasEphemeralFlag = normalizedArgv.includes("--ephemeral");
+  const args = normalizedArgv.filter((arg) => arg !== "--ephemeral");
   const env = overrides.env ?? process.env;
   const platform = overrides.platform ?? process.platform;
   const argv0 = overrides.argv0 ?? process.argv[1] ?? "anyscreendive";
@@ -168,12 +216,23 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
     daemon,
   };
 
+  const customCommands = new Map<string, { readonly name: string; readonly summary?: string; readonly run: (cmdArgs: string[], cmdCtx: CliContext) => Promise<void> | void }>();
+  if (ctx.cliExtension?.registerCliCommands) {
+    ctx.cliExtension.registerCliCommands({
+      register(name, handler, opts) {
+        const clean = name.trim();
+        if (!clean) return;
+        customCommands.set(clean, { name: clean, ...(opts?.summary ? { summary: opts.summary } : {}), run: handler });
+      },
+    });
+  }
+
   const bin = cliBinName(ctx.appName, ctx.channel);
   const cmd = args[0];
   const rest = args.slice(1);
 
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
-    writeOut(ctx, formatHelp(bin, versionInfo.version));
+    writeOut(ctx, formatHelp(bin, versionInfo.version, [...customCommands.values()]));
     return EXIT_OK;
   }
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
@@ -182,6 +241,11 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
   }
 
   try {
+    const custom = customCommands.get(cmd);
+    if (custom) {
+      await custom.run(rest, ctx);
+      return EXIT_OK;
+    }
     switch (cmd) {
       case "devices":
         await runDevicesCommand(rest, ctx);

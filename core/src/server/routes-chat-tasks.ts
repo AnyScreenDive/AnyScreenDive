@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Context, Hono } from "hono";
 import { LRUCache } from "lru-cache";
@@ -33,10 +32,17 @@ import {
 } from "../pi/session-persistence.ts";
 import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
-import { sanitizeSessionComponent } from "../services/storage-breakdown.ts";
 import { renderChatMarkdown } from "../skydive/markdown-export.ts";
 import { runSkydiveCase, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import { formatLoopbackHost } from "../shared/utils.ts";
+import {
+  assertSessionTargetCompatible,
+  ChatImageInputSchema,
+  MAX_IMAGES_PER_SEND,
+  persistPromptImages,
+  resolveTargetDevice,
+} from "./device-target-guard.ts";
+import type { CoreExtensionHooks } from "./extension-types.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
 
 export interface ManagedTaskRecord {
@@ -141,11 +147,10 @@ export interface ChatTaskRoutesDeps {
   readonly onVisualCue?: (pluginId: PluginId, deviceId: DeviceId, cue: StreamVisualCueEvent) => void;
   readonly onTurnLease?: (pluginId: PluginId, deviceId: DeviceId) => Promise<() => Promise<void>>;
   readonly onActivity?: () => void;
+  readonly extHooks?: CoreExtensionHooks;
 }
 
-const RenameSessionSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-});
+const RenameSessionSchema = z.object({ title: z.string().trim().min(1).max(200) });
 
 const StopTaskSchema = z
   .object({
@@ -153,30 +158,12 @@ const StopTaskSchema = z
     deviceId: DeviceIdSchema.optional(),
     sessionId: SessionIdSchema.optional(),
   })
-  .refine((v) => Boolean(v.sessionId || (v.pluginId && v.deviceId)), {
-    message: "Provide sessionId or both pluginId and deviceId",
+  .refine((v) => Boolean(v.sessionId || v.deviceId), {
+    message: "Provide sessionId or deviceId",
   });
 
-const ChatImageInputSchema = z.object({
-  data: z.string().min(1).max(14_000_000).optional(),
-  dataBase64: z.string().min(1).max(14_000_000).optional(),
-  url: z.string().min(1).max(14_000_000).optional(),
-  mimeType: z.string().trim().min(1).max(100).optional(),
-  name: z.string().trim().max(200).optional(),
-});
-
-const MAX_IMAGES_PER_SEND = 8;
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const ALLOWED_IMAGE_EXT: Record<string, string> = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/jpg": "jpg",
-  "image/webp": "webp",
-  "image/gif": "gif",
-};
-
 const ChatSendSchema = z.object({
-  pluginId: PluginIdSchema,
+  pluginId: PluginIdSchema.optional(),
   deviceId: DeviceIdSchema,
   sessionId: SessionIdSchema.optional(),
   prompt: z.string().trim().min(1),
@@ -186,63 +173,6 @@ const ChatSendSchema = z.object({
   thinkingLevel: PiThinkingLevelSchema.optional(),
   locale: z.string().trim().regex(/^[A-Za-z0-9-]{2,20}$/).optional(),
 });
-
-interface PersistedPromptImage {
-  readonly type: "image";
-  readonly id: string;
-  readonly name: string;
-  readonly mimeType: string;
-  readonly relativePath: string;
-  readonly url: string;
-  readonly byteSize: number;
-  readonly data: string;
-}
-
-async function persistPromptImages(
-  chatMediaDir: string,
-  sessionId: string,
-  rawImages: ReadonlyArray<z.infer<typeof ChatImageInputSchema>>,
-): Promise<PersistedPromptImage[]> {
-  if (!rawImages.length) return [];
-  const safeSession = sanitizeSessionComponent(sessionId);
-  const dir = path.join(chatMediaDir, safeSession);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const out: PersistedPromptImage[] = [];
-  for (let idx = 0; idx < rawImages.length; idx += 1) {
-    const item = rawImages[idx]!;
-    const raw = item.data ?? item.dataBase64 ?? item.url ?? "";
-    const match = /^data:([^;,]+);base64,(.+)$/i.exec(raw);
-    const mimeType = (item.mimeType || match?.[1] || "image/jpeg").trim().toLowerCase();
-    const ext = ALLOWED_IMAGE_EXT[mimeType];
-    if (!ext) {
-      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Unsupported image MIME type '${mimeType}'`);
-    }
-    const base64 = (match?.[2] ?? raw).trim();
-    if (!base64 || /^(?:https?:)?\/\//i.test(base64) || base64.startsWith("/")) {
-      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Images must be base64 or data URL payloads");
-    }
-    const bytes = Buffer.from(base64, "base64");
-    if (!bytes.byteLength || bytes.byteLength > MAX_IMAGE_BYTES) {
-      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Image payload exceeds 10 MiB limit");
-    }
-    const id = randomUUID();
-    const filename = `${id}.${ext}`;
-    const filePath = path.join(dir, filename);
-    await writeFile(filePath, bytes, { mode: 0o600 });
-    const relativePath = `chat-media/${safeSession}/${filename}`;
-    out.push({
-      type: "image",
-      id,
-      name: item.name?.trim() || `image-${idx + 1}.${ext}`,
-      mimeType: mimeType === "image/jpg" ? "image/jpeg" : mimeType,
-      relativePath,
-      url: `/${relativePath}`,
-      byteSize: bytes.byteLength,
-      data: base64,
-    });
-  }
-  return out;
-}
 
 const AskUserAnswerSchema = z.object({
   requestId: z.string().trim().min(1),
@@ -459,6 +389,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           maxRuns: freshSettings.storage.maxRuns,
           maxBytes: freshSettings.storage.maxBytes,
           childRegistry: deps.childRegistryHook,
+          resolveLaunch: deps.extHooks?.skydiveExtension?.resolveLaunch,
           signal,
           getStreamDimensions: () => getDeviceStreamDimensions(plugin, opts.deviceId),
           onVisualCue: emitNormalizedCue,
@@ -486,6 +417,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         },
         baseEnv: deps.hostEnv,
       }),
+      piExtension: deps.extHooks?.piExtension,
     });
 
     if (!wiredControllers.has(controller)) {
@@ -622,11 +554,28 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   app.post("/api/v1/sessions/send", jsonValidator(ChatSendSchema), async (c) => {
     deps.onActivity?.();
     const req = c.req.valid("json");
-    const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
-    assertDeviceTurnAvailable(req.pluginId, req.deviceId, sessionId);
-    const { controller } = await ensureDeviceController({
+    const target = await resolveTargetDevice({
       pluginId: req.pluginId,
       deviceId: req.deviceId,
+      pluginRegistry: deps.pluginRegistry,
+      resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
+    });
+    const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
+    if (req.sessionId) {
+      await assertSessionTargetCompatible({
+        sessionId,
+        targetPluginId: target.pluginId,
+        targetDeviceId: target.deviceId,
+        targetPlatform: target.platform,
+        piSessionsDir: deps.paths.piSessionsDir,
+        sessionRegistry: deps.sessionRegistry,
+        runningTasks: deps.tasks.running.values(),
+      });
+    }
+    assertDeviceTurnAvailable(target.pluginId, target.deviceId, sessionId);
+    const { controller } = await ensureDeviceController({
+      pluginId: target.pluginId,
+      deviceId: target.deviceId,
       sessionId,
       interactionMode: req.interactionMode,
     });
@@ -646,24 +595,18 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         deps.onChatEvent?.(
-          {
-            type: "session_error",
-            pluginId: req.pluginId,
-            deviceId: req.deviceId,
-            sessionId,
-            error: msg,
-          },
-          { pluginId: req.pluginId, deviceId: req.deviceId, sessionId },
+          { type: "session_error", pluginId: target.pluginId, deviceId: target.deviceId, sessionId, error: msg },
+          { pluginId: target.pluginId, deviceId: target.deviceId, sessionId },
         );
         deps.onTaskEvent?.({
           type: "log",
           category: "session",
           level: "error",
-          message: `${req.pluginId}/${req.deviceId}: ${msg}`,
+          message: `${target.pluginId}/${target.deviceId}: ${msg}`,
           timestamp: toIsoTimestampUtc(Date.now()),
         });
       });
-    return c.json({ ok: true, sessionId, interactionMode: req.interactionMode }, 202);
+    return c.json({ ok: true, sessionId, pluginId: target.pluginId, deviceId: target.deviceId, interactionMode: req.interactionMode }, 202);
   });
 
   app.post("/api/v1/sessions/:sessionId/ask-user", jsonValidator(AskUserAnswerSchema), (c) => {
@@ -719,13 +662,16 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   app.post("/api/v1/tasks", jsonValidator(TaskRunRequestSchema), async (c) => {
     deps.onActivity?.();
     const req = c.req.valid("json");
-    if (!req.pluginId || !req.deviceId) {
-      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "pluginId and deviceId are required");
+    if (!req.deviceId) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "deviceId is required");
     }
-    const plugin = deps.pluginRegistry.getPlugin(req.pluginId);
-    if (!plugin) {
-      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${req.pluginId}' not found`);
-    }
+    const target = await resolveTargetDevice({
+      pluginId: req.pluginId,
+      deviceId: req.deviceId,
+      pluginRegistry: deps.pluginRegistry,
+      resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
+    });
+    const { pluginId, deviceId, plugin } = target;
     const rawPrompt = req.prompt?.trim() || "";
     const rawAnswer = req.answer?.trim() || "";
     const prompt = rawPrompt || rawAnswer;
@@ -736,13 +682,25 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const settings = await deps.settingsStore.load();
     const usePi = settings.usePiHarness || Boolean(req.sessionId) || Boolean(rawAnswer);
     const taskId = `task-${randomUUID()}`;
-    const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
-    assertDeviceTurnAvailable(req.pluginId, req.deviceId, sessionId);
+    const sessionId = req.newSession || !req.sessionId ? `sess-${randomUUID()}` : req.sessionId;
+    if (req.sessionId && !req.newSession) {
+      await assertSessionTargetCompatible({
+        sessionId,
+        newSession: req.newSession,
+        targetPluginId: pluginId,
+        targetDeviceId: deviceId,
+        targetPlatform: target.platform,
+        piSessionsDir: deps.paths.piSessionsDir,
+        sessionRegistry: deps.sessionRegistry,
+        runningTasks: deps.tasks.running.values(),
+      });
+    }
+    assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
     const abortController = new AbortController();
     const rec: ManagedTaskRecord = {
       taskId,
-      pluginId: req.pluginId,
-      deviceId: req.deviceId,
+      pluginId,
+      deviceId,
       sessionId,
       prompt: rawPrompt || `[answer] ${rawAnswer}`,
       interactionMode: "non_interactive",
@@ -771,8 +729,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
     if (usePi) {
       const { controller } = await ensureDeviceController({
-        pluginId: req.pluginId,
-        deviceId: req.deviceId,
+        pluginId,
+        deviceId,
         sessionId,
         interactionMode: "non_interactive",
       });
@@ -873,15 +831,15 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const resolvedSky = resolveLlmEndpoint(skyCfg, deps.hostEnv);
     const ep = deps.getServerEndpoint();
     const ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
-    const platform = await resolveDevicePlatform(plugin, req.deviceId);
+    const platform = target.platform !== "unknown" ? target.platform : await resolveDevicePlatform(plugin, deviceId);
     publishUpdate();
 
-    const deviceKey = `${req.pluginId}:${req.deviceId}`;
+    const deviceKey = `${pluginId}:${deviceId}`;
     activeDeviceTurns.set(deviceKey, sessionId);
     void (async () => {
       let releaseTurnLease: (() => Promise<void>) | null = null;
       try {
-        releaseTurnLease = deps.onTurnLease ? await deps.onTurnLease(req.pluginId!, req.deviceId!) : null;
+        releaseTurnLease = deps.onTurnLease ? await deps.onTurnLease(pluginId, deviceId) : null;
         const result = await runSkydiveCase({
           runId: taskId,
           prompt,
@@ -892,9 +850,14 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           ospBaseUrl,
           ospToken: ep.token,
           ...(ep.caCertPath ? { ospCaCertPath: ep.caCertPath } : {}),
-          pluginId: req.pluginId!,
-          deviceId: req.deviceId!,
+          pluginId,
+          deviceId,
           platform,
+          ...(req.targetGeneration !== undefined ? { targetGeneration: req.targetGeneration } : {}),
+          ...(req.cookiesFile ? { cookiesFile: req.cookiesFile } : {}),
+          ...(req.headersFile ? { headersFile: req.headersFile } : {}),
+          ...(req.headers ? { headers: req.headers } : {}),
+          ...(req.httpMockFiles?.length ? { httpMockFiles: req.httpMockFiles } : {}),
           maxWallSec: req.timeoutSec,
           llm: {
             provider: resolvedSky.provider,
@@ -910,10 +873,11 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           maxRuns: settings.storage.maxRuns,
           maxBytes: settings.storage.maxBytes,
           childRegistry: deps.childRegistryHook,
+          resolveLaunch: deps.extHooks?.skydiveExtension?.resolveLaunch,
           signal: abortController.signal,
-          getStreamDimensions: () => getDeviceStreamDimensions(plugin, req.deviceId!),
+          getStreamDimensions: () => getDeviceStreamDimensions(plugin, deviceId),
           onVisualCue: (cue) => {
-            deps.onVisualCue?.(req.pluginId!, req.deviceId!, {
+            deps.onVisualCue?.(pluginId, deviceId, {
               type: "visual_cue",
               kind: cue.kind,
               nx: cue.nx,
@@ -950,7 +914,19 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   });
 
   app.post("/api/v1/tasks/stop", jsonValidator(StopTaskSchema), async (c) => {
-    const { pluginId, deviceId, sessionId } = c.req.valid("json");
+    const raw = c.req.valid("json");
+    const sessionId = raw.sessionId;
+    let pluginId = raw.pluginId;
+    let deviceId = raw.deviceId;
+    if (deviceId && !pluginId) {
+      const target = await resolveTargetDevice({
+        deviceId,
+        pluginRegistry: deps.pluginRegistry,
+        resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
+      });
+      pluginId = target.pluginId;
+      deviceId = target.deviceId;
+    }
     let abortedTasks = 0;
     for (const rec of deps.tasks.running.values()) {
       if (rec.isTerminal) continue;

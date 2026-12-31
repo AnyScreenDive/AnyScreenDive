@@ -39,11 +39,15 @@ export function exitCodeForTaskResult(snap: Pick<TaskSnapshotPayload, "status" |
   return snap.ok === true && snap.status === "completed" ? EXIT_OK : EXIT_ERROR;
 }
 
-function parseTarget(pluginRaw: string | undefined, deviceRaw: string | undefined): { pluginId: string; deviceId: string } {
-  if (!pluginRaw?.trim()) throw new CliExitError(EXIT_USAGE, "Missing required option --plugin <PLUGIN_ID>");
+function parseTarget(
+  pluginRaw: string | undefined,
+  deviceRaw: string | undefined,
+): { pluginId?: string; deviceId: string } {
   if (!deviceRaw?.trim()) throw new CliExitError(EXIT_USAGE, "Missing required option --device <DEVICE_ID>");
   try {
-    return { pluginId: parsePluginId(pluginRaw.trim()), deviceId: parseDeviceId(deviceRaw.trim()) };
+    const deviceId = parseDeviceId(deviceRaw.trim());
+    const pluginId = pluginRaw?.trim() ? parsePluginId(pluginRaw.trim()) : undefined;
+    return { ...(pluginId ? { pluginId } : {}), deviceId };
   } catch (err) {
     throw new CliExitError(EXIT_USAGE, err instanceof Error ? err.message : "Invalid --plugin or --device");
   }
@@ -234,17 +238,23 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
     });
     const asJson = Boolean(parsed.values.json);
     const { pluginId, deviceId } = parseTarget(parsed.values.plugin, parsed.values.device);
-    const resp = await ctx.daemon.requestJson<{ ok: boolean; wasRunning?: boolean; error?: string }>(
-      "POST",
-      "/api/v1/tasks/stop",
-      { body: { pluginId, deviceId }, allowErrorPayload: asJson },
-    );
+    const resp = await ctx.daemon.requestJson<{
+      ok: boolean;
+      pluginId?: string | null;
+      deviceId?: string | null;
+      wasRunning?: boolean;
+      error?: string;
+    }>("POST", "/api/v1/tasks/stop", {
+      body: { ...(pluginId ? { pluginId } : {}), deviceId },
+      allowErrorPayload: asJson,
+    });
     if (!resp.ok) failWithResponse(ctx, asJson, resp as unknown as Record<string, unknown>, "Failed to stop task.");
+    const targetLabel = `${resp.pluginId ?? pluginId ?? "resolved"}/${resp.deviceId ?? deviceId}`;
     emitResult(
       ctx,
       asJson,
       resp,
-      () => (resp.wasRunning ? `Stopped active task on ${pluginId}/${deviceId}` : `No active task on ${pluginId}/${deviceId}`),
+      () => (resp.wasRunning ? `Stopped active task on ${targetLabel}` : `No active task on ${targetLabel}`),
     );
     return;
   }
