@@ -88,6 +88,8 @@ export interface WorkbenchStoreState {
   settingsFocusRequest: { readonly id: number; readonly sectionId: string } | null;
   logs: LogEntryDTO[];
   addDevicePlugin: PluginManifestDTO | null;
+  addDeviceInitialMode: "create" | "import";
+  profilesRevision: number;
   pendingSkillInsert: { readonly id: number; readonly text: string } | null;
   themePref: ThemePreference;
   resolvedTheme: "light" | "dark";
@@ -101,8 +103,9 @@ export interface WorkbenchStoreState {
   setLanguage: (lang: SupportedLocale) => void;
   toggleLogDrawer: () => void;
   setWsConnected: (connected: boolean) => void;
-  openAddDeviceModal: (plugin: PluginManifestDTO) => void;
+  openAddDeviceModal: (plugin: PluginManifestDTO, initialMode?: "create" | "import") => void;
   closeAddDeviceModal: () => void;
+  bumpProfilesRevision: () => void;
   requestSkillInsert: (skillName: string) => void;
   clearPendingSkillInsert: () => void;
   addToast: (kind: "success" | "error" | "info", message: string) => void;
@@ -154,6 +157,8 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     settingsFocusRequest: null,
     logs: [],
     addDevicePlugin: null,
+    addDeviceInitialMode: "create",
+    profilesRevision: 0,
     pendingSkillInsert: null,
     themePref: initialPref,
     resolvedTheme: initialResolved,
@@ -204,12 +209,16 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
       set({ wsConnected: connected });
     },
 
-    openAddDeviceModal(plugin) {
-      set({ addDevicePlugin: plugin });
+    openAddDeviceModal(plugin, initialMode = "create") {
+      set({ addDevicePlugin: plugin, addDeviceInitialMode: initialMode });
     },
 
     closeAddDeviceModal() {
-      set({ addDevicePlugin: null });
+      set({ addDevicePlugin: null, addDeviceInitialMode: "create" });
+    },
+
+    bumpProfilesRevision() {
+      set((s) => ({ profilesRevision: s.profilesRevision + 1 }));
     },
 
     requestSkillInsert(skillName) {

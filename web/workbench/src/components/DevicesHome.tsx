@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { ChevronRight, Globe, Monitor, Plus, Smartphone, Sparkles, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, SlidersHorizontal, Smartphone, Sparkles, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isSupportedInstanceSchema } from "../lib/instance-schema.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
@@ -7,7 +7,9 @@ import type { DeviceItemDTO, PluginManifestDTO } from "../store/types.ts";
 import { canUseLlm } from "../store/llmProvider.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { AnyScreenDiveOrbLogo, BrandSquircleIcon, LiveStatusDot } from "./OrbLogo.tsx";
-import { MacDialog, MacTooltip } from "./ui/MacPrimitives.tsx";
+import { getProfileCookieCount, type PluginProfileDTO } from "./PluginProfileSection.tsx";
+import { ProfileAvatarBadge } from "./ProfileAvatarBadge.tsx";
+import { MacDialog, MacMenu, MacTooltip, type MacMenuItemSpec } from "./ui/MacPrimitives.tsx";
 
 function stateBadgeClass(state: string): string {
   if (state === "available") return "is-green";
@@ -66,6 +68,7 @@ export function DevicesHome() {
     authRequired,
     plugins,
     devices,
+    profilesRevision,
     settings,
     llmOnboardingDismissed,
     navigate,
@@ -84,6 +87,59 @@ export function DevicesHome() {
 
   const [confirmRemove, setConfirmRemove] = useState<DeviceItemDTO | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [profilesByPlugin, setProfilesByPlugin] = useState<Record<string, PluginProfileDTO[]>>({});
+  const [creatingProfileKey, setCreatingProfileKey] = useState<string | null>(null);
+
+  const profilePluginIds = plugins
+    .filter((p) => p.features?.includes("instance-profiles"))
+    .map((p) => p.pluginId)
+    .join(",");
+
+  const fetchPluginProfiles = useCallback(async () => {
+    const ids = profilePluginIds ? profilePluginIds.split(",") : [];
+    if (ids.length === 0) return;
+    const entries = await Promise.all(
+      ids.map(async (pid) => {
+        try {
+          const res = await fetch(`/api/v1/plugins/${encodeURIComponent(pid)}/profiles`, { credentials: "same-origin" });
+          const data = (await res.json()) as { ok?: boolean; profiles?: PluginProfileDTO[] };
+          return [pid, res.ok && data.ok && Array.isArray(data.profiles) ? data.profiles : []] as const;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    setProfilesByPlugin((prev) => {
+      const next = { ...prev };
+      for (const e of entries) {
+        if (e) next[e[0]] = e[1];
+      }
+      return next;
+    });
+  }, [profilePluginIds]);
+
+  useEffect(() => {
+    if (!hydrated || authRequired) return;
+    void fetchPluginProfiles();
+  }, [hydrated, authRequired, fetchPluginProfiles, devices.length, profilesRevision]);
+
+  const handleQuickCreateBrowser = async (plugin: PluginManifestDTO, profile?: PluginProfileDTO) => {
+    const key = profile ? `${plugin.pluginId}:${profile.id}` : `${plugin.pluginId}:blank`;
+    if (creatingProfileKey) return;
+    setCreatingProfileKey(key);
+    try {
+      await coreApi.createDeviceInstance(
+        plugin.pluginId,
+        profile ? { profileId: profile.id } : { name: t("profiles.blankBrowserName", "Chrome") },
+      );
+      await refreshDevicesAndPlugins();
+      addToast("success", t("devices.addSuccess"));
+    } catch (err) {
+      addToast("error", err instanceof Error ? err.message : t("devices.addFailed"));
+    } finally {
+      setCreatingProfileKey(null);
+    }
+  };
 
   // Silent background polling (no manual refresh button)
   useEffect(() => {
@@ -212,11 +268,102 @@ export function DevicesHome() {
             ) : (
               orderedGroups.map(([pluginId, { plugin, items }]) => {
                 const canAdd = plugin ? pluginSupportsCrud(plugin) : false;
+                const supportsProfiles = Boolean(plugin?.features?.includes("instance-profiles"));
+                const pluginProfiles = supportsProfiles ? (profilesByPlugin[pluginId] ?? []) : [];
                 const displayName = t(`devices.pluginName_${pluginId}`, { defaultValue: plugin?.name ?? pluginId });
+                const renderSectionActions = () => {
+                  if (!canAdd || !plugin) return null;
+                  if (!supportsProfiles) {
+                    return (
+                      <button
+                        type="button"
+                        className="ml-auto wb-pill-btn is-compact active:scale-[0.97]"
+                        onClick={() => openAddDeviceModal(plugin)}
+                      >
+                        <Plus size={12} />
+                        <span>{t("devices.addDevice")}</span>
+                      </button>
+                    );
+                  }
+                  const quickProfiles = pluginProfiles.slice(0, 3);
+                  const overflowProfiles = pluginProfiles.slice(3);
+                  const menuItems: MacMenuItemSpec[] = [
+                    ...overflowProfiles.map((prof) => ({
+                      id: `prof:${prof.id}`,
+                      label: prof.name,
+                      description: prof.subtitle,
+                      icon: <ProfileAvatarBadge name={prof.name} avatarDataUrl={prof.avatarDataUrl} size={15} />,
+                      onSelect: () => void handleQuickCreateBrowser(plugin, prof),
+                    })),
+                    ...(overflowProfiles.length > 0 ? [{ type: "separator" as const, id: "sep-overflow" }] : []),
+                    {
+                      id: "import-profile",
+                      label: t("profiles.importChromeProfile"),
+                      icon: <Download size={13} />,
+                      onSelect: () => openAddDeviceModal(plugin, "import"),
+                    },
+                    { type: "separator", id: "sep-actions" },
+                    {
+                      id: "blank-browser",
+                      label: t("profiles.newBlankBrowser"),
+                      icon: <Plus size={13} />,
+                      onSelect: () => void handleQuickCreateBrowser(plugin),
+                    },
+                    {
+                      id: "custom-create",
+                      label: t("profiles.customCreate"),
+                      icon: <SlidersHorizontal size={13} />,
+                      onSelect: () => openAddDeviceModal(plugin, "create"),
+                    },
+                  ];
+                  return (
+                    <div className="ml-auto flex items-center gap-1.5 flex-wrap justify-end">
+                      {quickProfiles.map((prof) => {
+                        const count = getProfileCookieCount(prof);
+                        const email = typeof prof.meta?.accountEmail === "string" ? prof.meta.accountEmail : "";
+                        const sourceHost = typeof prof.meta?.sourceHost === "string" ? prof.meta.sourceHost : "";
+                        const tip = [
+                          prof.name,
+                          email,
+                          sourceHost,
+                          count !== null ? t("profiles.cookieCount", { count }) : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        const busy = creatingProfileKey === `${pluginId}:${prof.id}`;
+                        return (
+                          <MacTooltip key={prof.id} content={tip}>
+                            <button
+                              type="button"
+                              disabled={creatingProfileKey !== null}
+                              onClick={() => void handleQuickCreateBrowser(plugin, prof)}
+                              className="wb-pill-btn is-compact !pl-1.5 active:scale-[0.97] max-w-[160px]"
+                            >
+                              <ProfileAvatarBadge name={prof.name} avatarDataUrl={prof.avatarDataUrl} size={18} />
+                              <span className="truncate">{busy ? t("common.saving") : prof.name}</span>
+                            </button>
+                          </MacTooltip>
+                        );
+                      })}
+                      <MacMenu
+                        trigger={
+                          <>
+                            <Plus size={12} />
+                            <span>{t("profiles.newBrowser")}</span>
+                            <ChevronDown size={11.5} className="opacity-70" />
+                          </>
+                        }
+                        triggerClassName="wb-pill-btn is-compact active:scale-[0.97]"
+                        items={menuItems}
+                      />
+                    </div>
+                  );
+                };
+
                 if (items.length === 0) {
                   return (
                     <section key={pluginId} aria-label={displayName}>
-                      <div className="wb-source-empty">
+                      <div className="wb-source-empty flex-wrap gap-y-2">
                         <span className="wb-source-empty-icon" aria-hidden="true">{pluginEmptyIcon(pluginId)}</span>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
@@ -224,12 +371,7 @@ export function DevicesHome() {
                           </div>
                           <div className="text-[12px] text-wb-muted mt-0.5">{t("devices.emptyTitle")}</div>
                         </div>
-                        {canAdd && plugin && (
-                          <button type="button" className="wb-pill-btn is-compact is-primary" onClick={() => openAddDeviceModal(plugin)}>
-                            <Plus size={12} />
-                            <span>{t("devices.addDevice")}</span>
-                          </button>
-                        )}
+                        {renderSectionActions()}
                       </div>
                     </section>
                   );
@@ -240,16 +382,7 @@ export function DevicesHome() {
                     <div className="wb-section-head">
                       <h2 className="wb-section-title">{displayName}</h2>
                       <span className="wb-badge is-neutral wb-tabular">{items.length}</span>
-                      {canAdd && plugin && (
-                        <button
-                          type="button"
-                          className="ml-auto wb-pill-btn is-compact"
-                          onClick={() => openAddDeviceModal(plugin)}
-                        >
-                          <Plus size={12} />
-                          <span>{t("devices.addDevice")}</span>
-                        </button>
-                      )}
+                      {renderSectionActions()}
                     </div>
 
                     <div className="wb-card">
@@ -271,10 +404,23 @@ export function DevicesHome() {
                               : adbState === "offline"
                                 ? t("devices.adbOffline")
                                 : "";
+                        const profileName = typeof device.meta?.profileName === "string" ? device.meta.profileName.trim() : "";
+                        const profileAvatar = typeof device.meta?.profileAvatarDataUrl === "string" ? device.meta.profileAvatarDataUrl : null;
                         return (
                           <DeviceRow
                             key={`${device.pluginId}:${device.id}`}
-                            icon={<BrandSquircleIcon platform={device.platform} size={38} radius={10} />}
+                            icon={
+                              profileName ? (
+                                <ProfileAvatarBadge
+                                  name={profileName}
+                                  avatarDataUrl={profileAvatar}
+                                  size={38}
+                                  showChromeBadge
+                                />
+                              ) : (
+                                <BrandSquircleIcon platform={device.platform} size={38} radius={10} />
+                              )
+                            }
                             title={device.name}
                             openLabel={t("devices.openWorkspace")}
                             onOpen={() => navigate({ page: "device", pluginId: device.pluginId, deviceId: device.id })}
@@ -289,6 +435,8 @@ export function DevicesHome() {
                             }
                             meta={
                               <>
+                                {profileName && <span className="truncate font-medium text-wb-text/80">{profileName}</span>}
+                                {profileName && <span>·</span>}
                                 <span className="wb-mono truncate">{device.id}</span>
                                 {dims && <span>· {dims}</span>}
                                 {adbHint && <span className="text-wb-orange truncate" title={adbHint}>· {adbHint}</span>}

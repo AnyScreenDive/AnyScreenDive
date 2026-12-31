@@ -200,6 +200,7 @@ export function MacDialog({
   readonly footer?: React.ReactNode;
 }) {
   const snapshotRef = useRef({ title, subtitle, titleIcon, children, footer });
+  const popupRef = useRef<HTMLDivElement>(null);
   if (open) snapshotRef.current = { title, subtitle, titleIcon, children, footer };
   const snap = open ? { title, subtitle, titleIcon, children, footer } : snapshotRef.current;
   return (
@@ -214,7 +215,12 @@ export function MacDialog({
       <Dialog.Portal>
         <Dialog.Backdrop className="wb-modal-scrim" />
         <Dialog.Viewport className="fixed inset-0 z-[901] flex items-center justify-center p-5 pointer-events-none">
-          <Dialog.Popup className={cx("wb-modal-card", className)} style={maxWidth ? { maxWidth } : undefined}>
+          <Dialog.Popup
+            ref={popupRef}
+            initialFocus={popupRef}
+            className={cx("wb-modal-card outline-none", className)}
+            style={maxWidth ? { maxWidth } : undefined}
+          >
             {snap.title !== undefined && (
               <div className="wb-page-header min-h-[46px] px-4 py-2.5 items-start">
                 {snap.titleIcon}

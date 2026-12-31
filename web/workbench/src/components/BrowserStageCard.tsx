@@ -4,6 +4,7 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Globe,
   Lock,
   Maximize2,
@@ -37,6 +38,7 @@ export interface BrowserStageCardProps {
   readonly onToggleWideCanvas: () => void;
   readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
   readonly onScreenshot: (blob?: Blob | null) => void;
+  readonly onOpenDevTools?: () => void;
 }
 
 const ICON_BTN =
@@ -258,6 +260,17 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           >
             <Camera size={12.5} />
           </button>
+          {p.onOpenDevTools && (
+            <button
+              type="button"
+              className={ICON_BTN}
+              onClick={p.onOpenDevTools}
+              title={t("viewport.openDevTools", "Open DevTools")}
+              aria-label={t("viewport.openDevTools", "Open DevTools")}
+            >
+              <Code2 size={13} />
+            </button>
+          )}
           <button
             type="button"
             className={`${ICON_BTN}${p.isWideCanvas ? " !text-wb-accent !bg-wb-accent-soft" : ""}`}

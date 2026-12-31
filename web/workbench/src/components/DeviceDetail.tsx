@@ -474,6 +474,16 @@ export function DeviceDetail({
             }}
             onGeneration={handleGeneration}
             onScreenshot={handleSaveScreenshot}
+            onOpenDevTools={() => {
+              const enc = encodeURIComponent(device.id);
+              void fetch(`/devtools/chrome/${enc}/json/list`, { credentials: "same-origin" })
+                .then((r) => r.json())
+                .then((tabs: Array<{ devtoolsFrontendUrl?: string }>) => {
+                  const target = tabs.find((x) => x.devtoolsFrontendUrl)?.devtoolsFrontendUrl ?? `/devtools/chrome/${enc}/json/list`;
+                  window.open(target, "_blank", "noopener,noreferrer");
+                })
+                .catch(() => addToast("error", t("viewport.devToolsUnavailable", "DevTools unavailable until Chrome is running")));
+            }}
           />
         ) : (
           <LiveViewportCanvas
