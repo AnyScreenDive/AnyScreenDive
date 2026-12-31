@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, Loader2, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { ModelChoiceItem } from "../lib/llmCatalog.ts";
@@ -18,6 +19,44 @@ export interface ModelComboboxFieldProps {
   readonly className?: string;
 }
 
+interface MenuPlacement {
+  readonly left: number;
+  readonly width: number;
+  readonly top?: number;
+  readonly bottom?: number;
+  readonly maxHeight: number;
+}
+
+function computeMenuPlacement(anchor: HTMLElement, container: HTMLElement): MenuPlacement {
+  const rect = anchor.getBoundingClientRect();
+  const isBody = container === document.body;
+  const cRect = isBody
+    ? { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }
+    : container.getBoundingClientRect();
+  const margin = 8;
+  const gap = 4;
+  // When inside a dialog, clamp against the dialog bounds so the list never slips behind the footer or border.
+  const boundsTop = Math.max(margin, cRect.top + margin);
+  const boundsBottom = Math.min(window.innerHeight - margin, cRect.bottom - margin);
+  const spaceBelow = Math.max(0, boundsBottom - rect.bottom - gap);
+  const spaceAbove = Math.max(0, rect.top - boundsTop - gap);
+  const openUpward = spaceBelow < 210 && spaceAbove > spaceBelow;
+  if (openUpward) {
+    return {
+      left: rect.left - cRect.left,
+      width: rect.width,
+      bottom: cRect.bottom - rect.top + gap,
+      maxHeight: Math.min(240, Math.max(120, spaceAbove)),
+    };
+  }
+  return {
+    left: rect.left - cRect.left,
+    width: rect.width,
+    top: rect.bottom - cRect.top + gap,
+    maxHeight: Math.min(240, Math.max(120, spaceBelow)),
+  };
+}
+
 export function ModelComboboxField({
   value,
   onChange,
@@ -34,7 +73,10 @@ export function ModelComboboxField({
 }: ModelComboboxFieldProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement>(null);
+  const inputWrapRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [placement, setPlacement] = useState<MenuPlacement | null>(null);
 
   const filtered = useMemo(() => {
     const q = value.trim().toLowerCase();
@@ -43,25 +85,49 @@ export function ModelComboboxField({
     return hits.length > 0 ? hits : models;
   }, [models, value]);
 
+  const updatePlacement = useCallback(() => {
+    const el = inputWrapRef.current;
+    if (!el) return;
+    const container = (rootRef.current?.closest('[role="dialog"]') as HTMLElement | null) ?? document.body;
+    setPlacement(computeMenuPlacement(el, container));
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open || filtered.length === 0) return;
+    updatePlacement();
+  }, [open, filtered.length, updatePlacement]);
+
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
+    const onReposition = () => updatePlacement();
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onReposition);
+    window.addEventListener("scroll", onReposition, true);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onReposition);
+      window.removeEventListener("scroll", onReposition, true);
     };
-  }, [open]);
+  }, [open, updatePlacement]);
+
+  const portalTarget =
+    typeof document !== "undefined"
+      ? ((rootRef.current?.closest('[role="dialog"]') as HTMLElement | null) ?? document.body)
+      : null;
 
   return (
     <div ref={rootRef} className={`flex flex-col gap-1 min-w-0 relative ${className}`}>
-      <div className="flex items-center gap-1.5 min-w-0">
+      <div ref={inputWrapRef} className="flex items-center gap-1.5 min-w-0">
         <input
           type="text"
           role="combobox"
@@ -74,11 +140,17 @@ export function ModelComboboxField({
           placeholder={placeholder}
           value={value}
           onFocus={() => {
-            if (models.length > 0) setOpen(true);
+            if (models.length > 0) {
+              updatePlacement();
+              setOpen(true);
+            }
           }}
           onChange={(e) => {
             onChange(e.target.value);
-            if (models.length > 0) setOpen(true);
+            if (models.length > 0) {
+              updatePlacement();
+              setOpen(true);
+            }
           }}
         />
         <button
@@ -90,49 +162,68 @@ export function ModelComboboxField({
           className="wb-pill-btn is-icon-only shrink-0 !w-[28px] !h-[28px]"
           onClick={() => {
             onFetchModels();
-            if (models.length > 0) setOpen(true);
+            if (models.length > 0) {
+              updatePlacement();
+              setOpen(true);
+            }
           }}
         >
           {loading ? <Loader2 size={13} className="wb-spin" /> : <RefreshCw size={12.5} />}
         </button>
       </div>
 
-      {open && filtered.length > 0 && (
-        <div
-          role="listbox"
-          data-testid={menuTestId}
-          className="wb-combobox-menu wb-scroll-hidden"
-        >
-          {filtered.map((item) => {
-            const selected = item.id === value.trim();
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                className={`wb-combobox-option${selected ? " is-selected" : ""}`}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  onChange(item.id);
-                  setOpen(false);
-                }}
-              >
-                <span className="truncate wb-mono text-[12px] flex-1 min-w-0 text-left">{item.id}</span>
-                {item.recommended && (
-                  <span className="wb-badge is-orange !py-0 !px-1.5 !text-[10px] shrink-0">
-                    ★ {t("llm.recommendedBadge")}
-                  </span>
-                )}
-                {selected && <Check size={12.5} className="text-wb-accent shrink-0" />}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {open &&
+        filtered.length > 0 &&
+        placement &&
+        portalTarget &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            data-testid={menuTestId}
+            className="wb-combobox-menu wb-scroll-hidden"
+            style={{
+              left: `${placement.left}px`,
+              width: `${placement.width}px`,
+              maxHeight: `${placement.maxHeight}px`,
+              ...(placement.top !== undefined ? { top: `${placement.top}px` } : {}),
+              ...(placement.bottom !== undefined ? { bottom: `${placement.bottom}px` } : {}),
+            }}
+          >
+            {filtered.map((item) => {
+              const selected = item.id === value.trim();
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  className={`wb-combobox-option${selected ? " is-selected" : ""}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    onChange(item.id);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="truncate wb-mono text-[12px] flex-1 min-w-0 text-left">{item.id}</span>
+                  {item.recommended && (
+                    <span className="wb-badge is-orange !py-0 !px-1.5 !text-[10px] shrink-0">
+                      ★ {t("llm.recommendedBadge")}
+                    </span>
+                  )}
+                  {selected && <Check size={12.5} className="text-wb-accent shrink-0" />}
+                </button>
+              );
+            })}
+          </div>,
+          portalTarget,
+        )}
 
       {fetchFailed && !open && (
-        <span className="text-[11px] text-wb-faint leading-tight" data-testid={testId ? `${testId}-manual-hint` : undefined}>
+        <span
+          className="text-[11px] text-wb-faint leading-tight"
+          data-testid={testId ? `${testId}-manual-hint` : undefined}
+        >
           {t("llm.fetchFailedManualHint")}
         </span>
       )}
