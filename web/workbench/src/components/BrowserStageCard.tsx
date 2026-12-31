@@ -216,9 +216,10 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             {supportsResize && (() => {
               const currentSizeValue = logicalW > 0 && logicalH > 0 ? `${logicalW}x${logicalH}` : "";
               const presetOptions = [
+                { value: "1440x900", label: "1440×900" },
                 { value: "1920x1080", label: t("viewport.resize1080p", "1920×1080") },
                 { value: "2560x1440", label: t("viewport.resize1440p", "2560×1440") },
-                ...(currentSizeValue && currentSizeValue !== "1920x1080" && currentSizeValue !== "2560x1440"
+                ...(currentSizeValue && currentSizeValue !== "1440x900" && currentSizeValue !== "1920x1080" && currentSizeValue !== "2560x1440"
                   ? [{ value: currentSizeValue, label: `${logicalW}×${logicalH}` }]
                   : []),
                 { value: "fit", label: t("viewport.resizeFitWindow", "Fit Window") },

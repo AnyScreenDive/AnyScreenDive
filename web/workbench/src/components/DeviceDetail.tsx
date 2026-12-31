@@ -327,10 +327,28 @@ export function DeviceDetail({
       setConfirmRemove(true);
       return;
     }
+    if (action === "reload") {
+      setNavState({ navigationState: "loading", navigatingUrl: currentUrl || undefined });
+      void coreApi
+        .invokeDeviceTool(
+          device.pluginId,
+          device.id,
+          device.pluginId,
+          "navigate",
+          { url: currentUrl || "about:blank", reload: true },
+          generation ?? undefined,
+        )
+        .then(() => setNavState({ navigationState: "idle" }))
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : t("tools.failed", "Reload failed");
+          setNavState({ navigationState: "failed", navigationError: msg });
+          addToast("error", msg);
+        });
+      return;
+    }
     const keyMap = {
       back: { type: "system_key" as const, key: "back" as const },
       forward: { type: "key" as const, key: "ArrowRight", modifiers: ["alt" as const] },
-      reload: { type: "key" as const, key: "r", modifiers: ["ctrl" as const] },
     };
     void coreApi
       .sendDeviceInput(device.pluginId, device.id, [keyMap[action]], generation ?? undefined)
@@ -340,14 +358,16 @@ export function DeviceDetail({
   const handleBrowserResize = (preset: string, rect: { width: number; height: number }) => {
     if (!device) return;
     const target =
-      preset === "1920x1080"
-        ? { width: 1920, height: 1080 }
-        : preset === "2560x1440"
-          ? { width: 2560, height: 1440 }
-          : {
-              width: Math.max(640, Math.min(3840, Math.round(rect.width / 2) * 2)),
-              height: Math.max(360, Math.min(2160, Math.round(rect.height / 2) * 2)),
-            };
+      preset === "1440x900"
+        ? { width: 1440, height: 900 }
+        : preset === "1920x1080"
+          ? { width: 1920, height: 1080 }
+          : preset === "2560x1440"
+            ? { width: 2560, height: 1440 }
+            : {
+                width: Math.max(640, Math.min(3840, Math.round(rect.width / 2) * 2)),
+                height: Math.max(360, Math.min(2160, Math.round(rect.height / 2) * 2)),
+              };
     void coreApi
       .sendDeviceInput(device.pluginId, device.id, [{ type: "resize", ...target }], generation ?? undefined)
       .then(() => refreshDevicesAndPlugins())

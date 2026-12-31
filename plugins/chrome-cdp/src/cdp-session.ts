@@ -691,12 +691,16 @@ export class ChromeCdpSession {
   async startScreencast(): Promise<void> {
     const attached = this.getAttached();
     if (!attached || attached.screencast === "running" || this.backend === "selkies") return;
-    const { maxWidth, maxHeight } = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
+    const raw = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
+    const liveScale = Math.min(1, 1920 / raw.maxWidth, 1080 / raw.maxHeight);
+    const maxWidth = Math.max(2, Math.round(raw.maxWidth * liveScale));
+    const maxHeight = Math.max(2, Math.round(raw.maxHeight * liveScale));
+    const liveQuality = Math.min(72, this.quality);
     this.state = patchAttached(this.state, { screencast: "running" });
     try {
       await attached.client.send(
         "Page.startScreencast" as Parameters<CdpClient["send"]>[0],
-        { format: "jpeg", quality: this.quality, maxWidth, maxHeight, everyNthFrame: 1, maxFramesInFlight: 3 } as never,
+        { format: "jpeg", quality: liveQuality, maxWidth, maxHeight, everyNthFrame: 1, maxFramesInFlight: 2 } as never,
       );
     } catch (err) {
       if (this.isCurrentClient(attached.client)) this.state = patchAttached(this.state, { screencast: "stopped" });

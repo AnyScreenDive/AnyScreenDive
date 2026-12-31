@@ -129,6 +129,9 @@ function normalizeDeviceList(raw: unknown): DeviceItemDTO[] {
           inputs: Array.isArray(caps.inputs) ? caps.inputs.map(String) : [],
           nativeWidth: typeof caps.nativeWidth === "number" ? caps.nativeWidth : 0,
           nativeHeight: typeof caps.nativeHeight === "number" ? caps.nativeHeight : 0,
+          ...(typeof caps.logicalWidth === "number" ? { logicalWidth: caps.logicalWidth } : {}),
+          ...(typeof caps.logicalHeight === "number" ? { logicalHeight: caps.logicalHeight } : {}),
+          ...(typeof caps.scaleFactor === "number" ? { scaleFactor: caps.scaleFactor } : {}),
         },
         meta: entry.meta && typeof entry.meta === "object" ? (entry.meta as Record<string, unknown>) : undefined,
       };
