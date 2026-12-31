@@ -16,14 +16,25 @@ const STATUS_EN: Record<string, string> = {
   pass: "Pass", fail: "Fail", impossible: "Inconclusive", inconclusive: "Inconclusive",
   skipped: "Replanned", timeout: "Timeout", max_steps: "Max steps", error: "Error",
 };
+const STATUS_EN_FROM_ZH: Record<string, string> = {
+  通过: "Pass", 失败: "Fail", 无法判定: "Inconclusive", 已重规划: "Replanned",
+  超时: "Timeout", 达步数上限: "Max steps", 异常: "Error",
+  补跑通过: "Retry passed", 复核确认通过: "Confirmed pass", 复核通过: "Reviewed pass",
+  补跑未通过: "Retry failed", 复核确认失败: "Confirmed fail",
+};
 const STATUS_LABEL = (key: string) => (isEn() ? STATUS_EN[key] : STATUS_ZH[key]) ?? key;
+const stageStatusLabel = (st: Rec): string => {
+  const raw = String(st?.status_label || "").trim();
+  if (isEn()) return STATUS_EN_FROM_ZH[raw] ?? STATUS_EN[String(st?.status || "")] ?? (raw || STATUS_LABEL(String(st?.status || "")));
+  return raw || STATUS_LABEL(String(st?.status || ""));
+};
 const bannerHtml = (cls: string, tag: string, txt: string, title = txt, meta = "", jump = "") =>
   `<div class="slim-banner ${cls}"><span class="pill b">${tag}</span><span class="trunc f1" title="${esc(title)}">${esc(txt)}</span>${meta}${jump}</div>`;
 
 export function renderLedger(): void {
   const slot = $("ledgerSlot");
   const rows = (M.cross_stage_ledger || []).filter((e: Rec) => e?.key && e.value != null && e.value !== "");
-  if (!slot || slot.innerHTML.trim() || !rows.length) return;
+  if (!slot || !rows.length) return;
   const trs = rows.map((e: Rec) => {
     const fp = String(e.framePath ?? e.frame_path ?? "").trim();
     const cell = fp ? `<a href="${esc(relUrl(fp))}" target="_blank" rel="noopener">${esc(fp)}</a>` : "—";
@@ -138,7 +149,7 @@ export function renderTimeline(): void {
     const act = st.index === state.stageIndex ? "is-active" : "";
     const [tCls, mark] = toneOf(st.ok, st.inconclusive, false, st.skipped);
     const pref = (st.segment_index || 1) > 1 ? L(`Seg ${st.segment_index}${st.segment_label ? ` (${st.segment_label})` : ""} · `, `续段 ${st.segment_index}${st.segment_label ? `（${st.segment_label}）` : ""} · `) : "";
-    segHtml += `<div class="chapter-seg ${tCls} ${act}" style="left:${s}%;width:${w}%;${st.is_segment_start ? "border-left:2px solid var(--accent);" : ""}" data-stage="${st.index}" title="${esc(pref)}${L(`Stage ${st.index}`, `阶段 ${st.index}`)} · ${esc(st.status_label)} · ${esc(st.title)}"></div>`;
+    segHtml += `<div class="chapter-seg ${tCls} ${act}" style="left:${s}%;width:${w}%;${st.is_segment_start ? "border-left:2px solid var(--accent);" : ""}" data-stage="${st.index}" title="${esc(pref)}${L(`Stage ${st.index}`, `阶段 ${st.index}`)} · ${esc(stageStatusLabel(st))} · ${esc(st.title)}"></div>`;
     lblHtml += `<span class="chapter-lbl ${st.ok && !st.skipped ? "" : tCls} ${act}" style="left:${Math.max(2, Math.min(98, s + w / 2))}%" data-stage="${st.index}">${st.index}${st.ok ? "" : mark}</span>`;
   }
   for (const seg of M.segments || []) {
@@ -284,7 +295,7 @@ export function renderDrawer(): void {
     const [cls, mark] = toneOf(s.ok, s.inconclusive, reviewForStage(s.index)?.agrees === false, s.skipped);
     const div = s.is_segment_start ? `<span class="pill xs is-active">${L(`Seg ${s.segment_index}`, `续段 ${s.segment_index}`)}${s.segment_label ? ` · ${esc(s.segment_label)}` : ""}</span>` : "";
     const pCls = cls === "is-pass" ? "" : cls;
-    return div + btn(`stage-pill ${pCls} ${s.index === state.stageIndex ? "is-active" : ""}`, `${s.index}${pCls ? mark : ""}`, `data-sidx="${s.index}" title="${esc(s.status_label)} · ${esc(s.title)}"`);
+    return div + btn(`stage-pill ${pCls} ${s.index === state.stageIndex ? "is-active" : ""}`, `${s.index}${pCls ? mark : ""}`, `data-sidx="${s.index}" title="${esc(stageStatusLabel(s))} · ${esc(s.title)}"`);
   }).join("") + skipBtn);
   onAll(pills, ".stage-pill", (b) => {
     if (b.dataset.sidx) hooks.syncStageSelection(Number(b.dataset.sidx));
@@ -297,7 +308,7 @@ export function renderDrawer(): void {
   });
 
   const titleTxt = String(st.goal || st.title || "").replace(/\s+/g, " ").trim();
-  const stLbl = st.status_label || STATUS_LABEL(st.status);
+  const stLbl = stageStatusLabel(st);
   const segTag = (st.segment_index || 1) > 1 ? L(`Seg ${st.segment_index}${st.segment_label ? ` · ${st.segment_label}` : ""} · `, `续段 ${st.segment_index}${st.segment_label ? ` · ${st.segment_label}` : ""} · `) : "";
   setText("stageHeadlineTxt", titleTxt && titleTxt !== `阶段 ${st.index}` ? `${segTag}${L(`Stage ${st.index}`, `阶段 ${st.index}`)} · ${stLbl} · ${titleTxt}` : `${segTag}${L(`Stage ${st.index}`, `阶段 ${st.index}`)} · ${stLbl}`);
   setText("stageHeadlineMeta", `${L(`${st.passed_assertions}/${st.total_assertions} assertions`, `${st.passed_assertions}/${st.total_assertions} 断言`)} · ${(st.elapsed_ms / 1000).toFixed(1)}s${st.pi_review?.disposition === "confirm_pass" && !st.pi_review.retry_run_id ? L(" · Reviewed", " · 已复核") : ""}`);

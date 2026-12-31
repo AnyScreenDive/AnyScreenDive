@@ -309,10 +309,10 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                 style={{ minWidth: 0 }}
                 options={[
                   { value: "all", label: t("reports.filterAll", "All") },
-                  { value: "android", label: t("common.platformAndroid") },
-                  { value: "ios", label: t("common.platformIos") },
-                  { value: "web", label: t("reports.platformWeb") },
-                  { value: "desktop", label: t("common.platformDesktop") },
+                  { value: "android", label: t("devices.platformAndroid", "Android") },
+                  { value: "ios", label: t("devices.platformIos", "iOS") },
+                  { value: "web", label: t("reports.platformWeb", "Web") },
+                  { value: "desktop", label: t("devices.platformDesktop", "Desktop") },
                 ]}
               />
             </div>
