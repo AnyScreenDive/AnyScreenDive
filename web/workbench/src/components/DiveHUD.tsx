@@ -2,111 +2,14 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AnyScreenDiveOrbLogo } from "./BrandLogo.tsx";
 
-export interface DerivedDiveHUDState {
-  readonly isActive: boolean;
-  readonly isDeviceUIAutomationRunning: boolean;
-  readonly intentText: string;
-  readonly actionText: string | null;
-  readonly startedAtMs: number | null;
-}
-
-export interface ChatRunHint {
-  readonly isRunning: boolean;
-  readonly isCheckingPrompt?: boolean;
-  readonly activeTurnPhase?: string | null;
-  readonly harnessStatus?: string | null;
-  readonly hasPendingQuestion?: boolean;
-  readonly pendingQuestionTitle?: string | null;
-  readonly activeRunStatus?: string | null;
-  readonly stagesPassed?: number;
-  readonly totalStages?: number;
-  readonly compilingRepairRound?: number | null;
-  readonly compilingMaxRepairRounds?: number | null;
-  readonly latestTickSummary?: string | null;
-  readonly startedAtMs?: number | null;
-  readonly deviceKind?: "mobile" | "browser" | "desktop";
-}
-
-export type DiveHUDTranslator = (key: string, defaultValue: string, options?: Record<string, unknown>) => string;
-
-const PHASE_HEADLINES: Record<string, { key: string; fallback: string }> = {
-  thinking: { key: "hud.thinking", fallback: "Agent thinking" },
-  calling_tool: { key: "hud.callingTool", fallback: "Calling tool" },
-  automating: { key: "hud.automating", fallback: "Operating device" },
-  streaming: { key: "hud.streaming", fallback: "Generating response" },
-};
-const clampText = (raw: string | null | undefined, max: number) => {
-  if (typeof raw !== "string") return null;
-  const line = raw.replace(/\s+/g, " ").trim();
-  return !line ? null : line.length <= max ? line : `${line.slice(0, Math.max(1, max - 1))}…`;
-};
-const posMs = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
-
-export function deriveDiveHUDState(
-  chatHint: ChatRunHint | null | undefined,
-  fallbackStartedAtMs: number | null,
-  t?: DiveHUDTranslator,
-): DerivedDiveHUDState {
-  const tr: DiveHUDTranslator = t ?? ((_key, fallback, options) => {
-    if (!options) return fallback;
-    return fallback.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(options[k] ?? ""));
-  });
-  const chatLive = Boolean(chatHint && (chatHint.isRunning || chatHint.isCheckingPrompt));
-  if (!chatLive) {
-    return {
-      isActive: false,
-      isDeviceUIAutomationRunning: false,
-      intentText: tr("hud.ready", "Ready"),
-      actionText: null,
-      startedAtMs: null,
-    };
-  }
-  const startedAtMs = posMs(chatHint?.startedAtMs) ?? fallbackStartedAtMs;
-  const auto = Boolean(chatHint?.activeTurnPhase === "automating");
-  const phaseSpec = chatHint?.activeTurnPhase ? PHASE_HEADLINES[chatHint.activeTurnPhase] : undefined;
-  const phase = chatHint?.activeTurnPhase === "automating" && chatHint.deviceKind === "desktop"
-    ? tr("hud.automatingDesktop", "Operating desktop")
-    : chatHint?.activeTurnPhase === "automating" && chatHint.deviceKind === "browser"
-      ? tr("hud.automatingBrowser", "Operating browser")
-      : phaseSpec ? tr(phaseSpec.key, phaseSpec.fallback) : tr("hud.running", "AI running");
-  const mk = (intentText: string, actionText: string | null, isDeviceUIAutomationRunning = auto): DerivedDiveHUDState => ({
-    isActive: true,
-    isDeviceUIAutomationRunning,
-    intentText,
-    actionText,
-    startedAtMs,
-  });
-
-  if (chatHint?.hasPendingQuestion) {
-    return mk(tr("hud.waitingInput", "Waiting for input"), clampText(chatHint?.pendingQuestionTitle, 36), false);
-  }
-  if (chatHint?.activeRunStatus === "compiling") {
-    const r = chatHint.compilingRepairRound ?? 0;
-    const max = chatHint.compilingMaxRepairRounds ?? 5;
-    return mk(
-      r > 0
-        ? tr("hud.repairingPlan", "Repairing plan {{round}}/{{max}}", { round: r, max })
-        : tr("hud.planningTask", "Planning task"),
-      clampText(chatHint.harnessStatus, 36),
-      false,
-    );
-  }
-  const totalStages = chatHint?.totalStages ?? 0;
-  if (totalStages > 0) {
-    const current = Math.min(totalStages, (chatHint?.stagesPassed ?? 0) + 1);
-    return mk(
-      tr("hud.stage", "Stage {{current}}/{{total}}", { current, total: totalStages }),
-      clampText(chatHint?.latestTickSummary ?? chatHint?.harnessStatus, 36),
-      true,
-    );
-  }
-  const raw = clampText(chatHint?.harnessStatus, 48);
-  if (raw) {
-    const sep = raw.indexOf(" · ");
-    return sep > 0 ? mk(clampText(raw.slice(0, sep), 28) ?? phase, clampText(raw.slice(sep + 3), 36)) : mk(clampText(raw, 28) ?? phase, null);
-  }
-  return mk(chatHint?.isCheckingPrompt ? tr("hud.checkingTask", "Checking task") : phase, null);
-}
+export {
+  deriveDiveHUDState,
+  extractChatRunHint,
+  isSameChatRunHint,
+  type ChatRunHint,
+  type DerivedDiveHUDState,
+  type DiveHUDTranslator,
+} from "./diveHudState.ts";
 
 function ElapsedClock({ startedAtMs }: { readonly startedAtMs: number }) {
   const [now, setNow] = useState(() => Date.now());

@@ -45,15 +45,16 @@ npm run build
 
 ```bash
 python3.12 -m venv skydive/.venv
-skydive/.venv/bin/pip install --upgrade pip
-skydive/.venv/bin/pip install -e skydive/upstream -e "skydive[dev]"
+skydive/.venv/bin/pip install --no-deps -e skydive/upstream
+skydive/.venv/bin/pip install -e "skydive[dev]"
 ```
 
 On Windows PowerShell:
 
 ```powershell
 py -3.12 -m venv skydive\.venv
-skydive\.venv\Scripts\python.exe -m pip install -e skydive\upstream -e "skydive[dev]"
+skydive\.venv\Scripts\python.exe -m pip install --no-deps -e skydive\upstream
+skydive\.venv\Scripts\python.exe -m pip install -e "skydive[dev]"
 ```
 
 ### 3. Configure an LLM provider
@@ -97,6 +98,13 @@ node core/dist/cli.mjs task run \
 
 ## Remote Linux Auto-HTTPS
 
+Bootstrap on Linux in one command (Node >= 24 via `nvm` if present, build, optional `skydive/.venv`, runtime probe, and `systemd --user` unit generator):
+
+```bash
+bash scripts/setup-linux.sh --install-browser
+bash scripts/setup-linux.sh --print-systemd
+```
+
 Run Core remotely with zero-touch TLS (`custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` fallback) on a single multiplexed port:
 
 ```bash
@@ -106,7 +114,7 @@ node core/dist/cli.mjs tls trust-cmd
 node core/dist/cli.mjs open --print-url
 ```
 
-See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01 (green-lock Let's Encrypt on private LAN domains), `systemd` unit setup, and one-line CA trust commands.
+`open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust one-liners.
 
 ## Quick Checks
 

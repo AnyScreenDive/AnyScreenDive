@@ -3,10 +3,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { decodeFrameHeader, encodeFramePacket, encodeSessionPacket } from "@anyscreendive/protocol";
+import { CORE_ERROR_CODES, decodeFrameHeader, encodeFramePacket, encodeSessionPacket, OspPluginError } from "@anyscreendive/protocol";
 import {
   BrowserInstanceConfigSchema,
   BrowserInstanceStore,
+  discoverBrowserBuilds,
   INSTANCE_CONFIG_JSON_SCHEMA,
   isValidProfileDirectory,
   normalizeBrowserUrl,
@@ -34,7 +35,7 @@ import {
 import { buildLocateElementsJs } from "../src/dom-helpers.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
-import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLockTarget } from "../src/process-safety.ts";
+import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLockTarget, shouldDisableChromeSandbox } from "../src/process-safety.ts";
 
 describe("input mapping", () => {
   it("maps pointer, hover, scroll, text, modifiers, system_key, and clipboard to CDP commands", () => {
@@ -200,6 +201,26 @@ describe("browser config and process safety helpers", () => {
     });
     assert.ok(linuxOptIn.includes("--no-sandbox"));
     assert.equal(warned.length, 1);
+    assert.deepEqual(shouldDisableChromeSandbox("darwin", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" }), {
+      disable: false,
+      reason: "non_linux",
+    });
+    assert.deepEqual(shouldDisableChromeSandbox("linux", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" }), {
+      disable: true,
+      reason: "env_override",
+    });
+    assert.deepEqual(
+      shouldDisableChromeSandbox("linux", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1", ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" }),
+      { disable: false, reason: "forced_on" },
+    );
+    const linuxForced = buildManagedChromeLaunchArgs({
+      userDataDir: "/tmp/ud",
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      platform: "linux",
+      env: { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1", ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" },
+    });
+    assert.equal(linuxForced.includes("--no-sandbox"), false);
     const parsed = BrowserInstanceConfigSchema.parse({ name: "Test Browser", viewportWidth: "1280", viewportHeight: "720", quality: "90", deviceScaleFactor: "1" });
     assert.equal(parsed.viewportWidth, 1280);
     assert.equal(parsed.deviceScaleFactor, 1);
@@ -249,6 +270,48 @@ describe("browser config and process safety helpers", () => {
       const clamped = await new BrowserInstanceStore(tmpDir).list();
       assert.equal(clamped[0]?.viewportWidth, 320);
       assert.equal(clamped[0]?.viewportHeight, 2160);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("discovers Playwright Chromium cache (blocking symlink escape), CHROME_PATH, and returns BROWSER_NOT_FOUND", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-pw-"));
+    try {
+      const cacheRoot = path.join(tmpDir, "ms-playwright");
+      const revOld = path.join(cacheRoot, "chromium-1140", "chrome-linux64", "chrome");
+      const revNew = path.join(cacheRoot, "chromium-1160", "chrome-linux", "chrome");
+      const revEscapeDir = path.join(cacheRoot, "chromium-1200", "chrome-linux64");
+      const outsideBin = path.join(tmpDir, "outside-chrome");
+      const chromePathBin = path.join(tmpDir, "custom-chrome-path");
+      await fs.mkdir(path.dirname(revOld), { recursive: true });
+      await fs.mkdir(path.dirname(revNew), { recursive: true });
+      await fs.mkdir(revEscapeDir, { recursive: true });
+      await fs.writeFile(revOld, "");
+      await fs.writeFile(revNew, "");
+      await fs.writeFile(outsideBin, "");
+      await fs.writeFile(chromePathBin, "");
+      if (process.platform !== "win32") {
+        await fs.symlink(outsideBin, path.join(revEscapeDir, "chrome"));
+      }
+      const env = { HOME: tmpDir, PLAYWRIGHT_BROWSERS_PATH: cacheRoot, CHROME_PATH: chromePathBin };
+      const builds = await discoverBrowserBuilds({ env, platform: "linux" });
+      const pwBuilds = builds.filter((b) => b.source === "playwright");
+      assert.equal(pwBuilds.length, 2);
+      assert.equal(pwBuilds[0]?.version, "r1160");
+      assert.equal(pwBuilds[1]?.version, "r1140");
+      assert.equal(pwBuilds[0]?.path, await fs.realpath(revNew));
+      assert.equal(builds.find((b) => b.source === "chrome-path")?.path, path.resolve(chromePathBin));
+      assert.equal(await resolveBrowserExecutable(chromePathBin, env), await fs.realpath(chromePathBin));
+
+      await assert.rejects(
+        () => resolveBrowserExecutable(undefined, { ANYSCREENDIVE_BROWSER_BIN: path.join(tmpDir, "missing-chrome") }),
+        (err: unknown) =>
+          err instanceof OspPluginError &&
+          err.status === 503 &&
+          err.errorCode === CORE_ERROR_CODES.BROWSER_NOT_FOUND &&
+          /anyscreendive browser install/i.test(err.message),
+      );
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }

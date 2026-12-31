@@ -5,6 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { validateInstanceConfig } from "@anyscreendive/protocol";
 import {
+  ADB_NO_PERMISSIONS_HINT,
+  ADB_OFFLINE_HINT,
+  ADB_UNAUTHORIZED_HINT,
   WIRELESS_INSTANCE_CONFIG_SCHEMA,
   WirelessInstanceStore,
   classifyAdbConnectOutput,
@@ -17,9 +20,12 @@ import {
 } from "../src/adb.ts";
 import {
   DEFAULT_SCRCPY_SERVER_SHA256,
+  computePreFrameBackoffMs,
   isTrustedScrcpyJarFile,
   isValidScrcpyJar,
   resolveScrcpyServer,
+  summarizeScrcpyFailure,
+  truncateUtf8,
 } from "../src/scrcpy-stream.ts";
 import { isAllowedOpenUrl, parseResolvedActivity, validateApkPathInput } from "../src/tools.ts";
 
@@ -50,11 +56,59 @@ test("parseAdbDevices supports macOS, Linux, Windows WinUSB (no usb: token), wir
   assert.equal(devices[1]?.kind, "usb");
   assert.equal(devices[2]?.state, "unauthorized");
   assert.equal(devices[2]?.isReady, false);
+  assert.equal(devices[2]?.statusHint, ADB_UNAUTHORIZED_HINT);
   assert.equal(devices[3]?.kind, "wireless");
   assert.equal(devices[4]?.kind, "emulator");
   assert.equal(devices[5]?.serial, "DUP_SERIAL");
   assert.equal(devices[5]?.state, "device");
   assert.equal(devices[5]?.transportId, "7");
+});
+
+test("parseAdbDevices preserves Linux no permissions (with or without known serial) and offline hints", () => {
+  const output = [
+    "List of devices attached",
+    "R5CT999999B            no permissions (verify udev rules); see [http://developer.android.com/tools/device.html] transport_id:9",
+    "????????????           no permissions",
+    "OFFLINEDEV1            offline transport_id:10",
+  ].join("\n");
+
+  const devices = parseAdbDevices(output);
+  assert.equal(devices.length, 3);
+  assert.equal(devices[0]?.serial, "R5CT999999B");
+  assert.equal(devices[0]?.state, "no permissions");
+  assert.equal(devices[0]?.isReady, false);
+  assert.equal(devices[0]?.statusHint, ADB_NO_PERMISSIONS_HINT);
+  assert.equal(devices[1]?.serial, "adb-no-permissions");
+  assert.equal(devices[1]?.state, "no permissions");
+  assert.equal(devices[1]?.statusHint, ADB_NO_PERMISSIONS_HINT);
+  assert.equal(devices[2]?.state, "offline");
+  assert.equal(devices[2]?.statusHint, ADB_OFFLINE_HINT);
+});
+
+test("scrcpy failure summarization, UTF-8 close-reason truncation, and pre-frame backoff", () => {
+  const trace = [
+    "[server] INFO: Device: [Google] Pixel 7",
+    "ERROR: Exception on thread Thread[video,5,main]",
+    "java.lang.IllegalArgumentException: Failed to find video/avc encoder",
+    "    at com.genymobile.scrcpy.video.ScreenEncoder.createFormat(ScreenEncoder.java:92)",
+  ].join("\n");
+  assert.equal(
+    summarizeScrcpyFailure(trace),
+    "java.lang.IllegalArgumentException: Failed to find video/avc encoder",
+  );
+  assert.equal(summarizeScrcpyFailure("   "), "scrcpy-server exited");
+
+  const multiByte = `编码器失败:${"啊".repeat(60)}`;
+  const truncated = truncateUtf8(multiByte, 120);
+  assert.ok(new TextEncoder().encode(truncated).byteLength <= 120);
+  assert.ok(!truncated.includes("\uFFFD"));
+
+  assert.equal(computePreFrameBackoffMs(0, false), 0);
+  assert.equal(computePreFrameBackoffMs(1, false), 1_000);
+  assert.equal(computePreFrameBackoffMs(2, false), 2_000);
+  assert.equal(computePreFrameBackoffMs(1, true), 2_000);
+  assert.equal(computePreFrameBackoffMs(3, true), 8_000);
+  assert.equal(computePreFrameBackoffMs(10, true), 30_000);
 });
 
 test("wireless ADB config validation matches OSP instanceConfigSchema and rejects invalid hosts/ports", () => {

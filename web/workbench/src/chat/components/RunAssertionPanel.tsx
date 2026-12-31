@@ -539,8 +539,8 @@ export function RunAssertionSummary({
   const abortedBeforeFirst =
     activeStages.length > 0 && activeStages.every((s) => resolveStageVerdict(s) === "unexecuted");
   const counts = useMemo(
-    () => summarizeRunAssertionCounts(activeStages, assertStages, card.inconclusiveCount),
-    [activeStages, assertStages, card.inconclusiveCount],
+    () => summarizeRunAssertionCounts(displayRows, assertStages, card.inconclusiveCount),
+    [displayRows, assertStages, card.inconclusiveCount],
   );
   const canSeek = videoSources.length > 0;
   const p = useRunVideoPlayer(card, videoSources, seekEntries, resolveMediaUrl, externalSeek);

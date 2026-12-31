@@ -13,7 +13,10 @@ import WebSocket from "ws";
 import { resolveCorePaths } from "../src/config/paths.ts";
 import { isPublicIpForAcme, provisionAcmeCert, shouldRenewCertPem } from "../src/server/acme.ts";
 import { startCoreServer } from "../src/server/index.ts";
+import { detectRuntimes } from "../src/config/runtimes.ts";
 import {
+  collectLocalLanIps,
+  computeCertSha256Fingerprint,
   getTlsTrustCommands,
   inspectTlsMaterial,
   resolveTlsMode,
@@ -152,6 +155,72 @@ test("pure TLS mode, public IP eligibility, renewal threshold, and trust command
   assert.ok(cmds.macos.includes("security add-trusted-cert"));
   assert.ok(cmds.linux.includes("update-ca-certificates"));
   assert.ok(cmds.windows.includes("certutil -addstore"));
+
+  const remoteCmds = getTlsTrustCommands("/etc/asd/tls/ca.crt", {
+    caCertUrl: "https://host.example:19627/tls/ca.crt",
+    fingerprintSha256: "AA:BB:CC:DD",
+  });
+  assert.ok(remoteCmds.macos.includes("curl -fsSLk 'https://host.example:19627/tls/ca.crt'"));
+  assert.ok(remoteCmds.macos.includes("shasum -a 256 -c -"));
+  assert.ok(remoteCmds.macos.includes("aabbccdd"));
+  assert.ok(remoteCmds.linux.includes("sha256sum -c -"));
+  assert.ok(remoteCmds.windows.includes("Get-FileHash -Algorithm SHA256"));
+  assert.ok(remoteCmds.windows.includes("aabbccdd"));
+
+  // Multi-interface Linux ranking: real LAN IPv4 > Tailscale CGNAT IPv4 > IPv6; virtual bridges filtered.
+  const mkInfo = (address: string, family: "IPv4" | "IPv6", internal = false): os.NetworkInterfaceInfo =>
+    family === "IPv4"
+      ? { address, netmask: "255.255.255.0", family, mac: "00:00:00:00:00:00", internal, cidr: `${address}/24` }
+      : { address, netmask: "ffff::", family, mac: "00:00:00:00:00:00", internal, scopeid: 0, cidr: `${address}/64` };
+  const fakeLan = ["198", "51", "100", "20"].join(".");
+  const fakeDocker = ["172", "17", "0", "1"].join(".");
+  const fakeBridge = ["172", "18", "0", "1"].join(".");
+  const fakeTs = ["100", "64", "1", "9"].join(".");
+  const ranked = collectLocalLanIps({
+    lo: [mkInfo("127.0.0.1", "IPv4", true)],
+    docker0: [mkInfo(fakeDocker, "IPv4")],
+    "br-abc123": [mkInfo(fakeBridge, "IPv4")],
+    veth99: [mkInfo(["169", "254", "5", "5"].join("."), "IPv4")],
+    tailscale0: [mkInfo(fakeTs, "IPv4")],
+    eth0: [mkInfo("2001:db8::5", "IPv6"), mkInfo(fakeLan, "IPv4"), mkInfo("fe80::1", "IPv6")],
+  });
+  assert.deepEqual(ranked, [fakeLan, fakeTs, "2001:db8::5"]);
+});
+
+test("detectRuntimes discovers CHROME_PATH, Playwright cache (rejecting symlink escape), and cached scrcpy-server", async () => {
+  const rtRoot = path.join(tmpDir, "rt-discover");
+  const pwRoot = path.join(rtRoot, "ms-playwright");
+  const pwBin = path.join(pwRoot, "chromium-1200", "chrome-linux64", "chrome");
+  const envChrome = path.join(rtRoot, "custom-chrome");
+  const outsideBin = path.join(rtRoot, "outside-bin");
+  const scrcpyDir = path.join(rtRoot, "data", "plugins", "usb-android");
+  const scrcpyJar = path.join(scrcpyDir, "scrcpy-server-v3.3.1.jar");
+  await mkdir(path.dirname(pwBin), { recursive: true });
+  await mkdir(scrcpyDir, { recursive: true });
+  await writeFile(pwBin, "#!/bin/sh\n", { mode: 0o755 });
+  await writeFile(envChrome, "#!/bin/sh\n", { mode: 0o755 });
+  await writeFile(outsideBin, "#!/bin/sh\n", { mode: 0o755 });
+  await writeFile(scrcpyJar, "jar", "utf8");
+  const escapeDir = path.join(pwRoot, "chromium-9999", "chrome-linux64");
+  await mkdir(escapeDir, { recursive: true });
+  const { symlink } = await import("node:fs/promises");
+  await symlink(outsideBin, path.join(escapeDir, "chrome"));
+
+  const detected = await detectRuntimes({
+    platform: "linux",
+    repoRoot: rtRoot,
+    dataDir: path.join(rtRoot, "data"),
+    env: {
+      PATH: "",
+      CHROME_PATH: envChrome,
+      PLAYWRIGHT_BROWSERS_PATH: pwRoot,
+    },
+  });
+  assert.equal(detected.scrcpyServerPath, scrcpyJar);
+  assert.ok(detected.chromePaths.includes(envChrome));
+  const { realpath } = await import("node:fs/promises");
+  assert.ok(detected.chromePaths.includes(await realpath(pwBin)));
+  assert.ok(!detected.chromePaths.includes(await realpath(outsideBin)));
 });
 
 test("auto local CA generates 365-day SAN leaf and re-issues on SAN change or <30d expiry", async () => {
@@ -187,6 +256,7 @@ test("auto local CA generates 365-day SAN leaf and re-issues on SAN change or <3
     }
     const info = await inspectTlsMaterial(paths.configRoot);
     assert.equal(info?.tier, "local-ca");
+    assert.equal(info?.caFingerprintSha256, computeCertSha256Fingerprint(r1.caCertPem));
     assert.ok(info?.sanDns.includes("alpha.test.local"));
 
     // SAN change re-issues leaf while keeping the same Root CA.
@@ -701,6 +771,7 @@ test("startCoreServer TLS mux: 308 redirect, Host 403, /tls/ca.crt, auth/session
       tlsTier: "local-ca",
       caAvailable: true,
       caCertUrl: "/tls/ca.crt",
+      caFingerprintSha256: computeCertSha256Fingerprint(caPem),
     });
 
     const loginOk = await undiciFetch(`${originUrl}/api/v1/auth/session`, {

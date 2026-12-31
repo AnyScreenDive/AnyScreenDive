@@ -22,17 +22,27 @@ export async function runOpenCommand(args: string[], ctx: CliContext): Promise<v
       : "/";
 
   const bootstrap = await ctx.daemon.createBootstrapUrl(redirectTo);
-  if (printOnly) {
+  const headlessFallback =
+    !printOnly &&
+    ctx.platform === "linux" &&
+    !ctx.env.DISPLAY?.trim() &&
+    !ctx.env.WAYLAND_DISPLAY?.trim();
+
+  if (printOnly || headlessFallback) {
     emitResult(
       ctx,
       asJson,
       {
         ok: true,
         launched: false,
+        ...(headlessFallback ? { headlessFallback: true } : {}),
         port: bootstrap.port,
         url: bootstrap.url,
       },
-      () => bootstrap.url,
+      () =>
+        headlessFallback
+          ? `Headless Linux detected (no DISPLAY/WAYLAND_DISPLAY). Open this URL in a client browser:\n${bootstrap.url}`
+          : bootstrap.url,
     );
     return;
   }

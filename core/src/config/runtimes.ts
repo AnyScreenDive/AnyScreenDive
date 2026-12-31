@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, readdir, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Launcher } from "chrome-launcher";
@@ -56,6 +56,83 @@ function fromPath(
   return out;
 }
 
+function getPlaywrightCacheRoots(
+  platform: NodeJS.Platform,
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const roots: string[] = [];
+  const custom = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  if (custom && custom !== "0") roots.push(path.resolve(custom));
+  const home = env.HOME?.trim() || homeDir;
+  if (platform === "darwin") {
+    if (home) {
+      roots.push(path.join(home, "Library", "Caches", "ms-playwright"));
+      roots.push(path.join(home, ".cache", "ms-playwright"));
+    }
+  } else if (platform === "win32") {
+    if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA, "ms-playwright"));
+    if (home) roots.push(path.join(home, "AppData", "Local", "ms-playwright"));
+  } else if (home) {
+    roots.push(path.join(home, ".cache", "ms-playwright"));
+  }
+  return [...new Set(roots)];
+}
+
+function getPlaywrightBinaryRelPaths(platform: NodeJS.Platform): readonly string[] {
+  if (platform === "darwin") {
+    return [
+      path.join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+      path.join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+      path.join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+    ];
+  }
+  if (platform === "win32") {
+    return [path.join("chrome-win64", "chrome.exe"), path.join("chrome-win", "chrome.exe")];
+  }
+  return [path.join("chrome-linux64", "chrome"), path.join("chrome-linux", "chrome")];
+}
+
+async function discoverPlaywrightChromePaths(
+  platform: NodeJS.Platform,
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const relPaths = getPlaywrightBinaryRelPaths(platform);
+  const found: Array<{ rev: number; binPath: string }> = [];
+  for (const root of getPlaywrightCacheRoots(platform, homeDir, env)) {
+    const realRoot = await realpath(root).catch(() => null);
+    if (!realRoot) continue;
+    const entries = await readdir(realRoot).catch(() => [] as string[]);
+    for (const entry of entries) {
+      const match = /^chromium-(\d+)$/.exec(entry);
+      if (!match) continue;
+      const rev = Number.parseInt(match[1]!, 10);
+      for (const rel of relPaths) {
+        const candidate = path.join(realRoot, entry, rel);
+        if (!(await isAccessible(candidate, platform !== "win32"))) continue;
+        const realCandidate = await realpath(candidate).catch(() => null);
+        if (!realCandidate) continue;
+        const inner = path.relative(realRoot, realCandidate);
+        if (!inner || inner.startsWith("..") || path.isAbsolute(inner)) continue;
+        found.push({ rev, binPath: realCandidate });
+      }
+    }
+  }
+  found.sort((a, b) => b.rev - a.rev);
+  return found.map((f) => f.binPath);
+}
+
+async function findCachedScrcpyJars(dataDir?: string): Promise<string[]> {
+  if (!dataDir?.trim()) return [];
+  const dir = path.join(dataDir, "plugins", "usb-android");
+  const entries = await readdir(dir).catch(() => [] as string[]);
+  return entries
+    .filter((name) => /^scrcpy-server-v.*\.jar$/i.test(name))
+    .sort((a, b) => b.localeCompare(a))
+    .map((name) => path.join(dir, name));
+}
+
 export async function detectChromeBinaries(
   platform: NodeJS.Platform = process.platform,
   homeDir = os.homedir(),
@@ -63,7 +140,9 @@ export async function detectChromeBinaries(
 ): Promise<readonly string[]> {
   const candidates: string[] = [];
   const override = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
+  const chromePathEnv = env.CHROME_PATH?.trim();
   if (override) candidates.push(override);
+  if (chromePathEnv) candidates.push(chromePathEnv);
 
   if (platform === process.platform) {
     try {
@@ -71,19 +150,31 @@ export async function detectChromeBinaries(
     } catch {
       // Ignore launcher probe errors and return any accessible override.
     }
-  } else if (platform === "darwin") {
+  }
+  if (platform === "darwin") {
     candidates.push(
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
       path.join(homeDir, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     );
   } else if (platform === "win32") {
     candidates.push(
       path.win32.join(env.PROGRAMFILES ?? "C:\\Program Files", "Google\\Chrome\\Application\\chrome.exe"),
       path.win32.join(env.LOCALAPPDATA ?? homeDir, "Google\\Chrome\\Application\\chrome.exe"),
+      path.win32.join(env["PROGRAMFILES(X86)"] ?? env.PROGRAMFILES ?? "C:\\Program Files (x86)", "Microsoft\\Edge\\Application\\msedge.exe"),
     );
   } else {
-    candidates.push(...fromPath(["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"], env, platform));
+    candidates.push(
+      ...fromPath(
+        ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable"],
+        env,
+        platform,
+      ),
+      "/snap/bin/chromium",
+    );
   }
+
+  candidates.push(...(await discoverPlaywrightChromePaths(platform, homeDir, env)));
 
   const seen = new Set<string>();
   const found: string[] = [];
@@ -99,6 +190,7 @@ export async function detectRuntimes(opts: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   repoRoot?: string;
+  dataDir?: string;
 } = {}): Promise<ResolvedRuntimes> {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
@@ -110,6 +202,7 @@ export async function detectRuntimes(opts: {
   const homeDir = os.homedir();
   const join = isWin ? path.win32.join : path.posix.join;
 
+  const cachedScrcpyJars = await findCachedScrcpyJars(opts.dataDir);
   const [pythonPath, ffmpegPath, adbPath, scrcpyServerPath, chromePaths] = await Promise.all([
     findFirst([
       env.ANYSCREENDIVE_PYTHON_BIN?.trim(),
@@ -125,7 +218,16 @@ export async function detectRuntimes(opts: {
       platform === "darwin" ? join(homeDir, "Library", "Android", "sdk", "platform-tools", "adb") : null,
       ...fromPath([exe("adb")], env, platform),
     ], !isWin),
-    findFirst([env.SCRCPY_SERVER_PATH?.trim()], false),
+    findFirst(
+      [
+        env.SCRCPY_SERVER_PATH?.trim(),
+        ...cachedScrcpyJars,
+        "/usr/share/scrcpy/scrcpy-server",
+        "/opt/homebrew/share/scrcpy/scrcpy-server",
+        "/usr/local/share/scrcpy/scrcpy-server",
+      ],
+      false,
+    ),
     detectChromeBinaries(platform, homeDir, env),
   ]);
 

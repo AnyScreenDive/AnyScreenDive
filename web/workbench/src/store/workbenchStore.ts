@@ -51,6 +51,7 @@ export interface WorkbenchStoreState {
   tlsTier: TlsTier;
   caAvailable: boolean;
   caCertUrl: string | null;
+  caFingerprintSha256: string | null;
   wsConnected: boolean;
   capabilities: CapabilitiesDTO | null;
   plugins: PluginManifestDTO[];
@@ -102,6 +103,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     tlsTier: "off",
     caAvailable: false,
     caCertUrl: null,
+    caFingerprintSha256: null,
     wsConnected: false,
     capabilities: null,
     plugins: [],
@@ -193,6 +195,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
       let tlsTier = get().tlsTier;
       let caAvailable = get().caAvailable;
       let caCertUrl = get().caCertUrl;
+      let caFingerprintSha256 = get().caFingerprintSha256;
       let authRequired = false;
 
       try {
@@ -201,6 +204,10 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
         tlsTier = auth.tlsTier ?? "off";
         caAvailable = Boolean(auth.caAvailable);
         caCertUrl = typeof auth.caCertUrl === "string" ? auth.caCertUrl : null;
+        caFingerprintSha256 =
+          typeof auth.caFingerprintSha256 === "string" && auth.caFingerprintSha256.trim()
+            ? auth.caFingerprintSha256.trim()
+            : null;
         if (auth.authenticated === false) {
           set({
             authRequired: true,
@@ -208,6 +215,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
             tlsTier,
             caAvailable,
             caCertUrl,
+            caFingerprintSha256,
             hydrated: true,
           });
           return;
@@ -240,6 +248,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
         tlsTier,
         caAvailable,
         caCertUrl,
+        caFingerprintSha256,
         hydrated: true,
       });
     },

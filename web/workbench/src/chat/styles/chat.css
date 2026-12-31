@@ -516,6 +516,14 @@
     .thread-viewport { padding: 14px 16px 12px; }
     .composer-dock { padding: 8px 16px 12px; }
   }
+  @container right-pane (max-width: 500px) {
+    .starter-grid { grid-template-columns: minmax(0, 1fr); }
+    .empty-stage { padding: 16px 16px 24px; }
+    .thread-viewport { padding: 14px 16px 12px; }
+    .composer-dock { padding: 8px 16px 12px; }
+    .toolbar-left { flex-wrap: wrap; row-gap: 4px; }
+    .skill-trigger-btn .skill-trigger-label { display: none; }
+  }
 
   @media (hover: hover) and (pointer: fine) {
     .starter-card:hover {

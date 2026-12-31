@@ -528,7 +528,7 @@ export function ChatComposer(props: ChatComposerProps) {
             {props.usePiHarness && (
               <>
                 <ComposerDropdownMenu
-                  ariaLabel={pick("Select model", "选择对话模型")} triggerClassName="model-chip min-w-[96px] max-w-[150px] truncate" triggerTitle={selectedModelId}
+                  ariaLabel={pick("Select model", "选择对话模型")} triggerClassName="model-chip min-w-0 max-w-[150px] truncate" triggerTitle={selectedModelId}
                   value={selectedModelId} triggerLabel={selectedModelTriggerLabel}
                   options={modelOptions}
                   isOpen={openMenu === "model"} onToggle={() => toggleMenu("model")} onClose={() => setOpenMenu(null)}
@@ -552,7 +552,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 else { setSkillDismissed(false); setManualSkillOpen(true); setActiveSkillIdx(0); inputRef.current?.focus(); }
               }}
             >
-              <span className="font-chat-mono text-[12px] opacity-75" aria-hidden="true">/</span><span>{pick("Commands", "命令")}</span>
+              <span className="font-chat-mono text-[12px] opacity-75" aria-hidden="true">/</span><span className="skill-trigger-label">{pick("Commands", "命令")}</span>
             </button>
           </div>
           <div className="toolbar-right flex items-center gap-1.5 flex-nowrap max-[480px]:flex-wrap max-[480px]:justify-end max-[480px]:gap-1 max-[480px]:max-w-full shrink-0 ml-auto">

@@ -117,6 +117,21 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
     | null
   >(null);
 
+  const outcomeLabel = (key: keyof typeof OUTCOME_META): string => {
+    if (key === "pass") return t("reports.filterPass", "Pass");
+    if (key === "fail") return t("reports.filterFail", "Fail");
+    if (key === "interrupted") return t("reports.statusInterrupted", "Interrupted");
+    return t("reports.filterInconclusive", "Inconclusive");
+  };
+  const platformLabel = (raw?: string): string => {
+    const key = String(raw ?? "").trim().toLowerCase();
+    if (key === "android") return t("devices.platformAndroid", "Android");
+    if (key === "ios") return t("devices.platformIos", "iOS");
+    if (key === "web") return t("reports.platformWeb", "Web");
+    if (key === "desktop" || key === "vnc" || key === "linux" || key === "macos") return t("devices.platformDesktop", "Desktop");
+    return raw ?? "";
+  };
+
   const loadReports = useCallback(async () => {
     setLoading(true);
     try {
@@ -402,8 +417,8 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                           )}
                         </div>
                         <div className="wb-row-meta wb-tabular !flex-wrap gap-x-2 gap-y-0.5">
-                          <span className={`${meta.cls} whitespace-nowrap`}>{outcome}</span>
-                          {item.platform && <span className="whitespace-nowrap">{item.platform}</span>}
+                          <span className={`${meta.cls} whitespace-nowrap`}>{outcomeLabel(outcome)}</span>
+                          {item.platform && <span className="whitespace-nowrap">{platformLabel(item.platform)}</span>}
                           {item.totalStages !== undefined && (
                             <span className="whitespace-nowrap">{item.passedStages ?? item.passed_stages ?? item.stagesPassed ?? 0}/{item.totalStages}</span>
                           )}
@@ -433,7 +448,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className={`wb-badge ${OUTCOME_META[resolveOutcome(active)].badge}`}>
-                      {resolveOutcome(active)}
+                      {outcomeLabel(resolveOutcome(active))}
                     </span>
                     <h2 className="m-0 text-[15px] font-semibold truncate">{active.title || activeRunId}</h2>
                   </div>

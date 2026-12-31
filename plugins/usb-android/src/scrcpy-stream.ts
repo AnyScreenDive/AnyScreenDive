@@ -16,7 +16,7 @@ import { execa } from "execa";
 import PQueue from "p-queue";
 import pRetry, { AbortError } from "p-retry";
 import writeFileAtomic from "write-file-atomic";
-import { type AdbClient, findBinaryOnPath } from "./adb.ts";
+import { type AdbClient, findBinaryOnPath, getAdbStateHint } from "./adb.ts";
 import { isAbortError, raceCallerAbort, throwIfAborted, toAbortError, toErrorMessage } from "./errors.ts";
 import {
   ScrcpyStreamNormalizer,
@@ -44,6 +44,33 @@ export const READY_WAIT_TIMEOUT_MS = OSP_TIMEOUTS_MS.INPUT_BASE;
 const HANDSHAKE_TIMEOUT_MS = 4_500;
 const STOP_TIMEOUT_MS = 2_500;
 const MIN_SCRCPY_JAR_BYTES = 10_000;
+const ENCODER_FAIL_RE = /video\/avc|MediaCodec|CreateOmxInputSurface|SIGSEGV|no suitable encoder|Configure failed/i;
+const UTF8_ENC = new TextEncoder();
+const UTF8_DEC = new TextDecoder();
+
+export function truncateUtf8(input: string, maxBytes: number): string {
+  const bytes = UTF8_ENC.encode(input);
+  if (bytes.byteLength <= maxBytes) return input;
+  let end = maxBytes;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return UTF8_DEC.decode(bytes.subarray(0, end));
+}
+
+export function summarizeScrcpyFailure(rawTail: string, fallback = "scrcpy-server exited"): string {
+  const lines = rawTail.split(/\r?\n/).map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+  if (lines.length === 0) return fallback;
+  const codecLine = lines.find((l) => ENCODER_FAIL_RE.test(l));
+  if (codecLine) return codecLine.slice(0, 320);
+  const errLine = lines.find((l) => /^(?:ERROR|FATAL|Exception|Caused by|Aborted):/i.test(l));
+  return (errLine ?? lines.at(-1)!).slice(0, 320);
+}
+
+export function computePreFrameBackoffMs(failures: number, isFatalCodec: boolean): number {
+  if (failures <= 0) return 0;
+  if (!isFatalCodec && failures === 1) return 1_000;
+  const exp = isFatalCodec ? failures : failures - 1;
+  return Math.min(30_000, 2_000 * 2 ** Math.max(0, exp - 1));
+}
 
 export function isValidScrcpyJar(bytes: Uint8Array, expectedSha256?: string): boolean {
   if (bytes.byteLength < MIN_SCRCPY_JAR_BYTES) return false;
@@ -118,33 +145,19 @@ export async function resolveScrcpyServer(opts: {
   const compatMajor = DEFAULT_SCRCPY_SERVER_VERSION.split(".")[0]!;
   const compatMinor = DEFAULT_SCRCPY_SERVER_VERSION.split(".").slice(0, 2).join(".");
   if (!version.startsWith(`${compatMajor}.`)) {
-    throw new OspPluginError({
-      status: 500,
-      errorCode: "SCRCPY_SERVER_VERSION_MISMATCH",
-      message: `SCRCPY_SERVER_VERSION "${version}" is incompatible with ScrcpyOptions3_3_3 (expected ${compatMinor}.x).`,
-    });
+    throw new OspPluginError({ status: 500, errorCode: "SCRCPY_SERVER_VERSION_MISMATCH", message: `SCRCPY_SERVER_VERSION "${version}" is incompatible with ScrcpyOptions3_3_3 (expected ${compatMinor}.x).` });
   }
   if (!version.startsWith(`${compatMinor}.`)) {
-    opts.logger.warn(
-      `SCRCPY_SERVER_VERSION "${version}" differs from ScrcpyOptions3_3_3 (${compatMinor}.x); handshake or framing may fail.`,
-    );
+    opts.logger.warn(`SCRCPY_SERVER_VERSION "${version}" differs from ScrcpyOptions3_3_3 (${compatMinor}.x); handshake or framing may fail.`);
   }
   const explicit = process.env.SCRCPY_SERVER_PATH?.trim();
   if (explicit) {
     if (!(await fileExists(explicit))) {
-      throw new OspPluginError({
-        status: 503,
-        errorCode: "SCRCPY_SERVER_NOT_FOUND",
-        message: `SCRCPY_SERVER_PATH does not exist: ${explicit}`,
-      });
+      throw new OspPluginError({ status: 503, errorCode: "SCRCPY_SERVER_NOT_FOUND", message: `SCRCPY_SERVER_PATH does not exist: ${explicit}` });
     }
     const explicitBytes = await readFile(explicit).catch(() => null);
     if (!explicitBytes || !isValidScrcpyJar(explicitBytes, envSha256)) {
-      throw new OspPluginError({
-        status: 503,
-        errorCode: "SCRCPY_SERVER_INVALID",
-        message: `SCRCPY_SERVER_PATH is not a valid scrcpy-server jar: ${explicit}`,
-      });
+      throw new OspPluginError({ status: 503, errorCode: "SCRCPY_SERVER_INVALID", message: `SCRCPY_SERVER_PATH is not a valid scrcpy-server jar: ${explicit}` });
     }
     return { path: explicit, version };
   }
@@ -152,9 +165,7 @@ export async function resolveScrcpyServer(opts: {
   const cachedPath = path.join(opts.dataDir, `scrcpy-server-v${version}.jar`);
   if (await fileExists(cachedPath)) {
     const cachedBytes = await readFile(cachedPath).catch(() => null);
-    if (cachedBytes && isValidScrcpyJar(cachedBytes, expectedSha256)) {
-      return { path: cachedPath, version };
-    }
+    if (cachedBytes && isValidScrcpyJar(cachedBytes, expectedSha256)) return { path: cachedPath, version };
     opts.logger.warn(`Removing invalid/corrupted cached scrcpy-server jar: ${cachedPath}`);
     await rm(cachedPath, { force: true }).catch(() => {});
   }
@@ -179,11 +190,7 @@ export async function resolveScrcpyServer(opts: {
   }
 
   if (process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD === "0") {
-    throw new OspPluginError({
-      status: 503,
-      errorCode: "SCRCPY_SERVER_NOT_FOUND",
-      message: `scrcpy-server v${version} not found. Set SCRCPY_SERVER_PATH or run: npx @yume-chan/fetch-scrcpy-server ${version}`,
-    });
+    throw new OspPluginError({ status: 503, errorCode: "SCRCPY_SERVER_NOT_FOUND", message: `scrcpy-server v${version} not found. Set SCRCPY_SERVER_PATH or run: npx @yume-chan/fetch-scrcpy-server ${version}` });
   }
 
   const existing = downloadInFlight.get(cachedPath);
@@ -191,39 +198,47 @@ export async function resolveScrcpyServer(opts: {
 
   const task = (async (): Promise<ScrcpyServerInfo> => {
     const url = `https://github.com/Genymobile/scrcpy/releases/download/v${version}/scrcpy-server-v${version}`;
+    const hint = `Set SCRCPY_SERVER_PATH or run: npx @yume-chan/fetch-scrcpy-server ${version}`;
     opts.logger.info(`Downloading scrcpy-server v${version} (Apache-2.0) to ${cachedPath}`);
     const timeoutSig = AbortSignal.timeout(30_000);
     const sig = opts.signal ? AbortSignal.any([opts.signal, timeoutSig]) : timeoutSig;
-    const bytes = await pRetry(
-      async () => {
-        const response = await fetch(url, { signal: sig });
-        if (!response.ok) {
-          const err = new OspPluginError({
-            status: 503,
-            errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
-            message: `Failed to download scrcpy-server v${version} (HTTP ${response.status}). Set SCRCPY_SERVER_PATH to a local jar.`,
-          });
-          if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-            throw new AbortError(err);
-          }
-          throw err;
-        }
-        const payload = new Uint8Array(await response.arrayBuffer());
-        if (!isValidScrcpyJar(payload, expectedSha256)) {
-          throw new AbortError(
-            new OspPluginError({
+    let bytes: Uint8Array;
+    try {
+      bytes = await pRetry(
+        async () => {
+          const response = await fetch(url, { signal: sig });
+          if (!response.ok) {
+            const err = new OspPluginError({
               status: 503,
               errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
-              message: expectedSha256
-                ? `Downloaded scrcpy-server v${version} failed ZIP/SHA-256 verification.`
-                : "Downloaded scrcpy-server archive is invalid or unexpectedly small.",
-            }),
-          );
-        }
-        return payload;
-      },
-      { retries: 2, minTimeout: 400, maxTimeout: 1_200, signal: sig },
-    );
+              message: `Failed to download scrcpy-server v${version} (HTTP ${response.status}). ${hint}`,
+            });
+            if (response.status >= 400 && response.status < 500 && response.status !== 429) throw new AbortError(err);
+            throw err;
+          }
+          const payload = new Uint8Array(await response.arrayBuffer());
+          if (!isValidScrcpyJar(payload, expectedSha256)) {
+            throw new AbortError(
+              new OspPluginError({
+                status: 503,
+                errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
+                message: `${expectedSha256 ? `Downloaded scrcpy-server v${version} failed ZIP/SHA-256 verification.` : "Downloaded scrcpy-server archive is invalid or unexpectedly small."} ${hint}`,
+              }),
+            );
+          }
+          return payload;
+        },
+        { retries: 2, minTimeout: 400, maxTimeout: 1_200, signal: sig },
+      );
+    } catch (err) {
+      if (opts.signal?.aborted || err instanceof OspPluginError) throw err;
+      const reason = timeoutSig.aborted ? "request timed out after 30s" : toErrorMessage(err);
+      throw new OspPluginError({
+        status: 503,
+        errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
+        message: `Failed to download scrcpy-server v${version} (${reason}). ${hint}`,
+      });
+    }
     await mkdir(opts.dataDir, { recursive: true });
     await writeFileAtomic(cachedPath, Buffer.from(bytes), { mode: 0o644 });
     return { path: cachedPath, version };
@@ -235,9 +250,10 @@ export async function resolveScrcpyServer(opts: {
   return task;
 }
 
+type DisconnectMeta = { readonly errorCode: string; readonly recoverable: boolean };
 type PacketListener = (packet: OspVideoPacket) => void;
 type DimensionListener = (width: number, height: number) => void;
-type DisconnectListener = (reason: string) => void;
+type DisconnectListener = (reason: string, meta?: DisconnectMeta) => void;
 
 interface ActiveTransport {
   readonly stack: AsyncDisposableStack;
@@ -341,6 +357,10 @@ export class ScrcpyDeviceSession {
   private latestConfig: OspVideoPacket | null = null;
   private latestKeyframe: OspVideoPacket | null = null;
   private hasDeltaSinceKeyframe = false;
+  private consecutivePreFrameFailures = 0;
+  private nextRetryAtMs = 0;
+  private lastPreFrameError: string | null = null;
+  private lastPreFrameErrorCode: string | null = null;
   private targetGeneration = 1;
   private disposed = false;
 
@@ -423,12 +443,18 @@ export class ScrcpyDeviceSession {
       return Promise.reject(new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: "usb-android plugin has been stopped" }));
     }
     if (this.isReady) return Promise.resolve();
+    const waitMs = this.nextRetryAtMs - Date.now();
+    if (!this.startPromise && waitMs > 0) {
+      return Promise.reject(
+        new OspPluginError({
+          status: 503,
+          errorCode: this.lastPreFrameErrorCode ?? CORE_ERROR_CODES.INTERNAL_ERROR,
+          message: `${this.lastPreFrameError ?? `scrcpy failed on ${this.serial}`} (retry in ${Math.ceil(waitMs / 1000)}s)`,
+        }),
+      );
+    }
     if (!this.startPromise) {
-      const shared = this.lifecycleQueue
-        .add(() => this.boot())
-        .finally(() => {
-          this.startPromise = null;
-        });
+      const shared = this.lifecycleQueue.add(() => this.boot()).finally(() => { this.startPromise = null; });
       void shared.catch(() => {});
       this.startPromise = shared;
     }
@@ -493,6 +519,7 @@ export class ScrcpyDeviceSession {
 
   async restart(): Promise<void> {
     if (this.disposed) return;
+    this.nextRetryAtMs = 0;
     await this.lifecycleQueue.add(async () => {
       const wasActive = this.active !== null;
       await this.teardownActive();
@@ -571,21 +598,15 @@ export class ScrcpyDeviceSession {
       controller.abort();
     });
 
+    let serverOutputTail = "";
     try {
       const discovered = await this.opts.adb.listDevices(combinedSignal).catch(() => null);
       const targetInfo = discovered?.find((d) => d.serial === this.serial);
-      if (targetInfo?.state === "unauthorized") {
+      if (targetInfo && !targetInfo.isReady) {
         throw new OspPluginError({
           status: 409,
           errorCode: CORE_ERROR_CODES.DEVICE_NOT_READY,
-          message: `Device ${this.serial} is unauthorized. Accept the USB debugging prompt on the device screen.`,
-        });
-      }
-      if (targetInfo?.state === "offline") {
-        throw new OspPluginError({
-          status: 409,
-          errorCode: CORE_ERROR_CODES.DEVICE_NOT_READY,
-          message: `Device ${this.serial} is offline.`,
+          message: targetInfo.statusHint ?? getAdbStateHint(targetInfo.state) ?? `Device ${this.serial} is ${targetInfo.state}.`,
         });
       }
 
@@ -638,14 +659,25 @@ export class ScrcpyDeviceSession {
       });
 
       const serverProc = execa(adbPath, buildScrcpyServerArgs(this.serial, remoteJar, server.version, options), {
-        stdio: "ignore",
+        stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         reject: false,
         cancelSignal: controller.signal,
       });
+      const appendTail = (chunk: Buffer | string) => {
+        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        if (text) serverOutputTail = `${serverOutputTail}${text}`.slice(-2048);
+      };
+      serverProc.stdout?.on("data", appendTail);
+      serverProc.stderr?.on("data", appendTail);
       let procExited = false;
+      let sawFirstVideoPacket = false;
       void serverProc.finally(() => {
         procExited = true;
+        if (!this.disposed && !sawFirstVideoPacket) {
+          const detail = summarizeScrcpyFailure(serverOutputTail, "");
+          if (detail) this.opts.logger.warn(`scrcpy-server exited before first frame on ${this.serial}: ${detail}`);
+        }
       });
       stack.defer(async () => {
         if (!procExited) {
@@ -658,7 +690,8 @@ export class ScrcpyDeviceSession {
       const handshake = await pRetry(
         async () => {
           if (this.disposed || combinedSignal.aborted || procExited) {
-            throw new AbortError(`scrcpy-server exited before handshake on ${this.serial}`);
+            const detail = summarizeScrcpyFailure(serverOutputTail, "");
+            throw new AbortError(`scrcpy-server exited before handshake on ${this.serial}${detail ? `: ${detail}` : ""}`);
           }
           const attempt = await tryConnectVideoDummyByte(port, combinedSignal);
           if (!attempt) throw new Error(`scrcpy dummy byte not ready on ${this.serial}`);
@@ -675,33 +708,18 @@ export class ScrcpyDeviceSession {
           }
           return { videoSocket: attempt.socket, controlSocket, initialBytes: attempt.remainder };
         },
-        {
-          retries: 100,
-          factor: 1,
-          minTimeout: 60,
-          maxTimeout: 60,
-          maxRetryTime: HANDSHAKE_TIMEOUT_MS,
-          signal: combinedSignal,
-        },
+        { retries: 100, factor: 1, minTimeout: 60, maxTimeout: 60, maxRetryTime: HANDSHAKE_TIMEOUT_MS, signal: combinedSignal },
       );
 
       stack.defer(() => destroySocket(handshake.videoSocket));
       stack.defer(() => destroySocket(handshake.controlSocket));
-
-      // Remove adb forward now that both abstract sockets are connected.
       await removeForward();
       if (this.disposed || handshake.videoSocket.destroyed || handshake.controlSocket.destroyed) {
         await stack.disposeAsync();
         return;
       }
 
-      const active: ActiveTransport = {
-        stack,
-        controller,
-        videoSocket: handshake.videoSocket,
-        controlSocket: handshake.controlSocket,
-        serializer,
-      };
+      const active: ActiveTransport = { stack, controller, videoSocket: handshake.videoSocket, controlSocket: handshake.controlSocket, serializer };
       this.active = active;
 
       const onDisconnect = () => {
@@ -709,28 +727,69 @@ export class ScrcpyDeviceSession {
         transportAlive = false;
         this.active = null;
         this.contact = { phase: "idle", generation: this.contact.generation + 1 };
-        void stack.disposeAsync().catch(() => {});
-        for (const listener of [...this.disconnectListeners]) listener("scrcpy disconnected");
+        const preFrame = !sawFirstVideoPacket;
+        const notify = async () => {
+          if (preFrame && !procExited) {
+            await Promise.race([serverProc.catch(() => {}), delay(150, undefined, { ref: false })]);
+          }
+          void stack.disposeAsync().catch(() => {});
+          if (preFrame && !this.disposed) {
+            const reason = summarizeScrcpyFailure(serverOutputTail, "scrcpy-server exited before first frame");
+            const fatalCodec = ENCODER_FAIL_RE.test(serverOutputTail);
+            const errorCode = fatalCodec ? "SCRCPY_ENCODER_FAILED" : CORE_ERROR_CODES.INTERNAL_ERROR;
+            this.consecutivePreFrameFailures += 1;
+            this.lastPreFrameError = reason;
+            this.lastPreFrameErrorCode = errorCode;
+            this.nextRetryAtMs = Date.now() + computePreFrameBackoffMs(this.consecutivePreFrameFailures, fatalCodec);
+            for (const listener of [...this.disconnectListeners]) listener(reason, { errorCode, recoverable: !fatalCodec });
+            return;
+          }
+          for (const listener of [...this.disconnectListeners]) listener("scrcpy disconnected", { errorCode: CORE_ERROR_CODES.INTERNAL_ERROR, recoverable: true });
+        };
+        void notify();
       };
       handshake.videoSocket.on("data", (chunk: Buffer) => {
-        if (this.active === active) this.consumeVideoBytes(chunk);
+        if (this.active === active) {
+          if (!sawFirstVideoPacket) {
+            sawFirstVideoPacket = true;
+            this.consecutivePreFrameFailures = 0;
+            this.nextRetryAtMs = 0;
+            this.lastPreFrameError = null;
+            this.lastPreFrameErrorCode = null;
+          }
+          this.consumeVideoBytes(chunk);
+        }
       });
       handshake.videoSocket.on("close", onDisconnect);
       handshake.videoSocket.on("error", onDisconnect);
       handshake.controlSocket.on("close", onDisconnect);
       handshake.controlSocket.on("error", onDisconnect);
 
-      if (handshake.initialBytes.byteLength > 0) this.consumeVideoBytes(handshake.initialBytes);
+      if (handshake.initialBytes.byteLength > 0) {
+        sawFirstVideoPacket = true;
+        this.consecutivePreFrameFailures = 0;
+        this.nextRetryAtMs = 0;
+        this.consumeVideoBytes(handshake.initialBytes);
+      }
       for (const waiter of [...this.readyWaiters]) waiter.resolve();
     } catch (err) {
       await stack.disposeAsync().catch(() => {});
+      const fatalCodec = ENCODER_FAIL_RE.test(serverOutputTail);
+      const concise = serverOutputTail ? summarizeScrcpyFailure(serverOutputTail, toErrorMessage(err)) : toErrorMessage(err);
+      if (!this.disposed && !(err instanceof OspPluginError && err.errorCode === CORE_ERROR_CODES.DEVICE_NOT_READY)) {
+        const errorCode = err instanceof OspPluginError ? err.errorCode : fatalCodec ? "SCRCPY_ENCODER_FAILED" : CORE_ERROR_CODES.INTERNAL_ERROR;
+        this.consecutivePreFrameFailures += 1;
+        this.lastPreFrameError = err instanceof OspPluginError ? err.message : concise;
+        this.lastPreFrameErrorCode = errorCode;
+        this.nextRetryAtMs = Date.now() + computePreFrameBackoffMs(this.consecutivePreFrameFailures, fatalCodec);
+      }
       const wrapped =
         err instanceof OspPluginError
           ? err
           : new OspPluginError({
-              status: isAbortError(err) ? 504 : 500,
-              errorCode: isAbortError(err) ? CORE_ERROR_CODES.PLUGIN_TIMEOUT : CORE_ERROR_CODES.INTERNAL_ERROR,
-              message: `Failed to start scrcpy on ${this.serial}: ${toErrorMessage(err)}`,
+              status: isAbortError(err) ? 504 : fatalCodec ? 503 : 500,
+              errorCode: isAbortError(err) ? CORE_ERROR_CODES.PLUGIN_TIMEOUT : fatalCodec ? "SCRCPY_ENCODER_FAILED" : CORE_ERROR_CODES.INTERNAL_ERROR,
+              message: `Failed to start scrcpy on ${this.serial}: ${concise}`,
             });
       for (const waiter of [...this.readyWaiters]) waiter.reject(wrapped);
       throw wrapped;
@@ -796,11 +855,7 @@ export class ScrcpyDeviceSession {
     throwIfAborted(signal);
     const active = this.active;
     if (!active || active.controlSocket.destroyed || !active.controlSocket.writable) {
-      throw new OspPluginError({
-        status: 503,
-        errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
-        message: `scrcpy control socket is not connected for ${this.serial}`,
-      });
+      throw new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: `scrcpy control socket is not connected for ${this.serial}` });
     }
     active.controlSocket.write(bytes);
   }
@@ -808,11 +863,7 @@ export class ScrcpyDeviceSession {
   private getSerializer(): ScrcpyControlMessageSerializer {
     const active = this.active;
     if (!active) {
-      throw new OspPluginError({
-        status: 503,
-        errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
-        message: `scrcpy control channel unavailable for ${this.serial}`,
-      });
+      throw new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: `scrcpy control channel unavailable for ${this.serial}` });
     }
     return active.serializer;
   }
@@ -828,18 +879,10 @@ export class ScrcpyDeviceSession {
         const coords = normalizePointerCoords(event.x, event.y, this.width || 1080, this.height || 2400);
         const pressed = event.action === "down" || event.action === "move";
         const btn = mapPointerButton(event.button);
-        const buf = this.getSerializer().injectTouch({
-          action: reduced.action,
-          pointerId: BigInt(event.pointerId ?? 0),
-          pointerX: coords.x,
-          pointerY: coords.y,
-          videoWidth: coords.videoWidth,
-          videoHeight: coords.videoHeight,
-          pressure: pressed ? 1 : 0,
-          actionButton: btn,
-          buttons: pressed ? btn : 0,
-        });
-        this.writeControl(buf, signal);
+        this.writeControl(
+          this.getSerializer().injectTouch({ action: reduced.action, pointerId: BigInt(event.pointerId ?? 0), pointerX: coords.x, pointerY: coords.y, videoWidth: coords.videoWidth, videoHeight: coords.videoHeight, pressure: pressed ? 1 : 0, actionButton: btn, buttons: pressed ? btn : 0 }),
+          signal,
+        );
         return;
       }
       case "scroll": {
@@ -870,74 +913,36 @@ export class ScrcpyDeviceSession {
         const mapped = mapW3cKeyToAndroid(event.key, event.modifiers);
         if (!mapped) return;
         const act = event.action ?? "press";
-        if (act === "press") {
-          await this.pressKeyCode(mapped.keyCode, mapped.metaState, 30, signal);
-        } else {
-          this.writeControl(
-            this.getSerializer().injectKeyCode({
-              action: androidKeyEventAction(act),
-              keyCode: mapped.keyCode as never,
-              repeat: 0,
-              metaState: mapped.metaState as never,
-            }),
-            signal,
-          );
-        }
+        if (act === "press") return void (await this.pressKeyCode(mapped.keyCode, mapped.metaState, 30, signal));
+        this.writeControl(this.getSerializer().injectKeyCode({ action: androidKeyEventAction(act), keyCode: mapped.keyCode as never, repeat: 0, metaState: mapped.metaState as never }), signal);
         return;
       }
       case "system_key": {
         if (event.key === "home" && this.contact.phase === "down") {
-          await this.dispatchSingleInput(
-            { type: "pointer", action: "up", x: this.contact.x, y: this.contact.y },
-            signal,
-          );
+          await this.dispatchSingleInput({ type: "pointer", action: "up", x: this.contact.x, y: this.contact.y }, signal);
         }
         await this.pressKeyCode(mapSystemKeyToAndroid(event.key), 0, 30, signal);
         return;
       }
       case "clipboard": {
-        const packet = this.getSerializer().setClipboard({
-          sequence: 0n,
-          paste: event.paste ?? false,
-          content: event.text,
-        });
+        const packet = this.getSerializer().setClipboard({ sequence: 0n, paste: event.paste ?? false, content: event.text });
         this.writeControl(Array.isArray(packet) ? packet[0] : packet, signal);
         return;
       }
       case "wait": {
-        const ms = Math.max(1, Math.min(10_000, Math.round(event.durationMs)));
-        await delay(ms, undefined, { signal });
+        await delay(Math.max(1, Math.min(10_000, Math.round(event.durationMs))), undefined, { signal });
         return;
       }
       case "resize":
-        throw new OspPluginError({
-          status: 400,
-          errorCode: CORE_ERROR_CODES.BAD_REQUEST,
-          message: `Device ${this.serial} does not support resize`,
-        });
+        throw new OspPluginError({ status: 400, errorCode: CORE_ERROR_CODES.BAD_REQUEST, message: `Device ${this.serial} does not support resize` });
     }
   }
 
   private async pressKeyCode(keyCode: number, metaState: number, pauseMs: number, signal?: AbortSignal): Promise<void> {
-    this.writeControl(
-      this.getSerializer().injectKeyCode({
-        action: androidKeyEventAction("down"),
-        keyCode: keyCode as never,
-        repeat: 0,
-        metaState: metaState as never,
-      }),
-      signal,
-    );
+    const ser = this.getSerializer();
+    this.writeControl(ser.injectKeyCode({ action: androidKeyEventAction("down"), keyCode: keyCode as never, repeat: 0, metaState: metaState as never }), signal);
     await delay(pauseMs, undefined, { signal });
-    this.writeControl(
-      this.getSerializer().injectKeyCode({
-        action: androidKeyEventAction("up"),
-        keyCode: keyCode as never,
-        repeat: 0,
-        metaState: metaState as never,
-      }),
-      signal,
-    );
+    this.writeControl(ser.injectKeyCode({ action: androidKeyEventAction("up"), keyCode: keyCode as never, repeat: 0, metaState: metaState as never }), signal);
   }
 
   private async performSwipe(nx1: number, ny1: number, nx2: number, ny2: number, signal?: AbortSignal): Promise<void> {
@@ -948,15 +953,7 @@ export class ScrcpyDeviceSession {
       await delay(16, undefined, { signal });
       if (this.contact.generation !== startGen + 1) return;
       const t = i / steps;
-      await this.dispatchSingleInput(
-        {
-          type: "pointer",
-          action: i === steps ? "up" : "move",
-          x: nx1 + (nx2 - nx1) * t,
-          y: ny1 + (ny2 - ny1) * t,
-        },
-        signal,
-      );
+      await this.dispatchSingleInput({ type: "pointer", action: i === steps ? "up" : "move", x: nx1 + (nx2 - nx1) * t, y: ny1 + (ny2 - ny1) * t }, signal);
     }
   }
 }

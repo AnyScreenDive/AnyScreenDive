@@ -89,7 +89,7 @@ export function AddDeviceModal() {
       onOpenChange={(open) => {
         if (!open && !submitting) closeAddDeviceModal();
       }}
-      title={t("devices.instanceModalTitle", { plugin: addDevicePlugin.name })}
+      title={t("devices.instanceModalTitle", { plugin: t(`devices.pluginName_${addDevicePlugin.pluginId}`, { defaultValue: addDevicePlugin.name }) })}
       subtitle={t("devices.instanceModalSubtitle")}
       closeAriaLabel={t("common.close")}
       footer={
@@ -121,6 +121,7 @@ export function AddDeviceModal() {
             const PAIRED_KEYS: ReadonlyArray<readonly [string, string]> = [
               ["host", "port"],
               ["width", "height"],
+              ["viewportWidth", "viewportHeight"],
               ["preferredWidth", "preferredHeight"],
             ];
             const consumed = new Set<string>();
@@ -145,13 +146,14 @@ export function AddDeviceModal() {
               const isSecret = field.format === "secret";
               const isRevealed = Boolean(revealed[field.key]);
 
+              const fieldLabel = t(`devices.field_${field.key}`, { defaultValue: field.label });
               return (
                 <div key={field.key} className="flex flex-col gap-1 min-w-0">
                   {field.type === "boolean" && !useEnv ? (
                     <div className="flex items-center justify-between gap-3 py-0.5">
                       <div className="min-w-0">
                         <label className="text-[12px] font-medium text-wb-text" htmlFor={`asd-field-${field.key}`}>
-                          {field.label}
+                          {fieldLabel}
                           {field.required && <span className="ml-1 text-wb-red" title={t("devices.requiredMarker")}>*</span>}
                         </label>
                         {field.description && (
@@ -161,14 +163,14 @@ export function AddDeviceModal() {
                       <MacSwitch
                         checked={Boolean(values[field.key])}
                         onCheckedChange={(checked) => setFieldValue(field.key, checked)}
-                        ariaLabel={field.label}
+                        ariaLabel={fieldLabel}
                       />
                     </div>
                   ) : (
                     <>
                       <div className="flex items-center justify-between gap-2">
                         <label className="text-[12px] font-medium text-wb-text truncate" htmlFor={`asd-field-${field.key}`}>
-                          {field.label}
+                          {fieldLabel}
                           {field.required && <span className="ml-1 text-wb-red" title={t("devices.requiredMarker")}>*</span>}
                         </label>
                         {field.envAlternative && (
@@ -203,7 +205,7 @@ export function AddDeviceModal() {
                         <MacSelect
                           value={String(values[field.key] ?? "")}
                           onValueChange={(next) => setFieldValue(field.key, next)}
-                          ariaLabel={field.label}
+                          ariaLabel={fieldLabel}
                           options={field.enumValues.map((v) => ({ value: String(v), label: String(v) }))}
                           className="w-full"
                         />

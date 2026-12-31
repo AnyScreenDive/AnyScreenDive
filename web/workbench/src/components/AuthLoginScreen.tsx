@@ -5,13 +5,25 @@ import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { AnyScreenDiveOrbLogo } from "./BrandLogo.tsx";
 
-const TRUST_COMMANDS = {
-  macos: 'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$HOME/Downloads/anyscreendive-ca.crt"',
-  linux: "sudo cp anyscreendive-ca.crt /usr/local/share/ca-certificates/anyscreendive-ca.crt && sudo update-ca-certificates",
-  windows: "certutil -addstore -f Root anyscreendive-ca.crt",
-} as const;
+type TrustOs = "macos" | "linux" | "windows";
 
-type TrustOs = keyof typeof TRUST_COMMANDS;
+function buildTrustCommand(os: TrustOs, caUrl: string, fingerprintSha256: string | null): string {
+  const safeUrl = caUrl.replace(/'/g, "%27");
+  const fp = fingerprintSha256 ? fingerprintSha256.replace(/[:\s]/g, "").toLowerCase() : "";
+  const hasFp = /^[0-9a-f]{64}$/.test(fp);
+  if (os === "macos") {
+    const verify = hasFp ? ` && echo '${fp}  '"$TMP" | shasum -a 256 -c -` : "";
+    return `TMP=$(mktemp) && curl -fsSLk '${safeUrl}' -o "$TMP"${verify} && sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$TMP"; rm -f "$TMP"`;
+  }
+  if (os === "linux") {
+    const verify = hasFp ? ` && echo '${fp}  '"$TMP" | sha256sum -c -` : "";
+    return `TMP=$(mktemp) && curl -fsSLk '${safeUrl}' -o "$TMP"${verify} && sudo install -m 0644 "$TMP" /usr/local/share/ca-certificates/anyscreendive-ca.crt && sudo update-ca-certificates; rm -f "$TMP"`;
+  }
+  const verify = hasFp
+    ? `; if ((Get-FileHash $p -Algorithm SHA256).Hash -ine '${fp}') { Remove-Item $p; throw 'SHA-256 mismatch' }`
+    : "";
+  return `$p="$env:TEMP\\anyscreendive-ca.crt"; curl.exe -fsSLk '${safeUrl}' -o $p${verify}; certutil -addstore -user Root $p; Remove-Item $p`;
+}
 
 function resolveSafeCaUrl(raw: string | null): string | null {
   if (!raw || typeof window === "undefined") return null;
@@ -32,6 +44,7 @@ export function AuthLoginScreen() {
     tlsTier,
     caAvailable,
     caCertUrl,
+    caFingerprintSha256,
     language,
     setLanguage,
     hydrateInitial,
@@ -56,7 +69,7 @@ export function AuthLoginScreen() {
   }, []);
 
   const safeCaHref = tlsEnabled && caAvailable ? resolveSafeCaUrl(caCertUrl) : null;
-  const trustCmd = TRUST_COMMANDS[trustOs];
+  const trustCmd = safeCaHref ? buildTrustCommand(trustOs, safeCaHref, caFingerprintSha256) : "";
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -204,6 +217,11 @@ export function AuthLoginScreen() {
             <p className="m-0 text-[11.5px] leading-relaxed text-wb-muted">
               {t("auth.caHint")}
             </p>
+            {caFingerprintSha256 && (
+              <div className="text-[10.5px] wb-mono text-wb-muted break-all">
+                {t("auth.caFingerprintLabel", { defaultValue: "SHA-256:" })} {caFingerprintSha256}
+              </div>
+            )}
             <div className="flex items-center gap-1">
               {(["macos", "linux", "windows"] as const).map((os) => (
                 <button

@@ -35,6 +35,7 @@ import {
   AdbClient,
   WIRELESS_INSTANCE_CONFIG_SCHEMA,
   WirelessInstanceStore,
+  getAdbStateHint,
   isLoopbackHostname,
   parseWirelessHostPort,
   parseWirelessInstanceInput,
@@ -43,7 +44,7 @@ import {
 } from "./adb.ts";
 import { isAbortError, toAbortError, toErrorMessage } from "./errors.ts";
 import { decodeBinaryInputPacket } from "./framing.ts";
-import { ScrcpyDeviceSession, resolveScrcpyServer } from "./scrcpy-stream.ts";
+import { ScrcpyDeviceSession, resolveScrcpyServer, truncateUtf8 } from "./scrcpy-stream.ts";
 import { ANDROID_USB_TOOLKIT, executeAndroidTool } from "./tools.ts";
 
 const PLUGIN_ID = parsePluginId("usb-android");
@@ -69,6 +70,7 @@ function toDeviceDto(opts: {
   state: "available" | "leased" | "offline";
   deletable: boolean;
   adbState?: string;
+  statusHint?: string;
   transportId?: string;
   width: number;
   height: number;
@@ -91,6 +93,7 @@ function toDeviceDto(opts: {
     meta: {
       transport: opts.kind,
       ...(opts.adbState ? { adbState: opts.adbState } : {}),
+      ...(opts.statusHint ? { statusHint: opts.statusHint, statusMessage: opts.statusHint } : {}),
       ...(opts.transportId ? { transportId: opts.transportId } : {}),
     },
   };
@@ -126,6 +129,7 @@ function buildDeviceList(
         state: online ? (isLeased(dev.serial) ? "leased" : "available") : "offline",
         deletable: saved !== undefined,
         adbState: dev.state,
+        statusHint: dev.statusHint,
         transportId: dev.transportId,
         width: session?.width ?? 0,
         height: session?.height ?? 0,
@@ -137,14 +141,16 @@ function buildDeviceList(
   for (const saved of configured) {
     if (handled.has(saved.id)) continue;
     const session = sessions.get(saved.id);
+    const ready = bySerial.get(saved.id)?.isReady === true;
     results.push(
       toDeviceDto({
         serial: saved.id,
         name: saved.name,
         kind: "wireless",
-        state: bySerial.get(saved.id)?.isReady ? (isLeased(saved.id) ? "leased" : "available") : "offline",
+        state: ready ? (isLeased(saved.id) ? "leased" : "available") : "offline",
         deletable: true,
-        adbState: "offline",
+        adbState: ready ? "device" : "offline",
+        statusHint: ready ? undefined : getAdbStateHint("offline"),
         width: session?.width ?? 0,
         height: session?.height ?? 0,
       }),
@@ -400,11 +406,30 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
         offDims();
         offDisconnect();
       };
-      const offDisconnect = session.onDisconnect((reason) => {
+      const sendErrorAndClose = (
+        reason: string,
+        errorCode: string,
+        recoverable: boolean,
+        closeCode: number,
+      ) => {
+        const clean = reason.replace(/\s+/g, " ").trim() || "scrcpy error";
+        try {
+          sink.sendJson({ type: "error", errorCode, message: clean, recoverable });
+        } catch {
+          // Sink may already be closed.
+        }
+        sink.close(closeCode, truncateUtf8(clean, 120));
+      };
+      const offDisconnect = session.onDisconnect((reason, meta) => {
         if (closed) return;
         closed = true;
         cleanupListeners();
-        sink.close(1011, reason);
+        sendErrorAndClose(
+          reason,
+          meta?.errorCode ?? CORE_ERROR_CODES.INTERNAL_ERROR,
+          meta?.recoverable ?? true,
+          1011,
+        );
       });
 
       if (session.isReady) {
@@ -449,8 +474,14 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
           if (!closed) {
             closed = true;
             cleanupListeners();
-            ctx.logger.warn(`Failed to start stream for ${deviceId}: ${toErrorMessage(err)}`);
-            sink.close(isAbortError(err) ? 1001 : 1011, isAbortError(err) ? "aborted" : "scrcpy start failed");
+            const msg = toErrorMessage(err);
+            ctx.logger.warn(`Failed to start stream for ${deviceId}: ${msg}`);
+            if (isAbortError(err)) {
+              sink.close(1001, "aborted");
+            } else {
+              const errorCode = err instanceof OspPluginError ? err.errorCode : CORE_ERROR_CODES.INTERNAL_ERROR;
+              sendErrorAndClose(msg, errorCode, errorCode !== "SCRCPY_ENCODER_FAILED", 1011);
+            }
           }
           throw err;
         } finally {

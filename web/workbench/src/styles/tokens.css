@@ -106,4 +106,17 @@
       --wb-surface-bar: #1c1c1e; --wb-surface-sidebar: #1f1f21;
     }
   }
+
+  @media (prefers-contrast: more) {
+    :root, html[data-theme="light"] {
+      --wb-separator: rgba(0, 0, 0, 0.24);
+      --wb-pill-border: rgba(0, 0, 0, 0.28);
+      --wb-text-secondary: rgba(29, 29, 31, 0.82);
+    }
+    html[data-theme="dark"] {
+      --wb-separator: rgba(255, 255, 255, 0.28);
+      --wb-pill-border: rgba(255, 255, 255, 0.34);
+      --wb-text-secondary: rgba(245, 245, 247, 0.86);
+    }
+  }
 }

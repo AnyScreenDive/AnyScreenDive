@@ -25,6 +25,7 @@ import type { AuthCookieManager } from "./auth-cookie.ts";
 import { installRouteErrorHandler, jsonError, jsonValidator } from "./route-helpers.ts";
 import type { EventLoopMonitor } from "./sleep-watchdog.ts";
 import { serveStaticFile } from "./static.ts";
+import { computeCertSha256Fingerprint } from "./tls.ts";
 import type { CoreWsHub, CustomWsUpgradeHandler } from "./ws-hub.ts";
 
 export { serveStaticFile };
@@ -287,13 +288,16 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       caAvailable: false,
       caCertUrl: null,
     };
-    const body: AuthStatusResponse = {
+    const caPem = runtime.getTlsCaCertPem?.() ?? null;
+    const caFingerprintSha256 = caPem ? computeCertSha256Fingerprint(caPem) : null;
+    const body: AuthStatusResponse & { caFingerprintSha256?: string } = {
       ok: true,
       authenticated,
       tlsEnabled: tlsInfo.tlsEnabled,
       tlsTier: tlsInfo.tlsTier,
       caAvailable: tlsInfo.caAvailable,
       caCertUrl: tlsInfo.caCertUrl,
+      ...(caFingerprintSha256 ? { caFingerprintSha256 } : {}),
     };
     c.header("Cache-Control", "no-store");
     return c.json(body);

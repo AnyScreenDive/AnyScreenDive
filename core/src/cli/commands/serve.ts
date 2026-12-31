@@ -94,6 +94,15 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
     ...(parsed.values["acme-dns-hook"]?.trim() ? { acmeDnsHook: parsed.values["acme-dns-hook"].trim() } : {}),
     ...(parsed.values["allow-insecure-http"] ? { allowInsecureHttp: true } : {}),
     ...(parsed.values["secure-cookie"] ? { secureCookie: true } : {}),
+    ...(asJson
+      ? {
+          logger: {
+            info: (msg: string) => { process.stderr.write(`[core] ${msg}\n`); },
+            warn: (msg: string) => { process.stderr.write(`[core] ${msg}\n`); },
+            error: (msg: string) => { process.stderr.write(`[core] ${msg}\n`); },
+          },
+        }
+      : {}),
     channel: ctx.channel,
   };
 

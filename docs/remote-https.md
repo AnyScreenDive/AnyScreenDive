@@ -21,20 +21,31 @@ If Tier 2 ACME fails transiently at startup, Core logs a warning and falls back 
 
 ## 2. Quick Start Commands
 
+### One-command Linux bootstrap
+
+```bash
+bash scripts/setup-linux.sh --install-browser
+bash scripts/setup-linux.sh --print-systemd
+```
+
+`setup-linux.sh` checks Node >= 24 (loading `~/.nvm/nvm.sh` when present), auto-probes npm/PyPI public mirrors (respecting `HTTP_PROXY`/`HTTPS_PROXY`, `NPM_CONFIG_REGISTRY`, and `PIP_INDEX_URL`), runs `npm run setup && npm run build`, creates a lean `skydive/.venv` (`--no-deps` on `skydive/upstream` to skip ~100 MB of unused voice/ONNX wheels; pass `--dev` for test extras) if Python >= 3.12 is available, optionally delegates `--install-browser` to `node core/dist/cli.mjs browser install` (mirror-probed Playwright Chromium installer), and probes Chrome/Playwright, `adb`, `ffmpeg`, and VNC with exact Debian/Ubuntu install hints. `--print-systemd` outputs a ready-to-use `systemd --user` unit using your resolved `node` binary and repo path.
+
 ### Remote LAN server (zero config, Auto Local CA or Tailscale)
 
 ```bash
 node core/dist/cli.mjs serve --remote
 ```
 
-Inspect the active certificate and print OS trust commands:
+Inspect the active certificate (tier, SANs, expiry, SHA-256 fingerprint) and print OS trust commands:
 
 ```bash
 node core/dist/cli.mjs tls info
 node core/dist/cli.mjs tls trust-cmd
 ```
 
-Print a one-time bootstrap URL without launching a browser on headless Linux:
+When Core is running, `tls trust-cmd` automatically targets the active server's `publicUrls[0]/tls/ca.crt` and includes the SHA-256 fingerprint verification step in each client one-liner.
+
+Print a one-time bootstrap URL without launching a browser on headless Linux (`open` also falls back to printing the URL automatically when `DISPLAY` and `WAYLAND_DISPLAY` are both unset):
 
 ```bash
 node core/dist/cli.mjs open --print-url
@@ -124,36 +135,20 @@ Remote servers keep default-deny Bearer/Cookie auth enabled:
 - Use the short-lived (300 s) bootstrap link printed by `serve` or `open --print-url`.
 - Or open `https://<server-host>:<port>` directly in a browser and sign in via the token login screen (`POST /api/v1/auth/session`, rate-limited to 10 failed attempts per minute per IP, issuing an `HttpOnly; SameSite=Strict; Secure` cookie).
 
-## 5. `systemd` Service Example
+## 5. `systemd --user` Service Setup
 
-Create `/etc/systemd/system/anyscreendive.service`:
-
-```ini
-[Unit]
-Description=AnyScreenDive Core Daemon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/anyscreendive
-Environment=ANYSCREENDIVE_CONFIG_DIR=/etc/anyscreendive
-Environment=ANYSCREENDIVE_DATA_DIR=/var/lib/anyscreendive
-# Optional for Cloudflare DNS-01 (use mode 0600 file):
-# EnvironmentFile=-/etc/anyscreendive/acme.env
-ExecStart=/usr/bin/node /opt/anyscreendive/core/dist/cli.mjs serve --remote --port 19627
-Restart=on-failure
-RestartSec=5
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and inspect logs:
+Generate a unit file tailored to your actual `node` binary and checkout directory:
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now anyscreendive
-sudo journalctl -u anyscreendive -f
+mkdir -p ~/.config/systemd/user
+bash scripts/setup-linux.sh --print-systemd > ~/.config/systemd/user/anyscreendive.service
+systemctl --user daemon-reload
+systemctl --user enable --now anyscreendive
+journalctl --user -u anyscreendive -f
+```
+
+For headless servers that should keep the user service running after SSH logout:
+
+```bash
+sudo loginctl enable-linger "$USER"
 ```

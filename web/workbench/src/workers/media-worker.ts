@@ -706,9 +706,13 @@ function createWorkerRuntime() {
       sendCtrl(encodeRequestKeyframeControl());
       emitTelemetry(true);
     });
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (ev) => {
       if (disposed || ws !== socket) return;
       connected = false;
+      const reason = typeof ev.reason === "string" ? ev.reason.trim() : "";
+      if (ev.code === 1011 && reason) {
+        post({ type: "error", message: reason });
+      }
       emitTelemetry(true);
     });
     socket.addEventListener("message", (ev) => {
@@ -738,6 +742,13 @@ function createWorkerRuntime() {
                 ...(typeof msg.ny2 === "number" ? { ny2: msg.ny2 } : {}),
               },
             });
+          } else if (
+            msg.type === "error" &&
+            msg.recoverable !== true &&
+            typeof msg.message === "string" &&
+            msg.message.trim()
+          ) {
+            post({ type: "error", message: msg.message.trim() });
           }
         } catch {
           /* ignore malformed JSON frame */

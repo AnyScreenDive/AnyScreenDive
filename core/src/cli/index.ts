@@ -17,6 +17,7 @@ import {
   type CliContext,
   type CliExitCode,
 } from "./cli-io.ts";
+import { runBrowserCommand } from "./commands/browser.ts";
 import { runDevicesCommand } from "./commands/devices.ts";
 import { runDoctorCommand } from "./commands/doctor.ts";
 import { runOpenCommand } from "./commands/open.ts";
@@ -45,6 +46,7 @@ export const SUPPORTED_CLI_FLAGS = [
   "--async",
   "--new-session",
   "--force",
+  "--with-deps",
   "--task-id",
   "--limit",
   "--q",
@@ -103,6 +105,7 @@ function formatHelp(bin: string, version: string): string {
     "  task      run | status | stop",
     "  sessions  list | show | export | rename | delete",
     "  plugins   list | register | remove",
+    "  browser   install [--with-deps] [--force]",
     "  serve     Start Core daemon (supports --remote auto-HTTPS / ACME)",
     "  tls       info | trust-cmd",
     "  open      Launch the Workbench window (or --print-url)",
@@ -188,6 +191,9 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
         return EXIT_OK;
       case "plugins":
         await runPluginsCommand(rest, ctx);
+        return EXIT_OK;
+      case "browser":
+        await runBrowserCommand(rest, ctx);
         return EXIT_OK;
       case "open":
         await runOpenCommand(rest, ctx);

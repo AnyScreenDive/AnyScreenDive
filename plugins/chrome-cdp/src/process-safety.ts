@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -270,6 +270,32 @@ export async function probeLiveManagedChrome(
   }
 }
 
+function readProcFlag(filePath: string): string | null {
+  try {
+    return readFileSync(filePath, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
+export function shouldDisableChromeSandbox(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly disable: boolean; readonly reason: string } {
+  if (platform !== "linux") return { disable: false, reason: "non_linux" };
+  if (env.ANYSCREENDIVE_CHROME_FORCE_SANDBOX === "1") return { disable: false, reason: "forced_on" };
+  if (env.ANYSCREENDIVE_CHROME_NO_SANDBOX === "1") return { disable: true, reason: "env_override" };
+  if (process.geteuid?.() === 0) return { disable: true, reason: "root" };
+  if (readProcFlag("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") === "1") {
+    return { disable: true, reason: "apparmor_restrict_unprivileged_userns" };
+  }
+  if (readProcFlag("/proc/sys/kernel/unprivileged_userns_clone") === "0") {
+    return { disable: true, reason: "unprivileged_userns_clone_disabled" };
+  }
+  if (existsSync("/.dockerenv")) return { disable: true, reason: "dockerenv" };
+  return { disable: false, reason: "default" };
+}
+
 export function buildManagedChromeLaunchArgs(opts: {
   userDataDir: string;
   profileDirectory?: string;
@@ -283,11 +309,9 @@ export function buildManagedChromeLaunchArgs(opts: {
 }): string[] {
   const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
-  const disableSandbox =
-    platform === "linux" &&
-    (process.geteuid?.() === 0 || env.ANYSCREENDIVE_CHROME_NO_SANDBOX === "1");
-  if (disableSandbox) {
-    opts.logger?.warn("Launching Chromium with --no-sandbox (running as root or ANYSCREENDIVE_CHROME_NO_SANDBOX=1)");
+  const sandbox = shouldDisableChromeSandbox(platform, env);
+  if (sandbox.disable) {
+    opts.logger?.warn(`Launching Chromium with --no-sandbox (reason=${sandbox.reason})`);
   }
   return [
     ...(opts.headless !== false ? ["--headless=new"] : []),
@@ -304,7 +328,7 @@ export function buildManagedChromeLaunchArgs(opts: {
     "--disable-sync",
     "--disable-dev-shm-usage",
     `--proxy-bypass-list=${DEFAULT_PROXY_BYPASS}`,
-    ...(disableSandbox ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
+    ...(sandbox.disable ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
     opts.initialUrl || "about:blank",
   ];
 }

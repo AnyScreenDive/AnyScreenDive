@@ -9,7 +9,7 @@ import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
 import { toErrorMessage, toUtcIsoSecond } from "./errors.ts";
 
-export type AdbDeviceState = "device" | "unauthorized" | "offline";
+export type AdbDeviceState = "device" | "unauthorized" | "no permissions" | "offline";
 export type AdbDeviceKind = "usb" | "wireless" | "emulator";
 
 export interface AdbDiscoveredDevice {
@@ -19,6 +19,27 @@ export interface AdbDiscoveredDevice {
   readonly state: AdbDeviceState;
   readonly isReady: boolean;
   readonly transportId?: string;
+  readonly statusHint?: string;
+}
+
+export const ADB_NO_PERMISSIONS_HINT =
+  "Missing Linux USB permissions for adb. Add udev rules (e.g. /etc/udev/rules.d/51-android.rules or android-sdk-platform-tools-common), run 'sudo udevadm control --reload-rules && sudo udevadm trigger', reconnect USB, then run 'adb kill-server'.";
+export const ADB_UNAUTHORIZED_HINT =
+  "Device is unauthorized. Unlock the Android screen and accept the USB debugging prompt.";
+export const ADB_OFFLINE_HINT =
+  "Device is offline. Reconnect the cable or run 'adb reconnect offline'.";
+
+export function getAdbStateHint(state: AdbDeviceState): string | undefined {
+  switch (state) {
+    case "no permissions":
+      return ADB_NO_PERMISSIONS_HINT;
+    case "unauthorized":
+      return ADB_UNAUTHORIZED_HINT;
+    case "offline":
+      return ADB_OFFLINE_HINT;
+    default:
+      return undefined;
+  }
 }
 
 const HOST_LABEL_RE = /^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$/;
@@ -167,35 +188,64 @@ export function parseWirelessInstanceInput(raw: unknown): WirelessInstanceConfig
 }
 
 const DEVICE_STATE_RANK: Record<AdbDeviceState, number> = {
-  device: 3,
-  unauthorized: 2,
+  device: 4,
+  unauthorized: 3,
+  "no permissions": 2,
   offline: 1,
 };
 
 /**
- * Cross-platform `adb devices -l` parser supporting macOS, Linux, and Windows WinUSB
- * (WinUSB often omits the `usb:` metadata token). When a serial appears multiple times
- * during an ADB daemon flap, prefer `device` > `unauthorized` > `offline`.
+ * Cross-platform `adb devices -l` parser supporting macOS, Linux (including two-token
+ * `no permissions` udev errors), and Windows WinUSB (often omits `usb:`). When a serial
+ * appears multiple times during an ADB daemon flap, prefer `device` > `unauthorized`
+ * > `no permissions` > `offline`.
  */
 export function parseAdbDevices(output: string): AdbDiscoveredDevice[] {
   const bySerial = new Map<string, AdbDiscoveredDevice>();
+  let unknownNoPermCount = 0;
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("List of devices") || line.startsWith("*")) continue;
-    const [serial, state, ...meta] = line.split(/\s+/);
-    if (!serial || !state || !DEVICE_STATES.has(state) || serial.startsWith("-") || serial.includes("?")) {
-      continue;
+
+    let rawSerial: string;
+    let typedState: AdbDeviceState;
+    let meta: string[];
+    const noPermMatch = line.match(/^(\S+)\s+no\s+permissions\b(.*)$/i);
+    if (noPermMatch) {
+      rawSerial = noPermMatch[1]!;
+      typedState = "no permissions";
+      meta = (noPermMatch[2] ?? "").trim().split(/\s+/).filter(Boolean);
+    } else {
+      const [serialToken, stateToken, ...rest] = line.split(/\s+/);
+      if (!serialToken || !stateToken || !DEVICE_STATES.has(stateToken)) continue;
+      rawSerial = serialToken;
+      typedState = stateToken as AdbDeviceState;
+      meta = rest;
     }
-    const typedState = state as AdbDeviceState;
-    const modelToken = meta.find((token) => token.startsWith("model:"))?.slice(6).replaceAll("_", " ");
+
+    if (rawSerial.startsWith("-")) continue;
     const transportId = meta.find((token) => token.startsWith("transport_id:"))?.slice(13);
+    let serial = rawSerial;
+    if (serial.includes("?")) {
+      if (typedState !== "no permissions") continue;
+      unknownNoPermCount += 1;
+      serial = transportId
+        ? `adb-no-permissions-${transportId}`
+        : unknownNoPermCount === 1
+          ? "adb-no-permissions"
+          : `adb-no-permissions-${unknownNoPermCount}`;
+    }
+
+    const modelToken = meta.find((token) => token.startsWith("model:"))?.slice(6).replaceAll("_", " ");
+    const statusHint = getAdbStateHint(typedState);
     const candidate: AdbDiscoveredDevice = {
       serial,
-      kind: classifyAdbSerial(serial),
+      kind: rawSerial.includes("?") ? "usb" : classifyAdbSerial(serial),
       model: modelToken && modelToken.length > 0 ? modelToken : "Android",
       state: typedState,
       isReady: typedState === "device",
       transportId,
+      ...(statusHint ? { statusHint } : {}),
     };
     const existing = bySerial.get(serial);
     if (!existing || DEVICE_STATE_RANK[typedState] > DEVICE_STATE_RANK[existing.state]) {

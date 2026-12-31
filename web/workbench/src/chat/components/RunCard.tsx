@@ -316,13 +316,25 @@ export const RunCard = memo(function RunCard({
     setStartupVideoExpanded(false);
   }, [card.runId]);
 
-  const cleanedStatusLabel = stripInconclusiveSuffix(card.statusLabel);
+  const rawStatusText = stripInconclusiveSuffix(card.statusLabel);
+  const localizedStatus = (raw: string | null | undefined): string => {
+    const key = String(raw ?? "").trim().toLowerCase();
+    if (key === "passed" || key === "pass") return chatPick("Passed", "已通过");
+    if (key === "failed" || key === "fail") return chatPick("Failed", "未通过");
+    if (key === "inconclusive") return chatPick("Inconclusive", "无法确认");
+    if (key === "stopped") return chatPick("Stopped", "已停止");
+    if (key === "interrupted") return chatPick("Interrupted", "已中断");
+    if (key === "compiling") return chatPick("Planning…", "规划中…");
+    if (key === "running") return chatPick("Running…", "执行中…");
+    return String(raw ?? "").trim();
+  };
+  const cleanedStatusLabel = localizedStatus(rawStatusText) || localizedStatus(card.status);
   const transitional = isAwaiting
-    ? isRunCardInconclusive(card) ? { label: chatPick("Inconclusive · Pi reviewing", "初审无法判定 · Pi 复核中"), tone: "is-trans-review" }
+    ? isRunCardInconclusive(card) ? { label: chatPick("Inconclusive · Pi reviewing", "初审无法确认 · Pi 复核中"), tone: "is-trans-review" }
       : needsReview > 0 && !card.piReview ? { label: chatPick("Initial pass · Pi reviewing", "初审完成 · Pi 复核中"), tone: "is-trans-review" }
         : card.status === "passed" ? { label: chatPick("Stages done · Pi finalizing", "阶段已完成 · Pi 处理中"), tone: "is-trans-accent" }
           : card.status === "failed" ? { label: chatPick("Failed · Pi inspecting", "初审未通过 · Pi 排查中"), tone: "is-trans-danger" }
-            : { label: chatPick(`${cleanedStatusLabel || card.statusLabel} · Pi processing`, `${cleanedStatusLabel || card.statusLabel} · Pi 处理中`), tone: "is-trans-neutral" }
+            : { label: chatPick(`${cleanedStatusLabel} · Pi processing`, `${cleanedStatusLabel} · Pi 处理中`), tone: "is-trans-neutral" }
     : null;
   const repairRound = typeof card.compilingRepairRound === "number" && card.compilingRepairRound > 0 ? card.compilingRepairRound : 0;
   const statusLabel = normalizeChineseEllipsis(
@@ -331,8 +343,8 @@ export const RunCard = memo(function RunCard({
       : !card.isTerminal && card.status === "running" && allExecDone
         ? (pendingAudit.length ? chatPick("Verifying assertions…", "断言核验中…") : chatPick("Generating report…", "生成报告中…"))
         : isInc
-          ? (/无法判定/.test(cleanedStatusLabel) ? chatPick("Inconclusive", cleanedStatusLabel) : chatPick("Inconclusive", "无法判定"))
-          : cleanedStatusLabel || card.statusLabel || card.status,
+          ? (/无法判定|无法确认/.test(rawStatusText) ? chatPick("Inconclusive", rawStatusText) : chatPick("Inconclusive", "无法确认"))
+          : cleanedStatusLabel,
   );
   const assertedStages = activeStages.filter((s) => Boolean(s.assertText?.trim()));
   const passedAssertions = assertedStages.filter((s) => s.auditPassed === true).length;

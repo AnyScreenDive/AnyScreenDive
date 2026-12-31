@@ -5,6 +5,7 @@ import {
 import { inferPlatformHint } from "./components/aguiNormalizer";
 import { ChatThread } from "./components/ChatThread";
 import { advanceThinkingTimer, maxOptionalMs, type ThinkingTimerState } from "./components/ThinkingDrawer";
+import { extractChatRunHint, isSameChatRunHint, type ChatRunHint } from "../components/diveHudState";
 import { chatPick, useChatLang } from "./lib/chatI18n";
 import { isCompactionMessage } from "./lib/contextUsage";
 import {
@@ -82,6 +83,7 @@ export interface ChatWorkbenchViewProps {
   className?: string;
   onSessionChange?: (sessionId: string | null) => void;
   onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
+  onRunHintChange?: (hint: ChatRunHint) => void;
   onOpenReport?: (runId: string) => void;
   stopGenerationRef?: import("react").RefObject<(() => void) | null>;
   skillInsertToken?: { readonly id: number; readonly text: string } | null;
@@ -94,6 +96,7 @@ export interface ChatAppProps {
   readonly sessionId?: string | null;
   readonly onSessionChange?: (sessionId: string | null) => void;
   readonly onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
+  readonly onRunHintChange?: (hint: ChatRunHint) => void;
   readonly onOpenReport?: (runId: string) => void;
   readonly stopGenerationRef?: import("react").RefObject<(() => void) | null>;
   readonly skillInsertToken?: { readonly id: number; readonly text: string } | null;
@@ -110,7 +113,7 @@ const isFullShell = (c?: Partial<HostShellCapabilities>): c is HostShellCapabili
 export function ChatWorkbenchView({
   serial, pluginId, deviceId, sessionId, transport: externalTransport, capabilities, theme, hostKind, baseUrl,
   platform: propPlatform, deviceKind: propDeviceKind, deviceLabel: propDeviceLabel,
-  standalone = false, className, onSessionChange, onRunStatusChange, onOpenReport, stopGenerationRef, skillInsertToken,
+  standalone = false, className, onSessionChange, onRunStatusChange, onRunHintChange, onOpenReport, stopGenerationRef, skillInsertToken,
 }: ChatWorkbenchViewProps) {
   useChatLang();
   const resolvedHostKind: HostKind = externalTransport?.hostKind ?? hostKind ?? "web-workbench";
@@ -124,6 +127,9 @@ export function ChatWorkbenchView({
   onSessionChangeRef.current = onSessionChange;
   const onRunStatusChangeRef = useRef(onRunStatusChange);
   onRunStatusChangeRef.current = onRunStatusChange;
+  const onRunHintChangeRef = useRef(onRunHintChange);
+  onRunHintChangeRef.current = onRunHintChange;
+  const lastRunHintRef = useRef<ChatRunHint | null>(null);
   const onOpenReportRef = useRef(onOpenReport);
   onOpenReportRef.current = onOpenReport;
   const sessionIdRef = useRef(sessionId);
@@ -199,6 +205,12 @@ export function ChatWorkbenchView({
 
   const lastMessage = state.messages[state.messages.length - 1] ?? null;
   const isTurnRunning = Boolean(state.isRunning || state.isCheckingPrompt);
+  const runHint = useMemo(() => extractChatRunHint(state, inferredDeviceKind), [state, inferredDeviceKind]);
+  useEffect(() => {
+    if (isSameChatRunHint(lastRunHintRef.current, runHint)) return;
+    lastRunHintRef.current = runHint;
+    onRunHintChangeRef.current?.(runHint);
+  }, [runHint]);
   const isThinkingActive = state.activeTurnPhase === "thinking" || (Boolean(state.isRunning) && lastMessage?.turnPhase === "thinking");
   const sessionPrefix = state.activeSessionId ?? "";
   const pendingThinkingKey = `${sessionPrefix}:__pending__`;
@@ -356,6 +368,7 @@ export function ChatApp({
   sessionId,
   onSessionChange,
   onRunStatusChange,
+  onRunHintChange,
   onOpenReport,
   stopGenerationRef,
   skillInsertToken,
@@ -376,6 +389,7 @@ export function ChatApp({
       className={className}
       onSessionChange={onSessionChange}
       onRunStatusChange={onRunStatusChange}
+      onRunHintChange={onRunHintChange}
       onOpenReport={onOpenReport}
       stopGenerationRef={stopGenerationRef}
       skillInsertToken={skillInsertToken}

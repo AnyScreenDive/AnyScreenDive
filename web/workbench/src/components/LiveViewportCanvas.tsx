@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Camera, ChevronLeft, Circle, CornerDownLeft, RotateCw, ShieldAlert } from "lucide-react";
+import { Camera, ChevronLeft, Circle, CornerDownLeft, Layers, RotateCw, ShieldAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   ActivePointerTracker,
@@ -17,7 +17,7 @@ import { coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import type { MainToWorkerMessage, MediaDecoderTier, MediaTelemetry, WorkerToMainMessage } from "../workers/media-worker.ts";
-import { MacSelect } from "./ui/MacPrimitives.tsx";
+import { MacSelect, MacTooltip } from "./ui/MacPrimitives.tsx";
 
 export type ViewportFrameVariant = "auto" | "bare" | "phone" | "display";
 
@@ -143,10 +143,10 @@ export function LiveViewportCanvas({
   const [canvasFocused, setCanvasFocused] = useState(false);
   const [cues, setCues] = useState<Array<{ id: number; kind: "tap" | "swipe"; x: number; y: number; x2?: number; y2?: number }>>([]);
   const cueSeqRef = useRef(0);
-  const callbacks = useRef({ onGeneration, onTelemetry });
+  const callbacks = useRef({ onGeneration, onTelemetry, initialTier });
   useEffect(() => {
-    callbacks.current = { onGeneration, onTelemetry };
-  }, [onGeneration, onTelemetry]);
+    callbacks.current = { onGeneration, onTelemetry, initialTier };
+  }, [onGeneration, onTelemetry, initialTier]);
 
   const supportsHover = device.capabilities.inputs.includes("hover");
   const supportsMouse = device.capabilities.inputs.includes("mouse");
@@ -222,16 +222,20 @@ export function LiveViewportCanvas({
     workerRef.current = worker;
     setCues([]);
     setNoOffscreen(false);
-    setTelemetry(INITIAL_MEDIA_TELEMETRY);
+    setTelemetry({ ...INITIAL_MEDIA_TELEMETRY, tier: callbacks.current.initialTier });
     setErrorText(null);
 
     const wsUrl = buildStreamWsUrl(device.pluginId, device.id);
+    let lastDecodedFrames = 0;
     worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMessage>) => {
       const msg = ev.data;
       if (msg.type === "telemetry") {
         setTelemetry(msg.telemetry);
         callbacks.current.onTelemetry?.(msg.telemetry);
-        if (msg.telemetry.connected) setErrorText(null);
+        if (msg.telemetry.decodedFrames > lastDecodedFrames) {
+          lastDecodedFrames = msg.telemetry.decodedFrames;
+          setErrorText(null);
+        }
       } else if (msg.type === "generation") {
         callbacks.current.onGeneration?.(msg.generation, msg.currentUrl);
       } else if (msg.type === "screenshotResult") {
@@ -456,8 +460,8 @@ export function LiveViewportCanvas({
           )}
         </div>
       )}
-      {canvasFocused && (
-        <div className="pointer-events-none absolute bottom-2 right-2 z-[6] px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/60 text-white/90">
+      {canvasFocused && resolvedVariant === "bare" && (
+        <div className="pointer-events-none absolute top-2 right-2 z-[6] px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/60 text-white/90">
           {t("viewport.releaseFocusHint", "Shift+Esc to release focus")}
         </div>
       )}
@@ -480,7 +484,9 @@ export function LiveViewportCanvas({
           style={{ background: "var(--wb-surface-subtle)" }}
         >
           {!errorText && <span className="w-5 h-5 rounded-full border-2 border-wb-sep border-t-wb-accent animate-spin" aria-hidden="true" />}
-          <span>{errorText ?? (telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for first frame") : t("viewport.connecting", "Connecting"))}</span>
+          <span className={errorText ? "text-wb-red max-w-[90%] break-words" : undefined}>
+            {errorText ?? (telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for first frame") : t("viewport.connecting", "Connecting"))}
+          </span>
           {errorText && (
             <button type="button" className="pointer-events-auto wb-pill-btn is-compact active:scale-[0.97]" onClick={handleReconnect}>
               {t("viewport.reconnect", "Reconnect")}
@@ -547,9 +553,9 @@ export function LiveViewportCanvas({
   );
 
   const bottomCapsule = (
-    <div className="shrink-0 flex flex-col items-center">
+    <div className="@container shrink-0 w-full flex flex-col items-center">
       <div
-        className="wb-glass-capsule h-8 px-1.5"
+        className="wb-glass-capsule h-8 max-w-full px-1.5 overflow-x-auto wb-scroll-hidden"
         style={{
           background: "var(--wb-glass-bg)",
           backdropFilter: "var(--wb-glass-filter)",
@@ -559,49 +565,75 @@ export function LiveViewportCanvas({
       >
         {supportsSystemKeys && (
           <>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
-              onClick={() => sendJsonEvent({ type: "system_key", key: "back" })}
-            >
-              <ChevronLeft size={12} />
-              <span>{t("viewport.backKey", "Back")}</span>
-            </button>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
-              onClick={() => sendJsonEvent({ type: "system_key", key: "home" })}
-            >
-              <Circle size={10} />
-              <span>{t("viewport.homeKey", "Home")}</span>
-            </button>
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
-              onClick={() => sendJsonEvent({ type: "system_key", key: "enter" })}
-            >
-              <CornerDownLeft size={11.5} />
-              <span>{t("viewport.enterKey", "Enter")}</span>
-            </button>
+            <MacTooltip content={t("viewport.backKey", "Back")}>
+              <button
+                type="button"
+                aria-label={t("viewport.backKey", "Back")}
+                className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
+                onClick={() => sendJsonEvent({ type: "system_key", key: "back" })}
+              >
+                <ChevronLeft size={12} />
+                <span className="hidden @[360px]:inline">{t("viewport.backKey", "Back")}</span>
+              </button>
+            </MacTooltip>
+            <MacTooltip content={t("viewport.homeKey", "Home")}>
+              <button
+                type="button"
+                aria-label={t("viewport.homeKey", "Home")}
+                className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
+                onClick={() => sendJsonEvent({ type: "system_key", key: "home" })}
+              >
+                <Circle size={10} />
+                <span className="hidden @[360px]:inline">{t("viewport.homeKey", "Home")}</span>
+              </button>
+            </MacTooltip>
+            <MacTooltip content={t("viewport.appSwitchKey", "Recents")}>
+              <button
+                type="button"
+                aria-label={t("viewport.appSwitchKey", "Recents")}
+                className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
+                onClick={() => sendJsonEvent({ type: "system_key", key: "app_switch" })}
+              >
+                <Layers size={11.5} />
+                <span className="hidden @[400px]:inline">{t("viewport.appSwitchKey", "Recents")}</span>
+              </button>
+            </MacTooltip>
+            <MacTooltip content={t("viewport.enterKey", "Enter")}>
+              <button
+                type="button"
+                aria-label={t("viewport.enterKey", "Enter")}
+                className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
+                onClick={() => sendJsonEvent({ type: "system_key", key: "enter" })}
+              >
+                <CornerDownLeft size={11.5} />
+                <span className="hidden @[460px]:inline">{t("viewport.enterKey", "Enter")}</span>
+              </button>
+            </MacTooltip>
           </>
         )}
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer disabled:opacity-50"
-          disabled={capturing}
-          onClick={() => void handleScreenshot()}
-        >
-          <Camera size={12} />
-          <span>{capturing ? t("viewport.capturing", "Saving…") : t("viewport.screenshot", "Screenshot")}</span>
-        </button>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium text-wb-text hover:bg-wb-hover active:scale-[0.96] cursor-pointer"
-          onClick={handleReconnect}
-        >
-          <RotateCw size={11.5} />
-          <span>{t("viewport.reconnect", "Reconnect")}</span>
-        </button>
+        <MacTooltip content={t("viewport.screenshot", "Screenshot")}>
+          <button
+            type="button"
+            aria-label={t("viewport.screenshot", "Screenshot")}
+            className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer disabled:opacity-50"
+            disabled={capturing}
+            onClick={() => void handleScreenshot()}
+          >
+            <Camera size={12} />
+            <span className="hidden @[360px]:inline">{capturing ? t("viewport.capturing", "Saving…") : t("viewport.screenshot", "Screenshot")}</span>
+          </button>
+        </MacTooltip>
+        <MacTooltip content={t("viewport.reconnect", "Reconnect")}>
+          <button
+            type="button"
+            aria-label={t("viewport.reconnect", "Reconnect")}
+            className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
+            onClick={handleReconnect}
+          >
+            <RotateCw size={11.5} />
+            <span className="hidden @[360px]:inline">{t("viewport.reconnect", "Reconnect")}</span>
+          </button>
+        </MacTooltip>
       </div>
     </div>
   );
@@ -623,12 +655,6 @@ export function LiveViewportCanvas({
                 : "inset 0 1px 0.5px rgba(255,255,255,0.22), inset 0 0 0 1px rgba(255,255,255,0.08), 0 22px 46px rgba(0,0,0,0.26), 0 4px 12px rgba(0,0,0,0.14)",
             }}
           >
-            {isPortraitPhone && (
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute top-[15px] left-1/2 -translate-x-1/2 z-[6] w-[42px] h-[5px] rounded-full bg-black/55 border-[0.5px] border-white/10"
-              />
-            )}
             <div
               className="relative overflow-hidden bg-wb-card"
               style={{
@@ -684,6 +710,13 @@ export function LiveViewportCanvas({
         )}
       </div>
 
+      {canvasFocused && !isAIActive && (
+        <div className="pointer-events-none absolute inset-x-4 top-[42px] z-[15] flex items-center justify-center">
+          <span className="px-2.5 py-0.5 rounded-full text-[10.5px] font-medium bg-black/70 text-white/92 shadow-sm">
+            {t("viewport.releaseFocusHint", "Shift+Esc to release focus")}
+          </span>
+        </div>
+      )}
       {isAIActive && diveHUD && (
         <div className="pointer-events-none absolute inset-x-4 bottom-[52px] z-20 flex items-center justify-center">
           <div className="pointer-events-auto">{diveHUD}</div>

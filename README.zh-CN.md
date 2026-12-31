@@ -43,15 +43,16 @@ npm run build
 
 ```bash
 python3.12 -m venv skydive/.venv
-skydive/.venv/bin/pip install --upgrade pip
-skydive/.venv/bin/pip install -e skydive/upstream -e "skydive[dev]"
+skydive/.venv/bin/pip install --no-deps -e skydive/upstream
+skydive/.venv/bin/pip install -e "skydive[dev]"
 ```
 
 Windows PowerShell：
 
 ```powershell
 py -3.12 -m venv skydive\.venv
-skydive\.venv\Scripts\python.exe -m pip install -e skydive\upstream -e "skydive[dev]"
+skydive\.venv\Scripts\python.exe -m pip install --no-deps -e skydive\upstream
+skydive\.venv\Scripts\python.exe -m pip install -e "skydive[dev]"
 ```
 
 ### 3. 配置大模型厂商
@@ -95,6 +96,13 @@ node core/dist/cli.mjs task run \
 
 ## 远程 Linux 自动 HTTPS
 
+在 Linux 上一键完成初始化（检测 `nvm`/Node >= 24、构建、`skydive/.venv`、可选运行时探针及 `systemd --user` 单元生成）：
+
+```bash
+bash scripts/setup-linux.sh --install-browser
+bash scripts/setup-linux.sh --print-systemd
+```
+
 在远端 Linux 或无头主机上一键启用自动 HTTPS（同端口复用 HTTP `308` 跳转与 HTTPS，按 `custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` 依次回退）：
 
 ```bash
@@ -104,7 +112,7 @@ node core/dist/cli.mjs tls trust-cmd
 node core/dist/cli.mjs open --print-url
 ```
 
-Cloudflare DNS-01（内网域名免公网端口获取绿锁 Let's Encrypt 证书）、`systemd` 配置示例与一键 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
+无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存。Cloudflare DNS-01、`systemd --user` 配置与带 SHA-256 指纹校验的 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
 
 ## 常用校验命令
 

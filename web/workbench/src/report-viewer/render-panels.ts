@@ -83,7 +83,8 @@ export function renderBanners(): void {
 
 export function renderTopbar(): void {
   setText("platformPill", M.platform_label || "");
-  setText("runTitle", M.title || M.run_id || "");
+  const rawTitle = String(M.title || M.run_id || "").trim();
+  setText("runTitle", rawTitle.toLowerCase() === "adhoc" ? L("Ad-hoc run", "即时任务") : rawTitle);
   const vp = $("verdictPill");
   if (vp) {
     const passLbl = M.retried_passed_count > 0

@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { InstanceConfigSchema, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
+import { CORE_ERROR_CODES, InstanceConfigSchema, OspPluginError, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
 import { Launcher } from "chrome-launcher";
 import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
@@ -167,6 +168,77 @@ function canonicalizePath(binPath: string): string {
   }
 }
 
+function getPlaywrightCacheRoots(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string[] {
+  const roots: string[] = [];
+  const custom = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  if (custom && custom !== "0") roots.push(path.resolve(custom));
+  const home = env.HOME?.trim() || os.homedir();
+  if (platform === "darwin") {
+    if (home) {
+      roots.push(path.join(home, "Library", "Caches", "ms-playwright"));
+      roots.push(path.join(home, ".cache", "ms-playwright"));
+    }
+  } else if (platform === "win32") {
+    if (env.LOCALAPPDATA) roots.push(path.join(env.LOCALAPPDATA, "ms-playwright"));
+    if (home) roots.push(path.join(home, "AppData", "Local", "ms-playwright"));
+  } else if (home) {
+    roots.push(path.join(home, ".cache", "ms-playwright"));
+  }
+  return [...new Set(roots)];
+}
+
+function getPlaywrightBinaryRelPaths(platform: NodeJS.Platform): readonly string[] {
+  if (platform === "darwin") {
+    return [
+      path.join("chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+      path.join("chrome-mac-x64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+      path.join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+    ];
+  }
+  if (platform === "win32") {
+    return [path.join("chrome-win64", "chrome.exe"), path.join("chrome-win", "chrome.exe")];
+  }
+  return [path.join("chrome-linux64", "chrome"), path.join("chrome-linux", "chrome")];
+}
+
+function isInsideCanonicalRoot(candidatePath: string, rootPath: string): boolean {
+  const rel = path.relative(rootPath, candidatePath);
+  return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function discoverPlaywrightBrowsers(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): LocalBrowserBuild[] {
+  const relPaths = getPlaywrightBinaryRelPaths(platform);
+  const found: Array<{ rev: number; build: LocalBrowserBuild }> = [];
+  for (const root of getPlaywrightCacheRoots(platform, env)) {
+    if (!existsSync(root)) continue;
+    const canonicalRoot = canonicalizePath(root);
+    let entries: string[];
+    try {
+      entries = readdirSync(canonicalRoot);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const match = /^chromium-(\d+)$/.exec(entry);
+      if (!match) continue;
+      const rev = Number.parseInt(match[1]!, 10);
+      for (const rel of relPaths) {
+        const candidate = path.join(canonicalRoot, entry, rel);
+        if (!existsSync(candidate)) continue;
+        const canonicalCandidate = canonicalizePath(candidate);
+        if (!isInsideCanonicalRoot(canonicalCandidate, canonicalRoot)) continue;
+        found.push({
+          rev,
+          build: { name: "Chromium (Playwright)", version: `r${rev}`, path: canonicalCandidate, source: "playwright" },
+        });
+        break;
+      }
+    }
+  }
+  found.sort((a, b) => b.rev - a.rev || a.build.path.localeCompare(b.build.path));
+  return found.map((item) => item.build);
+}
+
 export async function discoverBrowserBuilds(
   opts: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {},
 ): Promise<LocalBrowserBuild[]> {
@@ -185,6 +257,11 @@ export async function discoverBrowserBuilds(
     add({ name: inferBrowserName(envBin), version: "env", path: path.resolve(envBin), source: "env" });
   }
 
+  const chromePathEnv = env.CHROME_PATH?.trim();
+  if (chromePathEnv && existsSync(chromePathEnv)) {
+    add({ name: inferBrowserName(chromePathEnv), version: "env", path: path.resolve(chromePathEnv), source: "chrome-path" });
+  }
+
   try {
     for (const found of Launcher.getInstallations()) {
       if (found && existsSync(found)) {
@@ -193,18 +270,31 @@ export async function discoverBrowserBuilds(
     }
   } catch {}
 
+  if (platform === "linux" && existsSync("/snap/bin/chromium")) {
+    add({ name: "Chromium", version: "snap", path: "/snap/bin/chromium", source: "snap" });
+  }
+
   for (const edgePath of getKnownEdgePaths(platform, env)) {
     if (existsSync(edgePath)) {
       add({ name: inferBrowserName(edgePath), version: "system", path: edgePath, source: "edge" });
     }
   }
 
+  for (const pwBuild of discoverPlaywrightBrowsers(platform, env)) {
+    add(pwBuild);
+  }
+
+  const sourceRank = (source: string) =>
+    source === "env" ? 0 : source === "chrome-path" ? 1 : source === "chrome-launcher" ? 2 : source === "snap" ? 3 : source === "edge" ? 4 : 5;
   return builds.sort((a, b) => {
-    const aEnv = a.source === "env" ? 0 : 1;
-    const bEnv = b.source === "env" ? 0 : 1;
+    const rankDiff = sourceRank(a.source) - sourceRank(b.source);
+    if (rankDiff !== 0) return rankDiff;
+    if (a.source === "playwright" && b.source === "playwright") {
+      return 0; // already sorted newest revision first
+    }
     const aChrome = a.name === "Google Chrome" ? 0 : 1;
     const bChrome = b.name === "Google Chrome" ? 0 : 1;
-    return aEnv - bEnv || aChrome - bChrome || a.path.localeCompare(b.path);
+    return aChrome - bChrome || a.path.localeCompare(b.path);
   });
 }
 
@@ -223,21 +313,44 @@ export async function resolveBrowserExecutable(
   const allowedCanonical = new Set(builds.map((b) => canonicalizePath(b.path)));
   if (explicitPath?.trim()) {
     const resolved = path.resolve(explicitPath.trim());
-    if (!existsSync(resolved)) throw new Error(`Browser executable not found: ${resolved}`);
+    if (!existsSync(resolved)) {
+      throw new OspPluginError({
+        status: 400,
+        errorCode: CORE_ERROR_CODES.INVALID_INSTANCE_CONFIG,
+        message: `Browser executable not found: ${resolved}`,
+        fieldErrors: { browserPath: `Executable not found: ${resolved}` },
+      });
+    }
     const canonical = canonicalizePath(resolved);
     if (!allowedCanonical.has(canonical)) {
-      throw new Error(`Browser executable is not an allowed discovered browser or ANYSCREENDIVE_BROWSER_BIN: ${resolved}`);
+      throw new OspPluginError({
+        status: 400,
+        errorCode: CORE_ERROR_CODES.INVALID_INSTANCE_CONFIG,
+        message: `Browser executable is not an allowed discovered browser (system, Playwright cache, ANYSCREENDIVE_BROWSER_BIN, or CHROME_PATH): ${resolved}`,
+        fieldErrors: { browserPath: "Must match a discovered browser, ANYSCREENDIVE_BROWSER_BIN, or CHROME_PATH" },
+      });
     }
     return canonical;
   }
   const envBin = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
   if (envBin) {
     const resolved = path.resolve(envBin);
-    if (!existsSync(resolved)) throw new Error(`ANYSCREENDIVE_BROWSER_BIN not found: ${resolved}`);
+    if (!existsSync(resolved)) {
+      throw new OspPluginError({
+        status: 503,
+        errorCode: CORE_ERROR_CODES.BROWSER_NOT_FOUND,
+        message: `ANYSCREENDIVE_BROWSER_BIN not found: ${resolved}. Run 'anyscreendive browser install', install Google Chrome, or fix ANYSCREENDIVE_BROWSER_BIN.`,
+      });
+    }
     return resolved;
   }
   if (!builds[0]) {
-    throw new Error("No Chrome, Chromium, or Microsoft Edge installation found");
+    throw new OspPluginError({
+      status: 503,
+      errorCode: CORE_ERROR_CODES.BROWSER_NOT_FOUND,
+      message:
+        "No Chrome, Chromium, or Microsoft Edge installation found. Run 'anyscreendive browser install', install Google Chrome, or set ANYSCREENDIVE_BROWSER_BIN.",
+    });
   }
   return builds[0].path;
 }

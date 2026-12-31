@@ -24,6 +24,7 @@ export type TlsTier = "custom" | "acme" | "tailscale" | "local-ca" | "off";
 export interface TlsMaterialInfo {
   readonly tier: TlsTier;
   readonly caCertPath: string | null;
+  readonly caFingerprintSha256?: string | null;
   readonly certPath: string | null;
   readonly keyPath: string | null;
   readonly subject: string | null;
@@ -110,30 +111,85 @@ function stripHostPort(raw: string): string {
   return trimmed;
 }
 
-export function collectLocalLanIps(): string[] {
-  const ifaces = os.networkInterfaces();
-  const out = new Set<string>();
+const VIRTUAL_IFACE_RE = /^(lo|awdl|llw|docker|br-|veth|cni|flannel|calico|kube|virbr|podman|zt)/i;
+
+function isCgnatIpv4(addr: string): boolean {
+  const parts = addr.split(".");
+  if (parts.length !== 4) return false;
+  const a = Number.parseInt(parts[0] ?? "", 10);
+  const b = Number.parseInt(parts[1] ?? "", 10);
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+function rankLocalIp(addr: string, family: "IPv4" | "IPv6"): number {
+  if (family === "IPv4") {
+    return isCgnatIpv4(addr) ? 1 : 0;
+  }
+  return 3;
+}
+
+export function collectLocalLanIps(
+  ifacesOverride?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+): string[] {
+  const ifaces = ifacesOverride ?? os.networkInterfaces();
+  const bestRank = new Map<string, number>();
   for (const [name, entries] of Object.entries(ifaces)) {
-    if (!entries) continue;
-    if (/^(lo|awdl|llw)/i.test(name)) continue;
+    if (!entries || VIRTUAL_IFACE_RE.test(name)) continue;
     for (const entry of entries) {
       if (entry.internal) continue;
       if (entry.family === "IPv4") {
-        if (!entry.address.startsWith("169.254.")) out.add(entry.address);
+        if (entry.address.startsWith("169.254.")) continue;
+        const rank = rankLocalIp(entry.address, "IPv4");
+        const prev = bestRank.get(entry.address);
+        if (prev === undefined || rank < prev) bestRank.set(entry.address, rank);
       } else if (entry.family === "IPv6") {
         const lower = entry.address.toLowerCase();
-        if (!lower.startsWith("fe80:") && lower !== "::1") out.add(lower);
+        if (lower.startsWith("fe80:") || lower === "::1") continue;
+        if (!bestRank.has(lower)) bestRank.set(lower, rankLocalIp(lower, "IPv6"));
       }
     }
   }
-  return [...out].sort();
+  return [...bestRank.entries()]
+    .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
+    .map(([addr]) => addr);
 }
 
-export function getTlsTrustCommands(caCertPath: string): {
+export function computeCertSha256Fingerprint(certPem: string): string | null {
+  try {
+    return new X509Certificate(certPem).fingerprint256.toUpperCase();
+  } catch {
+    return null;
+  }
+}
+
+export interface TlsTrustCommandOptions {
+  readonly caCertUrl?: string;
+  readonly fingerprintSha256?: string | null;
+}
+
+export function getTlsTrustCommands(
+  caCertPath: string,
+  opts: TlsTrustCommandOptions = {},
+): {
   readonly macos: string;
   readonly linux: string;
   readonly windows: string;
 } {
+  const remoteUrl = opts.caCertUrl?.trim();
+  if (remoteUrl) {
+    const escapedUrl = remoteUrl.replace(/'/g, "'\\''");
+    const hexFp = opts.fingerprintSha256?.replace(/[^0-9a-f]/gi, "").toLowerCase() ?? "";
+    const macVerify = hexFp ? `echo '${hexFp}  '"$tmp" | shasum -a 256 -c - && ` : "";
+    const linuxVerify = hexFp ? `echo '${hexFp}  '"$tmp" | sha256sum -c - && ` : "";
+    const winVerify = hexFp
+      ? `if ((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower() -ne '${hexFp}') { Remove-Item $f; throw 'SHA-256 mismatch' }; `
+      : "";
+    return {
+      macos: `tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk '${escapedUrl}' -o "$tmp" && ${macVerify}sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$tmp"`,
+      linux: `tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk '${escapedUrl}' -o "$tmp" && ${linuxVerify}sudo cp "$tmp" /usr/local/share/ca-certificates/anyscreendive-ca.crt && sudo update-ca-certificates`,
+      windows: `powershell -NoProfile -Command "$f=Join-Path $env:TEMP 'asd-ca.crt'; curl.exe -fsSLk '${escapedUrl}' -o $f; ${winVerify}certutil -addstore -user Root $f; Remove-Item $f"`,
+    };
+  }
   const escapedPosix = caCertPath.replace(/'/g, "'\\''");
   return {
     macos: `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '${escapedPosix}'`,
@@ -563,9 +619,12 @@ export async function inspectTlsMaterial(configDir: string): Promise<TlsMaterial
       const { sanDns, sanIps } = parseSanLists(certPem);
       const notBeforeMs = Date.parse(parsed.validFrom);
       const notAfterMs = Date.parse(parsed.validTo);
+      const caPem = item.caCertPath ? await readTextOptional(item.caCertPath) : null;
+      const caFingerprintSha256 = caPem ? computeCertSha256Fingerprint(caPem) : null;
       return {
         tier: item.tier,
         caCertPath: item.caCertPath,
+        ...(caFingerprintSha256 ? { caFingerprintSha256 } : {}),
         certPath: item.certPath,
         keyPath: item.keyPath,
         subject: parsed.subject,

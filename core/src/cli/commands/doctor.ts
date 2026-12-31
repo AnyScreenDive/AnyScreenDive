@@ -1,10 +1,13 @@
+import fsSync from "node:fs";
 import { access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { execa } from "execa";
 import { resolveRepoRoot } from "../../config/paths.ts";
+import { detectRuntimes } from "../../config/runtimes.ts";
 import { SettingsStore } from "../../config/settings.ts";
+import { inspectTlsMaterial } from "../../server/tls.ts";
 import { stripUrlUserinfo } from "../../shared/utils.ts";
 import { resolveSkydiveDir, resolveSkydivePython } from "../../skydive/runner.ts";
 import { findChromeOrEdgeBinary } from "../chrome-app.ts";
@@ -30,10 +33,34 @@ function parsePythonVersion(raw: string | null): { major: number; minor: number 
   return { major: Number.parseInt(match[1]!, 10), minor: Number.parseInt(match[2]!, 10) };
 }
 
-async function resolveAdbCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Promise<string[]> {
+function readTrimmedSafe(filePath: string): string | null {
+  try {
+    return fsSync.readFileSync(filePath, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
+function detectLinuxChromeSandboxStatus(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string | null {
+  if (platform !== "linux") return null;
+  if (env.ANYSCREENDIVE_CHROME_FORCE_SANDBOX === "1") return "sandbox=forced-on";
+  if (env.ANYSCREENDIVE_CHROME_NO_SANDBOX === "1") return "sandbox=forced-off (ANYSCREENDIVE_CHROME_NO_SANDBOX=1)";
+  if (readTrimmedSafe("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") === "1") {
+    return "sandbox=auto-off (AppArmor restricts unprivileged userns)";
+  }
+  if (readTrimmedSafe("/proc/sys/kernel/unprivileged_userns_clone") === "0") {
+    return "sandbox=auto-off (unprivileged_userns_clone=0)";
+  }
+  if (fsSync.existsSync("/.dockerenv")) return "sandbox=auto-off (container)";
+  if (typeof process.geteuid === "function" && process.geteuid() === 0) return "sandbox=auto-off (root)";
+  return "sandbox=on";
+}
+
+async function resolveAdbCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, detected: string | null): Promise<string[]> {
   const out = new Set<string>();
   const explicit = env.ADB_PATH?.trim() || env.ANYSCREENDIVE_ADB_PATH?.trim();
   if (explicit) out.add(explicit);
+  if (detected) out.add(detected);
   out.add("adb");
   const sdkRoots = [
     env.ANDROID_HOME?.trim(),
@@ -49,6 +76,40 @@ async function resolveAdbCandidates(platform: NodeJS.Platform, env: NodeJS.Proce
     out.add(path.join(root, "platform-tools", binName));
   }
   return [...out];
+}
+
+async function inspectAdbDeviceStates(adbBin: string): Promise<{ states: string[]; hints: string[] }> {
+  const res = await execa(adbBin, ["devices"], { reject: false, timeout: 3_000, windowsHide: true }).catch(() => null);
+  if (!res || res.exitCode !== 0) return { states: [], hints: [] };
+  const states: string[] = [];
+  const hints: string[] = [];
+  let sawNoPerm = false;
+  let sawUnauth = false;
+  let sawOffline = false;
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("List of devices") || line.startsWith("*")) continue;
+    if (line.includes("no permissions")) {
+      sawNoPerm = true;
+      states.push("no permissions");
+    } else if (/\bunauthorized\b/.test(line)) {
+      sawUnauth = true;
+      states.push("unauthorized");
+    } else if (/\boffline\b/.test(line)) {
+      sawOffline = true;
+      states.push("offline");
+    }
+  }
+  if (sawNoPerm) {
+    hints.push("Add Android udev rules (/etc/udev/rules.d/51-android.rules), re-plug USB, and run 'adb kill-server && adb start-server'");
+  }
+  if (sawUnauth) {
+    hints.push("Accept the USB debugging authorization prompt on the Android device");
+  }
+  if (sawOffline) {
+    hints.push("Reconnect USB cable or run 'adb reconnect offline'");
+  }
+  return { states: [...new Set(states)], hints };
 }
 
 export async function runDoctorCommand(args: string[], ctx: CliContext): Promise<void> {
@@ -78,6 +139,8 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
   });
 
   const repoRoot = resolveRepoRoot(import.meta.url);
+  const runtimes = await detectRuntimes({ env: ctx.env, platform: ctx.platform, repoRoot, dataDir: ctx.dataDir });
+
   const skydiveDir = resolveSkydiveDir({ repoRoot, baseEnv: ctx.env });
   const pyBin = await resolveSkydivePython(undefined, repoRoot, ctx.platform, ctx.env, skydiveDir);
   const pyVer = await probeBinary(pyBin, ["--version"]);
@@ -104,29 +167,26 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
     ...(!pyVerOk
       ? { hint: "Install Python >= 3.12 or set ANYSCREENDIVE_PYTHON_BIN" }
       : !pyImportOk
-        ? { hint: 'Install Skydive packages: pip install -e skydive/upstream -e "skydive[dev]"' }
+        ? { hint: 'Install Skydive packages: pip install --no-deps -e skydive/upstream && pip install -e "skydive[dev]"' }
         : {}),
   });
 
-  const ffmpegVer = await probeBinary("ffmpeg", ["-version"]);
-  checks.push({
-    id: "ffmpeg",
-    ok: Boolean(ffmpegVer),
-    detail: ffmpegVer ?? "not found",
-    ...(!ffmpegVer ? { hint: "Install ffmpeg for --save-video MP4 recording" } : {}),
-  });
-
-  const chromeBin = findChromeOrEdgeBinary({ platform: ctx.platform, env: ctx.env });
+  const chromeBin = runtimes.chromePaths[0] ?? findChromeOrEdgeBinary({ platform: ctx.platform, env: ctx.env });
+  const sandboxStatus = detectLinuxChromeSandboxStatus(ctx.platform, ctx.env);
   checks.push({
     id: "chrome",
     ok: Boolean(chromeBin),
-    detail: chromeBin ?? "not found",
-    ...(!chromeBin ? { hint: "Install Chrome/Chromium/Edge or set ANYSCREENDIVE_BROWSER_BIN" } : {}),
+    detail: chromeBin
+      ? `${chromeBin}${sandboxStatus ? ` (${sandboxStatus})` : ""}`
+      : `not found${sandboxStatus ? ` (${sandboxStatus})` : ""}`,
+    ...(!chromeBin
+      ? { hint: "Run: anyscreendive browser install (or set ANYSCREENDIVE_BROWSER_BIN)" }
+      : {}),
   });
 
   let adbVer: string | null = null;
   let adbFound: string | null = null;
-  for (const candidate of await resolveAdbCandidates(ctx.platform, ctx.env)) {
+  for (const candidate of await resolveAdbCandidates(ctx.platform, ctx.env, runtimes.adbPath)) {
     const out = await probeBinary(candidate, ["version"]);
     if (out) {
       adbVer = out;
@@ -134,11 +194,55 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
       break;
     }
   }
+  const adbProbe = adbFound ? await inspectAdbDeviceStates(adbFound) : { states: [], hints: [] };
+  const adbDetail = adbVer
+    ? `${adbVer} (${adbFound}${adbProbe.states.length > 0 ? `, devices=${adbProbe.states.join("/")}` : ""})`
+    : "not found (optional unless controlling Android)";
   checks.push({
     id: "adb",
-    ok: Boolean(adbVer),
-    detail: adbVer ? `${adbVer} (${adbFound})` : "not found (optional unless controlling Android)",
+    ok: Boolean(adbVer) && adbProbe.states.length === 0,
+    detail: adbDetail,
+    ...(adbProbe.hints.length > 0 ? { hint: adbProbe.hints.join("; ") } : {}),
   });
+
+  checks.push({
+    id: "scrcpy-server",
+    ok: Boolean(runtimes.scrcpyServerPath),
+    detail: runtimes.scrcpyServerPath ?? "not cached yet (optional unless controlling Android)",
+    ...(!runtimes.scrcpyServerPath
+      ? { hint: "Auto-downloaded on first Android stream, or set SCRCPY_SERVER_PATH / run 'npx @yume-chan/fetch-scrcpy-server <ver>'" }
+      : {}),
+  });
+
+  const ffmpegVer = runtimes.ffmpegPath
+    ? await probeBinary(runtimes.ffmpegPath, ["-version"])
+    : await probeBinary("ffmpeg", ["-version"]);
+  checks.push({
+    id: "ffmpeg",
+    ok: Boolean(ffmpegVer),
+    detail: ffmpegVer ?? "not found",
+    ...(!ffmpegVer ? { hint: "Install ffmpeg for --save-video MP4 recording" } : {}),
+  });
+
+  const tlsInfo = await inspectTlsMaterial(ctx.configDir);
+  if (!tlsInfo) {
+    checks.push({
+      id: "tls",
+      ok: true,
+      detail: "not generated yet (created automatically by 'serve --remote')",
+    });
+  } else {
+    const days = tlsInfo.remainingDays;
+    const tlsOk = days === null || days > 0;
+    const sans = [...tlsInfo.sanDns, ...tlsInfo.sanIps].join(",") || "(none)";
+    const fp = tlsInfo.caFingerprintSha256 ? `, caSha256=${tlsInfo.caFingerprintSha256}` : "";
+    checks.push({
+      id: "tls",
+      ok: tlsOk,
+      detail: `tier=${tlsInfo.tier}, days=${days ?? "?"}, sans=${sans}${fp}`,
+      ...(days !== null && days <= 14 ? { hint: "Certificate expiring soon; restart 'serve --remote' or renew ACME certificate" } : {}),
+    });
+  }
 
   const settings = await new SettingsStore(path.join(ctx.configDir, "settings.json")).load().catch(() => null);
   const def = settings?.llm.default;
@@ -157,7 +261,7 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
     ...(!llmOk ? { hint: "Configure LLM baseUrl/model and API key in Settings or env" } : {}),
   });
 
-  const ok = checks.filter((c) => c.id !== "adb").every((c) => c.ok);
+  const ok = checks.filter((c) => c.id === "node" || c.id === "python").every((c) => c.ok);
   emitResult(ctx, asJson, { ok, checks }, () =>
     checks.map((c) => `[${c.ok ? "ok" : "warn"}] ${c.id}: ${c.detail}${c.hint ? ` — ${c.hint}` : ""}`),
   );

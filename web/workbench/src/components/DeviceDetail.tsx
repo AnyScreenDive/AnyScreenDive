@@ -7,7 +7,7 @@ import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { BrowserStageCard, type BrowserStageAction } from "./BrowserStageCard.tsx";
 import { DeviceDetailTopbar, type DetailTab } from "./DeviceDetailTopbar.tsx";
 import { DeviceToolsPane } from "./DeviceToolsPane.tsx";
-import { DiveHUD, deriveDiveHUDState } from "./DiveHUD.tsx";
+import { DiveHUD, deriveDiveHUDState, type ChatRunHint } from "./DiveHUD.tsx";
 import { LiveViewportCanvas } from "./LiveViewportCanvas.tsx";
 import type { SessionDrawerItem } from "./SessionDrawerPopover.tsx";
 import { MacDialog } from "./ui/MacPrimitives.tsx";
@@ -55,6 +55,7 @@ export function DeviceDetail({
   );
   const [urlDraft, setUrlDraft] = useState<string>("");
   const [runStatus, setRunStatus] = useState<"idle" | "running" | "needs_input" | "error">("idle");
+  const [chatRunHint, setChatRunHint] = useState<ChatRunHint | null>(null);
   const [runStartedAtMs, setRunStartedAtMs] = useState<number | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -193,25 +194,29 @@ export function DeviceDetail({
     stopGenerationRef.current?.();
   }, []);
 
+  const deviceKind =
+    device?.pluginId === "vnc-remote-desktop" || device?.platform.toLowerCase() === "desktop"
+      ? "desktop"
+      : device?.pluginId === "chrome-cdp" || device?.platform.toLowerCase() === "web"
+        ? "browser"
+        : "mobile";
+
   const hudState = useMemo(
     () =>
       deriveDiveHUDState(
-        {
-          isRunning: runStatus === "running" || runStatus === "needs_input",
-          hasPendingQuestion: runStatus === "needs_input",
-          activeTurnPhase: runStatus === "running" ? "automating" : undefined,
-          startedAtMs: runStartedAtMs,
-          deviceKind:
-            device?.pluginId === "vnc-remote-desktop" || device?.platform.toLowerCase() === "desktop"
-              ? "desktop"
-              : device?.pluginId === "chrome-cdp" || device?.platform.toLowerCase() === "web"
-                ? "browser"
-                : "mobile",
-        },
+        chatRunHint
+          ? { ...chatRunHint, deviceKind: chatRunHint.deviceKind ?? deviceKind }
+          : {
+              isRunning: runStatus === "running" || runStatus === "needs_input",
+              hasPendingQuestion: runStatus === "needs_input",
+              activeTurnPhase: runStatus === "running" ? "automating" : undefined,
+              startedAtMs: runStartedAtMs,
+              deviceKind,
+            },
         runStartedAtMs,
         (key, fallback, options) => t(key, fallback, options),
       ),
-    [runStatus, runStartedAtMs, device?.pluginId, device?.platform, t],
+    [chatRunHint, runStatus, runStartedAtMs, deviceKind, t],
   );
 
   const handleRemove = async () => {
@@ -452,6 +457,7 @@ export function DeviceDetail({
             sessionId={activeSessionId}
             onSessionChange={handleSessionChange}
             onRunStatusChange={handleRunStatusChange}
+            onRunHintChange={setChatRunHint}
             onOpenReport={handleOpenReport}
             skillInsertToken={skillInsertToken}
           />

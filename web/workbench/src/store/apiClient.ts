@@ -26,6 +26,7 @@ export interface AuthStatusDTO {
   readonly tlsTier: TlsTier;
   readonly caAvailable: boolean;
   readonly caCertUrl: string | null;
+  readonly caFingerprintSha256?: string | null;
 }
 
 export class ApiError extends Error {

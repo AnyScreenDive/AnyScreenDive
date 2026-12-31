@@ -188,7 +188,7 @@ export function DevicesHome() {
               <div className="wb-card p-5 flex items-center gap-3 !border-wb-orange/40 bg-wb-orange-soft/50">
                 <div className="min-w-0 flex-1">
                   <div className="text-[13.5px] font-semibold text-wb-text">{t("errors.UNAUTHORIZED")}</div>
-                  <div className="text-[12px] text-wb-muted mt-0.5">{t("devices.authRequiredHint", "Run `anyscreendive open` or open the authenticated bootstrap URL.")}</div>
+                  <div className="text-[12px] text-wb-muted mt-0.5">{t("devices.authRequiredHint")}</div>
                 </div>
               </div>
             ) : orderedGroups.length === 0 ? (
@@ -202,7 +202,7 @@ export function DevicesHome() {
             ) : (
               orderedGroups.map(([pluginId, { plugin, items }]) => {
                 const canAdd = plugin ? pluginSupportsCrud(plugin) : false;
-                const displayName = plugin?.name ?? pluginId;
+                const displayName = t(`devices.pluginName_${pluginId}`, { defaultValue: plugin?.name ?? pluginId });
                 if (items.length === 0) {
                   return (
                     <section key={pluginId} aria-label={displayName}>
@@ -249,6 +249,18 @@ export function DevicesHome() {
                           device.capabilities.nativeWidth > 0 && device.capabilities.nativeHeight > 0
                             ? `${device.capabilities.nativeWidth}×${device.capabilities.nativeHeight}`
                             : "";
+                        const adbState =
+                          typeof device.meta?.adbState === "string"
+                            ? device.meta.adbState.trim().toLowerCase()
+                            : "";
+                        const adbHint =
+                          adbState === "unauthorized"
+                            ? t("devices.adbUnauthorized")
+                            : adbState === "no permissions"
+                              ? t("devices.adbNoPermissions")
+                              : adbState === "offline"
+                                ? t("devices.adbOffline")
+                                : "";
                         return (
                           <DeviceRow
                             key={`${device.pluginId}:${device.id}`}
@@ -259,18 +271,17 @@ export function DevicesHome() {
                             badges={
                               <>
                                 <span className={`wb-badge ${stateBadgeClass(device.state)}`}>
-                                  {stateLabel(device.state)}
+                                  <LiveStatusDot color={online ? "var(--wb-green)" : "var(--wb-text-tertiary)"} isActive={online} />
+                                  <span>{stateLabel(device.state)}</span>
                                 </span>
                                 {device.stale && <span className="wb-badge is-orange">{t("devices.staleBadge")}</span>}
-                                <span className="inline-flex items-center gap-1 text-[11.5px] whitespace-nowrap shrink-0 text-wb-muted">
-                                  <LiveStatusDot color={online ? "var(--wb-green)" : "var(--wb-text-tertiary)"} isActive={online} />
-                                </span>
                               </>
                             }
                             meta={
                               <>
                                 <span className="wb-mono truncate">{device.id}</span>
                                 {dims && <span>· {dims}</span>}
+                                {adbHint && <span className="text-wb-orange truncate" title={adbHint}>· {adbHint}</span>}
                               </>
                             }
                             actions={
