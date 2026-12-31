@@ -513,6 +513,10 @@ export class CoreWSTransport implements HostTransport {
     if (!existingSessionId) this.onSessionChange?.(sessionId);
     this.onRunStatusChange?.("running");
     try {
+      const uiLocale =
+        typeof document !== "undefined" && document.documentElement?.lang
+          ? document.documentElement.lang.trim()
+          : "";
       const res = await fetch(`${this.apiBase()}/api/v1/sessions/send`, {
         method: "POST",
         credentials: "same-origin",
@@ -523,6 +527,7 @@ export class CoreWSTransport implements HostTransport {
           sessionId,
           ...(this.currentState.piModel ? { model: this.currentState.piModel } : {}),
           ...(this.currentState.piThinkingLevel ? { thinkingLevel: this.currentState.piThinkingLevel } : {}),
+          ...(uiLocale ? { locale: uiLocale } : {}),
           prompt: prompt || "Analyze attached image(s)",
           ...(validImages.length > 0 ? { images: validImages } : {}),
           interactionMode: "interactive",

@@ -160,6 +160,7 @@ const ChatSendSchema = z.object({
   interactionMode: InteractionModeSchema.default("interactive"),
   model: z.string().trim().min(1).optional(),
   thinkingLevel: PiThinkingLevelSchema.optional(),
+  locale: z.string().trim().regex(/^[A-Za-z0-9-]{2,20}$/).optional(),
 });
 
 interface PersistedPromptImage {
@@ -613,6 +614,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         interactionMode: req.interactionMode,
         ...(req.model ? { model: req.model } : {}),
         ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
+        ...(req.locale ? { locale: req.locale } : {}),
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);

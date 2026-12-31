@@ -13,6 +13,19 @@ export interface SystemPromptOptions {
   readonly inputCapabilities?: readonly string[];
   readonly toolNames?: readonly string[];
   readonly skillNames?: readonly string[];
+  readonly locale?: string;
+}
+
+function buildLanguageGuideline(rawLocale: string | undefined): string {
+  const locale = rawLocale?.trim();
+  if (!locale || !/^[A-Za-z0-9-]{2,20}$/.test(locale)) {
+    return "- **Language**: Reply in the same language as the user's message. Keep exact screen text, error codes, identifiers, commands, and numbers verbatim.";
+  }
+  const lower = locale.toLowerCase();
+  if (lower.startsWith("zh")) {
+    return `- **Language**: Reply in Simplified Chinese (${locale}) by default to match the active UI language, unless the user explicitly asks for another language. Keep exact screen text, error codes, identifiers, commands, and numbers verbatim.`;
+  }
+  return `- **Language**: Reply in ${lower.startsWith("en") ? `English (${locale})` : locale} by default (matching the active UI language), or match the user's message language when they write in or explicitly request another language. Keep exact screen text, error codes, identifiers, commands, and numbers verbatim.`;
 }
 
 export function buildSystemPrompt(opts: SystemPromptOptions = {}): string {
@@ -54,6 +67,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions = {}): string {
     "- Respect tool safety metadata (`readOnly`, `idempotent`, `timeoutMs`).",
     "- Preserve three-state verdicts strictly: `pass`, `fail`, and `inconclusive` (treat `inconclusive` as not passed).",
     "- Call `ask_user` only when blocked by missing credentials, target parameters, or user decisions.",
+    buildLanguageGuideline(opts.locale),
     "- Keep responses concise, factual, and grounded strictly in observed tool results and screenshots.",
   ].join("\n");
 }

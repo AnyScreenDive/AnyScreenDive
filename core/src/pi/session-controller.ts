@@ -146,6 +146,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private pendingPersist: Promise<void> = Promise.resolve();
   private activeLlmConfig: LlmEndpointConfig;
   private activeThinkingLevel: string;
+  private activeLocale: string | undefined;
   private activeLlmSig = "";
   private activeTurnCount = 0;
   private hasWriteAction = false;
@@ -257,6 +258,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly interactionMode?: InteractionMode;
     readonly model?: string;
     readonly thinkingLevel?: string;
+    readonly locale?: string;
   }): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("SessionController is disposed"));
     if (this.offline) return Promise.reject(new Error("Device was removed; session is offline"));
@@ -545,6 +547,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       llmCfg.contextWindow ?? 0,
       llmCfg.maxTokens ?? 0,
       llmCfg.headers ?? null,
+      this.activeLocale ?? "",
     ]);
     if (this.session && llmSig === this.activeLlmSig) return this.session;
     if (this.sessionDisposables) {
@@ -677,6 +680,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       inputCapabilities: deviceCaps?.inputs,
       toolNames: allCustomTools.map((t) => t.name),
       skillNames,
+      locale: this.activeLocale,
     });
 
     const modelRuntime = await runtime.ModelRuntime.create({
@@ -826,6 +830,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly interactionMode?: InteractionMode;
     readonly model?: string;
     readonly thinkingLevel?: string;
+    readonly locale?: string;
   }): Promise<void> {
     await this.hydrateProjection();
     if (input.interactionMode) {
@@ -844,6 +849,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         this.activeLlmConfig = { ...baseCfg, model: input.model.trim() };
       }
       this.activeThinkingLevel = normalizeThinkingLevel(input.thinkingLevel ?? this.opts.thinkingLevel);
+      if (input.locale?.trim()) this.activeLocale = input.locale.trim();
       this.lastUserPrompt = input.prompt;
       this.activeAssistantTools = [];
       this.activeAssistantSurfaces = [];
