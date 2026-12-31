@@ -4,7 +4,7 @@
  */
 
 import type { Dirent } from "node:fs";
-import { open, readdir, stat } from "node:fs/promises";
+import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import type { PlatformKind } from "@anyscreendive/protocol";
 import { fileExists, readJsonFile } from "../shared/utils.ts";
@@ -182,6 +182,7 @@ export class GlobalSessionIndex {
   private readonly dirtyKeys = new Set<string>();
   private hasScanned = false;
   private generation = 0;
+  private scanInFlight: Promise<GlobalSessionSummaryItem[]> | null = null;
 
   constructor(piSessionsRoot: string, opts: GlobalSessionIndexOptions = {}) {
     this.piSessionsRoot = path.resolve(piSessionsRoot);
@@ -190,6 +191,7 @@ export class GlobalSessionIndex {
 
   invalidate(sessionId?: string): void {
     this.generation += 1;
+    this.scanInFlight = null;
     if (sessionId) {
       this.bySessionId.delete(sessionId);
       for (const key of this.cache.keys()) {
@@ -288,7 +290,17 @@ export class GlobalSessionIndex {
     };
   }
 
-  async scan(): Promise<GlobalSessionSummaryItem[]> {
+  scan(): Promise<GlobalSessionSummaryItem[]> {
+    if (!this.scanInFlight) {
+      const scan = this.scanDirectories().finally(() => {
+        if (this.scanInFlight === scan) this.scanInFlight = null;
+      });
+      this.scanInFlight = scan;
+    }
+    return this.scanInFlight;
+  }
+
+  private async scanDirectories(): Promise<GlobalSessionSummaryItem[]> {
     const gen = ++this.generation;
     const dirtySnapshot = new Set(this.dirtyKeys);
     const dirs = await this.listTargetDirs();
@@ -308,7 +320,7 @@ export class GlobalSessionIndex {
         const isJsonl = name.endsWith(".jsonl");
         if (!isProj && !isJsonl) continue;
         const fullPath = path.join(target.dir, name);
-        const info = await stat(fullPath).catch(() => null);
+        const info = await lstat(fullPath).catch(() => null);
         if (!info?.isFile()) continue;
         const statEntry: StatEntry = {
           dir: target.dir,

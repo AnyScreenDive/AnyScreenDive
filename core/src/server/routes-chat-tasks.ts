@@ -26,6 +26,7 @@ import { getSharedGlobalSessionIndex } from "../pi/global-session-index.ts";
 import type { SessionRegistry } from "../pi/session-controller.ts";
 import {
   deleteSessionArtifacts,
+  readIndexedUiProjection,
   readUiProjection,
   writeUiProjectionAtomic,
   type PersistedChatMessage,
@@ -502,7 +503,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
   app.get("/api/v1/sessions/:sessionId", async (c) => {
     const sessionId = parseSessionIdParam(c);
-    const proj = await readUiProjection(deps.paths.piSessionsDir, sessionId);
+    const proj = await readIndexedUiProjection(deps.paths.piSessionsDir, sessionId);
     if (!proj) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
     }
@@ -536,7 +537,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
   app.get("/api/v1/sessions/:sessionId/export", async (c) => {
     const sessionId = parseSessionIdParam(c);
-    const proj = await readUiProjection(deps.paths.piSessionsDir, sessionId);
+    const proj = await readIndexedUiProjection(deps.paths.piSessionsDir, sessionId);
     if (!proj) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
     }

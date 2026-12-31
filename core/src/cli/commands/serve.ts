@@ -79,6 +79,7 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
 
   const serverOpts: StartCoreServerOptions = {
     appName: ctx.appName,
+    extHooks: ctx.extHooks,
     identity: ctx.identity && {
       ...ctx.identity,
       dataDirOverride: ctx.dataDir,

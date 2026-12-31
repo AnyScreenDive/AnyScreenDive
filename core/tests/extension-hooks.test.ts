@@ -152,10 +152,13 @@ test("Core and CLI share custom identity, and pre-Core routes require authentica
 });
 
 const daemonBundle = new URL("../dist/core.mjs", import.meta.url);
-test("built Core defers certificate libraries to TLS and ACME chunks", { skip: !existsSync(daemonBundle) }, async () => {
+test("built Core and CLI defer certificate libraries to TLS and ACME chunks", { skip: !existsSync(daemonBundle) }, async () => {
   const core = await readFile(daemonBundle, "utf8");
-  assert.doesNotMatch(core, /@peculiar\/x509|acme-client/);
-  assert.match(core, /import\(["']\.\/tls-chunk\.mjs["']\)/);
+  const cli = await readFile(new URL("../dist/cli.mjs", import.meta.url), "utf8");
+  for (const entry of [core, cli]) {
+    assert.doesNotMatch(entry, /@peculiar\/x509|acme-client/);
+    assert.match(entry, /import\(["']\.\/tls-chunk\.mjs["']\)/);
+  }
   const tls = await readFile(new URL("../dist/tls-chunk.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(tls, /acme-client/);
   assert.match(tls, /import\(["']\.\/acme-chunk\.mjs["']\)/);
@@ -507,16 +510,28 @@ test("registerPlugins, device aliases, session guards, resolveLaunch, WS hooks, 
     assert.deepEqual(capturedLaunches[0]?.httpMockFiles, ["/tmp/mock-a.json"]);
     assert.equal(capturedLaunches[0]?.targetGeneration, 7);
 
+    const legacyDir = path.join(paths.piSessionsDir, "legacy-device");
+    await mkdir(legacyDir);
+    await writeFile(path.join(legacyDir, "sess-mobile-persisted.jsonl"), '{"type":"session","id":"sess-mobile-persisted"}\n');
     await writeFile(
-      path.join(paths.piSessionsDir, "sess-mobile-persisted.ui.json"),
+      path.join(legacyDir, "sess-mobile-persisted.ui.json"),
       JSON.stringify({
         schemaVersion: 2, sessionId: "sess-mobile-persisted", deviceKey: "fixture-mobile:mob-1",
         pluginId: "fixture-mobile", deviceId: "mob-1", platform: "android", deviceLabel: "Device mob-1",
-        title: "Mobile session", messages: [], lastOriginalUserPrompt: "tap", modelId: "fixture-model",
+        title: "Mobile session", messages: [{ role: "user", text: "tap", createdAt: new Date().toISOString() }],
+        lastOriginalUserPrompt: "tap", modelId: "fixture-model",
         thinkingLevel: "high", pendingQuestion: null, followUpQueue: [], updatedAtMs: Date.now(),
       }),
       "utf8",
     );
+
+    const headers = { Authorization: `Bearer ${handle.token}` };
+    const list = await fetch(`${handle.baseUrl}/api/v1/sessions`, { headers });
+    assert.equal(list.status, 200);
+    assert.ok((await list.json()).sessions.some((session: { sessionId: string }) => session.sessionId === "sess-mobile-persisted"));
+    const detail = await fetch(`${handle.baseUrl}/api/v1/sessions/sess-mobile-persisted`, { headers });
+    assert.equal(detail.status, 200);
+    assert.equal((await detail.json()).session.messages[0].text, "tap");
 
     const incompatRes = await fetch(`${handle.baseUrl}/api/v1/tasks`, {
       method: "POST",
@@ -545,6 +560,16 @@ test("registerPlugins, device aliases, session guards, resolveLaunch, WS hooks, 
     const aliasChatWs = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/chat/alias-alpha`, { headers: { Authorization: `Bearer ${handle.token}` } });
     const sessionChatWs = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/chat/sess-mobile-persisted`, { headers: { Authorization: `Bearer ${handle.token}` } });
     await Promise.all([once(aliasChatWs, "open"), once(sessionChatWs, "open")]);
+
+    const snapshotMessage = once(aliasChatWs, "message", { signal: AbortSignal.timeout(3_000) });
+    aliasChatWs.send(JSON.stringify({ type: "ready" }));
+    const [snapshotFrame] = await snapshotMessage;
+    const snapshot = JSON.parse(snapshotFrame.toString());
+    assert.equal(snapshot.type, "snapshot");
+    assert.equal(snapshot.pluginId, "fixture-mobile");
+    assert.equal(snapshot.deviceId, "mob-1");
+    assert.equal(snapshot.state.activeSessionId, "sess-mobile-persisted");
+    assert.equal(snapshot.state.messages[0].text, "tap");
 
     const aliasMsgPromise = once(aliasChatWs, "message") as Promise<[Buffer]>;
     handle.wsHub.broadcastChat({ type: "status", text: "device-targeted" }, { pluginId: "fixture-mobile", deviceId: "mob-1", sessionId: "other" });

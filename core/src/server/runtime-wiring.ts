@@ -1,6 +1,8 @@
 import type { Hono } from "hono";
+import type { RawData } from "ws";
 import {
   DeviceInputEventSchema,
+  SkydiveBackendSchema,
   type BuildChannel,
   type CapabilitiesSnapshot,
   type DeviceId,
@@ -9,17 +11,18 @@ import {
 import { buildCapabilitiesSnapshot } from "../config/capabilities.ts";
 import type { CorePaths } from "../config/paths.ts";
 import { detectRuntimes } from "../config/runtimes.ts";
-import type { SettingsStore } from "../config/settings.ts";
+import { resolvePiModelConfig, resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
 import { DeviceStreamHub } from "../media/stream-hub.ts";
-import { resolveSessionLocation } from "../pi/global-session-index.ts";
+import { getSharedGlobalSessionIndex, resolveSessionLocation } from "../pi/global-session-index.ts";
 import { SessionRegistry } from "../pi/session-controller.ts";
-import { readUiProjection } from "../pi/session-persistence.ts";
+import { normalizeThinkingLevel, readIndexedUiProjection } from "../pi/session-persistence.ts";
 import { PluginRegistry } from "../plugins/registry.ts";
 import { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy } from "./chrome-devtools-proxy.ts";
+import { classifySessionDeviceKind } from "./device-target-guard.ts";
 import type { CoreExtensionHooks } from "./extension-types.ts";
 import { createLiveViewWsUpgradeHandler, registerLiveViewProxy } from "./live-view-proxy.ts";
 import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfilePushShellScript } from "./profile-push.ts";
@@ -29,7 +32,7 @@ import { HostEventsDetector } from "./host-events.ts";
 import { createTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
 import { registerDeviceRoutes } from "./routes-devices.ts";
 import { registerSystemRoutes, type CoreLogEntry } from "./routes-system.ts";
-import type { CoreWsHub } from "./ws-hub.ts";
+import type { ChatSocketTarget, CoreWsHub } from "./ws-hub.ts";
 import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 
 export interface CoreRuntimeOptions {
@@ -172,13 +175,33 @@ export class CoreRuntime implements AsyncDisposable {
       isStreamPluginRegistered: (pluginId) => Boolean(this.pluginRegistry.getPlugin(pluginId)),
       isKnownChatSessionId: async (sessionId) => {
         if (this.sessionRegistry.get(sessionId)) return true;
-        if (await readUiProjection(this.paths.piSessionsDir, sessionId)) return true;
         return (await resolveSessionLocation(this.paths.piSessionsDir, sessionId)) !== null;
       },
       resolveChatWsTarget: opts.extHooks?.wsExtension?.resolveChatWsTarget,
     });
 
     opts.wsHub.setHandlers({
+      onChatConnection: (ws, _sessionId, _req, target) => {
+        if (!target?.sessionId && !(target?.pluginId && target.deviceId)) return;
+        const onMessage = (raw: RawData, isBinary: boolean) => {
+          if (isBinary) return;
+          const message = raw.toString();
+          if (message.length > 256) return;
+          try {
+            if (JSON.parse(message)?.type !== "ready") return;
+          } catch {
+            return;
+          }
+          ws.off("message", onMessage);
+          opts.onActivity?.();
+          void this.buildChatSnapshot(target).then((snapshot) => {
+            if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(snapshot));
+          }).catch((err: unknown) => {
+            this.logger.warn(`Could not send chat snapshot: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        };
+        ws.on("message", onMessage);
+      },
       onStreamConnection: (ws, pluginId, deviceId, req) => {
         let detach: (() => Promise<void>) | null = null;
         let wsClosed = false;
@@ -299,6 +322,63 @@ export class CoreRuntime implements AsyncDisposable {
         });
       },
     });
+  }
+
+  private async buildChatSnapshot(target: ChatSocketTarget) {
+    const sessionsDir = this.paths.piSessionsDir;
+    const { pluginId, deviceId } = target;
+    const active = pluginId && deviceId ? this.sessionRegistry.list().find(
+      (session) => session.pluginId === pluginId && session.deviceId === deviceId && session.isTurnActive,
+    ) : undefined;
+    const latest = !target.sessionId && !active && pluginId && deviceId
+      ? (await getSharedGlobalSessionIndex(sessionsDir).listAll({ pluginId, deviceId }))[0]
+      : undefined;
+    const sessionId = target.sessionId ?? active?.sessionId ?? latest?.sessionId ?? null;
+    const projection = sessionId ? await readIndexedUiProjection(sessionsDir, sessionId) : null;
+    const controller = sessionId ? this.sessionRegistry.get(sessionId) : undefined;
+    const device = pluginId && deviceId
+      ? this.pluginRegistry.getPlugin(pluginId)?.getDiscoveryState().devices.find((item) => item.id === deviceId)
+      : undefined;
+    const settings = await this.settingsStore.load();
+    const pi = resolvePiModelConfig(settings);
+    const skydive = resolveSkydiveModelConfig(settings);
+    const platform = controller?.platform ?? projection?.platform ?? device?.platform ?? latest?.platform;
+    const deviceKind = classifySessionDeviceKind(platform, pluginId ?? projection?.pluginId);
+    return {
+      type: "snapshot",
+      pluginId: pluginId ?? projection?.pluginId,
+      deviceId: deviceId ?? projection?.deviceId,
+      state: {
+        activeSessionId: sessionId,
+        messages: (projection?.messages ?? []).map((message, index) => ({
+          ...message,
+          id: message.id || `msg-persisted-${index}`,
+          text: message.text ?? "",
+          createdAtMs: message.createdAtMs ?? (Date.parse(message.createdAt) || 0),
+        })),
+        isRunning: controller?.isTurnActive ?? false,
+        isCheckingPrompt: false,
+        backend: SkydiveBackendSchema.catch("openai-compatible").parse(skydive.provider),
+        strongModel: skydive.model,
+        piModel: controller?.currentLlmConfig.model ?? projection?.modelId ?? pi.model,
+        availablePiModels: pi.availableModels,
+        piThinkingLevel: normalizeThinkingLevel(projection?.thinkingLevel, pi.thinkingLevel),
+        hasApiKey: pi.provider === "ollama" || Boolean(pi.apiKey?.trim() || (pi.apiKeyEnv && this.opts.hostEnv?.[pi.apiKeyEnv]?.trim())),
+        authorized: true,
+        isDark: false,
+        usePiHarness: true,
+        skills: [],
+        harnessStatus: null,
+        platform,
+        deviceKind: deviceKind === "unknown" ? undefined : deviceKind,
+        deviceLabel: projection?.deviceLabel ?? device?.name ?? latest?.deviceLabel ?? null,
+        pendingQuestion: controller ? controller.pendingQuestion : projection?.pendingQuestion ?? null,
+        followUpQueue: projection?.followUpQueue ?? [],
+        contextWindowState: projection?.contextWindowState ?? null,
+        mentionSources: null,
+        goldenCases: [],
+      },
+    };
   }
 
   getActiveTaskCount(): number {

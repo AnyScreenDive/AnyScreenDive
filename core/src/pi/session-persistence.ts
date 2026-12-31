@@ -5,7 +5,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   PiThinkingLevelSchema,
@@ -20,7 +20,7 @@ import {
 } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
-import { getSharedGlobalSessionIndex } from "./global-session-index.ts";
+import { getSharedGlobalSessionIndex, resolveSessionLocation } from "./global-session-index.ts";
 import type { AskUserRequest } from "./pure-ask-user.ts";
 
 const MEDIA_PREFIX = "chat-media";
@@ -188,8 +188,25 @@ export async function readUiProjection(
   try {
     const raw = await readFile(targetPath, "utf8");
     const rec = asRec(JSON.parse(raw));
-    if (!rec || typeof rec.sessionId !== "string") return null;
+    if (!rec || rec.sessionId !== sessionId) return null;
     return rec as unknown as PiSessionUIProjection;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads the projection for the same session location selected by the global listing. */
+export async function readIndexedUiProjection(
+  piSessionsDir: string,
+  sessionId: string,
+): Promise<PiSessionUIProjection | null> {
+  const location = await resolveSessionLocation(piSessionsDir, sessionId);
+  if (!location) return null;
+  try {
+    const [root, file] = await Promise.all([realpath(piSessionsDir), realpath(location.projectionPath)]);
+    if (!isPathInsideDir(file, root) || path.basename(file) !== `${sessionId}${PROJ_SUFFIX}`) return null;
+    if (!(await lstat(location.projectionPath)).isFile()) return null;
+    return await readUiProjection(path.dirname(file), sessionId);
   } catch {
     return null;
   }
