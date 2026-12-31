@@ -12,6 +12,7 @@ import type { CustomWsUpgradeHandler } from "./ws-hub.ts";
 
 export interface LiveViewProxyDeps {
   readonly compatTokenHeader?: string | null;
+  isPluginAllowed?(pluginId: string): boolean;
   resolveLiveView(
     pluginId: string,
     deviceId: string,
@@ -142,6 +143,37 @@ function proxyJsonError(
   );
 }
 
+function sanitizeUpstreamRedirectLocation(
+  rawLocation: string | null,
+  originUrl: URL,
+  basePath: string,
+  proxyBasePath: string,
+): string | null {
+  if (!rawLocation) return null;
+  const trimmed = rawLocation.trim();
+  if (!trimmed || trimmed.startsWith("//") || trimmed.includes("\\") || trimmed.includes("\0")) {
+    return null;
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, `${originUrl.origin}${basePath}/`);
+  } catch {
+    return null;
+  }
+  if (resolved.origin !== originUrl.origin) return null;
+  if (resolved.pathname === proxyBasePath || resolved.pathname.startsWith(`${proxyBasePath}/`)) {
+    const proxySuffix = resolved.pathname.slice(proxyBasePath.length) || "/";
+    if (!sanitizeSubPath(proxySuffix)) return null;
+    return `${proxyBasePath}${proxySuffix}${resolved.search}${resolved.hash}`;
+  }
+  if (basePath && resolved.pathname !== basePath && !resolved.pathname.startsWith(`${basePath}/`)) {
+    return null;
+  }
+  const suffix = basePath ? resolved.pathname.slice(basePath.length) || "/" : resolved.pathname;
+  if (!sanitizeSubPath(suffix)) return null;
+  return `${proxyBasePath}${suffix}${resolved.search}${resolved.hash}`;
+}
+
 export function registerLiveViewProxy(app: Hono, deps: LiveViewProxyDeps): void {
   const extraStripped = deps.compatTokenHeader?.trim().toLowerCase() || null;
 
@@ -149,6 +181,9 @@ export function registerLiveViewProxy(app: Hono, deps: LiveViewProxyDeps): void 
     const pluginId = decodeSafeSegment(c.req.param("pluginId"));
     const deviceId = decodeSafeSegment(c.req.param("deviceId"));
     if (!pluginId || !deviceId) return proxyJsonError(c, 400, CORE_ERROR_CODES.BAD_REQUEST, "Invalid live-view target");
+    if (deps.isPluginAllowed && !deps.isPluginAllowed(pluginId)) {
+      return proxyJsonError(c, 404, CORE_ERROR_CODES.NOT_FOUND, `Live view unavailable for '${pluginId}/${deviceId}'`);
+    }
     const reqUrl = new URL(c.req.url);
     return c.redirect(`/stream/live/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}/${reqUrl.search}`, 302);
   });
@@ -162,6 +197,9 @@ export function registerLiveViewProxy(app: Hono, deps: LiveViewProxyDeps): void 
     }
     const subPath = sanitizeSubPath(match[3]);
     if (!subPath) return proxyJsonError(c, 400, CORE_ERROR_CODES.BAD_REQUEST, "Invalid live-view proxy path");
+    if (deps.isPluginAllowed && !deps.isPluginAllowed(pluginId)) {
+      return proxyJsonError(c, 404, CORE_ERROR_CODES.NOT_FOUND, `Live view unavailable for '${pluginId}/${deviceId}'`);
+    }
 
     let ep: OspLiveViewEndpoint | null = null;
     try {
@@ -228,6 +266,25 @@ export function registerLiveViewProxy(app: Hono, deps: LiveViewProxyDeps): void 
       return proxyJsonError(c, 502, CORE_ERROR_CODES.SERVICE_UNAVAILABLE, "Upstream live-view server unreachable");
     }
 
+    const proxyBasePath = `/stream/live/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}`;
+    if (res.status >= 300 && res.status < 400) {
+      void res.body?.cancel().catch(() => {});
+      const safeLoc = sanitizeUpstreamRedirectLocation(res.headers.get("location"), originUrl, basePath, proxyBasePath);
+      if (!safeLoc) {
+        return proxyJsonError(c, 502, CORE_ERROR_CODES.SERVICE_UNAVAILABLE, "Disallowed upstream live-view redirect");
+      }
+      return new Response(null, {
+        status: res.status,
+        headers: {
+          Location: safeLoc,
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "SAMEORIGIN",
+          "Content-Security-Policy": "frame-ancestors 'self'",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+
     const outHeaders = new Headers();
     res.headers.forEach((value, key) => {
       if (!STRIPPED_RES_HEADERS.has(key.toLowerCase())) {
@@ -239,6 +296,7 @@ export function registerLiveViewProxy(app: Hono, deps: LiveViewProxyDeps): void 
       outHeaders.set("Cache-Control", "no-store");
     }
     outHeaders.set("X-Frame-Options", "SAMEORIGIN");
+    outHeaders.set("Content-Security-Policy", "frame-ancestors 'self'");
     outHeaders.set("X-Content-Type-Options", "nosniff");
     if (method === "HEAD" || res.status === 204 || res.status === 304) {
       return new Response(null, { status: res.status, headers: outHeaders });
@@ -272,6 +330,10 @@ export function createLiveViewWsUpgradeHandler(deps: LiveViewProxyDeps): CustomW
     const subPath = sanitizeSubPath(match[3]);
     if (!pluginId || !deviceId || !subPath) {
       rejectUpgradeSocket(socket, "400 Bad Request");
+      return true;
+    }
+    if (deps.isPluginAllowed && !deps.isPluginAllowed(pluginId)) {
+      rejectUpgradeSocket(socket, "404 Not Found");
       return true;
     }
 

@@ -8,6 +8,11 @@ import {
   hasExactSelkiesSubfolderArg,
   stripSensitiveEnv,
 } from "../src/process-safety.ts";
+import { captureSessionJpegScreenshot, type CachedJpegFrame } from "../src/cdp-stream-ops.ts";
+import {
+  buildLegacySelkiesCleanup,
+  resizeSelkiesCompositor,
+} from "../src/selkies-lifecycle.ts";
 import {
   INVALID_SELKIES_BIN_ERROR,
   SELKIES_VERSION,
@@ -275,5 +280,177 @@ process.stdout.write("(1440, 900)\\n");
     assert.equal(frames[0]?.width, 1920);
     assert.equal(frames[0]?.height, 1080);
     assert.equal(frames[0]?.generation, 2);
+  });
+
+  it("enforces compositor confirmation for mixed control+media resize while deferring pure control resize", async () => {
+    const noopHandle = {
+      port: 23456,
+      basePath: "/stream/live/chrome-cdp/c1",
+      xdgRuntimeDir: "/tmp/asd-sk-noop",
+      waylandDisplay: "wayland-1",
+      pid: 0,
+      proc: { pid: 0, exitCode: null, signalCode: null, kill: () => false },
+      resize: async () => false,
+      stop: async () => {},
+    };
+    const logger = { info() {} };
+
+    // 1. Pure control viewer (no media viewer): allowed to defer when Selkies CLI returns false.
+    const pureRes = await resizeSelkiesCompositor({
+      deviceId: "c1",
+      selkies: noopHandle,
+      width: 1440,
+      height: 900,
+      hasControlViewer: true,
+      hasMediaViewer: false,
+      generation: 3,
+      signal: new AbortController().signal,
+      logger,
+    });
+    assert.equal(pureRes, "applied");
+
+    // 2. Mixed control + media viewers: succeeds when Wayland screen confirmation observes target size.
+    let probes = 0;
+    const confirmedRes = await resizeSelkiesCompositor({
+      deviceId: "c1",
+      selkies: noopHandle,
+      width: 1440,
+      height: 900,
+      hasControlViewer: true,
+      hasMediaViewer: true,
+      confirmCompositorSize: async (w, h) => {
+        probes += 1;
+        return probes >= 2 && w === 1440 && h === 900;
+      },
+      generation: 3,
+      signal: new AbortController().signal,
+      logger,
+    });
+    assert.equal(confirmedRes, "applied");
+    assert.ok(probes >= 2);
+
+    // 3. Mixed control + media viewers without compositor confirmation: must fail closed (503) instead of desyncing.
+    await assert.rejects(
+      () =>
+        resizeSelkiesCompositor({
+          deviceId: "c1",
+          selkies: noopHandle,
+          width: 1440,
+          height: 900,
+          hasControlViewer: true,
+          hasMediaViewer: true,
+          confirmCompositorSize: async () => false,
+          generation: 3,
+          signal: new AbortController().signal,
+          logger,
+        }),
+      (err: unknown) => (err as { status?: number })?.status === 503,
+    );
+  });
+
+  it("prevents stale cached screenshot write or fallback when session state changes mid-capture, and cleans legacy Selkies dir", async () => {
+    // Minimal 1920x1080 JPEG SOF0 header so parseImageDimensions resolves 1920x1080.
+    const jpeg1080 = Buffer.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x04, 0x38, 0x07, 0x80, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+    ]);
+    let liveUrl = "https://before.example/";
+    let cached: CachedJpegFrame | null = {
+      buf: new Uint8Array(jpeg1080),
+      atMs: Date.now() - 1_000,
+      width: 1920,
+      height: 1080,
+      generation: 1,
+      url: "https://before.example/",
+    };
+
+    // 1. Mid-capture navigation clears cache and changes URL -> resolving capture must NOT re-populate stale cache.
+    const okClient = {
+      Page: {
+        captureScreenshot: async () => {
+          liveUrl = "https://after.example/";
+          cached = null;
+          return { data: jpeg1080.toString("base64") };
+        },
+      },
+    } as never;
+    await captureSessionJpegScreenshot({
+      deviceId: "c1",
+      client: okClient,
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      frameWidth: 1920,
+      frameHeight: 1080,
+      deviceScaleFactor: 1,
+      quality: 80,
+      generation: 1,
+      currentUrl: "https://before.example/",
+      cachedFrame: cached,
+      getCachedFrame: () => cached,
+      isCurrentSessionState: () => liveUrl === "https://before.example/",
+      setCachedFrame: (f) => { cached = f; },
+      warn: () => {},
+    });
+    assert.equal(cached, null);
+
+    // 2. Mid-capture navigation followed by CDP failure must NOT fall back to pre-navigation cached frame.
+    liveUrl = "https://before.example/";
+    cached = {
+      buf: new Uint8Array(jpeg1080),
+      atMs: Date.now() - 1_000,
+      width: 1920,
+      height: 1080,
+      generation: 1,
+      url: "https://before.example/",
+    };
+    const failingClient = {
+      Page: {
+        captureScreenshot: async () => {
+          liveUrl = "https://after.example/";
+          cached = null;
+          throw new Error("Target navigated mid-screenshot");
+        },
+      },
+    } as never;
+    await assert.rejects(() =>
+      captureSessionJpegScreenshot({
+        deviceId: "c1",
+        client: failingClient,
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        frameWidth: 1920,
+        frameHeight: 1080,
+        deviceScaleFactor: 1,
+        quality: 80,
+        generation: 1,
+        currentUrl: "https://before.example/",
+        cachedFrame: cached,
+        getCachedFrame: () => cached,
+        isCurrentSessionState: () => liveUrl === "https://before.example/",
+        setCachedFrame: (f) => { cached = f; },
+        warn: () => {},
+      }),
+    );
+
+    // 3. Legacy pre-upgrade Selkies cleanup removes owned xdgRuntimeDir cleanly.
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "asd-legacy-sk-"));
+    try {
+      const legacyXdg = path.join(tmp, ".selkies-xdg");
+      await fs.mkdir(legacyXdg, { recursive: true, mode: 0o700 });
+      const cleanup = buildLegacySelkiesCleanup("chrome-leg", {
+        pid: 999_999,
+        cdpPort: 44444,
+        userDataDir: tmp,
+        updatedAt: "2027-01-01T00:00:00Z",
+        selkiesPid: 999_998,
+        selkiesPort: 23456,
+        xdgRuntimeDir: legacyXdg,
+        waylandDisplay: "wayland-1",
+      });
+      assert.ok(cleanup);
+      await cleanup();
+      await assert.rejects(() => fs.stat(legacyXdg));
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
   });
 });

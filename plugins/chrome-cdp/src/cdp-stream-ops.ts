@@ -74,6 +74,23 @@ export async function startCdpPageScreencast(opts: {
   );
 }
 
+export async function probeWaylandScreenMatches(
+  client: CdpClient,
+  expectedWidth: number,
+  expectedHeight: number,
+): Promise<boolean> {
+  const evalRes = await withCdpTimeout(
+    client.Runtime.evaluate({
+      expression: "({ w: window.screen.width, h: window.screen.height })",
+      returnByValue: true,
+    }),
+    1_500,
+    "probeWaylandScreen",
+  ).catch(() => null);
+  const val = evalRes?.result?.value as { w?: unknown; h?: unknown } | undefined;
+  return Number(val?.w) === expectedWidth && Number(val?.h) === expectedHeight;
+}
+
 export async function captureSessionJpegScreenshot(opts: {
   readonly deviceId: string;
   readonly client: CdpClient;
@@ -86,6 +103,8 @@ export async function captureSessionJpegScreenshot(opts: {
   readonly generation: number;
   readonly currentUrl: string;
   readonly cachedFrame: CachedJpegFrame | null;
+  readonly getCachedFrame?: () => CachedJpegFrame | null;
+  readonly isCurrentSessionState?: () => boolean;
   readonly setCachedFrame: (frame: CachedJpegFrame) => void;
   readonly warn: (msg: string) => void;
   readonly signal?: AbortSignal;
@@ -93,6 +112,18 @@ export async function captureSessionJpegScreenshot(opts: {
   if (opts.signal?.aborted) {
     throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Screenshot aborted" });
   }
+  const expected = {
+    generation: opts.generation,
+    url: opts.currentUrl,
+    frameWidth: opts.frameWidth,
+    frameHeight: opts.frameHeight,
+  };
+  const isStateUnchanged = () => (opts.isCurrentSessionState ? opts.isCurrentSessionState() : true);
+  const readValidCache = (): CachedJpegFrame | null => {
+    if (!isStateUnchanged()) return null;
+    const candidate = opts.getCachedFrame ? opts.getCachedFrame() : opts.cachedFrame;
+    return isCachedJpegFrameValid(candidate, expected) ? candidate : null;
+  };
   const buildResponse = (frame: CachedJpegFrame, dataBase64?: string): DeviceScreenshotResponse => ({
     ok: true,
     mimeType: "image/jpeg",
@@ -110,16 +141,9 @@ export async function captureSessionJpegScreenshot(opts: {
       dataBase64 ?? Buffer.from(frame.buf.buffer, frame.buf.byteOffset, frame.buf.byteLength).toString("base64"),
   });
 
-  const validCache = isCachedJpegFrameValid(opts.cachedFrame, {
-    generation: opts.generation,
-    url: opts.currentUrl,
-    frameWidth: opts.frameWidth,
-    frameHeight: opts.frameHeight,
-  })
-    ? opts.cachedFrame
-    : null;
-  if (validCache && Date.now() - validCache.atMs < 400) {
-    return buildResponse(validCache);
+  const preCache = readValidCache();
+  if (preCache && Date.now() - preCache.atMs < 400) {
+    return buildResponse(preCache);
   }
   try {
     const res = await runCdpCaptureScreenshot({
@@ -139,14 +163,15 @@ export async function captureSessionJpegScreenshot(opts: {
       generation: opts.generation,
       url: opts.currentUrl,
     };
-    if (frame.width === opts.frameWidth && frame.height === opts.frameHeight) {
+    if (isStateUnchanged() && frame.width === opts.frameWidth && frame.height === opts.frameHeight) {
       opts.setCachedFrame(frame);
     }
     return buildResponse(frame, res.dataBase64);
   } catch (err) {
-    if (validCache) {
+    const postCache = readValidCache();
+    if (postCache) {
       opts.warn(`captureScreenshot fell back to cached frame for ${opts.deviceId}: ${String(err)}`);
-      return buildResponse(validCache);
+      return buildResponse(postCache);
     }
     throw err;
   }

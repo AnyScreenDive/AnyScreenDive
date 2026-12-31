@@ -93,6 +93,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
     liveViewPath,
     declaredState: declaredLiveState,
     onGeneration: p.onGeneration,
+    onLiveViewResize: (w, h) => syncLiveViewResolution(w, h, iframeRef.current),
     onRefreshDevices: p.onRefreshDevices,
   });
 

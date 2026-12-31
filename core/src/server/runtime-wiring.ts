@@ -462,8 +462,11 @@ export class CoreRuntime implements AsyncDisposable {
     this.opts.wsHub.registerWsUpgrade(createDevToolsWsUpgradeHandler(devToolsDeps));
     const liveViewDeps = {
       compatTokenHeader: this.opts.compatTokenHeader ?? null,
-      resolveLiveView: async (pluginId: string, deviceId: string, options?: { ensureStarted?: boolean }) =>
-        (await this.pluginRegistry.getPlugin(pluginId)?.resolveLiveView?.(deviceId as DeviceId, options)) ?? null,
+      isPluginAllowed: (pluginId: string) => this.pluginRegistry.canServeLiveView(pluginId),
+      resolveLiveView: async (pluginId: string, deviceId: string, options?: { ensureStarted?: boolean }) => {
+        if (!this.pluginRegistry.canServeLiveView(pluginId)) return null;
+        return (await this.pluginRegistry.getPlugin(pluginId)?.resolveLiveView?.(deviceId as DeviceId, options)) ?? null;
+      },
     };
     registerLiveViewProxy(app, liveViewDeps);
     this.opts.wsHub.registerWsUpgrade(createLiveViewWsUpgradeHandler(liveViewDeps));

@@ -33,6 +33,7 @@ import {
   isCachedJpegFrameValid,
   locateSessionElements,
   navigateSessionTarget,
+  probeWaylandScreenMatches,
   restartScreencastAfterResize,
   setSessionCookies,
   startCdpPageScreencast,
@@ -131,7 +132,9 @@ export class ChromeCdpSession {
   private readonly pluginDataDir?: string;
   private backend: ChromeStreamBackend;
   private selkies: SelkiesWaylandHandle | null = null;
+  private legacySelkiesCleanup: (() => Promise<void>) | null = null;
   private hasControlViewer = false;
+  private hasMediaViewer = false;
   private readonly selkiesPump: SelkiesFramePump;
   private cachedFrame: CachedJpegFrame | null = null;
   private lastInputAtMs = 0;
@@ -195,8 +198,9 @@ export class ChromeCdpSession {
   }
 
   setStreamDemand(demand: { readonly hasMediaViewers: boolean; readonly hasControlViewers: boolean }): void {
-    if (this.backend !== "selkies") return;
+    this.hasMediaViewer = demand.hasMediaViewers;
     this.hasControlViewer = demand.hasControlViewers;
+    if (this.backend !== "selkies") return;
     if (demand.hasMediaViewers) this.selkiesPump.start();
     else this.selkiesPump.stop();
   }
@@ -275,9 +279,11 @@ export class ChromeCdpSession {
   }
   private async stopSelkies(): Promise<void> {
     const sk = this.selkies;
-    if (!sk) return;
+    const legacyCleanup = this.legacySelkiesCleanup;
     this.selkies = null;
-    await sk.stop().catch(() => {});
+    this.legacySelkiesCleanup = null;
+    if (sk) await sk.stop().catch(() => {});
+    if (legacyCleanup) await legacyCleanup().catch(() => {});
   }
 
   private async startInternal(timeoutMs: number): Promise<void> {
@@ -300,6 +306,7 @@ export class ChromeCdpSession {
     });
     if (!acquired) return;
     this.selkies = acquired.selkies;
+    this.legacySelkiesCleanup = acquired.legacySelkiesCleanup ?? null;
     this.setBackend(acquired.backend);
     const { procHandle, cdpPort } = acquired;
     try {
@@ -470,6 +477,7 @@ export class ChromeCdpSession {
       await this.terminateProcess(procHandle, 1_500);
       this.selkiesPump.stop();
       this.hasControlViewer = false;
+      this.hasMediaViewer = false;
       await this.stopSelkies();
       await this.writeRuntime(null).catch(() => {});
       const subs = [...this.subscribers];
@@ -525,6 +533,7 @@ export class ChromeCdpSession {
       startScreencast: () => this.startScreencast(),
       onZeroSubscribers: () => {
         this.hasControlViewer = false;
+        this.hasMediaViewer = false;
         this.selkiesPump.stop();
         void this.stopScreencast();
       },
@@ -595,12 +604,17 @@ export class ChromeCdpSession {
       const clamped = clampViewportSize(width, height);
       const target = computeScreencastSize(clamped.width, clamped.height, this.deviceScaleFactor);
       if (this.backend === "selkies" && this.selkies) {
+        if (this.hasControlViewer) {
+          this.broadcastJson({ type: "live_view_resize", width: clamped.width, height: clamped.height });
+        }
         const res = await resizeSelkiesCompositor({
           deviceId: this.record.id,
           selkies: this.selkies,
           width: clamped.width,
           height: clamped.height,
           hasControlViewer: this.hasControlViewer,
+          hasMediaViewer: this.hasMediaViewer || this.selkiesPump.isRunning,
+          confirmCompositorSize: (w, h) => probeWaylandScreenMatches(attached.client, w, h),
           generation: this.generation,
           signal: this.abortController.signal,
           logger: this.logger,
@@ -675,18 +689,33 @@ export class ChromeCdpSession {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "Chrome CDP client not connected" });
+    const snapGen = this.generation;
+    const snapUrl = this.currentUrl;
+    const snapVw = this.viewportWidth;
+    const snapVh = this.viewportHeight;
+    const snapFw = this.frameWidth;
+    const snapFh = this.frameHeight;
     return captureSessionJpegScreenshot({
       deviceId: this.record.id,
       client: attached.client,
-      viewportWidth: this.viewportWidth,
-      viewportHeight: this.viewportHeight,
-      frameWidth: this.frameWidth,
-      frameHeight: this.frameHeight,
+      viewportWidth: snapVw,
+      viewportHeight: snapVh,
+      frameWidth: snapFw,
+      frameHeight: snapFh,
       deviceScaleFactor: this.deviceScaleFactor,
       quality: this.quality,
-      generation: this.generation,
-      currentUrl: this.currentUrl,
+      generation: snapGen,
+      currentUrl: snapUrl,
       cachedFrame: this.cachedFrame,
+      getCachedFrame: () => this.cachedFrame,
+      isCurrentSessionState: () =>
+        this.isCurrentClient(attached.client) &&
+        this.generation === snapGen &&
+        this.currentUrl === snapUrl &&
+        this.viewportWidth === snapVw &&
+        this.viewportHeight === snapVh &&
+        this.frameWidth === snapFw &&
+        this.frameHeight === snapFh,
       setCachedFrame: (frame) => { this.cachedFrame = frame; },
       warn: (msg) => this.logger.warn(msg),
       signal,
@@ -824,18 +853,22 @@ export class ChromeCdpSession {
       this.abortController.abort();
       this.selkiesPump.stop();
       this.hasControlViewer = false;
+      this.hasMediaViewer = false;
       for (const w of [...this.navWaiters]) { this.navWaiters.delete(w); w.resolve(null); }
       if (pendingConnect) await withCdpTimeout(pendingConnect, 5_000, "pendingConnect").catch(() => {});
-      if (clientToFlush && processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
+      const shouldKill = Boolean(processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned"));
+      if (clientToFlush && processToHandle && shouldKill) {
         await withCdpTimeout(clientToFlush.Browser.close(), 1_500, "Browser.close").catch(() => {});
         if (processToHandle.proc) for (let i = 0; i < 15 && isChildAlive(processToHandle.proc, process.platform); i += 1) await new Promise((r) => setTimeout(r, 100));
       }
       if (stackToDispose) await stackToDispose.disposeAsync().catch(() => {});
-      if (processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
+      if (processToHandle && shouldKill) {
         await this.terminateProcess(processToHandle, 2_000);
         await this.stopSelkies();
       }
-      await this.writeRuntime(null).catch(() => {});
+      if (!processToHandle || shouldKill) {
+        await this.writeRuntime(null).catch(() => {});
+      }
     } finally {
       this.state = finishClosed(this.state);
       resolveStop();

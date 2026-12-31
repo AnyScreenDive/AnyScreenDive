@@ -97,10 +97,11 @@ export function buildChromeRuntimeSnapshot(opts: {
 
 /**
  * Resizes Selkies compositor before committing session dims.
- * - When a `mode=control` browser viewer is connected, Selkies CLI returns `"None"` because
- *   the iframe drives `setManualResolution`, so tolerate it quietly (info log only).
- * - Otherwise (AI/OSP headless mode), retry across Selkies' 3s teardown window and fail
- *   closed with HTTP 503 instead of silently desyncing OSP coordinates from Chrome.
+ * - Pure control viewer (`hasControlViewer && !hasMediaViewer`): Selkies CLI returns `"None"`
+ *   while an iframe owns WebRTC manual resolution, so tolerate it quietly.
+ * - Whenever `hasMediaViewer` is active (including mixed `control + media`) or headless AI mode:
+ *   require compositor confirmation (via Selkies CLI or Wayland screen probe) before committing
+ *   dimensions/generation, failing closed with HTTP 503 on desync.
  */
 export async function resizeSelkiesCompositor(opts: {
   readonly deviceId: string;
@@ -108,11 +109,13 @@ export async function resizeSelkiesCompositor(opts: {
   readonly width: number;
   readonly height: number;
   readonly hasControlViewer: boolean;
+  readonly hasMediaViewer?: boolean;
+  readonly confirmCompositorSize?: (width: number, height: number) => Promise<boolean>;
   readonly generation: number;
   readonly signal: AbortSignal;
   readonly logger: { info(msg: string): void };
 }): Promise<"applied" | "aborted"> {
-  if (opts.hasControlViewer) {
+  if (opts.hasControlViewer && !opts.hasMediaViewer) {
     const ok = await opts.selkies.resize(opts.width, opts.height).catch(() => false);
     if (opts.signal.aborted) return "aborted";
     if (!ok) {
@@ -123,7 +126,14 @@ export async function resizeSelkiesCompositor(opts: {
     return "applied";
   }
   const ok = await runSelkiesResizeWithRetry(
-    () => opts.selkies.resize(opts.width, opts.height),
+    async () => {
+      const cliOk = await opts.selkies.resize(opts.width, opts.height).catch(() => false);
+      if (cliOk) return true;
+      if (opts.hasControlViewer && opts.confirmCompositorSize) {
+        return opts.confirmCompositorSize(opts.width, opts.height).catch(() => false);
+      }
+      return false;
+    },
     { retryWindowMs: 4_000, backoffMs: 200, signal: opts.signal },
   );
   if (opts.signal.aborted) return "aborted";
@@ -138,11 +148,28 @@ export async function resizeSelkiesCompositor(opts: {
   return "applied";
 }
 
+export function buildLegacySelkiesCleanup(
+  deviceId: string,
+  persisted: ManagedChromeRuntime | null | undefined,
+): (() => Promise<void>) | null {
+  if (!persisted || (!persisted.selkiesPid && !persisted.xdgRuntimeDir)) return null;
+  if (!persisted.xdgRuntimeDir) return null;
+  const legacyHandle = createReattachedSelkiesHandle({
+    deviceId,
+    port: persisted.selkiesPort ?? 0,
+    pid: persisted.selkiesPid,
+    xdgRuntimeDir: persisted.xdgRuntimeDir,
+    waylandDisplay: persisted.waylandDisplay,
+  });
+  return () => legacyHandle.stop();
+}
+
 export interface AcquiredChromeRuntime {
   readonly procHandle: ManagedProcessHandle<ManagedSubprocess>;
   readonly cdpPort: number;
   readonly selkies: SelkiesWaylandHandle | null;
   readonly backend: "selkies" | "screencast";
+  readonly legacySelkiesCleanup?: (() => Promise<void>) | null;
 }
 
 export async function acquireOrLaunchChromeRuntime(opts: {
@@ -185,16 +212,23 @@ export async function acquireOrLaunchChromeRuntime(opts: {
       await reattached?.stop().catch(() => {});
       return null;
     }
+    let legacySelkiesCleanup: (() => Promise<void>) | null = null;
     if (reattached) {
       selkies = reattached;
       backend = "selkies";
-    } else if (backend === "selkies") {
-      opts.logger.warn(`Live Chrome ${opts.record.id} has no compatible Selkies session; keeping CDP screencast until restart`);
-      backend = "screencast";
+    } else {
+      legacySelkiesCleanup = buildLegacySelkiesCleanup(opts.record.id, persisted);
+      if (backend === "selkies") {
+        opts.logger.warn(`Live Chrome ${opts.record.id} has no compatible Selkies session; keeping CDP screencast until restart`);
+        backend = "screencast";
+      }
     }
     const procHandle: ManagedProcessHandle<ManagedSubprocess> = { pid: persisted.pid, proc: null, ownership: "reattached" };
     opts.onProcessProgress(procHandle, persisted.cdpPort);
-    return { procHandle, cdpPort: persisted.cdpPort, selkies, backend };
+    return { procHandle, cdpPort: persisted.cdpPort, selkies, backend, legacySelkiesCleanup };
+  }
+  if (persisted) {
+    await buildLegacySelkiesCleanup(opts.record.id, persisted)?.().catch(() => {});
   }
 
   const clean = await cleanStaleSingletonLocks(opts.record.userDataDirPath);

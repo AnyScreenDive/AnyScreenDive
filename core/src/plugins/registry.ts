@@ -161,6 +161,16 @@ export class PluginRegistry {
     return entry ? entry.manifest.features.includes(feature) : false;
   }
 
+  canServeLiveView(pluginId: string): boolean {
+    const entry = this.entries.get(pluginId as PluginId);
+    return Boolean(
+      entry &&
+        !entry.isDynamic &&
+        entry.driver.isLoopback &&
+        entry.manifest.features.includes(OSP_FEATURES.LIVE_VIEW),
+    );
+  }
+
   async getInstanceSchema(pluginId: string): Promise<InstanceConfig | null> {
     const entry = this.entries.get(pluginId as PluginId);
     if (!entry) return null;
@@ -464,10 +474,13 @@ export class PluginRegistry {
           },
         );
     });
+    const allowLiveView =
+      !meta.isDynamic && baseDriver.isLoopback && manifest.features.includes(OSP_FEATURES.LIVE_VIEW);
     const resilient = withDriverResilience(baseDriver, {
       listDevicesTimeoutMs: manifest.listDevicesTimeoutMs,
       createDeviceTimeoutMs: manifest.createDeviceTimeoutMs,
       openStreamTimeoutMs: manifest.openStreamTimeoutMs,
+      allowLiveView,
       hasActiveDevice: (deviceId) => this.opts.hasActiveDevice?.(baseDriver.pluginId, deviceId) ?? false,
       onEvictDevice: (deviceId) => this.opts.hooks?.onDeviceEvicted?.(baseDriver.pluginId, deviceId),
       onDevicesUpdated: (devices, stale) =>

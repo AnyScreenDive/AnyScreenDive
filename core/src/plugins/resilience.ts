@@ -24,6 +24,7 @@ import {
   type ToolCallResponse,
   type ToolkitSpec,
 } from "@anyscreendive/protocol";
+import { sanitizeDeviceLiveView } from "./http-provider-adapter.ts";
 import { PluginTimeoutError, type DeviceDriverPort } from "./types.ts";
 
 // Pure discriminated-union discovery state reducer
@@ -255,6 +256,7 @@ export interface DriverResiliencePolicy {
   readonly leaseTimeoutMs?: number;
   readonly screenshotTimeoutMs?: number;
   readonly openStreamTimeoutMs?: number;
+  readonly allowLiveView?: boolean;
   readonly defaultToolTimeoutMs?: number;
   readonly pollIntervalMs?: number;
   readonly toolsCacheTtlMs?: number;
@@ -443,13 +445,15 @@ export function withDriverResilience(
     if (!inFlightList) {
       const promise = (async () => {
         try {
-          const devices = await runTimed(
+          const allowLiveView = policy.allowLiveView !== false && inner.isLoopback;
+          const rawDevices = await runTimed(
             listTimeoutMs,
             undefined,
             CORE_ERROR_CODES.PLUGIN_TIMEOUT,
             `listDevices(${inner.pluginId})`,
             (signal) => inner.listDevices({ signal }),
           );
+          const devices = rawDevices.map((d) => sanitizeDeviceLiveView(d, inner.pluginId, allowLiveView));
           const { nextState, effects } = reduceDiscoveryState(discoveryState, {
             type: "poll_succeeded",
             devices,
@@ -548,15 +552,16 @@ export function withDriverResilience(
     },
 
     createDevice: inner.createDevice
-      ? (config: Record<string, unknown>, options?: OspCallOptions) => {
+      ? async (config: Record<string, unknown>, options?: OspCallOptions) => {
           const timeoutMs = options?.timeoutMs ?? createDeviceTimeoutMs;
-          return runTimed(
+          const created = await runTimed(
             timeoutMs,
             options?.signal,
             CORE_ERROR_CODES.PLUGIN_TIMEOUT,
             `createDevice(${inner.pluginId})`,
             (signal) => inner.createDevice!(config, { signal, timeoutMs }),
           );
+          return sanitizeDeviceLiveView(created, inner.pluginId, policy.allowLiveView !== false && inner.isLoopback);
         }
       : undefined,
 
@@ -707,16 +712,17 @@ export function withDriverResilience(
       );
     },
 
-    resolveLiveView: inner.resolveLiveView
-      ? (deviceId, options) =>
-          runTimed(
-            options?.ensureStarted ? OSP_TIMEOUTS_MS.LIVE_VIEW_RESOLVE : manifestTimeoutMs,
-            options?.signal,
-            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
-            `resolveLiveView(${inner.pluginId}:${deviceId})`,
-            (signal) => inner.resolveLiveView!(deviceId, { ...options, signal }),
-          )
-      : undefined,
+    resolveLiveView:
+      policy.allowLiveView !== false && inner.isLoopback && inner.resolveLiveView
+        ? (deviceId, options) =>
+            runTimed(
+              options?.ensureStarted ? OSP_TIMEOUTS_MS.LIVE_VIEW_RESOLVE : manifestTimeoutMs,
+              options?.signal,
+              CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+              `resolveLiveView(${inner.pluginId}:${deviceId})`,
+              (signal) => inner.resolveLiveView!(deviceId, { ...options, signal }),
+            )
+        : undefined,
 
     getLoopbackDebugEndpoint:
       inner.isLoopback && inner.getLoopbackDebugEndpoint

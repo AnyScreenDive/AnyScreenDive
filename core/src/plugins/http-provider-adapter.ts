@@ -9,6 +9,7 @@ import {
   DeviceListResponseSchema,
   DeviceScreenshotResponseSchema,
   DeviceToolsResponseSchema,
+  OSP_FEATURES,
   OSP_TIMEOUTS_MS,
   OSP_VERSION,
   OspImportProfilesResponseSchema,
@@ -76,6 +77,29 @@ function jitteredBackoffMs(attempt: number): number {
   return Math.round(base * jitter);
 }
 
+export function canonicalLiveViewPath(pluginId: string, deviceId: string): string {
+  return `/stream/live/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}/`;
+}
+
+export function sanitizeDeviceLiveView(
+  device: DeviceDTO,
+  pluginId: PluginId,
+  canServeLiveView: boolean,
+): DeviceDTO {
+  const withPlugin: DeviceDTO = { ...device, pluginId: device.pluginId ?? pluginId };
+  if (!withPlugin.liveView) return withPlugin;
+  const expected = canonicalLiveViewPath(pluginId, withPlugin.id);
+  const rawPath = withPlugin.liveView.path.trim();
+  if (!canServeLiveView || (rawPath !== expected && rawPath !== expected.slice(0, -1))) {
+    const { liveView: _stripped, ...rest } = withPlugin;
+    return rest;
+  }
+  return {
+    ...withPlugin,
+    liveView: { ...withPlugin.liveView, path: expected },
+  };
+}
+
 /**
  * Shared OSP v1 HTTP/WebSocket driver adapter used identically by both
  * `spawn-provider` children and external `http-provider` services.
@@ -89,6 +113,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   private readonly logger?: CoreLogger;
   private readonly agent: Agent;
   private readonly activeSessions = new Map<OspStreamSession, OspStreamSink>();
+  private supportsLiveView: boolean | null = null;
 
   constructor(opts: HttpOspPluginAdapterOptions) {
     this.pluginId = opts.pluginId;
@@ -169,6 +194,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       method,
       headers: this.authHeaders(body !== undefined ? { "Content-Type": "application/json" } : undefined),
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      redirect: "manual",
       signal: options?.signal,
       dispatcher: this.agent,
     };
@@ -178,6 +204,15 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       resp = await undiciFetch(url, init);
     } catch (err) {
       this.wrapTransportError(method, pathSuffix, err, options?.signal);
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      void resp.body?.cancel().catch(() => {});
+      throw new OspHttpError({
+        status: 502,
+        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+        message: `OSP provider ${this.pluginId} returned disallowed HTTP redirect (${resp.status}) for ${method} ${pathSuffix}`,
+        outcomeUnknown: method !== "GET" && method !== "HEAD",
+      });
     }
     try {
       text = await resp.text();
@@ -241,6 +276,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         message: `Manifest pluginId '${manifest.pluginId}' does not match expected '${this.pluginId}'`,
       });
     }
+    this.supportsLiveView = manifest.features.includes(OSP_FEATURES.LIVE_VIEW);
     return manifest;
   }
 
@@ -258,11 +294,15 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     return (await this.getManifest(options)).instanceConfigSchema ?? null;
   }
 
+  private canServeLiveView(): boolean {
+    return this.isLoopback && this.supportsLiveView !== false;
+  }
+
   async resolveLiveView(
     deviceId: DeviceId,
     options?: OspResolveLiveViewOptions,
   ): Promise<OspLiveViewEndpoint | null> {
-    if (!this.isLoopback) return null;
+    if (!this.canServeLiveView()) return null;
     const ensure = options?.ensureStarted ? "1" : "0";
     const res = await this.requestJsonWithStatus(
       "GET",
@@ -272,15 +312,23 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       [404, 405, 501],
     );
     if (!res.ok || res.parsed === null) return null;
-    return OspLiveViewEndpointSchema.parse(res.parsed);
+    const endpoint = OspLiveViewEndpointSchema.parse(res.parsed);
+    if (endpoint.state === "ready" && (!endpoint.upstreamOrigin || !isLoopbackUrl(endpoint.upstreamOrigin))) {
+      throw new OspHttpError({
+        status: 502,
+        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+        message: `OSP provider ${this.pluginId} returned non-loopback live-view upstreamOrigin`,
+      });
+    }
+    return endpoint;
   }
 
   async listDevices(options?: OspCallOptions): Promise<DeviceDTO[]> {
     const raw = await this.requestJson("GET", "devices", undefined, options);
-    return DeviceListResponseSchema.parse(raw).devices.map((d) => ({
-      ...d,
-      pluginId: d.pluginId ?? this.pluginId,
-    }));
+    const canServe = this.canServeLiveView();
+    return DeviceListResponseSchema.parse(raw).devices.map((d) =>
+      sanitizeDeviceLiveView(d, this.pluginId, canServe),
+    );
   }
 
   async lease(
@@ -330,7 +378,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     // HTTP 200/201/202 are all accepted (202 = asynchronous provisioning).
     const res = await this.requestJsonWithStatus("POST", "devices", config, { ...options, signal });
     const created = CreateDeviceResponseSchema.parse(res.parsed).device;
-    return { ...created, pluginId: created.pluginId ?? this.pluginId };
+    return sanitizeDeviceLiveView(created, this.pluginId, this.canServeLiveView());
   }
 
   async deleteDevice(deviceId: DeviceId, options?: OspCallOptions): Promise<void> {
@@ -605,6 +653,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
 
     let resolveInitial: (() => void) | null = null;
     let rejectInitial: ((err: Error) => void) | null = null;
+    let latestStreamModeMessage: string | null = null;
     const initialOpenPromise = new Promise<void>((resolve, reject) => {
       resolveInitial = resolve;
       rejectInitial = reject;
@@ -619,6 +668,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       ws = socket;
 
       socket.on("open", () => {
+        const isReconnect = initialOpened;
         missedPongs = 0;
         reconnectAttempt = 0;
         if (!initialOpened) {
@@ -627,6 +677,14 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
           resolveInitial?.();
           resolveInitial = null;
           rejectInitial = null;
+        }
+        if (isReconnect && latestStreamModeMessage && ws === socket && socket.readyState === WebSocket.OPEN) {
+          try {
+            socket.send(latestStreamModeMessage);
+          } catch {
+            socket.terminate();
+            return;
+          }
         }
         pingTimer = setInterval(() => {
           if (socket.readyState !== WebSocket.OPEN) return;
@@ -797,7 +855,11 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         safeWsSend(packet, true);
       },
       handleControl: (message) => {
-        safeWsSend(JSON.stringify(message));
+        const serialized = JSON.stringify(message);
+        if (message.type === "set_stream_mode") {
+          latestStreamModeMessage = serialized;
+        }
+        safeWsSend(serialized);
       },
       requestKeyframe: () => {
         safeWsSend(JSON.stringify({ type: "request_keyframe" }));

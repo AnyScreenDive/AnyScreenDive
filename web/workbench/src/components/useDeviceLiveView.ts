@@ -70,6 +70,7 @@ export interface UseDeviceLiveViewOptions {
   readonly liveViewPath: string | null;
   readonly declaredState: string | null;
   readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
+  readonly onLiveViewResize?: (width: number, height: number) => void;
   readonly onRefreshDevices?: () => void;
 }
 
@@ -95,6 +96,8 @@ export function useDeviceLiveView(opts: UseDeviceLiveViewOptions): UseDeviceLive
   const cueSeqRef = useRef(0);
   const onGenRef = useRef(opts.onGeneration);
   onGenRef.current = opts.onGeneration;
+  const onResizeRef = useRef(opts.onLiveViewResize);
+  onResizeRef.current = opts.onLiveViewResize;
   const onRefreshRef = useRef(opts.onRefreshDevices);
   onRefreshRef.current = opts.onRefreshDevices;
 
@@ -207,6 +210,12 @@ export function useDeviceLiveView(opts: UseDeviceLiveViewOptions): UseDeviceLive
                 ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
               },
             );
+          } else if (
+            msg.type === "live_view_resize" &&
+            typeof msg.width === "number" &&
+            typeof msg.height === "number"
+          ) {
+            onResizeRef.current?.(msg.width, msg.height);
           } else if (
             msg.type === "visual_cue" &&
             (msg.kind === "tap" || msg.kind === "swipe") &&

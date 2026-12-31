@@ -9,7 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { execa } from "execa";
 import { Hono } from "hono";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { APP_CONTROL_TOKEN_HEADER, OSP_FEATURES, parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
 import { DeviceStreamHub } from "../src/media/stream-hub.ts";
 import {
@@ -19,7 +19,7 @@ import {
   toSafeWsCloseCode,
   validateLoopbackUpstreamOrigin,
 } from "../src/server/live-view-proxy.ts";
-import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
+import { HttpOspPluginAdapter, sanitizeDeviceLiveView } from "../src/plugins/http-provider-adapter.ts";
 import {
   rewriteDevToolsHtml,
   rewriteDevToolsJsonPayload,
@@ -609,4 +609,188 @@ test("DeviceStreamHub reports orthogonal hasMediaViewers and hasControlViewers d
       { mode: "control", media: false, control: false },
     ],
   );
+});
+
+test("live-view proxy enforces isPluginAllowed & redirect bounds, adapter strips unservable liveView & rejects 3xx, and WS reconnect replays stream mode", async () => {
+  // 1. sanitizeDeviceLiveView strips non-loopback or non-canonical paths and normalizes canonical path.
+  const baseDevice = {
+    id: parseDeviceId("d1"),
+    pluginId: parsePluginId("remote-chrome"),
+    name: "Remote Browser",
+    platform: "web",
+    state: "available" as const,
+    capabilities: { platform: "web", codecs: ["jpeg" as const], inputs: ["mouse" as const], nativeWidth: 1920, nativeHeight: 1080 },
+  };
+  assert.equal(
+    sanitizeDeviceLiveView(
+      { ...baseDevice, liveView: { path: "/stream/live/remote-chrome/d1/", state: "ready" } },
+      parsePluginId("remote-chrome"),
+      false,
+    ).liveView,
+    undefined,
+  );
+  assert.equal(
+    sanitizeDeviceLiveView(
+      { ...baseDevice, liveView: { path: "/stream/selkies/d1/", state: "ready" } },
+      parsePluginId("remote-chrome"),
+      true,
+    ).liveView,
+    undefined,
+  );
+  assert.equal(
+    sanitizeDeviceLiveView(
+      { ...baseDevice, liveView: { path: "/stream/live/remote-chrome/d1", state: "ready" } },
+      parsePluginId("remote-chrome"),
+      true,
+    ).liveView?.path,
+    "/stream/live/remote-chrome/d1/",
+  );
+
+  // 2. Non-loopback HttpOspPluginAdapter strips device.liveView from listDevices; loopback adapter rejects 302 redirect on resolveLiveView.
+  let redirectFollowed = false;
+  const providerServer = http.createServer((req, res) => {
+    if (req.url === "/devices") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          devices: [
+            {
+              ...baseDevice,
+              liveView: { path: "/stream/live/remote-chrome/d1/", state: "ready" },
+            },
+            {
+              ...baseDevice,
+              id: "d2",
+              liveView: { path: "https://evil.example/frame", state: "ready" },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/devices/d1/live-view")) {
+      res.writeHead(302, { Location: "/redirect-target" });
+      res.end();
+      return;
+    }
+    if (req.url === "/redirect-target") {
+      redirectFollowed = true;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ state: "ready", upstreamOrigin: "http://127.0.0.1:9999" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const providerWss = new WebSocketServer({ server: providerServer, path: "/devices/d1/stream" });
+  const receivedPerConn: string[][] = [];
+  providerWss.on("connection", (ws) => {
+    const bucket: string[] = [];
+    receivedPerConn.push(bucket);
+    ws.on("message", (raw) => bucket.push(raw.toString()));
+  });
+  await new Promise<void>((r) => providerServer.listen(0, "127.0.0.1", r));
+  const providerPort = (providerServer.address() as { port: number }).port;
+
+  const loopbackAdapter = new HttpOspPluginAdapter({
+    pluginId: parsePluginId("remote-chrome"),
+    providerKind: "http-provider",
+    baseUrl: `http://127.0.0.1:${providerPort}`,
+  });
+  const remoteAdapter = new HttpOspPluginAdapter({
+    pluginId: parsePluginId("remote-chrome"),
+    providerKind: "http-provider",
+    baseUrl: "http://198.51.100.10:19999",
+  });
+  assert.equal(await remoteAdapter.resolveLiveView(parseDeviceId("d1")), null);
+
+  try {
+    const listed = await loopbackAdapter.listDevices();
+    assert.equal(listed[0]?.liveView?.path, "/stream/live/remote-chrome/d1/");
+    assert.equal(listed[1]?.liveView, undefined);
+
+    await assert.rejects(() => loopbackAdapter.resolveLiveView(parseDeviceId("d1"), { ensureStarted: true }), /redirect/i);
+    assert.equal(redirectFollowed, false);
+
+    // 3. Upstream WS reconnect replays latest set_stream_mode demand automatically.
+    const streamSession = await loopbackAdapter.openStream(parseDeviceId("d1"), {
+      sendBinary() {},
+      sendJson() {},
+      close() {},
+    });
+    await streamSession.handleControl!({
+      type: "set_stream_mode",
+      mode: "media",
+      hasMediaViewers: true,
+      hasControlViewers: true,
+    });
+    const waitMsg = async (connIdx: number) => {
+      const deadline = Date.now() + 4_000;
+      while ((receivedPerConn[connIdx]?.length ?? 0) === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+    };
+    await waitMsg(0);
+    assert.equal(JSON.parse(receivedPerConn[0]![0]!).hasMediaViewers, true);
+    assert.equal(JSON.parse(receivedPerConn[0]![0]!).hasControlViewers, true);
+
+    // Drop first upstream socket to trigger adapter reconnect.
+    for (const client of providerWss.clients) client.close(1012, "restart");
+    await waitMsg(1);
+    const replayed = JSON.parse(receivedPerConn[1]![0]!);
+    assert.equal(replayed.type, "set_stream_mode");
+    assert.equal(replayed.hasMediaViewers, true);
+    assert.equal(replayed.hasControlViewers, true);
+    await streamSession.close();
+  } finally {
+    await remoteAdapter.stop();
+    await loopbackAdapter.stop();
+    await new Promise<void>((r) => providerWss.close(() => providerServer.close(() => r())));
+  }
+
+  // 4. Live-view proxy enforces isPluginAllowed and blocks off-origin 302 redirects while rewriting in-scope redirects.
+  const redirUpstream = http.createServer((req, res) => {
+    if (req.url === "/stream/live/chrome-cdp/c1/evil") {
+      res.writeHead(302, { Location: "https://evil.example/phish" });
+      res.end();
+      return;
+    }
+    if (req.url === "/stream/live/chrome-cdp/c1/local") {
+      res.writeHead(302, { Location: "/stream/live/chrome-cdp/c1/app/index.html?ok=1" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("ok");
+  });
+  await new Promise<void>((r) => redirUpstream.listen(0, "127.0.0.1", r));
+  const redirPort = (redirUpstream.address() as { port: number }).port;
+  try {
+    let resolverCalls = 0;
+    const app = new Hono();
+    registerLiveViewProxy(app, {
+      isPluginAllowed: (pid) => pid === "chrome-cdp",
+      resolveLiveView: async () => {
+        resolverCalls += 1;
+        return {
+          state: "ready",
+          upstreamOrigin: `http://127.0.0.1:${redirPort}`,
+          basePath: "/stream/live/chrome-cdp/c1",
+        };
+      },
+    });
+    const denied = await app.request("http://localhost/stream/live/untrusted-plugin/c1/");
+    assert.equal(denied.status, 404);
+    assert.equal(resolverCalls, 0);
+
+    const evilRedir = await app.request("http://localhost/stream/live/chrome-cdp/c1/evil");
+    assert.equal(evilRedir.status, 502);
+
+    const safeRedir = await app.request("http://localhost/stream/live/chrome-cdp/c1/local");
+    assert.equal(safeRedir.status, 302);
+    assert.equal(safeRedir.headers.get("location"), "/stream/live/chrome-cdp/c1/app/index.html?ok=1");
+    assert.equal(safeRedir.headers.get("content-security-policy"), "frame-ancestors 'self'");
+  } finally {
+    await new Promise<void>((r) => redirUpstream.close(() => r()));
+  }
 });
