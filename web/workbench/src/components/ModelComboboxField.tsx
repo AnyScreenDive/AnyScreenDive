@@ -25,6 +25,17 @@ interface MenuPlacement {
   readonly top?: number;
   readonly bottom?: number;
   readonly maxHeight: number;
+  readonly openUpward: boolean;
+}
+
+function findScrollParent(el: HTMLElement | null): HTMLElement | null {
+  let cur = el?.parentElement ?? null;
+  while (cur && cur !== document.body) {
+    const oy = window.getComputedStyle(cur).overflowY;
+    if (oy === "auto" || oy === "scroll") return cur;
+    cur = cur.parentElement;
+  }
+  return null;
 }
 
 function computeMenuPlacement(anchor: HTMLElement, container: HTMLElement): MenuPlacement {
@@ -33,27 +44,31 @@ function computeMenuPlacement(anchor: HTMLElement, container: HTMLElement): Menu
   const cRect = isBody
     ? { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }
     : container.getBoundingClientRect();
+  const scrollParent = isBody ? null : findScrollParent(anchor);
+  const sRect = scrollParent ? scrollParent.getBoundingClientRect() : cRect;
   const margin = 8;
-  const gap = 4;
-  // When inside a dialog, clamp against the dialog bounds so the list never slips behind the footer or border.
-  const boundsTop = Math.max(margin, cRect.top + margin);
-  const boundsBottom = Math.min(window.innerHeight - margin, cRect.bottom - margin);
+  const gap = 5;
+  // Clamp against the inner scroll body (excluding dialog header/footer) so menus never overlap buttons.
+  const boundsTop = Math.max(margin, sRect.top + margin);
+  const boundsBottom = Math.min(window.innerHeight - margin, sRect.bottom - margin);
   const spaceBelow = Math.max(0, boundsBottom - rect.bottom - gap);
   const spaceAbove = Math.max(0, rect.top - boundsTop - gap);
-  const openUpward = spaceBelow < 210 && spaceAbove > spaceBelow;
+  const openUpward = spaceBelow < 185 && spaceAbove > spaceBelow;
   if (openUpward) {
     return {
       left: rect.left - cRect.left,
       width: rect.width,
       bottom: cRect.bottom - rect.top + gap,
-      maxHeight: Math.min(240, Math.max(120, spaceAbove)),
+      maxHeight: Math.min(200, Math.max(96, spaceAbove)),
+      openUpward: true,
     };
   }
   return {
     left: rect.left - cRect.left,
     width: rect.width,
     top: rect.bottom - cRect.top + gap,
-    maxHeight: Math.min(240, Math.max(120, spaceBelow)),
+    maxHeight: Math.min(200, Math.max(96, spaceBelow)),
+    openUpward: false,
   };
 }
 
@@ -73,7 +88,7 @@ export function ModelComboboxField({
 }: ModelComboboxFieldProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement>(null);
-  const inputWrapRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<MenuPlacement | null>(null);
@@ -86,7 +101,7 @@ export function ModelComboboxField({
   }, [models, value]);
 
   const updatePlacement = useCallback(() => {
-    const el = inputWrapRef.current;
+    const el = inputRef.current;
     if (!el) return;
     const container = (rootRef.current?.closest('[role="dialog"]') as HTMLElement | null) ?? document.body;
     setPlacement(computeMenuPlacement(el, container));
@@ -95,7 +110,9 @@ export function ModelComboboxField({
   useLayoutEffect(() => {
     if (!open || filtered.length === 0) return;
     updatePlacement();
-  }, [open, filtered.length, updatePlacement]);
+    const raf = requestAnimationFrame(updatePlacement);
+    return () => cancelAnimationFrame(raf);
+  }, [open, filtered.length, value, updatePlacement]);
 
   useEffect(() => {
     if (!open) return;
@@ -104,17 +121,32 @@ export function ModelComboboxField({
       if (rootRef.current?.contains(target) || menuRef.current?.contains(target)) return;
       setOpen(false);
     };
+    // Capture phase stops Escape from dismissing an enclosing dialog while closing the list.
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
     };
     const onReposition = () => updatePlacement();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(onReposition) : null;
+    const dialogEl = rootRef.current?.closest('[role="dialog"]');
+    const scrollEl = findScrollParent(inputRef.current);
+    const cardEl = rootRef.current?.closest(".wb-llm-group-card");
+    if (ro) {
+      if (dialogEl) ro.observe(dialogEl);
+      if (scrollEl) ro.observe(scrollEl);
+      if (cardEl) ro.observe(cardEl);
+      if (inputRef.current) ro.observe(inputRef.current);
+    }
     window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("resize", onReposition);
     window.addEventListener("scroll", onReposition, true);
     return () => {
+      ro?.disconnect();
       window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", onReposition);
       window.removeEventListener("scroll", onReposition, true);
     };
@@ -127,8 +159,9 @@ export function ModelComboboxField({
 
   return (
     <div ref={rootRef} className={`flex flex-col gap-1 min-w-0 relative ${className}`}>
-      <div ref={inputWrapRef} className="flex items-center gap-1.5 min-w-0">
+      <div className="flex items-center gap-1.5 min-w-0">
         <input
+          ref={inputRef}
           type="text"
           role="combobox"
           aria-expanded={open && filtered.length > 0}
@@ -181,6 +214,7 @@ export function ModelComboboxField({
             ref={menuRef}
             role="listbox"
             data-testid={menuTestId}
+            data-side={placement.openUpward ? "top" : "bottom"}
             className="wb-combobox-menu wb-scroll-hidden"
             style={{
               left: `${placement.left}px`,

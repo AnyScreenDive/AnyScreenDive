@@ -314,16 +314,16 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
               </button>
             </div>
 
-            <div className="px-6 py-4 overflow-y-auto flex-1 flex flex-col gap-3.5">
+            <div className="px-5 sm:px-6 py-4 overflow-y-auto wb-scroll-hidden flex-1 flex flex-col gap-3.5">
               {/* Pi Card */}
               <div className="wb-llm-group-card">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-wb-text tracking-[-0.01em]">{t("llm.piCardTitle")}</div>
-                    <div className="text-[11.5px] text-wb-muted">{t("llm.piCardHint")}</div>
+                    <div className="text-[11.5px] text-wb-muted mt-0.5 leading-snug">{t("llm.piCardHint")}</div>
                   </div>
                   <MacSelect
-                    style={{ width: 168 }}
+                    className="w-full sm:w-[168px] shrink-0"
                     ariaLabel={t("llm.protocolLabel")}
                     value={piProvider}
                     onValueChange={(v) => {
@@ -399,31 +399,31 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
 
               {/* Skydive Card */}
               <div className="wb-llm-group-card">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[13px] font-semibold text-wb-text tracking-[-0.01em]">
+                <div className="flex flex-col gap-1">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[13px] font-semibold text-wb-text tracking-[-0.01em] whitespace-nowrap">
                       <Eye size={13.5} className="text-wb-accent shrink-0" />
                       <span>{t("llm.skydiveCardTitle")}</span>
                     </div>
-                    <div className="text-[11.5px] text-wb-muted mt-0.5">{t("llm.skydiveCardHint")}</div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[11.5px] text-wb-muted whitespace-nowrap">{t("llm.shareEndpointLabel")}</span>
+                      <MacSwitch
+                        checked={shareWithPi}
+                        onCheckedChange={(checked) => {
+                          setShareWithPi(checked);
+                          setSkyResult(null);
+                          setProbeFailed(false);
+                          setSkyFetchFailed(false);
+                        }}
+                        ariaLabel={t("llm.shareEndpointLabel")}
+                      />
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0 pt-0.5">
-                    <span className="text-[11.5px] text-wb-muted whitespace-nowrap">{t("llm.shareEndpointLabel")}</span>
-                    <MacSwitch
-                      checked={shareWithPi}
-                      onCheckedChange={(checked) => {
-                        setShareWithPi(checked);
-                        setSkyResult(null);
-                        setProbeFailed(false);
-                        setSkyFetchFailed(false);
-                      }}
-                      ariaLabel={t("llm.shareEndpointLabel")}
-                    />
-                  </div>
+                  <div className="text-[11.5px] text-wb-muted leading-snug">{t("llm.skydiveCardHint")}</div>
                 </div>
 
                 {!shareWithPi && (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-[152px_minmax(0,1fr)_minmax(0,1fr)] gap-3">
                     <div className="flex flex-col gap-1 min-w-0">
                       <span className="text-[11px] font-medium text-wb-muted">{t("llm.protocolLabel")}</span>
                       <MacSelect

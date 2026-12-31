@@ -445,7 +445,7 @@ export function SettingsView({
                   title={t("llm.protocolLabel")}
                   right={
                     <MacSelect
-                      style={{ width: 200 }}
+                      style={{ width: 280 }}
                       ariaLabel={t("llm.protocolLabel")}
                       value={provider}
                       onValueChange={(v) => {
@@ -490,7 +490,7 @@ export function SettingsView({
                     <input
                       type="password"
                       autoComplete="new-password"
-                      className="wb-input wb-mono !w-[220px]"
+                      className="wb-input wb-mono !w-[280px]"
                       placeholder={hasDefaultApiKey ? "••••••••" : keyOptional ? "" : "sk-..."}
                       value={apiKeyDraft}
                       onChange={(e) => { setApiKeyDraft(e.target.value); setPiTestResult(null); }}
@@ -522,7 +522,7 @@ export function SettingsView({
                   title={t("settings.piThinkingLevel")}
                   right={
                     <MacSelect
-                      style={{ width: 150 }}
+                      style={{ width: 280 }}
                       ariaLabel={t("settings.piThinkingLevel")}
                       value={piThinkingLevel}
                       onValueChange={(v) => { setPiThinkingLevel(v); setDirty(true); }}
@@ -594,7 +594,7 @@ export function SettingsView({
                       title={t("llm.protocolLabel")}
                       right={
                         <MacSelect
-                          style={{ width: 200 }}
+                          style={{ width: 280 }}
                           ariaLabel={t("llm.protocolLabel")}
                           value={skydiveProvider}
                           onValueChange={(v) => {
@@ -616,7 +616,7 @@ export function SettingsView({
                       right={
                         <input
                           type="url"
-                          className="wb-input wb-mono !w-[260px]"
+                          className="wb-input wb-mono !w-[280px]"
                           placeholder={baseUrl || "https://api.deepseek.com/v1"}
                           value={skydiveBaseUrl}
                           onChange={(e) => { setSkydiveBaseUrl(e.target.value); setSkyTestResult(null); }}
@@ -637,7 +637,7 @@ export function SettingsView({
                         <input
                           type="password"
                           autoComplete="new-password"
-                          className="wb-input wb-mono !w-[220px]"
+                          className="wb-input wb-mono !w-[280px]"
                           placeholder={hasSkydiveApiKey ? "••••••••" : effectiveSkyProvider === "ollama" ? "" : "sk-..."}
                           value={skydiveApiKeyDraft}
                           onChange={(e) => { setSkydiveApiKeyDraft(e.target.value); setSkyTestResult(null); }}
