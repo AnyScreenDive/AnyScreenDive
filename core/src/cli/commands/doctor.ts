@@ -249,7 +249,7 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
   const hasKeyEnv = Boolean(def?.apiKeyEnv && ctx.env[def.apiKeyEnv]?.trim());
   const hasInlineKey = Boolean(def?.apiKey?.trim());
   const safeBaseUrl = def?.baseUrl?.trim() ? stripUrlUserinfo(def.baseUrl.trim()) : "";
-  const llmOk = Boolean(safeBaseUrl && (hasInlineKey || hasKeyEnv || def?.provider === "ollama"));
+  const llmOk = Boolean(safeBaseUrl && def?.model?.trim() && (hasInlineKey || hasKeyEnv || def?.provider === "ollama"));
   checks.push({
     id: "llm",
     ok: llmOk,

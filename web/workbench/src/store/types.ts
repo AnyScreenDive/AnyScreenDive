@@ -81,7 +81,7 @@ export interface ToolInvocationResultDTO {
 }
 
 export interface LlmEndpointViewDTO {
-  readonly provider?: "openai-compatible" | "anthropic" | "deepseek" | "ollama" | string;
+  readonly provider?: "openai-compatible" | "openai-responses" | "anthropic" | "deepseek" | "ollama" | string;
   readonly baseUrl?: string;
   readonly model?: string;
   readonly apiKeyEnv?: string;
@@ -95,17 +95,68 @@ export interface LlmModelConfigDTO {
   readonly pi?: LlmEndpointViewDTO & { readonly thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" };
   readonly skydive?: LlmEndpointViewDTO & { readonly dialect?: "deepseek" | "qwen4" };
   // Convenience flat fallback if a server returns flattened fields
-  readonly provider?: "openai-compatible" | "anthropic" | "deepseek" | "ollama" | string;
+  readonly provider?: "openai-compatible" | "openai-responses" | "anthropic" | "deepseek" | "ollama" | string;
   readonly baseUrl?: string;
   readonly hasApiKey?: boolean;
   readonly keyOptional?: boolean;
   readonly statefulKvCache?: boolean;
   readonly piModel?: string;
   readonly piThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+  readonly piConfigured?: boolean;
   readonly skydiveModel?: string;
   readonly skydiveBaseUrl?: string;
   readonly hasSkydiveApiKey?: boolean;
   readonly skydiveDialect?: "deepseek" | "qwen4";
+  readonly skydiveConfigured?: boolean;
+  readonly configured?: boolean;
+}
+
+export type LlmProbeErrorCode =
+  | "MISSING_KEY"
+  | "UNREACHABLE"
+  | "AUTH_FAILED"
+  | "MODEL_NOT_FOUND"
+  | "VISION_UNSUPPORTED"
+  | "QUOTA_EXCEEDED"
+  | "BAD_REQUEST"
+  | "TIMEOUT"
+  | "UNKNOWN";
+
+export interface LlmHealthTargetDTO {
+  readonly configured: boolean;
+  readonly status: "ok" | "unconfigured" | "unreachable" | "error";
+  readonly host: string;
+  readonly latencyMs: number;
+  readonly code?: string;
+  readonly message?: string;
+}
+
+export interface LlmHealthDTO {
+  readonly configured: boolean;
+  readonly pi: LlmHealthTargetDTO;
+  readonly skydive: LlmHealthTargetDTO;
+}
+
+export interface LlmEndpointDraftDTO {
+  readonly provider?: string;
+  readonly baseUrl?: string;
+  readonly model?: string;
+  readonly apiKey?: string | null;
+  readonly apiKeyEnv?: string | null;
+}
+
+export interface LlmTestTargetDTO {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly errorCode?: LlmProbeErrorCode;
+  readonly detail: string;
+  readonly visionChecked?: boolean;
+}
+
+export interface LlmTestResponseDTO {
+  readonly ok: boolean;
+  readonly pi?: LlmTestTargetDTO;
+  readonly skydive?: LlmTestTargetDTO;
 }
 
 export interface StorageQuotaDTO {

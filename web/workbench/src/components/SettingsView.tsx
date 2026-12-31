@@ -1,36 +1,38 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { Languages, Monitor, Moon, Sun } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Languages, Loader2, Monitor, Moon, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { SupportedLocale } from "../i18n/index.ts";
 import { buildSetupGuideUrl, buildTrustInstallCommand, detectClientOs } from "../lib/certSetup.ts";
+import {
+  formatProbeError,
+  inferSkydiveDialect,
+  isAdaptedSkydiveModel,
+  mapPiProviderForSkydive,
+  PI_PROVIDER_OPTIONS,
+  PI_RECOMMENDED_PRESETS,
+  SKYDIVE_PROVIDER_OPTIONS,
+  SKYDIVE_RECOMMENDED_PRESETS,
+  type PiProviderKind,
+  type SkydiveDialectKind,
+  type SkydiveProviderKind,
+} from "../lib/llmCatalog.ts";
 import { coreApi, ApiError } from "../store/apiClient.ts";
+import type { LlmTestTargetDTO } from "../store/types.ts";
 import { useWorkbenchStore, type ThemePreference } from "../store/workbenchStore.ts";
 import { LiveStatusDot } from "./OrbLogo.tsx";
 import { MacSegmentedControl, MacSelect, MacSwitch } from "./ui/MacPrimitives.tsx";
 
-const PROVIDER_PRESETS = {
-  "openai-compatible": { baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", visionModel: "gpt-4.1", dialect: "qwen4" },
-  anthropic: { baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-5", visionModel: "claude-sonnet-4-5", dialect: "qwen4" },
-  deepseek: { baseUrl: "https://api.deepseek.com", model: "deepseek-chat", visionModel: "deepseek-chat", dialect: "deepseek" },
-  ollama: { baseUrl: "http://localhost:11434/v1", model: "qwen3", visionModel: "qwen3-vl", dialect: "qwen4" },
-} as const;
-
-const providerPreset = (provider: string) =>
-  Object.hasOwn(PROVIDER_PRESETS, provider)
-    ? PROVIDER_PRESETS[provider as keyof typeof PROVIDER_PRESETS]
-    : PROVIDER_PRESETS["openai-compatible"];
-
 const fmtBytes = (b?: number) =>
   !b || !Number.isFinite(b) || b <= 0 ? "0 MB" : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
 
-function Section({ id, title, extra, children }: { readonly id: string; readonly title: string; readonly extra?: ReactNode; readonly children: ReactNode }) {
+function Section({ id, title, extra, highlighted = false, children }: { readonly id: string; readonly title: string; readonly extra?: ReactNode; readonly highlighted?: boolean; readonly children: ReactNode }) {
   return (
     <section id={id} className="scroll-mt-4">
       <div className="wb-section-head">
         <h2 className="wb-section-title">{title}</h2>
         {extra && <div className="ml-auto flex items-center gap-1.5">{extra}</div>}
       </div>
-      <div className="wb-card">{children}</div>
+      <div className={`wb-card${highlighted ? " is-highlighted" : ""}`}>{children}</div>
     </section>
   );
 }
@@ -74,23 +76,38 @@ export function SettingsView({
   const {
     capabilities, wsConnected, settings, storage, themePref, language,
     tlsEnabled, tlsTier, caAvailable, passwordConfigured, setupRequired,
-    setThemePref, setLanguage, refreshSettingsAndStorage, hydrateInitial, addToast,
+    settingsFocusRequest, clearSettingsFocusRequest,
+    setThemePref, setLanguage, refreshSettingsAndStorage, refreshLlmHealth, hydrateInitial, addToast,
   } = useWorkbenchStore();
+  const isZh = language === "zh-CN";
   const showCertTrustRow = tlsTier === "local-ca" && caAvailable;
   const showSecuritySection = tlsEnabled || passwordConfigured || setupRequired || showCertTrustRow;
 
-  const [provider, setProvider] = useState("openai-compatible");
+  const [provider, setProvider] = useState<PiProviderKind>("openai-compatible");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [statefulKvCache, setStatefulKvCache] = useState(false);
   const [piModel, setPiModel] = useState("");
   const [piThinkingLevel, setPiThinkingLevel] = useState("high");
+  const [shareSkydive, setShareSkydive] = useState(true);
+  const [skydiveProvider, setSkydiveProvider] = useState<SkydiveProviderKind>("deepseek");
   const [skydiveModel, setSkydiveModel] = useState("");
   const [skydiveBaseUrl, setSkydiveBaseUrl] = useState("");
   const [skydiveApiKeyDraft, setSkydiveApiKeyDraft] = useState("");
-  const [dialectOverride, setDialectOverride] = useState<"deepseek" | "qwen4" | null>(null);
-  const preset = providerPreset(provider);
-  const skydiveDialect = dialectOverride ?? preset.dialect;
+  const [dialectOverride, setDialectOverride] = useState<SkydiveDialectKind | null>(null);
+  const [testingPi, setTestingPi] = useState(false);
+  const [testingSky, setTestingSky] = useState(false);
+  const [piTestResult, setPiTestResult] = useState<LlmTestTargetDTO | null>(null);
+  const [skyTestResult, setSkyTestResult] = useState<LlmTestTargetDTO | null>(null);
+  const [confirmNonAdapted, setConfirmNonAdapted] = useState(false);
+  const [highlightedSection, setHighlightedSection] = useState<string | null>(null);
+
+  const effectiveSkyProvider: SkydiveProviderKind = shareSkydive
+    ? mapPiProviderForSkydive(provider)
+    : skydiveProvider;
+  const effectiveSkyBaseUrl = shareSkydive ? baseUrl : skydiveBaseUrl;
+  const skydiveDialect = dialectOverride ?? inferSkydiveDialect(skydiveModel);
+  const skydiveAdapted = isAdaptedSkydiveModel(skydiveModel);
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState<string | null>(null);
   const [activeGroup, setActiveGroup] = useState("settings-appearance");
@@ -106,29 +123,54 @@ export function SettingsView({
   }, [refreshSettingsAndStorage]);
 
   useEffect(() => {
+    if (!settingsFocusRequest) return;
+    const { sectionId } = settingsFocusRequest;
+    setActiveGroup(sectionId);
+    setHighlightedSection(sectionId);
+    const raf = requestAnimationFrame(() => {
+      document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    const timer = window.setTimeout(() => setHighlightedSection((cur) => (cur === sectionId ? null : cur)), 1500);
+    clearSettingsFocusRequest();
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [settingsFocusRequest, clearSettingsFocusRequest]);
+
+  useEffect(() => {
     if (!settings?.llm) return;
     const llm = settings.llm;
     const def = llm.default;
     const pi = llm.pi;
     const sk = llm.skydive;
-    const configuredProvider = def?.provider ?? llm.provider ?? "openai-compatible";
+    const configuredProvider = (pi?.provider ?? def?.provider ?? llm.provider ?? "openai-compatible") as PiProviderKind;
+    const resolvedBase = pi?.baseUrl ?? def?.baseUrl ?? llm.baseUrl ?? "";
+    const resolvedSkyBase = sk?.baseUrl ?? llm.skydiveBaseUrl ?? "";
+    const resolvedSkyProv = (sk?.provider ?? mapPiProviderForSkydive(configuredProvider)) as SkydiveProviderKind;
     setProvider(configuredProvider);
-    setBaseUrl(def?.baseUrl ?? llm.baseUrl ?? "");
+    setBaseUrl(resolvedBase);
     setStatefulKvCache((def?.statefulKvCache ?? llm.statefulKvCache) === true);
     setPiModel(pi?.model ?? llm.piModel ?? def?.model ?? "");
     setPiThinkingLevel(pi?.thinkingLevel ?? llm.piThinkingLevel ?? "high");
-    setSkydiveModel(sk?.model ?? llm.skydiveModel ?? "");
-    setSkydiveBaseUrl(sk?.baseUrl ?? llm.skydiveBaseUrl ?? "");
+    setSkydiveModel(sk?.model ?? llm.skydiveModel ?? def?.model ?? "");
+    setSkydiveProvider(resolvedSkyProv);
+    setSkydiveBaseUrl(resolvedSkyBase);
+    const sameEndpoint =
+      (!resolvedSkyBase || resolvedSkyBase.replace(/\/+$/, "") === resolvedBase.replace(/\/+$/, "")) &&
+      !sk?.hasApiKey;
+    setShareSkydive(sameEndpoint);
     const savedDialect = sk?.dialect ?? llm.skydiveDialect;
-    setDialectOverride(savedDialect && savedDialect !== providerPreset(configuredProvider).dialect ? savedDialect : null);
+    setDialectOverride(savedDialect === "deepseek" || savedDialect === "qwen4" ? savedDialect : null);
+    setConfirmNonAdapted(false);
     setDirty(false);
   }, [settings]);
 
   const indexGroups = useMemo(
     () => [
       { id: "settings-appearance", label: t("settings.navAppearance") },
-      { id: "settings-llm", label: t("settings.navProviders") },
-      { id: "settings-models", label: t("settings.navModels") },
+      { id: "settings-llm", label: t("settings.navLlmPi") },
+      { id: "settings-models", label: t("settings.navLlmSkydive") },
       { id: "settings-storage", label: t("settings.navStorage") },
       ...(showSecuritySection ? [{ id: "settings-security", label: t("settings.navSecurity") }] : []),
       { id: "settings-runtime", label: t("settings.navRuntime") },
@@ -142,8 +184,60 @@ export function SettingsView({
     document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  const handleSaveLlm = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleTestTarget = async (target: "pi" | "skydive") => {
+    if (target === "pi") {
+      setTestingPi(true);
+      setPiTestResult(null);
+      try {
+        const res = await coreApi.testLlm({
+          target: "pi",
+          pi: {
+            provider,
+            baseUrl: baseUrl.trim(),
+            model: piModel.trim(),
+            ...(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {}),
+          },
+        });
+        if (res.pi) setPiTestResult(res.pi);
+      } catch (err) {
+        setPiTestResult({
+          ok: false,
+          latencyMs: 0,
+          errorCode: "UNREACHABLE",
+          detail: err instanceof Error ? err.message : "Probe failed",
+        });
+      } finally {
+        setTestingPi(false);
+      }
+      return;
+    }
+    setTestingSky(true);
+    setSkyTestResult(null);
+    try {
+      const keyForSky = (shareSkydive ? apiKeyDraft : skydiveApiKeyDraft).trim();
+      const res = await coreApi.testLlm({
+        target: "skydive",
+        skydive: {
+          provider: effectiveSkyProvider,
+          baseUrl: effectiveSkyBaseUrl.trim(),
+          model: skydiveModel.trim(),
+          ...(keyForSky ? { apiKey: keyForSky } : {}),
+        },
+      });
+      if (res.skydive) setSkyTestResult(res.skydive);
+    } catch (err) {
+      setSkyTestResult({
+        ok: false,
+        latencyMs: 0,
+        errorCode: "UNREACHABLE",
+        detail: err instanceof Error ? err.message : "Probe failed",
+      });
+    } finally {
+      setTestingSky(false);
+    }
+  };
+
+  const persistLlmSettings = async () => {
     const resolvedModel = piModel.trim() || skydiveModel.trim();
     if (!resolvedModel) {
       addToast("error", t("settings.modelRequired", "Please enter a model name before saving."));
@@ -165,25 +259,37 @@ export function SettingsView({
         thinkingLevel: piThinkingLevel,
       };
       const skydivePatch: Record<string, unknown> = {
-        provider,
-        baseUrl: skydiveBaseUrl.trim() || baseUrl.trim(),
+        provider: effectiveSkyProvider,
+        baseUrl: effectiveSkyBaseUrl.trim() || baseUrl.trim(),
         model: skydiveModel.trim() || resolvedModel,
         statefulKvCache,
         dialect: skydiveDialect,
       };
-      if (skydiveApiKeyDraft.trim()) skydivePatch.apiKey = skydiveApiKeyDraft.trim();
+      const skyKey = shareSkydive ? apiKeyDraft.trim() : skydiveApiKeyDraft.trim();
+      if (skyKey) skydivePatch.apiKey = skyKey;
 
       await coreApi.patchSettings({ llm: { default: defPatch, pi: piPatch, skydive: skydivePatch } });
       setApiKeyDraft("");
       setSkydiveApiKeyDraft("");
       setDirty(false);
+      setConfirmNonAdapted(false);
       await refreshSettingsAndStorage();
+      await refreshLlmHealth();
       addToast("success", t("settings.saved"));
     } catch (err) {
       addToast("error", err instanceof Error ? err.message : t("settings.saveFailed"));
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveLlm = async (e: FormEvent) => {
+    e.preventDefault();
+    if (skydiveModel.trim() && !skydiveAdapted && !confirmNonAdapted) {
+      setConfirmNonAdapted(true);
+      return;
+    }
+    await persistLlmSettings();
   };
 
   const handleCleanup = async (target: "reports" | "chat_media") => {
@@ -273,21 +379,60 @@ export function SettingsView({
             </Section>
 
             <form onSubmit={(e) => void handleSaveLlm(e)} onChangeCapture={() => setDirty(true)} className="flex flex-col gap-6">
-              <Section id="settings-llm" title={t("settings.sectionLlm")}>
+              <Section
+                id="settings-llm"
+                title={t("llm.piCardTitle")}
+                highlighted={highlightedSection === "settings-llm"}
+                extra={
+                  <button
+                    type="button"
+                    data-testid="settings-test-pi"
+                    className="wb-pill-btn is-compact"
+                    disabled={testingPi}
+                    onClick={() => void handleTestTarget("pi")}
+                  >
+                    {testingPi && <Loader2 size={12} className="wb-spin" />}
+                    <span>{testingPi ? t("llm.testing") : t("llm.testOnly")}</span>
+                  </button>
+                }
+              >
+                <div className="px-4 py-2.5 flex flex-wrap gap-1.5 border-b-[0.5px] border-wb-sep bg-wb-subtle/30">
+                  {PI_RECOMMENDED_PRESETS.map((p) => {
+                    const active = provider === p.provider && piModel.trim() === p.model;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`wb-preset-chip${active ? " is-active" : ""}${p.recommended ? " is-recommended" : ""}`}
+                        onClick={() => {
+                          setProvider(p.provider);
+                          setBaseUrl(p.baseUrl);
+                          setPiModel(p.model);
+                          setPiTestResult(null);
+                          setDirty(true);
+                        }}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
                 <SettingRow
-                  title={t("settings.llmProvider")}
+                  title={t("llm.protocolLabel")}
                   right={
                     <MacSelect
                       style={{ width: 200 }}
-                      ariaLabel={t("settings.llmProvider")}
+                      ariaLabel={t("llm.protocolLabel")}
                       value={provider}
-                      onValueChange={(v) => { setProvider(v); setDirty(true); }}
-                      options={[
-                        { value: "openai-compatible", label: "OpenAI-Compatible" },
-                        { value: "anthropic", label: "Anthropic" },
-                        { value: "deepseek", label: "DeepSeek" },
-                        { value: "ollama", label: "Ollama" },
-                      ]}
+                      onValueChange={(v) => {
+                        const next = v as PiProviderKind;
+                        const opt = PI_PROVIDER_OPTIONS.find((o) => o.value === next);
+                        setProvider(next);
+                        if (opt && !baseUrl.trim()) setBaseUrl(opt.defaultBaseUrl);
+                        setPiTestResult(null);
+                        setDirty(true);
+                      }}
+                      options={PI_PROVIDER_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
                     />
                   }
                 />
@@ -298,9 +443,22 @@ export function SettingsView({
                     <input
                       type="url"
                       className="wb-input wb-mono !w-[280px]"
-                      placeholder={preset.baseUrl}
+                      placeholder={PI_PROVIDER_OPTIONS.find((o) => o.value === provider)?.defaultBaseUrl ?? "https://api.openai.com/v1"}
                       value={baseUrl}
-                      onChange={(e) => setBaseUrl(e.target.value)}
+                      onChange={(e) => { setBaseUrl(e.target.value); setPiTestResult(null); }}
+                    />
+                  }
+                />
+                <SettingRow
+                  title={t("settings.piModel")}
+                  meta={t("settings.piModelHint")}
+                  right={
+                    <input
+                      type="text"
+                      className="wb-input wb-mono !w-[240px]"
+                      placeholder={PI_PROVIDER_OPTIONS.find((o) => o.value === provider)?.defaultModel ?? ""}
+                      value={piModel}
+                      onChange={(e) => { setPiModel(e.target.value); setPiTestResult(null); }}
                     />
                   }
                 />
@@ -321,23 +479,7 @@ export function SettingsView({
                       className="wb-input wb-mono !w-[220px]"
                       placeholder={hasDefaultApiKey ? "••••••••" : keyOptional ? "" : "sk-..."}
                       value={apiKeyDraft}
-                      onChange={(e) => setApiKeyDraft(e.target.value)}
-                    />
-                  }
-                />
-              </Section>
-
-              <Section id="settings-models" title={t("settings.sectionModels")}>
-                <SettingRow
-                  title={t("settings.piModel")}
-                  meta={t("settings.piModelHint")}
-                  right={
-                    <input
-                      type="text"
-                      className="wb-input wb-mono !w-[240px]"
-                      placeholder={preset.model}
-                      value={piModel}
-                      onChange={(e) => setPiModel(e.target.value)}
+                      onChange={(e) => { setApiKeyDraft(e.target.value); setPiTestResult(null); }}
                     />
                   }
                 />
@@ -360,6 +502,85 @@ export function SettingsView({
                     />
                   }
                 />
+                {piTestResult && (
+                  <div className="px-4 py-2.5 border-t-[0.5px] border-wb-sep bg-wb-subtle/20 text-[12px]">
+                    {piTestResult.ok ? (
+                      <span className="inline-flex items-center gap-1.5 text-wb-green font-medium wb-tabular">
+                        <CheckCircle2 size={13} />
+                        <span>{t("llm.connectedMs", { ms: piTestResult.latencyMs })}</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-wb-red font-medium">
+                        <AlertTriangle size={13} />
+                        <span>{formatProbeError(piTestResult, language)}</span>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </Section>
+
+              <Section
+                id="settings-models"
+                title={t("llm.skydiveCardTitle")}
+                highlighted={highlightedSection === "settings-models"}
+                extra={
+                  <button
+                    type="button"
+                    data-testid="settings-test-skydive"
+                    className="wb-pill-btn is-compact"
+                    disabled={testingSky}
+                    onClick={() => void handleTestTarget("skydive")}
+                  >
+                    {testingSky && <Loader2 size={12} className="wb-spin" />}
+                    <span>{testingSky ? t("llm.testing") : t("llm.testOnly")}</span>
+                  </button>
+                }
+              >
+                <div className="px-4 py-2.5 flex flex-wrap gap-1.5 border-b-[0.5px] border-wb-sep bg-wb-subtle/30">
+                  {SKYDIVE_RECOMMENDED_PRESETS.map((p) => {
+                    const active = skydiveModel.trim() === p.model;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        title={isZh ? p.noteZh : p.noteEn}
+                        className={`wb-preset-chip${active ? " is-active" : ""}${p.recommended ? " is-recommended" : ""}`}
+                        onClick={() => {
+                          setSkydiveModel(p.model);
+                          setDialectOverride(p.dialect);
+                          if (!shareSkydive) {
+                            setSkydiveProvider(p.provider);
+                            setSkydiveBaseUrl(p.baseUrl);
+                          } else if (p.provider === "ollama") {
+                            setShareSkydive(false);
+                            setSkydiveProvider("ollama");
+                            setSkydiveBaseUrl(p.baseUrl);
+                          }
+                          setSkyTestResult(null);
+                          setConfirmNonAdapted(false);
+                          setDirty(true);
+                        }}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <SettingRow
+                  title={t("llm.shareEndpointLabel")}
+                  meta={shareSkydive ? (effectiveSkyBaseUrl || t("settings.llmBaseUrlHint")) : undefined}
+                  right={
+                    <MacSwitch
+                      checked={shareSkydive}
+                      onCheckedChange={(checked) => {
+                        setShareSkydive(checked);
+                        setSkyTestResult(null);
+                        setDirty(true);
+                      }}
+                      ariaLabel={t("llm.shareEndpointLabel")}
+                    />
+                  }
+                />
                 <SettingRow
                   title={t("settings.skydiveModel")}
                   meta={t("settings.skydiveModelHint")}
@@ -367,44 +588,98 @@ export function SettingsView({
                     <input
                       type="text"
                       className="wb-input wb-mono !w-[240px]"
-                      placeholder={preset.visionModel}
+                      placeholder="deepseek-flash"
                       value={skydiveModel}
-                      onChange={(e) => setSkydiveModel(e.target.value)}
+                      onChange={(e) => {
+                        setSkydiveModel(e.target.value);
+                        setDialectOverride(null);
+                        setSkyTestResult(null);
+                        setConfirmNonAdapted(false);
+                      }}
                     />
                   }
                 />
-                <SettingRow
-                  title={t("settings.skydiveBaseUrl")}
-                  right={
-                    <input
-                      type="url"
-                      className="wb-input wb-mono !w-[260px]"
-                      placeholder={baseUrl || preset.baseUrl}
-                      value={skydiveBaseUrl}
-                      onChange={(e) => setSkydiveBaseUrl(e.target.value)}
+                {!shareSkydive && (
+                  <>
+                    <SettingRow
+                      title={t("llm.protocolLabel")}
+                      right={
+                        <MacSelect
+                          style={{ width: 200 }}
+                          ariaLabel={t("llm.protocolLabel")}
+                          value={skydiveProvider}
+                          onValueChange={(v) => {
+                            const next = v as SkydiveProviderKind;
+                            const opt = SKYDIVE_PROVIDER_OPTIONS.find((o) => o.value === next);
+                            setSkydiveProvider(next);
+                            if (opt?.defaultBaseUrl && !skydiveBaseUrl.trim()) setSkydiveBaseUrl(opt.defaultBaseUrl);
+                            setSkyTestResult(null);
+                            setDirty(true);
+                          }}
+                          options={SKYDIVE_PROVIDER_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                        />
+                      }
                     />
-                  }
-                />
-                <SettingRow
-                  title={
-                    <div className="wb-row-title-line">
-                      <span className="wb-row-title">{t("settings.skydiveApiKey")}</span>
-                      <span className={`wb-badge ${keyOptional || hasSkydiveApiKey ? "is-green" : "is-neutral"}`}>
-                        {keyOptional ? t("settings.llmApiKeyOptionalOllama") : hasSkydiveApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
-                      </span>
+                    <SettingRow
+                      title={t("settings.skydiveBaseUrl")}
+                      right={
+                        <input
+                          type="url"
+                          className="wb-input wb-mono !w-[260px]"
+                          placeholder={baseUrl || "https://api.deepseek.com/v1"}
+                          value={skydiveBaseUrl}
+                          onChange={(e) => { setSkydiveBaseUrl(e.target.value); setSkyTestResult(null); }}
+                        />
+                      }
+                    />
+                    <SettingRow
+                      title={
+                        <div className="wb-row-title-line">
+                          <span className="wb-row-title">{t("settings.skydiveApiKey")}</span>
+                          <span className={`wb-badge ${effectiveSkyProvider === "ollama" || hasSkydiveApiKey ? "is-green" : "is-neutral"}`}>
+                            {effectiveSkyProvider === "ollama" ? t("settings.llmApiKeyOptionalOllama") : hasSkydiveApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
+                          </span>
+                        </div>
+                      }
+                      right={
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          className="wb-input wb-mono !w-[220px]"
+                          placeholder={hasSkydiveApiKey ? "••••••••" : effectiveSkyProvider === "ollama" ? "" : "sk-..."}
+                          value={skydiveApiKeyDraft}
+                          onChange={(e) => { setSkydiveApiKeyDraft(e.target.value); setSkyTestResult(null); }}
+                        />
+                      }
+                    />
+                  </>
+                )}
+                {skydiveModel.trim() && !skydiveAdapted && (
+                  <div className="px-4 py-2.5 border-t-[0.5px] border-wb-sep">
+                    <div className="wb-llm-amber-note">
+                      <AlertTriangle size={14} className="text-wb-orange shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-wb-text">{t("llm.nonAdaptedTitle")}</div>
+                        <div className="text-wb-muted mt-0.5">{t("llm.nonAdaptedBody")}</div>
+                      </div>
                     </div>
-                  }
-                  right={
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      className="wb-input wb-mono !w-[220px]"
-                      placeholder={hasSkydiveApiKey ? "••••••••" : keyOptional ? "" : "sk-..."}
-                      value={skydiveApiKeyDraft}
-                      onChange={(e) => setSkydiveApiKeyDraft(e.target.value)}
-                    />
-                  }
-                />
+                  </div>
+                )}
+                {skyTestResult && (
+                  <div className="px-4 py-2.5 border-t-[0.5px] border-wb-sep bg-wb-subtle/20 text-[12px]">
+                    {skyTestResult.ok ? (
+                      <span className="inline-flex items-center gap-1.5 text-wb-green font-medium wb-tabular">
+                        <CheckCircle2 size={13} />
+                        <span>{t("llm.visionVerifiedMs", { ms: skyTestResult.latencyMs })}</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-wb-red font-medium">
+                        <AlertTriangle size={13} />
+                        <span>{formatProbeError(skyTestResult, language)}</span>
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div className="px-4 py-2.5 border-t-[0.5px] border-wb-sep">
                   <details className="wb-details">
                     <summary>{t("settings.advancedOptions", "Advanced options")}</summary>
@@ -423,7 +698,7 @@ export function SettingsView({
                       <SettingRow
                         title={t("settings.skydiveDialect")}
                         right={
-                          <MacSegmentedControl<"deepseek" | "qwen4">
+                          <MacSegmentedControl<SkydiveDialectKind>
                             value={skydiveDialect}
                             onValueChange={(v) => { setDialectOverride(v); setDirty(true); }}
                             ariaLabel={t("settings.skydiveDialect")}
@@ -439,6 +714,23 @@ export function SettingsView({
                   </details>
                 </div>
               </Section>
+
+              {confirmNonAdapted && (
+                <div className="wb-llm-amber-note !items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-wb-text">{t("llm.nonAdaptedConfirmTitle")}</div>
+                    <div className="text-wb-muted mt-0.5">{t("llm.nonAdaptedConfirmBody")}</div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button type="button" className="wb-pill-btn is-compact" onClick={() => setConfirmNonAdapted(false)}>
+                      {t("llm.backToEdit")}
+                    </button>
+                    <button type="button" className="wb-pill-btn is-compact is-primary" disabled={saving} onClick={() => void persistLlmSettings()}>
+                      {saving ? t("common.saving") : t("llm.confirmContinue")}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div
                 className="sticky bottom-3 z-20 flex items-center justify-between gap-3 px-4 py-2.5 rounded-[12px] border-[0.5px] border-wb-sep"

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronRight, Globe, Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
+import { ChevronRight, Globe, Monitor, Plus, Smartphone, Sparkles, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isSupportedInstanceSchema } from "../lib/instance-schema.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
@@ -67,8 +67,10 @@ export function DevicesHome() {
     plugins,
     devices,
     settings,
+    llmOnboardingDismissed,
     navigate,
     openAddDeviceModal,
+    openLlmOnboarding,
     refreshDevicesAndPlugins,
     refreshSettingsAndStorage,
     addToast,
@@ -163,6 +165,23 @@ export function DevicesHome() {
       <div className="wb-scroll-page wb-scroll-hidden">
         {hydrated && (
           <div className="wb-centered-col wb-home-fade">
+            {settings && !hasLlmKey && llmOnboardingDismissed && (
+              <div
+                role="status"
+                data-testid="llm-unconfigured-banner"
+                className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-[11px] bg-wb-accent-soft border-[0.5px] border-wb-accent-border text-[12.5px]"
+              >
+                <Sparkles size={14} className="text-wb-accent shrink-0" />
+                <span className="flex-1 min-w-0 text-wb-text">{t("llm.unconfiguredBanner")}</span>
+                <button
+                  type="button"
+                  className="wb-pill-btn is-compact is-primary shrink-0"
+                  onClick={() => openLlmOnboarding()}
+                >
+                  {t("llm.unconfiguredBannerAction")}
+                </button>
+              </div>
+            )}
             {devices.length === 0 && (
               <div className="wb-welcome-hero">
                 <div className="wb-welcome-orb-wrap">
@@ -172,15 +191,6 @@ export function DevicesHome() {
                   <h2 className="wb-welcome-title">{t("devices.welcomeTitle")}</h2>
                   <p className="wb-welcome-sub">{t("devices.welcomeSub")}</p>
                 </div>
-                {settings && !hasLlmKey && (
-                  <button
-                    type="button"
-                    className="wb-pill-btn is-compact shrink-0"
-                    onClick={() => navigate({ page: "settings" })}
-                  >
-                    {t("devices.configureLlmCta", "Configure AI model")}
-                  </button>
-                )}
               </div>
             )}
 

@@ -116,16 +116,14 @@ has_installed_browser() {
 }
 
 resolve_latest_version() {
+  local eff=""
+  eff="$(curl -fsSLI -o /dev/null -w '%{url_effective}' --connect-timeout 4 --max-time 10 "${RELEASE_BASE_URL%/}/latest" 2>/dev/null || true)"
+  case "$eff" in
+    */tag/v*) printf '%s\n' "${eff##*/tag/}"; return 0 ;;
+  esac
   local api_url="https://api.github.com/repos/${REPO_SLUG}/releases/latest" tag=""
   tag="$(curl -fsSL --connect-timeout 4 --max-time 10 "$api_url" 2>/dev/null \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-  if [ -z "$tag" ]; then
-    local eff=""
-    eff="$(curl -fsSL -o /dev/null -w '%{url_effective}' --connect-timeout 4 --max-time 10 "${RELEASE_BASE_URL%/}/latest" 2>/dev/null || true)"
-    case "$eff" in
-      */tag/v*) tag="${eff##*/tag/}" ;;
-    esac
-  fi
   [ -n "$tag" ] && printf '%s\n' "$tag"
 }
 

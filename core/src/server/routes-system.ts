@@ -13,7 +13,13 @@ import {
   type CoreSettings,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
-import type { SettingsStore } from "../config/settings.ts";
+import { resolvePiModelConfig, resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
+import {
+  isEndpointConfigured,
+  LlmEndpointDraftSchema,
+  probeLlmHealth,
+  testLlmEndpoint,
+} from "../llm/probe.ts";
 import type { PluginRegistry } from "../plugins/registry.ts";
 import { parseJsonlTolerant } from "../pi/session-persistence.ts";
 import { StorageBreakdownService } from "../services/storage-breakdown.ts";
@@ -149,7 +155,8 @@ function redactEndpoint<
 >(ep: T | undefined) {
   if (!ep) return undefined;
   const hasHeaders = Boolean(ep.headers && Object.keys(ep.headers).length > 0);
-  const hasApiKey = Boolean(ep.apiKey?.trim() || ep.apiKeyEnv?.trim());
+  const envName = ep.apiKeyEnv?.trim();
+  const hasApiKey = Boolean(ep.apiKey?.trim() || (envName && process.env[envName]?.trim()));
   const keyOptional = ep.provider === "ollama";
   return {
     ...(ep.provider !== undefined ? { provider: ep.provider } : {}),
@@ -171,6 +178,8 @@ function redactSettingsForHttp(settings: CoreSettings) {
   const def = redactEndpoint(settings.llm.default);
   const pi = redactEndpoint(settings.llm.pi);
   const skydive = redactEndpoint(settings.llm.skydive);
+  const piConfigured = isEndpointConfigured(resolvePiModelConfig(settings));
+  const skydiveConfigured = isEndpointConfigured(resolveSkydiveModelConfig(settings));
   return {
     schemaVersion: settings.schemaVersion,
     llm: {
@@ -179,7 +188,10 @@ function redactSettingsForHttp(settings: CoreSettings) {
       ...(skydive ? { skydive } : {}),
       hasApiKey: Boolean(def?.hasApiKey || pi?.hasApiKey),
       hasSkydiveApiKey: Boolean(skydive?.hasApiKey || def?.hasApiKey),
-      keyOptional: Boolean(def?.keyOptional),
+      keyOptional: Boolean(def?.keyOptional || pi?.keyOptional),
+      piConfigured,
+      skydiveConfigured,
+      configured: piConfigured || skydiveConfigured,
     },
     usePiHarness: settings.usePiHarness,
     allowedRemotePluginHosts: settings.allowedRemotePluginHosts,
@@ -251,6 +263,12 @@ function extractRawArtifactPath(rawUrl: string): string | null {
   const tail = noQuery.slice(idx + marker.length);
   return tail || null;
 }
+
+const TestLlmRequestSchema = z.object({
+  target: z.enum(["pi", "skydive", "both"]),
+  pi: LlmEndpointDraftSchema.optional(),
+  skydive: LlmEndpointDraftSchema.optional(),
+});
 
 const ImportDirSchema = z.object({
   dirPath: z.string().trim().min(1),
@@ -419,6 +437,29 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
   app.patch("/api/v1/settings", jsonValidator(SettingsPatchSchema), async (c) => {
     const settings = await applySettingsPatch(c.req.valid("json"), false);
     return c.json({ ok: true, settings });
+  });
+
+  app.get("/api/v1/settings/llm-health", async (c) => {
+    const settings = await deps.settingsStore.load();
+    return c.json(await probeLlmHealth(settings));
+  });
+
+  app.post("/api/v1/settings/test-llm", jsonValidator(TestLlmRequestSchema), async (c) => {
+    const body = c.req.valid("json");
+    const settings = await deps.settingsStore.load();
+    if (body.target === "pi") {
+      const pi = await testLlmEndpoint("pi", body.pi, settings);
+      return c.json({ ok: pi.ok, pi });
+    }
+    if (body.target === "skydive") {
+      const skydive = await testLlmEndpoint("skydive", body.skydive, settings);
+      return c.json({ ok: skydive.ok, skydive });
+    }
+    const [pi, skydive] = await Promise.all([
+      testLlmEndpoint("pi", body.pi, settings),
+      testLlmEndpoint("skydive", body.skydive, settings),
+    ]);
+    return c.json({ ok: pi.ok && skydive.ok, pi, skydive });
   });
 
   app.get("/api/v1/storage", async (c) => {

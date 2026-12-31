@@ -1,12 +1,14 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 import { getAppLanguage, setAppLanguage, type SupportedLocale } from "../i18n/index.ts";
+import { classifyLlmError, shouldDedupeToast } from "../lib/llmCatalog.ts";
 import { formatHashRoute, parseHashRoute, type WorkbenchRoute } from "../lib/routes.ts";
 import { ApiError, coreApi, type TlsTier } from "./apiClient.ts";
 import type {
   CapabilitiesDTO,
   ControlEventDTO,
   DeviceItemDTO,
+  LlmHealthDTO,
   LogEntryDTO,
   PluginManifestDTO,
   SkillsInventoryDTO,
@@ -17,7 +19,25 @@ import type {
 export type ThemePreference = "system" | "light" | "dark";
 
 const THEME_STORAGE_KEY = "anyscreendive.theme";
+const LLM_ONBOARDING_DISMISSED_KEY = "anyscreendive.llmOnboardingDismissed";
 const MAX_LOGS = 500;
+
+function readSessionFlag(key: string): boolean {
+  try {
+    return sessionStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeSessionFlag(key: string, val: boolean): void {
+  try {
+    if (val) sessionStorage.setItem(key, "1");
+    else sessionStorage.removeItem(key);
+  } catch {
+    /* ignore */
+  }
+}
 
 function readThemePref(): ThemePreference {
   try {
@@ -62,6 +82,10 @@ export interface WorkbenchStoreState {
   skills: SkillsInventoryDTO;
   settings: WorkbenchSettingsDTO | null;
   storage: StorageQuotaDTO | null;
+  llmHealth: LlmHealthDTO | null;
+  llmHealthDismissed: boolean;
+  llmOnboardingDismissed: boolean;
+  settingsFocusRequest: { readonly id: number; readonly sectionId: string } | null;
   logs: LogEntryDTO[];
   addDevicePlugin: PluginManifestDTO | null;
   pendingSkillInsert: { readonly id: number; readonly text: string } | null;
@@ -87,12 +111,20 @@ export interface WorkbenchStoreState {
   refreshDevicesAndPlugins: () => Promise<void>;
   refreshSkills: () => Promise<SkillsInventoryDTO>;
   refreshSettingsAndStorage: () => Promise<void>;
+  refreshLlmHealth: () => Promise<LlmHealthDTO | null>;
+  dismissLlmHealthBanner: () => void;
+  dismissLlmOnboarding: () => void;
+  openLlmOnboarding: () => void;
+  openSettingsToSection: (sectionId: string) => void;
+  clearSettingsFocusRequest: () => void;
   fetchRecentLogs: (limit?: number) => Promise<void>;
   applyControlEventBatch: (events: ControlEventDTO[]) => void;
 }
 
 let nextLocalLogId = 1;
 let nextSkillInsertId = 1;
+let nextFocusReqId = 1;
+let lastToastRecord: { readonly key: string; readonly at: number } | null = null;
 
 export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
   const initialPref = readThemePref();
@@ -116,6 +148,10 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     skills: { skills: [], installed: [], importDirs: [] },
     settings: null,
     storage: null,
+    llmHealth: null,
+    llmHealthDismissed: false,
+    llmOnboardingDismissed: typeof window !== "undefined" ? readSessionFlag(LLM_ONBOARDING_DISMISSED_KEY) : false,
+    settingsFocusRequest: null,
     logs: [],
     addDevicePlugin: null,
     pendingSkillInsert: null,
@@ -185,8 +221,32 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     },
 
     addToast(kind, message) {
+      const now = Date.now();
+      const lang = get().language;
+      if (kind === "error") {
+        const classified = classifyLlmError(message, lang);
+        const dedupeKey = `error:${classified.isModelError ? `${classified.code ?? ""}:${classified.title}` : message.trim()}`;
+        if (shouldDedupeToast(lastToastRecord, dedupeKey, now)) return;
+        lastToastRecord = { key: dedupeKey, at: now };
+        if (classified.isModelError) {
+          toast.error(classified.title, {
+            description: classified.description,
+            duration: 8000,
+            closeButton: true,
+            action: {
+              label: lang === "zh-CN" ? "去设置" : "Settings",
+              onClick: () => get().openSettingsToSection("settings-llm"),
+            },
+          });
+          return;
+        }
+        toast.error(message);
+        return;
+      }
+      const dedupeKey = `${kind}:${message.trim()}`;
+      if (shouldDedupeToast(lastToastRecord, dedupeKey, now)) return;
+      lastToastRecord = { key: dedupeKey, at: now };
       if (kind === "success") toast.success(message);
-      else if (kind === "error") toast.error(message);
       else toast.info(message);
     },
 
@@ -241,11 +301,12 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
       const onErr = (err: unknown) => {
         if (err instanceof ApiError && err.status === 401) authRequired = true;
       };
-      const [caps, plugins, devices, skills] = await Promise.all([
+      const [caps, plugins, devices, skills, settings] = await Promise.all([
         coreApi.getCapabilities().catch((e) => { onErr(e); return null; }),
         coreApi.listPlugins().catch((e) => { onErr(e); return [] as PluginManifestDTO[]; }),
         coreApi.listDevices().catch((e) => { onErr(e); return [] as DeviceItemDTO[]; }),
         coreApi.listSkills().catch((e) => { onErr(e); return { skills: [], installed: [], importDirs: [] } as SkillsInventoryDTO; }),
+        coreApi.getSettings().catch((e) => { onErr(e); return get().settings; }),
       ]);
       const resolvedPlugins = plugins.length > 0 ? plugins : (caps?.plugins ? [...caps.plugins] : []);
       set({
@@ -253,6 +314,7 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
         plugins: resolvedPlugins,
         devices,
         skills,
+        settings,
         authRequired,
         tlsEnabled,
         tlsTier,
@@ -285,6 +347,35 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
         coreApi.getStorage().catch(() => get().storage),
       ]);
       set({ settings, storage });
+    },
+
+    async refreshLlmHealth() {
+      const health = await coreApi.getLlmHealth().catch(() => null);
+      if (health) set({ llmHealth: health, llmHealthDismissed: false });
+      return health;
+    },
+
+    dismissLlmHealthBanner() {
+      set({ llmHealthDismissed: true });
+    },
+
+    dismissLlmOnboarding() {
+      writeSessionFlag(LLM_ONBOARDING_DISMISSED_KEY, true);
+      set({ llmOnboardingDismissed: true });
+    },
+
+    openLlmOnboarding() {
+      writeSessionFlag(LLM_ONBOARDING_DISMISSED_KEY, false);
+      set({ llmOnboardingDismissed: false });
+    },
+
+    openSettingsToSection(sectionId) {
+      get().navigate({ page: "settings" });
+      set({ settingsFocusRequest: { id: nextFocusReqId++, sectionId } });
+    },
+
+    clearSettingsFocusRequest() {
+      set({ settingsFocusRequest: null });
     },
 
     async fetchRecentLogs(limit = 100) {

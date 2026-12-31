@@ -3,6 +3,7 @@ import { HttpUrlSchema, IsoTimestampUtcSchema, SafeSecretEnvNameSchema } from ".
 
 export const LlmProviderKindSchema = z.enum([
   "openai-compatible",
+  "openai-responses",
   "anthropic",
   "deepseek",
   "ollama",
@@ -22,7 +23,7 @@ export type PiThinkingLevel = z.infer<typeof PiThinkingLevelSchema>;
 export const LlmEndpointOverrideSchema = z.object({
   provider: LlmProviderKindSchema.optional(),
   baseUrl: HttpUrlSchema.optional(),
-  model: z.string().min(1).optional(),
+  model: z.string().optional(),
   apiKeyEnv: SafeSecretEnvNameSchema.optional(),
   apiKey: z.string().optional(),
   statefulKvCache: z.boolean().optional(),
@@ -39,7 +40,7 @@ export type LlmEndpointOverride = z.infer<typeof LlmEndpointOverrideSchema>;
 export const LlmEndpointConfigSchema = z.object({
   provider: LlmProviderKindSchema.default("openai-compatible"),
   baseUrl: HttpUrlSchema.default("https://api.openai.com/v1"),
-  model: z.string().min(1).default("gpt-4o"),
+  model: z.string().default(""),
   apiKeyEnv: SafeSecretEnvNameSchema.optional(),
   apiKey: z.string().optional(),
   statefulKvCache: z.boolean().default(false),

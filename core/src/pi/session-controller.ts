@@ -688,7 +688,12 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       allowModelNetwork: false,
     });
     stack.defer(() => modelRuntime.dispose());
-    const piApi = resolvedLlm.provider === "anthropic" ? "anthropic-messages" : "openai-completions";
+    const piApi =
+      resolvedLlm.provider === "anthropic"
+        ? "anthropic-messages"
+        : resolvedLlm.provider === "openai-responses"
+          ? "openai-responses"
+          : "openai-completions";
     modelRuntime.registerProvider(resolvedLlm.provider, {
       baseUrl: resolvedLlm.baseUrl,
       apiKey: resolvePiProviderApiKey(resolvedLlm.provider, resolvedLlm.apiKey),

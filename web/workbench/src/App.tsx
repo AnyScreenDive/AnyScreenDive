@@ -8,6 +8,7 @@ import { AuthLoginScreen } from "./components/AuthLoginScreen.tsx";
 import { ChatHistory } from "./components/ChatHistory.tsx";
 import { DeviceDetail } from "./components/DeviceDetail.tsx";
 import { DevicesHome } from "./components/DevicesHome.tsx";
+import { LlmOnboardingModal } from "./components/LlmOnboardingModal.tsx";
 import { LogDrawer } from "./components/LogDrawer.tsx";
 import { ReportHistory } from "./components/ReportHistory.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
@@ -22,6 +23,7 @@ import {
   subscribeCertBypassChange,
 } from "./lib/certSetup.ts";
 import { ControlEventSubscriber } from "./store/apiClient.ts";
+import { canUseLlm } from "./store/llmProvider.ts";
 import { useWorkbenchStore } from "./store/workbenchStore.ts";
 
 class RouteErrorBoundary extends Component<
@@ -92,6 +94,13 @@ export function App() {
     applyControlEventBatch,
     addToast,
     navigate,
+    openSettingsToSection,
+    settings,
+    llmHealth,
+    llmHealthDismissed,
+    llmOnboardingDismissed,
+    refreshLlmHealth,
+    dismissLlmHealthBanner,
     devices,
   } = useWorkbenchStore();
 
@@ -99,6 +108,7 @@ export function App() {
   const [embedMode, setEmbedMode] = useState(() => readHashOrSearchParam("embed") === "1");
 
   const hadConnectedRef = useRef(false);
+  const healthCheckedRef = useRef(false);
   const [wsDisconnected, setWsDisconnected] = useState(false);
   const [, setCertBannerTick] = useState(0);
 
@@ -133,6 +143,17 @@ export function App() {
   }, [hydrated, authRequired, refreshDevicesAndPlugins, applyControlEventBatch, setWsConnected]);
 
   useEffect(() => {
+    if (!hydrated || authRequired || !settings) {
+      healthCheckedRef.current = false;
+      return;
+    }
+    if (canUseLlm(settings.llm) && !healthCheckedRef.current) {
+      healthCheckedRef.current = true;
+      void refreshLlmHealth();
+    }
+  }, [hydrated, authRequired, settings, refreshLlmHealth]);
+
+  useEffect(() => {
     const syncUrlParams = () => {
       setEmbedMode(readHashOrSearchParam("embed") === "1");
       const themeParam = readHashOrSearchParam("theme");
@@ -156,7 +177,7 @@ export function App() {
       const detail = (e as CustomEvent<{ level?: "info" | "success" | "error"; message?: string }>).detail;
       if (detail?.message) addToast(detail.level ?? "info", detail.message);
     };
-    const onOpenSettings = () => navigate({ page: "settings" });
+    const onOpenSettings = () => openSettingsToSection("settings-llm");
     const onHostMessage = (e: MessageEvent) => {
       const data = e.data && typeof e.data === "object" ? (e.data as { type?: string; theme?: string; text?: string }) : null;
       if (!data?.type) return;
@@ -182,11 +203,24 @@ export function App() {
       window.removeEventListener("message", onHostMessage);
       mq?.removeEventListener("change", syncSystemTheme);
     };
-  }, [setRouteFromHash, setThemePref, syncSystemTheme, toggleLogDrawer, addToast, navigate]);
+  }, [setRouteFromHash, setThemePref, syncSystemTheme, toggleLogDrawer, addToast, navigate, openSettingsToSection]);
 
   const showSidebar = !embedMode && route.page !== "device" && route.page !== "chat" && route.page !== "logs";
   const showLogDrawer = !embedMode && route.page !== "logs";
   const showCertBypassBanner = shouldShowCertBypassBanner({ tlsTier, caAvailable, embedMode });
+  const llmConfigured = Boolean(settings && canUseLlm(settings.llm));
+  const showOnboardingModal = Boolean(
+    hydrated && !authRequired && settings && !llmConfigured && !llmOnboardingDismissed && !embedMode,
+  );
+  const unreachableHost =
+    llmHealth?.pi.status === "unreachable"
+      ? llmHealth.pi.host || "endpoint"
+      : llmHealth?.skydive.status === "unreachable"
+        ? llmHealth.skydive.host || "endpoint"
+        : "";
+  const showLlmUnreachableBanner = Boolean(
+    !embedMode && llmConfigured && !llmHealthDismissed && unreachableHost,
+  );
   const setupGuideUrl =
     typeof window !== "undefined" ? buildSetupGuideUrl(window.location) : "http://127.0.0.1/setup";
 
@@ -245,6 +279,31 @@ export function App() {
               </button>
             </div>
           )}
+          {showLlmUnreachableBanner && (
+            <div
+              role="status"
+              data-testid="llm-health-banner"
+              className="flex items-center justify-center gap-2.5 px-3 py-1.5 text-[12px] shrink-0 text-wb-text bg-wb-red-soft border-b-[0.5px] border-wb-red-border"
+            >
+              <AlertTriangle size={13} className="text-wb-red shrink-0" />
+              <span className="truncate">{t("llm.healthBannerUnreachable", { host: unreachableHost })}</span>
+              <button
+                type="button"
+                className="appearance-none border-0 bg-transparent p-0 font-medium text-wb-accent-text hover:underline cursor-pointer shrink-0 whitespace-nowrap"
+                onClick={() => openSettingsToSection("settings-llm")}
+              >
+                {t("llm.healthBannerAction")}
+              </button>
+              <button
+                type="button"
+                aria-label={t("auth.bypassBannerDismiss")}
+                className="appearance-none border-0 bg-transparent p-0.5 rounded text-wb-muted hover:text-wb-text cursor-pointer inline-flex items-center shrink-0"
+                onClick={() => dismissLlmHealthBanner()}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
           {wsDisconnected && (
             <div
               role="status"
@@ -298,10 +357,15 @@ export function App() {
           {showLogDrawer && <LogDrawer />}
         </main>
         <AddDeviceModal />
+        <LlmOnboardingModal open={showOnboardingModal} />
         <Toaster
-          position="bottom-right"
+          position={route.page === "device" || route.page === "chat" ? "top-right" : "bottom-right"}
           theme={resolvedTheme}
-          offset={{ bottom: logDrawerOpen ? 200 : 42, right: 16 }}
+          offset={
+            route.page === "device" || route.page === "chat"
+              ? { top: (showLlmUnreachableBanner ? 34 : 0) + (showCertBypassBanner ? 34 : 0) + 54, right: 16 }
+              : { bottom: logDrawerOpen ? 200 : 42, right: 16 }
+          }
           gap={8}
           duration={3400}
           icons={{

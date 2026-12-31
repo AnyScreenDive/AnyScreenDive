@@ -91,6 +91,8 @@ export class CoreWSTransport implements HostTransport {
   private currentState: SwiftChatState;
   private activeAssistantMsgId: string | null = null;
   private sessionEpoch = 0;
+  private lastErrorNotifyAt = 0;
+  private lastErrorNotifyText = "";
   private readonly stateListeners = new Set<(state: SwiftChatState) => void>();
   private readonly deltaListeners = new Set<(delta: SwiftStreamDelta) => void>();
   private readonly composerInsertListeners = new Set<(text: string) => void>();
@@ -619,11 +621,24 @@ export class CoreWSTransport implements HostTransport {
   injectExternalDelta(delta: SwiftStreamDelta) { for (const fn of this.deltaListeners) fn(delta); }
   injectExternalComposerInsert(text: string) { for (const fn of this.composerInsertListeners) fn(text); }
 
+  private notifyErrorOnce(message: string): void {
+    const clean = message.trim();
+    if (!clean) return;
+    const now = Date.now();
+    // Suppress paired RUN_ERROR + session_error notifications for the same failure.
+    if (now - this.lastErrorNotifyAt < 2500 && (clean === this.lastErrorNotifyText || this.lastErrorNotifyText.length > 0)) {
+      return;
+    }
+    this.lastErrorNotifyAt = now;
+    this.lastErrorNotifyText = clean;
+    this.shell.notify("error", clean);
+  }
+
   private handleAgUiEvent(ev: Record<string, unknown>, turnId?: string): void {
     const reduced = applyAgUiEventToState(this.currentState, this.activeAssistantMsgId, ev, turnId);
     this.activeAssistantMsgId = reduced.activeAssistantMsgId;
     if (reduced.delta) this.injectExternalDelta(reduced.delta);
-    if (reduced.errorMessage) this.shell.notify("error", reduced.errorMessage);
+    if (reduced.errorMessage) this.notifyErrorOnce(reduced.errorMessage);
     if (reduced.runStatus) this.onRunStatusChange?.(reduced.runStatus);
     if (reduced.state !== this.currentState) this.emitState(reduced.state);
     if (ev.type === "RUN_FINISHED" && !reduced.state.isRunning && !reduced.state.pendingQuestion) {
@@ -704,7 +719,7 @@ export class CoreWSTransport implements HostTransport {
         return;
       }
       case "session_error":
-        this.shell.notify("error", String(msg.error ?? "Session error"));
+        this.notifyErrorOnce(String(msg.error ?? "Session error"));
         this.onRunStatusChange?.("error");
         this.emitState({ ...this.currentState, isRunning: false, activeTurnPhase: "error" });
         return;

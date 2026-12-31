@@ -32,9 +32,9 @@ function normalizeBaseUrl(rawUrl: string, provider: LlmProviderKind): string {
 }
 
 /**
- * Resolves standard multi-provider LLM credentials (OpenAI-Compatible, Anthropic,
- * DeepSeek, Ollama). `statefulKvCache` is strictly copied from explicit config
- * and is never inferred from `127.0.0.1` or private IP addresses.
+ * Resolves standard multi-provider LLM credentials (OpenAI-Compatible,
+ * OpenAI Responses, Anthropic, DeepSeek, Ollama). `statefulKvCache` is strictly
+ * copied from explicit config and is never inferred from `127.0.0.1` or private IPs.
  */
 export function resolveLlmEndpoint(
   config: LlmEndpointConfig,
@@ -62,6 +62,26 @@ export function resolveLlmEndpoint(
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
       ...(apiKey ? { "x-api-key": apiKey } : {}),
+    };
+    return {
+      provider: config.provider,
+      baseUrl,
+      model: config.model,
+      apiKey,
+      statefulKvCache,
+      endpointUrl,
+      headers,
+    };
+  }
+
+  if (config.provider === "openai-responses") {
+    const endpointUrl = baseUrl.endsWith("/responses")
+      ? baseUrl
+      : `${baseUrl}/responses`;
+    const headers: Record<string, string> = {
+      ...customHeaders,
+      "Content-Type": "application/json",
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
     };
     return {
       provider: config.provider,

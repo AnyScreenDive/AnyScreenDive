@@ -7,6 +7,9 @@ import type {
   ChatSessionSummaryDTO,
   ControlEventDTO,
   DeviceItemDTO,
+  LlmEndpointDraftDTO,
+  LlmHealthDTO,
+  LlmTestResponseDTO,
   LogEntryDTO,
   PluginManifestDTO,
   ReportSummaryDTO,
@@ -325,6 +328,14 @@ export const coreApi = {
     if (res && typeof res === "object" && "settings" in res && res.settings) return res.settings;
     return res as WorkbenchSettingsDTO;
   },
+
+  getLlmHealth: () => requestJson<LlmHealthDTO>("/api/v1/settings/llm-health"),
+
+  testLlm: (payload: { target: "pi" | "skydive" | "both"; pi?: LlmEndpointDraftDTO; skydive?: LlmEndpointDraftDTO }) =>
+    requestJson<LlmTestResponseDTO>("/api/v1/settings/test-llm", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   getStorage: () => requestJson<StorageQuotaDTO>("/api/v1/storage"),
 

@@ -67,8 +67,9 @@ def has_cjk(text: str | None) -> bool:
 
 
 def resolve_llm_provider(provider: str | None = None) -> str:
-    raw = _clean_str(provider) or _first_env("ANYSCREENDIVE_LLM_PROVIDER")
-    return raw.lower()
+    raw = (_clean_str(provider) or _first_env("ANYSCREENDIVE_LLM_PROVIDER")).lower()
+    # Skydive GUI execution speaks Chat Completions or Anthropic Messages.
+    return "openai-compatible" if raw == "openai-responses" else raw
 
 
 def normalize_llm_base_url(base_url: str, provider: str = "") -> str:

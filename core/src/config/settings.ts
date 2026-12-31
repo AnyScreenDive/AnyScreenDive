@@ -41,8 +41,7 @@ export function createDefaultCoreSettings(): PersistedCoreSettings {
       default: {
         provider: "openai-compatible",
         baseUrl: "https://api.openai.com/v1",
-        model: "gpt-4o",
-        apiKeyEnv: "OPENAI_API_KEY",
+        model: "",
         statefulKvCache: false,
       },
     },
