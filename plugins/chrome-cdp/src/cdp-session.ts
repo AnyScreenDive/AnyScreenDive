@@ -103,6 +103,8 @@ export class ChromeCdpSession {
   private viewportHeight: number;
   private frameWidth: number;
   private frameHeight: number;
+  private streamWidth: number;
+  private streamHeight: number;
   private readonly deviceScaleFactor: number;
   private readonly quality: number;
   private cachedFrame: CachedFrame | null = null;
@@ -129,8 +131,8 @@ export class ChromeCdpSession {
     this.deviceScaleFactor = opts.record.deviceScaleFactor === 1 ? 1 : 2;
     this.quality = Math.min(100, Math.max(40, Math.round(opts.record.quality || 85)));
     const target = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
-    this.frameWidth = target.maxWidth;
-    this.frameHeight = target.maxHeight;
+    this.frameWidth = this.streamWidth = target.maxWidth;
+    this.frameHeight = this.streamHeight = target.maxHeight;
   }
 
   get currentGeneration(): number { return this.generation; }
@@ -377,13 +379,14 @@ export class ChromeCdpSession {
         }
         if (evaluated.drop) return;
       }
-      if (dims && (dims.width !== this.frameWidth || dims.height !== this.frameHeight)) {
-        this.frameWidth = dims.width;
-        this.frameHeight = dims.height;
-        this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
+      if (dims && (dims.width !== this.streamWidth || dims.height !== this.streamHeight)) {
+        this.streamWidth = dims.width;
+        this.streamHeight = dims.height;
+        this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
       }
-      const fDims = dims ?? { width: this.frameWidth, height: this.frameHeight };
-      this.cachedFrame = { buf, atMs: Date.now(), width: fDims.width, height: fDims.height, generation: this.generation, url: this.currentUrl };
+      if (!dims || (dims.width === this.frameWidth && dims.height === this.frameHeight)) {
+        this.cachedFrame = { buf, atMs: Date.now(), width: this.frameWidth, height: this.frameHeight, generation: this.generation, url: this.currentUrl };
+      }
       this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
     });
     on("Page.frameNavigated", (params) => {
@@ -652,8 +655,8 @@ export class ChromeCdpSession {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "CDP client unavailable", generation: this.generation });
-    const prevFrameWidth = this.frameWidth;
-    const prevFrameHeight = this.frameHeight;
+    const prevStreamW = this.streamWidth;
+    const prevStreamH = this.streamHeight;
     const clamped = clampViewportSize(width, height);
     const target = computeScreencastSize(clamped.width, clamped.height, this.deviceScaleFactor);
     await attached.client.Emulation.setDeviceMetricsOverride({
@@ -667,12 +670,12 @@ export class ChromeCdpSession {
     if (!this.isCurrentClient(attached.client)) return;
     this.viewportWidth = clamped.width;
     this.viewportHeight = clamped.height;
-    this.frameWidth = target.maxWidth;
-    this.frameHeight = target.maxHeight;
+    this.frameWidth = this.streamWidth = target.maxWidth;
+    this.frameHeight = this.streamHeight = target.maxHeight;
     this.generation += 1;
     const guard =
-      prevFrameWidth !== target.maxWidth || prevFrameHeight !== target.maxHeight
-        ? { prevWidth: prevFrameWidth, prevHeight: prevFrameHeight, expiresAtMs: Date.now() + 1_500 }
+      prevStreamW !== target.maxWidth || prevStreamH !== target.maxHeight
+        ? { prevWidth: prevStreamW, prevHeight: prevStreamH, expiresAtMs: Date.now() + 1_500 }
         : null;
     this.state = patchAttached(this.state, { pendingResizeGuard: guard });
     this.cachedFrame = null;
