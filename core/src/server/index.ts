@@ -40,6 +40,7 @@ import { EventLoopMonitor, IdleWatchdog } from "./sleep-watchdog.ts";
 import {
   collectLocalLanIps,
   computeCertSha256Fingerprint,
+  computePemFileSha256,
   createMultiplexedTlsServer,
   resolveTlsMode,
   resolveTlsRuntime,
@@ -294,6 +295,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   }
   const isRemoteMode = Boolean(options.remote) || !isLoopbackHostname(bindHost);
   const caFingerprintSha256 = tlsRuntime.caCertPem ? computeCertSha256Fingerprint(tlsRuntime.caCertPem) : null;
+  const caPemSha256 = tlsRuntime.caCertPem ? computePemFileSha256(tlsRuntime.caCertPem) : null;
   const authManager = new AuthCookieManager({
     token,
     bindHost,
@@ -335,6 +337,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     token,
     protocol,
     caCertPath: tlsRuntime.caCertPath ?? undefined,
+    caPemSha256,
+    isRemoteMode: () => isRemoteMode,
     settingsStore,
     hostEnv: process.env,
     wsHub,

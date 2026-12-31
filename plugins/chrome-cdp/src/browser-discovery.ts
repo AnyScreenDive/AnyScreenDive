@@ -24,42 +24,53 @@ export function isValidProfileDirectory(value: string): boolean {
   return PROFILE_DIR_REGEX.test(value) && !value.includes("..");
 }
 
-export const BrowserInstanceConfigSchema = z.object({
-  name: z.string().trim().min(1, "Display name is required").max(120),
-  initialUrl: z
-    .string()
-    .trim()
-    .max(2048)
-    .optional()
-    .refine(
-      (val) => {
-        if (!val) return true;
-        try {
-          const normalized = normalizeBrowserUrl(val);
-          return !normalized || normalized === "about:blank" || /^https?:\/\//i.test(normalized);
-        } catch {
-          return false;
-        }
-      },
-      { message: "Must be an http://, https://, or about:blank URL" },
-    ),
-  viewportWidth: z.coerce.number().int().min(320).max(3840).default(DEFAULT_VIEWPORT_WIDTH),
-  viewportHeight: z.coerce.number().int().min(240).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
-  deviceScaleFactor: z.coerce
-    .number()
-    .refine((val) => val === 1 || val === 2, { message: "Must be 1 or 2" })
-    .default(DEFAULT_DEVICE_SCALE_FACTOR),
-  quality: z.coerce.number().int().min(40).max(100).default(DEFAULT_SCREENCAST_QUALITY),
-  headless: z.boolean().default(true),
-  browserPath: z.string().trim().max(1024).optional(),
-  profileDirectory: z
-    .string()
-    .trim()
-    .min(1)
-    .max(64)
-    .refine(isValidProfileDirectory, { message: "Invalid profile directory name" })
-    .default("Default"),
-});
+export const BrowserInstanceConfigSchema = z
+  .object({
+    name: z.string().trim().max(120).optional(),
+    profileId: z.string().trim().min(1).max(160).optional(),
+    initialUrl: z
+      .string()
+      .trim()
+      .max(2048)
+      .optional()
+      .refine(
+        (val) => {
+          if (!val) return true;
+          try {
+            const normalized = normalizeBrowserUrl(val);
+            return !normalized || normalized === "about:blank" || /^https?:\/\//i.test(normalized);
+          } catch {
+            return false;
+          }
+        },
+        { message: "Must be an http://, https://, or about:blank URL" },
+      ),
+    viewportWidth: z.coerce.number().int().min(320).max(3840).default(DEFAULT_VIEWPORT_WIDTH),
+    viewportHeight: z.coerce.number().int().min(240).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
+    deviceScaleFactor: z.coerce
+      .number()
+      .refine((val) => val === 1 || val === 2, { message: "Must be 1 or 2" })
+      .default(DEFAULT_DEVICE_SCALE_FACTOR),
+    quality: z.coerce.number().int().min(40).max(100).default(DEFAULT_SCREENCAST_QUALITY),
+    headless: z.boolean().default(true),
+    browserPath: z.string().trim().max(1024).optional(),
+    profileDirectory: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .refine(isValidProfileDirectory, { message: "Invalid profile directory name" })
+      .default("Default"),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.name?.trim() && !val.profileId?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["name"],
+        message: "Display name is required",
+      });
+    }
+  });
 
 export type BrowserInstanceConfig = z.infer<typeof BrowserInstanceConfigSchema>;
 
@@ -115,6 +126,11 @@ export interface BrowserInstanceRecord {
   readonly headless: boolean;
   readonly lastURL: string;
   readonly createdAt: string;
+  readonly profileId?: string;
+  readonly profileName?: string;
+  readonly profileAvatarDataUrl?: string;
+  readonly profileSource?: "host" | "imported";
+  readonly profileUpdatedAt?: string;
 }
 
 export function toUtcIsoSecond(value: Date | number | string = Date.now()): string {
@@ -369,6 +385,11 @@ const StoredInstancesSchema = z.array(
     headless: z.boolean().default(true),
     lastURL: z.string().default("about:blank"),
     createdAt: z.string(),
+    profileId: z.string().optional(),
+    profileName: z.string().optional(),
+    profileAvatarDataUrl: z.string().optional(),
+    profileSource: z.enum(["host", "imported"]).optional(),
+    profileUpdatedAt: z.string().optional(),
   }),
 );
 
@@ -378,10 +399,10 @@ export class BrowserInstanceStore {
   readonly instancesDir: string;
   private readonly queue = new PQueue({ concurrency: 1 });
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, opts: { readonly storageFilePath?: string; readonly browsersDir?: string } = {}) {
     this.dataDir = dataDir;
-    this.storageFilePath = path.join(dataDir, "instances.json");
-    this.instancesDir = path.join(dataDir, "instances");
+    this.storageFilePath = opts.storageFilePath ? path.resolve(opts.storageFilePath) : path.join(dataDir, "instances.json");
+    this.instancesDir = opts.browsersDir ? path.resolve(opts.browsersDir) : path.join(dataDir, "instances");
   }
 
   private async readUnlocked(): Promise<BrowserInstanceRecord[]> {
@@ -395,7 +416,7 @@ export class BrowserInstanceStore {
   }
 
   private async writeUnlocked(records: readonly BrowserInstanceRecord[]): Promise<void> {
-    await fs.mkdir(this.dataDir, { recursive: true });
+    await fs.mkdir(path.dirname(this.storageFilePath), { recursive: true });
     await writeFileAtomic(this.storageFilePath, JSON.stringify(records, null, 2), { encoding: "utf8", mode: 0o600 });
   }
 
@@ -442,7 +463,18 @@ export class BrowserInstanceStore {
     return this.queue.add(() => this.readUnlocked(), { throwOnTimeout: true });
   }
 
-  async create(config: BrowserInstanceConfig, browserPath: string): Promise<BrowserInstanceRecord> {
+  async create(
+    config: BrowserInstanceConfig,
+    browserPath: string,
+    profileMeta?: {
+      readonly profileId: string;
+      readonly profileName: string;
+      readonly profileAvatarDataUrl?: string;
+      readonly profileSource: "host" | "imported";
+      readonly profileUpdatedAt: string;
+    },
+    resolvedName?: string,
+  ): Promise<BrowserInstanceRecord> {
     return this.queue.add(async () => {
       const existing = await this.readUnlocked();
       const id = `chrome-${randomUUID().slice(0, 8)}`;
@@ -451,7 +483,7 @@ export class BrowserInstanceStore {
       await fs.chmod(userDataDirPath, 0o700).catch(() => {});
       const record: BrowserInstanceRecord = {
         id,
-        name: config.name,
+        name: (resolvedName ?? config.name ?? "Chrome").trim(),
         browserPath,
         profileDirectory: config.profileDirectory || "Default",
         userDataDirPath,
@@ -462,6 +494,7 @@ export class BrowserInstanceStore {
         headless: config.headless,
         lastURL: normalizeBrowserUrl(config.initialUrl ?? "") || "about:blank",
         createdAt: toUtcIsoSecond(Date.now()),
+        ...(profileMeta ? { ...profileMeta } : {}),
       };
       await this.writeUnlocked([record, ...existing]);
       return record;

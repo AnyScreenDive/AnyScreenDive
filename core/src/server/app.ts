@@ -156,13 +156,15 @@ async function resolveStaticWorkbenchFile(
   return info?.isFile() ? { canonicalRoot, resolvedPath: realCandidate } : null;
 }
 
-function isAuthAllowlisted(pathname: string, method: string): boolean {
+function isAuthAllowlisted(pathname: string, method: string, hasPushTicket = false): boolean {
   if (
     (method === "GET" || method === "HEAD") &&
     (pathname === "/health" ||
       pathname === "/api/v1/health" ||
       pathname === "/favicon.ico" ||
       pathname === "/tls/ca.crt" ||
+      pathname === "/profiles/push.sh" ||
+      pathname === "/profiles/push.ps1" ||
       pathname === "/api/v1/auth/status")
   ) {
     return true;
@@ -171,6 +173,13 @@ function isAuthAllowlisted(pathname: string, method: string): boolean {
     return true;
   }
   if (method === "POST" && (pathname === "/api/v1/auth/session" || pathname === "/api/v1/auth/setup-password")) {
+    return true;
+  }
+  if (
+    method === "POST" &&
+    hasPushTicket &&
+    /^\/api\/v1\/plugins\/[^/]+\/profiles\/push$/.test(pathname)
+  ) {
     return true;
   }
   return false;
@@ -200,11 +209,12 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     c.header("X-Frame-Options", "SAMEORIGIN");
     const pathname = c.req.path;
     const method = c.req.method.toUpperCase();
-    const staticMatch = isAuthAllowlisted(pathname, method)
+    const hasPushTicket = Boolean(c.req.header("x-profile-push-ticket")?.trim());
+    const staticMatch = isAuthAllowlisted(pathname, method, hasPushTicket)
       ? null
       : await resolveStaticWorkbenchFile(runtime.staticDirs?.workbenchDir, pathname, method);
     if (staticMatch) staticMatches.set(c.req.raw, staticMatch);
-    const allowNoAuth = isAuthAllowlisted(pathname, method) || staticMatch !== null;
+    const allowNoAuth = isAuthAllowlisted(pathname, method, hasPushTicket) || staticMatch !== null;
 
     const check = runtime.authManager.verifyHttpHeaders(
       {

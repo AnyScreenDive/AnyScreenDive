@@ -17,6 +17,10 @@ import { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
+import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy, type ChromeDebugEndpointInfo } from "./chrome-devtools-proxy.ts";
+import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfilePushShellScript } from "./profile-push.ts";
+import { registerPluginProfileRoutes } from "./routes-plugin-profiles.ts";
+import { extractSetupHostAndPort } from "./setup-page.ts";
 import { HostEventsDetector } from "./host-events.ts";
 import { createTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
 import { registerDeviceRoutes } from "./routes-devices.ts";
@@ -36,6 +40,8 @@ export interface CoreRuntimeOptions {
   readonly token: string;
   readonly protocol?: "http" | "https";
   readonly caCertPath?: string;
+  readonly caPemSha256?: string | null;
+  readonly isRemoteMode?: () => boolean;
   readonly settingsStore: SettingsStore;
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
   readonly wsHub: CoreWsHub;
@@ -58,6 +64,7 @@ export class CoreRuntime implements AsyncDisposable {
   readonly streamHub: DeviceStreamHub;
   readonly sessionRegistry: SessionRegistry;
   readonly tasks: TaskStore = createTaskStore();
+  readonly profilePushTickets = new ProfilePushTicketStore();
   private readonly opts: CoreRuntimeOptions;
   private cachedRuntimes: Awaited<ReturnType<typeof detectRuntimes>> | null = null;
   private allowedRemoteHosts: readonly string[] = [];
@@ -430,6 +437,43 @@ export class CoreRuntime implements AsyncDisposable {
       getActiveSessionIds: () => this.sessionRegistry.list().map((s) => s.sessionId),
       getActiveRunIds: () => new Set([...this.tasks.running.values()].filter((t) => !t.isTerminal).map((t) => t.taskId)),
       onSkillsChanged: () => this.opts.wsHub.broadcastControl({ type: "skills_changed" }),
+    });
+    const resolveChromePlugin = () =>
+      this.pluginRegistry.getRawInProcessPlugin("chrome-cdp") as {
+        getDebugEndpoint?: (id: string) => ChromeDebugEndpointInfo | null;
+      } | null;
+    const devToolsDeps = {
+      resolveEndpoint: (instanceId: string) => resolveChromePlugin()?.getDebugEndpoint?.(instanceId) ?? null,
+      isHttps: () => this.opts.protocol === "https",
+    };
+    registerChromeDevToolsProxy(app, devToolsDeps);
+    this.opts.wsHub.registerWsUpgrade(createDevToolsWsUpgradeHandler(devToolsDeps));
+    const serveProfilePushScript = (isPs: boolean, hostHeader: string | undefined, pluginId?: string) => {
+      const port = this.opts.getPort();
+      const { host, port: effPort } = extractSetupHostAndPort(hostHeader ?? `127.0.0.1:${port}`, port);
+      const protocol: "http" | "https" = this.opts.protocol === "https" ? "https" : "http";
+      const opts = { host, port: effPort, protocol, pluginId, caPemSha256: this.opts.caPemSha256 ?? null };
+      const body = isPs ? renderProfilePushPowerShellScript(opts) : renderProfilePushShellScript(opts);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": `${isPs ? "text/plain" : "text/x-shellscript"}; charset=utf-8`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    };
+    app.get("/profiles/push.sh", (c) => serveProfilePushScript(false, c.req.header("host"), c.req.query("pluginId")));
+    app.get("/profiles/push.ps1", (c) => serveProfilePushScript(true, c.req.header("host"), c.req.query("pluginId")));
+    registerPluginProfileRoutes(app, {
+      pluginRegistry: this.pluginRegistry,
+      ticketStore: this.profilePushTickets,
+      isRemoteMode: () => this.opts.isRemoteMode?.() ?? false,
+      getTlsInfo: () => ({
+        protocol: this.opts.protocol === "https" ? "https" : "http",
+        caPemSha256: this.opts.caPemSha256 ?? null,
+        port: this.opts.getPort(),
+      }),
     });
     registerChatTaskRoutes(app, {
       paths: this.paths,

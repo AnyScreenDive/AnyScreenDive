@@ -33,6 +33,7 @@ import {
   upsertTab,
   type ChromeTabInfo,
 } from "./cdp-targets.ts";
+import { importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 import { buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
 import {
   normalizeEvenSize,
@@ -89,6 +90,8 @@ export interface SessionLogger {
   error(msg: string): void;
 }
 
+export type ChromeTargetSwitchEvent = { fromTargetId: string | null; toTargetId: string; currentUrl: string; generation: number };
+export type ChromeTargetSwitchHook = (event: ChromeTargetSwitchEvent) => Promise<{ ok: boolean; errorCode?: string; message?: string } | void>;
 type ChromeState = SessionLifecycleState<CdpClient, AsyncDisposableStack, ManagedSubprocess>;
 type ChromeAttached = AttachedSessionState<CdpClient, AsyncDisposableStack, ManagedSubprocess>;
 type ChromeProcess = ManagedProcessHandle<ManagedSubprocess>;
@@ -100,6 +103,8 @@ export class ChromeCdpSession {
   private readonly logger: SessionLogger;
   private readonly onUrlChanged: (url: string) => void;
   private readonly onViewportChanged: (width: number, height: number) => Promise<void>;
+  private readonly onTargetSwitch?: ChromeTargetSwitchHook;
+  private readonly beforeInitialNavigate?: (client: CdpClient) => Promise<void>;
   private readonly readRuntime: () => Promise<ManagedChromeRuntime | null>;
   private readonly writeRuntime: (runtime: ManagedChromeRuntime | null) => Promise<void>;
   private readonly lifecycleQueue = new PQueue({ concurrency: 1 });
@@ -133,6 +138,8 @@ export class ChromeCdpSession {
     streamBackend?: ChromeStreamBackend;
     onUrlChanged: (url: string) => void;
     onViewportChanged: (width: number, height: number) => Promise<void>;
+    onTargetSwitch?: ChromeTargetSwitchHook;
+    beforeInitialNavigate?: (client: CdpClient) => Promise<void>;
     readRuntime: () => Promise<ManagedChromeRuntime | null>;
     writeRuntime: (runtime: ManagedChromeRuntime | null) => Promise<void>;
   }) {
@@ -141,6 +148,8 @@ export class ChromeCdpSession {
     this.backend = opts.streamBackend ?? "screencast";
     this.onUrlChanged = opts.onUrlChanged;
     this.onViewportChanged = opts.onViewportChanged;
+    this.onTargetSwitch = opts.onTargetSwitch;
+    this.beforeInitialNavigate = opts.beforeInitialNavigate;
     this.readRuntime = opts.readRuntime;
     this.writeRuntime = opts.writeRuntime;
     this.currentUrl = opts.record.lastURL || "about:blank";
@@ -188,6 +197,7 @@ export class ChromeCdpSession {
   get isReady(): boolean { return this.state.phase === "attached"; }
   get cdpPort(): number { return this.state.phase === "attached" ? this.state.cdpPort : 0; }
   get activeTargetId(): string | null { return this.state.phase === "attached" ? this.state.targetId : null; }
+  get isScreencasting(): boolean { return this.state.phase === "attached" && this.backend === "screencast" && this.state.screencast === "running"; }
 
   private getAttached(): ChromeAttached | null {
     return this.state.phase === "attached" ? this.state : null;
@@ -299,6 +309,7 @@ export class ChromeCdpSession {
       throw err;
     }
     if (this.abortController.signal.aborted || this.state.phase !== "attached") return;
+    if (this.beforeInitialNavigate) await this.beforeInitialNavigate(this.state.client).catch((e) => this.logger.warn(String(e)));
     if (this.record.lastURL && this.record.lastURL !== "about:blank" && this.currentUrl === "about:blank") {
       await this.navigate(this.record.lastURL, false).catch((err) => this.logger.warn(String(err)));
     }
@@ -892,6 +903,8 @@ export class ChromeCdpSession {
     await this.ensureStarted();
     const clean = targetId.trim();
     if (!clean) throw new Error("Missing targetId");
+    const ack = await this.onTargetSwitch?.({ fromTargetId: this.activeTargetId, toTargetId: clean, currentUrl: this.currentUrl, generation: this.generation });
+    if (ack && ack.ok === false) throw new OspPluginError({ status: 409, errorCode: ack.errorCode ?? "TARGET_SWITCH_REJECTED", message: ack.message ?? "Target switch rejected", generation: this.generation });
     const port = this.cdpPort;
     await this.lifecycleQueue.add(async () => {
       await withCdpTimeout(CDP.Activate({ host: "127.0.0.1", port, id: clean }), 2_500, "CDP.Activate").catch(() => {});
@@ -936,37 +949,37 @@ export class ChromeCdpSession {
 
   async setCookies(cookies: readonly CookieInput[]) {
     await this.ensureStarted();
+    const a = this.getAttached();
+    if (!a) throw new Error("CDP client unavailable");
+    return applyCookiesViaCdp(a.client, cookies, this.currentUrl !== "about:blank" ? this.currentUrl : "");
+  }
+  async importCookies(cookies: readonly CdpCookieInput[]) {
+    await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
-    return applyCookiesViaCdp(attached.client, cookies, this.currentUrl !== "about:blank" ? this.currentUrl : "");
+    return importCookiesInBatches(attached.client, cookies);
   }
-
-  async setHeaders(globalHeaders: Record<string, string>, rules: readonly HeaderRule[]) {
-    await this.ensureStarted();
-    this.network.setHeaders(globalHeaders, rules);
-    await this.syncFetchInterception();
-    return { fetchPatterns: this.network.getFetchPatterns().length };
-  }
-
+  async setHeaders(g: Record<string, string>, r: readonly HeaderRule[]) { await this.ensureStarted(); this.network.setHeaders(g, r); await this.syncFetchInterception(); return { fetchPatterns: this.network.getFetchPatterns().length }; }
   private async terminateProcess(procHandle: ChromeProcess, timeoutMs: number): Promise<void> {
-    if (procHandle.proc && isChildAlive(procHandle.proc, process.platform)) {
-      await terminateChildTreeAsync(procHandle.proc, process.platform, timeoutMs);
-    } else if (!procHandle.proc && procHandle.pid > 1) {
-      try { process.kill(procHandle.pid, "SIGTERM"); } catch {}
-    }
+    if (procHandle.proc && isChildAlive(procHandle.proc, process.platform)) await terminateChildTreeAsync(procHandle.proc, process.platform, timeoutMs);
+    else if (!procHandle.proc && procHandle.pid > 1) try { process.kill(procHandle.pid, "SIGTERM"); } catch {}
   }
-
   async stop(opts: { killProcess?: boolean } = {}): Promise<void> {
     if (this.state.phase === "closed") return;
     if (this.state.phase === "closing") return this.state.promise;
     let resolveStop!: () => void;
     const stopPromise = new Promise<void>((resolve) => { resolveStop = resolve; });
+    const clientToFlush = this.state.phase === "attached" ? this.state.client : null;
     const { nextState, stackToDispose, processToHandle } = beginClosing(this.state, stopPromise);
     this.state = nextState;
     try {
       this.abortController.abort();
       for (const w of [...this.navWaiters]) { this.navWaiters.delete(w); w.resolve(null); }
       await this.x11Capture.stop().catch(() => {});
+      if (clientToFlush && processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
+        await withCdpTimeout(clientToFlush.Browser.close(), 1_500, "Browser.close").catch(() => {});
+        if (processToHandle.proc) for (let i = 0; i < 15 && isChildAlive(processToHandle.proc, process.platform); i += 1) await new Promise((r) => setTimeout(r, 100));
+      }
       if (stackToDispose) await stackToDispose.disposeAsync().catch(() => {});
       if (processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
         await this.terminateProcess(processToHandle, 2_000);

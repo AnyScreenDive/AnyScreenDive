@@ -11,7 +11,6 @@ import {
   parseDeviceId,
   parsePluginId,
   toIsoTimestampUtc,
-  type CreateInProcessPlugin,
   type DeviceDTO,
   type DeviceId,
   type DeviceInputEvent,
@@ -23,7 +22,10 @@ import {
   type InProcessPluginContext,
   type OspCallOptions,
   type OspDevicePlugin,
+  type OspImportProfilesResponse,
+  type OspListProfilesResponse,
   type OspManifest,
+  type OspProfileImportInput,
   type OspStreamSession,
   type OspStreamSink,
   type ToolCallRequest,
@@ -33,14 +35,21 @@ import {
 import {
   BrowserInstanceConfigSchema,
   BrowserInstanceStore,
+  discoverBrowserBuilds,
   INSTANCE_CONFIG_JSON_SCHEMA,
   resolveBrowserExecutable,
   type BrowserInstanceRecord,
 } from "./browser-discovery.ts";
-import { ChromeCdpSession } from "./cdp-session.ts";
+import { ChromeCdpSession, type ChromeTargetSwitchEvent } from "./cdp-session.ts";
+import { type CdpCookieInput } from "./cookie-import.ts";
 import { probeX11H264Support, type ChromeStreamBackend } from "./h264-x11-stream.ts";
 import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
 import { withCdpTimeout } from "./process-safety.ts";
+import {
+  BrowserProfileStore,
+  formatUniqueBrowserName,
+  syncProfileCookiesIfNeeded,
+} from "./profile-store.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
 export { OspPluginError } from "@anyscreendive/protocol";
@@ -68,6 +77,36 @@ export {
 } from "./web-network.ts";
 export { clampViewportSize, computeScreencastSize, mapBinaryKeycodeToEvent, mapDeviceInputToCdp, mapNormalizedToCssPoint, resolveLocateQueryCoords } from "./input-map.ts";
 export { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
+export { dedupeAndNormalizeCookies, type CdpCookieInput } from "./cookie-import.ts";
+export {
+  BrowserProfileStore,
+  discoverHostChromeInstanceProfiles,
+  formatUniqueBrowserName,
+  readAvatarDataUrl,
+  syncProfileCookiesIfNeeded,
+} from "./profile-store.ts";
+export type { ChromeTargetSwitchEvent } from "./cdp-session.ts";
+
+export interface ChromeDebugEndpoint {
+  readonly cdpPort: number;
+  readonly activeTargetId: string | null;
+  readonly isScreencasting: boolean;
+}
+
+export interface ChromeCdpPluginOptions {
+  readonly storageFilePath?: string;
+  readonly browsersDir?: string;
+  readonly skillsDir?: string;
+  readonly onTargetSwitch?: (
+    deviceId: string,
+    event: ChromeTargetSwitchEvent,
+  ) => Promise<{ ok: boolean; errorCode?: string; message?: string } | void>;
+  readonly extractHostProfileCookies?: (directoryName: string) => Promise<CdpCookieInput[]>;
+}
+
+export interface ChromeCdpInProcessPlugin extends OspDevicePlugin {
+  getDebugEndpoint(deviceId: string): ChromeDebugEndpoint | null;
+}
 
 const PLUGIN_ID = parsePluginId("chrome-cdp");
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -114,12 +153,23 @@ function toDeviceDto(
       deviceScaleFactor: effectiveDsf,
       quality: record.quality,
       generation: session?.currentGeneration ?? 1,
+      ...(record.profileId ? { profileId: record.profileId } : {}),
+      ...(record.profileName ? { profileName: record.profileName } : {}),
+      ...(record.profileAvatarDataUrl ? { profileAvatarDataUrl: record.profileAvatarDataUrl } : {}),
+      ...(record.profileSource ? { profileSource: record.profileSource } : {}),
     },
   };
 }
 
-export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginContext): Promise<OspDevicePlugin> => {
-  const store = new BrowserInstanceStore(ctx.dataDir);
+export const createPlugin = async (
+  ctx: InProcessPluginContext,
+  options: ChromeCdpPluginOptions = {},
+): Promise<ChromeCdpInProcessPlugin> => {
+  const store = new BrowserInstanceStore(ctx.dataDir, {
+    storageFilePath: options.storageFilePath,
+    browsersDir: options.browsersDir,
+  });
+  const profileStore = new BrowserProfileStore(path.join(store.instancesDir, "profiles"));
   const defaultBackend: ChromeStreamBackend = (await probeX11H264Support()) ? "x11-h264" : "screencast";
   const sessions = new Map<string, ChromeCdpSession>();
   const leases = new Map<string, { leaseId: string; expiresAtMs: number }>();
@@ -131,8 +181,8 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
     name: "Chrome CDP",
     version: "1.0.0",
     providerKind: "in-process",
-    features: [OSP_FEATURES.INSTANCE_CRUD, OSP_FEATURES.BINARY_INPUT],
-    skillsDir: SKILLS_DIR,
+    features: [OSP_FEATURES.INSTANCE_CRUD, OSP_FEATURES.INSTANCE_PROFILES, OSP_FEATURES.BINARY_INPUT],
+    skillsDir: options.skillsDir?.trim() || SKILLS_DIR,
     instanceConfigSchema: INSTANCE_CONFIG_JSON_SCHEMA,
   };
 
@@ -159,6 +209,25 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
         const cur = recordsById.get(record.id);
         if (cur) recordsById.set(record.id, { ...cur, viewportWidth, viewportHeight });
       },
+      onTargetSwitch: options.onTargetSwitch ? (event) => options.onTargetSwitch!(record.id, event) : undefined,
+      beforeInitialNavigate: record.profileId
+        ? async (client) => {
+            await syncProfileCookiesIfNeeded({
+              client,
+              userDataDirPath: record.userDataDirPath,
+              profileId: record.profileId!,
+              profileUpdatedAt: record.profileUpdatedAt ?? "v1",
+              logger: ctx.logger,
+              loadCookies: async () => {
+                if (record.profileId!.startsWith("host:")) {
+                  const dirName = record.profileId!.slice("host:".length);
+                  return options.extractHostProfileCookies ? options.extractHostProfileCookies(dirName) : [];
+                }
+                return profileStore.readImportedCookies(record.profileId!);
+              },
+            });
+          }
+        : undefined,
       readRuntime: () => store.readRuntime(record.id),
       writeRuntime: (rt) => store.writeRuntime(record.id, rt),
     });
@@ -197,9 +266,40 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
         });
       }
       const browserPath = await resolveBrowserExecutable(parsed.data.browserPath);
-      const record = await store.create(parsed.data, browserPath);
+      const profileId = parsed.data.profileId?.trim();
+      const profileMeta = profileId ? await profileStore.getProfileMeta(profileId) : null;
+      if (profileId && !profileMeta) {
+        throw new OspPluginError({
+          status: 404,
+          errorCode: "NOT_FOUND",
+          message: `Unknown Chrome profile: ${profileId}`,
+        });
+      }
+      const existingNames = [...recordsById.values()].map((r) => r.name);
+      const resolvedName =
+        parsed.data.name?.trim() ||
+        (profileMeta ? formatUniqueBrowserName(profileMeta.profileName, existingNames) : "Chrome");
+      const record = await store.create(parsed.data, browserPath, profileMeta ?? undefined, resolvedName);
       recordsById.set(record.id, record);
       return toDeviceDto(record, undefined, false, defaultBackend);
+    },
+
+    async listProfiles(): Promise<OspListProfilesResponse> {
+      const builds = await discoverBrowserBuilds().catch(() => []);
+      const browserOptions = builds.map((b) => ({
+        value: b.path,
+        label: `${b.name}${b.version ? ` ${b.version}` : ""}`,
+        description: b.source,
+      }));
+      return profileStore.listProfiles({ browserPath: browserOptions });
+    },
+
+    async importProfiles(profiles: readonly OspProfileImportInput[]): Promise<OspImportProfilesResponse> {
+      return profileStore.importProfiles(profiles);
+    },
+
+    async deleteProfile(profileId: string): Promise<void> {
+      await profileStore.deleteProfile(profileId);
     },
 
     async deleteDevice(deviceId: DeviceId): Promise<void> {
@@ -339,6 +439,16 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
       sessions.clear();
       leases.clear();
       await Promise.allSettled(active.map((s) => s.stop({ killProcess: true })));
+    },
+
+    getDebugEndpoint(deviceId: string): ChromeDebugEndpoint | null {
+      const session = sessions.get(deviceId);
+      if (!session || session.cdpPort <= 0) return null;
+      return {
+        cdpPort: session.cdpPort,
+        activeTargetId: session.activeTargetId,
+        isScreencasting: session.isScreencasting,
+      };
     },
   };
 };

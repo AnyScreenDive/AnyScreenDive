@@ -335,6 +335,7 @@ export function buildManagedChromeLaunchArgs(opts: {
     "--no-service-autorun",
     "--disable-sync",
     "--disable-dev-shm-usage",
+    ...(platform === "linux" ? ["--password-store=basic"] : []),
     `--proxy-bypass-list=${DEFAULT_PROXY_BYPASS}`,
     ...(sandbox.disable ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
     initialUrl,
