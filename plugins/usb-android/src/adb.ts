@@ -11,6 +11,14 @@ import { toErrorMessage, toUtcIsoSecond } from "./errors.ts";
 
 export type AdbDeviceState = "device" | "unauthorized" | "no permissions" | "offline";
 export type AdbDeviceKind = "usb" | "wireless" | "emulator";
+export type PathResolver = string | (() => Promise<string | null> | string | null);
+
+export async function resolveOptionalPath(resolver?: PathResolver): Promise<string | null> {
+  if (!resolver) return null;
+  const raw = typeof resolver === "function" ? await resolver() : resolver;
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 export interface AdbDiscoveredDevice {
   readonly serial: string;
@@ -416,20 +424,28 @@ export interface AdbExecResult {
 export class AdbClient {
   private readonly dataDir: string;
   private readonly forwardsFile: string;
+  private readonly adbPathResolver?: PathResolver;
   private readonly forwardsQueue = new PQueue({ concurrency: 1 });
   private readonly activeForwards = new Map<string, ForwardRecord>();
   private cachedAdbPath: string | null = null;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, opts: { readonly adbPath?: PathResolver } = {}) {
     this.dataDir = dataDir;
     this.forwardsFile = path.join(dataDir, "active-forwards.json");
+    this.adbPathResolver = opts.adbPath;
+  }
+
+  private async resolveAdb(): Promise<string | null> {
+    const custom = await resolveOptionalPath(this.adbPathResolver);
+    if (custom) return custom;
+    if (this.cachedAdbPath && (await isExecutableFile(this.cachedAdbPath))) return this.cachedAdbPath;
+    const resolved = await resolveAdbPath();
+    if (resolved) this.cachedAdbPath = resolved;
+    return resolved;
   }
 
   async requireAdbPath(): Promise<string> {
-    if (this.cachedAdbPath && (await isExecutableFile(this.cachedAdbPath))) {
-      return this.cachedAdbPath;
-    }
-    const resolved = await resolveAdbPath();
+    const resolved = await this.resolveAdb();
     if (!resolved) {
       throw new OspPluginError({
         status: 503,
@@ -437,7 +453,6 @@ export class AdbClient {
         message: "Android platform-tools (adb) not found. Install Android SDK platform-tools or set ADB_PATH.",
       });
     }
-    this.cachedAdbPath = resolved;
     return resolved;
   }
 
@@ -492,9 +507,8 @@ export class AdbClient {
   }
 
   async listDevices(signal?: AbortSignal): Promise<AdbDiscoveredDevice[]> {
-    const adb = await resolveAdbPath();
+    const adb = await this.resolveAdb();
     if (!adb) return [];
-    this.cachedAdbPath = adb;
     const res = await execa(adb, ["devices", "-l"], {
       timeout: 4_000,
       cancelSignal: signal,
@@ -531,9 +545,8 @@ export class AdbClient {
   }
 
   async pruneOfflineAndReconnect(serials: readonly string[], signal?: AbortSignal): Promise<void> {
-    const adb = await resolveAdbPath();
+    const adb = await this.resolveAdb();
     if (!adb) return;
-    this.cachedAdbPath = adb;
     const managed = new Set(serials);
     try {
       const devices = await this.listDevices(signal);

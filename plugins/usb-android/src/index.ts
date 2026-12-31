@@ -40,6 +40,7 @@ import {
   parseWirelessHostPort,
   parseWirelessInstanceInput,
   type AdbDiscoveredDevice,
+  type PathResolver,
   type StoredWirelessDevice,
 } from "./adb.ts";
 import { isAbortError, toAbortError, toErrorMessage } from "./errors.ts";
@@ -99,15 +100,19 @@ function toDeviceDto(opts: {
   };
 }
 
-function buildDeviceList(
+export function buildDeviceList(
   discovered: readonly AdbDiscoveredDevice[],
   configured: readonly StoredWirelessDevice[],
   leases: ReadonlyMap<string, ActiveLease>,
   sessions: ReadonlyMap<string, ScrcpyDeviceSession>,
   nowMs: number,
+  opts: { readonly ignoreEmulators?: boolean } = {},
 ): DeviceDTO[] {
+  const filteredDiscovered = opts.ignoreEmulators === true
+    ? discovered.filter((dev) => dev.kind !== "emulator")
+    : discovered;
   const bySerial = new Map<string, AdbDiscoveredDevice>();
-  for (const dev of discovered) bySerial.set(dev.serial, dev);
+  for (const dev of filteredDiscovered) bySerial.set(dev.serial, dev);
 
   const isLeased = (serial: string): boolean => {
     const lease = leases.get(serial);
@@ -117,7 +122,7 @@ function buildDeviceList(
   const results: DeviceDTO[] = [];
   const handled = new Set<string>();
 
-  for (const dev of discovered) {
+  for (const dev of filteredDiscovered) {
     const saved = configured.find((item) => item.id === dev.serial);
     const session = sessions.get(dev.serial);
     const online = dev.isReady;
@@ -160,11 +165,23 @@ function buildDeviceList(
   return results;
 }
 
+export type { PathResolver } from "./adb.ts";
+export { AdbClient } from "./adb.ts";
+export { resolveScrcpyServer } from "./scrcpy-stream.ts";
+
 export interface UsbAndroidPluginOptions {
   readonly allowLinux?: boolean;
+  /** Optional custom `adb` executable path or async resolver (overrides PATH/ADB_PATH when non-empty). */
+  readonly adbPath?: PathResolver;
+  /** Optional custom `scrcpy-server` JAR path or async resolver (overrides cache/download when non-empty). */
+  readonly scrcpyServerPath?: PathResolver;
+  /** Exclude `emulator-*` ADB devices when another VM plugin manages local emulators. */
+  readonly ignoreEmulators?: boolean;
+  /** Optional explicit skills directory override for bundled apps. */
+  readonly skillsDir?: string;
 }
 
-export default async function createPlugin(
+export async function createPlugin(
   ctx: InProcessPluginContext,
   options: UsbAndroidPluginOptions = {},
 ): Promise<OspDevicePlugin> {
@@ -175,7 +192,8 @@ export default async function createPlugin(
       message: "USB Android plugin is disabled on Linux (allowLinux=false).",
     });
   }
-  const adb = new AdbClient(ctx.dataDir);
+  const adb = new AdbClient(ctx.dataDir, { adbPath: options.adbPath });
+  const ignoreEmulators = options.ignoreEmulators === true;
   const store = new WirelessInstanceStore(ctx.dataDir);
   const leases = new Map<string, ActiveLease>();
   const sessions = new Map<string, ScrcpyDeviceSession>();
@@ -186,7 +204,7 @@ export default async function createPlugin(
     version: PLUGIN_VERSION,
     providerKind: "in-process",
     features: [OSP_FEATURES.INSTANCE_CRUD, OSP_FEATURES.BINARY_INPUT],
-    skillsDir: resolveSkillsDir(),
+    skillsDir: options.skillsDir?.trim() || resolveSkillsDir(),
     instanceConfigSchema: WIRELESS_INSTANCE_CONFIG_SCHEMA,
   };
 
@@ -200,14 +218,24 @@ export default async function createPlugin(
     ctx.logger.warn(`Stale adb forward cleanup skipped: ${toErrorMessage(err)}`);
   });
   // Asynchronously pre-warm scrcpy-server cache/verification so first viewer skips cold download delay.
-  void resolveScrcpyServer({ dataDir: ctx.dataDir, logger: ctx.logger, signal: prewarmAbort.signal }).catch((err) => {
+  void resolveScrcpyServer({
+    dataDir: ctx.dataDir,
+    logger: ctx.logger,
+    signal: prewarmAbort.signal,
+    scrcpyServerPath: options.scrcpyServerPath,
+  }).catch((err) => {
     if (!stopped) ctx.logger.warn(`scrcpy-server pre-warm skipped: ${toErrorMessage(err)}`);
   });
 
   const getOrCreateSession = (serial: string): ScrcpyDeviceSession => {
     let session = sessions.get(serial);
     if (!session) {
-      session = new ScrcpyDeviceSession(serial, { adb, dataDir: ctx.dataDir, logger: ctx.logger });
+      session = new ScrcpyDeviceSession(serial, {
+        adb,
+        dataDir: ctx.dataDir,
+        logger: ctx.logger,
+        scrcpyServerPath: options.scrcpyServerPath,
+      });
       sessions.set(serial, session);
     }
     return session;
@@ -260,7 +288,9 @@ export default async function createPlugin(
       } catch (err) {
         ctx.logger.warn(`adb listDevices failed: ${toErrorMessage(err)}`);
       }
-      return buildDeviceList(discovered, store.list(), leases, sessions, Date.now());
+      return buildDeviceList(discovered, store.list(), leases, sessions, Date.now(), {
+        ignoreEmulators,
+      });
     },
 
     async createDevice(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO> {
@@ -557,3 +587,5 @@ export default async function createPlugin(
 
   return plugin;
 }
+
+export default createPlugin;

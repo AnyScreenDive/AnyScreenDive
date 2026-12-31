@@ -16,7 +16,7 @@ import { execa } from "execa";
 import PQueue from "p-queue";
 import pRetry, { AbortError } from "p-retry";
 import writeFileAtomic from "write-file-atomic";
-import { type AdbClient, findBinaryOnPath, getAdbStateHint } from "./adb.ts";
+import { type AdbClient, type PathResolver, findBinaryOnPath, getAdbStateHint, resolveOptionalPath } from "./adb.ts";
 import { isAbortError, raceCallerAbort, throwIfAborted, toAbortError, toErrorMessage } from "./errors.ts";
 import {
   ScrcpyStreamNormalizer,
@@ -151,6 +151,7 @@ export async function resolveScrcpyServer(opts: {
   dataDir: string;
   logger: PluginLogger;
   signal?: AbortSignal;
+  scrcpyServerPath?: PathResolver;
 }): Promise<ScrcpyServerInfo> {
   const version = process.env.SCRCPY_SERVER_VERSION?.trim() || DEFAULT_SCRCPY_SERVER_VERSION;
   const envSha256 = process.env.SCRCPY_SERVER_SHA256?.trim() || undefined;
@@ -170,14 +171,14 @@ export async function resolveScrcpyServer(opts: {
   if (!version.startsWith(`${compatMinor}.`)) {
     opts.logger.warn(`SCRCPY_SERVER_VERSION "${version}" differs from ScrcpyOptions3_3_3 (${compatMinor}.x); handshake or framing may fail.`);
   }
-  const explicit = process.env.SCRCPY_SERVER_PATH?.trim();
+  const explicit = (await resolveOptionalPath(opts.scrcpyServerPath)) ?? process.env.SCRCPY_SERVER_PATH?.trim();
   if (explicit) {
     if (!(await fileExists(explicit))) {
-      throw new OspPluginError({ status: 503, errorCode: "SCRCPY_SERVER_NOT_FOUND", message: `SCRCPY_SERVER_PATH does not exist: ${explicit}` });
+      throw new OspPluginError({ status: 503, errorCode: "SCRCPY_SERVER_NOT_FOUND", message: `scrcpy-server path does not exist: ${explicit}` });
     }
     const explicitBytes = await readFile(explicit).catch(() => null);
     if (!explicitBytes || !isValidScrcpyJar(explicitBytes, envSha256)) {
-      throw new OspPluginError({ status: 503, errorCode: "SCRCPY_SERVER_INVALID", message: `SCRCPY_SERVER_PATH is not a valid scrcpy-server jar: ${explicit}` });
+      throw new OspPluginError({ status: 503, errorCode: "SCRCPY_SERVER_INVALID", message: `scrcpy-server path is not a valid jar: ${explicit}` });
     }
     return { path: explicit, version };
   }
@@ -396,22 +397,8 @@ export class ScrcpyDeviceSession {
   private disposed = false;
 
   readonly serial: string;
-  private readonly opts: {
-    adb: AdbClient;
-    dataDir: string;
-    logger: PluginLogger;
-    quality?: ScrcpyQualityPreset;
-  };
-
-  constructor(
-    serial: string,
-    opts: {
-      adb: AdbClient;
-      dataDir: string;
-      logger: PluginLogger;
-      quality?: ScrcpyQualityPreset;
-    },
-  ) {
+  private readonly opts: { adb: AdbClient; dataDir: string; logger: PluginLogger; quality?: ScrcpyQualityPreset; scrcpyServerPath?: PathResolver };
+  constructor(serial: string, opts: { adb: AdbClient; dataDir: string; logger: PluginLogger; quality?: ScrcpyQualityPreset; scrcpyServerPath?: PathResolver }) {
     this.serial = serial;
     this.opts = opts;
   }
@@ -645,6 +632,7 @@ export class ScrcpyDeviceSession {
         dataDir: this.opts.dataDir,
         logger: this.opts.logger,
         signal: combinedSignal,
+        scrcpyServerPath: this.opts.scrcpyServerPath,
       });
       const adbPath = await this.opts.adb.requireAdbPath();
       const scid = generateScid();

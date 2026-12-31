@@ -8,6 +8,7 @@ import {
   ADB_NO_PERMISSIONS_HINT,
   ADB_OFFLINE_HINT,
   ADB_UNAUTHORIZED_HINT,
+  AdbClient,
   WIRELESS_INSTANCE_CONFIG_SCHEMA,
   WirelessInstanceStore,
   classifyAdbConnectOutput,
@@ -18,6 +19,7 @@ import {
   parseWirelessHostPort,
   parseWirelessInstanceInput,
 } from "../src/adb.ts";
+import { buildDeviceList, createPlugin } from "../src/index.ts";
 import {
   DEFAULT_SCRCPY_SERVER_SHA256,
   buildScrcpyDownloadCandidates,
@@ -273,6 +275,85 @@ test("WirelessInstanceStore serializes concurrent upserts without losing records
       ["198.51.100.1:5555", "198.51.100.2:5555", "[fe80::1]:5555"],
     );
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildDeviceList filters emulator devices only when ignoreEmulators is true", () => {
+  const discovered = parseAdbDevices([
+    "List of devices attached",
+    "USB123456              device usb:1-1 model:Pixel_8 transport_id:1",
+    "198.51.100.55:5555     device model:Lab_Phone transport_id:2",
+    "emulator-5554          device model:sdk_gphone64 transport_id:3",
+  ].join("\n"));
+
+  const withEmulators = buildDeviceList(discovered, [], new Map(), new Map(), Date.now());
+  assert.deepEqual(withEmulators.map((d) => d.id), ["USB123456", "198.51.100.55:5555", "emulator-5554"]);
+
+  const withoutEmulators = buildDeviceList(discovered, [], new Map(), new Map(), Date.now(), {
+    ignoreEmulators: true,
+  });
+  assert.deepEqual(withoutEmulators.map((d) => d.id), ["USB123456", "198.51.100.55:5555"]);
+});
+
+test("AdbClient adbPath, resolveScrcpyServer scrcpyServerPath, and createPlugin skillsDir overrides", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-usb-opts-"));
+  const prevAdb = process.env.ADB_PATH;
+  const prevAuto = process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD;
+  const prevScrcpy = process.env.SCRCPY_SERVER_PATH;
+  try {
+    const fallbackAdb = path.join(dir, "fallback-adb");
+    const customAdb = path.join(dir, "custom-adb");
+    const customJar = path.join(dir, "scrcpy-custom.jar");
+    const customSkills = path.join(dir, "custom-skills");
+    await writeFile(fallbackAdb, "#!/bin/sh\nexit 0\n");
+    await chmod(fallbackAdb, 0o755);
+    const fakeZip = new Uint8Array(12_000);
+    fakeZip.set([0x50, 0x4b, 0x03, 0x04], 0);
+    await writeFile(customJar, fakeZip);
+    await chmod(customJar, 0o644);
+
+    process.env.ADB_PATH = fallbackAdb;
+    process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD = "0";
+    delete process.env.SCRCPY_SERVER_PATH;
+
+    // Static string and async resolver override ADB_PATH; null/empty falls back cleanly.
+    const staticAdb = new AdbClient(dir, { adbPath: customAdb });
+    assert.equal(await staticAdb.requireAdbPath(), customAdb);
+    const asyncAdb = new AdbClient(dir, { adbPath: async () => `  ${customAdb}  ` });
+    assert.equal(await asyncAdb.requireAdbPath(), customAdb);
+    const emptyAdb = new AdbClient(dir, { adbPath: async () => null });
+    assert.equal(await emptyAdb.requireAdbPath(), fallbackAdb);
+
+    // Static string and async resolver hit valid local JAR directly without any network download.
+    const logger = { info() {}, warn() {}, error() {} };
+    const fromStatic = await resolveScrcpyServer({ dataDir: dir, logger, scrcpyServerPath: customJar });
+    assert.equal(fromStatic.path, customJar);
+    const fromAsync = await resolveScrcpyServer({ dataDir: dir, logger, scrcpyServerPath: async () => customJar });
+    assert.equal(fromAsync.path, customJar);
+    // Empty resolver falls back to normal lookup (which rejects under AUTO_DOWNLOAD=0).
+    await assert.rejects(
+      () => resolveScrcpyServer({ dataDir: dir, logger, scrcpyServerPath: async () => "   " }),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "SCRCPY_SERVER_NOT_FOUND",
+    );
+
+    // Named createPlugin honors explicit skillsDir override.
+    const plugin = await createPlugin(
+      { dataDir: dir, configDir: dir, logger },
+      { adbPath: customAdb, scrcpyServerPath: customJar, ignoreEmulators: true, skillsDir: customSkills },
+    );
+    try {
+      assert.equal(plugin.manifest.skillsDir, customSkills);
+    } finally {
+      await plugin.stop?.();
+    }
+  } finally {
+    if (prevAdb === undefined) delete process.env.ADB_PATH;
+    else process.env.ADB_PATH = prevAdb;
+    if (prevAuto === undefined) delete process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD;
+    else process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD = prevAuto;
+    if (prevScrcpy === undefined) delete process.env.SCRCPY_SERVER_PATH;
+    else process.env.SCRCPY_SERVER_PATH = prevScrcpy;
     await rm(dir, { recursive: true, force: true });
   }
 });
