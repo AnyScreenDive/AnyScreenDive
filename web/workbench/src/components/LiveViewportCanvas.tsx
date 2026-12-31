@@ -127,7 +127,16 @@ export function LiveViewportCanvas({
   const pointerTrackerRef = useRef(new ActivePointerTracker());
   const screenshotResolversRef = useRef(new Map<string, (blob: Blob | null, err?: string) => void>());
 
-  const [telemetry, setTelemetry] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
+  const isDirtyRect = device.capabilities.codecs[0] === "dirty-rect";
+  const initialTier: MediaDecoderTier = isDirtyRect
+    ? "dirty-rect"
+    : device.capabilities.codecs[0] === "jpeg"
+      ? "jpeg"
+      : "webcodecs-hw";
+  const [telemetry, setTelemetry] = useState<MediaTelemetry>(() => ({
+    ...INITIAL_MEDIA_TELEMETRY,
+    tier: initialTier,
+  }));
   const [capturing, setCapturing] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [noOffscreen, setNoOffscreen] = useState(false);
@@ -142,7 +151,6 @@ export function LiveViewportCanvas({
   const supportsHover = device.capabilities.inputs.includes("hover");
   const supportsMouse = device.capabilities.inputs.includes("mouse");
   const supportsResize = device.capabilities.inputs.includes("resize");
-  const isDirtyRect = device.capabilities.codecs[0] === "dirty-rect";
 
   const resolvedVariant: Exclude<ViewportFrameVariant, "auto"> =
     variant !== "auto"

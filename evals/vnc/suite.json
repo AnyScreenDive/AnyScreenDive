@@ -6,10 +6,10 @@
   "pluginId": "vnc-remote-desktop",
   "description": "10-case end-to-end Linux X11 desktop evaluation suite for the vnc-remote-desktop OSP v1 plugin using deterministic Python 3 stdlib Tkinter and xterm fixtures with zero proprietary software.",
   "prerequisites": [
-    "Linux X11 desktop served over RFB/VNC (TigerVNC Xvnc or Xvfb + x11vnc) reachable by an active vnc-remote-desktop device instance",
+    "Linux X11 desktop served over RFB/VNC (physical GNOME/desktop session via x11vnc -xrandr resize, or headless TigerVNC Xvnc) reachable by an active vnc-remote-desktop device instance",
     "Python 3.10+ with stdlib tkinter (python3-tk) installed on the VNC desktop host",
-    "xterm (optional; falls back automatically to DeskOps built-in Tkinter terminal) and xrandr (optional for 2560x1440 ExtendedDesktopSize resize)",
-    "ASD_EVAL_VNC_DISPLAY (default :99), optional ASD_EVAL_VNC_SSH_HOST for remote X11 fixture control, and optional ASD_EVAL_VNC_WORKDIR (default /tmp/asd-vnc-eval)"
+    "xterm (optional; falls back automatically to DeskOps built-in Tkinter terminal), xdotool, and xrandr/cvt (for 2560x1440 dynamic resize)",
+    "ASD_EVAL_VNC_DISPLAY (default :99), optional ASD_EVAL_VNC_XAUTHORITY (auto-detects /run/user/$(id -u)/gdm/Xauthority or ~/.Xauthority), optional ASD_EVAL_VNC_SSH_HOST for remote X11 fixture control, and optional ASD_EVAL_VNC_WORKDIR (default /tmp/asd-vnc-eval)"
   ],
   "cases": [
     {
@@ -105,7 +105,7 @@
         { "type": "vnc_reset_desktop" },
         { "type": "vnc_create_lockfile", "reason": "RESIDUAL_MAINT_LOCK_99" },
         { "type": "vnc_launch_fixture", "mode": "blind-fault" },
-        { "type": "vnc_launch_xterm", "geometry": "88x26+840+70" }
+        { "type": "vnc_launch_xterm", "geometry": "86x26+910+64" }
       ],
       "afterHooks": [
         { "type": "vnc_clear_lockfile" },
@@ -319,7 +319,7 @@
       "requiredSummaryKeywords": ["VNC-PI-OK-731"],
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
-        { "type": "vnc_launch_xterm", "geometry": "130x36+0+0" }
+        { "type": "vnc_launch_xterm", "geometry": "126x34+120+64" }
       ],
       "afterHooks": [
         { "type": "vnc_reset_desktop" }

@@ -4,6 +4,8 @@
  *
  * Target configuration (100% generic environment variables, zero hardcoded hosts):
  * - `ASD_EVAL_VNC_DISPLAY`: X11 display on the VNC host (default `:99`).
+ * - `ASD_EVAL_VNC_XAUTHORITY`: Optional X11 authority file path. When unset,
+ *   hooks auto-detect `/run/user/$(id -u)/gdm/Xauthority` or `~/.Xauthority`.
  * - `ASD_EVAL_VNC_SSH_HOST`: Optional SSH target (e.g. `eval@vnc-host.example.org`).
  *   When unset, hooks execute locally on `ASD_EVAL_VNC_DISPLAY`.
  * - `ASD_EVAL_VNC_WORKDIR`: Scratch/state directory on the VNC host (default `/tmp/asd-vnc-eval`).
@@ -19,6 +21,7 @@ const LOCAL_FIXTURE_PATH = path.join(SUITE_DIR, "fixtures", "desktop_fixture.py"
 
 export function resolveVncEvalConfig(env = process.env) {
   const display = String(env.ASD_EVAL_VNC_DISPLAY || ":99").trim() || ":99";
+  const xauthority = String(env.ASD_EVAL_VNC_XAUTHORITY || "").trim();
   const sshHost = String(env.ASD_EVAL_VNC_SSH_HOST || "").trim();
   const workdir = (String(env.ASD_EVAL_VNC_WORKDIR || "/tmp/asd-vnc-eval").trim() || "/tmp/asd-vnc-eval").replace(
     /\/+$/,
@@ -26,12 +29,31 @@ export function resolveVncEvalConfig(env = process.env) {
   );
   return {
     display,
+    xauthority,
     sshHost,
     workdir,
     stateDir: `${workdir}/state`,
     pidsDir: `${workdir}/pids`,
     remoteFixturePath: `${workdir}/desktop_fixture.py`,
   };
+}
+
+function buildXEnvSnippet(cfg) {
+  const lines = [`export DISPLAY=${shQuote(cfg.display)}`];
+  if (cfg.xauthority) {
+    lines.push(`export XAUTHORITY=${shQuote(cfg.xauthority)}`);
+  } else {
+    lines.push(
+      'if [ -z "${XAUTHORITY:-}" ]; then',
+      '  if [ -f "/run/user/$(id -u)/gdm/Xauthority" ]; then',
+      '    export XAUTHORITY="/run/user/$(id -u)/gdm/Xauthority"',
+      '  elif [ -f "$HOME/.Xauthority" ]; then',
+      '    export XAUTHORITY="$HOME/.Xauthority"',
+      "  fi",
+      "fi",
+    );
+  }
+  return lines.join("\n");
 }
 
 function shQuote(value) {
@@ -111,7 +133,7 @@ if [ -d ${qPidsDir} ]; then
   done
 fi
 pkill -f ${qFixture} 2>/dev/null || true
-pkill -f 'ASD-EVAL-XTERM' 2>/dev/null || true
+pkill -f '[A]SD-EVAL-XTERM' 2>/dev/null || true
 mkdir -p ${qWorkdir} ${qPidsDir}
 `.trim();
 }
@@ -121,7 +143,7 @@ function buildResizeSnippet(cfg, width, height) {
   const h = Math.max(480, Math.trunc(Number(height) || 1080));
   const modeName = `${w}x${h}`;
   return `
-export DISPLAY=${shQuote(cfg.display)}
+${buildXEnvSnippet(cfg)}
 if command -v xrandr >/dev/null 2>&1; then
   if ! xrandr -s ${shQuote(modeName)} >/dev/null 2>&1; then
     out_name="$(xrandr --query 2>/dev/null | awk '/ connected/{print $1; exit}')"
@@ -137,6 +159,7 @@ if command -v xrandr >/dev/null 2>&1; then
     fi
     xrandr --fb ${shQuote(modeName)} >/dev/null 2>&1 || true
   fi
+  sleep 0.4
 fi
 `.trim();
 }
@@ -179,17 +202,27 @@ export async function runHook(hook, ctx = {}) {
     const resetRes = hook.resetResolution !== false;
     const script = `
 set -euo pipefail
-export DISPLAY=${shQuote(cfg.display)}
+${buildXEnvSnippet(cfg)}
 ${buildStopFixturesSnippet(cfg)}
 rm -rf ${shQuote(cfg.stateDir)}
 mkdir -p ${shQuote(cfg.stateDir)} ${shQuote(cfg.pidsDir)}
-if command -v vncconfig >/dev/null 2>&1; then
-  if ! pgrep -f "vncconfig" >/dev/null 2>&1; then
-    nohup vncconfig -display ${shQuote(cfg.display)} -nowin >/dev/null 2>&1 </dev/null &
-  fi
+has_full_de=0
+if pgrep -x gnome-shell >/dev/null 2>&1 || pgrep -x plasmashell >/dev/null 2>&1 || pgrep -x xfwm4 >/dev/null 2>&1; then
+  has_full_de=1
 fi
-if command -v xsetroot >/dev/null 2>&1; then
-  xsetroot -solid '#1E293B' >/dev/null 2>&1 || true
+if [ "$has_full_de" -eq 1 ]; then
+  if pgrep -x gnome-shell >/dev/null 2>&1 && command -v dbus-send >/dev/null 2>&1; then
+    dbus-send --session --dest=org.gnome.ScreenSaver --type=method_call /org/gnome/ScreenSaver org.gnome.ScreenSaver.SetActive boolean:false >/dev/null 2>&1 || true
+  fi
+else
+  if command -v vncconfig >/dev/null 2>&1 && ! pgrep -x x11vnc >/dev/null 2>&1; then
+    if ! pgrep -f "vncconfig" >/dev/null 2>&1; then
+      nohup vncconfig -display ${shQuote(cfg.display)} -nowin >/dev/null 2>&1 </dev/null &
+    fi
+  fi
+  if command -v xsetroot >/dev/null 2>&1; then
+    xsetroot -solid '#1E293B' >/dev/null 2>&1 || true
+  fi
 fi
 ${resetRes ? buildResizeSnippet(cfg, 1920, 1080) : ""}
 `.trim();
@@ -234,7 +267,7 @@ EOF
     const pidFile = `${cfg.pidsDir}/fixture.pid`;
     const script = `
 set -euo pipefail
-export DISPLAY=${shQuote(cfg.display)}
+${buildXEnvSnippet(cfg)}
 mkdir -p ${shQuote(cfg.stateDir)} ${shQuote(cfg.pidsDir)}
 rm -f ${shQuote(readyFile)}
 nohup python3 ${shQuote(cfg.remoteFixturePath)} \\
@@ -270,7 +303,7 @@ exit 1
     ].join(" \\n ");
     const script = `
 set -euo pipefail
-export DISPLAY=${shQuote(cfg.display)}
+${buildXEnvSnippet(cfg)}
 mkdir -p ${shQuote(cwd)} ${shQuote(cfg.pidsDir)}
 cd ${shQuote(cwd)}
 if command -v xterm >/dev/null 2>&1; then

@@ -235,7 +235,7 @@ async function resolveLatestSessionId(ctx, pluginId, deviceId, previousIds) {
 
 async function clickNewSession(page) {
   const btn = page.locator(
-    'button[aria-label="New session"], button[aria-label="新建会话"], button[aria-label*="New" i]',
+    '[data-testid="new-session-btn"], button[aria-label="New session"], button[aria-label="新对话"], button[aria-label="新建会话"], button[aria-label*="New" i]',
   ).first();
   if (await btn.isVisible({ timeout: 3000 }).catch(() => false)) {
     await btn.click();
@@ -328,8 +328,20 @@ async function runWebUiSuite(suiteId, args) {
   const results = [];
 
   try {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      deviceScaleFactor: 2,
+      locale: args.lang,
+    });
     const page = await context.newPage();
+    await page.addInitScript((lang) => {
+      try {
+        localStorage.setItem("anyscreendive.lang", lang);
+      } catch {}
+      if (document.documentElement) {
+        document.documentElement.lang = lang;
+      }
+    }, args.lang);
     await installPerfObservers(page);
 
     let caseConsoleErrors = [];
@@ -508,6 +520,11 @@ async function runWebUiSuite(suiteId, args) {
           `longTasks=${uxPerf.longTasks}(max ${uxPerf.maxLongTaskMs}ms) err=${caseConsoleErrors.length}/${casePageErrors.length}/${caseFailedReqs.length} ` +
           `reload=${reloadIntact} notes=${score.notes.join("; ") || "OK"}`,
       );
+      if (casePageErrors.length > 0 || caseConsoleErrors.length > 0 || caseFailedReqs.length > 0) {
+        console.log(
+          `  [errors ${testCase.id}] page=${JSON.stringify(casePageErrors)} console=${JSON.stringify(caseConsoleErrors)} http=${JSON.stringify(caseFailedReqs)}`,
+        );
+      }
     }
     await context.close();
   } finally {
@@ -521,6 +538,7 @@ async function runWebUiSuite(suiteId, args) {
       : 0;
   const summary = {
     suiteId,
+    lang: args.lang,
     generatedAt: new Date().toISOString(),
     deviceId: ctx.deviceId,
     caseCount: results.length,

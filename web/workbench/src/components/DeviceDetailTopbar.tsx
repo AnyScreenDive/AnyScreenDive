@@ -85,6 +85,7 @@ export function DeviceDetailTopbar(p: DeviceDetailTopbarProps) {
             <MacTooltip content={t("chat.newSessionTooltip", "Start a new chat")}>
               <button
                 type="button"
+                data-testid="new-session-btn"
                 className="wb-pill-btn is-compact is-secondary-action shrink-0 active:scale-[0.97]"
                 onClick={p.onNewSession}
                 aria-label={t("chat.newSession", "New session")}

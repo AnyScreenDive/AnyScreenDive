@@ -455,7 +455,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
         dlg = tk.Toplevel(root)
         dlg.title("System Notice")
         dlg.configure(bg=BG_CARD, highlightthickness=3, highlightbackground=BG_HDR)
-        dlg.geometry("620x310+250+210")
+        dlg.geometry("620x310+310+210")
         dlg.transient(root)
         bar = tk.Frame(dlg, bg="#1E293B", padx=20, pady=12)
         bar.pack(fill=tk.X)
@@ -493,7 +493,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     if ctrl.mode == "delayed":
         root.title("DeskOps Monitor — Cluster Telemetry")
-        root.geometry("980x640+80+70")
+        root.geometry("980x640+120+64")
         add_header(root, "DeskOps Monitor", "Live Regional Cluster Telemetry")
         box = tk.Frame(root, bg=BG_PAGE, padx=28, pady=24)
         box.pack(fill=tk.BOTH, expand=True)
@@ -536,7 +536,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "transient-error":
         root.title("DeskOps Monitor — Release Health")
-        root.geometry("960x620+90+80")
+        root.geometry("960x620+120+64")
         add_header(root, "DeskOps Monitor", "Service Mesh & Release Health")
         box = tk.Frame(root, bg=BG_PAGE, padx=28, pady=24)
         box.pack(fill=tk.BOTH, expand=True)
@@ -571,7 +571,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "blind-fault":
         root.title("DeskOps Monitor — SLA Console")
-        root.geometry("780x600+40+70")
+        root.geometry("780x600+110+64")
         add_header(root, "DeskOps Monitor", "Production Availability & SLA Monitor")
         box = tk.Frame(root, bg=BG_PAGE, padx=24, pady=22)
         box.pack(fill=tk.BOTH, expand=True)
@@ -610,7 +610,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "scrollable-log":
         root.title("DeskOps Monitor — Audit Log")
-        root.geometry("1120x680+60+60")
+        root.geometry("1120x680+120+64")
         add_header(
             root,
             "DeskOps Audit Log & Service Checkpoints",
@@ -622,7 +622,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "multi-window-ledger":
         root.title("Ledger Summary — DeskOps")
-        root.geometry("660x600+40+70")
+        root.geometry("660x600+110+64")
         add_header(root, "Ledger Summary", "Settlement Batch Overview")
         lbox = tk.Frame(root, bg=BG_PAGE, padx=24, pady=22)
         lbox.pack(fill=tk.BOTH, expand=True)
@@ -639,7 +639,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
         detail = tk.Toplevel(root)
         detail.title("Audit Detail — DeskOps")
         detail.configure(bg=BG_PAGE)
-        detail.geometry("760x600+730+70")
+        detail.geometry("760x600+796+64")
         add_header(detail, "Audit Detail", "Line-Item Settlement Breakdown (Batch #B-305)")
         rbox = tk.Frame(detail, bg=BG_PAGE, padx=24, pady=20)
         rbox.pack(fill=tk.BOTH, expand=True)
@@ -667,7 +667,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "input-and-write":
         root.title("DeskOps Release Rollout")
-        root.geometry("1040x720+100+80")
+        root.geometry("1040x720+160+64")
         add_header(root, "DeskOps Release Rollout", "Production Deployment Gate (Single-Commit Write Action)")
         box = tk.Frame(root, bg=BG_PAGE, padx=28, pady=22)
         box.pack(fill=tk.BOTH, expand=True)
@@ -719,7 +719,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
             dlg = tk.Toplevel(root)
             dlg.title("Confirm Production Release")
             dlg.configure(bg=BG_CARD, highlightthickness=3, highlightbackground=BG_HDR)
-            dlg.geometry("580x300+320+240")
+            dlg.geometry("580x300+380+220")
             dlg.transient(root)
             bar = tk.Frame(dlg, bg="#1E293B", padx=20, pady=12)
             bar.pack(fill=tk.X)
@@ -761,7 +761,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "popup-obstruction":
         root.title("DeskOps Worker Telemetry")
-        root.geometry("1020x660+80+70")
+        root.geometry("1020x660+120+64")
         add_header(root, "DeskOps Worker Telemetry", "Real-Time Queue & Worker Pool Metrics")
         box = tk.Frame(root, bg=BG_PAGE, padx=28, pady=24)
         box.pack(fill=tk.BOTH, expand=True)
@@ -793,7 +793,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "endurance":
         root.title("DeskOps Operations Console")
-        root.geometry("1180x740+60+50")
+        root.geometry("1180x740+120+64")
         add_header(root, "DeskOps Operations Console", "Unified Cluster, Service, Audit Log & Release Settings")
         tbar = tk.Frame(root, bg="#E2E8F0", padx=24, pady=10)
         tbar.pack(fill=tk.X)
@@ -904,7 +904,7 @@ def launch_tk_app(ctrl: DeskOpsController) -> int:
 
     elif ctrl.mode == "terminal":
         root.title("DeskOps Terminal (ASD-EVAL-XTERM)")
-        root.geometry("1040x640+40+40")
+        root.geometry("1040x640+120+64")
         root.configure(bg="#111827")
         out = tk.Text(
             root, bg="#111827", fg="#F9FAFB", font=("Monospace", 14), relief=tk.FLAT, padx=14, pady=12, height=22

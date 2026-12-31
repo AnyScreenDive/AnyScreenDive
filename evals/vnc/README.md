@@ -5,16 +5,23 @@ Self-contained regression benchmark for the `vnc-remote-desktop` OSP v1 plugin (
 ## Prerequisites
 
 1. **Linux X11 VNC Display**:
-   - TigerVNC (`Xvnc`) or `Xvfb` + `x11vnc` serving an X11 desktop (default `1920x1080`, with RandR `ExtendedDesktopSize` support recommended for `VNC-07` `2560x1440` resize).
+   - Physical Linux desktop mirrored via `x11vnc -xrandr resize` (e.g. Ubuntu GNOME `:0`) or headless TigerVNC (`Xvnc`), serving `1920x1080` by default with RandR support for `VNC-07` `2560x1440` resize.
    - `python3` (`>= 3.10`) with stdlib `tkinter` (`python3-tk` on Debian/Ubuntu, `python3-tkinter` on Fedora/RHEL).
-   - Optional X11 utilities: `xterm`, `vncconfig` (bridges RFB `ClientCutText` clipboard events on TigerVNC), `xrandr`, `cvt`, `xsetroot`, and `xdotool`.
+   - Optional X11 utilities: `xterm`, `vncconfig` (bridges RFB `ClientCutText` clipboard events on headless TigerVNC; skipped automatically under full desktop environments / `x11vnc`), `xrandr`, `cvt`, `xsetroot` (skipped under full desktop environments to preserve wallpaper), and `xdotool`.
 2. **Registered `vnc-remote-desktop` Device**:
-   - Add or verify the VNC target instance in AnyScreenDive Core (`pluginId: "vnc-remote-desktop"`), connecting to `127.0.0.1:<port>` (directly on a local Linux host or via an SSH port forward such as `ssh -L 5901:127.0.0.1:5901 user@vnc-host.example.org`).
+   - Add or verify the VNC target instance in AnyScreenDive Core (`pluginId: "vnc-remote-desktop"`), connecting to `127.0.0.1:<port>` (directly on a local Linux host or via an SSH port forward such as `ssh -L 5900:127.0.0.1:5900 eval@vnc-host.example.org`).
 
-## Starting a Local Linux TigerVNC Display (Example)
+## Starting a VNC Display (Examples)
 
 ```bash
-# Start a loopback-only TigerVNC X11 display on :99 (RFB port 5999)
+# Option A: Mirror an existing physical Ubuntu GNOME desktop (:0, loopback only)
+x11vnc -display :0 \
+  -auth "/run/user/$(id -u)/gdm/Xauthority" \
+  -localhost -rfbport 5900 \
+  -forever -shared -nopw \
+  -xrandr resize -bg
+
+# Option B: Start a headless loopback-only TigerVNC X11 display on :99 (RFB port 5999)
 Xvnc :99 \
   -geometry 1920x1080 \
   -depth 24 \
@@ -22,7 +29,7 @@ Xvnc :99 \
   -SecurityTypes None \
   -AcceptSetDesktopSize=1 &
 
-# Optional lightweight window manager
+# Optional lightweight window manager for headless Xvnc
 DISPLAY=:99 openbox &
 ```
 
@@ -32,9 +39,12 @@ All fixture lifecycle hooks are configured purely through generic environment va
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ASD_EVAL_VNC_DISPLAY` | `:99` | Target X11 `DISPLAY` where `desktop_fixture.py` and `xterm` launch. |
+| `ASD_EVAL_VNC_DISPLAY` | `:99` | Target X11 `DISPLAY` where `desktop_fixture.py` and `xterm` launch (`:0` for a physical desktop). |
+| `ASD_EVAL_VNC_XAUTHORITY` | *(auto-detect)* | Explicit X11 authority file path; when unset, probes `/run/user/$(id -u)/gdm/Xauthority` then `~/.Xauthority`. |
 | `ASD_EVAL_VNC_SSH_HOST` | *(unset — local)* | Optional SSH destination (e.g. `eval@vnc-host.example.org`) when running `run-eval.mjs` from another machine; uploads `desktop_fixture.py` automatically into `ASD_EVAL_VNC_WORKDIR`. |
 | `ASD_EVAL_VNC_WORKDIR` | `/tmp/asd-vnc-eval` | Scratch directory for `desktop_fixture.py`, `pids/`, and `state/` (`state.json`, `ready.json`, `maintenance.lock`). |
+
+> When a full desktop environment (`gnome-shell`, `plasmashell`, or `xfwm4`) is detected on `ASD_EVAL_VNC_DISPLAY`, `vnc_reset_desktop` preserves the desktop wallpaper, avoids launching `vncconfig`, unlocks `org.gnome.ScreenSaver` if active, and only cleans up `desktop_fixture.py` and `ASD-EVAL-XTERM` windows. Window positions are offset (`x >= 110`, `y >= 64`) to clear typical top bars and left docks.
 
 ## Validation & Execution
 

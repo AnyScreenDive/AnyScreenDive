@@ -318,7 +318,8 @@ export class RfbClient {
           (await this.queue.readExact(4, signal)).readUInt32BE(0),
           MAX_RFB_CUT_TEXT_LEN,
         );
-        this.opts.onCutText?.((await this.queue.readExact(len, signal)).toString("utf8"));
+        const cutText = (await this.queue.readExact(len, signal)).toString("utf8");
+        this.opts.onCutText?.(cutText);
       } else {
         throw new Error(`Unsupported RFB server message type: ${msgType}`);
       }
