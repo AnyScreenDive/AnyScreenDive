@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, SlidersHorizontal, Smartphone, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, Smartphone, Sparkles, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isSupportedInstanceSchema } from "../lib/instance-schema.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
@@ -287,35 +287,14 @@ export function DevicesHome() {
                   }
                   const quickProfiles = pluginProfiles.slice(0, 3);
                   const overflowProfiles = pluginProfiles.slice(3);
-                  const menuItems: MacMenuItemSpec[] = [
-                    ...overflowProfiles.map((prof) => ({
-                      id: `prof:${prof.id}`,
-                      label: prof.name,
-                      description: prof.subtitle,
-                      icon: <ProfileAvatarBadge name={prof.name} avatarDataUrl={prof.avatarDataUrl} size={15} />,
-                      onSelect: () => void handleQuickCreateBrowser(plugin, prof),
-                    })),
-                    ...(overflowProfiles.length > 0 ? [{ type: "separator" as const, id: "sep-overflow" }] : []),
-                    {
-                      id: "import-profile",
-                      label: t("profiles.importChromeProfile"),
-                      icon: <Download size={13} />,
-                      onSelect: () => openAddDeviceModal(plugin, "import"),
-                    },
-                    { type: "separator", id: "sep-actions" },
-                    {
-                      id: "blank-browser",
-                      label: t("profiles.newBlankBrowser"),
-                      icon: <Plus size={13} />,
-                      onSelect: () => void handleQuickCreateBrowser(plugin),
-                    },
-                    {
-                      id: "custom-create",
-                      label: t("profiles.customCreate"),
-                      icon: <SlidersHorizontal size={13} />,
-                      onSelect: () => openAddDeviceModal(plugin, "create"),
-                    },
-                  ];
+                  const overflowItems: MacMenuItemSpec[] = overflowProfiles.map((prof) => ({
+                    id: `prof:${prof.id}`,
+                    label: prof.name,
+                    description: prof.subtitle,
+                    icon: <ProfileAvatarBadge name={prof.name} avatarDataUrl={prof.avatarDataUrl} size={15} />,
+                    onSelect: () => void handleQuickCreateBrowser(plugin, prof),
+                  }));
+                  const blankBusy = creatingProfileKey === `${pluginId}:blank`;
                   return (
                     <div className="ml-auto flex items-center gap-1.5 flex-wrap justify-end">
                       {quickProfiles.map((prof) => {
@@ -345,17 +324,35 @@ export function DevicesHome() {
                           </MacTooltip>
                         );
                       })}
-                      <MacMenu
-                        trigger={
-                          <>
-                            <Plus size={12} />
-                            <span>{t("profiles.newBrowser")}</span>
-                            <ChevronDown size={11.5} className="opacity-70" />
-                          </>
-                        }
-                        triggerClassName="wb-pill-btn is-compact active:scale-[0.97]"
-                        items={menuItems}
-                      />
+                      {overflowItems.length > 0 && (
+                        <MacMenu
+                          trigger={
+                            <>
+                              <span className="wb-tabular">+{overflowItems.length}</span>
+                              <ChevronDown size={11.5} className="opacity-70" />
+                            </>
+                          }
+                          triggerClassName="wb-pill-btn is-compact active:scale-[0.97]"
+                          items={overflowItems}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="wb-pill-btn is-compact active:scale-[0.97] whitespace-nowrap"
+                        onClick={() => openAddDeviceModal(plugin, "import")}
+                      >
+                        <Download size={12} />
+                        <span>{t("profiles.importBtn", "Import Profile")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={creatingProfileKey !== null}
+                        className="wb-pill-btn is-compact active:scale-[0.97] whitespace-nowrap"
+                        onClick={() => void handleQuickCreateBrowser(plugin)}
+                      >
+                        <Plus size={12} />
+                        <span>{blankBusy ? t("common.saving") : t("profiles.newBlankBrowser", "New Blank Browser")}</span>
+                      </button>
                     </div>
                   );
                 };
