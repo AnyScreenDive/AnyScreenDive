@@ -5,6 +5,7 @@ Before making changes, read the relevant design documents:
 - Layered architecture, fault domains, and directory map: [docs/architecture.md](docs/architecture.md)
 - Open Screen Protocol (OSP v1) specification: [docs/open-screen-protocol.md](docs/open-screen-protocol.md)
 - Full engineering, process lifecycle, and verification standards: [docs/development-standards.md](docs/development-standards.md)
+- UI, fluid motion, and visual craft standard: [.agents/skills/apple-design/SKILL.md](.agents/skills/apple-design/SKILL.md)
 
 ## Non-Negotiable Guardrails
 
