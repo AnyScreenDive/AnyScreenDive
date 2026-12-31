@@ -25,6 +25,7 @@ import {
   shouldShowCertBypassBanner,
   subscribeCertBypassChange,
 } from "./lib/certSetup.ts";
+import { readHashOrSearchParam } from "./lib/routes.ts";
 import { ControlEventSubscriber } from "./store/apiClient.ts";
 import { canUseLlm } from "./store/llmProvider.ts";
 import { setCustomControlEventHandler, useWorkbenchStore } from "./store/workbenchStore.ts";
@@ -69,12 +70,6 @@ class RouteErrorBoundary extends Component<
       </div>
     );
   }
-}
-
-function readHashOrSearchParam(name: string): string | null {
-  if (typeof window === "undefined") return null;
-  const hashQuery = window.location.hash.split("?")[1] ?? "";
-  return new URLSearchParams(hashQuery).get(name) ?? new URLSearchParams(window.location.search).get(name);
 }
 
 export interface WorkbenchAppProps {

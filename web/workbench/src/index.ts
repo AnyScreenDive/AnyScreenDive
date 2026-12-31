@@ -15,6 +15,7 @@ export {
   type DeviceDetailSlotContributor,
   type DeviceDetailTabContributor,
   type HomeSectionContext,
+  type RunCardActionDTO,
   type SettingsSectionContributor,
   type SkillTabContributor,
   type StarterPromptContext,

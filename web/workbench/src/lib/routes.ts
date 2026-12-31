@@ -8,6 +8,16 @@ export type WorkbenchRoute =
   | { readonly page: "reports"; readonly reportId?: string }
   | { readonly page: "settings" };
 
+export function readHashOrSearchParam(
+  name: string,
+  location: Pick<Location, "hash" | "search"> | undefined = typeof window === "undefined" ? undefined : window.location,
+): string | null {
+  if (!location) return null;
+  const queryStart = location.hash.indexOf("?");
+  const hashQuery = queryStart === -1 ? "" : location.hash.slice(queryStart + 1);
+  return new URLSearchParams(hashQuery).get(name) ?? new URLSearchParams(location.search).get(name);
+}
+
 export function parseHashRoute(hash: string): WorkbenchRoute {
   const cleaned = hash.replace(/^#/, "").trim();
   const [rawPath, rawQuery = ""] = cleaned.split("?");

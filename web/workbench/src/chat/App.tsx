@@ -139,6 +139,7 @@ export function ChatWorkbenchView({
   const propDeviceLabelRef = useRef(propDeviceLabel);
   propDeviceLabelRef.current = propDeviceLabel;
   const fullCapabilities = isFullShell(capabilities) ? capabilities : null;
+  const hasReportHandler = Boolean(onOpenReport || capabilities?.openReport);
   const partialCapabilitiesRef = useRef(capabilities);
   partialCapabilitiesRef.current = capabilities;
 
@@ -157,12 +158,14 @@ export function ChatWorkbenchView({
       fullCapabilities ??
       createWebShellCapabilities({
         ...partialCapabilitiesRef.current,
-        openReport: (req) => {
-          if (onOpenReportRef.current) onOpenReportRef.current(req.runId);
-          else partialCapabilitiesRef.current?.openReport?.(req);
-        },
+        ...(hasReportHandler ? {
+          openReport: (req) => {
+            if (onOpenReportRef.current) onOpenReportRef.current(req.runId);
+            else partialCapabilitiesRef.current?.openReport?.(req);
+          },
+        } : {}),
       }),
-    [fullCapabilities],
+    [fullCapabilities, hasReportHandler],
   );
   const ownedTransport = useMemo<CoreWSTransport | null>(
     () =>

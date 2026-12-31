@@ -3,6 +3,7 @@ import { ArrowUpRight, FolderPlus, Puzzle, Sparkles, Trash2 } from "lucide-react
 import { useTranslation } from "react-i18next";
 import { useWorkbenchExtension } from "../extensions/context.tsx";
 import type { WorkbenchContext } from "../extensions/types.ts";
+import { readHashOrSearchParam } from "../lib/routes.ts";
 import { coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { MacDialog, MacSegmentedControl, MacSwitch } from "./ui/MacPrimitives.tsx";
@@ -36,7 +37,10 @@ export function SkillCenter() {
   } = useWorkbenchStore();
 
   const extraTabs = extension?.skillCenterTabs ?? [];
-  const [activeTab, setActiveTab] = useState<string>("installed");
+  const [activeTab, setActiveTab] = useState(() => {
+    const tab = readHashOrSearchParam("tab");
+    return extraTabs.find((item) => item.id === tab)?.id ?? "installed";
+  });
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [localDirDraft, setLocalDirDraft] = useState("");

@@ -55,16 +55,16 @@ export const isShellAction = (a: ChatAction): a is HostShellAction => SHELL_ACTI
 export function dispatchToShell(shell: HostShellCapabilities, action: HostShellAction): void {
   if ((action.type === "openURL" || action.type === "openExternal" || action.type === "openReport") &&
     !safeChatUrl(action.url)) return;
-  postToEmbedHost(action);
+  const forwarded = postToEmbedHost(action);
   switch (action.type) {
     case "ready": shell.ready?.(); return;
-    case "openReport": shell.openReport(action); return;
+    case "openReport": if (!forwarded) shell.openReport(action); return;
     case "openURL": shell.openURL(action.url); return;
     case "openExternal": shell.openExternal(action.url); return;
     case "revealInFinder": shell.revealInFinder(action.path); return;
     case "copyText": void shell.copyText(action.text, action.toast); return;
-    case "openSettings": shell.openSettings(); return;
-    case "exportTranscript": shell.exportTranscript(action.markdown); return;
+    case "openSettings": if (!forwarded) shell.openSettings(); return;
+    case "exportTranscript": if (!forwarded) shell.exportTranscript(action.markdown); return;
     case "toast": shell.notify(action.level, action.message); return;
   }
 }
@@ -81,10 +81,11 @@ const emitEvent = (name: string, detail?: unknown) => {
   }
 };
 
-const postToEmbedHost = (action: HostShellAction | { type: string; [key: string]: unknown }) => {
-  if (typeof window !== "undefined") {
-    try { window.__ANYSCREENDIVE_HOST__?.postMessage(action); } catch {}
-  }
+const postToEmbedHost = (action: HostShellAction): boolean => {
+  const host = typeof window !== "undefined" ? window.__ANYSCREENDIVE_HOST__ : undefined;
+  if (typeof host?.postMessage !== "function") return false;
+  try { host.postMessage(action); } catch {}
+  return true;
 };
 
 function triggerFilePicker(options?: PickImageOptions): Promise<File[]> {
@@ -153,13 +154,21 @@ export function createWebShellCapabilities(overrides: Partial<HostShellCapabilit
     openReport: (req) => {
       const url = safeChatUrl(req.url);
       if (!url) return;
+      if (postToEmbedHost({ ...req, type: "openReport", url })) return;
       if (overrides.openReport) overrides.openReport({ ...req, url });
       else openExternal(url);
     },
     revealInFinder: overrides.revealInFinder ?? ((p) => emitEvent("anyscreendive:reveal-in-finder", { path: p })),
     copyText, pickImage: overrides.pickImage ?? triggerFilePicker, notify, toast: notify,
-    openSettings: overrides.openSettings ?? (() => emitEvent("anyscreendive:open-settings")),
-    exportTranscript, ready: overrides.ready,
+    openSettings: () => {
+      if (postToEmbedHost({ type: "openSettings" })) return;
+      if (overrides.openSettings) overrides.openSettings();
+      else emitEvent("anyscreendive:open-settings");
+    },
+    exportTranscript: (markdown) => {
+      if (!postToEmbedHost({ type: "exportTranscript", markdown })) exportTranscript(markdown);
+    },
+    ready: overrides.ready,
   };
 }
 

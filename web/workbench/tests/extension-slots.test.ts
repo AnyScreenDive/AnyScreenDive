@@ -9,7 +9,14 @@ import {
   type WorkbenchExtensionPack,
 } from "../src/extensions/types.ts";
 import { applyI18nOverrides, i18n, setAppLanguage } from "../src/i18n/index.ts";
+import { readHashOrSearchParam } from "../src/lib/routes.ts";
 import { setCustomControlEventHandler, useWorkbenchStore } from "../src/store/workbenchStore.ts";
+
+test("reads a tab deep link from the hash before the page query", () => {
+  assert.equal(readHashOrSearchParam("tab", { hash: "#/skills?tab=fixture%20library", search: "?tab=installed" }), "fixture library");
+  assert.equal(readHashOrSearchParam("tab", { hash: "#/skills", search: "?tab=fixture-library" }), "fixture-library");
+  assert.equal(readHashOrSearchParam("tab", { hash: "#/skills?other=1", search: "" }), null);
+});
 
 test("orderHomeSectionIds preserves populated-first default and honors explicit homeSectionOrder", () => {
   const defaultOrdered = orderHomeSectionIds({
@@ -96,6 +103,7 @@ test("WorkbenchExtensionPack contract wires i18nOverrides, starter normalization
       totalStages: 2,
       wallSec: 4.2,
       runDirectoryPath: "/tmp/runs/run-99",
+      sharedURLString: "https://example.com/reports/run-99",
       hasReportFile: true,
       hasVideo: true,
       stages: [],
@@ -107,4 +115,5 @@ test("WorkbenchExtensionPack contract wires i18nOverrides, starter normalization
   assert.equal(actionCard.durationMs, 4200);
   assert.equal(actionCard.reportUrl, "/api/v1/reports/run-99/artifacts/report.html");
   assert.equal(actionCard.runDirectoryPath, "/tmp/runs/run-99");
+  assert.equal(actionCard.sharedURLString, "https://example.com/reports/run-99");
 });

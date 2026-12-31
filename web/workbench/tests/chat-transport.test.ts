@@ -7,10 +7,53 @@ import {
   CoreWSTransport,
   normalizePersistedMessage,
 } from "../src/chat/lib/coreWsTransport.ts";
+import { createWebShellCapabilities, dispatchToShell } from "../src/chat/lib/hostShell.ts";
 import { buildProcessTimeline } from "../src/chat/lib/processSummary.ts";
 import { safeChatUrl, safeImageUrl } from "../src/chat/lib/safeUrl.ts";
 import { getPlatformStarterPrompts } from "../src/chat/lib/starterPrompts.ts";
 import { INITIAL_STATE, type SwiftChatState } from "../src/chat/types.ts";
+
+it("forwards direct and dispatched report, settings, and transcript actions once to the embedded host", () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const messages: unknown[] = [];
+  const fallbackCalls: unknown[] = [];
+  const shell = createWebShellCapabilities({
+    openReport: (report) => fallbackCalls.push(report),
+    openSettings: () => fallbackCalls.push("settings"),
+    exportTranscript: (markdown) => fallbackCalls.push(markdown),
+  });
+  const report = { runId: "run-1", url: "/runs/run-1/report.html", runDirectoryPath: "/tmp/run-1" };
+  const host = { postMessage(message: unknown) { messages.push(message); } };
+  const browserWindow: Pick<Window, "__ANYSCREENDIVE_HOST__"> = { __ANYSCREENDIVE_HOST__: host };
+  Object.defineProperty(globalThis, "window", { configurable: true, value: browserWindow });
+  try {
+    shell.openReport(report);
+    shell.openSettings();
+    shell.exportTranscript("# Direct");
+    dispatchToShell(shell, { type: "openReport", ...report });
+    dispatchToShell(shell, { type: "openSettings" });
+    dispatchToShell(shell, { type: "exportTranscript", markdown: "# Dispatched" });
+    shell.openReport({ ...report, url: "file:///tmp/run-1/report.html" });
+    assert.deepEqual(messages, [
+      { type: "openReport", ...report },
+      { type: "openSettings" },
+      { type: "exportTranscript", markdown: "# Direct" },
+      { type: "openReport", ...report },
+      { type: "openSettings" },
+      { type: "exportTranscript", markdown: "# Dispatched" },
+    ]);
+    assert.deepEqual(fallbackCalls, []);
+
+    delete browserWindow.__ANYSCREENDIVE_HOST__;
+    shell.openReport(report);
+    shell.openSettings();
+    shell.exportTranscript("# Browser");
+    assert.deepEqual(fallbackCalls, [report, "settings", "# Browser"]);
+  } finally {
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
 
 describe("chat transport AG-UI reducer and persistence", () => {
   it("handles CUSTOM agui.surface upsert/remove and surface alias", () => {

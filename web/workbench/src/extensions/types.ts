@@ -119,6 +119,12 @@ export interface StarterPromptItem {
   readonly stepCount?: number;
 }
 
+export interface RunCardActionDTO extends RunCardDTO {
+  readonly runId: string;
+  readonly runDirectoryPath?: string;
+  readonly sharedURLString?: string | null;
+}
+
 export interface WorkbenchExtensionPack {
   readonly brand?: WorkbenchBrandConfig;
   readonly defaultLocale?: SupportedLocale;
@@ -132,7 +138,7 @@ export interface WorkbenchExtensionPack {
   readonly homeSections?: Readonly<Record<string, (ctx: HomeSectionContext) => ReactNode>>;
   readonly deviceDetailSlots?: Readonly<Record<string, DeviceDetailSlotContributor>>;
   /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
-  readonly renderRunCardActions?: (card: RunCardDTO & { readonly runId: string; readonly runDirectoryPath?: string }) => ReactNode;
+  readonly renderRunCardActions?: (card: RunCardActionDTO) => ReactNode;
   /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly renderReportActions?: (report: ReportSummaryDTO) => ReactNode;
   readonly settingsSections?: readonly SettingsSectionContributor[];
@@ -238,7 +244,7 @@ export function normalizeStarterPromptItems(items: readonly StarterPromptItem[])
 export function toRunCardActionDTO(
   card: SwiftRunCard,
   reportUrl?: string | null,
-): RunCardDTO & { readonly runId: string; readonly runDirectoryPath?: string } {
+): RunCardActionDTO {
   const rawExt = (card as unknown as { extensions?: Record<string, unknown> }).extensions;
   return {
     id: card.runId,
@@ -250,6 +256,7 @@ export function toRunCardActionDTO(
     reportId: card.runId,
     ...(reportUrl ? { reportUrl } : card.reportURLString ? { reportUrl: card.reportURLString } : {}),
     ...(card.runDirectoryPath ? { runDirectoryPath: card.runDirectoryPath } : {}),
+    ...(card.sharedURLString !== undefined ? { sharedURLString: card.sharedURLString } : {}),
     ...(rawExt && typeof rawExt === "object" ? { extensions: rawExt } : {}),
   };
 }
