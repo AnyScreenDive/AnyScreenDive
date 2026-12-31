@@ -4,7 +4,7 @@
  * plus same-port TLS/HTTP `308` multiplexer with hot-swappable `SNICallback`.
  */
 
-import { X509Certificate } from "node:crypto";
+import { X509Certificate, createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import https, { type Server as HttpsServer } from "node:https";
 import net, { type AddressInfo, type Server as NetServer, type Socket } from "node:net";
@@ -31,6 +31,7 @@ export interface TlsMaterialInfo {
   readonly tier: TlsTier;
   readonly caCertPath: string | null;
   readonly caFingerprintSha256?: string | null;
+  readonly caPemSha256?: string | null;
   readonly certPath: string | null;
   readonly keyPath: string | null;
   readonly subject: string | null;
@@ -173,9 +174,14 @@ export function computeCertSha256Fingerprint(certPem: string): string | null {
   }
 }
 
+export function computePemFileSha256(certPem: string): string {
+  return createHash("sha256").update(Buffer.from(certPem, "utf8")).digest("hex");
+}
+
 export interface TlsTrustCommandOptions {
   readonly caCertUrl?: string;
   readonly fingerprintSha256?: string | null;
+  readonly caPemSha256?: string | null;
 }
 
 export function getTlsTrustCommands(
@@ -189,12 +195,23 @@ export function getTlsTrustCommands(
   const remoteUrl = opts.caCertUrl?.trim();
   if (remoteUrl) {
     const escapedUrl = remoteUrl.replace(/'/g, "'\\''");
-    const hexFp = opts.fingerprintSha256?.replace(/[^0-9a-f]/gi, "").toLowerCase() ?? "";
-    const macVerify = hexFp ? `echo '${hexFp}  '"$tmp" | shasum -a 256 -c - && ` : "";
-    const linuxVerify = hexFp ? `echo '${hexFp}  '"$tmp" | sha256sum -c - && ` : "";
-    const winVerify = hexFp
-      ? `if ((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower() -ne '${hexFp}') { Remove-Item $f; throw 'SHA-256 mismatch' }; `
-      : "";
+    const pemHex = opts.caPemSha256?.replace(/[^0-9a-f]/gi, "").toLowerCase() ?? "";
+    const derHex = opts.fingerprintSha256?.replace(/[^0-9a-f]/gi, "").toLowerCase() ?? "";
+    const macVerify = pemHex
+      ? `echo '${pemHex}  '"$tmp" | shasum -a 256 -c - && `
+      : derHex
+        ? `test "$(openssl x509 -in "$tmp" -outform DER | shasum -a 256 | awk '{print $1}')" = '${derHex}' && `
+        : "";
+    const linuxVerify = pemHex
+      ? `echo '${pemHex}  '"$tmp" | sha256sum -c - && `
+      : derHex
+        ? `test "$(openssl x509 -in "$tmp" -outform DER | sha256sum | awk '{print $1}')" = '${derHex}' && `
+        : "";
+    const winVerify = pemHex
+      ? `if ((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower() -ne '${pemHex}') { Remove-Item $f; throw 'SHA-256 mismatch' }; `
+      : derHex
+        ? `if ([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($f).GetCertHashString('SHA256').ToLowerInvariant() -ne '${derHex}') { Remove-Item $f; throw 'SHA-256 mismatch' }; `
+        : "";
     return {
       macos: `tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk '${escapedUrl}' -o "$tmp" && ${macVerify}sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$tmp"`,
       linux: `tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk '${escapedUrl}' -o "$tmp" && ${linuxVerify}sudo cp "$tmp" /usr/local/share/ca-certificates/anyscreendive-ca.crt && sudo update-ca-certificates`,
@@ -632,10 +649,12 @@ export async function inspectTlsMaterial(configDir: string): Promise<TlsMaterial
       const notAfterMs = Date.parse(parsed.validTo);
       const caPem = item.caCertPath ? await readTextOptional(item.caCertPath) : null;
       const caFingerprintSha256 = caPem ? computeCertSha256Fingerprint(caPem) : null;
+      const caPemSha256 = caPem ? computePemFileSha256(caPem) : null;
       return {
         tier: item.tier,
         caCertPath: item.caCertPath,
         ...(caFingerprintSha256 ? { caFingerprintSha256 } : {}),
+        ...(caPemSha256 ? { caPemSha256 } : {}),
         certPath: item.certPath,
         keyPath: item.keyPath,
         subject: parsed.subject,
@@ -772,19 +791,9 @@ function handlePlainHttpRedirect(
       if (parsed.pathname === "/tls/trust.sh" || parsed.pathname === "/tls/trust.ps1") {
         const { host, port } = extractSetupHostAndPort(hostHeader, getListenPort());
         const isPs = parsed.pathname.endsWith(".ps1");
-        const scriptBody = isPs
-          ? renderTrustPowerShellScript({
-              host,
-              port,
-              caFingerprintSha256: opts.caFingerprintSha256 ?? null,
-              certFileName: opts.certFileName,
-            })
-          : renderTrustShellScript({
-              host,
-              port,
-              caFingerprintSha256: opts.caFingerprintSha256 ?? null,
-              certFileName: opts.certFileName,
-            });
+        const caPemSha256 = opts.caCertPem ? computePemFileSha256(opts.caCertPem) : null;
+        const scriptOpts = { host, port, caFingerprintSha256: opts.caFingerprintSha256 ?? null, caPemSha256, certFileName: opts.certFileName };
+        const scriptBody = isPs ? renderTrustPowerShellScript(scriptOpts) : renderTrustShellScript(scriptOpts);
         respondPlainHttp(
           socket,
           200,

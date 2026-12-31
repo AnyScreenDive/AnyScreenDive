@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { execa } from "execa";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import net from "node:net";
@@ -11,7 +12,7 @@ import { runCli, EXIT_OK, EXIT_USAGE } from "../src/cli/index.ts";
 import { resolveCorePaths } from "../src/config/paths.ts";
 import { startCoreServer } from "../src/server/index.ts";
 import { PasswordStore, PasswordStoreError } from "../src/server/password-store.ts";
-import { computeCertSha256Fingerprint } from "../src/server/tls.ts";
+import { computeCertSha256Fingerprint, computePemFileSha256 } from "../src/server/tls.ts";
 import { renderLocalCaSetupHtml } from "../src/server/setup-page.ts";
 import type { CoreLogger } from "../src/shared/utils.ts";
 
@@ -227,9 +228,10 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
     assert.match(caHttpRes.head, /Content-Disposition: attachment; filename="anyscreendive-ca\.crt"/i);
     assert.equal(caHttpRes.body, caPem);
 
-    const expectedFp = computeCertSha256Fingerprint(caPem);
-    assert.ok(expectedFp);
-    const expectedFpHex = expectedFp.replace(/:/g, "").toLowerCase();
+    const expectedDerFp = computeCertSha256Fingerprint(caPem);
+    assert.ok(expectedDerFp);
+    const expectedPemHex = computePemFileSha256(caPem);
+    assert.notEqual(expectedPemHex, expectedDerFp.replace(/:/g, "").toLowerCase());
     const trustShRes = splitHttpResponse(
       await sendRawHttp(
         handle.port,
@@ -240,11 +242,20 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
     assert.match(trustShRes.head, /Content-Type: text\/x-shellscript; charset=utf-8/i);
     assert.match(trustShRes.head, /X-Content-Type-Options: nosniff/i);
     assert.match(trustShRes.head, /Cache-Control: no-store/i);
-    assert.ok(trustShRes.body.includes(expectedFpHex));
+    assert.ok(trustShRes.body.includes(expectedPemHex));
     assert.ok(trustShRes.body.includes("/usr/local/share/ca-certificates/"));
     assert.ok(trustShRes.body.includes("/etc/pki/ca-trust/source/anchors/"));
+    assert.ok(trustShRes.body.includes("</dev/tty"));
     if (process.platform !== "win32") {
       execFileSync("bash", ["-n"], { input: trustShRes.body });
+      // Execute the real download + SHA-256 verify prefix asynchronously so the in-process server stays responsive.
+      const verifyOnlyScript = `${trustShRes.body.split('OS="$(uname -s)"')[0]}\necho VERIFY_OK\n`;
+      const okRes = await execa("bash", ["-s"], { input: verifyOnlyScript, timeout: 8_000 });
+      assert.match(okRes.stdout, /VERIFY_OK/);
+      // Tampering with expected SHA-256 MUST fail verification.
+      const badVerifyScript = verifyOnlyScript.replace(expectedPemHex, "00".repeat(32));
+      const badRes = await execa("bash", ["-s"], { input: badVerifyScript, reject: false, timeout: 8_000 });
+      assert.notEqual(badRes.exitCode, 0);
     }
 
     const trustPsRes = splitHttpResponse(
@@ -257,7 +268,7 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
     assert.match(trustPsRes.head, /Content-Type: text\/plain; charset=utf-8/i);
     assert.match(trustPsRes.head, /X-Content-Type-Options: nosniff/i);
     assert.match(trustPsRes.head, /Cache-Control: no-store/i);
-    assert.ok(trustPsRes.body.includes(expectedFpHex));
+    assert.ok(trustPsRes.body.includes(expectedPemHex));
     assert.ok(trustPsRes.body.includes("Import-Certificate"));
     assert.ok(trustPsRes.body.includes("Cert:\\CurrentUser\\Root"));
 

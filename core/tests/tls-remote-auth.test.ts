@@ -156,16 +156,25 @@ test("pure TLS mode, public IP eligibility, renewal threshold, and trust command
   assert.ok(cmds.linux.includes("update-ca-certificates"));
   assert.ok(cmds.windows.includes("certutil -addstore"));
 
-  const remoteCmds = getTlsTrustCommands("/etc/asd/tls/ca.crt", {
+  const remotePemCmds = getTlsTrustCommands("/etc/asd/tls/ca.crt", {
     caCertUrl: "https://host.example:19627/tls/ca.crt",
-    fingerprintSha256: "AA:BB:CC:DD",
+    caPemSha256: "AA:BB:CC:DD",
   });
-  assert.ok(remoteCmds.macos.includes("curl -fsSLk 'https://host.example:19627/tls/ca.crt'"));
-  assert.ok(remoteCmds.macos.includes("shasum -a 256 -c -"));
-  assert.ok(remoteCmds.macos.includes("aabbccdd"));
-  assert.ok(remoteCmds.linux.includes("sha256sum -c -"));
-  assert.ok(remoteCmds.windows.includes("Get-FileHash -Algorithm SHA256"));
-  assert.ok(remoteCmds.windows.includes("aabbccdd"));
+  assert.ok(remotePemCmds.macos.includes("curl -fsSLk 'https://host.example:19627/tls/ca.crt'"));
+  assert.ok(remotePemCmds.macos.includes("shasum -a 256 -c -"));
+  assert.ok(remotePemCmds.macos.includes("aabbccdd"));
+  assert.ok(remotePemCmds.linux.includes("sha256sum -c -"));
+  assert.ok(remotePemCmds.windows.includes("Get-FileHash -Algorithm SHA256"));
+  assert.ok(remotePemCmds.windows.includes("aabbccdd"));
+
+  const remoteDerCmds = getTlsTrustCommands("/etc/asd/tls/ca.crt", {
+    caCertUrl: "https://host.example:19627/tls/ca.crt",
+    fingerprintSha256: "11:22:33:44",
+  });
+  assert.ok(remoteDerCmds.macos.includes("openssl x509 -in \"$tmp\" -outform DER"));
+  assert.ok(remoteDerCmds.linux.includes("openssl x509 -in \"$tmp\" -outform DER"));
+  assert.ok(remoteDerCmds.windows.includes("GetCertHashString('SHA256')"));
+  assert.ok(remoteDerCmds.macos.includes("11223344"));
 
   // Multi-interface Linux ranking: real LAN IPv4 > Tailscale CGNAT IPv4 > IPv6; virtual bridges filtered.
   const mkInfo = (address: string, family: "IPv4" | "IPv6", internal = false): os.NetworkInterfaceInfo =>

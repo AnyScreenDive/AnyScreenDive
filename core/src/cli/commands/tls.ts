@@ -74,9 +74,11 @@ export async function runTlsCommand(args: string[], ctx: CliContext): Promise<vo
     const discovered = await ctx.daemon.discoverRunningCore();
     const caCertUrl = resolveRunningCaCertUrl(discovered?.endpoint);
     const fingerprintSha256 = info.caFingerprintSha256 ?? null;
+    const caPemSha256 = info.caPemSha256 ?? null;
     const cmds = getTlsTrustCommands(info.caCertPath, {
       ...(caCertUrl ? { caCertUrl } : {}),
       ...(fingerprintSha256 ? { fingerprintSha256 } : {}),
+      ...(caPemSha256 ? { caPemSha256 } : {}),
     });
     emitResult(
       ctx,

@@ -27,6 +27,7 @@ export interface LocalCaTrustScriptOptions {
   readonly host: string;
   readonly port: number;
   readonly caFingerprintSha256?: string | null;
+  readonly caPemSha256?: string | null;
   readonly certFileName?: string;
 }
 
@@ -90,41 +91,60 @@ function resolveInitialLang(opts: LocalCaSetupPageOptions): SetupPageLang {
 export function renderTrustShellScript(opts: LocalCaTrustScriptOptions): string {
   const certFileName = sanitizeCertFileName(opts.certFileName);
   const caUrl = `http://${opts.host.trim()}:${opts.port}/tls/ca.crt`.replaceAll("'", "'\\''");
-  const fp = normalizeFingerprint(opts.caFingerprintSha256);
-  const verifyBlock = fp.hex
+  const pemFp = normalizeFingerprint(opts.caPemSha256);
+  const derFp = normalizeFingerprint(opts.caFingerprintSha256);
+  const verifyBlock = pemFp.hex
     ? [
-        `EXPECTED='${fp.hex}'`,
+        `EXPECTED='${pemFp.hex}'`,
         `if command -v shasum >/dev/null 2>&1; then`,
         `  echo "\${EXPECTED}  \${TMP}" | shasum -a 256 -c -`,
         `elif command -v sha256sum >/dev/null 2>&1; then`,
         `  echo "\${EXPECTED}  \${TMP}" | sha256sum -c -`,
         `else`,
-        `  echo "ERROR: shasum or sha256sum is required to verify CA fingerprint." >&2`,
+        `  echo "ERROR: shasum or sha256sum is required to verify CA checksum." >&2`,
         `  exit 1`,
         `fi`,
       ].join("\n")
-    : "";
+    : derFp.hex
+      ? [
+          `EXPECTED_DER='${derFp.hex}'`,
+          `if command -v openssl >/dev/null 2>&1 && command -v shasum >/dev/null 2>&1; then`,
+          `  ACTUAL_DER="$(openssl x509 -in "\${TMP}" -outform DER | shasum -a 256 | awk '{print $1}')"`,
+          `elif command -v openssl >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then`,
+          `  ACTUAL_DER="$(openssl x509 -in "\${TMP}" -outform DER | sha256sum | awk '{print $1}')"`,
+          `else`,
+          `  echo "ERROR: openssl and shasum/sha256sum are required to verify CA DER fingerprint." >&2`,
+          `  exit 1`,
+          `fi`,
+          `if [ "\${ACTUAL_DER}" != "\${EXPECTED_DER}" ]; then`,
+          `  echo "ERROR: CA DER SHA-256 mismatch (expected \${EXPECTED_DER}, got \${ACTUAL_DER})" >&2`,
+          `  exit 1`,
+          `fi`,
+        ].join("\n")
+      : "";
 
   return [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
     `CA_URL='${caUrl}'`,
     `CERT_NAME='${certFileName}'`,
-    'TMP="$(mktemp)"',
-    `trap 'rm -f "\${TMP}"' EXIT`,
+    'TMP_DIR="$(mktemp -d)"',
+    'TMP="${TMP_DIR}/${CERT_NAME}"',
+    `trap 'rm -rf "\${TMP_DIR}"' EXIT`,
+    'run_sudo() { if [ -r /dev/tty ]; then sudo "$@" </dev/tty; else sudo "$@"; fi; }',
     'echo "==> Downloading root CA from ${CA_URL}"',
     'curl -fsSL "${CA_URL}" -o "${TMP}"',
     ...(verifyBlock ? [verifyBlock] : []),
     'OS="$(uname -s)"',
     'if [ "${OS}" = "Darwin" ]; then',
-    '  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${TMP}"',
+    '  run_sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${TMP}"',
     'elif [ "${OS}" = "Linux" ]; then',
     '  if [ -d /usr/local/share/ca-certificates ] && command -v update-ca-certificates >/dev/null 2>&1; then',
-    '    sudo install -m 0644 "${TMP}" "/usr/local/share/ca-certificates/${CERT_NAME}"',
-    "    sudo update-ca-certificates",
+    '    run_sudo install -m 0644 "${TMP}" "/usr/local/share/ca-certificates/${CERT_NAME}"',
+    "    run_sudo update-ca-certificates",
     '  elif [ -d /etc/pki/ca-trust/source/anchors ] && command -v update-ca-trust >/dev/null 2>&1; then',
-    '    sudo install -m 0644 "${TMP}" "/etc/pki/ca-trust/source/anchors/${CERT_NAME}"',
-    "    sudo update-ca-trust extract",
+    '    run_sudo install -m 0644 "${TMP}" "/etc/pki/ca-trust/source/anchors/${CERT_NAME}"',
+    "    run_sudo update-ca-trust extract",
     "  else",
     '    echo "ERROR: Unsupported Linux trust store. Download ${CA_URL} and import manually." >&2',
     "    exit 1",
@@ -141,7 +161,8 @@ export function renderTrustShellScript(opts: LocalCaTrustScriptOptions): string 
 export function renderTrustPowerShellScript(opts: LocalCaTrustScriptOptions): string {
   const certFileName = sanitizeCertFileName(opts.certFileName);
   const caUrl = `http://${opts.host.trim()}:${opts.port}/tls/ca.crt`.replaceAll("'", "''");
-  const fp = normalizeFingerprint(opts.caFingerprintSha256);
+  const pemFp = normalizeFingerprint(opts.caPemSha256);
+  const derFp = normalizeFingerprint(opts.caFingerprintSha256);
   const lines = [
     "$ErrorActionPreference = 'Stop'",
     `$CaUrl = '${caUrl}'`,
@@ -149,13 +170,19 @@ export function renderTrustPowerShellScript(opts: LocalCaTrustScriptOptions): st
     "try {",
     '  Write-Host "==> Downloading root CA from $CaUrl"',
     "  Invoke-WebRequest -UseBasicParsing -Uri $CaUrl -OutFile $CertPath",
-    ...(fp.hex
+    ...(pemFp.hex
       ? [
-          `  $Expected = '${fp.hex}'`,
+          `  $Expected = '${pemFp.hex}'`,
           "  $Actual = (Get-FileHash -Path $CertPath -Algorithm SHA256).Hash.ToLowerInvariant()",
           "  if ($Actual -ne $Expected) { throw \"SHA-256 mismatch (expected $Expected, got $Actual)\" }",
         ]
-      : []),
+      : derFp.hex
+        ? [
+            `  $ExpectedDer = '${derFp.hex}'`,
+            '  $ActualDer = ([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($CertPath)).GetCertHashString("SHA256").ToLowerInvariant()',
+            '  if ($ActualDer -ne $ExpectedDer) { throw "DER SHA-256 mismatch (expected $ExpectedDer, got $ActualDer)" }',
+          ]
+        : []),
     "  Import-Certificate -FilePath $CertPath -CertStoreLocation Cert:\\CurrentUser\\Root | Out-Null",
     `  Write-Host "[ok] Trusted ${certFileName} in CurrentUser\\Root. Return to your browser and click Enter."`,
     "} finally {",
