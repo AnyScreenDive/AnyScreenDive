@@ -15,6 +15,7 @@ import PQueue from "p-queue";
 import { normalizeBrowserUrl, toUtcIsoSecond, type BrowserInstanceRecord } from "./browser-discovery.ts";
 import {
   abortableDelay,
+  applyChromeViewport,
   applyCookiesViaCdp,
   asRecord,
   buildPageDiagnosticsPayload,
@@ -30,7 +31,7 @@ import {
 } from "./cdp-targets.ts";
 import { buildLocateElementsJs, buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
 import { clampViewportSize, computeScreencastSize, mapDeviceInputToCdp, resolveLocateQueryCoords, type LocateCoordSpace } from "./input-map.ts";
-import { parseImageDimensions } from "./jpeg-size.ts";
+import { matchesViewportAspect, parseImageDimensions } from "./jpeg-size.ts";
 import {
   buildManagedChromeLaunchArgs,
   cleanStaleSingletonLocks,
@@ -91,6 +92,7 @@ export class ChromeCdpSession {
   private readonly readRuntime: () => Promise<ManagedChromeRuntime | null>;
   private readonly writeRuntime: (runtime: ManagedChromeRuntime | null) => Promise<void>;
   private readonly lifecycleQueue = new PQueue({ concurrency: 1 });
+  private readonly viewportCaptureQueue = new PQueue({ concurrency: 1, intervalCap: 1, interval: 300 });
   private readonly subscribers = new Set<StreamEventCallbacks>();
   private readonly abortController = new AbortController();
   private readonly navWaiters = new Set<{ gen: number; resolve: (url: string | null) => void }>();
@@ -225,8 +227,6 @@ export class ChromeCdpSession {
       throw err;
     }
     if (this.abortController.signal.aborted || this.state.phase !== "attached") return;
-    if (this.subscribers.size > 0) await this.startScreencast().catch((err) => this.logger.warn(String(err)));
-    if (this.abortController.signal.aborted || this.state.phase !== "attached") return;
     if (this.record.lastURL && this.record.lastURL !== "about:blank" && this.currentUrl === "about:blank") {
       await this.navigate(this.record.lastURL, false).catch((err) => this.logger.warn(String(err)));
     }
@@ -316,6 +316,10 @@ export class ChromeCdpSession {
           5_000,
           "CDP.connect",
         );
+        await applyChromeViewport(client, this.viewportWidth, this.viewportHeight, this.deviceScaleFactor).catch(async (err) => {
+          await client.close().catch(() => {});
+          throw err;
+        });
       } catch (err) {
         if (this.state.phase === "connecting" && isSwitch) this.state = releaseToIdle(this.state);
         throw err;
@@ -338,12 +342,6 @@ export class ChromeCdpSession {
         client.Runtime.enable(),
         client.Network.enable({}),
         client.Target.setDiscoverTargets({ discover: true }),
-        client.Emulation.setDeviceMetricsOverride({
-          width: this.viewportWidth,
-          height: this.viewportHeight,
-          deviceScaleFactor: this.deviceScaleFactor,
-          mobile: false,
-        }),
       ]);
       await this.syncFetchInterception();
       const list = await listDebuggableTabs(cdpPort, targetId);
@@ -351,7 +349,7 @@ export class ChromeCdpSession {
       if (targetUrl) this.applyUrl(targetUrl);
       if (isSwitch) {
         this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
-        this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
+        this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
         if (this.subscribers.size > 0) await this.startScreencast().catch(() => {});
       }
     } finally {
@@ -364,30 +362,31 @@ export class ChromeCdpSession {
       client.on(event, (params: object) => fn(params as Record<string, unknown>));
     };
     on("Page.screencastFrame", (params) => {
-      if (typeof params.sessionId === "number" && this.state.phase === "attached" && this.state.client === client && this.state.screencast === "running") {
-        void client.Page.screencastFrameAck({ sessionId: params.sessionId }).catch(() => {});
-      }
+      if (this.state.phase !== "attached" || this.state.client !== client || this.state.screencast !== "running") return;
+      if (typeof params.sessionId === "number") void client.Page.screencastFrameAck({ sessionId: params.sessionId }).catch(() => {});
       if (this.subscribers.size === 0) return;
       const data = nonEmptyStr(params.data);
       if (!data) return;
       const buf = Buffer.from(data, "base64");
       const dims = parseImageDimensions(buf);
-      if (this.state.phase === "attached" && this.state.client === client && this.state.pendingResizeGuard) {
+      if (!dims || !matchesViewportAspect(dims, this.viewportWidth, this.viewportHeight)) {
+        const queue = this.viewportCaptureQueue;
+        if (dims && !queue.size && !queue.pending) {
+          void queue.add(async () => this.subscribers.size > 0 ? this.requestKeyframe(true) : undefined);
+        }
+        return;
+      }
+      if (this.state.pendingResizeGuard) {
         const evaluated = evaluateResizeGuard(this.state.pendingResizeGuard, dims, Date.now());
         if (evaluated.nextGuard !== this.state.pendingResizeGuard) {
           this.state = patchAttached(this.state, { pendingResizeGuard: evaluated.nextGuard });
         }
         if (evaluated.drop) return;
       }
-      if (dims && (dims.width !== this.streamWidth || dims.height !== this.streamHeight)) {
-        this.streamWidth = dims.width;
-        this.streamHeight = dims.height;
-        this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
-      }
-      if (!dims || (dims.width === this.frameWidth && dims.height === this.frameHeight)) {
+      if (dims.width === this.frameWidth && dims.height === this.frameHeight) {
         this.cachedFrame = { buf, atMs: Date.now(), width: this.frameWidth, height: this.frameHeight, generation: this.generation, url: this.currentUrl };
       }
-      this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
+      this.publishJpeg(buf, dims);
     });
     on("Page.frameNavigated", (params) => {
       const frame = asRecord(params.frame);
@@ -579,10 +578,8 @@ export class ChromeCdpSession {
         }
         detachAbort();
         callbacks.onJsonEvent({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
-        callbacks.onBinaryFrame(encodeSessionPacket(this.frameWidth, this.frameHeight, false));
-        if (this.cachedFrame) {
-          callbacks.onBinaryFrame(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), this.cachedFrame.buf));
-        }
+        callbacks.onBinaryFrame(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
+        if (this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) this.publishJpeg(this.cachedFrame.buf, this.cachedFrame);
         if (unsubscribed || !this.subscribers.has(callbacks)) {
           resolveReady();
           return;
@@ -615,6 +612,15 @@ export class ChromeCdpSession {
 
   private broadcastBinary(frame: Uint8Array): void {
     for (const sub of this.subscribers) { try { sub.onBinaryFrame(frame); } catch {} }
+  }
+
+  private publishJpeg(buf: Uint8Array, { width, height }: { width: number; height: number }): void {
+    if (width !== this.streamWidth || height !== this.streamHeight) {
+      this.streamWidth = width;
+      this.streamHeight = height;
+      this.broadcastBinary(encodeSessionPacket(width, height, false));
+    }
+    this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
   }
 
   private broadcastJson(ev: Record<string, unknown>): void {
@@ -659,14 +665,7 @@ export class ChromeCdpSession {
     const prevStreamH = this.streamHeight;
     const clamped = clampViewportSize(width, height);
     const target = computeScreencastSize(clamped.width, clamped.height, this.deviceScaleFactor);
-    await attached.client.Emulation.setDeviceMetricsOverride({
-      width: clamped.width,
-      height: clamped.height,
-      deviceScaleFactor: this.deviceScaleFactor,
-      mobile: false,
-    });
-    if (!this.isCurrentClient(attached.client)) return;
-    await waitForRafCommits(attached.client, 400);
+    await applyChromeViewport(attached.client, clamped.width, clamped.height, this.deviceScaleFactor);
     if (!this.isCurrentClient(attached.client)) return;
     this.viewportWidth = clamped.width;
     this.viewportHeight = clamped.height;
@@ -709,16 +708,19 @@ export class ChromeCdpSession {
     await this.onViewportChanged(this.viewportWidth, this.viewportHeight);
   }
 
-  async requestKeyframe(): Promise<void> {
+  async requestKeyframe(refresh = false): Promise<void> {
     if (!this.isReady) return;
-    if (this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) {
-      this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), this.cachedFrame.buf));
+    if (!refresh && this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) {
+      this.publishJpeg(this.cachedFrame.buf, this.cachedFrame);
       return;
     }
+    const { generation, currentUrl } = this;
     try {
       const shot = await this.captureScreenshot();
-      const buf = Buffer.from(shot.dataBase64, "base64");
-      this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
+      if (this.isReady && generation === this.generation && currentUrl === this.currentUrl &&
+        matchesViewportAspect(shot, this.viewportWidth, this.viewportHeight)) {
+        this.publishJpeg(Buffer.from(shot.dataBase64, "base64"), shot);
+      }
     } catch (err) {
       this.logger.warn(`requestKeyframe failed for ${this.record.id}: ${String(err)}`);
     }

@@ -4,12 +4,61 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { decodeFrameHeader, encodeBinaryTextPacket, OSP_FEATURES, parseGenerationId } from "@anyscreendive/protocol";
+import { decodeFrameHeader, encodeBinaryTextPacket, OSP_FEATURES, parseGenerationId, VIDEO_FRAME_HEADER } from "@anyscreendive/protocol";
 import { BrowserInstanceStore, createPlugin, discoverBrowserBuilds, OspPluginError } from "../src/index.ts";
+import { parseImageDimensions } from "../src/jpeg-size.ts";
 
 describe("chrome-cdp live headless integration", async () => {
   const builds = await discoverBrowserBuilds();
   const hasBrowser = builds.length > 0;
+
+  it("streams the whole Chrome viewport from the first JPEG", { skip: !hasBrowser, timeout: 25_000 }, async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-viewport-"));
+    const server = http.createServer((_, res) => {
+      res.setHeader("Content-Type", "text/html");
+      res.end(`<p id="tick"></p><script>setInterval(() => document.getElementById('tick').textContent = Date.now(), 50)</script>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: console });
+    const viewport = { width: 960, height: 640 };
+
+    try {
+      const device = await plugin.createDevice!({
+        name: "Viewport stream",
+        viewportWidth: viewport.width,
+        viewportHeight: viewport.height,
+        deviceScaleFactor: 1,
+        headless: true,
+      });
+      const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `http://127.0.0.1:${port}/` } });
+      assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+      const samples: Array<{ session: typeof viewport | null; image: typeof viewport | null }> = [];
+      let session: typeof viewport | null = null;
+      const stream = await plugin.openStream(device.id, {
+        sendBinary(packet) {
+          const header = decodeFrameHeader(packet);
+          if (header.kind === "session") session = { width: header.width, height: header.height };
+          if (header.kind === "jpeg") samples.push({ session, image: parseImageDimensions(packet.subarray(VIDEO_FRAME_HEADER.HEADER_SIZE)) });
+        },
+        sendJson() {},
+        close() {},
+      });
+      try {
+        const deadline = Date.now() + 4_000;
+        while (samples.length < 5 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.ok(samples.length >= 5, `Expected live frames, received ${samples.length}`);
+        for (const sample of samples) assert.deepEqual(sample, { session: viewport, image: viewport });
+      } finally {
+        await stream.close();
+      }
+      await plugin.deleteDevice!(device.id);
+    } finally {
+      await plugin.stop?.();
+      server.close();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 
   it("runs full lifecycle, mock, cookie/header, locate_elements, screenshot, stream, and generation guard", { skip: !hasBrowser, timeout: 60_000 }, async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-test-"));
