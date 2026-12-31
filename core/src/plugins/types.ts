@@ -14,8 +14,13 @@ import {
   type HostResumeEvent,
   type LoadedPluginStatus,
   type OspCallOptions,
+  type OspImportProfilesResponse,
+  type OspInstanceProfile,
+  type OspListProfilesResponse,
   type OspManifest,
   type OspPluginErrorOptions,
+  type OspProfileFieldOption,
+  type OspProfileImportInput,
   type OspStreamSession,
   type OspStreamSink,
   type PluginId,
@@ -37,8 +42,13 @@ export type {
   HostResumeEvent,
   LoadedPluginStatus,
   OspCallOptions,
+  OspImportProfilesResponse,
+  OspInstanceProfile,
+  OspListProfilesResponse,
   OspManifest,
   OspPluginErrorOptions,
+  OspProfileFieldOption,
+  OspProfileImportInput,
   OspStreamSession,
   OspStreamSink,
   PluginId,
@@ -66,6 +76,12 @@ export interface DeviceDriverPort {
   screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse>;
   createDevice?(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO>;
   deleteDevice?(deviceId: DeviceId, options?: OspCallOptions): Promise<void>;
+  listProfiles?(options?: OspCallOptions): Promise<OspListProfilesResponse>;
+  importProfiles?(
+    profiles: readonly OspProfileImportInput[],
+    options?: OspCallOptions,
+  ): Promise<OspImportProfilesResponse>;
+  deleteProfile?(profileId: string, options?: OspCallOptions): Promise<void>;
   sendInput(
     deviceId: DeviceId,
     events: DeviceInputEvent[],

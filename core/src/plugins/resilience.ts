@@ -12,7 +12,10 @@ import {
   type GenerationId,
   type HostResumeEvent,
   type OspCallOptions,
+  type OspImportProfilesResponse,
+  type OspListProfilesResponse,
   type OspManifest,
+  type OspProfileImportInput,
   type OspStreamSession,
   type OspStreamSink,
   type ToolCallRequest,
@@ -563,6 +566,45 @@ export function withDriverResilience(
           );
           clearDeviceLease(deviceId);
           toolsCache.delete(deviceId);
+        }
+      : undefined,
+
+    listProfiles: inner.listProfiles
+      ? (options?: OspCallOptions): Promise<OspListProfilesResponse> => {
+          const timeoutMs = options?.timeoutMs ?? Math.max(policy.listDevicesTimeoutMs ?? OSP_TIMEOUTS_MS.LIST_DEVICES, 8_000);
+          return runTimed(
+            timeoutMs,
+            options?.signal,
+            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            `listProfiles(${inner.pluginId})`,
+            (signal) => inner.listProfiles!({ signal, timeoutMs }),
+          );
+        }
+      : undefined,
+
+    importProfiles: inner.importProfiles
+      ? (profiles: readonly OspProfileImportInput[], options?: OspCallOptions): Promise<OspImportProfilesResponse> => {
+          const timeoutMs = options?.timeoutMs ?? 60_000;
+          return runTimed(
+            timeoutMs,
+            options?.signal,
+            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            `importProfiles(${inner.pluginId})`,
+            (signal) => inner.importProfiles!(profiles, { signal, timeoutMs }),
+          );
+        }
+      : undefined,
+
+    deleteProfile: inner.deleteProfile
+      ? (profileId: string, options?: OspCallOptions): Promise<void> => {
+          const timeoutMs = options?.timeoutMs ?? deleteDeviceTimeoutMs;
+          return runTimed(
+            timeoutMs,
+            options?.signal,
+            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            `deleteProfile(${inner.pluginId}:${profileId})`,
+            (signal) => inner.deleteProfile!(profileId, { signal, timeoutMs }),
+          );
         }
       : undefined,
 

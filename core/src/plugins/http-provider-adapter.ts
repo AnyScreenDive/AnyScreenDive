@@ -11,7 +11,9 @@ import {
   DeviceToolsResponseSchema,
   OSP_TIMEOUTS_MS,
   OSP_VERSION,
+  OspImportProfilesResponseSchema,
   OspInstanceSchemaResponseSchema,
+  OspListProfilesResponseSchema,
   OspManifestSchema,
   ToolCallResponseSchema,
   ToolProgressEventSchema,
@@ -27,7 +29,10 @@ import {
   type HostResumeEvent,
   type InstanceConfig,
   type OspCallOptions,
+  type OspImportProfilesResponse,
+  type OspListProfilesResponse,
   type OspManifest,
+  type OspProfileImportInput,
   type OspStreamSession,
   type OspStreamSink,
   type PluginId,
@@ -309,6 +314,28 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     await this.requestJson(
       "DELETE",
       `devices/${encodeURIComponent(deviceId)}`,
+      undefined,
+      options,
+    );
+  }
+
+  async listProfiles(options?: OspCallOptions): Promise<OspListProfilesResponse> {
+    const raw = await this.requestJson("GET", "profiles", undefined, options);
+    return OspListProfilesResponseSchema.parse(raw);
+  }
+
+  async importProfiles(
+    profiles: readonly OspProfileImportInput[],
+    options?: OspCallOptions,
+  ): Promise<OspImportProfilesResponse> {
+    const raw = await this.requestJson("POST", "profiles/import", { profiles }, options);
+    return OspImportProfilesResponseSchema.parse(raw);
+  }
+
+  async deleteProfile(profileId: string, options?: OspCallOptions): Promise<void> {
+    await this.requestJson(
+      "DELETE",
+      `profiles/${encodeURIComponent(profileId)}`,
       undefined,
       options,
     );

@@ -18,8 +18,13 @@ import {
   LlmEndpointOverrideSchema,
   MentionSourcesSchema,
   OSP_FEATURES,
+  OSP_PROFILE_AVATAR_MAX_CHARS,
   OSP_TIMEOUTS_MS,
+  OspImportProfilesRequestSchema,
+  OspImportProfilesResponseSchema,
+  OspInstanceProfileSchema,
   OspInstanceSchemaResponseSchema,
+  OspListProfilesResponseSchema,
   OspManifestSchema,
   OspPluginError,
   PluginRegisterRequestSchema,
@@ -423,5 +428,55 @@ test("v1.0 freeze additions validate aliases, 7-state fallback, wait timeout, to
       caCertUrl: null,
     }).tlsTier,
     "acme",
+  );
+});
+
+test("OSP instance-profiles schemas validate avatars, payloads, and reject SVG or oversized data URLs", () => {
+  assert.equal(OSP_FEATURES.INSTANCE_PROFILES, "instance-profiles");
+  const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const prof = OspInstanceProfileSchema.parse({
+    id: "imp-abc",
+    name: "work.example",
+    avatarDataUrl: tinyPng,
+    source: "imported",
+    deletable: true,
+    updatedAt: "2026-12-31T10:00:00Z",
+    meta: { cookieCount: 4 },
+  });
+  assert.equal(prof.source, "imported");
+  assert.equal(
+    OspInstanceProfileSchema.safeParse({
+      id: "bad-svg",
+      name: "bad",
+      avatarDataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
+      source: "imported",
+    }).success,
+    false,
+  );
+  assert.equal(
+    OspInstanceProfileSchema.safeParse({
+      id: "too-big",
+      name: "big",
+      avatarDataUrl: `data:image/png;base64,${"A".repeat(OSP_PROFILE_AVATAR_MAX_CHARS)}`,
+      source: "imported",
+    }).success,
+    false,
+  );
+  assert.equal(
+    OspListProfilesResponseSchema.parse({
+      profiles: [prof],
+      fieldOptions: { browserPath: [{ value: "/usr/bin/chrome", label: "Chrome" }] },
+    }).fieldOptions?.browserPath?.[0]?.value,
+    "/usr/bin/chrome",
+  );
+  assert.equal(
+    OspImportProfilesRequestSchema.parse({
+      profiles: [{ name: "work.example", cookies: [{ name: "sid", value: "1" }] }],
+    }).profiles.length,
+    1,
+  );
+  assert.equal(
+    OspImportProfilesResponseSchema.parse({ ok: true, profiles: [prof], importedCount: 1, skippedCount: 0 }).importedCount,
+    1,
   );
 });

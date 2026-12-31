@@ -16,6 +16,7 @@ export const OSP_VERSION = "1" as const;
 
 export const OSP_FEATURES = {
   INSTANCE_CRUD: "instance-crud",
+  INSTANCE_PROFILES: "instance-profiles",
   BINARY_INPUT: "binary-input",
   DEVICE_EVENTS: "device-events",
   HOST_RESUME: "host-resume",
@@ -717,6 +718,62 @@ export interface OspStreamSession {
   close(): Promise<void> | void;
 }
 
+export const OSP_PROFILE_AVATAR_MAX_CHARS = 140_000;
+const PROFILE_AVATAR_DATA_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export const OspProfileAvatarDataUrlSchema = z
+  .string()
+  .max(OSP_PROFILE_AVATAR_MAX_CHARS, `Avatar data URL exceeds ${OSP_PROFILE_AVATAR_MAX_CHARS} chars`)
+  .regex(PROFILE_AVATAR_DATA_URL_RE, "Avatar must be a base64 PNG, JPEG, or WebP data URL");
+
+export const OspInstanceProfileSchema = z.object({
+  id: z.string().min(1).max(160),
+  name: z.string().min(1).max(120),
+  subtitle: z.string().max(240).optional(),
+  avatarDataUrl: OspProfileAvatarDataUrlSchema.optional(),
+  source: z.enum(["host", "imported"]),
+  deletable: z.boolean().optional(),
+  updatedAt: IsoTimestampUtcSchema.optional(),
+  meta: z.record(z.unknown()).optional(),
+});
+export type OspInstanceProfile = z.infer<typeof OspInstanceProfileSchema>;
+
+export const OspProfileFieldOptionSchema = z.object({
+  value: z.string(),
+  label: z.string().min(1),
+  description: z.string().optional(),
+});
+export type OspProfileFieldOption = z.infer<typeof OspProfileFieldOptionSchema>;
+
+export const OspListProfilesResponseSchema = z.object({
+  profiles: z.array(OspInstanceProfileSchema),
+  fieldOptions: z.record(z.array(OspProfileFieldOptionSchema)).optional(),
+});
+export type OspListProfilesResponse = z.infer<typeof OspListProfilesResponseSchema>;
+
+export const OspProfileImportInputSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  directoryName: z.string().trim().min(1).max(64).optional(),
+  accountEmail: z.string().trim().max(200).optional(),
+  avatarDataUrl: OspProfileAvatarDataUrlSchema.optional(),
+  sourceHost: z.string().trim().max(160).optional(),
+  cookies: z.array(z.record(z.unknown())),
+});
+export type OspProfileImportInput = z.infer<typeof OspProfileImportInputSchema>;
+
+export const OspImportProfilesRequestSchema = z.object({
+  profiles: z.array(OspProfileImportInputSchema).min(1).max(64),
+});
+export type OspImportProfilesRequest = z.infer<typeof OspImportProfilesRequestSchema>;
+
+export const OspImportProfilesResponseSchema = z.object({
+  ok: z.literal(true),
+  profiles: z.array(OspInstanceProfileSchema),
+  importedCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+});
+export type OspImportProfilesResponse = z.infer<typeof OspImportProfilesResponseSchema>;
+
 export interface OspDevicePlugin {
   readonly manifest: OspManifest;
   listDevices(options?: OspCallOptions): Promise<DeviceDTO[]>;
@@ -729,6 +786,12 @@ export interface OspDevicePlugin {
   screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse>;
   createDevice?(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO>;
   deleteDevice?(deviceId: DeviceId, options?: OspCallOptions): Promise<void>;
+  listProfiles?(options?: OspCallOptions): Promise<OspListProfilesResponse>;
+  importProfiles?(
+    profiles: readonly OspProfileImportInput[],
+    options?: OspCallOptions,
+  ): Promise<OspImportProfilesResponse>;
+  deleteProfile?(profileId: string, options?: OspCallOptions): Promise<void>;
   sendInput(
     deviceId: DeviceId,
     events: DeviceInputEvent[],

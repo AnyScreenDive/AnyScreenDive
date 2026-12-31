@@ -16,7 +16,10 @@ import {
   type LoadedPluginStatus,
   type LoadedPluginSummary,
   type OspDevicePlugin,
+  type OspImportProfilesResponse,
+  type OspListProfilesResponse,
   type OspManifest,
+  type OspProfileImportInput,
   type OspSkillInline,
   type PluginFileManifest,
   type PluginId,
@@ -49,6 +52,7 @@ interface RegisteredPluginEntry {
   readonly inlineSkills?: readonly OspSkillInline[];
   readonly supervisor?: SpawnSupervisor;
   readonly rawAdapter?: HttpOspPluginAdapter;
+  readonly rawInProcessPlugin?: OspDevicePlugin;
   readonly isDynamic: boolean;
   readonly dynamicBaseUrl?: string;
   status: LoadedPluginStatus;
@@ -64,6 +68,9 @@ export interface PluginExtensionRegistry {
   getPlugin(pluginId: string): ResilientDeviceDriverPort | null;
   hasFeature(pluginId: string, feature: string): boolean;
   getInstanceSchema(pluginId: string): Promise<InstanceConfig | null>;
+  listPluginProfiles(pluginId: string): Promise<OspListProfilesResponse>;
+  importPluginProfiles(pluginId: string, profiles: readonly OspProfileImportInput[]): Promise<OspImportProfilesResponse>;
+  deletePluginProfile(pluginId: string, profileId: string): Promise<void>;
   refreshDevices(pluginId: string): Promise<DeviceDTO[]>;
   listAllDevices(): Promise<DeviceDTO[]>;
   getPluginSkills(pluginId: string): Promise<PluginSkillDocument[]>;
@@ -93,6 +100,9 @@ function adaptInProcessPlugin(plugin: OspDevicePlugin): DeviceDriverPort {
     screenshot: (id, opts) => plugin.screenshot(id, opts),
     createDevice: plugin.createDevice ? (cfg, opts) => plugin.createDevice!(cfg, opts) : undefined,
     deleteDevice: plugin.deleteDevice ? (id, opts) => plugin.deleteDevice!(id, opts) : undefined,
+    listProfiles: plugin.listProfiles ? (opts) => plugin.listProfiles!(opts) : undefined,
+    importProfiles: plugin.importProfiles ? (profs, opts) => plugin.importProfiles!(profs, opts) : undefined,
+    deleteProfile: plugin.deleteProfile ? (pid, opts) => plugin.deleteProfile!(pid, opts) : undefined,
     sendInput: (id, evs, gen, opts) => plugin.sendInput(id, evs, gen, opts),
     listTools: (id, opts) => plugin.listTools(id, opts),
     callTool: (id, tk, tool, req, opts) => plugin.callTool(id, tk, tool, req, opts),
@@ -121,6 +131,9 @@ export class PluginRegistry {
       getPlugin: (pluginId) => this.getPlugin(pluginId),
       hasFeature: (pluginId, feature) => this.hasFeature(pluginId, feature),
       getInstanceSchema: (pluginId) => this.getInstanceSchema(pluginId),
+      listPluginProfiles: (pluginId) => this.listPluginProfiles(pluginId),
+      importPluginProfiles: (pluginId, profiles) => this.importPluginProfiles(pluginId, profiles),
+      deletePluginProfile: (pluginId, profileId) => this.deletePluginProfile(pluginId, profileId),
       refreshDevices: (pluginId) => this.refreshDevices(pluginId),
       listAllDevices: () => this.listAllDevices(),
       getPluginSkills: (pluginId) => this.getPluginSkills(pluginId),
@@ -130,6 +143,10 @@ export class PluginRegistry {
 
   getPlugin(pluginId: string): ResilientDeviceDriverPort | null {
     return this.entries.get(pluginId as PluginId)?.driver ?? null;
+  }
+
+  getRawInProcessPlugin(pluginId: string): OspDevicePlugin | null {
+    return this.entries.get(pluginId as PluginId)?.rawInProcessPlugin ?? null;
   }
 
   hasFeature(pluginId: string, feature: string): boolean {
@@ -145,6 +162,56 @@ export class PluginRegistry {
       return adapter.getInstanceSchema({ signal: AbortSignal.timeout(OSP_TIMEOUTS_MS.MANIFEST) });
     }
     return entry.manifest.instanceConfigSchema ?? null;
+  }
+
+  private requireProfilesEntry(pluginId: string): RegisteredPluginEntry {
+    const entry = this.entries.get(pluginId as PluginId);
+    if (!entry) {
+      throw new OspHttpError({
+        status: 404,
+        errorCode: CORE_ERROR_CODES.NOT_FOUND,
+        message: `Plugin '${pluginId}' is not registered`,
+      });
+    }
+    if (!entry.manifest.features.includes(OSP_FEATURES.INSTANCE_PROFILES) || !entry.driver.listProfiles) {
+      throw new OspHttpError({
+        status: 404,
+        errorCode: CORE_ERROR_CODES.NOT_FOUND,
+        message: `Plugin '${pluginId}' does not support instance profiles`,
+      });
+    }
+    return entry;
+  }
+
+  async listPluginProfiles(pluginId: string): Promise<OspListProfilesResponse> {
+    return this.requireProfilesEntry(pluginId).driver.listProfiles!();
+  }
+
+  async importPluginProfiles(
+    pluginId: string,
+    profiles: readonly OspProfileImportInput[],
+  ): Promise<OspImportProfilesResponse> {
+    const entry = this.requireProfilesEntry(pluginId);
+    if (!entry.driver.importProfiles) {
+      throw new OspHttpError({
+        status: 404,
+        errorCode: CORE_ERROR_CODES.NOT_FOUND,
+        message: `Plugin '${pluginId}' does not support importing profiles`,
+      });
+    }
+    return entry.driver.importProfiles(profiles);
+  }
+
+  async deletePluginProfile(pluginId: string, profileId: string): Promise<void> {
+    const entry = this.requireProfilesEntry(pluginId);
+    if (!entry.driver.deleteProfile) {
+      throw new OspHttpError({
+        status: 404,
+        errorCode: CORE_ERROR_CODES.NOT_FOUND,
+        message: `Plugin '${pluginId}' does not support deleting profiles`,
+      });
+    }
+    await entry.driver.deleteProfile(profileId);
   }
 
   async refreshDevices(pluginId: string): Promise<DeviceDTO[]> {
@@ -242,6 +309,7 @@ export class PluginRegistry {
     let baseDriver: DeviceDriverPort;
     let supervisor: SpawnSupervisor | undefined;
     let rawAdapter: HttpOspPluginAdapter | undefined;
+    let rawInProcessPlugin: OspDevicePlugin | undefined;
 
     if (fileManifest.mode === "in-process") {
       await verifyTrustedPluginPath(pluginDir, manifestFile);
@@ -250,7 +318,7 @@ export class PluginRegistry {
       if (typeof mod.default !== "function") {
         throw new Error(`in-process plugin '${fileManifest.id}' missing default createPlugin export`);
       }
-      const plugin = await mod.default({
+      rawInProcessPlugin = await mod.default({
         dataDir: this.opts.paths.pluginDataDir(fileManifest.id),
         configDir: this.opts.paths.configRoot,
         logger: this.opts.logger,
@@ -262,7 +330,7 @@ export class PluginRegistry {
           void this.refreshDevices(fileManifest.id);
         },
       });
-      baseDriver = adaptInProcessPlugin(plugin);
+      baseDriver = adaptInProcessPlugin(rawInProcessPlugin);
     } else if (fileManifest.mode === "spawn-provider") {
       supervisor = new SpawnSupervisor({
         manifest: fileManifest,
@@ -305,6 +373,7 @@ export class PluginRegistry {
       skillsDir,
       supervisor,
       rawAdapter,
+      rawInProcessPlugin,
       isDynamic: false,
       resumeListeners,
     });
@@ -344,6 +413,7 @@ export class PluginRegistry {
       inlineSkills?: readonly OspSkillInline[];
       supervisor?: SpawnSupervisor;
       rawAdapter?: HttpOspPluginAdapter;
+      rawInProcessPlugin?: OspDevicePlugin;
       isDynamic: boolean;
       dynamicBaseUrl?: string;
       resumeListeners: Set<(ev: HostResumeEvent) => Promise<void> | void>;
@@ -392,6 +462,7 @@ export class PluginRegistry {
       inlineSkills: meta.inlineSkills,
       supervisor: meta.supervisor,
       rawAdapter: meta.rawAdapter,
+      rawInProcessPlugin: meta.rawInProcessPlugin,
       isDynamic: meta.isDynamic,
       dynamicBaseUrl: meta.dynamicBaseUrl,
       status: "healthy",
