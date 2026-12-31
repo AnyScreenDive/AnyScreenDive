@@ -733,8 +733,11 @@ function handlePlainHttpRedirect(
       const parsed = new URL(safePath, "http://placeholder.local");
       const headOnly = method === "HEAD";
       if (parsed.pathname === "/") {
+        const nextParams = new URLSearchParams(parsed.search);
+        if (nextParams.get("stay") !== "1" && !nextParams.has("from")) nextParams.set("from", "root");
+        const qs = nextParams.toString();
         respondPlainHttp(socket, 302, "Found", [
-          `Location: /setup${parsed.search}`,
+          `Location: /setup${qs ? `?${qs}` : ""}`,
           "Cache-Control: no-store",
         ]);
         return true;

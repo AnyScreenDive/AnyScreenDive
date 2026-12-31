@@ -1,5 +1,5 @@
 import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
-import { AlertTriangle, CheckCircle2, Info, RotateCcw, WifiOff } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, RotateCcw, ShieldAlert, WifiOff, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Toaster } from "sonner";
 import { ChatApp } from "./chat/App.tsx";
@@ -14,6 +14,13 @@ import { SettingsView } from "./components/SettingsView.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { SkillCenter } from "./components/SkillCenter.tsx";
 import { MacTooltipProvider } from "./components/ui/MacPrimitives.tsx";
+import {
+  buildSetupGuideUrl,
+  consumeCertQueryMarker,
+  dismissCertBypassBanner,
+  shouldShowCertBypassBanner,
+  subscribeCertBypassChange,
+} from "./lib/certSetup.ts";
 import { ControlEventSubscriber } from "./store/apiClient.ts";
 import { useWorkbenchStore } from "./store/workbenchStore.ts";
 
@@ -71,6 +78,8 @@ export function App() {
     route,
     hydrated,
     authRequired,
+    tlsTier,
+    caAvailable,
     resolvedTheme,
     logDrawerOpen,
     hydrateInitial,
@@ -91,6 +100,12 @@ export function App() {
 
   const hadConnectedRef = useRef(false);
   const [wsDisconnected, setWsDisconnected] = useState(false);
+  const [, setCertBannerTick] = useState(0);
+
+  useEffect(() => {
+    consumeCertQueryMarker(window);
+    return subscribeCertBypassChange(() => setCertBannerTick((n) => n + 1));
+  }, []);
 
   useEffect(() => {
     void hydrateInitial();
@@ -171,6 +186,9 @@ export function App() {
 
   const showSidebar = !embedMode && route.page !== "device" && route.page !== "chat" && route.page !== "logs";
   const showLogDrawer = !embedMode && route.page !== "logs";
+  const showCertBypassBanner = shouldShowCertBypassBanner({ tlsTier, caAvailable, embedMode });
+  const setupGuideUrl =
+    typeof window !== "undefined" ? buildSetupGuideUrl(window.location) : "http://127.0.0.1/setup";
 
   if (!hydrated) {
     return <div className="wb-shell items-center justify-center bg-wb-canvas" aria-busy="true" />;
@@ -202,6 +220,31 @@ export function App() {
       <div className="wb-shell" data-hydrated={hydrated ? "true" : "false"}>
         {showSidebar && <Sidebar />}
         <main className="flex-1 min-w-0 flex flex-col h-full relative bg-wb-canvas">
+          {showCertBypassBanner && (
+            <div
+              role="status"
+              className="flex items-center justify-center gap-2.5 px-3 py-1.5 text-[12px] shrink-0 text-wb-text bg-wb-orange-soft border-b-[0.5px] border-wb-sep"
+            >
+              <ShieldAlert size={13} className="text-wb-orange shrink-0" />
+              <span className="truncate">{t("auth.bypassBannerText")}</span>
+              <a
+                href={setupGuideUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-wb-accent-text hover:underline shrink-0 whitespace-nowrap"
+              >
+                {t("auth.bypassBannerAction")}
+              </a>
+              <button
+                type="button"
+                aria-label={t("auth.bypassBannerDismiss")}
+                className="appearance-none border-0 bg-transparent p-0.5 rounded text-wb-muted hover:text-wb-text cursor-pointer inline-flex items-center shrink-0"
+                onClick={() => dismissCertBypassBanner()}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
           {wsDisconnected && (
             <div
               role="status"

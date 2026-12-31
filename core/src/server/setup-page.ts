@@ -303,6 +303,7 @@ export function renderLocalCaSetupHtml(opts: LocalCaSetupPageOptions): string {
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>${escapeHtml(t.title)}</title>
+<script>if(/[?&]from=root(?:&|$)/.test(location.search)&&!/[?&]stay=1(?:&|$)/.test(location.search))document.documentElement.classList.add("is-probing");</script>
 <style>
 :root {
   color-scheme: light dark;
@@ -370,12 +371,13 @@ export function renderLocalCaSetupHtml(opts: LocalCaSetupPageOptions): string {
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; min-height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; -webkit-font-smoothing: antialiased; }
 body { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 28px 18px 40px; }
-.topbar { width: 100%; max-width: 660px; display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.topbar { width: 100%; max-width: 660px; display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; transition: opacity 0.16s ease; }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
 .logo { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(145deg, #1d1d1f, #3a3a42); display: inline-flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,0.16); }
 .lang-btn { appearance: none; border: 0.75px solid var(--border); background: var(--card); color: var(--text); border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
 .lang-btn:active { transform: scale(0.97); }
-.card { width: 100%; max-width: 660px; background: var(--card); backdrop-filter: blur(22px) saturate(180%); border: 0.75px solid var(--border); border-radius: 20px; padding: 26px; box-shadow: inset 0 0.5px 0 var(--spec), var(--shadow); }
+.card { width: 100%; max-width: 660px; background: var(--card); backdrop-filter: blur(22px) saturate(180%); border: 0.75px solid var(--border); border-radius: 20px; padding: 26px; box-shadow: inset 0 0.5px 0 var(--spec), var(--shadow); transition: opacity 0.16s ease; }
+html.is-probing .topbar, html.is-probing .card { opacity: 0; pointer-events: none; }
 .head-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
 h1 { margin: 0; font-size: 21px; line-height: 1.25; font-weight: 650; letter-spacing: -0.025em; }
 .host-pill { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); background: var(--subtle); padding: 4px 10px; border-radius: 999px; }
@@ -496,10 +498,9 @@ details.manual summary:hover { color: var(--text); }
       <span class="step"><span class="dot">1</span><span id="step1Label">${escapeHtml(t.step1Label)}</span></span>
       <span class="step"><span class="dot">2</span><span id="step2Label">${escapeHtml(t.step2Label)}</span></span>
     </div>
-    <a class="enter-btn is-primary" id="openBtn" href="${escapeHtml(httpsUrl)}">${escapeHtml(t.openBtn)}</a>
+    <a class="enter-btn is-primary" id="openBtn" href="${escapeHtml(httpsUrl)}?cert=bypass">${escapeHtml(t.openBtn)}</a>
   </section>
 </main>
-<div class="foot" id="stayHint"></div>
 <script>
 (() => {
   const DATA = ${clientData};
@@ -513,6 +514,7 @@ details.manual summary:hover { color: var(--text); }
       copyCmd: "复制命令",
       copied: "已复制",
       enterBtn: "我已运行，进入工作台 →",
+      enterReadyBtn: "进入工作台 →",
       checking: "正在检测 HTTPS…",
       probeOk: "已信任，正在进入…",
       probeFail: "浏览器尚未生效。请确认命令执行成功（必要时重启浏览器），或切到「直接打开」。",
@@ -533,8 +535,7 @@ details.manual summary:hover { color: var(--text); }
       svgBack: "返回安全连接",
       svgExplain1: "此服务器无法证明它是 " + DATA.host + "；您计算机的操作系统",
       svgExplain2: "不信任它的安全证书。这可能是配置问题或本地签发证书。",
-      svgProceed: "继续前往 " + DATA.host + "（不安全）",
-      stayHint: "已暂停自动跳转。"
+      svgProceed: "继续前往 " + DATA.host + "（不安全）"
     },
     "en": {
       title: DATA.brandName + " · HTTPS Setup",
@@ -545,6 +546,7 @@ details.manual summary:hover { color: var(--text); }
       copyCmd: "Copy Command",
       copied: "Copied",
       enterBtn: "I've run it — Open Workbench →",
+      enterReadyBtn: "Open Workbench →",
       checking: "Checking HTTPS…",
       probeOk: "Trusted. Redirecting…",
       probeFail: "Not trusted yet. Finish running the command (restart browser if needed) or use Open Directly.",
@@ -565,17 +567,17 @@ details.manual summary:hover { color: var(--text); }
       svgBack: "Back to safety",
       svgExplain1: "This server could not prove that it is " + DATA.host + ";",
       svgExplain2: "its security certificate is not trusted by your operating system.",
-      svgProceed: "Proceed to " + DATA.host + " (unsafe)",
-      stayHint: "Auto-redirect paused."
+      svgProceed: "Proceed to " + DATA.host + " (unsafe)"
     }
   };
 
   const qs = new URLSearchParams(window.location.search);
-  const stayMode = qs.get("stay") === "1";
+  const autoRedirect = qs.get("from") === "root" && qs.get("stay") !== "1";
   const urlLang = qs.get("lang");
   let lang = urlLang === "zh-CN" || urlLang === "en"
     ? urlLang
     : (navigator.language && navigator.language.toLowerCase().startsWith("zh") ? "zh-CN" : DATA.initialLang);
+  let enterReady = false;
 
   const ua = (navigator.userAgent || "").toLowerCase();
   let os = ua.includes("win") ? "windows" : (ua.includes("linux") ? "linux" : "macos");
@@ -591,7 +593,7 @@ details.manual summary:hover { color: var(--text); }
     setText("tabDirect", c.tabDirect);
     setText("trustIntro", c.trustIntro);
     setText("copyCmdBtn", c.copyCmd);
-    setText("checkBtn", c.enterBtn);
+    setText("checkBtn", enterReady ? c.enterReadyBtn : c.enterBtn);
     setText("manualSummary", c.manualSummary);
     setText("downloadBtn", c.downloadBtn);
     setText("fpLabel", c.fpLabel);
@@ -611,7 +613,6 @@ details.manual summary:hover { color: var(--text); }
     setText("svgProceedText", c.svgProceed);
     const hl = document.getElementById("svgProceedHl");
     if (hl) hl.setAttribute("width", String(Math.min(390, Math.max(198, c.svgProceed.length * 8.6 + 26))));
-    setText("stayHint", stayMode ? c.stayHint : "");
   };
 
   const applyOs = () => {
@@ -637,7 +638,7 @@ details.manual summary:hover { color: var(--text); }
     setTimeout(() => { btn.textContent = baseLabel; btn.classList.remove("ok"); }, 1400);
   };
 
-  const probeHttps = async (manual) => {
+  const probeHttps = async (manual, redirectOnOk) => {
     const statusEl = document.getElementById("probeStatus");
     const checkBtn = document.getElementById("checkBtn");
     if (manual && statusEl && checkBtn) {
@@ -650,11 +651,16 @@ details.manual summary:hover { color: var(--text); }
     const timer = setTimeout(() => ctrl.abort(), 3500);
     try {
       await fetch(DATA.httpsOrigin + "/api/v1/health", { mode: "no-cors", cache: "no-store", signal: ctrl.signal });
-      if (statusEl) {
-        statusEl.textContent = COPY[lang].probeOk;
-        statusEl.className = "status-msg show ok";
+      if (redirectOnOk) {
+        if (statusEl) {
+          statusEl.textContent = COPY[lang].probeOk;
+          statusEl.className = "status-msg show ok";
+        }
+        window.location.replace(manual ? DATA.httpsUrl + "?cert=trusted" : DATA.httpsUrl);
+      } else {
+        enterReady = true;
+        if (checkBtn) checkBtn.textContent = COPY[lang].enterReadyBtn;
       }
-      window.location.replace(DATA.httpsUrl);
       return true;
     } catch {
       if (manual && statusEl) {
@@ -666,7 +672,7 @@ details.manual summary:hover { color: var(--text); }
       clearTimeout(timer);
       if (manual && checkBtn) {
         checkBtn.disabled = false;
-        checkBtn.textContent = COPY[lang].enterBtn;
+        checkBtn.textContent = enterReady ? COPY[lang].enterReadyBtn : COPY[lang].enterBtn;
       }
     }
   };
@@ -697,11 +703,19 @@ details.manual summary:hover { color: var(--text); }
   copyCmdBtn.addEventListener("click", () => void copyText(DATA.commands[os] || DATA.commands.macos, copyCmdBtn, COPY[lang].copyCmd));
   const copyFpBtn = document.getElementById("copyFpBtn");
   if (copyFpBtn) copyFpBtn.addEventListener("click", () => void copyText(DATA.fpDisplay, copyFpBtn, COPY[lang].copyBtn));
-  document.getElementById("checkBtn").addEventListener("click", () => void probeHttps(true));
+  document.getElementById("checkBtn").addEventListener("click", () => void probeHttps(true, true));
 
   applyLang();
   applyOs();
-  if (!stayMode) void probeHttps(false);
+  if (autoRedirect) {
+    const revealTimer = setTimeout(() => document.documentElement.classList.remove("is-probing"), 150);
+    void probeHttps(false, true).finally(() => {
+      clearTimeout(revealTimer);
+      document.documentElement.classList.remove("is-probing");
+    });
+  } else {
+    void probeHttps(false, false);
+  }
 })();
 </script>
 </body>

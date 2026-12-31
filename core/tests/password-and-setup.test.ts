@@ -139,6 +139,11 @@ test("renderLocalCaSetupHtml: custom brand, zero external resources, inline SVG 
   assert.ok(html.includes("继续前往 203.0.113.42（不安全）"));
   assert.ok(html.includes("NET::ERR_CERT_AUTHORITY_INVALID"));
   assert.ok(html.includes("AA:AA:AA"));
+  assert.ok(html.includes('qs.get("from") === "root"'));
+  assert.ok(html.includes("?cert=trusted"));
+  assert.ok(html.includes("?cert=bypass"));
+  assert.ok(!html.includes("已暂停自动跳转"));
+  assert.ok(!html.includes("Auto-redirect paused"));
   assert.ok(!/<(?:script|link|img)[^>]+(?:src|href)=["']https?:/i.test(html));
 
   const svgMatch = /<svg id="chromeWarnSvg"[\s\S]*?<\/svg>/.exec(html);
@@ -169,7 +174,25 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
     assert.equal(handle.tlsTier, "local-ca");
     assert.ok(handle.setupUrl?.endsWith("/setup"));
 
-    // 1. Plain HTTP GET / -> 302 /setup (preserving query); GET /setup -> 200 HTML; GET /tls/ca.crt -> 200 PEM.
+    // 1. Plain HTTP GET / -> 302 /setup?from=root (preserving query, omitting from=root when stay=1).
+    const plainRootRes = splitHttpResponse(
+      await sendRawHttp(
+        handle.port,
+        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    assert.match(plainRootRes.head, /^HTTP\/1\.1 302 Found/i);
+    assert.match(plainRootRes.head, /Location: \/setup\?from=root/i);
+
+    const queryRootRes = splitHttpResponse(
+      await sendRawHttp(
+        handle.port,
+        `GET /?foo=bar HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    assert.match(queryRootRes.head, /^HTTP\/1\.1 302 Found/i);
+    assert.match(queryRootRes.head, /Location: \/setup\?foo=bar&from=root/i);
+
     const rootRes = splitHttpResponse(
       await sendRawHttp(
         handle.port,
@@ -177,7 +200,7 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
       ),
     );
     assert.match(rootRes.head, /^HTTP\/1\.1 302 Found/i);
-    assert.match(rootRes.head, /Location: \/setup\?stay=1/i);
+    assert.match(rootRes.head, /Location: \/setup\?stay=1\r\n/i);
 
     const setupRes = splitHttpResponse(
       await sendRawHttp(
@@ -187,8 +210,12 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
     );
     assert.match(setupRes.head, /^HTTP\/1\.1 200 OK/i);
     assert.match(setupRes.head, /Content-Type: text\/html; charset=utf-8/i);
+    assert.match(setupRes.head, /Cache-Control: no-store/i);
     assert.ok(setupRes.body.includes("NET::ERR_CERT_AUTHORITY_INVALID"));
     assert.ok(setupRes.body.includes("127.0.0.1"));
+    assert.ok(setupRes.body.includes('qs.get("from") === "root"'));
+    assert.ok(setupRes.body.includes("?cert=trusted"));
+    assert.ok(setupRes.body.includes("?cert=bypass"));
 
     const caHttpRes = splitHttpResponse(
       await sendRawHttp(

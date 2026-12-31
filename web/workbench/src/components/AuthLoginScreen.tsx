@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Eye, EyeOff, Globe } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { buildSetupGuideUrl } from "../lib/certSetup.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { AnyScreenDiveOrbLogo } from "./BrandLogo.tsx";
@@ -32,7 +33,7 @@ export function AuthLoginScreen() {
 
   const setupGuideUrl =
     caAvailable && tlsTier === "local-ca" && typeof window !== "undefined"
-      ? `http://${window.location.host}/setup?stay=1`
+      ? buildSetupGuideUrl(window.location)
       : null;
 
   const handleSetupSubmit = async (e: FormEvent) => {

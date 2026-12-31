@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "re
 import { Languages, Monitor, Moon, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { SupportedLocale } from "../i18n/index.ts";
+import { buildSetupGuideUrl, buildTrustInstallCommand, detectClientOs } from "../lib/certSetup.ts";
 import { coreApi, ApiError } from "../store/apiClient.ts";
 import { useWorkbenchStore, type ThemePreference } from "../store/workbenchStore.ts";
 import { LiveStatusDot } from "./OrbLogo.tsx";
@@ -72,10 +73,11 @@ export function SettingsView({
   const { t } = useTranslation();
   const {
     capabilities, wsConnected, settings, storage, themePref, language,
-    tlsEnabled, passwordConfigured, setupRequired,
+    tlsEnabled, tlsTier, caAvailable, passwordConfigured, setupRequired,
     setThemePref, setLanguage, refreshSettingsAndStorage, hydrateInitial, addToast,
   } = useWorkbenchStore();
-  const showSecuritySection = tlsEnabled || passwordConfigured || setupRequired;
+  const showCertTrustRow = tlsTier === "local-ca" && caAvailable;
+  const showSecuritySection = tlsEnabled || passwordConfigured || setupRequired || showCertTrustRow;
 
   const [provider, setProvider] = useState("openai-compatible");
   const [baseUrl, setBaseUrl] = useState("");
@@ -595,6 +597,50 @@ export function SettingsView({
                           : t("auth.setupSubmit")}
                     </button>
                   </div>
+                  {showCertTrustRow && (
+                    <SettingRow
+                      title={t("auth.trustCertTitle")}
+                      meta={t("auth.trustCertHint")}
+                      right={
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            className="wb-pill-btn is-compact"
+                            onClick={() => {
+                              const cmd = buildTrustInstallCommand(window.location, detectClientOs());
+                              const done = () => addToast("success", t("auth.trustCommandCopiedToast"));
+                              const fallbackCopy = () => {
+                                const ta = document.createElement("textarea");
+                                ta.value = cmd;
+                                ta.style.position = "fixed";
+                                ta.style.opacity = "0";
+                                document.body.appendChild(ta);
+                                ta.select();
+                                document.execCommand("copy");
+                                ta.remove();
+                                done();
+                              };
+                              if (navigator.clipboard?.writeText) {
+                                void navigator.clipboard.writeText(cmd).then(done, fallbackCopy);
+                              } else {
+                                fallbackCopy();
+                              }
+                            }}
+                          >
+                            {t("auth.copyTrustCommand")}
+                          </button>
+                          <a
+                            href={buildSetupGuideUrl(window.location)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="wb-link-btn shrink-0"
+                          >
+                            {t("auth.openSetupGuideLink")}
+                          </a>
+                        </div>
+                      }
+                    />
+                  )}
                 </Section>
               </form>
             )}
