@@ -319,19 +319,51 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest (HTTP {code}): {exc}", file=sys.stderr)
             except Exception as exc:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
-        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or (args.direct and target_url)):
+        cur_device_url = str(getattr(device, "current_url", "") or "").strip()
+        goal_mentions_url = bool(target_url and (target_url in goal or "URL1" in goal))
+        if args.direct and target_url and not has_web_fixtures and cur_device_url == target_url:
+            pre_navigated_url = target_url
+        need_direct_prenav = bool(
+            args.direct and target_url and not has_web_fixtures and cur_device_url != target_url and not goal_mentions_url
+        )
+        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or need_direct_prenav):
             from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
+            from skydive_ext.report.schema import RunSummary
 
-            applied = await apply_osp_web_fixtures(
-                toolkit,
-                device=device,
-                default_url=target_url,
-                cookies_file=eff_cookies_file,
-                headers_file=eff_headers_file,
-                headers=eff_headers,
-                http_mock_files=eff_http_mocks,
-                navigate_url=target_url if (has_web_fixtures or args.direct) else "",
-            )
+            try:
+                applied = await apply_osp_web_fixtures(
+                    toolkit,
+                    device=device,
+                    default_url=target_url,
+                    cookies_file=eff_cookies_file,
+                    headers_file=eff_headers_file,
+                    headers=eff_headers,
+                    http_mock_files=eff_http_mocks,
+                    navigate_url=target_url if (has_web_fixtures or need_direct_prenav) else "",
+                )
+            except (RuntimeError, OSError, ValueError, httpx.HTTPError) as exc:
+                err_msg = reporter.redact(f"Failed to apply web fixtures: {exc}")
+                print(f"Error: {err_msg}", file=sys.stderr)
+                plat_lit = (
+                    device.platform
+                    if device.platform in ("android", "ios", "harmony", "macos", "desktop", "web")
+                    else "web"
+                )
+                reporter.write_final(
+                    RunSummary(
+                        run_id=run_id,
+                        case_name=case_name,
+                        platform=plat_lit,  # type: ignore[arg-type]
+                        serial=device.serial,
+                        ok=False,
+                        passed=False,
+                        outcome="fail",
+                        wall_ms=reporter.exec_wall_ms(),
+                        has_write_action=has_write,
+                        meta={"fatal_error": err_msg, "error": err_msg, "status": "failed"},
+                    )
+                )
+                return 1
             pre_navigated_url = applied.navigated_url
         if args.save_video:
             capture_ref[0] = await begin_startup_capture(device, out_mp4=str(run_dir / "recording.mp4"))
@@ -358,7 +390,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         splitter_cache_dir = Path(cache_dir_raw) if cache_dir_raw else default_split_dir
         meta = SplitMeta(urls={"URL1": target_url} if target_url else {})
         if args.direct:
-            plan = make_direct_plan(goal, meta=meta)
+            direct_meta = SplitMeta() if (pre_navigated_url and pre_navigated_url == target_url and not goal_mentions_url) else meta
+            plan = make_direct_plan(goal, meta=direct_meta)
         else:
             sb, sk, sm, sd = _cr.resolve_strong_endpoint_args(
                 base_url=args.base_url,

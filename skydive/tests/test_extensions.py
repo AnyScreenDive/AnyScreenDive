@@ -618,6 +618,56 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
         assert by_tool["set_http_mock"]["rules"][0]["minHits"] == 1
         assert by_tool["navigate"] == {"url": "https://app.example.test/dashboard"}
 
+        # Part A2: `--direct --url` without fixtures skips redundant pre-navigation when goal already opens URL
+        # and strips URL1 placeholder when pre-navigating once.
+        tool_order.clear()
+        rc_direct_goal_url = run_cli([
+            "run",
+            "--backend", "osp",
+            "--osp-url", base,
+            "--plugin-id", "chrome-cdp",
+            "--device-id", "web-1",
+            "--platform", "web",
+            "--url", "https://app.example.test/dashboard",
+            "--direct",
+            "--no-audit",
+            "--quiet",
+            "--runs-dir", str(tmp_path / "runs_osp_direct"),
+            "--run-id", "run_direct_goal_url",
+            "--base-url", f"{base}/v1",
+            "--api-key", "sk-test",
+            "--model", "test-vlm",
+            "--goal", "Open https://app.example.test/dashboard and verify loaded",
+        ])
+        assert rc_direct_goal_url == 0
+        assert [n for n, _ in tool_order] == ["llm_turn"]
+
+        # Part A3: Broken/missing fixture file writes failed `summary.json` cleanly instead of crashing with traceback.
+        rc_bad_fix = run_cli([
+            "run",
+            "--backend", "osp",
+            "--osp-url", base,
+            "--plugin-id", "chrome-cdp",
+            "--device-id", "web-1",
+            "--platform", "web",
+            "--url", "https://app.example.test/dashboard",
+            "--cookies-file", str(tmp_path / "nonexistent-cookies.json"),
+            "--direct",
+            "--no-audit",
+            "--quiet",
+            "--runs-dir", str(tmp_path / "runs_bad_fix"),
+            "--run-id", "run_missing_cookies",
+            "--base-url", f"{base}/v1",
+            "--api-key", "sk-test",
+            "--model", "test-vlm",
+            "--goal", "Verify dashboard loaded",
+        ])
+        assert rc_bad_fix == 1
+        bad_summary = json.loads((tmp_path / "runs_bad_fix" / "run_missing_cookies" / "summary.json").read_text(encoding="utf-8"))
+        assert bad_summary["ok"] is False
+        assert bad_summary["outcome"] == "fail"
+        assert "Failed to apply web fixtures" in bad_summary["meta"]["fatal_error"]
+
         # Part B: Custom `--backend fixture` + `toolkit_factories` via `SkydiveExtensionPack`.
         fixture_dev = _FixtureDevice("custom-1")
         fixture_tk = _FixtureToolkit()

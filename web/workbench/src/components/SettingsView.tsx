@@ -24,6 +24,8 @@ import { LiveStatusDot } from "./OrbLogo.tsx";
 import { SettingsSecuritySection } from "./SettingsSecuritySection.tsx";
 import { MacSegmentedControl, MacSelect, MacSwitch } from "./ui/MacPrimitives.tsx";
 
+const EMPTY_SETTINGS_SECTIONS = [] as const;
+
 const fmtBytes = (b?: number) =>
   !b || !Number.isFinite(b) || b <= 0 ? "0 MB" : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
 
@@ -178,7 +180,7 @@ export function SettingsView({
     setDirty(false);
   }, [settings]);
 
-  const extSections = extension?.settingsSections ?? [];
+  const extSections = extension?.settingsSections ?? EMPTY_SETTINGS_SECTIONS;
   const extBefore = useMemo(() => extSections.filter((s) => s.placement === "before"), [extSections]);
   const extAfter = useMemo(() => extSections.filter((s) => s.placement !== "before"), [extSections]);
   const wbCtx: WorkbenchContext = {

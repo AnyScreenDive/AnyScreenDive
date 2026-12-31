@@ -73,13 +73,17 @@ export interface DeviceDetailSlotContext extends WorkbenchContext {
 export interface DeviceDetailTabContributor {
   readonly id: string;
   readonly label: ReactNode;
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly render: (ctx: DeviceDetailSlotContext) => ReactNode;
 }
 
 export interface DeviceDetailSlotContributor {
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly renderTopStrip?: (ctx: DeviceDetailSlotContext) => ReactNode;
   readonly rightPaneTabs?: readonly DeviceDetailTabContributor[];
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly renderTopbarActions?: (ctx: DeviceDetailSlotContext) => ReactNode;
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly renderLeftPane?: (ctx: DeviceDetailSlotContext) => ReactNode;
 }
 
@@ -87,12 +91,14 @@ export interface SettingsSectionContributor {
   readonly id: string;
   readonly label: string;
   readonly placement?: "before" | "after";
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly render: (ctx: WorkbenchContext) => ReactNode;
 }
 
 export interface SkillTabContributor {
   readonly id: string;
   readonly label: ReactNode;
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly render: (ctx: WorkbenchContext) => ReactNode;
 }
 
@@ -116,15 +122,23 @@ export interface StarterPromptItem {
 export interface WorkbenchExtensionPack {
   readonly brand?: WorkbenchBrandConfig;
   readonly defaultLocale?: SupportedLocale;
+  /**
+   * Custom authentication gate rendered before the main Workbench shell.
+   * Return `null` when `ctx.authenticated` is `true`; return a React element (do not call React hooks directly inside the callback).
+   */
   readonly renderAuthGate?: (ctx: WorkbenchAuthContext) => ReactNode | null;
   readonly homeSectionOrder?: readonly string[];
+  /** Custom home section renderers; return a React element (do not call React hooks directly inside the callback). */
   readonly homeSections?: Readonly<Record<string, (ctx: HomeSectionContext) => ReactNode>>;
   readonly deviceDetailSlots?: Readonly<Record<string, DeviceDetailSlotContributor>>;
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly renderRunCardActions?: (card: RunCardDTO & { readonly runId: string; readonly runDirectoryPath?: string }) => ReactNode;
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly renderReportActions?: (report: ReportSummaryDTO) => ReactNode;
   readonly settingsSections?: readonly SettingsSectionContributor[];
   readonly skillCenterTabs?: readonly SkillTabContributor[];
   readonly getStarterPrompts?: (ctx: StarterPromptContext) => readonly StarterPromptItem[] | null;
+  /** Return a React element (or `null`); do not call React hooks directly inside the callback. */
   readonly renderGlobalOverlays?: (ctx: WorkbenchContext) => ReactNode;
   readonly onExtensionControlEvent?: (ev: CustomControlEventPayload) => void;
   readonly i18nOverrides?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
