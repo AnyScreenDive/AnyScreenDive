@@ -355,7 +355,10 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                         early_checked = True
                         if parsed_cmds[0].verb.lower() not in _EARLY_SKIP_VERBS:
                             early_cmd, early_at = parsed_cmds[0], time.monotonic()
-                            await self._emit("action.emit", step=step, raw=early_cmd.raw, verb=early_cmd.verb, args=early_cmd.args)
+                            await self._emit(
+                                "action.emit", step=step, raw=early_cmd.raw, verb=early_cmd.verb, args=early_cmd.args,
+                                **({"frame_width": int(self._latest_frame.width), "frame_height": int(self._latest_frame.height)} if self._latest_frame is not None and getattr(self._latest_frame, "width", 0) > 0 and getattr(self._latest_frame, "height", 0) > 0 else {}),
+                            )
                             early_task = asyncio.create_task(_exec_with_target_gen(self.executor, early_cmd, self._latest_frame, turn_target_gen))
             if not self._cancel_event.is_set():
                 parsed_cmds.extend(parser.flush())
@@ -507,7 +510,10 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     if early_task is not None and cmd is early_cmd:
                         res, early_task = await early_task, None
                     else:
-                        await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+                        await self._emit(
+                            "action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args,
+                            **({"frame_width": int(self._latest_frame.width), "frame_height": int(self._latest_frame.height)} if self._latest_frame is not None and getattr(self._latest_frame, "width", 0) > 0 and getattr(self._latest_frame, "height", 0) > 0 else {}),
+                        )
                         if cmd.verb == "wait":
                             tw0 = time.perf_counter()
                             await asyncio.sleep(max(50, min(int(cmd.args.get("ms", 600)), 2500)) / 1000.0)

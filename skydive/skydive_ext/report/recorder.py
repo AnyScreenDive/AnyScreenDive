@@ -136,6 +136,15 @@ class EventReporter:
 
     emit_plan = emit_tick = emit_tool = emit_checkpoint = emit_audit = emit_stage_outcome = emit_event
 
+    def emit_ephemeral_event(self, payload: dict[str, Any]) -> None:
+        """Append a live-only telemetry record to `events.jsonl` without altering digest or run-card."""
+        with self._lock:
+            sec = tuple(self._secrets)
+            line = json.dumps(redact_value(payload, sec), ensure_ascii=False, separators=(",", ":"))
+            with self.events_path.open("a", encoding="utf-8") as fp:
+                fp.write(line + "\n")
+                fp.flush()
+
     def record_prompt(self, name: str, content: str, *, stage_index: int | None = None, meta: dict[str, Any] | None = None) -> None:
         with self._lock:
             sec = tuple(self._secrets)

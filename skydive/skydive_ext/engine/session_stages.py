@@ -120,6 +120,22 @@ class SessionStageMixin:
         if ev.type == "action.emit":
             self.forensics.notify_stage_mutation()
             self.last_action_emit_vid_ms = self._video_offset_ms()
+            verb = str(ev.data.get("verb") or "").strip().lower()
+            if verb in ("tap", "click", "double_click", "right_click", "long_press", "swipe", "drag") and self.active_reporter is not None:
+                cue_meta: dict[str, Any] = {"coord_space": self.app_cfg.agent.coord_space}
+                fw, fh = ev.data.get("frame_width"), ev.data.get("frame_height")
+                if isinstance(fw, int) and isinstance(fh, int) and fw > 0 and fh > 0:
+                    cue_meta["frame_width"], cue_meta["frame_height"] = fw, fh
+                self.active_reporter.emit_ephemeral_event({
+                    "event_type": "action_cue",
+                    "run_id": self.run_id,
+                    "stage_index": self.current_stage_idx,
+                    "ts_ms": _sh._now_ms(),
+                    "action_raw": str(ev.data.get("raw") or ""),
+                    "action_verb": verb,
+                    "action_args": _cr.mask_secret_args(dict(ev.data.get("args") or {})),
+                    "meta": cue_meta,
+                })
             return
         if ev.type == "reflection.started":
             return

@@ -222,6 +222,31 @@ test("extractVisualCueFromTickEvent and applySkydiveEvent extension hooks work c
   assert.equal(norm1000?.nx, 0.5);
   assert.equal(norm1000?.ny, 0.25);
 
+  const cuesEmitted: Array<{ nx: number; ny: number }> = [];
+  let cueCard = createInitialRunCard({ runId: "r-cue", title: "Cue dedupe", runDirectoryPath: "/tmp/r-cue" });
+  cueCard = reduceSkydiveEvent(
+    cueCard,
+    {
+      event_type: "action_cue",
+      action_verb: "click",
+      action_args: { x: 245, y: 143 },
+      meta: { coord_space: "pixel", frame_width: 1470, frame_height: 827 },
+    },
+    { onVisualCue: (c) => cuesEmitted.push({ nx: c.nx, ny: c.ny }) },
+  );
+  cueCard = reduceSkydiveEvent(
+    cueCard,
+    {
+      event_type: "tick",
+      action_verb: "click",
+      action_args: { x: 245, y: 143 },
+      meta: { coord_space: "pixel", frame_width: 1470, frame_height: 827 },
+    },
+    { onVisualCue: (c) => cuesEmitted.push({ nx: c.nx, ny: c.ny }) },
+  );
+  assert.equal(cuesEmitted.length, 1);
+  assert.equal(cueCard.ticks.length, 1);
+
   const customSeen: string[] = [];
   const progressSeen: string[] = [];
   const card = createInitialRunCard({ runId: "r-hook", title: "Hooks", runDirectoryPath: "/tmp/r-hook" });

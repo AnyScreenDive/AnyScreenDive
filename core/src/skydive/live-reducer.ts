@@ -27,6 +27,7 @@ export interface SkydiveRunCardState extends RunCard {
   reportedInconclusiveCount: number | null;
   wallSec: number | null;
   hasVideo: boolean;
+  hasLiveActionCues?: boolean;
 }
 
 export interface SkydiveProgressUpdate {
@@ -471,6 +472,11 @@ export function applySkydiveEvent(
       }
       break;
     }
+    case "action_cue": {
+      card.hasLiveActionCues = true;
+      emitVisualCueFromAction(event, ctx);
+      break;
+    }
     case "tick":
     case "action": {
       const stageIdx = finiteInt(event.stage_index ?? event.stage) ?? 1;
@@ -491,7 +497,7 @@ export function applySkydiveEvent(
         frameRelativePath: asStr(event.frame_path ?? event.frameRelativePath).trim() || null,
       });
       if (card.ticks.length > 300) card.ticks.splice(0, card.ticks.length - 300);
-      emitVisualCueFromAction(event, ctx);
+      if (!card.hasLiveActionCues) emitVisualCueFromAction(event, ctx);
       emitProgress(ctx, event, { text: summary, stageIndex: stageIdx, stageTotal: card.totalStages || null, phase: "acting" });
       break;
     }

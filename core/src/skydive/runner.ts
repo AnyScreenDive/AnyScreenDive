@@ -454,7 +454,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
 
     tailer = new EventsJsonlTailer({
       filePath: path.join(runDir, "events.jsonl"),
-      pollIntervalMs: req.pollIntervalMs ?? 100,
+      pollIntervalMs: req.pollIntervalMs ?? 25,
       onBatch: (events) => {
         for (const ev of events) {
           applySkydiveEvent(card, ev, {
