@@ -45,7 +45,7 @@ def _device_uses_pointer_scroll(device: DeviceBackend) -> bool:
 
 def _resolve_target_url_tool(tk: AppToolkit | None) -> tuple[str, str] | None:
     """Resolve the plugin tool bound to ``target_url`` via ``meta_arg_bindings`` (fallback: open_url/navigate)."""
-    if tk is None:
+    if tk is None or not hasattr(tk, "list_tools"):
         return None
     tools = tk.list_tools()
     for spec in tools:
@@ -184,6 +184,11 @@ class CompositeMobileExecutor:
         return ToolResult(ok=ok, summary=summary, data=d, error=None if ok else str(d.get("error") or status))
 
     async def call_app_tool(self, tool_name: str, args: dict[str, Any]) -> ToolResult:
+        from skydive_ext.extensions import get_active_extension
+
+        ch = get_active_extension().composite_action_hooks
+        extra_ro = {str(x).strip().lower() for x in (ch.extra_readonly_tools if ch else ()) if str(x).strip()}
+        ro_tools = _READONLY_APP_TOOLS | extra_ro
         tkey = (tool_name or "").strip().lower()
         safe_args = mask_secret_args({k: v for k, v in args.items() if not k.startswith("_")})
         # Forward alert tools to RemoteHttpToolkit when the device is not SystemAlertAware (e.g. OspDeviceBackend).
@@ -194,7 +199,7 @@ class CompositeMobileExecutor:
             except TimeoutError:
                 res = (
                     ToolResult(ok=False, summary="tool timeout", error="timeout")
-                    if tkey in _READONLY_APP_TOOLS
+                    if tkey in ro_tools
                     else ToolResult(ok=False, summary="tool timeout (outcome_unknown)", error="outcome_unknown", data={"status": "outcome_unknown", "timeout": True}, fatal=True)
                 )
             except Exception as exc:
@@ -205,8 +210,9 @@ class CompositeMobileExecutor:
             if tk is None:
                 res, elapsed_ms, tk_id = ToolResult(ok=False, summary="no toolkit registered", error=f"no_toolkit_for:{tool_name}"), 0.0, "none"
             else:
-                spec = next((s for s in tk.list_tools() if s.name == tool_name), None)
-                is_ro = bool(spec.read_only) if spec is not None and hasattr(spec, "read_only") else (tkey in _READONLY_APP_TOOLS)
+                specs = tk.list_tools() if hasattr(tk, "list_tools") else ()
+                spec = next((s for s in specs if s.name == tool_name), None)
+                is_ro = bool(spec.read_only) if spec is not None and hasattr(spec, "read_only") else (tkey in ro_tools)
                 if not is_ro:
                     self.has_write_action = True
                 eff_timeout = ((int(spec.timeout_ms) / 1000.0) + 5.0) if (spec is not None and hasattr(spec, "timeout_ms")) else self.tool_timeout_s
@@ -214,7 +220,7 @@ class CompositeMobileExecutor:
                 try:
                     res = await asyncio.wait_for(tk.call(tool_name, args, self.device), timeout=eff_timeout)
                 except TimeoutError:
-                    is_idemp = bool(spec.idempotent) if (spec is not None and hasattr(spec, "idempotent")) else False
+                    is_idemp = bool(spec.idempotent) if spec is not None and hasattr(spec, "idempotent") else False
                     res = (
                         ToolResult(ok=False, summary="tool timeout", error="timeout")
                         if (is_ro or is_idemp)
@@ -276,7 +282,12 @@ class CompositeMobileExecutor:
         return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
     async def _execute_app_tool(self, cmd: ActionCommand, frame: ScreenFrame | None, t0: float) -> ActionResult:
+        from skydive_ext.extensions import get_active_extension, maybe_await
+
+        ch = get_active_extension().composite_action_hooks
         tool_name, params = str(cmd.args.get("name") or ""), dict(cmd.args.get("params") or {})
+        if ch is not None and ch.normalize_app_tool_params is not None:
+            params = ch.normalize_app_tool_params(tool_name, params, frame, self.coord_space)
         if self._tool_arg_enricher is not None:
             with contextlib.suppress(Exception):
                 params = self._tool_arg_enricher(tool_name, params)
@@ -299,6 +310,7 @@ class CompositeMobileExecutor:
                         with contextlib.suppress(Exception):
                             params = self._tool_arg_enricher(tool_name, params)
         pre_ref, is_video = self._snapshot_pre_action(frame)
+        act_mono = time.monotonic()
         tr = await self.call_app_tool(tool_name, params)
         tkey = tool_name.strip().lower()
         if tr.ok and tkey == "open_url" and (opened := self._resolve_canonical_url(str(params.get("url") or ""))):
@@ -309,7 +321,10 @@ class CompositeMobileExecutor:
         is_fat = bool(tr.fatal or is_unk)
         err = "outcome_unknown" if is_unk else (None if tr.ok else (tr.error or tr.summary or "app_tool_failed"))
         meta = {"fatal": True, "outcome_unknown": is_unk} if is_fat else None
-        return await self._finish(cmd, t0, "app_tool", pre_ref, is_video, tr.ok, err, fatal=is_fat, outcome_unknown=is_unk, meta=meta)
+        res = await self._finish(cmd, t0, "app_tool", pre_ref, is_video, tr.ok, err, fatal=is_fat, outcome_unknown=is_unk, meta=meta)
+        if ch is not None and ch.after_app_tool is not None:
+            await maybe_await(ch.after_app_tool(self, tool_name, res, act_mono))
+        return res
 
     def _is_stale_target_gen(self, expected_gen: int | None) -> bool:
         if expected_gen is None:
@@ -320,6 +335,17 @@ class CompositeMobileExecutor:
         return act is not None and int(act) != int(expected_gen)
 
     async def execute(
+        self, cmd: ActionCommand, frame: ScreenFrame | None = None, expected_target_generation: int | None = None
+    ) -> ActionResult:
+        from skydive_ext.extensions import get_active_extension
+
+        res = await self._execute_inner(cmd, frame, expected_target_generation)
+        ch = get_active_extension().composite_action_hooks
+        if ch is not None and ch.normalize_action_result is not None:
+            return ch.normalize_action_result(res)
+        return res
+
+    async def _execute_inner(
         self, cmd: ActionCommand, frame: ScreenFrame | None = None, expected_target_generation: int | None = None
     ) -> ActionResult:
         t0, self.last_action_feedback = time.perf_counter(), ""
@@ -426,7 +452,11 @@ class CompositeMobileExecutor:
 
     async def _execute_open_url(self, url: str, prev_frame: ScreenFrame | None, *, is_video_feed: bool = False) -> ActionResult:
         cmd = ActionCommand(verb="open_url", args={"text": url}, raw=f"open_url {url}")
-        if (target := _resolve_target_url_tool(self._active_toolkit())) is not None:
+        tk = self._active_toolkit()
+        target = _resolve_target_url_tool(tk)
+        if target is None and tk is not None and not hasattr(tk, "list_tools"):
+            target = ("open_url", "url")
+        if target is not None:
             tool_name, arg_name = target
             tr = await self.call_app_tool(tool_name, {arg_name: url})
             if tr.ok:

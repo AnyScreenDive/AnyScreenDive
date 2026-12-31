@@ -30,6 +30,7 @@ import {
   type SkydiveLaunchRequest,
 } from "../src/extension.ts";
 import { SessionController } from "../src/pi/session-controller.ts";
+import { buildSkydiveCliArgs } from "../src/skydive/runner.ts";
 
 function makeFixturePlugin(pluginId: string, devices: DeviceDTO[]): OspDevicePlugin {
   const pid = parsePluginId(pluginId);
@@ -496,4 +497,36 @@ test("piExtension hooks: wrapSessionFetch flush/dispose, buildSystemPromptAppend
     await new Promise<void>((resolve) => llmServer.close(() => resolve()));
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("buildSkydiveCliArgs forwards optional OSP web fixture and targetGeneration flags", () => {
+  const argv = buildSkydiveCliArgs(
+    {
+      platform: "web",
+      ospBaseUrl: "http://127.0.0.1:19627",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("web-1"),
+      prompt: "Verify page",
+      runsDir: "/tmp/runs",
+      llm: { baseUrl: "http://127.0.0.1:8080/v1", model: "test-vlm" },
+      cookiesFile: "/tmp/cookies.json",
+      headersFile: "/tmp/headers.json",
+      headers: { "X-Test": "1", "X-Env": "staging" },
+      httpMockFiles: ["/tmp/mock1.json", "/tmp/mock2.json"],
+      targetGeneration: parseGenerationId(4),
+    },
+    "/tmp/goal.txt",
+    "run_1",
+  );
+  assert.ok(argv.includes("--cookies-file") && argv[argv.indexOf("--cookies-file") + 1] === "/tmp/cookies.json");
+  assert.ok(argv.includes("--headers-file") && argv[argv.indexOf("--headers-file") + 1] === "/tmp/headers.json");
+  assert.deepEqual(
+    argv.filter((_, idx) => idx > 0 && argv[idx - 1] === "--header"),
+    ["X-Test: 1", "X-Env: staging"],
+  );
+  assert.deepEqual(
+    argv.filter((_, idx) => idx > 0 && argv[idx - 1] === "--http-mock"),
+    ["/tmp/mock1.json", "/tmp/mock2.json"],
+  );
+  assert.ok(argv.includes("--target-generation") && argv[argv.indexOf("--target-generation") + 1] === "4");
 });

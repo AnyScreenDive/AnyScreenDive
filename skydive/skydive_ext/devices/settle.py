@@ -306,16 +306,23 @@ _SETTLE_PROFILES = {
 
 
 def resolve_settle_options(verb: str, is_video_feed: bool = False, platform: DevicePlatform = "android") -> SettleOptions:
+    from skydive_ext.extensions import get_active_extension
+
     if (v := verb.strip().lower()) == "back":
-        return SettleOptions(720 if platform == "android" else 780, 100, 1450, 0.05, 0.055, 0, None, is_video_feed)
-    b = (
-        "type" if v in ("type", "clear_text")
-        else "open" if v in ("open_url", "relaunch", "open_app")
-        else "tap" if v in ("click", "tap", "long_press")
-        else "scroll"
-    )
-    o, q, t, r, dw, av = _SETTLE_PROFILES[(platform == "web", b)]
-    return SettleOptions(o, q, t, r, 0.055, dw, None, is_video_feed if av else False)
+        opts = SettleOptions(720 if platform == "android" else 780, 100, 1450, 0.05, 0.055, 0, None, is_video_feed)
+    else:
+        b = (
+            "type" if v in ("type", "clear_text")
+            else "open" if v in ("open_url", "relaunch", "open_app")
+            else "tap" if v in ("click", "tap", "long_press")
+            else "scroll"
+        )
+        o, q, t, r, dw, av = _SETTLE_PROFILES[(platform == "web", b)]
+        opts = SettleOptions(o, q, t, r, 0.055, dw, None, is_video_feed if av else False)
+    policy = get_active_extension().settle_policy
+    if policy is not None and policy.resolve_options is not None:
+        return policy.resolve_options(verb, is_video_feed, platform, opts)
+    return opts
 
 
 def compute_proportional_scroll_span(
@@ -402,19 +409,32 @@ class TransientPeakDetector:
     def __init__(
         self,
         *,
-        max_peaks: int = 4,
-        baseline_adapt_s: float = 0.65,
-        top_mad: float = 6.0,
-        top_ratio: float = 0.14,
-        full_mad: float = 12.0,
-        local_block_mad: float = 28.0,
-        local_full_min: float = 2.0,
-        dedup_dist: tuple[float, float, float] = (3.5, 4.5, 16.0),
+        max_peaks: int | None = None,
+        baseline_adapt_s: float | None = None,
+        top_mad: float | None = None,
+        top_ratio: float | None = None,
+        full_mad: float | None = None,
+        local_block_mad: float | None = None,
+        local_full_min: float | None = None,
+        dedup_dist: tuple[float, float, float] | None = None,
     ) -> None:
-        self.max_peaks = max(1, int(max_peaks))
-        self.baseline_adapt_s = max(0.1, float(baseline_adapt_s))
-        self._th = (top_mad, top_ratio, full_mad, local_block_mad, local_full_min)
-        self._dist = dedup_dist
+        from skydive_ext.extensions import get_active_extension
+
+        policy = get_active_extension().settle_policy
+        defs = policy.peak_detector_defaults if policy is not None else {}
+        eff_max_peaks = max_peaks if max_peaks is not None else int(defs.get("max_peaks", 4))
+        eff_adapt = baseline_adapt_s if baseline_adapt_s is not None else float(defs.get("baseline_adapt_s", 0.65))
+        eff_top_mad = top_mad if top_mad is not None else float(defs.get("top_mad", 6.0))
+        eff_top_ratio = top_ratio if top_ratio is not None else float(defs.get("top_ratio", 0.14))
+        eff_full_mad = full_mad if full_mad is not None else float(defs.get("full_mad", 12.0))
+        eff_blk_mad = local_block_mad if local_block_mad is not None else float(defs.get("local_block_mad", 28.0))
+        eff_full_min = local_full_min if local_full_min is not None else float(defs.get("local_full_min", 2.0))
+        eff_dist = dedup_dist if dedup_dist is not None else tuple(defs.get("dedup_dist", (3.5, 4.5, 16.0)))
+        self.max_peaks = max(1, int(eff_max_peaks))
+        self.baseline_adapt_s = max(0.1, float(eff_adapt))
+        self._th = (eff_top_mad, eff_top_ratio, eff_full_mad, eff_blk_mad, eff_full_min)
+        self._dist = eff_dist
+        self._policy = policy
         self._lock = threading.Lock()
         self._base: tuple[Image.Image, bool, bool] | None = None
         self._prev: tuple[Image.Image, bool, bool] | None = None
@@ -424,14 +444,20 @@ class TransientPeakDetector:
         self._quiet_since: float | None = None
         self._peaks: list[tuple[PeakSample, tuple[Image.Image, bool, bool]]] = []
 
-    @staticmethod
-    def _to_thumb(frame: DeviceFrame | None) -> tuple[Image.Image, bool, bool] | None:
+    def _to_thumb(self, frame: DeviceFrame | None) -> tuple[Image.Image, bool, bool] | None:
         if (img := _frame_image(frame, prefer_motion=True, allow_jpeg=True, scale_motion=False)) is None:
             return None
         w, h = img.size
         is_land = w >= h
-        tw, th = (_LAND_W, _LAND_H) if is_land else (_THUMB_W, _THUMB_H)
-        gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
+        pol = self._policy
+        if is_land:
+            tw, th = pol.landscape_thumb_size if (pol and pol.landscape_thumb_size) else (_LAND_W, _LAND_H)
+            gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
+        else:
+            tw, th = pol.portrait_thumb_size if (pol and pol.portrait_thumb_size) else (_THUMB_W, _THUMB_H)
+            gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
+            if pol and pol.portrait_thumb_crop:
+                gray = gray.crop(pol.portrait_thumb_crop)
         return gray, _is_uniform_luma(gray), is_land
 
     @staticmethod

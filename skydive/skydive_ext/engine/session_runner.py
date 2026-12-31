@@ -286,7 +286,17 @@ class SessionCoordinator(SessionStageMixin):
             self.model = self.cfg.model or getattr(lc, "model", "mock")
 
     def _init_components(self) -> None:
+        from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+        ext = get_active_extension()
         cfg = self.cfg
+        if not cfg.stateful_kv and ext.runtime_kv_policy is not None:
+            cfg.stateful_kv = _cr.resolve_stateful_kv(
+                explicit=None,
+                base_url=self.base_url or cfg.base_url or "",
+                model=self.model or cfg.model or "",
+                dialect=cfg.dialect,
+            )
         p = self.profile = resolve_profile(cfg.dialect, self.model)
         self.app_cfg = _sh._build_app_config(
             cfg, p, base_url=self.base_url, api_key=self.api_key, model=self.model, run_dir=self.run_dir
@@ -302,7 +312,20 @@ class SessionCoordinator(SessionStageMixin):
                 stream_to_stderr=stream_stderr, stream_prefix=cfg.case_name,
             )
         )
-        self.active_llm = self._provided_llm or _rh.ExtDualModeLLM(
+        ext_llm = (
+            invoke_flexible(
+                ext.llm_client_factory,
+                self.app_cfg.llm,
+                profile=p,
+                session_id=self.run_id,
+                slot_id=cfg.slot_id,
+                stateful_kv=cfg.stateful_kv,
+                provider=cfg.provider,
+            )
+            if (self._provided_llm is None and ext.llm_client_factory is not None)
+            else None
+        )
+        self.active_llm = self._provided_llm or ext_llm or _rh.ExtDualModeLLM(
             self.app_cfg.llm, profile=p, session_id=self.run_id, slot_id=cfg.slot_id,
             stateful_kv=cfg.stateful_kv, provider=cfg.provider,
         )
@@ -365,14 +388,34 @@ class SessionCoordinator(SessionStageMixin):
             set_sw_rep(_on_sw_ev)
         if sp := getattr(self.runtime.memory, "system_prompt", ""):
             _sh._safe_call(self.active_reporter, "record_prompt", "system", str(sp))
+        if ext.coordinator_hooks is not None and ext.coordinator_hooks.on_init_components is not None:
+            ext.coordinator_hooks.on_init_components(self)
 
     async def _fresh_frame_provider(self, next_seq: int) -> ScreenFrame | None:
+        from skydive_ext.extensions import get_active_extension
+
         assert self.executor is not None
         self.frame_seq = max(self.frame_seq, next_seq)
         fr = _sh._pick_freshest_frame(self.device, self.executor)
         if fr is None:
-            with contextlib.suppress(Exception):
-                fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=1500)
+            ch = get_active_extension().coordinator_hooks
+            retry_s = float(ch.fresh_frame_retry_timeout_s) if ch is not None else 0.0
+            if retry_s > 0.0:
+                dl = time.monotonic() + (0.2 if getattr(self.device, "_stopped", False) else retry_s)
+                while fr is None and (rem := dl - time.monotonic()) > 0:
+                    t0 = time.monotonic()
+                    with contextlib.suppress(Exception):
+                        fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
+                    if fr is None and callable(cap := getattr(self.device, "capture_screen_frame", None)):
+                        with contextlib.suppress(Exception):
+                            fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
+                    if fr is not None or getattr(self.device, "_stopped", False) or (time.monotonic() - t0) < 0.05:
+                        break
+                    if (rem2 := dl - time.monotonic()) > 0:
+                        await asyncio.sleep(min(0.15, rem2))
+            else:
+                with contextlib.suppress(Exception):
+                    fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=1500)
         return self._enc(fr)
 
     def _sync_frame_provider(self, next_seq: int) -> ScreenFrame:
@@ -397,6 +440,7 @@ class SessionCoordinator(SessionStageMixin):
         si = outcome.stage_index
         if not self.cfg.capture_failure_forensics or si in self.forensics_captured_stages:
             return outcome
+        await self._emit_progress_hook("forensics_start", verb="reflect", summary="capturing failure forensics")
         self.forensics_captured_stages.add(si)
         if not self.forensics.has_snapshot(si):
             self.forensics.freeze_stage_boundary(si, self.device, run_context=self.run_context)
@@ -429,6 +473,7 @@ class SessionCoordinator(SessionStageMixin):
     async def _handle_replan(
         self, step: SplitStep, outcome: _rs.StageOutcome, replan_reason: str, settled_frame: ScreenFrame | None
     ) -> str:
+        await self._emit_progress_hook("reflection_start", verb="reflect", summary="replanning recovery steps")
         self._sync_completed_audits()
         self.replan_count += 1
         self.recovery.record_attempt(replan_reason)
@@ -457,7 +502,18 @@ class SessionCoordinator(SessionStageMixin):
             rkw["declared_tools"] = tools
         if self._replan_fn is None:
             async def _on_prog(ev_data: dict[str, Any], *, _idx: int = step.index) -> None:
-                self._emit_checkpoint(_idx, "replan_progress", ts_ms=_sh._now_ms(), data=dict(ev_data))
+                ts_now = _sh._now_ms()
+                self._emit_checkpoint(_idx, "replan_progress", ts_ms=ts_now, data=dict(ev_data))
+                await self._emit_progress_hook(
+                    "split_progress",
+                    stage=int(ev_data.get("attempt") or 1),
+                    total_stages=int(ev_data.get("total_attempts") or 1),
+                    verb=str(ev_data.get("kind") or "attempt_start"),
+                    raw=str(ev_data.get("reasoning_effort") or ""),
+                    summary=str(ev_data.get("message") or ""),
+                    stage_goal=str(ev_data.get("detail") or ""),
+                    ts_ms=ts_now,
+                )
 
             rkw.update({
                 "platform": self.device.platform, "package_name": self.cfg.target_package,
@@ -654,6 +710,8 @@ class SessionCoordinator(SessionStageMixin):
                 await self._run_stages(startup_peaks)
             if self.executor is not None and getattr(self.executor, "has_write_action", False):
                 self.run_has_write_action = True
+            pending_audits = list(getattr(self.active_auditor, "pending_stage_indices", []) or [])
+            await self._emit_progress_hook("audit_drain", verb="audit", pending_stages=pending_audits)
             self._attach_audits(await self.active_auditor.drain())
             # Tightened post-drain re-audit: ONLY when an earlier read-only/locate stage exited with steps == 0
             # (premature zero-action done) and the immediately following stage interacted on the same page

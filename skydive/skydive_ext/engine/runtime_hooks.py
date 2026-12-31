@@ -28,7 +28,7 @@ from ._runtime_alerts import (
     luma_diff_64x36,
     visual_diff_ratio,
 )
-from .credentials import DEFAULT_MAX_STEPS_PER_TASK, mask_secrets, redact_value
+from .credentials import DEFAULT_MAX_STEPS_PER_TASK, mask_secrets, redact_value, resolve_stateful_kv
 from .llm_hooks import (
     ExtDualModeLLM,
     ExtPostActionReflector,
@@ -64,11 +64,24 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         allow_reflect_tools: bool = False, single_action_per_turn: bool = True, raw_goal: str = "",
         execution_context_provider: Callable[[], str] | None = None,
         page_health_provider: Callable[[], Awaitable[str | None]] | None = None,
-        supports_system_alert: bool | None = None, stateful_kv: bool = False, secrets: Sequence[str] = (),
+        supports_system_alert: bool | None = None, stateful_kv: bool | None = None, secrets: Sequence[str] = (),
     ) -> None:
+        from skydive_ext.extensions import get_active_extension, invoke_flexible
+
         install_upstream_guards()
-        self.stateful_kv = bool(stateful_kv)
         self._secrets, app_cfg = [s for s in secrets if s], cfg or AppConfig()
+        base_for_kv = getattr(getattr(llm, "cfg", None), "base_url", "") or app_cfg.llm.base_url or ""
+        if stateful_kv is not None:
+            self.stateful_kv = bool(stateful_kv)
+        elif llm is not None and getattr(llm, "stateful_kv", False):
+            self.stateful_kv = True
+        else:
+            self.stateful_kv = resolve_stateful_kv(
+                explicit=None,
+                base_url=base_for_kv,
+                model=app_cfg.llm.model or "",
+                dialect=app_cfg.llm.dialect or "",
+            )
         if app_cfg.agent.max_steps_per_task == 36:
             app_cfg.agent.max_steps_per_task = DEFAULT_MAX_STEPS_PER_TASK
         if app_cfg.vad.backend == "silero":
@@ -91,7 +104,12 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                 if getattr(app_cfg.context, attr) == dv:
                     setattr(app_cfg.context, attr, getattr(self.profile, pa))
         hist = history or RedactedHistoryStore(app_cfg.context.runs_dir, include_legacy_sessions=False, secrets=self._secrets)
-        eff_llm = llm or ExtDualModeLLM(app_cfg.llm, profile=self.profile, stateful_kv=self.stateful_kv)
+        ext_factory = get_active_extension().llm_client_factory
+        eff_llm = llm or (
+            invoke_flexible(ext_factory, app_cfg.llm, profile=self.profile, stateful_kv=self.stateful_kv)
+            if ext_factory is not None
+            else None
+        ) or ExtDualModeLLM(app_cfg.llm, profile=self.profile, stateful_kv=self.stateful_kv)
         super().__init__(
             app_cfg, llm=eff_llm, asr=asr, executor=executor, history=hist,
             frame_provider=frame_provider, fresh_frame_provider=fresh_frame_provider,

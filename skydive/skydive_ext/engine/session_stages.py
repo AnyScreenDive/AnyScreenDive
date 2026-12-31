@@ -29,6 +29,22 @@ from .splitter import SplitStep
 class SessionStageMixin:
     """Mixin implementing per-stage execution, setup tools, and event/timeline recording."""
 
+    async def _emit_progress_hook(self: Any, phase: str, **fields: Any) -> None:
+        from skydive_ext.extensions import get_active_extension, maybe_await
+
+        ch = get_active_extension().coordinator_hooks
+        if ch is None or ch.on_progress_event is None:
+            return
+        payload = {
+            "phase": phase,
+            "stage": getattr(self, "current_stage_idx", 0),
+            "total_stages": getattr(self, "current_total_stages", 0),
+            "ts_ms": _sh._now_ms(),
+            **fields,
+        }
+        with contextlib.suppress(Exception):
+            await maybe_await(ch.on_progress_event(self, phase, payload))
+
     def _on_tool_event(
         self: Any, *, toolkit: str, tool_name: str, args: dict[str, Any], result: ToolResult, elapsed_ms: float
     ) -> None:
@@ -120,7 +136,12 @@ class SessionStageMixin:
         if ev.type == "action.emit":
             self.forensics.notify_stage_mutation()
             self.last_action_emit_vid_ms = self._video_offset_ms()
-            verb = str(ev.data.get("verb") or "").strip().lower()
+            verb_raw = str(ev.data.get("verb") or "")
+            verb = verb_raw.strip().lower()
+            ar = ev.data.get("args") if isinstance(ev.data.get("args"), dict) else {}
+            raw_masked = mask_secrets(str(ev.data.get("raw") or verb_raw))
+            sum_masked = mask_secrets(str(ar.get("text") or ar.get("tool_name") or raw_masked or verb_raw))
+            await self._emit_progress_hook("action_emit", verb=verb_raw, raw=raw_masked, summary=sum_masked)
             if verb in ("tap", "click", "double_click", "right_click", "long_press", "swipe", "drag") and self.active_reporter is not None:
                 cue_meta: dict[str, Any] = {"coord_space": self.app_cfg.agent.coord_space}
                 fw, fh = ev.data.get("frame_width"), ev.data.get("frame_height")
@@ -138,9 +159,15 @@ class SessionStageMixin:
                 })
             return
         if ev.type == "reflection.started":
+            await self._emit_progress_hook("reflection_start", verb="reflect")
             return
         if ev.type not in ("action.result", "reflection.json"):
             return
+        if ev.type == "reflection.json":
+            dec_ev = dict(ev.data.get("decision") or {})
+            cands = (ev.data.get("replan_reason"), *(dec_ev.get(k) for k in ("next_action_plan", "diagnosis", "reason", "analysis", "summary")))
+            refl_txt = mask_secrets(next((t for c in cands if (t := str(c or "").strip())), ""))
+            await self._emit_progress_hook("reflection_done", verb="reflect", reflection_text=refl_txt[:240], summary=refl_txt[:240])
         assert self.executor is not None
         self.stage_tick_counter += 1
         self.global_tick_counter += 1
@@ -198,7 +225,10 @@ class SessionStageMixin:
         _sh._emit_to_reporter(self.active_reporter, tick)
 
     async def _run_setup_tools(self: Any, tools: list[dict[str, Any]]) -> str | None:
+        from skydive_ext.extensions import get_active_extension, maybe_await
+
         assert self.executor is not None
+        ch = get_active_extension().coordinator_hooks
         err_msg = None
         skip_set = frozenset(x.strip().lower() for x in self.cfg.skip_setup_tools if x.strip())
         declared_specs: dict[str, Any] | None = None
@@ -219,17 +249,24 @@ class SessionStageMixin:
             targs = _enrich_tool_args(tname, dict(st_tool.get("args") or {}), self.plan, toolkit=self.active_tk)
             if isinstance(raw_u := targs.get("url"), str) and raw_u in self.plan.meta.urls:
                 targs["url"] = self.plan.meta.urls[raw_u]
+            await self._emit_progress_hook("tool_start", stage=0, verb="app_tool", raw=tname, summary=tname)
             self.forensics.notify_stage_mutation()
             tr = await self.executor.call_app_tool(tname, targs)
+            hook_fatal = False
+            if ch is not None and ch.on_setup_tool_result is not None:
+                hook_res = await maybe_await(ch.on_setup_tool_result(self, tname, targs, tr))
+                hook_fatal = bool(hook_res)
             self.executed_setup_tools.append({
                 "tool": tname, "args": _cr.mask_secret_args(targs), "ok": tr.ok,
                 "summary": mask_secrets(tr.summary), "error": mask_secrets(tr.error) if tr.error else None,
             })
-            if not tr.ok and (tr.fatal or tr.error == "outcome_unknown"):
+            if not tr.ok and (tr.fatal or tr.error == "outcome_unknown" or hook_fatal):
                 if tr.error == "outcome_unknown" or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown"):
                     self.base_run_meta["outcome_unknown"] = True
                 err_msg = f"setup_tool {tname} failed: {tr.error or tr.summary}"
                 break
+        if ch is not None and ch.after_setup_tools is not None:
+            await maybe_await(ch.after_setup_tools(self, err_msg))
         return err_msg
 
     async def _run_vlm_goal(
@@ -255,6 +292,25 @@ class SessionStageMixin:
         return steps_added, STATUS_MAP.get(st, "fail"), (str(rt["error"]) if rt.get("error") else None), ""
 
     async def _execute_stage(
+        self: Any, step: SplitStep, *, deadline_monotonic: float | None, is_recovery: bool,
+        startup_peaks: Sequence[_st.PeakSample],
+    ) -> tuple[_rs.StageOutcome, str, ScreenFrame | None]:
+        from skydive_ext.extensions import get_active_extension
+
+        await self._emit_progress_hook("stage_start", stage=step.index, stage_goal=step.action)
+        ch = get_active_extension().coordinator_hooks
+        cleanup_fn = None
+        if ch is not None and ch.prepare_stage_step is not None:
+            step, cleanup_fn = ch.prepare_stage_step(self, step)
+        try:
+            return await self._execute_stage_inner(
+                step, deadline_monotonic=deadline_monotonic, is_recovery=is_recovery, startup_peaks=startup_peaks
+            )
+        finally:
+            if cleanup_fn is not None:
+                cleanup_fn()
+
+    async def _execute_stage_inner(
         self: Any, step: SplitStep, *, deadline_monotonic: float | None, is_recovery: bool,
         startup_peaks: Sequence[_st.PeakSample],
     ) -> tuple[_rs.StageOutcome, str, ScreenFrame | None]:
@@ -289,6 +345,15 @@ class SessionStageMixin:
         run_vlm, tool_cmd_raw, tool_summary, is_outcome_unknown = True, "", "", False
         if step.tool_call and isinstance(step.tool_call, dict) and not step.conditional:
             tname, raw_args = str(step.tool_call.get("tool") or "").strip(), dict(step.tool_call.get("args") or {})
+            if tname:
+                lbl_raw = str(raw_args.get("url") or "URL") if tname == "open_url" else tname
+                await self._emit_progress_hook(
+                    "tool_start",
+                    stage=step.index,
+                    verb="open_url" if tname == "open_url" else tname,
+                    raw=f"open_url {lbl_raw}" if tname == "open_url" else tname,
+                    summary=lbl_raw,
+                )
             targs = _enrich_tool_args(tname, raw_args, self.plan, toolkit=self.active_tk)
             if tname == "open_url":
                 lbl = str(raw_args.get("url") or "URL")

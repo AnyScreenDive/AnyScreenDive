@@ -221,6 +221,7 @@ class OspDeviceBackend:
         max_edge: int = 1470,
         jpeg_quality: int = 65,
         acquire_lease: bool | None = None,
+        initial_target_generation: int = 0,
     ) -> None:
         sanitize_no_proxy()
         self.base_url = base_url.rstrip("/")
@@ -237,7 +238,7 @@ class OspDeviceBackend:
         self._acquire_lease = (not self._is_loopback) if acquire_lease is None else bool(acquire_lease)
         self.ring = FrameRingBuffer(max_frames=16)
         self.capabilities = DeviceCapabilities(platform=self.platform)
-        self._generation = 0
+        self._generation = max(0, int(initial_target_generation))
         self._target_id = device_id
         self._current_url = ""
         self._pending_alert: dict[str, Any] | None = None
@@ -697,6 +698,30 @@ class OspDeviceBackend:
 
             return ActionResult(cmd, False, "STALE_TARGET_GENERATION", 0.0)
         return await dispatch_mobile_action(self, cmd, frame or self.get_latest_frame(), coord_space=self.coord_space)
+
+    async def apply_web_fixtures(
+        self,
+        toolkit: Any,
+        *,
+        default_url: str = "",
+        cookies_file: str = "",
+        headers_file: str = "",
+        headers: tuple[str, ...] | list[str] = (),
+        http_mock_files: tuple[str, ...] | list[str] = (),
+        navigate_url: str = "",
+    ) -> Any:
+        from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
+
+        return await apply_osp_web_fixtures(
+            toolkit,
+            device=self,
+            default_url=default_url,
+            cookies_file=cookies_file,
+            headers_file=headers_file,
+            headers=headers,
+            http_mock_files=http_mock_files,
+            navigate_url=navigate_url,
+        )
 
     async def start_recording(self, output_path: str) -> bool:
         del output_path

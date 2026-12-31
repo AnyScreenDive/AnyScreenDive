@@ -104,8 +104,15 @@ def parse_bool_flag(raw: Any, default: bool = False) -> bool:
     return default
 
 
-def resolve_stateful_kv(*, explicit: bool | None = None, file_cfg: Mapping[str, Any] | None = None) -> bool:
-    """Resolve explicit ``stateful_kv`` flag (default ``False``; NEVER inferred from host/IP)."""
+def resolve_stateful_kv(
+    *,
+    explicit: bool | None = None,
+    file_cfg: Mapping[str, Any] | None = None,
+    base_url: str = "",
+    model: str = "",
+    dialect: str = "",
+) -> bool:
+    """Resolve explicit ``stateful_kv`` flag (default ``False`` in standalone OSS; extensions may register ``runtime_kv_policy``)."""
     if explicit is not None:
         return bool(explicit)
     env_val = _first_env("ANYSCREENDIVE_STATEFUL_KV", "SKYDIVE_STATEFUL_KV")
@@ -115,6 +122,13 @@ def resolve_stateful_kv(*, explicit: bool | None = None, file_cfg: Mapping[str, 
         for key in ("statefulKvCache", "stateful_kv_cache", "stateful_kv"):
             if key in file_cfg:
                 return parse_bool_flag(file_cfg.get(key), default=False)
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    kv_policy = get_active_extension().runtime_kv_policy
+    if kv_policy is not None:
+        verdict = invoke_flexible(kv_policy, base_url, model, dialect)
+        if isinstance(verdict, bool):
+            return verdict
     return False
 
 
@@ -134,8 +148,17 @@ def register_direct_host_suffixes(suffixes: Iterable[str], *, replace: bool = Fa
 
 
 def _is_direct_host_suffix(host: str) -> bool:
+    from skydive_ext.extensions import get_active_extension
+
     norm_host = host.strip().lower().rstrip(".")
-    return bool(norm_host) and any(norm_host == sfx or norm_host.endswith(f".{sfx}") for sfx in _DIRECT_HOST_SUFFIXES)
+    if not norm_host:
+        return False
+    cr = get_active_extension().credential_resolver
+    ext_suffixes = tuple(
+        s for raw in (cr.direct_host_suffixes if cr is not None else ()) if (s := str(raw).strip().lower().lstrip(".").rstrip("."))
+    )
+    all_suffixes = (*_DIRECT_HOST_SUFFIXES, *ext_suffixes)
+    return any(norm_host == sfx or norm_host.endswith(f".{sfx}") for sfx in all_suffixes)
 
 
 def _normalize_no_proxy_items(*raw_values: str | None) -> list[str]:
@@ -180,8 +203,7 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
-def resolve_http_proxy(url: str) -> str | None:
-    """Resolve an HTTP(S) proxy while honoring both ``no_proxy`` and ``NO_PROXY``, loopback, and ``[::1]``."""
+def _default_resolve_http_proxy(url: str) -> str | None:
     if not url or is_loopback_url(url):
         return None
     parsed = urlparse(url if "://" in url else f"http://{url}")
@@ -199,6 +221,16 @@ def resolve_http_proxy(url: str) -> str | None:
         return None
     proxies = urllib.request.getproxies()
     return proxies.get(parsed.scheme) or proxies.get("all") or None
+
+
+def resolve_http_proxy(url: str) -> str | None:
+    """Resolve an HTTP(S) proxy while honoring both ``no_proxy`` and ``NO_PROXY``, loopback, and ``[::1]``."""
+    from skydive_ext.extensions import get_active_extension
+
+    cr = get_active_extension().credential_resolver
+    if cr is not None and cr.resolve_http_proxy is not None:
+        return cr.resolve_http_proxy(url, _default_resolve_http_proxy)
+    return _default_resolve_http_proxy(url)
 
 
 def read_auth_file(auth_file: str | Path | None = None) -> dict[str, Any]:
@@ -226,7 +258,24 @@ def resolve_llm_credentials(
     require_key: bool = True,
 ) -> tuple[str, str, str]:
     """Resolve standard OpenAI-compatible/Anthropic/Ollama ``(base_url, api_key, model)`` credentials."""
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
     resolved_provider = resolve_llm_provider(provider)
+    cr = get_active_extension().credential_resolver
+    if cr is not None and cr.resolve_credentials is not None:
+        custom = invoke_flexible(
+            cr.resolve_credentials,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            dialect=dialect,
+            provider=resolved_provider,
+            auth_file=auth_file,
+            require_key=require_key,
+        )
+        if isinstance(custom, tuple) and len(custom) == 3:
+            cb, ck, cm = custom
+            return normalize_llm_base_url(str(cb or ""), resolved_provider), str(ck or ""), str(cm or "")
     explicit_key, explicit_model = _clean_str(api_key), _clean_str(model)
     env_key = explicit_key or _first_env(
         "ANYSCREENDIVE_LLM_API_KEY",
@@ -280,6 +329,22 @@ def resolve_strong_endpoint_args(
     strong_api_key: str | None = None,
     strong_model: str | None = None,
 ) -> tuple[str | None, str | None, str | None, str]:
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    cr = get_active_extension().credential_resolver
+    if cr is not None and cr.resolve_strong_endpoint is not None:
+        custom = invoke_flexible(
+            cr.resolve_strong_endpoint,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            dialect=dialect,
+            strong_base_url=strong_base_url,
+            strong_api_key=strong_api_key,
+            strong_model=strong_model,
+        )
+        if isinstance(custom, tuple) and len(custom) == 4:
+            return custom
     eff_base = _clean_str(strong_base_url) or _first_env("SKYDIVE_STRONG_BASE_URL") or _clean_str(base_url) or None
     eff_key = _clean_str(strong_api_key) or _first_env("SKYDIVE_STRONG_API_KEY") or _clean_str(api_key) or None
     eff_model = _clean_str(strong_model) or _first_env("SKYDIVE_STRONG_MODEL") or _clean_str(model) or None
@@ -310,8 +375,10 @@ def build_llm_headers(
     *,
     model: str = "",
     provider: str = "",
+    slot_id: int | None = None,
 ) -> dict[str, str]:
-    del base_url, model
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
     resolved_provider = resolve_llm_provider(provider)
     headers: dict[str, str] = {
         "Content-Type": "application/json",
@@ -326,6 +393,20 @@ def build_llm_headers(
             headers.pop("Authorization", None)
     elif resolved_key:
         headers["Authorization"] = f"Bearer {resolved_key}"
+    cr = get_active_extension().credential_resolver
+    if cr is not None and cr.build_headers is not None:
+        custom = invoke_flexible(
+            cr.build_headers,
+            base_url=base_url,
+            api_key=resolved_key,
+            headers=dict(headers),
+            extra=extra,
+            model=model,
+            provider=resolved_provider,
+            slot_id=slot_id,
+        )
+        if isinstance(custom, dict):
+            return custom
     return headers
 
 

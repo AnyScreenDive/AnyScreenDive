@@ -517,13 +517,19 @@ def build_unified_report_data(
     run_out = compute_run_outcome(passed_stages=p_st, failed_stages=1 if hfail else 0, inconclusive_stages=inc_arg, total_stages=len(spool), has_fatal_error=hfail, explicit_ok=exp_ok)
     init_a = fail_as[0] if fail_as else (inc_as[0] if inc_as else (all_as[0] if all_as else None))
     init_si = init_a["stage_index"] if init_a else next((s["index"] for s in spool if not s["ok"]), spool[0]["index"] if spool else 1)
-    tools_sum = [{"tool": TOOL_LABEL_MAP.get(str(t.get("tool_name") or ""), str(t.get("tool_name") or "")), "raw_tool": str(t.get("tool_name") or ""), "ok": bool(t.get("ok", True)), "summary": mask_secrets(str(t.get("summary") or "")), "elapsed_ms": _f1(t.get("elapsed_ms"))} for t in tools_l] + stools
+    from skydive_ext.extensions import get_active_extension
+
+    rb = get_active_extension().report_branding
+    eff_tool_map = {**TOOL_LABEL_MAP, **(rb.tool_labels if rb else {})}
+    eff_plat_map = {**_PLAT_ZH, **(rb.platform_labels if rb else {})}
+    tools_sum = [{"tool": eff_tool_map.get(str(t.get("tool_name") or ""), str(t.get("tool_name") or "")), "raw_tool": str(t.get("tool_name") or ""), "ok": bool(t.get("ok", True)), "summary": mask_secrets(str(t.get("summary") or "")), "elapsed_ms": _f1(t.get("elapsed_ms"))} for t in tools_l] + stools
     run_id, case_name = str(r_plan.get("run_id") or r_sum.get("run_id") or run_dir.name), str(r_sum.get("case_name") or r_plan.get("case_name") or r_plan.get("run_id") or r_sum.get("run_id") or run_dir.name)
     if sgoals:
         goal_t = "\n\n".join([*([f"[第 1 段]\n{goal_t}"] if goal_t else []), *(f"[续段 {gi} · {gl}]\n{gt}" for gi, gl, gt in sgoals)])
     if isinstance(pi, dict):
         pi = {**pi, **({"summary": mask_secrets(clean_human_evidence(str(pi["summary"])))} if pi.get("summary") else {}), **({"root_cause": mask_secrets(clean_human_evidence(str(pi["root_cause"])))} if pi.get("root_cause") else {})}
     p_stgs = [pmap[k] for k in sorted(pmap)]
+    ext_def_title = (rb.default_report_title if (rb and rb.default_report_title) else "") or _DEFAULT_BRAND_THEME.default_report_title
     if raw_t := (title or "").strip():
         resolved_t = raw_t
     elif case_name.strip().lower() not in {"", "goal", "raw_task", run_id.lower()}:
@@ -532,12 +538,12 @@ def build_unified_report_data(
         m_a = re.search(r"「([^」]{2,14})」", str(p_stgs[0].get("assert") or p_stgs[0].get("assert_spec") or "")) if p_stgs else None
         resolved_t = f"Web 验收 · {m_a.group(1)}" if m_a else "Web 端自动化验收"
     else:
-        resolved_t = (default_title or _DEFAULT_BRAND_THEME.default_report_title).strip() or _DEFAULT_BRAND_THEME.default_report_title
+        resolved_t = (default_title or ext_def_title).strip() or ext_def_title
     fs_ms = stages_out[0]["video_start_ms"] if stages_out else 0.0
-    return {
+    out_data = {
         "meta": {
             "run_id": mask_secrets(run_id), "case_name": mask_secrets(case_name), "title": mask_secrets(resolved_t), "platform": plat,
-            "platform_label": _PLAT_ZH.get(plat, plat.upper()), "is_mobile": is_mob, "model": mask_secrets(str(r_plan.get("model") or "")),
+            "platform_label": eff_plat_map.get(plat, plat.upper()), "is_mobile": is_mob, "model": mask_secrets(str(r_plan.get("model") or "")),
             "serial": mask_secrets(str(r_plan.get("serial") or r_sum.get("serial") or "")), "ok": run_out == "pass", "outcome": run_out,
             "inconclusive_count": i_st if i_st > 0 else (1 if run_out == "inconclusive" else 0), "inconclusive_stages": i_st,
             "inconclusive_assertions": len(inc_as), "has_write_action": normalize_has_write_action(sm, explicit=r_sum.get("has_write_action")),
@@ -554,13 +560,21 @@ def build_unified_report_data(
         },
         "stages": stages_out, "all_actions": all_acts, "all_assertions": all_as, "round_assertions": r_as, "round_actions": r_acts, "pi_review": pi, "strong_review": sr,
     }
+    if include_segments and rb is not None and rb.transform_report_data is not None:
+        out_data = rb.transform_report_data(out_data, Path(run_dir))
+    return out_data
 
 
 def _load_report_viewer_assets() -> tuple[str, str]:
+    from skydive_ext.extensions import get_active_extension
+
+    rb = get_active_extension().report_branding
+    ext_dirs = [Path(p) for p in (rb.asset_dirs if rb else ()) if str(p).strip()]
     here = Path(__file__).resolve()
     res_dir = Path(r) if (r := os.environ.get("ANYSCREENDIVE_RESOURCES_DIR", "").strip()) else None
     cands = [
         *([Path(d)] if (d := os.environ.get("SKYDIVE_REPORT_VIEWER_DIR", "").strip()) else []),
+        *ext_dirs,
         *([res_dir, res_dir / "web" / "workbench", res_dir / "web" / "workbench" / "dist", res_dir / "web-workbench"] if res_dir else []),
         *([here.parents[3] / "web" / "workbench" / "dist"] if len(here.parents) > 3 else []),
         *(p for a in here.parents for p in (a / "Resources" / "web" / "workbench", a / "Resources" / "web-workbench")),
@@ -673,8 +687,22 @@ def render_unified_html_report(
 ) -> str:
     from skydive_ext.engine.credentials import has_cjk
     from skydive_ext.engine.cross_stage_ledger import render_ledger_html
+    from skydive_ext.extensions import get_active_extension
 
-    theme = brand_theme or _REGISTERED_BRAND_THEME or _DEFAULT_BRAND_THEME
+    ext = get_active_extension()
+    rb = ext.report_branding
+    ext_theme = (
+        ReportBrandTheme(
+            report_title_suffix=rb.report_title_suffix or _DEFAULT_BRAND_THEME.report_title_suffix,
+            default_report_title=rb.default_report_title or _DEFAULT_BRAND_THEME.default_report_title,
+            default_theme=rb.default_theme,
+            extra_css=rb.extra_css,
+            brand_label=rb.brand_label,
+        )
+        if rb is not None
+        else None
+    )
+    theme = brand_theme or _REGISTERED_BRAND_THEME or ext_theme or _DEFAULT_BRAND_THEME
     run_path = Path(run_dir)
     data = build_unified_report_data(
         run_path,
@@ -727,4 +755,7 @@ def render_unified_html_report(
         "__STRONG_REVIEW_BOOTSTRAP__": sr_bootstrap,
         "__VIEWER_JS__": vjs,
     }
-    return re.sub(r"__[A-Z0-9_]+__", lambda m: tokens.get(m.group(0), m.group(0)), _SHELL_HTML)
+    doc = re.sub(r"__[A-Z0-9_]+__", lambda m: tokens.get(m.group(0), m.group(0)), _SHELL_HTML)
+    if rb is not None and rb.transform_report_html is not None:
+        doc = rb.transform_report_html(doc, data, run_path)
+    return doc

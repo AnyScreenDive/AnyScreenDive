@@ -171,6 +171,29 @@ def build_reasoning_payload_fields(
     initial_max_tokens: int, enable_thinking_flag: bool = False, stateful_kv: bool = False,
     provider: str = "", slot_id: int | None = None,
 ) -> dict[str, Any]:
+    from skydive_ext.extensions import (
+        StructuredLlmFallbackHooks,
+        get_active_extension,
+        invoke_flexible,
+    )
+
+    sfb = get_active_extension().structured_llm_fallback
+    if isinstance(sfb, StructuredLlmFallbackHooks) and sfb.build_reasoning_fields is not None:
+        custom = invoke_flexible(
+            sfb.build_reasoning_fields,
+            base_url=base_url,
+            model=model,
+            dialect=dialect,
+            attempt=attempt,
+            initial_reasoning=initial_reasoning,
+            initial_max_tokens=initial_max_tokens,
+            enable_thinking_flag=enable_thinking_flag,
+            stateful_kv=stateful_kv,
+            provider=provider,
+            slot_id=slot_id,
+        )
+        if isinstance(custom, dict):
+            return custom
     effort, max_tokens = attempt_reasoning_config(attempt, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens)
     effort_norm = (effort or "").strip().lower()
     thinking_active, lower_m = effort_norm not in ("none", "off", ""), (model or "").strip().lower()
@@ -287,13 +310,41 @@ async def call_structured_json_with_repair[T](
     is_anth = eff_provider == "anthropic"
     endpoint = _anth.resolve_anthropic_messages_endpoint(resolved_base) if is_anth else f"{resolved_base}/chat/completions"
     active_model, active_key = model, api_key
-    headers = _cr.build_llm_headers(resolved_base, active_key, model=active_model, provider=eff_provider)
+    from skydive_ext.extensions import StructuredLlmFallbackHooks, get_active_extension
+
+    ext = get_active_extension()
+    sfb = ext.structured_llm_fallback
+    ext_err_fn = sfb.on_http_error if isinstance(sfb, StructuredLlmFallbackHooks) else (sfb or ext.llm_http_fallback)
+    if (
+        isinstance(sfb, StructuredLlmFallbackHooks)
+        and sfb.before_call is not None
+        and (pre := sfb.before_call(resolved_base, active_model, active_key)) is not None
+    ):
+        active_model, active_key = pre
+    headers = _cr.build_llm_headers(resolved_base, active_key, model=active_model, provider=eff_provider, slot_id=slot_id)
     owns_client = client is None
     http = client or httpx.AsyncClient(
         timeout=httpx.Timeout(timeout_s, connect=10.0),
         trust_env=False,
         proxy=_cr.resolve_http_proxy(resolved_base),
     )
+
+    def _eff_fallback(status_code: int, body: str) -> bool:
+        nonlocal active_model, active_key, headers
+        if fallback_fn is not None and fallback_fn(status_code, body):
+            return True
+        if ext_err_fn is None:
+            return False
+        fb = ext_err_fn(resolved_base, active_model, status_code, body)
+        if not (isinstance(fb, tuple) and len(fb) == 2):
+            return False
+        new_key, new_model = fb
+        if new_key:
+            active_key = str(new_key)
+        if new_model:
+            active_model = str(new_model)
+        headers = _cr.build_llm_headers(resolved_base, active_key, model=active_model, provider=eff_provider, slot_id=slot_id)
+        return True
 
     def _build_payload(attempt_messages: list[dict[str, Any]], attempt: int) -> dict[str, Any]:
         rf = build_reasoning_payload_fields(
@@ -322,7 +373,7 @@ async def call_structured_json_with_repair[T](
         raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
             http, endpoint, headers_fn=lambda: headers,
             payload_fn=lambda: _build_payload(attempt_messages, attempt),
-            max_retries=0, fallback_fn=fallback_fn, error_prefix=error_prefix, provider=eff_provider,
+            max_retries=0, fallback_fn=_eff_fallback, error_prefix=error_prefix, provider=eff_provider,
         )
         from .token_tracker import record_active_usage
 

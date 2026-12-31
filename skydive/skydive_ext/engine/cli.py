@@ -21,11 +21,19 @@ from skydive_ext.devices.cdp_web import CdpWebDeviceBackend
 from skydive_ext.devices.local_adb import LocalAdbDeviceBackend
 from skydive_ext.devices.osp_device import OspDeviceBackend
 from skydive_ext.devices.protocol import DeviceBackend
+from skydive_ext.extensions import (
+    SkydiveExtensionPack,
+    get_active_extension,
+    invoke_flexible,
+    maybe_await,
+    run_cli,
+    use_extension,
+)
 from skydive_ext.report.digest import write_run_digest
 from skydive_ext.report.html_report import write_html_report
 from skydive_ext.report.recorder import EventReporter
 from skydive_ext.report.verdict import outcome_to_exit_code
-from skydive_ext.tools.registry import create_default_registry
+from skydive_ext.tools.protocol import AppToolkit
 from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
 
 from . import case_loader as _cl
@@ -148,6 +156,10 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             return 2
     has_write = bool(args.has_write_action)
     target_url = (args.url or "").strip()
+    extra_cookies_file = ""
+    extra_headers_file = ""
+    extra_headers: list[str] = []
+    extra_http_mocks: list[str] = []
     if args.case:
         entries = _cl.load_cases_file(args.case)
         if not entries:
@@ -158,6 +170,15 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         goal = goal or entry.raw_goal
         has_write = has_write or entry.has_write_action
         target_url = target_url or str(entry.extra.get("url") or entry.extra.get("target_url") or "")
+        extra_cookies_file = str(entry.extra.get("cookies_file") or "").strip()
+        extra_headers_file = str(entry.extra.get("headers_file") or "").strip()
+        if isinstance(eh := entry.extra.get("headers"), list):
+            extra_headers = [str(x).strip() for x in eh if str(x).strip()]
+        raw_em = entry.extra.get("http_mock_files") or entry.extra.get("http_mock")
+        if isinstance(raw_em, list):
+            extra_http_mocks = [str(x).strip() for x in raw_em if str(x).strip()]
+        elif isinstance(raw_em, str) and raw_em.strip():
+            extra_http_mocks = [raw_em.strip()]
     if not goal and not args.hold_for_watchdog:
         print("Error: provide --goal, --goal-file, or --case", file=sys.stderr)
         return 2
@@ -207,14 +228,37 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         watchdog = ParentStdinWatchdog(on_eof=_on_parent_eof, on_command=_on_cmd)
         watchdog.start()
 
+    ext = get_active_extension()
     device: DeviceBackend
-    toolkit: RemoteHttpToolkit | None = None
+    toolkit: AppToolkit | None = None
+    release_cb: Callable[[], Any] | None = None
     core_token = _resolve_core_token(args)
     core_ca_cert = _resolve_core_ca_cert(args)
     llm_api_key = _resolve_llm_api_key(args)
     llm_provider = _cr.resolve_llm_provider(getattr(args, "provider", None))
     reporter.add_secrets([s for s in (core_token, llm_api_key) if s])
-    if args.osp_url and args.plugin_id and args.device_id:
+    raw_backend = str(getattr(args, "backend", "") or "").strip().lower()
+    if raw_backend:
+        eff_backend = raw_backend
+    elif args.osp_url and args.plugin_id and args.device_id:
+        eff_backend = "osp"
+    elif args.cdp_url:
+        eff_backend = "cdp"
+    else:
+        eff_backend = "adb"
+
+    if eff_backend in ext.backend_factories:
+        created = await maybe_await(invoke_flexible(ext.backend_factories[eff_backend], args))
+        if isinstance(created, tuple):
+            device = created[0]
+            toolkit = created[1] if len(created) >= 2 else None
+            release_cb = created[2] if len(created) >= 3 else None
+        else:
+            device = created
+    elif eff_backend == "osp":
+        if not (args.osp_url and args.plugin_id and args.device_id):
+            print("Error: --backend osp requires --osp-url, --plugin-id, and --device-id", file=sys.stderr)
+            return 2
         device = OspDeviceBackend(
             base_url=args.osp_url,
             plugin_id=args.plugin_id,
@@ -222,6 +266,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             auth_token=core_token,
             core_ca_cert=core_ca_cert,
             platform=platform if platform in ("android", "ios", "harmony", "macos", "desktop", "web") else None,
+            initial_target_generation=int(getattr(args, "target_generation", 0) or 0),
         )
         toolkit = RemoteHttpToolkit(
             base_url=args.osp_url,
@@ -230,11 +275,24 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             auth_token=core_token,
             core_ca_cert=core_ca_cert,
         )
-    elif args.cdp_url:
+    elif eff_backend == "cdp":
+        if not args.cdp_url:
+            print("Error: --backend cdp requires --cdp-url", file=sys.stderr)
+            return 2
         device = CdpWebDeviceBackend(args.cdp_url, initial_url=target_url)
-    else:
+    elif eff_backend == "adb":
         device = LocalAdbDeviceBackend(serial=args.serial or "")
+    else:
+        print(f"Error: unknown --backend {eff_backend!r}", file=sys.stderr)
+        return 2
     device_ref[0] = device
+
+    eff_cookies_file = str(getattr(args, "cookies_file", "") or "").strip() or extra_cookies_file
+    eff_headers_file = str(getattr(args, "headers_file", "") or "").strip() or extra_headers_file
+    eff_headers = [*extra_headers, *(str(h).strip() for h in (getattr(args, "headers", None) or ()) if str(h).strip())]
+    eff_http_mocks = [*extra_http_mocks, *(str(m).strip() for m in (getattr(args, "http_mock", None) or ()) if str(m).strip())]
+    has_web_fixtures = bool(eff_cookies_file or eff_headers_file or eff_headers or eff_http_mocks)
+    pre_navigated_url = ""
 
     try:
         if stop_event.is_set() or interrupted_flag.is_set():
@@ -250,9 +308,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             return 0
 
         await device.start()
-        if args.save_video:
-            capture_ref[0] = await begin_startup_capture(device, out_mp4=str(run_dir / "recording.mp4"))
-        if toolkit is not None:
+        if isinstance(toolkit, RemoteHttpToolkit):
             try:
                 await toolkit.fetch_manifest()
             except httpx.HTTPStatusError as exc:
@@ -263,10 +319,43 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest (HTTP {code}): {exc}", file=sys.stderr)
             except Exception as exc:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
-        registry = create_default_registry([toolkit] if toolkit is not None else ())
-        stateful_kv = _cr.resolve_stateful_kv(explicit=True if args.stateful_kv else None)
+        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or (args.direct and target_url)):
+            from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
+
+            applied = await apply_osp_web_fixtures(
+                toolkit,
+                device=device,
+                default_url=target_url,
+                cookies_file=eff_cookies_file,
+                headers_file=eff_headers_file,
+                headers=eff_headers,
+                http_mock_files=eff_http_mocks,
+                navigate_url=target_url if (has_web_fixtures or args.direct) else "",
+            )
+            pre_navigated_url = applied.navigated_url
+        if args.save_video:
+            capture_ref[0] = await begin_startup_capture(device, out_mp4=str(run_dir / "recording.mp4"))
+
+        extra_tks: list[AppToolkit] = [toolkit] if toolkit is not None else []
+        for factory in ext.toolkit_factories:
+            produced = await maybe_await(invoke_flexible(factory, args=args, device=device))
+            if produced:
+                extra_tks.extend(tk for tk in produced if tk is not None)
+        # create_default_registry also runs sync toolkit_factories when extra_toolkits only; avoid double-registering by creating an AppToolkitRegistry directly here.
+        from skydive_ext.tools.registry import AppToolkitRegistry
+
+        registry = AppToolkitRegistry()
+        for tk_item in extra_tks:
+            registry.register(tk_item)
+        stateful_kv = _cr.resolve_stateful_kv(
+            explicit=True if args.stateful_kv else None,
+            base_url=args.base_url or "",
+            model=args.model or "",
+            dialect=args.dialect or "",
+        )
         cache_dir_raw = str(getattr(args, "splitter_cache_dir", "") or "").strip() or os.environ.get("ANYSCREENDIVE_SPLITTER_CACHE_DIR", "").strip()
-        splitter_cache_dir = Path(cache_dir_raw) if cache_dir_raw else DEFAULT_SPLIT_CACHE_DIR
+        default_split_dir = ext.default_split_cache_dir or DEFAULT_SPLIT_CACHE_DIR
+        splitter_cache_dir = Path(cache_dir_raw) if cache_dir_raw else default_split_dir
         meta = SplitMeta(urls={"URL1": target_url} if target_url else {})
         if args.direct:
             plan = make_direct_plan(goal, meta=meta)
@@ -293,11 +382,24 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 declared_tools=[sp for specs in registry.list_all_tools().values() for sp in specs],
                 default_meta=meta,
             )
+        skip_setup: frozenset[str] = frozenset()
+        if pre_navigated_url and plan.setup_tools:
+            # Avoid reloading the page if splitter emitted an initial `navigate` to the exact pre-navigated URL.
+            rem_setup: list[dict[str, Any]] = []
+            for st_item in plan.setup_tools:
+                t_low = str(st_item.get("tool") or "").strip().lower()
+                raw_u = str((st_item.get("args") or {}).get("url") or "").strip()
+                resolved_u = plan.meta.urls.get(raw_u, raw_u) or pre_navigated_url
+                if t_low in ("navigate", "open_url") and resolved_u == pre_navigated_url:
+                    continue
+                rem_setup.append(st_item)
+            plan.setup_tools = rem_setup
         cfg = SessionConfig(
             case_name=case_name,
             target_package=args.package or "",
             run_id=run_id,
             runs_dir=runs_dir,
+            skip_setup_tools=skip_setup,
             max_wall_sec=args.max_wall_sec,
             max_steps_per_stage=args.max_steps,
             dialect=args.dialect,
@@ -340,6 +442,9 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         if toolkit is not None:
             with contextlib.suppress(Exception):
                 await toolkit.close()
+        if release_cb is not None:
+            with contextlib.suppress(Exception):
+                await maybe_await(release_cb())
 
 
 async def _cmd_tool(args: argparse.Namespace) -> int:
@@ -367,11 +472,15 @@ async def _cmd_tool(args: argparse.Namespace) -> int:
         await tk.close()
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="skydive_ext", description="AnyScreenDive Skydive L4 engine CLI")
+def _build_parser(ext: SkydiveExtensionPack | None = None) -> argparse.ArgumentParser:
+    active_ext = ext or get_active_extension()
+    prog = active_ext.prog_name or "skydive_ext"
+    brand = active_ext.brand_name or "AnyScreenDive"
+    p = argparse.ArgumentParser(prog=prog, description=f"{brand} Skydive L4 engine CLI")
     sub = p.add_subparsers(dest="command", required=True)
 
     r = sub.add_parser("run", help="Run a single automation case")
+    r.add_argument("--backend", default="")
     r.add_argument("--osp-url", default="")
     r.add_argument("--plugin-id", default="")
     r.add_argument("--device-id", default="")
@@ -387,6 +496,11 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--goal", default="")
     r.add_argument("--goal-file", default="")
     r.add_argument("--url", default="")
+    r.add_argument("--cookies-file", default="")
+    r.add_argument("--headers-file", default="")
+    r.add_argument("--header", dest="headers", action="append", default=[])
+    r.add_argument("--http-mock", action="append", default=[])
+    r.add_argument("--target-generation", type=int, default=0)
     r.add_argument("--run-id", default="")
     r.add_argument("--runs-dir", default="")
     r.add_argument("--base-url", default=None)
@@ -422,15 +536,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     rep = sub.add_parser("report", help="Regenerate report.html for a run directory")
     rep.add_argument("run_dir")
+
+    if active_ext.register_cli_args is not None:
+        active_ext.register_cli_args(p, {"_subparsers": sub, "run": r, "tool": t, "digest": d, "report": rep})
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = _build_parser()
+def _dispatch_cli(argv: Sequence[str] | None, ext: SkydiveExtensionPack) -> int:
+    parser = _build_parser(ext)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
+    if args.command in ext.custom_subcommands:
+        handler = ext.custom_subcommands[args.command]
+        return int(asyncio.run(maybe_await(handler(args))))
     if args.command == "digest":
         print(str(write_run_digest(args.run_dir)))
         return 0
@@ -442,3 +562,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "run":
         return asyncio.run(_cmd_run(args))
     return 2
+
+
+def main(argv: Sequence[str] | None = None, *, extension: SkydiveExtensionPack | None = None) -> int:
+    if extension is not None:
+        with use_extension(extension) as active:
+            return _dispatch_cli(argv, active)
+    return _dispatch_cli(argv, get_active_extension())
+
+
+__all__ = ["ParentStdinWatchdog", "main", "run_cli"]

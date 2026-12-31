@@ -209,12 +209,17 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
     def __init__(
         self, cfg: LLMConfig, *, profile: ModelProfile | None = None,
         http_client: httpx.AsyncClient | None = None, session_id: str | None = None,
-        slot_id: int | None = None, stateful_kv: bool = False, max_retries: int = 1,
+        slot_id: int | None = None, stateful_kv: bool | None = None, max_retries: int = 1,
         provider: str = "",
     ) -> None:
         install_upstream_guards()
         self.profile = profile or resolve_profile(cfg.dialect, cfg.model)
-        self.stateful_kv = bool(stateful_kv)
+        self.stateful_kv = _cr.resolve_stateful_kv(
+            explicit=stateful_kv,
+            base_url=cfg.base_url or "",
+            model=cfg.model or "",
+            dialect=cfg.dialect or "",
+        )
         self.provider = _cr.resolve_llm_provider(provider)
         self.slot_id, self._max_retries = slot_id, max(0, max_retries)
         from .token_tracker import make_httpx_usage_hook
@@ -241,7 +246,30 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
 
     def _headers(self) -> dict[str, str]:
         base_hdrs = {k: v for k, v in super()._headers().items() if not (self._is_anthropic() and k.lower() == "authorization")}
-        return _cr.build_llm_headers(self.cfg.base_url, self.cfg.api_key() or "", extra=base_hdrs, model=self.cfg.model, provider=self.provider)
+        return _cr.build_llm_headers(
+            self.cfg.base_url, self.cfg.api_key() or "", extra=base_hdrs,
+            model=self.cfg.model, provider=self.provider, slot_id=self.slot_id,
+        )
+
+    def _try_http_fallback(self, status_code: int, body: str) -> bool:
+        from skydive_ext.extensions import StructuredLlmFallbackHooks, get_active_extension
+
+        ext = get_active_extension()
+        fn = ext.llm_http_fallback
+        if fn is None:
+            sfb = ext.structured_llm_fallback
+            fn = sfb.on_http_error if isinstance(sfb, StructuredLlmFallbackHooks) else sfb
+        if fn is None:
+            return False
+        fb = fn(self.cfg.base_url or "", self.cfg.model or "", status_code, body)
+        if not (isinstance(fb, tuple) and len(fb) == 2):
+            return False
+        new_key, new_model = fb
+        if new_key:
+            self.cfg.api_key_value = str(new_key)
+        if new_model:
+            self.cfg.model = str(new_model)
+        return True
 
     def _completions_endpoint(self) -> str:
         base = _cr.normalize_llm_base_url(sanitize_ascii_field(self.cfg.base_url), self.provider)
@@ -331,6 +359,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         self.last_usage, self.last_ttft_ms = {}, None
         t0, endpoint, total_attempts, attempt = time.perf_counter(), self._completions_endpoint(), self._max_retries + 1, 0
         is_anth = self._is_anthropic()
+        fallback_used = False
         while attempt < total_attempts:
             yielded_any = False
             anth_usage: dict[str, int] = {}
@@ -345,6 +374,10 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                         continue
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        if not yielded_any and not fallback_used and self._try_http_fallback(resp.status_code, body):
+                            fallback_used = True
+                            endpoint = self._completions_endpoint()
+                            continue
                         raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
                     last_ended_nl = sent_finish_nl = False
                     async for line in resp.aiter_lines():
@@ -397,7 +430,8 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         content, reasoning, usage, elapsed_ms = await _sllm.post_chat_completion_with_retry(
             self._client, self._completions_endpoint(), headers_fn=self._headers,
             payload_fn=lambda: self.build_low_reflect_payload(messages, repair_attempt=repair_attempt),
-            max_retries=self._max_retries, error_prefix="Reflection", provider=self.provider,
+            max_retries=self._max_retries, fallback_fn=self._try_http_fallback,
+            error_prefix="Reflection", provider=self.provider,
         )
         self.last_usage = usage
         return LLMCallResult(content=content, reasoning_content=reasoning, elapsed_ms=elapsed_ms, usage=usage)

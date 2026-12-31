@@ -117,8 +117,13 @@ def validate_audit_payload(
     obj: dict[str, Any], *, expected_key_points: int = 0, require_key_points: bool = False, english: bool = False
 ) -> dict[str, Any]:
     """Strictly validate audit JSON schema, completeness, and self-consistency via Pydantic v2."""
+    from skydive_ext.extensions import get_active_extension
+
     if not isinstance(obj, dict):
         raise ValueError(f"Top-level JSON must be an object (got {type(obj).__name__}).")
+    ap = get_active_extension().auditor_policy
+    if ap is not None and ap.pre_validate_payload is not None:
+        obj = ap.pre_validate_payload(obj)
     try:
         model = _AuditPayloadModel.model_validate(obj)
     except _pyd.ValidationError as exc:
@@ -167,6 +172,8 @@ def validate_audit_payload(
         out["roi_requests"] = roi_reqs
     if model.ledger_extracts is not None and (ledger_ext := _csl.parse_ledger_extracts(model.ledger_extracts)):
         out["ledger_extracts"] = ledger_ext
+    if ap is not None and ap.normalize_payload is not None:
+        out = ap.normalize_payload(obj, out)
     return out
 
 
@@ -214,7 +221,13 @@ class SidecarAuditor:
         ledger: _csl.CrossStageLedger | None = None, reporter: Any | None = None, run_dir: str | Path | None = None,
     ) -> None:
         self.run_id, self.enabled, self.defer_until_drain = run_id, enabled, defer_until_drain
-        self._stateful_kv = _cr.resolve_stateful_kv(explicit=stateful_kv)
+        proxy_target = base_url or os.environ.get("ANYSCREENDIVE_LLM_BASE_URL") or os.environ.get("SKYDIVE_STRONG_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+        self._stateful_kv = _cr.resolve_stateful_kv(
+            explicit=stateful_kv,
+            base_url=proxy_target,
+            model=model or "",
+            dialect=dialect,
+        )
         self._provider = _cr.resolve_llm_provider(provider)
         self._base_url, self._api_key, self._model, self._tier2_model = base_url, api_key, model, tier2_model
         self._fallback_model = fallback_model
@@ -223,7 +236,6 @@ class SidecarAuditor:
         self._dialect, self._slot_id, self._max_edge, self._quality = dialect, slot_id, max_edge, quality
         self._resolved: tuple[str, str, str] | None = None
         self._semaphore, self._owns_client = asyncio.Semaphore(max(1, concurrency)), client is None
-        proxy_target = base_url or os.environ.get("ANYSCREENDIVE_LLM_BASE_URL") or os.environ.get("SKYDIVE_STRONG_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_s, connect=10.0),
             trust_env=False,
@@ -303,10 +315,27 @@ class SidecarAuditor:
         return sorted(self._pending_stages)
 
     def _resolve_tier2_model(self, _base_url: str, primary_model: str) -> str:
-        return str(self._tier2_model or os.environ.get("SKYDIVE_AUDIT_TIER2_MODEL") or "").strip() or primary_model
+        from skydive_ext.extensions import get_active_extension
+
+        ap = get_active_extension().auditor_policy
+        ext_default = ap.tier2_strong_model if ap is not None else ""
+        return (
+            str(self._tier2_model or os.environ.get("SKYDIVE_AUDIT_TIER2_MODEL") or ext_default or DEFAULT_TIER2_STRONG_MODEL).strip()
+            or primary_model
+        )
 
     def _resolve_tier2_fallback_model(self) -> str:
-        return str(self._fallback_model or os.environ.get("SKYDIVE_AUDIT_TIER2_FALLBACK_MODEL") or DEFAULT_TIER2_FALLBACK_MODEL).strip()
+        from skydive_ext.extensions import get_active_extension
+
+        if explicit := str(self._fallback_model or os.environ.get("SKYDIVE_AUDIT_TIER2_FALLBACK_MODEL") or "").strip():
+            return explicit
+        ap = get_active_extension().auditor_policy
+        if ap is not None and ap.resolve_tier2_fallback_model is not None:
+            base_url, _, primary_model = self._creds()
+            if (resolved := ap.resolve_tier2_fallback_model(base_url, primary_model, self._owns_client)) is not None:
+                return str(resolved).strip()
+        ext_fb = ap.tier2_fallback_model if ap is not None else ""
+        return str(ext_fb or DEFAULT_TIER2_FALLBACK_MODEL).strip()
 
     def _has_distinct_tier2_model(self) -> bool:
         base_url, _, primary_model = self._creds()
@@ -439,7 +468,14 @@ class SidecarAuditor:
     ) -> tuple[str, dict[str, Any] | None, str]:
         base_url, api_key, primary_model = self._creds()
         en = self._is_english(prompt_text)
-        target_model = (model_override or "").strip() or (
+        eff_override = (model_override or "").strip()
+        if not eff_override:
+            from skydive_ext.extensions import get_active_extension
+
+            ap = get_active_extension().auditor_policy
+            if ap is not None and ap.resolve_model_override is not None:
+                eff_override = str(ap.resolve_model_override(base_url, primary_model, is_tier2) or "").strip()
+        target_model = eff_override or (
             self._resolve_tier2_model(base_url, primary_model) if is_tier2 else primary_model
         )
         eff_q, all_frames = self._effective_jpeg_quality(), [*context_frames, frame]

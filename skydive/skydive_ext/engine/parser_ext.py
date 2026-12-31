@@ -65,7 +65,11 @@ def _parse_num_xy(sx: str, sy: str) -> tuple[int, int]:
 
 
 def _coerce_scalar(val: str, *, key: str = "") -> Any:
-    if key.strip().lower() in _RAW_STRING_KEYS or re.fullmatch(r"-?0\d+", val):
+    from skydive_ext.extensions import get_active_extension
+
+    ph = get_active_extension().action_parser_hook
+    extra_keys = {str(k).strip().lower() for k in (ph.extra_raw_string_keys if ph else ()) if str(k).strip()}
+    if key.strip().lower() in (_RAW_STRING_KEYS | extra_keys) or re.fullmatch(r"-?0\d+", val):
         return val
     if (low := val.lower()) in ("true", "false"):
         return low == "true"
@@ -184,9 +188,16 @@ def _try_parse_mobile_verb(
 def parse_mobile_action_line(
     raw_line: str, *, target_package: str = "", global_urls: dict[str, str] | None = None, max_wait_ms: int | None = None
 ) -> ActionCommand | None:
+    from skydive_ext.extensions import get_active_extension
+
     line = _PREFIX_RE.sub("", raw_line.strip().translate(_QUOTE_TRANS)).strip().rstrip("`").strip()
     if not line or line.startswith(("#", "```")):
         return None
+    ph = get_active_extension().action_parser_hook
+    if ph is not None and ph.parse_line is not None:
+        custom = ph.parse_line(line, {"target_package": target_package, "global_urls": global_urls, "max_wait_ms": max_wait_ms})
+        if custom is not None:
+            return custom
     mobile_cmd = _try_parse_mobile_verb(line, target_package=target_package, global_urls=global_urls, max_wait_ms=max_wait_ms)
     return mobile_cmd if mobile_cmd is not None else _ORIG_PARSE_ACTION_LINE(line)
 

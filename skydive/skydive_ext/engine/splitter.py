@@ -145,6 +145,11 @@ def make_direct_plan(text: str, *, meta: SplitMeta | None = None) -> SplitPlan:
 
 
 def _is_generic_app_mode(platform: str, package_name: str = "", app_mode: str = "auto") -> bool:
+    from skydive_ext.extensions import get_active_extension
+
+    ext_fn = get_active_extension().is_generic_app_mode
+    if ext_fn is not None and isinstance(verdict := ext_fn(platform, package_name, app_mode), bool):
+        return verdict
     if platform.strip().lower() == "web":
         return False
     if (app_mode or "auto").strip().lower() == "generic":
@@ -173,10 +178,14 @@ def _build_splitter_system_prompt(
     *, base_prompt: str, chunk_steps: bool = False, platform: str = "", package_name: str = "", app_mode: str = "auto",
     splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
 ) -> str:
+    from skydive_ext.extensions import get_active_extension
+
+    ext = get_active_extension()
+    generic_addendum = ext.generic_app_addendum if ext.generic_app_addendum is not None else SPLITTER_GENERIC_APP_ADDENDUM
     if platform.strip().lower() == "web":
         sys_p = f"{base_prompt}{SPLITTER_WEB_ADDENDUM}"
     elif _is_generic_app_mode(platform, package_name, app_mode):
-        sys_p = f"{base_prompt}{SPLITTER_GENERIC_APP_ADDENDUM}"
+        sys_p = f"{base_prompt}{generic_addendum}"
     else:
         sys_p = base_prompt
     if chunk_steps:
@@ -287,7 +296,6 @@ def _normalize_plan(
     declared_tools: frozenset[str] | None = None,
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
 ) -> SplitPlan:
-    del platform, package_name, app_mode
     prep = dict(raw_obj)
     if isinstance(raw_steps := prep.get("steps"), list):
         norm_raw_steps = []
@@ -352,6 +360,19 @@ def _normalize_plan(
     plan.steps = fixed_steps
     if not plan.steps and not plan.setup_tools:
         raise ValueError("Schema validation failed:\n- steps: must contain at least one step when setup_tools is empty")
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    ext_norm = get_active_extension().plan_normalizer
+    if ext_norm is not None:
+        plan = invoke_flexible(
+            ext_norm,
+            plan,
+            raw_goal=raw_goal,
+            platform=platform,
+            package_name=package_name,
+            app_mode=app_mode,
+            defaults=defaults,
+        )
     if post_normalize_plan is not None:
         plan = post_normalize_plan(plan)
     return plan
@@ -463,10 +484,18 @@ async def split_case_intent(
     t0, text = time.perf_counter(), raw_goal.strip()
     if not text:
         raise ValueError("Cannot split empty case text")
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    ext = get_active_extension()
     rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, provider=provider, require_key=client is None)
     eff_chunk = bool(chunk_steps and not (len(text) < 180 and len(_MULTI_STEP_MARKER_RE.findall(text)) < 2))
+    base_sys = (
+        (invoke_flexible(ext.splitter_prompt_provider, mode="split", platform=platform, package_name=package_name, app_mode=app_mode) or SPLITTER_SYSTEM_PROMPT)
+        if ext.splitter_prompt_provider is not None
+        else SPLITTER_SYSTEM_PROMPT
+    )
     sys_prompt = _build_splitter_system_prompt(
-        base_prompt=SPLITTER_SYSTEM_PROMPT, chunk_steps=eff_chunk, platform=platform,
+        base_prompt=base_sys, chunk_steps=eff_chunk, platform=platform,
         package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
     )
     allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
@@ -476,7 +505,8 @@ async def split_case_intent(
     init_reason = exp_think or ("low" if (eff_chunk and len(text) >= 180) else "none")
     init_tokens = _sllm.recommended_max_tokens(6144 if eff_chunk else 4096, init_reason)
     env_cache = os.environ.get("ANYSCREENDIVE_SPLITTER_CACHE_DIR", "").strip()
-    cdir, hint = (Path(cache_dir) if cache_dir is not None else (Path(env_cache) if env_cache else DEFAULT_SPLIT_CACHE_DIR)), plan_hint(text)
+    default_cdir = ext.default_split_cache_dir or DEFAULT_SPLIT_CACHE_DIR
+    cdir, hint = (Path(cache_dir) if cache_dir is not None else (Path(env_cache) if env_cache else default_cdir)), plan_hint(text)
     cpath = _cache_path(
         cdir, text, rm, system_prompt=sys_prompt, thinking_level=exp_think,
         splitter_hints=splitter_hints, setup_tools=setup_tools,
@@ -546,10 +576,19 @@ async def replan_case_intent(
     allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
     all_decl_specs = (*setup_tools, *declared_tools)
     declared = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in all_decl_specs) if all_decl_specs else None
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    ext = get_active_extension()
+    replan_prov = ext.replan_prompt_provider or ext.splitter_prompt_provider
+    base_replan = (
+        (invoke_flexible(replan_prov, mode="replan", platform=platform, package_name=package_name, app_mode=app_mode) or REPLAN_SYSTEM_PROMPT)
+        if replan_prov is not None
+        else REPLAN_SYSTEM_PROMPT
+    )
     init_reason = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL")) or "none"
     return await _call_splitter_with_repair(
         sys_prompt=_build_splitter_system_prompt(
-            base_prompt=REPLAN_SYSTEM_PROMPT, chunk_steps=chunk_steps, platform=platform,
+            base_prompt=base_replan, chunk_steps=chunk_steps, platform=platform,
             package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
         ),
         user_content=user_content, raw_goal=text, default_meta=default_meta,

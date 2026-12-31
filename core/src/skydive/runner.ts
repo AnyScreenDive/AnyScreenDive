@@ -242,6 +242,20 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, goalFile: string, ru
   if (req.hasWriteAction) args.push("--has-write-action");
   if (req.noSidecarAudit) args.push("--no-audit");
   if (req.llm.statefulKvCache === true) args.push("--stateful-kv");
+  if (req.cookiesFile?.trim()) args.push("--cookies-file", req.cookiesFile.trim());
+  if (req.headersFile?.trim()) args.push("--headers-file", req.headersFile.trim());
+  if (req.headers) {
+    for (const [rawKey, rawVal] of Object.entries(req.headers)) {
+      const key = rawKey.trim();
+      if (key) args.push("--header", `${key}: ${rawVal}`);
+    }
+  }
+  for (const m of req.httpMockFiles ?? []) {
+    if (m.trim()) args.push("--http-mock", m.trim());
+  }
+  if (typeof req.targetGeneration === "number" && Number.isInteger(req.targetGeneration) && req.targetGeneration > 0) {
+    args.push("--target-generation", String(req.targetGeneration));
+  }
   return args;
 }
 

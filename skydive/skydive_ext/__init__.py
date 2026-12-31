@@ -8,8 +8,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-__all__ = ["__version__", "install_lightweight_audio_shim"]
-__version__ = "0.1.0"
+from skydive_ext.extensions import (
+    SkydiveExtensionPack,
+    get_active_extension,
+    run_cli,
+    set_active_extension,
+    use_extension,
+)
+
+__all__ = [
+    "SkydiveExtensionPack",
+    "__version__",
+    "get_active_extension",
+    "install_lightweight_audio_shim",
+    "run_cli",
+    "set_active_extension",
+    "use_extension",
+]
+__version__ = "0.1.1"
 
 _UPSTREAM_SRC = Path(__file__).resolve().parents[1] / "upstream" / "src"
 if _UPSTREAM_SRC.is_dir() and str(_UPSTREAM_SRC) not in sys.path:

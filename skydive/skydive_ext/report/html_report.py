@@ -116,10 +116,15 @@ def write_batch_report(batch_dir: Path | str, records: Sequence[dict[str, Any]])
             ("Pass Rate", f"{rate:.1f}%"), ("Avg Wall Sec", f"{avg_w:.2f}s"),
         )
     )
-    html_path.write_text(
-        f'<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/><title>AnyScreenDive Batch Report</title>'
+    from skydive_ext.extensions import get_active_extension
+
+    ext = get_active_extension()
+    rb = ext.report_branding
+    brand = _esc((rb.brand_name if (rb and rb.brand_name) else ext.brand_name) or "AnyScreenDive")
+    html_doc = (
+        f'<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"/><title>{brand} Batch Report</title>'
         f'<style>{_BATCH_CSS}</style></head><body><div class="page"><header class="header"><div class="title-row">'
-        f'<h1>AnyScreenDive Batch Report</h1><span class="badge {hcls}">{rate:.1f}% PASS</span></div>'
+        f'<h1>{brand} Batch Report</h1><span class="badge {hcls}">{rate:.1f}% PASS</span></div>'
         f'<div class="kpi-strip">{kpis}</div>{f"<div class=fail-chips>{chips}</div>" if chips else ""}</header>'
         f'<div class="toolbar"><button type="button" class="filter-btn active" data-filter="all">All</button>'
         f'<button type="button" class="filter-btn" data-filter="pass">Pass</button>'
@@ -127,8 +132,10 @@ def write_batch_report(batch_dir: Path | str, records: Sequence[dict[str, Any]])
         f'<input id="search-box" class="search-input" type="search" placeholder="Filter..."/></div>'
         f'<div class="table-wrap"><table><thead><tr><th>Run ID</th><th>Case</th><th>Platform</th><th>Status</th>'
         f'<th>Stages</th><th>Wall</th><th>Ticks</th><th>Failure / Note</th><th>Report</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table></div></div><script data-asd-viewer="1">{_BATCH_JS}</script></body></html>\n',
-        encoding="utf-8",
+        f'<tbody>{"".join(rows)}</tbody></table></div></div><script data-asd-viewer="1">{_BATCH_JS}</script></body></html>\n'
     )
+    if rb is not None and rb.transform_batch_html is not None:
+        html_doc = rb.transform_batch_html(html_doc, out_dir)
+    html_path.write_text(html_doc, encoding="utf-8")
     write_batch_digest(out_dir, norm)
     return md_path, html_path

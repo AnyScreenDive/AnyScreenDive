@@ -73,8 +73,20 @@ class AppToolkitRegistry:
 
 def create_default_registry(
     extra_toolkits: Iterable[AppToolkit] | None = None,
+    *,
+    args: object | None = None,
+    device: object | None = None,
 ) -> AppToolkitRegistry:
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
     reg = AppToolkitRegistry()
+    ext = get_active_extension()
+    for factory in ext.toolkit_factories:
+        produced = invoke_flexible(factory, args=args, device=device)
+        if isinstance(produced, Iterable):
+            for tk in produced:
+                if tk is not None:
+                    reg.register(tk)
     for tk in extra_toolkits or ():
         reg.register(tk)
     return reg

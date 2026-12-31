@@ -1,0 +1,337 @@
+"""Generic pre-navigation Web fixture loaders and OSP v1 tool applier (`set_cookies`, `set_headers`, `set_http_mock`)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import urllib.parse
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from skydive_ext.engine.credentials import resolve_http_proxy
+from skydive_ext.tools.protocol import AppToolkit, ToolResult
+
+
+def resolve_fixture_source(raw: str, *, label: str = "fixture") -> str:
+    """Resolve a local path, inline JSON/ENV spec, or HTTP(S) fixture URL into a local path/spec."""
+    cleaned = str(raw or "").strip()
+    if not cleaned or not cleaned.lower().startswith(("http://", "https://")):
+        return cleaned
+    proxy = resolve_http_proxy(cleaned)
+    resp = httpx.get(cleaned, follow_redirects=True, timeout=20.0, trust_env=False, proxy=proxy)
+    resp.raise_for_status()
+    raw_name = Path(urllib.parse.urlparse(cleaned).path).name or f"{label}.json"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("_") or f"{label}.json"
+    cache_dir = Path(tempfile.gettempdir()) / "anyscreendive-web-fixtures"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:10]
+    target = cache_dir / f"{digest}_{safe}"
+    target.write_bytes(resp.content)
+    return str(target)
+
+
+def _normalize_cookie_item(raw: Mapping[str, Any], *, default_url: str = "") -> dict[str, Any] | None:
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        return None
+    out: dict[str, Any] = {"name": name, "value": "" if raw.get("value") is None else str(raw.get("value"))}
+    for str_key in ("domain", "url", "path", "sameSite"):
+        if (val := str(raw.get(str_key) or "").strip()):
+            out[str_key] = val
+    if not out.get("domain") and not out.get("url") and default_url.strip():
+        out["url"] = default_url.strip()
+    exp = raw.get("expires") if raw.get("expires") is not None else raw.get("expirationDate")
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp > 0:
+        out["expires"] = float(exp)
+    for bool_key in ("httpOnly", "secure"):
+        if isinstance(raw.get(bool_key), bool):
+            out[bool_key] = raw[bool_key]
+    return out
+
+
+def _parse_cookies_text(content: str, *, default_url: str = "") -> list[dict[str, Any]]:
+    text = content.strip()
+    if not text:
+        return []
+    if text[0] not in "[{":
+        if text.lower().startswith("cookie:"):
+            text = text.split(":", 1)[1].strip()
+        items: list[Any] = [
+            {"name": part.split("=", 1)[0].strip(), "value": part.split("=", 1)[1].strip()}
+            for chunk in text.split(";")
+            if "=" in (part := chunk.strip())
+        ]
+    else:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+            items = parsed["cookies"]
+        elif isinstance(parsed, dict) and "name" in parsed:
+            items = [parsed]
+        else:
+            raise ValueError("Cookie JSON must be a list of cookies or an object containing a 'cookies' list")
+    return [
+        norm
+        for item in items
+        if isinstance(item, Mapping) and (norm := _normalize_cookie_item(item, default_url=default_url)) is not None
+    ]
+
+
+def load_cookie_fixtures(
+    source: str | Path,
+    *,
+    default_url: str = "",
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Load cookies from a JSON file (`[...]` or Playwright `{cookies: [...]}`), `ENV:VAR`, or `k=v; ...`."""
+    if isinstance(source, Path):
+        return _parse_cookies_text(source.expanduser().read_text(encoding="utf-8"), default_url=default_url)
+    raw = str(source or "").strip()
+    if not raw:
+        return []
+    if raw.startswith("ENV:"):
+        var_name = raw[4:].strip()
+        environ = os.environ if env is None else env
+        if not var_name or var_name not in environ:
+            raise ValueError(f"Cookie environment variable {var_name!r} is not set")
+        return _parse_cookies_text(environ[var_name], default_url=default_url)
+    resolved = resolve_fixture_source(raw, label="cookies")
+    if resolved[0] in "[{":
+        return _parse_cookies_text(resolved, default_url=default_url)
+    cand = Path(resolved).expanduser()
+    if cand.is_file():
+        return _parse_cookies_text(cand.read_text(encoding="utf-8"), default_url=default_url)
+    if resolved.endswith(".json") or resolved.startswith(("/", "./", "../", "~")) or "=" not in resolved:
+        raise FileNotFoundError(f"Cookie fixture file not found: {raw}")
+    return _parse_cookies_text(resolved, default_url=default_url)
+
+
+def parse_header_fixtures(
+    *,
+    headers: Sequence[str] = (),
+    headers_file: str | Path | None = None,
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Parse global headers and URL-scoped header rules matching OSP `set_headers` schema."""
+    global_headers: dict[str, str] = {}
+    rules: list[dict[str, Any]] = []
+    if headers_file is not None and str(headers_file).strip():
+        resolved = resolve_fixture_source(str(headers_file).strip(), label="headers")
+        path = Path(resolved).expanduser()
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Headers fixture file must contain a JSON object: {path}")
+        if "rules" in parsed or ("headers" in parsed and isinstance(parsed.get("headers"), Mapping)):
+            if isinstance(hdrs := parsed.get("headers"), Mapping):
+                global_headers.update({k: str(v) for rk, v in hdrs.items() if (k := str(rk).strip())})
+            raw_rules = parsed.get("rules") or []
+            if not isinstance(raw_rules, list):
+                raise ValueError(f"'rules' must be a list in {path}")
+            for idx, item in enumerate(raw_rules):
+                if not isinstance(item, Mapping) or "match" not in item or not isinstance(item.get("headers"), Mapping):
+                    raise ValueError(f"Invalid header rule at index {idx}")
+                raw_match = [item["match"]] if isinstance(item["match"], str) else item["match"]
+                pats = [p for x in (raw_match if isinstance(raw_match, list) else ()) if (p := str(x).strip())]
+                if not pats:
+                    raise ValueError(f"Header rule at index {idx} has no valid 'match' patterns")
+                clean_hdrs = {k: str(v) for rk, v in item["headers"].items() if (k := str(rk).strip())}
+                if clean_hdrs:
+                    rules.append({"match": pats[0] if len(pats) == 1 else pats, "headers": clean_hdrs})
+        else:
+            for rk, val in parsed.items():
+                if isinstance(val, (dict, list)):
+                    raise ValueError(f"Header value for {rk!r} must be a scalar")
+                if key := str(rk).strip():
+                    global_headers[key] = str(val)
+    for spec in headers:
+        raw_spec = str(spec or "").strip()
+        if not raw_spec:
+            continue
+        if ":" not in raw_spec or not (key := raw_spec.split(":", 1)[0].strip()):
+            raise ValueError(f"Expected 'Key: Value' header specification, got: {spec!r}")
+        global_headers[key] = raw_spec.split(":", 1)[1].strip()
+    return global_headers, rules
+
+
+def load_http_mock_fixtures(paths: Sequence[str | Path]) -> list[dict[str, Any]]:
+    """Load HTTP mock rule files into OSP `set_http_mock` wire schema."""
+    out: list[dict[str, Any]] = []
+    for raw_path in paths:
+        cleaned = str(raw_path or "").strip()
+        if not cleaned:
+            continue
+        resolved = resolve_fixture_source(cleaned, label="http_mock")
+        src = Path(resolved).expanduser()
+        parsed = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(parsed, list):
+            raw_rules = [i for i in parsed if isinstance(i, Mapping)]
+        elif isinstance(parsed, dict) and isinstance(parsed.get("configurations"), list):
+            raw_rules = [
+                i
+                for cfg in parsed["configurations"]
+                if isinstance(cfg, Mapping) and isinstance(cfg.get("rules"), list)
+                for i in cfg["rules"]
+                if isinstance(i, Mapping)
+            ]
+        elif isinstance(parsed, dict) and isinstance(parsed.get("rules"), list):
+            raw_rules = [i for i in parsed["rules"] if isinstance(i, Mapping)]
+        else:
+            raise ValueError(f"Unsupported HTTP mock JSON structure in {src}")
+        for idx, item in enumerate(raw_rules):
+            match_raw = item.get("match")
+            if not isinstance(match_raw, Mapping) or not (url := str(match_raw.get("url") or "").strip()):
+                raise ValueError(f"HTTP mock rule at index {idx} has an empty 'match.url'")
+            match_obj: dict[str, Any] = {"url": url}
+            if method := str(match_raw.get("method") or "").strip().upper():
+                match_obj["method"] = method
+            if isinstance(q := match_raw.get("query"), Mapping) and q:
+                match_obj["query"] = {str(k): str(v) for k, v in q.items()}
+            if (body := match_raw.get("body")) is not None:
+                match_obj["body"] = body if isinstance(body, (str, dict)) else str(body)
+
+            resp_raw = item.get("response") if isinstance(item.get("response"), Mapping) else {}
+            resp_obj: dict[str, Any] = {
+                "status": int(resp_raw.get("status", 200)),
+                "delayMs": max(0, int(resp_raw.get("delayMs", resp_raw.get("delay_ms", 0)) or 0)),
+                "abort": bool(resp_raw.get("abort", False)),
+            }
+            if "json" in resp_raw:
+                resp_obj["json"] = resp_raw["json"]
+            elif "json_body" in resp_raw and resp_raw["json_body"] is not None:
+                resp_obj["json"] = resp_raw["json_body"]
+            text_val = resp_raw["text"] if "text" in resp_raw else resp_raw.get("text_body")
+            if text_val is None and resp_raw.get("body") is not None and "json" not in resp_obj:
+                raw_b = resp_raw["body"]
+                text_val = raw_b if isinstance(raw_b, str) else json.dumps(raw_b, ensure_ascii=False)
+            if text_val is not None:
+                resp_obj["text"] = str(text_val)
+            if isinstance(seq := resp_raw.get("sequence"), list) and seq:
+                resp_obj["sequence"] = seq
+            if isinstance(rh := resp_raw.get("headers"), Mapping) and rh:
+                resp_obj["headers"] = {k: str(v) for rk, v in rh.items() if (k := str(rk).strip())}
+
+            rule_out: dict[str, Any] = {
+                "name": str(item.get("name") or "").strip() or f"rule_{len(out)}",
+                "match": match_obj,
+                "response": resp_obj,
+                "minHits": max(0, int(item.get("minHits", item.get("min_hits", 0)) or 0)),
+            }
+            out.append(rule_out)
+    return out
+
+
+@dataclass(frozen=True)
+class AppliedOspWebFixtures:
+    """Summary of pre-navigation OSP fixture tool calls executed before session start."""
+
+    cookies_count: int = 0
+    headers_count: int = 0
+    header_rules_count: int = 0
+    http_mock_rules_count: int = 0
+    navigated_url: str = ""
+    tool_calls: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _resolve_navigation_tool(toolkit: AppToolkit) -> tuple[str, str] | None:
+    tools = toolkit.list_tools()
+    for spec in tools:
+        for arg_name, meta_key in (getattr(spec, "meta_arg_bindings", None) or {}).items():
+            if meta_key == "target_url":
+                return spec.name, arg_name
+    by_name = {spec.name: spec for spec in tools}
+    if "navigate" in by_name:
+        return "navigate", "url"
+    if "open_url" in by_name:
+        return "open_url", "url"
+    return None
+
+
+async def _call_required_fixture_tool(
+    toolkit: AppToolkit,
+    tool_name: str,
+    args: dict[str, Any],
+    device: Any | None,
+) -> ToolResult:
+    if not any(spec.name == tool_name for spec in toolkit.list_tools()):
+        raise RuntimeError(f"OSP device plugin does not expose required fixture tool {tool_name!r}")
+    res = await toolkit.call(tool_name, args, device)
+    if not res.ok:
+        raise RuntimeError(f"OSP fixture tool {tool_name!r} failed: {res.error or res.summary}")
+    return res
+
+
+async def apply_osp_web_fixtures(
+    toolkit: AppToolkit,
+    *,
+    device: Any | None = None,
+    default_url: str = "",
+    cookies_file: str | Path = "",
+    headers_file: str | Path = "",
+    headers: Sequence[str] = (),
+    http_mock_files: Sequence[str | Path] = (),
+    navigate_url: str = "",
+) -> AppliedOspWebFixtures:
+    """Apply cookies, headers, and HTTP mocks strictly BEFORE initial URL navigation via OSP tools."""
+    eff_default_url = (navigate_url or default_url).strip()
+    cookies = load_cookie_fixtures(cookies_file, default_url=eff_default_url) if str(cookies_file or "").strip() else []
+    global_headers, header_rules = parse_header_fixtures(headers=headers, headers_file=headers_file)
+    mock_rules = load_http_mock_fixtures(http_mock_files)
+    executed: list[str] = []
+
+    if cookies:
+        await _call_required_fixture_tool(toolkit, "set_cookies", {"cookies": cookies}, device)
+        executed.append("set_cookies")
+    if global_headers or header_rules:
+        await _call_required_fixture_tool(
+            toolkit,
+            "set_headers",
+            {"headers": global_headers, "rules": header_rules},
+            device,
+        )
+        executed.append("set_headers")
+    if mock_rules:
+        await _call_required_fixture_tool(
+            toolkit,
+            "set_http_mock",
+            {"rules": mock_rules, "replace": True},
+            device,
+        )
+        executed.append("set_http_mock")
+
+    nav_done = ""
+    clean_nav = navigate_url.strip()
+    if clean_nav and (nav_target := _resolve_navigation_tool(toolkit)) is not None:
+        nav_tool, nav_arg = nav_target
+        res = await toolkit.call(nav_tool, {nav_arg: clean_nav}, device)
+        if not res.ok:
+            raise RuntimeError(f"OSP initial navigation via {nav_tool!r} failed: {res.error or res.summary}")
+        executed.append(nav_tool)
+        nav_done = clean_nav
+        if device is not None and callable(cap := getattr(device, "capture_screen_frame", None)):
+            await cap(seq=0)
+
+    return AppliedOspWebFixtures(
+        cookies_count=len(cookies),
+        headers_count=len(global_headers),
+        header_rules_count=len(header_rules),
+        http_mock_rules_count=len(mock_rules),
+        navigated_url=nav_done,
+        tool_calls=tuple(executed),
+    )
+
+
+__all__ = [
+    "AppliedOspWebFixtures",
+    "apply_osp_web_fixtures",
+    "load_cookie_fixtures",
+    "load_http_mock_fixtures",
+    "parse_header_fixtures",
+    "resolve_fixture_source",
+]

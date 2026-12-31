@@ -92,13 +92,29 @@ class _RecoveryState:
         return " | ".join(parts) if parts else (latest_error or "recovery_exhausted")
 
 
+def _default_session_target_package() -> str:
+    from skydive_ext.extensions import get_active_extension
+
+    ch = get_active_extension().coordinator_hooks
+    return ch.default_target_package if (ch and ch.default_target_package) else ""
+
+
+def _default_session_runs_dir() -> str:
+    from skydive_ext.extensions import get_active_extension
+
+    ch = get_active_extension().coordinator_hooks
+    if ch and ch.default_runs_dir:
+        return ch.default_runs_dir
+    return str(Path(tempfile.gettempdir()) / "anyscreendive-skydive-runs")
+
+
 @dataclass
 class SessionConfig:
     case_name: str
-    target_package: str = ""
+    target_package: str = field(default_factory=_default_session_target_package)
     app_mode: str = "auto"
     run_id: str = ""
-    runs_dir: str = field(default_factory=lambda: str(Path(tempfile.gettempdir()) / "anyscreendive-skydive-runs"))
+    runs_dir: str = field(default_factory=_default_session_runs_dir)
     max_wall_sec: int = 120
     max_steps_per_stage: int = DEFAULT_MAX_STEPS_PER_TASK
     reflect_mode: str = "on_trouble"
@@ -313,6 +329,11 @@ def _enrich_tool_args(
                 out = bind_setup_tool_args(spec, out, plan.meta)
     if tool_name.strip().lower() == "open_url" and (raw_url := str(out.get("url") or "")) in plan.meta.urls:
         out["url"] = plan.meta.urls[raw_url]
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    ch = get_active_extension().coordinator_hooks
+    if ch is not None and ch.enrich_tool_args is not None:
+        out = invoke_flexible(ch.enrich_tool_args, tool_name, out, plan, toolkit=toolkit)
     return out
 
 

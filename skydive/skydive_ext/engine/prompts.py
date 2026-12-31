@@ -56,6 +56,9 @@ def build_mobile_system_prompt(
     supports_system_alert: bool | None = None,
 ) -> str:
     """Build the immutable Message 0 system prompt for mobile/web pure-execution runs."""
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    ph = get_active_extension().prompt_hooks
     os_label = _OS_LABELS.get(platform, "Android")
     nav_rule = _NAV_RULES.get(platform) or _ANDROID_NAV["normalized" if coord_space == "normalized" else "pixel"]
     coord_rule = (
@@ -69,17 +72,16 @@ def build_mobile_system_prompt(
     if inc_alert and "inspect_system_alert" not in toolkit_instructions:
         tk_parts.append(SYSTEM_ALERT_TOOL_INSTRUCTIONS)
     tool_block = f"\nRegistered App Tools (invoke via `app_tool <name> key=val`):\n{'\n'.join(tk_parts)}\n" if tk_parts else ""
-    readiness = (
-        _WEB_READINESS
-        if platform == "web"
-        else (_DESKTOP_READINESS if platform in ("desktop", "macos") else _MOBILE_READINESS)
-    )
+    web_r = ph.web_readiness if (ph and ph.web_readiness) else _WEB_READINESS
+    desk_r = ph.desktop_readiness if (ph and ph.desktop_readiness) else _DESKTOP_READINESS
+    mob_r = ph.mobile_readiness if (ph and ph.mobile_readiness) else _MOBILE_READINESS
+    readiness = web_r if platform == "web" else (desk_r if platform in ("desktop", "macos") else mob_r)
     input_rule = (
         '- Text input: `type "text"` sends text to a focused text field (tap/click the input field first if it is not focused).'
         if platform in _DESKTOP_PLATFORMS
         else '- Text input vs custom on-screen keypads: `type "text"` sends text through the OS input method to a focused text field (tap the field first if unfocused). Custom on-screen keypads drawn inside the app ignore OS `type` input — tap their keys directly.'
     )
-    return (
+    prompt = (
         f"You are a fast, precise {os_label} UI executor.\n"
         'Your ONLY job is to perform the requested operational step on the screen and stop with `done "ok"` as soon as the target screen or action visibly completes.\n\n'
         f"Core Rules:\n- {coord_rule}\n- {nav_rule}\n"
@@ -94,6 +96,15 @@ def build_mobile_system_prompt(
         "2. `[MODE: LOW_THINK_REFLECT]` — return strict JSON with exact keys:\n"
         '   {"task_completed": boolean, "should_continue": boolean, "next_action_plan": string}\n'
     )
+    if ph and ph.system_prompt_appendix:
+        app = (
+            invoke_flexible(ph.system_prompt_appendix, platform=platform, coord_space=coord_space, urls=urls)
+            if callable(ph.system_prompt_appendix)
+            else str(ph.system_prompt_appendix)
+        )
+        if app and str(app).strip():
+            prompt = f"{prompt.rstrip()}\n{str(app).strip()}\n"
+    return prompt
 
 
 def build_step_goal_prompt(
@@ -112,11 +123,24 @@ def build_step_goal_prompt(
             else f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; if a sub-step's view is still loading or showing skeleton placeholders, emit `wait 600` until its content renders before advancing to the next sub-step):"
         )
         checklist = "\n".join(f"{i}. {item}" for i, item in enumerate(clean_subs, start=1))
-        return (
+        out = (
             f"Stage {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n{preamble}\n{checklist}\n"
             f'CRITICAL: Do NOT emit `done "ok"` until EVERY numbered sub-step above (1..{len(clean_subs)}) has been completed in order.'
         )
-    return (
-        f"Step {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n"
-        'Perform only the operational action above and emit `done "ok"` once the target screen or state is visible.'
-    )
+    else:
+        out = (
+            f"Step {step_index}/{total_steps}: {action_text.strip()}{url_hint}\n"
+            'Perform only the operational action above and emit `done "ok"` once the target screen or state is visible.'
+        )
+    from skydive_ext.extensions import get_active_extension, invoke_flexible
+
+    ph = get_active_extension().prompt_hooks
+    if ph and ph.step_goal_appendix:
+        app = (
+            invoke_flexible(ph.step_goal_appendix, step_index=step_index, total_steps=total_steps, platform=platform)
+            if callable(ph.step_goal_appendix)
+            else str(ph.step_goal_appendix)
+        )
+        if app and str(app).strip():
+            out = f"{out}\n{str(app).strip()}"
+    return out
