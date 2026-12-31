@@ -660,9 +660,9 @@ echo "[ok] Installed CLI launchers: ${LOCAL_BIN_DIR}/anyscreendive, ${LOCAL_BIN_
 case ":${PATH}:" in
   *":${LOCAL_BIN_DIR}:"*) ;;
   *)
-    rc_file="~/.bashrc"
-    [ "$OS_ID" = "darwin" ] && rc_file="~/.zshrc"
-    echo "  Tip: add to ${rc_file}: export PATH=\"${LOCAL_BIN_DIR}:\$PATH\""
+    rc_file=".bashrc"
+    [ "$OS_ID" = "darwin" ] && rc_file=".zshrc"
+    echo "  Tip: add to ~/${rc_file}: export PATH=\"${LOCAL_BIN_DIR}:\$PATH\""
     ;;
 esac
 
