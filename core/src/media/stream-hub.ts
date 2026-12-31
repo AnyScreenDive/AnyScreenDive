@@ -32,6 +32,8 @@ interface ActiveDeviceChannel {
   readonly inputQueue: CoalescingInputQueue;
   readonly parser: OspStreamParser;
   readonly viewerSockets: Map<string, StreamViewerSocket>;
+  readonly viewerModes: Map<string, "media" | "control">;
+  lastMediaDemand: boolean | null;
   state: StreamHubState;
   upstream: OspStreamSession | null;
   graceTimer: ReturnType<typeof setTimeout> | null;
@@ -87,6 +89,8 @@ export class DeviceStreamHub {
       inputQueue: new CoalescingInputQueue(),
       parser: new OspStreamParser(),
       viewerSockets: new Map(),
+      viewerModes: new Map(),
+      lastMediaDemand: null,
       state: createInitialStreamHubState(),
       upstream: null,
       graceTimer: null,
@@ -114,6 +118,23 @@ export class DeviceStreamHub {
     }
   }
 
+  private hasMediaViewers(channel: ActiveDeviceChannel): boolean {
+    for (const mode of channel.viewerModes.values()) {
+      if (mode === "media") return true;
+    }
+    return false;
+  }
+
+  private syncStreamMode(channel: ActiveDeviceChannel, force = false): void {
+    const upstream = channel.upstream;
+    if (!upstream?.handleControl) return;
+    if (this.registry.getPlugin(channel.pluginId)?.providerKind !== "in-process") return;
+    const needsMedia = this.hasMediaViewers(channel);
+    if (!force && channel.lastMediaDemand === needsMedia) return;
+    channel.lastMediaDemand = needsMedia;
+    void Promise.resolve(upstream.handleControl({ type: "set_stream_mode", mode: needsMedia ? "media" : "control" })).catch(() => {});
+  }
+
   private evictViewer(
     channel: ActiveDeviceChannel,
     viewerId: string,
@@ -123,10 +144,12 @@ export class DeviceStreamHub {
     const sock = channel.viewerSockets.get(viewerId);
     if (!sock) return;
     channel.viewerSockets.delete(viewerId);
+    channel.viewerModes.delete(viewerId);
     channel.state = reduceStreamHubState(channel.state, {
       type: "viewer_left",
       viewerId,
     }).nextState;
+    this.syncStreamMode(channel);
     if (closeCode !== undefined) {
       safeCloseSocket(sock, closeCode, closeReason);
     }
@@ -168,8 +191,10 @@ export class DeviceStreamHub {
   private applyEffects(channel: ActiveDeviceChannel, effects: readonly StreamHubEffect[]): void {
     for (const eff of effects) {
       if (eff.type === "send") {
+        if (channel.viewerModes.get(eff.viewerId) === "control") continue;
         this.sendBinaryToViewer(channel, eff.viewerId, eff.packet);
       } else if (eff.type === "request_keyframe") {
+        if (!this.hasMediaViewers(channel)) continue;
         void Promise.resolve()
           .then(() => channel.upstream?.requestKeyframe?.())
           .catch(() => {});
@@ -253,8 +278,10 @@ export class DeviceStreamHub {
     const handleClose = (code?: number, reason?: string) => {
       channel.upstream = null;
       channel.lastGeneration = null;
+      channel.lastMediaDemand = null;
       const socks = [...channel.viewerSockets.values()];
       channel.viewerSockets.clear();
+      channel.viewerModes.clear();
       channel.state = reduceStreamHubState(channel.state, { type: "upstream_reset" }).nextState;
       for (const sock of socks) {
         safeCloseSocket(sock, code ?? 1011, reason ?? "upstream closed");
@@ -307,6 +334,7 @@ export class DeviceStreamHub {
       return;
     }
     channel.upstream = session;
+    this.syncStreamMode(channel, true);
     for (const ev of pendingEvents.splice(0)) {
       if (channel.upstream !== session) break;
       if (ev.kind === "binary") handleBinary(ev.chunk);
@@ -319,6 +347,7 @@ export class DeviceStreamHub {
     pluginId: PluginId,
     deviceId: DeviceId,
     socket: StreamViewerSocket,
+    opts?: { readonly mode?: "media" | "control" },
   ): Promise<() => Promise<void>> {
     const channel = this.getOrCreateChannel(pluginId, deviceId);
     if (channel.graceTimer) {
@@ -327,7 +356,9 @@ export class DeviceStreamHub {
     }
 
     const viewerId = randomUUID();
+    const mode = opts?.mode === "control" ? "control" : "media";
     channel.viewerSockets.set(viewerId, socket);
+    channel.viewerModes.set(viewerId, mode);
     this.ensureBufferMonitor(channel);
 
     const { nextState, effects } = reduceStreamHubState(channel.state, {
@@ -335,18 +366,21 @@ export class DeviceStreamHub {
       viewerId,
       bufferedAmount: socket.bufferedAmount,
       nowMs: Date.now(),
-      hasUpstream: channel.upstream !== null,
+      hasUpstream: channel.upstream !== null && mode === "media",
     });
     channel.state = nextState;
     this.applyEffects(channel, effects);
     if (channel.lastGeneration) {
       this.sendJsonToViewer(channel, viewerId, { type: "generation", ...channel.lastGeneration });
     }
+    this.syncStreamMode(channel);
 
     try {
       await channel.queue.add(() => this.ensureUpstream(channel));
     } catch (err) {
       channel.viewerSockets.delete(viewerId);
+      channel.viewerModes.delete(viewerId);
+      this.syncStreamMode(channel);
       const { nextState: afterFail } = reduceStreamHubState(channel.state, {
         type: "viewer_left",
         viewerId,
@@ -486,6 +520,8 @@ export class DeviceStreamHub {
       safeCloseSocket(sock, 1000, "device evicted");
     }
     channel.viewerSockets.clear();
+    channel.viewerModes.clear();
+    channel.lastMediaDemand = null;
     await this.teardownChannel(key);
   }
 

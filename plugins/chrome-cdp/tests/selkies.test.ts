@@ -11,6 +11,7 @@ import {
   resolveSelkiesWheelSpec,
 } from "../src/selkies-runtime.ts";
 import {
+  SelkiesFramePump,
   buildSelkiesBasePath,
   buildSelkiesEnv,
   buildSelkiesLaunchArgs,
@@ -72,5 +73,38 @@ describe("Selkies runtime helpers and Wayland launch config", () => {
     const deepDir = "/home/very-long-username/anyscreendive-remote/data/plugins/chrome-cdp/instances/chrome-8c059bfa/user-data";
     const safeDir = resolveSelkiesXdgRuntimeDir(deepDir, "chrome-8c059bfa");
     assert.ok(Buffer.byteLength(path.join(safeDir, "wayland-1"), "utf8") <= 100);
+  });
+
+  it("SelkiesFramePump stays idle until started, emits session + frames, coalesces triggerNow, and stops cleanly", async () => {
+    let sessions = 0;
+    let captures = 0;
+    const frames: Array<{ width: number; height: number }> = [];
+    const pump = new SelkiesFramePump({
+      intervalMs: 80,
+      onSession: () => { sessions += 1; },
+      onFrame: (_buf, dims) => frames.push(dims),
+      capture: async () => {
+        captures += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return { buf: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), width: 1920, height: 1080 };
+      },
+    });
+    pump.triggerNow();
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(sessions, 0);
+    assert.equal(captures, 0);
+
+    pump.start();
+    pump.triggerNow();
+    pump.triggerNow();
+    await new Promise((r) => setTimeout(r, 150));
+    const countBeforeStop = captures;
+    pump.stop();
+    await new Promise((r) => setTimeout(r, 160));
+    assert.equal(sessions, 1);
+    assert.ok(countBeforeStop >= 2, `Expected >=2 captures, got ${countBeforeStop}`);
+    assert.equal(captures, countBeforeStop);
+    assert.equal(frames[0]?.width, 1920);
+    assert.equal(frames[0]?.height, 1080);
   });
 });

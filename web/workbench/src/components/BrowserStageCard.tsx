@@ -18,7 +18,14 @@ import { buildStreamWsUrl } from "../lib/routes.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import type { MediaTelemetry, NavigationMeta } from "../workers/media-worker.ts";
 import { LiveStatusDot } from "./BrandLogo.tsx";
-import { INITIAL_MEDIA_TELEMETRY, LiveViewportCanvas, useFittedFrameBox, type LiveViewportHandle } from "./LiveViewportCanvas.tsx";
+import {
+  INITIAL_MEDIA_TELEMETRY,
+  LiveViewportCanvas,
+  VisualCueOverlay,
+  useFittedFrameBox,
+  type LiveViewportHandle,
+  type ViewportVisualCue,
+} from "./LiveViewportCanvas.tsx";
 import { MacSelect } from "./ui/MacPrimitives.tsx";
 
 function base64ToBlob(b64: string, mimeType: string): Blob {
@@ -63,6 +70,8 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const [capturing, setCapturing] = useState(false);
   const [isUrlFocused, setIsUrlFocused] = useState(false);
   const [liveConnected, setLiveConnected] = useState(false);
+  const [cues, setCues] = useState<ViewportVisualCue[]>([]);
+  const cueSeqRef = useRef(0);
   const onGenRef = useRef(p.onGeneration);
   onGenRef.current = p.onGeneration;
 
@@ -74,10 +83,12 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   useEffect(() => {
     if (!liveViewPath) {
       setLiveConnected(false);
+      setCues([]);
       return;
     }
     let closed = false;
-    const ws = new WebSocket(buildStreamWsUrl(p.device.pluginId, p.device.id));
+    const cueTimers = new Set<number>();
+    const ws = new WebSocket(`${buildStreamWsUrl(p.device.pluginId, p.device.id)}?mode=control`);
     ws.addEventListener("open", () => {
       if (!closed) setLiveConnected(true);
     });
@@ -100,6 +111,30 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
             },
           );
+        } else if (
+          msg.type === "visual_cue" &&
+          (msg.kind === "tap" || msg.kind === "swipe") &&
+          typeof msg.nx === "number" &&
+          typeof msg.ny === "number"
+        ) {
+          cueSeqRef.current += 1;
+          const id = cueSeqRef.current;
+          setCues((prev) => [
+            ...prev.slice(-5),
+            {
+              id,
+              kind: msg.kind as "tap" | "swipe",
+              x: msg.nx as number,
+              y: msg.ny as number,
+              ...(typeof msg.nx2 === "number" ? { x2: msg.nx2 } : {}),
+              ...(typeof msg.ny2 === "number" ? { y2: msg.ny2 } : {}),
+            },
+          ]);
+          const timer = window.setTimeout(() => {
+            cueTimers.delete(timer);
+            setCues((prev) => prev.filter((item) => item.id !== id));
+          }, msg.kind === "swipe" ? 860 : 720);
+          cueTimers.add(timer);
         }
       } catch {
         // Ignore malformed control payloads.
@@ -107,6 +142,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
     });
     return () => {
       closed = true;
+      for (const timer of cueTimers) window.clearTimeout(timer);
       try { ws.close(1000, "stage_unmount"); } catch {}
     };
   }, [liveViewPath, p.device.pluginId, p.device.id]);
@@ -367,12 +403,15 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           }}
         >
           {liveViewPath ? (
-            <iframe
-              src={liveViewPath}
-              title={p.device.name}
-              allow="clipboard-read; clipboard-write"
-              className="block w-full h-full border-0 bg-wb-card"
-            />
+            <>
+              <iframe
+                src={liveViewPath}
+                title={p.device.name}
+                allow="clipboard-read; clipboard-write"
+                className="block w-full h-full border-0 bg-wb-card"
+              />
+              <VisualCueOverlay cues={cues} />
+            </>
           ) : (
             <LiveViewportCanvas
               device={p.device}

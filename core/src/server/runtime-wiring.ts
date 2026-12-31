@@ -164,13 +164,21 @@ export class CoreRuntime implements AsyncDisposable {
     this.unsubscribeHostEvents = this.hostEvents.subscribe(hostEventsHandler);
 
     opts.wsHub.setHandlers({
-      onStreamConnection: (ws, pluginId, deviceId) => {
+      onStreamConnection: (ws, pluginId, deviceId, req) => {
         let detach: (() => Promise<void>) | null = null;
         let wsClosed = false;
         let leaseAcquired = false;
         let released = false;
         const pId = pluginId as PluginId;
         const dId = deviceId as DeviceId;
+        let streamMode: "media" | "control" = "media";
+        try {
+          if (new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("mode") === "control") {
+            streamMode = "control";
+          }
+        } catch {
+          // Default to media mode on malformed query string.
+        }
         const releaseStreamLease = () => {
           if (!leaseAcquired || released) return;
           released = true;
@@ -198,34 +206,39 @@ export class CoreRuntime implements AsyncDisposable {
             releaseStreamLease();
             return;
           }
-          const fn = await this.streamHub.attachViewer(pId, dId, {
-            get bufferedAmount() {
-              return ws.bufferedAmount;
+          const fn = await this.streamHub.attachViewer(
+            pId,
+            dId,
+            {
+              get bufferedAmount() {
+                return ws.bufferedAmount;
+              },
+              sendBinary: (data) => {
+                if (streamMode === "control" || ws.readyState !== ws.OPEN) return;
+                try {
+                  ws.send(data, { binary: true });
+                } catch {
+                  safeDetachOnError();
+                }
+              },
+              sendJson: (payload) => {
+                if (ws.readyState !== ws.OPEN) return;
+                try {
+                  ws.send(JSON.stringify(payload));
+                } catch {
+                  safeDetachOnError();
+                }
+              },
+              close: (code, reason) => {
+                try {
+                  if (ws.readyState === ws.OPEN) ws.close(code, reason);
+                } catch {
+                  safeDetachOnError();
+                }
+              },
             },
-            sendBinary: (data) => {
-              if (ws.readyState !== ws.OPEN) return;
-              try {
-                ws.send(data, { binary: true });
-              } catch {
-                safeDetachOnError();
-              }
-            },
-            sendJson: (payload) => {
-              if (ws.readyState !== ws.OPEN) return;
-              try {
-                ws.send(JSON.stringify(payload));
-              } catch {
-                safeDetachOnError();
-              }
-            },
-            close: (code, reason) => {
-              try {
-                if (ws.readyState === ws.OPEN) ws.close(code, reason);
-              } catch {
-                safeDetachOnError();
-              }
-            },
-          });
+            { mode: streamMode },
+          );
           if (wsClosed) {
             releaseStreamLease();
             await fn();

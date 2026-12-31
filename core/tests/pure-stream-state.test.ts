@@ -17,7 +17,10 @@ import {
   IdleWatchdog,
   type WakeJumpEvent,
 } from "../src/server/sleep-watchdog.ts";
+import { DeviceStreamHub } from "../src/media/stream-hub.ts";
 import { CoalescingInputQueue } from "../src/media/pure-input-queue.ts";
+import type { PluginRegistry } from "../src/plugins/registry.ts";
+import { parseDeviceId, parsePluginId, type OspStreamSink } from "@anyscreendive/protocol";
 import {
   STREAM_LIMITS,
   computeRefreshBackoffMs,
@@ -403,4 +406,63 @@ test("CoalescingInputQueue merges 30 scroll micro-steps and 20 hovers without dr
     { type: "pointer", action: "up" },
     { type: "key", key: "Enter" },
   ]);
+});
+
+test("DeviceStreamHub isolates control viewers from binary frames and toggles set_stream_mode on media demand", async () => {
+  const modeCalls: string[] = [];
+  let activeSink: OspStreamSink | null = null;
+  const fakeRegistry = {
+    getPlugin: () => ({
+      providerKind: "in-process",
+      openStream: async (_deviceId: string, sink: OspStreamSink) => {
+        activeSink = sink;
+        return {
+          handleControl: async (msg: Record<string, unknown>) => {
+            if (msg.type === "set_stream_mode" && typeof msg.mode === "string") {
+              modeCalls.push(msg.mode);
+              if (msg.mode === "media") {
+                sink.sendBinary(encodeSessionPacket(1920, 1080, false));
+                sink.sendBinary(encodeFramePacket("jpeg", 1_000, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+              }
+            }
+          },
+          close: async () => {
+            activeSink = null;
+          },
+        };
+      },
+    }),
+    hasFeature: () => false,
+  } as unknown as PluginRegistry;
+
+  const hub = new DeviceStreamHub(fakeRegistry);
+  const ctrlBin: Uint8Array[] = [];
+  const ctrlJson: Array<Record<string, unknown>> = [];
+  const detachCtrl = await hub.attachViewer(
+    parsePluginId("chrome-cdp"),
+    parseDeviceId("chrome-test"),
+    { bufferedAmount: 0, sendBinary: (d) => ctrlBin.push(d), sendJson: (j) => ctrlJson.push(j), close: () => {} },
+    { mode: "control" },
+  );
+  assert.deepEqual(modeCalls, ["control"]);
+  assert.equal(ctrlBin.length, 0);
+
+  const mediaBin: Uint8Array[] = [];
+  const detachMedia = await hub.attachViewer(
+    parsePluginId("chrome-cdp"),
+    parseDeviceId("chrome-test"),
+    { bufferedAmount: 0, sendBinary: (d) => mediaBin.push(d), sendJson: () => {}, close: () => {} },
+    { mode: "media" },
+  );
+  assert.deepEqual(modeCalls, ["control", "media"]);
+  assert.equal(mediaBin.length, 2);
+  assert.equal(ctrlBin.length, 0);
+
+  activeSink!.sendJson({ type: "visual_cue", kind: "tap", nx: 0.5, ny: 0.5 });
+  assert.equal(ctrlJson.at(-1)?.type, "visual_cue");
+
+  await detachMedia();
+  assert.deepEqual(modeCalls, ["control", "media", "control"]);
+  await detachCtrl();
+  await hub.dispose();
 });

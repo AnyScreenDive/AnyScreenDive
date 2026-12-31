@@ -7,6 +7,7 @@ import path from "node:path";
 import { execa } from "execa";
 import { abortableDelay } from "./cdp-targets.ts";
 import { terminateChildTreeAsync, type ManagedSubprocess } from "./process-safety.ts";
+import { ensureSelkiesBinary } from "./selkies-runtime.ts";
 
 export interface SelkiesWaylandHandle {
   readonly port: number;
@@ -15,7 +16,105 @@ export interface SelkiesWaylandHandle {
   readonly waylandDisplay: string;
   readonly pid: number;
   readonly proc: ManagedSubprocess;
+  resize(width: number, height: number): Promise<boolean>;
   stop(): Promise<void>;
+}
+
+/** Single-flight JPEG capture loop feeding OSP frames ONLY when non-control viewers demand them. */
+export class SelkiesFramePump {
+  private running = false;
+  private capturing = false;
+  private dirty = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly intervalMs: number;
+  private readonly capture: () => Promise<{ buf: Uint8Array; width: number; height: number } | null>;
+  private readonly onSession: () => void;
+  private readonly onFrame: (buf: Uint8Array, dims: { width: number; height: number }) => void;
+
+  constructor(opts: {
+    readonly intervalMs?: number;
+    readonly capture: () => Promise<{ buf: Uint8Array; width: number; height: number } | null>;
+    readonly onSession: () => void;
+    readonly onFrame: (buf: Uint8Array, dims: { width: number; height: number }) => void;
+  }) {
+    this.intervalMs = Math.max(80, opts.intervalMs ?? 220);
+    this.capture = opts.capture;
+    this.onSession = opts.onSession;
+    this.onFrame = opts.onFrame;
+  }
+
+  get isRunning(): boolean { return this.running; }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.onSession();
+    void this.tick();
+  }
+
+  triggerNow(): void {
+    if (!this.running) return;
+    if (this.capturing) {
+      this.dirty = true;
+      return;
+    }
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    void this.tick();
+  }
+
+  stop(): void {
+    this.running = false;
+    this.dirty = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private async tick(): Promise<void> {
+    if (!this.running || this.capturing) return;
+    this.capturing = true;
+    this.dirty = false;
+    try {
+      const frame = await this.capture();
+      if (this.running && frame) this.onFrame(frame.buf, { width: frame.width, height: frame.height });
+    } catch {
+      // Transient CDP screenshot errors retry on the next interval.
+    } finally {
+      this.capturing = false;
+      if (this.running) {
+        if (this.dirty) {
+          this.dirty = false;
+          void this.tick();
+        } else {
+          this.timer = setTimeout(() => {
+            this.timer = null;
+            void this.tick();
+          }, this.intervalMs);
+          this.timer.unref?.();
+        }
+      }
+    }
+  }
+}
+
+async function runSelkiesResize(
+  binaryPath: string | undefined,
+  xdgRuntimeDir: string,
+  waylandDisplay: string,
+  width: number,
+  height: number,
+): Promise<boolean> {
+  if (!binaryPath) return false;
+  const res = await execa(binaryPath, ["resize", `${Math.round(width)}x${Math.round(height)}`], {
+    env: { ...buildSelkiesEnv(xdgRuntimeDir), WAYLAND_DISPLAY: waylandDisplay },
+    reject: false,
+    timeout: 4_000,
+  });
+  return res.exitCode === 0;
 }
 
 export function buildSelkiesBasePath(deviceId: string): string {
@@ -102,15 +201,18 @@ export function createReattachedSelkiesHandle(opts: {
   readonly pid?: number;
   readonly xdgRuntimeDir: string;
   readonly waylandDisplay?: string;
+  readonly binaryPath?: string;
 }): SelkiesWaylandHandle {
   const pid = opts.pid ?? 0;
+  const waylandDisplay = opts.waylandDisplay ?? "wayland-1";
   return {
     port: opts.port,
     basePath: buildSelkiesBasePath(opts.deviceId),
     xdgRuntimeDir: opts.xdgRuntimeDir,
-    waylandDisplay: opts.waylandDisplay ?? "wayland-1",
+    waylandDisplay,
     pid,
     proc: { pid, exitCode: null, signalCode: null, kill: () => false },
+    resize: (w, h) => runSelkiesResize(opts.binaryPath, opts.xdgRuntimeDir, waylandDisplay, w, h),
     stop: async () => {
       if (pid > 1) {
         try { process.kill(pid, "SIGTERM"); } catch {}
@@ -147,8 +249,6 @@ async function probeSelkiesHttp(port: number, basePath: string): Promise<boolean
     return false;
   }
 }
-
-import { ensureSelkiesBinary } from "./selkies-runtime.ts";
 
 export async function tryStartSelkiesWayland(opts: {
   readonly pluginDataDir: string;
@@ -238,7 +338,16 @@ export async function spawnSelkiesWayland(opts: {
     }
     if (existsSync(waylandSocket) && (await probeSelkiesHttp(port, basePath))) {
       opts.logger.info(`Started Selkies Wayland for ${opts.deviceId} on 127.0.0.1:${port}${basePath}/ (${waylandDisplay})`);
-      return { port, basePath, xdgRuntimeDir, waylandDisplay, pid: proc.pid ?? 0, proc, stop };
+      return {
+        port,
+        basePath,
+        xdgRuntimeDir,
+        waylandDisplay,
+        pid: proc.pid ?? 0,
+        proc,
+        resize: (w, h) => runSelkiesResize(opts.binaryPath, xdgRuntimeDir, waylandDisplay, w, h),
+        stop,
+      };
     }
     await abortableDelay(100, opts.signal);
   }

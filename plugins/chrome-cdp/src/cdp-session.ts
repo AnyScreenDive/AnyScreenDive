@@ -47,9 +47,11 @@ import {
   type ManagedChromeRuntime,
   type ManagedSubprocess,
 } from "./process-safety.ts";
+import { resolveCachedOrEnvSelkiesBinary } from "./selkies-runtime.ts";
 import {
   buildSelkiesBasePath,
   createReattachedSelkiesHandle,
+  SelkiesFramePump,
   tryStartSelkiesWayland,
   type SelkiesWaylandHandle,
 } from "./selkies-session.ts";
@@ -128,6 +130,7 @@ export class ChromeCdpSession {
   private readonly pluginDataDir?: string;
   private backend: ChromeStreamBackend;
   private selkies: SelkiesWaylandHandle | null = null;
+  private readonly selkiesPump: SelkiesFramePump;
   private cachedFrame: CachedFrame | null = null;
   private lastInputAtMs = 0;
   private tabs: ChromeTabInfo[] = [];
@@ -162,6 +165,21 @@ export class ChromeCdpSession {
     const target = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
     this.frameWidth = this.streamWidth = target.maxWidth;
     this.frameHeight = this.streamHeight = target.maxHeight;
+    this.selkiesPump = new SelkiesFramePump({
+      onSession: () => this.broadcastBinary(encodeSessionPacket(this.viewportWidth, this.viewportHeight, false)),
+      onFrame: (buf, dims) => this.publishJpeg(buf, dims),
+      capture: async () => {
+        const a = this.getAttached();
+        if (!a || this.backend !== "selkies") return null;
+        return runCdpCaptureScreenshot({ client: a.client, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight, frameWidth: this.viewportWidth, frameHeight: this.viewportHeight, deviceScaleFactor: 1, quality: 72 });
+      },
+    });
+  }
+
+  setStreamMode(mode: "media" | "control"): void {
+    if (this.backend !== "selkies") return;
+    if (mode === "media") this.selkiesPump.start();
+    else this.selkiesPump.stop();
   }
 
   get streamBackend(): ChromeStreamBackend { return this.backend; }
@@ -202,34 +220,20 @@ export class ChromeCdpSession {
     if (this.state.phase === "connecting") return this.state.promise;
     let resolveStart!: () => void;
     let rejectStart!: (err: unknown) => void;
-    const startPromise = new Promise<void>((resolve, reject) => {
-      resolveStart = resolve;
-      rejectStart = reject;
-    });
+    const startPromise = new Promise<void>((resolve, reject) => { resolveStart = resolve; rejectStart = reject; });
     this.state = beginConnecting(this.state, startPromise);
     void this.lifecycleQueue.add(() => this.startInternal(timeoutMs)).then(resolveStart, rejectStart);
-    try {
-      await startPromise;
-    } catch (err) {
-      if (this.state.phase === "connecting" && this.state.promise === startPromise) {
-        this.state = releaseToIdle(this.state);
-      }
+    try { await startPromise; } catch (err) {
+      if (this.state.phase === "connecting" && this.state.promise === startPromise) this.state = releaseToIdle(this.state);
       throw err;
     }
   }
 
-  private isStartCancelled(): boolean {
-    return this.abortController.signal.aborted || this.state.phase !== "connecting";
-  }
-
+  private isStartCancelled(): boolean { return this.abortController.signal.aborted || this.state.phase !== "connecting"; }
   private async cleanupOwnedLaunch(procHandle: ChromeProcess, clearRuntime: boolean): Promise<void> {
-    if (procHandle.ownership === "owned") {
-      await this.terminateProcess(procHandle, 1_500);
-      await this.stopSelkies();
-    }
+    if (procHandle.ownership === "owned") { await this.terminateProcess(procHandle, 1_500); await this.stopSelkies(); }
     if (clearRuntime) await this.writeRuntime(null).catch(() => {});
   }
-
   private async stopSelkies(): Promise<void> {
     const sk = this.selkies;
     if (!sk) return;
@@ -251,11 +255,9 @@ export class ChromeCdpSession {
       this.logger.info(`Re-attaching to live Chrome ${this.record.id} (pid=${persisted.pid}, port=${persisted.cdpPort})`);
       if (persisted.selkiesPort && persisted.xdgRuntimeDir && existsSync(persisted.xdgRuntimeDir)) {
         this.selkies = createReattachedSelkiesHandle({
-          deviceId: this.record.id,
-          port: persisted.selkiesPort,
-          pid: persisted.selkiesPid,
-          xdgRuntimeDir: persisted.xdgRuntimeDir,
-          waylandDisplay: persisted.waylandDisplay,
+          deviceId: this.record.id, port: persisted.selkiesPort, pid: persisted.selkiesPid,
+          xdgRuntimeDir: persisted.xdgRuntimeDir, waylandDisplay: persisted.waylandDisplay,
+          binaryPath: this.pluginDataDir ? (resolveCachedOrEnvSelkiesBinary(this.pluginDataDir) ?? undefined) : undefined,
         });
         this.setBackend("selkies");
       } else if (this.backend === "selkies") {
@@ -332,15 +334,7 @@ export class ChromeCdpSession {
       reject: false,
       cleanup: false,
       ...(useWayland && this.selkies
-        ? {
-            env: {
-              ...process.env,
-              XDG_RUNTIME_DIR: this.selkies.xdgRuntimeDir,
-              WAYLAND_DISPLAY: this.selkies.waylandDisplay,
-              XCURSOR_THEME: "Adwaita",
-              XCURSOR_SIZE: "48",
-            },
-          }
+        ? { env: { ...process.env, XDG_RUNTIME_DIR: this.selkies.xdgRuntimeDir, WAYLAND_DISPLAY: this.selkies.waylandDisplay, XCURSOR_THEME: "Adwaita", XCURSOR_SIZE: "48" } }
         : {}),
     });
     const sub: ManagedSubprocess = proc;
@@ -724,6 +718,10 @@ export class ChromeCdpSession {
     const prevStreamH = this.streamHeight;
     const clamped = clampViewportSize(width, height);
     const target = computeScreencastSize(clamped.width, clamped.height, this.deviceScaleFactor);
+    if (this.backend === "selkies" && this.selkies) {
+      const ok = await this.selkies.resize(clamped.width, clamped.height).catch(() => false);
+      if (!ok) this.logger.warn(`Selkies resize ${clamped.width}x${clamped.height} returned non-zero for ${this.record.id}`);
+    }
     await applyChromeViewport(attached.client, clamped.width, clamped.height, this.deviceScaleFactor, this.backend === "selkies");
     if (!this.isCurrentClient(attached.client)) return;
     this.viewportWidth = clamped.width;
@@ -731,26 +729,24 @@ export class ChromeCdpSession {
     this.frameWidth = this.streamWidth = target.maxWidth;
     this.frameHeight = this.streamHeight = target.maxHeight;
     this.generation += 1;
-    const guard =
-      this.backend === "screencast" && (prevStreamW !== target.maxWidth || prevStreamH !== target.maxHeight)
-        ? { prevWidth: prevStreamW, prevHeight: prevStreamH, expiresAtMs: Date.now() + 1_500 }
-        : null;
+    const guard = this.backend === "screencast" && (prevStreamW !== target.maxWidth || prevStreamH !== target.maxHeight) ? { prevWidth: prevStreamW, prevHeight: prevStreamH, expiresAtMs: Date.now() + 1_500 } : null;
     this.state = patchAttached(this.state, { pendingResizeGuard: guard });
     this.cachedFrame = null;
     const wasRunning = this.state.phase === "attached" && this.state.screencast === "running";
     if (wasRunning) await this.stopScreencast();
     this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl, navigationState: "idle" });
-    if (this.backend !== "selkies") {
+    if (this.backend === "selkies") {
+      if (this.selkiesPump.isRunning) {
+        this.broadcastBinary(encodeSessionPacket(this.viewportWidth, this.viewportHeight, true));
+        this.selkiesPump.triggerNow();
+      }
+    } else {
       this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, true));
       if (wasRunning || this.subscribers.size > 0) {
         let restarted = false;
         let lastErr: unknown = null;
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          try {
-            await this.startScreencast();
-            restarted = true;
-            break;
-          } catch (err) {
+          try { await this.startScreencast(); restarted = true; break; } catch (err) {
             lastErr = err;
             if (attempt === 0) await abortableDelay(150, this.abortController.signal);
           }
@@ -760,9 +756,7 @@ export class ChromeCdpSession {
           this.logger.error(msg);
           const failedSubs = [...this.subscribers];
           this.subscribers.clear();
-          for (const sub of failedSubs) {
-            try { sub.onError?.(1011, msg); } catch {}
-          }
+          for (const sub of failedSubs) { try { sub.onError?.(1011, msg); } catch {} }
         }
       }
     }
@@ -770,7 +764,11 @@ export class ChromeCdpSession {
   }
 
   async requestKeyframe(refresh = false): Promise<void> {
-    if (!this.isReady || this.backend === "selkies") return;
+    if (!this.isReady) return;
+    if (this.backend === "selkies") {
+      if (this.selkiesPump.isRunning) this.selkiesPump.triggerNow();
+      return;
+    }
     if (!refresh && this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) {
       this.publishJpeg(this.cachedFrame.buf, this.cachedFrame);
       return;
@@ -806,25 +804,10 @@ export class ChromeCdpSession {
       return buildResponse(this.cachedFrame);
     }
     try {
-      const shot = await runCdpCaptureScreenshot({
-        client: attached.client,
-        viewportWidth: this.viewportWidth,
-        viewportHeight: this.viewportHeight,
-        frameWidth: this.frameWidth,
-        frameHeight: this.frameHeight,
-        deviceScaleFactor: this.deviceScaleFactor,
-        quality: this.quality,
-      });
-      const frame: CachedFrame = {
-        buf: shot.buf,
-        atMs: shot.atMs,
-        width: shot.width,
-        height: shot.height,
-        generation: this.generation,
-        url: this.currentUrl,
-      };
+      const res = await runCdpCaptureScreenshot({ client: attached.client, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight, frameWidth: this.frameWidth, frameHeight: this.frameHeight, deviceScaleFactor: this.deviceScaleFactor, quality: this.quality });
+      const frame: CachedFrame = { buf: res.buf, atMs: res.atMs, width: res.width, height: res.height, generation: this.generation, url: this.currentUrl };
       if (frame.width === this.frameWidth && frame.height === this.frameHeight) this.cachedFrame = frame;
-      return buildResponse(frame, shot.dataBase64);
+      return buildResponse(frame, res.dataBase64);
     } catch (err) {
       if (this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) {
         this.logger.warn(`captureScreenshot fell back to cached frame for ${this.record.id}: ${String(err)}`);
@@ -860,6 +843,7 @@ export class ChromeCdpSession {
       ) {
         this.lastInputAtMs = Date.now();
         if (this.cachedFrame) this.cachedFrame.atMs = 0;
+        if (this.backend === "selkies") this.selkiesPump.triggerNow();
       }
     }
     return { ok: true, generation: parseGenerationId(this.generation) };
@@ -876,17 +860,8 @@ export class ChromeCdpSession {
     const targetUrl = normalizeBrowserUrl(rawUrl) || this.currentUrl;
     this.cachedFrame = null;
     if (targetUrl === "about:blank") this.network.clearAll();
-    const res = await runCdpNavigate({
-      client: attached.client,
-      targetUrl,
-      reload,
-      waitCommit: this.waitForNavCommit(this.generation, 15_000, signal),
-      signal,
-      isCurrentClient: () => this.isCurrentClient(attached.client),
-      onState: (navigationState, extra) =>
-        this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl, navigationState, ...extra }),
-      onCommit: (url) => this.applyUrl(url),
-    });
+    const opts2 = { client: attached.client, targetUrl, reload, waitCommit: this.waitForNavCommit(this.generation, 15_000, signal), signal, isCurrentClient: () => this.isCurrentClient(attached.client), onState: (navigationState: "loading" | "idle" | "failed", extra?: { navigatingUrl?: string; navigationError?: string }) => this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl, navigationState, ...extra }), onCommit: (url: string) => this.applyUrl(url) };
+    const res = await runCdpNavigate(opts2);
     return res.committed ? res : { ...res, url: this.currentUrl };
   }
 
@@ -972,6 +947,7 @@ export class ChromeCdpSession {
     this.state = nextState;
     try {
       this.abortController.abort();
+      this.selkiesPump.stop();
       for (const w of [...this.navWaiters]) { this.navWaiters.delete(w); w.resolve(null); }
       if (clientToFlush && processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
         await withCdpTimeout(clientToFlush.Browser.close(), 1_500, "Browser.close").catch(() => {});

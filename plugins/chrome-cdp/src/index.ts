@@ -150,7 +150,7 @@ function toDeviceDto(
     deletable: true,
     capabilities: {
       platform: "web",
-      codecs: activeBackend === "selkies" ? ["h264", "jpeg"] : ["jpeg"],
+      codecs: ["jpeg"],
       inputs: ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys", "resize"],
       nativeWidth: dims.maxWidth,
       nativeHeight: dims.maxHeight,
@@ -459,6 +459,10 @@ export const createPlugin = async (
           }
         },
         async handleControl(message) {
+          if (message.type === "set_stream_mode" && (message.mode === "media" || message.mode === "control")) {
+            session.setStreamMode(message.mode);
+            return;
+          }
           if (message.type === "request_keyframe") await session.requestKeyframe();
         },
         async requestKeyframe() {
