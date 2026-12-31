@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import fs, { existsSync } from "node:fs";
 import type { Server as HttpServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Server as NetServer } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAdaptorServer } from "@hono/node-server";
+import { createAdaptorServer, getRequestListener } from "@hono/node-server";
 import type { Hono } from "hono";
+import { Agent, fetch as undiciFetch } from "undici";
 import {
   APP_CONTROL_TOKEN_HEADER,
   toIsoTimestampUtc,
@@ -28,18 +29,41 @@ import { detectRuntimes } from "../config/runtimes.ts";
 import { SettingsStore } from "../config/settings.ts";
 import { PluginRegistry } from "../plugins/registry.ts";
 import { createConsoleLogger, formatLoopbackHost, isLoopbackHostname, type CoreLogger } from "../shared/utils.ts";
+import type { AcmeDnsProvider } from "./acme.ts";
 import { createCoreApp, type CoreExtensionContext, type CoreExtensionHooks, type CoreStaticDirs } from "./app.ts";
 import { AuthCookieManager } from "./auth-cookie.ts";
 import { probeProcessStartToken } from "./child-registry.ts";
 import { acquireCoreLock } from "./instance-lock.ts";
 import { CoreRuntime } from "./runtime-wiring.ts";
 import { EventLoopMonitor, IdleWatchdog } from "./sleep-watchdog.ts";
+import {
+  collectLocalLanIps,
+  createMultiplexedTlsServer,
+  resolveTlsMode,
+  resolveTlsRuntime,
+  type TlsMode,
+  type TlsTier,
+} from "./tls.ts";
 import { CoreWsHub, type CustomWsUpgradeHandler } from "./ws-hub.ts";
 
 export interface StartCoreServerOptions {
   readonly port?: number;
   readonly bindHost?: string;
+  readonly remote?: boolean;
+  readonly tlsMode?: TlsMode;
+  readonly tlsCertPath?: string;
+  readonly tlsKeyPath?: string;
+  readonly publicHost?: string;
+  readonly allowedHosts?: readonly string[];
+  readonly allowInsecureHttp?: boolean;
   readonly allowInsecureRemoteBind?: boolean;
+  readonly domain?: string;
+  readonly acmeDirectory?: string;
+  readonly acmeEmail?: string;
+  readonly acmeHttpPort?: number;
+  readonly acmeIp?: string;
+  readonly acmeDnsProvider?: AcmeDnsProvider;
+  readonly acmeDnsHook?: string;
   readonly secureCookie?: boolean;
   readonly token?: string;
   readonly channel?: BuildChannel;
@@ -63,10 +87,14 @@ export interface StartCoreServerOptions {
 }
 
 export interface CoreServerHandle {
-  readonly server: HttpServer;
+  readonly server: HttpServer | NetServer;
   readonly app: Hono;
   readonly port: number;
   readonly bindHost: string;
+  readonly protocol: "http" | "https";
+  readonly tlsTier: TlsTier;
+  readonly caCertPath: string | null;
+  readonly publicUrls: string[];
   readonly baseUrl: string;
   readonly token: string;
   readonly paths: CorePaths;
@@ -81,6 +109,36 @@ export interface CoreServerHandle {
 const SHUTDOWN_HARD_DEADLINE_MS = 10_000;
 const LOCK_HANDOVER_WAIT_MS = 10_000;
 
+function formatUrlHost(host: string): string {
+  const clean = host.trim().replace(/^\[|\]$/g, "");
+  return clean.includes(":") ? `[${clean}]` : clean;
+}
+
+function formatPortSuffix(protocol: "http" | "https", port: number): string {
+  if ((protocol === "https" && port === 443) || (protocol === "http" && port === 80)) return "";
+  return `:${port}`;
+}
+
+function buildPublicUrls(opts: {
+  bindHost: string;
+  port: number;
+  protocol: "http" | "https";
+  domain?: string;
+  publicHost?: string;
+}): string[] {
+  const suffix = formatPortSuffix(opts.protocol, opts.port);
+  const hosts = new Set<string>();
+  if (opts.domain?.trim()) hosts.add(formatUrlHost(opts.domain));
+  if (opts.publicHost?.trim()) hosts.add(formatUrlHost(opts.publicHost));
+  if (opts.bindHost === "0.0.0.0" || opts.bindHost === "::") {
+    for (const ip of collectLocalLanIps()) hosts.add(formatUrlHost(ip));
+    hosts.add("127.0.0.1");
+  } else {
+    hosts.add(formatLoopbackHost(opts.bindHost));
+  }
+  return [...hosts].map((h) => `${opts.protocol}://${h}${suffix}`);
+}
+
 async function requestLockOwnerShutdown(
   appControlFile: string,
   ownerPid: number,
@@ -89,18 +147,28 @@ async function requestLockOwnerShutdown(
   const info = await readAppControl(appControlFile);
   if (!info || info.pid !== ownerPid) return false;
   const host = formatLoopbackHost(info.bindHost);
-  const url = `http://${host}:${info.port}/api/v1/core/shutdown`;
+  const protocol = info.protocol === "https" ? "https" : "http";
+  const url = `${protocol}://${host}:${info.port}/api/v1/core/shutdown`;
   logger.info(`Requesting graceful shutdown of existing Core (pid=${ownerPid}, port=${info.port}) for lock handover`);
-  await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${info.token}`,
-      [APP_CONTROL_TOKEN_HEADER]: info.token,
-      "Content-Type": "application/json",
-    },
-    body: "{}",
-    signal: AbortSignal.timeout(3_000),
-  }).catch(() => null);
+  let dispatcher: Agent | undefined;
+  try {
+    if (protocol === "https" && info.caCertPath && existsSync(info.caCertPath)) {
+      dispatcher = new Agent({ connect: { ca: fs.readFileSync(info.caCertPath) } });
+    }
+    await undiciFetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${info.token}`,
+        [APP_CONTROL_TOKEN_HEADER]: info.token,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+      dispatcher,
+      signal: AbortSignal.timeout(3_000),
+    }).catch(() => null);
+  } finally {
+    await dispatcher?.close().catch(() => {});
+  }
 
   const deadline = Date.now() + LOCK_HANDOVER_WAIT_MS;
   while (Date.now() < deadline) {
@@ -143,24 +211,27 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   const bundled = readBundledCoreVersion(repoRoot);
   const coreVersion = options.coreVersion ?? bundled.version;
   const coreBuild = options.coreBuild ?? bundled.build;
-  const bindHost = options.bindHost?.trim() || "127.0.0.1";
+  const bindHost = options.bindHost?.trim() || (options.remote ? "0.0.0.0" : "127.0.0.1");
   const preferredPort = options.port ?? identity.port;
   const token = options.token ?? randomBytes(32).toString("hex");
   const shouldWriteControl = options.writeAppControl ?? true;
   const shouldLock = options.acquireLock ?? shouldWriteControl;
   const logger = options.logger ?? createConsoleLogger("core");
-  const allowRemote =
+  const tlsMode = resolveTlsMode(bindHost, options.tlsMode, options.remote === true);
+  const allowInsecureHttp =
+    options.allowInsecureHttp === true ||
     options.allowInsecureRemoteBind === true ||
+    process.env.ANYSCREENDIVE_ALLOW_INSECURE_HTTP === "1" ||
     process.env.ANYSCREENDIVE_ALLOW_REMOTE_BIND === "1";
-  if (!isLoopbackHostname(bindHost)) {
-    if (!allowRemote) {
+  if (!isLoopbackHostname(bindHost) && tlsMode === "off") {
+    if (!allowInsecureHttp) {
       throw new Error(
-        `Refusing to bind Core to non-loopback host '${bindHost}'. ` +
-          "Set allowInsecureRemoteBind: true or ANYSCREENDIVE_ALLOW_REMOTE_BIND=1 behind a TLS reverse proxy.",
+        `Refusing to expose plaintext HTTP on non-loopback host '${bindHost}'. ` +
+          "Use --tls auto (default for remote binds), or set allowInsecureHttp: true / ANYSCREENDIVE_ALLOW_INSECURE_HTTP=1 behind a TLS reverse proxy.",
       );
     }
     logger.warn(
-      `WARNING: Binding Core to non-loopback host '${bindHost}' exposes the control plane over the network; terminate TLS externally.`,
+      `WARNING: Binding Core to non-loopback host '${bindHost}' with plaintext HTTP; terminate TLS externally.`,
     );
   }
 
@@ -184,14 +255,42 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     }
   }
 
+  const tlsRuntime = await resolveTlsRuntime({
+    configDir: paths.configRoot,
+    tlsMode,
+    tlsCertPath: options.tlsCertPath,
+    tlsKeyPath: options.tlsKeyPath,
+    publicHost: options.publicHost,
+    allowedHosts: options.allowedHosts,
+    domain: options.domain,
+    acmeDirectory: options.acmeDirectory,
+    acmeEmail: options.acmeEmail,
+    acmeHttpPort: options.acmeHttpPort,
+    acmeIp: options.acmeIp,
+    acmeDnsProvider: options.acmeDnsProvider,
+    acmeDnsHook: options.acmeDnsHook,
+    logger,
+  });
+  const protocol: "http" | "https" = tlsRuntime.enabled ? "https" : "http";
+  const isWildcardBind = bindHost === "0.0.0.0" || bindHost === "::";
+  const combinedExtraHosts = [
+    ...(options.extraAllowedHosts ?? []),
+    ...(options.allowedHosts ?? []),
+    ...(options.publicHost ? [options.publicHost] : []),
+    ...(options.domain ? [options.domain] : []),
+    ...(options.acmeIp ? [options.acmeIp] : []),
+  ];
+
   const settingsStore = new SettingsStore(paths.settingsFile);
   const authManager = new AuthCookieManager({
     token,
     bindHost,
     port: preferredPort,
     appName: identity.appName,
-    secureCookie: options.secureCookie,
-    extraAllowedHosts: options.extraAllowedHosts,
+    secureCookie: options.secureCookie ?? tlsRuntime.enabled,
+    ticketTtlMs: tlsRuntime.enabled ? 300_000 : undefined,
+    includeLanIps: tlsRuntime.enabled || isWildcardBind,
+    extraAllowedHosts: combinedExtraHosts,
     extraAllowedOrigins: options.extraAllowedOrigins,
   });
   const compatTokenHeader =
@@ -222,6 +321,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     coreVersion,
     coreBuild,
     token,
+    protocol,
+    caCertPath: tlsRuntime.caCertPath ?? undefined,
     settingsStore,
     hostEnv: process.env,
     wsHub,
@@ -249,17 +350,30 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     chatMediaDir: paths.chatMediaDir,
   };
 
-  const buildEndpointInfo = (): CoreEndpointInfo => ({
-    pid: process.pid,
-    port: boundPort,
-    bindHost,
-    token,
-    channel,
-    version: coreVersion,
-    coreVersion,
-    coreBuild,
-    startedAt: toIsoTimestampUtc(startedAtMs),
-  });
+  const buildEndpointInfo = (): CoreEndpointInfo => {
+    const publicUrls = buildPublicUrls({
+      bindHost,
+      port: boundPort,
+      protocol,
+      domain: options.domain,
+      publicHost: options.publicHost,
+    });
+    return {
+      pid: process.pid,
+      port: boundPort,
+      bindHost,
+      protocol,
+      tlsTier: tlsRuntime.tier,
+      ...(tlsRuntime.caCertPath ? { caCertPath: tlsRuntime.caCertPath } : {}),
+      publicUrls,
+      token,
+      channel,
+      version: coreVersion,
+      coreVersion,
+      coreBuild,
+      startedAt: toIsoTimestampUtc(startedAtMs),
+    };
+  };
 
   const extContext: CoreExtensionContext = Object.freeze({
     paths,
@@ -296,6 +410,13 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
       getPiLoaded: () => runtime.sessionRegistry.size > 0,
       isPluginsReady: () => pluginsReady,
       isShuttingDown: () => shuttingDown,
+      getTlsCaCertPem: () => tlsRuntime.caCertPem,
+      getTlsStatus: () => ({
+        tlsEnabled: tlsRuntime.enabled,
+        tlsTier: tlsRuntime.tier,
+        caAvailable: Boolean(tlsRuntime.caCertPem),
+        caCertUrl: tlsRuntime.caCertPem ? "/tls/ca.crt" : null,
+      }),
       onActivity: () => idleWatchdog.touchActivity(),
       onRequestShutdown: () => {
         void stop();
@@ -305,11 +426,26 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     options.extHooks,
   );
 
-  const server = createAdaptorServer({ fetch: app.fetch }) as HttpServer;
-  wsHub.attach(server);
+  let httpServer: HttpServer | null = null;
+  let muxServer: ReturnType<typeof createMultiplexedTlsServer> | null = null;
   try {
-    boundPort = await listenServer(server, preferredPort, bindHost);
+    if (tlsRuntime.enabled && tlsRuntime.certPem && tlsRuntime.keyPem) {
+      muxServer = createMultiplexedTlsServer({
+        certPem: tlsRuntime.certPem,
+        keyPem: tlsRuntime.keyPem,
+        getSecureContext: () => tlsRuntime.getSecureContext(),
+        requestHandler: getRequestListener(app.fetch),
+        wsHub,
+        isAllowedHost: (host) => authManager.isAllowedHost(host),
+      });
+      boundPort = await muxServer.listen(preferredPort, bindHost);
+    } else {
+      httpServer = createAdaptorServer({ fetch: app.fetch }) as HttpServer;
+      wsHub.attach(httpServer);
+      boundPort = await listenServer(httpServer, preferredPort, bindHost);
+    }
   } catch (err) {
+    tlsRuntime.dispose();
     eventLoopMonitor.stop();
     wsHub.closeAll();
     if (lockHandle?.ok) await lockHandle.handle.release();
@@ -319,11 +455,22 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
 
   const selfProbe = await probeProcessStartToken(process.pid);
   const selfStartToken = selfProbe.status === "alive" ? selfProbe.startToken : undefined;
-  const baseUrl = `http://${formatLoopbackHost(bindHost)}:${boundPort}`;
+  const publicUrls = buildPublicUrls({
+    bindHost,
+    port: boundPort,
+    protocol,
+    domain: options.domain,
+    publicHost: options.publicHost,
+  });
+  const baseUrl = publicUrls[0] ?? `${protocol}://${formatLoopbackHost(bindHost)}:${boundPort}`;
   let endpointInfo: CoreEndpointInfo = {
     pid: process.pid,
     port: boundPort,
     bindHost,
+    protocol,
+    tlsTier: tlsRuntime.tier,
+    ...(tlsRuntime.caCertPath ? { caCertPath: tlsRuntime.caCertPath } : {}),
+    publicUrls,
     token,
     channel,
     version: coreVersion,
@@ -364,17 +511,23 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
         await Promise.resolve(options.extHooks?.onStop?.()).catch(() => {});
         await runtime[Symbol.asyncDispose]();
         wsHub.closeAll();
-        await new Promise<void>((resolve) => {
-          const drainTimer = setTimeout(() => {
-            server.closeAllConnections?.();
-          }, 500);
-          drainTimer.unref?.();
-          server.close(() => {
-            clearTimeout(drainTimer);
-            resolve();
+        tlsRuntime.dispose();
+        if (muxServer) {
+          await muxServer.close();
+        } else if (httpServer) {
+          const srv = httpServer;
+          await new Promise<void>((resolve) => {
+            const drainTimer = setTimeout(() => {
+              srv.closeAllConnections?.();
+            }, 500);
+            drainTimer.unref?.();
+            srv.close(() => {
+              clearTimeout(drainTimer);
+              resolve();
+            });
+            srv.closeIdleConnections?.();
           });
-          server.closeIdleConnections?.();
-        });
+        }
         if (shouldWriteControl) {
           await removeAppControlIfOwned(paths.appControlFile, process.pid, selfStartToken).catch(() => {});
         }
@@ -390,10 +543,14 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   };
 
   return {
-    server,
+    server: muxServer ? muxServer.rawServer : httpServer!,
     app,
     port: boundPort,
     bindHost,
+    protocol,
+    tlsTier: tlsRuntime.tier,
+    caCertPath: tlsRuntime.caCertPath,
+    publicUrls,
     baseUrl,
     token,
     paths,
@@ -403,6 +560,39 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     pluginRegistry: runtime.pluginRegistry,
     runtime,
     stop,
+  };
+}
+
+export function readEnvTlsOptions(options: StartCoreServerOptions): StartCoreServerOptions {
+  const env = process.env;
+  const rawMode = options.tlsMode ?? (env.ANYSCREENDIVE_TLS_MODE?.trim().toLowerCase() as TlsMode | undefined);
+  const tlsMode = rawMode === "auto" || rawMode === "custom" || rawMode === "off" ? rawMode : undefined;
+  const rawHosts = env.ANYSCREENDIVE_ALLOWED_HOSTS?.split(",").map((s) => s.trim()).filter(Boolean);
+  const rawHttpPort = env.ANYSCREENDIVE_ACME_HTTP_PORT?.trim();
+  const parsedHttpPort = rawHttpPort ? Number.parseInt(rawHttpPort, 10) : undefined;
+  const rawDns = env.ANYSCREENDIVE_ACME_DNS_PROVIDER?.trim().toLowerCase();
+  const acmeDnsProvider = options.acmeDnsProvider ?? (rawDns === "cloudflare" ? "cloudflare" : undefined);
+  return {
+    ...options,
+    remote: options.remote ?? env.ANYSCREENDIVE_REMOTE === "1",
+    bindHost: options.bindHost ?? (env.ANYSCREENDIVE_BIND_HOST?.trim() || undefined),
+    tlsMode,
+    tlsCertPath: options.tlsCertPath ?? (env.ANYSCREENDIVE_TLS_CERT?.trim() || undefined),
+    tlsKeyPath: options.tlsKeyPath ?? (env.ANYSCREENDIVE_TLS_KEY?.trim() || undefined),
+    publicHost: options.publicHost ?? (env.ANYSCREENDIVE_PUBLIC_HOST?.trim() || undefined),
+    allowedHosts: options.allowedHosts ?? rawHosts,
+    allowInsecureHttp: options.allowInsecureHttp ?? env.ANYSCREENDIVE_ALLOW_INSECURE_HTTP === "1",
+    domain: options.domain ?? (env.ANYSCREENDIVE_DOMAIN?.trim() || undefined),
+    acmeDirectory: options.acmeDirectory ?? (env.ANYSCREENDIVE_ACME_DIRECTORY?.trim() || undefined),
+    acmeEmail: options.acmeEmail ?? (env.ANYSCREENDIVE_ACME_EMAIL?.trim() || undefined),
+    acmeHttpPort:
+      options.acmeHttpPort ??
+      (parsedHttpPort !== undefined && Number.isFinite(parsedHttpPort) && parsedHttpPort >= 0
+        ? parsedHttpPort
+        : undefined),
+    acmeIp: options.acmeIp ?? (env.ANYSCREENDIVE_ACME_IP?.trim() || undefined),
+    acmeDnsProvider,
+    acmeDnsHook: options.acmeDnsHook ?? (env.ANYSCREENDIVE_ACME_DNS_HOOK?.trim() || undefined),
   };
 }
 
@@ -442,20 +632,25 @@ export async function runStandaloneDaemon(options: StartCoreServerOptions = {}):
     process.on("SIGBREAK", onSignal);
   }
 
-  activeHandle = await startCoreServer(options);
+  activeHandle = await startCoreServer(readEnvTlsOptions(options));
   if (pendingShutdown) {
     beginShutdown(firstSignal);
     return;
   }
-  daemonLogger.info(`AnyScreenDive Core listening on ${activeHandle.baseUrl} (pid=${process.pid})`);
+  daemonLogger.info(
+    `AnyScreenDive Core listening on ${activeHandle.baseUrl} (pid=${process.pid}, tls=${activeHandle.tlsTier})`,
+  );
 }
 
 function isDirectEntry(): boolean {
   if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const base = path.basename(selfPath);
+  if (base !== "core.mjs" && base !== "index.ts") return false;
   try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(selfPath);
   } catch {
-    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+    return path.resolve(process.argv[1]) === path.resolve(selfPath);
   }
 }
 

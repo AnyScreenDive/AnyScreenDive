@@ -115,6 +115,14 @@ def _resolve_core_token(args: argparse.Namespace) -> str:
     return os.environ.get("ANYSCREENDIVE_CORE_TOKEN", "").strip()
 
 
+def _resolve_core_ca_cert(args: argparse.Namespace) -> str | None:
+    return (
+        str(getattr(args, "core_ca_cert", "") or "").strip()
+        or os.environ.get("ANYSCREENDIVE_CORE_CA_CERT", "").strip()
+        or None
+    )
+
+
 def _resolve_llm_api_key(args: argparse.Namespace) -> str | None:
     if key := str(getattr(args, "api_key", "") or "").strip():
         return key
@@ -202,6 +210,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     device: DeviceBackend
     toolkit: RemoteHttpToolkit | None = None
     core_token = _resolve_core_token(args)
+    core_ca_cert = _resolve_core_ca_cert(args)
     llm_api_key = _resolve_llm_api_key(args)
     llm_provider = _cr.resolve_llm_provider(getattr(args, "provider", None))
     reporter.add_secrets([s for s in (core_token, llm_api_key) if s])
@@ -211,6 +220,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             plugin_id=args.plugin_id,
             device_id=args.device_id,
             auth_token=core_token,
+            core_ca_cert=core_ca_cert,
             platform=platform if platform in ("android", "ios", "harmony", "macos", "desktop", "web") else None,
         )
         toolkit = RemoteHttpToolkit(
@@ -218,6 +228,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             plugin_id=args.plugin_id,
             device_id=args.device_id,
             auth_token=core_token,
+            core_ca_cert=core_ca_cert,
         )
     elif args.cdp_url:
         device = CdpWebDeviceBackend(args.cdp_url, initial_url=target_url)
@@ -341,6 +352,7 @@ async def _cmd_tool(args: argparse.Namespace) -> int:
         plugin_id=args.plugin_id,
         device_id=args.device_id,
         auth_token=_resolve_core_token(args),
+        core_ca_cert=_resolve_core_ca_cert(args),
     )
     try:
         await tk.fetch_manifest()
@@ -365,6 +377,7 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--device-id", default="")
     r.add_argument("--core-token", default="")
     r.add_argument("--core-token-env", default="")
+    r.add_argument("--core-ca-cert", default="")
     r.add_argument("--cdp-url", default="")
     r.add_argument("--serial", default="")
     r.add_argument("--platform", default="web")
@@ -400,6 +413,7 @@ def _build_parser() -> argparse.ArgumentParser:
     t.add_argument("--device-id", required=True)
     t.add_argument("--core-token", default="")
     t.add_argument("--core-token-env", default="")
+    t.add_argument("--core-ca-cert", default="")
     t.add_argument("name")
     t.add_argument("--args-json", default="{}")
 

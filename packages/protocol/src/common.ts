@@ -169,6 +169,9 @@ export const HttpUrlSchema = z
     }
   }, "Expected http:// or https:// URL");
 
+export const TlsTierSchema = z.enum(["custom", "acme", "tailscale", "local-ca", "off"]);
+export type TlsTier = z.infer<typeof TlsTierSchema>;
+
 export const CoreEndpointInfoSchema = z.object({
   pid: z.number().int().positive(),
   port: z.number().int().min(1).max(65535),
@@ -178,10 +181,29 @@ export const CoreEndpointInfoSchema = z.object({
   coreBuild: z.string().min(1),
   channel: BuildChannelSchema,
   bindHost: z.string().min(1).default("127.0.0.1"),
+  protocol: z.enum(["http", "https"]).optional(),
+  caCertPath: z.string().min(1).optional(),
+  publicUrls: z.array(z.string().min(1)).optional(),
+  tlsTier: TlsTierSchema.optional(),
   startToken: z.string().min(1).optional(),
   startedAt: IsoTimestampUtcSchema,
 });
 export type CoreEndpointInfo = z.infer<typeof CoreEndpointInfoSchema>;
+
+export const AuthSessionRequestSchema = z.object({
+  token: z.string().min(1),
+});
+export type AuthSessionRequest = z.infer<typeof AuthSessionRequestSchema>;
+
+export const AuthStatusResponseSchema = z.object({
+  ok: z.literal(true),
+  authenticated: z.boolean(),
+  tlsEnabled: z.boolean(),
+  tlsTier: TlsTierSchema,
+  caAvailable: z.boolean(),
+  caCertUrl: z.string().nullable(),
+});
+export type AuthStatusResponse = z.infer<typeof AuthStatusResponseSchema>;
 
 export const EventLoopDelayStatsSchema = z.object({
   min: z.number().nonnegative(),

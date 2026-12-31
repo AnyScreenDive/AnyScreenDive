@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
+from skydive_ext.devices.osp_device import build_core_ssl_context
 from skydive_ext.devices.protocol import DeviceBackend
 from skydive_ext.engine.credentials import resolve_http_proxy, sanitize_no_proxy
 from skydive_ext.tools.protocol import ToolkitSpec, ToolResult, ToolSpec, clamp_tool_timeout_ms
@@ -95,6 +96,7 @@ class RemoteHttpToolkit:
         plugin_id: str,
         device_id: str,
         auth_token: str = "",
+        core_ca_cert: str | None = None,
         app_id: str = "osp-remote",
         supported_packages: tuple[str, ...] = ("*",),
         toolkits: Sequence[ToolkitSpec] = (),
@@ -106,6 +108,7 @@ class RemoteHttpToolkit:
         self.plugin_id = plugin_id
         self.device_id = device_id
         self._auth_token = auth_token.strip()
+        ssl_ctx = build_core_ssl_context(self.base_url, core_ca_cert)
         self.app_id = app_id
         self.supported_packages = supported_packages
         self._on_ledger_entries = on_ledger_entries
@@ -117,6 +120,7 @@ class RemoteHttpToolkit:
             trust_env=False,
             proxy=resolve_http_proxy(self.base_url),
             timeout=httpx.Timeout(35.0, connect=5.0),
+            verify=ssl_ctx if ssl_ctx is not None else True,
         )
 
     def _headers(self) -> dict[str, str]:

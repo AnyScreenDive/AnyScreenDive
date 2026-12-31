@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import os from "node:os";
 import { parse as parseCookies, serialize as serializeCookie } from "hono/utils/cookie";
 import { LRUCache } from "lru-cache";
 import {
@@ -9,6 +10,7 @@ import {
   toIsoTimestampUtc,
   type IsoTimestampUtc,
 } from "@anyscreendive/protocol";
+import { collectLocalLanIps } from "./tls.ts";
 
 export interface AuthCookieManagerOptions {
   readonly token: string;
@@ -19,6 +21,7 @@ export interface AuthCookieManagerOptions {
   readonly extraAllowedOrigins?: readonly string[];
   readonly secureCookie?: boolean;
   readonly ticketTtlMs?: number;
+  readonly includeLanIps?: boolean;
 }
 
 export interface BootstrapTicket {
@@ -56,8 +59,16 @@ interface TicketEntry {
 
 const MAX_PENDING_TICKETS = 256;
 const MAX_ACTIVE_SESSIONS = 256;
+const MAX_LOGIN_FAILURE_IPS = 1024;
+const LOGIN_RATE_LIMIT_MAX_FAILURES = 10;
+const LOGIN_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_TICKET_TTL_MS = 30_000;
 const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface LoginRateEntry {
+  count: number;
+  resetAtMs: number;
+}
 
 function sha256Digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -92,8 +103,10 @@ export class AuthCookieManager {
   private readonly extraOrigins: Set<string>;
   private readonly secureCookie: boolean;
   private readonly ticketTtlMs: number;
+  private readonly includeLanIps: boolean;
   private readonly tickets: LRUCache<string, TicketEntry>;
   private readonly sessions: LRUCache<string, true>;
+  private readonly loginFailures: LRUCache<string, LoginRateEntry>;
   private port = 0;
   private allowedHosts = new Set<string>();
   private allowedOrigins = new Set<string>();
@@ -111,8 +124,13 @@ export class AuthCookieManager {
     );
     this.secureCookie = opts.secureCookie ?? false;
     this.ticketTtlMs = Math.max(1_000, opts.ticketTtlMs ?? DEFAULT_TICKET_TTL_MS);
+    this.includeLanIps = opts.includeLanIps ?? (this.bindHost === "0.0.0.0" || this.bindHost === "::");
     this.tickets = new LRUCache<string, TicketEntry>({ max: MAX_PENDING_TICKETS, ttl: this.ticketTtlMs });
     this.sessions = new LRUCache<string, true>({ max: MAX_ACTIVE_SESSIONS, ttl: DEFAULT_SESSION_TTL_MS });
+    this.loginFailures = new LRUCache<string, LoginRateEntry>({
+      max: MAX_LOGIN_FAILURE_IPS,
+      ttl: LOGIN_RATE_LIMIT_WINDOW_MS,
+    });
     this.setPort(opts.port ?? 0);
   }
 
@@ -120,13 +138,27 @@ export class AuthCookieManager {
     this.port = port;
     const hosts = new Set(this.extraHosts);
     const origins = new Set(this.extraOrigins);
-    for (const extraHost of this.extraHosts) {
-      origins.add(`http://${extraHost}`);
-      origins.add(`https://${extraHost}`);
-    }
     const names = new Set(["127.0.0.1", "localhost", "[::1]"]);
     if (this.bindHost && this.bindHost !== "0.0.0.0" && this.bindHost !== "::") {
       names.add(this.bindHost.includes(":") && !this.bindHost.startsWith("[") ? `[${this.bindHost}]` : this.bindHost);
+    }
+    if (this.includeLanIps || this.bindHost === "0.0.0.0" || this.bindHost === "::") {
+      const hostname = os.hostname().trim().toLowerCase();
+      if (hostname) names.add(hostname);
+      for (const ip of collectLocalLanIps()) {
+        names.add(ip.includes(":") ? `[${ip}]` : ip);
+      }
+    }
+    for (const extraHost of this.extraHosts) {
+      origins.add(`http://${extraHost}`);
+      origins.add(`https://${extraHost}`);
+      const hasPort = extraHost.startsWith("[")
+        ? /\]:\d+$/.test(extraHost)
+        : /:\d+$/.test(extraHost);
+      if (!hasPort) {
+        const bracketed = extraHost.includes(":") && !extraHost.startsWith("[") ? `[${extraHost}]` : extraHost;
+        names.add(bracketed);
+      }
     }
     for (const host of names) {
       if (port > 0 && port !== 80 && port !== 443) {
@@ -168,10 +200,49 @@ export class AuthCookieManager {
     return this.allowedOrigins.has(norm);
   }
 
+  verifyTokenValue(candidate: string): boolean {
+    return Boolean(candidate) && safeEqual(candidate.trim(), this.token);
+  }
+
+  checkLoginRateLimit(clientIp: string, nowMs = Date.now()): { allowed: boolean; retryAfterSec: number } {
+    const key = clientIp.trim() || "unknown";
+    const entry = this.loginFailures.get(key);
+    if (!entry || nowMs >= entry.resetAtMs) {
+      if (entry) this.loginFailures.delete(key);
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (entry.count >= LOGIN_RATE_LIMIT_MAX_FAILURES) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((entry.resetAtMs - nowMs) / 1_000)),
+      };
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  recordLoginFailure(clientIp: string, nowMs = Date.now()): void {
+    const key = clientIp.trim() || "unknown";
+    const entry = this.loginFailures.get(key);
+    if (!entry || nowMs >= entry.resetAtMs) {
+      this.loginFailures.set(
+        key,
+        { count: 1, resetAtMs: nowMs + LOGIN_RATE_LIMIT_WINDOW_MS },
+        { ttl: LOGIN_RATE_LIMIT_WINDOW_MS },
+      );
+      return;
+    }
+    entry.count += 1;
+    this.loginFailures.set(key, entry, { ttl: Math.max(1_000, entry.resetAtMs - nowMs) });
+  }
+
+  clearLoginFailures(clientIp: string): void {
+    this.loginFailures.delete(clientIp.trim() || "unknown");
+  }
+
   verifyBearerToken(authHeader: string | undefined, tokenHeader?: string): boolean {
-    if (tokenHeader && safeEqual(tokenHeader.trim(), this.token)) return true;
+    if (tokenHeader && this.verifyTokenValue(tokenHeader)) return true;
     const match = authHeader ? /^Bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
-    return Boolean(match && safeEqual(match[1]!.trim(), this.token));
+    return Boolean(match && this.verifyTokenValue(match[1]!));
   }
 
   issueBootstrapTicket(redirectTo?: string, ttlMs = this.ticketTtlMs): BootstrapTicket {

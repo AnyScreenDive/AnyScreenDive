@@ -34,6 +34,8 @@ export interface CoreRuntimeOptions {
   readonly coreVersion: string;
   readonly coreBuild: string;
   readonly token: string;
+  readonly protocol?: "http" | "https";
+  readonly caCertPath?: string;
   readonly settingsStore: SettingsStore;
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
   readonly wsHub: CoreWsHub;
@@ -419,6 +421,8 @@ export class CoreRuntime implements AsyncDisposable {
         bindHost: this.opts.bindHost,
         port: this.opts.getPort(),
         token: this.opts.token,
+        ...(this.opts.protocol ? { protocol: this.opts.protocol } : {}),
+        ...(this.opts.caCertPath ? { caCertPath: this.opts.caCertPath } : {}),
       }),
       childRegistryHook: this.getChildRegistryHook(),
       tasks: this.tasks,

@@ -83,14 +83,19 @@ anyscreendive plugins remove <PLUGIN_ID> --json
 
 - Runtime registration enforces `ospVersion: "1"`, rejects `mode`/`command`, and restricts `baseUrl` to loopback unless allowlisted in `settings.json` (`allowedRemotePluginHosts`).
 
-## 7. Open Workbench, Status & Doctor (`open`, `status`, `doctor`)
+## 7. Remote Serve, TLS, Open, Status & Doctor
 
 ```bash
-anyscreendive open --json
+anyscreendive serve --remote --port 19627
+anyscreendive serve --remote --domain asd.example.com --acme-email admin@example.com
+anyscreendive tls info --json
+anyscreendive tls trust-cmd --json
+anyscreendive open --print-url --json
 anyscreendive open --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 anyscreendive status --json
 anyscreendive doctor --json
 ```
 
+- `serve --remote` defaults to `--host 0.0.0.0 --tls auto` (custom -> ACME HTTP-01/DNS-01 -> Tailscale -> auto Local CA). Use `open --print-url` on headless Linux to print an HTTPS bootstrap URL without launching a browser.
 - `doctor` checks Node 24, Core status, Python 3.12+ (`.venv` + imports), `ffmpeg`, Chrome/Edge, `adb`, and LLM configuration before first run and exits `1` when required checks fail.
 - `asd` is a drop-in alias for `anyscreendive` across all commands above.

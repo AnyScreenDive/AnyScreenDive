@@ -2,7 +2,7 @@
 
 基于 **Open Screen Protocol（OSP v1）** 的跨平台 AI 屏幕自动化底座，包含 Node 24 控制核心、React 19 Web 工作台与 Model-First **Skydive** 视觉执行引擎。
 
-[English](README.md) | [架构分层](docs/architecture.md) | [OSP v1 协议](docs/open-screen-protocol.md) | [开发规范](docs/development-standards.md) | [插件开发指南](docs/plugin-authoring.md)
+[English](README.md) | [架构分层](docs/architecture.md) | [OSP v1 协议](docs/open-screen-protocol.md) | [开发规范](docs/development-standards.md) | [插件开发指南](docs/plugin-authoring.md) | [远程自动 HTTPS](docs/remote-https.md)
 
 ## 核心特性
 
@@ -92,6 +92,19 @@ node core/dist/cli.mjs task run \
   --prompt "Open https://example.org and verify the heading is visible" \
   --json
 ```
+
+## 远程 Linux 自动 HTTPS
+
+在远端 Linux 或无头主机上一键启用自动 HTTPS（同端口复用 HTTP `308` 跳转与 HTTPS，按 `custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` 依次回退）：
+
+```bash
+node core/dist/cli.mjs serve --remote
+node core/dist/cli.mjs tls info
+node core/dist/cli.mjs tls trust-cmd
+node core/dist/cli.mjs open --print-url
+```
+
+Cloudflare DNS-01（内网域名免公网端口获取绿锁 Let's Encrypt 证书）、`systemd` 配置示例与一键 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
 
 ## 常用校验命令
 

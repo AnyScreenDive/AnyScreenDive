@@ -7,7 +7,9 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import shutil
+import ssl
 import struct
 import time
 from dataclasses import dataclass
@@ -191,6 +193,18 @@ def _norm_platform(raw: Any) -> DevicePlatform:
     return val if val in _VALID_PLATFORMS else "desktop"  # type: ignore[return-value]
 
 
+def build_core_ssl_context(base_url: str, core_ca_cert: str | None = None) -> ssl.SSLContext | None:
+    """Build a scoped TLS context for Core https/wss endpoints without mutating process env."""
+    if not base_url.strip().lower().startswith(("https://", "wss://")):
+        return None
+    ca_path = (
+        core_ca_cert if core_ca_cert is not None else os.environ.get("ANYSCREENDIVE_CORE_CA_CERT", "")
+    ).strip()
+    if not ca_path:
+        return None
+    return ssl.create_default_context(cafile=ca_path)
+
+
 class OspDeviceBackend:
     """Primary OSP v1 DeviceBackend talking 2-segment HTTP/WS endpoints on Core."""
 
@@ -201,6 +215,7 @@ class OspDeviceBackend:
         plugin_id: str,
         device_id: str,
         auth_token: str = "",
+        core_ca_cert: str | None = None,
         platform: DevicePlatform | None = None,
         coord_space: str = "pixel",
         max_edge: int = 1470,
@@ -213,6 +228,7 @@ class OspDeviceBackend:
         self.device_id = device_id
         self.serial = f"{plugin_id}:{device_id}"
         self._auth_token = auth_token.strip()
+        self._ssl_ctx = build_core_ssl_context(self.base_url, core_ca_cert)
         self.platform: DevicePlatform = platform or "desktop"
         self.coord_space = coord_space
         self.max_edge = max_edge
@@ -240,6 +256,7 @@ class OspDeviceBackend:
             trust_env=False,
             proxy=resolve_http_proxy(self.base_url),
             timeout=httpx.Timeout(10.0, connect=5.0),
+            verify=self._ssl_ctx if self._ssl_ctx is not None else True,
         )
 
     def _headers(self) -> dict[str, str]:
@@ -386,7 +403,10 @@ class OspDeviceBackend:
         if self._acquire_lease:
             url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/lease")
             with contextlib.suppress(Exception), httpx.Client(
-                trust_env=False, proxy=resolve_http_proxy(self.base_url), timeout=1.0
+                trust_env=False,
+                proxy=resolve_http_proxy(self.base_url),
+                timeout=1.0,
+                verify=self._ssl_ctx if self._ssl_ctx is not None else True,
             ) as sync_client:
                 sync_client.delete(url, headers=self._headers())
 
@@ -474,6 +494,8 @@ class OspDeviceBackend:
                     connect_kw["additional_headers"] = hdrs
                 if self._is_loopback:
                     connect_kw["proxy"] = None
+                if ws_url.startswith("wss://") and self._ssl_ctx is not None:
+                    connect_kw["ssl"] = self._ssl_ctx
                 async with websockets.connect(ws_url, **connect_kw) as ws:
                     backoff = 0.75
                     self._control_connected = True

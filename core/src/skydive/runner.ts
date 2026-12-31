@@ -83,6 +83,7 @@ export interface SkydiveRunRequest {
   readonly pythonPath?: string;
   readonly ospBaseUrl: string;
   readonly ospToken?: string;
+  readonly ospCaCertPath?: string;
   readonly pluginId: PluginId;
   readonly deviceId: DeviceId;
   readonly platform: string;
@@ -261,6 +262,9 @@ export function buildSkydiveEnv(req: SkydiveRunRequest): Record<string, string> 
   if (req.ospToken) {
     env.ANYSCREENDIVE_OSP_TOKEN = req.ospToken;
     env.ANYSCREENDIVE_CORE_TOKEN = req.ospToken;
+  }
+  if (req.ospCaCertPath?.trim()) {
+    env.ANYSCREENDIVE_CORE_CA_CERT = req.ospCaCertPath.trim();
   }
   if (req.llm.apiKey?.trim()) env.ANYSCREENDIVE_LLM_API_KEY = req.llm.apiKey.trim();
   if (req.llm.provider) env.ANYSCREENDIVE_LLM_PROVIDER = req.llm.provider;

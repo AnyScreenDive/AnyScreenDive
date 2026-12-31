@@ -21,9 +21,11 @@ import { runDevicesCommand } from "./commands/devices.ts";
 import { runDoctorCommand } from "./commands/doctor.ts";
 import { runOpenCommand } from "./commands/open.ts";
 import { runPluginsCommand } from "./commands/plugins.ts";
+import { runServeCommand } from "./commands/serve.ts";
 import { runSessionsCommand } from "./commands/sessions.ts";
 import { runStatusCommand } from "./commands/status.ts";
 import { runTaskCommand } from "./commands/task.ts";
+import { runTlsCommand } from "./commands/tls.ts";
 import { DaemonClient } from "./daemon-client.ts";
 
 export { CliExitError, EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE } from "./cli-io.ts";
@@ -56,6 +58,25 @@ export const SUPPORTED_CLI_FLAGS = [
   "--token-stdin",
   "--skills-dir",
   "--ttl-seconds",
+  "--remote",
+  "--host",
+  "--port",
+  "--tls",
+  "--tls-cert",
+  "--tls-key",
+  "--public-host",
+  "--allowed-hosts",
+  "--domain",
+  "--acme-directory",
+  "--acme-email",
+  "--acme-http-port",
+  "--acme-ip",
+  "--acme-dns-provider",
+  "--acme-dns-hook",
+  "--allow-insecure-http",
+  "--secure-cookie",
+  "--print-token",
+  "--print-url",
   "--json",
   "--ephemeral",
   "--version",
@@ -82,7 +103,9 @@ function formatHelp(bin: string, version: string): string {
     "  task      run | status | stop",
     "  sessions  list | show | export | rename | delete",
     "  plugins   list | register | remove",
-    "  open      Launch the Workbench window",
+    "  serve     Start Core daemon (supports --remote auto-HTTPS / ACME)",
+    "  tls       info | trust-cmd",
+    "  open      Launch the Workbench window (or --print-url)",
     "  status    Show Core daemon status",
     "  doctor    Check runtime, browser, ffmpeg, adb, and LLM readiness",
     "  version   Show CLI version",
@@ -168,6 +191,12 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
         return EXIT_OK;
       case "open":
         await runOpenCommand(rest, ctx);
+        return EXIT_OK;
+      case "serve":
+        await runServeCommand(rest, ctx);
+        return EXIT_OK;
+      case "tls":
+        await runTlsCommand(rest, ctx);
         return EXIT_OK;
       case "status":
         await runStatusCommand(rest, ctx);

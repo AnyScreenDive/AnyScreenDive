@@ -113,7 +113,12 @@ async function main() {
         banner: {
           js: `#!/usr/bin/env node\n${ESM_CJS_SHIM_BANNER}`,
         },
-        external: ["@earendil-works/pi-coding-agent"],
+        external: [
+          "./core-runtime.mjs",
+          "./pi-chunk.mjs",
+          "@earendil-works/pi-coding-agent",
+          "sharp",
+        ],
       }),
     );
   }

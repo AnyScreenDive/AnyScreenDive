@@ -4,13 +4,16 @@ import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import type {
+  AuthStatusResponse,
   BuildChannel,
   CapabilitiesSnapshot,
   CoreEndpointInfo,
   CoreHealthResponse,
+  TlsTier,
 } from "@anyscreendive/protocol";
 import {
   APP_CONTROL_TOKEN_HEADER,
+  AuthSessionRequestSchema,
   CORE_ERROR_CODES,
   toIsoTimestampUtc,
 } from "@anyscreendive/protocol";
@@ -82,6 +85,13 @@ export interface CoreAppRuntime {
   getPiLoaded?(): boolean;
   isPluginsReady?(): boolean;
   isShuttingDown?(): boolean;
+  getTlsCaCertPem?(): string | null;
+  getTlsStatus?(): {
+    readonly tlsEnabled: boolean;
+    readonly tlsTier: TlsTier;
+    readonly caAvailable: boolean;
+    readonly caCertUrl: string | null;
+  };
   onActivity?(): void;
   onRequestShutdown?(): void;
   mountCoreRoutes?(app: Hono): void;
@@ -136,13 +146,28 @@ async function resolveStaticWorkbenchFile(
 }
 
 function isAuthAllowlisted(pathname: string, method: string): boolean {
-  if ((method === "GET" || method === "HEAD") && (pathname === "/health" || pathname === "/api/v1/health" || pathname === "/favicon.ico")) {
+  if (
+    (method === "GET" || method === "HEAD") &&
+    (pathname === "/health" ||
+      pathname === "/api/v1/health" ||
+      pathname === "/favicon.ico" ||
+      pathname === "/tls/ca.crt" ||
+      pathname === "/api/v1/auth/status")
+  ) {
     return true;
   }
   if (method === "GET" && pathname === "/auth/bootstrap") {
     return true;
   }
+  if (method === "POST" && pathname === "/api/v1/auth/session") {
+    return true;
+  }
   return false;
+}
+
+function getClientIp(c: Context): string {
+  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  return env?.incoming?.socket?.remoteAddress?.trim() || "unknown";
 }
 
 export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionHooks): Hono {
@@ -241,6 +266,61 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
   });
   app.get("/health", (c) => c.json(buildHealth()));
   app.get("/api/v1/health", (c) => c.json(buildHealth()));
+
+  app.get("/tls/ca.crt", (c) => {
+    const pem = runtime.getTlsCaCertPem?.() ?? null;
+    if (!pem) {
+      return jsonError(c, 404, CORE_ERROR_CODES.NOT_FOUND, "Local root CA certificate is not available.");
+    }
+    c.header("Content-Type", "application/x-x509-ca-cert");
+    c.header("Cache-Control", "no-store");
+    c.header("X-Content-Type-Options", "nosniff");
+    return c.body(pem, 200);
+  });
+
+  app.get("/api/v1/auth/status", (c) => {
+    const authenticated =
+      hasBearer(c) || runtime.authManager.validateSessionCookie(c.req.header("cookie"));
+    const tlsInfo = runtime.getTlsStatus?.() ?? {
+      tlsEnabled: false,
+      tlsTier: "off" as const,
+      caAvailable: false,
+      caCertUrl: null,
+    };
+    const body: AuthStatusResponse = {
+      ok: true,
+      authenticated,
+      tlsEnabled: tlsInfo.tlsEnabled,
+      tlsTier: tlsInfo.tlsTier,
+      caAvailable: tlsInfo.caAvailable,
+      caCertUrl: tlsInfo.caCertUrl,
+    };
+    c.header("Cache-Control", "no-store");
+    return c.json(body);
+  });
+
+  app.post("/api/v1/auth/session", jsonValidator(AuthSessionRequestSchema), (c) => {
+    const clientIp = getClientIp(c);
+    const rate = runtime.authManager.checkLoginRateLimit(clientIp);
+    if (!rate.allowed) {
+      c.header("Retry-After", String(rate.retryAfterSec));
+      return jsonError(
+        c,
+        429,
+        "RATE_LIMITED",
+        `Too many failed login attempts. Retry in ${rate.retryAfterSec}s.`,
+      );
+    }
+    const { token } = c.req.valid("json");
+    if (!runtime.authManager.verifyTokenValue(token)) {
+      runtime.authManager.recordLoginFailure(clientIp);
+      return jsonError(c, 401, CORE_ERROR_CODES.UNAUTHORIZED, "Invalid authentication token.");
+    }
+    runtime.authManager.clearLoginFailures(clientIp);
+    c.header("Set-Cookie", runtime.authManager.createSessionForBearer().setCookieHeader);
+    c.header("Cache-Control", "no-store");
+    return c.json({ ok: true });
+  });
 
   app.get("/auth/bootstrap", (c) => {
     const consumed = runtime.authManager.consumeBootstrapTicket(c.req.query("ticket"));

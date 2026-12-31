@@ -2,7 +2,7 @@
 
 Cross-platform AI screen automation powered by the **Open Screen Protocol (OSP v1)**, a Node 24 control core, a React 19 workbench, and the Model-First **Skydive** visual execution engine.
 
-[简体中文](README.zh-CN.md) | [Architecture](docs/architecture.md) | [OSP v1 Spec](docs/open-screen-protocol.md) | [Development Standards](docs/development-standards.md) | [Plugin Authoring](docs/plugin-authoring.md)
+[简体中文](README.zh-CN.md) | [Architecture](docs/architecture.md) | [OSP v1 Spec](docs/open-screen-protocol.md) | [Development Standards](docs/development-standards.md) | [Plugin Authoring](docs/plugin-authoring.md) | [Remote Auto-HTTPS](docs/remote-https.md)
 
 ## Overview
 
@@ -94,6 +94,19 @@ node core/dist/cli.mjs task run \
   --prompt "Open https://example.org and verify the heading is visible" \
   --json
 ```
+
+## Remote Linux Auto-HTTPS
+
+Run Core remotely with zero-touch TLS (`custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` fallback) on a single multiplexed port:
+
+```bash
+node core/dist/cli.mjs serve --remote
+node core/dist/cli.mjs tls info
+node core/dist/cli.mjs tls trust-cmd
+node core/dist/cli.mjs open --print-url
+```
+
+See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01 (green-lock Let's Encrypt on private LAN domains), `systemd` unit setup, and one-line CA trust commands.
 
 ## Quick Checks
 

@@ -17,15 +17,33 @@ import type {
   WorkbenchSettingsDTO,
 } from "./types.ts";
 
+export type TlsTier = "custom" | "acme" | "tailscale" | "local-ca" | "off";
+
+export interface AuthStatusDTO {
+  readonly ok: boolean;
+  readonly authenticated: boolean;
+  readonly tlsEnabled: boolean;
+  readonly tlsTier: TlsTier;
+  readonly caAvailable: boolean;
+  readonly caCertUrl: string | null;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly errorCode?: string;
   readonly fieldErrors?: Record<string, string>;
   readonly outcomeUnknown?: boolean;
+  readonly retryAfterSec?: number;
 
   constructor(
     message: string,
-    opts: { status: number; errorCode?: string; fieldErrors?: Record<string, string>; outcomeUnknown?: boolean },
+    opts: {
+      status: number;
+      errorCode?: string;
+      fieldErrors?: Record<string, string>;
+      outcomeUnknown?: boolean;
+      retryAfterSec?: number;
+    },
   ) {
     super(message);
     this.name = "ApiError";
@@ -33,6 +51,7 @@ export class ApiError extends Error {
     this.errorCode = opts.errorCode;
     this.fieldErrors = opts.fieldErrors;
     this.outcomeUnknown = opts.outcomeUnknown;
+    this.retryAfterSec = opts.retryAfterSec;
   }
 }
 
@@ -59,6 +78,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
             Object.entries(obj.fieldErrors as Record<string, unknown>).map(([k, v]) => [k, String(v)]),
           )
         : undefined;
+    const retryRaw = Number(res.headers.get("Retry-After"));
+    const retryAfterSec = Number.isFinite(retryRaw) && retryRaw > 0 ? Math.ceil(retryRaw) : undefined;
     throw new ApiError(
       typeof obj.error === "string" && obj.error.trim() ? obj.error : `HTTP ${res.status}`,
       {
@@ -66,6 +87,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         errorCode: typeof obj.errorCode === "string" ? obj.errorCode : undefined,
         fieldErrors,
         outcomeUnknown: Boolean(obj.outcomeUnknown),
+        retryAfterSec,
       },
     );
   }
@@ -108,6 +130,14 @@ function normalizeDeviceList(raw: unknown): DeviceItemDTO[] {
 }
 
 export const coreApi = {
+  getAuthStatus: () => requestJson<AuthStatusDTO>("/api/v1/auth/status"),
+
+  loginWithToken: (token: string) =>
+    requestJson<{ ok: boolean }>("/api/v1/auth/session", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+
   getCapabilities: () => requestJson<CapabilitiesDTO>("/api/v1/capabilities"),
 
   async listPlugins(): Promise<PluginManifestDTO[]> {

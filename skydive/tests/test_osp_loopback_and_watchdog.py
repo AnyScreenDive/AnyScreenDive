@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
+import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -13,6 +16,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+import httpx
+import pytest
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Request, Response
 
 from skydive_ext.devices.osp_device import OspDeviceBackend
 from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
@@ -225,3 +235,172 @@ def test_stdin_eof_watchdog_flushes_interrupted_report_within_5s(tmp_path: Path)
     assert summary["meta"]["interrupted"] is True
     assert summary["passed"] is False
     assert card["status"] == "interrupted"
+
+
+def _generate_loopback_ca_and_leaf(tmp_path: Path, openssl_bin: str) -> tuple[Path, Path, Path]:
+    ca_key = tmp_path / "ca.key"
+    ca_cert = tmp_path / "ca.pem"
+    leaf_key = tmp_path / "leaf.key"
+    leaf_csr = tmp_path / "leaf.csr"
+    leaf_cert = tmp_path / "leaf.pem"
+    ext_file = tmp_path / "leaf.ext"
+    ext_file.write_text(
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            openssl_bin, "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-keyout", str(ca_key), "-out", str(ca_cert), "-days", "2",
+            "-subj", "/CN=AnyScreenDive Test CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            openssl_bin, "req", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-keyout", str(leaf_key), "-out", str(leaf_csr),
+            "-subj", "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            openssl_bin, "x509", "-req", "-in", str(leaf_csr),
+            "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial",
+            "-out", str(leaf_cert), "-days", "2", "-extfile", str(ext_file),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return ca_cert, leaf_cert, leaf_key
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl not installed")
+def test_osp_https_wss_scoped_core_ca_cert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    openssl_bin = shutil.which("openssl")
+    assert openssl_bin is not None
+    ca_cert, leaf_cert, leaf_key = _generate_loopback_ca_and_leaf(tmp_path, openssl_bin)
+    orig_ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+    monkeypatch.delenv("ANYSCREENDIVE_CORE_CA_CERT", raising=False)
+
+    server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ssl.load_cert_chain(certfile=str(leaf_cert), keyfile=str(leaf_key))
+    tiny_jpg = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xff\xd9").decode("ascii")
+
+    def _json_response(status: int, payload: dict[str, Any]) -> Response:
+        raw = json.dumps(payload).encode("utf-8")
+        return Response(
+            status,
+            "OK" if status == 200 else "Not Found",
+            Headers([
+                ("Content-Type", "application/json"),
+                ("Content-Length", str(len(raw))),
+                ("Connection", "close"),
+            ]),
+            raw,
+        )
+
+    server_state = {"generation": 3}
+    ws_sent = asyncio.Event()
+
+    def _process_request(conn: ServerConnection, req: Request) -> Response | None:
+        del conn
+        path = req.path.split("?", 1)[0]
+        if path.startswith("/ws/stream/"):
+            return None
+        if req.path == "/api/v1/devices?pluginId=remote-linux":
+            return _json_response(200, {
+                "ok": True,
+                "devices": [{
+                    "id": "desk-1",
+                    "pluginId": "remote-linux",
+                    "platform": "desktop",
+                    "generation": server_state["generation"],
+                    "capabilities": {"platform": "desktop", "codecs": ["dirty-rect"], "inputs": ["mouse", "keyboard"]},
+                }],
+            })
+        if path.endswith("/screenshot"):
+            return _json_response(200, {
+                "ok": True, "mimeType": "image/jpeg", "width": 800, "height": 600,
+                "generation": server_state["generation"], "dataBase64": tiny_jpg,
+            })
+        if path.endswith("/tools"):
+            return _json_response(200, {
+                "toolkits": [{"toolkitId": "desk", "tools": [{"name": "ping", "readOnly": True, "idempotent": True}]}]
+            })
+        if path.endswith("/lease"):
+            return _json_response(200, {"ok": True, "leaseId": "lease-tls"})
+        return _json_response(404, {"ok": False})
+
+    async def _ws_handler(ws: ServerConnection) -> None:
+        server_state["generation"] = 7
+        await ws.send(json.dumps({"type": "generation", "generation": 7, "currentUrl": "https://example.org/wss"}))
+        ws_sent.set()
+        with contextlib.suppress(ConnectionClosed):
+            async for _ in ws:
+                pass
+
+    async def _exercise() -> None:
+        async with serve(_ws_handler, "127.0.0.1", 0, ssl=server_ssl, process_request=_process_request) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            https_url = f"https://127.0.0.1:{port}"
+
+            dev = OspDeviceBackend(
+                base_url=https_url, plugin_id="remote-linux", device_id="desk-1",
+                core_ca_cert=str(ca_cert), acquire_lease=True,
+            )
+            tk = RemoteHttpToolkit(
+                base_url=https_url, plugin_id="remote-linux", device_id="desk-1",
+                core_ca_cert=str(ca_cert),
+            )
+            dev_untrusted = OspDeviceBackend(
+                base_url=https_url, plugin_id="remote-linux", device_id="desk-1",
+                core_ca_cert="", acquire_lease=False,
+            )
+            tk_untrusted = RemoteHttpToolkit(
+                base_url=https_url, plugin_id="remote-linux", device_id="desk-1",
+                core_ca_cert="",
+            )
+            try:
+                await dev.start()
+                assert (await dev.capture_screen_frame()).width == 800
+                await asyncio.wait_for(ws_sent.wait(), timeout=2.0)
+                for _ in range(100):
+                    if dev.active_target_generation == 7:
+                        break
+                    await asyncio.sleep(0.02)
+                assert dev.active_target_generation == 7
+                assert dev.current_url == "https://example.org/wss"
+
+                await tk.fetch_manifest()
+                assert [t.name for t in tk.list_tools()] == ["ping"]
+
+                with pytest.raises(httpx.ConnectError):
+                    await dev_untrusted.capture_screen_frame()
+                with pytest.raises(httpx.ConnectError):
+                    await tk_untrusted.fetch_manifest()
+
+                monkeypatch.setenv("ANYSCREENDIVE_CORE_CA_CERT", str(ca_cert))
+                dev_env = OspDeviceBackend(
+                    base_url=https_url, plugin_id="remote-linux", device_id="desk-1", acquire_lease=False,
+                )
+                try:
+                    assert (await dev_env.capture_screen_frame()).width == 800
+                finally:
+                    await dev_env.stop()
+
+                assert os.environ.get("SSL_CERT_FILE") == orig_ssl_cert_file
+            finally:
+                await tk_untrusted.close()
+                await dev_untrusted.stop()
+                await tk.close()
+                await dev.stop()
+
+    asyncio.run(_exercise())

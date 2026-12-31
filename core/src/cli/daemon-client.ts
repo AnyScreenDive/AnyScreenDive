@@ -62,6 +62,8 @@ function parseJsonSafe(raw: string): unknown {
 }
 
 async function loopbackHttpRequest(opts: {
+  readonly protocol?: "http" | "https";
+  readonly caCertPath?: string;
   readonly host: string;
   readonly port: number;
   readonly method: string;
@@ -70,14 +72,26 @@ async function loopbackHttpRequest(opts: {
   readonly body?: string;
   readonly timeoutMs: number;
 }): Promise<HttpResult> {
+  const protocol = opts.protocol === "https" ? "https" : "http";
+  let ca: Buffer | undefined;
+  if (protocol === "https" && opts.caCertPath) {
+    try {
+      if (fsSync.existsSync(opts.caCertPath)) {
+        ca = fsSync.readFileSync(opts.caCertPath);
+      }
+    } catch {
+      ca = undefined;
+    }
+  }
   const agent = new Agent({
     connections: 1,
     connectTimeout: opts.timeoutMs,
     headersTimeout: opts.timeoutMs,
     bodyTimeout: opts.timeoutMs,
+    ...(ca ? { connect: { ca } } : {}),
   });
   try {
-    const res = await undiciRequest(`http://${opts.host}:${opts.port}${opts.path}`, {
+    const res = await undiciRequest(`${protocol}://${opts.host}:${opts.port}${opts.path}`, {
       method: opts.method,
       headers: {
         ...opts.headers,
@@ -121,9 +135,13 @@ export class DaemonClient {
     return readAppControl(this.appControlFile);
   }
 
-  async fetchHealth(ep: Pick<CoreEndpointInfo, "bindHost" | "port">): Promise<CoreHealthResponse | null> {
+  async fetchHealth(
+    ep: Pick<CoreEndpointInfo, "bindHost" | "port" | "protocol" | "caCertPath">,
+  ): Promise<CoreHealthResponse | null> {
     try {
       const res = await loopbackHttpRequest({
+        protocol: ep.protocol,
+        caCertPath: ep.caCertPath,
         host: formatLoopbackHost(ep.bindHost),
         port: ep.port,
         method: "GET",
@@ -173,6 +191,8 @@ export class DaemonClient {
       }
     }
     await loopbackHttpRequest({
+      protocol: ep.protocol,
+      caCertPath: ep.caCertPath,
       host: formatLoopbackHost(ep.bindHost),
       port: ep.port,
       method: "POST",
@@ -294,6 +314,8 @@ export class DaemonClient {
     };
 
     const res = await loopbackHttpRequest({
+      protocol: ep.protocol,
+      caCertPath: ep.caCertPath,
       host: formatLoopbackHost(ep.bindHost),
       port: ep.port,
       method,
@@ -334,8 +356,12 @@ export class DaemonClient {
       throw new CliExitError(EXIT_ERROR, "Failed to obtain bootstrap ticket from Core.");
     }
     const tail = resp.bootstrapPath || `/auth/bootstrap?ticket=${encodeURIComponent(ticket)}`;
+    const firstPublicUrl = ep.publicUrls?.[0];
+    const base = firstPublicUrl
+      ? firstPublicUrl.replace(/\/+$/, "")
+      : `${ep.protocol === "https" ? "https" : "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
     return {
-      url: `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}${tail}`,
+      url: `${base}${tail}`,
       ticket,
       port: ep.port,
     };

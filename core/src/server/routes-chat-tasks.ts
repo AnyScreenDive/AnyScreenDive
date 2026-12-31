@@ -106,7 +106,13 @@ export interface ChatTaskRoutesDeps {
   readonly toolDispatcher: ToolDispatcher;
   readonly sessionRegistry: SessionRegistry;
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
-  readonly getServerEndpoint: () => { bindHost: string; port: number; token: string };
+  readonly getServerEndpoint: () => {
+    bindHost: string;
+    port: number;
+    token: string;
+    protocol?: "http" | "https";
+    caCertPath?: string;
+  };
   readonly childRegistryHook: SkydiveChildRegistryHook;
   readonly tasks: TaskStore;
   readonly onTaskEvent?: (event: ControlEvent) => void;
@@ -331,7 +337,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     let latestSkyCfg = resolveSkydiveModelConfig(settings);
     let latestResolvedSky = resolveLlmEndpoint(latestSkyCfg, deps.hostEnv);
     const ep = deps.getServerEndpoint();
-    const ospBaseUrl = `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
+    const ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
     const platform = await resolveDevicePlatform(plugin, opts.deviceId);
     const skills = await deps.pluginRegistry.getPluginSkills(opts.pluginId);
     const firstSkillDir = skills.find((s) => s.sourcePath)?.sourcePath;
@@ -408,7 +414,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         latestSkyCfg = freshSkyCfg;
         latestResolvedSky = freshResolvedSky;
         const freshEp = deps.getServerEndpoint();
-        const freshOspUrl = `http://${formatLoopbackHost(freshEp.bindHost)}:${freshEp.port}`;
+        const freshOspUrl = `${freshEp.protocol ?? "http"}://${formatLoopbackHost(freshEp.bindHost)}:${freshEp.port}`;
         return runSkydiveCase({
           ...input,
           pluginId: opts.pluginId,
@@ -420,6 +426,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           skydiveDir: deps.skydiveDir,
           ospBaseUrl: freshOspUrl,
           ospToken: freshEp.token,
+          ...(freshEp.caCertPath ? { ospCaCertPath: freshEp.caCertPath } : {}),
           llm: {
             provider: freshResolvedSky.provider,
             baseUrl: freshResolvedSky.baseUrl,
@@ -448,6 +455,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         skydiveDir: deps.skydiveDir,
         ospBaseUrl,
         ospToken: ep.token,
+        ...(ep.caCertPath ? { ospCaCertPath: ep.caCertPath } : {}),
         llm: {
           provider: latestResolvedSky.provider,
           baseUrl: latestResolvedSky.baseUrl,
@@ -845,7 +853,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const skyCfg = resolveSkydiveModelConfig(settings);
     const resolvedSky = resolveLlmEndpoint(skyCfg, deps.hostEnv);
     const ep = deps.getServerEndpoint();
-    const ospBaseUrl = `http://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
+    const ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
     const platform = await resolveDevicePlatform(plugin, req.deviceId);
     publishUpdate();
 
@@ -864,6 +872,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           skydiveDir: deps.skydiveDir,
           ospBaseUrl,
           ospToken: ep.token,
+          ...(ep.caCertPath ? { ospCaCertPath: ep.caCertPath } : {}),
           pluginId: req.pluginId!,
           deviceId: req.deviceId!,
           platform,

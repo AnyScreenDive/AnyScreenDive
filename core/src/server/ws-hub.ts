@@ -1,4 +1,5 @@
 import type { IncomingMessage, Server as HttpServer } from "node:http";
+import type { Server as HttpsServer } from "node:https";
 import type { Duplex } from "node:stream";
 import type { ControlEvent } from "@anyscreendive/protocol";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
@@ -139,7 +140,7 @@ export class CoreWsHub implements AsyncDisposable {
     return count;
   }
 
-  attach(server: HttpServer): void {
+  attach(server: HttpServer | HttpsServer): void {
     server.on("upgrade", (req, socket, head) => this.handleUpgrade(req, socket, head));
     if (this.heartbeatTimer || this.pingIntervalMs <= 0) return;
     this.heartbeatTimer = setInterval(() => this.heartbeatTick(), this.pingIntervalMs);

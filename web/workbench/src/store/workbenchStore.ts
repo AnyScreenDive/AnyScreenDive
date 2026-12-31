@@ -2,7 +2,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import { getAppLanguage, setAppLanguage, type SupportedLocale } from "../i18n/index.ts";
 import { formatHashRoute, parseHashRoute, type WorkbenchRoute } from "../lib/routes.ts";
-import { ApiError, coreApi } from "./apiClient.ts";
+import { ApiError, coreApi, type TlsTier } from "./apiClient.ts";
 import type {
   CapabilitiesDTO,
   ControlEventDTO,
@@ -47,6 +47,10 @@ export interface WorkbenchStoreState {
   route: WorkbenchRoute;
   hydrated: boolean;
   authRequired: boolean;
+  tlsEnabled: boolean;
+  tlsTier: TlsTier;
+  caAvailable: boolean;
+  caCertUrl: string | null;
   wsConnected: boolean;
   capabilities: CapabilitiesDTO | null;
   plugins: PluginManifestDTO[];
@@ -94,6 +98,10 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     route: typeof window !== "undefined" ? parseHashRoute(window.location.hash) : { page: "devices" },
     hydrated: false,
     authRequired: false,
+    tlsEnabled: false,
+    tlsTier: "off",
+    caAvailable: false,
+    caCertUrl: null,
     wsConnected: false,
     capabilities: null,
     plugins: [],
@@ -181,7 +189,37 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
     },
 
     async hydrateInitial() {
+      let tlsEnabled = get().tlsEnabled;
+      let tlsTier = get().tlsTier;
+      let caAvailable = get().caAvailable;
+      let caCertUrl = get().caCertUrl;
       let authRequired = false;
+
+      try {
+        const auth = await coreApi.getAuthStatus();
+        tlsEnabled = Boolean(auth.tlsEnabled);
+        tlsTier = auth.tlsTier ?? "off";
+        caAvailable = Boolean(auth.caAvailable);
+        caCertUrl = typeof auth.caCertUrl === "string" ? auth.caCertUrl : null;
+        if (auth.authenticated === false) {
+          set({
+            authRequired: true,
+            tlsEnabled,
+            tlsTier,
+            caAvailable,
+            caCertUrl,
+            hydrated: true,
+          });
+          return;
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          set({ authRequired: true, hydrated: true });
+          return;
+        }
+        // Older Core servers without /api/v1/auth/status fall through to normal hydration.
+      }
+
       const onErr = (err: unknown) => {
         if (err instanceof ApiError && err.status === 401) authRequired = true;
       };
@@ -192,7 +230,18 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => {
         coreApi.listSkills().catch((e) => { onErr(e); return { skills: [], installed: [], importDirs: [] } as SkillsInventoryDTO; }),
       ]);
       const resolvedPlugins = plugins.length > 0 ? plugins : (caps?.plugins ? [...caps.plugins] : []);
-      set({ capabilities: caps, plugins: resolvedPlugins, devices, skills, authRequired, hydrated: true });
+      set({
+        capabilities: caps,
+        plugins: resolvedPlugins,
+        devices,
+        skills,
+        authRequired,
+        tlsEnabled,
+        tlsTier,
+        caAvailable,
+        caCertUrl,
+        hydrated: true,
+      });
     },
 
     async refreshDevicesAndPlugins() {

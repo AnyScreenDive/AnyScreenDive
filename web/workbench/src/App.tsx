@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Toaster } from "sonner";
 import { ChatApp } from "./chat/App.tsx";
 import { AddDeviceModal } from "./components/AddDeviceModal.tsx";
+import { AuthLoginScreen } from "./components/AuthLoginScreen.tsx";
 import { ChatHistory } from "./components/ChatHistory.tsx";
 import { DeviceDetail } from "./components/DeviceDetail.tsx";
 import { DevicesHome } from "./components/DevicesHome.tsx";
@@ -69,6 +70,7 @@ export function App() {
   const {
     route,
     hydrated,
+    authRequired,
     resolvedTheme,
     logDrawerOpen,
     hydrateInitial,
@@ -92,6 +94,15 @@ export function App() {
 
   useEffect(() => {
     void hydrateInitial();
+  }, [hydrateInitial]);
+
+  useEffect(() => {
+    if (!hydrated || authRequired) {
+      hadConnectedRef.current = false;
+      setWsConnected(false);
+      setWsDisconnected(false);
+      return;
+    }
     const sub = new ControlEventSubscriber(applyControlEventBatch, (connected, reconnected) => {
       setWsConnected(connected);
       if (connected) {
@@ -104,7 +115,7 @@ export function App() {
     });
     sub.connect();
     return () => sub.disconnect();
-  }, [hydrateInitial, refreshDevicesAndPlugins, applyControlEventBatch, setWsConnected]);
+  }, [hydrated, authRequired, refreshDevicesAndPlugins, applyControlEventBatch, setWsConnected]);
 
   useEffect(() => {
     const syncUrlParams = () => {
@@ -160,6 +171,31 @@ export function App() {
 
   const showSidebar = !embedMode && route.page !== "device" && route.page !== "chat" && route.page !== "logs";
   const showLogDrawer = !embedMode && route.page !== "logs";
+
+  if (!hydrated) {
+    return <div className="wb-shell items-center justify-center bg-wb-canvas" aria-busy="true" />;
+  }
+
+  if (authRequired) {
+    return (
+      <MacTooltipProvider delay={420}>
+        <AuthLoginScreen />
+        <Toaster
+          position="bottom-right"
+          theme={resolvedTheme}
+          offset={{ bottom: 20, right: 16 }}
+          gap={8}
+          duration={3400}
+          icons={{
+            success: <CheckCircle2 size={14} className="text-wb-green" />,
+            error: <AlertTriangle size={14} className="text-wb-red" />,
+            info: <Info size={14} className="text-wb-accent" />,
+          }}
+          toastOptions={{ unstyled: true, className: "wb-toast-item wb-glass-capsule" }}
+        />
+      </MacTooltipProvider>
+    );
+  }
 
   return (
     <MacTooltipProvider delay={420}>

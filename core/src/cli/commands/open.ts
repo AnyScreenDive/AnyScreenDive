@@ -8,10 +8,12 @@ export async function runOpenCommand(args: string[], ctx: CliContext): Promise<v
     options: {
       plugin: { type: "string" },
       device: { type: "string" },
+      "print-url": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
   });
   const asJson = Boolean(parsed.values.json);
+  const printOnly = Boolean(parsed.values["print-url"]);
   const pluginId = parsed.values.plugin?.trim();
   const deviceId = parsed.values.device?.trim();
   const redirectTo =
@@ -20,6 +22,21 @@ export async function runOpenCommand(args: string[], ctx: CliContext): Promise<v
       : "/";
 
   const bootstrap = await ctx.daemon.createBootstrapUrl(redirectTo);
+  if (printOnly) {
+    emitResult(
+      ctx,
+      asJson,
+      {
+        ok: true,
+        launched: false,
+        port: bootstrap.port,
+        url: bootstrap.url,
+      },
+      () => bootstrap.url,
+    );
+    return;
+  }
+
   const launch = await ctx.launchChromeApp({
     dataDir: ctx.dataDir,
     bootstrapUrl: bootstrap.url,

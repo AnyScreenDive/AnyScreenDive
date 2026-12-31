@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AuthSessionRequestSchema,
+  AuthStatusResponseSchema,
   CLI_EXIT_CODES,
   ControlEventSchema,
+  CoreEndpointInfoSchema,
   DeviceDTOSchema,
   DeviceInputBatchRequestSchema,
   DeviceInputCapabilitySchema,
@@ -383,5 +386,42 @@ test("v1.0 freeze additions validate aliases, 7-state fallback, wait timeout, to
       events: Array.from({ length: 65 }, () => ({ type: "wait", durationMs: 10 })),
     }).success,
     false,
+  );
+  // Remote auto-HTTPS endpoint metadata and auth session/status schemas.
+  const baseEndpoint = {
+    pid: 42,
+    port: 19627,
+    token: "tok",
+    version: "0.1.0",
+    coreVersion: "0.1.0",
+    coreBuild: "0.1.0",
+    channel: "release",
+    startedAt: "2026-12-31T00:00:00Z",
+  };
+  assert.equal(CoreEndpointInfoSchema.parse(baseEndpoint).protocol, undefined);
+  const httpsEndpoint = CoreEndpointInfoSchema.parse({
+    ...baseEndpoint,
+    bindHost: "0.0.0.0",
+    protocol: "https",
+    caCertPath: "/tmp/ca.pem",
+    publicUrls: ["https://203.0.113.10:19627"],
+    tlsTier: "local-ca",
+  });
+  assert.equal(httpsEndpoint.protocol, "https");
+  assert.equal(httpsEndpoint.tlsTier, "local-ca");
+  assert.deepEqual(httpsEndpoint.publicUrls, ["https://203.0.113.10:19627"]);
+  assert.equal(CoreEndpointInfoSchema.safeParse({ ...baseEndpoint, tlsTier: "self-signed" }).success, false);
+  assert.deepEqual(AuthSessionRequestSchema.parse({ token: "secret-tok" }), { token: "secret-tok" });
+  assert.equal(AuthSessionRequestSchema.safeParse({ token: "" }).success, false);
+  assert.equal(
+    AuthStatusResponseSchema.parse({
+      ok: true,
+      authenticated: false,
+      tlsEnabled: true,
+      tlsTier: "acme",
+      caAvailable: false,
+      caCertUrl: null,
+    }).tlsTier,
+    "acme",
   );
 });
