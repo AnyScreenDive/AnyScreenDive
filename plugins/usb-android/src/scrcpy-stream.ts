@@ -127,6 +127,26 @@ export async function isTrustedScrcpyJarFile(filePath: string, expectedSha256?: 
   return bytes !== null && isValidScrcpyJar(bytes, expectedSha256);
 }
 
+const SCRCPY_CANDIDATE_TIMEOUT_MS = 10_000;
+const SCRCPY_TOTAL_TIMEOUT_MS = 25_000;
+
+export function buildScrcpyDownloadCandidates(version: string, mirrorEnv?: string | null): string[] {
+  const fileName = `scrcpy-server-v${version}`;
+  const out = new Set<string>();
+  for (const rawEntry of (mirrorEnv ?? "").split(",")) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    if (entry.includes("{version}")) out.add(entry.replaceAll("{version}", version));
+    else if (entry.endsWith(fileName) || entry.endsWith(".jar")) out.add(entry);
+    else {
+      const base = entry.replace(/\/+$/, "");
+      out.add(base.includes("/releases/download") ? `${base}/v${version}/${fileName}` : `${base}/${fileName}`);
+    }
+  }
+  out.add(`https://github.com/Genymobile/scrcpy/releases/download/v${version}/${fileName}`);
+  return [...out];
+}
+
 export async function resolveScrcpyServer(opts: {
   dataDir: string;
   logger: PluginLogger;
@@ -197,46 +217,57 @@ export async function resolveScrcpyServer(opts: {
   if (existing) return existing;
 
   const task = (async (): Promise<ScrcpyServerInfo> => {
-    const url = `https://github.com/Genymobile/scrcpy/releases/download/v${version}/scrcpy-server-v${version}`;
-    const hint = `Set SCRCPY_SERVER_PATH or run: npx @yume-chan/fetch-scrcpy-server ${version}`;
-    opts.logger.info(`Downloading scrcpy-server v${version} (Apache-2.0) to ${cachedPath}`);
-    const timeoutSig = AbortSignal.timeout(30_000);
-    const sig = opts.signal ? AbortSignal.any([opts.signal, timeoutSig]) : timeoutSig;
-    let bytes: Uint8Array;
-    try {
-      bytes = await pRetry(
-        async () => {
-          const response = await fetch(url, { signal: sig });
-          if (!response.ok) {
-            const err = new OspPluginError({
-              status: 503,
-              errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
-              message: `Failed to download scrcpy-server v${version} (HTTP ${response.status}). ${hint}`,
-            });
-            if (response.status >= 400 && response.status < 500 && response.status !== 429) throw new AbortError(err);
-            throw err;
-          }
-          const payload = new Uint8Array(await response.arrayBuffer());
-          if (!isValidScrcpyJar(payload, expectedSha256)) {
-            throw new AbortError(
-              new OspPluginError({
+    const candidates = buildScrcpyDownloadCandidates(version, process.env.ANYSCREENDIVE_SCRCPY_MIRROR_URL);
+    const hint = `Set SCRCPY_SERVER_PATH, ANYSCREENDIVE_SCRCPY_MIRROR_URL, or HTTPS_PROXY; or run: npx @yume-chan/fetch-scrcpy-server ${version}`;
+    const totalSig = AbortSignal.timeout(SCRCPY_TOTAL_TIMEOUT_MS);
+    const outerSig = opts.signal ? AbortSignal.any([opts.signal, totalSig]) : totalSig;
+    let bytes: Uint8Array | null = null;
+    const failures: string[] = [];
+    for (const url of candidates) {
+      if (outerSig.aborted) break;
+      opts.logger.info(`Downloading scrcpy-server v${version} (Apache-2.0) from ${url}`);
+      const candSig = AbortSignal.any([outerSig, AbortSignal.timeout(SCRCPY_CANDIDATE_TIMEOUT_MS)]);
+      try {
+        bytes = await pRetry(
+          async () => {
+            const response = await fetch(url, { signal: candSig });
+            if (!response.ok) {
+              const err = new OspPluginError({
                 status: 503,
                 errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
-                message: `${expectedSha256 ? `Downloaded scrcpy-server v${version} failed ZIP/SHA-256 verification.` : "Downloaded scrcpy-server archive is invalid or unexpectedly small."} ${hint}`,
-              }),
-            );
-          }
-          return payload;
-        },
-        { retries: 2, minTimeout: 400, maxTimeout: 1_200, signal: sig },
-      );
-    } catch (err) {
-      if (opts.signal?.aborted || err instanceof OspPluginError) throw err;
-      const reason = timeoutSig.aborted ? "request timed out after 30s" : toErrorMessage(err);
+                message: `HTTP ${response.status}`,
+              });
+              if (response.status >= 400 && response.status < 500 && response.status !== 429) throw new AbortError(err);
+              throw err;
+            }
+            const payload = new Uint8Array(await response.arrayBuffer());
+            if (!isValidScrcpyJar(payload, expectedSha256)) {
+              throw new AbortError(
+                new OspPluginError({
+                  status: 503,
+                  errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
+                  message: expectedSha256 ? "failed ZIP/SHA-256 verification" : "archive is invalid or unexpectedly small",
+                }),
+              );
+            }
+            return payload;
+          },
+          { retries: 1, minTimeout: 300, maxTimeout: 800, signal: candSig },
+        );
+        break;
+      } catch (err) {
+        if (opts.signal?.aborted) throw err;
+        const reason = candSig.aborted ? `timed out after ${Math.round(SCRCPY_CANDIDATE_TIMEOUT_MS / 1000)}s` : toErrorMessage(err);
+        failures.push(`${url} (${reason})`);
+        opts.logger.warn(`scrcpy-server download attempt failed from ${url}: ${reason}`);
+      }
+    }
+    if (!bytes) {
+      const detail = failures.length > 0 ? failures.join("; ") : totalSig.aborted ? `timed out after ${Math.round(SCRCPY_TOTAL_TIMEOUT_MS / 1000)}s` : "no reachable source";
       throw new OspPluginError({
         status: 503,
         errorCode: "SCRCPY_SERVER_DOWNLOAD_FAILED",
-        message: `Failed to download scrcpy-server v${version} (${reason}). ${hint}`,
+        message: `Failed to download scrcpy-server v${version} (${detail}). ${hint}`,
       });
     }
     await mkdir(opts.dataDir, { recursive: true });

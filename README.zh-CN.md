@@ -96,7 +96,15 @@ node core/dist/cli.mjs task run \
 
 ## 远程 Linux 自动 HTTPS
 
-在 Linux 上一键完成初始化（检测 `nvm`/Node >= 24、构建、`skydive/.venv`、可选运行时探针及 `systemd --user` 单元生成）：
+在干净 Linux 上一条命令零前置安装（自动下载并校验 Node >= 24、通过独立 `uv` 自动补齐 Python 3.12 精简 `.venv`、生成 `~/.local/bin/{anyscreendive,asd}` 快捷命令、自动测速安装 Chromium 并用 `ldd` 检查/补齐共享库，运行时安装全程无需 `sudo`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash
+# 安装完成后直接启动远程自动 HTTPS：
+curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+```
+
+在已有克隆目录内初始化（支持 `--dev`、`--install-browser`、`--print-systemd`）：
 
 ```bash
 bash scripts/setup-linux.sh --install-browser
@@ -106,13 +114,13 @@ bash scripts/setup-linux.sh --print-systemd
 在远端 Linux 或无头主机上一键启用自动 HTTPS（同端口复用 HTTP `308` 跳转与 HTTPS，按 `custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` 依次回退）：
 
 ```bash
-node core/dist/cli.mjs serve --remote
-node core/dist/cli.mjs tls info
-node core/dist/cli.mjs tls trust-cmd
-node core/dist/cli.mjs open --print-url
+anyscreendive serve --remote
+anyscreendive tls info
+anyscreendive tls trust-cmd
+anyscreendive open --print-url
 ```
 
-无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存。Cloudflare DNS-01、`systemd --user` 配置与带 SHA-256 指纹校验的 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
+`install.sh` 支持 `--dir`、`--branch`、`--repo-url`、`--no-browser`、`--remote` 与 `--dev`。无头 Linux（未设置 `DISPLAY`/`WAYLAND_DISPLAY`）运行 `open` 会自动回退为打印远程启动链接。浏览器探测依次支持 `ANYSCREENDIVE_BROWSER_BIN`、`CHROME_PATH`、系统 Chrome/Chromium（含 `/snap/bin/chromium`）、Edge 与 Playwright Chromium 缓存；Android `scrcpy-server` 下载支持 `SCRCPY_SERVER_PATH` 离线覆盖与 `ANYSCREENDIVE_SCRCPY_MIRROR_URL` 镜像回退。Cloudflare DNS-01、`systemd --user` 配置与带 SHA-256 指纹校验的 CA 信任命令见 [docs/remote-https.md](docs/remote-https.md)。
 
 ## 常用校验命令
 

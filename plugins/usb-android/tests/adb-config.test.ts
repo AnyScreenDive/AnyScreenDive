@@ -20,6 +20,7 @@ import {
 } from "../src/adb.ts";
 import {
   DEFAULT_SCRCPY_SERVER_SHA256,
+  buildScrcpyDownloadCandidates,
   computePreFrameBackoffMs,
   isTrustedScrcpyJarFile,
   isValidScrcpyJar,
@@ -109,6 +110,22 @@ test("scrcpy failure summarization, UTF-8 close-reason truncation, and pre-frame
   assert.equal(computePreFrameBackoffMs(1, true), 2_000);
   assert.equal(computePreFrameBackoffMs(3, true), 8_000);
   assert.equal(computePreFrameBackoffMs(10, true), 30_000);
+
+  assert.deepEqual(buildScrcpyDownloadCandidates("3.3.3"), [
+    "https://github.com/Genymobile/scrcpy/releases/download/v3.3.3/scrcpy-server-v3.3.3",
+  ]);
+  assert.deepEqual(
+    buildScrcpyDownloadCandidates(
+      "3.3.3",
+      "https://mirror-a.example/scrcpy/, https://mirror-b.example/v{version}/scrcpy-server-v{version}, https://mirror-c.example/releases/download",
+    ),
+    [
+      "https://mirror-a.example/scrcpy/scrcpy-server-v3.3.3",
+      "https://mirror-b.example/v3.3.3/scrcpy-server-v3.3.3",
+      "https://mirror-c.example/releases/download/v3.3.3/scrcpy-server-v3.3.3",
+      "https://github.com/Genymobile/scrcpy/releases/download/v3.3.3/scrcpy-server-v3.3.3",
+    ],
+  );
 });
 
 test("wireless ADB config validation matches OSP instanceConfigSchema and rejects invalid hosts/ports", () => {

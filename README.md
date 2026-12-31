@@ -98,7 +98,15 @@ node core/dist/cli.mjs task run \
 
 ## Remote Linux Auto-HTTPS
 
-Bootstrap on Linux in one command (Node >= 24 via `nvm` if present, build, optional `skydive/.venv`, runtime probe, and `systemd --user` unit generator):
+Zero-prerequisite one-line install on Linux (auto-provisions Node >= 24, Python 3.12 via standalone `uv`, `~/.local/bin/{anyscreendive,asd}`, Chromium + `ldd` shared-lib auto-install, and mirror selection — zero `sudo` needed for runtimes):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash
+# Or install and immediately start remote HTTPS:
+curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+```
+
+From an existing clone (supports `--dev`, `--install-browser`, `--print-systemd`):
 
 ```bash
 bash scripts/setup-linux.sh --install-browser
@@ -108,13 +116,13 @@ bash scripts/setup-linux.sh --print-systemd
 Run Core remotely with zero-touch TLS (`custom` -> Let's Encrypt `acme` HTTP-01/DNS-01 -> `tailscale` -> Auto Local CA `local-ca` fallback) on a single multiplexed port:
 
 ```bash
-node core/dist/cli.mjs serve --remote
-node core/dist/cli.mjs tls info
-node core/dist/cli.mjs tls trust-cmd
-node core/dist/cli.mjs open --print-url
+anyscreendive serve --remote
+anyscreendive tls info
+anyscreendive tls trust-cmd
+anyscreendive open --print-url
 ```
 
-`open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust one-liners.
+`install.sh` supports `--dir`, `--branch`, `--repo-url`, `--no-browser`, `--remote`, and `--dev`. `open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` and `ANYSCREENDIVE_SCRCPY_MIRROR_URL`. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust one-liners.
 
 ## Quick Checks
 

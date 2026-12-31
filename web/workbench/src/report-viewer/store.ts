@@ -91,7 +91,7 @@ const initVid = initA?.video_source_id && VIDEO_SOURCES.some((v) => v.id === ini
 
 export const state = {
   theme: (document.documentElement.dataset.theme === "dark" ? "dark" : "light") as "light" | "dark",
-  drawerOpen: true,
+  drawerOpen: typeof window === "undefined" ? true : window.innerWidth > 820,
   showSuperseded: false,
   stageRoundByIdx: {} as Record<number, string>,
   stageIndex: M.initial_stage_index || ACTIVE_STAGES[0]?.index || STAGES[0]?.index || 1,
@@ -198,7 +198,7 @@ export function mountShellIfNeeded(): void {
     '<header class="topbar"><div class="top-left"><span class="platform-pill" id="platformPill"></span>',
     '<h1 class="run-title" id="runTitle"></h1><span class="verdict-pill" id="verdictPill"></span>',
     `<span class="top-stats tnum" id="topStats"></span></div><div class="top-right">${btn("fail-jumper press hidden", "", 'id="failJumper"')}`,
-    `${btn("top-btn icon-only press", "☾", 'id="themeBtn"')}${btn("top-btn press is-active", L("Inspector", "详情侧栏"), 'id="drawerToggleBtn"')}`,
+    `${btn("top-btn icon-only press", "☾", 'id="themeBtn"')}${btn(`top-btn press${state.drawerOpen ? " is-active" : ""}`, L("Inspector", "详情侧栏"), 'id="drawerToggleBtn"')}`,
     `${btn("top-btn press", L("Metadata", "元信息"), 'id="metaBtn"')}</div></header><div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="ledgerSlot"></div>`,
     '<main class="workspace"><section class="cinema"><div class="canvas-stage" id="canvasStage"></div><div class="context-bar" id="contextBar"></div>',
     `<div class="filmstrip-wrap hidden" id="filmstripWrap"><div class="filmstrip-label">${L("Keyframes", "关键画面")}<span id="filmstripCount" class="tnum"></span></div>`,

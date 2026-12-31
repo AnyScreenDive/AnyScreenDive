@@ -2,12 +2,34 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   PLAYWRIGHT_MIRROR_CANDIDATES,
+  parseMissingSharedLibs,
   rankMirrorsByThroughput,
   resolveMirrorOverrideOrProbe,
+  resolveSiblingNpxCommand,
   type MirrorProbeResult,
 } from "../src/cli/commands/browser.ts";
 
 describe("browser install mirror selection", () => {
+  it("resolves sibling npx next to node execPath or falls back to bare npx", () => {
+    const resolved = resolveSiblingNpxCommand(process.platform, process.execPath);
+    assert.ok(resolved.npxCmd.length > 0);
+    const missing = resolveSiblingNpxCommand("linux", "/nonexistent-node-dir/bin/node");
+    assert.deepEqual(missing, { npxCmd: "npx", binDir: null });
+  });
+
+  it("parses, deduplicates, and sorts missing shared libraries from ldd output", () => {
+    const sample = [
+      "\tlinux-vdso.so.1 (0x00007fff12345000)",
+      "\tlibnspr4.so => not found",
+      "\tlibnss3.so => /lib/x86_64-linux-gnu/libnss3.so (0x00007f00)",
+      "\tlibgbm.so.1 => not found",
+      "\tlibnspr4.so => not found",
+      "\tlibatk-1.0.so.0 => not found",
+    ].join("\n");
+    assert.deepEqual(parseMissingSharedLibs(sample), ["libatk-1.0.so.0", "libgbm.so.1", "libnspr4.so"]);
+    assert.deepEqual(parseMissingSharedLibs("\tlinux-vdso.so.1 (0x0)\n"), []);
+  });
+
   it("ranks healthy mirrors by descending throughput and breaks ties by lower latency", () => {
     const ranked = rankMirrorsByThroughput([
       { url: "https://a.example", ok: true, status: 206, bytes: 1000, elapsedMs: 500, bytesPerSec: 200_000 },

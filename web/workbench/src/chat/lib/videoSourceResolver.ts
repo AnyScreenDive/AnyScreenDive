@@ -1,6 +1,7 @@
-import type {
-  SwiftMergedRetry, SwiftMergedSegment, SwiftPiStageReview, SwiftRunCard, SwiftStageItem,
-} from "../types";
+import {
+  summarizeRunAssertionCounts, type SwiftMergedRetry, type SwiftMergedSegment,
+  type SwiftPiStageReview, type SwiftRunCard, type SwiftStageItem,
+} from "../types.ts";
 
 export type RunVideoSourceKind = "primary" | "segment" | "retry";
 export interface RunVideoSource {
@@ -219,6 +220,22 @@ export function collectAssertionDisplayRows(card: SwiftRunCard) {
     if (!seen.has(s.index)) { seen.add(s.index); displayRows.push(s); }
   }
   return { activeStages, displayRows, toolNotes: activeStages.filter((s) => s.auditTier === "tool" && s.auditReason && !seen.has(s.index)), assertStages };
+}
+
+/** Computes header assertion counts from the same rows and reducer used by `RunAssertionPanel`. */
+export function computeRunCardHeaderCounts(card: SwiftRunCard) {
+  const { activeStages, displayRows, assertStages } = collectAssertionDisplayRows(card);
+  const counts = summarizeRunAssertionCounts(displayRows, assertStages, card.inconclusiveCount);
+  const totalAssertions = counts.passedCount + counts.failedCount + counts.inconclusiveCount + counts.skippedCount;
+  const totalSteps = card.totalStages > 0 ? card.totalStages : activeStages.length;
+  const hasPureActionStages = assertStages.length > 0 && assertStages.length < totalSteps;
+  const showAssertionBreakdown = totalAssertions > 0 && (hasPureActionStages || totalAssertions !== totalSteps);
+  return {
+    passedAssertions: counts.passedCount,
+    totalAssertions,
+    totalSteps,
+    showAssertionBreakdown,
+  };
 }
 
 export function buildSeekEntries(card: SwiftRunCard, displayRows: SwiftStageItem[], toolNotes: SwiftStageItem[], precomputed?: RunVideoSource[]): SeekTargetEntry[] {

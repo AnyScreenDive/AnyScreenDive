@@ -283,6 +283,7 @@ export function renderDrawer(): void {
   const drawer = $("drawer");
   if (drawer) {
     drawer.classList.toggle("is-collapsed", !state.drawerOpen);
+    drawer.classList.toggle("is-open", state.drawerOpen);
     drawer.inert = !state.drawerOpen;
   }
   const [st, scroll] = [stageByIdx.get(state.stageIndex) || STAGES[0], $("drawerScroll")];

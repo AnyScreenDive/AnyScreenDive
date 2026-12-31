@@ -1,5 +1,7 @@
-import { parseArgs } from "node:util";
+import fsSync from "node:fs";
 import os from "node:os";
+import path from "node:path";
+import { parseArgs } from "node:util";
 import { execa } from "execa";
 import { detectChromeBinaries } from "../../config/runtimes.ts";
 import { CliExitError, EXIT_ERROR, EXIT_USAGE, emitResult, writeErr, writeOut, type CliContext } from "../cli-io.ts";
@@ -126,9 +128,102 @@ async function runStreamingCommand(
   return res.exitCode ?? 1;
 }
 
+export function resolveSiblingNpxCommand(platform: NodeJS.Platform, execPath = process.execPath): {
+  npxCmd: string;
+  binDir: string | null;
+} {
+  const name = platform === "win32" ? "npx.cmd" : "npx";
+  const dir = execPath ? path.dirname(execPath) : "";
+  if (dir) {
+    const candidate = path.join(dir, name);
+    if (fsSync.existsSync(candidate)) {
+      return { npxCmd: candidate, binDir: dir };
+    }
+  }
+  return { npxCmd: name, binDir: null };
+}
+
+function buildExecEnv(baseEnv: NodeJS.ProcessEnv, binDir: string | null, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...baseEnv, ...extra };
+  if (binDir) {
+    const currentPath = merged.PATH ?? "";
+    const parts = currentPath.split(path.delimiter).filter(Boolean);
+    if (!parts.includes(binDir)) {
+      merged.PATH = currentPath ? `${binDir}${path.delimiter}${currentPath}` : binDir;
+    }
+  }
+  return merged;
+}
+
 async function canRunPasswordlessSudo(): Promise<boolean> {
   const res = await execa("sudo", ["-n", "true"], { reject: false, timeout: 3_000, windowsHide: true }).catch(() => null);
   return Boolean(res && res.exitCode === 0);
+}
+
+/** Parses `ldd` stdout lines into a sorted, deduplicated list of missing shared library names. */
+export function parseMissingSharedLibs(lddOutput: string): string[] {
+  const missing = new Set<string>();
+  for (const rawLine of lddOutput.split(/\r?\n/)) {
+    const match = /^\s*([^\s=>]+)\s*=>\s*not found\b/i.exec(rawLine);
+    if (match?.[1]) missing.add(match[1]);
+  }
+  return [...missing].sort();
+}
+
+async function checkMissingSharedLibs(browserPath: string): Promise<string[]> {
+  const res = await execa("ldd", [browserPath], { reject: false, timeout: 5_000, windowsHide: true }).catch(() => null);
+  if (!res || (!res.stdout && !res.stderr)) return [];
+  return parseMissingSharedLibs(`${res.stdout}\n${res.stderr}`);
+}
+
+async function ensureLinuxSharedLibs(params: {
+  browserPath: string;
+  withDeps: boolean;
+  npmRegistry: string;
+  npxCmd: string;
+  childEnv: NodeJS.ProcessEnv;
+  asJson: boolean;
+  ctx: CliContext;
+  log: (msg: string) => void;
+}): Promise<{ depsInstalled: boolean; missingSharedLibs: string[]; depsHint?: string }> {
+  let missingSharedLibs = await checkMissingSharedLibs(params.browserPath);
+  const isRoot = typeof process.geteuid === "function" && process.geteuid() === 0;
+  let depsInstalled = false;
+  let depsHint: string | undefined;
+  const shouldInstallDeps = missingSharedLibs.length > 0 || (params.withDeps && isRoot);
+  if (shouldInstallDeps && (isRoot || await canRunPasswordlessSudo())) {
+    if (missingSharedLibs.length > 0) {
+      params.log(`Detected missing shared libraries for ${params.browserPath}: ${missingSharedLibs.join(", ")}. Installing system deps...`);
+    }
+    const depsArgs = ["--yes", `--registry=${params.npmRegistry}`, "playwright", "install-deps", "chromium"];
+    const cmd = isRoot ? params.npxCmd : "sudo";
+    const fullArgs = isRoot
+      ? depsArgs
+      : [
+          "-n",
+          "env",
+          `PATH=${params.childEnv.PATH ?? "/usr/bin:/bin"}`,
+          ...(params.childEnv.PLAYWRIGHT_DOWNLOAD_HOST ? [`PLAYWRIGHT_DOWNLOAD_HOST=${params.childEnv.PLAYWRIGHT_DOWNLOAD_HOST}`] : []),
+          params.npxCmd,
+          ...depsArgs,
+        ];
+    const depsCode = await runStreamingCommand(cmd, fullArgs, params.childEnv, params.asJson, params.ctx);
+    missingSharedLibs = await checkMissingSharedLibs(params.browserPath);
+    depsInstalled = depsCode === 0 && missingSharedLibs.length === 0;
+    if (!depsInstalled) {
+      depsHint = "sudo npx playwright install-deps chromium";
+      if (missingSharedLibs.length > 0) {
+        params.log(`Warning: missing shared libraries remain after install-deps: ${missingSharedLibs.join(", ")}. Run: ${depsHint}`);
+      } else {
+        params.log(`Warning: system dependency installation failed (exit ${depsCode}). Run: ${depsHint}`);
+      }
+    }
+  } else if (missingSharedLibs.length > 0) {
+    depsHint = "sudo npx playwright install-deps chromium";
+    params.log(`Missing shared libraries for ${params.browserPath}: ${missingSharedLibs.join(", ")}`);
+    params.log(`Install system deps with root/sudo: ${depsHint}`);
+  }
+  return { depsInstalled, missingSharedLibs, ...(depsHint ? { depsHint } : {}) };
 }
 
 export async function runBrowserCommand(args: string[], ctx: CliContext): Promise<void> {
@@ -150,9 +245,36 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
   const withDeps = Boolean(parsed.values["with-deps"]);
   const log = (msg: string) => (asJson ? writeErr(ctx, msg) : writeOut(ctx, msg));
 
+  const { npxCmd, binDir: nodeBinDir } = resolveSiblingNpxCommand(ctx.platform);
+  const baseChildEnv = buildExecEnv(ctx.env, nodeBinDir);
   if (!force) {
     const existing = await detectChromeBinaries(ctx.platform, os.homedir(), ctx.env);
     if (existing[0]) {
+      let linuxDeps: { depsInstalled: boolean; missingSharedLibs: string[]; depsHint?: string } | undefined;
+      if (ctx.platform === "linux") {
+        const preMissing = await checkMissingSharedLibs(existing[0]);
+        if (preMissing.length > 0 || withDeps) {
+          const npmSelPre = await resolveMirrorOverrideOrProbe({
+            label: "npm registry",
+            envValue: ctx.env.NPM_CONFIG_REGISTRY ?? ctx.env.npm_config_registry,
+            envHint: "NPM_CONFIG_REGISTRY or HTTPS_PROXY",
+            candidates: NPM_REGISTRY_CANDIDATES,
+            probe: (url) => probeMirrorUrl(url, "/zod"),
+          });
+          linuxDeps = await ensureLinuxSharedLibs({
+            browserPath: existing[0],
+            withDeps,
+            npmRegistry: npmSelPre.selected,
+            npxCmd,
+            childEnv: baseChildEnv,
+            asJson,
+            ctx,
+            log,
+          });
+        } else {
+          linuxDeps = { depsInstalled: false, missingSharedLibs: [] };
+        }
+      }
       emitResult(
         ctx,
         asJson,
@@ -162,8 +284,14 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
           downloadHost: null,
           npmRegistry: null,
           alreadyInstalled: true,
+          ...(linuxDeps ? linuxDeps : {}),
         },
-        () => `Browser already installed: ${existing[0]} (pass --force to reinstall Playwright Chromium)`,
+        () => [
+          `Browser already installed: ${existing[0]} (pass --force to reinstall Playwright Chromium)`,
+          ...(linuxDeps && linuxDeps.missingSharedLibs.length > 0
+            ? [`  Missing shared libs: ${linuxDeps.missingSharedLibs.join(", ")}`, `  Run: ${linuxDeps.depsHint ?? "sudo npx playwright install-deps chromium"}`]
+            : []),
+        ],
       );
       return;
     }
@@ -191,14 +319,13 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
   const npmNote = npmSel.fromEnv ? " (env)" : "";
   log(`Selected npm registry: ${npmSel.selected}${npmNote}`);
 
-  const npxCmd = ctx.platform === "win32" ? "npx.cmd" : "npx";
   let selectedDownloadHost = pwSel.selected;
-  let childEnv: NodeJS.ProcessEnv = { ...ctx.env, PLAYWRIGHT_DOWNLOAD_HOST: selectedDownloadHost };
+  let childEnv: NodeJS.ProcessEnv = buildExecEnv(ctx.env, nodeBinDir, { PLAYWRIGHT_DOWNLOAD_HOST: selectedDownloadHost });
   let installCode = 1;
   for (let i = 0; i < pwCandidates.length; i += 1) {
     const candidate = pwCandidates[i]!;
     selectedDownloadHost = candidate;
-    childEnv = { ...ctx.env, PLAYWRIGHT_DOWNLOAD_HOST: candidate };
+    childEnv = buildExecEnv(ctx.env, nodeBinDir, { PLAYWRIGHT_DOWNLOAD_HOST: candidate });
     const probeMatch = pwSel.probes.find((p) => stripTrailingSlashes(p.url) === candidate);
     const pwSpeed = probeMatch ? ` (${Math.round(probeMatch.bytesPerSec / 1024)} KB/s)` : " (env)";
     log(`Selected Playwright mirror: ${candidate}${pwSpeed}`);
@@ -218,29 +345,6 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
     throw new CliExitError(EXIT_ERROR, `Playwright Chromium installation failed (exit ${installCode}).`);
   }
 
-  let depsInstalled = false;
-  let depsHint: string | undefined;
-  if (ctx.platform === "linux") {
-    const isRoot = typeof process.geteuid === "function" && process.geteuid() === 0;
-    const shouldInstallDeps = withDeps || isRoot;
-    if (shouldInstallDeps && (isRoot || await canRunPasswordlessSudo())) {
-      const depsArgs = ["--yes", `--registry=${npmSel.selected}`, "playwright", "install-deps", "chromium"];
-      const cmd = isRoot ? npxCmd : "sudo";
-      const fullArgs = isRoot ? depsArgs : ["-n", npxCmd, ...depsArgs];
-      const depsCode = await runStreamingCommand(cmd, fullArgs, childEnv, asJson, ctx);
-      depsInstalled = depsCode === 0;
-      if (!depsInstalled) {
-        depsHint = "sudo npx playwright install-deps chromium";
-        log(`Warning: system dependency installation failed (exit ${depsCode}). Run: ${depsHint}`);
-      }
-    } else if (withDeps || !(await detectChromeBinaries(ctx.platform, os.homedir(), ctx.env))[0]) {
-      depsHint = "sudo npx playwright install-deps chromium";
-      log(`Linux shared library hint (run once if Chromium fails to start): ${depsHint}`);
-    } else {
-      depsHint = "sudo npx playwright install-deps chromium";
-    }
-  }
-
   const found = await detectChromeBinaries(ctx.platform, os.homedir(), ctx.env);
   if (!found[0]) {
     throw new CliExitError(
@@ -248,6 +352,19 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
       "Playwright finished installing, but no Chrome/Chromium executable was detected. Check PLAYWRIGHT_BROWSERS_PATH or set ANYSCREENDIVE_BROWSER_BIN.",
     );
   }
+
+  const linuxDeps = ctx.platform === "linux"
+    ? await ensureLinuxSharedLibs({
+        browserPath: found[0],
+        withDeps,
+        npmRegistry: npmSel.selected,
+        npxCmd,
+        childEnv,
+        asJson,
+        ctx,
+        log,
+      })
+    : undefined;
 
   emitResult(
     ctx,
@@ -258,13 +375,17 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
       downloadHost: selectedDownloadHost,
       npmRegistry: npmSel.selected,
       alreadyInstalled: false,
-      ...(ctx.platform === "linux" ? { depsInstalled, ...(depsHint ? { depsHint } : {}) } : {}),
+      ...(linuxDeps ? linuxDeps : {}),
     },
     () => [
       `Installed Playwright Chromium: ${found[0]}`,
       `  Download host: ${selectedDownloadHost}`,
       `  npm registry: ${npmSel.selected}`,
-      ...(ctx.platform === "linux" && !depsInstalled && depsHint ? [`  If shared libs are missing, run: ${depsHint}`] : []),
+      ...(linuxDeps && linuxDeps.missingSharedLibs.length > 0
+        ? [`  Missing shared libs: ${linuxDeps.missingSharedLibs.join(", ")}`, `  Run: ${linuxDeps.depsHint ?? "sudo npx playwright install-deps chromium"}`]
+        : ctx.platform === "linux"
+          ? [`  Shared libs: ok${linuxDeps?.depsInstalled ? " (auto-installed deps)" : ""}`]
+          : []),
     ],
   );
 }

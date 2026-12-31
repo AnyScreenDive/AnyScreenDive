@@ -12,7 +12,7 @@ import {
 import { formatElapsedSec, useLiveElapsedSec } from "../lib/timeFormat";
 import { safeChatUrl } from "../lib/safeUrl.ts";
 import { cx } from "../lib/ui";
-import { resolveRunVideoSources } from "../lib/videoSourceResolver";
+import { computeRunCardHeaderCounts, resolveRunVideoSources } from "../lib/videoSourceResolver";
 import { useHostTransport } from "../transport";
 import {
   isInconclusiveVerdict, isRunCardInconclusive, resolveRunOutcome,
@@ -358,13 +358,11 @@ export const RunCard = memo(function RunCard({
           ? (/无法判定|无法确认/.test(rawStatusText) ? chatPick("Inconclusive", rawStatusText) : chatPick("Inconclusive", "无法确认"))
           : cleanedStatusLabel,
   );
-  const assertedStages = activeStages.filter((s) => Boolean(s.assertText?.trim()));
-  const passedAssertions = assertedStages.filter((s) => s.auditPassed === true).length;
-  const hasPureActionStages = assertedStages.length > 0 && assertedStages.length < totalSteps;
+  const headerCounts = useMemo(() => computeRunCardHeaderCounts(card), [card]);
   const headerStepLabel = totalSteps > 0
     ? card.isTerminal
-      ? hasPureActionStages
-        ? chatPick(`${passedAssertions}/${assertedStages.length} assertions · ${totalSteps} stages`, `${passedAssertions}/${assertedStages.length} 断言 · ${totalSteps} 阶段`)
+      ? headerCounts.showAssertionBreakdown
+        ? chatPick(`${headerCounts.passedAssertions}/${headerCounts.totalAssertions} assertions · ${totalSteps} stages`, `${headerCounts.passedAssertions}/${headerCounts.totalAssertions} 断言 · ${totalSteps} 阶段`)
         : chatPick(`${card.stagesPassed}/${totalSteps} passed`, `${card.stagesPassed}/${totalSteps} 步通过`)
       : pendingAudit.length > 0
         ? chatPick(`${execDoneCount}/${totalSteps} executed · ${pendingAudit.length} verifying`, `已执行 ${execDoneCount}/${totalSteps} 步 · 核验中 ${pendingAudit.length}`)

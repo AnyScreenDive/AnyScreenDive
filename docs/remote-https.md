@@ -21,14 +21,30 @@ If Tier 2 ACME fails transiently at startup, Core logs a warning and falls back 
 
 ## 2. Quick Start Commands
 
-### One-command Linux bootstrap
+### One-command Linux bootstrap (zero prerequisites)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/sydeEvans/AnyScreenDive/main/scripts/install.sh | bash -s -- --remote
+```
+
+Or from an existing checkout:
 
 ```bash
 bash scripts/setup-linux.sh --install-browser
 bash scripts/setup-linux.sh --print-systemd
 ```
 
-`setup-linux.sh` checks Node >= 24 (loading `~/.nvm/nvm.sh` when present), auto-probes npm/PyPI public mirrors (respecting `HTTP_PROXY`/`HTTPS_PROXY`, `NPM_CONFIG_REGISTRY`, and `PIP_INDEX_URL`), runs `npm run setup && npm run build`, creates a lean `skydive/.venv` (`--no-deps` on `skydive/upstream` to skip ~100 MB of unused voice/ONNX wheels; pass `--dev` for test extras) if Python >= 3.12 is available, optionally delegates `--install-browser` to `node core/dist/cli.mjs browser install` (mirror-probed Playwright Chromium installer), and probes Chrome/Playwright, `adb`, `ffmpeg`, and VNC with exact Debian/Ubuntu install hints. `--print-systemd` outputs a ready-to-use `systemd --user` unit using your resolved `node` binary and repo path.
+`install.sh` checks `curl`/`git`, clones or fast-forwards the repository (supports `--dir`, `--branch`, `--repo-url`, `--no-browser`, `--remote`, `--dev`), and invokes `scripts/setup-linux.sh`.
+
+`setup-linux.sh` requires zero `sudo` for runtimes:
+- If Node.js >= 24 is missing (and not found under `~/.local/share/anyscreendive/node` or `nvm`), it probes `npmmirror.com/mirrors/node` vs `nodejs.org/dist`, downloads the official `node-v24.x-linux-<x64|arm64>.tar.{xz,gz}`, verifies `SHASUMS256.txt`, and extracts it privately into `~/.local/share/anyscreendive/node`.
+- Runs mirror-probed `npm run setup && npm run build`.
+- If system Python >= 3.12 with `venv`/`ensurepip` is available, reuses it; otherwise bootstraps standalone `uv` from the fastest ranked PyPI wheel into `~/.local/share/anyscreendive/bin/uv`, runs `uv python install 3.12` (using `npmmirror.com/mirrors/python-build-standalone` automatically when `github.com` is unreachable, or `UV_PYTHON_INSTALL_MIRROR`), and creates a lean `skydive/.venv` (`--no-deps` on `skydive/upstream` to skip ~100 MB of unused voice/ONNX wheels; pass `--dev` for test extras).
+- Writes executable launchers `~/.local/bin/anyscreendive` and `~/.local/bin/asd` pinned to the resolved Node binary.
+- When `--install-browser` is passed, runs `anyscreendive browser install`, which probes Playwright CDN mirrors, runs `ldd` on the installed Chromium binary, auto-installs missing shared libraries when running as root or with passwordless `sudo`, and re-checks `ldd` (printing the exact missing `.so` list if `sudo` is unavailable).
+- Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` (offline jar) and `ANYSCREENDIVE_SCRCPY_MIRROR_URL` (comma-separated mirror URLs/templates with SHA-256 verification and bounded timeouts).
+- `--print-systemd` outputs a ready-to-use `systemd --user` unit using your resolved `node` binary and repo path.
 
 ### Remote LAN server (zero config, Auto Local CA or Tailscale)
 
