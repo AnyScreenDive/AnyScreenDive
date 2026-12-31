@@ -147,6 +147,12 @@ export function LiveViewportCanvas({
   const { addToast } = useWorkbenchStore();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const pointerTrackerRef = useRef(new ActivePointerTracker());
+  const pendingInputRef = useRef<{
+    move: { kind: "json"; event: DeviceInputEvent } | { kind: "touch"; nx: number; ny: number } | null;
+    hover: DeviceInputEvent | null;
+    scroll: { x: number; y: number; deltaX: number; deltaY: number; isMouse: boolean } | null;
+    rafId: number | null;
+  }>({ move: null, hover: null, scroll: null, rafId: null });
 
   const isDirtyRect = device.capabilities.codecs[0] === "dirty-rect";
   const initialTier: MediaDecoderTier = isDirtyRect
@@ -222,10 +228,59 @@ export function LiveViewportCanvas({
   const buttonName = (button: number): "left" | "middle" | "right" =>
     button === 2 ? "right" : button === 1 ? "middle" : "left";
 
+  const flushPendingInputs = useCallback((skipHover = false) => {
+    const pending = pendingInputRef.current;
+    if (pending.rafId !== null) {
+      cancelAnimationFrame(pending.rafId);
+      pending.rafId = null;
+    }
+    const move = pending.move;
+    const hover = pending.hover;
+    const scroll = pending.scroll;
+    pending.move = null;
+    pending.hover = null;
+    pending.scroll = null;
+    if (move) {
+      if (move.kind === "json") sendJsonEvent(move.event);
+      else {
+        const buf = encodeTouchPacket(BINARY_INPUT.TOUCH_ACTION_MOVE, move.nx, move.ny);
+        sendWorker({ type: "sendBinary", buffer: buf }, [buf]);
+      }
+    } else if (!skipHover && hover) {
+      sendJsonEvent(hover);
+    }
+    if (scroll && (scroll.deltaX !== 0 || scroll.deltaY !== 0)) {
+      if (scroll.isMouse) {
+        sendJsonEvent({ type: "scroll", x: scroll.x, y: scroll.y, deltaX: scroll.deltaX, deltaY: scroll.deltaY });
+      } else {
+        const buf = encodeScrollPacket(scroll.x, scroll.y, scroll.deltaX, scroll.deltaY);
+        sendWorker({ type: "sendBinary", buffer: buf }, [buf]);
+      }
+    }
+  }, [sendJsonEvent, sendWorker]);
+
+  const scheduleInputFlush = useCallback(() => {
+    const pending = pendingInputRef.current;
+    if (pending.rafId !== null) return;
+    pending.rafId = requestAnimationFrame(() => flushPendingInputs());
+  }, [flushPendingInputs]);
+
+  useEffect(() => () => {
+    const pending = pendingInputRef.current;
+    if (pending.rafId !== null) {
+      cancelAnimationFrame(pending.rafId);
+      pending.rafId = null;
+    }
+    pending.move = null;
+    pending.hover = null;
+    pending.scroll = null;
+  }, []);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.focus();
     const mapped = mapPointer(e);
     if (!mapped) return;
+    flushPendingInputs(true);
     if (isAIActive) onManualInterrupt?.();
     e.currentTarget.setPointerCapture(e.pointerId);
     const ev = pointerTrackerRef.current.pointerDown(e.pointerId, mapped.nx, mapped.ny);
@@ -241,15 +296,17 @@ export function LiveViewportCanvas({
     const mapped = mapPointer(e);
     if (!mapped) return;
     const tracked = pointerTrackerRef.current.pointerMove(e.pointerId, mapped.nx, mapped.ny);
+    const pending = pendingInputRef.current;
     if (tracked) {
-      if (supportsMouse || isDirtyRect) {
-        sendJsonEvent({ type: "pointer", action: "move", x: tracked.nx, y: tracked.ny, pointerId: e.pointerId });
-      } else {
-        const buf = encodeTouchPacket(BINARY_INPUT.TOUCH_ACTION_MOVE, tracked.nx, tracked.ny);
-        sendWorker({ type: "sendBinary", buffer: buf }, [buf]);
-      }
+      pending.hover = null;
+      pending.move =
+        supportsMouse || isDirtyRect
+          ? { kind: "json", event: { type: "pointer", action: "move", x: tracked.nx, y: tracked.ny, pointerId: e.pointerId } }
+          : { kind: "touch", nx: tracked.nx, ny: tracked.ny };
+      scheduleInputFlush();
     } else if (supportsHover) {
-      sendJsonEvent({ type: "pointer", action: "hover", x: mapped.nx, y: mapped.ny });
+      pending.hover = { type: "pointer", action: "hover", x: mapped.nx, y: mapped.ny };
+      scheduleInputFlush();
     }
   };
 
@@ -257,6 +314,7 @@ export function LiveViewportCanvas({
     const mapped = mapPointer(e);
     const tracked = pointerTrackerRef.current.pointerUp(e.pointerId, mapped?.nx, mapped?.ny);
     if (!tracked) return;
+    flushPendingInputs(true);
     if (supportsMouse || isDirtyRect) {
       sendJsonEvent({ type: "pointer", action: "up", x: tracked.nx, y: tracked.ny, button: buttonName(e.button), pointerId: e.pointerId });
     } else {
@@ -268,12 +326,16 @@ export function LiveViewportCanvas({
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const mapped = mapPointer(e);
     if (!mapped) return;
-    if (supportsMouse || isDirtyRect) {
-      sendJsonEvent({ type: "scroll", x: mapped.nx, y: mapped.ny, deltaX: e.deltaX, deltaY: e.deltaY });
-    } else {
-      const buf = encodeScrollPacket(mapped.nx, mapped.ny, e.deltaX, e.deltaY);
-      sendWorker({ type: "sendBinary", buffer: buf }, [buf]);
-    }
+    const pending = pendingInputRef.current;
+    const prev = pending.scroll;
+    pending.scroll = {
+      x: mapped.nx,
+      y: mapped.ny,
+      deltaX: (prev?.deltaX ?? 0) + e.deltaX,
+      deltaY: (prev?.deltaY ?? 0) + e.deltaY,
+      isMouse: supportsMouse || isDirtyRect,
+    };
+    scheduleInputFlush();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
@@ -286,6 +348,7 @@ export function LiveViewportCanvas({
     if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
     e.preventDefault();
     e.stopPropagation();
+    flushPendingInputs();
     if (isAIActive && NAV_KEYS.has(e.key)) onManualInterrupt?.();
     const modifiers = extractModifiers(e);
     sendJsonEvent({

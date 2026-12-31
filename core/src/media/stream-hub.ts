@@ -28,6 +28,7 @@ interface ActiveDeviceChannel {
   readonly pluginId: PluginId;
   readonly deviceId: DeviceId;
   readonly queue: PQueue;
+  readonly inputQueue: PQueue;
   readonly parser: OspStreamParser;
   readonly viewerSockets: Map<string, StreamViewerSocket>;
   state: StreamHubState;
@@ -82,6 +83,7 @@ export class DeviceStreamHub {
       pluginId,
       deviceId,
       queue: new PQueue({ concurrency: 1 }),
+      inputQueue: new PQueue({ concurrency: 1 }),
       parser: new OspStreamParser(),
       viewerSockets: new Map(),
       state: createInitialStreamHubState(),
@@ -377,12 +379,19 @@ export class DeviceStreamHub {
     event: DeviceInputEvent,
   ): Promise<void> {
     const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
-    if (channel?.upstream?.handleInput) {
-      await channel.upstream.handleInput(event);
+    const dispatch = async () => {
+      if (channel?.upstream?.handleInput) {
+        await channel.upstream.handleInput(event);
+        return;
+      }
+      const driver = this.registry.getPlugin(pluginId);
+      if (driver) await driver.sendInput(deviceId, [event]);
+    };
+    if (channel) {
+      await channel.inputQueue.add(dispatch);
       return;
     }
-    const driver = this.registry.getPlugin(pluginId);
-    if (driver) await driver.sendInput(deviceId, [event]);
+    await dispatch();
   }
 
   async forwardBinaryInput(
@@ -393,7 +402,7 @@ export class DeviceStreamHub {
     const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
     const acceptsBinary = this.registry.hasFeature(pluginId, OSP_FEATURES.BINARY_INPUT);
     if (acceptsBinary && channel?.upstream?.handleBinaryInput) {
-      await channel.upstream.handleBinaryInput(packet);
+      await channel.inputQueue.add(() => channel.upstream!.handleBinaryInput!(packet));
       return;
     }
     const decoded = decodeBinaryInputPacket(packet);
@@ -414,7 +423,9 @@ export class DeviceStreamHub {
     const driver = this.registry.getPlugin(pluginId);
     // External providers without `binary-input` receive fallback JSON over POST /input, never WS text.
     if (driver && driver.providerKind !== "in-process") {
-      await driver.sendInput(deviceId, [event]);
+      const send = () => driver.sendInput(deviceId, [event!]);
+      if (channel) await channel.inputQueue.add(send);
+      else await send();
       return;
     }
     await this.forwardJsonInput(pluginId, deviceId, event);
@@ -454,6 +465,7 @@ export class DeviceStreamHub {
     const channel = this.channels.get(key);
     if (!channel) return;
     this.channels.delete(key);
+    channel.inputQueue.clear();
     if (channel.graceTimer) clearTimeout(channel.graceTimer);
     if (channel.bufferTimer) clearInterval(channel.bufferTimer);
     await channel.queue.add(async () => {

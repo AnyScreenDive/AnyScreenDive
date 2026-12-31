@@ -40,7 +40,31 @@ describe("x11 h264 Annex-B assembler and ffmpeg args", () => {
     assert.ok(args.includes("libx264"));
     assert.ok(args.includes("yuv420p"));
     assert.ok(args.includes("baseline"));
-    assert.ok(args.includes("repeat-headers=1:sliced-threads=0:aud=1"));
+    assert.equal(args[args.indexOf("-threads") + 1], "4");
+    assert.ok(args.includes("repeat-headers=1:sliced-threads=1:aud=1"));
+  });
+
+  it("reassembles multi-slice sliced-threads=1 frames into single keyframe and delta packets", () => {
+    const asm = new AnnexBFrameAssembler();
+    const aud = nalu("0910", 4);
+    const sps = nalu(SAMPLE_SPS_HEX, 4);
+    const pps = nalu(SAMPLE_PPS_HEX, 4);
+    const idrSlice1 = nalu("6588840033", 4);
+    const idrSlice2 = nalu("6588840044", 4);
+    const pSlice1 = nalu("419a246c41", 4);
+    const pSlice2 = nalu("419a246c42", 4);
+    const stream = concat(aud, sps, pps, idrSlice1, idrSlice2, aud, pSlice1, pSlice2, aud);
+
+    const packets = [...asm.append(stream, 10_000), ...asm.flush(20_000)];
+    const headers = packets.map((p) => decodeFrameHeader(p));
+    assert.deepEqual(
+      headers.map((h) => h.kind),
+      ["session", "config", "keyframe", "delta"],
+    );
+    const keyPayload = packets[2]!.subarray(VIDEO_FRAME_HEADER.HEADER_SIZE);
+    const deltaPayload = packets[3]!.subarray(VIDEO_FRAME_HEADER.HEADER_SIZE);
+    assert.equal(keyPayload.byteLength, idrSlice1.byteLength + idrSlice2.byteLength);
+    assert.equal(deltaPayload.byteLength, pSlice1.byteLength + pSlice2.byteLength);
   });
 
   it("reassembles fragmented 3B/4B Annex-B chunks into OSP session, config, keyframe, and delta packets", () => {

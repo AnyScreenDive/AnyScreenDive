@@ -72,7 +72,7 @@ export function normalizeEvenSize(width: number, height: number): { readonly wid
 
 /**
  * Pure incremental Annex-B H.264 access-unit assembler for `ffmpeg -f h264` streams
- * encoded with `aud=1:repeat-headers=1:sliced-threads=0` and zero B-frames.
+ * encoded with `aud=1:repeat-headers=1:sliced-threads=1` and zero B-frames.
  * Emits OSP v1 packets (`0x80` Session, `0x40` Config, `0x20` Keyframe, `0x00` Delta).
  */
 export class AnnexBFrameAssembler {
@@ -275,12 +275,14 @@ export function buildFfmpegX11H264Args(opts: {
   fps?: number;
   crf?: number;
   maxRateMbps?: number;
+  threads?: number;
 }): string[] {
   const size = normalizeEvenSize(opts.width, opts.height);
   const offsetY = Math.max(0, Math.round(opts.offsetY ?? 0));
   const fps = Math.max(15, Math.min(60, Math.round(opts.fps ?? 60)));
   const crf = Math.max(16, Math.min(35, Math.round(opts.crf ?? 23)));
   const maxRate = Math.max(2, Math.min(20, Math.round(opts.maxRateMbps ?? 8)));
+  const threads = Math.max(1, Math.min(4, Math.round(opts.threads ?? 4)));
   return [
     "-loglevel", "error",
     "-fflags", "nobuffer",
@@ -301,7 +303,8 @@ export function buildFfmpegX11H264Args(opts: {
     "-crf", String(crf),
     "-maxrate", `${maxRate}M`,
     "-bufsize", `${Math.max(1, Math.round(maxRate / 2))}M`,
-    "-x264-params", "repeat-headers=1:sliced-threads=0:aud=1",
+    "-threads", String(threads),
+    "-x264-params", "repeat-headers=1:sliced-threads=1:aud=1",
     "-flush_packets", "1",
     "-f", "h264",
     "pipe:1",
