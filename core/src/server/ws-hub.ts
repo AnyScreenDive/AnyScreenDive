@@ -5,11 +5,23 @@ import type { ControlEvent } from "@anyscreendive/protocol";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import type { AuthCookieManager } from "./auth-cookie.ts";
 
+export interface SocketAuthMeta {
+  readonly authMethod?: "bearer" | "cookie";
+  readonly sessionId?: string;
+}
+
+export interface CustomWsUpgradeContext {
+  readonly authMeta: SocketAuthMeta;
+  revalidateAuth(): boolean;
+  trackAuthenticatedSocket(ws: WebSocket, role?: WsRole): void;
+}
+
 export type CustomWsUpgradeHandler = (
   req: IncomingMessage,
   socket: Duplex,
   head: Buffer,
   pathname: string,
+  ctx?: CustomWsUpgradeContext,
 ) => boolean;
 
 export interface ChatSocketTarget {
@@ -192,9 +204,14 @@ function isLogControlEvent(event: unknown): boolean {
   return false;
 }
 
-interface SocketAuthMeta {
-  readonly authMethod?: "bearer" | "cookie";
-  readonly sessionId?: string;
+function encodeServerCloseFrame(code: number, reason: string): Buffer {
+  const reasonBytes = Buffer.from(reason, "utf8").subarray(0, 123);
+  const frame = Buffer.allocUnsafe(4 + reasonBytes.byteLength);
+  frame[0] = 0x88; // FIN + Close opcode
+  frame[1] = 2 + reasonBytes.byteLength;
+  frame.writeUInt16BE(code, 2);
+  reasonBytes.copy(frame, 4);
+  return frame;
 }
 
 export class CoreWsHub implements AsyncDisposable {
@@ -212,6 +229,7 @@ export class CoreWsHub implements AsyncDisposable {
   private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   private readonly sockets = new Map<WebSocket, WsRole>();
   private readonly socketAuth = new WeakMap<WebSocket, SocketAuthMeta>();
+  private readonly rawBrowserSockets = new Map<Duplex, SocketAuthMeta>();
   private readonly chatTargets = new Map<WebSocket, ChatSocketTarget>();
   private readonly missedPongs = new WeakMap<WebSocket, number>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -312,6 +330,27 @@ export class CoreWsHub implements AsyncDisposable {
     this.chatTargets.delete(ws);
   }
 
+  trackAuthenticatedSocket(ws: WebSocket, authMeta?: SocketAuthMeta, role: WsRole = "stream"): void {
+    this.sockets.set(ws, role);
+    if (authMeta) this.socketAuth.set(ws, authMeta);
+    this.missedPongs.set(ws, 0);
+    this.onActivity?.();
+    const drop = () => this.dropSocket(ws);
+    ws.on("pong", () => this.missedPongs.set(ws, 0))
+      .on("close", drop)
+      .on("error", drop);
+  }
+
+  private isUpgradeAuthValid(req: IncomingMessage, authMeta: SocketAuthMeta): boolean {
+    if (authMeta.authMethod !== "cookie") return true;
+    const rechecked = this.authManager.verifyWebSocketUpgrade(req);
+    return (
+      rechecked.ok &&
+      rechecked.authMethod === "cookie" &&
+      (!authMeta.sessionId || rechecked.sessionId === authMeta.sessionId)
+    );
+  }
+
   private upgrade(
     req: IncomingMessage,
     socket: Duplex,
@@ -321,23 +360,39 @@ export class CoreWsHub implements AsyncDisposable {
     authMeta?: SocketAuthMeta,
   ): void {
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.sockets.set(ws, role);
-      if (authMeta) this.socketAuth.set(ws, authMeta);
-      this.missedPongs.set(ws, 0);
-      this.onActivity?.();
-      const drop = () => this.dropSocket(ws);
-      ws.on("pong", () => this.missedPongs.set(ws, 0))
-        .on("close", drop)
-        .on("error", drop);
+      this.trackAuthenticatedSocket(ws, authMeta, role);
       onOpen(ws);
     });
   }
 
-  private tryCustomUpgrades(req: IncomingMessage, socket: Duplex, head: Buffer, pathname: string): boolean {
+  private tryCustomUpgrades(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    pathname: string,
+    authMeta: SocketAuthMeta,
+  ): boolean {
     const normPath = normalizeUpgradePath(pathname);
     for (const entry of this.customUpgrades) {
       if (entry.aliasPaths && !entry.aliasPaths.has(normPath)) continue;
-      if (entry.handler(req, socket, head, pathname)) {
+      let trackedWs = false;
+      const ctx: CustomWsUpgradeContext = {
+        authMeta,
+        revalidateAuth: () => this.isUpgradeAuthValid(req, authMeta),
+        trackAuthenticatedSocket: (ws, role) => {
+          trackedWs = true;
+          this.rawBrowserSockets.delete(socket);
+          this.trackAuthenticatedSocket(ws, authMeta, role ?? entry.role ?? "stream");
+        },
+      };
+      if (entry.handler(req, socket, head, pathname, ctx)) {
+        if (!trackedWs && authMeta.authMethod === "cookie" && !socket.destroyed) {
+          this.rawBrowserSockets.set(socket, authMeta);
+          const cleanupRaw = () => {
+            this.rawBrowserSockets.delete(socket);
+          };
+          socket.once("close", cleanupRaw).once("error", cleanupRaw);
+        }
         this.onActivity?.();
         return true;
       }
@@ -455,6 +510,10 @@ export class CoreWsHub implements AsyncDisposable {
           socket.off("error", noopErr);
         }
         if (socket.destroyed || !socket.writable) return;
+        if (!this.isUpgradeAuthValid(req, authMeta)) {
+          rejectUpgrade(socket, 401, "Session revoked");
+          return;
+        }
         const target: ChatSocketTarget = resolved ?? { sessionId: targetId };
         this.upgrade(
           req,
@@ -480,7 +539,7 @@ export class CoreWsHub implements AsyncDisposable {
         return;
       }
       if (this.isStreamPluginRegistered && !this.isStreamPluginRegistered(pluginId)) {
-        if (this.tryCustomUpgrades(req, socket, head, pathname)) {
+        if (this.tryCustomUpgrades(req, socket, head, pathname, authMeta)) {
           return;
         }
       }
@@ -497,7 +556,7 @@ export class CoreWsHub implements AsyncDisposable {
       return;
     }
 
-    if (this.tryCustomUpgrades(req, socket, head, pathname)) {
+    if (this.tryCustomUpgrades(req, socket, head, pathname, authMeta)) {
       return;
     }
 
@@ -515,9 +574,30 @@ export class CoreWsHub implements AsyncDisposable {
     for (const ws of [...this.sockets.keys()]) {
       const meta = this.socketAuth.get(ws);
       if (meta?.authMethod !== "cookie") continue;
-      if (opts.sessionId && meta.sessionId && meta.sessionId !== opts.sessionId) continue;
+      if (opts.sessionId && meta.sessionId !== opts.sessionId) continue;
       safeClose(ws, code, reason);
       this.dropSocket(ws);
+      closed += 1;
+    }
+    for (const [rawSocket, meta] of [...this.rawBrowserSockets.entries()]) {
+      if (meta.authMethod !== "cookie") continue;
+      if (opts.sessionId && meta.sessionId !== opts.sessionId) continue;
+      this.rawBrowserSockets.delete(rawSocket);
+      if (rawSocket.destroyed) continue;
+      const bytesWritten = (rawSocket as Duplex & { bytesWritten?: number }).bytesWritten ?? 0;
+      if (bytesWritten > 0 && rawSocket.writable) {
+        try {
+          rawSocket.end(encodeServerCloseFrame(code, reason));
+          const timer = setTimeout(() => {
+            if (!rawSocket.destroyed) rawSocket.destroy();
+          }, 250);
+          timer.unref?.();
+        } catch {
+          rawSocket.destroy();
+        }
+      } else {
+        rejectUpgrade(rawSocket, 401, reason);
+      }
       closed += 1;
     }
     return closed;
@@ -586,7 +666,11 @@ export class CoreWsHub implements AsyncDisposable {
     for (const ws of this.sockets.keys()) {
       safeClose(ws, 1001, "Core server shutting down");
     }
+    for (const rawSocket of this.rawBrowserSockets.keys()) {
+      if (!rawSocket.destroyed) rawSocket.destroy();
+    }
     this.sockets.clear();
+    this.rawBrowserSockets.clear();
     this.chatTargets.clear();
     this.wss.close();
   }

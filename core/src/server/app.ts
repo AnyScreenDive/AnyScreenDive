@@ -25,11 +25,13 @@ import type { PluginRegistry } from "../plugins/registry.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import type { AuthCookieManager } from "./auth-cookie.ts";
 import type {
+  AuthStatusRequestInfo,
   CoreExtensionContext,
   CoreExtensionHooks,
   CorePiExtensionHooks,
   CoreSkydiveExtensionHooks,
   CoreWsExtensionHooks,
+  CustomWsUpgradeContext,
   DeviceActivitySnapshot,
   PiOutputTrimPolicy,
   PiSessionFetchContext,
@@ -38,6 +40,7 @@ import type {
   SkydiveLaunchOverride,
   SkydiveLaunchRequest,
   SkydiveWebFixtureContext,
+  SocketAuthMeta,
   WrappedSessionFetchHandle,
 } from "./extension-types.ts";
 import {
@@ -54,11 +57,13 @@ import type { CoreWsHub, CustomWsUpgradeHandler, RegisterWsUpgradeOptions } from
 
 export { serveStaticFile };
 export type {
+  AuthStatusRequestInfo,
   CoreExtensionContext,
   CoreExtensionHooks,
   CorePiExtensionHooks,
   CoreSkydiveExtensionHooks,
   CoreWsExtensionHooks,
+  CustomWsUpgradeContext,
   DeviceActivitySnapshot,
   PiOutputTrimPolicy,
   PiSessionFetchContext,
@@ -67,6 +72,7 @@ export type {
   SkydiveLaunchOverride,
   SkydiveLaunchRequest,
   SkydiveWebFixtureContext,
+  SocketAuthMeta,
   WrappedSessionFetchHandle,
 };
 
@@ -323,7 +329,16 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     const { passwordConfigured, setupRequired } = resolveAuthFlags();
     let extensions: Record<string, unknown> | undefined;
     if (extHooks?.contributeAuthStatusExtensions) {
-      const contributed = await extHooks.contributeAuthStatusExtensions(c, { authenticated });
+      const reqInfo: AuthStatusRequestInfo = Object.freeze({
+        method: c.req.method.toUpperCase(),
+        path: c.req.path,
+        authenticated,
+        headers: Object.freeze({ ...c.req.header() }),
+      });
+      const contributed = await extHooks.contributeAuthStatusExtensions(
+        reqInfo,
+        Object.freeze({ authenticated }),
+      );
       if (contributed && typeof contributed === "object" && !Array.isArray(contributed) && Object.keys(contributed).length > 0) {
         extensions = { ...contributed };
       }
@@ -345,33 +360,56 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
   });
 
   app.get("/api/v1/auth/session", (c) => {
-    const bearer = hasBearer(c);
-    const sessionId = bearer ? null : runtime.authManager.extractSessionIdFromCookie(c.req.header("cookie"));
+    const authKind = hasBearer(c) ? "bearer" : "cookie";
     c.header("Cache-Control", "no-store");
     return c.json({
       ok: true,
       authenticated: true,
-      authMethod: bearer ? "bearer" : "cookie",
-      ...(sessionId ? { sessionId } : {}),
+      authKind,
+      authMethod: authKind,
     });
   });
 
   app.delete("/api/v1/auth/session", (c) => {
     const cookieHeader = c.req.header("cookie");
     const revoked = runtime.authManager.revokeSessionFromCookie(cookieHeader);
-    if (!revoked.revokedSessionId && hasBearer(c)) {
-      runtime.authManager.revokeAllSessions();
+    c.header("Cache-Control", "no-store");
+    if (revoked.revokedSessionId) {
+      for (const hdr of revoked.clearCookieHeaders) {
+        c.header("Set-Cookie", hdr, { append: true });
+      }
+      const closedSockets = runtime.wsHub.closeAuthenticatedBrowserSockets({
+        sessionId: revoked.revokedSessionId,
+        code: 4001,
+        reason: "Session ended",
+      });
+      return c.json({
+        ok: true,
+        authenticated: false,
+        revokedSessions: 1,
+        closedSockets,
+      });
     }
-    for (const hdr of revoked.clearCookieHeaders) {
-      c.header("Set-Cookie", hdr, { append: true });
+    const revokeAll = c.req.query("all") === "1" || c.req.query("all") === "true";
+    if (!revokeAll) {
+      return c.json({
+        ok: true,
+        authenticated: true,
+        revokedSessions: 0,
+        closedSockets: 0,
+      });
     }
+    const revokedSessions = runtime.authManager.revokeAllSessions();
     const closedSockets = runtime.wsHub.closeAuthenticatedBrowserSockets({
-      ...(revoked.revokedSessionId ? { sessionId: revoked.revokedSessionId } : {}),
       code: 4001,
       reason: "Session ended",
     });
-    c.header("Cache-Control", "no-store");
-    return c.json({ ok: true, authenticated: false, closedSockets });
+    return c.json({
+      ok: true,
+      authenticated: false,
+      revokedSessions,
+      closedSockets,
+    });
   });
 
   app.post("/api/v1/auth/setup-password", jsonValidator(SetupPasswordRequestSchema), async (c) => {

@@ -10,7 +10,7 @@ import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { createSessionFetch } from "../llm/stream-fetch.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
-import type { CorePiExtensionHooks } from "../server/extension-types.ts";
+import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import { fileExists } from "../shared/utils.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
 import { createBridgedOspPluginTools, createHostTools, wrapWithPiDefineTool, type HostToolDefinition, type HostToolsContext } from "./host-tools.ts";
@@ -60,7 +60,8 @@ export interface SessionControllerOptions {
   readonly getDefaultSkydiveConfig: () => Pick<
     SkydiveRunRequest,
     "runsDir" | "ospBaseUrl" | "ospToken" | "llm" | "repoRoot" | "pythonPath" | "baseEnv"
-  >;
+  > &
+    SkydiveWebFixtureContext;
   readonly promptAskUser?: (
     request: AskUserRequest,
     signal?: AbortSignal,
@@ -122,6 +123,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private readonly queuedTurnRejecters = new Set<(err: Error) => void>();
   private sessionDisposables: AsyncDisposableStack | null = null;
   private activeSessionFetchFlush: (() => Promise<void> | void) | null = null;
+  private activeTurnFixtures: SkydiveWebFixtureContext | null = null;
   private runtime: PiRuntime | null = null;
   private session: PiAgentSessionLike | null = null;
   private jsonlPath: string | null = null;
@@ -231,6 +233,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly model?: string;
     readonly thinkingLevel?: string;
     readonly locale?: string;
+    readonly skydiveFixtures?: SkydiveWebFixtureContext;
   }): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("SessionController is disposed"));
     if (this.offline) return Promise.reject(new Error("Device was removed; session is offline"));
@@ -539,7 +542,9 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       if (wrappedFetch.dispose) {
         stack.defer(async () => {
           this.activeSessionFetchFlush = null;
-          await wrappedFetch.dispose?.();
+          try {
+            await wrappedFetch.dispose?.();
+          } catch {}
         });
       }
     }
@@ -568,7 +573,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       toolDispatcher: this.opts.toolDispatcher,
       askUserState: this.askUserState,
       runSkydive: this.opts.runSkydive,
-      getDefaultSkydiveConfig: this.opts.getDefaultSkydiveConfig,
+      getDefaultSkydiveConfig: () => ({ ...this.opts.getDefaultSkydiveConfig(), ...(this.activeTurnFixtures ?? {}) }),
       getGeneration: this.opts.getGeneration,
       promptAskUser:
         this.opts.promptAskUser ??
@@ -821,6 +826,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly model?: string;
     readonly thinkingLevel?: string;
     readonly locale?: string;
+    readonly skydiveFixtures?: SkydiveWebFixtureContext;
   }): Promise<void> {
     await this.hydrateProjection();
     if (input.interactionMode) {
@@ -830,6 +836,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     const tid = input.turnId?.trim() || `turn-${randomUUID()}`;
     this.accumulator.beginTurn(tid);
     this.activeTurnCount += 1;
+    this.activeTurnFixtures = input.skydiveFixtures ?? null;
     const abort = new AbortController();
     this.activeAbort = abort;
     try {
@@ -928,8 +935,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         this.off("event", captureTurnEnd);
       }
     } finally {
-      await Promise.resolve(this.activeSessionFetchFlush?.()).catch(() => {});
-      await Promise.resolve(this.opts.onTurnEnd?.(this.pluginId, this.deviceId)).catch(() => {});
+      this.activeTurnFixtures = null;
+      try {
+        await this.activeSessionFetchFlush?.();
+      } catch {}
+      try {
+        await this.opts.onTurnEnd?.(this.pluginId, this.deviceId);
+      } catch {}
       this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
       if (this.activeAbort === abort) this.activeAbort = null;
     }

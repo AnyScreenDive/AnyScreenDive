@@ -18,6 +18,7 @@ import {
 import { z } from "zod";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
+import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { executeRenderUiParams, type AgUiSurface } from "./pure-agui.ts";
@@ -59,7 +60,8 @@ export interface HostToolsContext {
   readonly getDefaultSkydiveConfig: () => Pick<
     SkydiveRunRequest,
     "runsDir" | "ospBaseUrl" | "ospToken" | "llm" | "repoRoot" | "pythonPath" | "baseEnv"
-  >;
+  > &
+    SkydiveWebFixtureContext;
   readonly promptAskUser?: (request: AskUserRequest, signal?: AbortSignal) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
   readonly emitNeedsInput?: (payload: {
     type: "needs_input";
@@ -153,19 +155,22 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
       } = parsed.data;
       const defaults = ctx.getDefaultSkydiveConfig();
       const rawGen = ctx.getGeneration?.();
-      const targetGeneration = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
+      const liveGen = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
+      const targetGeneration = defaults.targetGeneration ?? liveGen;
+      const mergedHeaders =
+        defaults.headers || headers ? { ...(defaults.headers ?? {}), ...(headers ?? {}) } : undefined;
       const result = await ctx.runSkydive(
         {
           ...defaults,
           prompt,
-          targetGeneration,
+          ...(targetGeneration !== undefined ? { targetGeneration } : {}),
           maxWallSec,
           maxSteps,
           hasWriteAction: Boolean(hasWriteAction),
           noSidecarAudit: Boolean(noSidecarAudit),
           ...(cookiesFile ? { cookiesFile } : {}),
           ...(headersFile ? { headersFile } : {}),
-          ...(headers ? { headers } : {}),
+          ...(mergedHeaders ? { headers: mergedHeaders } : {}),
           ...(httpMockFiles?.length ? { httpMockFiles } : {}),
         },
         signal,

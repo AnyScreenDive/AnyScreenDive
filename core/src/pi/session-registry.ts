@@ -2,6 +2,7 @@
 
 import type { DeviceId, PluginId } from "@anyscreendive/protocol";
 import { LRUCache } from "lru-cache";
+import PQueue from "p-queue";
 import { SessionController, type SessionControllerOptions } from "./session-controller.ts";
 
 export interface SessionRegistryOptions {
@@ -13,6 +14,7 @@ export class SessionRegistry implements AsyncDisposable {
   private readonly controllers: LRUCache<string, SessionController>;
   private readonly deferredDispose = new Map<string, SessionController>();
   private readonly pendingIdleListeners = new Map<string, () => void>();
+  private readonly sessionLocks = new Map<string, PQueue>();
 
   constructor(opts: SessionRegistryOptions = {}) {
     this.controllers = new LRUCache<string, SessionController>({
@@ -88,9 +90,30 @@ export class SessionRegistry implements AsyncDisposable {
     return this.controllers.get(sessionId) ?? this.restoreDeferred(sessionId);
   }
 
+  /** Serializes target compatibility checks, controller rebinding, and turn enqueueing per `sessionId`. */
+  withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    let queue = this.sessionLocks.get(sessionId);
+    if (!queue) {
+      const created = new PQueue({ concurrency: 1 });
+      created.on("idle", () => {
+        if (created.size === 0 && created.pending === 0 && this.sessionLocks.get(sessionId) === created) {
+          this.sessionLocks.delete(sessionId);
+        }
+      });
+      this.sessionLocks.set(sessionId, created);
+      queue = created;
+    }
+    return queue.add(fn) as Promise<T>;
+  }
+
   getOrCreate(opts: SessionControllerOptions): SessionController {
     const existing = this.get(opts.sessionId);
     if (existing) {
+      if (existing.pluginId !== opts.pluginId || existing.deviceId !== opts.deviceId) {
+        throw new Error(
+          `Session '${opts.sessionId}' is bound to '${existing.pluginId}:${existing.deviceId}', cannot bind to '${opts.pluginId}:${opts.deviceId}'.`,
+        );
+      }
       this.controllers.set(opts.sessionId, existing);
       return existing;
     }

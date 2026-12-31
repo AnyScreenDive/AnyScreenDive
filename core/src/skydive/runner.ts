@@ -503,6 +503,14 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
           llm: req.llm,
         })
       : null;
+    if (req.signal?.aborted) {
+      aborted = true;
+      card.status = "interrupted";
+      card.errorText = "Cancelled before launch";
+      card.wallSec = Math.max(0, (Date.now() - startedAtMs) / 1000);
+      req.onCardUpdate?.(card);
+      return buildResult(null);
+    }
     const pythonPath = launchOverride?.python?.trim() || defaultPython;
     const args = launchOverride?.argv
       ? [...launchOverride.argv]

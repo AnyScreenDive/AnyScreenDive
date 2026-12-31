@@ -1,4 +1,4 @@
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import type {
   CapabilitiesSnapshot,
   CoreEndpointInfo,
@@ -12,7 +12,16 @@ import type { HostToolDefinition, HostToolsContext } from "../pi/host-tools.ts";
 import type { PluginExtensionRegistry } from "../plugins/registry.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import type { SkydiveLlmConfig } from "../skydive/runner.ts";
-import type { ChatSocketTarget, CoreWsHub, CustomWsUpgradeHandler, RegisterWsUpgradeOptions } from "./ws-hub.ts";
+import type {
+  ChatSocketTarget,
+  CoreWsHub,
+  CustomWsUpgradeContext,
+  CustomWsUpgradeHandler,
+  RegisterWsUpgradeOptions,
+  SocketAuthMeta,
+} from "./ws-hub.ts";
+
+export type { CustomWsUpgradeContext, SocketAuthMeta };
 
 export interface DeviceActivitySnapshot {
   readonly viewers: number;
@@ -136,13 +145,20 @@ export interface CoreWsExtensionHooks {
   ): Promise<ChatSocketTarget | null | undefined> | ChatSocketTarget | null | undefined;
 }
 
+export interface AuthStatusRequestInfo {
+  readonly method: string;
+  readonly path: string;
+  readonly authenticated: boolean;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
 export interface CoreExtensionHooks {
   registerPlugins?(ctx: CoreExtensionContext): Promise<void> | void;
   registerRoutes?(app: Hono, ctx: CoreExtensionContext): void;
   onReady?(ctx: CoreExtensionContext): Promise<void> | void;
   onStop?(): Promise<void> | void;
   contributeAuthStatusExtensions?(
-    c: Context,
+    req: AuthStatusRequestInfo,
     info: { readonly authenticated: boolean },
   ): Promise<Record<string, unknown> | null | undefined> | Record<string, unknown> | null | undefined;
   contributeCapabilitiesExtensions?(

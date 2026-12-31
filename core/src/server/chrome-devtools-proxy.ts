@@ -181,7 +181,7 @@ export function registerChromeDevToolsProxy(app: Hono, deps: ChromeDevToolsProxy
 
 export function createDevToolsWsUpgradeHandler(deps: ChromeDevToolsProxyDeps): CustomWsUpgradeHandler {
   const wss = new WebSocketServer({ noServer: true });
-  return (req: IncomingMessage, socket: Duplex, head: Buffer, pathname: string): boolean => {
+  return (req: IncomingMessage, socket: Duplex, head: Buffer, pathname: string, ctx): boolean => {
     const match = DEVTOOLS_PREFIX_RE.exec(pathname);
     if (!match) return false;
     const instanceId = decodeSafeSegment(match[1]!);
@@ -201,6 +201,7 @@ export function createDevToolsWsUpgradeHandler(deps: ChromeDevToolsProxyDeps): C
     const upstreamUrl = `ws://127.0.0.1:${ep.cdpPort}${subPath}${reqUrl.search}`;
 
     wss.handleUpgrade(req, socket, head, (clientWs) => {
+      ctx?.trackAuthenticatedSocket(clientWs, "stream");
       const upstreamWs = new WebSocket(upstreamUrl);
       const pending: Array<{ data: Buffer | string; isBinary: boolean }> = [];
       let closed = false;

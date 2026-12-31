@@ -322,7 +322,7 @@ export function createLiveViewWsUpgradeHandler(deps: LiveViewProxyDeps): CustomW
     perMessageDeflate: false,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
   });
-  return (req: IncomingMessage, socket: Duplex, head: Buffer, pathname: string): boolean => {
+  return (req: IncomingMessage, socket: Duplex, head: Buffer, pathname: string, ctx): boolean => {
     const match = LIVE_VIEW_PREFIX_RE.exec(pathname);
     if (!match) return false;
     const pluginId = decodeSafeSegment(match[1]!);
@@ -344,6 +344,10 @@ export function createLiveViewWsUpgradeHandler(deps: LiveViewProxyDeps): CustomW
       .then(() => deps.resolveLiveView(pluginId, deviceId, { ensureStarted: false }))
       .then((ep) => {
         if (socket.destroyed) return;
+        if (ctx && !ctx.revalidateAuth()) {
+          rejectUpgradeSocket(socket, "401 Unauthorized");
+          return;
+        }
         if (!ep) {
           rejectUpgradeSocket(socket, "404 Not Found");
           return;
@@ -374,6 +378,7 @@ export function createLiveViewWsUpgradeHandler(deps: LiveViewProxyDeps): CustomW
         socket.off("error", noopSocketErr);
         socket.resume();
         wss.handleUpgrade(req, socket, head, (clientWs) => {
+          ctx?.trackAuthenticatedSocket(clientWs, "stream");
           const wsOpts = { perMessageDeflate: false, maxPayload: MAX_WS_PAYLOAD_BYTES };
           const upstreamWs = protocols?.length
             ? new WebSocket(upstreamUrl, protocols, wsOpts)

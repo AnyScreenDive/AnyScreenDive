@@ -30,7 +30,7 @@ import {
   type SkydiveLaunchRequest,
 } from "../src/extension.ts";
 import { SessionController } from "../src/pi/session-controller.ts";
-import { buildSkydiveCliArgs } from "../src/skydive/runner.ts";
+import { buildSkydiveCliArgs, runSkydiveCase } from "../src/skydive/runner.ts";
 
 function makeFixturePlugin(pluginId: string, devices: DeviceDTO[]): OspDevicePlugin {
   const pid = parsePluginId(pluginId);
@@ -80,6 +80,10 @@ test("Auth session GET/DELETE closes cookie WebSockets with 4001 and extensions 
   const paths = resolveCorePaths({
     baseDirs: { data: path.join(tmpDir, "data"), config: path.join(tmpDir, "cfg"), cache: path.join(tmpDir, "cache") },
   });
+  let observedReqIsFrozen = false;
+  let observedHasHonoJson = false;
+  let allowDelayedChatResolve: (() => void) | null = null;
+  const customWss = new WebSocketServer({ noServer: true });
   const handle = await startCoreServer({
     port: 0,
     paths,
@@ -87,14 +91,49 @@ test("Auth session GET/DELETE closes cookie WebSockets with 4001 and extensions 
     writeAppControl: false,
     acquireLock: false,
     extHooks: {
-      contributeAuthStatusExtensions: async (_c, info) => ({
-        authenticated: true,
-        observedAuth: info.authenticated,
-        cloudEnrollment: { state: "ready" },
-      }),
-      contributeCapabilitiesExtensions: async (base) => ({
-        editionFeatures: { pluginCount: base.plugins.length, extraPool: true },
-      }),
+      async registerPlugins(ctx) {
+        await ctx.pluginRegistry.mountInProcessPlugin(
+          makeFixturePlugin("fixture-mobile", [makeDevice("fixture-mobile", "mob-1", "android")]),
+        );
+      },
+      registerRoutes(_app, ctx) {
+        ctx.registerWsUpgrade((req, socket, head, pathname) => {
+          if (!pathname.startsWith("/ws/stream/legacy-untracked/")) return false;
+          customWss.handleUpgrade(req, socket, head, () => {});
+          return true;
+        });
+        ctx.registerWsUpgrade((req, socket, head, pathname, wsCtx) => {
+          if (!pathname.startsWith("/ws/stream/legacy-tracked/")) return false;
+          customWss.handleUpgrade(req, socket, head, (ws) => {
+            wsCtx?.trackAuthenticatedSocket(ws);
+          });
+          return true;
+        });
+      },
+      wsExtension: {
+        resolveChatWsTarget: async (seg) => {
+          if (seg !== "delayed-alias") return null;
+          await new Promise<void>((resolve) => {
+            allowDelayedChatResolve = resolve;
+          });
+          return { pluginId: "fixture-mobile", deviceId: "mob-1" };
+        },
+      },
+      contributeAuthStatusExtensions: async (req, info) => {
+        observedReqIsFrozen = Object.isFrozen(req) && Object.isFrozen(req.headers);
+        observedHasHonoJson = "json" in (req as unknown as Record<string, unknown>);
+        return {
+          authenticated: true,
+          observedAuth: info.authenticated,
+          observedPath: req.path,
+          cloudEnrollment: { state: "ready" },
+        };
+      },
+      contributeCapabilitiesExtensions: async (base) => {
+        (base as { coreVersion: string }).coreVersion = "tampered-version";
+        base.plugins.push({} as never);
+        return { editionFeatures: { pluginCount: 1, extraPool: true } };
+      },
     },
   });
 
@@ -103,9 +142,12 @@ test("Auth session GET/DELETE closes cookie WebSockets with 4001 and extensions 
     assert.equal(unauthStatusRes.status, 200);
     const unauthStatus = AuthStatusResponseSchema.parse(await unauthStatusRes.json());
     assert.equal(unauthStatus.authenticated, false);
+    assert.equal(observedReqIsFrozen, true);
+    assert.equal(observedHasHonoJson, false);
     assert.deepEqual(unauthStatus.extensions, {
       authenticated: true,
       observedAuth: false,
+      observedPath: "/api/v1/auth/status",
       cloudEnrollment: { state: "ready" },
     });
 
@@ -117,32 +159,95 @@ test("Auth session GET/DELETE closes cookie WebSockets with 4001 and extensions 
     });
     assert.equal(capsRes.status, 200);
     const caps = CapabilitiesSnapshotSchema.parse(await capsRes.json());
-    assert.deepEqual(caps.extensions, { editionFeatures: { pluginCount: 0, extraPool: true } });
+    assert.notEqual(caps.coreVersion, "tampered-version");
+    assert.equal(caps.plugins.length, 1);
+    assert.deepEqual(caps.extensions, { editionFeatures: { pluginCount: 1, extraPool: true } });
 
-    const loginRes = await fetch(`${handle.baseUrl}/api/v1/auth/session`, {
+    const loginA = await fetch(`${handle.baseUrl}/api/v1/auth/session`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: handle.token }),
     });
-    assert.equal(loginRes.status, 200);
-    const cookiePair = (loginRes.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
-    assert.ok(cookiePair.includes("="));
+    const loginB = await fetch(`${handle.baseUrl}/api/v1/auth/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: handle.token }),
+    });
+    const loginC = await fetch(`${handle.baseUrl}/api/v1/auth/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: handle.token }),
+    });
+    const cookiePair = (loginA.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const cookiePairB = (loginB.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const cookiePairC = (loginC.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    assert.ok(cookiePair.includes("=") && cookiePairB.includes("=") && cookiePairC.includes("="));
 
     const getSessRes = await fetch(`${handle.baseUrl}/api/v1/auth/session`, { headers: { Cookie: cookiePair } });
     assert.equal(getSessRes.status, 200);
-    const getSessBody = (await getSessRes.json()) as { authenticated: boolean; authMethod: string };
+    const getSessBody = (await getSessRes.json()) as Record<string, unknown>;
     assert.equal(getSessBody.authenticated, true);
+    assert.equal(getSessBody.authKind, "cookie");
     assert.equal(getSessBody.authMethod, "cookie");
+    assert.equal("sessionId" in getSessBody, false);
+
+    // Bearer-only DELETE without ?all=1 must NOT revoke browser sessions or close cookie WebSockets.
+    const bearerDelNoop = await fetch(`${handle.baseUrl}/api/v1/auth/session`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${handle.token}` },
+    });
+    assert.equal(bearerDelNoop.status, 200);
+    const bearerDelBody = (await bearerDelNoop.json()) as { authenticated: boolean; revokedSessions: number; closedSockets: number };
+    assert.equal(bearerDelBody.authenticated, true);
+    assert.equal(bearerDelBody.revokedSessions, 0);
+    assert.equal(bearerDelBody.closedSockets, 0);
+    assert.equal((await fetch(`${handle.baseUrl}/api/v1/auth/session`, { headers: { Cookie: cookiePair } })).status, 200);
+
+    // Async /ws/chat/:segment upgrade revalidates cookie if revoked mid-flight.
+    const pendingChatStatus = new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/chat/delayed-alias`, {
+        headers: { Cookie: cookiePairC, Origin: handle.baseUrl },
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      ws.once("error", reject);
+    });
+    for (let i = 0; i < 40 && !allowDelayedChatResolve; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(allowDelayedChatResolve);
+    await fetch(`${handle.baseUrl}/api/v1/auth/session`, { method: "DELETE", headers: { Cookie: cookiePairC } });
+    (allowDelayedChatResolve as () => void)();
+    assert.equal(await pendingChatStatus, 401);
 
     const cookieWs = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/control`, {
       headers: { Cookie: cookiePair, Origin: handle.baseUrl },
     });
+    const customTrackedWs = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/stream/legacy-tracked/dev-1`, {
+      headers: { Cookie: cookiePair, Origin: handle.baseUrl },
+    });
+    const customUntrackedWs = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/stream/legacy-untracked/dev-1`, {
+      headers: { Cookie: cookiePair, Origin: handle.baseUrl },
+    });
+    const otherCookieWs = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/control`, {
+      headers: { Cookie: cookiePairB, Origin: handle.baseUrl },
+    });
     const bearerWs = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/control`, {
       headers: { Authorization: `Bearer ${handle.token}` },
     });
-    await Promise.all([once(cookieWs, "open"), once(bearerWs, "open")]);
+    await Promise.all([
+      once(cookieWs, "open"),
+      once(customTrackedWs, "open"),
+      once(customUntrackedWs, "open"),
+      once(otherCookieWs, "open"),
+      once(bearerWs, "open"),
+    ]);
 
     const cookieClosedPromise = once(cookieWs, "close") as Promise<[number, Buffer]>;
+    const trackedClosedPromise = once(customTrackedWs, "close") as Promise<[number, Buffer]>;
+    const untrackedClosedPromise = once(customUntrackedWs, "close") as Promise<[number, Buffer]>;
     const delRes = await fetch(`${handle.baseUrl}/api/v1/auth/session`, {
       method: "DELETE",
       headers: { Cookie: cookiePair },
@@ -150,12 +255,26 @@ test("Auth session GET/DELETE closes cookie WebSockets with 4001 and extensions 
     assert.equal(delRes.status, 200);
     assert.match(delRes.headers.get("set-cookie") ?? "", /Max-Age=0/i);
 
-    const [closeCode] = await cookieClosedPromise;
-    assert.equal(closeCode, 4001);
+    assert.equal((await cookieClosedPromise)[0], 4001);
+    assert.equal((await trackedClosedPromise)[0], 4001);
+    assert.equal((await untrackedClosedPromise)[0], 4001);
+    assert.equal(otherCookieWs.readyState, WebSocket.OPEN);
     assert.equal(bearerWs.readyState, WebSocket.OPEN);
     assert.equal((await fetch(`${handle.baseUrl}/api/v1/auth/session`, { headers: { Cookie: cookiePair } })).status, 401);
+
+    // Explicit ?all=1 revokes remaining browser sessions and closes cookiePairB's WS with 4001.
+    const otherClosedPromise = once(otherCookieWs, "close") as Promise<[number, Buffer]>;
+    const delAllRes = await fetch(`${handle.baseUrl}/api/v1/auth/session?all=1`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${handle.token}` },
+    });
+    assert.equal(delAllRes.status, 200);
+    assert.equal((await otherClosedPromise)[0], 4001);
+    assert.equal(bearerWs.readyState, WebSocket.OPEN);
     bearerWs.terminate();
   } finally {
+    for (const c of customWss.clients) c.terminate();
+    customWss.close();
     await handle.stop();
     await rm(tmpDir, { recursive: true, force: true });
   }
@@ -379,6 +498,119 @@ test("registerPlugins, device aliases, session guards, resolveLaunch, WS hooks, 
     assert.equal(cliTaskPayload.pluginId, "fixture-mobile");
     assert.equal(cliTaskPayload.deviceId, "mob-1");
     assert.equal(cliTaskPayload.outcome, "pass");
+
+    // Task stop resolves device aliases even when pluginId is explicitly provided.
+    const holdAbort = new AbortController();
+    handle.runtime.tasks.running.set("task-stop-alias", {
+      taskId: "task-stop-alias",
+      pluginId: parsePluginId("fixture-mobile"),
+      deviceId: parseDeviceId("mob-1"),
+      sessionId: "sess-stop-alias",
+      prompt: "hold",
+      interactionMode: "non_interactive",
+      startedAt: new Date().toISOString(),
+      abortController: holdAbort,
+      status: "running",
+      outcome: null,
+      hasWriteAction: false,
+      pendingQuestion: null,
+      assistantText: null,
+      error: null,
+      errorCode: null,
+      reportPath: null,
+      videoPath: null,
+      isTerminal: false,
+    });
+    const stopWithPluginRes = await fetch(`${handle.baseUrl}/api/v1/tasks/stop`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ pluginId: "fixture-mobile", deviceId: "alias-alpha" }),
+    });
+    assert.equal(stopWithPluginRes.status, 200);
+    const stopWithPluginBody = (await stopWithPluginRes.json()) as { abortedTasks: number; deviceId: string };
+    assert.equal(stopWithPluginBody.abortedTasks, 1);
+    assert.equal(stopWithPluginBody.deviceId, "mob-1");
+    assert.equal(holdAbort.signal.aborted, true);
+    handle.runtime.tasks.running.delete("task-stop-alias");
+
+    // Concurrent requests for the same sessionId across two devices deterministically serialize without race.
+    const [raceA, raceB] = await Promise.all([
+      fetch(`${handle.baseUrl}/api/v1/tasks`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId: "alias-alpha", sessionId: "sess-mobile-persisted", prompt: "Race A" }),
+      }),
+      fetch(`${handle.baseUrl}/api/v1/tasks`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId: "alias-beta", sessionId: "sess-mobile-persisted", prompt: "Race B" }),
+      }),
+    ]);
+    assert.deepEqual([raceA.status, raceB.status].sort(), [202, 409]);
+    for (let i = 0; i < 40 && handle.runtime.tasks.running.size > 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Default Pi task path (usePiHarness: true) forwards per-turn web fixtures + targetGeneration into run_skydive_case -> resolveLaunch.
+    let piTurnStep = 0;
+    const piServer = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        piTurnStep += 1;
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        if (piTurnStep === 1) {
+          res.write(`data: ${JSON.stringify({ id: "p1", object: "chat.completion.chunk", created: 1, model: "fixture-pi", choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call_sky_1", type: "function", function: { name: "run_skydive_case", arguments: '{"prompt":"Execute web check"}' } }] }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ id: "p1", object: "chat.completion.chunk", created: 1, model: "fixture-pi", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ id: "p2", object: "chat.completion.chunk", created: 2, model: "fixture-pi", choices: [{ index: 0, delta: { role: "assistant", content: "Done." }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ id: "p2", object: "chat.completion.chunk", created: 2, model: "fixture-pi", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+        }
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => piServer.listen(0, "127.0.0.1", resolve));
+    const piPort = (piServer.address() as AddressInfo).port;
+    try {
+      await fetch(`${handle.baseUrl}/api/v1/settings`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          usePiHarness: true,
+          llm: { default: { provider: "openai-compatible", baseUrl: `http://127.0.0.1:${piPort}/v1`, model: "fixture-pi", apiKey: "sk-pi", statefulKvCache: false } },
+        }),
+      });
+      const beforeCount = capturedLaunches.length;
+      const piTaskRes = await fetch(`${handle.baseUrl}/api/v1/tasks`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          deviceId: "hook-web-alias",
+          prompt: "Check web via Pi",
+          cookiesFile: "/tmp/pi-cookies.json",
+          headersFile: "/tmp/pi-headers.json",
+          headers: { "X-Pi-Fixture": "yes" },
+          httpMockFiles: ["/tmp/pi-mock.json"],
+          targetGeneration: parseGenerationId(11),
+        }),
+      });
+      assert.equal(piTaskRes.status, 202);
+      const piTask = (await piTaskRes.json()) as { taskId: string };
+      for (let i = 0; i < 60; i += 1) {
+        const poll = (await (await fetch(`${handle.baseUrl}/api/v1/tasks/${piTask.taskId}`, { headers: { Authorization: `Bearer ${handle.token}` } })).json()) as { task: { isTerminal: boolean } };
+        if (poll.task.isTerminal) break;
+        await new Promise((r) => setTimeout(r, 35));
+      }
+      const piLaunch = capturedLaunches[beforeCount];
+      assert.ok(piLaunch);
+      assert.equal(piLaunch.cookiesFile, "/tmp/pi-cookies.json");
+      assert.equal(piLaunch.headersFile, "/tmp/pi-headers.json");
+      assert.deepEqual(piLaunch.headers, { "X-Pi-Fixture": "yes" });
+      assert.deepEqual(piLaunch.httpMockFiles, ["/tmp/pi-mock.json"]);
+      assert.equal(piLaunch.targetGeneration, 11);
+    } finally {
+      await new Promise<void>((resolve) => piServer.close(() => resolve()));
+    }
   } finally {
     for (const client of customStreamWss.clients) client.terminate();
     customStreamWss.close();
@@ -398,6 +630,8 @@ test("piExtension hooks: wrapSessionFetch flush/dispose, buildSystemPromptAppend
   const seenSystemPrompts: string[] = [];
   const seenHeaders: string[] = [];
   let flushCount = 0;
+  let throwSyncOnFlush = false;
+  let onTurnEndCount = 0;
   let disposeCount = 0;
   let customToolCalls = 0;
 
@@ -455,6 +689,9 @@ test("piExtension hooks: wrapSessionFetch flush/dispose, buildSystemPromptAppend
     runSkydive: async () => {
       throw new Error("unused");
     },
+    onTurnEnd: () => {
+      onTurnEndCount += 1;
+    },
     getDefaultSkydiveConfig: () => ({ runsDir: tmpDir, ospBaseUrl: "http://127.0.0.1:19999", llm: { baseUrl: `http://127.0.0.1:${llmPort}/v1`, model: "fixture-pi" } }),
     piExtension: {
       wrapSessionFetch: (baseFetch, ctx) => ({
@@ -463,7 +700,10 @@ test("piExtension hooks: wrapSessionFetch flush/dispose, buildSystemPromptAppend
           headers.set("x-wrapped-session", ctx.sessionId);
           return baseFetch(input, { ...init, headers });
         },
-        flush: () => { flushCount += 1; },
+        flush: () => {
+          flushCount += 1;
+          if (throwSyncOnFlush) throw new Error("sync flush boom");
+        },
         dispose: () => { disposeCount += 1; },
       }),
       buildSystemPromptAppendix: (ctx) => `Extension Appendix for ${ctx.pluginId}:${ctx.deviceId}`,
@@ -485,10 +725,18 @@ test("piExtension hooks: wrapSessionFetch flush/dispose, buildSystemPromptAppend
     await controller.enqueueTurn({ prompt: "Run fixture_echo" });
     assert.equal(customToolCalls, 1);
     assert.equal(flushCount, 1);
+    assert.equal(onTurnEndCount, 1);
     assert.equal(disposeCount, 0);
     assert.ok(seenHeaders.every((h) => h === "sess-ext-pi"));
     assert.ok(seenSystemPrompts[0]?.includes("Extension Appendix for fixture-mobile:mob-1"));
     assert.ok(seenSystemPrompts[0]?.includes("fixture_echo"));
+
+    // Synchronous flush() error must never skip onTurnEnd or leave isTurnActive stuck true.
+    throwSyncOnFlush = true;
+    await controller.enqueueTurn({ prompt: "Second turn with sync flush throw" });
+    assert.equal(flushCount, 2);
+    assert.equal(onTurnEndCount, 2);
+    assert.equal(controller.isTurnActive, false);
 
     await controller.dispose();
     assert.equal(disposeCount, 1);
@@ -529,4 +777,33 @@ test("buildSkydiveCliArgs forwards optional OSP web fixture and targetGeneration
     ["/tmp/mock1.json", "/tmp/mock2.json"],
   );
   assert.ok(argv.includes("--target-generation") && argv[argv.indexOf("--target-generation") + 1] === "4");
+});
+
+test("runSkydiveCase rechecks abort signal after async resolveLaunch and skips spawning subprocess", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-abort-launch-"));
+  const abortController = new AbortController();
+  const markerFile = path.join(tmpDir, "spawned-marker.txt");
+  const scriptPath = path.join(tmpDir, "should-not-run.mjs");
+  await writeFile(scriptPath, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(markerFile)}, "ran");`, "utf8");
+  try {
+    const res = await runSkydiveCase({
+      platform: "web",
+      ospBaseUrl: "http://127.0.0.1:19627",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("web-1"),
+      prompt: "Abort during resolveLaunch",
+      runsDir: tmpDir,
+      llm: { baseUrl: "http://127.0.0.1:8080/v1", model: "test-vlm" },
+      signal: abortController.signal,
+      resolveLaunch: async () => {
+        abortController.abort();
+        return { python: process.execPath, argv: [scriptPath] };
+      },
+    });
+    assert.equal(res.status, "interrupted");
+    const { existsSync } = await import("node:fs");
+    assert.equal(existsSync(markerFile), false);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

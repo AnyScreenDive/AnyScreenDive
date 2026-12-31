@@ -351,9 +351,11 @@ export class AuthCookieManager {
     return { revokedSessionId, clearCookieHeaders };
   }
 
-  revokeAllSessions(): void {
+  revokeAllSessions(): number {
+    const count = this.sessions.size;
     this.sessions.clear();
     this.tickets.clear();
+    return count;
   }
 
   private verify(headers: AuthHeaderBag, requireAuth: boolean, isWs: boolean): AuthCheckResult {

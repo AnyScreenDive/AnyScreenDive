@@ -423,7 +423,8 @@ export class CoreRuntime implements AsyncDisposable {
       platform: this.paths.platform,
     });
     if (this.opts.extHooks?.contributeCapabilitiesExtensions) {
-      const contributed = await this.opts.extHooks.contributeCapabilitiesExtensions(base);
+      const snapshotCopy = structuredClone(base);
+      const contributed = await this.opts.extHooks.contributeCapabilitiesExtensions(snapshotCopy);
       if (contributed && typeof contributed === "object" && !Array.isArray(contributed) && Object.keys(contributed).length > 0) {
         return { ...base, extensions: { ...contributed } };
       }

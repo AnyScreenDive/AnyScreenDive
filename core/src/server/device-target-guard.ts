@@ -16,8 +16,27 @@ import { readUiProjection } from "../pi/session-persistence.ts";
 import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ResilientDeviceDriverPort } from "../plugins/resilience.ts";
 import { sanitizeSessionComponent } from "../services/storage-breakdown.ts";
-import type { ResolvedDeviceAlias } from "./extension-types.ts";
+import type { ResolvedDeviceAlias, SkydiveWebFixtureContext } from "./extension-types.ts";
 import { HttpRouteError } from "./route-helpers.ts";
+
+export function extractSkydiveWebFixtures(req: SkydiveWebFixtureContext): SkydiveWebFixtureContext | undefined {
+  if (
+    req.targetGeneration === undefined &&
+    !req.cookiesFile &&
+    !req.headersFile &&
+    !req.headers &&
+    !req.httpMockFiles?.length
+  ) {
+    return undefined;
+  }
+  return {
+    ...(req.targetGeneration !== undefined ? { targetGeneration: req.targetGeneration } : {}),
+    ...(req.cookiesFile ? { cookiesFile: req.cookiesFile } : {}),
+    ...(req.headersFile ? { headersFile: req.headersFile } : {}),
+    ...(req.headers ? { headers: req.headers } : {}),
+    ...(req.httpMockFiles?.length ? { httpMockFiles: req.httpMockFiles } : {}),
+  };
+}
 
 export const MAX_IMAGES_PER_SEND = 8;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -192,6 +211,35 @@ export async function resolveTargetDevice(opts: {
         platform: aliased[0]!.platform || "unknown",
       };
     }
+    if (opts.resolveDeviceAlias) {
+      const custom = await opts.resolveDeviceAlias(rawDevice);
+      if (custom?.deviceId) {
+        if (custom.pluginId && custom.pluginId !== parsedPluginId) {
+          throw new HttpRouteError(
+            404,
+            CORE_ERROR_CODES.DEVICE_NOT_FOUND,
+            `Device alias '${rawDevice}' belongs to plugin '${custom.pluginId}', not '${parsedPluginId}'.`,
+          );
+        }
+        const matched = devices.find((d) => d.id === custom.deviceId);
+        let customDeviceId: DeviceId;
+        try {
+          customDeviceId = matched ? matched.id : parseDeviceId(custom.deviceId);
+        } catch (err) {
+          throw new HttpRouteError(
+            400,
+            CORE_ERROR_CODES.BAD_REQUEST,
+            err instanceof Error ? err.message : "Invalid resolved deviceId",
+          );
+        }
+        return {
+          pluginId: parsedPluginId,
+          deviceId: customDeviceId,
+          plugin,
+          platform: matched?.platform || "unknown",
+        };
+      }
+    }
     let parsedDeviceId: DeviceId;
     try {
       parsedDeviceId = parseDeviceId(rawDevice);
@@ -258,6 +306,31 @@ export async function resolveTargetDevice(opts: {
  * - Disposes any idle in-memory controller bound to a previous compatible device so `SessionRegistry`
  *   cleanly rebinds the persisted session onto the new target device.
  */
+export async function resolveStopTargetDevice(opts: {
+  readonly pluginId?: PluginId;
+  readonly deviceId: DeviceId;
+  readonly pluginRegistry: PluginRegistry;
+  readonly resolveDeviceAlias?: (
+    alias: string,
+  ) => Promise<ResolvedDeviceAlias | null | undefined> | ResolvedDeviceAlias | null | undefined;
+  readonly hasDirectRunningMatch: (pluginId: PluginId | undefined, deviceId: DeviceId) => boolean;
+}): Promise<{ readonly pluginId?: PluginId; readonly deviceId: DeviceId }> {
+  try {
+    const target = await resolveTargetDevice({
+      pluginId: opts.pluginId,
+      deviceId: opts.deviceId,
+      pluginRegistry: opts.pluginRegistry,
+      resolveDeviceAlias: opts.resolveDeviceAlias,
+    });
+    return { pluginId: target.pluginId, deviceId: target.deviceId };
+  } catch (err) {
+    if (opts.hasDirectRunningMatch(opts.pluginId, opts.deviceId)) {
+      return { pluginId: opts.pluginId, deviceId: opts.deviceId };
+    }
+    throw err;
+  }
+}
+
 export async function assertSessionTargetCompatible(opts: {
   readonly sessionId: string;
   readonly newSession?: boolean;

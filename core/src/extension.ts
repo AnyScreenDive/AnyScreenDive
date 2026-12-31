@@ -17,11 +17,13 @@ export {
   type StartCoreServerOptions,
 } from "./server/index.ts";
 export type {
+  AuthStatusRequestInfo,
   CoreAppRuntime,
   CorePiExtensionHooks,
   CoreSkydiveExtensionHooks,
   CoreStaticDirs,
   CoreWsExtensionHooks,
+  CustomWsUpgradeContext,
   PiOutputTrimPolicy,
   PiSessionFetchContext,
   PiSystemPromptContext,
@@ -29,6 +31,7 @@ export type {
   SkydiveLaunchOverride,
   SkydiveLaunchRequest,
   SkydiveWebFixtureContext,
+  SocketAuthMeta,
   WrappedSessionFetchHandle,
 } from "./server/app.ts";
 export {

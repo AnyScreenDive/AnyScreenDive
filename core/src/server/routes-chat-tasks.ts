@@ -38,8 +38,10 @@ import { formatLoopbackHost } from "../shared/utils.ts";
 import {
   assertSessionTargetCompatible,
   ChatImageInputSchema,
+  extractSkydiveWebFixtures,
   MAX_IMAGES_PER_SEND,
   persistPromptImages,
+  resolveStopTargetDevice,
   resolveTargetDevice,
 } from "./device-target-guard.ts";
 import type { CoreExtensionHooks } from "./extension-types.ts";
@@ -561,38 +563,41 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
     });
     const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
-    if (req.sessionId) {
-      await assertSessionTargetCompatible({
+    const { turnPromise } = await deps.sessionRegistry.withSessionLock(sessionId, async () => {
+      if (req.sessionId) {
+        await assertSessionTargetCompatible({
+          sessionId,
+          targetPluginId: target.pluginId,
+          targetDeviceId: target.deviceId,
+          targetPlatform: target.platform,
+          piSessionsDir: deps.paths.piSessionsDir,
+          sessionRegistry: deps.sessionRegistry,
+          runningTasks: deps.tasks.running.values(),
+        });
+      }
+      assertDeviceTurnAvailable(target.pluginId, target.deviceId, sessionId);
+      const { controller } = await ensureDeviceController({
+        pluginId: target.pluginId,
+        deviceId: target.deviceId,
         sessionId,
-        targetPluginId: target.pluginId,
-        targetDeviceId: target.deviceId,
-        targetPlatform: target.platform,
-        piSessionsDir: deps.paths.piSessionsDir,
-        sessionRegistry: deps.sessionRegistry,
-        runningTasks: deps.tasks.running.values(),
-      });
-    }
-    assertDeviceTurnAvailable(target.pluginId, target.deviceId, sessionId);
-    const { controller } = await ensureDeviceController({
-      pluginId: target.pluginId,
-      deviceId: target.deviceId,
-      sessionId,
-      interactionMode: req.interactionMode,
-    });
-    const images = req.images?.length
-      ? await persistPromptImages(deps.paths.chatMediaDir, sessionId, req.images)
-      : undefined;
-
-    void controller
-      .enqueueTurn({
-        prompt: req.prompt,
-        ...(images?.length ? { images } : {}),
         interactionMode: req.interactionMode,
-        ...(req.model ? { model: req.model } : {}),
-        ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
-        ...(req.locale ? { locale: req.locale } : {}),
-      })
-      .catch((err) => {
+      });
+      const images = req.images?.length
+        ? await persistPromptImages(deps.paths.chatMediaDir, sessionId, req.images)
+        : undefined;
+      return {
+        turnPromise: controller.enqueueTurn({
+          prompt: req.prompt,
+          ...(images?.length ? { images } : {}),
+          interactionMode: req.interactionMode,
+          ...(req.model ? { model: req.model } : {}),
+          ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
+          ...(req.locale ? { locale: req.locale } : {}),
+        }),
+      };
+    });
+
+    void turnPromise.catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         deps.onChatEvent?.(
           { type: "session_error", pluginId: target.pluginId, deviceId: target.deviceId, sessionId, error: msg },
@@ -683,19 +688,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const usePi = settings.usePiHarness || Boolean(req.sessionId) || Boolean(rawAnswer);
     const taskId = `task-${randomUUID()}`;
     const sessionId = req.newSession || !req.sessionId ? `sess-${randomUUID()}` : req.sessionId;
-    if (req.sessionId && !req.newSession) {
-      await assertSessionTargetCompatible({
-        sessionId,
-        newSession: req.newSession,
-        targetPluginId: pluginId,
-        targetDeviceId: deviceId,
-        targetPlatform: target.platform,
-        piSessionsDir: deps.paths.piSessionsDir,
-        sessionRegistry: deps.sessionRegistry,
-        runningTasks: deps.tasks.running.values(),
-      });
-    }
-    assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
+    const skydiveFixtures = extractSkydiveWebFixtures(req);
     const abortController = new AbortController();
     const rec: ManagedTaskRecord = {
       taskId,
@@ -717,7 +710,6 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       videoPath: null,
       isTerminal: false,
     };
-    deps.tasks.running.set(taskId, rec);
 
     const publishUpdate = () => {
       deps.onTaskEvent?.(toControlTaskUpdated(rec, listBusyKeys(deps.tasks)));
@@ -728,104 +720,141 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     };
 
     if (usePi) {
-      const { controller } = await ensureDeviceController({
-        pluginId,
-        deviceId,
-        sessionId,
-        interactionMode: "non_interactive",
-      });
-      if (rawAnswer && controller.pendingQuestion) {
-        controller.resolveAskUser({
-          requestId: controller.pendingQuestion.requestId,
-          answer: rawAnswer,
-        });
-      }
-      const turnPrompt =
-        rawAnswer && rawPrompt
-          ? `User answered: ${rawAnswer}\n\n${rawPrompt}`
-          : rawPrompt || `User answered: ${rawAnswer}`;
-      let needsInput = false;
-      let turnError: string | null = null;
-      const onEvent = (ev: Record<string, unknown>) => {
-        const agui =
-          ev.type === "agui" && ev.event && typeof ev.event === "object"
-            ? (ev.event as Record<string, unknown>)
-            : null;
-        if (ev.type === "needs_input" && ev.pendingQuestion && typeof ev.pendingQuestion === "object") {
-          needsInput = true;
-          rec.status = "needs_input";
-          rec.pendingQuestion = ev.pendingQuestion as AskUserRequest;
-          rec.isTerminal = false;
-        } else if (
-          (ev.type === "CUSTOM" && ev.name === "ask_user" && ev.value && typeof ev.value === "object") ||
-          (agui?.type === "CUSTOM" && agui.name === "ask_user" && agui.value && typeof agui.value === "object")
-        ) {
-          const val = ((agui ?? ev).value as { request?: AskUserRequest }) ?? {};
-          if (val.request) {
-            needsInput = true;
-            rec.status = "needs_input";
-            rec.pendingQuestion = val.request;
-            rec.isTerminal = false;
-          }
-        }
-        if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
-          rec.assistantText = (rec.assistantText ?? "") + ev.delta;
-        } else if (agui?.type === "TEXT_MESSAGE_CONTENT" && typeof agui.delta === "string") {
-          rec.assistantText = (rec.assistantText ?? "") + agui.delta;
-        } else if (ev.type === "turn_end") {
-          if (!rec.assistantText && typeof ev.text === "string" && ev.text) {
-            rec.assistantText = ev.text;
-          }
-          if (typeof ev.error === "string" && ev.error) {
-            turnError = ev.error;
-          }
-        }
-      };
-      const onAbort = () => {
-        void controller.abortActiveTurn();
-      };
-      abortController.signal.addEventListener("abort", onAbort, { once: true });
-      controller.on("event", onEvent);
-      publishUpdate();
-
-      void (async () => {
-        try {
-          await controller.enqueueTurn({
-            prompt: turnPrompt,
-            interactionMode: "non_interactive",
+      await deps.sessionRegistry.withSessionLock(sessionId, async () => {
+        if (req.sessionId && !req.newSession) {
+          await assertSessionTargetCompatible({
+            sessionId,
+            newSession: req.newSession,
+            targetPluginId: pluginId,
+            targetDeviceId: deviceId,
+            targetPlatform: target.platform,
+            piSessionsDir: deps.paths.piSessionsDir,
+            sessionRegistry: deps.sessionRegistry,
+            runningTasks: deps.tasks.running.values(),
           });
-          rec.hasWriteAction = controller.writeActionLatched;
-          if (!needsInput && controller.pendingQuestion) {
+        }
+        assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
+        const { controller } = await ensureDeviceController({
+          pluginId,
+          deviceId,
+          sessionId,
+          interactionMode: "non_interactive",
+        });
+        deps.tasks.running.set(taskId, rec);
+        if (rawAnswer && controller.pendingQuestion) {
+          controller.resolveAskUser({
+            requestId: controller.pendingQuestion.requestId,
+            answer: rawAnswer,
+          });
+        }
+        const turnPrompt =
+          rawAnswer && rawPrompt
+            ? `User answered: ${rawAnswer}\n\n${rawPrompt}`
+            : rawPrompt || `User answered: ${rawAnswer}`;
+        let needsInput = false;
+        let turnError: string | null = null;
+        const onEvent = (ev: Record<string, unknown>) => {
+          const agui =
+            ev.type === "agui" && ev.event && typeof ev.event === "object"
+              ? (ev.event as Record<string, unknown>)
+              : null;
+          if (ev.type === "needs_input" && ev.pendingQuestion && typeof ev.pendingQuestion === "object") {
             needsInput = true;
             rec.status = "needs_input";
-            rec.pendingQuestion = controller.pendingQuestion;
+            rec.pendingQuestion = ev.pendingQuestion as AskUserRequest;
             rec.isTerminal = false;
-          } else if (!needsInput && turnError) {
+          } else if (
+            (ev.type === "CUSTOM" && ev.name === "ask_user" && ev.value && typeof ev.value === "object") ||
+            (agui?.type === "CUSTOM" && agui.name === "ask_user" && agui.value && typeof agui.value === "object")
+          ) {
+            const val = ((agui ?? ev).value as { request?: AskUserRequest }) ?? {};
+            if (val.request) {
+              needsInput = true;
+              rec.status = "needs_input";
+              rec.pendingQuestion = val.request;
+              rec.isTerminal = false;
+            }
+          }
+          if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
+            rec.assistantText = (rec.assistantText ?? "") + ev.delta;
+          } else if (agui?.type === "TEXT_MESSAGE_CONTENT" && typeof agui.delta === "string") {
+            rec.assistantText = (rec.assistantText ?? "") + agui.delta;
+          } else if (ev.type === "turn_end") {
+            if (!rec.assistantText && typeof ev.text === "string" && ev.text) {
+              rec.assistantText = ev.text;
+            }
+            if (typeof ev.error === "string" && ev.error) {
+              turnError = ev.error;
+            }
+          }
+        };
+        const onAbort = () => {
+          void controller.abortActiveTurn();
+        };
+        abortController.signal.addEventListener("abort", onAbort, { once: true });
+        controller.on("event", onEvent);
+        publishUpdate();
+
+        const turnPromise = controller.enqueueTurn({
+          prompt: turnPrompt,
+          interactionMode: "non_interactive",
+          ...(skydiveFixtures ? { skydiveFixtures } : {}),
+        });
+        void (async () => {
+          try {
+            await turnPromise;
+            rec.hasWriteAction = controller.writeActionLatched;
+            if (!needsInput && controller.pendingQuestion) {
+              needsInput = true;
+              rec.status = "needs_input";
+              rec.pendingQuestion = controller.pendingQuestion;
+              rec.isTerminal = false;
+            } else if (!needsInput && turnError) {
+              rec.status = "failed";
+              rec.outcome = "fail";
+              rec.error = turnError;
+              rec.isTerminal = true;
+            } else if (!needsInput) {
+              rec.status = abortController.signal.aborted ? "cancelled" : "completed";
+              rec.outcome = abortController.signal.aborted ? "fail" : "pass";
+              rec.isTerminal = true;
+            }
+          } catch (err) {
+            rec.hasWriteAction = controller.writeActionLatched;
             rec.status = "failed";
             rec.outcome = "fail";
-            rec.error = turnError;
+            rec.error = err instanceof Error ? err.message : String(err);
             rec.isTerminal = true;
-          } else if (!needsInput) {
-            rec.status = abortController.signal.aborted ? "cancelled" : "completed";
-            rec.outcome = abortController.signal.aborted ? "fail" : "pass";
-            rec.isTerminal = true;
+          } finally {
+            abortController.signal.removeEventListener("abort", onAbort);
+            controller.off("event", onEvent);
+            deps.tasks.running.delete(taskId);
+            deps.tasks.completed.set(taskId, rec);
+            publishUpdate();
           }
-        } catch (err) {
-          rec.hasWriteAction = controller.writeActionLatched;
-          rec.status = "failed";
-          rec.outcome = "fail";
-          rec.error = err instanceof Error ? err.message : String(err);
-          rec.isTerminal = true;
-        } finally {
-          abortController.signal.removeEventListener("abort", onAbort);
-          controller.off("event", onEvent);
-          deps.tasks.running.delete(taskId);
-          deps.tasks.completed.set(taskId, rec);
-          publishUpdate();
-        }
-      })();
+        })();
+      });
       return c.json({ ok: true, taskId: rec.taskId, sessionId: rec.sessionId, task: toTaskSnapshot(rec) }, 202);
     }
+
+    const deviceKey = `${pluginId}:${deviceId}`;
+    await deps.sessionRegistry.withSessionLock(sessionId, async () => {
+      if (req.sessionId && !req.newSession) {
+        await assertSessionTargetCompatible({
+          sessionId,
+          newSession: req.newSession,
+          targetPluginId: pluginId,
+          targetDeviceId: deviceId,
+          targetPlatform: target.platform,
+          piSessionsDir: deps.paths.piSessionsDir,
+          sessionRegistry: deps.sessionRegistry,
+          runningTasks: deps.tasks.running.values(),
+        });
+      }
+      assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
+      deps.tasks.running.set(taskId, rec);
+      activeDeviceTurns.set(deviceKey, sessionId);
+    });
 
     const skyCfg = resolveSkydiveModelConfig(settings);
     const resolvedSky = resolveLlmEndpoint(skyCfg, deps.hostEnv);
@@ -833,9 +862,6 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
     const platform = target.platform !== "unknown" ? target.platform : await resolveDevicePlatform(plugin, deviceId);
     publishUpdate();
-
-    const deviceKey = `${pluginId}:${deviceId}`;
-    activeDeviceTurns.set(deviceKey, sessionId);
     void (async () => {
       let releaseTurnLease: (() => Promise<void>) | null = null;
       try {
@@ -918,20 +944,24 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const sessionId = raw.sessionId;
     let pluginId = raw.pluginId;
     let deviceId = raw.deviceId;
-    if (deviceId && !pluginId) {
-      const target = await resolveTargetDevice({
+    if (deviceId) {
+      const resolved = await resolveStopTargetDevice({
+        pluginId,
         deviceId,
         pluginRegistry: deps.pluginRegistry,
         resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
+        hasDirectRunningMatch: (pid, did) =>
+          [...deps.tasks.running.values()].some((r) => !r.isTerminal && r.deviceId === did && (!pid || r.pluginId === pid)) ||
+          deps.sessionRegistry.list().some((ctrl) => ctrl.isTurnActive && ctrl.deviceId === did && (!pid || ctrl.pluginId === pid)),
       });
-      pluginId = target.pluginId;
-      deviceId = target.deviceId;
+      pluginId = resolved.pluginId;
+      deviceId = resolved.deviceId;
     }
     let abortedTasks = 0;
     for (const rec of deps.tasks.running.values()) {
       if (rec.isTerminal) continue;
       const matchesSession = Boolean(sessionId && rec.sessionId === sessionId);
-      const matchesDevice = Boolean(pluginId && deviceId && rec.pluginId === pluginId && rec.deviceId === deviceId);
+      const matchesDevice = Boolean(deviceId && rec.deviceId === deviceId && (!pluginId || rec.pluginId === pluginId));
       if (matchesSession || matchesDevice) {
         rec.abortController.abort();
         abortedTasks += 1;
@@ -940,7 +970,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const aborts: Promise<void>[] = [];
     for (const ctrl of deps.sessionRegistry.list()) {
       const matchesSession = Boolean(sessionId && ctrl.sessionId === sessionId);
-      const matchesDevice = Boolean(pluginId && deviceId && ctrl.pluginId === pluginId && ctrl.deviceId === deviceId);
+      const matchesDevice = Boolean(deviceId && ctrl.deviceId === deviceId && (!pluginId || ctrl.pluginId === pluginId));
       if ((matchesSession || matchesDevice) && ctrl.isTurnActive) {
         aborts.push(ctrl.abortActiveTurn().catch(() => {}));
       }
