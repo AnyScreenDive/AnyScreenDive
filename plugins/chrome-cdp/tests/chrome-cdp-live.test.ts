@@ -3,12 +3,20 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { decodeFrameHeader, encodeBinaryTextPacket, OSP_FEATURES, parseGenerationId, VIDEO_FRAME_HEADER } from "@anyscreendive/protocol";
 import { BrowserInstanceStore, createPlugin, discoverBrowserBuilds, OspPluginError } from "../src/index.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 
 describe("chrome-cdp live headless integration", async () => {
+  const prevBackend = process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND;
+  before(() => {
+    process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND = "screencast";
+  });
+  after(() => {
+    if (prevBackend === undefined) delete process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND;
+    else process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND = prevBackend;
+  });
   const builds = await discoverBrowserBuilds();
   const hasBrowser = builds.length > 0;
 
