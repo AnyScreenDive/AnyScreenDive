@@ -283,3 +283,112 @@ def test_remote_toolkit_prompt_desktop_scroll_escape_and_target_url_binding() ->
     tex = CompositeMobileExecutor(touch_dev, settle_after_action=False)  # type: ignore[arg-type]
     assert asyncio.run(tex.execute(ActionCommand(verb="scroll", args={"x": 500, "y": 400, "dx": 0, "dy": 120}, raw="scroll 500 400 0 120"))).ok
     assert len(touch_dev.swipes) == 1 and not touch_dev.scrolls
+
+
+def test_sidecar_auditor_stateful_kv_strong_url_and_tier2_fallback(monkeypatch: object) -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import httpx
+    import pytest
+
+    from skydive_ext.engine.sidecar_auditor import SidecarAuditor
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    for k in ("ANYSCREENDIVE_LLM_BASE_URL", "ANYSCREENDIVE_STATEFUL_KV", "SKYDIVE_STATEFUL_KV", "SKYDIVE_AUDIT_TIER2_FALLBACK_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("SKYDIVE_STRONG_BASE_URL", "https://strong-audit.example.org/v1")
+
+    seen_models: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+            model = str(body.get("model") or "")
+            seen_models.append(model)
+            if model in ("t2-bad", "primary-bad"):
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                payload = json.dumps({"error": {"message": f"{model} boom"}}).encode("utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            content = json.dumps({"ok": True, "verdict": "pass", "why": "fallback ok"})
+            payload = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    async def _run_fallback() -> None:
+        from skydive_agent.types import ScreenFrame
+
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+            local_aud = SidecarAuditor(base_url="http://127.0.0.1:19999/v1", api_key="k", model="m1", client=client)
+            assert local_aud._stateful_kv is False
+            env_aud = SidecarAuditor(api_key="k", model="m1", client=client)
+            assert env_aud._creds()[0] == "https://strong-audit.example.org/v1"
+
+            monkeypatch.setenv("SKYDIVE_STATEFUL_KV", "1")
+            assert SidecarAuditor(base_url="http://127.0.0.1:19999/v1", api_key="k", model="m1", client=client)._stateful_kv is True
+            assert (
+                SidecarAuditor(base_url="http://127.0.0.1:19999/v1", api_key="k", model="m1", stateful_kv=False, client=client)._stateful_kv
+                is False
+            )
+
+            monkeypatch.setenv("SKYDIVE_AUDIT_TIER2_FALLBACK_MODEL", "fb-ok")
+            aud = SidecarAuditor(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key="test-key",
+                model="primary-bad",
+                tier2_model="t2-bad",
+                transient_retries=0,
+                transient_retry_delay_s=0.0,
+                client=client,
+            )
+            _, parsed, used = await aud._call_tier(
+                is_tier2=True,
+                prompt_text="Check screen",
+                frame=ScreenFrame(jpeg_bytes=b"\xff\xd8\xff\xd9", width=1, height=1, seq=1),
+                context_frames=[],
+            )
+            assert parsed is not None and parsed["ok"] is True and parsed["verdict"] == "pass"
+            assert used == "fb-ok"
+            assert seen_models == ["t2-bad", "primary-bad", "fb-ok"]
+
+            seen_models.clear()
+            dedup_aud = SidecarAuditor(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key="test-key",
+                model="primary-bad",
+                tier2_model="t2-bad",
+                fallback_model="t2-bad",
+                transient_retries=0,
+                transient_retry_delay_s=0.0,
+                client=client,
+            )
+            with pytest.raises(RuntimeError):
+                await dedup_aud._call_tier(
+                    is_tier2=True,
+                    prompt_text="Check screen",
+                    frame=ScreenFrame(jpeg_bytes=b"\xff\xd8\xff\xd9", width=1, height=1, seq=1),
+                    context_frames=[],
+                )
+            assert seen_models == ["t2-bad", "primary-bad"]
+
+    try:
+        asyncio.run(_run_fallback())
+    finally:
+        server.shutdown()
+        server.server_close()

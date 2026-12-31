@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronUp, Copy, Search, Terminal, Trash2, WrapText } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -14,12 +14,25 @@ const LEVEL_COLORS: Record<LogEntryDTO["level"], string> = {
 
 type LogFilterLevel = "all" | "error" | "warning" | "info";
 
-export function LogDrawer({ standalone = false }: { readonly standalone?: boolean }) {
+export interface LogDrawerProps {
+  readonly standalone?: boolean;
+  readonly embedded?: boolean;
+  readonly onCopyAll?: (text: string) => boolean | Promise<boolean>;
+  readonly headerExtra?: ReactNode;
+}
+
+export function LogDrawer({
+  standalone = false,
+  embedded = false,
+  onCopyAll,
+  headerExtra,
+}: LogDrawerProps = {}) {
   const { t } = useTranslation();
   const logs = useWorkbenchStore((s) => s.logs);
   const drawerOpen = useWorkbenchStore((s) => s.logDrawerOpen);
   const { toggleLogDrawer, clearLogs, fetchRecentLogs, addToast } = useWorkbenchStore();
-  const open = standalone || drawerOpen;
+  const isExpandedView = standalone || embedded;
+  const open = isExpandedView || drawerOpen;
 
   const [levelFilter, setLevelFilter] = useState<LogFilterLevel>("all");
   const [search, setSearch] = useState("");
@@ -68,7 +81,9 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
   const handleCopyAll = async () => {
     if (!filtered.length) return;
     const text = filtered.map((l) => `${l.ts} [${l.category}] ${l.message}`).join("\n");
-    const ok = await navigator.clipboard.writeText(text).then(() => true, () => false);
+    const ok = onCopyAll
+      ? await onCopyAll(text)
+      : await navigator.clipboard.writeText(text).then(() => true, () => false);
     addToast(ok ? "info" : "error", ok ? t("common.copied") : t("common.copyFailed"));
   };
 
@@ -80,12 +95,12 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
 
   return (
     <section
-      className={`wb-log-drawer shrink-0 bg-wb-bar ${standalone ? "flex-1 min-h-0 flex flex-col" : "border-t-[0.5px] border-wb-sep"}`}
+      className={`wb-log-drawer shrink-0 bg-wb-bar ${isExpandedView ? "flex-1 min-h-0 flex flex-col" : "border-t-[0.5px] border-wb-sep"}`}
       aria-label={t("logs.title")}
       style={{ backdropFilter: "var(--wb-glass-filter)", WebkitBackdropFilter: "var(--wb-glass-filter)" }}
     >
       <div className="h-[30px] px-2.5 flex items-center gap-2">
-        {!standalone && (
+        {!isExpandedView && (
           <button
             type="button"
             className="wb-pill-btn is-compact !border-0 !bg-transparent !shadow-none !px-1.5 !h-[22px]"
@@ -129,6 +144,7 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
               />
             </div>
             <div className="ml-auto flex items-center gap-1">
+              {headerExtra}
               <button
                 type="button"
                 className={`wb-pill-btn is-icon-only !w-6 !h-[22px] !border-0 !shadow-none ${wrapLines ? "!bg-wb-accent-soft !text-wb-accent-text" : "!bg-transparent"}`}
@@ -152,7 +168,7 @@ export function LogDrawer({ standalone = false }: { readonly standalone?: boolea
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className={`wb-log-console wb-mono text-[11px] overflow-auto border-t-[0.5px] border-wb-sep bg-wb-input ${standalone ? "flex-1 h-full" : "h-[158px]"}`}
+          className={`wb-log-console wb-mono text-[11px] overflow-auto border-t-[0.5px] border-wb-sep bg-wb-input ${isExpandedView ? "flex-1 h-full" : "h-[158px]"}`}
         >
           {filtered.length === 0 ? (
             <div className="px-3.5 py-3 text-wb-faint">{t("logs.empty")}</div>

@@ -208,14 +208,16 @@ class SidecarAuditor:
         client: httpx.AsyncClient | None = None, timeout_s: float = 90.0, on_result: Any | None = None,
         raw_goal: str = "", run_context: dict[str, Any] | None = None,
         stage_outline: list[dict[str, Any]] | None = None, tier2_model: str | None = None,
+        fallback_model: str | None = None,
         thinking_level: str | None = None, transient_retries: int = 2, transient_retry_delay_s: float = 0.6,
-        stateful_kv: bool = False,
+        stateful_kv: bool | None = None,
         ledger: _csl.CrossStageLedger | None = None, reporter: Any | None = None, run_dir: str | Path | None = None,
     ) -> None:
         self.run_id, self.enabled, self.defer_until_drain = run_id, enabled, defer_until_drain
-        self._stateful_kv = bool(stateful_kv)
+        self._stateful_kv = _cr.resolve_stateful_kv(explicit=stateful_kv)
         self._provider = _cr.resolve_llm_provider(provider)
         self._base_url, self._api_key, self._model, self._tier2_model = base_url, api_key, model, tier2_model
+        self._fallback_model = fallback_model
         self._thinking_level = _sllm.normalize_thinking_level(thinking_level)
         self._transient_retries, self._transient_retry_delay_s = max(0, int(transient_retries)), max(0.0, float(transient_retry_delay_s))
         self._dialect, self._slot_id, self._max_edge, self._quality = dialect, slot_id, max_edge, quality
@@ -302,6 +304,9 @@ class SidecarAuditor:
 
     def _resolve_tier2_model(self, _base_url: str, primary_model: str) -> str:
         return str(self._tier2_model or os.environ.get("SKYDIVE_AUDIT_TIER2_MODEL") or "").strip() or primary_model
+
+    def _resolve_tier2_fallback_model(self) -> str:
+        return str(self._fallback_model or os.environ.get("SKYDIVE_AUDIT_TIER2_FALLBACK_MODEL") or DEFAULT_TIER2_FALLBACK_MODEL).strip()
 
     def _has_distinct_tier2_model(self) -> bool:
         base_url, _, primary_model = self._creds()
@@ -499,18 +504,32 @@ class SidecarAuditor:
                     raise
             raise RuntimeError("Audit retry loop exhausted unexpectedly")
 
+        tried_models: set[str] = set()
         last_err = ""
         if is_tier2 and target_model != primary_model:
+            tried_models.add(target_model)
             try:
                 return *(await _invoke(target_model)), target_model
             except Exception as exc:
                 last_err = str(exc)
             target_model = primary_model
+        tried_models.add(target_model)
         try:
             return *(await _invoke(target_model, retries=self._transient_retries)), target_model
         except ValueError as exc:
             return str(exc), None, target_model
         except Exception as exc:
+            fb_model = self._resolve_tier2_fallback_model() if is_tier2 else ""
+            if fb_model and fb_model not in tried_models:
+                try:
+                    return *(await _invoke(fb_model)), fb_model
+                except ValueError as fb_exc:
+                    return str(fb_exc), None, fb_model
+                except Exception as fb_exc:
+                    detail = f"{fb_exc} (prior error: {str(exc)[:120]}"
+                    if last_err:
+                        detail += f"; prior tier2 error: {last_err[:120]}"
+                    raise RuntimeError(f"{detail})") from fb_exc
             if last_err:
                 raise RuntimeError(f"{exc} (prior tier2 error: {last_err[:120]})") from exc
             raise

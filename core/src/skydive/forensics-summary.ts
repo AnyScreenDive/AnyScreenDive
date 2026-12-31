@@ -59,6 +59,9 @@ export function parseForensicsSummary(
   const consoleErrors = strList(o.console_errors ?? o.consoleErrors, 20);
   const httpErrors = strList(o.http_errors ?? o.httpErrors, 20);
   const mockRaw = asRec(o.mock_summary ?? o.mockSummary);
+  const supplement = asRec(o.supplement);
+  const supplementStatus = asStr(o.supplement_status ?? o.supplementStatus ?? supplement?.status);
+  const supplementReason = asStr(o.supplement_reason ?? o.supplementReason ?? supplement?.reason);
   return {
     stageIndex,
     path: rel,
@@ -73,28 +76,38 @@ export function parseForensicsSummary(
     ...(mockRaw && Object.keys(mockRaw).length ? { mockSummary: mockRaw } : {}),
     ...(consoleErrors.length ? { consoleErrors } : {}),
     ...(httpErrors.length ? { httpErrors } : {}),
-    ...(asStr(o.supplement_status ?? o.supplementStatus)
-      ? { supplementStatus: asStr(o.supplement_status ?? o.supplementStatus) }
-      : {}),
-    ...(asStr(o.supplement_reason ?? o.supplementReason)
-      ? { supplementReason: asStr(o.supplement_reason ?? o.supplementReason) }
-      : {}),
+    ...(supplementStatus ? { supplementStatus } : {}),
+    ...(supplementReason ? { supplementReason } : {}),
   };
 }
 
 export function extractRunForensics(obj: Record<string, unknown>, runDir: string): SkydiveForensicsSummary[] {
   const meta = asRec(obj.meta) ?? {};
-  const list = firstArray(obj.forensics, meta.forensics);
-  if (list.length) {
-    return list
-      .map((item) => parseForensicsSummary(item, 0, runDir))
-      .filter((f): f is SkydiveForensicsSummary => Boolean(f));
+  const byStage = new Map<number, SkydiveForensicsSummary>();
+  const setup = parseForensicsSummary(obj.setup_forensics ?? meta.setup_forensics, 0, runDir);
+  if (setup) byStage.set(setup.stageIndex, setup);
+  for (const item of firstArray(obj.forensics, meta.forensics)) {
+    const parsed = parseForensicsSummary(item, 0, runDir);
+    if (parsed) byStage.set(parsed.stageIndex, parsed);
   }
-  const single = parseForensicsSummary(
-    obj.forensics_summary ?? meta.forensics_summary,
-    0,
-    runDir,
-    asStr(obj.forensics_path ?? meta.forensics_path),
-  );
-  return single ? [single] : [];
+  for (const rawStage of firstArray(obj.stages, meta.stages)) {
+    const st = asRec(rawStage);
+    if (!st) continue;
+    const summary = st.forensics_summary ?? st.forensicsSummary;
+    const pathFallback = asStr(st.forensics_path ?? st.forensicsPath);
+    if (!summary && !pathFallback) continue;
+    const stageIdx = nonNegInt(st.stage_index ?? st.stageIndex ?? st.index) ?? 0;
+    const parsed = parseForensicsSummary(summary, stageIdx, runDir, pathFallback);
+    if (parsed) byStage.set(parsed.stageIndex, parsed);
+  }
+  if (byStage.size === 0) {
+    const single = parseForensicsSummary(
+      obj.forensics_summary ?? meta.forensics_summary,
+      0,
+      runDir,
+      asStr(obj.forensics_path ?? meta.forensics_path),
+    );
+    if (single) byStage.set(single.stageIndex, single);
+  }
+  return [...byStage.values()].sort((a, b) => a.stageIndex - b.stageIndex);
 }

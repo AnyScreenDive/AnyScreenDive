@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ArrowLeft, SquarePen, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { DeviceItemDTO } from "../store/types.ts";
@@ -8,11 +9,13 @@ import { MacSegmentedControl, MacTooltip } from "./ui/MacPrimitives.tsx";
 
 export type DetailTab = "ai" | "tools";
 
-export interface DeviceDetailTopbarProps {
+export interface DeviceDetailTopbarProps<TTab extends string = DetailTab> {
   readonly device: DeviceItemDTO;
   readonly currentUrl?: string | null;
-  readonly activeDetailTab: DetailTab;
-  readonly onChangeDetailTab: (tab: DetailTab) => void;
+  readonly activeDetailTab: TTab;
+  readonly onChangeDetailTab: (tab: TTab) => void;
+  readonly secondaryTab?: { readonly id: TTab; readonly label: ReactNode };
+  readonly topbarExtra?: ReactNode;
   readonly onBack: () => void;
   readonly onRequestRemove?: () => void;
   readonly sessions: readonly SessionDrawerItem[];
@@ -23,7 +26,7 @@ export interface DeviceDetailTopbarProps {
   readonly onInsertSkill: (skillName: string) => void;
 }
 
-export function DeviceDetailTopbar(p: DeviceDetailTopbarProps) {
+export function DeviceDetailTopbar<TTab extends string = DetailTab>(p: DeviceDetailTopbarProps<TTab>) {
   const { t } = useTranslation();
   const isOnline = p.device.state !== "offline";
   const isBrowser = p.device.pluginId === "chrome-cdp" || p.device.platform.toLowerCase() === "web";
@@ -65,8 +68,9 @@ export function DeviceDetailTopbar(p: DeviceDetailTopbarProps) {
           ariaLabel={t("viewport.detailTabsLabel", "Workspace view")}
           className="wb-topbar-segmented shrink-0"
           options={[
-            { value: "ai", label: t("viewport.tabAutomation", "AI Automation") },
-            { value: "tools", label: t("viewport.tabTools", "Tools") },
+            { value: "ai" as TTab, label: t("viewport.tabAutomation", "AI Automation") },
+            { value: "tools" as TTab, label: t("viewport.tabTools", "Tools") },
+            ...(p.secondaryTab ? [{ value: p.secondaryTab.id, label: p.secondaryTab.label }] : []),
           ]}
         />
       </div>
@@ -101,6 +105,7 @@ export function DeviceDetailTopbar(p: DeviceDetailTopbarProps) {
             />
           </>
         )}
+        {p.topbarExtra}
         {p.device.deletable === true && p.onRequestRemove && (
           <MacTooltip content={t("devices.deletableHint", "Remove instance")}>
             <button

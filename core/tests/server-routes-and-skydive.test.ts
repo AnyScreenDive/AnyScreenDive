@@ -914,3 +914,55 @@ test("security headers, strict report.html CSP nonce, PUT/origin secret clearing
     stubServer.close();
   }
 });
+
+test("static MIME types include .webmanifest, .avif, .log, .md and keep nosniff", async () => {
+  const runId = "run-mime-check";
+  const runDir = path.join(handle.paths.runsDir, runId);
+  await mkdir(runDir, { recursive: true });
+  const cases = [
+    ["app.webmanifest", '{"name":"demo"}', "application/manifest+json; charset=utf-8"],
+    ["shot.avif", "avif", "image/avif"],
+    ["trace.log", "line1\n", "text/plain; charset=utf-8"],
+    ["notes.md", "# hi\n", "text/markdown; charset=utf-8"],
+  ] as const;
+  for (const [name, content, expectedMime] of cases) {
+    await writeFile(path.join(runDir, name), content, "utf8");
+    const resp = await fetch(`${handle.baseUrl}/api/v1/reports/${runId}/artifacts/${name}`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    });
+    assert.equal(resp.status, 200, name);
+    assert.equal(resp.headers.get("content-type"), expectedMime, name);
+    assert.equal(resp.headers.get("x-content-type-options"), "nosniff", name);
+  }
+});
+
+test("CoreRuntime.triggerHostResume coalesces concurrent wakes with 3s cooldown without dropping network_shift", async () => {
+  const ctrlWs = await new Promise<WebSocket>((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/control`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    });
+    ws.once("open", () => resolve(ws));
+    ws.once("error", reject);
+  });
+  const hostEvents: Array<{ type: string; reason?: string; jumpMs?: number }> = [];
+  ctrlWs.on("message", (raw) => {
+    const msg = JSON.parse(raw.toString()) as { type: string; reason?: string; jumpMs?: number };
+    if (msg.type === "host_wake_jump") hostEvents.push(msg);
+  });
+  try {
+    await Promise.all([
+      handle.runtime.triggerHostResume("wake", 9_100),
+      handle.runtime.triggerHostResume("wake", 9_200),
+    ]);
+    await handle.runtime.triggerHostResume("wake", 9_300);
+    await handle.runtime.triggerHostResume("network_shift");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(
+      hostEvents.map((e) => e.reason),
+      ["wake", "network_shift"],
+    );
+    assert.equal(hostEvents[0]?.jumpMs, 9_100);
+  } finally {
+    ctrlWs.close();
+  }
+});

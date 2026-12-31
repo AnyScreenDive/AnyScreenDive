@@ -1,5 +1,5 @@
 import { monitorEventLoopDelay } from "node:perf_hooks";
-import type { EventLoopDelayStats } from "@anyscreendive/protocol";
+import { toIsoTimestampUtc, type EventLoopDelayStats } from "@anyscreendive/protocol";
 
 export interface WatchdogActivityState {
   readonly activeTasks: number;
@@ -7,15 +7,24 @@ export interface WatchdogActivityState {
   readonly attachedClients: number;
 }
 
+export interface WakeJumpEvent {
+  readonly jumpMs: number;
+  readonly detectedAt: string;
+}
+
 export interface IdleWatchdogOptions {
   readonly pollIntervalMs?: number;
   readonly idleTimeoutMs?: number;
+  readonly jumpThresholdMs?: number;
+  readonly now?: () => number;
   readonly getActivity: () => WatchdogActivityState;
   readonly onIdleShutdown?: () => void;
+  readonly onWakeJump?: (event: WakeJumpEvent) => void;
 }
 
 export const DEFAULT_WATCHDOG_POLL_MS = 2_000;
 export const DEFAULT_IDLE_SHUTDOWN_MS = 0;
+export const DEFAULT_WAKE_JUMP_THRESHOLD_MS = 7_000;
 
 function nsToMs(ns: number): number {
   return Number.isFinite(ns) && ns >= 0 ? Math.round((ns / 1e6) * 1000) / 1000 : 0;
@@ -63,21 +72,29 @@ export class EventLoopMonitor {
 export class IdleWatchdog {
   private readonly pollIntervalMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly jumpThresholdMs: number;
+  private readonly now: () => number;
   private readonly getActivity: () => WatchdogActivityState;
   private readonly onIdleShutdown?: () => void;
+  private readonly onWakeJump?: (event: WakeJumpEvent) => void;
   private timer: NodeJS.Timeout | null = null;
   private idleSinceMs: number | null = null;
+  private lastTickMs: number | null = null;
   private shutdownFired = false;
 
   constructor(opts: IdleWatchdogOptions) {
     this.pollIntervalMs = Math.max(250, opts.pollIntervalMs ?? DEFAULT_WATCHDOG_POLL_MS);
     this.idleTimeoutMs = Math.max(0, opts.idleTimeoutMs ?? DEFAULT_IDLE_SHUTDOWN_MS);
+    this.jumpThresholdMs = Math.max(0, opts.jumpThresholdMs ?? DEFAULT_WAKE_JUMP_THRESHOLD_MS);
+    this.now = opts.now ?? Date.now;
     this.getActivity = opts.getActivity;
     this.onIdleShutdown = opts.onIdleShutdown;
+    this.onWakeJump = opts.onWakeJump;
   }
 
   start(): void {
-    if (this.timer || this.idleTimeoutMs <= 0) return;
+    if (this.timer || (this.idleTimeoutMs <= 0 && !this.onWakeJump)) return;
+    this.lastTickMs = this.now();
     this.timer = setInterval(() => this.tick(), this.pollIntervalMs);
     this.timer.unref();
   }
@@ -86,6 +103,7 @@ export class IdleWatchdog {
     if (!this.timer) return;
     clearInterval(this.timer);
     this.timer = null;
+    this.lastTickMs = null;
   }
 
   touchActivity(): void {
@@ -97,13 +115,20 @@ export class IdleWatchdog {
   }
 
   private tick(): void {
+    const nowMs = this.now();
+    const deltaMs = this.lastTickMs === null ? 0 : nowMs - this.lastTickMs;
+    this.lastTickMs = nowMs;
+    if (deltaMs > this.jumpThresholdMs) {
+      this.idleSinceMs = null;
+      this.onWakeJump?.({ jumpMs: deltaMs, detectedAt: toIsoTimestampUtc(nowMs) });
+      return;
+    }
     if (this.idleTimeoutMs <= 0 || this.shutdownFired) return;
     const activity = this.getActivity();
     if (activity.activeTasks > 0 || activity.activeLeases > 0 || activity.attachedClients > 0) {
       this.idleSinceMs = null;
       return;
     }
-    const nowMs = Date.now();
     this.idleSinceMs ??= nowMs;
     if (nowMs - this.idleSinceMs >= this.idleTimeoutMs) {
       this.shutdownFired = true;

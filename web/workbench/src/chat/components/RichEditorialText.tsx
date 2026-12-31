@@ -1,11 +1,11 @@
-import { AlertCircle, Check, Copy, Play, X } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, Copy, Info, Play, X, XCircle } from "lucide-react";
 import { Children, isValidElement, memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cx } from "../lib/ui";
 import { useHostTransport, type HostTransport } from "../transport";
-import { extractReportMeta, trimUrlPunct, type ReportMeta } from "./markdownParser";
+import { extractReportMeta, trimUrlPunct, type CalloutTone, type ReportMeta } from "./markdownParser";
 
 interface RichEditorialTextProps {
   text: string;
@@ -28,6 +28,103 @@ const SIZE_CLS = {
 
 const RICH_TEXT_TOKEN_RE =
   /((?<![A-Za-z0-9._-])\/(?:runs|api\/v1\/reports)\/[^\s<>()（）\]]+)|(✅|❌|⚠️|⚠)|(?<![A-Za-z0-9_])(PASS|FAIL|INCONCLUSIVE|SKIPPED)(?![A-Za-z0-9_])/g;
+
+const CALLOUT_ICONS: Record<CalloutTone, typeof Info> = {
+  success: CheckCircle2,
+  warn: AlertTriangle,
+  danger: XCircle,
+  info: Info,
+};
+
+const CALLOUT_EMOJI_RE = /^(✅|❌|⚠️?|ℹ️?)\s*/;
+const CALLOUT_LABEL_RULES: readonly [CalloutTone, RegExp][] = [
+  ["success", /^(Pass(?:ed)?|Verified|Succeeded|通过|验收通过|检查通过)\s*[:：]\s*/i],
+  ["danger", /^(Fail(?:ed)?|Error|Blocked|失败|报错|阻塞|未通过)\s*[:：]\s*/i],
+  ["warn", /^(Warn(?:ing)?|Note|Caveat|Inconclusive|注意|提示|警告|无法判定)\s*[:：]\s*/i],
+  ["info", /^(Info|Tip|Summary|Conclusion|说明|结论|摘要)\s*[:：]\s*/i],
+];
+const REPORT_PREFIX_RE = /^(?:(?:Full\s+|View\s+)?Report|查看报告|完整报告|报告)\s*[:：]?\s*/i;
+
+function matchCalloutLabel(raw: string): { tone: CalloutTone; label: string; rest: string } | null {
+  for (const [tone, re] of CALLOUT_LABEL_RULES) {
+    const m = re.exec(raw);
+    if (m) return { tone, label: m[1]!, rest: raw.slice(m[0].length) };
+  }
+  return null;
+}
+
+function extractParagraphCallout(children: ReactNode): { tone: CalloutTone; label?: string; body: ReactNode[] } | null {
+  const arr = Children.toArray(children);
+  const first = arr[0];
+  if (typeof first === "string") {
+    const emoji = CALLOUT_EMOJI_RE.exec(first);
+    if (emoji) {
+      const tok = emoji[1]!;
+      const tone: CalloutTone = tok === "✅" ? "success" : tok === "❌" ? "danger" : tok.startsWith("⚠") ? "warn" : "info";
+      const rest = first.slice(emoji[0].length);
+      return { tone, body: rest ? [rest, ...arr.slice(1)] : arr.slice(1) };
+    }
+    const labeled = matchCalloutLabel(first);
+    if (labeled) {
+      return { tone: labeled.tone, label: labeled.label, body: labeled.rest ? [labeled.rest, ...arr.slice(1)] : arr.slice(1) };
+    }
+    return null;
+  }
+  if (isValidElement<{ children?: ReactNode }>(first) && first.type === "strong") {
+    const strongText = Children.toArray(first.props.children).map((c) => (typeof c === "string" ? c : "")).join("").trim();
+    const second = arr[1];
+    if (typeof second === "string" && /^\s*[:：]\s*/.test(second)) {
+      const labeled = matchCalloutLabel(`${strongText}: `);
+      if (labeled) {
+        const rest = second.replace(/^\s*[:：]\s*/, "");
+        return { tone: labeled.tone, label: strongText.replace(/[:：]$/, ""), body: rest ? [rest, ...arr.slice(2)] : arr.slice(2) };
+      }
+    } else if (/[:：]$/.test(strongText)) {
+      const labeled = matchCalloutLabel(`${strongText} `);
+      if (labeled) return { tone: labeled.tone, label: labeled.label, body: arr.slice(1) };
+    }
+  }
+  return null;
+}
+
+function extractStandaloneReport(children: ReactNode): ReportMeta | undefined {
+  const meaningful = Children.toArray(children).filter((c) => !(typeof c === "string" && !c.trim()));
+  if (meaningful.length === 1) {
+    const only = meaningful[0];
+    if (typeof only === "string") {
+      const stripped = only.trim().replace(REPORT_PREFIX_RE, "");
+      if (stripped && !/\s/.test(stripped)) return extractReportMeta(stripped);
+      return undefined;
+    }
+    if (isValidElement<{ href?: string; children?: ReactNode }>(only) && typeof only.props.href === "string") {
+      const label = typeof only.props.children === "string" ? only.props.children : undefined;
+      return extractReportMeta(only.props.href, label);
+    }
+    return undefined;
+  }
+  if (meaningful.length === 2 && typeof meaningful[0] === "string" && REPORT_PREFIX_RE.test(meaningful[0].trim())) {
+    const second = meaningful[1];
+    if (isValidElement<{ href?: string; children?: ReactNode }>(second) && typeof second.props.href === "string") {
+      const label = typeof second.props.children === "string" ? second.props.children : undefined;
+      return extractReportMeta(second.props.href, label);
+    }
+  }
+  return undefined;
+}
+
+function endsWithParagraphBlock(src: string): boolean {
+  const trimmed = src.trimEnd();
+  if (!trimmed) return false;
+  const fences = trimmed.match(/^(?:`{3,}|~{3,})/gm);
+  if (fences && fences.length % 2 === 1) return false;
+  const blocks = trimmed.split(/\n[ \t]*\n/);
+  const lastBlock = blocks[blocks.length - 1]?.trimStart() ?? "";
+  if (!lastBlock) return false;
+  const nonParaRe = /^(?:#{1,6}\s|```|~~~|\||>|[-*+]\s+|\d+[.)]\s+|(?:[-*_]\s*){3,}$)/;
+  if (nonParaRe.test(lastBlock)) return false;
+  const lastLine = lastBlock.split("\n").pop()?.trimStart() ?? "";
+  return !nonParaRe.test(lastLine);
+}
 
 function openReportOrExternal(transport: HostTransport, meta: ReportMeta): void {
   const url = transport.resolveMediaUrl(meta.url);
@@ -109,7 +206,7 @@ export const RichEditorialText = memo(function RichEditorialText({
           if (trailing) out.push(trailing);
         } else if (m[2] !== undefined) {
           const tone = m[2] === "✅" ? "pass" : m[2] === "❌" ? "fail" : "warn";
-          const Icon = tone === "pass" ? Check : tone === "fail" ? X : AlertCircle;
+          const Icon = tone === "pass" ? Check : tone === "fail" ? X : AlertTriangle;
           const label = tone === "pass" ? t("chat.verdictPass") : tone === "fail" ? t("chat.verdictFail") : t("common.warning", "Warning");
           out.push(
             <span key={key} className={`ed-status-icon is-${tone}`} role="img" aria-label={label}>
@@ -139,12 +236,50 @@ export const RichEditorialText = memo(function RichEditorialText({
     [decorateText, richSemantics],
   );
 
+  const trimmedEnd = text.trimEnd().length;
+  const inlineCaretEligible = isStreaming && endsWithParagraphBlock(text);
+
   const components = useMemo<Components>(() => ({
     h1: ({ children }) => <div className="ed-h1">{decorate(children, "h1")}</div>,
     h2: ({ children }) => <div className="ed-h2">{decorate(children, "h2")}</div>,
     h3: ({ children }) => <div className="ed-h3">{decorate(children, "h3")}</div>,
     h4: ({ children }) => <div className="ed-h4">{decorate(children, "h4")}</div>,
-    p: ({ children }) => <div className="ed-para">{decorate(children, "p")}</div>,
+    p: ({ node, children }) => {
+      const showCaret = inlineCaretEligible && node?.position?.end.offset != null && node.position.end.offset >= trimmedEnd;
+      const caret = showCaret ? <span className="streaming-caret" aria-hidden="true" /> : null;
+      if (richSemantics) {
+        const report = extractStandaloneReport(children);
+        if (report) {
+          return (
+            <div className="ed-para flex flex-wrap items-center gap-1.5">
+              <button type="button" className="ed-report-chip" title={report.url} onClick={() => openReportOrExternal(transport, report)}>
+                <span className="w-4 h-4 rounded-full inline-flex items-center justify-center bg-chat-accent-soft text-chat-accent-text shrink-0" aria-hidden="true">
+                  <Play size={9} fill="currentColor" />
+                </span>
+                <span className="truncate">{report.label}</span>
+                <span className="text-[10.5px] font-chat-mono text-chat-tertiary truncate max-w-[120px]">{report.runId}</span>
+              </button>
+              {caret}
+            </div>
+          );
+        }
+        const callout = extractParagraphCallout(children);
+        if (callout) {
+          const CalloutIcon = CALLOUT_ICONS[callout.tone];
+          return (
+            <div className={`ed-callout is-${callout.tone}`} role={callout.tone === "danger" ? "alert" : "note"}>
+              <CalloutIcon size={14} strokeWidth={2} className="ed-callout-icon" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                {callout.label && <span className="ed-callout-label">{callout.label}</span>}
+                {decorate(callout.body, "co")}
+                {caret}
+              </div>
+            </div>
+          );
+        }
+      }
+      return <div className="ed-para">{decorate(children, "p")}{caret}</div>;
+    },
     blockquote: ({ children }) => <blockquote className="ed-blockquote">{children}</blockquote>,
     hr: () => <hr className="ed-hr" />,
     ul: ({ children }) => <ul className="ed-list flex flex-col gap-[5px] m-0 pl-4 list-disc">{children}</ul>,
@@ -191,7 +326,7 @@ export const RichEditorialText = memo(function RichEditorialText({
         </a>
       );
     },
-  }), [decorate, emphasizePlaceholders, richSemantics, transport]);
+  }), [decorate, emphasizePlaceholders, inlineCaretEligible, richSemantics, transport, trimmedEnd]);
 
   const cls = cx(
     "ed-text flex flex-col min-w-0 max-w-full select-text break-words",
@@ -204,7 +339,7 @@ export const RichEditorialText = memo(function RichEditorialText({
   return (
     <div className={cls}>
       <Markdown remarkPlugins={REMARK_PLUGINS} components={components}>{text}</Markdown>
-      {isStreaming && (
+      {isStreaming && !inlineCaretEligible && (
         <div className="streaming-inline-pill">
           <span className="thinking-pulse-dot" aria-hidden="true" />
           <span>{t("hud.streaming")}</span>

@@ -44,6 +44,8 @@ export interface CoreRuntimeOptions {
   readonly onActivity?: () => void;
 }
 
+const HOST_WAKE_COOLDOWN_MS = 3_000;
+
 export class CoreRuntime implements AsyncDisposable {
   readonly paths: CorePaths;
   readonly repoRoot: string;
@@ -61,6 +63,8 @@ export class CoreRuntime implements AsyncDisposable {
   private allowedRemoteHosts: readonly string[] = [];
   private unsubscribeHostEvents: (() => void) | null = null;
   private unsubscribeSettings: (() => void) | null = null;
+  private hostWakeInFlight: Promise<void> | null = null;
+  private lastHostWakeAtMs = 0;
   private readonly logRing: Array<CoreLogEntry | undefined> = new Array(500);
   private logWriteIdx = 0;
   private logCount = 0;
@@ -312,6 +316,25 @@ export class CoreRuntime implements AsyncDisposable {
   }
 
   async triggerHostResume(reason: "wake" | "network_shift", jumpMs?: number): Promise<void> {
+    if (reason === "wake") {
+      if (this.hostWakeInFlight) {
+        return this.hostWakeInFlight;
+      }
+      const nowMs = Date.now();
+      if (this.lastHostWakeAtMs > 0 && nowMs - this.lastHostWakeAtMs < HOST_WAKE_COOLDOWN_MS) {
+        return;
+      }
+      this.lastHostWakeAtMs = nowMs;
+      const run = this.executeHostResume(reason, jumpMs).finally(() => {
+        this.hostWakeInFlight = null;
+      });
+      this.hostWakeInFlight = run;
+      return run;
+    }
+    return this.executeHostResume(reason, jumpMs);
+  }
+
+  private async executeHostResume(reason: "wake" | "network_shift", jumpMs?: number): Promise<void> {
     this.logger.info(`Host event '${reason}' detected — reconciling plugins and streams`);
     this.opts.wsHub.broadcastControl({
       type: "host_wake_jump",

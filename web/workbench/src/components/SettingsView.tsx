@@ -46,7 +46,29 @@ function SettingRow({ title, meta, metaClass = "", right }: { readonly title: Re
   );
 }
 
-export function SettingsView() {
+export interface SettingsExtraSection {
+  readonly id: string;
+  readonly label: string;
+  readonly content: ReactNode;
+}
+
+export interface SettingsViewProps {
+  readonly embedded?: boolean;
+  readonly sectionsBefore?: ReactNode;
+  readonly sectionsAfter?: ReactNode;
+  readonly extraSections?: ReadonlyArray<SettingsExtraSection>;
+  readonly extraStorageRows?: ReactNode;
+  readonly runtimeExtra?: ReactNode;
+}
+
+export function SettingsView({
+  embedded = false,
+  sectionsBefore,
+  sectionsAfter,
+  extraSections,
+  extraStorageRows,
+  runtimeExtra,
+}: SettingsViewProps = {}) {
   const { t } = useTranslation();
   const {
     capabilities, wsConnected, settings, storage, themePref, language,
@@ -100,8 +122,9 @@ export function SettingsView() {
       { id: "settings-models", label: t("settings.navModels") },
       { id: "settings-storage", label: t("settings.navStorage") },
       { id: "settings-runtime", label: t("settings.navRuntime") },
+      ...(extraSections ?? []).map((sec) => ({ id: sec.id, label: sec.label })),
     ],
-    [t],
+    [t, extraSections],
   );
 
   const jumpTo = (id: string) => {
@@ -175,12 +198,14 @@ export function SettingsView() {
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
-      <header className="wb-page-header">
-        <div className="flex flex-col min-w-0">
-          <h1 className="wb-page-title">{t("settings.title")}</h1>
-          <span className="wb-page-subtitle">{t("settings.subtitle")}</span>
-        </div>
-      </header>
+      {!embedded && (
+        <header className="wb-page-header">
+          <div className="flex flex-col min-w-0">
+            <h1 className="wb-page-title">{t("settings.title")}</h1>
+            <span className="wb-page-subtitle">{t("settings.subtitle")}</span>
+          </div>
+        </header>
+      )}
       <nav className="wb-settings-index wb-scroll-hidden" aria-label={t("settings.title")}>
         <div className="wb-settings-index-inner">
           {indexGroups.map((g) => (
@@ -201,6 +226,7 @@ export function SettingsView() {
           </nav>
 
           <div className="wb-settings-main">
+            {sectionsBefore}
             <Section id="settings-appearance" title={t("settings.sectionAppearance")}>
               <SettingRow
                 title={t("settings.themeLabel")}
@@ -446,6 +472,7 @@ export function SettingsView() {
                 meta={quota?.freeDiskBytes !== undefined ? fmtBytes(quota.freeDiskBytes) : "—"}
                 metaClass="wb-tabular"
               />
+              {extraStorageRows}
             </Section>
 
             <Section id="settings-runtime" title={t("settings.sectionCore")}>
@@ -461,7 +488,14 @@ export function SettingsView() {
                 }
               />
               <SettingRow title={t("settings.coreChannel")} meta={capabilities?.channel ?? "stable"} metaClass="wb-mono" />
+              {runtimeExtra}
             </Section>
+            {extraSections?.map((sec) => (
+              <div key={sec.id} id={sec.id} className="scroll-mt-4">
+                {sec.content}
+              </div>
+            ))}
+            {sectionsAfter}
           </div>
         </div>
       </div>

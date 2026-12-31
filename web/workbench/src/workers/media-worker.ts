@@ -1,19 +1,23 @@
 import ReconnectingWebSocket from "reconnecting-websocket";
 import {
-  DIRTY_RECT_CODEC,
-  enqueueDirtyTileBuffer,
   extractAvcCodecFromAnnexB,
   hasConfigChanged,
   inspectAnnexB,
   normalizeAnnexBStartCodes,
   parseMediaPacket,
   prepareKeyChunkAnnexB,
-  type DecodedFramePacket,
 } from "../lib/framing.ts";
 import { encodeRequestKeyframeControl } from "../lib/input-codec.ts";
+import {
+  createDirtyRectRenderer,
+  type MediaCanvasContextLike,
+  type MediaCanvasLike,
+} from "./dirty-rect-renderer.ts";
 
+export type { MediaCanvasContextLike, MediaCanvasLike };
 export type MediaDecoderTier = "webcodecs-hw" | "webcodecs-sw" | "jpeg" | "dirty-rect";
 export type MediaRenderPath = "offscreen" | "bitmap-fallback";
+export type PreferredMediaCodec = "h264" | "jpeg" | "dirty-rect";
 
 export interface MediaTelemetry {
   readonly fps: number;
@@ -31,9 +35,19 @@ export interface MediaTelemetry {
 }
 
 export type MainToWorkerMessage =
-  | { type: "init"; canvas?: OffscreenCanvas | null; wsUrl?: string; preferredCodec?: string }
+  | {
+      type: "init";
+      canvas?: MediaCanvasLike | null;
+      wsUrl?: string;
+      preferredCodec?: string;
+      cssWidth?: number;
+      cssHeight?: number;
+      dpr?: number;
+    }
   | { type: "connect"; wsUrl: string; preferredCodec?: string }
   | { type: "disconnect" }
+  | { type: "resize"; cssWidth: number; cssHeight: number; dpr: number }
+  | { type: "setCodec"; codec: PreferredMediaCodec }
   | { type: "sendBinary"; buffer: ArrayBuffer }
   | { type: "sendControl"; message: string }
   | { type: "screenshot"; requestId: string }
@@ -48,33 +62,49 @@ export type WorkerToMainMessage =
   | { type: "frame"; bitmap: ImageBitmap; width: number; height: number }
   | { type: "error"; message: string };
 
-type DirtyRectPacket = Extract<DecodedFramePacket, { kind: "dirty-rect" }>;
+export interface MediaDecoderDeps {
+  readonly postMessage: (msg: WorkerToMainMessage, transfer?: Transferable[]) => void;
+  readonly isSecureContext?: boolean;
+  readonly hasWebCodecs?: boolean;
+  readonly createCanvas?: (width: number, height: number) => MediaCanvasLike | null;
+  readonly createImageBitmap?: (source: ImageBitmapSource) => Promise<ImageBitmap>;
+  readonly createImageData?: (data: Uint8ClampedArray<ArrayBuffer>, width: number, height: number) => ImageData;
+  readonly sendControl?: (message: string) => void;
+}
+
+export interface MediaDecoderController {
+  handleMessage(msg: MainToWorkerMessage): void;
+  onBinaryMessage(raw: ArrayBuffer | Uint8Array): void;
+  setConnected(connected: boolean): void;
+  getTelemetry(): MediaTelemetry;
+  dispose(): void;
+}
 
 const HW_WATCHDOG_MS = 2_000;
 const SW_WATCHDOG_MS = 1_500;
 const TELEMETRY_INTERVAL_MS = 500;
 const IDLE_FPS_MS = 1_500;
-const MAX_DIRTY_QUEUE = 600;
-const MAX_DIRTY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CODEC = "avc1.42E01E";
 const WS_OPEN = 1;
 
-function rectsOverlap(
-  ax: number,
-  ay: number,
-  aw: number,
-  ah: number,
-  bx: number,
-  by: number,
-  bw: number,
-  bh: number,
-): boolean {
-  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+function parsePreferredCodec(raw?: string): PreferredMediaCodec | null {
+  if (raw === "h264" || raw === "jpeg" || raw === "dirty-rect") return raw;
+  return null;
 }
 
-function createWorkerRuntime() {
-  const isSecure = typeof self !== "undefined" && Boolean((self as { isSecureContext?: boolean }).isSecureContext);
-  const hasWebCodecs = typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
+export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecoderController {
+  const isSecure = deps.isSecureContext ?? false;
+  const hasWebCodecs = deps.hasWebCodecs ?? false;
+  const createCanvas =
+    deps.createCanvas ??
+    ((w: number, h: number) => (typeof OffscreenCanvas === "function" ? new OffscreenCanvas(w, h) : null));
+  const createBitmap =
+    deps.createImageBitmap ??
+    ((source: ImageBitmapSource) => createImageBitmap(source));
+  const createImgData =
+    deps.createImageData ??
+    ((data: Uint8ClampedArray<ArrayBuffer>, w: number, h: number) => new ImageData(data, w, h));
+
   const initialTier: MediaDecoderTier = isSecure && hasWebCodecs ? "webcodecs-hw" : "jpeg";
 
   let disposed = false;
@@ -88,9 +118,11 @@ function createWorkerRuntime() {
   let fedKeyframes = 0;
   let decodedFrames = 0;
   let droppedPFrames = 0;
-  let dirtyRectTiles = 0;
   let width = 0;
   let height = 0;
+  let viewportCssWidth = 0;
+  let viewportCssHeight = 0;
+  let viewportDpr = 1;
   let fpsWindowFrames = 0;
   let currentFps = 0;
   let fpsWindowStartMs = performance.now();
@@ -107,25 +139,17 @@ function createWorkerRuntime() {
   let lastIDR: { payload: Uint8Array; ptsUs: number } | null = null;
   let pendingJpeg: Uint8Array | null = null;
 
-  let displayCanvas: OffscreenCanvas | null = null;
-  let displayCtx: OffscreenCanvasRenderingContext2D | null = null;
-  let backingCanvas: OffscreenCanvas | null = null;
-  let backingCtx: OffscreenCanvasRenderingContext2D | null = null;
-  let copyScratch: OffscreenCanvas | null = null;
-  let copyScratchCtx: OffscreenCanvasRenderingContext2D | null = null;
+  let displayCanvas: MediaCanvasLike | null = null;
+  let displayCtx: MediaCanvasContextLike | null = null;
   let ws: ReconnectingWebSocket | null = null;
   let decoder: VideoDecoder | null = null;
-  let dirtyQueue: DirtyRectPacket[] = [];
-  let dirtyQueueBytes = 0;
-  let drainingDirty = false;
-  let dirtyEpoch = 0;
 
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let telemetryTimer: ReturnType<typeof setTimeout> | null = null;
   let idleFpsTimer: ReturnType<typeof setInterval> | null = null;
 
   const post = (msg: WorkerToMainMessage, transfer?: Transferable[]) => {
-    (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg, transfer ?? []);
+    deps.postMessage(msg, transfer ?? []);
   };
 
   const clearTimer = (kind: "watchdog" | "telemetry" | "idle") => {
@@ -141,6 +165,59 @@ function createWorkerRuntime() {
     }
   };
 
+  const sendCtrl = (txt: string) => {
+    if (deps.sendControl) {
+      deps.sendControl(txt);
+      return;
+    }
+    if (ws?.readyState === WS_OPEN) ws.send(txt);
+  };
+
+  const syncDisplayCanvasSize = (frameW: number, frameH: number): { dw: number; dh: number } | null => {
+    if (!displayCanvas) return null;
+    const hasViewport = viewportCssWidth > 0 && viewportCssHeight > 0 && viewportDpr > 0;
+    const targetW = hasViewport ? Math.max(1, Math.round(viewportCssWidth * viewportDpr)) : frameW;
+    const targetH = hasViewport ? Math.max(1, Math.round(viewportCssHeight * viewportDpr)) : frameH;
+    if (targetW <= 0 || targetH <= 0) return null;
+    if (displayCanvas.width !== targetW || displayCanvas.height !== targetH) {
+      displayCanvas.width = targetW;
+      displayCanvas.height = targetH;
+      displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
+    }
+    return { dw: targetW, dh: targetH };
+  };
+
+  const dirtyRenderer = createDirtyRectRenderer({
+    isDisposed: () => disposed,
+    isDirtyTierActive: () => tier === "dirty-rect",
+    getSize: () => ({ width, height }),
+    setSize: (w, h) => {
+      width = w;
+      height = h;
+    },
+    onFlush: async (backing, w, h, epoch) => {
+      if (disposed || !dirtyRenderer.isCurrentEpoch(epoch)) return;
+      const sized = syncDisplayCanvasSize(w, h);
+      if (sized && displayCtx) {
+        displayCtx.drawImage(backing, 0, 0, sized.dw, sized.dh);
+        recordFrame(w, h);
+        return;
+      }
+      const bm = await createBitmap(backing as ImageBitmapSource);
+      if (disposed || !dirtyRenderer.isCurrentEpoch(epoch)) {
+        bm.close();
+        return;
+      }
+      recordFrame(bm.width, bm.height);
+      post({ type: "frame", bitmap: bm, width: bm.width, height: bm.height }, [bm]);
+    },
+    onError: (message) => post({ type: "error", message }),
+    sendControl: sendCtrl,
+    createCanvas,
+    createImageBitmap: createBitmap,
+    createImageData: createImgData,
+  });
+
   const snapshot = (): MediaTelemetry => ({
     fps: currentFps,
     width,
@@ -151,7 +228,7 @@ function createWorkerRuntime() {
     connected,
     droppedPFrames,
     decodedFrames,
-    dirtyRectTiles,
+    dirtyRectTiles: dirtyRenderer.getTileCount(),
     renderPath: displayCanvas && displayCtx ? "offscreen" : "bitmap-fallback",
     fallbackReason,
   });
@@ -187,33 +264,38 @@ function createWorkerRuntime() {
     post({ type: "tier", tier, insecureContext: !isSecure, reason });
   };
 
-  const sendCtrl = (txt: string) => {
-    if (ws?.readyState === WS_OPEN) ws.send(txt);
-  };
-
-  const ensureBackingCanvas = (w: number, h: number): OffscreenCanvasRenderingContext2D | null => {
-    if (w <= 0 || h <= 0) return null;
-    if (!backingCanvas && typeof OffscreenCanvas === "function") {
-      backingCanvas = new OffscreenCanvas(w, h);
-      backingCtx = backingCanvas.getContext("2d", { alpha: false });
+  const applyViewportSize = (cssWidth?: number, cssHeight?: number, dpr?: number) => {
+    if (
+      typeof cssWidth !== "number" ||
+      !Number.isFinite(cssWidth) ||
+      cssWidth <= 0 ||
+      typeof cssHeight !== "number" ||
+      !Number.isFinite(cssHeight) ||
+      cssHeight <= 0 ||
+      typeof dpr !== "number" ||
+      !Number.isFinite(dpr) ||
+      dpr <= 0
+    ) {
+      return;
     }
-    if (backingCanvas && (backingCanvas.width !== w || backingCanvas.height !== h)) {
-      backingCanvas.width = w;
-      backingCanvas.height = h;
-      backingCtx = backingCanvas.getContext("2d", { alpha: false });
+    viewportCssWidth = cssWidth;
+    viewportCssHeight = cssHeight;
+    viewportDpr = dpr;
+    if (!displayCanvas) return;
+    const targetW = Math.max(1, Math.round(cssWidth * dpr));
+    const targetH = Math.max(1, Math.round(cssHeight * dpr));
+    const backing = dirtyRenderer.getBackingCanvas();
+    if (backing && (displayCanvas.width !== targetW || displayCanvas.height !== targetH)) {
+      displayCanvas.width = targetW;
+      displayCanvas.height = targetH;
+      displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
+      displayCtx?.drawImage(backing, 0, 0, targetW, targetH);
+      return;
     }
-    return backingCtx;
-  };
-
-  const resizeDisplayCanvas = (w: number, h: number) => {
-    if (w > 0 && h > 0) {
-      width = w;
-      height = h;
-      if (displayCanvas && (displayCanvas.width !== w || displayCanvas.height !== h)) {
-        displayCanvas.width = w;
-        displayCanvas.height = h;
-        displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
-      }
+    if (width === 0 && height === 0 && (displayCanvas.width !== targetW || displayCanvas.height !== targetH)) {
+      displayCanvas.width = targetW;
+      displayCanvas.height = targetH;
+      displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
     }
   };
 
@@ -267,8 +349,12 @@ function createWorkerRuntime() {
     }
     if (displayCanvas && displayCtx) {
       try {
-        resizeDisplayCanvas(w, h);
-        displayCtx.drawImage(src, 0, 0);
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+        }
+        const sized = syncDisplayCanvasSize(w, h);
+        if (sized && displayCtx) displayCtx.drawImage(src, 0, 0, sized.dw, sized.dh);
       } finally {
         src.close();
       }
@@ -280,7 +366,7 @@ function createWorkerRuntime() {
       post({ type: "frame", bitmap: src as ImageBitmap, width: w, height: h }, [src as ImageBitmap]);
       return;
     }
-    void createImageBitmap(src as VideoFrame)
+    void createBitmap(src as VideoFrame)
       .then((bm) => drawFrame(bm, bm.width || w, bm.height || h, true))
       .catch(() => {})
       .finally(() => src.close());
@@ -294,6 +380,46 @@ function createWorkerRuntime() {
     fallbackReason = reason;
     notifyTier(reason);
     emitTelemetry();
+  };
+
+  const enterDirtyRect = (reason: string | null) => {
+    clearTimer("watchdog");
+    closeDecoder();
+    configEpoch += 1;
+    tier = "dirty-rect";
+    fallbackReason = reason;
+    notifyTier(reason);
+    emitTelemetry();
+  };
+
+  const applyPreferredCodec = (codec: PreferredMediaCodec) => {
+    if (codec === "jpeg") {
+      enterJpeg("preferred_codec");
+      return;
+    }
+    if (codec === "dirty-rect") {
+      enterDirtyRect(null);
+      return;
+    }
+    if (isSecure && hasWebCodecs) {
+      clearTimer("watchdog");
+      closeDecoder();
+      configEpoch += 1;
+      tier = "webcodecs-hw";
+      fallbackReason = null;
+      awaitingKeyframe = true;
+      notifyTier(null);
+      if (lastConfig) {
+        cachedConfig = lastConfig;
+        pendingReplay = lastIDR !== null;
+        configureWebCodecs(lastCodec ?? extractAvcCodecFromAnnexB(lastConfig) ?? DEFAULT_CODEC);
+      } else if (connected) {
+        sendCtrl(encodeRequestKeyframeControl());
+      }
+      emitTelemetry(true);
+      return;
+    }
+    enterJpeg(isSecure ? "videodecoder_unavailable" : "insecure_context");
   };
 
   const escalate = (hwReason: string, swReason: string) => {
@@ -412,7 +538,7 @@ function createWorkerRuntime() {
     }
     jpegBusy = true;
     const isPng = copy.byteLength >= 4 && copy[0] === 0x89 && copy[1] === 0x50 && copy[2] === 0x4e && copy[3] === 0x47;
-    void createImageBitmap(new Blob([copy], { type: isPng ? "image/png" : "image/jpeg" }))
+    void createBitmap(new Blob([copy], { type: isPng ? "image/png" : "image/jpeg" }))
       .then((bm) => drawFrame(bm, bm.width, bm.height, true))
       .catch(() => {})
       .finally(() => {
@@ -423,171 +549,22 @@ function createWorkerRuntime() {
       });
   };
 
-  const applyCopyRect = (
-    ctx: OffscreenCanvasRenderingContext2D,
-    canvas: OffscreenCanvas,
-    srcX: number,
-    srcY: number,
-    dstX: number,
-    dstY: number,
-    w: number,
-    h: number,
-  ) => {
-    if (!rectsOverlap(srcX, srcY, w, h, dstX, dstY, w, h)) {
-      ctx.drawImage(canvas, srcX, srcY, w, h, dstX, dstY, w, h);
-      return;
-    }
-    if (!copyScratch) {
-      copyScratch = new OffscreenCanvas(Math.max(1, w), Math.max(1, h));
-      copyScratchCtx = copyScratch.getContext("2d", { alpha: false });
-    }
-    if (copyScratch.width < w || copyScratch.height < h) {
-      copyScratch.width = Math.max(copyScratch.width, w);
-      copyScratch.height = Math.max(copyScratch.height, h);
-      copyScratchCtx = copyScratch.getContext("2d", { alpha: false });
-    }
-    if (copyScratchCtx) {
-      copyScratchCtx.drawImage(canvas, srcX, srcY, w, h, 0, 0, w, h);
-      ctx.drawImage(copyScratch, 0, 0, w, h, dstX, dstY, w, h);
-    }
-  };
-
-  const flushDirtyBacking = async (epoch: number) => {
-    if (disposed || epoch !== dirtyEpoch || !backingCanvas || width <= 0 || height <= 0) return;
-    if (displayCanvas && displayCtx) {
-      resizeDisplayCanvas(width, height);
-      displayCtx.drawImage(backingCanvas, 0, 0);
-      recordFrame(width, height);
-      return;
-    }
-    const bm = await createImageBitmap(backingCanvas);
-    if (disposed || epoch !== dirtyEpoch) {
-      bm.close();
-      return;
-    }
-    recordFrame(bm.width, bm.height);
-    post({ type: "frame", bitmap: bm, width: bm.width, height: bm.height }, [bm]);
-  };
-
-  const enqueueDirtyTile = (pkt: DirtyRectPacket) => {
-    const next = enqueueDirtyTileBuffer(dirtyQueue, dirtyQueueBytes, pkt, MAX_DIRTY_QUEUE, MAX_DIRTY_BYTES);
-    dirtyQueue = next.queue;
-    dirtyQueueBytes = next.queueBytes;
-    if (next.overflowed) {
-      dirtyEpoch += 1;
-      sendCtrl(encodeRequestKeyframeControl());
-    }
-  };
-
-  const decodeTileBitmap = async (tile: DirtyRectPacket): Promise<ImageBitmap | null> => {
-    if (tile.width <= 0 || tile.height <= 0) return null;
-    if (tile.codec === DIRTY_RECT_CODEC.COPY_RECT || tile.codec === DIRTY_RECT_CODEC.RAW_RGBA) return null;
-    const mime = tile.codec === DIRTY_RECT_CODEC.PNG ? "image/png" : "image/jpeg";
-    const copy = new Uint8Array(tile.tileData);
-    return createImageBitmap(new Blob([copy], { type: mime }));
-  };
-
-  const drainDirtyQueue = async () => {
-    if (drainingDirty) return;
-    drainingDirty = true;
-    try {
-      while (dirtyQueue.length > 0 && !disposed) {
-        const epoch = dirtyEpoch;
-        // Take a contiguous batch up through the next isBatchEnd (or end of queue).
-        let endIdx = dirtyQueue.findIndex((t) => t.isBatchEnd);
-        if (endIdx < 0) endIdx = dirtyQueue.length - 1;
-        const batch = dirtyQueue.splice(0, endIdx + 1);
-        for (const t of batch) dirtyQueueBytes = Math.max(0, dirtyQueueBytes - t.tileData.byteLength);
-
-        const decoded: Array<ImageBitmap | null> = await Promise.all(
-          batch.map((t) => decodeTileBitmap(t).catch(() => null)),
-        );
-        if (disposed || epoch !== dirtyEpoch) {
-          for (const bm of decoded) bm?.close();
-          continue;
-        }
-        try {
-          for (let i = 0; i < batch.length; i++) {
-            const tile = batch[i]!;
-            const bm = decoded[i];
-            decoded[i] = null;
-            if (disposed || epoch !== dirtyEpoch) {
-              bm?.close();
-              continue;
-            }
-            const neededW = Math.max(width, tile.x + tile.width);
-            const neededH = Math.max(height, tile.y + tile.height);
-            if (neededW <= 0 || neededH <= 0) {
-              bm?.close();
-              continue;
-            }
-            const ctx = ensureBackingCanvas(neededW, neededH);
-            if (!ctx || !backingCanvas) {
-              bm?.close();
-              continue;
-            }
-            width = neededW;
-            height = neededH;
-
-            if (tile.width > 0 && tile.height > 0) {
-              if (tile.codec === DIRTY_RECT_CODEC.COPY_RECT) {
-                if (!tile.isRefresh) {
-                  applyCopyRect(ctx, backingCanvas, tile.srcX ?? 0, tile.srcY ?? 0, tile.x, tile.y, tile.width, tile.height);
-                }
-              } else if (tile.codec === DIRTY_RECT_CODEC.RAW_RGBA) {
-                const expectedLen = tile.width * tile.height * 4;
-                if (tile.tileData.byteLength >= expectedLen) {
-                  const copy = new Uint8ClampedArray(tile.tileData.subarray(0, expectedLen));
-                  ctx.putImageData(new ImageData(copy, tile.width, tile.height), tile.x, tile.y);
-                }
-              } else if (bm) {
-                try {
-                  ctx.drawImage(bm, tile.x, tile.y, tile.width, tile.height);
-                } finally {
-                  bm.close();
-                }
-              }
-              dirtyRectTiles += 1;
-            } else {
-              bm?.close();
-            }
-
-            if (tile.isBatchEnd && !disposed && epoch === dirtyEpoch) {
-              await flushDirtyBacking(epoch);
-            }
-          }
-        } catch (err) {
-          post({ type: "error", message: err instanceof Error ? err.message : String(err) });
-        } finally {
-          for (const bm of decoded) bm?.close();
-        }
-      }
-    } finally {
-      drainingDirty = false;
-    }
-  };
-
   const onBinaryMessage = (raw: ArrayBuffer | Uint8Array) => {
     if (disposed) return;
     const pkt = parseMediaPacket(raw);
     if (!pkt) return;
 
     if (pkt.kind === "session") {
-      dirtyEpoch += 1;
-      dirtyQueue = [];
-      dirtyQueueBytes = 0;
+      dirtyRenderer.clearQueue();
       if (pkt.width > 0 && pkt.height > 0) {
         const sameSize = displayCanvas?.width === pkt.width && displayCanvas?.height === pkt.height;
-        resizeDisplayCanvas(pkt.width, pkt.height);
-        if (pkt.isClientResize && sameSize && displayCtx) {
-          displayCtx.clearRect(0, 0, pkt.width, pkt.height);
+        width = pkt.width;
+        height = pkt.height;
+        syncDisplayCanvasSize(pkt.width, pkt.height);
+        if (pkt.isClientResize && sameSize && displayCanvas && displayCtx) {
+          displayCtx.clearRect(0, 0, displayCanvas.width, displayCanvas.height);
         }
-        if (backingCanvas || tier === "dirty-rect") {
-          const bCtx = ensureBackingCanvas(pkt.width, pkt.height);
-          if (pkt.isClientResize && bCtx) {
-            bCtx.clearRect(0, 0, pkt.width, pkt.height);
-          }
-        }
+        dirtyRenderer.handleSessionResize(pkt.width, pkt.height, pkt.isClientResize);
         if (pkt.isClientResize) {
           pendingJpeg = null;
           if (tier === "webcodecs-hw" || tier === "webcodecs-sw") {
@@ -600,17 +577,9 @@ function createWorkerRuntime() {
     }
 
     if (pkt.kind === "dirty-rect") {
-      if (tier !== "dirty-rect") {
-        clearTimer("watchdog");
-        closeDecoder();
-        configEpoch += 1;
-        tier = "dirty-rect";
-        fallbackReason = null;
-        notifyTier(null);
-        emitTelemetry();
-      }
-      enqueueDirtyTile(pkt);
-      void drainDirtyQueue();
+      if (tier !== "dirty-rect") enterDirtyRect(null);
+      dirtyRenderer.enqueue(pkt);
+      void dirtyRenderer.drain();
       return;
     }
 
@@ -620,10 +589,7 @@ function createWorkerRuntime() {
       return;
     }
 
-    if (tier === "jpeg") {
-      return;
-    }
-    if (tier === "dirty-rect") return;
+    if (tier === "jpeg" || tier === "dirty-rect") return;
 
     if (pkt.kind === "config") {
       const insp = inspectAnnexB(pkt.payload);
@@ -675,10 +641,22 @@ function createWorkerRuntime() {
     }
   };
 
+  const setConnected = (next: boolean) => {
+    if (disposed) return;
+    connected = next;
+    if (!next) {
+      clearTimer("idle");
+      currentFps = 0;
+      fpsWindowFrames = 0;
+      fpsWindowStartMs = performance.now();
+    } else {
+      awaitingKeyframe = true;
+    }
+    emitTelemetry(true);
+  };
+
   const disconnect = () => {
-    dirtyEpoch += 1;
-    dirtyQueue = [];
-    dirtyQueueBytes = 0;
+    dirtyRenderer.clearQueue();
     if (ws) {
       try {
         ws.close(1000, "client_disconnect");
@@ -688,6 +666,10 @@ function createWorkerRuntime() {
       ws = null;
     }
     connected = false;
+    clearTimer("idle");
+    currentFps = 0;
+    fpsWindowFrames = 0;
+    fpsWindowStartMs = performance.now();
     emitTelemetry(true);
   };
 
@@ -708,12 +690,11 @@ function createWorkerRuntime() {
     });
     socket.addEventListener("close", (ev) => {
       if (disposed || ws !== socket) return;
-      connected = false;
       const reason = typeof ev.reason === "string" ? ev.reason.trim() : "";
       if (ev.code === 1011 && reason) {
         post({ type: "error", message: reason });
       }
-      emitTelemetry(true);
+      setConnected(false);
     });
     socket.addEventListener("message", (ev) => {
       if (disposed || ws !== socket) return;
@@ -755,30 +736,63 @@ function createWorkerRuntime() {
         }
         return;
       }
-      if (ev.data instanceof ArrayBuffer) {
-        onBinaryMessage(ev.data);
-      } else if (ev.data instanceof Uint8Array) {
+      if (ev.data instanceof ArrayBuffer || ev.data instanceof Uint8Array) {
         onBinaryMessage(ev.data);
       }
     });
     ws = socket;
   };
 
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearTimer("watchdog");
+    clearTimer("telemetry");
+    clearTimer("idle");
+    disconnect();
+    closeDecoder();
+    pendingJpeg = null;
+    lastIDR = null;
+    cachedConfig = null;
+    lastConfig = null;
+    configuring = false;
+    configured = false;
+    viewportCssWidth = 0;
+    viewportCssHeight = 0;
+    viewportDpr = 1;
+    dirtyRenderer.dispose();
+    displayCanvas = null;
+    displayCtx = null;
+  };
+
   const handleMessage = (msg: MainToWorkerMessage) => {
     switch (msg.type) {
-      case "init":
+      case "init": {
         if (msg.canvas) {
           displayCanvas = msg.canvas;
           displayCtx = msg.canvas.getContext("2d", { alpha: false, desynchronized: true });
         }
-        notifyTier(fallbackReason);
+        applyViewportSize(msg.cssWidth, msg.cssHeight, msg.dpr);
+        const pref = parsePreferredCodec(msg.preferredCodec);
+        if (pref) applyPreferredCodec(pref);
+        else notifyTier(fallbackReason);
         if (msg.wsUrl) connect(msg.wsUrl);
         break;
-      case "connect":
+      }
+      case "connect": {
+        const pref = parsePreferredCodec(msg.preferredCodec);
+        if (pref) applyPreferredCodec(pref);
         connect(msg.wsUrl);
         break;
+      }
       case "disconnect":
         disconnect();
+        break;
+      case "resize":
+        applyViewportSize(msg.cssWidth, msg.cssHeight, msg.dpr);
+        break;
+      case "setCodec":
+        applyPreferredCodec(msg.codec);
         break;
       case "sendBinary":
         if (ws?.readyState === WS_OPEN) ws.send(msg.buffer);
@@ -787,7 +801,13 @@ function createWorkerRuntime() {
         sendCtrl(msg.message);
         break;
       case "screenshot": {
-        const target = displayCanvas ?? backingCanvas;
+        const backing = dirtyRenderer.getBackingCanvas();
+        const target =
+          tier === "dirty-rect" && backing && typeof backing.convertToBlob === "function"
+            ? backing
+            : displayCanvas && typeof displayCanvas.convertToBlob === "function"
+              ? displayCanvas
+              : backing;
         if (!target || typeof target.convertToBlob !== "function") {
           post({ type: "screenshotResult", requestId: msg.requestId, blob: null, error: "Canvas unavailable" });
           break;
@@ -806,38 +826,34 @@ function createWorkerRuntime() {
         break;
       }
       case "dispose":
-        disposed = true;
-        clearTimer("watchdog");
-        clearTimer("telemetry");
-        clearTimer("idle");
-        disconnect();
-        closeDecoder();
-        pendingJpeg = null;
-        lastIDR = null;
-        cachedConfig = null;
-        lastConfig = null;
-        configuring = false;
-        configured = false;
-        dirtyQueue = [];
-        dirtyQueueBytes = 0;
-        backingCanvas = null;
-        backingCtx = null;
-        copyScratch = null;
-        copyScratchCtx = null;
-        displayCanvas = null;
-        displayCtx = null;
+        dispose();
         break;
     }
   };
 
-  return { handleMessage };
+  return {
+    handleMessage,
+    onBinaryMessage,
+    setConnected,
+    getTelemetry: snapshot,
+    dispose,
+  };
 }
 
-if (typeof self !== "undefined" && typeof (self as unknown as DedicatedWorkerGlobalScope).postMessage === "function") {
-  const runtime = createWorkerRuntime();
-  self.addEventListener("message", (ev: MessageEvent<MainToWorkerMessage>) => {
+if (
+  typeof self !== "undefined" &&
+  typeof (self as unknown as DedicatedWorkerGlobalScope).postMessage === "function" &&
+  typeof (self as unknown as DedicatedWorkerGlobalScope).addEventListener === "function"
+) {
+  const scope = self as unknown as DedicatedWorkerGlobalScope;
+  const controller = createMediaDecoderController({
+    postMessage: (msg, transfer) => scope.postMessage(msg, transfer ?? []),
+    isSecureContext: Boolean((self as { isSecureContext?: boolean }).isSecureContext),
+    hasWebCodecs: typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function",
+  });
+  scope.addEventListener("message", (ev: MessageEvent<MainToWorkerMessage>) => {
     if (ev.data && typeof ev.data === "object" && "type" in ev.data) {
-      runtime.handleMessage(ev.data);
+      controller.handleMessage(ev.data);
     }
   });
 }

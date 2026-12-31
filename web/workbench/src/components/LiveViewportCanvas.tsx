@@ -96,12 +96,32 @@ export function useFittedFrameBox(
   return box;
 }
 
+const NAV_KEYS = new Set([
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Enter",
+  "Escape",
+  "Backspace",
+  "Tab",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  " ",
+]);
+
 export interface LiveViewportCanvasProps {
   readonly device: DeviceItemDTO;
   readonly generation?: number | null;
   readonly variant?: ViewportFrameVariant;
   readonly isAIActive?: boolean;
   readonly diveHUD?: ReactNode;
+  readonly bottomSlot?: ReactNode;
+  readonly onManualInterrupt?: () => void;
+  readonly workerUrl?: string;
+  readonly className?: string;
   readonly onGeneration?: (generation: number, currentUrl?: string) => void;
   readonly onTelemetry?: (telemetry: MediaTelemetry) => void;
   readonly onHandleReady?: (handle: LiveViewportHandle | null) => void;
@@ -113,6 +133,10 @@ export function LiveViewportCanvas({
   variant = "auto",
   isAIActive = false,
   diveHUD,
+  bottomSlot,
+  onManualInterrupt,
+  workerUrl = "./media-worker.js",
+  className,
   onGeneration,
   onTelemetry,
   onHandleReady,
@@ -218,12 +242,54 @@ export function LiveViewportCanvas({
     }
     initializedCanvasRef.current = canvas;
     const cueTimers = new Set<number>();
-    const worker = new Worker("./media-worker.js");
+    const worker = new Worker(workerUrl);
     workerRef.current = worker;
     setCues([]);
     setNoOffscreen(false);
     setTelemetry({ ...INITIAL_MEDIA_TELEMETRY, tier: callbacks.current.initialTier });
     setErrorText(null);
+
+    const readSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const cssWidth = rect.width || canvas.clientWidth || 0;
+      const cssHeight = rect.height || canvas.clientHeight || 0;
+      const dpr =
+        typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1;
+      return { cssWidth, cssHeight, dpr };
+    };
+    const initialSize = readSize();
+    const sizeInit =
+      initialSize.cssWidth > 0 && initialSize.cssHeight > 0
+        ? { cssWidth: initialSize.cssWidth, cssHeight: initialSize.cssHeight, dpr: initialSize.dpr }
+        : {};
+    let lastSizeKey = `${initialSize.cssWidth}x${initialSize.cssHeight}@${initialSize.dpr}`;
+    const postResize = () => {
+      const next = readSize();
+      if (next.cssWidth <= 0 || next.cssHeight <= 0) return;
+      const key = `${next.cssWidth}x${next.cssHeight}@${next.dpr}`;
+      if (key === lastSizeKey) return;
+      lastSizeKey = key;
+      worker.postMessage({ type: "resize", cssWidth: next.cssWidth, cssHeight: next.cssHeight, dpr: next.dpr });
+    };
+    const resizeAbort = new AbortController();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(postResize) : null;
+    ro?.observe(canvas);
+    const watchDpr = () => {
+      if (resizeAbort.signal.aborted || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+      const dpr = readSize().dpr;
+      const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      mq.addEventListener(
+        "change",
+        () => {
+          postResize();
+          watchDpr();
+        },
+        { once: true, signal: resizeAbort.signal },
+      );
+    };
+    watchDpr();
 
     const wsUrl = buildStreamWsUrl(device.pluginId, device.id);
     let lastDecodedFrames = 0;
@@ -272,17 +338,19 @@ export function LiveViewportCanvas({
     if (typeof canvas.transferControlToOffscreen === "function") {
       try {
         const offscreen = canvas.transferControlToOffscreen();
-        worker.postMessage({ type: "init", canvas: offscreen, wsUrl }, [offscreen]);
+        worker.postMessage({ type: "init", canvas: offscreen, wsUrl, ...sizeInit }, [offscreen]);
       } catch {
         setNoOffscreen(true);
-        worker.postMessage({ type: "init", canvas: null, wsUrl });
+        worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
       }
     } else {
       setNoOffscreen(true);
-      worker.postMessage({ type: "init", canvas: null, wsUrl });
+      worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
     }
 
     return () => {
+      resizeAbort.abort();
+      ro?.disconnect();
       for (const timer of cueTimers) window.clearTimeout(timer);
       pointerTrackerRef.current.releaseAll();
       worker.postMessage({ type: "dispose" });
@@ -290,7 +358,7 @@ export function LiveViewportCanvas({
       workerRef.current = null;
       screenshotResolversRef.current.clear();
     };
-  }, [device.pluginId, device.id, canvasEpoch]);
+  }, [device.pluginId, device.id, canvasEpoch, workerUrl]);
 
   const mapPointer = (e: React.PointerEvent<HTMLCanvasElement> | React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -308,6 +376,7 @@ export function LiveViewportCanvas({
     e.currentTarget.focus();
     const mapped = mapPointer(e);
     if (!mapped) return;
+    if (isAIActive) onManualInterrupt?.();
     e.currentTarget.setPointerCapture(e.pointerId);
     const ev = pointerTrackerRef.current.pointerDown(e.pointerId, mapped.nx, mapped.ny);
     if (supportsMouse || isDirtyRect) {
@@ -367,6 +436,7 @@ export function LiveViewportCanvas({
     if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
     e.preventDefault();
     e.stopPropagation();
+    if (isAIActive && NAV_KEYS.has(e.key)) onManualInterrupt?.();
     const modifiers = extractModifiers(e);
     sendJsonEvent({
       type: "key",
@@ -426,7 +496,7 @@ export function LiveViewportCanvas({
   const dims = telemetry.width > 0 && telemetry.height > 0 ? `${telemetry.width}×${telemetry.height}` : "";
 
   const canvasElement = (
-    <div className="relative w-full h-full overflow-hidden bg-wb-card">
+    <div className={`relative w-full h-full overflow-hidden bg-wb-card${resolvedVariant === "bare" && className ? ` ${className}` : ""}`}>
       <canvas
         key={canvasEpoch}
         ref={canvasRef}
@@ -552,6 +622,11 @@ export function LiveViewportCanvas({
     </div>
   );
 
+  const sendSystemKey = (key: "back" | "home" | "app_switch" | "enter") => {
+    if (isAIActive) onManualInterrupt?.();
+    sendJsonEvent({ type: "system_key", key });
+  };
+
   const bottomCapsule = (
     <div className="@container shrink-0 w-full flex flex-col items-center">
       <div
@@ -570,7 +645,7 @@ export function LiveViewportCanvas({
                 type="button"
                 aria-label={t("viewport.backKey", "Back")}
                 className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
-                onClick={() => sendJsonEvent({ type: "system_key", key: "back" })}
+                onClick={() => sendSystemKey("back")}
               >
                 <ChevronLeft size={12} />
                 <span className="hidden @[360px]:inline">{t("viewport.backKey", "Back")}</span>
@@ -581,7 +656,7 @@ export function LiveViewportCanvas({
                 type="button"
                 aria-label={t("viewport.homeKey", "Home")}
                 className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
-                onClick={() => sendJsonEvent({ type: "system_key", key: "home" })}
+                onClick={() => sendSystemKey("home")}
               >
                 <Circle size={10} />
                 <span className="hidden @[360px]:inline">{t("viewport.homeKey", "Home")}</span>
@@ -592,7 +667,7 @@ export function LiveViewportCanvas({
                 type="button"
                 aria-label={t("viewport.appSwitchKey", "Recents")}
                 className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
-                onClick={() => sendJsonEvent({ type: "system_key", key: "app_switch" })}
+                onClick={() => sendSystemKey("app_switch")}
               >
                 <Layers size={11.5} />
                 <span className="hidden @[400px]:inline">{t("viewport.appSwitchKey", "Recents")}</span>
@@ -603,7 +678,7 @@ export function LiveViewportCanvas({
                 type="button"
                 aria-label={t("viewport.enterKey", "Enter")}
                 className="inline-flex items-center justify-center gap-1 h-[24px] px-2 rounded-full border-0 bg-transparent text-[11px] font-medium whitespace-nowrap shrink-0 text-wb-text hover:bg-wb-hover active:scale-[0.96] transition-[transform,background-color] duration-100 cursor-pointer"
-                onClick={() => sendJsonEvent({ type: "system_key", key: "enter" })}
+                onClick={() => sendSystemKey("enter")}
               >
                 <CornerDownLeft size={11.5} />
                 <span className="hidden @[460px]:inline">{t("viewport.enterKey", "Enter")}</span>
@@ -639,7 +714,7 @@ export function LiveViewportCanvas({
   );
 
   return (
-    <div ref={stageRef} className="relative flex flex-col items-center justify-between gap-2.5 px-4 py-3 w-full h-full min-h-0 bg-wb-canvas overflow-hidden">
+    <div ref={stageRef} className={`relative flex flex-col items-center justify-between gap-2.5 px-4 py-3 w-full h-full min-h-0 bg-wb-canvas overflow-hidden${className ? ` ${className}` : ""}`}>
       {topHudPill}
 
       <div className="flex-1 min-h-0 w-full flex flex-col items-center justify-center overflow-hidden">
@@ -717,10 +792,18 @@ export function LiveViewportCanvas({
           </span>
         </div>
       )}
-      {isAIActive && diveHUD && (
-        <div className="pointer-events-none absolute inset-x-4 bottom-[52px] z-20 flex items-center justify-center">
-          <div className="pointer-events-auto">{diveHUD}</div>
-        </div>
+      {bottomSlot !== undefined ? (
+        bottomSlot ? (
+          <div className="pointer-events-none absolute inset-x-4 bottom-[52px] z-20 flex items-center justify-center">
+            <div className="pointer-events-auto">{bottomSlot}</div>
+          </div>
+        ) : null
+      ) : (
+        isAIActive && diveHUD && (
+          <div className="pointer-events-none absolute inset-x-4 bottom-[52px] z-20 flex items-center justify-center">
+            <div className="pointer-events-auto">{diveHUD}</div>
+          </div>
+        )
       )}
       {bottomCapsule}
     </div>

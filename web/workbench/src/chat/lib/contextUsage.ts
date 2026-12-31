@@ -1,4 +1,4 @@
-import { chatPick } from "./chatI18n";
+import { chatPick } from "./chatI18n.ts";
 import type { ContextWindowState, SwiftChatMessage } from "../types";
 
 export type ContextUsageTone = "unknown" | "normal" | "warning" | "danger";
@@ -81,6 +81,7 @@ export function resolveEffectiveContextWindowState(
   explicit: ContextWindowState | null | undefined,
   messages: readonly SwiftChatMessage[] | null | undefined,
   modelId?: string | null,
+  resolveContextWindow: (modelId?: string | null) => number = defaultContextWindowForModel,
 ): ContextWindowState | null {
   if (explicit && explicit.usedTokens != null) return explicit;
   if (!Array.isArray(messages) || !messages.length) return null;
@@ -89,7 +90,7 @@ export function resolveEffectiveContextWindowState(
     if (!m) continue;
     if (isCompactionMessage(m)) {
       if (typeof m.tokensAfter === "number" && Number.isFinite(m.tokensAfter) && m.tokensAfter > 0) {
-        const contextWindow = defaultContextWindowForModel(modelId);
+        const contextWindow = resolveContextWindow(modelId);
         return {
           usedTokens: Math.round(m.tokensAfter),
           contextWindow,
@@ -108,7 +109,7 @@ export function resolveEffectiveContextWindowState(
     const cached = typeof u.cached === "number" && Number.isFinite(u.cached) && u.cached >= 0 ? u.cached : 0;
     const total = input + output > 0 ? input + output : cached;
     if (total <= 0) continue;
-    const contextWindow = defaultContextWindowForModel(m.modelId ?? m.model ?? u.model ?? modelId);
+    const contextWindow = resolveContextWindow(m.modelId ?? m.model ?? u.model ?? modelId);
     const cacheHitRate = input + cached > 0 && cached > 0 ? Math.min(1, cached / (input + cached)) : null;
     return {
       usedTokens: Math.round(total),

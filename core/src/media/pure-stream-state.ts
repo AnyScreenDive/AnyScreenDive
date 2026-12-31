@@ -269,6 +269,7 @@ export function reduceStreamHubState(
             tileLogBytes: 0,
             tileLogTruncated: false,
             refreshInProgress: false,
+            lastKeyframeRequestAtMs: 0,
             viewers,
           },
           effects,

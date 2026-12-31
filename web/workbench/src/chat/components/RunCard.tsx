@@ -2,7 +2,7 @@ import {
   AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Circle, Compass,
   ExternalLink, Play, Share, ShieldAlert, XCircle,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import {
   formatActionLabel, formatCompilingDetail, formatCompilingHeadline, formatEffortBadge,
@@ -226,8 +226,20 @@ function ActiveSubRunPanel({ subRun, kind }: { subRun: SwiftActiveRetry | SwiftA
 }
 
 export const RunCard = memo(function RunCard({
-  card, isTurnActive = false, isLatestRun = false, liveTailLines,
-}: { card: SwiftRunCard; isTurnActive?: boolean; isLatestRun?: boolean; liveTailLines?: readonly string[] }) {
+  card,
+  isTurnActive = false,
+  isLatestRun = false,
+  liveTailLines,
+  extraActions,
+  resolveReportUrl,
+}: {
+  card: SwiftRunCard;
+  isTurnActive?: boolean;
+  isLatestRun?: boolean;
+  liveTailLines?: readonly string[];
+  extraActions?: (card: SwiftRunCard) => ReactNode;
+  resolveReportUrl?: (card: SwiftRunCard) => string | undefined;
+}) {
   const { isZh } = useChatLang();
   const transport = useHostTransport();
   const [stepsExpanded, setStepsExpanded] = useState(false);
@@ -374,9 +386,13 @@ export const RunCard = memo(function RunCard({
     : lastTick
       ? (lastTickDurationLabel ? chatPick(`Action ${lastTick.tick} · ${lastTickDurationLabel}`, `第 ${lastTick.tick} 次 · ${lastTickDurationLabel}`) : chatPick(`Action ${lastTick.tick}`, `第 ${lastTick.tick} 次`))
       : (liveElapsedSec !== null ? formatElapsedSec(liveElapsedSec) : null);
-  const rawReportPath = safeChatUrl(card.runId
-    ? `/api/v1/reports/${encodeURIComponent(card.runId)}/artifacts/report.html`
-    : card.reportURLString);
+  const rawReportPath = safeChatUrl(
+    resolveReportUrl
+      ? resolveReportUrl(card)
+      : card.runId
+        ? `/api/v1/reports/${encodeURIComponent(card.runId)}/artifacts/report.html`
+        : card.reportURLString,
+  );
   const reportUrl = useMemo(() => {
     const resolved = rawReportPath && safeChatUrl(transport.resolveMediaUrl(rawReportPath));
     if (!resolved) return undefined;
@@ -551,21 +567,32 @@ export const RunCard = memo(function RunCard({
         </div>
       )}
 
-      {card.isTerminal && !isSubRunLive && !isAwaiting && card.hasReportFile && reportUrl && (
-        <div className="run-card-actions border-t border-chat-border pt-[11px] flex flex-wrap gap-2">
-          <button type="button" className="pill-btn" onClick={() => transport.shell.openReport({ runId: card.runId, url: reportUrl, runDirectoryPath: card.runDirectoryPath })}>
-            <Play size={12} fill="currentColor" aria-hidden="true" />{chatPick("View Report", "查看报告")}
-          </button>
-          <button type="button" className="pill-btn" onClick={() => transport.shell.openExternal(reportUrl)}>
-            <Compass size={13} strokeWidth={1.6} aria-hidden="true" />{chatPick("Open in Browser", "在浏览器中打开")}
-          </button>
-          {sharedUrl && (
-            <button type="button" className="pill-btn icon-only" onClick={() => transport.shell.openExternal(sharedUrl)} title={sharedUrl} aria-label={chatPick("Open report URL", "打开报告链接")}>
-              <ExternalLink size={12} strokeWidth={1.7} aria-hidden="true" />
-            </button>
-          )}
-        </div>
-      )}
+      {(() => {
+        if (!card.isTerminal || isSubRunLive || isAwaiting) return null;
+        const showReportActions = Boolean(card.hasReportFile && reportUrl);
+        const extraActionNodes = extraActions?.(card);
+        if (!showReportActions && !extraActionNodes) return null;
+        return (
+          <div className="run-card-actions border-t border-chat-border pt-[11px] flex flex-wrap gap-2">
+            {showReportActions && reportUrl && (
+              <>
+                <button type="button" className="pill-btn" onClick={() => transport.shell.openReport({ runId: card.runId, url: reportUrl, runDirectoryPath: card.runDirectoryPath })}>
+                  <Play size={12} fill="currentColor" aria-hidden="true" />{chatPick("View Report", "查看报告")}
+                </button>
+                <button type="button" className="pill-btn" onClick={() => transport.shell.openExternal(reportUrl)}>
+                  <Compass size={13} strokeWidth={1.6} aria-hidden="true" />{chatPick("Open in Browser", "在浏览器中打开")}
+                </button>
+                {sharedUrl && (
+                  <button type="button" className="pill-btn icon-only" onClick={() => transport.shell.openExternal(sharedUrl)} title={sharedUrl} aria-label={chatPick("Open report URL", "打开报告链接")}>
+                    <ExternalLink size={12} strokeWidth={1.7} aria-hidden="true" />
+                  </button>
+                )}
+              </>
+            )}
+            {extraActionNodes}
+          </div>
+        );
+      })()}
     </div>
   );
 });

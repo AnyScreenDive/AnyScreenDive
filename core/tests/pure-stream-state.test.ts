@@ -13,6 +13,11 @@ import {
 } from "../src/media/network-recovery.ts";
 import { detectWakeJump } from "../src/server/host-events.ts";
 import {
+  DEFAULT_WAKE_JUMP_THRESHOLD_MS,
+  IdleWatchdog,
+  type WakeJumpEvent,
+} from "../src/server/sleep-watchdog.ts";
+import {
   STREAM_LIMITS,
   computeRefreshBackoffMs,
   createInitialStreamHubState,
@@ -287,4 +292,75 @@ test("pure stream guards cover hasUpstream, refresh backoff advance, mid-refresh
   );
   assert.equal(diffNetworkInterfaceSnapshots(baseNic, churnNic), null);
   assert.equal(detectWakeJump({ wallDeltaMs: 8_000, monoDeltaMs: 8_000, pollIntervalMs: 2_000, platform: "win32" }), null);
+});
+
+test("session frame clears stale config/IDR/JPEG caches and resets lastKeyframeRequestAtMs to 0", () => {
+  let state = createInitialStreamHubState();
+  state = reduceStreamHubState(state, {
+    type: "viewer_joined",
+    viewerId: "v1",
+    bufferedAmount: 0,
+    nowMs: 5_000,
+  }).nextState;
+  state = pushFrame(state, encodeFramePacket("config", 1, new Uint8Array([0, 0, 0, 1, 0x67])), 5_010).nextState;
+  state = pushFrame(state, encodeFramePacket("keyframe", 2, new Uint8Array([0, 0, 0, 1, 0x65])), 5_020).nextState;
+  state = pushFrame(state, encodeFramePacket("delta", 3, new Uint8Array([0, 0, 0, 1, 0x41])), 5_030).nextState;
+  state = pushFrame(state, encodeFramePacket("jpeg", 4, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])), 5_040).nextState;
+  assert.equal(state.lastKeyframeRequestAtMs, 5_000);
+  assert.ok(state.configPacket && state.keyframePacket && state.deltas.length === 1 && state.latestJpegPacket);
+
+  const after = pushFrame(state, encodeSessionPacket(1024, 768), 5_100);
+  assert.equal(after.nextState.configPacket, null);
+  assert.equal(after.nextState.keyframePacket, null);
+  assert.deepEqual(after.nextState.deltas, []);
+  assert.equal(after.nextState.latestJpegPacket, null);
+  assert.equal(after.nextState.lastKeyframeRequestAtMs, 0);
+  assert.equal(after.nextState.viewers.v1.gate.phase, "awaiting");
+});
+
+test("IdleWatchdog starts for onWakeJump with idleTimeoutMs=0 and resets idleSinceMs on 7s jump", async () => {
+  assert.equal(DEFAULT_WAKE_JUMP_THRESHOLD_MS, 7_000);
+  const clock = [1_700_000_000_000, 1_700_000_000_250, 1_700_000_008_250];
+  let idx = 0;
+  const jumps: WakeJumpEvent[] = [];
+  let shutdowns = 0;
+  const watchdog = new IdleWatchdog({
+    pollIntervalMs: 250,
+    idleTimeoutMs: 0,
+    now: () => clock[Math.min(idx++, clock.length - 1)]!,
+    getActivity: () => ({ activeTasks: 0, activeLeases: 0, attachedClients: 0 }),
+    onIdleShutdown: () => {
+      shutdowns += 1;
+    },
+    onWakeJump: (ev) => jumps.push(ev),
+  });
+  watchdog.start();
+  await new Promise((r) => setTimeout(r, 650));
+  watchdog.stop();
+  assert.equal(jumps.length, 1);
+  assert.equal(jumps[0]!.jumpMs, 8_000);
+  assert.equal(jumps[0]!.detectedAt, "2023-11-14T22:13:28Z");
+  assert.equal(shutdowns, 0);
+  assert.equal(watchdog.getIdleSinceMs(), null);
+
+  const idleClock = [1_700_000_010_000, 1_700_000_010_250, 1_700_000_018_250];
+  let idleIdx = 0;
+  const idleJumps: WakeJumpEvent[] = [];
+  let idleShutdowns = 0;
+  const idleWatchdog = new IdleWatchdog({
+    pollIntervalMs: 250,
+    idleTimeoutMs: 1_000,
+    now: () => idleClock[Math.min(idleIdx++, idleClock.length - 1)]!,
+    getActivity: () => ({ activeTasks: 0, activeLeases: 0, attachedClients: 0 }),
+    onIdleShutdown: () => {
+      idleShutdowns += 1;
+    },
+    onWakeJump: (ev) => idleJumps.push(ev),
+  });
+  idleWatchdog.start();
+  await new Promise((r) => setTimeout(r, 650));
+  idleWatchdog.stop();
+  assert.equal(idleJumps.length, 1);
+  assert.equal(idleShutdowns, 0);
+  assert.equal(idleWatchdog.getIdleSinceMs(), null);
 });

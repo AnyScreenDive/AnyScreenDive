@@ -74,7 +74,7 @@ export const ContextUsagePopover = memo(function ContextUsagePopover({
       <Popover.Portal>
         <Popover.Positioner side="top" align="end" sideOffset={8} className="z-[1060] outline-none">
           <Popover.Popup
-            className="w-[318px] rounded-[13px] border border-wb-sep p-[11px_12px] flex flex-col gap-2.5 bg-[var(--wb-popover-bg)] shadow-[var(--wb-shadow-popover)] text-wb-text outline-none origin-[var(--transform-origin)] transition-[transform,opacity] duration-150 data-[starting-style]:opacity-0 data-[starting-style]:scale-95 data-[ending-style]:opacity-0 data-[ending-style]:scale-95"
+            className="w-[318px] rounded-[13px] border border-wb-sep p-[11px_12px] flex flex-col gap-2.5 bg-[var(--wb-popover-bg)] shadow-[var(--wb-shadow-popover)] text-wb-text outline-none origin-[var(--transform-origin)] transition-[transform,opacity] duration-150 data-[starting-style]:opacity-0 data-[starting-style]:scale-95 data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[ending-style]:pointer-events-none"
             aria-label={pick("Context window usage", "上下文窗口用量")}
           >
             <div className="flex items-center justify-between gap-2">

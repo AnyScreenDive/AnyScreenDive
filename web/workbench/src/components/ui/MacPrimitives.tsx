@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import type * as React from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Menu } from "@base-ui/react/menu";
@@ -198,6 +199,9 @@ export function MacDialog({
   readonly children: React.ReactNode;
   readonly footer?: React.ReactNode;
 }) {
+  const snapshotRef = useRef({ title, subtitle, titleIcon, children, footer });
+  if (open) snapshotRef.current = { title, subtitle, titleIcon, children, footer };
+  const snap = open ? { title, subtitle, titleIcon, children, footer } : snapshotRef.current;
   return (
     <Dialog.Root
       open={open}
@@ -211,14 +215,14 @@ export function MacDialog({
         <Dialog.Backdrop className="wb-modal-scrim" />
         <Dialog.Viewport className="fixed inset-0 z-[901] flex items-center justify-center p-5 pointer-events-none">
           <Dialog.Popup className={cx("wb-modal-card", className)} style={maxWidth ? { maxWidth } : undefined}>
-            {title !== undefined && (
+            {snap.title !== undefined && (
               <div className="wb-page-header min-h-[46px] px-4 py-2.5 items-start">
-                {titleIcon}
+                {snap.titleIcon}
                 <div className="min-w-0 flex-1">
-                  <Dialog.Title className="wb-page-title">{title}</Dialog.Title>
-                  {subtitle && (
+                  <Dialog.Title className="wb-page-title">{snap.title}</Dialog.Title>
+                  {snap.subtitle && (
                     <Dialog.Description className="mt-0.5 mb-0 text-[11.5px] text-wb-muted">
-                      {subtitle}
+                      {snap.subtitle}
                     </Dialog.Description>
                   )}
                 </div>
@@ -227,10 +231,10 @@ export function MacDialog({
                 </Dialog.Close>
               </div>
             )}
-            <div className={footer ? "flex-1 min-h-0 overflow-y-auto px-4 py-3.5" : "contents"}>{children}</div>
-            {footer && (
+            <div className={snap.footer ? "flex-1 min-h-0 overflow-y-auto px-4 py-3.5" : "contents"}>{snap.children}</div>
+            {snap.footer && (
               <div className="flex items-center justify-end gap-2 px-4 py-3 border-t-[0.5px] border-wb-sep bg-wb-bar shrink-0">
-                {footer}
+                {snap.footer}
               </div>
             )}
           </Dialog.Popup>

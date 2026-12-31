@@ -42,8 +42,19 @@ export {
 } from "./components/aguiNormalizer";
 export {
   extractReportMeta,
+  isLocalReportUrl,
+  trimUrlPunct,
+  type CalloutTone,
   type ReportMeta,
+  type StatusTone,
 } from "./components/markdownParser";
+export {
+  applyAgUiEventToState,
+  applyMicroPatch,
+  asRec,
+  buildAskUserHttpPayload,
+  normalizePersistedMessage,
+} from "./lib/coreWsEventReducer";
 export {
   formatTranscriptMarkdown,
   resolveExportMediaPath,

@@ -208,7 +208,7 @@ export function buildThreadScrollSignal(messages: SwiftChatMessage[], pendingQue
 }
 
 function ActiveChatStage(p: {
-  state: SwiftChatState; deviceKind: "mobile" | "browser" | "desktop"; readOnly: boolean; showAuthBanner: boolean; msgMap: Map<string, SwiftChatMessage>;
+  state: SwiftChatState; deviceKind: "mobile" | "browser" | "desktop"; readOnly: boolean; showAuthBanner: boolean; authBanner: ReactNode; composerFooterNote?: string; msgMap: Map<string, SwiftChatMessage>;
   precedingUserPromptById: Map<string, string>; latestAssistantId: string | null;
   latestRunTarget: { messageId: string; runId: string } | null;
   thinkingStartedAtMs?: number | null; thinkingFloorMs?: number | null;
@@ -221,6 +221,7 @@ function ActiveChatStage(p: {
   const colRef = useRef<HTMLDivElement | null>(null);
   const stickRef = useRef(true);
   const progRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
   const scrollUnlockRef = useRef<(() => void) | null>(null);
   const [away, setAway] = useState(false);
   const isBusy = !readOnly && (state.isRunning || state.isCheckingPrompt);
@@ -229,7 +230,22 @@ function ActiveChatStage(p: {
     scrollUnlockRef.current?.();
     progRef.current = true;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
     requestAnimationFrame(() => { progRef.current = false; });
+  }, []);
+  const interruptAutoScroll = useCallback((el: HTMLDivElement, detachIfScrollable = false) => {
+    const hadSmooth = scrollUnlockRef.current !== null;
+    if (hadSmooth) {
+      scrollUnlockRef.current?.();
+      el.scrollTo({ top: el.scrollTop, behavior: "instant" });
+    }
+    progRef.current = false;
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    const dist = maxScroll - el.scrollTop;
+    if (maxScroll > 28 && (detachIfScrollable || dist > 28)) {
+      stickRef.current = false;
+      setAway(true);
+    }
   }, []);
   const handleScrollToBottom = useCallback(() => {
     const el = vpRef.current;
@@ -237,6 +253,11 @@ function ActiveChatStage(p: {
     scrollUnlockRef.current?.();
     stickRef.current = true;
     setAway(false);
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      snap(el);
+      return;
+    }
     progRef.current = true;
     const unlock = () => {
       window.clearTimeout(timer);
@@ -248,11 +269,22 @@ function ActiveChatStage(p: {
     scrollUnlockRef.current = unlock;
     el.addEventListener("scrollend", unlock, { once: true });
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, []);
+  }, [snap]);
   const onScroll = useCallback(() => {
     const el = vpRef.current;
-    if (!el || progRef.current) return;
-    const at = el.scrollHeight - el.clientHeight <= 96 || el.scrollHeight - el.scrollTop - el.clientHeight <= 96;
+    if (!el) return;
+    const top = el.scrollTop;
+    const scrolledUp = top < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = top;
+    if (progRef.current) return;
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    const dist = maxScroll - top;
+    const at = maxScroll <= 28 || (dist <= 28 && !scrolledUp);
+    if (scrolledUp && maxScroll > 28 && dist > 28) {
+      stickRef.current = false;
+      setAway(true);
+      return;
+    }
     stickRef.current = at;
     setAway((v) => (v === !at ? v : !at));
   }, []);
@@ -303,7 +335,14 @@ function ActiveChatStage(p: {
 
   return (
     <div className="flex flex-col relative flex-1 min-h-0">
-      <div ref={vpRef} className="thread-viewport flex-1 overflow-y-auto overflow-x-hidden px-7 pt-5 pb-4" onScroll={onScroll}>
+      <div
+        ref={vpRef}
+        className="thread-viewport flex-1 overflow-y-auto overflow-x-hidden px-7 pt-5 pb-4"
+        onScroll={onScroll}
+        onWheel={(e) => interruptAutoScroll(e.currentTarget, e.deltaY < 0)}
+        onPointerDown={(e) => interruptAutoScroll(e.currentTarget)}
+        onTouchStart={(e) => interruptAutoScroll(e.currentTarget)}
+      >
         <div ref={colRef} className="w-full max-w-[780px] mx-auto flex flex-col gap-4 pb-12">
           <ThreadPrimitive.Messages>
             {({ message }) => {
@@ -357,9 +396,10 @@ function ActiveChatStage(p: {
           <ArrowDown size={14} strokeWidth={2} aria-hidden="true" />
         </button>
         <div className="w-full max-w-[780px] mx-auto flex flex-col gap-2">
-          {!readOnly && p.showAuthBanner && <ApiKeyPromptCard />}
+          {!readOnly && p.showAuthBanner && p.authBanner}
           {!readOnly && (state.followUpQueue?.length ?? 0) > 0 && <FollowUpQueueBar items={state.followUpQueue ?? []} />}
           {!readOnly && p.composer}
+          {!readOnly && p.composerFooterNote && <div className="text-center text-[11px] leading-[1.3] text-chat-tertiary select-none">{p.composerFooterNote}</div>}
           {cost && <div className="mt-[5px] text-center text-[11px] leading-[1.3] text-chat-tertiary select-none cursor-default tabular max-[480px]:hidden" title={cost.tooltip}>{cost.compactSummary}</div>}
         </div>
       </div>
@@ -378,6 +418,11 @@ export interface ChatThreadProps {
   thinkingFloorMs?: number | null;
   insertSignal?: FillSignal | null;
   onConsumeInsertSignal?: (nonce: number) => void;
+  authBanner?: ReactNode;
+  showAuthBanner?: boolean;
+  composerFooterNote?: string;
+  starterHeader?: ReactNode;
+  emptyStateSubtitle?: ReactNode;
 }
 
 const noopEdit = () => undefined;
@@ -385,6 +430,7 @@ const noopEdit = () => undefined;
 export function ChatThread({
   state, readOnly = false, isHydrated = true, initialPlatform = null, deviceKind, initialDeviceLabel = null,
   thinkingStartedAtMs, thinkingFloorMs, insertSignal, onConsumeInsertSignal,
+  authBanner, showAuthBanner, composerFooterNote, starterHeader, emptyStateSubtitle,
 }: ChatThreadProps) {
   const { pick } = useChatLang();
   const llm = useWorkbenchStore((store) => store.settings?.llm);
@@ -415,7 +461,9 @@ export function ChatThread({
       : deviceKind === "browser" || platform === "web"
         ? "browser"
         : state.deviceKind ?? deviceKind ?? "mobile";
-  const showAuth = useMemo(() => isHydrated && !(llm ? canUseLlm(llm) : state.hasApiKey), [state, isHydrated, llm]);
+  const defaultShowAuth = useMemo(() => isHydrated && !(llm ? canUseLlm(llm) : state.hasApiKey), [state, isHydrated, llm]);
+  const showAuth = showAuthBanner ?? defaultShowAuth;
+  const effectiveAuthBanner = authBanner !== undefined ? authBanner : <ApiKeyPromptCard />;
   const msgMap = useMemo(() => new Map(msgs.map((m) => [m.id, m])), [msgs]);
   const prevPromptMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -537,16 +585,18 @@ export function ChatThread({
                   {awaiting ? pick("Getting ready…", "准备就绪中…") : pick("What would you like to check?", "这次要检查什么？")}
                 </h1>
                 <p className="m-0 text-[13px] leading-[1.56] text-chat-secondary max-w-[520px]">
-                  {awaiting ? pick("Syncing device platform and session context…", "正在同步设备平台与会话上下文，请稍候") : copySubtitle}
+                  {awaiting ? pick("Syncing device platform and session context…", "正在同步设备平台与会话上下文，请稍候") : (emptyStateSubtitle ?? copySubtitle)}
                 </p>
               </div>
-              {showAuth && <ApiKeyPromptCard />}
+              {showAuth && effectiveAuthBanner}
               <LivePhaseBar isBusy={isBusy} phase={state.activeTurnPhase} harnessStatus={state.harnessStatus} thinkingDurationMs={maxOptionalMs(state.activeThinkingDurationMs, thinkingFloorMs)} thinkingStartedAtMs={thinkingStartedAtMs} />
               {state.pendingQuestion && <AskUserCard question={state.pendingQuestion} />}
               {(state.followUpQueue?.length ?? 0) > 0 && <FollowUpQueueBar items={state.followUpQueue ?? []} />}
               {composer}
+              {composerFooterNote && <div className="text-center text-[11px] leading-[1.3] text-chat-tertiary select-none -mt-3">{composerFooterNote}</div>}
               {!awaiting && !isUsbSession && (
                 <section className="starters" aria-label={pick("Starter prompts", "任务示例")}>
+                  {starterHeader}
                   <ul className="starter-grid">
                     {starters.map((item) => {
                       const Icon = STARTER_ICONS[item.icon];
@@ -576,7 +626,7 @@ export function ChatThread({
           </div>
         ) : (
           <ActiveChatStage
-            state={state} deviceKind={effectiveDeviceKind} readOnly={readOnly} showAuthBanner={!readOnly && showAuth} msgMap={msgMap} precedingUserPromptById={prevPromptMap}
+            state={state} deviceKind={effectiveDeviceKind} readOnly={readOnly} showAuthBanner={!readOnly && showAuth} authBanner={effectiveAuthBanner} composerFooterNote={composerFooterNote} msgMap={msgMap} precedingUserPromptById={prevPromptMap}
             latestAssistantId={latestAssistantId} latestRunTarget={latestRunTarget}
             thinkingStartedAtMs={thinkingStartedAtMs} thinkingFloorMs={thinkingFloorMs}
             composer={composer} onEditInComposer={readOnly ? noopEdit : handleEdit}

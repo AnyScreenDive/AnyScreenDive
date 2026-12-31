@@ -915,3 +915,57 @@ test("single-flight ensureLease, deleteDevice cleanup, non-timeout AbortError pa
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("StreamHub clears cached lastGeneration on STREAM_RECONNECTING, upstream close, and resetChannels", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-hub-gen-"));
+  const registry = new PluginRegistry({
+    paths: makeTestPaths(dir),
+    repoRoot: dir,
+    logger: { info() {}, warn() {}, error() {} },
+    getAllowedRemoteHosts: () => [],
+  });
+  const hub = new DeviceStreamHub(registry);
+  let activeSink: { sendJson(m: Record<string, unknown>): void; close(code?: number, reason?: string): void } | null = null;
+  const joinAndRead = async (pid: ReturnType<typeof parsePluginId>, did: ReturnType<typeof parseDeviceId>) => {
+    const seen: Record<string, unknown>[] = [];
+    const detach = await hub.attachViewer(pid, did, { bufferedAmount: 0, sendBinary() {}, sendJson: (m) => seen.push(m), close() {} });
+    return { seen, detach };
+  };
+  try {
+    await registry.mountInProcessDriver(
+      createStubDriver({ openStream: async (_id, sink) => ((activeSink = sink), { close: async () => {} }) }),
+    );
+    const pid = parsePluginId("stub-plugin");
+    const did = parseDeviceId("d1");
+    const detaches: Array<() => Promise<void>> = [];
+    const v1 = await joinAndRead(pid, did);
+    detaches.push(v1.detach);
+    activeSink!.sendJson({ type: "generation", generation: 3, currentUrl: "https://example.org/a" });
+    const v2 = await joinAndRead(pid, did);
+    detaches.push(v2.detach);
+    assert.deepEqual(v2.seen, [{ type: "generation", generation: 3, currentUrl: "https://example.org/a" }]);
+
+    activeSink!.sendJson({ type: "error", errorCode: "STREAM_RECONNECTING" });
+    const v3 = await joinAndRead(pid, did);
+    detaches.push(v3.detach);
+    assert.deepEqual(v3.seen, []);
+
+    activeSink!.sendJson({ type: "generation", generation: 4, currentUrl: "https://example.org/b" });
+    await hub.resetChannels({ pluginId: "stub-plugin" });
+    const v4 = await joinAndRead(pid, did);
+    detaches.push(v4.detach);
+    assert.deepEqual(v4.seen, []);
+
+    activeSink!.sendJson({ type: "generation", generation: 5, currentUrl: "https://example.org/c" });
+    activeSink!.close(1011, "drop");
+    const v5 = await joinAndRead(pid, did);
+    detaches.push(v5.detach);
+    assert.deepEqual(v5.seen, []);
+
+    for (const d of detaches) await d();
+    await registry.stopAll();
+  } finally {
+    await hub.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

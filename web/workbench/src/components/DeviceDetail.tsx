@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ChatApp } from "../chat/index.ts";
@@ -29,15 +39,48 @@ function updateHashSessionId(pluginId: string, deviceId: string, sessionId: stri
   }
 }
 
+export interface DeviceDetailSecondaryTab {
+  readonly id: string;
+  readonly label: ReactNode;
+  readonly content: ReactNode;
+}
+
+export interface DeviceDetailRenderChatContext {
+  sessionId: string | null;
+  stopGenerationRef: RefObject<(() => void) | null>;
+  skillInsertToken: { readonly id: number; readonly text: string } | null;
+}
+
+export interface DeviceDetailRenderViewportContext {
+  generation: number | null;
+  isAIActive: boolean;
+  diveHUD?: ReactNode;
+  onGeneration: (gen: number, url?: string) => void;
+}
+
+export interface DeviceDetailProps {
+  readonly pluginId: string;
+  readonly deviceId: string;
+  readonly initialSessionId?: string;
+  readonly leftPaneSlot?: ReactNode;
+  readonly topbarExtra?: ReactNode;
+  readonly secondaryTab?: DeviceDetailSecondaryTab;
+  readonly renderChat?: (ctx: DeviceDetailRenderChatContext) => ReactNode;
+  readonly renderViewport?: (ctx: DeviceDetailRenderViewportContext) => ReactNode;
+  readonly onRemoveDevice?: () => Promise<void>;
+}
+
 export function DeviceDetail({
   pluginId,
   deviceId,
   initialSessionId,
-}: {
-  readonly pluginId: string;
-  readonly deviceId: string;
-  readonly initialSessionId?: string;
-}) {
+  leftPaneSlot,
+  topbarExtra,
+  secondaryTab,
+  renderChat,
+  renderViewport,
+  onRemoveDevice,
+}: DeviceDetailProps) {
   const { t } = useTranslation();
   const { devices, navigate, refreshDevicesAndPlugins, addToast } = useWorkbenchStore();
   const device = devices.find((d) => d.pluginId === pluginId && d.id === deviceId) ?? null;
@@ -46,7 +89,7 @@ export function DeviceDetail({
     device && (device.pluginId === "chrome-cdp" || device.pluginId === "vnc-remote-desktop" || device.platform.toLowerCase() === "web" || device.platform.toLowerCase() === "desktop")
       ? 0.6
       : 0.33;
-  const [activeDetailTab, setActiveDetailTab] = useState<DetailTab>("ai");
+  const [activeDetailTab, setActiveDetailTab] = useState<string>("ai");
   const [browserSplitRatio, setBrowserSplitRatio] = useState(defaultSplitRatio);
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [generation, setGeneration] = useState<number | null>(null);
@@ -223,7 +266,11 @@ export function DeviceDetail({
     if (!device || removing) return;
     setRemoving(true);
     try {
-      await coreApi.deleteDeviceInstance(device.pluginId, device.id);
+      if (onRemoveDevice) {
+        await onRemoveDevice();
+      } else {
+        await coreApi.deleteDeviceInstance(device.pluginId, device.id);
+      }
       await refreshDevicesAndPlugins();
       addToast("success", t("devices.removeSuccess", "Device removed"));
       setConfirmRemove(false);
@@ -368,13 +415,29 @@ export function DeviceDetail({
       />
     ) : undefined;
 
+  const effectiveDetailTab =
+    secondaryTab && activeDetailTab === secondaryTab.id
+      ? secondaryTab.id
+      : activeDetailTab === "tools"
+        ? "tools"
+        : ("ai" as DetailTab);
+
   return (
     <div ref={containerRef} className="wb-detail-layout flex-1 min-h-0 flex overflow-hidden bg-wb-canvas">
       <div
         className="wb-detail-stage-pane"
         style={{ width: `${Math.round(browserSplitRatio * 100)}%` }}
       >
-        {isBrowser ? (
+        {leftPaneSlot !== undefined ? (
+          leftPaneSlot
+        ) : renderViewport ? (
+          renderViewport({
+            generation,
+            isAIActive: hudState.isActive,
+            diveHUD: renderHUD(),
+            onGeneration: handleGeneration,
+          })
+        ) : isBrowser ? (
           <BrowserStageCard
             device={device}
             currentUrl={currentUrl}
@@ -436,8 +499,10 @@ export function DeviceDetail({
         <DeviceDetailTopbar
           device={device}
           currentUrl={currentUrl || undefined}
-          activeDetailTab={activeDetailTab}
+          activeDetailTab={effectiveDetailTab}
           onChangeDetailTab={setActiveDetailTab}
+          secondaryTab={secondaryTab ? { id: secondaryTab.id, label: secondaryTab.label } : undefined}
+          topbarExtra={topbarExtra}
           onBack={() => navigate({ page: "devices" })}
           onRequestRemove={device.deletable === true ? () => setConfirmRemove(true) : undefined}
           sessions={deviceSessions}
@@ -448,23 +513,36 @@ export function DeviceDetail({
           onInsertSkill={handleInsertSkill}
         />
 
-        <div className={activeDetailTab === "ai" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
-          <ChatApp
-            stopGenerationRef={stopGenerationRef}
-            pluginId={device.pluginId}
-            deviceId={device.id}
-            device={device}
-            sessionId={activeSessionId}
-            onSessionChange={handleSessionChange}
-            onRunStatusChange={handleRunStatusChange}
-            onRunHintChange={setChatRunHint}
-            onOpenReport={handleOpenReport}
-            skillInsertToken={skillInsertToken}
-          />
+        <div className={effectiveDetailTab === "ai" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
+          {renderChat ? (
+            renderChat({
+              sessionId: activeSessionId,
+              stopGenerationRef,
+              skillInsertToken,
+            })
+          ) : (
+            <ChatApp
+              stopGenerationRef={stopGenerationRef}
+              pluginId={device.pluginId}
+              deviceId={device.id}
+              device={device}
+              sessionId={activeSessionId}
+              onSessionChange={handleSessionChange}
+              onRunStatusChange={handleRunStatusChange}
+              onRunHintChange={setChatRunHint}
+              onOpenReport={handleOpenReport}
+              skillInsertToken={skillInsertToken}
+            />
+          )}
         </div>
-        <div className={activeDetailTab === "tools" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
+        <div className={effectiveDetailTab === "tools" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
           <DeviceToolsPane device={device} generation={generation} />
         </div>
+        {secondaryTab && (
+          <div className={effectiveDetailTab === secondaryTab.id ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
+            {secondaryTab.content}
+          </div>
+        )}
       </section>
 
       <MacDialog

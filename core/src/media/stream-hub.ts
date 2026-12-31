@@ -223,6 +223,7 @@ export class DeviceStreamHub {
     const handleJson = (message: Record<string, unknown>) => {
       if (message.type === "error" && message.errorCode === "STREAM_RECONNECTING") {
         channel.parser.reset();
+        channel.lastGeneration = null;
         channel.state = reduceStreamHubState(channel.state, { type: "upstream_reset" }).nextState;
       } else if (message.type === "generation" && typeof message.generation === "number") {
         channel.lastGeneration = {
@@ -237,6 +238,7 @@ export class DeviceStreamHub {
 
     const handleClose = (code?: number, reason?: string) => {
       channel.upstream = null;
+      channel.lastGeneration = null;
       const socks = [...channel.viewerSockets.values()];
       channel.viewerSockets.clear();
       channel.state = reduceStreamHubState(channel.state, { type: "upstream_reset" }).nextState;
@@ -488,6 +490,7 @@ export class DeviceStreamHub {
         ch.queue.add(async () => {
           const old = ch.upstream;
           ch.upstream = null;
+          ch.lastGeneration = null;
           await Promise.resolve(old?.close()).catch(() => {});
           // Clear GOP/tileLog/resolution while preserving all attached viewers in `awaiting`.
           ch.state = reduceStreamHubState(ch.state, { type: "upstream_reset" }).nextState;

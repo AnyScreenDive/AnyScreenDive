@@ -315,8 +315,8 @@ export const ToolCallCard = memo(function ToolCallCard({
 
       {mediaUrl && (
         <div className="px-2.5 pb-[9px]">
-          <button type="button" className="tool-call-media-btn w-full max-w-[240px] aspect-[5/3]" onClick={() => setLbOpen(true)} title={pick(`Open ${label}`, `点击放大查看 ${label}`)}>
-            <img className="absolute inset-0 block w-full h-full object-contain" src={mediaUrl} alt={label} loading="lazy" draggable={false} />
+          <button type="button" className="tool-call-media-btn w-auto max-w-[min(240px,100%)]" onClick={() => setLbOpen(true)} title={pick(`Open ${label}`, `点击放大查看 ${label}`)}>
+            <img className="block w-auto h-auto max-w-full max-h-[144px] object-contain" src={mediaUrl} alt={label} loading="lazy" draggable={false} />
             <span className="tool-call-media-badge">{pick("View full", "查看大图")}</span>
           </button>
         </div>

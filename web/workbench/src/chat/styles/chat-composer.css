@@ -4,7 +4,7 @@
   /* === Thread Viewport, Composer Dock & Scroll-to-Bottom Pill === */
   .thread-viewport { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 20px 28px 16px; contain: layout style; }
   .msg-user-wrap, .msg-assistant-wrap {
-    content-visibility: auto; contain-intrinsic-size: auto 120px;
+    content-visibility: visible; contain-intrinsic-size: none;
   }
   .assistant-turn, .run-card { content-visibility: visible; contain-intrinsic-size: none; }
 

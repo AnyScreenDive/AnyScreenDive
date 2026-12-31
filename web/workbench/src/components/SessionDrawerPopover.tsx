@@ -78,6 +78,8 @@ export interface SessionDrawerPopoverProps {
   readonly activeSessionId: string;
   readonly onSwitchSession: (sessionId: string) => void;
   readonly onOpenHistory: (sessionId?: string) => void;
+  readonly loadAllSessions?: () => Promise<readonly SessionDrawerItem[]>;
+  readonly isItemReadOnly?: (item: SessionDrawerItem) => boolean;
 }
 
 export function SessionDrawerPopover({
@@ -87,6 +89,8 @@ export function SessionDrawerPopover({
   activeSessionId,
   onSwitchSession,
   onOpenHistory,
+  loadAllSessions,
+  isItemReadOnly,
 }: SessionDrawerPopoverProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -101,10 +105,10 @@ export function SessionDrawerPopover({
     let cancelled = false;
     setLoadingGlobal(true);
     setGlobalError(null);
-    void coreApi
-      .listSessions()
+    const loader = loadAllSessions ?? (() => coreApi.listSessions() as Promise<readonly SessionDrawerItem[]>);
+    void loader()
       .then((res) => {
-        if (!cancelled) setGlobalItems(res as SessionDrawerItem[]);
+        if (!cancelled) setGlobalItems([...res]);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -117,7 +121,7 @@ export function SessionDrawerPopover({
     return () => {
       cancelled = true;
     };
-  }, [open, scope, t]);
+  }, [open, scope, loadAllSessions, t]);
 
   const activeObj = activeSessionId ? sessions.find((s) => s.sessionId === activeSessionId) : undefined;
   const triggerLabel = activeSessionId
@@ -252,8 +256,9 @@ export function SessionDrawerPopover({
             ) : (
               allList.map((item) => {
                 const isActive = Boolean(activeSessionId && item.sessionId === activeSessionId);
-                const isCrossDevice =
-                  item.pluginId !== currentPluginId || item.deviceId !== currentDeviceId;
+                const isReadOnly = isItemReadOnly
+                  ? isItemReadOnly(item)
+                  : item.pluginId !== currentPluginId || item.deviceId !== currentDeviceId;
                 const isRunning = Boolean(item.isRunning || item.status === "running");
                 const pm = getPlatformBadge(item.platform, (k, fb) => t(k, fb));
                 const shortId = formatShortDeviceId(item.deviceId);
@@ -267,7 +272,7 @@ export function SessionDrawerPopover({
                     }`}
                     onClick={() => {
                       setOpen(false);
-                      if (isCrossDevice) onOpenHistory(item.sessionId);
+                      if (isReadOnly) onOpenHistory(item.sessionId);
                       else onSwitchSession(item.sessionId);
                     }}
                   >
@@ -283,7 +288,7 @@ export function SessionDrawerPopover({
                         <span className="text-[12px] font-medium text-wb-text truncate flex-1 min-w-0">
                           {formatSessionTitle(item.title, item.sessionId, t("chat.newSession", "New session"))}
                         </span>
-                        {isCrossDevice && (
+                        {isReadOnly && (
                           <span className="wb-badge is-orange shrink-0">
                             <Eye size={9.5} />
                             {t("sessions.readOnly", "Read-only")}
