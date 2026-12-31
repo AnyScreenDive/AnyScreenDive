@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   Camera,
@@ -61,9 +61,37 @@ const ICON_BTN =
 
 const CHROME_HEADERS_H = 78;
 
+function syncSelkiesResolution(
+  liveViewPath: string,
+  width: number,
+  height: number,
+  iframe?: HTMLIFrameElement | null,
+): void {
+  const evenW = Math.max(2, Math.round(width / 2) * 2);
+  const evenH = Math.max(2, Math.round(height / 2) * 2);
+  try {
+    const resolved = new URL(liveViewPath, window.location.origin);
+    const prefix = `${resolved.origin}${resolved.pathname}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+    window.localStorage.setItem(`${prefix}_manual_resolution`, "true");
+    window.localStorage.setItem(`${prefix}_manual_width`, String(evenW));
+    window.localStorage.setItem(`${prefix}_manual_height`, String(evenH));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+  try {
+    iframe?.contentWindow?.postMessage(
+      { type: "setManualResolution", width: evenW, height: evenH },
+      window.location.origin,
+    );
+  } catch {
+    // Ignore if iframe is not ready yet.
+  }
+}
+
 export function BrowserStageCard(p: BrowserStageCardProps) {
   const { t } = useTranslation();
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const handleRef = useRef<LiveViewportHandle | null>(null);
   const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
@@ -239,6 +267,11 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const aspectW = tel.width > 0 ? tel.width : logicalW || 1920;
   const aspectH = tel.height > 0 ? tel.height : logicalH || 1080;
   const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28);
+
+  useLayoutEffect(() => {
+    if (!liveViewPath || logicalW <= 0 || logicalH <= 0) return;
+    syncSelkiesResolution(liveViewPath, logicalW, logicalH, iframeRef.current);
+  }, [liveViewPath, logicalW, logicalH]);
 
   const supportsResize = p.device.capabilities.inputs.includes("resize");
   const connected = liveViewPath ? liveConnected : tel.connected;
@@ -497,9 +530,15 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               <>
                 <iframe
                   key={iframeEpoch}
+                  ref={iframeRef}
                   src={liveViewPath}
                   title={p.device.name}
                   allow="clipboard-read; clipboard-write"
+                  onLoad={() => {
+                    if (liveViewPath && logicalW > 0 && logicalH > 0) {
+                      syncSelkiesResolution(liveViewPath, logicalW, logicalH, iframeRef.current);
+                    }
+                  }}
                   className="block w-full h-full border-0 bg-wb-card"
                 />
                 <VisualCueOverlay cues={cues} />

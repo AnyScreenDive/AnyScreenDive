@@ -58,8 +58,10 @@ describe("Selkies runtime helpers and Wayland launch config", () => {
     assert.ok(args.includes("--enable-basic-auth=false"));
     assert.ok(args.includes("--ui-show-sidebar=false"));
     assert.ok(args.includes("--use-css-scaling=true"));
-    assert.ok(args.includes("--manual-width=1920"));
-    assert.ok(args.includes("--manual-height=1080"));
+    assert.ok(args.includes("--enable-resize=true"));
+    assert.ok(
+      !args.some((a) => a.startsWith("--manual-resolution=") || a.startsWith("--manual-width=") || a.startsWith("--manual-height=")),
+    );
     assert.ok(args.includes("--scaling-dpi=96"));
     assert.ok(args.includes("--cursor-size=48"));
     assert.ok(args.includes("--video-lossless-still=true"));

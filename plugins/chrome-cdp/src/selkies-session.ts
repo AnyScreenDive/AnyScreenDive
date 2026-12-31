@@ -114,7 +114,7 @@ async function runSelkiesResize(
     reject: false,
     timeout: 4_000,
   });
-  return res.exitCode === 0;
+  return res.exitCode === 0 && res.stdout.trim() !== "None";
 }
 
 export function buildSelkiesBasePath(deviceId: string): string {
@@ -142,8 +142,6 @@ export function buildSelkiesLaunchArgs(opts: {
   readonly socketIndex?: number;
 }): string[] {
   const socketIndex = opts.socketIndex ?? 1;
-  const width = Math.max(640, Math.round(opts.width ?? 1920));
-  const height = Math.max(360, Math.round(opts.height ?? 1080));
   return [
     "--wayland",
     "--wm=false",
@@ -157,10 +155,8 @@ export function buildSelkiesLaunchArgs(opts: {
     "--ui-show-logo=false",
     "--ui-show-core-buttons=false",
     "--ui-show-connection-indicator=false",
-    "--enable-resize=false",
+    "--enable-resize=true",
     "--use-css-scaling=true",
-    `--manual-width=${width}`,
-    `--manual-height=${height}`,
     "--scaling-dpi=96",
     "--enable-cursors=true",
     "--use-browser-cursors=true",
@@ -336,7 +332,13 @@ export async function spawnSelkiesWayland(opts: {
       throw new Error(`Selkies exited prematurely: ${logTail.trim() || "no output"}`);
     }
     if (existsSync(waylandSocket) && (await probeSelkiesHttp(port, basePath))) {
-      opts.logger.info(`Started Selkies Wayland for ${opts.deviceId} on 127.0.0.1:${port}${basePath}/ (${waylandDisplay})`);
+      const initW = Math.max(640, Math.round(opts.width ?? 1920));
+      const initH = Math.max(360, Math.round(opts.height ?? 1080));
+      if (initW !== 1920 || initH !== 1080) {
+        const ok = await runSelkiesResize(opts.binaryPath, xdgRuntimeDir, waylandDisplay, initW, initH).catch(() => false);
+        if (!ok) opts.logger.warn(`Initial Selkies resize ${initW}x${initH} returned non-zero for ${opts.deviceId}`);
+      }
+      opts.logger.info(`Started Selkies Wayland for ${opts.deviceId} on 127.0.0.1:${port}${basePath}/ (${waylandDisplay}, ${initW}x${initH})`);
       return {
         port,
         basePath,
