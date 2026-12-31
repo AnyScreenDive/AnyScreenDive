@@ -7,7 +7,12 @@ import { cx } from "../lib/ui";
 import type { ChatImageAttachment, PiThinkingLevel, SkillSource } from "../types";
 import { useComposerPopover } from "./useComposerPopover";
 
-const SKILL_SRC: Record<SkillSource, string> = { plugin: "Plugin", user: "User", workspace: "Workspace", custom: "Custom" };
+const SKILL_SRC: Record<SkillSource, string> = {
+  get plugin() { return chatPick("Plugin", "插件"); },
+  get user() { return chatPick("User", "用户"); },
+  get workspace() { return chatPick("Workspace", "工作区"); },
+  get custom() { return chatPick("Custom", "自定义"); },
+};
 
 export async function resizeImageFile(file: File): Promise<ChatImageAttachment> {
   const url = URL.createObjectURL(file);

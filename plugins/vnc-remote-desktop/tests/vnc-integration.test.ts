@@ -97,6 +97,7 @@ async function startMockRfbServer(
   };
 
   const server: Server = createServer((socket) => {
+    socket.on("error", () => {});
     activeSocket = socket;
     sentInitial = false;
     let stage: "version" | "sec-choice" | "auth-resp" | "client-init" | "ready" = "version";
@@ -639,6 +640,7 @@ describe("vnc-remote-desktop loopback integration", () => {
 
     const mock = await startMockRfbServer(password, tealJpeg);
     const badServer = createServer((sock) => {
+      sock.on("error", () => {});
       sock.write("RFB 003.008\n", "ascii");
       sock.once("data", () => {
         sock.write(Buffer.from([1, 1])); // Security: None
@@ -869,6 +871,7 @@ describe("vnc-remote-desktop loopback integration", () => {
 
     const mock = await startMockRfbServer(password, jpeg);
     const bannerServer = createServer((sock) => {
+      sock.on("error", () => {});
       sock.write("SECRET_BAN1\n", "ascii");
     });
     await new Promise<void>((resolve) => bannerServer.listen(0, "127.0.0.1", resolve));

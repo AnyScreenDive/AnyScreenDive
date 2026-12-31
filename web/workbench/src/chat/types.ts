@@ -85,6 +85,7 @@ export {
   ToolCallCategorySchema,
   ToolCallStatusSchema,
 } from "@anyscreendive/protocol";
+import { chatPick } from "./lib/chatI18n.ts";
 export {
   BROWSER_STARTER_PROMPTS,
   PLATFORM_STARTER_PROMPTS,
@@ -92,15 +93,15 @@ export {
 } from "./lib/starterPrompts.ts";
 
 export const PI_THINKING_LEVELS: readonly { id: PiThinkingLevel; label: string; description: string }[] = [
-  { id: "low", label: "Low", description: "Fast responses" },
-  { id: "medium", label: "Medium", description: "Balanced reasoning" },
-  { id: "high", label: "High", description: "Thorough reasoning" },
+  { id: "low", get label() { return chatPick("Low", "低"); }, get description() { return chatPick("Fast responses", "快速响应"); } },
+  { id: "medium", get label() { return chatPick("Medium", "中"); }, get description() { return chatPick("Balanced reasoning", "均衡推理"); } },
+  { id: "high", get label() { return chatPick("High", "高"); }, get description() { return chatPick("Thorough reasoning", "深度思考"); } },
 ];
 export const PI_ALL_THINKING_LEVELS: readonly { id: PiThinkingLevel; label: string; description: string }[] = [
-  { id: "off", label: "Off", description: "No thinking" },
-  { id: "minimal", label: "Minimal", description: "Brief reasoning" },
+  { id: "off", get label() { return chatPick("Off", "关闭"); }, get description() { return chatPick("No thinking", "不开启思考"); } },
+  { id: "minimal", get label() { return chatPick("Minimal", "极简"); }, get description() { return chatPick("Brief reasoning", "简要推理"); } },
   ...PI_THINKING_LEVELS,
-  { id: "xhigh", label: "Extra High", description: "Deep reasoning" },
+  { id: "xhigh", get label() { return chatPick("Extra High", "极高"); }, get description() { return chatPick("Deep reasoning", "极限深度推理"); } },
 ];
 export const PI_CHAT_MODELS: readonly { id: string; label: string }[] = [
   { id: "deepseek-v4.1-flash-1214", label: "deepseek-v4.1-flash-1214" },
