@@ -308,4 +308,17 @@ test("registerChromeSelkiesProxy rejects encoded traversal (400), oversized bodi
 
   const unreachable = await app.request("http://localhost/stream/selkies/c1/index.html");
   assert.equal(unreachable.status, 502);
+
+  const prepApp = new Hono();
+  registerChromeSelkiesProxy(prepApp, {
+    resolveEndpoint: () => null,
+    ensureEndpoint: async () => {
+      throw Object.assign(new Error("Remote browser runtime is preparing"), { status: 503 });
+    },
+  });
+  const prepRes = await prepApp.request("http://localhost/stream/selkies/c1/");
+  assert.equal(prepRes.status, 503);
+  assert.equal(prepRes.headers.get("retry-after"), "2");
+  const prepBody = (await prepRes.json()) as { preparing?: boolean };
+  assert.equal(prepBody.preparing, true);
 });

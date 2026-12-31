@@ -52,7 +52,7 @@ import {
   formatUniqueBrowserName,
   syncProfileCookiesIfNeeded,
 } from "./profile-store.ts";
-import { isSelkiesDisabledByEnv, resolveSelkiesWheelSpec } from "./selkies-runtime.ts";
+import { ensureSelkiesBinary, getSelkiesRuntimeStatus, isSelkiesDisabledByEnv, resolveCachedOrEnvSelkiesBinary, resolveSelkiesWheelSpec } from "./selkies-runtime.ts";
 import { buildSelkiesBasePath } from "./selkies-session.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
@@ -131,6 +131,7 @@ function toDeviceDto(
   session: ChromeCdpSession | undefined,
   leased: boolean,
   defaultBackend: ChromeStreamBackend,
+  pluginDataDir?: string,
 ): DeviceDTO {
   const activeBackend = session?.streamBackend ?? defaultBackend;
   const effectiveDsf = activeBackend === "selkies" ? 1 : record.deviceScaleFactor;
@@ -140,6 +141,7 @@ function toDeviceDto(
     ? { maxWidth: session.encodedWidth, maxHeight: session.encodedHeight }
     : computeScreencastSize(logicalWidth, logicalHeight, effectiveDsf);
   const liveViewPath = activeBackend === "selkies" ? `${buildSelkiesBasePath(record.id)}/` : undefined;
+  const runtimeStatus = activeBackend === "selkies" && pluginDataDir ? getSelkiesRuntimeStatus(pluginDataDir) : undefined;
   return {
     id: parseDeviceId(record.id),
     pluginId: PLUGIN_ID,
@@ -164,6 +166,8 @@ function toDeviceDto(
       headless: record.headless,
       streamBackend: activeBackend,
       ...(liveViewPath ? { liveViewPath } : {}),
+      ...(runtimeStatus && runtimeStatus.state !== "disabled" ? { liveViewState: runtimeStatus.state } : {}),
+      ...(runtimeStatus?.error ? { liveViewError: runtimeStatus.error } : {}),
       logicalWidth,
       logicalHeight,
       deviceScaleFactor: effectiveDsf,
@@ -190,6 +194,11 @@ export const createPlugin = async (
     process.platform === "linux" && !isSelkiesDisabledByEnv() && (process.env.ANYSCREENDIVE_SELKIES_BIN?.trim() || resolveSelkiesWheelSpec())
       ? "selkies"
       : "screencast";
+  if (defaultBackend === "selkies" && !resolveCachedOrEnvSelkiesBinary(ctx.dataDir)) {
+    void ensureSelkiesBinary({ dataDir: ctx.dataDir, logger: ctx.logger }).catch((err) => {
+      ctx.logger.warn(`Selkies background pre-warm failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
   const sessions = new Map<string, ChromeCdpSession>();
   const leases = new Map<string, { leaseId: string; expiresAtMs: number }>();
   const recordsById = new Map<string, BrowserInstanceRecord>();
@@ -268,7 +277,7 @@ export const createPlugin = async (
 
     async listDevices(): Promise<DeviceDTO[]> {
       cleanupExpiredLeases();
-      return [...recordsById.values()].map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id), defaultBackend));
+      return [...recordsById.values()].map((r) => toDeviceDto(r, sessions.get(r.id), leases.has(r.id), defaultBackend, ctx.dataDir));
     },
 
     async createDevice(rawConfig: Record<string, unknown>): Promise<DeviceDTO> {
@@ -313,7 +322,7 @@ export const createPlugin = async (
         formatUniqueBrowserName(profileMeta.profileName, existingNames);
       const record = await store.create(parsed.data, browserPath, profileMeta, resolvedName);
       recordsById.set(record.id, record);
-      return toDeviceDto(record, undefined, false, defaultBackend);
+      return toDeviceDto(record, undefined, false, defaultBackend, ctx.dataDir);
     },
 
     async listProfiles(): Promise<OspListProfilesResponse> {
@@ -419,6 +428,13 @@ export const createPlugin = async (
         sink.close(1001, "aborted");
         throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Stream startup aborted" });
       }
+      if (defaultBackend === "selkies" && getSelkiesRuntimeStatus(ctx.dataDir).state === "preparing") {
+        throw new OspPluginError({
+          status: 503,
+          errorCode: "SERVICE_UNAVAILABLE",
+          message: "Remote browser runtime is preparing",
+        });
+      }
       const session = getOrCreateSession(deviceId);
       const { unsubscribe, ready } = session.subscribe(
         {
@@ -509,6 +525,13 @@ export const createPlugin = async (
 
     async ensureLiveViewEndpoint(deviceId: string): Promise<ChromeLiveViewEndpoint | null> {
       if (!recordsById.has(deviceId)) return null;
+      if (defaultBackend === "selkies" && getSelkiesRuntimeStatus(ctx.dataDir).state === "preparing") {
+        throw new OspPluginError({
+          status: 503,
+          errorCode: "SERVICE_UNAVAILABLE",
+          message: "Remote browser runtime is preparing",
+        });
+      }
       const session = getOrCreateSession(deviceId);
       await session.ensureStarted(60_000);
       if (session.streamBackend !== "selkies" || session.selkiesPort <= 0) return null;

@@ -120,6 +120,8 @@ export const en = {
   viewport: {
     connecting: "Connecting live stream…",
     waitingFirstFrame: "Waiting for first frame",
+    preparingRuntimeTitle: "Preparing remote display",
+    preparingRuntimeDesc: "Downloading the lightweight display engine on first run. It will connect automatically.",
     connected: "Connected",
     live: "Live",
     disconnected: "Disconnected",

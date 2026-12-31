@@ -92,7 +92,25 @@ export function registerChromeSelkiesProxy(app: Hono, deps: ChromeSelkiesProxyDe
     const subPath = sanitizeSubPath(afterPrefix);
     if (!subPath) return jsonError(c, 400, CORE_ERROR_CODES.BAD_REQUEST, "Invalid Selkies proxy path");
 
-    const ep = await deps.ensureEndpoint(deviceId).catch(() => null);
+    let ep: ChromeLiveViewEndpointInfo | null = null;
+    try {
+      ep = await deps.ensureEndpoint(deviceId);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 503) {
+        return c.json(
+          {
+            ok: false,
+            errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
+            error: err instanceof Error ? err.message : "Remote browser runtime is preparing",
+            preparing: true,
+          },
+          503,
+          { "Retry-After": "2" },
+        );
+      }
+      return jsonError(c, 502, CORE_ERROR_CODES.SERVICE_UNAVAILABLE, `Selkies live view failed for '${deviceId}'`);
+    }
     if (!ep || ep.port <= 0) {
       return jsonError(c, 404, CORE_ERROR_CODES.NOT_FOUND, `Selkies live view unavailable for '${deviceId}'`);
     }

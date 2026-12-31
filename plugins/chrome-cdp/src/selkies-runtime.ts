@@ -34,10 +34,28 @@ export interface SelkiesLogger {
 
 const DEFAULT_PYPI_INDICES = [
   "https://pypi.org/simple/selkies/",
+  "https://mirrors.ustc.edu.cn/pypi/simple/selkies/",
   "https://pypi.tuna.tsinghua.edu.cn/simple/selkies/",
 ] as const;
 
+export type SelkiesRuntimeState = "ready" | "preparing" | "unavailable" | "disabled";
+
 const inflightInstalls = new Map<string, Promise<string>>();
+const lastInstallErrors = new Map<string, string>();
+
+export function getSelkiesRuntimeStatus(
+  dataDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): { readonly state: SelkiesRuntimeState; readonly error?: string } {
+  if (platform !== "linux" || isSelkiesDisabledByEnv(env)) return { state: "disabled" };
+  if (resolveCachedOrEnvSelkiesBinary(dataDir, env, platform)) return { state: "ready" };
+  const cacheDir = getSelkiesCacheDir(dataDir);
+  if (inflightInstalls.has(cacheDir)) return { state: "preparing" };
+  const err = lastInstallErrors.get(cacheDir);
+  if (err) return { state: "unavailable", error: err };
+  return { state: "unavailable" };
+}
 
 export function getSelkiesCacheDir(dataDir: string): string {
   return path.join(dataDir, "runtimes", `selkies-${SELKIES_VERSION}`);
@@ -200,7 +218,7 @@ async function downloadWheel(spec: SelkiesWheelSpec, destPath: string, env: Node
   for (const indexUrl of buildIndexCandidates(env)) {
     try {
       const indexRes = await fetch(indexUrl, {
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(6_000)]) : AbortSignal.timeout(6_000),
       });
       if (!indexRes.ok) {
         errors.push(`${indexUrl}: HTTP ${indexRes.status}`);
@@ -252,13 +270,18 @@ export async function ensureSelkiesBinary(opts: {
 
   const task = (async () => {
     const tmpWheel = `${cacheDir}.download-${process.pid}-${Date.now()}.whl`;
+    lastInstallErrors.delete(cacheDir);
     try {
       opts.logger?.info(`Downloading Selkies ${SELKIES_VERSION} (${spec.filenameTag}) into ${cacheDir}...`);
       await fs.mkdir(path.dirname(cacheDir), { recursive: true });
       await downloadWheel(spec, tmpWheel, env, opts.signal);
       const binPath = await extractSelkiesWheel(tmpWheel, cacheDir, spec.sha256);
+      lastInstallErrors.delete(cacheDir);
       opts.logger?.info(`Installed Selkies ${SELKIES_VERSION} runtime at ${binPath}`);
       return binPath;
+    } catch (err) {
+      lastInstallErrors.set(cacheDir, err instanceof Error ? err.message : String(err));
+      throw err;
     } finally {
       await fs.rm(tmpWheel, { force: true }).catch(() => {});
       inflightInstalls.delete(cacheDir);

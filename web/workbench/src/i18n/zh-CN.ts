@@ -120,6 +120,8 @@ export const zhCN = {
   viewport: {
     connecting: "正在连接实时视频流…",
     waitingFirstFrame: "等待首帧",
+    preparingRuntimeTitle: "正在准备远程画面组件",
+    preparingRuntimeDesc: "首次运行需下载轻量渲染引擎，完成后将自动连接。",
     connected: "已连接",
     live: "实时",
     disconnected: "已断开",

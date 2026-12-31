@@ -79,6 +79,42 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
     typeof p.device.meta?.liveViewPath === "string" && p.device.meta.liveViewPath.trim()
       ? p.device.meta.liveViewPath.trim()
       : null;
+  const metaLiveState = typeof p.device.meta?.liveViewState === "string" ? p.device.meta.liveViewState : null;
+  const [livePreparing, setLivePreparing] = useState(metaLiveState === "preparing");
+  const [iframeEpoch, setIframeEpoch] = useState(0);
+
+  useEffect(() => {
+    setLivePreparing(metaLiveState === "preparing");
+  }, [metaLiveState, liveViewPath]);
+
+  useEffect(() => {
+    if (!liveViewPath || !livePreparing) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const probe = async () => {
+      try {
+        const res = await fetch(liveViewPath, { credentials: "same-origin" });
+        if (cancelled) return;
+        if (res.ok) {
+          setLivePreparing(false);
+          setIframeEpoch((n) => n + 1);
+          return;
+        }
+        if (res.status !== 503) {
+          setLivePreparing(false);
+          return;
+        }
+      } catch {
+        // Retry cleanly on next tick while runtime finishes preparing.
+      }
+      if (!cancelled) timer = window.setTimeout(() => void probe(), 2_000);
+    };
+    timer = window.setTimeout(() => void probe(), 800);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [liveViewPath, livePreparing]);
 
   useEffect(() => {
     if (!liveViewPath) {
@@ -207,13 +243,16 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const supportsResize = p.device.capabilities.inputs.includes("resize");
   const connected = liveViewPath ? liveConnected : tel.connected;
   const trimmedUrl = (p.currentUrl || "").trim();
-  const isBlank = connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl === "about:blank";
-  const statusColor = connected ? "var(--wb-green)" : "var(--wb-orange)";
-  const statusLabel = !connected
-    ? t("viewport.connecting", "Connecting")
-    : p.isAIActive
-      ? t("devices.stateLeased", "In use")
-      : t("devices.stateAvailable", "Available");
+  const isBlank =
+    !livePreparing && !isNavLoading && connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl === "about:blank";
+  const statusColor = livePreparing ? "var(--wb-accent)" : connected ? "var(--wb-green)" : "var(--wb-orange)";
+  const statusLabel = livePreparing
+    ? t("viewport.preparingRuntimeTitle", "Preparing remote display")
+    : !connected
+      ? t("viewport.connecting", "Connecting")
+      : p.isAIActive
+        ? t("devices.stateLeased", "In use")
+        : t("devices.stateAvailable", "Available");
 
   const handleCapture = async () => {
     if (capturing) return;
@@ -352,7 +391,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             } focus-within:border-wb-accent focus-within:ring-2 focus-within:ring-wb-accent/20 transition-colors duration-150`}
           >
             <span className="inline-flex items-center shrink-0 text-wb-muted" aria-hidden="true">
-              {!connected ? (
+              {!connected && !livePreparing ? (
                 <WifiOff size={11} className="text-wb-orange" />
               ) : displayedUrl.startsWith("https://") ? (
                 <Lock size={10.5} className="text-wb-green" />
@@ -371,10 +410,12 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               spellCheck={false}
             />
             {liveViewPath ? (
-              <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
-                <span className={`w-[5.5px] h-[5.5px] rounded-full ${liveConnected ? "bg-wb-green" : "bg-wb-orange"}`} />
-                <span>{liveConnected ? t("viewport.live", "Live") : t("viewport.connecting", "Connecting")}</span>
-              </span>
+              livePreparing ? null : (
+                <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+                  <span className={`w-[5.5px] h-[5.5px] rounded-full ${liveConnected ? "bg-wb-green" : "bg-wb-orange"}`} />
+                  <span>{liveConnected ? t("viewport.live", "Live") : t("viewport.connecting", "Connecting")}</span>
+                </span>
+              )
             ) : tel.decodedFrames > 0 || connected ? (
               <span className="inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
                 <span className={`w-[5.5px] h-[5.5px] rounded-full ${tel.decodedFrames > 0 ? "bg-wb-green" : "bg-wb-orange"}`} />
@@ -429,15 +470,41 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           }}
         >
           {liveViewPath ? (
-            <>
-              <iframe
-                src={liveViewPath}
-                title={p.device.name}
-                allow="clipboard-read; clipboard-write"
-                className="block w-full h-full border-0 bg-wb-card"
-              />
-              <VisualCueOverlay cues={cues} />
-            </>
+            livePreparing ? (
+              <div
+                className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 p-6 text-center text-wb-text transition-opacity duration-200"
+                style={{
+                  background: "var(--wb-glass-bg)",
+                  backdropFilter: "var(--wb-glass-filter)",
+                  WebkitBackdropFilter: "var(--wb-glass-filter)",
+                  borderTop: "1px solid var(--wb-glass-rim-top)",
+                }}
+                role="status"
+                aria-live="polite"
+              >
+                <span className="w-8 h-8 rounded-full border-2 border-wb-accent/20 border-t-wb-accent wb-hud-orbit" />
+                <div className="text-[14px] font-semibold tracking-[-0.015em]">
+                  {t("viewport.preparingRuntimeTitle", "Preparing remote display")}
+                </div>
+                <div className="text-[12px] max-w-[320px] leading-relaxed text-wb-muted">
+                  {t(
+                    "viewport.preparingRuntimeDesc",
+                    "Downloading the lightweight display engine on first run. It will connect automatically.",
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                <iframe
+                  key={iframeEpoch}
+                  src={liveViewPath}
+                  title={p.device.name}
+                  allow="clipboard-read; clipboard-write"
+                  className="block w-full h-full border-0 bg-wb-card"
+                />
+                <VisualCueOverlay cues={cues} />
+              </>
+            )
           ) : (
             <LiveViewportCanvas
               device={p.device}

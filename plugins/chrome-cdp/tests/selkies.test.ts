@@ -7,6 +7,7 @@ import {
   SELKIES_VERSION,
   SELKIES_WHEELS,
   extractSelkiesWheel,
+  getSelkiesRuntimeStatus,
   parsePyPiWheelUrl,
   resolveSelkiesWheelSpec,
 } from "../src/selkies-runtime.ts";
@@ -29,6 +30,8 @@ describe("Selkies runtime helpers and Wayland launch config", () => {
     const armUrl = parsePyPiWheelUrl(html, "https://pypi.org/simple/selkies/", SELKIES_WHEELS.arm64);
     assert.equal(armUrl, `https://pypi.org/packages/selkies-${SELKIES_VERSION}-cp312-cp312-manylinux_2_28_aarch64.whl`);
     assert.equal(resolveSelkiesWheelSpec("riscv64"), null);
+    assert.equal(getSelkiesRuntimeStatus("/tmp/asd-no-selkies", { ANYSCREENDIVE_CHROME_STREAM_BACKEND: "screencast" }, "linux").state, "disabled");
+    assert.equal(getSelkiesRuntimeStatus("/tmp/asd-no-selkies", {}, "darwin").state, "disabled");
 
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "asd-selkies-test-"));
     try {
