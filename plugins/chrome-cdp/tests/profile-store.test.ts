@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  BUILTIN_BLANK_PROFILE_ID,
   BrowserProfileStore,
   discoverHostChromeInstanceProfiles,
   formatUniqueBrowserName,
@@ -68,10 +69,38 @@ describe("BrowserProfileStore and host discovery", () => {
       const reloaded = await store.readImportedCookies(workId);
       assert.equal(reloaded[0]?.value, "v2");
 
-      await assert.rejects(() => store.deleteProfile("host:Default"), /Only imported/);
+      await assert.rejects(() => store.deleteProfile("host:Default"), /cannot be deleted/);
+      await assert.rejects(() => store.deleteProfile(BUILTIN_BLANK_PROFILE_ID), /cannot be deleted/);
       await store.deleteProfile(workId);
       const afterDel = await store.listProfiles();
       assert.equal(afterDel.profiles.filter((p) => p.source === "imported").length, 1);
+      assert.equal(afterDel.profiles.at(-1)?.id, BUILTIN_BLANK_PROFILE_ID);
+      assert.equal(afterDel.profiles.at(-1)?.source, "builtin");
+      assert.equal(afterDel.profiles.at(-1)?.editable, true);
+      assert.equal(afterDel.profiles.at(-1)?.deletable, false);
+      assert.ok(afterDel.profileConfigSchema?.properties.initialUrl);
+
+      // Update builtin:blank and verify override persistence across reload
+      const updatedBlank = await store.updateProfile(BUILTIN_BLANK_PROFILE_ID, {
+        name: "Clean 1440p",
+        defaultConfig: { initialUrl: "https://example.test/start", viewportWidth: 1440, viewportHeight: 900 },
+      });
+      assert.equal(updatedBlank.profile.name, "Clean 1440p");
+      assert.equal(updatedBlank.profile.defaultConfig?.viewportWidth, 1440);
+      const reloadedStore = new BrowserProfileStore(path.join(tmp, "profiles"));
+      const blankAfterReload = (await reloadedStore.listProfiles()).profiles.at(-1);
+      assert.equal(blankAfterReload?.name, "Clean 1440p");
+      assert.equal(blankAfterReload?.defaultConfig?.initialUrl, "https://example.test/start");
+      assert.equal(blankAfterReload?.defaultConfig?.viewportWidth, 1440);
+
+      // Update imported profile name + defaultConfig
+      const studioId = afterDel.profiles.find((p) => p.source === "imported")!.id;
+      const updatedStudio = await reloadedStore.updateProfile(studioId, {
+        name: "Studio Renamed",
+        defaultConfig: { initialUrl: "https://studio.example/home", viewportWidth: 1280 },
+      });
+      assert.equal(updatedStudio.profile.name, "Studio Renamed");
+      assert.equal(updatedStudio.profile.defaultConfig?.viewportWidth, 1280);
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

@@ -8,21 +8,44 @@ import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
 import {
+  InstanceConfigSchema,
   IsoTimestampUtcSchema,
   OSP_PROFILE_AVATAR_MAX_CHARS,
   OspPluginError,
   OspProfileAvatarDataUrlSchema,
   toIsoTimestampUtc,
+  type InstanceConfig,
   type OspImportProfilesResponse,
   type OspInstanceProfile,
   type OspListProfilesResponse,
   type OspProfileFieldOption,
   type OspProfileImportInput,
+  type OspUpdateProfileRequest,
+  type OspUpdateProfileResponse,
 } from "@anyscreendive/protocol";
+import { normalizeBrowserUrl } from "./browser-discovery.ts";
 import { dedupeAndNormalizeCookies, importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 
 export const MAX_AVATAR_FILE_BYTES = 96 * 1024;
+export const BUILTIN_BLANK_PROFILE_ID = "builtin:blank" as const;
 const SAFE_PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export const CHROME_PROFILE_CONFIG_SCHEMA: InstanceConfig = InstanceConfigSchema.parse({
+  type: "object",
+  properties: {
+    initialUrl: { type: "string", format: "uri", title: "Initial URL", default: "about:blank" },
+    viewportWidth: { type: "number", title: "Viewport Width", minimum: 320, maximum: 3840, default: 1920 },
+    viewportHeight: { type: "number", title: "Viewport Height", minimum: 240, maximum: 2160, default: 1080 },
+    browserPath: { type: "string", title: "Browser Executable Path", default: "" },
+  },
+});
+
+const DEFAULT_BLANK_CONFIG: Readonly<Record<string, unknown>> = {
+  initialUrl: "about:blank",
+  viewportWidth: 1920,
+  viewportHeight: 1080,
+  browserPath: "",
+};
 
 const StoredProfileSchema = z.object({
   id: z.string().min(1).max(160),
@@ -33,17 +56,56 @@ const StoredProfileSchema = z.object({
   directoryName: z.string().max(64).optional(),
   accountEmail: z.string().max(200).optional(),
   cookieCount: z.number().int().nonnegative(),
+  defaultConfig: z.record(z.unknown()).optional(),
   updatedAt: IsoTimestampUtcSchema,
 });
 type StoredProfileRecord = z.infer<typeof StoredProfileSchema>;
 const StoredProfilesListSchema = z.array(StoredProfileSchema);
 
+const ProfileOverrideSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  subtitle: z.string().max(240).optional(),
+  avatarDataUrl: OspProfileAvatarDataUrlSchema.optional(),
+  defaultConfig: z.record(z.unknown()).optional(),
+  updatedAt: IsoTimestampUtcSchema,
+});
+type ProfileOverrideRecord = z.infer<typeof ProfileOverrideSchema>;
+const ProfileOverridesMapSchema = z.record(ProfileOverrideSchema);
+
+function sanitizeDefaultConfig(raw: Record<string, unknown> | undefined, base?: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(base ?? {}) };
+  if (!raw) return out;
+  if (raw.initialUrl !== undefined) {
+    const val = String(raw.initialUrl ?? "").trim();
+    if (!val) out.initialUrl = "about:blank";
+    else {
+      try {
+        out.initialUrl = normalizeBrowserUrl(val) || "about:blank";
+      } catch (err) {
+        throw new OspPluginError({ status: 400, errorCode: "BAD_REQUEST", message: err instanceof Error ? err.message : "Invalid initialUrl" });
+      }
+    }
+  }
+  for (const [key, min, max] of [["viewportWidth", 320, 3840], ["viewportHeight", 240, 2160]] as const) {
+    if (raw[key] !== undefined && raw[key] !== "") {
+      const n = Number(raw[key]);
+      if (!Number.isInteger(n) || n < min || n > max) {
+        throw new OspPluginError({ status: 400, errorCode: "BAD_REQUEST", message: `${key} must be an integer between ${min} and ${max}` });
+      }
+      out[key] = n;
+    }
+  }
+  if (raw.browserPath !== undefined) out.browserPath = String(raw.browserPath ?? "").trim().slice(0, 1024);
+  return out;
+}
+
 export interface ResolvedProfileMeta {
   readonly profileId: string;
   readonly profileName: string;
   readonly profileAvatarDataUrl?: string;
-  readonly profileSource: "host" | "imported";
+  readonly profileSource: "builtin" | "host" | "imported";
   readonly profileUpdatedAt: string;
+  readonly defaultConfig?: Record<string, unknown>;
 }
 
 function detectImageMime(buf: Buffer): "image/png" | "image/jpeg" | "image/webp" | null {
@@ -113,7 +175,9 @@ function toImportedOspProfile(rec: StoredProfileRecord): OspInstanceProfile {
     ...(rec.subtitle ? { subtitle: rec.subtitle } : {}),
     ...(rec.avatarDataUrl ? { avatarDataUrl: rec.avatarDataUrl } : {}),
     source: "imported",
+    editable: true,
     deletable: true,
+    ...(rec.defaultConfig ? { defaultConfig: rec.defaultConfig } : {}),
     updatedAt: rec.updatedAt,
     meta: {
       cookieCount: rec.cookieCount,
@@ -187,6 +251,7 @@ export async function discoverHostChromeInstanceProfiles(opts?: {
         ...(buildSubtitle(accountEmail, hostLabel) ? { subtitle: buildSubtitle(accountEmail, hostLabel) } : {}),
         ...(avatarDataUrl ? { avatarDataUrl } : {}),
         source: "host",
+        editable: true,
         deletable: false,
         meta: {
           directoryName: dirName,
@@ -222,12 +287,14 @@ function stableProfileId(sourceHost: string, directoryName: string | undefined, 
 export class BrowserProfileStore {
   readonly profilesDir: string;
   readonly indexFilePath: string;
+  readonly overridesFilePath: string;
   private readonly queue = new PQueue({ concurrency: 1 });
   private readonly hostUserDataDirs?: readonly string[];
 
   constructor(profilesDir: string, opts: { hostUserDataDirs?: readonly string[] } = {}) {
     this.profilesDir = path.resolve(profilesDir);
     this.indexFilePath = path.join(this.profilesDir, "profiles.json");
+    this.overridesFilePath = path.join(this.profilesDir, "profile-overrides.json");
     this.hostUserDataDirs = opts.hostUserDataDirs;
   }
 
@@ -250,32 +317,94 @@ export class BrowserProfileStore {
     await writeFileAtomic(this.indexFilePath, JSON.stringify(records, null, 2), { encoding: "utf8", mode: 0o600 });
   }
 
+  private async readOverridesUnlocked(): Promise<Record<string, ProfileOverrideRecord>> {
+    try {
+      const raw = await fs.readFile(this.overridesFilePath, "utf8");
+      const parsed = ProfileOverridesMapSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private async writeOverridesUnlocked(map: Record<string, ProfileOverrideRecord>): Promise<void> {
+    await fs.mkdir(this.profilesDir, { recursive: true, mode: 0o700 });
+    await writeFileAtomic(this.overridesFilePath, JSON.stringify(map, null, 2), { encoding: "utf8", mode: 0o600 });
+  }
+
+  private buildBlankProfile(override?: ProfileOverrideRecord): OspInstanceProfile {
+    return {
+      id: BUILTIN_BLANK_PROFILE_ID,
+      name: override?.name ?? "Blank",
+      ...(override?.subtitle ? { subtitle: override.subtitle } : {}),
+      ...(override?.avatarDataUrl ? { avatarDataUrl: override.avatarDataUrl } : {}),
+      source: "builtin",
+      editable: true,
+      deletable: false,
+      defaultConfig: { ...DEFAULT_BLANK_CONFIG, ...(override?.defaultConfig ?? {}) },
+      ...(override?.updatedAt ? { updatedAt: override.updatedAt } : {}),
+    };
+  }
+
+  private applyHostOverride(prof: OspInstanceProfile, override?: ProfileOverrideRecord): OspInstanceProfile {
+    if (!override) return { ...prof, editable: true, deletable: false };
+    return {
+      ...prof,
+      name: override.name ?? prof.name,
+      ...(override.subtitle !== undefined ? { subtitle: override.subtitle } : {}),
+      ...(override.avatarDataUrl ? { avatarDataUrl: override.avatarDataUrl } : {}),
+      editable: true,
+      deletable: false,
+      ...(override.defaultConfig ? { defaultConfig: override.defaultConfig } : {}),
+      updatedAt: override.updatedAt,
+    };
+  }
+
   async listProfiles(fieldOptions?: Record<string, OspProfileFieldOption[]>): Promise<OspListProfilesResponse> {
-    const imported = await this.queue.add(() => this.readIndexUnlocked(), { throwOnTimeout: true });
-    const host = await discoverHostChromeInstanceProfiles({
+    const [imported, overrides] = await this.queue.add(
+      async () => [await this.readIndexUnlocked(), await this.readOverridesUnlocked()] as const,
+      { throwOnTimeout: true },
+    );
+    const hostRaw = await discoverHostChromeInstanceProfiles({
       ...(this.hostUserDataDirs ? { userDataDirs: this.hostUserDataDirs } : {}),
     });
+    const host = hostRaw.map((h) => this.applyHostOverride(h, overrides[h.id]));
+    const blank = this.buildBlankProfile(overrides[BUILTIN_BLANK_PROFILE_ID]);
     return {
-      profiles: [...imported.map(toImportedOspProfile), ...host],
+      profiles: [...imported.map(toImportedOspProfile), ...host, blank],
       ...(fieldOptions ? { fieldOptions } : {}),
+      profileConfigSchema: CHROME_PROFILE_CONFIG_SCHEMA,
     };
   }
 
   async getProfileMeta(profileId: string): Promise<ResolvedProfileMeta | null> {
-    const clean = profileId.trim();
-    if (!clean) return null;
+    const clean = profileId.trim() || BUILTIN_BLANK_PROFILE_ID;
+    const overrides = await this.queue.add(() => this.readOverridesUnlocked(), { throwOnTimeout: true });
+    if (clean === BUILTIN_BLANK_PROFILE_ID) {
+      const blank = this.buildBlankProfile(overrides[BUILTIN_BLANK_PROFILE_ID]);
+      return {
+        profileId: blank.id,
+        profileName: blank.name,
+        ...(blank.avatarDataUrl ? { profileAvatarDataUrl: blank.avatarDataUrl } : {}),
+        profileSource: "builtin",
+        profileUpdatedAt: blank.updatedAt ?? "builtin:v1",
+        defaultConfig: blank.defaultConfig,
+      };
+    }
     if (clean.startsWith("host:")) {
       const host = await discoverHostChromeInstanceProfiles({
         ...(this.hostUserDataDirs ? { userDataDirs: this.hostUserDataDirs } : {}),
       });
-      const hit = host.find((p) => p.id === clean);
-      if (!hit) return null;
+      const hitRaw = host.find((p) => p.id === clean);
+      if (!hitRaw) return null;
+      const hit = this.applyHostOverride(hitRaw, overrides[hitRaw.id]);
       return {
         profileId: hit.id,
         profileName: hit.name,
         ...(hit.avatarDataUrl ? { profileAvatarDataUrl: hit.avatarDataUrl } : {}),
         profileSource: "host",
         profileUpdatedAt: hit.updatedAt ?? `host:${hit.id}`,
+        ...(hit.defaultConfig ? { defaultConfig: hit.defaultConfig } : {}),
       };
     }
     const imported = await this.queue.add(() => this.readIndexUnlocked(), { throwOnTimeout: true });
@@ -287,6 +416,7 @@ export class BrowserProfileStore {
       ...(hit.avatarDataUrl ? { profileAvatarDataUrl: hit.avatarDataUrl } : {}),
       profileSource: "imported",
       profileUpdatedAt: hit.updatedAt,
+      ...(hit.defaultConfig ? { defaultConfig: hit.defaultConfig } : {}),
     };
   }
 
@@ -337,6 +467,7 @@ export class BrowserProfileStore {
           ...(directoryName ? { directoryName } : {}),
           ...(accountEmail ? { accountEmail } : {}),
           cookieCount: cookies.length,
+          ...(prev?.defaultConfig ? { defaultConfig: prev.defaultConfig } : {}),
           updatedAt: nowIso,
         };
         byId.set(id, nextRec);
@@ -350,13 +481,92 @@ export class BrowserProfileStore {
     return { ok: true, profiles: saved, importedCount, skippedCount };
   }
 
+  async updateProfile(profileId: string, patch: OspUpdateProfileRequest): Promise<OspUpdateProfileResponse> {
+    const clean = profileId.trim();
+    const nowIso = toIsoTimestampUtc(Date.now());
+    if (clean === BUILTIN_BLANK_PROFILE_ID || clean.startsWith("host:")) {
+      let hostBase: OspInstanceProfile | undefined;
+      if (clean.startsWith("host:")) {
+        const host = await discoverHostChromeInstanceProfiles({
+          ...(this.hostUserDataDirs ? { userDataDirs: this.hostUserDataDirs } : {}),
+        });
+        hostBase = host.find((p) => p.id === clean);
+        if (!hostBase) {
+          throw new OspPluginError({ status: 404, errorCode: "NOT_FOUND", message: `Profile '${clean}' not found` });
+        }
+      }
+      const profile = await this.queue.add(async () => {
+        const overrides = await this.readOverridesUnlocked();
+        const prev = overrides[clean];
+        const nextCfg =
+          patch.defaultConfig !== undefined
+            ? sanitizeDefaultConfig(
+                patch.defaultConfig,
+                clean === BUILTIN_BLANK_PROFILE_ID ? { ...DEFAULT_BLANK_CONFIG, ...(prev?.defaultConfig ?? {}) } : prev?.defaultConfig,
+              )
+            : prev?.defaultConfig;
+        const nextOv: ProfileOverrideRecord = {
+          ...(patch.name !== undefined ? { name: patch.name.trim() } : prev?.name ? { name: prev.name } : {}),
+          ...(patch.subtitle !== undefined ? { subtitle: patch.subtitle } : prev?.subtitle ? { subtitle: prev.subtitle } : {}),
+          ...(patch.avatarDataUrl === null
+            ? {}
+            : patch.avatarDataUrl !== undefined
+              ? { avatarDataUrl: patch.avatarDataUrl }
+              : prev?.avatarDataUrl
+                ? { avatarDataUrl: prev.avatarDataUrl }
+                : {}),
+          ...(nextCfg ? { defaultConfig: nextCfg } : {}),
+          updatedAt: nowIso,
+        };
+        overrides[clean] = nextOv;
+        await this.writeOverridesUnlocked(overrides);
+        return clean === BUILTIN_BLANK_PROFILE_ID ? this.buildBlankProfile(nextOv) : this.applyHostOverride(hostBase!, nextOv);
+      }, { throwOnTimeout: true });
+      return { ok: true, profile };
+    }
+
+    const updated = await this.queue.add(async () => {
+      const current = await this.readIndexUnlocked();
+      const idx = current.findIndex((r) => r.id === clean);
+      if (idx < 0) return null;
+      const prev = current[idx]!;
+      const nextCfg =
+        patch.defaultConfig !== undefined ? sanitizeDefaultConfig(patch.defaultConfig, prev.defaultConfig) : prev.defaultConfig;
+      const nextRec: StoredProfileRecord = {
+        ...prev,
+        name: patch.name !== undefined ? patch.name.trim() : prev.name,
+        ...(patch.subtitle !== undefined ? { subtitle: patch.subtitle } : prev.subtitle ? { subtitle: prev.subtitle } : {}),
+        avatarDataUrl:
+          patch.avatarDataUrl === null ? undefined : patch.avatarDataUrl !== undefined ? patch.avatarDataUrl : prev.avatarDataUrl,
+        ...(nextCfg ? { defaultConfig: nextCfg } : {}),
+        updatedAt: nowIso,
+      };
+      const nextList = [...current];
+      nextList[idx] = nextRec;
+      await this.writeIndexUnlocked(nextList);
+      return toImportedOspProfile(nextRec);
+    }, { throwOnTimeout: true });
+
+    if (!updated) {
+      throw new OspPluginError({ status: 404, errorCode: "NOT_FOUND", message: `Profile '${clean}' not found` });
+    }
+    return { ok: true, profile: updated };
+  }
+
   async deleteProfile(profileId: string): Promise<void> {
     const clean = profileId.trim();
-    if (!clean || clean.startsWith("host:") || !SAFE_PROFILE_ID_RE.test(clean) || clean.includes("..")) {
+    if (clean === BUILTIN_BLANK_PROFILE_ID || clean.startsWith("builtin:") || clean.startsWith("host:")) {
+      throw new OspPluginError({
+        status: 400,
+        errorCode: "PROFILE_NOT_DELETABLE",
+        message: "Built-in and host profiles cannot be deleted",
+      });
+    }
+    if (!clean || !SAFE_PROFILE_ID_RE.test(clean) || clean.includes("..")) {
       throw new OspPluginError({
         status: 400,
         errorCode: "BAD_REQUEST",
-        message: "Only imported profiles can be deleted",
+        message: "Invalid profileId",
       });
     }
     let removed = false;

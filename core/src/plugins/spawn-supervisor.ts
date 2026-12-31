@@ -24,6 +24,8 @@ import {
   type OspListProfilesResponse,
   type OspManifest,
   type OspProfileImportInput,
+  type OspUpdateProfileRequest,
+  type OspUpdateProfileResponse,
   type OspStreamSession,
   type OspStreamSink,
   type PluginId,
@@ -349,6 +351,13 @@ export class SpawnSupervisor implements DeviceDriverPort {
   }
   async deleteProfile(profileId: string, options?: OspCallOptions): Promise<void> {
     return this.requireAdapter().deleteProfile(profileId, options);
+  }
+  async updateProfile(
+    profileId: string,
+    patch: OspUpdateProfileRequest,
+    options?: OspCallOptions,
+  ): Promise<OspUpdateProfileResponse> {
+    return this.requireAdapter().updateProfile(profileId, patch, options);
   }
   async sendInput(
     deviceId: DeviceId,

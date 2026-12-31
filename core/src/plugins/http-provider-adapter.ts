@@ -15,6 +15,7 @@ import {
   OspInstanceSchemaResponseSchema,
   OspListProfilesResponseSchema,
   OspManifestSchema,
+  OspUpdateProfileResponseSchema,
   ToolCallResponseSchema,
   ToolProgressEventSchema,
   decodeFrameHeader,
@@ -34,6 +35,8 @@ import {
   type OspManifest,
   type OspProfileImportInput,
   type OspStreamSession,
+  type OspUpdateProfileRequest,
+  type OspUpdateProfileResponse,
   type OspStreamSink,
   type PluginId,
   type ToolCallRequest,
@@ -339,6 +342,20 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       undefined,
       options,
     );
+  }
+
+  async updateProfile(
+    profileId: string,
+    patch: OspUpdateProfileRequest,
+    options?: OspCallOptions,
+  ): Promise<OspUpdateProfileResponse> {
+    const raw = await this.requestJson(
+      "PATCH",
+      `profiles/${encodeURIComponent(profileId)}`,
+      patch,
+      options,
+    );
+    return OspUpdateProfileResponseSchema.parse(raw);
   }
 
   async sendInput(

@@ -129,7 +129,7 @@ export interface BrowserInstanceRecord {
   readonly profileId?: string;
   readonly profileName?: string;
   readonly profileAvatarDataUrl?: string;
-  readonly profileSource?: "host" | "imported";
+  readonly profileSource?: "builtin" | "host" | "imported";
   readonly profileUpdatedAt?: string;
 }
 
@@ -388,7 +388,7 @@ const StoredInstancesSchema = z.array(
     profileId: z.string().optional(),
     profileName: z.string().optional(),
     profileAvatarDataUrl: z.string().optional(),
-    profileSource: z.enum(["host", "imported"]).optional(),
+    profileSource: z.enum(["builtin", "host", "imported"]).optional(),
     profileUpdatedAt: z.string().optional(),
   }),
 );
@@ -470,7 +470,7 @@ export class BrowserInstanceStore {
       readonly profileId: string;
       readonly profileName: string;
       readonly profileAvatarDataUrl?: string;
-      readonly profileSource: "host" | "imported";
+      readonly profileSource: "builtin" | "host" | "imported";
       readonly profileUpdatedAt: string;
     },
     resolvedName?: string,

@@ -27,6 +27,8 @@ import {
   OspListProfilesResponseSchema,
   OspManifestSchema,
   OspPluginError,
+  OspUpdateProfileRequestSchema,
+  OspUpdateProfileResponseSchema,
   PluginRegisterRequestSchema,
   SessionIdSchema,
   SkydiveBackendSchema,
@@ -479,4 +481,23 @@ test("OSP instance-profiles schemas validate avatars, payloads, and reject SVG o
     OspImportProfilesResponseSchema.parse({ ok: true, profiles: [prof], importedCount: 1, skippedCount: 0 }).importedCount,
     1,
   );
+  const blank = OspInstanceProfileSchema.parse({
+    id: "builtin:blank",
+    name: "Blank",
+    source: "builtin",
+    editable: true,
+    deletable: false,
+    defaultConfig: { initialUrl: "about:blank", viewportWidth: 1920, viewportHeight: 1080 },
+  });
+  assert.equal(blank.source, "builtin");
+  assert.equal(
+    OspListProfilesResponseSchema.parse({
+      profiles: [prof, blank],
+      profileConfigSchema: { type: "object", properties: { initialUrl: { type: "string" } } },
+    }).profileConfigSchema?.type,
+    "object",
+  );
+  const patch = OspUpdateProfileRequestSchema.parse({ name: "My Blank", avatarDataUrl: null, defaultConfig: { viewportWidth: 1440 } });
+  assert.equal(patch.avatarDataUrl, null);
+  assert.equal(OspUpdateProfileResponseSchema.parse({ ok: true, profile: { ...blank, name: "My Blank" } }).profile.name, "My Blank");
 });

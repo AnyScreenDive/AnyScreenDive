@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   CORE_ERROR_CODES,
   OspProfileImportInputSchema,
+  OspUpdateProfileRequestSchema,
   type OspProfileImportInput,
 } from "@anyscreendive/protocol";
 import type { PluginRegistry } from "../plugins/registry.ts";
@@ -104,6 +105,7 @@ export function registerPluginProfileRoutes(app: Hono, deps: PluginProfileRoutes
       isRemote: deps.isRemoteMode(),
       profiles: res.profiles,
       ...(res.fieldOptions ? { fieldOptions: res.fieldOptions } : {}),
+      ...(res.profileConfigSchema ? { profileConfigSchema: res.profileConfigSchema } : {}),
     });
   });
 
@@ -112,6 +114,17 @@ export function registerPluginProfileRoutes(app: Hono, deps: PluginProfileRoutes
     const { sourceHost, inputs } = toImportInputs(await readBoundedJson(c.req.raw));
     const res = await deps.pluginRegistry.importPluginProfiles(pluginId, inputs);
     return c.json({ ...res, sourceHost });
+  });
+
+  app.patch("/api/v1/plugins/:pluginId/profiles/:profileId", async (c) => {
+    const pluginId = c.req.param("pluginId");
+    const profileId = c.req.param("profileId");
+    const parsed = OspUpdateProfileRequestSchema.safeParse(await readBoundedJson(c.req.raw, 256 * 1024));
+    if (!parsed.success) {
+      return jsonError(c, 400, CORE_ERROR_CODES.BAD_REQUEST, "Invalid profile update payload");
+    }
+    const res = await deps.pluginRegistry.updatePluginProfile(pluginId, profileId, parsed.data);
+    return c.json(res);
   });
 
   app.delete("/api/v1/plugins/:pluginId/profiles/:profileId", async (c) => {

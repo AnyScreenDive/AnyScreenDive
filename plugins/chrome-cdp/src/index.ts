@@ -28,6 +28,8 @@ import {
   type OspProfileImportInput,
   type OspStreamSession,
   type OspStreamSink,
+  type OspUpdateProfileRequest,
+  type OspUpdateProfileResponse,
   type ToolCallRequest,
   type ToolCallResponse,
   type ToolkitSpec,
@@ -46,6 +48,7 @@ import { probeX11H264Support, type ChromeStreamBackend } from "./h264-x11-stream
 import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
 import { withCdpTimeout } from "./process-safety.ts";
 import {
+  BUILTIN_BLANK_PROFILE_ID,
   BrowserProfileStore,
   formatUniqueBrowserName,
   syncProfileCookiesIfNeeded,
@@ -79,7 +82,9 @@ export { clampViewportSize, computeScreencastSize, mapBinaryKeycodeToEvent, mapD
 export { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 export { dedupeAndNormalizeCookies, type CdpCookieInput } from "./cookie-import.ts";
 export {
+  BUILTIN_BLANK_PROFILE_ID,
   BrowserProfileStore,
+  CHROME_PROFILE_CONFIG_SCHEMA,
   discoverHostChromeInstanceProfiles,
   formatUniqueBrowserName,
   readAvatarDataUrl,
@@ -210,24 +215,25 @@ export const createPlugin = async (
         if (cur) recordsById.set(record.id, { ...cur, viewportWidth, viewportHeight });
       },
       onTargetSwitch: options.onTargetSwitch ? (event) => options.onTargetSwitch!(record.id, event) : undefined,
-      beforeInitialNavigate: record.profileId
-        ? async (client) => {
-            await syncProfileCookiesIfNeeded({
-              client,
-              userDataDirPath: record.userDataDirPath,
-              profileId: record.profileId!,
-              profileUpdatedAt: record.profileUpdatedAt ?? "v1",
-              logger: ctx.logger,
-              loadCookies: async () => {
-                if (record.profileId!.startsWith("host:")) {
-                  const dirName = record.profileId!.slice("host:".length);
-                  return options.extractHostProfileCookies ? options.extractHostProfileCookies(dirName) : [];
-                }
-                return profileStore.readImportedCookies(record.profileId!);
-              },
-            });
-          }
-        : undefined,
+      beforeInitialNavigate:
+        record.profileId && record.profileSource !== "builtin"
+          ? async (client) => {
+              await syncProfileCookiesIfNeeded({
+                client,
+                userDataDirPath: record.userDataDirPath,
+                profileId: record.profileId!,
+                profileUpdatedAt: record.profileUpdatedAt ?? "v1",
+                logger: ctx.logger,
+                loadCookies: async () => {
+                  if (record.profileId!.startsWith("host:")) {
+                    const dirName = record.profileId!.slice("host:".length);
+                    return options.extractHostProfileCookies ? options.extractHostProfileCookies(dirName) : [];
+                  }
+                  return profileStore.readImportedCookies(record.profileId!);
+                },
+              });
+            }
+          : undefined,
       readRuntime: () => store.readRuntime(record.id),
       writeRuntime: (rt) => store.writeRuntime(record.id, rt),
     });
@@ -251,7 +257,27 @@ export const createPlugin = async (
     },
 
     async createDevice(rawConfig: Record<string, unknown>): Promise<DeviceDTO> {
-      const parsed = BrowserInstanceConfigSchema.safeParse(rawConfig);
+      const requestedProfileId = typeof rawConfig.profileId === "string" && rawConfig.profileId.trim()
+        ? rawConfig.profileId.trim()
+        : BUILTIN_BLANK_PROFILE_ID;
+      const profileMeta = await profileStore.getProfileMeta(requestedProfileId);
+      if (!profileMeta) {
+        throw new OspPluginError({
+          status: 404,
+          errorCode: "NOT_FOUND",
+          message: `Unknown Chrome profile: ${requestedProfileId}`,
+        });
+      }
+      const mergedConfig: Record<string, unknown> = { ...(profileMeta.defaultConfig ?? {}) };
+      if (mergedConfig.browserPath === "") delete mergedConfig.browserPath;
+      for (const [k, v] of Object.entries(rawConfig)) {
+        if (v !== undefined && v !== null && !(k === "browserPath" && v === "")) {
+          mergedConfig[k] = v;
+        }
+      }
+      mergedConfig.profileId = profileMeta.profileId;
+
+      const parsed = BrowserInstanceConfigSchema.safeParse(mergedConfig);
       if (!parsed.success) {
         const fieldErrors: Record<string, string> = {};
         for (const issue of parsed.error.issues) {
@@ -266,20 +292,11 @@ export const createPlugin = async (
         });
       }
       const browserPath = await resolveBrowserExecutable(parsed.data.browserPath);
-      const profileId = parsed.data.profileId?.trim();
-      const profileMeta = profileId ? await profileStore.getProfileMeta(profileId) : null;
-      if (profileId && !profileMeta) {
-        throw new OspPluginError({
-          status: 404,
-          errorCode: "NOT_FOUND",
-          message: `Unknown Chrome profile: ${profileId}`,
-        });
-      }
       const existingNames = [...recordsById.values()].map((r) => r.name);
       const resolvedName =
         parsed.data.name?.trim() ||
-        (profileMeta ? formatUniqueBrowserName(profileMeta.profileName, existingNames) : "Chrome");
-      const record = await store.create(parsed.data, browserPath, profileMeta ?? undefined, resolvedName);
+        formatUniqueBrowserName(profileMeta.profileName, existingNames);
+      const record = await store.create(parsed.data, browserPath, profileMeta, resolvedName);
       recordsById.set(record.id, record);
       return toDeviceDto(record, undefined, false, defaultBackend);
     },
@@ -296,6 +313,10 @@ export const createPlugin = async (
 
     async importProfiles(profiles: readonly OspProfileImportInput[]): Promise<OspImportProfilesResponse> {
       return profileStore.importProfiles(profiles);
+    },
+
+    async updateProfile(profileId: string, patch: OspUpdateProfileRequest): Promise<OspUpdateProfileResponse> {
+      return profileStore.updateProfile(profileId, patch);
     },
 
     async deleteProfile(profileId: string): Promise<void> {

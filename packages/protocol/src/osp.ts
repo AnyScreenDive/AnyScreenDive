@@ -731,8 +731,10 @@ export const OspInstanceProfileSchema = z.object({
   name: z.string().min(1).max(120),
   subtitle: z.string().max(240).optional(),
   avatarDataUrl: OspProfileAvatarDataUrlSchema.optional(),
-  source: z.enum(["host", "imported"]),
+  source: z.enum(["builtin", "host", "imported"]),
+  editable: z.boolean().optional(),
   deletable: z.boolean().optional(),
+  defaultConfig: z.record(z.unknown()).optional(),
   updatedAt: IsoTimestampUtcSchema.optional(),
   meta: z.record(z.unknown()).optional(),
 });
@@ -748,8 +750,23 @@ export type OspProfileFieldOption = z.infer<typeof OspProfileFieldOptionSchema>;
 export const OspListProfilesResponseSchema = z.object({
   profiles: z.array(OspInstanceProfileSchema),
   fieldOptions: z.record(z.array(OspProfileFieldOptionSchema)).optional(),
+  profileConfigSchema: InstanceConfigSchema.optional(),
 });
 export type OspListProfilesResponse = z.infer<typeof OspListProfilesResponseSchema>;
+
+export const OspUpdateProfileRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  subtitle: z.string().max(240).optional(),
+  avatarDataUrl: z.union([OspProfileAvatarDataUrlSchema, z.null()]).optional(),
+  defaultConfig: z.record(z.unknown()).optional(),
+});
+export type OspUpdateProfileRequest = z.infer<typeof OspUpdateProfileRequestSchema>;
+
+export const OspUpdateProfileResponseSchema = z.object({
+  ok: z.literal(true),
+  profile: OspInstanceProfileSchema,
+});
+export type OspUpdateProfileResponse = z.infer<typeof OspUpdateProfileResponseSchema>;
 
 export const OspProfileImportInputSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -791,6 +808,11 @@ export interface OspDevicePlugin {
     profiles: readonly OspProfileImportInput[],
     options?: OspCallOptions,
   ): Promise<OspImportProfilesResponse>;
+  updateProfile?(
+    profileId: string,
+    patch: OspUpdateProfileRequest,
+    options?: OspCallOptions,
+  ): Promise<OspUpdateProfileResponse>;
   deleteProfile?(profileId: string, options?: OspCallOptions): Promise<void>;
   sendInput(
     deviceId: DeviceId,

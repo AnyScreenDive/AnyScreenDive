@@ -16,6 +16,8 @@ import {
   type OspListProfilesResponse,
   type OspManifest,
   type OspProfileImportInput,
+  type OspUpdateProfileRequest,
+  type OspUpdateProfileResponse,
   type OspStreamSession,
   type OspStreamSink,
   type ToolCallRequest,
@@ -604,6 +606,19 @@ export function withDriverResilience(
             CORE_ERROR_CODES.PLUGIN_TIMEOUT,
             `deleteProfile(${inner.pluginId}:${profileId})`,
             (signal) => inner.deleteProfile!(profileId, { signal, timeoutMs }),
+          );
+        }
+      : undefined,
+
+    updateProfile: inner.updateProfile
+      ? (profileId: string, patch: OspUpdateProfileRequest, options?: OspCallOptions): Promise<OspUpdateProfileResponse> => {
+          const timeoutMs = options?.timeoutMs ?? deleteDeviceTimeoutMs;
+          return runTimed(
+            timeoutMs,
+            options?.signal,
+            CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            `updateProfile(${inner.pluginId}:${profileId})`,
+            (signal) => inner.updateProfile!(profileId, patch, { signal, timeoutMs }),
           );
         }
       : undefined,

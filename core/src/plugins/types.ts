@@ -22,6 +22,8 @@ import {
   type OspProfileFieldOption,
   type OspProfileImportInput,
   type OspStreamSession,
+  type OspUpdateProfileRequest,
+  type OspUpdateProfileResponse,
   type OspStreamSink,
   type PluginId,
   type ToolCallRequest,
@@ -50,6 +52,8 @@ export type {
   OspProfileFieldOption,
   OspProfileImportInput,
   OspStreamSession,
+  OspUpdateProfileRequest,
+  OspUpdateProfileResponse,
   OspStreamSink,
   PluginId,
   ToolCallRequest,
@@ -81,6 +85,11 @@ export interface DeviceDriverPort {
     profiles: readonly OspProfileImportInput[],
     options?: OspCallOptions,
   ): Promise<OspImportProfilesResponse>;
+  updateProfile?(
+    profileId: string,
+    patch: OspUpdateProfileRequest,
+    options?: OspCallOptions,
+  ): Promise<OspUpdateProfileResponse>;
   deleteProfile?(profileId: string, options?: OspCallOptions): Promise<void>;
   sendInput(
     deviceId: DeviceId,

@@ -134,6 +134,16 @@ test("HttpOspPluginAdapter maps listProfiles, importProfiles, and deleteProfile 
       );
       return;
     }
+    if (req.method === "PATCH" && req.url === "/profiles/imp-2") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          profile: { id: "imp-2", name: "studio-v2", source: "imported", editable: true, deletable: true },
+        }),
+      );
+      return;
+    }
     if (req.method === "DELETE" && req.url === "/profiles/imp-2") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
@@ -155,8 +165,10 @@ test("HttpOspPluginAdapter maps listProfiles, importProfiles, and deleteProfile 
     assert.equal(list.fieldOptions?.browserPath?.[0]?.value, "/usr/bin/chrome");
     const imp = await adapter.importProfiles([{ name: "studio", cookies: [{ name: "a", value: "1", domain: ".example.test" }] }]);
     assert.equal(imp.importedCount, 3);
+    const patched = await adapter.updateProfile("imp-2", { name: "studio-v2", defaultConfig: { viewportWidth: 1440 } });
+    assert.equal(patched.profile.name, "studio-v2");
     await adapter.deleteProfile("imp-2");
-    assert.deepEqual(seen, ["GET /profiles", "POST /profiles/import", "DELETE /profiles/imp-2"]);
+    assert.deepEqual(seen, ["GET /profiles", "POST /profiles/import", "PATCH /profiles/imp-2", "DELETE /profiles/imp-2"]);
   } finally {
     await adapter.stop();
     server.close();

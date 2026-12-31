@@ -21,6 +21,8 @@ import {
   type OspManifest,
   type OspProfileImportInput,
   type OspSkillInline,
+  type OspUpdateProfileRequest,
+  type OspUpdateProfileResponse,
   type PluginFileManifest,
   type PluginId,
 } from "@anyscreendive/protocol";
@@ -70,6 +72,7 @@ export interface PluginExtensionRegistry {
   getInstanceSchema(pluginId: string): Promise<InstanceConfig | null>;
   listPluginProfiles(pluginId: string): Promise<OspListProfilesResponse>;
   importPluginProfiles(pluginId: string, profiles: readonly OspProfileImportInput[]): Promise<OspImportProfilesResponse>;
+  updatePluginProfile(pluginId: string, profileId: string, patch: OspUpdateProfileRequest): Promise<OspUpdateProfileResponse>;
   deletePluginProfile(pluginId: string, profileId: string): Promise<void>;
   refreshDevices(pluginId: string): Promise<DeviceDTO[]>;
   listAllDevices(): Promise<DeviceDTO[]>;
@@ -102,6 +105,7 @@ function adaptInProcessPlugin(plugin: OspDevicePlugin): DeviceDriverPort {
     deleteDevice: plugin.deleteDevice ? (id, opts) => plugin.deleteDevice!(id, opts) : undefined,
     listProfiles: plugin.listProfiles ? (opts) => plugin.listProfiles!(opts) : undefined,
     importProfiles: plugin.importProfiles ? (profs, opts) => plugin.importProfiles!(profs, opts) : undefined,
+    updateProfile: plugin.updateProfile ? (pid, patch, opts) => plugin.updateProfile!(pid, patch, opts) : undefined,
     deleteProfile: plugin.deleteProfile ? (pid, opts) => plugin.deleteProfile!(pid, opts) : undefined,
     sendInput: (id, evs, gen, opts) => plugin.sendInput(id, evs, gen, opts),
     listTools: (id, opts) => plugin.listTools(id, opts),
@@ -133,6 +137,7 @@ export class PluginRegistry {
       getInstanceSchema: (pluginId) => this.getInstanceSchema(pluginId),
       listPluginProfiles: (pluginId) => this.listPluginProfiles(pluginId),
       importPluginProfiles: (pluginId, profiles) => this.importPluginProfiles(pluginId, profiles),
+      updatePluginProfile: (pluginId, profileId, patch) => this.updatePluginProfile(pluginId, profileId, patch),
       deletePluginProfile: (pluginId, profileId) => this.deletePluginProfile(pluginId, profileId),
       refreshDevices: (pluginId) => this.refreshDevices(pluginId),
       listAllDevices: () => this.listAllDevices(),
@@ -200,6 +205,22 @@ export class PluginRegistry {
       });
     }
     return entry.driver.importProfiles(profiles);
+  }
+
+  async updatePluginProfile(
+    pluginId: string,
+    profileId: string,
+    patch: OspUpdateProfileRequest,
+  ): Promise<OspUpdateProfileResponse> {
+    const entry = this.requireProfilesEntry(pluginId);
+    if (!entry.driver.updateProfile) {
+      throw new OspHttpError({
+        status: 404,
+        errorCode: CORE_ERROR_CODES.NOT_FOUND,
+        message: `Plugin '${pluginId}' does not support updating profiles`,
+      });
+    }
+    return entry.driver.updateProfile(profileId, patch);
   }
 
   async deletePluginProfile(pluginId: string, profileId: string): Promise<void> {
