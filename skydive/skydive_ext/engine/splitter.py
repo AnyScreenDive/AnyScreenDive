@@ -285,6 +285,7 @@ def _normalize_plan(
     platform: str = "", package_name: str = "", app_mode: str = "auto",
     allowed_setup_tools: frozenset[str] | None = None,
     declared_tools: frozenset[str] | None = None,
+    post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
 ) -> SplitPlan:
     del platform, package_name, app_mode
     prep = dict(raw_obj)
@@ -351,6 +352,8 @@ def _normalize_plan(
     plan.steps = fixed_steps
     if not plan.steps and not plan.setup_tools:
         raise ValueError("Schema validation failed:\n- steps: must contain at least one step when setup_tools is empty")
+    if post_normalize_plan is not None:
+        plan = post_normalize_plan(plan)
     return plan
 
 
@@ -390,6 +393,7 @@ async def _call_splitter_with_repair(
     max_repair_rounds: int, error_prefix: str, package_name: str = "", app_mode: str = "auto",
     stateful_kv: bool = False, allowed_setup_tools: frozenset[str] | None = None,
     declared_tools: frozenset[str] | None = None, provider: str = "",
+    post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     is_replan = error_prefix.strip().lower() == "replan"
@@ -419,7 +423,7 @@ async def _call_splitter_with_repair(
         validator=lambda obj: _normalize_plan(
             obj, default_meta, raw_goal=raw_goal, platform=platform,
             package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed_setup_tools,
-            declared_tools=declared_tools,
+            declared_tools=declared_tools, post_normalize_plan=post_normalize_plan,
         ),
         base_url=resolved_base, api_key=resolved_key, model=resolved_model, dialect=dialect, slot_id=slot_id,
         initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
@@ -453,6 +457,7 @@ async def split_case_intent(
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
     declared_tools: Sequence[ToolSpec] = (),
+    post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     t0, text = time.perf_counter(), raw_goal.strip()
@@ -479,7 +484,11 @@ async def split_case_intent(
     if use_cache and cpath.is_file():
         with contextlib.suppress(Exception):
             if isinstance(cached := json.loads(cpath.read_text(encoding="utf-8")), dict):
-                plan = _normalize_plan(cached, default_meta, raw_goal=text, platform=platform, package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed, declared_tools=declared)
+                plan = _normalize_plan(
+                    cached, default_meta, raw_goal=text, platform=platform, package_name=package_name,
+                    app_mode=app_mode, allowed_setup_tools=allowed, declared_tools=declared,
+                    post_normalize_plan=post_normalize_plan,
+                )
                 if missing := plan_hint(text, plan):
                     hint = missing
                     raise ValueError("Incomplete cached plan")
@@ -507,13 +516,13 @@ async def split_case_intent(
                 f"[splitter] WARNING: proceeding after retry with remaining guarded-action diff: {_missing_guarded_actions(text, plan)}",
                 file=sys.stderr,
             )
-            return plan
+            return post_normalize_plan(plan) if post_normalize_plan is not None else plan
         raise ValueError("Splitter omitted guarded actions or explicit numeric input values after retry")
     if use_cache:
         with contextlib.suppress(OSError):
             cdir.mkdir(parents=True, exist_ok=True)
             cpath.write_text(plan.model_dump_json(ensure_ascii=False, indent=2), encoding="utf-8")
-    return plan
+    return post_normalize_plan(plan) if post_normalize_plan is not None else plan
 
 
 async def replan_case_intent(
@@ -524,6 +533,7 @@ async def replan_case_intent(
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
     declared_tools: Sequence[ToolSpec] = (),
+    post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
@@ -547,5 +557,6 @@ async def replan_case_intent(
         dialect=dialect, slot_id=slot_id, initial_reasoning=init_reason,
         initial_max_tokens=_sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason),
         client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
-        stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
+        stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider,
+        post_normalize_plan=post_normalize_plan, on_progress=on_progress,
     )

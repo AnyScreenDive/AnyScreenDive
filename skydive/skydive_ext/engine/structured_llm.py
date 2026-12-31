@@ -169,7 +169,7 @@ def is_deepseek_model(model: str | None, dialect: str = "", *, provider: str = "
 def build_reasoning_payload_fields(
     *, base_url: str, model: str, dialect: str, attempt: int, initial_reasoning: str,
     initial_max_tokens: int, enable_thinking_flag: bool = False, stateful_kv: bool = False,
-    provider: str = "",
+    provider: str = "", slot_id: int | None = None,
 ) -> dict[str, Any]:
     effort, max_tokens = attempt_reasoning_config(attempt, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens)
     effort_norm = (effort or "").strip().lower()
@@ -182,7 +182,10 @@ def build_reasoning_payload_fields(
     if is_openai_reasoning_model(lower_m):
         return {"max_completion_tokens": max(max_tokens, 6144), **({"reasoning_effort": effort_norm} if thinking_active else {})}
     if stateful_kv or (dialect or "").strip().lower() == "qwen4":
-        return {"temperature": 0.0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
+        fields = {"temperature": 0.0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
+        if slot_id is not None:
+            fields["id_slot"] = int(slot_id)
+        return fields
     if is_deepseek_model(lower_m, dialect, provider=provider, base_url=base_url):
         fields: dict[str, Any] = {"temperature": 0.0, "max_tokens": max_tokens}
         if thinking_active:
@@ -276,9 +279,9 @@ async def call_structured_json_with_repair[T](
     max_repair_rounds: int = DEFAULT_BATCH_MAX_REPAIR_ROUNDS, client: httpx.AsyncClient | None = None,
     timeout_s: float = 45.0, error_prefix: str = "Structured LLM", extra_repair_hint: str = "",
     provider: str = "", english_feedback: bool = False,
+    fallback_fn: Callable[[int, str], bool] | None = None,
     on_attempt: Callable[[StructuredAttemptEvent], Awaitable[None] | None] | None = None,
 ) -> StructuredLLMResult[T]:
-    del slot_id
     eff_provider = _cr.resolve_llm_provider(provider)
     resolved_base = _cr.normalize_llm_base_url(base_url, eff_provider)
     is_anth = eff_provider == "anthropic"
@@ -297,6 +300,7 @@ async def call_structured_json_with_repair[T](
             base_url=resolved_base, model=active_model, dialect=dialect, attempt=attempt,
             initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens,
             enable_thinking_flag=enable_thinking_flag, stateful_kv=stateful_kv, provider=eff_provider,
+            slot_id=slot_id,
         )
         if is_anth:
             th = rf.get("thinking")
@@ -318,7 +322,7 @@ async def call_structured_json_with_repair[T](
         raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
             http, endpoint, headers_fn=lambda: headers,
             payload_fn=lambda: _build_payload(attempt_messages, attempt),
-            max_retries=0, error_prefix=error_prefix, provider=eff_provider,
+            max_retries=0, fallback_fn=fallback_fn, error_prefix=error_prefix, provider=eff_provider,
         )
         from .token_tracker import record_active_usage
 

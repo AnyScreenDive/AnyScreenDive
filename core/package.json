@@ -13,6 +13,7 @@
   "exports": {
     ".": "./dist/core.mjs",
     "./cli": "./dist/cli.mjs",
+    "./cli/*": "./src/cli/*.ts",
     "./core-runtime": "./dist/core-runtime.mjs",
     "./pi-chunk": "./dist/pi-chunk.mjs",
     "./server/*": "./src/server/*.ts",

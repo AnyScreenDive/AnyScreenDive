@@ -5,6 +5,32 @@ import writeFileAtomic from "write-file-atomic";
 export const errorMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
+const BUSY_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+const BUSY_RETRY_RE = /database is (?:locked|busy)|ebusy|sharing violation|used by another process/i;
+
+/** Unwraps `p-retry` v6 (`err`) and v9 (`{ error }`) arguments into the underlying thrown value. */
+export function unwrapRetryError(errOrContext: unknown): unknown {
+  return errOrContext &&
+    typeof errOrContext === "object" &&
+    !(errOrContext instanceof Error) &&
+    "error" in errOrContext
+    ? (errOrContext as { error: unknown }).error
+    : errOrContext;
+}
+
+/** Returns true for transient SQLite/file-lock busy errors in both `p-retry` v6 and v9 shapes. */
+export function isBusyRetryError(errOrContext: unknown): boolean {
+  const err = unwrapRetryError(errOrContext);
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown };
+  return (
+    (typeof e.code === "string" && BUSY_RETRY_CODES.has(e.code.toUpperCase())) ||
+    e.errcode === 5 ||
+    e.errcode === 6 ||
+    BUSY_RETRY_RE.test(`${String(e.errstr ?? "")} ${String(e.message ?? "")}`)
+  );
+}
+
 export const fileExists = (targetPath: string): Promise<boolean> =>
   access(targetPath).then(
     () => true,

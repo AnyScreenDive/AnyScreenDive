@@ -5,7 +5,14 @@ import path from "node:path";
 import test from "node:test";
 import { parseDeviceId, parsePluginId, type GenerationId } from "@anyscreendive/protocol";
 import { createBridgedOspPluginTools } from "../src/pi/host-tools.ts";
-import { readUiProjection, writeUiProjectionAtomic } from "../src/pi/session-persistence.ts";
+import {
+  ChatMediaAssetStore,
+  DebouncedProjectionWriter,
+  readUiProjection,
+  summarizeJsonlEntries,
+  walkEntryBranch,
+  writeUiProjectionAtomic,
+} from "../src/pi/session-persistence.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../src/plugins/types.ts";
 import { SessionRegistry, type SessionControllerOptions } from "../src/pi/session-controller.ts";
@@ -208,5 +215,62 @@ test("SessionController hydrateProjection restores pendingQuestion and emitAgUiS
     assert.equal(loaded?.pendingQuestion, null);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("walkEntryBranch, summarizeJsonlEntries, DebouncedProjectionWriter, and ChatMediaAssetStore hashLength", async () => {
+  const tree = [
+    { id: "r", type: "session" },
+    { id: "m1", parentId: "r", type: "message", message: { role: "user", content: [{ type: "text", text: "Open home" }] } },
+    { id: "mc", parentId: "m1", type: "model_change", modelId: "gpt-4.1" },
+    { id: "tk", parentId: "mc", type: "thinking_level_change", thinkingLevel: "medium" },
+    { id: "side", parentId: "r", type: "message", message: { role: "user", content: "abandoned branch" } },
+    { id: "m2", parentId: "tk", type: "message", message: { role: "assistant", content: "done" } },
+  ];
+  assert.deepEqual(walkEntryBranch(tree, "m2").map((e) => e.id), ["r", "m1", "mc", "tk", "m2"]);
+
+  const cyclic = [
+    { id: "a", parentId: "b", type: "message" },
+    { id: "b", parentId: "a", type: "message" },
+  ];
+  assert.equal(walkEntryBranch(cyclic, "a").length, 2);
+  assert.equal(walkEntryBranch([{ type: "message" }, { type: "message" }]).length, 2);
+
+  const summary = summarizeJsonlEntries(tree);
+  assert.equal(summary.entryCount, 6);
+  assert.equal(summary.messageCount, 3);
+  assert.equal(summary.firstUserPrompt, "Open home");
+  assert.equal(summary.leafId, "m2");
+  assert.equal(summary.modelId, "gpt-4.1");
+  assert.equal(summary.thinkingLevel, "medium");
+
+  const written: number[] = [];
+  const writer = new DebouncedProjectionWriter<number>({
+    debounceMs: 25,
+    write: async (v) => {
+      written.push(v);
+    },
+  });
+  writer.schedule(1);
+  writer.schedule(2);
+  writer.schedule(3);
+  await writer.flush();
+  assert.deepEqual(written, [3]);
+  writer.schedule(4);
+  writer.cancel();
+  await writer.dispose();
+  assert.deepEqual(written, [3]);
+
+  const mediaDir = await mkdtemp(path.join(os.tmpdir(), "asd-media-hash-"));
+  try {
+    const defStore = new ChatMediaAssetStore(mediaDir);
+    const fullStore = new ChatMediaAssetStore(mediaDir, { hashLength: 64 });
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const defAsset = await defStore.putImage("s1", bytes, "image/png");
+    const fullAsset = await fullStore.putImage("s1", bytes, "image/png");
+    assert.equal(defAsset.assetId?.length, 24);
+    assert.equal(fullAsset.assetId?.length, 64);
+  } finally {
+    await rm(mediaDir, { recursive: true, force: true });
   }
 });

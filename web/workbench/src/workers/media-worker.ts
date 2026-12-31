@@ -62,6 +62,9 @@ export type WorkerToMainMessage =
   | { type: "frame"; bitmap: ImageBitmap; width: number; height: number }
   | { type: "error"; message: string };
 
+export type MediaCanvasSizingMode = "viewport" | "frame";
+export type MediaScreenshotMimeType = "image/jpeg" | "image/png" | "image/webp";
+
 export interface MediaDecoderDeps {
   readonly postMessage: (msg: WorkerToMainMessage, transfer?: Transferable[]) => void;
   readonly isSecureContext?: boolean;
@@ -70,6 +73,10 @@ export interface MediaDecoderDeps {
   readonly createImageBitmap?: (source: ImageBitmapSource) => Promise<ImageBitmap>;
   readonly createImageData?: (data: Uint8ClampedArray<ArrayBuffer>, width: number, height: number) => ImageData;
   readonly sendControl?: (message: string) => void;
+  readonly canvasSizingMode?: MediaCanvasSizingMode;
+  readonly screenshotMimeType?: MediaScreenshotMimeType;
+  readonly onModeSwitch?: (tier: MediaDecoderTier, reason: string | null) => void;
+  readonly stopReconnectOnNormalClose?: boolean;
 }
 
 export interface MediaDecoderController {
@@ -95,6 +102,9 @@ function parsePreferredCodec(raw?: string): PreferredMediaCodec | null {
 export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecoderController {
   const isSecure = deps.isSecureContext ?? false;
   const hasWebCodecs = deps.hasWebCodecs ?? false;
+  const canvasSizingMode: MediaCanvasSizingMode = deps.canvasSizingMode ?? "viewport";
+  const screenshotMimeType: MediaScreenshotMimeType = deps.screenshotMimeType ?? "image/jpeg";
+  const stopReconnectOnNormalClose = deps.stopReconnectOnNormalClose ?? false;
   const createCanvas =
     deps.createCanvas ??
     ((w: number, h: number) => (typeof OffscreenCanvas === "function" ? new OffscreenCanvas(w, h) : null));
@@ -175,7 +185,8 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
 
   const syncDisplayCanvasSize = (frameW: number, frameH: number): { dw: number; dh: number } | null => {
     if (!displayCanvas) return null;
-    const hasViewport = viewportCssWidth > 0 && viewportCssHeight > 0 && viewportDpr > 0;
+    const hasViewport =
+      canvasSizingMode === "viewport" && viewportCssWidth > 0 && viewportCssHeight > 0 && viewportDpr > 0;
     const targetW = hasViewport ? Math.max(1, Math.round(viewportCssWidth * viewportDpr)) : frameW;
     const targetH = hasViewport ? Math.max(1, Math.round(viewportCssHeight * viewportDpr)) : frameH;
     if (targetW <= 0 || targetH <= 0) return null;
@@ -261,6 +272,7 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     const key = `${tier}:${!isSecure}:${reason ?? ""}`;
     if (key === lastTierKey) return;
     lastTierKey = key;
+    deps.onModeSwitch?.(tier, reason);
     post({ type: "tier", tier, insecureContext: !isSecure, reason });
   };
 
@@ -281,7 +293,7 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     viewportCssWidth = cssWidth;
     viewportCssHeight = cssHeight;
     viewportDpr = dpr;
-    if (!displayCanvas) return;
+    if (!displayCanvas || canvasSizingMode !== "viewport") return;
     const targetW = Math.max(1, Math.round(cssWidth * dpr));
     const targetH = Math.max(1, Math.round(cssHeight * dpr));
     const backing = dirtyRenderer.getBackingCanvas();
@@ -612,20 +624,21 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
 
     if (pkt.kind === "keyframe") {
       const copy = new Uint8Array(pkt.payload);
-      lastIDR = { payload: copy, ptsUs: pkt.ptsUs };
       const insp = inspectAnnexB(copy);
+      if (insp.hasIdr) lastIDR = { payload: copy, ptsUs: pkt.ptsUs };
       if (insp.configBytes && hasConfigChanged(cachedConfig, insp.configBytes)) {
         cachedConfig = insp.configBytes;
         lastConfig = insp.configBytes;
-        pendingReplay = true;
+        pendingReplay = lastIDR !== null;
         configureWebCodecs(insp.codec ?? lastCodec ?? DEFAULT_CODEC);
         return;
       }
       if (!configured || !decoder) {
-        pendingReplay = true;
+        if (insp.hasIdr) pendingReplay = true;
         if (!configuring) configureWebCodecs(insp.codec ?? lastCodec ?? DEFAULT_CODEC);
         return;
       }
+      if (!insp.hasIdr) return;
       feedKeyChunk(copy, pkt.ptsUs);
       return;
     }
@@ -635,7 +648,9 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
       return;
     }
     try {
-      decoder.decode(new EncodedVideoChunk({ type: "delta", timestamp: pkt.ptsUs, data: pkt.payload }));
+      const normalized = normalizeAnnexBStartCodes(pkt.payload);
+      if (!normalized.byteLength) return;
+      decoder.decode(new EncodedVideoChunk({ type: "delta", timestamp: pkt.ptsUs, data: normalized }));
     } catch (err) {
       onDecoderError(err);
     }
@@ -691,6 +706,9 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     socket.addEventListener("close", (ev) => {
       if (disposed || ws !== socket) return;
       const reason = typeof ev.reason === "string" ? ev.reason.trim() : "";
+      if (stopReconnectOnNormalClose && ev.code === 1000) {
+        socket.close(1000, reason || "normal_close");
+      }
       if (ev.code === 1011 && reason) {
         post({ type: "error", message: reason });
       }
@@ -812,8 +830,12 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
           post({ type: "screenshotResult", requestId: msg.requestId, blob: null, error: "Canvas unavailable" });
           break;
         }
+        const blobOpts =
+          screenshotMimeType === "image/png"
+            ? { type: screenshotMimeType }
+            : { type: screenshotMimeType, quality: 0.9 };
         void target
-          .convertToBlob({ type: "image/jpeg", quality: 0.9 })
+          .convertToBlob(blobOpts)
           .then((blob) => post({ type: "screenshotResult", requestId: msg.requestId, blob }))
           .catch((err) =>
             post({

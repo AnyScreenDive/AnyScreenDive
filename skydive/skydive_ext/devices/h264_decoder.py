@@ -415,6 +415,45 @@ class H264StreamDecoder:
         if chunks:
             self.last_error = b"".join(chunks).decode("utf-8", errors="replace").strip()[-400:]
 
+    def feed_config(self, config_annexb: bytes) -> bool:
+        """Cache Annex-B SPS/PPS config bytes for prepending on initial or keyframe video units."""
+        if not config_annexb:
+            return False
+        with self._lock:
+            self._last_config = bytes(config_annexb)
+        return True
+
+    def feed_video(self, annexb: bytes, pts_us: int = 0, *, is_keyframe: bool = False) -> bool:
+        """Feed an Annex-B video frame, automatically prepending cached config when unprimed or on keyframes."""
+        if not annexb:
+            return False
+        with self._lock:
+            cfg, primed = self._last_config, self._primed
+        chunk = (cfg + annexb) if (cfg and (is_keyframe or not primed) and not annexb.startswith(cfg)) else annexb
+        return self.feed(chunk, pts_us=pts_us)
+
+    def reconfigure(
+        self,
+        out_w: int,
+        out_h: int,
+        *,
+        restart: bool = True,
+        config_annexb: bytes | None = None,
+    ) -> bool:
+        """Update output dimensions (and optional SPS/PPS config), restarting ffmpeg if currently running."""
+        w, h = int(out_w), int(out_h)
+        if w <= 0 or h <= 0:
+            raise ValueError(f"Decoder dimensions must be positive (got {w}x{h})")
+        with self._lock:
+            was_running = self._proc is not None and self._proc.poll() is None
+            self.out_w, self.out_h = w, h
+            self._primed = False
+            if config_annexb is not None:
+                self._last_config = bytes(config_annexb)
+        if restart and was_running:
+            return self.start()
+        return True
+
     def feed(self, annexb: bytes, pts_us: int = 0) -> bool:
         if not annexb:
             return False

@@ -23,13 +23,18 @@ import {
   truncateUtf8,
 } from "./pure-output-trim.ts";
 
-interface TurnDeps {
+export interface TurnEventAccumulatorOptions {
   readonly getThreadId: () => string;
   readonly emit: (payload: Record<string, unknown>) => void;
   readonly emitStatus: (text: string) => void;
   readonly onTurnFinalized: () => void;
   readonly onCompactionEnd: (event: Record<string, unknown>) => void;
   readonly getPendingRunCard?: (toolCallId: string) => unknown;
+  readonly finalizeOn?: readonly string[];
+  readonly isSingleStream?: boolean;
+  readonly localizeStatus?: (key: "compacting" | "compaction_failed", detail?: string) => string;
+  readonly summarizeToolArgs?: (toolName: string, args: unknown) => string;
+  readonly synthesizeSurfaces?: typeof synthesizeSurfacesForToolOutcome;
 }
 
 function asRec(value: unknown): Record<string, unknown> | null {
@@ -108,15 +113,17 @@ function accumulateTokenUsage(prev: TokenUsage | null, next: TokenUsage): TokenU
 }
 
 export class TurnEventAccumulator {
-  private readonly deps: TurnDeps;
+  private readonly deps: TurnEventAccumulatorOptions;
+  private readonly finalizeEvents: Set<string>;
   private state = freshTurnState();
   private msgSeq = 0;
   turnActive = false;
   activeTurnId: string | null = null;
   turnSeq = 0;
 
-  constructor(deps: TurnDeps) {
+  constructor(deps: TurnEventAccumulatorOptions) {
     this.deps = deps;
+    this.finalizeEvents = new Set(deps.finalizeOn ?? ["agent_end"]);
   }
 
   get hasRunCard(): boolean {
@@ -263,11 +270,18 @@ export class TurnEventAccumulator {
       return;
     }
     if (type === "compaction_start" || type === "auto_compaction_start") {
-      this.deps.emitStatus("Compacting context…");
+      this.deps.emitStatus(this.deps.localizeStatus ? this.deps.localizeStatus("compacting") : "Compacting context…");
       return;
     }
     if (type === "compaction_end" || type === "auto_compaction_end") {
-      this.deps.emitStatus(ev.errorMessage ? `Compaction failed: ${String(ev.errorMessage)}` : "");
+      const err = ev.errorMessage ? String(ev.errorMessage) : undefined;
+      this.deps.emitStatus(
+        err
+          ? this.deps.localizeStatus
+            ? this.deps.localizeStatus("compaction_failed", err)
+            : `Compaction failed: ${err}`
+          : "",
+      );
       this.deps.onCompactionEnd(ev);
       return;
     }
@@ -289,7 +303,7 @@ export class TurnEventAccumulator {
           this.state.textMsgId = `msg-${this.turnSeq}-${this.msgSeq}`;
           this.emitAgUi(AGUI_EVENT_TYPES.TEXT_MESSAGE_START, { messageId: this.state.textMsgId, role: "assistant" });
           this.emitSnapshot("streaming", null);
-          if (this.state.text.length > 0 && !this.state.text.endsWith("\n\n")) {
+          if (!this.deps.isSingleStream && this.state.text.length > 0 && !this.state.text.endsWith("\n\n")) {
             const trailingNl = this.state.text.endsWith("\n") ? 1 : 0;
             const leadingNl = deltaEv.delta.startsWith("\n\n") ? 2 : deltaEv.delta.startsWith("\n") ? 1 : 0;
             const needed = Math.max(0, 2 - trailingNl - leadingNl);
@@ -339,7 +353,7 @@ export class TurnEventAccumulator {
         toolCallId,
         toolCallName: toolName,
         category: classifyToolCategory(toolName),
-        argsSummary: summarizeToolArgs(toolName, ev.args),
+        argsSummary: (this.deps.summarizeToolArgs ?? summarizeToolArgs)(toolName, ev.args),
         ...(precedingText ? { precedingText } : {}),
       });
       this.emitAgUi(AGUI_EVENT_TYPES.TOOL_CALL_ARGS, {
@@ -367,7 +381,7 @@ export class TurnEventAccumulator {
       this.state.activeTools.delete(toolCallId);
       this.state.toolStarts.delete(toolCallId);
       const ok = !ev.isError;
-      const synthesized = synthesizeSurfacesForToolOutcome({
+      const synthesized = (this.deps.synthesizeSurfaces ?? synthesizeSurfacesForToolOutcome)({
         toolName,
         ok,
         result: ev.result,
@@ -396,7 +410,7 @@ export class TurnEventAccumulator {
       if (toolName === "run_skydive_case") this.state.hasRunCard = true;
       return;
     }
-    if (type === "agent_end") {
+    if (this.finalizeEvents.has(type)) {
       this.finalizeTurn();
     }
   }

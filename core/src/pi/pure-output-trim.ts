@@ -83,9 +83,90 @@ export function truncateUtf8(text: unknown, maxBytes = MAX_OUTPUT_PREVIEW_BYTES)
   return buf.subarray(0, end).toString("utf8") + suffix;
 }
 
-export function detectNoisyCliTool(command: unknown, fallback = "bash"): string {
+export type SkydiveOutcome = "pass" | "fail" | "inconclusive";
+
+export interface TrimNoisyCliOptions {
+  readonly command?: string;
+  readonly toolLabel?: string;
+  readonly maxChars?: number;
+  readonly maxLines?: number;
+  readonly headLines?: number;
+  readonly tailLines?: number;
+  readonly extraNoisyClis?: ReadonlyArray<readonly [string, RegExp]>;
+}
+
+export interface FormatProgressOptions {
+  readonly stagePrefixRe?: RegExp;
+}
+
+export interface SkydiveSummaryOptions {
+  readonly maxBytes?: number;
+  readonly summaryNote?: string;
+  readonly trimFn?: (text: string, label: string, maxChars: number) => string;
+}
+
+/** Resolves a strict three-state Skydive outcome (`pass` | `fail` | `inconclusive`). */
+export function resolveSkydiveOutcome(payload: {
+  readonly outcome?: unknown;
+  readonly status?: unknown;
+  readonly ok?: unknown;
+  readonly inconclusiveCount?: unknown;
+}): SkydiveOutcome {
+  const norm = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+  const rawOutcome = norm(payload.outcome);
+  const rawStatus = norm(payload.status);
+  const incCount =
+    typeof payload.inconclusiveCount === "number" && Number.isFinite(payload.inconclusiveCount)
+      ? payload.inconclusiveCount
+      : 0;
+  if (
+    rawOutcome === "fail" ||
+    rawOutcome === "failed" ||
+    rawStatus === "fail" ||
+    rawStatus === "failed" ||
+    rawStatus === "stopped" ||
+    rawStatus === "interrupted" ||
+    rawStatus === "error" ||
+    rawStatus === "timeout" ||
+    rawStatus === "max_steps"
+  ) {
+    return "fail";
+  }
+  if (
+    rawOutcome === "inconclusive" ||
+    rawOutcome === "impossible" ||
+    rawStatus === "inconclusive" ||
+    rawStatus === "impossible" ||
+    incCount > 0
+  ) {
+    return "inconclusive";
+  }
+  if (payload.ok === false) return "fail";
+  if (
+    rawOutcome === "pass" ||
+    rawOutcome === "passed" ||
+    rawStatus === "pass" ||
+    rawStatus === "passed" ||
+    payload.ok === true
+  ) {
+    return "pass";
+  }
+  return "inconclusive";
+}
+
+export function detectNoisyCliTool(
+  command: unknown,
+  fallback = "bash",
+  extraNoisyClis?: ReadonlyArray<readonly [string, RegExp]>,
+): string {
   const cmd = nonEmpty(command);
-  return (cmd && NOISY_CLIS.find(([, re]) => re.test(cmd))?.[0]) || nonEmpty(fallback) || "bash";
+  if (cmd) {
+    const extraMatch = extraNoisyClis?.find(([, re]) => re.test(cmd))?.[0];
+    if (extraMatch) return extraMatch;
+    const builtInMatch = NOISY_CLIS.find(([, re]) => re.test(cmd))?.[0];
+    if (builtInMatch) return builtInMatch;
+  }
+  return nonEmpty(fallback) || "bash";
 }
 
 function takeBudget(lines: string[], maxChars: number, fromEnd: boolean): string[] {
@@ -108,17 +189,11 @@ function takeBudget(lines: string[], maxChars: number, fromEnd: boolean): string
 
 export function trimNoisyCliOutput(
   text: unknown,
-  opts: {
-    command?: string;
-    toolLabel?: string;
-    maxChars?: number;
-    maxLines?: number;
-    headLines?: number;
-    tailLines?: number;
-  } = {},
+  opts: TrimNoisyCliOptions = {},
 ) {
   const exp = nonEmpty(opts.toolLabel);
-  const toolLabel = exp && exp !== "bash" ? exp : detectNoisyCliTool(opts.command, exp || "bash");
+  const toolLabel =
+    exp && exp !== "bash" ? exp : detectNoisyCliTool(opts.command, exp || "bash", opts.extraNoisyClis);
   if (typeof text !== "string" || !text) {
     return { text: typeof text === "string" ? text : "", trimmed: false, trimmedLines: 0, trimmedChars: 0, toolLabel };
   }
@@ -198,16 +273,21 @@ function mergeTail(prev: unknown[], incoming: unknown[]): string[] {
   return out.slice(-MAX_LIVE_TAIL_LINES);
 }
 
-export function formatHostToolProgress(msg: unknown, prevTail: string[] = []): HostToolProgressUpdate | null {
+export function formatHostToolProgress(
+  msg: unknown,
+  prevTail: string[] = [],
+  opts?: FormatProgressOptions,
+): HostToolProgressUpdate | null {
   const safe = asRec(msg) ?? {};
   const stageIndex = posInt(safe.stageIndex);
   const stageTotal = posInt(safe.stageTotal);
   const phase = nonEmpty(safe.phase);
   const pfx = stageIndex !== null ? `[S${stageIndex}${stageTotal ? `/${stageTotal}` : ""}]` : "";
   const rawMsg = nonEmpty(safe.message);
+  const prefixRe = opts?.stagePrefixRe ?? STAGE_PREFIX_RE;
   let text =
     nonEmpty(safe.text) ??
-    (rawMsg ? (pfx && !STAGE_PREFIX_RE.test(rawMsg) ? `${pfx} ${rawMsg}` : rawMsg) : [pfx, phase].filter(Boolean).join(" ").trim());
+    (rawMsg ? (pfx && !prefixRe.test(rawMsg) ? `${pfx} ${rawMsg}` : rawMsg) : [pfx, phase].filter(Boolean).join(" ").trim());
   const liveTailLines =
     Array.isArray(safe.liveTailLines) && safe.liveTailLines.length
       ? mergeTail([], safe.liveTailLines)
@@ -227,6 +307,7 @@ export function formatHostToolProgress(msg: unknown, prevTail: string[] = []): H
 export function buildToolUpdateEventPayloads(
   event: { toolCallId?: string; partialResult?: unknown } | undefined,
   truncatePreview?: (s: string) => string,
+  opts?: FormatProgressOptions,
 ) {
   const toolCallId = nonEmpty(event?.toolCallId) ?? "";
   const pr = asRec(event?.partialResult);
@@ -246,10 +327,14 @@ export function buildToolUpdateEventPayloads(
         det.stageIndex !== undefined ||
         det.phase !== undefined),
   );
-  const formatted = formatHostToolProgress({
-    ...(structured ? det : {}),
-    text: (structured ? nonEmpty(det?.text) : null) || contentText || nonEmpty(event?.partialResult) || "",
-  });
+  const formatted = formatHostToolProgress(
+    {
+      ...(structured ? det : {}),
+      text: (structured ? nonEmpty(det?.text) : null) || contentText || nonEmpty(event?.partialResult) || "",
+    },
+    [],
+    opts,
+  );
   if (!formatted) return null;
   const { callId, text, ...rest } = formatted;
   const shared = { ...(callId ? { callId } : {}), ...rest };
@@ -284,13 +369,24 @@ export function summarizeToolArgs(toolName: string, args: unknown): string {
   return keys.length ? capText(keys.join(", "), 100) : "";
 }
 
-export function formatSkydiveResultSummary(payload: Record<string, unknown>): string {
+export function formatSkydiveResultSummary(
+  payload: Record<string, unknown>,
+  opts?: SkydiveSummaryOptions,
+): string {
+  const maxBytes = posInt(opts?.maxBytes) ?? MAX_SKYDIVE_SUMMARY_BYTES;
+  const note = opts?.summaryNote ?? SKYDIVE_SUMMARY_NOTE;
+  const cap = (value: unknown, max: number, label: string): string => {
+    const s = String(value ?? "").trim();
+    if (!s) return "";
+    if (opts?.trimFn) return opts.trimFn(s, label, max);
+    return capText(s, max);
+  };
   const status = String(payload.status ?? "unknown");
   const passed = typeof payload.stagesPassed === "number" ? payload.stagesPassed : 0;
   const total = typeof payload.totalStages === "number" ? payload.totalStages : 0;
   const outcome = typeof payload.outcome === "string" ? payload.outcome : status;
   const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total})`;
-  const render = (body: Record<string, unknown>) => `${header}\n${JSON.stringify(body)}\n${SKYDIVE_SUMMARY_NOTE}`;
+  const render = (body: Record<string, unknown>) => `${header}\n${JSON.stringify(body)}\n${note}`;
 
   const cappedLedger = Array.isArray(payload.ledger)
     ? payload.ledger.slice(0, MAX_LEDGER_SUMMARY_ENTRIES).map((raw) => {
@@ -298,14 +394,14 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
         if (!rec) return raw;
         return {
           ...rec,
-          ...(typeof rec.key === "string" ? { key: capText(rec.key, 64) } : {}),
-          ...(typeof rec.value === "string" ? { value: capText(rec.value, 120) } : {}),
+          ...(typeof rec.key === "string" ? { key: cap(rec.key, 64, "ledger.key") } : {}),
+          ...(typeof rec.value === "string" ? { value: cap(rec.value, 120, "ledger.value") } : {}),
         };
       })
     : undefined;
   const boundedPayload = cappedLedger ? { ...payload, ledger: cappedLedger } : payload;
   const compact = render(boundedPayload);
-  if (Buffer.byteLength(compact, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return compact;
+  if (Buffer.byteLength(compact, "utf8") <= maxBytes) return compact;
 
   const workingStages = Array.isArray(boundedPayload.stages)
     ? boundedPayload.stages.map((raw) => {
@@ -332,13 +428,13 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
     runDirectoryPath: boundedPayload.runDirectoryPath,
     ...(boundedPayload.hasVideo !== undefined ? { hasVideo: Boolean(boundedPayload.hasVideo) } : {}),
     ...(boundedPayload.errorCode ? { errorCode: boundedPayload.errorCode } : {}),
-    ...(typeof boundedPayload.error === "string" ? { error: capText(boundedPayload.error, 400) } : {}),
+    ...(typeof boundedPayload.error === "string" ? { error: cap(boundedPayload.error, 400, "error") } : {}),
     ...(workingStages?.length ? { stages: workingStages } : {}),
     ...(cappedLedger?.length ? { ledger: cappedLedger } : {}),
   };
 
   let out = render(body);
-  if (Buffer.byteLength(out, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return out;
+  if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
 
   // Gracefully trim the longest stage note first so `ledger` and verdicts remain intact.
   const shrinkLongestStageField = (fields: readonly string[]): boolean => {
@@ -362,26 +458,31 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
     }
     if (!best) return false;
     const target: { obj: Record<string, unknown>; key: string; len: number } = best;
-    if (target.len <= 24) delete target.obj[target.key];
-    else target.obj[target.key] = capText(target.obj[target.key], Math.max(24, Math.floor(target.len / 2)));
+    if (target.len <= 24) {
+      delete target.obj[target.key];
+    } else {
+      const nextLen = Math.max(24, Math.floor(target.len / 2));
+      const trimmed = cap(target.obj[target.key], nextLen, target.key);
+      target.obj[target.key] = trimmed.length < target.len ? trimmed : capText(target.obj[target.key], nextLen);
+    }
     return true;
   };
 
-  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > MAX_SKYDIVE_SUMMARY_BYTES; i++) {
+  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > maxBytes; i++) {
     if (!shrinkLongestStageField(["evidence", "auditReason", "why", "observed"])) break;
     out = render(body);
   }
-  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > MAX_SKYDIVE_SUMMARY_BYTES; i++) {
+  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > maxBytes; i++) {
     if (!shrinkLongestStageField(["point", "name"])) break;
     out = render(body);
   }
   for (const limit of [160, 64, 0]) {
-    if (Buffer.byteLength(out, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return out;
+    if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
     if (limit === 0) delete body.error;
-    else if (typeof payload.error === "string") body.error = capText(payload.error, limit);
+    else if (typeof payload.error === "string") body.error = cap(payload.error, limit, "error");
     out = render(body);
   }
-  return truncateUtf8(out, MAX_SKYDIVE_SUMMARY_BYTES);
+  return truncateUtf8(out, maxBytes);
 }
 
 export interface BridgedToolReplyContent {

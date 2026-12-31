@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import pytest
 from PIL import Image
 
 from skydive_ext.devices.protocol import DeviceFrame
 from skydive_ext.devices.settle import (
     MotionGate,
+    SettleOptions,
     TransientPeakDetector,
     compute_proportional_scroll_span,
+    wait_for_settled_frame,
 )
 
 
@@ -79,3 +84,96 @@ def test_burst_frame_sampler_and_timeline_selection() -> None:
         {"frame": end, "action": "stage_settled"},
     ], max_frames=3)
     assert len(tl) == 3
+
+
+def test_motion_gate_mean_l1_exact_and_contrast_delta() -> None:
+    gate = MotionGate()
+    a = _solid_frame((10, 20, 30), seq=1)
+    b = _solid_frame((40, 20, 90), seq=2)
+    diff = gate.compare(a, b)
+    assert diff.mean_l1 == pytest.approx(30.0, abs=1e-6)
+    assert diff.contrast_delta == 0.0
+
+    flat = _solid_frame((128, 128, 128), seq=3)
+    im = Image.new("RGB", (72, 128), (255, 255, 255))
+    im.paste(Image.new("RGB", (72, 64), (0, 0, 0)), (0, 0))
+    split = DeviceFrame(b"", 72, 128, seq=4, rgb=im.tobytes())
+    assert gate.compare(flat, split).contrast_delta > 100.0
+
+
+def test_motion_gate_compare_full_mode_and_crops() -> None:
+    gate = MotionGate()
+    motion_gray = Image.new("RGB", (64, 128), (100, 100, 100)).tobytes()
+    full_a = Image.new("RGB", (144, 256), (100, 100, 100)).tobytes()
+    full_b = Image.new("RGB", (144, 256), (200, 200, 200)).tobytes()
+    fa = DeviceFrame(b"", 144, 256, seq=1, rgb=full_a, motion_rgb=motion_gray, motion_width=64, motion_height=128)
+    fb = DeviceFrame(b"", 144, 256, seq=2, rgb=full_b, motion_rgb=motion_gray, motion_width=64, motion_height=128)
+
+    motion_diff = gate.compare(fa, fb, mode="motion")
+    full_diff = gate.compare(fa, fb, mode="full")
+    assert motion_diff.changed_ratio == 0.0 and motion_diff.mean_l1 == 0.0
+    assert full_diff.changed_ratio == 1.0 and full_diff.mean_l1 == pytest.approx(100.0, abs=1e-6)
+
+    base_im = Image.new("RGB", (64, 128), (120, 120, 120))
+    bar_im = base_im.copy()
+    bar_im.paste(Image.new("RGB", (64, 10), (250, 250, 250)), (0, 0))
+    bar_im.paste(Image.new("RGB", (64, 10), (10, 10, 10)), (0, 118))
+    f1 = DeviceFrame(b"", 64, 128, seq=3, rgb=base_im.tobytes())
+    f2 = DeviceFrame(b"", 64, 128, seq=4, rgb=bar_im.tobytes())
+    assert gate.compare(f1, f2).changed_ratio > 0.0
+    cropped = gate.compare(f1, f2, top_crop=0.12, bottom_crop=0.12)
+    assert cropped.changed_ratio == 0.0 and cropped.mean_l1 == 0.0
+
+    with pytest.raises(ValueError):
+        gate.compare(f1, f2, mode="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        gate.compare(f1, f2, top_crop=0.6, bottom_crop=0.5)
+
+
+def test_wait_for_settled_frame_video_feed_uses_has_feed_nav_onset() -> None:
+    class _SeqDevice:
+        def __init__(self, frames: list[DeviceFrame]) -> None:
+            self._frames = frames
+            self._idx = 0
+
+        def get_latest_frame(self) -> DeviceFrame | None:
+            return self._frames[min(self._idx, len(self._frames) - 1)] if self._frames else None
+
+        async def wait_for_frame(self, after_seq: int, timeout_ms: int = 2000) -> DeviceFrame | None:
+            del timeout_ms
+            for i, fr in enumerate(self._frames):
+                if fr.seq > after_seq:
+                    self._idx = i
+                    return fr
+            await asyncio.sleep(0.01)
+            return None
+
+    gate = MotionGate()
+    ref_im = Image.new("RGB", (64, 128), (100, 100, 100))
+    # Change only a small interior band (net_diff ~0.125: above onset_ratio 0.05, below 0.22, chrome unchanged).
+    vid_im = ref_im.copy()
+    vid_im.paste(Image.new("RGB", (64, 16), (220, 220, 220)), (0, 56))
+    # Change chrome top band (triggers chrome_band_max >= 0.08).
+    nav_im = ref_im.copy()
+    nav_im.paste(Image.new("RGB", (64, 16), (220, 220, 220)), (0, 4))
+
+    ref = DeviceFrame(b"", 64, 128, seq=1, rgb=ref_im.tobytes())
+    vid = DeviceFrame(b"", 64, 128, seq=2, rgb=vid_im.tobytes())
+    nav = DeviceFrame(b"", 64, 128, seq=3, rgb=nav_im.tobytes())
+
+    r_plain = asyncio.run(
+        wait_for_settled_frame(_SeqDevice([vid]), gate, ref, SettleOptions(onset_timeout_ms=60, settle_quiet_ms=40, max_total_ms=140, is_video_feed=False))
+    )
+    r_video_mid = asyncio.run(
+        wait_for_settled_frame(_SeqDevice([vid]), gate, ref, SettleOptions(onset_timeout_ms=60, settle_quiet_ms=40, max_total_ms=140, is_video_feed=True))
+    )
+    r_video_nav = asyncio.run(
+        wait_for_settled_frame(_SeqDevice([nav]), gate, ref, SettleOptions(onset_timeout_ms=60, settle_quiet_ms=40, max_total_ms=140, is_video_feed=True))
+    )
+    r_cropped = asyncio.run(
+        wait_for_settled_frame(_SeqDevice([nav]), gate, ref, SettleOptions(onset_timeout_ms=60, settle_quiet_ms=40, max_total_ms=140, top_crop=0.2))
+    )
+    assert r_plain.onset_detected is True
+    assert r_video_mid.onset_detected is False
+    assert r_video_nav.onset_detected is True
+    assert r_cropped.onset_detected is False

@@ -26,7 +26,7 @@ import { installRouteErrorHandler, jsonError, jsonValidator } from "./route-help
 import type { EventLoopMonitor } from "./sleep-watchdog.ts";
 import { serveStaticFile } from "./static.ts";
 import { computeCertSha256Fingerprint } from "./tls.ts";
-import type { CoreWsHub, CustomWsUpgradeHandler } from "./ws-hub.ts";
+import type { CoreWsHub, CustomWsUpgradeHandler, RegisterWsUpgradeOptions } from "./ws-hub.ts";
 
 export { serveStaticFile };
 
@@ -55,7 +55,7 @@ export interface CoreExtensionContext {
   getEndpointInfo(): CoreEndpointInfo;
   getDeviceActivity(pluginId: string, deviceId: string): DeviceActivitySnapshot;
   triggerHostResume(reason: "wake" | "network_shift"): Promise<void>;
-  registerWsUpgrade(handler: CustomWsUpgradeHandler): () => void;
+  registerWsUpgrade(handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions): () => void;
 }
 
 export interface CoreExtensionHooks {
@@ -390,7 +390,8 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
         }),
         getDeviceActivity: () => ({ viewers: 0, tasks: 0, activeSessions: 0 }),
         triggerHostResume: async () => {},
-        registerWsUpgrade: (handler: CustomWsUpgradeHandler) => runtime.wsHub.registerWsUpgrade(handler),
+        registerWsUpgrade: (handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions) =>
+          runtime.wsHub.registerWsUpgrade(handler, opts),
       });
     extHooks.registerRoutes(app, extCtx);
   }

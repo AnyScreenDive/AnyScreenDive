@@ -37,7 +37,98 @@ export interface CoreWsHubOptions {
   readonly onActivity?: () => void;
 }
 
-type WsRole = "control" | "stream" | "chat";
+export type WsRole = "control" | "stream" | "chat";
+
+export interface RegisterWsUpgradeOptions {
+  readonly role?: WsRole;
+  readonly aliasPaths?: readonly string[];
+}
+
+export interface BufferedWsMessage {
+  readonly data: RawData;
+  readonly isBinary: boolean;
+}
+
+export interface WsMessageBuffer {
+  flush(handler: (data: RawData, isBinary: boolean) => void): void;
+  discard(): void;
+  readonly size: number;
+}
+
+interface WsMessageSource {
+  on(event: "message", listener: (data: RawData, isBinary: boolean) => void): unknown;
+  off(event: "message", listener: (data: RawData, isBinary: boolean) => void): unknown;
+}
+
+/** Buffers early WebSocket `message` frames in FIFO order until the consumer is ready. */
+export function bufferWsUntilReady(
+  ws: WsMessageSource,
+  opts: { readonly maxMessages?: number; readonly maxBytes?: number; readonly onOverflow?: () => void } = {},
+): WsMessageBuffer {
+  const maxMessages = opts.maxMessages ?? 128;
+  const maxBytes = opts.maxBytes ?? 4 * 1024 * 1024;
+  const queue: BufferedWsMessage[] = [];
+  let totalBytes = 0;
+  let active = true;
+
+  const byteLen = (data: RawData): number => {
+    if (typeof data === "string") return Buffer.byteLength(data);
+    if (Array.isArray(data)) return data.reduce((sum, buf) => sum + buf.byteLength, 0);
+    return data.byteLength;
+  };
+
+  const discard = () => {
+    if (!active) return;
+    active = false;
+    queue.length = 0;
+    totalBytes = 0;
+    ws.off("message", onMessage);
+  };
+
+  const onMessage = (data: RawData, isBinary: boolean) => {
+    if (!active) return;
+    const size = byteLen(data);
+    if (queue.length >= maxMessages || totalBytes + size > maxBytes) {
+      discard();
+      opts.onOverflow?.();
+      return;
+    }
+    totalBytes += size;
+    queue.push({ data, isBinary });
+  };
+
+  ws.on("message", onMessage);
+
+  return {
+    get size() {
+      return queue.length;
+    },
+    flush(handler) {
+      if (!active) return;
+      active = false;
+      ws.off("message", onMessage);
+      const pending = queue.splice(0, queue.length);
+      totalBytes = 0;
+      for (const item of pending) {
+        handler(item.data, item.isBinary);
+      }
+      ws.on("message", handler);
+    },
+    discard,
+  };
+}
+
+interface CustomUpgradeEntry {
+  readonly handler: CustomWsUpgradeHandler;
+  readonly role?: WsRole;
+  readonly aliasPaths?: ReadonlySet<string>;
+}
+
+function normalizeUpgradePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return "";
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+}
 
 const CONTROL_DROP_LOG_BYTES = 1 * 1024 * 1024;
 const CONTROL_DISCONNECT_BYTES = 8 * 1024 * 1024;
@@ -102,7 +193,7 @@ export class CoreWsHub implements AsyncDisposable {
   private readonly pingIntervalMs: number;
   private readonly onActivity?: () => void;
   private handlers: CoreWsHandlers;
-  private readonly customUpgrades: CustomWsUpgradeHandler[] = [];
+  private readonly customUpgrades: CustomUpgradeEntry[] = [];
   private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   private readonly sockets = new Map<WebSocket, WsRole>();
   private readonly chatTargets = new Map<WebSocket, ChatSocketTarget>();
@@ -120,10 +211,16 @@ export class CoreWsHub implements AsyncDisposable {
     this.handlers = { ...this.handlers, ...handlers };
   }
 
-  registerWsUpgrade(handler: CustomWsUpgradeHandler): () => void {
-    this.customUpgrades.push(handler);
+  registerWsUpgrade(handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions): () => void {
+    const normalized = (opts?.aliasPaths ?? []).map(normalizeUpgradePath).filter(Boolean);
+    const entry: CustomUpgradeEntry = {
+      handler,
+      ...(opts?.role ? { role: opts.role } : {}),
+      ...(normalized.length > 0 ? { aliasPaths: new Set(normalized) } : {}),
+    };
+    this.customUpgrades.push(entry);
     return () => {
-      const idx = this.customUpgrades.indexOf(handler);
+      const idx = this.customUpgrades.indexOf(entry);
       if (idx >= 0) this.customUpgrades.splice(idx, 1);
     };
   }
@@ -274,8 +371,10 @@ export class CoreWsHub implements AsyncDisposable {
       return;
     }
 
-    for (const handler of this.customUpgrades) {
-      if (handler(req, socket, head, pathname)) {
+    const normPath = normalizeUpgradePath(pathname);
+    for (const entry of this.customUpgrades) {
+      if (entry.aliasPaths && !entry.aliasPaths.has(normPath)) continue;
+      if (entry.handler(req, socket, head, pathname)) {
         this.onActivity?.();
         return;
       }

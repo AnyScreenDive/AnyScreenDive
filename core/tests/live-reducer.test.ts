@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
 import {
+  applySkydiveEvent,
   countInconclusiveStages,
   createInitialRunCard,
+  extractVisualCueFromTickEvent,
   reduceSkydiveEvent,
   resolveRunStatus,
 } from "../src/skydive/live-reducer.ts";
@@ -156,4 +158,43 @@ test("forensics-summary collects setup_forensics, stages[], and nested supplemen
   assert.equal(fallbackOnly[0]?.stageIndex, 3);
   assert.equal(fallbackOnly[0]?.supplementStatus, "top");
   assert.equal(fallbackOnly[0]?.supplementReason, "r1");
+});
+
+test("extractVisualCueFromTickEvent and applySkydiveEvent extension hooks work cleanly", () => {
+  const tap = extractVisualCueFromTickEvent(
+    { action: { verb: "tap", nx: 0.5, ny: 0.25 }, summary: "Tap login" },
+    { width: 800, height: 1000 },
+  );
+  assert.deepEqual(tap, {
+    type: "visual_cue",
+    kind: "tap",
+    x: 400,
+    y: 250,
+    nx: 0.5,
+    ny: 0.25,
+    frameWidth: 800,
+    frameHeight: 1000,
+    label: "Tap login",
+  });
+  const swipe = extractVisualCueFromTickEvent({ verb: "swipe", x: 0.1, y: 0.8, x2: 0.9, y2: 0.2 });
+  assert.equal(swipe?.kind, "swipe");
+  assert.equal(swipe?.frameWidth, 1080);
+  assert.equal(extractVisualCueFromTickEvent({ verb: "wait" }), null);
+
+  const customSeen: string[] = [];
+  const progressSeen: string[] = [];
+  const card = createInitialRunCard({ runId: "r-hook", title: "Hooks", runDirectoryPath: "/tmp/r-hook" });
+  applySkydiveEvent(card, { event_type: "vendor_metric", note: "ok" }, {
+    onCustomEvent: (_c, kind) => customSeen.push(kind),
+  });
+  applySkydiveEvent(card, { event_type: "run_done", ok: true, outcome: "pass" }, {
+    resolveOutcome: () => "inconclusive",
+    formatStatusLabel: (s) => `LABEL:${s}`,
+    formatProgressText: (phase, text) => `[${phase}] ${text}`,
+    onProgress: (u) => progressSeen.push(u.text),
+  });
+  assert.deepEqual(customSeen, ["vendor_metric"]);
+  assert.equal(card.status, "inconclusive");
+  assert.equal(card.outcome, "inconclusive");
+  assert.deepEqual(progressSeen, ["[done] Run LABEL:inconclusive"]);
 });

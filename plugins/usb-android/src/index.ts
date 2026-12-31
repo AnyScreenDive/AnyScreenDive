@@ -160,7 +160,21 @@ function buildDeviceList(
   return results;
 }
 
-export default async function createPlugin(ctx: InProcessPluginContext): Promise<OspDevicePlugin> {
+export interface UsbAndroidPluginOptions {
+  readonly allowLinux?: boolean;
+}
+
+export default async function createPlugin(
+  ctx: InProcessPluginContext,
+  options: UsbAndroidPluginOptions = {},
+): Promise<OspDevicePlugin> {
+  if (options.allowLinux === false && process.platform === "linux") {
+    throw new OspPluginError({
+      status: 501,
+      errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE,
+      message: "USB Android plugin is disabled on Linux (allowLinux=false).",
+    });
+  }
   const adb = new AdbClient(ctx.dataDir);
   const store = new WirelessInstanceStore(ctx.dataDir);
   const leases = new Map<string, ActiveLease>();

@@ -5,26 +5,26 @@ import {
   FALLBACK_DEFAULT_MODEL, INITIAL_STATE,
   type AgUiSurface, type AgUiTone, type GoldenCaseEntry, type PiThinkingLevel,
   type SwiftChatMessage, type SwiftChatState, type SwiftToolCallItem,
-} from "../types";
+} from "../types.ts";
 import { chatPick } from "../lib/chatI18n.ts";
 import { safeChatUrl, safeImageUrl } from "../lib/safeUrl.ts";
-import { normalizeRunCard } from "../lib/evidenceNormalizer";
-import { normalizeGoldenPlatform, normalizeGoldenTier } from "../lib/goldenCases";
+import { normalizeRunCard } from "../lib/evidenceNormalizer.ts";
+import { normalizeGoldenPlatform, normalizeGoldenTier } from "../lib/goldenCases.ts";
 import {
   mapArr, num, omitNull, parseListReuse, parseReuse, rawStr, rec, reuseByKey,
   reuseEqualSubtree, str, val, type Rec,
-} from "../lib/structuralShare";
+} from "../lib/structuralShare.ts";
 
 export {
   formatPhaseLabel, formatPrettyJson, formatTokenUsage, inferToolCategory,
   resolveModelDisplayFactor, summarizeSessionCost, type SessionCostSummary,
-} from "../lib/chatFormatters";
+} from "../lib/chatFormatters.ts";
 export {
   normalizeCrossStageLedger, normalizeRoiCrops, normalizeRunCard,
-} from "../lib/evidenceNormalizer";
-export { inferPlatformHint, normalizePlatform, platformDisplayName } from "../lib/platformMeta";
-export { reuseEqualSubtree } from "../lib/structuralShare";
-export { formatDurationMs } from "../lib/timeFormat";
+} from "../lib/evidenceNormalizer.ts";
+export { inferPlatformHint, normalizePlatform, platformDisplayName } from "../lib/platformMeta.ts";
+export { reuseEqualSubtree } from "../lib/structuralShare.ts";
+export { formatDurationMs } from "../lib/timeFormat.ts";
 
 const tone = (v: unknown): AgUiTone => (AgUiToneSchema.safeParse(v).success ? (v as AgUiTone) : "neutral");
 const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
@@ -120,7 +120,15 @@ export function normalizeToolCallItem(
     outputPreview: rawStr(o.outputPreview), elapsedMs: num(o.elapsedMs), runCard: normalizeRunCard(o.runCard, pm?.runCard),
     argsJson: rawStr(o.argsJson), mediaUrl: rawStr(o.mediaUrl), category: o.category ?? null,
     precedingText: rawStr(o.precedingText),
-    ...omitNull({ liveTailLines: tail.length ? reuseEqualSubtree(tail, pm?.liveTailLines) : null, progressText: str(o.progressText) }),
+    ...omitNull({
+      liveTailLines: tail.length ? reuseEqualSubtree(tail, pm?.liveTailLines) : null,
+      progressText: str(o.progressText),
+      startedAtMs: num(o.startedAtMs),
+      finishedAtMs: num(o.finishedAtMs),
+      stageIndex: num(o.stageIndex),
+      stageTotal: num(o.stageTotal),
+      phase: str(o.phase),
+    }),
   } as SwiftToolCallItem, pm);
 }
 
@@ -163,12 +171,26 @@ export function normalizeChatMessage(
     images: parseListReuse(ChatImageAttachmentSchema, o.images, pm?.images, (x) => x.id),
     aguiSurfaces: normalizeAgUiSurfaces(o.aguiSurfaces, pm?.aguiSurfaces), turnPhase: o.turnPhase ?? null,
     thinkingDurationMs: num(o.thinkingDurationMs), turnDurationMs: num(o.turnDurationMs),
-    tokenUsage: rawUsage ? reuseEqualSubtree(rawUsage, pm?.tokenUsage) : null, ...omitNull({ modelId: lockedModelId }),
+    tokenUsage: rawUsage ? reuseEqualSubtree(rawUsage, pm?.tokenUsage) : null,
+    ...omitNull({
+      modelId: lockedModelId,
+      needsParagraphBreak: typeof o.needsParagraphBreak === "boolean" ? o.needsParagraphBreak : null,
+    }),
   } as SwiftChatMessage, pm);
 }
 
-export function normalizeChatState(raw: unknown, prev?: SwiftChatState | null): SwiftChatState {
-  if (!raw || typeof raw !== "object") return { ...INITIAL_STATE, messages: [], skills: [], followUpQueue: [], goldenCases: [] };
+export interface NormalizeChatStateOptions<TState extends SwiftChatState = SwiftChatState> {
+  normalizeExtraState?: (raw: Rec, base: SwiftChatState, prev?: TState | null) => Partial<TState> | undefined;
+}
+
+export function normalizeChatState<TState extends SwiftChatState = SwiftChatState>(
+  raw: unknown,
+  prev?: TState | null,
+  options?: NormalizeChatStateOptions<TState>,
+): TState {
+  if (!raw || typeof raw !== "object") {
+    return { ...INITIAL_STATE, messages: [], skills: [], followUpQueue: [], goldenCases: [] } as unknown as TState;
+  }
   const o = raw as Partial<SwiftChatState>;
   const prevMsgs = prev?.messages?.length ? new Map(prev.messages.map((m) => [m.id, m])) : null;
   const piModel = rawStr(o.piModel) || INITIAL_STATE.piModel;
@@ -179,7 +201,7 @@ export function normalizeChatState(raw: unknown, prev?: SwiftChatState | null): 
   }) : [], prev?.messages, (m) => m.id);
   const avail = Array.isArray(o.availablePiModels) ? o.availablePiModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0) : undefined;
   const rawCtx = rec(o.contextWindowState);
-  return reuseEqualSubtree({
+  const base: SwiftChatState = {
     ...INITIAL_STATE, ...o, messages, isRunning: Boolean(o.isRunning), isCheckingPrompt: Boolean(o.isCheckingPrompt),
     backend: SkydiveBackendSchema.safeParse(o.backend).success ? o.backend! : INITIAL_STATE.backend,
     strongModel: rawStr(o.strongModel) || INITIAL_STATE.strongModel, hasApiKey: typeof o.hasApiKey === "boolean" ? o.hasApiKey : INITIAL_STATE.hasApiKey,
@@ -188,7 +210,8 @@ export function normalizeChatState(raw: unknown, prev?: SwiftChatState | null): 
     availablePiModels: avail ? reuseEqualSubtree(avail, prev?.availablePiModels) : undefined,
     piThinkingLevel: PiThinkingLevelSchema.safeParse(o.piThinkingLevel).success ? (o.piThinkingLevel as PiThinkingLevel) : INITIAL_STATE.piThinkingLevel,
     skills: reuseEqualSubtree(Array.isArray(o.skills) ? o.skills : [], prev?.skills), harnessStatus: rawStr(o.harnessStatus),
-    deviceKind: o.deviceKind === "browser" || o.deviceKind === "mobile" ? o.deviceKind : undefined, platform: typeof o.platform === "string" ? o.platform : undefined,
+    deviceKind: o.deviceKind === "browser" || o.deviceKind === "mobile" || o.deviceKind === "desktop" ? o.deviceKind : undefined,
+    platform: typeof o.platform === "string" ? o.platform : undefined,
     deviceLabel: rawStr(o.deviceLabel), deviceEnvSummary: rawStr(o.deviceEnvSummary), activeTurnPhase: o.activeTurnPhase ?? null,
     activeThinkingDurationMs: num(o.activeThinkingDurationMs), activeSessionId: str(o.activeSessionId),
     contextWindowState: rawCtx ? parseReuse(ContextWindowStateSchema, rawCtx, prev?.contextWindowState) : null,
@@ -196,5 +219,7 @@ export function normalizeChatState(raw: unknown, prev?: SwiftChatState | null): 
     followUpQueue: parseListReuse(FollowUpQueueItemSchema, o.followUpQueue, prev?.followUpQueue, (x) => x.id),
     mentionSources: parseReuse(MentionSourcesSchema, o.mentionSources, prev?.mentionSources),
     goldenCases: normalizeGoldenCases(o.goldenCases, prev?.goldenCases),
-  }, prev);
+  };
+  const extra = options?.normalizeExtraState?.(raw as Rec, base, prev);
+  return reuseEqualSubtree((extra ? { ...base, ...extra } : base) as TState, prev);
 }

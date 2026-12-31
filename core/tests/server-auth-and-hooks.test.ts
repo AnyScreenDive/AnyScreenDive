@@ -106,6 +106,15 @@ before(async () => {
           });
           return true;
         });
+        ctx.registerWsUpgrade(
+          (req, socket, head, pathname) => {
+            extWss.handleUpgrade(req, socket, head, (ws) => {
+              ws.on("message", (d) => ws.send(`alias:${pathname}:${d.toString()}`));
+            });
+            return true;
+          },
+          { role: "control", aliasPaths: ["/ws/ext-alias"] },
+        );
       },
     },
   });
@@ -176,6 +185,33 @@ test("default-deny auth protects core and extension routes while allowlisting he
     ws.once("error", reject);
   });
   assert.equal(echoed, "echo:ping");
+
+  const unauthAlias = await new Promise<number>((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/ext-alias`);
+    ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+  });
+  assert.equal(unauthAlias, 401);
+
+  const aliasEchoed = await new Promise<string>((resolve, reject) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/ext-alias`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    });
+    ws.once("open", () => ws.send("ok"));
+    ws.once("message", (d) => {
+      ws.close();
+      resolve(d.toString());
+    });
+    ws.once("error", reject);
+  });
+  assert.equal(aliasEchoed, "alias:/ws/ext-alias:ok");
+
+  const unknownWs = await new Promise<number>((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/ext-other`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    });
+    ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+  });
+  assert.equal(unknownWs, 404);
 });
 
 test("plugins/register enforces ospVersion, rejects mode/command, restricts remote host", async () => {

@@ -5,36 +5,36 @@ import {
   ActivePointerTracker,
   BINARY_INPUT,
   computeFitWindowSize,
-  encodeRequestKeyframeControl,
   encodeScrollPacket,
   encodeTouchPacket,
   extractModifiers,
   mapClientPointToNormalized,
   type DeviceInputEvent,
 } from "../lib/input-codec.ts";
-import { buildStreamWsUrl } from "../lib/routes.ts";
 import { coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
-import type { MainToWorkerMessage, MediaDecoderTier, MediaTelemetry, WorkerToMainMessage } from "../workers/media-worker.ts";
+import type { MediaDecoderTier, MediaTelemetry } from "../workers/media-worker.ts";
 import { MacSelect, MacTooltip } from "./ui/MacPrimitives.tsx";
+import {
+  INITIAL_MEDIA_TELEMETRY,
+  VisualCueOverlay,
+  useMediaWorkerCanvas,
+  type MediaWorkerCanvasState,
+  type UseMediaWorkerCanvasOptions,
+  type ViewportVisualCue,
+} from "./useMediaWorkerCanvas.tsx";
+
+export {
+  INITIAL_MEDIA_TELEMETRY,
+  VisualCueOverlay,
+  useMediaWorkerCanvas,
+  type MediaWorkerCanvasState,
+  type UseMediaWorkerCanvasOptions,
+  type ViewportVisualCue,
+};
 
 export type ViewportFrameVariant = "auto" | "bare" | "phone" | "display";
-
-export const INITIAL_MEDIA_TELEMETRY: MediaTelemetry = {
-  fps: 0,
-  width: 0,
-  height: 0,
-  tier: "webcodecs-hw",
-  insecureContext: false,
-  firstFrameAtMs: null,
-  connected: false,
-  droppedPFrames: 0,
-  decodedFrames: 0,
-  dirtyRectTiles: 0,
-  renderPath: "offscreen",
-  fallbackReason: null,
-};
 
 export interface LiveViewportHandle {
   sendControl(event: DeviceInputEvent): void;
@@ -119,6 +119,7 @@ export interface LiveViewportCanvasProps {
   readonly isAIActive?: boolean;
   readonly diveHUD?: ReactNode;
   readonly bottomSlot?: ReactNode;
+  readonly imeBridge?: ReactNode;
   readonly onManualInterrupt?: () => void;
   readonly workerUrl?: string;
   readonly className?: string;
@@ -134,6 +135,7 @@ export function LiveViewportCanvas({
   isAIActive = false,
   diveHUD,
   bottomSlot,
+  imeBridge,
   onManualInterrupt,
   workerUrl = "./media-worker.js",
   className,
@@ -143,13 +145,8 @@ export function LiveViewportCanvas({
 }: LiveViewportCanvasProps) {
   const { t } = useTranslation();
   const { addToast } = useWorkbenchStore();
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const initializedCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [canvasEpoch, setCanvasEpoch] = useState(0);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const workerRef = useRef<Worker | null>(null);
   const pointerTrackerRef = useRef(new ActivePointerTracker());
-  const screenshotResolversRef = useRef(new Map<string, (blob: Blob | null, err?: string) => void>());
 
   const isDirtyRect = device.capabilities.codecs[0] === "dirty-rect";
   const initialTier: MediaDecoderTier = isDirtyRect
@@ -157,20 +154,32 @@ export function LiveViewportCanvas({
     : device.capabilities.codecs[0] === "jpeg"
       ? "jpeg"
       : "webcodecs-hw";
-  const [telemetry, setTelemetry] = useState<MediaTelemetry>(() => ({
-    ...INITIAL_MEDIA_TELEMETRY,
-    tier: initialTier,
-  }));
   const [capturing, setCapturing] = useState(false);
-  const [errorText, setErrorText] = useState<string | null>(null);
-  const [noOffscreen, setNoOffscreen] = useState(false);
   const [canvasFocused, setCanvasFocused] = useState(false);
-  const [cues, setCues] = useState<Array<{ id: number; kind: "tap" | "swipe"; x: number; y: number; x2?: number; y2?: number }>>([]);
-  const cueSeqRef = useRef(0);
-  const callbacks = useRef({ onGeneration, onTelemetry, initialTier });
-  useEffect(() => {
-    callbacks.current = { onGeneration, onTelemetry, initialTier };
-  }, [onGeneration, onTelemetry, initialTier]);
+  const releasePointers = useCallback(() => {
+    pointerTrackerRef.current.releaseAll();
+  }, []);
+  const {
+    canvasRef,
+    workerRef,
+    canvasEpoch,
+    telemetry,
+    errorText,
+    noOffscreen,
+    cues,
+    sendWorker,
+    sendJsonEvent,
+    handleReconnect,
+    captureScreenshot,
+  } = useMediaWorkerCanvas({
+    pluginId: device.pluginId,
+    deviceId: device.id,
+    workerUrl,
+    initialTier,
+    onGeneration,
+    onTelemetry,
+    onDispose: releasePointers,
+  });
 
   const supportsHover = device.capabilities.inputs.includes("hover");
   const supportsMouse = device.capabilities.inputs.includes("mouse");
@@ -196,169 +205,10 @@ export function LiveViewportCanvas({
   const insetY = resolvedVariant === "phone" ? 128 : resolvedVariant === "display" ? 142 : 0;
   const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, insetX, insetY);
 
-  const sendWorker = useCallback((msg: MainToWorkerMessage, transfer?: Transferable[]) => {
-    workerRef.current?.postMessage(msg, transfer ?? []);
-  }, []);
-
-  const sendJsonEvent = useCallback(
-    (event: DeviceInputEvent) => {
-      sendWorker({ type: "sendControl", message: JSON.stringify(event) });
-    },
-    [sendWorker],
-  );
-
-  const handleReconnect = useCallback(() => {
-    setErrorText(null);
-    sendWorker({ type: "connect", wsUrl: buildStreamWsUrl(device.pluginId, device.id) });
-    sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
-  }, [device.pluginId, device.id, sendWorker]);
-
-  const captureScreenshot = useCallback(async (): Promise<Blob | null> => {
-    const requestId = `shot-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    return new Promise<Blob | null>((resolve) => {
-      screenshotResolversRef.current.set(requestId, (b) => resolve(b));
-      sendWorker({ type: "screenshot", requestId });
-      window.setTimeout(() => {
-        if (screenshotResolversRef.current.has(requestId)) {
-          screenshotResolversRef.current.delete(requestId);
-          resolve(null);
-        }
-      }, 4500);
-    });
-  }, [sendWorker]);
-
   useEffect(() => {
     onHandleReady?.({ sendControl: sendJsonEvent, reconnect: handleReconnect, captureScreenshot });
     return () => onHandleReady?.(null);
   }, [onHandleReady, sendJsonEvent, handleReconnect, captureScreenshot]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    // React can replay effects on the same node. Canvas ownership is one-way.
-    if (initializedCanvasRef.current === canvas) {
-      setCanvasEpoch((epoch) => epoch + 1);
-      return;
-    }
-    initializedCanvasRef.current = canvas;
-    const cueTimers = new Set<number>();
-    const worker = new Worker(workerUrl);
-    workerRef.current = worker;
-    setCues([]);
-    setNoOffscreen(false);
-    setTelemetry({ ...INITIAL_MEDIA_TELEMETRY, tier: callbacks.current.initialTier });
-    setErrorText(null);
-
-    const readSize = () => {
-      const rect = canvas.getBoundingClientRect();
-      const cssWidth = rect.width || canvas.clientWidth || 0;
-      const cssHeight = rect.height || canvas.clientHeight || 0;
-      const dpr =
-        typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
-          ? window.devicePixelRatio
-          : 1;
-      return { cssWidth, cssHeight, dpr };
-    };
-    const initialSize = readSize();
-    const sizeInit =
-      initialSize.cssWidth > 0 && initialSize.cssHeight > 0
-        ? { cssWidth: initialSize.cssWidth, cssHeight: initialSize.cssHeight, dpr: initialSize.dpr }
-        : {};
-    let lastSizeKey = `${initialSize.cssWidth}x${initialSize.cssHeight}@${initialSize.dpr}`;
-    const postResize = () => {
-      const next = readSize();
-      if (next.cssWidth <= 0 || next.cssHeight <= 0) return;
-      const key = `${next.cssWidth}x${next.cssHeight}@${next.dpr}`;
-      if (key === lastSizeKey) return;
-      lastSizeKey = key;
-      worker.postMessage({ type: "resize", cssWidth: next.cssWidth, cssHeight: next.cssHeight, dpr: next.dpr });
-    };
-    const resizeAbort = new AbortController();
-    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(postResize) : null;
-    ro?.observe(canvas);
-    const watchDpr = () => {
-      if (resizeAbort.signal.aborted || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-      const dpr = readSize().dpr;
-      const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
-      mq.addEventListener(
-        "change",
-        () => {
-          postResize();
-          watchDpr();
-        },
-        { once: true, signal: resizeAbort.signal },
-      );
-    };
-    watchDpr();
-
-    const wsUrl = buildStreamWsUrl(device.pluginId, device.id);
-    let lastDecodedFrames = 0;
-    worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMessage>) => {
-      const msg = ev.data;
-      if (msg.type === "telemetry") {
-        setTelemetry(msg.telemetry);
-        callbacks.current.onTelemetry?.(msg.telemetry);
-        if (msg.telemetry.decodedFrames > lastDecodedFrames) {
-          lastDecodedFrames = msg.telemetry.decodedFrames;
-          setErrorText(null);
-        }
-      } else if (msg.type === "generation") {
-        callbacks.current.onGeneration?.(msg.generation, msg.currentUrl);
-      } else if (msg.type === "screenshotResult") {
-        const resolver = screenshotResolversRef.current.get(msg.requestId);
-        screenshotResolversRef.current.delete(msg.requestId);
-        resolver?.(msg.blob, msg.error);
-      } else if (msg.type === "frame") {
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          if (canvas.width !== msg.width || canvas.height !== msg.height) {
-            canvas.width = msg.width;
-            canvas.height = msg.height;
-          }
-          ctx.drawImage(msg.bitmap, 0, 0);
-        }
-        msg.bitmap.close();
-      } else if (msg.type === "visualCue") {
-        const cue = msg.cue;
-        if (typeof cue.nx === "number" && typeof cue.ny === "number") {
-          cueSeqRef.current += 1;
-          const id = cueSeqRef.current;
-          setCues((prev) => [...prev.slice(-5), { id, kind: cue.kind, x: cue.nx, y: cue.ny, x2: cue.nx2, y2: cue.ny2 }]);
-          const timer = window.setTimeout(() => {
-            cueTimers.delete(timer);
-            setCues((prev) => prev.filter((item) => item.id !== id));
-          }, cue.kind === "swipe" ? 860 : 720);
-          cueTimers.add(timer);
-        }
-      } else if (msg.type === "error") {
-        setErrorText(msg.message);
-      }
-    });
-
-    if (typeof canvas.transferControlToOffscreen === "function") {
-      try {
-        const offscreen = canvas.transferControlToOffscreen();
-        worker.postMessage({ type: "init", canvas: offscreen, wsUrl, ...sizeInit }, [offscreen]);
-      } catch {
-        setNoOffscreen(true);
-        worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
-      }
-    } else {
-      setNoOffscreen(true);
-      worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
-    }
-
-    return () => {
-      resizeAbort.abort();
-      ro?.disconnect();
-      for (const timer of cueTimers) window.clearTimeout(timer);
-      pointerTrackerRef.current.releaseAll();
-      worker.postMessage({ type: "dispose" });
-      worker.terminate();
-      workerRef.current = null;
-      screenshotResolversRef.current.clear();
-    };
-  }, [device.pluginId, device.id, canvasEpoch, workerUrl]);
 
   const mapPointer = (e: React.PointerEvent<HTMLCanvasElement> | React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -513,23 +363,8 @@ export function LiveViewportCanvas({
         onContextMenu={(e) => e.preventDefault()}
         className="block w-full h-full outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-wb-accent"
       />
-      {cues.length > 0 && (
-        <div className="pointer-events-none absolute inset-0 z-[5] overflow-hidden" aria-hidden="true">
-          {cues.map((cue) =>
-            cue.kind === "swipe" && typeof cue.x2 === "number" && typeof cue.y2 === "number" ? (
-              <svg key={cue.id} className="wb-cue-swipe-svg absolute inset-0 w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-                <line x1={cue.x * 100} y1={cue.y * 100} x2={cue.x2 * 100} y2={cue.y2 * 100} stroke="var(--wb-halo-cyan)" strokeWidth="1.4" strokeLinecap="round" />
-                <circle cx={cue.x * 100} cy={cue.y * 100} r="1.8" fill="var(--wb-halo-cyan)" />
-              </svg>
-            ) : (
-              <div key={cue.id} className="wb-cue-tap" style={{ left: `${cue.x * 100}%`, top: `${cue.y * 100}%` }}>
-                <span className="wb-cue-tap-ring absolute w-9 h-9 rounded-full border-2 border-wb-halo-cyan" />
-                <span className="wb-cue-tap-core absolute w-3 h-3 rounded-full bg-wb-halo-cyan/80" />
-              </div>
-            ),
-          )}
-        </div>
-      )}
+      <VisualCueOverlay cues={cues} />
+      {imeBridge}
       {canvasFocused && resolvedVariant === "bare" && (
         <div className="pointer-events-none absolute top-2 right-2 z-[6] px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/60 text-white/90">
           {t("viewport.releaseFocusHint", "Shift+Esc to release focus")}

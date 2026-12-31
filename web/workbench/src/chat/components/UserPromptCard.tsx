@@ -8,18 +8,25 @@ import { resolveChatImageSrc, type SwiftChatMessage } from "../types";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { RichEditorialText } from "./RichEditorialText";
 
-export interface UserPromptCardProps { msg: SwiftChatMessage; onEditInComposer: (text: string) => void }
+export interface UserPromptCardProps {
+  msg: SwiftChatMessage;
+  onEditInComposer: (text: string) => void;
+  formatEnvBadge?: (raw: string) => string;
+}
 const envTone = () => "is-neutral";
-const formatEnvBadge = (raw: string): string => raw.trim();
+const defaultFormatEnvBadge = (raw: string): string => raw.trim();
 
-export const UserPromptCard = memo(function UserPromptCard({ msg, onEditInComposer }: UserPromptCardProps) {
+export const UserPromptCard = memo(function UserPromptCard({ msg, onEditInComposer, formatEnvBadge }: UserPromptCardProps) {
   const { pick } = useChatLang();
   const { shell } = useHostTransport();
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [lbIdx, setLbIdx] = useState<number | null>(null);
   const summary = useMemo(() => extractPromptSummary(msg.text), [msg.text]);
-  const envDisplay = useMemo(() => (summary.envBadge ? formatEnvBadge(summary.envBadge) : null), [summary.envBadge]);
+  const envDisplay = useMemo(
+    () => (summary.envBadge ? (formatEnvBadge ?? defaultFormatEnvBadge)(summary.envBadge) : null),
+    [summary.envBadge, formatEnvBadge],
+  );
   const imgs = useMemo(() => (msg.images ?? []).map((img) => ({ img, src: resolveChatImageSrc(img) })).filter((e) => e.src), [msg.images]);
   const lbImgs = useMemo<LightboxImage[]>(
     () => imgs.map(({ img, src }) => ({ id: img.assetId || img.id, src, url: img.url, previewUrl: img.previewUrl, label: img.name })),

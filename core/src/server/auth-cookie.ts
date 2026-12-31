@@ -22,6 +22,10 @@ export interface AuthCookieManagerOptions {
   readonly secureCookie?: boolean;
   readonly ticketTtlMs?: number;
   readonly includeLanIps?: boolean;
+  readonly cookieName?: string;
+  readonly tokenHeader?: string;
+  readonly now?: () => number;
+  readonly allowPortlessLoopbackHost?: boolean;
 }
 
 export interface BootstrapTicket {
@@ -78,15 +82,15 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(sha256Digest(a), sha256Digest(b));
 }
 
-function sanitizeRedirectTarget(raw: string | undefined): string {
+export function sanitizeRedirectTarget(raw: string | undefined): string {
   const trimmed = raw?.trim() ?? "";
   if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return "/";
   if (trimmed.includes("\\") || /[\r\n\0]/.test(trimmed)) return "/";
   return trimmed;
 }
 
-function serializeSessionCookie(value: string, secure: boolean): string {
-  return serializeCookie(SESSION_COOKIE_NAME, value, {
+function serializeSessionCookie(value: string, secure: boolean, cookieName: string): string {
+  return serializeCookie(cookieName, value, {
     path: "/",
     httpOnly: true,
     sameSite: "Strict",
@@ -95,10 +99,14 @@ function serializeSessionCookie(value: string, secure: boolean): string {
 }
 
 export class AuthCookieManager {
-  private readonly token: string;
+  readonly token: string;
   private readonly bindHost: string;
+  private readonly primaryCookieName: string;
+  private readonly primaryTokenHeader: string;
   private readonly compatCookieName: string | null;
   private readonly compatTokenHeader: string | null;
+  private readonly now: () => number;
+  private readonly allowPortlessLoopbackHost: boolean;
   private readonly extraHosts: Set<string>;
   private readonly extraOrigins: Set<string>;
   private readonly secureCookie: boolean;
@@ -114,10 +122,14 @@ export class AuthCookieManager {
   constructor(opts: AuthCookieManagerOptions) {
     this.token = opts.token;
     this.bindHost = (opts.bindHost ?? "127.0.0.1").trim().toLowerCase();
+    this.primaryCookieName = opts.cookieName?.trim() || SESSION_COOKIE_NAME;
+    this.primaryTokenHeader = (opts.tokenHeader?.trim() || APP_CONTROL_TOKEN_HEADER).toLowerCase();
     const rawApp = opts.appName?.trim();
     const isCustomApp = Boolean(rawApp && rawApp !== "anyscreendive" && /^[A-Za-z0-9._-]+$/.test(rawApp));
     this.compatCookieName = isCustomApp ? `${rawApp}_session` : null;
     this.compatTokenHeader = isCustomApp ? `x-${rawApp!.toLowerCase()}-token` : null;
+    this.now = opts.now ?? Date.now;
+    this.allowPortlessLoopbackHost = opts.allowPortlessLoopbackHost ?? false;
     this.extraHosts = new Set((opts.extraAllowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean));
     this.extraOrigins = new Set(
       (opts.extraAllowedOrigins ?? []).map((o) => o.trim().toLowerCase().replace(/\/+$/, "")).filter(Boolean),
@@ -181,6 +193,11 @@ export class AuthCookieManager {
         origins.add(`https://${host}`);
       }
     }
+    if (this.allowPortlessLoopbackHost) {
+      hosts.add("127.0.0.1");
+      hosts.add("localhost");
+      hosts.add("[::1]");
+    }
     this.allowedHosts = hosts;
     this.allowedOrigins = origins;
   }
@@ -204,7 +221,7 @@ export class AuthCookieManager {
     return Boolean(candidate) && safeEqual(candidate.trim(), this.token);
   }
 
-  checkLoginRateLimit(clientIp: string, nowMs = Date.now()): { allowed: boolean; retryAfterSec: number } {
+  checkLoginRateLimit(clientIp: string, nowMs = this.now()): { allowed: boolean; retryAfterSec: number } {
     const key = clientIp.trim() || "unknown";
     const entry = this.loginFailures.get(key);
     if (!entry || nowMs >= entry.resetAtMs) {
@@ -220,7 +237,7 @@ export class AuthCookieManager {
     return { allowed: true, retryAfterSec: 0 };
   }
 
-  recordLoginFailure(clientIp: string, nowMs = Date.now()): void {
+  recordLoginFailure(clientIp: string, nowMs = this.now()): void {
     const key = clientIp.trim() || "unknown";
     const entry = this.loginFailures.get(key);
     if (!entry || nowMs >= entry.resetAtMs) {
@@ -246,7 +263,7 @@ export class AuthCookieManager {
   }
 
   issueBootstrapTicket(redirectTo?: string, ttlMs = this.ticketTtlMs): BootstrapTicket {
-    const nowMs = Date.now();
+    const nowMs = this.now();
     const safeTtlMs = Math.max(1_000, ttlMs);
     const ticket = randomBytes(24).toString("base64url");
     const expiresAtMs = nowMs + safeTtlMs;
@@ -267,7 +284,7 @@ export class AuthCookieManager {
 
   consumeBootstrapTicket(ticket: string | undefined): ConsumedTicket | null {
     if (!ticket) return null;
-    const nowMs = Date.now();
+    const nowMs = this.now();
     const entry = this.tickets.get(ticket);
     this.tickets.delete(ticket);
     if (!entry || nowMs >= entry.expiresAtMs) return null;
@@ -280,7 +297,7 @@ export class AuthCookieManager {
     this.sessions.set(sessionId, true);
     return {
       sessionId,
-      setCookieHeader: serializeSessionCookie(sessionId, this.secureCookie),
+      setCookieHeader: serializeSessionCookie(sessionId, this.secureCookie, this.primaryCookieName),
     };
   }
 
@@ -288,7 +305,7 @@ export class AuthCookieManager {
     if (!cookieHeader) return false;
     const parsed = parseCookies(cookieHeader);
     const sessionId =
-      parsed[SESSION_COOKIE_NAME] ??
+      parsed[this.primaryCookieName] ??
       (this.compatCookieName ? parsed[this.compatCookieName] : undefined);
     return Boolean(sessionId && this.sessions.has(sessionId));
   }
@@ -338,13 +355,18 @@ export class AuthCookieManager {
   verifyWebSocketUpgrade(req: IncomingMessage): AuthCheckResult {
     const headerStr = (value: string | string[] | undefined) => (typeof value === "string" ? value : undefined);
     const hdr = req.headers;
+    const defaultHeader = APP_CONTROL_TOKEN_HEADER.toLowerCase();
     const compatTok = this.compatTokenHeader ? headerStr(hdr[this.compatTokenHeader]) : undefined;
+    const tokenHeader =
+      headerStr(hdr[this.primaryTokenHeader]) ??
+      (this.primaryTokenHeader !== defaultHeader ? headerStr(hdr[defaultHeader]) : undefined) ??
+      compatTok;
     return this.verify(
       {
         host: headerStr(hdr.host),
         origin: headerStr(hdr.origin),
         authorization: headerStr(hdr.authorization),
-        tokenHeader: headerStr(hdr[APP_CONTROL_TOKEN_HEADER.toLowerCase()]) ?? compatTok,
+        tokenHeader,
         cookie: headerStr(hdr.cookie),
       },
       true,

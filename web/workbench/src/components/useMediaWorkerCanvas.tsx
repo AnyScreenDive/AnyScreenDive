@@ -1,0 +1,294 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { encodeRequestKeyframeControl, type DeviceInputEvent } from "../lib/input-codec.ts";
+import { buildStreamWsUrl } from "../lib/routes.ts";
+import type {
+  MainToWorkerMessage,
+  MediaDecoderTier,
+  MediaTelemetry,
+  WorkerToMainMessage,
+} from "../workers/media-worker.ts";
+
+export const INITIAL_MEDIA_TELEMETRY: MediaTelemetry = {
+  fps: 0,
+  width: 0,
+  height: 0,
+  tier: "webcodecs-hw",
+  insecureContext: false,
+  firstFrameAtMs: null,
+  connected: false,
+  droppedPFrames: 0,
+  decodedFrames: 0,
+  dirtyRectTiles: 0,
+  renderPath: "offscreen",
+  fallbackReason: null,
+};
+
+export interface ViewportVisualCue {
+  readonly id: number;
+  readonly kind: "tap" | "swipe";
+  readonly x: number;
+  readonly y: number;
+  readonly x2?: number;
+  readonly y2?: number;
+}
+
+export function VisualCueOverlay({ cues }: { readonly cues: readonly ViewportVisualCue[] }) {
+  if (cues.length === 0) return null;
+  return (
+    <div className="pointer-events-none absolute inset-0 z-[5] overflow-hidden" aria-hidden="true">
+      {cues.map((cue) =>
+        cue.kind === "swipe" && typeof cue.x2 === "number" && typeof cue.y2 === "number" ? (
+          <svg
+            key={cue.id}
+            className="wb-cue-swipe-svg absolute inset-0 w-full h-full"
+            viewBox="0 0 100 100"
+            preserveAspectRatio="none"
+          >
+            <line
+              x1={cue.x * 100}
+              y1={cue.y * 100}
+              x2={cue.x2 * 100}
+              y2={cue.y2 * 100}
+              stroke="var(--wb-halo-cyan)"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+            <circle cx={cue.x * 100} cy={cue.y * 100} r="1.8" fill="var(--wb-halo-cyan)" />
+          </svg>
+        ) : (
+          <div key={cue.id} className="wb-cue-tap" style={{ left: `${cue.x * 100}%`, top: `${cue.y * 100}%` }}>
+            <span className="wb-cue-tap-ring absolute w-9 h-9 rounded-full border-2 border-wb-halo-cyan" />
+            <span className="wb-cue-tap-core absolute w-3 h-3 rounded-full bg-wb-halo-cyan/80" />
+          </div>
+        ),
+      )}
+    </div>
+  );
+}
+
+export interface UseMediaWorkerCanvasOptions {
+  readonly pluginId: string;
+  readonly deviceId: string;
+  readonly workerUrl: string;
+  readonly initialTier: MediaDecoderTier;
+  readonly onGeneration?: (generation: number, currentUrl?: string) => void;
+  readonly onTelemetry?: (telemetry: MediaTelemetry) => void;
+  readonly onDispose?: () => void;
+}
+
+export interface MediaWorkerCanvasState {
+  readonly canvasRef: React.RefObject<HTMLCanvasElement | null>;
+  readonly workerRef: React.RefObject<Worker | null>;
+  readonly canvasEpoch: number;
+  readonly telemetry: MediaTelemetry;
+  readonly errorText: string | null;
+  readonly noOffscreen: boolean;
+  readonly cues: readonly ViewportVisualCue[];
+  readonly sendWorker: (msg: MainToWorkerMessage, transfer?: Transferable[]) => void;
+  readonly sendJsonEvent: (event: DeviceInputEvent) => void;
+  readonly handleReconnect: () => void;
+  readonly captureScreenshot: () => Promise<Blob | null>;
+}
+
+export function useMediaWorkerCanvas({
+  pluginId,
+  deviceId,
+  workerUrl,
+  initialTier,
+  onGeneration,
+  onTelemetry,
+  onDispose,
+}: UseMediaWorkerCanvasOptions): MediaWorkerCanvasState {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const initializedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
+  const workerRef = useRef<Worker | null>(null);
+  const screenshotResolversRef = useRef(new Map<string, (blob: Blob | null, err?: string) => void>());
+
+  const [telemetry, setTelemetry] = useState<MediaTelemetry>(() => ({
+    ...INITIAL_MEDIA_TELEMETRY,
+    tier: initialTier,
+  }));
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [noOffscreen, setNoOffscreen] = useState(false);
+  const [cues, setCues] = useState<ViewportVisualCue[]>([]);
+  const cueSeqRef = useRef(0);
+  const callbacks = useRef({ onGeneration, onTelemetry, onDispose, initialTier });
+
+  useEffect(() => {
+    callbacks.current = { onGeneration, onTelemetry, onDispose, initialTier };
+  }, [onGeneration, onTelemetry, onDispose, initialTier]);
+
+  const sendWorker = useCallback((msg: MainToWorkerMessage, transfer?: Transferable[]) => {
+    workerRef.current?.postMessage(msg, transfer ?? []);
+  }, []);
+
+  const sendJsonEvent = useCallback(
+    (event: DeviceInputEvent) => {
+      sendWorker({ type: "sendControl", message: JSON.stringify(event) });
+    },
+    [sendWorker],
+  );
+
+  const handleReconnect = useCallback(() => {
+    setErrorText(null);
+    sendWorker({ type: "connect", wsUrl: buildStreamWsUrl(pluginId, deviceId) });
+    sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
+  }, [pluginId, deviceId, sendWorker]);
+
+  const captureScreenshot = useCallback(async (): Promise<Blob | null> => {
+    const requestId = `shot-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    return new Promise<Blob | null>((resolve) => {
+      screenshotResolversRef.current.set(requestId, (b) => resolve(b));
+      sendWorker({ type: "screenshot", requestId });
+      window.setTimeout(() => {
+        if (screenshotResolversRef.current.has(requestId)) {
+          screenshotResolversRef.current.delete(requestId);
+          resolve(null);
+        }
+      }, 4500);
+    });
+  }, [sendWorker]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    // React can replay effects on the same node. Canvas ownership is one-way.
+    if (initializedCanvasRef.current === canvas) {
+      setCanvasEpoch((epoch) => epoch + 1);
+      return;
+    }
+    initializedCanvasRef.current = canvas;
+    const cueTimers = new Set<number>();
+    const worker = new Worker(workerUrl);
+    workerRef.current = worker;
+    setCues([]);
+    setNoOffscreen(false);
+    setTelemetry({ ...INITIAL_MEDIA_TELEMETRY, tier: callbacks.current.initialTier });
+    setErrorText(null);
+
+    const readSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const cssWidth = rect.width || canvas.clientWidth || 0;
+      const cssHeight = rect.height || canvas.clientHeight || 0;
+      const dpr =
+        typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1;
+      return { cssWidth, cssHeight, dpr };
+    };
+    const initialSize = readSize();
+    const sizeInit =
+      initialSize.cssWidth > 0 && initialSize.cssHeight > 0
+        ? { cssWidth: initialSize.cssWidth, cssHeight: initialSize.cssHeight, dpr: initialSize.dpr }
+        : {};
+    let lastSizeKey = `${initialSize.cssWidth}x${initialSize.cssHeight}@${initialSize.dpr}`;
+    const postResize = () => {
+      const next = readSize();
+      if (next.cssWidth <= 0 || next.cssHeight <= 0) return;
+      const key = `${next.cssWidth}x${next.cssHeight}@${next.dpr}`;
+      if (key === lastSizeKey) return;
+      lastSizeKey = key;
+      worker.postMessage({ type: "resize", cssWidth: next.cssWidth, cssHeight: next.cssHeight, dpr: next.dpr });
+    };
+    const resizeAbort = new AbortController();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(postResize) : null;
+    ro?.observe(canvas);
+    const watchDpr = () => {
+      if (resizeAbort.signal.aborted || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+      const dpr = readSize().dpr;
+      const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      mq.addEventListener(
+        "change",
+        () => {
+          postResize();
+          watchDpr();
+        },
+        { once: true, signal: resizeAbort.signal },
+      );
+    };
+    watchDpr();
+
+    const wsUrl = buildStreamWsUrl(pluginId, deviceId);
+    let lastDecodedFrames = 0;
+    worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMessage>) => {
+      const msg = ev.data;
+      if (msg.type === "telemetry") {
+        setTelemetry(msg.telemetry);
+        callbacks.current.onTelemetry?.(msg.telemetry);
+        if (msg.telemetry.decodedFrames > lastDecodedFrames) {
+          lastDecodedFrames = msg.telemetry.decodedFrames;
+          setErrorText(null);
+        }
+      } else if (msg.type === "generation") {
+        callbacks.current.onGeneration?.(msg.generation, msg.currentUrl);
+      } else if (msg.type === "screenshotResult") {
+        const resolver = screenshotResolversRef.current.get(msg.requestId);
+        screenshotResolversRef.current.delete(msg.requestId);
+        resolver?.(msg.blob, msg.error);
+      } else if (msg.type === "frame") {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          if (canvas.width !== msg.width || canvas.height !== msg.height) {
+            canvas.width = msg.width;
+            canvas.height = msg.height;
+          }
+          ctx.drawImage(msg.bitmap, 0, 0);
+        }
+        msg.bitmap.close();
+      } else if (msg.type === "visualCue") {
+        const cue = msg.cue;
+        if (typeof cue.nx === "number" && typeof cue.ny === "number") {
+          cueSeqRef.current += 1;
+          const id = cueSeqRef.current;
+          setCues((prev) => [...prev.slice(-5), { id, kind: cue.kind, x: cue.nx, y: cue.ny, x2: cue.nx2, y2: cue.ny2 }]);
+          const timer = window.setTimeout(() => {
+            cueTimers.delete(timer);
+            setCues((prev) => prev.filter((item) => item.id !== id));
+          }, cue.kind === "swipe" ? 860 : 720);
+          cueTimers.add(timer);
+        }
+      } else if (msg.type === "error") {
+        setErrorText(msg.message);
+      }
+    });
+
+    if (typeof canvas.transferControlToOffscreen === "function") {
+      try {
+        const offscreen = canvas.transferControlToOffscreen();
+        worker.postMessage({ type: "init", canvas: offscreen, wsUrl, ...sizeInit }, [offscreen]);
+      } catch {
+        setNoOffscreen(true);
+        worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
+      }
+    } else {
+      setNoOffscreen(true);
+      worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
+    }
+
+    return () => {
+      resizeAbort.abort();
+      ro?.disconnect();
+      for (const timer of cueTimers) window.clearTimeout(timer);
+      callbacks.current.onDispose?.();
+      worker.postMessage({ type: "dispose" });
+      worker.terminate();
+      workerRef.current = null;
+      screenshotResolversRef.current.clear();
+    };
+  }, [pluginId, deviceId, canvasEpoch, workerUrl]);
+
+  return {
+    canvasRef,
+    workerRef,
+    canvasEpoch,
+    telemetry,
+    errorText,
+    noOffscreen,
+    cues,
+    sendWorker,
+    sendJsonEvent,
+    handleReconnect,
+    captureScreenshot,
+  };
+}

@@ -7,7 +7,7 @@ import json
 import os
 import re
 import urllib.request
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -117,22 +117,48 @@ def resolve_stateful_kv(*, explicit: bool | None = None, file_cfg: Mapping[str, 
     return False
 
 
+_DIRECT_HOST_SUFFIXES: tuple[str, ...] = ()
+
+
+def register_direct_host_suffixes(suffixes: Iterable[str], *, replace: bool = False) -> tuple[str, ...]:
+    """Register host suffixes that bypass HTTP proxies (empty by default; pass ``replace=True`` to reset)."""
+    global _DIRECT_HOST_SUFFIXES
+    merged: list[str] = [] if replace else list(_DIRECT_HOST_SUFFIXES)
+    for raw in suffixes:
+        norm = str(raw).strip().lower().lstrip(".").rstrip(".")
+        if norm and norm not in merged:
+            merged.append(norm)
+    _DIRECT_HOST_SUFFIXES = tuple(merged)
+    return _DIRECT_HOST_SUFFIXES
+
+
+def _is_direct_host_suffix(host: str) -> bool:
+    norm_host = host.strip().lower().rstrip(".")
+    return bool(norm_host) and any(norm_host == sfx or norm_host.endswith(f".{sfx}") for sfx in _DIRECT_HOST_SUFFIXES)
+
+
+def _normalize_no_proxy_items(*raw_values: str | None) -> list[str]:
+    cleaned: list[str] = []
+    for raw in raw_values:
+        if not raw:
+            continue
+        for part in raw.split(","):
+            if not (item := part.strip()):
+                continue
+            norm = "[::1]" if item == "::1" else item
+            if norm not in cleaned:
+                cleaned.append(norm)
+    return cleaned
+
+
 def sanitize_no_proxy(environ: MutableMapping[str, str] | None = None) -> None:
     """Normalize bare ``::1`` entries in ``NO_PROXY`` / ``no_proxy`` to ``[::1]``."""
     env = os.environ if environ is None else environ
     for key in ("NO_PROXY", "no_proxy"):
         raw = env.get(key)
-        if not raw:
+        if not raw or "::1" not in [x.strip() for x in raw.split(",")]:
             continue
-        items = [x.strip() for x in raw.split(",") if x.strip()]
-        if "::1" not in items:
-            continue
-        cleaned: list[str] = []
-        for item in items:
-            norm = "[::1]" if item == "::1" else item
-            if norm not in cleaned:
-                cleaned.append(norm)
-        env[key] = ",".join(cleaned)
+        env[key] = ",".join(_normalize_no_proxy_items(raw))
 
 
 def is_loopback_url(url: str) -> bool:
@@ -154,11 +180,20 @@ def is_loopback_url(url: str) -> bool:
 
 
 def resolve_http_proxy(url: str) -> str | None:
-    """Resolve an HTTP(S) proxy via stdlib while bypassing loopback and safely handling ``[::1]``."""
+    """Resolve an HTTP(S) proxy while honoring both ``no_proxy`` and ``NO_PROXY``, loopback, and ``[::1]``."""
     if not url or is_loopback_url(url):
         return None
     parsed = urlparse(url if "://" in url else f"http://{url}")
-    host = parsed.hostname or ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if host and _is_direct_host_suffix(host):
+        return None
+    combined = _normalize_no_proxy_items(os.environ.get("no_proxy"), os.environ.get("NO_PROXY"))
+    if "*" in combined:
+        return None
+    if host and combined:
+        host_port = (f"[{host}]:{parsed.port}" if ":" in host else f"{host}:{parsed.port}") if parsed.port else host
+        if urllib.request.proxy_bypass_environment(host_port, {"no": ",".join(combined)}):
+            return None
     if host and urllib.request.proxy_bypass(host):
         return None
     proxies = urllib.request.getproxies()

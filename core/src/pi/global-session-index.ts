@@ -4,7 +4,7 @@
  */
 
 import type { Dirent } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { PlatformKind } from "@anyscreendive/protocol";
 import { fileExists, readJsonFile } from "../shared/utils.ts";
@@ -30,6 +30,27 @@ export interface GlobalSessionSummaryItem extends SessionSummaryItem {
   readonly jsonlPath: string | null;
   readonly projectionPath: string;
   readonly lastOutcome: string | null;
+  readonly meta?: Record<string, unknown>;
+}
+
+export interface SessionMetaExtractInput {
+  readonly proj: PiSessionUIProjection | null;
+  readonly jsonlHeader: Record<string, unknown> | null;
+  readonly jsonlPath: string | null;
+  readonly subdirName: string;
+  readonly sessionId: string;
+}
+
+export type ExtractedSessionMeta = Partial<
+  Pick<
+    GlobalSessionSummaryItem,
+    "pluginId" | "deviceId" | "platform" | "deviceLabel" | "title" | "modelId" | "thinkingLevel" | "lastOutcome" | "meta"
+  >
+>;
+
+export interface GlobalSessionIndexOptions {
+  readonly extractMeta?: (input: SessionMetaExtractInput) => ExtractedSessionMeta | null | undefined;
+  readonly matchFilter?: (item: GlobalSessionSummaryItem, opts: GlobalSessionListOptions) => boolean;
 }
 
 export interface ResolvedSessionLocation {
@@ -50,6 +71,7 @@ export interface GlobalSessionListOptions {
   readonly pluginId?: string;
   readonly deviceId?: string;
   readonly q?: string;
+  readonly matchFilter?: (item: GlobalSessionSummaryItem) => boolean;
 }
 
 interface StatEntry {
@@ -84,6 +106,36 @@ interface CachedEntry {
 
 const PROJ_SUFFIX = ".ui.json";
 const TS_JSONL_RE = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)\.jsonl$/i;
+const DEFAULT_HEADER_SCAN_BYTES = 64 * 1024;
+
+/** Reads and parses only the first non-empty JSONL line within a bounded byte window. */
+export async function scanJsonlHeader(
+  filePath: string,
+  maxBytes = DEFAULT_HEADER_SCAN_BYTES,
+): Promise<Record<string, unknown> | null> {
+  const limit = Math.max(256, Math.trunc(maxBytes));
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(filePath, "r");
+    const buf = Buffer.allocUnsafe(limit);
+    const { bytesRead } = await handle.read(buf, 0, limit, 0);
+    if (bytesRead <= 0) return null;
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parsed: unknown = JSON.parse(line);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
 
 function extractJsonlSessionId(fileName: string): string | null {
   const match = TS_JSONL_RE.exec(fileName);
@@ -124,16 +176,20 @@ function extractLastOutcome(proj: PiSessionUIProjection | null): string | null {
 
 export class GlobalSessionIndex {
   readonly piSessionsRoot: string;
+  private readonly opts: GlobalSessionIndexOptions;
   private readonly cache = new Map<string, CachedEntry>();
   private readonly bySessionId = new Map<string, GlobalSessionSummaryItem>();
   private readonly dirtyKeys = new Set<string>();
   private hasScanned = false;
+  private generation = 0;
 
-  constructor(piSessionsRoot: string) {
+  constructor(piSessionsRoot: string, opts: GlobalSessionIndexOptions = {}) {
     this.piSessionsRoot = path.resolve(piSessionsRoot);
+    this.opts = opts;
   }
 
   invalidate(sessionId?: string): void {
+    this.generation += 1;
     if (sessionId) {
       this.bySessionId.delete(sessionId);
       for (const key of this.cache.keys()) {
@@ -169,11 +225,23 @@ export class GlobalSessionIndex {
     const projPath = cand.proj?.fullPath ?? path.join(cand.dir, `${cand.sessionId}${PROJ_SUFFIX}`);
     const proj = cand.proj ? await readJsonFile<PiSessionUIProjection>(projPath) : null;
     const jsonlRes = cand.jsonl && !proj ? await readJsonlFileTolerant(cand.jsonl.fullPath) : null;
+    const jsonlHeader =
+      this.opts.extractMeta && cand.jsonl
+        ? (jsonlRes ? (jsonlRes.entries[0] ?? null) : await scanJsonlHeader(cand.jsonl.fullPath))
+        : null;
+    const extracted = this.opts.extractMeta?.({
+      proj,
+      jsonlHeader,
+      jsonlPath: cand.jsonl?.fullPath ?? null,
+      subdirName: cand.subdirName,
+      sessionId: cand.sessionId,
+    });
 
     const firstUser = proj?.messages?.find((m) => m.role === "user" && typeof m.text === "string" && m.text.trim());
     const firstJsonlMsg = jsonlRes?.entries.find((e) => e.type === "message");
     const fallbackTitle = extractMessageText(firstJsonlMsg?.message);
     const title = (
+      extracted?.title ||
       proj?.title ||
       (typeof firstUser?.text === "string" ? firstUser.text : "") ||
       fallbackTitle ||
@@ -184,10 +252,10 @@ export class GlobalSessionIndex {
 
     const updatedAtMs = Math.max(cand.proj?.mtimeMs ?? 0, cand.jsonl?.mtimeMs ?? 0, proj?.updatedAtMs ?? 0);
     const createdAtMs = proj?.messages?.[0]?.createdAtMs ?? updatedAtMs;
-    const pluginId = proj?.pluginId;
-    const deviceId = proj?.deviceId || cand.subdirName || "unknown";
-    const platform: PlatformKind = proj?.platform || "desktop";
-    const deviceLabel = proj?.deviceLabel || deviceId;
+    const pluginId = extracted?.pluginId ?? proj?.pluginId;
+    const deviceId = extracted?.deviceId || proj?.deviceId || cand.subdirName || "unknown";
+    const platform: PlatformKind = extracted?.platform || (proj?.platform as PlatformKind | undefined) || "desktop";
+    const deviceLabel = extracted?.deviceLabel || proj?.deviceLabel || deviceId;
 
     const summary: GlobalSessionSummaryItem = {
       sessionId: cand.sessionId,
@@ -195,8 +263,8 @@ export class GlobalSessionIndex {
       createdAtMs,
       updatedAtMs,
       messageCount: proj?.messages?.length ?? jsonlRes?.entries.length ?? 0,
-      modelId: proj?.modelId ?? "",
-      thinkingLevel: proj?.thinkingLevel ?? "high",
+      modelId: extracted?.modelId ?? proj?.modelId ?? "",
+      thinkingLevel: extracted?.thinkingLevel ?? proj?.thinkingLevel ?? "high",
       ...(pluginId ? { pluginId } : {}),
       deviceId,
       platform,
@@ -204,7 +272,8 @@ export class GlobalSessionIndex {
       sessionDir: cand.dir,
       jsonlPath: cand.jsonl?.fullPath ?? null,
       projectionPath: projPath,
-      lastOutcome: extractLastOutcome(proj),
+      lastOutcome: extracted?.lastOutcome !== undefined ? extracted.lastOutcome : extractLastOutcome(proj),
+      ...(extracted?.meta ? { meta: extracted.meta } : {}),
     };
     return {
       dir: cand.dir,
@@ -220,6 +289,7 @@ export class GlobalSessionIndex {
   }
 
   async scan(): Promise<GlobalSessionSummaryItem[]> {
+    const gen = ++this.generation;
     const dirtySnapshot = new Set(this.dirtyKeys);
     const dirs = await this.listTargetDirs();
     const groups = new Map<string, GroupCandidate>();
@@ -340,7 +410,7 @@ export class GlobalSessionIndex {
       const built = await this.buildSummary(cand);
       if (!built) continue;
       seenKeys.add(key);
-      if (!this.dirtyKeys.has(key) || dirtySnapshot.has(key)) {
+      if (gen === this.generation && (!this.dirtyKeys.has(key) || dirtySnapshot.has(key))) {
         this.cache.set(key, built);
         this.dirtyKeys.delete(key);
       }
@@ -352,10 +422,12 @@ export class GlobalSessionIndex {
       const prev = deduped.get(item.sessionId);
       if (!prev || item.updatedAtMs > prev.updatedAtMs) deduped.set(item.sessionId, item);
     }
-    for (const key of this.cache.keys()) if (!seenKeys.has(key)) this.cache.delete(key);
-    this.bySessionId.clear();
-    for (const [id, item] of deduped.entries()) this.bySessionId.set(id, item);
-    this.hasScanned = true;
+    if (gen === this.generation) {
+      for (const key of this.cache.keys()) if (!seenKeys.has(key)) this.cache.delete(key);
+      this.bySessionId.clear();
+      for (const [id, item] of deduped.entries()) this.bySessionId.set(id, item);
+      this.hasScanned = true;
+    }
     return [...deduped.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs || b.sessionId.localeCompare(a.sessionId));
   }
 
@@ -372,6 +444,8 @@ export class GlobalSessionIndex {
         if (q && !`${s.title}\n${s.deviceLabel}\n${s.deviceId}\n${s.sessionId}\n${s.platform}`.toLowerCase().includes(q)) {
           return false;
         }
+        if (this.opts.matchFilter && !this.opts.matchFilter(s, opts)) return false;
+        if (opts.matchFilter && !opts.matchFilter(s)) return false;
         return true;
       })
       .map((s) => ({

@@ -1,12 +1,12 @@
 import { ToolCallCategorySchema } from "@anyscreendive/protocol";
-import { chatPick } from "./chatI18n";
+import { chatPick } from "./chatI18n.ts";
 import type {
   SwiftChatMessage,
   SwiftRunCard,
   TokenUsage,
   ToolCallCategory,
   TurnPhase,
-} from "../types";
+} from "../types.ts";
 
 const phaseLabelText = (phase: TurnPhase): string | null => {
   switch (phase) {

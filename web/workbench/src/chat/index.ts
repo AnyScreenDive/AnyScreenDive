@@ -9,7 +9,17 @@ export {
   type ChatAppProps,
   type ChatWorkbenchViewProps,
 } from "./App";
-export { ChatThread, type ChatThreadProps } from "./components/ChatThread";
+export { ChatThread, isInteractiveScrollTarget, type ChatThreadProps } from "./components/ChatThread";
+export {
+  CodeBlockView,
+  InlineReportBtn,
+  RichEditorialText,
+  decorateRichTokens,
+  type RichEditorialTextProps,
+  type RichTextSegment,
+  type RichTextToken,
+} from "./components/RichEditorialText";
+export { UserPromptCard, type UserPromptCardProps } from "./components/UserPromptCard";
 export { ReadOnlyThreadReplay, type ReadOnlyThreadReplayProps } from "./components/ReadOnlyThreadReplay";
 export {
   ChatStore,
@@ -39,6 +49,7 @@ export {
 export {
   inferPlatformHint,
   normalizeChatState,
+  type NormalizeChatStateOptions,
 } from "./components/aguiNormalizer";
 export {
   extractReportMeta,

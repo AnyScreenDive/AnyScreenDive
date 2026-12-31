@@ -7,8 +7,9 @@ import html
 import json
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from skydive_ext.engine.credentials import mask_secrets
 from skydive_ext.report.media import probe_video_duration_ms as _probe_video_duration_ms
@@ -333,7 +334,36 @@ def _apply_segments_and_pi(
     return cum, svids, smeta, stools, sgoals, sfatals, rebuilt, r_as, r_acts, ret_p, ov_p, conf_p
 
 
-def build_unified_report_data(run_dir: Path, *, title: str | None = None, asset_prefix: str = ".", include_segments: bool = True) -> dict[str, Any]:
+@dataclass(frozen=True)
+class ReportBrandTheme:
+    """Optional branding and theme overrides for unified HTML reports."""
+
+    report_title_suffix: str = "Skydive Report"
+    default_report_title: str = "AnyScreenDive Automation Report"
+    default_theme: Literal["light", "dark"] = "light"
+    extra_css: str = ""
+    brand_label: str = ""
+
+
+_DEFAULT_BRAND_THEME = ReportBrandTheme()
+_REGISTERED_BRAND_THEME: ReportBrandTheme | None = None
+
+
+def register_report_brand_theme(theme: ReportBrandTheme | None) -> ReportBrandTheme:
+    """Register (or clear when ``None``) the process-wide default report brand/theme."""
+    global _REGISTERED_BRAND_THEME
+    _REGISTERED_BRAND_THEME = theme
+    return _REGISTERED_BRAND_THEME or _DEFAULT_BRAND_THEME
+
+
+def build_unified_report_data(
+    run_dir: Path,
+    *,
+    title: str | None = None,
+    asset_prefix: str = ".",
+    include_segments: bool = True,
+    default_title: str | None = None,
+) -> dict[str, Any]:
     """Load run directory artifacts into the unified cinema report payload."""
     from skydive_ext.engine.cross_stage_ledger import collect_ledger_entries_from_run
 
@@ -502,7 +532,7 @@ def build_unified_report_data(run_dir: Path, *, title: str | None = None, asset_
         m_a = re.search(r"「([^」]{2,14})」", str(p_stgs[0].get("assert") or p_stgs[0].get("assert_spec") or "")) if p_stgs else None
         resolved_t = f"Web 验收 · {m_a.group(1)}" if m_a else "Web 端自动化验收"
     else:
-        resolved_t = "AnyScreenDive Automation Report"
+        resolved_t = (default_title or _DEFAULT_BRAND_THEME.default_report_title).strip() or _DEFAULT_BRAND_THEME.default_report_title
     fs_ms = stages_out[0]["video_start_ms"] if stages_out else 0.0
     return {
         "meta": {
@@ -544,7 +574,7 @@ def _load_report_viewer_assets() -> tuple[str, str]:
 
 
 _SHELL_HTML = (
-    '<!DOCTYPE html>\n<html lang="__HTML_LANG__" data-theme="light">\n<head>\n<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
+    '<!DOCTYPE html>\n<html lang="__HTML_LANG__" data-theme="__DEFAULT_THEME__">\n<head>\n<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
     '<meta name="anyscreendive-agent-entry" content="./agent-manifest.json" /><meta name="anyscreendive-agent-digest" content="./digest.txt" />\n'
     '<link rel="alternate" type="application/json" title="Agent Manifest" href="./agent-manifest.json" /><link rel="alternate" type="text/plain" title="Agent Digest" href="./digest.txt" />'
     '<link rel="alternate" type="application/json" title="Run Summary" href="./summary.json" /><link rel="alternate" type="application/json" title="Run Card" href="./run-card.json" />'
@@ -552,7 +582,7 @@ _SHELL_HTML = (
     "<title>__PAGE_TITLE__</title>\n<style>__VIEWER_CSS__</style>\n</head>\n<body>\n"
     "<!-- ANYSCREENDIVE_AGENT_DATA: Read ./agent-manifest.json, ./digest.txt, or ./run-card.json directly. -->\n"
     '<div class="app" data-layout="unified-cinema" data-platform="__PLATFORM__" data-outcome="__OUTCOME__">'
-    '<header class="topbar"><div class="top-left"><span class="platform-pill" id="platformPill"></span><h1 class="run-title" id="runTitle"></h1><span class="verdict-pill __VERDICT_CLS__" id="verdictPill">__VERDICT_TEXT__</span><span class="top-stats tnum" id="topStats"></span></div>'
+    '<header class="topbar"><div class="top-left">__BRAND_BADGE__<span class="platform-pill" id="platformPill"></span><h1 class="run-title" id="runTitle"></h1><span class="verdict-pill __VERDICT_CLS__" id="verdictPill">__VERDICT_TEXT__</span><span class="top-stats tnum" id="topStats"></span></div>'
     '<div class="top-right"><button type="button" class="fail-jumper press hidden" id="failJumper"></button><button type="button" class="top-btn icon-only press" id="themeBtn">☾</button><button type="button" class="top-btn press is-active" id="drawerToggleBtn">详情侧栏</button><button type="button" class="top-btn press" id="metaBtn">元信息</button></div></header>'
     '<div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="ledgerSlot">__LEDGER_HTML__</div>'
     '<main class="workspace"><section class="cinema"><div class="canvas-stage" id="canvasStage"></div><div class="context-bar" id="contextBar"></div>'
@@ -594,7 +624,7 @@ _FALLBACK_JS = r"""(function () {
   const stageByIdx = new Map(STAGES.map((s) => [s.index, s])), assertById = new Map([...(REPORT.round_assertions || []), ...ALL_ASSERTIONS].map((a) => [a.id, a])), actionById = new Map([...(REPORT.round_actions || []), ...ALL_ACTIONS].map((a) => [a.id, a]));
   const $ = (id) => document.getElementById(id), esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const PI_LABELS = { confirm_pass: 'Pi 复核（确认通过）', override_pass: 'Pi 复核改判通过', confirm_fail: 'Pi 复核确认失败', confirm_inconclusive: 'Pi 复核无法判定' };
-  const state = { theme: 'light', showSuperseded: false, stageRoundByIdx: {}, stageIndex: M.initial_stage_index || (ACTIVE_STAGES[0]?.index ?? STAGES[0]?.index ?? 1), drawerTab: 'assertions', canvasMode: 'assert', activeAssertionId: M.initial_assertion_id || ALL_ASSERTIONS[0]?.id || null, activeActionId: ALL_ACTIONS[0]?.id || null, activeVideoSourceId: VIDEO_SOURCES[0]?.id || 'primary', currentMs: 0 };
+  const state = { theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light', showSuperseded: false, stageRoundByIdx: {}, stageIndex: M.initial_stage_index || (ACTIVE_STAGES[0]?.index ?? STAGES[0]?.index ?? 1), drawerTab: 'assertions', canvasMode: 'assert', activeAssertionId: M.initial_assertion_id || ALL_ASSERTIONS[0]?.id || null, activeActionId: ALL_ACTIONS[0]?.id || null, activeVideoSourceId: VIDEO_SOURCES[0]?.id || 'primary', currentMs: 0 };
   const videoEl = $('run-video') || document.createElement('video'), videoBlobCache = new Map();
   let isScrubbing = false, lastLiveHudKey = null, currentRawVideoUrl = VIDEO_SOURCES[0]?.url || M.video_url || '';
   if (M.has_video && currentRawVideoUrl && videoEl.getAttribute('src') !== currentRawVideoUrl) videoEl.src = currentRawVideoUrl;
@@ -634,12 +664,24 @@ _FALLBACK_JS = r"""(function () {
 })();"""
 
 
-def render_unified_html_report(run_dir: Path | str, *, title: str | None = None, asset_prefix: str = ".") -> str:
+def render_unified_html_report(
+    run_dir: Path | str,
+    *,
+    title: str | None = None,
+    asset_prefix: str = ".",
+    brand_theme: ReportBrandTheme | None = None,
+) -> str:
     from skydive_ext.engine.credentials import has_cjk
     from skydive_ext.engine.cross_stage_ledger import render_ledger_html
 
+    theme = brand_theme or _REGISTERED_BRAND_THEME or _DEFAULT_BRAND_THEME
     run_path = Path(run_dir)
-    data = build_unified_report_data(run_path, title=title, asset_prefix=asset_prefix)
+    data = build_unified_report_data(
+        run_path,
+        title=title,
+        asset_prefix=asset_prefix,
+        default_title=theme.default_report_title,
+    )
     forensics = "".join(f'<div data-forensics-stage="{int(s["index"])}">{b}</div>' for s in data["stages"] if (b := s.pop("_forensics_html", "")))
     vid_url = _safe_href(data["meta"]["video_url"])
     vid_slot = f'<div class="hidden"><video id="run-video" preload="metadata" playsinline muted src="{html.escape(vid_url, quote=True)}"></video></div>' if (data["meta"]["has_video"] and vid_url) else ""
@@ -660,9 +702,17 @@ def render_unified_html_report(run_dir: Path | str, *, title: str | None = None,
     )
     html_lang = "zh-CN" if has_cjk(str(data["meta"].get("goal") or data["meta"].get("title") or "")) else "en"
     vcss, vjs = _load_report_viewer_assets()
+    if theme.extra_css.strip():
+        vcss = f"{vcss}\n{re.sub(r'</style', r'<\\/style', theme.extra_css, flags=re.IGNORECASE)}"
+    suffix = theme.report_title_suffix.strip()
+    page_title = f"{data['meta']['title']} · {suffix}" if suffix else str(data["meta"]["title"])
+    default_theme = "dark" if theme.default_theme == "dark" else "light"
+    brand_badge = f'<span class="brand-badge">{html.escape(theme.brand_label.strip(), quote=True)}</span>' if theme.brand_label.strip() else ""
     tokens = {
         "__HTML_LANG__": html_lang,
-        "__PAGE_TITLE__": html.escape(f"{data['meta']['title']} · Skydive Report", quote=True),
+        "__DEFAULT_THEME__": default_theme,
+        "__BRAND_BADGE__": brand_badge,
+        "__PAGE_TITLE__": html.escape(page_title, quote=True),
         "__OPTIONAL_ALT_LINKS__": alt_links,
         "__VIEWER_CSS__": vcss,
         "__PLATFORM__": html.escape(str(data["meta"]["platform"] or "unknown"), quote=True),

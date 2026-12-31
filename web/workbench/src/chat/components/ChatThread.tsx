@@ -207,11 +207,24 @@ export function buildThreadScrollSignal(messages: SwiftChatMessage[], pendingQue
   return `${messages.length}:${last.id}:${(last.text ?? "").length}:${last.thinkingText?.length ?? 0}:${tcs.length}:${tcSig}:${last.aguiSurfaces?.length ?? 0}:${runs.join("|")}${ask}`;
 }
 
+const INTERACTIVE_SCROLL_TARGET_SELECTOR = 'button, a, input, textarea, select, [role="button"]';
+
+export function isInteractiveScrollTarget(target: EventTarget | null): boolean {
+  return Boolean(
+    target &&
+      typeof target === "object" &&
+      "closest" in target &&
+      typeof (target as Element).closest === "function" &&
+      (target as Element).closest(INTERACTIVE_SCROLL_TARGET_SELECTOR),
+  );
+}
+
 function ActiveChatStage(p: {
   state: SwiftChatState; deviceKind: "mobile" | "browser" | "desktop"; readOnly: boolean; showAuthBanner: boolean; authBanner: ReactNode; composerFooterNote?: string; msgMap: Map<string, SwiftChatMessage>;
   precedingUserPromptById: Map<string, string>; latestAssistantId: string | null;
   latestRunTarget: { messageId: string; runId: string } | null;
   thinkingStartedAtMs?: number | null; thinkingFloorMs?: number | null;
+  summarizeCostFn: typeof summarizeSessionCost;
   composer: ReactNode; onEditInComposer: (text: string) => void;
 }) {
   const { state, readOnly } = p;
@@ -237,7 +250,7 @@ function ActiveChatStage(p: {
     const hadSmooth = scrollUnlockRef.current !== null;
     if (hadSmooth) {
       scrollUnlockRef.current?.();
-      el.scrollTo({ top: el.scrollTop, behavior: "instant" });
+      el.scrollTo({ top: el.scrollTop, behavior: "auto" });
     }
     progRef.current = false;
     const maxScroll = el.scrollHeight - el.clientHeight;
@@ -295,7 +308,10 @@ function ActiveChatStage(p: {
   const hasInlineStatus = hasInlineLiveStatus(latestMsg, isBusy, state.activeTurnPhase);
   const showPostRunSummary = !readOnly && !state.isCheckingPrompt && !state.pendingQuestion && shouldShowPostRunSummaryHint(latestMsg, isBusy, state.activeTurnPhase);
   const compiling = useMemo(() => findActiveCompilingCard(msgs), [msgs]);
-  const cost = useMemo(() => summarizeSessionCost(msgs, state.piModel, state.strongModel), [msgs, state.piModel, state.strongModel]);
+  const cost = useMemo(
+    () => p.summarizeCostFn(msgs, state.piModel, state.strongModel),
+    [p.summarizeCostFn, msgs, state.piModel, state.strongModel],
+  );
   const compLabel = compiling
     ? formatCompilingHeadline(
       compiling.compilingMessage,
@@ -340,7 +356,9 @@ function ActiveChatStage(p: {
         className="thread-viewport flex-1 overflow-y-auto overflow-x-hidden px-7 pt-5 pb-4"
         onScroll={onScroll}
         onWheel={(e) => interruptAutoScroll(e.currentTarget, e.deltaY < 0)}
-        onPointerDown={(e) => interruptAutoScroll(e.currentTarget)}
+        onPointerDown={(e) => {
+          if (!isInteractiveScrollTarget(e.target)) interruptAutoScroll(e.currentTarget);
+        }}
         onTouchStart={(e) => interruptAutoScroll(e.currentTarget)}
       >
         <div ref={colRef} className="w-full max-w-[780px] mx-auto flex flex-col gap-4 pb-12">
@@ -420,6 +438,11 @@ export interface ChatThreadProps {
   onConsumeInsertSignal?: (nonce: number) => void;
   authBanner?: ReactNode;
   showAuthBanner?: boolean;
+  formatDeviceBadge?: (raw: string | null | undefined, platform: PlatformKind) => string;
+  summarizeCost?: typeof summarizeSessionCost;
+  composerOverride?: ReactNode;
+  starterItems?: readonly StarterPromptCard[];
+  renderStarterCard?: (item: StarterPromptCard, ctx: { disabled: boolean; onSelect: () => void }) => ReactNode;
   composerFooterNote?: string;
   starterHeader?: ReactNode;
   emptyStateSubtitle?: ReactNode;
@@ -430,7 +453,8 @@ const noopEdit = () => undefined;
 export function ChatThread({
   state, readOnly = false, isHydrated = true, initialPlatform = null, deviceKind, initialDeviceLabel = null,
   thinkingStartedAtMs, thinkingFloorMs, insertSignal, onConsumeInsertSignal,
-  authBanner, showAuthBanner, composerFooterNote, starterHeader, emptyStateSubtitle,
+  authBanner, showAuthBanner, formatDeviceBadge, summarizeCost, composerOverride, starterItems, renderStarterCard,
+  composerFooterNote, starterHeader, emptyStateSubtitle,
 }: ChatThreadProps) {
   const { pick } = useChatLang();
   const llm = useWorkbenchStore((store) => store.settings?.llm);
@@ -520,21 +544,25 @@ export function ChatThread({
   );
   const isCentered = msgs.length === 0;
   const usePi = state.usePiHarness !== false;
-  const composer = readOnly ? null : (
-    <ChatComposer
-      placeholder={isBusy && usePi ? pick("Running · Enter to queue · ⌘↵ to steer", "执行中，回车加入排队 · ⌘↵ 立即插话") : pick("Describe actions and expected outcomes, / commands, @ mentions…", "描述操作和预期结果，/ 命令，@ 引用…")}
-      isCentered={isCentered} isBusy={isBusy} usePiHarness={usePi} hasPendingQuestion={Boolean(state.pendingQuestion)}
-      piModel={state.piModel ?? state.availablePiModels?.[0] ?? ""} availablePiModels={state.availablePiModels}
-      piThinkingLevel={state.piThinkingLevel ?? "medium"}
-      skills={Array.isArray(state.skills) ? state.skills : []} userHistory={userHistory}
-      fillSignal={fillSignal} insertSignal={insertSignal} onConsumeFillSignal={consumeFill}
-      onConsumeInsertSignal={onConsumeInsertSignal} contextWindowState={effectiveContextState}
-      mentionSources={state.mentionSources} goldenCases={Array.isArray(state.goldenCases) ? state.goldenCases : []}
-      platform={platform} onStop={handleStop} onSteer={handleSteer} onEnqueueFollowUp={handleQueue} onExportTranscript={handleExport}
-    />
-  );
+  const composer = readOnly
+    ? null
+    : composerOverride !== undefined
+      ? composerOverride
+      : (
+        <ChatComposer
+          placeholder={isBusy && usePi ? pick("Running · Enter to queue · ⌘↵ to steer", "执行中，回车加入排队 · ⌘↵ 立即插话") : pick("Describe actions and expected outcomes, / commands, @ mentions…", "描述操作和预期结果，/ 命令，@ 引用…")}
+          isCentered={isCentered} isBusy={isBusy} usePiHarness={usePi} hasPendingQuestion={Boolean(state.pendingQuestion)}
+          piModel={state.piModel ?? state.availablePiModels?.[0] ?? ""} availablePiModels={state.availablePiModels}
+          piThinkingLevel={state.piThinkingLevel ?? "medium"}
+          skills={Array.isArray(state.skills) ? state.skills : []} userHistory={userHistory}
+          fillSignal={fillSignal} insertSignal={insertSignal} onConsumeFillSignal={consumeFill}
+          onConsumeInsertSignal={onConsumeInsertSignal} contextWindowState={effectiveContextState}
+          mentionSources={state.mentionSources} goldenCases={Array.isArray(state.goldenCases) ? state.goldenCases : []}
+          platform={platform} onStop={handleStop} onSteer={handleSteer} onEnqueueFollowUp={handleQueue} onExportTranscript={handleExport}
+        />
+      );
   const rawBadgeLabel = state.deviceLabel?.trim() || initialDeviceLabel?.trim() || "";
-  const badgeText = formatDeviceBadgeText(rawBadgeLabel, platform);
+  const badgeText = (formatDeviceBadge ?? formatDeviceBadgeText)(rawBadgeLabel, platform);
   const rawSerial = transport.serial?.trim() || "";
   const badgeTitle = rawBadgeLabel
     ? (rawSerial && !rawBadgeLabel.includes(rawSerial) ? `${rawBadgeLabel} (${rawSerial})` : rawBadgeLabel)
@@ -543,7 +571,8 @@ export function ChatThread({
   const isUsbSession = rawBadgeLabel.includes("USB") || routeHash.startsWith("#/device/usb/");
   const isVmSession = routeHash.startsWith("#/device/vm/");
   const copySubtitle = emptyStateCopy(platform, isUsbSession, isVmSession, pick);
-  const starters = useMemo(() => getPlatformStarterPrompts(platform, pick), [platform, pick]);
+  const defaultStarters = useMemo(() => getPlatformStarterPrompts(platform, pick), [platform, pick]);
+  const starters = starterItems ?? defaultStarters;
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -594,18 +623,23 @@ export function ChatThread({
               {(state.followUpQueue?.length ?? 0) > 0 && <FollowUpQueueBar items={state.followUpQueue ?? []} />}
               {composer}
               {composerFooterNote && <div className="text-center text-[11px] leading-[1.3] text-chat-tertiary select-none -mt-3">{composerFooterNote}</div>}
-              {!awaiting && !isUsbSession && (
+              {!awaiting && !isUsbSession && starters.length > 0 && (
                 <section className="starters" aria-label={pick("Starter prompts", "任务示例")}>
                   {starterHeader}
                   <ul className="starter-grid">
                     {starters.map((item) => {
+                      const disabled = isBusy || Boolean(state.pendingQuestion);
+                      const onSelect = () => handleEdit(item.prompt);
+                      if (renderStarterCard) {
+                        return <li key={item.id}>{renderStarterCard(item, { disabled, onSelect })}</li>;
+                      }
                       const Icon = STARTER_ICONS[item.icon];
                       return (
                         <li key={item.id}>
                           <button
                             type="button" className="starter-card" title={item.subtitle} aria-description={item.subtitle}
-                            disabled={isBusy || Boolean(state.pendingQuestion)}
-                            onClick={() => handleEdit(item.prompt)}
+                            disabled={disabled}
+                            onClick={onSelect}
                           >
                             <span className="starter-card-icon"><Icon size={14} strokeWidth={1.6} aria-hidden="true" /></span>
                             <span className="starter-card-body">
@@ -629,6 +663,7 @@ export function ChatThread({
             state={state} deviceKind={effectiveDeviceKind} readOnly={readOnly} showAuthBanner={!readOnly && showAuth} authBanner={effectiveAuthBanner} composerFooterNote={composerFooterNote} msgMap={msgMap} precedingUserPromptById={prevPromptMap}
             latestAssistantId={latestAssistantId} latestRunTarget={latestRunTarget}
             thinkingStartedAtMs={thinkingStartedAtMs} thinkingFloorMs={thinkingFloorMs}
+            summarizeCostFn={summarizeCost ?? summarizeSessionCost}
             composer={composer} onEditInComposer={readOnly ? noopEdit : handleEdit}
           />
         )}

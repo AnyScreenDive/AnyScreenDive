@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { ArrowUpRight, Puzzle, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -27,6 +27,7 @@ export interface DeviceSkillPopoverProps {
   readonly skills?: readonly PluginSkillItemDTO[];
   readonly onManageSkills?: () => void;
   readonly groupBySource?: boolean;
+  readonly renderSkillMeta?: (skill: PluginSkillItemDTO) => ReactNode;
 }
 
 export function DeviceSkillPopover({
@@ -36,6 +37,7 @@ export function DeviceSkillPopover({
   skills: skillsProp,
   onManageSkills,
   groupBySource = false,
+  renderSkillMeta,
 }: DeviceSkillPopoverProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -98,6 +100,7 @@ export function DeviceSkillPopover({
               {sk.name}
             </span>
             <span className="wb-badge is-green shrink-0">{sourceLabel}</span>
+            {renderSkillMeta?.(sk)}
           </span>
           {desc ? (
             <span className="text-[11px] leading-[1.35] text-wb-muted line-clamp-2">

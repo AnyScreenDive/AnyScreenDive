@@ -16,6 +16,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
+    },
+    "./input-map": {
+      "types": "./dist/input-map.d.ts",
+      "import": "./src/input-map.ts"
     }
   },
   "files": [

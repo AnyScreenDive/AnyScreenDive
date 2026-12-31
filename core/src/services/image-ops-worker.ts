@@ -3,10 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import pRetry from "p-retry";
-import { errorMessage } from "../shared/utils.ts";
+import { errorMessage, isBusyRetryError } from "../shared/utils.ts";
 
-const BUSY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
-const BUSY_RE = /database is (?:locked|busy)|ebusy|sharing violation|used by another process/i;
+export { isBusyRetryError };
+
 const COOKIE_COLS = "host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, has_expires, samesite";
 
 export interface RawCookieRow {
@@ -31,13 +31,6 @@ export type CropImageResponse =
   | { readonly ok: false; readonly error: string };
 export type ImageOpsWorkerRequest = ReadCookiesSqliteRequest | CropImageRequest;
 export type ImageOpsWorkerResponse = ReadCookiesSqliteResponse | CropImageResponse;
-
-const isBusyError = (err: unknown): boolean => {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown };
-  return (typeof e.code === "string" && BUSY_CODES.has(e.code.toUpperCase())) || e.errcode === 5 || e.errcode === 6
-    || BUSY_RE.test(`${String(e.errstr ?? "")} ${String(e.message ?? "")}`);
-};
 
 async function readCookiesSqlite(req: ReadCookiesSqliteRequest): Promise<ReadCookiesSqliteResponse> {
   const { DatabaseSync } = await import("node:sqlite");
@@ -76,11 +69,11 @@ async function readCookiesSqlite(req: ReadCookiesSqliteRequest): Promise<ReadCoo
       } finally { await rm(tmp, { recursive: true, force: true }).catch(() => {}); }
     }, {
       retries: Math.max(0, req.retries ?? 3), minTimeout: Math.max(0, req.retryDelayMs ?? 120),
-      factor: 2, unref: true, shouldRetry: (error) => isBusyError(error),
+      factor: 2, unref: true, shouldRetry: (error) => isBusyRetryError(error),
     });
     return { ok: true, ...data };
   } catch (err) {
-    return { ok: false, code: isBusyError(err) ? "DB_LOCKED_EBUSY" : "SQLITE_FAILED", message: errorMessage(err) };
+    return { ok: false, code: isBusyRetryError(err) ? "DB_LOCKED_EBUSY" : "SQLITE_FAILED", message: errorMessage(err) };
   }
 }
 

@@ -9,7 +9,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image, ImageChops, ImageStat
 
@@ -25,6 +25,7 @@ class MotionDiffResult:
     changed_blocks: int
     total_blocks: int
     mean_l1: float
+    contrast_delta: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,9 @@ class SettleOptions:
     min_dwell_ms: int = 0
     target_norm: tuple[float, float] | None = None
     is_video_feed: bool = False
+    mode: Literal["motion", "full"] = "motion"
+    top_crop: float = 0.0
+    bottom_crop: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -185,21 +189,43 @@ class MotionGate:
         self.rows = max(2, int(rows))
         self.block_thresh = float(block_thresh)
 
-    def compare(self, a: DeviceFrame | None, b: DeviceFrame | None) -> MotionDiffResult:
-        ia = _as_motion_image(a, allow_jpeg=True) if a is not None else None
-        ib = _as_motion_image(b, allow_jpeg=True) if b is not None else None
+    def compare(
+        self,
+        a: DeviceFrame | None,
+        b: DeviceFrame | None,
+        *,
+        mode: Literal["motion", "full"] = "motion",
+        top_crop: float = 0.0,
+        bottom_crop: float = 0.0,
+    ) -> MotionDiffResult:
+        if mode not in ("motion", "full"):
+            raise ValueError(f"Unsupported compare mode: {mode!r}")
+        tc, bc = float(top_crop), float(bottom_crop)
+        if tc < 0.0 or bc < 0.0 or tc + bc >= 1.0:
+            raise ValueError(f"Invalid crop fractions: top_crop={tc}, bottom_crop={bc}")
+        prefer_motion = mode == "motion"
+        ia = _frame_image(a, prefer_motion=prefer_motion, allow_jpeg=True, scale_motion=prefer_motion) if a is not None else None
+        ib = _frame_image(b, prefer_motion=prefer_motion, allow_jpeg=True, scale_motion=prefer_motion) if b is not None else None
         if ia is None or ib is None:
-            return MotionDiffResult(0.0, 0, self.cols * self.rows, 0.0)
+            return MotionDiffResult(0.0, 0, self.cols * self.rows, 0.0, 0.0)
         if ia.size != ib.size:
             ib = ib.resize(ia.size, Image.Resampling.BILINEAR)
+        if tc > 0.0 or bc > 0.0:
+            w, h = ia.size
+            py0 = max(0, min(h - 1, int(round(h * tc))))
+            py1 = max(py0 + 1, min(h, int(round(h * (1.0 - bc)))))
+            ia, ib = ia.crop((0, py0, w, py1)), ib.crop((0, py0, w, py1))
         diff = ImageChops.difference(ia, ib)
         changed, l1_tot, samples, _ = _block_diff(diff, self.cols, self.rows, channels=3, thresh=self.block_thresh, step_div=4)
         total_blocks = self.cols * self.rows
+        std_a = float(ImageStat.Stat(ia.convert("L")).stddev[0])
+        std_b = float(ImageStat.Stat(ib.convert("L")).stddev[0])
         return MotionDiffResult(
             changed_ratio=changed / float(max(1, total_blocks)),
             changed_blocks=changed,
             total_blocks=total_blocks,
-            mean_l1=(l1_tot / float(max(1, samples * 3))),
+            mean_l1=(l1_tot / float(max(1, samples))),
+            contrast_delta=round(abs(std_b - std_a), 4),
         )
 
     def compute_band_changed_ratio(self, a: DeviceFrame, b: DeviceFrame, y0_norm: float, y1_norm: float) -> float:
@@ -342,12 +368,12 @@ async def wait_for_settled_frame(
             if onset and quiet_since is not None and (time.monotonic() - quiet_since) >= quiet_s and (time.monotonic() - t0) >= dwell_s:
                 break
             continue
-        inter = motion.compare(cur, nxt).changed_ratio
-        net = motion.compare(ref_frame, nxt).changed_ratio
+        inter = motion.compare(cur, nxt, mode=cfg.mode, top_crop=cfg.top_crop, bottom_crop=cfg.bottom_crop).changed_ratio
+        net = motion.compare(ref_frame, nxt, mode=cfg.mode, top_crop=cfg.top_crop, bottom_crop=cfg.bottom_crop).changed_ratio
         cur = nxt
         if net > peak_diff:
             peak_diff, peak_frame = net, nxt
-        if net >= cfg.onset_ratio:
+        if has_feed_nav_onset(motion, ref_frame, nxt, net) if cfg.is_video_feed else (net >= cfg.onset_ratio):
             onset = True
         if onset:
             if inter <= cfg.inter_motion_max:
@@ -360,7 +386,10 @@ async def wait_for_settled_frame(
             break
     return SettleResult(
         frame=cur,
-        diff_from_ref=round(motion.compare(ref_frame, cur).changed_ratio, 4),
+        diff_from_ref=round(
+            motion.compare(ref_frame, cur, mode=cfg.mode, top_crop=cfg.top_crop, bottom_crop=cfg.bottom_crop).changed_ratio,
+            4,
+        ),
         peak_frame=peak_frame,
         onset_detected=onset,
         elapsed_ms=round((time.monotonic() - t0) * 1000.0, 1),

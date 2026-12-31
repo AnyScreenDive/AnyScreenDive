@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { zipSync } from "fflate";
 import { parsePluginId, SessionIdSchema } from "@anyscreendive/protocol";
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
-import { AuthCookieManager } from "../src/server/auth-cookie.ts";
-import { ChromeCookieImporter } from "../src/services/chrome-cookies.ts";
+import { AuthCookieManager, sanitizeRedirectTarget } from "../src/server/auth-cookie.ts";
+import { bufferWsUntilReady } from "../src/server/ws-hub.ts";
+import { ChromeCookieImporter, isBusyRetryError } from "../src/services/chrome-cookies.ts";
 import { extractSkillZipSafe } from "../src/services/skills/skill-worker.ts";
 
 function makeZipWithSymlinkAttr(name: string): Uint8Array {
@@ -97,6 +99,119 @@ test("AuthCookieManager rejects cross-port Host and Origin bypasses", () => {
   assert.equal(mgr.verifyHttpHeaders({ host: "127.0.0.1:19627", origin: "http://127.0.0.1:19999", cookie }).status, 403);
   assert.equal(mgr.verifyHttpHeaders({ host: "127.0.0.1:19627", origin: "http://localhost:8080", cookie }).status, 403);
   assert.equal(mgr.verifyHttpHeaders({ host: "127.0.0.1:19627", origin: "null", cookie }).status, 403);
+});
+
+test("isBusyRetryError handles both p-retry v6 error and v9 { error } shapes", () => {
+  const busyErr = Object.assign(new Error("SQLITE_BUSY: database is locked"), { code: "EBUSY" });
+  const fatalErr = new Error("ENOENT: no such file");
+  const errWithNestedProp = Object.assign(new Error("database is busy"), { error: "unrelated" });
+
+  // v6 shape: direct Error / error-like object
+  assert.equal(isBusyRetryError(busyErr), true);
+  assert.equal(isBusyRetryError({ errcode: 5 }), true);
+  assert.equal(isBusyRetryError(errWithNestedProp), true);
+  assert.equal(isBusyRetryError(fatalErr), false);
+
+  // v9 shape: RetryContext { error, attemptNumber, retriesLeft }
+  assert.equal(isBusyRetryError({ error: busyErr, attemptNumber: 1, retriesLeft: 2 }), true);
+  assert.equal(isBusyRetryError({ error: { code: "EACCES" }, attemptNumber: 1, retriesLeft: 2 }), true);
+  assert.equal(isBusyRetryError({ error: fatalErr, attemptNumber: 1, retriesLeft: 2 }), false);
+  assert.equal(isBusyRetryError(null), false);
+});
+
+test("AuthCookieManager options, sanitizeRedirectTarget, ChromeCookieImporter hooks, and bufferWsUntilReady", async () => {
+  let clockMs = 1_000_000;
+  const mgr = new AuthCookieManager({
+    token: "tok-xyz",
+    bindHost: "127.0.0.1",
+    port: 19627,
+    cookieName: "custom_sid",
+    tokenHeader: "X-Custom-Token",
+    now: () => clockMs,
+    allowPortlessLoopbackHost: true,
+    ticketTtlMs: 5_000,
+  });
+  assert.equal(mgr.token, "tok-xyz");
+  assert.equal(mgr.isAllowedHost("localhost"), true);
+  assert.equal(mgr.isAllowedHost("127.0.0.1:19999"), false);
+  const { setCookieHeader } = mgr.createSessionForBearer();
+  assert.ok(setCookieHeader.startsWith("custom_sid="));
+  assert.equal(mgr.validateSessionCookie(setCookieHeader.split(";")[0]!), true);
+  const ticket = mgr.issueBootstrapTicket("/devices");
+  clockMs += 6_000;
+  assert.equal(mgr.consumeBootstrapTicket(ticket.ticket), null);
+  assert.equal(sanitizeRedirectTarget("/ok?a=1"), "/ok?a=1");
+  assert.equal(sanitizeRedirectTarget("//evil.example"), "/");
+  assert.equal(sanitizeRedirectTarget("/a\\b"), "/");
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "asd-cookie-hooks-"));
+  try {
+    const profDir = path.join(root, "Default");
+    await mkdir(profDir, { recursive: true });
+    await writeFile(path.join(profDir, "Cookies"), "placeholder");
+    const importer = new ChromeCookieImporter({
+      nowUnix: () => 1_700_000_000,
+      snapshotReader: async () => ({
+        ok: true,
+        dbVersion: 24,
+        rows: [
+          {
+            hostKey: "example.com",
+            name: "alive",
+            plainValue: "1",
+            encryptedValue: new Uint8Array(0),
+            path: "/",
+            expiresUtc: (1_700_000_100 + 11_644_473_600) * 1_000_000,
+            isSecure: true,
+            isHttpOnly: true,
+            hasExpires: true,
+            sameSiteRaw: 1,
+            topFrameSiteKey: "",
+            hasCrossSiteAncestor: false,
+          },
+          {
+            hostKey: "example.com",
+            name: "expired",
+            plainValue: "0",
+            encryptedValue: new Uint8Array(0),
+            path: "/",
+            expiresUtc: (1_699_999_900 + 11_644_473_600) * 1_000_000,
+            isSecure: true,
+            isHttpOnly: true,
+            hasExpires: true,
+            sameSiteRaw: 1,
+            topFrameSiteKey: "",
+            hasCrossSiteAncestor: false,
+          },
+        ],
+      }),
+    });
+    const out = await importer.extractCookies({ chromeUserDataRoot: root, profileDirectory: "Default" });
+    assert.equal(out.error, null);
+    assert.equal(out.cookies.length, 1);
+    assert.equal(out.cookies[0]?.name, "alive");
+    assert.equal(out.skippedExpired, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+
+  const emitter = new EventEmitter();
+  const buf = bufferWsUntilReady(emitter, { maxMessages: 2 });
+  emitter.emit("message", "one", false);
+  emitter.emit("message", "two", false);
+  assert.equal(buf.size, 2);
+  const seen: string[] = [];
+  buf.flush((data) => seen.push(String(data)));
+  emitter.emit("message", "three", false);
+  assert.deepEqual(seen, ["one", "two", "three"]);
+
+  let overflowed = false;
+  const emitter2 = new EventEmitter();
+  const buf2 = bufferWsUntilReady(emitter2, { maxMessages: 1, onOverflow: () => { overflowed = true; } });
+  emitter2.emit("message", "a", false);
+  emitter2.emit("message", "b", false);
+  assert.equal(overflowed, true);
+  assert.equal(buf2.size, 0);
 });
 
 test("ChromeCookieImporter rejects profileDirectory traversal attempts", async () => {

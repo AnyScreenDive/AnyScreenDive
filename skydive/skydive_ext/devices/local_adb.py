@@ -64,7 +64,7 @@ class LocalAdbDeviceBackend:
         self.jpeg_quality = jpeg_quality
         self.ring = FrameRingBuffer(max_frames=16)
         self._display_size: tuple[int, int] | None = None
-        self._executor = AndroidExecutor(adb_path=self.adb_path, serial=serial)
+        self._executor = AndroidExecutor(adb_path=self.adb_path, serial=serial, coord_space=coord_space)
         self._control_connected = False
         self.capabilities = DeviceCapabilities(
             platform="android",
@@ -94,7 +94,18 @@ class LocalAdbDeviceBackend:
         return self.ring.get_frame_ago(delta_ms)
 
     async def wait_for_frame(self, after_seq: int, timeout_ms: int = 2000) -> DeviceFrame | None:
-        return await self.ring.wait_after(after_seq, timeout_ms=timeout_ms)
+        if not self._control_connected:
+            return None
+        latest = self.ring.get_latest()
+        if latest is not None and latest.seq > after_seq:
+            return latest
+        try:
+            return await asyncio.wait_for(
+                self.capture_screen_frame(seq=after_seq + 1, max_edge=self.max_edge, quality=self.jpeg_quality),
+                timeout=max(0.05, timeout_ms / 1000.0),
+            )
+        except (TimeoutError, RuntimeError, OSError, subprocess.SubprocessError):
+            return None
 
     async def capture_screen_frame(self, seq: int = 0, max_edge: int = 1470, quality: int = 65) -> DeviceFrame:
         fr = await asyncio.to_thread(
@@ -103,7 +114,7 @@ class LocalAdbDeviceBackend:
             adb_path=self.adb_path,
             seq=seq,
             max_edge=max_edge,
-            quality=quality,
+            jpeg_quality=quality,
         )
         dims = parse_jpeg_dimensions(fr.jpeg_bytes) or (fr.width, fr.height)
         return self.ring.push(jpeg_bytes=fr.jpeg_bytes, width=dims[0], height=dims[1], source="adb-screencap")

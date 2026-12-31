@@ -4,18 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import pRetry from "p-retry";
-import { errorMessage, fileExists } from "../shared/utils.ts";
+import { errorMessage, fileExists, isBusyRetryError } from "../shared/utils.ts";
 import { readCookiesSqliteInWorker } from "./image-ops-client.ts";
 import type { RawCookieRow, ReadCookiesSqliteResponse } from "./image-ops-worker.ts";
 
+export { isBusyRetryError };
 export type { RawCookieRow };
 
 const pbkdf2Async = promisify(pbkdf2);
 const WEBKIT_OFFSET = 11_644_473_600;
 const CBC_IV = Buffer.alloc(16, 0x20);
 const PBKDF2_SALT = Buffer.from("saltysalt", "utf8");
-const BUSY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
-const BUSY_RE = /database is (?:locked|busy)|ebusy|sharing violation|used by another process/i;
 
 export type ChromeCookieImportErrorCode =
   | "COOKIES_DB_NOT_FOUND" | "KEYCHAIN_DENIED" | "KEYCHAIN_ITEM_NOT_FOUND"
@@ -29,13 +28,6 @@ export type ImportedChromeCookie = {
 export type CDPCookieParam = ReturnType<typeof toCDPCookie>;
 
 type SnapshotResp = ReadCookiesSqliteResponse;
-
-const isBusy = (err: unknown): boolean => {
-  if (!err || typeof err !== "object") return false;
-  const e = err as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown };
-  return (typeof e.code === "string" && BUSY_CODES.has(e.code.toUpperCase())) ||
-    e.errcode === 5 || e.errcode === 6 || BUSY_RE.test(`${String(e.errstr ?? "")} ${String(e.message ?? "")}`);
-};
 
 export async function readCookiesSnapshot(req: {
   dbPath: string; retries?: number; retryDelayMs?: number; copyFileFn?: (src: string, dst: string) => Promise<void>;
@@ -59,10 +51,10 @@ export async function readCookiesSnapshot(req: {
       }
     }, {
       retries: Math.max(0, req.retries ?? 3), minTimeout: Math.max(0, req.retryDelayMs ?? 120),
-      factor: 2, unref: true, shouldRetry: (error) => isBusy(error),
+      factor: 2, unref: true, shouldRetry: (error) => isBusyRetryError(error),
     });
   } catch (err) {
-    return { ok: false, code: isBusy(err) ? "DB_LOCKED_EBUSY" : "SQLITE_FAILED", message: errorMessage(err) };
+    return { ok: false, code: isBusyRetryError(err) ? "DB_LOCKED_EBUSY" : "SQLITE_FAILED", message: errorMessage(err) };
   }
 }
 
@@ -116,16 +108,24 @@ const errRep = (code: ChromeCookieImportErrorCode, message: string, totalRows = 
 
 const PROFILE_DIR_RE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/;
 
+export interface ChromeCookieImporterOptions {
+  readonly keyProvider?: {
+    connected?: boolean;
+    getChromeSafeStorageKey?(): Promise<{ derivedKeyBase64: string }>;
+  } | null;
+  readonly platform?: NodeJS.Platform;
+  readonly snapshotReader?: (req: {
+    dbPath: string;
+    retries?: number;
+    retryDelayMs?: number;
+  }) => Promise<ReadCookiesSqliteResponse>;
+  readonly nowUnix?: () => number;
+}
+
 export class ChromeCookieImporter {
-  private readonly opts: {
-    keyProvider?: {
-      connected?: boolean;
-      getChromeSafeStorageKey?(): Promise<{ derivedKeyBase64: string }>;
-    } | null;
-    platform?: NodeJS.Platform;
-  };
+  private readonly opts: ChromeCookieImporterOptions;
   private cachedKey: Buffer | null = null;
-  constructor(opts: ChromeCookieImporter["opts"] = {}) { this.opts = opts; }
+  constructor(opts: ChromeCookieImporterOptions = {}) { this.opts = opts; }
 
   async extractCookies(p: { chromeUserDataRoot: string; profileDirectory: string; retries?: number; retryDelayMs?: number }) {
     const profileDir = p.profileDirectory.trim();
@@ -142,12 +142,12 @@ export class ChromeCookieImporter {
     const dbPath = (await fileExists(p1)) ? p1 : (await fileExists(p2)) ? p2 : null;
     if (!dbPath) return errRep("COOKIES_DB_NOT_FOUND", `未找到 Profile「${p.profileDirectory}」的 Cookies 数据库`);
 
-    const snap = await readCookiesSnapshot({ dbPath, retries: p.retries, retryDelayMs: p.retryDelayMs });
+    const snap = await (this.opts.snapshotReader ?? readCookiesSnapshot)({ dbPath, retries: p.retries, retryDelayMs: p.retryDelayMs });
     if (!snap.ok) {
       const locked = snap.code === "DB_LOCKED_EBUSY";
       return errRep(locked ? "CHROME_LOCKED_EBUSY" : "SQLITE_FAILED", `${locked ? "Chrome 独占锁定" : "读取"} Cookies 失败：${snap.message}`);
     }
-    const nowUnix = Date.now() / 1000;
+    const nowUnix = this.opts.nowUnix ? this.opts.nowUnix() : Date.now() / 1000;
     const cookies: ImportedChromeCookie[] = [];
     let [skippedExpired, decryptedCount, failedDecrypt] = [0, 0, 0];
     let key: Buffer | null = null;

@@ -7,7 +7,17 @@ import { cx } from "../lib/ui";
 import { useHostTransport, type HostTransport } from "../transport";
 import { extractReportMeta, trimUrlPunct, type CalloutTone, type ReportMeta } from "./markdownParser";
 
-interface RichEditorialTextProps {
+export type RichTextSegment =
+  | { kind: "markdown"; text: string }
+  | { kind: "custom"; node: ReactNode; key?: string };
+
+export type RichTextToken =
+  | { kind: "text"; value: string }
+  | { kind: "report"; url: string; trailing: string }
+  | { kind: "emoji"; value: string; tone: "pass" | "fail" | "warn" }
+  | { kind: "status"; value: "PASS" | "FAIL" | "INCONCLUSIVE" | "SKIPPED"; tone: "pass" | "fail" | "warn" | "muted" };
+
+export interface RichEditorialTextProps {
   text: string;
   size?: "sm" | "xs" | "md";
   muted?: boolean;
@@ -15,6 +25,7 @@ interface RichEditorialTextProps {
   emphasizePlaceholders?: boolean;
   richSemantics?: boolean;
   isStreaming?: boolean;
+  segmentParser?: (text: string) => readonly RichTextSegment[] | null;
 }
 
 const unwrap = <T,>(m: T): T => (typeof m === "function" ? m : ((m as { default?: T })?.default ?? m));
@@ -132,14 +143,39 @@ function openReportOrExternal(transport: HostTransport, meta: ReportMeta): void 
   else transport.shell.openExternal(url);
 }
 
-const InlineReportBtn = ({ meta, label, transport }: { meta: ReportMeta; label: ReactNode; transport: HostTransport }) => (
+export function decorateRichTokens(src: string): RichTextToken[] {
+  const out: RichTextToken[] = [];
+  RICH_TEXT_TOKEN_RE.lastIndex = 0;
+  let cursor = 0;
+  let m: RegExpExecArray | null = null;
+  while ((m = RICH_TEXT_TOKEN_RE.exec(src)) !== null) {
+    if (m.index > cursor) out.push({ kind: "text", value: src.slice(cursor, m.index) });
+    if (m[1] !== undefined) {
+      const { url, trailing } = trimUrlPunct(m[1]);
+      out.push({ kind: "report", url, trailing });
+    } else if (m[2] !== undefined) {
+      const tone = m[2] === "✅" ? "pass" : m[2] === "❌" ? "fail" : "warn";
+      out.push({ kind: "emoji", value: m[2], tone });
+    } else if (m[3] !== undefined) {
+      const value = m[3] as "PASS" | "FAIL" | "INCONCLUSIVE" | "SKIPPED";
+      const tone = value === "PASS" ? "pass" : value === "FAIL" ? "fail" : value === "INCONCLUSIVE" ? "warn" : "muted";
+      out.push({ kind: "status", value, tone });
+    }
+    cursor = m.index + m[0].length;
+  }
+  if (out.length === 0) return src ? [{ kind: "text", value: src }] : [];
+  if (cursor < src.length) out.push({ kind: "text", value: src.slice(cursor) });
+  return out;
+}
+
+export const InlineReportBtn = ({ meta, label, transport }: { meta: ReportMeta; label: ReactNode; transport: HostTransport }) => (
   <button type="button" className="ed-inline-report" title={meta.url} onClick={() => openReportOrExternal(transport, meta)}>
     <Play size={10} fill="currentColor" aria-hidden="true" />
     <span>{label}</span>
   </button>
 );
 
-const CodeBlockView = memo(function CodeBlockView({ lang, code }: { lang: string; code: string }) {
+export const CodeBlockView = memo(function CodeBlockView({ lang, code }: { lang: string; code: string }) {
   const { t } = useTranslation();
   const transport = useHostTransport();
   const [copied, setCopied] = useState(false);
@@ -172,7 +208,7 @@ const CodeBlockView = memo(function CodeBlockView({ lang, code }: { lang: string
 });
 
 export const RichEditorialText = memo(function RichEditorialText({
-  text, size = "md", muted = false, danger = false, emphasizePlaceholders = false, richSemantics = false, isStreaming = false,
+  text, size = "md", muted = false, danger = false, emphasizePlaceholders = false, richSemantics = false, isStreaming = false, segmentParser,
 }: RichEditorialTextProps) {
   const { t } = useTranslation();
   const transport = useHostTransport();
@@ -190,41 +226,35 @@ export const RichEditorialText = memo(function RichEditorialText({
   const decorateText = useCallback(
     (src: string, pfx: string): ReactNode => {
       if (!richSemantics) return src;
+      const tokens = decorateRichTokens(src);
+      if (tokens.length === 0 || (tokens.length === 1 && tokens[0]?.kind === "text")) return src;
       const out: ReactNode[] = [];
-      RICH_TEXT_TOKEN_RE.lastIndex = 0;
-      let cursor = 0;
-      let m: RegExpExecArray | null = null;
-      let idx = 0;
-      while ((m = RICH_TEXT_TOKEN_RE.exec(src)) !== null) {
-        if (m.index > cursor) out.push(src.slice(cursor, m.index));
-        const key = `${pfx}-${idx++}`;
-        if (m[1] !== undefined) {
-          const { url, trailing } = trimUrlPunct(m[1]);
-          const meta = extractReportMeta(url);
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i]!;
+        const key = `${pfx}-${i}`;
+        if (tok.kind === "text") {
+          out.push(tok.value);
+        } else if (tok.kind === "report") {
+          const meta = extractReportMeta(tok.url);
           if (meta) out.push(<InlineReportBtn key={key} meta={meta} label={meta.label} transport={transport} />);
-          else out.push(url);
-          if (trailing) out.push(trailing);
-        } else if (m[2] !== undefined) {
-          const tone = m[2] === "✅" ? "pass" : m[2] === "❌" ? "fail" : "warn";
-          const Icon = tone === "pass" ? Check : tone === "fail" ? X : AlertTriangle;
-          const label = tone === "pass" ? t("chat.verdictPass") : tone === "fail" ? t("chat.verdictFail") : t("common.warning", "Warning");
+          else out.push(tok.url);
+          if (tok.trailing) out.push(tok.trailing);
+        } else if (tok.kind === "emoji") {
+          const Icon = tok.tone === "pass" ? Check : tok.tone === "fail" ? X : AlertTriangle;
+          const label = tok.tone === "pass" ? t("chat.verdictPass") : tok.tone === "fail" ? t("chat.verdictFail") : t("common.warning", "Warning");
           out.push(
-            <span key={key} className={`ed-status-icon is-${tone}`} role="img" aria-label={label}>
+            <span key={key} className={`ed-status-icon is-${tok.tone}`} role="img" aria-label={label}>
               <Icon size={10} strokeWidth={2.2} />
             </span>,
           );
-        } else if (m[3] !== undefined) {
-          const tone = m[3] === "PASS" ? "pass" : m[3] === "FAIL" ? "fail" : m[3] === "INCONCLUSIVE" ? "warn" : "muted";
+        } else {
           out.push(
-            <span key={key} className={`ed-status-badge is-${tone}`} title={m[3]}>
-              {statusLabels[m[3]] ?? m[3]}
+            <span key={key} className={`ed-status-badge is-${tok.tone}`} title={tok.value}>
+              {statusLabels[tok.value] ?? tok.value}
             </span>,
           );
         }
-        cursor = m.index + m[0].length;
       }
-      if (idx === 0) return src;
-      if (cursor < src.length) out.push(src.slice(cursor));
       return out;
     },
     [richSemantics, statusLabels, t, transport],
@@ -336,9 +366,21 @@ export const RichEditorialText = memo(function RichEditorialText({
     danger && "text-chat-red",
   );
 
+  const segments = useMemo(() => segmentParser?.(text) ?? null, [segmentParser, text]);
+
   return (
     <div className={cls}>
-      <Markdown remarkPlugins={REMARK_PLUGINS} components={components}>{text}</Markdown>
+      {segments ? (
+        segments.map((seg, i) =>
+          seg.kind === "custom" ? (
+            <div key={seg.key ?? `seg-${i}`} className="min-w-0 max-w-full">{seg.node}</div>
+          ) : (
+            <Markdown key={`md-${i}`} remarkPlugins={REMARK_PLUGINS} components={components}>{seg.text}</Markdown>
+          ),
+        )
+      ) : (
+        <Markdown remarkPlugins={REMARK_PLUGINS} components={components}>{text}</Markdown>
+      )}
       {isStreaming && !inlineCaretEligible && (
         <div className="streaming-inline-pill">
           <span className="thinking-pulse-dot" aria-hidden="true" />

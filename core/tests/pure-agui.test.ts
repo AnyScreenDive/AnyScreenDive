@@ -20,9 +20,12 @@ import {
 } from "../src/pi/session-persistence.ts";
 import { readFile, writeFile } from "node:fs/promises";
 import {
+  detectNoisyCliTool,
   formatBridgedToolResultContent,
+  formatHostToolProgress,
   formatSkydiveResultSummary,
   MAX_SKYDIVE_SUMMARY_BYTES,
+  resolveSkydiveOutcome,
   SKYDIVE_SUMMARY_NOTE,
   trimNoisyCliOutput,
   truncateUtf8,
@@ -30,7 +33,7 @@ import {
 import { SessionRegistry } from "../src/pi/session-registry.ts";
 import { buildSystemPrompt } from "../src/pi/prompt.ts";
 import { normalizePromptImages } from "../src/pi/pure-context-images.ts";
-import { GlobalSessionIndex } from "../src/pi/global-session-index.ts";
+import { GlobalSessionIndex, scanJsonlHeader } from "../src/pi/global-session-index.ts";
 import { TurnEventAccumulator } from "../src/pi/session-events.ts";
 import {
   classifyToolCategory,
@@ -734,6 +737,120 @@ test("SessionController propagates DEVICE_BUSY, uses Ollama placeholder apiKey, 
     const hdrParsed = await hdrCtrl.readSessionJsonl();
     assert.equal(hdrParsed.entries.length, 2);
     await hdrCtrl.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSkydiveOutcome and output-trim extension hooks preserve three-state verdicts", () => {
+  assert.equal(resolveSkydiveOutcome({ ok: true, outcome: "pass" }), "pass");
+  assert.equal(resolveSkydiveOutcome({ ok: true, outcome: "pass", inconclusiveCount: 1 }), "inconclusive");
+  assert.equal(resolveSkydiveOutcome({ ok: false, outcome: "fail", inconclusiveCount: 2 }), "fail");
+  assert.equal(resolveSkydiveOutcome({ status: "stopped" }), "fail");
+  assert.equal(resolveSkydiveOutcome({}), "inconclusive");
+
+  assert.equal(detectNoisyCliTool("mycli run", "bash", [["mycli", /\bmycli\b/]]), "mycli");
+  const prog = formatHostToolProgress(
+    { stageIndex: 2, stageTotal: 4, message: "Step2 checking" },
+    [],
+    { stagePrefixRe: /^Step\d+/ },
+  );
+  assert.equal(prog?.text, "Step2 checking");
+
+  const customSummary = formatSkydiveResultSummary(
+    {
+      ok: true,
+      runId: "r-custom",
+      status: "passed",
+      outcome: "pass",
+      stagesPassed: 1,
+      totalStages: 1,
+      error: "long error text here",
+    },
+    {
+      maxBytes: 600,
+      summaryNote: "CUSTOM_NOTE",
+      trimFn: (text, label, max) => `${label}:${text.slice(0, max)}`,
+    },
+  );
+  assert.ok(customSummary.includes("CUSTOM_NOTE"));
+  assert.ok(Buffer.byteLength(customSummary, "utf8") <= 600);
+});
+
+test("TurnEventAccumulator honors finalizeOn, isSingleStream, localizeStatus, summarizeToolArgs, synthesizeSurfaces", () => {
+  const emitted: Array<Record<string, unknown>> = [];
+  const statuses: string[] = [];
+  let finalized = 0;
+  const acc = new TurnEventAccumulator({
+    getThreadId: () => "t-hooks",
+    emit: (p) => emitted.push(p),
+    emitStatus: (s) => statuses.push(s),
+    onTurnFinalized: () => {
+      finalized += 1;
+    },
+    onCompactionEnd: () => {},
+    finalizeOn: ["custom_done"],
+    isSingleStream: true,
+    localizeStatus: (key, detail) => (key === "compacting" ? "ZH_COMPACT" : `ZH_FAIL:${detail ?? ""}`),
+    summarizeToolArgs: (name) => `SUM:${name}`,
+    synthesizeSurfaces: (opts) => ({
+      mediaUrl: null,
+      surfaces: [{ id: "sf-1", kind: "callout", tone: "info", title: "T", body: "B" }],
+      nextGalleryItems: opts?.existingGalleryItems ?? [],
+    }),
+  });
+  acc.beginTurn("turn-h");
+  acc.handleSessionEvent({ type: "compaction_start" });
+  acc.handleSessionEvent({ type: "compaction_end", errorMessage: "oom" });
+  acc.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "A" } });
+  acc.handleSessionEvent({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "read", args: {} });
+  acc.handleSessionEvent({ type: "tool_execution_end", toolCallId: "tc-1", toolName: "read", isError: false, result: "ok" });
+  acc.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "B" } });
+  acc.handleSessionEvent({ type: "agent_end" });
+  assert.equal(finalized, 0);
+  acc.handleSessionEvent({ type: "custom_done" });
+  assert.equal(finalized, 1);
+  assert.deepEqual(statuses, ["ZH_COMPACT", "ZH_FAIL:oom"]);
+  const deltas = emitted
+    .filter((e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "TEXT_MESSAGE_CONTENT")
+    .map((e) => String((e.event as Record<string, unknown>).delta));
+  assert.deepEqual(deltas, ["A", "B"]);
+  const tcStart = emitted.find(
+    (e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "TOOL_CALL_START",
+  )?.event as Record<string, unknown> | undefined;
+  assert.equal(tcStart?.argsSummary, "SUM:read");
+  assert.ok(emitted.some((e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "CUSTOM"));
+});
+
+test("GlobalSessionIndex supports extractMeta, matchFilter, scanJsonlHeader, and stale-scan generation guard", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-idx-hooks-"));
+  try {
+    const jsonlA = path.join(dir, "sess-a.jsonl");
+    const jsonlB = path.join(dir, "sess-b.jsonl");
+    await writeFile(jsonlA, `${JSON.stringify({ type: "session", tag: "keep" })}\n${JSON.stringify({ type: "message", message: { content: "hi" } })}\n`, "utf8");
+    await writeFile(jsonlB, `${JSON.stringify({ type: "session", tag: "drop" })}\n`, "utf8");
+
+    const hdr = await scanJsonlHeader(jsonlA);
+    assert.equal(hdr?.tag, "keep");
+
+    const idx = new GlobalSessionIndex(dir, {
+      extractMeta: ({ jsonlHeader }) =>
+        typeof jsonlHeader?.tag === "string" ? { meta: { tag: jsonlHeader.tag } } : null,
+      matchFilter: (item) => item.meta?.tag === "keep",
+    });
+    const list = await idx.listAll();
+    assert.deepEqual(list.map((s) => s.sessionId), ["sess-a"]);
+    assert.equal(list[0]?.meta?.tag, "keep");
+
+    // Invalidate during an in-flight scan must prevent stale snapshot from repopulating resolveLocation cache.
+    const slowIdx = new GlobalSessionIndex(dir, {
+      extractMeta: ({ sessionId }) => {
+        if (sessionId === "sess-a") slowIdx.invalidate();
+        return null;
+      },
+    });
+    await slowIdx.scan();
+    assert.equal(await slowIdx.resolveLocation("sess-a"), null);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -18,6 +18,7 @@ import {
   type FollowUpQueueItem,
   type RunCard,
 } from "@anyscreendive/protocol";
+import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { getSharedGlobalSessionIndex } from "./global-session-index.ts";
 import type { AskUserRequest } from "./pure-ask-user.ts";
@@ -277,11 +278,175 @@ export async function deleteSessionArtifacts(opts: {
   return { removedFiles, removedMediaDir };
 }
 
+export interface JsonlEntriesSummary {
+  readonly entryCount: number;
+  readonly messageCount: number;
+  readonly firstUserPrompt: string;
+  readonly leafId: string | null;
+  readonly modelId: string | null;
+  readonly thinkingLevel: string | null;
+}
+
+/** Walks a Pi JSONL entry branch from `leafId` back to root, returning root-to-leaf order with cycle protection. */
+export function walkEntryBranch(
+  entries: ReadonlyArray<Record<string, unknown>>,
+  leafId?: string | null,
+): Record<string, unknown>[] {
+  if (!entries.length) return [];
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const entry of entries) {
+    if (typeof entry.id === "string" && entry.id) byId.set(entry.id, entry);
+  }
+  let cursor: Record<string, unknown> | undefined;
+  if (typeof leafId === "string" && leafId) {
+    cursor = byId.get(leafId);
+    if (!cursor) return [];
+  } else {
+    cursor = entries.at(-1);
+    if (!cursor) return [];
+    if (typeof cursor.id !== "string" && typeof cursor.parentId !== "string") {
+      return [...entries];
+    }
+  }
+  const chain: Record<string, unknown>[] = [];
+  const visited = new Set<string>();
+  while (cursor) {
+    const id = typeof cursor.id === "string" ? cursor.id : null;
+    if (id) {
+      if (visited.has(id)) break;
+      visited.add(id);
+    }
+    chain.push(cursor);
+    const parentId: string | null =
+      typeof cursor.parentId === "string" && cursor.parentId ? cursor.parentId : null;
+    cursor = parentId ? byId.get(parentId) : undefined;
+  }
+  return chain.reverse();
+}
+
+function extractEntryText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  for (const block of content) {
+    const rec = asRec(block);
+    if (rec?.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
+      return rec.text.trim();
+    }
+  }
+  return "";
+}
+
+/** Computes a lightweight pure summary across parsed JSONL session entries. */
+export function summarizeJsonlEntries(entries: ReadonlyArray<Record<string, unknown>>): JsonlEntriesSummary {
+  let messageCount = 0;
+  let firstUserPrompt = "";
+  let modelId: string | null = null;
+  let thinkingLevel: string | null = null;
+  let leafId: string | null = null;
+
+  for (const entry of entries) {
+    if (typeof entry.id === "string" && entry.id) leafId = entry.id;
+    const type = entry.type;
+    if (type === "model_change") {
+      const m = typeof entry.modelId === "string" ? entry.modelId : typeof entry.model === "string" ? entry.model : "";
+      if (m.trim()) modelId = m.trim();
+    } else if (type === "thinking_level_change") {
+      if (typeof entry.thinkingLevel === "string" && entry.thinkingLevel.trim()) {
+        thinkingLevel = normalizeThinkingLevel(entry.thinkingLevel, entry.thinkingLevel.trim());
+      }
+    } else if (type === "message") {
+      messageCount += 1;
+      const msg = asRec(entry.message);
+      if (!firstUserPrompt && msg?.role === "user") {
+        firstUserPrompt = extractEntryText(msg.content);
+      }
+      if (typeof msg?.model === "string" && msg.model.trim()) {
+        modelId = msg.model.trim();
+      }
+    }
+  }
+
+  return { entryCount: entries.length, messageCount, firstUserPrompt, leafId, modelId, thinkingLevel };
+}
+
+export interface DebouncedProjectionWriterOptions<T> {
+  readonly debounceMs?: number;
+  readonly write: (value: T) => Promise<unknown>;
+  readonly onError?: (err: unknown) => void;
+}
+
+/** Coalescing debounced writer backed by a serial `p-queue` (`concurrency: 1`) and `unref()` timer. */
+export class DebouncedProjectionWriter<T> {
+  private readonly debounceMs: number;
+  private readonly writeFn: (value: T) => Promise<unknown>;
+  private readonly onError?: (err: unknown) => void;
+  private readonly queue = new PQueue({ concurrency: 1 });
+  private timer: NodeJS.Timeout | null = null;
+  private pending: T | undefined;
+  private hasPending = false;
+  private disposed = false;
+
+  constructor(opts: DebouncedProjectionWriterOptions<T>) {
+    this.debounceMs = Math.max(0, opts.debounceMs ?? 120);
+    this.writeFn = opts.write;
+    this.onError = opts.onError;
+  }
+
+  schedule(value: T): void {
+    if (this.disposed) return;
+    this.pending = value;
+    this.hasPending = true;
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.flush().catch((err) => this.onError?.(err));
+    }, this.debounceMs);
+    this.timer.unref?.();
+  }
+
+  async flush(): Promise<void> {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (!this.hasPending) {
+      await this.queue.onIdle();
+      return;
+    }
+    const value = this.pending as T;
+    this.pending = undefined;
+    this.hasPending = false;
+    await this.queue.add(async () => {
+      await this.writeFn(value);
+    });
+  }
+
+  cancel(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.pending = undefined;
+    this.hasPending = false;
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.flush();
+  }
+}
+
+export interface ChatMediaAssetStoreOptions {
+  readonly hashLength?: number;
+}
+
 export class ChatMediaAssetStore {
   readonly mediaRoot: string;
+  private readonly hashLength: number;
 
-  constructor(mediaRoot: string) {
+  constructor(mediaRoot: string, opts: ChatMediaAssetStoreOptions = {}) {
     this.mediaRoot = path.resolve(mediaRoot);
+    this.hashLength = Math.max(8, Math.min(64, Math.trunc(opts.hashLength ?? 24)));
   }
 
   static sanitizeSessionComponent(raw: string): string {
@@ -332,7 +497,7 @@ export class ChatMediaAssetStore {
     const normMime = ChatMediaAssetStore.normalizedMimeType(mimeType);
     const ext = MIME_EXT[normMime] ?? "jpg";
     const safeSession = ChatMediaAssetStore.sanitizeSessionComponent(sessionId);
-    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 24);
+    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, this.hashLength);
     const filename = `${hash}.${ext}`;
     const dir = path.join(this.mediaRoot, safeSession);
     await mkdir(dir, { recursive: true, mode: 0o700 });

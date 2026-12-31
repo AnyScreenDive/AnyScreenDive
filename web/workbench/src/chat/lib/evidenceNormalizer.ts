@@ -1,9 +1,9 @@
 import {
   mapArr, num, omitNull, reuseByKey, reuseEqualSubtree, str, val,
-} from "./structuralShare";
+} from "./structuralShare.ts";
 import type {
   SwiftCrossStageLedgerEntry, SwiftRoiCropItem, SwiftRunCard, SwiftStageItem,
-} from "../types";
+} from "../types.ts";
 
 type StageWithSnake = SwiftStageItem & { roi_crops?: unknown };
 

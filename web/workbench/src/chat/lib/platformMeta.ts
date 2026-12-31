@@ -1,5 +1,5 @@
-import type { PlatformKind, SwiftChatState } from "../types";
-import { chatPick } from "./chatI18n";
+import type { PlatformKind, SwiftChatState } from "../types.ts";
+import { chatPick } from "./chatI18n.ts";
 
 export function inferPlatformHint(opts: {
   platform?: string | null;

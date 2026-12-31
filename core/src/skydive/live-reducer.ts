@@ -56,6 +56,21 @@ export interface SkydiveReduceContext {
   readonly onProgress?: (update: SkydiveProgressUpdate) => void;
   readonly onVisualCue?: (cue: SkydiveVisualCue) => void;
   readonly getStreamDimensions?: () => { width: number; height: number } | null;
+  readonly resolveOutcome?: (
+    card: SkydiveRunCardState,
+    event: Record<string, unknown>,
+  ) => SkydiveRunStatus | null | undefined;
+  readonly onCustomEvent?: (
+    card: SkydiveRunCardState,
+    kind: string,
+    event: Record<string, unknown>,
+  ) => void;
+  readonly formatStatusLabel?: (status: SkydiveRunStatus) => string;
+  readonly formatProgressText?: (
+    phase: string,
+    fallback: string,
+    event: Record<string, unknown>,
+  ) => string;
 }
 
 const VERDICT_MAP: Readonly<Record<string, string>> = {
@@ -327,20 +342,24 @@ function recountStages(card: SkydiveRunCardState): void {
   card.stagesPassed = active.filter((s) => s.auditPassed === true && !isStageInconclusive(s)).length;
 }
 
-function emitVisualCueFromAction(ev: Record<string, unknown>, ctx?: SkydiveReduceContext): void {
-  if (!ctx?.onVisualCue) return;
+/** Pure extractor converting a tick/action event into a normalized visual cue overlay. */
+export function extractVisualCueFromTickEvent(
+  ev: Record<string, unknown>,
+  dims?: { readonly width: number; readonly height: number } | null,
+): SkydiveVisualCue | null {
   const action = asRec(ev.action) ?? ev;
   const verb = asStr(action.verb ?? ev.verb).toLowerCase();
-  if (verb !== "tap" && verb !== "click" && verb !== "swipe" && verb !== "drag") return;
+  if (verb !== "tap" && verb !== "click" && verb !== "swipe" && verb !== "drag") return null;
   const nx = finiteNum(action.nx ?? action.x);
   const ny = finiteNum(action.ny ?? action.y);
-  if (nx === null || ny === null) return;
-  const dims = ctx.getStreamDimensions?.() ?? { width: 1080, height: 1920 };
-  const frameWidth = Math.max(1, finiteInt(ev.frame_width) ?? dims.width);
-  const frameHeight = Math.max(1, finiteInt(ev.frame_height) ?? dims.height);
+  if (nx === null || ny === null) return null;
+  const baseDims = dims ?? { width: 1080, height: 1920 };
+  const frameWidth = Math.max(1, finiteInt(ev.frame_width) ?? baseDims.width);
+  const frameHeight = Math.max(1, finiteInt(ev.frame_height) ?? baseDims.height);
   const nx2 = finiteNum(action.nx2 ?? action.x2);
   const ny2 = finiteNum(action.ny2 ?? action.y2);
-  ctx.onVisualCue({
+  const label = asStr(ev.summary ?? action.summary).trim();
+  return {
     type: "visual_cue",
     kind: verb === "swipe" || verb === "drag" ? "swipe" : "tap",
     x: clamp01(nx) * frameWidth,
@@ -351,8 +370,24 @@ function emitVisualCueFromAction(ev: Record<string, unknown>, ctx?: SkydiveReduc
     ...(ny2 !== null ? { y2: clamp01(ny2) * frameHeight, ny2: clamp01(ny2) } : {}),
     frameWidth,
     frameHeight,
-    label: asStr(ev.summary ?? action.summary).trim() || undefined,
-  });
+    ...(label ? { label } : {}),
+  };
+}
+
+function emitVisualCueFromAction(ev: Record<string, unknown>, ctx?: SkydiveReduceContext): void {
+  if (!ctx?.onVisualCue) return;
+  const cue = extractVisualCueFromTickEvent(ev, ctx.getStreamDimensions?.());
+  if (cue) ctx.onVisualCue(cue);
+}
+
+function emitProgress(
+  ctx: SkydiveReduceContext | undefined,
+  event: Record<string, unknown>,
+  update: SkydiveProgressUpdate,
+): void {
+  if (!ctx?.onProgress) return;
+  const text = ctx.formatProgressText ? ctx.formatProgressText(update.phase, update.text, event) : update.text;
+  ctx.onProgress({ ...update, text });
 }
 
 /**
@@ -372,7 +407,7 @@ export function applySkydiveEvent(
   switch (kind) {
     case "run_start": {
       if (card.status === "compiling") card.status = "running";
-      ctx?.onProgress?.({ text: "Run started", phase: "running" });
+      emitProgress(ctx, event, { text: "Run started", phase: "running" });
       break;
     }
     case "run_plan": {
@@ -388,7 +423,7 @@ export function applySkydiveEvent(
         card.totalStages = card.stages.length;
       }
       card.status = "running";
-      ctx?.onProgress?.({ text: `Planned ${card.totalStages} stage(s)`, stageTotal: card.totalStages, phase: "running" });
+      emitProgress(ctx, event, { text: `Planned ${card.totalStages} stage(s)`, stageTotal: card.totalStages, phase: "running" });
       break;
     }
     case "setup_start": {
@@ -396,7 +431,7 @@ export function applySkydiveEvent(
       const tool = asStr(event.tool ?? event.name).trim() || "setup";
       const label = asStr(event.label ?? tool).trim();
       card.setupSteps.push({ id, tool, label, status: "running", detail: asStr(event.detail).trim() || null });
-      ctx?.onProgress?.({ text: `Setup: ${label}`, phase: "setup" });
+      emitProgress(ctx, event, { text: `Setup: ${label}`, phase: "setup" });
       break;
     }
     case "setup_done": {
@@ -432,7 +467,7 @@ export function applySkydiveEvent(
       });
       if (card.ticks.length > 300) card.ticks.splice(0, card.ticks.length - 300);
       emitVisualCueFromAction(event, ctx);
-      ctx?.onProgress?.({ text: summary, stageIndex: stageIdx, stageTotal: card.totalStages || null, phase: "acting" });
+      emitProgress(ctx, event, { text: summary, stageIndex: stageIdx, stageTotal: card.totalStages || null, phase: "acting" });
       break;
     }
     case "tool": {
@@ -441,7 +476,7 @@ export function applySkydiveEvent(
       }
       const name = asStr(event.tool_name ?? event.tool ?? event.name).trim();
       if (name) {
-        ctx?.onProgress?.({ text: `Tool: ${name}`, stageIndex: finiteInt(event.stage_index) ?? null, phase: "tool" });
+        emitProgress(ctx, event, { text: `Tool: ${name}`, stageIndex: finiteInt(event.stage_index) ?? null, phase: "tool" });
       }
       break;
     }
@@ -510,7 +545,7 @@ export function applySkydiveEvent(
         card.crossStageLedger.push(...parseLedger(event.cross_stage_ledger));
       }
       recountStages(card);
-      ctx?.onProgress?.({
+      emitProgress(ctx, event, {
         text: `Stage ${idx} audit: ${st.auditVerdict ?? (st.auditPassed ? "pass" : "fail")}`,
         stageIndex: idx,
         stageTotal: card.totalStages || null,
@@ -538,20 +573,25 @@ export function applySkydiveEvent(
       const totalStagesEv = finiteInt(event.total_stages);
       if (totalStagesEv !== null) card.totalStages = Math.max(card.totalStages, totalStagesEv);
       recountStages(card);
-      const status = resolveRunStatus({
-        ok: typeof event.ok === "boolean" ? event.ok : undefined,
-        rawOutcome: event.outcome ?? event.status,
-        reportedInconclusiveCount: card.reportedInconclusiveCount,
-        stages: card.stages,
-        fatalError: card.errorText,
-      });
+      const customStatus = ctx?.resolveOutcome?.(card, event);
+      const status =
+        customStatus ??
+        resolveRunStatus({
+          ok: typeof event.ok === "boolean" ? event.ok : undefined,
+          rawOutcome: event.outcome ?? event.status,
+          reportedInconclusiveCount: card.reportedInconclusiveCount,
+          stages: card.stages,
+          fatalError: card.errorText,
+        });
       card.status = status;
       card.outcome = runStatusOutcome(status);
       card.hasReportFile = true;
-      ctx?.onProgress?.({ text: `Run ${statusLabelSafe(status)}`, phase: "done" });
+      const label = ctx?.formatStatusLabel ? ctx.formatStatusLabel(status) : statusLabelSafe(status);
+      emitProgress(ctx, event, { text: `Run ${label}`, phase: "done" });
       break;
     }
     default:
+      ctx?.onCustomEvent?.(card, kind, event);
       break;
   }
 

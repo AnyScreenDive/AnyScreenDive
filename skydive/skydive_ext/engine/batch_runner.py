@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
@@ -47,8 +48,10 @@ class BatchConfig:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
-DeviceFactory = Callable[[DevicePlatform, CaseEntry], Awaitable[tuple[DeviceBackend, Callable[[], Awaitable[None]]]]]
+DeviceFactory = Callable[[DevicePlatform, CaseEntry], Awaitable[tuple[DeviceBackend, Callable[..., Awaitable[None]]]]]
 RegistryFactory = Callable[[DevicePlatform, DeviceBackend, CaseEntry], Any]
+PackageResolver = Callable[[DevicePlatform, CaseEntry], str]
+RunIdFn = Callable[[DevicePlatform, CaseEntry, int], str]
 
 
 def _entry_to_split_meta(entry: CaseEntry) -> SplitMeta:
@@ -67,6 +70,19 @@ def order_by_swimlane_affinity(cases: list[CaseEntry]) -> list[CaseEntry]:
     return sorted(cases, key=lambda c: (c.env, c.swimlane, c.domain, c.id))
 
 
+async def _invoke_release(release_cb: Callable[..., Awaitable[None]], *, unhealthy: bool) -> None:
+    params = list(inspect.signature(release_cb).parameters.values())
+    if any(
+        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        for p in params
+    ):
+        await release_cb(unhealthy)
+    elif "unhealthy" in {p.name for p in params}:
+        await release_cb(unhealthy=unhealthy)
+    else:
+        await release_cb()
+
+
 async def run_batch(
     cfg: BatchConfig,
     *,
@@ -75,6 +91,8 @@ async def run_batch(
     registry_factory: RegistryFactory | None = None,
     llm_factory: Callable[[], Any] | None = None,
     splitter_fn: Callable[[CaseEntry], Awaitable[Any]] | None = None,
+    package_resolver: PackageResolver | None = None,
+    run_id_fn: RunIdFn | None = None,
     on_case_done: Callable[[RunSummary], None] | None = None,
 ) -> list[RunSummary]:
     Path(cfg.runs_dir).mkdir(parents=True, exist_ok=True)
@@ -82,14 +100,15 @@ async def run_batch(
 
     async def _run_one(platform: DevicePlatform, case: CaseEntry, *, slot_id: int) -> RunSummary:
         device = release_cb = job_registry = None
-        owns_registry = False
+        owns_registry = unhealthy = False
         started_ms = int(time.time() * 1000)
-        run_id = f"{case.id}_{platform}_{started_ms}"
+        run_id = run_id_fn(platform, case, started_ms) if run_id_fn is not None else f"{case.id}_{platform}_{started_ms}"
         try:
             device, release_cb = await device_factory(platform, case)
             await device.start()
             job_registry = registry_factory(platform, device, case) if registry_factory is not None else registry
             owns_registry = registry_factory is not None
+            target_pkg = cfg.target_package if package_resolver is None else (package_resolver(platform, case) or "")
             if splitter_fn is not None:
                 plan = await splitter_fn(case)
             else:
@@ -117,7 +136,7 @@ async def run_batch(
                 )
             sess_cfg = SessionConfig(
                 case_name=case.id,
-                target_package=cfg.target_package,
+                target_package=target_pkg,
                 run_id=run_id,
                 runs_dir=cfg.runs_dir,
                 max_wall_sec=case.max_wall_sec,
@@ -146,7 +165,9 @@ async def run_batch(
             )
             llm_inst = llm_factory() if llm_factory is not None else None
             summary = await run_session(plan=plan, device=device, cfg=sess_cfg, registry=job_registry, llm=llm_inst)
+            unhealthy = bool((summary.meta or {}).get("device_unhealthy") or (summary.meta or {}).get("fatal_error"))
         except Exception as exc:
+            unhealthy = True
             now_ms = int(time.time() * 1000)
             summary = RunSummary(
                 run_id=run_id,
@@ -164,15 +185,15 @@ async def run_batch(
                 meta={"error": str(exc), "has_write_action": bool(case.has_write_action)},
             )
         finally:
-            coros = (
-                job_registry.close_all() if (owns_registry and job_registry is not None and hasattr(job_registry, "close_all")) else None,
-                device.stop() if device is not None else None,
-                release_cb() if release_cb is not None else None,
-            )
-            for coro in coros:
-                if coro is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(coro, timeout=5.0)
+            if owns_registry and job_registry is not None and hasattr(job_registry, "close_all"):
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(job_registry.close_all(), timeout=5.0)
+            if device is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(device.stop(), timeout=5.0)
+            if release_cb is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(_invoke_release(release_cb, unhealthy=unhealthy), timeout=5.0)
         async with results_lock:
             results.append(summary)
         if on_case_done is not None:

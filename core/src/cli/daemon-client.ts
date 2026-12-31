@@ -24,6 +24,10 @@ export interface DaemonClientOptions {
   readonly expectedCoreVersion: string;
   readonly expectedCoreBuild: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly envPrefix?: string;
+  readonly brandName?: string;
+  readonly preserveActiveTasks?: boolean;
+  readonly retryOn401?: boolean;
 }
 
 export interface RequestJsonOptions {
@@ -125,9 +129,13 @@ function resolveCoreEntryCommand(): { command: string; args: string[] } {
 export class DaemonClient {
   readonly appControlFile: string;
   private readonly opts: DaemonClientOptions;
+  private readonly envPrefix: string;
+  private readonly brandName: string;
 
   constructor(opts: DaemonClientOptions) {
     this.opts = opts;
+    this.envPrefix = (opts.envPrefix?.trim() || "ANYSCREENDIVE").replace(/_+$/, "");
+    this.brandName = opts.brandName?.trim() || "AnyScreenDive";
     this.appControlFile = path.join(opts.dataDir, "app-control.json");
   }
 
@@ -222,6 +230,12 @@ export class DaemonClient {
     return this.waitForExit(ep.pid, 2_000);
   }
 
+  async stopCore(): Promise<boolean> {
+    const discovered = await this.discoverRunningCore();
+    if (!discovered) return false;
+    return this.stopRunningCore(discovered.endpoint);
+  }
+
   private spawnDaemon(): void {
     const entry = resolveCoreEntryCommand();
     let logFd: number | null = null;
@@ -236,12 +250,13 @@ export class DaemonClient {
       logFd = null;
     }
 
+    const prefix = this.envPrefix;
     const childEnv: NodeJS.ProcessEnv = {
       ...(this.opts.env ?? process.env),
-      ANYSCREENDIVE_CHANNEL: this.opts.channel,
-      ANYSCREENDIVE_DATA_DIR: this.opts.dataDir,
-      ANYSCREENDIVE_CONFIG_DIR: this.opts.configDir,
-      ...(this.opts.preferredPort >= 0 ? { ANYSCREENDIVE_PORT: String(this.opts.preferredPort) } : {}),
+      [`${prefix}_CHANNEL`]: this.opts.channel,
+      [`${prefix}_DATA_DIR`]: this.opts.dataDir,
+      [`${prefix}_CONFIG_DIR`]: this.opts.configDir,
+      ...(this.opts.preferredPort >= 0 ? { [`${prefix}_PORT`]: String(this.opts.preferredPort) } : {}),
     };
     const child = spawn(entry.command, entry.args, {
       detached: true,
@@ -263,12 +278,15 @@ export class DaemonClient {
     if (discovered?.versionMatch) return discovered.endpoint;
 
     if (this.opts.ephemeral || opts.allowSpawn === false) {
-      throw new CliExitError(EXIT_ERROR, "AnyScreenDive Core is not running.");
+      throw new CliExitError(EXIT_ERROR, `${this.brandName} Core is not running.`);
     }
 
     // If an older/mismatched Core holds the same dataDir/port, shut it down cleanly and wait <= 10s.
     // Never fall back to a random port sharing the same dataDir.
     if (discovered && !discovered.versionMatch) {
+      if (this.opts.preserveActiveTasks && discovered.health.activeTasks > 0) {
+        return discovered.endpoint;
+      }
       const stopped = await this.stopRunningCore(discovered.endpoint);
       if (!stopped) {
         throw new CliExitError(
@@ -285,7 +303,31 @@ export class DaemonClient {
       if (ready?.versionMatch) return ready.endpoint;
       await abortableDelay(150);
     }
-    throw new CliExitError(EXIT_ERROR, "AnyScreenDive Core did not become ready within 15s.");
+    throw new CliExitError(EXIT_ERROR, `${this.brandName} Core did not become ready within 15s.`);
+  }
+
+  private sendAuthorizedJsonRequest(
+    ep: CoreEndpointInfo,
+    method: string,
+    fullPath: string,
+    serialized: string | undefined,
+    timeoutMs: number,
+  ): Promise<HttpResult> {
+    return loopbackHttpRequest({
+      protocol: ep.protocol,
+      caCertPath: ep.caCertPath,
+      host: formatLoopbackHost(ep.bindHost),
+      port: ep.port,
+      method,
+      path: fullPath,
+      headers: {
+        Authorization: `Bearer ${ep.token}`,
+        [APP_CONTROL_TOKEN_HEADER]: ep.token,
+        ...(serialized !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : {}),
+      },
+      body: serialized,
+      timeoutMs,
+    });
   }
 
   async requestJsonWithStatus<T>(
@@ -298,7 +340,7 @@ export class DaemonClient {
         ? (await this.discoverRunningCore())?.endpoint
         : await this.ensureCoreRunning();
     if (!ep) {
-      throw new CliExitError(EXIT_ERROR, "AnyScreenDive Core is not running.");
+      throw new CliExitError(EXIT_ERROR, `${this.brandName} Core is not running.`);
     }
 
     const sp = new URLSearchParams();
@@ -307,23 +349,15 @@ export class DaemonClient {
     }
     const fullPath = sp.size > 0 ? `${pathname}?${sp.toString()}` : pathname;
     const serialized = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${ep.token}`,
-      [APP_CONTROL_TOKEN_HEADER]: ep.token,
-      ...(serialized !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : {}),
-    };
+    const timeoutMs = opts.timeoutMs ?? 20_000;
 
-    const res = await loopbackHttpRequest({
-      protocol: ep.protocol,
-      caCertPath: ep.caCertPath,
-      host: formatLoopbackHost(ep.bindHost),
-      port: ep.port,
-      method,
-      path: fullPath,
-      headers,
-      body: serialized,
-      timeoutMs: opts.timeoutMs ?? 20_000,
-    });
+    let res = await this.sendAuthorizedJsonRequest(ep, method, fullPath, serialized, timeoutMs);
+    if (res.status === 401 && this.opts.retryOn401) {
+      const refreshed = await this.readControlFile();
+      if (refreshed && refreshed.token !== ep.token && isProcessAlive(refreshed.pid)) {
+        res = await this.sendAuthorizedJsonRequest(refreshed, method, fullPath, serialized, timeoutMs);
+      }
+    }
     const parsed = parseJsonSafe(res.body);
     if (parsed !== null && ((res.status >= 200 && res.status < 300) || opts.allowErrorPayload)) {
       return { status: res.status, data: parsed as T };

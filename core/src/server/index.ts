@@ -44,7 +44,7 @@ import {
   type TlsMode,
   type TlsTier,
 } from "./tls.ts";
-import { CoreWsHub, type CustomWsUpgradeHandler } from "./ws-hub.ts";
+import { CoreWsHub, type CustomWsUpgradeHandler, type RegisterWsUpgradeOptions } from "./ws-hub.ts";
 
 export interface StartCoreServerOptions {
   readonly port?: number;
@@ -384,7 +384,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     getEndpointInfo: () => buildEndpointInfo(),
     getDeviceActivity: (pluginId: string, deviceId: string) => runtime.getDeviceActivity(pluginId, deviceId),
     triggerHostResume: (reason: "wake" | "network_shift") => runtime.triggerHostResume(reason),
-    registerWsUpgrade: (handler: CustomWsUpgradeHandler) => wsHub.registerWsUpgrade(handler),
+    registerWsUpgrade: (handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions) =>
+      wsHub.registerWsUpgrade(handler, opts),
   });
 
   const app = createCoreApp(
