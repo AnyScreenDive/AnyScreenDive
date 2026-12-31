@@ -9,8 +9,10 @@ export interface PluginProfileDTO {
   readonly name: string;
   readonly subtitle?: string;
   readonly avatarDataUrl?: string;
-  readonly source: "host" | "imported";
+  readonly source: "builtin" | "host" | "imported";
+  readonly editable?: boolean;
   readonly deletable?: boolean;
+  readonly defaultConfig?: Readonly<Record<string, unknown>>;
   readonly updatedAt?: string;
   readonly meta?: Readonly<Record<string, unknown>>;
 }
@@ -19,6 +21,30 @@ export interface ProfileFieldOptionDTO {
   readonly value: string;
   readonly label: string;
   readonly description?: string;
+}
+
+export function formatProfileDisplayName(
+  profile: PluginProfileDTO,
+  t: (key: string, defaultValue: string) => string,
+): string {
+  if (profile.source === "builtin" && profile.name === "Blank") {
+    return t("profiles.builtinBlankLabel", "Blank");
+  }
+  return profile.name;
+}
+
+export function formatProfileSummary(profile: PluginProfileDTO): string {
+  const cfg = profile.defaultConfig;
+  const parts: string[] = [];
+  if (cfg && typeof cfg.viewportWidth === "number" && typeof cfg.viewportHeight === "number") {
+    parts.push(`${cfg.viewportWidth}×${cfg.viewportHeight}`);
+  }
+  if (cfg && typeof cfg.initialUrl === "string" && cfg.initialUrl.trim() && cfg.initialUrl !== "about:blank") {
+    parts.push(cfg.initialUrl.trim());
+  }
+  const sourceHost = typeof profile.meta?.sourceHost === "string" ? profile.meta.sourceHost.trim() : "";
+  if (sourceHost) parts.unshift(sourceHost);
+  return parts.join(" · ");
 }
 
 export function getProfileCookieCount(profile: PluginProfileDTO): number | null {
@@ -60,37 +86,22 @@ export function ProfileSelectGrid({
       </div>
 
       <div className="grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          onClick={() => onSelect(null)}
-          className={`flex items-center gap-2.5 px-2.5 py-2 rounded-[10px] border text-left cursor-pointer active:scale-[0.98] transition-[transform,background-color,border-color] duration-150 ${
-            selectedProfileId === null
-              ? "border-wb-accent bg-wb-accent-soft/60 ring-1 ring-wb-accent/25"
-              : "border-wb-sep bg-wb-subtle/40 hover:bg-wb-hover"
-          }`}
-        >
-          <span className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-wb-card border border-wb-sep text-wb-muted shrink-0">
-            <Plus size={13} />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[12px] font-medium text-wb-text truncate">
-              {t("profiles.blankTitle", "Blank profile")}
-            </span>
-            <span className="block text-[10.5px] text-wb-muted truncate">
-              {t("profiles.blankSub", "Clean session")}
-            </span>
-          </span>
-        </button>
-
         {loading ? (
-          <div className="flex items-center justify-center rounded-[10px] border border-wb-sep bg-wb-subtle/30 px-2.5 py-2 text-[11.5px] text-wb-muted">
+          <div className="col-span-2 flex items-center justify-center rounded-[10px] border border-wb-sep bg-wb-subtle/30 px-2.5 py-3 text-[11.5px] text-wb-muted">
             {t("common.loading", "Loading…")}
           </div>
         ) : (
           profiles.map((prof) => {
             const active = selectedProfileId === prof.id;
+            const displayName = formatProfileDisplayName(prof, t);
             const count = getProfileCookieCount(prof);
-            const sourceLabel = prof.source === "host" ? t("profiles.sourceHost", "Host") : t("profiles.sourceImported", "Imported");
+            const sourceLabel =
+              prof.source === "builtin"
+                ? t("profiles.sourceBuiltin", "Built-in")
+                : prof.source === "host"
+                  ? t("profiles.sourceHost", "Host")
+                  : t("profiles.sourceImported", "Imported");
+            const summary = formatProfileSummary(prof);
             return (
               <div
                 key={prof.id}
@@ -105,11 +116,21 @@ export function ProfileSelectGrid({
                   onClick={() => onSelect(prof.id)}
                   className="flex items-center gap-2.5 min-w-0 flex-1 text-left border-0 bg-transparent p-0 cursor-pointer active:scale-[0.98]"
                 >
-                  <ProfileAvatarBadge name={prof.name} avatarDataUrl={prof.avatarDataUrl} size={28} />
+                  {prof.source === "builtin" ? (
+                    <span className="w-7 h-7 rounded-full inline-flex items-center justify-center bg-wb-subtle border-[0.5px] border-wb-sep text-wb-muted shrink-0">
+                      <Plus size={13} />
+                    </span>
+                  ) : (
+                    <ProfileAvatarBadge name={displayName} avatarDataUrl={prof.avatarDataUrl} size={28} />
+                  )}
                   <span className="min-w-0 flex-1">
-                    <span className="block text-[12px] font-medium text-wb-text truncate">{prof.name}</span>
+                    <span className="block text-[12px] font-medium text-wb-text truncate">{displayName}</span>
                     <span className="block text-[10.5px] text-wb-muted wb-tabular truncate">
-                      {count !== null ? `${sourceLabel} · ${t("profiles.cookieCount", { count })}` : sourceLabel}
+                      {count !== null
+                        ? `${sourceLabel} · ${t("profiles.cookieCount", { count })}`
+                        : summary
+                          ? `${sourceLabel} · ${summary}`
+                          : sourceLabel}
                     </span>
                   </span>
                 </button>

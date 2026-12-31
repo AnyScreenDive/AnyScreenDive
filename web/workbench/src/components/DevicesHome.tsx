@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, Smartphone, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, Settings2, Smartphone, Sparkles, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isSupportedInstanceSchema } from "../lib/instance-schema.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
@@ -7,7 +7,13 @@ import type { DeviceItemDTO, PluginManifestDTO } from "../store/types.ts";
 import { canUseLlm } from "../store/llmProvider.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { AnyScreenDiveOrbLogo, BrandSquircleIcon, LiveStatusDot } from "./OrbLogo.tsx";
-import { getProfileCookieCount, type PluginProfileDTO } from "./PluginProfileSection.tsx";
+import { PluginProfileManagerModal } from "./PluginProfileManagerModal.tsx";
+import {
+  formatProfileDisplayName,
+  formatProfileSummary,
+  getProfileCookieCount,
+  type PluginProfileDTO,
+} from "./PluginProfileSection.tsx";
 import { ProfileAvatarBadge } from "./ProfileAvatarBadge.tsx";
 import { MacDialog, MacMenu, MacTooltip, type MacMenuItemSpec } from "./ui/MacPrimitives.tsx";
 
@@ -89,6 +95,7 @@ export function DevicesHome() {
   const [removing, setRemoving] = useState(false);
   const [profilesByPlugin, setProfilesByPlugin] = useState<Record<string, PluginProfileDTO[]>>({});
   const [creatingProfileKey, setCreatingProfileKey] = useState<string | null>(null);
+  const [managePlugin, setManagePlugin] = useState<PluginManifestDTO | null>(null);
 
   const profilePluginIds = plugins
     .filter((p) => p.features?.includes("instance-profiles"))
@@ -285,45 +292,57 @@ export function DevicesHome() {
                       </button>
                     );
                   }
-                  const quickProfiles = pluginProfiles.slice(0, 3);
-                  const overflowProfiles = pluginProfiles.slice(3);
-                  const overflowItems: MacMenuItemSpec[] = overflowProfiles.map((prof) => ({
-                    id: `prof:${prof.id}`,
-                    label: prof.name,
-                    description: prof.subtitle,
-                    icon: <ProfileAvatarBadge name={prof.name} avatarDataUrl={prof.avatarDataUrl} size={15} />,
-                    onSelect: () => void handleQuickCreateBrowser(plugin, prof),
-                  }));
-                  const blankBusy = creatingProfileKey === `${pluginId}:blank`;
+                  const customProfiles = pluginProfiles.filter((p) => p.source !== "builtin");
+                  const builtinProfiles = pluginProfiles.filter((p) => p.source === "builtin");
+                  const quickProfiles = customProfiles.slice(0, 3);
+                  const overflowProfiles = customProfiles.slice(3);
+                  const overflowItems: MacMenuItemSpec[] = overflowProfiles.map((prof) => {
+                    const label = formatProfileDisplayName(prof, t);
+                    return {
+                      id: `prof:${prof.id}`,
+                      label,
+                      description: prof.subtitle,
+                      icon: <ProfileAvatarBadge name={label} avatarDataUrl={prof.avatarDataUrl} size={15} />,
+                      onSelect: () => void handleQuickCreateBrowser(plugin, prof),
+                    };
+                  });
+                  const renderProfilePill = (prof: PluginProfileDTO) => {
+                    const label = formatProfileDisplayName(prof, t);
+                    const count = getProfileCookieCount(prof);
+                    const email = typeof prof.meta?.accountEmail === "string" ? prof.meta.accountEmail : "";
+                    const summary = formatProfileSummary(prof);
+                    const tip = [
+                      label,
+                      email,
+                      summary,
+                      count !== null ? t("profiles.cookieCount", { count }) : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    const busy = creatingProfileKey === `${pluginId}:${prof.id}`;
+                    return (
+                      <MacTooltip key={prof.id} content={tip}>
+                        <button
+                          type="button"
+                          disabled={creatingProfileKey !== null}
+                          onClick={() => void handleQuickCreateBrowser(plugin, prof)}
+                          className="wb-pill-btn is-compact !pl-1.5 active:scale-[0.97] max-w-[160px] whitespace-nowrap"
+                        >
+                          {prof.source === "builtin" ? (
+                            <span className="w-[18px] h-[18px] rounded-full inline-flex items-center justify-center bg-wb-subtle border-[0.5px] border-wb-sep text-wb-muted shrink-0">
+                              <Plus size={11} />
+                            </span>
+                          ) : (
+                            <ProfileAvatarBadge name={label} avatarDataUrl={prof.avatarDataUrl} size={18} />
+                          )}
+                          <span className="truncate">{busy ? t("common.saving") : label}</span>
+                        </button>
+                      </MacTooltip>
+                    );
+                  };
                   return (
                     <div className="ml-auto flex items-center gap-1.5 flex-wrap justify-end">
-                      {quickProfiles.map((prof) => {
-                        const count = getProfileCookieCount(prof);
-                        const email = typeof prof.meta?.accountEmail === "string" ? prof.meta.accountEmail : "";
-                        const sourceHost = typeof prof.meta?.sourceHost === "string" ? prof.meta.sourceHost : "";
-                        const tip = [
-                          prof.name,
-                          email,
-                          sourceHost,
-                          count !== null ? t("profiles.cookieCount", { count }) : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ");
-                        const busy = creatingProfileKey === `${pluginId}:${prof.id}`;
-                        return (
-                          <MacTooltip key={prof.id} content={tip}>
-                            <button
-                              type="button"
-                              disabled={creatingProfileKey !== null}
-                              onClick={() => void handleQuickCreateBrowser(plugin, prof)}
-                              className="wb-pill-btn is-compact !pl-1.5 active:scale-[0.97] max-w-[160px]"
-                            >
-                              <ProfileAvatarBadge name={prof.name} avatarDataUrl={prof.avatarDataUrl} size={18} />
-                              <span className="truncate">{busy ? t("common.saving") : prof.name}</span>
-                            </button>
-                          </MacTooltip>
-                        );
-                      })}
+                      {quickProfiles.map(renderProfilePill)}
                       {overflowItems.length > 0 && (
                         <MacMenu
                           trigger={
@@ -336,6 +355,7 @@ export function DevicesHome() {
                           items={overflowItems}
                         />
                       )}
+                      {builtinProfiles.map(renderProfilePill)}
                       <button
                         type="button"
                         className="wb-pill-btn is-compact active:scale-[0.97] whitespace-nowrap"
@@ -344,15 +364,16 @@ export function DevicesHome() {
                         <Download size={12} />
                         <span>{t("profiles.importBtn", "Import Profile")}</span>
                       </button>
-                      <button
-                        type="button"
-                        disabled={creatingProfileKey !== null}
-                        className="wb-pill-btn is-compact active:scale-[0.97] whitespace-nowrap"
-                        onClick={() => void handleQuickCreateBrowser(plugin)}
-                      >
-                        <Plus size={12} />
-                        <span>{blankBusy ? t("common.saving") : t("profiles.newBlankBrowser", "New Blank Browser")}</span>
-                      </button>
+                      <MacTooltip content={t("profiles.manageProfiles", "Manage Profiles")}>
+                        <button
+                          type="button"
+                          aria-label={t("profiles.manageProfiles", "Manage Profiles")}
+                          className="wb-pill-btn is-icon-only active:scale-[0.97] shrink-0"
+                          onClick={() => setManagePlugin(plugin)}
+                        >
+                          <Settings2 size={13} />
+                        </button>
+                      </MacTooltip>
                     </div>
                   );
                 };
@@ -467,6 +488,15 @@ export function DevicesHome() {
           </div>
         )}
       </div>
+
+      <PluginProfileManagerModal
+        open={Boolean(managePlugin)}
+        pluginId={managePlugin?.pluginId ?? ""}
+        pluginName={managePlugin ? t(`devices.pluginName_${managePlugin.pluginId}`, { defaultValue: managePlugin.name }) : ""}
+        onOpenChange={(open) => {
+          if (!open) setManagePlugin(null);
+        }}
+      />
 
       <MacDialog
         open={Boolean(confirmRemove)}

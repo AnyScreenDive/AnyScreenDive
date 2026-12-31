@@ -67,8 +67,11 @@ export function AddDeviceModal() {
         fieldOptions?: Record<string, ProfileFieldOptionDTO[]>;
       };
       if (res.ok && data.ok) {
-        setProfiles(Array.isArray(data.profiles) ? data.profiles : []);
+        const list = Array.isArray(data.profiles) ? data.profiles : [];
+        setProfiles(list);
         setFieldOptions(data.fieldOptions ?? {});
+        const builtin = list.find((p) => p.source === "builtin");
+        if (builtin) setSelectedProfileId((prev) => prev ?? builtin.id);
       }
     } catch {
       /* ignore transient fetch failure */
