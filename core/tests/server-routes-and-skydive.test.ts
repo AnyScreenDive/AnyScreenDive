@@ -750,3 +750,167 @@ test("SPA fallback guard, report pagination, logger tee, plugin schema/refresh/2
   assert.equal(card.reportURLString, `/api/v1/reports/${pgRunId}/artifacts/report.html`);
   assert.equal(card.videoURLString, `/api/v1/reports/${pgRunId}/artifacts/recording.mp4`);
 });
+
+test("security headers, strict report.html CSP nonce, PUT/origin secret clearing, and dynamic skillsDir guard", async () => {
+  for (const method of ["GET", "HEAD"] as const) {
+    const h = await fetch(`${handle.baseUrl}/api/v1/health`, { method });
+    assert.equal(h.status, 200);
+    assert.equal(h.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(h.headers.get("x-frame-options"), "SAMEORIGIN");
+    assert.equal(h.headers.get("referrer-policy"), "no-referrer");
+  }
+  const unauth = await fetch(`${handle.baseUrl}/api/v1/settings`);
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(unauth.headers.get("x-frame-options"), "SAMEORIGIN");
+  assert.equal(unauth.headers.get("referrer-policy"), "no-referrer");
+
+  const runId = "run-csp-check";
+  const runDir = path.join(handle.paths.runsDir, runId);
+  await mkdir(path.join(runDir, "sub"), { recursive: true });
+  const validHtml =
+    '<!doctype html><html><body><script id="data" type="application/json">{}</script>' +
+    '<script>alert(1)</script><script data-asd-viewer="1">window.__OK__=1;</script></body></html>';
+  await writeFile(path.join(runDir, "report.html"), validHtml, "utf8");
+  await writeFile(path.join(runDir, "sub", "report.html"), validHtml, "utf8");
+
+  for (const url of [
+    `${handle.baseUrl}/runs/${runId}/report.html`,
+    `${handle.baseUrl}/api/v1/reports/${runId}/artifacts/report.html`,
+  ]) {
+    const resp = await fetch(url, { headers: { Authorization: `Bearer ${handle.token}` } });
+    assert.equal(resp.status, 200);
+    const csp = resp.headers.get("content-security-policy") ?? "";
+    const nonce = /script-src 'nonce-([^']+)'/.exec(csp)?.[1];
+    assert.ok(nonce, `expected nonce CSP for ${url}: ${csp}`);
+    assert.equal(resp.headers.get("content-disposition"), null);
+    const body = await resp.text();
+    assert.ok(body.includes(`<script nonce="${nonce}" data-asd-viewer="1">`));
+    assert.ok(body.includes("<script>alert(1)</script>"));
+    assert.ok(!body.includes(`<script nonce="${nonce}">alert(1)</script>`));
+  }
+
+  // Nested path must downgrade to sandbox + attachment download.
+  const nestedResp = await fetch(`${handle.baseUrl}/api/v1/reports/${runId}/artifacts/sub/report.html`, {
+    headers: { Authorization: `Bearer ${handle.token}` },
+  });
+  assert.equal(nestedResp.status, 200);
+  assert.equal(nestedResp.headers.get("content-security-policy"), "sandbox; default-src 'none'");
+  assert.equal(nestedResp.headers.get("content-disposition"), "attachment");
+
+  // Duplicate data-asd-viewer="1" tag must downgrade to sandbox + attachment download.
+  const dupRunId = "run-csp-dup";
+  const dupDir = path.join(handle.paths.runsDir, dupRunId);
+  await mkdir(dupDir, { recursive: true });
+  await writeFile(
+    path.join(dupDir, "report.html"),
+    '<script data-asd-viewer="1">1</script><script data-asd-viewer="1">2</script>',
+    "utf8",
+  );
+  const dupResp = await fetch(`${handle.baseUrl}/runs/${dupRunId}/report.html`, {
+    headers: { Authorization: `Bearer ${handle.token}` },
+  });
+  assert.equal(dupResp.status, 200);
+  assert.equal(dupResp.headers.get("content-security-policy"), "sandbox; default-src 'none'");
+  assert.equal(dupResp.headers.get("content-disposition"), "attachment");
+
+  // Missing data-asd-viewer="1" tag must downgrade to sandbox + attachment download.
+  await writeFile(path.join(dupDir, "report.html"), "<script>alert(2)</script>", "utf8");
+  const missingResp = await fetch(`${handle.baseUrl}/runs/${dupRunId}/report.html`, {
+    headers: { Authorization: `Bearer ${handle.token}` },
+  });
+  assert.equal(missingResp.status, 200);
+  assert.equal(missingResp.headers.get("content-security-policy"), "sandbox; default-src 'none'");
+  assert.equal(missingResp.headers.get("content-disposition"), "attachment");
+
+  // Inherited default.baseUrl origin change must clear pi apiKey/headers, and PUT omitting pi/skydive must clear both.
+  const seedResp = await fetch(`${handle.baseUrl}/api/v1/settings`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      llm: {
+        default: { baseUrl: "http://127.0.0.1:19999/v1", model: "base-m", apiKey: "sk-base" },
+        pi: { apiKey: "sk-pi-inherit", headers: { "X-Pi": "1" } },
+        skydive: { dialect: "deepseek" },
+      },
+    }),
+  });
+  assert.equal(seedResp.status, 200);
+
+  const shiftResp = await fetch(`${handle.baseUrl}/api/v1/settings`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ llm: { pi: { baseUrl: "https://other.example.com/v1" } } }),
+  });
+  assert.equal(shiftResp.status, 200);
+  const afterShift = await handle.runtime.settingsStore.load();
+  assert.equal(afterShift.llm.pi?.apiKey, undefined);
+  assert.equal(afterShift.llm.pi?.headers, undefined);
+
+  const putClearResp = await fetch(`${handle.baseUrl}/api/v1/settings`, {
+    method: "PUT",
+    headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ llm: { default: { baseUrl: "http://127.0.0.1:19999/v1", model: "base-m" } } }),
+  });
+  assert.equal(putClearResp.status, 200);
+  const afterPutClear = await handle.runtime.settingsStore.load();
+  assert.equal(afterPutClear.llm.pi, undefined);
+  assert.equal(afterPutClear.llm.skydive, undefined);
+
+  // Dynamic loopback plugin registration rejects root/system and world-writable skillsDir.
+  const { createServer } = await import("node:http");
+  const { chmod } = await import("node:fs/promises");
+  const stubServer = createServer((req, res) => {
+    if (req.url === "/manifest") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ospVersion: "1",
+          pluginId: "dyn-sec-plug",
+          name: "DynSec",
+          version: "1.0.0",
+          providerKind: "http-provider",
+          features: [],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => stubServer.listen(0, "127.0.0.1", () => resolve()));
+  const stubAddr = stubServer.address();
+  const stubPort = typeof stubAddr === "object" && stubAddr ? stubAddr.port : 0;
+  try {
+    const sysDirResp = await fetch(`${handle.baseUrl}/api/v1/plugins/register`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ospVersion: "1",
+        id: "dyn-sec-plug",
+        baseUrl: `http://127.0.0.1:${stubPort}`,
+        skillsDir: "/tmp",
+      }),
+    });
+    assert.equal(sysDirResp.status, 400);
+
+    if (process.platform !== "win32") {
+      const wwDir = path.join(tmpDir, "ww-skills");
+      await mkdir(wwDir, { recursive: true });
+      await chmod(wwDir, 0o777);
+      const wwResp = await fetch(`${handle.baseUrl}/api/v1/plugins/register`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ospVersion: "1",
+          id: "dyn-sec-plug",
+          baseUrl: `http://127.0.0.1:${stubPort}`,
+          skillsDir: wwDir,
+        }),
+      });
+      assert.equal(wwResp.status, 400);
+    }
+  } finally {
+    stubServer.close();
+  }
+});

@@ -232,18 +232,18 @@ export class CoreRuntime implements AsyncDisposable {
               : Array.isArray(raw)
                 ? Buffer.concat(raw)
                 : Buffer.from(raw);
-            void this.streamHub.forwardBinaryInput(pId, dId, bytes);
+            void this.streamHub.forwardBinaryInput(pId, dId, bytes).catch(() => {});
             return;
           }
           try {
             const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
             if (parsed.type === "request_keyframe") {
-              void this.streamHub.forwardControl(pId, dId, parsed);
+              void this.streamHub.forwardControl(pId, dId, parsed).catch(() => {});
               return;
             }
             const ev = DeviceInputEventSchema.safeParse(parsed);
             if (ev.success) {
-              void this.streamHub.forwardJsonInput(pId, dId, ev.data);
+              void this.streamHub.forwardJsonInput(pId, dId, ev.data).catch(() => {});
             }
           } catch {
             // Ignore malformed client text frames.
@@ -317,10 +317,12 @@ export class CoreRuntime implements AsyncDisposable {
       ...(jumpMs !== undefined ? { jumpMs } : {}),
       detectedAt: toIsoTimestampUtc(Date.now()),
     });
-    await this.pluginRegistry.notifyHostResume({ reason });
-    await this.streamHub.resetChannels(
-      reason === "network_shift" ? { onlyNonLoopback: true } : undefined,
-    );
+    const handledPluginIds = await this.pluginRegistry.notifyHostResume({ reason });
+    const excludePluginIds = new Set<string>(handledPluginIds);
+    await this.streamHub.resetChannels({
+      ...(reason === "network_shift" ? { onlyNonLoopback: true } : {}),
+      ...(excludePluginIds.size > 0 ? { excludePluginIds } : {}),
+    });
   }
 
   getChildRegistryHook(): SkydiveChildRegistryHook {

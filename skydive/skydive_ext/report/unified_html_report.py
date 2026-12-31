@@ -152,11 +152,12 @@ def _forensics_html(os_: dict[str, Any], ok: bool, roi: list[dict[str, Any]], ap
     if not ok and (os_.get("forensics_summary") or os_.get("forensics_path")):
         fs = os_.get("forensics_summary") if isinstance(os_.get("forensics_summary"), dict) else {}
         fp = str(os_.get("forensics_path") or fs.get("path") or "").strip()
-        ep = html.escape(fp, quote=True)
+        safe_fp = _safe_href(fp)
+        ep = html.escape(safe_fp, quote=True)
         bits = [f"{k}: {html.escape(v, quote=True)}" for k, rk in (("client", "client_id"), ("session", "session_id")) if (v := str(fs.get(rk) or "").strip())]
         errs = "\n".join(str(e) for e in (fs.get("console_errors") or ())) if isinstance(fs.get("console_errors"), list) else ""
         pres = "".join(f"<pre>{html.escape(mask_secrets(p), quote=True)}</pre>" for p in (str(fs.get("snapshot_excerpt") or "").strip(), errs, str(fs.get("init_data_excerpt") or "").strip()) if p)
-        lsfx, mdiv = (f' · <a href="{ep}">{ep}</a>' if fp else ""), (f'<div class="forensics-meta">{" · ".join(bits)}</div>' if bits else "")
+        lsfx, mdiv = (f' · <a href="{ep}">{ep}</a>' if safe_fp else ""), (f'<div class="forensics-meta">{" · ".join(bits)}</div>' if bits else "")
         out = f'<details class="forensics-box"><summary>DevTool 失败取证{lsfx}</summary><div class="forensics-body">{mdiv}{pres}</div></details>'
     if roi:
         from skydive_ext.engine.roi_review import render_roi_crops_html
@@ -566,8 +567,9 @@ _SHELL_HTML = (
     '<div class="pin-popover hidden" id="pinPopover"></div><div class="cluster-menu hidden" id="clusterMenu"></div><dialog class="lightbox" id="lightbox"></dialog><dialog class="modal-scrim" id="metaModal"></dialog>\n'
     '__VIDEO_PRELOAD_SLOT__<div id="forensicsStore" class="hidden">__FORENSICS_HTML__</div>\n'
     '<script id="anyscreendive-report-data" type="application/json">__REPORT_JSON__</script>\n'
-    "<script data-asd-viewer=\"1\">window.__SKYDIVE_REPORT_DATA__ = JSON.parse(document.getElementById('anyscreendive-report-data').textContent || '{}');</script>\n"
-    '__STRONG_REVIEW_INLINE__<script data-asd-viewer="1">__VIEWER_JS__</script>\n</body>\n</html>\n'
+    '__STRONG_REVIEW_DATA__<script data-asd-viewer="1">'
+    "window.__SKYDIVE_REPORT_DATA__ = JSON.parse(document.getElementById('anyscreendive-report-data').textContent || '{}');\n"
+    '__STRONG_REVIEW_BOOTSTRAP__\n__VIEWER_JS__</script>\n</body>\n</html>\n'
 )
 _FALLBACK_CSS = (
     ":root{color-scheme:light;--bg:#f3f4f7;--surface:#fff;--border:rgba(0,0,0,.09);--text:#1c1c1e;--accent:#0071e3;--pass-fg:#15803d;--pass-bg:rgba(22,163,74,.1);--fail-fg:#be123c;--fail-bg:rgba(225,29,72,.08);--warn-fg:#b45309;--warn-bg:rgba(217,119,6,.1)}\n"
@@ -644,7 +646,14 @@ def render_unified_html_report(run_dir: Path | str, *, title: str | None = None,
     vcls, vtxt = format_report_verdict_pill(data["meta"])
     sr = data.get("strong_review")
     sr_json = _safe_embed_json(sr) if isinstance(sr, dict) and sr else ""
-    sr_block = f'<script data-asd-viewer="1">window.__STRONG_REVIEW__ = {sr_json};</script>\n' if sr_json else ""
+    sr_data_tag = (
+        f'<script id="anyscreendive-strong-review-data" type="application/json">{sr_json}</script>\n'
+        if sr_json else ""
+    )
+    sr_bootstrap = (
+        "window.__STRONG_REVIEW__ = JSON.parse(document.getElementById('anyscreendive-strong-review-data').textContent || 'null');\n"
+        if sr_json else ""
+    )
     alt_links = (
         ('<link rel="alternate" type="application/json" title="Pi Review" href="./pi-review.json" />' if (run_path / "pi-review.json").is_file() else "")
         + ('<link rel="alternate" type="application/json" title="Strong Review" href="./strong-review.json" />' if (run_path / "strong-review.json").is_file() else "")
@@ -664,7 +673,8 @@ def render_unified_html_report(run_dir: Path | str, *, title: str | None = None,
         "__FORENSICS_HTML__": forensics,
         "__LEDGER_HTML__": render_ledger_html(data["meta"].get("cross_stage_ledger") or [], asset_prefix=asset_prefix),
         "__REPORT_JSON__": _safe_embed_json(data),
-        "__STRONG_REVIEW_INLINE__": sr_block,
+        "__STRONG_REVIEW_DATA__": sr_data_tag,
+        "__STRONG_REVIEW_BOOTSTRAP__": sr_bootstrap,
         "__VIEWER_JS__": vjs,
     }
     return re.sub(r"__[A-Z0-9_]+__", lambda m: tokens.get(m.group(0), m.group(0)), _SHELL_HTML)

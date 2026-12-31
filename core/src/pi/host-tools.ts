@@ -103,6 +103,15 @@ export const RenderUiParamsSchema = z.object({
   surfaces: z.array(z.record(z.unknown())).optional(),
 });
 
+function slicePrefixSafe(str: string, maxUnits: number): string {
+  if (maxUnits <= 0 || str.length === 0) return "";
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  const prev = str.charCodeAt(end - 1);
+  if (prev >= 0xd800 && prev <= 0xdbff) end -= 1;
+  return str.slice(0, end);
+}
+
 function makeTextReply(text: string, details: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text }], details };
 }
@@ -163,15 +172,15 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
               ok: kp.ok,
               ...(kp.verdict ? { verdict: kp.verdict } : {}),
               ...(kp.inconclusive ? { inconclusive: true } : {}),
-              ...(kp.observed || kp.evidence ? { evidence: (kp.observed || kp.evidence).slice(0, 220) } : {}),
+              ...(kp.observed || kp.evidence ? { evidence: slicePrefixSafe(kp.observed || kp.evidence, 220) } : {}),
             }))
           : undefined;
         return {
           stageIndex: st.index,
-          name: st.act.slice(0, 140),
+          name: slicePrefixSafe(st.act, 140),
           status: st.stageStatus ?? (st.execDone ? "done" : "pending"),
           ...(verdict ? { outcome: verdict } : {}),
-          ...(rawEvidence ? { evidence: rawEvidence.slice(0, 220) } : {}),
+          ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, 220) } : {}),
           ...(assertions ? { assertions } : {}),
         };
       });

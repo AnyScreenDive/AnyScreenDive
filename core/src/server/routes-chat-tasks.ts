@@ -769,7 +769,6 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           rec.status = "needs_input";
           rec.pendingQuestion = ev.pendingQuestion as AskUserRequest;
           rec.isTerminal = false;
-          publishUpdate();
         } else if (
           (ev.type === "CUSTOM" && ev.name === "ask_user" && ev.value && typeof ev.value === "object") ||
           (agui?.type === "CUSTOM" && agui.name === "ask_user" && agui.value && typeof agui.value === "object")
@@ -780,7 +779,6 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             rec.status = "needs_input";
             rec.pendingQuestion = val.request;
             rec.isTerminal = false;
-            publishUpdate();
           }
         }
         if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {

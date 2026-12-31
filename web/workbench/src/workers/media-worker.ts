@@ -1,6 +1,7 @@
 import ReconnectingWebSocket from "reconnecting-websocket";
 import {
   DIRTY_RECT_CODEC,
+  enqueueDirtyTileBuffer,
   extractAvcCodecFromAnnexB,
   hasConfigChanged,
   inspectAnnexB,
@@ -469,33 +470,11 @@ function createWorkerRuntime() {
   };
 
   const enqueueDirtyTile = (pkt: DirtyRectPacket) => {
-    if (pkt.isRefresh && pkt.isBatchEnd) {
-      // Completed single-tile refresh replaces all prior queued tiles.
-      dirtyQueue = [pkt];
-      dirtyQueueBytes = pkt.tileData.byteLength;
-      return;
-    }
-    dirtyQueue.push(pkt);
-    dirtyQueueBytes += pkt.tileData.byteLength;
-
-    if (pkt.isBatchEnd) {
-      // If a full REFRESH..BATCH_END span sits inside dirtyQueue, drop everything before it.
-      let refreshStart = -1;
-      for (let i = dirtyQueue.length - 1; i >= 0; i--) {
-        const cur = dirtyQueue[i]!;
-        if (i < dirtyQueue.length - 1 && cur.isBatchEnd) break;
-        if (cur.isRefresh) refreshStart = i;
-      }
-      if (refreshStart > 0) {
-        dirtyQueue = dirtyQueue.slice(refreshStart);
-        dirtyQueueBytes = dirtyQueue.reduce((acc, t) => acc + t.tileData.byteLength, 0);
-      }
-    }
-
-    if (dirtyQueue.length > MAX_DIRTY_QUEUE || dirtyQueueBytes > MAX_DIRTY_BYTES) {
+    const next = enqueueDirtyTileBuffer(dirtyQueue, dirtyQueueBytes, pkt, MAX_DIRTY_QUEUE, MAX_DIRTY_BYTES);
+    dirtyQueue = next.queue;
+    dirtyQueueBytes = next.queueBytes;
+    if (next.overflowed) {
       dirtyEpoch += 1;
-      dirtyQueue = [];
-      dirtyQueueBytes = 0;
       sendCtrl(encodeRequestKeyframeControl());
     }
   };

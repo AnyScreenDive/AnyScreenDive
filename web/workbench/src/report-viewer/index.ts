@@ -4,11 +4,12 @@ import { buildAnnotationSvg, currentAssertionFrameInfo, renderCanvas, renderCont
 import {
   $, ALL_ACTIONS, ALL_ASSERTIONS, ASPECT, FAILED_ASSERTIONS, L, M, type Rec, actionById,
   assertById, btn, effectiveStageView, esc, hooks, mountShellIfNeeded, on, onAll,
-  setText, stageByIdx, state,
+  setText, stageByIdx, state, applyShellTranslations,
 } from "./store.ts";
 import { bindVideoEvents, ensureVideoSource, probeInitialVideo, videoEl } from "./video-sync.ts";
 
 mountShellIfNeeded();
+applyShellTranslations();
 let lightboxOpen = false;
 let lightboxMode = "primary";
 let disposeLens: (() => void) | undefined;

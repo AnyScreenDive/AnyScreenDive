@@ -16,7 +16,9 @@ import {
   VIDEO_FRAME_HEADER,
 } from "@anyscreendive/protocol";
 import sharp from "sharp";
+import { fileURLToPath } from "node:url";
 import { DirtyRectStream } from "../src/dirty-rect-stream.ts";
+import { createVncPlugin } from "../src/index.ts";
 import { RFB_ENCODINGS, vncAuthResponse } from "../src/rfb-codec.ts";
 
 async function loadBuiltPlugin(): Promise<CreateInProcessPlugin> {
@@ -947,6 +949,47 @@ describe("vnc-remote-desktop loopback integration", () => {
       await mock.close();
       await new Promise<void>((resolve) => bannerServer.close(() => resolve()));
       await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports bundler workerPath and in-process sharpImpl overrides", async () => {
+    const builtWorkerPath = fileURLToPath(new URL("../dist/screenshot-worker.mjs", import.meta.url));
+    const viaPath = new DirtyRectStream({
+      workerPath: builtWorkerPath,
+      onFrame: () => {},
+    });
+    const viaSharp = new DirtyRectStream({
+      sharpImpl: sharp,
+      onFrame: () => {},
+    });
+    try {
+      viaPath.emitSession(16, 16, false);
+      await viaPath.pushUpdate({
+        isRefresh: true,
+        rects: [{ kind: "fill", x: 0, y: 0, w: 16, h: 16, r: 20, g: 180, b: 60 }],
+      });
+      const pathShot = await viaPath.captureScreenshot(80);
+      assert.equal(viaPath.hasActiveWorker, true);
+      assert.equal(pathShot.width, 16);
+      assert.equal(pathShot.height, 16);
+
+      viaSharp.emitSession(16, 16, false);
+      await viaSharp.pushUpdate({
+        isRefresh: true,
+        rects: [{ kind: "fill", x: 0, y: 0, w: 16, h: 16, r: 200, g: 40, b: 40 }],
+      });
+      const sharpShot = await viaSharp.captureScreenshot(80);
+      assert.equal(viaSharp.hasActiveWorker, false);
+      assert.equal(sharpShot.width, 16);
+      const { data, info } = await sharp(Buffer.from(sharpShot.data)).raw().toBuffer({ resolveWithObject: true });
+      const px = (8 * info.width + 8) * info.channels;
+      assert(data[px]! > 150 && data[px + 1]! < 90, "expected red in-process sharpImpl frame");
+
+      const pluginFactory = createVncPlugin({ workerPath: builtWorkerPath, sharpImpl: sharp });
+      assert.equal(typeof pluginFactory, "function");
+    } finally {
+      await viaPath.dispose();
+      await viaSharp.dispose();
     }
   });
 });

@@ -8,7 +8,7 @@
 [data-theme="dark"] {
   color-scheme: dark; --bg: #0b0c10; --surface: #15171c; --s2: #1c1f26; --hover: #252933; --glass: rgba(21,23,28,.9);
   --bd: rgba(255,255,255,.11); --bd2: rgba(255,255,255,.2); --tx: #f5f5f7; --tx2: #b4b9c5; --tx3: #848b99;
-  --accent: #2997ff; --pass: #22c55e; --pass-fg: #4ade80; --fail: #e11d48; --fail-fg: #fda4af; --warn: #b45309; --warn-fg: #fbbf24; --shadow: 0 16px 40px rgba(0,0,0,.5);
+  --accent: #2997ff; --pass: #15803d; --pass-fg: #4ade80; --fail: #e11d48; --fail-fg: #fda4af; --warn: #b45309; --warn-fg: #fbbf24; --shadow: 0 16px 40px rgba(0,0,0,.5);
 }
 .is-pass, .is-confirmed { --t-fg: var(--pass-fg); --t-solid: var(--pass); }
 .is-fail, .is-fatal { --t-fg: var(--fail-fg); --t-solid: var(--fail); }

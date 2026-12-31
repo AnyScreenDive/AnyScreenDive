@@ -8,6 +8,7 @@ import {
   normalizePersistedMessage,
 } from "../src/chat/lib/coreWsTransport.ts";
 import { buildProcessTimeline } from "../src/chat/lib/processSummary.ts";
+import { safeChatUrl, safeImageUrl } from "../src/chat/lib/safeUrl.ts";
 import { getPlatformStarterPrompts } from "../src/chat/lib/starterPrompts.ts";
 import { INITIAL_STATE, type SwiftChatState } from "../src/chat/types.ts";
 
@@ -180,6 +181,25 @@ describe("chat transport AG-UI reducer and persistence", () => {
       assert.equal(tl.entries[0].cluster.wallMs, 4200);
       assert.equal(tl.entries[0].cluster.totalMs, 4200);
     }
+  });
+
+  it("allows raster base64 data URLs only in safeImageUrl and blocks svg/html/data links", () => {
+    const pngData = "data:image/png;base64,iVBORw0KGgo=";
+    const webpData = "data:image/webp;base64,UklGRh4=";
+    const svgData = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+    const htmlData = "data:text/html;base64,PHNjcmlwdD48L3NjcmlwdD4=";
+
+    assert.equal(safeImageUrl(pngData), pngData);
+    assert.equal(safeImageUrl(webpData), webpData);
+    assert.equal(safeImageUrl("/runs/demo/frame.png"), "/runs/demo/frame.png");
+    assert.equal(safeImageUrl("https://example.org/shot.jpg"), "https://example.org/shot.jpg");
+    assert.equal(safeImageUrl(svgData), null);
+    assert.equal(safeImageUrl(htmlData), null);
+    assert.equal(safeImageUrl("javascript:alert(1)"), null);
+
+    assert.equal(safeChatUrl(pngData), null);
+    assert.equal(safeChatUrl(svgData), null);
+    assert.equal(safeChatUrl("/api/v1/reports/r1/artifacts/report.html"), "/api/v1/reports/r1/artifacts/report.html");
   });
 
   it("posts submitAskUser to HTTP route and forwards model/thinkingLevel on send (loopback)", async () => {

@@ -249,3 +249,40 @@ export function prepareKeyChunkAnnexB(cachedConfig: Uint8Array, framePayload: Ui
   data.set(body, cfg.byteLength);
   return { data, hasIdr: insp.hasIdr, inBandConfig: insp.configBytes, inBandCodec: insp.codec };
 }
+
+export type DirtyRectPacket = Extract<DecodedFramePacket, { readonly kind: "dirty-rect" }>;
+
+/**
+ * Enqueues a dirty-rect tile with bounded memory. When a REFRESH batch completes,
+ * drops only stale tiles strictly before the start of that contiguous REFRESH batch
+ * so multi-tile refreshes never wipe their own earlier tiles.
+ */
+export function enqueueDirtyTileBuffer(
+  queue: DirtyRectPacket[],
+  queueBytes: number,
+  pkt: DirtyRectPacket,
+  maxTiles: number,
+  maxBytes: number,
+): { queue: DirtyRectPacket[]; queueBytes: number; overflowed: boolean } {
+  queue.push(pkt);
+  let nextQueue = queue;
+  let nextBytes = queueBytes + pkt.tileData.byteLength;
+
+  if (pkt.isBatchEnd) {
+    let refreshStart = -1;
+    for (let i = nextQueue.length - 1; i >= 0; i--) {
+      const cur = nextQueue[i]!;
+      if (i < nextQueue.length - 1 && cur.isBatchEnd) break;
+      if (cur.isRefresh) refreshStart = i;
+    }
+    if (refreshStart > 0) {
+      nextQueue = nextQueue.slice(refreshStart);
+      nextBytes = nextQueue.reduce((acc, t) => acc + t.tileData.byteLength, 0);
+    }
+  }
+
+  if (nextQueue.length > maxTiles || nextBytes > maxBytes) {
+    return { queue: [], queueBytes: 0, overflowed: true };
+  }
+  return { queue: nextQueue, queueBytes: nextBytes, overflowed: false };
+}

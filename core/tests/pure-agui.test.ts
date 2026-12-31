@@ -623,8 +623,8 @@ test("SessionRegistry defers eviction disposal while active and abortActiveTurn 
     reg.getOrCreate({ ...base, sessionId: "sess-b" });
     assert.equal(reg.size, 2);
     const secondTurn = a.enqueueTurn({ prompt: "queued-should-clear" });
-    secondTurn.catch(() => {});
     await a.abortActiveTurn();
+    await assert.rejects(secondTurn, { name: "AbortError" });
     releaseConfig();
     await Promise.allSettled([firstTurn]);
     await new Promise((r) => setTimeout(r, 15));
@@ -634,6 +634,101 @@ test("SessionRegistry defers eviction disposal while active and abortActiveTurn 
     assert.ok(reg.get("sess-b"));
     await reg.dispose();
     assert.equal(reg.size, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionController propagates DEVICE_BUSY, uses Ollama placeholder apiKey, and recovers JSONL without ui.json", async () => {
+  const { SessionController, resolvePiProviderApiKey } = await import("../src/pi/session-controller.ts");
+  assert.equal(resolvePiProviderApiKey("ollama", null), "ollama");
+  assert.equal(resolvePiProviderApiKey("ollama", "custom-key"), "custom-key");
+  assert.equal(resolvePiProviderApiKey("openai-compatible", null), "");
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-rec-"));
+  try {
+    const busyCtrl = new SessionController({
+      sessionId: "sess-busy",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("dev-1"),
+      platform: "web",
+      cwd: dir,
+      sessionDir: dir,
+      mediaRoot: dir,
+      port: {} as never,
+      toolDispatcher: {} as never,
+      llmConfig: { provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "llama3", statefulKvCache: false },
+      onTurnStart: async () => {
+        throw Object.assign(new Error("Device busy"), { errorCode: "DEVICE_BUSY", status: 409 });
+      },
+      runSkydive: async () => {
+        throw new Error("unused");
+      },
+      getDefaultSkydiveConfig: () => ({
+        runsDir: dir,
+        ospBaseUrl: "http://127.0.0.1:19999",
+        llm: { baseUrl: "http://127.0.0.1:11434/v1", model: "llama3" },
+      }),
+    });
+    await assert.rejects(() => busyCtrl.enqueueTurn({ prompt: "conflict" }), /Device busy/);
+    await busyCtrl.dispose();
+
+    // Recovery via `<sessionId>.jsonl.ref` when `.ui.json` is deleted.
+    const refJsonl = path.join(dir, "2026-12-31T00-00-00Z_pi-ref-uuid.jsonl");
+    await writeFile(refJsonl, '{"type":"session"}\n{"type":"message","text":"from-ref"}\n', "utf8");
+    await writeFile(path.join(dir, "sess-ref.jsonl.ref"), refJsonl, "utf8");
+    const refCtrl = new SessionController({
+      sessionId: "sess-ref",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("dev-1"),
+      platform: "web",
+      cwd: dir,
+      sessionDir: dir,
+      mediaRoot: dir,
+      port: {} as never,
+      toolDispatcher: {} as never,
+      llmConfig: { provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "llama3", statefulKvCache: false },
+      runSkydive: async () => {
+        throw new Error("unused");
+      },
+      getDefaultSkydiveConfig: () => ({
+        runsDir: dir,
+        ospBaseUrl: "http://127.0.0.1:19999",
+        llm: { baseUrl: "http://127.0.0.1:11434/v1", model: "llama3" },
+      }),
+    });
+    await refCtrl.hydrateProjection();
+    const refParsed = await refCtrl.readSessionJsonl();
+    assert.equal(refParsed.entries.length, 2);
+    await refCtrl.dispose();
+
+    // Recovery via JSONL header `sessionId` when both `.ui.json` and `.jsonl.ref` are absent.
+    const hdrJsonl = path.join(dir, "2026-12-31T00-01-00Z_opaque-uuid.jsonl");
+    await writeFile(hdrJsonl, '{"type":"session","sessionId":"sess-hdr"}\n{"type":"message","text":"from-hdr"}\n', "utf8");
+    const hdrCtrl = new SessionController({
+      sessionId: "sess-hdr",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("dev-1"),
+      platform: "web",
+      cwd: dir,
+      sessionDir: dir,
+      mediaRoot: dir,
+      port: {} as never,
+      toolDispatcher: {} as never,
+      llmConfig: { provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "llama3", statefulKvCache: false },
+      runSkydive: async () => {
+        throw new Error("unused");
+      },
+      getDefaultSkydiveConfig: () => ({
+        runsDir: dir,
+        ospBaseUrl: "http://127.0.0.1:19999",
+        llm: { baseUrl: "http://127.0.0.1:11434/v1", model: "llama3" },
+      }),
+    });
+    await hdrCtrl.hydrateProjection();
+    const hdrParsed = await hdrCtrl.readSessionJsonl();
+    assert.equal(hdrParsed.entries.length, 2);
+    await hdrCtrl.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

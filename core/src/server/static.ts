@@ -12,23 +12,50 @@ export interface StaticServeOptions {
   readonly canonicalRoot?: string;
   readonly resolvedPath?: string;
   readonly securityMode?: StaticSecurityMode;
+  readonly reportDepth?: 1 | 2;
 }
 
 const ATTACHMENT_EXTS = new Set([".html", ".htm", ".js", ".mjs", ".svg"]);
 const MAX_REPORT_HTML_NONCE_BYTES = 32 * 1024 * 1024;
 const UNTRUSTED_CSP = "sandbox; default-src 'none'";
+const VIEWER_SCRIPT_TAG_RE = /<script\b([^>]*\bdata-asd-viewer=["']1["'][^>]*)>/gi;
 
-function injectReportScriptNonce(html: string, nonce: string): string {
-  let out = html.replace(
-    /<script\b([^>]*\bdata-asd-viewer=["']1["'][^>]*)>/gi,
-    (full, attrs: string) => (/\bnonce\s*=/i.test(attrs) ? full : `<script nonce="${nonce}"${attrs}>`),
+function isValidReportHtmlPath(relativePath: string, depth: 1 | 2): boolean {
+  if (relativePath.includes("\0")) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(relativePath);
+  } catch {
+    return false;
+  }
+  if (decoded.includes("\0") || decoded.includes("\\")) return false;
+  const normalized = path.posix.normalize(decoded.replace(/^\/+/, ""));
+  if (!normalized || normalized.startsWith("..") || path.posix.isAbsolute(normalized)) return false;
+  const parts = normalized.split("/");
+  if (depth === 1) {
+    return parts.length === 1 && parts[0]!.toLowerCase() === "report.html";
+  }
+  return (
+    parts.length === 2 &&
+    parts[0]!.length > 0 &&
+    parts[0] !== "." &&
+    parts[0] !== ".." &&
+    parts[1]!.toLowerCase() === "report.html"
   );
-  out = out.replace(/<script\b([^>]*)>/gi, (full, attrs: string) => {
-    if (/\bnonce\s*=/i.test(attrs)) return full;
-    if (/\btype\s*=\s*["']application\/json["']/i.test(attrs)) return full;
-    return `<script nonce="${nonce}"${attrs}>`;
-  });
-  return out;
+}
+
+/** Inject a CSP nonce strictly into the single inline `<script data-asd-viewer="1">` tag. */
+function injectReportScriptNonce(html: string, nonce: string): string | null {
+  const matches = [...html.matchAll(VIEWER_SCRIPT_TAG_RE)];
+  if (matches.length !== 1) return null;
+  const [full, attrs = ""] = matches[0]!;
+  if (/\bsrc\s*=/i.test(attrs) || /\btype\s*=\s*["']application\/json["']/i.test(attrs)) {
+    return null;
+  }
+  const replacement = /\bnonce\s*=/i.test(attrs) ? full : `<script nonce="${nonce}"${attrs}>`;
+  const idx = matches[0]!.index;
+  if (idx === undefined) return null;
+  return `${html.slice(0, idx)}${replacement}${html.slice(idx + full.length)}`;
 }
 
 function buildSecurityHeaders(filePath: string, mode: StaticSecurityMode): Record<string, string> {
@@ -186,26 +213,31 @@ export async function serveStaticFile(
   const mime = mimeTypeForPath(target);
   const isReportHtml =
     securityMode === "report" &&
+    isValidReportHtmlPath(relativePath, opts.reportDepth ?? 1) &&
     path.basename(target).toLowerCase() === "report.html" &&
     fileStat.size <= MAX_REPORT_HTML_NONCE_BYTES;
   if (isReportHtml) {
     const rawHtml = await readFile(realTarget, "utf8");
     const nonce = randomBytes(16).toString("base64");
     const body = injectReportScriptNonce(rawHtml, nonce);
-    const bytes = Buffer.byteLength(body, "utf8");
-    return new Response(method === "HEAD" ? null : body, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        "Content-Length": String(bytes),
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy":
-          `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; ` +
-          "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob:; " +
-          "base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
-      },
-    });
+    if (body !== null) {
+      const bytes = Buffer.byteLength(body, "utf8");
+      return new Response(method === "HEAD" ? null : body, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Length": String(bytes),
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "X-Frame-Options": "SAMEORIGIN",
+          "Content-Security-Policy":
+            `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; ` +
+            "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob:; " +
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        },
+      });
+    }
   }
 
   const secHeaders = buildSecurityHeaders(target, securityMode);

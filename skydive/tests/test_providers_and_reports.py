@@ -138,10 +138,32 @@ def test_anthropic_messages_loopback_structured_and_streaming() -> None:
 
 def test_reasoning_payload_across_five_model_families_and_ollama() -> None:
     gpt4o = build_reasoning_payload_fields(
-        base_url="https://api.openai.com/v1", model="gpt-4o", dialect="openai",
+        base_url="https://api.openai.com/v1", model="gpt-4o", dialect="deepseek",
+        provider="openai-compatible",
         attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
     )
     assert "reasoning_effort" not in gpt4o and "thinking" not in gpt4o and gpt4o["max_tokens"] == 1024
+
+    o3_qwen = build_reasoning_payload_fields(
+        base_url="https://api.openai.com/v1", model="o3-mini", dialect="qwen4",
+        provider="openai-compatible",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert "max_completion_tokens" in o3_qwen and "chat_template_kwargs" not in o3_qwen and "temperature" not in o3_qwen
+
+    ds_by_prov = build_reasoning_payload_fields(
+        base_url="https://proxy.example.org/v1", model="custom-model", dialect="",
+        provider="deepseek",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert ds_by_prov["thinking"] == {"type": "enabled"} and ds_by_prov["reasoning_effort"] == "low"
+
+    ds_by_url = build_reasoning_payload_fields(
+        base_url="https://api.deepseek.com/v1", model="custom-model", dialect="",
+        provider="openai-compatible",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert ds_by_url["thinking"] == {"type": "enabled"}
 
     gpt41 = build_reasoning_payload_fields(
         base_url="https://api.openai.com/v1", model="gpt-4.1", dialect="",
@@ -237,6 +259,20 @@ def test_missing_ffmpeg_ring_close_and_report_security(tmp_path: Path) -> None:
     assert '<html lang="en"' in html_out
     assert '<script src="./strong-review.js">' not in html_out
     assert 'strong-review.js"' not in html_out
-    assert 'data-asd-viewer="1"' in html_out
+    assert html_out.count('data-asd-viewer="1"') == 1
     assert "outside.mp4" not in html_out
     assert "__VIEWER_JS__" in html_out  # preserved literally inside JSON without single-pass collision
+
+    (run_dir / "strong-review.json").write_text(json.dumps({"status": "confirmed", "summary": "ok"}), encoding="utf-8")
+    html_with_sr = render_unified_html_report(run_dir)
+    assert html_with_sr.count('data-asd-viewer="1"') == 1
+    assert 'id="anyscreendive-strong-review-data"' in html_with_sr
+
+    from skydive_ext.report.html_report import write_batch_report
+    from skydive_ext.report.unified_html_report import _forensics_html
+
+    assert "javascript:" not in _forensics_html({"forensics_path": "javascript:alert(1)"}, False, [], ".")
+    _, batch_html = write_batch_report(tmp_path / "batch", [{"run_id": "r1", "case_name": "c", "platform": "web", "ok": True, "report_rel": "javascript:alert(1)"}])
+    batch_txt = batch_html.read_text(encoding="utf-8")
+    assert "javascript:" not in batch_txt
+    assert batch_txt.count('data-asd-viewer="1"') == 1

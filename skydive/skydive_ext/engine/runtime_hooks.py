@@ -565,7 +565,12 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     is_fresh_sf = sf is not None and (
                         (sf_mono >= action_started_mono) if sf_mono > 0 else (sf_ts >= action_started_wall)
                     )
-                    fresh_after = 0.0 if stale_gen else (sf_ts - 1e-3 if is_fresh_sf else time.time())
+                    mono_now = time.monotonic()
+                    fresh_after = (
+                        0.0
+                        if stale_gen
+                        else (sf_ts - 1e-3 if is_fresh_sf else action_started_wall + max(0.0, mono_now - action_started_mono))
+                    )
                     raw_post, _ = await self._capture_post_action_frame(f"after_step_{step}", fresh_after=fresh_after)
                     if raw_post is not None and raw_post.jpeg_bytes:
                         if is_wait and pre_jpg is not None and (

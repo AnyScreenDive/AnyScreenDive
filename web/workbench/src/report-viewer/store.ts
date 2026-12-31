@@ -150,6 +150,34 @@ export const hooks = {
   selectAction: (_actId: string, _mode?: string) => {},
 };
 
+export function applyShellTranslations(): void {
+  setText("drawerToggleBtn", L("Inspector", "详情侧栏"));
+  setText("metaBtn", L("Metadata", "元信息"));
+  setText("prevAssertBtn", L("← Prev assertion", "← 上一断言"));
+  setText("nextAssertBtn", L("Next assertion →", "下一断言 →"));
+  setText("prevActionBtn", L("‹ Prev step", "‹ 上一步"));
+  setText("nextActionBtn", L("Next step ›", "下一步 ›"));
+  const modeLabels: Record<string, string> = {
+    video: L("Video", "同步回放"),
+    action: L("Actions", "落点标注"),
+    compare: L("Compare", "前后对比"),
+    assert: L("Assertions", "断言帧"),
+  };
+  document.querySelectorAll<HTMLElement>("#modeSeg button[data-mode]").forEach((el) => {
+    const lbl = el.dataset.mode ? modeLabels[el.dataset.mode] : undefined;
+    if (lbl) el.textContent = lbl;
+  });
+  const setLeadText = (el: HTMLElement | null, txt: string) => {
+    if (!el) return;
+    const lead = el.firstChild;
+    if (lead && lead.nodeType === Node.TEXT_NODE) lead.textContent = txt;
+    else el.insertBefore(document.createTextNode(txt), el.firstChild);
+  };
+  setLeadText($("tabAssertions"), `${L("Assertions", "断言核验")} `);
+  setLeadText($("tabActions"), `${L("AI Actions", "AI 动作")} `);
+  setLeadText(document.querySelector<HTMLElement>(".filmstrip-label"), L("Keyframes", "关键画面"));
+}
+
 export function mountShellIfNeeded(): void {
   if ($("canvasStage")) return;
   const host = $("report-root") || document.body;

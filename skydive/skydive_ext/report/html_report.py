@@ -16,7 +16,7 @@ from skydive_ext.report.digest import (
     write_batch_digest,
 )
 from skydive_ext.report.run_loader import atomic_write_text
-from skydive_ext.report.unified_html_report import render_unified_html_report
+from skydive_ext.report.unified_html_report import _safe_href, render_unified_html_report
 
 _norm_batch_record = normalize_batch_record
 
@@ -103,7 +103,7 @@ def write_batch_report(batch_dir: Path | str, records: Sequence[dict[str, Any]])
             f'<td>{_esc(r["platform"].upper())}</td><td><span class="badge {bcls}">{st.upper()}</span></td>'
             f'<td>{r["passed_stages"]}/{r["total_stages"]}</td><td>{r["wall_sec"]:.2f}s</td><td>{r["total_ticks"]}</td>'
             f'<td>{_esc(r["failure_reason"]) if r["failure_reason"] else "—"}</td>'
-            f'<td><a class="link" href="{_esc(r["report_rel"])}">Open</a></td></tr>'
+            f'<td><a class="link" href="{_esc(_safe_href(r["report_rel"]))}">Open</a></td></tr>'
         )
     md_path, html_path = out_dir / "batch_report.md", out_dir / "batch_report.html"
     md_path.write_text("\n".join([*md, ""]), encoding="utf-8")
@@ -127,7 +127,7 @@ def write_batch_report(batch_dir: Path | str, records: Sequence[dict[str, Any]])
         f'<input id="search-box" class="search-input" type="search" placeholder="Filter..."/></div>'
         f'<div class="table-wrap"><table><thead><tr><th>Run ID</th><th>Case</th><th>Platform</th><th>Status</th>'
         f'<th>Stages</th><th>Wall</th><th>Ticks</th><th>Failure / Note</th><th>Report</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table></div></div><script>{_BATCH_JS}</script></body></html>\n',
+        f'<tbody>{"".join(rows)}</tbody></table></div></div><script data-asd-viewer="1">{_BATCH_JS}</script></body></html>\n',
         encoding="utf-8",
     )
     write_batch_digest(out_dir, norm)

@@ -159,6 +159,9 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
 
   // Default-deny Host/Origin + Auth middleware protecting EVERY route including extension routes.
   app.use("*", async (c, next) => {
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("X-Frame-Options", "SAMEORIGIN");
     const pathname = c.req.path;
     const method = c.req.method.toUpperCase();
     const staticMatch = isAuthAllowlisted(pathname, method)
@@ -196,14 +199,12 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       return jsonError(c, 503, CORE_ERROR_CODES.SERVICE_UNAVAILABLE, "Core server is shutting down.");
     }
     await next();
-    if (!c.res.headers.has("X-Content-Type-Options")) {
-      try {
-        c.res.headers.set("X-Content-Type-Options", "nosniff");
-        if (!c.res.headers.has("Referrer-Policy")) c.res.headers.set("Referrer-Policy", "no-referrer");
-        if (!c.res.headers.has("X-Frame-Options")) c.res.headers.set("X-Frame-Options", "SAMEORIGIN");
-      } catch {
-        // Ignore immutable redirect responses.
-      }
+    try {
+      if (!c.res.headers.has("X-Content-Type-Options")) c.res.headers.set("X-Content-Type-Options", "nosniff");
+      if (!c.res.headers.has("Referrer-Policy")) c.res.headers.set("Referrer-Policy", "no-referrer");
+      if (!c.res.headers.has("X-Frame-Options")) c.res.headers.set("X-Frame-Options", "SAMEORIGIN");
+    } catch {
+      // Ignore immutable redirect responses.
     }
   });
 
@@ -315,6 +316,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
     serveStaticFile(c.req.raw, dirs.runsDir ?? runtime.paths.runsDir, c.req.path.slice("/runs/".length), {
       immutable: false,
       securityMode: "report",
+      reportDepth: 2,
     }),
   );
   app.all("/chat-media/*", (c) =>

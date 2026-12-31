@@ -156,8 +156,14 @@ def is_openai_reasoning_model(model: str | None) -> bool:
     return (model or "").strip().lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
-def is_deepseek_model(model: str | None, dialect: str = "") -> bool:
-    return (dialect or "").strip().lower() == "deepseek" or (model or "").strip().lower().startswith("deepseek")
+def is_deepseek_model(model: str | None, dialect: str = "", *, provider: str = "", base_url: str = "") -> bool:
+    """Return True only when genuinely targeting DeepSeek (never from default ``dialect='deepseek'`` alone)."""
+    del dialect
+    return (
+        _cr.resolve_llm_provider(provider) == "deepseek"
+        or "deepseek" in (model or "").strip().lower()
+        or "deepseek" in (base_url or "").strip().lower()
+    )
 
 
 def build_reasoning_payload_fields(
@@ -165,7 +171,6 @@ def build_reasoning_payload_fields(
     initial_max_tokens: int, enable_thinking_flag: bool = False, stateful_kv: bool = False,
     provider: str = "",
 ) -> dict[str, Any]:
-    del base_url
     effort, max_tokens = attempt_reasoning_config(attempt, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens)
     effort_norm = (effort or "").strip().lower()
     thinking_active, lower_m = effort_norm not in ("none", "off", ""), (model or "").strip().lower()
@@ -174,11 +179,11 @@ def build_reasoning_payload_fields(
             budget = max(1024, min(4096, max_tokens // 2))
             return {"max_tokens": max(max_tokens, budget + 1024), "thinking": {"type": "enabled", "budget_tokens": budget}}
         return {"temperature": 0.0, "max_tokens": max_tokens}
-    if stateful_kv or (dialect or "").strip().lower() == "qwen4":
-        return {"temperature": 0.0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
     if is_openai_reasoning_model(lower_m):
         return {"max_completion_tokens": max(max_tokens, 6144), **({"reasoning_effort": effort_norm} if thinking_active else {})}
-    if is_deepseek_model(lower_m, dialect):
+    if stateful_kv or (dialect or "").strip().lower() == "qwen4":
+        return {"temperature": 0.0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
+    if is_deepseek_model(lower_m, dialect, provider=provider, base_url=base_url):
         fields: dict[str, Any] = {"temperature": 0.0, "max_tokens": max_tokens}
         if thinking_active:
             fields["reasoning_effort"] = effort_norm

@@ -508,7 +508,7 @@ async def begin_startup_capture(device: DeviceBackend, *, out_mp4: str | None = 
                 stream_rec = rec_cls(device.get_latest_frame, out_mp4, fps=12)
                 if stream_rec.start():
                     recorder, rec_path, rec_started_ms = stream_rec, "recording.mp4", int(time.time() * 1000)
-        if (dev_started or recorder is not None) and bool(getattr(device, "uses_dirty_rect", False)):
+        if (dev_started or recorder is not None) and bool(getattr(device, "uses_dirty_rect", False)) and not bool(getattr(device, "has_screenshot_poll", False)):
             stop_poll = asyncio.Event()
 
             async def _poll_dirty_rect() -> None:

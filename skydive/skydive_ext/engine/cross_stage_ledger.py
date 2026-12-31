@@ -209,8 +209,10 @@ def render_ledger_html(entries: Sequence[dict[str, Any]], *, asset_prefix: str =
     pref, rows = asset_prefix.rstrip("/"), []
     for it in items:
         rel = it.frame_path.lstrip("/")
-        url = f"{pref}/{rel}" if pref and pref != "." else f"./{rel}"
-        fcell = f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{html.escape(rel, quote=True)}</a>' if it.frame_path else "—"
+        low = "".join(ch for ch in rel if ord(ch) > 0x20).lower()
+        safe_rel = "" if low.startswith(("javascript:", "data:", "vbscript:")) else rel
+        url = f"{pref}/{safe_rel}" if pref and pref != "." else f"./{safe_rel}"
+        fcell = f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{html.escape(safe_rel, quote=True)}</a>' if safe_rel else "—"
         rows.append(
             f'<tr><td class="tnum">S{it.stage_index:02d}</td><td><b>{html.escape(it.key, quote=True)}</b></td>'
             f'<td class="tnum" style="font-family:ui-monospace,monospace;">{html.escape(it.value, quote=True)}</td>'

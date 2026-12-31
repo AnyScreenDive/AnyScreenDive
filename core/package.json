@@ -10,6 +10,21 @@
     "url": "https://github.com/sydeEvans/AnyScreenDive.git"
   },
   "main": "./dist/core.mjs",
+  "exports": {
+    ".": "./dist/core.mjs",
+    "./cli": "./dist/cli.mjs",
+    "./core-runtime": "./dist/core-runtime.mjs",
+    "./pi-chunk": "./dist/pi-chunk.mjs",
+    "./server/*": "./src/server/*.ts",
+    "./plugins/*": "./src/plugins/*.ts",
+    "./media/*": "./src/media/*.ts",
+    "./pi/*": "./src/pi/*.ts",
+    "./config/*": "./src/config/*.ts",
+    "./services/*": "./src/services/*.ts",
+    "./skydive/*": "./src/skydive/*.ts",
+    "./llm/*": "./src/llm/*.ts",
+    "./shared/*": "./src/shared/*.ts"
+  },
   "bin": {
     "anyscreendive": "./dist/cli.mjs",
     "asd": "./dist/cli.mjs"

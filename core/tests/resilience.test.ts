@@ -881,7 +881,18 @@ test("single-flight ensureLease, deleteDevice cleanup, non-timeout AbortError pa
   let badClosed = 0;
   let overClosed = 0;
   try {
-    await registry.mountInProcessDriver(createStubDriver({}));
+    let kfThrows = 0;
+    await registry.mountInProcessDriver(
+      createStubDriver({
+        openStream: async () => ({
+          requestKeyframe: () => {
+            kfThrows += 1;
+            throw new Error("sync-kf-throw");
+          },
+          close: async () => {},
+        }),
+      }),
+    );
     await hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
       bufferedAmount: 0, sendBinary() {}, sendJson() { goodMsgs += 1; }, close() {},
     });
@@ -891,6 +902,8 @@ test("single-flight ensureLease, deleteDevice cleanup, non-timeout AbortError pa
     await hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
       bufferedAmount: 17 * 1024 * 1024, sendBinary() {}, sendJson() {}, close(c) { overClosed = c ?? 0; },
     });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(kfThrows >= 1);
     hub.broadcastJson(parsePluginId("stub-plugin"), parseDeviceId("d1"), { type: "ping" });
     assert.equal(goodMsgs, 1);
     assert.equal(badClosed, 1011);

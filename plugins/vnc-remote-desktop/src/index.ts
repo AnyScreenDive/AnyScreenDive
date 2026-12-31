@@ -40,10 +40,20 @@ import {
 import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
-import { DirtyRectStream } from "./dirty-rect-stream.ts";
+import type { SharpFn } from "./compositor.ts";
+import { DirtyRectStream, type DirtyRectStreamOptions } from "./dirty-rect-stream.ts";
 import { resolveBinaryKeyInput } from "./keysym-map.ts";
 import { isLoopbackHost, RfbClient } from "./rfb-client.ts";
 import { executeVncTool, VNC_TOOLKIT_ID, VNC_TOOLKIT_MANIFEST } from "./tools.ts";
+
+export { DirtyRectStream, type DirtyRectStreamOptions };
+
+export interface VncPluginOptions {
+  /** Optional explicit screenshot-worker path (file path or file:// URL) for downstream bundlers. */
+  workerPath?: string | URL;
+  /** Optional sharp implementation for in-process composition without an external worker file. */
+  sharpImpl?: SharpFn;
+}
 
 const PLUGIN_ID = parsePluginId("vnc-remote-desktop");
 const PLUGIN_VERSION = "1.0.0";
@@ -155,11 +165,14 @@ class InstanceSession {
     record: StoredInstance,
     ctx: InProcessPluginContext,
     readSecret: (id: string) => Promise<string | undefined>,
+    pluginOptions: VncPluginOptions = {},
   ) {
     this.record = record;
     this.ctx = ctx;
     this.readSecret = readSecret;
     this.stream = new DirtyRectStream({
+      workerPath: pluginOptions.workerPath,
+      sharpImpl: pluginOptions.sharpImpl,
       onFrame: (packet) => {
         for (const sink of this.sinks) {
           try {
@@ -496,7 +509,8 @@ async function applyInputEvent(
   }
 }
 
-const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin> => {
+export function createVncPlugin(pluginOptions: VncPluginOptions = {}): CreateInProcessPlugin {
+  return async (ctx): Promise<OspDevicePlugin> => {
   const instancesFile = join(ctx.dataDir, "instances.json");
   const secretsDir = join(ctx.dataDir, "secrets");
   const instances = new Map<string, InstanceSession>();
@@ -532,7 +546,7 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
     const raw = JSON.parse(await readFile(instancesFile, "utf8"));
     const parsed = StoredInstancesFileSchema.parse(raw);
     for (const rec of parsed.instances) {
-      instances.set(rec.id, new InstanceSession(rec, ctx, readSecret));
+      instances.set(rec.id, new InstanceSession(rec, ctx, readSecret, pluginOptions));
     }
   }
 
@@ -659,7 +673,7 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
         preferredHeight,
         ...(securityHint ? { securityHint } : {}),
       };
-      const session = new InstanceSession(record, ctx, readSecret);
+      const session = new InstanceSession(record, ctx, readSecret, pluginOptions);
       instances.set(id, session);
       try {
         await persistInstances();
@@ -875,6 +889,8 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
       instances.clear();
     },
   };
-};
+  };
+}
 
+const createPlugin: CreateInProcessPlugin = createVncPlugin();
 export default createPlugin;

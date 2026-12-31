@@ -63,7 +63,6 @@ export class HostEventsDetector implements AsyncDisposable {
   private pendingReason: "wake" | "network_shift" | null = null;
   private pendingJumpMs: number | undefined;
   private dispatching = false;
-  private queuedWhileDispatching = false;
   private disposed = false;
 
   constructor(opts: HostEventsOptions = {}) {
@@ -100,7 +99,6 @@ export class HostEventsDetector implements AsyncDisposable {
     }
     this.pendingReason = null;
     this.pendingJumpMs = undefined;
-    this.queuedWhileDispatching = false;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -118,7 +116,6 @@ export class HostEventsDetector implements AsyncDisposable {
       this.pendingJumpMs = Math.max(this.pendingJumpMs ?? 0, jumpMs);
     }
     if (this.dispatching) {
-      this.queuedWhileDispatching = true;
       return;
     }
     if (this.debounceTimer) {
@@ -162,26 +159,22 @@ export class HostEventsDetector implements AsyncDisposable {
     if (this.disposed || this.dispatching || !this.pendingReason) return;
     this.dispatching = true;
     try {
-      while (!this.disposed && this.pendingReason) {
-        const reason = this.pendingReason;
-        const jumpMs = this.pendingJumpMs;
-        this.pendingReason = null;
-        this.pendingJumpMs = undefined;
-        this.queuedWhileDispatching = false;
+      const reason = this.pendingReason;
+      const jumpMs = this.pendingJumpMs;
+      this.pendingReason = null;
+      this.pendingJumpMs = undefined;
 
-        const event: HostResumeNotification = {
-          reason,
-          detectedAt: toIsoTimestampUtc(Date.now()),
-          ...(jumpMs !== undefined ? { jumpMs } : {}),
-        };
-        for (const listener of [...this.listeners]) {
-          try {
-            await listener(event);
-          } catch (err) {
-            this.logger?.warn(`[host-events] listener error on ${reason}: ${err instanceof Error ? err.message : String(err)}`);
-          }
+      const event: HostResumeNotification = {
+        reason,
+        detectedAt: toIsoTimestampUtc(Date.now()),
+        ...(jumpMs !== undefined ? { jumpMs } : {}),
+      };
+      for (const listener of [...this.listeners]) {
+        try {
+          await listener(event);
+        } catch (err) {
+          this.logger?.warn(`[host-events] listener error on ${reason}: ${err instanceof Error ? err.message : String(err)}`);
         }
-        if (!this.queuedWhileDispatching && !this.pendingReason) break;
       }
     } finally {
       this.dispatching = false;

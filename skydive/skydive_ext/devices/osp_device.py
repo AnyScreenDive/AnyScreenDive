@@ -234,6 +234,7 @@ class OspDeviceBackend:
         self._prefer_jpeg_tier = not self._has_ffmpeg
         self._decoder: H264StreamDecoder | None = None
         self._stream_task: asyncio.Task[None] | None = None
+        self._poll_task: asyncio.Task[None] | None = None
         self._lease_task: asyncio.Task[None] | None = None
         self._client = httpx.AsyncClient(
             trust_env=False,
@@ -345,6 +346,20 @@ class OspDeviceBackend:
             with contextlib.suppress(Exception):
                 await self._acquire_or_renew_lease()
 
+    @property
+    def has_screenshot_poll(self) -> bool:
+        return self._poll_task is not None and not self._poll_task.done()
+
+    async def _screenshot_poll_loop(self, interval_s: float = 0.5) -> None:
+        while not self._stopping:
+            with contextlib.suppress(Exception):
+                await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+            await asyncio.sleep(interval_s)
+
+    def _ensure_screenshot_poll(self) -> None:
+        if not self._stopping and (self._poll_task is None or self._poll_task.done()):
+            self._poll_task = asyncio.create_task(self._screenshot_poll_loop(), name=f"osp-poll-{self.plugin_id}")
+
     async def start(self) -> None:
         self._stopping = False
         await self._probe_device_meta()
@@ -354,6 +369,8 @@ class OspDeviceBackend:
             self._lease_task = asyncio.create_task(self._lease_loop(), name=f"osp-lease-{self.plugin_id}")
         self._control_connected = True
         self._stream_task = asyncio.create_task(self._stream_loop(), name=f"osp-stream-{self.plugin_id}")
+        if self.uses_dirty_rect or self._prefer_jpeg_tier:
+            self._ensure_screenshot_poll()
         with contextlib.suppress(Exception):
             await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
 
@@ -377,14 +394,14 @@ class OspDeviceBackend:
         self._stopping = True
         self._control_connected = False
         self.ring.close()
-        for task in (self._stream_task, self._lease_task):
+        for task in (self._stream_task, self._poll_task, self._lease_task):
             if task is not None and not task.done():
                 task.cancel()
-        for task in (self._stream_task, self._lease_task):
+        for task in (self._stream_task, self._poll_task, self._lease_task):
             if task is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
-        self._stream_task = self._lease_task = None
+        self._stream_task = self._poll_task = self._lease_task = None
         if self._decoder is not None:
             self._decoder.stop()
             self._decoder = None
@@ -434,6 +451,7 @@ class OspDeviceBackend:
                     self._decoder = dec
                 else:
                     self._prefer_jpeg_tier = True
+                    self._ensure_screenshot_poll()
                     return
             if self._decoder is not None:
                 chunk = (self._h264_config + fr.payload) if (fr.kind == FRAME_H264_KEY and self._h264_config) else fr.payload
@@ -449,8 +467,7 @@ class OspDeviceBackend:
         hdrs = {"Authorization": f"Bearer {self._auth_token}"} if self._auth_token else None
         backoff = 0.75
         while not self._stopping:
-            tier = "jpeg" if (self.uses_dirty_rect or self._prefer_jpeg_tier) else ""
-            ws_url = build_device_ws_url(self.base_url, self.plugin_id, self.device_id, tier=tier)
+            ws_url = build_device_ws_url(self.base_url, self.plugin_id, self.device_id)
             try:
                 connect_kw: dict[str, Any] = {"max_size": MAX_FRAME_PAYLOAD + 64, "ping_interval": 15, "ping_timeout": 15}
                 if hdrs:

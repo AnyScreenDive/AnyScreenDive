@@ -216,6 +216,17 @@ export async function pickInitialPageTarget(cdpPort: number): Promise<{ targetId
   return { targetId: tid, url: "about:blank" };
 }
 
+export async function waitForRafCommits(client: CdpClient, timeoutMs = 400): Promise<void> {
+  await withCdpTimeout(
+    client.Runtime.evaluate({
+      expression: "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+      awaitPromise: true,
+    }),
+    timeoutMs,
+    "Runtime.rafCommit",
+  ).catch(() => {});
+}
+
 export async function executeMappedCdpInput(
   client: CdpClient,
   cmds: ReturnType<typeof import("./input-map.ts").mapDeviceInputToCdp>,

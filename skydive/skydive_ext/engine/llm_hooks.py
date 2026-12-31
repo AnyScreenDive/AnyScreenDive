@@ -232,8 +232,12 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         return self.provider == "anthropic"
 
     def _supports_template_kwargs(self) -> bool:
-        """Emit ``chat_template_kwargs`` ONLY when ``stateful_kv=True`` or ``dialect == 'qwen4'``."""
-        return not self._is_anthropic() and bool(self.stateful_kv or (self.cfg.dialect or "").strip().lower() == "qwen4")
+        """Emit ``chat_template_kwargs`` ONLY when ``stateful_kv=True`` or ``dialect == 'qwen4'`` (never Anthropic / OpenAI reasoning)."""
+        return (
+            not self._is_anthropic()
+            and not _sllm.is_openai_reasoning_model(self.cfg.model)
+            and bool(self.stateful_kv or (self.cfg.dialect or "").strip().lower() == "qwen4")
+        )
 
     def _headers(self) -> dict[str, str]:
         base_hdrs = {k: v for k, v in super()._headers().items() if not (self._is_anthropic() and k.lower() == "authorization")}

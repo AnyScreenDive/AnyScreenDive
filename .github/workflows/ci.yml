@@ -59,19 +59,58 @@ jobs:
       - name: Install all JS workspace dependencies
         run: npm run setup
 
-      - name: Typecheck, build, and test all 6 JS/TS packages
+      - name: Build, typecheck, and test all 6 JS/TS packages
         run: |
-          npm run typecheck
           npm run build
+          npm run typecheck
           npm test
 
-      - name: Smoke-test built CLI, Core assets, and eval suites
+      - name: Smoke-test built CLI, Core daemon, Workbench assets, and eval suites
         run: |
           node core/dist/cli.mjs --help
           node core/dist/cli.mjs --version
           test -f web/workbench/dist/index.html
           test -f web/workbench/dist/report-viewer.js
           node evals/run-eval.mjs --validate-only
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { mkdtempSync, rmSync } from "node:fs";
+            import os from "node:os";
+            import path from "node:path";
+            const tmp = mkdtempSync(path.join(os.tmpdir(), "asd-ci-smoke-"));
+            process.env.ANYSCREENDIVE_DATA_DIR = path.join(tmp, "data");
+            process.env.ANYSCREENDIVE_CONFIG_DIR = path.join(tmp, "config");
+            const { startCoreServer } = await import("./core/dist/core.mjs");
+            let handle;
+            try {
+              handle = await startCoreServer({ port: 0, writeAppControl: false, acquireLock: false, loadPlugins: true });
+              const home = await fetch(`${handle.baseUrl}/`);
+              assert.equal(home.status, 200);
+              const html = await home.text();
+              assert.match(html, /<script/i);
+              const assetMatches = [...html.matchAll(/(?:src|href)="(\.?\/[^"]+\.(?:js|css)(?:\?[^"]*)?)"/gi)];
+              assert.ok(assetMatches.length > 0, "homepage should reference built JS/CSS assets");
+              for (const m of assetMatches) {
+                const assetUrl = new URL(m[1], `${handle.baseUrl}/`);
+                const a = await fetch(assetUrl);
+                assert.equal(a.status, 200, `asset ${assetUrl.pathname} should return 200`);
+              }
+              const health = await fetch(`${handle.baseUrl}/api/v1/health`);
+              assert.equal(health.status, 200);
+              assert.equal(health.headers.get("x-content-type-options"), "nosniff");
+              assert.equal(health.headers.get("x-frame-options"), "SAMEORIGIN");
+              assert.equal(health.headers.get("referrer-policy"), "no-referrer");
+              assert.equal((await health.json()).ok, true);
+              const plugins = await (await fetch(`${handle.baseUrl}/api/v1/plugins`, { headers: { Authorization: `Bearer ${handle.token}` } })).json();
+              const ids = new Set(plugins.plugins.map((p) => p.pluginId));
+              for (const id of ["chrome-cdp", "usb-android", "vnc-remote-desktop"]) {
+                assert.ok(ids.has(id), `expected built-in plugin ${id}`);
+              }
+            } finally {
+              await handle?.stop();
+              rmSync(tmp, { recursive: true, force: true });
+            }
+          '
 
       - name: Create Python 3.12 venv and run Skydive ruff + pytest
         run: |
@@ -113,3 +152,27 @@ jobs:
           npm --prefix web/workbench ci
           npm --prefix web/workbench run build
           node core/dist/cli.mjs --help
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { mkdtempSync, rmSync } from "node:fs";
+            import os from "node:os";
+            import path from "node:path";
+            const tmp = mkdtempSync(path.join(os.tmpdir(), "asd-win-smoke-"));
+            process.env.ANYSCREENDIVE_DATA_DIR = path.join(tmp, "data");
+            process.env.ANYSCREENDIVE_CONFIG_DIR = path.join(tmp, "config");
+            const { startCoreServer } = await import("./core/dist/core.mjs");
+            let handle;
+            try {
+              handle = await startCoreServer({ port: 0, writeAppControl: false, acquireLock: false, loadPlugins: false });
+              const home = await fetch(`${handle.baseUrl}/`);
+              assert.equal(home.status, 200);
+              const health = await fetch(`${handle.baseUrl}/api/v1/health`);
+              assert.equal(health.status, 200);
+              assert.equal(health.headers.get("x-content-type-options"), "nosniff");
+              assert.equal(health.headers.get("x-frame-options"), "SAMEORIGIN");
+              assert.equal(health.headers.get("referrer-policy"), "no-referrer");
+            } finally {
+              await handle?.stop();
+              rmSync(tmp, { recursive: true, force: true });
+            }
+          '

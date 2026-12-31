@@ -6,9 +6,11 @@ import {
   encodeDirtyRectTilePacket,
   encodeFramePacket,
   encodeSessionPacket,
+  enqueueDirtyTileBuffer,
   extractAvcCodecFromAnnexB,
   parseMediaPacket,
   prepareKeyChunkAnnexB,
+  type DirtyRectPacket,
 } from "../src/lib/framing.ts";
 import {
   ActivePointerTracker,
@@ -97,6 +99,43 @@ describe("OSP v1 framing & H.264 helpers", () => {
       Array.from(prep.data),
       [0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x88, 0x99],
     );
+  });
+
+  it("preserves all tiles of a multi-tile REFRESH batch while dropping stale pre-refresh tiles", () => {
+    const mkTile = (x: number, isRefresh: boolean, isBatchEnd: boolean): DirtyRectPacket => ({
+      kind: "dirty-rect",
+      ptsUs: 100 + x,
+      isRefresh,
+      isBatchEnd,
+      x,
+      y: 0,
+      width: 100,
+      height: 100,
+      codec: DIRTY_RECT_CODEC.JPEG,
+      tileData: new Uint8Array([x, x, x]),
+    });
+    const stalePrev = mkTile(1, false, true);
+    const staleLoose = mkTile(2, false, false);
+    const ref1 = mkTile(10, true, false);
+    const ref2 = mkTile(20, true, false);
+    const ref3 = mkTile(30, true, true);
+
+    let q: DirtyRectPacket[] = [];
+    let bytes = 0;
+    for (const pkt of [stalePrev, staleLoose, ref1, ref2, ref3]) {
+      const res = enqueueDirtyTileBuffer(q, bytes, pkt, 100, 1024);
+      assert.equal(res.overflowed, false);
+      q = res.queue;
+      bytes = res.queueBytes;
+    }
+    assert.deepEqual(q.map((t) => t.x), [10, 20, 30]);
+    assert.equal(bytes, 9);
+
+    const singleRefresh = mkTile(99, true, true);
+    const afterSingle = enqueueDirtyTileBuffer(q, bytes, singleRefresh, 100, 1024);
+    assert.equal(afterSingle.overflowed, false);
+    assert.deepEqual(afterSingle.queue.map((t) => t.x), [99]);
+    assert.equal(afterSingle.queueBytes, 3);
   });
 
   it("encodes binary input packets and maps letterboxed pointer coordinates", () => {

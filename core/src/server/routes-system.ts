@@ -19,7 +19,7 @@ import { parseJsonlTolerant } from "../pi/session-persistence.ts";
 import { StorageBreakdownService } from "../services/storage-breakdown.ts";
 import { loadBuiltinSkills, parseSkillFrontmatter } from "../services/skills/skill-archive.ts";
 import { InstalledSkillStore } from "../services/skills/skill-store.ts";
-import { readJsonFile, writeJsonAtomic } from "../shared/utils.ts";
+import { isDisallowedImportDir, readJsonFile, writeJsonAtomic } from "../shared/utils.ts";
 import { checkDiskSpace, listRunHistory } from "../skydive/report-history.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
 import { serveStaticFile } from "./static.ts";
@@ -97,13 +97,15 @@ function mergeEndpointPreserveSecret<
     | null
     | undefined,
   replaceSection = false,
+  fallbackBaseUrl?: string,
 ): T | undefined {
   if (incoming === null) return undefined;
   if (incoming === undefined) return replaceSection ? undefined : current;
-  const curOrigin = safeOrigin(current?.baseUrl);
+  const curOrigin = safeOrigin(current?.baseUrl ?? fallbackBaseUrl);
   const nextOrigin = safeOrigin(incoming.baseUrl);
   const providerChanged = Boolean(incoming.provider && current?.provider && incoming.provider !== current.provider);
-  const originChanged = Boolean(curOrigin && nextOrigin && curOrigin !== nextOrigin);
+  const originChanged =
+    incoming.baseUrl !== undefined && Boolean(nextOrigin ? curOrigin !== nextOrigin : curOrigin !== null && !incoming.baseUrl.trim());
   const merged = { ...(current ?? {}), ...incoming } as T;
   if (incoming.apiKey === null) {
     delete merged.apiKey;
@@ -184,33 +186,6 @@ function redactSettingsForHttp(settings: CoreSettings) {
     storage: settings.storage,
     updatedAt: settings.updatedAt,
   };
-}
-
-const FORBIDDEN_IMPORT_DIRS_POSIX = new Set([
-  "/",
-  "/users",
-  "/home",
-  "/etc",
-  "/var",
-  "/tmp",
-  "/usr",
-  "/bin",
-  "/sbin",
-  "/opt",
-  "/root",
-  "/system",
-  "/library",
-  "/private",
-  "/private/tmp",
-  "/private/var",
-]);
-
-function isDisallowedImportDir(canonicalPath: string): boolean {
-  const norm = canonicalPath.replace(/[/\\]+$/, "").toLowerCase() || "/";
-  if (FORBIDDEN_IMPORT_DIRS_POSIX.has(norm)) return true;
-  if (/^[a-z]:$/.test(norm)) return true;
-  if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?|users|temp)$/.test(norm)) return true;
-  return false;
 }
 
 function resolveRunDir(runsDir: string, runId: string): string {
@@ -411,8 +386,13 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
       const nextLlm = patch.llm
         ? {
             default: mergeEndpointPreserveSecret(current.llm.default, patch.llm.default, false)!,
-            pi: mergeEndpointPreserveSecret(current.llm.pi, patch.llm.pi, isPut && patch.llm.pi === null),
-            skydive: mergeEndpointPreserveSecret(current.llm.skydive, patch.llm.skydive, isPut && patch.llm.skydive === null),
+            pi: mergeEndpointPreserveSecret(current.llm.pi, patch.llm.pi, isPut, current.llm.default.baseUrl),
+            skydive: mergeEndpointPreserveSecret(
+              current.llm.skydive,
+              patch.llm.skydive,
+              isPut,
+              current.llm.default.baseUrl,
+            ),
           }
         : current.llm;
       return {
@@ -546,6 +526,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     return serveStaticFile(c.req.raw, runDir, relPath, {
       immutable: false,
       securityMode: "report",
+      reportDepth: 1,
     });
   });
 

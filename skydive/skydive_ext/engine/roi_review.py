@@ -235,6 +235,9 @@ def render_roi_crops_html(roi_crops: Sequence[dict[str, Any]], *, asset_prefix: 
     pref, cards = asset_prefix.rstrip("/"), []
     for i, it in enumerate(items, start=1):
         rel = str(it.get("cropPath") or "").strip().lstrip("/")
+        low = "".join(ch for ch in rel if ord(ch) > 0x20).lower()
+        if not rel or low.startswith(("javascript:", "data:", "vbscript:")):
+            continue
         url = html.escape(f"{pref}/{rel}" if pref and pref != "." else f"./{rel}", quote=True)
         purpose = html.escape(str(it.get("purpose") or f"1:1 高清裁切 #{i}").strip(), quote=True)
         box = ("[" + ", ".join(f"{float(v):.2f}" for v in rb[:4]) + "]") if isinstance(rb := it.get("boxNorm"), list) and len(rb) == 4 else ""

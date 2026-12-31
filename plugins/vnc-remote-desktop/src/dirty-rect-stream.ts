@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import {
   DIRTY_RECT_CODEC,
@@ -6,8 +8,14 @@ import {
   PTS_53_MASK,
 } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
+import {
+  createScreenshotCompositor,
+  type ScreenshotCompositor,
+  type SharpFn,
+  type WorkerRequest,
+  type WorkerResponse,
+} from "./compositor.ts";
 import type { RfbFramebufferUpdate, RfbRect } from "./rfb-client.ts";
-import type { WorkerRequest, WorkerResponse } from "./screenshot-worker.ts";
 
 const RAW_TILE_INLINE_MAX_PIXELS = 4096;
 
@@ -20,14 +28,37 @@ export interface DirtyRectStreamOptions {
   onFrame: (packet: Uint8Array) => void;
   onError?: (err: Error) => void;
   onRequestFullRefresh?: () => void;
+  /** Optional explicit worker entry path (file path or file:// URL) for downstream bundlers. */
+  workerPath?: string | URL;
+  /** Optional sharp implementation for in-process composition when no explicit workerPath is provided. */
+  sharpImpl?: SharpFn;
+}
+
+function resolveWorkerUrl(workerPath?: string | URL): { url: URL; isTsSource: boolean } {
+  if (workerPath instanceof URL) {
+    return { url: workerPath, isTsSource: workerPath.pathname.endsWith(".ts") };
+  }
+  if (typeof workerPath === "string" && workerPath.trim()) {
+    const trimmed = workerPath.trim();
+    const url = trimmed.startsWith("file:") ? new URL(trimmed) : pathToFileURL(resolve(trimmed));
+    return { url, isTsSource: url.pathname.endsWith(".ts") };
+  }
+  const isTsSource = import.meta.url.endsWith(".ts");
+  return {
+    url: new URL(isTsSource ? "./screenshot-worker.ts" : "./screenshot-worker.mjs", import.meta.url),
+    isTsSource,
+  };
 }
 
 /**
  * Encodes RFB rectangles as OSP `0x30` DirtyRectTile packets and lazily manages
- * a `worker_threads` + `sharp` compositor so idle instances consume zero worker RAM.
+ * a `worker_threads` + `sharp` compositor (or an optional caller-supplied `sharpImpl`)
+ * so idle instances consume zero worker RAM.
  */
 export class DirtyRectStream {
   private readonly opts: DirtyRectStreamOptions;
+  private readonly useInProcess: boolean;
+  private compositor: ScreenshotCompositor | null = null;
   private worker: Worker | null = null;
   private readonly encodeQueue = new PQueue({ concurrency: 1 });
   private readonly pending = new Map<number, PendingWorkerRpc>();
@@ -43,10 +74,28 @@ export class DirtyRectStream {
 
   constructor(opts: DirtyRectStreamOptions) {
     this.opts = opts;
+    this.useInProcess = Boolean(opts.sharpImpl && !opts.workerPath);
   }
 
   get hasActiveWorker(): boolean {
     return this.worker !== null;
+  }
+
+  private ensureCompositor(sendCachedResize = true): ScreenshotCompositor {
+    if (this.disposed) {
+      throw new Error("DirtyRectStream disposed");
+    }
+    if (this.compositor) return this.compositor;
+    const compositor = createScreenshotCompositor(this.opts.sharpImpl!);
+    this.compositor = compositor;
+    if (sendCachedResize && this.lastWidth > 0 && this.lastHeight > 0) {
+      compositor.resize(this.lastWidth, this.lastHeight);
+      if (this.workerNeedsRefresh) {
+        this.workerNeedsRefresh = false;
+        this.opts.onRequestFullRefresh?.();
+      }
+    }
+    return compositor;
   }
 
   private ensureWorker(sendCachedResize = true): Worker {
@@ -54,11 +103,7 @@ export class DirtyRectStream {
       throw new Error("DirtyRectStream disposed");
     }
     if (this.worker) return this.worker;
-    const isTsSource = import.meta.url.endsWith(".ts");
-    const workerUrl = new URL(
-      isTsSource ? "./screenshot-worker.ts" : "./screenshot-worker.mjs",
-      import.meta.url,
-    );
+    const { url: workerUrl, isTsSource } = resolveWorkerUrl(this.opts.workerPath);
     const worker = new Worker(
       workerUrl,
       isTsSource ? { execArgv: ["--experimental-strip-types"] } : undefined,
@@ -157,7 +202,11 @@ export class DirtyRectStream {
     this.lastWidth = width;
     this.lastHeight = height;
     this.workerNeedsRefresh = false;
-    this.ensureWorker(false).postMessage({ type: "resize", width, height } satisfies WorkerRequest);
+    if (this.useInProcess) {
+      this.ensureCompositor(false).resize(width, height);
+    } else {
+      this.ensureWorker(false).postMessage({ type: "resize", width, height } satisfies WorkerRequest);
+    }
     this.opts.onFrame(encodeSessionPacket(width, height, isClientResize));
   }
 
@@ -170,12 +219,17 @@ export class DirtyRectStream {
         const isBatchEnd = i === update.rects.length - 1;
         const packet = await this.encodeTilePacket(rect, update.isRefresh, isBatchEnd);
         if (this.disposed || epoch !== this.sessionEpoch) return;
-        this.ensureWorker().postMessage({
-          type: "tile",
-          tile: rect,
-          isRefresh: update.isRefresh && rect.kind !== "copy-rect",
-          isBatchEnd,
-        } satisfies WorkerRequest);
+        const tileRefresh = update.isRefresh && rect.kind !== "copy-rect";
+        if (this.useInProcess) {
+          this.ensureCompositor().pushTile(rect, tileRefresh, isBatchEnd);
+        } else {
+          this.ensureWorker().postMessage({
+            type: "tile",
+            tile: rect,
+            isRefresh: tileRefresh,
+            isBatchEnd,
+          } satisfies WorkerRequest);
+        }
         this.opts.onFrame(packet);
       }
       if (update.isRefresh) {
@@ -250,22 +304,29 @@ export class DirtyRectStream {
       });
     }
 
-    const requestId = this.nextRequestId++;
-    const resp = await this.callWorker(
-      {
-        type: "encode-png",
+    const pngPayload =
+      rect.kind === "fill"
+        ? ({ kind: "fill", r: rect.r, g: rect.g, b: rect.b } as const)
+        : ({ kind: "raw-rgba", data: rect.data } as const);
+    let pngData: Uint8Array;
+    if (this.useInProcess) {
+      pngData = await this.ensureCompositor().encodePng(rect.w, rect.h, pngPayload);
+    } else {
+      const requestId = this.nextRequestId++;
+      const resp = await this.callWorker(
+        {
+          type: "encode-png",
+          requestId,
+          width: rect.w,
+          height: rect.h,
+          payload: pngPayload,
+        },
         requestId,
-        width: rect.w,
-        height: rect.h,
-        payload:
-          rect.kind === "fill"
-            ? { kind: "fill", r: rect.r, g: rect.g, b: rect.b }
-            : { kind: "raw-rgba", data: rect.data },
-      },
-      requestId,
-    );
-    if (resp.type !== "encoded-png") {
-      throw new Error(`Unexpected worker response for encode-png: ${resp.type}`);
+      );
+      if (resp.type !== "encoded-png") {
+        throw new Error(`Unexpected worker response for encode-png: ${resp.type}`);
+      }
+      pngData = resp.data;
     }
     return encodeDirtyRectTilePacket({
       ptsUs,
@@ -274,7 +335,7 @@ export class DirtyRectStream {
       width: rect.w,
       height: rect.h,
       codec: DIRTY_RECT_CODEC.PNG,
-      data: resp.data,
+      data: pngData,
       isRefresh,
       isBatchEnd,
     });
@@ -314,13 +375,19 @@ export class DirtyRectStream {
       : this.barrierAbort.signal;
     // FIFO barrier waits for updates already queued without starving behind continuous 24fps updates.
     await this.encodeQueue.add(() => {}, { signal: barrierSignal });
-    const requestScreenshot = async () => {
+    const requestScreenshot = async (): Promise<{ width: number; height: number; data: Uint8Array }> => {
+      if (this.useInProcess) {
+        return this.ensureCompositor().screenshot(quality);
+      }
       const requestId = this.nextRequestId++;
-      return this.callWorker({ type: "screenshot", requestId, quality }, requestId, barrierSignal);
+      const resp = await this.callWorker({ type: "screenshot", requestId, quality }, requestId, barrierSignal);
+      if (resp.type !== "screenshot") {
+        throw new Error(`Unexpected worker response for screenshot: ${resp.type}`);
+      }
+      return { width: resp.width, height: resp.height, data: resp.data };
     };
-    let resp: WorkerResponse;
     try {
-      resp = await requestScreenshot();
+      return await requestScreenshot();
     } catch (err) {
       if (err instanceof Error && err.message === "TILE_LOG_OVERFLOW" && this.opts.onRequestFullRefresh) {
         const refreshWait = this.waitForNextRefresh(
@@ -328,24 +395,26 @@ export class DirtyRectStream {
         );
         this.opts.onRequestFullRefresh();
         await refreshWait;
-        resp = await requestScreenshot();
-      } else {
-        throw err;
+        return await requestScreenshot();
       }
+      throw err;
     }
-    if (resp.type !== "screenshot") {
-      throw new Error(`Unexpected worker response for screenshot: ${resp.type}`);
-    }
-    return { width: resp.width, height: resp.height, data: resp.data };
   }
 
-  /** Terminates the background worker and frees canvas RAM while allowing later lazy restart. */
+  /** Terminates the background worker (or clears in-process compositor) to free canvas RAM. */
   async releaseWorker(): Promise<void> {
     this.sessionEpoch += 1;
     this.barrierAbort.abort(new Error("DirtyRectStream worker released"));
     this.barrierAbort = new AbortController();
     this.encodeQueue.clear();
     this.rejectAll(new Error("DirtyRectStream worker released"));
+    if (this.compositor) {
+      this.compositor.dispose();
+      this.compositor = null;
+      if (!this.disposed && this.lastWidth > 0 && this.lastHeight > 0) {
+        this.workerNeedsRefresh = true;
+      }
+    }
     const worker = this.worker;
     this.worker = null;
     if (!worker) return;

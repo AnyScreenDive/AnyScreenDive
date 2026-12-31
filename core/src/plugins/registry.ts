@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { LRUCache } from "lru-cache";
@@ -22,7 +22,13 @@ import {
   type PluginId,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
-import { isLinkLocalOrMetadataIp, isLoopbackHostname, readJsonFile, type CoreLogger } from "../shared/utils.ts";
+import {
+  isDisallowedImportDir,
+  isLinkLocalOrMetadataIp,
+  isLoopbackHostname,
+  readJsonFile,
+  type CoreLogger,
+} from "../shared/utils.ts";
 import { HttpOspPluginAdapter } from "./http-provider-adapter.ts";
 import { withDriverResilience, type ResilientDeviceDriverPort } from "./resilience.ts";
 import { resolveContainedPluginPath, SpawnSupervisor, verifyTrustedPluginPath } from "./spawn-supervisor.ts";
@@ -376,7 +382,8 @@ export class PluginRegistry {
         this.opts.hooks?.onDevicesUpdated?.(baseDriver.pluginId, [...devices], stale),
     });
     // Never read a remote plugin's manifest.skillsDir as a local Core filesystem path.
-    const resolvedSkillsDir = meta.skillsDir ?? (baseDriver.isLoopback ? manifest.skillsDir : undefined);
+    const rawSkillsDir = meta.skillsDir ?? (baseDriver.isLoopback ? manifest.skillsDir : undefined);
+    const resolvedSkillsDir = rawSkillsDir ? await this.validateSkillsDir(rawSkillsDir, meta.isDynamic) : undefined;
     const entry: RegisteredPluginEntry = {
       pluginId: baseDriver.pluginId,
       driver: resilient,
@@ -495,8 +502,10 @@ export class PluginRegistry {
       token: req.token,
       logger: this.opts.logger,
     });
+    const validatedDynamicSkillsDir =
+      adapter.isLoopback && req.skillsDir ? await this.validateSkillsDir(req.skillsDir, true) : undefined;
     await this.mountDriver(adapter, {
-      skillsDir: adapter.isLoopback ? req.skillsDir : undefined,
+      skillsDir: validatedDynamicSkillsDir,
       inlineSkills: req.skills,
       rawAdapter: adapter,
       isDynamic: true,
@@ -575,12 +584,55 @@ export class PluginRegistry {
     return docs;
   }
 
-  async notifyHostResume(ev: HostResumeEvent): Promise<void> {
+  private async validateSkillsDir(dirPath: string, strict: boolean): Promise<string | undefined> {
+    const info = await stat(dirPath).catch(() => null);
+    if (!info || !info.isDirectory()) {
+      if (strict) {
+        throw new OspHttpError({
+          status: 400,
+          errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+          message: `Plugin skillsDir does not exist or is not a directory: ${dirPath}`,
+        });
+      }
+      return undefined;
+    }
+    const canonical = await realpath(dirPath).catch(() => null);
+    if (!canonical || isDisallowedImportDir(canonical)) {
+      if (strict) {
+        throw new OspHttpError({
+          status: 400,
+          errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+          message: `Refusing system or root plugin skillsDir: ${canonical ?? dirPath}`,
+        });
+      }
+      this.opts.logger.warn(`Ignoring disallowed plugin skillsDir: ${canonical ?? dirPath}`);
+      return undefined;
+    }
+    if (process.platform !== "win32" && (info.mode & 0o002) !== 0) {
+      if (strict) {
+        throw new OspHttpError({
+          status: 400,
+          errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+          message: `Refusing world-writable plugin skillsDir: ${canonical}`,
+        });
+      }
+      this.opts.logger.warn(`Ignoring world-writable plugin skillsDir: ${canonical}`);
+      return undefined;
+    }
+    return canonical;
+  }
+
+  async notifyHostResume(ev: HostResumeEvent): Promise<PluginId[]> {
+    const handledPluginIds: PluginId[] = [];
     const tasks: Promise<unknown>[] = [];
     for (const entry of this.entries.values()) {
       if (ev.reason === "wake") {
         entry.driver.notifyHostWake();
       }
+      const handlesSelf =
+        entry.resumeListeners.size > 0 ||
+        (entry.driver.providerKind === "in-process" && Boolean(entry.driver.notifyHostResume));
+      if (handlesSelf) handledPluginIds.push(entry.pluginId);
       // Always notify registered listeners; plugins filter local vs remote targets themselves.
       for (const listener of entry.resumeListeners) {
         tasks.push(Promise.resolve(listener(ev)).catch(() => {}));
@@ -590,6 +642,7 @@ export class PluginRegistry {
       }
     }
     await Promise.allSettled(tasks);
+    return handledPluginIds;
   }
 
   async stopAll(): Promise<void> {

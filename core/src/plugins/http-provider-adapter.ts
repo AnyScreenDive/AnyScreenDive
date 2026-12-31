@@ -705,30 +705,38 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       }
     };
 
+    const safeWsSend = (payload: string | Uint8Array, binary = false): void => {
+      const socket = ws;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      try {
+        if (binary) socket.send(payload, { binary: true });
+        else socket.send(payload);
+      } catch (err) {
+        this.logger?.warn(
+          `OSP ws.send failed for '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
+        );
+        socket.terminate();
+      }
+    };
+
     const session: OspStreamSession = {
       handleInput: async (event, opts) => {
         if (opts?.signal?.aborted) return;
         if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(event));
+          safeWsSend(JSON.stringify(event));
           return;
         }
         await this.sendInput(deviceId, [event], undefined, opts);
       },
       handleBinaryInput: (packet, opts) => {
         if (opts?.signal?.aborted) return;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(packet, { binary: true });
-        }
+        safeWsSend(packet, true);
       },
       handleControl: (message) => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(message));
-        }
+        safeWsSend(JSON.stringify(message));
       },
       requestKeyframe: () => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "request_keyframe" }));
-        }
+        safeWsSend(JSON.stringify({ type: "request_keyframe" }));
       },
       close: () => closeInternal(false),
     };

@@ -161,7 +161,9 @@ export class DeviceStreamHub {
       if (eff.type === "send") {
         this.sendBinaryToViewer(channel, eff.viewerId, eff.packet);
       } else if (eff.type === "request_keyframe") {
-        void Promise.resolve(channel.upstream?.requestKeyframe?.()).catch(() => {});
+        void Promise.resolve()
+          .then(() => channel.upstream?.requestKeyframe?.())
+          .catch(() => {});
       }
     }
   }
@@ -464,10 +466,15 @@ export class DeviceStreamHub {
     await Promise.allSettled(targets.map((ch) => this.evictDevice(ch.pluginId, ch.deviceId)));
   }
 
-  async resetChannels(filter?: { pluginId?: string; onlyNonLoopback?: boolean }): Promise<void> {
+  async resetChannels(filter?: {
+    pluginId?: string;
+    onlyNonLoopback?: boolean;
+    excludePluginIds?: ReadonlySet<string>;
+  }): Promise<void> {
     const targets = [...this.channels.values()].filter((ch) => {
       if (ch.viewerSockets.size === 0) return false;
       if (filter?.pluginId && ch.pluginId !== filter.pluginId) return false;
+      if (filter?.excludePluginIds?.has(ch.pluginId)) return false;
       if (!filter?.onlyNonLoopback) return true;
       const driver = this.registry.getPlugin(ch.pluginId);
       if (!driver) return false;

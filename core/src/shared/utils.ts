@@ -135,6 +135,33 @@ export function sanitizeNoProxyForPython(existing?: string): string {
   return [...items].join(",");
 }
 
+const FORBIDDEN_IMPORT_DIRS_POSIX = new Set([
+  "/",
+  "/users",
+  "/home",
+  "/etc",
+  "/var",
+  "/tmp",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/opt",
+  "/root",
+  "/system",
+  "/library",
+  "/private",
+  "/private/tmp",
+  "/private/var",
+]);
+
+export function isDisallowedImportDir(canonicalPath: string): boolean {
+  const norm = canonicalPath.replace(/[/\\]+$/, "").toLowerCase() || "/";
+  if (FORBIDDEN_IMPORT_DIRS_POSIX.has(norm)) return true;
+  if (/^[a-z]:$/.test(norm)) return true;
+  if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?|users|temp)$/.test(norm)) return true;
+  return false;
+}
+
 export function abortableDelay(
   ms: number,
   signal?: AbortSignal,

@@ -25,6 +25,7 @@ import {
   nonEmptyStr,
   pickInitialPageTarget,
   upsertTab,
+  waitForRafCommits,
   type ChromeTabInfo,
 } from "./cdp-targets.ts";
 import { buildLocateElementsJs, buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
@@ -662,6 +663,8 @@ export class ChromeCdpSession {
       mobile: false,
     });
     if (!this.isCurrentClient(attached.client)) return;
+    await waitForRafCommits(attached.client, 400);
+    if (!this.isCurrentClient(attached.client)) return;
     this.viewportWidth = clamped.width;
     this.viewportHeight = clamped.height;
     this.frameWidth = target.maxWidth;
@@ -754,19 +757,22 @@ export class ChromeCdpSession {
     const physH = this.viewportHeight * this.deviceScaleFactor;
     const scale = Math.min(1, this.frameWidth / physW, this.frameHeight / physH);
     try {
-      const shot = await withCdpTimeout(
-        attached.client.Page.captureScreenshot({
-          format: "jpeg",
-          quality: this.quality,
-          fromSurface: true,
-          ...(scale < 0.999 ? { clip: { x: 0, y: 0, width: this.viewportWidth, height: this.viewportHeight, scale } } : {}),
-        }),
-        3_500,
-        "Page.captureScreenshot",
-      );
-      const buf = Buffer.from(shot.data, "base64");
-      const dims = parseImageDimensions(buf);
-      this.cachedFrame = {
+      const capOpts = {
+        format: "jpeg" as const,
+        quality: this.quality,
+        fromSurface: true,
+        ...(scale < 0.999 ? { clip: { x: 0, y: 0, width: this.viewportWidth, height: this.viewportHeight, scale } } : {}),
+      };
+      let shot = await withCdpTimeout(attached.client.Page.captureScreenshot(capOpts), 3_500, "Page.captureScreenshot");
+      let buf = Buffer.from(shot.data, "base64");
+      let dims = parseImageDimensions(buf);
+      if (dims && (dims.width !== this.frameWidth || dims.height !== this.frameHeight)) {
+        await waitForRafCommits(attached.client, 300);
+        shot = await withCdpTimeout(attached.client.Page.captureScreenshot(capOpts), 3_500, "Page.captureScreenshot");
+        buf = Buffer.from(shot.data, "base64");
+        dims = parseImageDimensions(buf);
+      }
+      const frame: CachedFrame = {
         buf,
         atMs: Date.now(),
         width: dims?.width ?? this.frameWidth,
@@ -774,7 +780,8 @@ export class ChromeCdpSession {
         generation: this.generation,
         url: this.currentUrl,
       };
-      return buildResponse(this.cachedFrame, shot.data);
+      if (frame.width === this.frameWidth && frame.height === this.frameHeight) this.cachedFrame = frame;
+      return buildResponse(frame, shot.data);
     } catch (err) {
       if (this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) {
         this.logger.warn(`captureScreenshot fell back to cached frame for ${this.record.id}: ${String(err)}`);

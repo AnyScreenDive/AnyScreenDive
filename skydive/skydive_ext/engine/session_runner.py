@@ -276,7 +276,8 @@ class SessionCoordinator(SessionStageMixin):
             self.plan = self._plan_input
         if self._provided_llm is None:
             self.base_url, self.api_key, self.model = resolve_llm_credentials(
-                api_key=self.cfg.api_key, base_url=self.cfg.base_url, model=self.cfg.model, dialect=self.cfg.dialect
+                api_key=self.cfg.api_key, base_url=self.cfg.base_url, model=self.cfg.model,
+                dialect=self.cfg.dialect, provider=self.cfg.provider,
             )
         else:
             lc = getattr(self._provided_llm, "cfg", None)
@@ -654,47 +655,56 @@ class SessionCoordinator(SessionStageMixin):
             if self.executor is not None and getattr(self.executor, "has_write_action", False):
                 self.run_has_write_action = True
             self._attach_audits(await self.active_auditor.drain())
-            # If an earlier read-only/locate stage failed async audit before a later stage interacted and passed,
-            # re-audit that stage against the final settled frame rather than leaving a stale pre-action failure.
-            later_passed = [
-                o.stage_index for o in self.stage_outcomes
-                if o.stage_index not in self.superseded_stage_indices and o.status == "pass" and o.steps >= 1
-            ]
-            if later_passed and self.active_auditor is not None and hasattr(self.active_auditor, "enqueue"):
-                max_pass_idx = max(later_passed)
+            # Tightened post-drain re-audit: ONLY when an earlier read-only/locate stage exited with steps == 0
+            # (premature zero-action done) and the immediately following stage interacted on the same page
+            # (no navigation/open_url) and passed. Always records the actual re-audited frame path.
+            active_outcomes = [o for o in self.stage_outcomes if o.stage_index not in self.superseded_stage_indices and o.status != "skipped"]
+            if len(active_outcomes) >= 2 and self.active_auditor is not None and hasattr(self.active_auditor, "enqueue"):
+                reaudit_pairs: list[tuple[_rs.StageOutcome, _rs.StageOutcome, dict[str, Any]]] = []
+                for prev_o, next_o in zip(active_outcomes, active_outcomes[1:], strict=False):
+                    next_meta = self.step_meta_by_index.get(next_o.stage_index) or {}
+                    prev_meta = self.step_meta_by_index.get(prev_o.stage_index) or {}
+                    if (
+                        prev_o.steps == 0
+                        and prev_o.audit is not None
+                        and prev_o.audit.verdict != "skipped"
+                        and not prev_o.audit.ok
+                        and next_o.status == "pass"
+                        and next_o.steps >= 1
+                        and not next_meta.get("open_url")
+                        and (step_obj := prev_meta.get("step")) is not None
+                    ):
+                        reaudit_pairs.append((prev_o, next_o, {"step": step_obj}))
                 final_frame = self._enc(
                     _sh._pick_freshest_frame(self.device, self.executor) if self.executor is not None else self.device.get_latest_frame()
                 )
-                reaudit_targets: list[tuple[_rs.StageOutcome, dict[str, Any]]] = []
-                if final_frame is not None:
-                    for o in self.stage_outcomes:
-                        if (
-                            o.stage_index < max_pass_idx
-                            and o.stage_index not in self.superseded_stage_indices
-                            and o.steps <= 1
-                            and o.audit is not None
-                            and o.audit.verdict != "skipped"
-                            and not o.audit.ok
-                            and (st_meta := self.step_meta_by_index.get(o.stage_index))
-                            and (step_obj := st_meta.get("step")) is not None
-                        ):
-                            reaudit_targets.append((o, {"step": step_obj}))
-                if reaudit_targets:
-                    for o, meta_d in reaudit_targets:
+                if reaudit_pairs and final_frame is not None:
+                    enqueued_meta: dict[int, tuple[int, list[str]]] = {}
+                    for prev_o, next_o, meta_d in reaudit_pairs:
                         step_obj = meta_d["step"]
+                        next_fp = (
+                            next((c.frame_path for c in reversed(next_o.checkpoints) if c.frame_path), None)
+                            or (next_o.audit.frame_paths[-1] if (next_o.audit and next_o.audit.frame_paths) else None)
+                            or self._save_frame(final_frame, "checkpoint", stage_index=prev_o.stage_index, suffix="reaudit")
+                        )
+                        re_paths = [next_fp] if next_fp else list(prev_o.audit.frame_paths if prev_o.audit else ())
+                        enqueued_meta[prev_o.stage_index] = (next_o.stage_index, re_paths)
                         self.active_auditor.enqueue(
-                            stage_index=o.stage_index, action=step_obj.action, assert_spec=step_obj.assert_spec,
-                            frame=final_frame, context_frames=[], frame_paths=list(o.audit.frame_paths if o.audit else ()),
-                            extra_facts={"reaudit": "final_frame_after_subsequent_interaction"},
+                            stage_index=prev_o.stage_index, action=step_obj.action, assert_spec=step_obj.assert_spec,
+                            frame=final_frame, context_frames=[], frame_paths=re_paths,
+                            extra_facts={"reaudit": f"same_page_frame_after_S{next_o.stage_index}_from_zero_action_S{prev_o.stage_index}"},
                             sub_assertions=step_obj.sub_assertions, sub_actions=step_obj.sub_actions,
                             sub_assertion_anchors=step_obj.sub_assertion_anchors, wait_for_prior=False,
                         )
                     re_results = await self.active_auditor.drain()
                     re_by_st = {ar.stage_index: ar for ar in re_results if ar.ok and ar.verdict == "pass"}
-                    if re_by_st:
-                        for i, out in enumerate(self.stage_outcomes):
-                            if (ar := re_by_st.get(out.stage_index)) is not None:
-                                self.stage_outcomes[i] = out.model_copy(update={"audit": ar, "status": "pass"})
+                    for i, out in enumerate(self.stage_outcomes):
+                        if (ar := re_by_st.get(out.stage_index)) is not None and (info := enqueued_meta.get(out.stage_index)):
+                            next_si, re_paths = info
+                            updated_meta = {**dict(ar.meta or {}), "reaudited_from_stage": next_si, "reaudited_zero_action": True}
+                            why = f"[re-audited on S{next_si} settled frame after zero-action S{out.stage_index}] {ar.why}"
+                            updated_ar = ar.model_copy(update={"frame_paths": re_paths, "why": why, "meta": updated_meta})
+                            self.stage_outcomes[i] = out.model_copy(update={"audit": updated_ar, "status": "pass"})
             for i, out in enumerate(self.stage_outcomes):
                 if out.stage_index not in self.superseded_stage_indices and out.status not in ("pass", "skipped") and not out.forensics_path:
                     self.stage_outcomes[i] = await self._with_forensics(out)

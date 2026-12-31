@@ -7,7 +7,7 @@ import {
   type SwiftChatMessage, type SwiftChatState, type SwiftToolCallItem,
 } from "../types";
 import { chatPick } from "../lib/chatI18n.ts";
-import { safeChatUrl } from "../lib/safeUrl.ts";
+import { safeChatUrl, safeImageUrl } from "../lib/safeUrl.ts";
 import { normalizeRunCard } from "../lib/evidenceNormalizer";
 import { normalizeGoldenPlatform, normalizeGoldenTier } from "../lib/goldenCases";
 import {
@@ -51,12 +51,12 @@ const SURFACE_COERCERS: Record<string, (o: Rec, id: string) => Rec | null> = {
   assertion_matrix: (o) => ({
     items: mapArr(o.items, (e, i) =>
       str(e.label)
-        ? { index: num(e.index) ?? i + 1, label: str(e.label), passed: optBool(e.passed), reason: str(e.reason), frameUrl: safeChatUrl(e.frameUrl), videoTimeSec: num(e.videoTimeSec) }
+        ? { index: num(e.index) ?? i + 1, label: str(e.label), passed: optBool(e.passed), reason: str(e.reason), frameUrl: safeImageUrl(e.frameUrl), videoTimeSec: num(e.videoTimeSec) }
         : null),
   }),
   screenshot_gallery: (o) => ({
     items: mapArr(o.items, (e, i) => {
-      const imageUrl = safeChatUrl(e.imageUrl);
+      const imageUrl = safeImageUrl(e.imageUrl);
       return imageUrl ? { label: str(e.label) ?? chatPick(`Screenshot ${i + 1}`, `截图 ${i + 1}`), imageUrl, caption: str(e.caption), timestamp: str(e.timestamp) } : null;
     }),
   }),

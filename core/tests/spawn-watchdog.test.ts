@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { PARENT_WATCHDOG_ENV } from "@anyscreendive/protocol";
-import { detectWakeJump, isIgnoredNetworkInterface } from "../src/server/host-events.ts";
+import { HostEventsDetector, detectWakeJump, isIgnoredNetworkInterface } from "../src/server/host-events.ts";
 
 test("child subprocess exits cleanly within 5s on stdin EOF when watchdog env is set", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-watchdog-"));
@@ -53,4 +53,29 @@ test("detectWakeJump and NIC blacklist filter accurately", () => {
     assert.equal(isIgnoredNetworkInterface(ignored), true, `${ignored} should be ignored`);
   }
   assert.equal(isIgnoredNetworkInterface("en0"), false);
+});
+
+test("HostEventsDetector reschedules re-triggered events with debounceMs instead of looping tightly", async () => {
+  const detector = new HostEventsDetector({ debounceMs: 60 });
+  const timestamps: number[] = [];
+  let doneResolve!: () => void;
+  const done = new Promise<void>((resolve) => {
+    doneResolve = resolve;
+  });
+  detector.subscribe(() => {
+    timestamps.push(Date.now());
+    if (timestamps.length === 1) {
+      detector.trigger("network_shift");
+    } else if (timestamps.length === 2) {
+      doneResolve();
+    }
+  });
+  try {
+    detector.trigger("network_shift");
+    await done;
+    assert.equal(timestamps.length, 2);
+    assert.ok(timestamps[1] - timestamps[0] >= 45, `expected debounce gap >=45ms, got ${timestamps[1] - timestamps[0]}ms`);
+  } finally {
+    await detector[Symbol.asyncDispose]();
+  }
 });

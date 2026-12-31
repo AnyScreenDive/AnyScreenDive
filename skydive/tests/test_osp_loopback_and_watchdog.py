@@ -122,6 +122,7 @@ def test_osp_loopback_generation_alert_dirty_rect_and_tool_safety() -> None:
         try:
             await dev.start()
             assert dev.uses_dirty_rect is True
+            assert dev.has_screenshot_poll is True
             assert dev.active_target_generation == 3
             assert dev.current_url == "https://example.org/updated"
 
