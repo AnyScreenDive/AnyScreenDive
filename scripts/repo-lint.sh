@@ -124,7 +124,7 @@ PY
 
     echo "==> [repo-lint] Checking tracked file hygiene..."
     local bad_tracked
-    bad_tracked="$(git ls-files | grep -E '(^|/)temp_data/|(^|/)dist/|(^|/)node_modules/|\.pyc$|\.log$|(^|/)core\.lock$|(^|/)app-control\.json$' || true)"
+    bad_tracked="$(git ls-files | grep -E '(^|/)temp_data/|(^|/)dist/|(^|/)node_modules(/|$)|\.pyc$|\.log$|(^|/)core\.lock$|(^|/)app-control\.json$' || true)"
     if [[ -n "${bad_tracked}" ]]; then
         echo "ERROR: Forbidden tracked artifacts found in git index:" >&2
         printf '%s\n' "${bad_tracked}" >&2
@@ -178,8 +178,23 @@ OCR_IMPORT_RE = re.compile(
     rf"^\s*(?:from\s+(?:{'|'.join(FORBIDDEN_OCR_MODULES)})(?:\b|\.)|import\s+(?:[^#\n]*,\s*)?(?:{'|'.join(FORBIDDEN_OCR_MODULES)})(?:\b|\.))"
 )
 COPYLEFT_RE = re.compile(r"\b(AGPL|GPL|LGPL|SSPL)(?:-[0-9.+a-zA-Z]+)?\b", re.IGNORECASE)
-PERMISSIVE_ALT_RE = re.compile(r"\bOR\b.*\b(MIT|Apache-2\.0|BSD-2-Clause|BSD-3-Clause|ISC|0BSD)\b|\b(MIT|Apache-2\.0|BSD-2-Clause|BSD-3-Clause|ISC|0BSD)\b.*\bOR\b", re.IGNORECASE)
+PERMISSIVE_SPDX_TOKENS = {"MIT", "APACHE-2.0", "BSD-2-CLAUSE", "BSD-3-CLAUSE", "ISC", "0BSD", "UNLICENSED", "CC0-1.0", "MPL-2.0"}
 SHARP_OPTIONAL_PREBUILT_RE = re.compile(r"(?:^|/)node_modules/@img/sharp-(?:libvips-[a-z0-9-]+|wasm32|win32-[a-z0-9]+)$")
+
+
+def is_permissive_spdx(expr):
+    cleaned = expr.strip()
+    if not cleaned:
+        return True
+    if not COPYLEFT_RE.search(cleaned):
+        return True
+    # Handle top-level OR expressions like "(MIT OR LGPL-3.0-or-later)".
+    inner = cleaned.strip("()")
+    for alt in re.split(r"\s+OR\s+", inner, flags=re.IGNORECASE):
+        token = alt.strip().strip("()")
+        if token.upper() in PERMISSIVE_SPDX_TOKENS:
+            return True
+    return False
 
 
 def count_lines(path):
@@ -352,7 +367,7 @@ for path in candidates:
                         errors.append(f"{path} ({pkg_key}): Non-public registry URL '{resolved}'.")
                 lic = meta.get("license")
                 lic_str = lic if isinstance(lic, str) else ""
-                if lic_str and COPYLEFT_RE.search(lic_str) and not PERMISSIVE_ALT_RE.search(lic_str):
+                if lic_str and not is_permissive_spdx(lic_str):
                     is_allowed_sharp = (
                         meta.get("optional") is True
                         and bool(SHARP_OPTIONAL_PREBUILT_RE.search(pkg_key))
@@ -428,7 +443,9 @@ run_tools() {
 
     local biome_bin="${BIOME_BIN:-}"
     if [[ -z "${biome_bin}" ]]; then
-        if [[ -x "${REPO_ROOT}/node_modules/.bin/biome" ]]; then
+        if [[ -x "${REPO_ROOT}/core/node_modules/.bin/biome" ]]; then
+            biome_bin="${REPO_ROOT}/core/node_modules/.bin/biome"
+        elif [[ -x "${REPO_ROOT}/node_modules/.bin/biome" ]]; then
             biome_bin="${REPO_ROOT}/node_modules/.bin/biome"
         elif [[ -x "${REPO_ROOT}/web/workbench/node_modules/.bin/biome" ]]; then
             biome_bin="${REPO_ROOT}/web/workbench/node_modules/.bin/biome"
@@ -441,10 +458,17 @@ run_tools() {
         [[ -d "${REPO_ROOT}/${d}" ]] && biome_targets+=("${d}")
     done
     if [[ -n "${biome_bin}" && "${#biome_targets[@]}" -gt 0 ]]; then
+        local biome_ver
+        biome_ver="$("${biome_bin}" --version 2>/dev/null || echo unknown)"
+        echo "    -> biome (${biome_ver})"
+        if [[ "${STRICT_TOOLS}" == "1" && "${biome_ver}" != *"2.6.11"* ]]; then
+            echo "ERROR: Expected pinned Biome 2.6.11, got '${biome_ver}' from ${biome_bin}." >&2
+            exit 1
+        fi
         "${biome_bin}" lint --config-path "${REPO_ROOT}/biome.json" "${biome_targets[@]}"
         echo "    OK: biome lint passed."
     elif [[ "${STRICT_TOOLS}" == "1" && "${#biome_targets[@]}" -gt 0 ]]; then
-        echo "ERROR: biome not found (install @biomejs/biome or set BIOME_BIN)." >&2
+        echo "ERROR: biome not found (run 'npm --prefix core ci' or set BIOME_BIN)." >&2
         exit 1
     else
         echo "    SKIP: biome not installed or TS source directories not present yet."

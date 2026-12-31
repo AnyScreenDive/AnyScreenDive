@@ -96,6 +96,7 @@ export class AuthCookieManager {
   private readonly sessions: LRUCache<string, true>;
   private port = 0;
   private allowedHosts = new Set<string>();
+  private allowedOrigins = new Set<string>();
 
   constructor(opts: AuthCookieManagerOptions) {
     this.token = opts.token;
@@ -118,15 +119,38 @@ export class AuthCookieManager {
   setPort(port: number): void {
     this.port = port;
     const hosts = new Set(this.extraHosts);
+    const origins = new Set(this.extraOrigins);
+    for (const extraHost of this.extraHosts) {
+      origins.add(`http://${extraHost}`);
+      origins.add(`https://${extraHost}`);
+    }
     const names = new Set(["127.0.0.1", "localhost", "[::1]"]);
     if (this.bindHost && this.bindHost !== "0.0.0.0" && this.bindHost !== "::") {
       names.add(this.bindHost.includes(":") && !this.bindHost.startsWith("[") ? `[${this.bindHost}]` : this.bindHost);
     }
     for (const host of names) {
-      hosts.add(host);
-      if (port > 0) hosts.add(`${host}:${port}`);
+      if (port > 0 && port !== 80 && port !== 443) {
+        hosts.add(`${host}:${port}`);
+        origins.add(`http://${host}:${port}`);
+        origins.add(`https://${host}:${port}`);
+      } else if (port === 80) {
+        hosts.add(host);
+        hosts.add(`${host}:80`);
+        origins.add(`http://${host}`);
+        origins.add(`http://${host}:80`);
+      } else if (port === 443) {
+        hosts.add(host);
+        hosts.add(`${host}:443`);
+        origins.add(`https://${host}`);
+        origins.add(`https://${host}:443`);
+      } else {
+        hosts.add(host);
+        origins.add(`http://${host}`);
+        origins.add(`https://${host}`);
+      }
     }
     this.allowedHosts = hosts;
+    this.allowedOrigins = origins;
   }
 
   getPort(): number {
@@ -141,11 +165,7 @@ export class AuthCookieManager {
   isAllowedOrigin(origin: string | undefined): boolean {
     const norm = origin?.trim().toLowerCase().replace(/\/+$/, "") ?? "";
     if (!norm || norm === "null") return false;
-    if (this.extraOrigins.has(norm)) return true;
-    for (const host of this.allowedHosts) {
-      if (norm === `http://${host}` || norm === `https://${host}`) return true;
-    }
-    return false;
+    return this.allowedOrigins.has(norm);
   }
 
   verifyBearerToken(authHeader: string | undefined, tokenHeader?: string): boolean {

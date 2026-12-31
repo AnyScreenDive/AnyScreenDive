@@ -46,18 +46,44 @@ export function buildChromeAppArgs(opts: Pick<ChromeAppLaunchOptions, "dataDir" 
   ];
 }
 
+function probeEdgeFallback(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string | null {
+  const candidates: string[] = [];
+  if (platform === "win32") {
+    const pf = env.ProgramFiles || "C:\\Program Files";
+    const pf86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const local = env.LOCALAPPDATA || "";
+    candidates.push(
+      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      ...(local ? [path.join(local, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
+    );
+  } else if (platform === "darwin") {
+    candidates.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+  } else {
+    candidates.push(
+      "/usr/bin/microsoft-edge",
+      "/usr/bin/microsoft-edge-stable",
+      "/usr/local/bin/microsoft-edge",
+    );
+  }
+  return candidates.find((bin) => fs.existsSync(bin)) ?? null;
+}
+
 export function findChromeOrEdgeBinary(
   opts: { readonly platform?: NodeJS.Platform; readonly env?: NodeJS.ProcessEnv } = {},
 ): string | null {
   const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
   const explicit = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
   try {
     const installations = Launcher.getInstallations();
-    return installations.find((bin) => fs.existsSync(bin)) ?? null;
+    const found = installations.find((bin) => fs.existsSync(bin));
+    if (found) return found;
   } catch {
-    return null;
+    // Fall through to Edge probe.
   }
+  return probeEdgeFallback(platform, env);
 }
 
 export async function launchChromeApp(opts: ChromeAppLaunchOptions): Promise<ChromeAppLaunchResult> {

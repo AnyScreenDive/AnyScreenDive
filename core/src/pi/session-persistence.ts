@@ -9,6 +9,7 @@ import { mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 
 import path from "node:path";
 import {
   PiThinkingLevelSchema,
+  SESSION_ID_REGEX,
   toIsoTimestampUtc,
   type AgUiSurface,
   type ChatImageAttachment,
@@ -24,7 +25,7 @@ import type { AskUserRequest } from "./pure-ask-user.ts";
 const MEDIA_PREFIX = "chat-media";
 const PROJ_SUFFIX = ".ui.json";
 const THINKING_LEVELS = new Set<string>(PiThinkingLevelSchema.options);
-const SESSION_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+const SESSION_ID_RE = SESSION_ID_REGEX;
 const MIME_EXT: Readonly<Record<string, string>> = {
   "image/png": "png",
   "image/webp": "webp",
@@ -48,7 +49,7 @@ export interface PersistedChatMessage {
   readonly text?: string;
   readonly createdAt: string;
   readonly createdAtMs?: number;
-  readonly toolCalls?: Array<ChatToolCallItem & { stageIndex?: number | null; stageTotal?: number | null; phase?: string | null }>;
+  readonly toolCalls?: Array<ChatToolCallItem & { stageIndex?: number | null; stageTotal?: number | null; phase?: string | null; precedingText?: string | null }>;
   readonly aguiSurfaces?: AgUiSurface[];
   readonly runCard?: RunCard | null;
   readonly images?: ChatImageAttachment[];
@@ -165,14 +166,14 @@ export async function writeUiProjectionAtomic(
   if (!isValidSessionId(projection.sessionId)) {
     throw new Error(`Invalid sessionId: ${projection.sessionId}`);
   }
-  await mkdir(sessionDir, { recursive: true });
+  await mkdir(sessionDir, { recursive: true, mode: 0o700 });
   const targetPath = path.join(sessionDir, `${projection.sessionId}${PROJ_SUFFIX}`);
   const payload: PiSessionUIProjection = {
     ...projection,
     schemaVersion: 2,
     updatedAtMs: projection.updatedAtMs || Date.now(),
   };
-  await writeFileAtomic(targetPath, JSON.stringify(payload), { encoding: "utf8" });
+  await writeFileAtomic(targetPath, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
   getSharedGlobalSessionIndex(sessionDir).invalidate(projection.sessionId);
   return targetPath;
 }
@@ -334,7 +335,7 @@ export class ChatMediaAssetStore {
     const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 24);
     const filename = `${hash}.${ext}`;
     const dir = path.join(this.mediaRoot, safeSession);
-    await mkdir(dir, { recursive: true });
+    await mkdir(dir, { recursive: true, mode: 0o700 });
     const fullPath = path.join(dir, filename);
     const realRoot = await realpath(this.mediaRoot).catch(() => this.mediaRoot);
     const realDir = await realpath(dir).catch(() => dir);
@@ -344,7 +345,7 @@ export class ChatMediaAssetStore {
     try {
       await stat(fullPath);
     } catch {
-      await writeFile(fullPath, bytes);
+      await writeFile(fullPath, bytes, { mode: 0o600 });
     }
     const relativePath = `${MEDIA_PREFIX}/${safeSession}/${filename}`;
     return {
@@ -359,6 +360,12 @@ export class ChatMediaAssetStore {
   }
 }
 
+const STRIPPED_BASH_ENV_KEYS = new Set([
+  "ANYSCREENDIVE_TOKEN",
+  "ANYSCREENDIVE_CORE_TOKEN",
+  "ANYSCREENDIVE_OSP_TOKEN",
+]);
+
 /** Builds an isolated spawn env record purely from explicit inputs (zero `process.env` reads). */
 export function buildIsolatedBashSpawnEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
@@ -372,7 +379,7 @@ export function buildIsolatedBashSpawnEnv(
   }
   const allowSet = new Set(allowedKeys);
   for (const [key, val] of Object.entries(deviceEnv)) {
-    if (allowSet.has(key) && typeof val === "string") out[key] = val;
+    if (allowSet.has(key) && !STRIPPED_BASH_ENV_KEYS.has(key) && typeof val === "string") out[key] = val;
   }
   return out;
 }

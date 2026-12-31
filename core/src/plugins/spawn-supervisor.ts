@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
-import { mkdir, rename, stat } from "node:fs/promises";
+import { mkdir, realpath, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import { execa, type ResultPromise } from "execa";
 import PQueue from "p-queue";
@@ -44,6 +44,7 @@ const CRASH_WINDOW_MS = 5 * 60 * 1000;
 const CRASH_MAX_COUNT = 5;
 const STABLE_RESET_MS = 10 * 60 * 1000;
 const STOP_GRACE_MS = 3_000;
+const READY_LINE_MAX_BYTES = 64 * 1024;
 
 const BASE_ENV_ALLOWLIST = [
   "PATH",
@@ -80,6 +81,20 @@ type SupervisorState =
     }
   | { readonly phase: "failed"; readonly lastError: string };
 
+export async function resolveContainedPluginPath(
+  pluginDir: string,
+  relativeOrPath: string,
+): Promise<string> {
+  const rootReal = await realpath(pluginDir);
+  const prefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+  const candidate = path.resolve(pluginDir, relativeOrPath);
+  const targetReal = await realpath(candidate);
+  if (targetReal !== rootReal && !targetReal.startsWith(prefix)) {
+    throw new Error(`Untrusted plugin path '${relativeOrPath}' escapes plugin directory '${pluginDir}'`);
+  }
+  return targetReal;
+}
+
 export async function verifyTrustedPluginPath(
   pluginDir: string,
   manifestFile: string,
@@ -92,8 +107,8 @@ export async function verifyTrustedPluginPath(
     if (uid !== undefined && info.uid !== uid) {
       throw new Error(`Untrusted plugin path '${target}': owner uid ${info.uid} != ${uid}`);
     }
-    if ((info.mode & 0o002) !== 0) {
-      throw new Error(`Untrusted plugin path '${target}': world-writable permissions`);
+    if ((info.mode & 0o022) !== 0) {
+      throw new Error(`Untrusted plugin path '${target}': group- or world-writable permissions`);
     }
   }
 }
@@ -183,11 +198,17 @@ function buildSanitizedChildEnv(
   return out;
 }
 
-function resolveSpawnInvocation(
+async function resolveSpawnInvocation(
   manifest: SpawnProviderManifest,
   pluginDir: string,
-): { command: string; args: string[] } {
-  const targetPath = path.resolve(pluginDir, manifest.command);
+): Promise<{ command: string; args: string[] }> {
+  const targetPath = await resolveContainedPluginPath(pluginDir, manifest.command);
+  if (process.platform !== "win32") {
+    const info = await stat(targetPath);
+    if ((info.mode & 0o022) !== 0) {
+      throw new Error(`Untrusted plugin binary '${targetPath}': group- or world-writable permissions`);
+    }
+  }
   const extraArgs = manifest.args ?? [];
   const runtime = manifest.runtime ?? "binary";
   if (runtime === "node") {
@@ -347,10 +368,12 @@ export class SpawnSupervisor implements DeviceDriverPort {
     const { manifest, pluginDir, logger, hooks } = this.opts;
     if (this.state.phase === "ready") {
       clearTimeout(this.state.stableTimer);
-      await this.state.adapter.stop().catch(() => {});
+      await this.state.adapter
+        .stop({ closeSinks: false, reconnectingMessage: `spawn-provider '${manifest.id}' restarting` })
+        .catch(() => {});
     }
 
-    const { command, args } = resolveSpawnInvocation(manifest, pluginDir);
+    const { command, args } = await resolveSpawnInvocation(manifest, pluginDir);
     if (this.opts.dataDir) {
       await mkdir(this.opts.dataDir, { recursive: true, mode: 0o700 });
     }
@@ -374,6 +397,12 @@ export class SpawnSupervisor implements DeviceDriverPort {
     this.transition({ phase: "starting", child: proc });
 
     const pid = proc.pid;
+    let exitedReported = false;
+    const reportExited = async () => {
+      if (!pid || exitedReported) return;
+      exitedReported = true;
+      await hooks?.onChildExited?.(pid);
+    };
     if (pid) {
       const cmdHash = createHash("sha256")
         .update(`${command} ${args.join(" ")}`)
@@ -390,6 +419,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
         });
       } catch (err) {
         await this.terminateChild(proc);
+        await reportExited();
         if (this.state.phase === "starting" && this.state.child === proc) {
           this.transition({
             phase: "stopped",
@@ -407,6 +437,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
       readyPort = await this.awaitReadyLine(proc, manifest.readyTimeoutMs);
     } catch (err) {
       await this.terminateChild(proc);
+      await reportExited();
       if (this.state.phase === "starting" && this.state.child === proc) {
         this.transition({ phase: "stopped", lastError: err instanceof Error ? err.message : String(err) });
       }
@@ -424,6 +455,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
       await adapter.getManifest({ signal: AbortSignal.timeout(3_000) });
     } catch (err) {
       await this.terminateChild(proc);
+      await reportExited();
       await adapter.stop().catch(() => {});
       if (this.state.phase === "starting" && this.state.child === proc) {
         this.transition({ phase: "stopped", lastError: err instanceof Error ? err.message : String(err) });
@@ -434,6 +466,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
     if (this.state.phase === "stopped" || (this.state.phase === "starting" && this.state.child !== proc)) {
       await adapter.stop().catch(() => {});
       await this.terminateChild(proc);
+      await reportExited();
       return;
     }
 
@@ -450,13 +483,15 @@ export class SpawnSupervisor implements DeviceDriverPort {
     }
 
     void proc.then(async (result) => {
-      if (pid) await hooks?.onChildExited?.(pid);
+      await reportExited();
       if (this.state.phase !== "ready" || this.state.child !== proc) {
         return;
       }
       clearTimeout(this.state.stableTimer);
-      await this.state.adapter.stop().catch(() => {});
       const errMsg = `spawn-provider '${manifest.id}' exited (code=${String(result.exitCode)}, signal=${String(result.signal)})`;
+      await this.state.adapter
+        .stop({ closeSinks: false, reconnectingMessage: errMsg })
+        .catch(() => {});
       logger.warn(errMsg);
       this.scheduleRestart(errMsg);
     });
@@ -466,6 +501,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
     return new Promise((resolve, reject) => {
       let settled = false;
       let buffer = "";
+      let discardingOversizedLine = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -482,9 +518,21 @@ export class SpawnSupervisor implements DeviceDriverPort {
         buffer += chunk.toString("utf8");
         while (!settled) {
           const nlIdx = buffer.indexOf("\n");
-          if (nlIdx < 0) break;
+          if (nlIdx < 0) {
+            if (buffer.length > READY_LINE_MAX_BYTES) {
+              this.logWriter.write(buffer);
+              buffer = "";
+              discardingOversizedLine = true;
+            }
+            break;
+          }
           const line = buffer.slice(0, nlIdx);
           buffer = buffer.slice(nlIdx + 1);
+          if (discardingOversizedLine) {
+            discardingOversizedLine = false;
+            this.logWriter.write(`${line}\n`);
+            continue;
+          }
           const trimmed = line.trim();
           if (!trimmed) continue;
           try {

@@ -143,6 +143,30 @@ process.stdin.on("end", () => server.close(() => process.exit(0)));
     const { readFile } = await import("node:fs/promises");
     const logText = await readFile(logFile, "utf8");
     assert.match(logText, /pre-ready diagnostic line/);
+
+    // Verify HttpOspPluginAdapter.stop({ closeSinks: false, reconnectingMessage }) preserves viewer sink.
+    const { HttpOspPluginAdapter } = await import("../src/plugins/http-provider-adapter.ts");
+    const { WebSocketServer } = await import("ws");
+    const httpMod = await import("node:http");
+    const srv = httpMod.createServer((_q, r) => { r.writeHead(404); r.end(); });
+    const wss = new WebSocketServer({ server: srv, path: "/devices/d1/stream" });
+    await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
+    const port = (srv.address() as { port: number }).port;
+    const adp = new HttpOspPluginAdapter({
+      pluginId, providerKind: "spawn-provider", baseUrl: `http://127.0.0.1:${port}`,
+    });
+    const events: Record<string, unknown>[] = [];
+    let sinkClosed = false;
+    try {
+      await adp.openStream(parseDeviceId("d1"), {
+        sendBinary() {}, sendJson: (m) => events.push(m), close: () => { sinkClosed = true; },
+      });
+      await adp.stop({ closeSinks: false, reconnectingMessage: "restarting" });
+      assert.equal(sinkClosed, false);
+      assert.equal(events.some((e) => e.errorCode === "STREAM_RECONNECTING"), true);
+    } finally {
+      await new Promise<void>((res) => wss.close(() => srv.close(() => res())));
+    }
   } finally {
     await handle.stop();
     await rm(dir, { recursive: true, force: true });

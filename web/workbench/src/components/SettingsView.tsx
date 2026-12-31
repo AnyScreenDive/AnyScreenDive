@@ -7,6 +7,18 @@ import { useWorkbenchStore, type ThemePreference } from "../store/workbenchStore
 import { LiveStatusDot } from "./OrbLogo.tsx";
 import { MacSegmentedControl, MacSelect, MacSwitch } from "./ui/MacPrimitives.tsx";
 
+const PROVIDER_PRESETS = {
+  "openai-compatible": { baseUrl: "https://api.openai.com/v1", model: "gpt-4.1", visionModel: "gpt-4.1", dialect: "qwen4" },
+  anthropic: { baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-5", visionModel: "claude-sonnet-4-5", dialect: "qwen4" },
+  deepseek: { baseUrl: "https://api.deepseek.com", model: "deepseek-chat", visionModel: "deepseek-chat", dialect: "deepseek" },
+  ollama: { baseUrl: "http://localhost:11434/v1", model: "qwen3", visionModel: "qwen3-vl", dialect: "qwen4" },
+} as const;
+
+const providerPreset = (provider: string) =>
+  Object.hasOwn(PROVIDER_PRESETS, provider)
+    ? PROVIDER_PRESETS[provider as keyof typeof PROVIDER_PRESETS]
+    : PROVIDER_PRESETS["openai-compatible"];
+
 const fmtBytes = (b?: number) =>
   !b || !Number.isFinite(b) || b <= 0 ? "0 MB" : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
 
@@ -50,7 +62,9 @@ export function SettingsView() {
   const [skydiveModel, setSkydiveModel] = useState("");
   const [skydiveBaseUrl, setSkydiveBaseUrl] = useState("");
   const [skydiveApiKeyDraft, setSkydiveApiKeyDraft] = useState("");
-  const [skydiveDialect, setSkydiveDialect] = useState<"deepseek" | "qwen4">("deepseek");
+  const [dialectOverride, setDialectOverride] = useState<"deepseek" | "qwen4" | null>(null);
+  const preset = providerPreset(provider);
+  const skydiveDialect = dialectOverride ?? preset.dialect;
   const [saving, setSaving] = useState(false);
   const [cleaning, setCleaning] = useState<string | null>(null);
   const [activeGroup, setActiveGroup] = useState("settings-appearance");
@@ -66,14 +80,16 @@ export function SettingsView() {
     const def = llm.default;
     const pi = llm.pi;
     const sk = llm.skydive;
-    setProvider(def?.provider ?? llm.provider ?? "openai-compatible");
+    const configuredProvider = def?.provider ?? llm.provider ?? "openai-compatible";
+    setProvider(configuredProvider);
     setBaseUrl(def?.baseUrl ?? llm.baseUrl ?? "");
     setStatefulKvCache((def?.statefulKvCache ?? llm.statefulKvCache) === true);
     setPiModel(pi?.model ?? llm.piModel ?? def?.model ?? "");
     setPiThinkingLevel(pi?.thinkingLevel ?? llm.piThinkingLevel ?? "high");
     setSkydiveModel(sk?.model ?? llm.skydiveModel ?? "");
     setSkydiveBaseUrl(sk?.baseUrl ?? llm.skydiveBaseUrl ?? "");
-    setSkydiveDialect((sk?.dialect ?? llm.skydiveDialect) === "qwen4" ? "qwen4" : "deepseek");
+    const savedDialect = sk?.dialect ?? llm.skydiveDialect;
+    setDialectOverride(savedDialect && savedDialect !== providerPreset(configuredProvider).dialect ? savedDialect : null);
     setDirty(false);
   }, [settings]);
 
@@ -153,6 +169,7 @@ export function SettingsView() {
   const quota = storage ?? settings?.storage;
   const hasDefaultApiKey = Boolean(settings?.llm?.default?.hasApiKey ?? settings?.llm?.hasApiKey);
   const hasSkydiveApiKey = Boolean(settings?.llm?.skydive?.hasApiKey ?? settings?.llm?.hasSkydiveApiKey);
+  const keyOptional = provider === "ollama";
   const maxReportBytes = quota?.maxBytes ?? quota?.maxReportsBytes;
   const coreOnline = wsConnected && Boolean(capabilities);
 
@@ -245,7 +262,7 @@ export function SettingsView() {
                     <input
                       type="url"
                       className="wb-input wb-mono !w-[280px]"
-                      placeholder="https://api.openai.com/v1"
+                      placeholder={preset.baseUrl}
                       value={baseUrl}
                       onChange={(e) => setBaseUrl(e.target.value)}
                     />
@@ -255,8 +272,8 @@ export function SettingsView() {
                   title={
                     <div className="wb-row-title-line">
                       <span className="wb-row-title">{t("settings.llmApiKey")}</span>
-                      <span className={`wb-badge ${hasDefaultApiKey ? "is-green" : "is-neutral"}`}>
-                        {hasDefaultApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
+                      <span className={`wb-badge ${keyOptional || hasDefaultApiKey ? "is-green" : "is-neutral"}`}>
+                        {keyOptional ? t("settings.llmApiKeyOptionalOllama") : hasDefaultApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
                       </span>
                     </div>
                   }
@@ -266,7 +283,7 @@ export function SettingsView() {
                       type="password"
                       autoComplete="new-password"
                       className="wb-input wb-mono !w-[220px]"
-                      placeholder={hasDefaultApiKey ? "••••••••" : "sk-..."}
+                      placeholder={hasDefaultApiKey ? "••••••••" : keyOptional ? "" : "sk-..."}
                       value={apiKeyDraft}
                       onChange={(e) => setApiKeyDraft(e.target.value)}
                     />
@@ -282,7 +299,7 @@ export function SettingsView() {
                     <input
                       type="text"
                       className="wb-input wb-mono !w-[240px]"
-                      placeholder="deepseek-chat"
+                      placeholder={preset.model}
                       value={piModel}
                       onChange={(e) => setPiModel(e.target.value)}
                     />
@@ -314,7 +331,7 @@ export function SettingsView() {
                     <input
                       type="text"
                       className="wb-input wb-mono !w-[240px]"
-                      placeholder="qwen-vl-max"
+                      placeholder={preset.visionModel}
                       value={skydiveModel}
                       onChange={(e) => setSkydiveModel(e.target.value)}
                     />
@@ -326,7 +343,7 @@ export function SettingsView() {
                     <input
                       type="url"
                       className="wb-input wb-mono !w-[260px]"
-                      placeholder="https://api.example.org/v1"
+                      placeholder={baseUrl || preset.baseUrl}
                       value={skydiveBaseUrl}
                       onChange={(e) => setSkydiveBaseUrl(e.target.value)}
                     />
@@ -336,8 +353,8 @@ export function SettingsView() {
                   title={
                     <div className="wb-row-title-line">
                       <span className="wb-row-title">{t("settings.skydiveApiKey")}</span>
-                      <span className={`wb-badge ${hasSkydiveApiKey ? "is-green" : "is-neutral"}`}>
-                        {hasSkydiveApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
+                      <span className={`wb-badge ${keyOptional || hasSkydiveApiKey ? "is-green" : "is-neutral"}`}>
+                        {keyOptional ? t("settings.llmApiKeyOptionalOllama") : hasSkydiveApiKey ? t("settings.llmApiKeySet") : t("settings.llmApiKeyUnset")}
                       </span>
                     </div>
                   }
@@ -346,7 +363,7 @@ export function SettingsView() {
                       type="password"
                       autoComplete="new-password"
                       className="wb-input wb-mono !w-[220px]"
-                      placeholder={hasSkydiveApiKey ? "••••••••" : "sk-..."}
+                      placeholder={hasSkydiveApiKey ? "••••••••" : keyOptional ? "" : "sk-..."}
                       value={skydiveApiKeyDraft}
                       onChange={(e) => setSkydiveApiKeyDraft(e.target.value)}
                     />
@@ -372,7 +389,7 @@ export function SettingsView() {
                         right={
                           <MacSegmentedControl<"deepseek" | "qwen4">
                             value={skydiveDialect}
-                            onValueChange={(v) => { setSkydiveDialect(v); setDirty(true); }}
+                            onValueChange={(v) => { setDialectOverride(v); setDirty(true); }}
                             ariaLabel={t("settings.skydiveDialect")}
                             style={{ minWidth: 168 }}
                             options={[

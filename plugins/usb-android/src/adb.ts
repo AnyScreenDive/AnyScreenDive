@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { OspPluginError, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
 import { execa } from "execa";
+import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
 import { toErrorMessage, toUtcIsoSecond } from "./errors.ts";
@@ -20,7 +21,7 @@ export interface AdbDiscoveredDevice {
   readonly transportId?: string;
 }
 
-const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
+const HOST_LABEL_RE = /^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$/;
 const DEVICE_STATES = new Set<string>(["device", "unauthorized", "offline"]);
 
 export const WirelessInstanceConfigSchema = z.object({
@@ -30,10 +31,18 @@ export const WirelessInstanceConfigSchema = z.object({
     .trim()
     .min(1, "Host is required")
     .max(253, "Host is too long")
-    .refine(
-      (v) => HOST_LABEL_RE.test(v) && !v.includes(".."),
-      "Host must be a valid hostname or IPv4 address (no spaces, colons, or brackets)",
-    ),
+    .refine((v) => {
+      if (!HOST_LABEL_RE.test(v) || v.includes("..")) return false;
+      if (v.startsWith("[")) {
+        try {
+          const parsed = new URL(`http://${v}`);
+          return parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]");
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    }, "Host must be a valid hostname, IPv4 address, or bracketed IPv6 address"),
   port: z.coerce
     .number()
     .int("Port must be an integer")
@@ -273,6 +282,7 @@ export async function resolveAdbPath(platform: NodeJS.Platform = process.platfor
 export class WirelessInstanceStore {
   private readonly dataDir: string;
   private readonly filePath: string;
+  private readonly writeQueue = new PQueue({ concurrency: 1 });
   private items: StoredWirelessDevice[] = [];
 
   constructor(dataDir: string) {
@@ -280,15 +290,20 @@ export class WirelessInstanceStore {
     this.filePath = path.join(dataDir, "wireless-devices.json");
   }
 
-  async load(): Promise<StoredWirelessDevice[]> {
-    try {
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = StoredWirelessListSchema.safeParse(JSON.parse(raw));
-      this.items = parsed.success ? parsed.data.devices : [];
-    } catch {
-      this.items = [];
-    }
-    return this.list();
+  load(): Promise<StoredWirelessDevice[]> {
+    return this.writeQueue.add(
+      async () => {
+        try {
+          const raw = await readFile(this.filePath, "utf8");
+          const parsed = StoredWirelessListSchema.safeParse(JSON.parse(raw));
+          this.items = parsed.success ? parsed.data.devices : [];
+        } catch {
+          this.items = [];
+        }
+        return this.list();
+      },
+      { throwOnTimeout: true },
+    );
   }
 
   list(): StoredWirelessDevice[] {
@@ -299,27 +314,37 @@ export class WirelessInstanceStore {
     return this.items.find((item) => item.id === id);
   }
 
-  async upsert(config: WirelessInstanceConfig): Promise<StoredWirelessDevice> {
-    const id = formatWirelessSerial(config.host, config.port);
-    const existing = this.items.find((item) => item.id === id);
-    const record: StoredWirelessDevice = {
-      ...config,
-      host: config.host.trim().toLowerCase(),
-      id,
-      createdAt: existing?.createdAt ?? toUtcIsoSecond(),
-    };
-    const next = [...this.items.filter((item) => item.id !== id), record];
-    await this.save(next);
-    this.items = next;
-    return record;
+  upsert(config: WirelessInstanceConfig): Promise<StoredWirelessDevice> {
+    return this.writeQueue.add(
+      async () => {
+        const id = formatWirelessSerial(config.host, config.port);
+        const existing = this.items.find((item) => item.id === id);
+        const record: StoredWirelessDevice = {
+          ...config,
+          host: config.host.trim().toLowerCase(),
+          id,
+          createdAt: existing?.createdAt ?? toUtcIsoSecond(),
+        };
+        const next = [...this.items.filter((item) => item.id !== id), record];
+        await this.save(next);
+        this.items = next;
+        return record;
+      },
+      { throwOnTimeout: true },
+    );
   }
 
-  async remove(id: string): Promise<boolean> {
-    const next = this.items.filter((item) => item.id !== id);
-    if (next.length === this.items.length) return false;
-    await this.save(next);
-    this.items = next;
-    return true;
+  remove(id: string): Promise<boolean> {
+    return this.writeQueue.add(
+      async () => {
+        const next = this.items.filter((item) => item.id !== id);
+        if (next.length === this.items.length) return false;
+        await this.save(next);
+        this.items = next;
+        return true;
+      },
+      { throwOnTimeout: true },
+    );
   }
 
   private async save(devices: StoredWirelessDevice[]): Promise<void> {
@@ -341,6 +366,7 @@ export interface AdbExecResult {
 export class AdbClient {
   private readonly dataDir: string;
   private readonly forwardsFile: string;
+  private readonly forwardsQueue = new PQueue({ concurrency: 1 });
   private readonly activeForwards = new Map<string, ForwardRecord>();
   private cachedAdbPath: string | null = null;
 
@@ -524,14 +550,16 @@ export class AdbClient {
     await this.persistForwards().catch(() => {});
   }
 
-  private async persistForwards(): Promise<void> {
-    try {
-      await mkdir(this.dataDir, { recursive: true });
-      const forwards = [...this.activeForwards.values()];
-      await writeFileAtomic(this.forwardsFile, `${JSON.stringify({ forwards })}\n`, { encoding: "utf8", mode: 0o600 });
-    } catch (err) {
-      void toErrorMessage(err);
-    }
+  private persistForwards(): Promise<void> {
+    return this.forwardsQueue.add(async () => {
+      try {
+        await mkdir(this.dataDir, { recursive: true });
+        const forwards = [...this.activeForwards.values()];
+        await writeFileAtomic(this.forwardsFile, `${JSON.stringify({ forwards })}\n`, { encoding: "utf8", mode: 0o600 });
+      } catch (err) {
+        void toErrorMessage(err);
+      }
+    });
   }
 }
 

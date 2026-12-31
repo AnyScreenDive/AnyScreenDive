@@ -27,6 +27,7 @@ from skydive_ext.report.run_loader import (
     load_run_segments,
     load_strong_review,
     load_summary_and_events,
+    normalize_run_relative_path,
     pi_review_stage_map,
     prefix_rel_path,
     read_json_dict,
@@ -47,10 +48,32 @@ _SWIPE_ZH = {"up": "向上滑动", "down": "向下滑动", "left": "向左滑动
 _CLICK_ZH = {"double_click": "双击", "right_click": "右键", "long_press": "长按"}
 
 
+_UNSAFE_SCHEME_RE = re.compile(r"^\s*(?:javascript|data|vbscript)\s*:", re.IGNORECASE)
+
+
+def _safe_href(url: str | None) -> str:
+    s = str(url or "").strip()
+    compact = re.sub(r"[\x00-\x20]+", "", s)
+    return "" if (not s or _UNSAFE_SCHEME_RE.match(compact)) else s
+
+
+def _safe_embed_json(obj: Any) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _url(prefix: str, rel: str | None) -> str | None:
     if not rel:
         return None
-    p, r = prefix.rstrip("/"), rel.lstrip("/")
+    if not (safe := _safe_href(rel)):
+        return None
+    p, r = prefix.rstrip("/"), safe.lstrip("/")
     return f"{p}/{r}" if p and p != "." else r
 
 
@@ -168,14 +191,15 @@ def _apply_segments_and_pi(
     cum, svids, smeta, stools, sgoals, sfatals = float(pdur), [], [], [], [], []
     for seg in segs:
         sid = str(seg.get("segment_run_id") or "").strip()
-        rp = str(seg.get("rel_prefix") or (f"segments/{sid}" if sid else "")).strip("/")
+        raw_rp = str(seg.get("rel_prefix") or (f"segments/{sid}" if sid else "")).strip("/")
+        rp = normalize_run_relative_path(raw_rp, run_dir) if raw_rp else None
         if not sid or not rp or not (sdir := run_dir / rp).is_dir():
             continue
         sidx, slbl = int(seg.get("segment_index") or (len(smeta) + 2)), mask_secrets(str(seg.get("segment_label") or f"续段 {int(seg.get('segment_index') or (len(smeta) + 2))}").strip())
         soff = int(seg.get("stage_offset") or max((int(s["index"]) for s in stages), default=0))
         sd = build_unified_report_data(sdir, asset_prefix=_url(ap, rp) or rp, include_segments=False)
         sm, sst = sd["meta"], sd["stages"]
-        vrel = str(seg.get("video_path") or f"{rp}/recording.mp4").strip()
+        vrel = normalize_run_relative_path(str(seg.get("video_path") or f"{rp}/recording.mp4").strip(), run_dir)
         hvid = bool(vrel and (run_dir / vrel).is_file())
         base_dur = float((_probe_video_duration_ms(run_dir / vrel) if hvid else None) or seg.get("video_duration_ms") or sm.get("duration_ms") or 1000.0)
         sdur = max(base_dur, max((float(c.get("video_end_ms") or 0.0) for c in sst), default=0.0) + (200.0 if sst else 0.0))
@@ -228,7 +252,7 @@ def _apply_segments_and_pi(
         disp, pcls = str(pst.get("disposition") or pst.get("verdict") or "").lower(), pi_stage_outcome_class(pst)
         fp_ok, is_inc, rt_id = pcls == "pass", pcls == "inconclusive", str(pst.get("retry_run_id") or "").strip() or None
         rt_b = pi_rets.get(rt_id) if rt_id else None
-        rt_vr = str(pst.get("retry_video_path") or (rt_b or {}).get("video_path") or "").strip() or None
+        rt_vr = normalize_run_relative_path(str(pst.get("retry_video_path") or (rt_b or {}).get("video_path") or "").strip(), run_dir)
         rt_vu = _url(ap, rt_vr) if rt_vr and (run_dir / rt_vr).is_file() else None
         ev_u = [{"rel": f, "url": _url(ap, f)} for f in (pst.get("evidence_frames") or ()) if isinstance(f, str) and f.strip()]
         iok, iinc, ilbl, isum, irv = bool(st["ok"]), bool(st.get("inconclusive")), str(st["status_label"] or ("通过" if st["ok"] else "失败")), str(st["summary"] or ""), str(st.get("review_reason") or "").strip()
@@ -326,7 +350,7 @@ def build_unified_report_data(run_dir: Path, *, title: str | None = None, asset_
             rp = json.loads(pf.read_text(encoding="utf-8", errors="replace"))
             prompts = [{"name": mask_secrets(str(p.get("name") or p.get("role") or "Prompt")), "content": mask_secrets(str(p.get("content") or p.get("text") or ""))} for p in rp if isinstance(p, dict)] if isinstance(rp, list) else ([{"name": mask_secrets(str(k)), "content": mask_secrets(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, indent=2))} for k, v in rp.items()] if isinstance(rp, dict) else [])
 
-    sm, vrel = (r_sum.get("meta") if isinstance(r_sum.get("meta"), dict) else {}), str(r_sum.get("recording_path") or "recording.mp4")
+    sm, vrel = (r_sum.get("meta") if isinstance(r_sum.get("meta"), dict) else {}), normalize_run_relative_path(str(r_sum.get("recording_path") or "recording.mp4"), run_dir)
     hvid = bool(vrel and (run_dir / vrel).is_file())
     dur = _probe_video_duration_ms(run_dir / vrel) if hvid else None
     max_vms = max((float(ev[k]) for ev in evs for k in ("video_time_ms", "video_end_ms") if isinstance(ev.get(k), int | float)), default=0.0)
@@ -444,7 +468,7 @@ def build_unified_report_data(run_dir: Path, *, title: str | None = None, asset_
     dur, pi_smap = max(dur, cum), pi_review_stage_map(pi)
     v_srcs = [*([{"id": "primary", "label": "第 1 段 · 主录屏" if svids else "初次录屏", "url": _url(asset_prefix, vrel), "duration_ms": _f1(pdur), "timeline_offset_ms": 0.0, "stage_indices": [int(s["index"]) for s in stages_out if int(s.get("segment_index") or 1) == 1], "is_segment": bool(svids)}] if hvid else []), *svids]
     for rt in (pi or {}).get("retries") or ():
-        if isinstance(rt, dict) and (rid := str(rt.get("retry_run_id") or "")) and (vp := str(rt.get("video_path") or "").strip()) and (run_dir / vp).is_file():
+        if isinstance(rt, dict) and (rid := str(rt.get("retry_run_id") or "")) and (vp := normalize_run_relative_path(str(rt.get("video_path") or "").strip(), run_dir)) and (run_dir / vp).is_file():
             rl = "、".join(f"S{i}" for i in (rt.get("stage_indices") or ()))
             v_srcs.append({"id": rid, "label": f"{rl} 补跑录屏" if rl else "补跑录屏", "url": _url(asset_prefix, vp), "duration_ms": _f1(_probe_video_duration_ms(run_dir / vp) or rt.get("video_duration_ms") or 1000.0), "stage_indices": list(rt.get("stage_indices") or []), "is_retry": True})
 
@@ -519,7 +543,7 @@ def _load_report_viewer_assets() -> tuple[str, str]:
 
 
 _SHELL_HTML = (
-    '<!DOCTYPE html>\n<html lang="zh-CN" data-theme="light">\n<head>\n<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
+    '<!DOCTYPE html>\n<html lang="__HTML_LANG__" data-theme="light">\n<head>\n<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
     '<meta name="anyscreendive-agent-entry" content="./agent-manifest.json" /><meta name="anyscreendive-agent-digest" content="./digest.txt" />\n'
     '<link rel="alternate" type="application/json" title="Agent Manifest" href="./agent-manifest.json" /><link rel="alternate" type="text/plain" title="Agent Digest" href="./digest.txt" />'
     '<link rel="alternate" type="application/json" title="Run Summary" href="./summary.json" /><link rel="alternate" type="application/json" title="Run Card" href="./run-card.json" />'
@@ -542,8 +566,8 @@ _SHELL_HTML = (
     '<div class="pin-popover hidden" id="pinPopover"></div><div class="cluster-menu hidden" id="clusterMenu"></div><dialog class="lightbox" id="lightbox"></dialog><dialog class="modal-scrim" id="metaModal"></dialog>\n'
     '__VIDEO_PRELOAD_SLOT__<div id="forensicsStore" class="hidden">__FORENSICS_HTML__</div>\n'
     '<script id="anyscreendive-report-data" type="application/json">__REPORT_JSON__</script>\n'
-    "<script>window.__SKYDIVE_REPORT_DATA__ = JSON.parse(document.getElementById('anyscreendive-report-data').textContent || '{}');</script>\n"
-    '__STRONG_REVIEW_INLINE__<script>__VIEWER_JS__</script>\n</body>\n</html>\n'
+    "<script data-asd-viewer=\"1\">window.__SKYDIVE_REPORT_DATA__ = JSON.parse(document.getElementById('anyscreendive-report-data').textContent || '{}');</script>\n"
+    '__STRONG_REVIEW_INLINE__<script data-asd-viewer="1">__VIEWER_JS__</script>\n</body>\n</html>\n'
 )
 _FALLBACK_CSS = (
     ":root{color-scheme:light;--bg:#f3f4f7;--surface:#fff;--border:rgba(0,0,0,.09);--text:#1c1c1e;--accent:#0071e3;--pass-fg:#15803d;--pass-bg:rgba(22,163,74,.1);--fail-fg:#be123c;--fail-bg:rgba(225,29,72,.08);--warn-fg:#b45309;--warn-bg:rgba(217,119,6,.1)}\n"
@@ -609,31 +633,38 @@ _FALLBACK_JS = r"""(function () {
 
 
 def render_unified_html_report(run_dir: Path | str, *, title: str | None = None, asset_prefix: str = ".") -> str:
+    from skydive_ext.engine.credentials import has_cjk
     from skydive_ext.engine.cross_stage_ledger import render_ledger_html
 
     run_path = Path(run_dir)
     data = build_unified_report_data(run_path, title=title, asset_prefix=asset_prefix)
     forensics = "".join(f'<div data-forensics-stage="{int(s["index"])}">{b}</div>' for s in data["stages"] if (b := s.pop("_forensics_html", "")))
-    vid_slot = f'<div class="hidden"><video id="run-video" preload="metadata" playsinline muted src="{html.escape(str(data["meta"]["video_url"]), quote=True)}"></video></div>' if (data["meta"]["has_video"] and data["meta"]["video_url"]) else ""
+    vid_url = _safe_href(data["meta"]["video_url"])
+    vid_slot = f'<div class="hidden"><video id="run-video" preload="metadata" playsinline muted src="{html.escape(vid_url, quote=True)}"></video></div>' if (data["meta"]["has_video"] and vid_url) else ""
     vcls, vtxt = format_report_verdict_pill(data["meta"])
     sr = data.get("strong_review")
-    sr_json = json.dumps(sr, ensure_ascii=False).replace("</", "<\\/") if isinstance(sr, dict) and sr else ""
-    sr_js = f"<script>window.__STRONG_REVIEW__ = {sr_json};</script>" if sr_json else ""
-    sr_script = '<script src="./strong-review.js"></script>' if ((run_path / "strong-review.js").is_file() or bool(sr)) else ""
-    sr_block = f"{sr_js}{sr_script}\n" if (sr_js or sr_script) else ""
+    sr_json = _safe_embed_json(sr) if isinstance(sr, dict) and sr else ""
+    sr_block = f'<script data-asd-viewer="1">window.__STRONG_REVIEW__ = {sr_json};</script>\n' if sr_json else ""
     alt_links = (
         ('<link rel="alternate" type="application/json" title="Pi Review" href="./pi-review.json" />' if (run_path / "pi-review.json").is_file() else "")
         + ('<link rel="alternate" type="application/json" title="Strong Review" href="./strong-review.json" />' if (run_path / "strong-review.json").is_file() else "")
     )
+    html_lang = "zh-CN" if has_cjk(str(data["meta"].get("goal") or data["meta"].get("title") or "")) else "en"
     vcss, vjs = _load_report_viewer_assets()
-    return (
-        _SHELL_HTML.replace("__PAGE_TITLE__", html.escape(f"{data['meta']['title']} · Skydive Report", quote=True))
-        .replace("__OPTIONAL_ALT_LINKS__", alt_links)
-        .replace("__VIEWER_CSS__", vcss).replace("__PLATFORM__", html.escape(str(data["meta"]["platform"] or "unknown"), quote=True))
-        .replace("__OUTCOME__", html.escape(str(data["meta"].get("outcome") or "fail"), quote=True))
-        .replace("__VERDICT_CLS__", vcls).replace("__VERDICT_TEXT__", html.escape(vtxt, quote=True))
-        .replace("__VIDEO_PRELOAD_SLOT__", vid_slot).replace("__FORENSICS_HTML__", forensics)
-        .replace("__LEDGER_HTML__", render_ledger_html(data["meta"].get("cross_stage_ledger") or [], asset_prefix=asset_prefix))
-        .replace("__REPORT_JSON__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
-        .replace("__STRONG_REVIEW_INLINE__", sr_block).replace("__VIEWER_JS__", vjs)
-    )
+    tokens = {
+        "__HTML_LANG__": html_lang,
+        "__PAGE_TITLE__": html.escape(f"{data['meta']['title']} · Skydive Report", quote=True),
+        "__OPTIONAL_ALT_LINKS__": alt_links,
+        "__VIEWER_CSS__": vcss,
+        "__PLATFORM__": html.escape(str(data["meta"]["platform"] or "unknown"), quote=True),
+        "__OUTCOME__": html.escape(str(data["meta"].get("outcome") or "fail"), quote=True),
+        "__VERDICT_CLS__": vcls,
+        "__VERDICT_TEXT__": html.escape(vtxt, quote=True),
+        "__VIDEO_PRELOAD_SLOT__": vid_slot,
+        "__FORENSICS_HTML__": forensics,
+        "__LEDGER_HTML__": render_ledger_html(data["meta"].get("cross_stage_ledger") or [], asset_prefix=asset_prefix),
+        "__REPORT_JSON__": _safe_embed_json(data),
+        "__STRONG_REVIEW_INLINE__": sr_block,
+        "__VIEWER_JS__": vjs,
+    }
+    return re.sub(r"__[A-Z0-9_]+__", lambda m: tokens.get(m.group(0), m.group(0)), _SHELL_HTML)

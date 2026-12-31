@@ -32,7 +32,7 @@ const labelOf=(n,w=false)=>{
   return l&&l!==n?clean(l.innerText||l.textContent||''):'';
 };
 const isDis=(n)=>Boolean(n&&n.nodeType===1&&(n.disabled===true||n.getAttribute('aria-disabled')==='true'));
-const isVis=(n,c)=>{if(!n||n.nodeType!==1)return false;const s=c||getComputedStyle(n);return s.visibility!=='hidden'&&s.display!=='none'&&parseFloat(s.opacity||'1')>0.05;};
+const isVis=(n,c,w)=>{if(!n||n.nodeType!==1)return false;const s=c||(w||window).getComputedStyle(n);return s.visibility!=='hidden'&&s.display!=='none'&&parseFloat(s.opacity||'1')>0.05;};
 const inV=(r)=>r&&r.right>=0&&r.bottom>=0&&r.left<=innerWidth&&r.top<=innerHeight;
 const hasTip=(n)=>Boolean(n.hasAttribute('aria-describedby')||n.hasAttribute('aria-haspopup')||clean(n.getAttribute('title')||''));
 const svgPrimitives = new Set(['PATH','G','CIRCLE','ELLIPSE','RECT','LINE','POLYLINE','POLYGON','USE','DEFS','SYMBOL','TSPAN']);
@@ -45,17 +45,17 @@ const chkOf=(n)=>{
   if(['checkbox','radio','switch'].includes(roleOf(n))){const a=n.getAttribute('aria-checked');return a==='true'?true:(a==='false'?false:null);}
   return null;
 };
-const isCompactIcon=(n,r,c)=>{
+const isCompactIcon=(n,r,c,w)=>{
   if(!n||n.nodeType!==1||!r||r.width<6||r.height<6||r.width>48||r.height>48)return false;
   if(['SVG','I','IMG'].includes(tagUp(n))||roleOf(n)==='img'||hasTip(n))return true;
-  const s=c||getComputedStyle(n);
+  const s=c||(w||window).getComputedStyle(n);
   return s.cursor==='help'||(s.cursor==='pointer'&&Boolean(clean(n.getAttribute('aria-label')||'')||n.querySelector('svg')));
 };
-const isInteractive=(n)=>{
+const isInteractive=(n,w)=>{
   if(!n||n.nodeType!==1)return false;
   const t=tagUp(n),r=roleOf(n),rect=n.getBoundingClientRect();
-  if(['INPUT','BUTTON','A','SELECT','TEXTAREA','LABEL'].includes(t)||interactiveRoles.has(r)||isCompactIcon(n,rect,null))return true;
-  const cur=getComputedStyle(n).cursor; return rect.width<=80&&rect.height<=80&&(cur==='pointer'||cur==='help');
+  if(['INPUT','BUTTON','A','SELECT','TEXTAREA','LABEL'].includes(t)||interactiveRoles.has(r)||isCompactIcon(n,rect,null,w))return true;
+  const cur=(w||window).getComputedStyle(n).cursor; return rect.width<=80&&rect.height<=80&&(cur==='pointer'||cur==='help');
 };
 const dedup=(m,cx,cy,cell,it,bet)=>{const k=\`\${Math.round(cx/cell)},\${Math.round(cy/cell)}\`,p=m.get(k);if(!p||bet(it,p))m.set(k,it);};
 `;
@@ -78,22 +78,49 @@ const scaleX = ${opts.scaleX.toFixed(6)}, scaleY = ${opts.scaleY.toFixed(6)}, ca
 ${DOM_LIB_JS}
 const seen=new Map();
 const LOCATE_SEL='button,a,input,select,textarea,td,th,li,label,option,span,div,strong,b,em,small,code,p,h1,h2,h3,h4,h5,h6,footer,mark,summary,[role],svg,i,img,[aria-describedby],[aria-haspopup],[title]';
-for(const n of document.querySelectorAll(LOCATE_SEL)){
-  if(!n||n.nodeType!==1)continue;
-  const nt=tagUp(n),it=String(n.getAttribute('type')||'').toLowerCase(),isToggleInput=nt==='INPUT'&&(it==='checkbox'||it==='radio');
-  let gn=n,cs=getComputedStyle(n); if(cs.visibility==='hidden'||cs.display==='none')continue;
-  if(parseFloat(cs.opacity||'1')<=0.05){const w=isToggleInput&&hasXY&&!query?((n.closest&&n.closest('label'))||n.parentElement):null;if(!w||!isVis(w))continue;gn=w;}
-  const r=gn.getBoundingClientRect(); if(r.width<6||r.height<6||!inV(r)||(r.width>640&&r.height>260))continue;
-  let lbl=labelOf(n,true); const cs0=chkOf(n),inter=isInteractive(n);
-  if(!lbl){if(!(hasXY&&!query&&inter))continue;const bt=nt.toLowerCase();lbl=isToggleInput?\`\${bt}[\${it}]:\${cs0?'checked':'unchecked'}\`:cs0!==null?\`\${bt}:\${cs0?'checked':'unchecked'}\`:(['svg','i','img'].includes(bt)||roleOf(n)==='img')?\`<\${bt}>(icon)\`:\`<\${bt}>(interactive)\`;}
-  const low=lbl.toLowerCase(); let ex=false;
-  if(query){if(low===query)ex=true;else if(!low.includes(query))continue;if(lbl.length>Math.max(80,query.length*4))continue;}else if(lbl.length>40)continue;
-  if(n.children&&Array.from(n.children).some((ch)=>{if(!ch.matches||!ch.matches(LOCATE_SEL))return false;const t=labelOf(ch,true);if(!t)return false;if(!query)return t!==lbl;const cr=ch.getBoundingClientRect();return t.toLowerCase().includes(query)&&t.length<=lbl.length&&cr.width>=6&&cr.height>=6;}))continue;
-  let ic=cs0; if(ic===null&&query&&n.closest){const l=nt==='LABEL'?n:n.closest('label');if(l)ic=chkOf(l.querySelector(TOGGLE_SEL));}
-  const cx=r.left+r.width/2,cy=r.top+r.height/2,d=hasXY?Math.hypot(cx-qx,cy-qy):0; if(hasXY&&d>rad)continue;
-  const e={text:lbl.slice(0,48),tag:tagRole(n),cx:Math.round(cx*scaleX),cy:Math.round(cy*scaleY),w:Math.round(r.width*scaleX),h:Math.round(r.height*scaleY),disabled:isDis(n),rank:ex?0:1,dist:d,area:r.width*r.height};
-  if(ic!==null)e.checked=ic; dedup(seen,cx,cy,10,e,(a,b)=>a.rank<b.rank||(a.rank===b.rank&&a.area<b.area));
-}
+const visit=(n,ox,oy,win)=>{
+  if(!n||n.nodeType!==1)return;
+  if(n.hasAttribute('inert')||n.getAttribute('aria-hidden')==='true')return;
+  const cs=win.getComputedStyle(n);
+  if(cs.visibility==='hidden'||cs.display==='none')return;
+  if(n.matches&&n.matches(LOCATE_SEL)){
+    const nt=tagUp(n),it=String(n.getAttribute('type')||'').toLowerCase(),isToggleInput=nt==='INPUT'&&(it==='checkbox'||it==='radio');
+    let gn=n;
+    let skip=false;
+    if(parseFloat(cs.opacity||'1')<=0.05){
+      const w=isToggleInput&&hasXY&&!query?((n.closest&&n.closest('label'))||n.parentElement):null;
+      if(!w||!isVis(w,null,win))skip=true;
+      else gn=w;
+    }
+    if(!skip){
+      const rawR=gn.getBoundingClientRect();
+      const r={left:rawR.left+ox,top:rawR.top+oy,right:rawR.right+ox,bottom:rawR.bottom+oy,width:rawR.width,height:rawR.height};
+      if(r.width>=6&&r.height>=6&&inV(r)&&!(r.width>640&&r.height>260)){
+        let lbl=labelOf(n,true); const cs0=chkOf(n),inter=isInteractive(n,win);
+        if(!lbl&&hasXY&&!query&&inter){const bt=nt.toLowerCase();lbl=isToggleInput?\`\${bt}[\${it}]:\${cs0?'checked':'unchecked'}\`:cs0!==null?\`\${bt}:\${cs0?'checked':'unchecked'}\`:(['svg','i','img'].includes(bt)||roleOf(n)==='img')?\`<\${bt}>(icon)\`:\`<\${bt}>(interactive)\`;}
+        if(lbl){
+          const low=lbl.toLowerCase(); let ex=false;
+          const okLen=query?(low===query?(ex=true,true):low.includes(query))&&lbl.length<=Math.max(80,query.length*4):lbl.length<=40;
+          const childMatch=okLen&&n.children&&Array.from(n.children).some((ch)=>{if(ch.hasAttribute('inert')||ch.getAttribute('aria-hidden')==='true'||!ch.matches||!ch.matches(LOCATE_SEL))return false;const t=labelOf(ch,true);if(!t)return false;if(!query)return t!==lbl;const cr=ch.getBoundingClientRect();return t.toLowerCase().includes(query)&&t.length<=lbl.length&&cr.width>=6&&cr.height>=6;});
+          if(okLen&&!childMatch){
+            let ic=cs0; if(ic===null&&query&&n.closest){const l=nt==='LABEL'?n:n.closest('label');if(l)ic=chkOf(l.querySelector(TOGGLE_SEL));}
+            const cx=r.left+r.width/2,cy=r.top+r.height/2,d=hasXY?Math.hypot(cx-qx,cy-qy):0;
+            if(!hasXY||d<=rad){
+              const e={text:lbl.slice(0,48),tag:tagRole(n),cx:Math.round(cx*scaleX),cy:Math.round(cy*scaleY),w:Math.round(r.width*scaleX),h:Math.round(r.height*scaleY),disabled:isDis(n),rank:ex?0:1,dist:d,area:r.width*r.height};
+              if(ic!==null)e.checked=ic; dedup(seen,cx,cy,10,e,(a,b)=>a.rank<b.rank||(a.rank===b.rank&&a.area<b.area));
+            }
+          }
+        }
+      }
+    }
+  }
+  if(n.shadowRoot&&n.shadowRoot.children){for(const ch of n.shadowRoot.children)visit(ch,ox,oy,win);}
+  if(tagUp(n)==='IFRAME'){
+    try{const fd=n.contentDocument,fw=n.contentWindow;if(fd&&fw&&fd.body){const fr=n.getBoundingClientRect();visit(fd.body,ox+fr.left+(n.clientLeft||0),oy+fr.top+(n.clientTop||0),fw);}}catch{}
+  }
+  if(n.children){for(const ch of n.children)visit(ch,ox,oy,win);}
+};
+if(document.body||document.documentElement)visit(document.body||document.documentElement,0,0,window);
 return Array.from(seen.values()).sort((a,b)=>(a.rank-b.rank)||(hasXY?a.dist-b.dist:((Math.round(a.cy/16)-Math.round(b.cy/16))||(a.cx-b.cx)))).slice(0,cap).map(({rank,dist,area,...rest})=>rest);
 })()`;
 }

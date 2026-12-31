@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sydeEvans/AnyScreenDive.git",
+    "directory": "plugins/chrome-cdp"
+  },
   "description": "Official AnyScreenDive OSP v1 in-process Chrome/Chromium/Edge CDP device plugin",
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",

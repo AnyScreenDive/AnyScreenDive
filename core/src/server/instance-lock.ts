@@ -1,4 +1,5 @@
 import { mkdir, open, readFile, rm, stat } from "node:fs/promises";
+import net from "node:net";
 import path from "node:path";
 import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 import { probeProcessStartToken } from "./child-registry.ts";
@@ -21,6 +22,42 @@ export type AcquireCoreLockResult =
   | { readonly ok: false; readonly reason: "held" | "unknown_owner"; readonly owner?: CoreLockMetadata };
 
 const MALFORMED_STALE_MS = 5_000;
+
+function isLoopbackPortAlive(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    const done = (alive: boolean) => {
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(alive);
+    };
+    socket.setTimeout(250, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+async function isUnknownTokenOwnerStale(lockPath: string, ownerPid: number): Promise<boolean> {
+  const controlPath = path.join(path.dirname(lockPath), "app-control.json");
+  try {
+    const raw = await readFile(controlPath, "utf8");
+    const parsed = JSON.parse(raw) as { pid?: unknown; port?: unknown };
+    if (
+      parsed.pid === ownerPid &&
+      typeof parsed.port === "number" &&
+      Number.isInteger(parsed.port) &&
+      parsed.port > 0 &&
+      parsed.port <= 65535
+    ) {
+      if (await isLoopbackPortAlive(parsed.port)) return false;
+      const lockStat = await stat(lockPath).catch(() => null);
+      return lockStat !== null && Date.now() - lockStat.mtimeMs >= MALFORMED_STALE_MS;
+    }
+  } catch {
+    // Missing or malformed app-control.json: stay conservative.
+  }
+  return false;
+}
 
 async function readLockMetadata(
   lockPath: string,
@@ -144,6 +181,10 @@ export async function acquireCoreLock(
     }
     if (ownerProbe.startToken !== cur.meta.startToken && cur.meta.startToken !== "unknown") {
       // PID was reused after the previous Core died.
+      await rm(lockPath, { force: true }).catch(() => {});
+      continue;
+    }
+    if (cur.meta.startToken === "unknown" && (await isUnknownTokenOwnerStale(lockPath, cur.meta.pid))) {
       await rm(lockPath, { force: true }).catch(() => {});
       continue;
     }

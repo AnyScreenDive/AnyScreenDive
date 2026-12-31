@@ -11,6 +11,13 @@ from typing import Any, Protocol, runtime_checkable
 __all__ = ["__version__", "install_lightweight_audio_shim"]
 __version__ = "0.1.0"
 
+_UPSTREAM_SRC = Path(__file__).resolve().parents[1] / "upstream" / "src"
+if _UPSTREAM_SRC.is_dir() and str(_UPSTREAM_SRC) not in sys.path:
+    try:
+        import skydive_agent  # noqa: F401
+    except ImportError:
+        sys.path.insert(0, str(_UPSTREAM_SRC))
+
 
 def install_lightweight_audio_shim() -> None:
     """Prevent upstream `skydive_agent.audio.__init__` from eagerly importing numpy/starlette."""

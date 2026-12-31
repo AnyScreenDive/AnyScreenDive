@@ -27,6 +27,11 @@ describe("chrome-cdp live headless integration", async () => {
         res.end("<html><body><h1>Page Two</h1><button id='b2'>Second</button></body></html>");
         return;
       }
+      if (req.url === "/frame") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html><body style='margin:0'><button style='position:fixed;left:10px;top:10px;width:120px;height:30px'>FrameBtn</button></body></html>");
+        return;
+      }
       res.writeHead(200, { "content-type": "text/html" });
       res.end(
         `<!doctype html><html><body>
@@ -34,8 +39,15 @@ describe("chrome-cdp live headless integration", async () => {
           <input id="inp" style="position:fixed;left:40px;top:100px;width:180px;height:32px" />
           <p style="position:fixed;left:40px;top:150px">Order <strong>PAY-42</strong> ready</p>
           <h2 style="position:fixed;left:40px;top:200px">Summary Title</h2>
+          <div id="shadow-host" style="position:fixed;left:40px;top:250px"></div>
+          <button inert style="position:fixed;left:40px;top:310px">InertBtn</button>
+          <button aria-hidden="true" style="position:fixed;left:40px;top:350px">HiddenBtn</button>
+          <iframe id="sub" src="/frame" style="position:fixed;left:300px;top:250px;width:200px;height:80px;border:0"></iframe>
           <div id="out"></div>
           <script>
+            const host = document.getElementById('shadow-host');
+            const sr = host.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<button style="width:120px;height:32px">ShadowBtn</button>';
             document.getElementById('go').onclick = async () => {
               const r = await fetch('/api/mock').then(x => x.json());
               const r2 = await fetch('/api/real').then(x => x.json());
@@ -113,6 +125,21 @@ describe("chrome-cdp live headless integration", async () => {
       const h2Res = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "Summary Title" } });
       const h2Els = h2Res.data?.elements as Array<{ tag: string }>;
       assert.equal(h2Els[0]?.tag, "h2");
+      const shadowRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "ShadowBtn" } });
+      const shadowEls = (shadowRes.data?.elements ?? []) as Array<{ text: string }>;
+      assert.equal(shadowEls[0]?.text, "ShadowBtn");
+      const frameRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "FrameBtn" } });
+      const frameEls = (frameRes.data?.elements ?? []) as Array<{ text: string; cx: number; cy: number }>;
+      assert.equal(frameEls[0]?.text, "FrameBtn");
+      assert.ok(frameEls[0]!.cx >= 310 && frameEls[0]!.cy >= 260, `Expected offset iframe coords, got ${frameEls[0]!.cx},${frameEls[0]!.cy}`);
+      const inertRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "InertBtn" } });
+      assert.equal(((inertRes.data?.elements ?? []) as unknown[]).length, 0);
+      const hiddenRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "HiddenBtn" } });
+      assert.equal(((hiddenRes.data?.elements ?? []) as unknown[]).length, 0);
+      if (process.platform !== "win32") {
+        const st = await fs.stat(path.join(tmpDir, "instances", device.id, "user-data"));
+        assert.equal(st.mode & 0o777, 0o700);
+      }
 
       const shot = await plugin.screenshot(device.id);
       assert.equal(shot.ok, true);
@@ -132,6 +159,18 @@ describe("chrome-cdp live headless integration", async () => {
         () => plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/page2` }, expectedGeneration: parseGenerationId(999) }),
         (err: unknown) => err instanceof OspPluginError && err.status === 409 && err.errorCode === "STALE_TARGET_GENERATION",
       );
+      await assert.rejects(
+        () => plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/page2` }, generation: parseGenerationId(999) }),
+        (err: unknown) => err instanceof OspPluginError && err.status === 409 && err.errorCode === "STALE_TARGET_GENERATION",
+      );
+      assert.equal((await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: "javascript:alert(1)" } })).ok, false);
+      assert.equal((await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: "file:///etc/passwd" } })).ok, false);
+      // Pre-aborted openStream must close sink with 1001 and reject.
+      let preAbortCode = 0;
+      await assert.rejects(
+        () => plugin.openStream(device.id, { sendBinary() {}, sendJson() {}, close(code) { preAbortCode = code ?? 0; } }, { signal: AbortSignal.abort() }),
+      );
+      assert.equal(preAbortCode, 1001);
 
       // Pre-aborted signal must fail without dispatching.
       const aborted = AbortSignal.abort();

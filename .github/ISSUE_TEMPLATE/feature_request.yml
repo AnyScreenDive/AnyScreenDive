@@ -1,0 +1,18 @@
+name: Feature Request
+description: Propose a new OSP v1 capability, plugin, or workbench improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Keep device extensions within OSP v1 primitives whenever possible.
+    validations:
+      required: true

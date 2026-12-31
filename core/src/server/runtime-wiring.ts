@@ -102,6 +102,7 @@ export class CoreRuntime implements AsyncDisposable {
       builtInPluginsDir: opts.builtInPluginsDir,
       logger: this.logger,
       getAllowedRemoteHosts: () => this.allowedRemoteHosts,
+      getCorePort: () => opts.getPort(),
       hasActiveDevice: (pluginId, deviceId) => {
         const act = this.getDeviceActivity(pluginId, deviceId);
         return act.viewers > 0 || act.tasks > 0 || act.activeSessions > 0;
@@ -143,9 +144,10 @@ export class CoreRuntime implements AsyncDisposable {
     });
     this.streamHub = new DeviceStreamHub(this.pluginRegistry);
 
-    this.unsubscribeHostEvents = this.hostEvents.subscribe(async (ev) => {
-      await this.triggerHostResume(ev.reason);
-    });
+    const hostEventsHandler = async (ev: { reason: "wake" | "network_shift"; jumpMs?: number }) => {
+      await this.triggerHostResume(ev.reason, ev.jumpMs);
+    };
+    this.unsubscribeHostEvents = this.hostEvents.subscribe(hostEventsHandler);
 
     opts.wsHub.setHandlers({
       onStreamConnection: (ws, pluginId, deviceId) => {
@@ -159,6 +161,16 @@ export class CoreRuntime implements AsyncDisposable {
           if (!leaseAcquired || released) return;
           released = true;
           void this.pluginRegistry.getPlugin(pId)?.releaseActiveLease(dId).catch(() => {});
+        };
+        const safeDetachOnError = () => {
+          wsClosed = true;
+          releaseStreamLease();
+          void detach?.();
+          try {
+            if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.terminate();
+          } catch {
+            // Ignore teardown errors on half-open sockets.
+          }
         };
         void (async () => {
           const driver = this.pluginRegistry.getPlugin(pId);
@@ -177,13 +189,27 @@ export class CoreRuntime implements AsyncDisposable {
               return ws.bufferedAmount;
             },
             sendBinary: (data) => {
-              if (ws.readyState === ws.OPEN) ws.send(data, { binary: true });
+              if (ws.readyState !== ws.OPEN) return;
+              try {
+                ws.send(data, { binary: true });
+              } catch {
+                safeDetachOnError();
+              }
             },
             sendJson: (payload) => {
-              if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(payload));
+              if (ws.readyState !== ws.OPEN) return;
+              try {
+                ws.send(JSON.stringify(payload));
+              } catch {
+                safeDetachOnError();
+              }
             },
             close: (code, reason) => {
-              if (ws.readyState === ws.OPEN) ws.close(code, reason);
+              try {
+                if (ws.readyState === ws.OPEN) ws.close(code, reason);
+              } catch {
+                safeDetachOnError();
+              }
             },
           });
           if (wsClosed) {
@@ -283,8 +309,14 @@ export class CoreRuntime implements AsyncDisposable {
     };
   }
 
-  async triggerHostResume(reason: "wake" | "network_shift"): Promise<void> {
+  async triggerHostResume(reason: "wake" | "network_shift", jumpMs?: number): Promise<void> {
     this.logger.info(`Host event '${reason}' detected — reconciling plugins and streams`);
+    this.opts.wsHub.broadcastControl({
+      type: "host_wake_jump",
+      reason,
+      ...(jumpMs !== undefined ? { jumpMs } : {}),
+      detectedAt: toIsoTimestampUtc(Date.now()),
+    });
     await this.pluginRegistry.notifyHostResume({ reason });
     await this.streamHub.resetChannels(
       reason === "network_shift" ? { onlyNonLoopback: true } : undefined,
@@ -398,15 +430,10 @@ export class CoreRuntime implements AsyncDisposable {
       onVisualCue: (pluginId, deviceId, cue) => this.streamHub.broadcastJson(pluginId, deviceId, cue),
       onTurnLease: async (pluginId, deviceId) => {
         const driver = this.pluginRegistry.getPlugin(pluginId);
-        if (!driver) return async () => {};
-        try {
-          await driver.ensureLease(deviceId, { source: "turn" });
-        } catch (err) {
-          this.logger.warn(
-            `Turn lease acquire failed for ${pluginId}/${deviceId}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-          return async () => {};
+        if (!driver) {
+          throw new Error(`Plugin '${pluginId}' is not registered`);
         }
+        await driver.ensureLease(deviceId, { source: "turn" });
         let released = false;
         return async () => {
           if (released) return;

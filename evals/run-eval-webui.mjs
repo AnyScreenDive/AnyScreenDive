@@ -18,6 +18,7 @@ import {
   inspectPiSession,
   inspectSkydiveRun,
   loadSuite,
+  resolveCoreToken,
   resolveDefaultDataDir,
   scoreCaseResult,
   substituteVars,
@@ -291,7 +292,7 @@ async function runWebUiSuite(suiteId, args) {
 
   const ctx = {
     coreUrl: args.coreUrl,
-    token: args.token,
+    token: resolveCoreToken(args.coreUrl, args.token, dataDir),
     pluginId: suite.pluginId,
     deviceId: args.deviceId,
     dataDir,

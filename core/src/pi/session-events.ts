@@ -76,6 +76,7 @@ export function extractThinkingFromMessage(msg: unknown): string {
 function freshTurnState() {
   return {
     text: "",
+    toolTextCursor: 0,
     thinking: "",
     error: null as string | null,
     hasRunCard: false,
@@ -89,6 +90,20 @@ function freshTurnState() {
     gallery: [] as GalleryItem[],
     toolStarts: new Map<string, number>(),
     activeTools: new Map<string, string>(),
+  };
+}
+
+function accumulateTokenUsage(prev: TokenUsage | null, next: TokenUsage): TokenUsage {
+  if (!prev) return { ...next };
+  const sum = (a: number | null | undefined, b: number | null | undefined) =>
+    typeof a === "number" || typeof b === "number" ? (a ?? 0) + (b ?? 0) : undefined;
+  const input = sum(prev.input, next.input);
+  const output = sum(prev.output, next.output);
+  const cached = sum(prev.cached, next.cached);
+  return {
+    ...(input !== undefined ? { input } : {}),
+    ...(output !== undefined ? { output } : {}),
+    ...(cached !== undefined ? { cached } : {}),
   };
 }
 
@@ -201,7 +216,8 @@ export class TurnEventAccumulator {
     const turnDurationMs = Math.max(0, Math.round(Date.now() - this.state.startMs));
     const thinkingDurationMs = Math.round(this.state.totalThinkMs);
     const tokenUsage = this.state.usage ? { ...this.state.usage } : undefined;
-    const { text, thinking } = this.state;
+    const { text, thinking, toolTextCursor } = this.state;
+    const trailingText = toolTextCursor > 0 ? text.slice(toolTextCursor).trim() : text;
     const threadId = this.deps.getThreadId();
     const runId = this.runIdOf(tid);
 
@@ -230,7 +246,7 @@ export class TurnEventAccumulator {
       { snapshot: { turnPhase: errMsg ? "error" : "idle", ...metrics, activeToolName: null } },
       tid,
     );
-    this.emitTurnEvent({ type: "turn_end", text, thinking, ...metrics, ...(errMsg ? { error: String(errMsg) } : {}) }, tid);
+    this.emitTurnEvent({ type: "turn_end", text, trailingText, thinking, ...metrics, ...(errMsg ? { error: String(errMsg) } : {}) }, tid);
     this.emitTurnEvent({ type: "agent_end" }, tid);
     this.deps.onTurnFinalized();
   }
@@ -299,7 +315,7 @@ export class TurnEventAccumulator {
       const msg = asRec(ev.message);
       if (msg?.role === "assistant") {
         const usage = normalizeTokenUsage(msg.usage);
-        if (usage) this.state.usage = usage;
+        if (usage) this.state.usage = accumulateTokenUsage(this.state.usage, usage);
         if (!this.state.text) this.state.text = extractTextFromContent(msg.content);
         if (!this.state.thinking) this.state.thinking = extractThinkingFromMessage(msg);
         if (msg.stopReason === "error" && typeof msg.errorMessage === "string") {
@@ -314,6 +330,8 @@ export class TurnEventAccumulator {
       this.closeText();
       const toolCallId = String(ev.toolCallId ?? `tc-${Date.now()}`);
       const toolName = String(ev.toolName ?? "tool");
+      const precedingText = this.state.text.slice(this.state.toolTextCursor).trim();
+      this.state.toolTextCursor = this.state.text.length;
       this.state.toolStarts.set(toolCallId, Date.now());
       this.state.activeTools.set(toolCallId, toolName);
       this.emitAgUi(AGUI_EVENT_TYPES.STEP_STARTED, { stepName: toolName });
@@ -322,6 +340,7 @@ export class TurnEventAccumulator {
         toolCallName: toolName,
         category: classifyToolCategory(toolName),
         argsSummary: summarizeToolArgs(toolName, ev.args),
+        ...(precedingText ? { precedingText } : {}),
       });
       this.emitAgUi(AGUI_EVENT_TYPES.TOOL_CALL_ARGS, {
         toolCallId,

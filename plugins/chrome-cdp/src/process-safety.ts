@@ -277,13 +277,22 @@ export function buildManagedChromeLaunchArgs(opts: {
   viewportHeight: number;
   headless?: boolean;
   platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  logger?: { warn(msg: string): void };
   initialUrl?: string;
 }): string[] {
   const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const disableSandbox =
+    platform === "linux" &&
+    (process.geteuid?.() === 0 || env.ANYSCREENDIVE_CHROME_NO_SANDBOX === "1");
+  if (disableSandbox) {
+    opts.logger?.warn("Launching Chromium with --no-sandbox (running as root or ANYSCREENDIVE_CHROME_NO_SANDBOX=1)");
+  }
   return [
     ...(opts.headless !== false ? ["--headless=new"] : []),
     "--remote-debugging-port=0",
-    "--remote-allow-origins=*",
+    "--remote-debugging-address=127.0.0.1",
     `--user-data-dir=${opts.userDataDir}`,
     `--profile-directory=${opts.profileDirectory || "Default"}`,
     `--window-size=${opts.viewportWidth},${opts.viewportHeight}`,
@@ -295,7 +304,7 @@ export function buildManagedChromeLaunchArgs(opts: {
     "--disable-sync",
     "--disable-dev-shm-usage",
     `--proxy-bypass-list=${DEFAULT_PROXY_BYPASS}`,
-    ...(platform === "linux" ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
+    ...(disableSandbox ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
     opts.initialUrl || "about:blank",
   ];
 }

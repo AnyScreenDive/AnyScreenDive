@@ -10,6 +10,7 @@ import {
   stripInconclusiveSuffix, TICK_MODE_LABELS, TIER_LABELS,
 } from "../lib/runCardFormatters";
 import { formatElapsedSec, useLiveElapsedSec } from "../lib/timeFormat";
+import { safeChatUrl } from "../lib/safeUrl.ts";
 import { cx } from "../lib/ui";
 import { resolveRunVideoSources } from "../lib/videoSourceResolver";
 import { useHostTransport } from "../transport";
@@ -228,14 +229,13 @@ export const RunCard = memo(function RunCard({
   card, isTurnActive = false, isLatestRun = false, liveTailLines,
 }: { card: SwiftRunCard; isTurnActive?: boolean; isLatestRun?: boolean; liveTailLines?: readonly string[] }) {
   const transport = useHostTransport();
-  const [stepsExpanded, setStepsExpanded] = useState(!card.isTerminal);
+  const [stepsExpanded, setStepsExpanded] = useState(false);
   const [ticksExpanded, setTicksExpanded] = useState(false);
   const [startupVideoExpanded, setStartupVideoExpanded] = useState(false);
   const [externalSeek, setExternalSeek] = useState<ExternalSeekRequest | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const videoWrapRef = useRef<HTMLDivElement | null>(null);
   const seekSeqRef = useRef(0);
-  const prevTerminalRef = useRef(card.isTerminal);
   const lastTick = card.ticks[card.ticks.length - 1];
   const liveElapsedSec = useLiveElapsedSec(!card.isTerminal, card.startedAtMs);
   const activeStages = card.stages.filter((s) => !s.isSuperseded);
@@ -312,10 +312,6 @@ export const RunCard = memo(function RunCard({
     };
   }, []);
   useEffect(() => {
-    if (!prevTerminalRef.current && card.isTerminal) setStepsExpanded(false);
-    prevTerminalRef.current = card.isTerminal;
-  }, [card.isTerminal]);
-  useEffect(() => {
     setStartupVideoExpanded(false);
   }, [card.runId]);
 
@@ -365,10 +361,11 @@ export const RunCard = memo(function RunCard({
     : lastTick
       ? (lastTickDurationLabel ? chatPick(`Action ${lastTick.tick} · ${lastTickDurationLabel}`, `第 ${lastTick.tick} 次 · ${lastTickDurationLabel}`) : chatPick(`Action ${lastTick.tick}`, `第 ${lastTick.tick} 次`))
       : (liveElapsedSec !== null ? formatElapsedSec(liveElapsedSec) : null);
-  const reportUrl = transport.resolveMediaUrl(
-    card.runId ? `/api/v1/reports/${encodeURIComponent(card.runId)}/artifacts/report.html` : (card.reportURLString ?? ""),
-  );
-  const sharedUrl = card.sharedURLString?.trim() || "";
+  const reportPath = safeChatUrl(card.runId
+    ? `/api/v1/reports/${encodeURIComponent(card.runId)}/artifacts/report.html`
+    : card.reportURLString);
+  const reportUrl = reportPath && safeChatUrl(transport.resolveMediaUrl(reportPath));
+  const sharedUrl = safeChatUrl(card.sharedURLString);
   const compilingHeadline = formatCompilingHeadline(card.compilingMessage);
   const compilingDetail = formatCompilingDetail(card.compilingDetail);
   const effortBadge = formatEffortBadge(card.compilingReasoningEffort);
@@ -526,16 +523,16 @@ export const RunCard = memo(function RunCard({
         </div>
       )}
 
-      {card.isTerminal && !isSubRunLive && !isAwaiting && card.hasReportFile && card.reportURLString && (
+      {card.isTerminal && !isSubRunLive && !isAwaiting && card.hasReportFile && reportUrl && (
         <div className="run-card-actions border-t border-chat-border pt-[11px] flex flex-wrap gap-2">
           <button type="button" className="pill-btn" onClick={() => transport.shell.openReport({ runId: card.runId, url: reportUrl, runDirectoryPath: card.runDirectoryPath })}>
-            <Play size={12} fill="currentColor" aria-hidden="true" />View Report
+            <Play size={12} fill="currentColor" aria-hidden="true" />{chatPick("View Report", "查看报告")}
           </button>
           <button type="button" className="pill-btn" onClick={() => transport.shell.openExternal(reportUrl)}>
-            <Compass size={13} strokeWidth={1.6} aria-hidden="true" />Open in Browser
+            <Compass size={13} strokeWidth={1.6} aria-hidden="true" />{chatPick("Open in Browser", "在浏览器中打开")}
           </button>
           {sharedUrl && (
-            <button type="button" className="pill-btn icon-only" onClick={() => transport.shell.openExternal(sharedUrl)} title={sharedUrl} aria-label="Open report URL">
+            <button type="button" className="pill-btn icon-only" onClick={() => transport.shell.openExternal(sharedUrl)} title={sharedUrl} aria-label={chatPick("Open report URL", "打开报告链接")}>
               <ExternalLink size={12} strokeWidth={1.7} aria-hidden="true" />
             </button>
           )}

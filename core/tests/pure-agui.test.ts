@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { toJsonSchema } from "@anyscreendive/protocol";
+import { parseDeviceId, parsePluginId, toJsonSchema } from "@anyscreendive/protocol";
 import {
   AskUserParamsSchema,
   DeviceControlParamsSchema,
@@ -24,7 +24,10 @@ import {
   formatSkydiveResultSummary,
   MAX_SKYDIVE_SUMMARY_BYTES,
   SKYDIVE_SUMMARY_NOTE,
+  trimNoisyCliOutput,
+  truncateUtf8,
 } from "../src/pi/pure-output-trim.ts";
+import { SessionRegistry } from "../src/pi/session-registry.ts";
 import { buildSystemPrompt } from "../src/pi/prompt.ts";
 import { normalizePromptImages } from "../src/pi/pure-context-images.ts";
 import { GlobalSessionIndex } from "../src/pi/global-session-index.ts";
@@ -88,7 +91,7 @@ test("synthesizeSurfacesForToolOutcome accumulates screenshot gallery up to 12",
       toolName: "device_screenshot",
       ok: true,
       result: {
-        content: [{ type: "image", mimeType: "image/png", data: `data-${i}` }],
+        content: [{ type: "image", mimeType: "image/png", data: Buffer.from(`shot-${i}`).toString("base64") }],
         details: { width: 800, height: 600 },
       },
       existingGalleryItems: gallery,
@@ -316,6 +319,7 @@ test("formatBridgedToolResultContent, formatSkydiveResultSummary, and primitive 
     ],
     ledger: [{ key: "order_id", value: "ORD-77", stageIndex: 1 }],
   });
+  assert.equal(MAX_SKYDIVE_SUMMARY_BYTES, 4000);
   assert.ok(Buffer.byteLength(bigSummary, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
   const bigLines = bigSummary.split("\n");
   assert.equal(bigLines[2], SKYDIVE_SUMMARY_NOTE);
@@ -493,4 +497,144 @@ test("TurnEventAccumulator inserts paragraph break after closeText and emits usa
     .filter((e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "TEXT_MESSAGE_CONTENT")
     .map((e) => String((e.event as Record<string, unknown>).delta));
   assert.deepEqual(deltas2, ["Done.\n\n", "Next"]);
+});
+
+test("truncateUtf8, surrogate slicing, ledger cap, precedingText, cumulative usage, and AG-UI URL sanitization", () => {
+  // truncateUtf8 with budget smaller than suffix must stay <= 8 bytes and valid UTF-8.
+  const tiny = truncateUtf8("😀😀😀😀", 8);
+  assert.ok(Buffer.byteLength(tiny, "utf8") <= 8);
+  assert.equal(tiny.includes("\uFFFD"), false);
+
+  // trimNoisyCliOutput must not leave dangling UTF-16 surrogates.
+  const astral = "🚀".repeat(500);
+  const trimmed = trimNoisyCliOutput(astral, { maxChars: 240, maxLines: 5, headLines: 1, tailLines: 1 });
+  assert.equal(trimmed.trimmed, true);
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(trimmed.text), false);
+
+  // Ledger cap <= 16 entries and field caps.
+  const manyLedger = Array.from({ length: 24 }, (_, i) => ({
+    key: `k${i}_${"x".repeat(80)}`,
+    value: `v${i}_${"y".repeat(200)}`,
+    stageIndex: i + 1,
+  }));
+  const capped = formatSkydiveResultSummary({
+    ok: true,
+    runId: "r-cap",
+    status: "passed",
+    outcome: "pass",
+    stagesPassed: 1,
+    totalStages: 1,
+    ledger: manyLedger,
+  });
+  const cappedJson = JSON.parse(capped.split("\n")[1]!) as { ledger: Array<{ key: string; value: string }> };
+  assert.equal(cappedJson.ledger.length, 16);
+  assert.ok(cappedJson.ledger[0]!.key.length <= 64);
+  assert.ok(cappedJson.ledger[0]!.value.length <= 120);
+
+  // precedingText, trailingText, and cumulative token usage across multiple message_end events.
+  const emitted: Array<Record<string, unknown>> = [];
+  const acc = new TurnEventAccumulator({
+    getThreadId: () => "sess-multi",
+    emit: (p) => emitted.push(p),
+    emitStatus: () => {},
+    onTurnFinalized: () => {},
+    onCompactionEnd: () => {},
+  });
+  acc.beginTurn("turn-multi");
+  acc.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Checking screen." } });
+  acc.handleSessionEvent({
+    type: "message_end",
+    message: { role: "assistant", usage: { prompt_tokens: 100, completion_tokens: 20, cache_read_input_tokens: 10 } },
+  });
+  acc.handleSessionEvent({ type: "tool_execution_start", toolCallId: "tc-m", toolName: "read", args: { path: "a" } });
+  acc.handleSessionEvent({ type: "tool_execution_end", toolCallId: "tc-m", toolName: "read", isError: false, result: "ok" });
+  acc.handleSessionEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "All clear." } });
+  acc.handleSessionEvent({
+    type: "message_end",
+    message: { role: "assistant", usage: { prompt_tokens: 50, completion_tokens: 30, cache_read_input_tokens: 40 } },
+  });
+  acc.handleSessionEvent({ type: "agent_end" });
+
+  const toolStart = emitted.find(
+    (e) => e.type === "agui" && (e.event as Record<string, unknown>)?.type === "TOOL_CALL_START",
+  )?.event as Record<string, unknown> | undefined;
+  assert.equal(toolStart?.precedingText, "Checking screen.");
+  const turnEnd = emitted.find((e) => e.type === "turn_end");
+  assert.equal(turnEnd?.trailingText, "All clear.");
+  assert.deepEqual(turnEnd?.tokenUsage, { input: 150, output: 50, cached: 50 });
+
+  // AG-UI URL sanitization blocks dangerous schemes and traversal.
+  const gallery = normalizeSurface({
+    kind: "screenshot_gallery",
+    items: [
+      { label: "bad-js", imageUrl: "javascript:alert(1)" },
+      { label: "bad-html", imageUrl: "data:text/html,<script>alert(1)</script>" },
+      { label: "bad-rel", imageUrl: "/runs/../secret.png" },
+      { label: "ok-rel", imageUrl: "/runs/r1/frame.png" },
+      { label: "ok-http", imageUrl: "https://example.com/shot.png" },
+    ],
+  });
+  assert.equal(gallery.ok, true);
+  if (gallery.ok && gallery.surface.kind === "screenshot_gallery") {
+    assert.deepEqual(
+      gallery.surface.items.map((i) => i.label),
+      ["ok-rel", "ok-http"],
+    );
+  }
+});
+
+test("SessionRegistry defers eviction disposal while active and abortActiveTurn clears queued turns", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-def-"));
+  const reg = new SessionRegistry({ maxSessions: 1, idleTtlMs: 60_000 });
+  try {
+    let configCalls = 0;
+    let releaseConfig!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseConfig = resolve;
+    });
+    const base = {
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("dev-1"),
+      platform: "web",
+      cwd: dir,
+      sessionDir: dir,
+      mediaRoot: dir,
+      port: {} as never,
+      toolDispatcher: {} as never,
+      llmConfig: { provider: "openai-compatible" as const, baseUrl: "https://api.openai.com/v1", model: "gpt-4o", statefulKvCache: false },
+      getLlmConfig: async () => {
+        configCalls += 1;
+        await gate;
+        throw new Error("aborted config fetch");
+      },
+      runSkydive: async () => {
+        throw new Error("unused");
+      },
+      getDefaultSkydiveConfig: () => ({
+        runsDir: dir,
+        ospBaseUrl: "http://127.0.0.1:19999",
+        llm: { baseUrl: "https://api.openai.com/v1", model: "gpt-4o" },
+      }),
+    };
+    const a = reg.getOrCreate({ ...base, sessionId: "sess-a" });
+    const firstTurn = a.enqueueTurn({ prompt: "hold" });
+    await new Promise((r) => setTimeout(r, 15));
+    // Trigger LRU eviction while `a` has an active turn; `a` must stay deferred, not disposed early.
+    reg.getOrCreate({ ...base, sessionId: "sess-b" });
+    assert.equal(reg.size, 2);
+    const secondTurn = a.enqueueTurn({ prompt: "queued-should-clear" });
+    secondTurn.catch(() => {});
+    await a.abortActiveTurn();
+    releaseConfig();
+    await Promise.allSettled([firstTurn]);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(configCalls, 1);
+    assert.equal(reg.size, 1);
+    assert.equal(reg.get("sess-a"), undefined);
+    assert.ok(reg.get("sess-b"));
+    await reg.dispose();
+    assert.equal(reg.size, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

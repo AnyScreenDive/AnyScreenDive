@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "description": "Official OSP v1 in-process plugin for USB and wireless ADB Android devices (macOS, Linux, Windows).",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sydeEvans/AnyScreenDive.git"
+  },
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.mjs",

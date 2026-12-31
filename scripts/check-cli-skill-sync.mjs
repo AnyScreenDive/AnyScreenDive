@@ -18,7 +18,7 @@ const REQUIRED_EXIT_CODES = ["0", "1", "2", "3"];
 function extractInvocations(src) {
   const hits = [];
   let inFence = false;
-  for (const [idx, raw] of src.split("\n").entries()) {
+  for (const [idx, raw] of src.replace(/\r\n?/g, "\n").split("\n").entries()) {
     const line = raw.trim();
     if (line.startsWith("```")) {
       inFence = !inFence;
@@ -70,6 +70,12 @@ function extractCliContract(cliFiles) {
     for (const m of src.matchAll(/\b(?:option|requiredOption)\(\s*["'`]([^"'`]+)["'`]/gi)) {
       for (const f of m[1].matchAll(/--[a-z0-9-]+/gi)) flags.add(f[0]);
     }
+    for (const m of src.matchAll(/\bsub\s*===\s*["'`]([a-z0-9-]+)["'`]/gi)) {
+      if (file.includes(`${path.sep}commands${path.sep}`) && baseFam !== "index") {
+        if (!subcommands.has(baseFam)) subcommands.set(baseFam, new Set());
+        subcommands.get(baseFam).add(m[1]);
+      }
+    }
     for (const m of src.matchAll(/case\s+["'`]([a-z0-9-]+)["'`]\s*:/gi)) {
       if (REQUIRED_FAMILIES.includes(m[1])) commands.add(m[1]);
     }
@@ -86,7 +92,7 @@ function checkSkill() {
     return { ok: false, errors: [`Missing ${path.relative(REPO_ROOT, SKILL_PATH)}`] };
   }
 
-  const skillText = fs.readFileSync(SKILL_PATH, "utf8");
+  const skillText = fs.readFileSync(SKILL_PATH, "utf8").replace(/\r\n?/g, "\n");
   const lines = skillText.split("\n").length - (skillText.endsWith("\n") ? 1 : 0);
   const bytes = Buffer.byteLength(skillText, "utf8");
 

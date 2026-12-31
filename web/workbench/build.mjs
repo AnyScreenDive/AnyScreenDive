@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -10,7 +11,10 @@ import { build } from "esbuild";
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.join(__dirname, "dist");
-const tailwindBin = path.join(__dirname, "node_modules", ".bin", "tailwindcss");
+const require = createRequire(import.meta.url);
+const tailwindPackage = require.resolve("@tailwindcss/cli/package.json");
+const { bin } = require(tailwindPackage);
+const tailwindBin = path.resolve(path.dirname(tailwindPackage), typeof bin === "string" ? bin : bin.tailwindcss);
 
 const cliArgs = new Set(process.argv.slice(2));
 const precompress = !cliArgs.has("--no-compress") && process.env.WORKBENCH_PRECOMPRESS !== "0";
@@ -103,7 +107,7 @@ const hasReportViewer = fs.existsSync(reportViewerEntry);
 const hasReportViewerCss = fs.existsSync(reportViewerCssEntry);
 
 async function runTailwind(inputPath, cwd = __dirname) {
-  const { stdout } = await execFileAsync(tailwindBin, ["-i", inputPath, "--minify"], {
+  const { stdout } = await execFileAsync(process.execPath, [tailwindBin, "-i", inputPath, "--minify"], {
     cwd,
     maxBuffer: 16 * 1024 * 1024,
   });

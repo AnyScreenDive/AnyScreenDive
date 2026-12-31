@@ -52,6 +52,7 @@ class DeviceFrame(ScreenFrame):
     motion_rgb: bytes | None = None
     motion_width: int = 0
     motion_height: int = 0
+    mono_ts: float = 0.0
 
     def to_screen_frame(self) -> ScreenFrame:
         return ScreenFrame(

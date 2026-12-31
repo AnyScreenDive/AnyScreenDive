@@ -2,7 +2,7 @@ import { bindFrameLens } from "./frame-lens.ts";
 import { bindScrubber, hideClusterMenu, renderBanners, renderDrawer, renderLedger, renderTimeline, renderTopbar } from "./render-panels.ts";
 import { buildAnnotationSvg, currentAssertionFrameInfo, renderCanvas, renderContextBar, renderFilmstrip, smartWipeForAction, updateLiveVideoHud } from "./render-stage.ts";
 import {
-  $, ALL_ACTIONS, ALL_ASSERTIONS, ASPECT, FAILED_ASSERTIONS, M, type Rec, actionById,
+  $, ALL_ACTIONS, ALL_ASSERTIONS, ASPECT, FAILED_ASSERTIONS, L, M, type Rec, actionById,
   assertById, btn, effectiveStageView, esc, hooks, mountShellIfNeeded, on, onAll,
   setText, stageByIdx, state,
 } from "./store.ts";
@@ -65,15 +65,15 @@ function renderLightbox(): void {
     const act = (state.activeActionId ? actionById.get(state.activeActionId) : null) || ALL_ACTIONS[0];
     if (!act) return;
     const post = lightboxMode === "post";
-    title = `${act.title} · ${post ? "操作后结果帧" : "操作前落点帧"}`;
+    title = `${act.title} · ${post ? L("After frame", "操作后结果帧") : L("Before target frame", "操作前落点帧")}`;
     imgUrl = (post ? act.post_frame || act.pre_frame : act.pre_frame || act.post_frame) || "";
     svg = post ? "" : buildAnnotationSvg(act);
-    toggle = btn(`lb-btn ${!post ? "is-active" : ""}`, "落点帧", 'id="lbPre"') + btn(`lb-btn ${post ? "is-active" : ""}`, "结果帧", 'id="lbPost"');
+    toggle = btn(`lb-btn ${!post ? "is-active" : ""}`, L("Target", "落点帧"), 'id="lbPre"') + btn(`lb-btn ${post ? "is-active" : ""}`, L("Result", "结果帧"), 'id="lbPost"');
   }
-  const lensBtn = imgUrl ? btn("lb-btn", "放大镜", 'id="lbLens" aria-pressed="false"') : "";
-  const controls = `${lensBtn}${toggle}${btn("lb-btn", "←", 'id="lbPrev"')}${btn("lb-btn", "→", 'id="lbNext"')}${btn("lb-btn", "关闭 (Esc)", 'id="lbClose"')}`;
+  const lensBtn = imgUrl ? btn("lb-btn", L("Lens", "放大镜"), 'id="lbLens" aria-pressed="false"') : "";
+  const controls = `${lensBtn}${toggle}${btn("lb-btn", "←", 'id="lbPrev"')}${btn("lb-btn", "→", 'id="lbNext"')}${btn("lb-btn", L("Close (Esc)", "关闭 (Esc)"), 'id="lbClose"')}`;
   lb.innerHTML = `<div class="row jb lb-top"><div class="b trunc">${esc(title)}</div><div class="row lb-controls">${controls}</div></div>`
-    + `<div class="canvas-stage"><div class="media-frame lb-media">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" style="width:100%;height:100%;object-fit:contain"/>` : '<div class="media-empty">无图片</div>'}${svg}</div></div>`;
+    + `<div class="canvas-stage"><div class="media-frame lb-media">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" style="width:100%;height:100%;object-fit:contain"/>` : `<div class="media-empty">${L("No image", "无图片")}</div>`}${svg}</div></div>`;
   openDialog(lb);
   disposeLens = bindFrameLens(lb);
   const setMode = (m: string) => {
@@ -97,23 +97,23 @@ function openMetaModal(): void {
   if (!m) return;
   const kv = (k: string, v: string) => `<div class="panel-card"><div class="xs muted">${k}</div><div class="b brk">${v}</div></div>`;
   const sec = (t: string, body: string) => (body ? `<div class="col g4"><div class="b">${t}</div>${body}</div>` : "");
-  const tools = (M.tools || []).map((t: Rec) => kv(`${esc(t.tool)} · ${t.ok ? "成功" : "失败"} (${(t.elapsed_ms / 1000).toFixed(1)}s)`, esc(t.summary || t.raw_tool))).join("");
+  const tools = (M.tools || []).map((t: Rec) => kv(`${esc(t.tool)} · ${t.ok ? L("OK", "成功") : L("Failed", "失败")} (${(t.elapsed_ms / 1000).toFixed(1)}s)`, esc(t.summary || t.raw_tool))).join("");
   const prompts = (M.prompts || []).map((p: Rec) => sec(esc(p.name), `<pre class="modal-pre">${esc(p.content)}</pre>`)).join("");
   const chips = ["agent-manifest.json", "digest.txt", "summary.json", "pi-review.json", "events.jsonl"].map((f) => `<span class="pill mono xs">${f}</span>`).join("");
   const kvs = [
-    kv("运行 ID", esc(M.run_id)), kv("平台", esc(M.platform_label)), kv("模型", esc(M.model || "—")),
-    kv("目标设备", esc(M.serial || "—")), kv("分辨率", `${M.fw} × ${M.fh}`), kv("总耗时", `${((M.wall_ms || 0) / 1000).toFixed(1)}s`),
-    ...(M.total_tokens > 0 ? [kv("总 Tokens", Number(M.total_tokens).toLocaleString())] : []),
+    kv(L("Run ID", "运行 ID"), esc(M.run_id)), kv(L("Platform", "平台"), esc(M.platform_label)), kv(L("Model", "模型"), esc(M.model || "—")),
+    kv(L("Device", "目标设备"), esc(M.serial || "—")), kv(L("Resolution", "分辨率"), `${M.fw} × ${M.fh}`), kv(L("Duration", "总耗时"), `${((M.wall_ms || 0) / 1000).toFixed(1)}s`),
+    ...(M.total_tokens > 0 ? [kv(L("Total tokens", "总 Tokens"), Number(M.total_tokens).toLocaleString())] : []),
   ].join("");
-  m.innerHTML = `<div class="modal-card"><div class="modal-head"><h2>运行元信息与 Agent 直读入口</h2>${btn("top-btn", "关闭", 'id="metaClose"')}</div>`
-    + `<div class="modal-body"><div class="panel-card"><div class="row jb"><b>Agent 直读数据入口（免读网页）</b>${btn("nav-pill press", "复制 Agent 提示", 'id="copyAgentHintBtn"')}</div><div class="row wrap">${chips}</div></div>`
-    + `<div class="kv-grid">${kvs}</div>${sec("前置准备", tools ? `<div class="kv-grid">${tools}</div>` : "")}`
-    + `${sec("原始用例", M.goal ? `<pre class="modal-pre">${esc(M.goal)}</pre>` : "")}${sec("Prompts", prompts)}</div></div>`;
+  m.innerHTML = `<div class="modal-card"><div class="modal-head"><h2>${L("Run Metadata & Agent Files", "运行元信息与 Agent 直读入口")}</h2>${btn("top-btn", L("Close", "关闭"), 'id="metaClose"')}</div>`
+    + `<div class="modal-body"><div class="panel-card"><div class="row jb"><b>${L("Agent-readable files (skip HTML parsing)", "Agent 直读数据入口（免读网页）")}</b>${btn("nav-pill press", L("Copy agent hint", "复制 Agent 提示"), 'id="copyAgentHintBtn"')}</div><div class="row wrap">${chips}</div></div>`
+    + `<div class="kv-grid">${kvs}</div>${sec(L("Setup", "前置准备"), tools ? `<div class="kv-grid">${tools}</div>` : "")}`
+    + `${sec(L("Goal", "原始用例"), M.goal ? `<pre class="modal-pre">${esc(M.goal)}</pre>` : "")}${sec("Prompts", prompts)}</div></div>`;
   openDialog(m);
   on("metaClose", () => closeDialog(m));
   on("copyAgentHintBtn", () => {
-    navigator.clipboard?.writeText?.("请不要解析 report.html，直接读取同级目录的 agent-manifest.json 和 digest.txt（如需复核与合并细节再读 pi-review.json / summary.json / events.jsonl）。").catch(() => {});
-    setText("copyAgentHintBtn", "已复制");
+    navigator.clipboard?.writeText?.(L("Do not parse report.html. Read agent-manifest.json and digest.txt directly (and pi-review.json / summary.json / events.jsonl only if needed).", "请不要解析 report.html，直接读取同级目录的 agent-manifest.json 和 digest.txt（如需复核与合并细节再读 pi-review.json / summary.json / events.jsonl）。")).catch(() => {});
+    setText("copyAgentHintBtn", L("Copied", "已复制"));
   });
   m.onclick = (e) => {
     if (e.target === m) closeDialog(m);

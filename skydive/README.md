@@ -14,7 +14,7 @@ Pure-Python (>=3.12) visual execution and auditing layer built on top of `MiG-NJ
 
 ```bash
 uv venv --python 3.12 skydive/.venv
-uv pip install --python skydive/.venv/bin/python -e "skydive[dev]"
+uv pip install --python skydive/.venv/bin/python -e skydive/upstream -e "skydive[dev]"
 skydive/.venv/bin/ruff check skydive/skydive_ext skydive/tests
 skydive/.venv/bin/pytest skydive/tests
 ```

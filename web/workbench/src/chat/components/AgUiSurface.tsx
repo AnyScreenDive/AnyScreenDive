@@ -5,6 +5,7 @@ import { memo, useMemo, useState } from "react";
 import { chatPick } from "../lib/chatI18n";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
+import { safeChatUrl } from "../lib/safeUrl.ts";
 import type { AgUiAssertionItem, AgUiKeyValueRow, AgUiSurface, AgUiTone } from "../types";
 import { formatDurationMs, normalizeAgUiSurfaces } from "./aguiNormalizer";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
@@ -109,8 +110,8 @@ function AssertionMatrixRow({ item, onOpenFrame }: { item: AgUiAssertionItem; on
 }
 
 export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
-  surface, onOpenLightbox,
-}: { surface: AgUiSurface; onOpenLightbox: (imgs: LightboxImage[], i: number) => void }) {
+  surface, onOpenLightbox, onEditInComposer,
+}: { surface: AgUiSurface; onOpenLightbox: (imgs: LightboxImage[], i: number) => void; onEditInComposer: (text: string) => void }) {
   const transport = useHostTransport();
 
   switch (surface.kind) {
@@ -281,7 +282,14 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
             {surface.actions.map((act) => (
               <button
                 key={act.id} type="button" className={`agui-action-chip ${toneCls(act.tone)}`} title={act.prompt || act.url || act.label}
-                onClick={() => act.prompt ? transport.dispatch({ type: "sendPrompt", prompt: act.prompt }) : act.url && transport.shell.openURL(transport.resolveMediaUrl(act.url))}
+                onClick={() => {
+                  if (act.prompt) {
+                    onEditInComposer(act.prompt);
+                  } else if (act.url && safeChatUrl(act.url)) {
+                    const url = safeChatUrl(transport.resolveMediaUrl(act.url));
+                    if (url) transport.shell.openURL(url);
+                  }
+                }}
               >
                 <span>{act.label}</span>
                 {!act.prompt && act.url ? <ExternalLink size={11} strokeWidth={1.7} aria-hidden="true" /> : <ArrowRight size={11} strokeWidth={1.8} aria-hidden="true" />}
@@ -293,13 +301,13 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
   }
 });
 
-export const AgUiSurfaceList = memo(function AgUiSurfaceList({ surfaces }: { surfaces?: AgUiSurface[] | null }) {
+export const AgUiSurfaceList = memo(function AgUiSurfaceList({ surfaces, onEditInComposer }: { surfaces?: AgUiSurface[] | null; onEditInComposer: (text: string) => void }) {
   const normalized = useMemo(() => normalizeAgUiSurfaces(surfaces), [surfaces]);
   const [lb, setLb] = useState<{ images: LightboxImage[]; index: number } | null>(null);
   if (!normalized.length) return null;
   return (
     <div className="flex flex-col gap-2.5 w-full min-w-0">
-      {normalized.map((s) => <AgUiSurfaceRenderer key={s.id} surface={s} onOpenLightbox={(images, index) => setLb({ images, index })} />)}
+      {normalized.map((s) => <AgUiSurfaceRenderer key={s.id} surface={s} onEditInComposer={onEditInComposer} onOpenLightbox={(images, index) => setLb({ images, index })} />)}
       {lb && <ImageLightbox images={lb.images} initialIndex={lb.index} onClose={() => setLb(null)} />}
     </div>
   );

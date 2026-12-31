@@ -12,6 +12,7 @@ export interface SessionRegistryOptions {
 export class SessionRegistry implements AsyncDisposable {
   private readonly controllers: LRUCache<string, SessionController>;
   private readonly deferredDispose = new Map<string, SessionController>();
+  private readonly pendingIdleListeners = new Map<string, () => void>();
 
   constructor(opts: SessionRegistryOptions = {}) {
     this.controllers = new LRUCache<string, SessionController>({
@@ -21,19 +22,43 @@ export class SessionRegistry implements AsyncDisposable {
       dispose: (ctrl, key, reason) => {
         if (reason === "set") return;
         if (ctrl.isTurnActive && (reason === "evict" || reason === "expire")) {
-          // Never tear down an in-flight turn; dispose deterministically once idle.
+          // Never tear down an in-flight turn; dispose deterministically once ALL queued turns drain.
+          this.detachIdleListener(key, ctrl);
           this.deferredDispose.set(key, ctrl);
-          ctrl.once("turn_idle", () => {
-            if (!ctrl.isTurnActive && this.deferredDispose.get(key) === ctrl) {
+          const onIdle = () => {
+            if (ctrl.isTurnActive) return;
+            ctrl.off("turn_idle", onIdle);
+            if (this.pendingIdleListeners.get(key) === onIdle) this.pendingIdleListeners.delete(key);
+            if (this.deferredDispose.get(key) === ctrl) {
               this.deferredDispose.delete(key);
               void ctrl.dispose();
             }
-          });
+          };
+          this.pendingIdleListeners.set(key, onIdle);
+          ctrl.on("turn_idle", onIdle);
           return;
         }
+        this.detachIdleListener(key, ctrl);
         void ctrl.dispose();
       },
     });
+  }
+
+  private detachIdleListener(key: string, ctrl: SessionController): void {
+    const prev = this.pendingIdleListeners.get(key);
+    if (prev) {
+      ctrl.off("turn_idle", prev);
+      this.pendingIdleListeners.delete(key);
+    }
+  }
+
+  private restoreDeferred(sessionId: string): SessionController | undefined {
+    const deferred = this.deferredDispose.get(sessionId);
+    if (!deferred) return undefined;
+    this.detachIdleListener(sessionId, deferred);
+    this.deferredDispose.delete(sessionId);
+    this.controllers.set(sessionId, deferred);
+    return deferred;
   }
 
   get size(): number {
@@ -60,14 +85,13 @@ export class SessionRegistry implements AsyncDisposable {
   }
 
   get(sessionId: string): SessionController | undefined {
-    return this.controllers.get(sessionId) ?? this.deferredDispose.get(sessionId);
+    return this.controllers.get(sessionId) ?? this.restoreDeferred(sessionId);
   }
 
   getOrCreate(opts: SessionControllerOptions): SessionController {
     const existing = this.get(opts.sessionId);
     if (existing) {
       this.controllers.set(opts.sessionId, existing);
-      this.deferredDispose.delete(opts.sessionId);
       return existing;
     }
     const ctrl = new SessionController(opts);
@@ -85,6 +109,7 @@ export class SessionRegistry implements AsyncDisposable {
 
   async remove(sessionId: string): Promise<void> {
     const ctrl = this.controllers.get(sessionId) ?? this.deferredDispose.get(sessionId);
+    if (ctrl) this.detachIdleListener(sessionId, ctrl);
     this.controllers.delete(sessionId);
     this.deferredDispose.delete(sessionId);
     if (ctrl) await ctrl.dispose();
@@ -92,6 +117,9 @@ export class SessionRegistry implements AsyncDisposable {
 
   async dispose(): Promise<void> {
     const all = this.list();
+    for (const [key, ctrl] of this.deferredDispose.entries()) {
+      this.detachIdleListener(key, ctrl);
+    }
     this.controllers.clear();
     this.deferredDispose.clear();
     await Promise.allSettled(all.map((ctrl) => ctrl.dispose()));

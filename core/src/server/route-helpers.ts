@@ -153,6 +153,7 @@ export function installRouteErrorHandler(app: Hono): void {
         ...(pluginErr.fieldErrors ? { fieldErrors: pluginErr.fieldErrors } : {}),
       });
     }
-    return jsonError(c, 500, CORE_ERROR_CODES.INTERNAL_ERROR, errorMessage(err));
+    console.error(`[core] Unhandled error on ${c.req.method} ${c.req.path}:`, err);
+    return jsonError(c, 500, CORE_ERROR_CODES.INTERNAL_ERROR, "Internal server error");
   });
 }

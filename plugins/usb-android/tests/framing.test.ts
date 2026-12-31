@@ -132,6 +132,7 @@ test("ScrcpyStreamNormalizer emits 0x80/0x40/0x20/0x00, clamps 53-bit PTS, and r
   const normalizer = new ScrcpyStreamNormalizer(1_000n);
   const portraitSps = buildSpsNalu({ width: 1080, height: 1920 });
   const landscapeSps = buildSpsNalu({ width: 1920, height: 1080 });
+  const pps = new Uint8Array([0, 0, 0, 1, 0x68, 0xee, 0x38, 0x80]);
   const idr = new Uint8Array([0, 0, 0, 1, 0x65, 0x88, 0x84]);
   const pFrame = new Uint8Array([0, 0, 0, 1, 0x41, 0x9a, 0x02]);
 
@@ -167,8 +168,8 @@ test("ScrcpyStreamNormalizer emits 0x80/0x40/0x20/0x00, clamps 53-bit PTS, and r
   assert.equal(deltaHeader.kind, "delta");
   if (deltaHeader.kind === "delta") assert.equal(deltaHeader.ptsUs, 4_001);
 
-  // Rotation discovered inside a keyframe re-emits 0x80 Session + 0x40 Config + 0x20 Keyframe.
-  const rotatedKeyframe = new Uint8Array([...landscapeSps, ...idr]);
+  // Rotation discovered inside a keyframe updates latestConfigPayload and re-emits 0x80 + new 0x40 + 0x20.
+  const rotatedKeyframe = new Uint8Array([...landscapeSps, ...pps, ...idr]);
   const out5 = normalizer.append(makeScrcpyPacket({ isKeyframe: true, ptsUs: 8_000n, payload: rotatedKeyframe }), 9_000n);
   assert.deepEqual(out5.map((p) => p.kind), ["session", "config", "keyframe"]);
   assert.deepEqual(decodeFrameHeader(out5[0]!.rawPacket), {
@@ -178,6 +179,10 @@ test("ScrcpyStreamNormalizer emits 0x80/0x40/0x20/0x00, clamps 53-bit PTS, and r
     isClientResize: false,
     payloadSize: 0,
   });
+  const rotatedCfg = out5[1]!;
+  assert.equal(rotatedCfg.kind, "config");
+  assert.deepEqual(parseH264SpsDimensions(rotatedCfg.payload), { width: 1920, height: 1080 });
+  assert.equal(splitAnnexBNalus(rotatedCfg.payload).length, 2);
 });
 
 test("coordinate mapping, touch reducer, scroll sign, key mapping, and binary input decoding", () => {

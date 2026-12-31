@@ -120,6 +120,8 @@ export function LiveViewportCanvas({
   const { t } = useTranslation();
   const { addToast } = useWorkbenchStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const initializedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const pointerTrackerRef = useRef(new ActivePointerTracker());
@@ -132,6 +134,10 @@ export function LiveViewportCanvas({
   const [canvasFocused, setCanvasFocused] = useState(false);
   const [cues, setCues] = useState<Array<{ id: number; kind: "tap" | "swipe"; x: number; y: number; x2?: number; y2?: number }>>([]);
   const cueSeqRef = useRef(0);
+  const callbacks = useRef({ onGeneration, onTelemetry });
+  useEffect(() => {
+    callbacks.current = { onGeneration, onTelemetry };
+  }, [onGeneration, onTelemetry]);
 
   const supportsHover = device.capabilities.inputs.includes("hover");
   const supportsMouse = device.capabilities.inputs.includes("mouse");
@@ -197,18 +203,29 @@ export function LiveViewportCanvas({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    // React can replay effects on the same node. Canvas ownership is one-way.
+    if (initializedCanvasRef.current === canvas) {
+      setCanvasEpoch((epoch) => epoch + 1);
+      return;
+    }
+    initializedCanvasRef.current = canvas;
+    const cueTimers = new Set<number>();
     const worker = new Worker("./media-worker.js");
     workerRef.current = worker;
+    setCues([]);
+    setNoOffscreen(false);
+    setTelemetry(INITIAL_MEDIA_TELEMETRY);
+    setErrorText(null);
 
     const wsUrl = buildStreamWsUrl(device.pluginId, device.id);
     worker.addEventListener("message", (ev: MessageEvent<WorkerToMainMessage>) => {
       const msg = ev.data;
       if (msg.type === "telemetry") {
         setTelemetry(msg.telemetry);
-        onTelemetry?.(msg.telemetry);
+        callbacks.current.onTelemetry?.(msg.telemetry);
         if (msg.telemetry.connected) setErrorText(null);
       } else if (msg.type === "generation") {
-        onGeneration?.(msg.generation, msg.currentUrl);
+        callbacks.current.onGeneration?.(msg.generation, msg.currentUrl);
       } else if (msg.type === "screenshotResult") {
         const resolver = screenshotResolversRef.current.get(msg.requestId);
         screenshotResolversRef.current.delete(msg.requestId);
@@ -229,9 +246,11 @@ export function LiveViewportCanvas({
           cueSeqRef.current += 1;
           const id = cueSeqRef.current;
           setCues((prev) => [...prev.slice(-5), { id, kind: cue.kind, x: cue.nx, y: cue.ny, x2: cue.nx2, y2: cue.ny2 }]);
-          window.setTimeout(() => {
+          const timer = window.setTimeout(() => {
+            cueTimers.delete(timer);
             setCues((prev) => prev.filter((item) => item.id !== id));
           }, cue.kind === "swipe" ? 860 : 720);
+          cueTimers.add(timer);
         }
       } else if (msg.type === "error") {
         setErrorText(msg.message);
@@ -252,13 +271,14 @@ export function LiveViewportCanvas({
     }
 
     return () => {
+      for (const timer of cueTimers) window.clearTimeout(timer);
       pointerTrackerRef.current.releaseAll();
       worker.postMessage({ type: "dispose" });
       worker.terminate();
       workerRef.current = null;
       screenshotResolversRef.current.clear();
     };
-  }, [device.pluginId, device.id, onGeneration, onTelemetry]);
+  }, [device.pluginId, device.id, canvasEpoch]);
 
   const mapPointer = (e: React.PointerEvent<HTMLCanvasElement> | React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -396,6 +416,7 @@ export function LiveViewportCanvas({
   const canvasElement = (
     <div className="relative w-full h-full overflow-hidden bg-wb-card">
       <canvas
+        key={canvasEpoch}
         ref={canvasRef}
         tabIndex={0}
         aria-label={t("viewport.canvasAria", "Live screen for {{name}}", { name: device.name })}

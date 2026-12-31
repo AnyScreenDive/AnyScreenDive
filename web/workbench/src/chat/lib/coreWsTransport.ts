@@ -1,5 +1,7 @@
 import { applyPatch, type Operation } from "fast-json-patch";
 import ReconnectingWebSocket from "reconnecting-websocket";
+import { canUseLlm } from "../../store/llmProvider.ts";
+import type { LlmModelConfigDTO } from "../../store/types.ts";
 import {
   INITIAL_STATE,
   type ChatAction,
@@ -88,6 +90,7 @@ export class CoreWSTransport implements HostTransport {
   private _isHydrated = false;
   private currentState: SwiftChatState;
   private activeAssistantMsgId: string | null = null;
+  private sessionEpoch = 0;
   private readonly stateListeners = new Set<(state: SwiftChatState) => void>();
   private readonly deltaListeners = new Set<(delta: SwiftStreamDelta) => void>();
   private readonly composerInsertListeners = new Set<(text: string) => void>();
@@ -130,7 +133,8 @@ export class CoreWSTransport implements HostTransport {
 
   loadSession(sessionId: string | null): void {
     const normalized = sessionId ?? null;
-    if (normalized === (this.currentState.activeSessionId ?? null)) return;
+    if (normalized && normalized === this.currentState.activeSessionId) return;
+    this.sessionEpoch += 1;
     this.activeAssistantMsgId = null;
     this.emitState({
       ...this.currentState,
@@ -140,11 +144,14 @@ export class CoreWSTransport implements HostTransport {
       pendingQuestion: null,
       followUpQueue: [],
       activeTurnPhase: "idle",
+      contextWindowState: null,
     });
+    this.onRunStatusChange?.("idle");
     if (normalized) void this.fetchSessionSnapshot(normalized);
   }
 
   private async fetchSessionSnapshot(targetSessionId: string, forceReconcile = false): Promise<void> {
+    const epoch = this.sessionEpoch;
     try {
       const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, { credentials: "same-origin" });
       if (!res.ok) return;
@@ -158,7 +165,7 @@ export class CoreWSTransport implements HostTransport {
         };
       };
       const proj = json.session;
-      if (!proj || this.disposed || this.currentState.activeSessionId !== targetSessionId) return;
+      if (!proj || this.disposed || this.sessionEpoch !== epoch || this.currentState.activeSessionId !== targetSessionId) return;
       if (this.currentState.isRunning) return;
       if (!forceReconcile && this.currentState.messages.length > 0) return;
       const persistedMessages = (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i));
@@ -171,6 +178,7 @@ export class CoreWSTransport implements HostTransport {
         contextWindowState: proj.contextWindowState ?? null,
         ...(proj.modelId ? { piModel: proj.modelId } : {}),
       });
+      this.onRunStatusChange?.(proj.pendingQuestion ? "needs_input" : proj.isRunning ? "running" : "idle");
     } catch {
       /* keep local state if offline */
     }
@@ -242,11 +250,11 @@ export class CoreWSTransport implements HostTransport {
       const srSettings = await fetch(`${this.apiBase()}/api/v1/settings`, { credentials: "same-origin" });
       if (srSettings.ok) {
         const raw = (await srSettings.json()) as {
-          settings?: { llm?: { default?: { hasApiKey?: boolean }; hasApiKey?: boolean } };
-          llm?: { default?: { hasApiKey?: boolean }; hasApiKey?: boolean };
+          settings?: { llm?: LlmModelConfigDTO };
+          llm?: LlmModelConfigDTO;
         };
         const llm = raw.settings?.llm ?? raw.llm;
-        hasApiKey = Boolean(llm?.default?.hasApiKey ?? llm?.hasApiKey);
+        hasApiKey = canUseLlm(llm);
       }
       if (this.pluginId) {
         const sr = await fetch(`${this.apiBase()}/api/v1/skills?pluginId=${encodeURIComponent(this.pluginId)}`, { credentials: "same-origin" });
@@ -394,10 +402,8 @@ export class CoreWSTransport implements HostTransport {
         void this.stopActiveTask();
         return;
       case "newSession":
-        this.activeAssistantMsgId = null;
+        this.loadSession(null);
         this.onSessionChange?.(null);
-        this.onRunStatusChange?.("idle");
-        this.emitState({ ...this.currentState, activeSessionId: null, messages: [], isRunning: false, pendingQuestion: null, followUpQueue: [], activeTurnPhase: "idle" });
         return;
       case "setModel":
       case "setPiModel":
@@ -442,6 +448,7 @@ export class CoreWSTransport implements HostTransport {
   }
 
   private async submitAskUserAnswer(action: Extract<ChatAction, { type: "submitAskUser" }>): Promise<void> {
+    const epoch = this.sessionEpoch;
     const sid = this.currentState.activeSessionId;
     const prevQuestion = this.currentState.pendingQuestion;
     if (!sid) {
@@ -460,6 +467,7 @@ export class CoreWSTransport implements HostTransport {
       const json = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
     } catch (err) {
+      if (this.sessionEpoch !== epoch || this.disposed) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.shell.notify("error", msg);
       if (prevQuestion && !this.currentState.pendingQuestion) {
@@ -495,9 +503,14 @@ export class CoreWSTransport implements HostTransport {
       text: prompt,
       images: images ?? [],
     };
+    const epoch = this.sessionEpoch;
+    const existingSessionId = this.activeSessionId;
+    // Assign the session before sending so socket events can be routed as soon as they arrive.
+    const sessionId = existingSessionId ?? `sess-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
     this.activeAssistantMsgId = null;
     const nextMessages = skipUserAppend ? this.currentState.messages : [...this.currentState.messages, userMsg];
-    this.emitState({ ...this.currentState, messages: nextMessages, isRunning: true, activeTurnPhase: "thinking" });
+    this.emitState({ ...this.currentState, activeSessionId: sessionId, messages: nextMessages, isRunning: true, activeTurnPhase: "thinking" });
+    if (!existingSessionId) this.onSessionChange?.(sessionId);
     this.onRunStatusChange?.("running");
     try {
       const res = await fetch(`${this.apiBase()}/api/v1/sessions/send`, {
@@ -507,7 +520,7 @@ export class CoreWSTransport implements HostTransport {
         body: JSON.stringify({
           pluginId: this.pluginId,
           deviceId: this.deviceId,
-          ...(this.currentState.activeSessionId ? { sessionId: this.currentState.activeSessionId } : {}),
+          sessionId,
           ...(this.currentState.piModel ? { model: this.currentState.piModel } : {}),
           ...(this.currentState.piThinkingLevel ? { thinkingLevel: this.currentState.piThinkingLevel } : {}),
           prompt: prompt || "Analyze attached image(s)",
@@ -516,12 +529,14 @@ export class CoreWSTransport implements HostTransport {
         }),
       });
       const json = (await res.json().catch(() => ({}))) as { sessionId?: string; error?: string };
+      if (this.sessionEpoch !== epoch || this.disposed) return;
       if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
       if (json.sessionId && json.sessionId !== this.currentState.activeSessionId) {
         this.emitState({ ...this.currentState, activeSessionId: json.sessionId });
         this.onSessionChange?.(json.sessionId);
       }
     } catch (err) {
+      if (this.sessionEpoch !== epoch || this.disposed) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.shell.notify("error", msg);
       this.onRunStatusChange?.("error");
@@ -544,6 +559,9 @@ export class CoreWSTransport implements HostTransport {
 
   private async stopActiveTask(): Promise<void> {
     if (!this.pluginId || !this.deviceId) return;
+    const epoch = this.sessionEpoch;
+    // Drop queued prompts before Core acknowledges the stop and emits RUN_FINISHED.
+    this.emitState({ ...this.currentState, followUpQueue: [] });
     try {
       const res = await fetch(`${this.apiBase()}/api/v1/tasks/stop`, {
         method: "POST",
@@ -551,11 +569,12 @@ export class CoreWSTransport implements HostTransport {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pluginId: this.pluginId, deviceId: this.deviceId }),
       });
-      if (!res.ok) {
+      if (this.sessionEpoch !== epoch || this.disposed) return;
+      if (!res.ok && res.status !== 404) {
         const json = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(json.error ?? `HTTP ${res.status}`);
       }
-      this.emitState({ ...this.currentState, isRunning: false, activeTurnPhase: "idle" });
+      this.emitState({ ...this.currentState, isRunning: false, pendingQuestion: null, activeTurnPhase: "idle" });
       this.onRunStatusChange?.("idle");
     } catch (err) {
       this.shell.notify("error", err instanceof Error ? err.message : "Failed to stop active task");
@@ -622,10 +641,7 @@ export class CoreWSTransport implements HostTransport {
     if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
     if (typeof msg.seq === "number" && Number.isFinite(msg.seq) && msg.seq > this._lastSeq) this._lastSeq = Math.trunc(msg.seq);
 
-    if (typeof msg.sessionId === "string" && msg.sessionId && !this.currentState.activeSessionId) {
-      this.currentState = { ...this.currentState, activeSessionId: msg.sessionId };
-      this.onSessionChange?.(msg.sessionId);
-    }
+    if (typeof msg.sessionId === "string" && msg.sessionId !== this.activeSessionId) return;
 
     if (msg.type === "agui" && asRec(msg.event)) {
       this.handleAgUiEvent(asRec(msg.event)!, typeof msg.turnId === "string" ? msg.turnId : undefined);

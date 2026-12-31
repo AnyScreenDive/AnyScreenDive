@@ -46,7 +46,13 @@ export interface StreamHubState {
 
 export type StreamHubEvent =
   | { readonly type: "frame"; readonly header: DecodedFrameHeader; readonly rawPacket: Uint8Array; readonly nowMs: number }
-  | { readonly type: "viewer_joined"; readonly viewerId: string; readonly bufferedAmount: number; readonly nowMs: number }
+  | {
+      readonly type: "viewer_joined";
+      readonly viewerId: string;
+      readonly bufferedAmount: number;
+      readonly nowMs: number;
+      readonly hasUpstream?: boolean;
+    }
   | { readonly type: "viewer_left"; readonly viewerId: string }
   | { readonly type: "viewer_buffer"; readonly viewerId: string; readonly bufferedAmount: number; readonly nowMs: number }
   | { readonly type: "upstream_reset" };
@@ -174,7 +180,7 @@ export function reduceStreamHubState(
       }
 
       let lastKf = state.lastKeyframeRequestAtMs;
-      if (!synced) {
+      if (!synced && event.hasUpstream !== false) {
         lastKf = maybeRequestKeyframe(state, event.nowMs, "late_joiner_sync", effects);
       }
 
@@ -216,7 +222,14 @@ export function reduceStreamHubState(
         event.bufferedAmount <= STREAM_LIMITS.LOW_WATER_BYTES &&
         event.nowMs >= gate.nextRefreshRequestAtMs
       ) {
-        lastKf = maybeRequestKeyframe(state, event.nowMs, "backpressure_recovered", effects);
+        const nextLastKf = maybeRequestKeyframe(state, event.nowMs, "backpressure_recovered", effects);
+        if (nextLastKf !== lastKf) {
+          lastKf = nextLastKf;
+          gate = {
+            ...gate,
+            nextRefreshRequestAtMs: event.nowMs + computeRefreshBackoffMs(Math.max(1, gate.lagCount)),
+          };
+        }
       }
 
       return {
@@ -263,8 +276,11 @@ export function reduceStreamHubState(
       }
 
       if (header.kind === "config") {
-        for (const id of Object.keys(state.viewers)) {
-          effects.push({ type: "send", viewerId: id, packet: rawPacket });
+        // Send 0x40 immediately only to synced viewers; awaiting viewers receive configPacket with next keyframe.
+        for (const [id, v] of Object.entries(state.viewers)) {
+          if (v.gate.phase === "synced") {
+            effects.push({ type: "send", viewerId: id, packet: rawPacket });
+          }
         }
         return { nextState: { ...state, configPacket: rawPacket }, effects };
       }
@@ -447,13 +463,14 @@ export function reduceStreamHubState(
         };
       }
 
-      // Incremental dirty-rect tile (incl. copy-rect)
+      // Incremental dirty-rect tile (incl. copy-rect): abort any incomplete refresh batch.
+      const abortedRefresh = state.refreshInProgress;
       let tileLog = state.tileLog;
       let tileLogBytes = state.tileLogBytes;
       let tileLogTruncated = state.tileLogTruncated;
       if (
+        !abortedRefresh &&
         !tileLogTruncated &&
-        !state.refreshInProgress &&
         tileLog.length < STREAM_LIMITS.TILE_LOG_MAX_TILES &&
         tileLogBytes + rawPacket.byteLength <= STREAM_LIMITS.TILE_LOG_MAX_BYTES
       ) {
@@ -466,7 +483,10 @@ export function reduceStreamHubState(
       const nextViewers: Record<string, StreamViewerState> = {};
       for (const [id, v] of Object.entries(state.viewers)) {
         if (v.gate.phase === "awaiting") {
-          nextViewers[id] = v;
+          nextViewers[id] =
+            abortedRefresh && v.gate.receivingRefresh
+              ? { ...v, gate: { ...v.gate, receivingRefresh: false } }
+              : v;
           continue;
         }
         if (v.bufferedAmount > STREAM_LIMITS.HIGH_WATER_BYTES) {
@@ -487,7 +507,14 @@ export function reduceStreamHubState(
       }
 
       return {
-        nextState: { ...state, tileLog, tileLogBytes, tileLogTruncated, viewers: nextViewers },
+        nextState: {
+          ...state,
+          tileLog,
+          tileLogBytes,
+          tileLogTruncated,
+          refreshInProgress: false,
+          viewers: nextViewers,
+        },
         effects,
       };
     }

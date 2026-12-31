@@ -86,6 +86,7 @@ export interface LlmEndpointViewDTO {
   readonly model?: string;
   readonly apiKeyEnv?: string;
   readonly hasApiKey?: boolean;
+  readonly keyOptional?: boolean;
   readonly statefulKvCache?: boolean;
 }
 
@@ -97,6 +98,7 @@ export interface LlmModelConfigDTO {
   readonly provider?: "openai-compatible" | "anthropic" | "deepseek" | "ollama" | string;
   readonly baseUrl?: string;
   readonly hasApiKey?: boolean;
+  readonly keyOptional?: boolean;
   readonly statefulKvCache?: boolean;
   readonly piModel?: string;
   readonly piThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";

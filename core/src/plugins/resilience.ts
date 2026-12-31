@@ -271,23 +271,18 @@ export interface ResilientDeviceDriverPort extends DeviceDriverPort {
   getActiveLeaseCount(): number;
 }
 
-function isTimeoutError(err: unknown, signal: AbortSignal, outer?: AbortSignal): boolean {
-  if (outer?.aborted) return false;
-  if (signal.aborted) return true;
-  if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
-    return true;
-  }
-  return false;
+function isTimeoutError(_err: unknown, signal: AbortSignal, outer?: AbortSignal): boolean {
+  return !outer?.aborted && signal.aborted;
 }
 
-function maxInputTextLength(events: readonly DeviceInputEvent[]): number {
-  let maxLen = 0;
+function totalInputTextLength(events: readonly DeviceInputEvent[]): number {
+  let total = 0;
   for (const ev of events) {
-    if ((ev.type === "text" || ev.type === "clipboard") && ev.text.length > maxLen) {
-      maxLen = ev.text.length;
+    if (ev.type === "text" || ev.type === "clipboard") {
+      total += ev.text.length;
     }
   }
-  return maxLen;
+  return total;
 }
 
 function raceCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -332,9 +327,20 @@ export function withDriverResilience(
   let discoveryState = createInitialDiscoveryState();
   let inFlightList: Promise<DeviceDTO[]> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let stopped = false;
   const leaseTimers = new Map<string, ReturnType<typeof setInterval>>();
   const leaseRefCounts = new Map<string, number>();
+  const inFlightLeases = new Map<string, Promise<void>>();
   const toolsCache = new Map<string, { value: ToolkitSpec[]; expiresAtMs: number }>();
+
+  const clearDeviceLease = (deviceId: string): void => {
+    const timer = leaseTimers.get(deviceId);
+    if (timer) {
+      clearInterval(timer);
+      leaseTimers.delete(deviceId);
+    }
+    leaseRefCounts.delete(deviceId);
+  };
 
   const collectActiveDeviceIds = (): ReadonlySet<string> => {
     const active = new Set<string>(leaseRefCounts.keys());
@@ -353,6 +359,7 @@ export function withDriverResilience(
     for (const eff of effects) {
       if (eff.type === "evict_device") {
         toolsCache.delete(eff.deviceId);
+        clearDeviceLease(eff.deviceId);
         policy.onEvictDevice?.(eff.deviceId);
       } else if (eff.type === "emit_devices") {
         policy.onDevicesUpdated?.(eff.devices, eff.stale);
@@ -545,15 +552,17 @@ export function withDriverResilience(
       : undefined,
 
     deleteDevice: inner.deleteDevice
-      ? (deviceId: DeviceId, options?: OspCallOptions) => {
+      ? async (deviceId: DeviceId, options?: OspCallOptions) => {
           const timeoutMs = options?.timeoutMs ?? deleteDeviceTimeoutMs;
-          return runTimed(
+          await runTimed(
             timeoutMs,
             options?.signal,
             CORE_ERROR_CODES.PLUGIN_TIMEOUT,
             `deleteDevice(${inner.pluginId}:${deviceId})`,
             (signal) => inner.deleteDevice!(deviceId, { signal, timeoutMs }),
           );
+          clearDeviceLease(deviceId);
+          toolsCache.delete(deviceId);
         }
       : undefined,
 
@@ -568,14 +577,7 @@ export function withDriverResilience(
         0,
       );
       const scrollCount = events.reduce((n, ev) => n + (ev.type === "scroll" ? 1 : 0), 0);
-      const scrollBudgetMs =
-        scrollCount > 0
-          ? Math.min(OSP_TIMEOUTS_MS.INPUT_MAX, 8_000 + (scrollCount - 1) * 500) + totalWaitMs
-          : 0;
-      const budgetMs = Math.max(
-        computeInputTimeoutMs(maxInputTextLength(events), totalWaitMs),
-        scrollBudgetMs,
-      );
+      const budgetMs = computeInputTimeoutMs(totalInputTextLength(events), totalWaitMs, scrollCount);
       return runTimed(
         budgetMs,
         options?.signal,
@@ -703,20 +705,46 @@ export function withDriverResilience(
     },
 
     async ensureLease(deviceId: DeviceId, meta?: Record<string, unknown>): Promise<void> {
-      const refs = leaseRefCounts.get(deviceId) ?? 0;
-      leaseRefCounts.set(deviceId, refs + 1);
-      if (refs === 0) {
+      if (stopped) return;
+      const existingInFlight = inFlightLeases.get(deviceId);
+      if (existingInFlight) {
+        leaseRefCounts.set(deviceId, (leaseRefCounts.get(deviceId) ?? 0) + 1);
         try {
-          await port.lease(deviceId, {
-            ttlSeconds: OSP_TIMEOUTS_MS.DEFAULT_LEASE_TTL_SECONDS,
-            meta,
-          });
-          port.startLeaseAutoRenew(deviceId, meta);
+          await existingInFlight;
         } catch (err) {
           const after = (leaseRefCounts.get(deviceId) ?? 1) - 1;
           if (after <= 0) leaseRefCounts.delete(deviceId);
           else leaseRefCounts.set(deviceId, after);
           throw err;
+        }
+        return;
+      }
+      const refs = leaseRefCounts.get(deviceId) ?? 0;
+      leaseRefCounts.set(deviceId, refs + 1);
+      if (refs === 0) {
+        const acquire = (async () => {
+          await port.lease(deviceId, {
+            ttlSeconds: OSP_TIMEOUTS_MS.DEFAULT_LEASE_TTL_SECONDS,
+            meta,
+          });
+          if (stopped || (leaseRefCounts.get(deviceId) ?? 0) <= 0) {
+            void inner
+              .releaseLease(deviceId, { signal: AbortSignal.timeout(leaseTimeoutMs) })
+              .catch(() => {});
+            return;
+          }
+          port.startLeaseAutoRenew(deviceId, meta);
+        })();
+        inFlightLeases.set(deviceId, acquire);
+        try {
+          await acquire;
+        } catch (err) {
+          const after = (leaseRefCounts.get(deviceId) ?? 1) - 1;
+          if (after <= 0) leaseRefCounts.delete(deviceId);
+          else leaseRefCounts.set(deviceId, after);
+          throw err;
+        } finally {
+          if (inFlightLeases.get(deviceId) === acquire) inFlightLeases.delete(deviceId);
         }
       }
     },
@@ -737,6 +765,7 @@ export function withDriverResilience(
     },
 
     async stop(): Promise<void> {
+      stopped = true;
       port.stopDiscoveryPolling();
       await inner.stop();
     },

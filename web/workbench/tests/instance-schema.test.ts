@@ -56,6 +56,22 @@ describe("instanceConfigSchema form helpers", () => {
     assert.ok(invalid.fieldErrors.port);
     assert.ok(invalid.fieldErrors.endpoint);
 
+    const rejectedEnv = validateAndBuildInstancePayload(
+      schema,
+      fields,
+      {
+        ...draft,
+        name: "Ubuntu Desktop",
+        host: "127.0.0.1",
+        port: "5901",
+        endpoint: "https://example.org/vnc",
+        passwordEnv: "AWS_SECRET_ACCESS_KEY",
+      },
+      { password: true },
+    );
+    assert.equal(rejectedEnv.ok, false);
+    assert.ok(rejectedEnv.fieldErrors.password);
+
     const valid = validateAndBuildInstancePayload(
       schema,
       fields,
@@ -65,7 +81,7 @@ describe("instanceConfigSchema form helpers", () => {
         host: "127.0.0.1",
         port: "5901",
         endpoint: "https://example.org/vnc",
-        passwordEnv: "LAB_VNC_PASS",
+        passwordEnv: "VNC_PASSWORD",
       },
       { password: true },
     );
@@ -77,7 +93,7 @@ describe("instanceConfigSchema form helpers", () => {
       mode: "interactive",
       viewOnly: false,
       endpoint: "https://example.org/vnc",
-      passwordEnv: "LAB_VNC_PASS",
+      passwordEnv: "VNC_PASSWORD",
     });
   });
 

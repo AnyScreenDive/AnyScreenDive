@@ -87,9 +87,11 @@ def test_two_segment_urls_encode_colons_and_input_timeout() -> None:
     ws_url = build_device_ws_url("https://example.org", "usb-android", "192.0.2.5:5555")
     assert http_url == "http://127.0.0.1:19627/api/v1/devices/usb-android/192.0.2.5%3A5555/input"
     assert ws_url == "wss://example.org/ws/stream/usb-android/192.0.2.5%3A5555"
-    assert compute_input_timeout_s([{"type": "text", "text": "hello"}]) == pytest.approx(3.6)
-    assert compute_input_timeout_s([{"type": "wait", "durationMs": 700}]) == pytest.approx(4.2)
-    assert compute_input_timeout_s([{"type": "text", "text": "a" * 2000}]) == 15.0
+    assert compute_input_timeout_s([{"type": "text", "text": "hello"}]) == pytest.approx(5.6)
+    assert compute_input_timeout_s([{"type": "clipboard", "text": "world"}, {"type": "text", "text": "hello"}]) == pytest.approx(5.7)
+    assert compute_input_timeout_s([{"type": "scroll", "deltaY": 120}]) == pytest.approx(10.0)
+    assert compute_input_timeout_s([{"type": "wait", "durationMs": 700}]) == pytest.approx(6.2)
+    assert compute_input_timeout_s([{"type": "text", "text": "a" * 2000}]) == 17.0
 
 
 def test_sps_dimension_parsing() -> None:
@@ -250,8 +252,8 @@ def test_anyscreendive_llm_api_key_and_cli_api_key_env(monkeypatch: pytest.Monke
         monkeypatch.delenv(name, raising=False)
 
     monkeypatch.setenv("ANYSCREENDIVE_LLM_API_KEY", "asd-live-token-xyz")
-    base, key, model = resolve_llm_credentials(base_url="http://127.0.0.1:18123/v1", model="demo-model")
-    assert (base, key, model) == ("http://127.0.0.1:18123/v1", "asd-live-token-xyz", "demo-model")
+    base, key, model = resolve_llm_credentials(base_url="http://127.0.0.1:19999/v1", model="demo-model")
+    assert (base, key, model) == ("http://127.0.0.1:19999/v1", "asd-live-token-xyz", "demo-model")
     assert build_llm_headers(base, key)["Authorization"] == "Bearer asd-live-token-xyz"
 
     parser = _build_parser()

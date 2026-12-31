@@ -225,7 +225,7 @@ export function ChatComposer(props: ChatComposerProps) {
     setManualSkillOpen(false);
     setSkillDismissed(true);
     return true;
-  }, [props.onExportTranscript, transport, writeVal]);
+  }, [props.onExportTranscript, transport, writeVal, modelOptions]);
 
   const selectSlash = useCallback((it: SlashMenuItem) => {
     if (it.kind === "builtin") {
@@ -558,7 +558,7 @@ export function ChatComposer(props: ChatComposerProps) {
           <div className="toolbar-right flex items-center gap-1.5 flex-nowrap max-[480px]:flex-wrap max-[480px]:justify-end max-[480px]:gap-1 max-[480px]:max-w-full shrink-0 ml-auto">
             {(lineCount >= 3 || draftText.length > 120) && (
               <>
-                <span className="composer-draft-lines max-[480px]:hidden text-[11.5px] text-chat-tertiary whitespace-nowrap tabular">{pick(`${lineCount} lines`, `${lineCount} 行`)}</span>
+                <span className="composer-draft-lines max-[480px]:hidden text-[11.5px] text-chat-tertiary whitespace-nowrap tabular">{pick(`${lineCount} ${lineCount === 1 ? "line" : "lines"}`, `${lineCount} 行`)}</span>
                 <button type="button" className="ghost-clear whitespace-nowrap shrink-0" onClick={() => { historyIdxRef.current = -1; writeVal(""); inputRef.current?.focus(); }}>{pick("Clear", "清空")}</button>
               </>
             )}

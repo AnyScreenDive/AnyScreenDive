@@ -27,6 +27,8 @@ interface LocalSkillsStateLike {
   readonly disabledNames?: readonly string[];
 }
 
+import { isPathInsideDir } from "./session-persistence.ts";
+
 function buildInlineSkillDir(baseDir: string, pluginId: PluginId, sessionId: string): string {
   return path.join(baseDir, "_inline-skills", `${pluginId}-${sessionId}`);
 }
@@ -72,8 +74,12 @@ export async function resolveSessionSkills(opts: {
         ? opts.bundle.skills.filter((s) => deviceAllowSet.has(s.name))
         : opts.bundle.skills;
       if (filtered.length > 0) {
+        const inlineRoot = path.join(opts.sessionDir, "_inline-skills");
         const targetDir = buildInlineSkillDir(opts.sessionDir, opts.pluginId, opts.sessionId);
-        await mkdir(targetDir, { recursive: true });
+        if (!isPathInsideDir(targetDir, inlineRoot)) {
+          throw new Error(`Resolved inline skill dir escapes '${inlineRoot}'`);
+        }
+        await mkdir(targetDir, { recursive: true, mode: 0o700 });
         for (const inline of filtered) {
           const safeName = inline.name.replace(/[^A-Za-z0-9._-]/g, "_");
           const skillFolder = path.join(targetDir, safeName);

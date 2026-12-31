@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Real-device end-to-end verification and fault-drill harness runner (M2/M3 scaffold).
-// See docs/development-standards.md §8.2 for acceptance criteria.
+// E2E verification plan & preflight generator (checks Core reachability and emits plan.json).
+// For live automated 30-case evaluation execution, run:
+//   node evals/run-eval.mjs --suite all
+//   node evals/run-eval-webui.mjs --suite chrome|vnc|android
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -110,8 +112,13 @@ async function main() {
     process.exit(1);
   }
 
-  console.error(`PENDING: Core is reachable at ${health.url}, but full M2/M3 device/fault executors are not wired yet. Plan archived at ${manifestPath}`);
-  process.exit(1);
+  console.error(
+    `INFO: Core is reachable at ${health.url}. Plan archived at ${manifestPath}.\n` +
+      "Run live evaluations via:\n" +
+      "  node evals/run-eval.mjs --suite all\n" +
+      "  node evals/run-eval-webui.mjs --suite chrome",
+  );
+  process.exit(0);
 }
 
 await main();

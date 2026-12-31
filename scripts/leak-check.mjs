@@ -111,8 +111,12 @@ function isValidIpv4(ip) {
 }
 
 function runGit(args) {
+  return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+function runGitOptional(args) {
   try {
-    return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return runGit(args);
   } catch {
     return null;
   }
@@ -128,8 +132,11 @@ function shouldSkipPath(relPath) {
 }
 
 function scanGitHistory(findings) {
-  const head = runGit(["rev-parse", "--verify", "HEAD"]);
-  if (head === null) return 0;
+  const head = runGitOptional(["rev-parse", "--verify", "HEAD"]);
+  if (head === null) {
+    findings.push("git: unable to resolve HEAD (repository history missing)");
+    return 0;
+  }
 
   const meta = runGit(["log", "--format=%H%x09%ae%x09%ce"]);
   let commits = 0;
@@ -173,9 +180,15 @@ function scanGitHistory(findings) {
 }
 
 function scanFiles(findings) {
-  const tracked = (runGit(["ls-files"]) ?? "").split("\n").filter(Boolean);
-  const untracked = (runGit(["ls-files", "--others", "--exclude-standard"]) ?? "").split("\n").filter(Boolean);
+  const trackedRaw = runGit(["ls-files", "-z"]);
+  const untrackedRaw = runGit(["ls-files", "-z", "--others", "--exclude-standard"]);
+  const tracked = trackedRaw.split("\0").filter(Boolean);
+  const untracked = untrackedRaw.split("\0").filter(Boolean);
   const files = [...new Set([...tracked, ...untracked])].sort();
+  if (files.length === 0) {
+    findings.push("git: ls-files returned 0 files (failing closed)");
+    return 0;
+  }
   let scanned = 0;
 
   for (const relPath of files) {

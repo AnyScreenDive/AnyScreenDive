@@ -185,10 +185,26 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
         check.error ?? "Unauthorized",
       );
     }
-    if (runtime.isShuttingDown?.() && method === "POST" && pathname === "/api/v1/tasks") {
-      return jsonError(c, 503, CORE_ERROR_CODES.INTERNAL_ERROR, "Core server is shutting down.");
+    if (
+      runtime.isShuttingDown?.() &&
+      method === "POST" &&
+      (pathname === "/api/v1/tasks" ||
+        pathname === "/api/v1/sessions/send" ||
+        pathname === "/api/v1/plugins/register" ||
+        /^\/api\/v1\/devices\/[^/]+$/.test(pathname))
+    ) {
+      return jsonError(c, 503, CORE_ERROR_CODES.SERVICE_UNAVAILABLE, "Core server is shutting down.");
     }
     await next();
+    if (!c.res.headers.has("X-Content-Type-Options")) {
+      try {
+        c.res.headers.set("X-Content-Type-Options", "nosniff");
+        if (!c.res.headers.has("Referrer-Policy")) c.res.headers.set("Referrer-Policy", "no-referrer");
+        if (!c.res.headers.has("X-Frame-Options")) c.res.headers.set("X-Frame-Options", "SAMEORIGIN");
+      } catch {
+        // Ignore immutable redirect responses.
+      }
+    }
   });
 
   const buildHealth = (): CoreHealthResponse & { pluginsReady?: boolean } => {
@@ -298,6 +314,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
   app.all("/runs/*", (c) =>
     serveStaticFile(c.req.raw, dirs.runsDir ?? runtime.paths.runsDir, c.req.path.slice("/runs/".length), {
       immutable: false,
+      securityMode: "report",
     }),
   );
   app.all("/chat-media/*", (c) =>
@@ -305,7 +322,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
       c.req.raw,
       dirs.chatMediaDir ?? runtime.paths.chatMediaDir,
       c.req.path.slice("/chat-media/".length),
-      { immutable: true },
+      { immutable: true, securityMode: "untrusted" },
     ),
   );
   if (dirs.workbenchDir) {

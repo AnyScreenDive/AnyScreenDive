@@ -478,7 +478,6 @@ function createWorkerRuntime() {
     dirtyQueue.push(pkt);
     dirtyQueueBytes += pkt.tileData.byteLength;
 
-    if (pkt.isRefresh && pkt.isBatchEnd) return;
     if (pkt.isBatchEnd) {
       // If a full REFRESH..BATCH_END span sits inside dirtyQueue, drop everything before it.
       let refreshStart = -1;

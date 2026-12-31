@@ -293,7 +293,7 @@ describe("vnc-remote-desktop loopback integration", () => {
         password,
       });
       assert.equal(device.deletable, true);
-      assert.equal(device.transportScope, "network");
+      assert.equal(device.transportScope, "local");
       assert(device.capabilities.inputs.includes("resize"));
       assert.deepEqual(device.meta?.password, { hasValue: true });
       assert.equal(JSON.stringify(device).includes(password), false);
@@ -721,7 +721,31 @@ describe("vnc-remote-desktop loopback integration", () => {
       },
     });
     try {
+      // Pre-resize zero-frame state returns TILE_LOG_OVERFLOW -> triggers refresh instead of black screenshot.
       stream.emitSession(32, 32, false);
+      const initialShot = await stream.captureScreenshot(80);
+      assert.equal(refreshRequests, 1);
+      assert.equal(initialShot.width, 32);
+      assert.equal(initialShot.height, 32);
+      const initRaw = await sharp(Buffer.from(initialShot.data)).raw().toBuffer({ resolveWithObject: true });
+      const initCenter = (16 * initRaw.info.width + 16) * initRaw.info.channels;
+      assert(initRaw.data[initCenter + 1]! > 140 && initRaw.data[initCenter]! < 60, "expected green refresh frame");
+
+      // Multi-tile non-final isRefresh batch must not duplicate into pendingTiles; final batch replaces canvas cleanly.
+      await stream.pushUpdate({
+        isRefresh: true,
+        rects: [
+          { kind: "fill", x: 0, y: 0, w: 16, h: 32, r: 220, g: 20, b: 20 },
+          { kind: "fill", x: 16, y: 0, w: 16, h: 32, r: 20, g: 40, b: 220 },
+        ],
+      });
+      const splitShot = await stream.captureScreenshot(80);
+      const splitRaw = await sharp(Buffer.from(splitShot.data)).raw().toBuffer({ resolveWithObject: true });
+      const leftPx = (16 * splitRaw.info.width + 8) * splitRaw.info.channels;
+      const rightPx = (16 * splitRaw.info.width + 24) * splitRaw.info.channels;
+      assert(splitRaw.data[leftPx]! > 160 && splitRaw.data[leftPx + 1]! < 80, "expected red left refresh tile");
+      assert(splitRaw.data[rightPx + 2]! > 160 && splitRaw.data[rightPx]! < 80, "expected blue right refresh tile");
+
       // Corrupt JPEG tile must return an error without crashing the worker.
       await stream.pushUpdate({
         isRefresh: false,
@@ -739,7 +763,7 @@ describe("vnc-remote-desktop loopback integration", () => {
         });
       }
       const shot = await stream.captureScreenshot(80);
-      assert.equal(refreshRequests, 1);
+      assert.equal(refreshRequests, 2);
       assert.equal(shot.width, 32);
       assert.equal(shot.height, 32);
       const { data, info } = await sharp(Buffer.from(shot.data)).raw().toBuffer({ resolveWithObject: true });
@@ -828,6 +852,100 @@ describe("vnc-remote-desktop loopback integration", () => {
     } finally {
       await plugin.stop();
       await mock.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates passwordEnv, transportScope, tool generation guards, and omits raw RFB banner bytes", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-audit-"));
+    const password = "auditPw";
+    const jpeg = await sharp({
+      create: { width: 16, height: 16, channels: 3, background: { r: 20, g: 120, b: 200 } },
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const mock = await startMockRfbServer(password, jpeg);
+    const bannerServer = createServer((sock) => {
+      sock.write("SECRET_BAN1\n", "ascii");
+    });
+    await new Promise<void>((resolve) => bannerServer.listen(0, "127.0.0.1", resolve));
+    const bannerPort = (bannerServer.address() as { port: number }).port;
+
+    const createPlugin = await loadBuiltPlugin();
+    const plugin = await createPlugin({
+      dataDir,
+      configDir: dataDir,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          plugin.createDevice!({
+            name: "Bad Env",
+            host: "127.0.0.1",
+            port: mock.port,
+            passwordEnv: "AWS_SECRET_ACCESS_KEY",
+          }),
+        (err: { errorCode?: string; status?: number }) =>
+          err.errorCode === "INVALID_INSTANCE_CONFIG" && err.status === 400,
+      );
+
+      const localDev = await plugin.createDevice!({
+        name: "Local VNC",
+        host: "127.0.0.1",
+        port: mock.port,
+        password,
+      });
+      const remoteDev = await plugin.createDevice!({
+        name: "Remote VNC",
+        host: "vnc.example.org",
+        port: 5900,
+        passwordEnv: "MY_VNC_PASSWORD",
+      });
+      const badBanner = await plugin.createDevice!({
+        name: "Bad Banner",
+        host: "127.0.0.1",
+        port: bannerPort,
+      });
+      assert.equal(localDev.transportScope, "local");
+      assert.equal(remoteDev.transportScope, "network");
+
+      // generation=0 is ignored; mismatched >=1 throws 409 STALE_TARGET_GENERATION on both sendInput and callTool.
+      await plugin.sendInput(localDev.id, [{ type: "key", key: "a" }], parseGenerationId(0));
+      await assert.rejects(
+        () =>
+          plugin.callTool(localDev.id, "vnc-remote-desktop", "send_shortcut", {
+            args: { shortcut: "Ctrl+c" },
+            expectedGeneration: parseGenerationId(99),
+          }),
+        (err: { errorCode?: string; status?: number }) =>
+          err.errorCode === "STALE_TARGET_GENERATION" && err.status === 409,
+      );
+      await assert.rejects(
+        () =>
+          plugin.callTool(localDev.id, "vnc-remote-desktop", "send_shortcut", {
+            args: { shortcut: "Ctrl+c" },
+            generation: parseGenerationId(42),
+          }),
+        (err: { errorCode?: string; status?: number }) =>
+          err.errorCode === "STALE_TARGET_GENERATION" && err.status === 409,
+      );
+
+      await assert.rejects(
+        () => plugin.screenshot(badBanner.id),
+        (err: Error) =>
+          err.message === "Invalid RFB version banner from server" && !err.message.includes("SECRET_BAN1"),
+      );
+
+      await plugin.deleteDevice!(localDev.id);
+      await plugin.deleteDevice!(remoteDev.id);
+      await plugin.deleteDevice!(badBanner.id);
+    } finally {
+      await plugin.stop();
+      await mock.close();
+      await new Promise<void>((resolve) => bannerServer.close(() => resolve()));
       await rm(dataDir, { recursive: true, force: true });
     }
   });

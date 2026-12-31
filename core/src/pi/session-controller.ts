@@ -10,7 +10,7 @@
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type {
   DeviceCapabilities,
@@ -82,6 +82,7 @@ export interface SessionControllerOptions {
   readonly deviceName?: string;
   readonly platform: string;
   readonly cwd: string;
+  readonly bashCwd?: string;
   readonly sessionDir: string;
   readonly mediaRoot: string;
   readonly port: DeviceDriverPort;
@@ -194,6 +195,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     stageTotal?: number | null;
     phase?: string | null;
     liveTailLines?: string[] | null;
+    precedingText?: string | null;
     runCard?: RunCard | null;
   }> = [];
   private activeAssistantSurfaces: AgUiSurface[] = [];
@@ -217,6 +219,9 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.sessionDir = opts.sessionDir;
     this.mediaRoot = opts.mediaRoot;
     this.askUserState = createAskUserRuntimeState(opts.interactionMode ?? "interactive");
+    this.serialQueue.on("idle", () => {
+      if (!this.isTurnActive) this.emit("turn_idle", this.sessionId);
+    });
     this.accumulator = new TurnEventAccumulator({
       getThreadId: () => this.sessionId,
       emit: (payload) => {
@@ -323,6 +328,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 
   async abortActiveTurn(): Promise<void> {
+    this.serialQueue.clear();
     this.activeAbort?.abort();
     await this.session?.abort?.();
   }
@@ -372,6 +378,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         toolName: String(ev.toolCallName ?? "tool"),
         argsSummary: String(ev.argsSummary ?? ""),
         status: "running",
+        ...(typeof ev.precedingText === "string" && ev.precedingText ? { precedingText: ev.precedingText } : {}),
       });
       return;
     }
@@ -422,7 +429,21 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       this.hydratePromise = (async () => {
         const existing = await readUiProjection(this.sessionDir, this.sessionId);
         this.projectionHydrated = true;
-        if (!existing) return;
+        if (!existing) {
+          const names = await readdir(this.sessionDir).catch(() => [] as string[]);
+          let newest: { file: string; mtimeMs: number } | null = null;
+          for (const name of names) {
+            if (name !== `${this.sessionId}.jsonl` && !name.endsWith(`_${this.sessionId}.jsonl`)) continue;
+            const file = path.join(this.sessionDir, name);
+            if (!isPathInsideDir(file, this.sessionDir)) continue;
+            const info = await stat(file).catch(() => null);
+            if (info?.isFile() && (!newest || info.mtimeMs >= newest.mtimeMs)) {
+              newest = { file, mtimeMs: info.mtimeMs };
+            }
+          }
+          if (newest) this.jsonlPath = newest.file;
+          return;
+        }
         this.projectionMessages = [...existing.messages];
         this.lastUserPrompt = existing.lastOriginalUserPrompt || this.lastUserPrompt;
         if (typeof existing.jsonlPath === "string" && existing.jsonlPath) this.jsonlPath = existing.jsonlPath;
@@ -630,7 +651,9 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       allowedEnvKeys,
     );
 
-    const bashTool = runtime.createBashToolDefinition(this.opts.cwd, {
+    const bashCwd = this.opts.bashCwd ?? path.join(this.opts.cwd, "scratch");
+    await mkdir(bashCwd, { recursive: true, mode: 0o700 });
+    const bashTool = runtime.createBashToolDefinition(bashCwd, {
       spawnHook: (spawnCtx) => ({
         ...spawnCtx,
         env: { ...isolatedEnv },
@@ -767,7 +790,16 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     stack.defer(() => created.session.dispose?.());
     if (created.session.subscribe) {
       const unsub = created.session.subscribe((event) => {
-        this.accumulator.handleSessionEvent(event as unknown as Record<string, unknown>);
+        const rec = event as unknown as Record<string, unknown>;
+        this.accumulator.handleSessionEvent(rec);
+        if (
+          rec.type === "tool_execution_end" &&
+          rec.toolName === "ask_user" &&
+          this.askUserState.getPendingQuestion() !== null &&
+          this.askUserState.getInteractionMode() === "non_interactive"
+        ) {
+          void this.session?.abort?.();
+        }
       });
       stack.defer(() => unsub());
     }
@@ -830,6 +862,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       );
       await this.persistProjection();
       let finalText = "";
+      let finalTrailingText: string | undefined;
       let finalThinking = "";
       let thinkingDurationMs: number | undefined;
       let turnDurationMs: number | undefined;
@@ -838,6 +871,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       const captureTurnEnd = (payload: Record<string, unknown>) => {
         if (payload.type !== "turn_end") return;
         if (typeof payload.text === "string") finalText = payload.text;
+        if (typeof payload.trailingText === "string") finalTrailingText = payload.trailingText;
         if (typeof payload.thinking === "string") finalThinking = payload.thinking;
         if (typeof payload.thinkingDurationMs === "number") thinkingDurationMs = payload.thinkingDurationMs;
         if (typeof payload.turnDurationMs === "number") turnDurationMs = payload.turnDurationMs;
@@ -847,10 +881,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       this.on("event", captureTurnEnd);
       try {
         const session = await this.ensureSession();
+        if (abort.signal.aborted) {
+          throw new DOMException("Turn aborted before start", "AbortError");
+        }
         if (Array.isArray(session.messages) && session.messages.length > 0) {
           const pruned = pruneHistoricalContextImages(session.messages, {
             statefulKvCache: this.activeLlmConfig.statefulKvCache,
-            keepRecentTurns: 1,
+            keepRecentTurns: 0,
           });
           if (pruned.replacedCount > 0) {
             session.messages.splice(0, session.messages.length, ...pruned.messages);
@@ -859,7 +896,11 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         const images = this.contextImages.normalizePromptImages(input.images);
         await session.prompt(input.prompt, images.length ? { images } : undefined);
         this.accumulator.finalizeTurn();
-        await this.persistAssistantTurn(finalText || (finalError ?? ""), {
+        const hasPreceding = this.activeAssistantTools.some((t) => Boolean(t.precedingText));
+        const persistedText = hasPreceding
+          ? (finalTrailingText ?? finalText) || (finalError ?? "")
+          : finalText || (finalError ?? "");
+        await this.persistAssistantTurn(persistedText, {
           thinkingText: finalThinking,
           thinkingDurationMs,
           turnDurationMs,
@@ -869,7 +910,9 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.accumulator.finalizeTurn(msg);
-        await this.persistAssistantTurn(finalText || msg, {
+        const hasPreceding = this.activeAssistantTools.some((t) => Boolean(t.precedingText));
+        const persistedText = hasPreceding ? (finalTrailingText ?? "") || msg : finalText || msg;
+        await this.persistAssistantTurn(persistedText, {
           thinkingText: finalThinking,
           thinkingDurationMs,
           turnDurationMs,
@@ -884,7 +927,6 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       await Promise.resolve(this.opts.onTurnEnd?.(this.pluginId, this.deviceId)).catch(() => {});
       this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
       if (this.activeAbort === abort) this.activeAbort = null;
-      this.emit("turn_idle", this.sessionId);
     }
   }
 
@@ -902,7 +944,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       await this.pendingPersist.catch(() => {});
       await this.releaseActiveSessionRuntime();
       if (this.inlineSkillDir) {
-        await rm(this.inlineSkillDir, { recursive: true, force: true }).catch(() => {});
+        const inlineRoot = path.join(this.sessionDir, "_inline-skills");
+        if (isPathInsideDir(this.inlineSkillDir, inlineRoot)) {
+          await rm(this.inlineSkillDir, { recursive: true, force: true }).catch(() => {});
+        }
         this.inlineSkillDir = null;
       }
     })();

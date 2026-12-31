@@ -29,6 +29,7 @@ export interface GlobalSessionSummaryItem extends SessionSummaryItem {
   readonly sessionDir: string;
   readonly jsonlPath: string | null;
   readonly projectionPath: string;
+  readonly lastOutcome: string | null;
 }
 
 export interface ResolvedSessionLocation {
@@ -91,11 +92,41 @@ function extractJsonlSessionId(fileName: string): string | null {
   return isValidSessionId(base) ? base : null;
 }
 
+function extractMessageText(message: unknown): string {
+  if (typeof message === "string") return message;
+  if (!message || typeof message !== "object") return "";
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
+        const text = (block as { text?: unknown }).text;
+        if (typeof text === "string" && text.trim()) return text;
+      }
+    }
+  }
+  return "";
+}
+
+function extractLastOutcome(proj: PiSessionUIProjection | null): string | null {
+  const msgs = proj?.messages;
+  if (!Array.isArray(msgs)) return null;
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const msg = msgs[i];
+    const outcome =
+      msg?.runCard?.outcome ??
+      msg?.toolCalls?.findLast((tc) => tc.runCard?.outcome)?.runCard?.outcome ??
+      null;
+    if (outcome) return outcome;
+  }
+  return null;
+}
+
 export class GlobalSessionIndex {
   readonly piSessionsRoot: string;
   private readonly cache = new Map<string, CachedEntry>();
   private readonly bySessionId = new Map<string, GlobalSessionSummaryItem>();
-  private generation = 0;
+  private readonly dirtyKeys = new Set<string>();
   private hasScanned = false;
 
   constructor(piSessionsRoot: string) {
@@ -103,15 +134,18 @@ export class GlobalSessionIndex {
   }
 
   invalidate(sessionId?: string): void {
-    this.generation += 1;
     if (sessionId) {
       this.bySessionId.delete(sessionId);
       for (const key of this.cache.keys()) {
-        if (key.endsWith(`\0${sessionId}`)) this.cache.delete(key);
+        if (key.endsWith(`\0${sessionId}`)) {
+          this.cache.delete(key);
+          this.dirtyKeys.add(key);
+        }
       }
     } else {
       this.cache.clear();
       this.bySessionId.clear();
+      this.dirtyKeys.clear();
       this.hasScanned = false;
     }
   }
@@ -137,11 +171,12 @@ export class GlobalSessionIndex {
     const jsonlRes = cand.jsonl && !proj ? await readJsonlFileTolerant(cand.jsonl.fullPath) : null;
 
     const firstUser = proj?.messages?.find((m) => m.role === "user" && typeof m.text === "string" && m.text.trim());
-    const fallbackTitle = jsonlRes?.entries.find((e) => e.type === "message")?.message;
+    const firstJsonlMsg = jsonlRes?.entries.find((e) => e.type === "message");
+    const fallbackTitle = extractMessageText(firstJsonlMsg?.message);
     const title = (
       proj?.title ||
       (typeof firstUser?.text === "string" ? firstUser.text : "") ||
-      (typeof fallbackTitle === "string" ? fallbackTitle : "") ||
+      fallbackTitle ||
       cand.sessionId
     )
       .trim()
@@ -169,6 +204,7 @@ export class GlobalSessionIndex {
       sessionDir: cand.dir,
       jsonlPath: cand.jsonl?.fullPath ?? null,
       projectionPath: projPath,
+      lastOutcome: extractLastOutcome(proj),
     };
     return {
       dir: cand.dir,
@@ -184,7 +220,7 @@ export class GlobalSessionIndex {
   }
 
   async scan(): Promise<GlobalSessionSummaryItem[]> {
-    const gen = this.generation;
+    const dirtySnapshot = new Set(this.dirtyKeys);
     const dirs = await this.listTargetDirs();
     const groups = new Map<string, GroupCandidate>();
     const projEntries: Array<{ targetDir: string; subdirName: string; sessionId: string; entry: StatEntry }> = [];
@@ -304,7 +340,10 @@ export class GlobalSessionIndex {
       const built = await this.buildSummary(cand);
       if (!built) continue;
       seenKeys.add(key);
-      if (this.generation === gen) this.cache.set(key, built);
+      if (!this.dirtyKeys.has(key) || dirtySnapshot.has(key)) {
+        this.cache.set(key, built);
+        this.dirtyKeys.delete(key);
+      }
       results.push(built.summary);
     }
 
@@ -313,12 +352,10 @@ export class GlobalSessionIndex {
       const prev = deduped.get(item.sessionId);
       if (!prev || item.updatedAtMs > prev.updatedAtMs) deduped.set(item.sessionId, item);
     }
-    if (this.generation === gen) {
-      for (const key of this.cache.keys()) if (!seenKeys.has(key)) this.cache.delete(key);
-      this.bySessionId.clear();
-      for (const [id, item] of deduped.entries()) this.bySessionId.set(id, item);
-      this.hasScanned = true;
-    }
+    for (const key of this.cache.keys()) if (!seenKeys.has(key)) this.cache.delete(key);
+    this.bySessionId.clear();
+    for (const [id, item] of deduped.entries()) this.bySessionId.set(id, item);
+    this.hasScanned = true;
     return [...deduped.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs || b.sessionId.localeCompare(a.sessionId));
   }
 

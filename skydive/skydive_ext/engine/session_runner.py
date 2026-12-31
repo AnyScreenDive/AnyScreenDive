@@ -265,6 +265,7 @@ class SessionCoordinator(SessionStageMixin):
             sb, sk, sm, sd = self._strong_endpoint(use_resolved=False)
             skw: dict[str, Any] = {
                 "default_meta": self._default_meta, "base_url": sb, "api_key": sk, "model": sm, "dialect": sd,
+                "provider": self.cfg.provider,
                 "platform": self.device.platform, "package_name": self.cfg.target_package, "app_mode": self.cfg.app_mode,
                 "slot_id": self.cfg.slot_id, "chunk_steps": self.cfg.chunk_steps, "stateful_kv": self.cfg.stateful_kv,
                 **({"thinking_level": self.cfg.thinking_level} if self.cfg.thinking_level else {}),
@@ -301,7 +302,8 @@ class SessionCoordinator(SessionStageMixin):
             )
         )
         self.active_llm = self._provided_llm or _rh.ExtDualModeLLM(
-            self.app_cfg.llm, profile=p, session_id=self.run_id, slot_id=cfg.slot_id, stateful_kv=cfg.stateful_kv
+            self.app_cfg.llm, profile=p, session_id=self.run_id, slot_id=cfg.slot_id,
+            stateful_kv=cfg.stateful_kv, provider=cfg.provider,
         )
         self.run_context = {"platform": self.device.platform, "env": self.plan.meta.env, "swimlane": self.plan.meta.swimlane}
         self.pending_steps = list(self.plan.steps)
@@ -321,7 +323,7 @@ class SessionCoordinator(SessionStageMixin):
                 for st in self.plan.steps
             ]
             self.active_auditor = SidecarAuditor(
-                run_id=self.run_id, base_url=ab, api_key=ak, model=am, dialect=ad, slot_id=cfg.slot_id,
+                run_id=self.run_id, base_url=ab, api_key=ak, model=am, dialect=ad, provider=cfg.provider, slot_id=cfg.slot_id,
                 concurrency=1 if same_stateful else cfg.audit_concurrency, enabled=cfg.enable_audit,
                 max_edge=p.watch_max_edge, quality=p.jpeg_quality, defer_until_drain=same_stateful,
                 stateful_kv=cfg.stateful_kv,
@@ -435,7 +437,7 @@ class SessionCoordinator(SessionStageMixin):
             "raw_goal": self.plan.raw_goal, "replan_reason": replan_reason,
             "execution_context": self._build_execution_context(extra_note=extra_note),
             "default_meta": self.plan.meta,
-            "base_url": rb, "api_key": rk, "model": rm, "dialect": rd, "slot_id": self.cfg.slot_id,
+            "base_url": rb, "api_key": rk, "model": rm, "dialect": rd, "provider": self.cfg.provider, "slot_id": self.cfg.slot_id,
             "stateful_kv": self.cfg.stateful_kv,
             **({"chunk_steps": True} if self.cfg.chunk_steps else {}),
         }
@@ -652,6 +654,47 @@ class SessionCoordinator(SessionStageMixin):
             if self.executor is not None and getattr(self.executor, "has_write_action", False):
                 self.run_has_write_action = True
             self._attach_audits(await self.active_auditor.drain())
+            # If an earlier read-only/locate stage failed async audit before a later stage interacted and passed,
+            # re-audit that stage against the final settled frame rather than leaving a stale pre-action failure.
+            later_passed = [
+                o.stage_index for o in self.stage_outcomes
+                if o.stage_index not in self.superseded_stage_indices and o.status == "pass" and o.steps >= 1
+            ]
+            if later_passed and self.active_auditor is not None and hasattr(self.active_auditor, "enqueue"):
+                max_pass_idx = max(later_passed)
+                final_frame = self._enc(
+                    _sh._pick_freshest_frame(self.device, self.executor) if self.executor is not None else self.device.get_latest_frame()
+                )
+                reaudit_targets: list[tuple[_rs.StageOutcome, dict[str, Any]]] = []
+                if final_frame is not None:
+                    for o in self.stage_outcomes:
+                        if (
+                            o.stage_index < max_pass_idx
+                            and o.stage_index not in self.superseded_stage_indices
+                            and o.steps <= 1
+                            and o.audit is not None
+                            and o.audit.verdict != "skipped"
+                            and not o.audit.ok
+                            and (st_meta := self.step_meta_by_index.get(o.stage_index))
+                            and (step_obj := st_meta.get("step")) is not None
+                        ):
+                            reaudit_targets.append((o, {"step": step_obj}))
+                if reaudit_targets:
+                    for o, meta_d in reaudit_targets:
+                        step_obj = meta_d["step"]
+                        self.active_auditor.enqueue(
+                            stage_index=o.stage_index, action=step_obj.action, assert_spec=step_obj.assert_spec,
+                            frame=final_frame, context_frames=[], frame_paths=list(o.audit.frame_paths if o.audit else ()),
+                            extra_facts={"reaudit": "final_frame_after_subsequent_interaction"},
+                            sub_assertions=step_obj.sub_assertions, sub_actions=step_obj.sub_actions,
+                            sub_assertion_anchors=step_obj.sub_assertion_anchors, wait_for_prior=False,
+                        )
+                    re_results = await self.active_auditor.drain()
+                    re_by_st = {ar.stage_index: ar for ar in re_results if ar.ok and ar.verdict == "pass"}
+                    if re_by_st:
+                        for i, out in enumerate(self.stage_outcomes):
+                            if (ar := re_by_st.get(out.stage_index)) is not None:
+                                self.stage_outcomes[i] = out.model_copy(update={"audit": ar, "status": "pass"})
             for i, out in enumerate(self.stage_outcomes):
                 if out.stage_index not in self.superseded_stage_indices and out.status not in ("pass", "skipped") and not out.forensics_path:
                     self.stage_outcomes[i] = await self._with_forensics(out)

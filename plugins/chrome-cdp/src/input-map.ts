@@ -93,9 +93,15 @@ export function resolveLocateQueryCoords(opts: {
   const hasScreenSize = Boolean(opts.screenSize && opts.screenSize.width > 0 && opts.screenSize.height > 0);
   const fw = Math.max(1, hasScreenSize ? opts.screenSize!.width : opts.frameWidth);
   const fh = Math.max(1, hasScreenSize ? opts.screenSize!.height : opts.frameHeight);
+  const isNormalized =
+    opts.x >= 0 &&
+    opts.x <= 1 &&
+    opts.y >= 0 &&
+    opts.y <= 1 &&
+    !(opts.x === 1 && opts.y === 1);
   const inferred: LocateCoordSpace =
     opts.coordSpace ??
-    (opts.x >= 0 && opts.x <= 1 && opts.y >= 0 && opts.y <= 1
+    (isNormalized
       ? "normalized"
       : hasScreenSize || opts.x > vw || opts.y > vh
         ? "frame"

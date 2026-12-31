@@ -35,12 +35,12 @@ test("pruneHistoricalContextImages strips older images only when statefulKvCache
 
   const stateless = pruneHistoricalContextImages(messages, { statefulKvCache: false, keepRecentTurns: 1 });
   assert.equal(stateless.replacedCount, 1);
-  assert.equal((stateless.messages[0]?.content as Array<{ type: string }>)[1]?.type, "text");
-  assert.equal((stateless.messages[2]?.content as Array<{ type: string }>)[1]?.type, "image");
+  assert.equal((stateless.messages[0]!.content as Array<{ type: string }>)[1]?.type, "text");
+  assert.equal((stateless.messages[2]!.content as Array<{ type: string }>)[1]?.type, "image");
 
   const stateful = pruneHistoricalContextImages(messages, { statefulKvCache: true, keepRecentTurns: 1 });
   assert.equal(stateful.replacedCount, 0);
-  assert.equal((stateful.messages[0]?.content as Array<{ type: string }>)[1]?.type, "image");
+  assert.equal((stateful.messages[0]!.content as Array<{ type: string }>)[1]?.type, "image");
 });
 
 test("buildContextWindowState computes fill ratio and cache hit rate", () => {
@@ -68,10 +68,10 @@ test("pruneInTurnScreenshots keeps recent tool screenshots and respects stateful
   ];
   const stateless = pruneInTurnScreenshots(messages, { statefulKvCache: false, keepRecentImages: 2 });
   assert.equal(stateless.replacedCount, 1);
-  assert.equal((stateless.messages[0]?.content as Array<{ type: string }>)[0]?.type, "image");
-  assert.equal((stateless.messages[1]?.content as Array<{ type: string }>)[0]?.type, "text");
-  assert.equal((stateless.messages[2]?.content as Array<{ type: string }>)[0]?.type, "image");
-  assert.equal((stateless.messages[3]?.content as Array<{ type: string }>)[0]?.type, "image");
+  assert.equal((stateless.messages[0]!.content as Array<{ type: string }>)[0]?.type, "image");
+  assert.equal((stateless.messages[1]!.content as Array<{ type: string }>)[0]?.type, "text");
+  assert.equal((stateless.messages[2]!.content as Array<{ type: string }>)[0]?.type, "image");
+  assert.equal((stateless.messages[3]!.content as Array<{ type: string }>)[0]?.type, "image");
 
   const stateful = pruneInTurnScreenshots(messages, { statefulKvCache: true, keepRecentImages: 2 });
   assert.equal(stateful.replacedCount, 0);

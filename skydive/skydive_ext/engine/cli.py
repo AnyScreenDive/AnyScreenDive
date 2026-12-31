@@ -37,7 +37,7 @@ from .session_helpers import (
     resolve_recording_rel,
 )
 from .session_runner import begin_startup_capture, run_session
-from .splitter import SplitMeta, make_direct_plan, split_case_intent
+from .splitter import DEFAULT_SPLIT_CACHE_DIR, SplitMeta, make_direct_plan, split_case_intent
 
 
 class ParentStdinWatchdog:
@@ -162,6 +162,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     flush_done = threading.Event()
     watchdog: ParentStdinWatchdog | None = None
     capture_ref: list[StartupCaptureHandle | None] = [None]
+    device_ref: list[DeviceBackend | None] = [None]
 
     def _on_parent_eof() -> None:
         if interrupted_flag.is_set():
@@ -170,7 +171,10 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         try:
             rec_rel: str | None = None
             if (cap := capture_ref[0]) is not None:
-                rec_rel = resolve_recording_rel(run_dir, cap.stop_sync(timeout_s=3.0))
+                rec_rel = resolve_recording_rel(run_dir, cap.stop_sync(timeout_s=2.5))
+            if (dev := device_ref[0]) is not None and callable(fast_stop := getattr(dev, "stop_fast_sync", None)):
+                with contextlib.suppress(Exception):
+                    fast_stop()
             with contextlib.suppress(Exception):
                 reporter.write_interrupted(
                     case_name=case_name,
@@ -198,6 +202,9 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     device: DeviceBackend
     toolkit: RemoteHttpToolkit | None = None
     core_token = _resolve_core_token(args)
+    llm_api_key = _resolve_llm_api_key(args)
+    llm_provider = _cr.resolve_llm_provider(getattr(args, "provider", None))
+    reporter.add_secrets([s for s in (core_token, llm_api_key) if s])
     if args.osp_url and args.plugin_id and args.device_id:
         device = OspDeviceBackend(
             base_url=args.osp_url,
@@ -216,6 +223,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         device = CdpWebDeviceBackend(args.cdp_url, initial_url=target_url)
     else:
         device = LocalAdbDeviceBackend(serial=args.serial or "")
+    device_ref[0] = device
 
     try:
         if stop_event.is_set() or interrupted_flag.is_set():
@@ -246,7 +254,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
         registry = create_default_registry([toolkit] if toolkit is not None else ())
         stateful_kv = _cr.resolve_stateful_kv(explicit=True if args.stateful_kv else None)
-        llm_api_key = _resolve_llm_api_key(args)
+        cache_dir_raw = str(getattr(args, "splitter_cache_dir", "") or "").strip() or os.environ.get("ANYSCREENDIVE_SPLITTER_CACHE_DIR", "").strip()
+        splitter_cache_dir = Path(cache_dir_raw) if cache_dir_raw else DEFAULT_SPLIT_CACHE_DIR
         meta = SplitMeta(urls={"URL1": target_url} if target_url else {})
         if args.direct:
             plan = make_direct_plan(goal, meta=meta)
@@ -263,7 +272,10 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 api_key=sk,
                 model=sm,
                 dialect=sd,
+                provider=llm_provider,
                 stateful_kv=stateful_kv,
+                chunk_steps=not bool(getattr(args, "no_chunk_steps", False)),
+                cache_dir=splitter_cache_dir,
                 platform=device.platform,
                 splitter_hints=registry.splitter_hints(),
                 setup_tools=registry.setup_tools(),
@@ -278,12 +290,14 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             max_wall_sec=args.max_wall_sec,
             max_steps_per_stage=args.max_steps,
             dialect=args.dialect,
+            provider=llm_provider,
             base_url=args.base_url,
             api_key=llm_api_key,
             model=args.model,
             stateful_kv=stateful_kv,
             save_video=bool(args.save_video),
             enable_audit=not args.no_audit,
+            chunk_steps=not bool(getattr(args, "no_chunk_steps", False)),
             has_write_action=has_write,
         )
         if stop_event.is_set() or interrupted_flag.is_set():
@@ -367,6 +381,9 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--api-key-env", default="")
     r.add_argument("--model", default=None)
     r.add_argument("--dialect", default="deepseek")
+    r.add_argument("--provider", default="")
+    r.add_argument("--splitter-cache-dir", default="")
+    r.add_argument("--no-chunk-steps", action="store_true")
     r.add_argument("--stateful-kv", action="store_true")
     r.add_argument("--save-video", action="store_true")
     r.add_argument("--direct", action="store_true")

@@ -11,27 +11,6 @@ export interface PromptSummary {
   previewLines: string[];
 }
 
-const STOP = new Set([
-  "env",
-  "lane",
-  "ios",
-  "android",
-  "web",
-  "desktop",
-  "harmony",
-  "harmonyos",
-  "http",
-  "https",
-  "true",
-  "false",
-  "null",
-  "none",
-  "or",
-  "and",
-  "case",
-  "test",
-  "app",
-]);
 const STEP_RE =
   /^\s*(?:\d{1,3}\s*[.、)）]\s*\S|(?:第\s*\d{1,3}\s*步|步骤\s*\d{1,3}|Step\s*\d{1,3})\s*[:：.、\s]\s*\S)/i;
 const CONFIG_HEADER_RE =
@@ -56,18 +35,6 @@ const stripMd = (s: string) =>
     .replace(/\.{3,}/g, "…")
     .replace(/\s+/g, " ")
     .trim();
-const sanitizeLane = (t: string) => t.trim().replace(/[),.;:，。；：）\]}]+$/g, "");
-const validLane = (t?: string | null): t is string => {
-  if (!t) return false;
-  const c = sanitizeLane(t);
-  return (
-    c.length >= 2 &&
-    c.length <= 48 &&
-    /[a-zA-Z]/.test(c) &&
-    /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(c) &&
-    !STOP.has(c.toLowerCase())
-  );
-};
 const trunc = (s: string, max: number) => {
   if (s.length <= max) return s;
   const sl = s.slice(0, max),

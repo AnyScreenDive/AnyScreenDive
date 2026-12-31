@@ -4,6 +4,7 @@ import {
 } from "./store.ts";
 
 const MAX_BLOB_BYTES = 96 * 1024 * 1024;
+const MAX_BLOB_CACHE_ENTRIES = 2;
 const canUpgrade = (u: string) =>
   !!u && !u.startsWith("blob:") && !u.startsWith("data:")
   && (window.location?.protocol === "http:" || window.location?.protocol === "https:");
@@ -90,7 +91,12 @@ function applyPendingSeek(): boolean {
 
 async function upgradeVideoToBlob(rawUrl: string): Promise<string | null> {
   if (!canUpgrade(rawUrl)) return null;
-  if (blobUrlByRaw.has(rawUrl)) return blobUrlByRaw.get(rawUrl)!;
+  if (blobUrlByRaw.has(rawUrl)) {
+    const hit = blobUrlByRaw.get(rawUrl)!;
+    blobUrlByRaw.delete(rawUrl);
+    blobUrlByRaw.set(rawUrl, hit);
+    return hit;
+  }
   if (blobInFlight.has(rawUrl)) return blobInFlight.get(rawUrl)!;
   const task = (async () => {
     try {
@@ -100,6 +106,13 @@ async function upgradeVideoToBlob(rawUrl: string): Promise<string | null> {
       if (!blob?.size || blob.size > MAX_BLOB_BYTES) return null;
       const url = URL.createObjectURL(blob);
       blobUrlByRaw.set(rawUrl, url);
+      while (blobUrlByRaw.size > MAX_BLOB_CACHE_ENTRIES) {
+        const oldestKey = blobUrlByRaw.keys().next().value;
+        if (oldestKey === undefined || oldestKey === rawUrl) break;
+        const oldestUrl = blobUrlByRaw.get(oldestKey);
+        blobUrlByRaw.delete(oldestKey);
+        if (oldestUrl) safe(() => URL.revokeObjectURL(oldestUrl));
+      }
       if (currentRawUrl === rawUrl && videoEl.src !== url) {
         pendingSeekMs = pendingSeekMs ?? state.currentMs;
         pendingPlayAfterLoad = !videoEl.paused || state.playing;

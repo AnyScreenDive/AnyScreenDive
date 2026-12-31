@@ -259,6 +259,7 @@ export const zhCN = {
     noPreview: "选择一条报告查看详情。",
     searchPlaceholder: "搜索报告…",
     platformFilter: "按平台筛选",
+    platformWeb: "网页",
     selectAll: "全选",
     unselectAll: "取消全选",
     deleteSelected: "删除所选",
@@ -278,6 +279,7 @@ export const zhCN = {
     deleteConfirmBody: "确认删除「{{title}}」及其归档文件？",
     deleteBatchConfirmBody: "确认删除所选的 {{count}} 份报告及其归档文件？",
     deletedBatch: "已删除 {{count}} 份报告",
+    deleteBatchPartial: "已删除 {{succeeded}} 份，{{failed}} 份删除失败",
   },
   settings: {
     title: "设置",
@@ -301,6 +303,7 @@ export const zhCN = {
     llmApiKeyHint: "留空保持已存密钥或使用环境变量",
     llmApiKeySet: "已配置",
     llmApiKeyUnset: "未设置",
+    llmApiKeyOptionalOllama: "本地免密 (Ollama)",
     llmProvider: "厂商协议",
     statefulKvCache: "有状态 KV 缓存",
     statefulKvCacheHint: "仅在后端明确支持持久化 KV 缓存时开启。",

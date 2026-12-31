@@ -38,6 +38,7 @@ export interface CorePaths {
   readonly piAgentDir: string;
   readonly piSessionsDir: string;
   readonly chatMediaDir: string;
+  readonly scratchDir: string;
   readonly webShellProfileDir: string;
   pluginDataDir(pluginId: string): string;
   pluginLogFile(pluginId: string): string;
@@ -75,6 +76,7 @@ export function resolveCorePaths(opts: ResolveCorePathsOptions = {}): CorePaths 
     piAgentDir: join(dataRoot, "pi-agent"),
     piSessionsDir: join(dataRoot, "pi-sessions"),
     chatMediaDir: join(dataRoot, "chat-media"),
+    scratchDir: join(dataRoot, "scratch"),
     webShellProfileDir: join(dataRoot, "web-shell-profile"),
     pluginDataDir: (pluginId: string) => join(pluginsDataDir, parsePluginId(pluginId)),
     pluginLogFile: (pluginId: string) => join(pluginLogsDir, `${parsePluginId(pluginId)}.log`),
@@ -92,6 +94,7 @@ export async function ensureCoreDirs(paths: CorePaths): Promise<void> {
     mkdir(paths.runsDir, { recursive: true, mode: 0o700 }),
     mkdir(paths.piSessionsDir, { recursive: true, mode: 0o700 }),
     mkdir(paths.chatMediaDir, { recursive: true, mode: 0o700 }),
+    mkdir(paths.scratchDir, { recursive: true, mode: 0o700 }),
   ]);
 }
 
@@ -149,9 +152,13 @@ export async function writeAppControl(
   return normalized;
 }
 
-export async function removeAppControlIfOwned(filePath: string, pid: number): Promise<void> {
+export async function removeAppControlIfOwned(
+  filePath: string,
+  pid: number,
+  startToken?: string,
+): Promise<void> {
   const cur = await readAppControl(filePath);
-  if (cur && cur.pid === pid) {
-    await rm(filePath, { force: true });
-  }
+  if (!cur || cur.pid !== pid) return;
+  if (startToken && cur.startToken && cur.startToken !== startToken) return;
+  await rm(filePath, { force: true });
 }

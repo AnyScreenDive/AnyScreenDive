@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { isSupportedInstanceSchema } from "../lib/instance-schema.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO, PluginManifestDTO } from "../store/types.ts";
+import { canUseLlm } from "../store/llmProvider.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { AnyScreenDiveOrbLogo, BrandSquircleIcon, LiveStatusDot } from "./OrbLogo.tsx";
 import { MacDialog, MacTooltip } from "./ui/MacPrimitives.tsx";
@@ -77,7 +78,7 @@ export function DevicesHome() {
     if (!settings) void refreshSettingsAndStorage();
   }, [settings, refreshSettingsAndStorage]);
 
-  const hasLlmKey = Boolean(settings?.llm?.default?.hasApiKey ?? settings?.llm?.hasApiKey);
+  const hasLlmKey = canUseLlm(settings?.llm);
 
   const [confirmRemove, setConfirmRemove] = useState<DeviceItemDTO | null>(null);
   const [removing, setRemoving] = useState(false);

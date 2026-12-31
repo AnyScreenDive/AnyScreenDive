@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { ArrowUpRight, Check, ChevronDown, Eye, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -131,8 +131,8 @@ export function SessionDrawerPopover({
       .toLowerCase()
       .includes(q);
 
-  const deviceList = useMemo(() => sessions.filter(matchesQuery), [sessions, q]);
-  const allList = useMemo(() => globalItems.filter(matchesQuery), [globalItems, q]);
+  const deviceList = sessions.filter(matchesQuery);
+  const allList = globalItems.filter(matchesQuery);
 
   const tr = (key: string, optionsOrDefault: string | Record<string, unknown>) =>
     typeof optionsOrDefault === "string" ? t(key, optionsOrDefault) : t(key, optionsOrDefault);

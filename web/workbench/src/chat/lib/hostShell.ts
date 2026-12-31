@@ -1,3 +1,4 @@
+import { safeChatUrl } from "./safeUrl.ts";
 import type { ChatAction, ChatCoreAction, HostShellAction, PlatformKind, SwiftChatState, SwiftStreamDelta } from "../types";
 
 export type HostKind = "web-workbench";
@@ -52,6 +53,8 @@ export const isCoreAction = (a: ChatAction): a is ChatCoreAction => CORE_ACTION_
 export const isShellAction = (a: ChatAction): a is HostShellAction => SHELL_ACTION_TYPES.has(a.type as HostShellAction["type"]);
 
 export function dispatchToShell(shell: HostShellCapabilities, action: HostShellAction): void {
+  if ((action.type === "openURL" || action.type === "openExternal" || action.type === "openReport") &&
+    !safeChatUrl(action.url)) return;
   postToEmbedHost(action);
   switch (action.type) {
     case "ready": shell.ready?.(); return;
@@ -104,9 +107,12 @@ function triggerFilePicker(options?: PickImageOptions): Promise<File[]> {
 
 export function createWebShellCapabilities(overrides: Partial<HostShellCapabilities> = {}): HostShellCapabilities {
   const notify = overrides.notify ?? overrides.toast ?? ((level: ToastLevel, message: string) => emitEvent("anyscreendive:chat-toast", { level, message }));
-  const openExternal = overrides.openExternal ?? ((url: string) => {
-    if (url && typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
-  });
+  const openExternal = (url: string) => {
+    const safeUrl = safeChatUrl(url);
+    if (!safeUrl) return;
+    if (overrides.openExternal) overrides.openExternal(safeUrl);
+    else if (typeof window !== "undefined") window.open(safeUrl, "_blank", "noopener,noreferrer");
+  };
   const copyText = overrides.copyText ?? (async (text: string, toastMsg?: string) => {
     if (!text) return false;
     let ok = false;
@@ -139,8 +145,17 @@ export function createWebShellCapabilities(overrides: Partial<HostShellCapabilit
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   return {
-    openExternal, openURL: overrides.openURL ?? openExternal,
-    openReport: overrides.openReport ?? ((req) => { if (req.url) openExternal(req.url); }),
+    openExternal,
+    openURL: (url) => {
+      const safeUrl = safeChatUrl(url);
+      if (safeUrl) (overrides.openURL ?? openExternal)(safeUrl);
+    },
+    openReport: (req) => {
+      const url = safeChatUrl(req.url);
+      if (!url) return;
+      if (overrides.openReport) overrides.openReport({ ...req, url });
+      else openExternal(url);
+    },
     revealInFinder: overrides.revealInFinder ?? ((p) => emitEvent("anyscreendive:reveal-in-finder", { path: p })),
     copyText, pickImage: overrides.pickImage ?? triggerFilePicker, notify, toast: notify,
     openSettings: overrides.openSettings ?? (() => emitEvent("anyscreendive:open-settings")),

@@ -155,9 +155,16 @@ def crop_native_roi(
     return buf.getvalue(), (round(px1 / float(iw), 4), round(py1 / float(ih), 4), round(px2 / float(iw), 4), round(py2 / float(ih), 4)), round(scale, 4), (ow, oh)
 
 
-def build_roi_prompt_hint(native_frame_path: str | None, native_dims: tuple[int, int] | None = None) -> str:
+def build_roi_prompt_hint(native_frame_path: str | None, native_dims: tuple[int, int] | None = None, *, english: bool = False) -> str:
     if not native_frame_path:
         return ""
+    if english:
+        dim = f" (native {native_dims[0]}x{native_dims[1]})" if native_dims and native_dims[0] > 0 and native_dims[1] > 0 else ""
+        return (
+            f'\nHD ROI zoom{dim}: if tiny badges, dots, strikethroughs, or dense small text are hard to read in the scaled screenshot, '
+            'include optional `"roi_requests": [{"boxNorm": [x1, y1, x2, y2], "purpose": "reason"}]` (max 3, normalized 0..1) '
+            'to inspect 1:1 native crops; omit `roi_requests` when the full frame is already clear.'
+        )
     dim = f"（原图分辨率 {native_dims[0]}×{native_dims[1]}）" if native_dims and native_dims[0] > 0 and native_dims[1] > 0 else ""
     return (
         f'\n高清局部放大能力{dim}：若断言涉及极小角标、红点、删除线、圆角、细小图标或密集小字且整图缩放后难以看清，'
@@ -173,6 +180,7 @@ async def maybe_run_roi_followup(
     call_tier_fn: Callable[..., Awaitable[tuple[str, dict[str, Any] | None, str]]],
     system_prompt: str | None = None, max_tokens: int | None = None, expected_key_points: int = 0,
     require_key_points: bool = False, reporter: Any | None = None, run_dir: str | Path | None = None,
+    english: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None, list[dict[str, Any]]]:
     if not isinstance(parsed, dict) or native_frame is None or not native_frame_path:
         return parsed, None, []
@@ -193,18 +201,26 @@ async def maybe_run_roi_followup(
                 (fdir := Path(run_dir) / "frames").mkdir(parents=True, exist_ok=True)
                 (fdir / fname).write_bytes(cbytes)
             cpath = f"frames/{fname}"
-        purpose = str(req.get("purpose") or f"局部高清复核 #{i}").strip()
+        purpose = str(req.get("purpose") or (f"HD ROI review #{i}" if english else f"局部高清复核 #{i}")).strip()
         evs.append(RoiCropEvidence(native_frame_path, cpath, cbox, sc, purpose))
         cframes.append(ScreenFrame(jpeg_bytes=cbytes, width=cw, height=ch, seq=i, ts=time.time(), mime_type="image/jpeg", saved_path=cpath))
-        clabels.append(f"ROI_{i} ({'1:1原图' if abs(sc - 1.0) < 0.001 else f'{sc:.2f}x'}裁切 · {purpose[:36]})")
+        clabels.append(
+            f"ROI_{i} ({'1:1 native' if abs(sc - 1.0) < 0.001 else f'{sc:.2f}x'} crop · {purpose[:36]})"
+            if english else f"ROI_{i} ({'1:1原图' if abs(sc - 1.0) < 0.001 else f'{sc:.2f}x'}裁切 · {purpose[:36]})"
+        )
         cdescs.append(f"- ROI_{i} ({cpath}, boxNorm={list(cbox)}, scale={sc}): {purpose}")
     if not evs:
         return parsed, None, []
     bn = len(context_frames) + 1
-    eff_labels = list(frame_labels) if frame_labels and len(frame_labels) == bn else [f"F{i + 1}{'（终态帧）' if i == bn - 1 else ''}" for i in range(bn)]
+    end_tag = (" (final frame)" if english else "（终态帧）")
+    eff_labels = list(frame_labels) if frame_labels and len(frame_labels) == bn else [f"F{i + 1}{end_tag if i == bn - 1 else ''}" for i in range(bn)]
+    hdr = (
+        f"{base_prompt}\n\n[1:1 HD ROI Review] Native crops attached below; give the final verdict (do NOT emit `roi_requests` again):\n"
+        if english else f"{base_prompt}\n\n【1:1 高清裁切复核】已按要求从原图裁切以下高清局部区域并附于末尾，请结合原图与 1:1 高清裁切给出最终判定（本轮为最终复核，请勿再次输出 `roi_requests`）：\n"
+    )
     _, pf, mf = await call_tier_fn(
         is_tier2=True,
-        prompt_text=f"{base_prompt}\n\n【1:1 高清裁切复核】已按要求从原图裁切以下高清局部区域并附于末尾，请结合原图与 1:1 高清裁切给出最终判定（本轮为最终复核，请勿再次输出 `roi_requests`）：\n" + "\n".join(cdescs),
+        prompt_text=hdr + "\n".join(cdescs),
         frame=cframes[-1], context_frames=[*context_frames, main_frame, *cframes[:-1]],
         system_prompt=system_prompt, max_tokens=max_tokens, frame_labels=[*eff_labels, *clabels],
         expected_key_points=expected_key_points, require_key_points=require_key_points,

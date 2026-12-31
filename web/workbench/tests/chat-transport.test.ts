@@ -167,7 +167,8 @@ describe("chat transport AG-UI reducer and persistence", () => {
     }, "t4", 5650);
 
     const msg = r.state.messages[0]!;
-    assert.equal(msg.text, "Checking now.\n\n## Verdict: PASS");
+    assert.equal(msg.toolCalls?.[0]?.precedingText, "Checking now.");
+    assert.equal(msg.text, "## Verdict: PASS");
     assert.equal(msg.needsParagraphBreak, false);
     assert.equal(msg.turnDurationMs, 4600);
     assert.deepEqual(msg.tokenUsage, { input: 100, output: 20, cached: 50 });

@@ -22,10 +22,10 @@ import {
   type PluginId,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
-import { isLoopbackHostname, readJsonFile, type CoreLogger } from "../shared/utils.ts";
+import { isLinkLocalOrMetadataIp, isLoopbackHostname, readJsonFile, type CoreLogger } from "../shared/utils.ts";
 import { HttpOspPluginAdapter } from "./http-provider-adapter.ts";
 import { withDriverResilience, type ResilientDeviceDriverPort } from "./resilience.ts";
-import { SpawnSupervisor, verifyTrustedPluginPath } from "./spawn-supervisor.ts";
+import { resolveContainedPluginPath, SpawnSupervisor, verifyTrustedPluginPath } from "./spawn-supervisor.ts";
 import {
   OspHttpError,
   PLUGIN_ID_CONFLICT_ERROR_CODE,
@@ -70,6 +70,7 @@ export interface PluginRegistryOptions {
   readonly builtInPluginsDir?: string;
   readonly logger: CoreLogger;
   readonly getAllowedRemoteHosts: () => readonly string[];
+  readonly getCorePort?: () => number;
   readonly hasActiveDevice?: (pluginId: PluginId, deviceId: DeviceId) => boolean;
   readonly hooks?: PluginLifecycleHooks;
 }
@@ -238,7 +239,7 @@ export class PluginRegistry {
 
     if (fileManifest.mode === "in-process") {
       await verifyTrustedPluginPath(pluginDir, manifestFile);
-      const entryPath = path.resolve(pluginDir, fileManifest.entry);
+      const entryPath = await resolveContainedPluginPath(pluginDir, fileManifest.entry);
       const mod = (await import(pathToFileURL(entryPath).href)) as { default?: CreateInProcessPlugin };
       if (typeof mod.default !== "function") {
         throw new Error(`in-process plugin '${fileManifest.id}' missing default createPlugin export`);
@@ -291,7 +292,9 @@ export class PluginRegistry {
       baseDriver = rawAdapter;
     }
 
-    const skillsDir = fileManifest.skillsDir ? path.resolve(pluginDir, fileManifest.skillsDir) : undefined;
+    const skillsDir = fileManifest.skillsDir
+      ? await resolveContainedPluginPath(pluginDir, fileManifest.skillsDir)
+      : undefined;
     await this.mountDriver(baseDriver, {
       skillsDir,
       supervisor,
@@ -425,7 +428,35 @@ export class PluginRegistry {
     }
     const req = parsed.data;
     const normalizedBaseUrl = req.baseUrl.replace(/\/+$/, "");
-    const hostname = new URL(normalizedBaseUrl).hostname.toLowerCase();
+    const parsedBaseUrl = new URL(normalizedBaseUrl);
+    if (parsedBaseUrl.protocol !== "http:" && parsedBaseUrl.protocol !== "https:") {
+      throw new OspHttpError({
+        status: 400,
+        errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+        message: `Unsupported plugin baseUrl protocol '${parsedBaseUrl.protocol}'; expected http: or https:`,
+      });
+    }
+    const hostname = parsedBaseUrl.hostname.toLowerCase();
+    if (isLinkLocalOrMetadataIp(hostname)) {
+      throw new OspHttpError({
+        status: 403,
+        errorCode: CORE_ERROR_CODES.REMOTE_PLUGIN_HOST_NOT_ALLOWED,
+        message: `Refusing link-local/metadata plugin host '${hostname}'`,
+      });
+    }
+    const corePort = this.opts.getCorePort?.() ?? 0;
+    const targetPort = parsedBaseUrl.port
+      ? Number.parseInt(parsedBaseUrl.port, 10)
+      : parsedBaseUrl.protocol === "https:"
+        ? 443
+        : 80;
+    if (corePort > 0 && isLoopbackHostname(hostname) && targetPort === corePort) {
+      throw new OspHttpError({
+        status: 400,
+        errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+        message: "Dynamic plugin baseUrl must not target Core's own listening port",
+      });
+    }
     const allowedHosts = new Set(this.opts.getAllowedRemoteHosts().map((h) => h.trim().toLowerCase()));
     if (!isLoopbackHostname(hostname) && !allowedHosts.has(hostname)) {
       throw new OspHttpError({

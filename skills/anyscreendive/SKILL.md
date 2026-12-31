@@ -38,11 +38,12 @@ Device addresses use two segments (`<pluginId>` and `<deviceId>`) so IDs contain
 anyscreendive plugins list --json
 anyscreendive devices list --json
 anyscreendive devices add --plugin <PLUGIN_ID> --config-json '{"name":"Desktop","host":"example.local","port":5900}' --json
+anyscreendive devices add --plugin <PLUGIN_ID> --config-file ./device.json --json
 anyscreendive devices remove --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 ```
 
 - Run `plugins list --json` first to inspect each plugin's `instanceConfigSchema` (required keys, defaults, `enumLabels`, and `x-envAlternative`) before calling `devices add --config-json`.
-- **Secrets**: prefer env-var references (such as `passwordEnv`) for scripted/hand-edited configs; fields marked `format: "secret"` passed once to `devices add` are stored by the plugin in private `0o600` files and never echoed back.
+- **Secrets**: prefer env-var references (such as `passwordEnv`) or `--config-file -` (stdin) for scripted configs; fields marked `format: "secret"` passed once to `devices add` are stored by the plugin in private `0o600` files and never echoed back.
 
 ## 4. AI Tasks (`task`)
 
@@ -75,7 +76,8 @@ anyscreendive sessions delete <SESSION_ID> --json
 
 ```bash
 anyscreendive plugins list --json
-anyscreendive plugins register --id <PLUGIN_ID> --name "My Plugin" --base-url http://127.0.0.1:19700 --json
+anyscreendive plugins register --id <PLUGIN_ID> --name "My Plugin" --base-url http://127.0.0.1:19700 --token-env MY_PLUGIN_TOKEN --json
+anyscreendive plugins register --id <PLUGIN_ID> --name "My Plugin" --base-url http://127.0.0.1:19700 --token-stdin --json
 anyscreendive plugins remove <PLUGIN_ID> --json
 ```
 
@@ -90,5 +92,5 @@ anyscreendive status --json
 anyscreendive doctor --json
 ```
 
-- `doctor` checks Node 24, Core status, Python/`.venv`, `ffmpeg`, Chrome, `adb`, and LLM configuration before first run.
+- `doctor` checks Node 24, Core status, Python 3.12+ (`.venv` + imports), `ffmpeg`, Chrome/Edge, `adb`, and LLM configuration before first run and exits `1` when required checks fail.
 - `asd` is a drop-in alias for `anyscreendive` across all commands above.

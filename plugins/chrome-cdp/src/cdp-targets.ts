@@ -238,6 +238,9 @@ export async function executeMappedCdpInput(
             "Input.mouseWheel",
           );
         } catch {
+          if (signal?.aborted) {
+            throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted before scroll fallback" });
+          }
           const expr = `(()=>{let el=document.elementFromPoint(${x.toFixed(1)},${y.toFixed(1)});while(el&&el!==document.body&&el!==document.documentElement){const cs=getComputedStyle(el);const sy=(cs.overflowY==='auto'||cs.overflowY==='scroll')&&el.scrollHeight>el.clientHeight;const sx=(cs.overflowX==='auto'||cs.overflowX==='scroll')&&el.scrollWidth>el.clientWidth;if(sy||sx){el.scrollBy(${dx},${dy});return true;}el=el.parentElement;}window.scrollBy(${dx},${dy});return true;})()`;
           await withCdpTimeout(client.Runtime.evaluate({ expression: expr, returnByValue: true }), 1_500, "Runtime.scrollFallback");
         }

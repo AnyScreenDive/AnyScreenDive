@@ -5,6 +5,7 @@ import {
   DeviceInputRequestSchema,
   DeviceLeaseRequestSchema,
   OSP_FEATURES,
+  OSP_TIMEOUTS_MS,
   ToolCallRequestSchema,
   toIsoTimestampUtc,
   type DeviceInputEvent,
@@ -178,6 +179,16 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       const plugin = requirePlugin(deps.pluginRegistry, pluginId);
       const body = c.req.valid("json");
       const events: DeviceInputEvent[] = "events" in body ? body.events : [body];
+      if (events.some((ev) => ev.type === "resize")) {
+        const dev = plugin.getDiscoveryState().devices.find((d) => d.id === deviceId);
+        if (dev && !dev.capabilities.inputs.includes("resize")) {
+          throw new HttpRouteError(
+            405,
+            CORE_ERROR_CODES.BAD_REQUEST,
+            `Device '${pluginId}/${deviceId}' does not support resize input`,
+          );
+        }
+      }
       const expectedGeneration: GenerationId | undefined =
         "events" in body ? body.expectedGeneration : undefined;
       const result = await plugin.sendInput(deviceId, events, expectedGeneration, {
@@ -210,6 +221,54 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       const spec = toolkits
         .find((tk) => tk.toolkitId === toolkitId)
         ?.tools.find((t) => t.name === toolName);
+      const wantsNdjson = (c.req.header("accept") ?? "").toLowerCase().includes("application/x-ndjson");
+      if (wantsNdjson) {
+        const encoder = new TextEncoder();
+        const timeoutMs = Math.min(
+          OSP_TIMEOUTS_MS.TOOL_MAX,
+          Math.max(1, Math.trunc(spec?.timeoutMs ?? OSP_TIMEOUTS_MS.TOOL_DEFAULT)),
+        );
+        const stream = new ReadableStream({
+          async start(controller) {
+            const writeLine = (obj: Record<string, unknown>) => {
+              try {
+                controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+              } catch {
+                // Client disconnected before stream finished.
+              }
+            };
+            try {
+              const result = await plugin.callTool(deviceId, toolkitId, toolName, req, {
+                signal: c.req.raw.signal,
+                timeoutMs,
+                onProgress: (ev) => writeLine({ type: "progress", ...ev }),
+              });
+              writeLine(result as unknown as Record<string, unknown>);
+            } catch (err) {
+              writeLine({
+                ok: false,
+                errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+                error: err instanceof Error ? err.message : String(err),
+                fatal: true,
+              });
+            } finally {
+              try {
+                controller.close();
+              } catch {
+                // Already closed.
+              }
+            }
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
       const result = await deps.toolDispatcher.dispatch({
         port: plugin,
         deviceId,

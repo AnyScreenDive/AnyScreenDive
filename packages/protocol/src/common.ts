@@ -137,6 +137,38 @@ export const CORE_ERROR_CODES = {
 } as const;
 export type CoreErrorCode = (typeof CORE_ERROR_CODES)[keyof typeof CORE_ERROR_CODES];
 
+export const SAFE_ENV_NAME_SYNTAX_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+export const DENIED_ENV_NAME_RE =
+  /^(?:AWS_|GITHUB_|GH_|GITLAB_|NPM_|DOCKER_|KUBE|SSH_|GCP_|GOOGLE_APPLICATION_CREDENTIALS|AZURE_CLIENT_|STRIPE_|SLACK_|DATABASE_|PGPASSWORD|MYSQL_|REDIS_|HOME$|PATH$|USER$|SHELL$|TOKEN$)/;
+export const ALLOWED_ENV_NAME_PREFIX_RE =
+  /^(?:ANYSCREENDIVE_|ASD_|OPENAI_|ANTHROPIC_|DEEPSEEK_|OLLAMA_|GEMINI_|GOOGLE_|OPENROUTER_|AZURE_OPENAI_|LLM_|VNC_)/;
+export const ALLOWED_ENV_NAME_SUFFIX_RE = /(?:_API_KEY|_VNC_PASSWORD|_PASSWORD)$/;
+
+export function isSafeSecretEnvName(name: string): boolean {
+  if (!SAFE_ENV_NAME_SYNTAX_RE.test(name)) return false;
+  if (DENIED_ENV_NAME_RE.test(name)) return false;
+  return ALLOWED_ENV_NAME_PREFIX_RE.test(name) || ALLOWED_ENV_NAME_SUFFIX_RE.test(name);
+}
+
+export const SafeSecretEnvNameSchema = z
+  .string()
+  .refine(
+    isSafeSecretEnvName,
+    "Environment variable name must match safe LLM/VNC/ASD naming rules and must not reference host credentials",
+  );
+
+export const HttpUrlSchema = z
+  .string()
+  .url()
+  .refine((raw) => {
+    try {
+      const protocol = new URL(raw).protocol;
+      return protocol === "http:" || protocol === "https:";
+    } catch {
+      return false;
+    }
+  }, "Expected http:// or https:// URL");
+
 export const CoreEndpointInfoSchema = z.object({
   pid: z.number().int().positive(),
   port: z.number().int().min(1).max(65535),
@@ -146,6 +178,7 @@ export const CoreEndpointInfoSchema = z.object({
   coreBuild: z.string().min(1),
   channel: BuildChannelSchema,
   bindHost: z.string().min(1).default("127.0.0.1"),
+  startToken: z.string().min(1).optional(),
   startedAt: IsoTimestampUtcSchema,
 });
 export type CoreEndpointInfo = z.infer<typeof CoreEndpointInfoSchema>;

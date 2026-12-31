@@ -7,6 +7,8 @@ import contextlib
 import dataclasses
 import hashlib
 import io
+import logging
+import shutil
 import subprocess
 import threading
 import time
@@ -19,6 +21,8 @@ from skydive_agent.types import ScreenFrame
 
 from skydive_ext.devices.protocol import DeviceFrame, frame_ago
 from skydive_ext.devices.video_recorder import stop_subprocess
+
+_log = logging.getLogger(__name__)
 
 PROBE_SIZE_BYTES = 32_768
 PRIME_TARGET_BYTES = 36_864
@@ -267,6 +271,7 @@ class FrameRingBuffer:
                 frame_hash=frame_hash,
                 source=source,
                 meta=merged_meta,
+                mono_ts=time.monotonic(),
             )
             self._latest = fr
             self._recent.append(fr)
@@ -352,8 +357,12 @@ class H264StreamDecoder:
             "-pix_fmt", "rgb24", "-flush_packets", "1", "-f", "rawvideo", "pipe:1",
         ]
 
-    def start(self) -> None:
+    def start(self) -> bool:
         self.stop()
+        if shutil.which(self.ffmpeg_bin) is None:
+            self.last_error = f"ffmpeg not found: {self.ffmpeg_bin}"
+            _log.warning("H264StreamDecoder unavailable because %s is not installed", self.ffmpeg_bin)
+            return False
         proc = subprocess.Popen(
             self.build_ffmpeg_args(),
             stdin=subprocess.PIPE,
@@ -377,6 +386,7 @@ class H264StreamDecoder:
             self._proc, self._primed, self._reader_thread, self._stderr_thread = proc, False, rt, et
         rt.start()
         et.start()
+        return True
 
     def _read_stdout(self, proc: subprocess.Popen[bytes], out_w: int, out_h: int) -> None:
         if proc.stdout is None:

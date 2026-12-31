@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -23,7 +24,7 @@ from . import structured_llm as _sllm
 from .credentials import resolve_llm_credentials
 from .plan_validation import _missing_guarded_actions, _missing_input_values, plan_hint
 
-DEFAULT_SPLIT_CACHE_DIR = Path("/tmp/skydive_runs/.split_cache_v4")
+DEFAULT_SPLIT_CACHE_DIR = Path(tempfile.gettempdir()) / "anyscreendive-skydive-cache"
 DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
 
 _MULTI_STEP_MARKER_RE = re.compile(r"(?:^|\n)\s*(?:\d+\s*[.、)）]|step\s*\d+)", re.IGNORECASE)
@@ -388,7 +389,7 @@ async def _call_splitter_with_repair(
     initial_reasoning: str, initial_max_tokens: int, client: httpx.AsyncClient | None, timeout_s: float,
     max_repair_rounds: int, error_prefix: str, package_name: str = "", app_mode: str = "auto",
     stateful_kv: bool = False, allowed_setup_tools: frozenset[str] | None = None,
-    declared_tools: frozenset[str] | None = None,
+    declared_tools: frozenset[str] | None = None, provider: str = "",
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> SplitPlan:
     is_replan = error_prefix.strip().lower() == "replan"
@@ -424,7 +425,13 @@ async def _call_splitter_with_repair(
         initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
         max_repair_rounds=max_repair_rounds,
         client=client, timeout_s=timeout_s, error_prefix=error_prefix,
-        extra_repair_hint='确保所有字符串字段非 null（缺失填 ""），`sub_actions` 数组内每项均为非空纯字符串。',
+        provider=provider,
+        english_feedback=bool(raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal)),
+        extra_repair_hint=(
+            'Ensure all string fields are non-null (use "" when absent) and every item in `sub_actions` is a non-empty string.'
+            if (raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal))
+            else '确保所有字符串字段非 null（缺失填 ""），`sub_actions` 数组内每项均为非空纯字符串。'
+        ),
         on_attempt=_on_attempt if on_progress is not None else None,
     )
     n, rounds = len(result.value.steps), max(0, int(max_repair_rounds))
@@ -440,8 +447,8 @@ async def _call_splitter_with_repair(
 
 async def split_case_intent(
     raw_goal: str, *, default_meta: SplitMeta | None = None, base_url: str | None = None, api_key: str | None = None,
-    model: str | None = None, dialect: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto",
-    slot_id: int | None = None, cache_dir: Path = DEFAULT_SPLIT_CACHE_DIR, use_cache: bool = True,
+    model: str | None = None, dialect: str = "", provider: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto",
+    slot_id: int | None = None, cache_dir: Path | None = None, use_cache: bool = True,
     client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
@@ -451,7 +458,7 @@ async def split_case_intent(
     t0, text = time.perf_counter(), raw_goal.strip()
     if not text:
         raise ValueError("Cannot split empty case text")
-    rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, require_key=client is None)
+    rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, provider=provider, require_key=client is None)
     eff_chunk = bool(chunk_steps and not (len(text) < 180 and len(_MULTI_STEP_MARKER_RE.findall(text)) < 2))
     sys_prompt = _build_splitter_system_prompt(
         base_prompt=SPLITTER_SYSTEM_PROMPT, chunk_steps=eff_chunk, platform=platform,
@@ -463,7 +470,8 @@ async def split_case_intent(
     exp_think = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL"))
     init_reason = exp_think or ("low" if (eff_chunk and len(text) >= 180) else "none")
     init_tokens = _sllm.recommended_max_tokens(6144 if eff_chunk else 4096, init_reason)
-    cdir, hint = Path(cache_dir), plan_hint(text)
+    env_cache = os.environ.get("ANYSCREENDIVE_SPLITTER_CACHE_DIR", "").strip()
+    cdir, hint = (Path(cache_dir) if cache_dir is not None else (Path(env_cache) if env_cache else DEFAULT_SPLIT_CACHE_DIR)), plan_hint(text)
     cpath = _cache_path(
         cdir, text, rm, system_prompt=sys_prompt, thinking_level=exp_think,
         splitter_hints=splitter_hints, setup_tools=setup_tools,
@@ -489,7 +497,7 @@ async def split_case_intent(
             resolved_base=rb, resolved_key=rk, resolved_model=rm, dialect=dialect, slot_id=slot_id,
             initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
             max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
-            allowed_setup_tools=allowed, declared_tools=declared, on_progress=on_progress,
+            allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
         )
         if not (hint := plan_hint(text, plan)):
             break
@@ -511,7 +519,7 @@ async def split_case_intent(
 async def replan_case_intent(
     raw_goal: str, *, replan_reason: str, execution_context: str = "", default_meta: SplitMeta | None = None,
     base_url: str | None = None, api_key: str | None = None, model: str | None = None,
-    dialect: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto", slot_id: int | None = None,
+    dialect: str = "", provider: str = "", platform: str = "", package_name: str = "", app_mode: str = "auto", slot_id: int | None = None,
     client: httpx.AsyncClient | None = None, timeout_s: float = 45.0, chunk_steps: bool = False,
     max_repair_rounds: int = DEFAULT_MAX_REPAIR_ROUNDS, thinking_level: str | None = None,
     stateful_kv: bool = False, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
@@ -520,7 +528,7 @@ async def replan_case_intent(
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
         raise ValueError("Cannot replan empty case text")
-    rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, require_key=client is None)
+    rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, provider=provider, require_key=client is None)
     user_content = (
         f"[Original User Case]\n{text}\n\n[Replan Reason]\n{replan_reason.strip() or 'execution went off-track'}\n\n"
         f"[Execution Context]\n{execution_context.strip() or '(no execution history yet)'}{_format_meta_hint(default_meta)}{plan_hint(text, recovery=True)}"
@@ -539,5 +547,5 @@ async def replan_case_intent(
         dialect=dialect, slot_id=slot_id, initial_reasoning=init_reason,
         initial_max_tokens=_sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason),
         client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
-        stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, on_progress=on_progress,
+        stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
     )

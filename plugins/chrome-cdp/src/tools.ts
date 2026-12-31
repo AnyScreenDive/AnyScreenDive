@@ -1,5 +1,6 @@
 import { OspPluginError, toJsonSchema } from "@anyscreendive/protocol";
 import { z } from "zod";
+import { normalizeBrowserUrl } from "./browser-discovery.ts";
 import type { ChromeCdpSession } from "./cdp-session.ts";
 import {
   CookieInputSchema,
@@ -27,7 +28,21 @@ export const CHROME_CDP_SPLITTER_HINTS = [
 const EmptyArgs = z.object({});
 
 const NavigateArgs = z.object({
-  url: z.string().trim().min(1),
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .refine(
+      (val) => {
+        try {
+          const normalized = normalizeBrowserUrl(val);
+          return normalized === "about:blank" || /^https?:\/\//i.test(normalized);
+        } catch {
+          return false;
+        }
+      },
+      { message: "Only http://, https://, and about:blank URLs are allowed" },
+    ),
   reload: z.boolean().default(false),
 });
 
@@ -219,7 +234,12 @@ export async function executeChromeTool(
   if (signal?.aborted) {
     return { ok: false, summary: `${toolName} aborted`, error: "TOOL_ABORTED", fatal: false };
   }
-  if (expectedGeneration !== undefined && STATEFUL_TOOLS.has(toolName) && expectedGeneration !== session.currentGeneration) {
+  if (
+    expectedGeneration !== undefined &&
+    expectedGeneration >= 1 &&
+    STATEFUL_TOOLS.has(toolName) &&
+    expectedGeneration !== session.currentGeneration
+  ) {
     throw new OspPluginError({
       status: 409,
       errorCode: "STALE_TARGET_GENERATION",

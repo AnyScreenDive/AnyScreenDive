@@ -52,10 +52,10 @@ test("resolveLlmEndpoint never guesses statefulKvCache from 127.0.0.1 and suppor
       provider: "anthropic",
       baseUrl: "https://api.anthropic.com",
       model: "claude",
-      apiKeyEnv: "TEST_ANTH_KEY",
+      apiKeyEnv: "ANTHROPIC_TEST_KEY",
       statefulKvCache: true,
     }),
-    { TEST_ANTH_KEY: "sk-ant-test" },
+    { ANTHROPIC_TEST_KEY: "sk-ant-test" },
   );
   assert.equal(anth.statefulKvCache, true);
   assert.equal(anth.endpointUrl, "https://api.anthropic.com/v1/messages");
@@ -97,7 +97,7 @@ test("resolvePiModelConfig and resolveSkydiveModelConfig inherit llm.default cle
     llm: {
       default: {
         provider: "deepseek",
-        baseUrl: "http://127.0.0.1:18123/v1",
+        baseUrl: "http://127.0.0.1:19999/v1",
         model: "ds",
         apiKey: "sk-local",
         statefulKvCache: true,
@@ -109,16 +109,63 @@ test("resolvePiModelConfig and resolveSkydiveModelConfig inherit llm.default cle
   });
   const pi = resolvePiModelConfig(settings);
   const sky = resolveSkydiveModelConfig(settings);
-  assert.equal(pi.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(pi.baseUrl, "http://127.0.0.1:19999/v1");
   assert.equal(pi.model, "ds");
   assert.equal(pi.provider, "deepseek");
   assert.equal(pi.apiKey, "sk-local");
   assert.equal(pi.statefulKvCache, true);
   assert.equal(pi.thinkingLevel, "low");
-  assert.equal(sky.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(sky.baseUrl, "http://127.0.0.1:19999/v1");
   assert.equal(sky.model, "ds");
   assert.equal(sky.provider, "deepseek");
   assert.equal(sky.apiKey, "sk-local");
   assert.equal(sky.statefulKvCache, true);
   assert.equal(sky.dialect, "qwen4");
+});
+
+test("Ollama normalizes bare origin to /v1 and endpoint overrides isolate secrets across origins", () => {
+  const bare = resolveLlmEndpoint(
+    LlmEndpointConfigSchema.parse({
+      provider: "ollama",
+      baseUrl: "http://127.0.0.1:11434",
+      model: "llama3",
+    }),
+    {},
+  );
+  assert.equal(bare.baseUrl, "http://127.0.0.1:11434/v1");
+  assert.equal(bare.endpointUrl, "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(bare.apiKey, null);
+
+  const settings = CoreSettingsSchema.parse({
+    schemaVersion: 1,
+    llm: {
+      default: {
+        provider: "deepseek",
+        baseUrl: "http://127.0.0.1:19999/v1",
+        model: "ds",
+        apiKey: "sk-default-secret",
+        apiKeyEnv: "DEEPSEEK_TEST_API_KEY",
+        headers: { "X-Tenant": "base" },
+        statefulKvCache: true,
+      },
+      pi: {
+        provider: "openai-compatible",
+        baseUrl: "https://other.example/v1",
+        model: "other-model",
+      },
+      skydive: {
+        headers: { "X-Mode": "audit" },
+        dialect: "qwen4",
+      },
+    },
+    updatedAt: "2026-12-30T00:00:00Z",
+  });
+  const pi = resolvePiModelConfig(settings);
+  assert.equal(pi.apiKey, undefined);
+  assert.equal(pi.apiKeyEnv, undefined);
+  assert.equal(pi.headers, undefined);
+
+  const sky = resolveSkydiveModelConfig(settings);
+  assert.equal(sky.apiKey, "sk-default-secret");
+  assert.deepEqual(sky.headers, { "X-Tenant": "base", "X-Mode": "audit" });
 });

@@ -111,19 +111,22 @@ export async function purgeEscapingSymlinks(rootDir: string): Promise<number> {
   return removed;
 }
 
+const MAX_SKILL_SCAN_DEPTH = 3;
+
 async function findSkillDirs(rootDir: string): Promise<string[]> {
   const out: string[] = [];
-  const walk = async (dir: string): Promise<void> => {
+  const walk = async (dir: string, depth: number): Promise<void> => {
     if (await isFile(path.join(dir, "SKILL.md"))) {
       out.push(dir);
       return;
     }
+    if (depth >= MAX_SKILL_SCAN_DEPTH) return;
     const es = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const c of es.filter((e) => !e.name.startsWith(".") && e.name !== "__MACOSX" && e.isDirectory() && !e.isSymbolicLink()).sort((a, b) => naturalCmp(a.name, b.name))) {
-      await walk(path.join(dir, c.name));
+      await walk(path.join(dir, c.name), depth + 1);
     }
   };
-  await walk(rootDir);
+  await walk(rootDir, 0);
   return out;
 }
 

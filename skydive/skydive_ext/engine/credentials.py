@@ -58,6 +58,29 @@ _NON_SECRET_KEYS = frozenset({
 _TRUE_TOKENS = frozenset({"1", "true", "yes", "on"})
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def has_cjk(text: str | None) -> bool:
+    """Return True when ``text`` contains CJK Unified Ideographs."""
+    return bool(text and _CJK_RE.search(text))
+
+
+def resolve_llm_provider(provider: str | None = None) -> str:
+    raw = _clean_str(provider) or _first_env("ANYSCREENDIVE_LLM_PROVIDER")
+    return raw.lower()
+
+
+def normalize_llm_base_url(base_url: str, provider: str = "") -> str:
+    """Normalize provider base URL (auto-appending ``/v1`` for root Ollama URLs)."""
+    cleaned = _clean_str(base_url).rstrip("/")
+    if not cleaned:
+        return cleaned
+    if resolve_llm_provider(provider) == "ollama":
+        parsed = urlparse(cleaned)
+        if parsed.path in ("", "/"):
+            return f"{parsed.scheme}://{parsed.netloc}/v1"
+    return cleaned
 
 
 def _clean_str(val: Any) -> str:
@@ -162,10 +185,12 @@ def resolve_llm_credentials(
     base_url: str | None = None,
     model: str | None = None,
     dialect: str = "",
+    provider: str = "",
     auth_file: str | Path | None = None,
     require_key: bool = True,
 ) -> tuple[str, str, str]:
-    """Resolve standard OpenAI-compatible ``(base_url, api_key, model)`` credentials."""
+    """Resolve standard OpenAI-compatible/Anthropic/Ollama ``(base_url, api_key, model)`` credentials."""
+    resolved_provider = resolve_llm_provider(provider)
     explicit_key, explicit_model = _clean_str(api_key), _clean_str(model)
     env_key = explicit_key or _first_env(
         "ANYSCREENDIVE_LLM_API_KEY",
@@ -189,12 +214,20 @@ def resolve_llm_credentials(
     )
     file_cfg = read_auth_file(auth_file) if not (env_key and env_base and env_model) else {}
     file_base = _clean_str(file_cfg.get("baseUrl")) or _clean_str(file_cfg.get("base_url"))
-    fallback_base = DEFAULT_DEEPSEEK_BASE_URL if _first_env("DEEPSEEK_API_KEY") and not _first_env("OPENAI_API_KEY") else DEFAULT_OPENAI_BASE_URL
-    resolved_base = (env_base or file_base or fallback_base).rstrip("/")
+    if resolved_provider == "ollama":
+        fallback_base = "http://127.0.0.1:11434/v1"
+    elif resolved_provider == "anthropic":
+        fallback_base = "https://api.anthropic.com"
+    elif _first_env("DEEPSEEK_API_KEY") and not _first_env("OPENAI_API_KEY"):
+        fallback_base = DEFAULT_DEEPSEEK_BASE_URL
+    else:
+        fallback_base = DEFAULT_OPENAI_BASE_URL
+    resolved_base = normalize_llm_base_url(env_base or file_base or fallback_base, resolved_provider)
     resolved_key = env_key or _clean_str(file_cfg.get("apiKey")) or _clean_str(file_cfg.get("api_key"))
     fallback_model = DEFAULT_QWEN4_MODEL if (dialect or "").strip().lower() == "qwen4" else DEFAULT_DEEPSEEK_MODEL
     resolved_model = env_model or _clean_str(file_cfg.get("model")) or fallback_model
-    if require_key and not resolved_key and not is_loopback_url(resolved_base):
+    eff_require_key = require_key and resolved_provider != "ollama"
+    if eff_require_key and not resolved_key and not is_loopback_url(resolved_base):
         raise RuntimeError(
             "Missing LLM API key. Set ANYSCREENDIVE_LLM_API_KEY, OPENAI_API_KEY, DEEPSEEK_API_KEY, or configure auth.json."
         )
@@ -240,14 +273,22 @@ def build_llm_headers(
     extra: dict[str, str] | None = None,
     *,
     model: str = "",
+    provider: str = "",
 ) -> dict[str, str]:
     del base_url, model
+    resolved_provider = resolve_llm_provider(provider)
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         **_load_extra_llm_headers_from_env(),
         **(extra or {}),
     }
-    if resolved_key := _clean_str(api_key):
+    resolved_key = _clean_str(api_key)
+    if resolved_provider == "anthropic":
+        headers.setdefault("anthropic-version", "2023-06-01")
+        if resolved_key:
+            headers["x-api-key"] = resolved_key
+            headers.pop("Authorization", None)
+    elif resolved_key:
         headers["Authorization"] = f"Bearer {resolved_key}"
     return headers
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { LRUCache } from "lru-cache";
 import { z } from "zod";
 import {
@@ -10,6 +10,7 @@ import {
   InteractionModeSchema,
   PiThinkingLevelSchema,
   PluginIdSchema,
+  SessionIdSchema,
   TaskRunRequestSchema,
   toIsoTimestampUtc,
   type AskUserRequest,
@@ -22,10 +23,10 @@ import {
 import type { CorePaths } from "../config/paths.ts";
 import { resolvePiModelConfig, resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
+import { getSharedGlobalSessionIndex } from "../pi/global-session-index.ts";
 import type { SessionRegistry } from "../pi/session-controller.ts";
 import {
   deleteSessionArtifacts,
-  listSessionSummaries,
   readUiProjection,
   writeUiProjectionAtomic,
   type PersistedChatMessage,
@@ -126,7 +127,7 @@ const StopTaskSchema = z
   .object({
     pluginId: PluginIdSchema.optional(),
     deviceId: DeviceIdSchema.optional(),
-    sessionId: z.string().trim().min(1).optional(),
+    sessionId: SessionIdSchema.optional(),
   })
   .refine((v) => Boolean(v.sessionId || (v.pluginId && v.deviceId)), {
     message: "Provide sessionId or both pluginId and deviceId",
@@ -153,7 +154,7 @@ const ALLOWED_IMAGE_EXT: Record<string, string> = {
 const ChatSendSchema = z.object({
   pluginId: PluginIdSchema,
   deviceId: DeviceIdSchema,
-  sessionId: z.string().trim().min(1).optional(),
+  sessionId: SessionIdSchema.optional(),
   prompt: z.string().trim().min(1),
   images: z.array(ChatImageInputSchema).max(MAX_IMAGES_PER_SEND).optional(),
   interactionMode: InteractionModeSchema.default("interactive"),
@@ -278,10 +279,41 @@ function listBusyKeys(store: TaskStore): string[] {
   return [...keys];
 }
 
+function parseSessionIdParam(c: Context): string {
+  const raw = parseDecodedParam(c, "sessionId");
+  const parsed = SessionIdSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Invalid sessionId '${raw}'`);
+  }
+  return parsed.data;
+}
+
 export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): void {
   installRouteErrorHandler(app);
   const wiredControllers = new WeakSet<object>();
   const activeTurnLeases = new WeakMap<object, () => Promise<void>>();
+  const activeDeviceTurns = new Map<string, string>();
+  const splitterCacheDir = path.join(deps.paths.dataRoot, "cache", "splitter");
+
+  const assertDeviceTurnAvailable = (pluginId: PluginId, deviceId: DeviceId, sessionId: string) => {
+    const deviceKey = `${pluginId}:${deviceId}`;
+    const owner = activeDeviceTurns.get(deviceKey);
+    const activeOther =
+      owner && owner !== sessionId
+        ? owner
+        : deps.sessionRegistry
+            .list()
+            .find(
+              (ctrl) =>
+                ctrl.pluginId === pluginId &&
+                ctrl.deviceId === deviceId &&
+                ctrl.sessionId !== sessionId &&
+                ctrl.isTurnActive,
+            )?.sessionId;
+    if (activeOther) {
+      throw new HttpRouteError(409, CORE_ERROR_CODES.DEVICE_BUSY, `Device '${deviceKey}' is busy with session '${activeOther}'`);
+    }
+  };
 
   const ensureDeviceController = async (opts: {
     pluginId: PluginId;
@@ -345,14 +377,25 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         };
       },
       onTurnStart: async (pid, did) => {
-        const release = deps.onTurnLease
-          ? await deps.onTurnLease(pid, did).catch(() => async () => {})
-          : async () => {};
-        const prev = activeTurnLeases.get(controller);
-        activeTurnLeases.set(controller, release);
-        if (prev) await prev().catch(() => {});
+        const deviceKey = `${pid}:${did}`;
+        const owner = activeDeviceTurns.get(deviceKey);
+        if (owner && owner !== opts.sessionId) {
+          throw new HttpRouteError(409, CORE_ERROR_CODES.DEVICE_BUSY, `Device '${deviceKey}' is busy with session '${owner}'`);
+        }
+        activeDeviceTurns.set(deviceKey, opts.sessionId);
+        try {
+          const release = deps.onTurnLease ? await deps.onTurnLease(pid, did) : async () => {};
+          const prev = activeTurnLeases.get(controller);
+          activeTurnLeases.set(controller, release);
+          if (prev) await prev().catch(() => {});
+        } catch (err) {
+          if (activeDeviceTurns.get(deviceKey) === opts.sessionId) activeDeviceTurns.delete(deviceKey);
+          throw err;
+        }
       },
-      onTurnEnd: async () => {
+      onTurnEnd: async (pid, did) => {
+        const deviceKey = `${pid}:${did}`;
+        if (activeDeviceTurns.get(deviceKey) === opts.sessionId) activeDeviceTurns.delete(deviceKey);
         const release = activeTurnLeases.get(controller);
         activeTurnLeases.delete(controller);
         await release?.().catch(() => {});
@@ -371,17 +414,19 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           deviceId: opts.deviceId,
           platform,
           runsDir: deps.paths.runsDir,
+          splitterCacheDir,
           repoRoot: deps.repoRoot,
           skydiveDir: deps.skydiveDir,
           ospBaseUrl: freshOspUrl,
           ospToken: freshEp.token,
           llm: {
+            provider: freshResolvedSky.provider,
             baseUrl: freshResolvedSky.baseUrl,
             model: freshResolvedSky.model,
             apiKey: freshResolvedSky.apiKey,
             dialect: freshSkyCfg.dialect,
             statefulKvCache: freshResolvedSky.statefulKvCache,
-            ...(freshSkyCfg.headers ? { headers: freshSkyCfg.headers } : {}),
+            headers: freshResolvedSky.headers,
           },
           baseEnv: deps.hostEnv,
           minFreeBytes: freshSettings.storage.minFreeBytes,
@@ -397,17 +442,19 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       },
       getDefaultSkydiveConfig: () => ({
         runsDir: deps.paths.runsDir,
+        splitterCacheDir,
         repoRoot: deps.repoRoot,
         skydiveDir: deps.skydiveDir,
         ospBaseUrl,
         ospToken: ep.token,
         llm: {
+          provider: latestResolvedSky.provider,
           baseUrl: latestResolvedSky.baseUrl,
           model: latestResolvedSky.model,
           apiKey: latestResolvedSky.apiKey,
           dialect: latestSkyCfg.dialect,
           statefulKvCache: latestResolvedSky.statefulKvCache,
-          ...(latestSkyCfg.headers ? { headers: latestSkyCfg.headers } : {}),
+          headers: latestResolvedSky.headers,
         },
         baseEnv: deps.hostEnv,
       }),
@@ -437,61 +484,40 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
   app.get("/api/v1/sessions", async (c) => {
     const rawLimit = c.req.query("limit");
-    const q = c.req.query("q")?.trim().toLowerCase();
-    const pluginFilter = c.req.query("pluginId")?.trim();
-    const deviceFilter = c.req.query("deviceId")?.trim();
-    const platformFilter = c.req.query("platform")?.trim().toLowerCase();
+    const q = c.req.query("q")?.trim() || undefined;
+    const pluginFilter = c.req.query("pluginId")?.trim() || undefined;
+    const deviceFilter = c.req.query("deviceId")?.trim() || undefined;
+    const platformRaw = c.req.query("platform")?.trim().toLowerCase();
+    const platformFilter = platformRaw && platformRaw !== "all" ? platformRaw : undefined;
     const limit = rawLimit ? Math.max(1, Math.min(500, Number.parseInt(rawLimit, 10) || 50)) : 50;
-    const all = await listSessionSummaries(deps.paths.piSessionsDir);
-    const enriched = await Promise.all(
-      all.map(async (s) => {
-        const proj = await readUiProjection(deps.paths.piSessionsDir, s.sessionId);
-        let lastOutcome: string | null = null;
-        if (proj?.messages) {
-          for (let i = proj.messages.length - 1; i >= 0; i -= 1) {
-            const msg = proj.messages[i];
-            const outcome =
-              msg?.runCard?.outcome ??
-              msg?.toolCalls?.findLast((tc) => tc.runCard?.outcome)?.runCard?.outcome ??
-              null;
-            if (outcome) {
-              lastOutcome = outcome;
-              break;
-            }
-          }
-        }
-        return {
-          ...s,
-          pluginId: proj?.pluginId ?? null,
-          deviceId: proj?.deviceId ?? proj?.deviceKey ?? null,
-          platform: proj?.platform ?? null,
-          deviceLabel: proj?.deviceLabel ?? null,
-          updatedAt: toIsoTimestampUtc(s.updatedAtMs),
-          readOnly: false,
-          lastOutcome,
-        };
-      }),
-    );
-    const filtered = enriched.filter((s) => {
-      if (pluginFilter && s.pluginId !== pluginFilter) return false;
-      if (deviceFilter && s.deviceId !== deviceFilter) return false;
-      if (platformFilter && platformFilter !== "all" && (s.platform ?? "").toLowerCase() !== platformFilter) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        s.title.toLowerCase().includes(q) ||
-        s.sessionId.toLowerCase().includes(q) ||
-        (s.deviceId ?? "").toLowerCase().includes(q) ||
-        (s.pluginId ?? "").toLowerCase().includes(q)
-      );
+    const filtered = await getSharedGlobalSessionIndex(deps.paths.piSessionsDir).listAll({
+      pluginId: pluginFilter,
+      deviceId: deviceFilter,
+      platform: platformFilter,
+      q,
     });
-    return c.json({ ok: true, total: filtered.length, sessions: filtered.slice(0, limit) });
+    const sessions = filtered.slice(0, limit).map((s) => ({
+      sessionId: s.sessionId,
+      title: s.title,
+      createdAtMs: s.createdAtMs,
+      updatedAtMs: s.updatedAtMs,
+      messageCount: s.messageCount,
+      modelId: s.modelId,
+      thinkingLevel: s.thinkingLevel,
+      pluginId: s.pluginId ?? null,
+      deviceId: s.deviceId,
+      platform: s.platform,
+      deviceLabel: s.deviceLabel,
+      updatedAt: toIsoTimestampUtc(s.updatedAtMs),
+      readOnly: false,
+      lastOutcome: s.lastOutcome,
+    }));
+    return c.json({ ok: true, total: filtered.length, sessions });
   });
 
   app.post("/api/v1/sessions/:sessionId/compact", async (c) => {
     deps.onActivity?.();
-    const sessionId = parseDecodedParam(c, "sessionId");
+    const sessionId = parseSessionIdParam(c);
     const controller = deps.sessionRegistry.get(sessionId);
     if (!controller) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
@@ -513,7 +539,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   });
 
   app.get("/api/v1/sessions/:sessionId", async (c) => {
-    const sessionId = parseDecodedParam(c, "sessionId");
+    const sessionId = parseSessionIdParam(c);
     const proj = await readUiProjection(deps.paths.piSessionsDir, sessionId);
     if (!proj) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
@@ -523,7 +549,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   });
 
   app.patch("/api/v1/sessions/:sessionId", jsonValidator(RenameSessionSchema), async (c) => {
-    const sessionId = parseDecodedParam(c, "sessionId");
+    const sessionId = parseSessionIdParam(c);
     const { title } = c.req.valid("json");
     const proj = await readUiProjection(deps.paths.piSessionsDir, sessionId);
     if (!proj) {
@@ -536,7 +562,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   });
 
   app.delete("/api/v1/sessions/:sessionId", async (c) => {
-    const sessionId = parseDecodedParam(c, "sessionId");
+    const sessionId = parseSessionIdParam(c);
     await deps.sessionRegistry.remove(sessionId);
     const removed = await deleteSessionArtifacts({
       sessionDir: deps.paths.piSessionsDir,
@@ -547,7 +573,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   });
 
   app.get("/api/v1/sessions/:sessionId/export", async (c) => {
-    const sessionId = parseDecodedParam(c, "sessionId");
+    const sessionId = parseSessionIdParam(c);
     const proj = await readUiProjection(deps.paths.piSessionsDir, sessionId);
     if (!proj) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
@@ -569,6 +595,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     deps.onActivity?.();
     const req = c.req.valid("json");
     const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
+    assertDeviceTurnAvailable(req.pluginId, req.deviceId, sessionId);
     const { controller } = await ensureDeviceController({
       pluginId: req.pluginId,
       deviceId: req.deviceId,
@@ -612,7 +639,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
   app.post("/api/v1/sessions/:sessionId/ask-user", jsonValidator(AskUserAnswerSchema), (c) => {
     deps.onActivity?.();
-    const sessionId = parseDecodedParam(c, "sessionId");
+    const sessionId = parseSessionIdParam(c);
     const body = c.req.valid("json");
     const controller = deps.sessionRegistry.get(sessionId);
     if (!controller) {
@@ -670,22 +697,25 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     if (!plugin) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${req.pluginId}' not found`);
     }
-    const prompt = req.prompt?.trim() ?? req.answer?.trim() ?? "";
+    const rawPrompt = req.prompt?.trim() || "";
+    const rawAnswer = req.answer?.trim() || "";
+    const prompt = rawPrompt || rawAnswer;
     if (!prompt) {
       throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "prompt or answer is required");
     }
 
     const settings = await deps.settingsStore.load();
-    const usePi = settings.usePiHarness || Boolean(req.sessionId) || Boolean(req.answer);
+    const usePi = settings.usePiHarness || Boolean(req.sessionId) || Boolean(rawAnswer);
     const taskId = `task-${randomUUID()}`;
     const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
+    assertDeviceTurnAvailable(req.pluginId, req.deviceId, sessionId);
     const abortController = new AbortController();
     const rec: ManagedTaskRecord = {
       taskId,
       pluginId: req.pluginId,
       deviceId: req.deviceId,
       sessionId,
-      prompt: req.prompt?.trim() ?? (req.answer?.trim() ? `[answer] ${req.answer.trim()}` : ""),
+      prompt: rawPrompt || `[answer] ${rawAnswer}`,
       interactionMode: "non_interactive",
       startedAt: toIsoTimestampUtc(Date.now()),
       abortController,
@@ -717,13 +747,16 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         sessionId,
         interactionMode: "non_interactive",
       });
-      if (req.answer?.trim() && controller.pendingQuestion) {
+      if (rawAnswer && controller.pendingQuestion) {
         controller.resolveAskUser({
           requestId: controller.pendingQuestion.requestId,
-          answer: req.answer.trim(),
+          answer: rawAnswer,
         });
       }
-      const turnPrompt = req.prompt?.trim() || `User answered: ${req.answer?.trim() ?? ""}`;
+      const turnPrompt =
+        rawAnswer && rawPrompt
+          ? `User answered: ${rawAnswer}\n\n${rawPrompt}`
+          : rawPrompt || `User answered: ${rawAnswer}`;
       let needsInput = false;
       let turnError: string | null = null;
       const onEvent = (ev: Record<string, unknown>) => {
@@ -736,6 +769,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           rec.status = "needs_input";
           rec.pendingQuestion = ev.pendingQuestion as AskUserRequest;
           rec.isTerminal = false;
+          publishUpdate();
         } else if (
           (ev.type === "CUSTOM" && ev.name === "ask_user" && ev.value && typeof ev.value === "object") ||
           (agui?.type === "CUSTOM" && agui.name === "ask_user" && agui.value && typeof agui.value === "object")
@@ -746,6 +780,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             rec.status = "needs_input";
             rec.pendingQuestion = val.request;
             rec.isTerminal = false;
+            publishUpdate();
           }
         }
         if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
@@ -814,15 +849,17 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const platform = await resolveDevicePlatform(plugin, req.deviceId);
     publishUpdate();
 
+    const deviceKey = `${req.pluginId}:${req.deviceId}`;
+    activeDeviceTurns.set(deviceKey, sessionId);
     void (async () => {
-      const releaseTurnLease = deps.onTurnLease
-        ? await deps.onTurnLease(req.pluginId!, req.deviceId!).catch(() => null)
-        : null;
+      let releaseTurnLease: (() => Promise<void>) | null = null;
       try {
+        releaseTurnLease = deps.onTurnLease ? await deps.onTurnLease(req.pluginId!, req.deviceId!) : null;
         const result = await runSkydiveCase({
           runId: taskId,
           prompt,
           runsDir: deps.paths.runsDir,
+          splitterCacheDir,
           repoRoot: deps.repoRoot,
           skydiveDir: deps.skydiveDir,
           ospBaseUrl,
@@ -832,12 +869,13 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           platform,
           maxWallSec: req.timeoutSec,
           llm: {
+            provider: resolvedSky.provider,
             baseUrl: resolvedSky.baseUrl,
             model: resolvedSky.model,
             apiKey: resolvedSky.apiKey,
             dialect: skyCfg.dialect,
             statefulKvCache: resolvedSky.statefulKvCache,
-            ...(skyCfg.headers ? { headers: skyCfg.headers } : {}),
+            headers: resolvedSky.headers,
           },
           baseEnv: deps.hostEnv,
           minFreeBytes: settings.storage.minFreeBytes,
@@ -871,6 +909,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         rec.error = err instanceof Error ? err.message : String(err);
         rec.isTerminal = true;
       } finally {
+        if (activeDeviceTurns.get(deviceKey) === sessionId) activeDeviceTurns.delete(deviceKey);
         deps.tasks.running.delete(taskId);
         deps.tasks.completed.set(taskId, rec);
         void releaseTurnLease?.();

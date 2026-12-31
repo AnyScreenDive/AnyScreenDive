@@ -8,6 +8,7 @@ import {
   encodeFramePacket,
   encodeSessionPacket,
   parseH264SpsDimensions,
+  splitAnnexBNalus,
   type BinaryTouchAction,
   type DeviceInputEvent,
 } from "@anyscreendive/protocol";
@@ -130,6 +131,25 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   return out;
 }
 
+function extractAnnexBConfigPayload(payload: Uint8Array): Uint8Array | null {
+  const configNalus = splitAnnexBNalus(payload).filter((nalu) => {
+    if (nalu.byteLength === 0) return false;
+    const type = nalu[0]! & 0x1f;
+    return type === 7 || type === 8;
+  });
+  if (configNalus.length === 0) return null;
+  let total = 0;
+  for (const nalu of configNalus) total += 4 + nalu.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const nalu of configNalus) {
+    out[offset + 3] = 1;
+    out.set(nalu, offset + 4);
+    offset += 4 + nalu.byteLength;
+  }
+  return out;
+}
+
 /**
  * Pure incremental normalizer converting scrcpy v3.3.3 12B (`0x80`/`0x40`) H.264 packets
  * into OSP v1 12B/53-bit packets (`0x80` Session, `0x40` Config, `0x20` Keyframe, `0x00` Delta).
@@ -198,6 +218,10 @@ export class ScrcpyStreamNormalizer {
         this.knownWidth = dims.width;
         this.knownHeight = dims.height;
         rotated = hadDimensions;
+        if (kind === "keyframe") {
+          const inlineConfig = extractAnnexBConfigPayload(payload);
+          if (inlineConfig) this.latestConfigPayload = inlineConfig;
+        }
         out.push({
           kind: "session",
           width: dims.width,

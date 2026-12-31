@@ -86,6 +86,29 @@ export function formatLoopbackHost(bindHost?: string | null): string {
   return raw.includes(":") && !raw.startsWith("[") ? `[${raw}]` : raw;
 }
 
+export function isLinkLocalOrMetadataIp(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (host === "metadata.google.internal" || host === "metadata.goog") return true;
+  if (host.startsWith("169.254.")) return true;
+  const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
+  if (v4Mapped && v4Mapped[1]!.startsWith("169.254.")) return true;
+  if (/^fe[89ab][0-9a-f]?:/i.test(host)) return true;
+  return false;
+}
+
+export function stripUrlUserinfo(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.username && !parsed.password) return rawUrl;
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString().replace(/\/$/, rawUrl.endsWith("/") ? "/" : "");
+  } catch {
+    return rawUrl.replace(/\/\/[^/@\s]+@/, "//");
+  }
+}
+
 export function normalizeNoProxyForNode(existing?: string): string {
   const items = new Set(
     (existing ?? "")
@@ -144,8 +167,8 @@ export interface CoreLogger {
 
 export function createConsoleLogger(scope: string): CoreLogger {
   return {
-    info: (msg) => console.log(`[${scope}] ${msg}`),
-    warn: (msg) => console.warn(`[${scope}] ${msg}`),
-    error: (msg) => console.error(`[${scope}] ${msg}`),
+    info: (msg) => { process.stdout.write(`[${scope}] ${msg}\n`); },
+    warn: (msg) => { process.stderr.write(`[${scope}] ${msg}\n`); },
+    error: (msg) => { process.stderr.write(`[${scope}] ${msg}\n`); },
   };
 }

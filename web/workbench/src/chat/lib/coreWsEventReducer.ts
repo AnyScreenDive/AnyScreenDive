@@ -235,8 +235,10 @@ export function applyAgUiEventToState(
   if (type === "TOOL_CALL_START") {
     const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
     const id = String(ev.toolCallId ?? `tc-${nowMs}`);
+    if (msg.toolCalls?.some((call) => call.id === id)) return { state, activeAssistantMsgId: msgId };
     const tc: SwiftToolCallItem = {
       id,
+      precedingText: msg.text || null,
       toolName: String(ev.toolCallName ?? "tool"),
       argsSummary: String(ev.argsSummary ?? ""),
       status: "running",
@@ -246,7 +248,7 @@ export function applyAgUiEventToState(
     return {
       state: applyMicroPatch(state, {
         fields: { isRunning: true, activeTurnPhase: "calling_tool" },
-        messageUpsert: { ...msg, turnPhase: "calling_tool", needsParagraphBreak: true },
+        messageUpsert: { ...msg, text: "", turnPhase: "calling_tool", needsParagraphBreak: false },
         toolCallUpsert: { messageId: msg.id, toolCall: tc },
       }),
       activeAssistantMsgId: msgId,
@@ -306,9 +308,20 @@ export function applyAgUiEventToState(
     };
   }
   if (type === "RUN_FINISHED" || type === "RUN_ERROR") {
-    const m = activeAssistantMsgId ? inputState.messages.find((x) => x.id === activeAssistantMsgId) : null;
+    const msgId = activeAssistantMsgId ?? (turnId ? `asst-${turnId}` : null);
+    const m = msgId ? inputState.messages.find((x) => x.id === msgId) : null;
     const errText = type === "RUN_ERROR" ? String(ev.message ?? "Run failed") : undefined;
     const usageRec = asRec(ev.usage);
+    const tokenUsage = usageRec ? { ...m?.tokenUsage } : undefined;
+    if (tokenUsage && usageRec) {
+      for (const field of ["input", "output", "cached"] as const) {
+        const count = usageRec[field];
+        if (typeof count === "number" && Number.isFinite(count) && count >= 0) {
+          tokenUsage[field] = (tokenUsage[field] ?? 0) + count;
+        }
+      }
+      if (typeof usageRec.model === "string") tokenUsage.model = usageRec.model;
+    }
     const durationMs = typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs) ? ev.durationMs : undefined;
     const next = m
       ? applyMicroPatch(inputState, {
@@ -317,7 +330,7 @@ export function applyAgUiEventToState(
             turnPhase: type === "RUN_ERROR" ? "error" : "idle",
             needsParagraphBreak: false,
             ...(durationMs !== undefined ? { turnDurationMs: durationMs } : {}),
-            ...(usageRec ? { tokenUsage: usageRec as unknown as SwiftChatMessage["tokenUsage"] } : {}),
+            ...(tokenUsage ? { tokenUsage } : {}),
           },
         })
       : inputState;

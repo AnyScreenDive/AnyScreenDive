@@ -175,8 +175,9 @@ test("CLI returns exact exit codes 0, 1, 2, 3 with structured JSON", async () =>
   assert.match(timeoutJson.error ?? "", /Timed out/);
 
   const doc = await invokeCli(["doctor", "--json"]);
-  assert.equal(doc.code, EXIT_OK);
-  const docJson = JSON.parse(doc.stdout) as { checks: Array<{ id: string }> };
+  const docJson = JSON.parse(doc.stdout) as { ok: boolean; checks: Array<{ id: string; ok: boolean }> };
+  assert.equal(doc.code, docJson.ok ? EXIT_OK : EXIT_ERROR);
   assert.ok(docJson.checks.some((c) => c.id === "node"));
+  assert.ok(docJson.checks.some((c) => c.id === "python"));
   assert.ok(docJson.checks.some((c) => c.id === "llm"));
 });

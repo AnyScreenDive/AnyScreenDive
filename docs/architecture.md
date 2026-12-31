@@ -127,7 +127,7 @@ Plugin (H.264 / JPEG / 0x30 DirtyRectTile[REFRESH|BATCH_END])
 ### 3.3 高可用与故障域设计
 
 1. **插件超时隔板与局部熔断**：
-   - 超时预算：`manifest` 3 秒，`listDevices` 1.5 秒（单飞去重），`lease` 5 秒（固定请求 `ttlSeconds: 120` 并在过半时续租），`screenshot` 5 秒，`input` 为 `min(15s, 2.5s + 1s + 20ms * textLength)`，`callTool` 取 `ToolSpec.timeoutMs`（默认 30 秒、上限 240 秒，调用方加 5 秒余量）。
+   - 超时预算：`manifest` 3 秒，`listDevices` 3 秒（清单上限 5 秒，单飞去重），`lease` 5 秒（固定请求 `ttlSeconds: 120` 并在过半时续租），`screenshot` 5 秒，`input` 为 `min(15s, 2.5s + 1s + 20ms * totalTextLength) + waitMs`，`callTool` 取 `ToolSpec.timeoutMs`（默认 30 秒、上限 240 秒，调用方加 5 秒余量）。
    - 熔断边界：熔断退避（`2s -> 30s`）**仅作用于后台设备发现轮询**，不对用户点击或工具调用做快速拒绝。连续轮询失败不超过 3 次时保留上次列表并标 `stale: true`；仅在连续 **2 次成功轮询**均未返回某设备时才拆毁其活跃流通道。
    - 崩溃隔离边界：进程内（`in-process`）插件与 Core 共享 V8 堆，不做内存耗尽或同步死循环隔离（仅对 `unhandledRejection` 按插件路径做堆栈归因记录）；需要进程级故障隔离的第三方与多语言插件统一采用 `spawn-provider`（专用随机回环 Token、崩溃 `1s -> 60s` 退避重启、5 分钟满 5 次置 `failed`）。
 2. **统一唤醒与切网检测器（`core/src/server/host-events.ts`）**：
@@ -207,9 +207,7 @@ AnyScreenDive/
 │   │   │   ├── framing.ts              # 12B/53-bit Annex-B H.264 / JPEG / 0x30 DirtyRect 解析与 SPS 提取
 │   │   │   ├── pure-stream-state.ts    # GopCache、TileLog 与双阈值背压纯函数状态机归约器
 │   │   │   ├── stream-hub.ts           # 按需引用计数单上游持有与订阅扇出薄外壳
-│   │   │   ├── tier2-jpeg.ts           # 按需 JPEG 帧采样与低速降级通道
-│   │   │   ├── osp-bridge.ts           # 面向 Skydive 的回环 OSP v1 端点
-│   │   │   └── network-recovery.ts     # ADB 断连清理与重连辅助动作
+│   │   │   └── network-recovery.ts     # 网卡快照与接口变化检测
 │   │   ├── pi/
 │   │   │   ├── pi-chunk.ts             # 懒加载 @earendil-works/pi-coding-agent 与 WASM 初始化
 │   │   │   ├── session-controller.ts   # 按设备隔离状态机、自愈串行队列、spawnHook 与按设备挂载 Skill
@@ -243,8 +241,7 @@ AnyScreenDive/
 │   │       ├── index.ts                # anyscreendive / asd CLI 入口
 │   │       ├── daemon-client.ts        # app-control.json 发现、旧版本平滑等待重启与 Bearer 请求
 │   │       ├── chrome-app.ts           # 独立 Profile Chrome/Edge --app 窗口拉起
-│   │       ├── commands/               # devices (含 add/remove), task, sessions, plugins, open, status
-│   │       └── skill-sync.ts           # 向外部 Agent 目录同步 AnyScreenDive Skill
+│   │       └── commands/               # devices (含 add/remove), task, sessions, plugins, open, status, doctor
 │   └── tests/                          # node --test 契约、超时隔板与故障恢复测试
 │
 ├── plugins/                            # 官方内置 OSP v1 设备插件（L2，零 Python 依赖）

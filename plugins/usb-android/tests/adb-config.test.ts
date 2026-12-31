@@ -1,17 +1,27 @@
 import assert from "node:assert/strict";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { validateInstanceConfig } from "@anyscreendive/protocol";
 import {
   WIRELESS_INSTANCE_CONFIG_SCHEMA,
+  WirelessInstanceStore,
   classifyAdbConnectOutput,
   classifyAdbSerial,
   formatWirelessSerial,
   isLoopbackHostname,
   parseAdbDevices,
+  parseWirelessHostPort,
   parseWirelessInstanceInput,
 } from "../src/adb.ts";
-import { DEFAULT_SCRCPY_SERVER_SHA256, isValidScrcpyJar } from "../src/scrcpy-stream.ts";
-import { parseResolvedActivity } from "../src/tools.ts";
+import {
+  DEFAULT_SCRCPY_SERVER_SHA256,
+  isTrustedScrcpyJarFile,
+  isValidScrcpyJar,
+  resolveScrcpyServer,
+} from "../src/scrcpy-stream.ts";
+import { isAllowedOpenUrl, parseResolvedActivity, validateApkPathInput } from "../src/tools.ts";
 
 test("parseAdbDevices supports macOS, Linux, Windows WinUSB (no usb: token), wireless, and emulator", () => {
   const output = [
@@ -61,10 +71,17 @@ test("wireless ADB config validation matches OSP instanceConfigSchema and reject
   });
   assert.equal(ospValidated.ok, true);
 
-  assert.throws(
-    () => parseWirelessInstanceInput({ name: "Bad", host: "[::1]", port: 5555 }),
-    (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "INVALID_INSTANCE_CONFIG",
-  );
+  const ipv6 = parseWirelessInstanceInput({ name: "IPv6 Phone", host: "[fe80::1]", port: 5555 });
+  assert.equal(formatWirelessSerial(ipv6.host, ipv6.port), "[fe80::1]:5555");
+  assert.deepEqual(parseWirelessHostPort("[fe80::1]:5555"), { host: "[fe80::1]", port: 5555 });
+  assert.equal(validateInstanceConfig(WIRELESS_INSTANCE_CONFIG_SCHEMA, { name: "IPv6", host: "[::1]" }).ok, true);
+
+  for (const badHost of ["::1", "[bad]", "[1:2:3:4:5:6:7:8:9]", "bad host"]) {
+    assert.throws(
+      () => parseWirelessInstanceInput({ name: "Bad", host: badHost, port: 5555 }),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "INVALID_INSTANCE_CONFIG",
+    );
+  }
   assert.throws(
     () => parseWirelessInstanceInput({ name: "", host: "bad host", port: 70000 }),
     (err: unknown) => err instanceof Error && "fieldErrors" in err && typeof err.fieldErrors === "object",
@@ -105,4 +122,86 @@ test("isValidScrcpyJar and parseResolvedActivity enforce integrity and avoid mon
     "com.android.settings/.Settings",
   );
   assert.equal(parseResolvedActivity("No activity found"), null);
+});
+
+test("open_url blocks dangerous schemes and install_app validates .apk path safety", () => {
+  assert.equal(isAllowedOpenUrl("https://example.com/path"), true);
+  assert.equal(isAllowedOpenUrl("http://127.0.0.1:8080"), true);
+  assert.equal(isAllowedOpenUrl("myapp://open/item?id=1"), true);
+  for (const bad of [
+    "intent:#Intent;end",
+    "file:///etc/passwd",
+    "content://settings/secure",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    "vbscript:msgbox(1)",
+  ]) {
+    assert.equal(isAllowedOpenUrl(bad), false, `expected blocked URL: ${bad}`);
+  }
+
+  assert.equal(validateApkPathInput("/tmp/sample.apk").ok, true);
+  assert.equal(validateApkPathInput("/tmp/sample.APK").ok, true);
+  assert.equal(validateApkPathInput("/tmp/sample.zip").ok, false);
+  assert.equal(validateApkPathInput("../evil.apk").ok, false);
+  assert.equal(validateApkPathInput("/tmp/bad\0.apk").ok, false);
+});
+
+test("isTrustedScrcpyJarFile enforces mode checks and custom SCRCPY_SERVER_VERSION requires SHA-256", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-usb-jar-"));
+  const prevVersion = process.env.SCRCPY_SERVER_VERSION;
+  const prevSha = process.env.SCRCPY_SERVER_SHA256;
+  try {
+    const jarPath = path.join(dir, "scrcpy-server");
+    const fakeZip = new Uint8Array(12_000);
+    fakeZip.set([0x50, 0x4b, 0x03, 0x04], 0);
+    await writeFile(jarPath, fakeZip);
+    await chmod(jarPath, 0o644);
+    assert.equal(await isTrustedScrcpyJarFile(jarPath), true);
+    assert.equal(await isTrustedScrcpyJarFile(jarPath, DEFAULT_SCRCPY_SERVER_SHA256), false);
+
+    if (process.platform !== "win32") {
+      await chmod(jarPath, 0o664);
+      assert.equal(await isTrustedScrcpyJarFile(jarPath), false);
+      await chmod(jarPath, 0o666);
+      assert.equal(await isTrustedScrcpyJarFile(jarPath), false);
+    }
+
+    process.env.SCRCPY_SERVER_VERSION = "3.3.4";
+    delete process.env.SCRCPY_SERVER_SHA256;
+    await assert.rejects(
+      () =>
+        resolveScrcpyServer({
+          dataDir: dir,
+          logger: { info() {}, warn() {}, error() {} },
+        }),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "SCRCPY_SERVER_SHA256_REQUIRED",
+    );
+  } finally {
+    if (prevVersion === undefined) delete process.env.SCRCPY_SERVER_VERSION;
+    else process.env.SCRCPY_SERVER_VERSION = prevVersion;
+    if (prevSha === undefined) delete process.env.SCRCPY_SERVER_SHA256;
+    else process.env.SCRCPY_SERVER_SHA256 = prevSha;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("WirelessInstanceStore serializes concurrent upserts without losing records", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-usb-store-"));
+  try {
+    const store = new WirelessInstanceStore(dir);
+    await store.load();
+    await Promise.all([
+      store.upsert({ name: "Phone A", host: "198.51.100.1", port: 5555 }),
+      store.upsert({ name: "Phone B", host: "198.51.100.2", port: 5555 }),
+      store.upsert({ name: "Phone C", host: "[fe80::1]", port: 5555 }),
+    ]);
+    const reloaded = new WirelessInstanceStore(dir);
+    const items = await reloaded.load();
+    assert.deepEqual(
+      items.map((item) => item.id).sort(),
+      ["198.51.100.1:5555", "198.51.100.2:5555", "[fe80::1]:5555"],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

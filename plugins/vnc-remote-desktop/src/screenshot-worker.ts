@@ -45,6 +45,7 @@ let pendingBytes = 0;
 let activeRefreshTiles: WorkerTile[] | null = null;
 let activeRefreshBytes = 0;
 let logOverflowed = false;
+let hasFrameAfterResize = false;
 
 function fillRgbaBuffer(width: number, height: number, r: number, g: number, b: number, a = 255): Buffer {
   const count = width * height;
@@ -190,6 +191,7 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
     activeRefreshTiles = null;
     activeRefreshBytes = 0;
     logOverflowed = false;
+    hasFrameAfterResize = false;
     return;
   }
 
@@ -203,6 +205,17 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         activeRefreshTiles = [];
         activeRefreshBytes = 0;
       }
+      if (
+        activeRefreshTiles.length + 1 > MAX_PENDING_TILES ||
+        activeRefreshBytes + size > MAX_PENDING_BYTES
+      ) {
+        pendingTiles = [];
+        pendingBytes = 0;
+        activeRefreshTiles = null;
+        activeRefreshBytes = 0;
+        logOverflowed = true;
+        return;
+      }
       activeRefreshTiles.push(msg.tile);
       activeRefreshBytes += size;
       if (msg.isBatchEnd) {
@@ -212,9 +225,11 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         activeRefreshBytes = 0;
         canvas = null;
         logOverflowed = false;
-        return;
+        hasFrameAfterResize = true;
       }
-    } else if (activeRefreshTiles !== null) {
+      return;
+    }
+    if (activeRefreshTiles !== null) {
       activeRefreshTiles = null;
       activeRefreshBytes = 0;
     }
@@ -231,7 +246,9 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
       activeRefreshTiles = null;
       activeRefreshBytes = 0;
       logOverflowed = true;
+      return;
     }
+    hasFrameAfterResize = true;
     return;
   }
 
@@ -272,7 +289,7 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         } satisfies WorkerResponse);
         return;
       }
-      if (logOverflowed) {
+      if (logOverflowed || !hasFrameAfterResize) {
         port.postMessage({
           type: "error",
           requestId: msg.requestId,
@@ -317,6 +334,7 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
     activeRefreshTiles = null;
     activeRefreshBytes = 0;
     logOverflowed = false;
+    hasFrameAfterResize = false;
     queue.clear();
     port.close();
   }

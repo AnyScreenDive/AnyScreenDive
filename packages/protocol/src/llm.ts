@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { IsoTimestampUtcSchema } from "./common.ts";
+import { HttpUrlSchema, IsoTimestampUtcSchema, SafeSecretEnvNameSchema } from "./common.ts";
 
 export const LlmProviderKindSchema = z.enum([
   "openai-compatible",
@@ -21,9 +21,9 @@ export type PiThinkingLevel = z.infer<typeof PiThinkingLevelSchema>;
  */
 export const LlmEndpointOverrideSchema = z.object({
   provider: LlmProviderKindSchema.optional(),
-  baseUrl: z.string().url().optional(),
+  baseUrl: HttpUrlSchema.optional(),
   model: z.string().min(1).optional(),
-  apiKeyEnv: z.string().min(1).optional(),
+  apiKeyEnv: SafeSecretEnvNameSchema.optional(),
   apiKey: z.string().optional(),
   statefulKvCache: z.boolean().optional(),
   contextWindow: z.number().int().positive().optional(),
@@ -38,9 +38,9 @@ export type LlmEndpointOverride = z.infer<typeof LlmEndpointOverrideSchema>;
  */
 export const LlmEndpointConfigSchema = z.object({
   provider: LlmProviderKindSchema.default("openai-compatible"),
-  baseUrl: z.string().url().default("https://api.openai.com/v1"),
+  baseUrl: HttpUrlSchema.default("https://api.openai.com/v1"),
   model: z.string().min(1).default("gpt-4o"),
-  apiKeyEnv: z.string().min(1).optional(),
+  apiKeyEnv: SafeSecretEnvNameSchema.optional(),
   apiKey: z.string().optional(),
   statefulKvCache: z.boolean().default(false),
   contextWindow: z.number().int().positive().optional(),

@@ -1,5 +1,6 @@
-import { access } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
+import path from "node:path";
 import { OspPluginError, toJsonSchema, type ToolCallResponse, type ToolkitSpec } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { AdbClient } from "./adb.ts";
@@ -8,8 +9,32 @@ export const TOOLKIT_ID = "usb-android";
 
 const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
 const ACTIVITY_RE = /^[A-Za-z0-9_.$]+$/;
+const BLOCKED_URL_SCHEMES = new Set(["intent:", "file:", "content:", "javascript:", "data:", "vbscript:"]);
 
-const InstallAppArgsSchema = z.object({
+export function isAllowedOpenUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    const proto = parsed.protocol.toLowerCase();
+    return /^[a-z][a-z0-9+.-]*:$/.test(proto) && proto.length > 1 && !BLOCKED_URL_SCHEMES.has(proto);
+  } catch {
+    return false;
+  }
+}
+
+export function validateApkPathInput(rawPath: string): { ok: true; resolved: string } | { ok: false; error: string } {
+  if (!rawPath || rawPath.includes("\0") || rawPath.includes("\r") || rawPath.includes("\n")) {
+    return { ok: false, error: "Invalid APK path characters" };
+  }
+  if (rawPath.split(/[\\/]/).includes("..")) {
+    return { ok: false, error: "APK path must not contain '..' traversal segments" };
+  }
+  if (path.extname(rawPath).toLowerCase() !== ".apk") {
+    return { ok: false, error: "APK path must end with .apk" };
+  }
+  return { ok: true, resolved: path.resolve(rawPath) };
+}
+
+export const InstallAppArgsSchema = z.object({
   apkPath: z.string().trim().min(1),
   replace: z.boolean().default(true),
   grantPermissions: z.boolean().default(false),
@@ -20,19 +45,12 @@ const OpenAppArgsSchema = z.object({
   activity: z.string().trim().regex(ACTIVITY_RE, "Invalid Android activity name").optional(),
 });
 
-const OpenUrlArgsSchema = z.object({
+export const OpenUrlArgsSchema = z.object({
   url: z
     .string()
     .trim()
     .min(1)
-    .refine((raw) => {
-      try {
-        const parsed = new URL(raw);
-        return Boolean(parsed.protocol && parsed.protocol.length > 1);
-      } catch {
-        return false;
-      }
-    }, "Must be a valid URL or URI with scheme"),
+    .refine(isAllowedOpenUrl, "Must be a valid URL or safe deep link (blocked: intent/file/content/javascript/data/vbscript)"),
 });
 
 const AdbShellInfoArgsSchema = z.object({});
@@ -127,8 +145,39 @@ export async function executeAndroidTool(opts: {
           fatal: false,
         };
       }
+      const pathCheck = validateApkPathInput(parsed.data.apkPath);
+      if (!pathCheck.ok) {
+        return {
+          ok: false,
+          summary: `Invalid APK path: ${parsed.data.apkPath}`,
+          data: { apkPath: parsed.data.apkPath },
+          error: pathCheck.error,
+          fatal: false,
+        };
+      }
+      let resolvedApkPath: string;
       try {
-        await access(parsed.data.apkPath, fsConstants.R_OK);
+        resolvedApkPath = await realpath(pathCheck.resolved);
+        const st = await stat(resolvedApkPath);
+        if (!st.isFile() || path.extname(resolvedApkPath).toLowerCase() !== ".apk") {
+          return {
+            ok: false,
+            summary: `Invalid APK target: ${parsed.data.apkPath}`,
+            data: { apkPath: parsed.data.apkPath },
+            error: "APK target must be a regular .apk file",
+            fatal: false,
+          };
+        }
+        if (process.platform !== "win32" && (st.mode & 0o002) !== 0) {
+          return {
+            ok: false,
+            summary: `Unsafe APK permissions: ${parsed.data.apkPath}`,
+            data: { apkPath: parsed.data.apkPath },
+            error: "Refusing to install a world-writable APK file",
+            fatal: false,
+          };
+        }
+        await access(resolvedApkPath, fsConstants.R_OK);
       } catch {
         return {
           ok: false,
@@ -141,7 +190,7 @@ export async function executeAndroidTool(opts: {
       const adbArgs = ["-s", opts.serial, "install"];
       if (parsed.data.replace) adbArgs.push("-r");
       if (parsed.data.grantPermissions) adbArgs.push("-g");
-      adbArgs.push(parsed.data.apkPath);
+      adbArgs.push(resolvedApkPath);
       const res = await opts.adb.exec(adbArgs, { timeoutMs: 118_000, signal: opts.signal });
       const ok = res.exitCode === 0 && !res.stdout.includes("Failure [");
       return {
@@ -185,10 +234,11 @@ export async function executeAndroidTool(opts: {
           fatal: false,
         };
       }
-      const res = await opts.adb.execDevice(opts.serial, ["shell", "am", "start", "-n", resolvedComponent], {
-        timeoutMs: 13_000,
-        signal: opts.signal,
-      });
+      const res = await opts.adb.execDevice(
+        opts.serial,
+        ["shell", "am", "start", "-n", quotePosixArg(resolvedComponent)],
+        { timeoutMs: 13_000, signal: opts.signal },
+      );
       const ok = res.exitCode === 0 && !res.stdout.includes("Error:") && !res.stdout.includes("does not exist");
       return {
         ok,

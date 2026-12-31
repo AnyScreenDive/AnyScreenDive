@@ -119,7 +119,13 @@ function treeKillAsync(pid: number, signal: NodeJS.Signals): Promise<void> {
 
 async function terminateVerifiedProcess(entry: TrackedProcessEntry): Promise<boolean> {
   const sendSig = async (sig: NodeJS.Signals) => {
-    if (process.platform !== "win32" && entry.pgid && entry.pgid > 1 && entry.pgid !== process.pid) {
+    if (
+      process.platform !== "win32" &&
+      entry.pgid &&
+      entry.pgid === entry.pid &&
+      entry.pgid > 1 &&
+      entry.pgid !== process.pid
+    ) {
       try {
         process.kill(-entry.pgid, sig);
         return;

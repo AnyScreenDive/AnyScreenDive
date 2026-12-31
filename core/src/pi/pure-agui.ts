@@ -146,10 +146,33 @@ export function normalizeTokenUsage(raw: unknown): TokenUsage | null {
   });
 }
 
+const SAFE_RELATIVE_URL_RE = /^\/(?:runs|chat-media|api\/v1\/reports)\//;
+const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+function sanitizeAgUiUrl(raw: string | undefined, allowRasterDataUrl = false): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: reject control chars in AG-UI URLs
+  if (!trimmed || trimmed.includes("\\") || /[\x00-\x1f\x7f]/.test(trimmed)) return undefined;
+  if (SAFE_RELATIVE_URL_RE.test(trimmed)) {
+    if (trimmed.split("/").includes("..")) return undefined;
+    return trimmed;
+  }
+  if (allowRasterDataUrl && SAFE_RASTER_DATA_URL_RE.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") return trimmed;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 function normalizeItem(
   kind: AgUiSurfaceKind,
   item: Record<string, unknown>,
   index: number,
+  allowRasterDataUrl = false,
 ): Record<string, unknown> | null {
   switch (kind) {
     case "metric_grid": {
@@ -203,12 +226,12 @@ function normalizeItem(
         label,
         passed,
         reason: toText(item.reason),
-        frameUrl: toText(item.frameUrl),
+        frameUrl: sanitizeAgUiUrl(toText(item.frameUrl), allowRasterDataUrl),
         videoTimeSec: videoTimeSec !== null ? videoTimeSec : undefined,
       });
     }
     case "screenshot_gallery": {
-      const imageUrl = toText(item.imageUrl ?? item.url);
+      const imageUrl = sanitizeAgUiUrl(toText(item.imageUrl ?? item.url), allowRasterDataUrl);
       if (!imageUrl) return null;
       return stripUndefined({
         label: toText(item.label) || `Screenshot #${index + 1}`,
@@ -220,11 +243,12 @@ function normalizeItem(
     case "action_chips": {
       const label = toText(item.label ?? item.title);
       if (!label) return null;
+      const rawUrl = toText(item.url);
       return stripUndefined({
         id: toText(item.id) || `chip-${index + 1}`,
         label,
         prompt: toText(item.prompt),
-        url: toText(item.url),
+        url: rawUrl ? sanitizeAgUiUrl(rawUrl, false) : undefined,
         tone: normTone(item.tone),
       });
     }
@@ -236,6 +260,7 @@ function normalizeItem(
 export function normalizeSurface(
   raw: unknown,
   fallbackId = "",
+  opts: { allowRasterDataUrl?: boolean } = {},
 ): { ok: true; surface: AgUiSurface } | { ok: false; error: string } {
   const obj = asRec(raw);
   if (!obj) return { ok: false, error: "Surface must be an object" };
@@ -258,7 +283,7 @@ export function normalizeSurface(
     const rawArr = Array.isArray(obj[listKey]) ? obj[listKey] : [];
     const list = rawArr.flatMap((entry, i) => {
       const rec = asRec(entry);
-      const item = rec ? normalizeItem(kind, rec, i) : null;
+      const item = rec ? normalizeItem(kind, rec, i, opts.allowRasterDataUrl === true) : null;
       return item ? [item] : [];
     });
     if (!list.length) return { ok: false, error: `${kind} requires non-empty ${listKey}` };
@@ -388,12 +413,16 @@ export function synthesizeSurfacesForToolOutcome(
               : undefined,
         }),
       ].slice(-12);
-      const built = normalizeSurface({
-        id: "auto-device-screenshots",
-        kind: "screenshot_gallery",
-        title: nextGalleryItems.length > 1 ? `Screenshots (${nextGalleryItems.length})` : "Screenshot",
-        items: nextGalleryItems,
-      });
+      const built = normalizeSurface(
+        {
+          id: "auto-device-screenshots",
+          kind: "screenshot_gallery",
+          title: nextGalleryItems.length > 1 ? `Screenshots (${nextGalleryItems.length})` : "Screenshot",
+          items: nextGalleryItems,
+        },
+        "",
+        { allowRasterDataUrl: true },
+      );
       if (built.ok) surfaces.push(built.surface);
     }
     return { mediaUrl, surfaces, nextGalleryItems };

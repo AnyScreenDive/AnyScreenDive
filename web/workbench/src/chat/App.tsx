@@ -83,6 +83,7 @@ export interface ChatWorkbenchViewProps {
   onSessionChange?: (sessionId: string | null) => void;
   onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
   onOpenReport?: (runId: string) => void;
+  stopGenerationRef?: import("react").RefObject<(() => void) | null>;
   skillInsertToken?: { readonly id: number; readonly text: string } | null;
 }
 
@@ -94,6 +95,7 @@ export interface ChatAppProps {
   readonly onSessionChange?: (sessionId: string | null) => void;
   readonly onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
   readonly onOpenReport?: (runId: string) => void;
+  readonly stopGenerationRef?: import("react").RefObject<(() => void) | null>;
   readonly skillInsertToken?: { readonly id: number; readonly text: string } | null;
   readonly className?: string;
 }
@@ -108,7 +110,7 @@ const isFullShell = (c?: Partial<HostShellCapabilities>): c is HostShellCapabili
 export function ChatWorkbenchView({
   serial, pluginId, deviceId, sessionId, transport: externalTransport, capabilities, theme, hostKind, baseUrl,
   platform: propPlatform, deviceKind: propDeviceKind, deviceLabel: propDeviceLabel,
-  standalone = false, className, onSessionChange, onRunStatusChange, onOpenReport, skillInsertToken,
+  standalone = false, className, onSessionChange, onRunStatusChange, onOpenReport, stopGenerationRef, skillInsertToken,
 }: ChatWorkbenchViewProps) {
   const resolvedHostKind: HostKind = externalTransport?.hostKind ?? hostKind ?? "web-workbench";
   const inferredPlatform = useMemo(
@@ -175,6 +177,12 @@ export function ChatWorkbenchView({
     [externalTransport, serial, pluginId, deviceId, baseUrl, resolvedHostKind, resolvedShell],
   );
   const activeTransport: HostTransport = externalTransport ?? ownedTransport!;
+  const stopGeneration = useCallback(() => activeTransport.dispatch({ type: "stop" }), [activeTransport]);
+  useEffect(() => {
+    if (!stopGenerationRef) return;
+    stopGenerationRef.current = stopGeneration;
+    return () => { stopGenerationRef.current = null; };
+  }, [stopGeneration, stopGenerationRef]);
   const storeRef = useRef<ChatStore | null>(null);
   if (!storeRef.current) storeRef.current = new ChatStore(seededInitialState);
   const store = storeRef.current;
@@ -348,6 +356,7 @@ export function ChatApp({
   onSessionChange,
   onRunStatusChange,
   onOpenReport,
+  stopGenerationRef,
   skillInsertToken,
   className,
 }: ChatAppProps) {
@@ -367,6 +376,7 @@ export function ChatApp({
       onSessionChange={onSessionChange}
       onRunStatusChange={onRunStatusChange}
       onOpenReport={onOpenReport}
+      stopGenerationRef={stopGenerationRef}
       skillInsertToken={skillInsertToken}
     />
   );

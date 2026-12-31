@@ -319,6 +319,18 @@ function buildCluster(
   };
 }
 
+export function formatProcessFailureSummary(
+  cluster: Pick<ProcessCluster, "items" | "errorCount" | "mergedSubRunIds">,
+  pick = chatPick,
+): string | null {
+  const executed = cluster.items.filter((item) => item.status !== "running").length;
+  const failed = cluster.errorCount ?? cluster.items.filter(
+    (item) => item.status === "error" && !cluster.mergedSubRunIds?.includes(item.id),
+  ).length;
+  if (!failed) return null;
+  return pick(`Ran ${executed} ${executed === 1 ? "tool" : "tools"} · ${failed} failed`, `已执行 ${executed} 项工具 · ${failed} 项失败`);
+}
+
 function targetRunIdFromReviewArgs(item: SwiftToolCallItem): string | null {
   const p = parseArgsJson(item.argsJson);
   for (const k of ["runId", "run_id"]) {
@@ -347,6 +359,7 @@ export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: Build
   };
   for (let i = 0; i < toolCalls.length; i++) {
     const item = toolCalls[i]!;
+    if (item.precedingText?.trim()) flush();
     const runId = item.runCard?.runId?.trim() || "";
     if (runId && seenRunIds.has(runId)) {
       const subKind = extractSubRunRef(item)?.kind === "segment" ? "segment" : "retry";
@@ -404,7 +417,7 @@ export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: Build
           }
         }
         const foldedPre = foldedPreParts.join("\n\n");
-        if (remainingItems.length === 0 && !c.thinking && c.mediaItems.length === 0) {
+        if (remainingItems.length === 0 && !c.thinking && c.mediaItems.length === 0 && (entries.length > 0 || !foldedPre)) {
           if (foldedPre && entries.length > 0) {
             const prev = entries[entries.length - 1]!;
             entries[entries.length - 1] = {

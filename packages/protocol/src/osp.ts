@@ -2,9 +2,11 @@ import { z } from "zod";
 import {
   DeviceIdSchema,
   GenerationIdSchema,
+  HttpUrlSchema,
   IsoTimestampUtcSchema,
   PlatformKindSchema,
   PluginIdSchema,
+  isSafeSecretEnvName,
   type DeviceId,
   type GenerationId,
   type PluginId,
@@ -31,6 +33,10 @@ export const OSP_TIMEOUTS_MS = {
   INPUT_OVERHEAD: 1_000,
   INPUT_PER_CHAR: 20,
   INPUT_MAX: 15_000,
+  INPUT_SCROLL_MIN: 8_000,
+  INPUT_SCROLL_STEP: 500,
+  INPUT_WAIT_MAX: 60_000,
+  INPUT_MAX_BATCH_EVENTS: 64,
   TOOL_DEFAULT: 30_000,
   TOOL_MAX: 240_000,
   TOOL_CLIENT_MARGIN: 5_000,
@@ -38,17 +44,26 @@ export const OSP_TIMEOUTS_MS = {
   DEFAULT_LEASE_TTL_SECONDS: 120,
 } as const;
 
-export function computeInputTimeoutMs(textLength: number, waitMs = 0): number {
+export function computeInputTimeoutMs(textLength: number, waitMs = 0, scrollCount = 0): number {
   const safeLen = Number.isFinite(textLength) ? Math.max(0, Math.trunc(textLength)) : 0;
-  const safeWait = Number.isFinite(waitMs) ? Math.max(0, Math.trunc(waitMs)) : 0;
-  return (
-    Math.min(
-      OSP_TIMEOUTS_MS.INPUT_MAX,
-      OSP_TIMEOUTS_MS.INPUT_BASE +
-        OSP_TIMEOUTS_MS.INPUT_OVERHEAD +
-        OSP_TIMEOUTS_MS.INPUT_PER_CHAR * safeLen,
-    ) + safeWait
+  const safeWait = Number.isFinite(waitMs)
+    ? Math.min(OSP_TIMEOUTS_MS.INPUT_WAIT_MAX, Math.max(0, Math.trunc(waitMs)))
+    : 0;
+  const safeScrolls = Number.isFinite(scrollCount) ? Math.max(0, Math.trunc(scrollCount)) : 0;
+  const textBudget = Math.min(
+    OSP_TIMEOUTS_MS.INPUT_MAX,
+    OSP_TIMEOUTS_MS.INPUT_BASE +
+      OSP_TIMEOUTS_MS.INPUT_OVERHEAD +
+      OSP_TIMEOUTS_MS.INPUT_PER_CHAR * safeLen,
   );
+  const scrollBudget =
+    safeScrolls > 0
+      ? Math.min(
+          OSP_TIMEOUTS_MS.INPUT_MAX,
+          OSP_TIMEOUTS_MS.INPUT_SCROLL_MIN + (safeScrolls - 1) * OSP_TIMEOUTS_MS.INPUT_SCROLL_STEP,
+        )
+      : 0;
+  return Math.min(OSP_TIMEOUTS_MS.TOOL_MAX, Math.max(textBudget, scrollBudget) + safeWait);
 }
 
 // Flat instanceConfigSchema subset (no nested objects or arrays)
@@ -105,7 +120,6 @@ export const InstanceConfigSchema = z.object({
 export type InstanceConfig = z.infer<typeof InstanceConfigSchema>;
 
 const HOSTNAME_REGEX = /^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$/;
-const ENV_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export type InstanceConfigValidationResult =
   | { ok: true; value: Record<string, unknown> }
@@ -127,8 +141,8 @@ export function validateInstanceConfig(
   for (const [key, prop] of Object.entries(schema.properties)) {
     const envKey = prop.type === "string" ? prop["x-envAlternative"] : undefined;
     if (envKey && Object.hasOwn(input, envKey) && input[envKey] !== undefined && input[envKey] !== "") {
-      if (typeof input[envKey] !== "string" || !ENV_NAME_REGEX.test(input[envKey])) {
-        fieldErrors[envKey] = "Must be a valid environment variable name";
+      if (typeof input[envKey] !== "string" || !isSafeSecretEnvName(input[envKey])) {
+        fieldErrors[envKey] = "Must be an allowed secret environment variable name (e.g. *_API_KEY, VNC_*, *_PASSWORD)";
       } else {
         value[envKey] = input[envKey];
       }
@@ -406,7 +420,7 @@ export const DeviceInputEventSchema = z.discriminatedUnion("type", [
 export type DeviceInputEvent = z.infer<typeof DeviceInputEventSchema>;
 
 export const DeviceInputBatchRequestSchema = z.object({
-  events: z.array(DeviceInputEventSchema).min(1),
+  events: z.array(DeviceInputEventSchema).min(1).max(OSP_TIMEOUTS_MS.INPUT_MAX_BATCH_EVENTS),
   expectedGeneration: GenerationIdSchema.optional(),
   idempotencyKey: z.string().min(1).optional(),
   requestId: z.string().min(1).optional(),
@@ -580,7 +594,7 @@ export type SpawnProviderManifest = z.infer<typeof SpawnProviderManifestSchema>;
 export const HttpProviderManifestSchema = z.object({
   ...BasePluginFileManifestFields,
   mode: z.literal("http-provider"),
-  baseUrl: z.string().url(),
+  baseUrl: HttpUrlSchema,
   tokenEnv: z.string().min(1).optional(),
 });
 export type HttpProviderManifest = z.infer<typeof HttpProviderManifestSchema>;
@@ -602,7 +616,7 @@ const PluginRegisterBodySchema = z.object({
   ospVersion: z.literal(OSP_VERSION),
   id: PluginIdSchema,
   name: z.string().min(1),
-  baseUrl: z.string().url(),
+  baseUrl: HttpUrlSchema,
   token: z.string().min(1).optional(),
   skillsDir: z.string().min(1).optional(),
   skills: z.array(OspSkillInlineSchema).optional(),

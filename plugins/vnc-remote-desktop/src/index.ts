@@ -19,6 +19,7 @@ import {
   type GenerationId,
   type InProcessPluginContext,
   type InstanceConfig,
+  isSafeSecretEnvName,
   OSP_FEATURES,
   OSP_VERSION,
   type OspCallOptions,
@@ -36,6 +37,7 @@ import {
   type ToolkitSpec,
   validateInstanceConfig,
 } from "@anyscreendive/protocol";
+import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
 import { DirtyRectStream } from "./dirty-rect-stream.ts";
@@ -228,7 +230,7 @@ class InstanceSession {
       pluginId: PLUGIN_ID,
       name: this.width > 0 && this.height > 0 ? `${this.record.name} (${this.width}x${this.height})` : this.record.name,
       platform: "desktop",
-      transportScope: "network",
+      transportScope: isLoopbackHost(this.record.host) ? "local" : "network",
       state: isLeased ? "leased" : "available",
       deletable: true,
       capabilities: {
@@ -244,6 +246,12 @@ class InstanceSession {
 
   private async resolvePassword(): Promise<string | undefined> {
     if (this.record.passwordEnv) {
+      if (!isSafeSecretEnvName(this.record.passwordEnv)) {
+        this.ctx.logger.warn(
+          `[vnc:${this.record.id}] Refusing disallowed passwordEnv "${this.record.passwordEnv}"`,
+        );
+        return undefined;
+      }
       return process.env[this.record.passwordEnv];
     }
     if (this.record.hasPasswordSecret) {
@@ -510,13 +518,15 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
     await writeFileAtomic(secretPath(id), value, { encoding: "utf8", mode: 0o600 });
   };
 
-  const persistInstances = async (): Promise<void> => {
-    const payload = { instances: Array.from(instances.values(), (s) => s.record) };
-    await writeFileAtomic(instancesFile, JSON.stringify(payload, null, 2), {
-      encoding: "utf8",
-      mode: 0o600,
+  const persistQueue = new PQueue({ concurrency: 1 });
+  const persistInstances = (): Promise<void> =>
+    persistQueue.add(async () => {
+      const payload = { instances: Array.from(instances.values(), (s) => s.record) };
+      await writeFileAtomic(instancesFile, JSON.stringify(payload, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
     });
-  };
 
   if (existsSync(instancesFile)) {
     const raw = JSON.parse(await readFile(instancesFile, "utf8"));
@@ -618,6 +628,14 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
         typeof checked.value.passwordEnv === "string" && checked.value.passwordEnv.trim()
           ? checked.value.passwordEnv.trim()
           : undefined;
+      if (passwordEnv && !isSafeSecretEnvName(passwordEnv)) {
+        throw new OspPluginError({
+          status: 400,
+          errorCode: "INVALID_INSTANCE_CONFIG",
+          message: "Invalid VNC instance configuration",
+          fieldErrors: { passwordEnv: "Disallowed environment variable name" },
+        });
+      }
       const passwordPlain =
         typeof checked.value.password === "string" && checked.value.password.length > 0
           ? checked.value.password
@@ -688,7 +706,11 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
       options?: OspCallOptions,
     ): Promise<DeviceInputResponse> {
       const session = getSession(deviceId);
-      if (expectedGeneration !== undefined && expectedGeneration !== session.generation) {
+      if (
+        expectedGeneration !== undefined &&
+        expectedGeneration >= 1 &&
+        expectedGeneration !== session.generation
+      ) {
         throw new OspPluginError({
           status: 409,
           errorCode: "STALE_TARGET_GENERATION",
@@ -718,6 +740,15 @@ const createPlugin: CreateInProcessPlugin = async (ctx): Promise<OspDevicePlugin
         return { ok: false, summary: `Unknown toolkit "${toolkitId}"`, error: "UNKNOWN_TOOLKIT", fatal: false };
       }
       const session = getSession(deviceId);
+      const effGen = req.expectedGeneration ?? req.generation;
+      if (effGen !== undefined && effGen >= 1 && effGen !== session.generation) {
+        throw new OspPluginError({
+          status: 409,
+          errorCode: "STALE_TARGET_GENERATION",
+          message: "Target generation mismatch",
+          generation: session.generation,
+        });
+      }
       return executeVncTool(
         toolName,
         req.args ?? {},

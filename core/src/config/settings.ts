@@ -77,6 +77,37 @@ function mergeDefined<T extends object>(base: T, override: Partial<T>): T {
   return out;
 }
 
+function safeOrigin(rawUrl: string | undefined): string | null {
+  if (!rawUrl?.trim()) return null;
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function mergeEndpointOverride(
+  base: LlmEndpointConfig,
+  override: Partial<LlmEndpointConfig>,
+): LlmEndpointConfig {
+  const merged = mergeDefined(base, override);
+  const providerChanged = override.provider !== undefined && override.provider !== base.provider;
+  const baseOrigin = safeOrigin(base.baseUrl);
+  const nextOrigin = safeOrigin(override.baseUrl);
+  const originChanged = Boolean(baseOrigin && nextOrigin && baseOrigin !== nextOrigin);
+  const explicitEnvOverride =
+    override.apiKeyEnv !== undefined && override.apiKeyEnv !== base.apiKeyEnv;
+
+  if (providerChanged || originChanged || explicitEnvOverride) {
+    if (override.apiKey === undefined) delete merged.apiKey;
+    if (!explicitEnvOverride && override.apiKeyEnv === undefined) delete merged.apiKeyEnv;
+    if (override.headers === undefined) delete merged.headers;
+  } else if (base.headers || override.headers) {
+    merged.headers = { ...(base.headers ?? {}), ...(override.headers ?? {}) };
+  }
+  return merged;
+}
+
 export function resolvePiModelConfig(
   settings: CoreSettings,
 ): LlmEndpointConfig & { thinkingLevel: PiThinkingLevel } {
@@ -86,7 +117,7 @@ export function resolvePiModelConfig(
     return { ...base, thinkingLevel: "high" };
   }
   return {
-    ...mergeDefined(base, override),
+    ...mergeEndpointOverride(base, override),
     statefulKvCache: override.statefulKvCache ?? base.statefulKvCache,
     thinkingLevel: override.thinkingLevel ?? "high",
   };
@@ -101,7 +132,7 @@ export function resolveSkydiveModelConfig(
     return { ...base, dialect: "deepseek" };
   }
   return {
-    ...mergeDefined(base, override),
+    ...mergeEndpointOverride(base, override),
     statefulKvCache: override.statefulKvCache ?? base.statefulKvCache,
     dialect: override.dialect ?? "deepseek",
   };
@@ -172,14 +203,25 @@ export class SettingsStore {
     return this.writeQueue.add(() => this.persistLocked(next), { throwOnTimeout: true });
   }
 
+  /** Executes an atomic read-modify-write inside the single serial settings `writeQueue`. */
+  async update(
+    mutator: (current: PersistedCoreSettings) => PersistedCoreSettings | Promise<PersistedCoreSettings>,
+  ): Promise<PersistedCoreSettings> {
+    return this.writeQueue.add(async () => {
+      const cur = await this.load();
+      const next = await mutator(cur);
+      return this.persistLocked(next);
+    }, { throwOnTimeout: true });
+  }
+
   async patch(patch: CoreSettingsPatch): Promise<PersistedCoreSettings> {
     return this.writeQueue.add(async () => {
       const cur = await this.load();
       const llm = patch.llm
         ? LlmConfigSchema.parse({
             default: { ...cur.llm.default, ...patch.llm.default },
-            pi: patch.llm.pi ?? cur.llm.pi,
-            skydive: patch.llm.skydive ?? cur.llm.skydive,
+            pi: patch.llm.pi === null ? undefined : (patch.llm.pi ?? cur.llm.pi),
+            skydive: patch.llm.skydive === null ? undefined : (patch.llm.skydive ?? cur.llm.skydive),
           })
         : cur.llm;
       const storage = patch.storage

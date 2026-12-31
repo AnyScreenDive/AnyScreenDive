@@ -23,6 +23,16 @@ from . import cross_stage_ledger as _csl
 from . import roi_review as _roi
 from . import structured_llm as _sllm
 from . import temporal_audit as _ta
+from .audit_prompts import (
+    AUDIT_MULTI_ASSERT_SYSTEM_PROMPT,
+    AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN,
+    AUDIT_TIER1_SYSTEM_PROMPT,
+    AUDIT_TIER1_SYSTEM_PROMPT_EN,
+    AUDIT_TIER2_SYSTEM_PROMPT,
+    AUDIT_TIER2_SYSTEM_PROMPT_EN,
+    WEB_AUDIT_URL_RULE_EN,
+    WEB_AUDIT_URL_RULE_ZH,
+)
 
 _frame_gray_thumb = _ta.frame_gray_thumb
 _has_temporal_regression = _ta.has_temporal_regression
@@ -36,56 +46,7 @@ DEFAULT_TIER2_FALLBACK_MODEL = ""
 _LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{10,36}(?!\d)")
 _MONEY_RE = re.compile(r"(?:¥\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*元)")
 _RETRYABLE_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(429|500|502|503|504)\b")
-
-_AUDIT_CORE_RULES = (
-    "- **观察先行与精确词铁律**：先将截图中真实看到的文字/状态写入 `observed` 再判定 `ok`；引号「精确词」（短文案/按钮名/页签名/列名/标题词）"
-    "必须在所选截图中逐字真实存在且用词一致（允许紧跟单位/括号/计数后缀），严禁用近义词放水（如要求「我的资产」但画面为「总资产」必须判 fail）；整句被引号包裹按整句语义核验。\n"
-    "- **目标页身份与非骨架屏就绪红线**：涉及进入/打开目标页或「页面加载无报错 / 加载完成 / 展示页面 / 正常展示」时，必须同时确认：(a) 画面真实到达对应目标页"
-    "（而非错页、通用信息流/通用分享面板或被登录/验密/权限/错误页拦截）；(b) 核心区已渲染真实业务内容（仍显灰色骨架条、`--` 占位或半截过渡动画属未加载完成）。"
-    "凡停留在骨架屏、占位、错页或拦截页，必须判 `ok=false`（`verdict=\"fail\"`），严禁仅因“未看到报错文案”放行。\n"
-    "- **数值、状态与环境容错**：保留完整单号、编号、金额在 `why` 中便于跨步对账；严格核验复选框内部勾选标记、弹窗关闭、列完整可见且不折行、负向要求。"
-    "条件断言（「若…则…」）前提客观不存在时判 `ok=true`；在测试/预发环境下，未在断言中要求且不阻碍目标结果完成的非关键占位图标（如 `?` 兜底图标）或瞬时系统权限弹窗，严禁判为失败。\n"
-    "- **控件禁用态**：断言中的「置灰 / 禁用 / 不可点击」在彩色主题按钮体系中常呈低饱和度/低透明度的淡化主题色（如红按钮呈淡粉色、蓝按钮呈淡蓝色）而非纯灰像素，须结合低对比度样式与表单提示综合判定。\n"
-    "- **弱证据 PASS 复核标记（`needs_review`）**：当 `ok=true` 但缺乏明确引号精确词与目标页身份证据、或画面疑似半加载/过渡态/存在意外拦截层、证据处于临界状态时，"
-    "设 `\"needs_review\": true` 并写简短 `\"review_reason\"`（<=32字）；证据确凿的常规通过设 `\"needs_review\": false`。\n"
-    "- 三态 verdict：pass=全部满足；fail=未满足断言；inconclusive=明确环境/账号/权限/业务前置不可达成或证据不足；严禁 `observed`/`evidence` 与 `ok` 结论自相矛盾。\n"
-    "- **语言一致**：`observed`、`why`、`evidence`、`review_reason` 及账本 `ledger` 标签必须与原始用例/目标使用同一种语言（英文目标用英文，中文目标用中文）。"
-)
-
-AUDIT_TIER1_SYSTEM_PROMPT = (
-    "你是跨端 UI 视觉断言审计员（Tier-1）。结合原始用例、全局阶段概览、带编号标签的关键帧序列 `[截图 F1..Fk]`（及前序已记录事实），"
-    f"严格仅针对当前明确给出的断言判断是否满足。\n{_AUDIT_CORE_RULES}\n只能输出一行严格 JSON（禁止 Markdown）：\n"
-    '{"ok":true|false,"verdict":"pass"|"fail"|"inconclusive","observed":"<=40字客观画面所见(不带结论)",'
-    '"why":"<=48字具体证据(保留完整单号/金额)","needs_review":false|true,"review_reason":"<=32字(仅needs_review=true时填写，否则空串)"}'
-)
-
-AUDIT_TIER2_SYSTEM_PROMPT = (
-    "你是跨端 UI 视觉断言复核专家（Tier-2 逐项核验）。结合原始用例、全局阶段概览、全部带编号标签的时间序列截图 `[截图 F1..Fk]` 与前序已记录事实，"
-    f"严格仅针对明确给出的断言逐条独立核验；任意非条件跳过要点 `ok=false` 时顶层 `ok` 必须为 `false`。\n{_AUDIT_CORE_RULES}\n"
-    "严格只输出 JSON（禁止 Markdown）：\n"
-    '{"ok":true|false,"verdict":"pass"|"fail"|"inconclusive","why":"<=48字证据","needs_review":false|true,'
-    '"review_reason":"<=32字(仅needs_review=true时填写，否则空串)","key_points_checked":[{"point":"要点",'
-    '"observed":"<=32字客观画面文字或状态","ok":true|false,"evidence":"<=32字判定依据"}]}'
-)
-
-AUDIT_MULTI_ASSERT_SYSTEM_PROMPT = (
-    "你是跨端 UI 序列断言审计员。附带原始用例、全局阶段概览、本阶段子步骤顺序、按时间顺序显式标注的关键帧 `[截图 F1 (...)] .. [截图 Fk (...)]`，"
-    "以及多条明确断言（A1..Am）。\n请以每张图上方紧邻的 `[截图 Fi (...)]` 为帧号依据，先客观抄录 `observed` 再逐条判定，返回严格 JSON（禁止 Markdown）：\n"
-    '{"ok":true|false,"verdict":"pass"|"fail"|"inconclusive","why":"<=60字总结证据","needs_review":false|true,"review_reason":"<=32字",'
-    '"key_points_checked":[{"point":"断言原意","observed":"<=36字客观可见文字/状态","ok":true|false,"evidence":"<=40字证据",'
-    '"frame_index":1,"frame_indices":[1],"needs_review":false}]}\n规则：\n'
-    "- `key_points_checked` 按 A1..Am 顺序输出（数量严格一致），`frame_index` 为命中帧号（1..k，与 `[截图 Fi]` 一致），可附 `frame_indices` 多帧佐证；"
-    "任意非条件断言 `ok=false` 时顶层 `ok` 必须为 `false`；每条断言在对应子步页签/弹窗/滚动位置帧上判定。\n"
-    "- **时序单调与操作后归属**：涉及滑动/横向滚动、筛选/重置、跳转、切换、弹窗开关或返回类断言，`frame_index` **必须**指向对应操作执行之后的新状态帧，"
-    "**严禁**指向操作前偶然含相同词的旧帧；后序子步断言的主证据帧不得倒退回前序子步操作之前的旧帧。\n"
-    f"{_AUDIT_CORE_RULES}"
-)
-
-_WEB_AUDIT_URL_RULE = (
-    "\nWeb 桌面端补充规则：\n"
-    "- 无头浏览器截图不含地址栏，若断言涉及 URL 路径或查询参数，以「前序已记录事实」中的 current_url / visited_urls 为准，勿因截图无地址栏判 inconclusive。\n"
-    "- 核验宽表横向滚动列、悬停气泡文案、复选框勾选状态与弹窗内容时，请仔细逐像素查看对应 `[截图 Fi]`，区分真实列缺失与未滚动到位，并核对每个复选框内部是否真实存在勾选标记。"
-)
+_WEB_AUDIT_URL_RULE = WEB_AUDIT_URL_RULE_ZH
 
 
 def _extract_facts(text: str) -> list[str]:
@@ -153,7 +114,7 @@ class _AuditPayloadModel(_pyd.BaseModel):
 
 
 def validate_audit_payload(
-    obj: dict[str, Any], *, expected_key_points: int = 0, require_key_points: bool = False
+    obj: dict[str, Any], *, expected_key_points: int = 0, require_key_points: bool = False, english: bool = False
 ) -> dict[str, Any]:
     """Strictly validate audit JSON schema, completeness, and self-consistency via Pydantic v2."""
     if not isinstance(obj, dict):
@@ -199,7 +160,9 @@ def validate_audit_payload(
         if review_reason:
             out["review_reason"] = review_reason
         elif flagged := [kp["point"] for kp in kps if kp.get("needs_review")]:
-            out["review_reason"] = f"弱证据通过需复核：{flagged[0][:24]}"
+            out["review_reason"] = (
+                f"Weak-evidence pass needs review: {flagged[0][:32]}" if english else f"弱证据通过需复核：{flagged[0][:24]}"
+            )
     if model.roi_requests is not None and (roi_reqs := _roi.parse_roi_requests(model.roi_requests)):
         out["roi_requests"] = roi_reqs
     if model.ledger_extracts is not None and (ledger_ext := _csl.parse_ledger_extracts(model.ledger_extracts)):
@@ -240,7 +203,7 @@ class SidecarAuditor:
 
     def __init__(
         self, *, run_id: str = "run", base_url: str | None = None, api_key: str | None = None,
-        model: str | None = None, dialect: str = "", slot_id: int | None = None, concurrency: int = 4,
+        model: str | None = None, dialect: str = "", provider: str = "", slot_id: int | None = None, concurrency: int = 4,
         enabled: bool = True, max_edge: int = 1470, quality: int = 65, defer_until_drain: bool = False,
         client: httpx.AsyncClient | None = None, timeout_s: float = 90.0, on_result: Any | None = None,
         raw_goal: str = "", run_context: dict[str, Any] | None = None,
@@ -251,6 +214,7 @@ class SidecarAuditor:
     ) -> None:
         self.run_id, self.enabled, self.defer_until_drain = run_id, enabled, defer_until_drain
         self._stateful_kv = bool(stateful_kv)
+        self._provider = _cr.resolve_llm_provider(provider)
         self._base_url, self._api_key, self._model, self._tier2_model = base_url, api_key, model, tier2_model
         self._thinking_level = _sllm.normalize_thinking_level(thinking_level)
         self._transient_retries, self._transient_retry_delay_s = max(0, int(transient_retries)), max(0.0, float(transient_retry_delay_s))
@@ -288,23 +252,28 @@ class SidecarAuditor:
         if stage_outline is not None:
             self._stage_outline = [dict(i) for i in stage_outline if isinstance(i, dict)]
 
+    def _is_english(self, fallback_text: str = "") -> bool:
+        ref = self._raw_goal or fallback_text
+        return bool(ref and not _cr.has_cjk(ref))
+
     def _build_global_context_block(self, current_stage_index: int) -> str:
+        en = self._is_english()
         sections: list[str] = []
         if self._run_context:
             parts = [str(self._run_context.get("platform") or "").strip()]
             parts.extend(f"{k}={v}" for k in ("env", "swimlane") if (v := str(self._run_context.get(k) or "").strip()))
             if clean := [p for p in parts if p]:
-                sections.append("运行环境：" + " · ".join(clean))
+                sections.append(("Environment: " if en else "运行环境：") + " · ".join(clean))
         if self._raw_goal:
             g = self._raw_goal.strip()
-            sections.append(f"原始用例：{g[:600].rstrip() + '…' if len(g) > 600 else g}")
+            sections.append(f"{'Original goal: ' if en else '原始用例：'}{g[:600].rstrip() + '…' if len(g) > 600 else g}")
         if self._stage_outline:
             lines = [
-                f"- S{it.get('index')} {'[含断言]' if it.get('has_assert') else '[操作]'} "
-                f"{str(it.get('action') or '').strip()}{' ← 当前' if it.get('index') == current_stage_index else ''}"
+                f"- S{it.get('index')} {('[assert]' if en else '[含断言]') if it.get('has_assert') else ('[action]' if en else '[操作]')} "
+                f"{str(it.get('action') or '').strip()}{(' <- current' if en else ' ← 当前') if it.get('index') == current_stage_index else ''}"
                 for it in self._stage_outline
             ]
-            sections.append("全局阶段概览：\n" + "\n".join(lines))
+            sections.append(("Stage outline:\n" if en else "全局阶段概览：\n") + "\n".join(lines))
         return "\n".join(sections)
 
     @staticmethod
@@ -342,7 +311,7 @@ class SidecarAuditor:
         if self._resolved is None:
             self._resolved = _cr.resolve_llm_credentials(
                 api_key=self._api_key, base_url=self._base_url, model=self._model,
-                dialect=self._dialect, require_key=self._owns_client,
+                dialect=self._dialect, provider=self._provider, require_key=self._owns_client,
             )
         return self._resolved
 
@@ -464,23 +433,30 @@ class SidecarAuditor:
         require_key_points: bool = False, max_repair_rounds: int = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS,
     ) -> tuple[str, dict[str, Any] | None, str]:
         base_url, api_key, primary_model = self._creds()
+        en = self._is_english(prompt_text)
         target_model = (model_override or "").strip() or (
             self._resolve_tier2_model(base_url, primary_model) if is_tier2 else primary_model
         )
         eff_q, all_frames = self._effective_jpeg_quality(), [*context_frames, frame]
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        end_lbl = " (final frame)" if en else "（终态帧）"
+        frame_tag = "Frame" if en else "截图"
         for idx, fr in enumerate(all_frames):
             ready_fr = ensure_jpeg_frame(fr, max_edge=self._max_edge, quality=eff_q)
             if _is_valid_image_bytes(getattr(ready_fr, "jpeg_bytes", None)):
                 lbl = (
                     frame_labels[idx] if frame_labels and idx < len(frame_labels)
-                    else f"F{idx + 1}{'（终态帧）' if idx == len(all_frames) - 1 else ''}"
+                    else f"F{idx + 1}{end_lbl if idx == len(all_frames) - 1 else ''}"
                 )
                 url = _frame_to_data_url(ready_fr, max_edge=self._max_edge, quality=eff_q)
-                content.extend([{"type": "text", "text": f"[截图 {lbl}]"}, {"type": "image_url", "image_url": {"url": url}}])
-        sys_prompt = system_prompt or (AUDIT_TIER2_SYSTEM_PROMPT if is_tier2 else AUDIT_TIER1_SYSTEM_PROMPT)
+                content.extend([{"type": "text", "text": f"[{frame_tag} {lbl}]"}, {"type": "image_url", "image_url": {"url": url}}])
+        default_sys = (
+            (AUDIT_TIER2_SYSTEM_PROMPT_EN if is_tier2 else AUDIT_TIER1_SYSTEM_PROMPT_EN)
+            if en else (AUDIT_TIER2_SYSTEM_PROMPT if is_tier2 else AUDIT_TIER1_SYSTEM_PROMPT)
+        )
+        sys_prompt = system_prompt or default_sys
         if str(self._run_context.get("platform") or "").strip().lower() == "web":
-            sys_prompt = f"{sys_prompt}{_WEB_AUDIT_URL_RULE}"
+            sys_prompt = f"{sys_prompt}{WEB_AUDIT_URL_RULE_EN if en else _WEB_AUDIT_URL_RULE}"
         base_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": content}]
         base_out = max_tokens if max_tokens is not None else (1024 if is_tier2 else 512)
         cfg_think = self._thinking_level or _sllm.normalize_thinking_level(os.environ.get("SKYDIVE_THINKING_LEVEL"))
@@ -489,8 +465,14 @@ class SidecarAuditor:
             out_tokens, enable_think = _sllm.recommended_max_tokens(base_out, init_reason), init_reason != "none"
         else:
             init_reason, out_tokens, enable_think = ("low" if (is_tier2 or enable_tier1_thinking) else "none"), base_out, is_tier2
-        extra_hint = "请确保 `ok` 为布尔值、`verdict` 为 pass/fail/inconclusive 且与 `ok` 一致、`why` 非空" + (
-            f"，`key_points_checked` 严格包含 {expected_key_points} 项且与顶层 `ok` 自洽。" if expected_key_points > 0 else "。"
+        extra_hint = (
+            (
+                "Ensure `ok` is boolean, `verdict` is pass/fail/inconclusive matching `ok`, and `why` is non-empty"
+                + (f", with exactly {expected_key_points} `key_points_checked` items consistent with `ok`." if expected_key_points > 0 else ".")
+            ) if en else (
+                "请确保 `ok` 为布尔值、`verdict` 为 pass/fail/inconclusive 且与 `ok` 一致、`why` 非空"
+                + (f"，`key_points_checked` 严格包含 {expected_key_points} 项且与顶层 `ok` 自洽。" if expected_key_points > 0 else "。")
+            )
         )
 
         async def _invoke(active_model: str, *, retries: int = 0) -> tuple[str, dict[str, Any]]:
@@ -499,9 +481,10 @@ class SidecarAuditor:
                     res = await _sllm.call_structured_json_with_repair(
                         base_messages=base_messages,
                         validator=lambda obj: validate_audit_payload(
-                            obj, expected_key_points=expected_key_points, require_key_points=require_key_points
+                            obj, expected_key_points=expected_key_points, require_key_points=require_key_points, english=en
                         ),
                         base_url=base_url, api_key=api_key, model=active_model, dialect=self._dialect,
+                        provider=self._provider, english_feedback=en,
                         slot_id=self._slot_id, initial_reasoning=init_reason, initial_max_tokens=out_tokens,
                         enable_thinking_flag=enable_think, stateful_kv=self._stateful_kv,
                         max_repair_rounds=max_repair_rounds,
@@ -607,12 +590,13 @@ class SidecarAuditor:
                 is_multi, tl = len(clean_subs) >= 2, list(timeline_frames or ())
                 if is_multi and not tl:
                     tl = [{"frame": frame, "frame_path": frame_paths[-1] if frame_paths else None, "video_time_ms": None}]
+                en = self._is_english(f"{action} {assert_spec}")
                 facts = {**self._verified_facts, **extra_facts}
                 facts_block = (
-                    "\n前序已记录事实（供跨步数值/单号对照）：\n" + "\n".join(f"- {k}: {v}" for k, v in list(facts.items())[-12:])
+                    (f"\n{'Prior recorded facts (for cross-step matching):' if en else '前序已记录事实（供跨步数值/单号对照）：'}\n" + "\n".join(f"- {k}: {v}" for k, v in list(facts.items())[-12:]))
                     if facts else ""
                 )
-                ledger_block, ref_frames, ref_labels = _csl.prepare_ledger_prompt_and_refs(self.ledger, stage_index)
+                ledger_block, ref_frames, ref_labels = _csl.prepare_ledger_prompt_and_refs(self.ledger, stage_index, english=en)
                 global_prefix = f"{ctx}\n" if (ctx := self._build_global_context_block(stage_index)) else ""
                 sub_acts = [s.strip() for s in (sub_actions or ()) if s.strip()]
                 max_tl = 16 if (is_multi or any(_is_explicit_peak_entry(e) for e in tl)) else 12
@@ -627,7 +611,8 @@ class SidecarAuditor:
                     stage_ctx, eff_last, stage_labels, eff_paths = context_frames, frame, None, list(frame_paths)
                 eff_ctx = [*ref_frames, *stage_ctx]
                 if ref_labels:
-                    s_lbls = stage_labels or [f"F{i + 1}{'（终态帧）' if i == len(stage_ctx) else ''}" for i in range(len(stage_ctx) + 1)]
+                    end_tag = " (final frame)" if en else "（终态帧）"
+                    s_lbls = stage_labels or [f"F{i + 1}{end_tag if i == len(stage_ctx) else ''}" for i in range(len(stage_ctx) + 1)]
                     call_labels: list[str] | None = [*ref_labels, *s_lbls]
                 else:
                     call_labels = stage_labels
@@ -635,19 +620,19 @@ class SidecarAuditor:
                 def _anchor_tag(anc: int) -> str:
                     if anc <= 0:
                         return ""
-                    sa = f"（{sub_acts[anc - 1][:24]}）" if 1 <= anc <= len(sub_acts) else ""
-                    return f" [对应子步 {anc}{sa}]"
+                    sa = f" ({sub_acts[anc - 1][:24]})" if (en and 1 <= anc <= len(sub_acts)) else (f"（{sub_acts[anc - 1][:24]}）" if 1 <= anc <= len(sub_acts) else "")
+                    return f" [after sub-step {anc}{sa}]" if en else f" [对应子步 {anc}{sa}]"
 
                 anchors_valid = (
                     sub_assertion_anchors if (is_multi and sub_assertion_anchors and len(sub_assertion_anchors) == len(clean_subs)) else []
                 )
                 sub_acts_block = (
-                    "本阶段子步骤顺序：\n" + "\n".join(f"{i + 1}. {sa}" for i, sa in enumerate(sub_acts)) + "\n"
+                    (f"{'Sub-action order:' if en else '本阶段子步骤顺序：'}\n" + "\n".join(f"{i + 1}. {sa}" for i, sa in enumerate(sub_acts)) + "\n")
                     if (sub_acts if is_multi else len(sub_acts) >= 2) else ""
                 )
                 if is_multi:
                     ref_note = (
-                        f"（前 {len(ref_frames)} 张 `[截图 REF_S...]` 为前序阶段账本参考帧，本阶段帧号仍以 `F1..F{len(selected_tl)}` 为准）"
+                        (f" (first {len(ref_frames)} `[Frame REF_S...]` are prior ledger refs; stage frames stay `F1..F{len(selected_tl)}`)" if en else f"（前 {len(ref_frames)} 张 `[截图 REF_S...]` 为前序阶段账本参考帧，本阶段帧号仍以 `F1..F{len(selected_tl)}` 为准）")
                         if ref_frames else ""
                     )
                     assert_lines = "\n".join(
@@ -655,28 +640,33 @@ class SidecarAuditor:
                         for i, a in enumerate(clean_subs)
                     )
                     base_prompt = (
+                        f"{global_prefix}Stage S{stage_index}\nSummary: {action}\n{sub_acts_block}"
+                        f"Keyframes ({len(selected_tl)} chronological frames{ref_note}): "
+                        f"{', '.join(stage_labels or ())}\nAssertions ({len(clean_subs)} items):\n{assert_lines}{facts_block}{ledger_block}"
+                        if en else
                         f"{global_prefix}长任务阶段 S{stage_index}\n阶段概要：{action}\n{sub_acts_block}"
                         f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，每张图上方均已标明 `[截图 Fi(...)]`{ref_note}）："
                         f"{', '.join(stage_labels or ())}\n待核验断言清单（共 {len(clean_subs)} 条）：\n{assert_lines}{facts_block}{ledger_block}"
                     )
-                    sys_p: str | None = AUDIT_MULTI_ASSERT_SYSTEM_PROMPT
+                    sys_p: str | None = AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN if en else AUDIT_MULTI_ASSERT_SYSTEM_PROMPT
                     exp_kps, req_kps, t1_think = len(clean_subs), True, True
                     t1_tok: int | None = min(6144, max(4096, 1536 + 260 * len(clean_subs)))
                     t2_tok: int | None = min(8192, max(6144, 2048 + 320 * len(clean_subs)))
                 else:
                     frames_line = (
-                        f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，最后一张为本步稳定后终态帧）：{', '.join(stage_labels or ())}"
-                        if selected_tl else f"共附 {len(context_frames) + 1} 张截图，最后一张为本步稳定后终态帧。"
+                        (f"Keyframes ({len(selected_tl)} chronological frames; last is settled final frame): {', '.join(stage_labels or ())}" if en else f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，最后一张为本步稳定后终态帧）：{', '.join(stage_labels or ())}")
+                        if selected_tl else (f"{len(context_frames) + 1} screenshot(s) attached; last is settled final frame." if en else f"共附 {len(context_frames) + 1} 张截图，最后一张为本步稳定后终态帧。")
                     )
                     sa_sec = f"\n{sub_acts_block.rstrip()}" if sub_acts_block else ""
                     anc0 = sub_assertion_anchors[0] if sub_assertion_anchors else 0
                     base_prompt = (
-                        f"{global_prefix}步骤 S{stage_index}\n操作动作：{action}{sa_sec}\n"
-                        f"断言要求{_anchor_tag(anc0)}：{assert_spec}{facts_block}{ledger_block}\n{frames_line}"
+                        f"{global_prefix}Stage S{stage_index}\nAction: {action}{sa_sec}\nAssertion{_anchor_tag(anc0)}: {assert_spec}{facts_block}{ledger_block}\n{frames_line}"
+                        if en else
+                        f"{global_prefix}步骤 S{stage_index}\n操作动作：{action}{sa_sec}\n断言要求{_anchor_tag(anc0)}：{assert_spec}{facts_block}{ledger_block}\n{frames_line}"
                     )
                     sys_p, exp_kps, req_kps, t1_tok, t2_tok, t1_think = None, 0, False, None, None, (len(eff_ctx) + 1) >= 4
                 dims = (native_frame.width, native_frame.height) if native_frame is not None else None
-                prompt_text = f"{base_prompt}{_roi.build_roi_prompt_hint(native_frame_path, dims)}"
+                prompt_text = f"{base_prompt}{_roi.build_roi_prompt_hint(native_frame_path, dims, english=en)}"
                 has_native = native_frame is not None and bool(native_frame_path)
 
                 def _kps_for(p: dict[str, Any] | None) -> list[dict[str, Any]] | None:
@@ -688,6 +678,7 @@ class SidecarAuditor:
                         base_prompt=base_prompt, main_frame=eff_last, context_frames=eff_ctx, frame_labels=call_labels,
                         call_tier_fn=self._call_tier, system_prompt=sys_p, max_tokens=t2_tok,
                         expected_key_points=exp_kps, require_key_points=req_kps, reporter=self._reporter, run_dir=self._run_dir,
+                        english=en,
                     )
 
                 tier = 1
@@ -710,9 +701,9 @@ class SidecarAuditor:
                         elif twarn or self._has_distinct_tier2_model():
                             tier = 2
                             extra_t2 = (
-                                f"\n【复核提示】初审疑似存在时序帧号倒退（{twarn}），请严格核对对应操作完成之后的真实画面帧，严禁引用操作前旧帧。"
+                                (f"\n[Review] Possible temporal regression ({twarn}); verify frames captured AFTER the action, not earlier frames." if en else f"\n【复核提示】初审疑似存在时序帧号倒退（{twarn}），请严格核对对应操作完成之后的真实画面帧，严禁引用操作前旧帧。")
                                 if twarn else (
-                                    "\n【复核提示】初审判定存在未通过项，请二次逐帧仔细核验并确认最终结论，避免误判或漏检。"
+                                    ("\n[Review] Initial pass found failed item(s); re-check each frame carefully to confirm." if en else "\n【复核提示】初审判定存在未通过项，请二次逐帧仔细核验并确认最终结论，避免误判或漏检。")
                                     if (is_multi and parsed1 and not parsed1["ok"]) else ""
                                 )
                             )

@@ -30,6 +30,71 @@ AnyScreenDive treats every interactive screen target—USB Android phones, manag
 - **Python** `>= 3.12` (for `skydive/`)
 - Optional device tools depending on target plugins: `adb` (Android USB), Chrome/Chromium/Edge (Chrome CDP), `ffmpeg` (MP4 recording)
 
+## Quick Start
+
+### 1. Clone, install dependencies & build all 6 packages
+
+```bash
+git clone https://github.com/sydeEvans/AnyScreenDive.git
+cd AnyScreenDive
+npm run setup
+npm run build
+```
+
+### 2. Create the Python 3.12 Skydive virtualenv
+
+```bash
+python3.12 -m venv skydive/.venv
+skydive/.venv/bin/pip install --upgrade pip
+skydive/.venv/bin/pip install -e skydive/upstream -e "skydive[dev]"
+```
+
+On Windows PowerShell:
+
+```powershell
+py -3.12 -m venv skydive\.venv
+skydive\.venv\Scripts\python.exe -m pip install -e skydive\upstream -e "skydive[dev]"
+```
+
+### 3. Configure an LLM provider
+
+Config files live at the OS-standard `env-paths` location (override with `ANYSCREENDIVE_CONFIG_DIR`):
+
+- **macOS**: `~/Library/Preferences/anyscreendive/settings.json`
+- **Linux**: `~/.config/anyscreendive/settings.json`
+- **Windows**: `%APPDATA%\anyscreendive\Config\settings.json`
+
+Data directory (override with `ANYSCREENDIVE_DATA_DIR`):
+
+- **macOS**: `~/Library/Application Support/anyscreendive`
+- **Linux**: `~/.local/share/anyscreendive`
+- **Windows**: `%LOCALAPPDATA%\anyscreendive\Data`
+
+Supported providers (`llm.default.provider`):
+
+- **`openai-compatible`** (OpenAI `gpt-4o`, `gpt-4.1`, `o3`, `gpt-5`, vLLM, OpenRouter) — set `OPENAI_API_KEY` or enter key in Workbench Settings.
+- **`anthropic`** (Claude Messages API `/v1/messages`) — set `ANTHROPIC_API_KEY`.
+- **`deepseek`** — set `DEEPSEEK_API_KEY` (baseUrl `https://api.deepseek.com/v1`).
+- **`ollama`** (local or LAN/Docker keyless) — `baseUrl: "http://127.0.0.1:11434"` (automatically normalized to `/v1`).
+
+### 4. Verify environment & launch Workbench
+
+```bash
+node core/dist/cli.mjs doctor
+node core/dist/cli.mjs open
+```
+
+### 5. Run your first Chrome task
+
+```bash
+node core/dist/cli.mjs devices list --json
+node core/dist/cli.mjs task run \
+  --plugin chrome-cdp \
+  --device <DEVICE_ID> \
+  --prompt "Open https://example.org and verify the heading is visible" \
+  --json
+```
+
 ## Quick Checks
 
 ```bash
@@ -43,7 +108,7 @@ npm test
 
 ## Runtime Overrides
 
-Defaults: CLI `anyscreendive` / `asd`, port `19627` (dev `19628`), config `~/.config/anyscreendive`.
+Defaults: CLI `anyscreendive` / `asd`, port `19627` (dev `19628`), config via OS-standard `env-paths` (see Quick Start above).
 
 Override via environment variables:
 

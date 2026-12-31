@@ -11,6 +11,7 @@ import {
   type CoreHealthResponse,
 } from "@anyscreendive/protocol";
 import { readAppControl, resolveRepoRoot } from "../config/paths.ts";
+import { probeProcessStartToken } from "../server/child-registry.ts";
 import { abortableDelay, formatLoopbackHost } from "../shared/utils.ts";
 import { EXIT_ERROR, CliExitError } from "./cli-io.ts";
 
@@ -165,6 +166,12 @@ export class DaemonClient {
   }
 
   private async stopRunningCore(ep: CoreEndpointInfo): Promise<boolean> {
+    if (ep.startToken) {
+      const probe = await probeProcessStartToken(ep.pid);
+      if (probe.status === "dead" || (probe.status === "alive" && probe.startToken !== ep.startToken)) {
+        return true;
+      }
+    }
     await loopbackHttpRequest({
       host: formatLoopbackHost(ep.bindHost),
       port: ep.port,
@@ -180,6 +187,13 @@ export class DaemonClient {
     }).catch(() => null);
 
     if (await this.waitForExit(ep.pid, OLD_CORE_WAIT_MS)) return true;
+    if (ep.startToken) {
+      const recheck = await probeProcessStartToken(ep.pid);
+      if (recheck.status === "dead" || (recheck.status === "alive" && recheck.startToken !== ep.startToken)) {
+        return true;
+      }
+      if (recheck.status === "unknown") return false;
+    }
     try {
       process.kill(ep.pid, "SIGTERM");
     } catch {
@@ -197,7 +211,7 @@ export class DaemonClient {
       if (fsSync.existsSync(logPath) && fsSync.statSync(logPath).size > 2 * 1024 * 1024) {
         fsSync.truncateSync(logPath, 0);
       }
-      logFd = fsSync.openSync(logPath, "a");
+      logFd = fsSync.openSync(logPath, "a", 0o600);
     } catch {
       logFd = null;
     }

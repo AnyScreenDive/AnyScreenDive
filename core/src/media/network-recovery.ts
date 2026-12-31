@@ -18,19 +18,32 @@ const IGNORED_INTERFACE_PREFIXES = [
   "vmnet",
 ] as const;
 
-export function isIgnoredNetworkInterface(name: string): boolean {
+export function isIgnoredNetworkInterface(
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   const lower = name.trim().toLowerCase();
+  if (platform === "darwin" && lower.startsWith("utun")) return true;
   return IGNORED_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+function isLinkLocalIpv6(address: string): boolean {
+  return address.trim().toLowerCase().startsWith("fe80:");
 }
 
 export function captureNetworkInterfaceSnapshot(
   interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces(),
+  platform: NodeJS.Platform = process.platform,
 ): NetworkInterfaceSnapshot {
   const snap: Record<string, string[]> = {};
   for (const [name, addrs] of Object.entries(interfaces)) {
-    if (!addrs || isIgnoredNetworkInterface(name)) continue;
+    if (!addrs || isIgnoredNetworkInterface(name, platform)) continue;
     const active = addrs
-      .filter((a) => !a.internal && (a.family === "IPv4" || a.family === "IPv6"))
+      .filter(
+        (a) =>
+          !a.internal &&
+          (a.family === "IPv4" || (a.family === "IPv6" && !isLinkLocalIpv6(a.address))),
+      )
       .map((a) => `${a.family}:${a.address}`)
       .sort();
     if (active.length > 0) snap[name] = active;

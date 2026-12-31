@@ -6,6 +6,8 @@ import {
   type AgUiSurface, type AgUiTone, type GoldenCaseEntry, type PiThinkingLevel,
   type SwiftChatMessage, type SwiftChatState, type SwiftToolCallItem,
 } from "../types";
+import { chatPick } from "../lib/chatI18n.ts";
+import { safeChatUrl } from "../lib/safeUrl.ts";
 import { normalizeRunCard } from "../lib/evidenceNormalizer";
 import { normalizeGoldenPlatform, normalizeGoldenTier } from "../lib/goldenCases";
 import {
@@ -49,27 +51,31 @@ const SURFACE_COERCERS: Record<string, (o: Rec, id: string) => Rec | null> = {
   assertion_matrix: (o) => ({
     items: mapArr(o.items, (e, i) =>
       str(e.label)
-        ? { index: num(e.index) ?? i + 1, label: str(e.label), passed: optBool(e.passed), reason: str(e.reason), frameUrl: str(e.frameUrl), videoTimeSec: num(e.videoTimeSec) }
+        ? { index: num(e.index) ?? i + 1, label: str(e.label), passed: optBool(e.passed), reason: str(e.reason), frameUrl: safeChatUrl(e.frameUrl), videoTimeSec: num(e.videoTimeSec) }
         : null),
   }),
   screenshot_gallery: (o) => ({
-    items: mapArr(o.items, (e, i) =>
-      str(e.imageUrl)
-        ? { label: str(e.label) ?? `截图 ${i + 1}`, imageUrl: str(e.imageUrl), caption: str(e.caption), timestamp: str(e.timestamp) }
-        : null),
+    items: mapArr(o.items, (e, i) => {
+      const imageUrl = safeChatUrl(e.imageUrl);
+      return imageUrl ? { label: str(e.label) ?? chatPick(`Screenshot ${i + 1}`, `截图 ${i + 1}`), imageUrl, caption: str(e.caption), timestamp: str(e.timestamp) } : null;
+    }),
   }),
   action_chips: (o, id) => ({
-    actions: mapArr(o.actions, (e, i) =>
-      str(e.label) && (str(e.prompt) || str(e.url))
-        ? { id: str(e.id) ?? `${id}-act-${i + 1}`, label: str(e.label), prompt: str(e.prompt), url: str(e.url), tone: tone(e.tone) }
-        : null),
+    actions: mapArr(o.actions, (e, i) => {
+      const label = str(e.label);
+      const prompt = str(e.prompt);
+      const url = safeChatUrl(e.url);
+      return label && (prompt || url)
+        ? { id: str(e.id) ?? `${id}-act-${i + 1}`, label, prompt, url, tone: tone(e.tone) }
+        : null;
+    }),
   }),
   callout: (o) => {
     const title = str(o.title);
     const body = str(o.body) ?? "";
     if (!title && !body) return null;
     const t = ["info", "success", "warning", "error"].includes(String(o.tone)) ? o.tone : "info";
-    return { title: title ?? "提示", body, tone: t };
+    return { title: title ?? chatPick("Note", "提示"), body, tone: t };
   },
 };
 

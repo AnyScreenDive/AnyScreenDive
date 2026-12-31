@@ -27,7 +27,7 @@
   "name": "VNC Remote Desktop",
   "version": "1.0.0",
   "providerKind": "in-process",
-  "features": ["instance-crud", "device-events", "host-resume"],
+  "features": ["instance-crud", "binary-input"],
   "listDevicesTimeoutMs": 3000,
   "createDeviceTimeoutMs": 120000,
   "skillsDir": "/abs/path/to/skills",

@@ -225,32 +225,28 @@ test("SettingsStore serializes concurrent writes, retains unknown fields, and fi
   }
 });
 
+function makeTestPaths(dir: string) {
+  return {
+    identity: { appName: "test", channel: "dev" as const, port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
+    channel: "dev" as const,
+    platform: process.platform,
+    dataRoot: dir, configRoot: dir, cacheRoot: dir,
+    coreLockFile: path.join(dir, "core.lock"), appControlFile: path.join(dir, "app-control.json"),
+    settingsFile: path.join(dir, "settings.json"), pluginsConfigFile: path.join(dir, "plugins.json"),
+    pluginsDataDir: path.join(dir, "plugins"), pluginLogsDir: path.join(dir, "logs"),
+    spawnedDir: path.join(dir, "spawned"), runsDir: path.join(dir, "runs"), piAgentDir: path.join(dir, "pi"),
+    piSessionsDir: path.join(dir, "sessions"), chatMediaDir: path.join(dir, "media"),
+    scratchDir: path.join(dir, "scratch"), webShellProfileDir: path.join(dir, "web"),
+    pluginDataDir: (id: string) => path.join(dir, "plugins", id),
+    pluginLogFile: (id: string) => path.join(dir, "logs", `${id}.log`),
+  };
+}
+
 test("PluginRegistry rejects conflicting dynamic registration with 409 and StreamHub cleans failed attach", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-reg-"));
   try {
     const registry = new PluginRegistry({
-      paths: {
-        identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
-        channel: "dev",
-        platform: process.platform,
-        dataRoot: dir,
-        configRoot: dir,
-        cacheRoot: dir,
-        coreLockFile: path.join(dir, "core.lock"),
-        appControlFile: path.join(dir, "app-control.json"),
-        settingsFile: path.join(dir, "settings.json"),
-        pluginsConfigFile: path.join(dir, "plugins.json"),
-        pluginsDataDir: path.join(dir, "plugins"),
-        pluginLogsDir: path.join(dir, "logs"),
-        spawnedDir: path.join(dir, "spawned"),
-        runsDir: path.join(dir, "runs"),
-        piAgentDir: path.join(dir, "pi"),
-        piSessionsDir: path.join(dir, "sessions"),
-        chatMediaDir: path.join(dir, "media"),
-        webShellProfileDir: path.join(dir, "web"),
-        pluginDataDir: (id) => path.join(dir, "plugins", id),
-        pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
-      },
+      paths: makeTestPaths(dir),
       repoRoot: dir,
       logger: { info() {}, warn() {}, error() {} },
       getAllowedRemoteHosts: () => [],
@@ -324,28 +320,7 @@ test("callTool honors options.timeoutMs, leases are ref-counted, and binary text
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-bin-"));
   try {
     const registry = new PluginRegistry({
-      paths: {
-        identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
-        channel: "dev",
-        platform: process.platform,
-        dataRoot: dir,
-        configRoot: dir,
-        cacheRoot: dir,
-        coreLockFile: path.join(dir, "core.lock"),
-        appControlFile: path.join(dir, "app-control.json"),
-        settingsFile: path.join(dir, "settings.json"),
-        pluginsConfigFile: path.join(dir, "plugins.json"),
-        pluginsDataDir: path.join(dir, "plugins"),
-        pluginLogsDir: path.join(dir, "logs"),
-        spawnedDir: path.join(dir, "spawned"),
-        runsDir: path.join(dir, "runs"),
-        piAgentDir: path.join(dir, "pi"),
-        piSessionsDir: path.join(dir, "sessions"),
-        chatMediaDir: path.join(dir, "media"),
-        webShellProfileDir: path.join(dir, "web"),
-        pluginDataDir: (id) => path.join(dir, "plugins", id),
-        pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
-      },
+      paths: makeTestPaths(dir),
       repoRoot: dir,
       logger: { info() {}, warn() {}, error() {} },
       getAllowedRemoteHosts: () => [],
@@ -569,28 +544,7 @@ test("StreamHub enforces binary-input feature uniformly and aborts openStream if
   });
   try {
     const registry = new PluginRegistry({
-      paths: {
-        identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
-        channel: "dev",
-        platform: process.platform,
-        dataRoot: dir,
-        configRoot: dir,
-        cacheRoot: dir,
-        coreLockFile: path.join(dir, "core.lock"),
-        appControlFile: path.join(dir, "app-control.json"),
-        settingsFile: path.join(dir, "settings.json"),
-        pluginsConfigFile: path.join(dir, "plugins.json"),
-        pluginsDataDir: path.join(dir, "plugins"),
-        pluginLogsDir: path.join(dir, "logs"),
-        spawnedDir: path.join(dir, "spawned"),
-        runsDir: path.join(dir, "runs"),
-        piAgentDir: path.join(dir, "pi"),
-        piSessionsDir: path.join(dir, "sessions"),
-        chatMediaDir: path.join(dir, "media"),
-        webShellProfileDir: path.join(dir, "web"),
-        pluginDataDir: (id) => path.join(dir, "plugins", id),
-        pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
-      },
+      paths: makeTestPaths(dir),
       repoRoot: dir,
       logger: { info() {}, warn() {}, error() {} },
       getAllowedRemoteHosts: () => [],
@@ -688,28 +642,7 @@ test("StreamHub routes binary-input fallback to POST /devices/:id/input for exte
 
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-http-fb-"));
   const registry = new PluginRegistry({
-    paths: {
-      identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
-      channel: "dev",
-      platform: process.platform,
-      dataRoot: dir,
-      configRoot: dir,
-      cacheRoot: dir,
-      coreLockFile: path.join(dir, "core.lock"),
-      appControlFile: path.join(dir, "app-control.json"),
-      settingsFile: path.join(dir, "settings.json"),
-      pluginsConfigFile: path.join(dir, "plugins.json"),
-      pluginsDataDir: path.join(dir, "plugins"),
-      pluginLogsDir: path.join(dir, "logs"),
-      spawnedDir: path.join(dir, "spawned"),
-      runsDir: path.join(dir, "runs"),
-      piAgentDir: path.join(dir, "pi"),
-      piSessionsDir: path.join(dir, "sessions"),
-      chatMediaDir: path.join(dir, "media"),
-      webShellProfileDir: path.join(dir, "web"),
-      pluginDataDir: (id) => path.join(dir, "plugins", id),
-      pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
-    },
+    paths: makeTestPaths(dir),
     repoRoot: dir,
     logger: { info() {}, warn() {}, error() {} },
     getAllowedRemoteHosts: () => [],
@@ -827,28 +760,7 @@ test("openStream cancels startup timer on resolve, detaches post-open abort, and
 test("StreamHub buffers synchronous 0x80 Session, dirty-rect, and JSON emitted inside openStream", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-hub-sync-"));
   const registry = new PluginRegistry({
-    paths: {
-      identity: { appName: "test", channel: "dev", port: 0, dataDirOverride: dir, configDirOverride: dir, extraPluginDirs: [] },
-      channel: "dev",
-      platform: process.platform,
-      dataRoot: dir,
-      configRoot: dir,
-      cacheRoot: dir,
-      coreLockFile: path.join(dir, "core.lock"),
-      appControlFile: path.join(dir, "app-control.json"),
-      settingsFile: path.join(dir, "settings.json"),
-      pluginsConfigFile: path.join(dir, "plugins.json"),
-      pluginsDataDir: path.join(dir, "plugins"),
-      pluginLogsDir: path.join(dir, "logs"),
-      spawnedDir: path.join(dir, "spawned"),
-      runsDir: path.join(dir, "runs"),
-      piAgentDir: path.join(dir, "pi"),
-      piSessionsDir: path.join(dir, "sessions"),
-      chatMediaDir: path.join(dir, "media"),
-      webShellProfileDir: path.join(dir, "web"),
-      pluginDataDir: (id) => path.join(dir, "plugins", id),
-      pluginLogFile: (id) => path.join(dir, "logs", `${id}.log`),
-    },
+    paths: makeTestPaths(dir),
     repoRoot: dir,
     logger: { info() {}, warn() {}, error() {} },
     getAllowedRemoteHosts: () => [],
@@ -927,6 +839,63 @@ test("StreamHub buffers synchronous 0x80 Session, dirty-rect, and JSON emitted i
       /sync-emit-then-fail/,
     );
     assert.equal(failFrames.length, 0);
+    await registry.stopAll();
+  } finally {
+    await hub.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("single-flight ensureLease, deleteDevice cleanup, non-timeout AbortError passthrough, and StreamHub socket isolation", async () => {
+  let leaseCalls = 0;
+  const driver = createStubDriver({
+    lease: async () => {
+      leaseCalls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return { ok: true, leaseId: "l1" };
+    },
+    deleteDevice: async () => {},
+    sendInput: async () => {
+      throw new DOMException("inner-abort", "AbortError");
+    },
+  });
+  const resilient = withDriverResilience(driver, { defaultToolTimeoutMs: 500 });
+  await Promise.all([resilient.ensureLease(parseDeviceId("d1")), resilient.ensureLease(parseDeviceId("d1"))]);
+  assert.equal(leaseCalls, 1);
+  assert.equal(resilient.getActiveLeaseCount(), 1);
+  await resilient.deleteDevice!(parseDeviceId("d1"));
+  assert.equal(resilient.getActiveLeaseCount(), 0);
+  await assert.rejects(
+    () => resilient.sendInput(parseDeviceId("d1"), [{ type: "text", text: "a" }]),
+    (err: unknown) => !(err instanceof PluginTimeoutError),
+  );
+  await resilient.stop();
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-hub-iso-"));
+  const registry = new PluginRegistry({
+    paths: makeTestPaths(dir),
+    repoRoot: dir, logger: { info() {}, warn() {}, error() {} }, getAllowedRemoteHosts: () => [],
+  });
+  const hub = new DeviceStreamHub(registry);
+  let goodMsgs = 0;
+  let badClosed = 0;
+  let overClosed = 0;
+  try {
+    await registry.mountInProcessDriver(createStubDriver({}));
+    await hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
+      bufferedAmount: 0, sendBinary() {}, sendJson() { goodMsgs += 1; }, close() {},
+    });
+    await hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
+      bufferedAmount: 0, sendBinary() {}, sendJson() { throw new Error("boom"); }, close(c) { badClosed = c ?? 0; },
+    });
+    await hub.attachViewer(parsePluginId("stub-plugin"), parseDeviceId("d1"), {
+      bufferedAmount: 17 * 1024 * 1024, sendBinary() {}, sendJson() {}, close(c) { overClosed = c ?? 0; },
+    });
+    hub.broadcastJson(parsePluginId("stub-plugin"), parseDeviceId("d1"), { type: "ping" });
+    assert.equal(goodMsgs, 1);
+    assert.equal(badClosed, 1011);
+    assert.equal(overClosed, 1009);
+    assert.equal(hub.getActiveViewerCount(parsePluginId("stub-plugin"), parseDeviceId("d1")), 1);
     await registry.stopAll();
   } finally {
     await hub.dispose();

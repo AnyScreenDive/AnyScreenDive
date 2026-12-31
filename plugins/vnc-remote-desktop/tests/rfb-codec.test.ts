@@ -161,6 +161,20 @@ describe("RFB auth & helpers", () => {
       false,
     );
     assert.equal(coversFullFrame([{ x: 10, y: 10, w: 16, h: 16 }], 100, 100), false);
+    assert.equal(coversFullFrame([], 100, 100), false);
+    assert.equal(coversFullFrame([{ x: 0, y: 0, w: 100, h: 100 }], 0, 100), false);
+    assert.equal(coversFullFrame([{ x: -5, y: -5, w: 110, h: 110 }], 100, 100), true);
+    assert.equal(
+      coversFullFrame(
+        [
+          { x: 0, y: 0, w: 100, h: 40 },
+          { x: 0, y: 60, w: 100, h: 40 },
+        ],
+        100,
+        100,
+      ),
+      false,
+    );
   });
 });
 

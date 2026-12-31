@@ -354,7 +354,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     if self.single_action_per_turn and not early_checked:
                         early_checked = True
                         if parsed_cmds[0].verb.lower() not in _EARLY_SKIP_VERBS:
-                            early_cmd, early_at = parsed_cmds[0], time.time()
+                            early_cmd, early_at = parsed_cmds[0], time.monotonic()
                             await self._emit("action.emit", step=step, raw=early_cmd.raw, verb=early_cmd.verb, args=early_cmd.args)
                             early_task = asyncio.create_task(_exec_with_target_gen(self.executor, early_cmd, self._latest_frame, turn_target_gen))
             if not self._cancel_event.is_set():
@@ -501,7 +501,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     final_status = "stopped"
                     break
                 fast_usage, ttft_ms, step_results = dict(self.llm.last_usage), self.llm.last_ttft_ms, []
-                action_started_at = early_at if early_task is not None else time.time()
+                action_started_mono = early_at if early_task is not None else time.monotonic()
+                action_started_wall = time.time() - max(0.0, time.monotonic() - action_started_mono)
                 for cmd in parsed_cmds:
                     if early_task is not None and cmd is early_cmd:
                         res, early_task = await early_task, None
@@ -559,8 +560,12 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                 pre_jpg, raw_post, post_frame = last_clean_jpg, None, None
                 if had_gui:
                     sf = getattr(self.executor, "last_settled_frame", None)
+                    sf_mono = float(getattr(sf, "mono_ts", 0.0) or 0.0) if sf is not None else 0.0
                     sf_ts = float(getattr(sf, "ts", 0.0) or 0.0) if sf is not None else 0.0
-                    fresh_after = 0.0 if stale_gen else (sf_ts - 1e-3 if (sf is not None and sf_ts >= action_started_at) else time.time())
+                    is_fresh_sf = sf is not None and (
+                        (sf_mono >= action_started_mono) if sf_mono > 0 else (sf_ts >= action_started_wall)
+                    )
+                    fresh_after = 0.0 if stale_gen else (sf_ts - 1e-3 if is_fresh_sf else time.time())
                     raw_post, _ = await self._capture_post_action_frame(f"after_step_{step}", fresh_after=fresh_after)
                     if raw_post is not None and raw_post.jpeg_bytes:
                         if is_wait and pre_jpg is not None and (
@@ -619,7 +624,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     continue
 
                 web_zero_later = (
-                    self.platform == "web" and fast_done and step == 1 and gui_actions_count == 0
+                    self.platform in ("web", "desktop", "macos") and fast_done and step == 1 and gui_actions_count == 0
                     and len(getattr(self.memory, "_turns", ())) > 4 and not premature_reflected
                 )
                 premature = (fast_done and stage_min_gui >= 2 and gui_actions_count < stage_min_gui and not premature_reflected) or web_zero_later

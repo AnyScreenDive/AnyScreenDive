@@ -1,7 +1,7 @@
 import { Check, ChevronRight, CircleDot, X } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { useChatLang } from "../lib/chatI18n";
-import type { ProcessCluster } from "../lib/processSummary";
+import { formatProcessFailureSummary, type ProcessCluster } from "../lib/processSummary";
 import { cx } from "../lib/ui";
 import { formatDurationMs } from "./aguiNormalizer";
 import { ImageLightbox, isEllipsisPrefixOf, type LightboxImage } from "./ImageLightbox";
@@ -16,6 +16,7 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
   const isThinkingOnly = cluster.items.length === 0 && Boolean(cluster.thinking?.text);
   const hasRunning = cluster.hasRunning ?? cluster.items.some((i) => i.status === "running");
   const errorCount = cluster.errorCount ?? cluster.items.filter((i) => i.status === "error" && !cluster.mergedSubRunIds?.includes(i.id)).length;
+  const failureSummary = formatProcessFailureSummary(cluster, pick);
   const hasError = cluster.hasError ?? errorCount > 0;
   const runningKinds = useMemo(() => new Set(cluster.runningKinds ?? []), [cluster.runningKinds]);
   const isAwaitingUser = runningKinds.has("ask_user");
@@ -50,7 +51,7 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
   const visibleChips = allChips.slice(0, 2);
   const hiddenChipCount = Math.max(0, allChips.length - visibleChips.length);
   const showActiveLabel = Boolean(activeLabel && !visibleChips.some((c) => c.label === activeLabel));
-  const tooltip = [...allChips.map((c) => c.label), errorCount > 0 ? pick(`${errorCount} failed`, `${errorCount} 项失败`) : null, activeLabel].filter(Boolean).join(" · ") || undefined;
+  const tooltip = [...allChips.map((c) => c.label), failureSummary, activeLabel].filter(Boolean).join(" · ") || undefined;
   const badgeTone = isAwaitingUser ? "is-waiting" : hasRunning ? "is-running" : hasError ? "is-error" : isThinkingOnly || isAskUserOnlyDone ? "is-thinking" : "is-done";
   const mediaItems = useMemo(() => cluster.mediaItems.map((m) => {
     if (deviceKind !== "browser") return m;
@@ -81,14 +82,15 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
                   : <Check size={10} strokeWidth={2.2} />}
         </span>
         <span className="process-capsule-chips">
-          {visibleChips.map((c) => (
+          {failureSummary && !hasRunning && <span className="process-chip tabular">{failureSummary}</span>}
+          {(!failureSummary || hasRunning) && visibleChips.map((c) => (
             <span key={c.key} className={c.className}>{c.label}</span>
           ))}
-          {hiddenChipCount > 0 && (
+          {(!failureSummary || hasRunning) && hiddenChipCount > 0 && (
             <span className="process-chip is-more tabular" aria-label={pick(`${hiddenChipCount} more actions`, `另有 ${hiddenChipCount} 项操作`)}>+{hiddenChipCount}</span>
           )}
         </span>
-        {errorCount > 0 && (
+        {errorCount > 0 && hasRunning && (
           <span className="process-capsule-err-badge tabular" title={pick(`${errorCount} probe action${errorCount > 1 ? "s" : ""} failed`, `${errorCount} 项探测操作失败`)}>
             <span className="process-capsule-err-dot" aria-hidden="true" />
             <span>{pick(`${errorCount} failed`, `${errorCount} 失败`)}</span>

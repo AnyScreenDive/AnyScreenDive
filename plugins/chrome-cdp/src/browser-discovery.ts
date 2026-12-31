@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { InstanceConfigSchema, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
@@ -17,6 +17,12 @@ export const DEFAULT_SCREENCAST_QUALITY = 85;
 export const MAX_SCREENCAST_WIDTH = 2560;
 export const MAX_SCREENCAST_HEIGHT = 1440;
 
+export const PROFILE_DIR_REGEX = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/;
+
+export function isValidProfileDirectory(value: string): boolean {
+  return PROFILE_DIR_REGEX.test(value) && !value.includes("..");
+}
+
 export const BrowserInstanceConfigSchema = z.object({
   name: z.string().trim().min(1, "Display name is required").max(120),
   initialUrl: z
@@ -24,9 +30,18 @@ export const BrowserInstanceConfigSchema = z.object({
     .trim()
     .max(2048)
     .optional()
-    .refine((val) => !val || val === "about:blank" || /^(https?:\/\/|[A-Za-z0-9.-]+)/.test(val), {
-      message: "Must be a valid HTTP(S) URL or hostname",
-    }),
+    .refine(
+      (val) => {
+        if (!val) return true;
+        try {
+          const normalized = normalizeBrowserUrl(val);
+          return !normalized || normalized === "about:blank" || /^https?:\/\//i.test(normalized);
+        } catch {
+          return false;
+        }
+      },
+      { message: "Must be an http://, https://, or about:blank URL" },
+    ),
   viewportWidth: z.coerce.number().int().min(320).max(3840).default(DEFAULT_VIEWPORT_WIDTH),
   viewportHeight: z.coerce.number().int().min(240).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
   deviceScaleFactor: z.coerce
@@ -36,7 +51,13 @@ export const BrowserInstanceConfigSchema = z.object({
   quality: z.coerce.number().int().min(40).max(100).default(DEFAULT_SCREENCAST_QUALITY),
   headless: z.boolean().default(true),
   browserPath: z.string().trim().max(1024).optional(),
-  profileDirectory: z.string().trim().min(1).max(128).default("Default"),
+  profileDirectory: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .refine(isValidProfileDirectory, { message: "Invalid profile directory name" })
+    .default("Default"),
 });
 
 export type BrowserInstanceConfig = z.infer<typeof BrowserInstanceConfigSchema>;
@@ -103,17 +124,54 @@ export function toUtcIsoSecond(value: Date | number | string = Date.now()): stri
 
 export function normalizeBrowserUrl(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === "about:blank" || trimmed.includes("://")) return trimmed;
-  if (trimmed.startsWith("localhost") || trimmed.startsWith("127.0.0.1") || trimmed.startsWith("[::1]")) {
-    return `http://${trimmed}`;
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase() === "about:blank") return "about:blank";
+  let candidate: string;
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed;
+  } else if (/^localhost(?::\d+)?(?:[/?#]|$)/i.test(trimmed)) {
+    candidate = `http://${trimmed}`;
+  } else if (/^(?:127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/.test(trimmed)) {
+    candidate = `http://${trimmed}`;
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    throw new Error("Disallowed URL scheme; only http://, https://, and about:blank are allowed");
+  } else {
+    candidate = `https://${trimmed}`;
   }
-  return `https://${trimmed}`;
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Disallowed URL scheme; only http://, https://, and about:blank are allowed");
+  }
+  return candidate;
+}
+
+function getKnownEdgePaths(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string[] {
+  if (platform === "darwin") {
+    return [
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Microsoft Edge Beta.app/Contents/MacOS/Microsoft Edge Beta",
+    ];
+  }
+  if (platform === "win32") {
+    const roots = [env["PROGRAMFILES(X86)"], env.PROGRAMFILES, env.LOCALAPPDATA].filter(Boolean) as string[];
+    return roots.map((r) => path.join(r, "Microsoft", "Edge", "Application", "msedge.exe"));
+  }
+  return ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable", "/usr/bin/microsoft-edge-beta"];
+}
+
+function canonicalizePath(binPath: string): string {
+  try {
+    return realpathSync(binPath);
+  } catch {
+    return path.resolve(binPath);
+  }
 }
 
 export async function discoverBrowserBuilds(
-  opts: { env?: NodeJS.ProcessEnv } = {},
+  opts: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {},
 ): Promise<LocalBrowserBuild[]> {
   const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
   const builds: LocalBrowserBuild[] = [];
   const seen = new Set<string>();
   const add = (b: LocalBrowserBuild | null) => {
@@ -135,6 +193,12 @@ export async function discoverBrowserBuilds(
     }
   } catch {}
 
+  for (const edgePath of getKnownEdgePaths(platform, env)) {
+    if (existsSync(edgePath)) {
+      add({ name: inferBrowserName(edgePath), version: "system", path: edgePath, source: "edge" });
+    }
+  }
+
   return builds.sort((a, b) => {
     const aEnv = a.source === "env" ? 0 : 1;
     const bEnv = b.source === "env" ? 0 : 1;
@@ -155,10 +219,16 @@ export async function resolveBrowserExecutable(
   explicitPath?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
+  const builds = await discoverBrowserBuilds({ env });
+  const allowedCanonical = new Set(builds.map((b) => canonicalizePath(b.path)));
   if (explicitPath?.trim()) {
     const resolved = path.resolve(explicitPath.trim());
     if (!existsSync(resolved)) throw new Error(`Browser executable not found: ${resolved}`);
-    return resolved;
+    const canonical = canonicalizePath(resolved);
+    if (!allowedCanonical.has(canonical)) {
+      throw new Error(`Browser executable is not an allowed discovered browser or ANYSCREENDIVE_BROWSER_BIN: ${resolved}`);
+    }
+    return canonical;
   }
   const envBin = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
   if (envBin) {
@@ -166,7 +236,6 @@ export async function resolveBrowserExecutable(
     if (!existsSync(resolved)) throw new Error(`ANYSCREENDIVE_BROWSER_BIN not found: ${resolved}`);
     return resolved;
   }
-  const builds = await discoverBrowserBuilds({ env });
   if (!builds[0]) {
     throw new Error("No Chrome, Chromium, or Microsoft Edge installation found");
   }
@@ -178,7 +247,7 @@ const StoredInstancesSchema = z.array(
     id: z.string().min(1),
     name: z.string().min(1),
     browserPath: z.string(),
-    profileDirectory: z.string().default("Default"),
+    profileDirectory: z.string().refine(isValidProfileDirectory).default("Default"),
     userDataDirPath: z.string().min(1),
     viewportWidth: z.number().int().min(320).max(3840).default(DEFAULT_VIEWPORT_WIDTH),
     viewportHeight: z.number().int().min(240).max(2160).default(DEFAULT_VIEWPORT_HEIGHT),
@@ -263,7 +332,8 @@ export class BrowserInstanceStore {
       const existing = await this.readUnlocked();
       const id = `chrome-${randomUUID().slice(0, 8)}`;
       const userDataDirPath = path.join(this.instancesDir, id, "user-data");
-      await fs.mkdir(userDataDirPath, { recursive: true });
+      await fs.mkdir(userDataDirPath, { recursive: true, mode: 0o700 });
+      await fs.chmod(userDataDirPath, 0o700).catch(() => {});
       const record: BrowserInstanceRecord = {
         id,
         name: config.name,

@@ -1,4 +1,5 @@
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -132,6 +133,10 @@ async function main() {
   await Promise.all(buildTasks);
 
   // 5. Copy optional Pi image resize worker & WASM/native prebuilds when installed
+  const cliOut = path.join(distDir, "cli.mjs");
+  if (process.platform !== "win32" && existsSync(cliOut)) {
+    chmodSync(cliOut, 0o755);
+  }
   if (existsSync(imageResizeWorkerEntry)) {
     cpSync(imageResizeWorkerEntry, path.join(distDir, "image-resize-worker.js"));
   }

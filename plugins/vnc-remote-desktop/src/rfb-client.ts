@@ -88,7 +88,6 @@ type RfbLifecycleState =
       height: number;
       desktopName: string;
       refreshPending: boolean;
-      awaitingInitial: boolean;
       ext: DesktopExtensionState;
       pendingResize: ResizeSyncState;
     }
@@ -191,7 +190,6 @@ export class RfbClient {
         height: init.height,
         desktopName: init.desktopName,
         refreshPending: true,
-        awaitingInitial: true,
         ext: { supported: false },
         pendingResize: { kind: "none" },
       };
@@ -229,7 +227,7 @@ export class RfbClient {
   ): Promise<{ width: number; height: number; desktopName: string }> {
     const versionStr = (await this.queue.readExact(12, signal)).toString("ascii");
     const match = /^RFB (\d{3})\.(\d{3})\n$/.exec(versionStr);
-    if (!match) throw new Error(`Invalid RFB version banner: ${JSON.stringify(versionStr)}`);
+    if (!match) throw new Error("Invalid RFB version banner from server");
     const major = Number(match[1]);
     const minor = Number(match[2]);
     const protoMinor = major > 3 || minor >= 8 ? 8 : minor >= 7 ? 7 : 3;
@@ -381,7 +379,6 @@ export class RfbClient {
           this.state.width = ext.width;
           this.state.height = ext.height;
           this.state.refreshPending = true;
-          this.state.awaitingInitial = false;
           resized = true;
           this.opts.onResize(ext.width, ext.height, isClientResize);
         }
@@ -418,7 +415,6 @@ export class RfbClient {
           this.state.width = w;
           this.state.height = h;
           this.state.refreshPending = true;
-          this.state.awaitingInitial = false;
           resized = true;
         }
         this.opts.onResize(w, h, isClientResize);
@@ -449,11 +445,10 @@ export class RfbClient {
       rects.length > 0 &&
       this.state.refreshPending &&
       !hasCopyRect &&
-      (this.state.awaitingInitial || coversFullFrame(rects, this.state.width, this.state.height));
+      coversFullFrame(rects, this.state.width, this.state.height);
 
     if (isRefresh) {
       this.state.refreshPending = false;
-      this.state.awaitingInitial = false;
     }
     if (rects.length > 0) this.opts.onUpdate({ rects, isRefresh });
 

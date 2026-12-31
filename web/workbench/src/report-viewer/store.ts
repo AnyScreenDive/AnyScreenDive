@@ -1,5 +1,25 @@
 export type Rec = Record<string, any>;
 
+const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+const resolveInitialLang = (): string => {
+  const fromQuery = urlParams?.get("lang")?.trim();
+  if (fromQuery) return fromQuery;
+  try {
+    const saved = window.localStorage?.getItem("anyscreendive.lang")?.trim();
+    if (saved) return saved;
+  } catch {}
+  return (typeof document !== "undefined" ? document.documentElement.lang : "") || "en";
+};
+const initLang = resolveInitialLang();
+if (typeof document !== "undefined") {
+  document.documentElement.lang = initLang;
+  const fromTheme = urlParams?.get("theme")?.trim();
+  if (fromTheme === "dark" || fromTheme === "light") document.documentElement.dataset.theme = fromTheme;
+}
+export const isEn = (): boolean =>
+  !(typeof document !== "undefined" ? (document.documentElement.lang || initLang) : initLang).toLowerCase().startsWith("zh");
+export const L = (en: string, zh: string): string => (isEn() ? en : zh);
+
 export const $ = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
   document.getElementById(id) as T | null;
 export const esc = (s: unknown): string =>
@@ -54,7 +74,7 @@ export const ASPECT = (M.fw || 1470) / Math.max(1, M.fh || 882);
 export const VIDEO_SOURCES: Rec[] = Array.isArray(M.video_sources) && M.video_sources.length
   ? M.video_sources
   : M.has_video && M.video_url
-    ? [{ id: "primary", label: "初次录屏", url: M.video_url, duration_ms: DURATION, stage_indices: [] }]
+    ? [{ id: "primary", label: L("Primary recording", "初次录屏"), url: M.video_url, duration_ms: DURATION, stage_indices: [] }]
     : [];
 export const stageByIdx = new Map<number, Rec>(STAGES.map((s) => [s.index, s]));
 export const assertById = new Map<string, Rec>([...(REPORT.round_assertions || []), ...ALL_ASSERTIONS].map((a) => [a.id, a]));
@@ -136,21 +156,21 @@ export function mountShellIfNeeded(): void {
   if (!host) return;
   const seg = (items: [string, string][], attr: string, act: string) =>
     items.map(([k, l]) => btn(k === act ? "is-active" : "", l, `${attr}="${k}"`)).join("");
-  const navs = ([["prevAssertBtn", "← 上一断言"], ["nextAssertBtn", "下一断言 →"], ["prevActionBtn", "‹ 上一步"], ["nextActionBtn", "下一步 ›"]] as const)
+  const navs = ([["prevAssertBtn", L("← Prev assertion", "← 上一断言")], ["nextAssertBtn", L("Next assertion →", "下一断言 →")], ["prevActionBtn", L("‹ Prev step", "‹ 上一步")], ["nextActionBtn", L("Next step ›", "下一步 ›")]] as const)
     .map(([id, l]) => btn("nav-pill press", l, `id="${id}"`)).join("");
   const flts = ([["stage", "fStage"], ["fail", "fFail"], ["all", "fAll"]] as const)
     .map(([f, id], i) => btn(`sub-filter${i ? "" : " is-active"}`, "", `data-filter="${f}" id="${id}"`)).join("");
   const spds = seg([["0.5", "0.5×"], ["1", "1×"], ["1.5", "1.5×"], ["2", "2×"]], "data-speed", "1");
-  const mds = seg([["video", "同步回放"], ["action", "落点标注"], ["compare", "前后对比"], ["assert", "断言帧"]], "data-mode", "assert");
+  const mds = seg([["video", L("Video", "同步回放")], ["action", L("Actions", "落点标注")], ["compare", L("Compare", "前后对比")], ["assert", L("Assertions", "断言帧")]], "data-mode", "assert");
   host.innerHTML = [
     `<div class="app" data-layout="unified-cinema" data-platform="${esc(M.platform || "unknown")}" data-outcome="${esc(M.outcome || "fail")}">`,
     '<header class="topbar"><div class="top-left"><span class="platform-pill" id="platformPill"></span>',
     '<h1 class="run-title" id="runTitle"></h1><span class="verdict-pill" id="verdictPill"></span>',
     `<span class="top-stats tnum" id="topStats"></span></div><div class="top-right">${btn("fail-jumper press hidden", "", 'id="failJumper"')}`,
-    `${btn("top-btn icon-only press", "☾", 'id="themeBtn"')}${btn("top-btn press is-active", "详情侧栏", 'id="drawerToggleBtn"')}`,
-    `${btn("top-btn press", "元信息", 'id="metaBtn"')}</div></header><div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="ledgerSlot"></div>`,
+    `${btn("top-btn icon-only press", "☾", 'id="themeBtn"')}${btn("top-btn press is-active", L("Inspector", "详情侧栏"), 'id="drawerToggleBtn"')}`,
+    `${btn("top-btn press", L("Metadata", "元信息"), 'id="metaBtn"')}</div></header><div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="ledgerSlot"></div>`,
     '<main class="workspace"><section class="cinema"><div class="canvas-stage" id="canvasStage"></div><div class="context-bar" id="contextBar"></div>',
-    '<div class="filmstrip-wrap hidden" id="filmstripWrap"><div class="filmstrip-label">关键画面<span id="filmstripCount" class="tnum"></span></div>',
+    `<div class="filmstrip-wrap hidden" id="filmstripWrap"><div class="filmstrip-label">${L("Keyframes", "关键画面")}<span id="filmstripCount" class="tnum"></span></div>`,
     '<div class="filmstrip-scroll" id="filmstripScroll"></div></div><div class="dock" id="dock"><div class="dock-sources hidden" id="dockSources"></div>',
     '<div class="timeline-box" id="timelineBox"><div class="pins-layer" id="pinsLayer"></div>',
     '<div class="track-hit" id="trackHit"><div class="playhead" id="playhead" style="left:0%"></div></div><div class="chapter-labels" id="chapterLabels"></div></div>',
@@ -159,8 +179,8 @@ export function mountShellIfNeeded(): void {
     `<div class="transport-right"><div class="mode-seg" id="modeSeg">${mds}</div></div></div></div></section>`,
     '<aside class="drawer" id="drawer"><div class="drawer-top"><div class="stage-pills" id="stagePills"></div>',
     '<div class="stage-headline"><div class="stage-headline-txt" id="stageHeadlineTxt"></div><div class="stage-headline-meta tnum" id="stageHeadlineMeta"></div></div>',
-    `<div class="drawer-tabs">${btn("drawer-tab is-active", '断言核验 <span class="tab-badge" id="assertTabBadge"></span>', 'data-tab="assertions" id="tabAssertions"')}`,
-    `${btn("drawer-tab", 'AI 动作 <span class="tab-badge is-muted" id="actionTabBadge"></span>', 'data-tab="actions" id="tabActions"')}</div>`,
+    `<div class="drawer-tabs">${btn("drawer-tab is-active", `${L("Assertions", "断言核验")} <span class="tab-badge" id="assertTabBadge"></span>`, 'data-tab="assertions" id="tabAssertions"')}`,
+    `${btn("drawer-tab", `${L("AI Actions", "AI 动作")} <span class="tab-badge is-muted" id="actionTabBadge"></span>`, 'data-tab="actions" id="tabActions"')}</div>`,
     `<div class="sub-filters" id="assertFilters">${flts}</div></div><div class="drawer-scroll" id="drawerScroll"></div></aside></main></div>`,
     '<div class="pin-popover hidden" id="pinPopover"></div><div class="cluster-menu hidden" id="clusterMenu"></div>',
     `<dialog class="lightbox" id="lightbox"></dialog><dialog class="modal-scrim" id="metaModal"></dialog>${$("forensicsStore") ? "" : '<div id="forensicsStore" class="hidden"></div>'}`,

@@ -259,6 +259,7 @@ export const en = {
     noPreview: "Select a report to inspect details.",
     searchPlaceholder: "Search reports…",
     platformFilter: "Filter by platform",
+    platformWeb: "Web",
     selectAll: "Select all",
     unselectAll: "Clear selection",
     deleteSelected: "Delete selected",
@@ -278,6 +279,7 @@ export const en = {
     deleteConfirmBody: "Delete \"{{title}}\" and its archived files?",
     deleteBatchConfirmBody: "Delete {{count}} selected reports and their archived files?",
     deletedBatch: "Deleted {{count}} reports",
+    deleteBatchPartial: "{{succeeded}} deleted, {{failed}} failed",
   },
   settings: {
     title: "Settings",
@@ -301,6 +303,7 @@ export const en = {
     llmApiKeyHint: "Leave empty to keep stored key or use environment variables",
     llmApiKeySet: "Configured",
     llmApiKeyUnset: "Not set",
+    llmApiKeyOptionalOllama: "Optional (Ollama)",
     llmProvider: "Provider",
     statefulKvCache: "Stateful KV cache",
     statefulKvCacheHint: "Enable only for local backends with persistent KV cache.",

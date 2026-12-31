@@ -108,9 +108,33 @@ export function resolveDefaultDataDir() {
     return path.join(os.homedir(), "Library/Application Support/anyscreendive");
   }
   if (process.platform === "win32") {
-    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData/Local"), "anyscreendive");
+    return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData/Local"), "anyscreendive", "Data");
   }
   return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share"), "anyscreendive");
+}
+
+function isLoopbackBaseUrl(rawUrl) {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCoreToken(coreUrl, explicitToken, dataDir) {
+  if (explicitToken) return explicitToken;
+  if (!isLoopbackBaseUrl(coreUrl)) return "";
+  const controlFile = path.join(dataDir || resolveDefaultDataDir(), "app-control.json");
+  if (!existsSync(controlFile)) return "";
+  try {
+    const info = JSON.parse(readFileSync(controlFile, "utf8"));
+    const targetPort = Number(new URL(coreUrl).port || (coreUrl.startsWith("https:") ? "443" : "80"));
+    if (info && Number(info.port) === targetPort && typeof info.token === "string") {
+      return info.token;
+    }
+  } catch {}
+  return "";
 }
 
 export async function coreRequest(ctx, method, route, body) {
@@ -125,6 +149,9 @@ export async function coreRequest(ctx, method, route, body) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch {}
+  if (res.status === 401) {
+    throw new Error(`Core returned HTTP 401 Unauthorized on ${method} ${route}. Pass --token or set ANYSCREENDIVE_TOKEN (or ensure matching loopback app-control.json exists).`);
+  }
   return { ok: res.ok, status: res.status, json, text };
 }
 
@@ -407,7 +434,7 @@ async function runPlatformSuite(suiteId, args) {
   const dataDir = args.dataDir || resolveDefaultDataDir();
   const ctx = {
     coreUrl: args.coreUrl,
-    token: args.token,
+    token: resolveCoreToken(args.coreUrl, args.token, dataDir),
     pluginId: suite.pluginId,
     deviceId: args.deviceId,
     dataDir,
@@ -521,15 +548,46 @@ async function main() {
   const selected = args.suite === "all" ? SUITES : [args.suite];
   if (args.validateOnly) {
     const allErrors = [];
-    for (const s of selected) {
-      const { suite } = loadSuite(s);
-      allErrors.push(...validateSuiteObject(s, suite));
+    const schemaPath = path.join(EVAL_ROOT, "suite.schema.json");
+    if (!existsSync(schemaPath)) {
+      allErrors.push(`Missing schema file: ${schemaPath}`);
+    } else {
+      const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
+      const reqTop = Array.isArray(schema.required) ? schema.required : [];
+      const reqCase = Array.isArray(schema.properties?.cases?.items?.required)
+        ? schema.properties.cases.items.required
+        : [];
+      for (const s of selected) {
+        const { suite } = loadSuite(s);
+        for (const k of reqTop) {
+          if (!(k in suite)) allErrors.push(`${s}: missing required top-level field '${k}' (suite.schema.json)`);
+        }
+        if (Array.isArray(suite.cases)) {
+          for (const c of suite.cases) {
+            for (const k of reqCase) {
+              if (!(k in c)) allErrors.push(`${c?.id || s}: missing required case field '${k}' (suite.schema.json)`);
+            }
+          }
+        }
+        allErrors.push(...validateSuiteObject(s, suite));
+        const hooksPath = path.join(EVAL_ROOT, s, "hooks.mjs");
+        if (existsSync(hooksPath)) {
+          try {
+            const mod = await import(pathToFileURL(hooksPath).href);
+            if (typeof mod.runHook !== "function") {
+              allErrors.push(`${s}: hooks.mjs must export function runHook`);
+            }
+          } catch (err) {
+            allErrors.push(`${s}: failed importing hooks.mjs: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
     }
     if (allErrors.length > 0) {
       console.error("Eval suite validation FAILED:\n" + allErrors.join("\n"));
       process.exit(1);
     }
-    console.log(`Validated ${selected.length} suite(s) (${selected.length * 10} cases): OK`);
+    console.log(`Validated ${selected.length} suite(s) (${selected.length * 10} cases + hooks.mjs): OK`);
     return;
   }
 

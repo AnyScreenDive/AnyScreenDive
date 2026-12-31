@@ -8,6 +8,11 @@ import {
   encodeSessionPacket,
 } from "@anyscreendive/protocol";
 import {
+  captureNetworkInterfaceSnapshot,
+  diffNetworkInterfaceSnapshots,
+} from "../src/media/network-recovery.ts";
+import { detectWakeJump } from "../src/server/host-events.ts";
+import {
   STREAM_LIMITS,
   computeRefreshBackoffMs,
   createInitialStreamHubState,
@@ -190,4 +195,96 @@ test("H.264 hysteresis drops deltas >512KiB and waits for <=128KiB with 1s->8s b
   assert.equal(computeRefreshBackoffMs(3), 4_000);
   assert.equal(computeRefreshBackoffMs(4), 8_000);
   assert.equal(computeRefreshBackoffMs(10), 8_000);
+});
+
+test("pure stream guards cover hasUpstream, refresh backoff advance, mid-refresh abort, and 0x40 targeting", () => {
+  let state = createInitialStreamHubState();
+  const pre = reduceStreamHubState(state, {
+    type: "viewer_joined",
+    viewerId: "early",
+    bufferedAmount: 0,
+    nowMs: 5_000,
+    hasUpstream: false,
+  });
+  assert.equal(pre.effects.some((e) => e.type === "request_keyframe"), false);
+  assert.equal(pre.nextState.lastKeyframeRequestAtMs, -STREAM_LIMITS.KEYFRAME_THROTTLE_MS);
+
+  // Mid-refresh incremental tile resets refreshInProgress and clears receivingRefresh.
+  state = pushFrame(pre.nextState, encodeSessionPacket(640, 480), 5_100).nextState;
+  const rStart = pushFrame(
+    state,
+    encodeDirtyRectTilePacket({
+      ptsUs: 1, x: 0, y: 0, width: 320, height: 480, codec: DIRTY_RECT_CODEC.JPEG,
+      data: new Uint8Array([1]), isRefresh: true, isBatchEnd: false,
+    }),
+    5_110,
+  ).nextState;
+  assert.equal(rStart.refreshInProgress, true);
+  assert.equal(rStart.viewers.early.gate.phase, "awaiting");
+  if (rStart.viewers.early.gate.phase === "awaiting") {
+    assert.equal(rStart.viewers.early.gate.receivingRefresh, true);
+  }
+  const aborted = pushFrame(
+    rStart,
+    encodeDirtyRectTilePacket({
+      ptsUs: 2, x: 1, y: 1, width: 4, height: 4, codec: DIRTY_RECT_CODEC.COPY_RECT,
+      srcX: 0, srcY: 0, isBatchEnd: true,
+    }),
+    5_120,
+  ).nextState;
+  assert.equal(aborted.refreshInProgress, false);
+  assert.equal(aborted.tileLogTruncated, true);
+  if (aborted.viewers.early.gate.phase === "awaiting") {
+    assert.equal(aborted.viewers.early.gate.receivingRefresh, false);
+  }
+
+  // 0x40 config sends immediately only to synced viewers.
+  const syncedState = pushFrame(
+    reduceStreamHubState(aborted, { type: "viewer_joined", viewerId: "s1", bufferedAmount: 0, nowMs: 6_000 }).nextState,
+    encodeFramePacket("keyframe", 3, new Uint8Array([0, 0, 0, 1, 0x65])),
+    6_010,
+  ).nextState;
+  const cfg = pushFrame(
+    reduceStreamHubState(syncedState, { type: "viewer_joined", viewerId: "await", bufferedAmount: STREAM_LIMITS.HIGH_WATER_BYTES + 1, nowMs: 6_020 }).nextState,
+    encodeFramePacket("config", 4, new Uint8Array([0, 0, 0, 1, 0x67])),
+    6_030,
+  );
+  // Make "await" actually awaiting via buffer spike first, then send config.
+  const spiked = reduceStreamHubState(cfg.nextState, {
+    type: "viewer_buffer", viewerId: "await", bufferedAmount: STREAM_LIMITS.HIGH_WATER_BYTES + 1, nowMs: 6_040,
+  });
+  const cfg2 = pushFrame(spiked.nextState, encodeFramePacket("config", 5, new Uint8Array([0, 0, 0, 1, 0x67])), 6_050);
+  assert.equal(cfg2.effects.some((e) => e.type === "send" && e.viewerId === "await"), false);
+  assert.equal(cfg2.effects.some((e) => e.type === "send" && e.viewerId === "s1"), true);
+
+  // viewer_buffer advances nextRefreshRequestAtMs when emitting request_keyframe.
+  const rec = reduceStreamHubState(cfg2.nextState, {
+    type: "viewer_buffer", viewerId: "await", bufferedAmount: 0, nowMs: 10_000,
+  });
+  assert.equal(rec.effects.some((e) => e.type === "request_keyframe"), true);
+  assert.equal(rec.nextState.viewers.await.gate.nextRefreshRequestAtMs, 11_000);
+
+  // network-recovery ignores fe80: and macOS utun*; win32 wake threshold filters 6s stalls.
+  const baseNic = captureNetworkInterfaceSnapshot(
+    {
+      en0: [
+        { address: "192.0.2.10", netmask: "255.255.255.0", family: "IPv4", mac: "", internal: false, cidr: null },
+        { address: "fe80::1", netmask: "ffff::", family: "IPv6", mac: "", internal: false, cidr: null, scopeid: 0 },
+      ],
+      utun4: [{ address: "198.51.100.1", netmask: "255.255.255.0", family: "IPv4", mac: "", internal: false, cidr: null }],
+    },
+    "darwin",
+  );
+  const churnNic = captureNetworkInterfaceSnapshot(
+    {
+      en0: [
+        { address: "192.0.2.10", netmask: "255.255.255.0", family: "IPv4", mac: "", internal: false, cidr: null },
+        { address: "fe80::99", netmask: "ffff::", family: "IPv6", mac: "", internal: false, cidr: null, scopeid: 0 },
+      ],
+      utun9: [{ address: "198.51.100.2", netmask: "255.255.255.0", family: "IPv4", mac: "", internal: false, cidr: null }],
+    },
+    "darwin",
+  );
+  assert.equal(diffNetworkInterfaceSnapshots(baseNic, churnNic), null);
+  assert.equal(detectWakeJump({ wallDeltaMs: 8_000, monoDeltaMs: 8_000, pollIntervalMs: 2_000, platform: "win32" }), null);
 });

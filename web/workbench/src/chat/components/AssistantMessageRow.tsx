@@ -22,9 +22,8 @@ function AssistantFooterBar({
   const [copied, setCopied] = useState(false);
   const elapsed = formatDurationMs(msg.turnDurationMs);
   const tokens = formatTokenUsage(msg.tokenUsage);
-  const copyText = msg.text?.trim()
-    ? msg.text
-    : (msg.toolCalls ?? []).map((t) => (t.precedingText ?? "").trim()).filter(Boolean).join("\n\n");
+  const copyText = [...(msg.toolCalls ?? []).map((t) => t.precedingText), msg.text]
+    .map((text) => text?.trim()).filter(Boolean).join("\n\n");
   const hasText = copyText.length > 0;
   const hasActions = hasText || canRetry;
   if (!hasActions && !elapsed && !tokens) return null;
@@ -109,7 +108,7 @@ export const AssistantMessageRow = memo(function AssistantMessageRow(p: {
   }
   const body = (
     <div className="msg-assistant-wrap flex flex-col items-start gap-[5px]">
-      {msg.role !== "assistantTurn" && surfaces.length > 0 && <AgUiSurfaceList surfaces={surfaces} />}
+      {msg.role !== "assistantTurn" && surfaces.length > 0 && <AgUiSurfaceList surfaces={surfaces} onEditInComposer={p.onEditInComposer} />}
       {hasText && (
         <div className="w-full px-0.5">
           <RichEditorialText text={msg.text} size="md" richSemantics isStreaming={isStreamingNow} />
@@ -127,7 +126,7 @@ export const AssistantMessageRow = memo(function AssistantMessageRow(p: {
       {timeline.entries.length > 0 && (
         <ToolTimeline toolCalls={toolCalls} deviceKind={p.deviceKind} isTurnActive={isLatestActive} isFailedTurn={isFailedTurn} latestRunId={p.latestRunId} entries={timeline.entries} />
       )}
-      {surfaces.length > 0 && <AgUiSurfaceList surfaces={surfaces} />}
+      {surfaces.length > 0 && <AgUiSurfaceList surfaces={surfaces} onEditInComposer={p.onEditInComposer} />}
       {(hasText || (!isLatestActive && (surfaces.length > 0 || toolCalls.length > 0))) && body}
     </div>
   );

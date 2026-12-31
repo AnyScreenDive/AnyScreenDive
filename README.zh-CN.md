@@ -28,6 +28,71 @@
 - **Python** `>= 3.12`（运行 `skydive/`）
 - 可选工具：`adb`（USB Android）、Chrome/Chromium/Edge（Chrome CDP）、`ffmpeg`（MP4 录制）
 
+## 快速开始
+
+### 1. 克隆仓库、安装依赖并构建全部 6 个包
+
+```bash
+git clone https://github.com/sydeEvans/AnyScreenDive.git
+cd AnyScreenDive
+npm run setup
+npm run build
+```
+
+### 2. 创建 Python 3.12 Skydive 虚拟环境
+
+```bash
+python3.12 -m venv skydive/.venv
+skydive/.venv/bin/pip install --upgrade pip
+skydive/.venv/bin/pip install -e skydive/upstream -e "skydive[dev]"
+```
+
+Windows PowerShell：
+
+```powershell
+py -3.12 -m venv skydive\.venv
+skydive\.venv\Scripts\python.exe -m pip install -e skydive\upstream -e "skydive[dev]"
+```
+
+### 3. 配置大模型厂商
+
+配置文件位于各系统标准 `env-paths` 目录（可用 `ANYSCREENDIVE_CONFIG_DIR` 覆盖）：
+
+- **macOS**：`~/Library/Preferences/anyscreendive/settings.json`
+- **Linux**：`~/.config/anyscreendive/settings.json`
+- **Windows**：`%APPDATA%\anyscreendive\Config\settings.json`
+
+数据目录（可用 `ANYSCREENDIVE_DATA_DIR` 覆盖）：
+
+- **macOS**：`~/Library/Application Support/anyscreendive`
+- **Linux**：`~/.local/share/anyscreendive`
+- **Windows**：`%LOCALAPPDATA%\anyscreendive\Data`
+
+支持的标准厂商（`llm.default.provider`）：
+
+- **`openai-compatible`**（OpenAI `gpt-4o`、`gpt-4.1`、`o3`、`gpt-5`、vLLM、OpenRouter）— 设置 `OPENAI_API_KEY` 或在工作台设置页填入。
+- **`anthropic`**（Claude Messages API `/v1/messages`）— 设置 `ANTHROPIC_API_KEY`。
+- **`deepseek`** — 设置 `DEEPSEEK_API_KEY`（`baseUrl`: `https://api.deepseek.com/v1`）。
+- **`ollama`**（本地或局域网/Docker 免密）— `baseUrl: "http://127.0.0.1:11434"`（自动补全 `/v1`）。
+
+### 4. 自检并打开工作台
+
+```bash
+node core/dist/cli.mjs doctor
+node core/dist/cli.mjs open
+```
+
+### 5. 执行首个 Chrome 任务
+
+```bash
+node core/dist/cli.mjs devices list --json
+node core/dist/cli.mjs task run \
+  --plugin chrome-cdp \
+  --device <DEVICE_ID> \
+  --prompt "Open https://example.org and verify the heading is visible" \
+  --json
+```
+
 ## 常用校验命令
 
 ```bash
@@ -41,7 +106,7 @@ npm test
 
 ## 运行时标识覆盖
 
-默认 CLI 为 `anyscreendive` / `asd`，默认端口 `19627`（开发 `19628`），默认配置目录 `~/.config/anyscreendive`，可通过以下环境变量覆盖：
+默认 CLI 为 `anyscreendive` / `asd`，默认端口 `19627`（开发 `19628`），默认配置目录遵循各系统标准 `env-paths`（见上方快速开始），可通过以下环境变量覆盖：
 
 - `ANYSCREENDIVE_APP_NAME`
 - `ANYSCREENDIVE_PORT`

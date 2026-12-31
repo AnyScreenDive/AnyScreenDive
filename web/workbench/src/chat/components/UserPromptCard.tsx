@@ -63,7 +63,7 @@ export const UserPromptCard = memo(function UserPromptCard({ msg, onEditInCompos
               {envDisplay && summary.envBadge && (
                 <span className={`prompt-meta-pill is-env ${envTone()} max-w-[200px] truncate`} title={pick(`Environment: ${envDisplay}`, `运行环境：${envDisplay}`)}>{envDisplay}</span>
               )}
-              <span className="prompt-meta-pill tabular shrink-0">{summary.stepCount !== null ? pick(`${summary.stepCount} steps`, `共 ${summary.stepCount} 步`) : pick(`${summary.lineCount} lines`, `共 ${summary.lineCount} 行`)}</span>
+              <span className="prompt-meta-pill tabular shrink-0">{summary.stepCount !== null ? pick(`${summary.stepCount} ${summary.stepCount === 1 ? "step" : "steps"}`, `共 ${summary.stepCount} 步`) : pick(`${summary.lineCount} ${summary.lineCount === 1 ? "line" : "lines"}`, `共 ${summary.lineCount} 行`)}</span>
             </div>
             <div className="text-[13.5px] font-semibold leading-[1.38] text-chat-text min-w-0 w-full break-words line-clamp-2" title={summary.title}>{summary.title}</div>
           </div>
@@ -79,7 +79,7 @@ export const UserPromptCard = memo(function UserPromptCard({ msg, onEditInCompos
           )}
           <div className="flex items-center gap-1.5 py-[5px] pb-1.5 pl-3 pr-2.5 border-t border-chat-border bg-chat-surface/45">
             <button type="button" className="prompt-summary-toggle" aria-expanded={expanded} onClick={() => setExpanded((p) => !p)}>
-              <span>{expanded ? pick("Collapse", "收起") : pick(`Expand (${summary.lineCount} lines)`, `展开全文 (${summary.lineCount} 行)`)}</span>
+              <span>{expanded ? pick("Collapse", "收起") : pick(`Expand (${summary.lineCount} ${summary.lineCount === 1 ? "line" : "lines"})`, `展开全文 (${summary.lineCount} 行)`)}</span>
               <ChevronDown className={cx("shrink-0 transition-transform duration-150", expanded && "rotate-180")} size={11} strokeWidth={1.8} aria-hidden="true" />
             </button>
             <span className="spacer" />

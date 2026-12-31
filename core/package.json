@@ -5,6 +5,10 @@
   "type": "module",
   "license": "MIT",
   "description": "Unified Node 24 headless-first Core daemon, OSP v1 media hub, plugin supervisor, and CLI for AnyScreenDive",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sydeEvans/AnyScreenDive.git"
+  },
   "main": "./dist/core.mjs",
   "bin": {
     "anyscreendive": "./dist/cli.mjs",
@@ -39,6 +43,7 @@
     "zod": "^3.25.18"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@types/node": "^24.0.0",
     "@types/write-file-atomic": "^4.0.3",
     "@types/ws": "^8.18.0",

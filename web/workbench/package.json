@@ -4,6 +4,12 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "engines": { "node": ">=24.0.0" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sydeEvans/AnyScreenDive.git",
+    "directory": "web/workbench"
+  },
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",

@@ -4,7 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { decodeFrameHeader, encodeFramePacket, encodeSessionPacket } from "@anyscreendive/protocol";
-import { BrowserInstanceConfigSchema, BrowserInstanceStore, INSTANCE_CONFIG_JSON_SCHEMA, normalizeBrowserUrl } from "../src/browser-discovery.ts";
+import {
+  BrowserInstanceConfigSchema,
+  BrowserInstanceStore,
+  INSTANCE_CONFIG_JSON_SCHEMA,
+  isValidProfileDirectory,
+  normalizeBrowserUrl,
+  resolveBrowserExecutable,
+} from "../src/browser-discovery.ts";
 import {
   attachReady,
   beginClosing,
@@ -27,7 +34,7 @@ import {
 import { buildLocateElementsJs } from "../src/dom-helpers.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
-import { hasExactUserDataDirArg, parseSingletonLockTarget } from "../src/process-safety.ts";
+import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLockTarget } from "../src/process-safety.ts";
 
 describe("input mapping", () => {
   it("maps pointer, hover, scroll, text, modifiers, system_key, and clipboard to CDP commands", () => {
@@ -112,6 +119,15 @@ describe("input mapping", () => {
       }),
       { cssX: 735, cssY: 413.5, cssRadius: 147, resolvedSpace: "css" },
     );
+    // Pixel (1, 1) must not be misguessed as normalized bottom-right.
+    assert.deepEqual(
+      resolveLocateQueryCoords({ x: 1, y: 1, radius: 40, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440 }),
+      { cssX: 1, cssY: 1, cssRadius: 40, resolvedSpace: "css" },
+    );
+    assert.equal(
+      resolveLocateQueryCoords({ x: 1, y: 1, radius: 40, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, screenSize: { width: 1470, height: 827 } }).resolvedSpace,
+      "frame",
+    );
     const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
     assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);
     assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.includes("locate_elements"));
@@ -126,6 +142,10 @@ describe("input mapping", () => {
       assert.ok(locateJs.includes(tag), `LOCATE_SEL missing ${tag}`);
     }
     assert.ok(locateJs.includes("ch.matches(LOCATE_SEL)"));
+    assert.ok(locateJs.includes("shadowRoot"));
+    assert.ok(locateJs.includes("IFRAME"));
+    assert.ok(locateJs.includes("inert"));
+    assert.ok(locateJs.includes("aria-hidden"));
     const navTool = CHROME_TOOL_SPECS.find((t) => t.name === "navigate");
     assert.deepEqual(navTool?.params.required, ["url"]);
     const mockTool = CHROME_TOOL_SPECS.find((t) => t.name === "set_http_mock");
@@ -134,10 +154,52 @@ describe("input mapping", () => {
 });
 
 describe("browser config and process safety helpers", () => {
-  it("normalizes browser URLs and validates BrowserInstanceConfigSchema", () => {
+  it("normalizes browser URLs, enforces scheme/profile/browserPath allowlists, and hardens Chrome args", async () => {
     assert.equal(normalizeBrowserUrl("127.0.0.1:8080"), "http://127.0.0.1:8080");
+    assert.equal(normalizeBrowserUrl("localhost:3000/app"), "http://localhost:3000/app");
     assert.equal(normalizeBrowserUrl("example.org"), "https://example.org");
     assert.equal(normalizeBrowserUrl("about:blank"), "about:blank");
+    for (const bad of [
+      "file:///etc/passwd",
+      "chrome://settings",
+      "devtools://devtools/bundled/inspector.html",
+      "javascript:alert(1)",
+      "data:text/html,<h1>x</h1>",
+      "view-source:https://example.org",
+      "blob:https://example.org/123",
+      "filesystem:https://example.org/temporary/",
+    ]) {
+      assert.throws(() => normalizeBrowserUrl(bad), /Disallowed URL scheme/);
+      assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "Bad URL", initialUrl: bad }).success, false);
+    }
+    assert.equal(isValidProfileDirectory("Default"), true);
+    assert.equal(isValidProfileDirectory("Profile 1"), true);
+    for (const badProfile of ["../escape", "a/b", "a\\b", ".hidden", "foo..bar"]) {
+      assert.equal(isValidProfileDirectory(badProfile), false);
+      assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "Bad Prof", profileDirectory: badProfile }).success, false);
+    }
+    await assert.rejects(() => resolveBrowserExecutable("/bin/sh", {}), /not an allowed discovered browser/);
+    const linuxDefault = buildManagedChromeLaunchArgs({
+      userDataDir: "/tmp/ud",
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      platform: "linux",
+      env: {},
+    });
+    assert.equal(linuxDefault.includes("--remote-allow-origins=*"), false);
+    assert.ok(linuxDefault.includes("--remote-debugging-address=127.0.0.1"));
+    assert.equal(linuxDefault.includes("--no-sandbox"), false);
+    const warned: string[] = [];
+    const linuxOptIn = buildManagedChromeLaunchArgs({
+      userDataDir: "/tmp/ud",
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      platform: "linux",
+      env: { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" },
+      logger: { warn: (m) => warned.push(m) },
+    });
+    assert.ok(linuxOptIn.includes("--no-sandbox"));
+    assert.equal(warned.length, 1);
     const parsed = BrowserInstanceConfigSchema.parse({ name: "Test Browser", viewportWidth: "1280", viewportHeight: "720", quality: "90", deviceScaleFactor: "1" });
     assert.equal(parsed.viewportWidth, 1280);
     assert.equal(parsed.deviceScaleFactor, 1);

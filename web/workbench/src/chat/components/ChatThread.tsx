@@ -4,6 +4,8 @@ import {
 } from "@assistant-ui/react";
 import { ArrowDown, Bug, Camera, Layers, Monitor, Play, User } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { canUseLlm } from "../../store/llmProvider.ts";
+import { useWorkbenchStore } from "../../store/workbenchStore.ts";
 import { useChatLang } from "../lib/chatI18n";
 import { isCompactionMessage, resolveEffectiveContextWindowState } from "../lib/contextUsage";
 import { isRunCardActive } from "../lib/processSummary";
@@ -63,9 +65,6 @@ function emptyStateCopy(platform: PlatformKind, isUsb: boolean, isVm: boolean, p
     `在 ${platformDisplayName(platform)}执行，可随时点击左侧画面接管`,
   );
 }
-
-const shouldShowAuthBanner = (s: SwiftChatState, hydrated: boolean) =>
-  hydrated && s.hasApiKey === false;
 
 function formatDeviceBadgeText(raw: string | null | undefined, platform: PlatformKind): string {
   const trimmed = raw?.trim() ?? "";
@@ -388,6 +387,7 @@ export function ChatThread({
   thinkingStartedAtMs, thinkingFloorMs, insertSignal, onConsumeInsertSignal,
 }: ChatThreadProps) {
   const { pick } = useChatLang();
+  const llm = useWorkbenchStore((store) => store.settings?.llm);
   const transport = useHostTransport();
   const [fillSignal, setFillSignal] = useState<FillSignal | null>(null);
   const [fallbackReady, setFallbackReady] = useState(false);
@@ -415,7 +415,7 @@ export function ChatThread({
       : deviceKind === "browser" || platform === "web"
         ? "browser"
         : state.deviceKind ?? deviceKind ?? "mobile";
-  const showAuth = useMemo(() => shouldShowAuthBanner(state, isHydrated), [state, isHydrated]);
+  const showAuth = useMemo(() => isHydrated && !(llm ? canUseLlm(llm) : state.hasApiKey), [state, isHydrated, llm]);
   const msgMap = useMemo(() => new Map(msgs.map((m) => [m.id, m])), [msgs]);
   const prevPromptMap = useMemo(() => {
     const map = new Map<string, string>();

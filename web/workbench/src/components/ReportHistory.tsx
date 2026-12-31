@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   CheckCircle2,
@@ -98,8 +98,7 @@ const isImageArtifact = (rel: string): boolean => /\.(png|jpe?g|webp)$/i.test(re
 
 export function ReportHistory({ initialReportId }: { readonly initialReportId?: string }) {
   const { t } = useTranslation();
-  const { addToast, resolvedTheme } = useWorkbenchStore();
-  const reportIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const { addToast, language, resolvedTheme } = useWorkbenchStore();
   const [reports, setReports] = useState<ReportListItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
@@ -118,12 +117,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
     | null
   >(null);
 
-  useEffect(() => {
-    const doc = reportIframeRef.current?.contentDocument;
-    if (doc?.documentElement) doc.documentElement.dataset.theme = resolvedTheme;
-  }, [resolvedTheme]);
-
-  const loadReports = async () => {
+  const loadReports = useCallback(async () => {
     setLoading(true);
     try {
       const rawItems = (await coreApi.listReports()) as ReportListItem[];
@@ -138,11 +132,11 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
     } finally {
       setLoading(false);
     }
-  };
+  }, [addToast, t]);
 
   useEffect(() => {
     void loadReports();
-  }, []);
+  }, [loadReports]);
 
   useEffect(() => {
     if (!selectedRunId) {
@@ -247,7 +241,7 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
         if (failed === 0) {
           addToast("info", t("reports.deletedBatch", { count: succeeded, defaultValue: `Deleted ${succeeded} reports` }));
         } else {
-          addToast("error", `${succeeded} deleted, ${failed} failed`);
+          addToast("error", t("reports.deleteBatchPartial", { succeeded, failed }));
         }
       } finally {
         setBatchDeleting(false);
@@ -258,7 +252,14 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
 
   const detailArtifacts = detail?.artifacts ?? [];
   const hasHtmlArtifact = detailArtifacts.includes("report.html");
-  const detailHtmlUrl = hasHtmlArtifact && activeRunId ? artifactUrl(activeRunId, "report.html") : active?.htmlUrl;
+  const reportHtmlUrl = hasHtmlArtifact && activeRunId ? artifactUrl(activeRunId, "report.html") : active?.htmlUrl;
+  const detailHtmlUrl = reportHtmlUrl ? (() => {
+    const url = new URL(reportHtmlUrl, window.location.href);
+    if (url.origin !== window.location.origin) return undefined;
+    url.searchParams.set("lang", language);
+    url.searchParams.set("theme", resolvedTheme);
+    return url.href;
+  })() : undefined;
   const detailVideoUrl = detail?.videoUrl ?? active?.videoUrl ?? null;
   const imageArtifacts = detailArtifacts.filter(isImageArtifact);
   const events = detail?.events ?? [];
@@ -308,9 +309,10 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                 style={{ minWidth: 0 }}
                 options={[
                   { value: "all", label: t("reports.filterAll", "All") },
-                  { value: "android", label: "Android" },
-                  { value: "web", label: "Web" },
-                  { value: "desktop", label: "Desktop" },
+                  { value: "android", label: t("common.platformAndroid") },
+                  { value: "ios", label: t("common.platformIos") },
+                  { value: "web", label: t("reports.platformWeb") },
+                  { value: "desktop", label: t("common.platformDesktop") },
                 ]}
               />
             </div>
@@ -523,14 +525,9 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
                         </a>
                       </div>
                       <iframe
-                        ref={reportIframeRef}
                         title={active.title || activeRunId}
                         src={detailHtmlUrl}
-                        sandbox="allow-scripts allow-same-origin allow-popups"
-                        onLoad={() => {
-                          const doc = reportIframeRef.current?.contentDocument;
-                          if (doc?.documentElement) doc.documentElement.dataset.theme = resolvedTheme;
-                        }}
+                        sandbox="allow-scripts allow-same-origin"
                         className="w-full flex-1 min-h-[480px] border-0 bg-wb-card"
                       />
                     </div>

@@ -39,6 +39,7 @@ import {
 } from "./browser-discovery.ts";
 import { ChromeCdpSession } from "./cdp-session.ts";
 import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
+import { withCdpTimeout } from "./process-safety.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
 export { OspPluginError } from "@anyscreendive/protocol";
@@ -249,19 +250,24 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
       if (toolkitId !== "chrome-cdp") {
         return { ok: false, summary: `Unknown toolkit: ${toolkitId}`, error: "UNKNOWN_TOOLKIT", fatal: false };
       }
+      const effGen = req.expectedGeneration ?? req.generation;
       return executeChromeTool(
         getOrCreateSession(deviceId),
         toolName,
         req.args,
         options?.signal,
-        req.expectedGeneration,
+        effGen,
         req.screenSize,
       );
     },
 
     async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
+      if (options?.signal?.aborted) {
+        sink.close(1001, "aborted");
+        throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Stream startup aborted" });
+      }
       const session = getOrCreateSession(deviceId);
-      const unsubscribe = session.subscribe(
+      const { unsubscribe, ready } = session.subscribe(
         {
           onBinaryFrame: (frame) => sink.sendBinary(frame),
           onJsonEvent: (event) => sink.sendJson(event),
@@ -269,6 +275,12 @@ export const createPlugin: CreateInProcessPlugin = async (ctx: InProcessPluginCo
         },
         options?.signal,
       );
+      try {
+        await withCdpTimeout(ready, 15_000, "Chrome stream startup");
+      } catch (err) {
+        unsubscribe();
+        throw err;
+      }
       return {
         async handleInput(event, options) {
           await session.dispatchInput([event], { signal: options?.signal });

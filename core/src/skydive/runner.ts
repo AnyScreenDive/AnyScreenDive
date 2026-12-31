@@ -16,6 +16,7 @@ import {
   type CoreErrorCode,
   type DeviceId,
   type GenerationId,
+  type LlmProviderKind,
   type PluginId,
   type RunOutcome,
   type SkydiveDialect,
@@ -60,6 +61,7 @@ export interface SkydiveChildRegistryHook {
 }
 
 export interface SkydiveLlmConfig {
+  readonly provider?: LlmProviderKind;
   readonly baseUrl: string;
   readonly model: string;
   readonly apiKey?: string | null;
@@ -75,6 +77,7 @@ export interface SkydiveRunRequest {
   readonly runId?: string;
   readonly prompt: string;
   readonly runsDir: string;
+  readonly splitterCacheDir?: string;
   readonly repoRoot?: string;
   readonly skydiveDir?: string;
   readonly pythonPath?: string;
@@ -225,6 +228,8 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, goalFile: string, ru
     req.llm.model,
   ];
   if (req.ospToken) args.push("--core-token-env", "ANYSCREENDIVE_CORE_TOKEN");
+  if (req.llm.provider) args.push("--provider", req.llm.provider);
+  if (req.splitterCacheDir) args.push("--splitter-cache-dir", req.splitterCacheDir);
   if (req.llm.apiKey?.trim()) args.push("--api-key-env", "ANYSCREENDIVE_LLM_API_KEY");
   if (req.saveVideo !== false) args.push("--save-video");
   if (req.hasWriteAction) args.push("--has-write-action");
@@ -258,6 +263,8 @@ export function buildSkydiveEnv(req: SkydiveRunRequest): Record<string, string> 
     env.ANYSCREENDIVE_CORE_TOKEN = req.ospToken;
   }
   if (req.llm.apiKey?.trim()) env.ANYSCREENDIVE_LLM_API_KEY = req.llm.apiKey.trim();
+  if (req.llm.provider) env.ANYSCREENDIVE_LLM_PROVIDER = req.llm.provider;
+  if (req.splitterCacheDir) env.ANYSCREENDIVE_SPLITTER_CACHE_DIR = req.splitterCacheDir;
   if (req.llm.headers && Object.keys(req.llm.headers).length > 0) {
     env.ANYSCREENDIVE_LLM_HEADERS_JSON = JSON.stringify(req.llm.headers);
   }
@@ -409,7 +416,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     return buildResult(null);
   }
 
-  await mkdir(runDir, { recursive: true });
+  await mkdir(runDir, { recursive: true, mode: 0o700 });
   const diskCheck = await checkDiskSpace(runDir, req.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES);
   if (!diskCheck.ok) {
     card.status = "failed";
@@ -429,7 +436,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
 
   try {
     const goalFile = path.join(runDir, "goal.txt");
-    await writeFile(goalFile, req.prompt, "utf8");
+    await writeFile(goalFile, req.prompt, { encoding: "utf8", mode: 0o600 });
     const skydiveDir = resolveSkydiveDir(req);
     const pythonPath = await resolveSkydivePython(
       req.pythonPath,

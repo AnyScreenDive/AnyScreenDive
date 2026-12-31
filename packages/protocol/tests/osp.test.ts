@@ -20,6 +20,7 @@ import {
   OspManifestSchema,
   OspPluginError,
   PluginRegisterRequestSchema,
+  SessionIdSchema,
   SkydiveBackendSchema,
   SpawnProviderManifestSchema,
   StreamErrorEventSchema,
@@ -30,6 +31,7 @@ import {
   ToolProgressEventSchema,
   ToolSpecSchema,
   computeInputTimeoutMs,
+  isSafeSecretEnvName,
   parseDeviceId,
   parseGenerationId,
   parseIsoTimestampUtc,
@@ -240,11 +242,11 @@ test("LLM config defaults statefulKvCache to false and CLI exit codes are frozen
   assert.deepEqual(CLI_EXIT_CODES, { OK: 0, ERROR: 1, USAGE: 2, NEEDS_INPUT: 3 });
 
   const cfg = LlmConfigSchema.parse({
-    default: { baseUrl: "http://127.0.0.1:18123/v1", model: "ds" },
+    default: { baseUrl: "http://127.0.0.1:19999/v1", model: "ds" },
     skydive: { dialect: "deepseek" },
     pi: { thinkingLevel: "low" },
   });
-  assert.equal(cfg.default.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(cfg.default.baseUrl, "http://127.0.0.1:19999/v1");
   assert.equal(cfg.skydive?.baseUrl, undefined);
   assert.equal(cfg.skydive?.model, undefined);
   assert.equal(cfg.skydive?.provider, undefined);
@@ -349,4 +351,37 @@ test("v1.0 freeze additions validate aliases, 7-state fallback, wait timeout, to
   assert.equal(OspInstanceSchemaResponseSchema.parse({ instanceConfigSchema: null }).instanceConfigSchema, null);
   assert.equal(ControlEventSchema.parse({ type: "custom", event: "my_ext", data: { n: 1 } }).type, "custom");
   assert.equal(LlmEndpointConfigSchema.parse({ contextWindow: 128000, maxTokens: 4096, headers: { "X-Test": "1" } }).contextWindow, 128000);
+
+  // Security freeze guards: SessionIdSchema, HttpUrlSchema, and SafeSecretEnvNameSchema.
+  assert.equal(SessionIdSchema.safeParse("sess-123_ok.v1").success, true);
+  assert.equal(SessionIdSchema.safeParse("../escape").success, false);
+  assert.equal(SessionIdSchema.safeParse("a..b").success, false);
+  assert.equal(SessionIdSchema.safeParse("a/b").success, false);
+  assert.equal(SessionIdSchema.safeParse("a\\b").success, false);
+  assert.equal(SessionIdSchema.safeParse("x").success, true);
+  assert.equal(SessionIdSchema.safeParse("").success, false);
+  assert.equal(SessionIdSchema.safeParse("-bad").success, false);
+  assert.equal(SessionIdSchema.safeParse("a".repeat(129)).success, false);
+  assert.equal(PluginRegisterRequestSchema.safeParse({
+    ospVersion: "1", id: "ext-file", name: "File", baseUrl: "file:///etc/passwd",
+  }).success, false);
+  assert.equal(LlmEndpointConfigSchema.safeParse({ baseUrl: "file:///etc/passwd" }).success, false);
+  assert.equal(isSafeSecretEnvName("OPENAI_API_KEY"), true);
+  assert.equal(isSafeSecretEnvName("VNC_PASS"), true);
+  assert.equal(isSafeSecretEnvName("MY_CUSTOM_API_KEY"), true);
+  assert.equal(isSafeSecretEnvName("AWS_SECRET_ACCESS_KEY"), false);
+  assert.equal(isSafeSecretEnvName("GITHUB_TOKEN"), false);
+  assert.equal(isSafeSecretEnvName("HOME"), false);
+  assert.equal(isSafeSecretEnvName("RANDOM_VAR"), false);
+  assert.equal(LlmEndpointConfigSchema.safeParse({ apiKeyEnv: "AWS_SECRET_ACCESS_KEY" }).success, false);
+  // Input timeout scroll budget, cumulative wait clamp, and batch size limit.
+  assert.equal(computeInputTimeoutMs(0, 0, 1), 8_000);
+  assert.equal(computeInputTimeoutMs(0, 0, 3), 9_000);
+  assert.equal(computeInputTimeoutMs(0, 999_999, 0), 63_500);
+  assert.equal(
+    DeviceInputBatchRequestSchema.safeParse({
+      events: Array.from({ length: 65 }, () => ({ type: "wait", durationMs: 10 })),
+    }).success,
+    false,
+  );
 });

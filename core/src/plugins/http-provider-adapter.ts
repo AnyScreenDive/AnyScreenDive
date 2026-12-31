@@ -35,7 +35,7 @@ import {
   type ToolCallResponse,
   type ToolkitSpec,
 } from "@anyscreendive/protocol";
-import { isLoopbackUrl, type CoreLogger } from "../shared/utils.ts";
+import { isLinkLocalOrMetadataIp, isLoopbackUrl, type CoreLogger } from "../shared/utils.ts";
 import { OspHttpError, type DeviceDriverPort } from "./types.ts";
 
 export interface HttpOspPluginAdapterOptions {
@@ -83,6 +83,13 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     this.pluginId = opts.pluginId;
     this.providerKind = opts.providerKind;
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
+    const parsedUrl = new URL(this.baseUrl);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new Error(`Unsupported OSP provider baseUrl protocol '${parsedUrl.protocol}'; expected http: or https:`);
+    }
+    if (isLinkLocalOrMetadataIp(parsedUrl.hostname)) {
+      throw new Error(`Refusing link-local/metadata OSP provider host '${parsedUrl.hostname}'`);
+    }
     this.token = opts.token?.trim() || null;
     this.logger = opts.logger;
     this.isLoopback = isLoopbackUrl(this.baseUrl);
@@ -121,6 +128,24 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     });
   }
 
+  private wrapTransportError(method: string, pathSuffix: string, err: unknown, signal?: AbortSignal): never {
+    if (err instanceof OspHttpError) throw err;
+    if (signal?.aborted) throw err;
+    if (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) {
+      throw err;
+    }
+    const isWrite = method !== "GET" && method !== "HEAD";
+    if (isWrite) {
+      throw new OspHttpError({
+        status: 502,
+        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+        message: `OSP provider ${this.pluginId} connection dropped during ${method} ${pathSuffix}: ${err instanceof Error ? err.message : String(err)}`,
+        outcomeUnknown: true,
+      });
+    }
+    throw err;
+  }
+
   private async requestJsonWithStatus(
     method: string,
     pathSuffix: string,
@@ -136,8 +161,24 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       signal: options?.signal,
       dispatcher: this.agent,
     };
-    const resp = await undiciFetch(url, init);
-    const text = await resp.text();
+    let resp: Awaited<ReturnType<typeof undiciFetch>>;
+    let text: string;
+    try {
+      resp = await undiciFetch(url, init);
+    } catch (err) {
+      this.wrapTransportError(method, pathSuffix, err, options?.signal);
+    }
+    try {
+      text = await resp.text();
+    } catch (err) {
+      if (options?.signal?.aborted) throw err;
+      throw new OspHttpError({
+        status: 502,
+        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+        message: `OSP provider ${this.pluginId} dropped response body for ${method} ${pathSuffix}: ${err instanceof Error ? err.message : String(err)}`,
+        outcomeUnknown: method !== "GET" && method !== "HEAD",
+      });
+    }
     let parsed: unknown = null;
     if (text.length > 0) {
       try {
@@ -309,16 +350,21 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   ): Promise<ToolCallResponse> {
     const pathSuffix = `devices/${encodeURIComponent(deviceId)}/tools/${encodeURIComponent(toolkitId)}/${encodeURIComponent(toolName)}`;
     const url = new URL(pathSuffix, `${this.baseUrl}/`);
-    const resp = await undiciFetch(url, {
-      method: "POST",
-      headers: this.authHeaders({
-        "Content-Type": "application/json",
-        Accept: "application/x-ndjson, application/json",
-      }),
-      body: JSON.stringify(req),
-      signal: options?.signal,
-      dispatcher: this.agent,
-    });
+    let resp: Awaited<ReturnType<typeof undiciFetch>>;
+    try {
+      resp = await undiciFetch(url, {
+        method: "POST",
+        headers: this.authHeaders({
+          "Content-Type": "application/json",
+          Accept: "application/x-ndjson, application/json",
+        }),
+        body: JSON.stringify(req),
+        signal: options?.signal,
+        dispatcher: this.agent,
+      });
+    } catch (err) {
+      this.wrapTransportError("POST", pathSuffix, err, options?.signal);
+    }
     const contentType = resp.headers.get("content-type")?.toLowerCase() ?? "";
     if (contentType.includes("application/x-ndjson") && resp.body) {
       let finalRaw: unknown = null;
@@ -362,6 +408,8 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         }
         buffer += decoder.decode();
         if (buffer.trim()) processLine(buffer);
+      } catch (err) {
+        this.wrapTransportError("POST", pathSuffix, err, options?.signal);
       } finally {
         reader.releaseLock();
       }
@@ -378,7 +426,12 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         : this.handleNonOkToolResponse(resp.status, finalRaw);
     }
 
-    const text = await resp.text();
+    let text: string;
+    try {
+      text = await resp.text();
+    } catch (err) {
+      this.wrapTransportError("POST", pathSuffix, err, options?.signal);
+    }
     let parsed: unknown = null;
     if (text.length > 0) {
       try {
@@ -518,7 +571,11 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
             return;
           }
           missedPongs += 1;
-          socket.ping();
+          try {
+            socket.ping();
+          } catch {
+            socket.terminate();
+          }
         }, WS_PING_INTERVAL_MS);
         pingTimer.unref?.();
       });
@@ -556,12 +613,24 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
             );
             return;
           }
-          sink.sendBinary(bytes);
+          try {
+            sink.sendBinary(bytes);
+          } catch (err) {
+            this.logger?.warn(
+              `OSP sink.sendBinary failed for '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
           return;
         }
         try {
           const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
-          sink.sendJson(parsed);
+          try {
+            sink.sendJson(parsed);
+          } catch (err) {
+            this.logger?.warn(
+              `OSP sink.sendJson failed for '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         } catch (err) {
           this.logger?.warn(
             `Dropping malformed JSON frame from '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
@@ -591,12 +660,16 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
           void closeInternal(true, code, reasonStr || `stream closed (${code})`);
           return;
         }
-        sink.sendJson({
-          type: "error",
-          errorCode: "STREAM_RECONNECTING",
-          message: reasonStr || `Upstream stream dropped (code=${code}); reconnecting`,
-          recoverable: true,
-        });
+        try {
+          sink.sendJson({
+            type: "error",
+            errorCode: "STREAM_RECONNECTING",
+            message: reasonStr || `Upstream stream dropped (code=${code}); reconnecting`,
+            recoverable: true,
+          });
+        } catch {
+          // Ignore sink errors during transient reconnect notification.
+        }
         reconnectAttempt += 1;
         reconnectTimer = setTimeout(connect, jitteredBackoffMs(reconnectAttempt));
         reconnectTimer.unref?.();
@@ -624,7 +697,11 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
         socket.terminate();
       }
       if (notifySink) {
-        sink.close(code, reason);
+        try {
+          sink.close(code, reason);
+        } catch {
+          // Ignore sink close errors.
+        }
       }
     };
 
@@ -690,13 +767,31 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(opts?: { closeSinks?: boolean; reconnectingMessage?: string }): Promise<void> {
+    const closeSinks = opts?.closeSinks ?? true;
     const entries = [...this.activeSessions.entries()];
     this.activeSessions.clear();
     await Promise.allSettled(
       entries.map(async ([session, sink]) => {
         await session.close();
-        sink.close(1000, "adapter stopped");
+        if (closeSinks) {
+          try {
+            sink.close(1000, "adapter stopped");
+          } catch {
+            // Ignore sink close errors during adapter shutdown.
+          }
+        } else if (opts?.reconnectingMessage) {
+          try {
+            sink.sendJson({
+              type: "error",
+              errorCode: "STREAM_RECONNECTING",
+              message: opts.reconnectingMessage,
+              recoverable: true,
+            });
+          } catch {
+            // Ignore sink errors while restarting spawn-provider.
+          }
+        }
       }),
     );
     await this.agent.close();

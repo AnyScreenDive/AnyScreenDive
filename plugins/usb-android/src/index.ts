@@ -41,7 +41,7 @@ import {
   type AdbDiscoveredDevice,
   type StoredWirelessDevice,
 } from "./adb.ts";
-import { toErrorMessage } from "./errors.ts";
+import { isAbortError, toAbortError, toErrorMessage } from "./errors.ts";
 import { decodeBinaryInputPacket } from "./framing.ts";
 import { ScrcpyDeviceSession, resolveScrcpyServer } from "./scrcpy-stream.ts";
 import { ANDROID_USB_TOOLKIT, executeAndroidTool } from "./tools.ts";
@@ -49,6 +49,7 @@ import { ANDROID_USB_TOOLKIT, executeAndroidTool } from "./tools.ts";
 const PLUGIN_ID = parsePluginId("usb-android");
 const PLUGIN_VERSION = "1.0.0";
 const STOP_DEADLINE_MS = 2_500;
+const OPEN_STREAM_TIMEOUT_MS = 5_000;
 const ANDROID_INPUT_CAPS = ["touch", "scroll", "keyboard", "clipboard", "system_keys"] as const;
 
 interface ActiveLease {
@@ -322,8 +323,15 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
       expectedGeneration?: GenerationId,
       options?: OspCallOptions,
     ): Promise<DeviceInputResponse> {
+      if (events.some((ev) => ev.type === "resize")) {
+        throw new OspPluginError({
+          status: 400,
+          errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+          message: `Device ${deviceId} does not support resize`,
+        });
+      }
       const session = getOrCreateSession(deviceId);
-      if (expectedGeneration !== undefined && session.generation !== expectedGeneration) {
+      if (expectedGeneration !== undefined && expectedGeneration >= 1 && session.generation !== expectedGeneration) {
         throw new OspPluginError({
           status: 409,
           errorCode: CORE_ERROR_CODES.STALE_TARGET_GENERATION,
@@ -349,6 +357,16 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
       req: ToolCallRequest,
       options?: OspCallOptions,
     ): Promise<ToolCallResponse> {
+      const effGen = req.expectedGeneration ?? req.generation;
+      const session = sessions.get(deviceId);
+      if (session && effGen !== undefined && effGen >= 1 && session.generation !== effGen) {
+        throw new OspPluginError({
+          status: 409,
+          errorCode: CORE_ERROR_CODES.STALE_TARGET_GENERATION,
+          message: `Expected generation ${effGen}, current generation is ${session.generation}`,
+          generation: session.generation,
+        });
+      }
       return executeAndroidTool({
         adb,
         serial: deviceId,
@@ -360,6 +378,11 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
     },
 
     async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {
+      if (options?.signal?.aborted) {
+        sink.close(1001, "aborted");
+        throw toAbortError(options.signal.reason);
+      }
+
       const session = getOrCreateSession(deviceId);
       let closed = false;
       const startupController = new AbortController();
@@ -384,13 +407,20 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
         sink.close(1011, reason);
       });
 
-      const syncPackets = session.getInitialSyncPackets();
-      if (syncPackets.length > 0) {
-        for (const pkt of syncPackets) sink.sendBinary(pkt.rawPacket);
-        sink.sendJson({ type: "generation", generation: session.generation });
-      }
-
-      if (!session.isReady) {
+      if (session.isReady) {
+        const syncPackets = session.getInitialSyncPackets();
+        if (syncPackets.length > 0) {
+          for (const pkt of syncPackets) sink.sendBinary(pkt.rawPacket);
+          sink.sendJson({ type: "generation", generation: session.generation });
+        }
+        if (session.needsKeyframeForSync) {
+          session.requestKeyframe();
+        }
+      } else {
+        const startupTimer = setTimeout(() => {
+          startupController.abort(new Error(`Timed out waiting ${OPEN_STREAM_TIMEOUT_MS}ms for scrcpy start`));
+        }, OPEN_STREAM_TIMEOUT_MS);
+        startupTimer.unref?.();
         const callerSignal = options?.signal;
         if (callerSignal) {
           const onAbort = () => {
@@ -411,23 +441,23 @@ export default async function createPlugin(ctx: InProcessPluginContext): Promise
             callerSignal.addEventListener("abort", onAbort, { once: true });
           }
         }
-        if (!closed) {
-          void session
-            .ensureStarted(startupController.signal)
-            .then(() => {
-              // Detach startup abort listener once stream startup succeeds so late aborts never kill the live stream.
-              detachAbort();
-            })
-            .catch((err) => {
-              detachAbort();
-              if (!closed) {
-                closed = true;
-                cleanupListeners();
-                ctx.logger.warn(`Failed to start stream for ${deviceId}: ${toErrorMessage(err)}`);
-                sink.close(1011, "scrcpy start failed");
-              }
-            });
+        try {
+          if (!closed) {
+            await session.ensureStarted(startupController.signal);
+          }
+        } catch (err) {
+          if (!closed) {
+            closed = true;
+            cleanupListeners();
+            ctx.logger.warn(`Failed to start stream for ${deviceId}: ${toErrorMessage(err)}`);
+            sink.close(isAbortError(err) ? 1001 : 1011, isAbortError(err) ? "aborted" : "scrcpy start failed");
+          }
+          throw err;
+        } finally {
+          clearTimeout(startupTimer);
+          detachAbort();
         }
+        if (closed) throw toAbortError();
       }
 
       return {

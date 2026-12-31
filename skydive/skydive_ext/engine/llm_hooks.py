@@ -28,6 +28,7 @@ from skydive_agent.types import ActionResult, ReflectionDecision, ScreenFrame, f
 from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 from skydive_ext.devices.protocol import extract_frame_target_meta
 
+from . import anthropic_adapter as _anth
 from . import credentials as _cr
 from . import structured_llm as _sllm
 from .credentials import mask_secrets, redact_value
@@ -209,10 +210,12 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         self, cfg: LLMConfig, *, profile: ModelProfile | None = None,
         http_client: httpx.AsyncClient | None = None, session_id: str | None = None,
         slot_id: int | None = None, stateful_kv: bool = False, max_retries: int = 1,
+        provider: str = "",
     ) -> None:
         install_upstream_guards()
         self.profile = profile or resolve_profile(cfg.dialect, cfg.model)
         self.stateful_kv = bool(stateful_kv)
+        self.provider = _cr.resolve_llm_provider(provider)
         self.slot_id, self._max_retries = slot_id, max(0, max_retries)
         from .token_tracker import make_httpx_usage_hook
 
@@ -225,15 +228,20 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         super().__init__(cfg, http_client=client, session_id=session_id)
         self._owns_client = http_client is None
 
+    def _is_anthropic(self) -> bool:
+        return self.provider == "anthropic"
+
     def _supports_template_kwargs(self) -> bool:
         """Emit ``chat_template_kwargs`` ONLY when ``stateful_kv=True`` or ``dialect == 'qwen4'``."""
-        return bool(self.stateful_kv or (self.cfg.dialect or "").strip().lower() == "qwen4")
+        return not self._is_anthropic() and bool(self.stateful_kv or (self.cfg.dialect or "").strip().lower() == "qwen4")
 
     def _headers(self) -> dict[str, str]:
-        return _cr.build_llm_headers(self.cfg.base_url, self.cfg.api_key() or "", extra=super()._headers(), model=self.cfg.model)
+        base_hdrs = {k: v for k, v in super()._headers().items() if not (self._is_anthropic() and k.lower() == "authorization")}
+        return _cr.build_llm_headers(self.cfg.base_url, self.cfg.api_key() or "", extra=base_hdrs, model=self.cfg.model, provider=self.provider)
 
     def _completions_endpoint(self) -> str:
-        return f"{sanitize_ascii_field(self.cfg.base_url).rstrip('/')}/chat/completions"
+        base = _cr.normalize_llm_base_url(sanitize_ascii_field(self.cfg.base_url), self.provider)
+        return _anth.resolve_anthropic_messages_endpoint(base) if self._is_anthropic() else f"{base}/chat/completions"
 
     async def detect_max_model_len(self) -> int | None:
         if isinstance(detected := await super().detect_max_model_len(), int) and detected > 0:
@@ -252,6 +260,20 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         return None
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        if self._is_anthropic():
+            return _anth.build_anthropic_messages_payload(
+                model=self.cfg.model,
+                messages=messages,
+                max_tokens=max(256, int(self.profile.fast_max_tokens)),
+                temperature=self.profile.fast_temperature,
+                stream=True,
+            )
+        if _sllm.is_openai_reasoning_model(self.cfg.model):
+            return {
+                "model": self.cfg.model, "messages": messages, "stream": True,
+                "stream_options": {"include_usage": True},
+                "max_completion_tokens": max(int(self.profile.fast_max_tokens), 1024),
+            }
         extras = self.profile.build_fast_extras() if self._supports_template_kwargs() else {}
         return {
             "model": self.cfg.model, "messages": messages, "stream": True,
@@ -260,6 +282,23 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         }
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]], *, repair_attempt: int = 0) -> dict[str, Any]:
+        if self._is_anthropic():
+            rf = _sllm.build_reasoning_payload_fields(
+                base_url=self.cfg.base_url or "", model=self.cfg.model or "",
+                dialect=self.cfg.dialect or "", attempt=repair_attempt,
+                initial_reasoning="low", initial_max_tokens=self.profile.reflect_max_tokens,
+                enable_thinking_flag=repair_attempt > 0, stateful_kv=False, provider=self.provider,
+            )
+            th = rf.get("thinking")
+            return _anth.build_anthropic_messages_payload(
+                model=self.cfg.model,
+                messages=messages,
+                max_tokens=int(rf.get("max_tokens") or self.profile.reflect_max_tokens),
+                temperature=rf.get("temperature"),
+                stream=False,
+                thinking_enabled=isinstance(th, dict) and th.get("type") == "enabled",
+                thinking_budget_tokens=int((th or {}).get("budget_tokens") or 1024) if isinstance(th, dict) else 1024,
+            )
         payload: dict[str, Any] = {
             "model": self.cfg.model, "messages": messages, "stream": False,
             "response_format": {"type": "json_object"},
@@ -270,11 +309,13 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                     base_url=self.cfg.base_url or "", model=self.cfg.model or "",
                     dialect=self.cfg.dialect or "", attempt=repair_attempt,
                     initial_reasoning="low", initial_max_tokens=self.profile.reflect_max_tokens,
-                    stateful_kv=self.stateful_kv,
+                    stateful_kv=self.stateful_kv, provider=self.provider,
                 )
             )
             if not self._supports_template_kwargs():
                 payload.pop("chat_template_kwargs", None)
+        elif _sllm.is_openai_reasoning_model(self.cfg.model):
+            payload["max_completion_tokens"] = max(int(self.profile.reflect_max_tokens), 2048)
         else:
             payload["temperature"] = self.profile.reflect_temperature
             payload["max_tokens"] = self.profile.reflect_max_tokens
@@ -285,8 +326,10 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.last_usage, self.last_ttft_ms = {}, None
         t0, endpoint, total_attempts, attempt = time.perf_counter(), self._completions_endpoint(), self._max_retries + 1, 0
+        is_anth = self._is_anthropic()
         while attempt < total_attempts:
             yielded_any = False
+            anth_usage: dict[str, int] = {}
             try:
                 async with self._client.stream(
                     "POST", endpoint, headers=self._headers(), json=self.build_fast_action_payload(messages)
@@ -305,6 +348,13 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                             continue
                         if (data_str := line[5:].strip()) == "[DONE]":
                             break
+                        if is_anth:
+                            if content := _anth.parse_anthropic_sse_event(data_str, anth_usage):
+                                if self.last_ttft_ms is None:
+                                    self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                yielded_any, last_ended_nl = True, content.endswith("\n")
+                                yield content
+                            continue
                         try:
                             ev = json.loads(data_str)
                         except json.JSONDecodeError:
@@ -324,6 +374,8 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                         if c0.get("finish_reason") and yielded_any and not last_ended_nl and not sent_finish_nl:
                             sent_finish_nl = last_ended_nl = True
                             yield "\n"
+                    if is_anth and anth_usage:
+                        self.last_usage = _anth.normalize_anthropic_usage(anth_usage)
                     if self.last_usage:
                         from .token_tracker import record_active_usage
 
@@ -341,7 +393,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         content, reasoning, usage, elapsed_ms = await _sllm.post_chat_completion_with_retry(
             self._client, self._completions_endpoint(), headers_fn=self._headers,
             payload_fn=lambda: self.build_low_reflect_payload(messages, repair_attempt=repair_attempt),
-            max_retries=self._max_retries, error_prefix="Reflection",
+            max_retries=self._max_retries, error_prefix="Reflection", provider=self.provider,
         )
         self.last_usage = usage
         return LLMCallResult(content=content, reasoning_content=reasoning, elapsed_ms=elapsed_ms, usage=usage)

@@ -116,15 +116,17 @@ export function pruneHistoricalContextImages<T extends ContextMessageLike>(
   if (isStatefulKvCacheEnabled(opts) || messages.length === 0) {
     return { messages: [...messages], replacedCount: 0 };
   }
-  const keepRecentTurns = Math.max(1, Math.trunc(opts.keepRecentTurns ?? 1));
+  const keepRecentTurns = Math.max(0, Math.trunc(opts.keepRecentTurns ?? 1));
   const userIndices: number[] = [];
   for (let i = 0; i < messages.length; i++) {
     if (messages[i]?.role === "user") userIndices.push(i);
   }
   const cutoffIdx =
-    userIndices.length >= keepRecentTurns
-      ? userIndices[userIndices.length - keepRecentTurns]!
-      : 0;
+    keepRecentTurns === 0
+      ? messages.length
+      : userIndices.length >= keepRecentTurns
+        ? userIndices[userIndices.length - keepRecentTurns]!
+        : 0;
 
   let replacedCount = 0;
   const out = messages.map((msg, idx) => {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ class BatchConfig:
     harmony_concurrency: int = 1
     desktop_concurrency: int = 1
     web_concurrency: int = 2
-    runs_dir: str = "/tmp/skydive_runs/batch"
+    runs_dir: str = field(default_factory=lambda: str(Path(tempfile.gettempdir()) / "anyscreendive-skydive-runs" / "batch"))
     target_package: str = ""
     save_video: bool = False
     enable_audit: bool = True

@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import logging
+import shutil
 import subprocess
 import threading
 import time
@@ -14,6 +16,8 @@ from pathlib import Path
 from PIL import Image
 
 from skydive_ext.devices.protocol import DeviceFrame
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_VIDEO_PRESET = "fast"
 DEFAULT_VIDEO_CRF = 26
@@ -159,6 +163,10 @@ class _BasePipeVideoRecorder:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return True
+            if shutil.which(self.ffmpeg_bin) is None:
+                self.last_error = f"ffmpeg not found: {self.ffmpeg_bin}"
+                _log.warning("Skipping video recording because %s is not installed", self.ffmpeg_bin)
+                return False
             Path(self.output_path).parent.mkdir(parents=True, exist_ok=True)
             self._stop_event.clear()
             self._stream_start_mono, self.frames_written = None, 0

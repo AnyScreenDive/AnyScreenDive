@@ -1,5 +1,5 @@
 import {
-  $, ALL_ACTIONS, ASPECT, M, REPORT, STAGES, VIDEO_SOURCES, type Rec, actionById,
+  $, ALL_ACTIONS, ASPECT, L, M, REPORT, STAGES, VIDEO_SOURCES, type Rec, actionById,
   activeVideoSource, assertById, btn, effectiveStageView, esc, fmtTime, hooks, on,
   onAll, reviewForAssertion, safe, setText, stageByIdx, state, toneOf,
 } from "./store.ts";
@@ -93,17 +93,17 @@ export function renderContextBar(): void {
     const a = (state.activeAssertionId ? assertById.get(state.activeAssertionId) : null) || st?.assertions?.[0];
     if (!a) {
       bar.className = "context-bar";
-      bar.innerHTML = `<span class="muted trunc">${esc(st?.summary ? `阶段 ${st.index} · ${st.status_label}：${st.summary}` : "当前阶段暂无断言记录")}</span>`;
+      bar.innerHTML = `<span class="muted trunc">${esc(st?.summary ? L(`Stage ${st.index} · ${st.status_label}: ${st.summary}`, `阶段 ${st.index} · ${st.status_label}：${st.summary}`) : L("No assertions recorded for this stage", "当前阶段暂无断言记录"))}</span>`;
       return;
     }
     const kpr = reviewForAssertion(a);
     const [diff, inc] = [kpr?.agrees === false, !a.ok && !!a.inconclusive];
     const [cls, glyph] = toneOf(a.ok, inc, diff);
     const ev = state.filmOverride?.label ? `[${state.filmOverride.label}] ${a.evidence}` : a.evidence;
-    const obs = a.observed && a.observed !== a.evidence ? `<span class="k">所见：</span><span class="clamp2 muted" title="${esc(a.observed)}">${esc(a.observed)}</span>` : "";
-    const diffRow = diff && kpr ? `<span class="k is-diff">终审分歧：</span><span class="clamp2 warn">→ ${kpr.reviewedPassed ? "通过" : "未通过"}：${esc(kpr.reason || "")}${kpr.observed ? `（终审所见：${esc(kpr.observed)}）` : ""}</span>` : "";
-    const kv = `<div class="ctx-kv"><span class="k">预期：</span><span class="clamp2 b" title="${esc(a.point)}">${esc(a.point)}</span><span class="k ${cls}">${a.ok ? "核验依据：" : inc ? "无法判定原因：" : "失败原因："}</span><span class="clamp2 ${a.ok ? "muted" : inc ? "warn" : "err"}" title="${esc(ev)}">${esc(ev)}</span>${obs}${diffRow}</div>`;
-    setBar(cls, glyph, "", `阶段 ${a.stage_index}`, kv, `${a.linked_action_id ? btn("top-btn press", "⊕ 落点", 'id="ctxJumpAction"') : ""}${btn("top-btn press", "⤢ 放大", 'id="ctxZoom"')}`);
+    const obs = a.observed && a.observed !== a.evidence ? `<span class="k">${L("Observed:", "所见：")}</span><span class="clamp2 muted" title="${esc(a.observed)}">${esc(a.observed)}</span>` : "";
+    const diffRow = diff && kpr ? `<span class="k is-diff">${L("Final review:", "终审分歧：")}</span><span class="clamp2 warn">→ ${kpr.reviewedPassed ? L("Pass", "通过") : L("Fail", "未通过")}: ${esc(kpr.reason || "")}${kpr.observed ? L(` (Observed: ${esc(kpr.observed)})`, `（终审所见：${esc(kpr.observed)}）`) : ""}</span>` : "";
+    const kv = `<div class="ctx-kv"><span class="k">${L("Expected:", "预期：")}</span><span class="clamp2 b" title="${esc(a.point)}">${esc(a.point)}</span><span class="k ${cls}">${a.ok ? L("Evidence:", "核验依据：") : inc ? L("Why inconclusive:", "无法判定原因：") : L("Failure:", "失败原因：")}</span><span class="clamp2 ${a.ok ? "muted" : inc ? "warn" : "err"}" title="${esc(ev)}">${esc(ev)}</span>${obs}${diffRow}</div>`;
+    setBar(cls, glyph, "", L(`Stage ${a.stage_index}`, `阶段 ${a.stage_index}`), kv, `${a.linked_action_id ? btn("top-btn press", L("⊕ Action", "⊕ 落点"), 'id="ctxJumpAction"') : ""}${btn("top-btn press", L("⤢ Zoom", "⤢ 放大"), 'id="ctxZoom"')}`);
     on("ctxJumpAction", () => hooks.selectAction(a.linked_action_id, "action"));
     on("ctxZoom", () => hooks.openLightbox());
     return;
@@ -112,14 +112,14 @@ export function renderContextBar(): void {
     const act = (state.activeActionId ? actionById.get(state.activeActionId) : null) || ALL_ACTIONS[0];
     if (!act) {
       bar.className = "context-bar";
-      bar.innerHTML = '<span class="muted">暂无操作记录</span>';
+      bar.innerHTML = `<span class="muted">${L("No actions recorded", "暂无操作记录")}</span>`;
       return;
     }
     const cmp = state.canvasMode === "compare"
-      ? `<div class="seg">${btn(state.compareStyle === "curtain" ? "is-active" : "", "拉帘", 'data-cmp="curtain"')}${btn(state.compareStyle === "split" ? "is-active" : "", "并排", 'data-cmp="split"')}</div><i class="vdiv"></i>`
-      : btn("top-btn press", "⇆ 对比", 'id="ctxToCompare"');
-    const det = `${act.dom_hit ? "命中元素 · " : ""}${Math.round(act.elapsed_ms)}ms · ${fmtTime(act.video_time_ms)}${act.pre_is_fallback ? "（无前序帧，使用当帧）" : "（操作前落点）"}`;
-    setBar("", "⊕", "", `阶段 ${act.stage_index}`, `<span class="b trunc">#${act.step_index} ${esc(act.title)}</span><span class="muted xs">·</span><span class="muted trunc tnum f1">${det}</span>`, `${cmp}${btn("top-btn press", "⤢ 放大", 'id="ctxZoom"')}`);
+      ? `<div class="seg">${btn(state.compareStyle === "curtain" ? "is-active" : "", L("Curtain", "拉帘"), 'data-cmp="curtain"')}${btn(state.compareStyle === "split" ? "is-active" : "", L("Split", "并排"), 'data-cmp="split"')}</div><i class="vdiv"></i>`
+      : btn("top-btn press", L("⇆ Compare", "⇆ 对比"), 'id="ctxToCompare"');
+    const det = `${act.dom_hit ? L("DOM hit · ", "命中元素 · ") : ""}${Math.round(act.elapsed_ms)}ms · ${fmtTime(act.video_time_ms)}${act.pre_is_fallback ? L(" (current frame fallback)", "（无前序帧，使用当帧）") : L(" (before action)", "（操作前落点）")}`;
+    setBar("", "⊕", "", L(`Stage ${act.stage_index}`, `阶段 ${act.stage_index}`), `<span class="b trunc">#${act.step_index} ${esc(act.title)}</span><span class="muted xs">·</span><span class="muted trunc tnum f1">${det}</span>`, `${cmp}${btn("top-btn press", L("⤢ Zoom", "⤢ 放大"), 'id="ctxZoom"')}`);
     onAll(bar, "[data-cmp]", (b) => {
       state.compareStyle = b.dataset.cmp || "curtain";
       renderContextBar();
@@ -137,8 +137,8 @@ export function renderContextBar(): void {
   const vidSeg = VIDEO_SOURCES.length > 1
     ? `<div class="seg">${VIDEO_SOURCES.map((vs) => btn(vs.id === state.activeVideoSourceId ? "is-active" : "", esc(vs.label), `data-vid-src="${esc(vs.id)}"`)).join("")}</div><i class="vdiv"></i>`
     : "";
-  const hint = M.has_video ? "播放或拖动下方章节进度条，实时联动落点标注与断言" : "本次运行未附带录屏文件，请使用断言帧或落点标注查看";
-  setBar("", "▶", "liveHudStageTag", st ? `阶段 ${st.index}` : "回放", `<span class="b trunc" id="liveHudTitle">${esc(st ? st.title : M.title)}</span><span class="muted xs">·</span><span class="muted trunc f1" id="liveHudDetail">${hint}</span>`, `${vidSeg}${btn(`top-btn press ${state.liveHud ? "is-active" : ""}`, "⊕ 实时标注", 'id="liveHudBtn"')}`);
+  const hint = M.has_video ? L("Play or scrub the timeline to sync action overlays and assertions", "播放或拖动下方章节进度条，实时联动落点标注与断言") : L("No recording attached; inspect keyframes or action overlays instead", "本次运行未附带录屏文件，请使用断言帧或落点标注查看");
+  setBar("", "▶", "liveHudStageTag", st ? L(`Stage ${st.index}`, `阶段 ${st.index}`) : L("Replay", "回放"), `<span class="b trunc" id="liveHudTitle">${esc(st ? st.title : M.title)}</span><span class="muted xs">·</span><span class="muted trunc f1" id="liveHudDetail">${hint}</span>`, `${vidSeg}${btn(`top-btn press ${state.liveHud ? "is-active" : ""}`, L("⊕ Live overlay", "⊕ 实时标注"), 'id="liveHudBtn"')}`);
   onAll(bar, "[data-vid-src]", (b) => pickVideoSource(b.dataset.vidSrc, false));
   on("liveHudBtn", () => {
     state.liveHud = !state.liveHud;
@@ -158,7 +158,7 @@ export function renderCanvas(): void {
     const isAct = state.canvasMode === "action";
     const act = isAct ? (state.activeActionId ? actionById.get(state.activeActionId) : null) || ALL_ACTIONS[0] : null;
     const info = isAct ? { url: act?.pre_frame || "", label: act?.title || "" } : currentAssertionFrameInfo();
-    const img = info.url ? `<img src="${esc(info.url)}" class="zoomable" alt="${esc(info.label)}" id="mainImg"/>` : `<div class="media-empty">${isAct ? "无操作帧图像" : "无关键帧图像"}</div>`;
+    const img = info.url ? `<img src="${esc(info.url)}" class="zoomable" alt="${esc(info.label)}" id="mainImg"/>` : `<div class="media-empty">${isAct ? L("No action frame", "无操作帧图像") : L("No keyframe image", "无关键帧图像")}</div>`;
     stageEl.innerHTML = wrap(img + (isAct ? buildAnnotationSvg(act) : ""));
     on("mainImg", () => hooks.openLightbox());
     return;
@@ -166,13 +166,13 @@ export function renderCanvas(): void {
   if (state.canvasMode === "compare") {
     const act = (state.activeActionId ? actionById.get(state.activeActionId) : null) || ALL_ACTIONS[0];
     if (!act) {
-      stageEl.innerHTML = wrap('<div class="media-empty">暂无操作帧对比</div>');
+      stageEl.innerHTML = wrap(`<div class="media-empty">${L("No action frames to compare", "暂无操作帧对比")}</div>`);
       return;
     }
     const [pre, post] = [esc(act.pre_frame || act.post_frame || ""), esc(act.post_frame || act.pre_frame || "")];
     if (state.compareStyle === "curtain") {
       stageEl.innerHTML = wrap(
-        `<div class="curtain-shell" id="curtainShell" style="--wipe:${state.wipePct}%"><img src="${post}" alt="操作后"/><div class="curtain-before"><img src="${pre}" alt="操作前"/>${buildAnnotationSvg(act)}</div><div class="curtain-handle"><div class="curtain-knob">⇆</div></div><span class="curtain-tag left">操作前 · 落点</span><span class="curtain-tag right">操作后 · 结果</span></div>`,
+        `<div class="curtain-shell" id="curtainShell" style="--wipe:${state.wipePct}%"><img src="${post}" alt="${L("After action", "操作后")}"/><div class="curtain-before"><img src="${pre}" alt="${L("Before action", "操作前")}"/>${buildAnnotationSvg(act)}</div><div class="curtain-handle"><div class="curtain-knob">⇆</div></div><span class="curtain-tag left">${L("Before · Target", "操作前 · 落点")}</span><span class="curtain-tag right">${L("After · Result", "操作后 · 结果")}</span></div>`,
       );
       const sh = $("curtainShell");
       if (sh) {
@@ -199,7 +199,7 @@ export function renderCanvas(): void {
     }
     const card = (h: string, src: string, id: string, svg = "") =>
       `<div class="col ac g6"><div class="muted b xs">${h}</div><div class="compare-body"><div class="compare-box ${M.is_mobile ? "is-mobile" : ""}"><img src="${src}" id="${id}"/>${svg}</div></div></div>`;
-    stageEl.innerHTML = `<div class="compare-split">${card("操作前 · 落点标注", pre, "cmpPreImg", buildAnnotationSvg(act))}${card("操作后 · 执行结果", post, "cmpPostImg")}</div>`;
+    stageEl.innerHTML = `<div class="compare-split">${card(L("Before · Target", "操作前 · 落点标注"), pre, "cmpPreImg", buildAnnotationSvg(act))}${card(L("After · Result", "操作后 · 执行结果"), post, "cmpPostImg")}</div>`;
     on("cmpPreImg", () => hooks.openLightbox("primary"));
     on("cmpPostImg", () => hooks.openLightbox("post"));
     return;
@@ -209,7 +209,7 @@ export function renderCanvas(): void {
     updateLiveVideoHud();
     return;
   }
-  stageEl.innerHTML = wrap(M.has_video ? '<div id="liveVideoAnno" class="anno-layer"></div>' : '<div class="media-empty">本次运行未附带录屏文件 (No recording.mp4 attached)</div>', "videoHost");
+  stageEl.innerHTML = wrap(M.has_video ? '<div id="liveVideoAnno" class="anno-layer"></div>' : `<div class="media-empty">${L("No recording.mp4 attached for this run", "本次运行未附带录屏文件 (No recording.mp4 attached)")}</div>`, "videoHost");
   if (M.has_video) {
     $("videoHost")?.insertBefore(videoEl, $("videoHost")!.firstChild);
     lastLiveHudKey = null;
@@ -252,13 +252,13 @@ export function updateLiveVideoHud(): void {
     document.querySelectorAll<HTMLElement>("#trackHit .chapter-seg, #chapterLabels .chapter-lbl").forEach((el) => el.classList.toggle("is-active", Number(el.dataset.stage) === state.stageIndex));
   }
   if (match) {
-    setText("liveHudStageTag", `阶段 ${match.stage_index}`);
-    setText("liveHudTitle", `阶段 ${match.stage_index} · ${match.title}`);
-    setText("liveHudDetail", `${fmtTime(match.timeline_ms ?? match.video_time_ms)} · 实时同步`);
+    setText("liveHudStageTag", L(`Stage ${match.stage_index}`, `阶段 ${match.stage_index}`));
+    setText("liveHudTitle", L(`Stage ${match.stage_index} · ${match.title}`, `阶段 ${match.stage_index} · ${match.title}`));
+    setText("liveHudDetail", `${fmtTime(match.timeline_ms ?? match.video_time_ms)} · ${L("Synced", "实时同步")}`);
   } else if (tStage) {
-    setText("liveHudStageTag", `阶段 ${tStage.index}`);
+    setText("liveHudStageTag", L(`Stage ${tStage.index}`, `阶段 ${tStage.index}`));
     setText("liveHudTitle", tStage.title);
-    setText("liveHudDetail", `${fmtTime(gMs)} · 实时同步`);
+    setText("liveHudDetail", `${fmtTime(gMs)} · ${L("Synced", "实时同步")}`);
   }
 }
 
@@ -279,14 +279,19 @@ export function renderFilmstrip(): void {
     return;
   }
   wrap.classList.remove("hidden");
-  setText("filmstripCount", state.showBurstFrames ? `全部 ${strip.length} 帧` : `${shown.length} 帧`);
+  setText("filmstripCount", state.showBurstFrames ? L(`${strip.length} total`, `全部 ${strip.length} 帧`) : L(`${shown.length} shown`, `${shown.length} 帧`));
   const curUrl = currentAssertionFrameInfo().url;
   const cls = M.is_mobile ? "is-mobile" : "is-web";
   sc.innerHTML = shown.map((f, i) => {
     const [isEv, act] = [evSet.has(f.rel), f.url === curUrl];
-    const body = `<img src="${esc(f.url)}" alt="${esc(f.label)}" loading="lazy" onerror="this.style.visibility='hidden'"/>${isEv ? '<span class="film-dot"></span>' : ""}<span class="film-idx">${i + 1}</span>`;
+    const body = `<img src="${esc(f.url)}" alt="${esc(f.label)}" loading="lazy"/>${isEv ? '<span class="film-dot"></span>' : ""}<span class="film-idx">${i + 1}</span>`;
     return btn(`film-thumb ${cls} ${isEv ? "is-evidence" : ""} ${act ? "is-active" : ""} ${act && activeA && !activeA.ok ? "is-fail-ctx" : ""}`, body, `data-film-url="${esc(f.url)}" data-film-label="${esc(f.label)}" data-film-ms="${f.video_time_ms ?? ""}" title="${esc(f.label)}"`);
-  }).join("") + (hiddenCnt ? btn("nav-pill press", state.showBurstFrames ? "收起连拍" : `+${hiddenCnt} 过程帧`, 'id="toggleBurstBtn"') : "");
+  }).join("") + (hiddenCnt ? btn("nav-pill press", state.showBurstFrames ? L("Hide burst", "收起连拍") : L(`+${hiddenCnt} frames`, `+${hiddenCnt} 过程帧`), 'id="toggleBurstBtn"') : "");
+  sc.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+    img.addEventListener("error", () => {
+      img.style.visibility = "hidden";
+    }, { once: true });
+  });
   onAll(sc, ".film-thumb", (b) => {
     state.filmOverride = b.dataset.filmUrl ? { url: b.dataset.filmUrl, label: b.dataset.filmLabel || "" } : null;
     if (b.dataset.filmMs) seekVideoMs(Number(b.dataset.filmMs));

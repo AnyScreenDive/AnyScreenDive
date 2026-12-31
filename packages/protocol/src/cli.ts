@@ -24,12 +24,22 @@ export const TaskStatusSchema = z.enum([
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 
+export const SESSION_ID_REGEX = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/;
+export const SessionIdSchema = z
+  .string()
+  .regex(SESSION_ID_REGEX, "Expected sessionId matching ^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$")
+  .refine(
+    (value) => !value.includes("..") && !value.includes("/") && !value.includes("\\"),
+    "sessionId must not contain '..' or path separators",
+  );
+export type SessionId = z.infer<typeof SessionIdSchema>;
+
 export const TaskRunRequestSchema = z.object({
   pluginId: PluginIdSchema.optional(),
   deviceId: DeviceIdSchema.optional(),
   prompt: z.string().optional(),
   url: z.string().optional(),
-  sessionId: z.string().optional(),
+  sessionId: SessionIdSchema.optional(),
   answer: z.string().optional(),
   newSession: z.boolean().optional(),
   force: z.boolean().optional(),

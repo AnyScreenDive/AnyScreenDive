@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a reproducible bug in AnyScreenDive
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the failure and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target / Plugin
+      placeholder: chrome-cdp / vnc-remote-desktop / usb-android / core / workbench / skydive
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Node version, Python version, and output of `node core/dist/cli.mjs doctor`.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands or steps to reproduce (redact any API keys or private hosts).
+    validations:
+      required: true

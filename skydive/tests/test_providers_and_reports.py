@@ -1,0 +1,242 @@
+"""Pure + loopback tests for Anthropic/OpenAI/Ollama adapters, ffmpeg fallback, language mirroring, and report security."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from skydive_agent.config import LLMConfig
+
+from skydive_ext.devices.h264_decoder import FrameRingBuffer, H264StreamDecoder
+from skydive_ext.devices.osp_device import build_device_ws_url
+from skydive_ext.devices.video_recorder import StreamVideoRecorder
+from skydive_ext.engine.credentials import (
+    build_llm_headers,
+    has_cjk,
+    normalize_llm_base_url,
+    resolve_llm_credentials,
+)
+from skydive_ext.engine.cross_stage_ledger import CrossStageLedger
+from skydive_ext.engine.llm_hooks import ExtDualModeLLM
+from skydive_ext.engine.roi_review import build_roi_prompt_hint
+from skydive_ext.engine.session_helpers import SessionConfig, make_run_dir
+from skydive_ext.engine.structured_llm import (
+    build_reasoning_payload_fields,
+    build_repair_feedback,
+    call_structured_json_with_repair,
+)
+from skydive_ext.report.run_loader import atomic_write_text
+from skydive_ext.report.unified_html_report import (
+    _safe_embed_json,
+    _safe_href,
+    render_unified_html_report,
+)
+
+
+def test_anthropic_messages_loopback_structured_and_streaming() -> None:
+    seen: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen.append({
+                "path": self.path,
+                "x-api-key": self.headers.get("x-api-key"),
+                "authorization": self.headers.get("Authorization"),
+                "anthropic-version": self.headers.get("anthropic-version"),
+                "body": body,
+            })
+            if body.get("stream"):
+                events = (
+                    b'data: {"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":4}}}\n\n'
+                    b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"done \\"ok\\""}}\n\n'
+                    b'data: {"type":"message_delta","usage":{"output_tokens":3}}\n\n'
+                    b'data: {"type":"message_stop"}\n\n'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(events)))
+                self.end_headers()
+                self.wfile.write(events)
+                return
+            raw = json.dumps({
+                "content": [{"type": "text", "text": '{"ok": true}'}],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        async def _run() -> None:
+            res = await call_structured_json_with_repair(
+                base_messages=[
+                    {"role": "system", "content": "sys"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "check"},
+                            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                        ],
+                    },
+                ],
+                validator=lambda obj: obj,
+                base_url=base,
+                api_key="anth-test-key",
+                model="claude-sonnet-4-5",
+                provider="anthropic",
+                max_repair_rounds=0,
+            )
+            assert res.value == {"ok": True}
+            assert res.usage["prompt_tokens"] == 10 and res.usage["completion_tokens"] == 5
+
+            llm = ExtDualModeLLM(
+                LLMConfig(base_url=base, api_key_value="anth-test-key", model="claude-sonnet-4-5"),
+                provider="anthropic",
+            )
+            try:
+                chunks = [c async for c in llm.stream_fast_action([{"role": "system", "content": "s"}, {"role": "user", "content": "go"}])]
+                assert "".join(chunks) == 'done "ok"'
+                assert llm.last_usage["prompt_tokens"] == 12
+                assert llm.last_usage["completion_tokens"] == 3
+                assert llm.last_usage["cached_tokens"] == 4
+            finally:
+                await llm.aclose()
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert len(seen) == 2
+    for req in seen:
+        assert req["path"] == "/v1/messages"
+        assert req["x-api-key"] == "anth-test-key"
+        assert req["authorization"] is None
+        assert req["anthropic-version"] == "2023-06-01"
+        assert "system" in req["body"]
+        assert "response_format" not in req["body"]
+    img_block = seen[0]["body"]["messages"][0]["content"][1]
+    assert img_block == {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}}
+
+
+def test_reasoning_payload_across_five_model_families_and_ollama() -> None:
+    gpt4o = build_reasoning_payload_fields(
+        base_url="https://api.openai.com/v1", model="gpt-4o", dialect="openai",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert "reasoning_effort" not in gpt4o and "thinking" not in gpt4o and gpt4o["max_tokens"] == 1024
+
+    gpt41 = build_reasoning_payload_fields(
+        base_url="https://api.openai.com/v1", model="gpt-4.1", dialect="",
+        attempt=1, initial_reasoning="medium", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert "reasoning_effort" not in gpt41 and "thinking" not in gpt41
+
+    o3 = build_reasoning_payload_fields(
+        base_url="https://api.openai.com/v1", model="o3-mini", dialect="",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert "max_completion_tokens" in o3 and "temperature" not in o3 and "thinking" not in o3
+
+    ds = build_reasoning_payload_fields(
+        base_url="https://api.deepseek.com/v1", model="deepseek-chat", dialect="deepseek",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert ds["thinking"] == {"type": "enabled"} and ds["reasoning_effort"] == "low"
+
+    qwen = build_reasoning_payload_fields(
+        base_url="https://api.example.org/v1", model="qwen4", dialect="qwen4",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024,
+    )
+    assert qwen["chat_template_kwargs"] == {"enable_thinking": True}
+
+    gem = build_reasoning_payload_fields(
+        base_url="https://generativelanguage.googleapis.com/v1", model="gemini-2.5-pro", dialect="",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
+    )
+    assert "thinking" not in gem and gem["max_tokens"] >= 8192
+
+    llm_o3 = ExtDualModeLLM(LLMConfig(base_url="https://api.openai.com/v1", api_key_value="k", model="gpt-5"))
+    fast_p = llm_o3.build_fast_action_payload([{"role": "user", "content": "hi"}])
+    refl_p = llm_o3.build_low_reflect_payload([{"role": "user", "content": "hi"}])
+    assert "max_completion_tokens" in fast_p and "temperature" not in fast_p
+    assert "max_completion_tokens" in refl_p and "temperature" not in refl_p
+    asyncio.run(llm_o3.aclose())
+
+    assert normalize_llm_base_url("http://ollama.lan:11434", "ollama") == "http://ollama.lan:11434/v1"
+    base, key, _ = resolve_llm_credentials(base_url="http://ollama.lan:11434", api_key="", provider="ollama", require_key=True)
+    assert base == "http://ollama.lan:11434/v1" and key == ""
+    assert build_llm_headers("https://api.anthropic.com", "k", provider="anthropic")["x-api-key"] == "k"
+
+
+def test_missing_ffmpeg_ring_close_and_report_security(tmp_path: Path) -> None:
+    rec = StreamVideoRecorder(lambda: None, str(tmp_path / "x.mp4"), ffmpeg_bin="definitely-missing-ffmpeg-bin")
+    assert rec.start() is False
+    dec = H264StreamDecoder(320, 240, ffmpeg_bin="definitely-missing-ffmpeg-bin")
+    assert dec.start() is False
+
+    ring = FrameRingBuffer()
+    fr = ring.push(width=10, height=10, jpeg_bytes=b"\xff\xd8\xff\xd9")
+    assert fr.mono_ts > 0.0
+    ring.close()
+    assert asyncio.run(ring.wait_after(fr.seq, timeout_ms=500)) is None
+    assert build_device_ws_url("http://127.0.0.1:9", "vnc", "d1", tier="jpeg").endswith("?tier=jpeg")
+
+    assert SessionConfig(case_name="c").chunk_steps is True
+    assert not has_cjk("Verify total badge") and has_cjk("验证徽章")
+    assert "previous output failed" in build_repair_feedback(1, 3, "err", english=True).lower()
+    assert "roi_requests" in build_roi_prompt_hint("frames/a.jpg", (100, 100), english=True)
+    ledger = CrossStageLedger()
+    ledger.record("order_id", "ORD-1", stage_index=1)
+    ledger_txt = ledger.format_prompt_block(2, english=True)
+    assert "Prior CrossStageLedger" in ledger_txt and "Ledger hint:" in ledger_txt
+
+    with pytest.raises(ValueError):
+        make_run_dir(tmp_path, "../escape")
+
+    secret_file = tmp_path / "secret.json"
+    atomic_write_text(secret_file, "{}\n")
+    if os.name == "posix":
+        assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
+
+    assert _safe_href("javascript:alert(1)") == ""
+    assert _safe_href("  data:text/html,<script>") == ""
+    escaped = _safe_embed_json({"x": "</script><!--\u2028\u2029&"})
+    assert "</script>" not in escaped and "\\u003c" in escaped and "\\u2028" in escaped
+
+    run_dir = make_run_dir(tmp_path, "safe_run_1")
+    (run_dir / "goal.txt").write_text("Verify __VIEWER_JS__ </script> text", encoding="utf-8")
+    (run_dir / "strong-review.js").write_text("alert(1)", encoding="utf-8")
+    (run_dir / "summary.json").write_text(json.dumps({
+        "run_id": "safe_run_1",
+        "case_name": "english_case",
+        "platform": "web",
+        "ok": True,
+        "outcome": "pass",
+        "recording_path": "../outside.mp4",
+        "stages": [],
+    }), encoding="utf-8")
+    html_out = render_unified_html_report(run_dir)
+    assert '<html lang="en"' in html_out
+    assert '<script src="./strong-review.js">' not in html_out
+    assert 'strong-review.js"' not in html_out
+    assert 'data-asd-viewer="1"' in html_out
+    assert "outside.mp4" not in html_out
+    assert "__VIEWER_JS__" in html_out  # preserved literally inside JSON without single-pass collision

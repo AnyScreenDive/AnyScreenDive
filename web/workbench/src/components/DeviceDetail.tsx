@@ -61,7 +61,7 @@ export function DeviceDetail({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(
     () => initialSessionId?.trim() || readInitialSessionIdFromHash(),
   );
-  const [chatResetNonce, setChatResetNonce] = useState(0);
+  const stopGenerationRef = useRef<(() => void) | null>(null);
   const [deviceSessions, setDeviceSessions] = useState<SessionDrawerItem[]>([]);
   const [skillInsertToken, setSkillInsertToken] = useState<{ readonly id: number; readonly text: string } | null>(null);
 
@@ -70,14 +70,8 @@ export function DeviceDetail({
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    if (userDraggedSplitRef.current || !device) return;
-    const isLandscape =
-      device.pluginId === "chrome-cdp" ||
-      device.pluginId === "vnc-remote-desktop" ||
-      device.platform.toLowerCase() === "web" ||
-      device.platform.toLowerCase() === "desktop";
-    setBrowserSplitRatio(isLandscape ? 0.6 : 0.33);
-  }, [device?.pluginId, device?.platform]);
+    if (!userDraggedSplitRef.current) setBrowserSplitRatio(defaultSplitRatio);
+  }, [defaultSplitRatio]);
   const skillSeqRef = useRef(0);
   const userRequestedNewSessionRef = useRef(false);
   const initialSessionCheckedRef = useRef(false);
@@ -171,7 +165,6 @@ export function DeviceDetail({
       if (nextSessionId === activeSessionId) return;
       setActiveSessionId(nextSessionId);
       updateHashSessionId(pluginId, deviceId, nextSessionId);
-      setChatResetNonce((n) => n + 1);
     },
     [activeSessionId, pluginId, deviceId],
   );
@@ -181,7 +174,6 @@ export function DeviceDetail({
     setActiveDetailTab("ai");
     setActiveSessionId(null);
     updateHashSessionId(pluginId, deviceId, null);
-    setChatResetNonce((n) => n + 1);
   }, [pluginId, deviceId]);
 
   const handleOpenHistory = useCallback(
@@ -198,13 +190,8 @@ export function DeviceDetail({
   }, []);
 
   const handleStopAI = useCallback(() => {
-    void fetch("/api/v1/tasks/stop", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pluginId, deviceId }),
-    }).catch(() => {});
-  }, [pluginId, deviceId]);
+    stopGenerationRef.current?.();
+  }, []);
 
   const hudState = useMemo(
     () =>
@@ -458,7 +445,7 @@ export function DeviceDetail({
 
         <div className={activeDetailTab === "ai" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
           <ChatApp
-            key={`chat:${device.pluginId}:${device.id}:${chatResetNonce}`}
+            stopGenerationRef={stopGenerationRef}
             pluginId={device.pluginId}
             deviceId={device.id}
             device={device}

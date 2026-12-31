@@ -68,14 +68,19 @@ export async function runDevicesCommand(args: string[], ctx: CliContext): Promis
       options: {
         plugin: { type: "string" },
         "config-json": { type: "string" },
+        "config-file": { type: "string" },
         json: { type: "boolean", default: false },
       },
     });
     const asJson = Boolean(parsed.values.json);
     const pluginId = parsePlugin(parsed.values.plugin);
-    const rawConfig = parsed.values["config-json"];
+    let rawConfig = parsed.values["config-json"];
+    const configFile = parsed.values["config-file"]?.trim();
+    if (!rawConfig?.trim() && configFile) {
+      rawConfig = configFile === "-" ? await ctx.readStdin() : await ctx.readFile(configFile);
+    }
     if (!rawConfig?.trim()) {
-      throw new CliExitError(EXIT_USAGE, "Missing required option --config-json '<JSON>'");
+      throw new CliExitError(EXIT_USAGE, "Missing required option --config-json '<JSON>' or --config-file <PATH|->");
     }
     let config: unknown;
     try {

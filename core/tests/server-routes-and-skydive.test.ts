@@ -114,7 +114,13 @@ test("reports metadata & artifacts enforce containment and support HTTP 206 vide
   await writeFile(path.join(runDir, "digest.txt"), "ok digest", "utf8");
   await writeFile(path.join(runDir, "frames", "final.png"), Buffer.from([137, 80, 78, 71]));
   await writeFile(path.join(runDir, "recording.mp4"), Buffer.from("0123456789abcdef"));
-  await symlink(secretFile, path.join(runDir, "escape.txt"));
+  let symlinkCreated = false;
+  try {
+    await symlink(secretFile, path.join(runDir, "escape.txt"), "file");
+    symlinkCreated = true;
+  } catch (err) {
+    if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+  }
 
   const metaResp = await fetch(`${handle.baseUrl}/api/v1/reports/${runId}`, {
     headers: { Authorization: `Bearer ${handle.token}` },
@@ -149,10 +155,12 @@ test("reports metadata & artifacts enforce containment and support HTTP 206 vide
   });
   assert.ok(travResp.status === 403 || travResp.status === 404);
 
-  const symResp = await fetch(`${handle.baseUrl}/api/v1/reports/${runId}/artifacts/escape.txt`, {
-    headers: { Authorization: `Bearer ${handle.token}` },
-  });
-  assert.equal(symResp.status, 403);
+  if (symlinkCreated) {
+    const symResp = await fetch(`${handle.baseUrl}/api/v1/reports/${runId}/artifacts/escape.txt`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    });
+    assert.equal(symResp.status, 403);
+  }
 });
 
 test("sessions list returns enriched metadata, compact enforces auth/status, skills includes description", async () => {
@@ -422,6 +430,23 @@ test("DELETE non-deletable device preserves stream; ControlEvent, Pi task needs_
   assert.equal(stopBody.ok, true);
   assert.ok(stopBody.abortedCount >= 1);
 
+  const collideResp = await fetch(`${handle.baseUrl}/api/v1/sessions/send`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      pluginId: "del-plug",
+      deviceId: "keep-1",
+      sessionId: "sess-img-collide",
+      prompt: "should collide while active",
+    }),
+  });
+  // Per-device turn exclusivity rejects concurrent cross-session sends with 409 DEVICE_BUSY if previous turn is still unwinding.
+  if (taskCtrl.isTurnActive) {
+    assert.equal(collideResp.status, 409);
+  }
+  await handle.runtime.sessionRegistry.remove(taskSessId);
+  await new Promise((r) => setTimeout(r, 40));
+
   const tinyPng = await sharp({
     create: { width: 16, height: 12, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
   }).png().toBuffer();
@@ -487,7 +512,7 @@ test("DELETE non-deletable device preserves stream; ControlEvent, Pi task needs_
   keepStream.close();
   ctrlWs.close();
   await handle.runtime.sessionRegistry.remove(sessId);
-  await handle.runtime.sessionRegistry.remove(taskSessId);
+  await handle.runtime.sessionRegistry.remove("sess-img-collide");
   await handle.runtime.sessionRegistry.remove("sess-img-1");
 
   assert.ok(controlEvents.some((e) => e.type === "devices_changed" && e.pluginId === "del-plug"));
@@ -679,7 +704,7 @@ test("SPA fallback guard, report pagination, logger tee, plugin schema/refresh/2
     body: JSON.stringify({
       llm: {
         default: {
-          baseUrl: "http://127.0.0.1:18123/v1",
+          baseUrl: "http://127.0.0.1:19999/v1",
           model: "custom-local-model",
           apiKey: "sk-secret-keep-me",
           statefulKvCache: true,
@@ -704,11 +729,11 @@ test("SPA fallback guard, report pagination, logger tee, plugin schema/refresh/2
   assert.ok(!(await blankPatchResp.text()).includes("sk-secret-keep-me"));
   const storedAfter = await handle.runtime.settingsStore.load();
   assert.equal(storedAfter.llm.default.apiKey, "sk-secret-keep-me");
-  assert.equal(storedAfter.llm.default.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(storedAfter.llm.default.baseUrl, "http://127.0.0.1:19999/v1");
   assert.equal(storedAfter.llm.default.model, "updated-model");
   assert.equal(storedAfter.llm.default.statefulKvCache, true);
   const resolvedSkyAfter = resolveSkydiveModelConfig(storedAfter);
-  assert.equal(resolvedSkyAfter.baseUrl, "http://127.0.0.1:18123/v1");
+  assert.equal(resolvedSkyAfter.baseUrl, "http://127.0.0.1:19999/v1");
   assert.equal(resolvedSkyAfter.model, "updated-model");
   assert.equal(resolvedSkyAfter.apiKey, "sk-secret-keep-me");
   assert.equal(resolvedSkyAfter.statefulKvCache, true);

@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from . import anthropic_adapter as _anth
 from . import credentials as _cr
 
 DEFAULT_BATCH_MAX_REPAIR_ROUNDS = 5
@@ -138,33 +139,55 @@ def attempt_reasoning_config(attempt: int, *, initial_reasoning: str, initial_ma
     return effort, max(initial_max_tokens, sched_tokens, recommended_max_tokens(initial_max_tokens, effort))
 
 
-def build_repair_feedback(attempt: int, max_rounds: int, error: str, *, extra_hint: str = "") -> str:
+def build_repair_feedback(attempt: int, max_rounds: int, error: str, *, extra_hint: str = "", english: bool = False) -> str:
     hint = f" {extra_hint.strip()}" if extra_hint and extra_hint.strip() else ""
+    if english:
+        return (
+            f"The previous output failed schema or consistency validation (repair {attempt}/{max_rounds}):\n{error}\n\n"
+            f"Fix every issue above and return ONLY a strictly valid complete JSON object (no Markdown code fences or extra prose).{hint}"
+        )
     return (
         f"上一次输出未通过格式或自洽性校验（第 {attempt}/{max_rounds} 次修正）：\n{error}\n\n"
         f"请针对上述报错逐项修正，仅输出严格合法的完整 JSON 对象（禁止 Markdown 代码块或多余说明）。{hint}"
     )
 
 
+def is_openai_reasoning_model(model: str | None) -> bool:
+    return (model or "").strip().lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+
+
+def is_deepseek_model(model: str | None, dialect: str = "") -> bool:
+    return (dialect or "").strip().lower() == "deepseek" or (model or "").strip().lower().startswith("deepseek")
+
+
 def build_reasoning_payload_fields(
     *, base_url: str, model: str, dialect: str, attempt: int, initial_reasoning: str,
     initial_max_tokens: int, enable_thinking_flag: bool = False, stateful_kv: bool = False,
+    provider: str = "",
 ) -> dict[str, Any]:
     del base_url
     effort, max_tokens = attempt_reasoning_config(attempt, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens)
     effort_norm = (effort or "").strip().lower()
     thinking_active, lower_m = effort_norm not in ("none", "off", ""), (model or "").strip().lower()
+    if _cr.resolve_llm_provider(provider) == "anthropic":
+        if enable_thinking_flag and thinking_active:
+            budget = max(1024, min(4096, max_tokens // 2))
+            return {"max_tokens": max(max_tokens, budget + 1024), "thinking": {"type": "enabled", "budget_tokens": budget}}
+        return {"temperature": 0.0, "max_tokens": max_tokens}
     if stateful_kv or (dialect or "").strip().lower() == "qwen4":
         return {"temperature": 0.0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
-    if lower_m.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+    if is_openai_reasoning_model(lower_m):
         return {"max_completion_tokens": max(max_tokens, 6144), **({"reasoning_effort": effort_norm} if thinking_active else {})}
-    fields: dict[str, Any] = {
-        "temperature": 0.0, "max_tokens": max(max_tokens, 8192) if lower_m.startswith("gemini") else max_tokens,
-        "reasoning_effort": effort_norm or "none",
-    }
-    if enable_thinking_flag and thinking_active and not lower_m.startswith("gemini"):
-        fields["thinking"] = {"type": "enabled"}
-    return fields
+    if is_deepseek_model(lower_m, dialect):
+        fields: dict[str, Any] = {"temperature": 0.0, "max_tokens": max_tokens}
+        if thinking_active:
+            fields["reasoning_effort"] = effort_norm
+            if enable_thinking_flag:
+                fields["thinking"] = {"type": "enabled"}
+        return fields
+    if lower_m.startswith("gemini"):
+        return {"temperature": 0.0, "max_tokens": max(max_tokens, 8192), **({"reasoning_effort": effort_norm} if thinking_active else {})}
+    return {"temperature": 0.0, "max_tokens": max_tokens}
 
 
 async def run_structured_repair_loop[T](
@@ -173,6 +196,7 @@ async def run_structured_repair_loop[T](
     validator: Callable[[dict[str, Any]], T], max_repair_rounds: int, error_prefix: str = "Structured LLM",
     extra_repair_hint: str = "", on_attempt: Callable[[StructuredAttemptEvent], Awaitable[None] | None] | None = None,
     reasoning_for_attempt: Callable[[int], tuple[str, int]] | None = None,
+    english_feedback: bool = False,
 ) -> StructuredLLMResult[T]:
     rounds = max(0, int(max_repair_rounds))
     total_attempts, last_err, last_content, last_effort, last_max_tokens, t0 = 1 + rounds, "", "", "", 0, time.perf_counter()
@@ -191,7 +215,7 @@ async def run_structured_repair_loop[T](
         if attempt > 0:
             attempt_msgs.extend([
                 {"role": "assistant", "content": last_content[:8000] or "(empty)"},
-                {"role": "user", "content": build_repair_feedback(attempt, rounds, last_err, extra_hint=extra_repair_hint)},
+                {"role": "user", "content": build_repair_feedback(attempt, rounds, last_err, extra_hint=extra_repair_hint, english=english_feedback)},
             ])
         await _emit("attempt_start", attempt + 1, attempt, last_effort, last_max_tokens, last_err if attempt > 0 else "")
         raw_content, reasoning_content, usage = await invoke(attempt_msgs, attempt)
@@ -213,7 +237,9 @@ async def post_chat_completion_with_retry(
     client: httpx.AsyncClient, endpoint: str, *, headers_fn: Callable[[], dict[str, str]],
     payload_fn: Callable[[], dict[str, Any]], max_retries: int = 0,
     fallback_fn: Callable[[int, str], bool] | None = None, error_prefix: str = "LLM",
+    provider: str = "",
 ) -> tuple[str, str, dict[str, Any], float]:
+    is_anth = _cr.resolve_llm_provider(provider) == "anthropic"
     t0, total_attempts, attempt, resp = time.perf_counter(), max(0, max_retries) + 1, 0, None
     while attempt < total_attempts:
         try:
@@ -234,7 +260,8 @@ async def post_chat_completion_with_retry(
     assert resp is not None
     if resp.status_code >= 400:
         raise RuntimeError(f"{error_prefix} LLM HTTP {resp.status_code}: {resp.text[:300]}")
-    return *extract_chat_completion_reply(resp.json()), (time.perf_counter() - t0) * 1000.0
+    extractor = _anth.extract_anthropic_reply if is_anth else extract_chat_completion_reply
+    return *extractor(resp.json()), (time.perf_counter() - t0) * 1000.0
 
 
 async def call_structured_json_with_repair[T](
@@ -243,12 +270,16 @@ async def call_structured_json_with_repair[T](
     initial_max_tokens: int = 4096, enable_thinking_flag: bool = False, stateful_kv: bool = False,
     max_repair_rounds: int = DEFAULT_BATCH_MAX_REPAIR_ROUNDS, client: httpx.AsyncClient | None = None,
     timeout_s: float = 45.0, error_prefix: str = "Structured LLM", extra_repair_hint: str = "",
+    provider: str = "", english_feedback: bool = False,
     on_attempt: Callable[[StructuredAttemptEvent], Awaitable[None] | None] | None = None,
 ) -> StructuredLLMResult[T]:
     del slot_id
-    resolved_base = base_url.rstrip("/")
-    endpoint, active_model, active_key = f"{resolved_base}/chat/completions", model, api_key
-    headers = _cr.build_llm_headers(resolved_base, active_key, model=active_model)
+    eff_provider = _cr.resolve_llm_provider(provider)
+    resolved_base = _cr.normalize_llm_base_url(base_url, eff_provider)
+    is_anth = eff_provider == "anthropic"
+    endpoint = _anth.resolve_anthropic_messages_endpoint(resolved_base) if is_anth else f"{resolved_base}/chat/completions"
+    active_model, active_key = model, api_key
+    headers = _cr.build_llm_headers(resolved_base, active_key, model=active_model, provider=eff_provider)
     owns_client = client is None
     http = client or httpx.AsyncClient(
         timeout=httpx.Timeout(timeout_s, connect=10.0),
@@ -256,19 +287,33 @@ async def call_structured_json_with_repair[T](
         proxy=_cr.resolve_http_proxy(resolved_base),
     )
 
+    def _build_payload(attempt_messages: list[dict[str, Any]], attempt: int) -> dict[str, Any]:
+        rf = build_reasoning_payload_fields(
+            base_url=resolved_base, model=active_model, dialect=dialect, attempt=attempt,
+            initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens,
+            enable_thinking_flag=enable_thinking_flag, stateful_kv=stateful_kv, provider=eff_provider,
+        )
+        if is_anth:
+            th = rf.get("thinking")
+            return _anth.build_anthropic_messages_payload(
+                model=active_model,
+                messages=attempt_messages,
+                max_tokens=int(rf.get("max_tokens") or initial_max_tokens),
+                temperature=rf.get("temperature"),
+                stream=False,
+                thinking_enabled=isinstance(th, dict) and th.get("type") == "enabled",
+                thinking_budget_tokens=int((th or {}).get("budget_tokens") or 1024) if isinstance(th, dict) else 1024,
+            )
+        return {
+            "model": active_model, "messages": attempt_messages, "stream": False,
+            "response_format": {"type": "json_object"}, **rf,
+        }
+
     async def _invoke(attempt_messages: list[dict[str, Any]], attempt: int) -> tuple[str, str, dict[str, Any]]:
         raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
             http, endpoint, headers_fn=lambda: headers,
-            payload_fn=lambda: {
-                "model": active_model, "messages": attempt_messages, "stream": False,
-                "response_format": {"type": "json_object"},
-                **build_reasoning_payload_fields(
-                    base_url=resolved_base, model=active_model, dialect=dialect, attempt=attempt,
-                    initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens,
-                    enable_thinking_flag=enable_thinking_flag, stateful_kv=stateful_kv,
-                ),
-            },
-            max_retries=0, error_prefix=error_prefix,
+            payload_fn=lambda: _build_payload(attempt_messages, attempt),
+            max_retries=0, error_prefix=error_prefix, provider=eff_provider,
         )
         from .token_tracker import record_active_usage
 
@@ -279,6 +324,7 @@ async def call_structured_json_with_repair[T](
         return await run_structured_repair_loop(
             base_messages=base_messages, invoke=_invoke, validator=validator, max_repair_rounds=max_repair_rounds,
             error_prefix=error_prefix, extra_repair_hint=extra_repair_hint, on_attempt=on_attempt,
+            english_feedback=english_feedback,
             reasoning_for_attempt=lambda att: attempt_reasoning_config(att, initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens),
         )
     finally:
@@ -295,6 +341,7 @@ __all__ = [
     "StructuredAttemptEvent", "StructuredLLMResult", "attempt_reasoning_config", "build_reasoning_payload_fields",
     "build_repair_feedback", "call_structured_json_with_repair", "call_structured_model",
     "extract_chat_completion_reply", "extract_json_object", "format_json_error", "format_pydantic_error",
+    "is_deepseek_model", "is_openai_reasoning_model",
     "is_transient_http_status", "is_transient_httpx_exc", "normalize_thinking_level",
     "post_chat_completion_with_retry", "recommended_max_tokens", "run_structured_repair_loop", "validate_pydantic_model",
 ]

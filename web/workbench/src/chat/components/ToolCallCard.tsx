@@ -55,22 +55,21 @@ const CAT_PILL: Record<ToolCallCategory, string> = {
 };
 
 const MAX_OUTPUT_FORMAT_CHARS = 4500;
-const DIAGNOSE_SCOPE_LABELS: Record<string, string> = {
-  summary: "摘要", full: "完整", dom: "DOM", console: "控制台", network: "网络",
+const DIAGNOSE_SCOPE_LABELS: Record<string, [string, string]> = {
+  summary: ["Summary", "摘要"], full: ["Full", "完整"], dom: ["DOM", "DOM"], console: ["Console", "控制台"], network: ["Network", "网络"],
 };
-const CONTROL_ACTION_LABELS: Record<string, string> = {
-  open_url: "打开链接", new_tab: "新建标签页", switch_tab: "切换标签页", close_tab: "关闭标签页",
-  reload: "刷新页面", go_back: "返回上一页", launch_app: "启动应用", relaunch_app: "重启应用",
-  reconnect: "重连设备", clear_cookies: "清理 Cookie", sync_cookies: "同步 Cookie",
-  press_home: "返回桌面", dismiss_alert: "关闭系统弹窗", dismiss_system_alert: "关闭系统弹窗",
+const CONTROL_ACTION_LABELS: Record<string, [string, string]> = {
+  open_url: ["Open link", "打开链接"], new_tab: ["New tab", "新建标签页"], switch_tab: ["Switch tab", "切换标签页"], close_tab: ["Close tab", "关闭标签页"],
+  reload: ["Reload page", "刷新页面"], go_back: ["Go back", "返回上一页"], launch_app: ["Launch app", "启动应用"], relaunch_app: ["Relaunch app", "重启应用"],
+  reconnect: ["Reconnect device", "重连设备"], clear_cookies: ["Clear cookies", "清理 Cookie"], sync_cookies: ["Sync cookies", "同步 Cookie"],
+  press_home: ["Go to home screen", "返回桌面"], dismiss_alert: ["Dismiss alert", "关闭系统弹窗"], dismiss_system_alert: ["Dismiss alert", "关闭系统弹窗"],
 };
 
 export function localizeScreenshotSummary(text: string, deviceKind?: "mobile" | "browser" | "desktop"): string {
-  if (deviceKind !== "browser" || !text) return text;
+  const page = deviceKind === "browser";
   return text
-    .replace(/截取当前设备屏幕/g, "截取当前页面")
-    .replace(/截取当前屏幕/g, "截取当前页面")
-    .replace(/截取局部屏幕/g, "截取局部页面");
+    .replace(/截取当前(?:设备屏幕|屏幕|页面)/g, page ? chatPick("Capture current page", "截取当前页面") : chatPick("Capture current screen", "截取当前屏幕"))
+    .replace(/截取局部(?:屏幕|页面)/g, page ? chatPick("Capture page region", "截取局部页面") : chatPick("Capture screen region", "截取局部屏幕"));
 }
 
 function localizeToolArgsSummary(
@@ -88,12 +87,12 @@ function localizeToolArgsSummary(
         if (c && typeof c === "object") {
           const { x, y, w, h } = c as Record<string, unknown>;
           if (typeof x === "number" && typeof y === "number" && typeof w === "number" && typeof h === "number") {
-            return `截取局部页面 (${x},${y},${w}×${h})`;
+            return `${chatPick("Capture page region", "截取局部页面")} (${x},${y},${w}×${h})`;
           }
         }
       } catch { /* ignore invalid argsJson */ }
     }
-    return "截取当前页面";
+    return chatPick("Capture current page", "截取当前页面");
   }
   if (!raw) return "";
   if (name === "device_control") {
@@ -103,7 +102,8 @@ function localizeToolArgsSummary(
       const label = Object.hasOwn(CONTROL_ACTION_LABELS, key) ? CONTROL_ACTION_LABELS[key] : undefined;
       if (label) {
         const target = (match[2] ?? "").trim();
-        return target ? `${label}：${target}` : label;
+        const action = chatPick(...label);
+        return target ? chatPick(`${action}: ${target}`, `${action}：${target}`) : action;
       }
     }
     return raw;
@@ -117,8 +117,11 @@ function localizeToolArgsSummary(
       inner = inner.replace(/\s*[,，]\s*(?:force(?:Refresh)?|强制刷新)\s*$/i, "").trim();
     }
     const scopeKey = inner.toLowerCase();
-    const scope = Object.hasOwn(DIAGNOSE_SCOPE_LABELS, scopeKey) ? DIAGNOSE_SCOPE_LABELS[scopeKey]! : inner;
-    return force ? (scope ? `${scope}，强制刷新` : "强制刷新") : scope;
+    const label = Object.hasOwn(DIAGNOSE_SCOPE_LABELS, scopeKey)
+      ? DIAGNOSE_SCOPE_LABELS[scopeKey] : Object.values(DIAGNOSE_SCOPE_LABELS).find(([, zh]) => zh === inner);
+    const scope = label ? chatPick(...label) : inner;
+    if (!force) return scope;
+    return scope ? chatPick(`${scope}, force refresh`, `${scope}，强制刷新`) : chatPick("Force refresh", "强制刷新");
   }
   return raw;
 }
@@ -312,8 +315,8 @@ export const ToolCallCard = memo(function ToolCallCard({
 
       {mediaUrl && (
         <div className="px-2.5 pb-[9px]">
-          <button type="button" className="tool-call-media-btn" onClick={() => setLbOpen(true)} title={pick(`Open ${label}`, `点击放大查看 ${label}`)}>
-            <img className="block max-w-[240px] max-h-[144px] w-auto h-auto object-contain" src={mediaUrl} alt={label} loading="lazy" draggable={false} />
+          <button type="button" className="tool-call-media-btn w-full max-w-[240px] aspect-[5/3]" onClick={() => setLbOpen(true)} title={pick(`Open ${label}`, `点击放大查看 ${label}`)}>
+            <img className="absolute inset-0 block w-full h-full object-contain" src={mediaUrl} alt={label} loading="lazy" draggable={false} />
             <span className="tool-call-media-badge">{pick("View full", "查看大图")}</span>
           </button>
         </div>

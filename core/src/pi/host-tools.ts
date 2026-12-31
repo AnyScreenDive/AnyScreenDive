@@ -151,7 +151,9 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
       );
       if (result.hasWriteAction) ctx.onWriteActionLatched?.();
       ctx.onRunCard?.(callId, result.card);
-      const stages = result.card?.stages.map((st) => {
+      const stages = result.card?.stages
+        .filter((st) => !st.isSuperseded)
+        .map((st) => {
         const verdict =
           st.auditVerdict ?? (st.auditPassed === true ? "pass" : st.auditPassed === false ? "fail" : st.stageStatus ?? null);
         const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;

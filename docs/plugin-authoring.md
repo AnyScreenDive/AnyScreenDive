@@ -113,11 +113,13 @@ To expose a generic "Add Device" form in Web Workbench, add `"instance-crud"` to
       "type": "string",
       "format": "secret",
       "title": "Password",
-      "x-envAlternative": "MY_PLUGIN_PASSWORD"
+      "x-envAlternative": "passwordEnv"
     }
   }
 }
 ```
+
+When using the env-var alternative, pass `"passwordEnv": "MY_PLUGIN_PASSWORD"` in the request body (never plaintext in hand-edited configs).
 
 Supported subset: top-level `type: "object"`, property types `"string"`, `"number"`, `"boolean"`, or `enum`, keywords `required`, `default`, `title`, and `format` restricted to `"hostname"`, `"uri"`, or `"secret"` (no nested objects or scripts).
 

@@ -137,7 +137,7 @@ class CrossStageLedger:
     def to_list(self) -> list[dict[str, Any]]:
         return [e.to_dict() for e in self.entries()]
 
-    def select_reference_frames(self, stage_index: int, *, max_frames: int = MAX_PRIOR_REF_FRAMES) -> list[tuple[str, ScreenFrame, str]]:
+    def select_reference_frames(self, stage_index: int, *, max_frames: int = MAX_PRIOR_REF_FRAMES, english: bool = False) -> list[tuple[str, ScreenFrame, str]]:
         if max_frames <= 0 or not (prior := self.entries_before(stage_index)):
             return []
         grouped: dict[str, tuple[int, list[str]]] = {}
@@ -155,12 +155,20 @@ class CrossStageLedger:
                     if (raw := cand.read_bytes()) and (dims := parse_jpeg_dimensions(raw)) is not None:
                         frame = ScreenFrame(jpeg_bytes=raw, width=dims[0], height=dims[1], seq=0, ts=time.time(), mime_type="image/jpeg", saved_path=fp)
             if frame is not None:
-                selected.append((fp, frame, f"REF_S{grouped[fp][0]:02d} (前序参考帧 · {', '.join(grouped[fp][1][:3])})"))
+                lbl = "prior ref" if english else "前序参考帧"
+                selected.append((fp, frame, f"REF_S{grouped[fp][0]:02d} ({lbl} · {', '.join(grouped[fp][1][:3])})"))
         selected.reverse()
         return selected
 
-    def format_prompt_block(self, stage_index: int, *, max_entries: int = 20) -> str:
+    def format_prompt_block(self, stage_index: int, *, max_entries: int = 20, english: bool = False) -> str:
         prior = self.entries_before(stage_index)[-max_entries:]
+        if english:
+            lines = [
+                "Prior CrossStageLedger entries (for exact cross-page ID/amount matching):",
+                *(f"- [S{e.stage_index:02d} · {e.source}{' · ' + e.frame_path if e.frame_path else ''}] {e.key} = {e.value}" for e in prior),
+            ] if prior else []
+            lines.append('Ledger hint: if this stage shows key order IDs, codes, amounts, balances, or limits needed later, include optional `"ledger_extracts": [{"key": "field_name", "value": "exact_value"}]` in JSON.')
+            return "\n" + "\n".join(lines)
         lines = [
             "前序跨页账本（CrossStageLedger，供跨页单号/金额/限额精确核对）：",
             *(f"- [S{e.stage_index:02d} · {e.source}{' · ' + e.frame_path if e.frame_path else ''}] {e.key} = {e.value}" for e in prior),
@@ -169,11 +177,13 @@ class CrossStageLedger:
         return "\n" + "\n".join(lines)
 
 
-def prepare_ledger_prompt_and_refs(ledger: CrossStageLedger | None, stage_index: int, *, max_ref_frames: int = MAX_PRIOR_REF_FRAMES) -> tuple[str, list[ScreenFrame], list[str]]:
+def prepare_ledger_prompt_and_refs(
+    ledger: CrossStageLedger | None, stage_index: int, *, max_ref_frames: int = MAX_PRIOR_REF_FRAMES, english: bool = False
+) -> tuple[str, list[ScreenFrame], list[str]]:
     if ledger is None:
         return "", [], []
-    refs = ledger.select_reference_frames(stage_index, max_frames=max_ref_frames)
-    return ledger.format_prompt_block(stage_index), [r[1] for r in refs], [r[2] for r in refs]
+    refs = ledger.select_reference_frames(stage_index, max_frames=max_ref_frames, english=english)
+    return ledger.format_prompt_block(stage_index, english=english), [r[1] for r in refs], [r[2] for r in refs]
 
 
 def collect_ledger_entries_from_run(run_summary: dict[str, Any] | None, audits_by_stage: dict[int, dict[str, Any]] | None = None) -> list[dict[str, Any]]:

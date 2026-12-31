@@ -1,4 +1,4 @@
-import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { type UnzipFileInfo, unzipSync } from "fflate";
@@ -37,11 +37,26 @@ function hasEncryptedEntry(zip: Uint8Array): boolean {
   return false;
 }
 
-function isSafeRelativeSymlink(entry: string, target: string): boolean {
-  if (!target || target.includes("\0") || target.startsWith("/") || target.startsWith("\\") || /^[A-Za-z]:/.test(target)) return false;
-  let depth = entry.split("/").slice(0, -1).filter((p) => p && p !== ".").length;
-  for (const c of target.split("/")) if (c && c !== "." && (depth += c === ".." ? -1 : 1) < 0) return false;
-  return true;
+async function assertSafeParents(root: string, target: string): Promise<boolean> {
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  const rel = path.relative(root, target);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cursor = root;
+  for (let i = 0; i < parts.length; i += 1) {
+    cursor = path.join(cursor, parts[i]!);
+    const info = await lstat(cursor).catch(() => null);
+    if (info?.isSymbolicLink()) return false;
+    if (i < parts.length - 1 && !info) {
+      await mkdir(cursor, { recursive: true });
+    }
+    if (info && !info.isSymbolicLink()) {
+      const resolved = await realpath(cursor).catch(() => null);
+      if (!resolved || (resolved !== root && !resolved.startsWith(prefix))) return false;
+    }
+  }
+  const parentReal = await realpath(path.dirname(target)).catch(() => null);
+  return Boolean(parentReal && (parentReal === root || parentReal.startsWith(prefix)));
 }
 
 const sizeErr = (bytes: number, limit: number) =>
@@ -55,7 +70,7 @@ export async function extractSkillZipSafe(req: SkillWorkerRequest): Promise<Skil
   if (hasEncryptedEntry(zip)) return { ok: false, error: "Skill 压缩包受密码保护，不支持安装加密压缩包" };
 
   let [entryCount, declared, preErr] = [0, 0, null as string | null];
-  const [symlinks, dirs] = [new Set<string>(), new Set<string>()];
+  const dirs = new Set<string>();
   try {
     unzipSync(zip, {
       filter(info: UnzipFileInfo) {
@@ -75,7 +90,10 @@ export async function extractSkillZipSafe(req: SkillWorkerRequest): Promise<Skil
           return false;
         }
         if (info.name.endsWith("/")) dirs.add(info.name);
-        else if (((info.attrs >>> 16) & 0o170000) === 0o120000) symlinks.add(info.name);
+        else if (((info.attrs >>> 16) & 0o170000) === 0o120000) {
+          preErr = "Symlinks are not allowed in skill archives";
+          return false;
+        }
         return false;
       },
     });
@@ -106,19 +124,21 @@ export async function extractSkillZipSafe(req: SkillWorkerRequest): Promise<Skil
   for (const dir of dirs) {
     const target = resolveEntry(dir, true);
     if (target === "") return { ok: false, error: `拒绝解压不安全的压缩包路径：${dir}` };
-    if (target) await mkdir(target, { recursive: true });
+    if (target && target !== root) {
+      if (!(await assertSafeParents(root, target))) {
+        return { ok: false, error: `拒绝解压不安全的压缩包路径：${dir}` };
+      }
+      await mkdir(target, { recursive: true });
+    }
   }
   for (const [entry, data] of Object.entries(unzipped)) {
     const target = resolveEntry(entry, false);
     if (target === "") return { ok: false, error: `拒绝解压不安全的压缩包路径：${entry}` };
     if (!target) continue;
-    await mkdir(path.dirname(target), { recursive: true });
-    if (symlinks.has(entry)) {
-      const linkTarget = Buffer.from(data).toString("utf8").trim();
-      if (process.platform !== "win32" && isSafeRelativeSymlink(entry, linkTarget)) await symlink(linkTarget, target).catch(() => {});
-    } else {
-      await writeFile(target, data);
+    if (!(await assertSafeParents(root, target))) {
+      return { ok: false, error: `拒绝解压不安全的压缩包路径：${entry}` };
     }
+    await writeFile(target, data);
   }
   return { ok: true, entryCount, uncompressedBytes: actualBytes };
 }

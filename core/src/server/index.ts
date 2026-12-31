@@ -27,9 +27,10 @@ import {
 import { detectRuntimes } from "../config/runtimes.ts";
 import { SettingsStore } from "../config/settings.ts";
 import { PluginRegistry } from "../plugins/registry.ts";
-import { createConsoleLogger, formatLoopbackHost, type CoreLogger } from "../shared/utils.ts";
+import { createConsoleLogger, formatLoopbackHost, isLoopbackHostname, type CoreLogger } from "../shared/utils.ts";
 import { createCoreApp, type CoreExtensionContext, type CoreExtensionHooks, type CoreStaticDirs } from "./app.ts";
 import { AuthCookieManager } from "./auth-cookie.ts";
+import { probeProcessStartToken } from "./child-registry.ts";
 import { acquireCoreLock } from "./instance-lock.ts";
 import { CoreRuntime } from "./runtime-wiring.ts";
 import { EventLoopMonitor, IdleWatchdog } from "./sleep-watchdog.ts";
@@ -38,6 +39,8 @@ import { CoreWsHub, type CustomWsUpgradeHandler } from "./ws-hub.ts";
 export interface StartCoreServerOptions {
   readonly port?: number;
   readonly bindHost?: string;
+  readonly allowInsecureRemoteBind?: boolean;
+  readonly secureCookie?: boolean;
   readonly token?: string;
   readonly channel?: BuildChannel;
   readonly paths?: CorePaths;
@@ -146,6 +149,20 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   const shouldWriteControl = options.writeAppControl ?? true;
   const shouldLock = options.acquireLock ?? shouldWriteControl;
   const logger = options.logger ?? createConsoleLogger("core");
+  const allowRemote =
+    options.allowInsecureRemoteBind === true ||
+    process.env.ANYSCREENDIVE_ALLOW_REMOTE_BIND === "1";
+  if (!isLoopbackHostname(bindHost)) {
+    if (!allowRemote) {
+      throw new Error(
+        `Refusing to bind Core to non-loopback host '${bindHost}'. ` +
+          "Set allowInsecureRemoteBind: true or ANYSCREENDIVE_ALLOW_REMOTE_BIND=1 behind a TLS reverse proxy.",
+      );
+    }
+    logger.warn(
+      `WARNING: Binding Core to non-loopback host '${bindHost}' exposes the control plane over the network; terminate TLS externally.`,
+    );
+  }
 
   await ensureCoreDirs(paths);
 
@@ -173,6 +190,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     bindHost,
     port: preferredPort,
     appName: identity.appName,
+    secureCookie: options.secureCookie,
     extraAllowedHosts: options.extraAllowedHosts,
     extraAllowedOrigins: options.extraAllowedOrigins,
   });
@@ -275,7 +293,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
       getCapabilities: () => runtime.getCapabilities(),
       getActiveTasks: () => runtime.getActiveTaskCount(),
       getActiveLeases: () => runtime.getActiveLeaseCount(),
-      getPiLoaded: () => false,
+      getPiLoaded: () => runtime.sessionRegistry.size > 0,
       isPluginsReady: () => pluginsReady,
       isShuttingDown: () => shuttingDown,
       onActivity: () => idleWatchdog.touchActivity(),
@@ -299,6 +317,8 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
   }
   authManager.setPort(boundPort);
 
+  const selfProbe = await probeProcessStartToken(process.pid);
+  const selfStartToken = selfProbe.status === "alive" ? selfProbe.startToken : undefined;
   const baseUrl = `http://${formatLoopbackHost(bindHost)}:${boundPort}`;
   let endpointInfo: CoreEndpointInfo = {
     pid: process.pid,
@@ -309,6 +329,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     version: coreVersion,
     coreVersion,
     coreBuild,
+    ...(selfStartToken ? { startToken: selfStartToken } : {}),
     startedAt: toIsoTimestampUtc(startedAtMs),
   };
 
@@ -355,7 +376,7 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
           server.closeIdleConnections?.();
         });
         if (shouldWriteControl) {
-          await removeAppControlIfOwned(paths.appControlFile, process.pid).catch(() => {});
+          await removeAppControlIfOwned(paths.appControlFile, process.pid, selfStartToken).catch(() => {});
         }
         if (lockHandle?.ok) {
           await lockHandle.handle.release().catch(() => {});
@@ -391,10 +412,11 @@ export async function runStandaloneDaemon(options: StartCoreServerOptions = {}):
   let pendingShutdown = false;
   let shutdownStarted = false;
 
+  const daemonLogger = options.logger ?? createConsoleLogger("core");
   const beginShutdown = (sig: NodeJS.Signals) => {
     if (shutdownStarted || !activeHandle) return;
     shutdownStarted = true;
-    console.log(`[core] Received ${sig}; initiating bounded 10s graceful shutdown`);
+    daemonLogger.info(`Received ${sig}; initiating bounded 10s graceful shutdown`);
     void activeHandle.stop().then(() => process.exit(0));
   };
 
@@ -409,7 +431,7 @@ export async function runStandaloneDaemon(options: StartCoreServerOptions = {}):
     if (activeHandle) {
       beginShutdown(sig);
     } else {
-      console.log(`[core] Received ${sig} during startup; will shut down gracefully once initialized`);
+      daemonLogger.info(`Received ${sig} during startup; will shut down gracefully once initialized`);
     }
   };
 
@@ -425,7 +447,7 @@ export async function runStandaloneDaemon(options: StartCoreServerOptions = {}):
     beginShutdown(firstSignal);
     return;
   }
-  console.log(`[core] AnyScreenDive Core listening on ${activeHandle.baseUrl} (pid=${process.pid})`);
+  daemonLogger.info(`AnyScreenDive Core listening on ${activeHandle.baseUrl} (pid=${process.pid})`);
 }
 
 function isDirectEntry(): boolean {

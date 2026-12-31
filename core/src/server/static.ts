@@ -1,13 +1,45 @@
+import { randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
+
+export type StaticSecurityMode = "default" | "untrusted" | "report";
 
 export interface StaticServeOptions {
   readonly immutable?: boolean;
   readonly directoryIndex?: string;
   readonly canonicalRoot?: string;
   readonly resolvedPath?: string;
+  readonly securityMode?: StaticSecurityMode;
+}
+
+const ATTACHMENT_EXTS = new Set([".html", ".htm", ".js", ".mjs", ".svg"]);
+const MAX_REPORT_HTML_NONCE_BYTES = 32 * 1024 * 1024;
+const UNTRUSTED_CSP = "sandbox; default-src 'none'";
+
+function injectReportScriptNonce(html: string, nonce: string): string {
+  let out = html.replace(
+    /<script\b([^>]*\bdata-asd-viewer=["']1["'][^>]*)>/gi,
+    (full, attrs: string) => (/\bnonce\s*=/i.test(attrs) ? full : `<script nonce="${nonce}"${attrs}>`),
+  );
+  out = out.replace(/<script\b([^>]*)>/gi, (full, attrs: string) => {
+    if (/\bnonce\s*=/i.test(attrs)) return full;
+    if (/\btype\s*=\s*["']application\/json["']/i.test(attrs)) return full;
+    return `<script nonce="${nonce}"${attrs}>`;
+  });
+  return out;
+}
+
+function buildSecurityHeaders(filePath: string, mode: StaticSecurityMode): Record<string, string> {
+  const headers: Record<string, string> = { "X-Content-Type-Options": "nosniff" };
+  if (mode === "untrusted" || mode === "report") {
+    headers["Content-Security-Policy"] = UNTRUSTED_CSP;
+    if (ATTACHMENT_EXTS.has(path.extname(filePath).toLowerCase())) {
+      headers["Content-Disposition"] = "attachment";
+    }
+  }
+  return headers;
 }
 
 const MIME_BY_EXT = new Map<string, string>([
@@ -108,15 +140,23 @@ export async function serveStaticFile(
   opts: StaticServeOptions = {},
 ): Promise<Response> {
   const method = req.method.toUpperCase();
+  const securityMode: StaticSecurityMode = opts.securityMode ?? "default";
   if (method !== "GET" && method !== "HEAD") {
-    return new Response("Method Not Allowed", { status: 405 });
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: { "X-Content-Type-Options": "nosniff" },
+    });
   }
 
   let target = opts.resolvedPath ?? resolveUnder(rootDir, relativePath);
-  if (!target) return new Response("Forbidden", { status: 403 });
+  if (!target) {
+    return new Response("Forbidden", { status: 403, headers: { "X-Content-Type-Options": "nosniff" } });
+  }
 
   const canonicalRoot = opts.canonicalRoot ?? (await realpath(rootDir).catch(() => null));
-  if (!canonicalRoot) return new Response("Not Found", { status: 404 });
+  if (!canonicalRoot) {
+    return new Response("Not Found", { status: 404, headers: { "X-Content-Type-Options": "nosniff" } });
+  }
 
   let realTarget = opts.resolvedPath && isContained(canonicalRoot, opts.resolvedPath) ? opts.resolvedPath : null;
   let fileStat = await statRegularFile(realTarget ?? target);
@@ -134,12 +174,41 @@ export async function serveStaticFile(
       realTarget = null;
     }
   }
-  if (!fileStat) return new Response("Not Found", { status: 404 });
+  if (!fileStat) {
+    return new Response("Not Found", { status: 404, headers: { "X-Content-Type-Options": "nosniff" } });
+  }
 
   realTarget ??= await safeRealPath(canonicalRoot, target);
-  if (!realTarget) return new Response("Forbidden", { status: 403 });
+  if (!realTarget) {
+    return new Response("Forbidden", { status: 403, headers: { "X-Content-Type-Options": "nosniff" } });
+  }
 
   const mime = mimeTypeForPath(target);
+  const isReportHtml =
+    securityMode === "report" &&
+    path.basename(target).toLowerCase() === "report.html" &&
+    fileStat.size <= MAX_REPORT_HTML_NONCE_BYTES;
+  if (isReportHtml) {
+    const rawHtml = await readFile(realTarget, "utf8");
+    const nonce = randomBytes(16).toString("base64");
+    const body = injectReportScriptNonce(rawHtml, nonce);
+    const bytes = Buffer.byteLength(body, "utf8");
+    return new Response(method === "HEAD" ? null : body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": String(bytes),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy":
+          `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; ` +
+          "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' blob:; " +
+          "base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+      },
+    });
+  }
+
+  const secHeaders = buildSecurityHeaders(target, securityMode);
   const cacheControl =
     opts.immutable && !mime.startsWith("text/html") ? "public, max-age=31536000, immutable" : "no-cache";
   const rawEtag = etagFor(fileStat.size, fileStat.mtimeMs, null);
@@ -154,6 +223,7 @@ export async function serveStaticFile(
       return new Response(null, {
         status: 416,
         headers: {
+          ...secHeaders,
           "Accept-Ranges": "bytes",
           "Content-Range": `bytes */${fileStat.size}`,
           ETag: rawEtag,
@@ -164,6 +234,7 @@ export async function serveStaticFile(
       return new Response(streamBody(realTarget, range), {
         status: 206,
         headers: {
+          ...secHeaders,
           "Content-Type": mime,
           "Content-Length": String(range.end - range.start + 1),
           "Accept-Ranges": "bytes",
@@ -196,6 +267,7 @@ export async function serveStaticFile(
 
   const etag = etagFor(serveStat.size, serveStat.mtimeMs, encoding);
   const headers: Record<string, string> = {
+    ...secHeaders,
     "Content-Type": mime,
     "Content-Length": String(serveStat.size),
     "Cache-Control": cacheControl,

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { access, mkdir, readFile, rm } from "node:fs/promises";
+import { access, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -17,7 +17,7 @@ import PQueue from "p-queue";
 import pRetry, { AbortError } from "p-retry";
 import writeFileAtomic from "write-file-atomic";
 import { type AdbClient, findBinaryOnPath } from "./adb.ts";
-import { isAbortError, toErrorMessage } from "./errors.ts";
+import { isAbortError, raceCallerAbort, throwIfAborted, toAbortError, toErrorMessage } from "./errors.ts";
 import {
   ScrcpyStreamNormalizer,
   androidDigitKeycode,
@@ -88,15 +88,33 @@ async function detectSystemScrcpyVersion(): Promise<string | null> {
  * 3. Version-matched system `scrcpy` share path (macOS / Linux / Windows)
  * 4. One-time atomic download from `Genymobile/scrcpy` releases (unless disabled)
  */
+export async function isTrustedScrcpyJarFile(filePath: string, expectedSha256?: string): Promise<boolean> {
+  const st = await stat(filePath).catch(() => null);
+  if (!st || !st.isFile()) return false;
+  if (process.platform !== "win32") {
+    if ((st.mode & 0o022) !== 0) return false;
+    const uid = process.getuid?.();
+    if (uid !== undefined && st.uid !== uid && st.uid !== 0) return false;
+  }
+  const bytes = await readFile(filePath).catch(() => null);
+  return bytes !== null && isValidScrcpyJar(bytes, expectedSha256);
+}
+
 export async function resolveScrcpyServer(opts: {
   dataDir: string;
   logger: PluginLogger;
   signal?: AbortSignal;
 }): Promise<ScrcpyServerInfo> {
   const version = process.env.SCRCPY_SERVER_VERSION?.trim() || DEFAULT_SCRCPY_SERVER_VERSION;
-  const expectedSha256 =
-    process.env.SCRCPY_SERVER_SHA256?.trim() ||
-    (version === DEFAULT_SCRCPY_SERVER_VERSION ? DEFAULT_SCRCPY_SERVER_SHA256 : undefined);
+  const envSha256 = process.env.SCRCPY_SERVER_SHA256?.trim() || undefined;
+  const expectedSha256 = envSha256 ?? (version === DEFAULT_SCRCPY_SERVER_VERSION ? DEFAULT_SCRCPY_SERVER_SHA256 : undefined);
+  if (version !== DEFAULT_SCRCPY_SERVER_VERSION && !expectedSha256) {
+    throw new OspPluginError({
+      status: 500,
+      errorCode: "SCRCPY_SERVER_SHA256_REQUIRED",
+      message: `SCRCPY_SERVER_SHA256 is required when SCRCPY_SERVER_VERSION is overridden (${version}).`,
+    });
+  }
   const compatMajor = DEFAULT_SCRCPY_SERVER_VERSION.split(".")[0]!;
   const compatMinor = DEFAULT_SCRCPY_SERVER_VERSION.split(".").slice(0, 2).join(".");
   if (!version.startsWith(`${compatMajor}.`)) {
@@ -121,7 +139,7 @@ export async function resolveScrcpyServer(opts: {
       });
     }
     const explicitBytes = await readFile(explicit).catch(() => null);
-    if (!explicitBytes || !isValidScrcpyJar(explicitBytes)) {
+    if (!explicitBytes || !isValidScrcpyJar(explicitBytes, envSha256)) {
       throw new OspPluginError({
         status: 503,
         errorCode: "SCRCPY_SERVER_INVALID",
@@ -152,8 +170,11 @@ export async function resolveScrcpyServer(opts: {
     } else {
       shareCandidates.push("/usr/share/scrcpy/scrcpy-server", "/usr/local/share/scrcpy/scrcpy-server");
     }
+    const candidateSha = installedVersion === version ? expectedSha256 : envSha256;
     for (const candidate of shareCandidates) {
-      if (await fileExists(candidate)) return { path: candidate, version: installedVersion };
+      if (!(await fileExists(candidate))) continue;
+      if (await isTrustedScrcpyJarFile(candidate, candidateSha)) return { path: candidate, version: installedVersion };
+      opts.logger.warn(`Skipping untrusted or invalid system scrcpy-server candidate: ${candidate}`);
     }
   }
 
@@ -226,12 +247,29 @@ interface ActiveTransport {
   readonly serializer: ScrcpyControlMessageSerializer;
 }
 
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    const err = signal.reason instanceof Error ? signal.reason : new Error("Operation aborted");
-    err.name = "AbortError";
-    throw err;
-  }
+function waitSocketConnect(socket: net.Socket, signal: AbortSignal, timeoutMs = 1_500): Promise<void> {
+  if (!socket.connecting && !socket.destroyed) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const done = (err?: Error) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      socket.off("connect", onConnect);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onConnect = () => done();
+    const onError = (err: Error) => done(err);
+    const onClose = () => done(new Error("control socket closed before connect"));
+    const onAbort = () => done(toAbortError(signal.reason));
+    const timer = setTimeout(() => done(new Error("control socket connect timeout")), timeoutMs);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+    socket.once("connect", onConnect);
+    socket.once("error", onError);
+    socket.once("close", onClose);
+  });
 }
 
 function destroySocket(socket: net.Socket): void {
@@ -295,12 +333,14 @@ export class ScrcpyDeviceSession {
   private readonly disconnectListeners = new Set<DisconnectListener>();
 
   private active: ActiveTransport | null = null;
+  private bootController: AbortController | null = null;
   private startPromise: Promise<void> | null = null;
   private readyWaiters = new Set<{ resolve: () => void; reject: (err: Error) => void }>();
   private contact: TouchContactState = { phase: "idle", generation: 0 };
   private latestSession: OspVideoPacket | null = null;
   private latestConfig: OspVideoPacket | null = null;
   private latestKeyframe: OspVideoPacket | null = null;
+  private hasDeltaSinceKeyframe = false;
   private targetGeneration = 1;
   private disposed = false;
 
@@ -366,11 +406,15 @@ export class ScrcpyDeviceSession {
     };
   }
 
+  get needsKeyframeForSync(): boolean {
+    return this.hasDeltaSinceKeyframe;
+  }
+
   getInitialSyncPackets(): OspVideoPacket[] {
     const out: OspVideoPacket[] = [];
     if (this.latestSession) out.push(this.latestSession);
     if (this.latestConfig) out.push(this.latestConfig);
-    if (this.latestKeyframe) out.push(this.latestKeyframe);
+    if (this.latestKeyframe && !this.hasDeltaSinceKeyframe) out.push(this.latestKeyframe);
     return out;
   }
 
@@ -380,13 +424,15 @@ export class ScrcpyDeviceSession {
     }
     if (this.isReady) return Promise.resolve();
     if (!this.startPromise) {
-      this.startPromise = this.lifecycleQueue
-        .add(() => this.boot(signal))
+      const shared = this.lifecycleQueue
+        .add(() => this.boot())
         .finally(() => {
           this.startPromise = null;
         });
+      void shared.catch(() => {});
+      this.startPromise = shared;
     }
-    return this.startPromise;
+    return raceCallerAbort(this.startPromise, signal);
   }
 
   async waitReady(timeoutMs = READY_WAIT_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
@@ -448,13 +494,15 @@ export class ScrcpyDeviceSession {
   async restart(): Promise<void> {
     if (this.disposed) return;
     await this.lifecycleQueue.add(async () => {
+      const wasActive = this.active !== null;
       await this.teardownActive();
-      if (!this.disposed) await this.boot();
+      if (!this.disposed && (wasActive || this.subscriberCount > 0)) await this.boot();
     });
   }
 
   async stop(): Promise<void> {
     this.disposed = true;
+    this.bootController?.abort();
     const stopErr = new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: `Session stopped for ${this.serial}` });
     for (const waiter of [...this.readyWaiters]) waiter.reject(stopErr);
     this.inputQueue.clear();
@@ -507,16 +555,19 @@ export class ScrcpyDeviceSession {
     };
   }
 
-  private async boot(signal?: AbortSignal): Promise<void> {
+  private async boot(): Promise<void> {
     if (this.disposed || this.isReady) return;
     this.normalizer.reset();
     this.latestSession = this.latestConfig = this.latestKeyframe = null;
+    this.hasDeltaSinceKeyframe = false;
     this.contact = { phase: "idle", generation: this.contact.generation + 1 };
 
     const stack = new AsyncDisposableStack();
     const controller = new AbortController();
-    const combinedSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    this.bootController = controller;
+    const combinedSignal = controller.signal;
     stack.defer(() => {
+      if (this.bootController === controller) this.bootController = null;
       controller.abort();
     });
 
@@ -614,6 +665,14 @@ export class ScrcpyDeviceSession {
           const controlSocket = net.createConnection({ host: "127.0.0.1", port });
           controlSocket.setNoDelay(true);
           controlSocket.on("error", () => {});
+          controlSocket.resume();
+          try {
+            await waitSocketConnect(controlSocket, combinedSignal);
+          } catch (err) {
+            destroySocket(controlSocket);
+            destroySocket(attempt.socket);
+            throw err;
+          }
           return { videoSocket: attempt.socket, controlSocket, initialBytes: attempt.remainder };
         },
         {
@@ -725,6 +784,9 @@ export class ScrcpyDeviceSession {
         this.latestConfig = pkt;
       } else if (pkt.kind === "keyframe") {
         this.latestKeyframe = pkt;
+        this.hasDeltaSinceKeyframe = false;
+      } else if (pkt.kind === "delta") {
+        this.hasDeltaSinceKeyframe = true;
       }
       for (const listener of this.packetListeners) listener(pkt);
     }
@@ -847,6 +909,12 @@ export class ScrcpyDeviceSession {
         await delay(ms, undefined, { signal });
         return;
       }
+      case "resize":
+        throw new OspPluginError({
+          status: 400,
+          errorCode: CORE_ERROR_CODES.BAD_REQUEST,
+          message: `Device ${this.serial} does not support resize`,
+        });
     }
   }
 

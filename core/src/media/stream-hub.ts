@@ -39,6 +39,15 @@ interface ActiveDeviceChannel {
 
 const UPSTREAM_IDLE_GRACE_MS = 2_000;
 const BUFFER_CHECK_INTERVAL_MS = 250;
+const VIEWER_HARD_LIMIT_BYTES = 16 * 1024 * 1024;
+
+function safeCloseSocket(sock: StreamViewerSocket, code?: number, reason?: string): void {
+  try {
+    sock.close(code, reason);
+  } catch {
+    // Ignore errors from already-broken viewer sockets.
+  }
+}
 
 export function makeDeviceKey(pluginId: string, deviceId: string): string {
   return `${pluginId}:${deviceId}`;
@@ -79,12 +88,80 @@ export class DeviceStreamHub {
     return channel;
   }
 
+  private scheduleIdleTeardownIfEmpty(channel: ActiveDeviceChannel): void {
+    if (channel.viewerSockets.size > 0) return;
+    if (channel.bufferTimer) {
+      clearInterval(channel.bufferTimer);
+      channel.bufferTimer = null;
+    }
+    if (!channel.graceTimer && this.channels.get(channel.key) === channel) {
+      channel.graceTimer = setTimeout(() => {
+        channel.graceTimer = null;
+        if (channel.viewerSockets.size === 0) {
+          void this.teardownChannel(channel.key);
+        }
+      }, UPSTREAM_IDLE_GRACE_MS);
+      channel.graceTimer.unref?.();
+    }
+  }
+
+  private evictViewer(
+    channel: ActiveDeviceChannel,
+    viewerId: string,
+    closeCode?: number,
+    closeReason?: string,
+  ): void {
+    const sock = channel.viewerSockets.get(viewerId);
+    if (!sock) return;
+    channel.viewerSockets.delete(viewerId);
+    channel.state = reduceStreamHubState(channel.state, {
+      type: "viewer_left",
+      viewerId,
+    }).nextState;
+    if (closeCode !== undefined) {
+      safeCloseSocket(sock, closeCode, closeReason);
+    }
+    this.scheduleIdleTeardownIfEmpty(channel);
+  }
+
+  private sendBinaryToViewer(channel: ActiveDeviceChannel, viewerId: string, packet: Uint8Array): void {
+    const sock = channel.viewerSockets.get(viewerId);
+    if (!sock) return;
+    if (sock.bufferedAmount > VIEWER_HARD_LIMIT_BYTES) {
+      this.evictViewer(channel, viewerId, 1009, "Viewer backpressure exceeded 16 MiB");
+      return;
+    }
+    try {
+      sock.sendBinary(packet);
+    } catch {
+      this.evictViewer(channel, viewerId, 1011, "Viewer send failed");
+    }
+  }
+
+  private sendJsonToViewer(
+    channel: ActiveDeviceChannel,
+    viewerId: string,
+    message: Record<string, unknown>,
+  ): void {
+    const sock = channel.viewerSockets.get(viewerId);
+    if (!sock) return;
+    if (sock.bufferedAmount > VIEWER_HARD_LIMIT_BYTES) {
+      this.evictViewer(channel, viewerId, 1009, "Viewer backpressure exceeded 16 MiB");
+      return;
+    }
+    try {
+      sock.sendJson(message);
+    } catch {
+      this.evictViewer(channel, viewerId, 1011, "Viewer send failed");
+    }
+  }
+
   private applyEffects(channel: ActiveDeviceChannel, effects: readonly StreamHubEffect[]): void {
     for (const eff of effects) {
       if (eff.type === "send") {
-        channel.viewerSockets.get(eff.viewerId)?.sendBinary(eff.packet);
+        this.sendBinaryToViewer(channel, eff.viewerId, eff.packet);
       } else if (eff.type === "request_keyframe") {
-        void channel.upstream?.requestKeyframe?.();
+        void Promise.resolve(channel.upstream?.requestKeyframe?.()).catch(() => {});
       }
     }
   }
@@ -93,7 +170,11 @@ export class DeviceStreamHub {
     if (channel.bufferTimer) return;
     channel.bufferTimer = setInterval(() => {
       const nowMs = Date.now();
-      for (const [viewerId, sock] of channel.viewerSockets) {
+      for (const [viewerId, sock] of [...channel.viewerSockets.entries()]) {
+        if (sock.bufferedAmount > VIEWER_HARD_LIMIT_BYTES) {
+          this.evictViewer(channel, viewerId, 1009, "Viewer backpressure exceeded 16 MiB");
+          continue;
+        }
         const { nextState, effects } = reduceStreamHubState(channel.state, {
           type: "viewer_buffer",
           viewerId,
@@ -147,16 +228,20 @@ export class DeviceStreamHub {
           currentUrl: typeof message.currentUrl === "string" ? message.currentUrl : undefined,
         };
       }
-      for (const sock of channel.viewerSockets.values()) {
-        sock.sendJson(message);
+      for (const viewerId of [...channel.viewerSockets.keys()]) {
+        this.sendJsonToViewer(channel, viewerId, message);
       }
     };
 
     const handleClose = (code?: number, reason?: string) => {
       channel.upstream = null;
-      for (const sock of channel.viewerSockets.values()) {
-        sock.close(code ?? 1011, reason ?? "upstream closed");
+      const socks = [...channel.viewerSockets.values()];
+      channel.viewerSockets.clear();
+      channel.state = reduceStreamHubState(channel.state, { type: "upstream_reset" }).nextState;
+      for (const sock of socks) {
+        safeCloseSocket(sock, code ?? 1011, reason ?? "upstream closed");
       }
+      this.scheduleIdleTeardownIfEmpty(channel);
     };
 
     try {
@@ -232,11 +317,12 @@ export class DeviceStreamHub {
       viewerId,
       bufferedAmount: socket.bufferedAmount,
       nowMs: Date.now(),
+      hasUpstream: channel.upstream !== null,
     });
     channel.state = nextState;
     this.applyEffects(channel, effects);
     if (channel.lastGeneration) {
-      socket.sendJson({ type: "generation", ...channel.lastGeneration });
+      this.sendJsonToViewer(channel, viewerId, { type: "generation", ...channel.lastGeneration });
     }
 
     try {
@@ -266,25 +352,7 @@ export class DeviceStreamHub {
     return async () => {
       if (detached) return;
       detached = true;
-      channel.viewerSockets.delete(viewerId);
-      const { nextState: afterLeave } = reduceStreamHubState(channel.state, {
-        type: "viewer_left",
-        viewerId,
-      });
-      channel.state = afterLeave;
-      if (channel.viewerSockets.size === 0) {
-        if (channel.bufferTimer) {
-          clearInterval(channel.bufferTimer);
-          channel.bufferTimer = null;
-        }
-        channel.graceTimer = setTimeout(() => {
-          channel.graceTimer = null;
-          if (channel.viewerSockets.size === 0) {
-            void this.teardownChannel(channel.key);
-          }
-        }, UPSTREAM_IDLE_GRACE_MS);
-        channel.graceTimer.unref?.();
-      }
+      this.evictViewer(channel, viewerId);
     };
   }
 
@@ -354,8 +422,8 @@ export class DeviceStreamHub {
   broadcastJson(pluginId: PluginId, deviceId: DeviceId, message: Record<string, unknown>): void {
     const channel = this.channels.get(makeDeviceKey(pluginId, deviceId));
     if (!channel) return;
-    for (const sock of channel.viewerSockets.values()) {
-      sock.sendJson(message);
+    for (const viewerId of [...channel.viewerSockets.keys()]) {
+      this.sendJsonToViewer(channel, viewerId, message);
     }
   }
 
@@ -385,7 +453,7 @@ export class DeviceStreamHub {
     const channel = this.channels.get(key);
     if (!channel) return;
     for (const sock of channel.viewerSockets.values()) {
-      sock.close(1000, "device evicted");
+      safeCloseSocket(sock, 1000, "device evicted");
     }
     channel.viewerSockets.clear();
     await this.teardownChannel(key);

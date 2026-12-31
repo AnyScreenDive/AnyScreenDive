@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import re
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -96,11 +98,12 @@ class SessionConfig:
     target_package: str = ""
     app_mode: str = "auto"
     run_id: str = ""
-    runs_dir: str = "/tmp/skydive_runs"
+    runs_dir: str = field(default_factory=lambda: str(Path(tempfile.gettempdir()) / "anyscreendive-skydive-runs"))
     max_wall_sec: int = 120
     max_steps_per_stage: int = DEFAULT_MAX_STEPS_PER_TASK
     reflect_mode: str = "on_trouble"
     dialect: str = "deepseek"
+    provider: str = ""
     base_url: str | None = None
     api_key: str | None = None
     model: str | None = None
@@ -120,7 +123,7 @@ class SessionConfig:
     pre_open_app: bool = True
     capture_failure_forensics: bool = True
     max_replans: int = 2
-    chunk_steps: bool = False
+    chunk_steps: bool = True
     skip_setup_tools: frozenset[str] = field(default_factory=frozenset)
     has_write_action: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
@@ -223,8 +226,17 @@ async def _safe_shutdown(coros: list[Any], timeout_s: float = DEFAULT_SHUTDOWN_T
         await asyncio.gather(*(_one(c) for c in coros if c is not None), return_exceptions=True)
 
 
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
 def make_run_dir(runs_dir: str | Path, run_id: str) -> Path:
-    d = Path(runs_dir) / run_id
+    rid = str(run_id or "").strip()
+    if not rid or rid in (".", "..") or "/" in rid or "\\" in rid or "\x00" in rid or not _SAFE_RUN_ID_RE.match(rid):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    root = Path(runs_dir).resolve()
+    d = (root / rid).resolve()
+    if not d.is_relative_to(root) or d == root:
+        raise ValueError(f"run_id escapes runs_dir: {run_id!r}")
     d.mkdir(parents=True, exist_ok=True)
     return d
 

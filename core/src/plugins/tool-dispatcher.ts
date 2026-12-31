@@ -1,6 +1,7 @@
 import {
   OSP_TIMEOUTS_MS,
   type DeviceId,
+  type OspCallOptions,
   type ToolCallRequest,
   type ToolCallResponse,
   type ToolSpec,
@@ -15,6 +16,7 @@ export interface DispatchToolCallOptions {
   req: ToolCallRequest;
   spec?: Pick<ToolSpec, "timeoutMs" | "readOnly" | "idempotent">;
   signal?: AbortSignal;
+  onProgress?: OspCallOptions["onProgress"];
 }
 
 /**
@@ -31,6 +33,7 @@ export class ToolDispatcher {
     return opts.port.callTool(opts.deviceId, opts.toolkitId, opts.toolName, opts.req, {
       signal: opts.signal,
       timeoutMs: this.resolveTimeoutMs(opts.spec),
+      onProgress: opts.onProgress,
     });
   }
 

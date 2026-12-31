@@ -39,19 +39,34 @@ export async function runPluginsCommand(args: string[], ctx: CliContext): Promis
         name: { type: "string" },
         "base-url": { type: "string" },
         token: { type: "string" },
+        "token-env": { type: "string" },
+        "token-stdin": { type: "boolean", default: false },
         "skills-dir": { type: "string" },
         "ttl-seconds": { type: "string" },
         json: { type: "boolean", default: false },
       },
     });
     const asJson = Boolean(parsed.values.json);
+    let token = parsed.values.token;
+    if (!token && parsed.values["token-env"]) {
+      const envName = parsed.values["token-env"].trim();
+      token = ctx.env[envName]?.trim() || undefined;
+      if (!token) {
+        throw new CliExitError(EXIT_USAGE, `Environment variable '${envName}' is unset or empty.`);
+      }
+    } else if (!token && parsed.values["token-stdin"]) {
+      token = (await ctx.readStdin()).trim() || undefined;
+      if (!token) {
+        throw new CliExitError(EXIT_USAGE, "No token received on stdin.");
+      }
+    }
     const ttlSeconds = parsed.values["ttl-seconds"] ? Number(parsed.values["ttl-seconds"]) : undefined;
     const candidate = {
       ospVersion: "1",
       id: parsed.values.id?.trim(),
       name: parsed.values.name?.trim(),
       baseUrl: parsed.values["base-url"]?.trim(),
-      ...(parsed.values.token ? { token: parsed.values.token } : {}),
+      ...(token ? { token } : {}),
       ...(parsed.values["skills-dir"] ? { skillsDir: parsed.values["skills-dir"] } : {}),
       ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
     };

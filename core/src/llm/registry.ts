@@ -1,4 +1,5 @@
 import type { LlmEndpointConfig, LlmProviderKind } from "@anyscreendive/protocol";
+import { isLinkLocalOrMetadataIp } from "../shared/utils.ts";
 
 export interface ResolvedLlmEndpoint {
   readonly provider: LlmProviderKind;
@@ -10,8 +11,24 @@ export interface ResolvedLlmEndpoint {
   readonly headers: Record<string, string>;
 }
 
-function trimTrailingSlash(url: string): string {
-  return url.replace(/\/+$/, "");
+function normalizeBaseUrl(rawUrl: string, provider: LlmProviderKind): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid LLM baseUrl: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported LLM baseUrl protocol '${parsed.protocol}'; expected http: or https:`);
+  }
+  if (isLinkLocalOrMetadataIp(parsed.hostname)) {
+    throw new Error(`Refusing link-local/metadata LLM host '${parsed.hostname}'`);
+  }
+  let normalized = parsed.toString().replace(/\/+$/, "");
+  if (provider === "ollama" && (parsed.pathname === "" || parsed.pathname === "/")) {
+    normalized = `${parsed.origin}/v1`;
+  }
+  return normalized;
 }
 
 /**
@@ -23,10 +40,16 @@ export function resolveLlmEndpoint(
   config: LlmEndpointConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedLlmEndpoint {
-  const baseUrl = trimTrailingSlash(config.baseUrl);
+  const baseUrl = normalizeBaseUrl(config.baseUrl, config.provider);
   const envKey = config.apiKeyEnv ? env[config.apiKeyEnv]?.trim() : undefined;
   const apiKey = config.apiKey?.trim() || envKey || null;
   const statefulKvCache = Boolean(config.statefulKvCache);
+  const customHeaders: Record<string, string> = {};
+  if (config.headers) {
+    for (const [k, v] of Object.entries(config.headers)) {
+      if (k.trim() && typeof v === "string") customHeaders[k.trim()] = v;
+    }
+  }
 
   if (config.provider === "anthropic") {
     const endpointUrl = baseUrl.endsWith("/messages")
@@ -35,6 +58,7 @@ export function resolveLlmEndpoint(
         ? `${baseUrl}/messages`
         : `${baseUrl}/v1/messages`;
     const headers: Record<string, string> = {
+      ...customHeaders,
       "Content-Type": "application/json",
       "anthropic-version": "2023-06-01",
       ...(apiKey ? { "x-api-key": apiKey } : {}),
@@ -54,6 +78,7 @@ export function resolveLlmEndpoint(
     ? baseUrl
     : `${baseUrl}/chat/completions`;
   const headers: Record<string, string> = {
+    ...customHeaders,
     "Content-Type": "application/json",
     ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
   };

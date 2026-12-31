@@ -2,7 +2,8 @@
 
 export const MAX_OUTPUT_PREVIEW_BYTES = 4096;
 export const MAX_TOOL_DATA_BYTES = 16_384;
-export const MAX_SKYDIVE_SUMMARY_BYTES = 8192;
+export const MAX_SKYDIVE_SUMMARY_BYTES = 4000;
+const MAX_LEDGER_SUMMARY_ENTRIES = 16;
 export const SKYDIVE_SUMMARY_NOTE =
   "All stage verdicts, observed evidence, and cross-stage ledger entries are included above and shown in the RunCard. Do NOT run bash (ls/cat/find/python) on runDirectoryPath or digest.txt; if an extra frame is ever needed on a failed/inconclusive stage, use the read tool directly.";
 export const DEFAULT_TRIM_HEAD_LINES = 30;
@@ -42,17 +43,42 @@ function posInt(value: unknown): number | null {
   return Number.isFinite(n) && n >= 1 ? Math.round(n) : null;
 }
 
+function slicePrefixSafe(str: string, maxUnits: number): string {
+  if (maxUnits <= 0 || str.length === 0) return "";
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  const prev = str.charCodeAt(end - 1);
+  if (prev >= 0xd800 && prev <= 0xdbff) end -= 1;
+  return str.slice(0, end);
+}
+
+function sliceSuffixSafe(str: string, maxUnits: number): string {
+  if (maxUnits <= 0 || str.length === 0) return "";
+  if (str.length <= maxUnits) return str;
+  let start = str.length - maxUnits;
+  const first = str.charCodeAt(start);
+  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
+  return str.slice(start);
+}
+
 function capText(value: unknown, max: number): string {
   const s = String(value ?? "").trim();
-  return !s ? "" : s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
+  return !s ? "" : s.length <= max ? s : `${slicePrefixSafe(s, Math.max(1, max - 1))}…`;
 }
 
 export function truncateUtf8(text: unknown, maxBytes = MAX_OUTPUT_PREVIEW_BYTES): string {
   if (typeof text !== "string") return "";
+  if (maxBytes <= 0) return "";
   const buf = Buffer.from(text, "utf8");
   if (buf.length <= maxBytes) return text;
   const suffix = "\n…(truncated)";
-  let end = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  if (maxBytes <= suffixBytes) {
+    let end = maxBytes;
+    while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+    return buf.subarray(0, end).toString("utf8");
+  }
+  let end = maxBytes - suffixBytes;
   while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
   return buf.subarray(0, end).toString("utf8") + suffix;
 }
@@ -72,7 +98,7 @@ function takeBudget(lines: string[], maxChars: number, fromEnd: boolean): string
       used += need;
     } else {
       if (!kept.length) {
-        kept.push(fromEnd ? line.slice(-Math.max(1, maxChars)) : line.slice(0, Math.max(1, maxChars)));
+        kept.push(fromEnd ? sliceSuffixSafe(line, Math.max(1, maxChars)) : slicePrefixSafe(line, Math.max(1, maxChars)));
       }
       break;
     }
@@ -121,10 +147,12 @@ export function trimNoisyCliOutput(
     return { text: `${h}${mark(trimmedLines, trimmedChars)}${t}`, trimmed: true, trimmedLines, trimmedChars, toolLabel };
   }
   const half = Math.max(100, Math.floor(maxC * 0.45));
-  const omitted = norm.slice(half, Math.max(half, norm.length - half));
+  const head = slicePrefixSafe(norm, half);
+  const tail = sliceSuffixSafe(norm, half);
+  const omitted = norm.slice(head.length, Math.max(head.length, norm.length - tail.length));
   const trimmedLines = (omitted.match(/\n/g) || []).length;
   return {
-    text: `${norm.slice(0, half)}${mark(trimmedLines, omitted.length)}${norm.slice(-half)}`,
+    text: `${head}${mark(trimmedLines, omitted.length)}${tail}`,
     trimmed: true,
     trimmedLines,
     trimmedChars: omitted.length,
@@ -264,11 +292,23 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
   const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total})`;
   const render = (body: Record<string, unknown>) => `${header}\n${JSON.stringify(body)}\n${SKYDIVE_SUMMARY_NOTE}`;
 
-  const compact = render(payload);
+  const cappedLedger = Array.isArray(payload.ledger)
+    ? payload.ledger.slice(0, MAX_LEDGER_SUMMARY_ENTRIES).map((raw) => {
+        const rec = asRec(raw);
+        if (!rec) return raw;
+        return {
+          ...rec,
+          ...(typeof rec.key === "string" ? { key: capText(rec.key, 64) } : {}),
+          ...(typeof rec.value === "string" ? { value: capText(rec.value, 120) } : {}),
+        };
+      })
+    : undefined;
+  const boundedPayload = cappedLedger ? { ...payload, ledger: cappedLedger } : payload;
+  const compact = render(boundedPayload);
   if (Buffer.byteLength(compact, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES) return compact;
 
-  const workingStages = Array.isArray(payload.stages)
-    ? payload.stages.map((raw) => {
+  const workingStages = Array.isArray(boundedPayload.stages)
+    ? boundedPayload.stages.map((raw) => {
         const rec = asRec(raw);
         if (!rec) return null;
         const copy: Record<string, unknown> = { ...rec };
@@ -280,21 +320,21 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
     : undefined;
 
   const body: Record<string, unknown> = {
-    ok: Boolean(payload.ok),
+    ok: Boolean(boundedPayload.ok),
     status,
     outcome,
-    runId: payload.runId,
+    runId: boundedPayload.runId,
     stagesPassed: passed,
     totalStages: total,
-    hasWriteAction: Boolean(payload.hasWriteAction),
-    inconclusiveCount: payload.inconclusiveCount ?? 0,
-    wallSec: payload.wallSec ?? 0,
-    runDirectoryPath: payload.runDirectoryPath,
-    ...(payload.hasVideo !== undefined ? { hasVideo: Boolean(payload.hasVideo) } : {}),
-    ...(payload.errorCode ? { errorCode: payload.errorCode } : {}),
-    ...(typeof payload.error === "string" ? { error: capText(payload.error, 400) } : {}),
+    hasWriteAction: Boolean(boundedPayload.hasWriteAction),
+    inconclusiveCount: boundedPayload.inconclusiveCount ?? 0,
+    wallSec: boundedPayload.wallSec ?? 0,
+    runDirectoryPath: boundedPayload.runDirectoryPath,
+    ...(boundedPayload.hasVideo !== undefined ? { hasVideo: Boolean(boundedPayload.hasVideo) } : {}),
+    ...(boundedPayload.errorCode ? { errorCode: boundedPayload.errorCode } : {}),
+    ...(typeof boundedPayload.error === "string" ? { error: capText(boundedPayload.error, 400) } : {}),
     ...(workingStages?.length ? { stages: workingStages } : {}),
-    ...(Array.isArray(payload.ledger) && payload.ledger.length ? { ledger: payload.ledger } : {}),
+    ...(cappedLedger?.length ? { ledger: cappedLedger } : {}),
   };
 
   let out = render(body);
@@ -341,7 +381,7 @@ export function formatSkydiveResultSummary(payload: Record<string, unknown>): st
     else if (typeof payload.error === "string") body.error = capText(payload.error, limit);
     out = render(body);
   }
-  return out;
+  return truncateUtf8(out, MAX_SKYDIVE_SUMMARY_BYTES);
 }
 
 export interface BridgedToolReplyContent {

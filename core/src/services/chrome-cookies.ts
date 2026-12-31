@@ -114,6 +114,8 @@ const errRep = (code: ChromeCookieImportErrorCode, message: string, totalRows = 
   error: { code, message } as { code: ChromeCookieImportErrorCode; message: string } | null,
 });
 
+const PROFILE_DIR_RE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/;
+
 export class ChromeCookieImporter {
   private readonly opts: {
     keyProvider?: {
@@ -126,7 +128,16 @@ export class ChromeCookieImporter {
   constructor(opts: ChromeCookieImporter["opts"] = {}) { this.opts = opts; }
 
   async extractCookies(p: { chromeUserDataRoot: string; profileDirectory: string; retries?: number; retryDelayMs?: number }) {
-    const base = path.join(p.chromeUserDataRoot, p.profileDirectory);
+    const profileDir = p.profileDirectory.trim();
+    if (!PROFILE_DIR_RE.test(profileDir) || profileDir.includes("..") || profileDir.includes("/") || profileDir.includes("\\")) {
+      return errRep("COOKIES_DB_NOT_FOUND", `无效的 Chrome Profile 目录名「${p.profileDirectory}」`);
+    }
+    const rootResolved = path.resolve(p.chromeUserDataRoot);
+    const base = path.resolve(rootResolved, profileDir);
+    const rel = path.relative(rootResolved, base);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return errRep("COOKIES_DB_NOT_FOUND", `Chrome Profile 路径越界「${p.profileDirectory}」`);
+    }
     const [p1, p2] = [path.join(base, "Cookies"), path.join(base, "Network", "Cookies")];
     const dbPath = (await fileExists(p1)) ? p1 : (await fileExists(p2)) ? p2 : null;
     if (!dbPath) return errRep("COOKIES_DB_NOT_FOUND", `未找到 Profile「${p.profileDirectory}」的 Cookies 数据库`);

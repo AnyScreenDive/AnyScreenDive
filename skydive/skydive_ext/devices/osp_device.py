@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import logging
+import shutil
 import struct
 import time
 from dataclasses import dataclass
@@ -161,10 +162,14 @@ def decode_osp_frame(raw: bytes | bytearray | memoryview) -> OspFrame | None:
 
 
 def compute_input_timeout_s(events: list[dict[str, Any]]) -> float:
-    """Match OSP v1 input timeout formula: ``min(15s, 2.5s + 1s + 20ms * textLength + sum(wait.durationMs))``."""
-    text_len = sum(len(str(ev.get("text") or "")) for ev in events if ev.get("type") == "text")
+    """Match OSP v1 input timeout formula plus 2s client margin (scroll >= 8s, text + clipboard + wait)."""
+    text_len = sum(len(str(ev.get("text") or "")) for ev in events if ev.get("type") in ("text", "clipboard"))
     wait_ms = sum(max(0, int(ev.get("durationMs") or 0)) for ev in events if ev.get("type") == "wait")
-    return min(15.0, 2.5 + 1.0 + 0.02 * text_len + wait_ms / 1000.0)
+    has_scroll = any(ev.get("type") == "scroll" for ev in events)
+    base_s = min(15.0, 2.5 + 1.0 + 0.02 * text_len)
+    if has_scroll:
+        base_s = max(base_s, 8.0)
+    return min(120.0, base_s + (wait_ms / 1000.0) + 2.0)
 
 
 def build_device_http_url(base_url: str, plugin_id: str, device_id: str, suffix: str = "") -> str:
@@ -173,11 +178,12 @@ def build_device_http_url(base_url: str, plugin_id: str, device_id: str, suffix:
     return f"{path}{suffix}" if suffix else path
 
 
-def build_device_ws_url(base_url: str, plugin_id: str, device_id: str) -> str:
+def build_device_ws_url(base_url: str, plugin_id: str, device_id: str, *, tier: str = "") -> str:
     parsed = urlparse(base_url)
     scheme = "wss" if parsed.scheme == "https" else "ws"
     path = f"/ws/stream/{quote(plugin_id, safe='')}/{quote(device_id, safe='')}"
-    return urlunparse((scheme, parsed.netloc, path, "", "", ""))
+    query = f"tier={quote(tier, safe='')}" if tier else ""
+    return urlunparse((scheme, parsed.netloc, path, "", query, ""))
 
 
 def _norm_platform(raw: Any) -> DevicePlatform:
@@ -224,6 +230,8 @@ class OspDeviceBackend:
         self._stopping = False
         self._h264_config = b""
         self._stream_size: tuple[int, int] = (0, 0)
+        self._has_ffmpeg = shutil.which("ffmpeg") is not None
+        self._prefer_jpeg_tier = not self._has_ffmpeg
         self._decoder: H264StreamDecoder | None = None
         self._stream_task: asyncio.Task[None] | None = None
         self._lease_task: asyncio.Task[None] | None = None
@@ -345,17 +353,30 @@ class OspDeviceBackend:
                 await self._acquire_or_renew_lease()
             self._lease_task = asyncio.create_task(self._lease_loop(), name=f"osp-lease-{self.plugin_id}")
         self._control_connected = True
-        if self.uses_dirty_rect:
+        self._stream_task = asyncio.create_task(self._stream_loop(), name=f"osp-stream-{self.plugin_id}")
+        with contextlib.suppress(Exception):
+            await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+
+    def stop_fast_sync(self) -> None:
+        """Best-effort synchronous cleanup invoked by the stdin-EOF watchdog before ``os._exit``."""
+        self._stopping = True
+        self._control_connected = False
+        self.ring.close()
+        if self._decoder is not None:
             with contextlib.suppress(Exception):
-                await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
-        else:
-            self._stream_task = asyncio.create_task(self._stream_loop(), name=f"osp-stream-{self.plugin_id}")
-            with contextlib.suppress(Exception):
-                await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+                self._decoder.stop(timeout_s=1.0)
+            self._decoder = None
+        if self._acquire_lease:
+            url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/lease")
+            with contextlib.suppress(Exception), httpx.Client(
+                trust_env=False, proxy=resolve_http_proxy(self.base_url), timeout=1.0
+            ) as sync_client:
+                sync_client.delete(url, headers=self._headers())
 
     async def stop(self) -> None:
         self._stopping = True
         self._control_connected = False
+        self.ring.close()
         for task in (self._stream_task, self._lease_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -403,11 +424,17 @@ class OspDeviceBackend:
                 self._stream_size = dims
             return
         if fr.kind in (FRAME_H264_KEY, FRAME_H264_DELTA) and fr.payload:
+            if self._prefer_jpeg_tier:
+                return
             if self._decoder is None and self._stream_size[0] > 0 and self._stream_size[1] > 0:
-                self._decoder = H264StreamDecoder(
+                dec = H264StreamDecoder(
                     self._stream_size[0], self._stream_size[1], on_frame=self._on_decoded_rgb
                 )
-                self._decoder.start()
+                if dec.start():
+                    self._decoder = dec
+                else:
+                    self._prefer_jpeg_tier = True
+                    return
             if self._decoder is not None:
                 chunk = (self._h264_config + fr.payload) if (fr.kind == FRAME_H264_KEY and self._h264_config) else fr.payload
                 self._decoder.feed(chunk)
@@ -419,10 +446,11 @@ class OspDeviceBackend:
                 self._apply_meta(msg, msg.get("generation"))
 
     async def _stream_loop(self) -> None:
-        ws_url = build_device_ws_url(self.base_url, self.plugin_id, self.device_id)
         hdrs = {"Authorization": f"Bearer {self._auth_token}"} if self._auth_token else None
         backoff = 0.75
         while not self._stopping:
+            tier = "jpeg" if (self.uses_dirty_rect or self._prefer_jpeg_tier) else ""
+            ws_url = build_device_ws_url(self.base_url, self.plugin_id, self.device_id, tier=tier)
             try:
                 connect_kw: dict[str, Any] = {"max_size": MAX_FRAME_PAYLOAD + 64, "ping_interval": 15, "ping_timeout": 15}
                 if hdrs:

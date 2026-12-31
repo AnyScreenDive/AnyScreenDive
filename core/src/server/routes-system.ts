@@ -44,12 +44,30 @@ export interface SystemRoutesDeps {
   readonly onSkillsChanged?: () => void;
 }
 
+const NullableEndpointOverrideSchema = LlmEndpointOverrideSchema.extend({
+  apiKey: z.string().nullable().optional(),
+  apiKeyEnv: LlmEndpointOverrideSchema.shape.apiKeyEnv.unwrap().nullable().optional(),
+  headers: z.record(z.string()).nullable().optional(),
+});
+
+const NullablePiModelConfigSchema = PiModelConfigSchema.extend({
+  apiKey: z.string().nullable().optional(),
+  apiKeyEnv: PiModelConfigSchema.shape.apiKeyEnv.unwrap().nullable().optional(),
+  headers: z.record(z.string()).nullable().optional(),
+});
+
+const NullableSkydiveModelConfigSchema = SkydiveModelConfigSchema.extend({
+  apiKey: z.string().nullable().optional(),
+  apiKeyEnv: SkydiveModelConfigSchema.shape.apiKeyEnv.unwrap().nullable().optional(),
+  headers: z.record(z.string()).nullable().optional(),
+});
+
 const SettingsPatchSchema = z.object({
   llm: z
     .object({
-      default: LlmEndpointOverrideSchema.optional(),
-      pi: PiModelConfigSchema.optional(),
-      skydive: SkydiveModelConfigSchema.optional(),
+      default: NullableEndpointOverrideSchema.optional(),
+      pi: NullablePiModelConfigSchema.nullable().optional(),
+      skydive: NullableSkydiveModelConfigSchema.nullable().optional(),
     })
     .optional(),
   usePiHarness: z.boolean().optional(),
@@ -57,27 +75,94 @@ const SettingsPatchSchema = z.object({
   storage: StorageQuotaConfigSchema.partial().optional(),
 });
 
-function mergeEndpointPreserveSecret<T extends { apiKey?: string }>(
+function safeOrigin(rawUrl: string | undefined): string | null {
+  if (!rawUrl?.trim()) return null;
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function mergeEndpointPreserveSecret<
+  T extends { provider?: string; apiKey?: string; apiKeyEnv?: string; baseUrl?: string; headers?: Record<string, string> },
+>(
   current: T | undefined,
-  incoming: Partial<T> | undefined,
+  incoming:
+    | (Omit<Partial<T>, "apiKey" | "apiKeyEnv" | "headers"> & {
+        apiKey?: string | null;
+        apiKeyEnv?: string | null;
+        headers?: Record<string, string> | null;
+      })
+    | null
+    | undefined,
+  replaceSection = false,
 ): T | undefined {
-  if (!incoming) return current;
+  if (incoming === null) return undefined;
+  if (incoming === undefined) return replaceSection ? undefined : current;
+  const curOrigin = safeOrigin(current?.baseUrl);
+  const nextOrigin = safeOrigin(incoming.baseUrl);
+  const providerChanged = Boolean(incoming.provider && current?.provider && incoming.provider !== current.provider);
+  const originChanged = Boolean(curOrigin && nextOrigin && curOrigin !== nextOrigin);
   const merged = { ...(current ?? {}), ...incoming } as T;
-  const incomingKey = typeof incoming.apiKey === "string" ? incoming.apiKey.trim() : "";
-  if (incomingKey) {
-    merged.apiKey = incomingKey;
-  } else if (current?.apiKey?.trim()) {
-    merged.apiKey = current.apiKey;
-  } else {
+  if (incoming.apiKey === null) {
     delete merged.apiKey;
+  } else {
+    const incomingKey = typeof incoming.apiKey === "string" ? incoming.apiKey.trim() : "";
+    if (incomingKey) {
+      merged.apiKey = incomingKey;
+    } else if (!originChanged && !providerChanged && current?.apiKey?.trim()) {
+      merged.apiKey = current.apiKey;
+    } else {
+      delete merged.apiKey;
+    }
+  }
+  if (incoming.apiKeyEnv === null) {
+    delete merged.apiKeyEnv;
+  } else if (incoming.apiKeyEnv === undefined && (originChanged || providerChanged)) {
+    delete merged.apiKeyEnv;
+  }
+  if (incoming.headers === null) {
+    delete merged.headers;
+  } else if ((originChanged || providerChanged) && incoming.headers === undefined) {
+    delete merged.headers;
   }
   return merged;
 }
 
-function redactEndpoint<T extends { apiKey?: string }>(ep: T | undefined) {
+function redactEndpoint<
+  T extends {
+    provider?: string;
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+    apiKeyEnv?: string;
+    statefulKvCache?: boolean;
+    contextWindow?: number;
+    maxTokens?: number;
+    headers?: Record<string, string>;
+    thinkingLevel?: string;
+    dialect?: string;
+  },
+>(ep: T | undefined) {
   if (!ep) return undefined;
-  const { apiKey, ...rest } = ep;
-  return { ...rest, hasApiKey: Boolean(apiKey?.trim()) };
+  const hasHeaders = Boolean(ep.headers && Object.keys(ep.headers).length > 0);
+  const hasApiKey = Boolean(ep.apiKey?.trim() || ep.apiKeyEnv?.trim());
+  const keyOptional = ep.provider === "ollama";
+  return {
+    ...(ep.provider !== undefined ? { provider: ep.provider } : {}),
+    ...(ep.baseUrl !== undefined ? { baseUrl: ep.baseUrl } : {}),
+    ...(ep.model !== undefined ? { model: ep.model } : {}),
+    ...(ep.apiKeyEnv !== undefined ? { apiKeyEnv: ep.apiKeyEnv } : {}),
+    ...(ep.statefulKvCache !== undefined ? { statefulKvCache: ep.statefulKvCache } : {}),
+    ...(ep.contextWindow !== undefined ? { contextWindow: ep.contextWindow } : {}),
+    ...(ep.maxTokens !== undefined ? { maxTokens: ep.maxTokens } : {}),
+    ...(ep.thinkingLevel !== undefined ? { thinkingLevel: ep.thinkingLevel } : {}),
+    ...(ep.dialect !== undefined ? { dialect: ep.dialect } : {}),
+    hasApiKey,
+    hasHeaders,
+    keyOptional,
+  };
 }
 
 function redactSettingsForHttp(settings: CoreSettings) {
@@ -85,15 +170,47 @@ function redactSettingsForHttp(settings: CoreSettings) {
   const pi = redactEndpoint(settings.llm.pi);
   const skydive = redactEndpoint(settings.llm.skydive);
   return {
-    ...settings,
+    schemaVersion: settings.schemaVersion,
     llm: {
       default: def,
       ...(pi ? { pi } : {}),
       ...(skydive ? { skydive } : {}),
       hasApiKey: Boolean(def?.hasApiKey || pi?.hasApiKey),
       hasSkydiveApiKey: Boolean(skydive?.hasApiKey || def?.hasApiKey),
+      keyOptional: Boolean(def?.keyOptional),
     },
+    usePiHarness: settings.usePiHarness,
+    allowedRemotePluginHosts: settings.allowedRemotePluginHosts,
+    storage: settings.storage,
+    updatedAt: settings.updatedAt,
   };
+}
+
+const FORBIDDEN_IMPORT_DIRS_POSIX = new Set([
+  "/",
+  "/users",
+  "/home",
+  "/etc",
+  "/var",
+  "/tmp",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/opt",
+  "/root",
+  "/system",
+  "/library",
+  "/private",
+  "/private/tmp",
+  "/private/var",
+]);
+
+function isDisallowedImportDir(canonicalPath: string): boolean {
+  const norm = canonicalPath.replace(/[/\\]+$/, "").toLowerCase() || "/";
+  if (FORBIDDEN_IMPORT_DIRS_POSIX.has(norm)) return true;
+  if (/^[a-z]:$/.test(norm)) return true;
+  if (/^[a-z]:\\(?:windows|program files(?: \(x86\))?|users|temp)$/.test(norm)) return true;
+  return false;
 }
 
 function resolveRunDir(runsDir: string, runId: string): string {
@@ -289,35 +406,38 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     return c.json({ ok: true, settings: redactSettingsForHttp(await deps.settingsStore.load()) });
   });
 
-  const applySettingsPatch = async (patch: z.infer<typeof SettingsPatchSchema>) => {
-    const current = await deps.settingsStore.load();
-    const settings = await deps.settingsStore.patch({
-      ...(patch.llm
+  const applySettingsPatch = async (patch: z.infer<typeof SettingsPatchSchema>, isPut: boolean) => {
+    const settings = await deps.settingsStore.update((current) => {
+      const nextLlm = patch.llm
         ? {
-            llm: {
-              default: mergeEndpointPreserveSecret(current.llm.default, patch.llm.default)!,
-              pi: mergeEndpointPreserveSecret(current.llm.pi, patch.llm.pi),
-              skydive: mergeEndpointPreserveSecret(current.llm.skydive, patch.llm.skydive),
-            },
+            default: mergeEndpointPreserveSecret(current.llm.default, patch.llm.default, false)!,
+            pi: mergeEndpointPreserveSecret(current.llm.pi, patch.llm.pi, isPut && patch.llm.pi === null),
+            skydive: mergeEndpointPreserveSecret(current.llm.skydive, patch.llm.skydive, isPut && patch.llm.skydive === null),
           }
-        : {}),
-      usePiHarness: patch.usePiHarness,
-      allowedRemotePluginHosts: patch.allowedRemotePluginHosts,
-      ...(patch.storage
-        ? { storage: { ...current.storage, ...patch.storage } }
-        : {}),
+        : current.llm;
+      return {
+        ...current,
+        llm: {
+          default: nextLlm.default,
+          ...(nextLlm.pi ? { pi: nextLlm.pi } : {}),
+          ...(nextLlm.skydive ? { skydive: nextLlm.skydive } : {}),
+        },
+        usePiHarness: patch.usePiHarness ?? current.usePiHarness,
+        allowedRemotePluginHosts: patch.allowedRemotePluginHosts ?? current.allowedRemotePluginHosts,
+        storage: patch.storage ? { ...current.storage, ...patch.storage } : current.storage,
+      };
     });
     deps.onSettingsChanged?.(settings);
     return redactSettingsForHttp(settings);
   };
 
   app.put("/api/v1/settings", jsonValidator(SettingsPatchSchema), async (c) => {
-    const settings = await applySettingsPatch(c.req.valid("json"));
+    const settings = await applySettingsPatch(c.req.valid("json"), true);
     return c.json({ ok: true, settings });
   });
 
   app.patch("/api/v1/settings", jsonValidator(SettingsPatchSchema), async (c) => {
-    const settings = await applySettingsPatch(c.req.valid("json"));
+    const settings = await applySettingsPatch(c.req.valid("json"), false);
     return c.json({ ok: true, settings });
   });
 
@@ -423,7 +543,10 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     if (!relPath || relPath.endsWith("/")) {
       throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Missing artifact path");
     }
-    return serveStaticFile(c.req.raw, runDir, relPath, { immutable: false });
+    return serveStaticFile(c.req.raw, runDir, relPath, {
+      immutable: false,
+      securityMode: "report",
+    });
   });
 
   app.delete("/api/v1/reports/:runId", async (c) => {
@@ -448,6 +571,12 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
       throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Directory does not exist: ${dirPath}`);
     }
     const canonical = await realpath(dirPath);
+    if (isDisallowedImportDir(canonical)) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Refusing system or root skill import directory: ${canonical}`);
+    }
+    if (process.platform !== "win32" && (info.mode & 0o002) !== 0) {
+      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, `Refusing world-writable skill import directory: ${canonical}`);
+    }
     await localStateQueue.add(async () => {
       const state = await loadLocalState();
       if (!state.importDirs.includes(canonical)) {

@@ -1,4 +1,5 @@
 import { Fragment, memo, useMemo } from "react";
+import { useChatLang } from "../lib/chatI18n.ts";
 import { buildProcessTimeline, type ProcessTimelineEntry } from "../lib/processSummary";
 import type { SwiftToolCallItem } from "../types";
 import { ProcessCapsule } from "./ProcessCapsule";
@@ -29,13 +30,14 @@ export const ToolTimeline = memo(function ToolTimeline({
   toolCalls, deviceKind, isTurnActive, isFailedTurn, latestRunId, thinkingText, thinkingDurationMs,
   absorbThinking = false, entries: precomputed,
 }: ToolTimelineProps) {
+  const { pick } = useChatLang();
   const computed = useMemo(
     () => precomputed ?? buildProcessTimeline(toolCalls, { thinkingText, thinkingDurationMs, absorbThinking, deviceKind, isFailedTurn }).entries,
     [precomputed, toolCalls, thinkingText, thinkingDurationMs, absorbThinking, deviceKind, isFailedTurn],
   );
   if (!computed.length) return null;
   return (
-    <div className="flex flex-col gap-1.5 min-w-0" role="list" aria-label="工具执行时间线">
+    <div className="flex flex-col gap-1.5 min-w-0" role="list" aria-label={pick("Tool timeline", "工具执行时间线")}>
       {computed.map((e) => {
         const key = e.kind === "cluster" ? e.cluster.id : e.item.id;
         const preText = collectPrecedingText(e);
