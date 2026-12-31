@@ -1,6 +1,6 @@
 import { ChevronDown, Crop, Image as ImageIcon, Table2 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { chatPick } from "../lib/chatI18n.ts";
+import { chatPick, useChatLang } from "../lib/chatI18n.ts";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import type { SwiftCrossStageLedgerEntry, SwiftRoiCropItem, SwiftRunCard } from "../types";
@@ -133,6 +133,7 @@ function useHorizontalFadeRight(depsKey: string | number) {
 export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
   card,
 }: { card: Pick<SwiftRunCard, "roiCrops" | "crossStageLedger" | "stages"> }) {
+  const { isZh } = useChatLang();
   const transport = useHostTransport();
   const roiCrops = useMemo(() => collectRunRoiCrops(card), [card]);
   const ledger = useMemo(() => collectRunCrossStageLedger(card), [card]);
@@ -148,7 +149,7 @@ export const AuditEvidenceStrip = memo(function AuditEvidenceStrip({
     const lo = Math.min(...ss);
     const hi = Math.max(...ss);
     return lo === hi ? chatPick(`Stage ${lo}`, `阶段 ${lo}`) : chatPick(`Stages ${lo}–${hi}`, `阶段 ${lo}–${hi}`);
-  }, [ledger]);
+  }, [ledger, isZh]);
   const isSingleStageLedger = useMemo(() => {
     if (!ledger.length) return false;
     const first = ledger[0]!.stageIndex;

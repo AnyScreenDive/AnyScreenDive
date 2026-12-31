@@ -5,7 +5,7 @@ import {
 import { inferPlatformHint } from "./components/aguiNormalizer";
 import { ChatThread } from "./components/ChatThread";
 import { advanceThinkingTimer, maxOptionalMs, type ThinkingTimerState } from "./components/ThinkingDrawer";
-import { chatPick } from "./lib/chatI18n";
+import { chatPick, useChatLang } from "./lib/chatI18n";
 import { isCompactionMessage } from "./lib/contextUsage";
 import {
   ChatStore, CoreWSTransport, createWebShellCapabilities, detectStandaloneHostConfig,
@@ -112,6 +112,7 @@ export function ChatWorkbenchView({
   platform: propPlatform, deviceKind: propDeviceKind, deviceLabel: propDeviceLabel,
   standalone = false, className, onSessionChange, onRunStatusChange, onOpenReport, stopGenerationRef, skillInsertToken,
 }: ChatWorkbenchViewProps) {
+  useChatLang();
   const resolvedHostKind: HostKind = externalTransport?.hostKind ?? hostKind ?? "web-workbench";
   const inferredPlatform = useMemo(
     () => inferPlatformHint({ platform: propPlatform, deviceKind: propDeviceKind, serial }),

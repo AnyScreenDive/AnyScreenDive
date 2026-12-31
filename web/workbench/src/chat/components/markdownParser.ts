@@ -1,3 +1,5 @@
+import { chatPick } from "../lib/chatI18n";
+
 export type CalloutTone = "success" | "warn" | "danger" | "info";
 export type StatusTone = "pass" | "fail" | "warn" | "muted";
 export interface ReportMeta {
@@ -42,11 +44,11 @@ export function extractReportMeta(rawUrl: string, customLabel?: string): ReportM
   const { url } = trimUrlPunct(rawUrl.trim());
   const apiMatch = url.match(REPORT_API_RE);
   if (apiMatch?.[1] && isLocalReportUrl(url)) {
-    return { url, runId: decodeURIComponent(apiMatch[1]), isLocal: true, label: customLabel?.trim() || "View Report" };
+    return { url, runId: decodeURIComponent(apiMatch[1]), isLocal: true, label: customLabel?.trim() || chatPick("View Report", "查看报告") };
   }
   const local = url.match(LOCAL_REPORT_RE);
   if (local?.[2] && isLocalReportUrl(url)) {
-    return { url, runId: local[2], isLocal: true, label: customLabel?.trim() || "View Report" };
+    return { url, runId: local[2], isLocal: true, label: customLabel?.trim() || chatPick("View Report", "查看报告") };
   }
   return undefined;
 }

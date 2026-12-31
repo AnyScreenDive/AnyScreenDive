@@ -111,12 +111,16 @@ describe("chrome-cdp live headless integration", async () => {
 
       const navRes = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
       assert.equal(navRes.ok, true);
+      assert.equal(navRes.data?.committed, true, `navigate did not commit: ${JSON.stringify(navRes.data)}`);
 
       // Locate Submit button and click via normalized pointer coordinates.
       const locRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "Submit" } });
       assert.equal(locRes.ok, true);
       const elements = locRes.data?.elements as Array<{ cx: number; cy: number; text: string }>;
-      assert.ok(elements.length >= 1);
+      if (elements.length < 1) {
+        const diag = await plugin.callTool(device.id, "chrome-cdp", "page_diagnostics", { args: {} }).catch(() => null);
+        assert.fail(`Expected >= 1 'Submit' element after navigate(${baseUrl}), got 0; diagnostics=${JSON.stringify(diag?.data ?? null)}`);
+      }
       assert.equal(elements[0]?.text, "Submit");
       const strongRes = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { text: "PAY-42" } });
       const strongEls = strongRes.data?.elements as Array<{ tag: string; text: string }>;

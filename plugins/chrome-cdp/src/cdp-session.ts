@@ -838,6 +838,17 @@ export class ChromeCdpSession {
     const committedUrl = await waitCommit;
     const finalUrl = committedUrl ?? this.currentUrl ?? targetUrl;
     this.applyUrl(finalUrl);
+    if (committedUrl !== null && finalUrl !== "about:blank" && this.isCurrentClient(attached.client)) {
+      await withCdpTimeout(
+        attached.client.Runtime.evaluate({
+          expression:
+            "new Promise((r) => { if (document.readyState !== 'loading') return r(true); const done = () => r(true); document.addEventListener('DOMContentLoaded', done, { once: true }); setTimeout(done, 1500); })",
+          awaitPromise: true,
+        }),
+        2_000,
+        "Runtime.waitDomReady",
+      ).catch(() => {});
+    }
     return { url: finalUrl, committed: committedUrl !== null };
   }
 

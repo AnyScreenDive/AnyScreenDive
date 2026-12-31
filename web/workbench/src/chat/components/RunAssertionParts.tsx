@@ -1,6 +1,6 @@
 import { ChevronDown, Pause, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { chatPick } from "../lib/chatI18n";
+import { chatPick, useChatLang } from "../lib/chatI18n";
 import { cx } from "../lib/ui";
 import {
   formatCompactTime, getSourceTimelineSec, hasMaskedMultiKeyPointFailure,
@@ -97,6 +97,7 @@ export interface EvidenceRowProps {
 }
 
 export function EvidenceAssertionRow(p: EvidenceRowProps) {
+  useChatLang();
   const interactive = p.canSeek && !p.isNonExecutable && (p.targetSec !== null || Boolean(p.frameUrl));
   const hasDiff = Boolean(p.reviewDiffLabel);
   const dotTone: EvidenceDotTone = p.statusTone

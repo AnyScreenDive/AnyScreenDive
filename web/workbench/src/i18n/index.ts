@@ -7,14 +7,35 @@ export type SupportedLocale = "en" | "zh-CN";
 
 const LANG_STORAGE_KEY = "anyscreendive.lang";
 
+function normalizeLocale(raw?: string | null): SupportedLocale | null {
+  const val = raw?.trim().toLowerCase();
+  if (!val) return null;
+  if (val === "zh" || val.startsWith("zh-")) return "zh-CN";
+  if (val === "en" || val.startsWith("en-")) return "en";
+  return null;
+}
+
 function readInitialLocale(): SupportedLocale {
   try {
-    const saved = localStorage.getItem(LANG_STORAGE_KEY);
-    if (saved === "zh-CN" || saved === "en") return saved;
+    if (typeof window !== "undefined") {
+      const fromQuery = normalizeLocale(new URLSearchParams(window.location.search).get("lang"));
+      if (fromQuery) return fromQuery;
+    }
+    const saved = normalizeLocale(localStorage.getItem(LANG_STORAGE_KEY));
+    if (saved) return saved;
   } catch {
     /* ignore storage restrictions */
   }
+  if (typeof navigator !== "undefined") {
+    const fromNav = normalizeLocale(navigator.language);
+    if (fromNav) return fromNav;
+  }
   return "en";
+}
+
+const initialLocale = readInitialLocale();
+if (typeof document !== "undefined") {
+  document.documentElement.lang = initialLocale;
 }
 
 void i18n.use(initReactI18next).init({
@@ -22,7 +43,7 @@ void i18n.use(initReactI18next).init({
     en: { translation: en },
     "zh-CN": { translation: zhCN },
   },
-  lng: readInitialLocale(),
+  lng: initialLocale,
   fallbackLng: "en",
   interpolation: { escapeValue: false },
 });

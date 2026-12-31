@@ -2,7 +2,7 @@ import {
   AlertTriangle, ArrowRight, Check, CheckCircle2, ChevronRight, Copy, ExternalLink, Info, Minus, X, XCircle,
 } from "lucide-react";
 import { memo, useMemo, useState } from "react";
-import { chatPick } from "../lib/chatI18n";
+import { chatPick, useChatLang } from "../lib/chatI18n";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import { safeChatUrl } from "../lib/safeUrl.ts";
@@ -16,12 +16,12 @@ const CALLOUT_ICONS = { success: CheckCircle2, error: XCircle, warning: AlertTri
 const CARD_CLS = "w-full rounded-[13px] border border-chat-border bg-chat-card px-[13px] py-3 flex flex-col gap-2.5 shadow-(--shadow-card)";
 const NON_COPYABLE_KV_KEYS = new Set(["来源", "环境", "登录状态", "Source", "Environment"]);
 const KV_SOURCE_LABELS: Record<string, string> = {
-  device_probe: "Device Probe",
-  adb_probe: "ADB Probe",
-  cdp_probe: "Browser Probe",
-  settings: "Settings",
-  conversation: "Conversation Context",
-  device_runtime: "Device Runtime",
+  get device_probe() { return chatPick("Device Probe", "设备探针"); },
+  get adb_probe() { return chatPick("ADB Probe", "ADB 探针"); },
+  get cdp_probe() { return chatPick("Browser Probe", "浏览器探针"); },
+  get settings() { return chatPick("Settings", "设置"); },
+  get conversation() { return chatPick("Conversation Context", "对话上下文"); },
+  get device_runtime() { return chatPick("Device Runtime", "设备运行态"); },
 };
 const STEP_STATUS_LABELS: Record<string, string> = {
   get pending() { return chatPick("Pending", "待执行"); },
@@ -112,6 +112,7 @@ function AssertionMatrixRow({ item, onOpenFrame }: { item: AgUiAssertionItem; on
 export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
   surface, onOpenLightbox, onEditInComposer,
 }: { surface: AgUiSurface; onOpenLightbox: (imgs: LightboxImage[], i: number) => void; onEditInComposer: (text: string) => void }) {
+  useChatLang();
   const transport = useHostTransport();
 
   switch (surface.kind) {

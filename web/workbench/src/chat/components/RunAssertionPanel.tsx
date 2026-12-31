@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { chatPick } from "../lib/chatI18n";
+import { chatPick, useChatLang } from "../lib/chatI18n";
 import { cx } from "../lib/ui";
 import {
   buildSeekEntries, collectAssertionDisplayRows, computeScaledVideoSec, decideVideoSeekAction,
@@ -506,6 +506,7 @@ export function RunAssertionSummary({
   externalSeek?: ExternalSeekRequest | null;
   isLatestRun?: boolean;
 }) {
+  useChatLang();
   const transport = useHostTransport();
   const resolveMediaUrl = useCallback((raw: string) => transport.resolveMediaUrl(raw), [transport]);
   const videoSources = useMemo(

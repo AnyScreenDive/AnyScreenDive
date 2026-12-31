@@ -3,7 +3,7 @@ import {
   ExternalLink, Play, Share, ShieldAlert, XCircle,
 } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { chatPick } from "../lib/chatI18n";
+import { chatPick, useChatLang } from "../lib/chatI18n";
 import {
   formatActionLabel, formatCompilingDetail, formatCompilingHeadline, formatEffortBadge,
   formatRunErrorText, formatTickDurationMs, normalizeChineseEllipsis, normalizeLiveLine,
@@ -228,6 +228,7 @@ function ActiveSubRunPanel({ subRun, kind }: { subRun: SwiftActiveRetry | SwiftA
 export const RunCard = memo(function RunCard({
   card, isTurnActive = false, isLatestRun = false, liveTailLines,
 }: { card: SwiftRunCard; isTurnActive?: boolean; isLatestRun?: boolean; liveTailLines?: readonly string[] }) {
+  const { isZh } = useChatLang();
   const transport = useHostTransport();
   const [stepsExpanded, setStepsExpanded] = useState(false);
   const [ticksExpanded, setTicksExpanded] = useState(false);
@@ -256,7 +257,7 @@ export const RunCard = memo(function RunCard({
   const latestTailLine = useMemo(() => {
     const raw = (liveTailLines ?? []).filter((l) => l.trim().length > 0).at(-1);
     return raw ? normalizeLiveLine(raw) : null;
-  }, [liveTailLines]);
+  }, [liveTailLines, isZh]);
   const lastTickDurationLabel = lastTick ? formatTickDurationMs(lastTick.durationMs) : null;
   const needsReview = card.isTerminal && card.status === "passed" && !isInc && !isSubRunLive
     ? activeStages.filter((s) => resolveStageVerdict(s) === "pass" && s.auditNeedsReview === true).length : 0;
@@ -361,10 +362,25 @@ export const RunCard = memo(function RunCard({
     : lastTick
       ? (lastTickDurationLabel ? chatPick(`Action ${lastTick.tick} · ${lastTickDurationLabel}`, `第 ${lastTick.tick} 次 · ${lastTickDurationLabel}`) : chatPick(`Action ${lastTick.tick}`, `第 ${lastTick.tick} 次`))
       : (liveElapsedSec !== null ? formatElapsedSec(liveElapsedSec) : null);
-  const reportPath = safeChatUrl(card.runId
+  const rawReportPath = safeChatUrl(card.runId
     ? `/api/v1/reports/${encodeURIComponent(card.runId)}/artifacts/report.html`
     : card.reportURLString);
-  const reportUrl = reportPath && safeChatUrl(transport.resolveMediaUrl(reportPath));
+  const reportUrl = useMemo(() => {
+    const resolved = rawReportPath && safeChatUrl(transport.resolveMediaUrl(rawReportPath));
+    if (!resolved) return undefined;
+    try {
+      const base = typeof window !== "undefined" ? window.location.href : "http://127.0.0.1";
+      const parsed = new URL(resolved, base);
+      parsed.searchParams.set("lang", isZh ? "zh-CN" : "en");
+      if (typeof document !== "undefined") {
+        const themeAttr = document.documentElement.dataset.theme;
+        if (themeAttr === "dark" || themeAttr === "light") parsed.searchParams.set("theme", themeAttr);
+      }
+      return safeChatUrl(parsed.origin === new URL(base).origin ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString());
+    } catch {
+      return resolved;
+    }
+  }, [rawReportPath, transport, isZh]);
   const sharedUrl = safeChatUrl(card.sharedURLString);
   const compilingHeadline = formatCompilingHeadline(card.compilingMessage);
   const compilingDetail = formatCompilingDetail(card.compilingDetail);

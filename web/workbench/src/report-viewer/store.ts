@@ -8,6 +8,9 @@ const resolveInitialLang = (): string => {
     const saved = window.localStorage?.getItem("anyscreendive.lang")?.trim();
     if (saved) return saved;
   } catch {}
+  if (typeof navigator !== "undefined" && navigator.language?.trim().toLowerCase().startsWith("zh")) {
+    return "zh-CN";
+  }
   return (typeof document !== "undefined" ? document.documentElement.lang : "") || "en";
 };
 const initLang = resolveInitialLang();

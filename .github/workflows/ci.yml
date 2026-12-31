@@ -60,6 +60,10 @@ jobs:
         run: npm run setup
 
       - name: Build, typecheck, and test all 6 JS/TS packages
+        env:
+          # GitHub-hosted Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor,
+          # which blocks Chromium's sandboxed renderer in headless integration tests.
+          ANYSCREENDIVE_CHROME_NO_SANDBOX: "1"
         run: |
           npm run build
           npm run typecheck
