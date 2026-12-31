@@ -189,7 +189,15 @@ describe("browser config and process safety helpers", () => {
     });
     assert.equal(linuxDefault.includes("--remote-allow-origins=*"), false);
     assert.ok(linuxDefault.includes("--remote-debugging-address=127.0.0.1"));
-    assert.equal(linuxDefault.includes("--no-sandbox"), false);
+    assert.equal(linuxDefault.includes("--no-sandbox"), shouldDisableChromeSandbox("linux", {}).disable);
+    const linuxForcedSandbox = buildManagedChromeLaunchArgs({
+      userDataDir: "/tmp/ud",
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      platform: "linux",
+      env: { ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" },
+    });
+    assert.equal(linuxForcedSandbox.includes("--no-sandbox"), false);
     const warned: string[] = [];
     const linuxOptIn = buildManagedChromeLaunchArgs({
       userDataDir: "/tmp/ud",
