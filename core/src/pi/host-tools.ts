@@ -44,12 +44,20 @@ export interface HostToolDefinition {
   ) => Promise<{ content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; details: Record<string, unknown> }>;
 }
 
+export interface SessionDeviceTarget {
+  readonly pluginId: PluginId;
+  readonly deviceId: DeviceId;
+  readonly platform?: string;
+}
+
 export interface HostToolsContext {
   readonly sessionId: string;
   readonly pluginId: PluginId;
   readonly deviceId: DeviceId;
   readonly platform: string;
   readonly port: DeviceDriverPort;
+  /** Changes the active device during tool execution, subject to session and device guards. */
+  readonly rebindDevice?: (target: SessionDeviceTarget) => Promise<void>;
   readonly toolDispatcher: ToolDispatcher;
   readonly askUserState: AskUserRuntimeState;
   readonly runSkydive: (

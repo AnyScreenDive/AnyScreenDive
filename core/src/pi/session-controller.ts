@@ -4,16 +4,13 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { DeviceCapabilities, DeviceId, GenerationId, LlmEndpointConfig, PluginId, RunCard } from "@anyscreendive/protocol";
+import type { LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { createSessionFetch } from "../llm/stream-fetch.ts";
-import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
-import type { DeviceDriverPort } from "../plugins/types.ts";
-import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
+import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import { fileExists } from "../shared/utils.ts";
-import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
-import { createBridgedOspPluginTools, createHostTools, wrapWithPiDefineTool, type HostToolDefinition, type HostToolsContext } from "./host-tools.ts";
+import { createBridgedOspPluginTools, createHostTools, wrapWithPiDefineTool, type HostToolDefinition, type HostToolsContext, type SessionDeviceTarget } from "./host-tools.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { createAskUserDismissEvent, createAskUserEvent, createSurfaceEvent, wrapAgUiEnvelope, type AgUiSurface } from "./pure-agui.ts";
@@ -22,57 +19,10 @@ import { createContextImagesController, defaultContextWindowForModel, pruneHisto
 import { createToolResultTrimHandler } from "./pure-output-trim.ts";
 import { TurnEventAccumulator } from "./session-events.ts";
 import { applyAgUiSurfaceUpdate, buildIsolatedBashSpawnEnv, createPersistedMessage, deleteSessionArtifacts, isPathInsideDir, listSessionSummaries, normalizeThinkingLevel, readJsonlFileTolerant, readUiProjection, writeUiProjectionAtomic, type PersistedChatMessage, type SessionSummaryItem } from "./session-persistence.ts";
+import type { SessionControllerOptions, SessionDeviceBinding } from "./session-controller-options.ts";
 import { resolveSessionSkills, type PluginSkillsBundle } from "./session-skills.ts";
 
-export type { PluginSkillsBundle };
-
-export interface SessionControllerOptions {
-  readonly sessionId: string;
-  readonly pluginId: PluginId;
-  readonly deviceId: DeviceId;
-  readonly deviceName?: string;
-  readonly platform: string;
-  readonly cwd: string;
-  readonly bashCwd?: string;
-  readonly sessionDir: string;
-  readonly mediaRoot: string;
-  readonly port: DeviceDriverPort;
-  readonly toolDispatcher: ToolDispatcher;
-  readonly llmConfig: LlmEndpointConfig & { readonly availableModels?: readonly string[] };
-  /** Optional per-turn settings hook so hot model/context/endpoint updates apply without recreating sessions. */
-  readonly getLlmConfig?: () =>
-    | Promise<LlmEndpointConfig & { readonly availableModels?: readonly string[] }>
-    | (LlmEndpointConfig & { readonly availableModels?: readonly string[] });
-  readonly thinkingLevel?: string;
-  readonly interactionMode?: InteractionMode;
-  /** Explicit host env snapshot supplied by Core server (never read from `process.env` inside `core/src/pi/`). */
-  readonly hostEnv?: Readonly<Record<string, string | undefined>>;
-  /** Device-scoped env vars forwarded ONLY into this session's bash spawnHook. */
-  readonly deviceEnv?: Readonly<Record<string, string | undefined>>;
-  readonly allowedDeviceEnvKeys?: readonly string[];
-  /** Device-scoped skill provider queried strictly for `pluginId`. */
-  readonly getPluginSkills?: (pluginId: PluginId) => PluginSkillsBundle | null;
-  readonly runSkydive: (
-    input: Omit<SkydiveRunRequest, "pluginId" | "deviceId" | "platform" | "signal" | "onProgress">,
-    signal?: AbortSignal,
-    onProgress?: (text: string, stageIndex?: number | null, stageTotal?: number | null, phase?: string) => void,
-  ) => Promise<SkydiveRunResult>;
-  readonly getDefaultSkydiveConfig: () => Pick<
-    SkydiveRunRequest,
-    "runsDir" | "ospBaseUrl" | "ospToken" | "llm" | "repoRoot" | "pythonPath" | "baseEnv"
-  > &
-    SkydiveWebFixtureContext;
-  readonly promptAskUser?: (
-    request: AskUserRequest,
-    signal?: AbortSignal,
-  ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
-  readonly onWriteActionLatched?: () => void;
-  readonly onTurnStart?: (pluginId: PluginId, deviceId: DeviceId) => Promise<void> | void;
-  readonly onTurnEnd?: (pluginId: PluginId, deviceId: DeviceId) => Promise<void> | void;
-  readonly getGeneration?: () => GenerationId | undefined;
-  readonly deviceCapabilities?: DeviceCapabilities;
-  readonly piExtension?: CorePiExtensionHooks;
-}
+export type { PluginSkillsBundle, SessionControllerOptions };
 
 const DEFAULT_ALLOWED_DEVICE_ENV_KEYS = Object.freeze(["ANYSCREENDIVE_PLUGIN_ID", "ANYSCREENDIVE_DEVICE_ID", "ANYSCREENDIVE_PLATFORM", "NO_PROXY", "no_proxy"]);
 
@@ -81,6 +31,8 @@ interface PiAgentSessionLike {
   readonly model?: unknown;
   readonly messages?: ContextMessageLike[];
   prompt(text: string, opts?: { images?: Array<{ type: "image"; data: string; mimeType: string }> }): Promise<void>;
+  readonly isStreaming: boolean;
+  steer(text: string): Promise<"queued" | "handled">;
   compact?(customInstructions?: string): Promise<unknown>;
   abort?(): Promise<void> | void;
   subscribe?(listener: (event: Record<string, unknown>) => void): () => void;
@@ -109,9 +61,6 @@ export function resolvePiProviderApiKey(provider: string, apiKey: string | null 
 
 export class SessionController extends EventEmitter implements AsyncDisposable {
   readonly sessionId: string;
-  readonly pluginId: PluginId;
-  readonly deviceId: DeviceId;
-  readonly platform: string;
   readonly sessionDir: string;
   readonly mediaRoot: string;
   readonly askUserState: AskUserRuntimeState;
@@ -119,6 +68,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   readonly accumulator: TurnEventAccumulator;
 
   private readonly opts: SessionControllerOptions;
+  private binding: SessionDeviceBinding;
   private readonly serialQueue = new PQueue({ concurrency: 1 });
   private readonly queuedTurnRejecters = new Set<(err: Error) => void>();
   private sessionDisposables: AsyncDisposableStack | null = null;
@@ -160,9 +110,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.activeLlmConfig = opts.llmConfig;
     this.activeThinkingLevel = normalizeThinkingLevel(opts.thinkingLevel);
     this.sessionId = opts.sessionId;
-    this.pluginId = opts.pluginId;
-    this.deviceId = opts.deviceId;
-    this.platform = opts.platform;
+    this.binding = opts;
     this.sessionDir = opts.sessionDir;
     this.mediaRoot = opts.mediaRoot;
     this.askUserState = createAskUserRuntimeState(opts.interactionMode ?? "interactive");
@@ -190,6 +138,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       emit: (payload) => this.emit("event", payload),
     });
   }
+
+  get pluginId() { return this.binding.pluginId; }
+  get deviceId() { return this.binding.deviceId; }
+  get platform() { return this.binding.platform; }
 
   get currentLlmConfig(): LlmEndpointConfig {
     return this.activeLlmConfig;
@@ -286,12 +238,35 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     await this.session?.abort?.();
   }
 
+  async steer(text: string): Promise<boolean> {
+    const session = this.session;
+    const turn = this.activeAbort;
+    if (!turn || turn.signal.aborted || !session?.isStreaming || !this.accumulator.activeTurnId) return false;
+    return (await session.steer(text)) === "queued";
+  }
+
+  private async rebindDevice(target: SessionDeviceTarget): Promise<void> {
+    const signal = this.activeAbort?.signal;
+    if (!signal || !this.session?.isStreaming) throw new Error("Device rebinding requires an active Pi turn");
+    const turnId = this.accumulator.activeTurnId;
+    if (!turnId) throw new Error("Pi turn has ended");
+    await this.opts.rebindDevice?.(target, signal, turnId, (binding) => {
+      signal.throwIfAborted();
+      if (!this.session?.isStreaming || this.accumulator.activeTurnId !== turnId) throw new Error("Pi turn has ended");
+      if (this.queuedTurnRejecters.size) throw new Error("Device rebinding requires an empty turn queue");
+      this.binding = binding;
+      this.activeTurnFixtures = null;
+      this.activeLlmSig = "";
+    });
+  }
+
   async listSessions(): Promise<SessionSummaryItem[]> {
     return listSessionSummaries(this.sessionDir);
   }
 
   async compactContext(customInstructions?: string): Promise<unknown> {
     if (this.disposed) throw new Error("SessionController is disposed");
+    if (this.isTurnActive) throw new Error("Cannot compact an active session");
     const session = await this.ensureSession();
     if (typeof session.compact !== "function") {
       throw new Error("Context compaction is unavailable on this Pi session");
@@ -469,7 +444,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       pluginId: this.pluginId,
       deviceId: this.deviceId,
       platform: this.platform,
-      deviceLabel: this.opts.deviceName ?? this.deviceId,
+      deviceLabel: this.binding.deviceName ?? this.deviceId,
       title: (this.lastUserPrompt || this.sessionId).slice(0, 80),
       messages: this.projectionMessages,
       lastOriginalUserPrompt: this.lastUserPrompt,
@@ -550,31 +525,34 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     }
 
     const resolvedLlm = resolveLlmEndpoint(llmCfg, this.opts.hostEnv ?? {});
-    const devices = await this.opts.port.listDevices().catch(() => []);
+    const initialBinding = this.binding;
+    const devices = await initialBinding.port.listDevices().catch(() => []);
     const matchedDevice = devices.find((d) => d.id === this.deviceId);
-    const deviceCaps = this.opts.deviceCapabilities ?? matchedDevice?.capabilities;
+    const deviceCaps = initialBinding.deviceCapabilities ?? matchedDevice?.capabilities;
     const { skillNames, loadedSkills, inlineSkillDir } = await resolveSessionSkills({
       runtime,
       sessionDir: this.sessionDir,
       dataRoot: this.opts.cwd,
       sessionId: this.sessionId,
       pluginId: this.pluginId,
-      bundle: this.opts.getPluginSkills?.(this.pluginId) ?? null,
+      bundle: await this.opts.getPluginSkills?.(this.pluginId) ?? null,
       allowedDeviceSkills: matchedDevice?.skills,
     });
     if (inlineSkillDir) this.inlineSkillDir = inlineSkillDir;
-    const toolkits = await this.opts.port.listTools(this.deviceId).catch(() => []);
+    const toolkits = await initialBinding.port.listTools(this.deviceId).catch(() => []);
+    const controller = this;
     const hostToolsCtx: HostToolsContext = {
       sessionId: this.sessionId,
-      pluginId: this.pluginId,
-      deviceId: this.deviceId,
-      platform: this.platform,
-      port: this.opts.port,
+      get pluginId() { return controller.pluginId; },
+      get deviceId() { return controller.deviceId; },
+      get platform() { return controller.platform; },
+      get port() { return controller.binding.port; },
+      ...(this.opts.rebindDevice ? { rebindDevice: (target: SessionDeviceTarget) => this.rebindDevice(target) } : {}),
       toolDispatcher: this.opts.toolDispatcher,
       askUserState: this.askUserState,
-      runSkydive: this.opts.runSkydive,
+      runSkydive: (input, signal, onProgress) => this.opts.runSkydive(input, signal, onProgress, this.binding),
       getDefaultSkydiveConfig: () => ({ ...this.opts.getDefaultSkydiveConfig(), ...(this.activeTurnFixtures ?? {}) }),
-      getGeneration: this.opts.getGeneration,
+      getGeneration: () => this.binding.getGeneration?.(),
       promptAskUser:
         this.opts.promptAskUser ??
         ((request, sig) =>
@@ -606,32 +584,25 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       },
     };
     const hostTools = createHostTools(hostToolsCtx, runtime);
-    const pluginTools = createBridgedOspPluginTools(
-      toolkits,
-      {
-        deviceId: this.deviceId,
-        port: this.opts.port,
-        toolDispatcher: this.opts.toolDispatcher,
-        getGeneration: this.opts.getGeneration,
-        onWriteActionLatched: () => {
-          this.hasWriteAction = true;
-          this.opts.onWriteActionLatched?.();
-        },
+    const pluginTools = createBridgedOspPluginTools(toolkits, hostToolsCtx).map((tool) => wrapWithPiDefineTool(runtime, {
+      ...tool,
+      execute: (...args) => {
+        if (this.binding !== initialBinding) throw new Error("Device-scoped tools refresh on the next turn");
+        return tool.execute(...args);
       },
-      runtime,
-    );
+    }));
     const extraTools = this.opts.piExtension?.registerHostTools
       ? (await this.opts.piExtension.registerHostTools(hostToolsCtx)).map((t) => wrapWithPiDefineTool(runtime, t))
       : [];
     const allCustomTools: HostToolDefinition[] = [...hostTools, ...pluginTools, ...extraTools];
     const allowedEnvKeys = this.opts.allowedDeviceEnvKeys ?? DEFAULT_ALLOWED_DEVICE_ENV_KEYS;
-    const isolatedEnv = buildIsolatedBashSpawnEnv(
+    const isolatedEnv = () => buildIsolatedBashSpawnEnv(
       this.opts.hostEnv ?? {},
       {
         ANYSCREENDIVE_PLUGIN_ID: this.pluginId,
         ANYSCREENDIVE_DEVICE_ID: this.deviceId,
         ANYSCREENDIVE_PLATFORM: this.platform,
-        ...(this.opts.deviceEnv ?? {}),
+        ...(this.binding.deviceEnv ?? {}),
       },
       allowedEnvKeys,
     );
@@ -639,12 +610,12 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     const bashCwd = this.opts.bashCwd ?? path.join(this.opts.cwd, "scratch");
     await mkdir(bashCwd, { recursive: true, mode: 0o700 });
     const bashTool = runtime.createBashToolDefinition(bashCwd, {
-      spawnHook: (spawnCtx) => ({ ...spawnCtx, env: { ...isolatedEnv } }),
+      spawnHook: (spawnCtx) => ({ ...spawnCtx, env: isolatedEnv() }),
     });
 
     const trimHandler = createToolResultTrimHandler({ customPolicy: this.opts.piExtension?.outputTrimPolicy });
     const toolNames = allCustomTools.map((t) => t.name);
-    const deviceName = this.opts.deviceName ?? matchedDevice?.name;
+    const deviceName = initialBinding.deviceName ?? matchedDevice?.name;
     const appendix = this.opts.piExtension?.buildSystemPromptAppendix
       ? await this.opts.piExtension.buildSystemPromptAppendix({
           sessionId: this.sessionId,
@@ -765,12 +736,12 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       thinkingLevel: this.activeThinkingLevel as Parameters<PiRuntime["createAgentSession"]>[0] extends { thinkingLevel?: infer T } ? T : never,
     });
 
-    const agent = (created.session as unknown as { agent?: { streamFunction?: unknown } }).agent;
-    const origStream = agent?.streamFunction as
-      | ((model: unknown, context: unknown, options?: Record<string, unknown>) => unknown)
-      | undefined;
-    if (agent && typeof origStream === "function") {
-      const wrapped = (model: unknown, context: unknown, options?: Record<string, unknown>) => {
+    const agent = created.session.agent;
+    // A rebinding tool cannot run alongside an operation using the previous device.
+    if (this.opts.rebindDevice && extraTools.length) agent.toolExecution = "sequential";
+    const origStream = agent.streamFunction;
+    if (typeof origStream === "function") {
+      const wrapped: typeof origStream = (model, context, options) => {
         let nextContext = context;
         if (
           this.activeLlmConfig.statefulKvCache !== true &&
@@ -778,12 +749,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
           typeof context === "object" &&
           Array.isArray((context as { messages?: unknown }).messages)
         ) {
-          const ctxObj = context as { messages: ContextMessageLike[] };
-          const pruned = pruneInTurnScreenshots(ctxObj.messages, {
+          const pruned = pruneInTurnScreenshots(context.messages as unknown as ContextMessageLike[], {
             statefulKvCache: false,
             keepRecentImages: 2,
           });
-          if (pruned.replacedCount > 0) nextContext = { ...ctxObj, messages: pruned.messages };
+          if (pruned.replacedCount > 0) {
+            nextContext = { ...context, messages: pruned.messages as unknown as typeof context.messages };
+          }
         }
         return origStream(model, nextContext, { ...options, fetch: effectiveFetch });
       };

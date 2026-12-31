@@ -11,7 +11,7 @@ import {
   type PluginId,
 } from "@anyscreendive/protocol";
 import { resolveSessionLocation } from "../pi/global-session-index.ts";
-import type { SessionRegistry } from "../pi/session-controller.ts";
+import type { SessionController, SessionRegistry } from "../pi/session-controller.ts";
 import { readUiProjection } from "../pi/session-persistence.ts";
 import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ResilientDeviceDriverPort } from "../plugins/resilience.ts";
@@ -339,7 +339,10 @@ export async function assertSessionTargetCompatible(opts: {
   readonly targetPlatform: string;
   readonly piSessionsDir: string;
   readonly sessionRegistry: SessionRegistry;
+  readonly rebindingController?: SessionController;
+  readonly rebindingTaskId?: string;
   readonly runningTasks: Iterable<{
+    readonly taskId?: string;
     readonly sessionId: string;
     readonly pluginId: PluginId;
     readonly deviceId: DeviceId;
@@ -352,6 +355,7 @@ export async function assertSessionTargetCompatible(opts: {
   for (const task of opts.runningTasks) {
     if (
       !task.isTerminal &&
+      (opts.rebindingTaskId === undefined || task.taskId !== opts.rebindingTaskId) &&
       task.sessionId === opts.sessionId &&
       (task.pluginId !== opts.targetPluginId || task.deviceId !== opts.targetDeviceId)
     ) {
@@ -364,6 +368,7 @@ export async function assertSessionTargetCompatible(opts: {
   }
   if (
     existingCtrl &&
+    existingCtrl !== opts.rebindingController &&
     (existingCtrl.pluginId !== opts.targetPluginId || existingCtrl.deviceId !== opts.targetDeviceId) &&
     existingCtrl.isTurnActive
   ) {

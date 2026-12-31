@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import path from "node:path";
 import type { Context, Hono } from "hono";
 import { LRUCache } from "lru-cache";
 import { z } from "zod";
@@ -20,7 +19,7 @@ import {
   type StreamVisualCueEvent,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
-import { resolvePiModelConfig, resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
+import { resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { getSharedGlobalSessionIndex } from "../pi/global-session-index.ts";
 import type { SessionRegistry } from "../pi/session-controller.ts";
@@ -36,6 +35,7 @@ import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import { renderChatMarkdown } from "../skydive/markdown-export.ts";
 import { runSkydiveCase, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import { formatLoopbackHost } from "../shared/utils.ts";
+import { createChatSessionRouting, getDeviceStreamDimensions, resolveDevicePlatform } from "./chat-session-routing.ts";
 import {
   assertSessionTargetCompatible,
   ChatImageInputSchema,
@@ -50,8 +50,8 @@ import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedPa
 
 export interface ManagedTaskRecord {
   readonly taskId: string;
-  readonly pluginId: PluginId;
-  readonly deviceId: DeviceId;
+  pluginId: PluginId;
+  deviceId: DeviceId;
   readonly sessionId: string;
   readonly prompt: string;
   readonly interactionMode: "interactive" | "non_interactive";
@@ -96,32 +96,6 @@ function listAllTasks(store: TaskStore): ManagedTaskRecord[] {
     if (!seen.has(t.taskId)) out.push(t);
   }
   return out;
-}
-
-async function resolveDevicePlatform(
-  plugin: { listDevices(): Promise<Array<{ id: string; platform: string }>> },
-  deviceId: string,
-): Promise<string> {
-  const devices = await plugin.listDevices().catch(() => []);
-  return devices.find((d) => d.id === deviceId)?.platform ?? "unknown";
-}
-
-function getDeviceStreamDimensions(
-  plugin: {
-    getDiscoveryState(): {
-      devices: readonly {
-        id: string;
-        capabilities: { nativeWidth: number; nativeHeight: number; logicalWidth?: number; logicalHeight?: number };
-      }[];
-    };
-  },
-  deviceId: string,
-): { width: number; height: number } | null {
-  const dev = plugin.getDiscoveryState().devices.find((d) => d.id === deviceId);
-  if (!dev) return null;
-  const width = dev.capabilities.nativeWidth || dev.capabilities.logicalWidth || 0;
-  const height = dev.capabilities.nativeHeight || dev.capabilities.logicalHeight || 0;
-  return width > 0 && height > 0 ? { width, height } : null;
 }
 
 export interface ChatTaskRoutesDeps {
@@ -248,202 +222,7 @@ function parseSessionIdParam(c: Context): string {
 
 export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): void {
   installRouteErrorHandler(app);
-  const wiredControllers = new WeakSet<object>();
-  const activeTurnLeases = new WeakMap<object, () => Promise<void>>();
-  const activeDeviceTurns = new Map<string, string>();
-  const splitterCacheDir = path.join(deps.paths.dataRoot, "cache", "splitter");
-
-  const assertDeviceTurnAvailable = (pluginId: PluginId, deviceId: DeviceId, sessionId: string) => {
-    const deviceKey = `${pluginId}:${deviceId}`;
-    const owner = activeDeviceTurns.get(deviceKey);
-    const activeOther =
-      owner && owner !== sessionId
-        ? owner
-        : deps.sessionRegistry
-            .list()
-            .find(
-              (ctrl) =>
-                ctrl.pluginId === pluginId &&
-                ctrl.deviceId === deviceId &&
-                ctrl.sessionId !== sessionId &&
-                ctrl.isTurnActive,
-            )?.sessionId;
-    if (activeOther) {
-      throw new HttpRouteError(409, CORE_ERROR_CODES.DEVICE_BUSY, `Device '${deviceKey}' is busy with session '${activeOther}'`);
-    }
-  };
-
-  const ensureDeviceController = async (opts: {
-    pluginId: PluginId;
-    deviceId: DeviceId;
-    sessionId: string;
-    interactionMode: "interactive" | "non_interactive";
-  }) => {
-    const plugin = deps.pluginRegistry.getPlugin(opts.pluginId);
-    if (!plugin) {
-      throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Plugin '${opts.pluginId}' not found`);
-    }
-    const settings = await deps.settingsStore.load();
-    const piCfg = resolvePiModelConfig(settings);
-    let latestSkyCfg = resolveSkydiveModelConfig(settings);
-    let latestResolvedSky = resolveLlmEndpoint(latestSkyCfg, deps.hostEnv);
-    const ep = deps.getServerEndpoint();
-    const ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
-    const platform = await resolveDevicePlatform(plugin, opts.deviceId);
-    const skills = await deps.pluginRegistry.getPluginSkills(opts.pluginId);
-    const firstSkillDir = skills.find((s) => s.sourcePath)?.sourcePath;
-    const emitNormalizedCue = (cue: {
-      kind: "tap" | "swipe";
-      nx: number;
-      ny: number;
-      nx2?: number;
-      ny2?: number;
-      label?: string;
-    }) => {
-      deps.onVisualCue?.(opts.pluginId, opts.deviceId, {
-        type: "visual_cue",
-        kind: cue.kind,
-        nx: cue.nx,
-        ny: cue.ny,
-        ...(cue.nx2 !== undefined ? { nx2: cue.nx2 } : {}),
-        ...(cue.ny2 !== undefined ? { ny2: cue.ny2 } : {}),
-        ...(cue.label ? { label: cue.label } : {}),
-      });
-    };
-
-    const controller = deps.sessionRegistry.getOrCreate({
-      sessionId: opts.sessionId,
-      pluginId: opts.pluginId,
-      deviceId: opts.deviceId,
-      platform,
-      cwd: deps.paths.dataRoot,
-      sessionDir: deps.paths.piSessionsDir,
-      mediaRoot: deps.paths.chatMediaDir,
-      port: plugin,
-      toolDispatcher: deps.toolDispatcher,
-      llmConfig: piCfg,
-      getLlmConfig: async () => resolvePiModelConfig(await deps.settingsStore.load()),
-      thinkingLevel: piCfg.thinkingLevel,
-      interactionMode: opts.interactionMode,
-      hostEnv: deps.hostEnv,
-      getPluginSkills: (pid) => {
-        if (pid !== opts.pluginId) return null;
-        return {
-          pluginId: opts.pluginId,
-          skillsDir: firstSkillDir ? firstSkillDir.replace(/[/\\][^/\\]+[/\\]SKILL\.md$/i, "") : undefined,
-          skills: skills.filter((s) => !s.sourcePath).map((s) => ({ name: s.name, markdown: s.markdown })),
-        };
-      },
-      onTurnStart: async (pid, did) => {
-        const deviceKey = `${pid}:${did}`;
-        const owner = activeDeviceTurns.get(deviceKey);
-        if (owner && owner !== opts.sessionId) {
-          throw new HttpRouteError(409, CORE_ERROR_CODES.DEVICE_BUSY, `Device '${deviceKey}' is busy with session '${owner}'`);
-        }
-        activeDeviceTurns.set(deviceKey, opts.sessionId);
-        try {
-          const release = deps.onTurnLease ? await deps.onTurnLease(pid, did) : async () => {};
-          const prev = activeTurnLeases.get(controller);
-          activeTurnLeases.set(controller, release);
-          if (prev) await prev().catch(() => {});
-        } catch (err) {
-          if (activeDeviceTurns.get(deviceKey) === opts.sessionId) activeDeviceTurns.delete(deviceKey);
-          throw err;
-        }
-      },
-      onTurnEnd: async (pid, did) => {
-        const deviceKey = `${pid}:${did}`;
-        if (activeDeviceTurns.get(deviceKey) === opts.sessionId) activeDeviceTurns.delete(deviceKey);
-        const release = activeTurnLeases.get(controller);
-        activeTurnLeases.delete(controller);
-        await release?.().catch(() => {});
-      },
-      runSkydive: async (input, signal, onProgress) => {
-        const freshSettings = await deps.settingsStore.load();
-        const freshSkyCfg = resolveSkydiveModelConfig(freshSettings);
-        const freshResolvedSky = resolveLlmEndpoint(freshSkyCfg, deps.hostEnv);
-        latestSkyCfg = freshSkyCfg;
-        latestResolvedSky = freshResolvedSky;
-        const freshEp = deps.getServerEndpoint();
-        const freshOspUrl = `${freshEp.protocol ?? "http"}://${formatLoopbackHost(freshEp.bindHost)}:${freshEp.port}`;
-        return runSkydiveCase({
-          ...input,
-          pluginId: opts.pluginId,
-          deviceId: opts.deviceId,
-          platform,
-          runsDir: deps.paths.runsDir,
-          splitterCacheDir,
-          repoRoot: deps.repoRoot,
-          skydiveDir: deps.skydiveDir,
-          ospBaseUrl: freshOspUrl,
-          ospToken: freshEp.token,
-          ...(freshEp.caCertPath ? { ospCaCertPath: freshEp.caCertPath } : {}),
-          llm: {
-            provider: freshResolvedSky.provider,
-            baseUrl: freshResolvedSky.baseUrl,
-            model: freshResolvedSky.model,
-            apiKey: freshResolvedSky.apiKey,
-            dialect: freshSkyCfg.dialect,
-            statefulKvCache: freshResolvedSky.statefulKvCache,
-            headers: freshResolvedSky.headers,
-          },
-          baseEnv: deps.hostEnv,
-          minFreeBytes: freshSettings.storage.minFreeBytes,
-          maxRuns: freshSettings.storage.maxRuns,
-          maxBytes: freshSettings.storage.maxBytes,
-          childRegistry: deps.childRegistryHook,
-          resolveLaunch: deps.extHooks?.skydiveExtension?.resolveLaunch,
-          signal,
-          getStreamDimensions: () => getDeviceStreamDimensions(plugin, opts.deviceId),
-          onVisualCue: emitNormalizedCue,
-          onProgress: onProgress
-            ? (u) => onProgress(u.text, u.stageIndex, u.stageTotal, u.phase)
-            : undefined,
-        });
-      },
-      getDefaultSkydiveConfig: () => ({
-        runsDir: deps.paths.runsDir,
-        splitterCacheDir,
-        repoRoot: deps.repoRoot,
-        skydiveDir: deps.skydiveDir,
-        ospBaseUrl,
-        ospToken: ep.token,
-        ...(ep.caCertPath ? { ospCaCertPath: ep.caCertPath } : {}),
-        llm: {
-          provider: latestResolvedSky.provider,
-          baseUrl: latestResolvedSky.baseUrl,
-          model: latestResolvedSky.model,
-          apiKey: latestResolvedSky.apiKey,
-          dialect: latestSkyCfg.dialect,
-          statefulKvCache: latestResolvedSky.statefulKvCache,
-          headers: latestResolvedSky.headers,
-        },
-        baseEnv: deps.hostEnv,
-      }),
-      piExtension: deps.extHooks?.piExtension,
-    });
-
-    if (!wiredControllers.has(controller)) {
-      wiredControllers.add(controller);
-      controller.on("event", (payload: Record<string, unknown>) => {
-        deps.onChatEvent?.(
-          {
-            pluginId: controller.pluginId,
-            deviceId: controller.deviceId,
-            sessionId: controller.sessionId,
-            ...payload,
-          },
-          {
-            pluginId: controller.pluginId,
-            deviceId: controller.deviceId,
-            sessionId: controller.sessionId,
-          },
-        );
-      });
-    }
-    await controller.hydrateProjection();
-    return { controller, plugin, settings, skyCfg: latestSkyCfg, resolvedSky: latestResolvedSky, ep, ospBaseUrl, platform };
-  };
+  const { activeDeviceTurns, assertDeviceTurnAvailable, ensureDeviceController, splitterCacheDir } = createChatSessionRouting(deps);
 
   app.get("/api/v1/sessions", async (c) => {
     const rawLimit = c.req.query("limit");
@@ -485,6 +264,9 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     if (!controller) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
     }
+    if (controller.isTurnActive) {
+      throw new HttpRouteError(409, CORE_ERROR_CODES.DEVICE_BUSY, "Cannot compact an active session");
+    }
     const maybeCompact = (controller as { compactContext?: () => Promise<unknown> }).compactContext;
     if (typeof maybeCompact !== "function") {
       return c.json(
@@ -499,6 +281,17 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     }
     const result = await maybeCompact.call(controller);
     return c.json({ ok: true, sessionId, result: result ?? null });
+  });
+
+  app.post("/api/v1/sessions/:sessionId/steer", jsonValidator(z.object({ text: z.string().trim().min(1) })), async (c) => {
+    const sessionId = parseSessionIdParam(c);
+    const { text } = c.req.valid("json");
+    deps.onActivity?.();
+    const controller = deps.sessionRegistry.get(sessionId);
+    if (!await controller?.steer(text)) {
+      throw new HttpRouteError(409, CORE_ERROR_CODES.BAD_REQUEST, "Session has no active Pi turn accepting steering");
+    }
+    return c.json({ ok: true, steered: true });
   });
 
   app.get("/api/v1/sessions/:sessionId", async (c) => {
@@ -577,7 +370,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         });
       }
       assertDeviceTurnAvailable(target.pluginId, target.deviceId, sessionId);
-      const { controller } = await ensureDeviceController({
+      const controller = await ensureDeviceController({
         pluginId: target.pluginId,
         deviceId: target.deviceId,
         sessionId,
@@ -735,7 +528,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           });
         }
         assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
-        const { controller } = await ensureDeviceController({
+        const controller = await ensureDeviceController({
           pluginId,
           deviceId,
           sessionId,
@@ -797,6 +590,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         publishUpdate();
 
         const turnPromise = controller.enqueueTurn({
+          turnId: taskId,
           prompt: turnPrompt,
           interactionMode: "non_interactive",
           ...(skydiveFixtures ? { skydiveFixtures } : {}),

@@ -242,7 +242,7 @@ export {
   type HostToolProgressUpdate,
   type ToolResultCustomTrimPolicy,
 } from "./pi/pure-output-trim.ts";
-export type { HostToolDefinition, HostToolsContext } from "./pi/host-tools.ts";
+export type { HostToolDefinition, HostToolsContext, SessionDeviceTarget } from "./pi/host-tools.ts";
 export {
   AGUI_EVENT_TYPES,
   AGUI_SURFACE_KINDS,

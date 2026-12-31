@@ -106,6 +106,13 @@ export class SessionRegistry implements AsyncDisposable {
     return queue.add(fn) as Promise<T>;
   }
 
+  withCurrentController<T>(controller: SessionController, fn: () => Promise<T>): Promise<T> {
+    return this.withSessionLock(controller.sessionId, async () => {
+      if (this.get(controller.sessionId) !== controller) throw new Error("Session controller is no longer current");
+      return fn();
+    });
+  }
+
   getOrCreate(opts: SessionControllerOptions): SessionController {
     const existing = this.get(opts.sessionId);
     if (existing) {
