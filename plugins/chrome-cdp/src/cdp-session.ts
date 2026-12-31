@@ -35,13 +35,6 @@ import {
 } from "./cdp-targets.ts";
 import { importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 import { buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
-import {
-  normalizeEvenSize,
-  spawnXvfb,
-  X11H264Capture,
-  type ChromeStreamBackend,
-  type XvfbHandle,
-} from "./h264-x11-stream.ts";
 import { clampViewportSize, computeScreencastSize, mapDeviceInputToCdp, type LocateCoordSpace } from "./input-map.ts";
 import { matchesViewportAspect } from "./jpeg-size.ts";
 import {
@@ -54,6 +47,12 @@ import {
   type ManagedChromeRuntime,
   type ManagedSubprocess,
 } from "./process-safety.ts";
+import {
+  buildSelkiesBasePath,
+  createReattachedSelkiesHandle,
+  tryStartSelkiesWayland,
+  type SelkiesWaylandHandle,
+} from "./selkies-session.ts";
 import {
   attachReady,
   beginClosing,
@@ -75,6 +74,7 @@ import {
   type HttpMockRuleInput,
 } from "./web-network.ts";
 
+export type ChromeStreamBackend = "selkies" | "screencast";
 export type { ChromeTabInfo } from "./cdp-targets.ts";
 export { OspPluginError } from "@anyscreendive/protocol";
 
@@ -125,9 +125,9 @@ export class ChromeCdpSession {
   private streamHeight: number;
   private deviceScaleFactor: number;
   private readonly quality: number;
+  private readonly pluginDataDir?: string;
   private backend: ChromeStreamBackend;
-  private xvfb: XvfbHandle | null = null;
-  private readonly x11Capture: X11H264Capture;
+  private selkies: SelkiesWaylandHandle | null = null;
   private cachedFrame: CachedFrame | null = null;
   private lastInputAtMs = 0;
   private tabs: ChromeTabInfo[] = [];
@@ -135,6 +135,7 @@ export class ChromeCdpSession {
   constructor(opts: {
     record: BrowserInstanceRecord;
     logger: SessionLogger;
+    pluginDataDir?: string;
     streamBackend?: ChromeStreamBackend;
     onUrlChanged: (url: string) => void;
     onViewportChanged: (width: number, height: number) => Promise<void>;
@@ -145,6 +146,7 @@ export class ChromeCdpSession {
   }) {
     this.record = opts.record;
     this.logger = opts.logger;
+    this.pluginDataDir = opts.pluginDataDir;
     this.backend = opts.streamBackend ?? "screencast";
     this.onUrlChanged = opts.onUrlChanged;
     this.onViewportChanged = opts.onViewportChanged;
@@ -155,35 +157,20 @@ export class ChromeCdpSession {
     this.currentUrl = opts.record.lastURL || "about:blank";
     this.viewportWidth = opts.record.viewportWidth;
     this.viewportHeight = opts.record.viewportHeight;
-    this.deviceScaleFactor = this.backend === "x11-h264" ? 1 : opts.record.deviceScaleFactor === 1 ? 1 : 2;
+    this.deviceScaleFactor = this.backend === "selkies" ? 1 : opts.record.deviceScaleFactor === 1 ? 1 : 2;
     this.quality = Math.min(100, Math.max(40, Math.round(opts.record.quality || 85)));
-    const target = this.computeStreamDims(this.viewportWidth, this.viewportHeight);
+    const target = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
     this.frameWidth = this.streamWidth = target.maxWidth;
     this.frameHeight = this.streamHeight = target.maxHeight;
-    this.x11Capture = new X11H264Capture({
-      logger: this.logger,
-      onPacket: (pkt) => this.broadcastBinary(pkt),
-      onExit: (reason) => {
-        if (this.state.phase === "attached" && this.backend === "x11-h264") {
-          this.state = patchAttached(this.state, { screencast: "stopped" });
-          if (this.subscribers.size > 0) this.logger.warn(`x11-h264 stream exited for ${this.record.id}: ${reason}`);
-        }
-      },
-    });
   }
 
   get streamBackend(): ChromeStreamBackend { return this.backend; }
-  private computeStreamDims(w: number, h: number): { maxWidth: number; maxHeight: number } {
-    if (this.backend === "x11-h264") {
-      const even = normalizeEvenSize(w, h);
-      return { maxWidth: even.width, maxHeight: even.height };
-    }
-    return computeScreencastSize(w, h, this.deviceScaleFactor);
-  }
+  get selkiesPort(): number { return this.selkies?.port ?? 0; }
+  get selkiesBasePath(): string { return this.selkies?.basePath ?? buildSelkiesBasePath(this.record.id); }
   private setBackend(next: ChromeStreamBackend): void {
     this.backend = next;
-    this.deviceScaleFactor = next === "x11-h264" ? 1 : this.record.deviceScaleFactor === 1 ? 1 : 2;
-    const t = this.computeStreamDims(this.viewportWidth, this.viewportHeight);
+    this.deviceScaleFactor = next === "selkies" ? 1 : this.record.deviceScaleFactor === 1 ? 1 : 2;
+    const t = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
     this.frameWidth = this.streamWidth = t.maxWidth;
     this.frameHeight = this.streamHeight = t.maxHeight;
   }
@@ -238,17 +225,16 @@ export class ChromeCdpSession {
   private async cleanupOwnedLaunch(procHandle: ChromeProcess, clearRuntime: boolean): Promise<void> {
     if (procHandle.ownership === "owned") {
       await this.terminateProcess(procHandle, 1_500);
-      await this.stopXvfb(true);
+      await this.stopSelkies();
     }
     if (clearRuntime) await this.writeRuntime(null).catch(() => {});
   }
 
-  private async stopXvfb(owned: boolean): Promise<void> {
-    const xvfb = this.xvfb;
-    if (!xvfb) return;
-    this.xvfb = null;
-    if (owned && xvfb.proc.exitCode === null) await terminateChildTreeAsync(xvfb.proc, "linux", 1_000).catch(() => {});
-    else if (xvfb.pid > 1) { try { process.kill(xvfb.pid, "SIGTERM"); } catch {} }
+  private async stopSelkies(): Promise<void> {
+    const sk = this.selkies;
+    if (!sk) return;
+    this.selkies = null;
+    await sk.stop().catch(() => {});
   }
 
   private async startInternal(timeoutMs: number): Promise<void> {
@@ -263,11 +249,17 @@ export class ChromeCdpSession {
     if (persisted && (await probeLiveManagedChrome(persisted))) {
       if (this.isStartCancelled()) return;
       this.logger.info(`Re-attaching to live Chrome ${this.record.id} (pid=${persisted.pid}, port=${persisted.cdpPort})`);
-      if (persisted.xvfbDisplay !== undefined && existsSync(`/tmp/.X11-unix/X${persisted.xvfbDisplay}`)) {
-        this.xvfb = { display: persisted.xvfbDisplay, width: Math.max(2560, this.viewportWidth), height: Math.max(1440, this.viewportHeight), pid: persisted.xvfbPid ?? 0, proc: { pid: persisted.xvfbPid, exitCode: null, signalCode: null, kill: () => false } };
-        this.setBackend("x11-h264");
-      } else if (this.backend === "x11-h264") {
-        this.logger.warn(`Live Chrome ${this.record.id} has no Xvfb display; keeping CDP screencast until restart`);
+      if (persisted.selkiesPort && persisted.xdgRuntimeDir && existsSync(persisted.xdgRuntimeDir)) {
+        this.selkies = createReattachedSelkiesHandle({
+          deviceId: this.record.id,
+          port: persisted.selkiesPort,
+          pid: persisted.selkiesPid,
+          xdgRuntimeDir: persisted.xdgRuntimeDir,
+          waylandDisplay: persisted.waylandDisplay,
+        });
+        this.setBackend("selkies");
+      } else if (this.backend === "selkies") {
+        this.logger.warn(`Live Chrome ${this.record.id} has no Selkies session; keeping CDP screencast until restart`);
         this.setBackend("screencast");
       }
       cdpPort = persisted.cdpPort;
@@ -280,23 +272,30 @@ export class ChromeCdpSession {
         const detail = clean.reason === "owner_alive" ? `owner pid=${clean.ownerPid} alive` : "probe uncertain";
         throw new Error(`Cannot start Chrome for ${this.record.id}: Singleton lock held (${detail})`);
       }
-      if (this.backend === "x11-h264") {
-        this.xvfb = await spawnXvfb(this.viewportWidth, this.viewportHeight, this.abortController.signal);
+      if (this.backend === "selkies" && this.pluginDataDir) {
+        this.selkies = await tryStartSelkiesWayland({
+          pluginDataDir: this.pluginDataDir,
+          deviceId: this.record.id,
+          userDataDir: this.record.userDataDirPath,
+          width: this.viewportWidth,
+          height: this.viewportHeight,
+          logger: this.logger,
+          signal: this.abortController.signal,
+        });
+        if (!this.selkies) this.setBackend("screencast");
       }
       const launched = await this.spawnManagedChrome(timeoutMs).catch(async (err) => {
-        await this.stopXvfb(true);
+        await this.stopSelkies();
         throw err;
       });
       cdpPort = launched.cdpPort;
       procHandle = { pid: launched.pid, proc: launched.proc, ownership: "owned" };
       if (this.isStartCancelled()) return this.cleanupOwnedLaunch(procHandle, false);
       this.state = setConnectingProcess(this.state, procHandle, cdpPort);
+      const sk = this.selkies;
       await this.writeRuntime({
-        pid: launched.pid,
-        cdpPort,
-        userDataDir: this.record.userDataDirPath,
-        updatedAt: toUtcIsoSecond(Date.now()),
-        ...(this.xvfb ? { xvfbDisplay: this.xvfb.display, xvfbPid: this.xvfb.pid } : {}),
+        pid: launched.pid, cdpPort, userDataDir: this.record.userDataDirPath, updatedAt: toUtcIsoSecond(Date.now()),
+        ...(sk ? { selkiesPort: sk.port, selkiesPid: sk.pid, xdgRuntimeDir: sk.xdgRuntimeDir, waylandDisplay: sk.waylandDisplay } : {}),
       });
       if (this.isStartCancelled()) return this.cleanupOwnedLaunch(procHandle, true);
     }
@@ -316,14 +315,14 @@ export class ChromeCdpSession {
   }
 
   private async spawnManagedChrome(timeoutMs: number): Promise<{ pid: number; cdpPort: number; proc: ManagedSubprocess }> {
-    const useX11 = this.backend === "x11-h264" && this.xvfb !== null;
+    const useWayland = this.backend === "selkies" && this.selkies !== null;
     const args = buildManagedChromeLaunchArgs({
       userDataDir: this.record.userDataDirPath,
       profileDirectory: this.record.profileDirectory,
       viewportWidth: this.viewportWidth,
       viewportHeight: this.viewportHeight,
-      headless: useX11 ? false : this.record.headless,
-      x11AppMode: useX11,
+      headless: useWayland ? false : this.record.headless,
+      waylandKiosk: useWayland,
       logger: this.logger,
       initialUrl: "about:blank",
     });
@@ -332,7 +331,17 @@ export class ChromeCdpSession {
       detached: process.platform !== "win32",
       reject: false,
       cleanup: false,
-      ...(useX11 && this.xvfb ? { env: { ...process.env, DISPLAY: `:${this.xvfb.display}` } } : {}),
+      ...(useWayland && this.selkies
+        ? {
+            env: {
+              ...process.env,
+              XDG_RUNTIME_DIR: this.selkies.xdgRuntimeDir,
+              WAYLAND_DISPLAY: this.selkies.waylandDisplay,
+              XCURSOR_THEME: "Adwaita",
+              XCURSOR_SIZE: "48",
+            },
+          }
+        : {}),
     });
     const sub: ManagedSubprocess = proc;
     this.state = setConnectingProcess(this.state, { pid: proc.pid ?? 0, proc: sub, ownership: "owned" }, null);
@@ -402,7 +411,7 @@ export class ChromeCdpSession {
           5_000,
           "CDP.connect",
         );
-        await applyChromeViewport(client, this.viewportWidth, this.viewportHeight, this.deviceScaleFactor, this.backend === "x11-h264").catch(async (err) => {
+        await applyChromeViewport(client, this.viewportWidth, this.viewportHeight, this.deviceScaleFactor, this.backend === "selkies").catch(async (err) => {
           await client.close().catch(() => {});
           throw err;
         });
@@ -626,12 +635,12 @@ export class ChromeCdpSession {
         }
         detachAbort();
         callbacks.onJsonEvent({ type: "generation", generation: this.generation, currentUrl: this.currentUrl });
-        if (this.backend === "x11-h264") {
-          for (const pkt of this.x11Capture.cachedReplayPackets) callbacks.onBinaryFrame(pkt);
-        } else {
-          callbacks.onBinaryFrame(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
-          if (this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) this.publishJpeg(this.cachedFrame.buf, this.cachedFrame);
+        if (this.backend === "selkies") {
+          resolveReady();
+          return;
         }
+        callbacks.onBinaryFrame(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
+        if (this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) this.publishJpeg(this.cachedFrame.buf, this.cachedFrame);
         if (unsubscribed || !this.subscribers.has(callbacks)) {
           resolveReady();
           return;
@@ -679,15 +688,9 @@ export class ChromeCdpSession {
     for (const sub of this.subscribers) { try { sub.onJsonEvent(ev); } catch {} }
   }
 
-  async startScreencast(isClientResize = false): Promise<void> {
+  async startScreencast(): Promise<void> {
     const attached = this.getAttached();
-    if (!attached || attached.screencast === "running") return;
-    if (this.backend === "x11-h264" && this.xvfb) {
-      const size = normalizeEvenSize(this.viewportWidth, this.viewportHeight);
-      this.state = patchAttached(this.state, { screencast: "running" });
-      await this.x11Capture.start(this.xvfb.display, size.width, size.height, isClientResize);
-      return;
-    }
+    if (!attached || attached.screencast === "running" || this.backend === "selkies") return;
     const { maxWidth, maxHeight } = computeScreencastSize(this.viewportWidth, this.viewportHeight, this.deviceScaleFactor);
     this.state = patchAttached(this.state, { screencast: "running" });
     try {
@@ -705,10 +708,7 @@ export class ChromeCdpSession {
     const attached = this.getAttached();
     if (!attached || attached.screencast !== "running") return;
     this.state = patchAttached(this.state, { screencast: "stopped" });
-    if (this.backend === "x11-h264") {
-      await this.x11Capture.stop();
-      return;
-    }
+    if (this.backend === "selkies") return;
     await attached.client.Page.stopScreencast().catch(() => {});
   }
 
@@ -719,12 +719,8 @@ export class ChromeCdpSession {
     const prevStreamW = this.streamWidth;
     const prevStreamH = this.streamHeight;
     const clamped = clampViewportSize(width, height);
-    const target = this.computeStreamDims(clamped.width, clamped.height);
-    if (this.backend === "x11-h264" && this.xvfb && (target.maxWidth > this.xvfb.width || target.maxHeight > this.xvfb.height)) {
-      await this.onViewportChanged(target.maxWidth, target.maxHeight);
-      throw new OspPluginError({ status: 400, errorCode: "RESIZE_EXCEEDS_DISPLAY", message: `Requested ${target.maxWidth}x${target.maxHeight} exceeds Xvfb display ${this.xvfb.width}x${this.xvfb.height}` });
-    }
-    await applyChromeViewport(attached.client, clamped.width, clamped.height, this.deviceScaleFactor, this.backend === "x11-h264");
+    const target = computeScreencastSize(clamped.width, clamped.height, this.deviceScaleFactor);
+    await applyChromeViewport(attached.client, clamped.width, clamped.height, this.deviceScaleFactor, this.backend === "selkies");
     if (!this.isCurrentClient(attached.client)) return;
     this.viewportWidth = clamped.width;
     this.viewportHeight = clamped.height;
@@ -740,27 +736,29 @@ export class ChromeCdpSession {
     const wasRunning = this.state.phase === "attached" && this.state.screencast === "running";
     if (wasRunning) await this.stopScreencast();
     this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl, navigationState: "idle" });
-    this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, true));
-    if (wasRunning || this.subscribers.size > 0) {
-      let restarted = false;
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          await this.startScreencast(true);
-          restarted = true;
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (attempt === 0) await abortableDelay(150, this.abortController.signal);
+    if (this.backend !== "selkies") {
+      this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, true));
+      if (wasRunning || this.subscribers.size > 0) {
+        let restarted = false;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            await this.startScreencast();
+            restarted = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt === 0) await abortableDelay(150, this.abortController.signal);
+          }
         }
-      }
-      if (!restarted) {
-        const msg = `Restart stream after resize failed: ${String(lastErr)}`;
-        this.logger.error(msg);
-        const failedSubs = [...this.subscribers];
-        this.subscribers.clear();
-        for (const sub of failedSubs) {
-          try { sub.onError?.(1011, msg); } catch {}
+        if (!restarted) {
+          const msg = `Restart stream after resize failed: ${String(lastErr)}`;
+          this.logger.error(msg);
+          const failedSubs = [...this.subscribers];
+          this.subscribers.clear();
+          for (const sub of failedSubs) {
+            try { sub.onError?.(1011, msg); } catch {}
+          }
         }
       }
     }
@@ -768,11 +766,7 @@ export class ChromeCdpSession {
   }
 
   async requestKeyframe(refresh = false): Promise<void> {
-    if (!this.isReady) return;
-    if (this.backend === "x11-h264") {
-      for (const pkt of this.x11Capture.cachedReplayPackets) this.broadcastBinary(pkt);
-      return;
-    }
+    if (!this.isReady || this.backend === "selkies") return;
     if (!refresh && this.cachedFrame && this.isCachedFrameValid(this.cachedFrame)) {
       this.publishJpeg(this.cachedFrame.buf, this.cachedFrame);
       return;
@@ -975,7 +969,6 @@ export class ChromeCdpSession {
     try {
       this.abortController.abort();
       for (const w of [...this.navWaiters]) { this.navWaiters.delete(w); w.resolve(null); }
-      await this.x11Capture.stop().catch(() => {});
       if (clientToFlush && processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
         await withCdpTimeout(clientToFlush.Browser.close(), 1_500, "Browser.close").catch(() => {});
         if (processToHandle.proc) for (let i = 0; i < 15 && isChildAlive(processToHandle.proc, process.platform); i += 1) await new Promise((r) => setTimeout(r, 100));
@@ -983,7 +976,7 @@ export class ChromeCdpSession {
       if (stackToDispose) await stackToDispose.disposeAsync().catch(() => {});
       if (processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned")) {
         await this.terminateProcess(processToHandle, 2_000);
-        await this.stopXvfb(processToHandle.ownership === "owned");
+        await this.stopSelkies();
       }
       await this.writeRuntime(null).catch(() => {});
     } finally {

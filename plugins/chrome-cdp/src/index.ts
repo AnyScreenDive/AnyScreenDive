@@ -42,9 +42,8 @@ import {
   resolveBrowserExecutable,
   type BrowserInstanceRecord,
 } from "./browser-discovery.ts";
-import { ChromeCdpSession, type ChromeTargetSwitchEvent } from "./cdp-session.ts";
+import { ChromeCdpSession, type ChromeStreamBackend, type ChromeTargetSwitchEvent } from "./cdp-session.ts";
 import { type CdpCookieInput } from "./cookie-import.ts";
-import { probeX11H264Support, type ChromeStreamBackend } from "./h264-x11-stream.ts";
 import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
 import { withCdpTimeout } from "./process-safety.ts";
 import {
@@ -53,6 +52,8 @@ import {
   formatUniqueBrowserName,
   syncProfileCookiesIfNeeded,
 } from "./profile-store.ts";
+import { isSelkiesDisabledByEnv, resolveSelkiesWheelSpec } from "./selkies-runtime.ts";
+import { buildSelkiesBasePath } from "./selkies-session.ts";
 import { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 
 export { OspPluginError } from "@anyscreendive/protocol";
@@ -109,8 +110,16 @@ export interface ChromeCdpPluginOptions {
   readonly extractHostProfileCookies?: (directoryName: string) => Promise<CdpCookieInput[]>;
 }
 
+export interface ChromeLiveViewEndpoint {
+  readonly host: string;
+  readonly port: number;
+  readonly basePath: string;
+}
+
 export interface ChromeCdpInProcessPlugin extends OspDevicePlugin {
   getDebugEndpoint(deviceId: string): ChromeDebugEndpoint | null;
+  getLiveViewEndpoint(deviceId: string): ChromeLiveViewEndpoint | null;
+  ensureLiveViewEndpoint(deviceId: string): Promise<ChromeLiveViewEndpoint | null>;
 }
 
 const PLUGIN_ID = parsePluginId("chrome-cdp");
@@ -124,12 +133,13 @@ function toDeviceDto(
   defaultBackend: ChromeStreamBackend,
 ): DeviceDTO {
   const activeBackend = session?.streamBackend ?? defaultBackend;
-  const effectiveDsf = activeBackend === "x11-h264" ? 1 : record.deviceScaleFactor;
+  const effectiveDsf = activeBackend === "selkies" ? 1 : record.deviceScaleFactor;
   const logicalWidth = session?.width ?? record.viewportWidth;
   const logicalHeight = session?.height ?? record.viewportHeight;
   const dims = session
     ? { maxWidth: session.encodedWidth, maxHeight: session.encodedHeight }
     : computeScreencastSize(logicalWidth, logicalHeight, effectiveDsf);
+  const liveViewPath = activeBackend === "selkies" ? `${buildSelkiesBasePath(record.id)}/` : undefined;
   return {
     id: parseDeviceId(record.id),
     pluginId: PLUGIN_ID,
@@ -140,7 +150,7 @@ function toDeviceDto(
     deletable: true,
     capabilities: {
       platform: "web",
-      codecs: activeBackend === "x11-h264" ? ["h264", "jpeg"] : ["jpeg"],
+      codecs: activeBackend === "selkies" ? ["h264", "jpeg"] : ["jpeg"],
       inputs: ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys", "resize"],
       nativeWidth: dims.maxWidth,
       nativeHeight: dims.maxHeight,
@@ -153,6 +163,7 @@ function toDeviceDto(
       browserPath: record.browserPath,
       headless: record.headless,
       streamBackend: activeBackend,
+      ...(liveViewPath ? { liveViewPath } : {}),
       logicalWidth,
       logicalHeight,
       deviceScaleFactor: effectiveDsf,
@@ -175,7 +186,10 @@ export const createPlugin = async (
     browsersDir: options.browsersDir,
   });
   const profileStore = new BrowserProfileStore(path.join(store.instancesDir, "profiles"));
-  const defaultBackend: ChromeStreamBackend = (await probeX11H264Support()) ? "x11-h264" : "screencast";
+  const defaultBackend: ChromeStreamBackend =
+    process.platform === "linux" && !isSelkiesDisabledByEnv() && (process.env.ANYSCREENDIVE_SELKIES_BIN?.trim() || resolveSelkiesWheelSpec())
+      ? "selkies"
+      : "screencast";
   const sessions = new Map<string, ChromeCdpSession>();
   const leases = new Map<string, { leaseId: string; expiresAtMs: number }>();
   const recordsById = new Map<string, BrowserInstanceRecord>();
@@ -203,6 +217,7 @@ export const createPlugin = async (
     const session = new ChromeCdpSession({
       record,
       logger: ctx.logger,
+      pluginDataDir: ctx.dataDir,
       streamBackend: defaultBackend,
       onUrlChanged: (url) => {
         void store.updateLastURL(record.id, url).catch(() => {});
@@ -469,6 +484,28 @@ export const createPlugin = async (
         cdpPort: session.cdpPort,
         activeTargetId: session.activeTargetId,
         isScreencasting: session.isScreencasting,
+      };
+    },
+
+    getLiveViewEndpoint(deviceId: string): ChromeLiveViewEndpoint | null {
+      const session = sessions.get(deviceId);
+      if (!session || session.streamBackend !== "selkies" || session.selkiesPort <= 0) return null;
+      return {
+        host: "127.0.0.1",
+        port: session.selkiesPort,
+        basePath: session.selkiesBasePath,
+      };
+    },
+
+    async ensureLiveViewEndpoint(deviceId: string): Promise<ChromeLiveViewEndpoint | null> {
+      if (!recordsById.has(deviceId)) return null;
+      const session = getOrCreateSession(deviceId);
+      await session.ensureStarted(60_000);
+      if (session.streamBackend !== "selkies" || session.selkiesPort <= 0) return null;
+      return {
+        host: "127.0.0.1",
+        port: session.selkiesPort,
+        basePath: session.selkiesBasePath,
       };
     },
   };

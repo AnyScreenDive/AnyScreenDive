@@ -22,8 +22,10 @@ export interface ManagedChromeRuntime {
   readonly cdpPort: number;
   readonly userDataDir: string;
   readonly updatedAt: string;
-  readonly xvfbDisplay?: number;
-  readonly xvfbPid?: number;
+  readonly selkiesPort?: number;
+  readonly selkiesPid?: number;
+  readonly xdgRuntimeDir?: string;
+  readonly waylandDisplay?: string;
 }
 
 export type LockCleanResult =
@@ -304,7 +306,7 @@ export function buildManagedChromeLaunchArgs(opts: {
   viewportWidth: number;
   viewportHeight: number;
   headless?: boolean;
-  x11AppMode?: boolean;
+  waylandKiosk?: boolean;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   logger?: { warn(msg: string): void };
@@ -318,11 +320,21 @@ export function buildManagedChromeLaunchArgs(opts: {
   }
   const initialUrl = opts.initialUrl || "about:blank";
   return [
-    ...(opts.x11AppMode
-      ? ["--kiosk", "--window-position=0,0", "--test-type", "--disable-infobars", "--disable-session-crashed-bubble", "--hide-crash-restore-bubble"]
+    ...(opts.waylandKiosk
+      ? [
+          "--ozone-platform=wayland",
+          "--enable-features=UseOzonePlatform",
+          "--kiosk",
+          "--test-type",
+          "--disable-infobars",
+          "--disable-session-crashed-bubble",
+          "--hide-crash-restore-bubble",
+          "--disable-gpu",
+        ]
       : opts.headless !== false
         ? ["--headless=new"]
         : []),
+    "--disable-smooth-scrolling",
     "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
     `--user-data-dir=${opts.userDataDir}`,

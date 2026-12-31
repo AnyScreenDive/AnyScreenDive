@@ -439,8 +439,10 @@ export class BrowserInstanceStore {
           cdpPort: parsed.cdpPort,
           userDataDir: parsed.userDataDir,
           updatedAt: parsed.updatedAt,
-          ...(typeof parsed.xvfbDisplay === "number" ? { xvfbDisplay: parsed.xvfbDisplay } : {}),
-          ...(typeof parsed.xvfbPid === "number" ? { xvfbPid: parsed.xvfbPid } : {}),
+          ...(typeof parsed.selkiesPort === "number" ? { selkiesPort: parsed.selkiesPort } : {}),
+          ...(typeof parsed.selkiesPid === "number" ? { selkiesPid: parsed.selkiesPid } : {}),
+          ...(typeof parsed.xdgRuntimeDir === "string" ? { xdgRuntimeDir: parsed.xdgRuntimeDir } : {}),
+          ...(typeof parsed.waylandDisplay === "string" ? { waylandDisplay: parsed.waylandDisplay } : {}),
         };
       }
       return null;

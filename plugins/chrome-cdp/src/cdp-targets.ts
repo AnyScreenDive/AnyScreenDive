@@ -234,11 +234,11 @@ export async function applyChromeViewport(
   width: number,
   height: number,
   deviceScaleFactor: number,
-  x11WindowBounds = false,
+  waylandKiosk = false,
 ): Promise<void> {
   try {
     const { windowId } = await withCdpTimeout(client.Browser.getWindowForTarget({}), 2_500, "Browser.getWindowForTarget");
-    if (x11WindowBounds) {
+    if (waylandKiosk) {
       await withCdpTimeout(
         client.Browser.setWindowBounds({
           windowId,
@@ -247,9 +247,10 @@ export async function applyChromeViewport(
         2_500,
         "Browser.setWindowBounds",
       ).catch(() => {});
-    } else {
-      await withCdpTimeout(client.send("Browser.setContentsSize", { windowId, width, height }), 2_500, "Browser.setContentsSize");
+      await waitForRafCommits(client);
+      return;
     }
+    await withCdpTimeout(client.send("Browser.setContentsSize", { windowId, width, height }), 2_500, "Browser.setContentsSize");
   } catch (error) {
     if (asRecord(asRecord(error)?.response)?.code !== -32601) throw error;
   }
