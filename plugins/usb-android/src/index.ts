@@ -165,9 +165,31 @@ export function buildDeviceList(
   return results;
 }
 
-export type { PathResolver } from "./adb.ts";
-export { AdbClient } from "./adb.ts";
-export { resolveScrcpyServer } from "./scrcpy-stream.ts";
+export type {
+  AdbDeviceKind,
+  AdbDeviceState,
+  AdbDiscoveredDevice,
+  ForwardRecord,
+  PathResolver,
+  StoredWirelessDevice,
+  WirelessInstanceConfig,
+} from "./adb.ts";
+export {
+  AdbClient,
+  getAdbStateHint,
+  isLoopbackHostname,
+  parseAdbDevices,
+  parseWirelessHostPort,
+  parseWirelessInstanceInput,
+  resolveOptionalPath,
+  WIRELESS_INSTANCE_CONFIG_SCHEMA,
+  WirelessInstanceStore,
+} from "./adb.ts";
+export {
+  resolveScrcpyServer,
+  ScrcpyDeviceSession,
+  type ScrcpyServerInfo,
+} from "./scrcpy-stream.ts";
 
 export interface UsbAndroidPluginOptions {
   readonly allowLinux?: boolean;

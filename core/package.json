@@ -12,6 +12,7 @@
   "main": "./dist/core.mjs",
   "exports": {
     ".": "./dist/core.mjs",
+    "./extension": "./src/extension.ts",
     "./cli": "./dist/cli.mjs",
     "./cli/*": "./src/cli/*.ts",
     "./core-runtime": "./dist/core-runtime.mjs",

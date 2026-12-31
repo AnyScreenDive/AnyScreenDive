@@ -4,6 +4,10 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./media-worker": "./src/workers/media-worker.ts"
+  },
   "engines": { "node": ">=24.0.0" },
   "repository": {
     "type": "git",
@@ -19,25 +23,25 @@
     "@anyscreendive/protocol": "file:../../packages/protocol",
     "@assistant-ui/react": "^0.15.46",
     "@base-ui/react": "^1.10.0",
-    "@tanstack/react-virtual": "^3.13.0",
+    "@tanstack/react-virtual": "^3.15.4",
     "fast-json-patch": "^3.2.1",
     "i18next": "^25.0.0",
-    "lucide-react": "^0.511.0",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "react-i18next": "^15.5.0",
     "react-markdown": "^10.1.0",
     "react-textarea-autosize": "^8.5.9",
     "reconnecting-websocket": "^4.4.0",
     "remark-gfm": "^4.0.1",
-    "sonner": "^2.0.3",
-    "zustand": "^5.0.5"
+    "sonner": "^2.0.8",
+    "zustand": "^5.1.1"
   },
   "devDependencies": {
     "@tailwindcss/cli": "^4.1.0",
     "@types/node": "^22.15.0",
-    "@types/react": "^19.1.0",
-    "@types/react-dom": "^19.1.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "esbuild": "^0.25.5",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.8.3"
