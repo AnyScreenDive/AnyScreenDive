@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import net from "node:net";
@@ -10,6 +11,7 @@ import { runCli, EXIT_OK, EXIT_USAGE } from "../src/cli/index.ts";
 import { resolveCorePaths } from "../src/config/paths.ts";
 import { startCoreServer } from "../src/server/index.ts";
 import { PasswordStore, PasswordStoreError } from "../src/server/password-store.ts";
+import { computeCertSha256Fingerprint } from "../src/server/tls.ts";
 import { renderLocalCaSetupHtml } from "../src/server/setup-page.ts";
 import type { CoreLogger } from "../src/shared/utils.ts";
 
@@ -131,6 +133,9 @@ test("renderLocalCaSetupHtml: custom brand, zero external resources, inline SVG 
   assert.ok(html.includes("CustomBrand"));
   assert.ok(html.includes("custom-ca.crt"));
   assert.ok(html.includes("203.0.113.42:19639"));
+  assert.ok(html.includes("curl -fsSL http://203.0.113.42:19639/tls/trust.sh | bash"));
+  assert.ok(html.includes("irm http://203.0.113.42:19639/tls/trust.ps1 | iex"));
+  assert.ok(html.includes("<details class=\"manual\">"));
   assert.ok(html.includes("继续前往 203.0.113.42（不安全）"));
   assert.ok(html.includes("NET::ERR_CERT_AUTHORITY_INVALID"));
   assert.ok(html.includes("AA:AA:AA"));
@@ -194,6 +199,46 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
     assert.match(caHttpRes.head, /^HTTP\/1\.1 200 OK/i);
     assert.match(caHttpRes.head, /Content-Disposition: attachment; filename="anyscreendive-ca\.crt"/i);
     assert.equal(caHttpRes.body, caPem);
+
+    const expectedFp = computeCertSha256Fingerprint(caPem);
+    assert.ok(expectedFp);
+    const expectedFpHex = expectedFp.replace(/:/g, "").toLowerCase();
+    const trustShRes = splitHttpResponse(
+      await sendRawHttp(
+        handle.port,
+        `GET /tls/trust.sh HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    assert.match(trustShRes.head, /^HTTP\/1\.1 200 OK/i);
+    assert.match(trustShRes.head, /Content-Type: text\/x-shellscript; charset=utf-8/i);
+    assert.match(trustShRes.head, /X-Content-Type-Options: nosniff/i);
+    assert.match(trustShRes.head, /Cache-Control: no-store/i);
+    assert.ok(trustShRes.body.includes(expectedFpHex));
+    assert.ok(trustShRes.body.includes("/usr/local/share/ca-certificates/"));
+    assert.ok(trustShRes.body.includes("/etc/pki/ca-trust/source/anchors/"));
+    if (process.platform !== "win32") {
+      execFileSync("bash", ["-n"], { input: trustShRes.body });
+    }
+
+    const trustPsRes = splitHttpResponse(
+      await sendRawHttp(
+        handle.port,
+        `GET /tls/trust.ps1 HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: close\r\n\r\n`,
+      ),
+    );
+    assert.match(trustPsRes.head, /^HTTP\/1\.1 200 OK/i);
+    assert.match(trustPsRes.head, /Content-Type: text\/plain; charset=utf-8/i);
+    assert.match(trustPsRes.head, /X-Content-Type-Options: nosniff/i);
+    assert.match(trustPsRes.head, /Cache-Control: no-store/i);
+    assert.ok(trustPsRes.body.includes(expectedFpHex));
+    assert.ok(trustPsRes.body.includes("Import-Certificate"));
+    assert.ok(trustPsRes.body.includes("Cert:\\CurrentUser\\Root"));
+
+    const badHostSh = await sendRawHttp(
+      handle.port,
+      `GET /tls/trust.sh HTTP/1.1\r\nHost: evil.example:${handle.port}\r\nConnection: close\r\n\r\n`,
+    );
+    assert.match(badHostSh, /^HTTP\/1\.1 403 Forbidden/i);
 
     const badHost = await sendRawHttp(
       handle.port,
@@ -388,6 +433,18 @@ test("custom TLS tier keeps plain HTTP GET / as 308 -> https:// (no /setup)", as
       `GET /setup HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: close\r\n\r\n`,
     );
     assert.match(setupRes, /^HTTP\/1\.1 308 Permanent Redirect/i);
+
+    const trustShRes = await sendRawHttp(
+      handle.port,
+      `GET /tls/trust.sh HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: close\r\n\r\n`,
+    );
+    assert.match(trustShRes, /^HTTP\/1\.1 308 Permanent Redirect/i);
+
+    const trustPsRes = await sendRawHttp(
+      handle.port,
+      `GET /tls/trust.ps1 HTTP/1.1\r\nHost: 127.0.0.1:${handle.port}\r\nConnection: close\r\n\r\n`,
+    );
+    assert.match(trustPsRes, /^HTTP\/1\.1 308 Permanent Redirect/i);
   } finally {
     await handle.stop();
   }

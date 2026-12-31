@@ -16,7 +16,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as x509 from "@peculiar/x509";
 import { isLoopbackHostname, writeTextAtomic, type CoreLogger } from "../shared/utils.ts";
 import { provisionAcmeCert, tryTailscaleCert, type AcmeDnsProvider } from "./acme.ts";
-import { extractSetupHostAndPort, renderLocalCaSetupHtml } from "./setup-page.ts";
+import {
+  extractSetupHostAndPort,
+  renderLocalCaSetupHtml,
+  renderTrustPowerShellScript,
+  renderTrustShellScript,
+} from "./setup-page.ts";
 import type { CoreWsHub } from "./ws-hub.ts";
 
 export type TlsMode = "auto" | "custom" | "off";
@@ -757,6 +762,36 @@ function handlePlainHttpRedirect(
             "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src https:; base-uri 'none'; form-action 'none'",
           ],
           html,
+          headOnly,
+        );
+        return true;
+      }
+      if (parsed.pathname === "/tls/trust.sh" || parsed.pathname === "/tls/trust.ps1") {
+        const { host, port } = extractSetupHostAndPort(hostHeader, getListenPort());
+        const isPs = parsed.pathname.endsWith(".ps1");
+        const scriptBody = isPs
+          ? renderTrustPowerShellScript({
+              host,
+              port,
+              caFingerprintSha256: opts.caFingerprintSha256 ?? null,
+              certFileName: opts.certFileName,
+            })
+          : renderTrustShellScript({
+              host,
+              port,
+              caFingerprintSha256: opts.caFingerprintSha256 ?? null,
+              certFileName: opts.certFileName,
+            });
+        respondPlainHttp(
+          socket,
+          200,
+          "OK",
+          [
+            `Content-Type: ${isPs ? "text/plain" : "text/x-shellscript"}; charset=utf-8`,
+            "Cache-Control: no-store",
+            "X-Content-Type-Options: nosniff",
+          ],
+          scriptBody,
           headOnly,
         );
         return true;
