@@ -7,7 +7,7 @@ import { parse as parseYaml } from "yaml";
 import {
   DEFAULT_MAX_ARCHIVE_ENTRIES, DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES,
   type SkillWorkerRequest, type SkillWorkerResponse, validateZipEntryPath,
-} from "./skill-worker.ts";
+} from "./skill-zip.ts";
 
 export { DEFAULT_MAX_ARCHIVE_ENTRIES, DEFAULT_MAX_ARCHIVE_UNCOMPRESSED_BYTES, validateZipEntryPath };
 

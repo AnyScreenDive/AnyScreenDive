@@ -8,7 +8,7 @@ import type {
   ImageOpsWorkerResponse,
   ReadCookiesSqliteRequest,
   ReadCookiesSqliteResponse,
-} from "./image-ops-worker.ts";
+} from "./image-ops.ts";
 
 const DEFAULT_WORKER_TIMEOUT_MS = 15_000;
 

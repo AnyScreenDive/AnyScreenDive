@@ -9,8 +9,7 @@ import { parsePluginId, SessionIdSchema } from "@anyscreendive/protocol";
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { AuthCookieManager, sanitizeRedirectTarget } from "../src/server/auth-cookie.ts";
 import { bufferWsUntilReady } from "../src/server/ws-hub.ts";
-import { ChromeCookieImporter, isBusyRetryError } from "../src/services/chrome-cookies.ts";
-import { extractSkillZipSafe } from "../src/services/skills/skill-worker.ts";
+import { ChromeCookieImporter, extractSkillZipSafe, isBusyRetryError } from "@anyscreendive/core/services";
 
 function makeZipWithSymlinkAttr(name: string): Uint8Array {
   // Build a minimal valid single-file ZIP with Unix symlink mode (0o120777 << 16) in central dir external attrs.

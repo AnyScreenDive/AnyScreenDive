@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import pRetry from "p-retry";
 import { errorMessage, fileExists, isBusyRetryError } from "../shared/utils.ts";
 import { readCookiesSqliteInWorker } from "./image-ops-client.ts";
-import type { RawCookieRow, ReadCookiesSqliteResponse } from "./image-ops-worker.ts";
+import type { RawCookieRow, ReadCookiesSqliteResponse } from "./image-ops.ts";
 
 export { isBusyRetryError };
 export type { RawCookieRow };

@@ -23,6 +23,7 @@
     "./media/*": "./src/media/*.ts",
     "./pi/*": "./src/pi/*.ts",
     "./config/*": "./src/config/*.ts",
+    "./services": "./src/services/public.ts",
     "./services/*": "./src/services/*.ts",
     "./skydive/*": "./src/skydive/*.ts",
     "./llm/*": "./src/llm/*.ts",
