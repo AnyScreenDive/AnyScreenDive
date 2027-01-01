@@ -423,6 +423,8 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
       clearTimer("watchdog");
       closeDecoder();
       configEpoch += 1;
+      fedKeyframes = 0;
+      decodedFrames = 0;
       tier = "webcodecs-hw";
       fallbackReason = null;
       awaitingKeyframe = true;
@@ -445,6 +447,8 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     if (tier === "webcodecs-hw") {
       clearTimer("watchdog");
       closeDecoder();
+      fedKeyframes = 0;
+      decodedFrames = 0;
       tier = "webcodecs-sw";
       fallbackReason = hwReason;
       awaitingKeyframe = true;
@@ -688,6 +692,9 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     }
     connected = false;
     clearTimer("idle");
+    clearTimer("watchdog");
+    fedKeyframes = 0;
+    decodedFrames = 0;
     currentFps = 0;
     fpsWindowFrames = 0;
     fpsWindowStartMs = performance.now();

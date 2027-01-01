@@ -396,7 +396,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
     }
   }
 
-  private async spawnAndHandshake(): Promise<void> {
+  private async spawnAndHandshake(isRestartAttempt = false): Promise<void> {
     const { manifest, pluginDir, logger, hooks } = this.opts;
     if (this.state.phase === "ready") {
       clearTimeout(this.state.stableTimer);
@@ -452,7 +452,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
       } catch (err) {
         await this.terminateChild(proc);
         await reportExited();
-        if (this.state.phase === "starting" && this.state.child === proc) {
+        if (!isRestartAttempt && this.state.phase === "starting" && this.state.child === proc) {
           this.transition({
             phase: "stopped",
             lastError: err instanceof Error ? err.message : String(err),
@@ -470,7 +470,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
     } catch (err) {
       await this.terminateChild(proc);
       await reportExited();
-      if (this.state.phase === "starting" && this.state.child === proc) {
+      if (!isRestartAttempt && this.state.phase === "starting" && this.state.child === proc) {
         this.transition({ phase: "stopped", lastError: err instanceof Error ? err.message : String(err) });
       }
       throw err;
@@ -489,7 +489,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
       await this.terminateChild(proc);
       await reportExited();
       await adapter.stop().catch(() => {});
-      if (this.state.phase === "starting" && this.state.child === proc) {
+      if (!isRestartAttempt && this.state.phase === "starting" && this.state.child === proc) {
         this.transition({ phase: "stopped", lastError: err instanceof Error ? err.message : String(err) });
       }
       throw err;
@@ -604,7 +604,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
     const backoffMs = Math.min(60_000, 1_000 * 2 ** (this.crashTimestamps.length - 1));
     const restartTimer = setTimeout(() => {
       if (this.state.phase !== "restarting") return;
-      void this.spawnAndHandshake().catch((err) => {
+      void this.spawnAndHandshake(true).catch((err) => {
         if (this.state.phase === "stopped") return;
         const msg = err instanceof Error ? err.message : String(err);
         this.opts.logger.error(`Restart failed for '${this.pluginId}': ${msg}`);

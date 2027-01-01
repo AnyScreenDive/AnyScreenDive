@@ -786,12 +786,12 @@ class SessionCoordinator(SessionStageMixin):
                     enqueued_meta: dict[int, tuple[int, list[str]]] = {}
                     for prev_o, next_o, meta_d in reaudit_pairs:
                         step_obj = meta_d["step"]
-                        next_fp = (
-                            next((c.frame_path for c in reversed(next_o.checkpoints) if c.frame_path), None)
+                        final_fp = (
+                            self._save_frame(final_frame, "checkpoint", stage_index=prev_o.stage_index, suffix="reaudit")
+                            or next((c.frame_path for c in reversed(next_o.checkpoints) if c.frame_path), None)
                             or (next_o.audit.frame_paths[-1] if (next_o.audit and next_o.audit.frame_paths) else None)
-                            or self._save_frame(final_frame, "checkpoint", stage_index=prev_o.stage_index, suffix="reaudit")
                         )
-                        re_paths = [next_fp] if next_fp else list(prev_o.audit.frame_paths if prev_o.audit else ())
+                        re_paths = [final_fp] if final_fp else list(prev_o.audit.frame_paths if prev_o.audit else ())
                         enqueued_meta[prev_o.stage_index] = (next_o.stage_index, re_paths)
                         self.active_auditor.enqueue(
                             stage_index=prev_o.stage_index, action=step_obj.action, assert_spec=step_obj.assert_spec,
@@ -806,7 +806,7 @@ class SessionCoordinator(SessionStageMixin):
                         if (ar := re_by_st.get(out.stage_index)) is not None and (info := enqueued_meta.get(out.stage_index)):
                             next_si, re_paths = info
                             updated_meta = {**dict(ar.meta or {}), "reaudited_from_stage": next_si, "reaudited_zero_action": True}
-                            why = f"[re-audited on S{next_si} settled frame after zero-action S{out.stage_index}] {ar.why}"
+                            why = f"[re-audited on final settled frame after zero-action S{out.stage_index} (post-S{next_si})] {ar.why}"
                             updated_ar = ar.model_copy(update={"frame_paths": re_paths, "why": why, "meta": updated_meta})
                             self.stage_outcomes[i] = out.model_copy(update={"audit": updated_ar, "status": "pass"})
             for i, out in enumerate(self.stage_outcomes):

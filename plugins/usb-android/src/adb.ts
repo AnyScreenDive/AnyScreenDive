@@ -596,10 +596,10 @@ export class AdbClient {
     if (records.length === 0) return 0;
     let removed = 0;
     for (const rec of records) {
+      if (this.activeForwards.has(forwardKey(rec.serial, rec.port))) continue;
       const res = await this.execDevice(rec.serial, ["forward", "--remove", `tcp:${rec.port}`], { timeoutMs: 2_000 }).catch(() => null);
       if (res && res.exitCode === 0) removed += 1;
     }
-    this.activeForwards.clear();
     await this.persistForwards();
     return removed;
   }

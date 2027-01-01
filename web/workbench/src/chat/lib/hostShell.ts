@@ -59,8 +59,8 @@ export function dispatchToShell(shell: HostShellCapabilities, action: HostShellA
   switch (action.type) {
     case "ready": shell.ready?.(); return;
     case "openReport": if (!forwarded) shell.openReport(action); return;
-    case "openURL": shell.openURL(action.url); return;
-    case "openExternal": shell.openExternal(action.url); return;
+    case "openURL": if (!forwarded) shell.openURL(action.url); return;
+    case "openExternal": if (!forwarded) shell.openExternal(action.url); return;
     case "revealInFinder": shell.revealInFinder(action.path); return;
     case "copyText": void shell.copyText(action.text, action.toast); return;
     case "openSettings": if (!forwarded) shell.openSettings(); return;

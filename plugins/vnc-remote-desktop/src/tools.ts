@@ -87,76 +87,85 @@ export async function executeVncTool(
     };
   }
 
-  if (toolName === "clipboard_paste") {
-    const parsed = ClipboardPasteArgsSchema.safeParse(args);
-    if (!parsed.success) {
+  try {
+    if (toolName === "clipboard_paste") {
+      const parsed = ClipboardPasteArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          summary: "Invalid clipboard_paste arguments",
+          error: parsed.error.message,
+          fatal: false,
+        };
+      }
+      const client = await deps.ensureClient(signal);
+      await client.sendClipboard(parsed.data.text, parsed.data.paste, signal);
       return {
-        ok: false,
-        summary: "Invalid clipboard_paste arguments",
-        error: parsed.error.message,
+        ok: true,
+        summary: parsed.data.paste
+          ? `Sent ${parsed.data.text.length} chars to clipboard and pressed Ctrl+V`
+          : `Sent ${parsed.data.text.length} chars to clipboard`,
+        data: { length: parsed.data.text.length, pasted: parsed.data.paste },
+        error: null,
         fatal: false,
       };
     }
-    const client = await deps.ensureClient(signal);
-    await client.sendClipboard(parsed.data.text, parsed.data.paste, signal);
-    return {
-      ok: true,
-      summary: parsed.data.paste
-        ? `Sent ${parsed.data.text.length} chars to clipboard and pressed Ctrl+V`
-        : `Sent ${parsed.data.text.length} chars to clipboard`,
-      data: { length: parsed.data.text.length, pasted: parsed.data.paste },
-      error: null,
-      fatal: false,
-    };
-  }
 
-  if (toolName === "send_shortcut") {
-    const parsed = SendShortcutArgsSchema.safeParse(args);
-    if (!parsed.success) {
+    if (toolName === "send_shortcut") {
+      const parsed = SendShortcutArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          summary: "Invalid send_shortcut arguments",
+          error: parsed.error.message,
+          fatal: false,
+        };
+      }
+      let keysyms: number[];
+      try {
+        keysyms = parseShortcut(parsed.data.shortcut);
+      } catch (err) {
+        return {
+          ok: false,
+          summary: "Unsupported shortcut specification",
+          error: err instanceof Error ? err.message : String(err),
+          fatal: false,
+        };
+      }
+      const client = await deps.ensureClient(signal);
+      await client.sendShortcut(keysyms, signal);
       return {
-        ok: false,
-        summary: "Invalid send_shortcut arguments",
-        error: parsed.error.message,
+        ok: true,
+        summary: `Sent shortcut ${parsed.data.shortcut}`,
+        data: { shortcut: parsed.data.shortcut, keysymCount: keysyms.length },
+        error: null,
         fatal: false,
       };
     }
-    let keysyms: number[];
-    try {
-      keysyms = parseShortcut(parsed.data.shortcut);
-    } catch (err) {
+
+    if (toolName === "reconnect") {
+      const size = await deps.reconnect(signal);
       return {
-        ok: false,
-        summary: "Unsupported shortcut specification",
-        error: err instanceof Error ? err.message : String(err),
+        ok: true,
+        summary: `Reconnected RFB session (${size.width}x${size.height})`,
+        data: size,
+        error: null,
         fatal: false,
       };
     }
-    const client = await deps.ensureClient(signal);
-    await client.sendShortcut(keysyms, signal);
+
     return {
-      ok: true,
-      summary: `Sent shortcut ${parsed.data.shortcut}`,
-      data: { shortcut: parsed.data.shortcut, keysymCount: keysyms.length },
-      error: null,
+      ok: false,
+      summary: `Unknown tool "${toolName}"`,
+      error: `UNKNOWN_TOOL: ${toolName}`,
+      fatal: false,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      summary: `VNC tool "${toolName}" failed`,
+      error: err instanceof Error ? err.message : String(err),
       fatal: false,
     };
   }
-
-  if (toolName === "reconnect") {
-    const size = await deps.reconnect(signal);
-    return {
-      ok: true,
-      summary: `Reconnected RFB session (${size.width}x${size.height})`,
-      data: size,
-      error: null,
-      fatal: false,
-    };
-  }
-
-  return {
-    ok: false,
-    summary: `Unknown tool "${toolName}"`,
-    error: `UNKNOWN_TOOL: ${toolName}`,
-    fatal: false,
-  };
 }

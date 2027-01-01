@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Languages, Loader2, Monitor, Moon, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useWorkbenchExtension } from "../extensions/context.tsx";
@@ -141,6 +141,8 @@ export function SettingsView({
   const [cleaning, setCleaning] = useState<string | null>(null);
   const [activeGroup, setActiveGroup] = useState("settings-appearance");
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
 
   useEffect(() => {
     void refreshSettingsAndStorage();
@@ -163,7 +165,7 @@ export function SettingsView({
   }, [settingsFocusRequest, clearSettingsFocusRequest]);
 
   useEffect(() => {
-    if (!settings?.llm) return;
+    if (!settings?.llm || dirtyRef.current) return;
     const llm = settings.llm;
     const def = llm.default;
     const pi = llm.pi;
@@ -343,6 +345,7 @@ export function SettingsView({
       await coreApi.patchSettings({ llm: { default: defPatch, pi: piPatch, skydive: skydivePatch } });
       setApiKeyDraft("");
       setSkydiveApiKeyDraft("");
+      dirtyRef.current = false;
       setDirty(false);
       setConfirmNonAdapted(false);
       await refreshSettingsAndStorage();

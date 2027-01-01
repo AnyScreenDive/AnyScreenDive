@@ -471,11 +471,21 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
           Accept: "application/x-ndjson, application/json",
         }),
         body: JSON.stringify(req),
+        redirect: "manual",
         signal: options?.signal,
         dispatcher: this.agent,
       });
     } catch (err) {
       this.wrapTransportError("POST", pathSuffix, err, options?.signal);
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      void resp.body?.cancel().catch(() => {});
+      throw new OspHttpError({
+        status: 502,
+        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+        message: `OSP provider ${this.pluginId} returned disallowed HTTP redirect (${resp.status}) for POST ${pathSuffix}`,
+        outcomeUnknown: true,
+      });
     }
     const contentType = resp.headers.get("content-type")?.toLowerCase() ?? "";
     if (contentType.includes("application/x-ndjson") && resp.body) {

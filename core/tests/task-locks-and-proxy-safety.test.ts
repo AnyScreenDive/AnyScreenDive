@@ -1,0 +1,384 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { Hono } from "hono";
+import { parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
+import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
+import { SpawnSupervisor } from "../src/plugins/spawn-supervisor.ts";
+import { registerChromeDevToolsProxy } from "../src/server/chrome-devtools-proxy.ts";
+import { registerChatTaskRoutes } from "../src/server/routes-chat-tasks.ts";
+import { SessionController } from "../src/pi/session-controller.ts";
+import { readUiProjection } from "../src/pi/session-persistence.ts";
+import { runSkydiveCase } from "../src/skydive/runner.ts";
+import { recordSkydiveReview } from "../src/skydive/run-review.ts";
+
+test("POST /api/v1/tasks (non-Pi) releases activeDeviceTurns and tasks.running if config resolution throws", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-task-p1-"));
+  let failEndpoint = true;
+  const app = new Hono();
+  const running = new Map<string, unknown>();
+  const completed = new Map<string, unknown>();
+  registerChatTaskRoutes(app, {
+    paths: {
+      piSessionsDir: path.join(dir, "sessions"),
+      runsDir: path.join(dir, "runs"),
+      chatMediaDir: path.join(dir, "media"),
+      splitterCacheDir: path.join(dir, "cache"),
+      dataRoot: dir,
+      dataDir: dir,
+    } as never,
+    repoRoot: dir,
+    skydiveDir: dir,
+    hostEnv: {},
+    logger: { info() {}, warn() {}, error() {} },
+    settingsStore: {
+      load: () => ({
+        llm: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:19999", model: "m1", apiKey: "k1" },
+        skydive: { sharePiEndpoint: true, llm: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:19999", model: "m1", apiKey: "k1" } },
+      }),
+    } as never,
+    getServerEndpoint: () => {
+      if (failEndpoint) throw new Error("endpoint unavailable");
+      return { protocol: "http", bindHost: "127.0.0.1", port: 19999, token: "t" };
+    },
+    pluginRegistry: {
+      getPlugin: () => ({
+        getDiscoveryState: () => ({ phase: "ready" }),
+        listDevices: async () => [{ id: parseDeviceId("dev-1"), platform: "web", name: "Chrome", state: "online" }],
+        listTools: async () => [],
+      }),
+      listDevices: async () => [{ pluginId: parsePluginId("chrome-cdp"), id: parseDeviceId("dev-1"), platform: "web", name: "Chrome", state: "online" }],
+    } as never,
+    tasks: { running, completed } as never,
+    sessionRegistry: {
+      get: () => undefined,
+      list: () => [],
+      values: () => [],
+      set: () => {},
+      delete: () => {},
+      withSessionLock: async (_id: string, fn: () => Promise<unknown>) => await fn(),
+    } as never,
+    wsHub: { broadcastControlEvent() {}, broadcastChatEvent() {} } as never,
+    toolDispatcher: {} as never,
+    skillStore: { list: async () => [] } as never,
+  } as never);
+  try {
+    const reqInit = {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pluginId: "chrome-cdp", deviceId: "dev-1", prompt: "run check", mode: "skydive" }),
+    };
+    const res1 = await app.request("http://127.0.0.1/api/v1/tasks", reqInit);
+    assert.equal(res1.status, 500);
+    assert.equal(running.size, 0, "tasks.running must be cleaned up after pre-try throw");
+
+    failEndpoint = false;
+    const res2 = await app.request("http://127.0.0.1/api/v1/tasks", reqInit);
+    assert.notEqual(res2.status, 409, "Device must not stay permanently locked with 409 DEVICE_BUSY");
+    assert.equal(running.size, 0, "tasks.running must stay empty after second failure");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("chrome-devtools-proxy rejects double-encoded traversal and handles upstream failure cleanly", async () => {
+  const hits: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    hits.push(req.url ?? "");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify([{ id: "1" }]));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as { port: number }).port;
+  const app = new Hono();
+  registerChromeDevToolsProxy(app, {
+    resolveEndpoint: (id) => (id === "inst1" ? { cdpPort: port, activeTargetId: null, isScreencasting: false } : null),
+  });
+  try {
+    const resTraversal = await app.request("http://127.0.0.1/devtools/chrome/inst1/%252e%252e/secret");
+    assert.equal(resTraversal.status, 400, `Expected 400 for double-encoded traversal, got ${resTraversal.status}`);
+    assert.equal(hits.length, 0, `Upstream should not have been hit, got ${JSON.stringify(hits)}`);
+
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    const resDown = await app.request("http://127.0.0.1/devtools/chrome/inst1/json/list");
+    assert.equal(resDown.status, 502, `Expected 502 when upstream is down, got ${resDown.status}`);
+  } finally {
+    upstream.close();
+  }
+});
+
+test("HttpOspPluginAdapter.callTool rejects HTTP 3xx redirects without following them", async () => {
+  let leakedHits = 0;
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/leaked") {
+      leakedHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, summary: "leaked" }));
+      return;
+    }
+    res.writeHead(302, { Location: "/leaked" });
+    res.end();
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = (srv.address() as { port: number }).port;
+  const adapter = new HttpOspPluginAdapter({
+    pluginId: parsePluginId("test-redirect"),
+    providerKind: "http-provider",
+    baseUrl: `http://127.0.0.1:${port}`,
+    token: "secret-bearer-token",
+  });
+  try {
+    await assert.rejects(
+      () => adapter.callTool(parseDeviceId("d1"), "tk", "t1", { args: {} }),
+      /redirect/i,
+    );
+    assert.equal(leakedHits, 0, "callTool must not follow 3xx redirects");
+  } finally {
+    await adapter.stop().catch(() => {});
+    srv.close();
+  }
+});
+
+test("SpawnSupervisor continues restart backoff after a transient failed restart handshake", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-spawn-p1-"));
+  const counterFile = path.join(dir, "count.txt");
+  const scriptFile = path.join(dir, "provider.mjs");
+  const manifestFile = path.join(dir, "anyscreendive-plugin.json");
+  await writeFile(counterFile, "0", "utf8");
+  await writeFile(manifestFile, "{}", "utf8");
+  await writeFile(
+    scriptFile,
+    `import http from "node:http";
+import fs from "node:fs";
+const count = Number(fs.readFileSync(${JSON.stringify(counterFile)}, "utf8")) + 1;
+fs.writeFileSync(${JSON.stringify(counterFile)}, String(count), "utf8");
+if (count === 2) {
+  process.exit(1);
+}
+const srv = http.createServer((_req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({
+    ospVersion: "1",
+    id: "flaky-test",
+    name: "Flaky Test",
+    version: "1.0.0",
+    providerKind: "spawn-provider",
+    capabilities: { screenStream: false, input: false, tools: false, deviceLifecycle: false, codecs: [], inputTypes: [] },
+  }));
+});
+srv.listen(0, "127.0.0.1", () => {
+  const port = srv.address().port;
+  process.stdout.write(JSON.stringify({ osp: "ready", port }) + "\\n");
+  if (count === 1) {
+    setTimeout(() => process.exit(1), 80);
+  }
+});
+`,
+    { encoding: "utf8", mode: 0o700 },
+  );
+  const supervisor = new SpawnSupervisor({
+    manifest: {
+      ospVersion: "1",
+      id: parsePluginId("flaky-test"),
+      name: "Flaky Test",
+      version: "1.0.0",
+      providerKind: "spawn-provider",
+      runtime: "node",
+      command: "provider.mjs",
+      readyTimeoutMs: 2_000,
+    } as never,
+    pluginDir: dir,
+    manifestFile,
+    logFile: path.join(dir, "plugin.log"),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  try {
+    await supervisor.start();
+    const deadline = Date.now() + 6_500;
+    while (Date.now() < deadline) {
+      const count = Number(await readFile(counterFile, "utf8"));
+      if (count >= 3 && supervisor.getStatus().status === "healthy") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const finalCount = Number(await readFile(counterFile, "utf8"));
+    assert.ok(finalCount >= 3, `Expected 3rd restart attempt to succeed, got count=${finalCount}, phase=${supervisor.getStatus().status}`);
+    assert.equal(supervisor.getStatus().status, "healthy");
+  } finally {
+    await supervisor.stop().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionController serializes persistProjection via PQueue, clears pendingQuestion on interactive resolveAskUser, and accepts 'handled' from steer()", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-sess-p1-"));
+  const ctrl = new SessionController({
+    sessionId: "sess-p1-test",
+    pluginId: parsePluginId("chrome-cdp"),
+    deviceId: parseDeviceId("dev-1"),
+    platform: "web",
+    cwd: dir,
+    sessionDir: dir,
+    mediaRoot: dir,
+    port: { listDevices: async () => [], listTools: async () => [] } as never,
+    toolDispatcher: {} as never,
+    llmConfig: {
+      provider: "openai-compatible",
+      baseUrl: "http://127.0.0.1:19999",
+      model: "test-model",
+      apiKey: "test-key",
+      statefulKvCache: false,
+    },
+    runSkydive: async () => {
+      throw new Error("unused");
+    },
+    getDefaultSkydiveConfig: () => ({
+      runsDir: dir,
+      ospBaseUrl: "http://127.0.0.1:19999",
+      llm: { baseUrl: "http://127.0.0.1:19999", model: "test-model" },
+    }),
+  });
+  try {
+    const askState = ctrl as unknown as {
+      askUserState: { dispatch(a: unknown): void; getPendingQuestion(): unknown };
+      pendingAskUserResolvers: Map<string, (v: unknown) => void>;
+      persistQueue: { onIdle(): Promise<void> };
+    };
+    askState.askUserState.dispatch({
+      type: "request",
+      sessionId: "sess-p1-test",
+      request: { requestId: "req-1", kind: "text", title: "Confirm", message: "Proceed?" },
+    });
+    let resolvedPayload: unknown = null;
+    askState.pendingAskUserResolvers.set("req-1", (v) => {
+      resolvedPayload = v;
+    });
+    const ok = ctrl.resolveAskUser({ requestId: "req-1", answer: "yes" });
+    assert.equal(ok, true);
+    assert.ok(resolvedPayload);
+    await askState.persistQueue.onIdle();
+    const proj = await readUiProjection(dir, "sess-p1-test");
+    assert.equal(proj?.pendingQuestion ?? null, null, "pendingQuestion must be null in persisted .ui.json after interactive resolveAskUser");
+
+    const internal = ctrl as unknown as {
+      session: { isStreaming: boolean; steer(text: string): Promise<"queued" | "handled"> };
+      activeAbort: AbortController;
+      accumulator: { activeTurnId: string | null };
+    };
+    internal.session = { isStreaming: true, steer: async () => "handled" };
+    internal.activeAbort = new AbortController();
+    internal.accumulator.activeTurnId = "turn-1";
+    const steered = await ctrl.steer("adjust plan");
+    assert.equal(steered, true, "steer() must treat 'handled' as success");
+  } finally {
+    await ctrl.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runSkydiveCase rejects invalid traversal runId and terminates subprocess if childRegistry.register throws", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-runner-p1-"));
+  const runsDir = path.join(dir, "runs");
+  await mkdir(runsDir, { recursive: true });
+  try {
+    await assert.rejects(
+      () =>
+        runSkydiveCase({
+          runId: "../escape",
+          prompt: "test",
+          runsDir,
+          splitterCacheDir: path.join(dir, "cache"),
+          repoRoot: dir,
+          skydiveDir: dir,
+          ospBaseUrl: "http://127.0.0.1:19999",
+          pluginId: parsePluginId("chrome-cdp"),
+          deviceId: parseDeviceId("d1"),
+          platform: "web",
+          llm: { baseUrl: "http://127.0.0.1:19999", model: "test" },
+        }),
+      /runId|invalid/i,
+    );
+
+    let spawnedPid: number | undefined;
+    const sleeper = path.join(dir, "sleep.sh");
+    await writeFile(sleeper, "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+    const regRes = await runSkydiveCase({
+      runId: "valid-run-1",
+      prompt: "test",
+      runsDir,
+      splitterCacheDir: path.join(dir, "cache"),
+      repoRoot: dir,
+      skydiveDir: dir,
+      pythonPath: sleeper,
+      ospBaseUrl: "http://127.0.0.1:19999",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("d1"),
+      platform: "web",
+      llm: { baseUrl: "http://127.0.0.1:19999", model: "test" },
+      childRegistry: {
+        probeStartToken: async (pid) => {
+          spawnedPid = pid;
+          return "tok";
+        },
+        register: async () => {
+          throw new Error("registry boom");
+        },
+        unregister: async () => {},
+      },
+    });
+    assert.equal(regRes.ok, false);
+    assert.match(regRes.error ?? "", /registry boom/);
+    if (spawnedPid) {
+      await new Promise((r) => setTimeout(r, 150));
+      let alive = false;
+      try {
+        process.kill(spawnedPid, 0);
+        alive = true;
+      } catch {}
+      if (alive) {
+        try {
+          process.kill(spawnedPid, "SIGKILL");
+        } catch {}
+      }
+      assert.equal(alive, false, `Spawned subprocess ${spawnedPid} should have been terminated when register() threw`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("recordSkydiveReview kills subprocess immediately when childRegistry.register throws", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-review-p1-"));
+  const runDir = path.join(dir, "run-1");
+  await mkdir(runDir, { recursive: true });
+  await writeFile(path.join(runDir, "summary.json"), JSON.stringify({ run_id: "run-1" }), "utf8");
+  const sleeper = path.join(dir, "sleep.sh");
+  await writeFile(sleeper, "#!/bin/sh\nexec sleep 10\n", { mode: 0o755 });
+  const t0 = Date.now();
+  try {
+    await assert.rejects(
+      () =>
+        recordSkydiveReview({
+          runsDir: dir,
+          repoRoot: dir,
+          skydiveDir: dir,
+          pythonPath: sleeper,
+          input: { runId: "run-1", verdict: "pass" },
+          childRegistry: {
+            probeStartToken: async () => "tok",
+            register: async () => {
+              throw new Error("review register fail");
+            },
+            unregister: async () => {},
+          },
+        }),
+      /review register fail/,
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 2_500, `Expected quick cleanup (<2.5s), took ${elapsed}ms`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

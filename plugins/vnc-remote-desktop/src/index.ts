@@ -394,9 +394,16 @@ class InstanceSession {
   }
 
   async reconnect(signal?: AbortSignal): Promise<{ width: number; height: number }> {
+    this.connectionEpoch += 1;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     const prev = this.client;
+    const inflight = this.connectPromise;
     this.client = null;
-    await prev?.dispose();
+    this.connectPromise = null;
+    await Promise.allSettled([prev?.dispose(), inflight?.catch(() => {})]);
     const next = await this.ensureConnected(signal);
     next.requestRefresh(true);
     return { width: next.width, height: next.height };

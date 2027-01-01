@@ -216,7 +216,7 @@ class CompositeMobileExecutor:
                 is_ro = bool(spec.read_only) if spec is not None and hasattr(spec, "read_only") else (tkey in ro_tools)
                 if not is_ro:
                     self.has_write_action = True
-                eff_timeout = ((int(spec.timeout_ms) / 1000.0) + 5.0) if (spec is not None and hasattr(spec, "timeout_ms")) else self.tool_timeout_s
+                eff_timeout = ((int(spec.timeout_ms) / 1000.0) + 5.0) if (spec is not None and getattr(spec, "timeout_ms", None) is not None) else self.tool_timeout_s
                 t0, tk_id = time.perf_counter(), tk.app_id
                 try:
                     if isinstance(tk, RemoteHttpToolkit) and frame is not None:

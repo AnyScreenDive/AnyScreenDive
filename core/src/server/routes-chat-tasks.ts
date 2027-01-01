@@ -636,11 +636,22 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       activeDeviceTurns.set(deviceKey, sessionId);
     });
 
-    const skyCfg = resolveSkydiveModelConfig(settings);
-    const resolvedSky = resolveLlmEndpoint(skyCfg, deps.hostEnv);
-    const ep = deps.getServerEndpoint();
-    const ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
-    const platform = target.platform !== "unknown" ? target.platform : await resolveDevicePlatform(plugin, deviceId);
+    let skyCfg: ReturnType<typeof resolveSkydiveModelConfig>;
+    let resolvedSky: ReturnType<typeof resolveLlmEndpoint>;
+    let ep: ReturnType<typeof deps.getServerEndpoint>;
+    let ospBaseUrl: string;
+    let platform: Awaited<ReturnType<typeof resolveDevicePlatform>>;
+    try {
+      skyCfg = resolveSkydiveModelConfig(settings);
+      resolvedSky = resolveLlmEndpoint(skyCfg, deps.hostEnv);
+      ep = deps.getServerEndpoint();
+      ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
+      platform = target.platform !== "unknown" ? target.platform : await resolveDevicePlatform(plugin, deviceId);
+    } catch (err) {
+      deps.tasks.running.delete(taskId);
+      if (activeDeviceTurns.get(deviceKey) === sessionId) activeDeviceTurns.delete(deviceKey);
+      throw err;
+    }
     publishUpdate();
     rec.done = (async () => {
       let releaseTurnLease: (() => Promise<void>) | null = null;

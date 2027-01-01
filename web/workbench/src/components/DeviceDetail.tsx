@@ -37,9 +37,26 @@ function readInitialSessionIdFromHash(): string | null {
 function updateHashSessionId(pluginId: string, deviceId: string, sessionId: string | null): void {
   if (typeof window === "undefined") return;
   const base = `#/devices/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}`;
-  const next = sessionId ? `${base}?sessionId=${encodeURIComponent(sessionId)}` : base;
+  const queryIdx = window.location.hash.indexOf("?");
+  const params = new URLSearchParams(queryIdx >= 0 ? window.location.hash.slice(queryIdx + 1) : "");
+  if (sessionId) params.set("sessionId", sessionId);
+  else params.delete("sessionId");
+  const qs = params.toString();
+  const next = qs ? `${base}?${qs}` : base;
   if (window.location.hash !== next) {
     window.history.replaceState(null, "", next);
+  }
+}
+
+function isSafeDevToolsUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
   }
 }
 
@@ -605,6 +622,7 @@ export function DeviceDetail({
                 ? () => {
                     void fetch(devtoolsPath, { credentials: "same-origin" })
                       .then(async (r) => {
+                        if (!mountedRef.current) return;
                         if (!r.ok) {
                           addToast(
                             "error",
@@ -615,8 +633,13 @@ export function DeviceDetail({
                           return;
                         }
                         const tabs = (await r.json()) as Array<{ devtoolsFrontendUrl?: string }>;
-                        const target = tabs.find((x) => x.devtoolsFrontendUrl)?.devtoolsFrontendUrl ?? devtoolsPath;
-                        window.open(target, "_blank", "noopener,noreferrer");
+                        if (!mountedRef.current) return;
+                        const candidate = tabs.find((x) => x.devtoolsFrontendUrl)?.devtoolsFrontendUrl ?? devtoolsPath;
+                        if (!isSafeDevToolsUrl(candidate)) {
+                          addToast("error", t("viewport.devToolsUnavailable", "Blocked unsafe DevTools URL"));
+                          return;
+                        }
+                        window.open(candidate, "_blank", "noopener,noreferrer");
                       })
                       .catch(() => addToast("error", t("viewport.devToolsUnavailable", "Start the browser stream first to open DevTools")));
                   }

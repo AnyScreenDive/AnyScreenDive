@@ -79,7 +79,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private jsonlPath: string | null = null;
   private inlineSkillDir: string | null = null;
   private activeAbort: AbortController | null = null;
-  private pendingPersist: Promise<void> = Promise.resolve();
+  private readonly persistQueue = new PQueue({ concurrency: 1 });
   private activeLlmConfig: LlmEndpointConfig & { readonly availableModels?: readonly string[] };
   private activeThinkingLevel: string;
   private activeLocale: string | undefined;
@@ -213,17 +213,16 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     const pending = this.askUserState.getPendingQuestion();
     const resolver = this.pendingAskUserResolvers.get(input.requestId);
     if (!resolver && pending?.requestId !== input.requestId) return false;
-    const status = input.cancelled ? "cancelled" : "submitted";
+    const status: "cancelled" | "submitted" = input.cancelled ? "cancelled" : "submitted";
     const fieldValues = input.answers ? Object.fromEntries(Object.entries(input.answers).map(([k, v]) => [k, String(v ?? "")])) : undefined;
     const resultPayload = { requestId: input.requestId, status, ...(typeof input.answer === "string" ? { text: input.answer } : {}), ...(fieldValues ? { fieldValues } : {}) };
+    this.askUserState.dispatch({
+      type: "respond",
+      response: resultPayload,
+    });
     if (resolver) {
       this.pendingAskUserResolvers.delete(input.requestId);
       resolver({ ok: !input.cancelled, result: resultPayload, ...(input.cancelled ? { error: "Cancelled by user" } : {}) });
-    } else {
-      this.askUserState.dispatch({
-        type: "respond",
-        response: { requestId: input.requestId, status, ...(typeof input.answer === "string" ? { text: input.answer } : {}), ...(fieldValues ? { fieldValues } : {}) },
-      });
     }
     this.emit("event", wrapAgUiEnvelope(createAskUserDismissEvent({ requestId: input.requestId, status })));
     void this.persistProjection();
@@ -243,7 +242,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     const session = this.session;
     const turn = this.activeAbort;
     if (!turn || turn.signal.aborted || !session?.isStreaming || !this.accumulator.activeTurnId) return false;
-    return (await session.steer(text)) === "queued";
+    const outcome = await session.steer(text);
+    return outcome === "queued" || outcome === "handled";
   }
 
   private async rebindDevice(target: SessionDeviceTarget): Promise<void> {
@@ -438,8 +438,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 
   private persistProjection(): Promise<void> {
-    const next = writeUiProjectionAtomic(this.sessionDir, {
-      schemaVersion: 2,
+    const snapshot = {
+      schemaVersion: 2 as const,
       sessionId: this.sessionId,
       deviceKey: `${this.pluginId}:${this.deviceId}`,
       pluginId: this.pluginId,
@@ -447,7 +447,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       platform: this.platform,
       deviceLabel: this.binding.deviceName ?? this.deviceId,
       title: (this.lastUserPrompt || this.sessionId).slice(0, 80),
-      messages: this.projectionMessages,
+      messages: structuredClone(this.projectionMessages),
       lastOriginalUserPrompt: this.lastUserPrompt,
       modelId: this.activeLlmConfig.model,
       thinkingLevel: this.activeThinkingLevel,
@@ -456,9 +456,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       contextWindowState: this.contextImages.getContextState(),
       ...(this.jsonlPath ? { jsonlPath: this.jsonlPath } : {}),
       updatedAtMs: Date.now(),
-    }).then(() => {}, () => {});
-    this.pendingPersist = this.pendingPersist.then(() => next, () => next);
-    return next;
+    };
+    return this.persistQueue.add(async () => {
+      await writeUiProjectionAtomic(this.sessionDir, snapshot).catch(() => {});
+    });
   }
 
   private async releaseActiveSessionRuntime(): Promise<void> {
@@ -962,7 +963,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       await this.abortActiveTurn().catch(() => {});
       this.serialQueue.clear();
       await this.serialQueue.onIdle().catch(() => {});
-      await this.pendingPersist.catch(() => {});
+      await this.persistQueue.onIdle().catch(() => {});
       await this.releaseActiveSessionRuntime();
       if (this.inlineSkillDir) {
         const inlineRoot = path.join(this.sessionDir, "_inline-skills");

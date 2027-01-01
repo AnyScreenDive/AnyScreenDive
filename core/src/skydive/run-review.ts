@@ -94,10 +94,15 @@ export async function recordSkydiveReview(opts: ReviewOptions): Promise<Record<s
       const pid = child.pid;
       try {
         if (pid && opts.childRegistry) {
-          const startToken = await opts.childRegistry.probeStartToken?.(pid);
-          if (startToken) await opts.childRegistry.register({
-            kind: "skydive", pid, startToken, cmdHash: createHash("sha256").update([python, ...args].join(" ")).digest("hex").slice(0, 16),
-          });
+          try {
+            const startToken = await opts.childRegistry.probeStartToken?.(pid);
+            if (startToken) await opts.childRegistry.register({
+              kind: "skydive", pid, startToken, cmdHash: createHash("sha256").update([python, ...args].join(" ")).digest("hex").slice(0, 16),
+            });
+          } catch (regErr) {
+            try { child.kill("SIGKILL"); } catch {}
+            throw regErr;
+          }
         }
         const result = await child;
         opts.signal?.throwIfAborted();

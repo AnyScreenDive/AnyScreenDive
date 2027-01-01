@@ -419,7 +419,15 @@ async function hasNonEmptyFile(filePath: string, minBytes = 1024): Promise<boole
 
 export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRunResult> {
   const runId = req.runId?.trim() || `run-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  const runDir = path.resolve(req.runsDir, runId);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) {
+    throw new Error(`Invalid runId: ${runId}`);
+  }
+  const runsRoot = path.resolve(req.runsDir);
+  const runDir = path.resolve(runsRoot, runId);
+  const relRun = path.relative(runsRoot, runDir);
+  if (!relRun || relRun.startsWith("..") || path.isAbsolute(relRun)) {
+    throw new Error(`Invalid runId path: ${runId}`);
+  }
   const startedAtMs = Date.now();
   const card = createInitialRunCard({
     runId,
@@ -600,16 +608,27 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     });
 
     if (childPid && req.childRegistry) {
-      const startToken = req.childRegistry.probeStartToken
-        ? await req.childRegistry.probeStartToken(childPid)
-        : String(startedAtMs);
-      await req.childRegistry.register({
-        kind: "skydive",
-        pid: childPid,
-        ...(pgid ? { pgid } : {}),
-        startToken,
-        cmdHash: computeCmdHash([pythonPath, ...args]),
-      });
+      try {
+        const startToken = req.childRegistry.probeStartToken
+          ? await req.childRegistry.probeStartToken(childPid)
+          : String(startedAtMs);
+        await req.childRegistry.register({
+          kind: "skydive",
+          pid: childPid,
+          ...(pgid ? { pgid } : {}),
+          startToken,
+          cmdHash: computeCmdHash([pythonPath, ...args]),
+        });
+      } catch (regErr) {
+        await stopChildGracefully({
+          pid: childPid,
+          pgid,
+          stdin: subprocess.stdin,
+          exitPromise: subprocess,
+          graceMs: 500,
+        }).catch(() => {});
+        throw regErr;
+      }
     }
 
     const triggerStop = () => {

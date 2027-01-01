@@ -381,6 +381,7 @@ export class ScrcpyDeviceSession {
   private readonly disconnectListeners = new Set<DisconnectListener>();
 
   private active: ActiveTransport | null = null;
+  private disposingPromise: Promise<void> | null = null;
   private bootController: AbortController | null = null;
   private startPromise: Promise<void> | null = null;
   private readyWaiters = new Set<{ resolve: () => void; reject: (err: Error) => void }>();
@@ -601,6 +602,7 @@ export class ScrcpyDeviceSession {
   }
 
   private async boot(): Promise<void> {
+    if (this.disposingPromise) await this.disposingPromise;
     if (this.disposed || this.isReady) return;
     this.normalizer.reset();
     this.latestSession = this.latestConfig = this.latestKeyframe = null;
@@ -751,7 +753,10 @@ export class ScrcpyDeviceSession {
           if (preFrame && !procExited) {
             await Promise.race([serverProc.catch(() => {}), delay(150, undefined, { ref: false })]);
           }
-          void stack.disposeAsync().catch(() => {});
+          const disposing = stack.disposeAsync().catch(() => {}).finally(() => {
+            if (this.disposingPromise === disposing) this.disposingPromise = null;
+          });
+          this.disposingPromise = disposing;
           if (preFrame && !this.disposed) {
             const reason = summarizeScrcpyFailure(serverOutputTail, "scrcpy-server exited before first frame");
             const fatalCodec = ENCODER_FAIL_RE.test(serverOutputTail);
