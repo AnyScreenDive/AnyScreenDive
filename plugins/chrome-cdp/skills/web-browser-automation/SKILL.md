@@ -32,10 +32,11 @@ Operate a managed browser instance exposed via Open Screen Protocol (OSP v1). Ea
 | `clear_http_mock` | Clear all active HTTP mock rules. | Write, Idempotent |
 | `clear_network_log` | Clear captured HTTP responses, console errors, failed requests, and inflight tracking (also auto-cleared on `about:blank`). | Write, Idempotent |
 | `set_cookies` | Inject cookies into the browser via CDP with expired/invalid partitioning and per-cookie fallback. | Write, Idempotent |
+| `seed_storage` | Clear origin web storage and seed `localStorage` entries before future document loads via CDP. | Write, Idempotent |
 | `set_headers` | Apply global or URL-pattern-scoped extra HTTP request headers via `Fetch.enable`. | Write, Idempotent |
 
 ## Workflow Tips
 
-- Configure `set_cookies`, `set_headers`, and `set_http_mock` before calling `navigate` so the initial document request observes them.
+- Configure `set_cookies`, `seed_storage`, `set_headers`, and `set_http_mock` before calling `navigate` so the initial document request observes them.
 - Verify mock expectations with `http_count` (`mocked: true` or `urlPattern` + `minCount`).
 - Prefer `list_tabs` + `switch_tab` over opening duplicate browser instances.

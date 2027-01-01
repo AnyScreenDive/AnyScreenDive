@@ -56,10 +56,16 @@ def _normalize_cookie_item(raw: Mapping[str, Any], *, default_url: str = "") -> 
     return out
 
 
-def _parse_cookies_text(content: str, *, default_url: str = "") -> list[dict[str, Any]]:
+def _normalize_origin(raw: Any) -> str:
+    p = urllib.parse.urlsplit(str(raw or "").strip())
+    return f"{p.scheme}://{p.netloc.lower()}" if (p.scheme in ("http", "https") and p.netloc) else ""
+
+
+def _parse_storage_state_text(content: str, *, default_url: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     text = content.strip()
     if not text:
-        return []
+        return [], []
+    origins: dict[str, list[dict[str, str]]] = {}
     if text[0] not in "[{":
         if text.lower().startswith("cookie:"):
             text = text.split(":", 1)[1].strip()
@@ -72,17 +78,64 @@ def _parse_cookies_text(content: str, *, default_url: str = "") -> list[dict[str
         parsed = json.loads(text)
         if isinstance(parsed, list):
             items = parsed
-        elif isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
-            items = parsed["cookies"]
+        elif isinstance(parsed, dict) and (isinstance(parsed.get("cookies"), list) or isinstance(parsed.get("origins"), list)):
+            items = parsed["cookies"] if isinstance(parsed.get("cookies"), list) else []
+            for entry in parsed.get("origins") if isinstance(parsed.get("origins"), list) else ():
+                if not isinstance(entry, Mapping):
+                    continue
+                if not (origin := _normalize_origin(entry.get("origin"))):
+                    continue
+                raw_ls = entry.get("localStorage")
+                if not isinstance(raw_ls, list):
+                    continue
+                pairs = [
+                    {"name": name, "value": "" if item.get("value") is None else str(item.get("value"))}
+                    for item in raw_ls
+                    if isinstance(item, Mapping) and item.get("name") is not None
+                    and (name := str(item.get("name")).strip())
+                ]
+                if pairs:
+                    origins.setdefault(origin, []).extend(pairs)
         elif isinstance(parsed, dict) and "name" in parsed:
             items = [parsed]
         else:
             raise ValueError("Cookie JSON must be a list of cookies or an object containing a 'cookies' list")
-    return [
+    cookies = [
         norm
         for item in items
         if isinstance(item, Mapping) and (norm := _normalize_cookie_item(item, default_url=default_url)) is not None
     ]
+    storage_origins = [{"origin": origin, "localStorage": entries} for origin, entries in origins.items()]
+    return cookies, storage_origins
+
+
+def load_storage_state_fixtures(
+    source: str | Path,
+    *,
+    default_url: str = "",
+    env: Mapping[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load cookies and Playwright `origins[].localStorage` from a JSON/storage-state fixture."""
+    if isinstance(source, Path):
+        return _parse_storage_state_text(source.expanduser().read_text(encoding="utf-8"), default_url=default_url)
+    raw = str(source or "").strip()
+    if not raw:
+        return [], []
+    if raw.startswith("ENV:"):
+        var_name = raw[4:].strip()
+        environ = os.environ if env is None else env
+        if not var_name or var_name not in environ:
+            raise ValueError(f"Cookie environment variable {var_name!r} is not set")
+        return _parse_storage_state_text(environ[var_name], default_url=default_url)
+    resolved = resolve_fixture_source(raw, label="cookies")
+    if resolved[0] in "[{":
+        return _parse_storage_state_text(resolved, default_url=default_url)
+    cand = Path(resolved).expanduser()
+    if cand.is_file():
+        return _parse_storage_state_text(cand.read_text(encoding="utf-8"), default_url=default_url)
+    if resolved.endswith(".json") or resolved.startswith(("/", "./", "../", "~")) or "=" not in resolved:
+        raise FileNotFoundError(f"Cookie fixture file not found: {raw}")
+    return _parse_storage_state_text(resolved, default_url=default_url)
 
 
 def load_cookie_fixtures(
@@ -92,26 +145,29 @@ def load_cookie_fixtures(
     env: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Load cookies from a JSON file (`[...]` or Playwright `{cookies: [...]}`), `ENV:VAR`, or `k=v; ...`."""
-    if isinstance(source, Path):
-        return _parse_cookies_text(source.expanduser().read_text(encoding="utf-8"), default_url=default_url)
-    raw = str(source or "").strip()
-    if not raw:
-        return []
-    if raw.startswith("ENV:"):
-        var_name = raw[4:].strip()
-        environ = os.environ if env is None else env
-        if not var_name or var_name not in environ:
-            raise ValueError(f"Cookie environment variable {var_name!r} is not set")
-        return _parse_cookies_text(environ[var_name], default_url=default_url)
-    resolved = resolve_fixture_source(raw, label="cookies")
-    if resolved[0] in "[{":
-        return _parse_cookies_text(resolved, default_url=default_url)
-    cand = Path(resolved).expanduser()
-    if cand.is_file():
-        return _parse_cookies_text(cand.read_text(encoding="utf-8"), default_url=default_url)
-    if resolved.endswith(".json") or resolved.startswith(("/", "./", "../", "~")) or "=" not in resolved:
-        raise FileNotFoundError(f"Cookie fixture file not found: {raw}")
-    return _parse_cookies_text(resolved, default_url=default_url)
+    return load_storage_state_fixtures(source, default_url=default_url, env=env)[0]
+
+
+def derive_cookie_clear_origins(cookies: Sequence[Mapping[str, Any]], *, target_url: str = "") -> list[str]:
+    """Derive concrete HTTPS origins to clear before cookie/localStorage injection."""
+    out: list[str] = []
+
+    def _add(origin: str) -> None:
+        if origin and origin not in out:
+            out.append(origin)
+
+    if origin := _normalize_origin(target_url):
+        _add(origin)
+    for raw in cookies:
+        if not isinstance(raw, Mapping):
+            continue
+        if isinstance((url := raw.get("url")), str) and (url_origin := _normalize_origin(url)):
+            _add(url_origin)
+        if isinstance((domain := raw.get("domain")), str) and (d := domain.strip().lower()):
+            host = d.lstrip(".")
+            if host and "." in host and (not d.startswith(".") or len(host.split(".")) >= 3):
+                _add(_normalize_origin(f"https://{host}"))
+    return out
 
 
 def parse_header_fixtures(
@@ -232,6 +288,8 @@ class AppliedOspWebFixtures:
     """Summary of pre-navigation OSP fixture tool calls executed before session start."""
 
     cookies_count: int = 0
+    storage_origins_count: int = 0
+    storage_entries_count: int = 0
     headers_count: int = 0
     header_rules_count: int = 0
     http_mock_rules_count: int = 0
@@ -279,9 +337,12 @@ async def apply_osp_web_fixtures(
     navigate_url: str = "",
     viewport: str = "",
 ) -> AppliedOspWebFixtures:
-    """Apply cookies, headers, and HTTP mocks strictly BEFORE initial URL navigation via OSP tools."""
+    """Apply cookies, storage seeds, headers, and HTTP mocks strictly BEFORE initial URL navigation via OSP tools."""
     eff_default_url = (navigate_url or default_url).strip()
-    cookies = load_cookie_fixtures(cookies_file, default_url=eff_default_url) if str(cookies_file or "").strip() else []
+    cookies, storage_origins = (
+        load_storage_state_fixtures(cookies_file, default_url=eff_default_url)
+        if str(cookies_file or "").strip() else ([], [])
+    )
     global_headers, header_rules = parse_header_fixtures(headers=headers, headers_file=headers_file)
     mock_rules = load_http_mock_fixtures(http_mock_files)
     executed: list[str] = []
@@ -302,6 +363,18 @@ async def apply_osp_web_fixtures(
                 if value := data.get(key):
                     warnings.append(f"{key} cookies: {value}"[:240])
         executed.append("set_cookies")
+    if cookies or storage_origins:
+        clear_origins = derive_cookie_clear_origins(cookies, target_url=eff_default_url) if cookies else []
+        for item in storage_origins:
+            if item["origin"] not in clear_origins:
+                clear_origins.append(item["origin"])
+        await _call_required_fixture_tool(
+            toolkit,
+            "seed_storage",
+            {"origins": storage_origins, "clearOrigins": clear_origins},
+            device,
+        )
+        executed.append("seed_storage")
     if global_headers or header_rules:
         await _call_required_fixture_tool(
             toolkit,
@@ -333,6 +406,8 @@ async def apply_osp_web_fixtures(
 
     return AppliedOspWebFixtures(
         cookies_count=len(cookies),
+        storage_origins_count=len(storage_origins),
+        storage_entries_count=sum(len(item["localStorage"]) for item in storage_origins),
         headers_count=len(global_headers),
         header_rules_count=len(header_rules),
         http_mock_rules_count=len(mock_rules),
@@ -370,8 +445,10 @@ def strip_redundant_prenav(plan: Any, pre_navigated_url: str) -> None:
 __all__ = [
     "AppliedOspWebFixtures",
     "apply_osp_web_fixtures",
+    "derive_cookie_clear_origins",
     "load_cookie_fixtures",
     "load_http_mock_fixtures",
+    "load_storage_state_fixtures",
     "parse_header_fixtures",
     "resolve_fixture_source",
     "strip_redundant_prenav",

@@ -147,12 +147,13 @@ describe("input mapping", () => {
     const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
     assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);
     assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.includes("locate_elements"));
-    assert.equal(CHROME_TOOL_SPECS.length, 18);
+    assert.equal(CHROME_TOOL_SPECS.length, 19);
     for (const tool of CHROME_TOOL_SPECS) {
       assert.equal(tool.params.type, "object");
       assert.equal(typeof tool.params.properties, "object");
     }
     assert.ok(CHROME_TOOL_SPECS.some((t) => t.name === "clear_network_log"));
+    assert.ok(CHROME_TOOL_SPECS.some((t) => t.name === "seed_storage"));
     const locateJs = buildLocateElementsJs({ query: "PAY-42", hasXY: false, cssX: -1, cssY: -1, cssRadius: 200, scaleX: 1, scaleY: 1, limit: 8 });
     for (const tag of ["strong", "em", "p", "code", "h1", "h6", "footer", "mark", "summary"]) {
       assert.ok(locateJs.includes(tag), `LOCATE_SEL missing ${tag}`);

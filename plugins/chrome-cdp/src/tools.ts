@@ -16,13 +16,13 @@ export const CHROME_CDP_PROMPT_INSTRUCTIONS =
   "when a page looks blank or slow, call page_diagnostics before reloading; " +
   "when targeting small, dense, or ambiguous DOM controls, call locate_elements(text=...) or locate_elements(x, y, coordSpace='normalized'|'frame'|'css') — " +
   "it returns CSS pixel (cx, cy), normalized (nx, ny) for pointer clicks, and frame pixel (fx, fy); " +
-  "configure set_cookies, set_headers, and set_http_mock before calling navigate.";
+  "configure set_cookies, seed_storage, set_headers, and set_http_mock before calling navigate.";
 
 export const CHROME_CDP_SPLITTER_HINTS = [
   "Prefer the navigate setup tool when a URL is explicitly specified.",
   "Use locate_elements when targeting small or densely packed DOM controls.",
   "Use http_count or page_diagnostics for HTTP/network/console verification.",
-  "Use set_http_mock, set_cookies, or set_headers before navigate when test prerequisites specify them.",
+  "Use set_http_mock, set_cookies, seed_storage, or set_headers before navigate when test prerequisites specify them.",
 ] as const;
 
 const EmptyArgs = z.object({});
@@ -96,6 +96,21 @@ const SetCookiesArgs = z.object({
 const SetHeadersArgs = z.object({
   headers: z.record(z.string(), z.string()).default({}),
   rules: z.array(HeaderRuleSchema).default([]),
+});
+
+const StorageSeedEntryArgs = z.object({
+  name: z.string().trim().min(1),
+  value: z.string().default(""),
+});
+
+const StorageSeedOriginArgs = z.object({
+  origin: z.string().trim().min(1),
+  localStorage: z.array(StorageSeedEntryArgs).default([]),
+});
+
+const SeedStorageArgs = z.object({
+  origins: z.array(StorageSeedOriginArgs).default([]),
+  clearOrigins: z.array(z.string().trim().min(1)).default([]),
 });
 
 export interface ChromeToolDefinition {
@@ -211,6 +226,14 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     idempotent: true,
   },
   {
+    name: "seed_storage",
+    description: "Clear origin web storage and seed localStorage entries for future navigations via CDP.",
+    params: toJsonSchema(SeedStorageArgs),
+    timeoutMs: 20_000,
+    readOnly: false,
+    idempotent: true,
+  },
+  {
     name: "set_headers",
     description: "Apply global and/or URL-pattern-scoped extra HTTP request headers via Fetch.enable.",
     params: toJsonSchema(SetHeadersArgs),
@@ -245,6 +268,7 @@ const STATEFUL_TOOLS = new Set([
   "clear_http_mock",
   "clear_network_log",
   "set_cookies",
+  "seed_storage",
   "set_headers",
 ]);
 
@@ -444,6 +468,18 @@ export async function executeChromeTool(
           ok: true,
           summary: `Applied ${res.applied} cookie(s)`,
           data: res,
+          error: null,
+          fatal: false,
+        };
+      }
+      case "seed_storage": {
+        const parsed = SeedStorageArgs.safeParse(rawArgs);
+        if (!parsed.success) return { ok: false, summary: "Invalid seed_storage args", error: "INVALID_ARGS", fatal: false };
+        const res = await session.seedStorage(parsed.data.origins, parsed.data.clearOrigins);
+        return {
+          ok: true,
+          summary: `Cleared storage for ${res.clearOrigins.length} origin(s), seeded ${res.entriesCount} key(s) across ${res.origins.length} origin(s)`,
+          data: { ...res },
           error: null,
           fatal: false,
         };

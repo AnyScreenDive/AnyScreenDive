@@ -46,6 +46,7 @@ import { type CdpCookieInput } from "./cookie-import.ts";
 import { type LocatedElement } from "./dom-helpers.ts";
 import { clampViewportSize, computeScreencastSize, type LocateCoordSpace } from "./input-map.ts";
 import { matchesViewportAspect } from "./jpeg-size.ts";
+import { applyStorageSeed, type StorageSeedOriginInput } from "./storage-seed.ts";
 import {
   isChildAlive,
   terminateChildTreeAsync,
@@ -140,6 +141,7 @@ export class ChromeCdpSession {
   private cachedFrame: CachedJpegFrame | null = null;
   private lastInputAtMs = 0;
   private tabs: ChromeTabInfo[] = [];
+  private storageSeedScriptId: string | null = null;
 
   constructor(opts: {
     record: BrowserInstanceRecord;
@@ -347,6 +349,7 @@ export class ChromeCdpSession {
     }
     try {
       if (previousStack) await previousStack.disposeAsync().catch(() => {});
+      this.storageSeedScriptId = null;
       let client: CdpClient;
       try {
         client = await connectCdpPageTarget({
@@ -911,6 +914,14 @@ export class ChromeCdpSession {
     const a = this.getAttached();
     if (!a) throw new Error("CDP client unavailable");
     return setSessionCookies(a.client, cookies, this.currentUrl);
+  }
+  async seedStorage(origins: readonly StorageSeedOriginInput[] = [], clearOrigins: readonly string[] = []) {
+    await this.ensureStarted();
+    const attached = this.getAttached();
+    if (!attached) throw new Error("CDP client unavailable");
+    const applied = await applyStorageSeed(attached.client, this.storageSeedScriptId, origins, clearOrigins);
+    this.storageSeedScriptId = applied.scriptId;
+    return applied.result;
   }
   async importCookies(cookies: readonly CdpCookieInput[]) {
     await this.ensureStarted();

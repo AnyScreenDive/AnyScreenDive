@@ -537,6 +537,7 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
                             {"name": "navigate", "description": "Navigate", "timeoutMs": 10000, "readOnly": False, "idempotent": True, "isSetupTool": True, "metaArgBindings": {"url": "target_url"}},
                             {"name": "resize_viewport", "description": "Resize viewport", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
                             {"name": "set_cookies", "description": "Set cookies", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
+                            {"name": "seed_storage", "description": "Seed storage", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
                             {"name": "set_headers", "description": "Set headers", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
                             {"name": "set_http_mock", "description": "Set HTTP mocks", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
                         ],
@@ -568,7 +569,13 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
     base = f"http://127.0.0.1:{srv.server_address[1]}"
 
     cookies_path = tmp_path / "cookies.json"
-    cookies_path.write_text(json.dumps({"cookies": [{"name": "sid", "value": "cookie-123"}]}), encoding="utf-8")
+    cookies_path.write_text(json.dumps({
+        "cookies": [{"name": "sid", "value": "cookie-123"}],
+        "origins": [{
+            "origin": "https://app.example.test",
+            "localStorage": [{"name": "token", "value": "storage-123"}],
+        }],
+    }), encoding="utf-8")
     headers_path = tmp_path / "headers.json"
     headers_path.write_text(
         json.dumps({
@@ -617,13 +624,20 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
         ])
         assert rc_osp == 0
         names = [n for n, _ in tool_order]
-        assert names[:6] == ["resize_viewport", "set_cookies", "set_headers", "set_http_mock", "navigate", "llm_turn"]
-        by_tool = dict(tool_order[:5])
+        assert names[:7] == ["resize_viewport", "set_cookies", "seed_storage", "set_headers", "set_http_mock", "navigate", "llm_turn"]
+        by_tool = dict(tool_order[:6])
         assert by_tool["resize_viewport"] == {"width": 1600, "height": 960}
         assert by_tool["set_cookies"]["cookies"][0] == {
             "name": "sid",
             "value": "cookie-123",
             "url": "https://app.example.test/dashboard",
+        }
+        assert by_tool["seed_storage"] == {
+            "origins": [{
+                "origin": "https://app.example.test",
+                "localStorage": [{"name": "token", "value": "storage-123"}],
+            }],
+            "clearOrigins": ["https://app.example.test"],
         }
         assert by_tool["set_headers"]["headers"] == {"X-Env": "staging", "X-Trace": "trace-99"}
         assert by_tool["set_headers"]["rules"] == [{"match": "https://app.example.test/api/*", "headers": {"X-Scoped": "yes"}}]
