@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import CDP from "chrome-remote-interface";
-import { decodeFrameHeader, encodeBinaryTextPacket, OSP_FEATURES, parseGenerationId, VIDEO_FRAME_HEADER } from "@anyscreendive/protocol";
+import { decodeFrameHeader, encodeBinaryTextPacket, OSP_FEATURES, parseGenerationId, VIDEO_FRAME_HEADER, type DeviceId } from "@anyscreendive/protocol";
 import { BrowserInstanceStore, createPlugin, discoverBrowserBuilds, OspPluginError } from "../src/index.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 
@@ -26,6 +26,33 @@ async function setupPlugin(cleanup: AsyncDisposableStack, prefix: string) {
   const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: silentLogger });
   cleanup.defer(() => plugin.stop());
   return { dataDir, plugin };
+}
+
+type StreamDims = { width: number; height: number };
+type StreamSample = { session: StreamDims | null; image: StreamDims | null };
+type SessionEvent = StreamDims & { isClientResize: boolean };
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+  return predicate();
+}
+
+async function openCollectingStream(plugin: Awaited<ReturnType<typeof setupPlugin>>["plugin"], deviceId: DeviceId) {
+  const sessions: SessionEvent[] = [];
+  const samples: StreamSample[] = [];
+  let session: StreamDims | null = null;
+  let frames = 0;
+  const stream = await plugin.openStream(deviceId, {
+    sendBinary(packet) {
+      const header = decodeFrameHeader(packet);
+      if (header.kind === "session") { session = { width: header.width, height: header.height }; sessions.push({ ...session, isClientResize: header.isClientResize }); }
+      if (header.kind === "jpeg") { frames += 1; samples.push({ session, image: parseImageDimensions(packet.subarray(VIDEO_FRAME_HEADER.HEADER_SIZE)) }); }
+    },
+    sendJson() {},
+    close() {},
+  });
+  return { stream, sessions, samples, frameCount: () => frames };
 }
 
 describe("chrome-cdp live headless integration", async () => {
@@ -299,8 +326,8 @@ describe("chrome-cdp live headless integration", async () => {
     assert.equal(plugin.manifest.openStreamTimeoutMs, 15_000);
     assert.ok(device.capabilities.inputs.includes("resize"));
     assert.equal(device.meta?.streamBackend, "screencast");
-    assert.equal(device.capabilities.nativeWidth, 2560);
-    assert.equal(device.capabilities.nativeHeight, 1440);
+    assert.equal(device.capabilities.nativeWidth, 1280);
+    assert.equal(device.capabilities.nativeHeight, 720);
     assert.equal(device.capabilities.logicalWidth, 1280);
     assert.equal(device.capabilities.logicalHeight, 720);
     assert.equal(device.capabilities.scaleFactor, 2);
@@ -766,5 +793,195 @@ describe("chrome-cdp live headless integration", async () => {
     assert.equal(beforeScroll.ok, true);
     assert.equal(afterScroll.ok, true);
     assert.equal((afterScroll.data as { text: string }).text, (beforeScroll.data as { text: string }).text);
+  });
+
+  it("keeps Retina stream on canonical DIP dims across keyframes and navigation while screenshots stay 2K", { skip: !hasBrowser, timeout: 40_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const { plugin } = await setupPlugin(cleanup, "asd-chrome-retina-");
+    const baseUrl = await listenFixture(cleanup, http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      const label = req.url === "/two" ? "two" : "one";
+      res.end(`<body><p id="tick">${label}</p><script>setInterval(() => document.getElementById('tick').textContent = Date.now(), 40)</script></body>`);
+    }));
+    const device = await plugin.createDevice!({ name: "Retina stream", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2, headless: true });
+    assert.equal(device.capabilities.nativeWidth, 1920);
+    assert.equal(device.capabilities.nativeHeight, 1080);
+    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
+    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    const { stream, sessions, samples } = await openCollectingStream(plugin, device.id);
+    cleanup.defer(() => stream.close());
+    assert.equal(await waitUntil(() => samples.length >= 6), true, `Expected live frames, received ${samples.length}`);
+    await stream.requestKeyframe();
+    assert.equal(await waitUntil(() => samples.length >= 8), true);
+    const nav2 = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/two` } });
+    assert.ok(nav2.ok && nav2.data?.committed, nav2.error ?? nav2.summary);
+    assert.equal(await waitUntil(() => samples.length >= 10, 4_000), true);
+    for (const dims of sessions) assert.deepEqual(dims, { width: 1920, height: 1080, isClientResize: false });
+    assert.equal(sessions.length, 1, "keyframe and navigation must not emit extra SESSION packets");
+    for (const sample of samples) {
+      assert.deepEqual(sample.session, { width: 1920, height: 1080 });
+      assert.deepEqual(sample.image, { width: 1920, height: 1080 });
+    }
+    const shot = await plugin.screenshot(device.id);
+    assert.equal(shot.width, 2560);
+    assert.equal(shot.height, 1440);
+    assert.equal(shot.meta?.logicalWidth, 1920);
+    assert.equal(shot.meta?.logicalHeight, 1080);
+    await stream.close();
+    await plugin.deleteDevice!(device.id);
+  });
+
+  it("emits one canonical SESSION per real resize and keeps live frames flowing", { skip: !hasBrowser, timeout: 45_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const { plugin } = await setupPlugin(cleanup, "asd-chrome-resize-");
+    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<body><p id="tick"></p><script>setInterval(() => document.getElementById('tick').textContent = Date.now(), 40)</script></body>`);
+    }));
+    const device = await plugin.createDevice!({ name: "Resize stream", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2, headless: true });
+    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
+    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    const { stream, sessions, samples, frameCount } = await openCollectingStream(plugin, device.id);
+    cleanup.defer(() => stream.close());
+    assert.equal(await waitUntil(() => frameCount() >= 2), true, "expected initial frames");
+    assert.deepEqual(sessions, [{ width: 1920, height: 1080, isClientResize: false }]);
+    const resizeAndWait = async (width: number, height: number, expected: StreamDims, timeoutMs = 4_000) => {
+      await plugin.sendInput(device.id, [{ type: "resize", width, height }]);
+      const before = frameCount();
+      const last = () => sessions.at(-1);
+      assert.equal(
+        await waitUntil(() => frameCount() >= before + 2 && last()?.width === expected.width && last()?.height === expected.height, timeoutMs),
+        true,
+        `expected frames after resize ${width}x${height}`,
+      );
+    };
+    await resizeAndWait(1440, 900, { width: 1440, height: 900 });
+    assert.equal(sessions.length, 2);
+    assert.deepEqual(sessions[1], { width: 1440, height: 900, isClientResize: true });
+    const after1440 = samples.slice(samples.findIndex((s) => s.session?.width === 1440));
+    assert.ok(after1440.length >= 2);
+    for (const sample of after1440) {
+      assert.deepEqual(sample.session, { width: 1440, height: 900 });
+      assert.deepEqual(sample.image, { width: 1440, height: 900 });
+    }
+    await resizeAndWait(1920, 1080, { width: 1920, height: 1080 });
+    assert.equal(sessions.length, 3);
+    assert.deepEqual(sessions[2], { width: 1920, height: 1080, isClientResize: true });
+    // Same canonical stream dims (2560x1440@2 caps at 1920x1080): guard must not drop new frames.
+    await resizeAndWait(2560, 1440, { width: 1920, height: 1080 }, 2_000);
+    assert.equal(sessions.length, 4);
+    assert.deepEqual(sessions[3], { width: 1920, height: 1080, isClientResize: true });
+    for (const sample of samples) assert.deepEqual(sample.image, sample.session);
+    await stream.close();
+    await plugin.deleteDevice!(device.id);
+  });
+
+  it("keeps non-standard viewport stream canonical and screenshot clip at its fixed point", { skip: !hasBrowser, timeout: 35_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const { plugin } = await setupPlugin(cleanup, "asd-chrome-nonstd-");
+    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<body><p id="tick"></p><script>setInterval(() => document.getElementById('tick').textContent = Date.now(), 40)</script></body>`);
+    }));
+    const device = await plugin.createDevice!({ name: "Non-standard stream", viewportWidth: 1366, viewportHeight: 768, deviceScaleFactor: 2, headless: true });
+    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: baseUrl } });
+    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    const { stream, sessions, samples } = await openCollectingStream(plugin, device.id);
+    cleanup.defer(() => stream.close());
+    assert.equal(await waitUntil(() => samples.length >= 4), true);
+    await stream.requestKeyframe();
+    assert.equal(await waitUntil(() => samples.length >= 6, 3_000), true);
+    assert.deepEqual(sessions, [{ width: 1366, height: 768, isClientResize: false }]);
+    for (const sample of samples) {
+      assert.deepEqual(sample.session, { width: 1366, height: 768 });
+      assert.deepEqual(sample.image, { width: 1366, height: 768 });
+    }
+    const shot = await plugin.screenshot(device.id);
+    assert.equal(shot.width, 2559);
+    assert.equal(shot.height, 1439);
+    assert.equal(shot.meta?.logicalWidth, 1366);
+    assert.equal(shot.meta?.logicalHeight, 768);
+    await stream.close();
+    await plugin.deleteDevice!(device.id);
+  });
+
+  it("exposes generic form-control state via get_page_text and locate_elements without leaking secrets", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const { plugin } = await setupPlugin(cleanup, "asd-chrome-form-");
+    const baseUrl = await listenFixture(cleanup, http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Form Fixture</title></head><body><form>
+        <label for="fullname" style="position:fixed;left:20px;top:20px">Full name</label>
+        <input id="fullname" name="fullname" type="text" value="Alpha" style="position:fixed;left:120px;top:20px;width:180px;height:30px">
+        <label for="secret" style="position:fixed;left:20px;top:60px">Secret</label>
+        <input id="secret" name="secret" type="password" value="hunter2" style="position:fixed;left:120px;top:60px;width:180px;height:30px">
+        <input id="csrf" name="csrf" type="hidden" value="hidden-token">
+        <textarea id="notes" name="notes" style="position:fixed;left:20px;top:100px;width:180px;height:40px">Line one</textarea>
+        <select id="pick" name="pick" style="position:fixed;left:20px;top:150px;width:140px;height:30px">
+          <option value="a">Alpha Option</option><option value="b" selected>Beta Option</option>
+        </select>
+        <div id="choices" style="position:fixed;left:20px;top:200px">
+          <input id="choice-1" type="radio" name="choice" value="1" style="display:none"><label for="choice-1" style="display:inline-block;width:80px;height:24px">Choice One</label>
+          <input id="choice-2" type="radio" name="choice" value="2" checked style="display:none"><label for="choice-2" style="display:inline-block;width:80px;height:24px">Choice Two</label>
+        </div>
+        <input id="agree" type="checkbox" checked style="position:fixed;left:20px;top:240px;width:20px;height:20px">
+        <label for="agree" style="position:fixed;left:45px;top:240px;width:120px;height:20px">Agree</label>
+        <div role="radio" aria-checked="true" aria-label="Aria Choice" style="position:fixed;left:20px;top:280px;width:100px;height:24px"></div>
+        <div role="checkbox" aria-checked="false" aria-label="Aria Toggle" style="position:fixed;left:20px;top:310px;width:100px;height:24px"></div>
+      </form></body></html>`);
+    }));
+    const device = await plugin.createDevice!({ name: "Form fixture", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
+    const navigation = await tool("navigate", { url: baseUrl });
+    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    type ControlFact = { tag: string; type?: string; role?: string; id?: string; name?: string; label?: string; value?: string; checked?: boolean; selectedText?: string };
+    const pageText = await tool("get_page_text");
+    assert.equal(pageText.ok, true, pageText.error ?? pageText.summary);
+    const controls = (pageText.data?.controls as ControlFact[] | undefined) ?? [];
+    const byId = (id: string) => controls.find((c) => c.id === id);
+    assert.equal(byId("fullname")?.value, "Alpha");
+    assert.equal(byId("secret")?.type, "password");
+    assert.equal(byId("secret")?.value, undefined);
+    assert.equal(byId("csrf"), undefined);
+    assert.equal(byId("notes")?.value, "Line one");
+    assert.equal(byId("pick")?.value, "b");
+    assert.equal(byId("pick")?.selectedText, "Beta Option");
+    assert.equal(byId("choice-1")?.checked, false);
+    assert.equal(byId("choice-2")?.checked, true);
+    assert.equal(byId("choice-2")?.label, "Choice Two");
+    assert.equal(byId("agree")?.checked, true);
+    assert.ok(controls.some((c) => c.role === "radio" && c.label === "Aria Choice" && c.checked === true));
+    assert.ok(controls.some((c) => c.role === "checkbox" && c.label === "Aria Toggle" && c.checked === false));
+    const serializedControls = JSON.stringify(controls);
+    assert.equal(serializedControls.includes("hunter2") || serializedControls.includes("hidden-token"), false);
+    const inputText = await tool("get_page_text", { selector: "#fullname" });
+    assert.equal((inputText.data?.controls as ControlFact[] | undefined)?.[0]?.value, "Alpha");
+    const passwordText = await tool("get_page_text", { selector: "#secret" });
+    assert.equal(JSON.stringify(passwordText.data).includes("hunter2"), false);
+    const labelText = await tool("get_page_text", { selector: 'label[for="choice-2"]' });
+    const labelControl = (labelText.data?.controls as ControlFact[] | undefined)?.[0];
+    assert.deepEqual({ id: labelControl?.id, checked: labelControl?.checked }, { id: "choice-2", checked: true });
+    type LocatedFact = { tag: string; text: string; checked?: boolean; selected?: boolean; value?: string };
+    const locate = async (text: string) => {
+      const res = await tool("locate_elements", { text });
+      assert.equal(res.ok, true, res.error ?? res.summary);
+      return ((res.data?.elements as LocatedFact[] | undefined) ?? []);
+    };
+    const choiceOne = (await locate("Choice One")).find((el) => el.tag === "label")!;
+    assert.equal(choiceOne.checked, false);
+    assert.equal(choiceOne.value, "1");
+    const choiceTwo = (await locate("Choice Two")).find((el) => el.tag === "label")!;
+    assert.equal(choiceTwo.checked, true);
+    assert.equal(choiceTwo.value, "2");
+    const fullnameLabel = (await locate("Full name")).find((el) => el.tag === "label")!;
+    assert.equal(fullnameLabel.value, "Alpha");
+    const secretLabel = (await locate("Secret")).find((el) => el.tag === "label")!;
+    assert.equal(secretLabel.value, undefined);
+    assert.equal(JSON.stringify(secretLabel).includes("hunter2"), false);
+    const ariaChoice = (await locate("Aria Choice")).find((el) => el.text.includes("Aria Choice"))!;
+    assert.equal(ariaChoice.checked, true);
+    const ariaToggle = (await locate("Aria Toggle")).find((el) => el.text.includes("Aria Toggle"))!;
+    assert.equal(ariaToggle.checked, false);
+    await plugin.deleteDevice!(device.id);
   });
 });

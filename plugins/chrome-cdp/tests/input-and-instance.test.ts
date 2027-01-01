@@ -26,7 +26,9 @@ import {
 } from "../src/session-state.ts";
 import {
   clampViewportSize,
+  computeScreenshotSize,
   computeScreencastSize,
+  computeStreamFrameSize,
   mapBinaryKeycodeToEvent,
   mapDeviceInputToCdp,
   mapNormalizedToCssPoint,
@@ -34,7 +36,12 @@ import {
   normalizeKeyName,
   resolveLocateQueryCoords,
 } from "../src/input-map.ts";
-import { buildLocateElementsJs, DEFAULT_PAGE_TEXT_MAX_CHARS, slicePageText } from "../src/dom-helpers.ts";
+import {
+  buildLocateElementsJs,
+  DEFAULT_PAGE_TEXT_MAX_CHARS,
+  normalizePageFormControls,
+  slicePageText,
+} from "../src/dom-helpers.ts";
 import { isCachedJpegFrameValid, type CachedJpegFrame } from "../src/cdp-stream-ops.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
@@ -168,9 +175,37 @@ describe("input mapping", () => {
     assert.deepEqual(click, [
       { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 960, y: 540, button: "left", buttons: 1, clickCount: 1, modifiers: 0 } },
     ]);
+    assert.deepEqual(computeStreamFrameSize(1920, 1080), { width: 1920, height: 1080 });
+    assert.deepEqual(computeStreamFrameSize(1280, 720), { width: 1280, height: 720 });
+    assert.deepEqual(computeStreamFrameSize(1440, 900), { width: 1440, height: 900 });
+    assert.deepEqual(computeStreamFrameSize(1366, 768), { width: 1366, height: 768 });
+    assert.deepEqual(computeStreamFrameSize(1920, 1081), { width: 1918, height: 1080 });
+    assert.deepEqual(computeStreamFrameSize(2000, 1000), { width: 1920, height: 960 });
+    assert.deepEqual(computeStreamFrameSize(2560, 1440), { width: 1920, height: 1080 });
+    assert.deepEqual(computeStreamFrameSize(3840, 2160), { width: 1920, height: 1080 });
+    assert.deepEqual(computeStreamFrameSize(1000, 1900), { width: 568, height: 1079 });
+    assert.deepEqual(computeScreenshotSize(1920, 1080, 2), { width: 2560, height: 1440 });
+    assert.deepEqual(computeScreenshotSize(1280, 720, 2), { width: 2560, height: 1440 });
+    assert.deepEqual(computeScreenshotSize(1440, 900, 2), { width: 2304, height: 1440 });
+    assert.deepEqual(computeScreenshotSize(1366, 768, 2), { width: 2559, height: 1439 });
+    assert.deepEqual(computeScreenshotSize(3000, 1000, 1), { width: 2559, height: 853 });
     assert.deepEqual(computeScreencastSize(1920, 1080, 2), { maxWidth: 2560, maxHeight: 1440 });
-    assert.deepEqual(computeScreencastSize(1920, 1080, 1), { maxWidth: 1920, maxHeight: 1080 });
-    assert.deepEqual(computeScreencastSize(1280, 720, 2), { maxWidth: 2560, maxHeight: 1440 });
+    // Both stream and screenshot dimensions must be idempotent clip fixed points.
+    for (let w = 320; w <= 3840; w += 137) {
+      for (let h = 240; h <= 2160; h += 193) {
+        const stream = computeStreamFrameSize(w, h);
+        assert.deepEqual(computeStreamFrameSize(stream.width, stream.height), stream, `stream fixed point ${w}x${h}`);
+        assert.ok(stream.width <= 1920 && stream.height <= 1080);
+        for (const dsf of [1, 2]) {
+          const shot = computeScreenshotSize(w, h, dsf);
+          const physW = w * dsf;
+          const physH = h * dsf;
+          const scale = Math.min(1, shot.width / physW, shot.height / physH);
+          assert.equal(Math.round(physW * scale), shot.width, `clip W ${w}x${h}@${dsf}`);
+          assert.equal(Math.round(physH * scale), shot.height, `clip H ${w}x${h}@${dsf}`);
+        }
+      }
+    }
     assert.deepEqual(clampViewportSize(100, 9000), { width: 320, height: 2160 });
     const resolve = (query: Partial<Parameters<typeof resolveLocateQueryCoords>[0]>) =>
       resolveLocateQueryCoords({ viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, ...query });
@@ -479,8 +514,7 @@ describe("page text slicing and scroll-aware frame cache validity", () => {
     assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollY: 420 }), { ...expected, scrollY: 420 }), true);
     assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollX: 0.2, scrollY: 0 }), expected), true);
     assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollX: undefined, scrollY: undefined }), expected), false);
-    assert.equal(
-      isCachedJpegFrameValid(cachedFrame({ scrollX: undefined, scrollY: undefined }), {
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollX: undefined, scrollY: undefined }), {
         generation: 1,
         url: "https://example.org/",
         frameWidth: 2560,
@@ -488,6 +522,46 @@ describe("page text slicing and scroll-aware frame cache validity", () => {
       }),
       true,
     );
+    // Stream cache validates canonical DIP dims and ignores scroll; screenshot cache requires scroll.
+    assert.equal(
+      isCachedJpegFrameValid(cachedFrame({ width: 1920, height: 1080, scrollX: undefined, scrollY: undefined }), {
+        generation: 1,
+        url: "https://example.org/",
+        frameWidth: 1920,
+        frameHeight: 1080,
+      }),
+      true,
+    );
+    assert.equal(
+      isCachedJpegFrameValid(cachedFrame({ width: 2560, height: 1440, scrollY: 420 }), {
+        generation: 1,
+        url: "https://example.org/",
+        frameWidth: 1920,
+        frameHeight: 1080,
+      }),
+      false,
+    );
     assert.equal(isCachedJpegFrameValid(null, expected), false);
+  });
+
+  it("normalizes form-control facts defensively and strips password/hidden values", () => {
+    const normalized = normalizePageFormControls([
+      { tag: "input", type: "text", name: "name", value: "Alpha", label: "Name" },
+      { tag: "input", type: "password", name: "secret", value: "do-not-leak" },
+      { tag: "input", type: "hidden", name: "csrf", value: "hidden-token" },
+      { tag: "input", type: "radio", name: "choice", value: "20", checked: true, label: "Choice" },
+      { tag: "select", value: "b", selectedText: "Option B" },
+      { tag: "div", role: "checkbox", checked: false, value: "x".repeat(400) },
+      { tag: "", value: "ignored" },
+      null,
+    ]);
+    assert.deepEqual(normalized, [
+      { tag: "input", type: "text", name: "name", label: "Name", value: "Alpha" },
+      { tag: "input", type: "password", name: "secret" },
+      { tag: "input", type: "hidden", name: "csrf" },
+      { tag: "input", type: "radio", name: "choice", label: "Choice", value: "20", checked: true },
+      { tag: "select", value: "b", selectedText: "Option B" },
+      { tag: "div", role: "checkbox", value: "x".repeat(200), checked: false },
+    ]);
   });
 });

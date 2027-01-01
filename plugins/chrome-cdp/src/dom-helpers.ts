@@ -7,6 +7,8 @@ export interface LocatedElement {
   readonly h: number;
   readonly disabled: boolean;
   readonly checked?: boolean;
+  readonly selected?: boolean;
+  readonly value?: string;
 }
 
 export interface PageStateSnapshot {
@@ -28,7 +30,9 @@ const tagRole=(n)=>{const t=tagUp(n).toLowerCase(),r=roleOf(n);return r?\`\${t}[
 const labelOf=(n,w=false)=>{
   if(!n||n.nodeType!==1)return '';
   const t=clean(n.innerText||n.textContent||''); if(t)return t;
-  const v=typeof n.value==='string'&&(!w||!['on','off'].includes(n.value.toLowerCase()))?n.value:'';
+  const ty=String((n.getAttribute&&n.getAttribute('type'))||'').toLowerCase();
+  const isSecret=tagUp(n)==='INPUT'&&(ty==='password'||ty==='hidden');
+  const v=!isSecret&&typeof n.value==='string'&&(!w||!['on','off'].includes(n.value.toLowerCase()))?n.value:'';
   const d=clean(n.getAttribute('aria-label')||n.getAttribute('title')||n.getAttribute('placeholder')||v);
   if(d||!w||tagUp(n)!=='INPUT')return d;
   const l=(n.labels&&n.labels[0])||(n.closest&&n.closest('label'));
@@ -40,13 +44,46 @@ const inV=(r)=>r&&r.right>=0&&r.bottom>=0&&r.left<=innerWidth&&r.top<=innerHeigh
 const hasTip=(n)=>Boolean(n.hasAttribute('aria-describedby')||n.hasAttribute('aria-haspopup')||clean(n.getAttribute('title')||''));
 const svgPrimitives = new Set(['PATH','G','CIRCLE','ELLIPSE','RECT','LINE','POLYLINE','POLYGON','USE','DEFS','SYMBOL','TSPAN']);
 const interactiveRoles = new Set(['button','checkbox','radio','switch','combobox','tab','menuitem','link','textbox','option','listitem','img']);
-const TOGGLE_SEL='input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="radio"],[role="switch"]';
-const chkOf=(n)=>{
+const ctlOf=(n)=>{
   if(!n||n.nodeType!==1)return null;
-  const it=String(n.getAttribute('type')||'').toLowerCase();
-  if(tagUp(n)==='INPUT'&&(it==='checkbox'||it==='radio'))return n.checked===true;
-  if(['checkbox','radio','switch'].includes(roleOf(n))){const a=n.getAttribute('aria-checked');return a==='true'?true:(a==='false'?false:null);}
+  const t=tagUp(n).toLowerCase(),r=roleOf(n);
+  if(t==='input'||t==='textarea'||t==='select')return n;
+  if(['checkbox','radio','switch','combobox','textbox'].includes(r))return n;
+  if(t==='label'){
+    try{if(n.control)return n.control;}catch{}
+    const f=n.getAttribute&&n.getAttribute('for');
+    if(f){const doc=n.ownerDocument||document;const ref=doc&&doc.getElementById?doc.getElementById(f):null;if(ref)return ref;}
+    return n.querySelector?n.querySelector('input,textarea,select,[role="checkbox"],[role="radio"],[role="switch"]'):null;
+  }
   return null;
+};
+const stateOf=(n)=>{
+  const out={};
+  const selfTag=tagUp(n).toLowerCase();
+  if(selfTag==='input'&&['checkbox','radio'].includes(String(n.getAttribute('type')||'').toLowerCase())){out.checked=n.checked===true;}
+  else{const a=n.getAttribute&&n.getAttribute('aria-checked');if(a==='true')out.checked=true;else if(a==='false')out.checked=false;}
+  if(selfTag==='option'){out.selected=n.selected===true;}
+  else if(n.hasAttribute&&n.hasAttribute('aria-selected')){out.selected=n.getAttribute('aria-selected')==='true';}
+  const ctl=ctlOf(n);
+  if(ctl){
+    const ct=tagUp(ctl).toLowerCase(),cr=roleOf(ctl),cType=String(ctl.getAttribute&&ctl.getAttribute('type')||'').toLowerCase();
+    if(out.checked===undefined){
+      if(ct==='input'&&(cType==='checkbox'||cType==='radio'))out.checked=ctl.checked===true;
+      else if(['checkbox','radio','switch'].includes(cr)){const a=ctl.getAttribute&&ctl.getAttribute('aria-checked');if(a==='true')out.checked=true;else if(a==='false')out.checked=false;}
+    }
+    if(out.selected===undefined){
+      if(ct==='option')out.selected=ctl.selected===true;
+      else if(ctl.hasAttribute&&ctl.hasAttribute('aria-selected'))out.selected=ctl.getAttribute('aria-selected')==='true';
+    }
+    if(ct==='input'&&(cType==='password'||cType==='hidden')){/* omit sensitive/hidden values */}
+    else if(ct==='input'||ct==='textarea'||ct==='select'||ct==='option'){
+      if(!(ct==='input'&&(cType==='checkbox'||cType==='radio')&&!(ctl.hasAttribute&&ctl.hasAttribute('value')))){
+        const v=typeof ctl.value==='string'?ctl.value:String(ctl.value==null?'':ctl.value);
+        out.value=v.length>200?v.slice(0,200):v;
+      }
+    }else if(ctl.getAttribute&&ctl.getAttribute('aria-valuetext')){const v=clean(ctl.getAttribute('aria-valuetext'));if(v)out.value=v.length>200?v.slice(0,200):v;}
+  }
+  return out;
 };
 const isCompactIcon=(n,r,c,w)=>{
   if(!n||n.nodeType!==1||!r||r.width<6||r.height<6||r.width>48||r.height>48)return false;
@@ -99,18 +136,20 @@ const visit=(n,ox,oy,win)=>{
       const rawR=gn.getBoundingClientRect();
       const r={left:rawR.left+ox,top:rawR.top+oy,right:rawR.right+ox,bottom:rawR.bottom+oy,width:rawR.width,height:rawR.height};
       if(r.width>=6&&r.height>=6&&inV(r)&&!(r.width>640&&r.height>260)){
-        let lbl=labelOf(n,true); const cs0=chkOf(n),inter=isInteractive(n,win);
-        if(!lbl&&hasXY&&!query&&inter){const bt=nt.toLowerCase();lbl=isToggleInput?\`\${bt}[\${it}]:\${cs0?'checked':'unchecked'}\`:cs0!==null?\`\${bt}:\${cs0?'checked':'unchecked'}\`:(['svg','i','img'].includes(bt)||roleOf(n)==='img')?\`<\${bt}>(icon)\`:\`<\${bt}>(interactive)\`;}
+        let lbl=labelOf(n,true); const st=stateOf(n),inter=isInteractive(n,win);
+        if(!lbl&&hasXY&&!query&&inter){const bt=nt.toLowerCase();lbl=isToggleInput?\`\${bt}[\${it}]:\${st.checked?'checked':'unchecked'}\`:typeof st.checked==='boolean'?\`\${bt}:\${st.checked?'checked':'unchecked'}\`:(['svg','i','img'].includes(bt)||roleOf(n)==='img')?\`<\${bt}>(icon)\`:\`<\${bt}>(interactive)\`;}
         if(lbl){
           const low=lbl.toLowerCase(); let ex=false;
           const okLen=query?(low===query?(ex=true,true):low.includes(query))&&lbl.length<=Math.max(80,query.length*4):lbl.length<=40;
           const childMatch=okLen&&n.children&&Array.from(n.children).some((ch)=>{if(ch.hasAttribute('inert')||ch.getAttribute('aria-hidden')==='true'||!ch.matches||!ch.matches(LOCATE_SEL))return false;const t=labelOf(ch,true);if(!t)return false;if(!query)return t!==lbl;const cr=ch.getBoundingClientRect();return t.toLowerCase().includes(query)&&t.length<=lbl.length&&cr.width>=6&&cr.height>=6;});
           if(okLen&&!childMatch){
-            let ic=cs0; if(ic===null&&query&&n.closest){const l=nt==='LABEL'?n:n.closest('label');if(l)ic=chkOf(l.querySelector(TOGGLE_SEL));}
             const cx=r.left+r.width/2,cy=r.top+r.height/2,d=hasXY?Math.hypot(cx-qx,cy-qy):0;
             if(!hasXY||d<=rad){
               const e={text:lbl.slice(0,48),tag:tagRole(n),cx:Math.round(cx*scaleX),cy:Math.round(cy*scaleY),w:Math.round(r.width*scaleX),h:Math.round(r.height*scaleY),disabled:isDis(n),rank:ex?0:1,dist:d,area:r.width*r.height};
-              if(ic!==null)e.checked=ic; dedup(seen,cx,cy,10,e,(a,b)=>a.rank<b.rank||(a.rank===b.rank&&a.area<b.area));
+              if(typeof st.checked==='boolean')e.checked=st.checked;
+              if(typeof st.selected==='boolean')e.selected=st.selected;
+              if(typeof st.value==='string')e.value=st.value;
+              dedup(seen,cx,cy,10,e,(a,b)=>a.rank<b.rank||(a.rank===b.rank&&a.area<b.area));
             }
           }
         }
@@ -143,9 +182,248 @@ export interface PageTextSlice {
   readonly nextOffset: number;
 }
 
+export interface PageFormControlSnapshot {
+  readonly tag: string;
+  readonly type?: string;
+  readonly role?: string;
+  readonly name?: string;
+  readonly id?: string;
+  readonly label?: string;
+  readonly value?: string;
+  readonly checked?: boolean;
+  readonly selected?: boolean;
+  readonly selectedText?: string;
+  readonly disabled?: boolean;
+}
+
 export interface PageTextSnapshot extends PageTextSlice {
   readonly url: string;
   readonly title: string;
+  readonly controls?: readonly PageFormControlSnapshot[];
+  readonly controlsTruncated?: boolean;
+}
+
+export const MAX_PAGE_FORM_CONTROLS = 100;
+export const MAX_PAGE_CONTROL_VALUE_CHARS = 200;
+export const MAX_PAGE_CONTROL_LABEL_CHARS = 120;
+
+/**
+ * Self-contained DOM extractor injected into Runtime.evaluate via Function.toString().
+ * Collects objective standard HTML/ARIA form-control state without site-specific logic.
+ */
+export function extractPageFormControls(root: any): { controls: PageFormControlSnapshot[]; truncated: boolean } {
+  const MAX_CONTROLS = 100;
+  const MAX_VALUE = 200;
+  const MAX_LABEL = 120;
+  const clean = (s: any) => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  const cap = (s: any, max: number) => {
+    const t = String(s == null ? "" : s);
+    return t.length > max ? t.slice(0, max) : t;
+  };
+  const tagOf = (n: any) => (n && n.tagName ? String(n.tagName).toLowerCase() : "");
+  const roleOf = (n: any) => clean((n && n.getAttribute && n.getAttribute("role")) || "").toLowerCase();
+  const inputTypeOf = (n: any) => String((n && n.getAttribute && n.getAttribute("type")) || "text").toLowerCase();
+  const isFormNode = (n: any) => {
+    if (!n || n.nodeType !== 1) return false;
+    const t = tagOf(n);
+    if (t === "input" || t === "textarea" || t === "select") return true;
+    const r = roleOf(n);
+    return r === "radio" || r === "checkbox" || r === "switch";
+  };
+  const labelOf = (n: any) => {
+    let text = "";
+    try {
+      if (n.labels && n.labels.length > 0) {
+        text = clean(n.labels[0].innerText || n.labels[0].textContent || "");
+      }
+    } catch {}
+    if (!text && n.getAttribute) {
+      text = clean(n.getAttribute("aria-label") || "");
+      if (!text) {
+        const ids = String(n.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean);
+        if (ids.length > 0 && n.ownerDocument && n.ownerDocument.getElementById) {
+          const parts: string[] = [];
+          for (let i = 0; i < ids.length; i += 1) {
+            const ref = n.ownerDocument.getElementById(ids[i]);
+            if (ref) parts.push(clean(ref.innerText || ref.textContent || ""));
+          }
+          text = clean(parts.join(" "));
+        }
+      }
+      if (!text) text = clean(n.getAttribute("placeholder") || n.getAttribute("title") || "");
+    }
+    return cap(text, MAX_LABEL);
+  };
+  const associatedControl = (n: any) => {
+    if (!n || n.nodeType !== 1) return null;
+    const t = tagOf(n);
+    if (t === "input" || t === "textarea" || t === "select") return n;
+    if (isFormNode(n)) return n;
+    if (t === "label") {
+      try {
+        if (n.control) return n.control;
+      } catch {}
+      const forId = n.getAttribute && n.getAttribute("for");
+      if (forId && n.ownerDocument && n.ownerDocument.getElementById) {
+        const ref = n.ownerDocument.getElementById(forId);
+        if (ref) return ref;
+      }
+      return n.querySelector ? n.querySelector('input,textarea,select,[role="radio"],[role="checkbox"],[role="switch"]') : null;
+    }
+    return null;
+  };
+  const checkedOf = (el: any, control: any) => {
+    const candidates = control && control !== el ? [el, control] : [el];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const c = candidates[i];
+      if (!c || c.nodeType !== 1) continue;
+      const t = tagOf(c);
+      const r = roleOf(c);
+      if (t === "input" && (inputTypeOf(c) === "checkbox" || inputTypeOf(c) === "radio")) return c.checked === true;
+      if (r === "checkbox" || r === "radio" || r === "switch") {
+        const a = c.getAttribute && c.getAttribute("aria-checked");
+        if (a === "true") return true;
+        if (a === "false") return false;
+      }
+    }
+    return undefined;
+  };
+  const selectedOf = (el: any, control: any) => {
+    const candidates = control && control !== el ? [el, control] : [el];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const c = candidates[i];
+      if (!c || c.nodeType !== 1) continue;
+      if (tagOf(c) === "option") return c.selected === true;
+      if (c.hasAttribute && c.hasAttribute("aria-selected")) return c.getAttribute("aria-selected") === "true";
+    }
+    return undefined;
+  };
+  const valueOf = (el: any, control: any) => {
+    const target = control || el;
+    if (!target || target.nodeType !== 1) return undefined;
+    const t = tagOf(target);
+    if (t === "input") {
+      const ty = inputTypeOf(target);
+      if (ty === "password" || ty === "hidden") return undefined;
+      if ((ty === "checkbox" || ty === "radio") && !(target.hasAttribute && target.hasAttribute("value"))) return undefined;
+      return cap(typeof target.value === "string" ? target.value : String(target.value == null ? "" : target.value), MAX_VALUE);
+    }
+    if (t === "textarea" || t === "select" || t === "option") {
+      return cap(typeof target.value === "string" ? target.value : String(target.value == null ? "" : target.value), MAX_VALUE);
+    }
+    if (target.hasAttribute && target.hasAttribute("aria-valuetext")) {
+      const text = clean(target.getAttribute("aria-valuetext"));
+      return text ? cap(text, MAX_VALUE) : undefined;
+    }
+    return undefined;
+  };
+  const selectedTextOf = (el: any, control: any) => {
+    const target = control || el;
+    if (!target || target.nodeType !== 1 || tagOf(target) !== "select") return undefined;
+    try {
+      const opt = target.selectedOptions && target.selectedOptions[0];
+      if (!opt) return undefined;
+      const text = clean(opt.text || opt.label || opt.textContent || "");
+      return text ? cap(text, MAX_LABEL) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const nodes: any[] = [];
+  const seen = new Set<any>();
+  const addNode = (n: any) => {
+    if (!n || n.nodeType !== 1) return;
+    if (!isFormNode(n) && tagOf(n) !== "option") {
+      if (tagOf(n) !== "label") return;
+      const ctl = associatedControl(n);
+      if (!ctl || !isFormNode(ctl) || seen.has(ctl)) return;
+      seen.add(ctl);
+      nodes.push(ctl);
+      return;
+    }
+    if (seen.has(n)) return;
+    seen.add(n);
+    nodes.push(n);
+  };
+  if (isFormNode(root) || tagOf(root) === "label" || tagOf(root) === "option") addNode(root);
+  if (root && root.querySelectorAll) {
+    const found = root.querySelectorAll('input,textarea,select,[role="radio"],[role="checkbox"],[role="switch"]');
+    for (let i = 0; i < found.length; i += 1) addNode(found[i]);
+    const labels = root.querySelectorAll("label");
+    for (let i = 0; i < labels.length; i += 1) addNode(labels[i]);
+  }
+  const controls: PageFormControlSnapshot[] = [];
+  let truncated = false;
+  for (let i = 0; i < nodes.length; i += 1) {
+    const el = nodes[i];
+    const t = tagOf(el);
+    if (t === "input" && inputTypeOf(el) === "hidden") continue;
+    if (controls.length >= MAX_CONTROLS) {
+      truncated = true;
+      break;
+    }
+    const control = associatedControl(el) || el;
+    const item: any = { tag: t };
+    if (t === "input") item.type = inputTypeOf(el);
+    const role = roleOf(el);
+    if (role) item.role = role;
+    const name = el.getAttribute && el.getAttribute("name");
+    if (name) item.name = cap(clean(name), MAX_LABEL);
+    const id = el.getAttribute && el.getAttribute("id");
+    if (id) item.id = cap(clean(id), MAX_LABEL);
+    const label = labelOf(el);
+    if (label) item.label = label;
+    const value = valueOf(el, control);
+    if (value !== undefined) item.value = value;
+    const checked = checkedOf(el, control);
+    if (typeof checked === "boolean") item.checked = checked;
+    const selected = selectedOf(el, control);
+    if (typeof selected === "boolean") item.selected = selected;
+    const selectedText = selectedTextOf(el, control);
+    if (selectedText !== undefined) item.selectedText = selectedText;
+    if (el.disabled === true || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) item.disabled = true;
+    controls.push(item as PageFormControlSnapshot);
+  }
+  return { controls, truncated };
+}
+
+/** Defensively normalizes page-provided control facts and strips sensitive values. */
+export function normalizePageFormControls(raw: unknown): PageFormControlSnapshot[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PageFormControlSnapshot[] = [];
+  for (const entry of raw) {
+    if (out.length >= MAX_PAGE_FORM_CONTROLS) break;
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const tag = typeof rec.tag === "string" && rec.tag.trim() ? rec.tag.trim().toLowerCase().slice(0, 24) : "";
+    if (!tag) continue;
+    const item: Record<string, unknown> = { tag };
+    const readText = (key: string, max: number): string | undefined => {
+      const value = rec[key];
+      if (typeof value !== "string") return undefined;
+      const trimmed = value.trim();
+      return trimmed ? value.slice(0, max) : undefined;
+    };
+    const type = readText("type", 32);
+    if (type) item.type = type.toLowerCase();
+    const role = readText("role", 32);
+    if (role) item.role = role.toLowerCase();
+    const name = readText("name", MAX_PAGE_CONTROL_LABEL_CHARS);
+    if (name) item.name = name;
+    const id = readText("id", MAX_PAGE_CONTROL_LABEL_CHARS);
+    if (id) item.id = id;
+    const label = readText("label", MAX_PAGE_CONTROL_LABEL_CHARS);
+    if (label) item.label = label;
+    const sensitive = tag === "input" && (item.type === "password" || item.type === "hidden");
+    if (!sensitive && typeof rec.value === "string") item.value = rec.value.slice(0, MAX_PAGE_CONTROL_VALUE_CHARS);
+    if (typeof rec.checked === "boolean") item.checked = rec.checked;
+    if (typeof rec.selected === "boolean") item.selected = rec.selected;
+    const selectedText = readText("selectedText", MAX_PAGE_CONTROL_LABEL_CHARS);
+    if (selectedText) item.selectedText = selectedText;
+    if (rec.disabled === true) item.disabled = true;
+    out.push(item as unknown as PageFormControlSnapshot);
+  }
+  return out;
 }
 
 export interface PageTextError {
@@ -173,13 +451,18 @@ export function buildPageTextJs(opts: { selector?: string; offset: number; maxCh
   const maxChars = Number.isFinite(opts.maxChars) ? Math.max(1, Math.trunc(opts.maxChars)) : DEFAULT_PAGE_TEXT_MAX_CHARS;
   return `(()=>{
 const slicePageText=${slicePageText.toString()};
+const extractPageFormControls=${extractPageFormControls.toString()};
 const sel=${selector};
 let root=document.body||document.documentElement;
 if(sel){try{root=document.querySelector(sel);}catch{return {error:"INVALID_SELECTOR",selector:sel};}}
 if(!root)return {error:"SELECTOR_NOT_FOUND",selector:sel};
 const raw=root.innerText!==undefined?root.innerText:(root.textContent||"");
 const sliced=slicePageText(raw,${offset},${maxChars});
-return {...sliced,url:location.href,title:document.title||""};
+let formFacts={controls:[],truncated:false};
+try{formFacts=extractPageFormControls(root);}catch{}
+const extra={};
+if(formFacts.controls.length){extra.controls=formFacts.controls;if(formFacts.truncated)extra.controlsTruncated=true;}
+return {...sliced,url:location.href,title:document.title||"",...extra};
 })()`;
 }
 

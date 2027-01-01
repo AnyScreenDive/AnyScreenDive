@@ -15,18 +15,18 @@ Operate a managed browser instance exposed via Open Screen Protocol (OSP v1). Ea
 2. **Use normalized viewport interactions**: Click, hover, drag, and scroll with normalized coordinates `x, y in [0, 1]`. Positive `deltaY` scrolls downward.
 3. **Respect `generation`**: Multi-tab switches, new tabs, and foreground popups increment `generation` and emit `{"type":"generation","generation":N,"currentUrl":"..."}`. Pass `expectedGeneration` on input calls to prevent stale clicks from landing on the wrong tab (`409 STALE_TARGET_GENERATION`).
 4. **Diagnose before retrying**: When a page looks blank or slow, call `page_diagnostics` before reloading. It separates active slow network requests from real JavaScript errors and HTTP 4xx/5xx failures.
-5. **Target tiny controls accurately**: Use `locate_elements` (by `text` or pixel `x`/`y` + `radius`) to retrieve exact DOM bounding centers and disabled/checked states.
+5. **Target tiny controls accurately**: Use `locate_elements` (by `text` or pixel `x`/`y` + `radius`) to retrieve exact DOM bounding centers and objective control state (`checked`/`selected`/`value` for the element or its associated input, including `label[for]` targets; password/hidden values are omitted). Use `get_page_text` for bounded visible text plus a `controls` summary of standard HTML/ARIA form-control state when present.
 
 ## Available Tools (`toolkitId: "chrome-cdp"`)
 
 | Tool | Purpose | Safety |
 | --- | --- | --- |
-| `navigate` | Navigate the active tab to a URL (`reload: true` forces reload). Setup tool bound to `target_url`. | Write, Idempotent |
+| `navigate` | Navigate the active tab to a URL (`reload: true` forces reload). Setup tool bound to `target_url`. | Navigation (non-write), Idempotent |
 | `list_tabs` | List open debuggable browser tabs and which `targetId` is active. | Read-only, Idempotent |
 | `switch_tab` | Activate and rebind the screencast/CDP session to a tab by `targetId` (increments `generation`). | Write, Idempotent |
 | `http_count` | Count captured HTTP responses in the 2,000-entry ring buffer matching `urlPattern`, `method`, `status`, or `minCount`. | Read-only, Idempotent |
-| `locate_elements` | Find visible DOM elements by `text` or near `(x, y)` within `radius` pixels. | Read-only, Idempotent |
-| `get_page_text` | Read bounded raw visible text of the page body or a CSS selector subtree via `selector`, `offset`, and `maxChars` (max 16000). | Read-only, Idempotent |
+| `locate_elements` | Find visible DOM elements by `text` or near `(x, y)` within `radius` pixels; include standard HTML/ARIA `checked`/`selected`/`value` state (password/hidden values excluded). | Read-only, Idempotent |
+| `get_page_text` | Read bounded raw visible text of the page body or a CSS selector subtree via `selector`, `offset`, and `maxChars` (max 16000), plus objective form-control state (`controls`) when present. | Read-only, Idempotent |
 | `page_diagnostics` | Inspect `readyState`, active URL, body text length, inflight/HTTP errors, console errors/warnings, and failed requests. | Read-only, Idempotent |
 | `eval_console_errors` | Return recent console errors, warnings, asserts, and uncaught exceptions. | Read-only, Idempotent |
 | `set_http_mock` | Install `Fetch.enable` HTTP mock rules (`match.url/method/query/body`, `response.status/json/text/sequence/headers/delayMs/abort`). | Write, Idempotent |

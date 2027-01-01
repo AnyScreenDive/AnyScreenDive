@@ -184,7 +184,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   })),
   {
     name: "locate_elements",
-    description: "Locate visible DOM elements by visible text or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace.",
+    description: "Locate visible DOM elements by visible text or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace; includes standard HTML/ARIA checked, selected, and value state (password/hidden values excluded) when applicable.",
     params: toJsonSchema(LocateArgs),
     timeoutMs: 10_000,
     readOnly: true,
@@ -193,7 +193,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "get_page_text",
-    description: "Return a bounded read-only text snapshot slice of the current page body or a CSS selector subtree (offset/maxChars pagination, max 16000 chars).",
+    description: "Return a bounded read-only text snapshot slice of the current page body or a CSS selector subtree (offset/maxChars pagination, max 16000 chars), plus objective standard form-control state facts (value/checked/selected; password/hidden values excluded) when controls are present.",
     params: toJsonSchema(GetPageTextArgs),
     timeoutMs: 10_000,
     readOnly: true,
@@ -480,7 +480,7 @@ export async function executeChromeTool(
         }
         return {
           ok: true,
-          summary: `${res.text.length} char(s) (offset ${res.offset}/${res.totalChars}${res.truncated ? `, nextOffset ${res.nextOffset}` : ""})`,
+          summary: `${res.text.length} char(s) (offset ${res.offset}/${res.totalChars}${res.truncated ? `, nextOffset ${res.nextOffset}` : ""})${res.controls?.length ? `, ${res.controls.length} control(s)` : ""}`,
           data: { ...res },
           error: null,
           fatal: false,

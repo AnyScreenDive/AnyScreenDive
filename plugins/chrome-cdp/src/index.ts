@@ -47,7 +47,7 @@ import {
 } from "./browser-discovery.ts";
 import { ChromeCdpSession, type ChromeStreamBackend, type ChromeTargetSwitchEvent } from "./cdp-session.ts";
 import { type CdpCookieInput } from "./cookie-import.ts";
-import { computeScreencastSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
+import { computeScreenshotSize, computeStreamFrameSize, mapBinaryKeycodeToEvent } from "./input-map.ts";
 import { cleanupPersistedChromeRuntime, withCdpTimeout } from "./process-safety.ts";
 import {
   BUILTIN_BLANK_PROFILE_ID,
@@ -88,7 +88,16 @@ export {
   urlMatchesPattern,
   WebNetworkState,
 } from "./web-network.ts";
-export { clampViewportSize, computeScreencastSize, mapBinaryKeycodeToEvent, mapDeviceInputToCdp, mapNormalizedToCssPoint, resolveLocateQueryCoords } from "./input-map.ts";
+export {
+  clampViewportSize,
+  computeScreenshotSize,
+  computeScreencastSize,
+  computeStreamFrameSize,
+  mapBinaryKeycodeToEvent,
+  mapDeviceInputToCdp,
+  mapNormalizedToCssPoint,
+  resolveLocateQueryCoords,
+} from "./input-map.ts";
 export { executeChromeTool, getChromeToolkitManifest } from "./tools.ts";
 export { dedupeAndNormalizeCookies, type CdpCookieInput } from "./cookie-import.ts";
 export {
@@ -142,8 +151,10 @@ function toDeviceDto(
   const logicalWidth = session?.width ?? record.viewportWidth;
   const logicalHeight = session?.height ?? record.viewportHeight;
   const dims = session
-    ? { maxWidth: session.encodedWidth, maxHeight: session.encodedHeight }
-    : computeScreencastSize(logicalWidth, logicalHeight, effectiveDsf);
+    ? { width: session.encodedWidth, height: session.encodedHeight }
+    : activeBackend === "selkies"
+      ? computeScreenshotSize(logicalWidth, logicalHeight, 1)
+      : computeStreamFrameSize(logicalWidth, logicalHeight);
   const runtimeStatus = activeBackend === "selkies" && pluginDataDir
     ? getSelkiesRuntimeStatus(pluginDataDir)
     : undefined;
@@ -168,8 +179,8 @@ function toDeviceDto(
       platform: "web",
       codecs: ["jpeg"],
       inputs: ["mouse", "hover", "scroll", "keyboard", "shortcut", "clipboard", "system_keys", "resize"],
-      nativeWidth: dims.maxWidth,
-      nativeHeight: dims.maxHeight,
+      nativeWidth: dims.width,
+      nativeHeight: dims.height,
       logicalWidth,
       logicalHeight,
       scaleFactor: effectiveDsf,

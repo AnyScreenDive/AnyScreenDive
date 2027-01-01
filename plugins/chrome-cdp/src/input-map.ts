@@ -101,20 +101,56 @@ export function mapNormalizedToCssPoint(
   };
 }
 
-/** Computes screencast target pixel dimensions capped at 2560x1440 while preserving aspect ratio. */
+export const STREAM_MAX_WIDTH = 1920;
+export const STREAM_MAX_HEIGHT = 1080;
+export const SCREENSHOT_MAX_WIDTH = 2560;
+export const SCREENSHOT_MAX_HEIGHT = 1440;
+
+export interface FrameDimensions {
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Chrome-compatible two-step rounding: first derive integer request caps, then
+ * compute the actual minimum scale and round to a clip fixed point.
+ */
+function fitFrameSize(width: number, height: number, capW: number, capH: number): FrameDimensions {
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const capScale = Math.min(1, capW / w, capH / h);
+  const reqW = Math.max(2, Math.round(w * capScale));
+  const reqH = Math.max(2, Math.round(h * capScale));
+  const scale = Math.min(1, reqW / w, reqH / h);
+  return {
+    width: Math.max(2, Math.round(w * scale)),
+    height: Math.max(2, Math.round(h * scale)),
+  };
+}
+
+/** Canonical realtime stream frame dimensions (DIP/CSS pixels, 1920x1080 cap). */
+export function computeStreamFrameSize(logicalWidth: number, logicalHeight: number): FrameDimensions {
+  return fitFrameSize(logicalWidth, logicalHeight, STREAM_MAX_WIDTH, STREAM_MAX_HEIGHT);
+}
+
+/** High-resolution screenshot API dimensions (physical pixels, 2560x1440 cap) and clip fixed point. */
+export function computeScreenshotSize(
+  logicalWidth: number,
+  logicalHeight: number,
+  deviceScaleFactor: number,
+): FrameDimensions {
+  const dsf = deviceScaleFactor === 2 ? 2 : 1;
+  return fitFrameSize(logicalWidth * dsf, logicalHeight * dsf, SCREENSHOT_MAX_WIDTH, SCREENSHOT_MAX_HEIGHT);
+}
+
+/** @deprecated Use computeScreenshotSize for high-resolution screenshots or computeStreamFrameSize for live streams. */
 export function computeScreencastSize(
   logicalWidth: number,
   logicalHeight: number,
   deviceScaleFactor: number,
 ): { maxWidth: number; maxHeight: number } {
-  const dsf = deviceScaleFactor === 2 ? 2 : 1;
-  const physW = Math.max(1, Math.round(logicalWidth * dsf));
-  const physH = Math.max(1, Math.round(logicalHeight * dsf));
-  const scale = Math.min(1, 2560 / physW, 1440 / physH);
-  return {
-    maxWidth: Math.max(1, Math.round(physW * scale)),
-    maxHeight: Math.max(1, Math.round(physH * scale)),
-  };
+  const dims = computeScreenshotSize(logicalWidth, logicalHeight, deviceScaleFactor);
+  return { maxWidth: dims.width, maxHeight: dims.height };
 }
 
 export function clampViewportSize(width: number, height: number): { width: number; height: number } {

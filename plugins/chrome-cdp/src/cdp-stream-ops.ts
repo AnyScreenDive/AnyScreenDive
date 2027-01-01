@@ -21,6 +21,7 @@ import {
 import { importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 import { buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
 import { mapDeviceInputToCdp, type LocateCoordSpace } from "./input-map.ts";
+import { matchesViewportAspect } from "./jpeg-size.ts";
 import { withCdpTimeout } from "./process-safety.ts";
 import type { CookieInput, WebNetworkState } from "./web-network.ts";
 
@@ -70,25 +71,28 @@ export function isCachedJpegFrameValid(
   return true;
 }
 
+export const LIVE_SCREENCAST_QUALITY_CAP = 72;
+export const LIVE_SCREENCAST_MAX_FRAMES_IN_FLIGHT = 2;
+
+export function streamScreencastQuality(quality: number): number {
+  return Math.min(LIVE_SCREENCAST_QUALITY_CAP, quality);
+}
+
 export async function startCdpPageScreencast(opts: {
   readonly client: CdpClient;
   readonly maxWidth: number;
   readonly maxHeight: number;
   readonly quality: number;
 }): Promise<void> {
-  const liveScale = Math.min(1, 1920 / opts.maxWidth, 1080 / opts.maxHeight);
-  const maxWidth = Math.max(2, Math.round(opts.maxWidth * liveScale));
-  const maxHeight = Math.max(2, Math.round(opts.maxHeight * liveScale));
-  const liveQuality = Math.min(72, opts.quality);
   await opts.client.send(
     "Page.startScreencast" as Parameters<CdpClient["send"]>[0],
     {
       format: "jpeg",
-      quality: liveQuality,
-      maxWidth,
-      maxHeight,
+      quality: streamScreencastQuality(opts.quality),
+      maxWidth: Math.max(2, Math.round(opts.maxWidth)),
+      maxHeight: Math.max(2, Math.round(opts.maxHeight)),
       everyNthFrame: 1,
-      maxFramesInFlight: 2,
+      maxFramesInFlight: LIVE_SCREENCAST_MAX_FRAMES_IN_FLIGHT,
     } as never,
   );
 }
@@ -126,6 +130,7 @@ export async function captureSessionJpegScreenshot(opts: {
   readonly getCachedFrame?: () => CachedJpegFrame | null;
   readonly isCurrentSessionState?: () => boolean;
   readonly setCachedFrame: (frame: CachedJpegFrame) => void;
+  readonly validateScrollCache?: boolean;
   readonly warn: (msg: string) => void;
   readonly signal?: AbortSignal;
 }): Promise<DeviceScreenshotResponse> {
@@ -133,13 +138,13 @@ export async function captureSessionJpegScreenshot(opts: {
     throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Screenshot aborted" });
   }
   const scroll = await readViewportScrollOffset(opts.client);
+  const validateScroll = opts.validateScrollCache !== false;
   const expected = {
     generation: opts.generation,
     url: opts.currentUrl,
     frameWidth: opts.frameWidth,
     frameHeight: opts.frameHeight,
-    scrollX: scroll.scrollX,
-    scrollY: scroll.scrollY,
+    ...(validateScroll ? { scrollX: scroll.scrollX, scrollY: scroll.scrollY } : {}),
   };
   const isStateUnchanged = () => (opts.isCurrentSessionState ? opts.isCurrentSessionState() : true);
   const readValidCache = (): CachedJpegFrame | null => {
@@ -160,8 +165,8 @@ export async function captureSessionJpegScreenshot(opts: {
       logicalWidth: opts.viewportWidth,
       logicalHeight: opts.viewportHeight,
       deviceScaleFactor: opts.deviceScaleFactor,
-      scrollX: frame.scrollX ?? expected.scrollX,
-      scrollY: frame.scrollY ?? expected.scrollY,
+      scrollX: frame.scrollX ?? scroll.scrollX,
+      scrollY: frame.scrollY ?? scroll.scrollY,
     },
     dataBase64:
       dataBase64 ?? Buffer.from(frame.buf.buffer, frame.buf.byteOffset, frame.buf.byteLength).toString("base64"),
@@ -203,6 +208,45 @@ export async function captureSessionJpegScreenshot(opts: {
       return buildResponse(postCache);
     }
     throw err;
+  }
+}
+
+export async function requestSessionStreamKeyframe(opts: {
+  readonly deviceId: string;
+  readonly client: CdpClient;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly streamWidth: number;
+  readonly streamHeight: number;
+  readonly deviceScaleFactor: number;
+  readonly quality: number;
+  readonly generation: number;
+  readonly activeTargetId?: string | null;
+  readonly currentUrl: string;
+  readonly cachedFrame: CachedJpegFrame | null;
+  readonly getCachedFrame: () => CachedJpegFrame | null;
+  readonly isCurrentSessionState: () => boolean;
+  readonly setCachedFrame: (frame: CachedJpegFrame) => void;
+  readonly isCurrent: () => boolean;
+  readonly publish: (buf: Uint8Array, dims: { width: number; height: number }) => void;
+  readonly warn: (msg: string) => void;
+}): Promise<void> {
+  try {
+    const shot = await captureSessionJpegScreenshot({
+      deviceId: opts.deviceId, client: opts.client, viewportWidth: opts.viewportWidth, viewportHeight: opts.viewportHeight,
+      frameWidth: opts.streamWidth, frameHeight: opts.streamHeight, deviceScaleFactor: opts.deviceScaleFactor,
+      quality: streamScreencastQuality(opts.quality), generation: opts.generation, activeTargetId: opts.activeTargetId,
+      currentUrl: opts.currentUrl, cachedFrame: opts.cachedFrame, getCachedFrame: opts.getCachedFrame,
+      isCurrentSessionState: opts.isCurrentSessionState, setCachedFrame: opts.setCachedFrame,
+      validateScrollCache: false, warn: opts.warn,
+    });
+    if (opts.isCurrent() && shot.width === opts.streamWidth && shot.height === opts.streamHeight && matchesViewportAspect(shot, opts.viewportWidth, opts.viewportHeight)) {
+      opts.publish(Buffer.from(shot.dataBase64, "base64"), shot);
+    } else if (opts.isCurrent()) {
+      opts.warn(`Dropping non-canonical stream keyframe ${shot.width}x${shot.height} (expected ${opts.streamWidth}x${opts.streamHeight}) for ${opts.deviceId}`);
+    }
+  } catch (err) {
+    opts.warn(`requestKeyframe failed for ${opts.deviceId}: ${String(err)}`);
   }
 }
 

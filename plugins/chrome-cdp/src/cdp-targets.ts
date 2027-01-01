@@ -5,6 +5,7 @@ import {
   buildPageTextJs,
   buildScrollSnapshotJs,
   formatScrollFeedback,
+  normalizePageFormControls,
   type LocatedElement,
   type PageStateSnapshot,
   type PageTextResult,
@@ -387,13 +388,19 @@ export async function runCdpLocateElements(opts: {
   const targetH = opts.screenSize && opts.screenSize.height > 0 ? opts.screenSize.height : opts.frameHeight;
   const fxScale = targetW / vw;
   const fyScale = targetH / vh;
-  return raw.map((el) => ({
-    ...el,
-    nx: Number((el.cx / vw).toFixed(4)),
-    ny: Number((el.cy / vh).toFixed(4)),
-    fx: Math.round(el.cx * fxScale),
-    fy: Math.round(el.cy * fyScale),
-  }));
+  return raw.map((el) => {
+    const { checked, selected, value, ...rest } = el;
+    return {
+      ...rest,
+      ...(typeof checked === "boolean" ? { checked } : {}),
+      ...(typeof selected === "boolean" ? { selected } : {}),
+      ...(typeof value === "string" ? { value: value.slice(0, 200) } : {}),
+      nx: Number((el.cx / vw).toFixed(4)),
+      ny: Number((el.cy / vh).toFixed(4)),
+      fx: Math.round(el.cx * fxScale),
+      fy: Math.round(el.cy * fyScale),
+    };
+  });
 }
 
 export interface ViewportScrollOffset {
@@ -436,6 +443,7 @@ export async function runCdpGetPageText(
     return { error: value.error, selector: typeof value.selector === "string" ? value.selector : "" };
   }
   const text = typeof value.text === "string" ? value.text : "";
+  const controls = normalizePageFormControls(value.controls);
   return {
     text,
     totalChars: typeof value.totalChars === "number" ? value.totalChars : text.length,
@@ -444,6 +452,8 @@ export async function runCdpGetPageText(
     nextOffset: typeof value.nextOffset === "number" ? value.nextOffset : opts.offset + text.length,
     url: typeof value.url === "string" ? value.url : "",
     title: typeof value.title === "string" ? value.title : "",
+    ...(controls.length ? { controls } : {}),
+    ...(value.controlsTruncated === true ? { controlsTruncated: true } : {}),
   };
 }
 
