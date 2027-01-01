@@ -329,6 +329,7 @@ export function buildWalletHtml() {
     (function () {
       const params = new URLSearchParams(window.location.search);
       const initialDelayMs = Number(params.get("delayMs") || 0);
+      if (params.get("beacon") === "1") { fetch("/api/telemetry/beacon-hang", { cache: "no-store" }).catch(() => {}); }
       const queryPromo = params.get("promo") === "1";
       const queryTransient503 = params.get("transient503") === "1";
       let walletLoaded = false, activeTab = "overview", activeFilter = "all", retryAttempts = 0, enteredPin = "", pinBusy = false, authWallArmed = false, authWallShown = false;

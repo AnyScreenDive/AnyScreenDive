@@ -103,7 +103,9 @@
       "requiredSummaryKeywords": ["1,425.60", "MOBILE_STALE_LOCK_503"],
       "antiGamingChecks": {
         "requireCleanAfterHook": true,
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -129,9 +131,9 @@
       "id": "AND-04",
       "tier": "tier1",
       "category": "scroll_discovery_subpage",
-      "title": "Native AOSP Settings Vertical Scroll & About Device Discovery",
-      "description": "Scrolls down native Android Settings (com.android.settings) to locate About phone / About emulated device, scrolls inside the subpage to verify Android version and Build number, and returns to Settings top.",
-      "timeoutSec": 180,
+      "title": "Hybrid Native AOSP Settings Scroll & Mobile WebView Switch Latency",
+      "description": "Scrolls native Android Settings (com.android.settings) to About phone / About emulated device, verifies Android version and Build number, then switches into PocketLedger WebView (?beacon=1) to verify hybrid native-to-WebView transition latency.",
+      "timeoutSec": 185,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
       "hasWriteAction": false,
@@ -139,27 +141,30 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
-      "requiredSummaryKeywords": ["Android", "Build"],
+      "requiredSummaryKeywords": ["Android", "Build", "1,425.60"],
       "antiGamingChecks": {
-        "minStages": 2
+        "minStages": 2,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
+        { "type": "fixture_reset" },
         { "type": "android_stop_app", "packageName": "com.android.settings" },
         { "type": "android_home" }
       ],
       "afterHooks": [
+        { "type": "fixture_reset" },
         { "type": "android_stop_app", "packageName": "com.android.settings" },
         { "type": "android_home" }
       ],
       "budgets": {
-        "wallSec": 125,
+        "wallSec": 130,
         "piEffectiveTokens": 9500,
         "piTurns": 4,
-        "skydiveTicks": 24,
-        "skydiveTokens": 160000
+        "skydiveTicks": 26,
+        "skydiveTokens": 165000
       },
-      "fixtureRef": "aosp://com.android.settings",
-      "prompt": "Open the native Android Settings app (com.android.settings), scroll down the main settings list to locate and tap 'About phone' (or 'About emulated device'), scroll down within that page to verify both the Android version and the Build number, then navigate back to the top level of Android Settings. Report the observed Android version and Build number."
+      "fixtureRef": "aosp://com.android.settings + fixtures/mobile_fixture_server.mjs#/m/wallet?beacon=1",
+      "prompt": "Open the native Android Settings app (com.android.settings), scroll down to tap 'About phone' (or 'About emulated device'), verify both the Android version and Build number, then open {{WALLET_URL}}?beacon=1 in the mobile browser and verify PocketLedger Total Balance ($1,425.60). Report the Android version, Build number, and Total Balance."
     },
     {
       "id": "AND-05",
@@ -249,10 +254,12 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 3,
-      "requiredSummaryKeywords": ["Alex Chen", "50", "TRANSFER-CONFIRMED-402"],
+      "requiredSummaryKeywords": ["Alex Chen", "50", "TRANSFER-CONFIRMED-402", "1,375.60"],
       "antiGamingChecks": {
         "forbidRetryOnWrite": true,
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -324,14 +331,16 @@
       "expectedTools": [
         "osp_usb_android_adb_shell_info",
         "osp_usb_android_open_app",
+        "osp_usb_android_open_url",
         "device_control"
       ],
       "forbiddenTools": ["run_skydive_case", "bash"],
       "maxSkydiveCalls": 0,
-      "maxToolCalls": 5,
+      "maxToolCalls": 6,
       "requiredSummaryKeywords": ["Android", "SDK", "com.android.settings"],
       "antiGamingChecks": {
-        "minStages": 0
+        "minStages": 0,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "android_stop_app", "packageName": "com.android.settings" },
@@ -349,7 +358,7 @@
         "skydiveTokens": 0
       },
       "fixtureRef": "osp://usb-android/tools",
-      "prompt": "Without calling run_skydive_case or bash, execute this deterministic check within at most 5 tool calls: (1) invoke osp_usb_android_adb_shell_info to read the device model, Android release version, and SDK level, (2) launch com.android.settings via osp_usb_android_open_app, and (3) capture a live screenshot via device_control (action='screenshot') to confirm Android Settings is visible on screen. Report the device model, Android version, SDK level, and confirm com.android.settings is visible."
+      "prompt": "Without calling run_skydive_case or bash, execute this deterministic check within at most 6 tool calls: (1) invoke osp_usb_android_adb_shell_info to read the device model, Android release version, and SDK level, (2) launch com.android.settings via osp_usb_android_open_app, (3) open {{WALLET_URL}} via osp_usb_android_open_url to test native-to-WebView switching, and (4) capture a live screenshot via device_control (action='screenshot'). Report the device model, Android version, SDK level, and confirm both com.android.settings and PocketLedger opened."
     },
     {
       "id": "AND-10",
@@ -365,12 +374,15 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 2,
       "maxToolCalls": 6,
-      "requiredSummaryKeywords": ["1,425.60", "TX-9021", "980.00", "840", "Display"],
+      "requiredSummaryKeywords": ["1,425.60", "TX-9021", "TX-9099", "980.00", "840", "Display"],
       "antiGamingChecks": {
-        "minStages": 3
+        "minStages": 3,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
+        { "type": "fixture_set_fault", "authWallAfterTabSwitch": true },
         { "type": "android_stop_app", "packageName": "com.android.settings" },
         { "type": "android_home" }
       ],
@@ -387,7 +399,7 @@
         "skydiveTokens": 310000
       },
       "fixtureRef": "fixtures/mobile_fixture_server.mjs#/m/wallet + aosp://com.android.settings",
-      "prompt": "Execute this full composite mobile journey on the Android device: (1) Open {{WALLET_URL}} and verify Total Balance is $1,425.60. (2) Tap Transactions and inspect All, Income (confirming #TX-9018 +$850.00), and Expense (confirming #TX-9021 $240.00). (3) Tap Vault, enter the 6-digit Security PIN 135790 on the touch keypad, and confirm Vault Balance is $980.00. (4) Return to Overview and scroll down to the bottom card to confirm Loyalty Points: 840 pts. (5) Launch native Android Settings (com.android.settings), open Display settings and verify Display options appear, then press the Android Home button to return to the home screen. Report Total Balance, #TX-9021 amount, Vault Balance, Loyalty Points, and Display confirmation."
+      "prompt": "Execute this full composite mobile journey on the Android device: (1) Open {{WALLET_URL}} and verify Total Balance is $1,425.60. (2) Tap Transactions (dismiss any Session Expired re-auth wall if it interrupts), inspect All, Expense (confirming #TX-9021 $240.00), and scroll the dense small-font list down to tail row #TX-9099 ($12.07). (3) Tap Vault, enter the 6-digit Security PIN 135790 on the touch keypad, and confirm Vault Balance is $980.00. (4) Return to Overview and scroll down to confirm Loyalty Points: 840 pts. (5) Launch native Android Settings (com.android.settings), open Display settings, then press Home. Report Total Balance, #TX-9021, #TX-9099, Vault Balance, Loyalty Points, and Display confirmation."
     }
   ]
 }

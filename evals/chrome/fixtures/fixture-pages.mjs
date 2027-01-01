@@ -225,6 +225,7 @@ export function renderOrdersHtml() {
     const initParams = new URLSearchParams(window.location.search);
     let activeStore = initParams.get('store') === 'beta' ? 'beta' : 'alpha';
     const pageDelayMs = Number(initParams.get('delayMs') || 0);
+    if (initParams.get('beacon') === '1') { fetch('/api/telemetry/beacon-hang', { cache: 'no-store' }).catch(() => {}); }
     let activePage = 1, rawRows = [], currentStorePayload = null;
     ${FEE_TOOLTIP_SCRIPT}
     function syncStoreButtons() {

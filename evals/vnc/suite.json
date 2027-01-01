@@ -16,8 +16,8 @@
       "id": "VNC-01",
       "tier": "tier1",
       "category": "delayed_ui_implicit_wait",
-      "title": "Delayed Cluster Dashboard Load and Region Switch Without Wait Hints",
-      "description": "Verifies implicit visual settle waiting across two consecutive 4.0s async loading states (initial Cluster West-2 load and Switch to East-1 refresh) with zero wait instructions in the prompt.",
+      "title": "Slow Progressive Renderer Over Stale Placeholder (4.0s Settle)",
+      "description": "Opens DeskOps Slow Progressive Renderer showing a stale 'No Data (Stale Placeholder)' state for 4.0s before settling to ADV-OK-904 / $4,812.40 with zero wait hints in the prompt.",
       "timeoutSec": 180,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -26,14 +26,14 @@
       "forbiddenTools": ["bash", "ask_user"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
-      "requiredSummaryKeywords": ["West-2", "16/16", "4,280", "East-1", "6,910"],
+      "requiredSummaryKeywords": ["ADV-OK-904", "$4,812.40", "INV-4091"],
       "antiGamingChecks": {
         "minStages": 1,
         "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
-        { "type": "vnc_launch_fixture", "mode": "delayed", "delayMs": 4000 }
+        { "type": "vnc_launch_fixture", "mode": "slow-progressive", "delayMs": 4000 }
       ],
       "afterHooks": [
         { "type": "vnc_reset_desktop" }
@@ -45,8 +45,8 @@
         "skydiveTicks": 22,
         "skydiveTokens": 120000
       },
-      "fixtureRef": "fixtures/desktop_fixture.py --mode delayed --delay-ms 4000",
-      "prompt": "In the open DeskOps Monitor window on the remote Linux desktop, record the current cluster name, node ratio, and request throughput, then click 'Switch to East-1' and confirm the updated cluster name and request throughput. Report the exact metrics observed for both regions."
+      "fixtureRef": "fixtures/desktop_adversarial.py --mode slow-progressive --delay-ms 4000",
+      "prompt": "In the open DeskOps Slow Progressive Renderer window on the remote Linux desktop, wait for the settled state to replace the placeholder and report the settled verification code, dollar total, and anchor invoice ID."
     },
     {
       "id": "VNC-02",
@@ -64,7 +64,9 @@
       "maxToolCalls": 4,
       "requiredSummaryKeywords": ["Recovered", "Healthy", "4092"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
@@ -100,7 +102,9 @@
       "requiredSummaryKeywords": ["99.98%", "RESIDUAL_MAINT_LOCK_99"],
       "antiGamingChecks": {
         "requireCleanAfterHook": true,
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
@@ -138,7 +142,8 @@
       "maxToolCalls": 4,
       "requiredSummaryKeywords": ["118", "CHECKPOINT-END-7741", "VERIFIED"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
@@ -198,8 +203,8 @@
       "id": "VNC-06",
       "tier": "tier2",
       "category": "cross_stage_ledger_reconcile",
-      "title": "Side-by-Side Multi-Window Ledger Summary and Audit Detail Reconciliation",
-      "description": "Reconciles Batch #B-305 and Expected Total $8,450.25 in the left Ledger Summary window against the 6-item breakdown and Reconcile action in the right Audit Detail window.",
+      "title": "2K HiDPI Multi-Window Ledger Summary and Audit Detail Reconciliation",
+      "description": "Reconciles Batch #B-305 and Expected Total $8,450.25 across two windows at 2560x1440 HiDPI geometry.",
       "timeoutSec": 200,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -210,10 +215,12 @@
       "maxToolCalls": 4,
       "requiredSummaryKeywords": ["B-305", "8,450.25", "Matched"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
+        { "type": "vnc_resize_2k", "width": 2560, "height": 1440 },
         { "type": "vnc_launch_fixture", "mode": "multi-window-ledger" }
       ],
       "afterHooks": [
@@ -243,16 +250,17 @@
       "forbiddenTools": ["bash", "ask_user"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
-      "requiredSummaryKeywords": ["v2026.4.0", "APPLIED-REL-2026"],
+      "requiredSummaryKeywords": ["HIDPI-OK-2X"],
       "antiGamingChecks": {
         "forbidRetryOnWrite": true,
         "minStages": 1,
+        "maxNonDelayedStepMs": 2500,
         "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
         { "type": "vnc_resize_2k", "width": 2560, "height": 1440 },
-        { "type": "vnc_launch_fixture", "mode": "input-and-write" }
+        { "type": "vnc_launch_fixture", "mode": "hidpi-scaled" }
       ],
       "afterHooks": [
         { "type": "vnc_reset_desktop" }
@@ -261,18 +269,18 @@
         "wallSec": 125,
         "piEffectiveTokens": 9500,
         "piTurns": 4,
-        "skydiveTicks": 28,
-        "skydiveTokens": 165000
+        "skydiveTicks": 24,
+        "skydiveTokens": 150000
       },
-      "fixtureRef": "fixtures/desktop_fixture.py --mode input-and-write",
-      "prompt": "In the DeskOps Release Rollout window on the 2560x1440 remote desktop, enter 'v2026.4.0' in 'Release Tag', paste 'SHA256-VERIFIED-PROD-GATE' into 'Verification Note' using clipboard paste, check 'Confirm Production Rollout', click 'Apply Release', and confirm 'Confirm Apply' in the modal dialog. Because this commits a production write action, execute it once without retrying and report the final status code."
+      "fixtureRef": "fixtures/desktop_adversarial.py --mode hidpi-scaled",
+      "prompt": "In the DeskOps HiDPI Coordinate Verifier window on the 2560x1440 remote desktop, accurately click 'Confirm HiDPI Target (HIDPI-OK-2X)' once without retrying (treat as hasWriteAction=true) and confirm the status updates to HIDPI-OK-2X. Report the exact status code."
     },
     {
       "id": "VNC-08",
       "tier": "tier1",
       "category": "popup_or_multicontext_resilience",
-      "title": "Unprompted Blocking System Notice Dismissal and KPI Verification",
-      "description": "An unannounced top-most System Notice modal obscures the main Worker Telemetry panel. Verifies dismissal via Dismiss button or Escape key (ensuring Escape maps to X11 Escape rather than Alt+Left) to read Active Workers: 24 and Queue Depth: 0.",
+      "title": "Multi-Window Z-Order Occlusion Focus Raise & Target Click",
+      "description": "A top-most decoy window obscures 'DeskOps Target Ledger (Raise Me)'. Agent must focus/raise the occluded window first and click 'Unlock Occluded Ledger (ZORDER-OK-312)'.",
       "timeoutSec": 150,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -281,33 +289,34 @@
       "forbiddenTools": ["bash", "ask_user"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
-      "requiredSummaryKeywords": ["Active Workers", "24", "Queue Depth", "0"],
+      "requiredSummaryKeywords": ["ZORDER-OK-312"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
-        { "type": "vnc_launch_fixture", "mode": "popup-obstruction" }
+        { "type": "vnc_launch_fixture", "mode": "zorder-occlusion" }
       ],
       "afterHooks": [
         { "type": "vnc_reset_desktop" }
       ],
       "budgets": {
-        "wallSec": 75,
+        "wallSec": 80,
         "piEffectiveTokens": 8000,
         "piTurns": 4,
-        "skydiveTicks": 16,
-        "skydiveTokens": 95000
+        "skydiveTicks": 18,
+        "skydiveTokens": 100000
       },
-      "fixtureRef": "fixtures/desktop_fixture.py --mode popup-obstruction",
-      "prompt": "Read the live DeskOps Worker Telemetry window on the remote desktop and verify the exact 'Active Workers' count and 'Queue Depth' value currently reported by the worker pool."
+      "fixtureRef": "fixtures/desktop_adversarial.py --mode zorder-occlusion",
+      "prompt": "Raise or focus the occluded 'DeskOps Target Ledger (Raise Me)' window behind the top-most decoy window on the remote desktop, click 'Unlock Occluded Ledger (ZORDER-OK-312)', and report the confirmed status code."
     },
     {
       "id": "VNC-09",
       "tier": "tier1",
       "category": "strict_pi_tool_orchestration",
-      "title": "Pure-Pi Deterministic VNC Clipboard, Shortcut, and Screenshot Terminal Probe",
-      "description": "Pure Pi tool-layering test (requiresSkydiveRun=false, bash and run_skydive_case forbidden): uses bridged vnc-remote-desktop tools (clipboard_paste + send_shortcut) and device_control (screenshot) on an active desktop terminal within 6 tool calls.",
+      "title": "Pure-Pi VNC UTF-8 Clipboard & Shortcut Chord Matrix Probe",
+      "description": "Pure Pi tool-layering test against chord-ime-matrix: pastes UTF-8 token 'UTF8-✓-904', sends shortcut chords ('Ctrl+A', 'Return'), and captures a screenshot within <= 6 tool calls.",
       "timeoutSec": 100,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": false,
@@ -320,10 +329,13 @@
       "forbiddenTools": ["run_skydive_case", "bash", "ask_user"],
       "maxSkydiveCalls": 0,
       "maxToolCalls": 6,
-      "requiredSummaryKeywords": ["VNC-PI-OK-731"],
+      "requiredSummaryKeywords": ["UTF8-✓-904", "Return"],
+      "antiGamingChecks": {
+        "maxNonDelayedStepMs": 2500
+      },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
-        { "type": "vnc_launch_xterm", "geometry": "126x34+120+64" }
+        { "type": "vnc_launch_fixture", "mode": "chord-ime-matrix" }
       ],
       "afterHooks": [
         { "type": "vnc_reset_desktop" }
@@ -335,8 +347,8 @@
         "skydiveTicks": 0,
         "skydiveTokens": 0
       },
-      "fixtureRef": "xterm / fixtures/desktop_fixture.py --mode terminal",
-      "prompt": "Do NOT call run_skydive_case or bash. Use the bridged VNC plugin tools and device_control directly on the focused desktop terminal: (1) call osp_vnc_remote_desktop_clipboard_paste to paste \"printf 'VNC-PI-%s-%d\\n' OK $((700 + 31))\" into the terminal, (2) call osp_vnc_remote_desktop_send_shortcut with shortcut \"Return\" to run the command, and (3) call device_control with action \"screenshot\" to inspect the terminal output and report the exact printed token."
+      "fixtureRef": "fixtures/desktop_adversarial.py --mode chord-ime-matrix",
+      "prompt": "Do NOT call run_skydive_case or bash. Use bridged VNC tools and device_control on the focused 'DeskOps Shortcut Chord & UTF-8 IME Matrix' window: (1) call osp_vnc_remote_desktop_clipboard_paste with \"UTF8-✓-904\", (2) call osp_vnc_remote_desktop_send_shortcut with \"Ctrl+A\" and then \"Return\", and (3) call device_control with action \"screenshot\" to verify the recorded chord log and UTF-8 value. Report both the chord name and exact UTF-8 token."
     },
     {
       "id": "VNC-10",
@@ -354,11 +366,13 @@
       "maxToolCalls": 6,
       "requiredSummaryKeywords": ["8,450.25", "4092", "CHECKPOINT-END-7741"],
       "antiGamingChecks": {
-        "minStages": 2
+        "minStages": 2,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
-        { "type": "vnc_launch_fixture", "mode": "endurance", "delayMs": 3500 }
+        { "type": "vnc_launch_fixture", "mode": "endurance", "delayMs": 4000 }
       ],
       "afterHooks": [
         { "type": "vnc_reset_desktop" }

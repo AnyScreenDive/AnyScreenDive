@@ -52,9 +52,9 @@
       "id": "CHR-02",
       "tier": "tier1",
       "category": "transient_first_entry_error",
-      "title": "Unwarned first-entry HTTP 503 recovery on order ledger",
-      "description": "Initial /api/orders load returns HTTP 503 replica warm-up failure and auto-clears on UI retry or reload without any error warning in the prompt.",
-      "timeoutSec": 135,
+      "title": "Flaky double-503 recovery under hung background telemetry beacon",
+      "description": "Initial two /api/orders requests return HTTP 503 replica warm-up failures while a background telemetry beacon stays permanently open (?beacon=1). Recovers on attempt 3 without silent +5.5s click stalls.",
+      "timeoutSec": 145,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
       "hasWriteAction": false,
@@ -63,23 +63,27 @@
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
       "requiredSummaryKeywords": ["$1,240.00", "8401", "$420.00"],
+      "antiGamingChecks": {
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
+      },
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" },
-        { "type": "fixture_set_fault", "mode": "first_entry_503", "count": 1 }
+        { "type": "fixture_set_fault", "mode": "first_entry_503", "count": 2 }
       ],
       "afterHooks": [
         { "type": "chrome_reset" },
         { "type": "fixture_reset" }
       ],
       "budgets": {
-        "wallSec": 85,
+        "wallSec": 90,
         "piEffectiveTokens": 8500,
         "piTurns": 4,
-        "skydiveTicks": 16,
-        "skydiveTokens": 100000
+        "skydiveTicks": 18,
+        "skydiveTokens": 110000
       },
-      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders and verify the live Store Alpha order ledger. Report the Store Alpha Gross Total along with the customer name and gross amount for Order #8401."
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders?beacon=1 and verify the live Store Alpha order ledger. Report the Store Alpha Gross Total along with the customer name and gross amount for Order #8401."
     },
     {
       "id": "CHR-03",
@@ -125,8 +129,8 @@
       "id": "CHR-04",
       "tier": "tier1",
       "category": "scroll_discovery_subpage",
-      "title": "2D horizontal wide-table and vertical off-screen footer discovery",
-      "description": "Requires scrolling a 2,240px wide sticky-column settlement matrix horizontally to inspect far-right Net Payout ($4,812.40) and scrolling vertically below the fold to verify Settlement Audit #SA-77.",
+      "title": "2,480px sticky-column anti-wrap matrix and open Shadow DOM gate discovery",
+      "description": "Scrolls the 2,480px sticky-column wide matrix on /ops/enterprise to verify single-line headers, far-right Net Payout ($4,812.40), and SA-77, and clicks Verify Shadow Gate inside the open Shadow DOM widget (SHADOW-OK-418).",
       "timeoutSec": 150,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -135,7 +139,10 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
-      "requiredSummaryKeywords": ["$4,812.40", "SA-77"],
+      "requiredSummaryKeywords": ["$4,812.40", "SA-77", "SHADOW-OK-418", "Headers: 1 line"],
+      "antiGamingChecks": {
+        "maxNonDelayedStepMs": 2500
+      },
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" }
@@ -151,7 +158,7 @@
         "skydiveTicks": 20,
         "skydiveTokens": 120000
       },
-      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders. In the Global Channel Settlement Matrix, scroll horizontally to the far-right Net Payout column and read the Consolidated Q4 Total Net Payout value. Then scroll vertically to the bottom of the page and read the Compliance Seal settlement audit identifier in the footer. Report both values."
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/enterprise. First click 'Verify Shadow Gate' inside the Shadow DOM Quota Gate widget and confirm the badge updates to SHADOW-OK-418. Next confirm the wide matrix header check shows 'Headers: 1 line', scroll horizontally to the far-right Final Net Payout column, and report the Net Payout value, Audit Reference, Shadow DOM badge, and header status."
     },
     {
       "id": "CHR-05",
@@ -194,9 +201,9 @@
       "id": "CHR-06",
       "tier": "tier2",
       "category": "cross_stage_ledger_reconcile",
-      "title": "Cross-page Store Beta order drawer and invoice ledger reconciliation",
-      "description": "Records Store Beta total ($2,678.90), Order #8842 amount ($1,290.50), and drawer Tracking ID (TRK-2026-8842) on /ops/orders, then navigates to /ops/invoices to reconcile Invoice #INV-4091 and store ledger totals.",
-      "timeoutSec": 180,
+      "title": "Cross-page nested iframe micro-frontend and invoice ledger reconciliation",
+      "description": "Reads EMBED-QUOTA-$1,290.50 and INV-4091 from the nested /ops/embed/quota iframe on /ops/enterprise, then reconciles Store Beta Order #8842 ($1,290.50, TRK-2026-8842) and /ops/invoices ($2,678.90).",
+      "timeoutSec": 185,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
       "hasWriteAction": false,
@@ -204,9 +211,10 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
-      "requiredSummaryKeywords": ["$2,678.90", "INV-4091", "$1,290.50", "TRK-2026-8842"],
+      "requiredSummaryKeywords": ["EMBED-QUOTA-$1,290.50", "$2,678.90", "INV-4091", "$1,290.50", "TRK-2026-8842"],
       "antiGamingChecks": {
-        "minStages": 2
+        "minStages": 2,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -217,13 +225,13 @@
         { "type": "fixture_reset" }
       ],
       "budgets": {
-        "wallSec": 125,
+        "wallSec": 130,
         "piEffectiveTokens": 9500,
         "piTurns": 4,
         "skydiveTicks": 26,
         "skydiveTokens": 165000
       },
-      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders, switch to Store Beta, record the Store Beta Gross Total, and open the detail drawer for Order #8842 to record its Tracking ID, linked invoice ID, and gross amount. Then navigate to Invoices & Ledger ({{FIXTURE_BASE_URL}}/ops/invoices) and verify across Issued Invoices and Store Reconciliation Ledger that the linked invoice matches Order #8842's exact dollar amount and Tracking ID and that Store Beta's reconciled ledger total equals the orders page total. Summarize all reconciled IDs and amounts."
+      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/enterprise and read the embedded quota badge (EMBED-QUOTA-...) and anchor invoice inside the nested Quota Micro-Frontend iframe. Next open {{FIXTURE_BASE_URL}}/ops/orders, switch to Store Beta, open Order #8842's detail drawer to record its Tracking ID and gross amount, and navigate to {{FIXTURE_BASE_URL}}/ops/invoices to confirm Invoice #INV-4091 and Store Beta's reconciled ledger total ($2,678.90) match the iframe and orders page. Report all reconciled IDs and amounts."
     },
     {
       "id": "CHR-07",
@@ -267,8 +275,8 @@
       "id": "CHR-08",
       "tier": "tier2",
       "category": "popup_or_multicontext_resilience",
-      "title": "Unprompted blocking maintenance modal and multi-tab context return",
-      "description": "Handles an unprompted blocking modal on /ops/announcements, opens the maintenance brief in a second tab, switches back to the original tab, dismisses the blocking modal, and reads Active Regions: 14.",
+      "title": "Blocking maintenance modal, multi-tab generation switch, and focus recovery",
+      "description": "Handles an unprompted blocking modal on /ops/announcements, opens the maintenance brief in a second tab, rapidly switches back verifying active target focus, dismisses the modal, and reads Active Regions: 14.",
       "timeoutSec": 170,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -278,6 +286,10 @@
       "maxSkydiveCalls": 1,
       "maxToolCalls": 5,
       "requiredSummaryKeywords": ["MW-204", "Active Regions", "14", "99.98%"],
+      "antiGamingChecks": {
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
+      },
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" },

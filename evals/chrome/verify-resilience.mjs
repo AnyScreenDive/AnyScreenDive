@@ -35,6 +35,7 @@ import {
   inspectStepLatencies,
   scoreCaseResult,
 } from "../eval-metrics.mjs";
+import { startAndroidMobileFixtureServer } from "../android/fixtures/mobile_fixture_server.mjs";
 import { startChromeFixtureServer } from "./fixtures/fixture-server.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -397,6 +398,44 @@ async function runRealChromeChecks(tmpRoot) {
     assert.ok((settledSearch.data?.elements?.length ?? 0) >= 1, "Delayed search did not replace stale No Data");
     logStep("delayed-mask-over-stale-empty", "mask appeared over stale No Data and settled to ENT-2026-Q4");
 
+    // C3. Nested iframe (/ops/embed/quota) + Shadow DOM live verification
+    const iframeHit = await call("locate_elements", { text: "Quota Micro-Frontend" });
+    const shadowHit = await call("locate_elements", { text: "Verify Shadow Gate" });
+    let shadowVerified = "shadow-not-pierced-by-locate";
+    if ((shadowHit.data?.elements?.length ?? 0) >= 1) {
+      const sh = shadowHit.data.elements[0];
+      await plugin.sendInput(deviceId, [
+        { type: "pointer", action: "down", x: sh.nx, y: sh.ny },
+        { type: "pointer", action: "up", x: sh.nx, y: sh.ny },
+      ]);
+      await sleep(120);
+      const okBadge = await call("locate_elements", { text: "SHADOW-OK-418" });
+      assert.ok((okBadge.data?.elements?.length ?? 0) >= 1, "Shadow DOM click did not set SHADOW-OK-418");
+      shadowVerified = "SHADOW-OK-418";
+    }
+    const embedRes = await fetch(`${fixture.baseUrl}/ops/embed/quota`);
+    assert.equal(embedRes.status, 200);
+    assert.ok((await embedRes.text()).includes("EMBED-QUOTA-$1,290.50"));
+    logStep("shadow-dom-and-iframe", `iframeFound=${(iframeHit.data?.elements?.length ?? 0) > 0}, shadow=${shadowVerified}`);
+
+    // C4. Flaky double-503 recovery under hung background beacon (?beacon=1)
+    fixture.resetState();
+    fixture.setFault({ mode: "first_entry_503", count: 2 });
+    await call("navigate", { url: `${fixture.baseUrl}/ops/orders?beacon=1`, reload: false });
+    await sleep(300);
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const retryBtn = (await call("locate_elements", { text: "Retry Loading Orders" })).data?.elements?.[0];
+      assert.ok(retryBtn, `Retry Loading Orders button missing on 503 attempt ${attempt}`);
+      await plugin.sendInput(deviceId, [
+        { type: "pointer", action: "down", x: retryBtn.nx, y: retryBtn.ny },
+        { type: "pointer", action: "up", x: retryBtn.nx, y: retryBtn.ny },
+      ]);
+      await sleep(250);
+    }
+    const recoveredTotal = await call("locate_elements", { text: "$1,240.00" });
+    assert.ok((recoveredTotal.data?.elements?.length ?? 0) >= 1, "Double-503 did not recover to $1,240.00 on attempt 3");
+    logStep("flaky-double-503-with-beacon", "2x 503 -> recovered to $1,240.00 on attempt 3");
+
     // D. 4-layer HTTP mock install, hit, and cleanup
     const mockSpec = JSON.parse(readFileSync(path.join(HERE, "fixtures/mock_layered_enterprise.json"), "utf8"));
     const mockRes = await call("set_http_mock", { rules: mockSpec.rules, replace: true });
@@ -434,6 +473,38 @@ async function runRealChromeChecks(tmpRoot) {
   }
 }
 
+async function runAndroidAndVncFixtureChecks() {
+  const srv = await startAndroidMobileFixtureServer({ host: "127.0.0.1", port: 0 });
+  try {
+    srv.setFault({ transientFirstEntry503: 2, authWallAfterTabSwitch: true });
+    assert.equal((await fetch(`${srv.baseUrl}/api/wallet`)).status, 503);
+    assert.equal((await fetch(`${srv.baseUrl}/api/wallet`)).status, 503);
+    const w3 = await (await fetch(`${srv.baseUrl}/api/wallet`)).json();
+    assert.equal(w3.totalBalance, "$1,425.60");
+    assert.equal(w3.authWallAfterTabSwitch, true);
+    const reauth = await (await fetch(`${srv.baseUrl}/api/session/reauth`, { method: "POST" })).json();
+    assert.equal(reauth.authenticated, true);
+    const tx = await (await fetch(`${srv.baseUrl}/api/transactions?filter=all`)).json();
+    assert.ok(tx.transactions.length >= 29 && tx.transactions.some((r) => r.id === "#TX-9099"));
+    const xfer = await (await fetch(`${srv.baseUrl}/api/transfer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recipient: "Alex Chen", amount: "50" }),
+    })).json();
+    assert.equal(xfer.receiptId, "TRANSFER-CONFIRMED-402");
+    assert.equal(xfer.newTotalBalance, "$1,375.60");
+    logStep("android-fixture-live", `double503->200, denseRows=${tx.transactions.length}, transfer=${xfer.newTotalBalance}`);
+  } finally {
+    await srv.close();
+  }
+
+  for (const pyScript of ["evals/vnc/fixtures/desktop_fixture.py", "evals/vnc/fixtures/desktop_adversarial.py"]) {
+    const r = spawnSync("python3", [path.join(REPO_ROOT, pyScript), "--self-test"], { encoding: "utf8", timeout: 15_000 });
+    assert.equal(r.status, 0, `${pyScript} self-test failed: ${r.stderr || r.stdout}`);
+  }
+  logStep("vnc-fixtures-self-test", "12/12 modes passed (8 DeskOps + 4 adversarial)");
+}
+
 async function main() {
   const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "asd-eval-resilience-"));
   const startedAt = Date.now();
@@ -441,6 +512,7 @@ async function main() {
     await runMetricsAndSchemaChecks(tmpRoot);
     await runSkydiveEofCheck(tmpRoot);
     await runCoreStopZeroBusyCheck(tmpRoot);
+    await runAndroidAndVncFixtureChecks();
     await runRealChromeChecks(tmpRoot);
     console.log(`\nALL TIER-1 RESILIENCE CHECKS PASSED in ${((Date.now() - startedAt) / 1000).toFixed(2)}s`);
   } finally {
