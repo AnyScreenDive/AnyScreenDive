@@ -632,4 +632,34 @@ describe("chrome-cdp live headless integration", async () => {
       await fs.rm(dataDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  it("reloads the current URL when navigate omits url and imports cookies through plugin.importCookies", { skip: !hasBrowser, timeout: 25_000 }, async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-reload-"));
+    const hits: string[] = [];
+    const server = http.createServer((req, res) => {
+      hits.push(req.url ?? "");
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<!doctype html><html><body>${req.url}</body></html>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: console });
+    try {
+      const device = await plugin.createDevice!({ name: "Reload fixture", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+      const nav = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/two` } });
+      assert.ok(nav.ok && nav.data?.committed, nav.error ?? nav.summary);
+      const beforeReload = hits.filter((u) => u === "/two").length;
+      const reload = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { reload: true } });
+      assert.equal(reload.ok, true, reload.error ?? reload.summary);
+      assert.equal(reload.data?.url, `${baseUrl}/two`);
+      assert.ok(hits.filter((u) => u === "/two").length > beforeReload);
+      const imported = await plugin.importCookies!(device.id, [{ name: "sid", value: "abc", url: baseUrl }]);
+      assert.equal(imported.importedCount, 1);
+      await plugin.deleteDevice!(device.id);
+    } finally {
+      await plugin.stop?.();
+      server.close();
+      await fs.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 });

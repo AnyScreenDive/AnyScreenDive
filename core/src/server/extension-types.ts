@@ -5,6 +5,7 @@ import type {
   DeviceId,
   GenerationId,
   PluginId,
+  TlsTier,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
 import type { SettingsStore } from "../config/settings.ts";
@@ -42,6 +43,15 @@ export interface CoreExtensionContext {
   getEndpointInfo(): CoreEndpointInfo;
   getDeviceActivity(pluginId: string, deviceId: string): DeviceActivitySnapshot;
   triggerHostResume(reason: "wake" | "network_shift"): Promise<void>;
+  getTlsStatus?(): {
+    tlsEnabled: boolean;
+    tlsTier: TlsTier;
+    caAvailable: boolean;
+    caFingerprintSha256: string | null;
+    caPemSha256?: string | null;
+    publicUrls: readonly string[];
+  };
+  getAuthFlags?(): { passwordConfigured: boolean; setupRequired: boolean };
   registerWsUpgrade(handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions): () => void;
 }
 

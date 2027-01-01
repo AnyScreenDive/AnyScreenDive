@@ -402,6 +402,25 @@ export async function startCoreServer(options: StartCoreServerOptions = {}): Pro
     getEndpointInfo: () => buildEndpointInfo(),
     getDeviceActivity: (pluginId: string, deviceId: string) => runtime.getDeviceActivity(pluginId, deviceId),
     triggerHostResume: (reason: "wake" | "network_shift") => runtime.triggerHostResume(reason),
+    getTlsStatus: () => ({
+      tlsEnabled: tlsRuntime.enabled,
+      tlsTier: tlsRuntime.tier,
+      caAvailable: Boolean(tlsRuntime.caCertPem),
+      caFingerprintSha256,
+      caPemSha256,
+      publicUrls: buildPublicUrls({
+        bindHost,
+        port: boundPort,
+        protocol,
+        domain: options.domain,
+        publicHost: options.publicHost,
+      }),
+    }),
+    getAuthFlags: () => {
+      const passwordConfigured = passwordStore.isConfigured();
+      const setupRequired = Boolean(isRemoteMode && passwordStore && !passwordConfigured);
+      return { passwordConfigured, setupRequired };
+    },
     registerWsUpgrade: (handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions) =>
       wsHub.registerWsUpgrade(handler, opts),
   });

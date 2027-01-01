@@ -226,6 +226,7 @@ export class CoreWsHub implements AsyncDisposable {
   ) => Promise<ChatSocketTarget | null | undefined> | ChatSocketTarget | null | undefined;
   private handlers: CoreWsHandlers;
   private readonly customUpgrades: CustomUpgradeEntry[] = [];
+  private readonly controlEventListeners = new Set<(event: ControlEvent) => void>();
   private readonly wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   private readonly sockets = new Map<WebSocket, WsRole>();
   private readonly socketAuth = new WeakMap<WebSocket, SocketAuthMeta>();
@@ -277,6 +278,13 @@ export class CoreWsHub implements AsyncDisposable {
     return () => {
       const idx = this.customUpgrades.indexOf(entry);
       if (idx >= 0) this.customUpgrades.splice(idx, 1);
+    };
+  }
+
+  onControlEvent(listener: (event: ControlEvent) => void): () => void {
+    this.controlEventListeners.add(listener);
+    return () => {
+      this.controlEventListeners.delete(listener);
     };
   }
 
@@ -625,6 +633,13 @@ export class CoreWsHub implements AsyncDisposable {
         ws.send(payload);
       } catch {
         this.dropSocket(ws);
+      }
+    }
+    for (const listener of [...this.controlEventListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate control-event listener failures from broadcast and peer sockets.
       }
     }
   }

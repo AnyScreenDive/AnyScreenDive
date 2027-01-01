@@ -10,6 +10,14 @@ export interface StorageBucketDTO {
   readonly path: string;
 }
 
+export interface StorageBreakdownOptions {
+  packagesDir: string;
+  skydiveRunsDir: string;
+  chatMediaDir: string;
+  piSessionsDir: string;
+  extraBucketsProvider?: () => Promise<StorageBucketDTO[]>;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -130,14 +138,8 @@ export async function clearPackagesCache(packagesDir: string) {
 }
 
 export class StorageBreakdownService {
-  private readonly opts: {
-    packagesDir: string;
-    skydiveRunsDir: string;
-    chatMediaDir: string;
-    piSessionsDir: string;
-    extraBucketsProvider?: () => Promise<StorageBucketDTO[]>;
-  };
-  constructor(opts: StorageBreakdownService["opts"]) { this.opts = opts; }
+  private readonly opts: StorageBreakdownOptions;
+  constructor(opts: StorageBreakdownOptions) { this.opts = opts; }
 
   async measure() {
     const [pkgEs, serialEs, chatEs, skydiveRunsBytes, chatMediaBytes, extraBuckets] = await Promise.all([

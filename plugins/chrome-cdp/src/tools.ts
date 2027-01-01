@@ -27,22 +27,24 @@ export const CHROME_CDP_SPLITTER_HINTS = [
 
 const EmptyArgs = z.object({});
 
+const NavigateUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine(
+    (val) => {
+      try {
+        const normalized = normalizeBrowserUrl(val);
+        return normalized === "about:blank" || /^https?:\/\//i.test(normalized);
+      } catch {
+        return false;
+      }
+    },
+    { message: "Only http://, https://, and about:blank URLs are allowed" },
+  );
+
 const NavigateArgs = z.object({
-  url: z
-    .string()
-    .trim()
-    .min(1)
-    .refine(
-      (val) => {
-        try {
-          const normalized = normalizeBrowserUrl(val);
-          return normalized === "about:blank" || /^https?:\/\//i.test(normalized);
-        } catch {
-          return false;
-        }
-      },
-      { message: "Only http://, https://, and about:blank URLs are allowed" },
-    ),
+  url: NavigateUrlSchema.optional(),
   reload: z.boolean().default(false),
 });
 
@@ -274,12 +276,15 @@ export async function executeChromeTool(
     switch (toolName) {
       case "navigate": {
         const parsed = NavigateArgs.safeParse(rawArgs);
-        if (!parsed.success) return { ok: false, summary: "navigate requires url", error: "INVALID_ARGS", fatal: false };
-        const res = await session.navigate(parsed.data.url, parsed.data.reload, signal);
+        if (!parsed.success || (!parsed.data.url && !parsed.data.reload)) {
+          return { ok: false, summary: "navigate requires url or reload=true", error: "INVALID_ARGS", fatal: false };
+        }
+        const requestedUrl = parsed.data.url ?? session.url;
+        const res = await session.navigate(parsed.data.url ?? "", parsed.data.reload, signal);
         if (!res.committed) {
           return {
             ok: false,
-            summary: res.error ?? `Navigation to ${res.pendingUrl ?? parsed.data.url} did not commit`,
+            summary: res.error ?? `Navigation to ${res.pendingUrl ?? requestedUrl} did not commit`,
             data: { url: res.url, pendingUrl: res.pendingUrl, committed: false, generation: session.currentGeneration },
             error: res.error ?? "NAVIGATION_TIMEOUT",
             fatal: false,
@@ -287,7 +292,7 @@ export async function executeChromeTool(
         }
         return {
           ok: true,
-          summary: `Navigated to ${res.url}`,
+          summary: parsed.data.reload && !parsed.data.url ? `Reloaded ${res.url}` : `Navigated to ${res.url}`,
           data: { url: res.url, committed: true, generation: session.currentGeneration },
           error: null,
           fatal: false,

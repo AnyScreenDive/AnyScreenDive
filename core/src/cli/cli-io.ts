@@ -139,6 +139,7 @@ export function findInDirs(
 }
 
 export function isPathInsideDir(target: string, dir: string): boolean {
+  if (!target || !dir) return false;
   const rel = path.relative(path.resolve(dir), path.resolve(target));
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }

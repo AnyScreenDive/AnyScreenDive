@@ -31,6 +31,10 @@ export type CropImageResponse =
 export type ImageOpsWorkerRequest = ReadCookiesSqliteRequest | CropImageRequest;
 export type ImageOpsWorkerResponse = ReadCookiesSqliteResponse | CropImageResponse;
 
+export interface ImageOpsHandlerOverrides {
+  readonly crop?: (req: CropImageRequest) => Promise<CropImageResponse>;
+}
+
 async function readCookiesSqlite(req: ReadCookiesSqliteRequest): Promise<ReadCookiesSqliteResponse> {
   const { DatabaseSync } = await import("node:sqlite");
   try {
@@ -116,8 +120,11 @@ async function cropImage(req: CropImageRequest): Promise<CropImageResponse> {
   }
 }
 
-export function handleImageOpsRequest(req: ImageOpsWorkerRequest): Promise<ImageOpsWorkerResponse> {
+export function handleImageOpsRequest(
+  req: ImageOpsWorkerRequest,
+  overrides?: ImageOpsHandlerOverrides,
+): Promise<ImageOpsWorkerResponse> {
   if (req.op === "read_cookies_sqlite") return readCookiesSqlite(req);
-  if (req.op === "crop") return cropImage(req);
+  if (req.op === "crop") return overrides?.crop ? overrides.crop(req) : cropImage(req);
   return Promise.resolve({ ok: false, error: `Unsupported image-ops op: ${String((req as { op?: unknown }).op)}` });
 }

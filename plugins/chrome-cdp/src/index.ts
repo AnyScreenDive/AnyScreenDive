@@ -97,6 +97,7 @@ export {
   CHROME_PROFILE_CONFIG_SCHEMA,
   discoverHostChromeInstanceProfiles,
   formatUniqueBrowserName,
+  getDefaultChromeUserDataDirs,
   readAvatarDataUrl,
   syncProfileCookiesIfNeeded,
 } from "./profile-store.ts";
@@ -112,6 +113,7 @@ export interface ChromeCdpPluginOptions {
   readonly storageFilePath?: string;
   readonly browsersDir?: string;
   readonly skillsDir?: string;
+  readonly hostUserDataDirs?: readonly string[];
   readonly onTargetSwitch?: (
     deviceId: string,
     event: ChromeTargetSwitchEvent,
@@ -121,6 +123,7 @@ export interface ChromeCdpPluginOptions {
 
 export interface ChromeCdpInProcessPlugin extends OspDevicePlugin {
   getDebugEndpoint(deviceId: string): ChromeDebugEndpoint | null;
+  importCookies?(deviceId: DeviceId, cookies: readonly CdpCookieInput[]): Promise<{ importedCount: number; skippedCount: number }>;
 }
 
 const PLUGIN_ID = parsePluginId("chrome-cdp");
@@ -198,7 +201,10 @@ export const createPlugin = async (
     storageFilePath: options.storageFilePath,
     browsersDir: options.browsersDir,
   });
-  const profileStore = new BrowserProfileStore(path.join(store.instancesDir, "profiles"));
+  const profileStore = new BrowserProfileStore(
+    path.join(store.instancesDir, "profiles"),
+    options.hostUserDataDirs !== undefined ? { hostUserDataDirs: options.hostUserDataDirs } : {},
+  );
   await sweepStaleSelkiesTemps(ctx.dataDir);
   const selkiesEnabled = process.platform === "linux" && !isSelkiesDisabledByEnv();
   const configuredSelkiesBin = selkiesEnabled ? process.env.ANYSCREENDIVE_SELKIES_BIN?.trim() : undefined;
@@ -444,6 +450,13 @@ export const createPlugin = async (
         effGen,
         req.screenSize,
       );
+    },
+
+    async importCookies(
+      deviceId: DeviceId,
+      cookies: readonly CdpCookieInput[],
+    ): Promise<{ importedCount: number; skippedCount: number }> {
+      return getOrCreateSession(deviceId).importCookies(cookies);
     },
 
     async openStream(deviceId: DeviceId, sink: OspStreamSink, options?: OspCallOptions): Promise<OspStreamSession> {

@@ -163,7 +163,9 @@ describe("input mapping", () => {
     assert.ok(locateJs.includes("inert"));
     assert.ok(locateJs.includes("aria-hidden"));
     const navTool = CHROME_TOOL_SPECS.find((t) => t.name === "navigate");
-    assert.deepEqual(navTool?.params.required, ["url"]);
+    assert.equal(navTool?.params.required, undefined);
+    assert.ok((navTool?.params.properties as Record<string, unknown> | undefined)?.reload);
+    assert.ok((navTool?.params.properties as Record<string, unknown> | undefined)?.url);
     const mockTool = CHROME_TOOL_SPECS.find((t) => t.name === "set_http_mock");
     assert.deepEqual(mockTool?.params.required, ["rules"]);
   });

@@ -53,7 +53,7 @@ import {
 import { installRouteErrorHandler, jsonError, jsonValidator } from "./route-helpers.ts";
 import type { EventLoopMonitor } from "./sleep-watchdog.ts";
 import { serveStaticFile } from "./static.ts";
-import { computeCertSha256Fingerprint } from "./tls-helpers.ts";
+import { computeCertSha256Fingerprint, computePemFileSha256 } from "./tls-helpers.ts";
 import type { CoreWsHub, CustomWsUpgradeHandler, RegisterWsUpgradeOptions } from "./ws-hub.ts";
 
 export { serveStaticFile };
@@ -611,6 +611,19 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
         }),
         getDeviceActivity: () => ({ viewers: 0, tasks: 0, activeSessions: 0 }),
         triggerHostResume: async () => {},
+        getTlsStatus: () => {
+          const status = runtime.getTlsStatus?.();
+          const caPem = runtime.getTlsCaCertPem?.() ?? null;
+          return {
+            tlsEnabled: status?.tlsEnabled ?? false,
+            tlsTier: status?.tlsTier ?? "off",
+            caAvailable: status?.caAvailable ?? false,
+            caFingerprintSha256: caPem ? computeCertSha256Fingerprint(caPem) : null,
+            ...(caPem ? { caPemSha256: computePemFileSha256(caPem) } : {}),
+            publicUrls: [],
+          };
+        },
+        getAuthFlags: () => resolveAuthFlags(),
         registerWsUpgrade: (handler: CustomWsUpgradeHandler, opts?: RegisterWsUpgradeOptions) =>
           runtime.wsHub.registerWsUpgrade(handler, opts),
       });

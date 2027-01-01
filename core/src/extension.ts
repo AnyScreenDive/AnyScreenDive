@@ -119,6 +119,25 @@ export {
   type CoreCliExtension,
   type RegisteredCliCommand,
 } from "./cli/index.ts";
+export {
+  cliBinName,
+  emitResult,
+  expandTilde,
+  findInDirs,
+  isPathInsideDir,
+  pathDirs,
+  writeErr,
+  writeOut,
+} from "./cli/cli-io.ts";
+export {
+  buildChromeAppArgs,
+  findChromeOrEdgeBinary,
+  launchChromeApp,
+  resolveWebShellProfileDir,
+  WEB_SHELL_PROFILE_DIR_NAME,
+  type ChromeAppLaunchOptions,
+  type ChromeAppLaunchResult,
+} from "./cli/chrome-app.ts";
 
 export {
   PluginRegistry,
@@ -194,6 +213,12 @@ export {
   type PersistedCoreSettings,
   type SettingsChangeListener,
 } from "./config/settings.ts";
+export {
+  detectChromeBinaries,
+  discoverPlaywrightChromePaths,
+  toRuntimeReadiness,
+  type ResolvedRuntimes,
+} from "./config/runtimes.ts";
 
 export { resolveLlmEndpoint, type ResolvedLlmEndpoint } from "./llm/registry.ts";
 export {
@@ -256,7 +281,6 @@ export {
 } from "./pi/pure-agui.ts";
 export {
   ChatMediaAssetStore,
-  isPathInsideDir,
   parseJsonlTolerant,
   type ChatMediaAssetStoreOptions,
 } from "./pi/session-persistence.ts";

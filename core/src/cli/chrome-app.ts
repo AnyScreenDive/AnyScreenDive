@@ -15,6 +15,8 @@ export interface ChromeAppLaunchOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
   readonly browserBin?: string | null;
+  readonly existsSync?: (p: string) => boolean;
+  readonly spawnFn?: (command: string, args: string[]) => void;
 }
 
 export interface ChromeAppLaunchResult {
@@ -47,19 +49,94 @@ export function buildChromeAppArgs(opts: Pick<ChromeAppLaunchOptions, "dataDir" 
   ];
 }
 
-function probeEdgeFallback(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string | null {
+function envValue(env: NodeJS.ProcessEnv, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function pathBinCandidates(names: readonly string[], env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const rawPath = env.PATH ?? env.Path ?? "";
+  const delim = platform === "win32" ? ";" : ":";
+  const join = platform === "win32" ? path.win32.join : path.posix.join;
+  return rawPath
+    .split(delim)
+    .map((dir) => dir.trim().replace(/^"|"$/g, ""))
+    .filter(Boolean)
+    .flatMap((dir) => names.map((name) => join(dir, name)));
+}
+
+function platformChromeCandidates(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  existsSync: (p: string) => boolean,
+): string[] {
+  const home = envValue(env, "HOME") || os.homedir();
+  if (platform === "darwin") {
+    const roots = ["/Applications", path.join(home, "Applications")];
+    const apps = ["Google Chrome", "Microsoft Edge", "Google Chrome Canary", "Chromium"];
+    return roots.flatMap((root) => apps.map((app) => path.join(root, `${app}.app`, "Contents", "MacOS", app)));
+  }
+  if (platform === "win32") {
+    const roots = [
+      envValue(env, "ProgramFiles", "PROGRAMFILES"),
+      envValue(env, "ProgramFiles(x86)", "PROGRAMFILES(X86)"),
+      envValue(env, "LOCALAPPDATA"),
+    ].filter(Boolean);
+    const rels = [
+      path.join("Google", "Chrome", "Application", "chrome.exe"),
+      path.join("Google", "Chrome Beta", "Application", "chrome.exe"),
+      path.join("Chromium", "Application", "chrome.exe"),
+      path.join("Microsoft", "Edge", "Application", "msedge.exe"),
+    ];
+    return [
+      ...roots.flatMap((root) => rels.map((rel) => path.win32.join(root, rel))),
+      ...pathBinCandidates(["chrome.exe", "msedge.exe", "chromium.exe"], env, platform),
+    ];
+  }
+  const candidates = pathBinCandidates(
+    ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "microsoft-edge-stable"],
+    env,
+    platform,
+  );
+  for (const fixed of [
+    "/snap/bin/chromium",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/microsoft-edge",
+    "/usr/bin/microsoft-edge-stable",
+    "/usr/local/bin/google-chrome",
+    "/usr/local/bin/chromium",
+  ]) {
+    if (existsSync(fixed)) candidates.push(fixed);
+  }
+  return candidates;
+}
+
+function probeEdgeFallback(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  existsSync: (p: string) => boolean,
+): string | null {
   const candidates: string[] = [];
   if (platform === "win32") {
-    const pf = env.ProgramFiles || "C:\\Program Files";
-    const pf86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
-    const local = env.LOCALAPPDATA || "";
+    const pf = envValue(env, "ProgramFiles", "PROGRAMFILES") || "C:\\Program Files";
+    const pf86 = envValue(env, "ProgramFiles(x86)", "PROGRAMFILES(X86)") || "C:\\Program Files (x86)";
+    const local = envValue(env, "LOCALAPPDATA");
     candidates.push(
-      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-      path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
-      ...(local ? [path.join(local, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
+      path.win32.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.win32.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      ...(local ? [path.win32.join(local, "Microsoft", "Edge", "Application", "msedge.exe")] : []),
     );
   } else if (platform === "darwin") {
-    candidates.push("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+    candidates.push(
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      path.join(envValue(env, "HOME") || os.homedir(), "Applications", "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"),
+    );
   } else {
     candidates.push(
       "/usr/bin/microsoft-edge",
@@ -67,7 +144,7 @@ function probeEdgeFallback(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): s
       "/usr/local/bin/microsoft-edge",
     );
   }
-  return candidates.find((bin) => fs.existsSync(bin)) ?? null;
+  return candidates.find((bin) => existsSync(bin)) ?? null;
 }
 
 function getPlaywrightCacheRoots(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string[] {
@@ -108,11 +185,15 @@ function isInsideCanonicalDir(target: string, root: string): boolean {
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-function findPlaywrightChromiumFallback(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string | null {
+function findPlaywrightChromiumFallback(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  existsSync: (p: string) => boolean,
+): string | null {
   const relPaths = getPlaywrightBinaryRelPaths(platform);
   const found: Array<{ rev: number; binPath: string }> = [];
   for (const root of getPlaywrightCacheRoots(platform, env)) {
-    if (!fs.existsSync(root)) continue;
+    if (!existsSync(root)) continue;
     let canonRoot: string;
     let entries: string[];
     try {
@@ -127,7 +208,7 @@ function findPlaywrightChromiumFallback(platform: NodeJS.Platform, env: NodeJS.P
       const rev = Number.parseInt(match[1]!, 10);
       for (const rel of relPaths) {
         const candidate = path.join(root, entry, rel);
-        if (!fs.existsSync(candidate)) continue;
+        if (!existsSync(candidate)) continue;
         try {
           const canonCandidate = fs.realpathSync(candidate);
           if (!isInsideCanonicalDir(canonCandidate, canonRoot)) continue;
@@ -144,29 +225,32 @@ function findPlaywrightChromiumFallback(platform: NodeJS.Platform, env: NodeJS.P
 }
 
 export function findChromeOrEdgeBinary(
-  opts: { readonly platform?: NodeJS.Platform; readonly env?: NodeJS.ProcessEnv } = {},
+  opts: {
+    readonly platform?: NodeJS.Platform;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly existsSync?: (p: string) => boolean;
+  } = {},
 ): string | null {
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
+  const existsSync = opts.existsSync ?? fs.existsSync;
   const explicit = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
-  if (explicit && fs.existsSync(explicit)) return explicit;
+  if (explicit && existsSync(explicit)) return explicit;
   const chromePath = env.CHROME_PATH?.trim();
-  if (chromePath && fs.existsSync(chromePath)) return chromePath;
+  if (chromePath && existsSync(chromePath)) return chromePath;
+  const platformMatch = platformChromeCandidates(platform, env, existsSync).find((bin) => existsSync(bin));
+  if (platformMatch) return platformMatch;
   if (platform === process.platform) {
     try {
-      const installations = Launcher.getInstallations();
-      const found = installations.find((bin) => fs.existsSync(bin));
+      const found = Launcher.getInstallations().find((bin) => existsSync(bin));
       if (found) return found;
     } catch {
-      // Fall through to snap, Edge, and Playwright cache probes.
+      // Fall through to Edge and Playwright cache probes.
     }
   }
-  if (platform === "linux" && fs.existsSync("/snap/bin/chromium")) {
-    return "/snap/bin/chromium";
-  }
-  const edge = probeEdgeFallback(platform, env);
+  const edge = probeEdgeFallback(platform, env, existsSync);
   if (edge) return edge;
-  return findPlaywrightChromiumFallback(platform, env);
+  return findPlaywrightChromiumFallback(platform, env, existsSync);
 }
 
 export async function launchChromeApp(opts: ChromeAppLaunchOptions): Promise<ChromeAppLaunchResult> {
@@ -175,7 +259,11 @@ export async function launchChromeApp(opts: ChromeAppLaunchOptions): Promise<Chr
   const browserBin =
     opts.browserBin !== undefined
       ? opts.browserBin
-      : findChromeOrEdgeBinary({ platform: opts.platform, env: opts.env });
+      : findChromeOrEdgeBinary({
+          platform: opts.platform,
+          env: opts.env,
+          ...(opts.existsSync !== undefined ? { existsSync: opts.existsSync } : {}),
+        });
 
   if (!browserBin) {
     return {
@@ -188,11 +276,15 @@ export async function launchChromeApp(opts: ChromeAppLaunchOptions): Promise<Chr
   }
 
   await fsp.mkdir(profileDir, { recursive: true, mode: 0o700 });
-  const child = spawn(browserBin, args, {
-    detached: true,
-    stdio: "ignore",
-  });
-  child.unref();
+  if (opts.spawnFn) {
+    opts.spawnFn(browserBin, args);
+  } else {
+    const child = spawn(browserBin, args, {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.unref();
+  }
   return {
     launched: true,
     browserBin,

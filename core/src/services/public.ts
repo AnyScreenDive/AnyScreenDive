@@ -19,6 +19,7 @@ export {
   pruneSkydiveRuns,
   sanitizeSessionComponent,
   StorageBreakdownService,
+  type StorageBreakdownOptions,
   type StorageBucketDTO,
 } from "./storage-breakdown.ts";
 
@@ -41,12 +42,14 @@ export {
   type CropImageRequest,
   type CropImageResponse,
   type CropRect,
+  type ImageOpsHandlerOverrides,
   type ImageOpsWorkerRequest,
   type ImageOpsWorkerResponse,
   type RawCookieRow,
   type ReadCookiesSqliteRequest,
   type ReadCookiesSqliteResponse,
 } from "./image-ops.ts";
+export { startImageOpsWorker } from "./image-ops-worker.ts";
 
 export {
   extractAndInstallSkillArchive,

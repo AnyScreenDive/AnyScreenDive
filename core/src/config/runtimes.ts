@@ -93,7 +93,7 @@ function getPlaywrightBinaryRelPaths(platform: NodeJS.Platform): readonly string
   return [path.join("chrome-linux64", "chrome"), path.join("chrome-linux", "chrome")];
 }
 
-async function discoverPlaywrightChromePaths(
+export async function discoverPlaywrightChromePaths(
   platform: NodeJS.Platform,
   homeDir: string,
   env: NodeJS.ProcessEnv,
@@ -145,12 +145,13 @@ export async function detectChromeBinaries(
   platform: NodeJS.Platform = process.platform,
   homeDir = os.homedir(),
   env: NodeJS.ProcessEnv = process.env,
+  browserBinEnvKeys: readonly string[] = ["ANYSCREENDIVE_BROWSER_BIN", "CHROME_PATH"],
 ): Promise<readonly string[]> {
   const candidates: string[] = [];
-  const override = env.ANYSCREENDIVE_BROWSER_BIN?.trim();
-  const chromePathEnv = env.CHROME_PATH?.trim();
-  if (override) candidates.push(override);
-  if (chromePathEnv) candidates.push(chromePathEnv);
+  for (const key of browserBinEnvKeys) {
+    const value = env[key]?.trim();
+    if (value) candidates.push(value);
+  }
 
   if (platform === process.platform) {
     try {
