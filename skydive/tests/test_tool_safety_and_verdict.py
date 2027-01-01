@@ -624,6 +624,54 @@ def test_write_action_latch_respects_write_action_and_executes_only() -> None:
         srv.server_close()
 
 
+def test_mobile_page_changed_uses_local_patch_diff_alongside_full_screen() -> None:
+    from types import SimpleNamespace
+
+    from PIL import ImageDraw
+    from skydive_agent.types import ActionResult
+
+    from skydive_ext.engine._runtime_alerts import (
+        assess_page_change,
+        extract_action_point,
+        visual_diff_ratio,
+    )
+    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
+
+    def _jpeg(img: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=70)
+        return buf.getvalue()
+
+    base = Image.new("RGB", (662, 1470), (245, 245, 245))
+    draw = ImageDraw.Draw(base)
+    for y in range(100, 1300, 120):
+        draw.rectangle((50, y, 600, y + 30), fill=(40, 40, 40))
+    changed = base.copy()
+    ImageDraw.Draw(changed).rectangle((520, 810, 548, 838), fill=(220, 30, 30))
+    prev_jpg, curr_jpg = _jpeg(base), _jpeg(changed)
+    assert visual_diff_ratio(prev_jpg, curr_jpg) < 0.15
+
+    cmd = ActionCommand(verb="click", args={"x": 610, "y": 820}, raw="click 610 820")
+    res = ActionResult(command=cmd, ok=True)
+    point = extract_action_point([res], verbs=frozenset({"click", "tap", "long_press", "type"}), include_drag_endpoint=True)
+    assert point == ((610, 820), 48)
+    assessment = assess_page_change(prev_jpg, curr_jpg, (610, 820), full_threshold=0.15, local_threshold=0.004, radius=80)
+    assert assessment.changed is True and assessment.visual_diff_ratio < 0.15 and assessment.local_diff_ratio >= 0.004
+
+    rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
+    rt.platform = "android"
+    rt.executor = SimpleNamespace(last_action_is_video_feed=False)
+    assert rt._compute_page_changed(prev_jpg, curr_jpg, [res]) is True
+    assert rt._compute_page_changed(prev_jpg, prev_jpg, [res]) is False
+    empty_click = ActionResult(command=ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10"), ok=True)
+    assert rt._compute_page_changed(prev_jpg, curr_jpg, [empty_click]) is False
+
+    drag = ActionResult(command=ActionCommand(verb="drag", args={"x": 10, "y": 10, "x2": 610, "y2": 820}, raw="drag"), ok=True)
+    assert extract_action_point([drag], verbs=frozenset({"click"}), include_drag_endpoint=True) == ((610, 820), 48)
+    typed = ActionResult(command=ActionCommand(verb="type", args={"x": 610, "y": 820, "text": "3"}, raw="type 3"), ok=True)
+    assert extract_action_point([typed], verbs=frozenset({"click", "tap", "long_press", "type"})) == ((610, 820), 48)
+
+
 def test_composite_executor_tracks_gui_writes_and_write_action_tools() -> None:
     class _Dev:
         platform = "desktop"

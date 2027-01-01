@@ -9,6 +9,7 @@ import io
 import math
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -100,6 +101,36 @@ def _is_uniform_luma(img: Image.Image, *, hi: float = 244.0, lo: float = 12.0, m
         img = img.resize((40, 40), Image.Resampling.NEAREST)
     st = ImageStat.Stat(img if img.mode == "L" else img.convert("L"))
     return bool((float(st.mean[0]) >= hi or float(st.mean[0]) <= lo) and float(st.stddev[0]) < max_std)
+
+
+def _blank_block_ratio(
+    img: Image.Image, *, cols: int = 8, rows: int = 16, hi: float = 236.0, lo: float = 20.0, max_std: float = 8.0
+) -> float:
+    """Return the fraction of macro-blocks that are near-uniform white/black (catches large blank bands)."""
+    gray = img.convert("L")
+    w, h = gray.size
+    if w <= 0 or h <= 0 or w < cols or h < rows:
+        return 0.0
+    raw = gray.tobytes()
+    blank = 0
+    for gy in range(rows):
+        y0, y1 = gy * h // rows, (gy + 1) * h // rows
+        if y1 <= y0:
+            continue
+        sy = max(1, (y1 - y0) // 8)
+        for gx in range(cols):
+            x0, x1 = gx * w // cols, (gx + 1) * w // cols
+            if x1 <= x0:
+                continue
+            sx = max(1, (x1 - x0) // 8)
+            vals = [raw[y * w + x] for y in range(y0, y1, sy) for x in range(x0, x1, sx)]
+            if not vals:
+                continue
+            mean = sum(vals) / float(len(vals))
+            var = sum((v - mean) ** 2 for v in vals) / float(len(vals))
+            if (mean >= hi or mean <= lo) and math.sqrt(var) < max_std:
+                blank += 1
+    return blank / float(cols * rows)
 
 
 def _block_diff(
@@ -256,6 +287,8 @@ class MotionGate:
         motion: bool = False,
         default: bool = False,
         min_crop: bool = False,
+        block_ratio: float = 0.0,
+        block_std: float = 8.0,
     ) -> bool:
         if (img := _frame_image(frame, prefer_motion=motion, allow_jpeg=True, scale_motion=motion)) is None:
             return default
@@ -267,13 +300,25 @@ class MotionGate:
             else:
                 x0, y0 = int(round(w * crop[0])), int(round(h * crop[1]))
                 img = img.crop((x0, y0, max(x0 + 1, int(round(w * crop[2]))), max(y0 + 1, int(round(h * crop[3])))))
-        return _is_uniform_luma(img, hi=hi, lo=lo, max_std=std, max_area=1600 if motion else 4096)
+        if _is_uniform_luma(img, hi=hi, lo=lo, max_std=std, max_area=1600 if motion else 4096):
+            return True
+        if block_ratio > 0.0:
+            mean = float(ImageStat.Stat(img.convert("L")).mean[0])
+            if mean >= hi - 4.0 or mean <= lo + 4.0:
+                ratio = _blank_block_ratio(
+                    img, hi=max(0.0, hi - 8.0), lo=min(255.0, lo + 8.0), max_std=max(float(std), float(block_std))
+                )
+                if ratio >= block_ratio:
+                    return True
+        return False
 
     def is_visual_blank_screen(self, frame: DeviceFrame) -> bool:
-        return self._blank(frame, default=True)
+        return self._blank(frame, default=True, block_ratio=0.90)
 
     def is_interior_blank_screen(self, frame: DeviceFrame) -> bool:
-        return self._blank(frame, (0.15, 0.08, 0.95, 0.88), std=5.0, motion=True)
+        return self._blank(
+            frame, (0.15, 0.08, 0.95, 0.88), std=8.0, motion=True, block_ratio=0.88, block_std=8.0
+        )
 
     def is_body_blank(self, frame: DeviceFrame) -> bool:
         return self._blank(frame, (0.18, 0.30, 0.82, 0.84), hi=238.0, lo=18.0, std=2.5, motion=True, min_crop=True)
@@ -289,6 +334,23 @@ class MotionGate:
             self.compute_band_changed_ratio(prev_frame, curr_frame, 0.15, 0.85) >= 0.18
             and self.chrome_band_max(prev_frame, curr_frame) < 0.08
         )
+
+
+def is_blank_transition_frame(frame: Any, gate: MotionGate | None = None) -> bool:
+    """Detect uniform or mostly-blank transition frames that should never become terminal evidence."""
+    if frame is None:
+        return False
+    g = gate if gate is not None else MotionGate()
+    return bool(g.is_interior_blank_screen(frame) or g.is_visual_blank_screen(frame))
+
+
+def pick_recent_non_blank_frame(frames: Sequence[Any], *, gate: MotionGate | None = None) -> Any | None:
+    """Return the most recent non-blank frame from a chronological sequence, or None."""
+    g = gate if gate is not None else MotionGate()
+    for frame in reversed(frames):
+        if frame is not None and not is_blank_transition_frame(frame, g):
+            return frame
+    return None
 
 
 def has_feed_nav_onset(motion: MotionGate, ref_frame: DeviceFrame, next_frame: DeviceFrame, net_diff: float) -> bool:

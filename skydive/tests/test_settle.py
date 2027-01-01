@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from skydive_ext.devices.protocol import DeviceFrame
 from skydive_ext.devices.settle import (
@@ -13,6 +14,8 @@ from skydive_ext.devices.settle import (
     SettleOptions,
     TransientPeakDetector,
     compute_proportional_scroll_span,
+    is_blank_transition_frame,
+    pick_recent_non_blank_frame,
     wait_for_settled_frame,
 )
 
@@ -177,3 +180,31 @@ def test_wait_for_settled_frame_video_feed_uses_has_feed_nav_onset() -> None:
     assert r_video_mid.onset_detected is False
     assert r_video_nav.onset_detected is True
     assert r_cropped.onset_detected is False
+
+
+def test_blank_transition_detection_catches_mostly_white_band_and_picks_recent_valid() -> None:
+    def _frame(img: Image.Image, seq: int) -> DeviceFrame:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=65)
+        return DeviceFrame(buf.getvalue(), img.width, img.height, seq=seq, mime_type="image/jpeg")
+
+    damaged = Image.new("RGB", (1470, 827), (245, 245, 245))
+    draw = ImageDraw.Draw(damaged)
+    draw.rectangle((400, 350, 700, 450), fill=(210, 210, 210))
+    draw.rectangle((30, 827 - 70, 1440, 827 - 20), fill=(30, 30, 30))
+    bad = _frame(damaged, 1)
+
+    valid = Image.new("RGB", (1470, 827), (245, 245, 245))
+    vdraw = ImageDraw.Draw(valid)
+    for y in range(80, 747, 70):
+        vdraw.rectangle((40, y, 1430, y + 18), fill=(45, 45, 45))
+        vdraw.rectangle((40, y + 26, 1270, y + 36), fill=(90, 90, 90))
+    good = _frame(valid, 2)
+
+    gate = MotionGate()
+    assert gate.is_interior_blank_screen(bad) is True
+    assert gate.is_interior_blank_screen(good) is False
+    assert is_blank_transition_frame(bad, gate) is True
+    assert is_blank_transition_frame(good, gate) is False
+    assert pick_recent_non_blank_frame([good, bad], gate=gate) is good
+    assert pick_recent_non_blank_frame([bad], gate=gate) is None

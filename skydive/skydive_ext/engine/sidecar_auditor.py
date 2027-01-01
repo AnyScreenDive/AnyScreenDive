@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import httpx
 import pydantic as _pyd
 from skydive_agent.types import ScreenFrame
 
+from skydive_ext.devices import settle as _st
 from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 from skydive_ext.report.schema import AuditResult, AuditVerdict
 
@@ -52,6 +54,63 @@ _WEB_AUDIT_URL_RULE = WEB_AUDIT_URL_RULE_ZH
 
 def _extract_facts(text: str) -> list[str]:
     return list(dict.fromkeys([*_LONG_DIGITS_RE.findall(text), *(m.replace(" ", "") for m in _MONEY_RE.findall(text))]))
+
+
+def _normalize_fact_text(text: Any) -> str:
+    return "".join(ch for ch in str(text or "").lower() if ch.isalnum())
+
+
+def _fact_verified_by_key_points(
+    extract: Mapping[str, Any], kps: Sequence[Mapping[str, Any]] | None, *, stage_verified: bool = False
+) -> bool:
+    """Decide one ledger fact's verification independently from the whole-stage verdict."""
+    if stage_verified:
+        return True
+    value = _normalize_fact_text(extract.get("value"))
+    if not value:
+        return False
+    for kp in kps or ():
+        if kp.get("ok") is not True:
+            continue
+        hay = _normalize_fact_text(" ".join(str(kp.get(k) or "") for k in ("point", "observed", "evidence")))
+        if value.isdigit():
+            if re.search(rf"(?<!\d){re.escape(value)}(?!\d)", hay):
+                return True
+        elif value in hay:
+            return True
+    return False
+
+
+def _is_blank_observed_frame(frame: ScreenFrame | None) -> bool:
+    if frame is None:
+        return True
+    with contextlib.suppress(Exception):
+        gate = _st.MotionGate()
+        return bool(gate.is_interior_blank_screen(frame) or gate.is_visual_blank_screen(frame))
+    return False
+
+
+def _pick_ledger_frame_path(
+    usable_frames: Sequence[tuple[int, str, ScreenFrame | None]],
+    kps: Sequence[Mapping[str, Any]] | None,
+    frame_index: int | None,
+    fallback: str,
+) -> tuple[str, ScreenFrame | None]:
+    if isinstance(frame_index, int) and not isinstance(frame_index, bool):
+        for idx, fp, fr in usable_frames:
+            if idx == frame_index and fp:
+                return fp, fr
+    for kp in reversed(list(kps or ())):
+        fp = str(kp.get("frame_path") or "").strip()
+        if not fp:
+            continue
+        for _, path, fr in usable_frames:
+            if path == fp:
+                return fp, fr
+    if usable_frames:
+        _, fp, fr = usable_frames[-1]
+        return fp, fr
+    return str(fallback or "").strip(), None
 
 
 def _norm_verdict_token(raw: Any) -> str:
@@ -665,9 +724,9 @@ class SidecarAuditor:
         kps: list[dict[str, Any]] | None = None, multi_assert: bool = False,
         roi_crops: list[dict[str, Any]] | None = None, fallback_ledger_extracts: Any | None = None,
         usage: dict[str, Any] | None = None,
+        observed_frames: Sequence[tuple[int, str, ScreenFrame | None]] = (),
     ) -> AuditResult:
         elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
-        ckpt_fp = frame_paths[-1] if frame_paths else (settled_frame.saved_path or f"frames/ckpt_S{stage_index:02d}.jpg")
         meta: dict[str, Any] = {"facts": [], "audit_model": used_model}
         if multi_assert:
             meta["multi_assert"] = True
@@ -686,11 +745,36 @@ class SidecarAuditor:
                 if parsed.get("review_reason"):
                     meta["review_reason"] = parsed["review_reason"]
         verified = bool(ok_out and verdict == "pass")
-        if raw_ext := ((parsed or {}).get("ledger_extracts") or fallback_ledger_extracts):
-            self.ledger.record_model_extracts(
-                raw_ext, stage_index=stage_index, frame_path=ckpt_fp, frame=settled_frame, verified=verified
-            )
-        self.ledger.mark_stage_verification(stage_index, verified)
+        raw_ext = (parsed or {}).get("ledger_extracts") or fallback_ledger_extracts
+        if raw_ext:
+            usable_frames: list[tuple[int, str, ScreenFrame | None]] = []
+            for idx, fp, fr in observed_frames:
+                path = str(fp or "").strip()
+                if path and (fr is None or not _is_blank_observed_frame(fr)):
+                    usable_frames.append((int(idx), path, fr))
+            fallback_fp = frame_paths[-1] if frame_paths else (settled_frame.saved_path or f"frames/ckpt_S{stage_index:02d}.jpg")
+            default_fp, default_fr = _pick_ledger_frame_path(usable_frames, out_kps, None, fallback_fp)
+            if not default_fp:
+                default_fp = fallback_fp
+            if default_fr is None:
+                default_fr = settled_frame
+            for it in _csl.parse_ledger_extracts(raw_ext):
+                raw_fi = it.get("frame_index")
+                fi = raw_fi if isinstance(raw_fi, int) and not isinstance(raw_fi, bool) else None
+                fp, fr = (
+                    _pick_ledger_frame_path(usable_frames, out_kps, fi, default_fp) if fi is not None else (default_fp, default_fr)
+                )
+                if not fp:
+                    fp = default_fp
+                if fr is None:
+                    fr = default_fr
+                fact_verified = _fact_verified_by_key_points(it, out_kps, stage_verified=verified)
+                self.ledger.record(
+                    it["key"], it["value"], stage_index=stage_index, frame_path=fp,
+                    source="model_visual", frame=fr, verified=fact_verified,
+                )
+        if verified:
+            self.ledger.mark_stage_verification(stage_index, True)
         stage_ledger = [e.to_dict() for e in self.ledger.entries_for_stage(stage_index)]
         res = AuditResult(
             run_id=self.run_id, stage_index=stage_index, ok=ok_out, verdict=verdict, why=why, tier=tier,
@@ -752,6 +836,15 @@ class SidecarAuditor:
                     eff_ctx, eff_last = dedup_payload[:-1], dedup_payload[-1]
                     if dedup_labels is not None:
                         call_labels = dedup_labels
+                if selected_tl:
+                    observed_frames = [
+                        (i, str(e.get("frame_path") or "").strip(), e.get("frame"))
+                        for i, e in enumerate(selected_tl, start=1)
+                        if str(e.get("frame_path") or "").strip()
+                    ]
+                else:
+                    fp0 = str(eff_paths[-1]).strip() if eff_paths else str(getattr(eff_last, "saved_path", "") or "").strip()
+                    observed_frames = [(1, fp0, eff_last)] if fp0 else []
                 n_ref_kept = sum(1 for f in eff_ctx if any(f is r for r in ref_frames))
 
                 def _anchor_tag(anc: int) -> str:
@@ -865,7 +958,7 @@ class SidecarAuditor:
                         t0=t0, frame_paths=eff_paths, settled_frame=eff_last,
                         kps=_kps_for(chosen) if chosen is not None else kps1, multi_assert=is_multi,
                         roi_crops=roi_crops, fallback_ledger_extracts=(parsed1 or {}).get("ledger_extracts"),
-                        usage=usage_sink or None,
+                        usage=usage_sink or None, observed_frames=observed_frames,
                     )
                 except Exception as exc:
                     cleaned = " ".join(_cr.redact_text_secrets(str(exc)).split())

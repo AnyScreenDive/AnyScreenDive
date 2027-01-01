@@ -11,7 +11,7 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -230,6 +230,15 @@ def _build_splitter_system_prompt(
     return f"{sys_p}{_format_plugin_splitter_context(splitter_hints=splitter_hints, setup_tools=setup_tools)}"
 
 
+def _normalized_cache_urls(urls: Mapping[str, str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_key, raw_val in (urls or {}).items():
+        key, val = str(raw_key or "").strip(), str(raw_val or "").strip()
+        if key and val:
+            out[key] = val
+    return dict(sorted(out.items()))
+
+
 def compute_split_cache_key(
     content: str,
     model: str,
@@ -238,8 +247,11 @@ def compute_split_cache_key(
     thinking_level: str = "",
     splitter_hints: Sequence[str] = (),
     setup_tools: Sequence[ToolSpec] = (),
+    default_meta: SplitMeta | None = None,
+    urls: Mapping[str, str] | None = None,
+    domain: str = "",
 ) -> str:
-    """Compute a deterministic cache key folding plugin ``splitter_hints`` and ``setup_tools`` order-independently."""
+    """Compute a deterministic cache key folding plugin hints, setup tools, and request URLs order-independently."""
     norm_hints = sorted({str(h).strip() for h in splitter_hints if str(h).strip()})
     norm_tools = sorted(
         (
@@ -254,8 +266,19 @@ def compute_split_cache_key(
         key=lambda item: item["name"],
     )
     plugin_blob = json.dumps({"hints": norm_hints, "setup_tools": norm_tools}, sort_keys=True, ensure_ascii=False)
+    meta_urls = _normalized_cache_urls(default_meta.urls if default_meta is not None else None)
+    if urls:
+        meta_urls = {**meta_urls, **_normalized_cache_urls(urls)}
+    meta_blob = json.dumps(
+        {
+            "urls": meta_urls,
+            "domain": str(domain or (default_meta.domain if default_meta is not None else "")).strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
     tpart = f"\nthinking={thinking_level}" if thinking_level else ""
-    return hashlib.sha256(f"{model}\n{system_prompt}{tpart}\n{plugin_blob}\n{content}".encode()).hexdigest()[:24]
+    return hashlib.sha256(f"{model}\n{system_prompt}{tpart}\n{plugin_blob}\n{meta_blob}\n{content}".encode()).hexdigest()[:24]
 
 
 def bind_setup_tool_args(spec: ToolSpec, raw_args: dict[str, Any], meta: SplitMeta) -> dict[str, Any]:
@@ -277,11 +300,11 @@ def bind_setup_tool_args(spec: ToolSpec, raw_args: dict[str, Any], meta: SplitMe
 
 def _cache_path(
     cache_dir: Path, content: str, model: str, *, system_prompt: str = SPLITTER_SYSTEM_PROMPT, thinking_level: str = "",
-    splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
+    splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (), default_meta: SplitMeta | None = None,
 ) -> Path:
     digest = compute_split_cache_key(
         content, model, system_prompt=system_prompt, thinking_level=thinking_level,
-        splitter_hints=splitter_hints, setup_tools=setup_tools,
+        splitter_hints=splitter_hints, setup_tools=setup_tools, default_meta=default_meta,
     )
     return cache_dir / f"{digest}.json"
 
@@ -333,6 +356,7 @@ def _normalize_plan(
     allowed_setup_tools: frozenset[str] | None = None,
     declared_tools: frozenset[str] | None = None,
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
+    override_default_urls: bool = True,
 ) -> SplitPlan:
     prep = dict(raw_obj)
     if isinstance(raw_steps := prep.get("steps"), list):
@@ -354,6 +378,10 @@ def _normalize_plan(
         for attr in ("phone", "password", "code", "payment_password", "swimlane", "env", "domain"):
             if not getattr(plan.meta, attr) and (dv := getattr(defaults, attr)):
                 setattr(plan.meta, attr, dv)
+        if default_urls := _normalized_cache_urls(defaults.urls):
+            plan.meta.urls = (
+                {**plan.meta.urls, **default_urls} if override_default_urls else {**default_urls, **plan.meta.urls}
+            )
     if _is_prod_label(plan.meta.env):
         plan.meta.env = "prod"
     if plan.meta.env == "prod" and _is_prod_label(plan.meta.swimlane):
@@ -489,6 +517,7 @@ async def _call_splitter_with_repair(
             obj, default_meta, raw_goal=raw_goal, platform=platform,
             package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed_setup_tools,
             declared_tools=declared_tools, post_normalize_plan=post_normalize_plan,
+            override_default_urls=not is_replan,
         ),
         base_url=resolved_base, api_key=resolved_key, model=resolved_model, dialect=dialect, slot_id=slot_id,
         initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
@@ -554,7 +583,7 @@ async def split_case_intent(
     cdir, hint = (Path(cache_dir) if cache_dir is not None else (Path(env_cache) if env_cache else default_cdir)), plan_hint(text)
     cpath = _cache_path(
         cdir, text, rm, system_prompt=sys_prompt, thinking_level=exp_think,
-        splitter_hints=splitter_hints, setup_tools=setup_tools,
+        splitter_hints=splitter_hints, setup_tools=setup_tools, default_meta=default_meta,
     )
     if use_cache and cpath.is_file():
         with contextlib.suppress(Exception):

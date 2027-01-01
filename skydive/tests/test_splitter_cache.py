@@ -42,6 +42,46 @@ def test_cache_key_folds_splitter_hints_and_setup_tools_order_independently() ->
     assert k1 != k_bind_diff
 
 
+def test_cache_key_folds_default_urls_and_cache_hit_overrides_stale_urls(tmp_path: object) -> None:
+    from pathlib import Path
+
+    from skydive_ext.engine.splitter import (
+        SPLITTER_SYSTEM_PROMPT,
+        _build_splitter_system_prompt,
+        _cache_path,
+        split_case_intent,
+    )
+
+    meta_a = SplitMeta(urls={"URL1": "https://example.org/a", "URL2": "https://example.org/b"})
+    meta_b = SplitMeta(urls={"URL1": "https://example.org/new"})
+    meta_a_ws = SplitMeta(urls={"URL2": "  https://example.org/b ", "URL1": "https://example.org/a  "})
+    k_a = compute_split_cache_key("Check screen", "m", default_meta=meta_a)
+    k_b = compute_split_cache_key("Check screen", "m", default_meta=meta_b)
+    k_ws = compute_split_cache_key("Check screen", "m", default_meta=meta_a_ws)
+    k_none = compute_split_cache_key("Check screen", "m")
+    assert k_a != k_b and k_a == k_ws and k_a != k_none
+
+    cached = {
+        "meta": {"urls": {"URL1": "https://example.org/old", "URL2": "https://example.org/keep"}},
+        "steps": [{"index": 1, "action": "Check screen"}],
+    }
+    plan = _normalize_plan(cached, meta_b)
+    assert plan.meta.urls == {"URL1": "https://example.org/new", "URL2": "https://example.org/keep"}
+
+    cdir = Path(str(tmp_path)) / "split_cache"
+    cdir.mkdir(parents=True)
+    sys_prompt = _build_splitter_system_prompt(base_prompt=SPLITTER_SYSTEM_PROMPT, platform="", package_name="", app_mode="auto")
+    cpath = _cache_path(cdir, "Check screen", "m", system_prompt=sys_prompt, default_meta=meta_b)
+    cpath.write_text(json.dumps(cached), encoding="utf-8")
+    hit = asyncio.run(
+        split_case_intent(
+            "Check screen", default_meta=meta_b, base_url="http://127.0.0.1:9/v1", api_key="k", model="m",
+            cache_dir=cdir, use_cache=True,
+        )
+    )
+    assert hit.meta.urls == {"URL1": "https://example.org/new", "URL2": "https://example.org/keep"}
+
+
 def test_bind_setup_tool_args_resolves_target_url() -> None:
     import asyncio
     from types import SimpleNamespace

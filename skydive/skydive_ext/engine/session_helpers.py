@@ -8,7 +8,7 @@ import inspect
 import re
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -373,6 +373,19 @@ def _enrich_tool_args(
 
 
 STAGE_START_FRAME_MAX_AGE_S = 1.0
+FINAL_REFLECTION_MAX_CHARS = 400
+
+
+def bound_reflection_summary(decision: Any, *, max_chars: int = FINAL_REFLECTION_MAX_CHARS) -> str:
+    """Extract a bounded final reflection summary from a runtime reflection decision payload."""
+    if not isinstance(decision, Mapping):
+        return ""
+    for key in ("next_action_plan", "summary", "diagnosis", "reason", "analysis"):
+        raw = str(decision.get(key) or "").strip()
+        if raw:
+            cleaned = " ".join(raw.split())
+            return cleaned if len(cleaned) <= max_chars else cleaned[: max_chars - 1].rstrip() + "…"
+    return ""
 
 
 def summarize_action_steps(steps: Any, *, limit: int = 12) -> list[dict[str, Any]]:

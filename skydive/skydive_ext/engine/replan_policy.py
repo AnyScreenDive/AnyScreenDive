@@ -34,8 +34,26 @@ def _assert_set(step_like: Any) -> set[str]:
     return {c for part in spec.split("；") if (c := " ".join(part.split()).strip())} if spec else set()
 
 
+def _is_audited_stage(outcome: StageOutcome) -> bool:
+    audit = outcome.audit
+    if audit is None:
+        return False
+    verdict = str(audit.verdict or "").strip().lower()
+    return verdict not in ("", "skipped") or bool(audit.key_points_checked)
+
+
+def is_superseded_stage(outcome: StageOutcome) -> bool:
+    meta = outcome.meta if isinstance(outcome.meta, Mapping) else {}
+    return bool(
+        outcome.status == "skipped"
+        or outcome.superseded
+        or outcome.superseded_by_replan is not None
+        or meta.get("superseded_by_replan")
+    )
+
+
 def _active(outcomes: Sequence[StageOutcome], superseded: set[int] = frozenset()) -> list[StageOutcome]:  # type: ignore[assignment]
-    return [o for o in outcomes if o.status != "skipped" and o.stage_index not in superseded]
+    return [o for o in outcomes if not is_superseded_stage(o) and o.stage_index not in superseded]
 
 
 def record_step_metadata(step: Any) -> dict[str, Any]:
@@ -88,7 +106,7 @@ def apply_superseded_stages(
 ) -> list[int]:
     marked: list[int] = []
     for idx, prev in enumerate(stage_outcomes):
-        if prev.stage_index not in superseded_indices or prev.status == "skipped":
+        if prev.stage_index not in superseded_indices or is_superseded_stage(prev):
             continue
         meta = dict(prev.meta) if isinstance(prev.meta, dict) else {}
         orig_err = prev.error or (prev.audit.why if (prev.audit is not None and not prev.audit.ok and prev.audit.why) else "")
@@ -96,8 +114,17 @@ def apply_superseded_stages(
         if orig_err:
             meta.setdefault("superseded_original_error", orig_err)
         meta.update({"superseded_by_replan": replan_count, "superseded_reason": replan_reason})
-        err = prev.error if (prev.error and prev.error.startswith("replanned(")) else f"replanned({replan_count}): {orig_err or replan_reason}"
-        stage_outcomes[idx] = prev.model_copy(update={"status": "skipped", "error": err, "meta": meta})
+        if _is_audited_stage(prev):
+            meta["superseded_preserved_audit"] = True
+            stage_outcomes[idx] = prev.model_copy(update={
+                "meta": meta, "superseded": True, "superseded_by_replan": replan_count, "superseded_reason": replan_reason,
+            })
+        else:
+            err = prev.error if (prev.error and prev.error.startswith("replanned(")) else f"replanned({replan_count}): {orig_err or replan_reason}"
+            stage_outcomes[idx] = prev.model_copy(update={
+                "status": "skipped", "error": err, "meta": meta,
+                "superseded": True, "superseded_by_replan": replan_count, "superseded_reason": replan_reason,
+            })
         marked.append(prev.stage_index)
     return marked
 

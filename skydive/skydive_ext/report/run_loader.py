@@ -51,6 +51,19 @@ def compact_text(value: Any, max_len: int = 120) -> str:
     return s if len(s) <= max_len else s[: max(1, max_len - 3)].rstrip() + "..."
 
 
+def _is_superseded_outcome(out: Mapping[str, Any] | None) -> bool:
+    if not isinstance(out, Mapping):
+        return False
+    meta = out.get("meta") if isinstance(out.get("meta"), Mapping) else {}
+    return bool(
+        str(out.get("status") or "").strip().lower() == "skipped"
+        or out.get("superseded") is True
+        or out.get("isSuperseded") is True
+        or out.get("superseded_by_replan") is not None
+        or meta.get("superseded_by_replan")
+    )
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
@@ -262,7 +275,7 @@ def collect_run_state(
     pm = eff_sum.get("meta") if (eff_sum and isinstance(eff_sum.get("meta"), dict)) else {}
     p_fatal = str(pm.get("fatal_error") or pm.get("error") or "").strip()
     p_iok = bool(pm["initial_ok"]) if "initial_ok" in pm else (bool(eff_sum.get("ok")) if eff_sum is not None else None)
-    ns = [si for si, o in outcomes.items() if str(o.get("status") or "").strip().lower() != "skipped"]
+    ns = [si for si, o in outcomes.items() if not _is_superseded_outcome(o)]
     has_ns, max_ns = bool(ns), max(ns, default=0)
     if recover_stranded:
         for si in sorted(outcomes):
@@ -277,7 +290,7 @@ def collect_run_state(
                     "goal": str(ps.get("action") or ps.get("action_goal") or ps.get("goal") or ps.get("name") or f"Stage {si}"),
                     "error": p_fatal or "启动中断（未执行）",
                 }
-    p_act = [si for si in sorted(set(outcomes) | set(ticks)) if (si in outcomes and str(outcomes[si].get("status") or "").strip().lower() != "skipped") or (si not in outcomes and bool(ticks.get(si)))]
+    p_act = [si for si in sorted(set(outcomes) | set(ticks)) if (si in outcomes and not _is_superseded_outcome(outcomes[si])) or (si not in outcomes and bool(ticks.get(si)))]
 
     for seg in segments or ():
         if not isinstance(seg, dict):
@@ -285,7 +298,7 @@ def collect_run_state(
         si_g, sid, slbl = int(seg.get("segment_index") or 2), str(seg.get("segment_run_id") or ""), str(seg.get("segment_label") or f"续段 {int(seg.get('segment_index') or 2)}")
         sf = str(seg.get("fatal_error") or "").strip()
         sst = [s for s in (seg.get("stages") or ()) if isinstance(s, dict) and s.get("stage_index") is not None]
-        sns = [int(s["stage_index"]) for s in sst if str(s.get("status") or "").strip().lower() != "skipped"]
+        sns = [int(s["stage_index"]) for s in sst if not _is_superseded_outcome(s)]
         for pos, st in enumerate(sst):
             si, raw_st = int(st["stage_index"]), str(st.get("status") or ("pass" if st.get("ok") else "fail")).strip().lower()
             orph = raw_st == "skipped" and (not sns or (bool(sf) and si > max(sns, default=0)))
@@ -324,7 +337,7 @@ def unresolved_scope_blockers(
 ) -> list[str]:
     blockers: list[str] = []
     pst = collect_run_state(summary or None, events, segments=None, recover_stranded=True)
-    p_init = {si: stage_outcome_class(o.get("status"), pst["audits_by_stage"].get(si)) for si, o in pst["outcomes_by_stage"].items() if str(o.get("status") or "").strip().lower() != "skipped"}
+    p_init = {si: stage_outcome_class(o.get("status"), pst["audits_by_stage"].get(si)) for si, o in pst["outcomes_by_stage"].items() if not _is_superseded_outcome(o)}
     pf, piok = pst["primary_fatal"], pst["primary_initial_ok"]
     if not p_init and (pf or piok is False):
         blockers.append(f"primary failed with 0 stages: {pf or 'setup/run aborted'}")
@@ -352,7 +365,7 @@ def _collect_failures_and_reviews(
     fails, reviews = [], []
     for si in stage_indices:
         out = outcomes.get(si) or {}
-        if str(out.get("status") or "").lower() == "skipped":
+        if _is_superseded_outcome(out):
             continue
         aud = audits.get(si) or (out.get("audit") if isinstance(out.get("audit"), Mapping) else None)
         am = aud.get("meta") if isinstance(aud, Mapping) and isinstance(aud.get("meta"), Mapping) else {}
@@ -445,7 +458,7 @@ def resolve_run_metrics(
     fatal, incomplete = str(meta.get("fatal_error") or meta.get("error") or ""), eff_sum is None
     if incomplete and not fatal:
         fatal = _MISSING_SUMMARY_FATAL
-    active = [i for i in st_ids if (i in outcomes and str(outcomes[i].get("status") or "").strip().lower() != "skipped") or (i not in outcomes and bool(ticks.get(i)))]
+    active = [i for i in st_ids if (i in outcomes and not _is_superseded_outcome(outcomes[i])) or (i not in outcomes and bool(ticks.get(i)))]
     pi_map = pi_review_stage_map(pi_data)
     tot_st = len(active) if active and (prefer_active_total or segments) else int((eff_sum or {}).get("total_stages") or len(active) or len(st_ids))
     a_cls = [effective_stage_outcome(outcomes.get(i), audits.get(i), pi_map.get(i)) for i in active]
@@ -545,9 +558,16 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
     for si in state["stage_indices"]:
         ps, out, aud, rev, sg = state["plan_stages"].get(si, {}), outs.get(si) or {}, auds.get(si) or {}, pi_map.get(si), seg_st.get(si)
         raw_st = str(out.get("status") or "").strip().lower()
-        is_sup, eff_cls = raw_st == "skipped" and rev is None, effective_stage_outcome(out, aud, rev) if (out or aud or rev) else None
-        aud_v = "skipped" if is_sup else (eff_cls if rev else _V_ALIASES.get(str(aud.get("verdict") or "").strip().lower()))
-        aud_ok = None if is_sup else (eff_cls == "pass" if rev else (False if aud_v == "inconclusive" else (bool(aud["ok"]) if isinstance(aud.get("ok"), bool) else (eff_cls == "pass" if eff_cls in ("pass", "fail") else None))))
+        out_meta = out.get("meta") if isinstance(out.get("meta"), Mapping) else {}
+        sup_val = out.get("superseded_by_replan") if out.get("superseded_by_replan") is not None else out_meta.get("superseded_by_replan")
+        sup_marked = _is_superseded_outcome(out)
+        is_sup, eff_cls = sup_marked and rev is None, effective_stage_outcome(out, aud, rev) if (out or aud or rev) else None
+        has_aud = bool(aud) and str(aud.get("verdict") or "").strip().lower() not in ("", "skipped")
+        if is_sup and not has_aud:
+            aud_v, aud_ok = "skipped", None
+        else:
+            aud_v = eff_cls if rev else _V_ALIASES.get(str(aud.get("verdict") or "").strip().lower())
+            aud_ok = eff_cls == "pass" if rev else (False if aud_v == "inconclusive" else (bool(aud["ok"]) if isinstance(aud.get("ok"), bool) else (eff_cls == "pass" if eff_cls in ("pass", "fail") else None)))
         am = aud.get("meta") if isinstance(aud.get("meta"), Mapping) else {}
         nr = bool(am.get("needs_review") is True and aud_ok is True and rev is None)
         fps = [p for raw in (aud.get("frame_paths") or ()) if (p := rp(raw))]
@@ -562,20 +582,24 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
             kfp = rp(kp.get("frame_path"))
             kps.append({"index": i, "stageIndex": si, "point": str(kp.get("point") or ""), "ok": False if kv == "inconclusive" else kp_ok, "verdict": kv, "inconclusive": True if kv == "inconclusive" else None, "evidence": str(kp.get("evidence") or ""), "observed": str(kp["observed"]) if kp.get("observed") else None, "framePath": kfp, "frameURLString": kfp, "videoTimeSec": _ms_sec(kp.get("video_time_ms"))})
         vs = None
-        if not is_sup:
+        if not is_sup or has_aud:
             vs = str(out.get("verification_state") or "").strip() or resolve_verification_state(
                 aud.get("verdict"), audit_ok=aud.get("ok") if isinstance(aud.get("ok"), bool) else None,
-                has_audit=bool(aud) and str(aud.get("verdict") or "").lower() != "skipped",
+                has_audit=has_aud,
             )
         obs = str(am.get("observed") or out.get("audit_observed") or "").strip() or None
+        stage_status = "skipped" if (is_sup and not has_aud) else (eff_cls if rev else _V_ALIASES.get(raw_st, raw_st or None))
+        final_reflection = str(out.get("final_reflection") or out.get("finalReflection") or "").strip() or None
         stage_doc: dict[str, Any] = {
             "index": si, "mode": str(ps.get("mode") or "vision"), "act": str(out.get("goal") or ps.get("action") or ps.get("goal") or f"Stage {si}"),
             "assertText": str(ps.get("assert") or ps.get("assert_spec") or "") or None, "execDone": bool(out) or bool(rev),
-            "stageStatus": "skipped" if is_sup else (eff_cls if rev else _V_ALIASES.get(raw_st, raw_st or None)), "isSuperseded": is_sup,
+            "stageStatus": stage_status, "isSuperseded": is_sup,
+            **({"supersededByReplan": int(sup_val)} if is_sup and isinstance(sup_val, int | float) and not isinstance(sup_val, bool) else {}),
             "auditPassed": aud_ok, "auditVerdict": aud_v, "auditTier": str(aud["tier"]) if aud.get("tier") is not None else None,
             "auditReason": str((rev or {}).get("reason") or aud.get("why") or out.get("error") or "") or None,
             "auditObserved": obs,
             **({"verificationState": vs} if vs else {}),
+            **({"finalReflection": final_reflection} if final_reflection else {}),
             "auditNeedsReview": nr, "auditReviewReason": str(am.get("review_reason") or "") or None if nr else None,
             "frameRelativePath": ckpt, "frameURLString": ckpt, "framePaths": fps,
             "subActions": [str(s) for s in (ps.get("sub_actions") or ()) if str(s).strip()], "keyPoints": kps, "roiCrops": _norm_roi(aud.get("roi_crops"), si),

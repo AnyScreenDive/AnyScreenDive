@@ -134,6 +134,65 @@ def visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
     return 1.0
 
 
+def _action_point_and_verb(result: Any) -> tuple[str, Mapping[str, Any]]:
+    cmd = getattr(result, "command", None)
+    if cmd is not None:
+        args = getattr(cmd, "args", None)
+        return str(getattr(cmd, "verb", "") or "").strip().lower(), args if isinstance(args, Mapping) else {}
+    if isinstance(result, Mapping):
+        nested = result.get("command")
+        if isinstance(nested, Mapping):
+            args = nested.get("args")
+            return str(nested.get("verb") or "").strip().lower(), args if isinstance(args, Mapping) else {}
+        args = result.get("args")
+        return str(result.get("verb") or "").strip().lower(), args if isinstance(args, Mapping) else {}
+    return "", {}
+
+
+def extract_action_point(
+    step_results: Sequence[Any], *, verbs: frozenset[str], include_drag_endpoint: bool = False
+) -> tuple[tuple[int, int], int] | None:
+    """Return the last coordinate-bearing action point and its default local patch radius."""
+    for result in reversed(step_results):
+        verb, args = _action_point_and_verb(result)
+        if verb in verbs and "x" in args and "y" in args:
+            with contextlib.suppress(TypeError, ValueError):
+                return (int(args["x"]), int(args["y"])), (120 if verb in ("move", "hover") else 48)
+        if include_drag_endpoint and verb == "drag" and "x2" in args and "y2" in args:
+            with contextlib.suppress(TypeError, ValueError):
+                return (int(args["x2"]), int(args["y2"])), 48
+    return None
+
+
+@dataclass(frozen=True)
+class PageChangeAssessment:
+    changed: bool
+    visual_diff_ratio: float
+    local_diff_ratio: float
+    local_radius: int
+
+
+def assess_page_change(
+    prev_jpg: bytes | None,
+    curr_jpg: bytes,
+    action_point: tuple[int, int] | None,
+    *,
+    full_threshold: float,
+    local_threshold: float,
+    radius: int = 48,
+    channel_threshold: int = 25,
+) -> PageChangeAssessment:
+    """Combine full-screen diff with local action-patch diff into an objective change signal."""
+    full_ratio = visual_diff_ratio(prev_jpg, curr_jpg)
+    local_ratio = (
+        local_patch_diff_ratio(prev_jpg, curr_jpg, action_point, radius=radius, channel_threshold=channel_threshold)
+        if action_point is not None
+        else 0.0
+    )
+    changed = full_ratio >= full_threshold or (action_point is not None and local_ratio >= local_threshold)
+    return PageChangeAssessment(changed, round(full_ratio, 5), round(local_ratio, 5), radius if action_point is not None else 0)
+
+
 def chrome_bar_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
     if prev_jpg is None or prev_jpg == curr_jpg:
         return 1.0 if prev_jpg is None else 0.0

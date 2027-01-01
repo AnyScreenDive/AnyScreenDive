@@ -59,7 +59,7 @@ class CrossStageLedgerEntry:
         return cls(key[:80], val[:256], st, fp, src, verified)
 
 
-def parse_ledger_extracts(raw: Any, *, max_items: int = 12) -> list[dict[str, str]]:
+def parse_ledger_extracts(raw: Any, *, max_items: int = 12) -> list[dict[str, Any]]:
     if not isinstance(raw, list) or max_items <= 0:
         return []
     out, seen = [], set()
@@ -68,7 +68,15 @@ def parse_ledger_extracts(raw: Any, *, max_items: int = 12) -> list[dict[str, st
             break
         if isinstance(it, dict) and (k := str(it.get("key") or "").strip()[:80]) and (v := it.get("value")) is not None and not isinstance(v, bool) and (val := str(v).strip()[:256]) and (k, val) not in seen:
             seen.add((k, val))
-            out.append({"key": k, "value": val})
+            item: dict[str, Any] = {"key": k, "value": val}
+            raw_fi = it.get("frame_index") if "frame_index" in it else it.get("frameIndex")
+            if isinstance(raw_fi, int) and not isinstance(raw_fi, bool):
+                item["frame_index"] = raw_fi
+            elif isinstance(fis := it.get("frame_indices") if "frame_indices" in it else it.get("frameIndices"), list):
+                ints = [x for x in fis if isinstance(x, int) and not isinstance(x, bool)]
+                if ints:
+                    item["frame_index"] = ints[-1]
+            out.append(item)
     return out
 
 

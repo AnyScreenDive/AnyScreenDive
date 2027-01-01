@@ -196,6 +196,8 @@ class SessionStageMixin:
             dec_ev = dict(ev.data.get("decision") or {})
             cands = (ev.data.get("replan_reason"), *(dec_ev.get(k) for k in ("next_action_plan", "diagnosis", "reason", "analysis", "summary")))
             refl_txt = mask_secrets(next((t for c in cands if (t := str(c or "").strip())), ""))
+            if bounded := _sh.bound_reflection_summary(dec_ev):
+                self._stage_last_reflection = mask_secrets(bounded)
             await self._emit_progress_hook("reflection_done", verb="reflect", reflection_text=refl_txt[:240], summary=refl_txt[:240])
         assert self.executor is not None
         self.stage_tick_counter += 1
@@ -378,6 +380,7 @@ class SessionStageMixin:
     ) -> tuple[_rs.StageOutcome, str, ScreenFrame | None]:
         assert self.executor is not None
         self.forensics.notify_stage_mutation()
+        self._stage_last_reflection = None
         stage_t0, stage_start_ms, video_start_ms = time.perf_counter(), _sh._now_ms(), self._video_offset_ms()
         self.executor.reset_stage_state()
         checkpoints: list[_rs.CheckpointEvent] = []
@@ -477,16 +480,36 @@ class SessionStageMixin:
             is_outcome_unknown = stage_error == "outcome_unknown"
             steps_taken += added
 
-        settled = _sh._pick_freshest_frame(self.device, self.executor) or await _sh._capture_current_frame(
-            self.device, step.index * 100 + 1, max_edge=max_edge, quality=quality
-        )
-        if stage_status == "pass" and isinstance(settled, DeviceFrame):
-            gate = g if isinstance(g := getattr(self.executor, "_motion", None), _st.MotionGate) else _st.MotionGate()
-            if gate.is_interior_blank_screen(settled):
+        gate = g if isinstance(g := getattr(self.executor, "_motion", None), _st.MotionGate) else _st.MotionGate()
+        settled: ScreenFrame | None = None
+        if has_assert and stage_status == "pass":
+            settled = await _sh._capture_current_frame(
+                self.device, step.index * 100 + 1, max_edge=max_edge, quality=quality, force_fresh=True
+            )
+        if settled is None:
+            settled = _sh._pick_freshest_frame(self.device, self.executor) or await _sh._capture_current_frame(
+                self.device, step.index * 100 + 1, max_edge=max_edge, quality=quality
+            )
+        if _st.is_blank_transition_frame(settled, gate):
+            with contextlib.suppress(Exception):
+                opts = _st.SettleOptions(onset_timeout_ms=1100, settle_quiet_ms=120, max_total_ms=1400, onset_ratio=0.04, min_dwell_ms=0, is_video_feed=False)
+                if (sr := await _st.wait_for_settled_frame(self.device, gate, settled, opts)).frame is not None and not _st.is_blank_transition_frame(sr.frame, gate):
+                    settled = sr.frame
+            if _st.is_blank_transition_frame(settled, gate):
                 with contextlib.suppress(Exception):
-                    opts = _st.SettleOptions(onset_timeout_ms=1100, settle_quiet_ms=120, max_total_ms=1300, onset_ratio=0.04, min_dwell_ms=0, is_video_feed=False)
-                    if (sr := await _st.wait_for_settled_frame(self.device, gate, settled, opts)).frame is not None:
-                        settled = sr.frame
+                    fresh = await _sh._capture_current_frame(
+                        self.device, step.index * 100 + 2, max_edge=max_edge, quality=quality, force_fresh=True
+                    )
+                    if fresh is not None and not _st.is_blank_transition_frame(fresh, gate):
+                        settled = fresh
+            if _st.is_blank_transition_frame(settled, gate):
+                fallback = _st.pick_recent_non_blank_frame(
+                    [e.get("frame") for e in self.stage_timeline if isinstance(e, dict)], gate=gate
+                )
+                if fallback is not None:
+                    settled = fallback
+                elif pre_frame is not None and not _st.is_blank_transition_frame(pre_frame, gate):
+                    settled = pre_frame
         native_frame, native_path = (
             capture_native_checkpoint(settled, reporter=self.active_reporter, stage_index=step.index, device=self.device)
             if (has_assert and stage_status == "pass" and settled is not None) else (None, None)
@@ -550,6 +573,7 @@ class SessionStageMixin:
             run_id=self.run_id, stage_index=step.index, stage_name=f"S{step.index}", goal=step.action,
             status=stage_status, steps=steps_taken, elapsed_ms=round((time.perf_counter() - stage_t0) * 1000.0, 1),
             video_start_ms=video_start_ms, video_end_ms=self._video_offset_ms(), error=stage_error,
+            final_reflection=getattr(self, "_stage_last_reflection", None) or None,
             checkpoints=checkpoints, meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
         )
         if self.cfg.capture_failure_forensics:

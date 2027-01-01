@@ -110,6 +110,7 @@ class SessionCoordinator(SessionStageMixin):
         self.stage_timeline: list[dict[str, Any]] = []
         self.stage_seen_sigs: set[str] = set()
         self.stage_visited_urls: list[str] = []
+        self._stage_last_reflection: str | None = None
         self.step_meta_by_index: dict[int, dict[str, Any]] = {}
         self.stage_has_assert: dict[int, bool] = {}
         self.superseded_stage_indices: set[int] = set()
@@ -209,7 +210,11 @@ class SessionCoordinator(SessionStageMixin):
                 self.stage_outcomes, superseded, replan_count=self.replan_count, replan_reason=reason
             )
             self.superseded_stage_indices.update(marked)
-            _sh._safe_call(self.active_auditor, "cancel_stages", set(marked))
+            cancel_targets = {
+                o.stage_index for o in self.stage_outcomes if o.stage_index in marked and o.status == "skipped"
+            }
+            if cancel_targets:
+                _sh._safe_call(self.active_auditor, "cancel_stages", cancel_targets)
         self.pending_steps = new_steps
         self.next_stage_index += len(self.pending_steps)
         self._register_steps(self.pending_steps)
@@ -511,7 +516,9 @@ class SessionCoordinator(SessionStageMixin):
             return
         by_st = {ar.stage_index: ar for ar in audits}
         for i, out in enumerate(self.stage_outcomes):
-            if out.stage_index in self.superseded_stage_indices or (ar := by_st.get(out.stage_index)) is None:
+            if (ar := by_st.get(out.stage_index)) is None:
+                continue
+            if out.stage_index in self.superseded_stage_indices and out.status == "skipped":
                 continue
             ns: _rs.StageStatus = out.status
             if out.status == "pass" and ar.verdict != "skipped" and not ar.ok:
@@ -840,7 +847,8 @@ class SessionCoordinator(SessionStageMixin):
             finalized_outcomes: list[_rs.StageOutcome] = []
             for out in self.stage_outcomes:
                 upd: dict[str, Any] = {}
-                if out.stage_index not in self.superseded_stage_indices and out.status != "skipped":
+                has_audit = out.audit is not None and str(out.audit.verdict or "").strip().lower() not in ("", "skipped")
+                if (out.stage_index not in self.superseded_stage_indices and out.status != "skipped") or has_audit:
                     upd["verification_state"] = _vd.resolve_verification_state(
                         out.audit.verdict if out.audit is not None else None,
                         audit_ok=out.audit.ok if out.audit is not None else None,
@@ -853,7 +861,12 @@ class SessionCoordinator(SessionStageMixin):
             for out in self.stage_outcomes:
                 _sh._emit_to_reporter(self.active_reporter, out)
             active_done, expected = _rp.compute_active_stage_totals(self.stage_outcomes, self.pending_steps)
-            classes = [_vd.stage_outcome_class(o.status, o.audit.model_dump() if o.audit is not None else None) for o in self.stage_outcomes]
+            classes = [
+                "skipped" if _rp.is_superseded_stage(o) else _vd.stage_outcome_class(
+                    o.status, o.audit.model_dump() if o.audit is not None else None
+                )
+                for o in self.stage_outcomes
+            ]
             passed = sum(1 for c in classes if c == "pass")
             impossible = sum(1 for c in classes if c == "inconclusive")
             raw_failed = sum(1 for c in classes if c == "fail")

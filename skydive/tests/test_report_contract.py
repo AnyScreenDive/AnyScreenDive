@@ -217,6 +217,126 @@ def test_audit_and_splitter_llm_calls_record_usage_prompts_and_dedup_frames(tmp_
         srv.server_close()
 
 
+def test_ledger_fact_verified_and_observed_frame_paths() -> None:
+    from PIL import ImageDraw
+
+    from skydive_ext.engine.cross_stage_ledger import parse_ledger_extracts
+
+    def _frame(color: tuple[int, int, int], *, damaged: bool, seq: int) -> ScreenFrame:
+        im = Image.new("RGB", (662, 400), color)
+        draw = ImageDraw.Draw(im)
+        if damaged:
+            draw.rectangle((30, 360, 630, 390), fill=(30, 30, 30))
+        else:
+            for y in range(40, 350, 50):
+                draw.rectangle((30, y, 620, y + 14), fill=(40, 40, 40))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=70)
+        return ScreenFrame(buf.getvalue(), im.width, im.height, seq=seq, ts=time.time(), mime_type="image/jpeg")
+
+    good = _frame((245, 245, 245), damaged=False, seq=1)
+    blank = _frame((245, 245, 245), damaged=True, seq=2)
+    kps = [
+        {
+            "point": "friend total is 101", "ok": True, "evidence": "bottom shows 101 friends",
+            "observed": "101 friends", "frame_index": 1, "frame_path": "frames/good.jpg",
+        },
+        {
+            "point": "friend total is 19", "ok": False, "evidence": "19 is wrong; actual is 101",
+            "observed": "101 friends", "frame_index": 2, "frame_path": "frames/blank.jpg",
+        },
+    ]
+    parsed = {
+        "ok": False, "verdict": "fail", "why": "101 correct; 19 wrong", "observed": "101 friends",
+        "key_points_checked": kps,
+        "ledger_extracts": [
+            {"key": "friend_total", "value": "101", "frame_index": 1},
+            {"key": "claimed_total", "value": "19", "frame_index": 2},
+        ],
+    }
+    assert parse_ledger_extracts(parsed["ledger_extracts"])[0]["frame_index"] == 1
+    assert parse_ledger_extracts(parsed["ledger_extracts"])[1]["frame_index"] == 2
+
+    auditor = SidecarAuditor(run_id="r_ledger", base_url="http://127.0.0.1:1/v1", api_key="k", model="m")
+    try:
+        auditor._finalize_audit_result(
+            stage_index=1, parsed=parsed, raw_fallback="", tier=1, used_model="m", t0=time.perf_counter(),
+            frame_paths=["frames/good.jpg", "frames/blank.jpg"], settled_frame=blank, kps=kps, multi_assert=True,
+            observed_frames=[(1, "frames/good.jpg", good), (2, "frames/blank.jpg", blank)],
+        )
+        entries = {e.value: e for e in auditor.ledger.entries_for_stage(1)}
+        assert entries["101"].verified is True
+        assert entries["101"].frame_path == "frames/good.jpg"
+        assert entries["19"].verified is False
+        assert entries["19"].frame_path == "frames/good.jpg"
+    finally:
+        asyncio.run(auditor.aclose())
+
+
+def test_replan_preserves_audited_stage_and_canonical_card_fields(tmp_path: Path) -> None:
+    from skydive_ext.engine.replan_policy import (
+        apply_superseded_stages,
+        compute_active_stage_totals,
+        detect_superseded_stage_indices,
+        is_superseded_stage,
+    )
+    from skydive_ext.engine.session_helpers import bound_reflection_summary
+    from skydive_ext.engine.splitter import SplitStep
+
+    assert bound_reflection_summary({"next_action_plan": "  hello   world  "}) == "hello world"
+    long_note = bound_reflection_summary({"next_action_plan": "x" * 500})
+    assert len(long_note) == 400 and long_note.endswith("…")
+
+    aud = AuditResult(
+        run_id="r_replan", stage_index=1, ok=False, verdict="fail", why="101 ok, 19 wrong",
+        key_points_checked=[
+            {"point": "101", "ok": True, "evidence": "bottom shows 101"},
+            {"point": "19", "ok": False, "evidence": "19 wrong"},
+        ],
+        frame_paths=["frames/good.jpg"],
+    )
+    s1 = StageOutcome(run_id="r_replan", stage_index=1, goal="Count friends", status="fail", steps=5, audit=aud)
+    s2 = StageOutcome(run_id="r_replan", stage_index=2, goal="Open feed", status="impossible", steps=2, error="blocked")
+    s3 = StageOutcome(
+        run_id="r_replan", stage_index=3, goal="Recover", status="pass", steps=3, final_reflection="Final conclusion"
+    )
+    outcomes = [s1, s2, s3]
+    sup = detect_superseded_stage_indices(
+        outcomes[:2], triggering_stage_index=2,
+        new_plan_steps=[SplitStep(index=4, action="Different recovery", assert_spec="different assertion")],
+        step_meta_by_index={
+            1: {"assertions": {"friends total is 101"}, "goal": "Count friends"},
+            2: {"assertions": {"open feed"}, "goal": "Open feed"},
+        },
+    )
+    assert 1 in sup and 2 in sup
+    apply_superseded_stages(outcomes, sup, replan_count=1, replan_reason="feed blocked")
+    s1, s2, s3 = outcomes
+    assert is_superseded_stage(s1) and s1.status == "fail"
+    assert s1.audit is not None and s1.audit.verdict == "fail" and len(s1.audit.key_points_checked) == 2
+    assert s1.superseded is True and s1.superseded_by_replan == 1 and s1.meta["superseded_by_replan"] == 1
+    assert s2.status == "skipped" and s2.superseded is True and s2.superseded_by_replan == 1
+    assert compute_active_stage_totals(outcomes, []) == (1, 1)
+
+    summary = RunSummary(
+        run_id="r_replan", case_name="case", platform="android", ok=True, passed=True, outcome="pass",
+        passed_stages=1, failed_stages=0, total_stages=1, total_steps=8, stages=outcomes,
+    )
+    (tmp_path / "summary.json").write_text(summary.model_dump_json(), encoding="utf-8")
+    card = build_run_card(tmp_path)
+    by_idx = {s["index"]: s for s in card.stages}
+    assert by_idx[1]["isSuperseded"] is True
+    assert by_idx[1]["stageStatus"] == "fail"
+    assert by_idx[1]["auditVerdict"] == "fail"
+    assert len(by_idx[1]["keyPoints"]) == 2
+    assert by_idx[1]["verificationState"] == "audited_fail"
+    assert by_idx[1]["supersededByReplan"] == 1
+    assert by_idx[2]["isSuperseded"] is True and by_idx[2]["stageStatus"] == "skipped"
+    assert by_idx[3]["finalReflection"] == "Final conclusion"
+    persisted = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert persisted["stages"][2]["final_reflection"] == "Final conclusion"
+
+
 def test_unified_summary_and_run_card_telemetry(tmp_path: Path) -> None:
     rep = EventReporter("run_telemetry", tmp_path)
     rep.emit_event(ToolEvent(run_id="run_telemetry", stage_index=0, tool_name="navigate", ok=True, summary="ok"))

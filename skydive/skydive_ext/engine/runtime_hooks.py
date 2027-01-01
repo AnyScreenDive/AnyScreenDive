@@ -21,8 +21,10 @@ from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame, format
 from skydive_ext.devices.protocol import extract_frame_target_meta
 
 from ._runtime_alerts import (
+    assess_page_change,
     chrome_bar_diff_ratio,
     consume_pending_alert_note,
+    extract_action_point,
     find_fatal_write_action,
     local_patch_diff_ratio,
     luma_diff_64x36,
@@ -47,6 +49,7 @@ from .prompts import build_mobile_system_prompt
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_SKIP_VERBS = frozenset({"done", "unreachable", "fail", "wait", "noop", "say", "escalate"})
 _POINTER_VERBS = frozenset({"click", "tap", "double_click", "right_click", "long_press", "move", "hover"})
+_MOBILE_PATCH_VERBS = _POINTER_VERBS | frozenset({"type", "input_text"})
 _MARKER_VERBS = frozenset({"click", "double_click", "right_click", "long_press", "move", "scroll"})
 _FAST_OUTPUT_HINT = 'Emit EXACTLY ONE command line (or `done "ok"` once visually complete). No thinking, prose, or markdown.'
 
@@ -402,19 +405,18 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
 
     def _compute_page_changed(self, pre_jpg: bytes, curr_jpg: bytes, step_results: list[ActionResult]) -> bool:
         if self.platform == "web":
-            act_pt, rad = None, 48
-            for r in reversed(step_results):
-                v, a = r.command.verb.lower(), r.command.args
-                if v in _POINTER_VERBS and "x" in a and "y" in a:
-                    act_pt, rad = (int(a["x"]), int(a["y"])), (120 if v in ("move", "hover") else 48)
-                    break
-            return (
-                self._visual_diff_ratio(pre_jpg, curr_jpg) >= 0.03
-                or self._local_patch_diff_ratio(pre_jpg, curr_jpg, act_pt, radius=rad) >= 0.008
-            )
+            anchor = extract_action_point(step_results, verbs=_POINTER_VERBS)
+            return assess_page_change(
+                pre_jpg, curr_jpg, anchor[0] if anchor is not None else None,
+                full_threshold=0.03, local_threshold=0.008, radius=anchor[1] if anchor is not None else 48,
+            ).changed
         if getattr(self.executor, "last_action_is_video_feed", False):
             return self._chrome_bar_diff_ratio(pre_jpg, curr_jpg) >= 0.08
-        return self._visual_diff_ratio(pre_jpg, curr_jpg) >= 0.15
+        anchor = extract_action_point(step_results, verbs=_MOBILE_PATCH_VERBS, include_drag_endpoint=True)
+        return assess_page_change(
+            pre_jpg, curr_jpg, anchor[0] if anchor is not None else None,
+            full_threshold=0.15, local_threshold=0.004, radius=80,
+        ).changed
 
     async def _build_loop_note(
         self, *, premature: bool, web_zero_later: bool, gui_actions_count: int, stage_sub_count: int,

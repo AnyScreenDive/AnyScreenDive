@@ -127,7 +127,11 @@ class StageOutcome(BaseModel):
     error: str | None = None
     audit: AuditResult | None = None
     audit_observed: str | None = None
+    final_reflection: str | None = None
     verification_state: Literal["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"] | None = None
+    superseded: bool = False
+    superseded_by_replan: int | None = None
+    superseded_reason: str | None = None
     checkpoints: list[CheckpointEvent] = Field(default_factory=list)
     forensics_path: str | None = None
     forensics_summary: dict[str, Any] | None = None
