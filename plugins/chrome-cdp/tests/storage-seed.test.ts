@@ -60,6 +60,7 @@ describe("storage seed normalization and script", () => {
       sessionStorage: {
         getItem: (key: string) => session.get(key) ?? null,
         setItem: (key: string, value: string) => session.set(key, value),
+        clear: () => session.clear(),
       },
     };
     vm.runInNewContext(script, context);
@@ -68,6 +69,16 @@ describe("storage seed normalization and script", () => {
     storage.set("token", "updated");
     vm.runInNewContext(script, context);
     assert.equal(storage.get("token"), "updated");
-    assert.equal(buildStorageSeedScript(normalizeStorageSeed([], ["https://app.example.test"])), null);
+    session.set("stale-session", "old");
+    const nextScript = buildStorageSeedScript(seed, "next");
+    assert.ok(nextScript);
+    vm.runInNewContext(nextScript, context);
+    assert.equal(session.get("stale-session"), undefined);
+    assert.equal(storage.get("token"), "seed");
+    const clearOnly = buildStorageSeedScript(normalizeStorageSeed([], ["https://app.example.test"]), "clear");
+    assert.ok(clearOnly);
+    session.set("stale-session", "old");
+    vm.runInNewContext(clearOnly, context);
+    assert.equal(session.get("stale-session"), undefined);
   });
 });

@@ -78,21 +78,24 @@ export function buildStorageSeedScript(
   seed: NormalizedStorageSeed,
   nonce = randomBytes(6).toString("hex"),
 ): string | null {
-  if (seed.origins.length === 0) return null;
   const map: Record<string, Array<[string, string]>> = {};
+  for (const origin of seed.clearOrigins) map[origin] = [];
   for (const item of seed.origins) {
     map[item.origin] = item.localStorage.map((entry) => [entry.name, entry.value]);
   }
+  if (Object.keys(map).length === 0) return null;
   const payload = JSON.stringify(map)
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029");
-  const marker = JSON.stringify(`__md_ls_seed_${nonce}`);
+  const marker = JSON.stringify(nonce);
+  const key = JSON.stringify("__md_ls_seed_id");
   return (
-    `(() => { const MAP = ${payload}; const k = ${marker}; ` +
-    "try { if (Object.prototype.hasOwnProperty.call(MAP, location.origin)) { " +
-    'const first = !sessionStorage.getItem(k); if (first) sessionStorage.setItem(k, "1"); ' +
-    "for (const [n, v] of MAP[location.origin]) { " +
-    "try { if (first || localStorage.getItem(n) === null) localStorage.setItem(n, v); } catch {} } } } catch {} })();"
+    `(() => { const MAP = ${payload}; const ID = ${marker}; const KEY = ${key}; ` +
+    "try { const entries = MAP[location.origin]; if (!entries) return; " +
+    "let seeded = false; try { seeded = sessionStorage.getItem(KEY) === ID; } catch {} " +
+    "if (!seeded) { try { sessionStorage.clear(); } catch {} try { sessionStorage.setItem(KEY, ID); } catch {} " +
+    "for (const [n, v] of entries) { try { localStorage.setItem(n, v); } catch {} } } else { " +
+    "for (const [n, v] of entries) { try { if (localStorage.getItem(n) === null) localStorage.setItem(n, v); } catch {} } } } catch {} })();"
   );
 }
 
@@ -112,7 +115,7 @@ export async function applyStorageSeed(
   const seed = normalizeStorageSeed(origins, clearOrigins);
   for (const origin of seed.clearOrigins) {
     await withCdpTimeout(
-      client.Storage.clearDataForOrigin({ origin, storageTypes: "local_storage,session_storage,indexeddb,cache_storage" }),
+      client.Storage.clearDataForOrigin({ origin, storageTypes: "local_storage,indexeddb,cache_storage" }),
       3_000,
       "Storage.clearDataForOrigin",
     ).catch(() => {});

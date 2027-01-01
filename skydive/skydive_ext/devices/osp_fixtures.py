@@ -416,6 +416,15 @@ async def apply_osp_web_fixtures(
     )
 
 
+def _same_route(url: str, target: str) -> bool:
+    if url == target:
+        return True
+    left, right = urllib.parse.urlsplit(url), urllib.parse.urlsplit(target)
+    if left.scheme not in ("http", "https") or right.scheme not in ("http", "https"):
+        return False
+    return (left.path.rstrip("/") or "/") == (right.path.rstrip("/") or "/") and left.query == right.query
+
+
 def strip_redundant_prenav(plan: Any, pre_navigated_url: str) -> None:
     """Drop matching initial non-reload navigate/open_url calls after pre-navigation."""
     if not pre_navigated_url:
@@ -433,7 +442,7 @@ def strip_redundant_prenav(plan: Any, pre_navigated_url: str) -> None:
             return False
         raw_u = str(t_args.get("url") or "").strip()
         resolved_u = meta_urls.get(raw_u, raw_u) or pre_navigated_url
-        return resolved_u == pre_navigated_url
+        return _same_route(resolved_u, pre_navigated_url)
 
     if getattr(plan, "setup_tools", None):
         plan.setup_tools = [item for item in plan.setup_tools if not _is_redundant(item)]
