@@ -207,6 +207,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       if (!parsed.success) {
         return makeTextReply("run_skydive_case requires a non-empty prompt", { ok: false, error: "MISSING_PROMPT" });
       }
+      const guard = extension?.validateHostToolCall?.("run_skydive_case", params, ctx);
+      if (guard && guard.ok === false) {
+        return makeTextReply(`${guard.code}: ${guard.error}`, { ok: false, errorCode: guard.code, error: guard.error });
+      }
       const {
         prompt: rawPrompt,
         goal,
@@ -303,6 +307,15 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         : undefined;
       const failedStages = stages?.filter((stage) =>
         ["fail", "failed", "error", "impossible", "inconclusive"].includes(stage.outcome ?? stage.status)).slice(0, 8);
+      const reviewStages = result.card?.stages
+        .filter((st) => !st.isSuperseded && (st.auditVerdict === "inconclusive" || st.auditVerdict === "fail" || (st.roiCrops?.length ?? 0) > 0))
+        .slice(0, 4)
+        .map((st) => ({
+          stageIndex: st.index,
+          name: slicePrefixSafe(st.act, 80),
+          ...(st.auditVerdict ? { outcome: st.auditVerdict } : {}),
+          ...(st.framePaths?.length ? { framePaths: st.framePaths.slice(0, 3) } : {}),
+        }));
       const forensics = result.forensics?.slice(0, 3).map((item) => ({
         stageIndex: item.stageIndex,
         cookie_warnings: item.cookieWarnings?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
@@ -330,6 +343,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         error: result.error,
         ...(stages?.length ? { stages } : {}),
         ...(failedStages?.length ? { failedStages } : {}),
+        ...(reviewStages?.length ? { reviewStages } : {}),
         ...(forensics?.length ? { forensics } : {}),
         ...(ledger ? { ledger } : {}),
       });
@@ -369,6 +383,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         };
       }
       const parsed = DeviceControlParamsSchema.safeParse(params);
+      const guard = extension?.validateHostToolCall?.("device_control", params, ctx);
+      if (guard && guard.ok === false) {
+        return makeTextReply(`${guard.code}: ${guard.error}`, { ok: false, errorCode: guard.code, error: guard.error });
+      }
       const dynamicExtraActions = extension?.extraDeviceControlActions?.(ctx) ?? [];
       if (parsed.success && dynamicExtraActions.includes(parsed.data.action) && extension?.handleDeviceControlAction) {
         const reply = await extension.handleDeviceControlAction(parsed.data, ctx, signal);

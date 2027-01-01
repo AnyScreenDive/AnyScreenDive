@@ -30,6 +30,10 @@ interface TaskSnapshotPayload {
   videoPath?: string | null;
   assistantText?: string | null;
   isTerminal?: boolean;
+  inconclusiveCount?: number;
+  stagesPassed?: number;
+  totalStages?: number;
+  wallSec?: number;
 }
 
 export function exitCodeForTaskResult(snap: Pick<TaskSnapshotPayload, "status" | "outcome" | "ok">): CliExitCode {
@@ -105,6 +109,7 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
         device: { type: "string" },
         prompt: { type: "string" },
         "prompt-file": { type: "string" },
+        url: { type: "string" },
         "session-id": { type: "string" },
         answer: { type: "string" },
         "answer-file": { type: "string" },
@@ -124,9 +129,11 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
     }
 
     const answer = await readTextOption(parsed.values["answer-file"], parsed.values.answer, ctx);
-    const prompt =
+    const urlOpt = parsed.values.url?.trim();
+    const rawPrompt =
       (await readTextOption(parsed.values["prompt-file"], parsed.values.prompt, ctx)) ??
       (answer !== undefined ? "" : parsed.positionals.join(" ").trim());
+    const prompt = urlOpt && rawPrompt && !rawPrompt.includes(urlOpt) ? `${rawPrompt}\nURL: ${urlOpt}` : (rawPrompt || (urlOpt ? `Open ${urlOpt}` : ""));
     if (!prompt && answer === undefined) {
       throw new CliExitError(EXIT_USAGE, "Provide --prompt, --prompt-file, or --session-id with --answer.");
     }

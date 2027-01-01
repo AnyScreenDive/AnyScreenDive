@@ -273,6 +273,8 @@ class OspDeviceBackend:
         self.mock_tracker = OspMockTracker()
         self.web_toolkit: Any = None
         self.last_click_feedback = ""
+        self.last_scroll_feedback = ""
+        self.last_scroll_moved = True
         self._recent_click_targets: list[dict[str, Any]] = []
         self._pending_alert: dict[str, Any] | None = None
         self._lease_id: str | None = None
@@ -640,6 +642,10 @@ class OspDeviceBackend:
                 raw={**data, "outcome_unknown": True},
             )
         self._apply_meta(data.get("meta"), data.get("generation"))
+        if isinstance(sf := data.get("scrollFeedback"), str) and sf:
+            self.last_scroll_feedback = sf
+        if isinstance(sm := data.get("scrollMoved"), bool):
+            self.last_scroll_moved = sm
         if "observedAlert" in data:
             self._record_observed_alert(data.get("observedAlert"))
         ok = bool(data.get("ok", 200 <= resp.status_code < 300))
@@ -683,14 +689,16 @@ class OspDeviceBackend:
 
     def format_recent_click_diagnostics(self, *, limit: int = 4) -> str:
         items = self._recent_click_targets[-max(1, int(limit)) :]
-        if not items:
-            return ""
-        lines = ["[Browser Recent Clicks (DOM)]"]
-        for r in items:
-            cxy = r.get("click") or [r.get("cx", 0), r.get("cy", 0)]
-            txt, tag = str(r.get("text") or "").strip(), str(r.get("tag") or "node").strip()
-            hit = f'"{txt}"@({int(r["cx"])},{int(r["cy"])})' if txt else f"<{tag}>@({int(r['cx'])},{int(r['cy'])})"
-            lines.append(f"- {r.get('intent', 'click')}({int(cxy[0])},{int(cxy[1])}) -> hit {hit}")
+        lines: list[str] = []
+        if self.last_scroll_feedback:
+            lines.append(f"[Browser Last Scroll] {self.last_scroll_feedback}")
+        if items:
+            lines.append("[Browser Recent Clicks (DOM)]")
+            for r in items:
+                cxy = r.get("click") or [r.get("cx", 0), r.get("cy", 0)]
+                txt, tag = str(r.get("text") or "").strip(), str(r.get("tag") or "node").strip()
+                hit = f'"{txt}"@({int(r["cx"])},{int(r["cy"])})' if txt else f"<{tag}>@({int(r['cx'])},{int(r['cy'])})"
+                lines.append(f"- {r.get('intent', 'click')}({int(cxy[0])},{int(cxy[1])}) -> hit {hit}")
         return "\n".join(lines)
 
     async def tap(self, nx: float, ny: float, hold_ms: int = 80) -> ControlResult:
@@ -720,6 +728,22 @@ class OspDeviceBackend:
             events.append({"type": "pointer", "action": "move", "x": x1 + (x2 - x1) * t, "y": y1 + (y2 - y1) * t, "button": "left"})
         if (w_ms := base_wait + (1 if steps - 1 < rem else 0)) > 0:
             events.append({"type": "wait", "durationMs": w_ms})
+        events.append({"type": "pointer", "action": "up", "x": x2, "y": y2, "button": "left"})
+        return await self.send_input(events)
+
+    async def drag(self, nx1: float, ny1: float, nx2: float, ny2: float, duration_ms: int = 300) -> ControlResult:
+        x1, y1 = max(0.0, min(1.0, float(nx1))), max(0.0, min(1.0, float(ny1)))
+        x2, y2 = max(0.0, min(1.0, float(nx2))), max(0.0, min(1.0, float(ny2)))
+        steps = max(4, min(14, max(0, int(duration_ms)) // 25))
+        step_ms = max(10, max(0, int(duration_ms)) // steps)
+        events: list[dict[str, Any]] = [
+            {"type": "pointer", "action": "move", "x": x1, "y": y1},
+            {"type": "pointer", "action": "down", "x": x1, "y": y1, "button": "left"},
+        ]
+        for i in range(1, steps + 1):
+            t = i / float(steps)
+            events.append({"type": "wait", "durationMs": step_ms})
+            events.append({"type": "pointer", "action": "move", "x": x1 + (x2 - x1) * t, "y": y1 + (y2 - y1) * t, "button": "left"})
         events.append({"type": "pointer", "action": "up", "x": x2, "y": y2, "button": "left"})
         return await self.send_input(events)
 
@@ -809,34 +833,75 @@ class OspDeviceBackend:
             "body_text_len": data.get("bodyTextLen"), "interactive_elements": data.get("interactiveElements"),
             "inflight_count": data.get("inflightCount"),
             "fresh_inflight_count": data.get("freshInflightCount"),
+            "pending_images": data.get("pendingImages"),
         }
 
-    async def wait_post_action_network(self, since_mono: float, *, max_wait_s: float = 5.5) -> DeviceFrame | None:
+    async def wait_post_action_network(self, since_mono: float, *, max_wait_s: float = 5.5, image_max_wait_s: float = 8.0) -> DeviceFrame | None:
         if self.platform != "web" or self.web_toolkit is None:
             return None
         since_ms = int((time.time() - max(0.0, time.monotonic() - since_mono)) * 1000) - 50
 
-        async def _inflight() -> int:
+        async def _probe() -> tuple[int, int]:
             with contextlib.suppress(Exception):
                 diag = await self.diagnose_page_health(timeout=1.5, since_ms=since_ms)
-                if isinstance(diag, dict) and diag.get("fresh_inflight_count") is not None:
-                    return max(0, int(diag["fresh_inflight_count"]))
-            return 0
+                if isinstance(diag, dict):
+                    fi = max(0, int(diag.get("fresh_inflight_count") or 0))
+                    pi = max(0, int(diag.get("pending_images") or 0))
+                    return fi, pi
+            return 0, 0
 
-        count = await _inflight()
-        if count == 0 and (time.monotonic() - since_mono) < 0.45:
+        fi, pi = await _probe()
+        if fi == 0 and pi == 0 and (time.monotonic() - since_mono) < 0.45:
             await asyncio.sleep(0.06)
-            count = await _inflight()
-        if count == 0:
+            fi, pi = await _probe()
+        if fi == 0 and pi == 0:
             return self.get_latest_frame()
-        deadline = time.monotonic() + max(0.2, float(max_wait_s))
-        while count > 0 and time.monotonic() < deadline:
+        t0 = time.monotonic()
+        api_dl, img_dl = t0 + max(0.2, float(max_wait_s)), t0 + max(float(max_wait_s), float(image_max_wait_s))
+        while (fi > 0 or pi > 0) and time.monotonic() < (img_dl if pi > 0 else api_dl):
             await asyncio.sleep(0.15)
-            count = await _inflight()
+            fi, pi = await _probe()
         await asyncio.sleep(0.24)
         with contextlib.suppress(Exception):
             return await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
         return self.get_latest_frame()
+
+    async def wait_initial_ready(self, timeout_s: float = 12.0, quiet_s: float = 0.8, max_inflight: int = 2, blank_idle_bailout_s: float = 5.0) -> None:
+        if self.platform != "web" or self.web_toolkit is None:
+            return
+        dl, quiet_since, blank_since, last_sig = time.monotonic() + timeout_s, None, None, None
+        await asyncio.sleep(0.4)
+        while time.monotonic() < dl:
+            diag = None
+            with contextlib.suppress(Exception):
+                diag = await self.diagnose_page_health(timeout=2.0)
+            if not isinstance(diag, dict):
+                await asyncio.sleep(0.25)
+                continue
+            ready = str(diag.get("ready_state") or "")
+            tlen = int(diag.get("body_text_len") or 0)
+            links = int(diag.get("interactive_elements") or 0)
+            inflight = int(diag.get("inflight_count") or 0)
+            now = time.monotonic()
+            sig = (tlen, links, int(diag.get("totalResponses") or 0))
+            loaded = ready == "complete" and (tlen >= 40 or links >= 3)
+            if loaded and inflight <= max_inflight:
+                blank_since = None
+                if last_sig != sig or quiet_since is None:
+                    last_sig, quiet_since = sig, now
+                elif (now - quiet_since) >= quiet_s:
+                    await asyncio.sleep(0.2)
+                    return
+            else:
+                quiet_since = None
+                if ready == "complete" and inflight == 0 and last_sig == sig:
+                    blank_since = now if blank_since is None else blank_since
+                    if (now - blank_since) >= blank_idle_bailout_s:
+                        return
+                else:
+                    blank_since = None
+                last_sig = sig
+            await asyncio.sleep(0.25)
 
     async def apply_web_fixtures(
         self,
@@ -853,7 +918,7 @@ class OspDeviceBackend:
         from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
 
         self.web_toolkit = toolkit
-        return await apply_osp_web_fixtures(
+        applied = await apply_osp_web_fixtures(
             toolkit,
             device=self,
             default_url=default_url,
@@ -864,6 +929,9 @@ class OspDeviceBackend:
             navigate_url=navigate_url,
             viewport=viewport,
         )
+        if self.platform == "web" and getattr(applied, "navigated_url", ""):
+            await self.wait_initial_ready()
+        return applied
 
     async def start_recording(self, output_path: str) -> bool:
         del output_path

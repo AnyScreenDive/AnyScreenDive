@@ -473,6 +473,7 @@ export function formatSkydiveResultSummary(
       const stage = asRec(raw);
       return { stageIndex: stage?.stageIndex, outcome: stage?.outcome, name: cap(stage?.name, 60, "stage.name") };
     }) } : {}),
+    ...(Array.isArray(boundedPayload.reviewStages) && boundedPayload.reviewStages.length > 0 ? { reviewStages: boundedPayload.reviewStages.slice(0, 4) } : {}),
     ...(Array.isArray(boundedPayload.forensics) && boundedPayload.forensics.length > 0 ? { forensics: boundedPayload.forensics } : {}),
     ...(cappedLedger?.length ? { ledger: cappedLedger } : {}),
   };

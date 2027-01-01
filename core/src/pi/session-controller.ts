@@ -610,6 +610,14 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       : [];
     const allCustomTools: HostToolDefinition[] = [...hostTools, ...pluginTools, ...extraTools];
     const allowedEnvKeys = this.opts.allowedDeviceEnvKeys ?? DEFAULT_ALLOWED_DEVICE_ENV_KEYS;
+    const extBashEnv = this.opts.piExtension?.resolveBashEnv
+      ? await this.opts.piExtension.resolveBashEnv({
+          sessionId: this.sessionId,
+          pluginId: this.pluginId,
+          deviceId: this.deviceId,
+          platform: this.platform,
+        })
+      : null;
     const isolatedEnv = () => buildIsolatedBashSpawnEnv(
       this.opts.hostEnv ?? {},
       {
@@ -619,6 +627,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         ...(this.binding.deviceEnv ?? {}),
       },
       allowedEnvKeys,
+      extBashEnv,
     );
 
     const bashCwd = this.opts.bashCwd ?? path.join(this.opts.cwd, "scratch");
@@ -702,6 +711,14 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       },
     };
 
+    const agentsFiles = this.opts.piExtension?.loadAgentsFiles
+      ? await this.opts.piExtension.loadAgentsFiles({
+          sessionId: this.sessionId,
+          pluginId: this.pluginId,
+          deviceId: this.deviceId,
+          platform: this.platform,
+        })
+      : null;
     const agentDir = path.join(this.sessionDir, "_agent");
     await mkdir(agentDir, { recursive: true });
     const resourceLoader = new runtime.DefaultResourceLoader({
@@ -712,6 +729,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       noThemes: true,
       noContextFiles: true,
       noExtensions: true,
+      ...(agentsFiles?.length ? { agentsFilesOverride: () => ({ agentsFiles: [...agentsFiles] }) } : {}),
       skillsOverride: () => ({ skills: loadedSkills, diagnostics: [] }),
       systemPromptOverride: () => systemPrompt,
       extensionFactories: [hostHooksExt.factory],

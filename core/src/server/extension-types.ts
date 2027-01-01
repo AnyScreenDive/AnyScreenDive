@@ -96,6 +96,12 @@ export interface CorePiExtensionHooks {
     Promise<Record<string, unknown> | null | undefined>;
   filterPluginTools?(ctx: HostToolsContext, toolName: string): boolean;
   filterSessionSkill?(skillName: string, ctx: { pluginId: PluginId; platform: string; source: "plugin" | "user" }): boolean;
+  resolveBashEnv?(ctx: { sessionId: string; pluginId: PluginId; deviceId: DeviceId; platform: string }):
+    Promise<Readonly<Record<string, string | undefined>> | null | undefined> | Readonly<Record<string, string | undefined>> | null | undefined;
+  loadAgentsFiles?(ctx: { sessionId: string; pluginId: PluginId; deviceId: DeviceId; platform: string }):
+    Promise<readonly { path: string; content: string }[] | null | undefined> | readonly { path: string; content: string }[] | null | undefined;
+  validateHostToolCall?(toolName: string, params: Readonly<Record<string, unknown>>, ctx: HostToolsContext):
+    { ok: true } | { ok: false; code: string; error: string } | null | undefined;
   readonly outputTrimPolicy?: PiOutputTrimPolicy;
 }
 
@@ -191,6 +197,9 @@ export interface CoreExtensionHooks {
   resolveDeviceAlias?(
     alias: string,
   ): Promise<ResolvedDeviceAlias | null | undefined> | ResolvedDeviceAlias | null | undefined;
+  resolveMentionContext?():
+    Promise<{ mentionSources?: Record<string, unknown> | null; goldenCases?: readonly unknown[] } | null | undefined>
+    | { mentionSources?: Record<string, unknown> | null; goldenCases?: readonly unknown[] } | null | undefined;
   readonly piExtension?: CorePiExtensionHooks;
   readonly skydiveExtension?: CoreSkydiveExtensionHooks;
   readonly wsExtension?: CoreWsExtensionHooks;

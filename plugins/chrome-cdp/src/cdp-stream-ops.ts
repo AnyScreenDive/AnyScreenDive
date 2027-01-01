@@ -200,6 +200,7 @@ export async function dispatchSessionInputBatch(opts: {
       generation: initialGen,
     });
   }
+  let lastScrollFeedback: { readonly moved: boolean; readonly feedback: string } | undefined;
   for (const event of opts.events) {
     const curGen = opts.getGeneration();
     if (opts.signal?.aborted) {
@@ -219,11 +220,13 @@ export async function dispatchSessionInputBatch(opts: {
       });
     }
     const { width, height } = opts.getViewport();
+    let scrollFeedbackInfo: { readonly moved: boolean; readonly feedback: string } | undefined;
     const applied = await executeMappedCdpInput(
       opts.client,
       mapDeviceInputToCdp(event, width, height),
       opts.signal,
       opts.onResize,
+      (info) => { scrollFeedbackInfo = info; },
     );
     if (applied) {
       const nextGen = opts.getGeneration();
@@ -232,8 +235,13 @@ export async function dispatchSessionInputBatch(opts: {
       }
       opts.onInputApplied();
     }
+    if (scrollFeedbackInfo) lastScrollFeedback = scrollFeedbackInfo;
   }
-  return { ok: true, generation: parseGenerationId(opts.getGeneration()) };
+  return {
+    ok: true,
+    generation: parseGenerationId(opts.getGeneration()),
+    ...(lastScrollFeedback ? { scrollFeedback: lastScrollFeedback.feedback, scrollMoved: lastScrollFeedback.moved } : {}),
+  } as DeviceInputResponse;
 }
 
 export async function navigateSessionTarget(opts: {

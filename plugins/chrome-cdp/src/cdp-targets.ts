@@ -196,6 +196,7 @@ export function buildPageDiagnosticsPayload(
     interactiveElements: info.links,
     ...(info.viewport ? { viewport: info.viewport } : {}),
     ...(typeof info.hasFocus === "boolean" ? { hasFocus: info.hasFocus } : {}),
+    ...(typeof info.pendingImages === "number" ? { pendingImages: info.pendingImages } : {}),
     inflightCount: inflight.length,
     ...(typeof sinceMs === "number" && Number.isFinite(sinceMs) ? { freshInflightCount: network.getFreshInflightCount(sinceMs) } : {}),
     inflightSample: inflight.slice(0, 5),
@@ -569,6 +570,7 @@ export async function executeMappedCdpInput(
   cmds: ReturnType<typeof import("./input-map.ts").mapDeviceInputToCdp>,
   signal?: AbortSignal,
   onResize?: (width: number, height: number) => Promise<void>,
+  onScrollFeedback?: (info: { readonly moved: boolean; readonly feedback: string }) => void,
 ): Promise<boolean> {
   let dispatched = false;
   for (const cmd of cmds) {
@@ -579,6 +581,10 @@ export async function executeMappedCdpInput(
         const dy = typeof cmd.params.deltaY === "number" ? cmd.params.deltaY : 0;
         const x = typeof cmd.params.x === "number" ? cmd.params.x : 0;
         const y = typeof cmd.params.y === "number" ? cmd.params.y : 0;
+        const snapExpr = onScrollFeedback ? (await import("./dom-helpers.ts")).buildScrollSnapshotJs(x, y) : "";
+        const before = snapExpr
+          ? (((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollBefore").catch(() => null))?.result?.value ?? []) as import("./dom-helpers.ts").ScrollContainerSnapshot[])
+          : [];
         try {
           await withCdpTimeout(
             client.Input.dispatchMouseEvent(cmd.params as never),
@@ -591,6 +597,12 @@ export async function executeMappedCdpInput(
           }
           const expr = `(()=>{let el=document.elementFromPoint(${x.toFixed(1)},${y.toFixed(1)});while(el&&el!==document.body&&el!==document.documentElement){const cs=getComputedStyle(el);const sy=(cs.overflowY==='auto'||cs.overflowY==='scroll')&&el.scrollHeight>el.clientHeight;const sx=(cs.overflowX==='auto'||cs.overflowX==='scroll')&&el.scrollWidth>el.clientWidth;if(sy||sx){el.scrollBy(${dx},${dy});return true;}el=el.parentElement;}window.scrollBy(${dx},${dy});return true;})()`;
           await withCdpTimeout(client.Runtime.evaluate({ expression: expr, returnByValue: true }), 1_500, "Runtime.scrollFallback");
+        }
+        if (onScrollFeedback && snapExpr) {
+          const after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfter").catch(() => null))?.result?.value ?? []) as import("./dom-helpers.ts").ScrollContainerSnapshot[];
+          if (Array.isArray(before) && Array.isArray(after) && (before.length || after.length)) {
+            onScrollFeedback((await import("./dom-helpers.ts")).formatScrollFeedback(before, after, x, y, dx, dy));
+          }
         }
       } else {
         await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);

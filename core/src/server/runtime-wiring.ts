@@ -351,6 +351,9 @@ export class CoreRuntime implements AsyncDisposable {
     const skydive = resolveSkydiveModelConfig(settings);
     const platform = controller?.platform ?? projection?.platform ?? device?.platform ?? latest?.platform;
     const deviceKind = classifySessionDeviceKind(platform, pluginId ?? projection?.pluginId);
+    const mentionCtx = this.opts.extHooks?.resolveMentionContext
+      ? await this.opts.extHooks.resolveMentionContext()
+      : null;
     return {
       type: "snapshot",
       pluginId: pluginId ?? projection?.pluginId,
@@ -382,8 +385,8 @@ export class CoreRuntime implements AsyncDisposable {
         pendingQuestion: controller ? controller.pendingQuestion : projection?.pendingQuestion ?? null,
         followUpQueue: projection?.followUpQueue ?? [],
         contextWindowState: projection?.contextWindowState ?? null,
-        mentionSources: null,
-        goldenCases: [],
+        mentionSources: mentionCtx?.mentionSources ?? null,
+        goldenCases: mentionCtx?.goldenCases ?? [],
       },
     };
   }

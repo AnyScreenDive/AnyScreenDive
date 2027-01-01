@@ -33,6 +33,7 @@ import {
 import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import { renderChatMarkdown } from "../skydive/markdown-export.ts";
+import { resolveMentionPrompt } from "../skydive/mention-resolver.ts";
 import { runSkydiveCase, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import { formatLoopbackHost } from "../shared/utils.ts";
 import { createChatSessionRouting, getDeviceStreamDimensions, resolveDevicePlatform } from "./chat-session-routing.ts";
@@ -563,9 +564,19 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         controller.on("event", onEvent);
         publishUpdate();
 
+        const mentionCtx = turnPrompt.includes("@") && deps.extHooks?.resolveMentionContext
+          ? await Promise.resolve(deps.extHooks.resolveMentionContext()).catch(() => null)
+          : null;
+        const resolvedTurnPrompt = mentionCtx?.mentionSources
+          ? await resolveMentionPrompt({
+              prompt: turnPrompt,
+              sources: mentionCtx.mentionSources as unknown as Parameters<typeof resolveMentionPrompt>[0]["sources"],
+              runsRoot: deps.paths.runsDir,
+            }).catch(() => turnPrompt)
+          : turnPrompt;
         const turnPromise = controller.enqueueTurn({
           turnId: taskId,
-          prompt: turnPrompt,
+          prompt: resolvedTurnPrompt,
           interactionMode: "non_interactive",
           ...(skydiveFixtures ? { skydiveFixtures } : {}),
         });

@@ -553,6 +553,7 @@ export function buildIsolatedBashSpawnEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   deviceEnv: Readonly<Record<string, string | undefined>>,
   allowedKeys: readonly string[],
+  extraEnv?: Readonly<Record<string, string | undefined>> | null,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const key of ["PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "COMSPEC", "SHELL"]) {
@@ -562,6 +563,24 @@ export function buildIsolatedBashSpawnEnv(
   const allowSet = new Set(allowedKeys);
   for (const [key, val] of Object.entries(deviceEnv)) {
     if (allowSet.has(key) && !STRIPPED_BASH_ENV_KEYS.has(key) && typeof val === "string") out[key] = val;
+  }
+  if (extraEnv) {
+    let pathPrefix = "";
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (STRIPPED_BASH_ENV_KEYS.has(key) || typeof val !== "string" || val.length === 0) continue;
+      if (key === "PATH_PREFIX") { pathPrefix = val; continue; }
+      out[key] = val;
+    }
+    if (out.SKYDIVE_PYTHON) {
+      out.PYTHONDONTWRITEBYTECODE = "1";
+      out.PYTHONNOUSERSITE = "1";
+      out.PYTHONUTF8 = "1";
+    }
+    if (pathPrefix) {
+      const merged = [...new Set([...pathPrefix.split(path.delimiter), ...(out.PATH ?? out.Path ?? "").split(path.delimiter)].map((s) => s.trim()).filter(Boolean))].join(path.delimiter);
+      out.PATH = merged;
+      if (out.Path !== undefined) out.Path = merged;
+    }
   }
   return out;
 }
