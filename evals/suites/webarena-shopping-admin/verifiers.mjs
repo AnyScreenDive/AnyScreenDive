@@ -18,7 +18,7 @@ export function isWriteRequest(req) {
   const method = String(req?.method || "GET").toUpperCase();
   return method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && /^https?:\/\//i.test(String(req?.url || ""));
 }
-function extractJsonFromText(text) {
+export function extractJsonFromText(text) {
   if (typeof text !== "string" || !text.trim()) return null;
   const tryParse = (value) => {
     try { const parsed = JSON.parse(value); return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null; }

@@ -108,7 +108,21 @@ function buildSummary(aggregate, records, meta) {
   lines.push(`- Preset: \`${escapeCell(meta.preset ?? "-")}\``);
   if (meta.startedAt) lines.push(`- Started: ${escapeCell(meta.startedAt)}`);
   if (meta.finishedAt) lines.push(`- Finished: ${escapeCell(meta.finishedAt)}`);
-  lines.push(`- Tasks: ${aggregate.totalTasks ?? records.length} (passed ${aggregate.passedTasks ?? 0})`, "");
+  lines.push(`- Tasks: ${aggregate.totalTasks ?? records.length} (passed ${aggregate.passedTasks ?? 0})`);
+  const telemetryWarned = records.filter(
+    (record) =>
+      record.telemetryAvailable === false ||
+      record.sessionAvailable === false ||
+      (Array.isArray(record.telemetryWarnings) && record.telemetryWarnings.length > 0),
+  );
+  if (telemetryWarned.length > 0) {
+    lines.push(
+      `- Telemetry warnings: ${telemetryWarned.length} task(s): ${telemetryWarned
+        .map((record) => record.taskId)
+        .join(", ")}`,
+    );
+  }
+  lines.push("");
 
   lines.push("## Official Track (SR)", "");
   lines.push(
@@ -207,6 +221,10 @@ function compactTaskRow(record) {
     totalSteps: tel.totalSteps ?? 0,
     sessionId: record.sessionId ?? null,
     runId: record.runId ?? null,
+    runIds: Array.isArray(record.runIds) ? record.runIds : [],
+    sessionAvailable: record.sessionAvailable ?? null,
+    telemetryAvailable: record.telemetryAvailable ?? null,
+    telemetryWarnings: Array.isArray(record.telemetryWarnings) ? record.telemetryWarnings : [],
     exitCode: record.exitCode ?? null,
     outcome: record.outcome ?? null,
     deviceBusyHit: Boolean(record.deviceBusyHit),

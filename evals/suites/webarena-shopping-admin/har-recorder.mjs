@@ -67,12 +67,43 @@ function headerValue(headers, wanted) {
   return "";
 }
 
-function toHarHeaders(headers) {
+function normalizeHeaderEntries(headers) {
   const out = [];
-  if (!headers || typeof headers !== "object") return out;
-  for (const [name, value] of Object.entries(headers)) {
-    if (!name || name.startsWith(":") || value === undefined || value === null) continue;
-    out.push({ name, value: Array.isArray(value) ? value.join(", ") : String(value) });
+  if (!headers) return out;
+  if (Array.isArray(headers)) {
+    for (const item of headers) {
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.name ?? item.key ?? "");
+      if (!name || name.startsWith(":") || item.value === undefined || item.value === null) continue;
+      out.push({ name, value: Array.isArray(item.value) ? item.value.join(", ") : String(item.value) });
+    }
+    return out;
+  }
+  if (typeof headers === "object") {
+    for (const [name, value] of Object.entries(headers)) {
+      if (!name || name.startsWith(":") || value === undefined || value === null) continue;
+      out.push({ name, value: Array.isArray(value) ? value.join(", ") : String(value) });
+    }
+  }
+  return out;
+}
+
+function toHarHeaders(headers) {
+  return normalizeHeaderEntries(headers);
+}
+
+function mergeHarHeaders(base, extra) {
+  const out = normalizeHeaderEntries(base);
+  const index = new Map(out.map((header, i) => [header.name.toLowerCase(), i]));
+  for (const header of normalizeHeaderEntries(extra)) {
+    const key = header.name.toLowerCase();
+    if (index.has(key)) {
+      const i = index.get(key);
+      out[i] = { name: out[i].name, value: header.value };
+    } else {
+      index.set(key, out.length);
+      out.push(header);
+    }
   }
   return out;
 }
@@ -154,6 +185,8 @@ export async function startHarRecording({
 
   const records = [];
   const byRequestId = new Map();
+  const pendingRequestExtra = new Map();
+  const pendingResponseExtra = new Map();
   const pendingCommands = new Map();
   const state = {
     stopped: false,
@@ -214,6 +247,23 @@ export async function startHarRecording({
     }
   }
 
+  function applyPendingResponseExtra(rec, requestId) {
+    if (!rec) return;
+    const pending = pendingResponseExtra.get(requestId);
+    if (!pending) return;
+    pendingResponseExtra.delete(requestId);
+    if (pending.headers) applyResponseExtra(rec, { headers: pending.headers, statusCode: pending.statusCode });
+  }
+
+  function applyResponseExtra(rec, extra) {
+    if (!rec || !extra) return;
+    if (extra.headers) {
+      rec.responseExtraHeaders = mergeHarHeaders(rec.responseExtraHeaders ?? [], extra.headers);
+    }
+    rec.responseHeaders = mergeHarHeaders(rec.responseBaseHeaders ?? [], rec.responseExtraHeaders ?? []);
+    if (extra.statusCode && !rec.status) rec.status = extra.statusCode;
+  }
+
   function handleRequestWillBeSent(params) {
     const req = params?.request;
     const requestId = params?.requestId;
@@ -235,7 +285,12 @@ export async function startHarRecording({
       byRequestId.delete(requestId);
       return;
     }
-    const headers = toHarHeaders(req.headers);
+    let headers = toHarHeaders(req.headers);
+    const pendingExtra = pendingRequestExtra.get(requestId);
+    if (pendingExtra) {
+      headers = mergeHarHeaders(headers, pendingExtra);
+      pendingRequestExtra.delete(requestId);
+    }
     const mimeType =
       headerValue(req.headers, "content-type") ||
       (req.postDataEntries ? "application/x-www-form-urlencoded" : "application/octet-stream");
@@ -249,6 +304,9 @@ export async function startHarRecording({
       url,
       method: String(req.method || "GET").toUpperCase(),
       headers,
+      responseHeaders: [],
+      responseBaseHeaders: [],
+      responseExtraHeaders: [],
       postData,
       postDataMimeType: mimeType,
       resourceType: String(params.type || params.initiator?.type || ""),
@@ -262,6 +320,7 @@ export async function startHarRecording({
       finished: false,
       postDataPromise: null,
     };
+    applyPendingResponseExtra(rec, requestId);
     if (!postData && req.hasPostData) {
       rec.postDataPromise = sendCommand("Network.getRequestPostData", { requestId })
         .then((result) => {
@@ -283,11 +342,20 @@ export async function startHarRecording({
     if (!rec) {
       const url = typeof response.url === "string" ? response.url : "";
       if (!/^https?:\/\//i.test(url)) return;
+      let headers = [];
+      const pendingRequest = pendingRequestExtra.get(requestId);
+      if (pendingRequest) {
+        headers = mergeHarHeaders(headers, pendingRequest);
+        pendingRequestExtra.delete(requestId);
+      }
       rec = {
         requestId,
         url,
         method: "GET",
-        headers: [],
+        headers,
+        responseHeaders: [],
+        responseBaseHeaders: [],
+        responseExtraHeaders: [],
         postData: null,
         postDataMimeType: "application/octet-stream",
         resourceType: String(params.type || ""),
@@ -304,6 +372,9 @@ export async function startHarRecording({
       pushRecord(rec);
       byRequestId.set(requestId, rec);
     }
+    rec.responseBaseHeaders = mergeHarHeaders(rec.responseBaseHeaders ?? [], response.headers);
+    applyPendingResponseExtra(rec, requestId);
+    rec.responseHeaders = mergeHarHeaders(rec.responseBaseHeaders, rec.responseExtraHeaders ?? []);
     rec.status = Number(response.status) || 0;
     rec.statusText = String(response.statusText ?? "");
     rec.responseUrl = typeof response.url === "string" ? response.url : rec.url;
@@ -312,11 +383,44 @@ export async function startHarRecording({
     rec.finished = true;
   }
 
+  function handleRequestWillBeSentExtraInfo(params) {
+    const requestId = params?.requestId;
+    if (!requestId) return;
+    const rec = byRequestId.get(requestId);
+    if (rec) {
+      rec.headers = mergeHarHeaders(rec.headers, params?.headers);
+      return;
+    }
+    pendingRequestExtra.set(requestId, mergeHarHeaders(pendingRequestExtra.get(requestId), params?.headers));
+  }
+
+  function handleResponseReceivedExtraInfo(params) {
+    const requestId = params?.requestId;
+    if (!requestId) return;
+    const extra = {
+      headers: toHarHeaders(params?.headers),
+      statusCode: Number(params?.statusCode) || 0,
+    };
+    const rec = byRequestId.get(requestId);
+    if (rec) {
+      applyResponseExtra(rec, extra);
+      return;
+    }
+    const pending = pendingResponseExtra.get(requestId) ?? { headers: [], statusCode: 0 };
+    pending.headers = mergeHarHeaders(pending.headers, extra.headers);
+    if (extra.statusCode) pending.statusCode = extra.statusCode;
+    pendingResponseExtra.set(requestId, pending);
+  }
+
   function handleEvent(msg) {
     if (msg.method === "Network.requestWillBeSent") {
       handleRequestWillBeSent(msg.params);
+    } else if (msg.method === "Network.requestWillBeSentExtraInfo") {
+      handleRequestWillBeSentExtraInfo(msg.params);
     } else if (msg.method === "Network.responseReceived") {
       handleResponseReceived(msg.params);
+    } else if (msg.method === "Network.responseReceivedExtraInfo") {
+      handleResponseReceivedExtraInfo(msg.params);
     } else if (msg.method === "Network.loadingFailed") {
       const rec = byRequestId.get(msg.params?.requestId);
       if (rec) finalizeRecord(rec, rec.status || 0, { failedText: msg.params?.errorText ?? "" });
@@ -409,6 +513,7 @@ export async function startHarRecording({
         method: r.method,
         status: r.status,
         headers: r.headers.map((h) => ({ ...h })),
+        responseHeaders: (r.responseHeaders ?? []).map((h) => ({ ...h })),
         postData: r.postData,
         postDataMimeType: r.postDataMimeType,
         resourceType: r.resourceType,
@@ -450,7 +555,7 @@ export async function startHarRecording({
             statusText: r.statusText || "",
             httpVersion: "HTTP/1.1",
             cookies: [],
-            headers: [],
+            headers: (r.responseHeaders ?? []).map((h) => ({ ...h })),
             content: { size: 0, mimeType: r.responseMimeType || "" },
             redirectURL: "",
             headersSize: -1,

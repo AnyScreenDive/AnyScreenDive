@@ -213,6 +213,10 @@ export interface CliExecutionResult {
   stdoutJson: Record<string, unknown> | null;
   sessionJson: Record<string, unknown> | null;
   sessionError: string | null;
+  sessionAvailable?: boolean;
+  sessionSource?: string | null;
+  sessionStdoutBytes?: number;
+  sessionParseError?: string | null;
   deviceBusyHit: boolean;
   needsInputUnresolved: boolean;
   preConsentZeroMutationVerified: boolean | null;
@@ -267,6 +271,11 @@ export interface Telemetry {
   runDir: string | null;
   sessionId: string | null;
   sessionAvailable: boolean;
+  sessionSource?: string | null;
+  telemetryAvailable?: boolean;
+  telemetryError?: string | null;
+  sessionError?: string | null;
+  interruptedRunIds?: string[];
   viewport?: Record<string, unknown>;
   viewportFocus?: Record<string, unknown>;
   viewportFocusVerified?: boolean;
@@ -289,8 +298,10 @@ export interface Telemetry {
   skydiveTokens: number;
   tickDurationsMs: number[];
   nonDelayedStepLatenciesMs: number[];
+  navigationStepLatenciesMs?: number[];
   slowStepCount: number;
   hasValidFrames: boolean;
+  hasAnyValidFrames?: boolean;
   validFrameCount: number;
   hasValidRecording: boolean;
   recordingBytes: number;
@@ -307,6 +318,9 @@ export function collectTelemetry(input: {
   sessionJson?: unknown;
   dataDir?: string;
   runId?: string | null;
+  sessionError?: string | null;
+  sessionId?: string | null;
+  sessionSource?: string | null;
   execResult?: Partial<CliExecutionResult> | null;
 }): Promise<Telemetry>;
 // ---------------------------------------------------------------------------

@@ -23,6 +23,15 @@ const flag = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 
 function main() {
   if (argv[0] === "sessions" && argv[1] === "show") {
     const sid = argv[2] ?? "unknown";
+    if (process.env.FAKE_CLI_LOG) fs.appendFileSync(process.env.FAKE_CLI_LOG, JSON.stringify(argv) + "\\n");
+    if (argv.includes("--no-media") && process.env.FAKE_CLI_NO_MEDIA_UNSUPPORTED === "1") {
+      process.stderr.write("Unknown option '--no-media'\\n");
+      return 2;
+    }
+    if (sid === "sess-truncated") {
+      process.stdout.write('{"session":{"sessionId":"sess-truncated","messages":[{"role":"assistant"');
+      return 0;
+    }
     process.stdout.write(JSON.stringify({ session: { sessionId: sid, messages: [{ role: "assistant", tokenUsage: { input: 10, output: 5, cached: 5 }, toolCalls: [] }] } }));
     return 0;
   }
@@ -42,6 +51,7 @@ function main() {
     if (scenario === "busy") return emit({ status: "failed", sessionId: "sess-busy", errorCode: "DEVICE_BUSY", error: "device busy", outcome: "fail" }, 1);
     if (scenario === "busy_stderr") { process.stderr.write("request failed: HTTP 409 device is busy\\n"); process.stdout.write(JSON.stringify({ status: "failed", sessionId: "sess-busy2" })); return 1; }
     if (scenario === "exit3") return emit({ status: "needs_input", sessionId: "sess-3", outcome: "needs_input", pendingQuestion: { id: "q1", prompt: "Proceed with write?" }, assistantText: "waiting for consent", taskId: "cli-task-3" }, 3);
+    if (scenario === "truncated") return emit({ status: "completed", sessionId: "sess-truncated", outcome: "pass", assistantText: "completed task" }, 0);
     return emit({ status: "completed", sessionId: "sess-0", runId: "run-0", taskId: "cli-task-0", outcome: "pass", assistantText: "completed task", nodeExtraCa: process.env.NODE_EXTRA_CA_CERTS ?? null }, 0);
   }
   console.error("unexpected args", argv);
@@ -685,6 +695,201 @@ test("har-recorder uses app-control caCertPath for HTTPS discovery and WSS CDP",
   assert.equal(snapshot[0].status, 200);
   const har = await recorder.stopAndBuildHar();
   assert.equal(har.log.entries.length, 1);
+});
+
+test("runCliTask requests sessions show --no-media and retries without flag on exit code 2", async (t) => {
+  const { cliEntry, dir } = await makeFakeCli(t);
+  const logPath = path.join(dir, "sessions-show.log");
+  const res = await runCliTask({ id: "t-no-media", prompt: "SCENARIO:exit0" }, {
+    target: TARGET,
+    cliEntry,
+    env: { FAKE_CLI_NO_MEDIA_UNSUPPORTED: "1", FAKE_CLI_LOG: logPath },
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.sessionJson.sessionId, "sess-0");
+  assert.equal(res.sessionError, null);
+  assert.equal(res.sessionSource, "cli");
+  const calls = (await fsp.readFile(logPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].includes("--no-media"));
+  assert.ok(!calls[1].includes("--no-media"));
+});
+
+test("runCliTask reports strict sessions show parse failure and recovers local ui.json fallback", async (t) => {
+  const { cliEntry, dir } = await makeFakeCli(t);
+  const dataDir = path.join(dir, "data");
+  const piDir = path.join(dataDir, "pi-sessions");
+  await fsp.mkdir(piDir, { recursive: true });
+  await fsp.writeFile(path.join(piDir, "sess-truncated.ui.json"), JSON.stringify({
+    sessionId: "sess-truncated",
+    messages: [{ role: "assistant", tokenUsage: { input: 10, output: 5, cached: 5 }, toolCalls: [] }],
+  }));
+  const withFallback = await runCliTask({ id: "t-trunc", prompt: "SCENARIO:truncated" }, { target: TARGET, cliEntry, dataDir });
+  assert.equal(withFallback.exitCode, 0);
+  assert.equal(withFallback.sessionId, "sess-truncated");
+  assert.ok(withFallback.sessionError.includes("JSON parse failed"));
+  assert.ok(withFallback.sessionError.includes("stdoutBytes="));
+  assert.ok(withFallback.sessionStdoutBytes > 0);
+  assert.ok(withFallback.sessionParseError);
+  assert.equal(withFallback.sessionSource, "ui-json-fallback");
+  assert.equal(withFallback.sessionJson.sessionId, "sess-truncated");
+
+  const withoutFallback = await runCliTask(
+    { id: "t-trunc", prompt: "SCENARIO:truncated" },
+    { target: TARGET, cliEntry, dataDir: path.join(dir, "empty-data") },
+  );
+  assert.equal(withoutFallback.sessionJson, null);
+  assert.ok(withoutFallback.sessionError.includes("JSON parse failed"));
+  assert.equal(withoutFallback.sessionSource, null);
+});
+
+test("har-recorder merges out-of-order ExtraInfo request and response headers into HAR", async (t) => {
+  const discoveryRequests = [];
+  const upgrades = [];
+  const pageUrl = "http://127.0.0.1:7780/admin/customer/index/";
+  const events = [
+    {
+      method: "Network.requestWillBeSentExtraInfo",
+      params: {
+        requestId: "r1",
+        headers: {
+          ":authority": "127.0.0.1:7780",
+          ":path": "/admin/customer/index/",
+          accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Sec-Fetch-Dest": "document",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-User": "?1",
+        },
+      },
+    },
+    {
+      method: "Network.requestWillBeSent",
+      params: {
+        requestId: "r1",
+        type: "Document",
+        request: {
+          url: pageUrl,
+          method: "GET",
+          headers: {
+            Accept: "*/*",
+            Referer: "http://127.0.0.1:7780/admin/admin/dashboard/",
+            "User-Agent": "UA",
+          },
+        },
+      },
+    },
+    {
+      method: "Network.responseReceivedExtraInfo",
+      params: {
+        requestId: "r1",
+        statusCode: 200,
+        headers: { ":status": "200", "content-type": "text/html; charset=UTF-8", "x-response-extra": "yes" },
+      },
+    },
+    {
+      method: "Network.responseReceived",
+      params: {
+        requestId: "r1",
+        type: "Document",
+        response: {
+          url: pageUrl,
+          status: 200,
+          statusText: "OK",
+          mimeType: "text/html",
+          headers: { "content-type": "text/html", "x-response-base": "base" },
+        },
+      },
+    },
+    {
+      method: "Network.requestWillBeSent",
+      params: {
+        requestId: "r2",
+        type: "XHR",
+        request: {
+          url: "http://127.0.0.1:7780/admin/mui/index/render/?namespace=customer_listing",
+          method: "GET",
+          headers: { Accept: "text/plain", "X-Trace-Id": "trace-xhr" },
+        },
+      },
+    },
+    {
+      method: "Network.requestWillBeSentExtraInfo",
+      params: {
+        requestId: "r2",
+        headers: {
+          ":method": "GET",
+          Accept: "application/json",
+          "Sec-Fetch-Dest": "empty",
+          "Sec-Fetch-Mode": "cors",
+        },
+      },
+    },
+    {
+      method: "Network.responseReceived",
+      params: {
+        requestId: "r2",
+        type: "XHR",
+        response: {
+          url: "http://127.0.0.1:7780/admin/mui/index/render/?namespace=customer_listing",
+          status: 200,
+          statusText: "OK",
+          mimeType: "application/json",
+          headers: { "content-type": "application/json" },
+        },
+      },
+    },
+    {
+      method: "Network.responseReceivedExtraInfo",
+      params: {
+        requestId: "r2",
+        statusCode: 200,
+        headers: { "x-after": "late", ":status": "200" },
+      },
+    },
+  ];
+  const port = await startHarCdpServer(t, { pageUrl, discoveryRequests, upgrades, events });
+  const recorder = await startHarRecording({
+    coreUrl: `http://127.0.0.1:${port}`,
+    token: "har-token",
+    target: { pluginId: "chrome-cdp", deviceId: "dev-1" },
+  });
+  await waitFor(() => {
+    const snap = recorder.getCapturedRequests();
+    const r1 = snap.find((r) => r.requestId === "r1");
+    const r2 = snap.find((r) => r.requestId === "r2");
+    return snap.length === 2 && r1?.status === 200 && r2?.status === 200 &&
+      r1.responseHeaders?.some((h) => h.name.toLowerCase() === "x-response-extra") &&
+      r2.responseHeaders?.some((h) => h.name.toLowerCase() === "x-after");
+  });
+  const har = await recorder.stopAndBuildHar();
+  const navEntry = har.log.entries.find((entry) => entry.request.url === pageUrl);
+  assert.ok(navEntry);
+  const navHeaders = new Map(navEntry.request.headers.map((h) => [h.name.toLowerCase(), h.value]));
+  assert.equal(navHeaders.get("accept"), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+  assert.equal(navHeaders.get("sec-fetch-dest"), "document");
+  assert.equal(navHeaders.get("sec-fetch-mode"), "navigate");
+  assert.equal(navHeaders.get("sec-fetch-user"), "?1");
+  assert.equal(navHeaders.get("referer"), "http://127.0.0.1:7780/admin/admin/dashboard/");
+  assert.equal(navHeaders.get("user-agent"), "UA");
+  assert.equal(navEntry.request.headers.filter((h) => h.name.toLowerCase() === "accept").length, 1);
+  assert.ok(navEntry.request.headers.every((h) => !h.name.startsWith(":")));
+  const navResponseHeaders = new Map(navEntry.response.headers.map((h) => [h.name.toLowerCase(), h.value]));
+  assert.equal(navResponseHeaders.get("content-type"), "text/html; charset=UTF-8");
+  assert.equal(navResponseHeaders.get("x-response-extra"), "yes");
+  assert.equal(navResponseHeaders.get("x-response-base"), "base");
+  assert.ok(navEntry.response.headers.every((h) => !h.name.startsWith(":")));
+
+  const xhrEntry = har.log.entries.find((entry) => entry.request.url.includes("namespace=customer_listing"));
+  assert.ok(xhrEntry);
+  const xhrHeaders = new Map(xhrEntry.request.headers.map((h) => [h.name.toLowerCase(), h.value]));
+  assert.equal(xhrHeaders.get("accept"), "application/json");
+  assert.equal(xhrHeaders.get("sec-fetch-dest"), "empty");
+  assert.equal(xhrHeaders.get("sec-fetch-mode"), "cors");
+  assert.equal(xhrHeaders.get("x-trace-id"), "trace-xhr");
+  assert.ok(xhrEntry.request.headers.every((h) => !h.name.startsWith(":")));
+  const xhrResponseHeaders = new Map(xhrEntry.response.headers.map((h) => [h.name.toLowerCase(), h.value]));
+  assert.equal(xhrResponseHeaders.get("x-after"), "late");
+  assert.equal(xhrResponseHeaders.get("content-type"), "application/json");
 });
 
 test("evals/run.mjs exposes and accepts --retry-failed", async () => {

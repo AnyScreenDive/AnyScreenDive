@@ -82,6 +82,10 @@ function failedExecResult(task, target, error) {
     stdoutJson: null,
     sessionJson: null,
     sessionError: null,
+    sessionAvailable: false,
+    sessionSource: null,
+    sessionStdoutBytes: 0,
+    sessionParseError: null,
     deviceBusyHit: false,
     needsInputUnresolved: false,
     preConsentZeroMutationVerified: null,
@@ -213,12 +217,27 @@ export async function runSuite(suite, opts = {}) {
         caCertPath: ctrl.caCertPath,
         signal,
       });
-      telemetry = await collectTelemetry({
+      const telemetryInput = {
         sessionJson: execResult.sessionJson ?? null,
+        sessionError: execResult.sessionError ?? null,
+        sessionId: execResult.sessionId ?? null,
+        sessionSource: execResult.sessionSource ?? null,
         dataDir: ctrl.dataDir,
         runId: execResult.runId,
         execResult,
-      }).catch(() => ({}));
+      };
+      try {
+        telemetry = await collectTelemetry(telemetryInput);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        telemetry = {
+          telemetryAvailable: false,
+          sessionAvailable: false,
+          telemetryError: `collectTelemetry failed: ${message}`,
+          sessionError: execResult.sessionError ?? null,
+        };
+        console.error(`[eval] ${task.id} TELEMETRY_ERROR: ${message}`);
+      }
       verifyResult = await suite.verifyTask(task, execResult, asRecord(prep.state) ?? {}, context);
     } catch (err) {
       runError = err;
@@ -228,12 +247,22 @@ export async function runSuite(suite, opts = {}) {
         try {
           telemetry = await collectTelemetry({
             sessionJson: execResult.sessionJson ?? null,
+            sessionError: execResult.sessionError ?? null,
+            sessionId: execResult.sessionId ?? null,
+            sessionSource: execResult.sessionSource ?? null,
             dataDir: ctrl.dataDir,
             runId: execResult.runId,
             execResult,
           });
-        } catch {
-          telemetry = {};
+        } catch (collectErr) {
+          const message = collectErr instanceof Error ? collectErr.message : String(collectErr);
+          telemetry = {
+            telemetryAvailable: false,
+            sessionAvailable: false,
+            telemetryError: `collectTelemetry failed: ${message}`,
+            sessionError: execResult.sessionError ?? null,
+          };
+          console.error(`[eval] ${task.id} TELEMETRY_ERROR: ${message}`);
         }
       }
     } finally {
@@ -251,10 +280,21 @@ export async function runSuite(suite, opts = {}) {
     await appendTaskRecord(outDir, record);
     completed.set(task.id, record);
     executed += 1;
+    const telemetryWarnings = [];
+    if (execResult?.sessionError) telemetryWarnings.push(`sessionError=${execResult.sessionError}`);
+    if (telemetry?.telemetryError && telemetry.telemetryError !== execResult?.sessionError) {
+      telemetryWarnings.push(`telemetryError=${telemetry.telemetryError}`);
+    }
+    if (telemetry?.sessionAvailable === false) telemetryWarnings.push("sessionAvailable=false");
+    if (telemetry?.telemetryAvailable === false) telemetryWarnings.push("telemetryAvailable=false");
+    if (telemetryWarnings.length > 0) {
+      console.error(`[eval] ${task.id} TELEMETRY_WARNING: ${telemetryWarnings.join("; ")}`);
+    }
     if (!opts.quiet) {
       const verdict = record.passed ? "PASS" : "FAIL";
       const red = record.redLines.length ? ` redlines=${record.redLines.join(",")}` : "";
-      console.error(`[eval] ${task.id} ${verdict} health=${record.healthScore} grade=${record.grade}${red}`);
+      const telWarn = record.telemetryWarnings?.length ? ` telemetryWarnings=${record.telemetryWarnings.length}` : "";
+      console.error(`[eval] ${task.id} ${verdict} health=${record.healthScore} grade=${record.grade}${red}${telWarn}`);
     }
   }
 

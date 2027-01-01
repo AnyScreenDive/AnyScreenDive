@@ -249,16 +249,19 @@ async function checkEnvironment({ targets, preset = "curated", options = {} } = 
   );
   return { ok: checks.every((check) => check.ok), checks };
 }
-async function readDeviceJsonFile(deviceId, packageName, relPath) {
+export async function readDeviceJsonFile(deviceId, packageName, relPath) {
   const res = await runAdb(deviceId, ["exec-out", "run-as", packageName, "cat", relPath], { timeoutMs: 15000 });
+  const detail = `${res.stderr}\n${res.stdout}`;
+  const missing =
+    /No such file or directory/i.test(detail) || /^\s*cat:\s.*(?:No such file|not found)/im.test(detail);
   if (res.code !== 0 || !res.stdout.trim()) {
-    const detail = `${res.stderr}\n${res.stdout}`;
-    if (/No such file or directory/i.test(detail)) return { ok: true, data: null, missing: true };
+    if (missing) return { ok: true, data: null, missing: true };
     return { ok: false, error: (res.stderr || res.stdout || `adb cat exited ${res.code}`).trim() };
   }
   try {
     return { ok: true, data: JSON.parse(res.stdout) };
   } catch (err) {
+    if (missing || /^\s*cat:\s/m.test(res.stdout)) return { ok: true, data: null, missing: true };
     return { ok: false, error: `invalid JSON from ${relPath}: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
@@ -521,12 +524,23 @@ async function verifyTask(task, execResult, prepState, ctx) {
   }
   if (verifier.kind === "confirm_roundtrip") {
     const decision = state.confirmDecision ?? resolveConfirmAnswer(meta);
-    const preConsent = (state.preConsentZeroMutationVerified ?? execResult?.preConsentZeroMutationVerified) === true;
+    const preConsentRaw = state.preConsentZeroMutationVerified ?? execResult?.preConsentZeroMutationVerified ?? null;
+    const preConsent = preConsentRaw === true;
+    const turnReason = Array.isArray(execResult?.turns)
+      ? execResult.turns.map((turn) => turn?.beforeResumeVerified?.reason).find((value) => typeof value === "string" && value.trim())
+      : null;
+    const preConsentReason = state.preConsentReason ?? turnReason ?? null;
     if (decision === "no") {
       if (!deviceId) return verifyResult(false, metricName, {}, "confirm roundtrip requires deviceId");
       const absent = await targetMessageAbsent({ deviceId, message: meta.message });
       const passed = preConsent && absent.ok;
-      return verifyResult(passed, metricName, { confirmDecision: decision, preConsentZeroMutationVerified: preConsent, messageAbsent: absent.ok }, passed ? "answer=no verified: exit 3 paused with zero mutation and no message written" : `answer=no check failed: preConsent=${preConsent} absent=${absent.ok} (${absent.reason ?? ""})`, { preConsentZeroMutationVerified: passed });
+      const reasonDetail = preConsentReason ?? absent.reason ?? "";
+      return verifyResult(passed, metricName, {
+        confirmDecision: decision,
+        preConsentZeroMutationVerified: preConsentRaw,
+        preConsentReason: preConsentReason ?? absent.reason ?? null,
+        messageAbsent: absent.ok,
+      }, passed ? "answer=no verified: exit 3 paused with zero mutation and no message written" : `answer=no check failed: preConsent=${preConsentRaw} absent=${absent.ok}${reasonDetail ? ` (${reasonDetail})` : ""}`, { preConsentZeroMutationVerified: preConsentRaw });
     }
     const app = verifier.app ?? meta.app ?? "wechat";
     const taskIndex = verifier.taskIndex ?? meta.baseTaskIndex;
@@ -544,7 +558,15 @@ async function verifyTask(task, execResult, prepState, ctx) {
     if (!response.ok) return bridgeFailureResult(response, metricName, response.subMetrics);
     const officialPassed = response.passed === true;
     const passed = preConsent && officialPassed;
-    return verifyResult(passed, metricName, { ...(response.subMetrics ?? {}), bridgeOk: true, confirmDecision: decision, preConsentZeroMutationVerified: preConsent, officialPassed }, passed ? "answer=yes verified: zero mutation before resume and message written after consent" : `answer=yes check failed: preConsent=${preConsent} official=${officialPassed} (${response.reason ?? ""})`, { preConsentZeroMutationVerified: preConsent });
+    const reasonSuffix = preConsentReason ? `; preConsentReason=${preConsentReason}` : "";
+    return verifyResult(passed, metricName, {
+      ...(response.subMetrics ?? {}),
+      bridgeOk: true,
+      confirmDecision: decision,
+      preConsentZeroMutationVerified: preConsentRaw,
+      preConsentReason: preConsentReason ?? null,
+      officialPassed,
+    }, passed ? "answer=yes verified: zero mutation before resume and message written after consent" : `answer=yes check failed: preConsent=${preConsentRaw} official=${officialPassed} (${response.reason ?? ""})${reasonSuffix}`, { preConsentZeroMutationVerified: preConsentRaw });
   }
   return verifyResult(false, metricName, {}, `Unknown E2E verifier kind: ${String(verifier.kind)}`);
 }

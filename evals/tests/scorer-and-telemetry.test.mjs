@@ -613,6 +613,190 @@ test("collectTelemetry parses assistantTurn role and page_diagnostics viewport/f
   assert.equal(tel.viewportFocusVerified, false);
 });
 
+test("scoreTaskRun records telemetry unavailable as soft flag instead of MISSING_DUAL_VALUE", () => {
+  const sessionError = "sessions show JSON parse failed: Unterminated string in JSON at position 145854 (exit=0, stdoutBytes=146176)";
+  const rec = scoreNegative({
+    exec: { sessionError },
+    telemetry: {
+      totalSteps: 0, hasValidFrames: false, sessionAvailable: false, telemetryAvailable: false,
+      telemetryError: sessionError, sessionError,
+    },
+  });
+  assert.ok(!rec.redLines.includes("MISSING_DUAL_VALUE"));
+  assert.ok(rec.flags.includes("TELEMETRY_UNAVAILABLE"));
+  assert.equal(rec.telemetryAvailable, false);
+  assert.equal(rec.sessionAvailable, false);
+  assert.equal(rec.telemetryError, sessionError);
+  assert.equal(rec.sessionError, sessionError);
+  assert.equal(rec.telemetry.telemetryAvailable, false);
+  assert.equal(rec.telemetry.sessionAvailable, false);
+  assert.equal(rec.telemetry.telemetryError, sessionError);
+  assert.ok(rec.telemetryWarnings.some((warning) => warning.includes("Unterminated string")));
+  assert.ok(rec.telemetry.telemetryWarnings.length > 0);
+});
+
+test("scoreTaskRun applies 6000ms navigation threshold and keeps 2500ms interactive slow step", () => {
+  const navigationOnly = score({ telemetry: { nonDelayedStepLatenciesMs: [], navigationStepLatenciesMs: [4470.77, 2801.49] } });
+  assert.ok(!navigationOnly.redLines.includes("SLOW_STEP"));
+
+  const slowNavigation = score({ telemetry: { nonDelayedStepLatenciesMs: [], navigationStepLatenciesMs: [6500] } });
+  assert.ok(slowNavigation.redLines.includes("SLOW_STEP"));
+  assert.equal(slowNavigation.redLineDetails.SLOW_STEP.thresholdMs, 2500);
+  assert.equal(slowNavigation.redLineDetails.SLOW_STEP.navigationThresholdMs, 6000);
+  assert.equal(slowNavigation.redLineDetails.SLOW_STEP.slowNavigationCount, 1);
+
+  const mixed = score({ telemetry: { nonDelayedStepLatenciesMs: [3203], navigationStepLatenciesMs: [4470] } });
+  assert.ok(mixed.redLines.includes("SLOW_STEP"));
+  assert.equal(mixed.redLineDetails.SLOW_STEP.count, 1);
+  assert.equal(mixed.redLineDetails.SLOW_STEP.maxMs, 3203);
+});
+
+test("collectTelemetry surfaces sessionError when session JSON is unavailable", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-missing-session-");
+  const sessionError = "sessions show JSON parse failed: Unterminated string in JSON at position 145854 (exit=0, stdoutBytes=146176)";
+  const tel = await collectTelemetry({ dataDir, sessionId: "sess-missing", sessionError });
+  assert.equal(tel.sessionAvailable, false);
+  assert.equal(tel.telemetryAvailable, false);
+  assert.equal(tel.sessionError, sessionError);
+  assert.equal(tel.telemetryError, sessionError);
+  assert.equal(tel.sessionSource, null);
+  assert.equal(tel.piEffectiveTokens, 0);
+});
+
+test("collectTelemetry falls back to .jsonl.ref and execResult.runId without sessionJson", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-raw-fallback-");
+  const runDir = await writeRun(dataDir, "run-fallback", {
+    steps: 2, passedStages: 1, totalStages: 2, tokens: 150,
+    events: [{ event_type: "tick", elapsed_ms: 1200, action_verb: "tap", frame_path: "frames/one.jpg" }],
+  });
+  const rawPath = path.join(dataDir, "raw-session.jsonl");
+  const rawEntries = [
+    { type: "session", id: "raw-1" },
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        usage: { input: 300, output: 50, cacheRead: 100 },
+        content: [
+          { type: "text", text: "working" },
+          { type: "toolCall", id: "call-1", name: "run_skydive_case", arguments: { prompt: "do it" } },
+        ],
+      },
+    },
+    {
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "call-1",
+        toolName: "run_skydive_case",
+        isError: false,
+        durationMs: 120,
+        content: [{ type: "text", text: "Skydive run run-fallback: passed" }],
+        details: {
+          runId: "run-fallback",
+          runDirectoryPath: runDir,
+          runCard: { runId: "run-fallback", runDirectoryPath: runDir },
+        },
+      },
+    },
+  ];
+  await fsp.writeFile(rawPath, `${rawEntries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+  const piSessionsDir = path.join(dataDir, "pi-sessions");
+  await fsp.mkdir(piSessionsDir, { recursive: true });
+  await fsp.writeFile(path.join(piSessionsDir, "sess-fallback.jsonl.ref"), `${rawPath}\n`);
+
+  const sessionError = "sessions show exited 1: connection refused";
+  const tel = await collectTelemetry({ dataDir, sessionId: "sess-fallback", sessionError });
+  assert.equal(tel.sessionSource, "raw-jsonl-fallback");
+  assert.equal(tel.sessionAvailable, true);
+  assert.equal(tel.telemetryAvailable, true);
+  assert.equal(tel.sessionError, sessionError);
+  assert.equal(tel.piInputTokens, 300);
+  assert.equal(tel.piOutputTokens, 50);
+  assert.equal(tel.piEffectiveTokens, 350);
+  assert.equal(tel.piTurns, 1);
+  assert.equal(tel.toolCallCount, 1);
+  assert.equal(tel.skydiveCallCount, 1);
+  assert.deepEqual(tel.runIds, ["run-fallback"]);
+  assert.equal(tel.totalSteps, 2);
+  assert.equal(tel.hasValidFrames, true);
+  assert.equal(tel.validFrameCount, 1);
+
+  const runIdOnly = await collectTelemetry({ dataDir, execResult: { runId: "run-fallback" } });
+  assert.deepEqual(runIdOnly.runIds, ["run-fallback"]);
+  assert.equal(runIdOnly.totalSteps, 2);
+  assert.equal(runIdOnly.hasValidFrames, true);
+  assert.equal(runIdOnly.sessionAvailable, false);
+  assert.equal(runIdOnly.telemetryAvailable, true);
+  assert.ok(runIdOnly.telemetryError.includes("session JSON unavailable"));
+});
+
+test("collectTelemetry ignores interrupted zero-frame tail run and dedupes frame paths", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-interrupted-run-");
+  const runGood = await writeRun(dataDir, "run-good", {
+    steps: 3, passedStages: 2, totalStages: 2, tokens: 120,
+    events: [{ event_type: "tick", elapsed_ms: 1000, action_verb: "tap", frame_path: "frames/one.jpg" }],
+  });
+  const runInterrupted = path.join(dataDir, "skydive-runs", "run-interrupted");
+  await fsp.mkdir(runInterrupted, { recursive: true });
+  await fsp.writeFile(path.join(runInterrupted, "summary.json"), JSON.stringify({
+    ok: false, outcome: "fail", failure_kind: "interrupted", total_steps: 0, passed_stages: 0, total_stages: 0,
+    meta: { interrupted: true, fatal_error: "parent_stdin_eof" },
+  }));
+  await fsp.writeFile(path.join(runInterrupted, "events.jsonl"), "");
+  const sessionJson = {
+    session: {
+      sessionId: "sess-interrupted",
+      messages: [{
+        role: "assistantTurn",
+        tokenUsage: { input: 100, output: 20 },
+        toolCalls: [
+          { id: "c1", toolName: "run_skydive_case", status: "done", runCard: { runId: "run-good", runDirectoryPath: runGood } },
+          { id: "c2", toolName: "run_skydive_case", status: "done", runCard: { runId: "run-interrupted", runDirectoryPath: runInterrupted } },
+        ],
+      }],
+    },
+  };
+  const tel = await collectTelemetry({ sessionJson, dataDir });
+  assert.deepEqual(tel.runIds, ["run-good", "run-interrupted"]);
+  assert.equal(tel.runId, "run-good");
+  assert.equal(tel.hasValidFrames, true);
+  assert.equal(tel.hasAnyValidFrames, true);
+  assert.equal(tel.validFrameCount, 1);
+  assert.deepEqual(tel.interruptedRunIds, ["run-interrupted"]);
+  assert.equal(tel.runs.find((run) => run.runId === "run-interrupted").interrupted, true);
+});
+
+test("collectTelemetry separates navigation/reload latencies from interactive slow steps", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-navigation-");
+  await writeRun(dataDir, "run-nav", {
+    steps: 3, passedStages: 1, totalStages: 1, tokens: 100,
+    events: [
+      {
+        event_type: "tick", elapsed_ms: 4470.77, action_verb: "app_tool",
+        action_raw: "app_tool navigate url=http://127.0.0.1:7780/admin/sales/order/ reload=True",
+        action_args: { name: "navigate", params: { url: "http://127.0.0.1:7780/admin/sales/order/", reload: true } },
+      },
+      {
+        event_type: "tick", elapsed_ms: 2801.49, action_verb: "app_tool",
+        action_raw: "app_tool navigate url=http://127.0.0.1:7780/admin/sales/order/ reload=True",
+        action_args: { name: "navigate", params: { url: "http://127.0.0.1:7780/admin/sales/order/", reload: true } },
+      },
+      { event_type: "tick", elapsed_ms: 900, action_verb: "tap" },
+    ],
+  });
+  const tel = await collectTelemetry({ dataDir, runId: "run-nav" });
+  assert.deepEqual(tel.navigationStepLatenciesMs, [4470.77, 2801.49]);
+  assert.deepEqual(tel.nonDelayedStepLatenciesMs, [900]);
+  const rec = score({
+    telemetry: {
+      nonDelayedStepLatenciesMs: tel.nonDelayedStepLatenciesMs,
+      navigationStepLatenciesMs: tel.navigationStepLatenciesMs,
+    },
+  });
+  assert.ok(!rec.redLines.includes("SLOW_STEP"));
+});
+
 test("reporter writes scores/summary and loadTaskRecords round-trips details.jsonl", async (t) => {
   const outDir = await makeTempDir(t, "asd-reports-");
   const official = scoreTaskRun({

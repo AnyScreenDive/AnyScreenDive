@@ -2,10 +2,86 @@
  * Telemetry extraction for evaluation runs: parses `sessions show --json` Pi data and
  * aggregates Skydive run artifacts across every unique runId produced in one task session.
  */
-import { asRecord, collectRunCandidates, extractViewportFocusFromText, inspectSingleRun, parseUsage, toNum } from "./run-telemetry.mjs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import {
+  asRecord,
+  collectRunCandidates,
+  extractViewportFocusFromText,
+  inspectSingleRun,
+  parseJsonl,
+  parseUsage,
+  resolveSessionJsonlPath,
+  toNum,
+} from "./run-telemetry.mjs";
+
+function extractRawContentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const item of content) {
+    const part = asRecord(item);
+    if (part && typeof part.text === "string" && part.text) parts.push(part.text);
+  }
+  return parts.join("\n");
+}
+
+function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
+  const toolResults = new Map();
+  for (const entry of entries) {
+    if (entry?.type !== "message") continue;
+    const msg = asRecord(entry.message);
+    if (!msg || msg.role !== "toolResult") continue;
+    const id = typeof msg.toolCallId === "string" ? msg.toolCallId : null;
+    if (id) toolResults.set(id, msg);
+  }
+  const messages = [];
+  for (const entry of entries) {
+    if (entry?.type !== "message") continue;
+    const msg = asRecord(entry.message);
+    if (!msg || msg.role !== "assistant") continue;
+    const content = Array.isArray(msg.content) ? msg.content : [];
+    const toolCalls = [];
+    for (const item of content) {
+      const part = asRecord(item);
+      if (!part || part.type !== "toolCall") continue;
+      const id = typeof part.id === "string" ? part.id : null;
+      const result = id ? toolResults.get(id) : null;
+      const details = asRecord(result?.details) ?? {};
+      const runCard = asRecord(details.runCard) ?? null;
+      const resultText = extractRawContentText(result?.content);
+      const outputPreview = resultText || (Object.keys(details).length ? JSON.stringify(details) : "");
+      toolCalls.push({
+        id,
+        toolName: String(part.name ?? "tool"),
+        argsJson: part.arguments !== undefined ? JSON.stringify(part.arguments) : null,
+        status: result?.isError ? "error" : result ? "done" : "unknown",
+        elapsedMs: toNum(result?.durationMs) ?? 0,
+        outputPreview,
+        error: result?.isError ? resultText || "tool error" : null,
+        ...(runCard ? { runCard } : {}),
+        ...(typeof details.runId === "string" ? { runId: details.runId } : {}),
+        ...(typeof details.runDirectoryPath === "string" ? { runDirectoryPath: details.runDirectoryPath } : {}),
+      });
+    }
+    messages.push({ role: "assistant", tokenUsage: asRecord(msg.usage) ?? null, toolCalls });
+  }
+  if (messages.length === 0) return null;
+  return { sessionId: sessionId ?? null, jsonlPath: jsonlPath ?? null, messages, rawJsonlFallback: true };
+}
+
+async function readUiSessionFallback(dataDir, sessionId) {
+  if (!dataDir || !sessionId) return null;
+  try {
+    const parsed = JSON.parse(await fsp.readFile(path.join(dataDir, "pi-sessions", `${sessionId}.ui.json`), "utf8"));
+    return asRecord(asRecord(parsed)?.session) ?? asRecord(parsed) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /** Collects Pi token/tool metrics and Skydive artifact telemetry for one task run. */
-export async function collectTelemetry({ sessionJson, dataDir, runId, execResult } = {}) {
+export async function collectTelemetry({ sessionJson, dataDir, runId, execResult, sessionError, sessionId, sessionSource } = {}) {
   let sessionInput = sessionJson ?? execResult?.sessionJson ?? null;
   if (typeof sessionInput === "string") {
     try {
@@ -14,7 +90,40 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
       sessionInput = null;
     }
   }
-  const session = asRecord(asRecord(sessionInput)?.session) ?? asRecord(sessionInput) ?? null;
+  let session = asRecord(asRecord(sessionInput)?.session) ?? asRecord(sessionInput) ?? null;
+  const resolvedSessionId = session?.sessionId ?? sessionId ?? execResult?.sessionId ?? null;
+  const providedSessionError =
+    typeof sessionError === "string" && sessionError.trim()
+      ? sessionError.trim()
+      : typeof execResult?.sessionError === "string" && execResult.sessionError.trim()
+        ? execResult.sessionError.trim()
+        : null;
+  let effectiveSource =
+    (typeof sessionSource === "string" && sessionSource.trim() ? sessionSource.trim() : null) ??
+    (typeof execResult?.sessionSource === "string" && execResult.sessionSource.trim() ? execResult.sessionSource.trim() : null) ??
+    (session ? "session-json" : null);
+  if (!session && dataDir && resolvedSessionId) {
+    const uiSession = await readUiSessionFallback(dataDir, resolvedSessionId);
+    if (uiSession) {
+      session = uiSession;
+      effectiveSource = "ui-json-fallback";
+    }
+  }
+  if (!session) {
+    const jsonlPath = await resolveSessionJsonlPath({ session: null, execResult, dataDir, sessionId: resolvedSessionId });
+    if (jsonlPath) {
+      try {
+        const entries = parseJsonl(await fsp.readFile(jsonlPath, "utf8"));
+        const rawSession = buildSessionFromRawJsonl(entries, { sessionId: resolvedSessionId, jsonlPath });
+        if (rawSession) {
+          session = rawSession;
+          effectiveSource = "raw-jsonl-fallback";
+        }
+      } catch {
+        // Raw JSONL fallback is best-effort.
+      }
+    }
+  }
   const messages = Array.isArray(session?.messages) ? session.messages.filter((msg) => msg && typeof msg === "object") : [];
 
   let piInputTokens = 0;
@@ -87,6 +196,8 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     execResult,
     sessionMessages: messages,
     session,
+    dataDir,
+    sessionId: resolvedSessionId,
   });
   const runResults = [];
   for (const candidate of runCandidates) {
@@ -100,8 +211,15 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
       }),
     );
   }
+  const explicitRunId = typeof runId === "string" && runId.trim() ? runId.trim() : null;
+  const nonInterruptedResults = runResults.filter((result) => !result.interrupted);
+  const preferredRunId = explicitRunId ?? effectiveRunId;
   const primary =
-    runResults.find((result) => result.runId === effectiveRunId) ??
+    (preferredRunId
+      ? runResults.find((result) => result.runId === preferredRunId && (explicitRunId || !result.interrupted))
+      : null) ??
+    (nonInterruptedResults.length ? nonInterruptedResults[nonInterruptedResults.length - 1] : null) ??
+    (preferredRunId ? runResults.find((result) => result.runId === preferredRunId) : null) ??
     (runResults.length ? runResults[runResults.length - 1] : null);
 
   const totalSteps = runResults.reduce((sum, result) => sum + result.totalSteps, 0);
@@ -110,6 +228,7 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
   const skydiveTokens = runResults.reduce((sum, result) => sum + result.skydiveTokens, 0);
   const tickDurationsMs = runResults.flatMap((result) => result.tickDurationsMs);
   const nonDelayedStepLatenciesMs = runResults.flatMap((result) => result.nonDelayedStepLatenciesMs);
+  const navigationStepLatenciesMs = runResults.flatMap((result) => result.navigationStepLatenciesMs ?? []);
   const validFrameCount = runResults.reduce((sum, result) => sum + result.validFrameCount, 0);
   const recordingBytes = runResults.reduce((sum, result) => sum + result.recordingBytes, 0);
   const eventsCount = runResults.reduce((sum, result) => sum + result.events.length, 0);
@@ -118,7 +237,11 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
   const hasReportHtml = allRunsHave("hasReportHtml");
   const hasEventsJsonl = allRunsHave("hasEventsJsonl");
   const hasValidRecording = allRunsHave("hasValidRecording");
-  const hasValidFrames = allRunsHave("hasValidFrames");
+  const hasAnyValidFrames = runResults.some((result) => result.hasValidFrames);
+  const allNonInterruptedHaveValidFrames =
+    nonInterruptedResults.length > 0 && nonInterruptedResults.every((result) => result.hasValidFrames);
+  const hasValidFrames = hasAnyValidFrames || allNonInterruptedHaveValidFrames;
+  const interruptedRunIds = runResults.filter((result) => result.interrupted).map((result) => result.runId);
   const summary = primary?.summary ?? null;
   const runDir = primary?.runDir ?? null;
   const viewportFocus =
@@ -126,9 +249,13 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     (summary?.viewport || typeof summary?.hasFocus === "boolean"
       ? extractViewportFocusFromText(JSON.stringify({ viewport: summary.viewport, hasFocus: summary.hasFocus }))
       : null);
+  const telemetryAvailable = Boolean(session) || runResults.length > 0;
+  const telemetryError =
+    providedSessionError ??
+    (session ? null : runResults.length > 0 ? "session JSON unavailable; only Skydive run telemetry recovered" : "session JSON unavailable");
 
   return {
-    runId: effectiveRunId,
+    runId: primary?.runId ?? effectiveRunId,
     runIds: runCandidates.map((candidate) => candidate.runId),
     runCount: runCandidates.length,
     runDir,
@@ -140,14 +267,21 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
       totalStages: result.totalStages,
       skydiveTokens: result.skydiveTokens,
       hasValidFrames: result.hasValidFrames,
+      validFrameCount: result.validFrameCount,
+      interrupted: Boolean(result.interrupted),
       hasValidRecording: result.hasValidRecording,
       hasSummaryJson: result.hasSummaryJson,
       hasReportHtml: result.hasReportHtml,
       hasEventsJsonl: result.hasEventsJsonl,
       runOutcome: typeof result.summary?.outcome === "string" ? result.summary.outcome : null,
     })),
-    sessionId: session?.sessionId ?? execResult?.sessionId ?? null,
+    sessionId: session?.sessionId ?? resolvedSessionId,
     sessionAvailable: Boolean(session),
+    sessionSource: effectiveSource,
+    telemetryAvailable,
+    telemetryError,
+    sessionError: providedSessionError,
+    interruptedRunIds,
     piInputTokens,
     piOutputTokens,
     piEffectiveTokens,
@@ -167,8 +301,10 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     skydiveTokens,
     tickDurationsMs,
     nonDelayedStepLatenciesMs,
+    navigationStepLatenciesMs,
     slowStepCount: nonDelayedStepLatenciesMs.filter((ms) => ms > 2500).length,
     hasValidFrames,
+    hasAnyValidFrames,
     validFrameCount,
     hasValidRecording,
     recordingBytes,

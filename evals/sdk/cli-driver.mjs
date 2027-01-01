@@ -256,6 +256,18 @@ function parseJsonLoose(raw) {
   return null;
 }
 
+function parseJsonStrict(raw) {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text) return { ok: false, error: "empty stdout" };
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return { ok: true, value: parsed };
+    return { ok: false, error: `expected JSON object, got ${parsed === null ? "null" : Array.isArray(parsed) ? "array" : typeof parsed}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function runProcess(command, args, { env, cwd, timeoutMs, signal }) {
   return new Promise((resolve) => {
     let settled = false;
@@ -265,7 +277,7 @@ function runProcess(command, args, { env, cwd, timeoutMs, signal }) {
     try {
       child = spawn(command, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     } catch (err) {
-      resolve({ code: 2, stdout: "", stderr: "", timedOut: false, killedBySignal: false, signal: null, error: err instanceof Error ? err.message : String(err) });
+      resolve({ code: 2, stdout: "", stderr: "", stdoutBytes: 0, stderrBytes: 0, timedOut: false, killedBySignal: false, signal: null, error: err instanceof Error ? err.message : String(err) });
       return;
     }
     let stdout = "";
@@ -286,7 +298,7 @@ function runProcess(command, args, { env, cwd, timeoutMs, signal }) {
       settled = true;
       if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
-      const result = { code: typeof code === "number" ? code : error ? 2 : 1, stdout, stderr, timedOut, killedBySignal, signal: sig ?? null, error: error ? error.message ?? String(error) : null };
+      const result = { code: typeof code === "number" ? code : error ? 2 : 1, stdout, stderr, stdoutBytes: Buffer.byteLength(stdout, "utf8"), stderrBytes: Buffer.byteLength(stderr, "utf8"), timedOut, killedBySignal, signal: sig ?? null, error: error ? error.message ?? String(error) : null };
       resolve(result);
     };
     child.on("error", (err) => finish(null, null, err));
@@ -298,6 +310,10 @@ function extractRunId(payload) {
   if (!payload || typeof payload !== "object") return null;
   const direct = payload.runId ?? payload.task?.runId;
   if (typeof direct === "string" && direct.trim()) return direct.trim();
+  const list = Array.isArray(payload.runIds) ? payload.runIds : Array.isArray(payload.task?.runIds) ? payload.task.runIds : [];
+  for (const item of list) {
+    if (typeof item === "string" && item.trim()) return item.trim();
+  }
   const paths = [payload.reportPath, payload.task?.reportPath, payload.runDirectoryPath, payload.task?.runDirectoryPath].filter(
     (value) => typeof value === "string" && value.trim(),
   );
@@ -346,6 +362,33 @@ function deriveOutcome(exitCode, stdoutJson, unresolved) {
   return semantic === "pass" ? "pass" : "fail";
 }
 
+async function fetchSessionShow({ cliEntry, sessionId, env, cwd, timeoutMs, signal }) {
+  const run = (extraArgs) =>
+    runProcess(process.execPath, [cliEntry, "sessions", "show", sessionId, "--json", ...extraArgs], {
+      env,
+      cwd,
+      timeoutMs,
+      signal,
+    });
+  let show = await run(["--no-media"]);
+  if (show.code === 2) {
+    show = await run([]);
+  }
+  return show;
+}
+
+async function readLocalUiSession({ dataDir, sessionId }) {
+  if (!dataDir || !sessionId) return null;
+  const filePath = path.join(expandPath(dataDir), "pi-sessions", `${sessionId}.ui.json`);
+  try {
+    const parsed = JSON.parse(await fsp.readFile(filePath, "utf8"));
+    if (parsed && typeof parsed === "object") return parsed.session ?? parsed;
+  } catch {
+    // Local UI projection fallback is best-effort.
+  }
+  return null;
+}
+
 /**
  * Runs one evaluation task through the public CLI contract, handling exit-code 3
  * `needs_input` pauses according to the task's AnswerPolicy, then fetches `sessions show`.
@@ -369,9 +412,16 @@ export async function runCliTask(task = {}, opts = {}) {
   const maxQuestions = maxQuestionsFor(policy);
   const env = { ...process.env, ...(opts.env ?? {}) };
   if (opts.dataDir) env.ANYSCREENDIVE_DATA_DIR = opts.dataDir;
+  const coreControl = resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry: opts.cliEntry });
+  const envDataDir =
+    typeof opts.env?.ANYSCREENDIVE_DATA_DIR === "string" && opts.env.ANYSCREENDIVE_DATA_DIR.trim()
+      ? expandPath(opts.env.ANYSCREENDIVE_DATA_DIR)
+      : null;
+  const resolvedDataDir =
+    typeof opts.dataDir === "string" && opts.dataDir.trim() ? expandPath(opts.dataDir) : envDataDir ?? coreControl.dataDir;
   const resolvedCaCertPath =
     (typeof opts.caCertPath === "string" && opts.caCertPath.trim() ? expandPath(opts.caCertPath) : null) ??
-    resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry: opts.cliEntry }).caCertPath;
+    coreControl.caCertPath;
   if (resolvedCaCertPath) {
     const explicitExtraCa = typeof opts.env?.NODE_EXTRA_CA_CERTS === "string" ? opts.env.NODE_EXTRA_CA_CERTS.trim() : "";
     env.NODE_EXTRA_CA_CERTS = explicitExtraCa || resolvedCaCertPath;
@@ -487,16 +537,47 @@ export async function runCliTask(task = {}, opts = {}) {
 
   let sessionJson = null;
   let sessionError = null;
+  let sessionSource = null;
+  let sessionStdoutBytes = 0;
+  let sessionParseError = null;
   if (sessionId) {
-    const show = await runProcess(process.execPath, [cliEntry, "sessions", "show", sessionId, "--json"], {
+    const show = await fetchSessionShow({
+      cliEntry,
+      sessionId,
       env,
       cwd: REPO_ROOT,
       timeoutMs: 30_000,
       signal: opts.signal,
     });
-    const parsed = parseJsonLoose(show.stdout);
-    if (show.code === 0 && parsed) sessionJson = parsed.session ?? parsed;
-    else sessionError = show.error || show.stderr.trim().slice(0, 500) || `sessions show exited ${show.code}`;
+    sessionStdoutBytes = typeof show.stdoutBytes === "number" ? show.stdoutBytes : Buffer.byteLength(show.stdout ?? "", "utf8");
+    const stderrTail = String(show.stderr ?? "").trim().slice(-300);
+    const parsed = parseJsonStrict(show.stdout);
+    if (show.code === 0 && parsed.ok) {
+      const payload = parsed.value;
+      if (payload.ok === false) {
+        const detail = payload.error?.message ?? payload.error ?? payload.reason ?? "unknown error";
+        sessionError = `sessions show returned error: ${String(detail).slice(0, 400)}`;
+      } else {
+        sessionJson = payload.session ?? payload;
+        sessionSource = "cli";
+      }
+    } else if (show.code === 0) {
+      sessionParseError = parsed.error;
+      sessionError =
+        `sessions show JSON parse failed: ${parsed.error} (exit=0, stdoutBytes=${sessionStdoutBytes}` +
+        `${stderrTail ? `, stderrTail=${stderrTail}` : ""})`;
+    } else {
+      sessionError =
+        `sessions show exited ${show.code}${show.timedOut ? " (timed out)" : ""}: ` +
+        `${show.error || stderrTail || parsed.error || "no output"}`;
+    }
+    if (!sessionJson) {
+      const fallback = await readLocalUiSession({ dataDir: resolvedDataDir, sessionId });
+      if (fallback) {
+        sessionJson = fallback;
+        sessionSource = "ui-json-fallback";
+      }
+    }
   }
 
   const lastJson = turns.length ? turns[turns.length - 1].stdoutJson : null;
@@ -509,7 +590,7 @@ export async function runCliTask(task = {}, opts = {}) {
   return {
     taskId: typeof task?.id === "string" ? task.id : null, target, cliEntry, exitCode: finalExitCode, finalExitCode, outcome,
     status: lastJson?.status ?? stdoutJson?.status ?? null, sessionId, runId, cliTaskId, assistantText: lastAssistant,
-    turns, stdoutJson, sessionJson, sessionError, deviceBusyHit, needsInputUnresolved: unresolved,
+    turns, stdoutJson, sessionJson, sessionError, sessionAvailable: Boolean(sessionJson), sessionSource, sessionStdoutBytes, sessionParseError, deviceBusyHit, needsInputUnresolved: unresolved,
     preConsentZeroMutationVerified: preConsent, answerPolicyMode: policy?.mode ?? "forbid_ask",
     wallMs: Date.now() - startedAtMs, startedAtMs, timedOut: turns.some((turn) => turn.timedOut) || Boolean(lastRes?.timedOut),
     error: errorMessage, stderrTail: lastStderr,

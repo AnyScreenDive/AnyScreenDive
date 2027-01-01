@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHarRecording } from "./har-recorder.mjs";
-import { analyzeExecResult, isWriteRequest, mechanismResult, verifyE2E01, verifyE2E02, verifyE2E03, verifyE2E04, verifyE2E05, verifyE2E06 } from "./verifiers.mjs";
+import { analyzeExecResult, extractJsonFromText, isWriteRequest, mechanismResult, verifyE2E01, verifyE2E02, verifyE2E03, verifyE2E04, verifyE2E05, verifyE2E06 } from "./verifiers.mjs";
 import { CURATED_E2E_MECHANICS_CASES, CURATED_OFFICIAL_FALLBACK, CURATED_OFFICIAL_IDS, FULL_READONLY_100_IDS, FULL_SAFE_SINGLE_SITE_IDS, GRID_RENDER_URL_PATTERN } from "./presets.mjs";
 export * from "./presets.mjs";
 export { startHarRecording } from "./har-recorder.mjs";
@@ -330,8 +330,36 @@ async function verifyE2ETask(task, execResult, prepState, ctx) {
     default: return mechanismResult(false, { unknownKind: String(task.meta?.kind) }, `unknown E2E kind: ${task.meta?.kind}`);
   }
 }
+function timeoutErrorText(execResult) {
+  const sources = [execResult?.error, execResult?.stdoutJson?.error, execResult?.stdoutJson?.task?.error];
+  for (const value of sources) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function isTimeoutExecResult(execResult) {
+  if (!execResult || typeof execResult !== "object") return false;
+  const outcome = String(execResult.outcome ?? execResult.status ?? "").toLowerCase();
+  if (outcome === "timeout" || outcome === "timed_out" || outcome === "timedout") return true;
+  if (execResult.timedOut === true) return true;
+  return /timed out waiting|task timed out|cli timed out|timeout after/i.test(timeoutErrorText(execResult));
+}
+function hasFinalStructuredResponse(analysis, execResult) {
+  if (analysis?.structured && typeof analysis.structured === "object") return true;
+  if (execResult?.structuredResponse && typeof execResult.structuredResponse === "object") return true;
+  return Boolean(extractJsonFromText(analysis?.assistantText ?? execResult?.assistantText ?? ""));
+}
 async function verifyOfficialTask(task, execResult, prepState, ctx) {
   const taskId = Number(task.meta?.taskId ?? task.id);
+  const analysis = analyzeExecResult(execResult);
+  if (isTimeoutExecResult(execResult) && !hasFinalStructuredResponse(analysis, execResult)) {
+    const timeoutError = timeoutErrorText(execResult);
+    return {
+      passed: false, metricName: "SR", metricValue: 0,
+      subMetrics: { taskId, timedOut: true, timeoutError: timeoutError || null },
+      reason: `timeout: ${timeoutError || "task timed out before producing a final structured response"}`,
+    };
+  }
   const harInfo = await ensureHar(prepState, task, ctx);
   if (!harInfo.path) return { passed: false, metricName: "SR", metricValue: 0, subMetrics: { taskId }, reason: prepState?.harError || "HAR recording unavailable" };
   const python = await findWavPython();
@@ -339,7 +367,6 @@ async function verifyOfficialTask(task, execResult, prepState, ctx) {
     return { passed: false, metricName: "SR", metricValue: 0, subMetrics: { taskId, error: "webarena_verified_not_installed" },
       reason: `webarena_verified is not installed; install: ${WAV_VENV_CMD} (or set ASD_WAV_PYTHON)` };
   }
-  const analysis = analyzeExecResult(execResult);
   const out = await callBridge(python, "verify", {
     taskId, harPath: harInfo.path, assistantText: analysis.assistantText || "",
     structuredResponse: analysis.structured ?? undefined, baseUrl: resolvePaths().adminUrl,

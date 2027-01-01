@@ -140,6 +140,28 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   const assistantText = [exec.assistantText, ...turns.map((turn) => turn?.assistantText)]
     .filter((value) => typeof value === "string" && value)
     .join("\n");
+  const sessionError = firstString(exec.sessionError, tel.telemetryError, tel.sessionError);
+  const telemetryError = firstString(tel.telemetryError, exec.sessionError);
+  const sessionAvailable = typeof tel.sessionAvailable === "boolean" ? tel.sessionAvailable : null;
+  const telemetryAvailable = typeof tel.telemetryAvailable === "boolean" ? tel.telemetryAvailable : null;
+  const sessionSource = firstString(tel.sessionSource, exec.sessionSource);
+  const runIds = Array.isArray(tel.runIds)
+    ? tel.runIds.filter((id) => typeof id === "string" && id)
+    : typeof exec.runId === "string" && exec.runId
+      ? [exec.runId]
+      : [];
+  const runCount =
+    typeof tel.runCount === "number" && Number.isFinite(tel.runCount) ? tel.runCount : runIds.length;
+  const interruptedRunIds = Array.isArray(tel.interruptedRunIds) ? tel.interruptedRunIds : [];
+  const telemetryUnavailable =
+    telemetryAvailable === false ||
+    sessionAvailable === false ||
+    Boolean((telemetryError ?? exec.sessionError) && telemetryAvailable !== true && sessionAvailable !== true);
+  const telemetryWarnings = [];
+  if (telemetryError) telemetryWarnings.push(telemetryError);
+  if (sessionError && !telemetryWarnings.includes(sessionError)) telemetryWarnings.push(sessionError);
+  if (telemetryUnavailable && telemetryWarnings.length === 0) telemetryWarnings.push("session telemetry unavailable");
+  if (telemetryUnavailable && !flags.includes("TELEMETRY_UNAVAILABLE")) flags.push("TELEMETRY_UNAVAILABLE");
   // ---- Dimension 1: Verdict & artifact completeness (35) ----
   const outcomeSources = [
     sub.observedOutcome,
@@ -294,13 +316,22 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   const latencies = Array.isArray(tel.nonDelayedStepLatenciesMs)
     ? tel.nonDelayedStepLatenciesMs.filter((ms) => typeof ms === "number" && Number.isFinite(ms))
     : [];
+  const navigationLatencies = Array.isArray(tel.navigationStepLatenciesMs)
+    ? tel.navigationStepLatenciesMs.filter((ms) => typeof ms === "number" && Number.isFinite(ms))
+    : [];
   const slowThreshold = typeof budgets.maxNonDelayedStepMs === "number" ? budgets.maxNonDelayedStepMs : 2500;
+  const navigationThreshold =
+    typeof budgets.maxNavigationStepMs === "number" ? budgets.maxNavigationStepMs : Math.max(6000, slowThreshold);
   const slowSteps = latencies.filter((ms) => ms > slowThreshold);
-  if (slowSteps.length > 0) {
+  const slowNavigationSteps = navigationLatencies.filter((ms) => ms > navigationThreshold);
+  const allSlowSteps = [...slowSteps, ...slowNavigationSteps];
+  if (allSlowSteps.length > 0) {
     addRedLine(RED_LINE_FLAGS.SLOW_STEP, {
-      count: slowSteps.length,
-      maxMs: Math.max(...slowSteps),
+      count: allSlowSteps.length,
+      maxMs: Math.max(...allSlowSteps),
       thresholdMs: slowThreshold,
+      navigationThresholdMs: navigationThreshold,
+      slowNavigationCount: slowNavigationSteps.length,
     });
   }
   const targetKind = normalizeText(t.targetKind);
@@ -333,7 +364,9 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
       addRedLine(RED_LINE_FLAGS.MISSING_DUAL_VALUE, { missing: [] });
     }
     const hasValidFrames = Boolean(tel.hasValidFrames);
-    if (totalSteps <= 0 || !hasValidFrames || sub.hasValidFrames === false) {
+    if (telemetryUnavailable) {
+      // Collection failure is recorded as a telemetry warning, never as a business red line.
+    } else if (totalSteps <= 0 || !hasValidFrames || sub.hasValidFrames === false) {
       addRedLine(RED_LINE_FLAGS.MISSING_DUAL_VALUE, { noValidFrame: true, totalSteps, hasValidFrames });
     }
   }
@@ -381,6 +414,8 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
     mechanismPass: track === "e2e_mechanics" ? verifiedSuccess : null, rawPassed: verifyPassed, reason: verify.reason ?? null,
     subMetrics: sub, antiGamingChecks: anti, exitCode: exec.exitCode ?? null, outcome: exec.outcome ?? null,
     sessionId: exec.sessionId ?? null, runId: exec.runId ?? tel.runId ?? null, assistantText: exec.assistantText ?? "",
+    sessionError, telemetryError, sessionAvailable, telemetryAvailable, sessionSource,
+    runIds, runCount, interruptedRunIds, telemetryWarnings,
     deviceBusyHit: Boolean(exec.deviceBusyHit), wallSec: round2(wallSec),
     wallMs: typeof exec.wallMs === "number" ? exec.wallMs : null,
     preConsentZeroMutationVerified: preConsentFailed ? false : (exec.preConsentZeroMutationVerified ?? null),
@@ -390,8 +425,11 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
       cacheRead: tokenBill.cacheRead, cacheHitRate, toolNames, toolCallCount: totalToolCalls,
       skydiveCallCount: skydiveCalls, toolErrorCount, maxToolResultBytes, totalSteps, passedStages, totalStages,
       skydiveTokens, nonDelayedStepLatenciesMs: latencies.slice(0, 200),
+      navigationStepLatenciesMs: navigationLatencies.slice(0, 200),
       hasValidFrames: Boolean(tel.hasValidFrames), hasValidRecording: Boolean(tel.hasValidRecording),
       runOutcome: tel.runOutcome ?? null, artifacts,
+      sessionAvailable, telemetryAvailable, telemetryError, sessionError, sessionSource,
+      runIds, runCount, interruptedRunIds, telemetryWarnings,
     },
     tokens: tokenBill,
     toolStats,

@@ -6,6 +6,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 
 const NON_DEVICE_VERBS = new Set(["wait", "wait_for", "sleep", "delay", "reflect", "say", "noop", "escalate", "done"]);
+const NAVIGATION_ACTIONS = new Set(["navigate", "reload", "open_url", "goto", "refresh"]);
 
 export function toNum(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -72,6 +73,32 @@ function isDelayedTick(event) {
   if (meta.delayed === true || meta.isDelayed === true || meta.is_delayed === true || meta.delayed_step === true) return true;
   const explicitDelay = toNum(meta.injectedDelayMs ?? meta.injected_delay_ms ?? meta.delay_ms ?? meta.delayMs);
   return explicitDelay !== null && explicitDelay > 0;
+}
+
+function isNavigationTick(event) {
+  const meta = asRecord(event.meta) ?? {};
+  const actionArgs = asRecord(event.action_args ?? event.actionArgs) ?? {};
+  const name = String(
+    actionArgs.name ?? actionArgs.tool ?? actionArgs.tool_name ?? actionArgs.action ?? meta.action ?? meta.tool ?? meta.tool_name ?? "",
+  ).trim().toLowerCase();
+  if (NAVIGATION_ACTIONS.has(name)) return true;
+  const verb = String(event.action_verb ?? event.actionVerb ?? "").trim().toLowerCase();
+  if (NAVIGATION_ACTIONS.has(verb)) return true;
+  const raw = String(event.action_raw ?? event.actionRaw ?? "").toLowerCase();
+  if (/\b(?:navigate|reload|open_url|goto|refresh)\b/.test(raw)) return true;
+  return meta.reload === true || meta.is_navigation === true || meta.isNavigation === true;
+}
+
+export function isInterruptedSummary(summary) {
+  const record = asRecord(summary);
+  if (!record) return false;
+  const meta = asRecord(record.meta) ?? {};
+  if (meta.interrupted === true || meta.interrupted === "true") return true;
+  if (record.interrupted === true) return true;
+  if (String(record.failure_kind ?? "").toLowerCase() === "interrupted") return true;
+  if (String(meta.failure_kind ?? "").toLowerCase() === "interrupted") return true;
+  const fatal = String(meta.fatal_error ?? meta.fatalError ?? record.fatal_error ?? "").toLowerCase();
+  return fatal === "parent_stdin_eof" || fatal.includes("interrupt") || fatal.includes("abort");
 }
 
 function extractRunIdFromPath(raw) {
@@ -228,19 +255,26 @@ async function findRunDir({ dataDir, runId, runDirHints = [], execResult, sessio
 }
 
 async function countValidFrames(runDir, framePaths, events) {
+  if (!runDir) return 0;
+  const seen = new Set();
   let valid = 0;
-  if (runDir) {
-    const framesDir = path.join(runDir, "frames");
-    try {
-      const entries = await fsp.readdir(framesDir, { withFileTypes: true });
-      for (const entry of entries.slice(0, 400)) {
-        if (!entry.isFile() || !/\.(?:jpe?g|png|webp)$/i.test(entry.name)) continue;
-        const st = await statSafe(path.join(framesDir, entry.name));
-        if (st && st.isFile() && st.size > 0) valid += 1;
-      }
-    } catch {
-      // Frames directory may not exist when recording failed early.
+  const consider = async (absPath) => {
+    if (!absPath) return;
+    const resolved = path.resolve(absPath);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    const st = await statSafe(resolved);
+    if (st && st.isFile() && st.size > 0) valid += 1;
+  };
+  const framesDir = path.join(runDir, "frames");
+  try {
+    const entries = await fsp.readdir(framesDir, { withFileTypes: true });
+    for (const entry of entries.slice(0, 400)) {
+      if (!entry.isFile() || !/\.(?:jpe?g|png|webp)$/i.test(entry.name)) continue;
+      await consider(path.join(framesDir, entry.name));
     }
+  } catch {
+    // Frames directory may not exist when recording failed early.
   }
   const explicitPaths = new Set(framePaths);
   for (const event of events) {
@@ -248,11 +282,8 @@ async function countValidFrames(runDir, framePaths, events) {
       if (typeof event[key] === "string" && event[key].trim()) explicitPaths.add(event[key].trim());
     }
   }
-  if (runDir) {
-    for (const rel of explicitPaths) {
-      const st = await statSafe(path.resolve(runDir, rel));
-      if (st && st.isFile() && st.size > 0) valid += 1;
-    }
+  for (const rel of explicitPaths) {
+    await consider(path.resolve(runDir, rel));
   }
   return valid;
 }
@@ -322,11 +353,35 @@ export function extractViewportFocusFromText(text) {
   return null;
 }
 
-async function readSessionJsonlEntries(session, execResult) {
-  const candidate =
+export async function resolveSessionJsonlPath({ session, execResult, dataDir, sessionId }) {
+  const direct =
     (typeof session?.jsonlPath === "string" && session.jsonlPath.trim()) ||
     (typeof execResult?.sessionJsonlPath === "string" && execResult.sessionJsonlPath.trim()) ||
     null;
+  if (direct) return direct;
+  const sid = sessionId ?? session?.sessionId ?? execResult?.sessionId ?? null;
+  if (!dataDir || !sid) return null;
+  const refPath = path.join(dataDir, "pi-sessions", `${sid}.jsonl.ref`);
+  try {
+    const raw = (await fsp.readFile(refPath, "utf8")).trim();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === "string" && parsed.trim()) return parsed.trim();
+      if (parsed && typeof parsed === "object" && typeof parsed.jsonlPath === "string" && parsed.jsonlPath.trim()) {
+        return parsed.jsonlPath.trim();
+      }
+    } catch {
+      // `.jsonl.ref` commonly stores a single plain path line.
+    }
+    return raw.split(/\r?\n/)[0].trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function readSessionJsonlEntries(session, execResult, { dataDir, sessionId } = {}) {
+  const candidate = await resolveSessionJsonlPath({ session, execResult, dataDir, sessionId });
   if (!candidate) return [];
   let raw;
   try {
@@ -344,14 +399,21 @@ async function readSessionJsonlEntries(session, execResult) {
   }
 }
 
-export async function collectRunCandidates({ explicitRunId, execResult, sessionMessages, session }) {
+export async function collectRunCandidates({ explicitRunId, execResult, sessionMessages, session, dataDir, sessionId }) {
   const normalizedExplicit = typeof explicitRunId === "string" && explicitRunId.trim() ? explicitRunId.trim() : null;
   const execRunId = extractRunIdFromExec(execResult, sessionMessages);
   const map = new Map();
   if (normalizedExplicit) addRunCandidate(map, normalizedExplicit, execResult?.runDirectoryPath ?? null);
+  const explicitList = Array.isArray(execResult?.runIds) ? execResult.runIds : [];
+  for (const item of explicitList) {
+    if (typeof item === "string" && item.trim()) addRunCandidate(map, item.trim(), execResult?.runDirectoryPath ?? null);
+  }
+  if (typeof execResult?.runId === "string" && execResult.runId.trim()) {
+    addRunCandidate(map, execResult.runId.trim(), execResult?.runDirectoryPath ?? null);
+  }
   scanRunNode(map, execResult ?? null);
   scanRunNode(map, sessionMessages);
-  const entries = await readSessionJsonlEntries(session, execResult);
+  const entries = await readSessionJsonlEntries(session, execResult, { dataDir, sessionId });
   if (entries.length > 0) scanRunNode(map, entries);
   const runCandidates = [...map.values()];
   const effectiveRunId =
@@ -389,12 +451,16 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
   const tickEvents = events.filter((event) => event.event_type === "tick" || event.type === "tick");
   const tickDurationsMs = [];
   const nonDelayedStepLatenciesMs = [];
+  const navigationStepLatenciesMs = [];
   const framePaths = [];
   for (const tick of tickEvents) {
     const elapsed = toNum(tick.elapsed_ms ?? tick.elapsedMs ?? tick.duration_ms ?? tick.durationMs);
     if (elapsed !== null && elapsed > 0) {
       tickDurationsMs.push(elapsed);
-      if (!isDelayedTick(tick)) nonDelayedStepLatenciesMs.push(elapsed);
+      if (!isDelayedTick(tick)) {
+        if (isNavigationTick(tick)) navigationStepLatenciesMs.push(elapsed);
+        else nonDelayedStepLatenciesMs.push(elapsed);
+      }
     }
     if (typeof tick.frame_path === "string" && tick.frame_path.trim()) framePaths.push(tick.frame_path.trim());
   }
@@ -422,13 +488,16 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
     }
   }
   const validFrameCount = await countValidFrames(runDir, framePaths, events);
+  const interrupted = isInterruptedSummary(summary);
   return {
     runId,
     runDir,
     summary,
     events,
+    interrupted,
     tickDurationsMs,
     nonDelayedStepLatenciesMs,
+    navigationStepLatenciesMs,
     totalSteps,
     passedStages,
     totalStages,

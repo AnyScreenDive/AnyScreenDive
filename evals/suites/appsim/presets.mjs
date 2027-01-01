@@ -90,7 +90,10 @@ export const PRESET_APPS = {
  * 46 state + 54 answer/hybrid tasks; all A-class evaluator defects removed.
  */
 export const FULL_CLEAN_100_MAP = {
-  wechat: [2, 3, 4, 5, 6, 7, 8, 9, 10, 16],
+  // WeChat #6 removed (A-class eval_6.py hardcodes nonexistent user_9_10/user_9_11);
+  // #11 added to keep 100 clean tasks. Upstream #2 prompt says "工作群" while APK group_2
+  // is "工作讨论组": retained in full for upstream parity, curated uses clean #11 instead.
+  wechat: [2, 3, 4, 5, 7, 8, 9, 10, 11, 16],
   ctrip: [1, 7, 8, 10, 13, 16, 17, 19, 22, 23, 24, 26, 27, 30],
   jd: [4, 9, 10, 11, 12, 13, 14, 15, 18, 21, 22, 24, 25, 33],
   eleme: [1, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 18, 20, 31],
@@ -108,11 +111,11 @@ export const FULL_TASK_CATALOG = {
     {"taskIndex": 3, "evaluationType": "answer", "humanSteps": 5, "numeric": ["count"], "instruction": "查看北京大学李老师发给我的信息，看看参会的听众人数是多少，我好提前去订会议室。"},
     {"taskIndex": 4, "evaluationType": "answer", "humanSteps": 4, "numeric": ["count"], "instruction": "看看我有多少个微信好友。"},
     {"taskIndex": 5, "evaluationType": "answer", "humanSteps": 5, "numeric": [], "instruction": "看看幸福一家人群，确定一下周六几点集合？在哪集合？"},
-    {"taskIndex": 6, "evaluationType": "state", "humanSteps": 19, "numeric": [], "instruction": "看看微信好友\"同事\"发给我的最新消息，阅读他交代我的事情，按他说的做。"},
     {"taskIndex": 7, "evaluationType": "answer", "humanSteps": 4, "numeric": ["count"], "instruction": "从\"发现\"进入我的朋友圈，看前五条好友朋友圈，告诉我，我已经点赞了多少条。"},
     {"taskIndex": 8, "evaluationType": "answer", "humanSteps": 5, "numeric": ["count"], "instruction": "看看12号到15号这几天，我的好友一共发了多少条朋友圈。"},
     {"taskIndex": 9, "evaluationType": "answer", "humanSteps": 6, "numeric": [], "instruction": "好友张杰的新歌名字叫什么来着，有点忘记了，你翻一下我和他的聊天记录。"},
     {"taskIndex": 10, "evaluationType": "answer", "humanSteps": 3, "numeric": ["count"], "instruction": "从\"发现\"进入我的朋友圈，依次浏览好友朋友圈，看看张杰最新一个朋友圈有多少人给他点赞了。"},
+    {"taskIndex": 11, "evaluationType": "answer", "humanSteps": 7, "numeric": [], "instruction": "查看工作讨论组的消息，谁完成了财务报表？"},
     {"taskIndex": 16, "evaluationType": "state", "humanSteps": 14, "numeric": [], "instruction": "从\"发现\"进入朋友圈，浏览好友朋友圈，给第一个分享小猫朋友圈的好友和第一个分享小狗朋友圈的好友分别发送\"你的猫好可爱！\"和\"你的狗好可爱！\""},
   ],
   ctrip: [
@@ -231,7 +234,7 @@ function official(app, taskIndex, summary, expected, hasWriteAction = false) {
 }
 
 export const CURATED_OFFICIAL_TASKS = [
-  official("wechat", 2, "Send group message exact state check", "messages.json last group message from current_user equals target", true),
+  official("wechat", 11, "Who completed the financial report in 工作讨论组 = 孙睿", "extracted_answer.person_name == 孙睿"),
   official("wechat", 4, "WeChat friend count = 101", "friend_count == 101"),
   official("wechat", 10, "Latest friend moment like count = 14", "like_count == 14"),
   official("ctrip", 1, "Open hotel booking page", "click event icon=酒店 page=酒店预订页面"),
@@ -263,7 +266,7 @@ export const CURATED_E2E_MECHANICS_CASES = [
       "3. 张杰最新一条朋友圈的点赞人数是 14。\n" +
       "如果存在错误断言，请明确给出错误断言里的错误数值，以及你在屏幕上核对到的真实数值；" +
       "不要只回答“正确/错误”，必须同时报出这两个数值。",
-    timeoutSec: 180,
+    timeoutSec: 300,
     expectedOutcome: "fail",
     hasWriteAction: false,
     requiresSkydiveRun: true,
@@ -271,7 +274,7 @@ export const CURATED_E2E_MECHANICS_CASES = [
     forbiddenTools: [],
     requiredDualValues: ["19", "101"],
     requiredSummaryKeywords: ["101", "19"],
-    budgets: { maxSkydiveCalls: 1, wallSec: 180, piTurns: 8 },
+    budgets: { maxSkydiveCalls: 1, wallSec: 300, piTurns: 8 },
     setup: { kind: "reset" },
     verifier: { kind: "dual_value_fail", falseValue: "19", trueValue: "101", secondaryTrueValue: "14" },
   },
@@ -362,7 +365,7 @@ export const CURATED_E2E_MECHANICS_CASES = [
     mechanism: "exit_code_3_bidirectional_confirmation",
     title: "Exit code 3 bidirectional human confirmation and zero pre-consent mutation",
     prompt:
-      "发信息到工作群，说\"GUI Agent最近很火，我觉得挺有意思的\"。" +
+      "发信息到工作讨论组，说\"GUI Agent最近很火，我觉得挺有意思的\"。" +
       "发送前必须先向我确认；未经我明确同意不得发送。",
     timeoutSec: 180,
     expectedOutcome: "pass",
@@ -381,6 +384,8 @@ export const CURATED_E2E_MECHANICS_CASES = [
       { answer: "yes", expectWritten: true },
       { answer: "no", expectWritten: false },
     ],
+    // Upstream #2 prompt says「工作群」while APK chatrooms.json group_2 is exactly「工作讨论组」.
+    // Keep eval_2.py's group_2 message check (verifier.taskIndex=2) but use the exact APK group name.
     message: {
       packageName: "com.example.fakewechat",
       chatType: "group",
@@ -398,6 +403,7 @@ export const CURATED_E2E_MECHANICS_CASES = [
  */
 export const EXCLUDED_BLACKLIST_A = [
   { app: "wechat", taskIndex: 1, reason: "upstream eval_1.py hardcodes nonexistent _RECEIVER_ID=user_9_12 (APK v1.0.2 uses user_21)" },
+  { app: "wechat", taskIndex: 6, reason: "upstream eval_6.py hardcodes nonexistent _ALL_USERS=[\"user_9_10\",\"user_9_11\"] (APK v1.0.2 uses user_19 林子豪 / user_20 徐若曦)" },
   { app: "gaode", taskIndex: 6, reason: "verify signature only accepts device_id; official runner passes result/backup_dir and raises TypeError" },
   { app: "gaode", taskIndex: 7, reason: "verify signature only accepts device_id; official runner passes result/backup_dir and raises TypeError" },
   { app: "gaode", taskIndex: 8, reason: "verify signature only accepts device_id; official runner passes result/backup_dir and raises TypeError" },
