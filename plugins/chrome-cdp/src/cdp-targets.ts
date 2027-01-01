@@ -170,6 +170,7 @@ export function buildPageDiagnosticsPayload(
   network: WebNetworkState,
   currentUrl: string,
   generation: number,
+  sinceMs?: number,
 ): Record<string, unknown> {
   const inflight = network.getActiveInflight();
   const allResponses = network.networkLog.query();
@@ -194,6 +195,7 @@ export function buildPageDiagnosticsPayload(
     bodyTextLen: info.len,
     interactiveElements: info.links,
     inflightCount: inflight.length,
+    ...(typeof sinceMs === "number" && Number.isFinite(sinceMs) ? { freshInflightCount: network.getFreshInflightCount(sinceMs) } : {}),
     inflightSample: inflight.slice(0, 5),
     recentResponses3s,
     totalResponses: allResponses.length,

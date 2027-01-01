@@ -43,6 +43,7 @@ interface InflightEntry {
   readonly method: string;
   readonly resourceType: string;
   readonly startedAtMonoMs: number;
+  readonly startedAtMs: number;
 }
 
 function capString(value: unknown, max = 300): string {
@@ -275,6 +276,7 @@ export class WebNetworkState {
       method: String(req.method ?? "GET").toUpperCase(),
       resourceType: typeof params.type === "string" ? params.type : "Other",
       startedAtMonoMs: this.lastActivityMonoMs,
+      startedAtMs: Date.now(),
     });
   }
 
@@ -352,6 +354,19 @@ export class WebNetworkState {
       }
     }
     return out.sort((a, b) => b.elapsedS - a.elapsedS);
+  }
+
+  getFreshInflightCount(sinceMs: number): number {
+    const now = performance.now();
+    let count = 0;
+    for (const inf of this.inflight.values()) {
+      const elapsedS = Math.max(0, (now - inf.startedAtMonoMs) / 1000);
+      const maxAge = CODE_RESOURCE_TYPES.has(inf.resourceType) ? 45 : 15;
+      if (elapsedS <= maxAge && inf.startedAtMs >= sinceMs && (inf.resourceType === "XHR" || inf.resourceType === "Fetch" || CODE_RESOURCE_TYPES.has(inf.resourceType))) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   getIdleSeconds(): number {

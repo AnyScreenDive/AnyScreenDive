@@ -735,11 +735,12 @@ class OspDeviceBackend:
             return ActionResult(cmd, False, "STALE_TARGET_GENERATION", 0.0)
         return await dispatch_mobile_action(self, cmd, frame or self.get_latest_frame(), coord_space=self.coord_space)
 
-    async def diagnose_page_health(self, timeout: float = 1.0) -> dict[str, Any] | None:
+    async def diagnose_page_health(self, timeout: float = 1.0, *, since_ms: int | None = None) -> dict[str, Any] | None:
         if self.platform != "web" or self.web_toolkit is None:
             return None
+        args = {"sinceMs": int(since_ms)} if since_ms is not None else {}
         async with asyncio.timeout(timeout):
-            result = await self.web_toolkit.call("page_diagnostics", {}, self)
+            result = await self.web_toolkit.call("page_diagnostics", args, self)
         if not result.ok or not isinstance(result.data, dict):
             return None
         data = result.data
@@ -758,17 +759,19 @@ class OspDeviceBackend:
             **data, "summary": result.summary, "ready_state": data.get("readyState"),
             "body_text_len": data.get("bodyTextLen"), "interactive_elements": data.get("interactiveElements"),
             "inflight_count": data.get("inflightCount"),
+            "fresh_inflight_count": data.get("freshInflightCount"),
         }
 
     async def wait_post_action_network(self, since_mono: float, *, max_wait_s: float = 5.5) -> DeviceFrame | None:
         if self.platform != "web" or self.web_toolkit is None:
             return None
+        since_ms = int((time.time() - max(0.0, time.monotonic() - since_mono)) * 1000) - 50
 
         async def _inflight() -> int:
             with contextlib.suppress(Exception):
-                diag = await self.diagnose_page_health(timeout=1.5)
-                if isinstance(diag, dict):
-                    return max(0, int(diag.get("inflight_count") or 0))
+                diag = await self.diagnose_page_health(timeout=1.5, since_ms=since_ms)
+                if isinstance(diag, dict) and diag.get("fresh_inflight_count") is not None:
+                    return max(0, int(diag["fresh_inflight_count"]))
             return 0
 
         count = await _inflight()

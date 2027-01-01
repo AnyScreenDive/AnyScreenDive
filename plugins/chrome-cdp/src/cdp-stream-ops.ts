@@ -294,6 +294,7 @@ export async function diagnoseSessionHealth(opts: {
   readonly network: WebNetworkState;
   readonly currentUrl: string;
   readonly generation: number;
+  readonly sinceMs?: number;
 }): Promise<Record<string, unknown>> {
   const evalRes = await opts.client.Runtime.evaluate({
     expression: buildPageStateJs(),
@@ -306,7 +307,7 @@ export async function diagnoseSessionHealth(opts: {
     links: 0,
     title: "",
   }) as PageStateSnapshot;
-  return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation);
+  return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation, opts.sinceMs);
 }
 
 export function setSessionCookies(client: CdpClient, cookies: readonly CookieInput[], currentUrl: string) {

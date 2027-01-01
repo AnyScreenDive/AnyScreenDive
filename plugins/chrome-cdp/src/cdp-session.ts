@@ -875,12 +875,12 @@ export class ChromeCdpSession {
     return locateSessionElements({ client: attached.client, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight, frameWidth: this.frameWidth, frameHeight: this.frameHeight, ...opts });
   }
 
-  async diagnosePageHealth(): Promise<Record<string, unknown>> {
+  async diagnosePageHealth(sinceMs?: number): Promise<Record<string, unknown>> {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
     return {
-      ...(await diagnoseSessionHealth({ client: attached.client, network: this.network, currentUrl: this.currentUrl, generation: this.generation })),
+      ...(await diagnoseSessionHealth({ client: attached.client, network: this.network, currentUrl: this.currentUrl, generation: this.generation, sinceMs })),
       activeTargetId: attached.targetId,
     };
   }

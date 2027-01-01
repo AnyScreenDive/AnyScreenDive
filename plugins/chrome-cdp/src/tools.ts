@@ -163,7 +163,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   {
     name: "page_diagnostics",
     description: "Return DOM readiness, inflight network requests, HTTP errors, console errors, and mock hit summary.",
-    params: toJsonSchema(EmptyArgs),
+    params: toJsonSchema(z.object({ sinceMs: z.number().finite().nonnegative().optional() })),
     timeoutMs: 10_000,
     readOnly: true,
     idempotent: true,
@@ -391,7 +391,8 @@ export async function executeChromeTool(
         };
       }
       case "page_diagnostics": {
-        const diag = await session.diagnosePageHealth();
+        const sinceMs = typeof rawArgs.sinceMs === "number" && Number.isFinite(rawArgs.sinceMs) ? rawArgs.sinceMs : undefined;
+        const diag = await session.diagnosePageHealth(sinceMs);
         return {
           ok: true,
           summary: `Page status: ${String(diag.status)} (${String(diag.url)})`,
