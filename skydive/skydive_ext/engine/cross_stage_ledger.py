@@ -167,13 +167,13 @@ class CrossStageLedger:
                 "Prior CrossStageLedger entries (for exact cross-page ID/amount matching):",
                 *(f"- [S{e.stage_index:02d} · {e.source}{' · ' + e.frame_path if e.frame_path else ''}] {e.key} = {e.value}" for e in prior),
             ] if prior else []
-            lines.append('Ledger hint: if this stage shows key order IDs, codes, amounts, balances, or limits needed later, include optional `"ledger_extracts": [{"key": "field_name", "value": "exact_value"}]` in JSON.')
+            lines.append('Ledger hint: if this stage asks to record/note a value or displays key order IDs, codes, amounts, balances, or limits needed later, you MUST include `"ledger_extracts": [{"key": "field_name", "value": "exact_value"}]` in JSON.')
             return "\n" + "\n".join(lines)
         lines = [
             "前序跨页账本（CrossStageLedger，供跨页单号/金额/限额精确核对）：",
             *(f"- [S{e.stage_index:02d} · {e.source}{' · ' + e.frame_path if e.frame_path else ''}] {e.key} = {e.value}" for e in prior),
         ] if prior else []
-        lines.append('跨页账本摘录提示：若本阶段画面包含可供后续页面对账的关键订单号、编号、精确金额、余额或限额，可在 JSON 中附带可选字段 `"ledger_extracts": [{"key": "字段名", "value": "原始完整值"}]`。')
+        lines.append('跨页账本摘录提示：若本阶段要求记录/记住某个数值，或画面包含可供后续页面对账的关键订单号、编号、精确金额、余额或限额，必须在 JSON 中附带 `"ledger_extracts": [{"key": "字段名", "value": "原始完整值"}]`。')
         return "\n" + "\n".join(lines)
 
 

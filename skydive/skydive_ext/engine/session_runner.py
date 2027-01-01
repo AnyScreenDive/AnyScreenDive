@@ -414,8 +414,17 @@ class SessionCoordinator(SessionStageMixin):
                     if (rem2 := dl - time.monotonic()) > 0:
                         await asyncio.sleep(min(0.15, rem2))
             else:
-                with contextlib.suppress(Exception):
-                    fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=1500)
+                dl = time.monotonic() + (0.2 if getattr(self.device, "_stopped", False) else 5.0)
+                while fr is None and (rem := dl - time.monotonic()) > 0:
+                    with contextlib.suppress(Exception):
+                        fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
+                    if fr is None and callable(cap := getattr(self.device, "capture_screen_frame", None)):
+                        with contextlib.suppress(Exception):
+                            fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
+                    if fr is not None or getattr(self.device, "_stopped", False):
+                        break
+                    if (rem2 := dl - time.monotonic()) > 0:
+                        await asyncio.sleep(min(0.2, rem2))
         enc = self._enc(fr)
         if enc is not None:
             self._last_valid_frame = enc
@@ -425,6 +434,11 @@ class SessionCoordinator(SessionStageMixin):
         assert self.executor is not None
         self.frame_seq = max(self.frame_seq, next_seq)
         fr = self._enc(_sh._pick_freshest_frame(self.device, self.executor))
+        if fr is None and not getattr(self.device, "_stopped", False):
+            dl = time.monotonic() + 5.0
+            while fr is None and time.monotonic() < dl and not getattr(self.device, "_stopped", False):
+                time.sleep(0.15)
+                fr = self._enc(_sh._pick_freshest_frame(self.device, self.executor))
         if fr is not None:
             self._last_valid_frame = fr
             return fr

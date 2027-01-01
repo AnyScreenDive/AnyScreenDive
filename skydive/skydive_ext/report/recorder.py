@@ -204,6 +204,7 @@ class EventReporter:
         now_ms = int(time.time() * 1000)
         stages_by_idx: dict[int, StageOutcome] = {}
         total_stages = total_steps = 0
+        prompt_tokens = completion_tokens = total_tokens = 0
         with self._lock:
             if self.events_path.is_file():
                 with contextlib.suppress(Exception):
@@ -218,6 +219,11 @@ class EventReporter:
                             total_stages = max(total_stages, len(raw["stages"]))
                         elif et == "tick":
                             total_steps += 1
+                            tu = raw.get("token_usage") or raw.get("usage")
+                            if isinstance(tu, dict):
+                                prompt_tokens += int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+                                completion_tokens += int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+                                total_tokens += int(tu.get("total_tokens") or 0)
                         elif et == "stage_outcome":
                             with contextlib.suppress(Exception):
                                 st = StageOutcome.model_validate(raw)
@@ -228,6 +234,12 @@ class EventReporter:
             failed_stages = sum(1 for st in stages if st.status == "fail")
             impossible_stages = sum(1 for st in stages if st.status == "impossible")
             meta: dict[str, Any] = {"interrupted": True, "fatal_error": reason, "status": "interrupted"}
+            if total_tokens or prompt_tokens or completion_tokens:
+                meta["token_usage"] = {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens or (prompt_tokens + completion_tokens),
+                }
             if web_forensics:
                 meta["web_forensics"] = web_forensics
             summary = RunSummary(

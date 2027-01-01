@@ -527,6 +527,16 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         if interrupted_flag.is_set():
             return 1
         return outcome_to_exit_code(summary.outcome)
+    except Exception as exc:
+        if not interrupted_flag.is_set() and not (run_dir / "summary.json").is_file():
+            with contextlib.suppress(Exception):
+                reporter.write_interrupted(
+                    case_name=case_name,
+                    platform=platform,
+                    serial=args.device_id or args.serial or "",
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+        raise
     finally:
         if interrupted_flag.is_set():
             flush_done.wait(timeout=4.0)

@@ -675,12 +675,18 @@ class OspDeviceBackend:
         top = els[0]
         if not isinstance(top, dict):
             return
+        data_dict = res.data if isinstance(res.data, dict) else {}
+        vw = float(data_dict.get("viewportWidth") or self.capabilities.native_width or fw or 1)
+        vh = float(data_dict.get("viewportHeight") or self.capabilities.native_height or fh or 1)
+
         def _frame_xy(item: dict[str, Any], fx_def: int, fy_def: int) -> tuple[int, int]:
             if isinstance(item.get("nx"), (int, float)) and isinstance(item.get("ny"), (int, float)):
                 return round(float(item["nx"]) * fw), round(float(item["ny"]) * fh)
             if isinstance(item.get("fx"), (int, float)) and isinstance(item.get("fy"), (int, float)):
                 return int(round(float(item["fx"]))), int(round(float(item["fy"])))
-            return int(item.get("cx", fx_def)), int(item.get("cy", fy_def))
+            if isinstance(item.get("cx"), (int, float)) and isinstance(item.get("cy"), (int, float)) and vw > 0 and vh > 0:
+                return round(float(item["cx"]) * fw / vw), round(float(item["cy"]) * fh / vh)
+            return fx_def, fy_def
 
         cx, cy = _frame_xy(top, px, py)
         txt, tag = str(top.get("text") or "").strip(), str(top.get("tag") or "node").strip()
@@ -725,6 +731,11 @@ class OspDeviceBackend:
     async def swipe(self, nx1: float, ny1: float, nx2: float, ny2: float, duration_ms: int = 300) -> ControlResult:
         x1, y1 = max(0.0, min(1.0, float(nx1))), max(0.0, min(1.0, float(ny1)))
         x2, y2 = max(0.0, min(1.0, float(nx2))), max(0.0, min(1.0, float(ny2)))
+        if self.platform == "web":
+            fr = self.get_latest_frame()
+            vw = float(self.capabilities.native_width or (fr.width if fr and getattr(fr, "width", 0) > 0 else 1600))
+            vh = float(self.capabilities.native_height or (fr.height if fr and getattr(fr, "height", 0) > 0 else 960))
+            return await self.scroll((x1 + x2) / 2.0, (y1 + y2) / 2.0, (x1 - x2) * vw * 1.1, (y1 - y2) * vh * 1.1)
         clamped_dur = max(0, min(10_000, int(duration_ms)))
         steps = 6
         base_wait, rem = divmod(clamped_dur, steps)

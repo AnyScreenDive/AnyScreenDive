@@ -301,6 +301,30 @@ export async function applyChromeViewport(
         2_500,
         "Browser.setWindowBounds",
       ).catch(() => {});
+      await withCdpTimeout(client.Page.bringToFront(), 1_500, "Page.bringToFront").catch(() => {});
+      await withCdpTimeout(
+        Promise.resolve(client.send("Emulation.setFocusEmulationEnabled" as Parameters<CdpClient["send"]>[0], { enabled: true } as never)),
+        1_500,
+        "Emulation.setFocusEmulationEnabled",
+      ).catch(() => {});
+      const innerRes = await withCdpTimeout(
+        client.Runtime.evaluate({
+          expression: "({ w: window.innerWidth, h: window.innerHeight })",
+          returnByValue: true,
+        }),
+        1_500,
+        "Runtime.innerViewport",
+      ).catch(() => null);
+      const inner = innerRes?.result?.value as { w?: unknown; h?: unknown } | undefined;
+      if (Number(inner?.w) === width && Number(inner?.h) === height) {
+        await waitForRafCommits(client);
+        return;
+      }
+      await withCdpTimeout(
+        client.Emulation.setDeviceMetricsOverride({ width, height, deviceScaleFactor, mobile: false }),
+        2_500,
+        "Emulation.setDeviceMetricsOverride",
+      ).catch(() => {});
       await waitForRafCommits(client);
       return;
     }
@@ -617,6 +641,15 @@ export async function executeMappedCdpInput(
             onScrollFeedback(formatScrollFeedback(before, after, x, y, dx, dy));
           }
         }
+      } else if (cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mousePressed") {
+        const mx = typeof cmd.params.x === "number" ? cmd.params.x : 0;
+        const my = typeof cmd.params.y === "number" ? cmd.params.y : 0;
+        await withCdpTimeout(
+          client.Input.dispatchMouseEvent({ type: "mouseMoved", x: mx, y: my } as never),
+          1_000,
+          "Input.mouseMovedBeforePress",
+        ).catch(() => {});
+        await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
       } else {
         await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
       }
