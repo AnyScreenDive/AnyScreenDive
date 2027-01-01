@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { scoreTaskRun } from "../sdk/scorer.mjs";
+import { collectTelemetry } from "../sdk/telemetry.mjs";
 import {
   webarenaShoppingAdminSuite,
   verifyConcurrentAdminSessions,
@@ -879,4 +880,104 @@ test("evals source contains zero legacy scratch-path hardcoding", async () => {
     if (content.includes(needle)) offenders.push(path.relative(REPO_ROOT, file));
   }
   assert.deepEqual(offenders, []);
+});
+
+test("collectTelemetry excludes INSUFFICIENT_TASK_BUDGET refusals from skydiveCallCount and retry penalty", async (t) => {
+  const refusal = JSON.stringify({
+    ok: false, outcome: "inconclusive", errorCode: "INSUFFICIENT_TASK_BUDGET",
+    taskRemainingSec: 16, minRequiredSec: 35, message: "Insufficient remaining task budget",
+  });
+  const realCard = { runId: "run-real-1", runDirectoryPath: "/nonexistent/run-real-1" };
+  const sessionJson = {
+    session: {
+      sessionId: "sess-budget-refusal",
+      messages: [{
+        role: "assistantTurn",
+        tokenUsage: { input: 100, output: 50 },
+        toolCalls: [
+          { id: "c1", toolName: "run_skydive_case", status: "done", runCard: realCard, outputPreview: "Skydive run run-real-1: inconclusive (INSUFFICIENT_TASK_BUDGET)" },
+          { id: "c2", toolName: "run_skydive_case", status: "done", outputPreview: refusal },
+          { id: "c3", toolName: "run_skydive_case", status: "done", outputPreview: refusal },
+        ],
+      }],
+    },
+  };
+  const tel = await collectTelemetry({ sessionJson });
+  assert.equal(tel.toolCallCount, 3);
+  assert.equal(tel.skydiveCallCount, 1);
+  assert.equal(tel.refusedSkydiveCallCount, 2);
+  const scored = scoreTaskRun({
+    task: baseTask({ budgets: { ...baseTask().budgets, maxSkydiveCalls: 2 }, forbiddenTools: [] }),
+    execResult: baseExec(),
+    telemetry: tel,
+    verifyResult: { passed: true, metricName: "SR", metricValue: 1, reason: "ok", subMetrics: { observedOutcome: "pass" } },
+  });
+  assert.equal(scored.health.breakdown.retry.score, 5);
+  assert.equal(scored.toolStats.skydiveCallCount, 1);
+  assert.equal(scored.toolStats.refusedSkydiveCallCount, 2);
+
+  const dataDir = await makeTempDir(t, "asd-refusal-jsonl-");
+  const rawPath = path.join(dataDir, "raw.jsonl");
+  await fsp.writeFile(rawPath, [
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "r1", name: "run_skydive_case", arguments: {} }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "r1", isError: false, content: [{ type: "text", text: refusal }], details: { errorCode: "INSUFFICIENT_TASK_BUDGET" } } },
+  ].map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
+  await fsp.mkdir(path.join(dataDir, "pi-sessions"), { recursive: true });
+  await fsp.writeFile(path.join(dataDir, "pi-sessions", "s-raw.jsonl.ref"), `${rawPath}\n`, "utf8");
+  const rawTel = await collectTelemetry({ dataDir, sessionId: "s-raw" });
+  assert.equal(rawTel.skydiveCallCount, 0);
+  assert.equal(rawTel.refusedSkydiveCallCount, 1);
+});
+
+test("suite timeout env overrides apply valid positive integers and ignore invalid values", async (t) => {
+  const keys = [
+    "ASD_EVAL_WEB_RO_TIMEOUT_SEC",
+    "ASD_EVAL_WEB_WRITE_TIMEOUT_SEC",
+    "ASD_EVAL_ANDROID_SHORT_TIMEOUT_SEC",
+    "ASD_EVAL_ANDROID_LONG_TIMEOUT_SEC",
+  ];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+  for (const k of keys) delete process.env[k];
+  const webDefault = await webarenaShoppingAdminSuite.listTasks({ preset: "full", includeMutations: true });
+  assert.equal(webDefault.find((x) => x.id === "0").timeoutSec, 240);
+  assert.equal(webDefault.find((x) => x.id === "453").timeoutSec, 420);
+  const appDefault = await appsimSuite.listTasks({ preset: "full" });
+  assert.equal(appDefault.find((x) => x.id === "APP-JD-9").timeoutSec, 180);
+  assert.equal(appDefault.find((x) => x.id === "APP-JD-21").timeoutSec, 228);
+
+  process.env.ASD_EVAL_WEB_RO_TIMEOUT_SEC = "180";
+  process.env.ASD_EVAL_WEB_WRITE_TIMEOUT_SEC = "240";
+  process.env.ASD_EVAL_ANDROID_SHORT_TIMEOUT_SEC = "150";
+  process.env.ASD_EVAL_ANDROID_LONG_TIMEOUT_SEC = "210";
+  const webOver = await webarenaShoppingAdminSuite.listTasks({ preset: "full", includeMutations: true });
+  assert.equal(webOver.find((x) => x.id === "0").timeoutSec, 180);
+  assert.equal(webOver.find((x) => x.id === "0").budgets.wallSec, 180);
+  assert.equal(webOver.find((x) => x.id === "453").timeoutSec, 240);
+  assert.equal(webOver.find((x) => x.id === "453").budgets.wallSec, 240);
+  const appOver = await appsimSuite.listTasks({ preset: "full" });
+  assert.equal(appOver.find((x) => x.id === "APP-JD-9").timeoutSec, 150);
+  assert.equal(appOver.find((x) => x.id === "APP-JD-21").timeoutSec, 210);
+
+  const webE2EOver = await webarenaShoppingAdminSuite.listTasks({ preset: "curated" });
+  assert.equal(webE2EOver.find((x) => x.id === "WA-E2E-01").timeoutSec, 180);
+  assert.equal(webE2EOver.find((x) => x.id === "WA-E2E-06").timeoutSec, 240);
+  const appE2EOver = await appsimSuite.listTasks({ preset: "curated" });
+  assert.equal(appE2EOver.find((x) => x.id === "APP-E2E-05").timeoutSec, 150);
+  assert.equal(appE2EOver.find((x) => x.id === "APP-E2E-03").timeoutSec, 210);
+
+  for (const [k, bad] of [["ASD_EVAL_WEB_RO_TIMEOUT_SEC", "0"], ["ASD_EVAL_WEB_WRITE_TIMEOUT_SEC", "-5"], ["ASD_EVAL_ANDROID_SHORT_TIMEOUT_SEC", "12.5"], ["ASD_EVAL_ANDROID_LONG_TIMEOUT_SEC", "abc"]]) {
+    process.env[k] = bad;
+  }
+  const webBad = await webarenaShoppingAdminSuite.listTasks({ preset: "full", includeMutations: true });
+  assert.equal(webBad.find((x) => x.id === "0").timeoutSec, 240);
+  assert.equal(webBad.find((x) => x.id === "453").timeoutSec, 420);
+  const appBad = await appsimSuite.listTasks({ preset: "full" });
+  assert.equal(appBad.find((x) => x.id === "APP-JD-9").timeoutSec, 180);
+  assert.equal(appBad.find((x) => x.id === "APP-JD-21").timeoutSec, 228);
 });

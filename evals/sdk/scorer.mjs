@@ -429,6 +429,7 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
     toolNames,
     toolCallCount: totalToolCalls,
     skydiveCallCount: skydiveCalls,
+    refusedSkydiveCallCount: num(tel.refusedSkydiveCallCount),
     toolErrorCount,
     maxToolResultBytes,
   };
@@ -449,7 +450,7 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
     telemetry: {
       piEffectiveTokens, piInputTokens: tokenBill.piInputTokens, piOutputTokens: tokenBill.piOutputTokens, piTurns,
       cacheRead: tokenBill.cacheRead, cacheHitRate, toolNames, toolCallCount: totalToolCalls,
-      skydiveCallCount: skydiveCalls, toolErrorCount, maxToolResultBytes, totalSteps, passedStages, totalStages,
+      skydiveCallCount: skydiveCalls, refusedSkydiveCallCount: toolStats.refusedSkydiveCallCount, toolErrorCount, maxToolResultBytes, totalSteps, passedStages, totalStages,
       skydiveTokens, skydiveInputTokens: tokenBill.skydiveInputTokens,
       skydiveCacheReadTokens: tokenBill.skydiveCacheReadTokens, skydiveOutputTokens: tokenBill.skydiveOutputTokens,
       skydiveTokenUsageEstimated: tokenBill.skydiveTokenUsageEstimated, model: tel.model ?? null,

@@ -853,3 +853,48 @@ def test_run_loader_pi_review_override_ignores_stale_verification_state(tmp_path
     assert card.outcome == "pass" and card.stagesPassed == 2 and card.totalStages == 2
     assert card.stages[1]["stageStatus"] == "pass" and card.stages[1]["auditVerdict"] == "pass"
     assert card.stages[1]["verificationState"] == "audited_pass"
+
+
+def test_stage_tick_frames_and_run_loader_fallback_for_unaudited_and_cancelled_stages(tmp_path: Path) -> None:
+    from skydive_ext.report.schema import select_representative_stage_frames
+
+    assert select_representative_stage_frames([]) == []
+    assert select_representative_stage_frames(["a.jpg", "b.jpg", "a.jpg", "c.jpg"]) == ["a.jpg", "b.jpg", "c.jpg"]
+    assert select_representative_stage_frames(["f1", "f2", "f3", "f4", "f5", "f6"], limit=4) == ["f1", "f4", "f5", "f6"]
+
+    run_dir = tmp_path / "b1_frames"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(json.dumps({
+        "run_id": "r_b1", "case_name": "c", "platform": "android", "ok": False, "outcome": "inconclusive",
+        "passed_stages": 1, "failed_stages": 1, "inconclusive_count": 1, "total_stages": 3,
+        "stages": [
+            {
+                "stage_index": 1, "status": "error", "error": "timeout",
+                "tick_frames": ["frames/tick_001.jpg", "frames/tick_005.jpg", "frames/tick_006.jpg", "frames/ckpt_S01_settled.jpg"],
+            },
+            {
+                "stage_index": 2, "status": "pass",
+                "audit": {"verdict": "inconclusive", "ok": False, "why": "drain timeout", "frame_paths": []},
+            },
+            {
+                "stage_index": 3, "status": "pass",
+                "tick_frames": ["frames/tick_010.jpg"],
+                "audit": {"verdict": "pass", "ok": True, "why": "ok", "frame_paths": ["frames/aud_s3.jpg"]},
+            },
+        ],
+    }), encoding="utf-8")
+    events = [
+        {"event_type": "checkpoint", "run_id": "r_b1", "stage_index": 2, "label": "stage_start", "frame_path": "frames/ckpt_S02_start.jpg"},
+        *[{"event_type": "tick", "run_id": "r_b1", "stage_index": 2, "tick_index": i, "frame_path": f"frames/tick_s2_{i}.jpg"} for i in range(1, 6)],
+        {"event_type": "checkpoint", "run_id": "r_b1", "stage_index": 2, "label": "stage_settled", "frame_path": "frames/ckpt_S02_settled.jpg"},
+    ]
+    (run_dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    card = build_run_card(run_dir)
+    assert card.stages[0]["framePaths"] == [
+        "frames/tick_001.jpg", "frames/tick_005.jpg", "frames/tick_006.jpg", "frames/ckpt_S01_settled.jpg",
+    ]
+    assert card.stages[1]["framePaths"] == [
+        "frames/ckpt_S02_start.jpg", "frames/tick_s2_4.jpg", "frames/tick_s2_5.jpg", "frames/ckpt_S02_settled.jpg",
+    ]
+    assert card.stages[2]["framePaths"] == ["frames/aud_s3.jpg"]

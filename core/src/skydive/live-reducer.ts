@@ -13,6 +13,7 @@ import type {
   TokenUsage,
 } from "@anyscreendive/protocol";
 import {
+  collectRawStageFrames,
   deriveFailureKind,
   deriveVerificationState,
   isInconclusiveToken,
@@ -25,11 +26,13 @@ import {
   parseFailureKind,
   parseStringList,
   parseVerificationState,
+  sampleRepresentativeItems,
   type RunFailureKind,
   type StageVerificationState,
 } from "./run-card-fields.ts";
 
 export {
+  collectRawStageFrames,
   deriveFailureKind,
   deriveVerificationState,
   isInconclusiveToken,
@@ -42,6 +45,7 @@ export {
   parseFailureKind,
   parseStringList,
   parseVerificationState,
+  sampleRepresentativeItems,
   type RunFailureKind,
   type StageVerificationState,
 } from "./run-card-fields.ts";
@@ -424,7 +428,8 @@ function applyAuditPayload(
   ).trim();
   if (reviewReason) stage.auditReviewReason = reviewReason;
   if (Array.isArray(rawAudit.frame_paths)) {
-    stage.framePaths = rawAudit.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+    const auditFrames = rawAudit.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+    if (auditFrames.length) stage.framePaths = auditFrames;
   }
   if (Array.isArray(rawAudit.key_points_checked ?? rawAudit.key_points)) {
     stage.keyPoints = parseKeyPoints(rawAudit.key_points_checked ?? rawAudit.key_points, stageIndex);
@@ -528,8 +533,9 @@ export function applySkydiveSummarySnapshot(
       if (topNeedsReview !== undefined) stage.auditNeedsReview = topNeedsReview;
       const topReviewReason = asStr(rec.auditReviewReason ?? rec.review_reason).trim();
       if (topReviewReason) stage.auditReviewReason = topReviewReason;
-      if (Array.isArray(rec.frame_paths)) {
-        stage.framePaths = rec.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+      if (!stage.framePaths?.length) {
+        const fallbackFrames = collectRawStageFrames(rec);
+        if (fallbackFrames.length) stage.framePaths = fallbackFrames;
       }
       if (Array.isArray(rec.roi_crops)) {
         const crops = parseRoiCrops(rec.roi_crops, idx);
@@ -812,9 +818,8 @@ export function applySkydiveEvent(
       }
       const evidenceFrame = asStr(event.evidenceFrame ?? event.evidence_frame).trim();
       if (evidenceFrame) st.evidenceFrame = evidenceFrame;
-      if (Array.isArray(event.frame_paths)) {
-        st.framePaths = event.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
-      }
+      const stageFrames = collectRawStageFrames(event);
+      if (stageFrames.length) st.framePaths = stageFrames;
       const nestedAudit = asRec(event.audit);
       if (nestedAudit) applyAuditPayload(card, st, nestedAudit, idx);
       const topObserved = asStr(

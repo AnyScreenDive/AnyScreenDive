@@ -7,6 +7,7 @@ import base64
 import contextlib
 import inspect
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
@@ -36,6 +37,10 @@ from .credentials import mask_secrets, redact_value
 from .parser_ext import parse_mobile_action_line
 from .profiles import ModelProfile, resolve_profile
 
+DEFAULT_FAST_ACTION_TIMEOUT_S = 25.0
+FAST_ACTION_TIMEOUT_RETRY_MIN_BUDGET_S = 8.0
+FAST_ACTION_MAX_TIMEOUT_RETRIES = 1
+_log = logging.getLogger(__name__)
 _GUARDS_INSTALLED = False
 _ORIG_ESTIMATE_IMAGE_TOKENS = ScreenFrame.estimate_image_tokens
 _SCROLL_LIKE_VERBS = frozenset({"scroll", "swipe"})
@@ -223,11 +228,11 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         )
         self.provider = _cr.resolve_llm_provider(provider)
         self.slot_id, self._max_retries = slot_id, max(0, max_retries)
-        default_wall = float(getattr(cfg, "timeout_s", 60.0) or 60.0)
+        default_wall = float(getattr(cfg, "timeout_s", DEFAULT_FAST_ACTION_TIMEOUT_S) or DEFAULT_FAST_ACTION_TIMEOUT_S)
         self.wall_timeout_s = (
             max(0.05, min(300.0, float(wall_timeout_s)))
             if wall_timeout_s is not None
-            else max(30.0, min(90.0, default_wall))
+            else max(5.0, min(DEFAULT_FAST_ACTION_TIMEOUT_S, default_wall))
         )
         self.deadline_monotonic = float(deadline_monotonic) if deadline_monotonic is not None else None
         self.last_error_code = ""
@@ -390,54 +395,50 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.last_usage, self.last_ttft_ms, self.last_error_code = {}, None, ""
-        t0, endpoint, total_attempts, attempt = time.perf_counter(), self._completions_endpoint(), self._max_retries + 1, 0
-        eff_timeout = _wb.resolve_call_timeout(float(self.wall_timeout_s), self.deadline_monotonic)
-        if eff_timeout is None:
-            self.last_error_code = _wb.BUDGET_EXHAUSTED
-            raise _sllm.StructuredLLMError(
-                "Fast action LLM wall budget exhausted", error_code=_wb.BUDGET_EXHAUSTED,
-                phase="fast_action", retryable=False, elapsed_ms=0.0, cause="budget_exhausted",
-                provider=self.provider, model=self.cfg.model,
-            )
-        deadline = time.monotonic() + eff_timeout
-        is_anth = self._is_anthropic()
-        fallback_used = False
-        while attempt < total_attempts:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                budget_stop = _wb.budget_exhausted(self.deadline_monotonic)
-                code = _wb.BUDGET_EXHAUSTED if budget_stop else "LLM_TIMEOUT"
-                self.last_error_code = code
+        t0, endpoint = time.perf_counter(), self._completions_endpoint()
+        http_retries_used = timeout_retries_used = attempts_made = 0
+        is_anth, fallback_used = self._is_anthropic(), False
+        while True:
+            eff_timeout = _wb.resolve_call_timeout(float(self.wall_timeout_s), self.deadline_monotonic)
+            if eff_timeout is None:
+                self.last_error_code = _wb.BUDGET_EXHAUSTED
                 raise _sllm.StructuredLLMError(
-                    "Fast action LLM wall budget exhausted" if budget_stop else f"Fast action LLM wall-time watchdog expired after {self.wall_timeout_s:.1f}s",
-                    error_code=code, phase="fast_action", retryable=not budget_stop,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    cause="budget_exhausted" if budget_stop else "wall_timeout",
+                    "Fast action LLM wall budget exhausted", error_code=_wb.BUDGET_EXHAUSTED,
+                    phase="fast_action", retryable=False, attempts=attempts_made,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0, cause="budget_exhausted",
                     provider=self.provider, model=self.cfg.model,
                 )
+            attempts_made += 1
+            attempt_deadline = time.monotonic() + eff_timeout
             yielded_any = False
             anth_usage: dict[str, int] = {}
             try:
-                async with asyncio.timeout(max(0.1, remaining)):
+                async with asyncio.timeout(max(0.1, eff_timeout)):
                     async with self._client.stream(
                         "POST", endpoint, headers=self._headers(), json=self.build_fast_action_payload(messages)
                     ) as resp:
-                        if _sllm.is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05 and not _wb.budget_exhausted(self.deadline_monotonic):
+                        if (
+                            _sllm.is_transient_http_status(resp.status_code)
+                            and http_retries_used < self._max_retries
+                            and (attempt_deadline - time.monotonic()) > 0.05
+                            and not _wb.budget_exhausted(self.deadline_monotonic)
+                        ):
                             await resp.aread()
-                            await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
-                            attempt += 1
+                            http_retries_used += 1
+                            await asyncio.sleep(min(0.35 * http_retries_used, max(0.0, attempt_deadline - time.monotonic())))
                             continue
                         if resp.status_code >= 400:
                             body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
                             if not yielded_any and not fallback_used and self._try_http_fallback(resp.status_code, body):
                                 fallback_used = True
                                 endpoint = self._completions_endpoint()
+                                attempts_made -= 1
                                 continue
                             self.last_error_code = f"LLM_HTTP_{resp.status_code}"
                             raise _sllm.StructuredLLMError(
                                 f"Fast action LLM HTTP {resp.status_code}: {body}",
                                 error_code=f"LLM_HTTP_{resp.status_code}", phase="fast_action",
-                                retryable=_sllm.is_transient_http_status(resp.status_code), attempts=attempt + 1,
+                                retryable=_sllm.is_transient_http_status(resp.status_code), attempts=attempts_made,
                                 elapsed_ms=(time.perf_counter() - t0) * 1000.0, cause=body[:160],
                                 provider=self.provider, model=self.cfg.model,
                             )
@@ -481,30 +482,50 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                             record_active_usage(self.last_usage)
                         return
             except (TimeoutError, httpx.TimeoutException) as exc:
-                exhausted = (deadline - time.monotonic()) <= 0.05 or _wb.budget_exhausted(self.deadline_monotonic)
-                if not yielded_any and not exhausted and attempt + 1 < total_attempts:
-                    await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
-                    attempt += 1
-                    continue
+                shared_rem = _wb.remaining_wall_s(self.deadline_monotonic)
                 budget_stop = _wb.budget_exhausted(self.deadline_monotonic)
+                can_retry_timeout = (
+                    not yielded_any
+                    and not budget_stop
+                    and timeout_retries_used < FAST_ACTION_MAX_TIMEOUT_RETRIES
+                    and (shared_rem is None or shared_rem >= FAST_ACTION_TIMEOUT_RETRY_MIN_BUDGET_S)
+                )
+                if can_retry_timeout:
+                    timeout_retries_used += 1
+                    wait_s = min(0.35, float(self.wall_timeout_s))
+                    if shared_rem is not None:
+                        wait_s = min(wait_s, max(0.0, shared_rem - 0.5))
+                    _log.warning(
+                        "Fast action LLM attempt timed out after %.1fs (LLM_TIMEOUT); retrying tick once (%d/%d, remaining_budget=%s)",
+                        eff_timeout, timeout_retries_used, FAST_ACTION_MAX_TIMEOUT_RETRIES,
+                        f"{shared_rem:.1f}s" if shared_rem is not None else "unbounded",
+                    )
+                    if wait_s > 0.0:
+                        await asyncio.sleep(wait_s)
+                    continue
                 code = _wb.BUDGET_EXHAUSTED if budget_stop else "LLM_TIMEOUT"
                 self.last_error_code = code
                 raise _sllm.StructuredLLMError(
                     "Fast action LLM wall budget exhausted" if budget_stop else f"Fast action LLM request timed out ({type(exc).__name__})",
                     error_code=code, phase="fast_action", retryable=not budget_stop,
-                    attempts=attempt + 1, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    attempts=attempts_made, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     cause="budget_exhausted" if budget_stop else type(exc).__name__,
                     provider=self.provider, model=self.cfg.model,
                 ) from exc
             except Exception as exc:
-                if not yielded_any and _sllm.is_transient_httpx_exc(exc) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05 and not _wb.budget_exhausted(self.deadline_monotonic):
-                    await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
-                    attempt += 1
+                if (
+                    not yielded_any
+                    and _sllm.is_transient_httpx_exc(exc)
+                    and http_retries_used < self._max_retries
+                    and (attempt_deadline - time.monotonic()) > 0.05
+                    and not _wb.budget_exhausted(self.deadline_monotonic)
+                ):
+                    http_retries_used += 1
+                    await asyncio.sleep(min(0.35 * http_retries_used, max(0.0, attempt_deadline - time.monotonic())))
                     continue
                 if isinstance(exc, _sllm.StructuredLLMError):
                     self.last_error_code = exc.error_code
                 raise
-            attempt += 1
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, repair_attempt: int = 0) -> LLMCallResult:
         eff_timeout = _wb.resolve_call_timeout(float(self.wall_timeout_s), self.deadline_monotonic)

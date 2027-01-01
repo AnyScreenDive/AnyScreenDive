@@ -115,6 +115,25 @@ class AuditResult(BaseModel):
         return self
 
 
+def select_representative_stage_frames(paths: list[str] | tuple[str, ...], *, limit: int = 4) -> list[str]:
+    """Keep up to ``limit`` unique non-empty relative paths (first + last ``limit - 1``)."""
+    cap = max(0, int(limit))
+    if cap == 0:
+        return []
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        item = str(raw or "").strip()
+        if item and item not in seen:
+            seen.add(item)
+            unique.append(item)
+    if len(unique) <= cap:
+        return unique
+    if cap == 1:
+        return [unique[-1]]
+    return [unique[0], *unique[-(cap - 1) :]]
+
+
 class StageOutcome(BaseModel):
     event_type: Literal["stage_outcome"] = "stage_outcome"
     run_id: str
@@ -135,6 +154,7 @@ class StageOutcome(BaseModel):
     superseded_by_replan: int | None = None
     superseded_reason: str | None = None
     checkpoints: list[CheckpointEvent] = Field(default_factory=list)
+    tick_frames: list[str] = Field(default_factory=list)
     forensics_path: str | None = None
     forensics_summary: dict[str, Any] | None = None
     meta: dict[str, Any] = Field(default_factory=dict)

@@ -108,9 +108,6 @@ export function formatSkydiveResultSummary(
   };
 
   const rawLedger = Array.isArray(payload.ledger) ? dedupeLedgerEntries(payload.ledger) : [];
-  if (Array.isArray(payload.ledger) && rawLedger.length < payload.ledger.length) {
-    shortened.add("duplicate ledger entries");
-  }
   const ledgerSlice =
     rawLedger.length > MAX_LEDGER_SUMMARY_ENTRIES ? rawLedger.slice(0, MAX_LEDGER_SUMMARY_ENTRIES) : rawLedger;
   if (rawLedger.length > MAX_LEDGER_SUMMARY_ENTRIES) {

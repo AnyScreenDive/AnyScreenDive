@@ -45,8 +45,21 @@ function officialTaskId(app, taskIndex) {
 function lookupCatalog(app, taskIndex) {
   return (FULL_TASK_CATALOG[app] ?? []).find((item) => item.taskIndex === taskIndex) ?? null;
 }
+function parsePositiveIntEnv(name) {
+  const raw = String(process.env[name] ?? "").trim();
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+function applyAndroidTimeoutOverride(defaultTimeoutSec) {
+  const envName =
+    defaultTimeoutSec <= 180
+      ? "ASD_EVAL_ANDROID_SHORT_TIMEOUT_SEC"
+      : "ASD_EVAL_ANDROID_LONG_TIMEOUT_SEC";
+  return parsePositiveIntEnv(envName) ?? defaultTimeoutSec;
+}
 function timeoutFor(steps) {
-  return Math.min(480, Math.max(180, 120 + Math.ceil(Number(steps) || 4) * 12));
+  return applyAndroidTimeoutOverride(Math.min(480, Math.max(180, 120 + Math.ceil(Number(steps) || 4) * 12)));
 }
 function buildOfficialTask(app, taskIndex, { preset, curatedEntry } = {}) {
   const meta = APPSIM_APPS[app];
@@ -95,12 +108,18 @@ function makeConfirmAnswerPolicy({ deviceId, state, task }) {
 }
 function buildE2ETask(caseMeta, preset = "curated") {
   const meta = APPSIM_APPS[caseMeta.app];
+  const defaultTimeoutSec = caseMeta.timeoutSec;
+  const timeoutSec = applyAndroidTimeoutOverride(defaultTimeoutSec);
+  const budgets = {
+    ...(caseMeta.budgets ?? {}),
+    ...(timeoutSec !== defaultTimeoutSec && caseMeta.budgets && "wallSec" in caseMeta.budgets ? { wallSec: timeoutSec } : {}),
+  };
   const task = {
     id: caseMeta.id, suiteId: SUITE_ID, title: caseMeta.title, track: "e2e_mechanics", targetKind: "android",
-    prompt: caseMeta.prompt, timeoutSec: caseMeta.timeoutSec, expectedOutcome: caseMeta.expectedOutcome,
+    prompt: caseMeta.prompt, timeoutSec, expectedOutcome: caseMeta.expectedOutcome,
     hasWriteAction: Boolean(caseMeta.hasWriteAction), requiresSkydiveRun: caseMeta.requiresSkydiveRun !== false,
     expectedTools: [...(caseMeta.expectedTools ?? [])], forbiddenTools: [...(caseMeta.forbiddenTools ?? [])],
-    requiredSummaryKeywords: [...(caseMeta.requiredSummaryKeywords ?? [])], budgets: { ...(caseMeta.budgets ?? {}) },
+    requiredSummaryKeywords: [...(caseMeta.requiredSummaryKeywords ?? [])], budgets,
     meta: {
       kind: "e2e", pluginId: "usb-android", preset, caseId: caseMeta.id, mechanism: caseMeta.mechanism, app: caseMeta.app,
       appEnum: meta?.appEnum ?? null, packageName: meta?.packageName ?? null, mainActivity: meta?.mainActivity ?? ".MainActivity",

@@ -578,12 +578,18 @@ class SessionStageMixin:
                 native_frame=native_frame, native_frame_path=native_path,
                 wait_for_prior=bool(getattr(step, "depends_on_prior_stage", False)),
             )
+        tl_sorted = _sh._sort_stage_timeline(list(self.stage_timeline))
+        tick_frames = _rs.select_representative_stage_frames(
+            [*(str(e["frame_path"]) for e in tl_sorted if e.get("frame_path")), *([ckpt_fp] if ckpt_fp else [])],
+            limit=4,
+        )
         outcome = _rs.StageOutcome(
             run_id=self.run_id, stage_index=step.index, stage_name=f"S{step.index}", goal=step.action,
             status=stage_status, steps=steps_taken, elapsed_ms=round((time.perf_counter() - stage_t0) * 1000.0, 1),
             video_start_ms=video_start_ms, video_end_ms=self._video_offset_ms(), error=stage_error,
             final_reflection=getattr(self, "_stage_last_reflection", None) or None,
-            checkpoints=checkpoints, meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
+            checkpoints=checkpoints, tick_frames=tick_frames,
+            meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
         )
         if self.cfg.capture_failure_forensics:
             await _sh._refresh_osp_web_forensics(self.device)

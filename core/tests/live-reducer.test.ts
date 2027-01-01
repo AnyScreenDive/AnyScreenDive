@@ -932,3 +932,43 @@ test("runSkydiveCase hydrates live card and result with canonical run-card fidel
     await rm(runsDir, { recursive: true, force: true });
   }
 });
+
+test("runSkydiveCase preserves tick_frames/checkpoints when audit is null or empty", async () => {
+  const runsDir = await mkdtemp(path.join(os.tmpdir(), "asd-runner-b1-"));
+  try {
+    const childScript = path.join(runsDir, "child.mjs");
+    await writeFile(
+      childScript,
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        "const args = process.argv.slice(2);",
+        'const runId = args[args.indexOf("--run-id") + 1];',
+        'const dir = path.join(args[args.indexOf("--runs-dir") + 1], runId);',
+        "mkdirSync(path.join(dir, 'frames'), { recursive: true });",
+        "for (const f of ['tick_001.jpg', 'ckpt_S02_settled.jpg']) writeFileSync(path.join(dir, 'frames', f), 'jpg');",
+        "writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ run_id: runId, outcome: 'inconclusive', passed_stages: 0, total_stages: 2, stages: [",
+        "  { stage_index: 1, goal: 'S1', status: 'error', audit: null, tick_frames: ['frames/tick_001.jpg'] },",
+        "  { stage_index: 2, goal: 'S2', status: 'fail', audit: { verdict: 'inconclusive', ok: false, frame_paths: [] }, checkpoints: [{ label: 'settled', frame_path: 'frames/ckpt_S02_settled.jpg' }] },",
+        "] }));",
+      ].join("\n"),
+      "utf8",
+    );
+    const result = await runSkydiveCase({
+      runsDir,
+      pythonPath: process.execPath,
+      runId: "run-b1-loader",
+      prompt: "Check",
+      platform: "web",
+      ospBaseUrl: "http://127.0.0.1:1",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("dev-1"),
+      llm: { baseUrl: "http://127.0.0.1:1/v1", model: "fixture" },
+      resolveLaunch: (req) => ({ python: process.execPath, argv: [childScript, "--runs-dir", req.runsDir, "--run-id", req.runId] }),
+    });
+    assert.deepEqual(result.card.stages[0]?.framePaths, ["frames/tick_001.jpg"]);
+    assert.deepEqual(result.card.stages[1]?.framePaths, ["frames/ckpt_S02_settled.jpg"]);
+  } finally {
+    await rm(runsDir, { recursive: true, force: true });
+  }
+});

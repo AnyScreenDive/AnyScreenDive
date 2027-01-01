@@ -362,6 +362,29 @@ function extractRunModel(summary, events) {
   return null;
 }
 
+export function isBudgetRefusedSkydiveCall(toolCall, { details, outputPreview, error } = {}) {
+  const tc = asRecord(toolCall) ?? {};
+  const name = String(tc.toolName ?? tc.name ?? "").trim();
+  if (name !== "run_skydive_case") return false;
+  if (asRecord(tc.runCard) || (typeof tc.runId === "string" && tc.runId.trim())) return false;
+  const det = asRecord(details ?? tc.details);
+  if (det && (asRecord(det.runCard) || (typeof det.runId === "string" && det.runId.trim()))) return false;
+  if (det?.errorCode === "INSUFFICIENT_TASK_BUDGET") return true;
+  if (tc.errorCode === "INSUFFICIENT_TASK_BUDGET") return true;
+  for (const raw of [outputPreview, tc.outputPreview, error, tc.error]) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") || !trimmed.includes("INSUFFICIENT_TASK_BUDGET")) continue;
+    try {
+      const parsed = asRecord(JSON.parse(trimmed));
+      if (parsed?.errorCode === "INSUFFICIENT_TASK_BUDGET" && !parsed.runId && !parsed.runCard) return true;
+    } catch {
+      // Ignore non-JSON preview text.
+    }
+  }
+  return false;
+}
+
 export function isInterruptedSummary(summary) {
   const record = asRecord(summary);
   if (!record) return false;

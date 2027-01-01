@@ -5,8 +5,8 @@ import { LRUCache } from "lru-cache";
 import PQueue from "p-queue";
 import { SessionController, type SessionControllerOptions } from "./session-controller.ts";
 
-const DEFAULT_MAX_SESSIONS = 32;
-const DEFAULT_MAX_IDLE_SESSIONS = 12;
+const DEFAULT_MAX_SESSIONS = 48;
+const DEFAULT_MAX_IDLE_SESSIONS = 16;
 const DEFAULT_IDLE_TTL_MS = 4 * 60_000;
 const DEFAULT_ORPHAN_TTL_MS = 15 * 60_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 30_000;

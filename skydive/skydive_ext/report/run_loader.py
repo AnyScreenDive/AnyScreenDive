@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from skydive_ext.report.media import probe_video_duration_ms
-from skydive_ext.report.schema import CanonicalRunModel
+from skydive_ext.report.schema import CanonicalRunModel, select_representative_stage_frames
 from skydive_ext.report.verdict import (
     FAIL_DISPOSITIONS,
     FAILURE_KINDS,
@@ -587,6 +587,26 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
         am = aud.get("meta") if isinstance(aud.get("meta"), Mapping) else {}
         nr = bool(am.get("needs_review") is True and aud_ok is True and rev is None)
         fps = [p for raw in (aud.get("frame_paths") or ()) if (p := rp(raw))]
+        if not fps:
+            fallback_raw: list[Any] = list(out.get("tick_frames") or ())
+            if not fallback_raw:
+                ck_items = [
+                    *[c for c in ckpts_m.get(si, ()) if isinstance(c, Mapping) and c.get("frame_path")],
+                    *[
+                        c
+                        for c in (out.get("checkpoints") if isinstance(out.get("checkpoints"), list) else ())
+                        if isinstance(c, Mapping) and c.get("frame_path")
+                    ],
+                ]
+                start_fps = [str(c["frame_path"]) for c in ck_items if str(c.get("label") or "") == "stage_start"]
+                tick_fps = [
+                    str(t["frame_path"])
+                    for t in ticks_m.get(si, ())
+                    if isinstance(t, Mapping) and t.get("frame_path")
+                ]
+                end_fps = [str(c["frame_path"]) for c in ck_items if str(c.get("label") or "") != "stage_start"]
+                fallback_raw = [*start_fps, *tick_fps, *end_fps]
+            fps = select_representative_stage_frames([p for raw in fallback_raw if (p := rp(raw))], limit=4)
         ckpt = rp(stage_ckpt_frame(si, ckpts_m, outs, ticks_m)) or (fps[-1] if fps else None)
         ckpt_ms = next((c["video_time_ms"] for c in reversed(ckpts_m.get(si, ())) if isinstance(c.get("video_time_ms"), int | float)), None)
         kps = []

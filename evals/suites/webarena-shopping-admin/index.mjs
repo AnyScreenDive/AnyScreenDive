@@ -27,6 +27,16 @@ const errMsg = (err) => (err instanceof Error ? err.message : String(err));
 const DB_RESET_WARNING =
   "WA_DB_RESET_CMD is unset: write/mutation tasks are not reset between runs and can corrupt subsequent results; export WA_DB_RESET_CMD per docs/benchmarks.md";
 const dbResetConfigured = () => Boolean(String(process.env.WA_DB_RESET_CMD ?? "").trim());
+function parsePositiveIntEnv(name) {
+  const raw = String(process.env[name] ?? "").trim();
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+function applyWebTimeoutOverride(defaultTimeoutSec, hasWriteAction) {
+  const envName = hasWriteAction ? "ASD_EVAL_WEB_WRITE_TIMEOUT_SEC" : "ASD_EVAL_WEB_RO_TIMEOUT_SEC";
+  return parsePositiveIntEnv(envName) ?? defaultTimeoutSec;
+}
 function normalizeAdminUrl(raw) {
   let base = String(raw || DEFAULT_ADMIN_URL).trim().replace(/\/+$/, "");
   try { const parsed = new URL(base); if (!parsed.pathname.replace(/\/+$/, "")) base = `${parsed.protocol}//${parsed.host}/admin`; } catch { base = DEFAULT_ADMIN_URL; }
@@ -245,7 +255,7 @@ async function checkEnvironment() {
 function buildOfficialTask(meta, adminUrl) {
   const taskId = Number(meta.taskId ?? meta.id), intent = meta.intent || `Official Shopping Admin task ${taskId} (metadata unavailable offline)`;
   const startUrl = renderStartUrl(meta.startUrls?.[0] || "__SHOPPING_ADMIN__", adminUrl), taskType = String(meta.taskType || "").toLowerCase();
-  const hasWriteAction = taskType === "mutate", timeoutSec = hasWriteAction ? 420 : 240;
+  const hasWriteAction = taskType === "mutate", timeoutSec = applyWebTimeoutOverride(hasWriteAction ? 420 : 240, hasWriteAction);
   return {
     id: String(taskId), suiteId: SUITE_ID, title: `Shopping Admin #${taskId}: ${intent.slice(0, 90)}`,
     track: "official", targetKind: "web", prompt: officialPrompt(intent, startUrl), timeoutSec,
@@ -255,13 +265,19 @@ function buildOfficialTask(meta, adminUrl) {
   };
 }
 function buildE2ETask(caseDef, adminUrl) {
+  const hasWriteAction = Boolean(caseDef.hasWriteAction);
+  const defaultTimeoutSec = caseDef.timeoutSec ?? 300;
+  const timeoutSec = applyWebTimeoutOverride(defaultTimeoutSec, hasWriteAction);
+  const budgets = caseDef.budgets
+    ? { ...caseDef.budgets, ...(timeoutSec !== defaultTimeoutSec && "wallSec" in caseDef.budgets ? { wallSec: timeoutSec } : {}) }
+    : undefined;
   return {
     id: caseDef.id, suiteId: SUITE_ID, title: caseDef.title, track: "e2e_mechanics", targetKind: "web",
-    prompt: renderPrompt(caseDef.prompt, adminUrl), timeoutSec: caseDef.timeoutSec ?? 300,
-    expectedOutcome: caseDef.expectedOutcome ?? "pass", hasWriteAction: Boolean(caseDef.hasWriteAction), requiresSkydiveRun: Boolean(caseDef.requiresSkydiveRun),
+    prompt: renderPrompt(caseDef.prompt, adminUrl), timeoutSec,
+    expectedOutcome: caseDef.expectedOutcome ?? "pass", hasWriteAction, requiresSkydiveRun: Boolean(caseDef.requiresSkydiveRun),
     ...(caseDef.expectedTools ? { expectedTools: [...caseDef.expectedTools] } : {}), ...(caseDef.forbiddenTools ? { forbiddenTools: [...caseDef.forbiddenTools] } : {}),
     ...(caseDef.requiredSummaryKeywords ? { requiredSummaryKeywords: [...caseDef.requiredSummaryKeywords] } : {}), ...(caseDef.requiredDualValues ? { requiredDualValues: [...caseDef.requiredDualValues] } : {}),
-    ...(caseDef.budgets ? { budgets: { ...caseDef.budgets } } : {}),
+    ...(budgets ? { budgets } : {}),
     meta: { ...caseDef.meta, suiteId: SUITE_ID, caseId: caseDef.id, kind: caseDef.kind, adminUrl },
   };
 }

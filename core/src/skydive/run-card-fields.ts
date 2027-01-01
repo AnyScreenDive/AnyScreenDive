@@ -188,3 +188,34 @@ export function mergeCrossStageLedgerEntries(
   }
   return out;
 }
+
+/** Extracts raw frame paths from the first non-empty stage frame field (`framePaths`, `frame_paths`, `tickFrames`, `tick_frames`, `frames`). */
+export function collectRawStageFrames(rec: Readonly<Record<string, unknown>>): string[] {
+  for (const key of ["framePaths", "frame_paths", "tickFrames", "tick_frames", "frames"]) {
+    const raw = rec[key];
+    const items = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object"
+        ? Object.values(raw as Record<string, unknown>)
+        : [];
+    const out: string[] = [];
+    for (const item of items) {
+      const text = asStr(item).trim();
+      if (text && !out.includes(text)) out.push(text);
+    }
+    if (out.length > 0) return out;
+  }
+  return [];
+}
+
+/** Picks up to `limit` evenly-spaced representative items while always retaining first and last. */
+export function sampleRepresentativeItems<T>(items: readonly T[], limit: number): T[] {
+  if (limit <= 0 || items.length === 0) return [];
+  if (items.length <= limit) return [...items];
+  if (limit === 1) return [items[items.length - 1]!];
+  const out: T[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    out.push(items[Math.round((i * (items.length - 1)) / (limit - 1))]!);
+  }
+  return out;
+}

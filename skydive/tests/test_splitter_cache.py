@@ -476,3 +476,50 @@ def test_structured_llm_shared_deadline_clamps_repairs_and_tags_budget_exhausted
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_initial_splitter_emits_progress_and_summary_metadata() -> None:
+    from skydive_ext.engine.session_helpers import summarize_split_progress
+    from skydive_ext.engine.splitter import split_case_intent
+
+    state = {"hits": 0}
+
+    class _RepairHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["hits"] += 1
+            if state["hits"] == 1:
+                content = '{"steps": []}'
+            else:
+                content = json.dumps({"steps": [{"index": 1, "action": "Open home", "assert": ""}]})
+            raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RepairHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    events: list[tuple[int, dict[str, Any]]] = []
+    try:
+        plan = asyncio.run(split_case_intent(
+            "Open home screen", base_url=base, api_key="k", model="m-split", use_cache=False,
+            on_progress=lambda ev: events.append((1, dict(ev))),
+        ))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert len(plan.steps) == 1 and state["hits"] == 2
+    kinds = [ev["kind"] for _, ev in events]
+    assert kinds == ["attempt_start", "repair_retry", "attempt_start", "succeeded"]
+    assert events[1][1].get("error")
+    summary = summarize_split_progress(events)
+    assert summary["attempts"] == 2 and summary["repairs"] == 1
+    assert summary["model"] == "m-split" and summary["stages"] == 1
+    assert summary["elapsed_ms"] >= 0.0 and summary.get("error")

@@ -257,6 +257,8 @@ export interface TelemetryToolCall {
   elapsedMs: number;
   outputBytes: number;
   error: string | null;
+  errorCode?: string;
+  refused?: boolean;
 }
 export interface TelemetryArtifacts {
   summaryJson: boolean;
@@ -296,6 +298,7 @@ export interface Telemetry {
   toolCalls: TelemetryToolCall[];
   toolCallCount: number;
   skydiveCallCount: number;
+  refusedSkydiveCallCount?: number;
   toolErrorCount: number;
   maxToolResultBytes: number;
   totalSteps: number;
@@ -438,6 +441,7 @@ export interface TaskToolStats {
   toolNames: string[];
   toolCallCount: number;
   skydiveCallCount: number;
+  refusedSkydiveCallCount?: number;
   toolErrorCount: number;
   maxToolResultBytes: number;
 }

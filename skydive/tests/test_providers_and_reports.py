@@ -528,3 +528,225 @@ def test_dual_mode_llm_shared_deadline_budget_exhausted_vs_llm_timeout() -> None
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_dual_mode_llm_default_25s_watchdog_and_single_timeout_retry() -> None:
+    from skydive_ext.engine.llm_hooks import DEFAULT_FAST_ACTION_TIMEOUT_S
+
+    assert DEFAULT_FAST_ACTION_TIMEOUT_S == 25.0
+    def_cfg = LLMConfig(base_url="http://127.0.0.1:1/v1", api_key_value="k", model="deepseek-test", dialect="deepseek", timeout_s=60.0)
+    assert ExtDualModeLLM(def_cfg, stateful_kv=False).wall_timeout_s == 25.0
+    assert ExtDualModeLLM(def_cfg, stateful_kv=False, wall_timeout_s=42.0).wall_timeout_s == 42.0
+
+    state = {"hits": 0, "fail_first": True, "sleep": 0.5}
+
+    class _FlakySSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["hits"] += 1
+            hit = state["hits"]
+            with contextlib.suppress(Exception):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+            if state["fail_first"] and hit == 1:
+                time.sleep(state["sleep"])
+                return
+            if not state["fail_first"]:
+                time.sleep(state["sleep"])
+                return
+            chunk = json.dumps({"choices": [{"delta": {"content": "click 10 20"}, "finish_reason": "stop"}]})
+            with contextlib.suppress(Exception):
+                self.wfile.write(f"data: {chunk}\n\ndata: [DONE]\n\n".encode())
+                self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FlakySSEHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+    def _cfg() -> LLMConfig:
+        return LLMConfig(base_url=base, api_key_value="k", model="deepseek-test", dialect="deepseek", timeout_s=5.0)
+
+    async def _collect(llm_obj: ExtDualModeLLM) -> str:
+        return "".join([chunk async for chunk in llm_obj.stream_fast_action([{"role": "user", "content": "hi"}])])
+
+    try:
+        # Transient LLM_TIMEOUT retries once when remaining shared budget >= 8.0s.
+        state.update({"hits": 0, "fail_first": True, "sleep": 0.5})
+        llm_ok = ExtDualModeLLM(_cfg(), stateful_kv=False, wall_timeout_s=0.15, max_retries=0, deadline_monotonic=time.monotonic() + 12.0)
+        try:
+            assert "click 10 20" in asyncio.run(_collect(llm_ok))
+            assert state["hits"] == 2
+        finally:
+            asyncio.run(llm_ok.aclose())
+
+        # No retry when remaining budget < 8.0s (even before deadline hits 0.5s).
+        state.update({"hits": 0, "fail_first": False, "sleep": 0.5})
+        llm_low = ExtDualModeLLM(_cfg(), stateful_kv=False, wall_timeout_s=0.15, max_retries=0, deadline_monotonic=time.monotonic() + 5.0)
+        try:
+            with pytest.raises(_sllm.StructuredLLMError) as low_exc:
+                asyncio.run(_collect(llm_low))
+            assert low_exc.value.error_code == "LLM_TIMEOUT" and state["hits"] == 1
+        finally:
+            asyncio.run(llm_low.aclose())
+
+        # Zero retry on BUDGET_EXHAUSTED (0.75s > MIN_START_BUDGET_S 0.5s starts attempt 1, then hits shared deadline).
+        state.update({"hits": 0, "fail_first": False, "sleep": 1.2})
+        llm_bud = ExtDualModeLLM(_cfg(), stateful_kv=False, wall_timeout_s=5.0, max_retries=1, deadline_monotonic=time.monotonic() + 0.75)
+        try:
+            with pytest.raises(_sllm.StructuredLLMError) as bud_exc:
+                asyncio.run(_collect(llm_bud))
+            assert bud_exc.value.error_code == _sllm.BUDGET_EXHAUSTED and state["hits"] == 1
+        finally:
+            asyncio.run(llm_bud.aclose())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _valid_tiny_jpeg() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (120, 140, 160)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def test_sidecar_auditor_defaults_and_bounded_prior_audit_wait() -> None:
+    from skydive_agent.types import ScreenFrame
+
+    from skydive_ext.engine.sidecar_auditor import DEFAULT_AUDIT_TIMEOUT_S, SidecarAuditor
+    from skydive_ext.report.schema import AuditResult
+
+    assert DEFAULT_AUDIT_TIMEOUT_S == 35.0
+    assert SidecarAuditor(base_url="http://127.0.0.1:1/v1", api_key="k", model="m")._timeout_s == 35.0
+    assert SidecarAuditor(base_url="http://127.0.0.1:1/v1", api_key="k", model="m", timeout_s=12.0)._timeout_s == 12.0
+
+    class _OkHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            raw = json.dumps({"choices": [{"message": {"content": '{"ok": true, "verdict": "pass", "why": "after wait"}'}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+    async def _run() -> tuple[AuditResult, float]:
+        auditor = SidecarAuditor(base_url=base, api_key="k", model="m", transient_retries=0, timeout_s=0.75)
+        frame = ScreenFrame(_valid_tiny_jpeg(), 8, 8, seq=1, ts=time.time(), mime_type="image/jpeg")
+        t0 = time.monotonic()
+        res = await auditor._run_audit(
+            stage_index=2, action="Verify", assert_spec="ok", frame=frame,
+            context_frames=[], frame_paths=["frames/s2.jpg"], extra_facts={}, prior_events=[asyncio.Event()],
+        )
+        elapsed = time.monotonic() - t0
+        await auditor.aclose()
+        return res, elapsed
+
+    try:
+        res, elapsed = asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert elapsed < 1.8 and res.ok is True and res.verdict == "pass"
+    assert res.meta.get("prior_audit_wait_timed_out") is True
+    assert float(res.meta.get("prior_audit_wait_ms") or 0.0) >= 600.0
+
+
+def test_sidecar_auditor_tier2_budget_gate_and_tier1_preservation() -> None:
+    from skydive_agent.types import ScreenFrame
+
+    from skydive_ext.engine.sidecar_auditor import DEFAULT_MIN_TIER2_BUDGET_S, SidecarAuditor
+    from skydive_ext.report.schema import AuditResult
+
+    assert DEFAULT_MIN_TIER2_BUDGET_S == 20.0
+    assert SidecarAuditor(base_url="http://127.0.0.1:1/v1", api_key="k", model="m")._min_tier2_budget_s == 20.0
+    state: dict[str, Any] = {"hits": [], "t2_sleep": 0.0, "t1_sleep": 0.0}
+
+    class _TierHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
+            model = str(body.get("model") or "")
+            state["hits"].append(model)
+            if model == "tier2-m" and state["t2_sleep"] > 0:
+                time.sleep(state["t2_sleep"])
+            elif model == "tier1-m" and state["t1_sleep"] > 0:
+                time.sleep(state["t1_sleep"])
+            content = json.dumps({
+                "ok": False, "verdict": "fail", "observed": "price shows 99", "why": "wrong price",
+                "key_points_checked": [{"point": "price is 100", "ok": False, "verdict": "fail", "evidence": "shows 99"}],
+            })
+            raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            with contextlib.suppress(Exception):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _TierHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    frame = ScreenFrame(_valid_tiny_jpeg(), 8, 8, seq=1, ts=time.time(), mime_type="image/jpeg")
+
+    async def _run_cases() -> tuple[list[AuditResult], list[AuditResult], list[AuditResult]]:
+        # Case A: remaining < 20s skips Tier-2 and preserves Tier-1 completely.
+        state.update({"hits": [], "t2_sleep": 0.0, "t1_sleep": 0.0})
+        a1 = SidecarAuditor(base_url=base, api_key="k", model="tier1-m", tier2_model="tier2-m", transient_retries=0, timeout_s=5.0)
+        a1.enqueue(stage_index=1, action="Check", assert_spec="price is 100", frame=frame, frame_paths=["frames/s1.jpg"])
+        r1 = await a1.drain(timeout_s=5.0)
+        assert state["hits"] == ["tier1-m"]
+        await a1.aclose()
+
+        # Case B: Tier-2 starts then gets cancelled by drain(); Tier-1 evidence MUST NOT be overwritten.
+        state.update({"hits": [], "t2_sleep": 2.0, "t1_sleep": 0.0})
+        a2 = SidecarAuditor(
+            base_url=base, api_key="k", model="tier1-m", tier2_model="tier2-m",
+            transient_retries=0, timeout_s=10.0, min_tier2_budget_s=0.2,
+        )
+        a2.enqueue(stage_index=2, action="Check", assert_spec="price is 100", frame=frame, frame_paths=["frames/s2.jpg"])
+        r2 = await a2.drain(timeout_s=0.35)
+        await a2.aclose()
+
+        # Case C: Tier-1 cancelled before finishing still keeps its enqueued frame_paths.
+        state.update({"hits": [], "t2_sleep": 0.0, "t1_sleep": 1.5})
+        a3 = SidecarAuditor(base_url=base, api_key="k", model="tier1-m", transient_retries=0, timeout_s=5.0)
+        a3.enqueue(stage_index=3, action="Check", assert_spec="price is 100", frame=frame, frame_paths=["frames/pending.jpg"])
+        r3 = await a3.drain(timeout_s=0.2)
+        await a3.aclose()
+        return r1, r2, r3
+
+    try:
+        r1, r2, r3 = asyncio.run(_run_cases())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert r1[0].verdict == "fail" and r1[0].why == "wrong price" and r1[0].frame_paths == ["frames/s1.jpg"]
+    assert r1[0].meta.get("observed") == "price shows 99" and r1[0].meta.get("tier2_skipped_reason") == "insufficient_budget"
+    assert len(r1[0].key_points_checked) == 1
+
+    assert r2[0].tier == 1 and r2[0].verdict == "fail" and r2[0].why == "wrong price"
+    assert r2[0].frame_paths == ["frames/s2.jpg"] and r2[0].meta.get("observed") == "price shows 99"
+    assert len(r2[0].key_points_checked) == 1
+    assert r2[0].meta.get("tier2_skipped_reason") == "cancelled_by_drain" and r2[0].meta.get("budget_exhausted") is True
+
+    assert r3[0].verdict == "inconclusive" and r3[0].frame_paths == ["frames/pending.jpg"]
+    assert r3[0].meta.get("audit_timeout") is True and r3[0].meta.get("error_code") == "BUDGET_EXHAUSTED"

@@ -12,7 +12,7 @@ import type {
 } from "@anyscreendive/protocol";
 import { readJsonFile } from "../shared/utils.ts";
 import { extractRunForensics, type SkydiveForensicsSummary } from "./forensics-summary.ts";
-import { deriveVerificationState, normalizeStageStatus, normalizeVerdict, parseFailureKind, parseVerificationState } from "./live-reducer.ts";
+import { collectRawStageFrames, deriveVerificationState, normalizeStageStatus, normalizeVerdict, parseFailureKind, parseVerificationState } from "./live-reducer.ts";
 
 export type { SkydiveForensicsSummary };
 
@@ -200,11 +200,21 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
               : null;
     const auditObserved =
       asStr(rec.audit_observed ?? rec.auditObserved ?? rec.observed ?? auditMeta.observed ?? audit?.observed) ?? null;
-    const framePathsRaw = firstArray(audit?.frame_paths, rec.frame_paths);
-    const framePaths = framePathsRaw
-      .map((p) => normalizeRunRelativePath(asStr(p), runDir))
-      .filter((p): p is string => Boolean(p));
+    const auditFramePaths = Array.isArray(audit?.frame_paths)
+      ? audit.frame_paths.map((p) => normalizeRunRelativePath(asStr(p), runDir)).filter((p): p is string => Boolean(p))
+      : [];
     const checkpoints = Array.isArray(rec.checkpoints) ? rec.checkpoints : [];
+    const stageFramesRaw = auditFramePaths.length > 0 ? [] : collectRawStageFrames(rec);
+    const fallbackFramePathsRaw =
+      auditFramePaths.length > 0
+        ? []
+        : stageFramesRaw.length > 0
+          ? stageFramesRaw
+          : checkpoints.map((c) => asStr(asRec(c)?.frame_path)).filter((p): p is string => Boolean(p));
+    const framePaths =
+      auditFramePaths.length > 0
+        ? auditFramePaths
+        : [...new Set(fallbackFramePathsRaw.map((p) => normalizeRunRelativePath(p, runDir)).filter((p): p is string => Boolean(p)))];
     const settledCheckpoint = [...checkpoints].reverse().find((c) => {
       const label = (asStr(asRec(c)?.label) ?? "").toLowerCase();
       return label.includes("settled");

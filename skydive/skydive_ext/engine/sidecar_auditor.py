@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import logging
 import os
 import re
 import time
@@ -44,8 +45,11 @@ _is_explicit_peak_entry = _ta.is_explicit_peak_entry
 _sample_timeline_frames = _ta.sample_timeline_frames
 _thumb_diff_metrics = _ta.thumb_diff_metrics
 
+DEFAULT_AUDIT_TIMEOUT_S = 35.0
+DEFAULT_MIN_TIER2_BUDGET_S = 20.0
 DEFAULT_TIER2_STRONG_MODEL = ""
 DEFAULT_TIER2_FALLBACK_MODEL = ""
+_log = logging.getLogger(__name__)
 
 _LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{10,36}(?!\d)")
 _MONEY_RE = re.compile(r"(?:¥\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*元)")
@@ -166,17 +170,18 @@ class SidecarAuditor:
         self, *, run_id: str = "run", base_url: str | None = None, api_key: str | None = None,
         model: str | None = None, dialect: str = "", provider: str = "", slot_id: int | None = None, concurrency: int = 4,
         enabled: bool = True, max_edge: int = 1470, quality: int = 65, defer_until_drain: bool = False,
-        client: httpx.AsyncClient | None = None, timeout_s: float = 90.0, on_result: Any | None = None,
+        client: httpx.AsyncClient | None = None, timeout_s: float = DEFAULT_AUDIT_TIMEOUT_S, on_result: Any | None = None,
         raw_goal: str = "", run_context: dict[str, Any] | None = None,
         stage_outline: list[dict[str, Any]] | None = None, tier2_model: str | None = None,
         fallback_model: str | None = None,
         thinking_level: str | None = None, transient_retries: int = 2, transient_retry_delay_s: float = 0.6,
-        stateful_kv: bool | None = None,
+        stateful_kv: bool | None = None, min_tier2_budget_s: float = DEFAULT_MIN_TIER2_BUDGET_S,
         ledger: _csl.CrossStageLedger | None = None, reporter: Any | None = None, run_dir: str | Path | None = None,
         deadline_monotonic: float | None = None,
     ) -> None:
         self.run_id, self.enabled, self.defer_until_drain = run_id, enabled, defer_until_drain
         self._timeout_s = max(0.0, float(timeout_s))
+        self._min_tier2_budget_s = max(0.0, float(min_tier2_budget_s))
         self._deadline_monotonic = float(deadline_monotonic) if deadline_monotonic is not None else None
         proxy_target = base_url or os.environ.get("ANYSCREENDIVE_LLM_BASE_URL") or os.environ.get("SKYDIVE_STRONG_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
         self._stateful_kv = _cr.resolve_stateful_kv(
@@ -206,6 +211,8 @@ class SidecarAuditor:
         self._cancelled_stages: set[int] = set()
         self._pending_stages: set[int] = set()
         self._stage_started_perf: dict[int, float] = {}
+        self._stage_frame_paths: dict[int, list[str]] = {}
+        self._tier1_cache: dict[int, dict[str, Any]] = {}
         self._verified_facts: dict[str, str] = {}
         self._stage_done: dict[int, asyncio.Event] = {}
         self.ledger = ledger if ledger is not None else _csl.CrossStageLedger(run_dir=run_dir)
@@ -220,6 +227,12 @@ class SidecarAuditor:
         if self._deadline_monotonic is not None:
             caps.append(self._deadline_monotonic)
         return min(caps)
+
+    def _can_start_tier2(self, job_deadline: float) -> tuple[bool, float]:
+        rem = _wb.remaining_wall_s(job_deadline)
+        if rem is None:
+            return True, 0.0
+        return rem >= self._min_tier2_budget_s, rem
 
     def set_run_context(
         self, *, raw_goal: str | None = None, run_context: dict[str, Any] | None = None,
@@ -333,6 +346,8 @@ class SidecarAuditor:
         self._deferred = [j for j in self._deferred if int(j.get("stage_index", -1)) not in targets]
         for s in targets:
             self._pending_stages.discard(s)
+            self._stage_frame_paths.pop(s, None)
+            self._tier1_cache.pop(s, None)
             if (ev := self._stage_done.get(s)) is not None:
                 ev.set()
             if (t := self._tasks_by_stage.pop(s, None)) is not None and not t.done():
@@ -396,6 +411,7 @@ class SidecarAuditor:
             "timeline_frames": safe_tl, "native_frame": native_frame, "native_frame_path": native_frame_path,
         }
         self._pending_stages.add(stage_index)
+        self._stage_frame_paths[stage_index] = list(fpaths)
         if self.defer_until_drain:
             self._deferred.append(job)
             return
@@ -435,11 +451,19 @@ class SidecarAuditor:
         self._tasks_by_stage.clear()
         if timed_out:
             for si in sorted(self._pending_stages - self._cancelled_stages):
+                if (t1 := self._tier1_cache.pop(si, None)) is not None:
+                    self._stage_frame_paths.pop(si, None)
+                    self._finalize_audit_result(
+                        stage_index=si, tier=1, **t1,
+                        extra_meta={"tier2_skipped_reason": "cancelled_by_drain", "budget_exhausted": True},
+                    )
+                    continue
                 started = self._stage_started_perf.get(si)
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1) if started is not None else 0.0
                 self._record(AuditResult(
                     run_id=self.run_id, stage_index=si, ok=False, verdict="inconclusive",
                     why="audit wall-budget timeout before completion", tier=1, elapsed_ms=elapsed_ms,
+                    frame_paths=self._stage_frame_paths.pop(si, []),
                     meta={"audit_timeout": True, "error_code": _wb.BUDGET_EXHAUSTED},
                 ))
         return self.completed_results()
@@ -451,6 +475,8 @@ class SidecarAuditor:
 
     def _record(self, res: AuditResult) -> None:
         self._pending_stages.discard(res.stage_index)
+        self._stage_frame_paths.pop(res.stage_index, None)
+        self._tier1_cache.pop(res.stage_index, None)
         if res.stage_index in self._cancelled_stages:
             return
         self._results.append(res)
@@ -625,6 +651,7 @@ class SidecarAuditor:
         roi_crops: list[dict[str, Any]] | None = None, fallback_ledger_extracts: Any | None = None,
         usage: dict[str, Any] | None = None,
         observed_frames: Sequence[tuple[int, str, ScreenFrame | None]] = (),
+        extra_meta: dict[str, Any] | None = None,
     ) -> AuditResult:
         elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
         meta: dict[str, Any] = {"facts": [], "audit_model": used_model}
@@ -632,6 +659,8 @@ class SidecarAuditor:
             meta["multi_assert"] = True
         if usage:
             meta["usage"] = dict(usage)
+        if extra_meta:
+            meta.update(extra_meta)
         if parsed is None:
             ok_out, verdict, why, out_kps = False, "fail", f"audit validation failed: {raw_fallback[:160]}", []
         else:
@@ -695,8 +724,26 @@ class SidecarAuditor:
         t0 = time.perf_counter()
         self._stage_started_perf[stage_index] = t0
         try:
-            for ev in prior_events or ():
-                await ev.wait()
+            prior_wait_timed_out, prior_wait_ms = False, 0.0
+            if prior_events:
+                pw_t0, pw_deadline = time.perf_counter(), self._job_deadline()
+                for ev in prior_events:
+                    if ev.is_set():
+                        continue
+                    if (rem_wait := max(0.0, pw_deadline - time.monotonic())) <= 0.0:
+                        prior_wait_timed_out = True
+                        break
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=rem_wait)
+                    except TimeoutError:
+                        prior_wait_timed_out = True
+                        break
+                prior_wait_ms = round((time.perf_counter() - pw_t0) * 1000.0, 1)
+                if prior_wait_timed_out:
+                    _log.warning(
+                        "Stage S%d prior audit wait timed out after %.1fms (cap=%.1fs); proceeding with available facts",
+                        stage_index, prior_wait_ms, self._timeout_s,
+                    )
             async with self._semaphore:
                 job_deadline = self._job_deadline()
                 clean_subs = [str(s).strip() for s in (sub_assertions or ()) if str(s).strip()]
@@ -722,6 +769,7 @@ class SidecarAuditor:
                     )
                 else:
                     stage_ctx, eff_last, stage_labels, eff_paths = context_frames, frame, None, list(frame_paths)
+                self._stage_frame_paths[stage_index] = list(eff_paths)
                 eff_ctx = [*ref_frames, *stage_ctx]
                 if ref_labels:
                     end_tag = " (final frame)" if en else "（终态帧）"
@@ -826,41 +874,83 @@ class SidecarAuditor:
                         stage_index=stage_index, usage_sink=usage_sink, deadline_monotonic=job_deadline,
                     )
                     kps1 = _kps_for(parsed1)
+                    if parsed1 is not None:
+                        self._tier1_cache[stage_index] = {
+                            "parsed": parsed1, "raw_fallback": raw1, "used_model": model1, "t0": t0,
+                            "frame_paths": list(eff_paths), "settled_frame": eff_last, "kps": kps1,
+                            "multi_assert": is_multi, "roi_crops": [],
+                            "fallback_ledger_extracts": parsed1.get("ledger_extracts"),
+                            "usage": dict(usage_sink), "observed_frames": observed_frames,
+                        }
                     twarn = _has_temporal_regression(kps1 or [], anchors_valid) if (is_multi and parsed1) else None
                     wants_roi1 = bool(parsed1 and parsed1.get("roi_requests") and has_native)
                     chosen, used_model, raw_fb, roi_crops = parsed1, model1, raw1, []
+                    extra_meta: dict[str, Any] = (
+                        {"prior_audit_wait_timed_out": True, "prior_audit_wait_ms": prior_wait_ms}
+                        if prior_wait_timed_out else {}
+                    )
                     clean_pass = bool(parsed1 and parsed1["ok"] and (not is_multi or parsed1["verdict"] == "pass") and not twarn and not wants_roi1)
-                    if not clean_pass:
-                        if wants_roi1 and not twarn and not _wb.budget_exhausted(job_deadline):
+                    if not clean_pass and ((wants_t2_roi := wants_roi1 and not twarn) or (twarn or self._has_distinct_tier2_model())):
+                        can_t2, rem_t2 = self._can_start_tier2(job_deadline)
+                        if not can_t2:
+                            extra_meta.update({"tier2_skipped_reason": "insufficient_budget", "tier2_remaining_s": round(rem_t2, 2)})
+                            if _wb.budget_exhausted(job_deadline):
+                                extra_meta["budget_exhausted"] = True
+                            _log.warning(
+                                "Stage S%d skipping Tier-2 audit escalation: remaining=%.1fs < min=%.1fs",
+                                stage_index, rem_t2, self._min_tier2_budget_s,
+                            )
+                        else:
                             tier = 2
-                            fp, fm, roi_crops = await _roi_followup(parsed1)
-                            chosen, used_model = fp or parsed1, fm or model1
-                        elif (twarn or self._has_distinct_tier2_model()) and not _wb.budget_exhausted(job_deadline):
-                            tier = 2
-                            extra_t2 = (
-                                (f"\n[Review] Possible temporal regression ({twarn}); verify frames captured AFTER the action, not earlier frames." if en else f"\n【复核提示】初审疑似存在时序帧号倒退（{twarn}），请严格核对对应操作完成之后的真实画面帧，严禁引用操作前旧帧。")
-                                if twarn else (
-                                    ("\n[Review] Initial pass found failed item(s); re-check each frame carefully to confirm." if en else "\n【复核提示】初审判定存在未通过项，请二次逐帧仔细核验并确认最终结论，避免误判或漏检。")
-                                    if (is_multi and parsed1 and not parsed1["ok"]) else ""
+                            try:
+                                if wants_t2_roi:
+                                    fp, fm, roi_crops = await _roi_followup(parsed1)
+                                    chosen, used_model = fp or parsed1, fm or model1
+                                else:
+                                    extra_t2 = (
+                                        (f"\n[Review] Possible temporal regression ({twarn}); verify frames captured AFTER the action, not earlier frames." if en else f"\n【复核提示】初审疑似存在时序帧号倒退（{twarn}），请严格核对对应操作完成之后的真实画面帧，严禁引用操作前旧帧。")
+                                        if twarn else (
+                                            ("\n[Review] Initial pass found failed item(s); re-check each frame carefully to confirm." if en else "\n【复核提示】初审判定存在未通过项，请二次逐帧仔细核验并确认最终结论，避免误判或漏检。")
+                                            if (is_multi and parsed1 and not parsed1["ok"]) else ""
+                                        )
+                                    )
+                                    raw2, parsed2, model2 = await self._call_tier(
+                                        is_tier2=True, prompt_text=prompt_text + extra_t2, frame=eff_last, context_frames=eff_ctx,
+                                        system_prompt=sys_p, max_tokens=t2_tok, frame_labels=call_labels,
+                                        expected_key_points=exp_kps, require_key_points=req_kps,
+                                        stage_index=stage_index, usage_sink=usage_sink, deadline_monotonic=job_deadline,
+                                    )
+                                    chosen, used_model, raw_fb = parsed2 or parsed1, (model2 if parsed2 is not None else model1), raw2 or raw1
+                                    if chosen is not None and chosen.get("roi_requests") and has_native:
+                                        can_roi, rem_roi = self._can_start_tier2(job_deadline)
+                                        if can_roi:
+                                            fp, fm, roi_crops = await _roi_followup(chosen)
+                                            if fp is not None:
+                                                chosen, used_model = fp, fm or used_model
+                                        else:
+                                            extra_meta.update({"roi_followup_skipped_reason": "insufficient_budget", "roi_followup_remaining_s": round(rem_roi, 2)})
+                            except Exception as t2_exc:
+                                if parsed1 is None:
+                                    raise
+                                t2_cleaned = " ".join(_cr.redact_text_secrets(str(t2_exc)).split())
+                                t2_code = str(getattr(t2_exc, "error_code", "") or "")
+                                t2_budget = t2_code == _wb.BUDGET_EXHAUSTED or _wb.budget_exhausted(job_deadline)
+                                tier, chosen, used_model, raw_fb, roi_crops = 1, parsed1, model1, raw1, []
+                                extra_meta.update({"tier2_skipped_reason": "budget_exhausted" if t2_budget else "tier2_error", "tier2_error": t2_cleaned[:200]})
+                                if t2_budget:
+                                    extra_meta["budget_exhausted"] = True
+                                if t2_code:
+                                    extra_meta["tier2_error_code"] = t2_code
+                                _log.warning(
+                                    "Stage S%d Tier-2 audit failed (%s); preserving completed Tier-1 result",
+                                    stage_index, extra_meta["tier2_skipped_reason"],
                                 )
-                            )
-                            raw2, parsed2, model2 = await self._call_tier(
-                                is_tier2=True, prompt_text=prompt_text + extra_t2, frame=eff_last, context_frames=eff_ctx,
-                                system_prompt=sys_p, max_tokens=t2_tok, frame_labels=call_labels,
-                                expected_key_points=exp_kps, require_key_points=req_kps,
-                                stage_index=stage_index, usage_sink=usage_sink, deadline_monotonic=job_deadline,
-                            )
-                            chosen, used_model, raw_fb = parsed2 or parsed1, (model2 if parsed2 is not None else model1), raw2 or raw1
-                            if chosen is not None and chosen.get("roi_requests") and has_native and not _wb.budget_exhausted(job_deadline):
-                                fp, fm, roi_crops = await _roi_followup(chosen)
-                                if fp is not None:
-                                    chosen, used_model = fp, fm or used_model
                     return self._finalize_audit_result(
                         stage_index=stage_index, parsed=chosen, raw_fallback=raw_fb, tier=tier, used_model=used_model,
                         t0=t0, frame_paths=eff_paths, settled_frame=eff_last,
                         kps=_kps_for(chosen) if chosen is not None else kps1, multi_assert=is_multi,
                         roi_crops=roi_crops, fallback_ledger_extracts=(parsed1 or {}).get("ledger_extracts"),
-                        usage=usage_sink or None, observed_frames=observed_frames,
+                        usage=usage_sink or None, observed_frames=observed_frames, extra_meta=extra_meta or None,
                     )
                 except Exception as exc:
                     cleaned = " ".join(_cr.redact_text_secrets(str(exc)).split())
@@ -871,6 +961,7 @@ class SidecarAuditor:
                         **({"usage": dict(usage_sink)} if usage_sink else {}),
                         **({"error_code": _wb.BUDGET_EXHAUSTED if budget_stop else err_code} if (budget_stop or err_code) else {}),
                         **({"audit_timeout": True} if budget_stop else {}),
+                        **({"prior_audit_wait_timed_out": True, "prior_audit_wait_ms": prior_wait_ms} if prior_wait_timed_out else {}),
                     }
                     why = (
                         f"audit budget exhausted (BUDGET_EXHAUSTED): {cleaned[:200].rstrip()}"
@@ -892,6 +983,7 @@ class SidecarAuditor:
 
 __all__ = [
     "AUDIT_MULTI_ASSERT_SYSTEM_PROMPT", "AUDIT_TIER1_SYSTEM_PROMPT", "AUDIT_TIER2_SYSTEM_PROMPT",
+    "DEFAULT_AUDIT_TIMEOUT_S", "DEFAULT_MIN_TIER2_BUDGET_S",
     "DEFAULT_TIER2_FALLBACK_MODEL", "DEFAULT_TIER2_STRONG_MODEL", "SidecarAuditor",
     "_frame_gray_thumb", "_frame_to_data_url", "_has_temporal_regression", "_is_retryable_audit_exc",
     "_parse_audit_json", "_sample_timeline_frames", "_thumb_diff_metrics",

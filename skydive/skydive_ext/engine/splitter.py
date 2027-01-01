@@ -584,6 +584,7 @@ async def _call_splitter_with_repair(
             "kind": ev.stage, "mode": mode, "attempt": ev.attempt, "total_attempts": ev.total_attempts,
             "repair_round": ev.repair_round, "max_repair_rounds": ev.max_repair_rounds, "reasoning_effort": eff,
             "max_tokens": ev.max_tokens, "model": short_model, "elapsed_ms": round(ev.elapsed_ms, 1), "message": msg, "detail": detail,
+            **({"error": _compact_split_error(ev.error, max_len=240)} if ev.error else {}),
         })
 
     result = await _sllm.call_structured_json_with_repair(

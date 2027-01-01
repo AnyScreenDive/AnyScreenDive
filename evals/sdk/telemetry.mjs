@@ -9,6 +9,7 @@ import {
   collectRunCandidates,
   extractViewportFocusFromText,
   inspectSingleRun,
+  isBudgetRefusedSkydiveCall,
   parseJsonl,
   parseUsage,
   resolveSessionJsonlPath,
@@ -70,6 +71,7 @@ function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
         elapsedMs: toNum(result?.durationMs) ?? 0,
         outputPreview,
         error: result?.isError ? resultText || "tool error" : null,
+        ...(typeof details.errorCode === "string" ? { errorCode: details.errorCode } : {}),
         ...(runCard ? { runCard } : {}),
         ...(typeof details.runId === "string" ? { runId: details.runId } : {}),
         ...(typeof details.runDirectoryPath === "string" ? { runDirectoryPath: details.runDirectoryPath } : {}),
@@ -191,19 +193,23 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
         if (focus) latestViewportFocus = focus;
       }
       const status = String(tc.status ?? (tc.error ? "error" : "done"));
+      const error = typeof tc.error === "string" ? tc.error : null;
+      const refused = isBudgetRefusedSkydiveCall(tc, { outputPreview: output, error });
       toolCalls.push({
         name,
         action,
         status,
         elapsedMs: toNum(tc.elapsedMs) ?? 0,
         outputBytes: Buffer.byteLength(output, "utf8"),
-        error: typeof tc.error === "string" ? tc.error : null,
+        error,
+        ...(refused ? { errorCode: "INSUFFICIENT_TASK_BUDGET", refused: true } : {}),
       });
     }
   }
 
   const toolNames = [...new Set(toolCalls.map((call) => call.name))];
-  const skydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case").length;
+  const refusedSkydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case" && call.refused === true).length;
+  const skydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case" && call.refused !== true).length;
   const toolErrorCount = toolCalls.filter((call) => {
     const status = call.status.toLowerCase();
     return Boolean(call.error) || status === "error" || status === "failed" || status === "failure";
@@ -332,6 +338,7 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     toolCalls,
     toolCallCount: toolCalls.length,
     skydiveCallCount,
+    refusedSkydiveCallCount,
     toolErrorCount,
     maxToolResultBytes,
     totalSteps,

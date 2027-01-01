@@ -5,7 +5,7 @@ import path from "node:path";
 import { RunCardSchema, type RunCard, type SkydiveRunStatus, type StageItem } from "@anyscreendive/protocol";
 import { LRUCache } from "lru-cache";
 import { readJsonFile } from "../shared/utils.ts";
-import { deriveFailureKind, isInconclusiveToken, isRunStatusTerminal, normalizeVerdict, resolveRunStatus, runStatusLabel, runStatusOutcome } from "./live-reducer.ts";
+import { collectRawStageFrames, deriveFailureKind, isInconclusiveToken, isRunStatusTerminal, normalizeVerdict, resolveRunStatus, runStatusLabel, runStatusOutcome } from "./live-reducer.ts";
 import {
   finiteInt,
   isBlockedUriScheme,
@@ -217,7 +217,10 @@ const SPECIFIC_STAGE_STATUSES = new Set(["max_steps", "timeout", "error", "inter
 function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | undefined): StageItem | null {
   const rec = asRec(rawStage);
   if (!rec) return summaryStage ?? null;
-  if (!summaryStage) return rec as unknown as StageItem;
+  const recFramePaths = collectRawStageFrames(rec);
+  if (!summaryStage) {
+    return (recFramePaths.length > 0 ? { ...rec, framePaths: recFramePaths } : rec) as unknown as StageItem;
+  }
   const recStage = rec as Partial<StageItem> & { final_reflection?: string | null };
   const recSkipped = recStage.stageStatus === "skipped" || recStage.isSuperseded === true;
   const preferSummaryAudit =
@@ -265,10 +268,7 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
     verificationState: preferSummaryAudit
       ? summaryStage.verificationState ?? recStage.verificationState
       : recStage.verificationState ?? summaryStage.verificationState,
-    framePaths:
-      Array.isArray(rec.framePaths) && rec.framePaths.length > 0
-        ? (rec.framePaths as string[])
-        : summaryStage.framePaths,
+    framePaths: recFramePaths.length > 0 ? recFramePaths : summaryStage.framePaths,
     evidenceFrame:
       (typeof recStage.evidenceFrame === "string" ? recStage.evidenceFrame : null) ??
       summaryStage.evidenceFrame ??

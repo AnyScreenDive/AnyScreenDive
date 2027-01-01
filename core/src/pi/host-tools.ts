@@ -16,6 +16,7 @@ import {
   type GenerationId,
   type PluginId,
   type RunCard,
+  type TickItem,
   type ToolCallResponse,
   type ToolkitSpec,
   type ToolSpec,
@@ -27,7 +28,7 @@ import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/e
 import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceTool } from "./device-host-tools.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
 import { computeTaskRemainingSec, resolveEffectiveSkydiveMaxWallSec } from "../skydive/budget.ts";
-import { deriveVerificationState, type SkydiveRunCardState, type SkydiveStageState } from "../skydive/live-reducer.ts";
+import { collectRawStageFrames, deriveVerificationState, sampleRepresentativeItems, type SkydiveRunCardState, type SkydiveStageState } from "../skydive/live-reducer.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { executeRenderUiParams, type AgUiSurface } from "./pure-agui.ts";
 import {
@@ -257,6 +258,7 @@ interface PiStageSummaryOptions {
   readonly evidenceLimit?: number;
   readonly observedLimit?: number;
   readonly nameLimit?: number;
+  readonly ticks?: readonly TickItem[];
 }
 
 function buildPiStageSummaries(
@@ -281,7 +283,6 @@ function buildPiStageSummaries(
         : rawVerdict;
     const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
     const observed = st.auditObserved ?? st.keyPoints?.find((kp) => kp.observed)?.observed ?? null;
-    const evidenceFrame = firstLocalFramePath(runDir, [st.evidenceFrame, st.frameRelativePath, st.framePaths?.at(-1)]);
     const stageRec = st as unknown as Record<string, unknown>;
     const finalReflectionRaw =
       stageRec.finalReflection ?? stageRec.final_reflection ?? stageRec.finalNote ?? stageRec.final_note;
@@ -289,14 +290,24 @@ function buildPiStageSummaries(
       typeof finalReflectionRaw === "string" && finalReflectionRaw.trim()
         ? slicePrefixSafe(finalReflectionRaw.trim(), 600)
         : null;
-    const frameLimit = opts.frameLimit ?? (st.isSuperseded ? 4 : 16);
-    const frames = includeFrames && st.framePaths?.length
-      ? Object.fromEntries(
-          st.framePaths.slice(0, frameLimit).flatMap((p, i) => {
-            const local = toLocalFramePath(runDir, p);
-            return local ? [[`F${i + 1}`, local] as [string, string]] : [];
-          }),
-        )
+    const isUnauditedOrCancelled =
+      verificationState === "executed_unverified" || verificationState === "audited_inconclusive";
+    const explicitFrames = collectRawStageFrames(stageRec);
+    const usedFallback = !st.framePaths?.length;
+    const frameCandidates =
+      explicitFrames.length > 0
+        ? explicitFrames
+        : (opts.ticks?.filter((t) => t.stage === st.index && t.frameRelativePath).map((t) => t.frameRelativePath!) ?? []);
+    const localFrames: string[] = [];
+    for (const p of frameCandidates) {
+      const local = toLocalFramePath(runDir, p);
+      if (local && !localFrames.includes(local)) localFrames.push(local);
+    }
+    const frameLimit = opts.frameLimit ?? (st.isSuperseded || isUnauditedOrCancelled || usedFallback ? 4 : 16);
+    const sampledFrames = sampleRepresentativeItems(localFrames, frameLimit);
+    const evidenceFrame = firstLocalFramePath(runDir, [st.evidenceFrame, st.frameRelativePath, sampledFrames.at(-1)]);
+    const frames = includeFrames && sampledFrames.length
+      ? Object.fromEntries(sampledFrames.map((local, i) => [`F${i + 1}`, local] as [string, string]))
       : undefined;
     const assertions = includeAssertions && st.keyPoints?.length
       ? st.keyPoints.map((kp) => {
@@ -504,7 +515,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       emitLiveRunCard(result.card, true);
       const runDir = result.runDirectoryPath;
       const cardStages = result.card?.stages ?? [];
-      const stages = buildPiStageSummaries(cardStages, runDir);
+      const stages = buildPiStageSummaries(cardStages, runDir, { ticks: result.card?.ticks });
       const activeCardStages = cardStages.filter((st) => {
         const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
         return !st.isSuperseded && status !== "pending";
@@ -515,7 +526,14 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       const executedUnverifiedStages = activeCardStages.filter(
         (st) => (st.verificationState ?? deriveVerificationState(st)) === "executed_unverified",
       ).length;
-      const stagesPassed = activeCardStages.length > 0 ? verifiedStages : result.stagesPassed;
+      const effectivePassedStages = activeCardStages.filter((st) => {
+        const vs = st.verificationState ?? deriveVerificationState(st);
+        return vs === "audited_pass" || (vs === "executed_unverified" && st.stageStatus === "pass");
+      }).length;
+      const stagesPassed =
+        activeCardStages.length > 0
+          ? Math.max(verifiedStages, Math.min(result.stagesPassed, effectivePassedStages))
+          : result.stagesPassed;
       const totalStages = result.totalStages || activeCardStages.length;
       const ledger = result.card?.crossStageLedger?.length
         ? result.card.crossStageLedger.map((entry) => {

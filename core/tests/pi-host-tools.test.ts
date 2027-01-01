@@ -258,7 +258,7 @@ test("formatSkydiveResultSummary preserves stage core fields over duplicate ledg
     runDirectoryPath: "/tmp/run-trim",
     stages,
     ledger,
-  });
+  }, { maxBytes: 4000 });
   assert.ok(Buffer.byteLength(text, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
   const lines = text.split("\n");
   assert.notEqual(lines[2], SKYDIVE_SUMMARY_NOTE);
@@ -815,4 +815,101 @@ test("run_skydive_case refuses to start when remaining task budget is below mini
   assert.ok(typeof parsed.taskRemainingSec === "number" && parsed.taskRemainingSec > 0 && parsed.taskRemainingSec <= 10.5);
   assert.ok(String(parsed.message).includes("Insufficient remaining task budget"));
   assert.equal((reply.details as Record<string, unknown>).errorCode, "INSUFFICIENT_TASK_BUDGET");
+});
+
+test("formatSkydiveResultSummary does not mark lossless ledger dedup as budget-trimmed", () => {
+  const text = formatSkydiveResultSummary({
+    ok: true,
+    runId: "run-dedup-only",
+    status: "passed",
+    outcome: "pass",
+    stagesPassed: 1,
+    totalStages: 1,
+    runDirectoryPath: "/tmp/runs/run-dedup-only",
+    ledger: [
+      { key: "cart_total", value: "¥5999", stageIndex: 1, verified: false },
+      { key: "S1 cart_total", value: "¥5999", stageIndex: 1, verified: true, framePath: "/tmp/runs/run-dedup-only/frames/f1.jpg" },
+      { key: "badge_count", value: "12", stageIndex: 1, verified: true },
+    ],
+  });
+  const lines = text.split("\n");
+  const parsed = JSON.parse(lines[1]!) as Record<string, unknown>;
+  assert.equal(parsed.observationsTrimmed, undefined);
+  assert.equal(lines[2], SKYDIVE_SUMMARY_NOTE);
+  assert.equal((parsed.ledger as Array<Record<string, unknown>>).length, 2);
+  assert.equal((parsed.ledger as Array<Record<string, unknown>>)[0]?.verified, true);
+});
+
+test("run_skydive_case surfaces capped local frames for unaudited/cancelled stages and aligns stagesPassed", async () => {
+  let card = createInitialRunCard({ runId: "run-b1-b6", title: "JD-21", runDirectoryPath: "/tmp/runs/run-b1-b6" });
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_plan",
+    stages: [
+      { index: 1, action: "Open shop" },
+      { index: 2, action: "Filter" },
+      { index: 3, action: "Count" },
+    ],
+  });
+  card = reduceSkydiveEvent(card, { event_type: "stage_outcome", stage_index: 1, status: "pass" });
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 2,
+    status: "fail",
+    audit: { verdict: "inconclusive", ok: false, why: "wall-budget timeout", frame_paths: [] },
+  });
+  card = reduceSkydiveEvent(card, { event_type: "stage_outcome", stage_index: 3, status: "pass" });
+  Object.assign(card.stages[0]!, {
+    framePaths: [],
+    tickFrames: Array.from({ length: 6 }, (_, i) => `frames/tick_00${i + 1}.jpg`),
+  });
+  Object.assign(card.stages[1]!, {
+    framePaths: [],
+    frames: { a: "/api/v1/reports/run-b1-b6/artifacts/frames/s2_1.jpg", b: "frames/s2_2.jpg" },
+  });
+  card.ticks = [
+    { id: "S3.T1", tick: 1, stage: 3, mode: "s1", verb: "wait", actionSummary: "wait", durationMs: 10, isSkip: false, frameRelativePath: "frames/s3_1.jpg" },
+    { id: "S3.T2", tick: 2, stage: 3, mode: "s1", verb: "done", actionSummary: "done", durationMs: 10, isSkip: true, frameRelativePath: "frames/s3_2.jpg" },
+  ];
+  const runResult: SkydiveRunResult = {
+    ok: false,
+    runId: "run-b1-b6",
+    status: "inconclusive",
+    outcome: "inconclusive",
+    failureKind: null,
+    inconclusiveCount: 1,
+    hasWriteAction: false,
+    attemptedWriteTools: [],
+    stagesPassed: 2,
+    totalStages: 3,
+    wallSec: 50,
+    totalWallSec: 60,
+    exitCode: 0,
+    error: null,
+    runDirectoryPath: "/tmp/runs/run-b1-b6",
+    hasVideo: false,
+    card,
+  };
+  const runTool = createHostTools(makeCtx(runResult)).find((tool) => tool.name === "run_skydive_case")!;
+  const reply = await runTool.execute("call-b1-b6", { prompt: "Count" });
+  const text = reply.content[0]?.type === "text" ? reply.content[0].text : "";
+  assert.match(text.split("\n")[0] ?? "", /stages=2\/3/);
+  const parsed = JSON.parse(text.split("\n")[1]!) as Record<string, unknown>;
+  assert.equal(parsed.stagesPassed, 2);
+  assert.equal(parsed.verifiedStages, 0);
+  assert.equal(parsed.executedUnverifiedStages, 2);
+  const stages = parsed.stages as Array<Record<string, unknown>>;
+  assert.deepEqual(stages[0]?.frames, {
+    F1: "/tmp/runs/run-b1-b6/frames/tick_001.jpg",
+    F2: "/tmp/runs/run-b1-b6/frames/tick_003.jpg",
+    F3: "/tmp/runs/run-b1-b6/frames/tick_004.jpg",
+    F4: "/tmp/runs/run-b1-b6/frames/tick_006.jpg",
+  });
+  assert.deepEqual(stages[1]?.frames, {
+    F1: "/tmp/runs/run-b1-b6/frames/s2_1.jpg",
+    F2: "/tmp/runs/run-b1-b6/frames/s2_2.jpg",
+  });
+  assert.deepEqual(stages[2]?.frames, {
+    F1: "/tmp/runs/run-b1-b6/frames/s3_1.jpg",
+    F2: "/tmp/runs/run-b1-b6/frames/s3_2.jpg",
+  });
 });

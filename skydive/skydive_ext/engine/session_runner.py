@@ -78,6 +78,8 @@ class SessionCoordinator(SessionStageMixin):
         self._provided_token_tracker = token_tracker
         self._run_started_mono = float(run_started_mono) if run_started_mono is not None else time.monotonic()
         self._early_prompts: list[tuple[str, str]] = []
+        self._early_split_progress: list[tuple[int, dict[str, Any]]] = []
+        self._splitter_elapsed_ms: float | None = None
         self._recording_finalized = False
         self.run_id = cfg.run_id or f"{cfg.case_name}_{uuid.uuid4().hex[:8]}"
         self.started_at_ms, self.run_dir = _sh._now_ms(), Path(cfg.runs_dir) / self.run_id
@@ -286,16 +288,24 @@ class SessionCoordinator(SessionStageMixin):
                 "platform": self.device.platform, "package_name": self.cfg.target_package, "app_mode": self.cfg.app_mode,
                 "slot_id": self.cfg.slot_id, "chunk_steps": self.cfg.chunk_steps, "stateful_kv": self.cfg.stateful_kv,
                 **({"thinking_level": self.cfg.thinking_level} if self.cfg.thinking_level else {}),
-                **({"on_prompt": lambda name, content: self._early_prompts.append((name, content))} if self._split_fn is None else {}),
+                **(
+                    {
+                        "on_prompt": lambda name, content: self._early_prompts.append((name, content)),
+                        "on_progress": lambda ev_data: self._early_split_progress.append((_sh._now_ms(), dict(ev_data))),
+                    }
+                    if self._split_fn is None else {}
+                ),
                 **(self._split_kwargs or {}),
             }
             if self._split_fn is None and (dl := self._wall_deadline()) is not None:
                 skw["deadline_monotonic"] = dl
                 if (rem := _sh.remaining_budget_s(dl)) is not None:
                     skw["wall_timeout_s"] = max(0.5, rem)
+            split_t0 = time.perf_counter()
             self.plan = await _sh.await_with_deadline(
                 (self._split_fn or split_case_intent)(goal_txt, **skw), self._wall_deadline()
             )
+            self._splitter_elapsed_ms = round((time.perf_counter() - split_t0) * 1000.0, 1)
         else:
             self.plan = self._plan_input
         if self._provided_llm is None:
@@ -339,6 +349,13 @@ class SessionCoordinator(SessionStageMixin):
         for pname, pcontent in self._early_prompts:
             _sh._safe_call(self.active_reporter, "record_prompt", pname, pcontent)
         self._early_prompts.clear()
+        if self._early_split_progress:
+            for ts_sp, sp_ev in self._early_split_progress:
+                self._emit_checkpoint(0, "splitter_progress", ts_ms=ts_sp, data=sp_ev)
+            self.base_run_meta.setdefault(
+                "splitter", _sh.summarize_split_progress(self._early_split_progress, elapsed_ms=self._splitter_elapsed_ms)
+            )
+            self._early_split_progress.clear()
         ext_llm = (
             invoke_flexible(
                 ext.llm_client_factory,
@@ -589,23 +606,9 @@ class SessionCoordinator(SessionStageMixin):
             rkw["setup_tools"] = [sp for sp in tools if sp.is_setup_tool]
             rkw["declared_tools"] = tools
         if self._replan_fn is None:
-            async def _on_prog(ev_data: dict[str, Any], *, _idx: int = step.index) -> None:
-                ts_now = _sh._now_ms()
-                self._emit_checkpoint(_idx, "replan_progress", ts_ms=ts_now, data=dict(ev_data))
-                await self._emit_progress_hook(
-                    "split_progress",
-                    stage=int(ev_data.get("attempt") or 1),
-                    total_stages=int(ev_data.get("total_attempts") or 1),
-                    verb=str(ev_data.get("kind") or "attempt_start"),
-                    raw=str(ev_data.get("reasoning_effort") or ""),
-                    summary=str(ev_data.get("message") or ""),
-                    stage_goal=str(ev_data.get("detail") or ""),
-                    ts_ms=ts_now,
-                )
-
             rkw.update({
                 "platform": self.device.platform, "package_name": self.cfg.target_package,
-                "app_mode": self.cfg.app_mode, "on_progress": _on_prog,
+                "app_mode": self.cfg.app_mode, "on_progress": _sh.make_replan_progress_callback(self, step.index),
                 "on_prompt": lambda name, content: _sh._safe_call(self.active_reporter, "record_prompt", name, content),
             })
             if self.cfg.thinking_level:
