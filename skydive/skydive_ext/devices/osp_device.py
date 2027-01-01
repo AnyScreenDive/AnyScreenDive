@@ -272,6 +272,8 @@ class OspDeviceBackend:
         self._inflight_requests: list[Any] = []
         self.mock_tracker = OspMockTracker()
         self.web_toolkit: Any = None
+        self.last_click_feedback = ""
+        self._recent_click_targets: list[dict[str, Any]] = []
         self._pending_alert: dict[str, Any] | None = None
         self._lease_id: str | None = None
         self._control_connected = False
@@ -648,8 +650,53 @@ class OspDeviceBackend:
             raw=data,
         )
 
+    async def _inspect_click_target(self, nx: float, ny: float, *, intent: str = "click", timeout: float = 0.35) -> None:
+        self.last_click_feedback = ""
+        if self.platform != "web" or self.web_toolkit is None:
+            return
+        fr = self.get_latest_frame()
+        fw = int(fr.width) if fr and getattr(fr, "width", 0) > 0 else (self.capabilities.native_width or 1470)
+        fh = int(fr.height) if fr and getattr(fr, "height", 0) > 0 else (self.capabilities.native_height or 882)
+        px, py = round(nx * fw), round(ny * fh)
+        try:
+            async with asyncio.timeout(timeout):
+                res = await self.web_toolkit.call("locate_elements", {"x": px, "y": py, "radius": 48, "limit": 6}, self)
+        except Exception:
+            return
+        els = (res.data or {}).get("elements") if res.ok and isinstance(res.data, dict) else None
+        if not isinstance(els, list) or not els:
+            return
+        top = els[0]
+        if not isinstance(top, dict):
+            return
+        cx, cy = int(top.get("cx", px)), int(top.get("cy", py))
+        txt, tag = str(top.get("text") or "").strip(), str(top.get("tag") or "node").strip()
+        near = [
+            f'"{str(e.get("text") or "").strip()}"@({int(e.get("cx", 0))},{int(e.get("cy", 0))})'
+            for e in els[1:5] if isinstance(e, dict) and e.get("text")
+        ]
+        label = f'"{txt}"@({cx},{cy})' if txt else f"<{tag}>@({cx},{cy})"
+        self.last_click_feedback = f"DOM hit: {label}" + (f" [near {', '.join(near)}]" if near else "")
+        self._recent_click_targets.append({"intent": intent, "click": [px, py], "text": txt, "tag": tag, "cx": cx, "cy": cy, "peers": els[1:6]})
+        if len(self._recent_click_targets) > 8:
+            self._recent_click_targets = self._recent_click_targets[-8:]
+
+    def format_recent_click_diagnostics(self, *, limit: int = 4) -> str:
+        items = self._recent_click_targets[-max(1, int(limit)) :]
+        if not items:
+            return ""
+        lines = ["[Browser Recent Clicks (DOM)]"]
+        for r in items:
+            cxy = r.get("click") or [r.get("cx", 0), r.get("cy", 0)]
+            txt, tag = str(r.get("text") or "").strip(), str(r.get("tag") or "node").strip()
+            hit = f'"{txt}"@({int(r["cx"])},{int(r["cy"])})' if txt else f"<{tag}>@({int(r['cx'])},{int(r['cy'])})"
+            lines.append(f"- {r.get('intent', 'click')}({int(cxy[0])},{int(cxy[1])}) -> hit {hit}")
+        return "\n".join(lines)
+
     async def tap(self, nx: float, ny: float, hold_ms: int = 80) -> ControlResult:
         cx, cy = max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
+        if self.platform == "web":
+            await self._inspect_click_target(cx, cy, intent="click")
         clamped_hold = max(0, min(10_000, int(hold_ms)))
         events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": cx, "y": cy, "button": "left"}]
         if self.platform == "web":
@@ -678,6 +725,8 @@ class OspDeviceBackend:
 
     async def hover(self, nx: float, ny: float) -> ControlResult:
         cx, cy = max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
+        if self.platform == "web":
+            await self._inspect_click_target(cx, cy, intent="hover")
         return await self.send_input([{"type": "pointer", "action": "hover", "x": cx, "y": cy}])
 
     async def scroll(self, nx: float, ny: float, delta_x: float, delta_y: float) -> ControlResult:

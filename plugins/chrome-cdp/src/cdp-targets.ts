@@ -423,6 +423,7 @@ export async function runCdpCaptureScreenshot(opts: {
 export async function runCdpNavigate(opts: {
   client: CdpClient;
   targetUrl: string;
+  currentUrl?: string;
   reload: boolean;
   waitCommit: Promise<string | null>;
   signal?: AbortSignal;
@@ -432,7 +433,8 @@ export async function runCdpNavigate(opts: {
 }): Promise<{ url: string; committed: boolean; pendingUrl?: string; error?: string }> {
   opts.onState("loading", { navigatingUrl: opts.targetUrl });
   try {
-    if (opts.reload) await raceWithAbort(opts.client.Page.reload({ ignoreCache: false }), 12_000, "Page.reload", opts.signal);
+    const shouldReload = opts.reload && (!opts.targetUrl || !opts.currentUrl || opts.targetUrl === opts.currentUrl);
+    if (shouldReload) await raceWithAbort(opts.client.Page.reload({ ignoreCache: false }), 12_000, "Page.reload", opts.signal);
     else {
       const nav = await raceWithAbort(opts.client.Page.navigate({ url: opts.targetUrl }), 12_000, "Page.navigate", opts.signal);
       if (nav.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);

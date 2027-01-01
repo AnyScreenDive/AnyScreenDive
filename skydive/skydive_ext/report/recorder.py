@@ -197,6 +197,7 @@ class EventReporter:
         serial: str = "",
         reason: str = "parent_stdin_eof",
         recording_path: str | None = None,
+        web_forensics: dict[str, Any] | None = None,
     ) -> Path:
         """Fast synchronous flush invoked by the stdin-EOF watchdog within 5 seconds."""
         plat = platform if platform in ("android", "ios", "harmony", "macos", "desktop", "web") else "desktop"
@@ -226,6 +227,9 @@ class EventReporter:
             passed_stages = sum(1 for st in stages if st.status == "pass")
             failed_stages = sum(1 for st in stages if st.status == "fail")
             impossible_stages = sum(1 for st in stages if st.status == "impossible")
+            meta: dict[str, Any] = {"interrupted": True, "fatal_error": reason, "status": "interrupted"}
+            if web_forensics:
+                meta["web_forensics"] = web_forensics
             summary = RunSummary(
                 run_id=self.run_id,
                 case_name=case_name,
@@ -245,7 +249,7 @@ class EventReporter:
                 stages=stages,
                 started_at_ms=self._process_start_ms,
                 finished_at_ms=now_ms,
-                meta={"interrupted": True, "fatal_error": reason, "status": "interrupted"},
+                meta=meta,
             )
             sec = tuple(self._secrets)
             atomic_write_text(self.summary_path, summary.model_dump_json(indent=2) + "\n")

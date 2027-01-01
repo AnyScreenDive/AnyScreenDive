@@ -8,8 +8,9 @@ import { parseDeviceId, parseGenerationId, parsePluginId, type ToolkitSpec } fro
 import { createHostTools, RunSkydiveCaseParamsSchema, type HostToolsContext } from "../src/pi/host-tools.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
 import { formatSkydiveResultSummary, summarizeToolArgs } from "../src/pi/pure-output-trim.ts";
+import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
-import { recordSkydiveReview, assertWriteRetryAllowed } from "../src/skydive/run-review.ts";
+import { recordSkydiveReview, assertWriteRetryAllowed, resolveReviewRun } from "../src/skydive/run-review.ts";
 import { runSkydiveCase } from "../src/skydive/runner.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -238,4 +239,74 @@ test("device_control precedence, enum deduplication, non-web back fallback, brid
   assert.equal(bigForensics.runDirectoryPath, "/tmp/r-for");
   assert.equal("forensics" in bigForensics, false);
   assert.deepEqual(bigForensics.ledger, [{ key: "id", value: "ORD-9", stageIndex: 1 }]);
+});
+
+test("assertWriteRetryAllowed handles interrupted runs without summary.json and host-tools inherits goal.txt", async () => {
+  const runsDir = await mkdtemp(path.join(os.tmpdir(), "asd-retry-goal-"));
+  try {
+    const dir = path.join(runsDir, "run-crashed");
+    await mkdir(dir);
+    await writeFile(path.join(dir, "goal.txt"), "验证钱包首页总资产\n", "utf8");
+    await assert.rejects(resolveReviewRun(runsDir, "run-crashed"), /Completed run not found/);
+    await assertWriteRetryAllowed(runsDir, "run-crashed", false);
+    await writeFile(path.join(dir, "events.jsonl"), JSON.stringify({ event_type: "run_plan", has_write_action: true }) + "\n", "utf8");
+    await assert.rejects(assertWriteRetryAllowed(runsDir, "run-crashed", false), /allowWriteRetry/);
+    await assertWriteRetryAllowed(runsDir, "run-crashed", true);
+
+    let captured: { prompt?: unknown; prependContext?: unknown } = {};
+    const ctx = {
+      sessionId: "s-1",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("d-1"),
+      platform: "web",
+      port: { listDevices: async () => [], listTools: async () => [] },
+      toolDispatcher: new ToolDispatcher(),
+      askUserState: createAskUserRuntimeState(),
+      getDefaultSkydiveConfig: () => ({ runsDir, ospBaseUrl: "http://127.0.0.1:1", ospToken: "t", llm: { baseUrl: "http://127.0.0.1:1", model: "m" }, repoRoot, baseEnv: {} }),
+      runSkydive: async (input: Record<string, unknown>) => {
+        captured = input;
+        return { ok: true, runId: "run-new", status: "passed", outcome: "pass", stagesPassed: 1, totalStages: 1, hasWriteAction: false, card: { runId: "run-new", status: "passed", outcome: "pass", stages: [] } };
+      },
+      emitSurface: () => {},
+    } as unknown as HostToolsContext;
+    const runTool = createHostTools(ctx).find((t) => t.name === "run_skydive_case")!;
+    await runTool.execute("c-1", { retryOfRunId: "run-crashed", prependContext: "先刷新页面" });
+    assert.equal(captured.prompt, "验证钱包首页总资产");
+    assert.equal(captured.prependContext, "先刷新页面");
+  } finally {
+    await rm(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSessionSkills applies filterSessionSkill to plugin, inline, and user skills", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "asd-skill-filter-"));
+  try {
+    const userDir = path.join(root, "skills", "active", "keep-user");
+    const dropDir = path.join(root, "skills", "active", "drop-user");
+    await mkdir(userDir, { recursive: true });
+    await mkdir(dropDir, { recursive: true });
+    await writeFile(path.join(userDir, "SKILL.md"), "---\nname: keep-user\n---\n# keep\n", "utf8");
+    await writeFile(path.join(dropDir, "SKILL.md"), "---\nname: drop-user\n---\n# drop\n", "utf8");
+    const fakeRuntime = {
+      loadSkillsFromDir: ({ dir }: { dir: string }) => ({
+        skills: dir.includes("_inline-skills")
+          ? [{ name: "inline-keep" }]
+          : [{ name: "keep-user" }, { name: "drop-user" }],
+      }),
+    } as unknown as Parameters<typeof resolveSessionSkills>[0]["runtime"];
+    const res = await resolveSessionSkills({
+      runtime: fakeRuntime,
+      sessionDir: root,
+      dataRoot: root,
+      sessionId: "s1",
+      pluginId: parsePluginId("chrome-cdp"),
+      platform: "web",
+      bundle: { pluginId: parsePluginId("chrome-cdp"), skills: [{ name: "inline-keep", markdown: "# ok" }, { name: "inline-drop", markdown: "# no" }] },
+      filterSessionSkill: (name, ctx) => ctx.platform === "web" && !name.includes("drop"),
+    });
+    assert.deepEqual(res.skillNames.sort(), ["inline-keep", "keep-user"]);
+    await assert.rejects(access(path.join(res.inlineSkillDir!, "inline-drop")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

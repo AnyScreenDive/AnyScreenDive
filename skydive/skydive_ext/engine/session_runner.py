@@ -416,14 +416,21 @@ class SessionCoordinator(SessionStageMixin):
             else:
                 with contextlib.suppress(Exception):
                     fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=1500)
-        return self._enc(fr)
+        enc = self._enc(fr)
+        if enc is not None:
+            self._last_valid_frame = enc
+        return enc
 
     def _sync_frame_provider(self, next_seq: int) -> ScreenFrame:
         assert self.executor is not None
         self.frame_seq = max(self.frame_seq, next_seq)
-        if (fr := self._enc(_sh._pick_freshest_frame(self.device, self.executor))) is None:
-            raise RuntimeError("No frame available from device backend")
-        return fr
+        fr = self._enc(_sh._pick_freshest_frame(self.device, self.executor))
+        if fr is not None:
+            self._last_valid_frame = fr
+            return fr
+        if (cached := getattr(self, "_last_valid_frame", None)) is not None:
+            return cached
+        raise RuntimeError("No frame available from device backend")
 
     async def _page_health_provider(self) -> str | None:
         if not callable(diag_fn := getattr(self.device, "diagnose_page_health", None)):

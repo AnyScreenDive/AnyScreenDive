@@ -30,10 +30,38 @@ export async function resolveReviewRun(runsDir: string, id: unknown): Promise<st
 }
 
 export async function assertWriteRetryAllowed(runsDir: string, id: string, allow?: boolean): Promise<void> {
-  const dir = await resolveReviewRun(runsDir, id);
-  const summary = JSON.parse(await readFile(path.join(dir, "summary.json"), "utf8"));
-  if (!allow && (summary.has_write_action === true || summary.hasWriteAction === true)) {
-    throw new Error("Retrying a run with write actions requires allowWriteRetry");
+  if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
+    throw new Error("Specify a valid completed run ID");
+  }
+  const dir = path.resolve(runsDir, id);
+  if (!(await lstat(dir).catch(() => null))?.isDirectory()) {
+    throw new Error("Completed run not found");
+  }
+  const summaryPath = path.join(dir, "summary.json");
+  if ((await lstat(summaryPath).catch(() => null))?.isFile() && (await isContainedFile(dir, summaryPath))) {
+    const summary = JSON.parse(await readFile(summaryPath, "utf8"));
+    if (!allow && (summary.has_write_action === true || summary.hasWriteAction === true)) {
+      throw new Error("Retrying a run with write actions requires allowWriteRetry");
+    }
+    return;
+  }
+  const goalPath = path.join(dir, "goal.txt");
+  const eventsPath = path.join(dir, "events.jsonl");
+  const hasGoal = (await lstat(goalPath).catch(() => null))?.isFile() && (await isContainedFile(dir, goalPath));
+  const hasEvents = (await lstat(eventsPath).catch(() => null))?.isFile() && (await isContainedFile(dir, eventsPath));
+  if (!hasGoal && !hasEvents) {
+    throw new Error("Completed run not found");
+  }
+  if (!allow && hasEvents) {
+    const raw = await readFile(eventsPath, "utf8").catch(() => "");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      let ev: { has_write_action?: boolean; hasWriteAction?: boolean };
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.has_write_action === true || ev.hasWriteAction === true) {
+        throw new Error("Retrying a run with write actions requires allowWriteRetry");
+      }
+    }
   }
 }
 

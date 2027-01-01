@@ -95,6 +95,7 @@ export interface CorePiExtensionHooks {
   diagnoseDevice?(req: { scope?: "summary" | "dom" | "full"; forceRefresh?: boolean }, ctx: HostToolsContext, signal?: AbortSignal):
     Promise<Record<string, unknown> | null | undefined>;
   filterPluginTools?(ctx: HostToolsContext, toolName: string): boolean;
+  filterSessionSkill?(skillName: string, ctx: { pluginId: PluginId; platform: string; source: "plugin" | "user" }): boolean;
   readonly outputTrimPolicy?: PiOutputTrimPolicy;
 }
 

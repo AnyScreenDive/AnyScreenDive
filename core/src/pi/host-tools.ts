@@ -4,6 +4,9 @@
  * `readOnly`, and `idempotent`). ZERO `process.env` reads.
  */
 
+import { lstat, readFile } from "node:fs/promises";
+import path from "node:path";
+import { isContainedFile } from "../services/path-containment.ts";
 import {
   AskUserRequestSchema,
   DeviceInputEventSchema,
@@ -218,15 +221,25 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         httpMockFiles,
         ...runOptions
       } = parsed.data;
-      const prompt =
+      const defaults = ctx.getDefaultSkydiveConfig();
+      let prompt =
         (useOriginalUserPrompt ? ctx.getOriginalUserPrompt?.() : undefined) ||
         (goal && rawPrompt && goal !== rawPrompt ? `${goal}\n${rawPrompt}` : goal || rawPrompt);
+      if (!prompt && runOptions.retryOfRunId) {
+        const retryDir = path.resolve(defaults.runsDir, runOptions.retryOfRunId);
+        const goalPath = path.join(retryDir, "goal.txt");
+        if ((await lstat(retryDir).catch(() => null))?.isDirectory() &&
+            (await lstat(goalPath).catch(() => null))?.isFile() &&
+            (await isContainedFile(retryDir, goalPath))) {
+          const savedGoal = (await readFile(goalPath, "utf8").catch(() => "")).trim();
+          if (savedGoal) prompt = savedGoal;
+        }
+      }
       if (!prompt) return makeTextReply("run_skydive_case requires a goal or prompt", { ok: false, error: "MISSING_PROMPT" });
       const headerMap = Array.isArray(headers) ? Object.fromEntries(headers.map((line) => {
         const separator = line.indexOf(":");
         return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
       })) : headers;
-      const defaults = ctx.getDefaultSkydiveConfig();
       const rawGen = ctx.getGeneration?.();
       const liveGen = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
       const targetGeneration = defaults.targetGeneration ?? liveGen;

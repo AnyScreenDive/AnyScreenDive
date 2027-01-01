@@ -230,6 +230,17 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             if (dev := device_ref[0]) is not None and callable(fast_stop := getattr(dev, "stop_fast_sync", None)):
                 with contextlib.suppress(Exception):
                     fast_stop()
+            web_forensics: dict[str, Any] | None = None
+            if (dev := device_ref[0]) is not None and getattr(dev, "platform", "") == "web":
+                with contextlib.suppress(Exception):
+                    mt = getattr(dev, "mock_tracker", None)
+                    web_forensics = {
+                        "current_url": str(getattr(dev, "current_url", "") or ""),
+                        "console_errors": list(getattr(dev, "console_errors", ()) or ())[-20:],
+                        "http_errors": list(getattr(dev, "http_errors", ()) or ())[-20:],
+                        "failed_requests": list(getattr(dev, "failed_requests", ()) or ())[-20:],
+                        "mock_summary": mt.summary() if mt is not None and callable(getattr(mt, "summary", None)) else {},
+                    }
             with contextlib.suppress(Exception):
                 reporter.write_interrupted(
                     case_name=case_name,
@@ -237,6 +248,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     serial=args.device_id or args.serial or "",
                     reason="parent_stdin_eof",
                     recording_path=rec_rel,
+                    web_forensics=web_forensics,
                 )
         finally:
             flush_done.set()

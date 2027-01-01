@@ -39,13 +39,18 @@ export async function resolveSessionSkills(opts: {
   readonly dataRoot: string;
   readonly sessionId: string;
   readonly pluginId: PluginId;
+  readonly platform?: string;
   readonly bundle: PluginSkillsBundle | null;
   readonly allowedDeviceSkills?: readonly string[];
+  readonly filterSessionSkill?: (skillName: string, ctx: { pluginId: PluginId; platform: string; source: "plugin" | "user" }) => boolean;
 }): Promise<ResolvedSessionSkills> {
   const skillNames: string[] = [];
   const seen = new Set<string>();
   const loadedSkills: ReturnType<PiRuntime["loadSkillsFromDir"]>["skills"] = [];
   const deviceAllowSet = opts.allowedDeviceSkills ? new Set(opts.allowedDeviceSkills) : null;
+  const platform = opts.platform ?? "";
+  const isAllowed = (name: string, source: "plugin" | "user") =>
+    !opts.filterSessionSkill || opts.filterSessionSkill(name, { pluginId: opts.pluginId, platform, source });
   let inlineSkillDir: string | null = null;
 
   const ingestDir = (dir: string, source: "plugin" | "user", allowFilter?: ReadonlySet<string> | null, denyFilter?: ReadonlySet<string>) => {
@@ -56,6 +61,7 @@ export async function resolveSessionSkills(opts: {
         if (!name || seen.has(name)) continue;
         if (allowFilter && !allowFilter.has(name)) continue;
         if (denyFilter && denyFilter.has(name)) continue;
+        if (!isAllowed(name, source)) continue;
         seen.add(name);
         skillNames.push(name);
         loadedSkills.push(item);
@@ -70,9 +76,9 @@ export async function resolveSessionSkills(opts: {
       ingestDir(opts.bundle.skillsDir, "plugin", deviceAllowSet);
     }
     if (opts.bundle.skills?.length) {
-      const filtered = deviceAllowSet
-        ? opts.bundle.skills.filter((s) => deviceAllowSet.has(s.name))
-        : opts.bundle.skills;
+      const filtered = opts.bundle.skills.filter(
+        (s) => (!deviceAllowSet || deviceAllowSet.has(s.name)) && isAllowed(s.name, "plugin"),
+      );
       if (filtered.length > 0) {
         const inlineRoot = path.join(opts.sessionDir, "_inline-skills");
         const targetDir = buildInlineSkillDir(opts.sessionDir, opts.pluginId, opts.sessionId);

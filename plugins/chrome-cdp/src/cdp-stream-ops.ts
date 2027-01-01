@@ -252,6 +252,7 @@ export async function navigateSessionTarget(opts: {
   const res = await runCdpNavigate({
     client: opts.client,
     targetUrl: opts.targetUrl,
+    currentUrl: opts.getCurrentUrl(),
     reload: opts.reload,
     waitCommit: opts.waitCommit,
     signal: opts.signal,

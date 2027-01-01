@@ -537,8 +537,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       dataRoot: this.opts.cwd,
       sessionId: this.sessionId,
       pluginId: this.pluginId,
+      platform: this.platform,
       bundle: await this.opts.getPluginSkills?.(this.pluginId) ?? null,
       allowedDeviceSkills: matchedDevice?.skills,
+      filterSessionSkill: this.opts.piExtension?.filterSessionSkill?.bind(this.opts.piExtension),
     });
     if (inlineSkillDir) this.inlineSkillDir = inlineSkillDir;
     const toolkits = await initialBinding.port.listTools(this.deviceId).catch(() => []);
