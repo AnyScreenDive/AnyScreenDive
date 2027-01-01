@@ -404,7 +404,8 @@ class SessionCoordinator(SessionStageMixin):
                 reconnected = False
                 cold_start = getattr(self, "_last_valid_frame", None) is None
                 platform = str(getattr(self.device, "platform", "") or "").lower()
-                cold_min_s = 20.0 if platform == "harmony" else 10.0
+                harmony = platform == "harmony"
+                cold_min_s = 30.0 if harmony else 10.0
                 wait_s = max(retry_s, cold_min_s) if cold_start else retry_s
                 t_start = time.monotonic()
                 dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else wait_s)
@@ -412,12 +413,12 @@ class SessionCoordinator(SessionStageMixin):
                     t0 = time.monotonic()
                     with contextlib.suppress(Exception):
                         fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
-                    if fr is None and callable(cap := getattr(self.device, "capture_screen_frame", None)):
+                    if fr is None and not harmony and callable(cap := getattr(self.device, "capture_screen_frame", None)):
                         with contextlib.suppress(Exception):
                             fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
                     if fr is not None or getattr(self.device, "_stopped", False):
                         break
-                    if not reconnected and (time.monotonic() - t_start) >= 3.0:
+                    if not reconnected and not harmony and (time.monotonic() - t_start) >= 3.0:
                         reconnected = True
                         tk = self.active_tk or (self.executor._active_toolkit() if self.executor else None)
                         if tk is not None and any(getattr(s, "name", "") == "reconnect" for s in tk.specs()):
@@ -431,17 +432,18 @@ class SessionCoordinator(SessionStageMixin):
                 reconnected = False
                 t_start = time.monotonic()
                 platform = str(getattr(self.device, "platform", "") or "").lower()
-                wait_s = 20.0 if platform == "harmony" else 6.0
+                harmony = platform == "harmony"
+                wait_s = 30.0 if harmony else 6.0
                 dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else wait_s)
                 while fr is None and (rem := dl - time.monotonic()) > 0:
                     with contextlib.suppress(Exception):
                         fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
-                    if fr is None and callable(cap := getattr(self.device, "capture_screen_frame", None)):
+                    if fr is None and not harmony and callable(cap := getattr(self.device, "capture_screen_frame", None)):
                         with contextlib.suppress(Exception):
                             fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
                     if fr is not None or getattr(self.device, "_stopped", False):
                         break
-                    if not reconnected and (time.monotonic() - t_start) >= 1.8:
+                    if not reconnected and not harmony and (time.monotonic() - t_start) >= 1.8:
                         reconnected = True
                         tk = self.active_tk or (self.executor._active_toolkit() if self.executor else None)
                         if tk is not None and any(getattr(s, "name", "") == "reconnect" for s in tk.specs()):
@@ -460,7 +462,7 @@ class SessionCoordinator(SessionStageMixin):
         fr = self._enc(_sh._pick_freshest_frame(self.device, self.executor))
         if fr is None and not getattr(self.device, "_stopped", False):
             platform = str(getattr(self.device, "platform", "") or "").lower()
-            dl = time.monotonic() + (20.0 if platform == "harmony" else 5.0)
+            dl = time.monotonic() + (30.0 if platform == "harmony" else 5.0)
             while fr is None and time.monotonic() < dl and not getattr(self.device, "_stopped", False):
                 time.sleep(0.15)
                 fr = self._enc(_sh._pick_freshest_frame(self.device, self.executor))

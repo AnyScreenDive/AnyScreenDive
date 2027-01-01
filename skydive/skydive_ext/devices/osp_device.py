@@ -371,8 +371,10 @@ class OspDeviceBackend:
         self._stream_task = asyncio.create_task(self._stream_loop(), name=f"osp-stream-{self.plugin_id}")
         if self.uses_dirty_rect or self._prefer_jpeg_tier:
             self._ensure_screenshot_poll()
-        with contextlib.suppress(Exception):
-            await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+        # HarmonyOS H.264 cold start (5-15s) exceeds the 5s OSP screenshot budget; frames arrive via /ws/stream.
+        if self.platform != "harmony":
+            with contextlib.suppress(Exception):
+                await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
 
     def stop_fast_sync(self) -> None:
         """Best-effort synchronous cleanup invoked by the stdin-EOF watchdog before ``os._exit``."""
