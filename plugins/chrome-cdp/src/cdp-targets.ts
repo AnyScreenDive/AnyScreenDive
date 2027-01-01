@@ -194,6 +194,8 @@ export function buildPageDiagnosticsPayload(
     readyState: info.ready,
     bodyTextLen: info.len,
     interactiveElements: info.links,
+    ...(info.viewport ? { viewport: info.viewport } : {}),
+    ...(typeof info.hasFocus === "boolean" ? { hasFocus: info.hasFocus } : {}),
     inflightCount: inflight.length,
     ...(typeof sinceMs === "number" && Number.isFinite(sinceMs) ? { freshInflightCount: network.getFreshInflightCount(sinceMs) } : {}),
     inflightSample: inflight.slice(0, 5),

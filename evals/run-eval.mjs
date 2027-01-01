@@ -17,7 +17,13 @@ import {
   scoreCaseResult,
 } from "./eval-metrics.mjs";
 
-export { scoreCaseResult, inspectInterruptedSummary, inspectStepLatencies };
+export {
+  DEFAULT_MAX_NON_DELAYED_STEP_MS,
+  detectDeviceBusyCascade,
+  scoreCaseResult,
+  inspectInterruptedSummary,
+  inspectStepLatencies,
+};
 
 const EVAL_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const SUITES = ["chrome", "vnc", "android"];
@@ -54,7 +60,7 @@ function parseArgs(argv) {
     else if (a === "--core-url" && v) { out.coreUrl = v.replace(/\/+$/, ""); i += 1; }
     else if (a === "--token" && v) { out.token = v; i += 1; }
     else if (a === "--data-dir" && v) { out.dataDir = v; i += 1; }
-    else if (a === "--out-dir" && v) { out.outDir = v; i += 1; }
+    else if ((a === "--out-dir" || a === "--out") && v) { out.outDir = v; i += 1; }
     else if (a === "--validate-only") { out.validateOnly = true; }
   }
   return out;
@@ -343,6 +349,45 @@ export function inspectSkydiveRun(dataDir, runId, maxNonDelayedStepMs = DEFAULT_
   return out;
 }
 
+export async function captureViewportTelemetry(ctx, testCase) {
+  const inv = testCase?.antiGamingChecks?.viewportInvariant;
+  if (!inv) return null;
+  try {
+    if (ctx.pluginId === "chrome-cdp") {
+      const pid = encodeURIComponent(ctx.pluginId);
+      const did = encodeURIComponent(ctx.deviceId);
+      let res = await coreRequest(ctx, "POST", `/api/v1/devices/${pid}/${did}/tools/chrome-cdp/page_diagnostics`, { args: {} });
+      if (res.status === 404) {
+        res = await coreRequest(ctx, "POST", `/api/v1/devices/${pid}/${did}/tools/invoke`, {
+          toolkitId: "chrome-cdp",
+          toolName: "page_diagnostics",
+          args: {},
+        });
+      }
+      const data = res.json?.data || res.json;
+      const vp = data?.viewport;
+      if (vp && Number.isFinite(Number(vp.width)) && Number.isFinite(Number(vp.height))) {
+        return {
+          width: Number(vp.width),
+          height: Number(vp.height),
+          ...(typeof data.hasFocus === "boolean" ? { hasFocus: data.hasFocus } : {}),
+        };
+      }
+      return null;
+    }
+    const devRes = await coreRequest(ctx, "GET", "/api/v1/devices");
+    const list = Array.isArray(devRes.json?.devices) ? devRes.json.devices : [];
+    const dev = list.find((d) => d.pluginId === ctx.pluginId && d.id === ctx.deviceId);
+    if (!dev) return null;
+    const width = Number(dev.capabilities?.logicalWidth ?? dev.capabilities?.nativeWidth ?? dev.meta?.viewportWidth ?? NaN);
+    const height = Number(dev.capabilities?.logicalHeight ?? dev.capabilities?.nativeHeight ?? dev.meta?.viewportHeight ?? NaN);
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
+    return { width, height, ...(inv.requireFocus ? { hasFocus: true } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 export function substituteVars(text, vars) {
   return String(text).replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => (key in vars ? String(vars[key]) : `{{${key}}}`));
 }
@@ -424,6 +469,7 @@ async function runPlatformSuite(suiteId, args) {
         });
       }
       const wallSec = Number(((Date.now() - started) / 1000).toFixed(2));
+      const viewportTelemetry = await captureViewportTelemetry(ctx, testCase);
       const cleanAfterHookOk =
         typeof hooksMod.verifyCleanState === "function" ? Boolean(await hooksMod.verifyCleanState(testCase, ctx)) : true;
       for (const h of testCase.afterHooks || []) {
@@ -460,6 +506,7 @@ async function runPlatformSuite(suiteId, args) {
         runId: runId || null,
         cleanAfterHookOk,
         deviceBusyCascade,
+        ...(viewportTelemetry ? { viewportTelemetry } : {}),
         pi,
         skydive,
       };

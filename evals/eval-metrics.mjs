@@ -130,13 +130,14 @@ export function inspectInterruptedSummary(summaryPath, { platform = "web" } = {}
   };
 }
 
-/** Detects cascading `DEVICE_BUSY` / HTTP 409 lock contention across task or tool records. */
-export function detectDeviceBusyCascade({ taskResponse, pi, summaryText } = {}) {
+/** Detects cascading `DEVICE_BUSY` / HTTP 409 lock contention across task, UI toast, or tool records. */
+export function detectDeviceBusyCascade({ taskResponse, pi, summaryText, toastErrors } = {}) {
   const haystack = [
     String(taskResponse?.errorCode ?? ""),
     String(taskResponse?.error ?? ""),
     String(summaryText ?? ""),
     ...(Array.isArray(pi?.errorCodes) ? pi.errorCodes : []),
+    ...(Array.isArray(toastErrors) ? toastErrors.map(String) : []),
   ]
     .join(" ")
     .toUpperCase();

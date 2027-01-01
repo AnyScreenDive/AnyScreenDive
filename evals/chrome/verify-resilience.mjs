@@ -339,7 +339,11 @@ async function runRealChromeChecks(tmpRoot) {
     const r2 = await call("resize_viewport", { width: 1280, height: 800 });
     assert.equal(r2.data?.width, 1280);
     assert.equal(r2.data?.height, 800);
-    logStep("resize-viewport", "1600x960 -> 1280x800 verified");
+    const vpDiag = await call("page_diagnostics", {});
+    assert.equal(vpDiag.data?.viewport?.width, 1280, `Expected page_diagnostics viewport.width=1280, got ${JSON.stringify(vpDiag.data?.viewport)}`);
+    assert.equal(vpDiag.data?.viewport?.height, 800, `Expected page_diagnostics viewport.height=800, got ${JSON.stringify(vpDiag.data?.viewport)}`);
+    assert.equal(vpDiag.data?.hasFocus, true, `Expected page_diagnostics hasFocus=true, got ${vpDiag.data?.hasFocus}`);
+    logStep("resize-viewport", "1600x960 -> 1280x800 verified (viewport + hasFocus in page_diagnostics)");
 
     // C. Portal Combobox (buttons===1 + document.hasFocus()===true) + Month-Range Picker + Anti-Wrap Headers
     const comboHit = await call("locate_elements", { text: "Region: Select" });

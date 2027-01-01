@@ -15,6 +15,8 @@ export interface PageStateSnapshot {
   readonly len: number;
   readonly links: number;
   readonly title: string;
+  readonly viewport?: { readonly width: number; readonly height: number };
+  readonly hasFocus?: boolean;
 }
 
 /** Shared DOM helper library injected into Runtime.evaluate for element location. */
@@ -126,5 +128,5 @@ return Array.from(seen.values()).sort((a,b)=>(a.rank-b.rank)||(hasXY?a.dist-b.di
 }
 
 export function buildPageStateJs(): string {
-  return `(()=>{const b=document.body;const txt=(b&&b.innerText)||'';return {href:location.href,ready:document.readyState,title:document.title||'',len:txt.trim().length,links:document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"]').length};})()`;
+  return `(()=>{const b=document.body;const txt=(b&&b.innerText)||'';return {href:location.href,ready:document.readyState,title:document.title||'',len:txt.trim().length,links:document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"]').length,viewport:{width:window.innerWidth,height:window.innerHeight},hasFocus:document.hasFocus()};})()`;
 }

@@ -14,7 +14,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  captureViewportTelemetry,
   coreRequest,
+  DEFAULT_MAX_NON_DELAYED_STEP_MS,
+  detectDeviceBusyCascade,
   inspectPiSession,
   inspectSkydiveRun,
   loadSuite,
@@ -449,6 +452,7 @@ async function runWebUiSuite(suiteId, args) {
           (!completedSnap.hasAgUi || reloadSnap.hasAgUi);
       }
 
+      const viewportTelemetry = await captureViewportTelemetry(ctx, testCase);
       const cleanAfterHookOk =
         typeof hooksMod.verifyCleanState === "function"
           ? Boolean(await hooksMod.verifyCleanState(testCase, ctx))
@@ -460,20 +464,29 @@ async function runWebUiSuite(suiteId, args) {
       const sessionId = await resolveLatestSessionId(ctx, suite.pluginId, ctx.deviceId, prevSessionIds);
       const pi = inspectPiSession(dataDir, sessionId);
       const runId = pi.skydiveRunIds.at(-1) || "";
-      const skydive = inspectSkydiveRun(dataDir, runId);
+      const maxStepMs = testCase.antiGamingChecks?.maxNonDelayedStepMs ?? DEFAULT_MAX_NON_DELAYED_STEP_MS;
+      const skydive = inspectSkydiveRun(dataDir, runId, maxStepMs);
       const completed = !timedOut && (completedSnap.lastAssistantText.length > 0 || pi.turns > 0);
       const actualOutcome = testCase.requiresSkydiveRun
         ? (skydive.outcome || "inconclusive")
         : (completed ? "pass" : "fail");
+      const summaryText = String(pi.lastAssistantText || completedSnap.lastAssistantText || "");
+      const deviceBusyCascade = detectDeviceBusyCascade({
+        pi,
+        summaryText,
+        toastErrors: completedSnap.toastErrors,
+      });
 
       const rawResult = {
         completed,
         actualOutcome,
         wallSec,
-        summaryText: String(pi.lastAssistantText || completedSnap.lastAssistantText || ""),
+        summaryText,
         sessionId,
         runId: runId || null,
         cleanAfterHookOk,
+        deviceBusyCascade,
+        ...(viewportTelemetry ? { viewportTelemetry } : {}),
         pi,
         skydive,
       };
