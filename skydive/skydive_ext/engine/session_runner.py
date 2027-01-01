@@ -414,7 +414,9 @@ class SessionCoordinator(SessionStageMixin):
                     if (rem2 := dl - time.monotonic()) > 0:
                         await asyncio.sleep(min(0.15, rem2))
             else:
-                dl = time.monotonic() + (0.2 if getattr(self.device, "_stopped", False) else 5.0)
+                reconnected = False
+                t_start = time.monotonic()
+                dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else 6.0)
                 while fr is None and (rem := dl - time.monotonic()) > 0:
                     with contextlib.suppress(Exception):
                         fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
@@ -423,6 +425,12 @@ class SessionCoordinator(SessionStageMixin):
                             fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
                     if fr is not None or getattr(self.device, "_stopped", False):
                         break
+                    if not reconnected and (time.monotonic() - t_start) >= 1.8:
+                        reconnected = True
+                        tk = self.active_tk or (self.executor._active_toolkit() if self.executor else None)
+                        if tk is not None and any(getattr(s, "name", "") == "reconnect" for s in tk.specs()):
+                            with contextlib.suppress(Exception):
+                                await tk.call("reconnect", {}, self.device)
                     if (rem2 := dl - time.monotonic()) > 0:
                         await asyncio.sleep(min(0.2, rem2))
         enc = self._enc(fr)

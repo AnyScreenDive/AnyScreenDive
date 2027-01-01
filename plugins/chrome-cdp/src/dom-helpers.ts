@@ -174,9 +174,12 @@ export function formatScrollFeedback(
   if (Math.abs(deltaX) < 1 && Math.abs(deltaY) < 1) {
     const useY = Math.abs(dy) >= Math.abs(dx);
     const maxKey = useY ? "maxY" : "maxX";
+    const posKey = useY ? "scrollTop" : "scrollLeft";
     const d = useY ? dy : dx;
     const labels = useY ? ["not_vertically_scrollable", "at_bottom", "at_top"] : ["not_horizontally_scrollable", "at_right", "at_left"];
-    const reason = before.some((item) => Number(item[maxKey] || 0) > 1) ? (d > 0 ? labels[1] : labels[2]) : labels[0];
+    const scrollables = before.filter((item) => Number(item[maxKey] || 0) > 1);
+    const hasRoom = scrollables.some((item) => (d > 0 ? Number(item[posKey] || 0) < Number(item[maxKey] || 0) - 1.5 : Number(item[posKey] || 0) > 1.5));
+    const reason = !scrollables.length ? labels[0] : hasRoom ? "wheel_no_effect" : (d > 0 ? labels[1] : labels[2]);
     return { moved: false, feedback: `scroll delta=(0,0) [${reason} at (${Math.round(x * scaleX)},${Math.round(y * scaleY)})]` };
   }
   const tags: string[] = [];

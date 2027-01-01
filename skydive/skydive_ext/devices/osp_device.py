@@ -661,12 +661,14 @@ class OspDeviceBackend:
         if self.platform != "web" or self.web_toolkit is None:
             return
         fr = self.get_latest_frame()
-        fw = int(fr.width) if fr and getattr(fr, "width", 0) > 0 else (self.capabilities.native_width or 1470)
-        fh = int(fr.height) if fr and getattr(fr, "height", 0) > 0 else (self.capabilities.native_height or 882)
+        raw_w = int(fr.width) if fr and getattr(fr, "width", 0) > 0 else (self.capabilities.native_width or 1470)
+        raw_h = int(fr.height) if fr and getattr(fr, "height", 0) > 0 else (self.capabilities.native_height or 882)
+        scale = min(1.0, float(self.max_edge) / float(max(raw_w, raw_h))) if self.max_edge > 0 and max(raw_w, raw_h) > 0 else 1.0
+        fw, fh = max(1, round(raw_w * scale)), max(1, round(raw_h * scale))
         px, py = round(nx * fw), round(ny * fh)
         try:
             async with asyncio.timeout(timeout):
-                res = await self.web_toolkit.call("locate_elements", {"x": px, "y": py, "radius": 48, "limit": 6}, self)
+                res = await self.web_toolkit.call("locate_elements", {"x": nx, "y": ny, "radius": 48, "limit": 6, "coordSpace": "normalized"}, self)
         except Exception:
             return
         els = (res.data or {}).get("elements") if res.ok and isinstance(res.data, dict) else None

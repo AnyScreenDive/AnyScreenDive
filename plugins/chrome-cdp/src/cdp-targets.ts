@@ -621,6 +621,10 @@ export async function executeMappedCdpInput(
           1_000,
           "Input.mouseMoved",
         ).catch(() => {});
+        const domScrollFallback = async () => {
+          const expr = `(()=>{const dx=${dx},dy=${dy},useY=Math.abs(dy)>=Math.abs(dx);const canMove=(n)=>{const max=useY?(n.scrollHeight-n.clientHeight):(n.scrollWidth-n.clientWidth);const pos=useY?n.scrollTop:n.scrollLeft;const d=useY?dy:dx;return max>1&&(d>0?pos<max-1.5:pos>1.5);};let el=document.elementFromPoint(${x.toFixed(1)},${y.toFixed(1)});while(el&&el!==document.body&&el!==document.documentElement){const cs=getComputedStyle(el);const ok=useY?((cs.overflowY==='auto'||cs.overflowY==='scroll')&&canMove(el)):((cs.overflowX==='auto'||cs.overflowX==='scroll')&&canMove(el));if(ok){el.scrollBy(dx,dy);return true;}el=el.parentElement;}const root=document.scrollingElement||document.documentElement;if(root&&canMove(root)){window.scrollBy(dx,dy);return true;}return false;})()`;
+          await withCdpTimeout(client.Runtime.evaluate({ expression: expr, returnByValue: true }), 1_500, "Runtime.scrollFallback").catch(() => {});
+        };
         try {
           await withCdpTimeout(
             client.Input.dispatchMouseEvent(cmd.params as never),
@@ -631,14 +635,20 @@ export async function executeMappedCdpInput(
           if (signal?.aborted) {
             throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Input aborted before scroll fallback" });
           }
-          const expr = `(()=>{let el=document.elementFromPoint(${x.toFixed(1)},${y.toFixed(1)});while(el&&el!==document.body&&el!==document.documentElement){const cs=getComputedStyle(el);const sy=(cs.overflowY==='auto'||cs.overflowY==='scroll')&&el.scrollHeight>el.clientHeight;const sx=(cs.overflowX==='auto'||cs.overflowX==='scroll')&&el.scrollWidth>el.clientWidth;if(sy||sx){el.scrollBy(${dx},${dy});return true;}el=el.parentElement;}window.scrollBy(${dx},${dy});return true;})()`;
-          await withCdpTimeout(client.Runtime.evaluate({ expression: expr, returnByValue: true }), 1_500, "Runtime.scrollFallback");
+          await domScrollFallback();
         }
         if (onScrollFeedback && snapExpr) {
           await abortableDelay(80, signal);
-          const after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfter").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[];
+          let after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfter").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[];
           if (Array.isArray(before) && Array.isArray(after) && (before.length || after.length)) {
-            onScrollFeedback(formatScrollFeedback(before, after, x, y, dx, dy));
+            let fb = formatScrollFeedback(before, after, x, y, dx, dy);
+            if (!fb.moved && fb.feedback.includes("wheel_no_effect") && !signal?.aborted) {
+              await domScrollFallback();
+              await abortableDelay(60, signal);
+              after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfterFallback").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[];
+              fb = formatScrollFeedback(before, after, x, y, dx, dy);
+            }
+            onScrollFeedback(fb);
           }
         }
       } else if (cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mousePressed") {
