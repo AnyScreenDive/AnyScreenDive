@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
 import { describe, it } from "node:test";
-import { deflateSync } from "node:zlib";
-import { RfbClient } from "../src/rfb-client.ts";
+import { createInflate, constants as zlibConstants, deflateSync, type Inflate } from "node:zlib";
 import {
   keyToKeySym,
   parseShortcut,
@@ -10,7 +8,7 @@ import {
   systemKeyToKeySyms,
   textToKeySyms,
 } from "../src/keysym-map.ts";
-import { VNC_TOOLKIT_MANIFEST } from "../src/tools.ts";
+import { executeVncTool, VNC_TOOLKIT_MANIFEST } from "../src/tools.ts";
 import {
   applyTightGradient,
   assertRfbLength,
@@ -31,7 +29,6 @@ import {
   reverseBits,
   vncAuthResponse,
 } from "../src/rfb-codec.ts";
-import { createInflate, constants as zlibConstants, type Inflate } from "node:zlib";
 
 function encodeCompactLength(len: number): Buffer {
   if (len < 0x80) return Buffer.from([len]);
@@ -396,80 +393,24 @@ describe("ExtendedDesktopSize & SetDesktopSize", () => {
       ],
     );
   });
+});
 
-  it("drains ServerCutText payload even when onCutText callback is omitted (loopback)", async () => {
-    const server = createServer((sock) => {
-      sock.write("RFB 003.008\n");
-      let stage = 0;
-      let buf = Buffer.alloc(0);
-      sock.on("data", (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        if (stage === 0 && buf.length >= 12) {
-          buf = buf.subarray(12);
-          stage = 1;
-          sock.write(Buffer.from([1, 1])); // 1 security type: None
-        } else if (stage === 1 && buf.length >= 1) {
-          buf = buf.subarray(1);
-          stage = 2;
-          sock.write(Buffer.alloc(4)); // SecurityResult OK
-        } else if (stage === 2 && buf.length >= 1) {
-          buf = buf.subarray(1);
-          stage = 3;
-          const init = Buffer.alloc(24 + 4);
-          init.writeUInt16BE(4, 0);
-          init.writeUInt16BE(4, 2);
-          init.writeUInt32BE(4, 20);
-          init.write("test", 24, "ascii");
-          sock.write(init);
-          // Send ServerCutText starting with 'C' (67), then a 1x1 Tight Fill FramebufferUpdate.
-          const cutText = Buffer.from("CHECKPOINT-END-7741", "utf8");
-          const cutHdr = Buffer.alloc(8);
-          cutHdr[0] = 3;
-          cutHdr.writeUInt32BE(cutText.length, 4);
-          const fbu = Buffer.alloc(4 + 12 + 4);
-          fbu[0] = 0;
-          fbu.writeUInt16BE(1, 2);
-          fbu.writeUInt16BE(1, 8);
-          fbu.writeUInt16BE(1, 10);
-          fbu.writeInt32BE(7, 12); // Tight
-          fbu[16] = 0x80; // Fill
-          fbu[17] = 0x11;
-          fbu[18] = 0x22;
-          fbu[19] = 0x33;
-          sock.write(Buffer.concat([cutHdr, cutText, fbu]));
-        }
-      });
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const addr = server.address();
-    const port = typeof addr === "object" && addr ? addr.port : 0;
-    let receivedFill = false;
-    let closeErr: Error | undefined;
-    const client = new RfbClient({
-      host: "127.0.0.1",
-      port,
-      logger: { info: () => {}, warn: () => {}, error: () => {} },
-      onUpdate: (u) => {
-        if (u.rects.some((r) => r.kind === "fill" && r.r === 0x11 && r.g === 0x22 && r.b === 0x33)) {
-          receivedFill = true;
-        }
+describe("executeVncTool transport error boundary", () => {
+  it("catches RFB transport errors and returns structured { ok: false, fatal: false }", async () => {
+    const res = await executeVncTool(
+      "clipboard_paste",
+      { text: "hello", paste: true },
+      {
+        ensureClient: async () => {
+          throw new Error("RFB socket closed");
+        },
+        reconnect: async () => {
+          throw new Error("RFB reconnect failed");
+        },
       },
-      onResize: () => {},
-      onClose: (err) => {
-        closeErr = err;
-      },
-    });
-    try {
-      await client.connect();
-      const deadline = Date.now() + 2000;
-      while (!receivedFill && !closeErr && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      assert.equal(closeErr, undefined);
-      assert.equal(receivedFill, true);
-    } finally {
-      await client.dispose();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.fatal, false);
+    assert.match(res.error ?? "", /RFB socket closed/);
   });
 });

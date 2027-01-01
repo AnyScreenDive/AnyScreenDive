@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 RunOutcome = Literal["pass", "fail", "inconclusive"]
 StageOutcomeClass = Literal["pass", "fail", "inconclusive", "skipped"]
+VerificationState = Literal["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"]
+FailureKind = Literal["assertion_failed", "execution_error", "timeout", "interrupted"]
 
 INCONCLUSIVE_TOKENS = frozenset({"impossible", "inconclusive", "confirm_inconclusive"})
 PASS_DISPOSITIONS = frozenset({"confirm_pass", "override_pass", "retry_passed"})
@@ -262,3 +264,47 @@ def count_effective_assertions(
 def outcome_to_exit_code(outcome: RunOutcome | str | None) -> int:
     """Map three-state run outcome to CLI exit code (`0` for pass, `1` for fail/inconclusive)."""
     return 0 if _low(outcome) == "pass" else 1
+
+
+def resolve_verification_state(
+    audit_verdict: Any = None, *, audit_ok: bool | None = None, has_audit: bool = False
+) -> VerificationState:
+    """Distinguish audited pass/fail/inconclusive from merely executed-unverified stages."""
+    av = _low(audit_verdict)
+    if has_audit and av and av != "skipped":
+        if av in ("impossible", "inconclusive"):
+            return "audited_inconclusive"
+        if av == "fail" or audit_ok is False:
+            return "audited_fail"
+        if av == "pass" or audit_ok is True:
+            return "audited_pass"
+    return "executed_unverified"
+
+
+def resolve_failure_kind(
+    *, outcome: Any, fatal_error: Any = "", interrupted: bool = False,
+    stages: Sequence[Mapping[str, Any]] | None = None,
+) -> FailureKind | None:
+    """Classify objective failure kind without conflating assertion failure and execution error."""
+    if interrupted:
+        return "interrupted"
+    out = _low(outcome)
+    if out == "pass":
+        return None
+    fatal = str(fatal_error or "").strip()
+    low_fatal = fatal.lower()
+    statuses = [_low(st.get("status")) for st in (stages or ()) if isinstance(st, Mapping)]
+    if any(tok in low_fatal for tok in ("timeout", "wall_budget", "timed out", "deadline")) or "timeout" in statuses:
+        return "timeout"
+    if fatal or "error" in statuses:
+        return "execution_error"
+    if out == "inconclusive":
+        return None
+    audits = [st.get("audit") if isinstance(st, Mapping) else None for st in (stages or ())]
+    audited_fail = any(
+        isinstance(a, Mapping) and (_low(a.get("verdict")) in ("fail", "impossible", "inconclusive") or a.get("ok") is False)
+        for a in audits
+    )
+    if audited_fail or any(s in ("fail", "max_steps", "impossible", "inconclusive") for s in statuses):
+        return "assertion_failed"
+    return None

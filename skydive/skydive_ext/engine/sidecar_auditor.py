@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import os
 import re
 import time
@@ -197,12 +198,53 @@ def _frame_to_data_url(frame: ScreenFrame, *, max_edge: int = 1470, quality: int
 
 
 def _is_retryable_audit_exc(exc: BaseException) -> bool:
+    if isinstance(exc, _sllm.StructuredLLMError):
+        return bool(exc.retryable)
     if _sllm.is_transient_httpx_exc(exc):
         return True
     msg, low = str(exc), str(exc).lower()
     if any(tok in low for tok in ("invalidparameter", "invalid base64", "invalid_request_error")):
         return False
     return bool(_RETRYABLE_HTTP_STATUS_RE.search(msg)) or ("HTTP 400" in msg and "upstream error" in low)
+
+
+def frame_content_sha1(frame: ScreenFrame, *, max_edge: int = 1470, quality: int = 65) -> str:
+    ready = ensure_jpeg_frame(frame, max_edge=max_edge, quality=quality)
+    return hashlib.sha1(getattr(ready, "jpeg_bytes", b"") or b"").hexdigest()
+
+
+def dedup_frames_by_sha1(
+    frames: list[ScreenFrame], labels: list[str] | None, *, max_edge: int = 1470, quality: int = 65,
+    drop_hash: str | None = None,
+) -> tuple[list[ScreenFrame], list[str] | None]:
+    """Drop duplicate image payloads by content SHA1 while keeping the LAST occurrence (final frame wins)."""
+    has_labels = labels is not None and len(labels) == len(frames)
+    items: list[tuple[ScreenFrame, str | None, str]] = []
+    for i, fr in enumerate(frames):
+        h = frame_content_sha1(fr, max_edge=max_edge, quality=quality)
+        if drop_hash and h == drop_hash:
+            continue
+        items = [it for it in items if it[2] != h]
+        items.append((fr, labels[i] if has_labels else None, h))
+    kept_frames = [it[0] for it in items]
+    if not has_labels:
+        return kept_frames, None
+    return kept_frames, [str(it[1] or "") for it in items]
+
+
+def _accumulate_usage(
+    sink: dict[str, Any] | None, usage: dict[str, Any] | None, elapsed_ms: float, model: str = ""
+) -> None:
+    if sink is None:
+        return
+    totals = sink.setdefault("usage", {})
+    for key, val in (usage or {}).items():
+        if isinstance(val, int | float) and not isinstance(val, bool):
+            totals[key] = totals.get(key, 0) + val
+    sink["elapsed_ms"] = round(float(sink.get("elapsed_ms") or 0.0) + float(elapsed_ms or 0.0), 1)
+    sink["calls"] = int(sink.get("calls") or 0) + 1
+    if model:
+        sink["model"] = model
 
 
 class SidecarAuditor:
@@ -294,14 +336,24 @@ class SidecarAuditor:
     def _format_frame_label_items(selected_timeline: list[dict[str, Any]]) -> list[str]:
         out: list[str] = []
         for i, e in enumerate(selected_timeline):
+            bits: list[str] = []
             if isinstance(off_ms := e.get("offset_ms"), (int, float)):
-                out.append(f"F{i + 1} (+{max(0.0, float(off_ms)) / 1000.0:.1f}s)")
-                continue
-            bits = ([f"t={vts / 1000.0:.1f}s"] if isinstance(vts := e.get("video_time_ms"), (int, float)) else []) + (
-                [act] if (act := str(e.get("action") or "").strip()) else []
-            )
+                bits.append(f"+{max(0.0, float(off_ms)) / 1000.0:.1f}s")
+            else:
+                if isinstance(vts := e.get("video_time_ms"), (int, float)):
+                    bits.append(f"t={vts / 1000.0:.1f}s")
+                if act := str(e.get("action") or "").strip():
+                    bits.append(act)
+            if url := str(e.get("url") or "").strip():
+                bits.append(url if len(url) <= 40 else "…" + url[-39:])
             out.append(f"F{i + 1}({' · '.join(bits)})" if bits else f"F{i + 1}")
         return out
+
+    def _record_prompt(self, name: str, content: str, *, stage_index: int | None = None, meta: dict[str, Any] | None = None) -> None:
+        if self._reporter is None or not callable(rec := getattr(self._reporter, "record_prompt", None)):
+            return
+        with contextlib.suppress(Exception):
+            rec(name, content, stage_index=stage_index, meta=meta)
 
     @classmethod
     def _format_frame_legend(cls, selected_timeline: list[dict[str, Any]]) -> str:
@@ -396,6 +448,8 @@ class SidecarAuditor:
                 "frame": rfr, "frame_path": e.get("frame_path"),
                 "video_time_ms": e.get("video_time_ms"), "action": str(e.get("action") or "").strip(),
             }
+            if url := str(e.get("url") or "").strip():
+                se["url"] = url
             if e.get("is_peak"):
                 se["is_peak"] = True
             for fk in ("peak_score", "offset_ms"):
@@ -465,6 +519,7 @@ class SidecarAuditor:
         system_prompt: str | None = None, max_tokens: int | None = None, frame_labels: list[str] | None = None,
         enable_tier1_thinking: bool = False, model_override: str | None = None, expected_key_points: int = 0,
         require_key_points: bool = False, max_repair_rounds: int = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS,
+        stage_index: int | None = None, usage_sink: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any] | None, str]:
         base_url, api_key, primary_model = self._creds()
         en = self._is_english(prompt_text)
@@ -478,7 +533,11 @@ class SidecarAuditor:
         target_model = eff_override or (
             self._resolve_tier2_model(base_url, primary_model) if is_tier2 else primary_model
         )
-        eff_q, all_frames = self._effective_jpeg_quality(), [*context_frames, frame]
+        eff_q, raw_frames = self._effective_jpeg_quality(), [*context_frames, frame]
+        raw_labels = frame_labels if (frame_labels and len(frame_labels) == len(raw_frames)) else None
+        all_frames, eff_labels = dedup_frames_by_sha1(
+            raw_frames, raw_labels, max_edge=self._max_edge, quality=eff_q
+        )
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
         end_lbl = " (final frame)" if en else "（终态帧）"
         frame_tag = "Frame" if en else "截图"
@@ -486,7 +545,7 @@ class SidecarAuditor:
             ready_fr = ensure_jpeg_frame(fr, max_edge=self._max_edge, quality=eff_q)
             if _is_valid_image_bytes(getattr(ready_fr, "jpeg_bytes", None)):
                 lbl = (
-                    frame_labels[idx] if frame_labels and idx < len(frame_labels)
+                    eff_labels[idx] if eff_labels and idx < len(eff_labels)
                     else f"F{idx + 1}{end_lbl if idx == len(all_frames) - 1 else ''}"
                 )
                 url = _frame_to_data_url(ready_fr, max_edge=self._max_edge, quality=eff_q)
@@ -498,6 +557,10 @@ class SidecarAuditor:
         sys_prompt = system_prompt or default_sys
         if str(self._run_context.get("platform") or "").strip().lower() == "web":
             sys_prompt = f"{sys_prompt}{WEB_AUDIT_URL_RULE_EN if en else _WEB_AUDIT_URL_RULE}"
+        tier_tag = "tier2" if is_tier2 else "tier1"
+        pname = f"audit_S{stage_index if stage_index is not None else 0}_{tier_tag}"
+        self._record_prompt(f"{pname}_system", sys_prompt, stage_index=stage_index, meta={"tier": 2 if is_tier2 else 1})
+        self._record_prompt(f"{pname}_prompt", prompt_text, stage_index=stage_index, meta={"tier": 2 if is_tier2 else 1})
         base_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": content}]
         base_out = max_tokens if max_tokens is not None else (1024 if is_tier2 else 512)
         cfg_think = self._thinking_level or _sllm.normalize_thinking_level(os.environ.get("SKYDIVE_THINKING_LEVEL"))
@@ -530,7 +593,9 @@ class SidecarAuditor:
                         enable_thinking_flag=enable_think, stateful_kv=self._stateful_kv,
                         max_repair_rounds=max_repair_rounds,
                         client=self._client, error_prefix="Audit", extra_repair_hint=extra_hint,
+                        http_transient_retries=0,
                     )
+                    _accumulate_usage(usage_sink, res.usage, res.elapsed_ms, active_model)
                     return res.raw_content, res.value
                 except Exception as exc:
                     if att < retries and _is_retryable_audit_exc(exc):
@@ -599,15 +664,15 @@ class SidecarAuditor:
         used_model: str, t0: float, frame_paths: list[str], settled_frame: ScreenFrame,
         kps: list[dict[str, Any]] | None = None, multi_assert: bool = False,
         roi_crops: list[dict[str, Any]] | None = None, fallback_ledger_extracts: Any | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> AuditResult:
         elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
         ckpt_fp = frame_paths[-1] if frame_paths else (settled_frame.saved_path or f"frames/ckpt_S{stage_index:02d}.jpg")
-        if raw_ext := ((parsed or {}).get("ledger_extracts") or fallback_ledger_extracts):
-            self.ledger.record_model_extracts(raw_ext, stage_index=stage_index, frame_path=ckpt_fp, frame=settled_frame)
-        stage_ledger = [e.to_dict() for e in self.ledger.entries_for_stage(stage_index)]
         meta: dict[str, Any] = {"facts": [], "audit_model": used_model}
         if multi_assert:
             meta["multi_assert"] = True
+        if usage:
+            meta["usage"] = dict(usage)
         if parsed is None:
             ok_out, verdict, why, out_kps = False, "fail", f"audit validation failed: {raw_fallback[:160]}", []
         else:
@@ -620,6 +685,13 @@ class SidecarAuditor:
                 meta["needs_review"] = True
                 if parsed.get("review_reason"):
                     meta["review_reason"] = parsed["review_reason"]
+        verified = bool(ok_out and verdict == "pass")
+        if raw_ext := ((parsed or {}).get("ledger_extracts") or fallback_ledger_extracts):
+            self.ledger.record_model_extracts(
+                raw_ext, stage_index=stage_index, frame_path=ckpt_fp, frame=settled_frame, verified=verified
+            )
+        self.ledger.mark_stage_verification(stage_index, verified)
+        stage_ledger = [e.to_dict() for e in self.ledger.entries_for_stage(stage_index)]
         res = AuditResult(
             run_id=self.run_id, stage_index=stage_index, ok=ok_out, verdict=verdict, why=why, tier=tier,
             key_points_checked=out_kps, elapsed_ms=elapsed, frame_paths=frame_paths,
@@ -671,6 +743,16 @@ class SidecarAuditor:
                     call_labels: list[str] | None = [*ref_labels, *s_lbls]
                 else:
                     call_labels = stage_labels
+                raw_payload = [*eff_ctx, eff_last]
+                raw_labels = call_labels if (call_labels and len(call_labels) == len(raw_payload)) else None
+                dedup_payload, dedup_labels = dedup_frames_by_sha1(
+                    raw_payload, raw_labels, max_edge=self._max_edge, quality=self._effective_jpeg_quality()
+                )
+                if dedup_payload:
+                    eff_ctx, eff_last = dedup_payload[:-1], dedup_payload[-1]
+                    if dedup_labels is not None:
+                        call_labels = dedup_labels
+                n_ref_kept = sum(1 for f in eff_ctx if any(f is r for r in ref_frames))
 
                 def _anchor_tag(anc: int) -> str:
                     if anc <= 0:
@@ -687,8 +769,8 @@ class SidecarAuditor:
                 )
                 if is_multi:
                     ref_note = (
-                        (f" (first {len(ref_frames)} `[Frame REF_S...]` are prior ledger refs; stage frames stay `F1..F{len(selected_tl)}`)" if en else f"（前 {len(ref_frames)} 张 `[截图 REF_S...]` 为前序阶段账本参考帧，本阶段帧号仍以 `F1..F{len(selected_tl)}` 为准）")
-                        if ref_frames else ""
+                        (f" (first {n_ref_kept} `[Frame REF_S...]` are prior ledger refs; stage frames stay `F1..F{len(selected_tl)}`)" if en else f"（前 {n_ref_kept} 张 `[截图 REF_S...]` 为前序阶段账本参考帧，本阶段帧号仍以 `F1..F{len(selected_tl)}` 为准）")
+                        if n_ref_kept else ""
                     )
                     assert_lines = "\n".join(
                         f"A{i + 1}{_anchor_tag(anchors_valid[i] if i < len(anchors_valid) else 0)}: {a}"
@@ -710,7 +792,7 @@ class SidecarAuditor:
                 else:
                     frames_line = (
                         (f"Keyframes ({len(selected_tl)} chronological frames; last is settled final frame): {', '.join(stage_labels or ())}" if en else f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，最后一张为本步稳定后终态帧）：{', '.join(stage_labels or ())}")
-                        if selected_tl else (f"{len(context_frames) + 1} screenshot(s) attached; last is settled final frame." if en else f"共附 {len(context_frames) + 1} 张截图，最后一张为本步稳定后终态帧。")
+                        if selected_tl else (f"{len(eff_ctx) + 1} screenshot(s) attached; last is settled final frame." if en else f"共附 {len(eff_ctx) + 1} 张截图，最后一张为本步稳定后终态帧。")
                     )
                     sa_sec = f"\n{sub_acts_block.rstrip()}" if sub_acts_block else ""
                     anc0 = sub_assertion_anchors[0] if sub_assertion_anchors else 0
@@ -727,21 +809,26 @@ class SidecarAuditor:
                 def _kps_for(p: dict[str, Any] | None) -> list[dict[str, Any]] | None:
                     return (self._enrich_kps_with_timeline(p["key_points_checked"], selected_tl) if p else []) if is_multi else None
 
+                async def _call_tier_for_roi(**kw: Any) -> tuple[str, dict[str, Any] | None, str]:
+                    return await self._call_tier(stage_index=stage_index, usage_sink=usage_sink, **kw)
+
                 async def _roi_followup(p_obj: dict[str, Any] | None) -> tuple[dict[str, Any] | None, str | None, list[dict[str, Any]]]:
                     return await _roi.maybe_run_roi_followup(
                         parsed=p_obj, stage_index=stage_index, native_frame=native_frame, native_frame_path=native_frame_path,
                         base_prompt=base_prompt, main_frame=eff_last, context_frames=eff_ctx, frame_labels=call_labels,
-                        call_tier_fn=self._call_tier, system_prompt=sys_p, max_tokens=t2_tok,
+                        call_tier_fn=_call_tier_for_roi, system_prompt=sys_p, max_tokens=t2_tok,
                         expected_key_points=exp_kps, require_key_points=req_kps, reporter=self._reporter, run_dir=self._run_dir,
                         english=en,
                     )
 
+                usage_sink: dict[str, Any] = {}
                 tier = 1
                 try:
                     raw1, parsed1, model1 = await self._call_tier(
                         is_tier2=False, prompt_text=prompt_text, frame=eff_last, context_frames=eff_ctx,
                         system_prompt=sys_p, max_tokens=t1_tok, frame_labels=call_labels,
                         enable_tier1_thinking=t1_think, expected_key_points=exp_kps, require_key_points=req_kps,
+                        stage_index=stage_index, usage_sink=usage_sink,
                     )
                     kps1 = _kps_for(parsed1)
                     twarn = _has_temporal_regression(kps1 or [], anchors_valid) if (is_multi and parsed1) else None
@@ -766,6 +853,7 @@ class SidecarAuditor:
                                 is_tier2=True, prompt_text=prompt_text + extra_t2, frame=eff_last, context_frames=eff_ctx,
                                 system_prompt=sys_p, max_tokens=t2_tok, frame_labels=call_labels,
                                 expected_key_points=exp_kps, require_key_points=req_kps,
+                                stage_index=stage_index, usage_sink=usage_sink,
                             )
                             chosen, used_model, raw_fb = parsed2 or parsed1, (model2 if parsed2 is not None else model1), raw2 or raw1
                             if chosen is not None and chosen.get("roi_requests") and has_native:
@@ -777,10 +865,14 @@ class SidecarAuditor:
                         t0=t0, frame_paths=eff_paths, settled_frame=eff_last,
                         kps=_kps_for(chosen) if chosen is not None else kps1, multi_assert=is_multi,
                         roi_crops=roi_crops, fallback_ledger_extracts=(parsed1 or {}).get("ledger_extracts"),
+                        usage=usage_sink or None,
                     )
                 except Exception as exc:
                     cleaned = " ".join(_cr.redact_text_secrets(str(exc)).split())
-                    meta_err: dict[str, Any] = {"facts": [], **({"multi_assert": True} if is_multi else {})}
+                    meta_err: dict[str, Any] = {
+                        "facts": [], **({"multi_assert": True} if is_multi else {}),
+                        **({"usage": dict(usage_sink)} if usage_sink else {}),
+                    }
                     res = AuditResult(
                         run_id=self.run_id, stage_index=stage_index, ok=False, verdict="fail",
                         why=f"audit error: {cleaned[:239].rstrip() + '…' if len(cleaned) > 240 else cleaned}",
@@ -798,5 +890,6 @@ __all__ = [
     "AUDIT_MULTI_ASSERT_SYSTEM_PROMPT", "AUDIT_TIER1_SYSTEM_PROMPT", "AUDIT_TIER2_SYSTEM_PROMPT",
     "DEFAULT_TIER2_FALLBACK_MODEL", "DEFAULT_TIER2_STRONG_MODEL", "SidecarAuditor",
     "_frame_gray_thumb", "_frame_to_data_url", "_has_temporal_regression", "_is_retryable_audit_exc",
-    "_parse_audit_json", "_sample_timeline_frames", "_thumb_diff_metrics", "validate_audit_payload",
+    "_parse_audit_json", "_sample_timeline_frames", "_thumb_diff_metrics",
+    "dedup_frames_by_sha1", "frame_content_sha1", "validate_audit_payload",
 ]

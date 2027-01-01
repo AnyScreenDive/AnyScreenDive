@@ -132,6 +132,57 @@ export function buildPageStateJs(): string {
   return `(()=>{const b=document.body;const txt=(b&&b.innerText)||'';const pendingImages=Array.from(document.images||[]).filter((i)=>{if(!(i.currentSrc||i.src))return false;const r=i.getBoundingClientRect();return r.width>=32&&r.height>=32&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth&&!i.complete;}).length;return {href:location.href,ready:document.readyState,title:document.title||'',len:txt.trim().length,links:document.querySelectorAll('a,button,input,select,textarea,[role="button"],[role="link"]').length,viewport:{width:window.innerWidth,height:window.innerHeight},hasFocus:document.hasFocus(),pendingImages};})()`;
 }
 
+export const DEFAULT_PAGE_TEXT_MAX_CHARS = 4_000;
+export const MAX_PAGE_TEXT_CHARS = 16_000;
+
+export interface PageTextSlice {
+  readonly text: string;
+  readonly totalChars: number;
+  readonly offset: number;
+  readonly truncated: boolean;
+  readonly nextOffset: number;
+}
+
+export interface PageTextSnapshot extends PageTextSlice {
+  readonly url: string;
+  readonly title: string;
+}
+
+export interface PageTextError {
+  readonly error: "INVALID_SELECTOR" | "SELECTOR_NOT_FOUND";
+  readonly selector: string;
+}
+
+export type PageTextResult = PageTextSnapshot | PageTextError;
+
+/** Slices a raw page text snapshot into a bounded chunk without semantic parsing. */
+export function slicePageText(rawText: string, offset: number, maxChars: number): PageTextSlice {
+  const text = String(rawText ?? "").replace(/\r\n?/g, "\n");
+  const totalChars = text.length;
+  const start = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0;
+  const limit = Number.isFinite(maxChars) ? Math.max(1, Math.trunc(maxChars)) : DEFAULT_PAGE_TEXT_MAX_CHARS;
+  const slice = text.slice(start, start + limit);
+  const next = start + slice.length;
+  const truncated = next < totalChars;
+  return { text: slice, totalChars, offset: start, truncated, nextOffset: next };
+}
+
+export function buildPageTextJs(opts: { selector?: string; offset: number; maxChars: number }): string {
+  const selector = JSON.stringify(opts.selector ?? "");
+  const offset = Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
+  const maxChars = Number.isFinite(opts.maxChars) ? Math.max(1, Math.trunc(opts.maxChars)) : DEFAULT_PAGE_TEXT_MAX_CHARS;
+  return `(()=>{
+const slicePageText=${slicePageText.toString()};
+const sel=${selector};
+let root=document.body||document.documentElement;
+if(sel){try{root=document.querySelector(sel);}catch{return {error:"INVALID_SELECTOR",selector:sel};}}
+if(!root)return {error:"SELECTOR_NOT_FOUND",selector:sel};
+const raw=root.innerText!==undefined?root.innerText:(root.textContent||"");
+const sliced=slicePageText(raw,${offset},${maxChars});
+return {...sliced,url:location.href,title:document.title||""};
+})()`;
+}
+
 export interface ScrollContainerSnapshot {
   readonly scrollLeft: number;
   readonly scrollTop: number;

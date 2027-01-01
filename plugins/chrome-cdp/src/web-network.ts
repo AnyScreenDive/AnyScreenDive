@@ -94,6 +94,7 @@ export class NetworkResponseLog {
 export class WebNetworkState {
   readonly networkLog = new NetworkResponseLog(MAX_NETWORK_LOG_ENTRIES);
   readonly consoleErrors: ConsoleErrorEntry[] = [];
+  readonly consoleWarnings: ConsoleErrorEntry[] = [];
   readonly uncaughtExceptions: string[] = [];
   readonly failedRequests: FailedRequestEntry[] = [];
   readonly inflight = new Map<string, InflightEntry>();
@@ -141,15 +142,37 @@ export class WebNetworkState {
   getMockSummary(): {
     totalRules: number;
     totalHits: number;
-    rules: Array<{ name: string; hits: number; minHits: number; satisfied: boolean }>;
+    fetchEnabled: boolean;
+    rules: Array<{
+      name: string;
+      hits: number;
+      minHits: number;
+      satisfied: boolean;
+      expectationMet: boolean | null;
+      active: boolean;
+      match: { url: string; method: string; query: Record<string, string> };
+      response: { status: number; delayMs: number; abort: boolean };
+    }>;
   } {
     let totalHits = 0;
+    const fetchEnabled = this.getFetchPatterns().length > 0;
     const rules = this.mockRules.map((r) => {
       const hits = this.mockHits.get(r.name) ?? 0;
       totalHits += hits;
-      return { name: r.name, hits, minHits: r.minHits, satisfied: hits >= r.minHits };
+      const hasExpectation = r.minHits > 0;
+      const expectationMet = hasExpectation ? hits >= r.minHits : null;
+      return {
+        name: r.name,
+        hits,
+        minHits: r.minHits,
+        satisfied: hasExpectation ? hits >= r.minHits : true,
+        expectationMet,
+        active: true,
+        match: { url: r.match.url, method: r.match.method, query: { ...r.match.query } },
+        response: { status: r.response.status, delayMs: r.response.delayMs, abort: r.response.abort },
+      };
     });
-    return { totalRules: this.mockRules.length, totalHits, rules };
+    return { totalRules: this.mockRules.length, totalHits, fetchEnabled, rules };
   }
 
   setMocks(rules: readonly HttpMockRule[], replace = true): void {
@@ -232,7 +255,7 @@ export class WebNetworkState {
     const trace = params.stackTrace as { callFrames?: Array<{ url?: string; lineNumber?: number }> } | undefined;
     const top = trace?.callFrames?.[0];
     this.pushBounded(
-      this.consoleErrors,
+      level === "warning" ? this.consoleWarnings : this.consoleErrors,
       {
         level,
         text,
@@ -332,6 +355,7 @@ export class WebNetworkState {
   clearAll(): void {
     this.networkLog.clear();
     this.consoleErrors.length = 0;
+    this.consoleWarnings.length = 0;
     this.uncaughtExceptions.length = 0;
     this.failedRequests.length = 0;
     this.inflight.clear();

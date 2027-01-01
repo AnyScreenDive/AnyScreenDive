@@ -211,6 +211,9 @@ async def _cmd_run(args: argparse.Namespace) -> int:
 
     platform = args.platform
     reporter = EventReporter(run_id, run_dir, stream_to_stderr=not args.quiet)
+    from .token_tracker import ACTIVE_TOKEN_TRACKER, TokenUsageAccumulator
+
+    token_tracker = TokenUsageAccumulator()
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
     interrupted_flag = threading.Event()
@@ -249,6 +252,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     reason="parent_stdin_eof",
                     recording_path=rec_rel,
                     web_forensics=web_forensics,
+                    token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
                 )
         finally:
             flush_done.set()
@@ -462,24 +466,29 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 model=args.model,
                 dialect=args.dialect,
             )
-            plan = await split_case_intent(
-                goal,
-                base_url=sb,
-                api_key=sk,
-                model=sm,
-                dialect=sd,
-                provider=llm_provider,
-                stateful_kv=stateful_kv,
-                chunk_steps=not bool(getattr(args, "no_chunk_steps", False)),
-                cache_dir=splitter_cache_dir,
-                platform=device.platform,
-                package_name=args.package,
-                app_mode=args.app_mode,
-                splitter_hints=registry.splitter_hints(),
-                setup_tools=registry.setup_tools(),
-                declared_tools=[sp for specs in registry.list_all_tools().values() for sp in specs],
-                default_meta=meta,
-            )
+            tok_ctx = ACTIVE_TOKEN_TRACKER.set(token_tracker)
+            try:
+                plan = await split_case_intent(
+                    goal,
+                    base_url=sb,
+                    api_key=sk,
+                    model=sm,
+                    dialect=sd,
+                    provider=llm_provider,
+                    stateful_kv=stateful_kv,
+                    chunk_steps=not bool(getattr(args, "no_chunk_steps", False)),
+                    cache_dir=splitter_cache_dir,
+                    platform=device.platform,
+                    package_name=args.package,
+                    app_mode=args.app_mode,
+                    splitter_hints=registry.splitter_hints(),
+                    setup_tools=registry.setup_tools(),
+                    declared_tools=[sp for specs in registry.list_all_tools().values() for sp in specs],
+                    default_meta=meta,
+                    on_prompt=lambda name, content: reporter.record_prompt(name, content),
+                )
+            finally:
+                ACTIVE_TOKEN_TRACKER.reset(tok_ctx)
         skip_setup = frozenset(args.completed_setup_tool)
         if args.retry_stage:
             wanted = set(args.retry_stage)
@@ -523,18 +532,35 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             reporter=reporter,
             stop_event=stop_event,
             startup_capture=capture_ref[0],
+            token_tracker=token_tracker,
         )
         if interrupted_flag.is_set():
             return 1
         return outcome_to_exit_code(summary.outcome)
     except Exception as exc:
         if not interrupted_flag.is_set() and not (run_dir / "summary.json").is_file():
+            err_code = str(getattr(exc, "error_code", "") or "").strip() or None
+            retryable = getattr(exc, "retryable", None)
+            phase = str(getattr(exc, "phase", "") or "").strip() or None
+            elapsed_ms = getattr(exc, "elapsed_ms", None)
+            raw_reason = f"{err_code}: {exc}" if err_code else f"{type(exc).__name__}: {exc}"
+            fk = (
+                "timeout"
+                if ("timeout" in (err_code or "").lower() or isinstance(exc, (TimeoutError, httpx.TimeoutException)))
+                else "execution_error"
+            )
             with contextlib.suppress(Exception):
                 reporter.write_interrupted(
                     case_name=case_name,
                     platform=platform,
                     serial=args.device_id or args.serial or "",
-                    reason=f"{type(exc).__name__}: {exc}",
+                    reason=reporter.redact(raw_reason),
+                    error_code=err_code,
+                    retryable=retryable if isinstance(retryable, bool) else None,
+                    phase=phase,
+                    elapsed_ms=float(elapsed_ms) if isinstance(elapsed_ms, int | float) else None,
+                    failure_kind=fk,
+                    token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
                 )
         raise
     finally:

@@ -283,8 +283,24 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     if (!proj) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
     }
-    const isRunning = deps.sessionRegistry.get(sessionId)?.isTurnActive ?? false;
-    return c.json({ ok: true, session: { ...proj, isRunning } });
+    const controller = deps.sessionRegistry.get(sessionId);
+    const isRunning = controller?.isTurnActive ?? false;
+    const activeTurn = controller?.getActiveTurnSnapshot() ?? null;
+    const activeMessageId = activeTurn?.assistantMessage.id ?? null;
+    const alreadyPersisted = Boolean(activeMessageId && proj.messages.some((message) => message.id === activeMessageId));
+    const messages =
+      activeTurn && !alreadyPersisted ? [...proj.messages, activeTurn.assistantMessage] : proj.messages;
+    return c.json({
+      ok: true,
+      session: {
+        ...proj,
+        messages,
+        isRunning,
+        activeTurnStartedAtMs: activeTurn?.startedAtMs ?? null,
+        activeTurnPhase: activeTurn?.phase ?? null,
+        activeTurnMessageId: activeMessageId,
+      },
+    });
   });
 
   app.patch("/api/v1/sessions/:sessionId", jsonValidator(RenameSessionSchema), async (c) => {
@@ -497,6 +513,36 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       );
     };
 
+    const timeoutSec =
+      typeof req.timeoutSec === "number" && Number.isFinite(req.timeoutSec) && req.timeoutSec > 0
+        ? req.timeoutSec
+        : null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let timeoutMessage: string | null = null;
+    const clearTaskTimeout = () => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+    };
+    const armTaskTimeout = () => {
+      if (timeoutSec === null || timeoutTimer !== null) return;
+      const message = `Task timed out after ${timeoutSec}s`;
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null;
+        timeoutMessage = message;
+        const timeoutError = new Error(message);
+        timeoutError.name = "TimeoutError";
+        rec.abortController.abort(timeoutError);
+      }, Math.max(1, Math.round(timeoutSec * 1000)));
+      timeoutTimer.unref?.();
+    };
+    const timedOutErrorMessage = (): string | null => {
+      const reason = rec.abortController.signal.reason;
+      if (reason instanceof Error && reason.name === "TimeoutError" && reason.message) return reason.message;
+      return timeoutMessage;
+    };
+
     if (usePi) {
       await deps.sessionRegistry.withSessionLock(sessionId, async () => {
         if (req.sessionId && !req.newSession) {
@@ -538,6 +584,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
               : null;
           if (ev.type === "needs_input" && ev.pendingQuestion && typeof ev.pendingQuestion === "object") {
             needsInput = true;
+            clearTaskTimeout();
             rec.status = "needs_input";
             rec.pendingQuestion = ev.pendingQuestion as AskUserRequest;
             rec.isTerminal = false;
@@ -548,6 +595,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             const val = ((agui ?? ev).value as { request?: AskUserRequest }) ?? {};
             if (val.request) {
               needsInput = true;
+              clearTaskTimeout();
               rec.status = "needs_input";
               rec.pendingQuestion = val.request;
               rec.isTerminal = false;
@@ -589,11 +637,18 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           interactionMode: "non_interactive",
           ...(skydiveFixtures ? { skydiveFixtures } : {}),
         });
+        armTaskTimeout();
         rec.done = (async () => {
           try {
             await turnPromise;
             rec.hasWriteAction = controller.writeActionLatched;
-            if (!needsInput && controller.pendingQuestion) {
+            const timeoutError = timedOutErrorMessage();
+            if (timeoutError && !needsInput) {
+              rec.status = "failed";
+              rec.outcome = "fail";
+              rec.error = timeoutError;
+              rec.isTerminal = true;
+            } else if (!needsInput && controller.pendingQuestion) {
               needsInput = true;
               rec.status = "needs_input";
               rec.pendingQuestion = controller.pendingQuestion;
@@ -610,11 +665,13 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             }
           } catch (err) {
             rec.hasWriteAction = controller.writeActionLatched;
+            const timeoutError = timedOutErrorMessage();
             rec.status = "failed";
             rec.outcome = "fail";
-            rec.error = err instanceof Error ? err.message : String(err);
+            rec.error = timeoutError ?? (err instanceof Error ? err.message : String(err));
             rec.isTerminal = true;
           } finally {
+            clearTaskTimeout();
             abortController.signal.removeEventListener("abort", onAbort);
             controller.off("event", onEvent);
             deps.tasks.running.delete(taskId);
@@ -662,6 +719,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       throw err;
     }
     publishUpdate();
+    armTaskTimeout();
     rec.done = (async () => {
       let releaseTurnLease: (() => Promise<void>) | null = null;
       try {
@@ -714,20 +772,23 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             });
           },
         });
-        rec.status = result.status;
-        rec.outcome = result.outcome;
+        const timeoutError = timedOutErrorMessage();
+        rec.status = timeoutError ? "failed" : result.status;
+        rec.outcome = timeoutError ? "fail" : result.outcome;
         rec.hasWriteAction = result.hasWriteAction;
-        rec.error = result.error;
+        rec.error = timeoutError ?? result.error;
         rec.errorCode = result.errorCode ?? null;
         rec.reportPath = `${result.runDirectoryPath}/report.html`;
         rec.videoPath = result.hasVideo ? `${result.runDirectoryPath}/recording.mp4` : null;
         rec.isTerminal = true;
       } catch (err) {
+        const timeoutError = timedOutErrorMessage();
         rec.status = "failed";
         rec.outcome = "fail";
-        rec.error = err instanceof Error ? err.message : String(err);
+        rec.error = timeoutError ?? (err instanceof Error ? err.message : String(err));
         rec.isTerminal = true;
       } finally {
+        clearTaskTimeout();
         if (activeDeviceTurns.get(deviceKey) === sessionId) activeDeviceTurns.delete(deviceKey);
         deps.tasks.running.delete(taskId);
         deps.tasks.completed.set(taskId, rec);

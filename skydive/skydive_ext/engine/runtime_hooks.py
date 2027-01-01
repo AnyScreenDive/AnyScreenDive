@@ -130,6 +130,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         self._next_stage_bounds: tuple[int, int, int | None, float | None] = (0, 0, None, None)
         self._finalized_turn_idx, self._prior_stages_summary, self._last_stage_goal = 0, "", ""
         self._last_visual_target_gen: int | None = None
+        self._last_stage_observation_note = ""
 
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         self._frame_seq += 1
@@ -175,6 +176,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             loop_note = f"{loop_note}\n{health_note}"
         if alert_note := self._consume_pending_alert_note():
             loop_note = f"{loop_note}\n{alert_note}"
+        if self._last_stage_observation_note:
+            loop_note = f"{loop_note}\n{self._last_stage_observation_note}"
         wrapped = _wrap_mobile_frame(frame) if frame is not None else None
         report = await self.reflector.evaluate(
             goal=goal, step=0, action_results=[], memory=self.memory,
@@ -381,6 +384,12 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             if not self._cancel_event.is_set():
                 parsed_cmds.extend(parser.flush())
                 aborted = False
+        except Exception as exc:
+            await self._emit(
+                "llm_timeout" if getattr(exc, "error_code", "") == "LLM_TIMEOUT" else "llm_error",
+                step=step, message=str(exc), error_code=str(getattr(exc, "error_code", "") or ""),
+            )
+            raise
         finally:
             if aborted and early_task is not None and not early_task.done():
                 early_task.cancel()
@@ -410,6 +419,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
     async def _build_loop_note(
         self, *, premature: bool, web_zero_later: bool, gui_actions_count: int, stage_sub_count: int,
         hit_wait_cap: bool, consecutive_waits: int, cycle_len: int, recent_sigs: list[str], has_real: bool,
+        page_changed: bool | None = None, unchanged_frame_count: int = 0,
     ) -> str:
         if premature:
             note = (
@@ -429,9 +439,15 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                 "the page is stuck loading, blocked by a modal, or needs a different action."
             )
         elif cycle_len > 0:
-            note = f"Fast executor repeated the same action pattern ({' -> '.join(recent_sigs[-cycle_len:])}). Choose a different strategy."
+            note = f"Fast executor repeated the same action pattern ({' -> '.join(recent_sigs[-cycle_len:])})."
         else:
             note = "" if has_real else "Fast executor emitted noop without completing the goal."
+        if page_changed is not None:
+            fact = (
+                f"Last GUI action objective effect: page_changed={'true' if page_changed else 'false'}, "
+                f"unchanged_frame_count={unchanged_frame_count}."
+            )
+            note = f"{note} {fact}".strip() if note else fact
         if health_note := await self._collect_page_health_note():
             g = (
                 "Use [Browser Page Health] to distinguish slow network loading (inflight > 0 or recent responses "
@@ -444,6 +460,23 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         if alert_note := self._consume_pending_alert_note():
             note = f"{note}\n{alert_note}" if note else alert_note
         return note
+
+    @staticmethod
+    def _format_observation_facts(steps: list[dict[str, Any]], *, limit: int = 8) -> str:
+        lines: list[str] = []
+        for rec in steps[-limit:]:
+            acts = "; ".join(
+                f"{a.get('raw') or a.get('verb')} -> {'OK' if a.get('ok') else 'ERR(' + str(a.get('error') or 'unknown') + ')'}"
+                for a in (rec.get("actions") or ()) if isinstance(a, dict)
+            )
+            bits = [acts] if acts else []
+            if rec.get("page_changed") is not None:
+                bits.append(f"page_changed={'true' if rec.get('page_changed') else 'false'}")
+            if isinstance(rec.get("unchanged_frame_count"), int):
+                bits.append(f"unchanged_frame_count={rec['unchanged_frame_count']}")
+            if bits:
+                lines.append(f"- step {rec.get('step')}: " + " | ".join(bits))
+        return "[Recent stage action observations]\n" + "\n".join(lines) if lines else ""
 
     async def _run_goal(
         self, goal: str, *, source: str, proactive_watch: bool = False, watch_frame: ScreenFrame | None = None,
@@ -461,6 +494,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         init_tg = initial_frame.target_generation if initial_frame is not None else None
         self._last_visual_target_gen = init_tg if init_tg is not None else getattr(getattr(self.executor, "device", None), "active_target_generation", None)
         step = action_steps = wait_steps = burst_steps = consecutive_waits = gui_actions_count = 0
+        unchanged_frame_count = 0
         all_steps: list[dict[str, Any]] = []
         burst_results: list[ActionResult] = []
         recent_sigs, recent_verbs, recent_trans = [], [], []
@@ -499,7 +533,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     if attach is not None and (attach.width, attach.height) != last_dims:
                         last_dims, res_line = (attach.width, attach.height), self._res_note(attach)
                     if from_reflect:
-                        fast_text = f"[MODE: FAST_ACTION]\nGoal: {goal}\n{res_line}Step: {step}/{max_steps}\nExecute next_action_plan: {active_plan}\n"
+                        prev_line = f"Previous action: {pending_summary}\n" if pending_summary else ""
+                        fast_text = f"[MODE: FAST_ACTION]\nGoal: {goal}\n{res_line}Step: {step}/{max_steps}\n{prev_line}Execute next_action_plan: {active_plan}\n"
                     else:
                         plan_line = f"Active plan: {active_plan}\n" if active_plan else ""
                         fast_text = (
@@ -583,17 +618,22 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                 stale_gen = any(r.error in ("STALE_TARGET_GENERATION", "stale_target_generation") for r in step_results)
                 pre_jpg, raw_post, post_frame = last_clean_jpg, None, None
                 if had_gui:
+                    completed_mono = float(getattr(self.executor, "last_action_completed_mono", 0.0) or 0.0)
+                    completed_wall = float(getattr(self.executor, "last_action_completed_wall", 0.0) or 0.0)
+                    if completed_mono <= 0.0 or completed_mono < action_started_mono:
+                        completed_mono = action_started_mono
+                    if completed_wall <= 0.0 or completed_wall < action_started_wall:
+                        completed_wall = action_started_wall
                     sf = getattr(self.executor, "last_settled_frame", None)
                     sf_mono = float(getattr(sf, "mono_ts", 0.0) or 0.0) if sf is not None else 0.0
                     sf_ts = float(getattr(sf, "ts", 0.0) or 0.0) if sf is not None else 0.0
                     is_fresh_sf = sf is not None and (
-                        (sf_mono >= action_started_mono) if sf_mono > 0 else (sf_ts >= action_started_wall)
+                        (sf_mono >= completed_mono) if sf_mono > 0 else (sf_ts >= completed_wall)
                     )
-                    mono_now = time.monotonic()
                     fresh_after = (
                         0.0
                         if stale_gen
-                        else (sf_ts - 1e-3 if is_fresh_sf else action_started_wall + max(0.0, mono_now - action_started_mono))
+                        else (sf_ts - 1e-3 if (is_fresh_sf and sf_ts > completed_wall) else completed_wall)
                     )
                     raw_post, _ = await self._capture_post_action_frame(f"after_step_{step}", fresh_after=fresh_after)
                     if raw_post is not None and raw_post.jpeg_bytes:
@@ -612,6 +652,16 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     if (had_gui and not is_wait and pre_jpg is not None and raw_post is not None and raw_post.jpeg_bytes)
                     else False
                 )
+                gui_effect = had_gui and not is_wait and not stale_gen
+                if gui_effect:
+                    unchanged_frame_count = 0 if page_changed else unchanged_frame_count + 1
+                step_rec["page_changed"] = bool(page_changed) if gui_effect else None
+                step_rec["unchanged_frame_count"] = unchanged_frame_count
+                if had_gui and not is_wait:
+                    await self._emit(
+                        "action.effect", step=step, page_changed=bool(page_changed),
+                        unchanged_frame_count=unchanged_frame_count, actions=[r.to_dict() for r in step_results],
+                    )
 
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui and not is_wait and not stale_gen:
@@ -648,6 +698,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
                     if self.platform == "web" and (fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip()):
                         summary += f" [{fb}]"
+                    if gui_effect:
+                        summary += f" | page_changed={'true' if page_changed else 'false'} unchanged_frame_count={unchanged_frame_count}"
                     pending_summary = summary
                     all_steps.append(step_rec)
                     continue
@@ -672,6 +724,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     premature=premature, web_zero_later=web_zero_later, gui_actions_count=gui_actions_count,
                     stage_sub_count=stage_sub_count, hit_wait_cap=hit_wait_cap, consecutive_waits=consecutive_waits,
                     cycle_len=cycle_len, recent_sigs=recent_sigs, has_real=has_real,
+                    page_changed=bool(page_changed) if (had_gui and not is_wait) else None,
+                    unchanged_frame_count=unchanged_frame_count,
                 )
                 await self._emit("reflection.started", step=step)
                 report = await self.reflector.evaluate(
@@ -724,6 +778,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
 
             if final_status != "stopped":
                 self._maybe_prune_images()
+            self._last_stage_observation_note = self._format_observation_facts(all_steps)
             result: dict[str, Any] = {
                 "status": final_status, "goal": goal, "total_steps": step,
                 "history_file": str(self.history.history_path), "steps": all_steps,
@@ -741,6 +796,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._last_stage_observation_note = self._format_observation_facts(all_steps)
             await self._emit("error", message=str(exc), goal=goal, step=step)
             await self._emit("task.completed", status="error", goal=goal, total_steps=step)
             return {

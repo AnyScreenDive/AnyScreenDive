@@ -26,11 +26,12 @@ Operate a managed browser instance exposed via Open Screen Protocol (OSP v1). Ea
 | `switch_tab` | Activate and rebind the screencast/CDP session to a tab by `targetId` (increments `generation`). | Write, Idempotent |
 | `http_count` | Count captured HTTP responses in the 2,000-entry ring buffer matching `urlPattern`, `method`, `status`, or `minCount`. | Read-only, Idempotent |
 | `locate_elements` | Find visible DOM elements by `text` or near `(x, y)` within `radius` pixels. | Read-only, Idempotent |
-| `page_diagnostics` | Inspect `readyState`, active URL, body text length, inflight requests, failed requests, HTTP errors, and console exceptions. | Read-only, Idempotent |
+| `get_page_text` | Read bounded raw visible text of the page body or a CSS selector subtree via `selector`, `offset`, and `maxChars` (max 16000). | Read-only, Idempotent |
+| `page_diagnostics` | Inspect `readyState`, active URL, body text length, inflight/HTTP errors, console errors/warnings, and failed requests. | Read-only, Idempotent |
 | `eval_console_errors` | Return recent console errors, warnings, asserts, and uncaught exceptions. | Read-only, Idempotent |
 | `set_http_mock` | Install `Fetch.enable` HTTP mock rules (`match.url/method/query/body`, `response.status/json/text/sequence/headers/delayMs/abort`). | Write, Idempotent |
 | `clear_http_mock` | Clear all active HTTP mock rules. | Write, Idempotent |
-| `clear_network_log` | Clear captured HTTP responses, console errors, failed requests, and inflight tracking (also auto-cleared on `about:blank`). | Write, Idempotent |
+| `clear_network_log` | Clear captured HTTP responses, console errors/warnings, failed requests, and inflight tracking (also auto-cleared on `about:blank`). | Write, Idempotent |
 | `set_cookies` | Inject cookies into the browser via CDP with expired/invalid partitioning and per-cookie fallback. | Write, Idempotent |
 | `seed_storage` | Clear origin web storage and seed `localStorage` entries before future document loads via CDP. | Write, Idempotent |
 | `set_headers` | Apply global or URL-pattern-scoped extra HTTP request headers via `Fetch.enable`. | Write, Idempotent |

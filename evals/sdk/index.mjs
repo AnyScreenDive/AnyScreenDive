@@ -160,8 +160,11 @@ export async function runSuite(suite, opts = {}) {
     await fsp.writeFile(detailsFile, "", "utf8");
   }
   const completed = new Map(existingRecords.map((record) => [record.taskId, record]));
-  const allRecords = [...completed.values()];
-  const scheduled = tasks.filter((task) => !(opts.resume && completed.has(task.id)));
+  const scheduled = tasks.filter((task) => {
+    if (!opts.resume || !completed.has(task.id)) return true;
+    if (!opts.retryFailed) return false;
+    return completed.get(task.id)?.passed !== true;
+  });
   const missingTargets = scheduled.filter((task) => !pickTaskTarget(targets, task));
   if (missingTargets.length > 0) {
     const kinds = [...new Set(missingTargets.map((task) => `${task.id}:${task.targetKind}`))];
@@ -207,6 +210,7 @@ export async function runSuite(suite, opts = {}) {
         timeoutSec: task.timeoutSec,
         coreUrl: ctrl.baseUrl,
         dataDir: ctrl.dataDir,
+        caCertPath: ctrl.caCertPath,
         signal,
       });
       telemetry = await collectTelemetry({
@@ -245,7 +249,6 @@ export async function runSuite(suite, opts = {}) {
     const record = scoreTaskRun({ task, execResult, telemetry, verifyResult });
     if (cleanupError) record.cleanupError = cleanupError;
     await appendTaskRecord(outDir, record);
-    allRecords.push(record);
     completed.set(task.id, record);
     executed += 1;
     if (!opts.quiet) {
@@ -255,8 +258,8 @@ export async function runSuite(suite, opts = {}) {
     }
   }
 
-  const diskRecords = await loadTaskRecords(outDir).catch(() => allRecords);
-  const records = diskRecords.length >= allRecords.length ? diskRecords : allRecords;
+  const diskRecords = await loadTaskRecords(outDir).catch(() => [...completed.values()]);
+  const records = diskRecords.length > 0 ? diskRecords : [...completed.values()];
   const meta = {
     suiteId: suite.id,
     suiteName: suite.name,

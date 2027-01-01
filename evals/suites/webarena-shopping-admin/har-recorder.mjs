@@ -1,37 +1,12 @@
 // Lightweight HAR 1.2 recorder via Core's Chrome DevTools Proxy (CDP Network domain).
-// Only uses Node built-ins (fetch + WebSocket) and never leaks the WebSocket connection.
+// Only uses Node built-ins (WebSocket + tls-http helpers) and never leaks the WebSocket connection.
+import { ensureTrustedCa, fetchJson, readCaCert, resolveCaCertPath } from "./tls-http.mjs";
 
 const DISCOVERY_TIMEOUT_MS = 5_000;
 const CONNECT_TIMEOUT_MS = 5_000;
 const COMMAND_TIMEOUT_MS = 3_000;
 const CLOSE_TIMEOUT_MS = 1_000;
 const DEFAULT_MAX_ENTRIES = 10_000;
-
-function authHeaders(token) {
-  const headers = { Accept: "application/json" };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-    headers["X-AnyScreenDive-Token"] = token;
-  }
-  return headers;
-}
-
-async function fetchJson(url, token, timeoutMs = DISCOVERY_TIMEOUT_MS) {
-  const res = await fetch(url, {
-    method: "GET",
-    headers: authHeaders(token),
-    redirect: "manual",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const text = await res.text();
-  let body = null;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch {
-    body = null;
-  }
-  return { ok: res.ok, status: res.status, body, text };
-}
 
 function normalizeTargetList(body) {
   if (Array.isArray(body)) return body;
@@ -131,11 +106,16 @@ export async function startHarRecording({
   coreUrl,
   token,
   target,
+  caCertPath,
+  dataDir,
+  env,
   timeoutMs = DISCOVERY_TIMEOUT_MS,
   maxEntries = DEFAULT_MAX_ENTRIES,
 }) {
   if (!coreUrl) throw new Error("startHarRecording requires coreUrl");
   if (!target || !target.deviceId) throw new Error("startHarRecording requires target.deviceId");
+  const resolvedCaCertPath = resolveCaCertPath({ caCertPath, coreUrl, dataDir, env });
+  const ca = readCaCert(resolvedCaCertPath);
   const base = String(coreUrl).replace(/\/+$/, "");
   const pluginId = target.pluginId || "chrome-cdp";
   const deviceId = String(target.deviceId);
@@ -147,7 +127,7 @@ export async function startHarRecording({
   const discoveryErrors = [];
   for (const url of discoveryUrls) {
     try {
-      const res = await fetchJson(url, token, timeoutMs);
+      const res = await fetchJson(url, token, timeoutMs, ca);
       if (!res.ok) {
         discoveryErrors.push(`${url} -> HTTP ${res.status}`);
         continue;
@@ -164,6 +144,7 @@ export async function startHarRecording({
   }
 
   const wsUrl = resolveWebSocketUrl(pageTarget.webSocketDebuggerUrl, coreUrl, deviceId);
+  if (wsUrl.startsWith("wss:")) ensureTrustedCa(resolvedCaCertPath);
   const wsHeaders = token
     ? { headers: { Authorization: `Bearer ${token}`, "X-AnyScreenDive-Token": token } }
     : undefined;

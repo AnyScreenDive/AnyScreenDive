@@ -22,7 +22,9 @@ from skydive_ext.report.verdict import (
     normalize_has_write_action,
     outcome_to_digest_verdict,
     pi_stage_outcome_class,
+    resolve_failure_kind,
     resolve_summary_outcome,
+    resolve_verification_state,
     stage_outcome_class,
 )
 
@@ -424,6 +426,9 @@ class ResolvedRunMetrics:
     total_steps: int = 0
     setup_sec: float | None = None
     exec_sec: float = 0.0
+    total_wall_sec: float | None = None
+    failure_kind: str | None = None
+    attempted_write_tools: list[str] = field(default_factory=list)
     audit_passed: int = 0
     audit_total: int = 0
     has_write_action: bool = False
@@ -471,6 +476,20 @@ def resolve_run_metrics(
     tot_ticks, (setup_s, exec_s) = sum(len(v) for v in ticks.values()), extract_setup_exec(eff_sum, events)
     ns_aud = [si for si, a in audits.items() if str(a.get("verdict") or "").lower() != "skipped" and (si in active or not active)]
     fails, reviews = _collect_failures_and_reviews(st_ids, outcomes, audits, pi_map)
+    raw_wall = meta.get("total_wall_sec") if isinstance(meta.get("total_wall_sec"), int | float) else (eff_sum or {}).get("total_wall_sec")
+    total_wall_sec = float(raw_wall) if isinstance(raw_wall, int | float) else None
+    raw_tools = meta.get("attempted_write_tools") if isinstance(meta.get("attempted_write_tools"), list) else (eff_sum or {}).get("attempted_write_tools")
+    attempted_tools = [str(x) for x in raw_tools if str(x).strip()] if isinstance(raw_tools, list) else []
+    fk_raw = meta.get("failure_kind") if isinstance(meta.get("failure_kind"), str) else (eff_sum or {}).get("failure_kind")
+    if fk_raw in ("assertion_failed", "execution_error", "timeout", "interrupted"):
+        failure_kind: str | None = str(fk_raw)
+    elif incomplete:
+        failure_kind = None
+    else:
+        failure_kind = resolve_failure_kind(
+            outcome=outcome, fatal_error=fatal, interrupted=bool(meta.get("interrupted")),
+            stages=[{"status": outcomes.get(i, {}).get("status"), "audit": audits.get(i)} for i in (active or st_ids)],
+        )
     return ResolvedRunMetrics(
         run_id=run_id, case_name=str((eff_sum or {}).get("case_name") or plan.get("case_name") or run_id),
         platform=str((eff_sum or {}).get("platform") or plan.get("platform") or default_platform),
@@ -480,7 +499,8 @@ def resolve_run_metrics(
         passed_stages=pass_st, total_stages=tot_st, inconclusive_count=inc_cnt, inconclusive_stages=inc_entries,
         failures=fails + stageless, review_stages=reviews,
         total_steps=int((eff_sum or {}).get("total_steps") or 0) or (sum(int(o.get("steps") or 0) for o in outcomes.values()) or tot_ticks),
-        setup_sec=setup_s, exec_sec=exec_s,
+        setup_sec=setup_s, exec_sec=exec_s, total_wall_sec=total_wall_sec, failure_kind=failure_kind,
+        attempted_write_tools=attempted_tools,
         audit_passed=sum((pi_stage_outcome_class(pi_map[si]) == "pass" if si in pi_map else str(audits[si].get("verdict") or "").lower() == "pass") for si in ns_aud),
         audit_total=len(ns_aud), has_write_action=normalize_has_write_action(meta, explicit=(eff_sum or {}).get("has_write_action") if eff_sum else plan.get("has_write_action")),
     )
@@ -541,24 +561,48 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
             kv = _V_ALIASES.get(str(kp.get("verdict") or "").strip().lower()) or ("inconclusive" if (not kp_ok and aud_v == "inconclusive") else ("pass" if kp_ok else "fail"))
             kfp = rp(kp.get("frame_path"))
             kps.append({"index": i, "stageIndex": si, "point": str(kp.get("point") or ""), "ok": False if kv == "inconclusive" else kp_ok, "verdict": kv, "inconclusive": True if kv == "inconclusive" else None, "evidence": str(kp.get("evidence") or ""), "observed": str(kp["observed"]) if kp.get("observed") else None, "framePath": kfp, "frameURLString": kfp, "videoTimeSec": _ms_sec(kp.get("video_time_ms"))})
-        stages_p.append({
+        vs = None
+        if not is_sup:
+            vs = str(out.get("verification_state") or "").strip() or resolve_verification_state(
+                aud.get("verdict"), audit_ok=aud.get("ok") if isinstance(aud.get("ok"), bool) else None,
+                has_audit=bool(aud) and str(aud.get("verdict") or "").lower() != "skipped",
+            )
+        obs = str(am.get("observed") or out.get("audit_observed") or "").strip() or None
+        stage_doc: dict[str, Any] = {
             "index": si, "mode": str(ps.get("mode") or "vision"), "act": str(out.get("goal") or ps.get("action") or ps.get("goal") or f"Stage {si}"),
             "assertText": str(ps.get("assert") or ps.get("assert_spec") or "") or None, "execDone": bool(out) or bool(rev),
             "stageStatus": "skipped" if is_sup else (eff_cls if rev else _V_ALIASES.get(raw_st, raw_st or None)), "isSuperseded": is_sup,
             "auditPassed": aud_ok, "auditVerdict": aud_v, "auditTier": str(aud["tier"]) if aud.get("tier") is not None else None,
             "auditReason": str((rev or {}).get("reason") or aud.get("why") or out.get("error") or "") or None,
+            "auditObserved": obs,
+            **({"verificationState": vs} if vs else {}),
             "auditNeedsReview": nr, "auditReviewReason": str(am.get("review_reason") or "") or None if nr else None,
             "frameRelativePath": ckpt, "frameURLString": ckpt, "framePaths": fps,
             "subActions": [str(s) for s in (ps.get("sub_actions") or ()) if str(s).strip()], "keyPoints": kps, "roiCrops": _norm_roi(aud.get("roi_crops"), si),
             "tStartSec": _ms_sec(out.get("video_start_ms")), "ckptTimeSec": _ms_sec(ckpt_ms if ckpt_ms is not None else out.get("video_end_ms")),
             "tEndSec": _ms_sec(out.get("video_end_ms")), "segmentIndex": int(sg["segment_index"]) if sg else None, "segmentLabel": str(sg["segment_label"]) if sg else None,
-        })
+        }
+        stages_p.append(stage_doc)
 
-    ticks_p = [
-        {"id": f"S{si}.T{int(t.get('tick_index') or i)}", "tick": int(t.get("tick_index") or i), "stage": si, "mode": str((t.get("meta") or {}).get("mode") or ("s2" if t.get("reflection") else "s1")), "verb": str(t.get("action_verb") or ""), "actionSummary": compact_text(t.get("action_raw") or t.get("action_verb") or "", 140), "reasonNote": compact_text(t.get("thought") or t.get("action_error") or "", 180) or None, "durationMs": float(t.get("elapsed_ms") or 0.0), "isSkip": str(t.get("action_verb") or "").lower() == "done", "frameRelativePath": rp(t.get("frame_path"))}
-        for si in sorted(ticks_m) for i, t in enumerate(ticks_m[si], start=1)
-    ]
-    setup_p = [{"id": f"tool_{i}", "tool": str(t.get("tool_name") or ""), "label": str(t.get("tool_name") or ""), "status": "done" if t.get("ok", True) else "failed", "detail": compact_text(t.get("summary") or t.get("error") or "", 160) or None, "durationMs": float(t.get("elapsed_ms") or 0.0)} for i, t in enumerate(state["tools"], start=1)]
+    ticks_p = []
+    for si in sorted(ticks_m):
+        for i, t in enumerate(ticks_m[si], start=1):
+            elapsed = float(t.get("elapsed_ms") or 0.0)
+            tmeta = t.get("meta") if isinstance(t.get("meta"), Mapping) else {}
+            llm_ms = float(t.get("llm_ms") or 0.0) or (float(tmeta.get("ttft_ms") or 0.0) if isinstance(tmeta.get("ttft_ms"), int | float) else 0.0)
+            total_ms = float(t.get("total_ms") or 0.0) or round(elapsed + llm_ms, 1)
+            ticks_p.append({
+                "id": f"S{si}.T{int(t.get('tick_index') or i)}", "tick": int(t.get("tick_index") or i), "stage": si,
+                "mode": str(tmeta.get("mode") or ("s2" if t.get("reflection") else "s1")),
+                "verb": str(t.get("action_verb") or ""),
+                "actionSummary": compact_text(t.get("action_raw") or t.get("action_verb") or "", 140),
+                "reasonNote": compact_text(t.get("thought") or t.get("action_error") or "", 180) or None,
+                "durationMs": elapsed, "totalMs": total_ms, "llmMs": llm_ms,
+                "isSkip": str(t.get("action_verb") or "").lower() == "done",
+                "frameRelativePath": rp(t.get("frame_path")),
+            })
+    setup_tools_events = [t for t in state["tools"] if int(t.get("stage_index") or 0) <= 0]
+    setup_p = [{"id": f"tool_{i}", "tool": str(t.get("tool_name") or ""), "label": str(t.get("tool_name") or ""), "status": "done" if t.get("ok", True) else "error", "detail": compact_text(t.get("summary") or t.get("error") or "", 160) or None, "durationMs": float(t.get("elapsed_ms") or 0.0)} for i, t in enumerate(setup_tools_events, start=1)]
     vid_rel, rep_rel = rp((eff_sum or {}).get("recording_path") or "recording.mp4"), rp((eff_sum or {}).get("report_path") or "report.html")
     has_vid = bool(vid_rel and (out_dir / vid_rel).is_file() and (out_dir / vid_rel).stat().st_size > 0)
     has_rep = bool(rep_rel and (out_dir / rep_rel).is_file())
@@ -577,14 +621,17 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
             "retries": [{"retryRunId": str(rt["retry_run_id"]), "stageIndices": list(rt.get("stage_indices") or []), "passed": bool(rt.get("passed")), "wallSec": rt.get("wall_sec"), "videoPath": rp(rt.get("video_path")), "summary": str(rt.get("summary") or "")} for rt in (pi_raw.get("retries") or ()) if isinstance(rt, Mapping) and rt.get("retry_run_id")],
         }
     segs_card = [{"segmentIndex": int(s.get("segment_index") or 2), "segmentRunId": str(s.get("segment_run_id") or ""), "segmentLabel": str(s.get("segment_label") or ""), "stageIndices": list(s.get("stage_indices") or []), "passed": bool(s.get("passed")), "wallSec": s.get("wall_sec"), "fatalError": s.get("fatal_error"), "videoPath": rp(s.get("video_path")), "videoDurationMs": s.get("video_duration_ms"), "videoDurationSec": _ms_sec(s.get("video_duration_ms")) if isinstance(s.get("video_duration_ms"), int | float) and float(s["video_duration_ms"]) > 0 else None} for s in segs_raw]
-    ledger_p = [{"key": k, "value": str(r.get("value") or ""), "stageIndex": int(r.get("stageIndex") or r.get("stage_index") or 0), "framePath": (fp := rp(r.get("framePath") or r.get("frame_path"))), "frameUrl": fp, "source": str(r.get("source") or "visual")} for r in collect_ledger_entries_from_run(eff_sum, auds) if isinstance(r, Mapping) and (k := str(r.get("key") or "").strip())]
+    ledger_p = [{"key": k, "value": str(r.get("value") or ""), "stageIndex": int(r.get("stageIndex") or r.get("stage_index") or 0), "framePath": (fp := rp(r.get("framePath") or r.get("frame_path"))), "frameUrl": fp, "source": str(r.get("source") or "visual"), "verified": bool(r.get("verified"))} for r in collect_ledger_entries_from_run(eff_sum, auds) if isinstance(r, Mapping) and (k := str(r.get("key") or "").strip())]
     pi_fail = isinstance(pi_raw, Mapping) and (pi_raw.get("overall_passed") is False or str(pi_raw.get("verdict") or "").strip().lower() in FAIL_DISPOSITIONS)
     pi_err = (str(pi_raw.get("root_cause") or pi_raw.get("summary") or "").strip() or None) if pi_fail else None
     err_text = (("" if (m.fatal_error == _MISSING_SUMMARY_FATAL and pi_err) else m.fatal_error) or pi_err or None) if is_term else None
     return CanonicalRunModel(
         runId=m.run_id, status=status, statusLabel=_STATUS_LABELS[status], outcome=m.outcome if is_term else None,
-        inconclusiveCount=m.inconclusive_count, hasWriteAction=m.has_write_action, isTerminal=is_term, stages=stages_p,
-        ticks=ticks_p, wallSec=round(m.exec_sec, 3) if (is_term or m.exec_sec > 0) else None, hasVideo=has_vid,
+        failureKind=m.failure_kind if is_term else None,
+        inconclusiveCount=m.inconclusive_count, hasWriteAction=m.has_write_action,
+        attemptedWriteTools=list(m.attempted_write_tools), isTerminal=is_term, stages=stages_p,
+        ticks=ticks_p, wallSec=round(m.exec_sec, 3) if (is_term or m.exec_sec > 0) else None,
+        totalWallSec=m.total_wall_sec, hasVideo=has_vid,
         has_video=has_vid, recording_path=vid_rel if has_vid else None,
         errorText=err_text, stagesPassed=m.passed_stages, totalStages=m.total_stages,
         reportURLString=rep_rel if has_rep else None, videoURLString=vid_rel if has_vid else None, posterURLString=poster,

@@ -21,6 +21,8 @@ import {
   parseDecodedParam,
   parseDeviceParam,
   parsePluginParam,
+  pluginErrorJson,
+  toStructuredPluginError,
 } from "./route-helpers.ts";
 
 export interface DeviceRoutesDeps {
@@ -192,13 +194,17 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       }
       const expectedGeneration: GenerationId | undefined =
         "events" in body ? body.expectedGeneration : undefined;
-      const result = await plugin.sendInput(deviceId, events, expectedGeneration, {
-        signal: c.req.raw.signal,
-      });
-      if (hasResize && result.ok) {
-        deps.onDevicesChanged?.(pluginId);
+      try {
+        const result = await plugin.sendInput(deviceId, events, expectedGeneration, {
+          signal: c.req.raw.signal,
+        });
+        if (hasResize && result.ok) {
+          deps.onDevicesChanged?.(pluginId);
+        }
+        return c.json(result);
+      } catch (err) {
+        return pluginErrorJson(c, err, 502);
       }
-      return c.json(result);
     },
   );
 
@@ -249,11 +255,14 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
               });
               writeLine(result as unknown as Record<string, unknown>);
             } catch (err) {
+              const info = toStructuredPluginError(err, 502);
               writeLine({
                 ok: false,
-                errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
-                error: err instanceof Error ? err.message : String(err),
+                errorCode: info.errorCode,
+                error: info.message,
+                message: info.message,
                 fatal: true,
+                ...info.extra,
               });
             } finally {
               try {
@@ -273,16 +282,20 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
           },
         });
       }
-      const result = await deps.toolDispatcher.dispatch({
-        port: plugin,
-        deviceId,
-        toolkitId,
-        toolName,
-        req,
-        spec,
-        signal: c.req.raw.signal,
-      });
-      return c.json(result);
+      try {
+        const result = await deps.toolDispatcher.dispatch({
+          port: plugin,
+          deviceId,
+          toolkitId,
+          toolName,
+          req,
+          spec,
+          signal: c.req.raw.signal,
+        });
+        return c.json(result);
+      } catch (err) {
+        return pluginErrorJson(c, err, 502);
+      }
     },
   );
 }

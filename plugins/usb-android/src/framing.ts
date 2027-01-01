@@ -15,7 +15,6 @@ import {
 import {
   AndroidKeyCode,
   AndroidKeyEventAction,
-  AndroidKeyEventMeta,
   AndroidMotionEventAction,
   AndroidMotionEventButton,
   ScrcpyOptions3_3_3,
@@ -65,7 +64,9 @@ export function createScrcpyOptions(scid: string, quality: ScrcpyQualityPreset =
     scid,
     tunnelForward: true,
     audio: false,
-    clipboardAutosync: false,
+    // ScrcpyOptions3_3_3 only initializes AckClipboardHandler when clipboardAutosync is true.
+    // With it false, ScrcpyControlMessageSerializer.setClipboard() crashes on undefined handler.
+    clipboardAutosync: true,
     powerOn: false,
     sendDeviceMeta: false,
     sendCodecMeta: false,
@@ -413,118 +414,14 @@ export function computeScrollSegment(nx: number, ny: number, deltaX: number, del
     : { nx1, ny1, nx2: clamp(nx1 + (dx > 0 ? -1 : 1) * span, 0.05, 0.95), ny2: ny1 };
 }
 
-export const ANDROID_KEYCODE_APP_SWITCH = 187;
-
-export type OspSystemKey = "home" | "back" | "enter" | "escape" | "backspace" | "app_switch";
-export type OspKeyModifier = "ctrl" | "alt" | "shift" | "meta";
-
-export function mapSystemKeyToAndroid(key: OspSystemKey): number {
-  switch (key) {
-    case "home":
-      return AndroidKeyCode.AndroidHome;
-    case "back":
-      return AndroidKeyCode.AndroidBack;
-    case "enter":
-      return AndroidKeyCode.Enter;
-    case "escape":
-      return AndroidKeyCode.Escape;
-    case "backspace":
-      return AndroidKeyCode.Backspace;
-    case "app_switch":
-      return ANDROID_KEYCODE_APP_SWITCH;
-  }
-}
-
-const SINGLE_CHAR_KEYCODES: Record<string, number> = {
-  " ": AndroidKeyCode.Space,
-  ",": AndroidKeyCode.Comma,
-  ".": AndroidKeyCode.Period,
-  "-": AndroidKeyCode.Minus,
-  "=": AndroidKeyCode.Equal,
-  "[": AndroidKeyCode.BracketLeft,
-  "]": AndroidKeyCode.BracketRight,
-  "\\": AndroidKeyCode.Backslash,
-  ";": AndroidKeyCode.Semicolon,
-  "'": AndroidKeyCode.Quote,
-  "/": AndroidKeyCode.Slash,
-  "`": AndroidKeyCode.Backquote,
-  "@": AndroidKeyCode.At,
-  "*": AndroidKeyCode.Star,
-  "#": AndroidKeyCode.Pound,
-  "+": AndroidKeyCode.Plus,
-};
-
-const NAMED_W3C_KEYCODES: Record<string, number> = {
-  Enter: AndroidKeyCode.Enter,
-  Tab: AndroidKeyCode.Tab,
-  Backspace: AndroidKeyCode.Backspace,
-  Delete: AndroidKeyCode.Delete,
-  Escape: AndroidKeyCode.Escape,
-  ArrowUp: AndroidKeyCode.ArrowUp,
-  ArrowDown: AndroidKeyCode.ArrowDown,
-  ArrowLeft: AndroidKeyCode.ArrowLeft,
-  ArrowRight: AndroidKeyCode.ArrowRight,
-  Home: AndroidKeyCode.Home,
-  End: AndroidKeyCode.End,
-  PageUp: AndroidKeyCode.PageUp,
-  PageDown: AndroidKeyCode.PageDown,
-  Insert: AndroidKeyCode.Insert,
-  " ": AndroidKeyCode.Space,
-  Space: AndroidKeyCode.Space,
-  Spacebar: AndroidKeyCode.Space,
-  CapsLock: AndroidKeyCode.CapsLock,
-  PrintScreen: AndroidKeyCode.PrintScreen,
-  Pause: AndroidKeyCode.Pause,
-  ContextMenu: AndroidKeyCode.ContextMenu,
-  Control: AndroidKeyCode.ControlLeft,
-  Shift: AndroidKeyCode.ShiftLeft,
-  Alt: AndroidKeyCode.AltLeft,
-  Meta: AndroidKeyCode.MetaLeft,
-  AudioVolumeUp: AndroidKeyCode.VolumeUp,
-  AudioVolumeDown: AndroidKeyCode.VolumeDown,
-  F1: AndroidKeyCode.F1,
-  F2: AndroidKeyCode.F2,
-  F3: AndroidKeyCode.F3,
-  F4: AndroidKeyCode.F4,
-  F5: AndroidKeyCode.F5,
-  F6: AndroidKeyCode.F6,
-  F7: AndroidKeyCode.F7,
-  F8: AndroidKeyCode.F8,
-  F9: AndroidKeyCode.F9,
-  F10: AndroidKeyCode.F10,
-  F11: AndroidKeyCode.F11,
-  F12: AndroidKeyCode.F12,
-};
-
-export interface MappedAndroidKey {
-  readonly keyCode: number;
-  readonly metaState: number;
-}
-
-export function mapW3cKeyToAndroid(key: string, modifiers: readonly OspKeyModifier[] = []): MappedAndroidKey | null {
-  let metaState = 0;
-  for (const mod of modifiers) {
-    if (mod === "ctrl") metaState |= AndroidKeyEventMeta.Ctrl | AndroidKeyEventMeta.CtrlLeft;
-    else if (mod === "alt") metaState |= AndroidKeyEventMeta.Alt | AndroidKeyEventMeta.AltLeft;
-    else if (mod === "shift") metaState |= AndroidKeyEventMeta.Shift | AndroidKeyEventMeta.ShiftLeft;
-    else if (mod === "meta") metaState |= AndroidKeyEventMeta.Meta | AndroidKeyEventMeta.MetaLeft;
-  }
-
-  const named = NAMED_W3C_KEYCODES[key];
-  if (named !== undefined) return { keyCode: named, metaState };
-
-  if (key.length === 1) {
-    const code = key.charCodeAt(0);
-    if (code >= 97 && code <= 122) return { keyCode: AndroidKeyCode.KeyA + (code - 97), metaState };
-    if (code >= 65 && code <= 90) {
-      return { keyCode: AndroidKeyCode.KeyA + (code - 65), metaState: metaState | AndroidKeyEventMeta.Shift };
-    }
-    if (code >= 48 && code <= 57) return { keyCode: AndroidKeyCode.Digit0 + (code - 48), metaState };
-    const punct = SINGLE_CHAR_KEYCODES[key];
-    if (punct !== undefined) return { keyCode: punct, metaState };
-  }
-  return null;
-}
+export {
+  ANDROID_KEYCODE_APP_SWITCH,
+  mapSystemKeyToAndroid,
+  mapW3cKeyToAndroid,
+  type MappedAndroidKey,
+  type OspKeyModifier,
+  type OspSystemKey,
+} from "./keys.ts";
 
 export function androidKeyEventAction(action: "down" | "up"): (typeof AndroidKeyEventAction)[keyof typeof AndroidKeyEventAction] {
   return action === "down" ? AndroidKeyEventAction.Down : AndroidKeyEventAction.Up;

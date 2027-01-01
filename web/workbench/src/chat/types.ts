@@ -371,6 +371,7 @@ export interface SwiftChatState {
   deviceLabel?: string | null;
   deviceEnvSummary?: string | null;
   activeTurnPhase?: TurnPhase | null;
+  activeTurnStartedAtMs?: number | null;
   activeThinkingDurationMs?: number | null;
   activeSessionId: string | null;
   contextWindowState: ContextWindowState | null;
@@ -379,6 +380,12 @@ export interface SwiftChatState {
   mentionSources: MentionSources | null;
   goldenCases: GoldenCaseEntry[];
 }
+
+export type RunStatusValue = "idle" | "running" | "needs_input" | "error";
+export interface RunStatusInfo {
+  readonly startedAtMs?: number | null;
+}
+export type RunStatusListener = (status: RunStatusValue, info?: RunStatusInfo) => void;
 
 export type ChatCoreAction =
   | { type: "send" | "sendPrompt" | "steer" | "enqueueFollowUp"; text?: string; prompt?: string; images?: SwiftChatImageAttachment[]; force?: boolean }
@@ -562,6 +569,7 @@ export const INITIAL_STATE: SwiftChatState = {
   piThinkingLevel: "high",
   skills: [],
   harnessStatus: null,
+  activeTurnStartedAtMs: null,
   activeSessionId: null,
   contextWindowState: null,
   pendingQuestion: null,

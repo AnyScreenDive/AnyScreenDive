@@ -47,6 +47,7 @@ class _RecoveryState:
     original_blocker: str = ""
     attempted_strategies: list[str] = field(default_factory=list)
     active_recovery_stage_index: int | None = None
+    action_observations: list[dict[str, Any]] = field(default_factory=list)
 
     def record_attempt(self, strategy: str) -> None:
         self.consecutive_attempts += 1
@@ -63,6 +64,31 @@ class _RecoveryState:
         self.original_blocker = ""
         self.active_recovery_stage_index = None
         self.attempted_strategies.clear()
+        self.action_observations.clear()
+
+    def record_action_observations(self, steps: Sequence[Any]) -> None:
+        compact = summarize_action_steps(steps)
+        if compact:
+            self.action_observations.extend(compact)
+            self.action_observations = self.action_observations[-24:]
+
+    def format_observations_block(self, limit: int = 10) -> str:
+        items = self.action_observations[-max(1, int(limit)) :]
+        if not items:
+            return ""
+        lines = ["[Recent action observations] (objective per-step facts)"]
+        for it in items:
+            acts = "; ".join(
+                f"{a.get('raw') or a.get('verb')} -> {'OK' if a.get('ok') else 'ERR(' + str(a.get('error') or 'unknown') + ')'}"
+                for a in it.get("actions", [])
+            ) or "(no actions)"
+            bits = [acts]
+            if it.get("page_changed") is not None:
+                bits.append(f"page_changed={str(bool(it['page_changed'])).lower()}")
+            if isinstance(it.get("unchanged_frame_count"), int):
+                bits.append(f"unchanged_frame_count={it['unchanged_frame_count']}")
+            lines.append(f"- step {it.get('step')}: " + " | ".join(bits))
+        return "\n".join(lines)
 
     def format_context_block(self) -> str:
         if not self.original_blocker and not self.attempted_strategies:
@@ -346,14 +372,63 @@ def _enrich_tool_args(
     return out
 
 
+STAGE_START_FRAME_MAX_AGE_S = 1.0
+
+
+def summarize_action_steps(steps: Any, *, limit: int = 12) -> list[dict[str, Any]]:
+    """Extract objective per-step action outcomes/effects from runtime ``steps`` records."""
+    if not isinstance(steps, Sequence) or isinstance(steps, str | bytes):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in list(steps)[-max(1, int(limit)) :]:
+        if not isinstance(raw, dict):
+            continue
+        acts: list[dict[str, Any]] = []
+        for item in raw.get("actions") or ():
+            if isinstance(item, dict):
+                acts.append({
+                    "raw": str(item.get("raw") or item.get("verb") or ""),
+                    "verb": str(item.get("verb") or ""),
+                    "ok": bool(item.get("ok", True)),
+                    "error": item.get("error"),
+                })
+        rec: dict[str, Any] = {"step": raw.get("step"), "actions": acts}
+        if "page_changed" in raw and raw.get("page_changed") is not None:
+            rec["page_changed"] = bool(raw.get("page_changed"))
+        if isinstance(raw.get("unchanged_frame_count"), int) and not isinstance(raw.get("unchanged_frame_count"), bool):
+            rec["unchanged_frame_count"] = int(raw["unchanged_frame_count"])
+        if raw.get("reflection") is not None:
+            rec["reflected"] = True
+        out.append(rec)
+    return out
+
+
+def frame_age_s(frame: Any, *, now: float | None = None) -> float | None:
+    ts = float(getattr(frame, "ts", 0.0) or 0.0)
+    if ts <= 0.0:
+        return None
+    return max(0.0, (time.time() if now is None else float(now)) - ts)
+
+
+def is_frame_stale(frame: Any, *, max_age_s: float = STAGE_START_FRAME_MAX_AGE_S, now: float | None = None) -> bool:
+    if frame is None:
+        return True
+    age = frame_age_s(frame, now=now)
+    return age is None or age > max_age_s
+
+
 async def _capture_current_frame(
-    device: DeviceBackend, seq: int, *, max_edge: int = 1470, quality: int = 65
+    device: DeviceBackend, seq: int, *, max_edge: int = 1470, quality: int = 65, force_fresh: bool = False
 ) -> ScreenFrame | None:
-    if (latest := device.get_latest_frame()) is not None:
+    latest = device.get_latest_frame()
+    if latest is not None and not force_fresh:
         return ensure_jpeg_frame(latest, max_edge=max_edge, quality=quality)
-    with contextlib.suppress(Exception):
-        if (fr := await device.capture_screen_frame(seq=seq, max_edge=max_edge, quality=quality)) is not None:
-            return ensure_jpeg_frame(fr, max_edge=max_edge, quality=quality)
+    if callable(capture := getattr(device, "capture_screen_frame", None)):
+        with contextlib.suppress(Exception):
+            if (fr := await capture(seq=seq, max_edge=max_edge, quality=quality)) is not None:
+                return ensure_jpeg_frame(fr, max_edge=max_edge, quality=quality)
+    if latest is not None:
+        return ensure_jpeg_frame(latest, max_edge=max_edge, quality=quality)
     return None
 
 

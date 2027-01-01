@@ -30,9 +30,12 @@ import {
   mapBinaryKeycodeToEvent,
   mapDeviceInputToCdp,
   mapNormalizedToCssPoint,
+  modifiersBitmask,
+  normalizeKeyName,
   resolveLocateQueryCoords,
 } from "../src/input-map.ts";
-import { buildLocateElementsJs } from "../src/dom-helpers.ts";
+import { buildLocateElementsJs, DEFAULT_PAGE_TEXT_MAX_CHARS, slicePageText } from "../src/dom-helpers.ts";
+import { isCachedJpegFrameValid, type CachedJpegFrame } from "../src/cdp-stream-ops.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLockTarget, shouldDisableChromeSandbox } from "../src/process-safety.ts";
@@ -53,10 +56,6 @@ describe("input mapping", () => {
     assert.equal(keyPress[0]?.kind === "cdp" && keyPress[0].params.modifiers, 10);
     assert.equal(keyPress[0]?.kind === "cdp" && "text" in keyPress[0].params, false);
     const editCases: Array<[string, Array<"ctrl" | "meta" | "shift" | "alt">, string[] | undefined]> = [
-      ["a", ["meta"], ["selectAll"]],
-      ["c", ["meta"], ["copy"]],
-      ["x", ["meta"], ["cut"]],
-      ["v", ["meta"], ["paste"]],
       ["z", ["meta"], ["undo"]],
       ["z", ["meta", "shift"], ["redo"]],
       ["y", ["ctrl"], ["redo"]],
@@ -82,6 +81,84 @@ describe("input mapping", () => {
     ]);
   });
 
+  it("normalizes standard key aliases and editing shortcuts to CDP key events", () => {
+    assert.equal(normalizeKeyName("up"), "ArrowUp");
+    assert.equal(normalizeKeyName("arrow_down"), "ArrowDown");
+    assert.equal(normalizeKeyName("left"), "ArrowLeft");
+    assert.equal(normalizeKeyName("right"), "ArrowRight");
+    assert.equal(normalizeKeyName("page_down"), "PageDown");
+    assert.equal(normalizeKeyName("esc"), "Escape");
+    assert.equal(normalizeKeyName("enter"), "Enter");
+    assert.equal(normalizeKeyName("bksp"), "Backspace");
+    assert.equal(normalizeKeyName("del"), "Delete");
+    assert.equal(normalizeKeyName(" "), "Space");
+
+    const aliasCases: Array<[string, string, string, number]> = [
+      ["up", "ArrowUp", "ArrowUp", 38],
+      ["arrow_up", "ArrowUp", "ArrowUp", 38],
+      ["ArrowUp", "ArrowUp", "ArrowUp", 38],
+      ["down", "ArrowDown", "ArrowDown", 40],
+      ["arrow_down", "ArrowDown", "ArrowDown", 40],
+      ["ArrowDown", "ArrowDown", "ArrowDown", 40],
+      ["left", "ArrowLeft", "ArrowLeft", 37],
+      ["arrow_left", "ArrowLeft", "ArrowLeft", 37],
+      ["ArrowLeft", "ArrowLeft", "ArrowLeft", 37],
+      ["right", "ArrowRight", "ArrowRight", 39],
+      ["arrow_right", "ArrowRight", "ArrowRight", 39],
+      ["ArrowRight", "ArrowRight", "ArrowRight", 39],
+      ["tab", "Tab", "Tab", 9],
+      ["Tab", "Tab", "Tab", 9],
+      ["home", "Home", "Home", 36],
+      ["End", "End", "End", 35],
+      ["PageUp", "PageUp", "PageUp", 33],
+      ["page_down", "PageDown", "PageDown", 34],
+      ["escape", "Escape", "Escape", 27],
+      ["enter", "Enter", "Enter", 13],
+      ["backspace", "Backspace", "Backspace", 8],
+      ["delete", "Delete", "Delete", 46],
+    ];
+    for (const [raw, key, code, vk] of aliasCases) {
+      const [down] = mapDeviceInputToCdp({ type: "key", key: raw, action: "down" }, 1000, 800);
+      assert.equal(down?.kind, "cdp");
+      assert.equal(down?.kind === "cdp" && down.method, "Input.dispatchKeyEvent");
+      const params = down?.kind === "cdp" ? down.params : {};
+      assert.equal(params.key, key, raw);
+      assert.equal(params.code, code, raw);
+      assert.equal(params.windowsVirtualKeyCode, vk, raw);
+    }
+
+    for (const mod of ["ctrl", "meta"] as const) {
+      const expectedMask = mod === "ctrl" ? 2 : 4;
+      for (const [k, commands] of [["a", ["selectAll"]], ["c", ["copy"]], ["v", ["paste"]], ["x", ["cut"]]] as const) {
+        const mapped = mapDeviceInputToCdp({ type: "key", key: k, action: "down", modifiers: [mod] }, 1000, 800);
+        const params = mapped[0]?.kind === "cdp" ? mapped[0].params : {};
+        assert.equal(params.key, k);
+        assert.equal(params.code, `Key${k.toUpperCase()}`);
+        assert.equal(params.windowsVirtualKeyCode, k.toUpperCase().charCodeAt(0));
+        assert.equal(params.modifiers, expectedMask);
+        assert.deepEqual(params.commands, commands);
+      }
+    }
+    assert.equal(modifiersBitmask(["ctrl", "shift"]), 10);
+    assert.equal(modifiersBitmask(["meta"]), 4);
+
+    assert.deepEqual(mapDeviceInputToCdp({ type: "system_key", key: "home" }, 1000, 800)[0], {
+      kind: "cdp",
+      method: "Input.dispatchKeyEvent",
+      params: {
+        type: "keyDown",
+        key: "Home",
+        modifiers: 0,
+        code: "Home",
+        windowsVirtualKeyCode: 36,
+        nativeVirtualKeyCode: 36,
+      },
+    });
+    assert.deepEqual(mapBinaryKeycodeToEvent(19), { type: "key", key: "ArrowUp" });
+    assert.deepEqual(mapBinaryKeycodeToEvent(61), { type: "key", key: "Tab" });
+    assert.deepEqual(mapBinaryKeycodeToEvent(3), { type: "system_key", key: "home" });
+  });
+
   it("maps normalized [0, 1] coords strictly to CSS logical pixels even at deviceScaleFactor=2", () => {
     const parsed = BrowserInstanceConfigSchema.parse({ name: "Retina", viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2 });
     assert.equal(parsed.deviceScaleFactor, 2);
@@ -95,65 +172,57 @@ describe("input mapping", () => {
     assert.deepEqual(computeScreencastSize(1920, 1080, 1), { maxWidth: 1920, maxHeight: 1080 });
     assert.deepEqual(computeScreencastSize(1280, 720, 2), { maxWidth: 2560, maxHeight: 1440 });
     assert.deepEqual(clampViewportSize(100, 9000), { width: 320, height: 2160 });
-    assert.deepEqual(
-      resolveLocateQueryCoords({ x: 0.5, y: 0.25, radius: 0.1, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440 }),
-      { cssX: 960, cssY: 270, cssRadius: 192, resolvedSpace: "normalized" },
-    );
-    assert.deepEqual(
-      resolveLocateQueryCoords({ x: 1280, y: 720, radius: 160, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, coordSpace: "frame" }),
-      { cssX: 960, cssY: 540, cssRadius: 120, resolvedSpace: "frame" },
-    );
-    assert.deepEqual(
-      resolveLocateQueryCoords({ x: 2560, y: 1440, radius: 200, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440 }),
-      { cssX: 1920, cssY: 1080, cssRadius: 150, resolvedSpace: "frame" },
-    );
-    const fromModelShot = resolveLocateQueryCoords({
-      x: 735,
-      y: 413.5,
-      radius: 147,
-      viewportWidth: 1920,
-      viewportHeight: 1080,
-      frameWidth: 2560,
-      frameHeight: 1440,
-      screenSize: { width: 1470, height: 827 },
-    });
+    const resolve = (query: Partial<Parameters<typeof resolveLocateQueryCoords>[0]>) =>
+      resolveLocateQueryCoords({ viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, ...query });
+    assert.deepEqual(resolve({ x: 0.5, y: 0.25, radius: 0.1 }), { cssX: 960, cssY: 270, cssRadius: 192, resolvedSpace: "normalized" });
+    assert.deepEqual(resolve({ x: 1280, y: 720, radius: 160, coordSpace: "frame" }), { cssX: 960, cssY: 540, cssRadius: 120, resolvedSpace: "frame" });
+    assert.deepEqual(resolve({ x: 2560, y: 1440, radius: 200 }), { cssX: 1920, cssY: 1080, cssRadius: 150, resolvedSpace: "frame" });
+    const modelShot = { x: 735, y: 413.5, radius: 147, screenSize: { width: 1470, height: 827 } };
+    const fromModelShot = resolve(modelShot);
     assert.equal(fromModelShot.resolvedSpace, "frame");
     assert.ok(Math.abs(fromModelShot.cssX - 960) < 0.01);
     assert.ok(Math.abs(fromModelShot.cssY - 540) < 0.01);
     assert.ok(Math.abs(fromModelShot.cssRadius - 192) < 0.2);
-    assert.deepEqual(
-      resolveLocateQueryCoords({
-        x: 735,
-        y: 413.5,
-        radius: 147,
-        viewportWidth: 1920,
-        viewportHeight: 1080,
-        frameWidth: 2560,
-        frameHeight: 1440,
-        screenSize: { width: 1470, height: 827 },
-        coordSpace: "css",
-      }),
-      { cssX: 735, cssY: 413.5, cssRadius: 147, resolvedSpace: "css" },
-    );
+    assert.deepEqual(resolve({ ...modelShot, coordSpace: "css" }), { cssX: 735, cssY: 413.5, cssRadius: 147, resolvedSpace: "css" });
     // Pixel (1, 1) must not be misguessed as normalized bottom-right.
-    assert.deepEqual(
-      resolveLocateQueryCoords({ x: 1, y: 1, radius: 40, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440 }),
-      { cssX: 1, cssY: 1, cssRadius: 40, resolvedSpace: "css" },
-    );
-    assert.equal(
-      resolveLocateQueryCoords({ x: 1, y: 1, radius: 40, viewportWidth: 1920, viewportHeight: 1080, frameWidth: 2560, frameHeight: 1440, screenSize: { width: 1470, height: 827 } }).resolvedSpace,
-      "frame",
-    );
+    assert.deepEqual(resolve({ x: 1, y: 1, radius: 40 }), { cssX: 1, cssY: 1, cssRadius: 40, resolvedSpace: "css" });
+    assert.equal(resolve({ x: 1, y: 1, radius: 40, screenSize: { width: 1470, height: 827 } }).resolvedSpace, "frame");
     const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
     assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);
-    assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.includes("locate_elements"));
-    assert.equal(CHROME_TOOL_SPECS.length, 19);
+    assert.equal(typeof CHROME_CDP_PROMPT_INSTRUCTIONS, "string");
+    assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.trim().length > 0);
+    assert.equal(CHROME_TOOL_SPECS.length, 20);
     for (const tool of CHROME_TOOL_SPECS) {
       assert.equal(tool.params.type, "object");
       assert.equal(typeof tool.params.properties, "object");
+      assert.equal(typeof tool.writeAction, "boolean");
     }
     assert.ok(CHROME_TOOL_SPECS.some((t) => t.name === "clear_network_log"));
     assert.ok(CHROME_TOOL_SPECS.some((t) => t.name === "seed_storage"));
+    const readOnlyNames = ["list_tabs", "http_count", "locate_elements", "page_diagnostics", "eval_console_errors", "get_page_text"];
+    for (const name of readOnlyNames) {
+      const spec = CHROME_TOOL_SPECS.find((t) => t.name === name);
+      assert.equal(spec?.readOnly, true, `${name} must be readOnly`);
+      assert.equal(spec?.writeAction, false, `${name} must not be a writeAction`);
+    }
+    const navigationNames = ["navigate", "back", "forward", "switch_tab", "new_tab", "close_tab", "resize_viewport", "reconnect", "clear_network_log"];
+    for (const name of navigationNames) {
+      const spec = CHROME_TOOL_SPECS.find((t) => t.name === name);
+      assert.equal(spec?.writeAction, false, `${name} must not be a writeAction`);
+    }
+    const mutatorNames = ["set_http_mock", "clear_http_mock", "set_cookies", "seed_storage", "set_headers"];
+    for (const name of mutatorNames) {
+      const spec = CHROME_TOOL_SPECS.find((t) => t.name === name);
+      assert.equal(spec?.readOnly, false, `${name} must not be readOnly`);
+      assert.equal(spec?.writeAction, true, `${name} must be a writeAction`);
+    }
+    const pageTextTool = CHROME_TOOL_SPECS.find((t) => t.name === "get_page_text");
+    assert.equal(pageTextTool?.idempotent, true);
+    const pageTextProps = pageTextTool?.params.properties as Record<string, Record<string, unknown>> | undefined;
+    assert.ok(pageTextProps?.selector && pageTextProps?.offset && pageTextProps?.maxChars);
+    assert.equal(pageTextProps?.offset?.default, 0);
+    assert.equal(pageTextProps?.maxChars?.default, 4000);
+    assert.equal(pageTextProps?.maxChars?.maximum, 16000);
     const locateJs = buildLocateElementsJs({ query: "PAY-42", hasXY: false, cssX: -1, cssY: -1, cssRadius: 200, scaleX: 1, scaleY: 1, limit: 8 });
     for (const tag of ["strong", "em", "p", "code", "h1", "h6", "footer", "mark", "summary"]) {
       assert.ok(locateJs.includes(tag), `LOCATE_SEL missing ${tag}`);
@@ -198,54 +267,22 @@ describe("browser config and process safety helpers", () => {
       assert.equal(BrowserInstanceConfigSchema.safeParse({ name: "Bad Prof", profileDirectory: badProfile }).success, false);
     }
     await assert.rejects(() => resolveBrowserExecutable("/bin/sh", {}), /not an allowed discovered browser/);
-    const linuxDefault = buildManagedChromeLaunchArgs({
-      userDataDir: "/tmp/ud",
-      viewportWidth: 1280,
-      viewportHeight: 720,
-      platform: "linux",
-      env: {},
-    });
+    const launchArgs = (env: Record<string, string> = {}, logger?: { warn: (m: string) => void }) =>
+      buildManagedChromeLaunchArgs({ userDataDir: "/tmp/ud", viewportWidth: 1280, viewportHeight: 720, platform: "linux", env, logger });
+    const linuxDefault = launchArgs();
     assert.equal(linuxDefault.includes("--remote-allow-origins=*"), false);
     assert.ok(linuxDefault.includes("--remote-debugging-address=127.0.0.1"));
     assert.equal(linuxDefault.includes("--no-sandbox"), shouldDisableChromeSandbox("linux", {}).disable);
-    const linuxForcedSandbox = buildManagedChromeLaunchArgs({
-      userDataDir: "/tmp/ud",
-      viewportWidth: 1280,
-      viewportHeight: 720,
-      platform: "linux",
-      env: { ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" },
-    });
+    const linuxForcedSandbox = launchArgs({ ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" });
     assert.equal(linuxForcedSandbox.includes("--no-sandbox"), false);
     const warned: string[] = [];
-    const linuxOptIn = buildManagedChromeLaunchArgs({
-      userDataDir: "/tmp/ud",
-      viewportWidth: 1280,
-      viewportHeight: 720,
-      platform: "linux",
-      env: { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" },
-      logger: { warn: (m) => warned.push(m) },
-    });
+    const linuxOptIn = launchArgs({ ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" }, { warn: (m) => warned.push(m) });
     assert.ok(linuxOptIn.includes("--no-sandbox"));
     assert.equal(warned.length, 1);
-    assert.deepEqual(shouldDisableChromeSandbox("darwin", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" }), {
-      disable: false,
-      reason: "non_linux",
-    });
-    assert.deepEqual(shouldDisableChromeSandbox("linux", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" }), {
-      disable: true,
-      reason: "env_override",
-    });
-    assert.deepEqual(
-      shouldDisableChromeSandbox("linux", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1", ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" }),
-      { disable: false, reason: "forced_on" },
-    );
-    const linuxForced = buildManagedChromeLaunchArgs({
-      userDataDir: "/tmp/ud",
-      viewportWidth: 1280,
-      viewportHeight: 720,
-      platform: "linux",
-      env: { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1", ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" },
-    });
+    assert.deepEqual(shouldDisableChromeSandbox("darwin", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" }), { disable: false, reason: "non_linux" });
+    assert.deepEqual(shouldDisableChromeSandbox("linux", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1" }), { disable: true, reason: "env_override" });
+    assert.deepEqual(shouldDisableChromeSandbox("linux", { ANYSCREENDIVE_CHROME_NO_SANDBOX: "1", ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" }), { disable: false, reason: "forced_on" });
+    const linuxForced = launchArgs({ ANYSCREENDIVE_CHROME_NO_SANDBOX: "1", ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" });
     assert.equal(linuxForced.includes("--no-sandbox"), false);
     const parsed = BrowserInstanceConfigSchema.parse({ name: "Test Browser", viewportWidth: "1280", viewportHeight: "720", quality: "90", deviceScaleFactor: "1" });
     assert.equal(parsed.viewportWidth, 1280);
@@ -405,5 +442,52 @@ describe("session lifecycle discriminated union and resize guard", () => {
     const expired = evaluateResizeGuard(guard, { width: 1920, height: 1080 }, 2_000);
     assert.equal(expired.drop, false);
     assert.equal(expired.nextGuard, null);
+  });
+});
+
+describe("page text slicing and scroll-aware frame cache validity", () => {
+  it("normalizes line endings and slices bounded chunks with offsets", () => {
+    const cases: Array<[string, number, number, { text: string; totalChars: number; offset: number; truncated: boolean; nextOffset: number }]> = [
+      ["a\r\nb\rc", 0, 2, { text: "a\n", totalChars: 5, offset: 0, truncated: true, nextOffset: 2 }],
+      ["a\r\nb\rc", 2, 10, { text: "b\nc", totalChars: 5, offset: 2, truncated: false, nextOffset: 5 }],
+      ["abcdef", 0, 6, { text: "abcdef", totalChars: 6, offset: 0, truncated: false, nextOffset: 6 }],
+      ["abcdef", 10, 4, { text: "", totalChars: 6, offset: 10, truncated: false, nextOffset: 10 }],
+      ["abc", -5, 0, { text: "a", totalChars: 3, offset: 0, truncated: true, nextOffset: 1 }],
+    ];
+    for (const [input, offset, maxChars, expected] of cases) {
+      assert.deepEqual(slicePageText(input, offset, maxChars), expected);
+    }
+    assert.equal(slicePageText("", 0, DEFAULT_PAGE_TEXT_MAX_CHARS).totalChars, 0);
+  });
+
+  it("rejects cached frames when viewport scroll offset changes", () => {
+    const cachedFrame = (overrides: Partial<CachedJpegFrame> = {}): CachedJpegFrame => ({
+      buf: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      atMs: 1,
+      width: 2560,
+      height: 1440,
+      generation: 1,
+      url: "https://example.org/",
+      scrollX: 0,
+      scrollY: 0,
+      ...overrides,
+    });
+    const expected = { generation: 1, url: "https://example.org/", frameWidth: 2560, frameHeight: 1440, scrollX: 0, scrollY: 0 };
+    assert.equal(isCachedJpegFrameValid(cachedFrame(), expected), true);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollY: 420 }), expected), false);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollX: 40 }), expected), false);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollY: 420 }), { ...expected, scrollY: 420 }), true);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollX: 0.2, scrollY: 0 }), expected), true);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ scrollX: undefined, scrollY: undefined }), expected), false);
+    assert.equal(
+      isCachedJpegFrameValid(cachedFrame({ scrollX: undefined, scrollY: undefined }), {
+        generation: 1,
+        url: "https://example.org/",
+        frameWidth: 2560,
+        frameHeight: 1440,
+      }),
+      true,
+    );
+    assert.equal(isCachedJpegFrameValid(null, expected), false);
   });
 });

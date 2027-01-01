@@ -480,6 +480,7 @@ export const ToolSpecSchema = z.object({
     .default(OSP_TIMEOUTS_MS.TOOL_DEFAULT),
   readOnly: z.boolean().default(false),
   idempotent: z.boolean().default(false),
+  writeAction: z.boolean().optional(),
   isSetupTool: z.boolean().optional(),
   metaArgBindings: z.record(z.string()).optional(),
 });

@@ -2,8 +2,27 @@
 
 from __future__ import annotations
 
-from skydive_ext.engine.splitter import SplitMeta, bind_setup_tool_args, compute_split_cache_key
-from skydive_ext.tools.protocol import ToolSpec
+import asyncio
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from skydive_ext.engine import structured_llm as _sllm
+from skydive_ext.engine.session_stages import SessionStageMixin
+from skydive_ext.engine.splitter import (
+    SplitMeta,
+    SplitPlan,
+    _format_plugin_splitter_context,
+    _normalize_plan,
+    bind_setup_tool_args,
+    compute_split_cache_key,
+)
+from skydive_ext.tools.protocol import ToolResult, ToolSpec, validate_tool_args
 
 
 def test_cache_key_folds_splitter_hints_and_setup_tools_order_independently() -> None:
@@ -142,3 +161,147 @@ def test_normalize_plan_preserves_declared_tools_and_runtime_meta_bindings() -> 
     res = asyncio.run(ex.execute(ActionCommand(verb="app_tool", args={"name": "enter_pin", "params": {}}, raw="app_tool enter_pin")))
     assert res.ok is True
     assert seen == [("enter_pin", {"pin": "246810"})]
+
+
+def test_superseded_stages_accepts_int_and_string_identifiers() -> None:
+    plan = SplitPlan.model_validate({"superseded_stages": ["S1", 2, "stage 3", "4,5"], "steps": []})
+    assert plan.superseded_stages == [1, 2, 3, 4, 5]
+    plan2 = _normalize_plan({"superseded_stages": ["2"], "steps": [{"index": 1, "action": "Do"}]}, None)
+    assert plan2.superseded_stages == [2]
+
+
+def test_setup_tools_context_injects_params_and_cache_key_folds_params() -> None:
+    spec = ToolSpec(
+        name="open_app", description="Open app", is_setup_tool=True,
+        params={"type": "object", "properties": {"packageName": {"type": "string"}}, "required": ["packageName"]},
+    )
+    ctx = _format_plugin_splitter_context(setup_tools=[spec])
+    assert "params=" in ctx and "packageName" in ctx and "required" in ctx
+    spec2 = ToolSpec(
+        name="open_app", description="Open app", is_setup_tool=True,
+        params={"type": "object", "properties": {"pkg": {"type": "string"}}, "required": ["pkg"]},
+    )
+    assert compute_split_cache_key("goal", "m", setup_tools=[spec]) != compute_split_cache_key("goal", "m", setup_tools=[spec2])
+
+    assert validate_tool_args(spec, {}) == ["missing required field 'packageName'"]
+    assert validate_tool_args(spec, {"packageName": 123}) == ["field 'packageName' must be a string"]
+    assert validate_tool_args(spec, {"packageName": "com.example.app"}) == []
+
+
+def test_setup_tool_invalid_args_emits_explicit_nonfatal_event() -> None:
+    open_spec = ToolSpec(
+        name="open_app", description="Open app", is_setup_tool=True,
+        params={"type": "object", "properties": {"packageName": {"type": "string"}}, "required": ["packageName"]},
+    )
+    nav_spec = ToolSpec(name="navigate", description="Nav", is_setup_tool=True, read_only=False, write_action=False)
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _Exec:
+        async def call_app_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
+            calls.append((name, dict(args)))
+            return ToolResult(ok=True, summary="ok")
+
+    class _Toolkit:
+        def __init__(self, specs: list[ToolSpec]) -> None:
+            self.specs = specs
+
+        def list_tools(self) -> list[ToolSpec]:
+            return list(self.specs)
+
+    class _Host(SessionStageMixin):
+        def __init__(self, specs: list[ToolSpec]) -> None:
+            self.executor = _Exec()
+            self.active_tk = _Toolkit(specs)
+            self.cfg = SimpleNamespace(skip_setup_tools=())
+            self.plan = SplitPlan()
+            self.executed_setup_tools: list[dict[str, Any]] = []
+            self.had_mutating_setup = False
+            self.forensics = SimpleNamespace(notify_stage_mutation=lambda: None)
+            self.base_run_meta: dict[str, Any] = {}
+            self.active_auditor = None
+            self.active_reporter = None
+            self.run_id = "r_test"
+            self.current_stage_idx = 0
+            self.checkpoints: list[tuple[str, dict[str, Any]]] = []
+
+        def _emit_checkpoint(self, stage_index: int, label: str, **kw: Any) -> None:
+            del stage_index
+            self.checkpoints.append((label, dict(kw.get("data") or {})))
+
+    host = _Host([open_spec, nav_spec])
+    err = asyncio.run(host._run_setup_tools([{"tool": "open_app", "args": {"package": "com.example.app"}}]))
+    assert err is None and calls == []
+    assert host.had_mutating_setup is False
+    assert host.executed_setup_tools[0]["ok"] is False and host.executed_setup_tools[0]["error"] == "invalid_arguments"
+    assert host.base_run_meta["setup_tool_failures"][0]["tool"] == "open_app"
+    assert any(label == "setup_tool_failed" for label, _ in host.checkpoints)
+
+    host2 = _Host([nav_spec])
+    err2 = asyncio.run(host2._run_setup_tools([{"tool": "navigate", "args": {}}]))
+    assert err2 is None and host2.had_mutating_setup is False and calls == [("navigate", {})]
+
+
+def test_structured_llm_transient_retry_and_structured_error_metadata() -> None:
+    state = {"mode": "retry_once", "hits": 0, "sleep": 0.0}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["hits"] += 1
+            if state["sleep"] > 0:
+                time.sleep(state["sleep"])
+            if state["mode"] == "retry_once" and state["hits"] == 1:
+                raw = b'{"error":"temporary"}'
+                self.send_response(503)
+            elif state["mode"] == "always_503":
+                raw = b'{"error":"unavailable"}'
+                self.send_response(503)
+            else:
+                raw = json.dumps({
+                    "choices": [{"message": {"content": '{"ok": true}'}}],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+                }).encode()
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    try:
+        res = asyncio.run(_sllm.call_structured_json_with_repair(
+            base_messages=[{"role": "user", "content": "Return JSON"}],
+            validator=lambda obj: obj, base_url=base, api_key="k", model="m",
+            max_repair_rounds=0, timeout_s=5.0,
+        ))
+        assert res.value == {"ok": True} and state["hits"] == 2
+
+        state.update({"mode": "always_503", "hits": 0})
+        with pytest.raises(_sllm.StructuredLLMError) as exc_info:
+            asyncio.run(_sllm.call_structured_json_with_repair(
+                base_messages=[{"role": "user", "content": "Return JSON"}],
+                validator=lambda obj: obj, base_url=base, api_key="k", model="m",
+                max_repair_rounds=0, timeout_s=5.0, http_transient_retries=2,
+            ))
+        err = exc_info.value
+        assert err.error_code == "LLM_HTTP_503" and err.retryable is True and err.attempts == 3
+        assert err.elapsed_ms > 0 and err.to_meta()["error_code"] == "LLM_HTTP_503"
+
+        state.update({"mode": "ok", "hits": 0, "sleep": 0.6})
+        t0 = time.monotonic()
+        with pytest.raises(_sllm.StructuredLLMError) as exc_wall:
+            asyncio.run(_sllm.call_structured_json_with_repair(
+                base_messages=[{"role": "user", "content": "Return JSON"}],
+                validator=lambda obj: obj, base_url=base, api_key="k", model="m",
+                max_repair_rounds=0, timeout_s=5.0, wall_timeout_s=0.15, http_transient_retries=2,
+            ))
+        assert exc_wall.value.error_code == "LLM_TIMEOUT" and exc_wall.value.retryable is True
+        assert (time.monotonic() - t0) < 1.5
+    finally:
+        srv.shutdown()
+        srv.server_close()

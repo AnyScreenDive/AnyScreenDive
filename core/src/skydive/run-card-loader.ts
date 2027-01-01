@@ -2,11 +2,16 @@
 
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { RunCardSchema, type RunCard, type SkydiveRunStatus } from "@anyscreendive/protocol";
+import { RunCardSchema, type RunCard, type SkydiveRunStatus, type StageItem } from "@anyscreendive/protocol";
 import { LRUCache } from "lru-cache";
 import { readJsonFile } from "../shared/utils.ts";
-import { isInconclusiveToken, normalizeVerdict, resolveRunStatus, runStatusOutcome } from "./live-reducer.ts";
-import { isBlockedUriScheme, normalizeRunRelativePath, readSummaryMetadata } from "./models.ts";
+import { deriveFailureKind, isInconclusiveToken, normalizeVerdict, resolveRunStatus, runStatusOutcome } from "./live-reducer.ts";
+import {
+  isBlockedUriScheme,
+  normalizeRunRelativePath,
+  parseAttemptedWriteTools,
+  readSummaryMetadata,
+} from "./models.ts";
 
 export type RunFileUrlBuilder = (runId: string, encodedRelativePath: string, runsKey: string | null) => string | null;
 export type FileProbeFn = (absPath: string, minBytes: number) => Promise<boolean> | boolean;
@@ -115,6 +120,89 @@ export async function rewriteRunCardUrls(
   };
 }
 
+function asRec(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function finiteNum(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | undefined): StageItem | null {
+  const rec = asRec(rawStage);
+  if (!rec) return summaryStage ?? null;
+  if (!summaryStage) return rec as unknown as StageItem;
+  return {
+    ...summaryStage,
+    ...(rec as Partial<StageItem>),
+    auditObserved:
+      (asRec(rec)?.auditObserved as string | null | undefined) ?? summaryStage.auditObserved ?? null,
+    verificationState:
+      (asRec(rec)?.verificationState as StageItem["verificationState"] | undefined) ??
+      summaryStage.verificationState,
+    framePaths:
+      Array.isArray(rec.framePaths) && rec.framePaths.length > 0
+        ? (rec.framePaths as string[])
+        : summaryStage.framePaths,
+    keyPoints:
+      Array.isArray(rec.keyPoints) && rec.keyPoints.length > 0
+        ? (rec.keyPoints as StageItem["keyPoints"])
+        : summaryStage.keyPoints,
+    subActions:
+      Array.isArray(rec.subActions) && rec.subActions.length > 0
+        ? (rec.subActions as string[])
+        : summaryStage.subActions,
+  };
+}
+
+/** Merges canonical disk facts onto a live run-card state without dropping live-only telemetry. */
+export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): RunCard {
+  const summaryByIndex = new Map(canonical.stages.map((stage) => [stage.index, stage]));
+  const liveByIndex = new Map(live.stages.map((stage) => [stage.index, stage]));
+  const stageIndices = [...new Set([...live.stages, ...canonical.stages].map((stage) => stage.index))].sort(
+    (a, b) => a - b,
+  );
+  const stages = stageIndices
+    .map((index) => {
+      const liveStage = liveByIndex.get(index);
+      const canonicalStage = summaryByIndex.get(index);
+      if (liveStage && canonicalStage) {
+        return {
+          ...liveStage,
+          ...canonicalStage,
+          auditObserved: canonicalStage.auditObserved ?? liveStage.auditObserved ?? null,
+          verificationState: canonicalStage.verificationState ?? liveStage.verificationState,
+          framePaths:
+            canonicalStage.framePaths?.length ? canonicalStage.framePaths : liveStage.framePaths,
+          keyPoints:
+            canonicalStage.keyPoints?.length ? canonicalStage.keyPoints : liveStage.keyPoints,
+          subActions:
+            canonicalStage.subActions?.length ? canonicalStage.subActions : liveStage.subActions,
+        };
+      }
+      return canonicalStage ?? liveStage!;
+    })
+    .filter(Boolean);
+  const merged: RunCard = {
+    ...live,
+    ...canonical,
+    failureKind: canonical.failureKind ?? live.failureKind ?? null,
+    attemptedWriteTools:
+      canonical.attemptedWriteTools?.length ? canonical.attemptedWriteTools : live.attemptedWriteTools,
+    totalWallSec: canonical.totalWallSec ?? live.totalWallSec ?? null,
+    stages,
+    ticks: canonical.ticks?.length ? canonical.ticks : live.ticks,
+    setupSteps: canonical.setupSteps?.length ? canonical.setupSteps : live.setupSteps,
+    roiCrops: canonical.roiCrops?.length ? canonical.roiCrops : live.roiCrops,
+    crossStageLedger: canonical.crossStageLedger?.length
+      ? canonical.crossStageLedger
+      : live.crossStageLedger,
+  };
+  return merged;
+}
+
 /** Loads a validated `RunCard` from canonical `run-card.json` (with `summary.json` fallback). */
 export async function loadRunCardFromDirectory(
   runDir: string,
@@ -141,23 +229,57 @@ export async function loadRunCardFromDirectory(
             rawOutcome: meta.outcome ?? rawCard?.outcome ?? rawCard?.status,
             reportedInconclusiveCount: meta.inconclusiveCount,
           });
+  const rawStages = Array.isArray(rawCard?.stages) ? rawCard.stages : [];
+  const summaryByIndex = new Map(meta.stages.map((stage) => [stage.index, stage]));
+  const mergedStages = rawStages.length
+    ? rawStages
+        .map((rawStage, i) => {
+          const rec = asRec(rawStage);
+          const index =
+            typeof rec?.index === "number"
+              ? rec.index
+              : typeof rec?.stageIndex === "number"
+                ? rec.stageIndex
+                : i + 1;
+          return mergeStageWithSummary(rawStage, summaryByIndex.get(index));
+        })
+        .filter((stage): stage is StageItem => Boolean(stage))
+    : meta.stages;
+  const metaRec = asRec(rawCard?.meta) ?? {};
   const baseDoc = {
     runId,
     title: typeof rawCard?.title === "string" ? rawCard.title : typeof rawCard?.case_name === "string" ? rawCard.case_name : runId,
     status,
     outcome: runStatusOutcome(status),
+    failureKind:
+      meta.failureKind ??
+      (typeof rawCard?.failureKind === "string" ? rawCard.failureKind : null) ??
+      (typeof rawCard?.failure_kind === "string" ? rawCard.failure_kind : null),
     hasWriteAction: meta.hasWriteAction,
+    attemptedWriteTools:
+      parseAttemptedWriteTools(
+        rawCard?.attemptedWriteTools ?? rawCard?.attempted_write_tools ?? metaRec.attempted_write_tools,
+      ).length > 0
+        ? parseAttemptedWriteTools(
+            rawCard?.attemptedWriteTools ?? rawCard?.attempted_write_tools ?? metaRec.attempted_write_tools,
+          )
+        : meta.attemptedWriteTools,
     errorText: typeof rawCard?.errorText === "string" ? rawCard.errorText : typeof rawCard?.error === "string" ? rawCard.error : null,
     stagesPassed: typeof rawCard?.stagesPassed === "number" ? rawCard.stagesPassed : typeof rawCard?.passed_stages === "number" ? rawCard.passed_stages : 0,
     totalStages: typeof rawCard?.totalStages === "number" ? rawCard.totalStages : typeof rawCard?.total_stages === "number" ? rawCard.total_stages : 0,
     runDirectoryPath: absDir,
     hasReportFile: await defaultFileProbe(path.join(absDir, "report.html"), 1),
     totalTimelineSec: meta.wallSec,
-    stages: Array.isArray(rawCard?.stages) ? rawCard.stages : [],
+    totalWallSec:
+      finiteNum(rawCard?.totalWallSec ?? rawCard?.total_wall_sec) ?? meta.totalWallSec,
+    stages: mergedStages,
     ticks: Array.isArray(rawCard?.ticks) ? rawCard.ticks : [],
+    setupSteps: Array.isArray(rawCard?.setupSteps) ? rawCard.setupSteps : undefined,
     roiCrops: meta.roiCrops,
     crossStageLedger: meta.crossStageLedger,
     tokenUsage: meta.tokenUsage,
+    startedAtMs: finiteNum(rawCard?.startedAtMs ?? rawCard?.started_at_ms),
+    posterURLString: typeof rawCard?.posterURLString === "string" ? rawCard.posterURLString : null,
   };
   const parsed = RunCardSchema.safeParse(baseDoc);
   if (!parsed.success) return null;
@@ -166,5 +288,17 @@ export async function loadRunCardFromDirectory(
   const card: RunCard = hasRealVideo && opts.buildRunFileUrl
     ? { ...parsed.data, videoURLString: opts.buildRunFileUrl(runId, encodeRelPath(videoRel), opts.runsKey ?? null) }
     : parsed.data;
-  return rewriteRunCardUrls(card, absDir, opts);
+  const normalizedCard: RunCard = {
+    ...card,
+    failureKind:
+      card.failureKind ??
+      meta.failureKind ??
+      deriveFailureKind({
+        status,
+        errorText: card.errorText ?? null,
+        stages: card.stages,
+        failureKind: null,
+      }),
+  };
+  return rewriteRunCardUrls(normalizedCard, absDir, opts);
 }

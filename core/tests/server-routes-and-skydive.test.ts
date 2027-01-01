@@ -12,67 +12,21 @@ import {
   parseDeviceId,
   parsePluginId,
   type ControlEvent,
-  type DeviceDTO,
 } from "@anyscreendive/protocol";
 import sharp from "sharp";
 import { findChromeOrEdgeBinary } from "../src/cli/chrome-app.ts";
 import { resolveCorePaths } from "../src/config/paths.ts";
 import { resolveSkydiveModelConfig } from "../src/config/settings.ts";
-import type { DeviceDriverPort } from "../src/plugins/types.ts";
 import { startCoreServer, type CoreServerHandle } from "../src/server/index.ts";
 import { cropImageInWorker, parseSkillFrontmatter } from "@anyscreendive/core/services";
 import { createInitialRunCard } from "../src/skydive/live-reducer.ts";
 import { rewriteRunCardUrls } from "../src/skydive/run-card-loader.ts";
 import { buildSkydiveCliArgs, buildSkydiveEnv } from "../src/skydive/runner.ts";
+import { makeDriver, rawHttpGet } from "./test-helpers.ts";
 
 let tmpDir = "";
 let workbenchDir = "";
 let handle: CoreServerHandle;
-
-function makeDriver(pluginId: string, devices: DeviceDTO[]): DeviceDriverPort {
-  const pid = parsePluginId(pluginId);
-  return {
-    pluginId: pid,
-    providerKind: "in-process",
-    isLoopback: true,
-    getManifest: async () => ({
-      ospVersion: "1",
-      pluginId: pid,
-      name: pluginId,
-      version: "1.0.0",
-      providerKind: "in-process",
-      features: [],
-    }),
-    listDevices: async () => devices,
-    lease: async () => ({ ok: true, leaseId: "lease-1" }),
-    releaseLease: async () => {},
-    screenshot: async () => ({
-      ok: true,
-      mimeType: "image/jpeg",
-      width: 100,
-      height: 100,
-      timestampMs: Date.now(),
-      dataBase64: "",
-    }),
-    sendInput: async () => ({ ok: true }),
-    listTools: async () => [],
-    callTool: async () => ({ ok: true, summary: "ok", error: null, fatal: false }),
-    openStream: async () => ({ close: async () => {} }),
-    stop: async () => {},
-  };
-}
-
-function rawHttpGet(port: number, reqPath: string, headers: Record<string, string>) {
-  return new Promise<{ status: number; body: string }>((resolve, reject) => {
-    const req = http.request({ hostname: "127.0.0.1", port, path: reqPath, method: "GET", headers }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
-    });
-    req.on("error", reject);
-    req.end();
-  });
-}
 
 before(async () => {
   tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-srv-routes-"));

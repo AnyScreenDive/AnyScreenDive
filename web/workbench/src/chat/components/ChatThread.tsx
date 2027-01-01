@@ -403,7 +403,7 @@ function ActiveChatStage(p: {
         {!readOnly && !hasInlineStatus && !showPostRunSummary && (
           <div className="pointer-events-none absolute left-7 right-7 bottom-[calc(100%-2px)] z-20 flex justify-center">
             <div className="w-full max-w-[780px]">
-              <LivePhaseBar isBusy={isBusy} phase={state.activeTurnPhase} harnessStatus={state.harnessStatus} thinkingDurationMs={effThinkMs} thinkingStartedAtMs={p.thinkingStartedAtMs} compilingLabel={compLabel} busyStartedAtMs={compiling?.startedAtMs ?? null} />
+              <LivePhaseBar isBusy={isBusy} phase={state.activeTurnPhase} harnessStatus={state.harnessStatus} thinkingDurationMs={effThinkMs} thinkingStartedAtMs={p.thinkingStartedAtMs} compilingLabel={compLabel} busyStartedAtMs={compiling?.startedAtMs ?? state.activeTurnStartedAtMs ?? null} />
             </div>
           </div>
         )}
@@ -632,7 +632,7 @@ export function ChatThread({
                 </p>
               </div>
               {showAuth && effectiveAuthBanner}
-              <LivePhaseBar isBusy={isBusy} phase={state.activeTurnPhase} harnessStatus={state.harnessStatus} thinkingDurationMs={maxOptionalMs(state.activeThinkingDurationMs, thinkingFloorMs)} thinkingStartedAtMs={thinkingStartedAtMs} />
+              <LivePhaseBar isBusy={isBusy} phase={state.activeTurnPhase} harnessStatus={state.harnessStatus} thinkingDurationMs={maxOptionalMs(state.activeThinkingDurationMs, thinkingFloorMs)} thinkingStartedAtMs={thinkingStartedAtMs} busyStartedAtMs={state.activeTurnStartedAtMs ?? null} />
               {state.pendingQuestion && <AskUserCard question={state.pendingQuestion} />}
               {(state.followUpQueue?.length ?? 0) > 0 && <FollowUpQueueBar items={state.followUpQueue ?? []} />}
               {composer}

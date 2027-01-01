@@ -16,23 +16,10 @@ test("isStatefulKvCacheEnabled strictly requires explicit true flag", () => {
 
 test("pruneHistoricalContextImages strips older images only when statefulKvCache is false", () => {
   const messages = [
-    {
-      role: "user",
-      content: [
-        { type: "text", text: "turn 1" },
-        { type: "image", mimeType: "image/png", data: "old-img" },
-      ],
-    },
+    { role: "user", content: [{ type: "text", text: "turn 1" }, { type: "image", mimeType: "image/png", data: "old-img" }] },
     { role: "assistant", content: "ok" },
-    {
-      role: "user",
-      content: [
-        { type: "text", text: "turn 2" },
-        { type: "image", mimeType: "image/jpeg", data: "latest-img" },
-      ],
-    },
+    { role: "user", content: [{ type: "text", text: "turn 2" }, { type: "image", mimeType: "image/jpeg", data: "latest-img" }] },
   ];
-
   const stateless = pruneHistoricalContextImages(messages, { statefulKvCache: false, keepRecentTurns: 1 });
   assert.equal(stateless.replacedCount, 1);
   assert.equal((stateless.messages[0]!.content as Array<{ type: string }>)[1]?.type, "text");
@@ -75,4 +62,57 @@ test("pruneInTurnScreenshots keeps recent tool screenshots and respects stateful
 
   const stateful = pruneInTurnScreenshots(messages, { statefulKvCache: true, keepRecentImages: 2 });
   assert.equal(stateful.replacedCount, 0);
+});
+
+test("omitted screenshot placeholders preserve compact source provenance", () => {
+  const messages = [
+    { role: "user", timestamp: 1_700_000_000_000, content: [{ type: "image", mimeType: "image/png", data: "user-img" }] },
+    {
+      role: "toolResult",
+      toolName: "device_control",
+      toolCallId: "tc-7",
+      timestamp: 1_700_000_005_000,
+      content: [{ type: "image", mimeType: "image/jpeg", data: "t1" }],
+    },
+    {
+      role: "toolResult",
+      toolName: "run_skydive_case",
+      toolCallId: "tc-8",
+      timestamp: 1_700_000_010_000,
+      details: { runId: "run-abc", runCard: { runId: "run-abc" } },
+      content: [{ type: "image", mimeType: "image/jpeg", data: "t2", framePath: "frames/ckpt_S01_settled.jpg" }],
+    },
+    {
+      role: "toolResult",
+      toolName: "device_control",
+      toolCallId: "tc-9",
+      timestamp: 1_700_000_020_000,
+      content: [{ type: "image", mimeType: "image/jpeg", data: "t3" }],
+    },
+  ];
+
+  const inTurn = pruneInTurnScreenshots(messages, { statefulKvCache: false, keepRecentImages: 1 });
+  assert.equal(inTurn.replacedCount, 2);
+  const firstOmitted = inTurn.messages[1]!.content[0] as { type: string; text?: string };
+  assert.equal(firstOmitted.type, "text");
+  assert.ok(firstOmitted.text?.includes("already shown earlier in this conversation"));
+  assert.ok(firstOmitted.text?.includes("tool=device_control"));
+  assert.ok(firstOmitted.text?.includes("call=tc-7"));
+  assert.ok(firstOmitted.text?.includes("at=2023-11-14T22:13:25.000Z"));
+  const runOmitted = inTurn.messages[2]!.content[0] as { type: string; text?: string };
+  assert.ok(runOmitted.text?.includes("tool=run_skydive_case"));
+  assert.ok(runOmitted.text?.includes("run=run-abc"));
+  assert.ok(runOmitted.text?.includes("frame=frames/ckpt_S01_settled.jpg"));
+
+  const historical = pruneHistoricalContextImages([messages[0]!], {
+    statefulKvCache: false,
+    keepRecentTurns: 0,
+  });
+  assert.equal(historical.replacedCount, 1);
+  const historicalText = (historical.messages[0]!.content as Array<{ type: string; text?: string }>)[0]!;
+  assert.equal(historicalText.type, "text");
+  assert.ok(historicalText.text?.includes("historical image omitted: image/png"));
+  assert.ok(historicalText.text?.includes("role=user"));
+  assert.ok(historicalText.text?.includes("at=2023-11-14T22:13:20.000Z"));
+  assert.ok(historicalText.text?.includes("already shown earlier in this conversation"));
 });

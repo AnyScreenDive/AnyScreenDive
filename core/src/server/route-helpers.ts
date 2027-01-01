@@ -99,25 +99,45 @@ interface PluginErrorLike {
   readonly errorCode: string;
   readonly status?: number;
   readonly statusCode?: number;
+  readonly message?: string;
   readonly outcomeUnknown?: boolean;
   readonly generation?: number;
   readonly fieldErrors?: Record<string, string>;
 }
 
+export interface StructuredPluginRouteError {
+  readonly status: ContentfulStatusCode;
+  readonly errorCode: string;
+  readonly message: string;
+  readonly extra: Record<string, unknown>;
+}
+
+function validErrorStatus(raw: number | undefined): ContentfulStatusCode | null {
+  return raw !== undefined && Number.isInteger(raw) && raw >= 400 && raw <= 599
+    ? (raw as ContentfulStatusCode)
+    : null;
+}
+
 function asPluginErrorLike(err: unknown): PluginErrorLike | null {
   if (!err || typeof err !== "object") return null;
   const rec = err as Record<string, unknown>;
-  if (typeof rec.errorCode !== "string" || !rec.errorCode) return null;
+  if (typeof rec.errorCode !== "string" || !rec.errorCode.trim()) return null;
   const status =
     typeof rec.status === "number"
       ? rec.status
       : typeof rec.statusCode === "number"
         ? rec.statusCode
         : undefined;
-  if (status === undefined) return null;
+  const message =
+    typeof rec.message === "string" && rec.message.trim()
+      ? rec.message.trim()
+      : err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : undefined;
   return {
-    errorCode: rec.errorCode,
+    errorCode: rec.errorCode.trim(),
     status,
+    message,
     outcomeUnknown: rec.outcomeUnknown === true,
     generation: typeof rec.generation === "number" ? rec.generation : undefined,
     fieldErrors:
@@ -125,6 +145,67 @@ function asPluginErrorLike(err: unknown): PluginErrorLike | null {
         ? (rec.fieldErrors as Record<string, string>)
         : undefined,
   };
+}
+
+/**
+ * Normalizes structured plugin/driver errors (with or without an explicit HTTP status)
+ * so route handlers preserve `errorCode` and readable diagnostic detail instead of
+ * collapsing them into a bare `INTERNAL_ERROR`.
+ */
+export function toStructuredPluginError(
+  err: unknown,
+  fallbackStatus: ContentfulStatusCode = 502,
+): StructuredPluginRouteError {
+  if (err instanceof HttpRouteError) {
+    return { status: err.status, errorCode: err.errorCode, message: err.message, extra: err.extra ?? {} };
+  }
+  const pluginErr =
+    err instanceof OspHttpError
+      ? {
+          errorCode: err.errorCode,
+          status: err.status,
+          message: err.message,
+          outcomeUnknown: err.outcomeUnknown,
+          generation: err.generation,
+          fieldErrors: err.fieldErrors,
+        }
+      : asPluginErrorLike(err);
+  if (pluginErr) {
+    const status = validErrorStatus(pluginErr.status) ?? fallbackStatus;
+    const message =
+      (typeof pluginErr.message === "string" && pluginErr.message.trim()) ||
+      errorMessage(err).trim() ||
+      pluginErr.errorCode;
+    return {
+      status,
+      errorCode: pluginErr.errorCode,
+      message,
+      extra: {
+        ...(pluginErr.outcomeUnknown ? { outcomeUnknown: true } : {}),
+        ...(pluginErr.generation !== undefined ? { generation: pluginErr.generation } : {}),
+        ...(pluginErr.fieldErrors ? { fieldErrors: pluginErr.fieldErrors } : {}),
+      },
+    };
+  }
+  const message = errorMessage(err).trim() || "Plugin error";
+  return {
+    status: fallbackStatus,
+    errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+    message,
+    extra: {},
+  };
+}
+
+export function pluginErrorJson(
+  c: Context,
+  err: unknown,
+  fallbackStatus: ContentfulStatusCode = 502,
+): Response {
+  const info = toStructuredPluginError(err, fallbackStatus);
+  return jsonError(c, info.status, info.errorCode, info.message, {
+    ...info.extra,
+    message: info.message,
+  });
 }
 
 export function installRouteErrorHandler(app: Hono): void {
@@ -145,12 +226,10 @@ export function installRouteErrorHandler(app: Hono): void {
     }
     const pluginErr = err instanceof OspHttpError ? err : asPluginErrorLike(err);
     if (pluginErr) {
-      const rawStatus = pluginErr.status ?? 502;
-      const status = (rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 502) as ContentfulStatusCode;
-      return jsonError(c, status, pluginErr.errorCode, errorMessage(err), {
-        ...(pluginErr.outcomeUnknown ? { outcomeUnknown: true } : {}),
-        ...(pluginErr.generation !== undefined ? { generation: pluginErr.generation } : {}),
-        ...(pluginErr.fieldErrors ? { fieldErrors: pluginErr.fieldErrors } : {}),
+      const info = toStructuredPluginError(err, 502);
+      return jsonError(c, info.status, info.errorCode, info.message, {
+        ...info.extra,
+        message: info.message,
       });
     }
     console.error(`[core] Unhandled error on ${c.req.method} ${c.req.path}:`, err);

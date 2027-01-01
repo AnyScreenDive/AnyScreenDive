@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ from skydive_agent.config import LLMConfig
 from skydive_ext.devices.h264_decoder import FrameRingBuffer, H264StreamDecoder
 from skydive_ext.devices.osp_device import build_device_ws_url
 from skydive_ext.devices.video_recorder import StreamVideoRecorder
+from skydive_ext.engine import structured_llm as _sllm
 from skydive_ext.engine.credentials import (
     build_llm_headers,
     has_cjk,
@@ -276,3 +279,70 @@ def test_missing_ffmpeg_ring_close_and_report_security(tmp_path: Path) -> None:
     batch_txt = batch_html.read_text(encoding="utf-8")
     assert "javascript:" not in batch_txt
     assert batch_txt.count('data-asd-viewer="1"') == 1
+
+
+def test_deepseek_fast_extras_gating_and_fast_action_wall_watchdog() -> None:
+    ds = ExtDualModeLLM(
+        LLMConfig(base_url="http://127.0.0.1:1/v1", api_key_value="", model="deepseek-v4.1-flash", dialect="deepseek"),
+        stateful_kv=False,
+    )
+    payload = ds.build_fast_action_payload([{"role": "user", "content": "hi"}])
+    assert payload["reasoning_effort"] == "none"
+    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+    assert ds._supports_template_kwargs() is False
+    asyncio.run(ds.aclose())
+
+    gpt = ExtDualModeLLM(
+        LLMConfig(base_url="https://api.example.org/v1", api_key_value="k", model="gpt-5", dialect="deepseek")
+    )
+    gp = gpt.build_fast_action_payload([{"role": "user", "content": "hi"}])
+    assert "max_completion_tokens" in gp and "chat_template_kwargs" not in gp
+    asyncio.run(gpt.aclose())
+
+    qwen = ExtDualModeLLM(
+        LLMConfig(base_url="https://api.example.org/v1", api_key_value="k", model="qwen4", dialect="qwen4"),
+        stateful_kv=False,
+    )
+    qp = qwen.build_fast_action_payload([{"role": "user", "content": "hi"}])
+    assert qp["chat_template_kwargs"]["enable_thinking"] is False
+    asyncio.run(qwen.aclose())
+
+    class _SlowHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(0.6)
+            with contextlib.suppress(Exception):
+                self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    try:
+        llm = ExtDualModeLLM(
+            LLMConfig(base_url=base, api_key_value="k", model="deepseek-test", dialect="deepseek", timeout_s=5.0),
+            stateful_kv=False, wall_timeout_s=0.15, max_retries=0,
+        )
+
+        async def _consume() -> _sllm.StructuredLLMError | None:
+            try:
+                async for _ in llm.stream_fast_action([{"role": "user", "content": "hi"}]):
+                    pass
+            except _sllm.StructuredLLMError as exc:
+                return exc
+            return None
+
+        try:
+            exc = asyncio.run(_consume())
+            assert exc is not None and exc.error_code == "LLM_TIMEOUT" and exc.retryable is True
+        finally:
+            asyncio.run(llm.aclose())
+    finally:
+        srv.shutdown()
+        srv.server_close()

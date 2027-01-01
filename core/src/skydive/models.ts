@@ -3,13 +3,16 @@
 import path from "node:path";
 import type {
   CrossStageLedgerEntry,
+  KeyPointItem,
   RoiCropItem,
+  RunCard,
   RunOutcome,
+  StageItem,
   TokenUsage,
 } from "@anyscreendive/protocol";
 import { readJsonFile } from "../shared/utils.ts";
 import { extractRunForensics, type SkydiveForensicsSummary } from "./forensics-summary.ts";
-import { normalizeVerdict } from "./live-reducer.ts";
+import { deriveVerificationState, normalizeStageStatus, normalizeVerdict, parseFailureKind, parseVerificationState } from "./live-reducer.ts";
 
 export type { SkydiveForensicsSummary };
 
@@ -82,15 +85,166 @@ export function mergeCrossStageLedger(
   base: readonly CrossStageLedgerEntry[],
   incoming: readonly CrossStageLedgerEntry[],
 ): CrossStageLedgerEntry[] {
-  const seen = new Set<string>();
-  const out: CrossStageLedgerEntry[] = [];
-  for (const item of [...base, ...incoming]) {
-    const key = `${item.stageIndex}:${item.key}:${item.value}`;
-    if (!item.key || !item.value || seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
+  const out = base.map((entry) => ({ ...entry }));
+  const indexByKey = new Map(
+    out.map((entry, index) => [`${entry.stageIndex}:${entry.key}:${entry.value}:${entry.source}`, index]),
+  );
+  for (const item of incoming) {
+    if (!item.key || !item.value) continue;
+    const key = `${item.stageIndex}:${item.key}:${item.value}:${item.source}`;
+    const existingIndex = indexByKey.get(key);
+    if (existingIndex === undefined) {
+      indexByKey.set(key, out.length);
+      out.push({ ...item });
+      continue;
+    }
+    const prev = out[existingIndex]!;
+    out[existingIndex] = {
+      ...prev,
+      ...(item.framePath ? { framePath: item.framePath } : {}),
+      ...(item.verified !== undefined ? { verified: item.verified } : {}),
+    };
   }
   return out;
+}
+
+export function parseAttemptedWriteTools(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const value of raw) {
+    const text = asStr(value);
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out;
+}
+
+export function deriveTotalWallSec(
+  obj: Record<string, unknown>,
+  meta: Record<string, unknown>,
+  sum: Record<string, unknown>,
+  sumMeta: Record<string, unknown>,
+): number | null {
+  const explicit = finiteNum(
+    obj.totalWallSec ??
+      obj.total_wall_sec ??
+      meta.total_wall_sec ??
+      meta.totalWallSec ??
+      sum.totalWallSec ??
+      sum.total_wall_sec ??
+      sumMeta.total_wall_sec ??
+      sumMeta.totalWallSec,
+  );
+  if (explicit !== null) return explicit;
+  const setupSec = finiteNum(meta.setup_sec ?? sumMeta.setup_sec);
+  const execSec =
+    finiteNum(meta.exec_wall_sec ?? sumMeta.exec_wall_sec) ??
+    (finiteNum(sum.wall_ms ?? obj.wall_ms) !== null ? finiteNum(sum.wall_ms ?? obj.wall_ms)! / 1000 : null);
+  if (setupSec !== null && execSec !== null) return Math.round((setupSec + execSec) * 1000) / 1000;
+  return null;
+}
+
+function parseSummaryKeyPoints(raw: unknown, stageIndex: number, runDir: string): KeyPointItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry, i) => {
+    const rec = asRec(entry);
+    if (!rec) return [];
+    const point = asStr(rec.point ?? rec.label ?? rec.assertion);
+    if (!point) return [];
+    const verdictRaw = normalizeVerdict(rec.verdict) ?? asStr(rec.verdict);
+    const inconclusive = Boolean(rec.inconclusive) || verdictRaw === "inconclusive" || verdictRaw === "impossible";
+    const ok = inconclusive ? false : Boolean(rec.ok ?? rec.passed ?? verdictRaw === "pass");
+    const framePath = normalizeRunRelativePath(asStr(rec.frame_path ?? rec.framePath), runDir);
+    const videoTimeMs = finiteNum(rec.video_time_ms ?? rec.videoTimeMs);
+    const videoTimeSec = finiteNum(rec.video_time_sec ?? rec.videoTimeSec);
+    return [
+      {
+        index: finiteInt(rec.index) ?? i + 1,
+        stageIndex,
+        point,
+        ok,
+        verdict: verdictRaw || null,
+        inconclusive,
+        evidence: asStr(rec.evidence ?? rec.reason) ?? "",
+        observed: asStr(rec.observed),
+        framePath,
+        videoTimeSec: videoTimeSec ?? (videoTimeMs !== null ? videoTimeMs / 1000 : null),
+      },
+    ];
+  });
+}
+
+function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry, fallbackIndex) => {
+    const rec = asRec(entry);
+    if (!rec) return [];
+    const idx = finiteInt(rec.stage_index ?? rec.stageIndex ?? rec.index) ?? fallbackIndex + 1;
+    const audit = asRec(rec.audit);
+    const auditMeta = asRec(audit?.meta) ?? {};
+    const rawStatus = rec.status ?? rec.stage_status;
+    const stageStatus = normalizeStageStatus(rawStatus) ?? asStr(rawStatus);
+    const verdictRaw = audit?.verdict ?? rec.auditVerdict ?? rec.audit_verdict;
+    const auditVerdict =
+      verdictRaw === undefined || verdictRaw === null
+        ? null
+        : (normalizeVerdict(verdictRaw) ?? asStr(verdictRaw)) || null;
+    const auditPassed =
+      typeof audit?.ok === "boolean"
+        ? audit.ok
+        : typeof rec.auditPassed === "boolean"
+          ? rec.auditPassed
+          : auditVerdict === "pass"
+            ? true
+            : auditVerdict === "fail" || auditVerdict === "inconclusive" || auditVerdict === "impossible"
+              ? false
+              : null;
+    const auditObserved =
+      asStr(rec.audit_observed ?? rec.auditObserved ?? rec.observed ?? auditMeta.observed ?? audit?.observed) ?? null;
+    const framePathsRaw = firstArray(audit?.frame_paths, rec.frame_paths);
+    const framePaths = framePathsRaw
+      .map((p) => normalizeRunRelativePath(asStr(p), runDir))
+      .filter((p): p is string => Boolean(p));
+    const checkpoints = Array.isArray(rec.checkpoints) ? rec.checkpoints : [];
+    const settledCheckpoint = [...checkpoints].reverse().find((c) => {
+      const label = (asStr(asRec(c)?.label) ?? "").toLowerCase();
+      return label.includes("settled");
+    });
+    const frameRelativePath =
+      normalizeRunRelativePath(
+        asStr(rec.frame_path ?? rec.frameRelativePath ?? asRec(settledCheckpoint)?.frame_path),
+        runDir,
+      ) ?? framePaths.at(-1) ?? null;
+    const verificationState =
+      parseVerificationState(rec.verification_state ?? rec.verificationState) ??
+      deriveVerificationState({ auditPassed, auditVerdict, stageStatus });
+    return [
+      {
+        index: idx,
+        mode: asStr(rec.mode) || "s1",
+        act: asStr(rec.goal ?? rec.stage_name ?? rec.act ?? rec.action) || `Stage ${idx}`,
+        assertText: asStr(rec.assert_spec ?? rec.assertText ?? rec.assert) || null,
+        execDone: true,
+        stageStatus: stageStatus || null,
+        isSuperseded: stageStatus === "skipped",
+        auditPassed,
+        auditVerdict,
+        auditTier: audit?.tier !== undefined && audit?.tier !== null ? String(audit.tier) : null,
+        auditReason: asStr(audit?.why ?? rec.auditReason) || asStr(rec.error) || null,
+        auditObserved,
+        verificationState,
+        frameRelativePath,
+        framePaths,
+        subActions: Array.isArray(rec.sub_actions)
+          ? rec.sub_actions.map((s) => asStr(s)).filter((s): s is string => Boolean(s))
+          : [],
+        keyPoints: parseSummaryKeyPoints(audit?.key_points_checked ?? rec.key_points_checked, idx, runDir),
+        roiCrops: parseRoiCrops(audit?.roi_crops ?? rec.roi_crops, runDir),
+        tStartSec: finiteNum(rec.video_start_ms) !== null ? finiteNum(rec.video_start_ms)! / 1000 : null,
+        ckptTimeSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
+        tEndSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
+      },
+    ];
+  });
 }
 
 function parseTokenUsage(raw: unknown): TokenUsage | null {
@@ -132,12 +286,18 @@ function parseRoiCrops(raw: unknown, runDir: string): RoiCropItem[] {
 
 function parseLedger(raw: unknown, runDir: string): CrossStageLedgerEntry[] {
   if (!Array.isArray(raw)) return [];
-  return raw.flatMap((entry) => {
+  const parsed = raw.flatMap((entry) => {
     const rec = asRec(entry);
     if (!rec) return [];
     const key = asStr(rec.key);
     const value = asStr(rec.value);
     if (!key || !value) return [];
+    const verified =
+      typeof rec.verified === "boolean"
+        ? rec.verified
+        : typeof rec.is_verified === "boolean"
+          ? rec.is_verified
+          : undefined;
     return [
       {
         key,
@@ -145,20 +305,26 @@ function parseLedger(raw: unknown, runDir: string): CrossStageLedgerEntry[] {
         stageIndex: finiteInt(rec.stage_index ?? rec.stageIndex) ?? 0,
         framePath: normalizeRunRelativePath(asStr(rec.frame_path ?? rec.framePath), runDir),
         source: asStr(rec.source) ?? "model",
+        ...(verified !== undefined ? { verified } : {}),
       },
     ];
   });
+  return mergeCrossStageLedger([], parsed);
 }
 
 export interface RunSummaryMetadata {
   readonly outcome: RunOutcome | null;
   readonly inconclusiveCount: number | null;
   readonly hasWriteAction: boolean;
+  readonly failureKind: RunCard["failureKind"] | null;
+  readonly attemptedWriteTools: string[];
+  readonly totalWallSec: number | null;
   readonly hasVideo: boolean;
   readonly recordingPath: string | null;
   readonly wallSec: number | null;
   readonly roiCrops: RoiCropItem[];
   readonly crossStageLedger: CrossStageLedgerEntry[];
+  readonly stages: StageItem[];
   readonly tokenUsage: TokenUsage | null;
   readonly forensics: SkydiveForensicsSummary[];
 }
@@ -174,11 +340,15 @@ export async function readSummaryMetadata(runDir: string): Promise<RunSummaryMet
       outcome: null,
       inconclusiveCount: null,
       hasWriteAction: false,
+      failureKind: null,
+      attemptedWriteTools: [],
+      totalWallSec: null,
       hasVideo: false,
       recordingPath: null,
       wallSec: null,
       roiCrops: [],
       crossStageLedger: [],
+      stages: [],
       tokenUsage: null,
       forensics: [],
     };
@@ -200,6 +370,25 @@ export async function readSummaryMetadata(runDir: string): Promise<RunSummaryMet
       obj.has_write_action === true ||
       meta.has_write_action === true ||
       sum.has_write_action === true,
+    failureKind: parseFailureKind(
+      obj.failureKind ??
+        obj.failure_kind ??
+        meta.failure_kind ??
+        meta.failureKind ??
+        sum.failure_kind ??
+        sum.failureKind ??
+        sumMeta.failure_kind,
+    ),
+    attemptedWriteTools: parseAttemptedWriteTools(
+      obj.attemptedWriteTools ??
+        obj.attempted_write_tools ??
+        meta.attempted_write_tools ??
+        meta.attemptedWriteTools ??
+        sum.attempted_write_tools ??
+        sum.attemptedWriteTools ??
+        sumMeta.attempted_write_tools,
+    ),
+    totalWallSec: deriveTotalWallSec(obj, meta, sum, sumMeta),
     hasVideo: obj.has_video === true || obj.hasVideo === true || Boolean(recordingPath),
     recordingPath,
     wallSec,
@@ -208,6 +397,7 @@ export async function readSummaryMetadata(runDir: string): Promise<RunSummaryMet
       firstArray(obj.cross_stage_ledger, obj.crossStageLedger, sum.cross_stage_ledger),
       runDir,
     ),
+    stages: parseSummaryStages(firstArray(sum.stages, obj.stages), runDir),
     tokenUsage: parseTokenUsage(obj.tokenUsage ?? meta.token_usage ?? sumMeta.token_usage),
     forensics: rcForensics.length ? rcForensics : extractRunForensics(sum, runDir),
   };

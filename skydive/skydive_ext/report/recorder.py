@@ -165,6 +165,9 @@ class EventReporter:
 
     def write_final(self, summary: RunSummary) -> Path:
         meta = dict(summary.meta or {})
+        total_wall = self.total_wall_sec()
+        meta.setdefault("total_wall_sec", total_wall)
+        meta.setdefault("run_started_at_ms", self._process_start_ms)
         if self._exec_start_mono is not None:
             meta.setdefault("setup_sec", self.setup_sec())
             meta.setdefault("exec_wall_sec", self.exec_wall_sec())
@@ -172,6 +175,7 @@ class EventReporter:
             meta.setdefault("exec_start_ms", self._exec_start_ms)
         clean_summary = self._redact_model(summary.model_copy(update={
             "meta": meta, "report_path": summary.report_path or "report.html",
+            "total_wall_sec": summary.total_wall_sec if summary.total_wall_sec is not None else total_wall,
             "wall_ms": summary.wall_ms if summary.wall_ms > 0 or self._exec_start_mono is None else self.exec_wall_ms(),
             "started_at_ms": summary.started_at_ms or self._process_start_ms,
             "finished_at_ms": summary.finished_at_ms or int(time.time() * 1000),
@@ -198,6 +202,12 @@ class EventReporter:
         reason: str = "parent_stdin_eof",
         recording_path: str | None = None,
         web_forensics: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        retryable: bool | None = None,
+        phase: str | None = None,
+        elapsed_ms: float | None = None,
+        failure_kind: str = "interrupted",
+        token_usage: dict[str, Any] | None = None,
     ) -> Path:
         """Fast synchronous flush invoked by the stdin-EOF watchdog within 5 seconds."""
         plat = platform if platform in ("android", "ios", "harmony", "macos", "desktop", "web") else "desktop"
@@ -233,7 +243,22 @@ class EventReporter:
             passed_stages = sum(1 for st in stages if st.status == "pass")
             failed_stages = sum(1 for st in stages if st.status == "fail")
             impossible_stages = sum(1 for st in stages if st.status == "impossible")
-            meta: dict[str, Any] = {"interrupted": True, "fatal_error": reason, "status": "interrupted"}
+            total_wall = self.total_wall_sec()
+            fk = failure_kind if failure_kind in ("assertion_failed", "execution_error", "timeout", "interrupted") else "interrupted"
+            meta: dict[str, Any] = {
+                "interrupted": True, "fatal_error": reason, "status": "interrupted",
+                "failure_kind": fk, "total_wall_sec": total_wall, "run_started_at_ms": self._process_start_ms,
+            }
+            if error_code:
+                meta["error_code"] = error_code
+            if retryable is not None:
+                meta["retryable"] = bool(retryable)
+            if phase:
+                meta["phase"] = phase
+            if elapsed_ms is not None:
+                meta["error_elapsed_ms"] = round(float(elapsed_ms), 1)
+            if token_usage:
+                meta["token_usage"] = dict(token_usage)
             if total_tokens or prompt_tokens or completion_tokens:
                 meta["token_usage"] = {
                     "prompt_tokens": prompt_tokens,
@@ -257,6 +282,8 @@ class EventReporter:
                 total_stages=total_stages,
                 total_steps=total_steps,
                 wall_ms=self.exec_wall_ms(),
+                total_wall_sec=total_wall,
+                failure_kind=fk,  # type: ignore[arg-type]
                 recording_path=recording_path,
                 stages=stages,
                 started_at_ms=self._process_start_ms,

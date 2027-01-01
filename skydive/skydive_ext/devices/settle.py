@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import io
 import math
@@ -50,6 +51,7 @@ class SettleResult:
     peak_frame: DeviceFrame | None
     onset_detected: bool
     elapsed_ms: float
+    fresh_frame: bool = False
 
 
 @dataclass(frozen=True)
@@ -391,6 +393,16 @@ async def wait_for_settled_frame(
                 quiet_since = None
         elif (time.monotonic() - t0) >= onset_s:
             break
+    def _is_newer(cand: DeviceFrame) -> bool:
+        return cand is not ref_frame and (cand.seq != ref_frame.seq or float(getattr(cand, "ts", 0.0) or 0.0) > float(getattr(ref_frame, "ts", 0.0) or 0.0))
+
+    if not _is_newer(cur):
+        capture_fn = getattr(device, "capture_screen_frame", None)
+        if callable(capture_fn):
+            with contextlib.suppress(Exception):
+                fresh = await capture_fn(seq=int(getattr(ref_frame, "seq", 0) or 0) + 1)
+                if fresh is not None and _is_newer(fresh):
+                    cur = fresh
     return SettleResult(
         frame=cur,
         diff_from_ref=round(
@@ -400,6 +412,7 @@ async def wait_for_settled_frame(
         peak_frame=peak_frame,
         onset_detected=onset,
         elapsed_ms=round((time.monotonic() - t0) * 1000.0, 1),
+        fresh_frame=_is_newer(cur),
     )
 
 

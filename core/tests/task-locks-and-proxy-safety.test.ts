@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import http from "node:http";
+import { once } from "node:events";
+import http, { createServer, type ServerResponse } from "node:http";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Hono } from "hono";
 import { parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
+import { resolveCorePaths, startCoreServer } from "../src/extension.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
 import { SpawnSupervisor } from "../src/plugins/spawn-supervisor.ts";
 import { registerChromeDevToolsProxy } from "../src/server/chrome-devtools-proxy.ts";
@@ -14,6 +17,7 @@ import { SessionController } from "../src/pi/session-controller.ts";
 import { readUiProjection } from "../src/pi/session-persistence.ts";
 import { runSkydiveCase } from "../src/skydive/runner.ts";
 import { recordSkydiveReview } from "../src/skydive/run-review.ts";
+import { makeFixturePlugin } from "./test-helpers.ts";
 
 test("POST /api/v1/tasks (non-Pi) releases activeDeviceTurns and tasks.running if config resolution throws", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-task-p1-"));
@@ -37,7 +41,10 @@ test("POST /api/v1/tasks (non-Pi) releases activeDeviceTurns and tasks.running i
     settingsStore: {
       load: () => ({
         llm: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:19999", model: "m1", apiKey: "k1" },
-        skydive: { sharePiEndpoint: true, llm: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:19999", model: "m1", apiKey: "k1" } },
+        skydive: {
+          sharePiEndpoint: true,
+          llm: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:19999", model: "m1", apiKey: "k1" },
+        },
       }),
     } as never,
     getServerEndpoint: () => {
@@ -50,7 +57,9 @@ test("POST /api/v1/tasks (non-Pi) releases activeDeviceTurns and tasks.running i
         listDevices: async () => [{ id: parseDeviceId("dev-1"), platform: "web", name: "Chrome", state: "online" }],
         listTools: async () => [],
       }),
-      listDevices: async () => [{ pluginId: parsePluginId("chrome-cdp"), id: parseDeviceId("dev-1"), platform: "web", name: "Chrome", state: "online" }],
+      listDevices: async () => [
+        { pluginId: parsePluginId("chrome-cdp"), id: parseDeviceId("dev-1"), platform: "web", name: "Chrome", state: "online" },
+      ],
     } as never,
     tasks: { running, completed } as never,
     sessionRegistry: {
@@ -131,10 +140,7 @@ test("HttpOspPluginAdapter.callTool rejects HTTP 3xx redirects without following
     token: "secret-bearer-token",
   });
   try {
-    await assert.rejects(
-      () => adapter.callTool(parseDeviceId("d1"), "tk", "t1", { args: {} }),
-      /redirect/i,
-    );
+    await assert.rejects(() => adapter.callTool(parseDeviceId("d1"), "tk", "t1", { args: {} }), /redirect/i);
     assert.equal(leakedHits, 0, "callTool must not follow 3xx redirects");
   } finally {
     await adapter.stop().catch(() => {});
@@ -204,7 +210,10 @@ srv.listen(0, "127.0.0.1", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
     const finalCount = Number(await readFile(counterFile, "utf8"));
-    assert.ok(finalCount >= 3, `Expected 3rd restart attempt to succeed, got count=${finalCount}, phase=${supervisor.getStatus().status}`);
+    assert.ok(
+      finalCount >= 3,
+      `Expected 3rd restart attempt to succeed, got count=${finalCount}, phase=${supervisor.getStatus().status}`,
+    );
     assert.equal(supervisor.getStatus().status, "healthy");
   } finally {
     await supervisor.stop().catch(() => {});
@@ -260,7 +269,11 @@ test("SessionController serializes persistProjection via PQueue, clears pendingQ
     assert.ok(resolvedPayload);
     await askState.persistQueue.onIdle();
     const proj = await readUiProjection(dir, "sess-p1-test");
-    assert.equal(proj?.pendingQuestion ?? null, null, "pendingQuestion must be null in persisted .ui.json after interactive resolveAskUser");
+    assert.equal(
+      proj?.pendingQuestion ?? null,
+      null,
+      "pendingQuestion must be null in persisted .ui.json after interactive resolveAskUser",
+    );
 
     const internal = ctrl as unknown as {
       session: { isStreaming: boolean; steer(text: string): Promise<"queued" | "handled"> };
@@ -347,6 +360,93 @@ test("runSkydiveCase rejects invalid traversal runId and terminates subprocess i
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("POST /api/v1/tasks aborts a hung Pi turn when server-side timeoutSec elapses", { timeout: 20_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "asd-task-timeout-"));
+  await using resources = new AsyncDisposableStack();
+  resources.defer(() => rm(root, { recursive: true, force: true }));
+  const heldResponses = new Set<ServerResponse>();
+  const model = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+    res.write(": waiting\n\n");
+    heldResponses.add(res);
+    res.on("close", () => heldResponses.delete(res));
+  });
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  resources.defer(async () => {
+    for (const res of heldResponses) res.destroy();
+    heldResponses.clear();
+    model.closeAllConnections();
+    await new Promise<void>((resolve) => model.close(() => resolve()));
+  });
+  const baseUrl = `http://127.0.0.1:${(model.address() as AddressInfo).port}/v1`;
+  const paths = resolveCorePaths({
+    baseDirs: { data: path.join(root, "data"), config: path.join(root, "config"), cache: path.join(root, "cache") },
+  });
+  const handle = await startCoreServer({
+    paths,
+    port: 0,
+    loadPlugins: false,
+    writeAppControl: false,
+    acquireLock: false,
+    extHooks: {
+      async registerPlugins(ctx) {
+        await ctx.pluginRegistry.mountInProcessPlugin(makeFixturePlugin("timeout-plug", ["dev-1"]));
+        await ctx.settingsStore.update((settings) => ({
+          ...settings,
+          llm: {
+            default: {
+              provider: "openai-compatible",
+              baseUrl,
+              model: "fixture-model",
+              apiKey: "fixture-token",
+              statefulKvCache: false,
+            },
+          },
+        }));
+      },
+    },
+  });
+  resources.defer(() => handle.stop());
+  const headers = { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" };
+  const startedAtMs = Date.now();
+  const resp = await fetch(`${handle.baseUrl}/api/v1/tasks`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ pluginId: "timeout-plug", deviceId: "dev-1", prompt: "hang until timeout", timeoutSec: 0.25 }),
+  });
+  assert.equal(resp.status, 202);
+  const created = (await resp.json()) as { taskId: string; task: { taskId: string; status: string } };
+  assert.equal(created.task.taskId, created.taskId);
+  assert.equal(created.task.status, "running");
+
+  let snapshot: {
+    taskId: string;
+    status: string;
+    outcome: string | null;
+    error: string | null;
+    isTerminal: boolean;
+  } | null = null;
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const taskResp = await fetch(`${handle.baseUrl}/api/v1/tasks/${created.taskId}`, { headers });
+    assert.equal(taskResp.status, 200);
+    const body = (await taskResp.json()) as {
+      task: { taskId: string; status: string; outcome: string | null; error: string | null; isTerminal: boolean };
+    };
+    snapshot = body.task;
+    if (snapshot.isTerminal) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(snapshot, "Expected task snapshot");
+  assert.equal(snapshot.isTerminal, true);
+  assert.equal(snapshot.status, "failed");
+  assert.equal(snapshot.outcome, "fail");
+  assert.match(snapshot.error ?? "", /Task timed out after 0\.25s/);
+  assert.ok(Date.now() - startedAtMs >= 200, "Expected timeout to wait for timeoutSec");
 });
 
 test("recordSkydiveReview kills subprocess immediately when childRegistry.register throws", async () => {

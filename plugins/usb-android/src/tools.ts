@@ -73,6 +73,12 @@ function quotePosixArg(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+function formatZodIssues(issues: readonly { path: readonly (string | number)[]; message: string }[]): string {
+  return issues
+    .map((issue) => `${issue.path.length > 0 ? issue.path.join(".") : "arguments"}: ${issue.message}`)
+    .join("; ");
+}
+
 export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
   toolkitId: TOOLKIT_ID,
   promptInstructions:
@@ -90,6 +96,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       timeoutMs: 120_000,
       readOnly: false,
       idempotent: true,
+      writeAction: true,
     },
     {
       name: "open_app",
@@ -98,6 +105,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       timeoutMs: 15_000,
       readOnly: false,
       idempotent: true,
+      writeAction: false,
       isSetupTool: true,
     },
     {
@@ -107,6 +115,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       timeoutMs: 15_000,
       readOnly: false,
       idempotent: true,
+      writeAction: false,
       isSetupTool: true,
       metaArgBindings: { url: "target_url" },
     },
@@ -117,6 +126,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       timeoutMs: 10_000,
       readOnly: true,
       idempotent: true,
+      writeAction: false,
     },
   ],
 };
@@ -141,7 +151,7 @@ export async function executeAndroidTool(opts: {
           ok: false,
           summary: "Invalid install_app arguments",
           data: {},
-          error: parsed.error.issues.map((i) => i.message).join("; "),
+          error: formatZodIssues(parsed.error.issues),
           fatal: false,
         };
       }
@@ -209,7 +219,7 @@ export async function executeAndroidTool(opts: {
           ok: false,
           summary: "Invalid open_app arguments",
           data: {},
-          error: parsed.error.issues.map((i) => i.message).join("; "),
+          error: formatZodIssues(parsed.error.issues),
           fatal: false,
         };
       }
@@ -256,7 +266,7 @@ export async function executeAndroidTool(opts: {
           ok: false,
           summary: "Invalid open_url arguments",
           data: {},
-          error: parsed.error.issues.map((i) => i.message).join("; "),
+          error: formatZodIssues(parsed.error.issues),
           fatal: false,
         };
       }

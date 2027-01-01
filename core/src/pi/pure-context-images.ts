@@ -66,6 +66,58 @@ function nonNegInt(value: unknown): number | null {
   return n !== null ? Math.max(0, Math.round(n)) : null;
 }
 
+function compactValue(value: unknown, maxLen = 96): string | null {
+  const text = nonEmpty(value);
+  if (!text) return null;
+  return text.length <= maxLen ? text : `${text.slice(0, Math.max(1, maxLen - 1))}…`;
+}
+
+function formatTimestamp(raw: unknown): string | null {
+  const numeric = finite(raw);
+  if (numeric !== null) {
+    const ms = numeric >= 1e11 ? numeric : numeric * 1000;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  return compactValue(raw, 48);
+}
+
+function buildOmittedImagePlaceholder(
+  kind: "earlier screenshot" | "historical image",
+  msg: ContextMessageLike,
+  block: Record<string, unknown>,
+): string {
+  const mime = nonEmpty(block.mimeType) || "image/jpeg";
+  const details = asRec(msg.details);
+  const runCard = asRec(details?.runCard);
+  const tool =
+    compactValue(msg.toolName) ??
+    compactValue(msg.name) ??
+    compactValue(block.toolName) ??
+    compactValue(block.tool);
+  const role = compactValue(msg.role);
+  const call = compactValue(msg.toolCallId) ?? compactValue(block.toolCallId);
+  const run =
+    compactValue(block.runId) ??
+    compactValue(msg.runId) ??
+    compactValue(details?.runId) ??
+    compactValue(runCard?.runId);
+  const frame =
+    compactValue(block.framePath, 120) ??
+    compactValue(block.path, 120) ??
+    compactValue(block.label, 80);
+  const at = formatTimestamp(block.timestamp ?? block.ts ?? msg.timestamp ?? msg.createdAt);
+  const provenance = [
+    tool ? `tool=${tool}` : role ? `role=${role}` : "",
+    call ? `call=${call}` : "",
+    run ? `run=${run}` : "",
+    frame ? `frame=${frame}` : "",
+    at ? `at=${at}` : "",
+  ].filter(Boolean);
+  const suffix = provenance.length ? `; ${provenance.join(" ")}` : "";
+  return `[${kind} omitted: ${mime}${suffix}; already shown earlier in this conversation]`;
+}
+
 export function defaultContextWindowForModel(modelId: unknown): number {
   const id = String(modelId || "").trim().toLowerCase();
   if (/^gemini/.test(id)) return 1_000_000;
@@ -136,8 +188,7 @@ export function pruneHistoricalContextImages<T extends ContextMessageLike>(
       if (block?.type !== "image") return block;
       changed = true;
       replacedCount += 1;
-      const mime = nonEmpty(block.mimeType) || "image/jpeg";
-      return { type: "text", text: `[historical image omitted: ${mime}]` };
+      return { type: "text", text: buildOmittedImagePlaceholder("historical image", msg, block) };
     });
     return changed ? { ...msg, content: nextContent } : msg;
   });
@@ -186,7 +237,7 @@ export function pruneInTurnScreenshots<T extends ContextMessageLike>(
       ...msg,
       content: msg.content.map((block, bIdx) =>
         dropSet.has(bIdx)
-          ? { type: "text", text: `[earlier screenshot omitted: ${nonEmpty(block.mimeType) || "image/jpeg"}]` }
+          ? { type: "text", text: buildOmittedImagePlaceholder("earlier screenshot", msg, block) }
           : block,
       ),
     };

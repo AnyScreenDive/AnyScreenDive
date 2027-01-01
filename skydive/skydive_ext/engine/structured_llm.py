@@ -35,6 +35,33 @@ def is_transient_httpx_exc(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_HTTPX_EXCS)
 
 
+class StructuredLLMError(RuntimeError):
+    """Structured error carrying objective failure metadata (code/phase/retryable/attempts/elapsed)."""
+
+    def __init__(
+        self, message: str, *, error_code: str = "LLM_REQUEST_FAILED", phase: str = "structured_llm",
+        retryable: bool = False, attempts: int = 1, elapsed_ms: float = 0.0, cause: str = "",
+        provider: str = "", model: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.phase = phase
+        self.retryable = bool(retryable)
+        self.attempts = int(attempts)
+        self.elapsed_ms = round(float(elapsed_ms), 1)
+        self.cause = cause
+        self.provider = provider
+        self.model = model
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "error_code": self.error_code, "phase": self.phase, "retryable": self.retryable,
+            "attempts": self.attempts, "elapsed_ms": self.elapsed_ms,
+            "cause": self.cause, **({"provider": self.provider} if self.provider else {}),
+            **({"model": self.model} if self.model else {}),
+        }
+
+
 def extract_chat_completion_reply(data: Any) -> tuple[str, str, dict[str, Any]]:
     if not isinstance(data, dict):
         return "", "", {}
@@ -249,7 +276,11 @@ async def run_structured_repair_loop[T](
                 {"role": "user", "content": build_repair_feedback(attempt, rounds, last_err, extra_hint=extra_repair_hint, english=english_feedback)},
             ])
         await _emit("attempt_start", attempt + 1, attempt, last_effort, last_max_tokens, last_err if attempt > 0 else "")
-        raw_content, reasoning_content, usage = await invoke(attempt_msgs, attempt)
+        try:
+            raw_content, reasoning_content, usage = await invoke(attempt_msgs, attempt)
+        except Exception as exc:
+            await _emit("failed", attempt + 1, attempt, last_effort, last_max_tokens, str(exc))
+            raise
         try:
             val = validator(extract_json_object(raw_content))
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -268,29 +299,77 @@ async def post_chat_completion_with_retry(
     client: httpx.AsyncClient, endpoint: str, *, headers_fn: Callable[[], dict[str, str]],
     payload_fn: Callable[[], dict[str, Any]], max_retries: int = 0,
     fallback_fn: Callable[[int, str], bool] | None = None, error_prefix: str = "LLM",
-    provider: str = "",
+    provider: str = "", wall_timeout_s: float | None = None, model: str = "",
 ) -> tuple[str, str, dict[str, Any], float]:
     is_anth = _cr.resolve_llm_provider(provider) == "anthropic"
     t0, total_attempts, attempt, resp = time.perf_counter(), max(0, max_retries) + 1, 0, None
+    deadline = (t0 + float(wall_timeout_s)) if (wall_timeout_s is not None and float(wall_timeout_s) > 0) else None
+    phase = str(error_prefix or "structured_llm").strip().lower()
+
+    def _remaining() -> float | None:
+        return (deadline - time.monotonic()) if deadline is not None else None
+
+    def _err(message: str, *, code: str, retryable: bool, cause: str = "") -> StructuredLLMError:
+        return StructuredLLMError(
+            message, error_code=code, phase=phase, retryable=retryable, attempts=attempt + 1,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0, cause=cause, provider=provider, model=model,
+        )
+
     while attempt < total_attempts:
+        rem = _remaining()
+        if rem is not None and rem <= 0.0:
+            raise _err(f"{error_prefix} LLM wall-time watchdog expired after {wall_timeout_s:.1f}s", code="LLM_TIMEOUT", retryable=True, cause="wall_timeout")
         try:
-            resp = await client.post(endpoint, headers=headers_fn(), json=payload_fn())
-        except Exception as exc:
-            if is_transient_httpx_exc(exc) and attempt + 1 < total_attempts:
-                await asyncio.sleep(0.35 * (attempt + 1))
+            post = client.post(endpoint, headers=headers_fn(), json=payload_fn())
+            resp = await (asyncio.wait_for(post, timeout=rem) if rem is not None else post)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            exhausted = deadline is not None and (_remaining() or 0.0) <= 0.05
+            if attempt + 1 < total_attempts and not exhausted:
+                wait_s = 0.35 * (attempt + 1)
+                if (left := _remaining()) is not None:
+                    wait_s = min(wait_s, max(0.0, left))
+                await asyncio.sleep(max(0.0, wait_s))
                 attempt += 1
                 continue
+            raise _err(
+                f"{error_prefix} LLM request timed out ({type(exc).__name__})", code="LLM_TIMEOUT",
+                retryable=True, cause=type(exc).__name__,
+            ) from exc
+        except Exception as exc:
+            if is_transient_httpx_exc(exc):
+                exhausted = deadline is not None and (_remaining() or 0.0) <= 0.05
+                if attempt + 1 < total_attempts and not exhausted:
+                    wait_s = 0.35 * (attempt + 1)
+                    if (left := _remaining()) is not None:
+                        wait_s = min(wait_s, max(0.0, left))
+                    await asyncio.sleep(max(0.0, wait_s))
+                    attempt += 1
+                    continue
+                raise _err(
+                    f"{error_prefix} LLM transport error ({type(exc).__name__}: {str(exc)[:160]})",
+                    code="LLM_TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "LLM_TRANSPORT_ERROR",
+                    retryable=True, cause=type(exc).__name__,
+                ) from exc
             raise
-        if is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts:
-            await asyncio.sleep(0.35 * (attempt + 1))
+        if is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and not (deadline is not None and (_remaining() or 0.0) <= 0.05):
+            wait_s = 0.35 * (attempt + 1)
+            if (left := _remaining()) is not None:
+                wait_s = min(wait_s, max(0.0, left))
+            await asyncio.sleep(max(0.0, wait_s))
             attempt += 1
             continue
         if resp.status_code >= 400 and fallback_fn is not None and fallback_fn(resp.status_code, resp.text[:300]):
+            if deadline is not None and (_remaining() or 0.0) <= 0.0:
+                raise _err(f"{error_prefix} LLM wall-time watchdog expired during fallback", code="LLM_TIMEOUT", retryable=True, cause="wall_timeout")
             continue
         break
     assert resp is not None
     if resp.status_code >= 400:
-        raise RuntimeError(f"{error_prefix} LLM HTTP {resp.status_code}: {resp.text[:300]}")
+        body = resp.text[:300]
+        raise _err(
+            f"{error_prefix} LLM HTTP {resp.status_code}: {body}",
+            code=f"LLM_HTTP_{resp.status_code}", retryable=is_transient_http_status(resp.status_code), cause=body[:160],
+        )
     extractor = _anth.extract_anthropic_reply if is_anth else extract_chat_completion_reply
     return *extractor(resp.json()), (time.perf_counter() - t0) * 1000.0
 
@@ -304,6 +383,7 @@ async def call_structured_json_with_repair[T](
     provider: str = "", english_feedback: bool = False,
     fallback_fn: Callable[[int, str], bool] | None = None,
     on_attempt: Callable[[StructuredAttemptEvent], Awaitable[None] | None] | None = None,
+    http_transient_retries: int = 2, wall_timeout_s: float | None = None,
 ) -> StructuredLLMResult[T]:
     eff_provider = _cr.resolve_llm_provider(provider)
     resolved_base = _cr.normalize_llm_base_url(base_url, eff_provider)
@@ -369,12 +449,20 @@ async def call_structured_json_with_repair[T](
             "response_format": {"type": "json_object"}, **rf,
         }
 
+    eff_wall_timeout = wall_timeout_s if wall_timeout_s is not None else max(15.0, min(90.0, float(timeout_s) * 1.5))
+
     async def _invoke(attempt_messages: list[dict[str, Any]], attempt: int) -> tuple[str, str, dict[str, Any]]:
-        raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
-            http, endpoint, headers_fn=lambda: headers,
-            payload_fn=lambda: _build_payload(attempt_messages, attempt),
-            max_retries=0, fallback_fn=_eff_fallback, error_prefix=error_prefix, provider=eff_provider,
-        )
+        try:
+            raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
+                http, endpoint, headers_fn=lambda: headers,
+                payload_fn=lambda: _build_payload(attempt_messages, attempt),
+                max_retries=max(0, int(http_transient_retries)), fallback_fn=_eff_fallback,
+                error_prefix=error_prefix, provider=eff_provider, wall_timeout_s=eff_wall_timeout, model=active_model,
+            )
+        except StructuredLLMError as exc:
+            if not exc.phase or exc.phase == "structured_llm":
+                exc.phase = str(error_prefix or "structured_llm").strip().lower()
+            raise
         from .token_tracker import record_active_usage
 
         record_active_usage(usage)
@@ -398,7 +486,8 @@ async def call_structured_model[ModelT: BaseModel](model_cls: type[ModelT], **kw
 
 __all__ = [
     "DEFAULT_BATCH_MAX_REPAIR_ROUNDS", "DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS", "REPAIR_SCHEDULE",
-    "StructuredAttemptEvent", "StructuredLLMResult", "attempt_reasoning_config", "build_reasoning_payload_fields",
+    "StructuredAttemptEvent", "StructuredLLMError", "StructuredLLMResult",
+    "attempt_reasoning_config", "build_reasoning_payload_fields",
     "build_repair_feedback", "call_structured_json_with_repair", "call_structured_model",
     "extract_chat_completion_reply", "extract_json_object", "format_json_error", "format_pydantic_error",
     "is_deepseek_model", "is_openai_reasoning_model",

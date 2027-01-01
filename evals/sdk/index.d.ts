@@ -233,6 +233,7 @@ export interface RunCliTaskOptions {
   timeoutSec?: number;
   coreUrl?: string;
   dataDir?: string;
+  caCertPath?: string | null;
   env?: Record<string, string | undefined>;
   signal?: AbortSignal;
 }
@@ -260,9 +261,15 @@ export interface TelemetryArtifacts {
 }
 export interface Telemetry {
   runId: string | null;
+  runIds: string[];
+  runCount: number;
+  runs: Array<Record<string, unknown>>;
   runDir: string | null;
   sessionId: string | null;
   sessionAvailable: boolean;
+  viewport?: Record<string, unknown>;
+  viewportFocus?: Record<string, unknown>;
+  viewportFocusVerified?: boolean;
   piInputTokens: number;
   piOutputTokens: number;
   piEffectiveTokens: number;
@@ -367,6 +374,9 @@ export interface TaskScoreRecord {
   toolStats: TaskToolStats;
   health: {
     total: number;
+    rawTotal?: number;
+    redLinePenalty?: number;
+    gradeCap?: HealthGrade | null;
     grade: HealthGrade;
     dimensions: HealthDimensions;
     weights: typeof HEALTH_WEIGHTS;
@@ -386,6 +396,7 @@ export const HEALTH_WEIGHTS: {
   readonly toolDiscipline: 25;
   readonly efficiency: 15;
 };
+export const RED_LINE_PENALTY: number;
 export const RED_LINE_FLAGS: Record<RedLineFlag, RedLineFlag>;
 export function gradeFor(score: number): HealthGrade;
 export function scoreTaskRun(input: {
@@ -489,6 +500,7 @@ export interface RunSuiteOptions {
   includeMutations?: boolean;
   outDir: string;
   resume?: boolean;
+  retryFailed?: boolean;
   dryRun?: boolean;
   coreUrl?: string;
   dataDir?: string;

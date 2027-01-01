@@ -16,6 +16,7 @@ import {
   type GenerationId,
   type PluginId,
   type RunCard,
+  type ToolCallResponse,
   type ToolkitSpec,
   type ToolSpec,
 } from "@anyscreendive/protocol";
@@ -25,6 +26,7 @@ import type { DeviceDriverPort } from "../plugins/types.ts";
 import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceTool } from "./device-host-tools.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
+import { deriveVerificationState } from "../skydive/live-reducer.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { executeRenderUiParams, type AgUiSurface } from "./pure-agui.ts";
 import {
@@ -35,6 +37,7 @@ import {
   type AskUserRuntimeState,
 } from "./pure-ask-user.ts";
 import { formatBridgedToolResultContent, formatSkydiveResultSummary, truncateForTextBlock } from "./pure-output-trim.ts";
+import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "./pure-write-action.ts";
 
 export interface HostToolDefinition {
   readonly name: string;
@@ -90,7 +93,7 @@ export interface HostToolsContext {
   readonly emitSurface: (surface: AgUiSurface, mode: "upsert" | "remove") => void;
   readonly hasActiveRunCard?: () => boolean;
   readonly onRunCard?: (toolCallId: string, runCard: RunCard) => void;
-  readonly onWriteActionLatched?: () => void;
+  readonly onWriteActionLatched?: (toolName?: string) => void;
   readonly getGeneration?: () => GenerationId | undefined;
 }
 
@@ -291,14 +294,29 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           });
         },
       );
-      if (result.hasWriteAction) ctx.onWriteActionLatched?.();
+      if (result.hasWriteAction) {
+        const attempted = result.card?.attemptedWriteTools?.length
+          ? result.card.attemptedWriteTools
+          : result.attemptedWriteTools ?? [];
+        if (attempted.length) {
+          for (const toolName of attempted) ctx.onWriteActionLatched?.(toolName);
+        } else {
+          ctx.onWriteActionLatched?.();
+        }
+      }
       ctx.onRunCard?.(callId, result.card);
       const stages = result.card?.stages
         .filter((st) => !st.isSuperseded)
         .map((st) => {
         const verdict =
           st.auditVerdict ?? (st.auditPassed === true ? "pass" : st.auditPassed === false ? "fail" : st.stageStatus ?? null);
+        const verificationState = st.verificationState ?? deriveVerificationState(st);
         const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
+        const observed = st.auditObserved ?? st.keyPoints?.find((kp) => kp.observed)?.observed ?? null;
+        const evidenceFrame = st.frameRelativePath ?? st.framePaths?.at(-1) ?? null;
+        const frames = st.framePaths?.length
+          ? Object.fromEntries(st.framePaths.slice(0, 16).map((p, i) => [`F${i + 1}`, p]))
+          : undefined;
         const assertions = st.keyPoints?.length
           ? st.keyPoints.map((kp) => ({
               point: kp.point,
@@ -306,14 +324,20 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
               ...(kp.verdict ? { verdict: kp.verdict } : {}),
               ...(kp.inconclusive ? { inconclusive: true } : {}),
               ...(kp.observed || kp.evidence ? { evidence: slicePrefixSafe(kp.observed || kp.evidence, 220) } : {}),
+              ...(kp.observed ? { observed: slicePrefixSafe(kp.observed, 600) } : {}),
+              ...(kp.framePath ? { framePath: kp.framePath } : {}),
             }))
           : undefined;
         return {
           stageIndex: st.index,
           name: slicePrefixSafe(st.act, 140),
           status: st.stageStatus ?? (st.execDone ? "done" : "pending"),
+          verificationState,
           ...(verdict ? { outcome: verdict } : {}),
-          ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, 220) } : {}),
+          ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, 400) } : {}),
+          ...(observed ? { observed: slicePrefixSafe(observed, 800) } : {}),
+          ...(evidenceFrame ? { evidenceFrame } : {}),
+          ...(frames ? { frames } : {}),
           ...(assertions ? { assertions } : {}),
         };
       });
@@ -322,6 +346,9 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
             key: entry.key,
             value: entry.value,
             stageIndex: entry.stageIndex,
+            ...(entry.framePath ? { framePath: entry.framePath } : {}),
+            ...(entry.source ? { source: entry.source } : {}),
+            ...(entry.verified !== undefined ? { verified: entry.verified } : {}),
           }))
         : undefined;
       const failedStages = stages?.filter((stage) =>
@@ -332,8 +359,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         .map((st) => ({
           stageIndex: st.index,
           name: slicePrefixSafe(st.act, 80),
+          verificationState: st.verificationState ?? deriveVerificationState(st),
           ...(st.auditVerdict ? { outcome: st.auditVerdict } : {}),
-          ...(st.framePaths?.length ? { framePaths: st.framePaths.slice(0, 3) } : {}),
+          ...(st.frameRelativePath ? { framePath: st.frameRelativePath } : {}),
+          ...(st.framePaths?.length ? { framePaths: st.framePaths.slice(-3) } : {}),
         }));
       const forensics = result.forensics?.slice(0, 3).map((item) => ({
         stageIndex: item.stageIndex,
@@ -346,17 +375,27 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         http_errors: item.httpErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
         console_errors: item.consoleErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
       }));
+      const failureKind = result.card?.failureKind ?? result.failureKind ?? null;
+      const attemptedWriteTools = result.card?.attemptedWriteTools?.length
+        ? result.card.attemptedWriteTools
+        : result.attemptedWriteTools?.length
+          ? [...result.attemptedWriteTools]
+          : undefined;
+      const totalWallSec = result.card?.totalWallSec ?? result.totalWallSec ?? null;
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
         runId: result.runId,
         status: result.status,
         outcome: result.outcome,
+        ...(failureKind ? { failureKind } : {}),
         inconclusiveCount: result.inconclusiveCount,
         hasWriteAction: result.hasWriteAction,
+        ...(attemptedWriteTools ? { attemptedWriteTools } : {}),
         stagesPassed: result.stagesPassed,
         totalStages: result.totalStages,
         wallSec: result.wallSec,
+        ...(totalWallSec !== null ? { totalWallSec } : {}),
         runDirectoryPath: result.runDirectoryPath,
         hasVideo: result.hasVideo,
         error: result.error,
@@ -371,7 +410,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         runId: result.runId,
         status: result.status,
         outcome: result.outcome,
+        ...(failureKind ? { failureKind } : {}),
         hasWriteAction: result.hasWriteAction,
+        ...(attemptedWriteTools ? { attemptedWriteTools } : {}),
+        ...(totalWallSec !== null ? { totalWallSec } : {}),
         runCard: result.card,
       });
     },
@@ -514,8 +556,9 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
 }
 
 /**
- * Bridges OSP v1 plugin toolkits into Pi tools preserving per-tool `timeoutMs`, `readOnly`, and `idempotent`.
- * Any invocation of a tool where `readOnly !== true` triggers `onWriteActionLatched`.
+ * Bridges OSP v1 plugin toolkits into Pi tools preserving per-tool `timeoutMs`, `readOnly`,
+ * `idempotent`, and `writeAction` semantics. Write actions latch only after actual execution
+ * (success or unknown outcome), never on pre-dispatch validation/dispatch failure.
  */
 export function createBridgedOspPluginTools(
   toolkits: readonly ToolkitSpec[],
@@ -585,6 +628,7 @@ function buildSingleBridgedTool(
   const safeName = `osp_${toolkitId}_${spec.name}`.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 64);
   const readOnly = spec.readOnly === true;
   const idempotent = spec.idempotent === true;
+  const writeAction = resolveToolWriteAction(spec);
   const rawTimeoutMs = spec.timeoutMs ?? OSP_TIMEOUTS_MS.TOOL_DEFAULT;
   const timeoutMs = Math.min(
     OSP_TIMEOUTS_MS.TOOL_MAX,
@@ -598,7 +642,6 @@ function buildSingleBridgedTool(
     description: `${spec.description}${metaSuffix}`,
     parameters: normalizeToolParametersSchema(spec.params),
     execute: async (callId, params, signal, onUpdate) => {
-      if (!readOnly) ctx.onWriteActionLatched?.();
       const rawGen = ctx.getGeneration?.();
       const gen = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
       const req = {
@@ -618,21 +661,28 @@ function buildSingleBridgedTool(
             });
           }
         : undefined;
-      const response = onProgress
-        ? await ctx.port.callTool(ctx.deviceId, toolkitId, spec.name, req, {
-            signal,
-            timeoutMs,
-            onProgress,
-          })
-        : await ctx.toolDispatcher.dispatch({
-            port: ctx.port,
-            deviceId: ctx.deviceId,
-            toolkitId,
-            toolName: spec.name,
-            spec: { timeoutMs, readOnly, idempotent },
-            req,
-            signal,
-          });
+      let response: ToolCallResponse;
+      try {
+        response = onProgress
+          ? await ctx.port.callTool(ctx.deviceId, toolkitId, spec.name, req, {
+              signal,
+              timeoutMs,
+              onProgress,
+            })
+          : await ctx.toolDispatcher.dispatch({
+              port: ctx.port,
+              deviceId: ctx.deviceId,
+              toolkitId,
+              toolName: spec.name,
+              spec: { timeoutMs, readOnly, idempotent },
+              req,
+              signal,
+            });
+      } catch (err) {
+        if (writeAction && isOutcomeUnknownError(err)) ctx.onWriteActionLatched?.(spec.name);
+        throw err;
+      }
+      if (writeAction && didToolWriteAction(response)) ctx.onWriteActionLatched?.(spec.name);
       return formatBridgedToolResultContent(response, {
         toolkitId,
         toolName: spec.name,

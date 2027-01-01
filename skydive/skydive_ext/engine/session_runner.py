@@ -65,7 +65,7 @@ class SessionCoordinator(SessionStageMixin):
         on_close_callbacks: list[Any] | None = None, replan_fn: Any | None = None, raw_goal: str | None = None,
         default_meta: SplitMeta | None = None, split_fn: Callable[..., Awaitable[SplitPlan]] | None = None,
         split_kwargs: dict[str, Any] | None = None, startup_capture: StartupCaptureHandle | None = None,
-        stop_event: asyncio.Event | None = None,
+        stop_event: asyncio.Event | None = None, token_tracker: Any | None = None,
     ) -> None:
         self._plan_input, self.device, self.cfg = plan, device, cfg
         self._registry, self._toolkit, self._provided_llm = registry, toolkit, llm
@@ -74,6 +74,9 @@ class SessionCoordinator(SessionStageMixin):
         self._raw_goal, self._default_meta = raw_goal, default_meta
         self._split_fn, self._split_kwargs, self._startup_capture = split_fn, split_kwargs, startup_capture
         self._stop_event = stop_event
+        self._provided_token_tracker = token_tracker
+        self._run_started_mono = time.monotonic()
+        self._early_prompts: list[tuple[str, str]] = []
         self._recording_finalized = False
         self.run_id = cfg.run_id or f"{cfg.case_name}_{uuid.uuid4().hex[:8]}"
         self.started_at_ms, self.run_dir = _sh._now_ms(), Path(cfg.runs_dir) / self.run_id
@@ -269,6 +272,7 @@ class SessionCoordinator(SessionStageMixin):
                 "platform": self.device.platform, "package_name": self.cfg.target_package, "app_mode": self.cfg.app_mode,
                 "slot_id": self.cfg.slot_id, "chunk_steps": self.cfg.chunk_steps, "stateful_kv": self.cfg.stateful_kv,
                 **({"thinking_level": self.cfg.thinking_level} if self.cfg.thinking_level else {}),
+                **({"on_prompt": lambda name, content: self._early_prompts.append((name, content))} if self._split_fn is None else {}),
                 **(self._split_kwargs or {}),
             }
             self.plan = await (self._split_fn or split_case_intent)(goal_txt, **skw)
@@ -312,6 +316,9 @@ class SessionCoordinator(SessionStageMixin):
                 stream_to_stderr=stream_stderr, stream_prefix=cfg.case_name,
             )
         )
+        for pname, pcontent in self._early_prompts:
+            _sh._safe_call(self.active_reporter, "record_prompt", pname, pcontent)
+        self._early_prompts.clear()
         ext_llm = (
             invoke_flexible(
                 ext.llm_client_factory,
@@ -568,6 +575,7 @@ class SessionCoordinator(SessionStageMixin):
             rkw.update({
                 "platform": self.device.platform, "package_name": self.cfg.target_package,
                 "app_mode": self.cfg.app_mode, "on_progress": _on_prog,
+                "on_prompt": lambda name, content: _sh._safe_call(self.active_reporter, "record_prompt", name, content),
             })
             if self.cfg.thinking_level:
                 rkw["thinking_level"] = self.cfg.thinking_level
@@ -731,7 +739,7 @@ class SessionCoordinator(SessionStageMixin):
         _rh.install_upstream_guards()
         from .token_tracker import ACTIVE_TOKEN_TRACKER, TokenUsageAccumulator
 
-        token_tracker = TokenUsageAccumulator()
+        token_tracker = self._provided_token_tracker or TokenUsageAccumulator()
         token_ctx = ACTIVE_TOKEN_TRACKER.set(token_tracker)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -763,6 +771,16 @@ class SessionCoordinator(SessionStageMixin):
                 await self._run_stages(startup_peaks)
             if self.executor is not None and getattr(self.executor, "has_write_action", False):
                 self.run_has_write_action = True
+            write_tools: list[str] = []
+            for src in (self.executor, self.active_tk, self._toolkit):
+                if src is None:
+                    continue
+                if getattr(src, "has_write_action", False):
+                    self.run_has_write_action = True
+                for name in getattr(src, "attempted_write_tools", ()) or ():
+                    clean = str(name).strip()
+                    if clean and clean not in write_tools:
+                        write_tools.append(clean)
             pending_audits = list(getattr(self.active_auditor, "pending_stage_indices", []) or [])
             await self._emit_progress_hook("audit_drain", verb="audit", pending_stages=pending_audits)
             self._attach_audits(await self.active_auditor.drain())
@@ -819,7 +837,19 @@ class SessionCoordinator(SessionStageMixin):
             for i, out in enumerate(self.stage_outcomes):
                 if out.stage_index not in self.superseded_stage_indices and out.status not in ("pass", "skipped") and not out.forensics_path:
                     self.stage_outcomes[i] = await self._with_forensics(out)
-            self.stage_outcomes = [_sh._redact_report_model(o) for o in self.stage_outcomes]
+            finalized_outcomes: list[_rs.StageOutcome] = []
+            for out in self.stage_outcomes:
+                upd: dict[str, Any] = {}
+                if out.stage_index not in self.superseded_stage_indices and out.status != "skipped":
+                    upd["verification_state"] = _vd.resolve_verification_state(
+                        out.audit.verdict if out.audit is not None else None,
+                        audit_ok=out.audit.ok if out.audit is not None else None,
+                        has_audit=out.audit is not None,
+                    )
+                    if out.audit is not None and isinstance(out.audit.meta, dict) and out.audit.meta.get("observed"):
+                        upd["audit_observed"] = str(out.audit.meta["observed"])
+                finalized_outcomes.append(out.model_copy(update=upd) if upd else out)
+            self.stage_outcomes = [_sh._redact_report_model(o) for o in finalized_outcomes]
             for out in self.stage_outcomes:
                 _sh._emit_to_reporter(self.active_reporter, out)
             active_done, expected = _rp.compute_active_stage_totals(self.stage_outcomes, self.pending_steps)
@@ -834,11 +864,26 @@ class SessionCoordinator(SessionStageMixin):
             )
             run_ok = run_outcome == "pass"
             await _sh._refresh_osp_web_forensics(self.device)
+            failure_kind = _vd.resolve_failure_kind(
+                outcome=run_outcome, fatal_error=self.fatal_error or "",
+                stages=[o.model_dump() for o in self.stage_outcomes],
+            )
+            total_wall = (
+                float(self.active_reporter.total_wall_sec())
+                if callable(getattr(self.active_reporter, "total_wall_sec", None))
+                else round(time.monotonic() - self._run_started_mono, 3)
+            )
             meta = {
                 **self.base_run_meta,
                 **({"fatal_error": self.fatal_error} if self.fatal_error else {}),
                 **({"setup_forensics": self.setup_forensics} if self.setup_forensics else {}),
                 **({"replan_count": self.replan_count} if self.replan_count > 0 else {}),
+                "total_wall_sec": total_wall,
+                "planned_stage_count": expected,
+                "pending_stage_count": len(self.pending_steps),
+                "superseded_stage_count": len(self.superseded_stage_indices),
+                **({"failure_kind": failure_kind} if failure_kind else {}),
+                **({"attempted_write_tools": write_tools} if write_tools else {}),
                 **({"token_usage": token_tracker.to_dict(), "total_tokens": token_tracker.total_tokens} if token_tracker.has_usage else {}),
             }
             if self.device.platform == "web":
@@ -856,8 +901,9 @@ class SessionCoordinator(SessionStageMixin):
             summary = _rs.RunSummary(
                 run_id=self.run_id, case_name=self.cfg.case_name, platform=self.device.platform, serial=self.device.serial,
                 ok=run_ok, passed=run_ok, outcome=run_outcome, passed_stages=passed, failed_stages=failed,
-                impossible_stages=impossible, inconclusive_count=impossible, total_stages=expected,
+                impossible_stages=impossible, inconclusive_count=impossible, total_stages=active_done,
                 total_steps=self.total_steps_count, wall_ms=round((time.monotonic() - (self.post_login_t0 or time.monotonic())) * 1000.0, 1),
+                total_wall_sec=total_wall, failure_kind=failure_kind, attempted_write_tools=write_tools,
                 recording_path=self.recording_path, stages=self.stage_outcomes, started_at_ms=self.started_at_ms,
                 finished_at_ms=_sh._now_ms(), has_write_action=self.run_has_write_action, cross_stage_ledger=ledger_list, meta=meta,
             )

@@ -81,6 +81,10 @@ def build_mobile_system_prompt(
         if platform in _DESKTOP_PLATFORMS
         else '- Text input vs custom on-screen keypads: `type "text"` sends text through the OS input method to a focused text field (tap the field first if unfocused). Custom on-screen keypads drawn inside the app ignore OS `type` input — tap their keys directly.'
     )
+    key_rule = (
+        "- Standard keys via `press <key>`: arrow_up, arrow_down, arrow_left, arrow_right, tab, home, end, "
+        "page_up, page_down, enter, escape, backspace, delete, select_all, copy, paste, cut, back."
+    )
     prompt = (
         f"You are a fast, precise {os_label} UI executor.\n"
         'Your ONLY job is to perform the requested operational step on the screen and stop with `done "ok"` as soon as the target screen or action visibly completes.\n\n'
@@ -89,6 +93,7 @@ def build_mobile_system_prompt(
         "- Operate in a strict 1-action-per-step closed loop: emit ONE action line and stop so you see the updated screenshot and red crosshair after EVERY action. Verify each tap with the red crosshair; if a click lands on the wrong target, compute the offset and adjust immediately instead of repeating the same coordinate.\n"
         "- Act directly on visible in-page controls; for horizontal tab bars, click the visible or partially clipped tab directly instead of full-screen `swipe left` or `swipe right`.\n"
         f"{input_rule}\n"
+        f"{key_rule}\n"
         f"- {readiness}\n"
         "- Do not output markdown fences, explanations, XML tags, or extra prose.\n"
         f"{url_block}{tool_block}\nTwo modes signaled by the final user message tag:\n"

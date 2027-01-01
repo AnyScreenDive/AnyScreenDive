@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-DEFAULT_BASE_URL = "http://127.0.0.1:7780/admin"
+DEFAULT_BASE_URL = "http://localhost:7780/admin"
 VALID_STATUSES = {
     "SUCCESS",
     "NOT_FOUND_ERROR",

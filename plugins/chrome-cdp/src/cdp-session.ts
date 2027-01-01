@@ -19,6 +19,7 @@ import {
   pickInitialPageTarget,
   probePopupVisible,
   runCdpCaptureScreenshot,
+  runCdpGetPageText,
   stopPageLoadingSafe,
   upsertTab,
   type ChromeTabInfo,
@@ -43,7 +44,7 @@ import {
   type StreamEventCallbacks,
 } from "./cdp-stream-ops.ts";
 import { type CdpCookieInput } from "./cookie-import.ts";
-import { type LocatedElement } from "./dom-helpers.ts";
+import { type LocatedElement, type PageTextResult } from "./dom-helpers.ts";
 import { clampViewportSize, computeScreencastSize, type LocateCoordSpace } from "./input-map.ts";
 import { matchesViewportAspect } from "./jpeg-size.ts";
 import { applyStorageSeed, type StorageSeedOriginInput } from "./storage-seed.ts";
@@ -167,7 +168,7 @@ export class ChromeCdpSession {
     this.beforeInitialNavigate = opts.beforeInitialNavigate;
     this.readRuntime = opts.readRuntime;
     this.writeRuntime = opts.writeRuntime;
-    this.currentUrl = opts.record.lastURL || "about:blank";
+    this.currentUrl = "about:blank";
     this.viewportWidth = opts.record.viewportWidth;
     this.viewportHeight = opts.record.viewportHeight;
     this.deviceScaleFactor = this.backend === "selkies" ? 1 : opts.record.deviceScaleFactor === 1 ? 1 : 2;
@@ -322,9 +323,6 @@ export class ChromeCdpSession {
     }
     if (this.abortController.signal.aborted || this.state.phase !== "attached") return;
     if (this.beforeInitialNavigate) await this.beforeInitialNavigate(this.state.client).catch((e) => this.logger.warn(String(e)));
-    if (this.record.lastURL && this.record.lastURL !== "about:blank" && this.currentUrl === "about:blank") {
-      await this.navigate(this.record.lastURL, false).catch((err) => this.logger.warn(String(err)));
-    }
   }
 
   private async attachToTarget(
@@ -883,6 +881,13 @@ export class ChromeCdpSession {
     return locateSessionElements({ client: attached.client, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight, frameWidth: this.frameWidth, frameHeight: this.frameHeight, ...opts });
   }
 
+  async getPageText(opts: { selector?: string; offset: number; maxChars: number }): Promise<PageTextResult> {
+    await this.ensureStarted();
+    const attached = this.getAttached();
+    if (!attached) throw new Error("CDP client unavailable");
+    return runCdpGetPageText(attached.client, opts);
+  }
+
   async diagnosePageHealth(sinceMs?: number): Promise<Record<string, unknown>> {
     await this.ensureStarted();
     const attached = this.getAttached();
@@ -894,8 +899,8 @@ export class ChromeCdpSession {
   }
 
   async setHttpMocks(rules: readonly HttpMockRuleInput[], replace = true) {
-    await this.ensureStarted();
     this.network.setMocks(normalizeMockRules(rules), replace);
+    await this.ensureStarted();
     await this.syncFetchInterception();
     return this.network.getMockSummary();
   }
@@ -929,7 +934,12 @@ export class ChromeCdpSession {
     if (!attached) throw new Error("CDP client unavailable");
     return importSessionCookies(attached.client, cookies);
   }
-  async setHeaders(g: Record<string, string>, r: readonly HeaderRule[]) { await this.ensureStarted(); this.network.setHeaders(g, r); await this.syncFetchInterception(); return { fetchPatterns: this.network.getFetchPatterns().length }; }
+  async setHeaders(g: Record<string, string>, r: readonly HeaderRule[]) {
+    this.network.setHeaders(g, r);
+    await this.ensureStarted();
+    await this.syncFetchInterception();
+    return { fetchPatterns: this.network.getFetchPatterns().length };
+  }
   private async terminateProcess(procHandle: ChromeProcess, timeoutMs: number): Promise<void> {
     if (procHandle.proc && isChildAlive(procHandle.proc, process.platform)) await terminateChildTreeAsync(procHandle.proc, process.platform, timeoutMs);
     else if (!procHandle.proc && procHandle.pid > 1) try { process.kill(procHandle.pid, "SIGTERM"); } catch {}

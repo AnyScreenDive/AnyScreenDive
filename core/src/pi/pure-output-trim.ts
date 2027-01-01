@@ -5,7 +5,7 @@ export const MAX_TOOL_DATA_BYTES = 16_384;
 export const MAX_SKYDIVE_SUMMARY_BYTES = 4000;
 const MAX_LEDGER_SUMMARY_ENTRIES = 16;
 export const SKYDIVE_SUMMARY_NOTE =
-  "All stage verdicts, observed evidence, and cross-stage ledger entries are included above and shown in the RunCard. Do NOT run bash (ls/cat/find/python) on runDirectoryPath or digest.txt; if an extra frame is ever needed on a failed/inconclusive stage, use the read tool directly.";
+  "All stage verdicts, verification states, observed evidence, evidence frames (F# -> path), and cross-stage ledger entries are included above and shown in the RunCard. Do NOT run bash (ls/cat/find/python) on runDirectoryPath or digest.txt; use read directly for any extra frame.";
 export const DEFAULT_TRIM_HEAD_LINES = 30;
 export const DEFAULT_TRIM_TAIL_LINES = 30;
 const MAX_LIVE_TAIL_LINES = 3;
@@ -483,14 +483,30 @@ export function formatSkydiveResultSummary(
     hasWriteAction: Boolean(boundedPayload.hasWriteAction),
     inconclusiveCount: boundedPayload.inconclusiveCount ?? 0,
     wallSec: boundedPayload.wallSec ?? 0,
+    ...(boundedPayload.totalWallSec !== undefined && boundedPayload.totalWallSec !== null
+      ? { totalWallSec: boundedPayload.totalWallSec }
+      : {}),
     runDirectoryPath: boundedPayload.runDirectoryPath,
     ...(boundedPayload.hasVideo !== undefined ? { hasVideo: Boolean(boundedPayload.hasVideo) } : {}),
     ...(boundedPayload.errorCode ? { errorCode: boundedPayload.errorCode } : {}),
+    ...(typeof boundedPayload.failureKind === "string" && boundedPayload.failureKind
+      ? { failureKind: boundedPayload.failureKind }
+      : {}),
+    ...(Array.isArray(boundedPayload.attemptedWriteTools) && boundedPayload.attemptedWriteTools.length > 0
+      ? { attemptedWriteTools: boundedPayload.attemptedWriteTools }
+      : {}),
     ...(typeof boundedPayload.error === "string" ? { error: cap(boundedPayload.error, 400, "error") } : {}),
     ...(workingStages?.length ? { stages: workingStages } : {}),
     ...(Array.isArray(boundedPayload.failedStages) && boundedPayload.failedStages.length > 0 ? { failedStages: boundedPayload.failedStages.map((raw) => {
       const stage = asRec(raw);
-      return { stageIndex: stage?.stageIndex, outcome: stage?.outcome, name: cap(stage?.name, 60, "stage.name") };
+      return {
+        stageIndex: stage?.stageIndex,
+        outcome: stage?.outcome,
+        name: cap(stage?.name, 60, "stage.name"),
+        ...(typeof stage?.verificationState === "string" ? { verificationState: stage.verificationState } : {}),
+        ...(typeof stage?.evidenceFrame === "string" ? { evidenceFrame: stage.evidenceFrame } : {}),
+        ...(typeof stage?.observed === "string" ? { observed: cap(stage.observed, 240, "stage.observed") } : {}),
+      };
     }) } : {}),
     ...(Array.isArray(boundedPayload.reviewStages) && boundedPayload.reviewStages.length > 0 ? { reviewStages: boundedPayload.reviewStages.slice(0, 4) } : {}),
     ...(Array.isArray(boundedPayload.forensics) && boundedPayload.forensics.length > 0 ? { forensics: boundedPayload.forensics } : {}),

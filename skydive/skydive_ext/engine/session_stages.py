@@ -13,7 +13,7 @@ from skydive_agent.types import ActionCommand, EngineEvent, ScreenFrame
 from skydive_ext.devices import settle as _st
 from skydive_ext.devices.protocol import DeviceFrame
 from skydive_ext.report import schema as _rs
-from skydive_ext.tools.protocol import ToolResult
+from skydive_ext.tools.protocol import ToolResult, validate_tool_args
 
 from . import credentials as _cr
 from . import replan_policy as _rp
@@ -49,19 +49,23 @@ class SessionStageMixin:
         self: Any, *, toolkit: str, tool_name: str, args: dict[str, Any], result: ToolResult, elapsed_ms: float
     ) -> None:
         self.forensics.notify_stage_mutation()
-        if result.ok and hasattr(self.active_auditor, "ledger"):
+        auditor = getattr(self, "active_auditor", None)
+        if result.ok and auditor is not None and hasattr(auditor, "ledger"):
             _sh._safe_call(
-                self.active_auditor.ledger, "record_tool_output", tool_name, result.data, stage_index=self.current_stage_idx
+                auditor.ledger, "record_tool_output", tool_name, result.data, stage_index=self.current_stage_idx
             )
+        stage_idx = int(getattr(self, "current_stage_idx", 0) or 0)
         ev = _rs.ToolEvent(
-            run_id=self.run_id, stage_index=self.current_stage_idx, ts_ms=_sh._now_ms(), elapsed_ms=round(elapsed_ms, 1),
+            run_id=str(getattr(self, "run_id", "run")), stage_index=stage_idx, ts_ms=_sh._now_ms(), elapsed_ms=round(elapsed_ms, 1),
             toolkit=toolkit, tool_name=tool_name, args=_cr.mask_secret_args(args), ok=result.ok, fatal=result.fatal,
             summary=result.summary, error=result.error or None, data=_cr.mask_secret_args(result.data),
         )
-        _sh._emit_to_reporter(self.active_reporter, ev)
+        _sh._emit_to_reporter(getattr(self, "active_reporter", None), ev)
 
     def _build_execution_context(self: Any, extra_note: str = "") -> str:
         lines = [rb] if (rb := self.recovery.format_context_block()) else []
+        if obs := self.recovery.format_observations_block():
+            lines.append(obs)
         if self.executed_setup_tools:
             lines.append("Executed setup_tools:")
             for it in self.executed_setup_tools:
@@ -97,7 +101,7 @@ class SessionStageMixin:
     def _record_timeline_frame(
         self: Any, frame_obj: ScreenFrame | None, frame_path: str | None, video_time_ms: float | None,
         *, action: str = "", is_peak: bool = False, peak_score: float | None = None,
-        ts: float | None = None, offset_ms: float | None = None,
+        ts: float | None = None, offset_ms: float | None = None, url: str | None = None,
     ) -> bool:
         self._track_stage_url()
         if frame_obj is None:
@@ -107,22 +111,33 @@ class SessionStageMixin:
         if not (jpeg := getattr(ready, "jpeg_bytes", None)):
             return False
         sig = hashlib.sha1(jpeg).hexdigest()
+        page_url = str(url if url is not None else getattr(self.device, "current_url", "") or "").strip()
         if sig in self.stage_seen_sigs:
-            if is_peak:
-                for ex in self.stage_timeline:
-                    if ex.get("_sig") == sig:
-                        ex["is_peak"] = True
-                        if peak_score is not None:
-                            ex["peak_score"] = max(float(ex.get("peak_score") or 0.0), float(peak_score))
-                        break
+            existing = next((ex for ex in self.stage_timeline if ex.get("_sig") == sig), None)
+            if existing is not None and page_url and existing.get("url") != page_url:
+                urls = existing.setdefault("urls", [existing["url"]] if existing.get("url") else [])
+                if page_url not in urls:
+                    urls.append(page_url)
+            if is_peak and existing is not None:
+                existing["is_peak"] = True
+                if peak_score is not None:
+                    existing["peak_score"] = max(float(existing.get("peak_score") or 0.0), float(peak_score))
                 return False
-            if action != "stage_settled" or (self.stage_timeline and self.stage_timeline[-1].get("_sig") == sig):
+            if action == "stage_settled" and existing is not None:
+                if frame_path:
+                    existing["frame_path"] = frame_path
+                existing["action"] = "stage_settled"
+                if video_time_ms is not None:
+                    existing["video_time_ms"] = video_time_ms
                 return False
+            return False
         self.stage_seen_sigs.add(sig)
         entry: dict[str, Any] = {
             "frame": ready, "frame_path": frame_path, "video_time_ms": video_time_ms, "action": action,
             "_sig": sig, "_ts": float(ts) if ts is not None else float(getattr(ready, "ts", 0.0) or time.time()),
         }
+        if page_url:
+            entry["url"] = page_url
         if is_peak:
             entry["is_peak"] = True
         if peak_score is not None:
@@ -161,6 +176,20 @@ class SessionStageMixin:
         if ev.type == "reflection.started":
             await self._emit_progress_hook("reflection_start", verb="reflect")
             return
+        if ev.type == "action.effect":
+            obs = {
+                "step": ev.data.get("step"),
+                "page_changed": bool(ev.data.get("page_changed")),
+                "unchanged_frame_count": int(ev.data.get("unchanged_frame_count") or 0),
+                "actions": list(ev.data.get("actions") or []),
+            }
+            if self.active_reporter is not None and hasattr(self.active_reporter, "emit_ephemeral_event"):
+                with contextlib.suppress(Exception):
+                    self.active_reporter.emit_ephemeral_event({
+                        "event_type": "action_effect", "run_id": self.run_id,
+                        "stage_index": self.current_stage_idx, "ts_ms": _sh._now_ms(), **obs,
+                    })
+            return
         if ev.type not in ("action.result", "reflection.json"):
             return
         if ev.type == "reflection.json":
@@ -180,9 +209,16 @@ class SessionStageMixin:
         if isinstance(u := ev.data.get("usage"), dict) and u:
             meta["usage"] = dict(u)
         elapsed_ms = float(ev.data.get("elapsed_ms") or 0.0)
+        llm_ms, total_ms = 0.0, round(elapsed_ms, 1)
         if ev.type == "action.result":
             if isinstance(ttft := ev.data.get("ttft_ms"), (int, float)):
-                meta["ttft_ms"] = round(float(ttft), 1)
+                llm_ms = round(float(ttft), 1)
+                meta["ttft_ms"] = llm_ms
+            meta["llm_ms"] = llm_ms
+            total_ms = round(elapsed_ms + llm_ms, 1)
+            meta["total_ms"] = total_ms
+            if isinstance(ev_meta := ev.data.get("meta"), dict) and isinstance(ev_meta.get("error_details"), dict):
+                meta["error_details"] = dict(ev_meta["error_details"])
             if fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip():
                 meta["feedback"] = fb[:160]
             res_vid = self._video_offset_ms()
@@ -220,7 +256,8 @@ class SessionStageMixin:
             }
         tick = _rs.TickEvent(
             run_id=self.run_id, stage_index=self.current_stage_idx, tick_index=self.stage_tick_counter,
-            elapsed_ms=elapsed_ms, frame_path=fp, model=self.model, meta=meta, **tk_kw,
+            elapsed_ms=elapsed_ms, llm_ms=llm_ms, total_ms=total_ms,
+            frame_path=fp, model=self.model, meta=meta, **tk_kw,
         )
         _sh._emit_to_reporter(self.active_reporter, tick)
 
@@ -245,23 +282,46 @@ class SessionStageMixin:
                 msg = "skipped (completed by caller)" if tkey in skip_set else f"skipped (not exposed by toolkit: {tname})"
                 self.executed_setup_tools.append({"tool": tname, "args": {}, "ok": True, "skipped_by_caller": True, "summary": msg})
                 continue
-            self.had_mutating_setup = True
             targs = _enrich_tool_args(tname, dict(st_tool.get("args") or {}), self.plan, toolkit=self.active_tk)
             if isinstance(raw_u := targs.get("url"), str) and raw_u in self.plan.meta.urls:
                 targs["url"] = self.plan.meta.urls[raw_u]
+            spec = declared_specs.get(tkey) if declared_specs is not None else None
             await self._emit_progress_hook("tool_start", stage=0, verb="app_tool", raw=tname, summary=tname)
             self.forensics.notify_stage_mutation()
-            tr = await self.executor.call_app_tool(tname, targs)
+            issues = validate_tool_args(spec, targs) if spec is not None else []
+            if issues:
+                tr = ToolResult(
+                    ok=False, summary=f"Invalid {tname} arguments: {'; '.join(issues)}",
+                    error="invalid_arguments", data={"issues": issues, "expected_params": spec.params if spec is not None else {}},
+                )
+                self._on_tool_event(toolkit="validation", tool_name=tname, args=targs, result=tr, elapsed_ms=0.0)
+            else:
+                tr = await self.executor.call_app_tool(tname, targs)
             hook_fatal = False
             if ch is not None and ch.on_setup_tool_result is not None:
                 hook_res = await maybe_await(ch.on_setup_tool_result(self, tname, targs, tr))
                 hook_fatal = bool(hook_res)
+            is_unknown = tr.error == "outcome_unknown" or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown")
+            is_write = bool(spec.is_write_action) if spec is not None else True
+            if is_write and (tr.ok or is_unknown):
+                self.had_mutating_setup = True
             self.executed_setup_tools.append({
                 "tool": tname, "args": _cr.mask_secret_args(targs), "ok": tr.ok,
                 "summary": mask_secrets(tr.summary), "error": mask_secrets(tr.error) if tr.error else None,
             })
-            if not tr.ok and (tr.fatal or tr.error == "outcome_unknown" or hook_fatal):
-                if tr.error == "outcome_unknown" or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown"):
+            if not tr.ok:
+                failure = {
+                    "tool": tname, "args": _cr.mask_secret_args(targs), "error": mask_secrets(tr.error) if tr.error else None,
+                    "summary": mask_secrets(tr.summary), "fatal": bool(tr.fatal or hook_fatal), "outcome_unknown": bool(is_unknown),
+                }
+                self.base_run_meta.setdefault("setup_tool_failures", []).append(failure)
+                await self._emit_progress_hook(
+                    "setup_tool_failed", stage=0, verb="app_tool", raw=tname, summary=failure["summary"],
+                    tool=tname, error=failure["error"] or "", fatal=failure["fatal"], outcome_unknown=is_unknown,
+                )
+                _sh._safe_call(self, "_emit_checkpoint", 0, "setup_tool_failed", data=failure)
+            if not tr.ok and (tr.fatal or is_unknown or hook_fatal):
+                if is_unknown:
                     self.base_run_meta["outcome_unknown"] = True
                 err_msg = f"setup_tool {tname} failed: {tr.error or tr.summary}"
                 break
@@ -283,6 +343,8 @@ class SessionStageMixin:
         )
         _sh._safe_call(self.active_reporter, "record_prompt", f"stage_{step.index}_goal", gp, stage_index=step.index)
         rt = await self.runtime.submit_text(gp, source="runner", wait=True)
+        if isinstance(rt.get("steps"), list) and self.recovery is not None:
+            self.recovery.record_action_observations(rt["steps"])
         steps_added, st = int(rt.get("total_steps") or 0), str(rt.get("status") or "error").strip().lower()
         if rt.get("outcome_unknown") or str(rt.get("error") or "").strip().lower() == "outcome_unknown":
             return steps_added, "error", "outcome_unknown", ""
@@ -324,10 +386,16 @@ class SessionStageMixin:
         raw_pre = self.device.get_latest_frame()
         act_gen = getattr(self.device, "active_target_generation", None)
         pre_gen = (raw_pre.meta or {}).get("target_generation") if raw_pre is not None and isinstance(getattr(raw_pre, "meta", None), dict) else None
-        if raw_pre is not None and (act_gen is None or pre_gen is None or int(pre_gen) == int(act_gen)):
+        gen_ok = raw_pre is not None and (act_gen is None or pre_gen is None or int(pre_gen) == int(act_gen))
+        if gen_ok and not _sh.is_frame_stale(raw_pre):
             pre_frame = self._enc(raw_pre, max_edge=max_edge, quality=quality)
         else:
-            pre_frame = await _sh._capture_current_frame(self.device, step.index * 100, max_edge=max_edge, quality=quality)
+            fresh = await _sh._capture_current_frame(
+                self.device, step.index * 100, max_edge=max_edge, quality=quality, force_fresh=True
+            )
+            pre_frame = fresh if fresh is not None else (self._enc(raw_pre, max_edge=max_edge, quality=quality) if gen_ok else None)
+            if isinstance(fresh, DeviceFrame):
+                raw_pre = fresh
         ctx_frames = [pre_frame] if pre_frame is not None else []
         if self.peak_monitor is not None:
             base_fr = raw_pre if isinstance(raw_pre, DeviceFrame) else (pre_frame if isinstance(pre_frame, DeviceFrame) else None)
@@ -359,7 +427,7 @@ class SessionStageMixin:
                 lbl = str(raw_args.get("url") or "URL")
                 run_vlm, tool_cmd_raw = False, f"open_url {lbl}"
                 cmd = ActionCommand(verb="open_url", args={"text": str(targs.get("url") or "")}, raw=f"open_url {targs.get('url', '')}")
-                res = await self.executor.execute(cmd, raw_pre if raw_pre is not None else pre_frame)
+                res = await self.executor.execute(cmd, pre_frame if pre_frame is not None else raw_pre)
                 steps_taken += 1
                 if not res.ok:
                     is_outcome_unknown = res.error == "outcome_unknown" or bool(getattr(res, "outcome_unknown", False))

@@ -213,6 +213,7 @@ export function normalizeChatState<TState extends SwiftChatState = SwiftChatStat
     deviceKind: o.deviceKind === "browser" || o.deviceKind === "mobile" || o.deviceKind === "desktop" ? o.deviceKind : undefined,
     platform: typeof o.platform === "string" ? o.platform : undefined,
     deviceLabel: rawStr(o.deviceLabel), deviceEnvSummary: rawStr(o.deviceEnvSummary), activeTurnPhase: o.activeTurnPhase ?? null,
+    activeTurnStartedAtMs: num(o.activeTurnStartedAtMs),
     activeThinkingDurationMs: num(o.activeThinkingDurationMs), activeSessionId: str(o.activeSessionId),
     contextWindowState: rawCtx ? parseReuse(ContextWindowStateSchema, rawCtx, prev?.contextWindowState) : null,
     pendingQuestion: parseReuse(AskUserRequestSchema, o.pendingQuestion, prev?.pendingQuestion),

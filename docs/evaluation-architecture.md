@@ -1,6 +1,6 @@
 # AnyScreenDive 统一评测体系架构与接口设计规范（v1.0）
 
-本文沉淀 AnyScreenDive 统一评测体系的架构设计、核心测试 SDK 契约、两套基准的题目设计与双轨计分规则。面向开源用户的端到端环境搭建与高频命令见 [benchmarks.md](benchmarks.md)，仓库分层与协议边界见 [architecture.md](architecture.md)，编码与验收门禁见 [development-standards.md](development-standards.md)。
+本文沉淀 AnyScreenDive 统一评测体系的架构设计、核心测试 SDK 契约、两套基准的题目设计与双轨计分规则。面向开源用户的端到端环境搭建与高频命令见 [benchmarks.md](benchmarks.md)，仓库分层与协议边界见 [architecture.md](architecture.md)，编码与验收门禁见 [development-standards.md](development-standards.md)，评测复盘与执行引擎优化宪法见 [engine-evolution-constitution.md](engine-evolution-constitution.md)。
 
 > [!IMPORTANT]
 > 本规范采用 **「2 套件 × 2 档位」** 统一架构：不维护自建假页面，也不依赖闭源云托管站点。Web (`chrome-cdp`) 锁定 `webarena-shopping-admin`（`ServiceNow/webarena-verified` 2.9 GB 单容器），Android (`usb-android`) 锁定 `appsim`（`Acrab-Agentic-Labs/AppSim` 官方上游仓 + harness 黑名单过滤）；两套基准均划分为 **`curated`（18 题精选集）** 与 **`full`（100 题全量集）**，统一由零编译纯 ESM 核心测试 SDK（`evals/sdk/`）驱动。
@@ -286,7 +286,7 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 
 - **单容器部署**：`am1n3e/webarena-verified-shopping_admin:latest`（2.9 GB，映射 `127.0.0.1:7780:80` 与 `127.0.0.1:7781:8877`）。
 - **官方判分环境**：标准虚拟环境为 `~/.cache/anyscreendive-benchmarks/wav-venv`（`python3.12 -m venv ~/.cache/anyscreendive-benchmarks/wav-venv && ~/.cache/anyscreendive-benchmarks/wav-venv/bin/pip install webarena-verified`），可用 `ASD_WAV_PYTHON` 覆盖；检索顺序为 `ASD_WAV_PYTHON` → `~/.cache/anyscreendive-benchmarks/wav-venv/bin/python` → `skydive/.venv/bin/python` → `python3.12` → `python3`。
-- **环境变量**：`WA_SHOPPING_ADMIN_URL`（默认 `http://127.0.0.1:7780/admin`）、`WA_SHOPPING_ADMIN_CTRL_URL`（默认 `http://127.0.0.1:7781`）、`WA_DB_RESET_CMD`（写操作题 MySQL 快照恢复命令）。
+- **环境变量**：`WA_SHOPPING_ADMIN_URL`（默认 `http://localhost:7780/admin`）、`WA_SHOPPING_ADMIN_CTRL_URL`（默认 `http://127.0.0.1:7781`）、`WA_DB_RESET_CMD`（写操作题 MySQL 快照恢复命令）。
 - **启动就绪检测**：容器启动约 21.6 秒后 `env-ctrl-init` 完成（`GET http://127.0.0.1:7781/status` 正常且 `/admin` 不再跳 `localhost:51061`）。
 - **免密 Header 登录**：`prepareTask` 调用 `chrome-cdp` 原生 `set_headers` 注入 `X-M2-Admin-Auto-Login: admin:admin1234`，直接进入后台（免登录页交互）。
 - **精简 HAR 录制（`har-recorder.mjs`）**：
@@ -339,7 +339,7 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 #### 档位一：`curated` 精选集（共 18 题，仅需 4 个核心 APK，单轮 ~15–20 分钟）
 
 1. **原版高价值确定性真题（12 题 · `track: "official"` · 4 款核心 APK 各 3 题，均避开全部 A/B 类黑名单）**：
-   - **微信 `wechat`（3 题）**：`#1`（发私聊消息精确状态校验）、`#4`（好友总数统计 `101`）、`#10`（朋友圈点赞数统计 `14`）；
+   - **微信 `wechat`（3 题）**：`#2`（发工作群消息精确状态校验）、`#4`（好友总数统计 `101`）、`#10`（朋友圈点赞数统计 `14`）；
    - **携程 `ctrip`（3 题）**：`#1`（酒店预订入口状态校验）、`#8`（入住/退房日期多步搜索状态校验）、`#23`（上海最低酒店价格比价 `180`）；
    - **京东 `jd`（3 题）**：`#4`（购物车电子产品总价计算 `21395`）、`#15`（多规格 6 件 iPhone15 加购状态校验）、`#21`（多条件筛选/状态闭环）；
    - **饿了么 `eleme`（3 题）**：`#5`（最近订单状态 `待接单` `answer+state`）、`#31`（十月点外卖次数统计 `6`）、`#12`（规格半屏/下单状态流）。
@@ -358,7 +358,7 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 
 经源码逐题审计清洗后的精确 100 题清单（1-based 对应 `src/appsim/tasks/<app>/eval_N.py`）：
 
-- **WeChat（10 题）**：`1, 2, 3, 4, 5, 6, 7, 8, 10, 16`
+- **WeChat（10 题）**：`2, 3, 4, 5, 6, 7, 8, 9, 10, 16`
 - **Ctrip（14 题）**：`1, 7, 8, 10, 13, 16, 17, 19, 22, 23, 24, 26, 27, 30`
 - **JD（14 题）**：`4, 9, 10, 11, 12, 13, 14, 15, 18, 21, 22, 24, 25, 33`
 - **EleMe（14 题）**：`1, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 18, 20, 31`
@@ -370,6 +370,7 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 
 **显式 A 类淘汰黑名单（不用于任何评分）**：
 
+- **WeChat**：`1`（上游 `eval_1.py` 硬编码 APK v1.0.2 中不存在的 `_RECEIVER_ID = "user_9_12"`，实际为 `user_21`）
 - **Gaode**：`6, 7, 8, 9, 10, 16, 17, 18, 19, 20, 25, 26, 27, 28`（函数签名仅收 `device_id`，必抛 `TypeError`）
 - **JD**：`29`（读取不存在的 `orders.json`，恒 `False`）
 - **RedNote**：`21`（题面“很有用” vs 判分“很实用！”）、`25, 28`（判错 `user_001`）、`29`（候选集纳入未关注用户）

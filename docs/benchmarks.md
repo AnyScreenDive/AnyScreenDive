@@ -128,7 +128,7 @@ The default 100-task read-only `full` preset never mutates the database and does
 | Environment Variable | Default / Standard Value | Purpose |
 | :--- | :--- | :--- |
 | `ASD_WAV_PYTHON` | Auto-detected (`~/.cache/anyscreendive-benchmarks/wav-venv/bin/python` first) | Python 3.12 interpreter with official `webarena-verified` installed |
-| `WA_SHOPPING_ADMIN_URL` | `http://127.0.0.1:7780/admin` | Magento admin URL used for auto-login and official task evaluation |
+| `WA_SHOPPING_ADMIN_URL` | `http://localhost:7780/admin` | Magento admin URL used for auto-login and official task evaluation |
 | `WA_SHOPPING_ADMIN_CTRL_URL` | `http://127.0.0.1:7781` | `env-ctrl` control endpoint (`/status` readiness check) |
 | `WA_DB_RESET_CMD` | Unset (required for write tasks) | Shell command restoring `shopping_admin_baseline.sql` and flushing Magento cache |
 | `WA_DB_RESET_TIMEOUT_MS` | `180000` | Timeout for each `WA_DB_RESET_CMD` invocation |
@@ -332,6 +332,7 @@ node evals/run.mjs --suite appsim --preset full --apps wechat,jd \
 | `--include-mutations` | (Web) Include the 71 safe write tasks to expand `full` from 100 to 174 tasks |
 | `--apps <a,b>` | (Android) Restrict tasks to specific app slugs |
 | `--resume` | Skip tasks already recorded as completed in the output directory's `details.jsonl` |
+| `--retry-failed` | With `--resume`, re-run previously failed tasks instead of skipping them |
 | `--out-dir <dir>` | Output directory for reports and artifacts |
 
 ---

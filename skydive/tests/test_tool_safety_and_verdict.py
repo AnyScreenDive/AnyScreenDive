@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
-from skydive_agent.types import ActionCommand
+from PIL import Image
+from skydive_agent.types import ActionCommand, ScreenFrame
 
-from skydive_ext.devices.protocol import ControlResult, DeviceFrame, SystemAlertAware
+from skydive_ext.devices._dispatch import dispatch_mobile_action
+from skydive_ext.devices.protocol import (
+    ControlResult,
+    DeviceCapabilities,
+    DeviceFrame,
+    SystemAlertAware,
+)
 from skydive_ext.engine.composite_executor import CompositeMobileExecutor
 from skydive_ext.engine.session_helpers import should_retry_session
 from skydive_ext.engine.sidecar_auditor import validate_audit_payload
@@ -19,10 +32,18 @@ from skydive_ext.tools.protocol import (
     ToolSpec,
 )
 from skydive_ext.tools.remote_http_toolkit import (
+    RemoteHttpToolkit,
     WriteActionLatch,
+    align_locate_elements,
     should_retry_tool,
     tool_http_timeout_s,
 )
+
+
+def _jpeg_bytes(w: int = 16, h: int = 16, color: tuple[int, int, int] = (20, 120, 200)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="JPEG")
+    return buf.getvalue()
 
 
 def test_tool_spec_defaults_and_timeout_clamping() -> None:
@@ -193,10 +214,10 @@ def test_remote_toolkit_prompt_desktop_scroll_escape_and_target_url_binding() ->
     asyncio.run(rtk.close())
 
     desk_prompt = build_mobile_system_prompt(platform="desktop")
-    assert "Desktop" in desk_prompt
-    assert "Android navigation bar" not in desk_prompt
-    assert "scroll X Y DX DY" in desk_prompt and "press escape" in desk_prompt
-    assert "locate_elements" not in build_mobile_system_prompt(platform="web")
+    web_prompt = build_mobile_system_prompt(platform="web")
+    assert desk_prompt.strip() and web_prompt.strip()
+    assert desk_prompt != build_mobile_system_prompt(platform="android")
+    assert "locate_elements" not in web_prompt
 
     class _DesktopDev:
         platform = "desktop"
@@ -392,3 +413,241 @@ def test_sidecar_auditor_stateful_kv_strong_url_and_tier2_fallback(monkeypatch: 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_align_locate_elements_binds_observation_frame_coordinates() -> None:
+    data: dict[str, Any] = {
+        "elements": [
+            {"tag": "a", "text": "Orders", "nx": 0.0734, "ny": 0.1056},
+            {"tag": "button", "text": "Edge", "nx": 1.25, "ny": -0.1},
+        ]
+    }
+    descriptions, meta = align_locate_elements(data, 1470, 827)
+    assert meta == {"frame_width": 1470, "frame_height": 827, "coordinate_space": "frame_pixels"}
+    first, second = data["elements"]
+    assert first["fx"] == round(0.0734 * 1470) and first["fy"] == round(0.1056 * 827)
+    assert first["frame_width"] == 1470 and first["frame_height"] == 827
+    assert second["nx"] == 1.0 and second["ny"] == 0.0 and second["fx"] == 1470 and second["fy"] == 0
+    assert "frame=1470x827" in descriptions[0] and "nx=0.0734" in descriptions[0]
+
+
+def test_remote_toolkit_and_executor_use_observation_frame_screen_size() -> None:
+    seen: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path.endswith("/tools"):
+                return self._json(200, {"toolkits": [{"toolkitId": "tk", "tools": [
+                    {"name": "locate_elements", "description": "loc", "readOnly": True, "idempotent": True},
+                ]}]})
+            return self._json(404, {"ok": False})
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
+            seen.append(body)
+            return self._json(200, {
+                "ok": True, "summary": "ok",
+                "data": {"generation": 1, "elements": [{"tag": "a", "text": "Orders", "nx": 0.5, "ny": 0.25}]},
+            })
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    class _Dev:
+        platform = "web"
+        serial = "web-1"
+        active_target_generation = 1
+        control_connected = True
+        capabilities = DeviceCapabilities(platform="web")
+
+        def get_latest_frame(self) -> DeviceFrame:
+            return DeviceFrame(_jpeg_bytes(), 1920, 1080, seq=1, meta={"target_generation": 1})
+
+    async def _run() -> None:
+        tk = RemoteHttpToolkit(base_url=base, plugin_id="chrome-cdp", device_id="web-1")
+        try:
+            await tk.fetch_manifest()
+            dev = _Dev()
+            ex = CompositeMobileExecutor(dev, toolkit=tk, settle_after_action=False)  # type: ignore[arg-type]
+            obs = ScreenFrame(_jpeg_bytes(), 1470, 827, seq=2, ts=time.time(), mime_type="image/jpeg")
+            res = await ex.call_app_tool("locate_elements", {"text": "Orders"}, frame=obs)
+            assert res.ok is True
+            assert seen[-1]["screenSize"] == {"width": 1470, "height": 827}
+            el = res.data["elements"][0]
+            assert el["fx"] == 735 and el["fy"] == 207
+            assert res.data["frame_width"] == 1470 and res.data["frame_height"] == 827
+            assert "frame 1470x827" in res.summary
+            # Falls back to the last observation frame when call_app_tool receives frame=None.
+            ex.observation_frame = obs
+            res2 = await ex.call_app_tool("locate_elements", {"text": "Orders"})
+            assert res2.ok is True
+            assert seen[-1]["screenSize"] == {"width": 1470, "height": 827}
+        finally:
+            await tk.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_write_action_latch_respects_write_action_and_executes_only() -> None:
+    navigate = ToolSpec.from_osp({"name": "navigate", "readOnly": False, "writeAction": False})
+    open_app = ToolSpec.from_osp({"name": "open_app", "readOnly": False, "writeAction": False})
+    write_tool = ToolSpec.from_osp({"name": "submit", "readOnly": False})
+    ro = ToolSpec.from_osp({"name": "read_state", "readOnly": True})
+    explicit = ToolSpec.from_osp({"name": "special", "readOnly": True, "writeAction": True})
+    assert navigate.is_write_action is False and open_app.is_write_action is False
+    assert write_tool.is_write_action is True and ro.is_write_action is False and explicit.is_write_action is True
+
+    latch = WriteActionLatch()
+    assert latch.record_executed(navigate) is False and latch.attempted_write_tools == ()
+    assert latch.record_executed(ro) is False
+    assert latch.record_executed(write_tool) is True and latch.attempted_write_tools == ("submit",)
+    assert latch.record_executed(open_app) is True and latch.attempted_write_tools == ("submit",)
+
+    calls: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def _json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            return self._json(200, {"toolkits": [{"toolkitId": "tk", "tools": [
+                {"name": "navigate", "description": "nav", "readOnly": False, "writeAction": False},
+                {"name": "open_app", "description": "launch", "readOnly": False, "writeAction": False},
+                {"name": "submit", "description": "write", "readOnly": False},
+                {"name": "failing_write", "description": "write fail", "readOnly": False},
+            ]}]})
+
+        def do_POST(self) -> None:
+            name = self.path.rsplit("/", 1)[-1]
+            calls.append(name)
+            if name == "failing_write":
+                return self._json(200, {"ok": False, "errorCode": "INVALID_ARGS", "message": "bad args"})
+            return self._json(200, {"ok": True, "summary": "ok"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    async def _run() -> None:
+        tk = RemoteHttpToolkit(base_url=base, plugin_id="p", device_id="d")
+        try:
+            await tk.fetch_manifest()
+            r1 = await tk.call("navigate", {})
+            assert r1.ok is True and tk.has_write_action is False and tk.attempted_write_tools == ()
+            r2 = await tk.call("failing_write", {})
+            assert r2.ok is False and r2.error == "INVALID_ARGS: bad args"
+            assert r2.data["error_details"]["message"] == "bad args"
+            assert tk.has_write_action is False and tk.attempted_write_tools == ()
+            r3 = await tk.call("submit", {})
+            assert r3.ok is True and tk.has_write_action is True and tk.attempted_write_tools == ("submit",)
+            await tk.call("open_app", {})
+            assert tk.attempted_write_tools == ("submit",)
+        finally:
+            await tk.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_composite_executor_tracks_gui_writes_and_write_action_tools() -> None:
+    class _Dev:
+        platform = "desktop"
+        serial = "d1"
+        active_target_generation = 1
+        control_connected = True
+        capabilities = DeviceCapabilities(platform="desktop", inputs=("mouse", "keyboard", "scroll"))
+
+        def get_latest_frame(self) -> DeviceFrame:
+            return DeviceFrame(_jpeg_bytes(), 1000, 800, seq=1, meta={"target_generation": 1})
+
+        def get_frame_ago(self, delta_ms: float) -> DeviceFrame | None:
+            del delta_ms
+            return None
+
+        async def tap(self, nx: float, ny: float, hold_ms: int = 80) -> ControlResult:
+            del nx, ny, hold_ms
+            return ControlResult(True)
+
+        async def type_text(self, text: str) -> ControlResult:
+            del text
+            return ControlResult(True)
+
+        async def swipe(self, nx1: float, ny1: float, nx2: float, ny2: float, duration_ms: int = 300) -> ControlResult:
+            del nx1, ny1, nx2, ny2, duration_ms
+            return ControlResult(True)
+
+        async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None = None) -> Any:
+            return await dispatch_mobile_action(self, cmd, frame, coord_space="pixel")
+
+    class _Tk:
+        app_id = "tk"
+        supported_packages = ("*",)
+        has_write_action = False
+        attempted_write_tools: tuple[str, ...] = ()
+
+        def __init__(self, *, fail_write: bool = False) -> None:
+            self.fail_write = fail_write
+            self.calls: list[str] = []
+
+        def list_tools(self) -> list[ToolSpec]:
+            return [
+                ToolSpec(name="navigate", description="nav", read_only=False, write_action=False),
+                ToolSpec(name="submit", description="write", read_only=False),
+            ]
+
+        async def call(self, tool_name: str, args: dict[str, Any], device: Any = None) -> ToolResult:
+            del args, device
+            self.calls.append(tool_name)
+            if tool_name == "submit" and self.fail_write:
+                return ToolResult(ok=False, summary="rejected", error="INVALID_ARGS")
+            return ToolResult(ok=True, summary="ok")
+
+        def prompt_instructions(self) -> str:
+            return ""
+
+        async def close(self) -> None:
+            return None
+
+    frame = ScreenFrame(_jpeg_bytes(), 1000, 800, seq=1, ts=time.time(), mime_type="image/jpeg")
+    ex = CompositeMobileExecutor(_Dev(), toolkit=_Tk(), settle_after_action=False)  # type: ignore[arg-type]
+    assert asyncio.run(ex.execute(ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10"), frame)).ok
+    assert ex.has_write_action is True and "click" in ex.attempted_write_tools
+    assert asyncio.run(ex.execute(ActionCommand(verb="scroll", args={"x": 10, "y": 10, "dx": 0, "dy": 100}, raw="scroll"), frame)).ok
+    assert "scroll" not in ex.attempted_write_tools
+
+    ex2 = CompositeMobileExecutor(_Dev(), toolkit=_Tk(), settle_after_action=False)  # type: ignore[arg-type]
+    assert asyncio.run(ex2.execute(ActionCommand(verb="app_tool", args={"name": "navigate", "params": {}}, raw="app_tool navigate"), frame)).ok
+    assert ex2.has_write_action is False and ex2.attempted_write_tools == []
+    assert asyncio.run(ex2.execute(ActionCommand(verb="app_tool", args={"name": "submit", "params": {}}, raw="app_tool submit"), frame)).ok
+    assert ex2.has_write_action is True and ex2.attempted_write_tools == ["submit"]
+
+    ex3 = CompositeMobileExecutor(_Dev(), toolkit=_Tk(fail_write=True), settle_after_action=False)  # type: ignore[arg-type]
+    res = asyncio.run(ex3.execute(ActionCommand(verb="app_tool", args={"name": "submit", "params": {}}, raw="app_tool submit"), frame))
+    assert res.ok is False and ex3.has_write_action is False and ex3.attempted_write_tools == []

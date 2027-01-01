@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { access, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import net from "node:net";
@@ -18,6 +18,20 @@ import pRetry, { AbortError } from "p-retry";
 import writeFileAtomic from "write-file-atomic";
 import { type AdbClient, type PathResolver, findBinaryOnPath, getAdbStateHint, resolveOptionalPath } from "./adb.ts";
 import { isAbortError, raceCallerAbort, throwIfAborted, toAbortError, toErrorMessage } from "./errors.ts";
+import {
+  ANDROID_INPUT_ERROR_CODES,
+  deviceOfflineError,
+  inputDispatchError,
+  serializeClipboardPacket,
+  unsupportedKeyError,
+  unsupportedSystemKeyError,
+} from "./input.ts";
+import {
+  ENCODER_FAIL_RE,
+  computePreFrameBackoffMs,
+  isValidScrcpyJar,
+  summarizeScrcpyFailure,
+} from "./scrcpy-utils.ts";
 import {
   ScrcpyStreamNormalizer,
   androidDigitKeycode,
@@ -43,46 +57,13 @@ export const DEFAULT_SCRCPY_SERVER_SHA256 = "7e70323ba7f259649dd4acce97ac4fefbae
 export const READY_WAIT_TIMEOUT_MS = OSP_TIMEOUTS_MS.INPUT_BASE;
 const HANDSHAKE_TIMEOUT_MS = 4_500;
 const STOP_TIMEOUT_MS = 2_500;
-const MIN_SCRCPY_JAR_BYTES = 10_000;
-const ENCODER_FAIL_RE = /video\/avc|MediaCodec|CreateOmxInputSurface|SIGSEGV|no suitable encoder|Configure failed/i;
-const UTF8_ENC = new TextEncoder();
-const UTF8_DEC = new TextDecoder();
 
-export function truncateUtf8(input: string, maxBytes: number): string {
-  const bytes = UTF8_ENC.encode(input);
-  if (bytes.byteLength <= maxBytes) return input;
-  let end = maxBytes;
-  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
-  return UTF8_DEC.decode(bytes.subarray(0, end));
-}
-
-export function summarizeScrcpyFailure(rawTail: string, fallback = "scrcpy-server exited"): string {
-  const lines = rawTail.split(/\r?\n/).map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
-  if (lines.length === 0) return fallback;
-  const codecLine = lines.find((l) => ENCODER_FAIL_RE.test(l));
-  if (codecLine) return codecLine.slice(0, 320);
-  const errLine = lines.find((l) => /^(?:ERROR|FATAL|Exception|Caused by|Aborted):/i.test(l));
-  return (errLine ?? lines.at(-1)!).slice(0, 320);
-}
-
-export function computePreFrameBackoffMs(failures: number, isFatalCodec: boolean): number {
-  if (failures <= 0) return 0;
-  if (!isFatalCodec && failures === 1) return 1_000;
-  const exp = isFatalCodec ? failures : failures - 1;
-  return Math.min(30_000, 2_000 * 2 ** Math.max(0, exp - 1));
-}
-
-export function isValidScrcpyJar(bytes: Uint8Array, expectedSha256?: string): boolean {
-  if (bytes.byteLength < MIN_SCRCPY_JAR_BYTES) return false;
-  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
-    return false;
-  }
-  if (expectedSha256) {
-    const actual = createHash("sha256").update(bytes).digest("hex");
-    if (actual !== expectedSha256.trim().toLowerCase()) return false;
-  }
-  return true;
-}
+export {
+  computePreFrameBackoffMs,
+  isValidScrcpyJar,
+  summarizeScrcpyFailure,
+  truncateUtf8,
+} from "./scrcpy-utils.ts";
 
 export interface ScrcpyServerInfo {
   readonly path: string;
@@ -564,7 +545,12 @@ export class ScrcpyDeviceSession {
     await this.inputQueue.add(async () => {
       for (const ev of events) {
         throwIfAborted(signal);
-        await this.dispatchSingleInput(ev, signal);
+        try {
+          await this.dispatchSingleInput(ev, signal);
+        } catch (err) {
+          if (isAbortError(err)) throw err;
+          throw inputDispatchError(this.serial, ev.type, err);
+        }
       }
     });
   }
@@ -574,7 +560,12 @@ export class ScrcpyDeviceSession {
     await this.waitReady(READY_WAIT_TIMEOUT_MS, signal);
     await this.inputQueue.add(async () => {
       throwIfAborted(signal);
-      await this.pressKeyCode(keycode, 0, 30, signal);
+      try {
+        await this.pressKeyCode(keycode, 0, 30, signal);
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        throw inputDispatchError(this.serial, "key", err);
+      }
     });
   }
 
@@ -622,12 +613,14 @@ export class ScrcpyDeviceSession {
     try {
       const discovered = await this.opts.adb.listDevices(combinedSignal).catch(() => null);
       const targetInfo = discovered?.find((d) => d.serial === this.serial);
+      if (discovered !== null && !targetInfo) {
+        throw deviceOfflineError(this.serial, `Android device ${this.serial} is not connected (not listed by adb devices)`);
+      }
       if (targetInfo && !targetInfo.isReady) {
-        throw new OspPluginError({
-          status: 409,
-          errorCode: CORE_ERROR_CODES.DEVICE_NOT_READY,
-          message: targetInfo.statusHint ?? getAdbStateHint(targetInfo.state) ?? `Device ${this.serial} is ${targetInfo.state}.`,
-        });
+        throw deviceOfflineError(
+          this.serial,
+          targetInfo.statusHint ?? getAdbStateHint(targetInfo.state) ?? `Android device ${this.serial} is ${targetInfo.state}.`,
+        );
       }
 
       const server = await resolveScrcpyServer({
@@ -800,7 +793,7 @@ export class ScrcpyDeviceSession {
       await stack.disposeAsync().catch(() => {});
       const fatalCodec = ENCODER_FAIL_RE.test(serverOutputTail);
       const concise = serverOutputTail ? summarizeScrcpyFailure(serverOutputTail, toErrorMessage(err)) : toErrorMessage(err);
-      if (!this.disposed && !(err instanceof OspPluginError && err.errorCode === CORE_ERROR_CODES.DEVICE_NOT_READY)) {
+      if (!this.disposed && !(err instanceof OspPluginError && (err.errorCode === CORE_ERROR_CODES.DEVICE_NOT_READY || err.errorCode === ANDROID_INPUT_ERROR_CODES.DEVICE_OFFLINE))) {
         const errorCode = err instanceof OspPluginError ? err.errorCode : fatalCodec ? "SCRCPY_ENCODER_FAILED" : CORE_ERROR_CODES.INTERNAL_ERROR;
         this.consecutivePreFrameFailures += 1;
         this.lastPreFrameError = err instanceof OspPluginError ? err.message : concise;
@@ -879,7 +872,7 @@ export class ScrcpyDeviceSession {
     throwIfAborted(signal);
     const active = this.active;
     if (!active || active.controlSocket.destroyed || !active.controlSocket.writable) {
-      throw new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: `scrcpy control socket is not connected for ${this.serial}` });
+      throw deviceOfflineError(this.serial, `Android device ${this.serial} scrcpy control socket is not connected`);
     }
     active.controlSocket.write(bytes);
   }
@@ -887,7 +880,7 @@ export class ScrcpyDeviceSession {
   private getSerializer(): ScrcpyControlMessageSerializer {
     const active = this.active;
     if (!active) {
-      throw new OspPluginError({ status: 503, errorCode: CORE_ERROR_CODES.SERVICE_UNAVAILABLE, message: `scrcpy control channel unavailable for ${this.serial}` });
+      throw deviceOfflineError(this.serial, `Android device ${this.serial} scrcpy control channel is unavailable`);
     }
     return active.serializer;
   }
@@ -929,13 +922,18 @@ export class ScrcpyDeviceSession {
           this.writeControl(this.getSerializer().injectText(event.text), signal);
           return;
         }
-        const packet = this.getSerializer().setClipboard({ sequence: 0n, paste: true, content: event.text });
-        this.writeControl(Array.isArray(packet) ? packet[0] : packet, signal);
+        const packet = serializeClipboardPacket(
+          this.serial,
+          this.getSerializer(),
+          { sequence: 0n, paste: true, content: event.text },
+          "text",
+        );
+        this.writeControl(packet, signal);
         return;
       }
       case "key": {
         const mapped = mapW3cKeyToAndroid(event.key, event.modifiers);
-        if (!mapped) return;
+        if (!mapped) throw unsupportedKeyError(this.serial, event.key, event.modifiers);
         const act = event.action ?? "press";
         if (act === "press") return void (await this.pressKeyCode(mapped.keyCode, mapped.metaState, 30, signal));
         this.writeControl(this.getSerializer().injectKeyCode({ action: androidKeyEventAction(act), keyCode: mapped.keyCode as never, repeat: 0, metaState: mapped.metaState as never }), signal);
@@ -945,12 +943,19 @@ export class ScrcpyDeviceSession {
         if (event.key === "home" && this.contact.phase === "down") {
           await this.dispatchSingleInput({ type: "pointer", action: "up", x: this.contact.x, y: this.contact.y }, signal);
         }
-        await this.pressKeyCode(mapSystemKeyToAndroid(event.key), 0, 30, signal);
+        const keyCode = mapSystemKeyToAndroid(event.key);
+        if (keyCode === null) throw unsupportedSystemKeyError(this.serial, event.key);
+        await this.pressKeyCode(keyCode, 0, 30, signal);
         return;
       }
       case "clipboard": {
-        const packet = this.getSerializer().setClipboard({ sequence: 0n, paste: event.paste ?? false, content: event.text });
-        this.writeControl(Array.isArray(packet) ? packet[0] : packet, signal);
+        const packet = serializeClipboardPacket(
+          this.serial,
+          this.getSerializer(),
+          { sequence: 0n, paste: event.paste ?? false, content: event.text },
+          "clipboard",
+        );
+        this.writeControl(packet, signal);
         return;
       }
       case "wait": {

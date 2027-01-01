@@ -46,8 +46,12 @@ def extract_ledger_entries(data: Any) -> list[dict[str, Any]]:
     return [dict(item) for item in raw if isinstance(item, dict)]
 
 
+def tool_is_write_action(spec: ToolSpec | None) -> bool:
+    return True if spec is None else bool(spec.is_write_action)
+
+
 class WriteActionLatch:
-    """Monotonic latch recording any attempted non-read-only tool call (including timeouts)."""
+    """Monotonic latch recording write-action tool invocations (explicit ``writeAction`` aware)."""
 
     def __init__(self, initial: bool = False) -> None:
         self._latched: bool = bool(initial)
@@ -62,14 +66,53 @@ class WriteActionLatch:
         return tuple(self._attempted_tools)
 
     def record_attempt(self, spec: ToolSpec | None, fallback_name: str = "") -> bool:
-        """Record an invocation attempt BEFORE transport dispatch; returns updated latch value."""
-        is_ro = bool(spec.read_only) if spec is not None else False
-        if not is_ro:
+        """Record a write-action tool invocation (pre-dispatch safety latch / direct test helper)."""
+        if tool_is_write_action(spec):
             self._latched = True
             name = (spec.name if spec is not None else fallback_name).strip()
             if name and name not in self._attempted_tools:
                 self._attempted_tools.append(name)
         return self._latched
+
+    def record_executed(self, spec: ToolSpec | None, fallback_name: str = "") -> bool:
+        """Record a write-action tool only after it actually executed (ok or outcome_unknown)."""
+        return self.record_attempt(spec, fallback_name=fallback_name)
+
+
+def align_locate_elements(data: dict[str, Any], screen_w: int, screen_h: int) -> tuple[list[str], dict[str, Any]]:
+    """Bind ``locate_elements`` results to the observation frame pixel space (never native-size fallback)."""
+    w, h = max(1, int(screen_w)), max(1, int(screen_h))
+    elements = data.get("elements") if isinstance(data.get("elements"), list) else []
+    descriptions: list[str] = []
+    for element in elements:
+        if not isinstance(element, dict):
+            continue
+        nx, ny = element.get("nx"), element.get("ny")
+        fx_raw, fy_raw = element.get("fx"), element.get("fy")
+        if (
+            isinstance(nx, (int, float)) and not isinstance(nx, bool)
+            and isinstance(ny, (int, float)) and not isinstance(ny, bool)
+            and math.isfinite(nx) and math.isfinite(ny)
+        ):
+            cnx, cny = min(1.0, max(0.0, float(nx))), min(1.0, max(0.0, float(ny)))
+            fx, fy = round(cnx * w), round(cny * h)
+        elif (
+            isinstance(fx_raw, (int, float)) and not isinstance(fx_raw, bool)
+            and isinstance(fy_raw, (int, float)) and not isinstance(fy_raw, bool)
+            and math.isfinite(fx_raw) and math.isfinite(fy_raw)
+        ):
+            fx, fy = int(round(float(fx_raw))), int(round(float(fy_raw)))
+            cnx, cny = min(1.0, max(0.0, fx / float(w))), min(1.0, max(0.0, fy / float(h)))
+        else:
+            continue
+        element["nx"], element["ny"] = cnx, cny
+        element["fx"], element["fy"] = fx, fy
+        element["frame_width"], element["frame_height"] = w, h
+        tag = str(element.get("tag") or "element")
+        text = str(element.get("text") or "")[:60]
+        descriptions.append(f"{tag} {text} @({fx},{fy}) [nx={cnx:.4f},ny={cny:.4f},frame={w}x{h}]")
+    meta = {"frame_width": w, "frame_height": h, "coordinate_space": "frame_pixels"}
+    return descriptions, meta
 
 
 def _format_tool_params(params: dict[str, Any]) -> str:
@@ -207,15 +250,14 @@ class RemoteHttpToolkit:
         if hit is None:
             return ToolResult(ok=False, summary=f"Unknown remote tool: {tool_name}", error="UNKNOWN_TOOL")
         tk, spec = hit
-        # Always latch write-action BEFORE dispatching so timeouts/disconnects still prevent blind retries.
-        self._latch.record_attempt(spec, fallback_name=tool_name)
+        is_write = bool(spec.is_write_action)
 
         url = build_tool_call_url(self.base_url, self.plugin_id, self.device_id, tk.toolkit_id, spec.name)
         frame = device.get_latest_frame() if device is not None else None
         screen_w = int(frame.width) if frame is not None and frame.width > 0 else 0
         screen_h = int(frame.height) if frame is not None and frame.height > 0 else 0
-        if screen_size is not None:
-            screen_w, screen_h = screen_size
+        if screen_size is not None and int(screen_size[0]) > 0 and int(screen_size[1]) > 0:
+            screen_w, screen_h = int(screen_size[0]), int(screen_size[1])
         gen = getattr(device, "active_target_generation", None) if device is not None else None
         body: dict[str, Any] = {"args": dict(args or {})}
         if screen_w > 0 and screen_h > 0:
@@ -237,6 +279,8 @@ class RemoteHttpToolkit:
                 if attempt + 1 < max_attempts:
                     await asyncio.sleep(0.25)
                     continue
+                if is_write:
+                    self._latch.record_executed(spec, fallback_name=tool_name)
                 return ToolResult(
                     ok=False,
                     summary=f"Tool {spec.name} failed: {last_err}",
@@ -265,11 +309,14 @@ class RemoteHttpToolkit:
                 apply_meta({**payload, **data}, gen_val)
             if resp.status_code == 504 or payload.get("outcomeUnknown") is True:
                 err_code = str(payload.get("errorCode") or payload.get("error") or "TOOL_TIMEOUT")
+                err_msg = str(payload.get("message") or "").strip()
+                if is_write:
+                    self._latch.record_executed(spec, fallback_name=tool_name)
                 return ToolResult(
                     ok=False,
                     summary=str(payload.get("summary") or f"Tool {spec.name} timed out"),
                     data=data,
-                    error=err_code,
+                    error=f"{err_code}: {err_msg}" if (err_msg and err_msg != err_code) else err_code,
                     fatal=not should_retry_tool(spec),
                     outcome_unknown=True,
                 )
@@ -278,31 +325,25 @@ class RemoteHttpToolkit:
             if ok and entries and self._on_ledger_entries is not None:
                 self._on_ledger_entries(spec.name, entries)
             summary = str(payload.get("summary") or ("ok" if ok else f"HTTP {resp.status_code}"))
-            if ok and spec.name == "locate_elements" and screen_w and screen_h and isinstance(elements := data.get("elements"), list):
-                descriptions: list[str] = []
-                for element in elements:
-                    if not isinstance(element, dict):
-                        continue
-                    nx, ny = element.get("nx"), element.get("ny")
-                    if (
-                        isinstance(nx, (int, float))
-                        and not isinstance(nx, bool)
-                        and isinstance(ny, (int, float))
-                        and not isinstance(ny, bool)
-                        and math.isfinite(nx)
-                        and math.isfinite(ny)
-                    ):
-                        cnx = min(1.0, max(0.0, float(nx)))
-                        cny = min(1.0, max(0.0, float(ny)))
-                        element["fx"], element["fy"] = round(cnx * screen_w), round(cny * screen_h)
-                        descriptions.append(f"{element.get('tag', '')} {str(element.get('text', ''))[:60]} @({element['fx']},{element['fy']})")
+            if ok and spec.name == "locate_elements" and screen_w and screen_h and isinstance(data.get("elements"), list):
+                descriptions, space_meta = align_locate_elements(data, screen_w, screen_h)
+                data.update(space_meta)
                 if descriptions:
-                    summary = " | ".join([f"Found {len(elements)} visible element(s)", *descriptions])[:400]
+                    summary = " | ".join([f"Found {len(data['elements'])} visible element(s) (frame {screen_w}x{screen_h})", *descriptions])[:400]
+            if is_write and (ok or bool(payload.get("outcomeUnknown", False))):
+                self._latch.record_executed(spec, fallback_name=tool_name)
+            err_text: str | None = None
+            if not ok:
+                msg = str(payload.get("message") or (payload.get("error") if isinstance(payload.get("error"), str) else "") or "").strip()
+                code = str(payload.get("errorCode") or payload.get("error") or f"HTTP {resp.status_code}").strip()
+                err_text = f"{code}: {msg}" if msg and msg.lower() != code.lower() else code
+                if isinstance(data, dict):
+                    data.setdefault("error_details", {"errorCode": code, "message": msg, "httpStatus": resp.status_code})
             return ToolResult(
                 ok=ok,
                 summary=summary,
                 data=data,
-                error=None if ok else str(payload.get("error") or payload.get("errorCode") or f"HTTP {resp.status_code}"),
+                error=err_text,
                 fatal=bool(payload.get("fatal", False)),
                 outcome_unknown=bool(payload.get("outcomeUnknown", False)),
             )

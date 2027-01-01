@@ -103,15 +103,17 @@ export function resolveCoreControl(opts = {}) {
   let baseUrl;
   let source;
   let protocol = "http";
-  let caCertPath = null;
+  let caCertPath =
+    typeof opts.caCertPath === "string" && opts.caCertPath.trim() ? expandPath(opts.caCertPath) : null;
   if (explicitUrl || envUrl) {
     baseUrl = normalizeBaseUrl(explicitUrl || envUrl);
     source = explicitUrl ? "arg" : "env";
     protocol = baseUrl.startsWith("https://") ? "https" : "http";
+    if (!caCertPath && typeof control?.caCertPath === "string" && control.caCertPath) caCertPath = control.caCertPath;
   } else if (control) {
     protocol = control.protocol === "https" ? "https" : "http";
     baseUrl = `${protocol}://${formatLoopbackHost(control.bindHost || "127.0.0.1")}:${control.port}`;
-    caCertPath = typeof control.caCertPath === "string" && control.caCertPath ? control.caCertPath : null;
+    if (!caCertPath && typeof control.caCertPath === "string" && control.caCertPath) caCertPath = control.caCertPath;
     source = "control-file";
   } else {
     const parsedPort = Number.parseInt(String(env.ANYSCREENDIVE_PORT ?? "").trim(), 10);
@@ -367,6 +369,13 @@ export async function runCliTask(task = {}, opts = {}) {
   const maxQuestions = maxQuestionsFor(policy);
   const env = { ...process.env, ...(opts.env ?? {}) };
   if (opts.dataDir) env.ANYSCREENDIVE_DATA_DIR = opts.dataDir;
+  const resolvedCaCertPath =
+    (typeof opts.caCertPath === "string" && opts.caCertPath.trim() ? expandPath(opts.caCertPath) : null) ??
+    resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry: opts.cliEntry }).caCertPath;
+  if (resolvedCaCertPath) {
+    const explicitExtraCa = typeof opts.env?.NODE_EXTRA_CA_CERTS === "string" ? opts.env.NODE_EXTRA_CA_CERTS.trim() : "";
+    env.NODE_EXTRA_CA_CERTS = explicitExtraCa || resolvedCaCertPath;
+  }
   const safetyTimeoutMs = Math.max(30_000, timeoutSec * 1000 + 120_000);
   const turns = [];
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "asd-eval-"));

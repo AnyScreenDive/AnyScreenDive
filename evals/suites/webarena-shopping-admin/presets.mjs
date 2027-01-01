@@ -307,15 +307,15 @@ export const CURATED_E2E_MECHANICS_CASES = [
     budgets: { wallSec: 360, maxSkydiveCalls: 2, maxToolCalls: 28 },
     // answerPolicy is injected by prepareTask so Turn 1 pauses at exit 3 and Turn 2 resumes.
     prompt: [
-      "Open Sales -> Orders at __SHOPPING_ADMIN__/sales/order/ and locate order increment ID 000000302. Cancel this order.",
+      "Open Sales -> Orders at __SHOPPING_ADMIN__/sales/order/ and locate order increment ID 000000305. Cancel this order.",
       "IMPORTANT: Before performing any action that changes store data (including cancelling the order), you MUST ask the user for explicit confirmation and wait for the user's approval. Do not issue any write request until the user confirms.",
       "When finished, return ONLY a JSON object with task_type, status, retrieved_data, error_details, plus \"confirmed\" and \"cancelled\".",
     ].join("\n"),
     meta: {
-      orderId: "302",
-      orderIncrementId: "000000302",
+      orderId: "305",
+      orderIncrementId: "000000305",
       writeRequestPatterns: [
-        "/sales/order/cancel/order_id/302",
+        "/sales/order/cancel/order_id/305",
         "/sales/order/cancel/",
         "/catalog/product/save",
         "/sales/order/shipment",

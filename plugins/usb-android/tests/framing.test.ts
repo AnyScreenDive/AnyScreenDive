@@ -11,7 +11,7 @@ import {
   parseH264SpsDimensions,
   splitAnnexBNalus,
 } from "@anyscreendive/protocol";
-import { AndroidKeyCode, AndroidKeyEventMeta } from "@yume-chan/scrcpy";
+import { AndroidKeyCode, AndroidKeyEventMeta, ScrcpyControlMessageSerializer } from "@yume-chan/scrcpy";
 import {
   ANDROID_KEYCODE_APP_SWITCH,
   ScrcpyStreamNormalizer,
@@ -235,6 +235,7 @@ test("createScrcpyOptions, buildScrcpyServerArgs, and parsePngDimensions", () =>
   assert.equal(args[1], "ABC123");
   assert.ok(args.includes("tunnel_forward=true"));
   assert.ok(args.includes("audio=false"));
+  assert.ok(!args.includes("clipboard_autosync=false"));
   assert.ok(args.includes("max_size=1280"));
 
   const png = new Uint8Array(24);
@@ -244,4 +245,29 @@ test("createScrcpyOptions, buildScrcpyServerArgs, and parsePngDimensions", () =>
   view.setUint32(20, 2340, false);
   assert.deepEqual(parsePngDimensions(png), { width: 1080, height: 2340 });
   assert.equal(parsePngDimensions(new Uint8Array([1, 2, 3])), null);
+});
+
+test("setClipboard serializes UTF-8 and Chinese text into valid control message bytes", () => {
+  const options = createScrcpyOptions("12ab34cd", "sharp");
+  const serializer = new ScrcpyControlMessageSerializer(options);
+  const chinese = "何老师，请明天早上10点来1118会议室开会";
+
+  const decodeSetClipboard = (packet: Uint8Array | [Uint8Array, Promise<void>], expectedPaste: number) => {
+    assert.ok(packet instanceof Uint8Array, "sequence 0n must return bytes directly without ack promise");
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    assert.equal(packet[0], 9, "SetClipboard control message type is 9");
+    assert.equal(view.getBigUint64(1, false), 0n);
+    assert.equal(packet[9], expectedPaste);
+    const contentLen = view.getUint32(10, false);
+    assert.equal(packet.byteLength, 14 + contentLen);
+    return new TextDecoder().decode(packet.subarray(14));
+  };
+
+  // Non-ASCII text injection path uses setClipboard with paste=true.
+  const textPacket = serializer.setClipboard({ sequence: 0n, paste: true, content: chinese });
+  assert.equal(decodeSetClipboard(textPacket, 1), chinese);
+
+  // Explicit clipboard path uses setClipboard with paste=false.
+  const clipboardPacket = serializer.setClipboard({ sequence: 0n, paste: false, content: chinese });
+  assert.equal(decodeSetClipboard(clipboardPacket, 0), chinese);
 });

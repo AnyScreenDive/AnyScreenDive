@@ -8,6 +8,7 @@ from typing import Any
 
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
+from skydive_ext.devices.keys import parse_key_combo
 from skydive_ext.devices.protocol import ControlResult
 from skydive_ext.devices.settle import compute_proportional_scroll_span
 
@@ -18,18 +19,6 @@ DIRECTION_SWIPES: dict[str, tuple[float, float, float, float]] = {
     "right": (0.18, 0.50, 0.82, 0.50),
 }
 _NOOP_VERBS = frozenset({"noop", "done", "say", "escalate", "pen", "marker", "label", "caption", "clear"})
-_PRESS_MAP: dict[str, tuple[str, dict[str, Any]]] = {
-    "back": ("back", {}),
-    "esc": ("press_key", {"key": "Escape"}),
-    "escape": ("press_key", {"key": "Escape"}),
-    "home": ("home", {}),
-    "enter": ("press_enter", {}),
-    "return": ("press_enter", {}),
-    "backspace": ("clear_text", {"count": 1}),
-    "bksp": ("clear_text", {"count": 1}),
-    "del": ("clear_text", {"count": 1}),
-    "delete": ("clear_text", {"count": 1}),
-}
 
 
 def map_command_coords(x: float, y: float, *, coord_space: str, frame: ScreenFrame | None) -> tuple[float, float]:
@@ -112,13 +101,26 @@ async def dispatch_mobile_action(
             ctrl = await getattr(backend, verb)()
         elif verb == "press":
             keys = args.get("keys") or []
-            key = str(keys[-1] if isinstance(keys, list) and keys else (keys or "")).strip().lower()
-            if (spec := _PRESS_MAP.get(key)) is not None:
-                ctrl = await getattr(backend, spec[0])(**spec[1])
+            raw_key = (
+                "+".join(str(k).strip() for k in keys if str(k).strip())
+                if isinstance(keys, list) and len(keys) > 1
+                else (str(keys[0]).strip() if isinstance(keys, list) and keys else str(keys or "").strip())
+            )
+            parsed = parse_key_combo(raw_key, platform=str(getattr(backend, "platform", "") or ""))
+            token, mods = parsed or (raw_key, [])
+            low = raw_key.strip().lower()
+            if token == "back" and not mods:
+                ctrl = await backend.back()
             elif hasattr(backend, "press_key"):
-                ctrl = await backend.press_key(key)
+                ctrl = await backend.press_key("+".join([*mods, token]) if mods else token)
+            elif low in ("enter", "return"):
+                ctrl = await backend.press_enter()
+            elif low in ("home",):
+                ctrl = await backend.home()
+            elif low in ("backspace", "bksp", "delete", "del"):
+                ctrl = await backend.clear_text(count=1)
             else:
-                ctrl = ControlResult(False, f"Unsupported key: {key}")
+                ctrl = ControlResult(False, f"Unsupported key: {low}")
         elif verb in ("open_url", "open_app", "relaunch"):
             url_or_pkg = str(args.get("text") or args.get("url") or args.get("package_name") or args.get("package") or default_package).strip()
             if verb == "open_url":
@@ -127,6 +129,16 @@ async def dispatch_mobile_action(
                 ctrl = await backend.open_app(url_or_pkg, restart=(verb == "relaunch"))
         else:
             ctrl = ControlResult(False, f"Unsupported action verb: {verb}")
-        return ActionResult(cmd, ctrl.ok, ctrl.error, (time.perf_counter() - t0) * 1000.0)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        if not ctrl.ok and isinstance(ctrl.raw, dict) and ctrl.raw:
+            raw = ctrl.raw
+            details = raw.get("error_details") if isinstance(raw.get("error_details"), dict) else {
+                k: raw[k] for k in ("errorCode", "message", "httpStatus", "retryable", "outcomeUnknown", "outcome_unknown") if k in raw
+            }
+            if details:
+                from skydive_ext.engine._runtime_alerts import ExtActionResult
+
+                return ExtActionResult(cmd, False, ctrl.error, elapsed, meta={"error_details": dict(details)})
+        return ActionResult(cmd, ctrl.ok, ctrl.error, elapsed)
     except Exception as exc:
         return ActionResult(cmd, False, str(exc), (time.perf_counter() - t0) * 1000.0)

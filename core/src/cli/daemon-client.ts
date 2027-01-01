@@ -45,8 +45,61 @@ interface HttpResult {
   readonly body: string;
 }
 
+const DEFAULT_HEALTH_TIMEOUT_MS = 5_000;
+const HEALTH_RETRY_ATTEMPTS = 3;
+const HEALTH_RETRY_DELAY_MS = 250;
 const OLD_CORE_WAIT_MS = 10_000;
 const NEW_CORE_READY_MS = 15_000;
+
+const TRANSIENT_TRANSPORT_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+]);
+
+const TRANSIENT_TRANSPORT_MESSAGE_RE =
+  /timeout|socket|other side closed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE/i;
+
+interface ErrorChainNode {
+  readonly name?: unknown;
+  readonly code?: unknown;
+  readonly message?: unknown;
+  readonly cause?: unknown;
+  readonly errors?: unknown;
+}
+
+function walkErrorChain(err: unknown, visit: (node: ErrorChainNode) => boolean): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; cur !== null && cur !== undefined && depth < 5; depth += 1) {
+    if (typeof cur === "string") return visit({ message: cur });
+    if (typeof cur !== "object") return false;
+    const node = cur as ErrorChainNode;
+    if (visit(node)) return true;
+    cur = node.cause ?? (Array.isArray(node.errors) ? node.errors[0] : undefined);
+  }
+  return false;
+}
+
+export function isConnectionRefusedError(err: unknown): boolean {
+  return walkErrorChain(err, (node) => node.code === "ECONNREFUSED");
+}
+
+export function isTransientTransportError(err: unknown): boolean {
+  return walkErrorChain(err, (node) => {
+    if (node.name === "TimeoutError" || node.name === "AbortError") return true;
+    if (typeof node.code === "string" && TRANSIENT_TRANSPORT_CODES.has(node.code)) return true;
+    return typeof node.message === "string" && TRANSIENT_TRANSPORT_MESSAGE_RE.test(node.message);
+  });
+}
 
 function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 1) return false;
@@ -133,6 +186,7 @@ export class DaemonClient {
   private readonly opts: DaemonClientOptions;
   private readonly envPrefix: string;
   private readonly brandName: string;
+  private cachedEndpoint: CoreEndpointInfo | null = null;
 
   constructor(opts: DaemonClientOptions) {
     this.opts = opts;
@@ -145,8 +199,38 @@ export class DaemonClient {
     return readAppControl(this.appControlFile);
   }
 
+  private isRemoteOrHttpsEndpoint(ep: CoreEndpointInfo): boolean {
+    return (
+      ep.protocol === "https" ||
+      (Boolean(ep.bindHost) &&
+        ep.bindHost !== "127.0.0.1" &&
+        ep.bindHost !== "::1" &&
+        ep.bindHost !== "localhost")
+    );
+  }
+
+  private getCachedEndpoint(): CoreEndpointInfo | null {
+    const cached = this.cachedEndpoint;
+    if (!cached) return null;
+    if (!isProcessAlive(cached.pid)) {
+      this.cachedEndpoint = null;
+      return null;
+    }
+    return cached;
+  }
+
+  private rememberEndpoint(ep: CoreEndpointInfo): CoreEndpointInfo {
+    this.cachedEndpoint = ep;
+    return ep;
+  }
+
+  private forgetCachedEndpoint(): void {
+    this.cachedEndpoint = null;
+  }
+
   async fetchHealth(
     ep: Pick<CoreEndpointInfo, "bindHost" | "port" | "protocol" | "caCertPath">,
+    opts: { readonly timeoutMs?: number } = {},
   ): Promise<CoreHealthResponse | null> {
     try {
       const res = await loopbackHttpRequest({
@@ -156,7 +240,7 @@ export class DaemonClient {
         port: ep.port,
         method: "GET",
         path: "/api/v1/health",
-        timeoutMs: 1_500,
+        timeoutMs: opts.timeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
       });
       if (res.status !== 200) return null;
       const parsed = CoreHealthResponseSchema.safeParse(parseJsonSafe(res.body));
@@ -164,6 +248,24 @@ export class DaemonClient {
     } catch {
       return null;
     }
+  }
+
+  private async fetchHealthWithRetry(
+    ep: Pick<CoreEndpointInfo, "bindHost" | "port" | "protocol" | "caCertPath">,
+    opts: { readonly attempts?: number; readonly timeoutMs?: number; readonly retryDelayMs?: number } = {},
+  ): Promise<CoreHealthResponse | null> {
+    const attempts = Math.max(1, opts.attempts ?? HEALTH_RETRY_ATTEMPTS);
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const health = await this.fetchHealth(
+        ep,
+        opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {},
+      );
+      if (health) return health;
+      if (attempt + 1 < attempts) {
+        await abortableDelay(opts.retryDelayMs ?? HEALTH_RETRY_DELAY_MS);
+      }
+    }
+    return null;
   }
 
   private matchesVersion(health: CoreHealthResponse): boolean {
@@ -177,11 +279,19 @@ export class DaemonClient {
     if (!ep || !isProcessAlive(ep.pid)) return null;
     const health = await this.fetchHealth(ep);
     if (!health || health.pid !== ep.pid) return null;
+    this.rememberEndpoint(ep);
     return {
       endpoint: ep,
       health,
       versionMatch: this.matchesVersion(health),
     };
+  }
+
+  private async resolveRunningEndpointWithoutSpawn(): Promise<CoreEndpointInfo | null> {
+    const cached = this.getCachedEndpoint();
+    if (cached) return cached;
+    const discovered = await this.discoverRunningCore();
+    return discovered?.endpoint ?? null;
   }
 
   private async waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
@@ -283,41 +393,51 @@ export class DaemonClient {
   }
 
   async ensureCoreRunning(opts: { readonly allowSpawn?: boolean } = {}): Promise<CoreEndpointInfo> {
-    const discovered = await this.discoverRunningCore();
-    if (discovered?.versionMatch) return discovered.endpoint;
+    const cached = this.getCachedEndpoint();
+    if (cached) return cached;
 
-    if (this.opts.ephemeral || opts.allowSpawn === false) {
-      throw new CliExitError(EXIT_ERROR, `${this.brandName} Core is not running.`);
-    }
-
-    // If an older/mismatched Core holds the same dataDir/port, shut it down cleanly and wait <= 10s.
-    // Never fall back to a random port sharing the same dataDir, and never kill a user-launched
-    // remote/HTTPS `serve --remote` server just to replace it with a plain-HTTP loopback daemon.
-    if (discovered && !discovered.versionMatch) {
-      const ep = discovered.endpoint;
-      const isRemoteOrHttps =
-        ep.protocol === "https" ||
-        (Boolean(ep.bindHost) &&
-          ep.bindHost !== "127.0.0.1" &&
-          ep.bindHost !== "::1" &&
-          ep.bindHost !== "localhost");
-      if (isRemoteOrHttps || (this.opts.preserveActiveTasks && discovered.health.activeTasks > 0)) {
-        return ep;
+    const ep = await this.readControlFile();
+    if (ep && isProcessAlive(ep.pid)) {
+      const health = await this.fetchHealthWithRetry(ep);
+      if (!health || health.pid !== ep.pid) {
+        // PID is alive: never spawn a replacement daemon that would hijack/kill it.
+        // Health may be transiently unavailable (e.g. event-loop stall), so return the live endpoint.
+        return this.rememberEndpoint(ep);
+      }
+      if (this.matchesVersion(health)) {
+        return this.rememberEndpoint(ep);
+      }
+      if (this.opts.ephemeral || opts.allowSpawn === false) {
+        throw new CliExitError(EXIT_ERROR, `${this.brandName} Core is not running.`);
+      }
+      // If an older/mismatched Core holds the same dataDir/port, shut it down cleanly and wait <= 10s.
+      // Never fall back to a random port sharing the same dataDir, and never kill a user-launched
+      // remote/HTTPS `serve --remote` server just to replace it with a plain-HTTP loopback daemon.
+      if (this.isRemoteOrHttpsEndpoint(ep) || (this.opts.preserveActiveTasks && health.activeTasks > 0)) {
+        return this.rememberEndpoint(ep);
       }
       const stopped = await this.stopRunningCore(ep);
       if (!stopped) {
         throw new CliExitError(
           EXIT_ERROR,
-          `Existing Core (pid=${discovered.endpoint.pid}, v${discovered.health.coreVersion}) did not exit within 10s.`,
+          `Existing Core (pid=${ep.pid}, v${health.coreVersion}) did not exit within 10s.`,
         );
       }
+    } else if (this.opts.ephemeral || opts.allowSpawn === false) {
+      throw new CliExitError(EXIT_ERROR, `${this.brandName} Core is not running.`);
+    }
+
+    // Re-check immediately before spawning: a concurrent CLI may have started Core meanwhile.
+    const live = await this.readControlFile();
+    if (live && isProcessAlive(live.pid)) {
+      return this.rememberEndpoint(live);
     }
 
     this.spawnDaemon();
     const deadline = Date.now() + NEW_CORE_READY_MS;
     while (Date.now() < deadline) {
       const ready = await this.discoverRunningCore();
-      if (ready?.versionMatch) return ready.endpoint;
+      if (ready?.versionMatch) return this.rememberEndpoint(ready.endpoint);
       await abortableDelay(150);
     }
     throw new CliExitError(EXIT_ERROR, `${this.brandName} Core did not become ready within 15s.`);
@@ -352,10 +472,12 @@ export class DaemonClient {
     pathname: string,
     opts: RequestJsonOptions = {},
   ): Promise<{ status: number; data: T }> {
-    const ep =
+    const resolveEndpoint = async (): Promise<CoreEndpointInfo | null> =>
       opts.autoLaunch === false
-        ? (await this.discoverRunningCore())?.endpoint
+        ? await this.resolveRunningEndpointWithoutSpawn()
         : await this.ensureCoreRunning();
+
+    let ep = await resolveEndpoint();
     if (!ep) {
       throw new CliExitError(EXIT_ERROR, `${this.brandName} Core is not running.`);
     }
@@ -368,13 +490,31 @@ export class DaemonClient {
     const serialized = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
     const timeoutMs = opts.timeoutMs ?? 20_000;
 
-    let res = await this.sendAuthorizedJsonRequest(ep, method, fullPath, serialized, timeoutMs);
-    if (res.status === 401 && this.opts.retryOn401) {
+    let res: HttpResult;
+    try {
+      res = await this.sendAuthorizedJsonRequest(ep, method, fullPath, serialized, timeoutMs);
+    } catch (err) {
+      if (!isConnectionRefusedError(err)) throw err;
+      this.forgetCachedEndpoint();
+      const rediscovered = await resolveEndpoint();
+      if (!rediscovered) throw err;
+      ep = rediscovered;
+      res = await this.sendAuthorizedJsonRequest(ep, method, fullPath, serialized, timeoutMs);
+    }
+
+    if (res.status === 401) {
       const refreshed = await this.readControlFile();
-      if (refreshed && refreshed.token !== ep.token && isProcessAlive(refreshed.pid)) {
-        res = await this.sendAuthorizedJsonRequest(refreshed, method, fullPath, serialized, timeoutMs);
+      if (refreshed && isProcessAlive(refreshed.pid)) {
+        const tokenChanged = refreshed.token !== ep.token;
+        ep = this.rememberEndpoint(refreshed);
+        if (this.opts.retryOn401 && tokenChanged) {
+          res = await this.sendAuthorizedJsonRequest(ep, method, fullPath, serialized, timeoutMs);
+        }
+      } else {
+        this.forgetCachedEndpoint();
       }
     }
+
     const parsed = parseJsonSafe(res.body);
     if (parsed !== null && ((res.status >= 200 && res.status < 300) || opts.allowErrorPayload)) {
       return { status: res.status, data: parsed as T };

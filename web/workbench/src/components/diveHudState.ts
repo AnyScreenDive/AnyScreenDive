@@ -71,7 +71,7 @@ function findLatestRunningToolCall(messages: SwiftChatState["messages"]): SwiftT
 export function extractChatRunHint(
   state: Pick<
     SwiftChatState,
-    "messages" | "isRunning" | "isCheckingPrompt" | "activeTurnPhase" | "harnessStatus" | "pendingQuestion" | "deviceKind"
+    "messages" | "isRunning" | "isCheckingPrompt" | "activeTurnPhase" | "activeTurnStartedAtMs" | "harnessStatus" | "pendingQuestion" | "deviceKind"
   >,
   fallbackDeviceKind?: "mobile" | "browser" | "desktop",
 ): ChatRunHint {
@@ -109,7 +109,7 @@ export function extractChatRunHint(
     compilingRepairRound: activeCard?.compilingRepairRound ?? null,
     compilingMaxRepairRounds: activeCard?.compilingMaxRepairRounds ?? null,
     latestTickSummary,
-    startedAtMs: posMs(activeCard?.startedAtMs) ?? posMs(activeTool?.startedAtMs),
+    startedAtMs: posMs(activeCard?.startedAtMs) ?? posMs(activeTool?.startedAtMs) ?? posMs(state.activeTurnStartedAtMs),
     deviceKind: state.deviceKind ?? fallbackDeviceKind,
   };
 }

@@ -12,6 +12,35 @@ import type {
   TickItem,
   TokenUsage,
 } from "@anyscreendive/protocol";
+import {
+  deriveFailureKind,
+  deriveVerificationState,
+  isInconclusiveToken,
+  mergeCrossStageLedgerEntries,
+  mergeStringLists,
+  normalizeStageStatus,
+  normalizeVerdict,
+  parseFailureKind,
+  parseStringList,
+  parseVerificationState,
+  type RunFailureKind,
+  type StageVerificationState,
+} from "./run-card-fields.ts";
+
+export {
+  deriveFailureKind,
+  deriveVerificationState,
+  isInconclusiveToken,
+  mergeCrossStageLedgerEntries,
+  mergeStringLists,
+  normalizeStageStatus,
+  normalizeVerdict,
+  parseFailureKind,
+  parseStringList,
+  parseVerificationState,
+  type RunFailureKind,
+  type StageVerificationState,
+} from "./run-card-fields.ts";
 
 export interface SkydiveStageState extends StageItem {
   errorText: string | null;
@@ -24,6 +53,9 @@ export interface SkydiveRunCardState extends RunCard {
   roiCrops: RoiCropItem[];
   crossStageLedger: CrossStageLedgerEntry[];
   hasWriteAction: boolean;
+  failureKind: RunFailureKind | null;
+  attemptedWriteTools: string[];
+  totalWallSec: number | null;
   reportedInconclusiveCount: number | null;
   wallSec: number | null;
   hasVideo: boolean;
@@ -74,20 +106,6 @@ export interface SkydiveReduceContext {
   ) => string;
 }
 
-const VERDICT_MAP: Readonly<Record<string, string>> = {
-  pass: "pass",
-  passed: "pass",
-  fail: "fail",
-  failed: "fail",
-  timeout: "fail",
-  max_steps: "fail",
-  error: "fail",
-  inconclusive: "inconclusive",
-  impossible: "inconclusive",
-  skip: "skipped",
-  skipped: "skipped",
-};
-
 const STATUS_LABELS: Readonly<Record<SkydiveRunStatus, string>> = {
   compiling: "Planning",
   running: "Running",
@@ -134,16 +152,6 @@ export function runStatusOutcome(status: SkydiveRunStatus): RunOutcome | null {
   if (status === "passed") return "pass";
   if (status === "inconclusive") return "inconclusive";
   return "fail";
-}
-
-export function normalizeVerdict(raw: unknown): string | null {
-  const key = asStr(raw).trim().toLowerCase();
-  return key ? (VERDICT_MAP[key] ?? null) : null;
-}
-
-export function isInconclusiveToken(raw: unknown): boolean {
-  const key = asStr(raw).trim().toLowerCase();
-  return key === "inconclusive" || key === "impossible";
 }
 
 export function isStageInconclusive(stage: Pick<SkydiveStageState, "auditVerdict" | "stageStatus" | "keyPoints">): boolean {
@@ -196,6 +204,8 @@ export function createEmptyStage(index: number, act = "", mode = "s1"): SkydiveS
     auditVerdict: null,
     auditTier: null,
     auditReason: null,
+    auditObserved: null,
+    verificationState: "executed_unverified",
     frameRelativePath: null,
     frameURLString: null,
     framePaths: [],
@@ -221,7 +231,9 @@ export function createInitialRunCard(opts: {
     title: opts.title,
     status: "compiling",
     outcome: null,
+    failureKind: null,
     hasWriteAction: Boolean(opts.hasWriteAction),
+    attemptedWriteTools: [],
     errorText: null,
     stagesPassed: 0,
     totalStages: 0,
@@ -231,6 +243,7 @@ export function createInitialRunCard(opts: {
     runDirectoryPath: opts.runDirectoryPath,
     hasReportFile: false,
     totalTimelineSec: null,
+    totalWallSec: null,
     stages: [],
     ticks: [],
     setupSteps: [],
@@ -267,6 +280,8 @@ function parseKeyPoints(raw: unknown, stageIndex: number): KeyPointItem[] {
     if (!point) return [];
     const verdict = (normalizeVerdict(rec.verdict) ?? asStr(rec.verdict).trim()) || null;
     const inconclusive = Boolean(rec.inconclusive) || isInconclusiveToken(verdict);
+    const videoTimeMs = finiteNum(rec.video_time_ms ?? rec.videoTimeMs);
+    const videoTimeSec = finiteNum(rec.video_time_sec ?? rec.videoTimeSec);
     return [
       {
         index: finiteInt(rec.index) ?? i + 1,
@@ -278,7 +293,7 @@ function parseKeyPoints(raw: unknown, stageIndex: number): KeyPointItem[] {
         evidence: asStr(rec.evidence ?? rec.reason).trim(),
         observed: asStr(rec.observed).trim() || null,
         framePath: asStr(rec.frame_path ?? rec.framePath).trim() || null,
-        videoTimeSec: finiteNum(rec.video_time_sec ?? rec.videoTimeSec),
+        videoTimeSec: videoTimeSec ?? (videoTimeMs !== null ? videoTimeMs / 1000 : null),
       },
     ];
   });
@@ -309,12 +324,18 @@ function parseRoiCrops(raw: unknown, fallbackStage?: number): RoiCropItem[] {
 
 function parseLedger(raw: unknown): CrossStageLedgerEntry[] {
   if (!Array.isArray(raw)) return [];
-  return raw.flatMap((entry) => {
+  const parsed = raw.flatMap((entry) => {
     const rec = asRec(entry);
     if (!rec) return [];
     const key = asStr(rec.key).trim();
     const value = asStr(rec.value).trim();
     if (!key || !value) return [];
+    const verified =
+      typeof rec.verified === "boolean"
+        ? rec.verified
+        : typeof rec.is_verified === "boolean"
+          ? rec.is_verified
+          : undefined;
     return [
       {
         key,
@@ -322,9 +343,142 @@ function parseLedger(raw: unknown): CrossStageLedgerEntry[] {
         stageIndex: finiteInt(rec.stage_index ?? rec.stageIndex) ?? 0,
         framePath: asStr(rec.frame_path ?? rec.framePath).trim() || null,
         source: asStr(rec.source).trim() || "model",
+        ...(verified !== undefined ? { verified } : {}),
       },
     ];
   });
+  return mergeCrossStageLedgerEntries([], parsed);
+}
+
+function settledFramePathFromCheckpoints(raw: unknown): string | null {
+  if (!Array.isArray(raw)) return null;
+  for (const entry of [...raw].reverse()) {
+    const rec = asRec(entry);
+    if (!rec) continue;
+    const label = asStr(rec.label).trim().toLowerCase();
+    const fp = asStr(rec.frame_path ?? rec.framePath).trim();
+    if (fp && (label.includes("settled") || label.includes("final"))) return fp;
+  }
+  return null;
+}
+
+function applyAuditPayload(
+  card: SkydiveRunCardState,
+  stage: SkydiveStageState,
+  rawAudit: Record<string, unknown>,
+  stageIndex: number,
+): void {
+  const rawVerdict = rawAudit.verdict ?? rawAudit.audit_verdict;
+  const verdict = (normalizeVerdict(rawVerdict) ?? asStr(rawVerdict).trim()) || null;
+  const inconclusive = isInconclusiveToken(verdict) || Boolean(rawAudit.inconclusive);
+  stage.auditVerdict = inconclusive ? "inconclusive" : verdict;
+  stage.auditPassed = inconclusive
+    ? false
+    : typeof rawAudit.passed === "boolean"
+      ? rawAudit.passed
+      : typeof rawAudit.ok === "boolean"
+        ? rawAudit.ok
+        : verdict === "pass";
+  const rawTier = rawAudit.tier ?? rawAudit.audit_tier;
+  stage.auditTier = rawTier !== undefined && rawTier !== null ? String(rawTier).trim() || null : null;
+  stage.auditReason = asStr(rawAudit.why ?? rawAudit.reason ?? rawAudit.audit_reason).trim() || null;
+  const auditMeta = asRec(rawAudit.meta);
+  const observed = asStr(
+    rawAudit.observed ??
+      auditMeta?.observed ??
+      rawAudit.audit_observed ??
+      rawAudit.auditObserved,
+  ).trim();
+  if (observed) stage.auditObserved = observed;
+  if (Array.isArray(rawAudit.frame_paths)) {
+    stage.framePaths = rawAudit.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+  }
+  if (Array.isArray(rawAudit.key_points_checked ?? rawAudit.key_points)) {
+    stage.keyPoints = parseKeyPoints(rawAudit.key_points_checked ?? rawAudit.key_points, stageIndex);
+  }
+  if (Array.isArray(rawAudit.roi_crops)) {
+    const crops = parseRoiCrops(rawAudit.roi_crops, stageIndex);
+    stage.roiCrops = crops;
+    card.roiCrops.push(...crops);
+  }
+  if (Array.isArray(rawAudit.cross_stage_ledger)) {
+    card.crossStageLedger = mergeCrossStageLedgerEntries(
+      card.crossStageLedger,
+      parseLedger(rawAudit.cross_stage_ledger),
+    );
+  }
+}
+
+/**
+ * Applies supplemental `summary.json`/`run_summary` fields (stages, ledger, write tools,
+ * failure kind, wall time) without altering the already-resolved run status.
+ */
+export function applySkydiveSummarySnapshot(
+  card: SkydiveRunCardState,
+  summary: Record<string, unknown>,
+): SkydiveRunCardState {
+  const meta = asRec(summary.meta) ?? {};
+  const totalWallSec = finiteNum(
+    summary.total_wall_sec ?? summary.totalWallSec ?? meta.total_wall_sec ?? meta.totalWallSec,
+  );
+  if (totalWallSec !== null) card.totalWallSec = totalWallSec;
+  const failureKind = parseFailureKind(
+    summary.failure_kind ?? summary.failureKind ?? meta.failure_kind ?? meta.failureKind,
+  );
+  if (failureKind !== null) card.failureKind = failureKind;
+  const attempted = parseStringList(
+    summary.attempted_write_tools ??
+      summary.attemptedWriteTools ??
+      meta.attempted_write_tools ??
+      meta.attemptedWriteTools,
+  );
+  if (attempted.length) card.attemptedWriteTools = mergeStringLists(card.attemptedWriteTools ?? [], attempted);
+  if (summary.has_write_action === true || summary.hasWriteAction === true) card.hasWriteAction = true;
+  if (Array.isArray(summary.cross_stage_ledger)) {
+    card.crossStageLedger = mergeCrossStageLedgerEntries(
+      card.crossStageLedger ?? [],
+      parseLedger(summary.cross_stage_ledger),
+    );
+  }
+  if (Array.isArray(summary.roi_crops)) {
+    card.roiCrops.push(...parseRoiCrops(summary.roi_crops));
+  }
+  if (Array.isArray(summary.stages)) {
+    for (const rawStage of summary.stages) {
+      const rec = asRec(rawStage);
+      if (!rec) continue;
+      const idx = finiteInt(rec.stage_index ?? rec.stageIndex ?? rec.index) ?? 1;
+      const stage = ensureStage(card, idx);
+      if (!stage.act && (rec.goal || rec.stage_name || rec.act)) {
+        stage.act = asStr(rec.goal ?? rec.stage_name ?? rec.act).trim();
+      }
+      const rawStatus = normalizeStageStatus(rec.status ?? rec.stage_status);
+      if (rawStatus) stage.stageStatus = rawStatus;
+      if (rec.error) stage.errorText = asStr(rec.error).trim();
+      if (rec.frame_path) stage.frameRelativePath = asStr(rec.frame_path).trim();
+      else if (!stage.frameRelativePath) {
+        const ckptFrame = settledFramePathFromCheckpoints(rec.checkpoints);
+        if (ckptFrame) stage.frameRelativePath = ckptFrame;
+      }
+      const nestedAudit = asRec(rec.audit);
+      if (nestedAudit) applyAuditPayload(card, stage, nestedAudit, idx);
+      const topObserved = asStr(rec.audit_observed ?? rec.auditObserved ?? rec.observed).trim();
+      if (topObserved) stage.auditObserved = topObserved;
+      if (Array.isArray(rec.frame_paths)) {
+        stage.framePaths = rec.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+      }
+      if (Array.isArray(rec.roi_crops)) {
+        const crops = parseRoiCrops(rec.roi_crops, idx);
+        stage.roiCrops = crops;
+        card.roiCrops.push(...crops);
+      }
+      const explicitVerification = parseVerificationState(
+        rec.verification_state ?? rec.verificationState,
+      );
+      stage.verificationState = explicitVerification ?? deriveVerificationState(stage);
+    }
+  }
+  return card;
 }
 
 function ensureStage(card: SkydiveRunCardState, index: number): SkydiveStageState {
@@ -429,6 +583,24 @@ export function applySkydiveEvent(
   if (event.has_write_action === true || event.hasWriteAction === true) {
     card.hasWriteAction = true;
   }
+  const eventMeta = asRec(event.meta);
+  const attemptedTools = parseStringList(
+    event.attempted_write_tools ??
+      event.attemptedWriteTools ??
+      eventMeta?.attempted_write_tools ??
+      eventMeta?.attemptedWriteTools,
+  );
+  if (attemptedTools.length) {
+    card.attemptedWriteTools = mergeStringLists(card.attemptedWriteTools ?? [], attemptedTools);
+  }
+  const eventTotalWallSec = finiteNum(
+    event.total_wall_sec ?? event.totalWallSec ?? eventMeta?.total_wall_sec ?? eventMeta?.totalWallSec,
+  );
+  if (eventTotalWallSec !== null) card.totalWallSec = eventTotalWallSec;
+  const eventFailureKind = parseFailureKind(
+    event.failure_kind ?? event.failureKind ?? eventMeta?.failure_kind ?? eventMeta?.failureKind,
+  );
+  if (eventFailureKind !== null) card.failureKind = eventFailureKind;
 
   switch (kind) {
     case "run_start": {
@@ -477,6 +649,16 @@ export function applySkydiveEvent(
       emitVisualCueFromAction(event, ctx);
       break;
     }
+    case "checkpoint": {
+      const idx = finiteInt(event.stage_index ?? event.stage) ?? 0;
+      const label = asStr(event.label).trim().toLowerCase();
+      const fp = asStr(event.frame_path ?? event.framePath).trim();
+      if (idx > 0 && fp && (label.includes("settled") || label.includes("final"))) {
+        const st = ensureStage(card, idx);
+        st.frameRelativePath = fp;
+      }
+      break;
+    }
     case "tick":
     case "action": {
       const stageIdx = finiteInt(event.stage_index ?? event.stage) ?? 1;
@@ -502,10 +684,20 @@ export function applySkydiveEvent(
       break;
     }
     case "tool": {
-      if (event.read_only === false || event.readOnly === false) {
-        card.hasWriteAction = true;
-      }
       const name = asStr(event.tool_name ?? event.tool ?? event.name).trim();
+      const writeFlag =
+        typeof event.write_action === "boolean"
+          ? event.write_action
+          : typeof event.writeAction === "boolean"
+            ? event.writeAction
+            : undefined;
+      const isWrite = writeFlag !== undefined ? writeFlag : event.read_only === false || event.readOnly === false;
+      if (isWrite) {
+        card.hasWriteAction = true;
+        if (name && event.ok !== false) {
+          card.attemptedWriteTools = mergeStringLists(card.attemptedWriteTools ?? [], [name]);
+        }
+      }
       if (name) {
         emitProgress(ctx, event, { text: `Tool: ${name}`, stageIndex: finiteInt(event.stage_index) ?? null, phase: "tool" });
       }
@@ -518,63 +710,47 @@ export function applySkydiveEvent(
       if (!st.act && (event.goal || event.stage_name)) {
         st.act = asStr(event.goal ?? event.stage_name).trim();
       }
-      const rawStatus = (normalizeVerdict(event.status ?? event.stage_status) ?? asStr(event.status).trim()) || null;
+      const rawStatus = normalizeStageStatus(event.status ?? event.stage_status);
       st.stageStatus = rawStatus;
       if (event.error) st.errorText = asStr(event.error).trim();
       if (event.frame_path) st.frameRelativePath = asStr(event.frame_path).trim();
+      else if (!st.frameRelativePath) {
+        const ckptFrame = settledFramePathFromCheckpoints(event.checkpoints);
+        if (ckptFrame) st.frameRelativePath = ckptFrame;
+      }
       if (Array.isArray(event.frame_paths)) {
         st.framePaths = event.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
       }
       const nestedAudit = asRec(event.audit);
-      if (nestedAudit) {
-        const verdict = (normalizeVerdict(nestedAudit.verdict) ?? asStr(nestedAudit.verdict).trim()) || null;
-        const inc = isInconclusiveToken(verdict);
-        st.auditVerdict = inc ? "inconclusive" : verdict;
-        st.auditPassed = inc ? false : typeof nestedAudit.ok === "boolean" ? nestedAudit.ok : verdict === "pass";
-        st.auditReason = asStr(nestedAudit.why ?? nestedAudit.reason).trim() || null;
-        st.auditTier = nestedAudit.tier != null ? String(nestedAudit.tier) : null;
-      }
+      if (nestedAudit) applyAuditPayload(card, st, nestedAudit, idx);
+      const topObserved = asStr(
+        event.audit_observed ?? event.auditObserved ?? event.observed,
+      ).trim();
+      if (topObserved) st.auditObserved = topObserved;
       if (Array.isArray(event.roi_crops)) {
         const crops = parseRoiCrops(event.roi_crops, idx);
         st.roiCrops = crops;
         card.roiCrops.push(...crops);
       }
       if (Array.isArray(event.ledger_entries)) {
-        card.crossStageLedger.push(...parseLedger(event.ledger_entries));
+        card.crossStageLedger = mergeCrossStageLedgerEntries(
+          card.crossStageLedger,
+          parseLedger(event.ledger_entries),
+        );
       }
+      st.verificationState =
+        parseVerificationState(event.verification_state ?? event.verificationState) ??
+        deriveVerificationState(st);
       recountStages(card);
       break;
     }
     case "audit_result": {
       const idx = finiteInt(event.stage_index ?? event.index) ?? 1;
       const st = ensureStage(card, idx);
-      const verdict = (normalizeVerdict(event.verdict ?? event.audit_verdict) ?? asStr(event.verdict).trim()) || null;
-      const inconclusive = isInconclusiveToken(verdict) || Boolean(event.inconclusive);
-      st.auditVerdict = inconclusive ? "inconclusive" : verdict;
-      st.auditPassed = inconclusive
-        ? false
-        : typeof event.passed === "boolean"
-          ? event.passed
-          : typeof event.ok === "boolean"
-            ? event.ok
-            : verdict === "pass";
-      const rawTier = event.tier ?? event.audit_tier;
-      st.auditTier = rawTier !== undefined && rawTier !== null ? String(rawTier).trim() || null : null;
-      st.auditReason = asStr(event.why ?? event.reason ?? event.audit_reason).trim() || null;
-      if (Array.isArray(event.frame_paths)) {
-        st.framePaths = event.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
-      }
-      if (Array.isArray(event.key_points_checked ?? event.key_points)) {
-        st.keyPoints = parseKeyPoints(event.key_points_checked ?? event.key_points, idx);
-      }
-      if (Array.isArray(event.roi_crops)) {
-        const crops = parseRoiCrops(event.roi_crops, idx);
-        st.roiCrops = crops;
-        card.roiCrops.push(...crops);
-      }
-      if (Array.isArray(event.cross_stage_ledger)) {
-        card.crossStageLedger.push(...parseLedger(event.cross_stage_ledger));
-      }
+      applyAuditPayload(card, st, event, idx);
+      st.verificationState =
+        parseVerificationState(event.verification_state ?? event.verificationState) ??
+        deriveVerificationState(st);
       recountStages(card);
       emitProgress(ctx, event, {
         text: `Stage ${idx} audit: ${st.auditVerdict ?? (st.auditPassed ? "pass" : "fail")}`,
@@ -596,7 +772,22 @@ export function applySkydiveEvent(
       const usage = parseTokenUsage(event.token_usage ?? event.tokenUsage ?? meta?.token_usage ?? meta?.tokenUsage);
       if (usage) card.tokenUsage = usage;
       if (Array.isArray(event.roi_crops)) card.roiCrops.push(...parseRoiCrops(event.roi_crops));
-      if (Array.isArray(event.cross_stage_ledger)) card.crossStageLedger.push(...parseLedger(event.cross_stage_ledger));
+      if (Array.isArray(event.cross_stage_ledger)) {
+        card.crossStageLedger = mergeCrossStageLedgerEntries(
+          card.crossStageLedger,
+          parseLedger(event.cross_stage_ledger),
+        );
+      }
+      if (Array.isArray(event.stages)) {
+        applySkydiveSummarySnapshot(card, {
+          stages: event.stages,
+          ...(event.total_wall_sec !== undefined ? { total_wall_sec: event.total_wall_sec } : {}),
+          ...(event.failure_kind !== undefined ? { failure_kind: event.failure_kind } : {}),
+          ...(event.attempted_write_tools !== undefined
+            ? { attempted_write_tools: event.attempted_write_tools }
+            : {}),
+        });
+      }
       const errText = asStr(event.error ?? meta?.fatal_error ?? meta?.error).trim();
       if (errText) card.errorText = errText;
       if (typeof event.has_video === "boolean") card.hasVideo = event.has_video;
@@ -620,6 +811,13 @@ export function applySkydiveEvent(
         });
       card.status = status;
       card.outcome = runStatusOutcome(status);
+      const explicitFailureKind = parseFailureKind(
+        event.failure_kind ?? event.failureKind ?? meta?.failure_kind ?? meta?.failureKind,
+      );
+      card.failureKind = explicitFailureKind ?? deriveFailureKind(card);
+      for (const stage of card.stages) {
+        if (!stage.verificationState) stage.verificationState = deriveVerificationState(stage);
+      }
       card.hasReportFile = true;
       const label = ctx?.formatStatusLabel ? ctx.formatStatusLabel(status) : statusLabelSafe(status);
       emitProgress(ctx, event, { text: `Run ${label}`, phase: "done" });
@@ -655,7 +853,8 @@ export function reduceSkydiveEvent(
     ticks: [...card.ticks],
     setupSteps: card.setupSteps.map((st) => ({ ...st })),
     roiCrops: [...card.roiCrops],
-    crossStageLedger: [...card.crossStageLedger],
+    crossStageLedger: card.crossStageLedger.map((entry) => ({ ...entry })),
+    attemptedWriteTools: [...(card.attemptedWriteTools ?? [])],
   };
   return applySkydiveEvent(clone, event, ctx);
 }

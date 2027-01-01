@@ -2,6 +2,7 @@ import { OspPluginError, toJsonSchema } from "@anyscreendive/protocol";
 import { z } from "zod";
 import { normalizeBrowserUrl } from "./browser-discovery.ts";
 import type { ChromeCdpSession } from "./cdp-session.ts";
+import { DEFAULT_PAGE_TEXT_MAX_CHARS, MAX_PAGE_TEXT_CHARS } from "./dom-helpers.ts";
 import {
   CookieInputSchema,
   HeaderRuleSchema,
@@ -89,6 +90,12 @@ const SetMockArgs = z.object({
   replace: z.boolean().default(true),
 });
 
+const GetPageTextArgs = z.object({
+  selector: z.string().trim().min(1).optional(),
+  offset: z.number().int().min(0).default(0),
+  maxChars: z.number().int().min(1).max(MAX_PAGE_TEXT_CHARS).default(DEFAULT_PAGE_TEXT_MAX_CHARS),
+});
+
 const SetCookiesArgs = z.object({
   cookies: z.array(CookieInputSchema),
   clear: z.boolean().default(false),
@@ -121,6 +128,7 @@ export interface ChromeToolDefinition {
   readonly timeoutMs: number;
   readonly readOnly: boolean;
   readonly idempotent: boolean;
+  readonly writeAction: boolean;
   readonly isSetupTool?: boolean;
   readonly metaArgBindings?: Record<string, string>;
 }
@@ -133,6 +141,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 30_000,
     readOnly: false,
     idempotent: true,
+    writeAction: false,
     isSetupTool: true,
     metaArgBindings: { url: "target_url" },
   },
@@ -143,6 +152,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 10_000,
     readOnly: true,
     idempotent: true,
+    writeAction: false,
   },
   {
     name: "switch_tab",
@@ -151,6 +161,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 15_000,
     readOnly: false,
     idempotent: true,
+    writeAction: false,
   },
   {
     name: "http_count",
@@ -159,6 +170,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 10_000,
     readOnly: true,
     idempotent: true,
+    writeAction: false,
   },
   ...([
     ["new_tab", "Open and activate a new browser tab with an optional URL.", NewTabArgs, false, 30_000],
@@ -168,7 +180,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     ["resize_viewport", "Resize the active browser viewport.", ResizeViewportArgs, true, 15_000],
     ["reconnect", "Reattach CDP to the active browser tab.", EmptyArgs, false, 15_000],
   ] as const).map(([name, description, schema, idempotent, timeoutMs]) => ({
-    name, description, params: toJsonSchema(schema), timeoutMs, readOnly: false, idempotent,
+    name, description, params: toJsonSchema(schema), timeoutMs, readOnly: false, idempotent, writeAction: false,
   })),
   {
     name: "locate_elements",
@@ -177,22 +189,34 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 10_000,
     readOnly: true,
     idempotent: true,
+    writeAction: false,
+  },
+  {
+    name: "get_page_text",
+    description: "Return a bounded read-only text snapshot slice of the current page body or a CSS selector subtree (offset/maxChars pagination, max 16000 chars).",
+    params: toJsonSchema(GetPageTextArgs),
+    timeoutMs: 10_000,
+    readOnly: true,
+    idempotent: true,
+    writeAction: false,
   },
   {
     name: "page_diagnostics",
-    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors, and mock hit summary.",
+    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors/warnings, and mock hit summary.",
     params: toJsonSchema(z.object({ sinceMs: z.number().finite().nonnegative().optional() })),
     timeoutMs: 10_000,
     readOnly: true,
     idempotent: true,
+    writeAction: false,
   },
   {
     name: "eval_console_errors",
-    description: "Return recent browser console errors, warnings, asserts, and uncaught exceptions.",
+    description: "Return recent browser console errors, warnings, asserts, and uncaught exceptions separated by level.",
     params: toJsonSchema(EmptyArgs),
     timeoutMs: 10_000,
     readOnly: true,
     idempotent: true,
+    writeAction: false,
   },
   {
     name: "set_http_mock",
@@ -201,6 +225,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 10_000,
     readOnly: false,
     idempotent: true,
+    writeAction: true,
   },
   {
     name: "clear_http_mock",
@@ -209,14 +234,16 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 10_000,
     readOnly: false,
     idempotent: true,
+    writeAction: true,
   },
   {
     name: "clear_network_log",
-    description: "Clear captured HTTP responses, console errors, failed requests, and inflight tracking.",
+    description: "Clear captured HTTP responses, console errors/warnings, failed requests, and inflight tracking.",
     params: toJsonSchema(EmptyArgs),
     timeoutMs: 10_000,
     readOnly: false,
     idempotent: true,
+    writeAction: false,
   },
   {
     name: "set_cookies",
@@ -225,6 +252,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 15_000,
     readOnly: false,
     idempotent: true,
+    writeAction: true,
   },
   {
     name: "seed_storage",
@@ -233,6 +261,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 20_000,
     readOnly: false,
     idempotent: true,
+    writeAction: true,
   },
   {
     name: "set_headers",
@@ -241,6 +270,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     timeoutMs: 10_000,
     readOnly: false,
     idempotent: true,
+    writeAction: true,
   },
 ];
 
@@ -431,12 +461,38 @@ export async function executeChromeTool(
           fatal: false,
         };
       }
-      case "eval_console_errors": {
-        const errors = session.network.consoleErrors.slice(-20);
+      case "get_page_text": {
+        const parsed = GetPageTextArgs.safeParse(rawArgs);
+        if (!parsed.success) return { ok: false, summary: "Invalid get_page_text args", error: "INVALID_ARGS", fatal: false };
+        const res = await session.getPageText({
+          selector: parsed.data.selector,
+          offset: parsed.data.offset,
+          maxChars: parsed.data.maxChars,
+        });
+        if ("error" in res) {
+          return {
+            ok: false,
+            summary: res.error === "INVALID_SELECTOR" ? `Invalid CSS selector: ${res.selector}` : `Selector not found: ${res.selector}`,
+            data: { ...res },
+            error: res.error,
+            fatal: false,
+          };
+        }
         return {
           ok: true,
-          summary: `${errors.length} console error(s)`,
-          data: { count: errors.length, errors },
+          summary: `${res.text.length} char(s) (offset ${res.offset}/${res.totalChars}${res.truncated ? `, nextOffset ${res.nextOffset}` : ""})`,
+          data: { ...res },
+          error: null,
+          fatal: false,
+        };
+      }
+      case "eval_console_errors": {
+        const errors = session.network.consoleErrors.slice(-20);
+        const warnings = session.network.consoleWarnings.slice(-20);
+        return {
+          ok: true,
+          summary: `${errors.length} console error(s), ${warnings.length} console warning(s)`,
+          data: { count: errors.length, errors, warningsCount: warnings.length, warnings },
           error: null,
           fatal: false,
         };
@@ -459,7 +515,7 @@ export async function executeChromeTool(
       }
       case "clear_network_log": {
         session.clearNetworkLog();
-        return { ok: true, summary: "Cleared network log, console errors, and failed requests", data: { cleared: true }, error: null, fatal: false };
+        return { ok: true, summary: "Cleared network log, console errors/warnings, and failed requests", data: { cleared: true }, error: null, fatal: false };
       }
       case "set_cookies": {
         const parsed = SetCookiesArgs.safeParse(rawArgs);

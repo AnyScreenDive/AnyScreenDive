@@ -16,7 +16,7 @@ import {
 import type { DeviceItemDTO } from "../store/types";
 import {
   INITIAL_STATE, registerActiveChatDispatcher,
-  type FillSignal, type PlatformKind, type SwiftChatState, type SwiftStreamDelta,
+  type FillSignal, type PlatformKind, type RunStatusListener, type SwiftChatState, type SwiftStreamDelta,
 } from "./types";
 
 export const LONG_TASK_THRESHOLD_MS = 50;
@@ -82,7 +82,7 @@ export interface ChatWorkbenchViewProps {
   standalone?: boolean;
   className?: string;
   onSessionChange?: (sessionId: string | null) => void;
-  onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
+  onRunStatusChange?: RunStatusListener;
   onRunHintChange?: (hint: ChatRunHint) => void;
   onOpenReport?: (runId: string) => void;
   stopGenerationRef?: import("react").RefObject<(() => void) | null>;
@@ -95,7 +95,7 @@ export interface ChatAppProps {
   readonly device: DeviceItemDTO;
   readonly sessionId?: string | null;
   readonly onSessionChange?: (sessionId: string | null) => void;
-  readonly onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
+  readonly onRunStatusChange?: RunStatusListener;
   readonly onRunHintChange?: (hint: ChatRunHint) => void;
   readonly onOpenReport?: (runId: string) => void;
   readonly stopGenerationRef?: import("react").RefObject<(() => void) | null>;
@@ -182,7 +182,7 @@ export function ChatWorkbenchView({
             hostKind: resolvedHostKind,
             shell: resolvedShell,
             onSessionChange: (id) => onSessionChangeRef.current?.(id),
-            onRunStatusChange: (status) => onRunStatusChangeRef.current?.(status),
+            onRunStatusChange: (status, info) => onRunStatusChangeRef.current?.(status, info),
           }),
     [externalTransport, serial, pluginId, deviceId, baseUrl, resolvedHostKind, resolvedShell],
   );
@@ -215,6 +215,7 @@ export function ChatWorkbenchView({
     onRunHintChangeRef.current?.(runHint);
   }, [runHint]);
   const isThinkingActive = state.activeTurnPhase === "thinking" || (Boolean(state.isRunning) && lastMessage?.turnPhase === "thinking");
+  const activeTurnStartedAtMs = state.activeTurnStartedAtMs ?? null;
   const sessionPrefix = state.activeSessionId ?? "";
   const pendingThinkingKey = `${sessionPrefix}:__pending__`;
   const anchorMsgId = lastMessage && lastMessage.role !== "user" && !isCompactionMessage(lastMessage) ? lastMessage.id : "__pending__";
@@ -225,8 +226,9 @@ export function ChatWorkbenchView({
     setThinkingTimer((prev) => advanceThinkingTimer(prev, {
       key: thinkingAnchorKey, pendingKey: pendingThinkingKey, isTurnRunning,
       isThinking: isThinkingActive, baselineDurationMs: thinkingBaselineMs, nowMs: Date.now(),
+      ...(isThinkingActive && activeTurnStartedAtMs !== null ? { externalStartedAtMs: activeTurnStartedAtMs } : {}),
     }));
-  }, [isTurnRunning, isThinkingActive, pendingThinkingKey, thinkingAnchorKey, thinkingBaselineMs]);
+  }, [isTurnRunning, isThinkingActive, pendingThinkingKey, thinkingAnchorKey, thinkingBaselineMs, activeTurnStartedAtMs]);
 
   const thinkingMatches = thinkingTimer !== null && (
     thinkingTimer.key === thinkingAnchorKey ||

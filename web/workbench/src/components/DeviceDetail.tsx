@@ -232,10 +232,21 @@ export function DeviceDetail({
     }
   }, []);
 
-  const handleRunStatusChange = useCallback((status: "idle" | "running" | "needs_input" | "error") => {
-    setRunStatus(status);
-    setRunStartedAtMs((prev) => (status === "running" || status === "needs_input" ? (prev ?? Date.now()) : null));
-  }, []);
+  const handleRunStatusChange = useCallback(
+    (status: "idle" | "running" | "needs_input" | "error", info?: { startedAtMs?: number | null }) => {
+      setRunStatus(status);
+      const reportedStartedAtMs =
+        typeof info?.startedAtMs === "number" && Number.isFinite(info.startedAtMs) && info.startedAtMs > 0
+          ? info.startedAtMs
+          : null;
+      setRunStartedAtMs((prev) =>
+        status === "running" || status === "needs_input"
+          ? (reportedStartedAtMs ?? prev ?? Date.now())
+          : null,
+      );
+    },
+    [],
+  );
 
   const handleOpenReport = useCallback(
     (runId: string) => {

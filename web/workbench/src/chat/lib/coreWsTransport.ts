@@ -5,6 +5,7 @@ import type { LlmModelConfigDTO } from "../../store/types.ts";
 import {
   INITIAL_STATE,
   type ChatAction,
+  type RunStatusListener,
   type SwiftChatMessage,
   type SwiftChatState,
   type SwiftSkillDescriptor,
@@ -15,9 +16,12 @@ import {
   applyMicroPatch,
   asRec,
   buildAskUserHttpPayload,
+  hydrateSessionSnapshotState,
   normalizePersistedMessage,
+  resolveSessionSnapshotActiveAssistantMsgId,
   type AgUiReductionResult,
   type ChatStateMicroPatch,
+  type SessionSnapshotDTO,
 } from "./coreWsEventReducer.ts";
 import {
   createWebShellCapabilities,
@@ -63,7 +67,7 @@ export interface CoreWSTransportOptions {
   reconnectMaxDelayMs?: number;
   locationOrigin?: string;
   onSessionChange?: (sessionId: string | null) => void;
-  onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
+  onRunStatusChange?: RunStatusListener;
 }
 
 const WS_OPEN = 1;
@@ -83,7 +87,7 @@ export class CoreWSTransport implements HostTransport {
   private readonly reconnectMaxDelayMs: number;
   private readonly locationOrigin: string;
   private readonly onSessionChange?: (sessionId: string | null) => void;
-  private readonly onRunStatusChange?: (status: "idle" | "running" | "needs_input" | "error") => void;
+  private readonly onRunStatusChange?: RunStatusListener;
   private ws: ReconnectingWebSocket | null = null;
   private disposed = false;
   private _lastSeq = 0;
@@ -147,6 +151,8 @@ export class CoreWSTransport implements HostTransport {
       pendingQuestion: null,
       followUpQueue: [],
       activeTurnPhase: "idle",
+      activeTurnStartedAtMs: null,
+      activeThinkingDurationMs: null,
       contextWindowState: null,
     });
     this.onRunStatusChange?.("idle");
@@ -158,30 +164,19 @@ export class CoreWSTransport implements HostTransport {
     try {
       const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, { credentials: "same-origin" });
       if (!res.ok) return;
-      const json = (await res.json()) as {
-        session?: {
-          messages?: Array<Record<string, unknown>>;
-          pendingQuestion?: SwiftChatState["pendingQuestion"];
-          contextWindowState?: SwiftChatState["contextWindowState"];
-          modelId?: string | null;
-          isRunning?: boolean;
-        };
-      };
+      const json = (await res.json()) as { session?: SessionSnapshotDTO };
       const proj = json.session;
       if (!proj || this.disposed || this.sessionEpoch !== epoch || this.currentState.activeSessionId !== targetSessionId) return;
       if (!forceReconcile && this.currentState.isRunning) return;
       if (!forceReconcile && this.currentState.messages.length > 0) return;
-      const persistedMessages = (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i));
-      if (forceReconcile && persistedMessages.length < this.currentState.messages.length) return;
-      this.emitState({
-        ...this.currentState,
-        messages: persistedMessages,
-        isRunning: Boolean(proj.isRunning),
-        pendingQuestion: proj.pendingQuestion ?? null,
-        contextWindowState: proj.contextWindowState ?? null,
-        ...(proj.modelId ? { piModel: proj.modelId } : {}),
-      });
-      this.onRunStatusChange?.(proj.pendingQuestion ? "needs_input" : proj.isRunning ? "running" : "idle");
+      const hydrated = hydrateSessionSnapshotState(this.currentState, proj);
+      if (forceReconcile && hydrated.messages.length < this.currentState.messages.length) return;
+      this.activeAssistantMsgId = resolveSessionSnapshotActiveAssistantMsgId(proj, hydrated.messages);
+      this.emitState(hydrated);
+      this.onRunStatusChange?.(
+        hydrated.pendingQuestion ? "needs_input" : hydrated.isRunning ? "running" : "idle",
+        hydrated.isRunning ? { startedAtMs: hydrated.activeTurnStartedAtMs ?? null } : undefined,
+      );
     } catch {
       /* keep local state if offline */
     }
@@ -246,12 +241,7 @@ export class CoreWSTransport implements HostTransport {
     let availablePiModels: string[] | null = null;
     let configuredPiModel: string | null = null;
     let skills: SwiftSkillDescriptor[] | null = null;
-    let loadedSession: {
-      messages: SwiftChatMessage[];
-      pendingQuestion: SwiftChatState["pendingQuestion"];
-      contextWindowState: SwiftChatState["contextWindowState"];
-      modelId?: string | null;
-    } | null = null;
+    let loadedSession: SessionSnapshotDTO | null = null;
     try {
       const srSettings = await fetch(`${this.apiBase()}/api/v1/settings`, { credentials: "same-origin" });
       if (srSettings.ok) {
@@ -287,23 +277,9 @@ export class CoreWSTransport implements HostTransport {
       if (initialSid) {
         const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(initialSid)}`, { credentials: "same-origin" });
         if (res.ok) {
-          const json = (await res.json()) as {
-            session?: {
-              messages?: Array<Record<string, unknown>>;
-              pendingQuestion?: SwiftChatState["pendingQuestion"];
-              contextWindowState?: SwiftChatState["contextWindowState"];
-              modelId?: string | null;
-            };
-          };
+          const json = (await res.json()) as { session?: SessionSnapshotDTO };
           const proj = json.session;
-          if (proj) {
-            loadedSession = {
-              messages: (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i)),
-              pendingQuestion: proj.pendingQuestion ?? null,
-              contextWindowState: proj.contextWindowState ?? null,
-              modelId: proj.modelId,
-            };
-          }
+          if (proj) loadedSession = proj;
         }
       }
     } catch {
@@ -315,16 +291,19 @@ export class CoreWSTransport implements HostTransport {
     if (availablePiModels) next = { ...next, availablePiModels };
     if (configuredPiModel && !next.piModel) next = { ...next, piModel: configuredPiModel };
     if (skills) next = { ...next, skills };
+    let appliedSessionSnapshot = false;
     if (loadedSession && next.activeSessionId === initialSid && !next.isRunning && next.messages.length === 0) {
-      next = {
-        ...next,
-        messages: loadedSession.messages,
-        pendingQuestion: loadedSession.pendingQuestion,
-        contextWindowState: loadedSession.contextWindowState,
-        ...(loadedSession.modelId ? { piModel: loadedSession.modelId } : {}),
-      };
+      next = hydrateSessionSnapshotState(next, loadedSession);
+      this.activeAssistantMsgId = resolveSessionSnapshotActiveAssistantMsgId(loadedSession, next.messages);
+      appliedSessionSnapshot = true;
     }
     this.emitState(next);
+    if (appliedSessionSnapshot) {
+      this.onRunStatusChange?.(
+        next.pendingQuestion ? "needs_input" : next.isRunning ? "running" : "idle",
+        next.isRunning ? { startedAtMs: next.activeTurnStartedAtMs ?? null } : undefined,
+      );
+    }
   }
 
   private enqueueFollowUpItem(text: string, images?: SwiftChatMessage["images"]): void {
@@ -469,7 +448,7 @@ export class CoreWSTransport implements HostTransport {
       return;
     }
     this.emitState({ ...this.currentState, pendingQuestion: null });
-    this.onRunStatusChange?.("running");
+    this.onRunStatusChange?.("running", { startedAtMs: this.currentState.activeTurnStartedAtMs ?? null });
     try {
       const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(sid)}/ask-user`, {
         method: "POST",
@@ -485,7 +464,7 @@ export class CoreWSTransport implements HostTransport {
       this.shell.notify("error", msg);
       if (prevQuestion && !this.currentState.pendingQuestion) {
         this.emitState({ ...this.currentState, pendingQuestion: prevQuestion });
-        this.onRunStatusChange?.("needs_input");
+        this.onRunStatusChange?.("needs_input", { startedAtMs: this.currentState.activeTurnStartedAtMs ?? null });
       }
     }
   }
@@ -525,10 +504,19 @@ export class CoreWSTransport implements HostTransport {
     const sessionId = existingSessionId ?? `sess-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
     if (!existingSessionId) this.pendingNewSessionEpoch = epoch;
     this.activeAssistantMsgId = null;
+    const turnStartedAtMs = Date.now();
     const nextMessages = skipUserAppend ? this.currentState.messages : [...this.currentState.messages, userMsg];
-    this.emitState({ ...this.currentState, activeSessionId: sessionId, messages: nextMessages, isRunning: true, activeTurnPhase: "thinking" });
+    this.emitState({
+      ...this.currentState,
+      activeSessionId: sessionId,
+      messages: nextMessages,
+      isRunning: true,
+      activeTurnPhase: "thinking",
+      activeTurnStartedAtMs: turnStartedAtMs,
+      activeThinkingDurationMs: null,
+    });
     if (!existingSessionId) this.onSessionChange?.(sessionId);
-    this.onRunStatusChange?.("running");
+    this.onRunStatusChange?.("running", { startedAtMs: turnStartedAtMs });
     try {
       const uiLocale =
         typeof document !== "undefined" && document.documentElement?.lang
@@ -576,6 +564,7 @@ export class CoreWSTransport implements HostTransport {
         messages: [...this.currentState.messages, errAssistant],
         isRunning: false,
         activeTurnPhase: "error",
+        activeTurnStartedAtMs: null,
       });
       if (prompt) this.injectExternalComposerInsert(prompt);
     }
@@ -601,7 +590,13 @@ export class CoreWSTransport implements HostTransport {
         const json = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(json.error ?? `HTTP ${res.status}`);
       }
-      this.emitState({ ...this.currentState, isRunning: false, pendingQuestion: null, activeTurnPhase: "idle" });
+      this.emitState({
+        ...this.currentState,
+        isRunning: false,
+        pendingQuestion: null,
+        activeTurnPhase: "idle",
+        activeTurnStartedAtMs: null,
+      });
       this.onRunStatusChange?.("idle");
       return true;
     } catch (err) {
@@ -661,7 +656,14 @@ export class CoreWSTransport implements HostTransport {
     this.activeAssistantMsgId = reduced.activeAssistantMsgId;
     if (reduced.delta) this.injectExternalDelta(reduced.delta);
     if (reduced.errorMessage) this.notifyErrorOnce(reduced.errorMessage);
-    if (reduced.runStatus) this.onRunStatusChange?.(reduced.runStatus);
+    if (reduced.runStatus) {
+      this.onRunStatusChange?.(
+        reduced.runStatus,
+        reduced.runStatus === "running" || reduced.runStatus === "needs_input"
+          ? { startedAtMs: reduced.state.activeTurnStartedAtMs ?? null }
+          : undefined,
+      );
+    }
     if (reduced.state !== this.currentState) this.emitState(reduced.state);
     if (ev.type === "RUN_FINISHED" && !reduced.state.isRunning && !reduced.state.pendingQuestion) {
       const queue = this.currentState.followUpQueue ?? [];
@@ -750,7 +752,7 @@ export class CoreWSTransport implements HostTransport {
       case "session_error":
         this.notifyErrorOnce(String(msg.error ?? "Session error"));
         this.onRunStatusChange?.("error");
-        this.emitState({ ...this.currentState, isRunning: false, activeTurnPhase: "error" });
+        this.emitState({ ...this.currentState, isRunning: false, activeTurnPhase: "error", activeTurnStartedAtMs: null });
         return;
       case "ask_user": {
         const q = (msg.question ?? msg.pendingQuestion ?? msg.request) as SwiftChatState["pendingQuestion"];

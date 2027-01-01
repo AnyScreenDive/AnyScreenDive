@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import stat
@@ -17,9 +19,20 @@ import pytest
 from PIL import Image
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
+from skydive_ext.devices._dispatch import dispatch_mobile_action
 from skydive_ext.devices.h264_decoder import H264StreamDecoder
+from skydive_ext.devices.keys import (
+    build_clear_text_events,
+    build_key_events,
+    format_input_error,
+    frame_after_mono,
+    normalize_key_name,
+    parse_key_combo,
+)
 from skydive_ext.devices.local_adb import LocalAdbDeviceBackend
+from skydive_ext.devices.osp_device import OspDeviceBackend
 from skydive_ext.devices.protocol import ControlResult, DeviceCapabilities, DeviceFrame
+from skydive_ext.devices.settle import MotionGate, SettleOptions, wait_for_settled_frame
 from skydive_ext.engine._parent_watchdog import (
     RunWatchdogGuard,
     active_watchdog_guards,
@@ -28,6 +41,14 @@ from skydive_ext.engine._parent_watchdog import (
 from skydive_ext.engine.batch_runner import BatchConfig, run_batch
 from skydive_ext.engine.case_loader import CaseEntry
 from skydive_ext.engine.credentials import register_direct_host_suffixes, resolve_http_proxy
+from skydive_ext.engine.llm_hooks import _detect_mobile_cycle
+from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
+from skydive_ext.engine.session_helpers import (
+    _capture_current_frame,
+    _RecoveryState,
+    is_frame_stale,
+    summarize_action_steps,
+)
 from skydive_ext.engine.splitter import (
     SplitPlan,
     SplitStep,
@@ -44,6 +65,12 @@ from skydive_ext.report.unified_html_report import (
     register_report_brand_theme,
     render_unified_html_report,
 )
+
+
+def _jpeg_bytes(w: int = 16, h: int = 16, color: tuple[int, int, int] = (20, 120, 200)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="JPEG")
+    return buf.getvalue()
 
 
 def _write_fake_adb(tmp_path: Path) -> Path:
@@ -588,3 +615,256 @@ def test_unified_html_report_brand_theme_hooks(tmp_path: Path) -> None:
         assert '<span class="brand-badge">LAB</span>' in reg_html
     finally:
         register_report_brand_theme(None)
+
+
+def test_key_normalization_and_osp_key_events() -> None:
+    for raw, expected in (
+        ("ArrowDown", "arrow_down"), ("down", "arrow_down"), ("arrow_up", "arrow_up"),
+        ("Tab", "tab"), ("esc", "escape"), ("return", "enter"), ("del", "delete"),
+        ("PageUp", "page_up"), ("page down", "page_down"), ("selectAll", "select_all"),
+        ("copy", "copy"), ("paste", "paste"), ("cut", "cut"),
+    ):
+        assert normalize_key_name(raw) == expected
+
+    assert build_key_events("arrow_down") == [{"type": "key", "key": "ArrowDown", "action": "press"}]
+    assert build_key_events("tab") == [{"type": "key", "key": "Tab", "action": "press"}]
+    assert build_key_events("page_up") == [{"type": "key", "key": "PageUp", "action": "press"}]
+    assert build_key_events("home") == [{"type": "key", "key": "Home", "action": "press"}]
+    assert build_key_events("end") == [{"type": "key", "key": "End", "action": "press"}]
+    assert build_key_events("back") == [{"type": "system_key", "key": "back"}]
+    assert build_key_events("select_all") == [{"type": "key", "key": "a", "action": "press", "modifiers": ["ctrl"]}]
+    assert build_key_events("copy", platform="macos") == [{"type": "key", "key": "c", "action": "press", "modifiers": ["meta"]}]
+    assert parse_key_combo("ctrl+shift+tab") == ("Tab", ["ctrl", "shift"])
+
+
+def test_clear_text_events_are_position_independent_on_android_and_compatible_on_desktop() -> None:
+    assert build_clear_text_events("desktop", 24) == [
+        {"type": "key", "key": "a", "action": "press", "modifiers": ["ctrl"]},
+        {"type": "system_key", "key": "backspace"},
+    ]
+    assert build_clear_text_events("macos", 24)[0]["modifiers"] == ["meta"]
+    android = build_clear_text_events("android", 24)
+    assert android[0] == {"type": "key", "key": "End", "action": "press"}
+    assert android[1] == {"type": "key", "key": "a", "action": "press", "modifiers": ["ctrl"]}
+    assert android[2] == {"type": "system_key", "key": "backspace"}
+    assert len(android) <= 64 and all(e["type"] in ("key", "system_key") for e in android)
+    assert len(build_clear_text_events("ios", 3)) == 3
+
+
+def test_format_input_error_preserves_structured_details() -> None:
+    text, details = format_input_error(
+        500, {"ok": False, "errorCode": "CLIPBOARD_UNAVAILABLE", "message": "setClipboard failed", "retryable": True}
+    )
+    assert text == "CLIPBOARD_UNAVAILABLE: setClipboard failed"
+    assert details == {
+        "errorCode": "CLIPBOARD_UNAVAILABLE", "message": "setClipboard failed",
+        "httpStatus": 500, "retryable": True,
+    }
+    text2, details2 = format_input_error(502, {})
+    assert text2 == "HTTP 502" and details2["errorCode"] == "HTTP_502"
+
+
+def test_dispatch_press_normalizes_standard_keys_without_clearing_fields() -> None:
+    class _Dev:
+        platform = "desktop"
+        serial = "d1"
+
+        def __init__(self) -> None:
+            self.keys: list[str] = []
+            self.backs = 0
+            self.clears = 0
+
+        async def press_key(self, key: str) -> ControlResult:
+            self.keys.append(key)
+            return ControlResult(True)
+
+        async def back(self) -> ControlResult:
+            self.backs += 1
+            return ControlResult(True)
+
+        async def clear_text(self, count: int = 20) -> ControlResult:
+            del count
+            self.clears += 1
+            return ControlResult(True)
+
+    dev = _Dev()
+    for key in ("arrow_down", "tab", "page_up", "home", "escape", "enter", "backspace", "delete", "select_all", "paste"):
+        res = asyncio.run(dispatch_mobile_action(dev, ActionCommand(verb="press", args={"keys": [key]}, raw=f"press {key}")))
+        assert res.ok is True
+    assert dev.keys == ["ArrowDown", "Tab", "PageUp", "Home", "Escape", "Enter", "Backspace", "Delete", "ctrl+a", "ctrl+v"]
+    assert dev.clears == 0
+    res = asyncio.run(dispatch_mobile_action(dev, ActionCommand(verb="press", args={"keys": ["back"]}, raw="press back")))
+    assert res.ok is True and dev.backs == 1
+
+
+def test_frame_after_mono_and_settle_never_returns_stale_ref_as_fresh() -> None:
+    now = time.monotonic()
+    fresh = DeviceFrame(_jpeg_bytes(), 16, 16, seq=2, ts=time.time(), mono_ts=now)
+    old = DeviceFrame(_jpeg_bytes(), 16, 16, seq=1, ts=time.time() - 5, mono_ts=now - 5)
+    assert frame_after_mono(fresh, now) is True
+    assert frame_after_mono(old, now) is False
+    assert frame_after_mono(None, now) is False
+
+    ref = DeviceFrame(b"", 64, 128, seq=1, ts=1.0, rgb=Image.new("RGB", (64, 128), (100, 100, 100)).tobytes())
+    captured = DeviceFrame(b"", 64, 128, seq=2, ts=2.0, rgb=Image.new("RGB", (64, 128), (200, 200, 200)).tobytes())
+
+    class _CaptureDev:
+        def __init__(self, *, allow_capture: bool) -> None:
+            self.allow_capture = allow_capture
+
+        def get_latest_frame(self) -> DeviceFrame:
+            return ref
+
+        async def wait_for_frame(self, after_seq: int, timeout_ms: int = 2000) -> DeviceFrame | None:
+            del after_seq, timeout_ms
+            await asyncio.sleep(0.005)
+            return None
+
+        async def capture_screen_frame(self, seq: int = 0, max_edge: int = 1470, quality: int = 65) -> DeviceFrame:
+            del seq, max_edge, quality
+            if not self.allow_capture:
+                raise RuntimeError("no capture")
+            return captured
+
+    opts = SettleOptions(onset_timeout_ms=20, settle_quiet_ms=20, max_total_ms=60)
+    r_fresh = asyncio.run(wait_for_settled_frame(_CaptureDev(allow_capture=True), MotionGate(), ref, opts))  # type: ignore[arg-type]
+    assert r_fresh.fresh_frame is True and r_fresh.frame.seq == 2
+    r_stale = asyncio.run(wait_for_settled_frame(_CaptureDev(allow_capture=False), MotionGate(), ref, opts))  # type: ignore[arg-type]
+    assert r_stale.fresh_frame is False and r_stale.frame.seq == 1
+
+
+def test_osp_wait_post_action_network_forces_fresh_capture_when_idle() -> None:
+    tiny = _jpeg_bytes()
+    b64 = base64.b64encode(tiny).decode("ascii")
+    hits = {"screenshots": 0}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            if self.path.split("?", 1)[0].endswith("/screenshot"):
+                hits["screenshots"] += 1
+                payload = json.dumps({
+                    "ok": True, "mimeType": "image/jpeg", "width": 800, "height": 600,
+                    "generation": 1, "meta": {"currentUrl": "https://example.org/after"},
+                    "dataBase64": b64,
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    async def _run() -> None:
+        dev = OspDeviceBackend(base_url=base, plugin_id="chrome-cdp", device_id="web-1", platform="web")
+        try:
+            dev.web_toolkit = object()  # page diagnostics probe fails silently -> idle network path
+            old = dev.ring.push(jpeg_bytes=tiny, width=800, height=600, ts=time.time() - 5.0, meta={"currentUrl": "old"})
+            since = time.monotonic()
+            fr = await dev.wait_post_action_network(since, max_wait_s=0.2, image_max_wait_s=0.2)
+            assert fr is not None
+            assert fr.seq > old.seq and hits["screenshots"] >= 1
+            assert frame_after_mono(fr, since) is True
+            assert dev.current_url == "https://example.org/after"
+        finally:
+            await dev.stop()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_osp_send_input_surfaces_structured_http_error_into_action_result() -> None:
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            payload = json.dumps({
+                "ok": False, "errorCode": "CLIPBOARD_UNAVAILABLE",
+                "message": "setClipboard failed", "retryable": False,
+            }).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    async def _run() -> None:
+        dev = OspDeviceBackend(base_url=base, plugin_id="usb-android", device_id="d1", platform="android")
+        try:
+            ctrl = await dev.press_key("arrow_down")
+            assert ctrl.ok is False and ctrl.error == "CLIPBOARD_UNAVAILABLE: setClipboard failed"
+            assert ctrl.raw["error_details"]["httpStatus"] == 500
+            res = await dispatch_mobile_action(dev, ActionCommand(verb="press", args={"keys": ["arrow_down"]}, raw="press arrow_down"))
+            assert res.ok is False
+            meta = getattr(res, "meta", {})
+            assert meta["error_details"]["errorCode"] == "CLIPBOARD_UNAVAILABLE"
+            assert meta["error_details"]["message"] == "setClipboard failed"
+        finally:
+            await dev.stop()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_stage_start_fresh_capture_helpers() -> None:
+    stale = DeviceFrame(_jpeg_bytes(), 16, 16, seq=1, ts=time.time() - 5.0)
+    fresh = DeviceFrame(_jpeg_bytes(), 16, 16, seq=2, ts=time.time())
+    assert is_frame_stale(stale) is True and is_frame_stale(fresh) is False
+
+    class _Dev:
+        platform = "web"
+
+        def get_latest_frame(self) -> DeviceFrame:
+            return stale
+
+        async def capture_screen_frame(self, seq: int = 0, max_edge: int = 1470, quality: int = 65) -> DeviceFrame:
+            del seq, max_edge, quality
+            return fresh
+
+    got = asyncio.run(_capture_current_frame(_Dev(), 1, force_fresh=True))  # type: ignore[arg-type]
+    assert got is not None and got.seq == 2
+
+
+def test_objective_action_observations_and_cycle_signal() -> None:
+    steps = [{
+        "step": 1,
+        "actions": [{"raw": "click 10 10", "verb": "click", "ok": False, "error": "boom"}],
+        "page_changed": False, "unchanged_frame_count": 2,
+    }]
+    obs = summarize_action_steps(steps)
+    assert obs[0]["page_changed"] is False and obs[0]["unchanged_frame_count"] == 2
+    assert obs[0]["actions"][0]["error"] == "boom"
+    rec = _RecoveryState()
+    rec.record_action_observations(steps)
+    block = rec.format_observations_block()
+    assert "page_changed=false" in block and "unchanged_frame_count=2" in block and "ERR(boom)" in block
+    facts = ExtSkyDiveRuntime._format_observation_facts(steps)
+    assert "page_changed=false" in facts and "unchanged_frame_count=2" in facts
+
+    scroll_sigs = ["swipe up"] * 4
+    scroll_verbs = [frozenset({"swipe"})] * 4
+    assert _detect_mobile_cycle(scroll_sigs, scroll_verbs, [True, True, True, True]) == 0
+    assert _detect_mobile_cycle(scroll_sigs, scroll_verbs, [False, False, False, False]) == 1
+    click_sigs = ["click 10 10"] * 4
+    click_verbs = [frozenset({"click"})] * 4
+    assert _detect_mobile_cycle(click_sigs, click_verbs, [True, True, True, True]) == 1

@@ -44,6 +44,7 @@ function helpText() {
     "  --install-apks                Download/install suite assets (e.g. AppSim APKs)",
     "  --dry-run                     List selected tasks without executing or writing reports",
     "  --resume                      Skip taskIds already present in details.jsonl",
+    "  --retry-failed                With --resume, re-run previously failed taskIds instead of skipping them",
     "  --out-dir <dir>               Output directory for details.jsonl / scores.json / summary.md",
     "  --core-url <url>              Override Core endpoint URL",
     "  --data-dir <dir>              Override Core data directory",
@@ -69,6 +70,7 @@ function parseArgs(rawArgv) {
     installApks: false,
     dryRun: false,
     resume: false,
+    retryFailed: false,
     apps: [],
     taskIds: [],
   };
@@ -97,6 +99,8 @@ function parseArgs(rawArgv) {
       opts.dryRun = true;
     } else if (arg === "--resume") {
       opts.resume = true;
+    } else if (arg === "--retry-failed") {
+      opts.retryFailed = true;
     } else if (arg === "--apps" || arg === "--task") {
       const value = argv[i + 1];
       if (value === undefined) throw usageError(`Missing value for ${arg}`);
@@ -320,6 +324,7 @@ async function main() {
     includeMutations: opts.includeMutations,
     outDir,
     resume: opts.resume,
+    retryFailed: opts.retryFailed,
     coreUrl: opts.coreUrl,
     dataDir: opts.dataDir,
     cliEntry,

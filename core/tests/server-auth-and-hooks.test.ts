@@ -13,67 +13,11 @@ import {
 } from "@anyscreendive/protocol";
 import { resolveCorePaths } from "../src/config/paths.ts";
 import { startCoreServer, type CoreServerHandle } from "../src/server/index.ts";
-import type { DeviceDriverPort } from "../src/plugins/types.ts";
+import { makeDriver, rawHttpGet } from "./test-helpers.ts";
 
 let tmpDir = "";
 let workbenchDir = "";
 let handle: CoreServerHandle;
-
-function makeDriver(pluginId: string, devices: DeviceDTO[], delayMs = 0): DeviceDriverPort {
-  const pid = parsePluginId(pluginId);
-  return {
-    pluginId: pid,
-    providerKind: "in-process",
-    isLoopback: true,
-    getManifest: async () => ({
-      ospVersion: "1",
-      pluginId: pid,
-      name: pluginId,
-      version: "1.0.0",
-      providerKind: "in-process",
-      features: [],
-    }),
-    listDevices: async ({ signal } = {}) => {
-      if (delayMs > 0) {
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, delayMs);
-          signal?.addEventListener("abort", () => {
-            clearTimeout(timer);
-            reject(new Error("aborted"));
-          }, { once: true });
-        });
-      }
-      return devices;
-    },
-    lease: async () => ({ ok: true, leaseId: "lease-1" }),
-    releaseLease: async () => {},
-    screenshot: async () => ({
-      ok: true,
-      mimeType: "image/jpeg",
-      width: 100,
-      height: 100,
-      timestampMs: Date.now(),
-      dataBase64: "",
-    }),
-    sendInput: async () => ({ ok: true }),
-    listTools: async () => [],
-    callTool: async () => ({ ok: true, summary: "ok", error: null, fatal: false }),
-    openStream: async () => ({ close: async () => {} }),
-    stop: async () => {},
-  };
-}
-
-function rawHttpGet(port: number, reqPath: string, headers: Record<string, string>) {
-  return new Promise<{ status: number; body: string }>((resolve, reject) => {
-    const req = http.request({ hostname: "127.0.0.1", port, path: reqPath, method: "GET", headers }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
-    });
-    req.on("error", reject);
-    req.end();
-  });
-}
 
 before(async () => {
   tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-srv-auth-"));
@@ -329,6 +273,92 @@ test("in-process plugin errors preserve status, errorCode, and generation", asyn
   const payload = (await resp.json()) as { errorCode: string; generation: number };
   assert.equal(payload.errorCode, CORE_ERROR_CODES.STALE_TARGET_GENERATION);
   assert.equal(payload.generation, 7);
+});
+
+test("input and tool routes preserve structured plugin errors and diagnostic messages", async () => {
+  const structuredDriver = makeDriver("structured-err-plug", [], 0);
+  structuredDriver.sendInput = async () => {
+    throw Object.assign(new Error("clipboard unavailable on device"), {
+      errorCode: "CLIPBOARD_UNAVAILABLE",
+    });
+  };
+  await handle.pluginRegistry.mountInProcessDriver(structuredDriver);
+  const structuredResp = await fetch(`${handle.baseUrl}/api/v1/devices/structured-err-plug/dev-1/input`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ events: [{ type: "text", text: "你好" }] }),
+  });
+  assert.equal(structuredResp.status, 502);
+  const structuredPayload = (await structuredResp.json()) as {
+    ok: boolean;
+    errorCode: string;
+    error: string;
+    message: string;
+  };
+  assert.equal(structuredPayload.ok, false);
+  assert.equal(structuredPayload.errorCode, "CLIPBOARD_UNAVAILABLE");
+  assert.equal(structuredPayload.error, "clipboard unavailable on device");
+  assert.equal(structuredPayload.message, "clipboard unavailable on device");
+
+  const rawErrDriver = makeDriver("raw-err-plug", [], 0);
+  rawErrDriver.sendInput = async () => {
+    throw new TypeError("Cannot read properties of undefined (reading 'serializeSetClipboardControlMessage')");
+  };
+  await handle.pluginRegistry.mountInProcessDriver(rawErrDriver);
+  const rawResp = await fetch(`${handle.baseUrl}/api/v1/devices/raw-err-plug/dev-1/input`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ events: [{ type: "clipboard", text: "hello" }] }),
+  });
+  assert.equal(rawResp.status, 502);
+  const rawPayload = (await rawResp.json()) as { errorCode: string; error: string; message: string };
+  assert.equal(rawPayload.errorCode, CORE_ERROR_CODES.INTERNAL_ERROR);
+  assert.ok(rawPayload.error.includes("serializeSetClipboardControlMessage"));
+  assert.ok(rawPayload.message.includes("serializeSetClipboardControlMessage"));
+
+  const toolErrDriver = makeDriver("tool-err-plug", [], 0);
+  toolErrDriver.listTools = async () => [
+    {
+      toolkitId: "demo",
+      tools: [
+        {
+          name: "do_thing",
+          description: "demo tool",
+          params: {},
+          timeoutMs: 1_000,
+          readOnly: true,
+          idempotent: true,
+        },
+      ],
+    },
+  ];
+  toolErrDriver.callTool = async () => {
+    throw Object.assign(new Error("tool exploded"), {
+      errorCode: "TOOL_EXPLODED",
+      statusCode: 409,
+      outcomeUnknown: true,
+    });
+  };
+  await handle.pluginRegistry.mountInProcessDriver(toolErrDriver);
+  const toolResp = await fetch(
+    `${handle.baseUrl}/api/v1/devices/tool-err-plug/dev-1/tools/demo/do_thing`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ args: {} }),
+    },
+  );
+  assert.equal(toolResp.status, 409);
+  const toolPayload = (await toolResp.json()) as {
+    errorCode: string;
+    error: string;
+    message: string;
+    outcomeUnknown: boolean;
+  };
+  assert.equal(toolPayload.errorCode, "TOOL_EXPLODED");
+  assert.equal(toolPayload.error, "tool exploded");
+  assert.equal(toolPayload.message, "tool exploded");
+  assert.equal(toolPayload.outcomeUnknown, true);
 });
 
 test("WS /ws/chat/:pluginId/:deviceId scopes events per device and enforces auth", async () => {

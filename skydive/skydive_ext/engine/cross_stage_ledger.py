@@ -33,9 +33,13 @@ class CrossStageLedgerEntry:
     stage_index: int
     frame_path: str = ""
     source: LedgerSource = "model_visual"
+    verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {"key": self.key, "value": self.value, "stageIndex": int(self.stage_index), "framePath": self.frame_path, "source": self.source}
+        return {
+            "key": self.key, "value": self.value, "stageIndex": int(self.stage_index),
+            "framePath": self.frame_path, "source": self.source, "verified": bool(self.verified),
+        }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> CrossStageLedgerEntry | None:
@@ -51,7 +55,8 @@ class CrossStageLedgerEntry:
             st = 0
         fp = str(raw.get("framePath") if "framePath" in raw else raw.get("frame_path") or "").strip()
         src: LedgerSource = "tool" if str(raw.get("source") or "model_visual").strip().lower() == "tool" else "model_visual"
-        return cls(key[:80], val[:256], st, fp, src)
+        verified = bool(raw.get("verified")) if "verified" in raw else False
+        return cls(key[:80], val[:256], st, fp, src, verified)
 
 
 def parse_ledger_extracts(raw: Any, *, max_items: int = 12) -> list[dict[str, str]]:
@@ -80,17 +85,24 @@ class CrossStageLedger:
 
     def record(
         self, key: str, value: str, *, stage_index: int, frame_path: str = "",
-        source: LedgerSource = "model_visual", frame: ScreenFrame | None = None,
+        source: LedgerSource = "model_visual", frame: ScreenFrame | None = None, verified: bool = False,
     ) -> CrossStageLedgerEntry | None:
         k, v, fp = str(key or "").strip()[:80], str(value or "").strip()[:256], str(frame_path or "").strip()
         if not k or not v:
             return None
         src: LedgerSource = "tool" if source == "tool" else "model_visual"
-        dkey, entry = (k, v, int(stage_index), src), CrossStageLedgerEntry(k, v, int(stage_index), fp, src)
+        dkey, entry = (k, v, int(stage_index), src), CrossStageLedgerEntry(k, v, int(stage_index), fp, src, bool(verified))
         with self._lock:
             if dkey in self._seen:
                 if frame is not None and fp and fp not in self._ref_frames and getattr(frame, "jpeg_bytes", None):
                     self._ref_frames[fp] = frame
+                if verified:
+                    for i, prev in enumerate(self._entries):
+                        if (prev.key, prev.value, prev.stage_index, prev.source) == dkey and not prev.verified:
+                            self._entries[i] = CrossStageLedgerEntry(
+                                prev.key, prev.value, prev.stage_index, prev.frame_path or fp, prev.source, True
+                            )
+                            return self._entries[i]
                 return None
             self._seen.add(dkey)
             self._entries.append(entry)
@@ -100,13 +112,30 @@ class CrossStageLedger:
                     self._ref_frames.pop(next(iter(self._ref_frames)), None)
         return entry
 
-    def record_model_extracts(self, raw_extracts: Any, *, stage_index: int, frame_path: str = "", frame: ScreenFrame | None = None) -> list[CrossStageLedgerEntry]:
+    def mark_stage_verification(self, stage_index: int, verified: bool) -> None:
+        with self._lock:
+            for i, prev in enumerate(self._entries):
+                if prev.stage_index == int(stage_index) and prev.verified != bool(verified):
+                    self._entries[i] = CrossStageLedgerEntry(
+                        prev.key, prev.value, prev.stage_index, prev.frame_path, prev.source, bool(verified)
+                    )
+
+    def record_model_extracts(
+        self, raw_extracts: Any, *, stage_index: int, frame_path: str = "", frame: ScreenFrame | None = None,
+        verified: bool = False,
+    ) -> list[CrossStageLedgerEntry]:
         return [
             e for it in parse_ledger_extracts(raw_extracts)
-            if (e := self.record(it["key"], it["value"], stage_index=stage_index, frame_path=frame_path, source="model_visual", frame=frame)) is not None
+            if (e := self.record(
+                it["key"], it["value"], stage_index=stage_index, frame_path=frame_path,
+                source="model_visual", frame=frame, verified=verified,
+            )) is not None
         ]
 
-    def record_tool_output(self, _tool_name: str, data: dict[str, Any] | None, *, stage_index: int, frame_path: str = "") -> list[CrossStageLedgerEntry]:
+    def record_tool_output(
+        self, _tool_name: str, data: dict[str, Any] | None, *, stage_index: int, frame_path: str = "",
+        verified: bool = False,
+    ) -> list[CrossStageLedgerEntry]:
         if not isinstance(data, dict):
             return []
         added: list[CrossStageLedgerEntry] = []
@@ -114,13 +143,13 @@ class CrossStageLedger:
         for it in raw_list if isinstance(raw_list, list) else ():
             if isinstance(it, dict) and (k := str(it.get("key") or "").strip()) and (v := it.get("value")) is not None and not isinstance(v, bool):
                 fp = str(it.get("framePath") or it.get("frame_path") or frame_path or "").strip()
-                if (e := self.record(k, str(v), stage_index=stage_index, frame_path=fp, source="tool")) is not None:
+                if (e := self.record(k, str(v), stage_index=stage_index, frame_path=fp, source="tool", verified=verified)) is not None:
                     added.append(e)
         if isinstance(raw_map := data.get("ledger"), dict):
             added.extend(
                 e for k, v in raw_map.items()
                 if v is not None and not isinstance(v, (bool, dict, list))
-                and (e := self.record(str(k), str(v), stage_index=stage_index, frame_path=frame_path, source="tool")) is not None
+                and (e := self.record(str(k), str(v), stage_index=stage_index, frame_path=frame_path, source="tool", verified=verified)) is not None
             )
         return added
 
@@ -230,7 +259,7 @@ def merge_ledger_entries(existing: Any, incoming: Any) -> list[dict[str, Any]]:
     return _merge_evidence_items(
         existing, incoming,
         lambda raw: (((d["stageIndex"], d["key"], d["value"], d["source"]), d) if (p := CrossStageLedgerEntry.from_dict(raw)) is not None and (d := p.to_dict()) else None),
-        ("framePath",),
+        ("framePath", "verified"),
     )
 
 
@@ -240,7 +269,7 @@ def remap_ledger_entries(raw_items: Any, *, rel_prefix: str = "", stage_offset: 
     return merge_ledger_entries([], [
         CrossStageLedgerEntry(
             p.key, p.value, (p.stage_index + int(stage_offset)) if p.stage_index > 0 else 0,
-            _prefix_rel_evidence_path(p.frame_path, rel_prefix), p.source,
+            _prefix_rel_evidence_path(p.frame_path, rel_prefix), p.source, p.verified,
         ).to_dict()
         for raw in raw_items if isinstance(raw, dict) and (p := CrossStageLedgerEntry.from_dict(raw)) is not None
     ])

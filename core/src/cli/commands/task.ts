@@ -12,7 +12,10 @@ import {
   type CliContext,
   type CliExitCode,
 } from "../cli-io.ts";
-import { abortableDelay } from "../../shared/utils.ts";
+import { abortableDelay, errorMessage } from "../../shared/utils.ts";
+import { isTransientTransportError } from "../daemon-client.ts";
+
+const MAX_CONSECUTIVE_POLL_FAILURES = 5;
 
 interface TaskSnapshotPayload {
   ok?: boolean;
@@ -172,19 +175,57 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
       return;
     }
 
+    const taskId = snap.taskId;
     const deadline = Date.now() + timeoutSec * 1_000;
     let finished = false;
+    let consecutivePollFailures = 0;
+    const recordTransientPollFailure = async (detail: string): Promise<void> => {
+      if (consecutivePollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+        throw new CliExitError(
+          EXIT_ERROR,
+          `Lost task status for task ${taskId} after repeated transient poll failures: ${detail}`,
+        );
+      }
+      consecutivePollFailures += 1;
+      if (!asJson) {
+        writeErr(
+          ctx,
+          `[task ${taskId}] transient poll failure (${consecutivePollFailures}/${MAX_CONSECUTIVE_POLL_FAILURES}): ${detail}`,
+        );
+      }
+      await abortableDelay(Math.min(2_000, 250 * consecutivePollFailures));
+    };
+
     while (Date.now() < deadline) {
       await abortableDelay(800);
-      const poll = await ctx.daemon.requestJson<{ ok: boolean; task?: TaskSnapshotPayload; error?: string }>(
-        "GET",
-        `/api/v1/tasks/${encodeURIComponent(snap.taskId)}`,
-        { allowErrorPayload: true },
-      );
-      if (!poll.ok || !poll.task) {
-        failWithResponse(ctx, asJson, poll as unknown as Record<string, unknown>, "Lost task status.");
+      let poll: { status: number; data: { ok: boolean; task?: TaskSnapshotPayload; error?: string } };
+      try {
+        poll = await ctx.daemon.requestJsonWithStatus<{
+          ok: boolean;
+          task?: TaskSnapshotPayload;
+          error?: string;
+        }>("GET", `/api/v1/tasks/${encodeURIComponent(taskId)}`, { allowErrorPayload: true });
+      } catch (err) {
+        if (!(err instanceof CliExitError) && isTransientTransportError(err)) {
+          await recordTransientPollFailure(errorMessage(err));
+          continue;
+        }
+        throw err;
       }
-      snap = poll.task;
+      if (poll.status >= 500) {
+        const detail =
+          typeof poll.data.error === "string" && poll.data.error.trim()
+            ? poll.data.error.trim()
+            : `Core HTTP ${poll.status}`;
+        await recordTransientPollFailure(detail);
+        continue;
+      }
+      consecutivePollFailures = 0;
+      const pollData = poll.data;
+      if (!pollData.ok || !pollData.task) {
+        failWithResponse(ctx, asJson, pollData as unknown as Record<string, unknown>, "Lost task status.");
+      }
+      snap = pollData.task;
       if (!asJson) {
         writeErr(ctx, `[task ${snap.taskId}] status=${snap.status}`);
       }

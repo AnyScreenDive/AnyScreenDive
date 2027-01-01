@@ -47,6 +47,8 @@ class TickEvent(BaseModel):
     tick_index: int
     ts_ms: int = 0
     elapsed_ms: float = 0.0
+    llm_ms: float = 0.0
+    total_ms: float = 0.0
     video_time_ms: float | None = None
     frame_seq: int = 0
     frame_path: str | None = None
@@ -124,6 +126,8 @@ class StageOutcome(BaseModel):
     video_end_ms: float | None = None
     error: str | None = None
     audit: AuditResult | None = None
+    audit_observed: str | None = None
+    verification_state: Literal["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"] | None = None
     checkpoints: list[CheckpointEvent] = Field(default_factory=list)
     forensics_path: str | None = None
     forensics_summary: dict[str, Any] | None = None
@@ -146,6 +150,9 @@ class RunSummary(BaseModel):
     total_stages: int = 0
     total_steps: int = 0
     wall_ms: float = 0.0
+    total_wall_sec: float | None = None
+    failure_kind: Literal["assertion_failed", "execution_error", "timeout", "interrupted"] | None = None
+    attempted_write_tools: list[str] = Field(default_factory=list)
     recording_path: str | None = None
     report_path: str | None = None
     stages: list[StageOutcome] = Field(default_factory=list)
@@ -181,6 +188,14 @@ class RunSummary(BaseModel):
         self.has_write_action, self.meta = hwa, {**self.meta, "has_write_action": hwa}
         if not self.roi_crops:
             self.roi_crops = [c for st in self.stages if st.audit for c in st.audit.roi_crops]
+        if not self.attempted_write_tools and isinstance(self.meta.get("attempted_write_tools"), list):
+            self.attempted_write_tools = [str(x) for x in self.meta["attempted_write_tools"] if str(x).strip()]
+        if self.failure_kind is None and isinstance(self.meta.get("failure_kind"), str):
+            fk = self.meta["failure_kind"]
+            if fk in ("assertion_failed", "execution_error", "timeout", "interrupted"):
+                self.failure_kind = fk  # type: ignore[assignment]
+        if self.total_wall_sec is None and isinstance(self.meta.get("total_wall_sec"), int | float):
+            self.total_wall_sec = float(self.meta["total_wall_sec"])
         if not self.cross_stage_ledger:
             seen: set[tuple[Any, ...]] = set()
             for it in (x for st in self.stages if st.audit for x in st.audit.cross_stage_ledger if isinstance(x, dict)):
@@ -197,12 +212,15 @@ class CanonicalRunModel(BaseModel):
     status: RunCardStatus
     statusLabel: str
     outcome: RunOutcome | None = None
+    failureKind: Literal["assertion_failed", "execution_error", "timeout", "interrupted"] | None = None
     inconclusiveCount: int | None = 0
     hasWriteAction: bool | None = False
+    attemptedWriteTools: list[str] = Field(default_factory=list)
     isTerminal: bool = False
     stages: list[dict[str, Any]] = Field(default_factory=list)
     ticks: list[dict[str, Any]] = Field(default_factory=list)
     wallSec: float | None = None
+    totalWallSec: float | None = None
     hasVideo: bool = False
     has_video: bool = False
     recording_path: str | None = None

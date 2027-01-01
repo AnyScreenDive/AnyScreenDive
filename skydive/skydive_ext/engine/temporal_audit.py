@@ -87,16 +87,21 @@ def sample_timeline_frames(frames: list[dict[str, Any]], max_frames: int = 16) -
     """Select up to `max_frames` chronologically ordered frames maximizing interaction & visual coverage."""
     if len(frames) > 2:
         kept, last_t = [frames[0]], frame_gray_thumb(frames[0].get("frame"))
+        last_url = str(frames[0].get("url") or "").strip()
         for e in frames[1:-1]:
             cur_t = frame_gray_thumb(e.get("frame"))
+            cur_url = str(e.get("url") or "").strip()
             if (
                 not is_explicit_peak_entry(e) and str(e.get("action") or "").strip().lower().startswith(("wait", "reflect"))
                 and last_t and cur_t and last_t[2:] == cur_t[2:]
+                and (not cur_url or cur_url == last_url)
             ):
                 g, blk, top = thumb_diff_metrics(last_t[0], cur_t[0], width=cur_t[2], height=cur_t[3])
                 if g < 0.35 and blk < 6.0 and top < 2.5:
                     continue
             kept.append(e)
+            if cur_url:
+                last_url = cur_url
             if cur_t is not None:
                 last_t = cur_t
         frames = [*kept, frames[-1]]
@@ -111,9 +116,28 @@ def sample_timeline_frames(frames: list[dict[str, Any]], max_frames: int = 16) -
 
     chosen, diff_cache = {0, n - 1}, {}
     verbs = [str(e.get("action") or "").partition(" ")[0].lower() for e in frames]
-    pair_budget = (max_frames - 2) // 2
+    url_groups: dict[str, list[int]] = {}
+    for idx, entry in enumerate(frames):
+        if url := str(entry.get("url") or "").strip():
+            url_groups.setdefault(url, []).append(idx)
+    if len(url_groups) >= 2:
+        # Deterministically reserve one stable frame per distinct page/URL identity (detail pages preserved).
+        reps = [idxs[-1] for idxs in url_groups.values()]
+        if len(reps) >= max_frames:
+            chosen = {reps[i] for i in uniform_sample_indices(len(reps), max_frames)}
+        else:
+            chosen = {*reps, 0, n - 1}
+            if len(chosen) > max_frames:
+                chosen = set(reps)
+                for idx in (0, n - 1):
+                    if len(chosen) >= max_frames:
+                        break
+                    chosen.add(idx)
+    pair_budget = max(0, (max_frames - len(chosen)) // 2)
     for i in range(n - 1, 0, -1):
-        if verbs[i] in _INTERACT_VERBS and len(pair := {i - 1, i} - chosen) <= pair_budget:
+        if len(chosen) >= max_frames:
+            break
+        if verbs[i] in _INTERACT_VERBS and (pair := {i - 1, i} - chosen) and len(pair) <= pair_budget and len(chosen) + len(pair) <= max_frames:
             chosen.update(pair)
             if not (pair_budget := pair_budget - len(pair)):
                 break

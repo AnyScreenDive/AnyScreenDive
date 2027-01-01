@@ -2,10 +2,12 @@ import { OspPluginError } from "@anyscreendive/protocol";
 import CDP, { type Client as CdpClient } from "chrome-remote-interface";
 import {
   buildLocateElementsJs,
+  buildPageTextJs,
   buildScrollSnapshotJs,
   formatScrollFeedback,
   type LocatedElement,
   type PageStateSnapshot,
+  type PageTextResult,
   type ScrollContainerSnapshot,
 } from "./dom-helpers.ts";
 import { resolveLocateQueryCoords, type LocateCoordSpace } from "./input-map.ts";
@@ -214,6 +216,8 @@ export function buildPageDiagnosticsPayload(
     uncaughtExceptions: network.uncaughtExceptions.slice(-5),
     consoleErrorsCount: network.consoleErrors.length,
     consoleErrors: network.consoleErrors.slice(-5),
+    consoleWarningsCount: network.consoleWarnings.length,
+    consoleWarnings: network.consoleWarnings.slice(-5),
     failedRequestsCount: network.failedRequests.length,
     failedRequests: network.failedRequests.slice(-5),
     httpErrorsCount: httpErrors.length,
@@ -392,6 +396,57 @@ export async function runCdpLocateElements(opts: {
   }));
 }
 
+export interface ViewportScrollOffset {
+  readonly scrollX: number;
+  readonly scrollY: number;
+}
+
+export async function readViewportScrollOffset(client: CdpClient): Promise<ViewportScrollOffset> {
+  try {
+    const res = await withCdpTimeout(
+      client.Runtime.evaluate({
+        expression:
+          "(()=>{const se=document.scrollingElement||document.documentElement;const x=Number(window.scrollX??window.pageXOffset??se?.scrollLeft??0);const y=Number(window.scrollY??window.pageYOffset??se?.scrollTop??0);return {x:Number.isFinite(x)?x:0,y:Number.isFinite(y)?y:0};})()",
+        returnByValue: true,
+      }),
+      1_000,
+      "Runtime.scrollOffset",
+    );
+    const value = asRecord(res?.result?.value);
+    const x = typeof value?.x === "number" && Number.isFinite(value.x) ? value.x : 0;
+    const y = typeof value?.y === "number" && Number.isFinite(value.y) ? value.y : 0;
+    return { scrollX: Math.round(x * 100) / 100, scrollY: Math.round(y * 100) / 100 };
+  } catch {
+    return { scrollX: 0, scrollY: 0 };
+  }
+}
+
+export async function runCdpGetPageText(
+  client: CdpClient,
+  opts: { selector?: string; offset: number; maxChars: number },
+): Promise<PageTextResult> {
+  const res = await withCdpTimeout(
+    client.Runtime.evaluate({ expression: buildPageTextJs(opts), returnByValue: true }),
+    5_000,
+    "Runtime.getPageText",
+  );
+  const value = asRecord(res?.result?.value);
+  if (!value) throw new Error("Page text evaluation returned no value");
+  if (value.error === "INVALID_SELECTOR" || value.error === "SELECTOR_NOT_FOUND") {
+    return { error: value.error, selector: typeof value.selector === "string" ? value.selector : "" };
+  }
+  const text = typeof value.text === "string" ? value.text : "";
+  return {
+    text,
+    totalChars: typeof value.totalChars === "number" ? value.totalChars : text.length,
+    offset: typeof value.offset === "number" ? value.offset : opts.offset,
+    truncated: value.truncated === true,
+    nextOffset: typeof value.nextOffset === "number" ? value.nextOffset : opts.offset + text.length,
+    url: typeof value.url === "string" ? value.url : "",
+    title: typeof value.title === "string" ? value.title : "",
+  };
+}
+
 export async function runCdpCaptureScreenshot(opts: {
   client: CdpClient;
   viewportWidth: number;
@@ -400,22 +455,27 @@ export async function runCdpCaptureScreenshot(opts: {
   frameHeight: number;
   deviceScaleFactor: number;
   quality: number;
-}): Promise<{ buf: Uint8Array; dataBase64: string; width: number; height: number; atMs: number }> {
+  scrollOffset?: ViewportScrollOffset;
+}): Promise<{ buf: Uint8Array; dataBase64: string; width: number; height: number; atMs: number; scrollX: number; scrollY: number }> {
   const physW = opts.viewportWidth * opts.deviceScaleFactor;
   const physH = opts.viewportHeight * opts.deviceScaleFactor;
   const scale = Math.min(1, opts.frameWidth / physW, opts.frameHeight / physH);
-  const capOpts = {
+  const captureOptsFor = (scroll: ViewportScrollOffset) => ({
     format: "jpeg" as const,
     quality: opts.quality,
     fromSurface: true,
-    ...(scale < 0.999 ? { clip: { x: 0, y: 0, width: opts.viewportWidth, height: opts.viewportHeight, scale } } : {}),
-  };
-  let shot = await withCdpTimeout(opts.client.Page.captureScreenshot(capOpts), 3_500, "Page.captureScreenshot");
+    ...(scale < 0.999
+      ? { clip: { x: scroll.scrollX, y: scroll.scrollY, width: opts.viewportWidth, height: opts.viewportHeight, scale } }
+      : {}),
+  });
+  let scroll = opts.scrollOffset ?? (await readViewportScrollOffset(opts.client));
+  let shot = await withCdpTimeout(opts.client.Page.captureScreenshot(captureOptsFor(scroll)), 3_500, "Page.captureScreenshot");
   let buf = Buffer.from(shot.data, "base64");
   let dims = parseImageDimensions(buf);
   if (dims && (dims.width !== opts.frameWidth || dims.height !== opts.frameHeight)) {
     await waitForRafCommits(opts.client, 300);
-    shot = await withCdpTimeout(opts.client.Page.captureScreenshot(capOpts), 3_500, "Page.captureScreenshot");
+    scroll = await readViewportScrollOffset(opts.client);
+    shot = await withCdpTimeout(opts.client.Page.captureScreenshot(captureOptsFor(scroll)), 3_500, "Page.captureScreenshot");
     buf = Buffer.from(shot.data, "base64");
     dims = parseImageDimensions(buf);
   }
@@ -425,6 +485,8 @@ export async function runCdpCaptureScreenshot(opts: {
     width: dims?.width ?? opts.frameWidth,
     height: dims?.height ?? opts.frameHeight,
     atMs: Date.now(),
+    scrollX: scroll.scrollX,
+    scrollY: scroll.scrollY,
   };
 }
 

@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { buildPageDiagnosticsPayload } from "../src/cdp-targets.ts";
+import { createPlugin, discoverBrowserBuilds } from "../src/index.ts";
 import {
   buildFetchPatterns,
   matchHttpMock,
@@ -145,6 +151,77 @@ describe("partitionCookiesForCdp", () => {
     assert.equal(state.networkLog.count({ urlPattern: "/api/old", mocked: false }), 1);
   });
 
+  it("reports minHits=0 mock rules without unmet expectations and preserves rule facts", () => {
+    const state = new WebNetworkState();
+    state.setMocks(normalizeMockRules([
+      {
+        name: "no_expectation",
+        match: { url: "/api/optional", method: "GET", query: { env: "test" } },
+        response: { status: 200, delayMs: 0, abort: false },
+        minHits: 0,
+      },
+      {
+        name: "expect_two",
+        match: { url: "/api/required", method: "POST" },
+        response: { status: 503, delayMs: 25, abort: false },
+        minHits: 2,
+      },
+    ]));
+    const initial = state.getMockSummary();
+    assert.equal(initial.totalRules, 2);
+    assert.equal(initial.totalHits, 0);
+    assert.equal(initial.fetchEnabled, true);
+    const optional = initial.rules.find((r) => r.name === "no_expectation");
+    assert.equal(optional?.hits, 0);
+    assert.equal(optional?.minHits, 0);
+    assert.equal(optional?.satisfied, true);
+    assert.equal(optional?.expectationMet, null);
+    assert.deepEqual(optional?.match, { url: "/api/optional", method: "GET", query: { env: "test" } });
+    assert.deepEqual(optional?.response, { status: 200, delayMs: 0, abort: false });
+    const required = initial.rules.find((r) => r.name === "expect_two");
+    assert.equal(required?.satisfied, false);
+    assert.equal(required?.expectationMet, false);
+
+    state.matchMockAndRecord("https://example.org/api/required", "POST");
+    const partial = state.getMockSummary();
+    assert.equal(partial.totalHits, 1);
+    assert.equal(partial.rules.find((r) => r.name === "expect_two")?.satisfied, false);
+    assert.equal(partial.rules.find((r) => r.name === "expect_two")?.expectationMet, false);
+    assert.equal(partial.rules.find((r) => r.name === "no_expectation")?.satisfied, true);
+
+    state.matchMockAndRecord("https://example.org/api/required", "POST");
+    const met = state.getMockSummary();
+    assert.equal(met.totalHits, 2);
+    assert.equal(met.rules.find((r) => r.name === "expect_two")?.satisfied, true);
+    assert.equal(met.rules.find((r) => r.name === "expect_two")?.expectationMet, true);
+    assert.equal(met.rules.find((r) => r.name === "no_expectation")?.expectationMet, null);
+  });
+
+  it("keeps console warnings separate from console errors in state and page diagnostics", () => {
+    const state = new WebNetworkState();
+    state.recordConsoleApi({ type: "warning", args: [{ value: "moment deprecation" }] }, 10);
+    state.recordConsoleApi({ type: "error", args: [{ value: "boom" }] }, 20);
+    state.recordConsoleApi({ type: "assert", args: [{ value: "assert failed" }] }, 30);
+    state.recordException({ exceptionDetails: { text: "ReferenceError" } }, 40);
+
+    assert.deepEqual(state.consoleWarnings.map((e) => e.level), ["warning"]);
+    assert.deepEqual(state.consoleErrors.map((e) => e.level), ["error", "assert", "exception"]);
+    const diag = buildPageDiagnosticsPayload(
+      { href: "https://example.org/", ready: "complete", len: 100, links: 1, title: "Test" },
+      state,
+      "https://example.org/",
+      1,
+    );
+    assert.equal(diag.consoleErrorsCount, 3);
+    assert.equal(diag.consoleWarningsCount, 1);
+    assert.equal((diag.consoleWarnings as Array<{ text: string }>)[0]?.text, "moment deprecation");
+    assert.equal((diag.consoleErrors as Array<{ text: string }>).some((e) => e.text === "moment deprecation"), false);
+
+    state.clearAll();
+    assert.equal(state.consoleErrors.length, 0);
+    assert.equal(state.consoleWarnings.length, 0);
+  });
+
   it("clears network log, console errors, failed requests, and inflight tracking via clearAll()", () => {
     const state = new WebNetworkState();
     state.recordRequestWillBeSent({ requestId: "r1", type: "Fetch", request: { url: "http://127.0.0.1/api/a", method: "GET" } });
@@ -165,5 +242,104 @@ describe("partitionCookiesForCdp", () => {
     state.recordRequestWillBeSent({ requestId: "r3", type: "Fetch", request: { url: "http://127.0.0.1/api/m", method: "GET" } });
     state.recordResponseReceived({ requestId: "r3", type: "Fetch", response: { url: "http://127.0.0.1/api/m", status: 200 } }, 60);
     assert.equal(state.networkLog.size, 1);
+  });
+});
+
+describe("chrome-cdp startup ordering", async () => {
+  const hasBrowser = (await discoverBrowserBuilds()).length > 0;
+  const setupPlugin = async (cleanup: AsyncDisposableStack, prefix: string) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+    cleanup.defer(() => fs.rm(dataDir, { recursive: true, force: true }));
+    const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: { info() {}, warn() {}, error() {} } });
+    cleanup.defer(() => plugin.stop());
+    return plugin;
+  };
+  const listen = async (cleanup: AsyncDisposableStack, server: http.Server) => {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanup.defer(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  };
+
+  it("does not auto-navigate to persisted lastURL and installs HTTP mocks before explicit navigation", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const hits: string[] = [];
+    const baseUrl = await listen(cleanup, http.createServer((req, res) => {
+      hits.push(req.url ?? "");
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><body>real</body></html>");
+    }));
+    const initialUrl = `${baseUrl}/should-not-auto-load`;
+    const plugin = await setupPlugin(cleanup, "asd-chrome-startup-mock-");
+    const device = await plugin.createDevice!({ name: "Startup race mock", initialUrl, viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    assert.equal((await plugin.listDevices())[0]?.meta?.currentUrl, initialUrl);
+
+    const mock = await plugin.callTool(device.id, "chrome-cdp", "set_http_mock", {
+      args: { rules: [{ name: "initial_mock", match: { url: "/should-not-auto-load" }, response: { status: 200, text: "mocked-initial" } }] },
+    });
+    assert.equal(mock.ok, true, mock.error ?? mock.summary);
+    await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    assert.deepEqual(hits, [], "ensureStarted must not navigate to persisted lastURL");
+    const beforeNav = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/should-not-auto-load" } });
+    assert.equal(beforeNav.data?.count, 0);
+    const diagBefore = await plugin.callTool(device.id, "chrome-cdp", "page_diagnostics", { args: {} });
+    assert.equal(String(diagBefore.data?.url ?? "").includes("/should-not-auto-load"), false);
+
+    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: initialUrl } });
+    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    assert.deepEqual(hits, [], "initial document request must be fulfilled by the pre-installed mock");
+    const mocked = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: { urlPattern: "/should-not-auto-load", mocked: true, minCount: 1 } });
+    assert.equal(mocked.ok, true, mocked.error ?? mocked.summary);
+    assert.equal(mocked.data?.count, 1);
+    const diagAfter = await plugin.callTool(device.id, "chrome-cdp", "page_diagnostics", { args: {} });
+    const summary = diagAfter.data?.mockSummary as {
+      totalRules: number;
+      totalHits: number;
+      fetchEnabled: boolean;
+      rules: Array<{
+        name: string;
+        hits: number;
+        minHits: number;
+        satisfied: boolean;
+        expectationMet: boolean | null;
+        match: { url: string; method: string };
+        response: { status: number };
+      }>;
+    };
+    assert.equal(summary.totalRules, 1);
+    assert.equal(summary.totalHits, 1);
+    assert.equal(summary.fetchEnabled, true);
+    const rule = summary.rules[0]!;
+    assert.deepEqual(
+      { name: rule.name, hits: rule.hits, minHits: rule.minHits, satisfied: rule.satisfied, expectationMet: rule.expectationMet, url: rule.match.url, status: rule.response.status },
+      { name: "initial_mock", hits: 1, minHits: 0, satisfied: true, expectationMet: null, url: "/should-not-auto-load", status: 200 },
+    );
+  });
+
+  it("installs header rules before starting the browser without implicit navigation", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const hits: string[] = [];
+    let receivedHeader = "";
+    const baseUrl = await listen(cleanup, http.createServer((req, res) => {
+      hits.push(req.url ?? "");
+      if (req.url === "/header-check") receivedHeader = String(req.headers["x-before-start"] ?? "");
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html><body>headers</body></html>");
+    }));
+    const initialUrl = `${baseUrl}/should-not-auto-load`;
+    const plugin = await setupPlugin(cleanup, "asd-chrome-startup-headers-");
+    const device = await plugin.createDevice!({ name: "Startup race headers", initialUrl, viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const headers = await plugin.callTool(device.id, "chrome-cdp", "set_headers", {
+      args: { rules: [{ match: "/header-check", headers: { "X-Before-Start": "yes" } }] },
+    });
+    assert.equal(headers.ok, true, headers.error ?? headers.summary);
+    await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    assert.deepEqual(hits, [], "set_headers must not trigger implicit navigation");
+    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/header-check` } });
+    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    assert.equal(receivedHeader, "yes");
+    assert.deepEqual(hits, ["/header-check"]);
   });
 });

@@ -33,17 +33,27 @@ class ToolSpec:
     is_setup_tool: bool = False
     meta_arg_bindings: dict[str, str] = field(default_factory=dict)
     toolkit_id: str = ""
+    write_action: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "timeout_ms", clamp_tool_timeout_ms(self.timeout_ms))
         object.__setattr__(self, "read_only", bool(self.read_only))
         object.__setattr__(self, "idempotent", bool(self.idempotent))
         object.__setattr__(self, "is_setup_tool", bool(self.is_setup_tool))
+        if self.write_action is not None:
+            object.__setattr__(self, "write_action", bool(self.write_action))
+
+    @property
+    def is_write_action(self) -> bool:
+        """True when this tool mutates data/external state (explicit ``writeAction`` wins, else ``not readOnly``)."""
+        return self.write_action if self.write_action is not None else (not self.read_only)
 
     @classmethod
     def from_osp(cls, raw: dict[str, Any], *, toolkit_id: str = "") -> ToolSpec:
         params_raw = raw.get("params") or raw.get("parameters") or {}
         bindings_raw = raw.get("metaArgBindings") or raw.get("meta_arg_bindings") or {}
+        write_raw = raw.get("writeAction", raw.get("write_action"))
+        write_action = bool(write_raw) if isinstance(write_raw, bool) else None
         return cls(
             name=str(raw.get("name") or "").strip(),
             description=str(raw.get("description") or "").strip(),
@@ -58,7 +68,38 @@ class ToolSpec:
                 else {}
             ),
             toolkit_id=toolkit_id or str(raw.get("toolkitId") or "").strip(),
+            write_action=write_action,
         )
+
+
+def validate_tool_args(spec: ToolSpec, args: dict[str, Any]) -> list[str]:
+    """Validate declared required fields / primitive types from ``ToolSpec.params`` (returns issue strings)."""
+    params = spec.params if isinstance(spec.params, dict) else {}
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    required = params.get("required") if isinstance(params.get("required"), list) else []
+    issues: list[str] = []
+    for req in required:
+        key = str(req)
+        if key not in args or args[key] is None or args[key] == "":
+            issues.append(f"missing required field '{key}'")
+    for key, val in args.items():
+        prop = props.get(key) if isinstance(props, dict) else None
+        if not isinstance(prop, dict):
+            continue
+        typ = prop.get("type")
+        if typ == "string" and not isinstance(val, str):
+            issues.append(f"field '{key}' must be a string")
+        elif typ == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
+            issues.append(f"field '{key}' must be an integer")
+        elif typ == "number" and (not isinstance(val, int | float) or isinstance(val, bool)):
+            issues.append(f"field '{key}' must be a number")
+        elif typ == "boolean" and not isinstance(val, bool):
+            issues.append(f"field '{key}' must be a boolean")
+        elif typ == "array" and not isinstance(val, list):
+            issues.append(f"field '{key}' must be an array")
+        elif typ == "object" and not isinstance(val, dict):
+            issues.append(f"field '{key}' must be an object")
+    return issues
 
 
 @dataclass(frozen=True)

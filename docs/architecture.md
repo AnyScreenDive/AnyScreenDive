@@ -9,7 +9,7 @@ AnyScreenDive 是面向任意屏幕目标的跨平台 AI 自动化底座，技�
 - **一切皆屏幕插件**。USB 手机、浏览器、Linux VNC 远程桌面、虚拟机与远程云设备全部通过 Open Screen Protocol（OSP v1）接入，上层 Core、Web 工作台、Pi Harness 与 Skydive 不区分设备来源。
 - **单一事实与零跨语言插件胶水**。设备插件仅支持三种装载模式：`in-process`（进程内 TypeScript）、`spawn-provider`（Core 托管的任意语言本地子进程）与 `http-provider`（外部独立 HTTP 与 WebSocket 服务）。工具统一经 HTTP JSON-RPC 暴露，写设备插件无需编写 Python 代码；v1 不内置多主机 Core 级联聚合。
 - **上游零侵入**。`skydive/upstream/` 通过 `git subtree` 跟踪 `MiG-NJU/MiniSkydive`（Apache 2.0，初始基线 `f64c032`），严禁修改其内部任何文件；单仓即含完整源码，方便任意下游仓库无公网依赖克隆与同步。
-- **极简外部扩展面**。除 OSP v1 设备插件协议外，Core 仅在 `createCoreApp` 入口提供 `registerRoutes(app, ctx)` 与 `ctx.registerWsUpgrade(handler)` 两个服务端扩展钩子（受默认全拦截鉴权保护），不设 `authProvider` 钩子、不设前端 UI 插件槽、不设 Python 插件注册表。
+- **类型化宿主扩展面（零动态外部 JS 插件）**。除 OSP v1 设备插件协议外，Core 仅通过 `core/src/server/extension-types.ts` 提供宿主编译期注入的类型化 `CoreExtensionHooks`（`registerRoutes`、`registerWsUpgrade`、`piExtension`、`skydiveExtension`、`wsExtension`、`registerPlugins`，全部受默认全拦截鉴权保护，严禁 `authProvider` 或鉴权前置钩子）；Web 工作台仅提供编译期类型化 `WorkbenchExtensionPack`（`web/workbench/src/extensions/types.ts`），严禁引入运行期动态加载外部 JS 的 UI 插件框架，也不设 Python 插件注册表。
 - **标准大模型配置**。Core、Pi Harness 与 Skydive 全部只认标准 OpenAI-Compatible、Anthropic、DeepSeek 与 Ollama 的 `baseUrl` 加 `apiKey` 配置；默认共用一套配置，并支持按需把 Pi 对话模型与 Skydive 视觉操控模型（首期开放实测的 `deepseek` 与 `qwen4` 坐标方言）分开配置。是否开启有状态 KV 缓存由显式布尔开关 `statefulKvCache`（默认 `false`）控制，严禁按 `127.0.0.1` 或私网 IP 猜测。
 - **运行时标识隔离**。默认 CLI 为 `anyscreendive` 与 `asd`，默认端口为 `19627`（dev 为 `19628`），默认配置目录为 `~/.config/anyscreendive`，并全部支持通过 `ANYSCREENDIVE_APP_NAME`、`ANYSCREENDIVE_PORT`、`ANYSCREENDIVE_DATA_DIR`、`ANYSCREENDIVE_CONFIG_DIR` 覆盖，方便并行安装或下游发行版无缝复用。
 
@@ -62,7 +62,7 @@ AnyScreenDive 是面向任意屏幕目标的跨平台 AI 自动化底座，技�
 
 1. **L1 共享契约层（`packages/protocol`）**：零业务依赖，仅依赖 `zod`。定义 OSP v1 线缆类型（53-bit 安全 PTS、`0x30` 脏矩形 `REFRESH`/`BATCH_END` 标志、`generation` 防旧页误点、`features[]` 能力协商、`instanceConfigSchema` 与工具只读/幂等注解）、控制面 HTTP/WS DTO 与错误码。协议边界统一忽略未知字段以保持向后兼容。
 2. **L2 设备插件层（`plugins/*`）**：只依赖 L1 协议类型与目标设备驱动（ADB、CDP、RFB TCP）。向上仅提供 OSP v1 的四项契约：设备生命周期（含可选声明式实例增删）、视频流、操作流、Tools 与 Skills。每个插件使用独立私有数据目录 `<dataDir>/plugins/<pluginId>/`，插件之间严禁互相导入。
-   - `plugins/chrome-cdp` 完整托管受管浏览器生命周期、实例新建与删除、Cookie/Header 注入、`Fetch.enable` 网络 Mock、页面诊断（`page_diagnostics`、`eval_console_errors`）、`_DOM_LIB_JS` `locate_elements`、多标签页 `generation` 递增，以及 2K/Retina 高帧率推流（`maxFramesInFlight: 3`、`everyNthFrame: 1`、`maxWidth/maxHeight <= 2560×1440`、默认 `deviceScaleFactor: 2` / `quality: 85`）与动态 `{ type: "resize" }`。
+   - `plugins/chrome-cdp` 完整托管受管浏览器生命周期、实例新建与删除、Cookie/Header 注入、`Fetch.enable` 网络 Mock、页面诊断（`page_diagnostics`、`eval_console_errors`）、通用只读页面文本快照（`get_page_text`）、`_DOM_LIB_JS` `locate_elements`、多标签页 `generation` 递增、默认 CDP screencast 2K/Retina 推流（按需可选 `liveView` 交互式远端视图）与动态 `{ type: "resize" }`。
      CDP 投屏捕获的是浏览器内容区，而不是模拟布局视口。连接目标和调整分辨率时同步两者；拒绝不符合视口宽高比的投屏帧，并在原生捕获仍受限时限频补发完整视口截图，使画面和输入使用同一坐标系。
    - `plugins/vnc-remote-desktop` 采用纯 TS RFB 3.8（`node:net`）协商 `Tight` / `CopyRect` / `Raw` 与 `ExtendedDesktopSize (-308)`（支持 `SetDesktopSize (251)`、`preferredWidth/Height` 默认 `1920×1080` 及动态 `{ type: "resize" }`），支持声明式实例增删与 `0o600` 私有密钥存储，将服务端 Tight JPEG 与 CopyRect 零重编码封装为 OSP `0x30` `DirtyRectTile`（带 `REFRESH` 与 `BATCH_END` 批次标志）推送至前端 `OffscreenCanvas` 原地重绘，并在 `worker_threads` 中响应 `/screenshot` 全帧合成。
 3. **L3 媒体枢纽与插件注册层（`core/src/plugins`、`core/src/media`）**：
@@ -162,10 +162,23 @@ AnyScreenDive/
 │       └── ci.yml                      # 四栈测试、skydive/upstream 零改动校验与防泄漏 CI
 │
 ├── docs/
+│   ├── agent-workflow.md               # 项目演进方向、优先级与多 Agent 蜂群协作规约
 │   ├── architecture.md                 # 本文：分层架构、数据流、高可用故障域与目录分布
 │   ├── open-screen-protocol.md         # OSP v1 完整线缆协议与插件清单参考
 │   ├── development-standards.md        # 编码规范、进程治理、Skydive 宪法与验收门禁
-│   └── plugin-authoring.md             # 第三方插件开发实操指南（M2 阶段补齐）
+│   ├── engine-evolution-constitution.md# 执行引擎复盘与演进宪法（防打地鼠六条铁律）
+│   ├── evaluation-architecture.md      # 统一评测体系架构与双轨计分规范
+│   ├── benchmarks.md                   # WebArena Shopping Admin + AppSim 新机可部署基准指南
+│   ├── plugin-authoring.md             # 第三方设备插件开发实操指南
+│   └── remote-https.md                 # 四级自动 HTTPS、ACME 与远端部署运维指南
+│
+├── evals/                              # 零编译纯 ESM 统一评测框架（Node 24 标准库）
+│   ├── run.mjs                         # 统一评测 CLI（--suite / --preset / --check-env / --resume）
+│   ├── sdk/                            # 可被外部仓库直接 ESM import 复用的核心测试 SDK 与 .d.ts
+│   ├── suites/
+│   │   ├── webarena-shopping-admin/    # Web 主套件：ServiceNow/webarena-verified (curated 18 / full 100)
+│   │   └── appsim/                     # Android 主套件：Acrab-Agentic-Labs/AppSim 黑名单清洗版 (18 / 100)
+│   └── tests/                          # 纯函数计分、多轮 CLI 状态机与回环 HAR 录制契约单测
 │
 ├── packages/
 │   └── protocol/                       # @anyscreendive/protocol（L1 零业务依赖）
@@ -264,7 +277,7 @@ AnyScreenDive/
 │   │   │   ├── cdp-session.ts          # Page.startScreencast JPEG 流、generation 追踪与 CDP 输入映射
 │   │   │   ├── web-network.ts          # Fetch.enable HTTP Mock、Cookie/Header 注入与 2,000 条网络日志
 │   │   │   ├── browser-discovery.ts    # 跨平台 Chrome / Chromium / Edge 发现与隔离 Profile
-│   │   │   └── tools.ts                # navigate, list_tabs, switch_tab, http_count, locate_elements, page_diagnostics, eval_console_errors
+│   │   │   └── tools.ts                # navigate, get_page_text, list_tabs, switch_tab, http_count, locate_elements, page_diagnostics, eval_console_errors, set_http_mock 等
 │   │   ├── skills/
 │   │   │   └── web-browser-automation/SKILL.md
 │   │   └── tests/
@@ -282,12 +295,13 @@ AnyScreenDive/
 │       └── tests/
 │
 ├── web/
-│   └── workbench/                      # 纯 React 19 + Tailwind + esbuild 工作台（L6，零前端插件槽）
+│   └── workbench/                      # 纯 React 19 + Tailwind v4 + esbuild 工作台（L6，仅编译期类型化扩展包）
 │       ├── package.json
 │       ├── build.mjs                   # esbuild + Tailwind 打包与预压缩输出
 │       ├── src/
 │       │   ├── main.tsx
 │       │   ├── App.tsx
+│       │   ├── extensions/             # 编译期类型化 WorkbenchExtensionPack（零动态外部 JS 插件加载器）
 │       │   ├── i18n/                   # en.ts（默认）与 zh-CN.ts 双语词典（首期覆盖高频主流程）
 │       │   ├── store/                  # Zustand 状态、apiClient、路由与 WS 传输
 │       │   ├── workers/
@@ -325,8 +339,8 @@ AnyScreenDive/
 │   │   │   ├── cross_stage_ledger.py   # 模型驱动跨阶段视觉账本
 │   │   │   ├── credentials.py          # 标准 LLM 环境变量、显式 stateful_kv 与 sanitize_no_proxy()
 │   │   │   ├── prompts.py              # 极简应用无关通用系统提示词
-│   │   │   └── profiles/               # deepseek.py, qwen4.py（首期实测方言；kimi 待基准后再加）
-│   │   └── report/                     # 应用无关报告与取证模块（不含遗留 redaction.py）
+│   │   │   └── profiles/               # deepseek.py, qwen4.py（实测坐标方言配置）
+│   │   └── report/                     # 应用无关报告、录屏与取证归档模块
 │   ├── cases/                          # 公开示例用例（Web / Android / Linux VNC 公开页面）
 │   └── tests/                          # pytest 离线测试套件
 │
@@ -354,4 +368,4 @@ AnyScreenDive/
 | `core/src/server/` 鉴权边界 | 仅按路径前缀黑名单鉴权或默认放行远程插件自注册 | 采用默认全拦截鉴权白名单豁免；`/plugins/register` 拒绝 `mode`/`command`、冲突返回 `409 PLUGIN_ID_CONFLICT` 且默认仅允许回环 `baseUrl` |
 | `skydive/upstream/` 修改 | 直接编辑或提交任何 `skydive/upstream/` 内部改动 | 所有定制在 `skydive/skydive_ext/` 通过子类化与组合实现 |
 | `skydive/` 业务与 KV 规则 | 写死具体 App 包名/词表/OCR 门控，或按 `127.0.0.1` 猜测有状态 `llama-server` | 工具走 `RemoteHttpToolkit`，有状态 KV 由显式 `statefulKvCache` 开关控制 |
-| `web/workbench/` 扩展 | 在开源前端引入动态外部 JS 插件加载器或业务定制 Slot | 前端仅根据 `DeviceCapabilities` 与 `instanceConfigSchema` 渲染通用界面 |
+| `web/workbench/` 扩展 | 在开源前端引入运行期动态外部 JS 插件加载器或非类型化全局注入 | 仅通过编译期类型化 `WorkbenchExtensionPack` 与 `DeviceCapabilities`/`instanceConfigSchema` 扩展界面 |

@@ -58,7 +58,7 @@
 | 单一契约与 JSON Schema 派生 | `zod`、`zod-to-json-schema`、`pydantic>=2.6` | 手写与 Zod 平行的 TypeScript `interface` 或手写重复 JSON Schema 字面量 |
 | 原子写盘、系统路径、配置与归档 | `write-file-atomic`、`env-paths`、`lru-cache`、`fflate`、`yaml` | 自写临时文件加 `rename`（易漏 Windows 重试与权限同步）、手写各 OS 目录矩阵、手写 YAML 子集解析 |
 | 服务端图像、尺寸探测与脏块合成 | `sharp`（Node `worker_threads`）、`image-size`（Node 纯 JS 头探测）、`Pillow`（Python `skydive_ext`） | 在 Node 中手写纯 JS 像素编解码循环合成 `/screenshot` 或手写 PNG/JPEG 头偏移解析 |
-| 设备连接协议辅助 | `chrome-remote-interface`、`chrome-launcher`、`@yume-chan/scrcpy`（配合 `execa` 调 `adb`，完整支持 macOS / Linux / Windows） | 手写 CDP JSON-RPC `Map<id, Promise>` 挂起表、手写各 OS 浏览器路径与 `Info.plist` 正则解析 |
+| 设备连接协议辅助 | `chrome-remote-interface`、`@puppeteer/browsers`、`@yume-chan/scrcpy`（配合 `execa` 调 `adb`，完整支持 macOS / Linux / Windows） | 手写 CDP JSON-RPC `Map<id, Promise>` 挂起表、手写各 OS 浏览器下载与 `Info.plist` 正则解析 |
 | 前端无障碍组件、渲染与国际化 | React 19、`@base-ui/react`、`zustand`、`@assistant-ui/react`、`@tanstack/react-virtual`、`fast-json-patch`、`react-markdown`、`remark-gfm`、`react-textarea-autosize`、`i18next` + `react-i18next`、`sonner`、`lucide-react`、Tailwind v4 | 手写模态框焦点陷阱、菜单键盘导航、三层重叠 Markdown 解析或散装字符串拼接国际化 |
 
 > **审慎自研边界说明**：`plugins/vnc-remote-desktop` 的 RFB 3.8 零重编码协议层（`rfb-client.ts` 668 行 + `rfb-codec.ts` 624 行 + `keysym-map.ts` 181 行，基于 `node:net`、`node:zlib` 4 路持久 `Inflate` 与 OpenSSL 3 `des-ede3-ecb`）保留自研。尽管 `rfb2`（v1.1.0，MIT）已现代化为零依赖 TS/ESM 并支持 Tight、`ExtendedDesktopSize` 与 `SetDesktopSize`，但其 Tight JPEG 接口要求同步传入 `decodeJpeg(buf) -> RGBA` 将压缩块解码为原始像素，无法向 OSP v1 `0x30` `DirtyRectTile` 直接透传未解码的 Tight JPEG（`0x90`）/ Tight PNG（`0xA0`）原始字节；其 `/screenshot` 按需全帧合成仍交由 `sharp` 完成。
@@ -85,14 +85,14 @@
 - **上游零修改硬门禁**。严禁改动 `skydive/upstream/` 下任何文件；同步上游一律经 `git subtree pull --prefix=skydive/upstream miniskydive-upstream main --squash`，CI 强制校验零手工改动。
 - **单一 `stdin` 看门狗与单调时钟**。仅在环境变量 `ANYSCREENDIVE_PARENT_WATCHDOG=1` 显式开启时启用父进程看门狗，且全进程只允许保留**一个** `stdin` 读取线程（同时负责分发 NDJSON 指令与在读到 EOF 后 5 秒内刷写 `interrupted` 报告退出）；任务耗时预算统一使用 `time.monotonic` 计时，不受系统休眠墙钟跳变污染。
 - **决策完全交给模型（Model-First）**。严禁在 `skydive_ext/` 引入 OCR 规则门控、经验缓存状态机、业务关键词词表、加载占位词表或坐标禁区。
-- **动作与审计解耦及动态写操作锁存**。`splitter.py` 结合插件 `splitterHints`/`setupTools`（计入缓存哈希）拆分动作与断言；`SidecarAuditor` 后台独立输出 `pass`、`fail`、`inconclusive`（`inconclusive` 恒对应 `passed = false` 与退出码 `1`）。`has_write_action` 定义为「用例显式标记为真，或运行中曾尝试调用任何 `readOnly !== true` 的插件工具（含超时情况）」，一旦为真严禁盲目自动重跑；`RemoteHttpToolkit` 按单工具 `timeoutMs + 5s` 独立设置请求超时。
-- **应用无关与上游字段透传**。`CompositeMobileExecutor` 对非 `SystemAlertAware` 设备自动透传弹窗工具给 `RemoteHttpToolkit`；`_wrap_mobile_frame` 完整透传 `display_bounds` 与 `display_id`；`ExtDualModeLLM._supports_template_kwargs` 仅在显式 `stateful_kv` 或 `qwen4` 时注入参数；清理遗留 `redaction.py`。
+- **动作与审计解耦及动态写操作锁存**。`splitter.py` 结合插件 `splitterHints`/`setupTools`（计入缓存哈希）拆分动作与断言；`SidecarAuditor` 后台独立输出 `pass`、`fail`、`inconclusive`（`inconclusive` 恒对应 `passed = false` 与退出码 `1`）。`has_write_action` 定义为「用例显式标记为真，或运行中实际执行了 `writeAction === true`（未声明 `writeAction` 时回退 `readOnly !== true`）的插件工具或写类 GUI 操作」；导航/拉起应用类工具（如 `navigate`、`open_app`）通过 `writeAction: false` 与业务数据写分离，一旦锁存为真严禁盲目自动重跑；`RemoteHttpToolkit` 按单工具 `timeoutMs + 5s` 独立设置请求超时。
+- **应用无关与上游字段透传**。`CompositeMobileExecutor` 对非 `SystemAlertAware` 设备自动透传弹窗工具给 `RemoteHttpToolkit`；`_wrap_mobile_frame` 完整透传 `display_bounds` 与 `display_id`；`ExtDualModeLLM._supports_template_kwargs` 仅在显式 `stateful_kv` 或 `qwen4` 时注入参数。
 - **跨平台代码风格**。最低 Python 3.12，零 NumPy/OpenCV/OCR 依赖；临时目录用 `tempfile.gettempdir()`，路径分隔符用 `os.pathsep`；必须通过 `ruff check` 与 `pytest`。
 
 ## 6. Web Workbench 前端规范
 
 - **离屏解码与脏矩形批次贴图**。H.264（WebCodecs）、JPEG（`createImageBitmap`）与 `0x30` `DirtyRectTile`（含 `REFRESH`/`BATCH_END` 与 `3=copy-rect` 画布自拷贝）全部在 `workers/media-worker.ts`（`OffscreenCanvas`）中完成，React 主线程禁止接收逐帧二进制数据；流式消息经 `requestAnimationFrame` 合并。
-- **通用实例创建与双语国际化**。根据插件 `manifest.instanceConfigSchema` 自动渲染添加设备表单与字段级校验错误；主流程可见文案经 `web/workbench/src/i18n/` 读取（默认英文 `en`，一键切换 `zh-CN`）；开源工作台不设动态外部 JS UI 插件槽。
+- **通用实例创建、双语国际化与 Tailwind v4 主题注册**。根据插件 `manifest.instanceConfigSchema` 自动渲染添加设备表单与字段级校验错误；主流程可见文案经 `web/workbench/src/i18n/` 读取（默认英文 `en`，一键切换 `zh-CN`）；仅允许编译期类型化 `WorkbenchExtensionPack` 扩展，严禁运行期动态外部 JS UI 插件加载器；凡通过 Tailwind 工具类引用自定义语义色（如 `border-wb-*`/`bg-wb-*`），必须在 `web/workbench/src/styles/workbench.css` 的 `@theme inline` 注册并核验 `dist/workbench.css` 产物。
 - **视觉克制与无布局偏移**。异步数据预留几何尺寸，动态数字使用 `font-variant-numeric: tabular-nums`，交互动效控制在 300ms 内并响应 `prefers-reduced-motion`。
 
 ## 7. 测试分层与反无意义单测宪法
@@ -124,10 +124,10 @@
 bash scripts/repo-lint.sh --check-upstream
 node scripts/leak-check.mjs
 node scripts/check-cli-skill-sync.mjs
-bash scripts/repo-lint.sh
-npm --prefix packages/protocol run build
-npm --prefix core run typecheck && npm --prefix core test
-npm --prefix web/workbench run typecheck && npm --prefix web/workbench test
+bash scripts/repo-lint.sh --hermetic
+npm run build
+umask 0022 && npm test
+npm run test:evals
 skydive/.venv/bin/ruff check skydive/skydive_ext skydive/tests
 skydive/.venv/bin/pytest skydive/tests
 ```

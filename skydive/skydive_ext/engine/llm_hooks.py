@@ -210,7 +210,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         self, cfg: LLMConfig, *, profile: ModelProfile | None = None,
         http_client: httpx.AsyncClient | None = None, session_id: str | None = None,
         slot_id: int | None = None, stateful_kv: bool | None = None, max_retries: int = 1,
-        provider: str = "",
+        provider: str = "", wall_timeout_s: float | None = None,
     ) -> None:
         install_upstream_guards()
         self.profile = profile or resolve_profile(cfg.dialect, cfg.model)
@@ -222,6 +222,13 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         )
         self.provider = _cr.resolve_llm_provider(provider)
         self.slot_id, self._max_retries = slot_id, max(0, max_retries)
+        default_wall = float(getattr(cfg, "timeout_s", 60.0) or 60.0)
+        self.wall_timeout_s = (
+            max(0.05, min(300.0, float(wall_timeout_s)))
+            if wall_timeout_s is not None
+            else max(30.0, min(90.0, default_wall))
+        )
+        self.last_error_code = ""
         from .token_tracker import make_httpx_usage_hook
 
         client = http_client or httpx.AsyncClient(
@@ -243,6 +250,23 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
             and not _sllm.is_openai_reasoning_model(self.cfg.model)
             and bool(self.stateful_kv or (self.cfg.dialect or "").strip().lower() == "qwen4")
         )
+
+    def _is_deepseek_endpoint(self) -> bool:
+        return _sllm.is_deepseek_model(
+            self.cfg.model, self.cfg.dialect or "", provider=self.provider, base_url=self.cfg.base_url or ""
+        )
+
+    def _profile_extras(self, kind: str) -> dict[str, Any]:
+        """Resolve profile extras without silently dropping declared fast-tick thinking-disable params."""
+        extras = dict(self.profile.build_fast_extras() if kind == "fast" else self.profile.build_reflect_extras())
+        if not extras or self._is_anthropic() or _sllm.is_openai_reasoning_model(self.cfg.model):
+            return {}
+        allow_tpl = self._supports_template_kwargs() or self._is_deepseek_endpoint()
+        if not allow_tpl:
+            extras.pop("chat_template_kwargs", None)
+        if not (self._supports_template_kwargs() or self._is_deepseek_endpoint()):
+            extras = {k: v for k, v in extras.items() if k == "reasoning_effort" and isinstance(v, str)}
+        return extras
 
     def _headers(self) -> dict[str, str]:
         base_hdrs = {k: v for k, v in super()._headers().items() if not (self._is_anthropic() and k.lower() == "authorization")}
@@ -306,7 +330,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                 "stream_options": {"include_usage": True},
                 "max_completion_tokens": max(int(self.profile.fast_max_tokens), 1024),
             }
-        extras = self.profile.build_fast_extras() if self._supports_template_kwargs() else {}
+        extras = self._profile_extras("fast")
         return {
             "model": self.cfg.model, "messages": messages, "stream": True,
             "stream_options": {"include_usage": True}, "max_tokens": self.profile.fast_max_tokens,
@@ -344,85 +368,118 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                     stateful_kv=self.stateful_kv, provider=self.provider,
                 )
             )
-            if not self._supports_template_kwargs():
+            if not (self._supports_template_kwargs() or self._is_deepseek_endpoint()):
                 payload.pop("chat_template_kwargs", None)
         elif _sllm.is_openai_reasoning_model(self.cfg.model):
             payload["max_completion_tokens"] = max(int(self.profile.reflect_max_tokens), 2048)
         else:
             payload["temperature"] = self.profile.reflect_temperature
             payload["max_tokens"] = self.profile.reflect_max_tokens
-            if self._supports_template_kwargs():
-                payload.update(self.profile.build_reflect_extras())
+            if extras := self._profile_extras("reflect"):
+                payload.update(extras)
         return payload
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
-        self.last_usage, self.last_ttft_ms = {}, None
+        self.last_usage, self.last_ttft_ms, self.last_error_code = {}, None, ""
         t0, endpoint, total_attempts, attempt = time.perf_counter(), self._completions_endpoint(), self._max_retries + 1, 0
+        deadline = t0 + float(self.wall_timeout_s)
         is_anth = self._is_anthropic()
         fallback_used = False
         while attempt < total_attempts:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                self.last_error_code = "LLM_TIMEOUT"
+                raise _sllm.StructuredLLMError(
+                    f"Fast action LLM wall-time watchdog expired after {self.wall_timeout_s:.1f}s",
+                    error_code="LLM_TIMEOUT", phase="fast_action", retryable=True,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0, cause="wall_timeout",
+                    provider=self.provider, model=self.cfg.model,
+                )
             yielded_any = False
             anth_usage: dict[str, int] = {}
             try:
-                async with self._client.stream(
-                    "POST", endpoint, headers=self._headers(), json=self.build_fast_action_payload(messages)
-                ) as resp:
-                    if _sllm.is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts:
-                        await resp.aread()
-                        await asyncio.sleep(0.35 * (attempt + 1))
-                        attempt += 1
-                        continue
-                    if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                        if not yielded_any and not fallback_used and self._try_http_fallback(resp.status_code, body):
-                            fallback_used = True
-                            endpoint = self._completions_endpoint()
+                async with asyncio.timeout(max(0.1, remaining)):
+                    async with self._client.stream(
+                        "POST", endpoint, headers=self._headers(), json=self.build_fast_action_payload(messages)
+                    ) as resp:
+                        if _sllm.is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05:
+                            await resp.aread()
+                            await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+                            attempt += 1
                             continue
-                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
-                    last_ended_nl = sent_finish_nl = False
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        if (data_str := line[5:].strip()) == "[DONE]":
-                            break
-                        if is_anth:
-                            if content := _anth.parse_anthropic_sse_event(data_str, anth_usage):
+                        if resp.status_code >= 400:
+                            body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                            if not yielded_any and not fallback_used and self._try_http_fallback(resp.status_code, body):
+                                fallback_used = True
+                                endpoint = self._completions_endpoint()
+                                continue
+                            self.last_error_code = f"LLM_HTTP_{resp.status_code}"
+                            raise _sllm.StructuredLLMError(
+                                f"Fast action LLM HTTP {resp.status_code}: {body}",
+                                error_code=f"LLM_HTTP_{resp.status_code}", phase="fast_action",
+                                retryable=_sllm.is_transient_http_status(resp.status_code), attempts=attempt + 1,
+                                elapsed_ms=(time.perf_counter() - t0) * 1000.0, cause=body[:160],
+                                provider=self.provider, model=self.cfg.model,
+                            )
+                        last_ended_nl = sent_finish_nl = False
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            if (data_str := line[5:].strip()) == "[DONE]":
+                                break
+                            if is_anth:
+                                if content := _anth.parse_anthropic_sse_event(data_str, anth_usage):
+                                    if self.last_ttft_ms is None:
+                                        self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                    yielded_any, last_ended_nl = True, content.endswith("\n")
+                                    yield content
+                                continue
+                            try:
+                                ev = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if ev.get("error") is not None:
+                                raise RuntimeError(f"Fast action LLM stream error: {ev['error']}")
+                            if isinstance(ev.get("usage"), dict):
+                                self.last_usage = ev["usage"]
+                            if not (choices := ev.get("choices")):
+                                continue
+                            c0 = choices[0]
+                            if content := (c0.get("delta") or {}).get("content"):
                                 if self.last_ttft_ms is None:
                                     self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
                                 yielded_any, last_ended_nl = True, content.endswith("\n")
                                 yield content
-                            continue
-                        try:
-                            ev = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        if ev.get("error") is not None:
-                            raise RuntimeError(f"Fast action LLM stream error: {ev['error']}")
-                        if isinstance(ev.get("usage"), dict):
-                            self.last_usage = ev["usage"]
-                        if not (choices := ev.get("choices")):
-                            continue
-                        c0 = choices[0]
-                        if content := (c0.get("delta") or {}).get("content"):
-                            if self.last_ttft_ms is None:
-                                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
-                            yielded_any, last_ended_nl = True, content.endswith("\n")
-                            yield content
-                        if c0.get("finish_reason") and yielded_any and not last_ended_nl and not sent_finish_nl:
-                            sent_finish_nl = last_ended_nl = True
-                            yield "\n"
-                    if is_anth and anth_usage:
-                        self.last_usage = _anth.normalize_anthropic_usage(anth_usage)
-                    if self.last_usage:
-                        from .token_tracker import record_active_usage
+                            if c0.get("finish_reason") and yielded_any and not last_ended_nl and not sent_finish_nl:
+                                sent_finish_nl = last_ended_nl = True
+                                yield "\n"
+                        if is_anth and anth_usage:
+                            self.last_usage = _anth.normalize_anthropic_usage(anth_usage)
+                        if self.last_usage:
+                            from .token_tracker import record_active_usage
 
-                        record_active_usage(self.last_usage)
-                    return
-            except Exception as exc:
-                if not yielded_any and _sllm.is_transient_httpx_exc(exc) and attempt + 1 < total_attempts:
-                    await asyncio.sleep(0.35 * (attempt + 1))
+                            record_active_usage(self.last_usage)
+                        return
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                exhausted = (deadline - time.monotonic()) <= 0.05
+                if not yielded_any and not exhausted and attempt + 1 < total_attempts:
+                    await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
                     attempt += 1
                     continue
+                self.last_error_code = "LLM_TIMEOUT"
+                raise _sllm.StructuredLLMError(
+                    f"Fast action LLM request timed out ({type(exc).__name__})",
+                    error_code="LLM_TIMEOUT", phase="fast_action", retryable=True,
+                    attempts=attempt + 1, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    cause=type(exc).__name__, provider=self.provider, model=self.cfg.model,
+                ) from exc
+            except Exception as exc:
+                if not yielded_any and _sllm.is_transient_httpx_exc(exc) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05:
+                    await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+                    attempt += 1
+                    continue
+                if isinstance(exc, _sllm.StructuredLLMError):
+                    self.last_error_code = exc.error_code
                 raise
             attempt += 1
 
@@ -431,7 +488,8 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
             self._client, self._completions_endpoint(), headers_fn=self._headers,
             payload_fn=lambda: self.build_low_reflect_payload(messages, repair_attempt=repair_attempt),
             max_retries=self._max_retries, fallback_fn=self._try_http_fallback,
-            error_prefix="Reflection", provider=self.provider,
+            error_prefix="Reflection", provider=self.provider, wall_timeout_s=self.wall_timeout_s,
+            model=self.cfg.model,
         )
         self.last_usage = usage
         return LLMCallResult(content=content, reasoning_content=reasoning, elapsed_ms=elapsed_ms, usage=usage)
@@ -566,6 +624,13 @@ class ExtPostActionReflector(PostActionReflector):
                 next_action_plan=f"reflection validation failed after {_sllm.DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS} repair rounds: {exc}",
             )
             reply = decision.model_dump_json()
+        except _sllm.StructuredLLMError as exc:
+            replan_flag, replan_reason = False, ""
+            decision = ReflectionDecision(
+                task_completed=False, should_continue=False,
+                next_action_plan=f"reflection LLM error ({exc.error_code}): {str(exc)[:160]}",
+            )
+            reply = decision.model_dump_json()
         except BaseException:
             memory.append_assistant(
                 '{"task_completed": false, "should_continue": false, "next_action_plan": "interrupted"}',
@@ -586,15 +651,26 @@ def _detect_mobile_cycle(
 ) -> int:
     if not sigs:
         return 0
+    scroll_like_last = bool(verbs_history) and bool(verbs_history[-1]) and verbs_history[-1].issubset(_SCROLL_LIKE_VERBS)
+    if scroll_like_last and transitioned_history and any(transitioned_history[-4:]):
+        # Repeated scroll/swipe gestures while frames keep changing are not a loop signal.
+        return 0
     if len(sigs) >= 2 and sigs[-1] == sigs[-2]:
         parts = [p.strip() for p in sigs[-1].split("|") if p.strip()]
-        exempt = (bool(verbs_history[-1]) and verbs_history[-1].issubset(_SCROLL_LIKE_VERBS)) or (
-            bool(parts) and all(p in ("back", "press back") for p in parts)
-        )
-        if not (exempt or bool(transitioned_history and transitioned_history[-1])):
-            return 1
-        if len(sigs) >= 4 and sigs[-4:] == [sigs[-1]] * 4:
-            return 1
+        scroll_like = bool(verbs_history[-1]) and verbs_history[-1].issubset(_SCROLL_LIKE_VERBS)
+        back_like = bool(parts) and all(p in ("back", "press back") for p in parts)
+        changed_recent = bool(transitioned_history and transitioned_history[-1])
+        if scroll_like:
+            # Repeated scrolls are only a loop signal when frames actually stop changing.
+            if len(sigs) >= 4 and sigs[-4:] == [sigs[-1]] * 4 and not any(transitioned_history[-4:] if transitioned_history else ()):
+                return 1
+            if not changed_recent:
+                return 1
+        else:
+            if not (back_like or changed_recent):
+                return 1
+            if len(sigs) >= 4 and sigs[-4:] == [sigs[-1]] * 4:
+                return 1
     for k in (2, 3, 4, 5):
         if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
             return k

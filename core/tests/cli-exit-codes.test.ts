@@ -1,17 +1,57 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 import { writeAppControl } from "../src/config/paths.ts";
 import { EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE, runCli } from "../src/cli/index.ts";
+import { DaemonClient, isTransientTransportError } from "../src/cli/daemon-client.ts";
 
 let tmpDir = "";
 let server: http.Server;
 let mode: "pass" | "inconclusive" | "needs_input" | "stuck" = "pass";
+
+function makeHealth(port: number) {
+  return {
+    ok: true,
+    pid: process.pid,
+    port,
+    channel: "release",
+    version: "0.1.0",
+    coreVersion: "0.1.0",
+    build: "0.1.0",
+    coreBuild: "0.1.0",
+    startedAt: toIsoTimestampUtc(Date.now()),
+    uptimeSec: 1,
+    rssMB: 10,
+    heapUsedMB: 5,
+    piLoaded: false,
+    activeTasks: 0,
+    activeLeases: 0,
+    activePlugins: 0,
+    onlineDeviceCount: 0,
+    attachedClients: 0,
+    eventLoopDelayMs: { min: 0, mean: 0, max: 0, p50: 0, p95: 0, p99: 0 },
+  };
+}
+
+async function writeControl(dataDir: string, port: number, extra: Record<string, unknown> = {}) {
+  await writeAppControl(path.join(dataDir, "app-control.json"), {
+    pid: process.pid,
+    port,
+    bindHost: "127.0.0.1",
+    token: "test-token",
+    channel: "release",
+    version: "0.1.0",
+    coreVersion: "0.1.0",
+    coreBuild: "0.1.0",
+    ...extra,
+  });
+}
 
 async function invokeCli(args: string[]) {
   let stdout = "";
@@ -36,29 +76,7 @@ before(async () => {
   server = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/api/v1/health") {
-      res.end(
-        JSON.stringify({
-          ok: true,
-          pid: process.pid,
-          port: (server.address() as AddressInfo).port,
-          channel: "release",
-          version: "0.1.0",
-          coreVersion: "0.1.0",
-          build: "0.1.0",
-          coreBuild: "0.1.0",
-          startedAt: toIsoTimestampUtc(Date.now()),
-          uptimeSec: 1,
-          rssMB: 10,
-          heapUsedMB: 5,
-          piLoaded: false,
-          activeTasks: 0,
-          activeLeases: 0,
-          activePlugins: 0,
-          onlineDeviceCount: 0,
-          attachedClients: 0,
-          eventLoopDelayMs: { min: 0, mean: 0, max: 0, p50: 0, p95: 0, p99: 0 },
-        }),
-      );
+      res.end(JSON.stringify(makeHealth((server.address() as AddressInfo).port)));
       return;
     }
     if (req.url === "/api/v1/devices") {
@@ -124,17 +142,7 @@ before(async () => {
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const { port } = server.address() as AddressInfo;
-  await writeAppControl(path.join(tmpDir, "app-control.json"), {
-    pid: process.pid,
-    port,
-    bindHost: "127.0.0.1",
-    token: "test-token",
-    channel: "release",
-    version: "0.1.0",
-    coreVersion: "0.1.0",
-    coreBuild: "0.1.0",
-  });
+  await writeControl(tmpDir, (server.address() as AddressInfo).port);
 });
 
 after(async () => {
@@ -180,4 +188,201 @@ test("CLI returns exact exit codes 0, 1, 2, 3 with structured JSON", async () =>
   assert.ok(docJson.checks.some((c) => c.id === "node"));
   assert.ok(docJson.checks.some((c) => c.id === "python"));
   assert.ok(docJson.checks.some((c) => c.id === "llm"));
+});
+
+test("isTransientTransportError classifies timeouts and socket errors", () => {
+  assert.equal(
+    isTransientTransportError(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
+    true,
+  );
+  assert.equal(
+    isTransientTransportError(Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), { code: "ECONNREFUSED" })),
+    true,
+  );
+  assert.equal(
+    isTransientTransportError(
+      Object.assign(new Error("other side closed"), { name: "SocketError", code: "UND_ERR_SOCKET" }),
+    ),
+    true,
+  );
+  assert.equal(isTransientTransportError(new Error("bad request")), false);
+});
+
+test("DaemonClient tolerates slow (>1.5s) health checks and caches live endpoints without spawning", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-cli-slow-health-"));
+  let healthHits = 0;
+  let port = 0;
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/v1/health") {
+      healthHits += 1;
+      const timer = setTimeout(() => {
+        if (res.destroyed || res.writableEnded) return;
+        res.end(JSON.stringify(makeHealth(port)));
+      }, 2_000);
+      res.on("close", () => clearTimeout(timer));
+      return;
+    }
+    if (req.url === "/api/v1/tasks/t-cached") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          task: { taskId: "t-cached", pluginId: "demo-plug", deviceId: "dev-1", status: "running", isTerminal: false },
+        }),
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ ok: false, error: "not found" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  port = (server.address() as AddressInfo).port;
+  try {
+    await writeControl(tmpDir, port);
+    const client = new DaemonClient({
+      dataDir: tmpDir,
+      configDir: tmpDir,
+      channel: "release",
+      preferredPort: 0,
+      ephemeral: false,
+      expectedCoreVersion: "0.1.0",
+      expectedCoreBuild: "0.1.0",
+    });
+
+    // Optional timeoutMs is honored for callers that need a tighter bound.
+    const timedOut = await client.fetchHealth(
+      { bindHost: "127.0.0.1", port, protocol: "http" },
+      { timeoutMs: 100 },
+    );
+    assert.equal(timedOut, null);
+    healthHits = 0;
+
+    const endpoint = await client.ensureCoreRunning();
+    assert.equal(endpoint.pid, process.pid);
+    assert.equal(endpoint.port, port);
+    assert.equal(healthHits, 1);
+    assert.equal(existsSync(path.join(tmpDir, "core-daemon.log")), false);
+
+    // Cached live endpoint avoids repeated /api/v1/health probes during polling.
+    const first = await client.requestJson<{ ok: boolean; task: { taskId: string } }>("GET", "/api/v1/tasks/t-cached");
+    const second = await client.requestJson<{ ok: boolean; task: { taskId: string } }>("GET", "/api/v1/tasks/t-cached");
+    assert.equal(first.task.taskId, "t-cached");
+    assert.equal(second.task.taskId, "t-cached");
+    assert.equal(healthHits, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ensureCoreRunning preserves live remote/HTTPS endpoints when health probes fail", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-cli-remote-health-"));
+  const probe = net.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
+  const closedPort = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  try {
+    await writeControl(tmpDir, closedPort, {
+      bindHost: "0.0.0.0",
+      protocol: "https",
+      token: "remote-token",
+    });
+    const baseOpts = {
+      dataDir: tmpDir,
+      configDir: tmpDir,
+      channel: "release" as const,
+      preferredPort: 0,
+      expectedCoreVersion: "0.1.0",
+      expectedCoreBuild: "0.1.0",
+    };
+
+    const daemon = new DaemonClient({ ...baseOpts, ephemeral: false });
+    const endpoint = await daemon.ensureCoreRunning();
+    assert.equal(endpoint.pid, process.pid);
+    assert.equal(endpoint.port, closedPort);
+    assert.equal(endpoint.protocol, "https");
+    assert.equal(endpoint.bindHost, "0.0.0.0");
+    assert.equal(existsSync(path.join(tmpDir, "core-daemon.log")), false);
+
+    const ephemeral = new DaemonClient({ ...baseOpts, ephemeral: true });
+    const ephemeralEndpoint = await ephemeral.ensureCoreRunning();
+    assert.equal(ephemeralEndpoint.pid, process.pid);
+    assert.equal(ephemeralEndpoint.port, closedPort);
+    assert.equal(existsSync(path.join(tmpDir, "core-daemon.log")), false);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("task run polling tolerates transient poll failures and completes cleanly", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-cli-poll-resilience-"));
+  let healthHits = 0;
+  let pollAttempts = 0;
+  let port = 0;
+  const taskBase = { taskId: "t-transient", pluginId: "demo-plug", deviceId: "dev-1", sessionId: "sess-1" };
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/v1/health") {
+      healthHits += 1;
+      res.end(JSON.stringify(makeHealth(port)));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/tasks") {
+      res.statusCode = 202;
+      res.end(JSON.stringify({ ok: true, task: { ...taskBase, status: "running", isTerminal: false } }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/api/v1/tasks/t-transient") {
+      pollAttempts += 1;
+      if (pollAttempts === 1) {
+        req.socket.destroy();
+        return;
+      }
+      if (pollAttempts === 2) {
+        res.statusCode = 503;
+        res.end(JSON.stringify({ ok: false, error: "Core busy" }));
+        return;
+      }
+      if (pollAttempts === 3) {
+        res.end(JSON.stringify({ ok: true, task: { ...taskBase, status: "running", isTerminal: false } }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, task: { ...taskBase, status: "completed", outcome: "pass", isTerminal: true } }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ ok: false, error: "not found" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  port = (server.address() as AddressInfo).port;
+  try {
+    await writeControl(tmpDir, port);
+    let stdout = "";
+    let stderr = "";
+    const code = await runCli(
+      ["task", "run", "--plugin", "demo-plug", "--device", "dev-1", "--prompt", "hi", "--json"],
+      {
+        dataDir: tmpDir,
+        configDir: tmpDir,
+        ephemeral: true,
+        versionInfo: { version: "0.1.0", build: "0.1.0" },
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
+      },
+    );
+    assert.equal(code, EXIT_OK, stderr);
+    const parsed = JSON.parse(stdout) as { ok: boolean; status: string; outcome?: string };
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.status, "completed");
+    assert.equal(parsed.outcome, "pass");
+    assert.equal(pollAttempts, 4);
+    assert.equal(healthHits, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

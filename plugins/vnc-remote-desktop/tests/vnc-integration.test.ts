@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   type CreateInProcessPlugin,
+  type OspDevicePlugin,
   decodeDirtyRectPayload,
   decodeFrameHeader,
   DIRTY_RECT_CODEC,
@@ -20,6 +21,8 @@ import { fileURLToPath } from "node:url";
 import { DirtyRectStream } from "../src/dirty-rect-stream.ts";
 import { createVncPlugin } from "../src/index.ts";
 import { RFB_ENCODINGS, vncAuthResponse } from "../src/rfb-codec.ts";
+
+const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
 
 async function loadBuiltPlugin(): Promise<CreateInProcessPlugin> {
   const mod = (await import("../dist/index.mjs" as string)) as { default: CreateInProcessPlugin };
@@ -49,6 +52,40 @@ function buildFramebufferUpdate(rects: Buffer[]): Buffer {
   return Buffer.concat([hdr, ...rects]);
 }
 
+function makeJpeg(width: number, height: number, r: number, g: number, b: number): Promise<Buffer> {
+  return sharp({ create: { width, height, channels: 3, background: { r, g, b } } }).jpeg({ quality: 85 }).toBuffer();
+}
+
+async function setupPlugin(cleanup: AsyncDisposableStack, prefix: string) {
+  const dataDir = await mkdtemp(join(tmpdir(), prefix));
+  cleanup.defer(() => rm(dataDir, { recursive: true, force: true }));
+  const createPlugin = await loadBuiltPlugin();
+  const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: silentLogger });
+  cleanup.defer(() => plugin.stop());
+  return { dataDir, plugin };
+}
+
+async function listenServer(cleanup: AsyncDisposableStack, server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.defer(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  return (server.address() as { port: number }).port;
+}
+
+function connectDevice(plugin: OspDevicePlugin, port: number, password?: string, overrides: Record<string, unknown> = {}) {
+  return plugin.createDevice!({ name: "VNC Desktop", host: "127.0.0.1", port, ...(password ? { password } : {}), ...overrides });
+}
+
+async function waitFor(predicate: () => boolean, label: string, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+const isStaleGeneration = (err: unknown) =>
+  (err as { errorCode?: string; status?: number }).errorCode === "STALE_TARGET_GENERATION" && (err as { status?: number }).status === 409;
+
 async function startMockRfbServer(
   password: string,
   jpegTile: Buffer,
@@ -60,40 +97,29 @@ async function startMockRfbServer(
   const receivedEncodings: number[][] = [];
   const receivedDesktopSizes: Array<{ w: number; h: number }> = [];
   let activeSocket: Socket | null = null;
-  let challengeSent = Buffer.alloc(0);
   let width = opts?.initialWidth ?? 64;
   let height = opts?.initialHeight ?? 48;
   let sentInitial = false;
   let supportsExtDesktop = false;
   const emitExt = opts?.emitExtendedDesktopSize ?? false;
 
-  const buildExtDesktopRect = (w: number, h: number, reason: number, status = 0) => {
+  const extDesktopRect = (w: number, h: number, reason: number, status = 0) => {
     const body = Buffer.alloc(20);
     body[0] = 1; // 1 screen
     body.writeUInt32BE(1, 4); // id
-    body.writeUInt16BE(0, 8); // x
-    body.writeUInt16BE(0, 10); // y
     body.writeUInt16BE(w, 12);
     body.writeUInt16BE(h, 14);
-    body.writeUInt32BE(0, 16); // flags
     return buildRect(reason, status, w, h, RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE, body);
   };
 
   const sendFullRefresh = (socket: Socket, w: number, h: number) => {
     const leftW = Math.floor(w / 2);
-    const rightW = w - leftW;
-    const tightJpegBody = Buffer.concat([
-      Buffer.from([0x90]),
-      encodeCompactLen(jpegTile.length),
-      jpegTile,
-    ]);
+    const tightJpegBody = Buffer.concat([Buffer.from([0x90]), encodeCompactLen(jpegTile.length), jpegTile]);
     const tightFillBody = Buffer.from([0x80, 0x00, 0x00, 0xff]);
-    socket.write(
-      buildFramebufferUpdate([
-        buildRect(0, 0, leftW, h, RFB_ENCODINGS.TIGHT, tightJpegBody),
-        buildRect(leftW, 0, rightW, h, RFB_ENCODINGS.TIGHT, tightFillBody),
-      ]),
-    );
+    socket.write(buildFramebufferUpdate([
+      buildRect(0, 0, leftW, h, RFB_ENCODINGS.TIGHT, tightJpegBody),
+      buildRect(leftW, 0, w - leftW, h, RFB_ENCODINGS.TIGHT, tightFillBody),
+    ]));
   };
 
   const server: Server = createServer((socket) => {
@@ -101,8 +127,8 @@ async function startMockRfbServer(
     activeSocket = socket;
     sentInitial = false;
     let stage: "version" | "sec-choice" | "auth-resp" | "client-init" | "ready" = "version";
+    let challengeSent = Buffer.alloc(0);
     let buf = Buffer.alloc(0);
-
     socket.write("RFB 003.008\n", "ascii");
 
     socket.on("data", (chunk) => {
@@ -123,14 +149,12 @@ async function startMockRfbServer(
           if (buf.length < 16) return;
           const resp = buf.subarray(0, 16);
           buf = buf.subarray(16);
-          const expected = vncAuthResponse(password, challengeSent);
-          if (!resp.equals(expected)) {
-            const fail = Buffer.alloc(4);
-            fail.writeUInt32BE(1, 0);
+          if (!resp.equals(vncAuthResponse(password, challengeSent))) {
             const reason = Buffer.from("Bad password", "utf8");
-            const rlen = Buffer.alloc(4);
-            rlen.writeUInt32BE(reason.length, 0);
-            socket.write(Buffer.concat([fail, rlen, reason]));
+            const head = Buffer.alloc(8);
+            head.writeUInt32BE(1, 0);
+            head.writeUInt32BE(reason.length, 4);
+            socket.write(Buffer.concat([head, reason]));
             socket.end();
             return;
           }
@@ -149,7 +173,6 @@ async function startMockRfbServer(
           init.writeUInt16BE(255, 8);
           init.writeUInt16BE(255, 10);
           init.writeUInt16BE(255, 12);
-          init[14] = 0;
           init[15] = 8;
           init[16] = 16;
           init.writeUInt32BE(name.length, 20);
@@ -177,7 +200,7 @@ async function startMockRfbServer(
             if (!incremental || !sentInitial) {
               if (!incremental && emitExt && supportsExtDesktop) {
                 // Mirror TigerVNC: reply to non-incremental FBUR with a pseudo-only -308 FBU.
-                socket.write(buildFramebufferUpdate([buildExtDesktopRect(width, height, 0, 0)]));
+                socket.write(buildFramebufferUpdate([extDesktopRect(width, height, 0, 0)]));
                 return;
               }
               sentInitial = true;
@@ -204,20 +227,16 @@ async function startMockRfbServer(
             if (buf.length < msgLen) return;
             const prevW = width;
             const prevH = height;
-            const reqW = buf.readUInt16BE(2);
-            const reqH = buf.readUInt16BE(4);
-            receivedDesktopSizes.push({ w: reqW, h: reqH });
-            width = reqW;
-            height = reqH;
+            width = buf.readUInt16BE(2);
+            height = buf.readUInt16BE(4);
+            receivedDesktopSizes.push({ w: width, h: height });
             buf = buf.subarray(msgLen);
             // Mirror TigerVNC: emit reason=0 old size before reason=1 new size and trailing reason=0 new size.
-            socket.write(
-              buildFramebufferUpdate([
-                buildExtDesktopRect(prevW, prevH, 0, 0),
-                buildExtDesktopRect(width, height, 1, 0),
-                buildExtDesktopRect(width, height, 0, 0),
-              ]),
-            );
+            socket.write(buildFramebufferUpdate([
+              extDesktopRect(prevW, prevH, 0, 0),
+              extDesktopRect(width, height, 1, 0),
+              extDesktopRect(width, height, 0, 0),
+            ]));
           } else {
             socket.destroy();
             return;
@@ -228,11 +247,10 @@ async function startMockRfbServer(
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const addr = server.address();
-  assert(addr && typeof addr !== "string");
+  const port = (server.address() as { port: number }).port;
 
   return {
-    port: addr.port,
+    port,
     receivedPointers,
     receivedKeys,
     receivedCutTexts,
@@ -245,19 +263,24 @@ async function startMockRfbServer(
       activeSocket?.write(buildFramebufferUpdate([buildRect(x, y, w, h, RFB_ENCODINGS.COPY_RECT, copyBody)]));
     },
     pushFill(x: number, y: number, w: number, h: number, r: number, g: number, b: number) {
-      const fillBody = Buffer.from([0x80, r, g, b]);
-      activeSocket?.write(buildFramebufferUpdate([buildRect(x, y, w, h, RFB_ENCODINGS.TIGHT, fillBody)]));
+      activeSocket?.write(buildFramebufferUpdate([buildRect(x, y, w, h, RFB_ENCODINGS.TIGHT, Buffer.from([0x80, r, g, b]))]));
+    },
+    pushCutText(text: string) {
+      const payload = Buffer.from(text, "utf8");
+      const hdr = Buffer.alloc(8);
+      hdr[0] = 3; // ServerCutText
+      hdr.writeUInt32BE(payload.length, 4);
+      activeSocket?.write(Buffer.concat([hdr, payload]));
     },
     pushResize(newW: number, newH: number) {
       width = newW;
       height = newH;
       activeSocket?.write(buildFramebufferUpdate([buildRect(0, 0, newW, newH, RFB_ENCODINGS.DESKTOP_SIZE, Buffer.alloc(0))]));
     },
-    close: () =>
-      new Promise<void>((resolve) => {
-        activeSocket?.destroy();
-        server.close(() => resolve());
-      }),
+    close: () => new Promise<void>((resolve) => {
+      activeSocket?.destroy();
+      server.close(() => resolve());
+    }),
     dropActiveClient() {
       activeSocket?.destroy();
       activeSocket = null;
@@ -267,378 +290,265 @@ async function startMockRfbServer(
 
 describe("vnc-remote-desktop loopback integration", () => {
   it("runs auth, 0o600 secret storage, Tight JPEG passthrough, CopyRect, resize, input, tools, and sharp screenshot", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-test-"));
+    await using cleanup = new AsyncDisposableStack();
     const password = "s3cr3tPw";
-    const redJpeg = await sharp({
-      create: { width: 32, height: 48, channels: 3, background: { r: 240, g: 20, b: 20 } },
-    })
-      .jpeg({ quality: 90 })
-      .toBuffer();
-
+    const redJpeg = await makeJpeg(32, 48, 240, 20, 20);
     const mock = await startMockRfbServer(password, redJpeg);
-    const logs: string[] = [];
-    const createPlugin = await loadBuiltPlugin();
-    const plugin = await createPlugin({
-      dataDir,
-      configDir: dataDir,
-      logger: {
-        info: (m) => logs.push(`info:${m}`),
-        warn: (m) => logs.push(`warn:${m}`),
-        error: (m) => logs.push(`error:${m}`),
-      },
+    cleanup.defer(() => mock.close());
+    const { dataDir, plugin } = await setupPlugin(cleanup, "asd-vnc-test-");
+    const device = await connectDevice(plugin, mock.port, password, { name: "Lab Desktop" });
+    assert.equal(device.deletable, true);
+    assert.equal(device.transportScope, "local");
+    assert(device.capabilities.inputs.includes("resize"));
+    assert.deepEqual(device.meta?.password, { hasValue: true });
+    assert.equal(JSON.stringify(device).includes(password), false);
+
+    // Secret file must be 0o600 on POSIX
+    if (process.platform !== "win32") {
+      const st = await stat(join(dataDir, "secrets", `${device.id}.secret`));
+      assert.equal(st.mode & 0o777, 0o600);
+    }
+
+    const frames: Uint8Array[] = [];
+    const session = await plugin.openStream(device.id, {
+      sendBinary: (frame) => { frames.push(frame); },
+      sendJson: () => {},
+      close: () => {},
     });
 
-    try {
-      const device = await plugin.createDevice!({
-        name: "Lab Desktop",
-        host: "127.0.0.1",
-        port: mock.port,
-        password,
-      });
-      assert.equal(device.deletable, true);
-      assert.equal(device.transportScope, "local");
-      assert(device.capabilities.inputs.includes("resize"));
-      assert.deepEqual(device.meta?.password, { hasValue: true });
-      assert.equal(JSON.stringify(device).includes(password), false);
+    // Wait for initial 0x80 Session + 2 REFRESH dirty-rect tiles (Tight JPEG + Tight Fill)
+    await waitFor(() => frames.length >= 3, "initial frames");
+    const h0 = decodeFrameHeader(frames[0]!);
+    assert.deepEqual(h0, { kind: "session", width: 64, height: 48, isClientResize: false, payloadSize: 0 });
 
-      // Secret file must be 0o600 on POSIX
-      if (process.platform !== "win32") {
-        const st = await stat(join(dataDir, "secrets", `${device.id}.secret`));
-        assert.equal(st.mode & 0o777, 0o600);
-      }
+    const h1 = decodeFrameHeader(frames[1]!);
+    assert.equal(h1.kind, "dirty-rect");
+    assert.equal(h1.isRefresh, true);
+    assert.equal(h1.isBatchEnd, false);
+    const t1 = decodeDirtyRectPayload(frames[1]!, VIDEO_FRAME_HEADER.HEADER_SIZE, h1.payloadSize);
+    assert.equal(t1.codec, DIRTY_RECT_CODEC.JPEG);
+    assert.deepEqual(Buffer.from(t1.data), redJpeg); // exact zero-reencode passthrough!
 
-      const frames: Uint8Array[] = [];
-      let waiter: (() => void) | null = null;
-      const waitFrames = async (predicate: () => boolean, timeoutMs = 4000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!predicate()) {
-          if (Date.now() > deadline) throw new Error(`Timed out waiting for frames (got ${frames.length})`);
-          await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 25);
-            waiter = () => {
-              clearTimeout(t);
-              resolve();
-            };
-          });
-          waiter = null;
-        }
-      };
+    const h2 = decodeFrameHeader(frames[2]!);
+    assert.equal(h2.kind, "dirty-rect");
+    assert.equal(h2.isRefresh, true);
+    assert.equal(h2.isBatchEnd, true);
 
-      const session = await plugin.openStream(device.id, {
-        sendBinary: (frame) => {
-          frames.push(frame);
-          waiter?.();
-        },
-        sendJson: () => {},
-        close: () => {},
-      });
+    // CopyRect incremental update: codec=3 and REFRESH MUST be false
+    mock.pushCopyRect(0, 0, 32, 0, 32, 48);
+    await waitFor(() => frames.length >= 4, "CopyRect frame");
+    const h3 = decodeFrameHeader(frames[3]!);
+    assert.equal(h3.kind, "dirty-rect");
+    assert.equal(h3.isRefresh, false);
+    assert.equal(h3.isBatchEnd, true);
+    const t3 = decodeDirtyRectPayload(frames[3]!, VIDEO_FRAME_HEADER.HEADER_SIZE, h3.payloadSize);
+    assert.equal(t3.codec, DIRTY_RECT_CODEC.COPY_RECT);
+    assert.equal(t3.srcX, 0);
+    assert.equal(t3.srcY, 0);
 
-      // Wait for initial 0x80 Session + 2 REFRESH dirty-rect tiles (Tight JPEG + Tight Fill)
-      await waitFrames(() => frames.length >= 3);
-      const h0 = decodeFrameHeader(frames[0]!);
-      assert.deepEqual(h0, { kind: "session", width: 64, height: 48, isClientResize: false, payloadSize: 0 });
+    // Overwrite source (0,0) with green AFTER CopyRect so lazy replay order is strictly verified
+    mock.pushFill(0, 0, 32, 48, 20, 220, 40);
+    await waitFor(() => frames.length >= 5, "fill frame after CopyRect");
 
-      const h1 = decodeFrameHeader(frames[1]!);
-      assert.equal(h1.kind, "dirty-rect");
-      assert.equal(h1.isRefresh, true);
-      assert.equal(h1.isBatchEnd, false);
-      const t1 = decodeDirtyRectPayload(frames[1]!, VIDEO_FRAME_HEADER.HEADER_SIZE, h1.payloadSize);
-      assert.equal(t1.codec, DIRTY_RECT_CODEC.JPEG);
-      assert.deepEqual(Buffer.from(t1.data), redJpeg); // exact zero-reencode passthrough!
+    // worker_threads + sharp lazy batched /screenshot composition (left green, right red from copied JPEG!)
+    const shot = await plugin.screenshot(device.id);
+    assert.equal(shot.ok, true);
+    assert.equal(shot.mimeType, "image/jpeg");
+    assert.equal(shot.width, 64);
+    assert.equal(shot.height, 48);
+    const { data: rawPixels, info } = await sharp(Buffer.from(shot.dataBase64, "base64"))
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const leftPx = (24 * info.width + 10) * info.channels;
+    const rightPx = (24 * info.width + 48) * info.channels;
+    assert(rawPixels[leftPx + 1]! > 180 && rawPixels[leftPx]! < 80, "left half should be green after post-CopyRect fill");
+    assert(rawPixels[rightPx]! > 180 && rawPixels[rightPx + 2]! < 80, "right half should stay red from CopyRect of Tight JPEG");
 
-      const h2 = decodeFrameHeader(frames[2]!);
-      assert.equal(h2.kind, "dirty-rect");
-      assert.equal(h2.isRefresh, true);
-      assert.equal(h2.isBatchEnd, true);
+    // ServerCutText is drained even though the plugin installs no onCutText callback.
+    const beforeCut = frames.length;
+    mock.pushCutText("SERVER-CUT-DRAIN");
+    mock.pushFill(0, 0, 16, 16, 240, 220, 20);
+    await waitFor(() => frames.length >= beforeCut + 1, "frame after ServerCutText");
+    const cutFrame = decodeFrameHeader(frames[beforeCut]!);
+    assert.equal(cutFrame.kind, "dirty-rect");
+    assert.equal(cutFrame.isBatchEnd, true);
 
-      // CopyRect incremental update: codec=3 and REFRESH MUST be false
-      mock.pushCopyRect(0, 0, 32, 0, 32, 48);
-      await waitFrames(() => frames.length >= 4);
-      const h3 = decodeFrameHeader(frames[3]!);
-      assert.equal(h3.kind, "dirty-rect");
-      assert.equal(h3.isRefresh, false);
-      assert.equal(h3.isBatchEnd, true);
-      const t3 = decodeDirtyRectPayload(frames[3]!, VIDEO_FRAME_HEADER.HEADER_SIZE, h3.payloadSize);
-      assert.equal(t3.codec, DIRTY_RECT_CODEC.COPY_RECT);
-      assert.equal(t3.srcX, 0);
-      assert.equal(t3.srcY, 0);
+    // DesktopSize resize emits new 0x80 Session + fresh non-incremental REFRESH batch
+    const beforeResize = frames.length;
+    mock.pushResize(80, 60);
+    await waitFor(() => frames.length >= beforeResize + 3, "resize frames");
+    assert.deepEqual(decodeFrameHeader(frames[beforeResize]!), {
+      kind: "session",
+      width: 80,
+      height: 60,
+      isClientResize: false,
+      payloadSize: 0,
+    });
+    const resizeTile = decodeFrameHeader(frames[beforeResize + 1]!);
+    assert.equal(resizeTile.kind, "dirty-rect");
+    assert.equal(resizeTile.isRefresh, true);
 
-      // Overwrite source (0,0) with green AFTER CopyRect so lazy replay order is strictly verified
-      mock.pushFill(0, 0, 32, 48, 20, 220, 40);
-      await waitFrames(() => frames.length >= 5);
+    // Input events + generation guard + AbortSignal check + wait + hover preserves drag mask
+    const ptrStart = mock.receivedPointers.length;
+    await plugin.sendInput(
+      device.id,
+      [
+        { type: "pointer", action: "down", x: 0.5, y: 0.5, button: "left" },
+        { type: "pointer", action: "hover", x: 0.6, y: 0.5 },
+        { type: "wait", durationMs: 10 },
+        { type: "pointer", action: "up", x: 0.6, y: 0.5, button: "left" },
+        { type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 120 },
+        { type: "key", key: "Enter", action: "press" },
+        { type: "clipboard", text: "hello-vnc", paste: false },
+      ],
+      parseGenerationId(1),
+    );
+    assert(plugin.manifest.features.includes(OSP_FEATURES.BINARY_INPUT));
+    assert.equal(shot.generation, parseGenerationId(1));
+    await session.handleBinaryInput!(encodeBinaryTextPacket("Hi"));
+    await assert.rejects(() => plugin.sendInput(device.id, [{ type: "key", key: "a" }], parseGenerationId(99)), isStaleGeneration);
+    const aborted = new AbortController();
+    aborted.abort(new Error("timed out"));
+    await assert.rejects(() => plugin.sendInput(device.id, [{ type: "key", key: "b" }], undefined, { signal: aborted.signal }));
 
-      // worker_threads + sharp lazy batched /screenshot composition (left green, right red from copied JPEG!)
-      const shot = await plugin.screenshot(device.id);
-      assert.equal(shot.ok, true);
-      assert.equal(shot.mimeType, "image/jpeg");
-      assert.equal(shot.width, 64);
-      assert.equal(shot.height, 48);
-      const { data: rawPixels, info } = await sharp(Buffer.from(shot.dataBase64, "base64"))
-        .raw()
-        .toBuffer({ resolveWithObject: true });
-      const leftPx = (24 * info.width + 10) * info.channels;
-      const rightPx = (24 * info.width + 48) * info.channels;
-      assert(rawPixels[leftPx + 1]! > 180 && rawPixels[leftPx]! < 80, "left half should be green after post-CopyRect fill");
-      assert(rawPixels[rightPx]! > 180 && rawPixels[rightPx + 2]! < 80, "right half should stay red from CopyRect of Tight JPEG");
+    // Tools: send_shortcut & clipboard_paste
+    const shortcutRes = await plugin.callTool(device.id, "vnc-remote-desktop", "send_shortcut", { args: { shortcut: "Ctrl+Shift+T" } });
+    assert.equal(shortcutRes.ok, true);
 
-      // DesktopSize resize emits new 0x80 Session + fresh non-incremental REFRESH batch
-      const beforeResize = frames.length;
-      mock.pushResize(80, 60);
-      await waitFrames(() => frames.length >= beforeResize + 3);
-      assert.deepEqual(decodeFrameHeader(frames[beforeResize]!), {
-        kind: "session",
-        width: 80,
-        height: 60,
-        isClientResize: false,
-        payloadSize: 0,
-      });
-      const resizeTile = decodeFrameHeader(frames[beforeResize + 1]!);
-      assert.equal(resizeTile.kind, "dirty-rect");
-      assert.equal(resizeTile.isRefresh, true);
+    // Wait briefly for loopback socket flush
+    await new Promise((r) => setTimeout(r, 80));
+    const dragPtrs = mock.receivedPointers.slice(ptrStart);
+    assert(dragPtrs.length >= 3);
+    assert.equal(dragPtrs[0]?.mask, 1); // down
+    assert.equal(dragPtrs[1]?.mask, 1); // hover preserved active drag mask!
+    assert.equal(dragPtrs[2]?.mask, 0); // up
+    assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x48)); // 'H' from 0x01 TYPE_TEXT
+    assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x69)); // 'i' from 0x01 TYPE_TEXT
+    assert(mock.receivedPointers.some((p) => p.mask === 1));
+    assert(mock.receivedPointers.some((p) => p.mask === 1 << 4)); // scroll down btn 5
+    assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0xff0d)); // Enter
+    assert(mock.receivedCutTexts.includes("hello-vnc"));
+    assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.TIGHT));
+    assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.COPY_RECT));
+    assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE));
+    assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.DESKTOP_SIZE));
 
-      // Input events + generation guard + AbortSignal check + wait + hover preserves drag mask
-      const ptrStart = mock.receivedPointers.length;
-      await plugin.sendInput(
-        device.id,
-        [
-          { type: "pointer", action: "down", x: 0.5, y: 0.5, button: "left" },
-          { type: "pointer", action: "hover", x: 0.6, y: 0.5 },
-          { type: "wait", durationMs: 10 },
-          { type: "pointer", action: "up", x: 0.6, y: 0.5, button: "left" },
-          { type: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 120 },
-          { type: "key", key: "Enter", action: "press" },
-          { type: "clipboard", text: "hello-vnc", paste: false },
-        ],
-        parseGenerationId(1),
-      );
-      assert(plugin.manifest.features.includes(OSP_FEATURES.BINARY_INPUT));
-      assert.equal(shot.generation, parseGenerationId(1));
-      await session.handleBinaryInput!(encodeBinaryTextPacket("Hi"));
-      await assert.rejects(
-        () =>
-          plugin.sendInput(device.id, [{ type: "key", key: "a" }], parseGenerationId(99)),
-        (err: { errorCode?: string; status?: number }) =>
-          err.errorCode === "STALE_TARGET_GENERATION" && err.status === 409,
-      );
-      const aborted = new AbortController();
-      aborted.abort(new Error("timed out"));
-      await assert.rejects(() =>
-        plugin.sendInput(device.id, [{ type: "key", key: "b" }], undefined, { signal: aborted.signal }),
-      );
-
-      // Tools: send_shortcut & clipboard_paste
-      const shortcutRes = await plugin.callTool(device.id, "vnc-remote-desktop", "send_shortcut", {
-        args: { shortcut: "Ctrl+Shift+T" },
-      });
-      assert.equal(shortcutRes.ok, true);
-
-      // Wait briefly for loopback socket flush
-      await new Promise((r) => setTimeout(r, 80));
-      const dragPtrs = mock.receivedPointers.slice(ptrStart);
-      assert(dragPtrs.length >= 3);
-      assert.equal(dragPtrs[0]?.mask, 1); // down
-      assert.equal(dragPtrs[1]?.mask, 1); // hover preserved active drag mask!
-      assert.equal(dragPtrs[2]?.mask, 0); // up
-      assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x48)); // 'H' from 0x01 TYPE_TEXT
-      assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0x69)); // 'i' from 0x01 TYPE_TEXT
-      assert(mock.receivedPointers.some((p) => p.mask === 1));
-      assert(mock.receivedPointers.some((p) => p.mask === 1 << 4)); // scroll down btn 5
-      assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0xff0d)); // Enter
-      assert(mock.receivedCutTexts.includes("hello-vnc"));
-      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.TIGHT));
-      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.COPY_RECT));
-      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE));
-      assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.DESKTOP_SIZE));
-
-      // Clean close + delete removes secret + idempotent stop within 3s
-      await session.close();
-      await plugin.deleteDevice!(device.id);
-      assert.deepEqual(await plugin.listDevices(), []);
-      const stopStart = Date.now();
-      await plugin.stop();
-      await plugin.stop();
-      assert(Date.now() - stopStart < 3000);
-    } finally {
-      await plugin.stop();
-      await mock.close();
-      await rm(dataDir, { recursive: true, force: true });
-    }
+    // Clean close + delete removes secret + idempotent stop within 3s
+    await session.close();
+    await plugin.deleteDevice!(device.id);
+    assert.deepEqual(await plugin.listDevices(), []);
+    const stopStart = Date.now();
+    await plugin.stop();
+    await plugin.stop();
+    assert(Date.now() - stopStart < 3000);
   });
 
-  it("reconnects with backoff when RFB TCP drops while a viewer is attached", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-reconnect-"));
+  it("reconnects after RFB TCP drops, rejects pre-startup aborts, and ignores post-startup timeouts", async () => {
+    await using cleanup = new AsyncDisposableStack();
     const password = "reconnectPw";
-    const greenJpeg = await sharp({
-      create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 200, b: 60 } },
-    })
-      .jpeg({ quality: 85 })
-      .toBuffer();
+    const mock = await startMockRfbServer(password, await makeJpeg(32, 32, 20, 200, 60));
+    cleanup.defer(() => mock.close());
+    const { plugin } = await setupPlugin(cleanup, "asd-vnc-reconnect-");
+    const device = await connectDevice(plugin, mock.port, password, { name: "Reconnect Desktop" });
 
-    const mock = await startMockRfbServer(password, greenJpeg);
-    const createPlugin = await loadBuiltPlugin();
-    const plugin = await createPlugin({
-      dataDir,
-      configDir: dataDir,
-      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    let sessionCount = 0;
+    const stream = await plugin.openStream(device.id, {
+      sendBinary: (frame) => {
+        if (decodeFrameHeader(frame).kind === "session") sessionCount += 1;
+      },
+      sendJson: () => {},
+      close: () => {},
     });
+    await waitFor(() => sessionCount >= 1, "initial session");
+    mock.dropActiveClient();
+    await waitFor(() => sessionCount >= 2, "reconnected session");
 
-    try {
-      const device = await plugin.createDevice!({
-        name: "Reconnect Desktop",
-        host: "127.0.0.1",
-        port: mock.port,
-        password,
-      });
-      let sessionCount = 0;
-      let waiter: (() => void) | null = null;
-      const waitSessions = async (min: number, timeoutMs = 4000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (sessionCount < min) {
-          if (Date.now() > deadline) {
-            throw new Error(`Timed out waiting for ${min} sessions (got ${sessionCount})`);
-          }
-          await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 25);
-            waiter = () => {
-              clearTimeout(t);
-              resolve();
-            };
-          });
-          waiter = null;
-        }
-      };
+    // Unknown binary keycode (Android TAB=61) must not emit X11 KeySym 61 ('=')
+    await stream.handleBinaryInput!(Uint8Array.from([0x00, 0x00, 0x00, 0x00, 61]));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(mock.receivedKeys.some((k) => k.keysym === 61), false);
+    await stream.close();
 
-      const stream = await plugin.openStream(device.id, {
-        sendBinary: (frame) => {
-          if (decodeFrameHeader(frame).kind === "session") {
-            sessionCount += 1;
-            waiter?.();
-          }
-        },
-        sendJson: () => {},
-        close: () => {},
-      });
+    // Pre-startup abort closes sink with 1001 "aborted" instead of silent delete.
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("cancelled before open"));
+    const preClosed: Array<{ code?: number; reason?: string }> = [];
+    await assert.rejects(
+      () => plugin.openStream(device.id, { sendBinary: () => {}, sendJson: () => {}, close: (code, reason) => preClosed.push({ code, reason }) }, { signal: preAborted.signal }),
+      /cancelled before open/,
+    );
+    assert.deepEqual(preClosed, [{ code: 1001, reason: "aborted" }]);
 
-      await waitSessions(1);
-      mock.dropActiveClient();
-      await waitSessions(2);
-
-      // Unknown binary keycode (Android TAB=61) must not emit X11 KeySym 61 ('=')
-      await stream.handleBinaryInput!(Uint8Array.from([0x00, 0x00, 0x00, 0x00, 61]));
-      await new Promise((r) => setTimeout(r, 50));
-      assert.equal(mock.receivedKeys.some((k) => k.keysym === 61), false);
-
-      await stream.close();
-      await plugin.deleteDevice!(device.id);
-    } finally {
-      await plugin.stop();
-      await mock.close();
-      await rm(dataDir, { recursive: true, force: true });
-    }
+    // Post-startup AbortSignal.timeout must NOT kill the live stream.
+    const startupTimeout = AbortSignal.timeout(250);
+    let frames = 0;
+    let sinkClosed = false;
+    const timedStream = await plugin.openStream(device.id, {
+      sendBinary: () => { frames += 1; },
+      sendJson: () => {},
+      close: () => { sinkClosed = true; },
+    }, { signal: startupTimeout });
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(startupTimeout.aborted, true);
+    assert.equal(sinkClosed, false);
+    const before = frames;
+    mock.pushFill(0, 0, 16, 16, 200, 100, 40);
+    await waitFor(() => frames > before, "frames after startup timeout");
+    assert.equal(sinkClosed, false);
+    await timedStream.close();
+    await plugin.deleteDevice!(device.id);
   });
 
   it("negotiates ExtendedDesktopSize (-308) and handles auto + explicit SetDesktopSize (1280x720 -> 1920x1080 -> 2560x1440)", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-resize-"));
+    await using cleanup = new AsyncDisposableStack();
     const password = "resizePw";
-    const blueJpeg = await sharp({
-      create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 60, b: 220 } },
-    })
-      .jpeg({ quality: 85 })
-      .toBuffer();
-
-    const mock = await startMockRfbServer(password, blueJpeg, {
+    const mock = await startMockRfbServer(password, await makeJpeg(32, 32, 20, 60, 220), {
       initialWidth: 1280,
       initialHeight: 720,
       emitExtendedDesktopSize: true,
     });
-    const createPlugin = await loadBuiltPlugin();
-    const plugin = await createPlugin({
-      dataDir,
-      configDir: dataDir,
-      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    cleanup.defer(() => mock.close());
+    const { plugin } = await setupPlugin(cleanup, "asd-vnc-resize-");
+    const device = await connectDevice(plugin, mock.port, password, {
+      name: "HD Desktop",
+      preferredWidth: 1920,
+      preferredHeight: 1080,
+    });
+    assert(device.capabilities.inputs.includes("resize"));
+
+    const sessions: Array<{ width: number; height: number; isClientResize: boolean }> = [];
+    const stream = await plugin.openStream(device.id, {
+      sendBinary: (frame) => {
+        const h = decodeFrameHeader(frame);
+        if (h.kind === "session") sessions.push({ width: h.width, height: h.height, isClientResize: h.isClientResize });
+      },
+      sendJson: () => {},
+      close: () => {},
     });
 
-    try {
-      const device = await plugin.createDevice!({
-        name: "HD Desktop",
-        host: "127.0.0.1",
-        port: mock.port,
-        password,
-        preferredWidth: 1920,
-        preferredHeight: 1080,
-      });
-      assert(device.capabilities.inputs.includes("resize"));
+    // Auto-resize should transition 1280x720 -> 1920x1080 once and receive REFRESH tiles (no -308 livelock)
+    await waitFor(() => sessions.some((s) => s.width === 1920 && s.height === 1080), "auto-resize session");
+    assert.deepEqual(mock.receivedDesktopSizes[0], { w: 1920, h: 1080 });
+    const shot1080 = await plugin.screenshot(device.id);
+    assert.equal(shot1080.width, 1920);
+    assert.equal(shot1080.height, 1080);
 
-      const sessions: Array<{ width: number; height: number; isClientResize: boolean }> = [];
-      let waiter: (() => void) | null = null;
-      const waitSessions = async (pred: () => boolean, timeoutMs = 4000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!pred()) {
-          if (Date.now() > deadline) {
-            throw new Error(`Timed out waiting for sessions (got ${JSON.stringify(sessions)})`);
-          }
-          await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 25);
-            waiter = () => {
-              clearTimeout(t);
-              resolve();
-            };
-          });
-          waiter = null;
-        }
-      };
+    // Explicit OSP resize event transitions 1920x1080 -> 2560x1440 with isClientResize=true (ignoring reason=0 old-size echo)
+    const countBefore = sessions.length;
+    await plugin.sendInput(device.id, [{ type: "resize", width: 2560, height: 1440 }]);
+    await waitFor(() => sessions.some((s) => s.width === 2560 && s.height === 1440), "client-resize session");
+    assert.deepEqual(sessions.slice(countBefore), [{ width: 2560, height: 1440, isClientResize: true }]);
+    assert.deepEqual(mock.receivedDesktopSizes[1], { w: 2560, h: 1440 });
 
-      const stream = await plugin.openStream(device.id, {
-        sendBinary: (frame) => {
-          const h = decodeFrameHeader(frame);
-          if (h.kind === "session") {
-            sessions.push({ width: h.width, height: h.height, isClientResize: h.isClientResize });
-            waiter?.();
-          }
-        },
-        sendJson: () => {},
-        close: () => {},
-      });
-
-      // Auto-resize should transition 1280x720 -> 1920x1080 once and receive REFRESH tiles (no -308 livelock)
-      let gotRefresh = false;
-      const origStream = stream;
-      void origStream;
-      await waitSessions(() => sessions.some((s) => s.width === 1920 && s.height === 1080));
-      assert.deepEqual(mock.receivedDesktopSizes[0], { w: 1920, h: 1080 });
-      const shot1080 = await plugin.screenshot(device.id);
-      assert.equal(shot1080.width, 1920);
-      assert.equal(shot1080.height, 1080);
-      gotRefresh = true;
-      assert.equal(gotRefresh, true);
-
-      // Explicit OSP resize event transitions 1920x1080 -> 2560x1440 with isClientResize=true (ignoring reason=0 old-size echo)
-      const countBefore = sessions.length;
-      await plugin.sendInput(device.id, [{ type: "resize", width: 2560, height: 1440 }]);
-      await waitSessions(() => sessions.some((s) => s.width === 2560 && s.height === 1440));
-      const newSessions = sessions.slice(countBefore);
-      assert.deepEqual(newSessions, [{ width: 2560, height: 1440, isClientResize: true }]);
-      assert.deepEqual(mock.receivedDesktopSizes[1], { w: 2560, h: 1440 });
-
-      await stream.close();
-      await plugin.deleteDevice!(device.id);
-    } finally {
-      await plugin.stop();
-      await mock.close();
-      await rm(dataDir, { recursive: true, force: true });
-    }
+    await stream.close();
+    await plugin.deleteDevice!(device.id);
   });
 
-  it("isolates throwing sinks and rejects oversized RFB ServerInit nameLen safely", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-hardening-"));
-    const password = "safePw";
-    const tealJpeg = await sharp({
-      create: { width: 16, height: 16, channels: 3, background: { r: 10, g: 160, b: 160 } },
-    })
-      .jpeg({ quality: 85 })
-      .toBuffer();
-
-    const mock = await startMockRfbServer(password, tealJpeg);
+  it("validates instance config and generation guards while isolating throwing sinks and hostile RFB handshakes", async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const password = "auditPw";
+    const mock = await startMockRfbServer(password, await makeJpeg(16, 16, 20, 120, 200));
+    cleanup.defer(() => mock.close());
     const badServer = createServer((sock) => {
       sock.on("error", () => {});
       sock.write("RFB 003.008\n", "ascii");
@@ -656,61 +566,65 @@ describe("vnc-remote-desktop loopback integration", () => {
         });
       });
     });
-    await new Promise<void>((resolve) => badServer.listen(0, "127.0.0.1", resolve));
-    const badPort = (badServer.address() as { port: number }).port;
-
-    const createPlugin = await loadBuiltPlugin();
-    const plugin = await createPlugin({
-      dataDir,
-      configDir: dataDir,
-      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    const badPort = await listenServer(cleanup, badServer);
+    const bannerServer = createServer((sock) => {
+      sock.on("error", () => {});
+      sock.write("SECRET_BAN1\n", "ascii");
     });
+    const bannerPort = await listenServer(cleanup, bannerServer);
+    const { plugin } = await setupPlugin(cleanup, "asd-vnc-hardening-");
 
-    try {
-      const good = await plugin.createDevice!({
-        name: "Sink Isolation",
-        host: "127.0.0.1",
-        port: mock.port,
-        password,
-      });
-      const bad = await plugin.createDevice!({
-        name: "Hostile Banner",
-        host: "127.0.0.1",
-        port: badPort,
-      });
+    await assert.rejects(
+      () => plugin.createDevice!({ name: "Bad Env", host: "127.0.0.1", port: mock.port, passwordEnv: "AWS_SECRET_ACCESS_KEY" }),
+      (err: { errorCode?: string; status?: number }) => err.errorCode === "INVALID_INSTANCE_CONFIG" && err.status === 400,
+    );
+    const localDev = await connectDevice(plugin, mock.port, password, { name: "Local VNC" });
+    const remoteDev = await connectDevice(plugin, 5900, undefined, { name: "Remote VNC", host: "vnc.example.org", passwordEnv: "MY_VNC_PASSWORD" });
+    const bad = await connectDevice(plugin, badPort, undefined, { name: "Hostile Banner" });
+    const badBanner = await connectDevice(plugin, bannerPort, undefined, { name: "Bad Banner" });
+    assert.equal(localDev.transportScope, "local");
+    assert.equal(remoteDev.transportScope, "network");
 
-      let healthyFrames = 0;
-      const badStream = await plugin.openStream(good.id, {
-        sendBinary: () => {
-          throw new Error("viewer crashed");
-        },
-        sendJson: () => {},
-        close: () => {},
-      });
-      const goodStream = await plugin.openStream(good.id, {
-        sendBinary: () => {
-          healthyFrames += 1;
-        },
-        sendJson: () => {},
-        close: () => {},
-      });
-      await new Promise((r) => setTimeout(r, 120));
-      assert(healthyFrames > 0);
-      await goodStream.close();
-      await badStream.close();
+    // generation=0 is ignored; mismatched >=1 throws 409 STALE_TARGET_GENERATION on both sendInput and callTool.
+    await plugin.sendInput(localDev.id, [{ type: "key", key: "a" }], parseGenerationId(0));
+    await assert.rejects(
+      () => plugin.callTool(localDev.id, "vnc-remote-desktop", "send_shortcut", { args: { shortcut: "Ctrl+c" }, expectedGeneration: parseGenerationId(99) }),
+      isStaleGeneration,
+    );
+    await assert.rejects(
+      () => plugin.callTool(localDev.id, "vnc-remote-desktop", "send_shortcut", { args: { shortcut: "Ctrl+c" }, generation: parseGenerationId(42) }),
+      isStaleGeneration,
+    );
 
-      await assert.rejects(() => plugin.screenshot(bad.id), /exceeds limit/);
-      await plugin.deleteDevice!(good.id);
-      await plugin.deleteDevice!(bad.id);
-    } finally {
-      await plugin.stop();
-      await mock.close();
-      await new Promise<void>((resolve) => badServer.close(() => resolve()));
-      await rm(dataDir, { recursive: true, force: true });
-    }
+    await assert.rejects(
+      () => plugin.screenshot(badBanner.id),
+      (err: Error) => err.message === "Invalid RFB version banner from server" && !err.message.includes("SECRET_BAN1"),
+    );
+
+    // Throwing viewer sink must be isolated from healthy viewers on the same device.
+    let healthyFrames = 0;
+    const badStream = await plugin.openStream(localDev.id, {
+      sendBinary: () => { throw new Error("viewer crashed"); },
+      sendJson: () => {},
+      close: () => {},
+    });
+    const goodStream = await plugin.openStream(localDev.id, {
+      sendBinary: () => { healthyFrames += 1; },
+      sendJson: () => {},
+      close: () => {},
+    });
+    await waitFor(() => healthyFrames > 0, "healthy viewer frame");
+    await goodStream.close();
+    await badStream.close();
+
+    await assert.rejects(() => plugin.screenshot(bad.id), /exceeds limit/);
+    await plugin.deleteDevice!(localDev.id);
+    await plugin.deleteDevice!(remoteDev.id);
+    await plugin.deleteDevice!(bad.id);
+    await plugin.deleteDevice!(badBanner.id);
   });
 
-  it("spawns .ts screenshot-worker, survives corrupt tiles, and refreshes after TileLog overflow", async () => {
+  it("spawns .ts screenshot-worker, survives corrupt tiles, recovers via refresh, and supports workerPath/sharpImpl overrides", async () => {
     let refreshRequests = 0;
     const workerErrors: string[] = [];
     const stream = new DirtyRectStream({
@@ -724,6 +638,9 @@ describe("vnc-remote-desktop loopback integration", () => {
         });
       },
     });
+    const builtWorkerPath = fileURLToPath(new URL("../dist/screenshot-worker.mjs", import.meta.url));
+    const viaPath = new DirtyRectStream({ workerPath: builtWorkerPath, onFrame: () => {} });
+    const viaSharp = new DirtyRectStream({ sharpImpl: sharp, onFrame: () => {} });
     try {
       // Pre-resize zero-frame state returns TILE_LOG_OVERFLOW -> triggers refresh instead of black screenshot.
       stream.emitSession(32, 32, false);
@@ -774,198 +691,7 @@ describe("vnc-remote-desktop loopback integration", () => {
       const center = (16 * info.width + 16) * info.channels;
       assert(data[center + 1]! > 140 && data[center]! < 60, "expected recovered green fill frame");
       assert.deepEqual(workerErrors, []);
-    } finally {
-      await stream.dispose();
-    }
-  });
 
-  it("closes sink(1001) on startup abort and survives post-startup signal timeout", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-abort-"));
-    const password = "abortPw";
-    const jpeg = await sharp({
-      create: { width: 16, height: 16, channels: 3, background: { r: 40, g: 120, b: 220 } },
-    })
-      .jpeg({ quality: 85 })
-      .toBuffer();
-
-    const mock = await startMockRfbServer(password, jpeg);
-    const createPlugin = await loadBuiltPlugin();
-    const plugin = await createPlugin({
-      dataDir,
-      configDir: dataDir,
-      logger: { info: () => {}, warn: () => {}, error: () => {} },
-    });
-
-    try {
-      const device = await plugin.createDevice!({
-        name: "Abort Survival Desktop",
-        host: "127.0.0.1",
-        port: mock.port,
-        password,
-      });
-
-      // Pre-startup abort closes sink with 1001 "aborted" instead of silent delete.
-      const preAborted = new AbortController();
-      preAborted.abort(new Error("cancelled before open"));
-      const preClosed: Array<{ code?: number; reason?: string }> = [];
-      await assert.rejects(
-        () =>
-          plugin.openStream(
-            device.id,
-            {
-              sendBinary: () => {},
-              sendJson: () => {},
-              close: (code, reason) => preClosed.push({ code, reason }),
-            },
-            { signal: preAborted.signal },
-          ),
-        /cancelled before open/,
-      );
-      assert.deepEqual(preClosed, [{ code: 1001, reason: "aborted" }]);
-
-      // Post-startup AbortSignal.timeout must NOT kill the live stream.
-      const startupTimeout = AbortSignal.timeout(250);
-      let frames = 0;
-      let sinkClosed = false;
-      const stream = await plugin.openStream(
-        device.id,
-        {
-          sendBinary: () => {
-            frames += 1;
-          },
-          sendJson: () => {},
-          close: () => {
-            sinkClosed = true;
-          },
-        },
-        { signal: startupTimeout },
-      );
-
-      // Wait until well past the startup timeout fires.
-      await new Promise((r) => setTimeout(r, 400));
-      assert.equal(startupTimeout.aborted, true);
-      assert.equal(sinkClosed, false);
-      const before = frames;
-      mock.pushFill(0, 0, 16, 16, 200, 100, 40);
-      await new Promise((r) => setTimeout(r, 150));
-      assert(frames > before, "expected live frames to keep arriving after startup timeout fired");
-      assert.equal(sinkClosed, false);
-
-      await stream.close();
-      await plugin.deleteDevice!(device.id);
-    } finally {
-      await plugin.stop();
-      await mock.close();
-      await rm(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  it("validates passwordEnv, transportScope, tool generation guards, and omits raw RFB banner bytes", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "asd-vnc-audit-"));
-    const password = "auditPw";
-    const jpeg = await sharp({
-      create: { width: 16, height: 16, channels: 3, background: { r: 20, g: 120, b: 200 } },
-    })
-      .jpeg({ quality: 85 })
-      .toBuffer();
-
-    const mock = await startMockRfbServer(password, jpeg);
-    const bannerServer = createServer((sock) => {
-      sock.on("error", () => {});
-      sock.write("SECRET_BAN1\n", "ascii");
-    });
-    await new Promise<void>((resolve) => bannerServer.listen(0, "127.0.0.1", resolve));
-    const bannerPort = (bannerServer.address() as { port: number }).port;
-
-    const createPlugin = await loadBuiltPlugin();
-    const plugin = await createPlugin({
-      dataDir,
-      configDir: dataDir,
-      logger: { info: () => {}, warn: () => {}, error: () => {} },
-    });
-
-    try {
-      await assert.rejects(
-        () =>
-          plugin.createDevice!({
-            name: "Bad Env",
-            host: "127.0.0.1",
-            port: mock.port,
-            passwordEnv: "AWS_SECRET_ACCESS_KEY",
-          }),
-        (err: { errorCode?: string; status?: number }) =>
-          err.errorCode === "INVALID_INSTANCE_CONFIG" && err.status === 400,
-      );
-
-      const localDev = await plugin.createDevice!({
-        name: "Local VNC",
-        host: "127.0.0.1",
-        port: mock.port,
-        password,
-      });
-      const remoteDev = await plugin.createDevice!({
-        name: "Remote VNC",
-        host: "vnc.example.org",
-        port: 5900,
-        passwordEnv: "MY_VNC_PASSWORD",
-      });
-      const badBanner = await plugin.createDevice!({
-        name: "Bad Banner",
-        host: "127.0.0.1",
-        port: bannerPort,
-      });
-      assert.equal(localDev.transportScope, "local");
-      assert.equal(remoteDev.transportScope, "network");
-
-      // generation=0 is ignored; mismatched >=1 throws 409 STALE_TARGET_GENERATION on both sendInput and callTool.
-      await plugin.sendInput(localDev.id, [{ type: "key", key: "a" }], parseGenerationId(0));
-      await assert.rejects(
-        () =>
-          plugin.callTool(localDev.id, "vnc-remote-desktop", "send_shortcut", {
-            args: { shortcut: "Ctrl+c" },
-            expectedGeneration: parseGenerationId(99),
-          }),
-        (err: { errorCode?: string; status?: number }) =>
-          err.errorCode === "STALE_TARGET_GENERATION" && err.status === 409,
-      );
-      await assert.rejects(
-        () =>
-          plugin.callTool(localDev.id, "vnc-remote-desktop", "send_shortcut", {
-            args: { shortcut: "Ctrl+c" },
-            generation: parseGenerationId(42),
-          }),
-        (err: { errorCode?: string; status?: number }) =>
-          err.errorCode === "STALE_TARGET_GENERATION" && err.status === 409,
-      );
-
-      await assert.rejects(
-        () => plugin.screenshot(badBanner.id),
-        (err: Error) =>
-          err.message === "Invalid RFB version banner from server" && !err.message.includes("SECRET_BAN1"),
-      );
-
-      await plugin.deleteDevice!(localDev.id);
-      await plugin.deleteDevice!(remoteDev.id);
-      await plugin.deleteDevice!(badBanner.id);
-    } finally {
-      await plugin.stop();
-      await mock.close();
-      await new Promise<void>((resolve) => bannerServer.close(() => resolve()));
-      await rm(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  it("supports bundler workerPath and in-process sharpImpl overrides", async () => {
-    const builtWorkerPath = fileURLToPath(new URL("../dist/screenshot-worker.mjs", import.meta.url));
-    const viaPath = new DirtyRectStream({
-      workerPath: builtWorkerPath,
-      onFrame: () => {},
-    });
-    const viaSharp = new DirtyRectStream({
-      sharpImpl: sharp,
-      onFrame: () => {},
-    });
-    try {
       viaPath.emitSession(16, 16, false);
       await viaPath.pushUpdate({
         isRefresh: true,
@@ -984,13 +710,14 @@ describe("vnc-remote-desktop loopback integration", () => {
       const sharpShot = await viaSharp.captureScreenshot(80);
       assert.equal(viaSharp.hasActiveWorker, false);
       assert.equal(sharpShot.width, 16);
-      const { data, info } = await sharp(Buffer.from(sharpShot.data)).raw().toBuffer({ resolveWithObject: true });
-      const px = (8 * info.width + 8) * info.channels;
-      assert(data[px]! > 150 && data[px + 1]! < 90, "expected red in-process sharpImpl frame");
+      const sharpRaw = await sharp(Buffer.from(sharpShot.data)).raw().toBuffer({ resolveWithObject: true });
+      const px = (8 * sharpRaw.info.width + 8) * sharpRaw.info.channels;
+      assert(sharpRaw.data[px]! > 150 && sharpRaw.data[px + 1]! < 90, "expected red in-process sharpImpl frame");
 
       const pluginFactory = createVncPlugin({ workerPath: builtWorkerPath, sharpImpl: sharp });
       assert.equal(typeof pluginFactory, "function");
     } finally {
+      await stream.dispose();
       await viaPath.dispose();
       await viaSharp.dispose();
     }

@@ -6,35 +6,11 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ControlEventSchema, parseDeviceId, parsePluginId, type OspDevicePlugin } from "@anyscreendive/protocol";
+import { ControlEventSchema, parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
 import WebSocket from "ws";
 import { resolveCorePaths, startCoreServer } from "../src/extension.ts";
 import { HttpRouteError } from "../src/server/route-helpers.ts";
-
-function fixturePlugin(name: string, ids: string[], operations: string[], platform = "android"): OspDevicePlugin {
-  const pluginId = parsePluginId(name);
-  return {
-    manifest: { ospVersion: "1", pluginId, name, version: "1.0.0", providerKind: "in-process", features: [] },
-    listDevices: async () => ids.map((id) => ({
-      pluginId, id: parseDeviceId(id), name: id, platform, state: "available",
-      capabilities: { platform, codecs: ["jpeg"], inputs: ["touch"], nativeWidth: 64, nativeHeight: 64 },
-    })),
-    lease: async (id) => {
-      operations.push(`lease:${id}`);
-      return { ok: true, leaseId: id };
-    },
-    releaseLease: async (id) => { operations.push(`release:${id}`); },
-    screenshot: async (id) => {
-      operations.push(`screenshot:${id}`);
-      return { ok: true, mimeType: "image/jpeg", width: 64, height: 64, timestampMs: Date.now(), dataBase64: "" };
-    },
-    sendInput: async () => ({ ok: true }),
-    listTools: async () => [],
-    callTool: async () => ({ ok: true, summary: "ok", error: null, fatal: false }),
-    openStream: async () => ({ close: async () => {} }),
-    stop: async () => {},
-  };
-}
+import { makeFixturePlugin } from "./test-helpers.ts";
 
 test("interactive Pi steering, rebinding, and ask_user update busy devices over HTTP and WebSocket", { timeout: 20_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "asd-steer-rebind-"));
@@ -98,9 +74,9 @@ test("interactive Pi steering, rebinding, and ask_user update busy devices over 
     paths, port: 0, loadPlugins: false, writeAppControl: false,
     extHooks: {
       async registerPlugins(ctx) {
-        await ctx.pluginRegistry.mountInProcessPlugin(fixturePlugin("fixture-source", ["source"], operations));
-        await ctx.pluginRegistry.mountInProcessPlugin(fixturePlugin("fixture-target", ["target"], operations));
-        await ctx.pluginRegistry.mountInProcessPlugin(fixturePlugin("fixture-desktop", ["desktop"], operations, "desktop"));
+        await ctx.pluginRegistry.mountInProcessPlugin(makeFixturePlugin("fixture-source", ["source"], { operations }));
+        await ctx.pluginRegistry.mountInProcessPlugin(makeFixturePlugin("fixture-target", ["target"], { operations }));
+        await ctx.pluginRegistry.mountInProcessPlugin(makeFixturePlugin("fixture-desktop", ["desktop"], { operations, platform: "desktop" }));
         await ctx.settingsStore.update((settings) => ({
           ...settings, llm: { default: { provider: "openai-compatible", baseUrl, model: "fixture", apiKey: "fixture-token", statefulKvCache: false } },
         }));

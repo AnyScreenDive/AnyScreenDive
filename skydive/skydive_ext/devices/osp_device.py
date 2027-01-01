@@ -26,6 +26,12 @@ from skydive_ext.devices.h264_decoder import (
     parse_h264_sps_dimensions,
     parse_jpeg_dimensions,
 )
+from skydive_ext.devices.keys import (
+    build_clear_text_events,
+    build_key_events,
+    format_input_error,
+    frame_after_mono,
+)
 from skydive_ext.devices.osp_wire import (
     DIRTY_BATCH_END,
     DIRTY_CODEC_COPY_RECT,
@@ -585,11 +591,12 @@ class OspDeviceBackend:
                 raw=data,
             )
         if resp.status_code == 504 or data.get("outcomeUnknown") is True:
+            err_text, details = format_input_error(resp.status_code, data)
             return ControlResult(
                 False,
-                str(data.get("errorCode") or "PLUGIN_TIMEOUT"),
+                err_text if details.get("errorCode") != f"HTTP_{int(resp.status_code)}" else str(data.get("errorCode") or "PLUGIN_TIMEOUT"),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                raw={**data, "outcome_unknown": True},
+                raw={**data, **details, "error_details": details, "outcome_unknown": True},
             )
         self._apply_meta(data.get("meta"), data.get("generation"))
         if isinstance(sf := data.get("scrollFeedback"), str) and sf:
@@ -599,12 +606,15 @@ class OspDeviceBackend:
         if "observedAlert" in data:
             self._record_observed_alert(data.get("observedAlert"))
         ok = bool(data.get("ok", 200 <= resp.status_code < 300))
-        return ControlResult(
-            ok,
-            None if ok else str(data.get("errorCode") or data.get("error") or f"HTTP {resp.status_code}"),
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            raw=data,
-        )
+        if not ok:
+            err_text, details = format_input_error(resp.status_code, data)
+            return ControlResult(
+                False,
+                err_text,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                raw={**data, **details, "error_details": details},
+            )
+        return ControlResult(True, None, elapsed_ms=(time.perf_counter() - t0) * 1000.0, raw=data)
 
     async def _inspect_click_target(self, nx: float, ny: float, *, intent: str = "click", timeout: float = 0.35) -> None:
         self.last_click_feedback = ""
@@ -618,7 +628,11 @@ class OspDeviceBackend:
         px, py = round(nx * fw), round(ny * fh)
         try:
             async with asyncio.timeout(timeout):
-                res = await self.web_toolkit.call("locate_elements", {"x": nx, "y": ny, "radius": 48, "limit": 6, "coordSpace": "normalized"}, self)
+                args = {"x": nx, "y": ny, "radius": 48, "limit": 6, "coordSpace": "normalized"}
+                try:
+                    res = await self.web_toolkit.call("locate_elements", args, self, screen_size=(fw, fh))
+                except TypeError:
+                    res = await self.web_toolkit.call("locate_elements", args, self)
         except Exception:
             return
         els = (res.data or {}).get("elements") if res.ok and isinstance(res.data, dict) else None
@@ -743,23 +757,16 @@ class OspDeviceBackend:
         return await self.send_input([{"type": "system_key", "key": "enter"}])
 
     async def press_key(self, key: str) -> ControlResult:
-        mapped = {"back": "back", "home": "home", "enter": "enter", "escape": "escape", "backspace": "backspace"}.get(key.lower())
-        if mapped:
-            return await self.send_input([{"type": "system_key", "key": mapped}])
-        return await self.send_input([{"type": "key", "key": key, "action": "press"}])
+        events = build_key_events(key, platform=self.platform)
+        if not events:
+            events = [{"type": "key", "key": str(key), "action": "press"}]
+        return await self.send_input(events)
 
     async def type_text(self, text: str) -> ControlResult:
         return await self.send_input([{"type": "text", "text": str(text)}])
 
     async def clear_text(self, count: int = 20) -> ControlResult:
-        if self.platform in ("desktop", "macos", "web"):
-            mod = "meta" if self.platform == "macos" else "ctrl"
-            return await self.send_input([
-                {"type": "key", "key": "a", "action": "press", "modifiers": [mod]},
-                {"type": "system_key", "key": "backspace"},
-            ])
-        events = [{"type": "system_key", "key": "backspace"} for _ in range(max(1, min(64, int(count))))]
-        return await self.send_input(events)
+        return await self.send_input(build_clear_text_events(self.platform, count))
 
     async def open_app(self, package_name: str, restart: bool = False, schema: str | None = None) -> ControlResult:
         if self.app_toolkit is None:
@@ -825,6 +832,19 @@ class OspDeviceBackend:
             "pending_images": data.get("pendingImages"),
         }
 
+    async def _capture_fresh_frame_after(self, since_mono: float) -> DeviceFrame | None:
+        for attempt in range(2):
+            try:
+                fr = await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+            except Exception:
+                fr = None
+            if fr is not None and frame_after_mono(fr, since_mono):
+                return fr
+            if attempt == 0:
+                await asyncio.sleep(0.05)
+        latest = self.get_latest_frame()
+        return latest if frame_after_mono(latest, since_mono) else None
+
     async def wait_post_action_network(self, since_mono: float, *, max_wait_s: float = 5.5, image_max_wait_s: float = 8.0) -> DeviceFrame | None:
         if self.platform != "web" or self.web_toolkit is None:
             return None
@@ -844,16 +864,15 @@ class OspDeviceBackend:
             await asyncio.sleep(0.06)
             fi, pi = await _probe()
         if fi == 0 and pi == 0:
-            return self.get_latest_frame()
+            # Idle network must still yield a newly captured post-action frame, never a cached pre-action frame.
+            return await self._capture_fresh_frame_after(since_mono)
         t0 = time.monotonic()
         api_dl, img_dl = t0 + max(0.2, float(max_wait_s)), t0 + max(float(max_wait_s), float(image_max_wait_s))
         while (fi > 0 or pi > 0) and time.monotonic() < (img_dl if pi > 0 else api_dl):
             await asyncio.sleep(0.15)
             fi, pi = await _probe()
         await asyncio.sleep(0.24)
-        with contextlib.suppress(Exception):
-            return await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
-        return self.get_latest_frame()
+        return await self._capture_fresh_frame_after(since_mono)
 
     async def wait_initial_ready(self, timeout_s: float = 12.0, quiet_s: float = 0.8, max_inflight: int = 2, blank_idle_bailout_s: float = 5.0) -> None:
         if self.platform != "web" or self.web_toolkit is None:

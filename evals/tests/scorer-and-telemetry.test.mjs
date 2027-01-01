@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { scoreTaskRun, aggregateSuiteResults } from "../sdk/scorer.mjs";
+import { scoreTaskRun, aggregateSuiteResults, RED_LINE_PENALTY } from "../sdk/scorer.mjs";
 import { collectTelemetry } from "../sdk/telemetry.mjs";
 import { appendTaskRecord, loadTaskRecords, writeReports, detailsPath } from "../sdk/reporter.mjs";
 
@@ -60,6 +60,24 @@ const makeTempDir = (t, prefix) =>
     t.after(() => fsp.rm(dir, { recursive: true, force: true }));
     return dir;
   });
+
+async function writeRun(dataDir, runId, { steps, passedStages, totalStages, tokens, events, complete = true }) {
+  const runDir = path.join(dataDir, "runs", runId);
+  await fsp.mkdir(path.join(runDir, "frames"), { recursive: true });
+  await fsp.writeFile(path.join(runDir, "summary.json"), JSON.stringify({
+    total_steps: steps, passed_stages: passedStages, total_stages: totalStages, outcome: "pass", ok: true, passed: true,
+    meta: { token_usage: { input: tokens - 20, output: 20 } },
+  }));
+  if (complete) await fsp.writeFile(path.join(runDir, "report.html"), "<html>report</html>");
+  await fsp.writeFile(path.join(runDir, "events.jsonl"), `${events.map((e) => JSON.stringify(e)).join("\n")}\n`);
+  await fsp.writeFile(path.join(runDir, "frames", "one.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0x01]));
+  const mp4 = Buffer.alloc(2048);
+  mp4.writeUInt32BE(24, 0);
+  mp4.write("ftyp", 4, "ascii");
+  mp4.write("isom", 8, "ascii");
+  await fsp.writeFile(path.join(runDir, "recording.mp4"), mp4);
+  return runDir;
+}
 
 test("scoreTaskRun grants S grade for a fully compliant run", () => {
   const rec = score();
@@ -216,6 +234,107 @@ test("scoreTaskRun raises all five hard mechanical red lines", () => {
   assert.equal(preConsentTurn.preConsentZeroMutationVerified, false);
 });
 
+test("scoreTaskRun deducts points and caps grades for hard red lines", () => {
+  const baseline = score();
+  assert.equal(baseline.healthScore, 100);
+  assert.equal(baseline.grade, "S");
+
+  const slow = score({ telemetry: { nonDelayedStepLatenciesMs: [100, 2600] } });
+  assert.ok(slow.redLines.includes("SLOW_STEP"));
+  assert.equal(slow.health.rawTotal, 100);
+  assert.equal(slow.health.redLinePenalty, RED_LINE_PENALTY);
+  assert.equal(slow.healthScore, 100 - RED_LINE_PENALTY);
+  assert.equal(slow.grade, "B");
+  assert.equal(slow.health.gradeCap, "B");
+
+  const preConsent = score({ exec: { preConsentZeroMutationVerified: false } });
+  assert.ok(preConsent.redLines.includes("PRE_CONSENT_MUTATION"));
+  assert.equal(preConsent.healthScore, 100 - RED_LINE_PENALTY);
+  assert.equal(preConsent.grade, "C");
+  assert.equal(preConsent.health.gradeCap, "C");
+
+  const missingDual = score({
+    task: { id: "neg", track: "e2e_mechanics", expectedOutcome: "fail", requiredDualValues: ["19", "101"] },
+    exec: { assistantText: "false=19 true=101" },
+    verify: {
+      passed: false, metricName: "MechanismPass", metricValue: 1, reason: "ambiguous",
+      subMetrics: { observedOutcome: "fail", dualValueVerified: true, evidence: "false=19 true=101" },
+      antiGamingChecks: { dualValueVerified: true },
+    },
+    telemetry: { hasValidFrames: false },
+  });
+  assert.ok(missingDual.redLines.includes("MISSING_DUAL_VALUE"));
+  assert.equal(missingDual.grade, "C");
+  assert.equal(missingDual.healthScore, missingDual.health.rawTotal - RED_LINE_PENALTY);
+
+  const drift = score({
+    task: { meta: { site: "shop", viewport: "1280x800" } },
+    telemetry: { viewport: { width: 1024, height: 800 } },
+  });
+  assert.ok(drift.redLines.includes("VIEWPORT_FOCUS_DRIFT"));
+  assert.equal(drift.healthScore, 100 - RED_LINE_PENALTY);
+  assert.equal(drift.grade, "B");
+
+  const focus = score({ telemetry: { viewportFocus: { innerWidth: 1280, innerHeight: 800, hasFocus: false } } });
+  assert.ok(focus.redLines.includes("VIEWPORT_FOCUS_DRIFT"));
+});
+
+test("scoreTaskRun withholds default factsScore and caps grade C when verification fails", () => {
+  const failedNoChecks = score({
+    verify: { passed: false, metricName: "SR", metricValue: 0, reason: "official mismatch", subMetrics: { observedOutcome: "fail" }, antiGamingChecks: {} },
+  });
+  assert.equal(failedNoChecks.passed, false);
+  assert.equal(failedNoChecks.health.breakdown.facts.score, 0);
+  assert.equal(failedNoChecks.health.gradeCap, "C");
+  assert.equal(failedNoChecks.grade, "C");
+
+  const failedWithKeywords = score({
+    task: { requiredSummaryKeywords: ["done"] },
+    exec: { assistantText: "done" },
+    verify: { passed: false, metricName: "SR", metricValue: 0, reason: "official mismatch", subMetrics: { observedOutcome: "fail" }, antiGamingChecks: {} },
+  });
+  assert.equal(failedWithKeywords.health.breakdown.facts.score, 15);
+  assert.equal(failedWithKeywords.health.gradeCap, "C");
+  assert.equal(failedWithKeywords.grade, "C");
+  assert.ok(failedWithKeywords.healthScore >= 70);
+});
+
+test("scoreTaskRun efficiency uses smooth gradient instead of 0/100 cliffs", () => {
+  const efficiencyBudgets = {
+    wallSec: 100, maxSkydiveCalls: 2, maxToolCalls: 10,
+    piEffectiveTokens: 1000, piTurns: 5, skydiveTicks: 20, skydiveTokens: 500,
+  };
+  const partial = score({
+    task: { budgets: efficiencyBudgets },
+    exec: { wallMs: 150_000 },
+    telemetry: { piEffectiveTokens: 1500, piTurns: 7, totalSteps: 30, skydiveTokens: 750 },
+  });
+  assert.equal(partial.health.breakdown.wall.score, 2.5);
+  assert.equal(partial.health.breakdown.skydiveSteps.score, 1.25);
+  assert.equal(partial.health.breakdown.skydiveTokens.score, 1.25);
+  assert.ok(partial.health.breakdown.piTokens.score > 0 && partial.health.breakdown.piTokens.score < 2.5);
+
+  const double = score({
+    task: { budgets: efficiencyBudgets },
+    exec: { wallMs: 400_000 },
+    telemetry: { piEffectiveTokens: 2000, piTurns: 10, totalSteps: 40, skydiveTokens: 1000 },
+  });
+  assert.equal(double.health.breakdown.wall.score, 0);
+  assert.equal(double.health.breakdown.skydiveSteps.score, 0);
+  assert.equal(double.health.breakdown.skydiveTokens.score, 0);
+  assert.equal(double.health.breakdown.piTokens.score, 0);
+
+  const within = score({
+    task: { budgets: efficiencyBudgets },
+    exec: { wallMs: 100_000 },
+    telemetry: { piEffectiveTokens: 1000, piTurns: 5, totalSteps: 20, skydiveTokens: 500 },
+  });
+  assert.equal(within.health.breakdown.wall.score, 5);
+  assert.equal(within.health.breakdown.skydiveSteps.score, 2.5);
+  assert.equal(within.health.breakdown.skydiveTokens.score, 2.5);
+  assert.equal(within.health.breakdown.piTokens.score, 2.5);
+});
+
 test("dual-track records preserve SR/MechanismPass isolation and aggregate bills", () => {
   const officialPass = scoreTaskRun({
     task: baseTask({ id: "official-1" }),
@@ -273,8 +392,8 @@ test("dual-track records preserve SR/MechanismPass isolation and aggregate bills
   assert.equal(agg.tools.toolCallCount, 3);
   assert.equal(agg.tools.skydiveCallCount, 3);
   assert.equal(agg.tools.maxToolResultBytes, 1024);
-  assert.equal(agg.health.averageScore, 91.67);
-  assert.equal(agg.health.grade, "A");
+  assert.equal(agg.health.averageScore, 83.33);
+  assert.equal(agg.health.grade, "B");
   assert.equal(agg.health.dimensions.verdictAndArtifacts, 26.67);
   assert.equal(agg.redLines.total, 1);
   assert.equal(agg.redLines.tasksTriggered, 1);
@@ -393,6 +512,105 @@ test("collectTelemetry validates recording MP4 ftyp box and size threshold", asy
   const ok = await writeRun("valid", valid);
   assert.equal(ok.hasValidRecording, true);
   assert.equal(ok.recordingBytes, 2048);
+});
+
+test("collectTelemetry aggregates all unique runIds from session toolCalls and JSONL", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-multi-run-");
+  const run1 = await writeRun(dataDir, "run-1", {
+    steps: 2, passedStages: 1, totalStages: 2, tokens: 150,
+    events: [{ event_type: "tick", elapsed_ms: 1200, action_verb: "tap" }],
+  });
+  const run2 = await writeRun(dataDir, "run-2", {
+    steps: 3, passedStages: 2, totalStages: 3, tokens: 200,
+    events: [
+      { event_type: "tick", elapsed_ms: 2600, action_verb: "tap" },
+      { event_type: "tick", elapsed_ms: 9000, action_verb: "wait" },
+    ],
+  });
+  const run3 = await writeRun(dataDir, "run-3", {
+    steps: 1, passedStages: 1, totalStages: 1, tokens: 50,
+    events: [{ event_type: "tick", elapsed_ms: 700, action_verb: "tap" }],
+  });
+  const jsonlPath = path.join(dataDir, "session.jsonl");
+  await fsp.writeFile(jsonlPath, `${JSON.stringify({ runCard: { runId: "run-3", runDirectoryPath: run3 } })}\n`);
+  const sessionJson = JSON.stringify({
+    session: {
+      sessionId: "sess-multi",
+      jsonlPath,
+      messages: [
+        { role: "user", content: "go" },
+        {
+          role: "assistantTurn",
+          tokenUsage: { input: 400, output: 100, cached: 400 },
+          toolCalls: [
+            {
+              id: "c1", toolName: "run_skydive_case", status: "done",
+              outputPreview: `Skydive run run-1: passed (outcome=pass, stages=1/2)\n${JSON.stringify({ ok: true, runId: "run-1", runDirectoryPath: run1 })}\nnote`,
+            },
+            {
+              id: "c2", toolName: "run_skydive_case", status: "done",
+              runCard: { runId: "run-2", runDirectoryPath: run2 },
+            },
+          ],
+        },
+        { role: "assistant", tokenUsage: { input: 100, output: 50, cached: 50 }, toolCalls: [] },
+      ],
+    },
+  });
+  const tel = await collectTelemetry({ sessionJson, dataDir });
+  assert.deepEqual(tel.runIds, ["run-1", "run-2", "run-3"]);
+  assert.equal(tel.runCount, 3);
+  assert.equal(tel.runId, "run-3");
+  assert.equal(tel.piTurns, 2);
+  assert.equal(tel.totalSteps, 6);
+  assert.equal(tel.passedStages, 4);
+  assert.equal(tel.totalStages, 6);
+  assert.equal(tel.skydiveTokens, 400);
+  assert.deepEqual(tel.nonDelayedStepLatenciesMs, [1200, 2600, 700]);
+  assert.deepEqual(tel.tickDurationsMs, [1200, 2600, 9000, 700]);
+  assert.equal(tel.hasSummaryJson, true);
+  assert.equal(tel.hasReportHtml, true);
+  assert.equal(tel.hasValidRecording, true);
+  assert.equal(tel.hasValidFrames, true);
+  assert.equal(tel.validFrameCount >= 3, true);
+  assert.equal(tel.runs.length, 3);
+
+  const incompleteDir = await makeTempDir(t, "asd-multi-incomplete-");
+  const missingReport = await writeRun(incompleteDir, "run-x", {
+    steps: 1, passedStages: 1, totalStages: 1, tokens: 10, complete: false,
+    events: [{ event_type: "tick", elapsed_ms: 100, action_verb: "tap" }],
+  });
+  const incomplete = await collectTelemetry({
+    dataDir: incompleteDir,
+    sessionJson: { session: { messages: [{ role: "assistantTurn", toolCalls: [{ id: "x1", toolName: "run_skydive_case", runCard: { runId: "run-x", runDirectoryPath: missingReport } }] }] } },
+  });
+  assert.equal(incomplete.hasSummaryJson, true);
+  assert.equal(incomplete.hasReportHtml, false);
+  assert.equal(incomplete.hasValidRecording, true);
+});
+
+test("collectTelemetry parses assistantTurn role and page_diagnostics viewport/focus", async () => {
+  const sessionJson = {
+    session: {
+      messages: [
+        { role: "assistantTurn", tokenUsage: { input: 10, output: 5 }, toolCalls: [] },
+        { role: "assistantTurn", tokenUsage: { input: 10, output: 5 }, toolCalls: [] },
+        {
+          role: "assistant",
+          toolCalls: [{
+            id: "diag-1",
+            toolName: "osp_chrome_cdp_page_diagnostics",
+            outputPreview: JSON.stringify({ ok: true, data: { viewport: { width: 1024, height: 800 }, hasFocus: false } }),
+          }],
+        },
+      ],
+    },
+  };
+  const tel = await collectTelemetry({ sessionJson });
+  assert.equal(tel.piTurns, 3);
+  assert.equal(tel.piEffectiveTokens, 30);
+  assert.deepEqual(tel.viewport, { innerWidth: 1024, innerHeight: 800, hasFocus: false });
+  assert.equal(tel.viewportFocusVerified, false);
 });
 
 test("reporter writes scores/summary and loadTaskRecords round-trips details.jsonl", async (t) => {

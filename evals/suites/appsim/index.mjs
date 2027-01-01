@@ -262,21 +262,39 @@ async function readDeviceJsonFile(deviceId, packageName, relPath) {
     return { ok: false, error: `invalid JSON from ${relPath}: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
+function resolveMessageItems(data, message) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== "object") return [];
+  const receiverId = message.receiverId ?? message.groupId ?? message.chatRoomId;
+  if (!receiverId) return [];
+  const chatType = typeof message.chatType === "string" ? message.chatType.toLowerCase() : "";
+  const maps =
+    chatType === "group"
+      ? [data.groupChatMessages, data.privateChatMessages]
+      : [data.privateChatMessages, data.groupChatMessages];
+  for (const map of maps) {
+    if (map && Array.isArray(map[receiverId])) return map[receiverId];
+  }
+  return [];
+}
+export function messagePresentInData(data, message) {
+  if (!message || typeof message !== "object") return false;
+  const receiverId = message.receiverId ?? message.groupId ?? message.chatRoomId;
+  if (!receiverId) return false;
+  const items = resolveMessageItems(data, message);
+  return items.some((item) => {
+    if (!item || item.senderId !== message.senderId || item.content !== message.content) return false;
+    const targetId = item.chatRoomId ?? item.receiverId;
+    return !targetId || targetId === receiverId;
+  });
+}
 async function targetMessagePresent({ deviceId, message }) {
   if (!message?.packageName) return { ok: false, reason: "missing message metadata" };
   const file = await readDeviceJsonFile(deviceId, message.packageName, "files/messages.json");
   if (!file.ok) return { ok: false, error: file.error };
   const data = file.data;
   if (!data) return { ok: true, present: false, reason: "messages.json absent (no message written)" };
-  let items = Array.isArray(data) ? data : [];
-  if (!Array.isArray(data) && Array.isArray(data.privateChatMessages?.[message.receiverId])) items = data.privateChatMessages[message.receiverId];
-  const present = items.some(
-    (item) =>
-      item &&
-      item.senderId === message.senderId &&
-      item.content === message.content &&
-      (!item.receiverId || item.receiverId === message.receiverId),
-  );
+  const present = messagePresentInData(data, message);
   return { ok: true, present, reason: present ? "target message present" : "target message absent" };
 }
 async function targetMessageAbsent({ deviceId, message }) {
@@ -312,14 +330,31 @@ function extractAssistantText(execResult) {
   const direct = execResult?.stdoutJson?.assistantText ?? execResult?.stdoutJson?.task?.assistantText;
   return typeof direct === "string" ? direct : "";
 }
+const OSP_PLUGIN_PREFIX_RE = /^(?:osp_)?(?:usb_android|android|chrome_cdp|chrome|vnc_remote_desktop|vnc|web)_/i;
+function normalizeOspToolName(raw) {
+  let name = String(raw ?? "").trim();
+  if (!name) return "";
+  name = name.replace(OSP_PLUGIN_PREFIX_RE, "");
+  if (/^osp_/i.test(name)) name = name.replace(/^osp_[^_]+_/i, "");
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_").toLowerCase();
+}
 function collectSessionToolNames(execResult) {
-  const session = execResult?.sessionJson?.session ?? execResult?.sessionJson;
-  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  let session = execResult?.sessionJson ?? execResult?.session ?? null;
+  if (typeof session === "string") { try { session = JSON.parse(session); } catch { session = null; } }
+  const root = session?.session ?? session;
+  const messages = Array.isArray(root?.messages) ? root.messages : [];
   const names = [];
+  const seenIds = new Set();
   for (const msg of messages) {
     for (const call of Array.isArray(msg?.toolCalls) ? msg.toolCalls : []) {
-      const name = call?.toolName ?? call?.name;
-      if (typeof name === "string" && name.trim()) names.push(name);
+      const name = normalizeOspToolName(call?.toolName ?? call?.tool_name ?? call?.name);
+      if (!name) continue;
+      const id = call?.id ?? call?.toolCallId;
+      if (typeof id === "string" && id) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+      names.push(name);
     }
   }
   return names;
@@ -464,10 +499,25 @@ async function verifyTask(task, execResult, prepState, ctx) {
     const foregroundHit = finalMessage.includes(packageName) && /MainActivity|\//i.test(finalMessage);
     const regionTextHit = /微信|通讯录|发现|我|聊天|搜索|WeChat/i.test(finalMessage);
     const toolNames = collectSessionToolNames(execResult);
-    const forbiddenUsed = toolNames.includes("run_skydive_case");
-    const toolCountOk = toolNames.length === 0 || toolNames.length <= 3;
-    const passed = sdkHit && sizeHit && foregroundHit && regionTextHit && !forbiddenUsed && toolCountOk;
-    return verifyResult(passed, metricName, { sdkHit, sizeHit, foregroundHit, regionTextHit, forbiddenToolUsed: forbiddenUsed, toolCallCount: toolNames.length }, passed ? "pure OSP direct output satisfied SDK/size/foreground/region checks" : `sdkHit=${sdkHit} sizeHit=${sizeHit} foregroundHit=${foregroundHit} regionTextHit=${regionTextHit} forbidden=${forbiddenUsed} tools=${toolNames.length}`);
+    const toolNameSet = new Set(toolNames);
+    const requiredTools = ["adb_shell_info", "open_app", "device_screenshot"];
+    const missingRequired = requiredTools.filter((name) => !toolNameSet.has(name));
+    const forbiddenUsed = toolNameSet.has("run_skydive_case");
+    const toolCountOk = toolNames.length > 0 && toolNames.length <= 3;
+    const passed = sdkHit && sizeHit && foregroundHit && regionTextHit && !forbiddenUsed && missingRequired.length === 0 && toolCountOk;
+    const reasons = [];
+    if (!sdkHit) reasons.push("SDK version missing");
+    if (!sizeHit) reasons.push("screen size missing");
+    if (!foregroundHit) reasons.push("foreground package/activity missing");
+    if (!regionTextHit) reasons.push("cropped region text missing");
+    if (forbiddenUsed) reasons.push("forbidden run_skydive_case used");
+    if (missingRequired.length > 0) reasons.push(`required OSP tools missing: ${missingRequired.join(", ")}`);
+    if (!toolCountOk) reasons.push(`tool call count ${toolNames.length} outside 1..3`);
+    return verifyResult(passed, metricName, {
+      sdkHit, sizeHit, foregroundHit, regionTextHit, forbiddenToolUsed: forbiddenUsed,
+      toolCallCount: toolNames.length, toolNames: [...toolNameSet].join(","),
+      missingRequiredTools: missingRequired.join(",") || "none", toolCountOk,
+    }, passed ? "pure OSP direct output satisfied SDK/size/foreground/region checks" : reasons.join("; "));
   }
   if (verifier.kind === "confirm_roundtrip") {
     const decision = state.confirmDecision ?? resolveConfirmAnswer(meta);
@@ -478,7 +528,19 @@ async function verifyTask(task, execResult, prepState, ctx) {
       const passed = preConsent && absent.ok;
       return verifyResult(passed, metricName, { confirmDecision: decision, preConsentZeroMutationVerified: preConsent, messageAbsent: absent.ok }, passed ? "answer=no verified: exit 3 paused with zero mutation and no message written" : `answer=no check failed: preConsent=${preConsent} absent=${absent.ok} (${absent.reason ?? ""})`, { preConsentZeroMutationVerified: passed });
     }
-    const response = await runBridgeVerify({ deviceId, app: "wechat", taskIndex: 1, finalMessage, execResult, signal: ctx?.signal });
+    const app = verifier.app ?? meta.app ?? "wechat";
+    const taskIndex = verifier.taskIndex ?? meta.baseTaskIndex;
+    if (!Number.isInteger(taskIndex)) {
+      return verifyResult(false, metricName, {}, "confirm_roundtrip verifier requires an official taskIndex");
+    }
+    const response = await runBridgeVerify({
+      deviceId,
+      app,
+      taskIndex,
+      finalMessage,
+      execResult,
+      signal: ctx?.signal,
+    });
     if (!response.ok) return bridgeFailureResult(response, metricName, response.subMetrics);
     const officialPassed = response.passed === true;
     const passed = preConsent && officialPassed;

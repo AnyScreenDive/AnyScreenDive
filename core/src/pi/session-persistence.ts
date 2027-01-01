@@ -50,7 +50,7 @@ export interface PersistedChatMessage {
   readonly text?: string;
   readonly createdAt: string;
   readonly createdAtMs?: number;
-  readonly toolCalls?: Array<ChatToolCallItem & { stageIndex?: number | null; stageTotal?: number | null; phase?: string | null; precedingText?: string | null }>;
+  readonly toolCalls?: Array<ChatToolCallItem & { stageIndex?: number | null; stageTotal?: number | null; phase?: string | null; precedingText?: string | null; startedAtMs?: number | null; finishedAtMs?: number | null }>;
   readonly aguiSurfaces?: AgUiSurface[];
   readonly runCard?: RunCard | null;
   readonly images?: ChatImageAttachment[];

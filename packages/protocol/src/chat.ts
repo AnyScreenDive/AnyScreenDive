@@ -223,6 +223,7 @@ export const CrossStageLedgerEntrySchema = z.object({
   framePath: z.string().nullable().optional(),
   frameUrl: z.string().nullable().optional(),
   source: z.string(),
+  verified: z.boolean().optional(),
 });
 export type CrossStageLedgerEntry = z.infer<typeof CrossStageLedgerEntrySchema>;
 
@@ -238,6 +239,10 @@ export const StageItemSchema = z.object({
   auditVerdict: z.string().nullable().optional(),
   auditTier: z.string().nullable().optional(),
   auditReason: z.string().nullable().optional(),
+  auditObserved: z.string().nullable().optional(),
+  verificationState: z
+    .enum(["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"])
+    .optional(),
   frameRelativePath: z.string().nullable().optional(),
   frameURLString: z.string().nullable().optional(),
   framePaths: z.array(z.string()).optional(),
@@ -278,7 +283,12 @@ export const RunCardSchema = z.object({
   title: z.string(),
   status: SkydiveRunStatusSchema,
   outcome: RunOutcomeSchema.nullable().optional(),
+  failureKind: z
+    .enum(["assertion_failed", "execution_error", "timeout", "interrupted"])
+    .nullable()
+    .optional(),
   hasWriteAction: z.boolean().optional(),
+  attemptedWriteTools: z.array(z.string()).optional(),
   errorText: z.string().nullable().optional(),
   stagesPassed: z.number().int(),
   totalStages: z.number().int(),
@@ -288,6 +298,7 @@ export const RunCardSchema = z.object({
   runDirectoryPath: z.string(),
   hasReportFile: z.boolean(),
   totalTimelineSec: z.number().nullable().optional(),
+  totalWallSec: z.number().nullable().optional(),
   stages: z.array(StageItemSchema).default([]),
   ticks: z.array(TickItemSchema).default([]),
   setupSteps: z.array(SetupStepSchema).optional(),
@@ -401,6 +412,10 @@ export const TaskStageSnapshotDTOSchema = z.object({
   auditVerdict: z.string().nullable().optional(),
   auditTier: z.string().nullable().optional(),
   auditReason: z.string().nullable().optional(),
+  auditObserved: z.string().nullable().optional(),
+  verificationState: z
+    .enum(["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"])
+    .optional(),
 });
 export type TaskStageSnapshotDTO = z.infer<typeof TaskStageSnapshotDTOSchema>;
 

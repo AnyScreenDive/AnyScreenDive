@@ -39,27 +39,43 @@ export function VisualCueOverlay({ cues }: { readonly cues: readonly ViewportVis
     <div className="pointer-events-none absolute inset-0 z-[5] overflow-hidden" aria-hidden="true">
       {cues.map((cue) =>
         cue.kind === "swipe" && typeof cue.x2 === "number" && typeof cue.y2 === "number" ? (
-          <svg
-            key={cue.id}
-            className="wb-cue-swipe-svg absolute inset-0 w-full h-full"
-            viewBox="0 0 100 100"
-            preserveAspectRatio="none"
-          >
-            <line
-              x1={cue.x * 100}
-              y1={cue.y * 100}
-              x2={cue.x2 * 100}
-              y2={cue.y2 * 100}
-              stroke="var(--wb-halo-cyan)"
-              strokeWidth="1.4"
-              strokeLinecap="round"
+          <div key={cue.id} className="wb-cue-swipe pointer-events-none absolute inset-0">
+            <svg className="absolute inset-0 w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <line
+                x1={cue.x * 100}
+                y1={cue.y * 100}
+                x2={cue.x2 * 100}
+                y2={cue.y2 * 100}
+                stroke="rgba(255, 255, 255, 0.72)"
+                strokeWidth="4.5"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+              />
+              <line
+                x1={cue.x * 100}
+                y1={cue.y * 100}
+                x2={cue.x2 * 100}
+                y2={cue.y2 * 100}
+                stroke="var(--wb-halo-cyan)"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+              />
+            </svg>
+            <span
+              className="wb-cue-swipe-dot w-2.5 h-2.5 rounded-full bg-wb-halo-cyan"
+              style={{ left: `${cue.x * 100}%`, top: `${cue.y * 100}%` }}
             />
-            <circle cx={cue.x * 100} cy={cue.y * 100} r="1.8" fill="var(--wb-halo-cyan)" />
-          </svg>
+            <span
+              className="wb-cue-swipe-end w-4 h-4 rounded-full border-2 border-wb-halo-cyan"
+              style={{ left: `${cue.x2 * 100}%`, top: `${cue.y2 * 100}%` }}
+            />
+          </div>
         ) : (
           <div key={cue.id} className="wb-cue-tap" style={{ left: `${cue.x * 100}%`, top: `${cue.y * 100}%` }}>
+            <span className="wb-cue-tap-halo absolute w-11 h-11 rounded-full" />
             <span className="wb-cue-tap-ring absolute w-9 h-9 rounded-full border-2 border-wb-halo-cyan" />
-            <span className="wb-cue-tap-core absolute w-3 h-3 rounded-full bg-wb-halo-cyan/80" />
+            <span className="wb-cue-tap-core absolute w-2.5 h-2.5 rounded-full bg-wb-halo-cyan" />
           </div>
         ),
       )}
@@ -250,7 +266,7 @@ export function useMediaWorkerCanvas({
           const timer = window.setTimeout(() => {
             cueTimers.delete(timer);
             setCues((prev) => prev.filter((item) => item.id !== id));
-          }, cue.kind === "swipe" ? 860 : 720);
+          }, cue.kind === "swipe" ? 960 : 820);
           cueTimers.add(timer);
         }
       } else if (msg.type === "error") {

@@ -266,6 +266,7 @@ export type DeviceInputEvent =
           "timeoutMs": 30000,
           "readOnly": false,
           "idempotent": true,
+          "writeAction": false,
           "isSetupTool": true,
           "metaArgBindings": { "url": "target_url" }
         },
@@ -275,7 +276,8 @@ export type DeviceInputEvent =
           "params": { "type": "object", "properties": {} },
           "timeoutMs": 10000,
           "readOnly": true,
-          "idempotent": true
+          "idempotent": true,
+          "writeAction": false
         }
       ]
     }
@@ -285,7 +287,7 @@ export type DeviceInputEvent =
 
 - `params`：冻结为**标准 JSON Schema Object**（`{ "type": "object", "properties": { ... }, "required"?: [...] }`），由单一 Zod/Pydantic 模型派生，禁止自定义简写字符串 DSL。
 - `timeoutMs`（可选整数）：工具执行超时毫秒数，默认 `30000`，硬上限 `240000`（低于 Node `undici` 300 秒默认连接超时；Core 使用单次请求专用 dispatcher，不改动全局 `fetch`）。
-- `readOnly`（可选布尔，默认 `false`）与 `idempotent`（可选布尔，默认 `false`）：对齐 MCP 工具安全注解。省略 `readOnly` 时默认按「会修改业务或设备状态」安全兜底处理；仅当 `readOnly || idempotent` 为真时才允许超时后重试；一旦任务中尝试调用过任何 `readOnly !== true` 的工具（含超时情况），Skydive 自动锁存 `has_write_action = true` 禁止整案盲目重跑。
+- `readOnly`（可选布尔，默认 `false`）、`idempotent`（可选布尔，默认 `false`）与 `writeAction`（可选布尔）：对齐 MCP 工具安全注解并区分「导航/视图切换」与「业务数据写入」。省略 `writeAction` 时回退 `!readOnly` 按安全兜底处理；对仅改变前台页面/应用而不改写业务数据的工具（如 `navigate`、`open_app`、`switch_tab`），显式声明 `"writeAction": false`（同时保持 `readOnly: false`），避免误锁只读任务的重试；仅当 `readOnly || idempotent` 为真时才允许超时后重试；一旦任务中实际执行了 `writeAction !== false && !readOnly`（或 `writeAction === true`）的工具，Core/Skydive 锁存 `has_write_action = true` 禁止整案盲目重跑。
 - `isSetupTool` 与 `metaArgBindings`：供 `skydive` 通用提取前置准备工具并在前置阶段及运行期 `app_tool` 调用中自动绑定元数据参数。标准键名：`target_url`、`phone`、`password`、`code`、`payment_password`、`swimlane`、`env`。
 
 ### 5.2 `POST /devices/:id/tools/:toolkitId/:toolName`

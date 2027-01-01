@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from skydive_ext.tools.protocol import ToolSpec
 
@@ -126,12 +126,38 @@ class SplitStep(BaseModel):
     sub_assertion_anchors: list[int] = Field(default_factory=list)
 
 
+def _coerce_superseded_stages(raw: Any) -> list[int]:
+    """Accept ``int | str`` stage identifiers (e.g. ``1``, ``"1"``, ``"S2"``) and coerce to canonical ints."""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    out: list[int] = []
+    for item in items:
+        if item is None or isinstance(item, bool):
+            continue
+        if isinstance(item, int):
+            vals = [item]
+        elif isinstance(item, float) and item.is_integer():
+            vals = [int(item)]
+        else:
+            vals = [int(n) for n in re.findall(r"\d+", str(item))]
+        for v in vals:
+            if v not in out:
+                out.append(v)
+    return out
+
+
 class SplitPlan(BaseModel):
     meta: SplitMeta = Field(default_factory=SplitMeta)
     setup_tools: list[dict[str, Any]] = Field(default_factory=list)
     steps: list[SplitStep] = Field(default_factory=list)
     superseded_stages: list[int] = Field(default_factory=list)
     raw_goal: str = ""
+
+    @field_validator("superseded_stages", mode="before")
+    @classmethod
+    def _normalize_superseded_stages(cls, raw: Any) -> list[int]:
+        return _coerce_superseded_stages(raw)
 
 
 _extract_json = _sllm.extract_json_object
@@ -158,6 +184,16 @@ def _is_generic_app_mode(platform: str, package_name: str = "", app_mode: str = 
     return True
 
 
+def _format_spec_params(spec: ToolSpec) -> str:
+    if not spec.params:
+        return ""
+    try:
+        blob = json.dumps(spec.params, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        blob = str(spec.params)
+    return f" params={blob[:1200]}" if blob else ""
+
+
 def _format_plugin_splitter_context(
     *, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = ()
 ) -> str:
@@ -169,7 +205,8 @@ def _format_plugin_splitter_context(
         lines = []
         for spec in sorted(setup_tools, key=lambda s: s.name):
             bind_txt = f" bindings={json.dumps(spec.meta_arg_bindings, sort_keys=True, ensure_ascii=False)}" if spec.meta_arg_bindings else ""
-            lines.append(f"- {spec.name}: {spec.description.strip()}{bind_txt}")
+            params_txt = _format_spec_params(spec)
+            lines.append(f"- {spec.name}: {spec.description.strip()}{bind_txt}{params_txt}")
         parts.append("\n\n【插件声明的 setup_tools】\n" + "\n".join(lines))
     return "".join(parts)
 
@@ -210,6 +247,7 @@ def compute_split_cache_key(
                 "name": s.name,
                 "description": s.description,
                 "bindings": dict(sorted(s.meta_arg_bindings.items())),
+                "params": s.params,
             }
             for s in setup_tools
         ),
@@ -416,9 +454,15 @@ async def _call_splitter_with_repair(
     declared_tools: frozenset[str] | None = None, provider: str = "",
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_prompt: Callable[[str, str], None] | None = None,
 ) -> SplitPlan:
     is_replan = error_prefix.strip().lower() == "replan"
     mode, verb, short_model = ("replan" if is_replan else "split"), ("重新规划" if is_replan else "拆解任务"), (resolved_model or "LLM").strip()
+    if on_prompt is not None:
+        prefix = "replan" if is_replan else "splitter"
+        with contextlib.suppress(Exception):
+            on_prompt(f"{prefix}_system", sys_prompt)
+            on_prompt(f"{prefix}_user", user_content)
 
     async def _on_attempt(ev: _sllm.StructuredAttemptEvent) -> None:
         if ev.stage == "succeeded":
@@ -480,6 +524,7 @@ async def split_case_intent(
     declared_tools: Sequence[ToolSpec] = (),
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_prompt: Callable[[str, str], None] | None = None,
 ) -> SplitPlan:
     t0, text = time.perf_counter(), raw_goal.strip()
     if not text:
@@ -537,6 +582,7 @@ async def split_case_intent(
             initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
             max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
             allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
+            on_prompt=on_prompt,
         )
         if not (hint := plan_hint(text, plan)):
             break
@@ -565,6 +611,7 @@ async def replan_case_intent(
     declared_tools: Sequence[ToolSpec] = (),
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_prompt: Callable[[str, str], None] | None = None,
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
         raise ValueError("Cannot replan empty case text")
@@ -597,5 +644,5 @@ async def replan_case_intent(
         initial_max_tokens=_sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason),
         client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
         stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider,
-        post_normalize_plan=post_normalize_plan, on_progress=on_progress,
+        post_normalize_plan=post_normalize_plan, on_progress=on_progress, on_prompt=on_prompt,
     )

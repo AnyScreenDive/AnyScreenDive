@@ -22,6 +22,7 @@ import {
   summarizeToolArgs,
   truncateUtf8,
 } from "./pure-output-trim.ts";
+import { thinkingBlockSeparator } from "./pure-thinking.ts";
 
 export interface TurnEventAccumulatorOptions {
   readonly getThreadId: () => string;
@@ -75,7 +76,7 @@ export function extractThinkingFromMessage(msg: unknown): string {
       return rec?.type === "thinking" && typeof rec.thinking === "string" ? rec.thinking : "";
     })
     .filter(Boolean)
-    .join("\n");
+    .join("\n\n");
 }
 
 function freshTurnState() {
@@ -289,10 +290,26 @@ export class TurnEventAccumulator {
       this.ensureStarted();
       const deltaEv = asRec(ev.assistantMessageEvent);
       const deltaType = String(deltaEv?.type ?? "");
+      if (deltaType === "thinking_start") {
+        if (this.state.thinkStartMs) this.closeThinking();
+        return;
+      }
+      if (deltaType === "thinking_end") {
+        this.closeThinking();
+        return;
+      }
       if (deltaType === "thinking_delta" && typeof deltaEv?.delta === "string") {
-        if (!this.state.thinkStartMs) {
+        const startsNewBlock = !this.state.thinkStartMs;
+        if (startsNewBlock) {
           this.state.thinkStartMs = Date.now();
           this.emitAgUi(AGUI_EVENT_TYPES.THINKING_START, {});
+        }
+        if (startsNewBlock && this.state.thinking.length > 0) {
+          const sep = thinkingBlockSeparator(this.state.thinking, deltaEv.delta);
+          if (sep) {
+            this.state.thinking += sep;
+            this.emitAgUi(AGUI_EVENT_TYPES.THINKING_CONTENT, { delta: sep });
+          }
         }
         this.state.thinking += deltaEv.delta;
         this.emitAgUi(AGUI_EVENT_TYPES.THINKING_CONTENT, { delta: deltaEv.delta });

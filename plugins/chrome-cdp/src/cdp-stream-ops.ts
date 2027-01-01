@@ -13,6 +13,7 @@ import {
   applyCookiesViaCdp,
   buildPageDiagnosticsPayload,
   executeMappedCdpInput,
+  readViewportScrollOffset,
   runCdpCaptureScreenshot,
   runCdpLocateElements,
   runCdpNavigate,
@@ -36,19 +37,37 @@ export interface CachedJpegFrame {
   readonly height: number;
   readonly generation: number;
   readonly url: string;
+  readonly scrollX?: number;
+  readonly scrollY?: number;
 }
 
 export function isCachedJpegFrameValid(
   frame: CachedJpegFrame | null,
-  expected: { readonly generation: number; readonly url: string; readonly frameWidth: number; readonly frameHeight: number },
+  expected: {
+    readonly generation: number;
+    readonly url: string;
+    readonly frameWidth: number;
+    readonly frameHeight: number;
+    readonly scrollX?: number;
+    readonly scrollY?: number;
+  },
 ): frame is CachedJpegFrame {
-  return Boolean(
-    frame &&
-      frame.generation === expected.generation &&
-      frame.url === expected.url &&
-      frame.width === expected.frameWidth &&
-      frame.height === expected.frameHeight,
-  );
+  if (
+    !frame ||
+    frame.generation !== expected.generation ||
+    frame.url !== expected.url ||
+    frame.width !== expected.frameWidth ||
+    frame.height !== expected.frameHeight
+  ) {
+    return false;
+  }
+  if (expected.scrollX !== undefined && (frame.scrollX === undefined || Math.abs(frame.scrollX - expected.scrollX) > 0.5)) {
+    return false;
+  }
+  if (expected.scrollY !== undefined && (frame.scrollY === undefined || Math.abs(frame.scrollY - expected.scrollY) > 0.5)) {
+    return false;
+  }
+  return true;
 }
 
 export async function startCdpPageScreencast(opts: {
@@ -113,11 +132,14 @@ export async function captureSessionJpegScreenshot(opts: {
   if (opts.signal?.aborted) {
     throw new OspPluginError({ status: 504, errorCode: "PLUGIN_TIMEOUT", message: "Screenshot aborted" });
   }
+  const scroll = await readViewportScrollOffset(opts.client);
   const expected = {
     generation: opts.generation,
     url: opts.currentUrl,
     frameWidth: opts.frameWidth,
     frameHeight: opts.frameHeight,
+    scrollX: scroll.scrollX,
+    scrollY: scroll.scrollY,
   };
   const isStateUnchanged = () => (opts.isCurrentSessionState ? opts.isCurrentSessionState() : true);
   const readValidCache = (): CachedJpegFrame | null => {
@@ -138,6 +160,8 @@ export async function captureSessionJpegScreenshot(opts: {
       logicalWidth: opts.viewportWidth,
       logicalHeight: opts.viewportHeight,
       deviceScaleFactor: opts.deviceScaleFactor,
+      scrollX: frame.scrollX ?? expected.scrollX,
+      scrollY: frame.scrollY ?? expected.scrollY,
     },
     dataBase64:
       dataBase64 ?? Buffer.from(frame.buf.buffer, frame.buf.byteOffset, frame.buf.byteLength).toString("base64"),
@@ -156,6 +180,7 @@ export async function captureSessionJpegScreenshot(opts: {
       frameHeight: opts.frameHeight,
       deviceScaleFactor: opts.deviceScaleFactor,
       quality: opts.quality,
+      scrollOffset: scroll,
     });
     const frame: CachedJpegFrame = {
       buf: res.buf,
@@ -164,6 +189,8 @@ export async function captureSessionJpegScreenshot(opts: {
       height: res.height,
       generation: opts.generation,
       url: opts.currentUrl,
+      scrollX: res.scrollX,
+      scrollY: res.scrollY,
     };
     if (isStateUnchanged() && frame.width === opts.frameWidth && frame.height === opts.frameHeight) {
       opts.setCachedFrame(frame);

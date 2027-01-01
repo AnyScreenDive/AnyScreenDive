@@ -30,15 +30,21 @@ import { extractRunForensics, type SkydiveForensicsSummary } from "./forensics-s
 import { assertWriteRetryAllowed, getReviewingRunDirs, recordSkydiveReview, resolveReviewRun } from "./run-review.ts";
 import {
   applySkydiveEvent,
+  applySkydiveSummarySnapshot,
   countInconclusiveStages,
   createInitialRunCard,
+  deriveFailureKind,
   isRunStatusTerminal,
+  parseFailureKind,
   resolveRunStatus,
   runStatusOutcome,
+  type RunFailureKind,
   type SkydiveProgressUpdate,
   type SkydiveRunCardState,
   type SkydiveVisualCue,
 } from "./live-reducer.ts";
+import { loadRunCardFromDirectory, mergeCanonicalRunCardInto } from "./run-card-loader.ts";
+import { deriveTotalWallSec, parseAttemptedWriteTools } from "./models.ts";
 import {
   checkDiskSpace,
   DEFAULT_MAX_BYTES,
@@ -123,11 +129,14 @@ export interface SkydiveRunResult {
   readonly runId: string;
   readonly status: SkydiveRunStatus;
   readonly outcome: RunOutcome;
+  readonly failureKind: RunFailureKind | null;
   readonly inconclusiveCount: number;
   readonly hasWriteAction: boolean;
+  readonly attemptedWriteTools: readonly string[];
   readonly stagesPassed: number;
   readonly totalStages: number;
   readonly wallSec: number;
+  readonly totalWallSec: number | null;
   readonly exitCode: number | null;
   readonly error: string | null;
   readonly runDirectoryPath: string;
@@ -376,14 +385,21 @@ async function stopChildGracefully(opts: {
 async function readSummaryMetadata(runDir: string): Promise<{
   outcome: string | null;
   hasWriteAction: boolean;
+  failureKind: RunFailureKind | null;
+  attemptedWriteTools: string[];
+  totalWallSec: number | null;
   inconclusiveCount: number | null;
   wallSec: number | null;
   recordingPath: string | null;
+  summary: Record<string, unknown> | null;
   forensics: SkydiveForensicsSummary[];
 }> {
   try {
     const raw = await readFile(path.join(runDir, "summary.json"), "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const meta = (parsed.meta && typeof parsed.meta === "object" && !Array.isArray(parsed.meta)
+      ? parsed.meta
+      : {}) as Record<string, unknown>;
     const wallSec =
       typeof parsed.wall_sec === "number"
         ? parsed.wall_sec
@@ -397,14 +413,36 @@ async function readSummaryMetadata(runDir: string): Promise<{
     return {
       outcome: typeof parsed.outcome === "string" ? parsed.outcome : null,
       hasWriteAction: parsed.has_write_action === true || parsed.hasWriteAction === true,
+      failureKind: parseFailureKind(
+        parsed.failure_kind ?? parsed.failureKind ?? meta.failure_kind ?? meta.failureKind,
+      ),
+      attemptedWriteTools: parseAttemptedWriteTools(
+        parsed.attempted_write_tools ??
+          parsed.attemptedWriteTools ??
+          meta.attempted_write_tools ??
+          meta.attemptedWriteTools,
+      ),
+      totalWallSec: deriveTotalWallSec(parsed, meta, parsed, meta),
       inconclusiveCount:
         typeof parsed.inconclusive_count === "number" ? Math.trunc(parsed.inconclusive_count) : null,
       wallSec,
       recordingPath,
+      summary: parsed,
       forensics: extractRunForensics(parsed, runDir),
     };
   } catch {
-    return { outcome: null, hasWriteAction: false, inconclusiveCount: null, wallSec: null, recordingPath: null, forensics: [] };
+    return {
+      outcome: null,
+      hasWriteAction: false,
+      failureKind: null,
+      attemptedWriteTools: [],
+      totalWallSec: null,
+      inconclusiveCount: null,
+      wallSec: null,
+      recordingPath: null,
+      summary: null,
+      forensics: [],
+    };
   }
 }
 
@@ -444,11 +482,14 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     runId: card.runId,
     status: card.status,
     outcome: runStatusOutcome(card.status) ?? "fail",
+    failureKind: card.failureKind ?? null,
     inconclusiveCount: countInconclusiveStages(card),
     hasWriteAction: card.hasWriteAction,
+    attemptedWriteTools: [...(card.attemptedWriteTools ?? [])],
     stagesPassed: card.stagesPassed,
     totalStages: card.totalStages,
     wallSec: card.wallSec ?? Math.max(0, (Date.now() - startedAtMs) / 1000),
+    totalWallSec: card.totalWallSec ?? null,
     exitCode,
     error: card.errorText ?? null,
     runDirectoryPath: card.runDirectoryPath,
@@ -459,6 +500,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
 
   if (req.signal?.aborted) {
     card.status = "interrupted";
+    card.failureKind = "interrupted";
     card.errorText = "Cancelled before start";
     card.wallSec = 0;
     req.onCardUpdate?.(card);
@@ -469,6 +511,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
   const diskCheck = await checkDiskSpace(runDir, req.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES);
   if (!diskCheck.ok) {
     card.status = "failed";
+    card.failureKind = "execution_error";
     card.errorText = `Insufficient disk space (${diskCheck.freeBytes} bytes free)`;
     card.wallSec = 0;
     req.onCardUpdate?.(card);
@@ -549,6 +592,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     if (req.signal?.aborted) {
       aborted = true;
       card.status = "interrupted";
+      card.failureKind = "interrupted";
       card.errorText = "Cancelled before launch";
       card.wallSec = Math.max(0, (Date.now() - startedAtMs) / 1000);
       req.onCardUpdate?.(card);
@@ -661,6 +705,16 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     if (meta.inconclusiveCount !== null) {
       card.reportedInconclusiveCount = Math.max(card.reportedInconclusiveCount ?? 0, meta.inconclusiveCount);
     }
+    if (meta.totalWallSec !== null) card.totalWallSec = meta.totalWallSec;
+    if (meta.failureKind !== null) card.failureKind = meta.failureKind;
+    if (meta.attemptedWriteTools.length > 0) {
+      card.attemptedWriteTools = Array.from(
+        new Set([...(card.attemptedWriteTools ?? []), ...meta.attemptedWriteTools]),
+      );
+    }
+    if (meta.summary) {
+      applySkydiveSummarySnapshot(card, meta.summary);
+    }
 
     if (aborted && card.status !== "passed") {
       card.status = "interrupted";
@@ -679,6 +733,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
         if (stderrTail || stdoutTail) card.errorText = stderrTail || stdoutTail;
       }
     }
+    card.failureKind = card.failureKind ?? deriveFailureKind(card);
 
     const videoRel = meta.recordingPath ?? "recording.mp4";
     const resolvedVideo = path.resolve(runDir, videoRel);
@@ -690,6 +745,24 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       buildRunFileUrl: (rid, encodedRel) => `/api/v1/reports/${encodeURIComponent(rid)}/artifacts/${encodedRel}`,
     });
     Object.assign(card, rewritten);
+    const canonical = await loadRunCardFromDirectory(runDir, {
+      buildRunFileUrl: (rid, encodedRel) => `/api/v1/reports/${encodeURIComponent(rid)}/artifacts/${encodedRel}`,
+    }).catch(() => null);
+    if (canonical) {
+      const liveStatus = card.status;
+      const liveOutcome = card.outcome;
+      const liveWallSec = card.wallSec;
+      const liveErrorText = card.errorText;
+      const liveWrite = card.hasWriteAction;
+      const merged = mergeCanonicalRunCardInto(card, canonical);
+      Object.assign(card, merged, {
+        status: liveStatus,
+        outcome: liveOutcome,
+        wallSec: liveWallSec,
+        errorText: liveErrorText ?? merged.errorText ?? null,
+        hasWriteAction: liveWrite || Boolean(merged.hasWriteAction),
+      });
+    }
     const parentId = req.retryOfRunId ?? req.appendToRunId;
     if (parentId && !aborted && await hasNonEmptyFile(path.join(runDir, "summary.json"), 1)) {
       const hadWrite = card.hasWriteAction;
@@ -704,6 +777,13 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
         const parentMeta = await readSummaryMetadata(card.runDirectoryPath);
         card.hasWriteAction = hadWrite || parentMeta.hasWriteAction;
         if (parentMeta.wallSec !== null) card.wallSec = parentMeta.wallSec;
+        if (parentMeta.totalWallSec !== null) card.totalWallSec = parentMeta.totalWallSec;
+        if (parentMeta.failureKind !== null) card.failureKind = parentMeta.failureKind;
+        if (parentMeta.attemptedWriteTools.length > 0) {
+          card.attemptedWriteTools = Array.from(
+            new Set([...(card.attemptedWriteTools ?? []), ...parentMeta.attemptedWriteTools]),
+          );
+        }
         card.reportedInconclusiveCount = parentMeta.inconclusiveCount;
         card.hasVideo = Boolean((merged.card as RunCard).videoURLString);
         forensics = parentMeta.forensics;
@@ -713,6 +793,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     return buildResult(exitResult.exitCode ?? null);
   } catch (err) {
     card.status = "failed";
+    card.failureKind = card.failureKind ?? "execution_error";
     card.errorText = err instanceof Error ? err.message : String(err);
     card.wallSec = Math.max(0, (Date.now() - startedAtMs) / 1000);
     req.onCardUpdate?.(card);

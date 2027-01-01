@@ -15,6 +15,23 @@ export interface ChatStateMicroPatch {
   runCardPatch?: { runId: string; patch: Partial<SwiftRunCard> };
 }
 
+export interface SessionSnapshotDTO {
+  messages?: Array<Record<string, unknown>>;
+  pendingQuestion?: SwiftChatState["pendingQuestion"];
+  contextWindowState?: SwiftChatState["contextWindowState"];
+  modelId?: string | null;
+  isRunning?: boolean;
+  activeTurnStartedAtMs?: number | null;
+  activeTurnPhase?: string | null;
+  activeTurnMessageId?: string | null;
+}
+
+const TURN_PHASES: ReadonlySet<string> = new Set(["idle", "thinking", "calling_tool", "automating", "streaming", "error"]);
+
+function normalizeTurnPhase(raw: unknown): SwiftChatState["activeTurnPhase"] {
+  return typeof raw === "string" && TURN_PHASES.has(raw) ? (raw as SwiftChatState["activeTurnPhase"]) : null;
+}
+
 export function asRec(v: unknown): Record<string, unknown> | null {
   return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
@@ -90,6 +107,46 @@ export function normalizePersistedMessage(raw: Record<string, unknown>, idx: num
     ...(typeof raw.tokensBefore === "number" ? { tokensBefore: raw.tokensBefore } : {}),
     ...(typeof raw.tokensAfter === "number" ? { tokensAfter: raw.tokensAfter } : {}),
   };
+}
+
+export function hydrateSessionSnapshotState(prev: SwiftChatState, proj: SessionSnapshotDTO): SwiftChatState {
+  const messages = (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i));
+  const isRunning = Boolean(proj.isRunning);
+  const startedAtMs =
+    typeof proj.activeTurnStartedAtMs === "number" &&
+    Number.isFinite(proj.activeTurnStartedAtMs) &&
+    proj.activeTurnStartedAtMs > 0
+      ? proj.activeTurnStartedAtMs
+      : null;
+  const phase = normalizeTurnPhase(proj.activeTurnPhase);
+  const last = messages[messages.length - 1];
+  const lastThinkingDurationMs =
+    typeof last?.thinkingDurationMs === "number" && Number.isFinite(last.thinkingDurationMs)
+      ? last.thinkingDurationMs
+      : null;
+  return {
+    ...prev,
+    messages,
+    isRunning,
+    pendingQuestion: proj.pendingQuestion ?? null,
+    contextWindowState: proj.contextWindowState ?? null,
+    activeTurnStartedAtMs: isRunning ? startedAtMs : null,
+    activeTurnPhase: isRunning ? (phase ?? last?.turnPhase ?? "thinking") : "idle",
+    activeThinkingDurationMs: isRunning ? lastThinkingDurationMs : null,
+    ...(proj.modelId ? { piModel: proj.modelId } : {}),
+  };
+}
+
+export function resolveSessionSnapshotActiveAssistantMsgId(
+  proj: Pick<SessionSnapshotDTO, "isRunning" | "activeTurnMessageId" | "activeTurnStartedAtMs">,
+  messages: readonly SwiftChatMessage[],
+): string | null {
+  if (!proj.isRunning) return null;
+  const explicitId = typeof proj.activeTurnMessageId === "string" && proj.activeTurnMessageId ? proj.activeTurnMessageId : null;
+  if (explicitId && messages.some((m) => m.id === explicitId)) return explicitId;
+  const last = messages[messages.length - 1];
+  if (last && last.role === "assistantTurn" && typeof proj.activeTurnStartedAtMs === "number") return last.id;
+  return null;
 }
 
 export function buildAskUserHttpPayload(action: Extract<ChatAction, { type: "submitAskUser" }>): {
@@ -190,7 +247,18 @@ export function applyAgUiEventToState(
   const type = String(ev.type ?? "");
   if (type === "RUN_STARTED") {
     const { state, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
-    return { state: { ...state, isRunning: true, activeTurnPhase: "thinking" }, activeAssistantMsgId: msgId, runStatus: "running" };
+    const eventStartedAtMs =
+      typeof ev.timestamp === "number" && Number.isFinite(ev.timestamp) && ev.timestamp > 0 ? ev.timestamp : nowMs;
+    return {
+      state: {
+        ...state,
+        isRunning: true,
+        activeTurnPhase: "thinking",
+        activeTurnStartedAtMs: inputState.activeTurnStartedAtMs ?? eventStartedAtMs,
+      },
+      activeAssistantMsgId: msgId,
+      runStatus: "running",
+    };
   }
   if (type === "THINKING_CONTENT" && typeof ev.delta === "string") {
     const { state, msg, msgId } = ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
@@ -335,7 +403,12 @@ export function applyAgUiEventToState(
         })
       : inputState;
     return {
-      state: { ...next, isRunning: false, activeTurnPhase: type === "RUN_ERROR" ? "error" : "idle" },
+      state: {
+        ...next,
+        isRunning: false,
+        activeTurnPhase: type === "RUN_ERROR" ? "error" : "idle",
+        activeTurnStartedAtMs: null,
+      },
       activeAssistantMsgId: null,
       runStatus: type === "RUN_ERROR" ? "error" : "idle",
       errorMessage: errText,

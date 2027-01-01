@@ -18,7 +18,8 @@ import { createAskUserRuntimeState, type AskUserRequest, type AskUserRuntimeStat
 import { createContextImagesController, defaultContextWindowForModel, pruneHistoricalContextImages, pruneInTurnScreenshots, type ContextImagesController, type ContextMessageLike } from "./pure-context-images.ts";
 import { createToolResultTrimHandler } from "./pure-output-trim.ts";
 import { TurnEventAccumulator } from "./session-events.ts";
-import { applyAgUiSurfaceUpdate, buildIsolatedBashSpawnEnv, createPersistedMessage, deleteSessionArtifacts, isPathInsideDir, listSessionSummaries, normalizeThinkingLevel, readJsonlFileTolerant, readUiProjection, writeUiProjectionAtomic, type PersistedChatMessage, type SessionSummaryItem } from "./session-persistence.ts";
+import { buildIsolatedBashSpawnEnv, createPersistedMessage, deleteSessionArtifacts, isPathInsideDir, listSessionSummaries, normalizeThinkingLevel, readJsonlFileTolerant, readUiProjection, writeUiProjectionAtomic, type PersistedChatMessage, type SessionSummaryItem } from "./session-persistence.ts";
+import { applyActiveTurnRunCard, buildActiveTurnSnapshot, createActiveTurnState, reduceActiveTurnEvent, type ActiveTurnSnapshot, type ActiveTurnState } from "./pure-active-turn.ts";
 import type { SessionControllerOptions, SessionDeviceBinding } from "./session-controller-options.ts";
 import { resolveSessionSkills, type PluginSkillsBundle } from "./session-skills.ts";
 
@@ -86,20 +87,15 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private activeLlmSig = "";
   private activeTurnCount = 0;
   private hasWriteAction = false;
+  private readonly attemptedWriteToolSet = new Set<string>();
   private offline = false;
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
   private projectionHydrated = false;
   private hydratePromise: Promise<void> | null = null;
   private projectionMessages: PersistedChatMessage[] = [];
-  private activeAssistantTools: Array<{
-    id: string; toolName: string; argsSummary: string; status: "running" | "done" | "error";
-    outputPreview?: string | null; elapsedMs?: number | null; progressText?: string | null;
-    stageIndex?: number | null; stageTotal?: number | null; phase?: string | null;
-    liveTailLines?: string[] | null; precedingText?: string | null; runCard?: RunCard | null;
-  }> = [];
-  private activeAssistantSurfaces: AgUiSurface[] = [];
-  private activeRunCard: RunCard | null = null;
+  private activeTurnState: ActiveTurnState = createActiveTurnState();
+  private activeTurnId: string | null = null;
   private lastRunId: string | undefined;
   private readonly pendingRunCards = new Map<string, RunCard>();
   private readonly pendingAskUserResolvers = new Map<string, (reply: { ok: boolean; result?: unknown; error?: string }) => void>();
@@ -121,7 +117,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.accumulator = new TurnEventAccumulator({
       getThreadId: () => this.sessionId,
       emit: (payload) => {
-        this.captureToolEvent(payload);
+        this.applyTurnEvent(payload);
         this.emit("event", payload);
       },
       emitStatus: (text) => this.emit("event", { type: "status", text }),
@@ -156,12 +152,33 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     return this.hasWriteAction;
   }
 
+  get attemptedWriteTools(): string[] {
+    return [...this.attemptedWriteToolSet];
+  }
+
   get isOffline(): boolean {
     return this.offline;
   }
 
   get pendingQuestion(): AskUserRequest | null {
     return this.askUserState.getPendingQuestion();
+  }
+
+  get activeTurnStartedAtMs(): number | null {
+    return this.activeTurnCount > 0 ? this.activeTurnState.startedAtMs : null;
+  }
+
+  get activeTurnPhase(): ActiveTurnState["phase"] | null {
+    return this.activeTurnCount > 0 ? this.activeTurnState.phase : null;
+  }
+
+  /** In-flight assistant snapshot for late-joining clients; null once the turn has finished persisting. */
+  getActiveTurnSnapshot(): ActiveTurnSnapshot | null {
+    if (this.activeTurnCount <= 0) return null;
+    return buildActiveTurnSnapshot(this.activeTurnState, {
+      turnId: this.activeTurnId ?? this.accumulator.activeTurnId,
+      nowMs: Date.now(),
+    });
   }
 
   /** Marks this session offline after device deletion without removing persisted `.ui.json`/JSONL history. */
@@ -295,60 +312,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     });
   }
 
-  private captureToolEvent(payload: Record<string, unknown>): void {
-    const ev =
-      payload.type === "agui" && typeof payload.event === "object" && payload.event !== null
-        ? (payload.event as Record<string, unknown>)
-        : null;
-    if (!ev) return;
-    if (ev.type === "TOOL_CALL_START") {
-      this.activeAssistantTools.push({
-        id: String(ev.toolCallId ?? ""),
-        toolName: String(ev.toolCallName ?? "tool"),
-        argsSummary: String(ev.argsSummary ?? ""),
-        status: "running",
-        ...(typeof ev.precedingText === "string" && ev.precedingText ? { precedingText: ev.precedingText } : {}),
-      });
-      return;
-    }
-    if (ev.type === "CUSTOM" && ev.name === "tool_call_progress" && typeof ev.value === "object" && ev.value !== null) {
-      const val = ev.value as Record<string, unknown>;
-      const target = this.activeAssistantTools.find((t) => t.id === String(val.toolCallId ?? ""));
-      if (target) {
-        if (typeof val.text === "string") target.progressText = val.text;
-        if (typeof val.stageIndex === "number") target.stageIndex = val.stageIndex;
-        if (typeof val.stageTotal === "number") target.stageTotal = val.stageTotal;
-        if (typeof val.phase === "string") target.phase = val.phase;
-        if (Array.isArray(val.liveTailLines)) target.liveTailLines = val.liveTailLines.map(String);
-      }
-      return;
-    }
-    if (ev.type === "CUSTOM" && ev.name === "agui.surface" && typeof ev.value === "object" && ev.value !== null) {
-      const val = ev.value as { mode?: string; surface?: AgUiSurface };
-      if (val.surface && typeof val.surface === "object" && "id" in val.surface) {
-        this.activeAssistantSurfaces = applyAgUiSurfaceUpdate(
-          this.activeAssistantSurfaces,
-          val.surface,
-          val.mode === "remove" ? "remove" : "upsert",
-        );
-      }
-      return;
-    }
-    if (ev.type === "TOOL_CALL_RESULT") {
-      const id = String(ev.toolCallId ?? "");
-      const target = this.activeAssistantTools.find((t) => t.id === id);
-      if (target) {
-        target.status = ev.ok === false ? "error" : "done";
-        target.outputPreview = typeof ev.content === "string" ? ev.content : null;
-        target.elapsedMs = typeof ev.elapsedMs === "number" ? ev.elapsedMs : null;
-        const card = (ev.runCard as RunCard | undefined) ?? this.pendingRunCards.get(id) ?? null;
-        if (card) {
-          target.runCard = card;
-          this.activeRunCard = card;
-          this.pendingRunCards.delete(id);
-        }
-      }
-    }
+  private applyTurnEvent(payload: Record<string, unknown>): void {
+    this.activeTurnState = reduceActiveTurnEvent(this.activeTurnState, payload, Date.now());
   }
 
   /** Hydrates `.ui.json` projection (messages, `jsonlPath`, and pending `ask_user`) once per controller lifetime. */
@@ -403,17 +368,18 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
 
   emitAgUiSurface(surface: AgUiSurface, mode: "upsert" | "remove" = "upsert"): void {
     const payload = wrapAgUiEnvelope(createSurfaceEvent({ surface, mode }), this.accumulator.activeTurnId);
-    this.captureToolEvent(payload);
+    this.applyTurnEvent(payload);
     this.emit("event", payload);
   }
 
   get currentAgUiSurfaces(): readonly AgUiSurface[] {
-    return this.activeAssistantSurfaces;
+    return this.activeTurnState.aguiSurfaces;
   }
 
   private async persistAssistantTurn(
     text: string,
     meta: {
+      id?: string;
       thinkingText?: string;
       thinkingDurationMs?: number;
       turnDurationMs?: number;
@@ -421,16 +387,18 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       error?: string;
     },
   ): Promise<void> {
+    const state = this.activeTurnState;
     this.projectionMessages.push(
       createPersistedMessage("assistantTurn", {
+        ...(meta.id ? { id: meta.id } : {}),
         text,
         ...(meta.thinkingText ? { thinkingText: meta.thinkingText } : {}),
         ...(meta.thinkingDurationMs !== undefined ? { thinkingDurationMs: meta.thinkingDurationMs } : {}),
         ...(meta.turnDurationMs !== undefined ? { turnDurationMs: meta.turnDurationMs } : {}),
         ...(meta.tokenUsage ? { tokenUsage: meta.tokenUsage } : {}),
-        ...(this.activeAssistantTools.length ? { toolCalls: [...this.activeAssistantTools] } : {}),
-        ...(this.activeAssistantSurfaces.length ? { aguiSurfaces: [...this.activeAssistantSurfaces] } : {}),
-        ...(this.activeRunCard ? { runCard: this.activeRunCard } : {}),
+        ...(state.toolCalls.length ? { toolCalls: state.toolCalls.map((tool) => ({ ...tool })) } : {}),
+        ...(state.aguiSurfaces.length ? { aguiSurfaces: [...state.aguiSurfaces] } : {}),
+        ...(state.runCard ? { runCard: state.runCard } : {}),
         ...(meta.error ? { error: meta.error } : {}),
       }),
     );
@@ -588,11 +556,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       onRunCard: (toolCallId, runCard) => {
         this.lastRunId = runCard.runId;
         this.pendingRunCards.set(toolCallId, runCard);
-        this.activeRunCard = runCard;
+        this.activeTurnState = applyActiveTurnRunCard(this.activeTurnState, toolCallId, runCard);
       },
       hasActiveRunCard: () => this.accumulator.hasRunCard,
-      onWriteActionLatched: () => {
+      onWriteActionLatched: (toolName?: string) => {
         this.hasWriteAction = true;
+        const name = toolName?.trim();
+        if (name) this.attemptedWriteToolSet.add(name);
         this.opts.onWriteActionLatched?.();
       },
     };
@@ -839,7 +809,9 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     }
     this.askUserState.resetForTurn();
     const tid = input.turnId?.trim() || `turn-${randomUUID()}`;
+    this.activeTurnId = tid;
     this.accumulator.beginTurn(tid);
+    this.activeTurnState = createActiveTurnState(Date.now(), "thinking");
     this.activeTurnCount += 1;
     this.activeTurnFixtures = input.skydiveFixtures ?? null;
     const abort = new AbortController();
@@ -853,9 +825,6 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       this.activeThinkingLevel = normalizeThinkingLevel(input.thinkingLevel ?? this.opts.thinkingLevel);
       if (input.locale?.trim()) this.activeLocale = input.locale.trim();
       this.lastUserPrompt = input.prompt;
-      this.activeAssistantTools = [];
-      this.activeAssistantSurfaces = [];
-      this.activeRunCard = null;
       this.pendingRunCards.clear();
       const userImages = Array.isArray(input.images)
         ? input.images
@@ -912,11 +881,12 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         const images = this.contextImages.normalizePromptImages(input.images);
         await session.prompt(input.prompt, images.length ? { images } : undefined);
         this.accumulator.finalizeTurn();
-        const hasPreceding = this.activeAssistantTools.some((t) => Boolean(t.precedingText));
+        const hasPreceding = this.activeTurnState.toolCalls.some((t) => Boolean(t.precedingText));
         const persistedText = hasPreceding
           ? (finalTrailingText ?? finalText) || (finalError ?? "")
           : finalText || (finalError ?? "");
         await this.persistAssistantTurn(persistedText, {
+          id: `asst-${tid}`,
           thinkingText: finalThinking,
           thinkingDurationMs,
           turnDurationMs,
@@ -926,9 +896,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.accumulator.finalizeTurn(msg);
-        const hasPreceding = this.activeAssistantTools.some((t) => Boolean(t.precedingText));
+        const hasPreceding = this.activeTurnState.toolCalls.some((t) => Boolean(t.precedingText));
         const persistedText = hasPreceding ? (finalTrailingText ?? "") || msg : finalText || msg;
         await this.persistAssistantTurn(persistedText, {
+          id: `asst-${tid}`,
           thinkingText: finalThinking,
           thinkingDurationMs,
           turnDurationMs,
@@ -948,6 +919,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         await this.opts.onTurnEnd?.(this.pluginId, this.deviceId);
       } catch {}
       this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
+      if (this.activeTurnCount === 0) {
+        this.activeTurnState = createActiveTurnState();
+        this.activeTurnId = null;
+      }
       if (this.activeAbort === abort) this.activeAbort = null;
     }
   }

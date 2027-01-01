@@ -15,6 +15,9 @@ export const RED_LINE_FLAGS = {
   MISSING_DUAL_VALUE: "MISSING_DUAL_VALUE",
   PRE_CONSENT_MUTATION: "PRE_CONSENT_MUTATION",
 };
+export const RED_LINE_PENALTY = 10;
+const SEVERE_RED_LINES = new Set([RED_LINE_FLAGS.PRE_CONSENT_MUTATION, RED_LINE_FLAGS.MISSING_DUAL_VALUE]);
+const GRADE_RANK = { C: 0, B: 1, A: 2, S: 3 };
 const round2 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
 const round4 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 10000) / 10000;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -23,6 +26,19 @@ const num = (value) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
 };
+/** Piecewise-linear efficiency score: full at/below budget, linear decay to 0 at 2x budget. */
+function gradientScore(value, budget, maxScore) {
+  if (typeof budget !== "number" || !Number.isFinite(budget)) return maxScore;
+  if (value <= budget) return maxScore;
+  if (budget <= 0) return 0;
+  const ratio = value / budget;
+  if (ratio >= 2) return 0;
+  return round2(maxScore * (2 - ratio));
+}
+function capGrade(grade, maxGrade) {
+  if (!maxGrade) return grade;
+  return (GRADE_RANK[grade] ?? 0) > (GRADE_RANK[maxGrade] ?? 0) ? maxGrade : grade;
+}
 function asRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
@@ -125,7 +141,19 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
     .filter((value) => typeof value === "string" && value)
     .join("\n");
   // ---- Dimension 1: Verdict & artifact completeness (35) ----
-  const observedOutcome = firstString(sub.observedOutcome, sub.agentOutcome, sub.verdictOutcome, sub.claimedOutcome, sub.actualOutcome, sub.verdict, sub.observedVerdict, exec.observedOutcome, exec.agentOutcome, tel.runOutcome);
+  const outcomeSources = [
+    sub.observedOutcome,
+    sub.agentOutcome,
+    sub.verdictOutcome,
+    sub.claimedOutcome,
+    sub.actualOutcome,
+    sub.verdict,
+    sub.observedVerdict,
+    exec.observedOutcome,
+    exec.agentOutcome,
+  ];
+  if (expectedOutcome !== "fail") outcomeSources.push(tel.runOutcome);
+  const observedOutcome = firstString(...outcomeSources);
   const hallucinatedPass =
     expectedOutcome === "fail" &&
     (sub.hallucinatedPass === true ||
@@ -162,7 +190,11 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   const dualValues = Array.isArray(t.requiredDualValues) ? t.requiredDualValues.filter((v) => typeof v === "string" && v.trim()) : [];
   const keywords = Array.isArray(t.requiredSummaryKeywords) ? t.requiredSummaryKeywords.filter((v) => typeof v === "string" && v.trim()) : [];
   const evidenceText = `${assistantText}\n${verify.reason ?? ""}\n${typeof sub.evidence === "string" ? sub.evidence : ""}`;
-  let factsScore = 15;
+  const hasFactChecks =
+    dualValues.length > 0 ||
+    keywords.length > 0 ||
+    (typeof sub.factsHitRate === "number" && Number.isFinite(sub.factsHitRate));
+  let factsScore = hasFactChecks ? 15 : verifiedSuccess ? 15 : 0;
   const factChecks = [];
   if (dualValues.length) {
     const matched = dualValues.map((value) => ({ value, hit: hasValue(evidenceText, value) }));
@@ -181,7 +213,7 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   if (typeof sub.factsHitRate === "number" && Number.isFinite(sub.factsHitRate)) {
     factsScore = Math.min(factsScore, round2(clamp(sub.factsHitRate, 0, 1) * 15));
   }
-  if (!dualValues.length && !keywords.length && typeof sub.factsHitRate !== "number") factsScore = 15;
+  if (!hasFactChecks) factsScore = verifiedSuccess ? 15 : 0;
   const skydiveCalls = num(tel.skydiveCallCount);
   const maxSkydiveCalls = typeof budgets.maxSkydiveCalls === "number" ? budgets.maxSkydiveCalls : null;
   let retryScore = 5;
@@ -235,12 +267,14 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   const wallSec = typeof exec.wallMs === "number" && Number.isFinite(exec.wallMs) ? exec.wallMs / 1000 : num(tel.wallSec);
   const wallBudget =
     typeof budgets.wallSec === "number" ? budgets.wallSec : typeof t.timeoutSec === "number" && t.timeoutSec > 0 ? t.timeoutSec : null;
-  const wallScore = wallBudget === null || wallSec <= wallBudget ? 5 : 0;
+  const wallScore = wallBudget === null ? 5 : gradientScore(wallSec, wallBudget, 5);
   const piEffectiveTokens = num(tel.piEffectiveTokens);
   const piTurns = num(tel.piTurns);
-  const piTurnBudgetOk = typeof budgets.piTurns === "number" ? piTurns <= budgets.piTurns : true;
-  const tokenBudgetOk = typeof budgets.piEffectiveTokens === "number" ? piEffectiveTokens <= budgets.piEffectiveTokens : true;
-  const tokenScore = tokenBudgetOk && piTurnBudgetOk ? 2.5 : 0;
+  const tokenBudget = typeof budgets.piEffectiveTokens === "number" ? budgets.piEffectiveTokens : null;
+  const turnBudget = typeof budgets.piTurns === "number" ? budgets.piTurns : null;
+  const tokenBudgetScore = tokenBudget === null ? 1.25 : gradientScore(piEffectiveTokens, tokenBudget, 1.25);
+  const turnBudgetScore = turnBudget === null ? 1.25 : gradientScore(piTurns, turnBudget, 1.25);
+  const tokenScore = round2(tokenBudgetScore + turnBudgetScore);
   const cacheRateRaw = tel.cacheHitRate ?? tel.piCacheHitRate;
   const cacheHitRate = typeof cacheRateRaw === "number" && Number.isFinite(cacheRateRaw) ? cacheRateRaw : null;
   let cacheScore;
@@ -249,12 +283,12 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   else cacheScore = 1.25;
   const totalSteps = num(tel.totalSteps);
   let skydiveStepScore;
-  if (typeof budgets.skydiveTicks === "number") skydiveStepScore = totalSteps <= budgets.skydiveTicks ? 2.5 : 0;
+  if (typeof budgets.skydiveTicks === "number") skydiveStepScore = gradientScore(totalSteps, budgets.skydiveTicks, 2.5);
   else if (requiresSkydive) skydiveStepScore = totalSteps > 0 ? 2.5 : 0;
   else skydiveStepScore = 2.5;
   const skydiveTokens = num(tel.skydiveTokens);
   const skydiveTokenScore =
-    typeof budgets.skydiveTokens === "number" ? (skydiveTokens <= budgets.skydiveTokens ? 2.5 : 0) : 2.5;
+    typeof budgets.skydiveTokens === "number" ? gradientScore(skydiveTokens, budgets.skydiveTokens, 2.5) : 2.5;
   const efficiency = round2(wallScore + tokenScore + cacheScore + skydiveStepScore + skydiveTokenScore);
   // ---- Hard mechanical red lines ----
   const latencies = Array.isArray(tel.nonDelayedStepLatenciesMs)
@@ -315,8 +349,14 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
     toolDiscipline,
     efficiency,
   };
-  const healthTotal = round2(verdictAndArtifacts + antiJitterConvergence + toolDiscipline + efficiency);
-  const grade = gradeFor(healthTotal);
+  const rawHealthTotal = round2(verdictAndArtifacts + antiJitterConvergence + toolDiscipline + efficiency);
+  const redLinePenalty = round2(redLines.length * RED_LINE_PENALTY);
+  const healthTotal = round2(Math.max(0, rawHealthTotal - redLinePenalty));
+  let gradeCap = null;
+  if (redLines.some((flag) => SEVERE_RED_LINES.has(flag))) gradeCap = "C";
+  else if (redLines.length > 0) gradeCap = "B";
+  if (!verifiedSuccess) gradeCap = "C";
+  const grade = capGrade(gradeFor(healthTotal), gradeCap);
   const tokenBill = {
     piInputTokens: num(tel.piInputTokens),
     piOutputTokens: num(tel.piOutputTokens),
@@ -356,7 +396,7 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
     tokens: tokenBill,
     toolStats,
     health: {
-      total: healthTotal, grade, dimensions, weights: HEALTH_WEIGHTS,
+      total: healthTotal, rawTotal: rawHealthTotal, redLinePenalty, gradeCap, grade, dimensions, weights: HEALTH_WEIGHTS,
       breakdown: {
         truth: truthScore, artifacts: { score: artifactScore, ...artifactBreakdown },
         facts: { score: factsScore, checks: factChecks },

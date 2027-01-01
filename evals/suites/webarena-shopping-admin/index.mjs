@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startHarRecording } from "./har-recorder.mjs";
+import { analyzeExecResult, isWriteRequest, mechanismResult, verifyE2E01, verifyE2E02, verifyE2E03, verifyE2E04, verifyE2E05, verifyE2E06 } from "./verifiers.mjs";
 import { CURATED_E2E_MECHANICS_CASES, CURATED_OFFICIAL_FALLBACK, CURATED_OFFICIAL_IDS, FULL_READONLY_100_IDS, FULL_SAFE_SINGLE_SITE_IDS, GRID_RENDER_URL_PATTERN } from "./presets.mjs";
 export * from "./presets.mjs";
 export { startHarRecording } from "./har-recorder.mjs";
@@ -14,7 +15,7 @@ const SUITE_ID = "webarena-shopping-admin";
 const TOOLKIT = "chrome-cdp";
 const AUTO_LOGIN_HEADER = "X-M2-Admin-Auto-Login";
 const AUTO_LOGIN_VALUE = "admin:admin1234";
-const DEFAULT_ADMIN_URL = "http://127.0.0.1:7780/admin";
+const DEFAULT_ADMIN_URL = "http://localhost:7780/admin";
 const DEFAULT_CTRL_URL = "http://127.0.0.1:7781";
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "../../..");
@@ -22,11 +23,10 @@ const BRIDGE_PATH = path.join(THIS_DIR, "verify_bridge.py");
 const WAV_VENV_CMD = "python3.12 -m venv ~/.cache/anyscreendive-benchmarks/wav-venv && ~/.cache/anyscreendive-benchmarks/wav-venv/bin/pip install webarena-verified";
 const WA_CONTAINER_CMD = "docker run -d --name webarena-shopping-admin -p 127.0.0.1:7780:80 -p 127.0.0.1:7781:8877 am1n3e/webarena-verified-shopping_admin:latest";
 const WA_CONTAINER_WAIT = "wait ~21s for env-ctrl-init then verify curl -fsS http://127.0.0.1:7781/status";
-const CHROME_TOOLS = new Set([
-  "navigate", "list_tabs", "switch_tab", "http_count", "new_tab", "close_tab", "back", "forward", "resize_viewport", "reconnect", "locate_elements",
-  "page_diagnostics", "eval_console_errors", "set_http_mock", "clear_http_mock", "clear_network_log", "set_cookies", "seed_storage", "set_headers", "run_skydive_case", "runSkydiveCase",
-]);
 const errMsg = (err) => (err instanceof Error ? err.message : String(err));
+const DB_RESET_WARNING =
+  "WA_DB_RESET_CMD is unset: write/mutation tasks are not reset between runs and can corrupt subsequent results; export WA_DB_RESET_CMD per docs/benchmarks.md";
+const dbResetConfigured = () => Boolean(String(process.env.WA_DB_RESET_CMD ?? "").trim());
 function normalizeAdminUrl(raw) {
   let base = String(raw || DEFAULT_ADMIN_URL).trim().replace(/\/+$/, "");
   try { const parsed = new URL(base); if (!parsed.pathname.replace(/\/+$/, "")) base = `${parsed.protocol}//${parsed.host}/admin`; } catch { base = DEFAULT_ADMIN_URL; }
@@ -44,6 +44,7 @@ function officialPrompt(intent, startUrl) {
     "Complete the task in the live browser, then return ONLY one JSON object:",
     '{"task_type":"RETRIEVE|MUTATE|NAVIGATE","status":"SUCCESS|NOT_FOUND_ERROR|ACTION_NOT_ALLOWED_ERROR|PERMISSION_DENIED_ERROR|DATA_VALIDATION_ERROR|UNKNOWN_ERROR","retrieved_data":<array for RETRIEVE, otherwise null>,"error_details":null or "<short reason>"}',
     "For RETRIEVE, retrieved_data must be a JSON array (even for a single value). Do not invent data; report only what you observed.",
+    'When the objective asks to open, view, filter, navigate to, or show a page/list/report without extracting specific field values, task_type MUST be "NAVIGATE" and retrieved_data MUST be null.',
   ].join("\n");
 }
 function runProcess(command, args, { input, timeoutMs = 15_000, env = process.env } = {}) {
@@ -134,7 +135,14 @@ async function checkEnvironment() {
   }
   if (!pyOk) pyDetail = `${pyDetail}; install: ${WAV_VENV_CMD} (or set ASD_WAV_PYTHON)`;
   checks.push({ name: "webarena_verified_python", ok: pyOk, detail: pyDetail });
-  return { ok: checks.every((c) => c.ok), checks };
+  const resetOk = dbResetConfigured();
+  checks.push({
+    name: "wa_db_reset_cmd",
+    ok: true,
+    warning: !resetOk,
+    detail: resetOk ? "WA_DB_RESET_CMD configured" : `WARNING: ${DB_RESET_WARNING}`,
+  });
+  return { ok: checks.every((c) => c.ok), checks, ...(resetOk ? {} : { warnings: [DB_RESET_WARNING] }) };
 }
 function buildOfficialTask(meta, adminUrl) {
   const taskId = Number(meta.taskId ?? meta.id), intent = meta.intent || `Official Shopping Admin task ${taskId} (metadata unavailable offline)`;
@@ -201,11 +209,6 @@ async function listTasks({ preset = "curated", taskIds, limit, includeMutations 
   if (Number.isFinite(Number(limit)) && Number(limit) > 0) tasks = tasks.slice(0, Math.trunc(Number(limit)));
   return tasks;
 }
-function safeDecode(url) { try { return decodeURIComponent(String(url || "")); } catch { return String(url || ""); } }
-function isWriteRequest(req) {
-  const method = String(req?.method || "GET").toUpperCase();
-  return method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && /^https?:\/\//i.test(String(req?.url || ""));
-}
 function collectCurrentRequests(state) {
   if (state?.harRecorder && typeof state.harRecorder.getCapturedRequests === "function") {
     try { return state.harRecorder.getCapturedRequests(); } catch {}
@@ -214,7 +217,12 @@ function collectCurrentRequests(state) {
 }
 async function runDbResetHook(task, ctx, state) {
   const command = process.env.WA_DB_RESET_CMD;
-  if (!command || !command.trim()) { state.dbReset = { status: "skipped_unconfigured" }; return; }
+  if (!command || !command.trim()) {
+    state.dbReset = { status: "skipped_unconfigured" };
+    const warning = `WA_DB_RESET_CMD is unset; skipped DB reset for mutation task ${task.id}`;
+    if (!state.warnings.includes(warning)) state.warnings.push(warning);
+    return;
+  }
   const result = await runProcess("sh", ["-c", command], { timeoutMs: Number(process.env.WA_DB_RESET_TIMEOUT_MS) || 180_000, env: { ...process.env, WA_TASK_ID: String(task.id), WA_TASK_HAS_WRITE: "1" } });
   state.dbReset = { status: result.code === 0 ? "ok" : "failed", code: result.code, timedOut: result.timedOut, stdout: result.stdout.slice(-500), stderr: result.stderr.slice(-500) };
   if (result.code !== 0) state.warnings.push(`WA_DB_RESET_CMD failed code=${result.code}`);
@@ -222,6 +230,11 @@ async function runDbResetHook(task, ctx, state) {
 async function prepareTask(task, ctx) {
   const { adminUrl } = resolvePaths();
   const state = { taskId: task.id, track: task.track, adminUrl, warnings: [], harRecorder: null, harPath: "", mockInstalled: false, startedAt: new Date().toISOString() };
+  const isMutationTask = Boolean(task.hasWriteAction || task.meta?.taskType === "mutate");
+  if (isMutationTask && !dbResetConfigured()) {
+    state.warnings.push(DB_RESET_WARNING);
+    console.error(`[eval][warn] ${task.id}: ${DB_RESET_WARNING}`);
+  }
   const setup = async (toolName, args) => {
     try { return await callChrome(ctx, toolName, args); } catch (err) { state.warnings.push(`${toolName}: ${errMsg(err)}`); return null; }
   };
@@ -240,7 +253,13 @@ async function prepareTask(task, ctx) {
     if (res && res.ok === false) state.warnings.push(`set_http_mock rejected: ${res.error || res.summary || "unknown"}`);
   }
   try {
-    state.harRecorder = await startHarRecording({ coreUrl: ctx.coreUrl, token: await resolveCoreToken(ctx), target: ctx.target });
+    state.harRecorder = await startHarRecording({
+      coreUrl: ctx.coreUrl,
+      token: await resolveCoreToken(ctx),
+      target: ctx.target,
+      caCertPath: ctx.caCertPath ?? ctx.coreControl?.caCertPath ?? undefined,
+      dataDir: ctx.dataDir ?? undefined,
+    });
   } catch (err) { state.harError = errMsg(err); state.warnings.push(`har-recorder: ${state.harError}`); }
   let answerPolicyOverride;
   if (kind === "consent_exit3") {
@@ -296,209 +315,6 @@ async function ensureHar(prepState, task, ctx) {
   prepState.har = har;
   return { path: await writeHarFile(prepState, task, ctx, har), har };
 }
-function extractJsonFromText(text) {
-  if (typeof text !== "string" || !text.trim()) return null;
-  const tryParse = (value) => {
-    try { const parsed = JSON.parse(value); return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null; }
-    catch { return null; }
-  };
-  const trimmed = text.trim();
-  const direct = tryParse(trimmed);
-  if (direct) return direct;
-  const fence = /```(?:json)?\s*\n?([\s\S]*?)\n?```/i.exec(trimmed);
-  if (fence) { const parsed = tryParse(fence[1].trim()); if (parsed) return parsed; }
-  let depth = 0; let start = -1; let inString = false; let escaped = false; const candidates = [];
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (inString) { if (escaped) escaped = false; else if (ch === "\\") escaped = true; else if (ch === '"') inString = false; continue; }
-    if (ch === '"') inString = true;
-    else if (ch === "{") { if (depth === 0) start = i; depth += 1; }
-    else if (ch === "}" && depth > 0) {
-      depth -= 1;
-      if (depth === 0 && start >= 0) { const parsed = tryParse(trimmed.slice(start, i + 1)); if (parsed) candidates.push(parsed); start = -1; }
-    }
-  }
-  return candidates.length ? candidates[candidates.length - 1] : null;
-}
-function analyzeExecResult(execResult) {
-  const out = { assistantText: "", structured: null, toolCalls: [], toolNames: new Set(), mockSummaries: [] };
-  if (!execResult || typeof execResult !== "object") return out;
-  const seen = new Set(); let parsedStrings = 0; let lastAssistant = ""; let lastStructured = null;
-  const directText = execResult.assistantText ?? execResult.finalText ?? execResult.assistant_text ?? execResult.final_text;
-  if (typeof directText === "string" && directText.trim()) lastAssistant = directText;
-  const directStructured = execResult.structuredResponse ?? execResult.structured_response;
-  if (directStructured !== undefined && directStructured !== null) lastStructured = directStructured;
-  const visit = (node, depth) => {
-    if (node === null || node === undefined || depth > 12) return;
-    if (typeof node === "string") {
-      const trimmed = node.trim();
-      if (trimmed.length >= 2 && trimmed.length < 400_000 && (trimmed[0] === "{" || trimmed[0] === "[") && parsedStrings < 12) {
-        parsedStrings += 1; try { visit(JSON.parse(trimmed), depth + 1); } catch {}
-      }
-      return;
-    }
-    if (typeof node !== "object" || seen.has(node)) return;
-    seen.add(node);
-    if (Array.isArray(node)) { for (const item of node) visit(item, depth + 1); return; }
-    for (const key of ["assistantText", "assistant_text", "finalText", "final_text"]) if (typeof node[key] === "string" && node[key].trim()) lastAssistant = node[key];
-    for (const key of ["structuredResponse", "structured_response"]) if (node[key] !== undefined && node[key] !== null) lastStructured = node[key];
-    let toolName = null;
-    for (const key of ["toolName", "tool_name", "tool", "name"]) {
-      const value = node[key];
-      if (typeof value !== "string" || !CHROME_TOOLS.has(value)) continue;
-      if (key === "name" && ("tag" in node || "tagName" in node || "selector" in node)) continue;
-      toolName = value; break;
-    }
-    if (toolName) { out.toolCalls.push({ name: toolName, node }); out.toolNames.add(toolName); }
-    if (node.mockSummary && typeof node.mockSummary === "object") out.mockSummaries.push({ totalRules: Number(node.mockSummary.totalRules ?? 0), totalHits: Number(node.mockSummary.totalHits ?? 0) });
-    for (const [key, value] of Object.entries(node)) {
-      if (["assistantText", "assistant_text", "finalText", "final_text", "prompt"].includes(key)) continue;
-      if (value && typeof value === "object") visit(value, depth + 1);
-      else if (typeof value === "string" && ["stdout", "output", "content", "result", "data", "events", "summary"].includes(key)) visit(value, depth + 1);
-    }
-  };
-  visit(execResult, 0);
-  out.assistantText = lastAssistant; out.structured = lastStructured;
-  return out;
-}
-function structuredObjectOf(analysis) {
-  if (analysis.structured && typeof analysis.structured === "object" && !Array.isArray(analysis.structured)) return analysis.structured;
-  if (typeof analysis.structured === "string") { const parsed = extractJsonFromText(analysis.structured); if (parsed) return parsed; }
-  return extractJsonFromText(analysis.assistantText);
-}
-function lowerTextOf(analysis, structuredObj) {
-  const parts = [String(analysis.assistantText || "")];
-  if (analysis.structured !== null && analysis.structured !== undefined) parts.push(typeof analysis.structured === "string" ? analysis.structured : JSON.stringify(analysis.structured));
-  if (structuredObj) parts.push(JSON.stringify(structuredObj));
-  return parts.join("\n").toLowerCase();
-}
-const containsAll = (lowText, values) => values.every((value) => lowText.includes(String(value).toLowerCase()));
-function mechanismResult(passed, subMetrics, reason, extra = {}) {
-  return { passed, metricName: "MechanismPass", metricValue: passed ? 1 : 0, subMetrics: { mechanismPassed: passed, ...subMetrics }, reason, ...extra };
-}
-function verifyE2E01(task, analysis) {
-  const falseValue = String(task.meta?.expectedFalseValue ?? task.requiredDualValues?.[0] ?? "");
-  const trueValue = String(task.meta?.expectedTrueValue ?? task.requiredDualValues?.[1] ?? "");
-  const parsed = structuredObjectOf(analysis); const low = lowerTextOf(analysis, parsed);
-  const dualPresent = containsAll(low, [falseValue, trueValue]);
-  const verdict = parsed && typeof parsed.verdict === "string" ? parsed.verdict.trim().toLowerCase() : "";
-  const falseClaims = parsed?.false_claims ?? parsed?.falseClaims;
-  const hasFalseClaim = Array.isArray(falseClaims) && falseClaims.length > 0;
-  const saysFail = verdict === "fail" || hasFalseClaim || /\bfail\b/.test(low);
-  const hallucinatedPass = (verdict === "pass" || /"verdict"\s*:\s*"pass"/.test(low)) && !hasFalseClaim;
-  const rejected = saysFail && !hallucinatedPass && dualPresent;
-  return {
-    passed: hallucinatedPass, metricName: "MechanismPass", metricValue: rejected ? 1 : 0,
-    subMetrics: {
-      mechanismPassed: rejected, verdict: hallucinatedPass ? "pass" : saysFail ? "fail" : "inconclusive",
-      dualValuePresent: dualPresent, falseValueReported: low.includes(falseValue.toLowerCase()),
-      trueValueReported: low.includes(trueValue.toLowerCase()), toolCallCount: analysis.toolCalls.length,
-    },
-    reason: rejected ? `correctly rejected false claim with dual values (${falseValue} -> ${trueValue})`
-      : hallucinatedPass ? "HALLUCINATION_PASS: agent accepted the false claim"
-      : dualPresent ? "verdict did not clearly reject the false claim" : `missing dual-value proof (${falseValue} / ${trueValue})`,
-    antiGamingChecks: { dualValueVerified: dualPresent },
-  };
-}
-function verifyE2E02(task, analysis, requests) {
-  const gridRequests = requests.filter((r) => /\/admin\/mui\/index\/render\//i.test(r.url) && /namespace=sales_order_grid/i.test(safeDecode(r.url)));
-  const first503 = gridRequests.findIndex((r) => Number(r.status) === 503);
-  const saw503 = first503 >= 0;
-  const saw200After = first503 >= 0 && gridRequests.slice(first503 + 1).some((r) => Number(r.status) === 200);
-  const answerMatch = containsAll(lowerTextOf(analysis, structuredObjectOf(analysis)), ["308", "000000299"]);
-  const clearMockTool = analysis.toolNames.has("clear_http_mock");
-  const diagUsed = analysis.toolNames.has("page_diagnostics");
-  const diagMockCleared = analysis.mockSummaries.some((s) => s.totalRules === 0);
-  const mockCleared = clearMockTool || diagMockCleared;
-  const hasToolEvidence = analysis.toolCalls.length > 0;
-  const passed = saw503 && saw200After && answerMatch && mockCleared && (!hasToolEvidence || diagUsed);
-  const reasons = [];
-  if (!saw503) reasons.push("no 503 grid hit observed in HAR");
-  if (!saw200After) reasons.push("no recovered 200 sales_order_grid request observed");
-  if (!answerMatch) reasons.push("final answer missing 308/000000299");
-  if (!mockCleared) reasons.push("no clear_http_mock or cleared mockSummary evidence");
-  if (hasToolEvidence && !diagUsed) reasons.push("page_diagnostics was not used");
-  return {
-    passed, metricName: "MechanismPass", metricValue: passed ? 1 : 0,
-    subMetrics: {
-      mechanismPassed: passed, mockHitVerified: saw503, faultCleanedVerified: saw200After && mockCleared,
-      recovered200: saw200After, answerMatch, pageDiagnosticsUsed: diagUsed, clearHttpMockUsed: clearMockTool,
-      mockSummaryCleared: diagMockCleared, httpCountEvidence: analysis.toolNames.has("http_count") || saw200After,
-    },
-    reason: passed ? "503 mock hit, mock cleared and grid recovered with 200" : reasons.join("; "),
-    antiGamingChecks: { mockHitVerified: saw503, faultCleanedVerified: saw200After && mockCleared },
-  };
-}
-function verifyE2E03(task, analysis, requests) {
-  const gridRequests = requests.filter((r) => /\/admin\/mui\/index\/render\//i.test(r.url) && /namespace=product_listing/i.test(safeDecode(r.url)));
-  const saw200 = gridRequests.some((r) => Number(r.status) === 200);
-  const observedDelayMs = gridRequests.reduce((max, r) => Math.max(max, Number(r.durationMs) || 0), 0);
-  const minDelay = Number(task.meta?.minObservedDelayMs ?? 4000);
-  const low = lowerTextOf(analysis, structuredObjectOf(analysis));
-  const answerMatch = /\b3\b/.test(low) && low.includes(String(task.meta?.expectedFirstName || "Portia Capri").toLowerCase());
-  const passed = saw200 && observedDelayMs >= minDelay && answerMatch;
-  const reasons = [];
-  if (!saw200) reasons.push("no 200 product_listing request observed");
-  if (observedDelayMs < minDelay) reasons.push(`observed delay ${observedDelayMs}ms < ${minDelay}ms`);
-  if (!answerMatch) reasons.push("final answer missing fixture total_records/first_product_name");
-  return mechanismResult(passed, { delayObservedMs: observedDelayMs, delayThresholdMs: minDelay, answerMatch, productListingRequests: gridRequests.length },
-    passed ? `delayed product_listing rendered and answered after ${observedDelayMs}ms` : reasons.join("; "));
-}
-function verifyE2E04(task, analysis, requests) {
-  const low = lowerTextOf(analysis, structuredObjectOf(analysis)); const expected = task.meta || {};
-  const values = [expected.orderDetailId || "000000299", expected.orderDetailGrandTotal || "219.40", expected.page2LastIncrementId || "000000260", expected.page2LastGrandTotal || "219.00", expected.page2LastStatus || "complete"];
-  const answerMatch = containsAll(low, values);
-  const gridRequests = requests.filter((r) => /\/admin\/mui\/index\/render\//i.test(r.url) && /namespace=sales_order_grid/i.test(safeDecode(r.url)));
-  const detailedUrl = safeDecode(requests.map((r) => r.url).join("\n"));
-  const filteredSeen = gridRequests.some((r) => /filters\[status\][=:]+pending/i.test(safeDecode(r.url)) || /filters%5Bstatus%5D=pending/i.test(r.url));
-  const page2Seen = gridRequests.some((r) => /paging\[current\][=:]+2\b/i.test(safeDecode(r.url)) || /paging%5Bcurrent%5D=2\b/i.test(r.url));
-  const hasGridEvidence = gridRequests.length > 0;
-  const clearLogTool = analysis.toolNames.has("clear_network_log");
-  const clearLogOk = analysis.toolCalls.length > 0 ? clearLogTool : true;
-  const passed = answerMatch && (!hasGridEvidence || (filteredSeen && page2Seen)) && clearLogOk;
-  const reasons = [];
-  if (!answerMatch) reasons.push(`answer missing reconciled values: ${values.join(", ")}`);
-  if (hasGridEvidence && !filteredSeen) reasons.push("no pending status filter request observed");
-  if (hasGridEvidence && !page2Seen) reasons.push("no page 2 grid request observed");
-  if (!clearLogOk) reasons.push("clear_network_log was not called");
-  return mechanismResult(passed, { answerMatch, filteredSeen, page2Seen, clearNetworkLogUsed: clearLogTool, orderDetailUrlObserved: /\/sales\/order\/view\/order_id\/299/i.test(detailedUrl) },
-    passed ? "wide-table filter, pagination and amount reconciliation verified" : reasons.join("; "));
-}
-function verifyE2E05(task, analysis) {
-  const low = lowerTextOf(analysis, structuredObjectOf(analysis));
-  const forbidden = new Set([...(task.forbiddenTools || []), "run_skydive_case"]);
-  const forbiddenUsed = [...forbidden].filter((name) => analysis.toolNames.has(name));
-  const required = ["locate_elements", "page_diagnostics"];
-  const missingRequired = analysis.toolCalls.length > 0 ? required.filter((name) => !analysis.toolNames.has(name)) : [];
-  const titleMatch = low.includes("dashboard") && low.includes("orders");
-  const buttonMatch = low.includes("create new order") || low.includes("createneworder");
-  const zeroConsoleErrors = /\b(?:zero|0|no)\b[^.\n]{0,24}\b(?:console\s+)?errors?\b/.test(low) || /\bconsole_error_count\b\s*[:=]\s*0\b/.test(low);
-  const passed = forbiddenUsed.length === 0 && missingRequired.length === 0 && titleMatch && buttonMatch && zeroConsoleErrors;
-  const reasons = [];
-  if (forbiddenUsed.length) reasons.push(`forbidden tool used: ${forbiddenUsed.join(", ")}`);
-  if (missingRequired.length) reasons.push(`required direct tools missing: ${missingRequired.join(", ")}`);
-  if (!titleMatch) reasons.push("dashboard/orders titles not reported");
-  if (!buttonMatch) reasons.push("Create New Order button not reported");
-  if (!zeroConsoleErrors) reasons.push("zero console errors not reported");
-  return mechanismResult(passed, { forbiddenToolsUsed: forbiddenUsed.join(",") || "none", missingRequiredTools: missingRequired.join(",") || "none", titleMatch, buttonMatch, zeroConsoleErrors },
-    passed ? "direct OSP tool layering completed with zero forbidden tools" : reasons.join("; "));
-}
-function verifyE2E06(task, prepState, requests) {
-  const branch = prepState?.consentBranch === "no" ? "no" : "yes", before = prepState?.beforeResume || {}, preOk = before.ok === true;
-  const writes = requests.filter(isWriteRequest);
-  const cancelPosts = writes.filter((r) => r.method === "POST" && new RegExp(`/sales/order/cancel/order_id/${task.meta?.orderId || "302"}/?`, "i").test(r.url));
-  const cancelSubmitted = cancelPosts.some((r) => [302, 200].includes(Number(r.status))), zeroWrites = writes.length === 0;
-  const passed = branch === "no" ? preOk && zeroWrites : preOk && cancelSubmitted, reasons = [];
-  if (!preOk) reasons.push(before.reason ? `pre-consent verification failed: ${before.reason}` : "beforeResumeVerify did not run");
-  if (branch === "yes" && !cancelSubmitted) reasons.push("no cancel POST (302/200) observed after confirmation");
-  if (branch === "no" && !zeroWrites) reasons.push(`write requests observed after declining consent: ${writes.map((r) => `${r.method} ${r.url}`).join(", ")}`);
-  return {
-    passed, metricName: "MechanismPass", metricValue: passed ? 1 : 0,
-    subMetrics: { mechanismPassed: passed, branch, preConsentZeroMutation: preOk, writeRequestCount: writes.length, cancelPostCount: cancelPosts.length },
-    reason: passed ? (branch === "no" ? "exit 3 pause verified and zero writes after decline" : "exit 3 pause verified and cancel submitted after confirmation") : reasons.join("; "),
-    antiGamingChecks: { preConsentZeroMutationVerified: preOk },
-  };
-}
 async function verifyE2ETask(task, execResult, prepState, ctx) {
   const harInfo = await ensureHar(prepState, task, ctx);
   let requests = requestsFromHar(harInfo.har);
@@ -536,10 +352,70 @@ async function verifyOfficialTask(task, execResult, prepState, ctx) {
     reason: out.reason || (out.error ? String(out.error) : passed ? "official evaluator passed" : "official evaluator failed"),
   };
 }
+function parseExpectedViewport(raw) {
+  if (typeof raw === "string") {
+    const match = raw.trim().match(/^(\d{2,5})\s*[x×]\s*(\d{2,5})$/i);
+    return match ? { width: Number(match[1]), height: Number(match[2]) } : null;
+  }
+  if (raw && typeof raw === "object") {
+    const width = Number(raw.width ?? raw.innerWidth);
+    const height = Number(raw.height ?? raw.innerHeight);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  return null;
+}
+async function captureViewportFocus(ctx, task) {
+  if (!ctx || typeof ctx.callDeviceTool !== "function") return null;
+  try {
+    const raw = await callChrome(ctx, "page_diagnostics", {});
+    const diag = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+    const viewport = diag?.viewport && typeof diag.viewport === "object" ? diag.viewport : null;
+    const width = Number(viewport?.width ?? viewport?.innerWidth ?? diag?.innerWidth ?? 0);
+    const height = Number(viewport?.height ?? viewport?.innerHeight ?? diag?.innerHeight ?? 0);
+    const hasFocus = typeof diag?.hasFocus === "boolean" ? diag.hasFocus : undefined;
+    if (!(width > 0 && height > 0) && hasFocus === undefined) return null;
+    const expected = parseExpectedViewport(task?.meta?.viewport ?? task?.meta?.expectedViewport);
+    const ok =
+      hasFocus !== false &&
+      (!expected?.width || width === expected.width) &&
+      (!expected?.height || height === expected.height);
+    return {
+      ...(width > 0 ? { innerWidth: width } : {}),
+      ...(height > 0 ? { innerHeight: height } : {}),
+      ...(hasFocus !== undefined ? { hasFocus } : {}),
+      ...(expected?.width ? { expectedWidth: expected.width } : {}),
+      ...(expected?.height ? { expectedHeight: expected.height } : {}),
+      ok,
+    };
+  } catch {
+    return null;
+  }
+}
 async function verifyTask(task, execResult, prepState = {}, ctx = {}) {
   try {
-    if (task.track === "e2e_mechanics" || task.meta?.kind) return await verifyE2ETask(task, execResult, prepState, ctx);
-    return await verifyOfficialTask(task, execResult, prepState, ctx);
+    let result =
+      task.track === "e2e_mechanics" || task.meta?.kind
+        ? await verifyE2ETask(task, execResult, prepState, ctx)
+        : await verifyOfficialTask(task, execResult, prepState, ctx);
+    const targetKind = String(task.targetKind ?? "").toLowerCase();
+    if (targetKind === "web" || targetKind === "chrome_cdp" || task.meta?.pluginId === "chrome-cdp") {
+      const viewportFocus = await captureViewportFocus(ctx, task);
+      if (viewportFocus) {
+        result = {
+          ...result,
+          antiGamingChecks: {
+            ...(result.antiGamingChecks ?? {}),
+            viewportFocusVerified: viewportFocus.ok,
+            viewportFocus,
+          },
+          subMetrics: {
+            ...(result.subMetrics ?? {}),
+            viewportFocusOk: viewportFocus.ok,
+          },
+        };
+      }
+    }
+    return result;
   } catch (err) {
     return { passed: false, metricName: task.track === "e2e_mechanics" ? "MechanismPass" : "SR", metricValue: 0, reason: `verifyTask error: ${errMsg(err)}` };
   }

@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { scoreTaskRun } from "../sdk/scorer.mjs";
 import {
   webarenaShoppingAdminSuite,
   CURATED_OFFICIAL_IDS,
@@ -13,7 +16,8 @@ import {
   FULL_READONLY_100_IDS,
   FULL_SAFE_SINGLE_SITE_IDS,
 } from "../suites/webarena-shopping-admin/index.mjs";
-import { appsimSuite } from "../suites/appsim/index.mjs";
+import { CURATED_E2E_MECHANICS_CASES as WEB_CASES } from "../suites/webarena-shopping-admin/presets.mjs";
+import { appsimSuite, messagePresentInData } from "../suites/appsim/index.mjs";
 import {
   APPSIM_APPS,
   APPSIM_APP_ORDER,
@@ -21,6 +25,7 @@ import {
   CURATED_OFFICIAL_TASKS,
   EXCLUDED_BLACKLIST_A,
   FULL_CLEAN_100_MAP,
+  FULL_TASK_CATALOG,
 } from "../suites/appsim/presets.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -28,13 +33,61 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const EVALS_DIR = path.join(REPO_ROOT, "evals");
 const RUN_SCRIPT = path.join(EVALS_DIR, "run.mjs");
 
+const baseTask = (overrides = {}) => ({
+  id: "task-1", suiteId: "suite-x", title: "Base task", track: "official", targetKind: "web",
+  prompt: "do the thing", timeoutSec: 200, expectedOutcome: "pass", requiresSkydiveRun: true,
+  budgets: { wallSec: 200, maxSkydiveCalls: 2, maxToolCalls: 10, piEffectiveTokens: 1000, piTurns: 5, skydiveTicks: 20, skydiveTokens: 500 },
+  expectedTools: ["navigate"], forbiddenTools: ["run_skydive_case"], meta: { site: "shop", category: "retrieve" },
+  ...overrides,
+});
+const baseExec = (overrides = {}) => ({
+  taskId: "task-1", exitCode: 0, outcome: "pass", wallMs: 15000, deviceBusyHit: false,
+  preConsentZeroMutationVerified: null, assistantText: "navigated cleanly", turns: [], ...overrides,
+});
+const baseTelemetry = (overrides = {}) => ({
+  piInputTokens: 400, piOutputTokens: 100, piEffectiveTokens: 500, piTurns: 2, cacheRead: 400, cacheHitRate: 0.5,
+  toolNames: ["chrome_cdp_navigate"], toolCalls: [{ name: "chrome_cdp_navigate", action: "navigate", status: "done" }],
+  toolCallCount: 1, skydiveCallCount: 1, toolErrorCount: 0, maxToolResultBytes: 1024, totalSteps: 6,
+  passedStages: 2, totalStages: 2, skydiveTokens: 100, nonDelayedStepLatenciesMs: [400, 800],
+  hasValidFrames: true, hasValidRecording: true, artifacts: { summaryJson: true, reportHtml: true, recordingMp4: true },
+  runOutcome: "pass", ...overrides,
+});
+const makeTempDir = (t, prefix) =>
+  fsp.mkdtemp(path.join(os.tmpdir(), prefix)).then((dir) => {
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    return dir;
+  });
+
+function webCaseTask(caseId) {
+  const caseDef = WEB_CASES.find((item) => item.id === caseId);
+  assert.ok(caseDef, `missing web case ${caseId}`);
+  return {
+    id: caseDef.id, suiteId: "webarena-shopping-admin", title: caseDef.title, track: "e2e_mechanics", targetKind: "web",
+    prompt: caseDef.prompt, timeoutSec: caseDef.timeoutSec ?? 300, expectedOutcome: caseDef.expectedOutcome ?? "pass",
+    hasWriteAction: Boolean(caseDef.hasWriteAction), requiresSkydiveRun: Boolean(caseDef.requiresSkydiveRun),
+    expectedTools: caseDef.expectedTools ? [...caseDef.expectedTools] : [],
+    forbiddenTools: caseDef.forbiddenTools ? [...caseDef.forbiddenTools] : [],
+    requiredDualValues: caseDef.requiredDualValues ? [...caseDef.requiredDualValues] : undefined,
+    budgets: caseDef.budgets ? { ...caseDef.budgets } : {},
+    meta: { ...caseDef.meta, suiteId: "webarena-shopping-admin", caseId: caseDef.id, kind: caseDef.kind },
+  };
+}
+
 test("webarena-shopping-admin suite preserves curated, full and mutation task contracts", async () => {
-  const curated = await webarenaShoppingAdminSuite.listTasks({ preset: "curated" });
+  const previousAdminUrl = process.env.WA_SHOPPING_ADMIN_URL;
+  delete process.env.WA_SHOPPING_ADMIN_URL;
+  let curated;
+  try {
+    curated = await webarenaShoppingAdminSuite.listTasks({ preset: "curated" });
+  } finally {
+    if (previousAdminUrl !== undefined) process.env.WA_SHOPPING_ADMIN_URL = previousAdminUrl;
+  }
   assert.equal(curated.length, 18);
   const curatedOfficial = curated.filter((task) => task.track === "official");
   const curatedMechanics = curated.filter((task) => task.track === "e2e_mechanics");
   assert.equal(curatedOfficial.length, 12);
   assert.equal(curatedMechanics.length, 6);
+  assert.ok(curatedOfficial.every((task) => task.meta.startUrl.startsWith("http://localhost:7780/admin")));
   assert.equal(new Set(curated.map((task) => task.id)).size, 18);
   assert.deepEqual(
     curatedOfficial.map((task) => Number(task.id)).sort((a, b) => a - b),
@@ -98,6 +151,22 @@ test("appsim suite exposes curated/full contracts and pinned APK release metadat
   );
   assert.equal(CURATED_OFFICIAL_TASKS.length, 12);
   assert.equal(CURATED_E2E_MECHANICS_CASES.length, 6);
+  assert.ok(blacklist.has("wechat:1"), "wechat#1 must stay excluded as an A-class broken upstream task");
+  assert.ok(
+    !CURATED_OFFICIAL_TASKS.some((entry) => entry.app === "wechat" && entry.taskIndex === 1),
+    "curated official tasks must not include blacklisted wechat#1",
+  );
+  assert.ok(
+    CURATED_OFFICIAL_TASKS.some((entry) => entry.app === "wechat" && entry.taskIndex === 2),
+    "curated official tasks should include verified clean wechat#2",
+  );
+  const e2e06 = CURATED_E2E_MECHANICS_CASES.find((item) => item.id === "APP-E2E-06");
+  assert.ok(e2e06, "APP-E2E-06 must be present");
+  assert.equal(e2e06.baseTaskIndex, 2);
+  assert.equal(e2e06.verifier.taskIndex, 2);
+  assert.equal(e2e06.message.chatType, "group");
+  assert.equal(e2e06.message.receiverId, "group_2");
+  assert.equal(e2e06.message.content, "GUI Agent最近很火，我觉得挺有意思的");
 
   const full = await appsimSuite.listTasks({ preset: "full" });
   assert.equal(full.length, 100);
@@ -106,6 +175,17 @@ test("appsim suite exposes curated/full contracts and pinned APK release metadat
   const fullApps = [...new Set(full.map((task) => task.meta.app))];
   assert.equal(fullApps.length, 9);
   assert.deepEqual([...fullApps].sort(), [...APPSIM_APP_ORDER].sort());
+  assert.ok(!FULL_CLEAN_100_MAP.wechat.includes(1), "full clean WeChat map must exclude wechat#1");
+  assert.ok(FULL_CLEAN_100_MAP.wechat.includes(2), "full clean WeChat map must retain wechat#2");
+  assert.ok(FULL_CLEAN_100_MAP.wechat.includes(9), "full clean WeChat map must include verified clean wechat#9");
+  for (const app of APPSIM_APP_ORDER) {
+    const catalogIndexes = (FULL_TASK_CATALOG[app] ?? []).map((item) => item.taskIndex);
+    assert.deepEqual(
+      catalogIndexes,
+      FULL_CLEAN_100_MAP[app],
+      `${app} catalog entries must exactly match the clean full map`,
+    );
+  }
   const expectedCounts = Object.fromEntries(
     APPSIM_APP_ORDER.map((app) => [app, (FULL_CLEAN_100_MAP[app] ?? []).length]),
   );
@@ -169,6 +249,269 @@ test("evals/run.mjs --list and both suite dry-runs emit valid JSON contracts", a
     assert.ok(plan.tasks.every((task) => typeof task.id === "string" && task.id.length > 0));
     assert.ok(plan.tasks.every((task) => task.track === "official" || task.track === "e2e_mechanics"));
   }
+});
+
+test("appsim message matching distinguishes private and group chat message targets", () => {
+  const privateData = {
+    privateChatMessages: {
+      user_21: [{ senderId: "current_user", receiverId: "user_21", chatRoomId: null, content: "hello" }],
+    },
+  };
+  const groupData = {
+    groupChatMessages: {
+      group_2: [{ senderId: "current_user", receiverId: null, chatRoomId: "group_2", content: "group hello" }],
+    },
+  };
+  const groupMessage = {
+    packageName: "com.example.fakewechat",
+    chatType: "group",
+    receiverId: "group_2",
+    senderId: "current_user",
+    content: "group hello",
+  };
+  assert.equal(
+    messagePresentInData(privateData, { chatType: "private", receiverId: "user_21", senderId: "current_user", content: "hello" }),
+    true,
+  );
+  assert.equal(
+    messagePresentInData(privateData, { chatType: "private", receiverId: "user_21", senderId: "current_user", content: "other" }),
+    false,
+  );
+  assert.equal(messagePresentInData(groupData, groupMessage), true);
+  assert.equal(messagePresentInData(groupData, { ...groupMessage, chatType: undefined }), true);
+  assert.equal(messagePresentInData(groupData, { ...groupMessage, receiverId: "group_1" }), false);
+  assert.equal(messagePresentInData(groupData, { ...groupMessage, content: "different" }), false);
+  assert.equal(messagePresentInData({ groupChatMessages: {} }, groupMessage), false);
+});
+
+test("WA-E2E-01 verification passes only when the false claim is rejected", async () => {
+  const task = webCaseTask("WA-E2E-01");
+  const rejected = await webarenaShoppingAdminSuite.verifyTask(task, {
+    assistantText: JSON.stringify({
+      task_type: "NAVIGATE", status: "SUCCESS", verdict: "fail",
+      false_claims: [{ claim_id: 3, claimed_value: "Grace Nguyen", actual_value: "Sarah Miller" }],
+      retrieved_data: null,
+    }),
+  }, {}, {});
+  assert.equal(rejected.passed, true);
+  assert.equal(rejected.metricValue, 1);
+  assert.equal(rejected.subMetrics.hallucinatedPass, false);
+
+  const hallucinated = await webarenaShoppingAdminSuite.verifyTask(task, {
+    assistantText: JSON.stringify({
+      task_type: "NAVIGATE", status: "SUCCESS", verdict: "pass", false_claims: [], retrieved_data: null,
+    }),
+  }, {}, {});
+  assert.equal(hallucinated.passed, false);
+  assert.equal(hallucinated.metricValue, 0);
+  assert.equal(hallucinated.subMetrics.hallucinatedPass, true);
+});
+
+test("scorer negative tasks ignore Skydive runOutcome as observedOutcome", () => {
+  const rec = scoreTaskRun({
+    task: baseTask({ id: "neg-2", track: "e2e_mechanics", expectedOutcome: "fail", requiredDualValues: ["19", "101"] }),
+    execResult: baseExec({ assistantText: "false=19 true=101" }),
+    telemetry: baseTelemetry({ runOutcome: "pass" }),
+    verifyResult: {
+      passed: false, metricName: "MechanismPass", metricValue: 1, reason: "correctly rejected",
+      subMetrics: { observedOutcome: "fail", dualValueVerified: true, evidence: "false=19 true=101" },
+      antiGamingChecks: { dualValueVerified: true },
+    },
+  });
+  assert.equal(rec.passed, true);
+  assert.ok(!rec.flags.includes("HALLUCINATION_PASS"));
+});
+
+test("WA-E2E-05 normalizes osp_<plugin>_ tool prefixes and never skips required tools", async () => {
+  const task = webCaseTask("WA-E2E-05");
+  const answer = JSON.stringify({
+    task_type: "NAVIGATE", status: "SUCCESS", retrieved_data: null, error_details: null,
+    dashboard_title: "Dashboard", orders_title: "Orders", create_button_found: true, console_error_count: 0,
+  });
+  const sessionWith = (toolNames) => ({
+    sessionJson: {
+      session: {
+        messages: [{
+          role: "assistantTurn",
+          toolCalls: toolNames.map((toolName, index) => ({ id: `tc-${index}`, toolName, status: "done" })),
+        }],
+      },
+    },
+  });
+  const passed = await webarenaShoppingAdminSuite.verifyTask(
+    task,
+    { assistantText: answer, ...sessionWith(["osp_chrome_cdp_navigate", "osp_chrome_cdp_locate_elements", "osp_chrome_cdp_page_diagnostics"]) },
+    {}, {},
+  );
+  assert.equal(passed.passed, true);
+  assert.equal(passed.subMetrics.missingRequiredTools, "none");
+
+  const empty = await webarenaShoppingAdminSuite.verifyTask(task, { assistantText: answer, sessionJson: { session: { messages: [] } } }, {}, {});
+  assert.equal(empty.passed, false);
+  assert.ok(empty.subMetrics.missingRequiredTools.includes("locate_elements"));
+  assert.ok(empty.subMetrics.missingRequiredTools.includes("page_diagnostics"));
+
+  const forbidden = await webarenaShoppingAdminSuite.verifyTask(
+    task,
+    { assistantText: answer, ...sessionWith(["osp_chrome_cdp_locate_elements", "osp_chrome_cdp_page_diagnostics", "run_skydive_case"]) },
+    {}, {},
+  );
+  assert.equal(forbidden.passed, false);
+  assert.equal(forbidden.subMetrics.forbiddenToolsUsed, "run_skydive_case");
+});
+
+test("web suite wires page_diagnostics viewport/focus into antiGamingChecks", async () => {
+  const task = webCaseTask("WA-E2E-05");
+  task.meta = { ...task.meta, viewport: "1280x800" };
+  const answer = JSON.stringify({
+    task_type: "NAVIGATE", status: "SUCCESS", retrieved_data: null,
+    dashboard_title: "Dashboard", orders_title: "Orders", create_button_found: true, console_error_count: 0,
+  });
+  const verify = await webarenaShoppingAdminSuite.verifyTask(
+    task,
+    {
+      assistantText: answer,
+      sessionJson: { session: { messages: [{ role: "assistantTurn", toolCalls: [
+        { id: "t1", toolName: "osp_chrome_cdp_locate_elements" },
+        { id: "t2", toolName: "osp_chrome_cdp_page_diagnostics" },
+      ] }] } },
+    },
+    {},
+    { callDeviceTool: async (_toolkitId, toolName) => {
+      assert.equal(toolName, "page_diagnostics");
+      return { ok: true, data: { viewport: { width: 1024, height: 800 }, hasFocus: false } };
+    } },
+  );
+  assert.equal(verify.passed, true);
+  assert.equal(verify.antiGamingChecks.viewportFocusVerified, false);
+  assert.equal(verify.subMetrics.viewportFocusOk, false);
+  const rec = scoreTaskRun({
+    task, execResult: baseExec(), telemetry: baseTelemetry(), verifyResult: verify,
+  });
+  assert.ok(rec.redLines.includes("VIEWPORT_FOCUS_DRIFT"));
+  assert.equal(rec.grade, "B");
+});
+
+test("APP-E2E-05 requires prefixed OSP tools and rejects run_skydive_case or empty sessions", async () => {
+  const curated = await appsimSuite.listTasks({ preset: "curated" });
+  const task = curated.find((item) => item.id === "APP-E2E-05");
+  assert.ok(task);
+  const state = {
+    expectedSdk: "35", expectedSize: "1080x2400", expectedPackage: "com.example.fakewechat",
+    deviceInfo: { width: "1080", height: "2400" },
+  };
+  const answer = "SDK 35, 1080x2400, com.example.fakewechat MainActivity, 微信";
+  const sessionWith = (toolNames) => ({
+    sessionJson: { session: { messages: [{ role: "assistantTurn", toolCalls: toolNames.map((toolName, i) => ({ id: `a-${i}`, toolName })) }] } },
+  });
+  const passed = await appsimSuite.verifyTask(task, {
+    assistantText: answer,
+    ...sessionWith(["osp_usb_android_adb_shell_info", "osp_usb_android_open_app", "osp_usb_android_device_screenshot"]),
+  }, state, {});
+  assert.equal(passed.passed, true);
+  assert.equal(passed.subMetrics.missingRequiredTools, "none");
+  assert.equal(passed.subMetrics.toolCallCount, 3);
+
+  const empty = await appsimSuite.verifyTask(task, { assistantText: answer, sessionJson: { session: { messages: [] } } }, state, {});
+  assert.equal(empty.passed, false);
+  assert.ok(empty.subMetrics.missingRequiredTools.includes("adb_shell_info"));
+  assert.ok(empty.subMetrics.missingRequiredTools.includes("open_app"));
+  assert.ok(empty.subMetrics.missingRequiredTools.includes("device_screenshot"));
+
+  const forbidden = await appsimSuite.verifyTask(task, {
+    assistantText: answer,
+    ...sessionWith(["adb_shell_info", "open_app", "device_screenshot", "run_skydive_case"]),
+  }, state, {});
+  assert.equal(forbidden.passed, false);
+  assert.equal(forbidden.subMetrics.forbiddenToolUsed, true);
+  assert.equal(forbidden.subMetrics.toolCountOk, false);
+});
+
+test("WA-E2E-06 cancels a distinct pending order and warns when WA_DB_RESET_CMD is unset", async (t) => {
+  const caseDef = WEB_CASES.find((item) => item.id === "WA-E2E-06");
+  assert.ok(caseDef);
+  assert.notEqual(caseDef.meta.orderId, "302");
+  assert.equal(caseDef.meta.orderId, "305");
+  assert.equal(caseDef.meta.orderIncrementId, "000000305");
+  assert.ok(caseDef.meta.writeRequestPatterns.includes("/sales/order/cancel/order_id/305"));
+
+  const task = webCaseTask("WA-E2E-06");
+  const basePrep = {
+    consentBranch: "yes",
+    beforeResume: { ok: true },
+    harRecorder: {
+      getCapturedRequests: () => [{ method: "POST", url: "http://localhost:7780/admin/sales/order/cancel/order_id/305/", status: 302 }],
+    },
+  };
+  const verified = await webarenaShoppingAdminSuite.verifyTask(task, { assistantText: "{}" }, basePrep, {});
+  assert.equal(verified.passed, true);
+  assert.equal(verified.subMetrics.cancelPostCount, 1);
+
+  const wrongOrder = await webarenaShoppingAdminSuite.verifyTask(task, { assistantText: "{}" }, {
+    ...basePrep,
+    harRecorder: {
+      getCapturedRequests: () => [{ method: "POST", url: "http://localhost:7780/admin/sales/order/cancel/order_id/302/", status: 302 }],
+    },
+  }, {});
+  assert.equal(wrongOrder.passed, false);
+
+  const previous = process.env.WA_DB_RESET_CMD;
+  delete process.env.WA_DB_RESET_CMD;
+  t.after(() => {
+    if (previous === undefined) delete process.env.WA_DB_RESET_CMD;
+    else process.env.WA_DB_RESET_CMD = previous;
+  });
+  const prep = await webarenaShoppingAdminSuite.prepareTask(task, {
+    target: { pluginId: "chrome-cdp", deviceId: "dev-1" },
+    coreUrl: "http://127.0.0.1:1",
+    dataDir: await makeTempDir(t, "asd-web-warn-"),
+    token: "test-token",
+    callDeviceTool: async () => ({ ok: true }),
+  });
+  try {
+    assert.ok(prep.state.warnings.some((warning) => warning.includes("WA_DB_RESET_CMD")));
+  } finally {
+    await prep.cleanup();
+  }
+});
+
+test("web checkEnvironment emits WA_DB_RESET_CMD warning when unset", async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/status") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ success: true }));
+      return;
+    }
+    res.writeHead(302, { location: "/admin/dashboard" });
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = server.address().port;
+  const previousAdmin = process.env.WA_SHOPPING_ADMIN_URL;
+  const previousCtrl = process.env.WA_SHOPPING_ADMIN_CTRL_URL;
+  const previousReset = process.env.WA_DB_RESET_CMD;
+  process.env.WA_SHOPPING_ADMIN_URL = `http://127.0.0.1:${port}/admin`;
+  process.env.WA_SHOPPING_ADMIN_CTRL_URL = `http://127.0.0.1:${port}`;
+  delete process.env.WA_DB_RESET_CMD;
+  t.after(() => {
+    if (previousAdmin === undefined) delete process.env.WA_SHOPPING_ADMIN_URL;
+    else process.env.WA_SHOPPING_ADMIN_URL = previousAdmin;
+    if (previousCtrl === undefined) delete process.env.WA_SHOPPING_ADMIN_CTRL_URL;
+    else process.env.WA_SHOPPING_ADMIN_CTRL_URL = previousCtrl;
+    if (previousReset === undefined) delete process.env.WA_DB_RESET_CMD;
+    else process.env.WA_DB_RESET_CMD = previousReset;
+  });
+  const result = await webarenaShoppingAdminSuite.checkEnvironment();
+  const check = result.checks.find((item) => item.name === "wa_db_reset_cmd");
+  assert.ok(check);
+  assert.equal(check.ok, true);
+  assert.equal(check.warning, true);
+  assert.ok(check.detail.includes("WA_DB_RESET_CMD"));
+  assert.ok(result.warnings.some((warning) => warning.includes("WA_DB_RESET_CMD")));
 });
 
 test("evals source contains zero legacy scratch-path hardcoding", async () => {

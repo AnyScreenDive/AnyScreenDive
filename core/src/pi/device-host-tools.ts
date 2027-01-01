@@ -4,6 +4,7 @@ import type { CorePiExtensionHooks } from "../server/extension-types.ts";
 import { cropImageInWorker } from "../services/image-ops-client.ts";
 import type { HostToolDefinition, HostToolsContext } from "./host-tools.ts";
 import { truncateForTextBlock } from "./pure-output-trim.ts";
+import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "./pure-write-action.ts";
 
 export const BROWSER_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   open_url: ["navigate", "open_url"],
@@ -30,13 +31,21 @@ export async function dispatchDeviceTool(
     for (const toolkit of toolkits) {
       const spec = toolkit.tools.find((tool) => tool.name === name);
       if (!spec) continue;
-      if (!spec.readOnly) ctx.onWriteActionLatched?.();
+      const writeAction = resolveToolWriteAction(spec);
       const gen = typeof generation === "number" && Number.isSafeInteger(generation) && generation > 0
         ? generation as GenerationId : undefined;
-      return ctx.toolDispatcher.dispatch({
-        port, deviceId, toolkitId: toolkit.toolkitId, toolName: name, spec,
-        req: { args, ...(gen !== undefined ? { generation: gen, expectedGeneration: gen } : {}) }, signal,
-      });
+      let response: ToolCallResponse;
+      try {
+        response = await ctx.toolDispatcher.dispatch({
+          port, deviceId, toolkitId: toolkit.toolkitId, toolName: name, spec,
+          req: { args, ...(gen !== undefined ? { generation: gen, expectedGeneration: gen } : {}) }, signal,
+        });
+      } catch (err) {
+        if (writeAction && isOutcomeUnknownError(err)) ctx.onWriteActionLatched?.(name);
+        throw err;
+      }
+      if (writeAction && didToolWriteAction(response)) ctx.onWriteActionLatched?.(name);
+      return response;
     }
   }
   return { ok: false, summary: "Device does not expose the requested tool", error: "UNKNOWN_TOOL", fatal: false };

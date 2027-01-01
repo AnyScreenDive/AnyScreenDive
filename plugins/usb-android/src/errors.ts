@@ -35,6 +35,13 @@ export function toErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+export function toConcreteErrorMessage(err: unknown): string {
+  const message = toErrorMessage(err).trim();
+  if (message) return message;
+  if (err instanceof Error && err.name) return err.name;
+  return "unknown error";
+}
+
 export function toUtcIsoSecond(ms: number = Date.now()): string {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 }

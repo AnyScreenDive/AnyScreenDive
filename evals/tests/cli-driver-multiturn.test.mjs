@@ -1,13 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import https from "node:https";
 import crypto from "node:crypto";
+import { execFileSync, execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { runCliTask, callDeviceTool } from "../sdk/cli-driver.mjs";
+import { fileURLToPath } from "node:url";
+import { resolveCoreControl, runCliTask, callDeviceTool } from "../sdk/cli-driver.mjs";
 import { runSuite, loadTaskRecords } from "../sdk/index.mjs";
 import { startHarRecording } from "../suites/webarena-shopping-admin/har-recorder.mjs";
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const TARGET = { pluginId: "chrome-cdp", deviceId: "dev-1" };
 
 const FAKE_CLI = `import fs from "node:fs";
 const argv = process.argv.slice(2);
@@ -34,7 +42,7 @@ function main() {
     if (scenario === "busy") return emit({ status: "failed", sessionId: "sess-busy", errorCode: "DEVICE_BUSY", error: "device busy", outcome: "fail" }, 1);
     if (scenario === "busy_stderr") { process.stderr.write("request failed: HTTP 409 device is busy\\n"); process.stdout.write(JSON.stringify({ status: "failed", sessionId: "sess-busy2" })); return 1; }
     if (scenario === "exit3") return emit({ status: "needs_input", sessionId: "sess-3", outcome: "needs_input", pendingQuestion: { id: "q1", prompt: "Proceed with write?" }, assistantText: "waiting for consent", taskId: "cli-task-3" }, 3);
-    return emit({ status: "completed", sessionId: "sess-0", runId: "run-0", taskId: "cli-task-0", outcome: "pass", assistantText: "completed task" }, 0);
+    return emit({ status: "completed", sessionId: "sess-0", runId: "run-0", taskId: "cli-task-0", outcome: "pass", assistantText: "completed task", nodeExtraCa: process.env.NODE_EXTRA_CA_CERTS ?? null }, 0);
   }
   console.error("unexpected args", argv);
   return 2;
@@ -55,7 +63,153 @@ async function makeFakeCli(t) {
   return { cliEntry, dir };
 }
 
-const TARGET = { pluginId: "chrome-cdp", deviceId: "dev-1" };
+function makeSuite(taskRef, hooks) {
+  return {
+    id: "demo-suite",
+    name: "Demo Suite",
+    defaultPreset: "curated",
+    presets: { curated: { description: "demo" } },
+    async listTasks() {
+      return taskRef.tasks;
+    },
+    async prepareTask(task, ctx) {
+      hooks.prepare?.push(`${task.id}:${ctx.target.deviceId}`);
+      return { state: { flag: "ready" }, cleanup: hooks.cleanup };
+    },
+    async verifyTask(task, execResult, prepState, ctx) {
+      hooks.verify?.push(task.id);
+      if (hooks.verifyError) throw new Error(hooks.verifyError);
+      if (hooks.verifyTask) return hooks.verifyTask(task);
+      assert.equal(prepState.flag, "ready");
+      assert.equal(execResult.exitCode, 0);
+      assert.equal(ctx.target.pluginId, "chrome-cdp");
+      return { passed: true, metricName: "SR", metricValue: 1, reason: "ok" };
+    },
+  };
+}
+
+const makeTask = (id, prompt = "SCENARIO:exit0") => ({
+  id, suiteId: "demo-suite", title: `Task ${id}`, track: "official", targetKind: "web", prompt, timeoutSec: 30,
+  expectedOutcome: "pass", hasWriteAction: false, requiresSkydiveRun: true, meta: { site: "shop" },
+});
+
+function wsFrame(opcode, payload) {
+  const data = Buffer.from(payload);
+  let header;
+  if (data.length < 126) header = Buffer.from([0x80 | opcode, data.length]);
+  else {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(data.length, 2);
+  }
+  return Buffer.concat([header, data]);
+}
+
+function attachWsClient(socket, onText) {
+  let buffer = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    for (;;) {
+      if (buffer.length < 2) return;
+      const opcode = buffer[0] & 0x0f;
+      const masked = (buffer[1] & 0x80) !== 0;
+      let len = buffer[1] & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (buffer.length < 4) return;
+        len = buffer.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (buffer.length < 10) return;
+        len = Number(buffer.readBigUInt64BE(2));
+        offset = 10;
+      }
+      let mask = null;
+      if (masked) {
+        if (buffer.length < offset + 4) return;
+        mask = buffer.subarray(offset, offset + 4);
+        offset += 4;
+      }
+      if (buffer.length < offset + len) return;
+      const payload = Buffer.from(buffer.subarray(offset, offset + len));
+      buffer = buffer.subarray(offset + len);
+      if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
+      if (opcode === 0x8) {
+        socket.write(wsFrame(0x8, Buffer.alloc(0)));
+        socket.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        socket.write(wsFrame(0xa, payload));
+        continue;
+      }
+      if (opcode === 0x1) onText(payload.toString("utf8"));
+    }
+  });
+}
+
+async function waitFor(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function makeSelfSignedCert(dir) {
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+  execFileSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath, "-out", certPath,
+    "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+  ], { stdio: "pipe" });
+  return { keyPath, certPath };
+}
+
+async function startHarCdpServer(t, { httpsOptions, pageUrl, discoveryRequests, upgrades, events }) {
+  const sockets = [];
+  let port = 0;
+  const handler = (req, res) => {
+    discoveryRequests.push({ url: req.url, headers: req.headers });
+    if (req.url.includes("/devtools/json/list")) {
+      const scheme = httpsOptions ? "wss" : "ws";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([{
+        type: "page", id: "page-1", url: pageUrl,
+        webSocketDebuggerUrl: `${scheme}://127.0.0.1:${port}/devtools/page/page-1`,
+      }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  };
+  const server = httpsOptions ? https.createServer(httpsOptions, handler) : http.createServer(handler);
+  server.on("upgrade", (req, socket) => {
+    upgrades.push({ url: req.url, headers: req.headers });
+    sockets.push(socket);
+    const key = req.headers["sec-websocket-key"];
+    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    attachWsClient(socket, (text) => {
+      const msg = JSON.parse(text);
+      if (msg.method !== "Network.enable") return;
+      socket.write(wsFrame(0x1, JSON.stringify({ id: msg.id, result: {} })));
+      setTimeout(() => {
+        for (const event of events) socket.write(wsFrame(0x1, JSON.stringify(event)));
+      }, 10);
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  port = server.address().port;
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  return port;
+}
 
 test("runCliTask covers exit codes 0, 1, 2 and DEVICE_BUSY detection", async (t) => {
   const { cliEntry } = await makeFakeCli(t);
@@ -250,33 +404,36 @@ test("callDeviceTool performs real loopback HTTP JSON-RPC with auth headers", as
   );
 });
 
-function makeSuite(taskRef, hooks) {
-  return {
-    id: "demo-suite",
-    name: "Demo Suite",
-    defaultPreset: "curated",
-    presets: { curated: { description: "demo" } },
-    async listTasks() {
-      return taskRef.tasks;
-    },
-    async prepareTask(task, ctx) {
-      hooks.prepare?.push(`${task.id}:${ctx.target.deviceId}`);
-      return { state: { flag: "ready" }, cleanup: hooks.cleanup };
-    },
-    async verifyTask(task, execResult, prepState, ctx) {
-      hooks.verify?.push(task.id);
-      if (hooks.verifyError) throw new Error(hooks.verifyError);
-      assert.equal(prepState.flag, "ready");
-      assert.equal(execResult.exitCode, 0);
-      assert.equal(ctx.target.pluginId, "chrome-cdp");
-      return { passed: true, metricName: "SR", metricValue: 1, reason: "ok" };
-    },
-  };
-}
+test("resolveCoreControl auto-reads caCertPath from app-control.json even with explicit coreUrl", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-core-ctrl-");
+  const caPath = path.join(dataDir, "ca.crt");
+  await fsp.writeFile(caPath, "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
+  await fsp.writeFile(path.join(dataDir, "app-control.json"), JSON.stringify({
+    port: 19443, bindHost: "127.0.0.1", protocol: "https", token: "tok", caCertPath: caPath,
+  }));
+  const fromFile = resolveCoreControl({ dataDir });
+  assert.equal(fromFile.baseUrl, "https://127.0.0.1:19443");
+  assert.equal(fromFile.protocol, "https");
+  assert.equal(fromFile.caCertPath, caPath);
+  const withExplicit = resolveCoreControl({ coreUrl: "https://example.test", dataDir });
+  assert.equal(withExplicit.caCertPath, caPath);
+  assert.equal(withExplicit.source, "arg");
+});
 
-const makeTask = (id, prompt = "SCENARIO:exit0") => ({
-  id, suiteId: "demo-suite", title: `Task ${id}`, track: "official", targetKind: "web", prompt, timeoutSec: 30,
-  expectedOutcome: "pass", hasWriteAction: false, requiresSkydiveRun: true, meta: { site: "shop" },
+test("runCliTask propagates app-control caCertPath as NODE_EXTRA_CA_CERTS to CLI subprocesses", async (t) => {
+  const { cliEntry, dir } = await makeFakeCli(t);
+  const dataDir = path.join(dir, "data");
+  await fsp.mkdir(dataDir, { recursive: true });
+  const caPath = path.join(dataDir, "ca.crt");
+  await fsp.writeFile(caPath, "test-ca");
+  await fsp.writeFile(path.join(dataDir, "app-control.json"), JSON.stringify({
+    port: 19627, bindHost: "127.0.0.1", protocol: "https", token: "tok", caCertPath: caPath,
+  }));
+  const res = await runCliTask({ id: "tls", prompt: "go" }, {
+    target: TARGET, cliEntry, dataDir, coreUrl: "https://127.0.0.1:19627",
+  });
+  assert.equal(res.exitCode, 0);
+  assert.equal(res.stdoutJson.nodeExtraCa, caPath);
 });
 
 test("runSuite runs prepareTask -> verifyTask -> cleanup and always cleans up on error", async (t) => {
@@ -353,78 +510,49 @@ test("runSuite resume skips completed tasks and keeps prior records", async (t) 
   assert.equal(third.records.length, 2);
 });
 
-function wsFrame(opcode, payload) {
-  const data = Buffer.from(payload);
-  let header;
-  if (data.length < 126) {
-    header = Buffer.from([0x80 | opcode, data.length]);
-  } else {
-    header = Buffer.alloc(4);
-    header[0] = 0x80 | opcode;
-    header[1] = 126;
-    header.writeUInt16BE(data.length, 2);
-  }
-  return Buffer.concat([header, data]);
-}
-
-function attachWsClient(socket, onText) {
-  let buffer = Buffer.alloc(0);
-  socket.on("data", (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    for (;;) {
-      if (buffer.length < 2) return;
-      const opcode = buffer[0] & 0x0f;
-      const masked = (buffer[1] & 0x80) !== 0;
-      let len = buffer[1] & 0x7f;
-      let offset = 2;
-      if (len === 126) {
-        if (buffer.length < 4) return;
-        len = buffer.readUInt16BE(2);
-        offset = 4;
-      } else if (len === 127) {
-        if (buffer.length < 10) return;
-        len = Number(buffer.readBigUInt64BE(2));
-        offset = 10;
-      }
-      let mask = null;
-      if (masked) {
-        if (buffer.length < offset + 4) return;
-        mask = buffer.subarray(offset, offset + 4);
-        offset += 4;
-      }
-      if (buffer.length < offset + len) return;
-      const payload = Buffer.from(buffer.subarray(offset, offset + len));
-      buffer = buffer.subarray(offset + len);
-      if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4];
-      if (opcode === 0x8) {
-        socket.write(wsFrame(0x8, Buffer.alloc(0)));
-        socket.end();
-        return;
-      }
-      if (opcode === 0x9) {
-        socket.write(wsFrame(0xa, payload));
-        continue;
-      }
-      if (opcode === 0x1) onText(payload.toString("utf8"));
-    }
+test("runSuite --resume --retry-failed re-runs failed tasks and keeps passed ones", async (t) => {
+  const { cliEntry, dir } = await makeFakeCli(t);
+  const outDir = path.join(dir, "out-retry");
+  const dataDir = path.join(dir, "data-retry");
+  const passMap = new Map([["task-1", true], ["task-2", false]]);
+  const executed = [];
+  const tasks = [makeTask("task-1", "p1"), makeTask("task-2", "p2")];
+  const suite = makeSuite({ tasks }, {
+    verifyTask: (task) => {
+      executed.push(task.id);
+      const passed = passMap.get(task.id) === true;
+      return { passed, metricName: "SR", metricValue: passed ? 1 : 0, reason: passed ? "ok" : "failed" };
+    },
   });
-}
+  const baseOpts = { outDir, dataDir, coreUrl: "http://127.0.0.1:1", cliEntry, targets: { web: TARGET }, quiet: true };
+  const first = await runSuite(suite, baseOpts);
+  assert.equal(first.executed, 2);
+  assert.deepEqual(executed, ["task-1", "task-2"]);
+  assert.equal(first.records.find((r) => r.taskId === "task-2").passed, false);
 
-async function waitFor(predicate, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
+  passMap.set("task-2", true);
+  const skipped = await runSuite(suite, { ...baseOpts, resume: true });
+  assert.equal(skipped.executed, 0);
+  assert.equal(skipped.skipped, 2);
+  assert.deepEqual(executed, ["task-1", "task-2"]);
+  assert.equal(skipped.records.find((r) => r.taskId === "task-2").passed, false);
+
+  const retried = await runSuite(suite, { ...baseOpts, resume: true, retryFailed: true });
+  assert.equal(retried.executed, 1);
+  assert.equal(retried.skipped, 1);
+  assert.deepEqual(executed, ["task-1", "task-2", "task-2"]);
+  assert.equal(retried.records.length, 2);
+  assert.deepEqual(retried.records.map((r) => r.taskId).sort(), ["task-1", "task-2"]);
+  assert.equal(retried.records.find((r) => r.taskId === "task-2").passed, true);
+  const persisted = await loadTaskRecords(outDir);
+  assert.equal(persisted.length, 2);
+  assert.equal(persisted.find((r) => r.taskId === "task-2").passed, true);
+});
 
 test("har-recorder captures long URLs, headers, POST body and 302 redirect into HAR 1.2", async (t) => {
-  const httpRequests = [];
+  const discoveryRequests = [];
   const upgrades = [];
-  const sockets = [];
-  let port = 0;
   const longUrl = `http://127.0.0.1:7780/long?q=${"a".repeat(360)}`;
-  const sendEvent = (socket, payload) => socket.write(wsFrame(0x1, JSON.stringify(payload)));
   const events = [
     { method: "Network.requestWillBeSent", params: { requestId: "r1", type: "Document", request: { url: longUrl, method: "GET", headers: { Accept: "text/html", "X-Trace-Id": "trace-123" } } } },
     { method: "Network.responseReceived", params: { requestId: "r1", type: "Document", response: { url: longUrl, status: 200, statusText: "OK", mimeType: "text/html" } } },
@@ -434,39 +562,11 @@ test("har-recorder captures long URLs, headers, POST body and 302 redirect into 
     { method: "Network.requestWillBeSent", params: { requestId: "r3", type: "Document", redirectResponse: { status: 302, statusText: "Found", url: "http://127.0.0.1:7780/admin/dashboard", mimeType: "text/html" }, request: { url: "http://127.0.0.1:7780/admin/dashboard", method: "GET", headers: { Accept: "text/html" } } } },
     { method: "Network.responseReceived", params: { requestId: "r3", type: "Document", response: { url: "http://127.0.0.1:7780/admin/dashboard", status: 200, statusText: "OK", mimeType: "text/html" } } },
   ];
-
-  const server = http.createServer((req, res) => {
-    httpRequests.push({ url: req.url, headers: req.headers });
-    if (req.url.includes("/devtools/json/list")) {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify([{ type: "page", id: "page-1", url: "http://127.0.0.1:7780/admin", webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/page-1` }]));
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  server.on("upgrade", (req, socket) => {
-    upgrades.push({ url: req.url, headers: req.headers });
-    sockets.push(socket);
-    const key = req.headers["sec-websocket-key"];
-    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    attachWsClient(socket, (text) => {
-      const msg = JSON.parse(text);
-      if (msg.method !== "Network.enable") return;
-      socket.write(wsFrame(0x1, JSON.stringify({ id: msg.id, result: {} })));
-      setTimeout(() => {
-        for (const event of events) sendEvent(socket, event);
-      }, 10);
-    });
-    socket.on("error", () => {});
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  port = server.address().port;
-  t.after(async () => {
-    for (const socket of sockets) socket.destroy();
-    server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
+  const port = await startHarCdpServer(t, {
+    pageUrl: "http://127.0.0.1:7780/admin",
+    discoveryRequests,
+    upgrades,
+    events,
   });
 
   const recorder = await startHarRecording({
@@ -477,10 +577,10 @@ test("har-recorder captures long URLs, headers, POST body and 302 redirect into 
   assert.equal(recorder.target.pluginId, "chrome-cdp");
   assert.equal(recorder.target.deviceId, "dev-1");
   assert.ok(recorder.target.wsUrl.endsWith("/devtools/chrome/dev-1/devtools/page/page-1"));
-  assert.equal(httpRequests.length, 1);
-  assert.ok(httpRequests[0].url.includes("/api/v1/devices/chrome-cdp/dev-1/devtools/json/list"));
-  assert.equal(httpRequests[0].headers.authorization, "Bearer har-token");
-  assert.equal(httpRequests[0].headers["x-anyscreendive-token"], "har-token");
+  assert.equal(discoveryRequests.length, 1);
+  assert.ok(discoveryRequests[0].url.includes("/api/v1/devices/chrome-cdp/dev-1/devtools/json/list"));
+  assert.equal(discoveryRequests[0].headers.authorization, "Bearer har-token");
+  assert.equal(discoveryRequests[0].headers["x-anyscreendive-token"], "har-token");
   assert.equal(upgrades.length, 1);
 
   await waitFor(() => {
@@ -528,4 +628,76 @@ test("har-recorder captures long URLs, headers, POST body and 302 redirect into 
   assert.ok(redirectEntry);
   assert.equal(redirectEntry.response.statusText, "Found");
   assert.ok(har.log.entries.some((entry) => entry.response.status === 200 && entry.request.url === "http://127.0.0.1:7780/admin/dashboard"));
+});
+
+test("har-recorder uses app-control caCertPath for HTTPS discovery and WSS CDP", async (t) => {
+  const dir = await makeTempDir(t, "asd-har-tls-");
+  let cert;
+  try {
+    cert = makeSelfSignedCert(dir);
+  } catch {
+    t.skip("openssl is unavailable; skipping TLS HAR recorder test");
+    return;
+  }
+  const key = await fsp.readFile(cert.keyPath);
+  const certificate = await fsp.readFile(cert.certPath);
+  const dataDir = path.join(dir, "data");
+  await fsp.mkdir(dataDir, { recursive: true });
+  const upgrades = [];
+  const discoveryRequests = [];
+  const events = [
+    {
+      method: "Network.requestWillBeSent",
+      params: { requestId: "r1", type: "Document", request: { url: "https://127.0.0.1/admin", method: "GET", headers: { Accept: "text/html" } } },
+    },
+    {
+      method: "Network.responseReceived",
+      params: { requestId: "r1", type: "Document", response: { url: "https://127.0.0.1/admin", status: 200, statusText: "OK", mimeType: "text/html" } },
+    },
+  ];
+  const port = await startHarCdpServer(t, {
+    httpsOptions: { key, cert: certificate },
+    pageUrl: "https://127.0.0.1/admin",
+    discoveryRequests,
+    upgrades,
+    events,
+  });
+  await fsp.writeFile(path.join(dataDir, "app-control.json"), JSON.stringify({
+    port, bindHost: "127.0.0.1", protocol: "https", token: "core-token", caCertPath: cert.certPath,
+  }));
+
+  const recorder = await startHarRecording({
+    coreUrl: `https://127.0.0.1:${port}`,
+    token: "har-token",
+    target: TARGET,
+    dataDir,
+  });
+  assert.ok(recorder.target.wsUrl.startsWith("wss://"));
+  assert.equal(discoveryRequests.length, 1);
+  assert.equal(discoveryRequests[0].headers.authorization, "Bearer har-token");
+  assert.equal(upgrades.length, 1);
+  await waitFor(() => {
+    const snapshot = recorder.getCapturedRequests();
+    return snapshot.length === 1 && snapshot[0].status === 200;
+  });
+  const snapshot = recorder.getCapturedRequests();
+  assert.equal(snapshot.length, 1);
+  assert.equal(snapshot[0].status, 200);
+  const har = await recorder.stopAndBuildHar();
+  assert.equal(har.log.entries.length, 1);
+});
+
+test("evals/run.mjs exposes and accepts --retry-failed", async () => {
+  const help = await execFileAsync(process.execPath, [path.join(REPO_ROOT, "evals", "run.mjs"), "--help"], {
+    cwd: REPO_ROOT, maxBuffer: 1_000_000,
+  });
+  assert.ok(help.stdout.includes("--retry-failed"));
+  const dry = await execFileAsync(
+    process.execPath,
+    [path.join(REPO_ROOT, "evals", "run.mjs"), "--suite", "appsim", "--preset", "curated", "--dry-run", "--resume", "--retry-failed"],
+    { cwd: REPO_ROOT, maxBuffer: 2_000_000 },
+  );
+  const plan = JSON.parse(dry.stdout);
+  assert.equal(plan.dryRun, true);
+  assert.equal(plan.total, 18);
 });

@@ -165,6 +165,17 @@ EXCLUDED_PREFIXES = ("skydive/upstream/",)
 EXCLUDED_SEGMENTS = {"node_modules", "dist", ".venv", ".venv312", "__pycache__", ".pytest_cache", ".ruff_cache", ".git", "temp_data"}
 HARD_LOC_LIMIT = 1000
 SOFT_LOC_LIMIT = 600
+TEST_RATIO_SOFT_LIMIT = 35.0
+TEST_RATIO_PACKAGES = (
+    ("packages/protocol", ("packages/protocol/",)),
+    ("core", ("core/",)),
+    ("plugins/chrome-cdp", ("plugins/chrome-cdp/",)),
+    ("plugins/usb-android", ("plugins/usb-android/",)),
+    ("plugins/vnc-remote-desktop", ("plugins/vnc-remote-desktop/",)),
+    ("skydive", ("skydive/skydive_ext/", "skydive/tests/")),
+    ("web/workbench", ("web/workbench/",)),
+    ("evals", ("evals/",)),
+)
 
 FORBIDDEN_TEST_FILE_RES = (
     re.compile(r"(^|[-_.])phase\d+", re.IGNORECASE),
@@ -289,6 +300,7 @@ def list_candidates():
 errors = []
 warnings = []
 checked = 0
+ratio_totals = {pkg: {"prod": 0, "test": 0} for pkg, _ in TEST_RATIO_PACKAGES}
 candidates = [p for p in list_candidates() if os.path.isfile(p) and not is_excluded(p)]
 
 for path in candidates:
@@ -302,10 +314,14 @@ for path in candidates:
                 errors.append(f"{path}: Forbidden milestone/regression/misc test filename.")
                 break
 
-    # 2. Source LOC limits (1000 hard, 600 soft)
+    # 2. Source LOC limits (1000 hard, 600 soft) and per-package test/prod LOC ratio
     if path.endswith(SOURCE_EXTS):
         checked += 1
         loc = count_lines(path)
+        for pkg, prefixes in TEST_RATIO_PACKAGES:
+            if path.startswith(prefixes):
+                ratio_totals[pkg]["test" if is_test else "prod"] += loc
+                break
         if loc > HARD_LOC_LIMIT:
             errors.append(f"{path}: {loc} LOC exceeds hard limit of {HARD_LOC_LIMIT}.")
         elif loc > SOFT_LOC_LIMIT:
@@ -376,8 +392,27 @@ for path in candidates:
                     if not is_allowed_sharp:
                         errors.append(f"{path} ({pkg_key}): Disallowed copyleft license '{lic_str}'.")
 
+ratio_summary = []
+for pkg, _ in TEST_RATIO_PACKAGES:
+    prod_loc = ratio_totals[pkg]["prod"]
+    test_loc = ratio_totals[pkg]["test"]
+    if prod_loc <= 0:
+        continue
+    ratio = test_loc / prod_loc * 100.0
+    ratio_summary.append(f"{pkg} {ratio:.1f}% ({test_loc}/{prod_loc})")
+    if ratio > TEST_RATIO_SOFT_LIMIT:
+        warnings.append(
+            f"{pkg}: test/prod LOC ratio {ratio:.1f}% ({test_loc}/{prod_loc}) exceeds soft target of {TEST_RATIO_SOFT_LIMIT:.0f}%"
+        )
+
 for warn in warnings:
     print(f"    WARN: {warn}", file=sys.stderr)
+
+if ratio_summary:
+    print(
+        f"    INFO: test/prod LOC ratios (soft target {TEST_RATIO_SOFT_LIMIT:.0f}%): "
+        + ", ".join(ratio_summary)
+    )
 
 if errors:
     for err in errors:

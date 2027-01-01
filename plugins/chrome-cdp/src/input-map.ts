@@ -29,6 +29,57 @@ const KEY_INFO: Record<string, { code: string; vk: number; text?: string }> = {
   Insert: { code: "Insert", vk: 45 },
 };
 
+const KEY_ALIASES: Record<string, string> = {
+  up: "ArrowUp",
+  arrowup: "ArrowUp",
+  uparrow: "ArrowUp",
+  down: "ArrowDown",
+  arrowdown: "ArrowDown",
+  downarrow: "ArrowDown",
+  left: "ArrowLeft",
+  arrowleft: "ArrowLeft",
+  leftarrow: "ArrowLeft",
+  right: "ArrowRight",
+  arrowright: "ArrowRight",
+  rightarrow: "ArrowRight",
+  tab: "Tab",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pgup: "PageUp",
+  pagedown: "PageDown",
+  pgdn: "PageDown",
+  pagedn: "PageDown",
+  escape: "Escape",
+  esc: "Escape",
+  enter: "Enter",
+  return: "Enter",
+  backspace: "Backspace",
+  bksp: "Backspace",
+  delete: "Delete",
+  del: "Delete",
+  insert: "Insert",
+  ins: "Insert",
+  space: "Space",
+  spacebar: "Space",
+};
+
+export function normalizeKeyName(rawKey: string): string {
+  const raw = String(rawKey ?? "");
+  if (raw === " ") return "Space";
+  const trimmed = raw.trim();
+  if (trimmed.length === 1) return trimmed;
+  const compact = trimmed.toLowerCase().replace(/[\s_-]+/g, "");
+  const alias = KEY_ALIASES[compact];
+  if (alias) return alias;
+  if (/^f([1-9]|1[0-2])$/.test(compact)) return `F${compact.slice(1)}`;
+  return trimmed;
+}
+
+function isKnownKeyName(key: string): boolean {
+  return Boolean(KEY_INFO[key] || /^F([1-9]|1[0-2])$/.test(key) || key.length === 1);
+}
+
 export function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return value < 0 ? 0 : value > 1 ? 1 : value;
@@ -130,29 +181,31 @@ export function resolveLocateQueryCoords(opts: {
 export function modifiersBitmask(modifiers?: readonly InputModifier[]): number {
   let mask = 0;
   if (!modifiers) return mask;
-  for (const mod of modifiers) {
-    if (mod === "alt") mask |= 1;
-    else if (mod === "ctrl") mask |= 2;
-    else if (mod === "meta") mask |= 4;
+  for (const raw of modifiers) {
+    const mod = String(raw).trim().toLowerCase();
+    if (mod === "alt" || mod === "option") mask |= 1;
+    else if (mod === "ctrl" || mod === "control") mask |= 2;
+    else if (mod === "meta" || mod === "cmd" || mod === "command" || mod === "super") mask |= 4;
     else if (mod === "shift") mask |= 8;
   }
   return mask;
 }
 
 function keyMeta(key: string): { key: string; code: string; vk: number; text?: string } {
-  const known = KEY_INFO[key];
-  if (known) return { key: key === "Space" ? " " : key, ...known };
-  if (/^F([1-9]|1[0-2])$/.test(key)) return { key, code: key, vk: 111 + Number(key.slice(1)) };
-  if (key.length === 1) {
-    const ch = key.charCodeAt(0);
-    if (/[a-zA-Z]/.test(key)) {
-      const upper = key.toUpperCase();
-      return { key, code: `Key${upper}`, vk: upper.charCodeAt(0), text: key };
+  const canonical = normalizeKeyName(key);
+  const known = KEY_INFO[canonical];
+  if (known) return { key: canonical === "Space" ? " " : canonical, ...known };
+  if (/^F([1-9]|1[0-2])$/.test(canonical)) return { key: canonical, code: canonical, vk: 111 + Number(canonical.slice(1)) };
+  if (canonical.length === 1) {
+    const ch = canonical.charCodeAt(0);
+    if (/[a-zA-Z]/.test(canonical)) {
+      const upper = canonical.toUpperCase();
+      return { key: canonical, code: `Key${upper}`, vk: upper.charCodeAt(0), text: canonical };
     }
-    if (/[0-9]/.test(key)) return { key, code: `Digit${key}`, vk: ch, text: key };
-    return { key, code: "", vk: ch, text: key };
+    if (/[0-9]/.test(canonical)) return { key: canonical, code: `Digit${canonical}`, vk: ch, text: canonical };
+    return { key: canonical, code: "", vk: ch, text: canonical };
   }
-  return { key, code: key, vk: 0 };
+  return { key: canonical, code: canonical, vk: 0 };
 }
 
 function resolveEditCommands(key: string, modifiers: number): readonly string[] | undefined {
@@ -253,12 +306,13 @@ export function mapDeviceInputToCdp(
         { kind: "cdp", method: "Input.dispatchKeyEvent", params: keyDownUpParams("keyUp", meta, modifiers) },
       ];
     }
-    case "system_key":
+    case "system_key": {
       if (event.key === "back") return [{ kind: "history_back" }];
-      if (event.key === "enter") return mapDeviceInputToCdp({ type: "key", key: "Enter", action: "press" }, w, h);
-      if (event.key === "escape") return mapDeviceInputToCdp({ type: "key", key: "Escape", action: "press" }, w, h);
-      if (event.key === "backspace") return mapDeviceInputToCdp({ type: "key", key: "Backspace", action: "press" }, w, h);
-      return [{ kind: "noop" }];
+      if (event.key === "app_switch") return [{ kind: "noop" }];
+      const key = normalizeKeyName(event.key);
+      if (!isKnownKeyName(key)) return [{ kind: "noop" }];
+      return mapDeviceInputToCdp({ type: "key", key, action: "press" }, w, h);
+    }
     case "clipboard":
       return [{ kind: "clipboard", text: event.text, paste: event.paste !== false }];
     case "resize": {
@@ -275,5 +329,16 @@ export function mapBinaryKeycodeToEvent(keycode: number): DeviceInputEvent | nul
   if (keycode === 67) return { type: "system_key", key: "backspace" };
   if (keycode === 4) return { type: "system_key", key: "back" };
   if (keycode === 111) return { type: "system_key", key: "escape" };
+  if (keycode === 3) return { type: "system_key", key: "home" };
+  if (keycode === 19) return { type: "key", key: "ArrowUp" };
+  if (keycode === 20) return { type: "key", key: "ArrowDown" };
+  if (keycode === 21) return { type: "key", key: "ArrowLeft" };
+  if (keycode === 22) return { type: "key", key: "ArrowRight" };
+  if (keycode === 61) return { type: "key", key: "Tab" };
+  if (keycode === 92) return { type: "key", key: "PageUp" };
+  if (keycode === 93) return { type: "key", key: "PageDown" };
+  if (keycode === 112) return { type: "key", key: "Delete" };
+  if (keycode === 122) return { type: "key", key: "Home" };
+  if (keycode === 123) return { type: "key", key: "End" };
   return null;
 }
