@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import quote
@@ -254,6 +255,13 @@ class RemoteHttpToolkit:
             if not isinstance(payload, dict):
                 payload = {}
             data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            if device is not None and callable(apply_meta := getattr(device, "_apply_meta", None)):
+                gen_val = (
+                    data.get("generation")
+                    if isinstance(data.get("generation"), int) and not isinstance(data.get("generation"), bool)
+                    else payload.get("generation")
+                )
+                apply_meta({**payload, **data}, gen_val)
             if resp.status_code == 504 or payload.get("outcomeUnknown") is True:
                 err_code = str(payload.get("errorCode") or payload.get("error") or "TOOL_TIMEOUT")
                 return ToolResult(
@@ -275,8 +283,17 @@ class RemoteHttpToolkit:
                     if not isinstance(element, dict):
                         continue
                     nx, ny = element.get("nx"), element.get("ny")
-                    if isinstance(nx, (int, float)) and isinstance(ny, (int, float)) and 0 <= nx <= 1 and 0 <= ny <= 1:
-                        element["fx"], element["fy"] = round(nx * screen_w), round(ny * screen_h)
+                    if (
+                        isinstance(nx, (int, float))
+                        and not isinstance(nx, bool)
+                        and isinstance(ny, (int, float))
+                        and not isinstance(ny, bool)
+                        and math.isfinite(nx)
+                        and math.isfinite(ny)
+                    ):
+                        cnx = min(1.0, max(0.0, float(nx)))
+                        cny = min(1.0, max(0.0, float(ny)))
+                        element["fx"], element["fy"] = round(cnx * screen_w), round(cny * screen_h)
                         descriptions.append(f"{element.get('tag', '')} {str(element.get('text', ''))[:60]} @({element['fx']},{element['fy']})")
                 if descriptions:
                     summary = " | ".join([f"Found {len(elements)} visible element(s)", *descriptions])[:400]

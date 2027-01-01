@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseDeviceId, parseGenerationId, parsePluginId, type ToolkitSpec } from "@anyscreendive/protocol";
+import { createHostTools, RunSkydiveCaseParamsSchema, type HostToolsContext } from "../src/pi/host-tools.ts";
+import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
+import { formatSkydiveResultSummary, summarizeToolArgs } from "../src/pi/pure-output-trim.ts";
+import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { recordSkydiveReview, assertWriteRetryAllowed } from "../src/skydive/run-review.ts";
+import { runSkydiveCase } from "../src/skydive/runner.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const pythonPath = path.join(repoRoot, "skydive", ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
@@ -32,7 +38,204 @@ test("Skydive writes the review and reloads the updated run card", { skip: !hasP
     assert.equal(result.outcome, "pass");
     assert.equal((result.card as { status: string }).status, "passed");
     assert.equal(JSON.parse(await readFile(summaryPath, "utf8")).outcome, "pass");
+
+    // Merging a write-action retry or continuation segment latches has_write_action=true onto parent summary.
+    const primaryDir = path.join(runsDir, "run-primary");
+    const retryDir = path.join(runsDir, "run-retry-write");
+    const segDir = path.join(runsDir, "run-seg-write");
+    await mkdir(primaryDir);
+    await mkdir(retryDir);
+    await mkdir(segDir);
+    await writeFile(path.join(primaryDir, "summary.json"), JSON.stringify({
+      run_id: "run-primary", platform: "web", case_name: "Primary", ok: false, outcome: "fail",
+      has_write_action: false, wall_ms: 1000, total_stages: 1,
+      stages: [{ stage_index: 1, goal: "Check page", status: "fail" }],
+    }));
+    await writeFile(path.join(retryDir, "summary.json"), JSON.stringify({
+      run_id: "run-retry-write", platform: "web", case_name: "Retry", ok: true, outcome: "pass",
+      has_write_action: true, wall_ms: 500, total_stages: 1,
+      stages: [{ stage_index: 1, goal: "Check page", status: "pass" }],
+    }));
+    await recordSkydiveReview({
+      runsDir, repoRoot, pythonPath,
+      input: { runId: "run-primary", retryRunId: "run-retry-write", stage_indices: [1] },
+    });
+    assert.equal(JSON.parse(await readFile(path.join(primaryDir, "summary.json"), "utf8")).has_write_action, true);
+    await assert.rejects(assertWriteRetryAllowed(runsDir, "run-primary"));
+
+    const primarySegDir = path.join(runsDir, "run-primary-seg");
+    await mkdir(primarySegDir);
+    await writeFile(path.join(primarySegDir, "summary.json"), JSON.stringify({
+      run_id: "run-primary-seg", platform: "web", case_name: "PrimarySeg", ok: true, outcome: "pass",
+      has_write_action: false, wall_ms: 1000, total_stages: 1,
+      stages: [{ stage_index: 1, goal: "Step 1", status: "pass" }],
+    }));
+    await writeFile(path.join(segDir, "summary.json"), JSON.stringify({
+      run_id: "run-seg-write", platform: "web", case_name: "Seg", ok: true, outcome: "pass",
+      has_write_action: true, wall_ms: 800, total_stages: 1,
+      stages: [{ stage_index: 1, goal: "Step 2", status: "pass" }],
+    }));
+    await recordSkydiveReview({
+      runsDir, repoRoot, pythonPath,
+      input: { runId: "run-primary-seg", segmentRunId: "run-seg-write", segment_label: "Part 2" },
+    });
+    assert.equal(JSON.parse(await readFile(path.join(primarySegDir, "summary.json"), "utf8")).has_write_action, true);
+
+    // runSkydiveCase retry merge preserves write latch, wallSec, inconclusiveCount, and hasVideo.
+    const runnerParent = path.join(runsDir, "run-runner-parent");
+    await mkdir(runnerParent);
+    await writeFile(path.join(runnerParent, "recording.mp4"), Buffer.alloc(1200, 1));
+    await writeFile(path.join(runnerParent, "summary.json"), JSON.stringify({
+      run_id: "run-runner-parent", platform: "web", case_name: "Parent", ok: false, outcome: "inconclusive",
+      has_write_action: false, inconclusive_count: 1, wall_ms: 4200, total_stages: 1,
+      recording_path: "recording.mp4",
+      stages: [{ stage_index: 1, goal: "Verify", status: "impossible" }],
+    }));
+    const childScript = path.join(runsDir, "child.mjs");
+    await writeFile(childScript, [
+      'import { writeFileSync } from "node:fs";',
+      'import path from "node:path";',
+      "const args = process.argv.slice(2);",
+      'const dir = path.join(args[args.indexOf("--runs-dir") + 1], args[args.indexOf("--run-id") + 1]);',
+      'writeFileSync(path.join(dir, "summary.json"), JSON.stringify({ run_id: args[args.indexOf("--run-id") + 1], platform: "web", case_name: "Child", ok: true, outcome: "pass", has_write_action: true, wall_ms: 900, total_stages: 1, stages: [{ stage_index: 1, goal: "Verify", status: "pass" }] }));',
+    ].join("\n"));
+    const mergedRun = await runSkydiveCase({
+      runsDir, repoRoot, pythonPath, runId: "run-runner-child", retryOfRunId: "run-runner-parent", retryStageIndices: [1],
+      prompt: "Retry verify", platform: "web", ospBaseUrl: "http://127.0.0.1:19627",
+      pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("web-1"),
+      llm: { baseUrl: "http://127.0.0.1:19999/v1", model: "fixture" },
+      resolveLaunch: (req) => ({ python: process.execPath, argv: [childScript, "--runs-dir", req.runsDir, "--run-id", req.runId] }),
+    });
+    assert.equal(mergedRun.hasWriteAction, true);
+    assert.equal(mergedRun.hasVideo, true);
+    assert.equal(mergedRun.wallSec, 4.2);
   } finally {
     await rm(runsDir, { recursive: true, force: true });
   }
+});
+
+test("device_control precedence, enum deduplication, non-web back fallback, bridged data, and compact summaries", async () => {
+  const sentInputs: unknown[] = [];
+  let activePlatform = "android";
+  let extraDynamic = ["open_url", "custom_action"];
+  let extensionCalled = "";
+  const webToolkits: ToolkitSpec[] = [{
+    toolkitId: "chrome-cdp",
+    tools: [{ name: "list_tabs", description: "List tabs", params: { type: "object", properties: {} }, timeoutMs: 5000, readOnly: true, idempotent: true }],
+  }];
+  const makeCtx = (): HostToolsContext => ({
+    sessionId: "sess-audit",
+    pluginId: parsePluginId(activePlatform === "web" ? "chrome-cdp" : "usb-android"),
+    deviceId: parseDeviceId("dev-1"),
+    get platform() { return activePlatform; },
+    toolDispatcher: new ToolDispatcher(),
+    askUserState: createAskUserRuntimeState("non_interactive"),
+    getGeneration: () => parseGenerationId(3),
+    port: {
+      pluginId: parsePluginId(activePlatform === "web" ? "chrome-cdp" : "usb-android"),
+      providerKind: "in-process",
+      isLoopback: true,
+      getManifest: async () => ({ ospVersion: "1", pluginId: parsePluginId("usb-android"), name: "Fixture", version: "1.0.0", providerKind: "in-process", features: [] }),
+      listDevices: async () => [],
+      lease: async () => ({ ok: true, leaseId: "l1" }),
+      releaseLease: async () => {},
+      screenshot: async () => ({ ok: true, mimeType: "image/jpeg", width: 10, height: 10, timestampMs: 1, dataBase64: "" }),
+      sendInput: async (_id, events) => { sentInputs.push(events); return { ok: true }; },
+      listTools: async () => (activePlatform === "web" ? webToolkits : []),
+      callTool: async () => ({
+        ok: true,
+        summary: "1 tab",
+        data: { tabs: [{ targetId: "tab-99", active: true }], generation: 7 },
+        error: null,
+        fatal: false,
+      }),
+      openStream: async () => ({ close: async () => {} }),
+      stop: async () => {},
+    },
+    runSkydive: async () => { throw new Error("unused"); },
+    getDefaultSkydiveConfig: () => ({ runsDir: "/tmp", ospBaseUrl: "http://127.0.0.1:1", llm: { baseUrl: "http://127.0.0.1:1", model: "m" } }),
+    recordRunReview: async () => ({
+      ok: true,
+      verdict: "override_pass",
+      outcome: "pass",
+      pi_review: { verdict: "override_pass", summary: "ok", stages: [{ big: "x".repeat(5000) }], retries: [{ r: 1 }] },
+      card: {
+        runId: "r-1", title: "Run 1", status: "passed", outcome: "pass", stagesPassed: 1, totalStages: 1,
+        runDirectoryPath: "/tmp/r-1", hasReportFile: true, stages: [], ticks: [],
+      },
+    }),
+    emitSurface: () => {},
+  });
+
+  const ext = {
+    extraDeviceControlActions: () => extraDynamic,
+    handleDeviceControlAction: async (params: Readonly<Record<string, unknown>>) => {
+      extensionCalled = String(params.action);
+      return { content: [{ type: "text" as const, text: `ext:${extensionCalled}` }], details: { ok: true, fromExt: true } };
+    },
+  };
+
+  // Non-web hides tab actions, deduplicates open_url, runs extension handler first, and falls back back -> system_key.
+  const androidTools = createHostTools(makeCtx(), undefined, ext);
+  const androidCtrl = androidTools.find((t) => t.name === "device_control")!;
+  const androidEnum = ((androidCtrl.parameters as { properties: { action: { enum: string[] } } }).properties.action.enum);
+  assert.equal(new Set(androidEnum).size, androidEnum.length);
+  assert.equal(androidEnum.includes("list_tabs"), false);
+  assert.equal(androidEnum.includes("new_tab"), false);
+
+  const extReply = await androidCtrl.execute("c1", { action: "open_url", url: "https://example.test" });
+  assert.equal(extensionCalled, "open_url");
+  assert.equal(extReply.details.fromExt, true);
+
+  extraDynamic = ["after_rebind_action"];
+  const dynReply = await androidCtrl.execute("c2", { action: "after_rebind_action" });
+  assert.equal(extensionCalled, "after_rebind_action");
+  assert.equal(dynReply.details.fromExt, true);
+
+  const backReply = await androidCtrl.execute("c3", { action: "back" });
+  assert.equal(backReply.details.ok, true);
+  assert.deepEqual(sentInputs[0], [{ type: "system_key", key: "back" }]);
+
+  // Web exposes tab actions and includes response.data JSON inside content[0].text.
+  activePlatform = "web";
+  const webTools = createHostTools(makeCtx(), undefined, ext);
+  const webCtrl = webTools.find((t) => t.name === "device_control")!;
+  const webEnum = ((webCtrl.parameters as { properties: { action: { enum: string[] } } }).properties.action.enum);
+  assert.equal(webEnum.includes("list_tabs"), true);
+  const tabsReply = await webCtrl.execute("c4", { action: "list_tabs" });
+  assert.equal(tabsReply.content[0]?.type, "text");
+  if (tabsReply.content[0]?.type === "text") {
+    assert.ok(tabsReply.content[0].text.includes("tab-99"));
+    assert.ok(tabsReply.content[0].text.includes('"generation":7'));
+  }
+
+  // record_run_review strips card and bulky pi_review arrays from reply.
+  const reviewTool = webTools.find((t) => t.name === "record_run_review")!;
+  const revReply = await reviewTool.execute("c5", { verdict: "override_pass", summary: "checked" });
+  assert.equal("card" in revReply.details, false);
+  const pr = revReply.details.pi_review as Record<string, unknown>;
+  assert.equal("stages" in pr, false);
+  assert.equal("retries" in pr, false);
+
+  // Viewport bounds, summarizeToolArgs(goal), empty forensics omission, and trim order keeping runDirectoryPath.
+  assert.equal(RunSkydiveCaseParamsSchema.safeParse({ prompt: "x", viewport: "100x100" }).success, false);
+  assert.equal(RunSkydiveCaseParamsSchema.safeParse({ prompt: "x", viewport: "1280x720" }).success, true);
+  assert.equal(summarizeToolArgs("run_skydive_case", { goal: "Verify checkout" }), "Verify checkout");
+
+  const emptyTrim = JSON.parse(formatSkydiveResultSummary({
+    ok: true, runId: "r-clean", status: "passed", outcome: "pass", stagesPassed: 1, totalStages: 1,
+    runDirectoryPath: "/tmp/r-clean", failedStages: [], forensics: [],
+  }).split("\n")[1]!);
+  assert.equal("failedStages" in emptyTrim, false);
+  assert.equal("forensics" in emptyTrim, false);
+
+  const bigForensics = JSON.parse(formatSkydiveResultSummary({
+    ok: false, runId: "r-for", status: "failed", outcome: "fail", stagesPassed: 0, totalStages: 1,
+    runDirectoryPath: "/tmp/r-for",
+    forensics: [{ stageIndex: 1, http_errors: ["x".repeat(4500)] }],
+    ledger: [{ key: "id", value: "ORD-9", stageIndex: 1 }],
+  }).split("\n")[1]!);
+  assert.equal(bigForensics.runDirectoryPath, "/tmp/r-for");
+  assert.equal("forensics" in bigForensics, false);
+  assert.deepEqual(bigForensics.ledger, [{ key: "id", value: "ORD-9", stageIndex: 1 }]);
 });

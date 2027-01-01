@@ -18,6 +18,7 @@ import {
   type GenerationId,
   type LlmProviderKind,
   type PluginId,
+  type RunCard,
   type RunOutcome,
   type SkydiveDialect,
   type SkydiveRunStatus,
@@ -672,6 +673,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     Object.assign(card, rewritten);
     const parentId = req.retryOfRunId ?? req.appendToRunId;
     if (parentId && !aborted && await hasNonEmptyFile(path.join(runDir, "summary.json"), 1)) {
+      const hadWrite = card.hasWriteAction;
       const merged = await recordSkydiveReview({
         ...req,
         input: req.retryOfRunId
@@ -680,7 +682,12 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       });
       if (merged.card) {
         Object.assign(card, merged.card);
-        forensics = (await readSummaryMetadata(card.runDirectoryPath)).forensics;
+        const parentMeta = await readSummaryMetadata(card.runDirectoryPath);
+        card.hasWriteAction = hadWrite || parentMeta.hasWriteAction;
+        if (parentMeta.wallSec !== null) card.wallSec = parentMeta.wallSec;
+        card.reportedInconclusiveCount = parentMeta.inconclusiveCount;
+        card.hasVideo = Boolean((merged.card as RunCard).videoURLString);
+        forensics = parentMeta.forensics;
       }
     }
     req.onCardUpdate?.(card);

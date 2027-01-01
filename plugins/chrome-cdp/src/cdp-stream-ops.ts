@@ -101,6 +101,7 @@ export async function captureSessionJpegScreenshot(opts: {
   readonly deviceScaleFactor: number;
   readonly quality: number;
   readonly generation: number;
+  readonly activeTargetId?: string | null;
   readonly currentUrl: string;
   readonly cachedFrame: CachedJpegFrame | null;
   readonly getCachedFrame?: () => CachedJpegFrame | null;
@@ -133,6 +134,7 @@ export async function captureSessionJpegScreenshot(opts: {
     generation: parseGenerationId(opts.generation),
     meta: {
       currentUrl: opts.currentUrl,
+      ...(opts.activeTargetId ? { activeTargetId: opts.activeTargetId } : {}),
       logicalWidth: opts.viewportWidth,
       logicalHeight: opts.viewportHeight,
       deviceScaleFactor: opts.deviceScaleFactor,
@@ -243,6 +245,7 @@ export async function navigateSessionTarget(opts: {
   readonly isCurrentClient: () => boolean;
   readonly getCurrentUrl: () => string;
   readonly getGeneration: () => number;
+  readonly getActiveTargetId?: () => string | null;
   readonly broadcastJson: (ev: Record<string, unknown>) => void;
   readonly applyUrl: (url: string) => void;
 }): Promise<{ url: string; committed: boolean; pendingUrl?: string; error?: string }> {
@@ -253,14 +256,17 @@ export async function navigateSessionTarget(opts: {
     waitCommit: opts.waitCommit,
     signal: opts.signal,
     isCurrentClient: opts.isCurrentClient,
-    onState: (navigationState, extra) =>
+    onState: (navigationState, extra) => {
+      const activeTargetId = opts.getActiveTargetId?.();
       opts.broadcastJson({
         type: "generation",
         generation: opts.getGeneration(),
+        ...(activeTargetId ? { activeTargetId } : {}),
         currentUrl: opts.getCurrentUrl(),
         navigationState,
         ...extra,
-      }),
+      });
+    },
     onCommit: opts.applyUrl,
   });
   return res.committed ? res : { ...res, url: opts.getCurrentUrl() };
@@ -410,6 +416,7 @@ export function createSessionStreamSubscription(opts: {
   readonly getSnapshot: () => {
     readonly backend: "selkies" | "screencast";
     readonly generation: number;
+    readonly activeTargetId?: string | null;
     readonly currentUrl: string;
     readonly streamWidth: number;
     readonly streamHeight: number;
@@ -450,7 +457,12 @@ export function createSessionStreamSubscription(opts: {
       }
       detachAbort();
       const snap = opts.getSnapshot();
-      opts.callbacks.onJsonEvent({ type: "generation", generation: snap.generation, currentUrl: snap.currentUrl });
+      opts.callbacks.onJsonEvent({
+        type: "generation",
+        generation: snap.generation,
+        ...(snap.activeTargetId ? { activeTargetId: snap.activeTargetId } : {}),
+        currentUrl: snap.currentUrl,
+      });
       if (snap.backend === "selkies") {
         resolveReady();
         return;

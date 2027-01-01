@@ -743,6 +743,7 @@ class OspDeviceBackend:
         if not result.ok or not isinstance(result.data, dict):
             return None
         data = result.data
+        self._apply_meta(data, data.get("generation"))
         def entries(key: str) -> list[Any]:
             raw = data.get(key)
             return raw[-20:] if isinstance(raw, list) else []

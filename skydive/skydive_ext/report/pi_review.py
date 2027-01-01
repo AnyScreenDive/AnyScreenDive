@@ -275,7 +275,8 @@ def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_
     if summary:
         meta = _preserve_initial_meta(summary)
         meta.update({"pi_review_verdict": raw_v, "pi_review_outcome": run_out, "pi_review_overall_passed": ov_p, "pi_review_inconclusive_count": inc_cnt, **({"pi_review_summary": sum_txt} if sum_txt else {}), **({"pi_review_root_cause": rc} if rc else {}), **({"merged_retry_run_ids": list(retries)} if retries else {})})
-        summary.update({"ok": ov_p, "passed": ov_p, "outcome": run_out, "inconclusive_count": inc_cnt, "impossible_stages": i_s, "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if eff_st else {})})
+        has_write = bool(summary.get("has_write_action") or summary.get("hasWriteAction") or payload.get("has_write_action"))
+        summary.update({"ok": ov_p, "passed": ov_p, "outcome": run_out, "inconclusive_count": inc_cnt, "impossible_stages": i_s, "has_write_action": has_write, "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if eff_st else {})})
         atomic_write_json(target_dir / "summary.json", summary)
     warnings = _regenerate_artifacts(target_dir, regenerate_report=regenerate_report)
     return {"ok": True, "run_id": str(summary.get("run_id") or target_dir.name), "run_dir": str(target_dir), "verdict": raw_v, "outcome": run_out, "passed": ov_p, "overall_passed": ov_p, "passed_stages": p_s, "failed_stages": f_s, "inconclusive_stages": i_s, "inconclusive_count": inc_cnt, "total_stages": tot_s, "summary": sum_txt, "root_cause": rc, "report_path": str(target_dir / "report.html"), "pi_review": doc, **({"warnings": warnings} if warnings else {})}
@@ -302,7 +303,8 @@ def merge_retry_run(
         eff_rsn = bundle["auto_reason"] or eff_sum
     stages_in = [{"stage_index": si, "original_passed": init_st.get(si) == "pass", "original_outcome": init_st.get(si), "final_passed": rt_ok, "disposition": disp, "reason": eff_rsn, "observed": bundle["auto_observed"] or None, "root_cause": root_cause.strip() or (bf if abort else "") or diag or None, "evidence_frames": bundle["evidence_frames"], "retry_run_id": rt_id, "retry_video_path": bundle["video_path"]} for si in targets]
     retry_rec = {**{k: bundle.get(k) for k in ("passed_stages", "total_stages", "wall_sec", "video_path", "video_duration_ms", "assertions", "actions", "evidence_frames")}, "retry_run_id": rt_id, "stage_indices": targets, "passed": rt_ok, "total_steps": bundle.get("total_steps", len(bundle["actions"])), "fatal_error": bf or None, "diagnosis": diag, "summary": eff_sum, "filmstrip": bundle.get("filmstrip") or []}
-    res = apply_pi_review(p_dir, {"verdict": disp, "summary": eff_sum, "root_cause": root_cause.strip() or diag or None, "model": model.strip() or None, "stages": stages_in, "retries": [retry_rec]}, regenerate_report=regenerate_report)
+    child_has_write = bool(r_sum.get("has_write_action") or r_sum.get("hasWriteAction"))
+    res = apply_pi_review(p_dir, {"verdict": disp, "summary": eff_sum, "root_cause": root_cause.strip() or diag or None, "model": model.strip() or None, "has_write_action": child_has_write, "stages": stages_in, "retries": [retry_rec]}, regenerate_report=regenerate_report)
     atomic_write_json(r_dir / MERGED_INTO_MARKER, {"kind": "retry", "primary_run_id": str(p_sum.get("run_id") or p_dir.name), "primary_run_dir": str(p_dir), "retry_run_id": rt_id, "merged_at_ms": int(time.time() * 1000)})
     return res
 
@@ -433,7 +435,8 @@ def append_segment_run(
         tot_wall = float(meta["initial_wall_ms"]) + sum(float(s.get("wall_ms") or 0.0) for s in updated)
         tot_steps = int(meta["initial_total_steps"]) + sum(int(s.get("total_steps") or 0) for s in updated)
         meta.update({"appended_segment_run_ids": [str(s["segment_run_id"]) for s in updated], "segment_count": 1 + len(updated)})
-        p_sum.update({"ok": eff_p, "passed": eff_p, "outcome": seg_out, "inconclusive_count": i_s, "impossible_stages": i_s, "total_steps": tot_steps, "wall_ms": round(tot_wall, 1), "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if tot_s > 0 else {})})
+        has_write = bool(p_sum.get("has_write_action") or p_sum.get("hasWriteAction") or s_sum.get("has_write_action") or s_sum.get("hasWriteAction"))
+        p_sum.update({"ok": eff_p, "passed": eff_p, "outcome": seg_out, "inconclusive_count": i_s, "impossible_stages": i_s, "has_write_action": has_write, "total_steps": tot_steps, "wall_ms": round(tot_wall, 1), "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if tot_s > 0 else {})})
         merge_segment_evidence_into_summary(p_sum, s_sum, seg_recs, rel_prefix=rp, stage_offset=s_off)
         atomic_write_json(p_dir / "summary.json", p_sum)
     else:

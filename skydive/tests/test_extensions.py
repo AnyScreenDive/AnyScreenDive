@@ -496,6 +496,17 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
+            if self.path.startswith("/api/v1/devices?pluginId=usb-android"):
+                return self._send_json(200, {
+                    "ok": True,
+                    "devices": [{
+                        "id": "mob-1",
+                        "pluginId": "usb-android",
+                        "platform": "android",
+                        "generation": 1,
+                        "capabilities": {"platform": "android", "codecs": ["jpeg"], "inputs": ["touch"], "nativeWidth": 320, "nativeHeight": 240},
+                    }],
+                })
             if self.path.startswith("/api/v1/devices?pluginId=chrome-cdp"):
                 return self._send_json(200, {
                     "ok": True,
@@ -699,6 +710,162 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
         assert rc_custom == 0
         assert fixture_dev.started is True and fixture_dev.stopped is True
         assert released == [True]
+
+        # Part C: Pre-nav deduplication strips matching setup_tools and steps[0].tool_call while preserving reload=True.
+        from skydive_ext.devices.osp_device import OspDeviceBackend
+        from skydive_ext.devices.osp_fixtures import strip_redundant_prenav
+        from skydive_ext.engine.splitter import SplitMeta, SplitPlan, SplitStep
+        from skydive_ext.report.forensics import StageForensicsManager
+        from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
+
+        dup_plan = SplitPlan(
+            meta=SplitMeta(urls={"URL1": "https://app.example.test/dashboard"}),
+            setup_tools=[
+                {"tool": "navigate", "args": {"url": "URL1"}},
+                {"tool": "navigate", "args": {"url": "URL1", "reload": True}},
+            ],
+            steps=[SplitStep(index=1, action="Verify", tool_call={"tool": "open_url", "args": {"url": "URL1"}})],
+        )
+        strip_redundant_prenav(dup_plan, "https://app.example.test/dashboard")
+        assert len(dup_plan.setup_tools) == 1 and dup_plan.setup_tools[0]["args"]["reload"] is True
+        assert dup_plan.steps[0].tool_call is None
+
+        # Part D: Mid-flow --completed-setup-tool navigate skips re-navigation, and non-web skips web pre-nav.
+        tool_order.clear()
+        rc_midflow = run_cli([
+            "run",
+            "--backend", "osp",
+            "--osp-url", base,
+            "--plugin-id", "chrome-cdp",
+            "--device-id", "web-1",
+            "--platform", "web",
+            "--url", "https://app.example.test/dashboard",
+            "--completed-setup-tool", "navigate",
+            "--direct",
+            "--no-audit",
+            "--quiet",
+            "--runs-dir", str(tmp_path / "runs_midflow"),
+            "--run-id", "run_midflow",
+            "--base-url", f"{base}/v1",
+            "--api-key", "sk-test",
+            "--model", "test-vlm",
+            "--goal", "Verify dashboard",
+        ])
+        assert rc_midflow == 0
+        assert "navigate" not in [n for n, _ in tool_order]
+
+        tool_order.clear()
+        rc_nonweb = run_cli([
+            "run",
+            "--backend", "osp",
+            "--osp-url", base,
+            "--plugin-id", "usb-android",
+            "--device-id", "mob-1",
+            "--platform", "android",
+            "--url", "https://app.example.test/deep",
+            "--direct",
+            "--no-audit",
+            "--quiet",
+            "--runs-dir", str(tmp_path / "runs_nonweb"),
+            "--run-id", "run_nonweb",
+            "--base-url", f"{base}/v1",
+            "--api-key", "sk-test",
+            "--model", "test-vlm",
+            "--goal", "Check screen",
+        ])
+        assert rc_nonweb == 0
+        assert "navigate" not in [n for n, _ in tool_order]
+
+        # Part E: RemoteHttpToolkit syncs generation & activeTargetId (including 409) and clamps locate_elements fx/fy,
+        # and forensics supersedes supplements when sampled activeTargetId changes.
+        import asyncio
+        import json as _json
+
+        class _SyncHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                body = _json.dumps({
+                    "toolkits": [{
+                        "toolkitId": "chrome-cdp",
+                        "tools": [
+                            {"name": "page_diagnostics", "description": "diag", "params": {"type": "object"}, "readOnly": True, "idempotent": True},
+                            {"name": "locate_elements", "description": "loc", "params": {"type": "object"}, "readOnly": True, "idempotent": True},
+                            {"name": "switch_tab", "description": "sw", "params": {"type": "object"}, "readOnly": False, "idempotent": True},
+                        ],
+                    }]
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(ln)
+                if self.path.endswith("/switch_tab"):
+                    status, payload = 409, {"ok": False, "error": "STALE", "data": {"generation": 9, "activeTargetId": "tab-9"}}
+                elif self.path.endswith("/locate_elements"):
+                    status, payload = 200, {"ok": True, "summary": "loc", "data": {"generation": 10, "activeTargetId": "tab-10", "elements": [{"tag": "button", "text": "Edge", "nx": 1.25, "ny": -0.1}]}}
+                else:
+                    status, payload = 200, {"ok": True, "summary": "diag", "data": {"status": "idle", "generation": 11, "activeTargetId": "tab-other", "mockSummary": {"totalRules": 1, "totalHits": 2, "rules": [{"name": "m1", "hits": 2, "minHits": 1, "satisfied": True}]}}}
+                body = _json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        sync_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SyncHandler)
+        sync_port = sync_srv.server_address[1]
+        threading.Thread(target=sync_srv.serve_forever, daemon=True).start()
+        try:
+            async def _run_sync_checks() -> None:
+                dev = OspDeviceBackend(base_url=f"http://127.0.0.1:{sync_port}", plugin_id="chrome-cdp", device_id="web-1", platform="web")
+                tk = RemoteHttpToolkit(base_url=f"http://127.0.0.1:{sync_port}", plugin_id="chrome-cdp", device_id="web-1")
+                await tk.fetch_manifest()
+                dev.web_toolkit = tk
+                try:
+                    await tk.call("switch_tab", {}, dev)
+                    assert dev.active_target_generation == 9 and dev.active_target_id == "tab-9"
+                    loc = await tk.call("locate_elements", {"text": "Edge"}, dev, screen_size=(1000, 500))
+                    assert dev.active_target_generation == 10 and dev.active_target_id == "tab-10"
+                    assert loc.data["elements"][0]["fx"] == 1000 and loc.data["elements"][0]["fy"] == 0
+
+                    fm = StageForensicsManager(run_id="r-tid", platform="web", serial=dev.serial)
+                    fm.freeze_stage_boundary(1, dev)
+                    task = fm.start_out_of_band_supplement(1, dev)
+                    assert task is not None
+                    await task
+                    assert fm.get_snapshot(1) is not None and fm.get_snapshot(1).supplement["reason"] == "superseded_by_next_stage"
+
+                    # Pre-freeze refresh populates mock_tracker on real OspDeviceBackend web run.
+                    dev._generation = 11
+                    dev._target_id = "tab-other"
+                    final_sum = await run_session(
+                        device=dev,
+                        plan=SplitPlan(steps=[SplitStep(index=1, action="Finish")]),
+                        cfg=SessionConfig(case_name="MockSync", run_id="run_mock_sync", runs_dir=str(tmp_path / "runs_ms"), save_video=False, enable_audit=False, stream_digest=False),
+                        llm=_FinishLlm(),
+                    )
+                    assert final_sum.meta["web_forensics"]["mock_summary"]["total_hits"] == 2
+                finally:
+                    await tk.close()
+                    await dev.stop()
+
+            class _FinishLlm:
+                async def complete(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                    return {"content": 'done "ok"', "usage": {}}
+
+                async def aclose(self) -> None:
+                    return None
+
+            asyncio.run(_run_sync_checks())
+        finally:
+            sync_srv.shutdown()
+            sync_srv.server_close()
     finally:
         srv.shutdown()
         srv.server_close()

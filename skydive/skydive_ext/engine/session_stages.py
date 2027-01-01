@@ -485,6 +485,7 @@ class SessionStageMixin:
             checkpoints=checkpoints, meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
         )
         if self.cfg.capture_failure_forensics:
+            await _sh._refresh_osp_web_forensics(self.device)
             self.forensics.freeze_stage_boundary(step.index, self.device, run_context=self.run_context, current_url=live_url)
             self.forensics.start_out_of_band_supplement(step.index, self.device)
         return outcome, replan_reason, settled

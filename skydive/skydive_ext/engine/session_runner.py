@@ -443,6 +443,7 @@ class SessionCoordinator(SessionStageMixin):
         await self._emit_progress_hook("forensics_start", verb="reflect", summary="capturing failure forensics")
         self.forensics_captured_stages.add(si)
         if not self.forensics.has_snapshot(si):
+            await _sh._refresh_osp_web_forensics(self.device)
             self.forensics.freeze_stage_boundary(si, self.device, run_context=self.run_context)
             self.forensics.start_out_of_band_supplement(si, self.device)
         data = await self.forensics.promote_stage_forensics(si, self.run_dir)
@@ -698,6 +699,7 @@ class SessionCoordinator(SessionStageMixin):
             self.fatal_error = await self._run_setup_tools(self.plan.setup_tools)
             if self.fatal_error is not None and self.cfg.capture_failure_forensics:
                 await self._emit_progress_hook("forensics_start", verb="reflect", summary="capturing setup forensics")
+                await _sh._refresh_osp_web_forensics(self.device)
                 self.forensics.freeze_stage_boundary(0, self.device, run_context=self.run_context)
                 self.forensics.start_out_of_band_supplement(0, self.device)
                 self.setup_forensics = await self.forensics.promote_stage_forensics(0, self.run_dir)
@@ -783,6 +785,7 @@ class SessionCoordinator(SessionStageMixin):
                 has_fatal_error=self.fatal_error is not None, explicit_ok=(active_done == expected and failed == 0 and impossible == 0),
             )
             run_ok = run_outcome == "pass"
+            await _sh._refresh_osp_web_forensics(self.device)
             meta = {
                 **self.base_run_meta,
                 **({"fatal_error": self.fatal_error} if self.fatal_error else {}),
@@ -790,6 +793,15 @@ class SessionCoordinator(SessionStageMixin):
                 **({"replan_count": self.replan_count} if self.replan_count > 0 else {}),
                 **({"token_usage": token_tracker.to_dict(), "total_tokens": token_tracker.total_tokens} if token_tracker.has_usage else {}),
             }
+            if self.device.platform == "web":
+                from skydive_ext.report.forensics import _freeze_web_state
+
+                web_state = _freeze_web_state(self.device)
+                ms = web_state.get("mock_summary")
+                if any(web_state.get(k) for k in ("cookie_warnings", "console_errors", "http_errors", "failed_requests")) or (
+                    isinstance(ms, dict) and (ms.get("total_rules") or ms.get("total_hits"))
+                ):
+                    meta["web_forensics"] = web_state
             ledger_list = self.active_auditor.ledger.to_list() if hasattr(self.active_auditor, "ledger") else []
             # Stop recording before write_final so recording.mp4 is flushed and linked into digest/report.html.
             await self._finalize_recording()

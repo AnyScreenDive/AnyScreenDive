@@ -99,7 +99,15 @@ export const RunSkydiveCaseParamsSchema = z.object({
   goal: z.string().trim().min(1).optional(),
   useOriginalUserPrompt: z.boolean().optional(),
   url: z.string().trim().min(1).optional(),
-  viewport: z.string().trim().regex(/^\d{2,4}x\d{2,4}$/i).optional(),
+  viewport: z
+    .string()
+    .trim()
+    .regex(/^\d{3,4}x\d{3,4}$/i)
+    .refine((val) => {
+      const [w, h] = val.toLowerCase().split("x").map(Number);
+      return Number.isInteger(w) && Number.isInteger(h) && w >= 320 && w <= 3840 && h >= 240 && h <= 2160;
+    }, "Viewport must be WxH within 320x240 and 3840x2160")
+    .optional(),
   maxWallSec: z.number().optional().describe("Optional wall-clock timeout in seconds (default 600)."),
   maxSteps: z.number().optional().describe("Optional max step count (default 25)."),
   hasWriteAction: z.boolean().optional().describe("True if this task mutates external or device state."),
@@ -161,9 +169,26 @@ export function wrapWithPiDefineTool(runtime: PiRuntime | undefined, def: HostTo
   return runtime.defineTool(def as unknown as Parameters<PiRuntime["defineTool"]>[0]) as unknown as HostToolDefinition;
 }
 
+const BROWSER_TAB_ACTIONS = new Set([
+  "list_tabs",
+  "new_tab",
+  "switch_tab",
+  "close_tab",
+  "forward",
+  "resize_viewport",
+]);
+
+function isWebDeviceContext(ctx: Pick<HostToolsContext, "platform" | "pluginId">): boolean {
+  const platform = ctx.platform.trim().toLowerCase();
+  return platform === "web" || platform === "browser" || ctx.pluginId === "chrome-cdp";
+}
+
 export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, extension?: CorePiExtensionHooks): HostToolDefinition[] {
   const extraActions = extension?.extraDeviceControlActions?.(ctx) ?? [];
-  const actions = ["input", "screenshot", ...Object.keys(BROWSER_ACTIONS), ...extraActions] as [string, ...string[]];
+  const browserKeys = isWebDeviceContext(ctx)
+    ? Object.keys(BROWSER_ACTIONS)
+    : Object.keys(BROWSER_ACTIONS).filter((key) => !BROWSER_TAB_ACTIONS.has(key));
+  const actions = [...new Set(["input", "screenshot", ...browserKeys, ...extraActions])] as [string, ...string[]];
   const runSkydiveTool: HostToolDefinition = {
     name: "run_skydive_case",
     label: "Run Skydive Case",
@@ -260,6 +285,19 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
             stageIndex: entry.stageIndex,
           }))
         : undefined;
+      const failedStages = stages?.filter((stage) =>
+        ["fail", "failed", "error", "impossible", "inconclusive"].includes(stage.outcome ?? stage.status)).slice(0, 8);
+      const forensics = result.forensics?.slice(0, 3).map((item) => ({
+        stageIndex: item.stageIndex,
+        cookie_warnings: item.cookieWarnings?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
+        mock_summary: item.mockSummary ? {
+          total_rules: item.mockSummary.total_rules ?? item.mockSummary.totalRules,
+          total_hits: item.mockSummary.total_hits ?? item.mockSummary.totalHits,
+          unmet_rules: Array.isArray(item.mockSummary.unmet_rules) ? item.mockSummary.unmet_rules.length : undefined,
+        } : undefined,
+        http_errors: item.httpErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
+        console_errors: item.consoleErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
+      }));
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
@@ -275,19 +313,8 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         hasVideo: result.hasVideo,
         error: result.error,
         ...(stages?.length ? { stages } : {}),
-        failedStages: stages?.filter((stage) =>
-          ["fail", "failed", "error", "impossible", "inconclusive"].includes(stage.outcome ?? stage.status)).slice(0, 8),
-        forensics: result.forensics?.slice(0, 3).map((item) => ({
-          stageIndex: item.stageIndex,
-          cookie_warnings: item.cookieWarnings?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
-          mock_summary: item.mockSummary ? {
-            total_rules: item.mockSummary.total_rules ?? item.mockSummary.totalRules,
-            total_hits: item.mockSummary.total_hits ?? item.mockSummary.totalHits,
-            unmet_rules: Array.isArray(item.mockSummary.unmet_rules) ? item.mockSummary.unmet_rules.length : undefined,
-          } : undefined,
-          http_errors: item.httpErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
-          console_errors: item.consoleErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
-        })),
+        ...(failedStages?.length ? { failedStages } : {}),
+        ...(forensics?.length ? { forensics } : {}),
         ...(ledger ? { ledger } : {}),
       });
       return makeTextReply(summary, {
@@ -326,14 +353,30 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         };
       }
       const parsed = DeviceControlParamsSchema.safeParse(params);
+      const dynamicExtraActions = extension?.extraDeviceControlActions?.(ctx) ?? [];
+      if (parsed.success && dynamicExtraActions.includes(parsed.data.action) && extension?.handleDeviceControlAction) {
+        const reply = await extension.handleDeviceControlAction(parsed.data, ctx, signal);
+        if (reply) return reply;
+      }
       if (parsed.success && Object.hasOwn(BROWSER_ACTIONS, parsed.data.action)) {
         const { action, expectedGeneration, ...args } = parsed.data;
         const response = await dispatchDeviceTool(ctx, BROWSER_ACTIONS[action]!, args, signal, expectedGeneration);
-        return makeTextReply(response.summary ?? response.error ?? action, { ...response.data, ...response });
-      }
-      if (parsed.success && extraActions.includes(parsed.data.action) && extension?.handleDeviceControlAction) {
-        const reply = await extension.handleDeviceControlAction(parsed.data, ctx, signal);
-        if (reply) return reply;
+        if (!response.ok && response.error === "UNKNOWN_TOOL" && action === "back") {
+          const expectedGen =
+            expectedGeneration !== undefined
+              ? (Math.trunc(expectedGeneration) as GenerationId)
+              : ctx.getGeneration?.();
+          const resp = await ctx.port.sendInput(ctx.deviceId, [{ type: "system_key", key: "back" }], expectedGen, { signal });
+          return makeTextReply(JSON.stringify(resp), { ...resp });
+        }
+        const formatted = formatBridgedToolResultContent(response, {
+          toolkitId: ctx.pluginId,
+          toolName: action,
+          readOnly: action === "list_tabs",
+          idempotent: action !== "new_tab" && action !== "close_tab",
+          timeoutMs: OSP_TIMEOUTS_MS.TOOL_DEFAULT,
+        });
+        return { content: formatted.content, details: { ...(response.data ?? {}), ...formatted.details } };
       }
       if (!parsed.success || parsed.data.action !== "input" || !parsed.data.events?.length) {
         const message = !parsed.success

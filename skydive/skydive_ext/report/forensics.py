@@ -188,8 +188,13 @@ class StageForensicsManager:
                 cur_tid = str(getattr(device, "active_target_id", "") or "")
                 cur_gen = int(getattr(device, "active_target_generation", 0) or 0)
                 sampled_gen = data.get("generation") if isinstance(data, Mapping) else None
-                if self.stage_mutation_seq != seq_before or cur_tid != tid_before or cur_gen != tgen_before or (
-                    tgen_before > 0 and isinstance(sampled_gen, int) and sampled_gen != tgen_before
+                sampled_tid = str(data.get("activeTargetId") or "").strip() if isinstance(data, Mapping) else ""
+                if (
+                    self.stage_mutation_seq != seq_before
+                    or cur_tid != tid_before
+                    or cur_gen != tgen_before
+                    or (tgen_before > 0 and isinstance(sampled_gen, int) and sampled_gen != tgen_before)
+                    or (tid_before and sampled_tid and sampled_tid != tid_before)
                 ):
                     snap.supplement = _superseded()
                     return

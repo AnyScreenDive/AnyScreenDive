@@ -145,7 +145,9 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
       onWriteActionLatched: () => deviceOps.invalidateWriteGen(controller.pluginId, controller.deviceId),
       diagnoseDevice: async (binding, input, signal) => {
         const result = await deviceOps.diagnoseDevice({ ...input, pluginId: binding.pluginId, deviceId: binding.deviceId, signal });
-        return { ...result, ...result.diagnostics, ok: result.ok };
+        const diag = result.diagnostics ?? {};
+        const pageStatus = diag.status;
+        return { ...result, ...diag, status: result.status, ...(pageStatus !== undefined ? { pageStatus } : {}), ok: result.ok };
       },
       recordRunReview: (input, signal) => recordSkydiveReview({
         runsDir: deps.paths.runsDir, repoRoot: deps.repoRoot, skydiveDir: deps.skydiveDir, baseEnv: deps.hostEnv,

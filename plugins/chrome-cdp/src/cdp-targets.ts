@@ -106,15 +106,31 @@ export async function handleFetchRequestPaused(opts: {
     }).catch(() => {});
   };
 
-  if (origin && requestedMethod && opts.network.matchesMockPreflight(url, requestedMethod)) {
+  const explicitOptions = method === "OPTIONS" && opts.network.hasExplicitMock(url, "OPTIONS", postData);
+  const preflightRule =
+    !explicitOptions && origin && requestedMethod ? opts.network.matchMockPreflight(url, requestedMethod) : null;
+  if (preflightRule && origin && requestedMethod) {
+    if (preflightRule.response.delayMs > 0) await abortableDelay(preflightRule.response.delayMs, opts.signal);
     if (!opts.isCurrentClient()) return;
-    await fulfill(204, [
-      { name: "access-control-allow-origin", value: origin },
-      { name: "access-control-allow-credentials", value: "true" },
-      { name: "access-control-allow-methods", value: requestedMethod },
-      { name: "access-control-allow-headers", value: findHeader(requestHeaders, "access-control-request-headers") ?? "*" },
-      { name: "vary", value: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers" },
+    if (preflightRule.response.abort) {
+      opts.network.networkLog.record({ url, method, status: 0, resourceType, mocked: true, tsMs: Date.now() });
+      await opts.client.Fetch.failRequest({ requestId, errorReason: "Aborted" }).catch(() => {});
+      return;
+    }
+    const headers = new Map<string, { name: string; value: string }>([
+      ["access-control-allow-origin", { name: "access-control-allow-origin", value: origin }],
+      ["access-control-allow-credentials", { name: "access-control-allow-credentials", value: "true" }],
+      ["access-control-allow-methods", { name: "access-control-allow-methods", value: requestedMethod }],
+      ["access-control-allow-headers", { name: "access-control-allow-headers", value: findHeader(requestHeaders, "access-control-request-headers") ?? "*" }],
+      ["vary", { name: "vary", value: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers" }],
     ]);
+    for (const [name, value] of Object.entries(preflightRule.response.headers)) {
+      const lower = name.toLowerCase();
+      if (lower.startsWith("access-control-allow-") || lower === "vary") {
+        headers.set(lower, { name, value });
+      }
+    }
+    await fulfill(204, [...headers.values()]);
     return;
   }
 
@@ -351,8 +367,10 @@ export async function runCdpLocateElements(opts: {
   const raw = Array.isArray(res.result?.value) ? (res.result.value as LocatedElement[]) : [];
   const vw = Math.max(1, opts.viewportWidth);
   const vh = Math.max(1, opts.viewportHeight);
-  const fxScale = opts.frameWidth / vw;
-  const fyScale = opts.frameHeight / vh;
+  const targetW = opts.screenSize && opts.screenSize.width > 0 ? opts.screenSize.width : opts.frameWidth;
+  const targetH = opts.screenSize && opts.screenSize.height > 0 ? opts.screenSize.height : opts.frameHeight;
+  const fxScale = targetW / vw;
+  const fyScale = targetH / vh;
   return raw.map((el) => ({
     ...el,
     nx: Number((el.cx / vw).toFixed(4)),

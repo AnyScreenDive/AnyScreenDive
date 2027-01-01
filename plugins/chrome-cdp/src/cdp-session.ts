@@ -19,6 +19,7 @@ import {
   pickInitialPageTarget,
   probePopupVisible,
   runCdpCaptureScreenshot,
+  stopPageLoadingSafe,
   upsertTab,
   type ChromeTabInfo,
 } from "./cdp-targets.ts";
@@ -379,7 +380,7 @@ export class ChromeCdpSession {
       if (list) this.tabs = list;
       if (targetUrl) this.applyUrl(targetUrl);
       if (isSwitch) {
-        this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl, navigationState: "idle" });
+        this.broadcastJson({ type: "generation", generation: this.generation, activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, navigationState: "idle" });
         this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
         if (this.subscribers.size > 0) await this.startScreencast().catch(() => {});
       }
@@ -493,9 +494,8 @@ export class ChromeCdpSession {
     if (!clean || clean.startsWith("chrome-error://") || this.currentUrl === clean) return;
     this.currentUrl = clean;
     this.cachedFrame = null;
-    if (clean === "about:blank") this.network.clearAll();
-    else this.onUrlChanged(clean);
-    this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl, navigationState: "idle" });
+    if (clean !== "about:blank") this.onUrlChanged(clean);
+    this.broadcastJson({ type: "generation", generation: this.generation, activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, navigationState: "idle" });
   }
 
   private resolveNavWaiters(url: string): void {
@@ -540,6 +540,7 @@ export class ChromeCdpSession {
       getSnapshot: () => ({
         backend: this.backend,
         generation: this.generation,
+        activeTargetId: this.activeTargetId,
         currentUrl: this.currentUrl,
         streamWidth: this.streamWidth,
         streamHeight: this.streamHeight,
@@ -633,7 +634,7 @@ export class ChromeCdpSession {
       this.cachedFrame = null;
       const wasRunning = this.state.phase === "attached" && this.state.screencast === "running";
       if (wasRunning) await this.stopScreencast();
-      this.broadcastJson({ type: "generation", generation: this.generation, currentUrl: this.currentUrl, navigationState: "idle" });
+      this.broadcastJson({ type: "generation", generation: this.generation, activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, navigationState: "idle" });
       if (this.backend === "selkies") {
         if (this.selkiesPump.isRunning) {
           this.broadcastBinary(encodeSessionPacket(this.frameWidth, this.frameHeight, true));
@@ -705,6 +706,7 @@ export class ChromeCdpSession {
       deviceScaleFactor: this.deviceScaleFactor,
       quality: this.quality,
       generation: snapGen,
+      activeTargetId: attached.targetId,
       currentUrl: snapUrl,
       cachedFrame: this.cachedFrame,
       getCachedFrame: () => this.cachedFrame,
@@ -765,6 +767,7 @@ export class ChromeCdpSession {
       isCurrentClient: () => this.isCurrentClient(attached.client),
       getCurrentUrl: () => this.currentUrl,
       getGeneration: () => this.generation,
+      getActiveTargetId: () => this.activeTargetId,
       broadcastJson: (ev) => this.broadcastJson(ev),
       applyUrl: (url) => this.applyUrl(url),
     });
@@ -813,9 +816,11 @@ export class ChromeCdpSession {
       const entry = entries[currentIndex + offset];
       if (!entry) return { ...this.tabState(), committed: false };
       signal?.throwIfAborted();
+      this.cachedFrame = null;
       const commit = this.waitForNavCommit(this.generation, 8_000, signal);
       await withCdpTimeout(attached.client.Page.navigateToHistoryEntry({ entryId: entry.id }), 3_000, "Page.navigateToHistoryEntry");
       const committed = (await commit) !== null;
+      if (!committed) await stopPageLoadingSafe(attached.client);
       return { ...this.tabState(), committed };
     }, { throwOnTimeout: true });
   }
@@ -825,7 +830,9 @@ export class ChromeCdpSession {
     return this.lifecycleQueue.add(async () => {
       const attached = this.getAttached();
       if (!attached) throw new Error("CDP client unavailable");
-      await this.attachToTarget(this.cdpPort, attached.targetId, this.currentUrl, true, attached.process);
+      const list = await listDebuggableTabs(this.cdpPort, null);
+      const liveTab = list?.find((t) => t.targetId === attached.targetId);
+      await this.attachToTarget(this.cdpPort, attached.targetId, liveTab?.url ?? this.currentUrl, true, attached.process);
       return this.tabState();
     }, { throwOnTimeout: true });
   }

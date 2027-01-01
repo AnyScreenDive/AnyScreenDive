@@ -106,6 +106,117 @@ describe("chrome-cdp live headless integration", async () => {
     assert.equal(summary.rules.find((rule) => rule.name === "sequence")?.hits, 2);
   });
 
+  it("keeps logs across new_tab, includes activeTargetId, handles explicit OPTIONS, and clamps locate screenSize", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-audit-"));
+    cleanup.defer(() => fs.rm(dataDir, { recursive: true, force: true }));
+    const listen = async (server: http.Server) => {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      cleanup.defer(() => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    };
+    const apiUrl = await listen(http.createServer((_req, res) => {
+      res.writeHead(404).end();
+    }));
+    const { resolve: resolveCors, promise: corsResult } = Promise.withResolvers<{ status: number; text: string }>();
+    const appUrl = await listen(http.createServer(async (req, res) => {
+      if (req.url === "/result") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        resolveCors(JSON.parse(body));
+        res.writeHead(204).end();
+        return;
+      }
+      res.setHeader("Content-Type", "text/html");
+      if (req.url === "/locate") {
+        res.end(`<button style="position:fixed;left:400px;top:300px;width:100px;height:40px">AuditBtn</button>`);
+        return;
+      }
+      res.end(`<script>
+        fetch(${JSON.stringify(`${apiUrl}/opt`)}, {
+          method: "POST",
+          headers: { "X-Custom": "1" },
+          credentials: "include",
+        }).then(async (r) => ({ status: r.status, text: await r.text() }))
+          .catch((e) => ({ status: -1, text: String(e) }))
+          .then((out) => fetch("/result", { method: "POST", body: JSON.stringify(out) }));
+      </script>`);
+    }));
+    const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: console });
+    cleanup.defer(() => plugin.stop());
+    const device = await plugin.createDevice!({ name: "Audit fixes", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const jsonEvents: Array<Record<string, unknown>> = [];
+    const stream = await plugin.openStream(device.id, {
+      sendBinary() {},
+      sendJson(ev) { jsonEvents.push(ev); },
+      close() {},
+    });
+    cleanup.defer(() => stream.close());
+
+    // Explicit OPTIONS rule overrides synthetic 204 preflight.
+    await plugin.callTool(device.id, "chrome-cdp", "set_http_mock", {
+      args: {
+        rules: [
+          { name: "opt_explicit", match: { url: `${apiUrl}/opt`, method: "OPTIONS" }, response: {
+            status: 204,
+            headers: {
+              "Access-Control-Allow-Origin": appUrl,
+              "Access-Control-Allow-Credentials": "true",
+              "Access-Control-Allow-Methods": "POST",
+              "Access-Control-Allow-Headers": "X-Custom",
+            },
+          } },
+          { name: "opt_post", match: { url: `${apiUrl}/opt`, method: "POST" }, response: { text: "explicit-ok" } },
+        ],
+      },
+    });
+    const nav1 = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: appUrl } });
+    assert.equal(nav1.ok, true, nav1.summary);
+    assert.deepEqual(await corsResult, { status: 200, text: "explicit-ok" });
+    const diagBefore = await plugin.callTool(device.id, "chrome-cdp", "page_diagnostics", { args: {} });
+    const mockSummary = diagBefore.data?.mockSummary as { rules: Array<{ name: string; hits: number }> } | undefined;
+    const mockRulesBefore = mockSummary?.rules ?? [];
+    assert.equal(mockRulesBefore.find((r) => r.name === "opt_explicit")?.hits, 1);
+    assert.equal(mockRulesBefore.find((r) => r.name === "opt_post")?.hits, 1);
+
+    const shot = await plugin.screenshot(device.id);
+    assert.equal(shot.meta?.activeTargetId, diagBefore.data?.activeTargetId);
+    assert.ok(jsonEvents.some((ev) => ev.type === "generation" && ev.activeTargetId === diagBefore.data?.activeTargetId));
+
+    // Opening a new tab through about:blank must NOT wipe session network log or mock counts.
+    const countBefore = Number((await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: {} })).data?.count ?? 0);
+    assert.ok(countBefore >= 1);
+    const tab = await plugin.callTool(device.id, "chrome-cdp", "new_tab", { args: { url: `${appUrl}/locate` } });
+    assert.equal(tab.ok, true, tab.summary);
+    assert.ok(jsonEvents.some((ev) => ev.type === "generation" && ev.activeTargetId === tab.data?.targetId));
+    const countAfter = Number((await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: {} })).data?.count ?? 0);
+    assert.ok(countAfter >= countBefore, `Expected logs preserved across new_tab (${countBefore} -> ${countAfter})`);
+
+    // resize_viewport enforces aligned 320..3840 x 240..2160 bounds.
+    const badResize = await plugin.callTool(device.id, "chrome-cdp", "resize_viewport", { args: { width: 100, height: 100 } });
+    assert.equal(badResize.ok, false);
+
+    // locate_elements computes fx/fy using explicit screenSize rather than frameWidth/frameHeight.
+    const located = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", {
+      args: { text: "AuditBtn" },
+      screenSize: { width: 1600, height: 1200 },
+    });
+    assert.equal(located.ok, true);
+    const elements = (located.data?.elements as Array<{ fx: number; fy: number }> | undefined) ?? [];
+    const el = elements[0]!;
+    assert.equal(el.fx, 900);
+    assert.equal(el.fy, 640);
+
+    // reconnect resolves live tab URL from CDP list.
+    const reconnected = await plugin.callTool(device.id, "chrome-cdp", "reconnect", { args: {} });
+    assert.equal(reconnected.ok, true);
+    assert.equal(reconnected.data?.activeTargetId, tab.data?.targetId);
+    assert.equal(reconnected.data?.currentUrl, `${appUrl}/locate`);
+  });
+
   it("streams the whole Chrome viewport from the first JPEG", { skip: !hasBrowser, timeout: 25_000 }, async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-viewport-"));
     const server = http.createServer((_, res) => {

@@ -92,6 +92,15 @@ class _RecoveryState:
         return " | ".join(parts) if parts else (latest_error or "recovery_exhausted")
 
 
+async def _refresh_osp_web_forensics(device: Any, timeout_s: float = 0.8) -> None:
+    """Refresh live OSP web diagnostics before freezing forensics so mock hits and errors are captured."""
+    from skydive_ext.devices.osp_device import OspDeviceBackend
+
+    if isinstance(device, OspDeviceBackend) and device.platform == "web" and device.web_toolkit is not None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(device.diagnose_page_health(timeout=timeout_s), timeout=timeout_s)
+
+
 def _default_session_target_package() -> str:
     from skydive_ext.extensions import get_active_extension
 

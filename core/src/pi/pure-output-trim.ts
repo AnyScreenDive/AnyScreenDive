@@ -391,7 +391,10 @@ export function summarizeToolArgs(toolName: string, args: unknown): string {
   const rec = asRec(args);
   if (!rec) return "";
   if (toolName === "bash" && typeof rec.command === "string") return capText(rec.command, 120);
-  if (toolName === "run_skydive_case" && typeof rec.prompt === "string") return capText(rec.prompt, 120);
+  if (toolName === "run_skydive_case") {
+    const goalText = rec.goal ?? rec.prompt;
+    if (typeof goalText === "string") return capText(goalText, 120);
+  }
   if (typeof rec.url === "string") return capText(rec.url, 120);
   if (typeof rec.path === "string") return capText(rec.path, 120);
   if (typeof rec.action === "string") return capText(rec.action, 80);
@@ -429,7 +432,13 @@ export function formatSkydiveResultSummary(
         };
       })
     : undefined;
-  const boundedPayload = cappedLedger ? { ...payload, ledger: cappedLedger } : payload;
+  const boundedPayload: Record<string, unknown> = cappedLedger ? { ...payload, ledger: cappedLedger } : { ...payload };
+  if (Array.isArray(boundedPayload.failedStages) && boundedPayload.failedStages.length === 0) {
+    delete boundedPayload.failedStages;
+  }
+  if (Array.isArray(boundedPayload.forensics) && boundedPayload.forensics.length === 0) {
+    delete boundedPayload.forensics;
+  }
   const compact = render(boundedPayload);
   if (Buffer.byteLength(compact, "utf8") <= maxBytes) return compact;
 
@@ -460,11 +469,11 @@ export function formatSkydiveResultSummary(
     ...(boundedPayload.errorCode ? { errorCode: boundedPayload.errorCode } : {}),
     ...(typeof boundedPayload.error === "string" ? { error: cap(boundedPayload.error, 400, "error") } : {}),
     ...(workingStages?.length ? { stages: workingStages } : {}),
-    ...(Array.isArray(boundedPayload.failedStages) ? { failedStages: boundedPayload.failedStages.map((raw) => {
+    ...(Array.isArray(boundedPayload.failedStages) && boundedPayload.failedStages.length > 0 ? { failedStages: boundedPayload.failedStages.map((raw) => {
       const stage = asRec(raw);
       return { stageIndex: stage?.stageIndex, outcome: stage?.outcome, name: cap(stage?.name, 60, "stage.name") };
     }) } : {}),
-    ...(Array.isArray(boundedPayload.forensics) ? { forensics: boundedPayload.forensics } : {}),
+    ...(Array.isArray(boundedPayload.forensics) && boundedPayload.forensics.length > 0 ? { forensics: boundedPayload.forensics } : {}),
     ...(cappedLedger?.length ? { ledger: cappedLedger } : {}),
   };
 
@@ -517,7 +526,8 @@ export function formatSkydiveResultSummary(
     else if (typeof payload.error === "string") body.error = cap(payload.error, limit, "error");
     out = render(body);
   }
-  for (const key of ["stages", ...(body.forensics ? ["ledger", "runDirectoryPath"] : [])]) {
+  const hadForensics = Boolean(body.forensics);
+  for (const key of ["stages", "forensics", "failedStages", ...(hadForensics ? ["ledger"] : [])]) {
     if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
     delete body[key];
     out = render(body);

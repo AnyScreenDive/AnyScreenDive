@@ -123,9 +123,17 @@ export function createDeviceHostTools(ctx: HostToolsContext, extension?: CorePiE
           ...rest, stage_index: stageIndex, final_passed: finalPassed, disposition: disposition ?? verdict,
         })),
       }, signal);
-      const card = RunCardSchema.safeParse(result.card);
+      const { card: rawCard, pi_review: rawPiReview, ...rest } = result;
+      const card = RunCardSchema.safeParse(rawCard);
       if (card.success) ctx.onRunCard?.(callId, card.data);
-      return reply(result);
+      const compactReview =
+        rawPiReview && typeof rawPiReview === "object" && !Array.isArray(rawPiReview)
+          ? (() => {
+              const { stages: _stages, retries: _retries, ...summaryFields } = rawPiReview as Record<string, unknown>;
+              return summaryFields;
+            })()
+          : undefined;
+      return reply({ ...rest, ...(compactReview ? { pi_review: compactReview } : {}) });
     },
   }];
 }

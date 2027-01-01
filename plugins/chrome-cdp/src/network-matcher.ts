@@ -234,7 +234,7 @@ function bodyMatches(expected: HttpMockRule["match"]["body"], postData: string):
 
 export function matchHttpMock(
   rules: readonly HttpMockRule[],
-  req: { url: string; method: string; postData?: string; preflight?: boolean },
+  req: { url: string; method: string; postData?: string; preflight?: boolean; requireExplicitMethod?: boolean },
 ): HttpMockRule | null {
   const rm = (req.method || "GET").trim().toUpperCase();
   let searchParams: URLSearchParams;
@@ -246,7 +246,7 @@ export function matchHttpMock(
   let best: { rule: HttpMockRule; score: readonly [number, number, number, number] } | null = null;
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i]!;
-    if (rule.match.method && rule.match.method !== rm) continue;
+    if (req.requireExplicitMethod ? rule.match.method !== rm : (rule.match.method && rule.match.method !== rm)) continue;
     if (!urlMatchesPattern(req.url, rule.match.url)) continue;
     const queryEntries = Object.entries(rule.match.query);
     if (!queryEntries.every(([k, v]) => searchParams.getAll(k).includes(v))) continue;

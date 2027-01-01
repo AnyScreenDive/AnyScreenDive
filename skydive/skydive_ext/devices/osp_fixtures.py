@@ -287,8 +287,8 @@ async def apply_osp_web_fixtures(
     executed: list[str] = []
     if viewport:
         width, sep, height = viewport.lower().strip().partition("x")
-        if not sep or not width.isdecimal() or not height.isdecimal() or not (64 <= int(width) <= 7680 and 64 <= int(height) <= 4320):
-            raise ValueError("Viewport must be WxH within 64x64 and 7680x4320")
+        if not sep or not width.isdecimal() or not height.isdecimal() or not (320 <= int(width) <= 3840 and 240 <= int(height) <= 2160):
+            raise ValueError("Viewport must be WxH within 320x240 and 3840x2160")
         await _call_required_fixture_tool(toolkit, "resize_viewport", {"width": int(width), "height": int(height)}, device)
         executed.append("resize_viewport")
         if callable(capture := getattr(device, "capture_screen_frame", None)):
@@ -341,6 +341,32 @@ async def apply_osp_web_fixtures(
     )
 
 
+def strip_redundant_prenav(plan: Any, pre_navigated_url: str) -> None:
+    """Drop matching initial non-reload navigate/open_url calls after pre-navigation."""
+    if not pre_navigated_url:
+        return
+    meta_urls = getattr(getattr(plan, "meta", None), "urls", None) or {}
+
+    def _is_redundant(call: Any) -> bool:
+        if not isinstance(call, dict):
+            return False
+        t_low = str(call.get("tool") or "").strip().lower()
+        if t_low not in ("navigate", "open_url"):
+            return False
+        t_args = call.get("args") if isinstance(call.get("args"), dict) else {}
+        if t_args.get("reload") is True:
+            return False
+        raw_u = str(t_args.get("url") or "").strip()
+        resolved_u = meta_urls.get(raw_u, raw_u) or pre_navigated_url
+        return resolved_u == pre_navigated_url
+
+    if getattr(plan, "setup_tools", None):
+        plan.setup_tools = [item for item in plan.setup_tools if not _is_redundant(item)]
+    steps = getattr(plan, "steps", None)
+    if steps and _is_redundant(getattr(steps[0], "tool_call", None)):
+        steps[0].tool_call = None
+
+
 __all__ = [
     "AppliedOspWebFixtures",
     "apply_osp_web_fixtures",
@@ -348,4 +374,5 @@ __all__ = [
     "load_http_mock_fixtures",
     "parse_header_fixtures",
     "resolve_fixture_source",
+    "strip_redundant_prenav",
 ]

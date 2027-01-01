@@ -51,8 +51,8 @@ const SwitchTabArgs = z.object({
 });
 const NewTabArgs = NavigateArgs.pick({ url: true }).partial();
 const ResizeViewportArgs = z.object({
-  width: z.number().int().min(64).max(7680),
-  height: z.number().int().min(64).max(4320),
+  width: z.number().int().min(320).max(3840),
+  height: z.number().int().min(240).max(2160),
 });
 
 function compactSummary(prefix: string, entries: readonly string[]): string {

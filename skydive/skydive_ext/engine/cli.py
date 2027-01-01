@@ -347,14 +347,17 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
         if isinstance(device, OspDeviceBackend):
             device.web_toolkit = toolkit
+        completed_setup = {t.strip().lower() for t in (getattr(args, "completed_setup_tool", None) or ()) if t.strip()}
+        is_mid_flow = bool(args.retry_stage or args.retry_of_run_id or ({"navigate", "open_url"} & completed_setup))
+        eff_nav_url = "" if is_mid_flow else target_url
         cur_device_url = str(getattr(device, "current_url", "") or "").strip()
         goal_mentions_url = bool(target_url and (target_url in goal or "URL1" in goal))
-        if args.direct and target_url and not has_web_fixtures and cur_device_url == target_url:
-            pre_navigated_url = target_url
+        if device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url == eff_nav_url:
+            pre_navigated_url = eff_nav_url
         need_direct_prenav = bool(
-            args.direct and target_url and not has_web_fixtures and cur_device_url != target_url and not goal_mentions_url
+            device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url != eff_nav_url and not goal_mentions_url
         )
-        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or need_direct_prenav or (target_url and not args.direct)):
+        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or (device.platform == "web" and (need_direct_prenav or (eff_nav_url and not args.direct)))):
             from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
             from skydive_ext.report.schema import RunSummary
 
@@ -367,7 +370,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     headers_file=eff_headers_file,
                     headers=eff_headers,
                     http_mock_files=eff_http_mocks,
-                    navigate_url=target_url,
+                    navigate_url=eff_nav_url,
                     viewport=args.viewport,
                 )
             except (RuntimeError, OSError, ValueError, httpx.HTTPError) as exc:
@@ -473,17 +476,10 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print("Error: retry stage indices do not match the generated plan", file=sys.stderr)
                 return 2
             plan.steps = selected
-        if pre_navigated_url and plan.setup_tools:
-            # Avoid reloading the page if splitter emitted an initial `navigate` to the exact pre-navigated URL.
-            rem_setup: list[dict[str, Any]] = []
-            for st_item in plan.setup_tools:
-                t_low = str(st_item.get("tool") or "").strip().lower()
-                raw_u = str((st_item.get("args") or {}).get("url") or "").strip()
-                resolved_u = plan.meta.urls.get(raw_u, raw_u) or pre_navigated_url
-                if t_low in ("navigate", "open_url") and resolved_u == pre_navigated_url:
-                    continue
-                rem_setup.append(st_item)
-            plan.setup_tools = rem_setup
+        if pre_navigated_url:
+            from skydive_ext.devices.osp_fixtures import strip_redundant_prenav
+
+            strip_redundant_prenav(plan, pre_navigated_url)
         cfg = SessionConfig(
             case_name=case_name,
             target_package=args.package or "",
