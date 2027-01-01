@@ -1,6 +1,13 @@
 import { OspPluginError } from "@anyscreendive/protocol";
 import CDP, { type Client as CdpClient } from "chrome-remote-interface";
-import { buildLocateElementsJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
+import {
+  buildLocateElementsJs,
+  buildScrollSnapshotJs,
+  formatScrollFeedback,
+  type LocatedElement,
+  type PageStateSnapshot,
+  type ScrollContainerSnapshot,
+} from "./dom-helpers.ts";
 import { resolveLocateQueryCoords, type LocateCoordSpace } from "./input-map.ts";
 import { parseImageDimensions } from "./jpeg-size.ts";
 import { withCdpTimeout } from "./process-safety.ts";
@@ -581,10 +588,15 @@ export async function executeMappedCdpInput(
         const dy = typeof cmd.params.deltaY === "number" ? cmd.params.deltaY : 0;
         const x = typeof cmd.params.x === "number" ? cmd.params.x : 0;
         const y = typeof cmd.params.y === "number" ? cmd.params.y : 0;
-        const snapExpr = onScrollFeedback ? (await import("./dom-helpers.ts")).buildScrollSnapshotJs(x, y) : "";
+        const snapExpr = onScrollFeedback ? buildScrollSnapshotJs(x, y) : "";
         const before = snapExpr
-          ? (((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollBefore").catch(() => null))?.result?.value ?? []) as import("./dom-helpers.ts").ScrollContainerSnapshot[])
+          ? (((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollBefore").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[])
           : [];
+        await withCdpTimeout(
+          client.Input.dispatchMouseEvent({ type: "mouseMoved", x, y } as never),
+          1_000,
+          "Input.mouseMoved",
+        ).catch(() => {});
         try {
           await withCdpTimeout(
             client.Input.dispatchMouseEvent(cmd.params as never),
@@ -599,9 +611,10 @@ export async function executeMappedCdpInput(
           await withCdpTimeout(client.Runtime.evaluate({ expression: expr, returnByValue: true }), 1_500, "Runtime.scrollFallback");
         }
         if (onScrollFeedback && snapExpr) {
-          const after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfter").catch(() => null))?.result?.value ?? []) as import("./dom-helpers.ts").ScrollContainerSnapshot[];
+          await abortableDelay(80, signal);
+          const after = ((await withCdpTimeout(client.Runtime.evaluate({ expression: snapExpr, returnByValue: true }), 400, "Runtime.scrollAfter").catch(() => null))?.result?.value ?? []) as ScrollContainerSnapshot[];
           if (Array.isArray(before) && Array.isArray(after) && (before.length || after.length)) {
-            onScrollFeedback((await import("./dom-helpers.ts")).formatScrollFeedback(before, after, x, y, dx, dy));
+            onScrollFeedback(formatScrollFeedback(before, after, x, y, dx, dy));
           }
         }
       } else {

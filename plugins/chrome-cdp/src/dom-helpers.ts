@@ -150,6 +150,8 @@ export function formatScrollFeedback(
   y: number,
   dx: number,
   dy: number,
+  scaleX = 1,
+  scaleY = 1,
 ): { readonly moved: boolean; readonly feedback: string } {
   let deltaX = 0;
   let deltaY = 0;
@@ -175,7 +177,7 @@ export function formatScrollFeedback(
     const d = useY ? dy : dx;
     const labels = useY ? ["not_vertically_scrollable", "at_bottom", "at_top"] : ["not_horizontally_scrollable", "at_right", "at_left"];
     const reason = before.some((item) => Number(item[maxKey] || 0) > 1) ? (d > 0 ? labels[1] : labels[2]) : labels[0];
-    return { moved: false, feedback: `scroll delta=(0,0) [${reason} at (${Math.round(x)},${Math.round(y)})]` };
+    return { moved: false, feedback: `scroll delta=(0,0) [${reason} at (${Math.round(x * scaleX)},${Math.round(y * scaleY)})]` };
   }
   const tags: string[] = [];
   if (moved) {

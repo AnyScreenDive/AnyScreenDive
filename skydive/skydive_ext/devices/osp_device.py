@@ -675,12 +675,20 @@ class OspDeviceBackend:
         top = els[0]
         if not isinstance(top, dict):
             return
-        cx, cy = int(top.get("cx", px)), int(top.get("cy", py))
+        def _frame_xy(item: dict[str, Any], fx_def: int, fy_def: int) -> tuple[int, int]:
+            if isinstance(item.get("nx"), (int, float)) and isinstance(item.get("ny"), (int, float)):
+                return round(float(item["nx"]) * fw), round(float(item["ny"]) * fh)
+            if isinstance(item.get("fx"), (int, float)) and isinstance(item.get("fy"), (int, float)):
+                return int(round(float(item["fx"]))), int(round(float(item["fy"])))
+            return int(item.get("cx", fx_def)), int(item.get("cy", fy_def))
+
+        cx, cy = _frame_xy(top, px, py)
         txt, tag = str(top.get("text") or "").strip(), str(top.get("tag") or "node").strip()
-        near = [
-            f'"{str(e.get("text") or "").strip()}"@({int(e.get("cx", 0))},{int(e.get("cy", 0))})'
-            for e in els[1:5] if isinstance(e, dict) and e.get("text")
-        ]
+        near = []
+        for e in els[1:5]:
+            if isinstance(e, dict) and e.get("text"):
+                ex, ey = _frame_xy(e, px, py)
+                near.append(f'"{str(e.get("text") or "").strip()}"@({ex},{ey})')
         label = f'"{txt}"@({cx},{cy})' if txt else f"<{tag}>@({cx},{cy})"
         self.last_click_feedback = f"DOM hit: {label}" + (f" [near {', '.join(near)}]" if near else "")
         self._recent_click_targets.append({"intent": intent, "click": [px, py], "text": txt, "tag": tag, "cx": cx, "cy": cy, "peers": els[1:6]})
