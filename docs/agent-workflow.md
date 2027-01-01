@@ -53,10 +53,23 @@ Per [docs/engine-evolution-constitution.md](engine-evolution-constitution.md):
 - **Single-task analysts** act strictly as forensic investigators (timeline, A/B/C attribution, exact `file:line` anchors for B-class bugs). They must **never** propose task-specific prompt recipes or specialized composite tools.
 - **Cross-task synthesis** filters out A-class env/dataset defects, C-class single-sample variance, and whack-a-mole suggestions, promoting only proposals that pass all 5 gates of Article 6.
 
-### 3.4 Real Verification & Test Hygiene Discipline
+### 3.4 How to Write High-Signal Tests & Benchmarks (Positive Standard)
+Caps (`< 1,000` LOC per file, `≤ 35%` test/prod LOC per package) are only the ceiling; every test or benchmark you add must actively protect real contracts (`docs/development-standards.md` §7):
+
+- **Test contracts & invariants, not glue**: Cover pure state transitions, wire codecs, cross-boundary HTTP status + `errorCode`, CLI exit codes (`0/1/2/3`), process lifecycle/locks, and minimal deterministic bug reproductions. Skip pass-through glue, third-party library behavior, private call order, and prompt/copy wording.
+- **Mutation check (red before green)**: Before keeping any new test, verify that reverting the core fix or invariant makes the test **fail immediately**. Delete happy-path tests that stay green without the fix.
+- **Source-of-truth fixtures (zero self-consistent guesswork)**: Never invent upstream JSON shapes from memory in consumer tests. Derive fixtures from producer schemas/functions (`@anyscreendive/protocol`) or real loopback processes, and verify compiled `dist/` outputs when styling/bundling changes.
+- **Domain consolidation & table-driven density**: Append to the existing domain test file first (never open a per-batch grab-bag file like `test_a_b_and_c.py`). Use compact table-driven boundary matrices instead of copy-pasted boilerplate tests. When I/O mixes with logic, extract a zero-I/O pure function for unit tests and write 1–2 real `127.0.0.1:0` loopback tests for the thin shell.
+- **Honest E2E benchmarks (`evals/`)**: Layer benchmarks on real, clean-machine reproducible targets (zero scratch paths); audit upstream evaluator source + run live before adopting; keep official `SR` isolated from mechanics/health scores with anti-gaming evidence (dual-value proof + valid frames, real `503→200` HAR, `exit 3` pre-consent zero-mutation + `yes`/`no` branches); enforce deterministic reset hooks and never disturb a running Core daemon.
+
+**Mandatory 4-Question Pre-Done Test Self-Check** (answer before reporting complete):
+1. *Mutation*: If I revert my core production change, does the new test fail?
+2. *Producer truth*: Did I verify every cross-process field name against real producer code/Schema/compiled `dist/`?
+3. *Placement & budget*: Did I append to the right existing domain test file (no grab-bag batch file) while keeping package test LOC ≤ 35%?
+4. *Purity*: Zero transport mocks, zero test-only constructor seams, zero natural-language prompt assertions?
+
+### 3.5 Verification Gates Before Reporting Done
 - Never claim completion from typecheck or unit tests alone when compiled artifacts or cross-layer wiring changed.
-- Check file LOC (`< 1,000` hard, `< 600` soft target) so `scripts/repo-lint.sh` stays clean.
-- **Avoid test-file sprawl & grab-bag batch suites**: Prefer appending focused contract cases to the existing domain test file rather than creating a new test file per task/PR/iteration (never pack unrelated fixes into a batch grab-bag file like `test_a_b_and_c.py`). Keep each package's total test LOC within the **35% soft ceiling** of its production LOC (`docs/development-standards.md` §7), and never assert natural-language prompt wording.
 - Run package build + tests for every touched package, plus `node scripts/leak-check.mjs` (zero internal terms, private IPs, or scratch paths like `/tmp/*` or host home directories) and `node scripts/check-cli-skill-sync.mjs` whenever CLI behavior changes.
 - On Linux environments with group-writable umask (`0002`), run `core` plugin-trust tests under `umask 0022`.
 
