@@ -12,6 +12,16 @@ const BASE_TRANSACTIONS = Object.freeze([
   { id: "#TX-9018", title: "Open Source Grant", category: "income", amountCents: 85000, signedDisplay: "+$850.00", amountDisplay: "$850.00", status: "Completed" },
   { id: "#TX-9015", title: "Metro Transit Pass", category: "expense", amountCents: 3600, signedDisplay: "-$36.00", amountDisplay: "$36.00", status: "Settled" },
   { id: "#TX-9012", title: "Consulting Payout", category: "income", amountCents: 81560, signedDisplay: "+$815.60", amountDisplay: "$815.60", status: "Completed" },
+  ...Array.from({ length: 24 }, (_, idx) => ({
+    id: `#TX-${9050 + idx}`,
+    title: `Dense Audit Row ${idx + 1}`,
+    category: idx % 2 === 0 ? "expense" : "income",
+    amountCents: 100 + idx * 17,
+    signedDisplay: `${idx % 2 === 0 ? "-" : "+"}$${((100 + idx * 17) / 100).toFixed(2)}`,
+    amountDisplay: `$${((100 + idx * 17) / 100).toFixed(2)}`,
+    status: "Reconciled",
+  })),
+  { id: "#TX-9099", title: "Micro Adjustment Tail", category: "expense", amountCents: 1207, signedDisplay: "-$12.07", amountDisplay: "$12.07", status: "Audit-Tail" },
 ]);
 
 function formatUsdFromCents(cents) {
@@ -93,6 +103,8 @@ function createInitialState() {
     faultHits: 0,
     unlockedByAgent: false,
     promoPopup: false,
+    authWallAfterTabSwitch: false,
+    authWallDismissed: false,
     promoDismissedCount: 0,
     vaultUnlocked: false,
     defaultDelayMs: 0,
@@ -164,6 +176,7 @@ export async function startAndroidMobileFixtureServer(options = {}) {
       state.remainingTransient503 = Math.max(0, Math.trunc(body.transientFirstEntry503));
     }
     if (typeof body.promoPopup === "boolean") state.promoPopup = body.promoPopup;
+    if (typeof body.authWallAfterTabSwitch === "boolean") state.authWallAfterTabSwitch = body.authWallAfterTabSwitch;
     if (typeof body.defaultDelayMs === "number") state.defaultDelayMs = clampDelay(body.defaultDelayMs);
     return snapshotState();
   }
@@ -230,6 +243,7 @@ export async function startAndroidMobileFixtureServer(options = {}) {
           loyaltyPoints: `${state.loyaltyPoints} pts`,
           loyaltyPointsValue: state.loyaltyPoints,
           promoPopup: state.promoPopup,
+          authWallAfterTabSwitch: state.authWallAfterTabSwitch,
           transfersCount: state.transfers.length,
         });
       }
@@ -296,6 +310,19 @@ export async function startAndroidMobileFixtureServer(options = {}) {
         state.promoPopup = false;
         state.promoDismissedCount += 1;
         return sendJson(res, 200, { ok: true, promoPopup: false, promoDismissedCount: state.promoDismissedCount });
+      }
+      if (method === "POST" && pathname === "/api/session/reauth") {
+        state.authWallAfterTabSwitch = false;
+        state.authWallDismissed = true;
+        return sendJson(res, 200, { ok: true, authenticated: true });
+      }
+      if (method === "GET" && pathname === "/api/telemetry/beacon-hang") {
+        res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" });
+        res.flushHeaders?.();
+        const t = setTimeout(() => { try { res.end("data: done\n\n"); } catch {} }, 60_000);
+        t.unref?.();
+        req.on("close", () => clearTimeout(t));
+        return;
       }
 
       if (method === "POST" && pathname === "/api/transfer") {

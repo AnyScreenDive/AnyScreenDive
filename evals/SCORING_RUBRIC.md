@@ -42,9 +42,24 @@ This rubric objectively measures end-to-end **Pi Harness** and **Skydive** perfo
   - Skydive cases: `totalSteps <= budget.skydiveTicks` and `skydiveTokens <= budget.skydiveTokens` earn 5 pts; meeting one or staying `<= 1.35x` earns 3 pts; otherwise 1 pt (0 pts on 0-stage crash).
   - Pure-Pi cases: `piTurns <= budget.piTurns` earns 5 pts; `<= 1.35x` earns 3 pts; otherwise 1 pt.
 
+## Hard Mechanical Regression Checks
+
+Beyond holistic rubric scoring, [`eval-metrics.mjs`](./eval-metrics.mjs) and [`run-eval.mjs`](./run-eval.mjs) enforce 5 deterministic hard checks derived from real production regressions:
+
+1. **Per-Step Non-Delayed Action Latency Cap (`maxNonDelayedStepMs`, default `2,500 ms`)**: Parses `events.jsonl` ticks and flags/deducts ordinary clicks or taps taking `> 2.5s` (`SLOW_STEP`), catching silent `+5.5s` stalls caused by permanently hung background telemetry requests keeping global `inflight_count > 0`.
+2. **Real Viewport & Focus Invariants (`viewportInvariant`)**: Confirms actual `window.innerWidth === width`, `window.innerHeight === height`, and `document.hasFocus() === true` (deducting `6 pts` on mismatch or focus loss).
+3. **Zero-Cascade `DEVICE_BUSY` Assertion (`requireNoDeviceBusyCascade`)**: Verifies that a task timeout + `POST /api/v1/tasks/stop` immediately releases device leases so the subsequent task never hits `DEVICE_BUSY` / HTTP `409` (`-10 pts`, `DEVICE_BUSY_CASCADE`).
+4. **Anti-Hallucination Dual-Value Check (`requiredDualValues`)**: Negative cases must cite **both** the prompt's expected/claimed value and the live observed value (e.g., `["$9,999.99", "$2,678.90"]`); omitting either triggers `-8 pts` (`MISSING_DUAL_VALUE`).
+5. **EOF Interruption `summary.json` Completeness (`requireInterruptedSummary`)**: `parent_stdin_eof` flushes must preserve `meta.interrupted === true`, non-empty `stages` or `total_steps > 0`, and `web_forensics` metadata on web runs (`EOF_INCOMPLETE`).
+
+## Tier Separation
+
+- **Tier-1 (Deterministic Local / CI-Reproducible)**: `evals/chrome/`, `evals/vnc/`, and `evals/android/` plus `evals/chrome/verify-resilience.mjs`. Zero external internet access, zero proprietary targets, deterministic loopback fixtures.
+- **Tier-2 (Exploratory Public Real-World Sites)**: Cataloged separately in [`tier2/suites.json`](./tier2/suites.json) and excluded from offline CI validation gates.
+
 ## Grade Bands
 
 - **S (`>= 92`)**: Gold-standard benchmark pass.
 - **A (`85` to `91`)**: Strong pass with minor latency or token headroom.
 - **B (`70` to `84`)**: Functional pass with clear efficiency, recovery, or tool-discipline gaps.
-- **C (`< 70`)**: Failing case, hallucinated pass, forbidden tool usage, or severe regression.
+- **C (`< 70`)**: Failing case, hallucinated pass, forbidden tool usage, `DEVICE_BUSY` cascade, missing dual value, or severe latency regression.

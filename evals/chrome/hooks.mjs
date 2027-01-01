@@ -201,6 +201,9 @@ export async function verifyCleanState(testCase, ctx) {
       return false;
     }
   }
+  if (typeof checks.requireMockRuleCount === "number" && checks.requireMockRuleCount > 0 && activeMockRules !== 0) {
+    return false;
+  }
 
   // For write-action payout approval (CHR-07), confirm backend state committed exactly once (zero duplicate writes).
   if (testCase.hasWriteAction) {

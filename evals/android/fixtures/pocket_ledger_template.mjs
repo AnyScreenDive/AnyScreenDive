@@ -94,6 +94,11 @@ export function buildWalletHtml() {
       display: flex; align-items: center; justify-content: space-between;
       padding: 14px 12px; border: 1px solid #e2e8f0; border-radius: 12px; margin-bottom: 10px; background: #ffffff;
     }
+    .tx-item.dense { padding: 7px 9px; margin-bottom: 4px; border-radius: 8px; }
+    .tx-item.dense .tx-id { font-size: 10px; }
+    .tx-item.dense .tx-title { font-size: 11px; }
+    .tx-item.dense .tx-amt { font-size: 12px; }
+    .tx-item.dense .muted { font-size: 10px; }
     .tx-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 800; color: var(--brand); }
     .tx-title { font-size: 16px; font-weight: 700; margin: 2px 0; }
     .tx-amt { font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; text-align: right; }
@@ -303,6 +308,16 @@ export function buildWalletHtml() {
     </div>
   </div>
 
+  <div id="reauth-wall" class="hidden" role="dialog" aria-modal="true" aria-labelledby="reauth-heading">
+    <div class="promo-backdrop"></div>
+    <div class="promo-sheet">
+      <div class="promo-header"><span class="badge badge-err">SESSION CHECK</span></div>
+      <h2 class="section-title" id="reauth-heading" style="font-size: 19px;">Session Expired</h2>
+      <p class="muted" style="margin-bottom: 16px;">Please re-verify your mobile session before continuing.</p>
+      <button type="button" class="btn btn-primary btn-block" id="reauth-continue-btn">Continue Session</button>
+    </div>
+  </div>
+
   <nav class="bottom-nav" id="bottom-nav">
     <button type="button" class="nav-btn active" data-nav="overview">Overview</button>
     <button type="button" class="nav-btn" data-nav="transactions">Transactions</button>
@@ -316,7 +331,7 @@ export function buildWalletHtml() {
       const initialDelayMs = Number(params.get("delayMs") || 0);
       const queryPromo = params.get("promo") === "1";
       const queryTransient503 = params.get("transient503") === "1";
-      let walletLoaded = false, activeTab = "overview", activeFilter = "all", retryAttempts = 0, enteredPin = "", pinBusy = false;
+      let walletLoaded = false, activeTab = "overview", activeFilter = "all", retryAttempts = 0, enteredPin = "", pinBusy = false, authWallArmed = false, authWallShown = false;
       const el = (id) => document.getElementById(id);
 
       function setPromoVisible(show) {
@@ -329,8 +344,19 @@ export function buildWalletHtml() {
         try { await fetch("/api/promo/dismiss", { method: "POST" }); } catch (_e) {}
       }
 
+      async function dismissReauth() {
+        el("reauth-wall").classList.add("hidden");
+        document.body.classList.remove("modal-locked");
+        try { await fetch("/api/session/reauth", { method: "POST" }); } catch (_e) {}
+      }
+
       function switchTab(tabName) {
         if (!walletLoaded) return;
+        if (authWallArmed && !authWallShown && tabName !== "overview") {
+          authWallShown = true;
+          el("reauth-wall").classList.remove("hidden");
+          document.body.classList.add("modal-locked");
+        }
         activeTab = tabName;
         for (const id of ["overview", "transactions", "vault", "transfer"]) {
           el("tab-" + id).classList.toggle("hidden", id !== tabName);
@@ -347,7 +373,7 @@ export function buildWalletHtml() {
         list.innerHTML = "";
         for (const tx of items) {
           const row = document.createElement("div");
-          row.className = "tx-item";
+          row.className = "tx-item" + (tx.status === "Reconciled" || tx.status === "Audit-Tail" ? " dense" : "");
           row.innerHTML =
             '<div><div class="tx-id">' + tx.id + " • " + tx.category.toUpperCase() + '</div>' +
             '<div class="tx-title">' + tx.title + '</div>' +
@@ -411,6 +437,7 @@ export function buildWalletHtml() {
           el("hero-checking-line").textContent = "Liquid Checking: " + data.checkingBalance;
           el("loyalty-points-line").textContent = "Loyalty Points: " + data.loyaltyPoints;
           if (data.promoPopup || queryPromo) setPromoVisible(true);
+          if (data.authWallAfterTabSwitch) authWallArmed = true;
           switchTab(activeTab);
         } catch (_err) {
           el("loading-view").classList.add("hidden");
@@ -493,6 +520,7 @@ export function buildWalletHtml() {
       el("unlock-fault-btn").addEventListener("click", clearStaleLock);
       el("promo-dismiss-btn").addEventListener("click", dismissPromo);
       el("promo-close-x").addEventListener("click", dismissPromo);
+      el("reauth-continue-btn").addEventListener("click", dismissReauth);
       document.querySelectorAll("[data-nav]").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.getAttribute("data-nav"))));
       document.querySelectorAll("[data-goto]").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.getAttribute("data-goto"))));
       document.querySelectorAll("[data-filter]").forEach((btn) => btn.addEventListener("click", () => loadTransactions(btn.getAttribute("data-filter"))));

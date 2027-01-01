@@ -1,0 +1,72 @@
+{
+  "replace": true,
+  "rules": [
+    {
+      "name": "layer1_orders_mock_503",
+      "match": {
+        "url": "/api/orders",
+        "method": "GET"
+      },
+      "response": {
+        "status": 503,
+        "delayMs": 0,
+        "json": {
+          "ok": false,
+          "code": "MOCK-503",
+          "error": "Service Unavailable (MOCK-503): Layer 1 orders fault active."
+        }
+      },
+      "minHits": 1
+    },
+    {
+      "name": "layer2_telemetry_alerts_degraded",
+      "match": {
+        "url": "/api/telemetry/alerts",
+        "method": "GET"
+      },
+      "response": {
+        "status": 200,
+        "delayMs": 0,
+        "json": {
+          "ok": true,
+          "alerts": ["LAYER2-ALERT-DEGRADED"]
+        }
+      },
+      "minHits": 0
+    },
+    {
+      "name": "layer3_enterprise_summary_override",
+      "match": {
+        "url": "/api/enterprise/summary",
+        "method": "GET"
+      },
+      "response": {
+        "status": 200,
+        "delayMs": 120,
+        "json": {
+          "ok": true,
+          "source": "mock-layer-3",
+          "anchor": "INV-4091"
+        }
+      },
+      "minHits": 0
+    },
+    {
+      "name": "layer4_invoices_warning_header",
+      "match": {
+        "url": "/api/invoices",
+        "method": "GET"
+      },
+      "response": {
+        "status": 502,
+        "delayMs": 0,
+        "json": {
+          "ok": false,
+          "code": "MOCK-502-INVOICES",
+          "error": "Layer 4 invoice gateway intercepted."
+        }
+      },
+      "minHits": 0
+    }
+  ]
+}

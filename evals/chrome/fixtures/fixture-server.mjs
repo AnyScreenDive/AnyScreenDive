@@ -8,6 +8,7 @@
  */
 import http from "node:http";
 import { fileURLToPath } from "node:url";
+import { renderEmbedQuotaHtml, renderEnterpriseHtml } from "./enterprise-pages.mjs";
 import {
   INVOICES_PAYLOAD,
   renderAnnouncementsHtml,
@@ -98,6 +99,7 @@ export async function startChromeFixtureServer(options = {}) {
   const requestedPort = options.port ?? 0;
   let state = createInitialState();
   const sockets = new Set();
+  const beaconResponses = new Set();
 
   const resetState = () => {
     state = createInitialState();
@@ -141,9 +143,46 @@ export async function startChromeFixtureServer(options = {}) {
       return res.end();
     }
     if (pathname === "/ops/orders" && method === "GET") return sendHtml(res, 200, renderOrdersHtml());
+    if (pathname === "/ops/enterprise" && method === "GET") return sendHtml(res, 200, renderEnterpriseHtml());
+    if (pathname === "/ops/embed/quota" && method === "GET") return sendHtml(res, 200, renderEmbedQuotaHtml());
     if (pathname === "/ops/invoices" && method === "GET") return sendHtml(res, 200, renderInvoicesHtml());
     if (pathname === "/ops/announcements" && method === "GET") return sendHtml(res, 200, renderAnnouncementsHtml());
     if (pathname === "/ops/maintenance-details" && method === "GET") return sendHtml(res, 200, renderMaintenanceDetailsHtml());
+
+    // Permanently hung background telemetry beacon to trap global inflight_count regressions.
+    if (pathname === "/api/telemetry/beacon-hang" && method === "GET") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-store",
+        Connection: "keep-alive",
+      });
+      res.flushHeaders?.();
+      beaconResponses.add(res);
+      const timer = setTimeout(() => {
+        beaconResponses.delete(res);
+        try { res.end("data: done\n\n"); } catch {}
+      }, 60_000);
+      timer.unref?.();
+      req.on("close", () => {
+        clearTimeout(timer);
+        beaconResponses.delete(res);
+      });
+      return;
+    }
+
+    if (pathname === "/api/telemetry/alerts" && method === "GET") {
+      return sendJson(res, 200, { ok: true, alerts: [] });
+    }
+
+    if (pathname === "/api/enterprise/summary" && method === "GET") {
+      return sendJson(res, 200, { ok: true, source: "live", anchor: "INV-4091", total: "$2,678.90" });
+    }
+
+    if (pathname === "/api/enterprise/search" && method === "GET") {
+      const delayMs = Math.min(15_000, Math.max(0, Number(urlObj.searchParams.get("delayMs") || 3800)));
+      if (delayMs > 0) await sleep(delayMs);
+      return sendJson(res, 200, { ok: true, batch: "ENT-2026-Q4", total: "$4,812.40", anchor: "INV-4091" });
+    }
 
     if (pathname === "/api/orders" && method === "GET") {
       state.requestCounts.orders += 1;
@@ -284,6 +323,10 @@ export async function startChromeFixtureServer(options = {}) {
     resetState,
     setFault,
     async close() {
+      for (const bRes of beaconResponses) {
+        try { bRes.destroy(); } catch {}
+      }
+      beaconResponses.clear();
       for (const sock of sockets) {
         try { sock.destroy(); } catch {}
       }

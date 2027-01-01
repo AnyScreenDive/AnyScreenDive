@@ -1,0 +1,39 @@
+{
+  "schemaVersion": "1.0.0",
+  "tier": "tier2",
+  "description": "Optional exploratory real-world complex public web apps and open-source UI demos. Intentionally separated from offline CI validation gates and never fetched automatically by `node evals/run-eval.mjs --validate-only`.",
+  "suites": [
+    {
+      "id": "T2-ANTD-PORTAL",
+      "name": "Ant Design Official Component Docs (Portal Select / DatePicker / Fixed Columns)",
+      "targetUrl": "https://ant.design/components/table",
+      "pluginId": "chrome-cdp",
+      "focus": ["portal_combobox_buttons_1", "month_range_picker", "sticky_column_wide_table", "header_anti_wrap"],
+      "notes": "Requires public internet access. Verify popup dropdowns mount under document.body and fixed columns remain aligned after viewport resize."
+    },
+    {
+      "id": "T2-AGGRID-DEMO",
+      "name": "AG Grid Community Virtualized Enterprise Grid",
+      "targetUrl": "https://www.ag-grid.com/example/",
+      "pluginId": "chrome-cdp",
+      "focus": ["2d_virtual_scroll", "dense_small_font_reconciliation", "header_filter_portal", "post_action_latency_cap"],
+      "notes": "Stress-tests virtualized rows, horizontal pinning, and dense financial numbers."
+    },
+    {
+      "id": "T2-GITHUB-ISSUES",
+      "name": "GitHub Public Repository Issues & Filter Bar",
+      "targetUrl": "https://github.com/AnyScreenDive/AnyScreenDive/issues",
+      "pluginId": "chrome-cdp",
+      "focus": ["spa_navigation", "tab_switch_generation", "async_search_mask", "keyboard_shortcuts"],
+      "notes": "Read-only exploration against public AnyScreenDive issues without login credentials."
+    },
+    {
+      "id": "T2-MDN-EMBED",
+      "name": "MDN Web Docs Interactive Shadow DOM & Iframe Sandbox",
+      "targetUrl": "https://developer.mozilla.org/en-US/docs/Web/API/Web_components/Using_shadow_DOM",
+      "pluginId": "chrome-cdp",
+      "focus": ["shadow_dom", "nested_iframe", "slow_network_reconnect", "focus_emulation"],
+      "notes": "Verifies open Shadow DOM traversal and cross-frame live playground focus handling."
+    }
+  ]
+}

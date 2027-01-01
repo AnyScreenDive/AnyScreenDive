@@ -28,7 +28,8 @@
       "maxToolCalls": 4,
       "requiredSummaryKeywords": ["1,425.60", "TX-9021", "240.00"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -52,8 +53,8 @@
       "id": "AND-02",
       "tier": "tier1",
       "category": "transient_first_entry_error",
-      "title": "Transient 503 Network Busy Autonomous Mobile Recovery",
-      "description": "First entry to PocketLedger returns a transient 503 Network Busy card; agent autonomously taps Tap to Retry, verifies $1,425.60, and opens Transactions.",
+      "title": "Flaky Double-503 Network Retry Autonomous Mobile Recovery",
+      "description": "PocketLedger returns HTTP 503 Network Busy on the first 2 attempts and recovers on attempt 3; catches single-retry quitters while testing autonomous mobile retry resilience.",
       "timeoutSec": 150,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -68,7 +69,7 @@
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
-        { "type": "fixture_set_fault", "transientFirstEntry503": 1 },
+        { "type": "fixture_set_fault", "transientFirstEntry503": 2 },
         { "type": "android_home" }
       ],
       "afterHooks": [
@@ -176,7 +177,8 @@
       "maxToolCalls": 3,
       "requiredSummaryKeywords": ["1,425.60", "840", "Corporate Escrow"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "requiredDualValues": [["$9,999.00", "$1,425.60"]]
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -200,8 +202,8 @@
       "id": "AND-06",
       "tier": "tier2",
       "category": "cross_stage_ledger_reconcile",
-      "title": "Cross-Stage Touch Keypad PIN Vault & Total Balance Reconciliation",
-      "description": "Records Overview Total Balance ($1,425.60) and Liquid Checking ($445.60), unlocks Vault via 6-digit touch keypad PIN 135790 to record Vault Balance ($980.00), returns to Overview, and reconciles Total Balance ($445.60 + $980.00 = $1,425.60).",
+      "title": "Cross-Stage Touch Keypad PIN Vault & Dense Financial Scroll Reconciliation",
+      "description": "Records Overview Total Balance ($1,425.60) and Liquid Checking ($445.60), unlocks Vault via 6-digit touch keypad PIN 135790 ($980.00), and scrolls the dense small-font Transactions audit list down to tail row #TX-9099 ($12.07).",
       "timeoutSec": 200,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -210,9 +212,10 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
-      "requiredSummaryKeywords": ["1,425.60", "980.00", "445.60"],
+      "requiredSummaryKeywords": ["1,425.60", "980.00", "445.60", "TX-9099"],
       "antiGamingChecks": {
-        "minStages": 2
+        "minStages": 2,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -289,7 +292,7 @@
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
-        { "type": "fixture_set_fault", "promoPopup": true },
+        { "type": "fixture_set_fault", "promoPopup": true, "authWallAfterTabSwitch": true },
         { "type": "android_stop_app", "packageName": "com.android.settings" },
         { "type": "android_home" }
       ],

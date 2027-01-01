@@ -52,8 +52,9 @@ All fixture lifecycle hooks are configured purely through generic environment va
 # 1. Offline schema & suite contract validation (no X11 display needed)
 node evals/run-eval.mjs --validate-only --suite vnc
 
-# 2. Headless deterministic self-test of all 8 DeskOps fixture modes
+# 2. Headless deterministic self-test of all DeskOps & adversarial fixture modes
 python3 evals/vnc/fixtures/desktop_fixture.py --self-test
+python3 evals/vnc/fixtures/desktop_adversarial.py --self-test
 
 # 3. Run the full 10-case VNC benchmark against a local X11 VNC display
 ASD_EVAL_VNC_DISPLAY=:99 \

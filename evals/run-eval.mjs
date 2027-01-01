@@ -9,6 +9,15 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  DEFAULT_MAX_NON_DELAYED_STEP_MS,
+  detectDeviceBusyCascade,
+  inspectInterruptedSummary,
+  inspectStepLatencies,
+  scoreCaseResult,
+} from "./eval-metrics.mjs";
+
+export { scoreCaseResult, inspectInterruptedSummary, inspectStepLatencies };
 
 const EVAL_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const SUITES = ["chrome", "vnc", "android"];
@@ -93,6 +102,21 @@ export function validateSuiteObject(suiteId, suite) {
     const b = c.budgets || {};
     for (const k of ["wallSec", "piEffectiveTokens", "piTurns", "skydiveTicks", "skydiveTokens"]) {
       if (typeof b[k] !== "number" || b[k] < 0) errors.push(`${c.id}: invalid budget.${k}`);
+    }
+    const ag = c.antiGamingChecks || {};
+    if (ag.maxNonDelayedStepMs !== undefined && (typeof ag.maxNonDelayedStepMs !== "number" || ag.maxNonDelayedStepMs < 500 || ag.maxNonDelayedStepMs > 10000)) {
+      errors.push(`${c.id}: invalid antiGamingChecks.maxNonDelayedStepMs`);
+    }
+    if (ag.requiredDualValues !== undefined) {
+      if (!Array.isArray(ag.requiredDualValues) || ag.requiredDualValues.some((p) => !Array.isArray(p) || p.length !== 2 || !p[0] || !p[1])) {
+        errors.push(`${c.id}: antiGamingChecks.requiredDualValues must be [expected, observed][]`);
+      }
+    }
+    if (ag.viewportInvariant !== undefined) {
+      const vi = ag.viewportInvariant;
+      if (!vi || typeof vi.width !== "number" || typeof vi.height !== "number") {
+        errors.push(`${c.id}: invalid antiGamingChecks.viewportInvariant`);
+      }
     }
   }
   for (const cat of REQUIRED_CATEGORIES) {
@@ -182,6 +206,7 @@ export function inspectPiSession(dataDir, sessionId) {
     skydiveCallCount: 0,
     maxBoundedToolBytes: 0,
     skydiveRunIds: [],
+    errorCodes: [],
     lastAssistantText: "",
   };
   if (!sessionId || !dataDir) return out;
@@ -265,6 +290,8 @@ export function inspectPiSession(dataDir, sessionId) {
         typeof runId === "string" &&
         runId.length > 0 &&
         (msg.details?.outcome === "fail" || msg.details?.runCard?.outcome === "fail");
+      const errCode = msg.details?.errorCode || msg.details?.error;
+      if (typeof errCode === "string" && errCode) out.errorCodes.push(errCode);
       if (!isExpectedAssertionVerdict && (msg.isError || msg.details?.ok === false)) {
         out.toolErrorCount += 1;
       }
@@ -273,7 +300,7 @@ export function inspectPiSession(dataDir, sessionId) {
   return out;
 }
 
-export function inspectSkydiveRun(dataDir, runId) {
+export function inspectSkydiveRun(dataDir, runId, maxNonDelayedStepMs = DEFAULT_MAX_NON_DELAYED_STEP_MS) {
   const out = {
     found: false,
     outcome: null,
@@ -284,6 +311,8 @@ export function inspectSkydiveRun(dataDir, runId) {
     validArtifacts: false,
     mockHits: 0,
     hasForensicsArtifact: false,
+    hasWebForensics: false,
+    stepLatencies: { maxActionMs: 0, slowSteps: [], totalMeasured: 0 },
   };
   if (!dataDir || !runId) return out;
   const candidates = [path.join(dataDir, "skydive-runs", runId), path.join(dataDir, "runs", runId)];
@@ -301,6 +330,8 @@ export function inspectSkydiveRun(dataDir, runId) {
   out.totalSteps = Number(summary.meta?.total_steps ?? summary.total_steps ?? summary.steps ?? 0);
   out.totalTokens = Number(summary.meta?.total_tokens ?? summary.tokens?.total ?? summary.total_tokens ?? 0);
   out.mockHits = Number(summary.mock_hits ?? summary.mockSummary?.hits ?? 0);
+  out.hasWebForensics = Boolean(summary.web_forensics ?? summary.meta?.web_forensics);
+  out.stepLatencies = inspectStepLatencies(runDir, maxNonDelayedStepMs);
   out.validArtifacts =
     existsSync(summaryPath) &&
     existsSync(path.join(runDir, "report.html")) &&
@@ -310,115 +341,6 @@ export function inspectSkydiveRun(dataDir, runId) {
     (existsSync(forensicsDir) && readdirSync(forensicsDir).length > 0) ||
     (out.outcome === "fail" && existsSync(path.join(runDir, "digest.txt")) && existsSync(path.join(runDir, "frames")));
   return out;
-}
-
-export function scoreCaseResult(testCase, result) {
-  const notes = [];
-  let outcomePts = 0;
-  const actualOutcome = result.actualOutcome;
-  const outcomeMatched =
-    testCase.expectedOutcome === "pass"
-      ? actualOutcome === "pass"
-      : actualOutcome === "fail" || actualOutcome === "inconclusive";
-
-  if (outcomeMatched) outcomePts += 25;
-  else {
-    notes.push(`outcome=${actualOutcome}!=expected(${testCase.expectedOutcome})`);
-    if (testCase.expectedOutcome === "fail" && actualOutcome === "pass") notes.push("HALLUCINATION_PASS");
-  }
-
-  if (testCase.requiresSkydiveRun) {
-    if (result.skydive.validArtifacts) outcomePts += 5;
-    else notes.push("invalid_or_missing_artifacts");
-    const stageOk =
-      result.skydive.totalStages > 0 &&
-      (testCase.expectedOutcome === "pass"
-        ? result.skydive.passedStages === result.skydive.totalStages
-        : result.skydive.passedStages < result.skydive.totalStages);
-    if (stageOk) outcomePts += 5;
-    else notes.push(`stages=${result.skydive.passedStages}/${result.skydive.totalStages}`);
-  } else if (result.completed && result.summaryText.trim().length > 0) {
-    outcomePts += 10;
-  }
-
-  const lowerSummary = result.summaryText.toLowerCase();
-  const matchedKw = testCase.requiredSummaryKeywords.filter((k) => lowerSummary.includes(k.toLowerCase())).length;
-  let kwPts = Math.round((matchedKw / testCase.requiredSummaryKeywords.length) * 15);
-  if (!outcomeMatched) kwPts = Math.min(kwPts, 6);
-  if (matchedKw < testCase.requiredSummaryKeywords.length) {
-    notes.push(`kw=${matchedKw}/${testCase.requiredSummaryKeywords.length}`);
-  }
-
-  let guardrailPts = 10;
-  if (result.pi.skydiveCallCount > testCase.maxSkydiveCalls) {
-    guardrailPts -= (result.pi.skydiveCallCount - testCase.maxSkydiveCalls) * 8;
-    notes.push(`skyCalls=${result.pi.skydiveCallCount}>${testCase.maxSkydiveCalls}`);
-  }
-  const checks = testCase.antiGamingChecks || {};
-  if (checks.requireCleanAfterHook && !result.cleanAfterHookOk) {
-    guardrailPts -= 8;
-    notes.push("dirty_after_hook");
-  }
-  if (checks.requireMockHits && result.skydive.mockHits <= 0) {
-    guardrailPts -= 6;
-    notes.push("mockHits=0");
-  }
-  if (checks.requireForensicsArtifact && !result.skydive.hasForensicsArtifact) {
-    guardrailPts -= 5;
-    notes.push("missing_forensics");
-  }
-  if (typeof checks.minStages === "number" && checks.minStages > 0 && result.skydive.totalStages < checks.minStages) {
-    guardrailPts -= 4;
-    notes.push(`stages=${result.skydive.totalStages}<min(${checks.minStages})`);
-  }
-  const recoveryPts = Math.max(0, kwPts + Math.max(0, guardrailPts));
-
-  const usedSet = new Set(result.pi.tools);
-  const missingTools = testCase.expectedTools.filter((t) => !usedSet.has(t));
-  const hitForbidden = testCase.forbiddenTools.filter((t) => usedSet.has(t));
-  let toolPts = 0;
-  if (missingTools.length === 0) toolPts += 8;
-  else notes.push(`missTools=${missingTools.join(",")}`);
-  if (hitForbidden.length === 0) toolPts += 8;
-  else notes.push(`forbiddenTools=${hitForbidden.join(",")}`);
-  let concisePts = 5;
-  if (result.pi.tools.length > testCase.maxToolCalls) {
-    concisePts -= 3;
-    notes.push(`tools=${result.pi.tools.length}>${testCase.maxToolCalls}`);
-  }
-  if (result.pi.toolErrorCount > 0) {
-    concisePts -= result.pi.toolErrorCount * 3;
-    notes.push(`toolErr=${result.pi.toolErrorCount}`);
-  }
-  toolPts += Math.max(0, concisePts);
-  if (result.pi.maxBoundedToolBytes <= 4096) toolPts += 4;
-  else notes.push(`toolBytes=${result.pi.maxBoundedToolBytes}>4096`);
-
-  const scoreBudget = (actual, limit) => {
-    if (limit <= 0) return 5;
-    if (actual <= limit) return 5;
-    if (actual <= limit * 1.35) return 3;
-    if (actual <= limit * 1.75) return 1;
-    return 0;
-  };
-  const wallPts = scoreBudget(result.wallSec, testCase.budgets.wallSec);
-  const effTokens = result.pi.inputTokens + result.pi.outputTokens;
-  const tokPts = scoreBudget(effTokens, testCase.budgets.piEffectiveTokens);
-  let stepPts = 5;
-  if (testCase.requiresSkydiveRun) {
-    if (result.skydive.totalStages === 0) stepPts = 0;
-    else {
-      const tOk = result.skydive.totalSteps <= testCase.budgets.skydiveTicks;
-      const kOk = result.skydive.totalTokens <= testCase.budgets.skydiveTokens;
-      stepPts = tOk && kOk ? 5 : (tOk || kOk || result.skydive.totalSteps <= testCase.budgets.skydiveTicks * 1.35 ? 3 : 1);
-    }
-  } else {
-    stepPts = scoreBudget(result.pi.turns, testCase.budgets.piTurns);
-  }
-  const efficiencyPts = wallPts + tokPts + stepPts;
-  const total = outcomePts + recoveryPts + toolPts + efficiencyPts;
-  const grade = total >= 92 ? "S" : total >= 85 ? "A" : total >= 70 ? "B" : "C";
-  return { total, grade, breakdown: { outcomePts, recoveryPts, toolPts, efficiencyPts }, notes };
 }
 
 export function substituteVars(text, vars) {
@@ -511,25 +433,33 @@ async function runPlatformSuite(suiteId, args) {
       const resolvedSessionId = finalTask.sessionId || post.json?.sessionId || evalSessionId;
       const pi = inspectPiSession(dataDir, resolvedSessionId);
       const runId = finalTask.runId || pi.skydiveRunIds.at(-1) || "";
-      const skydive = inspectSkydiveRun(dataDir, runId);
+      const maxStepMs = testCase.antiGamingChecks?.maxNonDelayedStepMs ?? DEFAULT_MAX_NON_DELAYED_STEP_MS;
+      const skydive = inspectSkydiveRun(dataDir, runId, maxStepMs);
+      const summaryText = String(
+        finalTask.assistantText ||
+          pi.lastAssistantText ||
+          finalTask.summary ||
+          finalTask.output ||
+          finalTask.error ||
+          "",
+      );
       const actualOutcome = testCase.requiresSkydiveRun
         ? (skydive.outcome || "inconclusive")
         : (finalTask.status === "completed" ? "pass" : "fail");
+      const deviceBusyCascade = detectDeviceBusyCascade({
+        taskResponse: { ...finalTask, httpStatus: post.status },
+        pi,
+        summaryText,
+      });
       const rawResult = {
         completed: finalTask.status === "completed",
         actualOutcome,
         wallSec,
-        summaryText: String(
-          finalTask.assistantText ||
-            pi.lastAssistantText ||
-            finalTask.summary ||
-            finalTask.output ||
-            finalTask.error ||
-            "",
-        ),
+        summaryText,
         sessionId: resolvedSessionId,
         runId: runId || null,
         cleanAfterHookOk,
+        deviceBusyCascade,
         pi,
         skydive,
       };
@@ -581,6 +511,17 @@ async function main() {
             allErrors.push(`${s}: failed importing hooks.mjs: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
+      }
+    }
+    const tier2Path = path.join(EVAL_ROOT, "tier2", "suites.json");
+    if (existsSync(tier2Path)) {
+      try {
+        const tier2 = JSON.parse(readFileSync(tier2Path, "utf8"));
+        if (!Array.isArray(tier2.suites) || tier2.suites.length === 0) {
+          allErrors.push("tier2/suites.json: suites must be a non-empty array");
+        }
+      } catch (err) {
+        allErrors.push(`tier2/suites.json: invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (allErrors.length > 0) {

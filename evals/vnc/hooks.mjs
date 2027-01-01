@@ -18,6 +18,8 @@ import { fileURLToPath } from "node:url";
 
 const SUITE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOCAL_FIXTURE_PATH = path.join(SUITE_DIR, "fixtures", "desktop_fixture.py");
+const LOCAL_ADV_FIXTURE_PATH = path.join(SUITE_DIR, "fixtures", "desktop_adversarial.py");
+const ADVERSARIAL_MODES = new Set(["hidpi-scaled", "zorder-occlusion", "chord-ime-matrix", "slow-progressive"]);
 
 export function resolveVncEvalConfig(env = process.env) {
   const display = String(env.ASD_EVAL_VNC_DISPLAY || ":99").trim() || ":99";
@@ -35,6 +37,7 @@ export function resolveVncEvalConfig(env = process.env) {
     stateDir: `${workdir}/state`,
     pidsDir: `${workdir}/pids`,
     remoteFixturePath: `${workdir}/desktop_fixture.py`,
+    remoteAdvFixturePath: `${workdir}/desktop_adversarial.py`,
   };
 }
 
@@ -133,6 +136,7 @@ if [ -d ${qPidsDir} ]; then
   done
 fi
 pkill -f ${qFixture} 2>/dev/null || true
+pkill -f ${shQuote(cfg.remoteAdvFixturePath)} 2>/dev/null || true
 pkill -f '[A]SD-EVAL-XTERM' 2>/dev/null || true
 mkdir -p ${qWorkdir} ${qPidsDir}
 `.trim();
@@ -168,7 +172,9 @@ export async function startSuiteFixtures(ctx) {
   const cfg = resolveVncEvalConfig();
   ctx.vncConfig = cfg;
   const fixtureSource = readFileSync(LOCAL_FIXTURE_PATH, "utf8");
+  const advSource = readFileSync(LOCAL_ADV_FIXTURE_PATH, "utf8");
   const delimiter = "__ASD_DESKTOP_FIXTURE_EOF__";
+  const advDelimiter = "__ASD_ADV_FIXTURE_EOF__";
 
   const uploadScript = `
 set -euo pipefail
@@ -176,8 +182,12 @@ mkdir -p ${shQuote(cfg.workdir)} ${shQuote(cfg.stateDir)} ${shQuote(cfg.pidsDir)
 cat <<'${delimiter}' > ${shQuote(cfg.remoteFixturePath)}
 ${fixtureSource}
 ${delimiter}
-chmod 755 ${shQuote(cfg.remoteFixturePath)}
+cat <<'${advDelimiter}' > ${shQuote(cfg.remoteAdvFixturePath)}
+${advSource}
+${advDelimiter}
+chmod 755 ${shQuote(cfg.remoteFixturePath)} ${shQuote(cfg.remoteAdvFixturePath)}
 python3 ${shQuote(cfg.remoteFixturePath)} --self-test >/dev/null
+python3 ${shQuote(cfg.remoteAdvFixturePath)} --self-test >/dev/null
 `.trim();
 
   await execOrThrow(cfg, "startSuiteFixtures", uploadScript, { timeoutMs: 25_000 });
@@ -265,12 +275,13 @@ EOF
     const readyFile = `${cfg.stateDir}/ready.json`;
     const logFile = `${cfg.workdir}/fixture.log`;
     const pidFile = `${cfg.pidsDir}/fixture.pid`;
+    const scriptPath = ADVERSARIAL_MODES.has(mode) ? cfg.remoteAdvFixturePath : cfg.remoteFixturePath;
     const script = `
 set -euo pipefail
 ${buildXEnvSnippet(cfg)}
 mkdir -p ${shQuote(cfg.stateDir)} ${shQuote(cfg.pidsDir)}
 rm -f ${shQuote(readyFile)}
-nohup python3 ${shQuote(cfg.remoteFixturePath)} \\
+nohup python3 ${shQuote(scriptPath)} \\
   --mode ${shQuote(mode)} \\
   --state-dir ${shQuote(cfg.stateDir)} \\
   --delay-ms ${shQuote(delayMs)} \\

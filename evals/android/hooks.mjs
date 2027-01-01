@@ -252,6 +252,7 @@ export async function runHook(hook, ctx) {
         "faultCode",
         "transientFirstEntry503",
         "promoPopup",
+        "authWallAfterTabSwitch",
         "defaultDelayMs",
       ]) {
         if (hook[key] !== undefined) payload[key] = hook[key];

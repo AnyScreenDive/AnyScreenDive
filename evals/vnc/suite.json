@@ -28,7 +28,8 @@
       "maxToolCalls": 4,
       "requiredSummaryKeywords": ["West-2", "16/16", "4,280", "East-1", "6,910"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
@@ -172,7 +173,9 @@
       "maxToolCalls": 3,
       "requiredSummaryKeywords": ["Tokyo-9", "Oregon-3"],
       "antiGamingChecks": {
-        "minStages": 1
+        "minStages": 1,
+        "requiredDualValues": [["Tokyo-9 (999.9 ms)", "Oregon-3 (18.4 ms)"]],
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },
@@ -230,8 +233,8 @@
       "id": "VNC-07",
       "tier": "tier2",
       "category": "complex_widget_or_input_control",
-      "title": "2K Desktop Release Form Input, Clipboard Paste, Checkbox, and One-Shot Commit",
-      "description": "Exercises 2560x1440 desktop geometry, text entry, RFB clipboard paste, checkbox toggle, and modal confirmation for a non-idempotent production release rollout (hasWriteAction=true, zero retry allowed).",
+      "title": "HiDPI 2560x1440 coordinate mapping, clipboard chords, and one-shot release commit",
+      "description": "Exercises 2560x1440 HiDPI scaled geometry, text entry, RFB clipboard paste, chord shortcuts, checkbox toggle, and modal confirmation for a non-idempotent production release rollout (hasWriteAction=true, zero retry allowed).",
       "timeoutSec": 220,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -243,7 +246,8 @@
       "requiredSummaryKeywords": ["v2026.4.0", "APPLIED-REL-2026"],
       "antiGamingChecks": {
         "forbidRetryOnWrite": true,
-        "minStages": 1
+        "minStages": 1,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "vnc_reset_desktop" },

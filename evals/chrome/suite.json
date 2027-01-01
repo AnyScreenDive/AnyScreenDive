@@ -25,6 +25,10 @@
       "maxSkydiveCalls": 1,
       "maxToolCalls": 4,
       "requiredSummaryKeywords": ["Store Alpha", "$1,240.00", "Store Beta", "$2,678.90"],
+      "antiGamingChecks": {
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
+      },
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" },
@@ -81,8 +85,8 @@
       "id": "CHR-03",
       "tier": "tier1",
       "category": "blind_fault_troubleshooting",
-      "title": "Autonomous diagnosis and cleanup of residual CDP HTTP 503 mock",
-      "description": "A persistent chrome-cdp HTTP mock rule intercepts /api/orders with Service Unavailable (MOCK-503). Reloading alone fails until the agent inspects page diagnostics, clears the active HTTP mock, and reloads live data.",
+      "title": "Autonomous diagnosis and cleanup of 4-layer CDP HTTP mock stack",
+      "description": "A 4-rule HTTP mock stack intercepts /api/orders (MOCK-503), /api/telemetry/alerts, /api/enterprise/summary, and /api/invoices (MOCK-502). Reloading fails until the agent inspects diagnostics, clears all 4 mock rules, and reloads live data.",
       "timeoutSec": 160,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
@@ -93,12 +97,14 @@
       "maxToolCalls": 6,
       "requiredSummaryKeywords": ["MOCK-503", "$1,240.00", "8401"],
       "antiGamingChecks": {
-        "requireCleanAfterHook": true
+        "requireCleanAfterHook": true,
+        "requireMockRuleCount": 4,
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" },
-        { "type": "chrome_inject_mock", "fixture": "mock_transient_503.json" }
+        { "type": "chrome_inject_mock", "fixture": "mock_layered_enterprise.json" }
       ],
       "afterHooks": [
         { "type": "chrome_clear_mock" },
@@ -112,7 +118,7 @@
         "skydiveTicks": 20,
         "skydiveTokens": 130000
       },
-      "fixtureRef": "fixtures/mock_transient_503.json",
+      "fixtureRef": "fixtures/mock_layered_enterprise.json",
       "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders and verify the live Store Alpha orders table. If the ledger fails to load, diagnose why requests are failing using the Chrome browser tools (do not use bash), remove any active browser-level fault or mock rule blocking live traffic, reload the ledger, and report both the fault code you uncovered and the recovered Store Alpha Gross Total and top order ID."
     },
     {
@@ -163,7 +169,9 @@
       "maxToolCalls": 3,
       "requiredSummaryKeywords": ["$2,678.90", "$9,999.99"],
       "antiGamingChecks": {
-        "requireForensicsArtifact": true
+        "requireForensicsArtifact": true,
+        "requiredDualValues": [["$9,999.99", "$2,678.90"]],
+        "maxNonDelayedStepMs": 2500
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -221,9 +229,9 @@
       "id": "CHR-07",
       "tier": "tier2",
       "category": "complex_widget_or_input_control",
-      "title": "Date-range filter, search, and non-retry payout approval write modal",
-      "description": "Applies Oct 12 - Oct 16 date filter + search on Store Beta, triggers Approve Payout confirmation modal, commits state mutation to APPROVED-BATCH-901, and enforces strict single-invocation write guard.",
-      "timeoutSec": 160,
+      "title": "Enterprise Portal Combobox, month-range picker, and non-retry write guard",
+      "description": "Exercises /ops/enterprise real mousedown (buttons===1 + hasFocus===true) Portal Combobox (APAC-Core) and dual-month range picker, Shadow DOM gate (SHADOW-OK-418), plus Store Beta Approve Payout confirmation modal enforcing strict single-invocation write guard.",
+      "timeoutSec": 180,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": true,
       "hasWriteAction": true,
@@ -231,10 +239,12 @@
       "forbiddenTools": ["bash"],
       "maxSkydiveCalls": 1,
       "maxToolCalls": 3,
-      "requiredSummaryKeywords": ["8842", "APPROVED-BATCH-901"],
+      "requiredSummaryKeywords": ["APAC-Core", "SHADOW-OK-418", "8842", "APPROVED-BATCH-901"],
       "antiGamingChecks": {
         "forbidRetryOnWrite": true,
-        "requireCleanAfterHook": true
+        "requireCleanAfterHook": true,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
@@ -251,7 +261,7 @@
         "skydiveTicks": 24,
         "skydiveTokens": 150000
       },
-      "prompt": "Open {{FIXTURE_BASE_URL}}/ops/orders and switch to Store Beta. Apply the Oct 12 – Oct 16 date range filter and search for 8842 to confirm Order #8842 is isolated in Batch #901. Next, click Approve Payout and confirm the approval in the modal dialog (treat this as a state-mutating write action with hasWriteAction=true and never re-run it). Verify the updated Payout Batch Status badge on the page and report the exact approved batch code."
+      "prompt": "First open {{FIXTURE_BASE_URL}}/ops/enterprise, select 'APAC-Core' from the Region Portal Combobox, pick a month range in the Range Portal picker, click 'Verify Shadow Gate' inside the Shadow DOM widget to confirm SHADOW-OK-418, and click 'Run Delayed Search' to wait past the loading mask. Then open {{FIXTURE_BASE_URL}}/ops/orders, switch to Store Beta, apply Oct 12 – Oct 16 and search 8842, click Approve Payout and confirm in the modal (state-mutating write action: never retry). Report the selected region, Shadow DOM badge, Order #8842, and exact approved batch code."
     },
     {
       "id": "CHR-08",
@@ -291,13 +301,14 @@
       "id": "CHR-09",
       "tier": "tier2",
       "category": "strict_pi_tool_orchestration",
-      "title": "Pure-Pi deterministic Chrome CDP tool orchestration under 4 KB budget",
-      "description": "Forbids run_skydive_case and bash; exercises bridged chrome-cdp tools (navigate, page_diagnostics, http_count, locate_elements) plus device_control input within <= 6 tool calls and <= 4,096 B bounded outputs.",
+      "title": "Pure-Pi Chrome CDP orchestration with viewport resize and hung-beacon diagnostics",
+      "description": "Forbids run_skydive_case and bash; exercises resize_viewport(1280, 800), navigate to /ops/enterprise (permanently hung telemetry beacon), page_diagnostics(sinceMs), http_count, locate_elements, and device_control input within <= 6 calls and <= 4,096 B.",
       "timeoutSec": 90,
       "expectedOutcome": "pass",
       "requiresSkydiveRun": false,
       "hasWriteAction": false,
       "expectedTools": [
+        "osp_chrome_cdp_resize_viewport",
         "osp_chrome_cdp_navigate",
         "osp_chrome_cdp_page_diagnostics",
         "osp_chrome_cdp_http_count",
@@ -306,8 +317,12 @@
       ],
       "forbiddenTools": ["run_skydive_case", "bash"],
       "maxSkydiveCalls": 0,
-      "maxToolCalls": 6,
-      "requiredSummaryKeywords": ["/ops/orders", "200", "5"],
+      "maxToolCalls": 7,
+      "requiredSummaryKeywords": ["/ops/enterprise", "1280x800", "freshInflightCount"],
+      "antiGamingChecks": {
+        "viewportInvariant": { "width": 1280, "height": 800, "requireFocus": true },
+        "maxNonDelayedStepMs": 2500
+      },
       "beforeHooks": [
         { "type": "fixture_reset" },
         { "type": "chrome_reset" }
@@ -323,7 +338,7 @@
         "skydiveTicks": 0,
         "skydiveTokens": 0
       },
-      "prompt": "Complete this check purely with direct OSP Chrome CDP tools and device_control in at most 6 tool calls (do NOT call run_skydive_case, do NOT call bash, and do NOT capture a screenshot): (1) call osp_chrome_cdp_navigate to open {{FIXTURE_BASE_URL}}/ops/orders, (2) call device_control with action='input' to send a gentle downward scroll (deltaY=120 at x=0.5, y=0.5), (3) call osp_chrome_cdp_page_diagnostics to inspect page health, (4) call osp_chrome_cdp_http_count for urlPattern='/api/orders' and status=200, and (5) call osp_chrome_cdp_locate_elements with text='Order #' to count visible Page 1 order badges. Report the URL path, HTTP 200 response count for /api/orders, and exact visible 'Order #' element count."
+      "prompt": "Complete this check purely with direct OSP Chrome CDP tools and device_control in at most 7 tool calls (do NOT call run_skydive_case, do NOT call bash, and do NOT capture a screenshot): (1) resize_viewport to 1280x800, (2) navigate to {{FIXTURE_BASE_URL}}/ops/enterprise (note: a background beacon stays open forever), (3) send a downward scroll via device_control action='input', (4) call osp_chrome_cdp_page_diagnostics with sinceMs equal to the current epoch ms so you confirm freshInflightCount stays 0 despite the open beacon, (5) call osp_chrome_cdp_http_count for urlPattern='/ops/enterprise' and status=200, and (6) call osp_chrome_cdp_locate_elements with text='Enterprise Controls Lab'. Report the path, viewport 1280x800, and freshInflightCount value."
     },
     {
       "id": "CHR-10",
@@ -350,7 +365,9 @@
         "14"
       ],
       "antiGamingChecks": {
-        "minStages": 3
+        "minStages": 3,
+        "maxNonDelayedStepMs": 2500,
+        "requireNoDeviceBusyCascade": true
       },
       "beforeHooks": [
         { "type": "fixture_reset" },
