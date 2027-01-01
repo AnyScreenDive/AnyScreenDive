@@ -361,7 +361,6 @@ export async function tryStartSelkiesWayland(opts: {
   readonly signal?: AbortSignal;
 }): Promise<SelkiesWaylandHandle | null> {
   try {
-    // Do NOT pass per-device AbortSignal into the shared inflight install task.
     const binPath = await raceCallerAbort(
       ensureSelkiesBinary({
         dataDir: opts.pluginDataDir,
