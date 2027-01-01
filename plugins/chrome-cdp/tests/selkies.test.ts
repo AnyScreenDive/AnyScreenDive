@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -16,14 +15,10 @@ import {
 import {
   INVALID_SELKIES_BIN_ERROR,
   SELKIES_VERSION,
-  SELKIES_WHEELS,
   ensureSelkiesBinary,
-  extractSelkiesWheel,
   getSelkiesRuntimeStatus,
-  parsePyPiWheelUrl,
+  isSelkiesDisabledByEnv,
   resolveCachedOrEnvSelkiesBinary,
-  resolveSelkiesWheelSpec,
-  sanitizeSelkiesError,
   sweepStaleSelkiesTemps,
 } from "../src/selkies-runtime.ts";
 import {
@@ -38,98 +33,57 @@ import {
 } from "../src/selkies-session.ts";
 
 describe("Selkies runtime helpers and Wayland launch config", () => {
-  it("prefers #sha256 match, enforces http/https scheme, and rejects mismatched SHA-256", async () => {
-    const html = `
-      <a href="ftp://files.example.org/selkies-${SELKIES_VERSION}-cp312-cp312-manylinux_2_17_x86_64.whl#sha256=${SELKIES_WHEELS.x64.sha256}">bad-scheme</a>
-      <a href="https://files.example.org/selkies-${SELKIES_VERSION}-cp311-cp311-manylinux_2_17_x86_64.whl#sha256=aaa">wrong-abi</a>
-      <a href="https://files.example.org/selkies-${SELKIES_VERSION}-cp312-cp312-manylinux_2_17_x86_64.whl#sha256=${SELKIES_WHEELS.x64.sha256}">exact-x64</a>
-      <a href="../../packages/selkies-${SELKIES_VERSION}-cp312-cp312-manylinux_2_28_aarch64.whl#sha256=bbb">arm64</a>
-    `;
-    const x64Url = parsePyPiWheelUrl(html, "https://pypi.org/simple/selkies/", SELKIES_WHEELS.x64);
-    assert.equal(x64Url, `https://files.example.org/selkies-${SELKIES_VERSION}-cp312-cp312-manylinux_2_17_x86_64.whl`);
-    const armUrl = parsePyPiWheelUrl(html, "https://pypi.org/simple/selkies/", SELKIES_WHEELS.arm64);
-    assert.equal(armUrl, `https://pypi.org/packages/selkies-${SELKIES_VERSION}-cp312-cp312-manylinux_2_28_aarch64.whl`);
-    assert.equal(resolveSelkiesWheelSpec("riscv64"), null);
+  it("disables Selkies by default and requires explicit env opt-in", () => {
+    assert.equal(isSelkiesDisabledByEnv({}), true);
+    assert.equal(isSelkiesDisabledByEnv({ ANYSCREENDIVE_CHROME_STREAM_BACKEND: "screencast" }), true);
+    assert.equal(isSelkiesDisabledByEnv({ ANYSCREENDIVE_CHROME_STREAM_BACKEND: "selkies" }), false);
+    assert.equal(isSelkiesDisabledByEnv({ ANYSCREENDIVE_CHROME_STREAM_BACKEND: " Selkies " }), false);
+    assert.equal(getSelkiesRuntimeStatus("/tmp/asd-no-selkies", {}, "linux").state, "disabled");
     assert.equal(getSelkiesRuntimeStatus("/tmp/asd-no-selkies", { ANYSCREENDIVE_CHROME_STREAM_BACKEND: "screencast" }, "linux").state, "disabled");
-    assert.equal(getSelkiesRuntimeStatus("/tmp/asd-no-selkies", {}, "darwin").state, "disabled");
-
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "asd-selkies-test-"));
-    try {
-      const dummy = path.join(tmp, "bad.whl");
-      await fs.writeFile(dummy, "not-a-wheel");
-      await assert.rejects(
-        () => extractSelkiesWheel(dummy, path.join(tmp, "out"), "0".repeat(64)),
-        /SHA-256 mismatch/,
-      );
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
+    assert.equal(getSelkiesRuntimeStatus("/tmp/asd-no-selkies", { ANYSCREENDIVE_CHROME_STREAM_BACKEND: "selkies" }, "darwin").state, "disabled");
+    assert.equal(getSelkiesRuntimeStatus("/tmp/asd-no-selkies", { ANYSCREENDIVE_CHROME_STREAM_BACKEND: "selkies" }, "linux").state, "unavailable");
   });
 
-  it("fails closed when ANYSCREENDIVE_SELKIES_BIN is missing or non-executable", async () => {
+  it("resolves only local Selkies binaries when explicitly enabled and never downloads", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "asd-selkies-bin-"));
     try {
+      const optInEnv = { ANYSCREENDIVE_CHROME_STREAM_BACKEND: "selkies" };
+      const explicitBin = path.join(tmp, "selkies");
+      await fs.writeFile(explicitBin, "#!/bin/sh\n", { mode: 0o755 });
+      const disabledEnv = { ANYSCREENDIVE_SELKIES_BIN: explicitBin };
+      assert.equal(resolveCachedOrEnvSelkiesBinary(tmp, disabledEnv, "linux"), null);
+      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: disabledEnv, platform: "linux" }), null);
+
       const missing = path.join(tmp, "missing-selkies");
-      const missingEnv = { ANYSCREENDIVE_SELKIES_BIN: missing };
+      const missingEnv = { ...optInEnv, ANYSCREENDIVE_SELKIES_BIN: missing };
       assert.equal(resolveCachedOrEnvSelkiesBinary(tmp, missingEnv, "linux"), null);
       const missingStatus = getSelkiesRuntimeStatus(tmp, missingEnv, "linux");
       assert.equal(missingStatus.state, "unavailable");
       assert.equal(missingStatus.error, INVALID_SELKIES_BIN_ERROR);
-      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: missingEnv, platform: "linux", arch: "x64" }), null);
+      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: missingEnv, platform: "linux" }), null);
 
       const nonExec = path.join(tmp, "non-exec-selkies");
       await fs.writeFile(nonExec, "#!/bin/sh\n", { mode: 0o644 });
-      const nonExecEnv = { ANYSCREENDIVE_SELKIES_BIN: nonExec };
+      const nonExecEnv = { ...optInEnv, ANYSCREENDIVE_SELKIES_BIN: nonExec };
       assert.equal(resolveCachedOrEnvSelkiesBinary(tmp, nonExecEnv, "linux"), null);
       assert.equal(getSelkiesRuntimeStatus(tmp, nonExecEnv, "linux").state, "unavailable");
-      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: nonExecEnv, platform: "linux", arch: "x64" }), null);
+      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: nonExecEnv, platform: "linux" }), null);
 
       await fs.chmod(nonExec, 0o755);
       assert.equal(resolveCachedOrEnvSelkiesBinary(tmp, nonExecEnv, "linux"), nonExec);
       assert.equal(getSelkiesRuntimeStatus(tmp, nonExecEnv, "linux").state, "ready");
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  });
+      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: nonExecEnv, platform: "linux" }), nonExec);
 
-  it("enforces install failure cooldown and sanitizes exposed liveViewError", async () => {
-    assert.equal(
-      sanitizeSelkiesError("Failed at https://user:secret@mirror.example.org/simple/selkies/?token=xyz#h for /home/alice/.cache/foo.whl stderr: Traceback line"),
-      "Failed at https://mirror.example.org for [path] [stderr omitted]",
-    );
+      // Explicit opt-in without a local binary resolves to null and creates no download artifacts.
+      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: optInEnv, platform: "linux" }), null);
+      await assert.rejects(() => fs.stat(path.join(tmp, "runtimes")));
 
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "asd-selkies-cooldown-"));
-    let hits = 0;
-    const server = http.createServer((req, res) => {
-      hits += 1;
-      if (req.url === "/selkies/") {
-        res.writeHead(200, { "content-type": "text/html" });
-        res.end(`<a href="/selkies-${SELKIES_VERSION}-cp312-cp312-${SELKIES_WHEELS.x64.filenameTag}.whl#sha256=${SELKIES_WHEELS.x64.sha256}">bad</a>`);
-        return;
-      }
-      res.writeHead(200, { "content-type": "application/octet-stream" });
-      res.end("corrupt-wheel");
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const addr = server.address() as { port: number };
-    const env = { ANYSCREENDIVE_PYPI_INDEX_URL: `http://127.0.0.1:${addr.port}` };
-    try {
-      await assert.rejects(
-        () => ensureSelkiesBinary({ dataDir: tmp, env, platform: "linux", arch: "x64" }),
-        /SHA-256 mismatch/,
-      );
-      const hitsAfterFirst = hits;
-      assert.ok(hitsAfterFirst >= 2);
-      const status = getSelkiesRuntimeStatus(tmp, env, "linux");
-      assert.equal(status.state, "unavailable");
-      assert.ok(status.error && !status.error.includes(tmp));
-
-      // Second call within 60s cooldown must fail immediately without re-hitting index.
-      await assert.rejects(
-        () => ensureSelkiesBinary({ dataDir: tmp, env, platform: "linux", arch: "x64" }),
-        /SHA-256 mismatch/,
-      );
-      assert.equal(hits, hitsAfterFirst);
+      const cached = path.join(tmp, "runtimes", `selkies-${SELKIES_VERSION}`, "bin", "selkies");
+      await fs.mkdir(path.dirname(cached), { recursive: true });
+      await fs.writeFile(cached, "#!/bin/sh\n", { mode: 0o755 });
+      assert.equal(resolveCachedOrEnvSelkiesBinary(tmp, optInEnv, "linux"), cached);
+      assert.equal(getSelkiesRuntimeStatus(tmp, optInEnv, "linux").state, "ready");
+      assert.equal(await ensureSelkiesBinary({ dataDir: tmp, env: optInEnv, platform: "linux" }), cached);
 
       // Stale temp sweep removes dead-PID staging artifacts only.
       const runtimesDir = path.join(tmp, "runtimes");
@@ -141,7 +95,6 @@ describe("Selkies runtime helpers and Wayland launch config", () => {
       await assert.rejects(() => fs.stat(deadTmp));
       assert.ok((await fs.stat(liveTmp)).isDirectory());
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
       await fs.rm(tmp, { recursive: true, force: true });
     }
   });

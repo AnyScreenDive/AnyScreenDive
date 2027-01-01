@@ -11,7 +11,7 @@ import { parseImageDimensions } from "../src/jpeg-size.ts";
 describe("chrome-cdp live headless integration", async () => {
   const prevBackend = process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND;
   before(() => {
-    process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND = "screencast";
+    delete process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND;
   });
   after(() => {
     if (prevBackend === undefined) delete process.env.ANYSCREENDIVE_CHROME_STREAM_BACKEND;
@@ -333,16 +333,15 @@ describe("chrome-cdp live headless integration", async () => {
       assert.ok(plugin.manifest.features?.includes(OSP_FEATURES.LIVE_VIEW));
       assert.equal(plugin.manifest.openStreamTimeoutMs, 15_000);
       assert.ok(device.capabilities.inputs.includes("resize"));
-      const isSelkies = device.meta?.streamBackend === "selkies";
-      assert.equal(device.capabilities.nativeWidth, isSelkies ? 1280 : 2560);
-      assert.equal(device.capabilities.nativeHeight, isSelkies ? 720 : 1440);
+      assert.equal(device.meta?.streamBackend, "screencast");
+      assert.equal(device.capabilities.nativeWidth, 2560);
+      assert.equal(device.capabilities.nativeHeight, 1440);
       assert.equal(device.capabilities.logicalWidth, 1280);
       assert.equal(device.capabilities.logicalHeight, 720);
-      assert.equal(device.capabilities.scaleFactor, isSelkies ? 1 : 2);
-      assert.equal(device.meta?.deviceScaleFactor, isSelkies ? 1 : 2);
+      assert.equal(device.capabilities.scaleFactor, 2);
+      assert.equal(device.meta?.deviceScaleFactor, 2);
       assert.equal(device.meta?.devtoolsPath, `/devtools/chrome/${encodeURIComponent(device.id)}/json/list`);
-      if (isSelkies) assert.equal(typeof device.liveView?.path, "string");
-      else assert.equal(device.liveView, undefined);
+      assert.equal(device.liveView, undefined);
       assert.equal(device.meta?.quality, 85);
       assert.equal(device.meta?.generation, 1);
       assert.equal((await plugin.listDevices()).length, 1);
