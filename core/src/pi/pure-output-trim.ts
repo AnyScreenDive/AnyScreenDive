@@ -402,11 +402,30 @@ export function summarizeToolArgs(toolName: string, args: unknown): string {
   return keys.length ? capText(keys.join(", "), 100) : "";
 }
 
+export function serializedTextBlockBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify([{ type: "text", text }]), "utf8");
+}
+
+export function truncateForTextBlock(raw: string, maxSerializedBytes = MAX_OUTPUT_PREVIEW_BYTES): string {
+  let limit = Math.min(Buffer.byteLength(raw, "utf8"), maxSerializedBytes);
+  let out = truncateUtf8(raw, limit);
+  while (serializedTextBlockBytes(out) > maxSerializedBytes && limit > 32) {
+    const excess = serializedTextBlockBytes(out) - maxSerializedBytes;
+    limit = Math.max(32, limit - Math.max(16, excess));
+    out = truncateUtf8(raw, limit);
+  }
+  return out;
+}
+
 export function formatSkydiveResultSummary(
   payload: Record<string, unknown>,
   opts?: SkydiveSummaryOptions,
 ): string {
-  const maxBytes = posInt(opts?.maxBytes) ?? MAX_SKYDIVE_SUMMARY_BYTES;
+  const explicitMax = posInt(opts?.maxBytes);
+  const maxBytes = explicitMax ?? MAX_SKYDIVE_SUMMARY_BYTES;
+  const fitsBudget = (text: string): boolean =>
+    Buffer.byteLength(text, "utf8") <= maxBytes &&
+    (explicitMax !== null || serializedTextBlockBytes(text) <= MAX_OUTPUT_PREVIEW_BYTES);
   const note = opts?.summaryNote ?? SKYDIVE_SUMMARY_NOTE;
   const cap = (value: unknown, max: number, label: string): string => {
     const s = String(value ?? "").trim();
@@ -440,7 +459,7 @@ export function formatSkydiveResultSummary(
     delete boundedPayload.forensics;
   }
   const compact = render(boundedPayload);
-  if (Buffer.byteLength(compact, "utf8") <= maxBytes) return compact;
+  if (fitsBudget(compact)) return compact;
 
   const workingStages = Array.isArray(boundedPayload.stages)
     ? boundedPayload.stages.map((raw) => {
@@ -479,7 +498,7 @@ export function formatSkydiveResultSummary(
   };
 
   let out = render(body);
-  if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
+  if (fitsBudget(out)) return out;
 
   // Gracefully trim the longest stage note first so `ledger` and verdicts remain intact.
   const shrinkLongestStageField = (fields: readonly string[]): boolean => {
@@ -513,27 +532,27 @@ export function formatSkydiveResultSummary(
     return true;
   };
 
-  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > maxBytes; i++) {
+  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
     if (!shrinkLongestStageField(["evidence", "auditReason", "why", "observed"])) break;
     out = render(body);
   }
-  for (let i = 0; i < 200 && Buffer.byteLength(out, "utf8") > maxBytes; i++) {
+  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
     if (!shrinkLongestStageField(["point", "name"])) break;
     out = render(body);
   }
   for (const limit of [160, 64, 0]) {
-    if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
+    if (fitsBudget(out)) return out;
     if (limit === 0) delete body.error;
     else if (typeof payload.error === "string") body.error = cap(payload.error, limit, "error");
     out = render(body);
   }
   const hadForensics = Boolean(body.forensics);
   for (const key of ["stages", "forensics", "failedStages", ...(hadForensics ? ["ledger"] : [])]) {
-    if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
+    if (fitsBudget(out)) return out;
     delete body[key];
     out = render(body);
   }
-  return truncateUtf8(out, maxBytes);
+  return explicitMax !== null ? truncateUtf8(out, maxBytes) : truncateForTextBlock(out, MAX_OUTPUT_PREVIEW_BYTES);
 }
 
 export interface BridgedToolReplyContent {

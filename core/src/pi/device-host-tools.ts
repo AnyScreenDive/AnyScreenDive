@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { CorePiExtensionHooks } from "../server/extension-types.ts";
 import { cropImageInWorker } from "../services/image-ops-client.ts";
 import type { HostToolDefinition, HostToolsContext } from "./host-tools.ts";
-import { truncateUtf8 } from "./pure-output-trim.ts";
+import { truncateForTextBlock } from "./pure-output-trim.ts";
 
 export const BROWSER_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   open_url: ["navigate", "open_url"],
@@ -70,7 +70,7 @@ const reviewSchema = z.object({
 });
 
 function reply(details: Record<string, unknown>) {
-  return { content: [{ type: "text" as const, text: truncateUtf8(JSON.stringify(details), 4096) }], details };
+  return { content: [{ type: "text" as const, text: truncateForTextBlock(JSON.stringify(details), 4096) }], details };
 }
 
 export function createDeviceHostTools(ctx: HostToolsContext, extension?: CorePiExtensionHooks): HostToolDefinition[] {

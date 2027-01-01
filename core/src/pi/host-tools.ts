@@ -34,7 +34,7 @@ import {
   type AskUserRequest,
   type AskUserRuntimeState,
 } from "./pure-ask-user.ts";
-import { formatBridgedToolResultContent, formatSkydiveResultSummary } from "./pure-output-trim.ts";
+import { formatBridgedToolResultContent, formatSkydiveResultSummary, truncateForTextBlock } from "./pure-output-trim.ts";
 
 export interface HostToolDefinition {
   readonly name: string;
@@ -168,6 +168,24 @@ function makeTextReply(text: string, details: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text }], details };
 }
 
+export function resolveSkydivePrompt(
+  input: { readonly prompt?: string; readonly goal?: string; readonly useOriginalUserPrompt?: boolean },
+  originalUserPrompt?: string,
+): string {
+  if (input.useOriginalUserPrompt) {
+    const orig = originalUserPrompt?.trim();
+    if (orig) return orig;
+  }
+  const rawPrompt = input.prompt?.trim() ?? "";
+  const goal = input.goal?.trim() ?? "";
+  if (rawPrompt && goal) {
+    if (rawPrompt.includes(goal)) return rawPrompt;
+    if (goal.includes(rawPrompt)) return goal;
+    return `${goal}\n\n${rawPrompt}`;
+  }
+  return rawPrompt || goal;
+}
+
 export function wrapWithPiDefineTool(runtime: PiRuntime | undefined, def: HostToolDefinition): HostToolDefinition {
   if (!runtime?.defineTool) return def;
   return runtime.defineTool(def as unknown as Parameters<PiRuntime["defineTool"]>[0]) as unknown as HostToolDefinition;
@@ -226,9 +244,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         ...runOptions
       } = parsed.data;
       const defaults = ctx.getDefaultSkydiveConfig();
-      let prompt =
-        (useOriginalUserPrompt ? ctx.getOriginalUserPrompt?.() : undefined) ||
-        (goal && rawPrompt && goal !== rawPrompt ? `${goal}\n${rawPrompt}` : goal || rawPrompt);
+      let prompt = resolveSkydivePrompt(
+        { prompt: rawPrompt, goal, useOriginalUserPrompt },
+        ctx.getOriginalUserPrompt?.(),
+      );
       if (!prompt && runOptions.retryOfRunId) {
         const retryDir = path.resolve(defaults.runsDir, runOptions.retryOfRunId);
         const goalPath = path.join(retryDir, "goal.txt");
@@ -410,7 +429,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           idempotent: action !== "new_tab" && action !== "close_tab",
           timeoutMs: OSP_TIMEOUTS_MS.TOOL_DEFAULT,
         });
-        return { content: formatted.content, details: { ...(response.data ?? {}), ...formatted.details } };
+        const boundedContent = formatted.content.map((part) =>
+          part.type === "text" ? { ...part, text: truncateForTextBlock(part.text, 4096) } : part,
+        );
+        return { content: boundedContent, details: { ...(response.data ?? {}), ...formatted.details } };
       }
       if (!parsed.success || parsed.data.action !== "input" || !parsed.data.events?.length) {
         const message = !parsed.success
@@ -426,7 +448,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           ? (Math.trunc(parsed.data.expectedGeneration) as GenerationId)
           : ctx.getGeneration?.();
       const resp = await ctx.port.sendInput(ctx.deviceId, parsed.data.events, expectedGen, { signal });
-      return makeTextReply(JSON.stringify(resp), { ...resp });
+      return makeTextReply(truncateForTextBlock(JSON.stringify(resp), 4096), { ...resp });
     },
   };
 

@@ -5,9 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseDeviceId, parseGenerationId, parsePluginId, type ToolkitSpec } from "@anyscreendive/protocol";
-import { createHostTools, RunSkydiveCaseParamsSchema, type HostToolsContext } from "../src/pi/host-tools.ts";
+import { createHostTools, resolveSkydivePrompt, RunSkydiveCaseParamsSchema, type HostToolsContext } from "../src/pi/host-tools.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
-import { formatSkydiveResultSummary, summarizeToolArgs } from "../src/pi/pure-output-trim.ts";
+import { formatSkydiveResultSummary, serializedTextBlockBytes, summarizeToolArgs } from "../src/pi/pure-output-trim.ts";
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { recordSkydiveReview, assertWriteRetryAllowed, resolveReviewRun } from "../src/skydive/run-review.ts";
@@ -239,6 +239,61 @@ test("device_control precedence, enum deduplication, non-web back fallback, brid
   assert.equal(bigForensics.runDirectoryPath, "/tmp/r-for");
   assert.equal("forensics" in bigForensics, false);
   assert.deepEqual(bigForensics.ledger, [{ key: "id", value: "ORD-9", stageIndex: 1 }]);
+
+  // When both short goal and detailed prompt are passed, resolveSkydivePrompt preserves full assertions.
+  assert.equal(
+    resolveSkydivePrompt({
+      goal: "Verify three claims on Store Beta",
+      prompt: "Switch to Store Beta and assert Gross Total == $9,999.99",
+    }),
+    "Verify three claims on Store Beta\n\nSwitch to Store Beta and assert Gross Total == $9,999.99",
+  );
+  assert.equal(
+    resolveSkydivePrompt({
+      goal: "Switch to Store Beta",
+      prompt: "Switch to Store Beta and assert Gross Total == $9,999.99",
+    }),
+    "Switch to Store Beta and assert Gross Total == $9,999.99",
+  );
+  assert.equal(resolveSkydivePrompt({ goal: "Only goal" }), "Only goal");
+  assert.equal(
+    resolveSkydivePrompt({ goal: "Short", prompt: "Detailed", useOriginalUserPrompt: true }, "Original user prompt"),
+    "Original user prompt",
+  );
+
+  // Serialized [{ type: "text", text }] payload for multi-stage JSON-heavy Skydive runs never exceeds 4096 bytes.
+  const multiStageHeavy = formatSkydiveResultSummary({
+    ok: true,
+    runId: "run-heavy-quotes",
+    status: "passed",
+    outcome: "pass",
+    stagesPassed: 5,
+    totalStages: 5,
+    runDirectoryPath: "/home/mv/.local/share/anyscreendive/skydive-runs/run-heavy-quotes",
+    stages: Array.from({ length: 5 }, (_, idx) => ({
+      stageIndex: idx + 1,
+      name: `Stage ${idx + 1} with "quoted" UI target and tooltip check`,
+      status: "pass",
+      outcome: "pass",
+      evidence: `Observed tooltip "Includes 2.5% gateway settlement fee" and badge "PENDING-BATCH-901" on row ${idx + 1}. `.repeat(3),
+      assertions: [
+        {
+          point: `Verify row ${idx + 1} "Gross Total" and "Invoice Ref"`,
+          ok: true,
+          verdict: "pass",
+          evidence: `Matched "$1,240.00" and "#INV-401${idx}" verbatim on screen.`,
+        },
+      ],
+    })),
+    ledger: Array.from({ length: 8 }, (_, idx) => ({
+      key: `metric_${idx}`,
+      value: `"$2,678.90" / "TRK-2026-884${idx}"`,
+      stageIndex: (idx % 5) + 1,
+    })),
+  });
+  assert.ok(Buffer.byteLength(multiStageHeavy, "utf8") <= 4000);
+  assert.ok(serializedTextBlockBytes(multiStageHeavy) <= 4096);
+  assert.equal(JSON.parse(multiStageHeavy.split("\n")[1]!).runId, "run-heavy-quotes");
 });
 
 test("assertWriteRetryAllowed handles interrupted runs without summary.json and host-tools inherits goal.txt", async () => {
