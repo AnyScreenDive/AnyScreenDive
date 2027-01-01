@@ -74,6 +74,10 @@ export function upsertTab(tabs: readonly ChromeTabInfo[], tab: ChromeTabInfo): C
   return next;
 }
 
+function findHeader(headers: Record<string, unknown>, name: string): string | null {
+  return nonEmptyStr(Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1]);
+}
+
 export async function handleFetchRequestPaused(opts: {
   client: CdpClient;
   params: Record<string, unknown>;
@@ -88,6 +92,31 @@ export async function handleFetchRequestPaused(opts: {
   const method = String(req.method ?? "GET").toUpperCase();
   const postData = typeof req.postData === "string" ? req.postData : "";
   const resourceType = typeof opts.params.resourceType === "string" ? opts.params.resourceType : "Other";
+  const requestHeaders = asRecord(req.headers) ?? {};
+  const origin = findHeader(requestHeaders, "origin");
+  const requestedMethod = method === "OPTIONS" ? findHeader(requestHeaders, "access-control-request-method") : null;
+  const fulfill = async (responseCode: number, responseHeaders: Array<{ name: string; value: string }>, body = "") => {
+    opts.network.markMockedResponse(url, method);
+    opts.network.networkLog.record({ url, method, status: responseCode, resourceType, mocked: true, tsMs: Date.now() });
+    await opts.client.Fetch.fulfillRequest({
+      requestId,
+      responseCode,
+      responseHeaders,
+      body: Buffer.from(body, "utf8").toString("base64"),
+    }).catch(() => {});
+  };
+
+  if (origin && requestedMethod && opts.network.matchesMockPreflight(url, requestedMethod)) {
+    if (!opts.isCurrentClient()) return;
+    await fulfill(204, [
+      { name: "access-control-allow-origin", value: origin },
+      { name: "access-control-allow-credentials", value: "true" },
+      { name: "access-control-allow-methods", value: requestedMethod },
+      { name: "access-control-allow-headers", value: findHeader(requestHeaders, "access-control-request-headers") ?? "*" },
+      { name: "vary", value: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers" },
+    ]);
+    return;
+  }
 
   const mockMatch = opts.network.matchMockAndRecord(url, method, postData);
   if (mockMatch) {
@@ -100,23 +129,20 @@ export async function handleFetchRequestPaused(opts: {
       return;
     }
     const { body, contentType } = resolveMockPayload(rule, hitIndex);
-    const headerMap = new Map<string, { name: string; value: string }>();
-    headerMap.set("content-type", { name: "content-type", value: contentType });
-    for (const [k, v] of Object.entries(rule.response.headers)) {
-      headerMap.set(k.toLowerCase(), { name: k, value: v });
+    const headers = new Map([["content-type", { name: "content-type", value: contentType }]]);
+    if (origin) {
+      headers.set("access-control-allow-origin", { name: "access-control-allow-origin", value: origin });
+      headers.set("access-control-allow-credentials", { name: "access-control-allow-credentials", value: "true" });
+      headers.set("vary", { name: "vary", value: "Origin" });
     }
-    opts.network.markMockedResponse(url, method);
-    opts.network.networkLog.record({ url, method, status: rule.response.status, resourceType, mocked: true, tsMs: Date.now() });
-    await opts.client.Fetch.fulfillRequest({
-      requestId,
-      responseCode: rule.response.status,
-      responseHeaders: [...headerMap.values()],
-      body: Buffer.from(body, "utf8").toString("base64"),
-    }).catch(() => {});
+    for (const [name, value] of Object.entries(rule.response.headers)) {
+      headers.set(name.toLowerCase(), { name, value });
+    }
+    await fulfill(rule.response.status, [...headers.values()], body);
     return;
   }
 
-  const mergedHeaders = opts.network.computeMergedHeaders(url, asRecord(req.headers) ?? {});
+  const mergedHeaders = opts.network.computeMergedHeaders(url, requestHeaders);
   await opts.client.Fetch.continueRequest({
     requestId,
     ...(mergedHeaders ? { headers: mergedHeaders } : {}),

@@ -234,7 +234,7 @@ function bodyMatches(expected: HttpMockRule["match"]["body"], postData: string):
 
 export function matchHttpMock(
   rules: readonly HttpMockRule[],
-  req: { url: string; method: string; postData?: string },
+  req: { url: string; method: string; postData?: string; preflight?: boolean },
 ): HttpMockRule | null {
   const rm = (req.method || "GET").trim().toUpperCase();
   let searchParams: URLSearchParams;
@@ -250,6 +250,8 @@ export function matchHttpMock(
     if (!urlMatchesPattern(req.url, rule.match.url)) continue;
     const queryEntries = Object.entries(rule.match.query);
     if (!queryEntries.every(([k, v]) => searchParams.getAll(k).includes(v))) continue;
+    // A preflight carries no body. Only grant it when the rule covers every possible body.
+    if (req.preflight && rule.match.body !== null) continue;
     if (!bodyMatches(rule.match.body, req.postData ?? "")) continue;
     const score: readonly [number, number, number, number] = [
       queryEntries.length,

@@ -173,6 +173,10 @@ export class WebNetworkState {
     return buildFetchPatterns(this.mockRules, this.headerRules, Object.keys(this.globalHeaders).length > 0);
   }
 
+  matchesMockPreflight(url: string, method: string): boolean {
+    return matchHttpMock(this.mockRules, { url, method, preflight: true }) !== null;
+  }
+
   matchMockAndRecord(url: string, method: string, postData = ""): { rule: HttpMockRule; hitIndex: number } | null {
     const matched = matchHttpMock(this.mockRules, { url, method, postData });
     if (!matched) return null;

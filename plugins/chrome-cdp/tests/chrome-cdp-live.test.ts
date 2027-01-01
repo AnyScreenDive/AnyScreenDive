@@ -20,6 +20,92 @@ describe("chrome-cdp live headless integration", async () => {
   const builds = await discoverBrowserBuilds();
   const hasBrowser = builds.length > 0;
 
+  it("fulfills credentialed cross-origin requests and preserves the mock sequence across preflights", { skip: !hasBrowser, timeout: 25_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-cors-"));
+    cleanup.defer(() => fs.rm(dataDir, { recursive: true, force: true }));
+    const forwarded: string[] = [];
+    const api = http.createServer((req, res) => {
+      forwarded.push(`${req.method} ${req.url}`);
+      res.writeHead(404).end();
+    });
+    const listen = async (server: http.Server) => {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      cleanup.defer(() => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    };
+    const apiUrl = await listen(api);
+    const { resolve: reportResult, promise: reported } = Promise.withResolvers<unknown>();
+    const appUrl = await listen(http.createServer(async (req, res) => {
+      if (req.url === "/result") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        reportResult(JSON.parse(body));
+        res.writeHead(204).end();
+        return;
+      }
+      res.setHeader("Content-Type", "text/html");
+      res.end(`<script>
+        const api = ${JSON.stringify(apiUrl)};
+        async function request(path, init = {}) {
+          const res = await fetch(api + path, { credentials: "include", ...init });
+          return { status: res.status, text: await res.text(), vary: res.headers.get("vary") };
+        }
+        (async () => {
+          const simple = await request("/simple");
+          const post = { method: "POST", headers: { "X-Fixture": "value" } };
+          const first = await request("/sequence", post);
+          const second = await request("/sequence", post);
+          const rejected = await request("/denied").then(() => false, () => true);
+          const wrongOrigin = await request("/wrong-origin").then(() => false, () => true);
+          return { simple, first, second, rejected, wrongOrigin };
+        })().catch((error) => ({ error: String(error) })).then((result) =>
+          fetch("/result", { method: "POST", body: JSON.stringify(result) })
+        );
+      </script>`);
+    }));
+    const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: console });
+    cleanup.defer(() => plugin.stop());
+    const device = await plugin.createDevice!({ name: "CORS fixtures", headless: true });
+    const mock = await plugin.callTool(device.id, "chrome-cdp", "set_http_mock", {
+      args: { rules: [
+        { match: { url: `${apiUrl}/simple` }, response: { text: "simple", headers: { "Access-Control-Expose-Headers": "Vary" } } },
+        { name: "sequence", match: { url: `${apiUrl}/sequence`, method: "POST" }, response: {
+          sequence: ["first", "second"],
+          headers: { "AcCeSs-CoNtRoL-AlLoW-OrIgIn": appUrl, "Access-Control-Expose-Headers": "Vary", VaRy: "Accept" },
+        } },
+        { match: { url: `${apiUrl}/denied` }, response: { text: "denied", headers: { "Access-Control-Allow-Credentials": "false" } } },
+        { match: { url: `${apiUrl}/wrong-origin` }, response: { text: "denied", headers: { "Access-Control-Allow-Origin": "https://example.org" } } },
+      ] },
+    });
+    assert.equal(mock.ok, true, mock.error ?? mock.summary);
+    const navigation = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: appUrl } });
+    assert.ok(navigation.ok && navigation.data?.committed, navigation.error ?? navigation.summary);
+    const deadline = AbortSignal.timeout(5_000);
+    const result = await Promise.race([
+      reported,
+      new Promise((_, reject) => deadline.addEventListener("abort", () => reject(deadline.reason), { once: true })),
+    ]);
+    assert.deepEqual(result, {
+      simple: { status: 200, text: "simple", vary: "Origin" },
+      first: { status: 200, text: "first", vary: "Accept" },
+      second: { status: 200, text: "second", vary: "Accept" },
+      rejected: true,
+      wrongOrigin: true,
+    });
+    assert.deepEqual(forwarded, []);
+    const preflights = await plugin.callTool(device.id, "chrome-cdp", "http_count", {
+      args: { urlPattern: `${apiUrl}/sequence`, method: "OPTIONS", status: 204, mocked: true, minCount: 1 },
+    });
+    assert.equal(preflights.ok, true, preflights.error ?? preflights.summary);
+    const diag = await plugin.callTool(device.id, "chrome-cdp", "page_diagnostics", { args: {} });
+    const summary = diag.data?.mockSummary as { rules: { name: string; hits: number }[] };
+    assert.equal(summary.rules.find((rule) => rule.name === "sequence")?.hits, 2);
+  });
+
   it("streams the whole Chrome viewport from the first JPEG", { skip: !hasBrowser, timeout: 25_000 }, async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-viewport-"));
     const server = http.createServer((_, res) => {

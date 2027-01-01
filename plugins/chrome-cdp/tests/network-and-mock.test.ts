@@ -65,6 +65,27 @@ describe("URL matching and HTTP mock selection", () => {
     assert.deepEqual(resolveMockPayload(rule!, 99), { body: "done", contentType: "text/plain; charset=utf-8" });
   });
 
+  it("probes mock preflights by URL, method, and query without recording a sequence hit", () => {
+    const state = new WebNetworkState();
+    const url = "https://example.org/sequence?fixture=1";
+    state.setMocks(normalizeMockRules([{
+      name: "sequence",
+      match: { url: "/sequence", method: "POST", query: { fixture: "1" } },
+      response: { status: 200, sequence: ["first", "second"], delayMs: 0, abort: false },
+      minHits: 1,
+    }, {
+      match: { url: "/body-specific", method: "POST", body: { fixture: true } },
+      response: { status: 200, delayMs: 0, abort: false },
+      minHits: 0,
+    }]));
+    assert.equal(state.matchesMockPreflight(url, "POST"), true);
+    assert.equal(state.matchesMockPreflight(url, "DELETE"), false);
+    assert.equal(state.matchesMockPreflight("https://example.org/sequence?fixture=0", "POST"), false);
+    assert.equal(state.matchesMockPreflight("https://example.org/body-specific", "POST"), false);
+    assert.equal(state.getMockSummary().totalHits, 0);
+    assert.equal(state.matchMockAndRecord(url, "POST")?.hitIndex, 1);
+  });
+
   it("deduplicates Fetch.enable patterns and merges scoped headers case-insensitively", () => {
     const rules = normalizeMockRules([
       { name: "m1", match: { url: "/api/v1" }, response: { status: 200, delayMs: 0, abort: false }, minHits: 0 },
