@@ -104,6 +104,26 @@ test("omitted screenshot placeholders preserve compact source provenance", () =>
   assert.ok(runOmitted.text?.includes("run=run-abc"));
   assert.ok(runOmitted.text?.includes("frame=frames/ckpt_S01_settled.jpg"));
 
+  // Never prune unseen parallel tool-result images returned after the latest assistant message.
+  const parallel = pruneInTurnScreenshots(
+    [
+      { role: "user", content: "compare frames" },
+      { role: "assistant", content: "reading old" },
+      { role: "toolResult", toolName: "read", content: [{ type: "image", mimeType: "image/jpeg", data: "old" }] },
+      { role: "assistant", content: "reading 4 frames" },
+      { role: "toolResult", toolName: "read", content: [{ type: "image", mimeType: "image/jpeg", data: "f1" }] },
+      { role: "toolResult", toolName: "read", content: [{ type: "image", mimeType: "image/jpeg", data: "f2" }] },
+      { role: "toolResult", toolName: "read", content: [{ type: "image", mimeType: "image/jpeg", data: "f3" }] },
+      { role: "toolResult", toolName: "read", content: [{ type: "image", mimeType: "image/jpeg", data: "f4" }] },
+    ],
+    { statefulKvCache: false, keepRecentImages: 2 },
+  );
+  assert.equal(parallel.replacedCount, 1);
+  assert.equal((parallel.messages[2]!.content as Array<{ type: string }>)[0]?.type, "text");
+  for (const idx of [4, 5, 6, 7]) {
+    assert.equal((parallel.messages[idx]!.content as Array<{ type: string }>)[0]?.type, "image");
+  }
+
   const historical = pruneHistoricalContextImages([messages[0]!], {
     statefulKvCache: false,
     keepRecentTurns: 0,

@@ -764,7 +764,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         ) {
           const pruned = pruneInTurnScreenshots(context.messages as unknown as ContextMessageLike[], {
             statefulKvCache: false,
-            keepRecentImages: 2,
+            keepRecentImages: 4,
           });
           if (pruned.replacedCount > 0) {
             nextContext = { ...context, messages: pruned.messages as unknown as typeof context.messages };

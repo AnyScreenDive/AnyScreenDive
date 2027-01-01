@@ -206,30 +206,44 @@ export function pruneInTurnScreenshots<T extends ContextMessageLike>(
   if (isStatefulKvCacheEnabled(opts) || messages.length === 0) {
     return { messages: [...messages], replacedCount: 0 };
   }
-  const keepRecentImages = Math.max(0, Math.trunc(opts.keepRecentImages ?? 2));
-  const refs: Array<{ msgIdx: number; blockIdx: number; mimeType: string }> = [];
+  const keepRecentImages = Math.max(0, Math.trunc(opts.keepRecentImages ?? 4));
+  let lastAssistantIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const role = messages[i]?.role;
+    if (role === "assistant" || role === "assistantTurn") {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+  const refs: Array<{ msgIdx: number; blockIdx: number; mimeType: string; unseen: boolean }> = [];
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (!msg || (msg.role !== "toolResult" && msg.role !== "tool") || !Array.isArray(msg.content)) continue;
+    const unseen = lastAssistantIdx >= 0 && i > lastAssistantIdx;
     for (let j = 0; j < msg.content.length; j++) {
       const block = msg.content[j];
       if (block?.type === "image") {
-        refs.push({ msgIdx: i, blockIdx: j, mimeType: nonEmpty(block.mimeType) || "image/jpeg" });
+        refs.push({ msgIdx: i, blockIdx: j, mimeType: nonEmpty(block.mimeType) || "image/jpeg", unseen });
       }
     }
   }
   const dropCount = refs.length - keepRecentImages;
   if (dropCount <= 0) return { messages: [...messages], replacedCount: 0 };
   const dropByMsg = new Map<number, Set<number>>();
+  let dropped = 0;
   for (let i = 0; i < dropCount; i++) {
     const ref = refs[i]!;
+    // Never prune images in the latest unseen tool-result batch after the last assistant turn.
+    if (ref.unseen) continue;
     let set = dropByMsg.get(ref.msgIdx);
     if (!set) {
       set = new Set();
       dropByMsg.set(ref.msgIdx, set);
     }
     set.add(ref.blockIdx);
+    dropped += 1;
   }
+  if (dropped === 0) return { messages: [...messages], replacedCount: 0 };
   const out = messages.map((msg, idx) => {
     const dropSet = dropByMsg.get(idx);
     if (!dropSet || !Array.isArray(msg.content)) return msg;
@@ -242,7 +256,7 @@ export function pruneInTurnScreenshots<T extends ContextMessageLike>(
       ),
     };
   });
-  return { messages: out, replacedCount: dropCount };
+  return { messages: out, replacedCount: dropped };
 }
 
 export function buildContextWindowState(
