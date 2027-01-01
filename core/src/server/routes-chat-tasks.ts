@@ -70,6 +70,7 @@ export interface ManagedTaskRecord {
   reportPath: string | null;
   videoPath: string | null;
   isTerminal: boolean;
+  done?: Promise<void>;
 }
 
 export interface TaskStore {
@@ -568,7 +569,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           interactionMode: "non_interactive",
           ...(skydiveFixtures ? { skydiveFixtures } : {}),
         });
-        void (async () => {
+        rec.done = (async () => {
           try {
             await turnPromise;
             rec.hasWriteAction = controller.writeActionLatched;
@@ -630,7 +631,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
     const platform = target.platform !== "unknown" ? target.platform : await resolveDevicePlatform(plugin, deviceId);
     publishUpdate();
-    void (async () => {
+    rec.done = (async () => {
       let releaseTurnLease: (() => Promise<void>) | null = null;
       try {
         releaseTurnLease = deps.onTurnLease ? await deps.onTurnLease(pluginId, deviceId) : null;
@@ -726,6 +727,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       deviceId = resolved.deviceId;
     }
     let abortedTasks = 0;
+    const taskDonePromises: Promise<void>[] = [];
     for (const rec of deps.tasks.running.values()) {
       if (rec.isTerminal) continue;
       const matchesSession = Boolean(sessionId && rec.sessionId === sessionId);
@@ -733,6 +735,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       if (matchesSession || matchesDevice) {
         rec.abortController.abort();
         abortedTasks += 1;
+        if (rec.done) taskDonePromises.push(rec.done.catch(() => {}));
       }
     }
     const aborts: Promise<void>[] = [];
@@ -743,7 +746,13 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         aborts.push(ctrl.abortActiveTurn().catch(() => {}));
       }
     }
-    if (aborts.length) await Promise.allSettled(aborts);
+    const pendingSettle = [...aborts, ...taskDonePromises];
+    if (pendingSettle.length) {
+      await Promise.race([
+        Promise.allSettled(pendingSettle),
+        new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+      ]);
+    }
     const abortedSessions = aborts.length;
     const abortedCount = abortedTasks + abortedSessions;
     return c.json({

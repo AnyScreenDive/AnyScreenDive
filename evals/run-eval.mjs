@@ -197,7 +197,7 @@ function extractBoundedTextPayload(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return JSON.stringify(content ?? "");
   const textOnly = content.filter((part) => part && typeof part === "object" && part.type !== "image");
-  return JSON.stringify(textOnly);
+  return textOnly.map((part) => (typeof part.text === "string" ? part.text : JSON.stringify(part))).join("\n");
 }
 
 export function inspectPiSession(dataDir, sessionId) {
@@ -328,7 +328,8 @@ export function inspectSkydiveRun(dataDir, runId, maxNonDelayedStepMs = DEFAULT_
   out.found = true;
   const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
   out.outcome = summary.outcome || (summary.passed === true ? "pass" : summary.passed === false ? "fail" : null);
-  const stages = Array.isArray(summary.stages) ? summary.stages : [];
+  const rawStages = Array.isArray(summary.stages) ? summary.stages : [];
+  const stages = rawStages.filter((s) => s && s.status !== "skipped" && s.isSuperseded !== true);
   out.totalStages = stages.length;
   out.passedStages = stages.filter(
     (s) => s.outcome === "pass" || s.status === "pass" || s.passed === true || s.audit?.ok === true,

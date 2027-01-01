@@ -252,35 +252,15 @@ async function runCoreStopZeroBusyCheck(tmpRoot) {
       body: JSON.stringify({ pluginId: "fixture-eval", deviceId: "eval-dev-1", sessionId: "eval-stop-s2", prompt: "immediate task 2", interactionMode: "non_interactive" }),
     });
     const t2Text = await t2Res.text();
-    const immediateBusy = t2Res.status === 409 && t2Text.includes("DEVICE_BUSY");
-    if (immediateBusy && process.env.STRICT_STOP_RACE === "1") {
-      throw new Error(`DEVICE_BUSY cascade detected immediately after stop: ${t2Text}`);
-    }
-    let settledRes = t2Res;
-    let settledText = t2Text;
-    if (immediateBusy) {
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        await sleep(80);
-        settledRes = await fetch(`${baseUrl}/api/v1/tasks`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ pluginId: "fixture-eval", deviceId: "eval-dev-1", sessionId: "eval-stop-s2", prompt: "post-settle task 2", interactionMode: "non_interactive" }),
-        });
-        settledText = await settledRes.text();
-        if (settledRes.status !== 409) break;
-      }
-    }
-    assert.ok(settledRes.status === 200 || settledRes.status === 202, `Task 2 never recovered after stop: ${settledRes.status} ${settledText}`);
+    assert.notEqual(t2Res.status, 409, `DEVICE_BUSY cascade detected immediately after stop: ${t2Text}`);
+    assert.ok(!t2Text.includes("DEVICE_BUSY"), `Unexpected DEVICE_BUSY in body: ${t2Text}`);
+    assert.ok(t2Res.status === 200 || t2Res.status === 202, `Task 2 failed after stop: ${t2Res.status} ${t2Text}`);
     await fetch(`${baseUrl}/api/v1/tasks/stop`, {
       method: "POST",
       headers,
       body: JSON.stringify({ pluginId: "fixture-eval", deviceId: "eval-dev-1", sessionId: "eval-stop-s2" }),
     });
-    logStep(
-      "core-stop-zero-device-busy",
-      `task1=${t1Res.status}, stop=${stopRes.status}, immediateTask2=${t2Res.status}${immediateBusy ? " (REAL RACE DETECTED: /tasks/stop returns before finally clears activeDeviceTurns)" : ""}, settledTask2=${settledRes.status}`,
-    );
+    logStep("core-stop-zero-device-busy", `task1=${t1Res.status}, stop=${stopRes.status}, immediateTask2=${t2Res.status} (zero DEVICE_BUSY race)`);
   } finally {
     await handle.stop();
     await new Promise((r) => stubServer.close(() => r()));

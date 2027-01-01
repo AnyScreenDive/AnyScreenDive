@@ -765,7 +765,7 @@ export class ChromeCdpSession {
     const targetUrl = normalizeBrowserUrl(rawUrl) || this.currentUrl;
     this.cachedFrame = null;
     if (targetUrl === "about:blank") this.network.clearAll();
-    return navigateSessionTarget({
+    const res = await navigateSessionTarget({
       client: attached.client,
       targetUrl,
       reload,
@@ -778,6 +778,11 @@ export class ChromeCdpSession {
       broadcastJson: (ev) => this.broadcastJson(ev),
       applyUrl: (url) => this.applyUrl(url),
     });
+    if (res.committed) {
+      this.cachedFrame = null;
+      if (this.subscribers.size > 0) void this.requestKeyframe(true);
+    }
+    return res;
   }
 
   async listTabs(): Promise<ChromeTabInfo[]> {

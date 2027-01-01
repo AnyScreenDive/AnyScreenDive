@@ -442,6 +442,8 @@ test("DELETE non-deletable device preserves stream; ControlEvent, Pi task needs_
   // Per-device turn exclusivity rejects concurrent cross-session sends with 409 DEVICE_BUSY if previous turn is still unwinding.
   if (taskCtrl.isTurnActive) {
     assert.equal(collideResp.status, 409);
+  } else if (collideResp.status === 202) {
+    await handle.runtime.sessionRegistry.remove("sess-img-collide");
   }
   await handle.runtime.sessionRegistry.remove(taskSessId);
   await new Promise((r) => setTimeout(r, 40));
