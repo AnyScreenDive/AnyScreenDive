@@ -194,7 +194,7 @@ class RemoteHttpToolkit:
         parts.extend(tk.prompt_instructions for tk in self._toolkits if tk.prompt_instructions)
         return "\n".join(parts)
 
-    async def call(
+    async def call_remote(
         self,
         tool_name: str,
         args: dict[str, Any],
@@ -202,6 +202,7 @@ class RemoteHttpToolkit:
         *,
         screen_size: tuple[int, int] | None = None,
     ) -> ToolResult:
+        """Invoke a tool directly over OSP v1 HTTP JSON-RPC, bypassing local toolkit dispatch."""
         hit = self._tools_by_name.get(tool_name.strip())
         if hit is None:
             return ToolResult(ok=False, summary=f"Unknown remote tool: {tool_name}", error="UNKNOWN_TOOL")
@@ -307,6 +308,16 @@ class RemoteHttpToolkit:
             )
 
         return ToolResult(ok=False, summary=f"Tool {spec.name} failed", error=last_err or "TOOL_ERROR", outcome_unknown=last_unknown)
+
+    async def call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        device: DeviceBackend | None = None,
+        *,
+        screen_size: tuple[int, int] | None = None,
+    ) -> ToolResult:
+        return await self.call_remote(tool_name, args, device, screen_size=screen_size)
 
     async def close(self) -> None:
         await self._client.aclose()

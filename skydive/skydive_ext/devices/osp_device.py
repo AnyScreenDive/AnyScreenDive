@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import logging
 import os
 import shutil
 import ssl
-import struct
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
@@ -26,6 +26,29 @@ from skydive_ext.devices.h264_decoder import (
     parse_h264_sps_dimensions,
     parse_jpeg_dimensions,
 )
+from skydive_ext.devices.osp_wire import (
+    DIRTY_BATCH_END,
+    DIRTY_CODEC_COPY_RECT,
+    DIRTY_CODEC_JPEG,
+    DIRTY_CODEC_PNG,
+    DIRTY_CODEC_RAW_RGBA,
+    DIRTY_REFRESH,
+    FRAME_DIRTY_RECT,
+    FRAME_H264_CONFIG,
+    FRAME_H264_DELTA,
+    FRAME_H264_KEY,
+    FRAME_HEADER_BYTES,
+    FRAME_JPEG,
+    FRAME_SESSION,
+    MAX_FRAME_PAYLOAD,
+    PTS53_MAX,
+    SESSION_CLIENT_RESIZE,
+    DirtyRectPayload,
+    OspFrame,
+    decode_dirty_rect_payload,
+    decode_osp_frame,
+    encode_osp_frame,
+)
 from skydive_ext.devices.protocol import (
     ControlResult,
     DeviceCapabilities,
@@ -35,132 +58,39 @@ from skydive_ext.devices.protocol import (
 from skydive_ext.engine.credentials import is_loopback_url, resolve_http_proxy, sanitize_no_proxy
 
 _log = logging.getLogger(__name__)
-PTS53_MAX = 0x001F_FFFF_FFFF_FFFF
-MAX_FRAME_PAYLOAD = 32 * 1024 * 1024
-FRAME_HEADER_BYTES = 12
-
-FRAME_H264_DELTA = 0x00
-FRAME_JPEG = 0x10
-FRAME_H264_KEY = 0x20
-FRAME_DIRTY_RECT = 0x30
-FRAME_H264_CONFIG = 0x40
-FRAME_SESSION = 0x80
-
-SESSION_CLIENT_RESIZE = 0x01
-DIRTY_REFRESH = 0x01
-DIRTY_BATCH_END = 0x02
-
-DIRTY_CODEC_JPEG = 0
-DIRTY_CODEC_PNG = 1
-DIRTY_CODEC_RAW_RGBA = 2
-DIRTY_CODEC_COPY_RECT = 3
-
 OSP_LEASE_TTL_SECONDS = 120
 _VALID_PLATFORMS = frozenset({"android", "ios", "harmony", "macos", "desktop", "web"})
 
-
-@dataclass(frozen=True)
-class DirtyRectPayload:
-    x: int
-    y: int
-    width: int
-    height: int
-    codec: int
-    data: bytes
-    src_x: int | None = None
-    src_y: int | None = None
-
-
-@dataclass(frozen=True)
-class OspFrame:
-    kind: int
-    flags: int
-    pts_us: int
-    payload: bytes
-    width: int = 0
-    height: int = 0
-    is_client_resize: bool = False
-    dirty_refresh: bool = False
-    dirty_batch_end: bool = False
-    dirty_rect: DirtyRectPayload | None = None
-
-
-def decode_dirty_rect_payload(payload: bytes) -> DirtyRectPayload | None:
-    """Decode ``0x30`` DirtyRectTile payload: 8B ``x,y,w,h`` + 1B codec + tile bytes."""
-    if len(payload) < 9:
-        return None
-    x, y, w, h, codec = struct.unpack_from(">HHHHB", payload, 0)
-    data = payload[9:]
-    if codec == DIRTY_CODEC_COPY_RECT:
-        if len(data) < 4:
-            return None
-        sx, sy = struct.unpack_from(">HH", data, 0)
-        return DirtyRectPayload(x=x, y=y, width=w, height=h, codec=codec, data=data, src_x=sx, src_y=sy)
-    return DirtyRectPayload(x=x, y=y, width=w, height=h, codec=codec, data=data)
-
-
-def encode_osp_frame(
-    *,
-    kind: int,
-    payload: bytes = b"",
-    pts_us: int = 0,
-    flags: int = 0,
-    width: int = 0,
-    height: int = 0,
-) -> bytes:
-    """Encode a 12-byte big-endian OSP v1 binary frame with 53-bit safe PTS."""
-    masked_kind = kind & 0xF0
-    b0 = masked_kind | (flags & 0x0F)
-    if masked_kind == FRAME_SESSION:
-        header = struct.pack(">B3xII", b0, max(0, int(width)), max(0, int(height)))
-        return header
-    if len(payload) > MAX_FRAME_PAYLOAD:
-        raise ValueError(f"OSP frame payload exceeds 32 MiB limit: {len(payload)}")
-    pts = int(pts_us)
-    if pts < 0 or pts > PTS53_MAX:
-        raise ValueError(f"PTS must fit within unsigned 53-bit range [0, {PTS53_MAX}], got {pts}")
-    first_u64 = ((b0 & 0xFF) << 56) | pts
-    return struct.pack(">QI", first_u64, len(payload)) + payload
-
-
-def decode_osp_frame(raw: bytes | bytearray | memoryview) -> OspFrame | None:
-    """Decode a 12-byte big-endian OSP v1 binary frame using exact ``b0 & 0xF0`` matching."""
-    buf = bytes(raw)
-    if len(buf) < FRAME_HEADER_BYTES:
-        return None
-    b0 = buf[0]
-    kind = b0 & 0xF0
-    flags = b0 & 0x0F
-    if kind == FRAME_SESSION:
-        width, height = struct.unpack_from(">II", buf, 4)
-        return OspFrame(
-            kind=FRAME_SESSION,
-            flags=flags,
-            pts_us=0,
-            payload=b"",
-            width=width,
-            height=height,
-            is_client_resize=bool(flags & SESSION_CLIENT_RESIZE),
-        )
-    if kind not in (FRAME_H264_DELTA, FRAME_JPEG, FRAME_H264_KEY, FRAME_DIRTY_RECT, FRAME_H264_CONFIG):
-        return None
-    first_u64, payload_len = struct.unpack_from(">QI", buf, 0)
-    if payload_len > MAX_FRAME_PAYLOAD or len(buf) < FRAME_HEADER_BYTES + payload_len:
-        return None
-    pts = first_u64 & PTS53_MAX
-    payload = buf[FRAME_HEADER_BYTES : FRAME_HEADER_BYTES + payload_len]
-    if kind == FRAME_DIRTY_RECT:
-        dirty = decode_dirty_rect_payload(payload)
-        return OspFrame(
-            kind=FRAME_DIRTY_RECT,
-            flags=flags,
-            pts_us=pts,
-            payload=payload,
-            dirty_refresh=bool(flags & DIRTY_REFRESH),
-            dirty_batch_end=bool(flags & DIRTY_BATCH_END),
-            dirty_rect=dirty,
-        )
-    return OspFrame(kind=kind, flags=flags, pts_us=pts, payload=payload)
+__all__ = [
+    "DIRTY_BATCH_END",
+    "DIRTY_CODEC_COPY_RECT",
+    "DIRTY_CODEC_JPEG",
+    "DIRTY_CODEC_PNG",
+    "DIRTY_CODEC_RAW_RGBA",
+    "DIRTY_REFRESH",
+    "FRAME_DIRTY_RECT",
+    "FRAME_H264_CONFIG",
+    "FRAME_H264_DELTA",
+    "FRAME_H264_KEY",
+    "FRAME_HEADER_BYTES",
+    "FRAME_JPEG",
+    "FRAME_SESSION",
+    "MAX_FRAME_PAYLOAD",
+    "OSP_LEASE_TTL_SECONDS",
+    "PTS53_MAX",
+    "SESSION_CLIENT_RESIZE",
+    "DirtyRectPayload",
+    "OspDeviceBackend",
+    "OspFrame",
+    "OspMockTracker",
+    "build_core_ssl_context",
+    "build_device_http_url",
+    "build_device_ws_url",
+    "compute_input_timeout_s",
+    "decode_dirty_rect_payload",
+    "decode_osp_frame",
+    "encode_osp_frame",
+]
 
 
 def compute_input_timeout_s(events: list[dict[str, Any]]) -> float:
@@ -245,6 +175,10 @@ class OspDeviceBackend:
         jpeg_quality: int = 65,
         acquire_lease: bool | None = None,
         initial_target_generation: int = 0,
+        on_device_meta: Callable[[dict[str, Any], int | None], None] | None = None,
+        app_toolkit: Any | None = None,
+        open_app_tool: str = "open_app",
+        recording_delegate: Any | None = None,
     ) -> None:
         sanitize_no_proxy()
         self.base_url = base_url.rstrip("/")
@@ -272,6 +206,10 @@ class OspDeviceBackend:
         self._inflight_requests: list[Any] = []
         self.mock_tracker = OspMockTracker()
         self.web_toolkit: Any = None
+        self.on_device_meta = on_device_meta
+        self.app_toolkit = app_toolkit
+        self.open_app_tool = open_app_tool
+        self.recording_delegate = recording_delegate
         self.last_click_feedback = ""
         self.last_scroll_feedback = ""
         self.last_scroll_moved = True
@@ -331,6 +269,9 @@ class OspDeviceBackend:
         elif isinstance(raw_alert, str) and raw_alert.strip():
             self._pending_alert = {"text": raw_alert.strip(), "buttons": [], "source": f"osp:{self.plugin_id}"}
 
+    def set_app_toolkit(self, toolkit: Any | None) -> None:
+        self.app_toolkit = toolkit
+
     def _apply_meta(self, meta: Any, generation: Any = None) -> None:
         if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0:
             self._generation = generation
@@ -343,6 +284,9 @@ class OspDeviceBackend:
                 self._current_url = url
             if "observedAlert" in meta:
                 self._record_observed_alert(meta.get("observedAlert"))
+            if self.on_device_meta is not None:
+                gen = generation if isinstance(generation, int) and not isinstance(generation, bool) else None
+                self.on_device_meta(meta, gen)
 
     async def _probe_device_meta(self) -> None:
         list_url = f"{self.base_url}/api/v1/devices?pluginId={quote(self.plugin_id, safe='')}"
@@ -448,6 +392,10 @@ class OspDeviceBackend:
                 verify=self._ssl_ctx if self._ssl_ctx is not None else True,
             ) as sync_client:
                 sync_client.delete(url, headers=self._headers())
+        delegate_stop = getattr(self.recording_delegate, "stop_fast_sync", None)
+        if callable(delegate_stop):
+            with contextlib.suppress(Exception):
+                delegate_stop()
 
     async def stop(self) -> None:
         self._stopping = True
@@ -812,8 +760,26 @@ class OspDeviceBackend:
         return await self.send_input(events)
 
     async def open_app(self, package_name: str, restart: bool = False, schema: str | None = None) -> ControlResult:
-        del package_name, restart, schema
-        return ControlResult(False, "Use RemoteHttpToolkit tools (open_app/open_url/navigate) for OSP devices")
+        if self.app_toolkit is None:
+            return ControlResult(False, "Use RemoteHttpToolkit tools (open_app/open_url/navigate) for OSP devices")
+        t0 = time.perf_counter()
+        args: dict[str, Any] = {"packageName": package_name, "restart": bool(restart)}
+        if schema:
+            args["schema"] = schema
+        try:
+            # Prefer explicit remote HTTP RPC so an app toolkit cannot recurse through device.open_app().
+            call_remote = getattr(self.app_toolkit, "call_remote", None)
+            if callable(call_remote):
+                result = await call_remote(self.open_app_tool, args, self)
+            else:
+                result = await self.app_toolkit.call(self.open_app_tool, args, self)
+        except Exception as exc:
+            return ControlResult(False, str(exc), elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        ok = bool(getattr(result, "ok", False))
+        error = None if ok else (getattr(result, "error", None) or getattr(result, "summary", None))
+        data = getattr(result, "data", None)
+        raw = data if isinstance(data, dict) else ({} if data is None else {"raw": data})
+        return ControlResult(ok, error, elapsed_ms=(time.perf_counter() - t0) * 1000.0, raw=raw)
 
     async def execute(
         self,
@@ -955,8 +921,19 @@ class OspDeviceBackend:
         return applied
 
     async def start_recording(self, output_path: str) -> bool:
-        del output_path
+        delegate_start = getattr(self.recording_delegate, "start_recording", None)
+        if callable(delegate_start):
+            result = delegate_start(output_path)
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
         return False
 
     async def stop_recording(self) -> str | None:
+        delegate_stop = getattr(self.recording_delegate, "stop_recording", None)
+        if callable(delegate_stop):
+            result = delegate_stop()
+            if inspect.isawaitable(result):
+                result = await result
+            return result
         return None
