@@ -195,7 +195,7 @@
   .wb-split-divider { width: 7px; flex-shrink: 0; cursor: col-resize; display: flex; align-items: center; justify-content: center; touch-action: none; &::after { content: ""; width: 1px; height: 100%; background: var(--wb-separator); transform: scaleX(1); transition: transform 140ms var(--wb-ease-out), background-color 140ms var(--wb-ease-out); } &:hover::after, &.is-dragging::after { transform: scaleX(2); background: var(--wb-accent); } }
   .wb-app-tile-wrap { position: relative; min-width: 0; &:hover .wb-app-tile-menu, &:focus-within .wb-app-tile-menu { opacity: 1; } }
   .wb-detail-stage-pane { display: flex; flex-direction: column; height: 100%; min-width: 260px; flex-shrink: 0; overflow: hidden; background: var(--wb-canvas); }
-  .wb-right-workspace { flex: 1; min-width: 420px; display: flex; flex-direction: column; height: 100%; overflow: hidden; background: var(--wb-surface-card); container-type: inline-size; container-name: right-pane; }
+  .wb-right-workspace { flex: 1; min-width: 300px; display: flex; flex-direction: column; height: 100%; overflow: hidden; background: var(--wb-surface-card); container-type: inline-size; container-name: right-pane; }
   @media (max-width: 780px) {
     .wb-detail-layout { flex-direction: column; }
     .wb-detail-stage-pane { width: 100% !important; min-width: 0; flex: 0 0 42%; height: 42%; }

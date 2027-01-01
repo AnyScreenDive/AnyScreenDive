@@ -473,6 +473,18 @@ export function bindCdpClientEvents(opts: {
     const url = nonEmptyStr(params.url);
     if (url) opts.onNavigated(url, false);
   });
+  on("Page.javascriptDialogOpening", (params) => {
+    if (!opts.isCurrentClient()) return;
+    const type = nonEmptyStr(params.type) ?? "alert";
+    const message = typeof params.message === "string" ? params.message : "";
+    const accept = type === "alert" || type === "beforeunload";
+    opts.network.recordConsoleApi({
+      type: "warning",
+      args: [{ type: "string", value: `[dialog:${type}] ${message} (${accept ? "accepted" : "dismissed"})` }],
+      timestamp: Date.now(),
+    });
+    void opts.client.Page.handleJavaScriptDialog({ accept }).catch(() => {});
+  });
   on("Runtime.consoleAPICalled", (p) => opts.network.recordConsoleApi(p));
   on("Runtime.exceptionThrown", (p) => opts.network.recordException(p));
   on("Network.requestWillBeSent", (p) => opts.network.recordRequestWillBeSent(p));

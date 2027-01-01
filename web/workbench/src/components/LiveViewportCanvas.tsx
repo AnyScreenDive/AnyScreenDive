@@ -216,13 +216,13 @@ export function LiveViewportCanvas({
     return () => onHandleReady?.(null);
   }, [onHandleReady, sendJsonEvent, handleReconnect, captureScreenshot]);
 
-  const mapPointer = (e: React.PointerEvent<HTMLCanvasElement> | React.WheelEvent<HTMLCanvasElement>) => {
+  const mapPointer = (e: React.PointerEvent<HTMLCanvasElement> | React.WheelEvent<HTMLCanvasElement>, clamp = true) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     const fw = telemetry.width || device.capabilities.nativeWidth || rect.width;
     const fh = telemetry.height || device.capabilities.nativeHeight || rect.height;
-    return mapClientPointToNormalized(e.clientX, e.clientY, rect, fw, fh, true);
+    return mapClientPointToNormalized(e.clientX, e.clientY, rect, fw, fh, clamp);
   };
 
   const buttonName = (button: number): "left" | "middle" | "right" =>
@@ -278,8 +278,8 @@ export function LiveViewportCanvas({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.focus();
-    const mapped = mapPointer(e);
-    if (!mapped) return;
+    const mapped = mapPointer(e, false);
+    if (!mapped || !mapped.inside) return;
     flushPendingInputs(true);
     if (isAIActive) onManualInterrupt?.();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -360,6 +360,7 @@ export function LiveViewportCanvas({
   }, [canvasRef, canvasEpoch]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process") return;
     if (e.shiftKey && e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -373,21 +374,28 @@ export function LiveViewportCanvas({
     if (isAIActive && NAV_KEYS.has(e.key)) onManualInterrupt?.();
     const lower = e.key.toLowerCase();
     if (
+      lower === "v" &&
+      !e.altKey &&
+      !e.shiftKey &&
+      ((e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey)) &&
+      typeof navigator !== "undefined" &&
+      navigator.clipboard?.readText
+    ) {
+      void navigator.clipboard.readText().then(
+        (text) => {
+          if (text) sendJsonEvent({ type: "clipboard", text, paste: true });
+          else sendJsonEvent({ type: "key", key: "v", action: "press", modifiers: ["ctrl"] });
+        },
+        () => sendJsonEvent({ type: "key", key: "v", action: "press", modifiers: ["ctrl"] }),
+      );
+      return;
+    }
+    if (
       e.metaKey &&
       !e.ctrlKey &&
       !e.altKey &&
       (lower === "v" || lower === "c" || lower === "x" || lower === "a" || lower === "z" || lower === "y")
     ) {
-      if (lower === "v" && typeof navigator !== "undefined" && navigator.clipboard?.readText) {
-        void navigator.clipboard.readText().then(
-          (text) => {
-            if (text) sendJsonEvent({ type: "clipboard", text, paste: true });
-            else sendJsonEvent({ type: "key", key: "v", action: "press", modifiers: ["ctrl"] });
-          },
-          () => sendJsonEvent({ type: "key", key: "v", action: "press", modifiers: ["ctrl"] }),
-        );
-        return;
-      }
       sendJsonEvent({
         type: "key",
         key: lower,

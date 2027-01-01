@@ -1,3 +1,4 @@
+import http from "node:http";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -855,6 +856,69 @@ test("GlobalSessionIndex supports extractMeta, matchFilter, scanJsonlHeader, and
     await slowIdx.scan();
     assert.equal(await slowIdx.resolveLocation("sess-a"), null);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionController applies thinkingLevel off/low/high across turns on real loopback LLM", async () => {
+  const { SessionController } = await import("../src/pi/session-controller.ts");
+  const requests: Array<{ thinking?: { type?: string; budget_tokens?: number } }> = [];
+  const srv = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+      model?: string;
+      thinking?: { type?: string; budget_tokens?: number };
+    };
+    requests.push({ thinking: body.thinking });
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: body.model, stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" } })}\n\n`);
+    res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } })}\n\n`);
+    res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+    res.end();
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = (srv.address() as { port: number }).port;
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-think-loop-"));
+  const ctrl = new SessionController({
+    sessionId: "sess-think-loop",
+    pluginId: parsePluginId("chrome-cdp"),
+    deviceId: parseDeviceId("dev-1"),
+    platform: "web",
+    cwd: dir,
+    sessionDir: dir,
+    mediaRoot: dir,
+    port: { listDevices: async () => [], listTools: async () => [] } as never,
+    toolDispatcher: {} as never,
+    llmConfig: {
+      provider: "anthropic",
+      baseUrl: `http://127.0.0.1:${port}`,
+      model: "claude-sonnet-4-5",
+      apiKey: "test-key",
+      statefulKvCache: false,
+    },
+    thinkingLevel: "off",
+    runSkydive: async () => { throw new Error("unused"); },
+    getDefaultSkydiveConfig: () => ({ runsDir: dir, ospBaseUrl: "http://127.0.0.1:19999", llm: { baseUrl: `http://127.0.0.1:${port}`, model: "claude-sonnet-4-5" } }),
+  });
+  try {
+    await ctrl.enqueueTurn({ prompt: "Turn off", thinkingLevel: "off" });
+    await ctrl.enqueueTurn({ prompt: "Turn low", thinkingLevel: "low" });
+    await ctrl.enqueueTurn({ prompt: "Turn high", thinkingLevel: "high" });
+    assert.equal(requests.length, 3);
+    assert.equal(requests[0]?.thinking, undefined);
+    assert.equal(requests[1]?.thinking?.type, "enabled");
+    assert.equal(requests[2]?.thinking?.type, "enabled");
+    assert.ok(
+      Number(requests[2]?.thinking?.budget_tokens ?? 0) > Number(requests[1]?.thinking?.budget_tokens ?? 0),
+      `Expected high budget > low budget, got ${JSON.stringify(requests)}`,
+    );
+  } finally {
+    await ctrl.dispose();
+    srv.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

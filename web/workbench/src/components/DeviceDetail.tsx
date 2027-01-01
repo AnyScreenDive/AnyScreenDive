@@ -468,7 +468,7 @@ export function DeviceDetail({
       el.setPointerCapture(pid);
     } catch {}
     const onMove = (ev: PointerEvent) => {
-      setBrowserSplitRatio(Math.max(0.26, Math.min(0.68, startVal + (ev.clientX - startX) / totalW)));
+      setBrowserSplitRatio(Math.max(0.26, Math.min(0.78, startVal + (ev.clientX - startX) / totalW)));
     };
     const cleanup = () => {
       setIsDraggingSplit(false);
@@ -584,7 +584,7 @@ export function DeviceDetail({
             onUrlFocusChange={(focused) => { urlFocusedRef.current = focused; }}
             onRefreshDevices={() => void refreshDevicesAndPlugins()}
             resizingPreset={resizingPreset}
-            isWideCanvas={browserSplitRatio >= 0.62}
+            isWideCanvas={browserSplitRatio >= 0.72}
             isAIActive={hudState.isActive}
             diveHUD={renderHUD()}
             onUrlDraftChange={setUrlDraft}
@@ -596,7 +596,7 @@ export function DeviceDetail({
             onResizePreset={handleBrowserResize}
             onToggleWideCanvas={() => {
               userDraggedSplitRef.current = true;
-              setBrowserSplitRatio((r) => (r >= 0.62 ? 0.6 : 0.68));
+              setBrowserSplitRatio((r) => (r >= 0.72 ? 0.6 : 0.78));
             }}
             onGeneration={handleGeneration}
             onScreenshot={handleSaveScreenshot}

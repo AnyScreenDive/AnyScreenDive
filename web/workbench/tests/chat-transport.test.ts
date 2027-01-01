@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { describe, it } from "node:test";
@@ -299,6 +300,90 @@ describe("chat transport AG-UI reducer and persistence", () => {
       assert.ok(seenStates.length > 0);
     } finally {
       transport.disconnect();
+      server.close();
+    }
+  });
+
+  it("reconciles running session snapshot on WebSocket reconnect when run finishes offline (loopback)", async () => {
+    const sendWsText = (socket: import("node:stream").Duplex, text: string) => {
+      const payload = Buffer.from(text, "utf8");
+      const header = payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      socket.write(Buffer.concat([header, payload]));
+    };
+    let serverRunning = true;
+    let wsConnCount = 0;
+    const sockets = new Set<import("node:stream").Duplex>();
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/v1/sessions/sess-recon-1") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          session: {
+            sessionId: "sess-recon-1",
+            isRunning: serverRunning,
+            messages: serverRunning
+              ? [{ id: "m1", role: "user", text: "Check status" }]
+              : [
+                  { id: "m1", role: "user", text: "Check status" },
+                  { id: "m2", role: "assistant", text: "Completed while WS was offline!" },
+                ],
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ sessions: [] }));
+    });
+    server.on("upgrade", (req, socket) => {
+      const key = String(req.headers["sec-websocket-key"] ?? "");
+      const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      wsConnCount += 1;
+      if (wsConnCount === 1) {
+        sendWsText(socket, JSON.stringify({ type: "RUN_STARTED", sessionId: "sess-recon-1" }));
+        setTimeout(() => {
+          serverRunning = false;
+          socket.destroy();
+        }, 100);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const transport = new CoreWSTransport({
+      serial: "chrome-cdp/dev-1",
+      pluginId: "chrome-cdp",
+      deviceId: "dev-1",
+      sessionId: "sess-recon-1",
+      baseUrl: `http://127.0.0.1:${port}`,
+      autoReconnect: true,
+      reconnectBaseDelayMs: 60,
+      reconnectMaxDelayMs: 100,
+    });
+    const states: SwiftChatState[] = [];
+    transport.subscribeState((s) => states.push(s));
+    try {
+      transport.connect();
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        const cur = states.at(-1);
+        if (wsConnCount >= 2 && cur && !cur.isRunning && cur.messages.at(-1)?.text === "Completed while WS was offline!") break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(wsConnCount >= 2, `Expected reconnect, got ${wsConnCount}`);
+      assert.ok(states.some((s) => s.isRunning), "Expected running state before disconnect");
+      assert.equal(states.at(-1)?.isRunning, false);
+      assert.equal(states.at(-1)?.messages.at(-1)?.text, "Completed while WS was offline!");
+    } finally {
+      transport.disconnect();
+      for (const s of sockets) s.destroy();
       server.close();
     }
   });

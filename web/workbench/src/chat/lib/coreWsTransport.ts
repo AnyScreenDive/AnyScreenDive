@@ -168,7 +168,7 @@ export class CoreWSTransport implements HostTransport {
       };
       const proj = json.session;
       if (!proj || this.disposed || this.sessionEpoch !== epoch || this.currentState.activeSessionId !== targetSessionId) return;
-      if (this.currentState.isRunning) return;
+      if (!forceReconcile && this.currentState.isRunning) return;
       if (!forceReconcile && this.currentState.messages.length > 0) return;
       const persistedMessages = (proj.messages ?? []).map((m, i) => normalizePersistedMessage(m, i));
       if (forceReconcile && persistedMessages.length < this.currentState.messages.length) return;

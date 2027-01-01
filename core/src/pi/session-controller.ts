@@ -488,6 +488,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       llmCfg.headers ?? null,
       llmCfg.availableModels ?? null,
       this.activeLocale ?? "",
+      this.activeThinkingLevel,
     ]);
     if (this.session && llmSig === this.activeLlmSig) return this.session;
     if (this.sessionDisposables) {
@@ -678,7 +679,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         name: id,
         api: piApi,
         input: ["text", "image"],
-        reasoning: false,
+        reasoning: this.activeThinkingLevel !== "off",
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: llmCfg.contextWindow ?? defaultContextWindowForModel(id),
         maxTokens: llmCfg.maxTokens ?? 8192,

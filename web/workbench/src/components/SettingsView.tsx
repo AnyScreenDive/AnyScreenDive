@@ -26,6 +26,17 @@ import { MacSegmentedControl, MacSelect, MacSwitch } from "./ui/MacPrimitives.ts
 
 const EMPTY_SETTINGS_SECTIONS = [] as const;
 
+function isBlankOrKnownDefaultBaseUrl(
+  current: string,
+  options: ReadonlyArray<{ defaultBaseUrl?: string }>,
+): boolean {
+  const normalized = current.trim().replace(/\/+$/, "");
+  if (!normalized) return true;
+  return options.some(
+    (opt) => (opt.defaultBaseUrl ?? "").trim().replace(/\/+$/, "") === normalized,
+  );
+}
+
 const fmtBytes = (b?: number) =>
   !b || !Number.isFinite(b) || b <= 0 ? "0 MB" : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
 
@@ -476,7 +487,7 @@ export function SettingsView({
                         const next = v as PiProviderKind;
                         const opt = PI_PROVIDER_OPTIONS.find((o) => o.value === next);
                         setProvider(next);
-                        if (opt && !baseUrl.trim()) setBaseUrl(opt.defaultBaseUrl);
+                        if (opt && isBlankOrKnownDefaultBaseUrl(baseUrl, PI_PROVIDER_OPTIONS)) setBaseUrl(opt.defaultBaseUrl);
                         setPiModels([]);
                         setPiFetchFailed(false);
                         setPiTestResult(null);
@@ -625,7 +636,7 @@ export function SettingsView({
                             const next = v as SkydiveProviderKind;
                             const opt = SKYDIVE_PROVIDER_OPTIONS.find((o) => o.value === next);
                             setSkydiveProvider(next);
-                            if (opt?.defaultBaseUrl && !skydiveBaseUrl.trim()) setSkydiveBaseUrl(opt.defaultBaseUrl);
+                            if (opt && isBlankOrKnownDefaultBaseUrl(skydiveBaseUrl, SKYDIVE_PROVIDER_OPTIONS)) setSkydiveBaseUrl(opt.defaultBaseUrl);
                             setSkyModels([]);
                             setSkyFetchFailed(false);
                             setSkyTestResult(null);

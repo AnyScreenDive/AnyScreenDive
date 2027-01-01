@@ -478,4 +478,48 @@ describe("chrome-cdp live headless integration", async () => {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  it("auto-handles blocking JS confirm dialogs without deadlocking CDP", { skip: !hasBrowser, timeout: 25_000 }, async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-chrome-dialog-"));
+    const server = http.createServer((_, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        `<!doctype html><html><body style="margin:0"><button id="b" style="position:fixed;left:20px;top:20px;width:240px;height:100px" onclick="window.__dlg = window.confirm('Proceed?')">Trigger</button></body></html>`,
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const plugin = await createPlugin({ dataDir, configDir: dataDir, logger: console });
+    try {
+      const device = await plugin.createDevice!({
+        name: "Dialog guard",
+        viewportWidth: 800,
+        viewportHeight: 600,
+        deviceScaleFactor: 1,
+        headless: true,
+      });
+      await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `http://127.0.0.1:${port}/` } });
+      await plugin.sendInput(device.id, [
+        { type: "pointer", action: "down", x: 0.125, y: 0.1, button: "left" },
+        { type: "pointer", action: "up", x: 0.125, y: 0.1, button: "left" },
+      ]);
+      const shot = await plugin.screenshot(device.id);
+      assert.equal(shot.width, 800);
+      assert.equal(shot.height, 600);
+      const located = await plugin.callTool(device.id, "chrome-cdp", "locate_elements", { args: { x: 100, y: 60, coordSpace: "css" } });
+      assert.equal(located.ok, true);
+      const logs = await plugin.callTool(device.id, "chrome-cdp", "eval_console_errors", { args: {} });
+      assert.equal(logs.ok, true);
+      const entries = (logs.data?.errors as Array<{ text?: string }> | undefined) ?? [];
+      assert.ok(
+        entries.some((e) => (e.text ?? "").includes("[dialog:confirm] Proceed? (dismissed)")),
+        `Expected dialog warning in console logs, got: ${JSON.stringify(entries)}`,
+      );
+      await plugin.deleteDevice!(device.id);
+    } finally {
+      await plugin.stop?.();
+      server.close();
+      await fs.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 });

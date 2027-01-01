@@ -47,6 +47,7 @@ export const FollowUpQueueBar = memo(function FollowUpQueueBar({ items }: { item
                     className="followup-edit-input" rows={2} value={draft} autoFocus
                     onChange={(e) => setDraft(e.target.value)}
                     onKeyDown={(e: KeyboardEvent<HTMLTextAreaElement>) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process") return;
                       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel(); }
                       else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); commit(item.id); }
                     }}
