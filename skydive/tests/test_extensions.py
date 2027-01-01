@@ -632,6 +632,7 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
             "value": "cookie-123",
             "url": "https://app.example.test/dashboard",
         }
+        assert by_tool["set_cookies"]["clear"] is True
         assert by_tool["seed_storage"] == {
             "origins": [{
                 "origin": "https://app.example.test",

@@ -909,11 +909,11 @@ export class ChromeCdpSession {
     this.network.clearAll();
   }
 
-  async setCookies(cookies: readonly CookieInput[]) {
+  async setCookies(cookies: readonly CookieInput[], clear = false) {
     await this.ensureStarted();
     const a = this.getAttached();
     if (!a) throw new Error("CDP client unavailable");
-    return setSessionCookies(a.client, cookies, this.currentUrl);
+    return setSessionCookies(a.client, cookies, this.currentUrl, clear);
   }
   async seedStorage(origins: readonly StorageSeedOriginInput[] = [], clearOrigins: readonly string[] = []) {
     await this.ensureStarted();

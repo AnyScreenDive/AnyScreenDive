@@ -91,6 +91,7 @@ const SetMockArgs = z.object({
 
 const SetCookiesArgs = z.object({
   cookies: z.array(CookieInputSchema),
+  clear: z.boolean().default(false),
 });
 
 const SetHeadersArgs = z.object({
@@ -219,7 +220,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "set_cookies",
-    description: "Inject cookies into the browser session via CDP with expired/invalid filtering.",
+    description: "Inject cookies into the browser session via CDP with expired/invalid filtering (clear=true replaces existing cookies first).",
     params: toJsonSchema(SetCookiesArgs),
     timeoutMs: 15_000,
     readOnly: false,
@@ -463,11 +464,11 @@ export async function executeChromeTool(
       case "set_cookies": {
         const parsed = SetCookiesArgs.safeParse(rawArgs);
         if (!parsed.success) return { ok: false, summary: "Invalid set_cookies args", error: "INVALID_ARGS", fatal: false };
-        const res = await session.setCookies(parsed.data.cookies);
+        const res = await session.setCookies(parsed.data.cookies, parsed.data.clear);
         return {
           ok: true,
-          summary: `Applied ${res.applied} cookie(s)`,
-          data: res,
+          summary: `${parsed.data.clear ? "Cleared browser cookies and applied" : "Applied"} ${res.applied} cookie(s)`,
+          data: { ...res, cleared: parsed.data.clear },
           error: null,
           fatal: false,
         };

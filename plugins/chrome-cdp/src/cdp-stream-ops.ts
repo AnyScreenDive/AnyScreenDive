@@ -319,7 +319,8 @@ export async function diagnoseSessionHealth(opts: {
   return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation, opts.sinceMs);
 }
 
-export function setSessionCookies(client: CdpClient, cookies: readonly CookieInput[], currentUrl: string) {
+export async function setSessionCookies(client: CdpClient, cookies: readonly CookieInput[], currentUrl: string, clear = false) {
+  if (clear) await client.Network.clearBrowserCookies().catch(() => {});
   return applyCookiesViaCdp(client, cookies, currentUrl !== "about:blank" ? currentUrl : "");
 }
 

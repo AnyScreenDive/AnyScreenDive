@@ -112,7 +112,7 @@ export async function applyStorageSeed(
   const seed = normalizeStorageSeed(origins, clearOrigins);
   for (const origin of seed.clearOrigins) {
     await withCdpTimeout(
-      client.Storage.clearDataForOrigin({ origin, storageTypes: "local_storage,session_storage" }),
+      client.Storage.clearDataForOrigin({ origin, storageTypes: "local_storage,session_storage,indexeddb,cache_storage" }),
       3_000,
       "Storage.clearDataForOrigin",
     ).catch(() => {});

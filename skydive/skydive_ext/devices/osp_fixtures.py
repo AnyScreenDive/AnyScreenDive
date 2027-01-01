@@ -356,7 +356,7 @@ async def apply_osp_web_fixtures(
             await capture(seq=0)
 
     if cookies:
-        result = await _call_required_fixture_tool(toolkit, "set_cookies", {"cookies": cookies}, device)
+        result = await _call_required_fixture_tool(toolkit, "set_cookies", {"cookies": cookies, "clear": True}, device)
         if isinstance(warnings := getattr(device, "cookie_warnings", None), list):
             data = result.data or {}
             for key in ("expired", "rejected", "invalid"):
