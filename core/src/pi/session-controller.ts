@@ -96,6 +96,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private projectionMessages: PersistedChatMessage[] = [];
   private activeTurnState: ActiveTurnState = createActiveTurnState();
   private activeTurnId: string | null = null;
+  private activeDeadlineMs: number | null = null;
   private lastRunId: string | undefined;
   private readonly pendingRunCards = new Map<string, RunCard>();
   private readonly pendingAskUserResolvers = new Map<string, (reply: { ok: boolean; result?: unknown; error?: string }) => void>();
@@ -203,6 +204,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly model?: string;
     readonly thinkingLevel?: string;
     readonly locale?: string;
+    readonly deadlineMs?: number | null;
     readonly skydiveFixtures?: SkydiveWebFixtureContext;
   }): Promise<void> {
     if (this.disposed) return Promise.reject(new Error("SessionController is disposed"));
@@ -527,6 +529,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       getDefaultSkydiveConfig: () => ({ ...this.opts.getDefaultSkydiveConfig(), ...(this.activeTurnFixtures ?? {}) }),
       getGeneration: () => this.binding.getGeneration?.(),
       getOriginalUserPrompt: () => this.lastUserPrompt,
+      getTaskDeadlineMs: () => this.activeDeadlineMs,
       diagnoseDevice: this.opts.diagnoseDevice && ((input, signal) => this.opts.diagnoseDevice!(this.binding, input, signal)),
       recordRunReview: this.opts.recordRunReview && ((input, signal) => {
         const message = this.projectionMessages.findLast((msg) => msg.runCard || msg.toolCalls?.some((tool) => tool.runCard));
@@ -801,6 +804,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     readonly model?: string;
     readonly thinkingLevel?: string;
     readonly locale?: string;
+    readonly deadlineMs?: number | null;
     readonly skydiveFixtures?: SkydiveWebFixtureContext;
   }): Promise<void> {
     await this.hydrateProjection();
@@ -810,6 +814,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.askUserState.resetForTurn();
     const tid = input.turnId?.trim() || `turn-${randomUUID()}`;
     this.activeTurnId = tid;
+    this.activeDeadlineMs =
+      typeof input.deadlineMs === "number" && Number.isFinite(input.deadlineMs) ? input.deadlineMs : null;
     this.accumulator.beginTurn(tid);
     this.activeTurnState = createActiveTurnState(Date.now(), "thinking");
     this.activeTurnCount += 1;
@@ -922,6 +928,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       if (this.activeTurnCount === 0) {
         this.activeTurnState = createActiveTurnState();
         this.activeTurnId = null;
+        this.activeDeadlineMs = null;
       }
       if (this.activeAbort === abort) this.activeAbort = null;
     }

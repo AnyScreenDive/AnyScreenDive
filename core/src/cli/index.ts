@@ -12,6 +12,7 @@ import {
   EXIT_OK,
   EXIT_USAGE,
   cliBinName,
+  flushStdio,
   writeErr,
   writeOut,
   type CliContext,
@@ -90,6 +91,7 @@ export const SUPPORTED_CLI_FLAGS = [
   "--print-token",
   "--print-url",
   "--json",
+  "--no-media",
   "--ephemeral",
   "--version",
   "--help",
@@ -315,5 +317,7 @@ function isDirectEntry(): boolean {
 }
 
 if (isDirectEntry()) {
-  process.exit(await runCli(process.argv.slice(2)));
+  const exitCode = await runCli(process.argv.slice(2));
+  await flushStdio();
+  process.exit(exitCode);
 }

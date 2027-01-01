@@ -217,33 +217,36 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
     const verificationState =
       parseVerificationState(rec.verification_state ?? rec.verificationState) ??
       deriveVerificationState({ auditPassed, auditVerdict, stageStatus });
-    return [
-      {
-        index: idx,
-        mode: asStr(rec.mode) || "s1",
-        act: asStr(rec.goal ?? rec.stage_name ?? rec.act ?? rec.action) || `Stage ${idx}`,
-        assertText: asStr(rec.assert_spec ?? rec.assertText ?? rec.assert) || null,
-        execDone: true,
-        stageStatus: stageStatus || null,
-        isSuperseded: stageStatus === "skipped",
-        auditPassed,
-        auditVerdict,
-        auditTier: audit?.tier !== undefined && audit?.tier !== null ? String(audit.tier) : null,
-        auditReason: asStr(audit?.why ?? rec.auditReason) || asStr(rec.error) || null,
-        auditObserved,
-        verificationState,
-        frameRelativePath,
-        framePaths,
-        subActions: Array.isArray(rec.sub_actions)
-          ? rec.sub_actions.map((s) => asStr(s)).filter((s): s is string => Boolean(s))
-          : [],
-        keyPoints: parseSummaryKeyPoints(audit?.key_points_checked ?? rec.key_points_checked, idx, runDir),
-        roiCrops: parseRoiCrops(audit?.roi_crops ?? rec.roi_crops, runDir),
-        tStartSec: finiteNum(rec.video_start_ms) !== null ? finiteNum(rec.video_start_ms)! / 1000 : null,
-        ckptTimeSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
-        tEndSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
-      },
-    ];
+    const finalReflection = asStr(
+      rec.final_reflection ?? rec.finalReflection ?? rec.final_note ?? rec.finalNote,
+    );
+    const stage: StageItem & { finalReflection?: string | null } = {
+      index: idx,
+      mode: asStr(rec.mode) || "s1",
+      act: asStr(rec.goal ?? rec.stage_name ?? rec.act ?? rec.action) || `Stage ${idx}`,
+      assertText: asStr(rec.assert_spec ?? rec.assertText ?? rec.assert) || null,
+      execDone: true,
+      stageStatus: stageStatus || null,
+      isSuperseded: stageStatus === "skipped" || rec.isSuperseded === true || rec.superseded === true,
+      auditPassed,
+      auditVerdict,
+      auditTier: audit?.tier !== undefined && audit?.tier !== null ? String(audit.tier) : null,
+      auditReason: asStr(audit?.why ?? rec.auditReason) || asStr(rec.error) || null,
+      auditObserved,
+      verificationState,
+      frameRelativePath,
+      framePaths,
+      subActions: Array.isArray(rec.sub_actions)
+        ? rec.sub_actions.map((s) => asStr(s)).filter((s): s is string => Boolean(s))
+        : [],
+      keyPoints: parseSummaryKeyPoints(audit?.key_points_checked ?? rec.key_points_checked, idx, runDir),
+      roiCrops: parseRoiCrops(audit?.roi_crops ?? rec.roi_crops, runDir),
+      tStartSec: finiteNum(rec.video_start_ms) !== null ? finiteNum(rec.video_start_ms)! / 1000 : null,
+      ckptTimeSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
+      tEndSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
+      ...(finalReflection ? { finalReflection } : {}),
+    };
+    return [stage];
   });
 }
 

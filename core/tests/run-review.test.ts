@@ -256,8 +256,13 @@ test("device_control precedence, enum deduplication, non-web back fallback, brid
     "Switch to Store Beta and assert Gross Total == $9,999.99",
   );
   assert.equal(resolveSkydivePrompt({ goal: "Only goal" }), "Only goal");
+  // Explicit goal/prompt always takes precedence over useOriginalUserPrompt; original is fallback only.
   assert.equal(
     resolveSkydivePrompt({ goal: "Short", prompt: "Detailed", useOriginalUserPrompt: true }, "Original user prompt"),
+    "Short\n\nDetailed",
+  );
+  assert.equal(
+    resolveSkydivePrompt({ useOriginalUserPrompt: true }, "Original user prompt"),
     "Original user prompt",
   );
 

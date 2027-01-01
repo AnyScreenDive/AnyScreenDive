@@ -27,6 +27,7 @@ import {
   deleteSessionArtifacts,
   readIndexedUiProjection,
   readUiProjection,
+  stripInlineMediaFromMessages,
   writeUiProjectionAtomic,
   type PersistedChatMessage,
 } from "../pi/session-persistence.ts";
@@ -49,6 +50,12 @@ import {
 import type { CoreExtensionHooks } from "./extension-types.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
 import { collectBusyDeviceKeys, toControlTaskUpdated } from "./task-control-events.ts";
+import {
+  applyRunRefToTaskRecord,
+  collectRunRefsFromProjection,
+  deriveRunIdFromReportPath,
+  extractRunRefFromTaskEvent,
+} from "./task-run-metadata.ts";
 
 export { toControlTaskUpdated };
 
@@ -70,6 +77,8 @@ export interface ManagedTaskRecord {
   errorCode: string | null;
   reportPath: string | null;
   videoPath: string | null;
+  runId?: string | null;
+  runIds?: string[];
   isTerminal: boolean;
   done?: Promise<void>;
 }
@@ -164,20 +173,16 @@ const AskUserAnswerSchema = z.object({
 });
 
 export function toTaskSnapshot(rec: ManagedTaskRecord) {
-  let runId: string | null = null;
-  if (typeof rec.reportPath === "string" && rec.reportPath.trim()) {
-    const normalized = rec.reportPath.replace(/\\/g, "/").replace(/\/+$/, "");
-    const parts = normalized.split("/");
-    if (parts.length >= 2) {
-      runId = parts[parts.length - 2] || null;
-    }
-  }
+  const runId = rec.runId ?? deriveRunIdFromReportPath(rec.reportPath);
+  const storedRunIds = rec.runIds ?? [];
+  const runIds = storedRunIds.length > 0 ? [...storedRunIds] : runId ? [runId] : [];
   return {
     taskId: rec.taskId,
     pluginId: rec.pluginId,
     deviceId: rec.deviceId,
     sessionId: rec.sessionId,
     runId,
+    runIds,
     prompt: rec.prompt,
     interactionMode: rec.interactionMode,
     startedAt: rec.startedAt,
@@ -288,13 +293,17 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const activeTurn = controller?.getActiveTurnSnapshot() ?? null;
     const activeMessageId = activeTurn?.assistantMessage.id ?? null;
     const alreadyPersisted = Boolean(activeMessageId && proj.messages.some((message) => message.id === activeMessageId));
-    const messages =
+    const rawMessages =
       activeTurn && !alreadyPersisted ? [...proj.messages, activeTurn.assistantMessage] : proj.messages;
+    const includeMediaRaw = c.req.query("includeMedia")?.trim().toLowerCase();
+    const includeMedia = includeMediaRaw !== "false" && includeMediaRaw !== "0";
+    const messages = includeMedia ? rawMessages : stripInlineMediaFromMessages(rawMessages);
     return c.json({
       ok: true,
       session: {
         ...proj,
         messages,
+        ...(includeMedia ? {} : { mediaOmitted: true }),
         isRunning,
         activeTurnStartedAtMs: activeTurn?.startedAtMs ?? null,
         activeTurnPhase: activeTurn?.phase ?? null,
@@ -502,6 +511,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       errorCode: null,
       reportPath: null,
       videoPath: null,
+      runId: null,
+      runIds: [],
       isTerminal: false,
     };
 
@@ -519,6 +530,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         : null;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
     let timeoutMessage: string | null = null;
+    let taskDeadlineMs: number | null = null;
     const clearTaskTimeout = () => {
       if (timeoutTimer !== null) {
         clearTimeout(timeoutTimer);
@@ -527,6 +539,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     };
     const armTaskTimeout = () => {
       if (timeoutSec === null || timeoutTimer !== null) return;
+      taskDeadlineMs = Date.now() + Math.max(1, Math.round(timeoutSec * 1000));
       const message = `Task timed out after ${timeoutSec}s`;
       timeoutTimer = setTimeout(() => {
         timeoutTimer = null;
@@ -534,7 +547,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         const timeoutError = new Error(message);
         timeoutError.name = "TimeoutError";
         rec.abortController.abort(timeoutError);
-      }, Math.max(1, Math.round(timeoutSec * 1000)));
+      }, Math.max(1, taskDeadlineMs - Date.now()));
       timeoutTimer.unref?.();
     };
     const timedOutErrorMessage = (): string | null => {
@@ -613,6 +626,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
               turnError = ev.error;
             }
           }
+          const runRef = extractRunRefFromTaskEvent(ev);
+          if (runRef) applyRunRefToTaskRecord(rec, runRef);
         };
         const onAbort = () => {
           void controller.abortActiveTurn();
@@ -631,13 +646,14 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
               runsRoot: deps.paths.runsDir,
             }).catch(() => turnPrompt)
           : turnPrompt;
+        armTaskTimeout();
         const turnPromise = controller.enqueueTurn({
           turnId: taskId,
           prompt: resolvedTurnPrompt,
           interactionMode: "non_interactive",
+          ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
           ...(skydiveFixtures ? { skydiveFixtures } : {}),
         });
-        armTaskTimeout();
         rec.done = (async () => {
           try {
             await turnPromise;
@@ -674,6 +690,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             clearTaskTimeout();
             abortController.signal.removeEventListener("abort", onAbort);
             controller.off("event", onEvent);
+            const proj = await readIndexedUiProjection(deps.paths.piSessionsDir, sessionId).catch(() => null);
+            for (const ref of collectRunRefsFromProjection(proj)) applyRunRefToTaskRecord(rec, ref);
             deps.tasks.running.delete(taskId);
             deps.tasks.completed.set(taskId, rec);
             publishUpdate();
@@ -743,6 +761,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           ...(req.headers ? { headers: req.headers } : {}),
           ...(req.httpMockFiles?.length ? { httpMockFiles: req.httpMockFiles } : {}),
           maxWallSec: req.timeoutSec,
+          ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
           llm: {
             provider: resolvedSky.provider,
             baseUrl: resolvedSky.baseUrl,
@@ -778,8 +797,11 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         rec.hasWriteAction = result.hasWriteAction;
         rec.error = timeoutError ?? result.error;
         rec.errorCode = result.errorCode ?? null;
-        rec.reportPath = `${result.runDirectoryPath}/report.html`;
-        rec.videoPath = result.hasVideo ? `${result.runDirectoryPath}/recording.mp4` : null;
+        applyRunRefToTaskRecord(rec, {
+          runId: result.runId,
+          runDirectoryPath: result.runDirectoryPath,
+          hasVideo: result.hasVideo,
+        });
         rec.isTerminal = true;
       } catch (err) {
         const timeoutError = timedOutErrorMessage();

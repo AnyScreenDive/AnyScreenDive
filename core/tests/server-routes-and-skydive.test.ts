@@ -129,7 +129,28 @@ test("sessions list returns enriched metadata, compact enforces auth/status, ski
       title: "Checkout Check",
       messages: [
         { role: "user", text: "Run check", createdAt: "2026-01-01T00:00:00Z" },
-        { role: "assistantTurn", text: "Done", createdAt: "2026-01-01T00:00:05Z", runCard: { runId: "r-1", status: "passed", outcome: "pass" } },
+        {
+          role: "assistantTurn",
+          text: "Done",
+          createdAt: "2026-01-01T00:00:05Z",
+          runCard: { runId: "r-1", status: "passed", outcome: "pass" },
+          toolCalls: [
+            {
+              id: "tc-1",
+              toolName: "device_screenshot",
+              argsSummary: "",
+              status: "done",
+              mediaUrl: "data:image/jpeg;base64,QUJD",
+            },
+          ],
+          aguiSurfaces: [
+            {
+              id: "s-1",
+              kind: "screenshot_gallery",
+              items: [{ label: "shot", imageUrl: "data:image/jpeg;base64,QUJD" }],
+            },
+          ],
+        },
       ],
       lastOriginalUserPrompt: "Run check",
       modelId: "demo-model",
@@ -154,6 +175,30 @@ test("sessions list returns enriched metadata, compact enforces auth/status, ski
   assert.equal(listBody.sessions[0]!.lastOutcome, "pass");
   assert.equal(listBody.sessions[0]!.readOnly, false);
   assert.match(listBody.sessions[0]!.updatedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+
+  const fullSession = (await (
+    await fetch(`${handle.baseUrl}/api/v1/sessions/sess-meta-1`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    })
+  ).json()) as { session: { messages: unknown[] } };
+  assert.match(JSON.stringify(fullSession.session.messages), /data:image\/jpeg;base64/);
+  const lightSession = (await (
+    await fetch(`${handle.baseUrl}/api/v1/sessions/sess-meta-1?includeMedia=false`, {
+      headers: { Authorization: `Bearer ${handle.token}` },
+    })
+  ).json()) as {
+    session: {
+      mediaOmitted: boolean;
+      messages: Array<{
+        toolCalls?: Array<{ mediaUrl?: string | null }>;
+        aguiSurfaces?: Array<{ items?: Array<{ imageUrl?: string }> }>;
+      }>;
+    };
+  };
+  assert.equal(lightSession.session.mediaOmitted, true);
+  assert.doesNotMatch(JSON.stringify(lightSession.session.messages), /data:image\/jpeg;base64/);
+  assert.equal(lightSession.session.messages[1]?.toolCalls?.[0]?.mediaUrl, null);
+  assert.equal(lightSession.session.messages[1]?.aguiSurfaces?.[0]?.items?.[0]?.imageUrl, "[omitted-inline-media]");
 
   const compactMissing = await fetch(`${handle.baseUrl}/api/v1/sessions/no-such/compact`, {
     method: "POST",

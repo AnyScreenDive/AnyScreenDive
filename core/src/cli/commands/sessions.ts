@@ -71,15 +71,22 @@ export async function runSessionsCommand(args: string[], ctx: CliContext): Promi
       args: rest,
       strict: true,
       allowPositionals: true,
-      options: { json: { type: "boolean", default: false } },
+      options: {
+        json: { type: "boolean", default: false },
+        "no-media": { type: "boolean", default: false },
+      },
     });
     const sessionId = parsed.positionals[0]?.trim();
     if (!sessionId) throw new CliExitError(EXIT_USAGE, "Missing <SESSION_ID>.");
     const asJson = Boolean(parsed.values.json);
+    const includeMedia = !Boolean(parsed.values["no-media"]);
     const resp = await ctx.daemon.requestJson<{ ok: boolean; session?: SessionMetaRow; error?: string }>(
       "GET",
       `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
-      { allowErrorPayload: asJson },
+      {
+        ...(includeMedia ? {} : { query: { includeMedia: "false" } }),
+        allowErrorPayload: asJson,
+      },
     );
     if (!resp.ok) failWithResponse(ctx, asJson, resp as unknown as Record<string, unknown>, "Failed to show session.");
     emitResult(ctx, asJson, resp, () => `${sessionId}: ${resp.session?.title || "(untitled)"}`);

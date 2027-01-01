@@ -75,6 +75,46 @@ export function writeErr(ctx: CliContext, text: string): void {
   ctx.stderr(text.endsWith("\n") ? text : `${text}\n`);
 }
 
+/** Resolves once prior writes to a Node writable stream have been flushed (or the timeout elapses). */
+export function flushWritableStream(
+  stream: NodeJS.WritableStream | null | undefined,
+  timeoutMs = 5_000,
+): Promise<void> {
+  if (!stream) return Promise.resolve();
+  const s = stream as NodeJS.WritableStream & {
+    writable?: boolean;
+    writableEnded?: boolean;
+    destroyed?: boolean;
+  };
+  if (s.writable === false || s.writableEnded || s.destroyed) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      stream.removeListener?.("error", finish);
+      stream.removeListener?.("close", finish);
+      resolve();
+    };
+    timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    stream.once?.("error", finish);
+    stream.once?.("close", finish);
+    try {
+      stream.write("", finish);
+    } catch {
+      finish();
+    }
+  });
+}
+
+/** Awaits stdout/stderr drain before process exit so large piped JSON payloads are never truncated. */
+export async function flushStdio(): Promise<void> {
+  await Promise.all([flushWritableStream(process.stdout), flushWritableStream(process.stderr)]);
+}
+
 export function emitResult(
   ctx: CliContext,
   asJson: boolean,

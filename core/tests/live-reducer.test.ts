@@ -86,6 +86,13 @@ test("live-reducer reads canonical run_plan stages[].action and run_summary meta
   };
   assert.equal(buildSkydiveCliArgs(baseReq, "/tmp/goal.txt", "r-2").includes("--save-video"), true);
   assert.equal(buildSkydiveCliArgs({ ...baseReq, saveVideo: false }, "/tmp/goal.txt", "r-2").includes("--save-video"), false);
+  const clampedArgs = buildSkydiveCliArgs(
+    { ...baseReq, maxWallSec: 600, deadlineMs: 1_060_000 },
+    "/tmp/goal.txt",
+    "r-2",
+    1_000_000,
+  );
+  assert.equal(Number(clampedArgs[clampedArgs.indexOf("--max-wall-sec") + 1]), 45);
 });
 
 test("forensics-summary collects setup_forensics, stages[], and nested supplement status/reason", () => {
@@ -232,7 +239,7 @@ test("extractVisualCueFromTickEvent and applySkydiveEvent extension hooks work c
   assert.deepEqual(progressSeen, ["[done] Run LABEL:inconclusive"]);
 });
 
-test("live-reducer counts action-only passed stages and reconciles pruned run_summary totals", () => {
+test("live-reducer counts audited passed stages only and reconciles pruned run_summary totals", () => {
   let card = makeCard("r-stage-fix", "Stage counts");
   card = reduceSkydiveEvent(card, {
     event_type: "run_plan",
@@ -243,21 +250,22 @@ test("live-reducer counts action-only passed stages and reconciles pruned run_su
     ],
   });
   card = reduceSkydiveEvent(card, { event_type: "stage_outcome", stage_index: 1, status: "pass", audit: null });
-  assert.equal(card.stagesPassed, 1);
+  assert.equal(card.stages[0]?.verificationState, "executed_unverified");
+  assert.equal(card.stagesPassed, 0);
   card = reduceSkydiveEvent(card, {
     event_type: "stage_outcome",
     stage_index: 2,
     status: "pass",
     audit: { verdict: "pass", ok: true },
   });
-  assert.equal(card.stagesPassed, 2);
+  assert.equal(card.stagesPassed, 1);
   card = reduceSkydiveEvent(card, {
     event_type: "stage_outcome",
     stage_index: 3,
     status: "pass",
     audit: { verdict: "fail", ok: false },
   });
-  assert.equal(card.stagesPassed, 2);
+  assert.equal(card.stagesPassed, 1);
   card = reduceSkydiveEvent(card, {
     event_type: "run_summary",
     ok: true,
@@ -265,7 +273,7 @@ test("live-reducer counts action-only passed stages and reconciles pruned run_su
     passed_stages: 2,
     total_stages: 2,
   });
-  assert.equal(card.stagesPassed, 2);
+  assert.equal(card.stagesPassed, 1);
   assert.equal(card.totalStages, 2);
 });
 
@@ -611,6 +619,91 @@ test("loadRunCardFromDirectory and mergeCanonicalRunCardInto preserve canonical 
     assert.equal((merged as { hasLiveActionCues?: boolean }).hasLiveActionCues, true);
   } finally {
     await rm(runDir, { recursive: true, force: true });
+  }
+});
+
+test("live-reducer marks skipped stages superseded and keeps canonical passed status over stale audit failure", () => {
+  let card = makeCard("r-replan-status", "Replan status");
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_plan",
+    stages: [
+      { index: 1, action: "Check A" },
+      { index: 2, action: "Check B" },
+    ],
+  });
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 1,
+    status: "skipped",
+    audit: { verdict: "fail", ok: false, why: "mismatch", key_points_checked: [{ point: "A", ok: false, observed: "real value" }] },
+  });
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 2,
+    status: "pass",
+    audit: { verdict: "pass", ok: true, why: "ok" },
+  });
+  card = reduceSkydiveEvent(card, { event_type: "run_summary", ok: true, outcome: "pass", passed_stages: 1, total_stages: 1 });
+  assert.equal(card.stages[0]?.isSuperseded, true);
+  assert.equal(card.stages[0]?.auditVerdict, "fail");
+  assert.equal(card.status, "passed");
+  assert.equal(card.outcome, "pass");
+  assert.equal(card.failureKind, null);
+  assert.equal(card.stagesPassed, 1);
+});
+
+test("runSkydiveCase prefers canonical passed run-card over stale live failed state", async () => {
+  const runsDir = await mkdtemp(path.join(os.tmpdir(), "asd-runner-canonical-"));
+  try {
+    const childScript = path.join(runsDir, "child.mjs");
+    await writeFile(
+      childScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        "const args = process.argv.slice(2);",
+        'const runId = args[args.indexOf("--run-id") + 1];',
+        'const dir = path.join(args[args.indexOf("--runs-dir") + 1], runId);',
+        "const audit = { verdict: 'fail', ok: false, why: 'old assertion', meta: { observed: '101' }, frame_paths: ['frames/ckpt_S01_settled.jpg'], key_points_checked: [{ point: 'count 19', ok: false, observed: '101' }] };",
+        "writeFileSync(path.join(dir, 'events.jsonl'), [",
+        "  JSON.stringify({ event_type: 'run_plan', stages: [{ index: 1, action: 'Check facts' }, { index: 2, action: 'Recheck' }] }),",
+        "  JSON.stringify({ event_type: 'stage_outcome', stage_index: 1, status: 'skipped', audit }),",
+        "  JSON.stringify({ event_type: 'stage_outcome', stage_index: 2, status: 'pass', audit: { verdict: 'pass', ok: true, why: 'ok' } }),",
+        "  JSON.stringify({ event_type: 'run_summary', ok: false, outcome: 'fail', failure_kind: 'assertion_failed', passed_stages: 0, total_stages: 2 }),",
+        "].join('\\n') + '\\n');",
+        "writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ run_id: runId, outcome: 'pass', passed_stages: 1, total_stages: 1, failure_kind: null, stages: [{ stage_index: 1, goal: 'Check facts', status: 'skipped', audit, final_reflection: 'old stage reflection' }, { stage_index: 2, goal: 'Recheck', status: 'pass', audit: { verdict: 'pass', ok: true, why: 'ok' } }] }));",
+        "writeFileSync(path.join(dir, 'run-card.json'), JSON.stringify({ runId, title: 'Fixture', status: 'passed', outcome: 'pass', failureKind: null, stagesPassed: 1, totalStages: 1, runDirectoryPath: dir, hasReportFile: false, stages: [{ index: 1, mode: 's1', act: 'Check facts', execDone: true, stageStatus: 'skipped', isSuperseded: true, auditVerdict: 'skipped', auditPassed: null, frameRelativePath: 'frames/ckpt_S01_settled.jpg', framePaths: ['frames/ckpt_S01_settled.jpg'], keyPoints: [], roiCrops: [], subActions: [] }, { index: 2, mode: 's1', act: 'Recheck', execDone: true, stageStatus: 'pass', auditPassed: true, auditVerdict: 'pass', verificationState: 'audited_pass', frameRelativePath: null, framePaths: [], keyPoints: [], roiCrops: [], subActions: [] }], ticks: [] }));",
+      ].join("\n"),
+      "utf8",
+    );
+    const result = await runSkydiveCase({
+      runsDir,
+      pythonPath: process.execPath,
+      runId: "run-canonical-pass",
+      prompt: "Verify",
+      platform: "web",
+      ospBaseUrl: "http://127.0.0.1:1",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("dev-1"),
+      llm: { baseUrl: "http://127.0.0.1:1/v1", model: "fixture" },
+      resolveLaunch: (req) => ({
+        python: process.execPath,
+        argv: [childScript, "--runs-dir", req.runsDir, "--run-id", req.runId],
+      }),
+    });
+    assert.equal(result.status, "passed");
+    assert.equal(result.outcome, "pass");
+    assert.equal(result.failureKind, null);
+    assert.equal(result.ok, true);
+    assert.equal(result.card.failureKind, null);
+    const stageOne = result.card.stages.find((stage) => stage.index === 1)!;
+    assert.equal(stageOne.isSuperseded, true);
+    assert.equal(stageOne.auditVerdict, "fail");
+    assert.equal(stageOne.auditPassed, false);
+    assert.equal(stageOne.keyPoints?.[0]?.observed, "101");
+    assert.equal((stageOne as { finalReflection?: string | null }).finalReflection, "old stage reflection");
+  } finally {
+    await rm(runsDir, { recursive: true, force: true });
   }
 });
 

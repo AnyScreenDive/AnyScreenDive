@@ -12,7 +12,12 @@ import { resolveCorePaths, startCoreServer } from "../src/extension.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
 import { SpawnSupervisor } from "../src/plugins/spawn-supervisor.ts";
 import { registerChromeDevToolsProxy } from "../src/server/chrome-devtools-proxy.ts";
-import { registerChatTaskRoutes } from "../src/server/routes-chat-tasks.ts";
+import { registerChatTaskRoutes, toTaskSnapshot } from "../src/server/routes-chat-tasks.ts";
+import {
+  applyRunRefToTaskRecord,
+  collectRunRefsFromProjection,
+  extractRunRefFromTaskEvent,
+} from "../src/server/task-run-metadata.ts";
 import { SessionController } from "../src/pi/session-controller.ts";
 import { readUiProjection } from "../src/pi/session-persistence.ts";
 import { runSkydiveCase } from "../src/skydive/runner.ts";
@@ -447,6 +452,51 @@ test("POST /api/v1/tasks aborts a hung Pi turn when server-side timeoutSec elaps
   assert.equal(snapshot.outcome, "fail");
   assert.match(snapshot.error ?? "", /Task timed out after 0\.25s/);
   assert.ok(Date.now() - startedAtMs >= 200, "Expected timeout to wait for timeoutSec");
+});
+
+test("task snapshots backfill Pi runId/runIds from runCard events and projections", () => {
+  const rec = {
+    taskId: "task-1",
+    pluginId: parsePluginId("chrome-cdp"),
+    deviceId: parseDeviceId("dev-1"),
+    sessionId: "sess-1",
+    prompt: "p",
+    interactionMode: "non_interactive",
+    startedAt: "2026-01-01T00:00:00Z",
+    abortController: new AbortController(),
+    status: "running",
+    outcome: null,
+    hasWriteAction: false,
+    pendingQuestion: null,
+    assistantText: null,
+    error: null,
+    errorCode: null,
+    reportPath: null,
+    videoPath: null,
+    runId: null,
+    runIds: [],
+    isTerminal: false,
+  };
+  const ref = extractRunRefFromTaskEvent({
+    type: "agui",
+    event: {
+      type: "TOOL_CALL_RESULT",
+      runCard: { runId: "run-1", runDirectoryPath: "/runs/run-1", hasVideo: true },
+    },
+  });
+  applyRunRefToTaskRecord(rec, ref);
+  const refs = collectRunRefsFromProjection({
+    messages: [
+      { runCard: { runId: "run-1", runDirectoryPath: "/runs/run-1", hasVideo: true } },
+      { toolCalls: [{ runCard: { runId: "run-2", runDirectoryPath: "/runs/run-2", hasVideo: false } }] },
+    ],
+  });
+  for (const runRef of refs) applyRunRefToTaskRecord(rec, runRef);
+  const snap = toTaskSnapshot(rec as never);
+  assert.equal(snap.runId, "run-2");
+  assert.deepEqual(snap.runIds, ["run-1", "run-2"]);
+  assert.equal(snap.reportPath, "/runs/run-2/report.html");
+  assert.equal(snap.videoPath, null);
 });
 
 test("recordSkydiveReview kills subprocess immediately when childRegistry.register throws", async () => {

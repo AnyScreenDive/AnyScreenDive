@@ -74,6 +74,60 @@ export function applyAgUiSurfaceUpdate(
   return list;
 }
 
+const INLINE_BASE64_DATA_URL_RE = /^data:[^,]*;base64,/i;
+export const OMITTED_INLINE_MEDIA_PLACEHOLDER = "[omitted-inline-media]";
+
+function stripInlineDataUrl(value: unknown, replacement: string | null): string | null | undefined {
+  if (typeof value !== "string" || !INLINE_BASE64_DATA_URL_RE.test(value.trim())) return undefined;
+  return replacement;
+}
+
+/**
+ * Pure projection trim for `?includeMedia=false`: strips inline base64 `toolCalls[].mediaUrl` and
+ * `aguiSurfaces[].items[].imageUrl` while preserving message/toolCall/runCard/tokenUsage structure.
+ */
+export function stripInlineMediaFromMessages(
+  messages: readonly PersistedChatMessage[],
+): PersistedChatMessage[] {
+  return messages.map((message) => {
+    let changed = false;
+    let toolCalls = message.toolCalls;
+    if (Array.isArray(message.toolCalls)) {
+      toolCalls = message.toolCalls.map((tool) => {
+        const stripped = stripInlineDataUrl(tool.mediaUrl, null);
+        if (stripped === undefined) return tool;
+        changed = true;
+        return { ...tool, mediaUrl: stripped };
+      });
+    }
+    let aguiSurfaces = message.aguiSurfaces;
+    if (Array.isArray(message.aguiSurfaces)) {
+      aguiSurfaces = message.aguiSurfaces.map((surface) => {
+        const rec = surface as unknown as Record<string, unknown>;
+        if (!Array.isArray(rec.items)) return surface;
+        let surfaceChanged = false;
+        const items = rec.items.map((item) => {
+          const itemRec = asRec(item);
+          if (!itemRec) return item;
+          const stripped = stripInlineDataUrl(itemRec.imageUrl, OMITTED_INLINE_MEDIA_PLACEHOLDER);
+          if (stripped === undefined) return item;
+          surfaceChanged = true;
+          return { ...itemRec, imageUrl: stripped };
+        });
+        if (!surfaceChanged) return surface;
+        changed = true;
+        return { ...rec, items } as unknown as AgUiSurface;
+      });
+    }
+    if (!changed) return message;
+    return {
+      ...message,
+      ...(toolCalls ? { toolCalls } : {}),
+      ...(aguiSurfaces ? { aguiSurfaces } : {}),
+    };
+  });
+}
+
 export interface PiSessionUIProjection {
   schemaVersion: number;
   sessionId: string;

@@ -25,6 +25,7 @@ import {
 } from "@anyscreendive/protocol";
 import type { CoreSkydiveExtensionHooks, SkydiveRunOptions } from "../server/extension-types.ts";
 import { sanitizeNoProxyForPython } from "../shared/utils.ts";
+import { resolveEffectiveSkydiveMaxWallSec, SKYDIVE_DEFAULT_MAX_WALL_SEC } from "./budget.ts";
 import { EventsJsonlTailer } from "./events-tail.ts";
 import { extractRunForensics, type SkydiveForensicsSummary } from "./forensics-summary.ts";
 import { assertWriteRetryAllowed, getReviewingRunDirs, recordSkydiveReview, resolveReviewRun } from "./run-review.ts";
@@ -104,6 +105,7 @@ export interface SkydiveRunRequest extends SkydiveRunOptions {
   readonly httpMockFiles?: readonly string[];
   readonly resolveLaunch?: CoreSkydiveExtensionHooks["resolveLaunch"];
   readonly maxWallSec?: number;
+  readonly deadlineMs?: number;
   readonly maxSteps?: number;
   readonly hasWriteAction?: boolean;
   readonly noSidecarAudit?: boolean;
@@ -141,6 +143,7 @@ export interface SkydiveRunResult {
   readonly error: string | null;
   readonly runDirectoryPath: string;
   readonly hasVideo: boolean;
+  readonly effectiveMaxWallSec?: number | null;
   readonly card: SkydiveRunCardState;
   readonly forensics?: readonly SkydiveForensicsSummary[];
 }
@@ -217,7 +220,18 @@ export async function resolveSkydivePython(
   return platform === "win32" ? "python" : "python3";
 }
 
-export function buildSkydiveCliArgs(req: SkydiveRunRequest, goalFile: string, runId: string): string[] {
+export function buildSkydiveCliArgs(
+  req: SkydiveRunRequest,
+  goalFile: string,
+  runId: string,
+  nowMs: number = Date.now(),
+): string[] {
+  const budget = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: req.maxWallSec,
+    deadlineMs: req.deadlineMs,
+    nowMs,
+  });
+  const maxWallSec = budget.effectiveMaxWallSec ?? SKYDIVE_DEFAULT_MAX_WALL_SEC;
   const args = [
     "-m",
     "skydive_ext",
@@ -237,7 +251,7 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, goalFile: string, ru
     "--run-id",
     runId,
     "--max-wall-sec",
-    String(req.maxWallSec ?? 600),
+    String(maxWallSec),
     "--max-steps",
     String(req.maxSteps ?? 25),
     "--dialect",
@@ -467,6 +481,14 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     throw new Error(`Invalid runId path: ${runId}`);
   }
   const startedAtMs = Date.now();
+  const effectiveBudget = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: req.maxWallSec,
+    deadlineMs: req.deadlineMs,
+    nowMs: startedAtMs,
+  });
+  const effectiveMaxWallSec = effectiveBudget.effectiveMaxWallSec ?? null;
+  const launchReq: SkydiveRunRequest =
+    effectiveMaxWallSec !== null ? { ...req, maxWallSec: effectiveMaxWallSec } : req;
   const card = createInitialRunCard({
     runId,
     title: req.prompt.slice(0, 80),
@@ -494,6 +516,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     error: card.errorText ?? null,
     runDirectoryPath: card.runDirectoryPath,
     hasVideo: card.hasVideo,
+    ...(effectiveMaxWallSec !== null ? { effectiveMaxWallSec } : {}),
     card,
     forensics,
   });
@@ -543,10 +566,10 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       req.baseEnv ?? process.env,
       skydiveDir,
     );
-    const defaultArgv = buildSkydiveCliArgs(req, goalFile, runId);
-    const defaultEnv = buildSkydiveEnv(req);
-    const launchOverride = req.resolveLaunch
-      ? await req.resolveLaunch({
+    const defaultArgv = buildSkydiveCliArgs(launchReq, goalFile, runId, startedAtMs);
+    const defaultEnv = buildSkydiveEnv(launchReq);
+    const launchOverride = launchReq.resolveLaunch
+      ? await launchReq.resolveLaunch({
           runId,
           prompt: req.prompt,
           goalFile,
@@ -581,8 +604,8 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
           ...(req.headersFile ? { headersFile: req.headersFile } : {}),
           ...(req.headers ? { headers: req.headers } : {}),
           ...(req.httpMockFiles?.length ? { httpMockFiles: req.httpMockFiles } : {}),
-          ...(req.maxWallSec !== undefined ? { maxWallSec: req.maxWallSec } : {}),
-          ...(req.maxSteps !== undefined ? { maxSteps: req.maxSteps } : {}),
+          ...(launchReq.maxWallSec !== undefined ? { maxWallSec: launchReq.maxWallSec } : {}),
+          ...(launchReq.maxSteps !== undefined ? { maxSteps: launchReq.maxSteps } : {}),
           ...(req.hasWriteAction !== undefined ? { hasWriteAction: req.hasWriteAction } : {}),
           ...(req.noSidecarAudit !== undefined ? { noSidecarAudit: req.noSidecarAudit } : {}),
           ...(req.saveVideo !== undefined ? { saveVideo: req.saveVideo } : {}),
@@ -733,7 +756,10 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
         if (stderrTail || stdoutTail) card.errorText = stderrTail || stdoutTail;
       }
     }
-    card.failureKind = card.failureKind ?? deriveFailureKind(card);
+    card.failureKind =
+      card.status === "passed" || card.status === "inconclusive"
+        ? null
+        : (card.failureKind ?? deriveFailureKind(card));
 
     const videoRel = meta.recordingPath ?? "recording.mp4";
     const resolvedVideo = path.resolve(runDir, videoRel);
@@ -749,17 +775,17 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       buildRunFileUrl: (rid, encodedRel) => `/api/v1/reports/${encodeURIComponent(rid)}/artifacts/${encodedRel}`,
     }).catch(() => null);
     if (canonical) {
-      const liveStatus = card.status;
-      const liveOutcome = card.outcome;
       const liveWallSec = card.wallSec;
       const liveErrorText = card.errorText;
       const liveWrite = card.hasWriteAction;
       const merged = mergeCanonicalRunCardInto(card, canonical);
+      // Canonical Python artifacts are the single terminal source of truth for status/outcome/failureKind.
       Object.assign(card, merged, {
-        status: liveStatus,
-        outcome: liveOutcome,
-        wallSec: liveWallSec,
-        errorText: liveErrorText ?? merged.errorText ?? null,
+        status: canonical.status,
+        outcome: canonical.outcome ?? runStatusOutcome(canonical.status),
+        failureKind: canonical.failureKind ?? null,
+        wallSec: liveWallSec ?? null,
+        errorText: merged.errorText ?? liveErrorText ?? null,
         hasWriteAction: liveWrite || Boolean(merged.hasWriteAction),
       });
     }

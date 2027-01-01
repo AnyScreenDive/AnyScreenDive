@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
@@ -6,14 +7,16 @@ import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { toIsoTimestampUtc } from "@anyscreendive/protocol";
-import { writeAppControl } from "../src/config/paths.ts";
+import { readBundledCoreVersion, writeAppControl } from "../src/config/paths.ts";
 import { EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE, runCli } from "../src/cli/index.ts";
 import { DaemonClient, isTransientTransportError } from "../src/cli/daemon-client.ts";
 
 let tmpDir = "";
 let server: http.Server;
 let mode: "pass" | "inconclusive" | "needs_input" | "stuck" = "pass";
+let lastSessionShowUrl = "";
 
 function makeHealth(port: number) {
   return {
@@ -85,6 +88,11 @@ before(async () => {
     }
     if (req.url === "/api/v1/plugins") {
       res.end(JSON.stringify({ ok: true, plugins: [] }));
+      return;
+    }
+    if (req.url?.startsWith("/api/v1/sessions/sess-media")) {
+      lastSessionShowUrl = req.url;
+      res.end(JSON.stringify({ ok: true, session: { sessionId: "sess-media", title: "Media" } }));
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/tasks") {
@@ -311,6 +319,73 @@ test("ensureCoreRunning preserves live remote/HTTPS endpoints when health probes
     assert.equal(existsSync(path.join(tmpDir, "core-daemon.log")), false);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("sessions show --no-media forwards includeMedia=false and CLI drains large piped JSON", async () => {
+  const noMedia = await invokeCli(["sessions", "show", "sess-media", "--json", "--no-media"]);
+  assert.equal(noMedia.code, EXIT_OK);
+  assert.match(lastSessionShowUrl, /includeMedia=false/);
+  const full = await invokeCli(["sessions", "show", "sess-media", "--json"]);
+  assert.equal(full.code, EXIT_OK);
+  assert.doesNotMatch(lastSessionShowUrl, /includeMedia/);
+
+  const bigDir = await mkdtemp(path.join(os.tmpdir(), "asd-cli-drain-"));
+  const versionInfo = readBundledCoreVersion();
+  const drainServer = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/v1/health") {
+      res.end(
+        JSON.stringify({
+          ...makeHealth((drainServer.address() as AddressInfo).port),
+          version: versionInfo.version,
+          coreVersion: versionInfo.version,
+          build: versionInfo.build,
+          coreBuild: versionInfo.build,
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/api/v1/sessions/sess-big")) {
+      res.end(JSON.stringify({ ok: true, session: { sessionId: "sess-big", title: "Big", blob: "x".repeat(300_000) } }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ ok: false, error: "not found" }));
+  });
+  await new Promise<void>((resolve) => drainServer.listen(0, "127.0.0.1", () => resolve()));
+  const drainPort = (drainServer.address() as AddressInfo).port;
+  try {
+    await writeControl(bigDir, drainPort, {
+      version: versionInfo.version,
+      coreVersion: versionInfo.version,
+      coreBuild: versionInfo.build,
+    });
+    const cliEntry = fileURLToPath(new URL("../src/cli/index.ts", import.meta.url));
+    const child = spawn(process.execPath, [cliEntry, "sessions", "show", "sess-big", "--json", "--ephemeral"], {
+      env: {
+        ...process.env,
+        ANYSCREENDIVE_DATA_DIR: bigDir,
+        ANYSCREENDIVE_CONFIG_DIR: bigDir,
+        ANYSCREENDIVE_CHANNEL: "release",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    const exitCode = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    const stdout = Buffer.concat(chunks).toString("utf8");
+    assert.equal(exitCode, 0, stderr);
+    assert.ok(Buffer.byteLength(stdout, "utf8") > 300_000);
+    const parsed = JSON.parse(stdout) as { session: { blob: string } };
+    assert.equal(parsed.session.blob.length, 300_000);
+  } finally {
+    await new Promise<void>((resolve) => drainServer.close(() => resolve()));
+    await rm(bigDir, { recursive: true, force: true });
   }
 });
 

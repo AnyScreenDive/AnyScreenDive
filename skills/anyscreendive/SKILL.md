@@ -66,11 +66,13 @@ anyscreendive task stop --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 ```bash
 anyscreendive sessions list --limit 20 --json
 anyscreendive sessions show <SESSION_ID> --json
+anyscreendive sessions show <SESSION_ID> --json --no-media
 anyscreendive sessions export <SESSION_ID> --out ./session.md --json
 anyscreendive sessions rename <SESSION_ID> --title "Regression run" --json
 anyscreendive sessions delete <SESSION_ID> --json
 ```
 
+- `sessions show --no-media` omits inline base64 screenshot payloads (`toolCalls[].mediaUrl`, `aguiSurfaces[].items[].imageUrl`) for compact telemetry/scripting queries while keeping messages, tool calls, run cards, token usage, and context state intact.
 - `sessions delete` permanently removes the session's JSONL transcript, `.ui.json` projection, and linked `chat-media/` attachments.
 
 ## 6. Plugins (`plugins`)

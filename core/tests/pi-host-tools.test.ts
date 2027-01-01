@@ -4,7 +4,7 @@ import { parseDeviceId, parsePluginId, type GenerationId, type ToolkitSpec } fro
 import { dispatchDeviceTool } from "../src/pi/device-host-tools.ts";
 import { createBridgedOspPluginTools, createHostTools, type HostToolsContext } from "../src/pi/host-tools.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
-import { serializedTextBlockBytes } from "../src/pi/pure-output-trim.ts";
+import { formatSkydiveResultSummary, serializedTextBlockBytes, SKYDIVE_SUMMARY_NOTE } from "../src/pi/pure-output-trim.ts";
 import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "../src/pi/pure-write-action.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../src/plugins/types.ts";
@@ -128,6 +128,178 @@ test("run_skydive_case summary returns bounded observed evidence, frame map, ver
   assert.equal(details.failureKind, "assertion_failed");
   assert.deepEqual(details.attemptedWriteTools, ["tap"]);
   assert.equal(details.totalWallSec, 16.2);
+});
+
+test("run_skydive_case preserves superseded audit evidence, drops pending placeholders, and separates verified stages", async () => {
+  let card = createInitialRunCard({ runId: "run-replan", title: "Replan", runDirectoryPath: "/tmp/run-replan" });
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_plan",
+    stages: [
+      { index: 1, action: "Check count" },
+      { index: 2, action: "Check likes" },
+      { index: 3, action: "Summary" },
+    ],
+  });
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 1,
+    status: "skipped",
+    audit: {
+      verdict: "fail",
+      ok: false,
+      why: "count is 101 not 19",
+      meta: { observed: "bottom shows 101 friends" },
+      frame_paths: ["frames/ckpt_S01_settled.jpg"],
+      key_points_checked: [{ point: "count is 19", ok: false, observed: "101 friends" }],
+    },
+  });
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 2,
+    status: "pass",
+    final_reflection: "final summary text",
+  });
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 4,
+    status: "pass",
+    audit: {
+      verdict: "pass",
+      ok: true,
+      why: "14 likes",
+      meta: { observed: "14 likes listed" },
+      frame_paths: ["frames/ckpt_S04_settled.jpg"],
+      key_points_checked: [{ point: "likes 14", ok: true, observed: "14" }],
+    },
+  });
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_summary",
+    ok: true,
+    outcome: "pass",
+    passed_stages: 3,
+    total_stages: 3,
+  });
+  assert.equal(card.stages[0]?.isSuperseded, true);
+  const runResult: SkydiveRunResult = {
+    ok: true,
+    runId: "run-replan",
+    status: "passed",
+    outcome: "pass",
+    failureKind: null,
+    inconclusiveCount: 0,
+    hasWriteAction: false,
+    attemptedWriteTools: [],
+    stagesPassed: card.stagesPassed,
+    totalStages: card.totalStages,
+    wallSec: 10,
+    totalWallSec: 12,
+    exitCode: 0,
+    error: null,
+    runDirectoryPath: "/tmp/run-replan",
+    hasVideo: false,
+    card,
+  };
+  const runTool = createHostTools(makeCtx(runResult)).find((tool) => tool.name === "run_skydive_case")!;
+  const reply = await runTool.execute("call-replan", { prompt: "Verify" });
+  const summaryText = reply.content[0]?.type === "text" ? reply.content[0].text : "";
+  assert.ok(Buffer.byteLength(summaryText, "utf8") <= 4000);
+  const parsed = JSON.parse(summaryText.split("\n")[1]!) as Record<string, unknown>;
+  const stages = parsed.stages as Array<Record<string, unknown>>;
+  assert.equal(stages.some((stage) => stage.stageIndex === 3 || stage.status === "pending"), false);
+  const superseded = stages.find((stage) => stage.stageIndex === 1)!;
+  assert.equal(superseded.superseded, true);
+  assert.equal(superseded.outcome, "fail");
+  assert.equal(superseded.evidenceFrame, "frames/ckpt_S01_settled.jpg");
+  assert.equal((superseded.assertions as Array<Record<string, unknown>>)[0]?.observed, "101 friends");
+  const unverified = stages.find((stage) => stage.stageIndex === 2)!;
+  assert.equal(unverified.verificationState, "executed_unverified");
+  assert.equal(unverified.outcome, "executed_unverified");
+  assert.equal(unverified.finalReflection, "final summary text");
+  assert.equal(parsed.stagesPassed, 1);
+  assert.equal(parsed.verifiedStages, 1);
+  assert.equal(parsed.executedUnverifiedStages, 1);
+  const failedStages = parsed.failedStages as Array<Record<string, unknown>>;
+  assert.equal(failedStages[0]?.stageIndex, 1);
+  const reviewStages = parsed.reviewStages as Array<Record<string, unknown>>;
+  assert.equal(reviewStages.some((stage) => stage.stageIndex === 1 && stage.superseded === true), true);
+});
+
+test("formatSkydiveResultSummary preserves stage core fields over duplicate ledger entries with an honest note", () => {
+  const stages = [1, 2].map((i) => ({
+    stageIndex: i,
+    name: `Stage ${i}`,
+    status: "pass",
+    outcome: "pass",
+    verificationState: "audited_pass",
+    evidence: "E".repeat(1200),
+    observed: `Observed fact ${i}`,
+    evidenceFrame: `frames/ckpt_S0${i}_settled.jpg`,
+    frames: { F1: `frames/tick_0${i}.jpg` },
+    assertions: [{ point: "Check", ok: true, verdict: "pass", evidence: "A".repeat(1000), observed: `Assertion observed ${i}` }],
+  }));
+  const ledger = Array.from({ length: 8 }, (_, i) => [
+    { key: `metric_${i}`, value: `value_${i}`, stageIndex: 1 },
+    { key: `Orders metric_${i}`, value: `value_${i}`, stageIndex: 2 },
+  ]).flat();
+  const text = formatSkydiveResultSummary({
+    ok: true,
+    runId: "run-trim",
+    status: "passed",
+    outcome: "pass",
+    stagesPassed: 2,
+    totalStages: 2,
+    runDirectoryPath: "/tmp/run-trim",
+    stages,
+    ledger,
+  });
+  assert.ok(Buffer.byteLength(text, "utf8") <= 4000);
+  const lines = text.split("\n");
+  assert.notEqual(lines[2], SKYDIVE_SUMMARY_NOTE);
+  assert.match(lines[2] ?? "", /Budget-trimmed summary/);
+  const parsed = JSON.parse(lines[1]!) as Record<string, unknown>;
+  const parsedStages = parsed.stages as Array<Record<string, unknown>>;
+  assert.equal(parsedStages.length, 2);
+  assert.equal(parsedStages[0]?.verificationState, "audited_pass");
+  assert.equal(parsedStages[0]?.outcome, "pass");
+  assert.equal(parsedStages[0]?.observed, "Observed fact 1");
+  assert.equal(parsedStages[0]?.evidenceFrame, "frames/ckpt_S01_settled.jpg");
+  assert.equal((parsed.ledger as unknown[]).length, 8);
+});
+
+test("run_skydive_case clamps maxWallSec to remaining task deadline with a safety margin", async () => {
+  const card = createInitialRunCard({ runId: "run-budget", title: "Budget", runDirectoryPath: "/tmp/run-budget" });
+  const runResult: SkydiveRunResult = {
+    ok: true,
+    runId: "run-budget",
+    status: "passed",
+    outcome: "pass",
+    failureKind: null,
+    inconclusiveCount: 0,
+    hasWriteAction: false,
+    attemptedWriteTools: [],
+    stagesPassed: 0,
+    totalStages: 0,
+    wallSec: 1,
+    totalWallSec: 2,
+    exitCode: 0,
+    error: null,
+    runDirectoryPath: "/tmp/run-budget",
+    hasVideo: false,
+    card,
+  };
+  const ctx = makeCtx(runResult);
+  let captured: Record<string, unknown> = {};
+  (ctx as { getTaskDeadlineMs?: () => number | null }).getTaskDeadlineMs = () => Date.now() + 60_000;
+  (ctx as { runSkydive: HostToolsContext["runSkydive"] }).runSkydive = async (input) => {
+    captured = input as Record<string, unknown>;
+    return runResult;
+  };
+  const runTool = createHostTools(ctx).find((tool) => tool.name === "run_skydive_case")!;
+  await runTool.execute("call-budget", { prompt: "Check", maxWallSec: 600 });
+  const clamped = captured.maxWallSec as number;
+  assert.ok(clamped <= 45 && clamped >= 40, `expected clamped maxWallSec near 45, got ${clamped}`);
+  await runTool.execute("call-budget-2", { prompt: "Check", maxWallSec: 20 });
+  assert.equal(captured.maxWallSec, 20);
 });
 
 test("run_skydive_case marks unaudited passing stages as executed_unverified", async () => {

@@ -26,6 +26,7 @@ interface TaskSnapshotPayload {
   outcome?: string | null;
   sessionId?: string | null;
   runId?: string | null;
+  runIds?: string[];
   pendingQuestion?: AskUserRequest | null;
   hasWriteAction?: boolean;
   error?: string | null;

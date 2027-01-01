@@ -84,6 +84,29 @@ export function parseFailureKind(raw: unknown): RunFailureKind | null {
   return FAILURE_KINDS.has(key as RunFailureKind) ? (key as RunFailureKind) : null;
 }
 
+/** Single source of truth for superseded stages (`isSuperseded` flag or canonical `skipped` status). */
+export function isStageSuperseded(stage: {
+  isSuperseded?: boolean | null;
+  stageStatus?: string | null;
+}): boolean {
+  if (stage.isSuperseded === true) return true;
+  return normalizeStageStatus(stage.stageStatus) === "skipped";
+}
+
+/** True only when a stage was explicitly audited as passed (never for `executed_unverified`). */
+export function isStageAuditedPass(stage: {
+  auditPassed?: boolean | null;
+  auditVerdict?: string | null;
+  stageStatus?: string | null;
+  verificationState?: StageVerificationState | null;
+  keyPoints?: readonly { inconclusive?: boolean | null; verdict?: string | null }[] | null;
+}): boolean {
+  if (isInconclusiveToken(stage.auditVerdict) || isInconclusiveToken(stage.stageStatus)) return false;
+  if (stage.keyPoints?.some((kp) => kp.inconclusive || isInconclusiveToken(kp.verdict))) return false;
+  const verification = stage.verificationState ?? deriveVerificationState(stage);
+  return verification === "audited_pass";
+}
+
 /** Derives objective run failure kind when Skydive did not provide an explicit one. */
 export function deriveFailureKind(card: {
   status: SkydiveRunStatus;
@@ -91,10 +114,10 @@ export function deriveFailureKind(card: {
   stages: readonly Pick<StageItem, "isSuperseded" | "stageStatus" | "auditVerdict" | "auditPassed">[];
   failureKind?: RunFailureKind | null;
 }): RunFailureKind | null {
-  if (card.failureKind && FAILURE_KINDS.has(card.failureKind)) return card.failureKind;
   if (card.status === "interrupted") return "interrupted";
   if (card.status !== "failed") return null;
-  const active = card.stages.filter((s) => !s.isSuperseded);
+  if (card.failureKind && FAILURE_KINDS.has(card.failureKind)) return card.failureKind;
+  const active = card.stages.filter((s) => !isStageSuperseded(s));
   const statuses = active.map((s) => asStr(s.stageStatus).trim().toLowerCase());
   if (statuses.includes("timeout")) return "timeout";
   if (card.errorText && card.errorText.trim()) return "execution_error";

@@ -134,14 +134,27 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
   const rec = asRec(rawStage);
   if (!rec) return summaryStage ?? null;
   if (!summaryStage) return rec as unknown as StageItem;
+  const recStage = rec as Partial<StageItem> & { finalReflection?: string | null; final_reflection?: string | null };
+  const summaryExt = summaryStage as StageItem & { finalReflection?: string | null };
+  const recSkipped = recStage.stageStatus === "skipped" || recStage.isSuperseded === true;
+  const preferSummaryAudit =
+    recSkipped && Boolean(summaryStage.auditVerdict) && summaryStage.auditVerdict !== "skipped";
   return {
     ...summaryStage,
-    ...(rec as Partial<StageItem>),
+    ...recStage,
+    ...(preferSummaryAudit
+      ? {
+          auditVerdict: summaryStage.auditVerdict ?? null,
+          auditPassed: summaryStage.auditPassed ?? null,
+          auditReason: summaryStage.auditReason ?? recStage.auditReason ?? null,
+        }
+      : {}),
+    isSuperseded: recStage.isSuperseded ?? summaryStage.isSuperseded ?? recSkipped,
     auditObserved:
       (asRec(rec)?.auditObserved as string | null | undefined) ?? summaryStage.auditObserved ?? null,
-    verificationState:
-      (asRec(rec)?.verificationState as StageItem["verificationState"] | undefined) ??
-      summaryStage.verificationState,
+    verificationState: preferSummaryAudit
+      ? summaryStage.verificationState ?? recStage.verificationState
+      : recStage.verificationState ?? summaryStage.verificationState,
     framePaths:
       Array.isArray(rec.framePaths) && rec.framePaths.length > 0
         ? (rec.framePaths as string[])
@@ -154,7 +167,10 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
       Array.isArray(rec.subActions) && rec.subActions.length > 0
         ? (rec.subActions as string[])
         : summaryStage.subActions,
-  };
+    ...((recStage.finalReflection ?? recStage.final_reflection ?? summaryExt.finalReflection)
+      ? { finalReflection: recStage.finalReflection ?? recStage.final_reflection ?? summaryExt.finalReflection }
+      : {}),
+  } as StageItem;
 }
 
 /** Merges canonical disk facts onto a live run-card state without dropping live-only telemetry. */
@@ -169,6 +185,8 @@ export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): Ru
       const liveStage = liveByIndex.get(index);
       const canonicalStage = summaryByIndex.get(index);
       if (liveStage && canonicalStage) {
+        const liveExt = liveStage as StageItem & { finalReflection?: string | null };
+        const canonicalExt = canonicalStage as StageItem & { finalReflection?: string | null };
         return {
           ...liveStage,
           ...canonicalStage,
@@ -180,6 +198,9 @@ export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): Ru
             canonicalStage.keyPoints?.length ? canonicalStage.keyPoints : liveStage.keyPoints,
           subActions:
             canonicalStage.subActions?.length ? canonicalStage.subActions : liveStage.subActions,
+          ...((canonicalExt.finalReflection ?? liveExt.finalReflection)
+            ? { finalReflection: canonicalExt.finalReflection ?? liveExt.finalReflection }
+            : {}),
         };
       }
       return canonicalStage ?? liveStage!;
@@ -283,11 +304,30 @@ export async function loadRunCardFromDirectory(
   };
   const parsed = RunCardSchema.safeParse(baseDoc);
   if (!parsed.success) return null;
+  const finalReflectionByIndex = new Map<number, string>();
+  for (const stage of mergedStages) {
+    const ext = stage as StageItem & { finalReflection?: string | null };
+    if (typeof ext.finalReflection === "string" && ext.finalReflection.trim()) {
+      finalReflectionByIndex.set(stage.index, ext.finalReflection.trim());
+    }
+  }
+  const stagesWithReflection =
+    finalReflectionByIndex.size > 0
+      ? parsed.data.stages.map((stage) =>
+          finalReflectionByIndex.has(stage.index)
+            ? ({ ...stage, finalReflection: finalReflectionByIndex.get(stage.index)! } as StageItem)
+            : stage,
+        )
+      : parsed.data.stages;
   const videoRel = meta.recordingPath ?? "recording.mp4";
   const hasRealVideo = await defaultFileProbe(path.join(absDir, videoRel), 1);
   const card: RunCard = hasRealVideo && opts.buildRunFileUrl
-    ? { ...parsed.data, videoURLString: opts.buildRunFileUrl(runId, encodeRelPath(videoRel), opts.runsKey ?? null) }
-    : parsed.data;
+    ? {
+        ...parsed.data,
+        stages: stagesWithReflection,
+        videoURLString: opts.buildRunFileUrl(runId, encodeRelPath(videoRel), opts.runsKey ?? null),
+      }
+    : { ...parsed.data, stages: stagesWithReflection };
   const normalizedCard: RunCard = {
     ...card,
     failureKind:

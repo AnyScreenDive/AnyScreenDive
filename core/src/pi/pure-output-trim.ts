@@ -4,8 +4,10 @@ export const MAX_OUTPUT_PREVIEW_BYTES = 4096;
 export const MAX_TOOL_DATA_BYTES = 16_384;
 export const MAX_SKYDIVE_SUMMARY_BYTES = 4000;
 const MAX_LEDGER_SUMMARY_ENTRIES = 16;
+const DO_NOT_RUN_BASH_NOTE =
+  "Do NOT run bash (ls/cat/find/python) on runDirectoryPath or digest.txt; use read directly for any extra frame.";
 export const SKYDIVE_SUMMARY_NOTE =
-  "All stage verdicts, verification states, observed evidence, evidence frames (F# -> path), and cross-stage ledger entries are included above and shown in the RunCard. Do NOT run bash (ls/cat/find/python) on runDirectoryPath or digest.txt; use read directly for any extra frame.";
+  `All stage verdicts, verification states, observed evidence, evidence frames (F# -> path), and cross-stage ledger entries are included above and shown in the RunCard. ${DO_NOT_RUN_BASH_NOTE}`;
 export const DEFAULT_TRIM_HEAD_LINES = 30;
 export const DEFAULT_TRIM_TAIL_LINES = 30;
 const MAX_LIVE_TAIL_LINES = 3;
@@ -417,6 +419,55 @@ export function truncateForTextBlock(raw: string, maxSerializedBytes = MAX_OUTPU
   return out;
 }
 
+function normalizeLedgerKey(key: string): string {
+  return key.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function ledgerKeysRelated(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+  if (shorter.length < 2 || !longer.endsWith(shorter)) return false;
+  const boundary = longer[longer.length - shorter.length - 1];
+  return boundary === undefined || /[\s:|,;/_-]/.test(boundary);
+}
+
+/** Deduplicates ledger entries with identical values and equal/related keys (e.g. prefixed duplicates). */
+function dedupeLedgerEntries(rawEntries: readonly unknown[]): unknown[] {
+  const kept: Array<{ raw: unknown; rec: Record<string, unknown> | null; normKey: string; normValue: string }> = [];
+  for (const raw of rawEntries) {
+    const rec = asRec(raw);
+    if (!rec) {
+      kept.push({ raw, rec: null, normKey: "", normValue: "" });
+      continue;
+    }
+    const key = typeof rec.key === "string" ? rec.key : "";
+    const value = typeof rec.value === "string" ? rec.value : String(rec.value ?? "");
+    const normKey = normalizeLedgerKey(key);
+    const normValue = value.trim().toLowerCase();
+    const match = kept.find(
+      (existing) =>
+        existing.rec !== null &&
+        existing.normValue === normValue &&
+        ledgerKeysRelated(existing.normKey, normKey),
+    );
+    if (!match) {
+      kept.push({ raw, rec, normKey, normValue });
+      continue;
+    }
+    const merged: Record<string, unknown> = { ...match.rec };
+    if (rec.verified === true && merged.verified !== true) merged.verified = true;
+    if (!merged.framePath && typeof rec.framePath === "string" && rec.framePath) {
+      merged.framePath = rec.framePath;
+    }
+    if (key && key.length < String(merged.key ?? "").length) merged.key = key;
+    match.raw = merged;
+    match.rec = merged;
+    if (normKey.length < match.normKey.length) match.normKey = normKey;
+  }
+  return kept.map((entry) => entry.raw);
+}
+
 export function formatSkydiveResultSummary(
   payload: Record<string, unknown>,
   opts?: SkydiveSummaryOptions,
@@ -426,7 +477,7 @@ export function formatSkydiveResultSummary(
   const fitsBudget = (text: string): boolean =>
     Buffer.byteLength(text, "utf8") <= maxBytes &&
     (explicitMax !== null || serializedTextBlockBytes(text) <= MAX_OUTPUT_PREVIEW_BYTES);
-  const note = opts?.summaryNote ?? SKYDIVE_SUMMARY_NOTE;
+  const customNote = opts?.summaryNote;
   const cap = (value: unknown, max: number, label: string): string => {
     const s = String(value ?? "").trim();
     if (!s) return "";
@@ -438,16 +489,39 @@ export function formatSkydiveResultSummary(
   const total = typeof payload.totalStages === "number" ? payload.totalStages : 0;
   const outcome = typeof payload.outcome === "string" ? payload.outcome : status;
   const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total})`;
-  const render = (body: Record<string, unknown>) => `${header}\n${JSON.stringify(body)}\n${note}`;
 
-  const cappedLedger = Array.isArray(payload.ledger)
-    ? payload.ledger.slice(0, MAX_LEDGER_SUMMARY_ENTRIES).map((raw) => {
+  const omissions = new Set<string>();
+  const shortened = new Set<string>();
+  const noteFor = (): string => {
+    if (customNote) return customNote;
+    if (omissions.size === 0 && shortened.size === 0) return SKYDIVE_SUMMARY_NOTE;
+    const details = [...omissions, ...shortened];
+    return `Budget-trimmed summary (${details.join(", ")}); only fields shown above are included, full details remain in the RunCard. ${DO_NOT_RUN_BASH_NOTE}`;
+  };
+  const render = (body: Record<string, unknown>) => `${header}\n${JSON.stringify(body)}\n${noteFor()}`;
+
+  const rawLedger = Array.isArray(payload.ledger) ? dedupeLedgerEntries(payload.ledger) : [];
+  if (Array.isArray(payload.ledger) && rawLedger.length < payload.ledger.length) {
+    shortened.add("duplicate ledger entries");
+  }
+  if (Array.isArray(payload.ledger) && rawLedger.length > MAX_LEDGER_SUMMARY_ENTRIES) {
+    omissions.add("extra ledger entries");
+  }
+  const cappedLedger = rawLedger.length
+    ? rawLedger.slice(0, MAX_LEDGER_SUMMARY_ENTRIES).map((raw) => {
         const rec = asRec(raw);
         if (!rec) return raw;
+        const rawKey = typeof rec.key === "string" ? rec.key : "";
+        const rawValue = typeof rec.value === "string" ? rec.value : "";
+        const key = rawKey ? cap(rawKey, 64, "ledger.key") : "";
+        const value = rawValue ? cap(rawValue, 120, "ledger.value") : "";
+        if (key.length < rawKey.trim().length || value.length < rawValue.trim().length) {
+          shortened.add("ledger text");
+        }
         return {
           ...rec,
-          ...(typeof rec.key === "string" ? { key: cap(rec.key, 64, "ledger.key") } : {}),
-          ...(typeof rec.value === "string" ? { value: cap(rec.value, 120, "ledger.value") } : {}),
+          ...(rawKey ? { key } : {}),
+          ...(rawValue ? { value } : {}),
         };
       })
     : undefined;
@@ -480,6 +554,16 @@ export function formatSkydiveResultSummary(
     runId: boundedPayload.runId,
     stagesPassed: passed,
     totalStages: total,
+    ...(typeof boundedPayload.verifiedStages === "number" ? { verifiedStages: boundedPayload.verifiedStages } : {}),
+    ...(typeof boundedPayload.executedUnverifiedStages === "number"
+      ? { executedUnverifiedStages: boundedPayload.executedUnverifiedStages }
+      : {}),
+    ...(typeof boundedPayload.effectiveMaxWallSec === "number"
+      ? { effectiveMaxWallSec: boundedPayload.effectiveMaxWallSec }
+      : {}),
+    ...(typeof boundedPayload.taskRemainingSec === "number"
+      ? { taskRemainingSec: boundedPayload.taskRemainingSec }
+      : {}),
     hasWriteAction: Boolean(boundedPayload.hasWriteAction),
     inconclusiveCount: boundedPayload.inconclusiveCount ?? 0,
     wallSec: boundedPayload.wallSec ?? 0,
@@ -512,12 +596,21 @@ export function formatSkydiveResultSummary(
     ...(Array.isArray(boundedPayload.forensics) && boundedPayload.forensics.length > 0 ? { forensics: boundedPayload.forensics } : {}),
     ...(cappedLedger?.length ? { ledger: cappedLedger } : {}),
   };
+  if (
+    typeof boundedPayload.error === "string" &&
+    typeof body.error === "string" &&
+    body.error.length < boundedPayload.error.trim().length
+  ) {
+    shortened.add("error text");
+  }
 
   let out = render(body);
   if (fitsBudget(out)) return out;
 
-  // Gracefully trim the longest stage note first so `ledger` and verdicts remain intact.
-  const shrinkLongestStageField = (fields: readonly string[]): boolean => {
+  const shrinkLongestStageField = (
+    fields: readonly string[],
+    shrinkOpts: { allowDelete?: boolean; minLen?: number; label?: string } = {},
+  ): boolean => {
     let best: { obj: Record<string, unknown>; key: string; len: number } | null = null;
     const visit = (obj: Record<string, unknown>) => {
       for (const key of fields) {
@@ -538,37 +631,182 @@ export function formatSkydiveResultSummary(
     }
     if (!best) return false;
     const target: { obj: Record<string, unknown>; key: string; len: number } = best;
-    if (target.len <= 24) {
+    const minLen = shrinkOpts.minLen ?? 24;
+    const allowDelete = shrinkOpts.allowDelete !== false;
+    const oldVal = String(target.obj[target.key] ?? "");
+    if (target.len <= minLen) {
+      if (!allowDelete) return false;
       delete target.obj[target.key];
-    } else {
-      const nextLen = Math.max(24, Math.floor(target.len / 2));
-      const trimmed = cap(target.obj[target.key], nextLen, target.key);
-      target.obj[target.key] = trimmed.length < target.len ? trimmed : capText(target.obj[target.key], nextLen);
+      shortened.add(shrinkOpts.label ?? "long text fields");
+      return true;
     }
+    const nextLen = Math.max(minLen, Math.floor(target.len / 2));
+    target.obj[target.key] = capText(oldVal, nextLen);
+    shortened.add(shrinkOpts.label ?? "long text fields");
     return true;
   };
 
+  // Preserve stage core fields; compress low-priority long text first.
   for (let i = 0; i < 200 && !fitsBudget(out); i++) {
-    if (!shrinkLongestStageField(["evidence", "auditReason", "why", "observed"])) break;
+    if (!shrinkLongestStageField(["evidence", "auditReason", "why"], {
+      allowDelete: true,
+      minLen: 24,
+      label: "long evidence fields",
+    })) break;
     out = render(body);
   }
   for (let i = 0; i < 200 && !fitsBudget(out); i++) {
-    if (!shrinkLongestStageField(["point", "name"])) break;
+    if (!shrinkLongestStageField(["point", "name"], {
+      allowDelete: false,
+      minLen: 24,
+      label: "stage/assertion labels",
+    })) break;
+    out = render(body);
+  }
+  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
+    if (!shrinkLongestStageField(["observed", "finalReflection"], {
+      allowDelete: false,
+      minLen: 120,
+      label: "observed/finalReflection text",
+    })) break;
     out = render(body);
   }
   for (const limit of [160, 64, 0]) {
     if (fitsBudget(out)) return out;
-    if (limit === 0) delete body.error;
-    else if (typeof payload.error === "string") body.error = cap(payload.error, limit, "error");
+    if (limit === 0) {
+      if ("error" in body) {
+        delete body.error;
+        shortened.add("error text");
+      }
+    } else if (typeof boundedPayload.error === "string" && typeof body.error === "string") {
+      const cappedErr = cap(boundedPayload.error, limit, "error");
+      if (cappedErr.length < body.error.length) shortened.add("error text");
+      body.error = cappedErr;
+    }
     out = render(body);
   }
-  const hadForensics = Boolean(body.forensics);
-  for (const key of ["stages", "forensics", "failedStages", ...(hadForensics ? ["ledger"] : [])]) {
-    if (fitsBudget(out)) return out;
-    delete body[key];
+  if (fitsBudget(out)) return out;
+
+  if (body.forensics) {
+    delete body.forensics;
+    omissions.add("forensics");
     out = render(body);
   }
-  return explicitMax !== null ? truncateUtf8(out, maxBytes) : truncateForTextBlock(out, MAX_OUTPUT_PREVIEW_BYTES);
+  if (fitsBudget(out)) return out;
+  if (body.reviewStages) {
+    delete body.reviewStages;
+    omissions.add("reviewStages");
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+
+  let removedFrames = false;
+  for (const st of workingStages ?? []) {
+    if (st.frames !== undefined) {
+      delete st.frames;
+      removedFrames = true;
+    }
+  }
+  if (removedFrames) {
+    omissions.add("stage frame maps");
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+
+  if (Array.isArray(body.ledger) && body.ledger.length > 0) {
+    const ledgerArr = body.ledger as Array<Record<string, unknown>>;
+    let compressed = false;
+    for (const entry of ledgerArr) {
+      const rec = asRec(entry);
+      if (!rec) continue;
+      if (typeof rec.value === "string" && rec.value.length > 64) {
+        rec.value = capText(rec.value, 64);
+        compressed = true;
+      }
+      if (typeof rec.key === "string" && rec.key.length > 48) {
+        rec.key = capText(rec.key, 48);
+        compressed = true;
+      }
+    }
+    if (compressed) {
+      shortened.add("ledger values");
+      out = render(body);
+    }
+    while (!fitsBudget(out) && ledgerArr.length > 0) {
+      ledgerArr.pop();
+      omissions.add("some ledger entries");
+      if (ledgerArr.length === 0) delete body.ledger;
+      out = render(body);
+    }
+  }
+  if (fitsBudget(out)) return out;
+
+  if (body.failedStages) {
+    delete body.failedStages;
+    omissions.add("failedStages");
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+
+  if (workingStages?.length) {
+    for (const st of workingStages) {
+      const compactStage: Record<string, unknown> = {};
+      for (const key of ["stageIndex", "status", "verificationState", "outcome", "superseded", "evidenceFrame"]) {
+        if (st[key] !== undefined) compactStage[key] = st[key];
+      }
+      if (typeof st.name === "string" && st.name) compactStage.name = capText(st.name, 80);
+      if (typeof st.observed === "string" && st.observed) compactStage.observed = capText(st.observed, 240);
+      if (typeof st.finalReflection === "string" && st.finalReflection) {
+        compactStage.finalReflection = capText(st.finalReflection, 200);
+      }
+      if (Array.isArray(st.assertions)) {
+        compactStage.assertions = st.assertions.slice(0, 6).map((a) => {
+          const ar = asRec(a);
+          if (!ar) return a;
+          return {
+            ...(typeof ar.point === "string" ? { point: capText(ar.point, 80) } : {}),
+            ...(typeof ar.ok === "boolean" ? { ok: ar.ok } : {}),
+            ...(typeof ar.verdict === "string" ? { verdict: ar.verdict } : {}),
+            ...(ar.inconclusive === true ? { inconclusive: true } : {}),
+            ...(typeof ar.observed === "string" && ar.observed ? { observed: capText(ar.observed, 160) } : {}),
+          };
+        });
+      }
+      for (const key of Object.keys(st)) delete st[key];
+      Object.assign(st, compactStage);
+    }
+    omissions.add("stage detail fields");
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+
+  for (let i = 0; i < 200 && !fitsBudget(out); i++) {
+    if (!shrinkLongestStageField(["observed", "finalReflection", "name"], {
+      allowDelete: false,
+      minLen: 40,
+      label: "stage core text",
+    })) break;
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+  if (Array.isArray(body.stages) && body.stages.length > 0) {
+    const stagesArr = body.stages as unknown[];
+    while (!fitsBudget(out) && stagesArr.length > 0) {
+      stagesArr.pop();
+      omissions.add("some stages");
+      if (stagesArr.length === 0) delete body.stages;
+      out = render(body);
+    }
+  }
+  if (fitsBudget(out)) return out;
+  if (Array.isArray(body.ledger) && body.ledger.length > 0) {
+    delete body.ledger;
+    omissions.add("ledger");
+    out = render(body);
+  }
+  if (fitsBudget(out)) return out;
+  const clipped = truncateUtf8(out, maxBytes);
+  return explicitMax !== null ? clipped : truncateForTextBlock(clipped, MAX_OUTPUT_PREVIEW_BYTES);
 }
 
 export interface BridgedToolReplyContent {

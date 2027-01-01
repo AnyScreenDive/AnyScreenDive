@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import type { AcmeDnsProvider } from "../../server/acme.ts";
 import { readEnvTlsOptions, startCoreServer, type StartCoreServerOptions } from "../../server/index.ts";
 import type { TlsMode } from "../../server/tls.ts";
-import { CliExitError, EXIT_OK, EXIT_USAGE, emitResult, writeOut, type CliContext } from "../cli-io.ts";
+import { CliExitError, EXIT_OK, EXIT_USAGE, emitResult, flushStdio, writeOut, type CliContext } from "../cli-io.ts";
 
 function parsePortOption(raw: string | undefined, name: string): number | undefined {
   if (raw === undefined) return undefined;
@@ -176,7 +176,8 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
       ctx.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
     const onSignal = () => {
       if (stopping) {
-        process.exit(EXIT_OK);
+        void flushStdio().finally(() => process.exit(EXIT_OK));
+        return;
       }
       stopping = true;
       for (const sig of signals) process.off(sig, onSignal);

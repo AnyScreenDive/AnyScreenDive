@@ -60,7 +60,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions = {}): string {
     skillLine,
     "",
     "Guidelines:",
-    "- **Golden rule**: Default to calling `run_skydive_case` ONCE for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion (pass `useOriginalUserPrompt: true` when no fixtures are needed; when `url` is set, put only in-page actions/assertions in `goal`; pass all credentials/params inside `goal`, never split across `goal` and `prompt`).",
+    "- **Golden rule**: Default to calling `run_skydive_case` ONCE for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion (use `useOriginalUserPrompt: true` only to run the verbatim user message with no explicit goal/prompt; put credentials/params inside `goal`, never split across `goal` and `prompt`).",
     "- On retries/recovery: pass `hasWriteAction: true` whenever mutating state; pass `allowWriteRetry: true` only when retrying a run with prior write actions; keep original assertions on `retryOfRunId` (never expand them); pass `completedSetupTools` for setup tools already completed or intentionally skipped; if `record_run_review` confirms all original requirements passed, call `override_pass`.",
     "- Even after a single deterministic setup, diagnostic, or cleanup tool (`clear_http_mock`, `set_cookies`, `navigate`, etc.), any multi-step UI interaction or visual verification MUST be delegated to `run_skydive_case` rather than looping with `device_control`.",
     "- For read-only verification prompts, do NOT inject \"Do not modify anything\" into `run_skydive_case` prompts when transient error screens, retry buttons, or blocking popups may need to be clicked or dismissed.",
