@@ -2,7 +2,7 @@
 
 基于 **Open Screen Protocol（OSP v1）** 的跨平台 AI 屏幕自动化底座，包含 Node 24 控制核心、React 19 Web 工作台与 Model-First **Skydive** 视觉执行引擎。
 
-[English](README.md) | [架构分层](docs/architecture.md) | [OSP v1 协议](docs/open-screen-protocol.md) | [开发规范](docs/development-standards.md) | [插件开发指南](docs/plugin-authoring.md) | [远程自动 HTTPS](docs/remote-https.md)
+[English](README.md) | [架构分层](docs/architecture.md) | [OSP v1 协议](docs/open-screen-protocol.md) | [开发规范](docs/development-standards.md) | [插件开发指南](docs/plugin-authoring.md) | [远程自动 HTTPS](docs/remote-https.md) | [基准评测接入](docs/benchmarks.md)
 
 ## 核心特性
 

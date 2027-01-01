@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 // E2E verification plan & preflight generator (checks Core reachability and emits plan.json).
-// For live automated 30-case evaluation execution, run:
-//   node evals/run-eval.mjs --suite all
-//   node evals/run-eval-webui.mjs --suite chrome|vnc|android
+// For external benchmark integration (ST-WebAgentBench & AppSim), see docs/benchmarks.md.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -114,9 +112,7 @@ async function main() {
 
   console.error(
     `INFO: Core is reachable at ${health.url}. Plan archived at ${manifestPath}.\n` +
-      "Run live evaluations via:\n" +
-      "  node evals/run-eval.mjs --suite all\n" +
-      "  node evals/run-eval-webui.mjs --suite chrome",
+      "See docs/benchmarks.md for running ST-WebAgentBench and AppSim evaluations via the CLI.",
   );
   process.exit(0);
 }

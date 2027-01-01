@@ -2,7 +2,7 @@
 
 Cross-platform AI screen automation powered by the **Open Screen Protocol (OSP v1)**, a Node 24 control core, a React 19 workbench, and the Model-First **Skydive** visual execution engine.
 
-[简体中文](README.zh-CN.md) | [Architecture](docs/architecture.md) | [OSP v1 Spec](docs/open-screen-protocol.md) | [Development Standards](docs/development-standards.md) | [Plugin Authoring](docs/plugin-authoring.md) | [Remote Auto-HTTPS](docs/remote-https.md)
+[简体中文](README.zh-CN.md) | [Architecture](docs/architecture.md) | [OSP v1 Spec](docs/open-screen-protocol.md) | [Development Standards](docs/development-standards.md) | [Plugin Authoring](docs/plugin-authoring.md) | [Remote Auto-HTTPS](docs/remote-https.md) | [Benchmarks](docs/benchmarks.md)
 
 ## Overview
 
