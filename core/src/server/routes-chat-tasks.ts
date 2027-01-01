@@ -164,11 +164,20 @@ const AskUserAnswerSchema = z.object({
 });
 
 export function toTaskSnapshot(rec: ManagedTaskRecord) {
+  let runId: string | null = null;
+  if (typeof rec.reportPath === "string" && rec.reportPath.trim()) {
+    const normalized = rec.reportPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const parts = normalized.split("/");
+    if (parts.length >= 2) {
+      runId = parts[parts.length - 2] || null;
+    }
+  }
   return {
     taskId: rec.taskId,
     pluginId: rec.pluginId,
     deviceId: rec.deviceId,
     sessionId: rec.sessionId,
+    runId,
     prompt: rec.prompt,
     interactionMode: rec.interactionMode,
     startedAt: rec.startedAt,

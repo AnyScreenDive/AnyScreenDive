@@ -25,6 +25,7 @@ import { runOpenCommand } from "./commands/open.ts";
 import { runPluginsCommand } from "./commands/plugins.ts";
 import { runServeCommand } from "./commands/serve.ts";
 import { runSessionsCommand } from "./commands/sessions.ts";
+import { runSkillsCommand } from "./commands/skills.ts";
 import { runStatusCommand } from "./commands/status.ts";
 import { runTaskCommand } from "./commands/task.ts";
 import { runTlsCommand } from "./commands/tls.ts";
@@ -153,6 +154,7 @@ function formatHelp(
     "  task      run | status | stop",
     "  sessions  list | show | export | rename | delete",
     "  plugins   list | register | remove",
+    "  skills    sync",
     "  browser   install [--with-deps] [--force]",
     "  serve     Start Core daemon (supports --remote auto-HTTPS / ACME)",
     "  auth      set-password | reset-password",
@@ -260,6 +262,9 @@ export async function runCli(rawArgv: string[], overrides: Partial<CliContext> =
         return EXIT_OK;
       case "plugins":
         await runPluginsCommand(rest, ctx);
+        return EXIT_OK;
+      case "skills":
+        await runSkillsCommand(rest, ctx);
         return EXIT_OK;
       case "browser":
         await runBrowserCommand(rest, ctx);

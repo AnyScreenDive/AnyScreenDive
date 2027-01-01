@@ -97,6 +97,7 @@ anyscreendive tls info --json
 anyscreendive tls trust-cmd --json
 anyscreendive open --print-url --json
 anyscreendive open --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
+anyscreendive skills sync --json
 anyscreendive status --json
 anyscreendive doctor --json
 ```

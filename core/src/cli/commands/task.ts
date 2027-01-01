@@ -22,6 +22,7 @@ interface TaskSnapshotPayload {
   status: string;
   outcome?: string | null;
   sessionId?: string | null;
+  runId?: string | null;
   pendingQuestion?: AskUserRequest | null;
   hasWriteAction?: boolean;
   error?: string | null;
@@ -240,11 +241,18 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
       options: {
         plugin: { type: "string" },
         device: { type: "string" },
+        "session-id": { type: "string" },
         json: { type: "boolean", default: false },
       },
     });
     const asJson = Boolean(parsed.values.json);
-    const { pluginId, deviceId } = parseTarget(parsed.values.plugin, parsed.values.device);
+    const sessionId = parsed.values["session-id"]?.trim() || undefined;
+    if (!parsed.values.device?.trim() && !sessionId) {
+      throw new CliExitError(EXIT_USAGE, "Missing required option --device <DEVICE_ID> or --session-id <SESSION_ID>");
+    }
+    const target = parsed.values.device?.trim()
+      ? parseTarget(parsed.values.plugin, parsed.values.device)
+      : { pluginId: parsed.values.plugin?.trim() ? parsePluginId(parsed.values.plugin.trim()) : undefined, deviceId: undefined };
     const resp = await ctx.daemon.requestJson<{
       ok: boolean;
       pluginId?: string | null;
@@ -252,11 +260,15 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
       wasRunning?: boolean;
       error?: string;
     }>("POST", "/api/v1/tasks/stop", {
-      body: { ...(pluginId ? { pluginId } : {}), deviceId },
+      body: {
+        ...(target.pluginId ? { pluginId: target.pluginId } : {}),
+        ...(target.deviceId ? { deviceId: target.deviceId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      },
       allowErrorPayload: asJson,
     });
     if (!resp.ok) failWithResponse(ctx, asJson, resp as unknown as Record<string, unknown>, "Failed to stop task.");
-    const targetLabel = `${resp.pluginId ?? pluginId ?? "resolved"}/${resp.deviceId ?? deviceId}`;
+    const targetLabel = `${resp.pluginId ?? target.pluginId ?? "resolved"}/${resp.deviceId ?? target.deviceId ?? sessionId ?? "unknown"}`;
     emitResult(
       ctx,
       asJson,

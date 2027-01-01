@@ -249,15 +249,32 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
   const hasKeyEnv = Boolean(def?.apiKeyEnv && ctx.env[def.apiKeyEnv]?.trim());
   const hasInlineKey = Boolean(def?.apiKey?.trim());
   const safeBaseUrl = def?.baseUrl?.trim() ? stripUrlUserinfo(def.baseUrl.trim()) : "";
-  const llmOk = Boolean(safeBaseUrl && def?.model?.trim() && (hasInlineKey || hasKeyEnv || def?.provider === "ollama"));
+  const localLlmOk = Boolean(safeBaseUrl && def?.model?.trim() && (hasInlineKey || hasKeyEnv || def?.provider === "ollama"));
+  let daemonLlmOk = false;
+  if (!localLlmOk && discovered) {
+    const llmHealth = await ctx.daemon
+      .requestJson<{
+        configured?: boolean;
+        pi?: { configured?: boolean; status?: string };
+        skydive?: { configured?: boolean; status?: string };
+      }>("GET", "/api/v1/settings/llm-health", { autoLaunch: false, timeoutMs: 4_000 })
+      .catch(() => null);
+    daemonLlmOk = Boolean(
+      llmHealth?.configured &&
+        (llmHealth.pi?.status === "ok" || llmHealth.skydive?.status === "ok"),
+    );
+  }
+  const llmOk = localLlmOk || daemonLlmOk;
   checks.push({
     id: "llm",
     ok: llmOk,
-    detail: llmOk
+    detail: localLlmOk
       ? `${def?.provider ?? "openai-compatible"} (${def?.model ?? "default"}, ${safeBaseUrl})`
-      : safeBaseUrl
-        ? `baseUrl=${safeBaseUrl}, missing API key (${def?.apiKeyEnv ?? "Settings"})`
-        : "not configured",
+      : daemonLlmOk
+        ? `${def?.provider ?? "openai-compatible"} (${def?.model ?? "default"}, ${safeBaseUrl || "configured"} via running Core daemon)`
+        : safeBaseUrl
+          ? `baseUrl=${safeBaseUrl}, missing API key (${def?.apiKeyEnv ?? "Settings"})`
+          : "not configured",
     ...(!llmOk ? { hint: "Configure LLM baseUrl/model and API key in Settings or env" } : {}),
   });
 

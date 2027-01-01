@@ -15,10 +15,10 @@ export type CliExitCode = (typeof CLI_EXIT_CODES)[keyof typeof CLI_EXIT_CODES];
 export const TaskStatusSchema = z.enum([
   "idle",
   "running",
-  "passed",
+  "completed",
   "failed",
   "inconclusive",
-  "stopped",
+  "cancelled",
   "needs_input",
   "error",
 ]);

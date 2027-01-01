@@ -5,10 +5,14 @@
  * inspects real Pi JSONL sessions and Skydive run artifacts, and scores every
  * case on the 100-point 4-dimension rubric in `evals/SCORING_RUBRIC.md`.
  */
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   DEFAULT_MAX_NON_DELAYED_STEP_MS,
   detectDeviceBusyCascade,
@@ -49,6 +53,8 @@ function parseArgs(argv) {
     token: process.env.ANYSCREENDIVE_TOKEN || "",
     dataDir: process.env.ANYSCREENDIVE_DATA_DIR || "",
     outDir: "",
+    useCli: false,
+    cliBin: process.env.ANYSCREENDIVE_CLI_BIN || "",
     validateOnly: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -61,6 +67,8 @@ function parseArgs(argv) {
     else if (a === "--token" && v) { out.token = v; i += 1; }
     else if (a === "--data-dir" && v) { out.dataDir = v; i += 1; }
     else if ((a === "--out-dir" || a === "--out") && v) { out.outDir = v; i += 1; }
+    else if (a === "--use-cli") { out.useCli = true; }
+    else if (a === "--cli-bin" && v) { out.cliBin = v; out.useCli = true; i += 1; }
     else if (a === "--validate-only") { out.validateOnly = true; }
   }
   return out;
@@ -389,6 +397,49 @@ export async function captureViewportTelemetry(ctx, testCase) {
   }
 }
 
+export function resolveCliInvocation(cliBin) {
+  const explicit = String(cliBin || "").trim();
+  if (explicit) {
+    return explicit.endsWith(".mjs") || explicit.endsWith(".js")
+      ? { cmd: process.execPath, prefixArgs: [explicit] }
+      : { cmd: explicit, prefixArgs: [] };
+  }
+  const repoCli = path.resolve(EVAL_ROOT, "..", "core", "dist", "cli.mjs");
+  if (existsSync(repoCli)) {
+    return { cmd: process.execPath, prefixArgs: [repoCli] };
+  }
+  return { cmd: "anyscreendive", prefixArgs: [] };
+}
+
+export async function runCliJson(cliBin, cliArgs, { dataDir, coreUrl, timeoutMs = 180_000 } = {}) {
+  const { cmd, prefixArgs } = resolveCliInvocation(cliBin);
+  const env = { ...process.env };
+  if (dataDir) env.ANYSCREENDIVE_DATA_DIR = dataDir;
+  if (coreUrl) {
+    try {
+      const parsed = new URL(coreUrl);
+      if (parsed.port) env.ANYSCREENDIVE_PORT = parsed.port;
+    } catch {}
+  }
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, [...prefixArgs, ...cliArgs], {
+      env,
+      timeout: timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    let json = null;
+    try { json = JSON.parse(stdout); } catch {}
+    return { exitCode: 0, json, stdout, stderr };
+  } catch (err) {
+    const stdout = typeof err?.stdout === "string" ? err.stdout : "";
+    const stderr = typeof err?.stderr === "string" ? err.stderr : "";
+    const exitCode = Number.isInteger(err?.code) ? err.code : 1;
+    let json = null;
+    try { json = JSON.parse(stdout); } catch {}
+    return { exitCode, json, stdout, stderr };
+  }
+}
+
 export function substituteVars(text, vars) {
   return String(text).replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => (key in vars ? String(vars[key]) : `{{${key}}}`));
 }
@@ -438,36 +489,90 @@ async function runPlatformSuite(suiteId, args) {
       const prompt = substituteVars(testCase.prompt, ctx.vars);
       const evalSessionId = `eval-${testCase.id.toLowerCase()}-${Date.now()}`;
       const started = Date.now();
-      const post = await coreRequest(ctx, "POST", "/api/v1/tasks", {
-        pluginId: suite.pluginId,
-        deviceId: ctx.deviceId,
-        sessionId: evalSessionId,
-        prompt,
-        interactionMode: "non_interactive",
-      });
-      const taskId = post.json?.taskId || post.json?.task?.taskId;
-      let finalTask = post.json?.task || post.json || {};
-      const deadline = started + testCase.timeoutSec * 1000;
-      while (taskId && Date.now() < deadline) {
-        const poll = await coreRequest(ctx, "GET", `/api/v1/tasks/${encodeURIComponent(taskId)}`);
-        const task = poll.json?.task || (Array.isArray(poll.json?.tasks) ? poll.json.tasks[0] : null);
-        if (task) {
-          finalTask = task;
-          if (
-            task.isTerminal === true ||
-            ["completed", "failed", "cancelled", "needs_input", "inconclusive"].includes(task.status)
-          ) {
-            break;
+      let post = { ok: false, status: 0, json: null, text: "" };
+      let taskId = "";
+      let finalTask = {};
+      if (args.useCli) {
+        const startRes = await runCliJson(
+          args.cliBin,
+          [
+            "task", "run",
+            "--plugin", suite.pluginId,
+            "--device", ctx.deviceId,
+            "--session-id", evalSessionId,
+            "--prompt", prompt,
+            "--timeout", String(testCase.timeoutSec),
+            "--async",
+            "--json",
+          ],
+          { dataDir, coreUrl: ctx.coreUrl, timeoutMs: 30_000 },
+        );
+        post = {
+          ok: startRes.exitCode === 0,
+          status: startRes.exitCode === 0 ? 202 : (startRes.json?.errorCode === "DEVICE_BUSY" ? 409 : 500),
+          json: startRes.json,
+          text: startRes.stdout || startRes.stderr,
+        };
+        taskId = startRes.json?.taskId || startRes.json?.task?.taskId || "";
+        finalTask = startRes.json?.task || startRes.json || {};
+        const deadline = started + testCase.timeoutSec * 1000;
+        while (taskId && Date.now() < deadline) {
+          const pollRes = await runCliJson(
+            args.cliBin,
+            ["task", "status", "--plugin", suite.pluginId, "--device", ctx.deviceId, "--task-id", taskId, "--json"],
+            { dataDir, coreUrl: ctx.coreUrl, timeoutMs: 15_000 },
+          );
+          const task = pollRes.json?.task || (Array.isArray(pollRes.json?.tasks) ? pollRes.json.tasks[0] : null);
+          if (task) {
+            finalTask = task;
+            if (
+              task.isTerminal === true ||
+              ["completed", "failed", "cancelled", "needs_input", "inconclusive"].includes(task.status)
+            ) {
+              break;
+            }
           }
+          await new Promise((r) => setTimeout(r, 1500));
         }
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-      if (!["completed", "failed", "cancelled", "needs_input", "inconclusive"].includes(finalTask.status)) {
-        await coreRequest(ctx, "POST", "/api/v1/tasks/stop", {
+        if (!["completed", "failed", "cancelled", "needs_input", "inconclusive"].includes(finalTask.status)) {
+          await runCliJson(
+            args.cliBin,
+            ["task", "stop", "--plugin", suite.pluginId, "--device", ctx.deviceId, "--session-id", finalTask.sessionId || evalSessionId, "--json"],
+            { dataDir, coreUrl: ctx.coreUrl, timeoutMs: 15_000 },
+          );
+        }
+      } else {
+        post = await coreRequest(ctx, "POST", "/api/v1/tasks", {
           pluginId: suite.pluginId,
           deviceId: ctx.deviceId,
-          sessionId: finalTask.sessionId || evalSessionId,
+          sessionId: evalSessionId,
+          prompt,
+          interactionMode: "non_interactive",
         });
+        taskId = post.json?.taskId || post.json?.task?.taskId;
+        finalTask = post.json?.task || post.json || {};
+        const deadline = started + testCase.timeoutSec * 1000;
+        while (taskId && Date.now() < deadline) {
+          const poll = await coreRequest(ctx, "GET", `/api/v1/tasks/${encodeURIComponent(taskId)}`);
+          const task = poll.json?.task || (Array.isArray(poll.json?.tasks) ? poll.json.tasks[0] : null);
+          if (task) {
+            finalTask = task;
+            if (
+              task.isTerminal === true ||
+              ["completed", "failed", "cancelled", "needs_input", "inconclusive"].includes(task.status)
+            ) {
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        if (!["completed", "failed", "cancelled", "needs_input", "inconclusive"].includes(finalTask.status)) {
+          await coreRequest(ctx, "POST", "/api/v1/tasks/stop", {
+            pluginId: suite.pluginId,
+            deviceId: ctx.deviceId,
+            sessionId: finalTask.sessionId || evalSessionId,
+          });
+        }
       }
       const wallSec = Number(((Date.now() - started) / 1000).toFixed(2));
       const viewportTelemetry = await captureViewportTelemetry(ctx, testCase);
