@@ -115,6 +115,8 @@ export async function runServeCommand(args: string[], ctx: CliContext): Promise<
         }
       : {}),
     channel: ctx.channel,
+    ...(ctx.versionInfo?.version ? { coreVersion: ctx.versionInfo.version } : {}),
+    ...(ctx.versionInfo?.build ? { coreBuild: ctx.versionInfo.build } : {}),
   };
 
   const handle = await startCoreServer(readEnvTlsOptions(serverOpts));

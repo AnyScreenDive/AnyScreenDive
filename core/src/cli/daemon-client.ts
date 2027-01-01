@@ -291,12 +291,20 @@ export class DaemonClient {
     }
 
     // If an older/mismatched Core holds the same dataDir/port, shut it down cleanly and wait <= 10s.
-    // Never fall back to a random port sharing the same dataDir.
+    // Never fall back to a random port sharing the same dataDir, and never kill a user-launched
+    // remote/HTTPS `serve --remote` server just to replace it with a plain-HTTP loopback daemon.
     if (discovered && !discovered.versionMatch) {
-      if (this.opts.preserveActiveTasks && discovered.health.activeTasks > 0) {
-        return discovered.endpoint;
+      const ep = discovered.endpoint;
+      const isRemoteOrHttps =
+        ep.protocol === "https" ||
+        (Boolean(ep.bindHost) &&
+          ep.bindHost !== "127.0.0.1" &&
+          ep.bindHost !== "::1" &&
+          ep.bindHost !== "localhost");
+      if (isRemoteOrHttps || (this.opts.preserveActiveTasks && discovered.health.activeTasks > 0)) {
+        return ep;
       }
-      const stopped = await this.stopRunningCore(discovered.endpoint);
+      const stopped = await this.stopRunningCore(ep);
       if (!stopped) {
         throw new CliExitError(
           EXIT_ERROR,
