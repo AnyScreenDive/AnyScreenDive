@@ -604,25 +604,32 @@ export class ChromeCdpSession {
       const prevStreamH = this.streamHeight;
       const clamped = clampViewportSize(width, height);
       const target = computeScreencastSize(clamped.width, clamped.height, this.deviceScaleFactor);
+      let forceDeviceMetrics = false;
       if (this.backend === "selkies" && this.selkies) {
         if (this.hasControlViewer) {
           this.broadcastJson({ type: "live_view_resize", width: clamped.width, height: clamped.height });
         }
-        const res = await resizeSelkiesCompositor({
-          deviceId: this.record.id,
-          selkies: this.selkies,
-          width: clamped.width,
-          height: clamped.height,
-          hasControlViewer: this.hasControlViewer,
-          hasMediaViewer: this.hasMediaViewer || this.selkiesPump.isRunning,
-          confirmCompositorSize: (w, h) => probeWaylandScreenMatches(attached.client, w, h),
-          generation: this.generation,
-          signal: this.abortController.signal,
-          logger: this.logger,
-        });
-        if (res === "aborted" || !this.isCurrentClient(attached.client)) return;
+        try {
+          const res = await resizeSelkiesCompositor({
+            deviceId: this.record.id,
+            selkies: this.selkies,
+            width: clamped.width,
+            height: clamped.height,
+            hasControlViewer: this.hasControlViewer,
+            hasMediaViewer: this.hasMediaViewer || this.selkiesPump.isRunning,
+            confirmCompositorSize: (w, h) => probeWaylandScreenMatches(attached.client, w, h),
+            generation: this.generation,
+            signal: this.abortController.signal,
+            logger: this.logger,
+          });
+          if (res === "aborted" || !this.isCurrentClient(attached.client)) return;
+        } catch (err) {
+          if (this.hasControlViewer || this.abortController.signal.aborted) throw err;
+          this.logger.info(`Selkies compositor resize failed without control viewer for ${this.record.id}; falling back to CDP viewport metrics`);
+          forceDeviceMetrics = true;
+        }
       }
-      await applyChromeViewport(attached.client, clamped.width, clamped.height, this.deviceScaleFactor, this.backend === "selkies");
+      await applyChromeViewport(attached.client, clamped.width, clamped.height, this.deviceScaleFactor, this.backend === "selkies" && !forceDeviceMetrics);
       if (!this.isCurrentClient(attached.client)) return;
       this.viewportWidth = clamped.width;
       this.viewportHeight = clamped.height;
@@ -830,9 +837,13 @@ export class ChromeCdpSession {
     return this.lifecycleQueue.add(async () => {
       const attached = this.getAttached();
       if (!attached) throw new Error("CDP client unavailable");
-      const list = await listDebuggableTabs(this.cdpPort, null);
+      const list = await withCdpTimeout(listDebuggableTabs(this.cdpPort, null), 4_000, "listDebuggableTabs");
       const liveTab = list?.find((t) => t.targetId === attached.targetId);
-      await this.attachToTarget(this.cdpPort, attached.targetId, liveTab?.url ?? this.currentUrl, true, attached.process);
+      await withCdpTimeout(
+        this.attachToTarget(this.cdpPort, attached.targetId, liveTab?.url ?? this.currentUrl, true, attached.process),
+        8_000,
+        "attachToTarget",
+      );
       return this.tabState();
     }, { throwOnTimeout: true });
   }

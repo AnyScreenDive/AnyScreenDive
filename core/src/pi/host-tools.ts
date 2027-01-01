@@ -95,10 +95,10 @@ const RunId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const HeaderLine = z.string().regex(/^[^:\r\n]+:[^\r\n]*$/);
 
 export const RunSkydiveCaseParamsSchema = z.object({
-  prompt: z.string().trim().min(1).optional().describe("Goal and verification assertions to execute on the device."),
-  goal: z.string().trim().min(1).optional(),
-  useOriginalUserPrompt: z.boolean().optional(),
-  url: z.string().trim().min(1).optional(),
+  prompt: z.string().trim().min(1).optional().describe("Full goal and verification assertions (put credentials and parameters here or in goal, never split across both)."),
+  goal: z.string().trim().min(1).optional().describe("Complete task goal including credentials and assertions. When url is set, describe only in-page actions/assertions."),
+  useOriginalUserPrompt: z.boolean().optional().describe("Use the verbatim user message as the goal (preferred fast path when no pre-navigation fixtures are needed)."),
+  url: z.string().trim().min(1).optional().describe("Optional URL to open automatically before the run starts."),
   viewport: z
     .string()
     .trim()
@@ -107,7 +107,8 @@ export const RunSkydiveCaseParamsSchema = z.object({
       const [w, h] = val.toLowerCase().split("x").map(Number);
       return Number.isInteger(w) && Number.isInteger(h) && w >= 320 && w <= 3840 && h >= 240 && h <= 2160;
     }, "Viewport must be WxH within 320x240 and 3840x2160")
-    .optional(),
+    .optional()
+    .describe("Optional browser viewport WxH (e.g. 1600x960)."),
   maxWallSec: z.number().optional().describe("Optional wall-clock timeout in seconds (default 600)."),
   maxSteps: z.number().optional().describe("Optional max step count (default 25)."),
   hasWriteAction: z.boolean().optional().describe("True if this task mutates external or device state."),
@@ -117,15 +118,15 @@ export const RunSkydiveCaseParamsSchema = z.object({
   headers: z.union([z.record(z.string(), z.string()), z.array(HeaderLine)]).optional(),
   httpMockFiles: z.array(z.string().min(1)).optional().describe("Optional HTTP mock rule files to apply."),
   prependContext: z.string().optional(),
-  allowWriteRetry: z.boolean().optional(),
-  retryOfRunId: RunId.optional(),
+  allowWriteRetry: z.boolean().optional().describe("Allow retrying a run whose previous attempt recorded write actions."),
+  retryOfRunId: RunId.optional().describe("Prior run ID to retry (keep original assertions; do not expand them)."),
   retryStageIndices: z.array(z.number().int().positive()).optional(),
   retryReason: z.string().optional(),
-  appendToRunId: RunId.optional(),
+  appendToRunId: RunId.optional().describe("Continue an existing run in the same turn across an external tool call."),
   segmentLabel: z.string().optional(),
-  completedSetupTools: z.array(z.string().trim().min(1)).optional(),
-  targetPackage: z.string().trim().min(1).optional(),
-  appMode: z.string().trim().min(1).optional(),
+  completedSetupTools: z.array(z.string().trim().min(1)).optional().describe("Setup tool names already completed or intentionally skipped (e.g. switch_swimlane, login)."),
+  targetPackage: z.string().trim().min(1).optional().describe("Optional app package name for non-default target apps."),
+  appMode: z.string().trim().min(1).optional().describe("Optional app mode (e.g. generic for non-default apps)."),
 }).refine((input) => !(input.retryOfRunId && input.appendToRunId), "Choose retry or continuation");
 
 export const DeviceControlParamsSchema = z.object({
@@ -217,7 +218,9 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         httpMockFiles,
         ...runOptions
       } = parsed.data;
-      const prompt = (useOriginalUserPrompt ? ctx.getOriginalUserPrompt?.() : undefined) || goal || rawPrompt;
+      const prompt =
+        (useOriginalUserPrompt ? ctx.getOriginalUserPrompt?.() : undefined) ||
+        (goal && rawPrompt && goal !== rawPrompt ? `${goal}\n${rawPrompt}` : goal || rawPrompt);
       if (!prompt) return makeTextReply("run_skydive_case requires a goal or prompt", { ok: false, error: "MISSING_PROMPT" });
       const headerMap = Array.isArray(headers) ? Object.fromEntries(headers.map((line) => {
         const separator = line.indexOf(":");

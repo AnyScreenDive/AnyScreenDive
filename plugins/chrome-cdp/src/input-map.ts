@@ -203,6 +203,8 @@ export function mapDeviceInputToCdp(
       if (event.action === "move" || event.action === "hover") {
         return [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, button: "none", modifiers: 0 } }];
       }
+      const button = event.button ?? "left";
+      const buttons = event.action === "down" ? (button === "right" ? 2 : button === "middle" ? 4 : 1) : 0;
       return [
         {
           kind: "cdp",
@@ -211,7 +213,8 @@ export function mapDeviceInputToCdp(
             type: event.action === "down" ? "mousePressed" : "mouseReleased",
             x,
             y,
-            button: event.button ?? "left",
+            button,
+            buttons,
             clickCount: 1,
             modifiers: 0,
           },

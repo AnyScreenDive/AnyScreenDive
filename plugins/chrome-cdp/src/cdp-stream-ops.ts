@@ -349,6 +349,8 @@ export async function enableCdpDomains(client: CdpClient): Promise<void> {
     client.Runtime.enable(),
     client.Network.enable({}),
     client.Target.setDiscoverTargets({ discover: true }),
+    client.Page.bringToFront(),
+    client.send("Emulation.setFocusEmulationEnabled" as Parameters<CdpClient["send"]>[0], { enabled: true } as never),
   ]);
 }
 

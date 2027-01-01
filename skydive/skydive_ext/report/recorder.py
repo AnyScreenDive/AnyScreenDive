@@ -19,7 +19,7 @@ from skydive_ext.engine.credentials import mask_secrets, redact_value
 from skydive_ext.report.digest import format_event_line, write_agent_manifest, write_run_digest
 from skydive_ext.report.html_report import write_html_report
 from skydive_ext.report.run_loader import RUN_CARD_FILENAME, atomic_write_text, write_run_card
-from skydive_ext.report.schema import CheckpointEvent, ReportEvent, RunSummary
+from skydive_ext.report.schema import CheckpointEvent, ReportEvent, RunSummary, StageOutcome
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARD_EMIT_EVENTS = frozenset({"run_plan", "stage_outcome", "audit_result", "run_summary"})
@@ -201,21 +201,52 @@ class EventReporter:
         """Fast synchronous flush invoked by the stdin-EOF watchdog within 5 seconds."""
         plat = platform if platform in ("android", "ios", "harmony", "macos", "desktop", "web") else "desktop"
         now_ms = int(time.time() * 1000)
-        summary = RunSummary(
-            run_id=self.run_id,
-            case_name=case_name,
-            platform=plat,  # type: ignore[arg-type]
-            serial=serial,
-            ok=False,
-            passed=False,
-            outcome="fail",
-            wall_ms=self.exec_wall_ms(),
-            recording_path=recording_path,
-            started_at_ms=self._process_start_ms,
-            finished_at_ms=now_ms,
-            meta={"interrupted": True, "fatal_error": reason, "status": "interrupted"},
-        )
+        stages_by_idx: dict[int, StageOutcome] = {}
+        total_stages = total_steps = 0
         with self._lock:
+            if self.events_path.is_file():
+                with contextlib.suppress(Exception):
+                    for line in self.events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if not line.strip():
+                            continue
+                        raw = json.loads(line)
+                        if not isinstance(raw, dict):
+                            continue
+                        et = raw.get("event_type")
+                        if et == "run_plan" and isinstance(raw.get("stages"), list):
+                            total_stages = max(total_stages, len(raw["stages"]))
+                        elif et == "tick":
+                            total_steps += 1
+                        elif et == "stage_outcome":
+                            with contextlib.suppress(Exception):
+                                st = StageOutcome.model_validate(raw)
+                                stages_by_idx[st.stage_index] = st
+            stages = [stages_by_idx[k] for k in sorted(stages_by_idx)]
+            total_stages = max(total_stages, len(stages))
+            passed_stages = sum(1 for st in stages if st.status == "pass")
+            failed_stages = sum(1 for st in stages if st.status == "fail")
+            impossible_stages = sum(1 for st in stages if st.status == "impossible")
+            summary = RunSummary(
+                run_id=self.run_id,
+                case_name=case_name,
+                platform=plat,  # type: ignore[arg-type]
+                serial=serial,
+                ok=False,
+                passed=False,
+                outcome="fail",
+                passed_stages=passed_stages,
+                failed_stages=failed_stages,
+                impossible_stages=impossible_stages,
+                inconclusive_count=impossible_stages,
+                total_stages=total_stages,
+                total_steps=total_steps,
+                wall_ms=self.exec_wall_ms(),
+                recording_path=recording_path,
+                stages=stages,
+                started_at_ms=self._process_start_ms,
+                finished_at_ms=now_ms,
+                meta={"interrupted": True, "fatal_error": reason, "status": "interrupted"},
+            )
             sec = tuple(self._secrets)
             atomic_write_text(self.summary_path, summary.model_dump_json(indent=2) + "\n")
             with contextlib.suppress(Exception), self.events_path.open("a", encoding="utf-8") as fp:

@@ -654,7 +654,7 @@ class OspDeviceBackend:
         events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": cx, "y": cy, "button": "left"}]
         if self.platform == "web":
             events.insert(0, {"type": "pointer", "action": "move", "x": cx, "y": cy})
-        if clamped_hold > 0:
+        if clamped_hold > (120 if self.platform == "web" else 0):
             events.append({"type": "wait", "durationMs": clamped_hold})
         events.append({"type": "pointer", "action": "up", "x": cx, "y": cy, "button": "left"})
         return await self.send_input(events)
@@ -759,6 +759,32 @@ class OspDeviceBackend:
             "body_text_len": data.get("bodyTextLen"), "interactive_elements": data.get("interactiveElements"),
             "inflight_count": data.get("inflightCount"),
         }
+
+    async def wait_post_action_network(self, since_mono: float, *, max_wait_s: float = 5.5) -> DeviceFrame | None:
+        if self.platform != "web" or self.web_toolkit is None:
+            return None
+
+        async def _inflight() -> int:
+            with contextlib.suppress(Exception):
+                diag = await self.diagnose_page_health(timeout=1.5)
+                if isinstance(diag, dict):
+                    return max(0, int(diag.get("inflight_count") or 0))
+            return 0
+
+        count = await _inflight()
+        if count == 0 and (time.monotonic() - since_mono) < 0.45:
+            await asyncio.sleep(0.06)
+            count = await _inflight()
+        if count == 0:
+            return self.get_latest_frame()
+        deadline = time.monotonic() + max(0.2, float(max_wait_s))
+        while count > 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.15)
+            count = await _inflight()
+        await asyncio.sleep(0.24)
+        with contextlib.suppress(Exception):
+            return await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
+        return self.get_latest_frame()
 
     async def apply_web_fixtures(
         self,
