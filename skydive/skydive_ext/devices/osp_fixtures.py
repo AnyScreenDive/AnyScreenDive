@@ -277,6 +277,7 @@ async def apply_osp_web_fixtures(
     headers: Sequence[str] = (),
     http_mock_files: Sequence[str | Path] = (),
     navigate_url: str = "",
+    viewport: str = "",
 ) -> AppliedOspWebFixtures:
     """Apply cookies, headers, and HTTP mocks strictly BEFORE initial URL navigation via OSP tools."""
     eff_default_url = (navigate_url or default_url).strip()
@@ -284,9 +285,22 @@ async def apply_osp_web_fixtures(
     global_headers, header_rules = parse_header_fixtures(headers=headers, headers_file=headers_file)
     mock_rules = load_http_mock_fixtures(http_mock_files)
     executed: list[str] = []
+    if viewport:
+        width, sep, height = viewport.lower().strip().partition("x")
+        if not sep or not width.isdecimal() or not height.isdecimal() or not (64 <= int(width) <= 7680 and 64 <= int(height) <= 4320):
+            raise ValueError("Viewport must be WxH within 64x64 and 7680x4320")
+        await _call_required_fixture_tool(toolkit, "resize_viewport", {"width": int(width), "height": int(height)}, device)
+        executed.append("resize_viewport")
+        if callable(capture := getattr(device, "capture_screen_frame", None)):
+            await capture(seq=0)
 
     if cookies:
-        await _call_required_fixture_tool(toolkit, "set_cookies", {"cookies": cookies}, device)
+        result = await _call_required_fixture_tool(toolkit, "set_cookies", {"cookies": cookies}, device)
+        if isinstance(warnings := getattr(device, "cookie_warnings", None), list):
+            data = result.data or {}
+            for key in ("expired", "rejected", "invalid"):
+                if value := data.get(key):
+                    warnings.append(f"{key} cookies: {value}"[:240])
         executed.append("set_cookies")
     if global_headers or header_rules:
         await _call_required_fixture_tool(

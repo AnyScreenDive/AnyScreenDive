@@ -460,6 +460,11 @@ export function formatSkydiveResultSummary(
     ...(boundedPayload.errorCode ? { errorCode: boundedPayload.errorCode } : {}),
     ...(typeof boundedPayload.error === "string" ? { error: cap(boundedPayload.error, 400, "error") } : {}),
     ...(workingStages?.length ? { stages: workingStages } : {}),
+    ...(Array.isArray(boundedPayload.failedStages) ? { failedStages: boundedPayload.failedStages.map((raw) => {
+      const stage = asRec(raw);
+      return { stageIndex: stage?.stageIndex, outcome: stage?.outcome, name: cap(stage?.name, 60, "stage.name") };
+    }) } : {}),
+    ...(Array.isArray(boundedPayload.forensics) ? { forensics: boundedPayload.forensics } : {}),
     ...(cappedLedger?.length ? { ledger: cappedLedger } : {}),
   };
 
@@ -510,6 +515,11 @@ export function formatSkydiveResultSummary(
     if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
     if (limit === 0) delete body.error;
     else if (typeof payload.error === "string") body.error = cap(payload.error, limit, "error");
+    out = render(body);
+  }
+  for (const key of ["stages", ...(body.forensics ? ["ledger", "runDirectoryPath"] : [])]) {
+    if (Buffer.byteLength(out, "utf8") <= maxBytes) return out;
+    delete body[key];
     out = render(body);
   }
   return truncateUtf8(out, maxBytes);

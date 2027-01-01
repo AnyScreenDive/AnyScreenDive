@@ -6,6 +6,8 @@ import { resolveLlmEndpoint } from "../llm/registry.ts";
 import type { SessionDeviceBinding } from "../pi/session-controller-options.ts";
 import type { SessionController } from "../pi/session-controller.ts";
 import { runSkydiveCase } from "../skydive/runner.ts";
+import { DeviceOpsService } from "../services/device-diagnose.ts";
+import { recordSkydiveReview } from "../skydive/run-review.ts";
 import { formatLoopbackHost } from "../shared/utils.ts";
 import { assertSessionTargetCompatible } from "./device-target-guard.ts";
 import { HttpRouteError } from "./route-helpers.ts";
@@ -39,6 +41,7 @@ export function getDeviceStreamDimensions(
 }
 
 export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
+  const deviceOps = new DeviceOpsService(deps);
   const wiredControllers = new WeakSet<object>();
   const activeTurnLeases = new WeakMap<object, { key: string; release: () => Promise<void> }>();
   const activeDeviceTurns = new Map<string, string>();
@@ -139,6 +142,15 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
       thinkingLevel: piCfg.thinkingLevel,
       interactionMode: opts.interactionMode,
       hostEnv: deps.hostEnv,
+      onWriteActionLatched: () => deviceOps.invalidateWriteGen(controller.pluginId, controller.deviceId),
+      diagnoseDevice: async (binding, input, signal) => {
+        const result = await deviceOps.diagnoseDevice({ ...input, pluginId: binding.pluginId, deviceId: binding.deviceId, signal });
+        return { ...result, ...result.diagnostics, ok: result.ok };
+      },
+      recordRunReview: (input, signal) => recordSkydiveReview({
+        runsDir: deps.paths.runsDir, repoRoot: deps.repoRoot, skydiveDir: deps.skydiveDir, baseEnv: deps.hostEnv,
+        childRegistry: deps.childRegistryHook, input, signal,
+      }),
       getPluginSkills: async (pid) => {
         const skills = await deps.pluginRegistry.getPluginSkills(pid);
         const firstSkillDir = skills.find((s) => s.sourcePath)?.sourcePath;

@@ -205,6 +205,29 @@ def build_core_ssl_context(base_url: str, core_ca_cert: str | None = None) -> ss
     return ssl.create_default_context(cafile=ca_path)
 
 
+class OspMockTracker:
+    def __init__(self) -> None:
+        self.total_rules = 0
+        self.total_hits = 0
+        self.rules: list[dict[str, Any]] = []
+
+    @property
+    def unmet_rules(self) -> list[dict[str, Any]]:
+        return [rule for rule in self.rules if rule.get("satisfied") is False]
+
+    def update(self, raw: Any) -> None:
+        data = raw if isinstance(raw, dict) else {}
+        self.rules = [rule for rule in (data.get("rules") or []) if isinstance(rule, dict)]
+        self.total_rules = data.get("totalRules", len(self.rules))
+        self.total_hits = data.get("totalHits", 0)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "total_rules": self.total_rules, "total_hits": self.total_hits,
+            "unmet_rules": self.unmet_rules, "rules": self.rules,
+        }
+
+
 class OspDeviceBackend:
     """Primary OSP v1 DeviceBackend talking 2-segment HTTP/WS endpoints on Core."""
 
@@ -241,6 +264,14 @@ class OspDeviceBackend:
         self._generation = max(0, int(initial_target_generation))
         self._target_id = device_id
         self._current_url = ""
+        self.cookie_warnings: list[str] = []
+        self.console_errors: list[Any] = []
+        self.http_errors: list[dict[str, Any]] = []
+        self.failed_requests: list[dict[str, Any]] = []
+        self._uncaught_exceptions: list[Any] = []
+        self._inflight_requests: list[Any] = []
+        self.mock_tracker = OspMockTracker()
+        self.web_toolkit: Any = None
         self._pending_alert: dict[str, Any] | None = None
         self._lease_id: str | None = None
         self._control_connected = False
@@ -300,6 +331,9 @@ class OspDeviceBackend:
         if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0:
             self._generation = generation
         if isinstance(meta, dict):
+            target_id = meta.get("activeTargetId") or meta.get("targetId")
+            if isinstance(target_id, str) and target_id:
+                self._target_id = target_id
             url = str(meta.get("currentUrl") or meta.get("current_url") or "").strip()
             if url:
                 self._current_url = url
@@ -618,6 +652,8 @@ class OspDeviceBackend:
         cx, cy = max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
         clamped_hold = max(0, min(10_000, int(hold_ms)))
         events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": cx, "y": cy, "button": "left"}]
+        if self.platform == "web":
+            events.insert(0, {"type": "pointer", "action": "move", "x": cx, "y": cy})
         if clamped_hold > 0:
             events.append({"type": "wait", "durationMs": clamped_hold})
         events.append({"type": "pointer", "action": "up", "x": cx, "y": cy, "button": "left"})
@@ -699,6 +735,30 @@ class OspDeviceBackend:
             return ActionResult(cmd, False, "STALE_TARGET_GENERATION", 0.0)
         return await dispatch_mobile_action(self, cmd, frame or self.get_latest_frame(), coord_space=self.coord_space)
 
+    async def diagnose_page_health(self, timeout: float = 1.0) -> dict[str, Any] | None:
+        if self.platform != "web" or self.web_toolkit is None:
+            return None
+        async with asyncio.timeout(timeout):
+            result = await self.web_toolkit.call("page_diagnostics", {}, self)
+        if not result.ok or not isinstance(result.data, dict):
+            return None
+        data = result.data
+        def entries(key: str) -> list[Any]:
+            raw = data.get(key)
+            return raw[-20:] if isinstance(raw, list) else []
+
+        self.console_errors = entries("consoleErrors")
+        self.http_errors = entries("httpErrors")
+        self.failed_requests = entries("failedRequests")
+        self._uncaught_exceptions = entries("uncaughtExceptions")
+        self._inflight_requests = entries("inflightSample")
+        self.mock_tracker.update(data.get("mockSummary"))
+        return {
+            **data, "summary": result.summary, "ready_state": data.get("readyState"),
+            "body_text_len": data.get("bodyTextLen"), "interactive_elements": data.get("interactiveElements"),
+            "inflight_count": data.get("inflightCount"),
+        }
+
     async def apply_web_fixtures(
         self,
         toolkit: Any,
@@ -709,9 +769,11 @@ class OspDeviceBackend:
         headers: tuple[str, ...] | list[str] = (),
         http_mock_files: tuple[str, ...] | list[str] = (),
         navigate_url: str = "",
+        viewport: str = "",
     ) -> Any:
         from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
 
+        self.web_toolkit = toolkit
         return await apply_osp_web_fixtures(
             toolkit,
             device=self,
@@ -721,6 +783,7 @@ class OspDeviceBackend:
             headers=headers,
             http_mock_files=http_mock_files,
             navigate_url=navigate_url,
+            viewport=viewport,
         )
 
     async def start_recording(self, output_path: str) -> bool:

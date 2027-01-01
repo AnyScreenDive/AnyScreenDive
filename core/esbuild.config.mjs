@@ -162,6 +162,12 @@ async function main() {
       }),
     );
   }
+  buildTasks.push(build({
+    ...commonBuildOptions,
+    entryPoints: [path.join(coreDir, "src", "services", "image-ops-worker.ts")],
+    outfile: path.join(distDir, "image-ops-worker.js"),
+    external: ["sharp"],
+  }));
 
   await Promise.all(buildTasks);
 

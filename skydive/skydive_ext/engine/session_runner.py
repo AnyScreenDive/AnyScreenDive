@@ -444,6 +444,7 @@ class SessionCoordinator(SessionStageMixin):
         self.forensics_captured_stages.add(si)
         if not self.forensics.has_snapshot(si):
             self.forensics.freeze_stage_boundary(si, self.device, run_context=self.run_context)
+            self.forensics.start_out_of_band_supplement(si, self.device)
         data = await self.forensics.promote_stage_forensics(si, self.run_dir)
         if not data:
             return outcome
@@ -696,7 +697,9 @@ class SessionCoordinator(SessionStageMixin):
             self.current_stage_idx = 0
             self.fatal_error = await self._run_setup_tools(self.plan.setup_tools)
             if self.fatal_error is not None and self.cfg.capture_failure_forensics:
+                await self._emit_progress_hook("forensics_start", verb="reflect", summary="capturing setup forensics")
                 self.forensics.freeze_stage_boundary(0, self.device, run_context=self.run_context)
+                self.forensics.start_out_of_band_supplement(0, self.device)
                 self.setup_forensics = await self.forensics.promote_stage_forensics(0, self.run_dir)
             startup_peaks: list[_st.PeakSample] = []
             if self.peak_monitor is not None:

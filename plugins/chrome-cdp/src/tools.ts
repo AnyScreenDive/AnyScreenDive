@@ -49,6 +49,18 @@ const NavigateArgs = z.object({
 const SwitchTabArgs = z.object({
   targetId: z.string().trim().min(1),
 });
+const NewTabArgs = NavigateArgs.pick({ url: true }).partial();
+const ResizeViewportArgs = z.object({
+  width: z.number().int().min(64).max(7680),
+  height: z.number().int().min(64).max(4320),
+});
+
+function compactSummary(prefix: string, entries: readonly string[]): string {
+  const text = [prefix, ...entries].join(" | ");
+  return text.length <= 400 ? text : `${text.slice(0, 399).trimEnd()}…`;
+}
+
+const excerpt = (value: string, max: number) => value.replace(/\s+/g, " ").trim().slice(0, max);
 
 const HttpCountArgs = z.object({
   urlPattern: z.string().optional(),
@@ -130,6 +142,16 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     readOnly: true,
     idempotent: true,
   },
+  ...([
+    ["new_tab", "Open and activate a new browser tab with an optional URL.", NewTabArgs, false, 30_000],
+    ["close_tab", "Close a tab by targetId and activate a surviving tab.", SwitchTabArgs, true, 15_000],
+    ["back", "Navigate to the previous browser history entry.", EmptyArgs, false, 15_000],
+    ["forward", "Navigate to the next browser history entry.", EmptyArgs, false, 15_000],
+    ["resize_viewport", "Resize the active browser viewport.", ResizeViewportArgs, true, 15_000],
+    ["reconnect", "Reattach CDP to the active browser tab.", EmptyArgs, false, 15_000],
+  ] as const).map(([name, description, schema, idempotent, timeoutMs]) => ({
+    name, description, params: toJsonSchema(schema), timeoutMs, readOnly: false, idempotent,
+  })),
   {
     name: "locate_elements",
     description: "Locate visible DOM elements by visible text or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace.",
@@ -216,6 +238,7 @@ export function getChromeToolkitManifest() {
 const STATEFUL_TOOLS = new Set([
   "navigate",
   "switch_tab",
+  "new_tab", "close_tab", "back", "forward", "resize_viewport", "reconnect",
   "set_http_mock",
   "clear_http_mock",
   "clear_network_log",
@@ -271,10 +294,11 @@ export async function executeChromeTool(
         };
       }
       case "list_tabs": {
-        const tabs = await session.listTabs();
+        const tabs = (await session.listTabs()).toSorted((a, b) => Number(b.active) - Number(a.active));
         return {
           ok: true,
-          summary: `${tabs.length} open tab(s)`,
+          summary: compactSummary(`${tabs.length} open tab(s)`, tabs.map((tab) =>
+            `${tab.active ? "[active] " : ""}${tab.targetId} ${excerpt(tab.title, 40)} ${excerpt(tab.url, 65)}`)),
           data: { tabs, committedUrl: session.url, activeTargetId: session.activeTargetId, generation: session.currentGeneration },
           error: null,
           fatal: false,
@@ -313,6 +337,33 @@ export async function executeChromeTool(
           fatal: false,
         };
       }
+      case "new_tab": {
+        const parsed = NewTabArgs.safeParse(rawArgs);
+        if (!parsed.success) return { ok: false, summary: "Invalid new_tab URL", error: "INVALID_ARGS", fatal: false };
+        const data = await session.newTab(parsed.data.url, signal);
+        return { ok: data.committed, summary: `Opened tab ${data.targetId} (${data.currentUrl})`, data, error: data.committed ? null : "NAVIGATION_TIMEOUT", fatal: false };
+      }
+      case "close_tab": {
+        const parsed = SwitchTabArgs.safeParse(rawArgs);
+        if (!parsed.success) return { ok: false, summary: "close_tab requires targetId", error: "INVALID_ARGS", fatal: false };
+        return { ok: true, summary: `Closed tab ${parsed.data.targetId}`, data: await session.closeTab(parsed.data.targetId), error: null, fatal: false };
+      }
+      case "back":
+      case "forward": {
+        const data = await session.traverseHistory(toolName === "back" ? -1 : 1, signal);
+        return { ok: data.committed, summary: data.committed ? `Navigated to ${data.currentUrl}` : "History navigation did not commit", data, error: data.committed ? null : "HISTORY_NAVIGATION_FAILED", fatal: false };
+      }
+      case "resize_viewport": {
+        const parsed = ResizeViewportArgs.safeParse(rawArgs);
+        if (!parsed.success) return { ok: false, summary: "Invalid viewport dimensions", error: "INVALID_ARGS", fatal: false };
+        await session.resize(parsed.data.width, parsed.data.height);
+        const data = { width: session.width, height: session.height, generation: session.currentGeneration };
+        return { ok: true, summary: `Resized viewport to ${data.width}x${data.height}`, data, error: null, fatal: false };
+      }
+      case "reconnect": {
+        const data = await session.reconnect();
+        return { ok: true, summary: `Reattached to tab ${data.activeTargetId}`, data, error: null, fatal: false };
+      }
       case "locate_elements": {
         const parsed = LocateArgs.safeParse(rawArgs);
         if (!parsed.success) return { ok: false, summary: "Invalid locate_elements args", error: "INVALID_ARGS", fatal: false };
@@ -332,7 +383,8 @@ export async function executeChromeTool(
         });
         return {
           ok: true,
-          summary: `Found ${elements.length} visible element(s)`,
+          summary: compactSummary(`Found ${elements.length} visible element(s)`, elements.map((el) =>
+            `${el.tag} "${excerpt(el.text ?? "", 60)}" @(${Math.round(el.fx)},${Math.round(el.fy)})`)),
           data: { count: elements.length, elements },
           error: null,
           fatal: false,

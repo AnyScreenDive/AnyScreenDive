@@ -147,7 +147,7 @@ describe("input mapping", () => {
     const initUrlProp = INSTANCE_CONFIG_JSON_SCHEMA.properties.initialUrl;
     assert.ok(initUrlProp && initUrlProp.type === "string" && initUrlProp.format === undefined);
     assert.ok(CHROME_CDP_PROMPT_INSTRUCTIONS.includes("locate_elements"));
-    assert.equal(CHROME_TOOL_SPECS.length, 12);
+    assert.equal(CHROME_TOOL_SPECS.length, 18);
     for (const tool of CHROME_TOOL_SPECS) {
       assert.equal(tool.params.type, "object");
       assert.equal(typeof tool.params.properties, "object");

@@ -100,6 +100,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }> = [];
   private activeAssistantSurfaces: AgUiSurface[] = [];
   private activeRunCard: RunCard | null = null;
+  private lastRunId: string | undefined;
   private readonly pendingRunCards = new Map<string, RunCard>();
   private readonly pendingAskUserResolvers = new Map<string, (reply: { ok: boolean; result?: unknown; error?: string }) => void>();
   private lastUserPrompt = "";
@@ -553,6 +554,13 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       runSkydive: (input, signal, onProgress) => this.opts.runSkydive(input, signal, onProgress, this.binding),
       getDefaultSkydiveConfig: () => ({ ...this.opts.getDefaultSkydiveConfig(), ...(this.activeTurnFixtures ?? {}) }),
       getGeneration: () => this.binding.getGeneration?.(),
+      getOriginalUserPrompt: () => this.lastUserPrompt,
+      diagnoseDevice: this.opts.diagnoseDevice && ((input, signal) => this.opts.diagnoseDevice!(this.binding, input, signal)),
+      recordRunReview: this.opts.recordRunReview && ((input, signal) => {
+        const message = this.projectionMessages.findLast((msg) => msg.runCard || msg.toolCalls?.some((tool) => tool.runCard));
+        const priorCard = message?.toolCalls?.findLast((tool) => tool.runCard)?.runCard ?? message?.runCard;
+        return this.opts.recordRunReview!({ ...input, runId: input.runId ?? this.lastRunId ?? priorCard?.runId }, signal);
+      }),
       promptAskUser:
         this.opts.promptAskUser ??
         ((request, sig) =>
@@ -574,6 +582,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       emitNeedsInput: (payload) => this.emit("event", payload),
       emitSurface: (surface: AgUiSurface, mode) => this.emitAgUiSurface(surface, mode),
       onRunCard: (toolCallId, runCard) => {
+        this.lastRunId = runCard.runId;
         this.pendingRunCards.set(toolCallId, runCard);
         this.activeRunCard = runCard;
       },
@@ -583,8 +592,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         this.opts.onWriteActionLatched?.();
       },
     };
-    const hostTools = createHostTools(hostToolsCtx, runtime);
-    const pluginTools = createBridgedOspPluginTools(toolkits, hostToolsCtx).map((tool) => wrapWithPiDefineTool(runtime, {
+    const hostTools = createHostTools(hostToolsCtx, runtime, this.opts.piExtension);
+    const pluginTools = createBridgedOspPluginTools(toolkits, hostToolsCtx)
+      .filter((tool) => this.opts.piExtension?.filterPluginTools?.(hostToolsCtx, tool.name) !== false)
+      .map((tool) => wrapWithPiDefineTool(runtime, {
       ...tool,
       execute: (...args) => {
         if (this.binding !== initialBinding) throw new Error("Device-scoped tools refresh on the next turn");

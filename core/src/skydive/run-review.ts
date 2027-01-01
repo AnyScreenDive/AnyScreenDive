@@ -1,0 +1,92 @@
+import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { execa } from "execa";
+import PQueue from "p-queue";
+import { PARENT_WATCHDOG_ENV } from "@anyscreendive/protocol";
+import { isContainedFile } from "../services/path-containment.ts";
+import { loadRunCardFromDirectory } from "./run-card-loader.ts";
+import { buildSkydiveEnv, resolveSkydiveDir, resolveSkydivePython, type SkydiveChildRegistryHook, type SkydiveRunRequest } from "./runner.ts";
+
+const reviews = new PQueue({ concurrency: 1 });
+const reviewing = new Set<string>();
+
+export function getReviewingRunDirs(): ReadonlySet<string> {
+  return reviewing;
+}
+
+export async function resolveReviewRun(runsDir: string, id: unknown): Promise<string> {
+  if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
+    throw new Error("Specify a valid completed run ID");
+  }
+  const dir = path.resolve(runsDir, id);
+  if (!(await lstat(dir).catch(() => null))?.isDirectory() ||
+      !(await lstat(path.join(dir, "summary.json")).catch(() => null))?.isFile() ||
+      !(await isContainedFile(dir, path.join(dir, "summary.json")))) {
+    throw new Error("Completed run not found");
+  }
+  return dir;
+}
+
+export async function assertWriteRetryAllowed(runsDir: string, id: string, allow?: boolean): Promise<void> {
+  const dir = await resolveReviewRun(runsDir, id);
+  const summary = JSON.parse(await readFile(path.join(dir, "summary.json"), "utf8"));
+  if (!allow && (summary.has_write_action === true || summary.hasWriteAction === true)) {
+    throw new Error("Retrying a run with write actions requires allowWriteRetry");
+  }
+}
+
+type ReviewOptions = Pick<SkydiveRunRequest, "runsDir" | "repoRoot" | "skydiveDir" | "pythonPath" | "baseEnv" | "signal"> & {
+  readonly childRegistry?: SkydiveChildRegistryHook;
+  readonly input: Record<string, unknown>;
+};
+
+export async function recordSkydiveReview(opts: ReviewOptions): Promise<Record<string, unknown>> {
+  return reviews.add(async () => {
+    const { runId, retryRunId, segmentRunId, ...input } = opts.input;
+    const dir = await resolveReviewRun(opts.runsDir, runId);
+    const retryDir = retryRunId === undefined ? undefined : await resolveReviewRun(opts.runsDir, retryRunId);
+    const segmentDir = segmentRunId === undefined ? undefined : await resolveReviewRun(opts.runsDir, segmentRunId);
+    if (dir === retryDir || dir === segmentDir) throw new Error("A run cannot be merged into itself");
+    const scratch = await mkdtemp(path.join(os.tmpdir(), "asd-review-"));
+    const pinned = [dir, retryDir, segmentDir].filter((item): item is string => item !== undefined);
+    for (const item of pinned) reviewing.add(item);
+    try {
+      const payload = path.join(scratch, "review.json");
+      await writeFile(payload, JSON.stringify({ ...input, retry_dir: retryDir, segment_dir: segmentDir }), { mode: 0o600 });
+      const cwd = resolveSkydiveDir(opts);
+      const python = await resolveSkydivePython(opts.pythonPath, opts.repoRoot, process.platform, opts.baseEnv, cwd);
+      const args = ["-m", "skydive_ext", "review", dir, "--payload-file", payload];
+      opts.signal?.throwIfAborted();
+      const child = execa(python, args, {
+        cwd, env: { ...buildSkydiveEnv({ baseEnv: opts.baseEnv, skydiveDir: cwd, llm: { baseUrl: "", model: "" } }), [PARENT_WATCHDOG_ENV]: "1" },
+        stdin: "pipe", stdout: "pipe", stderr: "pipe", reject: false, timeout: 30_000, cancelSignal: opts.signal,
+      });
+      const pid = child.pid;
+      try {
+        if (pid && opts.childRegistry) {
+          const startToken = await opts.childRegistry.probeStartToken?.(pid);
+          if (startToken) await opts.childRegistry.register({
+            kind: "skydive", pid, startToken, cmdHash: createHash("sha256").update([python, ...args].join(" ")).digest("hex").slice(0, 16),
+          });
+        }
+        const result = await child;
+        opts.signal?.throwIfAborted();
+        if (result.exitCode !== 0) throw new Error(result.stderr.trim().slice(0, 400) || "Run review failed");
+        const output = JSON.parse(result.stdout) as Record<string, unknown>;
+        const card = await loadRunCardFromDirectory(dir, {
+          buildRunFileUrl: (id, rel) => `/api/v1/reports/${encodeURIComponent(id)}/artifacts/${rel}`,
+        });
+        return { ...output, ...(card ? { card } : {}) };
+      } finally {
+        child.stdin?.end();
+        await child.catch(() => {});
+        if (pid) await Promise.resolve(opts.childRegistry?.unregister(pid)).catch(() => {});
+      }
+    } finally {
+      for (const item of pinned) reviewing.delete(item);
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }, { throwOnTimeout: true });
+}

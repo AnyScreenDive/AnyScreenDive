@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import uuid
@@ -45,7 +46,14 @@ from .session_helpers import (
     resolve_recording_rel,
 )
 from .session_runner import begin_startup_capture, run_session
-from .splitter import DEFAULT_SPLIT_CACHE_DIR, SplitMeta, make_direct_plan, split_case_intent
+from .splitter import (
+    DEFAULT_SPLIT_CACHE_DIR,
+    SplitMeta,
+    SplitPlan,
+    SplitStep,
+    make_direct_plan,
+    split_case_intent,
+)
 
 
 class ParentStdinWatchdog:
@@ -182,6 +190,24 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     if not goal and not args.hold_for_watchdog:
         print("Error: provide --goal, --goal-file, or --case", file=sys.stderr)
         return 2
+    previous_summary: dict[str, Any] = {}
+    previous_events: list[dict[str, Any]] = []
+    if args.retry_of_run_id:
+        from skydive_ext.report.run_loader import load_summary_and_events
+
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.retry_of_run_id):
+            print("Error: invalid retry run ID", file=sys.stderr)
+            return 2
+        previous_dir = Path(runs_dir) / args.retry_of_run_id
+        if previous_dir.is_symlink() or not (previous_dir / "summary.json").is_file():
+            print("Error: previous run was not found", file=sys.stderr)
+            return 2
+        previous_summary, previous_events = load_summary_and_events(previous_dir)
+        if not args.allow_write_retry and (
+            previous_summary.get("has_write_action") or previous_summary.get("hasWriteAction")
+        ):
+            print("Error: retrying a run with write actions requires --allow-write-retry", file=sys.stderr)
+            return 2
 
     platform = args.platform
     reporter = EventReporter(run_id, run_dir, stream_to_stderr=not args.quiet)
@@ -291,7 +317,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     eff_headers_file = str(getattr(args, "headers_file", "") or "").strip() or extra_headers_file
     eff_headers = [*extra_headers, *(str(h).strip() for h in (getattr(args, "headers", None) or ()) if str(h).strip())]
     eff_http_mocks = [*extra_http_mocks, *(str(m).strip() for m in (getattr(args, "http_mock", None) or ()) if str(m).strip())]
-    has_web_fixtures = bool(eff_cookies_file or eff_headers_file or eff_headers or eff_http_mocks)
+    has_web_fixtures = bool(eff_cookies_file or eff_headers_file or eff_headers or eff_http_mocks or args.viewport)
     pre_navigated_url = ""
 
     try:
@@ -319,6 +345,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest (HTTP {code}): {exc}", file=sys.stderr)
             except Exception as exc:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
+        if isinstance(device, OspDeviceBackend):
+            device.web_toolkit = toolkit
         cur_device_url = str(getattr(device, "current_url", "") or "").strip()
         goal_mentions_url = bool(target_url and (target_url in goal or "URL1" in goal))
         if args.direct and target_url and not has_web_fixtures and cur_device_url == target_url:
@@ -326,7 +354,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         need_direct_prenav = bool(
             args.direct and target_url and not has_web_fixtures and cur_device_url != target_url and not goal_mentions_url
         )
-        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or need_direct_prenav):
+        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or need_direct_prenav or (target_url and not args.direct)):
             from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
             from skydive_ext.report.schema import RunSummary
 
@@ -339,7 +367,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     headers_file=eff_headers_file,
                     headers=eff_headers,
                     http_mock_files=eff_http_mocks,
-                    navigate_url=target_url if (has_web_fixtures or need_direct_prenav) else "",
+                    navigate_url=target_url,
+                    viewport=args.viewport,
                 )
             except (RuntimeError, OSError, ValueError, httpx.HTTPError) as exc:
                 err_msg = reporter.redact(f"Failed to apply web fixtures: {exc}")
@@ -389,7 +418,26 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         default_split_dir = ext.default_split_cache_dir or DEFAULT_SPLIT_CACHE_DIR
         splitter_cache_dir = Path(cache_dir_raw) if cache_dir_raw else default_split_dir
         meta = SplitMeta(urls={"URL1": target_url} if target_url else {})
-        if args.direct:
+        if args.retry_stage and args.retry_of_run_id:
+            from skydive_ext.report.run_loader import collect_run_state
+
+            previous = collect_run_state(previous_summary, previous_events)
+            steps = []
+            for index in dict.fromkeys(args.retry_stage):
+                item = previous["plan_stages"].get(index)
+                if item is None:
+                    print(f"Error: previous run has no stage {index}", file=sys.stderr)
+                    return 2
+                steps.append(SplitStep(
+                    index=index, action=item["action"], assert_spec=item.get("assert") or "",
+                    sub_actions=item.get("sub_actions") or [], sub_assertions=item.get("sub_assertions") or [],
+                    sub_assertion_anchors=item.get("sub_assertion_anchors") or [], tool_call=item.get("tool_call"),
+                ))
+            meta.urls = {**((previous["plan"] or {}).get("urls") or {}), **meta.urls}
+            if steps:
+                steps[0].action = f"{steps[0].action}\n\nAdditional context for this retry:\n{goal}"
+            plan = SplitPlan(meta=meta, steps=steps, raw_goal=goal)
+        elif args.direct:
             direct_meta = SplitMeta() if (pre_navigated_url and pre_navigated_url == target_url and not goal_mentions_url) else meta
             plan = make_direct_plan(goal, meta=direct_meta)
         else:
@@ -410,12 +458,21 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 chunk_steps=not bool(getattr(args, "no_chunk_steps", False)),
                 cache_dir=splitter_cache_dir,
                 platform=device.platform,
+                package_name=args.package,
+                app_mode=args.app_mode,
                 splitter_hints=registry.splitter_hints(),
                 setup_tools=registry.setup_tools(),
                 declared_tools=[sp for specs in registry.list_all_tools().values() for sp in specs],
                 default_meta=meta,
             )
-        skip_setup: frozenset[str] = frozenset()
+        skip_setup = frozenset(args.completed_setup_tool)
+        if args.retry_stage:
+            wanted = set(args.retry_stage)
+            selected = [step for step in plan.steps if step.index in wanted]
+            if {step.index for step in selected} != wanted:
+                print("Error: retry stage indices do not match the generated plan", file=sys.stderr)
+                return 2
+            plan.steps = selected
         if pre_navigated_url and plan.setup_tools:
             # Avoid reloading the page if splitter emitted an initial `navigate` to the exact pre-navigated URL.
             rem_setup: list[dict[str, Any]] = []
@@ -430,6 +487,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         cfg = SessionConfig(
             case_name=case_name,
             target_package=args.package or "",
+            app_mode=args.app_mode,
             run_id=run_id,
             runs_dir=runs_dir,
             skip_setup_tools=skip_setup,
@@ -524,11 +582,17 @@ def _build_parser(ext: SkydiveExtensionPack | None = None) -> argparse.ArgumentP
     r.add_argument("--serial", default="")
     r.add_argument("--platform", default="web")
     r.add_argument("--package", default="")
+    r.add_argument("--app-mode", default="auto")
+    r.add_argument("--completed-setup-tool", action="append", default=[])
+    r.add_argument("--retry-stage", action="append", type=int, default=[])
+    r.add_argument("--retry-of-run-id", default="")
+    r.add_argument("--allow-write-retry", action="store_true")
     r.add_argument("--case", default="")
     r.add_argument("--case-name", default="")
     r.add_argument("--goal", default="")
     r.add_argument("--goal-file", default="")
     r.add_argument("--url", default="")
+    r.add_argument("--viewport", default="")
     r.add_argument("--cookies-file", default="")
     r.add_argument("--headers-file", default="")
     r.add_argument("--header", dest="headers", action="append", default=[])
@@ -570,6 +634,10 @@ def _build_parser(ext: SkydiveExtensionPack | None = None) -> argparse.ArgumentP
     rep = sub.add_parser("report", help="Regenerate report.html for a run directory")
     rep.add_argument("run_dir")
 
+    review = sub.add_parser("review", help="Persist a review, merge a retry, or append a continuation")
+    review.add_argument("run_dir")
+    review.add_argument("--payload-file", required=True)
+
     if active_ext.register_cli_args is not None:
         active_ext.register_cli_args(p, {"_subparsers": sub, "run": r, "tool": t, "digest": d, "report": rep})
     return p
@@ -590,6 +658,35 @@ def _dispatch_cli(argv: Sequence[str] | None, ext: SkydiveExtensionPack) -> int:
     if args.command == "report":
         print(str(write_html_report(args.run_dir)))
         return 0
+    if args.command == "review":
+        from skydive_ext.report.pi_review import (
+            append_segment_run,
+            apply_pi_review,
+            merge_retry_run,
+        )
+
+        watchdog = ParentStdinWatchdog(on_eof=lambda: None) if _should_enable_watchdog() else None
+        if watchdog is not None:
+            watchdog.start()
+        try:
+            payload = _cr.redact_value(json.loads(Path(args.payload_file).read_text(encoding="utf-8")))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a review object")
+            if child := payload.get("retry_dir"):
+                result = merge_retry_run(args.run_dir, child, target_stage_indices=payload.get("stage_indices"), summary=payload.get("summary") or "")
+            elif child := payload.get("segment_dir"):
+                result = append_segment_run(args.run_dir, child, segment_label=payload.get("segment_label") or "")
+            else:
+                result = apply_pi_review(args.run_dir, payload)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        finally:
+            if watchdog is not None:
+                watchdog.mark_flushed()
+                watchdog.stop()
     if args.command == "tool":
         return asyncio.run(_cmd_tool(args))
     if args.command == "run":

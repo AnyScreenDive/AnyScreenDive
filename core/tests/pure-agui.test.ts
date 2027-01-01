@@ -133,7 +133,10 @@ test("normalizeToolParametersSchema passes through JSON Schema objects and Zod h
 
   const runSchema = toJsonSchema(RunSkydiveCaseParamsSchema);
   assert.equal(runSchema.type, "object");
-  assert.deepEqual(runSchema.required, ["prompt"]);
+  assert.ok(RunSkydiveCaseParamsSchema.safeParse({ prompt: "Inspect" }).success);
+  assert.ok(RunSkydiveCaseParamsSchema.safeParse({ goal: "Inspect", viewport: "1600x960", headers: ["X-Fixture: fixture"] }).success);
+  assert.ok(RunSkydiveCaseParamsSchema.safeParse({ useOriginalUserPrompt: true }).success);
+  assert.ok(!RunSkydiveCaseParamsSchema.safeParse({ goal: "Inspect", retryOfRunId: "../escape" }).success);
 
   const ctrlSchema = toJsonSchema(DeviceControlParamsSchema);
   assert.equal(ctrlSchema.type, "object");

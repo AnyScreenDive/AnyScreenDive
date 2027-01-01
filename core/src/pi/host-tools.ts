@@ -12,13 +12,15 @@ import {
   type DeviceId,
   type GenerationId,
   type PluginId,
+  type RunCard,
   type ToolkitSpec,
   type ToolSpec,
 } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
-import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
+import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
+import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceTool } from "./device-host-tools.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { executeRenderUiParams, type AgUiSurface } from "./pure-agui.ts";
@@ -58,6 +60,9 @@ export interface HostToolsContext {
   readonly port: DeviceDriverPort;
   /** Changes the active device during tool execution, subject to session and device guards. */
   readonly rebindDevice?: (target: SessionDeviceTarget) => Promise<void>;
+  readonly getOriginalUserPrompt?: () => string;
+  readonly recordRunReview?: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>>;
+  readonly diagnoseDevice?: (input: { scope?: "summary" | "dom" | "full"; forceRefresh?: boolean }, signal?: AbortSignal) => Promise<Record<string, unknown>>;
   readonly toolDispatcher: ToolDispatcher;
   readonly askUserState: AskUserRuntimeState;
   readonly runSkydive: (
@@ -81,32 +86,53 @@ export interface HostToolsContext {
   }) => void;
   readonly emitSurface: (surface: AgUiSurface, mode: "upsert" | "remove") => void;
   readonly hasActiveRunCard?: () => boolean;
-  readonly onRunCard?: (toolCallId: string, runCard: SkydiveRunResult["card"]) => void;
+  readonly onRunCard?: (toolCallId: string, runCard: RunCard) => void;
   readonly onWriteActionLatched?: () => void;
   readonly getGeneration?: () => GenerationId | undefined;
 }
 
+const RunId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+const HeaderLine = z.string().regex(/^[^:\r\n]+:[^\r\n]*$/);
+
 export const RunSkydiveCaseParamsSchema = z.object({
-  prompt: z.string().min(1).describe("Goal and verification assertions to execute on the device."),
+  prompt: z.string().trim().min(1).optional().describe("Goal and verification assertions to execute on the device."),
+  goal: z.string().trim().min(1).optional(),
+  useOriginalUserPrompt: z.boolean().optional(),
+  url: z.string().trim().min(1).optional(),
+  viewport: z.string().trim().regex(/^\d{2,4}x\d{2,4}$/i).optional(),
   maxWallSec: z.number().optional().describe("Optional wall-clock timeout in seconds (default 600)."),
   maxSteps: z.number().optional().describe("Optional max step count (default 25)."),
   hasWriteAction: z.boolean().optional().describe("True if this task mutates external or device state."),
   noSidecarAudit: z.boolean().optional().describe("Disable asynchronous sidecar audit."),
   cookiesFile: z.string().min(1).optional().describe("Optional path to pre-navigation cookies JSON fixture."),
   headersFile: z.string().min(1).optional().describe("Optional path to pre-navigation headers JSON fixture."),
-  headers: z.record(z.string(), z.string()).optional().describe("Optional pre-navigation HTTP headers map."),
+  headers: z.union([z.record(z.string(), z.string()), z.array(HeaderLine)]).optional(),
   httpMockFiles: z.array(z.string().min(1)).optional().describe("Optional HTTP mock rule files to apply."),
-});
+  prependContext: z.string().optional(),
+  allowWriteRetry: z.boolean().optional(),
+  retryOfRunId: RunId.optional(),
+  retryStageIndices: z.array(z.number().int().positive()).optional(),
+  retryReason: z.string().optional(),
+  appendToRunId: RunId.optional(),
+  segmentLabel: z.string().optional(),
+  completedSetupTools: z.array(z.string().trim().min(1)).optional(),
+  targetPackage: z.string().trim().min(1).optional(),
+  appMode: z.string().trim().min(1).optional(),
+}).refine((input) => !(input.retryOfRunId && input.appendToRunId), "Choose retry or continuation");
 
 export const DeviceControlParamsSchema = z.object({
-  action: z.enum(["input", "screenshot"]).describe("Operation to perform."),
+  action: z.string().trim().min(1).describe("Operation to perform."),
+  url: z.string().optional(),
+  targetId: z.string().optional(),
+  width: z.number().int().optional(),
+  height: z.number().int().optional(),
   events: z
     .array(DeviceInputEventSchema)
     .min(1)
     .optional()
     .describe("OSP v1 DeviceInputEvent list when action=input."),
   expectedGeneration: z.number().optional().describe("Optional generation guard to prevent stale clicks."),
-});
+}).passthrough();
 
 export const AskUserParamsSchema = AskUserRequestSchema.omit({ requestId: true });
 
@@ -135,7 +161,9 @@ export function wrapWithPiDefineTool(runtime: PiRuntime | undefined, def: HostTo
   return runtime.defineTool(def as unknown as Parameters<PiRuntime["defineTool"]>[0]) as unknown as HostToolDefinition;
 }
 
-export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): HostToolDefinition[] {
+export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, extension?: CorePiExtensionHooks): HostToolDefinition[] {
+  const extraActions = extension?.extraDeviceControlActions?.(ctx) ?? [];
+  const actions = ["input", "screenshot", ...Object.keys(BROWSER_ACTIONS), ...extraActions] as [string, ...string[]];
   const runSkydiveTool: HostToolDefinition = {
     name: "run_skydive_case",
     label: "Run Skydive Case",
@@ -151,7 +179,9 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
         return makeTextReply("run_skydive_case requires a non-empty prompt", { ok: false, error: "MISSING_PROMPT" });
       }
       const {
-        prompt,
+        prompt: rawPrompt,
+        goal,
+        useOriginalUserPrompt,
         maxWallSec,
         maxSteps,
         hasWriteAction,
@@ -160,16 +190,24 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
         headersFile,
         headers,
         httpMockFiles,
+        ...runOptions
       } = parsed.data;
+      const prompt = (useOriginalUserPrompt ? ctx.getOriginalUserPrompt?.() : undefined) || goal || rawPrompt;
+      if (!prompt) return makeTextReply("run_skydive_case requires a goal or prompt", { ok: false, error: "MISSING_PROMPT" });
+      const headerMap = Array.isArray(headers) ? Object.fromEntries(headers.map((line) => {
+        const separator = line.indexOf(":");
+        return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
+      })) : headers;
       const defaults = ctx.getDefaultSkydiveConfig();
       const rawGen = ctx.getGeneration?.();
       const liveGen = typeof rawGen === "number" && rawGen >= 1 ? (Math.trunc(rawGen) as GenerationId) : undefined;
       const targetGeneration = defaults.targetGeneration ?? liveGen;
       const mergedHeaders =
-        defaults.headers || headers ? { ...(defaults.headers ?? {}), ...(headers ?? {}) } : undefined;
+        defaults.headers || headerMap ? { ...(defaults.headers ?? {}), ...(headerMap ?? {}) } : undefined;
       const result = await ctx.runSkydive(
         {
           ...defaults,
+          ...runOptions,
           prompt,
           ...(targetGeneration !== undefined ? { targetGeneration } : {}),
           maxWallSec,
@@ -237,6 +275,19 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
         hasVideo: result.hasVideo,
         error: result.error,
         ...(stages?.length ? { stages } : {}),
+        failedStages: stages?.filter((stage) =>
+          ["fail", "failed", "error", "impossible", "inconclusive"].includes(stage.outcome ?? stage.status)).slice(0, 8),
+        forensics: result.forensics?.slice(0, 3).map((item) => ({
+          stageIndex: item.stageIndex,
+          cookie_warnings: item.cookieWarnings?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
+          mock_summary: item.mockSummary ? {
+            total_rules: item.mockSummary.total_rules ?? item.mockSummary.totalRules,
+            total_hits: item.mockSummary.total_hits ?? item.mockSummary.totalHits,
+            unmet_rules: Array.isArray(item.mockSummary.unmet_rules) ? item.mockSummary.unmet_rules.length : undefined,
+          } : undefined,
+          http_errors: item.httpErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
+          console_errors: item.consoleErrors?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
+        })),
         ...(ledger ? { ledger } : {}),
       });
       return makeTextReply(summary, {
@@ -255,7 +306,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
     label: "Device Control",
     description:
       "Send normalized OSP v1 input events (`pointer`, `scroll`, `text`, `key`, `system_key`, `clipboard`) or capture a `screenshot` from the active device.",
-    parameters: toJsonSchema(DeviceControlParamsSchema),
+    parameters: toJsonSchema(DeviceControlParamsSchema.extend({ action: z.enum(actions) })),
     execute: async (_callId, params, signal) => {
       if (params.action === "screenshot") {
         const shot = await ctx.port.screenshot(ctx.deviceId, { signal });
@@ -275,7 +326,16 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
         };
       }
       const parsed = DeviceControlParamsSchema.safeParse(params);
-      if (!parsed.success || !parsed.data.events?.length) {
+      if (parsed.success && Object.hasOwn(BROWSER_ACTIONS, parsed.data.action)) {
+        const { action, expectedGeneration, ...args } = parsed.data;
+        const response = await dispatchDeviceTool(ctx, BROWSER_ACTIONS[action]!, args, signal, expectedGeneration);
+        return makeTextReply(response.summary ?? response.error ?? action, { ...response.data, ...response });
+      }
+      if (parsed.success && extraActions.includes(parsed.data.action) && extension?.handleDeviceControlAction) {
+        const reply = await extension.handleDeviceControlAction(parsed.data, ctx, signal);
+        if (reply) return reply;
+      }
+      if (!parsed.success || parsed.data.action !== "input" || !parsed.data.events?.length) {
         const message = !parsed.success
           ? (parsed.error.issues[0]?.message ?? "bad input")
           : "events required when action=input";
@@ -349,7 +409,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime): Hos
       }),
   };
 
-  return [runSkydiveTool, deviceControlTool, askUserTool, renderUiTool].map((t) =>
+  return [runSkydiveTool, deviceControlTool, askUserTool, renderUiTool, ...createDeviceHostTools(ctx, extension)].map((t) =>
     wrapWithPiDefineTool(runtime, t),
   );
 }

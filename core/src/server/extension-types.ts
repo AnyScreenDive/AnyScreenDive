@@ -89,10 +89,18 @@ export interface CorePiExtensionHooks {
   ): Promise<WrappedSessionFetchHandle> | WrappedSessionFetchHandle;
   buildSystemPromptAppendix?(ctx: PiSystemPromptContext): Promise<string> | string;
   registerHostTools?(ctx: HostToolsContext): Promise<readonly HostToolDefinition[]> | readonly HostToolDefinition[];
+  extraDeviceControlActions?(ctx: HostToolsContext): readonly string[];
+  handleDeviceControlAction?(params: Readonly<Record<string, unknown>>, ctx: HostToolsContext, signal?: AbortSignal):
+    Promise<Awaited<ReturnType<HostToolDefinition["execute"]>> | null | undefined>;
+  diagnoseDevice?(req: { scope?: "summary" | "dom" | "full"; forceRefresh?: boolean }, ctx: HostToolsContext, signal?: AbortSignal):
+    Promise<Record<string, unknown> | null | undefined>;
+  filterPluginTools?(ctx: HostToolsContext, toolName: string): boolean;
   readonly outputTrimPolicy?: PiOutputTrimPolicy;
 }
 
 export interface SkydiveWebFixtureContext {
+  readonly url?: string;
+  readonly viewport?: string;
   readonly cookiesFile?: string;
   readonly headersFile?: string;
   readonly headers?: Readonly<Record<string, string>>;
@@ -100,7 +108,20 @@ export interface SkydiveWebFixtureContext {
   readonly targetGeneration?: GenerationId;
 }
 
-export interface SkydiveLaunchRequest extends SkydiveWebFixtureContext {
+export interface SkydiveRunOptions extends SkydiveWebFixtureContext {
+  readonly prependContext?: string;
+  readonly allowWriteRetry?: boolean;
+  readonly retryOfRunId?: string;
+  readonly retryStageIndices?: readonly number[];
+  readonly retryReason?: string;
+  readonly appendToRunId?: string;
+  readonly segmentLabel?: string;
+  readonly completedSetupTools?: readonly string[];
+  readonly targetPackage?: string;
+  readonly appMode?: string;
+}
+
+export interface SkydiveLaunchRequest extends SkydiveRunOptions {
   readonly runId: string;
   readonly prompt: string;
   readonly goalFile: string;

@@ -12,6 +12,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from skydive_ext.engine.credentials import redact_value
+
 _MAX_ERR_ITEMS = 20
 _SUMMARY_ERR_ITEMS = 10
 
@@ -111,6 +113,7 @@ class FrozenStageSnapshot:
             "mock_summary": _copy_json_safe(self.web.get("mock_summary") or {}),
             "console_errors": list(self.web.get("console_errors") or ())[:_SUMMARY_ERR_ITEMS],
             "http_errors": list(self.web.get("http_errors") or ())[:_SUMMARY_ERR_ITEMS],
+            "failed_requests": list(self.web.get("failed_requests") or ())[:_SUMMARY_ERR_ITEMS],
             "supplement_status": str(supp.get("status") or "none"),
         }
         if reason := str(supp.get("reason") or "").strip():
@@ -184,10 +187,14 @@ class StageForensicsManager:
                     data = await diag_fn(timeout=min(1.0, eff_budget))
                 cur_tid = str(getattr(device, "active_target_id", "") or "")
                 cur_gen = int(getattr(device, "active_target_generation", 0) or 0)
-                if self.stage_mutation_seq != seq_before or cur_tid != tid_before or cur_gen != tgen_before:
+                sampled_gen = data.get("generation") if isinstance(data, Mapping) else None
+                if self.stage_mutation_seq != seq_before or cur_tid != tid_before or cur_gen != tgen_before or (
+                    tgen_before > 0 and isinstance(sampled_gen, int) and sampled_gen != tgen_before
+                ):
                     snap.supplement = _superseded()
                     return
                 if isinstance(data, Mapping):
+                    snap.web = _freeze_web_state(device)
                     snap.supplement = {
                         "status": "ok", "sampled_at": _now_iso(),
                         "page_health": {
@@ -230,8 +237,8 @@ class StageForensicsManager:
         rel = "forensics/setup.json" if si == 0 else f"forensics/stage_{si}.json"
         target = Path(out_dir) / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(snap.to_payload(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return snap.to_summary(rel)
+        target.write_text(json.dumps(redact_value(snap.to_payload()), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return redact_value(snap.to_summary(rel))
 
     async def aclose(self) -> None:
         tasks = list(self._supplement_tasks.values())

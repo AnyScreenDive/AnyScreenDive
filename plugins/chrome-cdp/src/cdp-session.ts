@@ -777,6 +777,63 @@ export class ChromeCdpSession {
     return this.tabs;
   }
 
+  async newTab(url?: string, signal?: AbortSignal) {
+    await this.ensureStarted();
+    signal?.throwIfAborted();
+    const port = this.cdpPort;
+    const { id } = await withCdpTimeout(CDP.New({ host: "127.0.0.1", port, url: "about:blank" }), 2_500, "CDP.New");
+    try {
+      await this.switchTab(id);
+    } catch (err) {
+      await withCdpTimeout(CDP.Close({ host: "127.0.0.1", port, id }), 2_500, "CDP.Close").catch(() => {});
+      throw err;
+    }
+    const navigation = url ? await this.navigate(url, false, signal) : { committed: true };
+    return { ...navigation, targetId: id, currentUrl: this.currentUrl, generation: this.generation };
+  }
+
+  async closeTab(targetId: string) {
+    const tabs = await this.listTabs();
+    if (!tabs.some((tab) => tab.targetId === targetId)) return this.tabState();
+    const other = tabs.find((tab) => tab.targetId !== targetId);
+    if (targetId === this.activeTargetId) {
+      if (other) await this.switchTab(other.targetId);
+      else await this.newTab();
+    }
+    await withCdpTimeout(CDP.Close({ host: "127.0.0.1", port: this.cdpPort, id: targetId }), 2_500, "CDP.Close");
+    return this.tabState();
+  }
+
+  async traverseHistory(offset: -1 | 1, signal?: AbortSignal) {
+    await this.ensureStarted();
+    return this.lifecycleQueue.add(async () => {
+      const attached = this.getAttached();
+      if (!attached) throw new Error("CDP client unavailable");
+      const { entries, currentIndex } = await withCdpTimeout(attached.client.Page.getNavigationHistory(), 2_500, "Page.getNavigationHistory");
+      const entry = entries[currentIndex + offset];
+      if (!entry) return { ...this.tabState(), committed: false };
+      signal?.throwIfAborted();
+      const commit = this.waitForNavCommit(this.generation, 8_000, signal);
+      await withCdpTimeout(attached.client.Page.navigateToHistoryEntry({ entryId: entry.id }), 3_000, "Page.navigateToHistoryEntry");
+      const committed = (await commit) !== null;
+      return { ...this.tabState(), committed };
+    }, { throwOnTimeout: true });
+  }
+
+  async reconnect() {
+    await this.ensureStarted();
+    return this.lifecycleQueue.add(async () => {
+      const attached = this.getAttached();
+      if (!attached) throw new Error("CDP client unavailable");
+      await this.attachToTarget(this.cdpPort, attached.targetId, this.currentUrl, true, attached.process);
+      return this.tabState();
+    }, { throwOnTimeout: true });
+  }
+
+  private tabState() {
+    return { activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, generation: this.generation };
+  }
+
   async switchTab(targetId: string): Promise<{ targetId: string; generation: number; currentUrl: string }> {
     await this.ensureStarted();
     const clean = targetId.trim();
@@ -804,7 +861,10 @@ export class ChromeCdpSession {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
-    return diagnoseSessionHealth({ client: attached.client, network: this.network, currentUrl: this.currentUrl, generation: this.generation });
+    return {
+      ...(await diagnoseSessionHealth({ client: attached.client, network: this.network, currentUrl: this.currentUrl, generation: this.generation })),
+      activeTargetId: attached.targetId,
+    };
   }
 
   async setHttpMocks(rules: readonly HttpMockRuleInput[], replace = true) {

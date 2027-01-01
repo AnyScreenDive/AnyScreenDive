@@ -51,6 +51,8 @@ export interface SessionControllerOptions extends SessionDeviceBinding {
     signal?: AbortSignal,
   ) => Promise<{ ok: boolean; result?: unknown; error?: string }>;
   readonly onWriteActionLatched?: () => void;
+  readonly diagnoseDevice?: (binding: SessionDeviceBinding, input: { scope?: "summary" | "dom" | "full"; forceRefresh?: boolean }, signal?: AbortSignal) => Promise<Record<string, unknown>>;
+  readonly recordRunReview?: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>>;
   readonly rebindDevice?: (
     target: SessionDeviceTarget,
     signal: AbortSignal,

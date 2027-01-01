@@ -171,6 +171,7 @@ def serialize_plan_stages(steps: Sequence[Any]) -> list[dict[str, Any]]:
             "index": st.index, "action": st.action, "has_assert": bool(st.assert_spec or st.sub_assertions),
             "assert": st.assert_spec or "", "sub_actions": list(st.sub_actions),
             "sub_assertions": list(st.sub_assertions), "sub_assertion_anchors": list(st.sub_assertion_anchors),
+            **({"tool_call": st.tool_call} if st.tool_call else {}),
         }
         for st in steps
     ]

@@ -524,6 +524,7 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
                         "toolkitId": "chrome-cdp",
                         "tools": [
                             {"name": "navigate", "description": "Navigate", "timeoutMs": 10000, "readOnly": False, "idempotent": True, "isSetupTool": True, "metaArgBindings": {"url": "target_url"}},
+                            {"name": "resize_viewport", "description": "Resize viewport", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
                             {"name": "set_cookies", "description": "Set cookies", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
                             {"name": "set_headers", "description": "Set headers", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
                             {"name": "set_http_mock", "description": "Set HTTP mocks", "timeoutMs": 10000, "readOnly": False, "idempotent": True},
@@ -588,6 +589,7 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
             "--device-id", "web-1",
             "--platform", "web",
             "--url", "https://app.example.test/dashboard",
+            "--viewport", "1600x960",
             "--cookies-file", str(cookies_path),
             "--headers-file", str(headers_path),
             "--header", "X-Trace: trace-99",
@@ -604,8 +606,9 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
         ])
         assert rc_osp == 0
         names = [n for n, _ in tool_order]
-        assert names[:5] == ["set_cookies", "set_headers", "set_http_mock", "navigate", "llm_turn"]
-        by_tool = dict(tool_order[:4])
+        assert names[:6] == ["resize_viewport", "set_cookies", "set_headers", "set_http_mock", "navigate", "llm_turn"]
+        by_tool = dict(tool_order[:5])
+        assert by_tool["resize_viewport"] == {"width": 1600, "height": 960}
         assert by_tool["set_cookies"]["cookies"][0] == {
             "name": "sid",
             "value": "cookie-123",

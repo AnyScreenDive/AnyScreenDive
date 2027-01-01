@@ -22,9 +22,11 @@ import {
   type SkydiveDialect,
   type SkydiveRunStatus,
 } from "@anyscreendive/protocol";
-import type { CoreSkydiveExtensionHooks } from "../server/extension-types.ts";
+import type { CoreSkydiveExtensionHooks, SkydiveRunOptions } from "../server/extension-types.ts";
 import { sanitizeNoProxyForPython } from "../shared/utils.ts";
 import { EventsJsonlTailer } from "./events-tail.ts";
+import { extractRunForensics, type SkydiveForensicsSummary } from "./forensics-summary.ts";
+import { assertWriteRetryAllowed, getReviewingRunDirs, recordSkydiveReview, resolveReviewRun } from "./run-review.ts";
 import {
   applySkydiveEvent,
   countInconclusiveStages,
@@ -74,7 +76,7 @@ export interface SkydiveLlmConfig {
   readonly strongApiKey?: string | null;
 }
 
-export interface SkydiveRunRequest {
+export interface SkydiveRunRequest extends SkydiveRunOptions {
   readonly runId?: string;
   readonly prompt: string;
   readonly runsDir: string;
@@ -130,6 +132,7 @@ export interface SkydiveRunResult {
   readonly runDirectoryPath: string;
   readonly hasVideo: boolean;
   readonly card: SkydiveRunCardState;
+  readonly forensics?: readonly SkydiveForensicsSummary[];
 }
 
 const activeRunDirs = new Set<string>();
@@ -241,6 +244,14 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, goalFile: string, ru
   if (req.saveVideo !== false) args.push("--save-video");
   if (req.hasWriteAction) args.push("--has-write-action");
   if (req.noSidecarAudit) args.push("--no-audit");
+  if (req.url) args.push("--url", req.url);
+  if (req.viewport) args.push("--viewport", req.viewport);
+  if (req.targetPackage) args.push("--package", req.targetPackage);
+  if (req.appMode) args.push("--app-mode", req.appMode);
+  for (const name of req.completedSetupTools ?? []) args.push("--completed-setup-tool", name);
+  for (const index of req.retryStageIndices ?? []) args.push("--retry-stage", String(index));
+  if (req.retryOfRunId) args.push("--retry-of-run-id", req.retryOfRunId);
+  if (req.allowWriteRetry) args.push("--allow-write-retry");
   if (req.llm.statefulKvCache === true) args.push("--stateful-kv");
   if (req.cookiesFile?.trim()) args.push("--cookies-file", req.cookiesFile.trim());
   if (req.headersFile?.trim()) args.push("--headers-file", req.headersFile.trim());
@@ -259,7 +270,8 @@ export function buildSkydiveCliArgs(req: SkydiveRunRequest, goalFile: string, ru
   return args;
 }
 
-export function buildSkydiveEnv(req: SkydiveRunRequest): Record<string, string> {
+export function buildSkydiveEnv(req: Pick<SkydiveRunRequest, "baseEnv" | "repoRoot" | "skydiveDir" |
+  "ospToken" | "ospCaCertPath" | "llm" | "splitterCacheDir">): Record<string, string> {
   const base = req.baseEnv ?? process.env;
   const env: Record<string, string> = {};
   for (const key of SKYDIVE_BASE_ENV_ALLOWLIST) {
@@ -366,6 +378,7 @@ async function readSummaryMetadata(runDir: string): Promise<{
   inconclusiveCount: number | null;
   wallSec: number | null;
   recordingPath: string | null;
+  forensics: SkydiveForensicsSummary[];
 }> {
   try {
     const raw = await readFile(path.join(runDir, "summary.json"), "utf8");
@@ -387,9 +400,10 @@ async function readSummaryMetadata(runDir: string): Promise<{
         typeof parsed.inconclusive_count === "number" ? Math.trunc(parsed.inconclusive_count) : null,
       wallSec,
       recordingPath,
+      forensics: extractRunForensics(parsed, runDir),
     };
   } catch {
-    return { outcome: null, hasWriteAction: false, inconclusiveCount: null, wallSec: null, recordingPath: null };
+    return { outcome: null, hasWriteAction: false, inconclusiveCount: null, wallSec: null, recordingPath: null, forensics: [] };
   }
 }
 
@@ -414,6 +428,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     hasWriteAction: req.hasWriteAction,
   });
 
+  let forensics: SkydiveForensicsSummary[] = [];
   const buildResult = (exitCode: number | null, errorCode?: CoreErrorCode): SkydiveRunResult => ({
     ok: card.status === "passed",
     ...(errorCode ? { errorCode } : {}),
@@ -430,6 +445,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     runDirectoryPath: card.runDirectoryPath,
     hasVideo: card.hasVideo,
     card,
+    forensics,
   });
 
   if (req.signal?.aborted) {
@@ -459,8 +475,14 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
   const stdoutChunks: string[] = [];
 
   try {
+    if (req.retryOfRunId || req.appendToRunId) {
+      const id = req.retryOfRunId ?? req.appendToRunId!;
+      if (id === runId || activeRunDirs.has(path.resolve(req.runsDir, id))) throw new Error("Parent run is still active");
+    }
+    if (req.retryOfRunId) await assertWriteRetryAllowed(req.runsDir, req.retryOfRunId, req.allowWriteRetry);
+    if (req.appendToRunId) await resolveReviewRun(req.runsDir, req.appendToRunId);
     const goalFile = path.join(runDir, "goal.txt");
-    await writeFile(goalFile, req.prompt, { encoding: "utf8", mode: 0o600 });
+    await writeFile(goalFile, [req.prependContext?.trim(), req.prompt].filter(Boolean).join("\n\n"), { encoding: "utf8", mode: 0o600 });
     const skydiveDir = resolveSkydiveDir(req);
     const defaultPython = await resolveSkydivePython(
       req.pythonPath,
@@ -490,6 +512,18 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
           pluginId: req.pluginId,
           deviceId: req.deviceId,
           platform: req.platform,
+          url: req.url,
+          viewport: req.viewport,
+          prependContext: req.prependContext,
+          allowWriteRetry: req.allowWriteRetry,
+          retryOfRunId: req.retryOfRunId,
+          retryStageIndices: req.retryStageIndices,
+          retryReason: req.retryReason,
+          appendToRunId: req.appendToRunId,
+          segmentLabel: req.segmentLabel,
+          completedSetupTools: req.completedSetupTools,
+          targetPackage: req.targetPackage,
+          appMode: req.appMode,
           ...(req.targetGeneration !== undefined ? { targetGeneration: req.targetGeneration } : {}),
           ...(req.cookiesFile ? { cookiesFile: req.cookiesFile } : {}),
           ...(req.headersFile ? { headersFile: req.headersFile } : {}),
@@ -601,6 +635,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     await tailer.stop({ flushRemainder: true });
 
     const meta = await readSummaryMetadata(runDir);
+    forensics = meta.forensics;
     if (meta.wallSec !== null && card.wallSec === null) card.wallSec = meta.wallSec;
     if (meta.hasWriteAction) card.hasWriteAction = true;
     if (meta.inconclusiveCount !== null) {
@@ -635,6 +670,19 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       buildRunFileUrl: (rid, encodedRel) => `/api/v1/reports/${encodeURIComponent(rid)}/artifacts/${encodedRel}`,
     });
     Object.assign(card, rewritten);
+    const parentId = req.retryOfRunId ?? req.appendToRunId;
+    if (parentId && !aborted && await hasNonEmptyFile(path.join(runDir, "summary.json"), 1)) {
+      const merged = await recordSkydiveReview({
+        ...req,
+        input: req.retryOfRunId
+          ? { runId: parentId, retryRunId: runId, stage_indices: req.retryStageIndices, summary: req.retryReason }
+          : { runId: parentId, segmentRunId: runId, segment_label: req.segmentLabel },
+      });
+      if (merged.card) {
+        Object.assign(card, merged.card);
+        forensics = (await readSummaryMetadata(card.runDirectoryPath)).forensics;
+      }
+    }
     req.onCardUpdate?.(card);
     return buildResult(exitResult.exitCode ?? null);
   } catch (err) {
@@ -649,7 +697,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       await Promise.resolve(req.childRegistry.unregister(childPid)).catch(() => {});
     }
     activeRunDirs.delete(runDir);
-    const mergedActive = new Set<string>([...activeRunDirs, ...(req.activeDirs ?? [])]);
+    const mergedActive = new Set<string>([...activeRunDirs, ...getReviewingRunDirs(), ...(req.activeDirs ?? [])]);
     void evictOldRuns({
       runsDir: req.runsDir,
       maxRuns: req.maxRuns ?? DEFAULT_MAX_RUNS,

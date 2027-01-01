@@ -58,6 +58,7 @@ anyscreendive task stop --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 - Always pass `--json` for structured automation output on `stdout` (progress logs stream to `stderr`).
 - `--timeout` is in **seconds** (default `900`). Use `--new-session` to start a fresh conversation or `--force` to supersede an active run on the same device.
 - On exit code `3`, read `pendingQuestion` and resume with `--session-id <SESSION_ID> --answer <TEXT>` (or `--answer-file <PATH>`).
+- In Pi, use `run_skydive_case` with `goal` (or `prompt`) and optional `url` / `viewport` for web setup. Use `record_run_review` to persist a completed run review. The Skydive engine exposes this persistence through `python -m skydive_ext review <RUN_DIR> --payload-file <JSON_FILE>`, which returns `0` on success or `1` on a review failure.
 - Do not blindly retry tasks when `hasWriteAction` is `true` or after a `504` `outcomeUnknown: true` timeout.
 
 ## 5. Sessions (`sessions`)

@@ -243,6 +243,7 @@ export {
   type ToolResultCustomTrimPolicy,
 } from "./pi/pure-output-trim.ts";
 export type { HostToolDefinition, HostToolsContext, SessionDeviceTarget } from "./pi/host-tools.ts";
+export type { SkydiveRunOptions } from "./server/extension-types.ts";
 export {
   AGUI_EVENT_TYPES,
   AGUI_SURFACE_KINDS,

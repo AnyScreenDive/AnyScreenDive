@@ -283,21 +283,27 @@ export class DeviceOpsService {
     const toolkits = await port.listTools(deviceId, { signal: opts.signal }).catch(() => [] as ToolkitSpec[]);
     const diagTool = findTool(toolkits, ["page_diagnostics", "adb_shell_info", "device_diagnostics"]);
     let diagnostics: Record<string, unknown> | null = device.meta ? { ...device.meta } : null;
-    if (diagTool) {
+    const tabsTool = findTool(toolkits, ["list_tabs"]);
+    for (const tool of [diagTool, tabsTool]) {
+      if (!tool) continue;
       const resp = await this.deps.toolDispatcher
         .dispatch({
           port,
           deviceId,
-          toolkitId: diagTool.toolkitId,
-          toolName: diagTool.spec.name,
+          toolkitId: tool.toolkitId,
+          toolName: tool.spec.name,
           req: { args: {} },
-          spec: diagTool.spec,
+          spec: tool.spec,
           signal: opts.signal,
         })
         .catch(() => null);
       if (resp?.ok && resp.data) {
         diagnostics = { ...(diagnostics ?? {}), ...resp.data };
       }
+    }
+    if (Array.isArray(diagnostics?.tabs)) {
+      diagnostics.tabsCount = diagnostics.tabs.length;
+      diagnostics.targetGeneration = diagnostics.generation ?? device.meta?.generation;
     }
 
     return {

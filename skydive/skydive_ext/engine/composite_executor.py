@@ -14,6 +14,7 @@ from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 from skydive_ext.devices.protocol import DeviceBackend, SystemAlertAware, extract_frame_target_meta
 from skydive_ext.devices.settle import compute_proportional_scroll_span
 from skydive_ext.tools.protocol import AppToolkit, ToolResult
+from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
 
 from ._runtime_alerts import ExtActionResult, format_system_alert_note
 from .credentials import DEFAULT_TOOL_TIMEOUT_S, mask_secret_args, redact_text_secrets
@@ -183,7 +184,7 @@ class CompositeMobileExecutor:
         summary = " ".join(parts)
         return ToolResult(ok=ok, summary=summary, data=d, error=None if ok else str(d.get("error") or status))
 
-    async def call_app_tool(self, tool_name: str, args: dict[str, Any]) -> ToolResult:
+    async def call_app_tool(self, tool_name: str, args: dict[str, Any], frame: ScreenFrame | None = None) -> ToolResult:
         from skydive_ext.extensions import get_active_extension
 
         ch = get_active_extension().composite_action_hooks
@@ -218,7 +219,11 @@ class CompositeMobileExecutor:
                 eff_timeout = ((int(spec.timeout_ms) / 1000.0) + 5.0) if (spec is not None and hasattr(spec, "timeout_ms")) else self.tool_timeout_s
                 t0, tk_id = time.perf_counter(), tk.app_id
                 try:
-                    res = await asyncio.wait_for(tk.call(tool_name, args, self.device), timeout=eff_timeout)
+                    if isinstance(tk, RemoteHttpToolkit) and frame is not None:
+                        call = tk.call(tool_name, args, self.device, screen_size=(frame.width, frame.height))
+                    else:
+                        call = tk.call(tool_name, args, self.device)
+                    res = await asyncio.wait_for(call, timeout=eff_timeout)
                 except TimeoutError:
                     is_idemp = bool(spec.idempotent) if spec is not None and hasattr(spec, "idempotent") else False
                     res = (
@@ -311,7 +316,7 @@ class CompositeMobileExecutor:
                             params = self._tool_arg_enricher(tool_name, params)
         pre_ref, is_video = self._snapshot_pre_action(frame)
         act_mono = time.monotonic()
-        tr = await self.call_app_tool(tool_name, params)
+        tr = await self.call_app_tool(tool_name, params, frame)
         tkey = tool_name.strip().lower()
         if tr.ok and tkey == "open_url" and (opened := self._resolve_canonical_url(str(params.get("url") or ""))):
             self._stage_opened_urls[opened] = time.monotonic()

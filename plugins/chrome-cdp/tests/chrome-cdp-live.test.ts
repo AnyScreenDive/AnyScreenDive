@@ -435,6 +435,22 @@ describe("chrome-cdp live headless integration", async () => {
       const nav2Res = await plugin.callTool(device.id, "chrome-cdp", "navigate", { args: { url: `${baseUrl}/page2` } });
       assert.equal(nav2Res.ok, true);
       assert.ok(jsonEvents.some((e) => e.type === "generation" && e.currentUrl === `${baseUrl}/page2`));
+      const browserTool = (name: string, args: Record<string, unknown> = {}) =>
+        plugin.callTool(device.id, "chrome-cdp", name, { args });
+      const back = await browserTool("back");
+      assert.equal(back.data?.currentUrl, `${baseUrl}/`);
+      assert.equal((await browserTool("forward")).data?.currentUrl, `${baseUrl}/page2`);
+      const tab = await browserTool("new_tab", { url: `${baseUrl}/frame` });
+      assert.equal(tab.ok, true, tab.summary);
+      const tabs = await browserTool("list_tabs");
+      assert.ok(tabs.summary?.includes(`[active] ${tab.data?.targetId}`));
+      const locate = await browserTool("locate_elements", { text: "FrameBtn" });
+      assert.match(locate.summary ?? "", /FrameBtn.*@\(\d+,\d+\)/);
+      const resized = await browserTool("resize_viewport", { width: 960, height: 640 });
+      assert.equal(resized.data?.width, 960);
+      const reconnected = await browserTool("reconnect");
+      assert.equal(reconnected.data?.activeTargetId, tab.data?.targetId);
+      assert.equal((await browserTool("close_tab", { targetId: tab.data?.targetId })).data?.currentUrl, `${baseUrl}/page2`);
 
       // clear_network_log resets captured HTTP entries.
       const beforeClear = await plugin.callTool(device.id, "chrome-cdp", "http_count", { args: {} });

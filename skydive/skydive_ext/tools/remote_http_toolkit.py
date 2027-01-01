@@ -198,6 +198,8 @@ class RemoteHttpToolkit:
         tool_name: str,
         args: dict[str, Any],
         device: DeviceBackend | None = None,
+        *,
+        screen_size: tuple[int, int] | None = None,
     ) -> ToolResult:
         hit = self._tools_by_name.get(tool_name.strip())
         if hit is None:
@@ -210,6 +212,8 @@ class RemoteHttpToolkit:
         frame = device.get_latest_frame() if device is not None else None
         screen_w = int(frame.width) if frame is not None and frame.width > 0 else 0
         screen_h = int(frame.height) if frame is not None and frame.height > 0 else 0
+        if screen_size is not None:
+            screen_w, screen_h = screen_size
         gen = getattr(device, "active_target_generation", None) if device is not None else None
         body: dict[str, Any] = {"args": dict(args or {})}
         if screen_w > 0 and screen_h > 0:
@@ -264,9 +268,21 @@ class RemoteHttpToolkit:
             entries = extract_ledger_entries(data)
             if ok and entries and self._on_ledger_entries is not None:
                 self._on_ledger_entries(spec.name, entries)
+            summary = str(payload.get("summary") or ("ok" if ok else f"HTTP {resp.status_code}"))
+            if ok and spec.name == "locate_elements" and screen_w and screen_h and isinstance(elements := data.get("elements"), list):
+                descriptions: list[str] = []
+                for element in elements:
+                    if not isinstance(element, dict):
+                        continue
+                    nx, ny = element.get("nx"), element.get("ny")
+                    if isinstance(nx, (int, float)) and isinstance(ny, (int, float)) and 0 <= nx <= 1 and 0 <= ny <= 1:
+                        element["fx"], element["fy"] = round(nx * screen_w), round(ny * screen_h)
+                        descriptions.append(f"{element.get('tag', '')} {str(element.get('text', ''))[:60]} @({element['fx']},{element['fy']})")
+                if descriptions:
+                    summary = " | ".join([f"Found {len(elements)} visible element(s)", *descriptions])[:400]
             return ToolResult(
                 ok=ok,
-                summary=str(payload.get("summary") or ("ok" if ok else f"HTTP {resp.status_code}")),
+                summary=summary,
                 data=data,
                 error=None if ok else str(payload.get("error") or payload.get("errorCode") or f"HTTP {resp.status_code}"),
                 fatal=bool(payload.get("fatal", False)),
