@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { INITIAL_STATE, type SwiftChatState, type SwiftRunCard } from "../src/chat/types.ts";
 import { deriveDiveHUDState, extractChatRunHint, isSameChatRunHint } from "../src/components/diveHudState.ts";
+import { i18n, setAppLanguage } from "../src/i18n/index.ts";
 
 function makeState(overrides: Partial<SwiftChatState> = {}): SwiftChatState {
   return { ...INITIAL_STATE, ...overrides };
@@ -151,5 +152,28 @@ describe("DiveHUD live intent derivation", () => {
     assert.equal(hud.actionText, "click 840 120");
     assert.equal(hud.startedAtMs, 5000);
     assert.equal(hud.isDeviceUIAutomationRunning, true);
+  });
+
+  it("localizes the live run progress caption for zh-CN and en", async () => {
+    const hint = extractChatRunHint(makeState({
+      isRunning: true,
+      harnessStatus: "Run running · 0/2 stage(s) · 15 tick(s)",
+    }));
+    try {
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      const zhHud = deriveDiveHUDState(hint, 1);
+      assert.equal(zhHud.intentText, "执行中");
+      assert.equal(zhHud.actionText, "0/2 步 · 15 次操作");
+
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+      const enHud = deriveDiveHUDState(hint, 1);
+      assert.equal(enHud.intentText, "Running");
+      assert.equal(enHud.actionText, "0/2 stage(s) · 15 tick(s)");
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
   });
 });

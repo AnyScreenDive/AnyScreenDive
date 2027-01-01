@@ -1,5 +1,8 @@
 import { ChevronDown, ChevronUp, Sparkles } from "lucide-react";
+import type { TFunction } from "i18next";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { i18n } from "../../i18n/index.ts";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import { isInconclusiveVerdict, type SwiftPiReview, type SwiftPiStageReview } from "../types";
@@ -8,20 +11,22 @@ import { ImageLightbox, stableImageKey, type LightboxImage } from "./ImageLightb
 interface LightboxPayload { images: LightboxImage[]; initialIndex: number }
 export type PiReviewTone = "confirmed" | "discrepant" | "inconclusive" | "failed";
 
-const VERDICT_META: Record<SwiftPiReview["verdict"], { tone: PiReviewTone; badge: string; title: string }> = {
-  confirm_pass: { tone: "confirmed", badge: "复核确认通过", title: "Pi 复核结论" },
-  retry_passed: { tone: "confirmed", badge: "补跑通过 · 已并入报告", title: "Pi 复核与补跑记录" },
-  override_pass: { tone: "confirmed", badge: "复核改判通过", title: "Pi 复核结论" },
-  confirm_inconclusive: { tone: "inconclusive", badge: "无法判定", title: "Pi 复核结论" },
-  confirm_fail: { tone: "failed", badge: "复核确认失败", title: "Pi 复核结论" },
-  override_fail: { tone: "failed", badge: "复核改判失败", title: "Pi 复核结论" },
-  needs_retry: { tone: "discrepant", badge: "需要补跑", title: "Pi 复核结论" },
-  retry_failed: { tone: "failed", badge: "补跑仍未通过", title: "Pi 复核与补跑记录" },
+type PiReviewMetaSpec = { tone: PiReviewTone; badgeKey: string; titleKey: string };
+
+const VERDICT_META: Record<SwiftPiReview["verdict"], PiReviewMetaSpec> = {
+  confirm_pass: { tone: "confirmed", badgeKey: "piReview.badgeConfirmPass", titleKey: "piReview.title" },
+  retry_passed: { tone: "confirmed", badgeKey: "piReview.badgeRetryPassed", titleKey: "piReview.titleWithRetries" },
+  override_pass: { tone: "confirmed", badgeKey: "piReview.badgeOverridePass", titleKey: "piReview.title" },
+  confirm_inconclusive: { tone: "inconclusive", badgeKey: "piReview.badgeInconclusive", titleKey: "piReview.title" },
+  confirm_fail: { tone: "failed", badgeKey: "piReview.badgeConfirmFail", titleKey: "piReview.title" },
+  override_fail: { tone: "failed", badgeKey: "piReview.badgeOverrideFail", titleKey: "piReview.title" },
+  needs_retry: { tone: "discrepant", badgeKey: "piReview.badgeNeedsRetry", titleKey: "piReview.title" },
+  retry_failed: { tone: "failed", badgeKey: "piReview.badgeRetryFailed", titleKey: "piReview.titleWithRetries" },
 };
-const OVERALL_FAILED: Partial<Record<SwiftPiReview["verdict"], { tone: "failed"; badge: string; title: string }>> = {
-  retry_passed: { tone: "failed", badge: "补跑已通过 · 整体未通过", title: "Pi 复核与补跑记录" },
-  confirm_pass: { tone: "failed", badge: "局部确认通过 · 整体未通过", title: "Pi 复核结论" },
-  override_pass: { tone: "failed", badge: "局部改判通过 · 整体未通过", title: "Pi 复核结论" },
+const OVERALL_FAILED: Partial<Record<SwiftPiReview["verdict"], PiReviewMetaSpec>> = {
+  retry_passed: { tone: "failed", badgeKey: "piReview.badgeOverallRetryPassed", titleKey: "piReview.titleWithRetries" },
+  confirm_pass: { tone: "failed", badgeKey: "piReview.badgeOverallConfirmPass", titleKey: "piReview.title" },
+  override_pass: { tone: "failed", badgeKey: "piReview.badgeOverallOverridePass", titleKey: "piReview.title" },
 };
 
 export const resolvePiStageOutcome = (
@@ -31,28 +36,40 @@ export const resolvePiStageOutcome = (
     ? "inconclusive"
     : st.finalPassed === true ? "pass" : "fail";
 
+function localizePiReviewMeta(spec: PiReviewMetaSpec, t: TFunction): { tone: PiReviewTone; badge: string; title: string } {
+  return { tone: spec.tone, badge: t(spec.badgeKey), title: t(spec.titleKey) };
+}
+
 export function resolvePiReviewMeta(
   review: Pick<SwiftPiReview, "verdict" | "overallPassed" | "outcome" | "inconclusiveCount" | "stages">,
+  t: TFunction = i18n.t,
 ): { tone: PiReviewTone; badge: string; title: string } {
   const hasInc = Boolean((review.inconclusiveCount ?? 0) > 0 || review.stages?.some((st) => resolvePiStageOutcome(st) === "inconclusive"));
-  if (review.verdict === "confirm_inconclusive" || review.outcome === "inconclusive") return VERDICT_META.confirm_inconclusive;
+  if (review.verdict === "confirm_inconclusive" || review.outcome === "inconclusive") {
+    return localizePiReviewMeta(VERDICT_META.confirm_inconclusive, t);
+  }
   if (review.overallPassed === false) {
     if (hasInc && review.verdict !== "confirm_fail" && review.verdict !== "retry_failed") {
-      return { tone: "inconclusive", badge: "局部已核验 · 整体无法判定", title: "Pi 复核结论" };
+      return { tone: "inconclusive", badge: t("piReview.badgePartialInconclusive"), title: t("piReview.title") };
     }
-    if (OVERALL_FAILED[review.verdict]) return OVERALL_FAILED[review.verdict]!;
+    if (OVERALL_FAILED[review.verdict]) return localizePiReviewMeta(OVERALL_FAILED[review.verdict]!, t);
   }
-  if (hasInc && review.verdict !== "confirm_fail" && review.verdict !== "retry_failed") return VERDICT_META.confirm_inconclusive;
-  return VERDICT_META[review.verdict] ?? {
+  if (hasInc && review.verdict !== "confirm_fail" && review.verdict !== "retry_failed") {
+    return localizePiReviewMeta(VERDICT_META.confirm_inconclusive, t);
+  }
+  const spec = VERDICT_META[review.verdict];
+  if (spec) return localizePiReviewMeta(spec, t);
+  return {
     tone: review.overallPassed ? "confirmed" : "failed",
-    badge: review.overallPassed ? "复核通过" : "确认失败",
-    title: "Pi 复核结论",
+    badge: t(review.overallPassed ? "piReview.badgeFallbackPass" : "piReview.badgeFallbackFail"),
+    title: t("piReview.title"),
   };
 }
 
 function PiEvidenceFilmstrip({
   stage, dispLabel, onOpenLightbox,
 }: { stage: SwiftPiStageReview; dispLabel: string; onOpenLightbox: (p: LightboxPayload) => void }) {
+  const { t } = useTranslation();
   const transport = useHostTransport();
   const urls = useMemo(
     () => Array.from(new Set((stage.evidenceFrameURLs ?? []).map((u) => (typeof u === "string" ? u.trim() : "")).filter(Boolean))).map((u) => transport.resolveMediaUrl(u)),
@@ -87,33 +104,48 @@ function PiEvidenceFilmstrip({
   if (!urls.length) return null;
   const obs = stage.observed?.trim() || "";
   const rsn = stage.reason?.trim() || "";
-  const caption = obs && rsn && obs !== rsn ? `所见：${obs}，${rsn}` : obs || rsn || undefined;
+  const caption = obs && rsn && obs !== rsn
+    ? t("piReview.observedCaption", { observed: obs, reason: rsn })
+    : obs || rsn || undefined;
   return (
     <div className="pi-evidence-section flex flex-col gap-[5px] mt-1.5 pt-1.5 border-t border-chat-border">
       <div className="flex items-center justify-between gap-1.5">
-        <span className="text-[10.5px] text-chat-tertiary tabular">证据帧 {(hoverIdx ?? 0) + 1}/{urls.length}</span>
-        <span className="text-[10.5px] text-chat-tertiary">点击查看大图</span>
+        <span className="text-[10.5px] text-chat-tertiary tabular">
+          {t("piReview.evidenceFrameCounter", { current: (hoverIdx ?? 0) + 1, total: urls.length })}
+        </span>
+        <span className="text-[10.5px] text-chat-tertiary">{t("piReview.clickToZoom")}</span>
       </div>
       <div
         ref={stripRef}
         onScroll={updateFade}
         className={cx("pi-evidence-strip flex items-center gap-1.5 overflow-x-auto py-0.5 px-px", hasFadeRight && "has-fade-right")}
         role="list"
-        aria-label={`阶段 ${stage.stageIndex} 证据帧`}
+        aria-label={t("piReview.stageEvidenceAria", { stage: stage.stageIndex })}
       >
-        {urls.map((url, idx) => (
-          <button
-            key={stableImageKey(url, idx, `s${stage.stageIndex}`)} type="button" role="listitem" className="pi-evidence-thumb-btn"
-            onClick={() => onOpenLightbox({ images: urls.map((src, i) => ({ src, badge: `阶段 ${stage.stageIndex} · ${dispLabel}`, label: `证据帧 ${i + 1}/${urls.length}`, caption })), initialIndex: idx })}
-            onMouseEnter={() => setHoverIdx(idx)} onMouseLeave={() => setHoverIdx(null)}
-            onFocus={() => setHoverIdx(idx)} onBlur={() => setHoverIdx(null)}
-            aria-label={`查看阶段 ${stage.stageIndex} 证据帧 ${idx + 1}/${urls.length}`}
-            title={`证据帧 ${idx + 1}/${urls.length}${caption ? ` · ${caption}` : ""}`}
-          >
-            <img className="w-full h-full block object-cover bg-[#0d1117]" src={url} alt={`阶段 ${stage.stageIndex} 证据帧 ${idx + 1}`} loading="lazy" draggable={false} />
-            <span className="absolute right-0.5 bottom-0.5 px-[3.5px] rounded bg-[#0d1117]/74 text-white/92 text-[9px] font-semibold leading-[13px] pointer-events-none tabular" aria-hidden="true">{idx + 1}</span>
-          </button>
-        ))}
+        {urls.map((url, idx) => {
+          const frameLabel = t("piReview.evidenceFrameLabel", { current: idx + 1, total: urls.length });
+          return (
+            <button
+              key={stableImageKey(url, idx, `s${stage.stageIndex}`)} type="button" role="listitem" className="pi-evidence-thumb-btn"
+              onClick={() => onOpenLightbox({
+                images: urls.map((src, i) => ({
+                  src,
+                  badge: t("piReview.stageBadge", { stage: stage.stageIndex, label: dispLabel }),
+                  label: t("piReview.evidenceFrameLabel", { current: i + 1, total: urls.length }),
+                  caption,
+                })),
+                initialIndex: idx,
+              })}
+              onMouseEnter={() => setHoverIdx(idx)} onMouseLeave={() => setHoverIdx(null)}
+              onFocus={() => setHoverIdx(idx)} onBlur={() => setHoverIdx(null)}
+              aria-label={t("piReview.viewEvidenceFrameAria", { stage: stage.stageIndex, current: idx + 1, total: urls.length })}
+              title={`${frameLabel}${caption ? ` · ${caption}` : ""}`}
+            >
+              <img className="w-full h-full block object-cover bg-[#0d1117]" src={url} alt={t("piReview.stageEvidenceFrameAlt", { stage: stage.stageIndex, current: idx + 1 })} loading="lazy" draggable={false} />
+              <span className="absolute right-0.5 bottom-0.5 px-[3.5px] rounded bg-[#0d1117]/74 text-white/92 text-[9px] font-semibold leading-[13px] pointer-events-none tabular" aria-hidden="true">{idx + 1}</span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -122,7 +154,8 @@ function PiEvidenceFilmstrip({
 const normalizeConclusionText = (raw?: string | null): string => (raw ?? "").replace(/\s+/g, " ").trim();
 
 export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiReview; onSelectRetryVideo?: (retryRunId: string) => void }) {
-  const meta = resolvePiReviewMeta(review);
+  const { t } = useTranslation();
+  const meta = resolvePiReviewMeta(review, t);
   const stages = review.stages ?? [];
   const retries = review.retries ?? [];
   const [expanded, setExpanded] = useState(stages.length <= 2 || !review.overallPassed || meta.tone === "inconclusive");
@@ -150,13 +183,19 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
         {review.model && <span className="text-[10.5px] text-chat-secondary bg-chat-pill px-1.5 py-px rounded-[5px] font-chat-mono">{review.model}</span>}
         <span className={`review-badge is-${meta.tone}`}>{meta.badge}</span>
         <div className="spacer" />
-        {retries.length > 0 && <span className="text-[10.5px] text-chat-tertiary tabular">已并入 {retries.length} 次补跑录屏</span>}
+        {retries.length > 0 && (
+          <span className="text-[10.5px] text-chat-tertiary tabular">
+            {t("piReview.mergedRetries", { count: retries.length })}
+          </span>
+        )}
       </div>
       {overviewSummary && <div className="text-[12px] leading-[1.45] text-chat-text">{overviewSummary}</div>}
       {stages.length > 0 && (
         <>
           <button type="button" className="review-toggle tabular" onClick={() => setExpanded((v) => !v)}>
-            <span>{expanded ? "收起复核过程" : "查看复核过程"} · {stages.length} 个阶段</span>
+            <span>
+              {expanded ? t("piReview.hideDetails") : t("piReview.showDetails")} · {t("piReview.stagesCount", { count: stages.length })}
+            </span>
             {expanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
           </button>
           {expanded && (
@@ -166,31 +205,36 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
                 const retryMeta = retryId ? retries.find((r) => (r.retryRunId ?? "").trim() === retryId) : undefined;
                 const outcome = resolvePiStageOutcome(st);
                 const disp = outcome === "inconclusive"
-                  ? (st.originalPassed != null ? "改判无法判定" : "确认无法判定")
+                  ? (st.originalPassed != null ? t("piReview.dispositionOverriddenInconclusive") : t("piReview.dispositionConfirmedInconclusive"))
                   : outcome === "pass"
-                    ? (st.disposition === "retry_passed" ? "补跑通过" : st.disposition === "confirm_pass" || st.originalPassed === true ? "确认通过" : "改判通过")
-                    : (st.disposition === "retry_failed" ? "补跑未通过" : st.originalPassed === true ? "改判失败" : "确认失败");
+                    ? (st.disposition === "retry_passed" ? t("piReview.dispositionRetryPassed") : st.disposition === "confirm_pass" || st.originalPassed === true ? t("piReview.dispositionConfirmedPass") : t("piReview.dispositionOverriddenPass"))
+                    : (st.disposition === "retry_failed" ? t("piReview.dispositionRetryFailed") : st.originalPassed === true ? t("piReview.dispositionOverriddenFail") : t("piReview.dispositionConfirmedFail"));
+                const initialReason = st.initialReason || (isInconclusiveVerdict(st.originalVerdict)
+                  ? t("piReview.initialInconclusive")
+                  : st.originalPassed === true ? t("piReview.initialPassWeak") : t("piReview.initialFail"));
+                const reviewAction = retryId
+                  ? `${t("piReview.actionRetry")}${retryMeta?.wallSec ? t("piReview.actionRetryDuration", { sec: retryMeta.wallSec.toFixed(1) }) : ""}${st.rootCause ? t("piReview.actionRetryCause", { cause: st.rootCause }) : ""}`
+                  : outcome === "inconclusive"
+                    ? (st.rootCause ? t("piReview.actionInconclusiveBlocked", { cause: st.rootCause }) : t("piReview.actionInconclusive"))
+                    : outcome === "pass"
+                      ? (st.disposition === "confirm_pass" || st.originalPassed === true ? t("piReview.actionMaintainPass") : t("piReview.actionOverturnPass"))
+                      : (st.rootCause ? t("piReview.actionFailCause", { cause: st.rootCause }) : t("piReview.actionFail"));
+                const finalReason = st.reason || (outcome === "inconclusive" ? t("piReview.finalInconclusive") : outcome === "pass" ? t("piReview.finalPass") : t("piReview.finalFail"));
                 const steps: [string, string][] = [
-                  ["初次判定：", st.initialReason || (isInconclusiveVerdict(st.originalVerdict) ? "初审无法判定（环境或前置条件阻塞）" : st.originalPassed === true ? "初审通过（弱证据待复核）" : "初审未通过")],
-                  ["Pi 复核动作：", retryId
-                    ? `判定为偶发执行问题并定向补跑${retryMeta?.wallSec ? `（${retryMeta.wallSec.toFixed(1)}s）` : ""}${st.rootCause ? `：${st.rootCause}` : ""}`
-                    : outcome === "inconclusive"
-                      ? (st.rootCause ? `核对截图与日志，因环境/前置条件阻塞无法判定：${st.rootCause}` : "核对截图与日志，确认当前条件下无法判定（不计入通过）")
-                      : outcome === "pass"
-                        ? (st.disposition === "confirm_pass" || st.originalPassed === true ? "核对阶段关键帧与日志，确认结论有效并维持通过" : "核对阶段关键帧与日志，确认初审误判并改判通过")
-                        : (st.rootCause ? `核对截图与日志，确认根因：${st.rootCause}` : "核对截图与日志，确认失败")],
+                  [t("piReview.stepInitial"), initialReason],
+                  [t("piReview.stepAction"), reviewAction],
                   ...(!isDuplicateSingleConclusion
-                    ? [["最终结论：", st.reason || (outcome === "inconclusive" ? "无法判定" : outcome === "pass" ? "通过" : "未通过")] as [string, string]]
+                    ? [[t("piReview.stepFinal"), finalReason] as [string, string]]
                     : []),
                 ];
                 return (
                   <div key={st.stageIndex} className={cx("review-row", outcome === "inconclusive" ? "is-inconclusive" : outcome === "fail" && "is-diff")}>
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-semibold text-chat-secondary tabular">阶段 {st.stageIndex}</span>
+                      <span className="text-[11px] font-semibold text-chat-secondary tabular">{t("piReview.stageLabel", { stage: st.stageIndex })}</span>
                       <span className={`review-verdict is-${outcome}`}>{disp}</span>
                       {retryId && (onSelectRetryVideo && (retryMeta?.videoURLString || st.retryVideoURLString) ? (
-                        <button type="button" className="review-retry-jump-btn" onClick={() => onSelectRetryVideo(retryId)} title="切换到本阶段补跑录屏">切到补跑录屏</button>
-                      ) : <span className="text-[10.5px] text-chat-tertiary">报告内支持切换初次/补跑录屏</span>)}
+                        <button type="button" className="review-retry-jump-btn" onClick={() => onSelectRetryVideo(retryId)} title={t("piReview.switchToRetry")}>{t("piReview.switchToRetryShort")}</button>
+                      ) : <span className="text-[10.5px] text-chat-tertiary">{t("piReview.retrySwitchHint")}</span>)}
                     </div>
                     <div className="flex flex-col gap-[5px] mt-1.5">
                       {steps.map(([k, v], i) => (

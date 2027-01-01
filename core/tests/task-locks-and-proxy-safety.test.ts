@@ -12,7 +12,14 @@ import { resolveCorePaths, startCoreServer } from "../src/extension.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
 import { SpawnSupervisor } from "../src/plugins/spawn-supervisor.ts";
 import { registerChromeDevToolsProxy } from "../src/server/chrome-devtools-proxy.ts";
-import { registerChatTaskRoutes, toTaskSnapshot } from "../src/server/routes-chat-tasks.ts";
+import {
+  createTaskStore,
+  pruneTaskStore,
+  registerChatTaskRoutes,
+  toTaskSnapshot,
+  type ManagedTaskRecord,
+  type TaskStore,
+} from "../src/server/routes-chat-tasks.ts";
 import {
   applyRunRefToTaskRecord,
   collectRunRefsFromProjection,
@@ -497,6 +504,59 @@ test("task snapshots backfill Pi runId/runIds from runCard events and projection
   assert.deepEqual(snap.runIds, ["run-1", "run-2"]);
   assert.equal(snap.reportPath, "/runs/run-2/report.html");
   assert.equal(snap.videoPath, null);
+});
+
+test("TaskStore bounds terminal tasks and prunes orphaned needs_input records past TTL", () => {
+  const rec = (taskId: string, startedAtMs: number, patch: Partial<ManagedTaskRecord> = {}): ManagedTaskRecord => ({
+    taskId,
+    pluginId: parsePluginId("chrome-cdp"),
+    deviceId: parseDeviceId("dev-1"),
+    sessionId: "sess-task",
+    prompt: "p",
+    interactionMode: "non_interactive",
+    startedAt: new Date(startedAtMs).toISOString(),
+    abortController: new AbortController(),
+    status: "completed",
+    outcome: "pass",
+    hasWriteAction: false,
+    pendingQuestion: null,
+    assistantText: null,
+    error: null,
+    errorCode: null,
+    reportPath: null,
+    videoPath: null,
+    isTerminal: true,
+    ...patch,
+  });
+  const store = createTaskStore(2, 60_000, 50);
+  store.completed.set("t1", rec("t1", 1_000, { finishedAtMs: 1_000 }));
+  store.completed.set("t2", rec("t2", 2_000, { finishedAtMs: 2_000 }));
+  store.completed.set("t3", rec("t3", 3_000, { finishedAtMs: 3_000 }));
+  pruneTaskStore(store, 10_000);
+  assert.equal(store.completed.size, 2);
+  assert.equal(store.completed.has("t1"), false);
+  assert.equal(store.completed.has("t3"), true);
+
+  const overfull = {
+    running: new Map(),
+    completed: new Map(),
+    maxTerminalTasks: 2,
+    needsInputTtlMs: 50,
+  } as unknown as TaskStore;
+  overfull.completed.set("old", rec("old", 1_000, { finishedAtMs: 1_000 }));
+  overfull.completed.set("new", rec("new", 3_000, { finishedAtMs: 3_000 }));
+  overfull.completed.set("mid", rec("mid", 2_000, { finishedAtMs: 2_000 }));
+  pruneTaskStore(overfull, 10_000);
+  assert.deepEqual([...overfull.completed.keys()].sort(), ["mid", "new"]);
+
+  const orphanStore = createTaskStore(10, 60_000, 50);
+  orphanStore.completed.set("wait-old", rec("wait-old", 1_000, { status: "needs_input", isTerminal: false }));
+  orphanStore.completed.set("wait-new", rec("wait-new", 10_000, { status: "needs_input", isTerminal: false }));
+  orphanStore.running.set("run-old", rec("run-old", 1_000, { status: "needs_input", isTerminal: false }));
+  pruneTaskStore(orphanStore, 10_020);
+  assert.equal(orphanStore.completed.has("wait-old"), false);
+  assert.equal(orphanStore.completed.has("wait-new"), true);
+  assert.equal(orphanStore.running.has("run-old"), false);
 });
 
 test("recordSkydiveReview kills subprocess immediately when childRegistry.register throws", async () => {

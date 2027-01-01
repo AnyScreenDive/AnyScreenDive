@@ -1,4 +1,5 @@
 import type { SwiftChatState, SwiftRunCard, SwiftToolCallItem } from "../chat/types.ts";
+import { localizeLiveRunProgressLine } from "../chat/lib/runCardFormatters.ts";
 
 export interface DerivedDiveHUDState {
   readonly isActive: boolean;
@@ -193,7 +194,12 @@ export function deriveDiveHUDState(
       true,
     );
   }
-  const raw = clampText(chatHint?.harnessStatus, 48);
+  const rawHarnessStatus =
+    typeof chatHint?.harnessStatus === "string" &&
+    /^Run\s+[A-Za-z]+\s*·\s*\d+\/\d+\s+stage/i.test(chatHint.harnessStatus.trim())
+      ? localizeLiveRunProgressLine(chatHint.harnessStatus.trim())
+      : chatHint?.harnessStatus;
+  const raw = clampText(rawHarnessStatus, 48);
   if (raw) {
     const sep = raw.indexOf(" · ");
     return sep > 0 ? mk(clampText(raw.slice(0, sep), 28) ?? phase, clampText(raw.slice(sep + 3), 36)) : mk(clampText(raw, 28) ?? phase, null);

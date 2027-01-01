@@ -81,19 +81,72 @@ export interface ManagedTaskRecord {
   runId?: string | null;
   runIds?: string[];
   isTerminal: boolean;
+  finishedAtMs?: number;
   done?: Promise<void>;
 }
 
 export interface TaskStore {
   readonly running: Map<string, ManagedTaskRecord>;
   readonly completed: LRUCache<string, ManagedTaskRecord>;
+  readonly maxTerminalTasks?: number;
+  readonly needsInputTtlMs?: number;
 }
 
-export function createTaskStore(maxCompleted = 500, ttlMs = 24 * 60 * 60 * 1000): TaskStore {
+const DEFAULT_MAX_TERMINAL_TASKS = 200;
+const DEFAULT_TASK_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_NEEDS_INPUT_TTL_MS = 30 * 60 * 1000;
+
+export function createTaskStore(
+  maxCompleted = DEFAULT_MAX_TERMINAL_TASKS,
+  ttlMs = DEFAULT_TASK_TTL_MS,
+  needsInputTtlMs = DEFAULT_NEEDS_INPUT_TTL_MS,
+): TaskStore {
+  const maxTerminalTasks = Math.max(1, Math.floor(maxCompleted));
   return {
     running: new Map<string, ManagedTaskRecord>(),
-    completed: new LRUCache<string, ManagedTaskRecord>({ max: maxCompleted, ttl: ttlMs }),
+    completed: new LRUCache<string, ManagedTaskRecord>({
+      max: maxTerminalTasks,
+      ttl: Math.max(1, ttlMs),
+      allowStale: false,
+      ttlAutopurge: true,
+    }),
+    maxTerminalTasks,
+    needsInputTtlMs: Math.max(1, needsInputTtlMs),
   };
+}
+
+function taskAgeAnchorMs(rec: ManagedTaskRecord): number {
+  return rec.finishedAtMs ?? (Date.parse(rec.startedAt) || 0);
+}
+
+export function pruneTaskStore(store: TaskStore, nowMs = Date.now()): void {
+  const needsInputTtlMs = store.needsInputTtlMs ?? DEFAULT_NEEDS_INPUT_TTL_MS;
+  const maxTerminalTasks = Math.max(1, store.maxTerminalTasks ?? DEFAULT_MAX_TERMINAL_TASKS);
+  store.completed.purgeStale?.();
+  for (const [taskId, rec] of [...store.running.entries()]) {
+    if (rec.isTerminal) {
+      store.running.delete(taskId);
+      store.completed.set(taskId, rec);
+    } else if (rec.status === "needs_input" && nowMs - taskAgeAnchorMs(rec) >= needsInputTtlMs) {
+      rec.abortController.abort();
+      store.running.delete(taskId);
+    }
+  }
+  const terminal: Array<{ taskId: string; finishedAtMs: number }> = [];
+  for (const [taskId, rec] of [...store.completed.entries()]) {
+    const anchor = taskAgeAnchorMs(rec);
+    if (!rec.isTerminal && rec.status === "needs_input" && nowMs - anchor >= needsInputTtlMs) {
+      store.completed.delete(taskId);
+      continue;
+    }
+    if (rec.isTerminal) terminal.push({ taskId, finishedAtMs: anchor });
+  }
+  if (terminal.length > maxTerminalTasks) {
+    terminal.sort((a, b) => a.finishedAtMs - b.finishedAtMs);
+    for (const { taskId } of terminal.slice(0, terminal.length - maxTerminalTasks)) {
+      store.completed.delete(taskId);
+    }
+  }
 }
 
 function getTaskRecord(store: TaskStore, taskId: string): ManagedTaskRecord | undefined {
@@ -490,6 +543,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
   });
 
   app.get("/api/v1/tasks", (c) => {
+    pruneTaskStore(deps.tasks);
     const pluginId = c.req.query("pluginId")?.trim();
     const deviceId = c.req.query("deviceId")?.trim();
     const taskId = c.req.query("taskId")?.trim();
@@ -734,7 +788,9 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             const proj = await readIndexedUiProjection(deps.paths.piSessionsDir, sessionId).catch(() => null);
             for (const ref of collectRunRefsFromProjection(proj)) applyRunRefToTaskRecord(rec, ref);
             deps.tasks.running.delete(taskId);
+            rec.finishedAtMs = Date.now();
             deps.tasks.completed.set(taskId, rec);
+            pruneTaskStore(deps.tasks);
             publishUpdate();
           }
         })();
@@ -854,7 +910,9 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         clearTaskTimeout();
         if (activeDeviceTurns.get(deviceKey) === sessionId) activeDeviceTurns.delete(deviceKey);
         deps.tasks.running.delete(taskId);
+        rec.finishedAtMs = Date.now();
         deps.tasks.completed.set(taskId, rec);
+        pruneTaskStore(deps.tasks);
         void releaseTurnLease?.();
         publishUpdate();
       }

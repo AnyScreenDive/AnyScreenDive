@@ -29,7 +29,7 @@ import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfil
 import { registerPluginProfileRoutes } from "./routes-plugin-profiles.ts";
 import { extractSetupHostAndPort } from "./setup-page.ts";
 import { HostEventsDetector } from "./host-events.ts";
-import { createTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
+import { createTaskStore, pruneTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
 import { registerDeviceRoutes } from "./routes-devices.ts";
 import { registerSystemRoutes, type CoreLogEntry } from "./routes-system.ts";
 import { collectBusyDeviceKeys } from "./task-control-events.ts";
@@ -86,6 +86,7 @@ export class CoreRuntime implements AsyncDisposable {
   private logWriteIdx = 0;
   private logCount = 0;
   private nextLogId = 1;
+  private taskSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: CoreRuntimeOptions) {
     this.opts = opts;
@@ -660,6 +661,8 @@ export class CoreRuntime implements AsyncDisposable {
 
   async startBackgroundServices(): Promise<void> {
     await this.refreshAllowedRemoteHosts();
+    this.taskSweepTimer = setInterval(() => pruneTaskStore(this.tasks), 60_000);
+    this.taskSweepTimer.unref?.();
     await this.childRegistry.init();
     this.hostEvents.start();
     // Reconcile orphans from dead Core owners asynchronously without blocking listen/startup.
@@ -696,6 +699,10 @@ export class CoreRuntime implements AsyncDisposable {
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
+    if (this.taskSweepTimer) {
+      clearInterval(this.taskSweepTimer);
+      this.taskSweepTimer = null;
+    }
     this.unsubscribeSettings?.();
     this.unsubscribeSettings = null;
     this.unsubscribeHostEvents?.();

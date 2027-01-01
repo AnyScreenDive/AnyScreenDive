@@ -961,6 +961,23 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         }
         this.inlineSkillDir = null;
       }
+      this.projectionMessages.length = 0;
+      this.pendingRunCards.clear();
+      this.pendingAskUserResolvers.clear();
+      this.attemptedWriteToolSet.clear();
+      this.queuedTurnRejecters.clear();
+      this.activeTurnState = createActiveTurnState();
+      this.activeTurnFixtures = null;
+      this.activeSessionFetchFlush = null;
+      this.activeAbort = null;
+      this.activeTurnId = null;
+      this.activeDeadlineMs = null;
+      this.lastRunId = undefined;
+      this.lastUserPrompt = "";
+      this.runtime = null;
+      this.activeLlmSig = "";
+      this.hydratePromise = null;
+      this.removeAllListeners();
     })();
     return this.disposePromise;
   }
