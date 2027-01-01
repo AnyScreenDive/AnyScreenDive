@@ -183,6 +183,54 @@ def test_ext_runtime_uses_upstream_memory_messages_api(tmp_path: object) -> None
     assert sum(1 for m in msgs if m["role"] == "system") == 1
 
 
+def test_ext_runtime_serialized_replacement_and_stop_with_upstream_lock(tmp_path: object) -> None:
+    from pathlib import Path
+
+    from skydive_agent.config import AppConfig, ContextConfig
+    from skydive_agent.types import ScreenFrame
+
+    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
+
+    class _BlockingLLM:
+        cfg = None
+        last_usage: dict[str, object] = {}
+        last_ttft_ms: float | None = 1.0
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream_fast_action(self, messages: list[dict[str, object]]):
+            del messages
+            self.calls += 1
+            if self.calls == 1:
+                yield "noop\n"
+                await asyncio.Event().wait()
+            yield 'done "ok"\n'
+
+        async def aclose(self) -> None:
+            return None
+
+    cfg = AppConfig(context=ContextConfig(runs_dir=str(Path(str(tmp_path)) / "runs")))
+    cfg.agent.auto_capture_screen = False
+    cfg.agent.post_action_settle_ms = 0
+    llm = _BlockingLLM()
+    rt = ExtSkyDiveRuntime(
+        cfg, llm=llm, frame_provider=lambda seq: ScreenFrame(b"\xff\xd8\xff\xd9", 10, 10, seq=seq)
+    )
+
+    async def _exercise() -> None:
+        await rt.submit_text("first", source="test", wait=False)
+        await asyncio.sleep(0.05)
+        assert rt._active_task is not None and not rt._active_task.done()
+        res = await rt.submit_text("second", source="test", wait=True)
+        assert res["status"] == "completed"
+        assert llm.calls == 2
+        await rt.stop_current(reason="user_stop")
+        assert rt.is_idle
+
+    asyncio.run(_exercise())
+
+
 def test_remote_toolkit_prompt_desktop_scroll_escape_and_target_url_binding() -> None:
     from skydive_ext.devices._dispatch import dispatch_mobile_action
     from skydive_ext.devices.protocol import DeviceCapabilities

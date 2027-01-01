@@ -13,6 +13,13 @@ from skydive_agent.types import ActionCommand
 from .credentials import mask_secret_args
 
 _ORIG_PARSE_ACTION_LINE = _upstream_parser.parse_action_line
+_UPSTREAM_CLEAN_LINE = getattr(_upstream_parser, "_clean_line", None)
+_UPSTREAM_STRIP_COMMENT = getattr(_upstream_parser, "_strip_inline_comment", None)
+_UPSTREAM_PARSE_WAIT_MS = getattr(_upstream_parser, "_parse_wait_ms", None)
+_DSML_START_RE = getattr(_upstream_parser, "_DSML_START_RE", None)
+_DSML_END_RE = getattr(_upstream_parser, "_DSML_END_RE", None)
+_DSML_CALLS_RE = getattr(_upstream_parser, "_DSML_CALLS_RE", None)
+_DSML_BLOCK_TO_LINE = getattr(_upstream_parser, "_dsml_block_to_line", None)
 _POINTER_2PT_VERBS = frozenset({"move", "click", "double_click", "right_click", "mouse_down", "mouse_up"})
 _SWIPE_DIRECTIONS: dict[str, tuple[float, float, float, float]] = {
     "up": (0.50, 0.72, 0.50, 0.28), "down": (0.50, 0.28, 0.50, 0.72),
@@ -36,8 +43,33 @@ DEFAULT_WAIT_FALLBACK_MS = 600
 def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
     try:
         return max(lo, min(hi, int(round(float(val)))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _clean_action_line(raw_line: str) -> str:
+    if callable(_UPSTREAM_CLEAN_LINE):
+        return _UPSTREAM_CLEAN_LINE(raw_line)
+    return _PREFIX_RE.sub("", raw_line.strip().translate(_QUOTE_TRANS)).strip().rstrip("`").strip()
+
+
+def _strip_inline_comment(body: str) -> str:
+    if callable(_UPSTREAM_STRIP_COMMENT):
+        return _UPSTREAM_STRIP_COMMENT(body)
+    return body
+
+
+def _parse_wait_ms_value(raw: str) -> int:
+    if callable(_UPSTREAM_PARSE_WAIT_MS):
+        return _UPSTREAM_PARSE_WAIT_MS(raw)
+    s = raw.strip().strip("(),[]").lower()
+    scale = 1.0
+    if s.endswith("ms"):
+        s = s[:-2].strip()
+    elif s.endswith("s"):
+        s = s[:-1].strip()
+        scale = 1000.0
+    return max(0, min(10_000, int(round(float(s) * scale))))
 
 
 def resolve_url_placeholder(raw_url: str, global_urls: dict[str, str] | None = None) -> str | None:
@@ -111,7 +143,11 @@ def _salvage_function_tag(line: str, max_wait_ms: int | None) -> ActionCommand |
     fn, attrs = m.group(1).strip().lower(), _parse_kv_or_json_params(m.group(2) or "")
     if fn == "wait":
         raw_ms = attrs.get("ms") or attrs.get("duration") or attrs.get("duration_ms") or DEFAULT_WAIT_FALLBACK_MS
-        return _wait_cmd(_clamp_int(raw_ms, 0, 10_000, DEFAULT_WAIT_FALLBACK_MS), line, max_wait_ms)
+        try:
+            ms_val = _parse_wait_ms_value(str(raw_ms))
+        except (TypeError, ValueError, OverflowError):
+            ms_val = DEFAULT_WAIT_FALLBACK_MS
+        return _wait_cmd(ms_val, line, max_wait_ms)
     if fn in ("click", "long_press") and "x" in attrs and "y" in attrs:
         with contextlib.suppress(ValueError):
             x, y = _parse_num_xy(str(attrs["x"]), str(attrs["y"]))
@@ -134,13 +170,19 @@ def _try_parse_mobile_verb(
 
     parts = line.split(None, 1)
     verb, tail = parts[0].lower(), (parts[1].strip() if len(parts) == 2 else "")
+    if verb not in ("press", "hotkey"):
+        tail = _strip_inline_comment(tail).strip()
 
     if verb == "clear_text":
         return ActionCommand(verb="clear_text", args={"count": _clamp_int(tail.split()[0] if tail else None, 1, 64, DEFAULT_CLEAR_TEXT_COUNT)}, raw=line)
     if verb == "relaunch":
         return ActionCommand(verb="relaunch", args={"package": tail.strip('"').strip("'").strip() or target_package}, raw=line)
     if verb == "wait" and tail:
-        return _wait_cmd(_clamp_int(tail.split()[0], 0, 10_000, DEFAULT_WAIT_FALLBACK_MS), line, max_wait_ms)
+        try:
+            ms_val = _parse_wait_ms_value(tail.split()[0].strip('"').strip("'"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return _wait_cmd(ms_val, line, max_wait_ms)
     if verb in ("unreachable", "fail"):
         return ActionCommand(verb=verb, args={"text": tail.strip('"').strip("'").strip() or verb}, raw=line)
     if verb == "open_url":
@@ -158,7 +200,7 @@ def _try_parse_mobile_verb(
         return ActionCommand(verb="app_tool", args={"name": tool_name, "params": params, "masked_params": masked}, raw=f"app_tool {tool_name}" + (f" {masked_tail}" if masked_tail else ""))
 
     toks = _normalize_coord_tokens(tail) if tail else []
-    with contextlib.suppress(ValueError):
+    with contextlib.suppress(ValueError, OverflowError):
         if verb == "long_press" and len(toks) >= 2:
             x, y = _parse_num_xy(toks[0], toks[1])
             return ActionCommand(verb="long_press", args={"x": x, "y": y, "duration_ms": _clamp_int(toks[2] if len(toks) >= 3 else None, 250, 3000, DEFAULT_LONG_PRESS_MS)}, raw=line)
@@ -173,7 +215,15 @@ def _try_parse_mobile_verb(
                 return ActionCommand(verb="swipe", args={"x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": _clamp_int(toks[4] if len(toks) >= 5 else None, 100, 1500, DEFAULT_SWIPE_DURATION_MS), "normalized": False}, raw=line)
         if verb in _POINTER_2PT_VERBS and len(toks) >= 2:
             x, y = _parse_num_xy(toks[0], toks[1])
-            extra = {"button": toks[2].lower()} if (verb == "click" and len(toks) >= 3 and toks[2].lower() in ("left", "right", "middle")) else {}
+            extra: dict[str, Any] = {}
+            if verb == "click" and len(toks) >= 3:
+                for tok in toks[2:]:
+                    btn = tok.lower()
+                    if btn.startswith("button="):
+                        btn = btn.split("=", 1)[1].strip()
+                    if btn in ("left", "right", "middle"):
+                        extra = {"button": btn}
+                        break
             return ActionCommand(verb=verb, args={"x": x, "y": y, **extra}, raw=line)
         if verb == "drag" and len(toks) >= 4:
             x1, y1 = _parse_num_xy(toks[0], toks[1])
@@ -190,7 +240,7 @@ def parse_mobile_action_line(
 ) -> ActionCommand | None:
     from skydive_ext.extensions import get_active_extension
 
-    line = _PREFIX_RE.sub("", raw_line.strip().translate(_QUOTE_TRANS)).strip().rstrip("`").strip()
+    line = _clean_action_line(raw_line)
     if not line or line.startswith(("#", "```")):
         return None
     ph = get_active_extension().action_parser_hook
@@ -208,18 +258,58 @@ class MobileLineActionParser:
     def __init__(self, *, target_package: str = "", global_urls: dict[str, str] | None = None, max_wait_ms: int | None = None) -> None:
         self._buf = ""
         self._kw = {"target_package": target_package, "global_urls": global_urls, "max_wait_ms": max_wait_ms}
+        self._dsml_verb: str | None = None
+        self._dsml_body: list[str] = []
+
+    def _consume_line(self, line: str) -> list[ActionCommand]:
+        s = line.strip()
+        dsml_ready = all(x is not None for x in (_DSML_START_RE, _DSML_END_RE, _DSML_CALLS_RE, _DSML_BLOCK_TO_LINE))
+        if not dsml_ready or (self._dsml_verb is None and not (_DSML_START_RE.match(s) or _DSML_CALLS_RE.match(s))):
+            cmd = parse_mobile_action_line(line, **self._kw)
+            return [cmd] if cmd is not None else []
+
+        if not s:
+            self._dsml_body.append(line)
+            return []
+        s = line
+        out: list[ActionCommand] = []
+        while s:
+            # A new invocation or wrapper invalidates any unfinished invocation.
+            if wrapper := _DSML_CALLS_RE.match(s.lstrip()):
+                self._dsml_verb = None
+                self._dsml_body.clear()
+                s = s.lstrip()[wrapper.end():].lstrip()
+                continue
+            if start := _DSML_START_RE.match(s.lstrip()):
+                self._dsml_verb = start[1]
+                self._dsml_body.clear()
+                s = s.lstrip()[start.end():].lstrip()
+            if self._dsml_verb is None:
+                break
+            end = _DSML_END_RE.search(s)
+            if not end:
+                self._dsml_body.append(s)
+                break
+            self._dsml_body.append(s[:end.start()])
+            synthesized = _DSML_BLOCK_TO_LINE(self._dsml_verb, "\n".join(self._dsml_body))
+            self._dsml_verb = None
+            self._dsml_body.clear()
+            if synthesized and (cmd := parse_mobile_action_line(synthesized, **self._kw)) is not None:
+                out.append(cmd)
+            s = s[end.end():].lstrip()
+        return out
 
     def feed(self, chunk: str) -> list[ActionCommand]:
         self._buf += chunk
         out: list[ActionCommand] = []
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
-            if (cmd := parse_mobile_action_line(line, **self._kw)) is not None:
-                out.append(cmd)
+            out.extend(self._consume_line(line))
         return out
 
     def flush(self) -> list[ActionCommand]:
-        if not self._buf.strip():
-            return []
-        buf, self._buf = self._buf, ""
-        return [cmd] if (cmd := parse_mobile_action_line(buf, **self._kw)) is not None else []
+        out = self._consume_line(self._buf) if self._buf.strip() else []
+        self._buf = ""
+        self._dsml_verb = None
+        self._dsml_body.clear()
+        return out

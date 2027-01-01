@@ -34,6 +34,7 @@ from skydive_ext.engine.structured_llm import (
     build_reasoning_payload_fields,
     build_repair_feedback,
     call_structured_json_with_repair,
+    token_limit_key,
 )
 from skydive_ext.report.run_loader import atomic_write_text
 from skydive_ext.report.unified_html_report import (
@@ -145,7 +146,7 @@ def test_reasoning_payload_across_five_model_families_and_ollama() -> None:
         provider="openai-compatible",
         attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
     )
-    assert "reasoning_effort" not in gpt4o and "thinking" not in gpt4o and gpt4o["max_tokens"] == 1024
+    assert "reasoning_effort" not in gpt4o and "thinking" not in gpt4o and gpt4o["max_completion_tokens"] == 1024
 
     o3_qwen = build_reasoning_payload_fields(
         base_url="https://api.openai.com/v1", model="o3-mini", dialect="qwen4",
@@ -209,6 +210,95 @@ def test_reasoning_payload_across_five_model_families_and_ollama() -> None:
     base, key, _ = resolve_llm_credentials(base_url="http://ollama.lan:11434", api_key="", provider="ollama", require_key=True)
     assert base == "http://ollama.lan:11434/v1" and key == ""
     assert build_llm_headers("https://api.anthropic.com", "k", provider="anthropic")["x-api-key"] == "k"
+
+
+def test_token_limit_key_matches_upstream_endpoint_policy() -> None:
+    official, proxy = "https://api.openai.com/v1", "https://proxy.example/api.openai.com/v1"
+    assert token_limit_key(official) == "max_completion_tokens"
+    assert token_limit_key(proxy) == "max_tokens"
+
+    proxy_o3 = build_reasoning_payload_fields(
+        base_url=proxy, model="o3-mini", dialect="", provider="openai-compatible",
+        attempt=0, initial_reasoning="low", initial_max_tokens=1024,
+    )
+    assert proxy_o3.get("max_tokens") == 6144 and "max_completion_tokens" not in proxy_o3
+
+    official_gpt4o = build_reasoning_payload_fields(
+        base_url=official, model="gpt-4o", dialect="", provider="openai-compatible",
+        attempt=0, initial_reasoning="none", initial_max_tokens=1024,
+    )
+    assert official_gpt4o.get("max_completion_tokens") == 1024 and "max_tokens" not in official_gpt4o
+
+    for base_url, model in ((official, "gpt-5"), (official, "gpt-4o"), (proxy, "gpt-5"), (proxy, "deepseek-chat")):
+        llm = ExtDualModeLLM(LLMConfig(base_url=base_url, api_key_value="k", model=model, dialect="deepseek"))
+        try:
+            key = llm._token_limit_key()
+            fast = llm.build_fast_action_payload([{"role": "user", "content": "hi"}])
+            reflect = llm.build_low_reflect_payload([{"role": "user", "content": "hi"}])
+            assert key == ("max_completion_tokens" if base_url == official else "max_tokens")
+            for payload in (fast, reflect):
+                assert key in payload
+                assert ("max_tokens" in payload) != ("max_completion_tokens" in payload)
+        finally:
+            asyncio.run(llm.aclose())
+
+
+def test_ext_llm_verify_reflection_and_prefill_never_send_dual_token_keys() -> None:
+    requests: list[dict[str, Any]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            requests.append({"path": self.path, "body": body})
+            if body.get("stream"):
+                raw = b'data: {"choices":[{"delta":{"content":"noop"}}]}\n\ndata: [DONE]\n\n'
+                ctype = "text/event-stream"
+            else:
+                content = '{"outcome":"completed","evidence":"visible","plan":""}'
+                raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+                ctype = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    try:
+        async def _exercise() -> None:
+            llm = ExtDualModeLLM(
+                LLMConfig(base_url=base, api_key_value="k", model="gpt-5", dialect="deepseek"),
+            )
+            try:
+                assert llm._endpoint() == llm._completions_endpoint() == f"{base}/chat/completions"
+                verified = await llm.verify_reflection([{"role": "user", "content": "check"}])
+                assert "completed" in verified.content
+                await llm.prefill_cache([{"role": "user", "content": "check"}])
+            finally:
+                await llm.aclose()
+
+        asyncio.run(_exercise())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert len(requests) == 3
+    assert all(req["path"] == "/v1/chat/completions" for req in requests)
+    assert requests[0]["body"].get("max_tokens") == 2048
+    for req in requests[1:]:
+        assert req["body"].get("max_tokens") == 1
+    for req in requests:
+        assert "max_completion_tokens" not in req["body"]
 
 
 def test_missing_ffmpeg_ring_close_and_report_security(tmp_path: Path) -> None:
@@ -293,7 +383,7 @@ def test_deepseek_fast_extras_gating_and_fast_action_wall_watchdog() -> None:
     asyncio.run(ds.aclose())
 
     gpt = ExtDualModeLLM(
-        LLMConfig(base_url="https://api.example.org/v1", api_key_value="k", model="gpt-5", dialect="deepseek")
+        LLMConfig(base_url="https://api.openai.com/v1", api_key_value="k", model="gpt-5", dialect="deepseek")
     )
     gp = gpt.build_fast_action_payload([{"role": "user", "content": "hi"}])
     assert "max_completion_tokens" in gp and "chat_template_kwargs" not in gp

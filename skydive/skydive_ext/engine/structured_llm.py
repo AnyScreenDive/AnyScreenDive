@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -183,6 +184,20 @@ def is_openai_reasoning_model(model: str | None) -> bool:
     return (model or "").strip().lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
 
+def token_limit_key(base_url: str | None) -> str:
+    """Match upstream ``UnifiedDualModeLLM._token_limit_key``.
+
+    Only the official ``api.openai.com`` host requires ``max_completion_tokens``;
+    OpenAI-compatible proxy endpoints keep ``max_tokens``.
+    """
+    try:
+        if urlparse((base_url or "").strip()).hostname == "api.openai.com":
+            return "max_completion_tokens"
+    except ValueError:
+        pass
+    return "max_tokens"
+
+
 def is_deepseek_model(model: str | None, dialect: str = "", *, provider: str = "", base_url: str = "") -> bool:
     """Return True only when genuinely targeting DeepSeek (never from default ``dialect='deepseek'`` alone)."""
     del dialect
@@ -229,23 +244,24 @@ def build_reasoning_payload_fields(
             budget = max(1024, min(4096, max_tokens // 2))
             return {"max_tokens": max(max_tokens, budget + 1024), "thinking": {"type": "enabled", "budget_tokens": budget}}
         return {"temperature": 0.0, "max_tokens": max_tokens}
+    limit_key = token_limit_key(base_url)
     if is_openai_reasoning_model(lower_m):
-        return {"max_completion_tokens": max(max_tokens, 6144), **({"reasoning_effort": effort_norm} if thinking_active else {})}
+        return {limit_key: max(max_tokens, 6144), **({"reasoning_effort": effort_norm} if thinking_active else {})}
     if stateful_kv or (dialect or "").strip().lower() == "qwen4":
-        fields = {"temperature": 0.0, "max_tokens": max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
+        fields = {"temperature": 0.0, limit_key: max_tokens, "chat_template_kwargs": {"enable_thinking": attempt > 0 or thinking_active}}
         if slot_id is not None:
             fields["id_slot"] = int(slot_id)
         return fields
     if is_deepseek_model(lower_m, dialect, provider=provider, base_url=base_url):
-        fields: dict[str, Any] = {"temperature": 0.0, "max_tokens": max_tokens}
+        fields: dict[str, Any] = {"temperature": 0.0, limit_key: max_tokens}
         if thinking_active:
             fields["reasoning_effort"] = effort_norm
             if enable_thinking_flag:
                 fields["thinking"] = {"type": "enabled"}
         return fields
     if lower_m.startswith("gemini"):
-        return {"temperature": 0.0, "max_tokens": max(max_tokens, 8192), **({"reasoning_effort": effort_norm} if thinking_active else {})}
-    return {"temperature": 0.0, "max_tokens": max_tokens}
+        return {"temperature": 0.0, limit_key: max(max_tokens, 8192), **({"reasoning_effort": effort_norm} if thinking_active else {})}
+    return {"temperature": 0.0, limit_key: max_tokens}
 
 
 async def run_structured_repair_loop[T](
@@ -490,7 +506,7 @@ __all__ = [
     "attempt_reasoning_config", "build_reasoning_payload_fields",
     "build_repair_feedback", "call_structured_json_with_repair", "call_structured_model",
     "extract_chat_completion_reply", "extract_json_object", "format_json_error", "format_pydantic_error",
-    "is_deepseek_model", "is_openai_reasoning_model",
+    "is_deepseek_model", "is_openai_reasoning_model", "token_limit_key",
     "is_transient_http_status", "is_transient_httpx_exc", "normalize_thinking_level",
     "post_chat_completion_with_retry", "recommended_max_tokens", "run_structured_repair_loop", "validate_pydantic_model",
 ]

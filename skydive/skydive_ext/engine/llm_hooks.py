@@ -299,6 +299,13 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         base = _cr.normalize_llm_base_url(sanitize_ascii_field(self.cfg.base_url), self.provider)
         return _anth.resolve_anthropic_messages_endpoint(base) if self._is_anthropic() else f"{base}/chat/completions"
 
+    def _endpoint(self) -> str:
+        return self._completions_endpoint()
+
+    async def verify_reflection(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        """One read-only verification compatible with upstream PostActionReflector recovery."""
+        return await self.reflect_low_thinking(messages, repair_attempt=0)
+
     async def detect_max_model_len(self) -> int | None:
         if isinstance(detected := await super().detect_max_model_len(), int) and detected > 0:
             return detected
@@ -328,12 +335,12 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
             return {
                 "model": self.cfg.model, "messages": messages, "stream": True,
                 "stream_options": {"include_usage": True},
-                "max_completion_tokens": max(int(self.profile.fast_max_tokens), 1024),
+                self._token_limit_key(): max(int(self.profile.fast_max_tokens), 1024),
             }
         extras = self._profile_extras("fast")
         return {
             "model": self.cfg.model, "messages": messages, "stream": True,
-            "stream_options": {"include_usage": True}, "max_tokens": self.profile.fast_max_tokens,
+            "stream_options": {"include_usage": True}, self._token_limit_key(): self.profile.fast_max_tokens,
             "temperature": self.profile.fast_temperature, **extras,
         }
 
@@ -371,10 +378,10 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
             if not (self._supports_template_kwargs() or self._is_deepseek_endpoint()):
                 payload.pop("chat_template_kwargs", None)
         elif _sllm.is_openai_reasoning_model(self.cfg.model):
-            payload["max_completion_tokens"] = max(int(self.profile.reflect_max_tokens), 2048)
+            payload[self._token_limit_key()] = max(int(self.profile.reflect_max_tokens), 2048)
         else:
             payload["temperature"] = self.profile.reflect_temperature
-            payload["max_tokens"] = self.profile.reflect_max_tokens
+            payload[self._token_limit_key()] = self.profile.reflect_max_tokens
             if extras := self._profile_extras("reflect"):
                 payload.update(extras)
         return payload
@@ -382,7 +389,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.last_usage, self.last_ttft_ms, self.last_error_code = {}, None, ""
         t0, endpoint, total_attempts, attempt = time.perf_counter(), self._completions_endpoint(), self._max_retries + 1, 0
-        deadline = t0 + float(self.wall_timeout_s)
+        deadline = time.monotonic() + float(self.wall_timeout_s)
         is_anth = self._is_anthropic()
         fallback_used = False
         while attempt < total_attempts:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 
 import pytest
@@ -106,9 +107,35 @@ def test_sanitize_no_proxy_normalizes_bare_ipv6_loopback() -> None:
     sanitize_no_proxy(env)
     assert env["NO_PROXY"] == "127.0.0.1,[::1],localhost"
     assert env["no_proxy"] == "[::1],example.org"
+    sanitize_no_proxy(env)
+    assert env["NO_PROXY"] == "127.0.0.1,[::1],localhost"
+    assert env["no_proxy"] == "[::1],example.org"
     assert is_loopback_url("http://127.0.0.1:19627") is True
     assert is_loopback_url("http://[::1]:19627") is True
     assert is_loopback_url("https://example.org") is False
+
+
+def test_no_proxy_interop_with_upstream_ensure_loopback_never_double_brackets(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skydive_agent.config import ensure_loopback_no_proxy
+
+    for initial in ("::1,example.org", "[::1],example.org", "[::1]:8080,example.org"):
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.setenv("NO_PROXY", initial)
+        ensure_loopback_no_proxy()
+        sanitize_no_proxy()
+        items = os.environ["NO_PROXY"].split(",")
+        assert "::1" not in items and "[::1]" in items
+        assert all("[[" not in item and "]]" not in item for item in items)
+        if "[::1]:8080" in initial:
+            assert "all://[::1]:8080" in items
+
+        monkeypatch.setenv("NO_PROXY", initial)
+        sanitize_no_proxy()
+        ensure_loopback_no_proxy()
+        sanitize_no_proxy()
+        items = os.environ["NO_PROXY"].split(",")
+        assert "::1" not in items and "[::1]" in items
+        assert all("[[" not in item and "]]" not in item for item in items)
 
 
 def test_stateful_kv_never_inferred_from_loopback_ip() -> None:
