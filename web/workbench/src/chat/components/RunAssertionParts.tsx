@@ -62,14 +62,15 @@ const STATUS_META = {
   inconclusive: { cls: "assert-badge is-inconclusive", get label() { return chatPick("Inconclusive", "无法判定"); } },
   fail: { cls: "assert-badge is-fail", get label() { return chatPick("Fail", "未通过"); } },
   pass: { cls: "assert-badge is-pass", get label() { return chatPick("Pass", "通过"); } },
-  skipped: { cls: "assert-badge is-skip", get label() { return chatPick("Skipped", "已跳过"); } },
+  skipped: { cls: "assert-badge is-skip", get label() { return chatPick("Replanned", "已重规划"); } },
   unexecuted: { cls: "assert-badge is-skip", get label() { return chatPick("Not run", "未执行"); } },
   exempt: { cls: "assert-badge is-skip", get label() { return chatPick("Exempt", "免审"); } },
+  unverified: { cls: "assert-badge is-unverified", get label() { return chatPick("Not audited", "未审计"); } },
 } as const;
 
 export const assertStatusMeta = (stage: SwiftStageItem) => STATUS_META[resolveStageVerdict(stage)];
 
-export type EvidenceDotTone = "pass" | "fail" | "inconclusive" | "neutral";
+export type EvidenceDotTone = "pass" | "fail" | "inconclusive" | "unverified" | "neutral";
 
 export interface EvidenceRowProps {
   rowKey: string;
@@ -203,8 +204,14 @@ export function buildAssertionEntries(params: {
     const verdict = resolveStageVerdict(st);
     const isNonExecutable = verdict === "unexecuted" || verdict === "skipped";
     const statusTone: EvidenceDotTone =
-      verdict === "pass" ? "pass" : verdict === "fail" ? "fail" : verdict === "inconclusive" ? "inconclusive" : "neutral";
+      verdict === "pass" ? "pass"
+        : verdict === "fail" ? "fail"
+          : verdict === "inconclusive" ? "inconclusive"
+            : verdict === "unverified" ? "unverified"
+              : "neutral";
     const meta = assertStatusMeta(st);
+    const observed = st.auditObserved?.trim() ?? "";
+    const auditReason = st.auditReason?.trim() ?? "";
     const diff = Boolean(rev && !rev.agrees);
     const diffLbl = diff && rev
       ? (isInconclusiveVerdict(rev.verdict) ? chatPick("Inconclusive", "无法判定") : rev.reviewedPassed ? chatPick("Pass", "通过") : chatPick("Fail", "未通过"))
@@ -215,7 +222,8 @@ export function buildAssertionEntries(params: {
         segmentIndex={st.segmentIndex} segmentLabel={st.segmentLabel} bodyText={st.assertText?.trim() || st.act}
         badgeCls={meta.cls} badgeLabel={meta.label} statusTone={statusTone} isNonExecutable={isNonExecutable}
         isFailed={verdict === "fail"} isInconclusive={verdict === "inconclusive"}
-        reasonText={st.auditReason?.trim() || fb || ""} reviewDiffLabel={diffLbl} reviewReason={diff ? rev?.reason : null}
+        observed={observed && observed !== auditReason ? observed : null}
+        reasonText={auditReason || fb || ""} reviewDiffLabel={diffLbl} reviewReason={diff ? rev?.reason : null}
         isActive={activeRowKey === rowKey} canSeek={canSeek}
         targetSec={isNonExecutable ? null : resolveStageTargetSec(st, src)}
         frameUrl={isNonExecutable ? null : (st.frameURLString ?? null)}
@@ -331,6 +339,7 @@ export function RunAssertionListPanel(props: {
     passedCount: number;
     failedCount: number;
     inconclusiveCount: number;
+    unverifiedCount: number;
     skippedCount: number;
     exemptCount: number;
   };
@@ -377,7 +386,7 @@ export function RunAssertionListPanel(props: {
   }
 
   const noExplicitChips =
-    !isZeroStageCrash && !assertStages.length && !counts.skippedCount && !counts.failedCount && !counts.inconclusiveCount;
+    !isZeroStageCrash && !assertStages.length && !counts.skippedCount && !counts.failedCount && !counts.inconclusiveCount && !counts.unverifiedCount;
 
   return (
     <div className="assert-panel min-w-0 flex flex-col gap-[9px] bg-chat-surface border border-chat-border rounded-[11px] px-3 py-[11px]">
@@ -393,6 +402,7 @@ export function RunAssertionListPanel(props: {
           <div className="flex gap-[5px] flex-wrap">
             {counts.passedCount > 0 && <span className="assert-chip is-pass tabular">{chatPick(`Pass ${counts.passedCount}`, `通过 ${counts.passedCount}`)}</span>}
             {counts.inconclusiveCount > 0 && <span className="assert-chip is-inconclusive tabular">{chatPick(`Inconclusive ${counts.inconclusiveCount}`, `无法判定 ${counts.inconclusiveCount}`)}</span>}
+            {counts.unverifiedCount > 0 && <span className="assert-chip is-unverified tabular">{chatPick(`Not audited ${counts.unverifiedCount}`, `未审计 ${counts.unverifiedCount}`)}</span>}
             {counts.failedCount > 0 && <span className="assert-chip is-fail tabular">{chatPick(`Fail ${counts.failedCount}`, `未通过 ${counts.failedCount}`)}</span>}
             {counts.skippedCount > 0 && <span className="assert-chip is-skip tabular">{chatPick(`Not run ${counts.skippedCount}`, `未执行 ${counts.skippedCount}`)}</span>}
             {counts.exemptCount > 0 && <span className="assert-chip is-skip tabular">{chatPick(`Exempt ${counts.exemptCount}`, `免审 ${counts.exemptCount}`)}</span>}

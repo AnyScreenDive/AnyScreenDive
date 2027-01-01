@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { scoreTaskRun } from "../sdk/scorer.mjs";
 import {
   webarenaShoppingAdminSuite,
+  verifyConcurrentAdminSessions,
   CURATED_OFFICIAL_IDS,
   EXCLUDED_BROKEN_IDS,
   EXCLUDED_CROSS_SITE_IDS,
@@ -18,6 +19,7 @@ import {
 } from "../suites/webarena-shopping-admin/index.mjs";
 import { CURATED_E2E_MECHANICS_CASES as WEB_CASES } from "../suites/webarena-shopping-admin/presets.mjs";
 import { appsimSuite, messagePresentInData, readDeviceJsonFile } from "../suites/appsim/index.mjs";
+import { findPython } from "../suites/appsim/apk-manager.mjs";
 import {
   APPSIM_APPS,
   APPSIM_APP_ORDER,
@@ -526,6 +528,205 @@ test("web checkEnvironment emits WA_DB_RESET_CMD warning when unset", async (t) 
   assert.equal(check.warning, true);
   assert.ok(check.detail.includes("WA_DB_RESET_CMD"));
   assert.ok(result.warnings.some((warning) => warning.includes("WA_DB_RESET_CMD")));
+});
+
+test("appsim state tasks still run official verifier when CLI timed out (cliSuccess=false)", async (t) => {
+  const dir = await makeTempDir(t, "asd-fake-appsim-");
+  const src = path.join(dir, "src");
+  await fsp.mkdir(path.join(src, "appsim", "tasks"), { recursive: true });
+  await fsp.writeFile(path.join(src, "appsim", "__init__.py"), "", "utf8");
+  await fsp.writeFile(path.join(src, "appsim", "tasks", "__init__.py"), "", "utf8");
+  const stateMarker = path.join(dir, "state-called.txt");
+  const answerMarker = path.join(dir, "answer-called.txt");
+  await fsp.writeFile(
+    path.join(src, "appsim", "tasks", "jd.py"),
+    [
+      "from types import SimpleNamespace",
+      "",
+      `STATE_MARKER = ${JSON.stringify(stateMarker)}`,
+      `ANSWER_MARKER = ${JSON.stringify(answerMarker)}`,
+      "",
+      "def _verify_state(device_id=None, result=None, backup_dir=None):",
+      "    with open(STATE_MARKER, 'w', encoding='utf-8') as fh:",
+      "        fh.write(f\"{device_id}|{result.get('success')}|{result.get('timedOut')}\")",
+      "    return True",
+      "",
+      "def _verify_answer(device_id=None, result=None, backup_dir=None):",
+      "    message = str((result or {}).get('final_message') or '')",
+      "    with open(ANSWER_MARKER, 'w', encoding='utf-8') as fh:",
+      "        fh.write(message)",
+      "    return bool(message)",
+      "",
+      "JD_TASKS = SimpleNamespace(",
+      "    package_name='com.example.jd_sim',",
+      "    task_items=[",
+      "        SimpleNamespace(",
+      "            instruction='state task', verify_func=_verify_state, human_steps=1,",
+      "            evaluation_type='state', answer_schema=None, numeric_reasoning_categories=[],",
+      "        ),",
+      "        SimpleNamespace(",
+      "            instruction='answer task', verify_func=_verify_answer, human_steps=1,",
+      "            evaluation_type='answer', answer_schema=None, numeric_reasoning_categories=[],",
+      "        ),",
+      "    ],",
+      ")",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const py = await findPython();
+  assert.ok(py.bin && py.ok, "Python 3.12+ is required to run the AppSim verify bridge");
+  const previousDir = process.env.ASD_APPSIM_DIR;
+  process.env.ASD_APPSIM_DIR = dir;
+  t.after(() => {
+    if (previousDir === undefined) delete process.env.ASD_APPSIM_DIR;
+    else process.env.ASD_APPSIM_DIR = previousDir;
+  });
+  const timedOutExec = {
+    exitCode: 1,
+    outcome: "fail",
+    timedOut: true,
+    error: "Timed out waiting 312s for task task-jd15 (last status=running).",
+    assistantText: "",
+  };
+  const stateTask = { id: "APP-JD-1", meta: { kind: "official", app: "jd", taskIndex: 1 } };
+  const stateResult = await appsimSuite.verifyTask(stateTask, timedOutExec, { deviceId: "dev-1" }, {});
+  assert.equal(stateResult.passed, true);
+  assert.equal(stateResult.metricValue, 1);
+  assert.equal(stateResult.subMetrics.cliSuccess, false);
+  assert.equal(stateResult.subMetrics.timedOut, true);
+  assert.match(stateResult.reason, /official verifier returned True/);
+  assert.equal(await fsp.readFile(stateMarker, "utf8"), "dev-1|False|True");
+
+  const answerTask = { id: "APP-JD-2", meta: { kind: "official", app: "jd", taskIndex: 2 } };
+  const answerMissing = await appsimSuite.verifyTask(answerTask, timedOutExec, { deviceId: "dev-1" }, {});
+  assert.equal(answerMissing.passed, false);
+  assert.equal(answerMissing.metricValue, 0);
+  assert.equal(answerMissing.reason, "cli execution reported success=false");
+  assert.equal(answerMissing.subMetrics.cliSuccess, false);
+  assert.equal(answerMissing.subMetrics.timedOut, true);
+  await assert.rejects(fsp.readFile(answerMarker, "utf8"), /ENOENT/);
+
+  const answerWithMessage = await appsimSuite.verifyTask(
+    answerTask,
+    { ...timedOutExec, assistantText: "42" },
+    { deviceId: "dev-1" },
+    {},
+  );
+  assert.equal(answerWithMessage.passed, true);
+  assert.equal(answerWithMessage.subMetrics.cliSuccess, false);
+  assert.equal(await fsp.readFile(answerMarker, "utf8"), "42");
+});
+
+test("web prepareTask prewarms an isolated admin session and clears stale cookies", async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/admin" && req.headers["x-m2-admin-auto-login"] === "admin:admin1234") {
+      res.writeHead(302, {
+        "set-cookie": "admin=fresh-session-cookie; Path=/admin; HttpOnly; SameSite=Lax",
+        location: "/admin/admin/dashboard/",
+      });
+      res.end();
+      return;
+    }
+    if (req.url === "/admin/admin/dashboard/" && req.headers.cookie === "admin=fresh-session-cookie") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<title>Dashboard</title>");
+      return;
+    }
+    res.writeHead(403, { "content-type": "text/html" });
+    res.end("forbidden");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = server.address().port;
+  const previousAdmin = process.env.WA_SHOPPING_ADMIN_URL;
+  const previousReset = process.env.WA_DB_RESET_CMD;
+  process.env.WA_SHOPPING_ADMIN_URL = `http://127.0.0.1:${port}/admin`;
+  process.env.WA_DB_RESET_CMD = "true";
+  t.after(() => {
+    if (previousAdmin === undefined) delete process.env.WA_SHOPPING_ADMIN_URL;
+    else process.env.WA_SHOPPING_ADMIN_URL = previousAdmin;
+    if (previousReset === undefined) delete process.env.WA_DB_RESET_CMD;
+    else process.env.WA_DB_RESET_CMD = previousReset;
+  });
+  const task = webCaseTask("WA-E2E-05");
+  const calls = [];
+  const prep = await webarenaShoppingAdminSuite.prepareTask(task, {
+    target: { pluginId: "chrome-cdp", deviceId: "dev-1" },
+    coreUrl: "http://127.0.0.1:1",
+    dataDir: await makeTempDir(t, "asd-web-prewarm-"),
+    token: "test-token",
+    callDeviceTool: async (_toolkitId, toolName, args) => {
+      calls.push({ toolName, args });
+      if (toolName === "navigate") return { ok: true, data: { url: args.url } };
+      if (toolName === "set_cookies") return { ok: true, data: { applied: args.cookies.length, cleared: args.clear } };
+      return { ok: true };
+    },
+  });
+  try {
+    assert.equal(prep.state.sessionPrewarm.ok, true);
+    const navIndex = calls.findIndex((call) => call.toolName === "navigate" && call.args.url === "about:blank");
+    const setCookiesIndex = calls.findIndex((call) => call.toolName === "set_cookies");
+    assert.ok(navIndex >= 0, "prepareTask must reset the active tab to about:blank");
+    assert.ok(setCookiesIndex > navIndex, "about:blank reset must precede cookie injection");
+    const setCookies = calls[setCookiesIndex];
+    assert.equal(setCookies.args.clear, true);
+    assert.equal(setCookies.args.cookies.length, 1);
+    assert.equal(setCookies.args.cookies[0].name, "admin");
+    assert.equal(setCookies.args.cookies[0].value, "fresh-session-cookie");
+    assert.equal(setCookies.args.cookies[0].path, "/admin");
+    const headers = calls.find((call) => call.toolName === "set_headers");
+    assert.equal(headers.args.headers["X-M2-Admin-Auto-Login"], "admin:admin1234");
+  } finally {
+    await prep.cleanup();
+  }
+});
+
+test("web admin session isolation probe detects 5-way survival and termination", async (t) => {
+  let counter = 0;
+  const active = new Set();
+  let terminateOthersOnLogin = false;
+  const server = http.createServer((req, res) => {
+    const cookie = (req.headers.cookie || "").match(/admin=([^;]+)/)?.[1] || "";
+    if (req.url === "/admin") {
+      const id = `s${++counter}`;
+      if (terminateOthersOnLogin) active.clear();
+      active.add(id);
+      res.writeHead(302, {
+        "set-cookie": `admin=${id}; Path=/admin; HttpOnly; SameSite=Lax`,
+        location: "/admin/admin/dashboard/",
+      });
+      res.end();
+      return;
+    }
+    if (req.url === "/admin/admin/dashboard/") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        active.has(cookie)
+          ? "<title>Dashboard</title>"
+          : "Your current session is terminated by another user of this account.",
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const adminUrl = `http://127.0.0.1:${server.address().port}/admin`;
+  const concurrent = await verifyConcurrentAdminSessions(adminUrl, { count: 5 });
+  assert.equal(concurrent.ok, true);
+  assert.equal(concurrent.sessions.length, 5);
+  terminateOthersOnLogin = true;
+  const terminated = await verifyConcurrentAdminSessions(adminUrl, { count: 3 });
+  assert.equal(terminated.ok, false);
+  assert.match(terminated.reason, /terminated/);
 });
 
 test("appsim readDeviceJsonFile treats exit-0 No such file as absent and parses JSON", async (t) => {

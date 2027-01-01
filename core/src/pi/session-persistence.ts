@@ -22,6 +22,7 @@ import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { getSharedGlobalSessionIndex, resolveSessionLocation } from "./global-session-index.ts";
 import type { AskUserRequest } from "./pure-ask-user.ts";
+import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
 
 const MEDIA_PREFIX = "chat-media";
 const PROJ_SUFFIX = ".ui.json";
@@ -126,6 +127,35 @@ export function stripInlineMediaFromMessages(
       ...(aguiSurfaces ? { aguiSurfaces } : {}),
     };
   });
+}
+
+/** Normalizes persisted message run cards (terminal flag + run-relative frame URLs) for all replay entry points. */
+export function normalizePersistedRunCards(
+  messages: readonly PersistedChatMessage[],
+): PersistedChatMessage[] {
+  let any = false;
+  const out = messages.map((message) => {
+    let changed = false;
+    let runCard = message.runCard;
+    if (runCard) {
+      runCard = normalizeRunCardAssetUrls(runCard);
+      changed = true;
+    }
+    let toolCalls = message.toolCalls;
+    if (Array.isArray(message.toolCalls)) {
+      let toolsChanged = false;
+      toolCalls = message.toolCalls.map((tool) => {
+        if (!tool.runCard) return tool;
+        toolsChanged = true;
+        return { ...tool, runCard: normalizeRunCardAssetUrls(tool.runCard) };
+      });
+      if (toolsChanged) changed = true;
+    }
+    if (!changed) return message;
+    any = true;
+    return { ...message, ...(runCard !== undefined ? { runCard } : {}), ...(toolCalls ? { toolCalls } : {}) };
+  });
+  return any ? out : [...messages];
 }
 
 export interface PiSessionUIProjection {
@@ -243,7 +273,9 @@ export async function readUiProjection(
     const raw = await readFile(targetPath, "utf8");
     const rec = asRec(JSON.parse(raw));
     if (!rec || rec.sessionId !== sessionId) return null;
-    return rec as unknown as PiSessionUIProjection;
+    const proj = rec as unknown as PiSessionUIProjection;
+    if (Array.isArray(proj.messages)) proj.messages = normalizePersistedRunCards(proj.messages);
+    return proj;
   } catch {
     return null;
   }

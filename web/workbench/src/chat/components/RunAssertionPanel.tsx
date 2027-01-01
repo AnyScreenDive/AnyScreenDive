@@ -9,7 +9,7 @@ import {
 } from "../lib/videoSourceResolver";
 import { useHostTransport } from "../transport";
 import {
-  resolveStageVerdict, summarizeRunAssertionCounts, type SwiftRunCard,
+  isStageSuperseded, resolveStageVerdict, summarizeRunAssertionCounts, type SwiftRunCard,
 } from "../types";
 import {
   assertStatusMeta, buildAssertionEntries, initPlayerState, RunAssertionListPanel,
@@ -272,7 +272,7 @@ function useRunVideoPlayer(
     patch({ isBuffering: false });
     if (el.readyState >= 2 && el.currentTime < 0.04 && !userPlayRef.current) {
       const firstSettledSec = (card.stages ?? [])
-        .filter((s) => !s.isSuperseded && s.execDone)
+        .filter((s) => !isStageSuperseded(s) && s.execDone)
         .map((s) => s.ckptTimeSec ?? s.tEndSec ?? s.tStartSec)
         .find((t): t is number => typeof t === "number" && Number.isFinite(t) && t >= 0.5);
       const maxSeek = Math.max(el.duration - 0.5, 0.08);

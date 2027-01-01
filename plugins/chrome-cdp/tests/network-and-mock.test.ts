@@ -342,4 +342,101 @@ describe("chrome-cdp startup ordering", async () => {
     assert.equal(receivedHeader, "yes");
     assert.deepEqual(hits, ["/header-check"]);
   });
+
+  it("hardens reload against stale urls, exposes forward history, and bounds page text controls/select options", { skip: !hasBrowser, timeout: 35_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const hits: string[] = [];
+    const longLines = Array.from({ length: 400 }, (_, i) => `Row ${String(i).padStart(4, "0")}: ${"abcdefghij".repeat(4)}`).join("\n");
+    const optionHtml = Array.from({ length: 30 }, (_, i) =>
+      `<option value="opt-${i}"${i === 7 ? " selected" : ""}>${i === 1 ? `VeryLongOptionName${"Z".repeat(80)}` : `Option ${i}`}</option>`).join("");
+    const manyInputs = Array.from({ length: 60 }, (_, i) => `<input name="field_${i}" value="v${i}">`).join("");
+    const baseUrl = await listen(cleanup, http.createServer((req, res) => {
+      hits.push(req.url ?? "");
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      if (req.url === "/two") {
+        res.end("<!doctype html><html><body><h1>Two</h1></body></html>");
+        return;
+      }
+      res.end(`<!doctype html><html><head><title>Budget Fixture</title></head><body>
+        <label for="status">Status</label>
+        <select id="status" name="status">${optionHtml}</select>
+        <select id="multi" name="multi" multiple>
+          <option value="m1" selected>Multi One</option><option value="m2" selected>Multi Two</option>
+        </select>
+        ${manyInputs}
+        <pre id="long">${longLines}</pre>
+      </body></html>`);
+    }));
+    const plugin = await setupPlugin(cleanup, "asd-chrome-v4w2-");
+    const device = await plugin.createDevice!({ name: "V4W2 fixture", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
+    const nav = await tool("navigate", { url: `${baseUrl}/one` });
+    assert.ok(nav.ok && nav.data?.committed, nav.error ?? nav.summary);
+
+    const oneHits = () => hits.filter((h) => h === "/one").length;
+    const beforeReload = oneHits();
+    const reload = await tool("navigate", { url: "about:blank", reload: true });
+    assert.equal(reload.ok, true, reload.error ?? reload.summary);
+    assert.equal(reload.data?.url, `${baseUrl}/one`);
+    assert.ok(oneHits() > beforeReload);
+    const emptyReload = await tool("navigate", { url: "", reload: true });
+    assert.equal(emptyReload.ok, true, emptyReload.error ?? emptyReload.summary);
+    assert.equal(emptyReload.data?.url, `${baseUrl}/one`);
+
+    const nav2 = await tool("navigate", { url: `${baseUrl}/two` });
+    assert.ok(nav2.ok && nav2.data?.committed, nav2.error ?? nav2.summary);
+    assert.equal((await tool("back")).data?.currentUrl, `${baseUrl}/one`);
+    assert.equal((await tool("forward")).data?.currentUrl, `${baseUrl}/two`);
+    assert.equal((await tool("back")).data?.currentUrl, `${baseUrl}/one`);
+    await plugin.sendInput(device.id, [{ type: "system_key", key: "forward" } as never]);
+    let forwardedUrl = "";
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      const diag = await tool("page_diagnostics");
+      forwardedUrl = String(diag.data?.url ?? "");
+      if (forwardedUrl === `${baseUrl}/two`) break;
+    }
+    assert.equal(forwardedUrl, `${baseUrl}/two`);
+    assert.equal((await tool("back")).data?.currentUrl, `${baseUrl}/one`);
+    assert.equal((await tool("history_forward")).data?.currentUrl, `${baseUrl}/two`);
+
+    const navBack = await tool("navigate", { url: `${baseUrl}/one` });
+    assert.ok(navBack.ok && navBack.data?.committed, navBack.error ?? navBack.summary);
+    type ControlFact = { tag: string; id?: string; value?: string; selectedText?: string; options?: Array<{ text: string; value?: string; selected?: boolean }>; optionsTruncated?: boolean };
+    const page = await tool("get_page_text", { offset: 0, maxChars: 16000 });
+    assert.equal(page.ok, true, page.error ?? page.summary);
+    const data = page.data as { text: string; nextOffset: number; controls?: ControlFact[]; controlsTruncated?: boolean };
+    assert.ok(data.text.length > 1000);
+    assert.ok(JSON.stringify(data).length <= 16000, `serialized get_page_text must fit maxChars, got ${JSON.stringify(data).length}`);
+    assert.ok(data.controls && data.controls.length <= 40);
+    assert.equal(data.controlsTruncated, true);
+    const status = data.controls?.find((c) => c.id === "status");
+    assert.equal(status?.tag, "select");
+    assert.equal(status?.value, "opt-7");
+    assert.equal(status?.selectedText, "Option 7");
+    assert.equal(status?.options?.length, 25);
+    assert.equal(status?.optionsTruncated, true);
+    assert.equal(status?.options?.[1]?.text.length, 60);
+    assert.equal(status?.options?.[7]?.selected, true);
+    const multi = data.controls?.find((c) => c.id === "multi");
+    assert.equal(multi?.selectedText, "Multi One, Multi Two");
+    assert.deepEqual(multi?.options?.filter((o) => o.selected).map((o) => o.text), ["Multi One", "Multi Two"]);
+
+    const nextPage = await tool("get_page_text", { offset: data.nextOffset, maxChars: 16000 });
+    assert.equal(nextPage.ok, true, nextPage.error ?? nextPage.summary);
+    assert.equal((nextPage.data as { controls?: unknown }).controls, undefined);
+    const forcedControls = await tool("get_page_text", { offset: data.nextOffset, maxChars: 4000, includeControls: true });
+    assert.ok(Array.isArray((forcedControls.data as { controls?: unknown }).controls));
+    assert.ok(JSON.stringify(forcedControls.data).length <= 4000);
+    const omittedControls = await tool("get_page_text", { offset: 0, maxChars: 4000, includeControls: false });
+    assert.equal((omittedControls.data as { controls?: unknown }).controls, undefined);
+    assert.equal((omittedControls.data as { text: string }).text.length, 4000);
+
+    const located = await tool("locate_elements", { tag: "select" });
+    assert.equal(located.ok, true, located.error ?? located.summary);
+    const elements = (located.data?.elements as Array<{ tag: string; value?: string; selectedText?: string }> | undefined) ?? [];
+    const statusEl = elements.find((el) => el.tag === "select" && el.selectedText === "Option 7");
+    assert.ok(statusEl, `Expected select with selectedText/value, got ${JSON.stringify(elements)}`);
+    assert.equal(statusEl?.value, "opt-7");
+  });
 });

@@ -170,6 +170,7 @@ export const en = {
     openDevTools: "Open DevTools",
     devToolsUnavailable: "Start the browser stream first to open DevTools",
     urlPlaceholder: "Enter URL…",
+    addressBar: "Address bar",
     restoreSplit: "Restore split view",
     maximizeCanvas: "Maximize canvas",
     browserNewTabTitle: "Open a URL to begin",
@@ -270,6 +271,8 @@ export const en = {
     historyAllPlatforms: "All platforms",
     historyOfflineDevice: "Device offline",
     historyLoadFailed: "Failed to load sessions",
+    historyLoadMore: "Load more",
+    historyShowing: "Showing {{count}} of {{total}} sessions",
   },
   reports: {
     title: "Reports",

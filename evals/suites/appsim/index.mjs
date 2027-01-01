@@ -412,11 +412,21 @@ async function prepareTask(task, ctx) {
   }
   return { state };
 }
+function isTimeoutExecResult(execResult) {
+  if (!execResult || typeof execResult !== "object") return false;
+  if (execResult.timedOut === true) return true;
+  const outcome = String(execResult.outcome ?? execResult.status ?? "").toLowerCase();
+  if (outcome === "timeout" || outcome === "timed_out" || outcome === "timedout") return true;
+  if (Array.isArray(execResult.turns) && execResult.turns.some((turn) => turn?.timedOut === true)) return true;
+  const sources = [execResult.error, execResult.stdoutJson?.error, execResult.stdoutJson?.task?.error];
+  return sources.some((value) => typeof value === "string" && /timed out waiting|task timed out|cli timed out|timeout after/i.test(value));
+}
 async function runBridgeVerify({ deviceId, app, taskIndex, finalMessage, execResult, signal, backupDir }) {
   const success = execResult?.outcome === "error" ? false : execResult?.exitCode === undefined ? true : execResult.exitCode === 0;
+  const timedOut = isTimeoutExecResult(execResult);
   return callBridge(
     "verify",
-    { deviceId, app, taskIndex, result: { success, final_message: finalMessage }, ...(backupDir ? { backupDir } : {}) },
+    { deviceId, app, taskIndex, result: { success, final_message: finalMessage, timedOut }, ...(backupDir ? { backupDir } : {}) },
     { signal, timeoutMs: 180000 },
   );
 }

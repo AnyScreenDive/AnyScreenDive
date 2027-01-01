@@ -8,12 +8,17 @@ from typing import Any, Literal
 RunOutcome = Literal["pass", "fail", "inconclusive"]
 StageOutcomeClass = Literal["pass", "fail", "inconclusive", "skipped"]
 VerificationState = Literal["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"]
-FailureKind = Literal["assertion_failed", "execution_error", "timeout", "interrupted"]
+FailureKind = Literal[
+    "assertion_failed", "execution_error", "timeout", "interrupted", "max_steps", "wall_budget_exceeded",
+]
+FAILURE_KINDS = frozenset({
+    "assertion_failed", "execution_error", "timeout", "interrupted", "max_steps", "wall_budget_exceeded",
+})
 
 INCONCLUSIVE_TOKENS = frozenset({"impossible", "inconclusive", "confirm_inconclusive"})
 PASS_DISPOSITIONS = frozenset({"confirm_pass", "override_pass", "retry_passed"})
 FAIL_DISPOSITIONS = frozenset({"confirm_fail", "retry_failed"})
-INCONCLUSIVE_DISPOSITIONS = frozenset({"confirm_inconclusive"})
+INCONCLUSIVE_DISPOSITIONS = frozenset({"confirm_inconclusive", "retry_inconclusive"})
 VALID_PI_VERDICTS = PASS_DISPOSITIONS | FAIL_DISPOSITIONS | INCONCLUSIVE_DISPOSITIONS
 _TRUE_STRS = frozenset({"true", "yes", "1"})
 
@@ -69,7 +74,7 @@ def resolve_pi_stage_disposition(
 ) -> tuple[bool, str, Literal["pass", "fail", "inconclusive"]]:
     ed, eo = _low(raw_stage.get("disposition") or raw_stage.get("verdict")), _low(raw_stage.get("final_outcome") or raw_stage.get("outcome"))
     if ed in INCONCLUSIVE_DISPOSITIONS or eo in ("impossible", "inconclusive"):
-        return False, "confirm_inconclusive", "inconclusive"
+        return False, (ed if ed in INCONCLUSIVE_DISPOSITIONS else "confirm_inconclusive"), "inconclusive"
     if ed in PASS_DISPOSITIONS:
         return True, ed, "pass"
     if ed in FAIL_DISPOSITIONS:
@@ -285,7 +290,7 @@ def resolve_failure_kind(
     *, outcome: Any, fatal_error: Any = "", interrupted: bool = False,
     stages: Sequence[Mapping[str, Any]] | None = None,
 ) -> FailureKind | None:
-    """Classify objective failure kind without conflating assertion failure and execution error."""
+    """Classify objective failure kind without conflating assertion failure, step cap, and execution errors."""
     if interrupted:
         return "interrupted"
     out = _low(outcome)
@@ -293,18 +298,39 @@ def resolve_failure_kind(
         return None
     fatal = str(fatal_error or "").strip()
     low_fatal = fatal.lower()
-    statuses = [_low(st.get("status")) for st in (stages or ()) if isinstance(st, Mapping)]
+    stage_rows = [st for st in (stages or ()) if isinstance(st, Mapping)]
+    statuses = [_low(st.get("status")) for st in stage_rows]
+    stage_errors = [_low(st.get("error")) for st in stage_rows]
+    audits = [st.get("audit") for st in stage_rows]
+    audited_fail = any(
+        isinstance(a, Mapping) and (_low(a.get("verdict")) in ("fail", "impossible", "inconclusive") or a.get("ok") is False)
+        for a in audits
+    )
+    audit_timeout = any(
+        isinstance(a, Mapping) and (
+            (isinstance(a.get("meta"), Mapping) and a["meta"].get("audit_timeout") is True)
+            or "wall-budget timeout" in _low(a.get("why"))
+        )
+        for a in audits
+    )
+    if (
+        "interrupted" in statuses
+        or any(tok in low_fatal for tok in ("parent_stdin_eof", "parent_eof", "interrupted"))
+        or any(tok in err for err in stage_errors for tok in ("parent_stdin_eof", "parent_eof", "interrupted"))
+    ):
+        return "interrupted"
+    if "wall_budget_exceeded" in low_fatal or any("wall_budget_exceeded" in err for err in stage_errors) or audit_timeout:
+        return "wall_budget_exceeded"
     if any(tok in low_fatal for tok in ("timeout", "wall_budget", "timed out", "deadline")) or "timeout" in statuses:
         return "timeout"
     if fatal or "error" in statuses:
         return "execution_error"
     if out == "inconclusive":
         return None
-    audits = [st.get("audit") if isinstance(st, Mapping) else None for st in (stages or ())]
-    audited_fail = any(
-        isinstance(a, Mapping) and (_low(a.get("verdict")) in ("fail", "impossible", "inconclusive") or a.get("ok") is False)
-        for a in audits
-    )
-    if audited_fail or any(s in ("fail", "max_steps", "impossible", "inconclusive") for s in statuses):
+    if audited_fail:
+        return "assertion_failed"
+    if "max_steps" in statuses:
+        return "max_steps"
+    if any(s in ("fail", "impossible", "inconclusive") for s in statuses):
         return "assertion_failed"
     return None

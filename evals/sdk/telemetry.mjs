@@ -14,6 +14,7 @@ import {
   resolveSessionJsonlPath,
   toNum,
 } from "./run-telemetry.mjs";
+import { sanitizeModelName } from "./pricing.mjs";
 
 function extractRawContentText(content) {
   if (typeof content === "string") return content;
@@ -27,6 +28,16 @@ function extractRawContentText(content) {
 }
 
 function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
+  let model = null;
+  for (const entry of entries) {
+    if (model) break;
+    if (entry?.type === "model_change") {
+      model = sanitizeModelName(entry.modelId ?? entry.model);
+    } else if (entry?.type === "message") {
+      const msg = asRecord(entry.message);
+      model = sanitizeModelName(msg?.model);
+    }
+  }
   const toolResults = new Map();
   for (const entry of entries) {
     if (entry?.type !== "message") continue;
@@ -67,7 +78,7 @@ function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
     messages.push({ role: "assistant", tokenUsage: asRecord(msg.usage) ?? null, toolCalls });
   }
   if (messages.length === 0) return null;
-  return { sessionId: sessionId ?? null, jsonlPath: jsonlPath ?? null, messages, rawJsonlFallback: true };
+  return { sessionId: sessionId ?? null, jsonlPath: jsonlPath ?? null, model, messages, rawJsonlFallback: true };
 }
 
 async function readUiSessionFallback(dataDir, sessionId) {
@@ -125,6 +136,20 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     }
   }
   const messages = Array.isArray(session?.messages) ? session.messages.filter((msg) => msg && typeof msg === "object") : [];
+  const sessionModelCandidates = [
+    session?.modelId,
+    session?.model,
+    session?.providerModel,
+    ...messages.flatMap((msg) => [msg.model, asRecord(msg.tokenUsage)?.model]),
+  ];
+  let sessionModel = null;
+  for (const candidate of sessionModelCandidates) {
+    const clean = sanitizeModelName(candidate);
+    if (clean) {
+      sessionModel = clean;
+      break;
+    }
+  }
 
   let piInputTokens = 0;
   let piOutputTokens = 0;
@@ -226,6 +251,12 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
   const passedStages = runResults.reduce((sum, result) => sum + result.passedStages, 0);
   const totalStages = runResults.reduce((sum, result) => sum + result.totalStages, 0);
   const skydiveTokens = runResults.reduce((sum, result) => sum + result.skydiveTokens, 0);
+  const skydiveInputTokens = runResults.reduce((sum, result) => sum + (result.skydiveInputTokens ?? 0), 0);
+  const skydiveCacheReadTokens = runResults.reduce((sum, result) => sum + (result.skydiveCacheReadTokens ?? 0), 0);
+  const skydiveOutputTokens = runResults.reduce((sum, result) => sum + (result.skydiveOutputTokens ?? 0), 0);
+  const skydiveTokenUsageEstimated = runResults.some((result) => result.skydiveTokenUsageEstimated === true);
+  const skydiveModel = primary?.model ?? runResults.find((result) => result.model)?.model ?? null;
+  const model = sessionModel ?? skydiveModel;
   const tickDurationsMs = runResults.flatMap((result) => result.tickDurationsMs);
   const nonDelayedStepLatenciesMs = runResults.flatMap((result) => result.nonDelayedStepLatenciesMs);
   const navigationStepLatenciesMs = runResults.flatMap((result) => result.navigationStepLatenciesMs ?? []);
@@ -262,10 +293,15 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     runs: runResults.map((result) => ({
       runId: result.runId,
       runDir: result.runDir,
+      model: result.model ?? null,
       totalSteps: result.totalSteps,
       passedStages: result.passedStages,
       totalStages: result.totalStages,
       skydiveTokens: result.skydiveTokens,
+      skydiveInputTokens: result.skydiveInputTokens ?? 0,
+      skydiveCacheReadTokens: result.skydiveCacheReadTokens ?? 0,
+      skydiveOutputTokens: result.skydiveOutputTokens ?? 0,
+      skydiveTokenUsageEstimated: Boolean(result.skydiveTokenUsageEstimated),
       hasValidFrames: result.hasValidFrames,
       validFrameCount: result.validFrameCount,
       interrupted: Boolean(result.interrupted),
@@ -278,6 +314,9 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     sessionId: session?.sessionId ?? resolvedSessionId,
     sessionAvailable: Boolean(session),
     sessionSource: effectiveSource,
+    model,
+    piModel: sessionModel,
+    skydiveModel,
     telemetryAvailable,
     telemetryError,
     sessionError: providedSessionError,
@@ -299,6 +338,10 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     passedStages,
     totalStages,
     skydiveTokens,
+    skydiveInputTokens,
+    skydiveCacheReadTokens,
+    skydiveOutputTokens,
+    skydiveTokenUsageEstimated,
     tickDurationsMs,
     nonDelayedStepLatenciesMs,
     navigationStepLatenciesMs,

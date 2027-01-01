@@ -1,11 +1,22 @@
 import {
   mapArr, num, omitNull, reuseByKey, reuseEqualSubtree, str, val,
 } from "./structuralShare.ts";
+import { normalizeRunCardAssetUrls } from "./runCardAssets.ts";
 import type {
   SwiftCrossStageLedgerEntry, SwiftRoiCropItem, SwiftRunCard, SwiftStageItem,
 } from "../types.ts";
 
 type StageWithSnake = SwiftStageItem & { roi_crops?: unknown };
+
+const DEFAULT_STATUS_LABELS: Readonly<Record<string, string>> = {
+  compiling: "Planning",
+  running: "Running",
+  passed: "Passed",
+  failed: "Failed",
+  inconclusive: "Inconclusive",
+  stopped: "Stopped",
+  interrupted: "Interrupted",
+};
 
 export function normalizeRoiCrops(
   raw: unknown,
@@ -79,16 +90,14 @@ export function normalizeRunCard(
   const hasStageCrops = Array.isArray(o.stages) && o.stages.some((s) =>
     Boolean((s as StageWithSnake)?.roiCrops ?? (s as StageWithSnake)?.roi_crops),
   );
-  const needsTerminal = typeof o.isTerminal !== "boolean" || o.is_terminal !== undefined;
-  if (!needsTerminal && rawCrops === undefined && rawLedger === undefined && !hasStageCrops) {
-    return reuseEqualSubtree(raw, prev);
-  }
   const status = typeof o.status === "string" ? o.status.trim().toLowerCase() : "";
   const isTerminal = typeof o.isTerminal === "boolean"
     ? o.isTerminal
     : typeof o.is_terminal === "boolean"
       ? o.is_terminal
       : status !== "running" && status !== "compiling";
+  const rawStatusLabel = str(o.statusLabel);
+  const statusLabel = rawStatusLabel ?? DEFAULT_STATUS_LABELS[status] ?? (status || null);
   const stages = hasStageCrops && Array.isArray(o.stages)
     ? reuseByKey(o.stages.map((st) => {
         const r = st as StageWithSnake;
@@ -102,6 +111,8 @@ export function normalizeRunCard(
   const extra = omitNull({
     roiCrops: normalizeRoiCrops(rawCrops, prev?.roiCrops),
     crossStageLedger: normalizeCrossStageLedger(rawLedger, prev?.crossStageLedger),
+    ...(statusLabel ? { statusLabel } : {}),
   });
-  return reuseEqualSubtree({ ...rest, isTerminal, stages, ...extra } as SwiftRunCard, prev);
+  const base = { ...rest, isTerminal, stages, ...extra } as SwiftRunCard;
+  return reuseEqualSubtree(normalizeRunCardAssetUrls(base), prev);
 }

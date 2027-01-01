@@ -220,31 +220,55 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
     const finalReflection = asStr(
       rec.final_reflection ?? rec.finalReflection ?? rec.final_note ?? rec.finalNote,
     );
-    const stage: StageItem & { finalReflection?: string | null } = {
+    const supersededByReplan = finiteInt(rec.superseded_by_replan ?? rec.supersededByReplan);
+    const auditNeedsReview =
+      typeof rec.auditNeedsReview === "boolean"
+        ? rec.auditNeedsReview
+        : typeof rec.needs_review === "boolean"
+          ? rec.needs_review
+          : typeof auditMeta.needs_review === "boolean"
+            ? auditMeta.needs_review
+            : null;
+    const auditReviewReason =
+      asStr(rec.auditReviewReason ?? rec.review_reason ?? auditMeta.review_reason ?? auditMeta.reviewReason) ?? null;
+    const segmentIndex = finiteInt(rec.segment_index ?? rec.segmentIndex);
+    const segmentLabel = asStr(rec.segment_label ?? rec.segmentLabel) ?? null;
+    const evidenceFrame = asStr(rec.evidenceFrame ?? rec.evidence_frame) ?? frameRelativePath ?? framePaths.at(-1) ?? null;
+    const stage: StageItem = {
       index: idx,
       mode: asStr(rec.mode) || "s1",
       act: asStr(rec.goal ?? rec.stage_name ?? rec.act ?? rec.action) || `Stage ${idx}`,
       assertText: asStr(rec.assert_spec ?? rec.assertText ?? rec.assert) || null,
       execDone: true,
       stageStatus: stageStatus || null,
-      isSuperseded: stageStatus === "skipped" || rec.isSuperseded === true || rec.superseded === true,
+      isSuperseded:
+        stageStatus === "skipped" ||
+        rec.isSuperseded === true ||
+        rec.superseded === true ||
+        supersededByReplan !== null,
+      supersededByReplan,
       auditPassed,
       auditVerdict,
       auditTier: audit?.tier !== undefined && audit?.tier !== null ? String(audit.tier) : null,
       auditReason: asStr(audit?.why ?? rec.auditReason) || asStr(rec.error) || null,
       auditObserved,
+      auditNeedsReview,
+      auditReviewReason,
       verificationState,
       frameRelativePath,
+      evidenceFrame,
       framePaths,
       subActions: Array.isArray(rec.sub_actions)
         ? rec.sub_actions.map((s) => asStr(s)).filter((s): s is string => Boolean(s))
         : [],
       keyPoints: parseSummaryKeyPoints(audit?.key_points_checked ?? rec.key_points_checked, idx, runDir),
       roiCrops: parseRoiCrops(audit?.roi_crops ?? rec.roi_crops, runDir),
+      segmentIndex,
+      segmentLabel,
       tStartSec: finiteNum(rec.video_start_ms) !== null ? finiteNum(rec.video_start_ms)! / 1000 : null,
       ckptTimeSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
       tEndSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
-      ...(finalReflection ? { finalReflection } : {}),
+      finalReflection: finalReflection ?? null,
     };
     return [stage];
   });

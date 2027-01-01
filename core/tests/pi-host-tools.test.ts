@@ -113,14 +113,14 @@ test("run_skydive_case summary returns bounded observed evidence, frame map, ver
   const stage = stages[0]!;
   assert.equal(stage.verificationState, "audited_fail");
   assert.ok(String(stage.observed).includes("实际显示首页"));
-  assert.equal(stage.evidenceFrame, "frames/ckpt_S01_settled.jpg");
-  assert.deepEqual(stage.frames, { F1: "frames/ckpt_S01_settled.jpg" });
+  assert.equal(stage.evidenceFrame, "/tmp/run-evidence/frames/ckpt_S01_settled.jpg");
+  assert.deepEqual(stage.frames, { F1: "/tmp/run-evidence/frames/ckpt_S01_settled.jpg" });
   const assertions = stage.assertions as Array<Record<string, unknown>>;
   assert.equal(assertions[0]?.observed, "实际显示首页");
-  assert.equal(assertions[0]?.framePath, "frames/ckpt_S01_settled.jpg");
+  assert.equal(assertions[0]?.framePath, "/tmp/run-evidence/frames/ckpt_S01_settled.jpg");
 
   const ledger = parsed.ledger as Array<Record<string, unknown>>;
-  assert.equal(ledger[0]?.framePath, "frames/ckpt_S01_settled.jpg");
+  assert.equal(ledger[0]?.framePath, "/tmp/run-evidence/frames/ckpt_S01_settled.jpg");
   assert.equal(ledger[0]?.source, "model");
   assert.equal(ledger[0]?.verified, false);
 
@@ -209,7 +209,7 @@ test("run_skydive_case preserves superseded audit evidence, drops pending placeh
   const superseded = stages.find((stage) => stage.stageIndex === 1)!;
   assert.equal(superseded.superseded, true);
   assert.equal(superseded.outcome, "fail");
-  assert.equal(superseded.evidenceFrame, "frames/ckpt_S01_settled.jpg");
+  assert.equal(superseded.evidenceFrame, "/tmp/run-replan/frames/ckpt_S01_settled.jpg");
   assert.equal((superseded.assertions as Array<Record<string, unknown>>)[0]?.observed, "101 friends");
   const unverified = stages.find((stage) => stage.stageIndex === 2)!;
   assert.equal(unverified.verificationState, "executed_unverified");
@@ -302,6 +302,66 @@ test("run_skydive_case clamps maxWallSec to remaining task deadline with a safet
   assert.equal(captured.maxWallSec, 20);
 });
 
+test("run_skydive_case relays live runCard progress and reports max_steps without folding", async () => {
+  let live = createInitialRunCard({ runId: "run-live", title: "Live", runDirectoryPath: "/tmp/run-live" });
+  live = reduceSkydiveEvent(live, { event_type: "run_plan", stages: [{ index: 1, action: "Apply filters" }] });
+  const finalCard = reduceSkydiveEvent(live, {
+    event_type: "run_summary",
+    ok: false,
+    outcome: "fail",
+    failure_kind: "assertion_failed",
+    stages: [{ stage_index: 1, status: "max_steps" }],
+  });
+  assert.equal(finalCard.failureKind, "max_steps");
+  const runResult: SkydiveRunResult = {
+    ok: false,
+    runId: "run-live",
+    status: "failed",
+    outcome: "fail",
+    failureKind: "max_steps",
+    inconclusiveCount: 0,
+    hasWriteAction: false,
+    attemptedWriteTools: [],
+    stagesPassed: 0,
+    totalStages: 1,
+    wallSec: 90,
+    totalWallSec: 104,
+    exitCode: 0,
+    error: null,
+    runDirectoryPath: "/tmp/run-live",
+    hasVideo: false,
+    card: finalCard,
+  };
+  const ctx = makeCtx(runResult);
+  const pushedCards: Array<{ runId?: string }> = [];
+  (ctx as { onRunCard?: (callId: string, card: { runId?: string }) => void }).onRunCard = (_id, card) =>
+    pushedCards.push(card);
+  (ctx as { runSkydive: HostToolsContext["runSkydive"] }).runSkydive = async (_input, _signal, _progress, onCardUpdate) => {
+    onCardUpdate?.(live);
+    onCardUpdate?.(finalCard);
+    return runResult;
+  };
+  const runTool = createHostTools(ctx).find((tool) => tool.name === "run_skydive_case")!;
+  const updates: Array<Record<string, unknown>> = [];
+  const reply = await runTool.execute("call-live", { prompt: "Check" }, undefined, (partial) => {
+    updates.push(partial as Record<string, unknown>);
+  });
+  const liveDetails = updates
+    .map((u) => u.details as Record<string, unknown> | undefined)
+    .find((d) => d && d.runCard && (d.runCard as { status?: string }).status === "running");
+  assert.ok(liveDetails, "expected a live tool_call_progress update carrying runCard");
+  assert.equal((liveDetails?.runCard as { runId?: string }).runId, "run-live");
+  assert.ok(pushedCards.length >= 2);
+  assert.equal(pushedCards.at(-1)?.runId, "run-live");
+  const summaryText = reply.content[0]?.type === "text" ? reply.content[0].text : "";
+  const parsed = JSON.parse(summaryText.split("\n")[1]!) as Record<string, unknown>;
+  assert.equal(parsed.failureKind, "max_steps");
+  const stages = parsed.stages as Array<Record<string, unknown>>;
+  assert.equal(stages[0]?.status, "max_steps");
+  const failedStages = parsed.failedStages as Array<Record<string, unknown>>;
+  assert.equal(failedStages[0]?.stageIndex, 1);
+});
+
 test("run_skydive_case marks unaudited passing stages as executed_unverified", async () => {
   let card = createInitialRunCard({ runId: "run-unaudited", title: "Unaudited stage", runDirectoryPath: "/tmp/run-unaudited" });
   card = reduceSkydiveEvent(card, { event_type: "run_plan", stages: [{ index: 1, action: "Open app" }] });
@@ -334,6 +394,175 @@ test("run_skydive_case marks unaudited passing stages as executed_unverified", a
   assert.equal(stage.verificationState, "executed_unverified");
   assert.equal(parsed.failureKind, undefined);
   assert.equal(parsed.totalWallSec, 5);
+});
+
+test("run_skydive_case exposes local frame paths and honest retry facts while keeping runCard URLs", async () => {
+  let card = createInitialRunCard({ runId: "run-parent", title: "Retry", runDirectoryPath: "/tmp/runs/run-parent" });
+  card = reduceSkydiveEvent(card, { event_type: "run_plan", stages: [{ index: 1, action: "Verify" }] });
+  card = reduceSkydiveEvent(card, {
+    event_type: "stage_outcome",
+    stage_index: 1,
+    status: "fail",
+    audit: {
+      verdict: "fail",
+      ok: false,
+      why: "retry failed",
+      frame_paths: ["frames/ckpt_S01_settled.jpg"],
+      key_points_checked: [{ point: "check", ok: false, observed: "bad", frame_path: "frames/kp_S01.jpg" }],
+    },
+  });
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_summary",
+    ok: false,
+    outcome: "fail",
+    failure_kind: "assertion_failed",
+    passed_stages: 0,
+    total_stages: 1,
+  });
+  card.stages[0]!.evidenceFrame = "/api/v1/reports/run-parent/artifacts/frames/ckpt_S01_settled.jpg";
+  card.crossStageLedger = [{ key: "order", value: "42", stageIndex: 1, framePath: "frames/ledger.jpg", source: "model" }];
+  let retryCard = createInitialRunCard({
+    runId: "run-retry",
+    title: "Retry",
+    runDirectoryPath: "/tmp/runs/run-parent/retries/run-retry",
+  });
+  retryCard = reduceSkydiveEvent(retryCard, {
+    event_type: "run_plan",
+    stages: [{ index: 1, action: "Retry verify" }, { index: 2, action: "Retry verify 2" }],
+  });
+  retryCard = reduceSkydiveEvent(retryCard, {
+    event_type: "stage_outcome",
+    stage_index: 1,
+    status: "pass",
+    audit: { verdict: "pass", ok: true, why: "ok", frame_paths: ["frames/retry_S01.jpg"] },
+  });
+  retryCard = reduceSkydiveEvent(retryCard, {
+    event_type: "stage_outcome",
+    stage_index: 2,
+    status: "pass",
+    audit: { verdict: "inconclusive", ok: false, why: "cannot verify", frame_paths: ["frames/retry_S02.jpg"] },
+  });
+  retryCard = reduceSkydiveEvent(retryCard, {
+    event_type: "run_summary",
+    ok: false,
+    outcome: "inconclusive",
+    passed_stages: 1,
+    total_stages: 2,
+  });
+  retryCard.stages[1]!.evidenceFrame = "/api/v1/reports/run-retry/artifacts/frames/retry_S02.jpg";
+  const runResult: SkydiveRunResult = {
+    ok: false,
+    runId: "run-parent",
+    status: "failed",
+    outcome: "fail",
+    failureKind: "assertion_failed",
+    inconclusiveCount: 0,
+    hasWriteAction: false,
+    attemptedWriteTools: [],
+    stagesPassed: 0,
+    totalStages: 1,
+    wallSec: 12,
+    totalWallSec: 20,
+    exitCode: 0,
+    error: "Original parent error",
+    runDirectoryPath: "/tmp/runs/run-parent",
+    hasVideo: false,
+    card,
+    retry: {
+      retryRunId: "run-retry",
+      retryOutcome: "inconclusive",
+      retryStatus: "inconclusive",
+      retryFailureKind: null,
+      retryStagesPassed: 1,
+      retryTotalStages: 2,
+      retryInconclusiveCount: 1,
+      retryWallSec: 5.5,
+      retryTotalWallSec: 8.5,
+      retryError: null,
+      retryRunDirectoryPath: "/tmp/runs/run-parent/retries/run-retry",
+      retryStages: retryCard.stages,
+    },
+  };
+  const runTool = createHostTools(makeCtx(runResult)).find((tool) => tool.name === "run_skydive_case")!;
+  const reply = await runTool.execute("call-retry", { prompt: "Verify" });
+  const summaryText = reply.content[0]?.type === "text" ? reply.content[0].text : "";
+  assert.equal(summaryText.includes("/api/v1/reports/"), false);
+  const parsed = JSON.parse(summaryText.split("\n")[1]!) as Record<string, unknown>;
+  assert.equal(parsed.runDirectoryPath, "/tmp/runs/run-parent");
+  assert.equal(parsed.framesDir, "/tmp/runs/run-parent/frames");
+  assert.equal(parsed.retryRunId, "run-retry");
+  assert.equal(parsed.retryOutcome, "inconclusive");
+  assert.equal(parsed.retryWallSec, 5.5);
+  const stages = parsed.stages as Array<Record<string, unknown>>;
+  assert.equal(stages[0]?.evidenceFrame, "/tmp/runs/run-parent/frames/ckpt_S01_settled.jpg");
+  assert.equal((stages[0]?.frames as Record<string, string>).F1, "/tmp/runs/run-parent/frames/ckpt_S01_settled.jpg");
+  assert.equal((stages[0]?.assertions as Array<Record<string, unknown>>)[0]?.framePath, "/tmp/runs/run-parent/frames/kp_S01.jpg");
+  assert.equal((parsed.ledger as Array<Record<string, unknown>>)[0]?.framePath, "/tmp/runs/run-parent/frames/ledger.jpg");
+  const retryStages = parsed.retryStages as Array<Record<string, unknown>>;
+  assert.equal(retryStages.length, 2);
+  assert.equal(retryStages[1]?.verificationState, "audited_inconclusive");
+  assert.equal(retryStages[1]?.evidenceFrame, "/tmp/runs/run-parent/retries/run-retry/frames/retry_S02.jpg");
+  const details = reply.details as Record<string, unknown>;
+  assert.equal(details.retryOutcome, "inconclusive");
+  const uiCard = details.runCard as { stages: Array<Record<string, unknown>> };
+  assert.equal(uiCard.stages[0]?.evidenceFrame, "/api/v1/reports/run-parent/artifacts/frames/ckpt_S01_settled.jpg");
+});
+
+test("formatSkydiveResultSummary preserves local evidence paths and retry fields under budget trimming", () => {
+  const text = formatSkydiveResultSummary({
+    ok: false,
+    runId: "run-trim-local",
+    status: "failed",
+    outcome: "fail",
+    stagesPassed: 0,
+    totalStages: 2,
+    runDirectoryPath: "/tmp/runs/run-trim-local",
+    framesDir: "/tmp/runs/run-trim-local/frames",
+    retryRunId: "run-trim-retry",
+    retryOutcome: "inconclusive",
+    retryWallSec: 4.2,
+    retryStages: [{
+      stageIndex: 1,
+      name: "Retry stage",
+      status: "pass",
+      verificationState: "executed_unverified",
+      outcome: "executed_unverified",
+      evidence: "E".repeat(900),
+      evidenceFrame: "/tmp/runs/run-trim-local/retries/run-trim-retry/frames/ckpt_S01_settled.jpg",
+    }],
+    stages: [
+      {
+        stageIndex: 1,
+        name: "Stage 1",
+        status: "pass",
+        outcome: "executed_unverified",
+        verificationState: "executed_unverified",
+        evidence: "E".repeat(1200),
+        observed: "O".repeat(900),
+        evidenceFrame: "/tmp/runs/run-trim-local/frames/ckpt_S01_settled.jpg",
+        frames: { F1: "/tmp/runs/run-trim-local/frames/tick_001.jpg" },
+      },
+      {
+        stageIndex: 2,
+        name: "Stage 2",
+        status: "fail",
+        outcome: "fail",
+        verificationState: "audited_fail",
+        evidence: "F".repeat(1200),
+        evidenceFrame: "/tmp/runs/run-trim-local/frames/ckpt_S02_settled.jpg",
+      },
+    ],
+  });
+  assert.ok(Buffer.byteLength(text, "utf8") <= 4000);
+  const parsed = JSON.parse(text.split("\n")[1]!) as Record<string, unknown>;
+  assert.equal(parsed.retryRunId, "run-trim-retry");
+  assert.equal(parsed.retryOutcome, "inconclusive");
+  assert.equal(parsed.retryWallSec, 4.2);
+  assert.equal(parsed.framesDir, "/tmp/runs/run-trim-local/frames");
+  const stages = parsed.stages as Array<Record<string, unknown>>;
+  assert.ok(stages.some((s) => s.evidenceFrame === "/tmp/runs/run-trim-local/frames/ckpt_S01_settled.jpg"));
+  const retryStages = parsed.retryStages as Array<Record<string, unknown>>;
+  assert.equal(retryStages[0]?.evidenceFrame, "/tmp/runs/run-trim-local/retries/run-trim-retry/frames/ckpt_S01_settled.jpg");
 });
 
 test("resolveToolWriteAction respects explicit writeAction and falls back to !readOnly", () => {

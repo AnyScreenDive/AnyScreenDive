@@ -6,6 +6,7 @@ import type {
   SwiftStreamDelta,
   SwiftToolCallItem,
 } from "../types.ts";
+import { normalizeRunCard } from "./evidenceNormalizer.ts";
 
 export interface ChatStateMicroPatch {
   fields?: Partial<SwiftChatState>;
@@ -83,18 +84,26 @@ export function applyMicroPatch(prev: SwiftChatState, rawPatch: Partial<SwiftCha
 export function normalizePersistedMessage(raw: Record<string, unknown>, idx: number): SwiftChatMessage {
   const roleRaw = String(raw.role ?? "assistantText");
   const role =
-    roleRaw === "user" || roleRaw === "assistantRun" || roleRaw === "assistantText" || roleRaw === "assistantTurn" || roleRaw === "compaction"
+    roleRaw === "user" || roleRaw === "assistantRun" || roleRaw === "assistantText" || roleRaw === "assistantTurn" || roleRaw === "compaction" || roleRaw === "caseCheckRejected"
       ? roleRaw
       : "assistantText";
   const createdAtMs = typeof raw.createdAtMs === "number" ? raw.createdAtMs : Date.parse(String(raw.createdAt ?? "")) || Date.now();
+  const runCard = normalizeRunCard(raw.runCard as SwiftRunCard | null | undefined);
+  const toolCalls = Array.isArray(raw.toolCalls)
+    ? (raw.toolCalls as SwiftToolCallItem[]).map((tc) => {
+        if (!tc || typeof tc !== "object") return tc;
+        const nextCard = normalizeRunCard(tc.runCard);
+        return nextCard === tc.runCard ? tc : { ...tc, runCard: nextCard };
+      })
+    : [];
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : `msg-persisted-${idx}`,
     role,
     createdAtMs,
     text: typeof raw.text === "string" ? raw.text : "",
     thinkingText: typeof raw.thinkingText === "string" ? raw.thinkingText : typeof raw.thinking === "string" ? raw.thinking : null,
-    toolCalls: Array.isArray(raw.toolCalls) ? (raw.toolCalls as SwiftToolCallItem[]) : [],
-    runCard: (raw.runCard as SwiftRunCard | null | undefined) ?? null,
+    toolCalls,
+    runCard,
     images: Array.isArray(raw.images) ? (raw.images as SwiftChatMessage["images"]) : [],
     aguiSurfaces: Array.isArray(raw.aguiSurfaces) ? (raw.aguiSurfaces as SwiftChatMessage["aguiSurfaces"]) : [],
     ...(typeof raw.thinkingDurationMs === "number" ? { thinkingDurationMs: raw.thinkingDurationMs } : {}),
@@ -106,6 +115,14 @@ export function normalizePersistedMessage(raw: Record<string, unknown>, idx: num
     ...(typeof raw.compactionSummary === "string" ? { compactionSummary: raw.compactionSummary } : {}),
     ...(typeof raw.tokensBefore === "number" ? { tokensBefore: raw.tokensBefore } : {}),
     ...(typeof raw.tokensAfter === "number" ? { tokensAfter: raw.tokensAfter } : {}),
+    ...(role === "caseCheckRejected"
+      ? {
+          ...(typeof raw.checkTitle === "string" ? { checkTitle: raw.checkTitle } : {}),
+          ...(Array.isArray(raw.checkIssues) ? { checkIssues: raw.checkIssues.filter((x): x is string => typeof x === "string") } : {}),
+          ...(typeof raw.checkSuggestion === "string" ? { checkSuggestion: raw.checkSuggestion } : {}),
+          ...(typeof raw.originalPrompt === "string" ? { originalPrompt: raw.originalPrompt } : {}),
+        }
+      : {}),
   };
 }
 
@@ -153,19 +170,24 @@ export function buildAskUserHttpPayload(action: Extract<ChatAction, { type: "sub
   requestId: string;
   answer?: string;
   answers?: Record<string, unknown>;
+  selectedIds?: string[];
   cancelled?: boolean;
 } {
   const cancelled = action.status === "skipped" || action.status === "cancelled";
-  const answer = !cancelled
-    ? action.text ?? (action.selectedIds?.length === 1 ? action.selectedIds[0] : undefined)
+  const selectedIds = !cancelled && Array.isArray(action.selectedIds) && action.selectedIds.length > 0
+    ? action.selectedIds.map((id) => String(id)).filter((id) => id.trim().length > 0)
     : undefined;
-  const answers = !cancelled
-    ? action.fieldValues ?? (action.selectedIds?.length ? { selectedIds: action.selectedIds } : undefined)
+  const answer = !cancelled
+    ? action.text ?? (selectedIds?.length === 1 ? selectedIds[0] : undefined)
+    : undefined;
+  const answers = !cancelled && action.fieldValues && Object.keys(action.fieldValues).length > 0
+    ? action.fieldValues
     : undefined;
   return {
     requestId: action.requestId,
     ...(answer !== undefined ? { answer } : {}),
     ...(answers !== undefined ? { answers } : {}),
+    ...(selectedIds && selectedIds.length > 0 ? { selectedIds } : {}),
     ...(cancelled ? { cancelled: true } : {}),
   };
 }

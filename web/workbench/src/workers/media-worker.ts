@@ -159,6 +159,8 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
 
   let displayCanvas: MediaCanvasLike | null = null;
   let displayCtx: MediaCanvasContextLike | null = null;
+  let lastFrameCanvas: MediaCanvasLike | null = null;
+  let lastFrameCtx: MediaCanvasContextLike | null = null;
   let ws: ReconnectingWebSocket | null = null;
   let decoder: VideoDecoder | null = null;
 
@@ -318,7 +320,27 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     displayCanvas.height = targetH;
     displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
     const backing = dirtyRenderer.getBackingCanvas();
-    if (backing) displayCtx?.drawImage(backing, 0, 0, targetW, targetH);
+    if (backing) {
+      displayCtx?.drawImage(backing, 0, 0, targetW, targetH);
+      return;
+    }
+    if (lastFrameCanvas) {
+      displayCtx?.drawImage(lastFrameCanvas, 0, 0, targetW, targetH);
+      if (decodedFrames === 0 && connected) recordFrame(lastFrameCanvas.width, lastFrameCanvas.height);
+    }
+  };
+
+  const cacheLastFrame = (src: VideoFrame | ImageBitmap, w: number, h: number) => {
+    if (w <= 0 || h <= 0) return;
+    if (!lastFrameCanvas || lastFrameCanvas.width !== w || lastFrameCanvas.height !== h) {
+      lastFrameCanvas = createCanvas(w, h);
+      if (lastFrameCanvas) {
+        lastFrameCanvas.width = w;
+        lastFrameCanvas.height = h;
+        lastFrameCtx = lastFrameCanvas.getContext("2d", { alpha: false });
+      }
+    }
+    if (lastFrameCanvas && lastFrameCtx) lastFrameCtx.drawImage(src, 0, 0, w, h);
   };
 
   const closeDecoder = () => {
@@ -373,10 +395,11 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
       try {
         const sized = syncDisplayCanvasSize(w, h);
         if (sized && displayCtx) displayCtx.drawImage(src, 0, 0, sized.dw, sized.dh);
+        cacheLastFrame(src, w, h);
+        if (sized) recordFrame(w, h);
       } finally {
         src.close();
       }
-      recordFrame(w, h);
       return;
     }
     if (isBitmap) {
@@ -804,6 +827,8 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     dirtyRenderer.dispose();
     displayCanvas = null;
     displayCtx = null;
+    lastFrameCanvas = null;
+    lastFrameCtx = null;
   };
 
   const handleMessage = (msg: MainToWorkerMessage) => {

@@ -123,9 +123,11 @@ const normalizeConclusionText = (raw?: string | null): string => (raw ?? "").rep
 
 export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiReview; onSelectRetryVideo?: (retryRunId: string) => void }) {
   const meta = resolvePiReviewMeta(review);
-  const [expanded, setExpanded] = useState(review.stages.length <= 2 || !review.overallPassed || meta.tone === "inconclusive");
+  const stages = review.stages ?? [];
+  const retries = review.retries ?? [];
+  const [expanded, setExpanded] = useState(stages.length <= 2 || !review.overallPassed || meta.tone === "inconclusive");
   const [lightbox, setLightbox] = useState<LightboxPayload | null>(null);
-  const singleStage = review.stages.length === 1 ? review.stages[0] : null;
+  const singleStage = stages.length === 1 ? stages[0] : null;
   const normSummary = normalizeConclusionText(review.summary);
   const normSingleReason = normalizeConclusionText(singleStage?.reason);
   const isDuplicateSingleConclusion = Boolean(
@@ -148,20 +150,20 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
         {review.model && <span className="text-[10.5px] text-chat-secondary bg-chat-pill px-1.5 py-px rounded-[5px] font-chat-mono">{review.model}</span>}
         <span className={`review-badge is-${meta.tone}`}>{meta.badge}</span>
         <div className="spacer" />
-        {review.retries.length > 0 && <span className="text-[10.5px] text-chat-tertiary tabular">已并入 {review.retries.length} 次补跑录屏</span>}
+        {retries.length > 0 && <span className="text-[10.5px] text-chat-tertiary tabular">已并入 {retries.length} 次补跑录屏</span>}
       </div>
       {overviewSummary && <div className="text-[12px] leading-[1.45] text-chat-text">{overviewSummary}</div>}
-      {review.stages.length > 0 && (
+      {stages.length > 0 && (
         <>
           <button type="button" className="review-toggle tabular" onClick={() => setExpanded((v) => !v)}>
-            <span>{expanded ? "收起复核过程" : "查看复核过程"} · {review.stages.length} 个阶段</span>
+            <span>{expanded ? "收起复核过程" : "查看复核过程"} · {stages.length} 个阶段</span>
             {expanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
           </button>
           {expanded && (
             <div className="review-list flex flex-col gap-1.5 pt-0.5 max-h-[320px] overflow-y-auto">
-              {review.stages.map((st) => {
+              {stages.map((st) => {
                 const retryId = st.retryRunId?.trim() || "";
-                const retryMeta = retryId ? review.retries.find((r) => (r.retryRunId ?? "").trim() === retryId) : undefined;
+                const retryMeta = retryId ? retries.find((r) => (r.retryRunId ?? "").trim() === retryId) : undefined;
                 const outcome = resolvePiStageOutcome(st);
                 const disp = outcome === "inconclusive"
                   ? (st.originalPassed != null ? "改判无法判定" : "确认无法判定")

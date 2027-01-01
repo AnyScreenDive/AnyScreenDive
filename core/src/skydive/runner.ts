@@ -38,10 +38,12 @@ import {
   isRunStatusTerminal,
   parseFailureKind,
   resolveRunStatus,
+  runStatusLabel,
   runStatusOutcome,
   type RunFailureKind,
   type SkydiveProgressUpdate,
   type SkydiveRunCardState,
+  type SkydiveStageState,
   type SkydiveVisualCue,
 } from "./live-reducer.ts";
 import { loadRunCardFromDirectory, mergeCanonicalRunCardInto } from "./run-card-loader.ts";
@@ -125,6 +127,21 @@ export interface SkydiveRunRequest extends SkydiveRunOptions {
   readonly getStreamDimensions?: () => { width: number; height: number } | null;
 }
 
+export interface SkydiveRetryResult {
+  readonly retryRunId: string;
+  readonly retryOutcome: RunOutcome;
+  readonly retryStatus: SkydiveRunStatus;
+  readonly retryFailureKind: RunFailureKind | null;
+  readonly retryStagesPassed: number;
+  readonly retryTotalStages: number;
+  readonly retryInconclusiveCount: number;
+  readonly retryWallSec: number;
+  readonly retryTotalWallSec: number | null;
+  readonly retryError: string | null;
+  readonly retryRunDirectoryPath: string;
+  readonly retryStages: readonly SkydiveStageState[];
+}
+
 export interface SkydiveRunResult {
   readonly ok: boolean;
   readonly errorCode?: CoreErrorCode;
@@ -144,6 +161,7 @@ export interface SkydiveRunResult {
   readonly runDirectoryPath: string;
   readonly hasVideo: boolean;
   readonly effectiveMaxWallSec?: number | null;
+  readonly retry?: SkydiveRetryResult;
   readonly card: SkydiveRunCardState;
   readonly forensics?: readonly SkydiveForensicsSummary[];
 }
@@ -231,7 +249,8 @@ export function buildSkydiveCliArgs(
     deadlineMs: req.deadlineMs,
     nowMs,
   });
-  const maxWallSec = budget.effectiveMaxWallSec ?? SKYDIVE_DEFAULT_MAX_WALL_SEC;
+  // Defense-in-depth: Python argparse `--max-wall-sec` is `type=int` and rejects fractional seconds.
+  const maxWallSec = Math.max(1, Math.floor(budget.effectiveMaxWallSec ?? SKYDIVE_DEFAULT_MAX_WALL_SEC));
   const args = [
     "-m",
     "skydive_ext",
@@ -469,6 +488,27 @@ async function hasNonEmptyFile(filePath: string, minBytes = 1024): Promise<boole
   }
 }
 
+function extractSummaryErrorText(summary: Record<string, unknown> | null): string | null {
+  if (!summary) return null;
+  const meta =
+    summary.meta && typeof summary.meta === "object" && !Array.isArray(summary.meta)
+      ? (summary.meta as Record<string, unknown>)
+      : {};
+  for (const value of [summary.fatal_error, summary.fatalError, summary.error, meta.fatal_error, meta.fatalError, meta.error]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  if (Array.isArray(summary.stages)) {
+    for (const rawStage of summary.stages) {
+      if (!rawStage || typeof rawStage !== "object" || Array.isArray(rawStage)) continue;
+      const rec = rawStage as Record<string, unknown>;
+      for (const value of [rec.error, rec.fatal_error, rec.fatalError]) {
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+    }
+  }
+  return null;
+}
+
 export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRunResult> {
   const runId = req.runId?.trim() || `run-${Date.now()}-${randomUUID().slice(0, 8)}`;
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) {
@@ -498,6 +538,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
   });
 
   let forensics: SkydiveForensicsSummary[] = [];
+  let retryResult: SkydiveRetryResult | null = null;
   const buildResult = (exitCode: number | null, errorCode?: CoreErrorCode): SkydiveRunResult => ({
     ok: card.status === "passed",
     ...(errorCode ? { errorCode } : {}),
@@ -517,12 +558,15 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     runDirectoryPath: card.runDirectoryPath,
     hasVideo: card.hasVideo,
     ...(effectiveMaxWallSec !== null ? { effectiveMaxWallSec } : {}),
+    ...(retryResult ? { retry: retryResult } : {}),
     card,
     forensics,
   });
 
   if (req.signal?.aborted) {
     card.status = "interrupted";
+    card.statusLabel = runStatusLabel("interrupted");
+    card.isTerminal = true;
     card.failureKind = "interrupted";
     card.errorText = "Cancelled before start";
     card.wallSec = 0;
@@ -534,6 +578,8 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
   const diskCheck = await checkDiskSpace(runDir, req.minFreeBytes ?? DEFAULT_MIN_FREE_BYTES);
   if (!diskCheck.ok) {
     card.status = "failed";
+    card.statusLabel = runStatusLabel("failed");
+    card.isTerminal = true;
     card.failureKind = "execution_error";
     card.errorText = `Insufficient disk space (${diskCheck.freeBytes} bytes free)`;
     card.wallSec = 0;
@@ -615,6 +661,8 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     if (req.signal?.aborted) {
       aborted = true;
       card.status = "interrupted";
+      card.statusLabel = runStatusLabel("interrupted");
+      card.isTerminal = true;
       card.failureKind = "interrupted";
       card.errorText = "Cancelled before launch";
       card.wallSec = Math.max(0, (Date.now() - startedAtMs) / 1000);
@@ -759,7 +807,15 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     card.failureKind =
       card.status === "passed" || card.status === "inconclusive"
         ? null
-        : (card.failureKind ?? deriveFailureKind(card));
+        : deriveFailureKind({
+            status: card.status,
+            errorText: card.errorText ?? null,
+            stages: card.stages,
+            failureKind: card.failureKind ?? null,
+          });
+    card.isTerminal = isRunStatusTerminal(card.status);
+    card.statusLabel = runStatusLabel(card.status);
+    card.inconclusiveCount = countInconclusiveStages(card);
 
     const videoRel = meta.recordingPath ?? "recording.mp4";
     const resolvedVideo = path.resolve(runDir, videoRel);
@@ -782,9 +838,12 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
       // Canonical Python artifacts are the single terminal source of truth for status/outcome/failureKind.
       Object.assign(card, merged, {
         status: canonical.status,
+        statusLabel: canonical.statusLabel ?? runStatusLabel(canonical.status),
+        isTerminal: true,
         outcome: canonical.outcome ?? runStatusOutcome(canonical.status),
         failureKind: canonical.failureKind ?? null,
         wallSec: liveWallSec ?? null,
+        inconclusiveCount: countInconclusiveStages(card),
         errorText: merged.errorText ?? liveErrorText ?? null,
         hasWriteAction: liveWrite || Boolean(merged.hasWriteAction),
       });
@@ -792,10 +851,27 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     const parentId = req.retryOfRunId ?? req.appendToRunId;
     if (parentId && !aborted && await hasNonEmptyFile(path.join(runDir, "summary.json"), 1)) {
       const hadWrite = card.hasWriteAction;
+      const retrySnapshot: SkydiveRetryResult | null = req.retryOfRunId
+        ? {
+            retryRunId: runId,
+            retryOutcome: runStatusOutcome(card.status) ?? "fail",
+            retryStatus: card.status,
+            retryFailureKind: card.failureKind ?? null,
+            retryStagesPassed: card.stagesPassed,
+            retryTotalStages: card.totalStages,
+            retryInconclusiveCount: countInconclusiveStages(card),
+            retryWallSec: card.wallSec ?? Math.max(0, (Date.now() - startedAtMs) / 1000),
+            retryTotalWallSec: card.totalWallSec ?? null,
+            retryError: card.errorText ?? null,
+            retryRunDirectoryPath: card.runDirectoryPath,
+            retryStages: structuredClone(card.stages),
+          }
+        : null;
+      if (retrySnapshot) retryResult = retrySnapshot;
       const merged = await recordSkydiveReview({
         ...req,
         input: req.retryOfRunId
-          ? { runId: parentId, retryRunId: runId, stage_indices: req.retryStageIndices, summary: req.retryReason }
+          ? { runId: parentId, retryRunId: runId, stage_indices: req.retryStageIndices }
           : { runId: parentId, segmentRunId: runId, segment_label: req.segmentLabel },
       });
       if (merged.card) {
@@ -813,15 +889,34 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
         card.reportedInconclusiveCount = parentMeta.inconclusiveCount;
         card.hasVideo = Boolean((merged.card as RunCard).videoURLString);
         forensics = parentMeta.forensics;
+        if (retrySnapshot) {
+          const retryReason = req.retryReason?.trim() || null;
+          const currentError = card.errorText?.trim() || null;
+          const parentError = extractSummaryErrorText(parentMeta.summary);
+          if (card.status === "passed") {
+            if (retryReason && currentError === retryReason) card.errorText = null;
+          } else if (parentError) {
+            card.errorText = parentError;
+          } else if (retryReason && currentError === retryReason) {
+            card.errorText = retrySnapshot.retryError ?? null;
+          }
+          const archivedRetryDir = path.join(card.runDirectoryPath, "retries", runId);
+          if ((await stat(archivedRetryDir).catch(() => null))?.isDirectory()) {
+            retryResult = { ...retrySnapshot, retryRunDirectoryPath: archivedRetryDir };
+          }
+        }
       }
     }
     req.onCardUpdate?.(card);
     return buildResult(exitResult.exitCode ?? null);
   } catch (err) {
     card.status = "failed";
+    card.statusLabel = runStatusLabel("failed");
+    card.isTerminal = true;
     card.failureKind = card.failureKind ?? "execution_error";
     card.errorText = err instanceof Error ? err.message : String(err);
     card.wallSec = Math.max(0, (Date.now() - startedAtMs) / 1000);
+    card.inconclusiveCount = countInconclusiveStages(card);
     req.onCardUpdate?.(card);
     return buildResult(null);
   } finally {

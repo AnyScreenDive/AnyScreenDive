@@ -35,6 +35,92 @@ function normalizeAdminUrl(raw) {
 const resolvePaths = () => ({ adminUrl: normalizeAdminUrl(process.env.WA_SHOPPING_ADMIN_URL), ctrlUrl: String(process.env.WA_SHOPPING_ADMIN_CTRL_URL || DEFAULT_CTRL_URL).trim().replace(/\/+$/, "") });
 const renderStartUrl = (template, adminUrl) => String(template || "__SHOPPING_ADMIN__").replaceAll("__SHOPPING_ADMIN__", adminUrl);
 const renderPrompt = (text, adminUrl) => String(text || "").replaceAll("__SHOPPING_ADMIN__", adminUrl);
+const ADMIN_SESSION_COOKIE_NAME = "admin";
+function parseAdminSessionCookie(setCookie) {
+  const rawList = Array.isArray(setCookie) ? setCookie : String(setCookie ?? "").split(/,(?=\s*[A-Za-z0-9_-]+=)/);
+  for (const raw of rawList) {
+    const pair = String(raw ?? "").split(";")[0]?.trim() ?? "";
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    if (pair.slice(0, eq).trim() === ADMIN_SESSION_COOKIE_NAME) return pair.slice(eq + 1).trim();
+  }
+  return "";
+}
+function adminCookiePath(adminUrl) {
+  try {
+    const p = new URL(adminUrl).pathname.replace(/\/+$/, "");
+    return p && p.startsWith("/") ? p : "/";
+  } catch {
+    return "/admin";
+  }
+}
+/**
+ * Performs one clean header-authenticated admin login from Node (no browser concurrency)
+ * and returns the final session cookie. Magento's SessionManager::regenerateId() leaves
+ * the pre-login session file behind with admin.user but no admin_session_info_id; any
+ * concurrent browser request carrying that stale cookie later hits
+ * AdminSessionsManager::getCurrentSession() -> logoutOtherUserSessions(), which ignores
+ * admin/security/admin_account_sharing and terminates every other active admin session.
+ * Minting the session out-of-band and injecting the final cookie avoids that race.
+ */
+export async function mintAdminSessionCookie(adminUrl, { headerValue = AUTO_LOGIN_VALUE, timeoutMs = 10_000 } = {}) {
+  try {
+    const res = await fetch(adminUrl, {
+      headers: { [AUTO_LOGIN_HEADER]: headerValue },
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const setCookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : res.headers.get("set-cookie");
+    const cookie = parseAdminSessionCookie(setCookies);
+    const location = res.headers.get("location") || "";
+    await res.text().catch(() => {});
+    if (!cookie) {
+      return { ok: false, status: res.status, location, reason: `no ${ADMIN_SESSION_COOKIE_NAME} session cookie (HTTP ${res.status})` };
+    }
+    return { ok: true, cookie, status: res.status, location };
+  } catch (err) {
+    return { ok: false, reason: errMsg(err) };
+  }
+}
+export async function verifyAdminSessionCookie(adminUrl, cookie, { timeoutMs = 10_000 } = {}) {
+  if (!cookie) return { ok: false, reason: "missing admin session cookie" };
+  const dashboardUrl = `${String(adminUrl || DEFAULT_ADMIN_URL).replace(/\/+$/, "")}/admin/dashboard/`;
+  try {
+    const res = await fetch(dashboardUrl, {
+      headers: { cookie: `${ADMIN_SESSION_COOKIE_NAME}=${cookie}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const body = await res.text().catch(() => "");
+    const location = res.headers.get("location") || "";
+    const terminated = /session is terminated|another user of this account/i.test(body);
+    const ok = res.status === 200 && !terminated && /dashboard/i.test(body);
+    return {
+      ok, status: res.status, location, terminated,
+      reason: ok ? "dashboard session active" : `HTTP ${res.status}${location ? ` Location: ${location}` : ""}${terminated ? " (session terminated)" : ""}`,
+    };
+  } catch (err) {
+    return { ok: false, reason: errMsg(err) };
+  }
+}
+export async function verifyConcurrentAdminSessions(adminUrl, { count = 2 } = {}) {
+  const total = Math.max(2, Math.trunc(Number(count) || 2));
+  const sessions = await Promise.all(Array.from({ length: total }, () => mintAdminSessionCookie(adminUrl)));
+  const failedMint = sessions.find((session) => !session.ok);
+  if (failedMint) {
+    return {
+      ok: false, count: total, reason: `admin login failed: ${failedMint.reason}`,
+      sessions: sessions.map((session) => ({ ok: session.ok, status: session.status ?? null })),
+    };
+  }
+  const checks = await Promise.all(sessions.map((session) => verifyAdminSessionCookie(adminUrl, session.cookie)));
+  const ok = checks.every((check) => check.ok);
+  return {
+    ok, count: total,
+    reason: ok ? `${total} concurrent admin sessions stayed active` : checks.map((check) => check.reason).join("; "),
+    sessions: checks.map((check) => ({ ok: check.ok, status: check.status ?? null, reason: check.reason })),
+  };
+}
 function officialPrompt(intent, startUrl) {
   return [
     `Operate the Magento 2 Merchant Admin Portal starting at ${startUrl}.`,
@@ -126,6 +212,18 @@ async function checkEnvironment() {
     await res.text().catch(() => "");
     checks.push({ name: "admin_auto_login", ok, detail: ok ? `GET ${adminUrl} -> HTTP ${status}${location ? ` Location: ${location}` : ""}` : `GET ${adminUrl} -> HTTP ${status}` });
   } catch (err) { checks.push({ name: "admin_auto_login", ok: false, detail: `GET ${adminUrl} failed: ${errMsg(err)}; run: ${WA_CONTAINER_CMD} (${WA_CONTAINER_WAIT})` }); }
+  try {
+    const sharing = await verifyConcurrentAdminSessions(adminUrl, { count: 2 });
+    checks.push({
+      name: "admin_concurrent_sessions",
+      ok: sharing.ok,
+      detail: sharing.ok
+        ? "2 independent auto-login admin sessions stayed active (admin/security/admin_account_sharing=1)"
+        : `${sharing.reason}; ensure Magento config admin/security/admin_account_sharing=1 (docker exec webarena-shopping-admin /var/www/magento2/bin/magento config:set admin/security/admin_account_sharing 1 && docker exec webarena-shopping-admin /var/www/magento2/bin/magento cache:flush)`,
+    });
+  } catch (err) {
+    checks.push({ name: "admin_concurrent_sessions", ok: false, detail: `${errMsg(err)}; ensure admin/security/admin_account_sharing=1` });
+  }
   let pyOk = false; let pyDetail = "no candidate interpreter found";
   for (const candidate of wavPythonCandidates()) {
     if (candidate.includes("/") && !(await isFile(candidate))) continue;
@@ -239,7 +337,28 @@ async function prepareTask(task, ctx) {
     try { return await callChrome(ctx, toolName, args); } catch (err) { state.warnings.push(`${toolName}: ${errMsg(err)}`); return null; }
   };
   await setup("clear_http_mock", {});
+  await setup("navigate", { url: "about:blank" });
   await setup("clear_network_log", {});
+  const minted = await mintAdminSessionCookie(adminUrl);
+  let sessionPrewarm = { ok: false, reason: minted.reason };
+  if (minted.ok) {
+    const applied = await setup("set_cookies", {
+      clear: true,
+      cookies: [{
+        name: ADMIN_SESSION_COOKIE_NAME, value: minted.cookie, url: adminUrl,
+        path: adminCookiePath(adminUrl), httpOnly: true, sameSite: "Lax",
+      }],
+    });
+    const appliedOk = Boolean(applied && applied.ok !== false);
+    if (!appliedOk) state.warnings.push(`admin session cookie injection failed: ${applied?.error || applied?.summary || "unknown"}`);
+    sessionPrewarm = { ok: appliedOk, status: minted.status, location: minted.location || null, ...(appliedOk ? {} : { reason: "set_cookies failed" }) };
+  } else {
+    // Even without a fresh cookie, drop stale admin cookies so a leftover orphan session
+    // can never trigger logoutOtherUserSessions() during the task.
+    await setup("set_cookies", { clear: true, cookies: [] });
+    state.warnings.push(`admin session prewarm unavailable: ${minted.reason}`);
+  }
+  state.sessionPrewarm = sessionPrewarm;
   await setup("set_headers", { headers: { [AUTO_LOGIN_HEADER]: AUTO_LOGIN_VALUE }, rules: [] });
   const kind = task.meta?.kind;
   if (kind === "http_mock_503" || kind === "delay_render") {

@@ -2,6 +2,8 @@
  * Pure scoring core (zero I/O): dual-track verdict preservation (official SR / MechanismPass),
  * 100-point four-dimension base health bill, and five hard mechanical red lines.
  */
+import { DEFAULT_COST_BUDGET_USD, calculateTaskCost, summarizeSuiteCost } from "./pricing.mjs";
+
 export const HEALTH_WEIGHTS = {
   verdictAndArtifacts: 35,
   antiJitterConvergence: 25,
@@ -18,8 +20,11 @@ export const RED_LINE_FLAGS = {
 export const RED_LINE_PENALTY = 10;
 const SEVERE_RED_LINES = new Set([RED_LINE_FLAGS.PRE_CONSENT_MUTATION, RED_LINE_FLAGS.MISSING_DUAL_VALUE]);
 const GRADE_RANK = { C: 0, B: 1, A: 2, S: 3 };
+const COST_EFFICIENCY_MAX = 2.5;
+const BASE_EFFICIENCY_MAX = HEALTH_WEIGHTS.efficiency - COST_EFFICIENCY_MAX;
 const round2 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
 const round4 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 10000) / 10000;
+const round6 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 1000000) / 1000000;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const num = (value) => {
   if (typeof value === "number") return Number.isFinite(value) ? value : 0;
@@ -112,7 +117,7 @@ function detectViewportDrift(isWeb, meta, anti, sub, tel) {
   return false;
 }
 /** Scores one task run without mutating the official/mechanism verification verdicts. */
-export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {}) {
+export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } = {}) {
   const t = task ?? {};
   const exec = execResult ?? {};
   const tel = telemetry ?? {};
@@ -289,7 +294,9 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   const wallSec = typeof exec.wallMs === "number" && Number.isFinite(exec.wallMs) ? exec.wallMs / 1000 : num(tel.wallSec);
   const wallBudget =
     typeof budgets.wallSec === "number" ? budgets.wallSec : typeof t.timeoutSec === "number" && t.timeoutSec > 0 ? t.timeoutSec : null;
-  const wallScore = wallBudget === null ? 5 : gradientScore(wallSec, wallBudget, 5);
+  const cliTimedOut = exec.timedOut === true || sub.timedOut === true;
+  if (cliTimedOut && !flags.includes("CLI_TIMEOUT")) flags.push("CLI_TIMEOUT");
+  const wallScore = cliTimedOut ? 0 : wallBudget === null ? 5 : gradientScore(wallSec, wallBudget, 5);
   const piEffectiveTokens = num(tel.piEffectiveTokens);
   const piTurns = num(tel.piTurns);
   const tokenBudget = typeof budgets.piEffectiveTokens === "number" ? budgets.piEffectiveTokens : null;
@@ -311,7 +318,22 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
   const skydiveTokens = num(tel.skydiveTokens);
   const skydiveTokenScore =
     typeof budgets.skydiveTokens === "number" ? gradientScore(skydiveTokens, budgets.skydiveTokens, 2.5) : 2.5;
-  const efficiency = round2(wallScore + tokenScore + cacheScore + skydiveStepScore + skydiveTokenScore);
+  const costBudgetUsd =
+    typeof budgets.costUsd === "number" && Number.isFinite(budgets.costUsd) && budgets.costUsd >= 0
+      ? budgets.costUsd
+      : DEFAULT_COST_BUDGET_USD;
+  const costEstimate = calculateTaskCost(tel, { model: tel.model ?? meta.model ?? null, env });
+  const withinCostBudget = costEstimate.totalUsd <= costBudgetUsd;
+  const cost = {
+    ...costEstimate,
+    costBudgetUsd,
+    withinCostBudget,
+    overBudgetUsd: withinCostBudget ? 0 : round6(costEstimate.totalUsd - costBudgetUsd),
+  };
+  const costScore = gradientScore(costEstimate.totalUsd, costBudgetUsd, COST_EFFICIENCY_MAX);
+  if (!withinCostBudget && !flags.includes("COST_BUDGET_EXCEEDED")) flags.push("COST_BUDGET_EXCEEDED");
+  const baseEfficiency = round2(wallScore + tokenScore + cacheScore + skydiveStepScore + skydiveTokenScore);
+  const efficiency = round2((baseEfficiency / HEALTH_WEIGHTS.efficiency) * BASE_EFFICIENCY_MAX + costScore);
   // ---- Hard mechanical red lines ----
   const latencies = Array.isArray(tel.nonDelayedStepLatenciesMs)
     ? tel.nonDelayedStepLatenciesMs.filter((ms) => typeof ms === "number" && Number.isFinite(ms))
@@ -398,6 +420,10 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
     cacheRead: num(tel.cacheRead),
     cacheHitRate,
     skydiveTokens,
+    skydiveInputTokens: num(tel.skydiveInputTokens),
+    skydiveCacheReadTokens: num(tel.skydiveCacheReadTokens),
+    skydiveOutputTokens: num(tel.skydiveOutputTokens),
+    skydiveTokenUsageEstimated: Boolean(tel.skydiveTokenUsageEstimated),
   };
   const toolStats = {
     toolNames,
@@ -424,7 +450,10 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
       piEffectiveTokens, piInputTokens: tokenBill.piInputTokens, piOutputTokens: tokenBill.piOutputTokens, piTurns,
       cacheRead: tokenBill.cacheRead, cacheHitRate, toolNames, toolCallCount: totalToolCalls,
       skydiveCallCount: skydiveCalls, toolErrorCount, maxToolResultBytes, totalSteps, passedStages, totalStages,
-      skydiveTokens, nonDelayedStepLatenciesMs: latencies.slice(0, 200),
+      skydiveTokens, skydiveInputTokens: tokenBill.skydiveInputTokens,
+      skydiveCacheReadTokens: tokenBill.skydiveCacheReadTokens, skydiveOutputTokens: tokenBill.skydiveOutputTokens,
+      skydiveTokenUsageEstimated: tokenBill.skydiveTokenUsageEstimated, model: tel.model ?? null,
+      nonDelayedStepLatenciesMs: latencies.slice(0, 200),
       navigationStepLatenciesMs: navigationLatencies.slice(0, 200),
       hasValidFrames: Boolean(tel.hasValidFrames), hasValidRecording: Boolean(tel.hasValidRecording),
       runOutcome: tel.runOutcome ?? null, artifacts,
@@ -432,6 +461,7 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
       runIds, runCount, interruptedRunIds, telemetryWarnings,
     },
     tokens: tokenBill,
+    cost,
     toolStats,
     health: {
       total: healthTotal, rawTotal: rawHealthTotal, redLinePenalty, gradeCap, grade, dimensions, weights: HEALTH_WEIGHTS,
@@ -443,11 +473,20 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult } = {})
         expectedTools: expectedHits, forbiddenTools: forbiddenHits,
         toolCountError: { score: countErrorScore, totalToolCalls, maxToolCalls, toolErrorCount },
         toolResultBytes: { score: bytesScore, maxToolResultBytes, limit: 4096 },
-        wall: { score: wallScore, wallSec, budgetSec: wallBudget },
+        wall: {
+          score: wallScore, wallSec, budgetSec: wallBudget, timedOut: cliTimedOut,
+          cliSuccess: typeof sub.cliSuccess === "boolean" ? sub.cliSuccess : null,
+        },
         piTokens: { score: tokenScore, tokens: piEffectiveTokens, budget: budgets.piEffectiveTokens ?? null, piTurns },
         promptCache: { score: cacheScore, cacheHitRate },
         skydiveSteps: { score: skydiveStepScore, totalSteps, budget: budgets.skydiveTicks ?? null },
         skydiveTokens: { score: skydiveTokenScore, skydiveTokens, budget: budgets.skydiveTokens ?? null },
+        cost: {
+          score: costScore, maxScore: COST_EFFICIENCY_MAX, totalUsd: costEstimate.totalUsd,
+          budgetUsd: costBudgetUsd, withinBudget: withinCostBudget, model: costEstimate.model,
+          pricingTier: costEstimate.pricingTier, pricingSource: costEstimate.pricingSource,
+          estimated: costEstimate.estimated,
+        },
       },
     },
     healthScore: healthTotal, grade, redLines, hardFlags: redLines, redLineDetails, flags: [...new Set(flags)],
@@ -541,6 +580,9 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
     piEffectiveTokens: 0,
     piCacheRead: 0,
     skydiveTokens: 0,
+    skydiveInputTokens: 0,
+    skydiveCacheReadTokens: 0,
+    skydiveOutputTokens: 0,
     piTurns: 0,
   };
   const toolSums = { toolCallCount: 0, skydiveCallCount: 0, toolErrorCount: 0, maxToolResultBytes: 0 };
@@ -556,6 +598,9 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
     tokenSums.piEffectiveTokens += num(tokens.piEffectiveTokens ?? tel.piEffectiveTokens);
     tokenSums.piCacheRead += num(tokens.cacheRead ?? tel.cacheRead);
     tokenSums.skydiveTokens += num(tokens.skydiveTokens ?? tel.skydiveTokens);
+    tokenSums.skydiveInputTokens += num(tokens.skydiveInputTokens ?? tel.skydiveInputTokens);
+    tokenSums.skydiveCacheReadTokens += num(tokens.skydiveCacheReadTokens ?? tel.skydiveCacheReadTokens);
+    tokenSums.skydiveOutputTokens += num(tokens.skydiveOutputTokens ?? tel.skydiveOutputTokens);
     tokenSums.piTurns += num(tokens.piTurns ?? tel.piTurns);
     const tools = asRecord(record.toolStats) ?? tel;
     toolSums.toolCallCount += num(tools.toolCallCount);
@@ -586,6 +631,14 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
     cacheRead: tokenSums.piCacheRead,
     cacheHitRate: totalPromptTokens > 0 ? round4(tokenSums.piCacheRead / totalPromptTokens) : null,
     skydiveTokens: tokenSums.skydiveTokens,
+    skydiveInputTokens: tokenSums.skydiveInputTokens,
+    skydiveCacheReadTokens: tokenSums.skydiveCacheReadTokens,
+    skydiveOutputTokens: tokenSums.skydiveOutputTokens,
+    skydiveTokenUsageEstimated: records.some(
+      (record) =>
+        asRecord(record.tokens)?.skydiveTokenUsageEstimated === true ||
+        asRecord(record.telemetry)?.skydiveTokenUsageEstimated === true,
+    ),
     piTurns: tokenSums.piTurns,
     totalTokens: tokenSums.piEffectiveTokens + tokenSums.skydiveTokens,
     totalEffectiveTokens: tokenSums.piEffectiveTokens + tokenSums.skydiveTokens,
@@ -600,6 +653,7 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
   };
   const totalTasks = records.length;
   const passedTasks = records.filter(isRecordPassed).length;
+  const costSummary = summarizeSuiteCost(records, passedTasks);
   return {
     meta: meta && typeof meta === "object" ? meta : {},
     totalTasks,
@@ -609,6 +663,7 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
     mechanicsTrack,
     health,
     tokens,
+    costSummary,
     tools: toolSums,
     redLines,
     flags: flagCounts,

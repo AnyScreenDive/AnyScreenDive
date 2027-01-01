@@ -292,6 +292,7 @@ export interface ChatSessionSummaryDTO {
   readonly updatedAt?: string;
   readonly messageCount?: number;
   readonly status?: "running" | "needs_input" | "idle" | string;
+  readonly isRunning?: boolean;
   readonly lastOutcome?: "pass" | "fail" | "inconclusive" | null;
   readonly lastRunOutcome?: "pass" | "fail" | "inconclusive" | null;
 }

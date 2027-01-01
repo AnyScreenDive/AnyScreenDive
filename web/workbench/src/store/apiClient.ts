@@ -63,6 +63,14 @@ export class ApiError extends Error {
   }
 }
 
+export interface SessionListPage {
+  readonly sessions: ChatSessionSummaryDTO[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly hasMore: boolean;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) {
@@ -248,13 +256,54 @@ export const coreApi = {
       dataBase64?: string;
     }>(buildDeviceApiPath(pluginId, deviceId, "/screenshot")),
 
-  async listSessions(params?: { q?: string; platform?: string }): Promise<ChatSessionSummaryDTO[]> {
+  async listSessionsPage(params?: {
+    q?: string;
+    platform?: string;
+    pluginId?: string;
+    deviceId?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<SessionListPage> {
+    const limit = Math.max(1, Math.min(500, Math.trunc(params?.limit ?? 200)));
+    const offset = Math.max(0, Math.trunc(params?.offset ?? 0));
     const sp = new URLSearchParams();
     if (params?.q) sp.set("q", params.q);
     if (params?.platform) sp.set("platform", params.platform);
-    const qs = sp.toString();
-    const res = await requestJson<{ sessions?: ChatSessionSummaryDTO[] }>(`/api/v1/sessions${qs ? `?${qs}` : ""}`);
-    return Array.isArray(res.sessions) ? res.sessions : [];
+    if (params?.pluginId) sp.set("pluginId", params.pluginId);
+    if (params?.deviceId) sp.set("deviceId", params.deviceId);
+    sp.set("limit", String(limit));
+    if (offset > 0) sp.set("offset", String(offset));
+    const res = await requestJson<{
+      sessions?: ChatSessionSummaryDTO[];
+      total?: number;
+      limit?: number;
+      offset?: number;
+      hasMore?: boolean;
+    }>(`/api/v1/sessions?${sp.toString()}`);
+    const sessions = Array.isArray(res.sessions) ? res.sessions : [];
+    const total =
+      typeof res.total === "number" && Number.isFinite(res.total)
+        ? Math.max(0, Math.trunc(res.total))
+        : offset + sessions.length;
+    return {
+      sessions,
+      total,
+      limit: typeof res.limit === "number" && Number.isFinite(res.limit) ? res.limit : limit,
+      offset: typeof res.offset === "number" && Number.isFinite(res.offset) ? res.offset : offset,
+      hasMore: typeof res.hasMore === "boolean" ? res.hasMore : offset + sessions.length < total,
+    };
+  },
+
+  async listSessions(params?: {
+    q?: string;
+    platform?: string;
+    pluginId?: string;
+    deviceId?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<ChatSessionSummaryDTO[]> {
+    const page = await coreApi.listSessionsPage({ ...params, limit: params?.limit ?? 200 });
+    return page.sessions;
   },
 
   async getSession(sessionId: string): Promise<{ meta: ChatSessionSummaryDTO; state: ChatSessionStateDTO; rawMessages: readonly Record<string, unknown>[] }> {
@@ -305,11 +354,13 @@ export const coreApi = {
             ? new Date(updatedMs).toISOString()
             : undefined,
       messageCount: messages.length,
-      status: typeof proj.status === "string" ? proj.status : undefined,
-      lastRunOutcome:
-        proj.lastRunOutcome === "pass" || proj.lastRunOutcome === "fail" || proj.lastRunOutcome === "inconclusive"
-          ? proj.lastRunOutcome
-          : null,
+      status: typeof proj.status === "string" ? proj.status : proj.isRunning === true ? "running" : undefined,
+      lastOutcome:
+        proj.lastOutcome === "pass" || proj.lastOutcome === "fail" || proj.lastOutcome === "inconclusive"
+          ? proj.lastOutcome
+          : proj.lastRunOutcome === "pass" || proj.lastRunOutcome === "fail" || proj.lastRunOutcome === "inconclusive"
+            ? proj.lastRunOutcome
+            : null,
     };
     const state: ChatSessionStateDTO = {
       sessionId: resolvedId,

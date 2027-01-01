@@ -537,6 +537,76 @@ describe("createMediaDecoderController", () => {
     controller.dispose();
   });
 
+  it("does not report decodedFrames before a frame is painted and redraws the cached frame after resize", async () => {
+    const display = makeFakeCanvas({ withConvertToBlob: true, blobTag: "display" });
+    const cacheCanvases: FakeCanvas[] = [];
+    const controller = createMediaDecoderController({
+      postMessage: () => {},
+      isSecureContext: true,
+      hasWebCodecs: false,
+      createCanvas: () => {
+        const c = makeFakeCanvas();
+        cacheCanvases.push(c);
+        return c;
+      },
+      createImageBitmap: async () => makeFakeBitmap(100, 100),
+      createImageData: makeFakeImageData,
+    });
+
+    controller.handleMessage({ type: "init", canvas: display });
+    controller.setConnected(true);
+    controller.onBinaryMessage(encodeFramePacket("jpeg", 1000, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+    await flushMicrotasks(8);
+    assert.equal(display.draws.length, 0);
+    assert.equal(controller.getTelemetry().decodedFrames, 0, "unpainted frame must not count as decoded");
+
+    controller.handleMessage({ type: "resize", cssWidth: 400, cssHeight: 300, dpr: 2 });
+    assert.equal(display.width, 800);
+    assert.equal(display.height, 600);
+    assert.equal(display.draws.length, 1);
+    assert.equal(controller.getTelemetry().decodedFrames, 1);
+    assert.equal(controller.getTelemetry().width, 100);
+    assert.equal(controller.getTelemetry().height, 100);
+    assert.ok(cacheCanvases.length >= 1);
+    controller.dispose();
+  });
+
+  it("redraws the last decoded JPEG frame when canvas backing size changes", async () => {
+    const display = makeFakeCanvas({ withConvertToBlob: true, blobTag: "display" });
+    const frameCanvases: FakeCanvas[] = [];
+    const controller = createMediaDecoderController({
+      postMessage: () => {},
+      isSecureContext: true,
+      hasWebCodecs: false,
+      createCanvas: () => {
+        const c = makeFakeCanvas();
+        frameCanvases.push(c);
+        return c;
+      },
+      createImageBitmap: async () => makeFakeBitmap(160, 90),
+      createImageData: makeFakeImageData,
+    });
+
+    controller.handleMessage({ type: "init", canvas: display, cssWidth: 400, cssHeight: 300, dpr: 1 });
+    controller.setConnected(true);
+    controller.onBinaryMessage(encodeFramePacket("jpeg", 1000, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+    await flushMicrotasks(8);
+    assert.equal(display.draws.length, 1);
+    assert.equal(controller.getTelemetry().decodedFrames, 1);
+    const frameCache = frameCanvases[0]!;
+    assert.equal(frameCache.width, 160);
+    assert.equal(frameCache.height, 90);
+    assert.equal(frameCache.draws.length, 1);
+
+    controller.handleMessage({ type: "resize", cssWidth: 640, cssHeight: 360, dpr: 1 });
+    assert.equal(display.width, 640);
+    assert.equal(display.height, 360);
+    assert.equal(display.draws.length, 2);
+    assert.equal(display.draws[1]?.args[0], frameCache);
+    assert.equal(controller.getTelemetry().decodedFrames, 1, "resize redraw must not inflate decoded frame count");
+    controller.dispose();
+  });
+
   it("stops reconnecting on normal WebSocket close (1000) when stopReconnectOnNormalClose is true", async () => {
     let connections = 0;
     const sockets = new Set<import("node:stream").Duplex>();

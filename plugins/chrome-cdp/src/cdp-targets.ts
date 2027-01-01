@@ -4,13 +4,17 @@ import {
   buildLocateElementsJs,
   buildPageTextJs,
   buildScrollSnapshotJs,
+  compactPageFormControlsForText,
+  DEFAULT_PAGE_TEXT_CONTROL_LIMIT,
   formatScrollFeedback,
+  MAX_PAGE_TEXT_CONTROLS_JSON_CHARS,
   normalizePageFormControls,
   type LocatedElement,
   type PageStateSnapshot,
   type PageTextResult,
   type ScrollContainerSnapshot,
 } from "./dom-helpers.ts";
+import { normalizeBrowserUrl } from "./browser-discovery.ts";
 import { resolveLocateQueryCoords, type LocateCoordSpace } from "./input-map.ts";
 import { parseImageDimensions } from "./jpeg-size.ts";
 import { withCdpTimeout } from "./process-safety.ts";
@@ -349,6 +353,7 @@ export async function runCdpLocateElements(opts: {
   frameWidth: number;
   frameHeight: number;
   text?: string;
+  tag?: string;
   x?: number;
   y?: number;
   radius?: number;
@@ -372,6 +377,7 @@ export async function runCdpLocateElements(opts: {
     : { cssX: -1, cssY: -1, cssRadius: opts.radius ?? 200 };
   const expr = buildLocateElementsJs({
     query: (opts.text ?? "").trim(),
+    tag: (opts.tag ?? "").trim(),
     hasXY,
     cssX: resolved.cssX,
     cssY: resolved.cssY,
@@ -389,12 +395,13 @@ export async function runCdpLocateElements(opts: {
   const fxScale = targetW / vw;
   const fyScale = targetH / vh;
   return raw.map((el) => {
-    const { checked, selected, value, ...rest } = el;
+    const { checked, selected, value, selectedText, ...rest } = el;
     return {
       ...rest,
       ...(typeof checked === "boolean" ? { checked } : {}),
       ...(typeof selected === "boolean" ? { selected } : {}),
       ...(typeof value === "string" ? { value: value.slice(0, 200) } : {}),
+      ...(typeof selectedText === "string" ? { selectedText: selectedText.slice(0, 120) } : {}),
       nx: Number((el.cx / vw).toFixed(4)),
       ny: Number((el.cy / vh).toFixed(4)),
       fx: Math.round(el.cx * fxScale),
@@ -430,7 +437,7 @@ export async function readViewportScrollOffset(client: CdpClient): Promise<Viewp
 
 export async function runCdpGetPageText(
   client: CdpClient,
-  opts: { selector?: string; offset: number; maxChars: number },
+  opts: { selector?: string; offset: number; maxChars: number; includeControls?: boolean },
 ): Promise<PageTextResult> {
   const res = await withCdpTimeout(
     client.Runtime.evaluate({ expression: buildPageTextJs(opts), returnByValue: true }),
@@ -442,18 +449,74 @@ export async function runCdpGetPageText(
   if (value.error === "INVALID_SELECTOR" || value.error === "SELECTOR_NOT_FOUND") {
     return { error: value.error, selector: typeof value.selector === "string" ? value.selector : "" };
   }
-  const text = typeof value.text === "string" ? value.text : "";
-  const controls = normalizePageFormControls(value.controls);
+  let text = typeof value.text === "string" ? value.text : "";
+  const normalizedControls = normalizePageFormControls(value.controls);
+  const maxChars = Math.max(1, Math.trunc(opts.maxChars));
+  const controlsBudget = Math.min(
+    MAX_PAGE_TEXT_CONTROLS_JSON_CHARS,
+    Math.max(0, Math.floor(maxChars / 2)),
+  );
+  const bounded = compactPageFormControlsForText(
+    normalizedControls,
+    value.controlsTruncated === true,
+    DEFAULT_PAGE_TEXT_CONTROL_LIMIT,
+    controlsBudget,
+  );
+  let controls = bounded.controls;
+  let controlsTruncated = bounded.truncated;
+  const totalChars = typeof value.totalChars === "number" ? value.totalChars : text.length;
+  const offset = typeof value.offset === "number" ? value.offset : opts.offset;
+  const url = typeof value.url === "string" ? value.url : "";
+  const title = typeof value.title === "string" ? value.title : "";
+  const buildSnapshot = (sliceText: string, ctrls: typeof controls, ctrlTrunc: boolean) => ({
+    text: sliceText,
+    totalChars,
+    offset,
+    truncated: offset + sliceText.length < totalChars,
+    nextOffset: offset + sliceText.length,
+    url,
+    title,
+    ...(ctrls.length ? { controls: ctrls } : {}),
+    ...(ctrlTrunc ? { controlsTruncated: true } : {}),
+  });
+  if (controls.length) {
+    if (JSON.stringify(buildSnapshot(text, controls, controlsTruncated)).length > maxChars) {
+      const baseSize = JSON.stringify(buildSnapshot("", [], controlsTruncated)).length;
+      if (baseSize + JSON.stringify(controls).length > maxChars) {
+        const refit = compactPageFormControlsForText(
+          controls,
+          controlsTruncated,
+          DEFAULT_PAGE_TEXT_CONTROL_LIMIT,
+          Math.max(0, maxChars - baseSize),
+        );
+        controls = refit.controls;
+        controlsTruncated = refit.truncated;
+      }
+      if (controls.length) {
+        let lo = 0;
+        let hi = text.length;
+        while (lo < hi) {
+          const mid = Math.ceil((lo + hi) / 2);
+          if (JSON.stringify(buildSnapshot(text.slice(0, mid), controls, controlsTruncated)).length <= maxChars) lo = mid;
+          else hi = mid - 1;
+        }
+        text = text.slice(0, lo);
+      } else {
+        text = "";
+      }
+    }
+  }
+  const nextOffset = offset + text.length;
   return {
     text,
-    totalChars: typeof value.totalChars === "number" ? value.totalChars : text.length,
-    offset: typeof value.offset === "number" ? value.offset : opts.offset,
-    truncated: value.truncated === true,
-    nextOffset: typeof value.nextOffset === "number" ? value.nextOffset : opts.offset + text.length,
-    url: typeof value.url === "string" ? value.url : "",
-    title: typeof value.title === "string" ? value.title : "",
+    totalChars,
+    offset,
+    truncated: nextOffset < totalChars,
+    nextOffset,
+    url,
+    title,
     ...(controls.length ? { controls } : {}),
-    ...(value.controlsTruncated === true ? { controlsTruncated: true } : {}),
+    ...(controlsTruncated ? { controlsTruncated: true } : {}),
   };
 }
 
@@ -500,6 +563,12 @@ export async function runCdpCaptureScreenshot(opts: {
   };
 }
 
+export function resolveNavigateTargetUrl(rawUrl: string, currentUrl: string, reload: boolean): string {
+  const normalized = rawUrl.trim() ? normalizeBrowserUrl(rawUrl) : "";
+  if (reload) return currentUrl || normalized || "about:blank";
+  return normalized || currentUrl;
+}
+
 export async function runCdpNavigate(opts: {
   client: CdpClient;
   targetUrl: string;
@@ -511,29 +580,30 @@ export async function runCdpNavigate(opts: {
   onCommit: (committedUrl: string) => void;
   isCurrentClient: () => boolean;
 }): Promise<{ url: string; committed: boolean; pendingUrl?: string; error?: string }> {
-  opts.onState("loading", { navigatingUrl: opts.targetUrl });
+  const targetUrl = opts.reload ? (opts.currentUrl || opts.targetUrl) : opts.targetUrl;
+  opts.onState("loading", { navigatingUrl: targetUrl });
   try {
-    const shouldReload = opts.reload && (!opts.targetUrl || !opts.currentUrl || opts.targetUrl === opts.currentUrl);
-    if (shouldReload) await raceWithAbort(opts.client.Page.reload({ ignoreCache: false }), 12_000, "Page.reload", opts.signal);
-    else {
-      const nav = await raceWithAbort(opts.client.Page.navigate({ url: opts.targetUrl }), 12_000, "Page.navigate", opts.signal);
+    if (opts.reload) {
+      await raceWithAbort(opts.client.Page.reload({ ignoreCache: false }), 12_000, "Page.reload", opts.signal);
+    } else {
+      const nav = await raceWithAbort(opts.client.Page.navigate({ url: targetUrl }), 12_000, "Page.navigate", opts.signal);
       if (nav.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
     }
   } catch (err) {
     await stopPageLoadingSafe(opts.client);
     const msg = err instanceof Error ? err.message : String(err);
     const detail = /timed out/i.test(msg)
-      ? `Navigation to ${opts.targetUrl} timed out (${msg}); check network connectivity or proxy settings`
+      ? `Navigation to ${targetUrl} timed out (${msg}); check network connectivity or proxy settings`
       : msg;
-    opts.onState("failed", { navigatingUrl: opts.targetUrl, navigationError: detail });
-    return { url: opts.targetUrl, committed: false, pendingUrl: opts.targetUrl, error: detail };
+    opts.onState("failed", { navigatingUrl: targetUrl, navigationError: detail });
+    return { url: targetUrl, committed: false, pendingUrl: targetUrl, error: detail };
   }
   const committedUrl = await opts.waitCommit;
   if (committedUrl === null) {
     await stopPageLoadingSafe(opts.client);
-    const detail = `Navigation to ${opts.targetUrl} did not commit within timeout; pending load stopped`;
-    opts.onState("failed", { navigatingUrl: opts.targetUrl, navigationError: detail });
-    return { url: opts.targetUrl, committed: false, pendingUrl: opts.targetUrl, error: detail };
+    const detail = `Navigation to ${targetUrl} did not commit within timeout; pending load stopped`;
+    opts.onState("failed", { navigatingUrl: targetUrl, navigationError: detail });
+    return { url: targetUrl, committed: false, pendingUrl: targetUrl, error: detail };
   }
   opts.onCommit(committedUrl);
   opts.onState("idle");
@@ -712,10 +782,10 @@ export async function executeMappedCdpInput(
         await client.send(cmd.method as Parameters<CdpClient["send"]>[0], cmd.params as never);
       }
       dispatched = true;
-    } else if (cmd.kind === "history_back") {
+    } else if (cmd.kind === "history_back" || cmd.kind === "history_forward") {
       const hist = await client.Page.getNavigationHistory();
-      const prev = hist.entries[hist.currentIndex - 1];
-      if (prev) await client.Page.navigateToHistoryEntry({ entryId: prev.id });
+      const target = hist.entries[hist.currentIndex + (cmd.kind === "history_forward" ? 1 : -1)];
+      if (target) await client.Page.navigateToHistoryEntry({ entryId: target.id });
       dispatched = true;
     } else if (cmd.kind === "clipboard" && cmd.paste && cmd.text) {
       await client.Input.insertText({ text: cmd.text });

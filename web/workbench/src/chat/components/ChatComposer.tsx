@@ -543,7 +543,7 @@ export function ChatComposer(props: ChatComposerProps) {
               </>
             )}
             <button
-              type="button" className={cx("skill-trigger-btn shrink-0", slashMenu && "is-open")} title={pick("Commands & skills (/)", "命令与技能 (/)")} aria-expanded={Boolean(slashMenu)}
+              type="button" className={cx("skill-trigger-btn shrink-0", slashMenu && "is-open")} title={pick("Commands & skills (/)", "命令与技能 (/)")} aria-label={pick("Commands & skills", "命令与技能")} aria-expanded={Boolean(slashMenu)}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 setOpenMenu(null);

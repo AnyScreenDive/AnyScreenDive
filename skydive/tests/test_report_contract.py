@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import threading
@@ -337,6 +338,46 @@ def test_replan_preserves_audited_stage_and_canonical_card_fields(tmp_path: Path
     assert persisted["stages"][2]["final_reflection"] == "Final conclusion"
 
 
+def test_failure_kind_preserves_max_steps_and_wall_budget_exceeded(tmp_path: Path) -> None:
+    s_max = StageOutcome(run_id="r_max", stage_index=1, goal="Filter", status="max_steps", steps=30)
+    summary_max = RunSummary(
+        run_id="r_max", case_name="c", platform="web", ok=False, outcome="fail",
+        failed_stages=1, total_stages=1, failure_kind="max_steps", stages=[s_max],
+    )
+    d_max = tmp_path / "r_max"
+    d_max.mkdir()
+    (d_max / "summary.json").write_text(summary_max.model_dump_json(), encoding="utf-8")
+    assert json.loads((d_max / "summary.json").read_text(encoding="utf-8"))["failure_kind"] == "max_steps"
+    card_max = build_run_card(d_max)
+    assert card_max.failureKind == "max_steps"
+    assert card_max.stages[0]["stageStatus"] == "max_steps"
+
+    d_legacy_max = tmp_path / "r_legacy_max"
+    d_legacy_max.mkdir()
+    (d_legacy_max / "summary.json").write_text(json.dumps({
+        "run_id": "r_legacy_max", "case_name": "c", "platform": "web", "ok": False, "outcome": "fail",
+        "failed_stages": 1, "total_stages": 1, "failure_kind": "assertion_failed",
+        "stages": [{"event_type": "stage_outcome", "run_id": "r_legacy_max", "stage_index": 1, "goal": "Filter", "status": "max_steps", "steps": 30}],
+    }), encoding="utf-8")
+    card_legacy_max = build_run_card(d_legacy_max)
+    assert card_legacy_max.failureKind == "max_steps"
+    assert card_legacy_max.stages[0]["stageStatus"] == "max_steps"
+
+    d_wall = tmp_path / "r_wall"
+    d_wall.mkdir()
+    (d_wall / "summary.json").write_text(json.dumps({
+        "run_id": "r_wall", "case_name": "c", "platform": "android", "ok": False, "outcome": "fail",
+        "failed_stages": 1, "total_stages": 1, "failure_kind": "timeout",
+        "stages": [{
+            "event_type": "stage_outcome", "run_id": "r_wall", "stage_index": 1, "goal": "Run",
+            "status": "timeout", "steps": 4, "error": "FAILED(wall_budget_exceeded)",
+        }],
+    }), encoding="utf-8")
+    card_wall = build_run_card(d_wall)
+    assert card_wall.failureKind == "wall_budget_exceeded"
+    assert card_wall.stages[0]["stageStatus"] == "timeout"
+
+
 def test_unified_summary_and_run_card_telemetry(tmp_path: Path) -> None:
     rep = EventReporter("run_telemetry", tmp_path)
     rep.emit_event(ToolEvent(run_id="run_telemetry", stage_index=0, tool_name="navigate", ok=True, summary="ok"))
@@ -391,8 +432,13 @@ def test_unified_summary_and_run_card_telemetry(tmp_path: Path) -> None:
     assert resolve_verification_state(None, has_audit=False) == "executed_unverified"
     assert resolve_failure_kind(outcome="pass") is None
     assert resolve_failure_kind(outcome="fail", fatal_error="boom") == "execution_error"
-    assert resolve_failure_kind(outcome="fail", fatal_error="wall_budget_exceeded") == "timeout"
+    assert resolve_failure_kind(outcome="fail", fatal_error="wall_budget_exceeded") == "wall_budget_exceeded"
     assert resolve_failure_kind(outcome="fail", stages=[{"status": "fail", "audit": {"verdict": "fail", "ok": False}}]) == "assertion_failed"
+    assert resolve_failure_kind(outcome="fail", stages=[{"status": "max_steps"}]) == "max_steps"
+    assert resolve_failure_kind(outcome="fail", stages=[{"status": "max_steps", "audit": {"verdict": "fail", "ok": False}}]) == "assertion_failed"
+    assert resolve_failure_kind(outcome="fail", stages=[{"status": "timeout", "error": "FAILED(wall_budget_exceeded)"}]) == "wall_budget_exceeded"
+    assert resolve_failure_kind(outcome="fail", stages=[{"status": "timeout", "error": "FAILED(wall_budget_exceeded)", "audit": {"verdict": "fail", "ok": False}}]) == "wall_budget_exceeded"
+    assert resolve_failure_kind(outcome="fail", stages=[{"status": "timeout", "error": "deadline"}]) == "timeout"
     assert resolve_failure_kind(outcome="fail", interrupted=True) == "interrupted"
 
     ledger = CrossStageLedger()
@@ -404,3 +450,199 @@ def test_unified_summary_and_run_card_telemetry(tmp_path: Path) -> None:
     assert ledger.entries_for_stage(2)[0].verified is False
     ledger.record_model_extracts([{"key": "k2", "value": "v2"}], stage_index=2, verified=True)
     assert ledger.entries_for_stage(2)[0].verified is True
+
+
+def test_write_interrupted_preserves_stages_writes_excludes_reflect_and_blocks_final_clobber(tmp_path: Path) -> None:
+    from skydive_ext.report.schema import RunPlanEvent
+
+    rep = EventReporter("run_int", tmp_path)
+    rep.emit_event(RunPlanEvent(
+        run_id="run_int", case_name="c", platform="web", has_write_action=True,
+        stages=[{"stage_index": 1, "action": "do"}, {"stage_index": 2, "action": "verify"}],
+    ))
+    rep.emit_event(TickEvent(run_id="run_int", stage_index=1, tick_index=1, action_verb="click", action_raw="click 10 10"))
+    rep.emit_event(TickEvent(run_id="run_int", stage_index=1, tick_index=2, action_verb="reflect", action_raw="reflect: next"))
+    rep.emit_event(TickEvent(run_id="run_int", stage_index=1, tick_index=3, action_verb="type", action_raw="type 5/1/2022"))
+    rep.emit_event(StageOutcome(run_id="run_int", stage_index=1, goal="do", status="pass", steps=2))
+    rep.emit_event(AuditResult(run_id="run_int", stage_index=1, ok=True, verdict="pass", why="visible ok"))
+    rep.write_interrupted(case_name="c", platform="web", reason="parent_stdin_eof", has_write_action=True)
+
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert summary["meta"]["interrupted"] is True
+    assert summary["meta"]["failure_kind"] == "interrupted" and summary["failure_kind"] == "interrupted"
+    assert summary["has_write_action"] is True
+    assert set(summary["attempted_write_tools"]) >= {"click", "type"}
+    assert summary["total_steps"] == 2  # reflect tick excluded
+    assert summary["total_stages"] == 2 and len(summary["stages"]) == 1
+    st = summary["stages"][0]
+    assert st["stage_index"] == 1 and st["audit"]["verdict"] == "pass"
+    assert st["verification_state"] == "audited_pass"
+    assert summary["report_path"] == "report.html"
+
+    rep.write_final(RunSummary(
+        run_id="run_int", case_name="c", platform="web", ok=True, passed=True, outcome="pass",
+        passed_stages=1, total_stages=2, stages=[],
+    ))
+    persisted = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert persisted["meta"]["interrupted"] is True and persisted["outcome"] == "fail"
+    card = build_run_card(tmp_path)
+    assert card.status == "interrupted" and card.failureKind == "interrupted"
+    assert card.stages[0]["verificationState"] == "audited_pass"
+    assert card.hasWriteAction is True
+
+
+def test_run_loader_keeps_interrupted_and_wall_budget_out_of_assertion_failed(tmp_path: Path) -> None:
+    assert resolve_failure_kind(outcome="fail", fatal_error="parent_stdin_eof") == "interrupted"
+    assert resolve_failure_kind(outcome="fail", stages=[{"status": "fail", "error": "parent_stdin_eof"}]) == "interrupted"
+    assert resolve_failure_kind(
+        outcome="fail",
+        stages=[{"status": "pass", "audit": {"verdict": "inconclusive", "ok": False, "why": "audit wall-budget timeout before completion", "meta": {"audit_timeout": True}}}],
+    ) == "wall_budget_exceeded"
+    cases = {
+        "legacy_interrupt": ({
+            "run_id": "r_int", "case_name": "c", "platform": "web", "ok": False, "outcome": "fail",
+            "failure_kind": "assertion_failed", "meta": {"interrupted": True, "failure_kind": "assertion_failed"},
+            "stages": [{"stage_index": 1, "status": "fail", "error": "parent_stdin_eof"}],
+        }, "interrupted"),
+        "parent_fatal": ({
+            "run_id": "r_fatal", "case_name": "c", "platform": "web", "ok": False, "outcome": "fail",
+            "failure_kind": "assertion_failed", "meta": {"fatal_error": "parent_stdin_eof"},
+            "stages": [{"stage_index": 1, "status": "fail", "error": "parent_stdin_eof"}],
+        }, "interrupted"),
+        "wall_budget": ({
+            "run_id": "r_wall", "case_name": "c", "platform": "web", "ok": False, "outcome": "fail",
+            "failure_kind": "assertion_failed", "meta": {"fatal_error": "wall_budget_exceeded"},
+            "stages": [{"stage_index": 1, "status": "timeout", "error": "wall_budget_exceeded", "audit": {"verdict": "fail", "ok": False}}],
+        }, "wall_budget_exceeded"),
+    }
+    for name, (summary_doc, expected) in cases.items():
+        d = tmp_path / name
+        d.mkdir()
+        (d / "summary.json").write_text(json.dumps(summary_doc), encoding="utf-8")
+        assert build_run_card(d).failureKind == expected, name
+
+
+def test_merge_retry_run_preserves_retry_fidelity_and_inconclusive_outcome(tmp_path: Path) -> None:
+    from skydive_ext.report.pi_review import merge_retry_run
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    (primary / "summary.json").write_text(RunSummary(
+        run_id="primary", case_name="c", platform="web", ok=False, outcome="fail",
+        passed_stages=0, failed_stages=1, total_stages=1, total_steps=3, wall_ms=77237.0,
+        failure_kind="execution_error",
+        stages=[StageOutcome(run_id="primary", stage_index=1, goal="do work", status="error", steps=3, error="Fast action LLM timed out")],
+    ).model_dump_json(), encoding="utf-8")
+
+    retry = tmp_path / "retry"
+    retry.mkdir()
+    r_stages = [
+        StageOutcome(run_id="retry", stage_index=i, goal=f"step {i}", status="pass", steps=5, elapsed_ms=1000.0)
+        for i in (1, 2, 3)
+    ] + [StageOutcome(
+        run_id="retry", stage_index=4, goal="verify", status="impossible", steps=6, elapsed_ms=1200.0,
+        audit=AuditResult(run_id="retry", stage_index=4, ok=False, verdict="inconclusive", why="view obscured"),
+    )]
+    (retry / "summary.json").write_text(RunSummary(
+        run_id="retry", case_name="c", platform="web", ok=False, outcome="inconclusive",
+        passed_stages=3, failed_stages=0, impossible_stages=1, inconclusive_count=1,
+        total_stages=4, total_steps=21, wall_ms=52932.0, stages=r_stages,
+    ).model_dump_json(), encoding="utf-8")
+    retry_reason = "上一轮因 fast action LLM 请求超时失败，重试执行。"
+    res = merge_retry_run(primary, retry, summary=retry_reason, regenerate_report=False)
+    assert res["verdict"] == "retry_inconclusive" and res["outcome"] == "inconclusive"
+    pi = json.loads((primary / "pi-review.json").read_text(encoding="utf-8"))
+    assert pi["root_cause"] != retry_reason and retry_reason not in (pi["root_cause"] or "")
+    rec = pi["retries"][0]
+    assert rec["retry_run_id"] == "retry" and rec["retry_outcome"] == "inconclusive"
+    assert len(rec["retry_stages"]) == 4 and rec["retry_wall_sec"] == 52.93
+    summary = json.loads((primary / "summary.json").read_text(encoding="utf-8"))
+    assert summary["outcome"] == "inconclusive" and summary["ok"] is False
+    card = build_run_card(primary)
+    assert card.outcome == "inconclusive"
+    rc = card.piReview["retries"][0]
+    assert rc["retryRunId"] == "retry" and rc["retryOutcome"] == "inconclusive"
+    assert len(rc["retryStages"]) == 4 and rc["retryWallSec"] == 52.93
+    assert card.errorText is None or retry_reason not in card.errorText
+
+
+def test_sidecar_auditor_drain_timeout_marks_inconclusive_without_hanging(tmp_path: Path) -> None:
+    class _SlowHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            time.sleep(0.6)
+            raw = json.dumps({"choices": [{"message": {"content": '{"ok": true, "verdict": "pass", "why": "late"}'}}]}).encode()
+            with contextlib.suppress(Exception):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+    async def _run() -> tuple[list[AuditResult], float]:
+        auditor = SidecarAuditor(base_url=base, api_key="k", model="m", transient_retries=0, timeout_s=5.0)
+        frame = ScreenFrame(_jpeg_bytes(), 16, 16, seq=1, ts=time.time(), mime_type="image/jpeg")
+        auditor.enqueue(stage_index=1, action="Check", assert_spec="Screen shows ok", frame=frame, frame_paths=["frames/a.jpg"])
+        t0 = time.monotonic()
+        results = await auditor.drain(timeout_s=0.1)
+        elapsed = time.monotonic() - t0
+        await auditor.aclose()
+        return results, elapsed
+
+    try:
+        results, elapsed = asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert elapsed < 0.5
+    assert len(results) == 1 and results[0].ok is False and results[0].verdict == "inconclusive"
+    assert results[0].meta.get("audit_timeout") is True and "wall-budget timeout" in results[0].why
+
+
+def test_stage_outcome_emitted_incrementally_before_run_finalization(tmp_path: Path) -> None:
+    from skydive_ext.engine.session_helpers import SessionConfig, _RecoveryState
+    from skydive_ext.engine.session_runner import SessionCoordinator
+    from skydive_ext.engine.splitter import SplitPlan, SplitStep
+
+    rep = EventReporter("run_inc", tmp_path)
+    coord = SessionCoordinator.__new__(SessionCoordinator)
+    coord._stop_event = None
+    coord.pending_steps = [SplitStep(index=1, action="Do work")]
+    coord.stage_outcomes = []
+    coord.superseded_stage_indices = set()
+    coord.step_meta_by_index = {}
+    coord.entry_retry_used = False
+    coord.current_stage_idx = 0
+    coord.stage_tick_counter = 0
+    coord.last_action_emit_vid_ms = None
+    coord.stage_timeline = []
+    coord.stage_seen_sigs = set()
+    coord.stage_visited_urls = []
+    coord.device = SimpleNamespace(current_url="")
+    coord.plan = SplitPlan()
+    coord.cfg = SessionConfig(case_name="c", max_wall_sec=0, enable_audit=False)
+    coord._run_started_mono = time.monotonic()
+    coord.post_login_t0 = time.monotonic()
+    coord.recovery = _RecoveryState()
+    coord.replan_count = 0
+    coord.total_steps_count = 0
+    coord.runtime = SimpleNamespace()
+    coord.active_reporter = rep
+    coord._sync_completed_audits = lambda: None
+
+    async def _execute_stage(step: Any, *, deadline_monotonic: Any, is_recovery: bool, startup_peaks: Any) -> tuple[Any, str, Any]:
+        del deadline_monotonic, is_recovery, startup_peaks
+        return StageOutcome(run_id="run_inc", stage_index=step.index, goal=step.action, status="pass", steps=2), "", None
+
+    coord._execute_stage = _execute_stage
+    asyncio.run(coord._run_stages([]))
+    outcomes = [e for e in read_jsonl_events(tmp_path / "events.jsonl") if e.get("event_type") == "stage_outcome"]
+    assert len(outcomes) == 1 and outcomes[0]["stage_index"] == 1 and outcomes[0]["status"] == "pass"
+    assert not (tmp_path / "summary.json").exists()

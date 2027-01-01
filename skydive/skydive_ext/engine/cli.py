@@ -6,11 +6,13 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import os
 import queue
 import re
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -149,8 +151,20 @@ def _resolve_llm_api_key(args: argparse.Namespace) -> str | None:
     return os.environ.get("ANYSCREENDIVE_LLM_API_KEY", "").strip() or None
 
 
+def _positive_int_seconds(value: str) -> int:
+    """Parse positive seconds from int/float strings, flooring to a positive integer."""
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive seconds value: {value!r}") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError(f"invalid positive seconds value: {value!r}")
+    return max(1, int(seconds))
+
+
 async def _cmd_run(args: argparse.Namespace) -> int:
     _cr.sanitize_no_proxy()
+    run_started_mono = time.monotonic()
     run_id = args.run_id or f"run_{uuid.uuid4().hex[:10]}"
     runs_dir = args.runs_dir or str(Path.cwd() / "runs")
     run_dir = make_run_dir(runs_dir, run_id)
@@ -252,6 +266,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     reason="parent_stdin_eof",
                     recording_path=rec_rel,
                     web_forensics=web_forensics,
+                    has_write_action=has_write,
                     token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
                 )
         finally:
@@ -486,6 +501,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     declared_tools=[sp for specs in registry.list_all_tools().values() for sp in specs],
                     default_meta=meta,
                     on_prompt=lambda name, content: reporter.record_prompt(name, content),
+                    wall_timeout_s=float(args.max_wall_sec),
                 )
             finally:
                 ACTIVE_TOKEN_TRACKER.reset(tok_ctx)
@@ -533,6 +549,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             stop_event=stop_event,
             startup_capture=capture_ref[0],
             token_tracker=token_tracker,
+            run_started_mono=run_started_mono,
         )
         if interrupted_flag.is_set():
             return 1
@@ -560,6 +577,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     phase=phase,
                     elapsed_ms=float(elapsed_ms) if isinstance(elapsed_ms, int | float) else None,
                     failure_kind=fk,
+                    has_write_action=has_write,
                     token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
                 )
         raise
@@ -657,7 +675,7 @@ def _build_parser(ext: SkydiveExtensionPack | None = None) -> argparse.ArgumentP
     r.add_argument("--direct", action="store_true")
     r.add_argument("--no-audit", action="store_true")
     r.add_argument("--has-write-action", action="store_true")
-    r.add_argument("--max-wall-sec", type=int, default=120)
+    r.add_argument("--max-wall-sec", type=_positive_int_seconds, default=120)
     r.add_argument("--max-steps", type=int, default=20)
     r.add_argument("--quiet", action="store_true")
     r.add_argument("--hold-for-watchdog", action="store_true", help=argparse.SUPPRESS)

@@ -343,6 +343,7 @@ export function createToolCallProgressEvent(
     stageTotal?: number;
     phase?: string | null;
     liveTailLines?: unknown[];
+    runCard?: unknown;
     timestamp?: number;
   } = {},
 ) {
@@ -363,6 +364,7 @@ export function createToolCallProgressEvent(
         stageIndex: idx !== null && idx >= 1 ? Math.round(idx) : undefined,
         stageTotal: total !== null && total >= 1 ? Math.round(total) : undefined,
         phase: nonEmpty(opts.phase) ?? undefined,
+        ...(asRec(opts.runCard) ? { runCard: opts.runCard } : {}),
       }),
     },
     opts.timestamp,

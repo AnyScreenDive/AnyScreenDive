@@ -1,5 +1,7 @@
 /** Pure tool-output trimming, progress formatting, and bounded summary serialization. */
 
+import { trimJsonToolDataForBudget } from "./pure-json-trim.ts";
+
 export const MAX_OUTPUT_PREVIEW_BYTES = 4096;
 export const MAX_TOOL_DATA_BYTES = 16_384;
 export const MAX_SKYDIVE_SUMMARY_BYTES = 4000;
@@ -19,6 +21,7 @@ export interface HostToolProgressUpdate {
   readonly stageIndex?: number;
   readonly stageTotal?: number;
   readonly phase?: string;
+  readonly runCard?: unknown;
 }
 
 const NOISY_CLIS: ReadonlyArray<[string, RegExp]> = [
@@ -314,6 +317,7 @@ export function formatHostToolProgress(
   const stageIndex = posInt(safe.stageIndex);
   const stageTotal = posInt(safe.stageTotal);
   const phase = nonEmpty(safe.phase);
+  const runCard = asRec(safe.runCard) ?? undefined;
   const pfx = stageIndex !== null ? `[S${stageIndex}${stageTotal ? `/${stageTotal}` : ""}]` : "";
   const rawMsg = nonEmpty(safe.message);
   const prefixRe = opts?.stagePrefixRe ?? STAGE_PREFIX_RE;
@@ -333,6 +337,7 @@ export function formatHostToolProgress(
     ...(stageIndex !== null ? { stageIndex } : {}),
     ...(stageTotal !== null ? { stageTotal } : {}),
     ...(phase ? { phase } : {}),
+    ...(runCard ? { runCard } : {}),
   };
 }
 
@@ -357,7 +362,8 @@ export function buildToolUpdateEventPayloads(
       (typeof det.callId === "string" ||
         Array.isArray(det.liveTailLines) ||
         det.stageIndex !== undefined ||
-        det.phase !== undefined),
+        det.phase !== undefined ||
+        det.runCard !== undefined),
   );
   const formatted = formatHostToolProgress(
     {
@@ -546,6 +552,12 @@ export function formatSkydiveResultSummary(
         return copy;
       }).filter((x): x is Record<string, unknown> => x !== null)
     : undefined;
+  const workingRetryStages = Array.isArray(boundedPayload.retryStages)
+    ? boundedPayload.retryStages.slice(0, 8).map((raw) => {
+        const rec = asRec(raw);
+        return rec ? { ...rec } : null;
+      }).filter((x): x is Record<string, unknown> => x !== null)
+    : undefined;
 
   const body: Record<string, unknown> = {
     ok: Boolean(boundedPayload.ok),
@@ -571,6 +583,18 @@ export function formatSkydiveResultSummary(
       ? { totalWallSec: boundedPayload.totalWallSec }
       : {}),
     runDirectoryPath: boundedPayload.runDirectoryPath,
+    ...(typeof boundedPayload.framesDir === "string" ? { framesDir: boundedPayload.framesDir } : {}),
+    ...(typeof boundedPayload.retryRunId === "string" ? { retryRunId: boundedPayload.retryRunId } : {}),
+    ...(typeof boundedPayload.retryOutcome === "string" ? { retryOutcome: boundedPayload.retryOutcome } : {}),
+    ...(typeof boundedPayload.retryStatus === "string" ? { retryStatus: boundedPayload.retryStatus } : {}),
+    ...(typeof boundedPayload.retryFailureKind === "string" && boundedPayload.retryFailureKind ? { retryFailureKind: boundedPayload.retryFailureKind } : {}),
+    ...(typeof boundedPayload.retryStagesPassed === "number" ? { retryStagesPassed: boundedPayload.retryStagesPassed } : {}),
+    ...(typeof boundedPayload.retryTotalStages === "number" ? { retryTotalStages: boundedPayload.retryTotalStages } : {}),
+    ...(typeof boundedPayload.retryInconclusiveCount === "number" ? { retryInconclusiveCount: boundedPayload.retryInconclusiveCount } : {}),
+    ...(typeof boundedPayload.retryWallSec === "number" ? { retryWallSec: boundedPayload.retryWallSec } : {}),
+    ...(typeof boundedPayload.retryTotalWallSec === "number" ? { retryTotalWallSec: boundedPayload.retryTotalWallSec } : {}),
+    ...(typeof boundedPayload.retryError === "string" ? { retryError: cap(boundedPayload.retryError, 300, "retryError") } : {}),
+    ...(workingRetryStages?.length ? { retryStages: workingRetryStages } : typeof boundedPayload.retryStages === "number" ? { retryStages: boundedPayload.retryStages } : {}),
     ...(boundedPayload.hasVideo !== undefined ? { hasVideo: Boolean(boundedPayload.hasVideo) } : {}),
     ...(boundedPayload.errorCode ? { errorCode: boundedPayload.errorCode } : {}),
     ...(typeof boundedPayload.failureKind === "string" && boundedPayload.failureKind
@@ -620,7 +644,7 @@ export function formatSkydiveResultSummary(
         }
       }
     };
-    for (const st of workingStages ?? []) {
+    for (const st of [...(workingStages ?? []), ...(workingRetryStages ?? [])]) {
       visit(st);
       if (Array.isArray(st.assertions)) {
         for (const a of st.assertions) {
@@ -701,7 +725,7 @@ export function formatSkydiveResultSummary(
   if (fitsBudget(out)) return out;
 
   let removedFrames = false;
-  for (const st of workingStages ?? []) {
+  for (const st of [...(workingStages ?? []), ...(workingRetryStages ?? [])]) {
     if (st.frames !== undefined) {
       delete st.frames;
       removedFrames = true;
@@ -748,8 +772,9 @@ export function formatSkydiveResultSummary(
   }
   if (fitsBudget(out)) return out;
 
-  if (workingStages?.length) {
-    for (const st of workingStages) {
+  const compactStageList = [...(workingStages ?? []), ...(workingRetryStages ?? [])];
+  if (compactStageList.length) {
+    for (const st of compactStageList) {
       const compactStage: Record<string, unknown> = {};
       for (const key of ["stageIndex", "status", "verificationState", "outcome", "superseded", "evidenceFrame"]) {
         if (st[key] !== undefined) compactStage[key] = st[key];
@@ -869,20 +894,10 @@ export function formatBridgedToolResultContent(
   }
 
   if (response.data && Object.keys(response.data).length > 0) {
-    let serialized = "";
-    try {
-      serialized = JSON.stringify(response.data);
-    } catch {
-      serialized = "";
-    }
-    if (serialized) {
-      const trimmed = trimNoisyCliOutput(serialized, {
-        toolLabel: meta.toolName,
-        maxChars: MAX_TOOL_DATA_BYTES,
-        maxLines: 200,
-      });
-      parts.push(trimmed.text);
-    }
+    const prefixChars = parts.reduce((sum, part) => sum + part.length + 1, 0);
+    const dataBudget = Math.max(1024, MAX_TOOL_DATA_BYTES + 1024 - prefixChars - 64);
+    const trimmed = trimJsonToolDataForBudget(response.data, dataBudget, { toolLabel: meta.toolName });
+    if (trimmed.text) parts.push(trimmed.text);
   }
 
   const rawText = parts.join("\n");

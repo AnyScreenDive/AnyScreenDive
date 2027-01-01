@@ -11,6 +11,7 @@ import { formatSkydiveResultSummary, serializedTextBlockBytes, summarizeToolArgs
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { recordSkydiveReview, assertWriteRetryAllowed, resolveReviewRun } from "../src/skydive/run-review.ts";
+import { loadRunCardFromDirectory } from "../src/skydive/run-card-loader.ts";
 import { runSkydiveCase } from "../src/skydive/runner.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -335,6 +336,33 @@ test("assertWriteRetryAllowed handles interrupted runs without summary.json and 
     assert.equal(captured.prependContext, "先刷新页面");
   } finally {
     await rm(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("loadRunCardFromDirectory replaces retryReason-derived errorText with parent original failure", async () => {
+  const runDir = await mkdtemp(path.join(os.tmpdir(), "asd-retry-error-"));
+  try {
+    await writeFile(path.join(runDir, "summary.json"), JSON.stringify({
+      run_id: "run-parent", outcome: "fail", ok: false, has_write_action: true, wall_ms: 77237,
+      stages: [{ stage_index: 1, goal: "Check", status: "error", error: "Fast action LLM request timed out (TimeoutError)" }],
+    }));
+    await writeFile(path.join(runDir, "pi-review.json"), JSON.stringify({
+      verdict: "retry_failed", overall_passed: false, outcome: "fail", summary: "定向补跑仍未通过",
+      root_cause: "上一轮超时，重试执行。",
+      stages: [],
+      retries: [{ retry_run_id: "run-retry", stage_indices: [1], passed: false, wall_sec: 46.34, summary: "retry failed" }],
+    }));
+    await writeFile(path.join(runDir, "run-card.json"), JSON.stringify({
+      runId: "run-parent", title: "Parent", status: "failed", outcome: "fail", failureKind: "execution_error",
+      errorText: "上一轮超时，重试执行。", stagesPassed: 0, totalStages: 1, runDirectoryPath: runDir,
+      hasReportFile: false, hasVideo: false, stages: [], ticks: [],
+    }));
+    const card = await loadRunCardFromDirectory(runDir);
+    assert.ok(card);
+    assert.equal(card.errorText, "Fast action LLM request timed out (TimeoutError)");
+    assert.equal(card.piReview?.retries[0]?.retryRunId, "run-retry");
+  } finally {
+    await rm(runDir, { recursive: true, force: true });
   }
 });
 

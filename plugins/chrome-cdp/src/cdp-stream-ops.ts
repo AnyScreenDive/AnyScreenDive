@@ -359,6 +359,7 @@ export async function locateSessionElements(opts: {
   readonly frameWidth: number;
   readonly frameHeight: number;
   readonly text?: string;
+  readonly tag?: string;
   readonly x?: number;
   readonly y?: number;
   readonly radius?: number;

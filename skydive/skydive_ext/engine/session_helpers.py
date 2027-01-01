@@ -184,6 +184,53 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def wall_deadline_monotonic(run_started_mono: float | None, max_wall_sec: float) -> float | None:
+    """Return the absolute wall deadline covering setup, replan, and audit drain."""
+    if run_started_mono is None or max_wall_sec <= 0:
+        return None
+    return float(run_started_mono) + float(max_wall_sec)
+
+
+def remaining_budget_s(deadline: float | None) -> float | None:
+    return None if deadline is None else max(0.0, float(deadline) - time.monotonic())
+
+
+async def await_with_deadline(coro: Any, deadline: float | None) -> Any:
+    if deadline is None:
+        return await coro
+    rem = remaining_budget_s(deadline)
+    if rem is not None and rem <= 0.0:
+        if inspect.iscoroutine(coro):
+            coro.close()
+        raise TimeoutError("wall_budget_exceeded")
+    return await asyncio.wait_for(coro, timeout=rem)
+
+
+async def drain_auditor(auditor: Any, *, timeout_s: float | None) -> list[Any]:
+    fn = auditor.drain
+    if timeout_s is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            if "timeout_s" in inspect.signature(fn).parameters:
+                return await fn(timeout_s=timeout_s)
+    return await fn()
+
+
+def finalize_stage_outcome(outcome: Any, *, superseded_indices: set[int]) -> Any:
+    from skydive_ext.report import verdict as _vd
+
+    upd: dict[str, Any] = {}
+    has_audit = outcome.audit is not None and str(outcome.audit.verdict or "").strip().lower() not in ("", "skipped")
+    if (outcome.stage_index not in superseded_indices and outcome.status != "skipped") or has_audit:
+        upd["verification_state"] = _vd.resolve_verification_state(
+            outcome.audit.verdict if outcome.audit is not None else None,
+            audit_ok=outcome.audit.ok if outcome.audit is not None else None,
+            has_audit=outcome.audit is not None,
+        )
+        if outcome.audit is not None and isinstance(outcome.audit.meta, dict) and outcome.audit.meta.get("observed"):
+            upd["audit_observed"] = str(outcome.audit.meta["observed"])
+    return outcome.model_copy(update=upd) if upd else outcome
+
+
 def _safe_call(obj: Any, method: str, *args: Any, **kwargs: Any) -> Any:
     if obj is not None and hasattr(obj, method):
         with contextlib.suppress(Exception):

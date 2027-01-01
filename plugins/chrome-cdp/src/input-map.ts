@@ -5,6 +5,7 @@ export type InputModifier = "ctrl" | "alt" | "shift" | "meta";
 export type MappedCdpCommand =
   | { readonly kind: "cdp"; readonly method: string; readonly params: Record<string, unknown> }
   | { readonly kind: "history_back" }
+  | { readonly kind: "history_forward" }
   | { readonly kind: "clipboard"; readonly text: string; readonly paste: boolean }
   | { readonly kind: "resize"; readonly width: number; readonly height: number }
   | { readonly kind: "wait"; readonly durationMs: number }
@@ -343,8 +344,10 @@ export function mapDeviceInputToCdp(
       ];
     }
     case "system_key": {
-      if (event.key === "back") return [{ kind: "history_back" }];
-      if (event.key === "app_switch") return [{ kind: "noop" }];
+      const sysKey = String(event.key ?? "").trim().toLowerCase();
+      if (sysKey === "back") return [{ kind: "history_back" }];
+      if (sysKey === "forward") return [{ kind: "history_forward" }];
+      if (sysKey === "app_switch") return [{ kind: "noop" }];
       const key = normalizeKeyName(event.key);
       if (!isKnownKeyName(key)) return [{ kind: "noop" }];
       return mapDeviceInputToCdp({ type: "key", key, action: "press" }, w, h);

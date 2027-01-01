@@ -252,7 +252,11 @@ export function toRunCardActionDTO(
     title: card.title,
     status: card.status,
     outcome: (card.outcome as RunCardDTO["outcome"]) ?? null,
-    ...(typeof card.wallSec === "number" ? { durationMs: Math.round(card.wallSec * 1000) } : {}),
+    ...(typeof card.totalWallSec === "number"
+      ? { durationMs: Math.round(card.totalWallSec * 1000) }
+      : typeof card.wallSec === "number"
+        ? { durationMs: Math.round(card.wallSec * 1000) }
+        : {}),
     reportId: card.runId,
     ...(reportUrl ? { reportUrl } : card.reportURLString ? { reportUrl: card.reportURLString } : {}),
     ...(card.runDirectoryPath ? { runDirectoryPath: card.runDirectoryPath } : {}),

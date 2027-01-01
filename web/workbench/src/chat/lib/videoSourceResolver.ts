@@ -1,5 +1,5 @@
 import {
-  summarizeRunAssertionCounts, type SwiftMergedRetry, type SwiftMergedSegment,
+  isStageSuperseded, summarizeRunAssertionCounts, type SwiftMergedRetry, type SwiftMergedSegment,
   type SwiftPiStageReview, type SwiftRunCard, type SwiftStageItem,
 } from "../types.ts";
 
@@ -103,7 +103,7 @@ export function resolveRunVideoSources(card: SwiftRunCard): RunVideoSource[] {
       sources.push(s);
     }
   };
-  const active = (card.stages ?? []).filter((s) => !s.isSuperseded);
+  const active = (card.stages ?? []).filter((s) => !isStageSuperseded(s));
   const segs = Array.isArray(card.segments) ? [...card.segments].sort((a, b) => a.segmentIndex - b.segmentIndex) : [];
   const segOwned = new Set<number>();
   const segMap = new Map<number, number[]>();
@@ -156,7 +156,7 @@ export function resolveVideoTargetForStage(
   const sources = precomputed ?? resolveRunVideoSources(card);
   if (!sources.length) return null;
   const stages = card.stages ?? [];
-  const stage = stages.find((s) => !s.isSuperseded && s.index === stageIndex) ?? stages.find((s) => s.index === stageIndex);
+  const stage = stages.find((s) => !isStageSuperseded(s) && s.index === stageIndex) ?? stages.find((s) => s.index === stageIndex);
   const primary = sources.find((s) => s.kind === "primary") ?? null;
   const segs = sources.filter((s) => s.kind === "segment");
   const segment =
@@ -193,7 +193,7 @@ export const hasMaskedMultiKeyPointFailure = (st: SwiftStageItem): boolean =>
 
 export function collectAssertionDisplayRows(card: SwiftRunCard) {
   const all = card.stages ?? [];
-  const normalActive = all.filter((s) => !s.isSuperseded && s.stageStatus !== "skipped");
+  const normalActive = all.filter((s) => !isStageSuperseded(s) && s.stageStatus !== "skipped");
   const activeSet = new Set(normalActive.map((s) => s.index));
   const rescued: SwiftStageItem[] = [];
   const segIndices = new Set<number>();
@@ -209,7 +209,12 @@ export function collectAssertionDisplayRows(card: SwiftRunCard) {
     const owned = ownedBySeg.get(si);
     const belongs = (s: SwiftStageItem) => s.segmentIndex === si || Boolean(owned?.has(s.index));
     if (!normalActive.some(belongs)) {
-      for (const s of all) if (belongs(s) && !activeSet.has(s.index)) { activeSet.add(s.index); rescued.push(s); }
+      for (const s of all) {
+        if (belongs(s) && !activeSet.has(s.index) && !isStageSuperseded(s)) {
+          activeSet.add(s.index);
+          rescued.push(s);
+        }
+      }
     }
   }
   const activeStages = rescued.length ? [...normalActive, ...rescued].sort((a, b) => a.index - b.index) : normalActive;
@@ -226,13 +231,15 @@ export function collectAssertionDisplayRows(card: SwiftRunCard) {
 export function computeRunCardHeaderCounts(card: SwiftRunCard) {
   const { activeStages, displayRows, assertStages } = collectAssertionDisplayRows(card);
   const counts = summarizeRunAssertionCounts(displayRows, assertStages, card.inconclusiveCount);
-  const totalAssertions = counts.passedCount + counts.failedCount + counts.inconclusiveCount + counts.skippedCount;
+  const totalAssertions =
+    counts.passedCount + counts.failedCount + counts.inconclusiveCount + counts.skippedCount + counts.unverifiedCount;
   const totalSteps = card.totalStages > 0 ? card.totalStages : activeStages.length;
   const hasPureActionStages = assertStages.length > 0 && assertStages.length < totalSteps;
   const showAssertionBreakdown = totalAssertions > 0 && (hasPureActionStages || totalAssertions !== totalSteps);
   return {
     passedAssertions: counts.passedCount,
     totalAssertions,
+    unverifiedAssertions: counts.unverifiedCount,
     totalSteps,
     showAssertionBreakdown,
   };

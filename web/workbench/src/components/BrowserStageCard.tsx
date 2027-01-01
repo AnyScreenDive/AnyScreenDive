@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   Camera,
@@ -79,6 +79,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
   const [capturing, setCapturing] = useState(false);
   const [isUrlFocused, setIsUrlFocused] = useState(false);
+  const handleLiveHandleReady = useCallback((h: LiveViewportHandle | null) => {
+    handleRef.current = h;
+  }, []);
 
   const liveView = p.device.liveView ?? null;
   const liveViewPath =
@@ -154,7 +157,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const connected = liveViewPath ? isLiveReady && liveConnected : tel.connected;
   const trimmedUrl = (p.currentUrl || "").trim();
   const isBlank =
-    isLiveReady && !isNavLoading && connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl === "about:blank";
+    isLiveReady && !isNavLoading && connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl.toLowerCase() === "about:blank";
 
   const statusColor = liveViewPath && viewState === "preparing"
     ? "var(--wb-accent)"
@@ -295,7 +298,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             <button
               type="button"
               className={`hidden @[340px]:inline-flex ${ICON_BTN_BASE}`}
-              disabled={!connected || !isLiveReady}
+              disabled={!connected || !isLiveReady || isNavLoading}
               onClick={() => p.onAction("back")}
               title={t("viewport.browserBack", "Back")}
               aria-label={t("viewport.browserBack", "Back")}
@@ -305,7 +308,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             <button
               type="button"
               className={`hidden @[340px]:inline-flex ${ICON_BTN_BASE}`}
-              disabled={!connected || !isLiveReady}
+              disabled={!connected || !isLiveReady || isNavLoading}
               onClick={() => p.onAction("forward")}
               title={t("viewport.browserForward", "Forward")}
               aria-label={t("viewport.browserForward", "Forward")}
@@ -345,6 +348,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               ref={urlInputRef}
               className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text truncate disabled:cursor-not-allowed"
               placeholder={t("viewport.urlPlaceholder", "Enter URL…")}
+              aria-label={t("viewport.addressBar", "Address bar")}
               title={displayedUrl || undefined}
               disabled={!isLiveReady}
               value={displayedUrl}
@@ -355,6 +359,15 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               onBlur={() => {
                 setIsUrlFocused(false);
                 p.onUrlFocusChange?.(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsUrlFocused(false);
+                  p.onUrlFocusChange?.(false);
+                  e.currentTarget.blur();
+                }
               }}
               onChange={(e) => p.onUrlDraftChange(e.target.value)}
               spellCheck={false}
@@ -522,9 +535,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               variant="bare"
               onGeneration={p.onGeneration}
               onTelemetry={setTel}
-              onHandleReady={(h) => {
-                handleRef.current = h;
-              }}
+              onHandleReady={handleLiveHandleReady}
             />
           )}
           {navError && (

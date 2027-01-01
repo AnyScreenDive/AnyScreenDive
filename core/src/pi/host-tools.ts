@@ -27,7 +27,7 @@ import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/e
 import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceTool } from "./device-host-tools.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
 import { computeTaskRemainingSec, resolveEffectiveSkydiveMaxWallSec } from "../skydive/budget.ts";
-import { deriveVerificationState } from "../skydive/live-reducer.ts";
+import { deriveVerificationState, type SkydiveRunCardState, type SkydiveStageState } from "../skydive/live-reducer.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { executeRenderUiParams, type AgUiSurface } from "./pure-agui.ts";
 import {
@@ -78,6 +78,7 @@ export interface HostToolsContext {
     input: Omit<SkydiveRunRequest, "pluginId" | "deviceId" | "platform" | "signal" | "onProgress">,
     signal?: AbortSignal,
     onProgress?: (text: string, stageIndex?: number | null, stageTotal?: number | null, phase?: string) => void,
+    onCardUpdate?: (card: SkydiveRunCardState) => void,
   ) => Promise<SkydiveRunResult>;
   readonly getDefaultSkydiveConfig: () => Pick<
     SkydiveRunRequest,
@@ -214,6 +215,120 @@ function isWebDeviceContext(ctx: Pick<HostToolsContext, "platform" | "pluginId">
   return platform === "web" || platform === "browser" || ctx.pluginId === "chrome-cdp";
 }
 
+function isPathInside(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/** Converts a run-card artifact URL or run-relative path into a readable local filesystem path. */
+function toLocalFramePath(runDir: string, raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const root = runDir.trim() ? path.resolve(runDir) : "";
+  const artifact = /^\/api\/v1\/reports\/[^/]+\/artifacts\/(.+)$/.exec(trimmed.split(/[?#]/)[0] ?? "");
+  if (artifact && root) {
+    try {
+      const rel = artifact[1]!.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment)).join("/");
+      const resolved = path.resolve(root, rel);
+      return isPathInside(root, resolved) ? resolved : null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^(?:https?:)?\/\//i.test(trimmed) || /^(?:data|blob):/i.test(trimmed)) return null;
+  if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
+  if (!root) return trimmed;
+  const resolved = path.resolve(root, trimmed.replace(/\\/g, "/"));
+  return isPathInside(root, resolved) ? resolved : null;
+}
+
+function firstLocalFramePath(runDir: string, candidates: readonly (string | null | undefined)[]): string | null {
+  for (const raw of candidates) {
+    const local = toLocalFramePath(runDir, raw);
+    if (local) return local;
+  }
+  return null;
+}
+
+interface PiStageSummaryOptions {
+  readonly includeFrames?: boolean;
+  readonly includeAssertions?: boolean;
+  readonly frameLimit?: number;
+  readonly evidenceLimit?: number;
+  readonly observedLimit?: number;
+  readonly nameLimit?: number;
+}
+
+function buildPiStageSummaries(
+  cardStages: readonly SkydiveStageState[],
+  runDir: string,
+  opts: PiStageSummaryOptions = {},
+): Array<Record<string, unknown>> {
+  const includeFrames = opts.includeFrames !== false;
+  const includeAssertions = opts.includeAssertions !== false;
+  const evidenceLimit = opts.evidenceLimit ?? 400;
+  const observedLimit = opts.observedLimit ?? 800;
+  const nameLimit = opts.nameLimit ?? 140;
+  return cardStages.flatMap((st) => {
+    const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
+    if (status === "pending") return [];
+    const rawVerdict =
+      st.auditVerdict ?? (st.auditPassed === true ? "pass" : st.auditPassed === false ? "fail" : st.stageStatus ?? null);
+    const verificationState = st.verificationState ?? deriveVerificationState(st);
+    const verdict =
+      verificationState === "executed_unverified" && (rawVerdict === "pass" || rawVerdict === "done")
+        ? "executed_unverified"
+        : rawVerdict;
+    const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
+    const observed = st.auditObserved ?? st.keyPoints?.find((kp) => kp.observed)?.observed ?? null;
+    const evidenceFrame = firstLocalFramePath(runDir, [st.evidenceFrame, st.frameRelativePath, st.framePaths?.at(-1)]);
+    const stageRec = st as unknown as Record<string, unknown>;
+    const finalReflectionRaw =
+      stageRec.finalReflection ?? stageRec.final_reflection ?? stageRec.finalNote ?? stageRec.final_note;
+    const finalReflection =
+      typeof finalReflectionRaw === "string" && finalReflectionRaw.trim()
+        ? slicePrefixSafe(finalReflectionRaw.trim(), 600)
+        : null;
+    const frameLimit = opts.frameLimit ?? (st.isSuperseded ? 4 : 16);
+    const frames = includeFrames && st.framePaths?.length
+      ? Object.fromEntries(
+          st.framePaths.slice(0, frameLimit).flatMap((p, i) => {
+            const local = toLocalFramePath(runDir, p);
+            return local ? [[`F${i + 1}`, local] as [string, string]] : [];
+          }),
+        )
+      : undefined;
+    const assertions = includeAssertions && st.keyPoints?.length
+      ? st.keyPoints.map((kp) => {
+          const framePath = kp.framePath ? toLocalFramePath(runDir, kp.framePath) : null;
+          return {
+            point: kp.point,
+            ok: kp.ok,
+            ...(kp.verdict ? { verdict: kp.verdict } : {}),
+            ...(kp.inconclusive ? { inconclusive: true } : {}),
+            ...(kp.observed || kp.evidence ? { evidence: slicePrefixSafe(kp.observed || kp.evidence, 220) } : {}),
+            ...(kp.observed ? { observed: slicePrefixSafe(kp.observed, 600) } : {}),
+            ...(framePath ? { framePath } : {}),
+          };
+        })
+      : undefined;
+    return [{
+      stageIndex: st.index,
+      name: slicePrefixSafe(st.act || `Stage ${st.index}`, nameLimit),
+      status,
+      verificationState,
+      ...(verdict ? { outcome: verdict } : {}),
+      ...(st.isSuperseded ? { superseded: true } : {}),
+      ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, evidenceLimit) } : {}),
+      ...(observed ? { observed: slicePrefixSafe(observed, observedLimit) } : {}),
+      ...(evidenceFrame ? { evidenceFrame } : {}),
+      ...(finalReflection ? { finalReflection } : {}),
+      ...(frames && Object.keys(frames).length ? { frames } : {}),
+      ...(assertions ? { assertions } : {}),
+    }];
+  });
+}
+
 export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, extension?: CorePiExtensionHooks): HostToolDefinition[] {
   const extraActions = extension?.extraDeviceControlActions?.(ctx) ?? [];
   const browserKeys = isWebDeviceContext(ctx)
@@ -283,30 +398,84 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         deadlineMs: taskDeadlineMs,
       });
       const effectiveMaxWallSec = budget.effectiveMaxWallSec;
-      const result = await ctx.runSkydive(
-        {
-          ...defaults,
-          ...runOptions,
-          prompt,
-          ...(targetGeneration !== undefined ? { targetGeneration } : {}),
-          ...(effectiveMaxWallSec !== undefined ? { maxWallSec: effectiveMaxWallSec } : {}),
-          ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
-          maxSteps,
-          hasWriteAction: Boolean(hasWriteAction),
-          noSidecarAudit: Boolean(noSidecarAudit),
-          ...(cookiesFile ? { cookiesFile } : {}),
-          ...(headersFile ? { headersFile } : {}),
-          ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-          ...(httpMockFiles?.length ? { httpMockFiles } : {}),
-        },
-        signal,
-        (text, stageIndex, stageTotal, phase) => {
+      const CARD_PUSH_INTERVAL_MS = 150;
+      let lastCardPushAt = 0;
+      let cardTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingCard: SkydiveRunCardState | null = null;
+      const emitLiveRunCard = (card: SkydiveRunCardState, force = false): void => {
+        pendingCard = card;
+        const now = Date.now();
+        const elapsed = now - lastCardPushAt;
+        const send = (): void => {
+          if (cardTimer) {
+            clearTimeout(cardTimer);
+            cardTimer = null;
+          }
+          if (!pendingCard) return;
+          const snapshot = structuredClone(pendingCard);
+          pendingCard = null;
+          lastCardPushAt = Date.now();
+          ctx.onRunCard?.(callId, snapshot);
+          const stages = Array.isArray(snapshot.stages) ? snapshot.stages : [];
+          const ticks = Array.isArray(snapshot.ticks) ? snapshot.ticks : [];
+          const activeStage =
+            stages.find((stage) => !stage.isSuperseded && !stage.execDone) ??
+            [...stages].reverse().find((stage) => !stage.isSuperseded);
+          const text =
+            `Run ${snapshot.status} · ${snapshot.stagesPassed ?? 0}/${snapshot.totalStages ?? 0} stage(s)` +
+            (ticks.length ? ` · ${ticks.length} tick(s)` : "");
           onUpdate?.({
             content: [{ type: "text", text }],
-            details: { callId, text, stageIndex: stageIndex ?? undefined, stageTotal: stageTotal ?? undefined, phase },
+            details: {
+              callId,
+              text,
+              stageIndex: activeStage?.index ?? undefined,
+              stageTotal: snapshot.totalStages || undefined,
+              phase: snapshot.isTerminal ? "done" : "running",
+              runCard: snapshot,
+            },
           });
-        },
-      );
+        };
+        if (force || lastCardPushAt === 0 || elapsed >= CARD_PUSH_INTERVAL_MS) {
+          send();
+        } else if (!cardTimer) {
+          cardTimer = setTimeout(send, Math.max(10, CARD_PUSH_INTERVAL_MS - elapsed));
+          cardTimer.unref?.();
+        }
+      };
+      let result: SkydiveRunResult;
+      try {
+        result = await ctx.runSkydive(
+          {
+            ...defaults,
+            ...runOptions,
+            prompt,
+            ...(targetGeneration !== undefined ? { targetGeneration } : {}),
+            ...(effectiveMaxWallSec !== undefined ? { maxWallSec: effectiveMaxWallSec } : {}),
+            ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
+            maxSteps,
+            hasWriteAction: Boolean(hasWriteAction),
+            noSidecarAudit: Boolean(noSidecarAudit),
+            ...(cookiesFile ? { cookiesFile } : {}),
+            ...(headersFile ? { headersFile } : {}),
+            ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+            ...(httpMockFiles?.length ? { httpMockFiles } : {}),
+          },
+          signal,
+          (text, stageIndex, stageTotal, phase) => {
+            onUpdate?.({
+              content: [{ type: "text", text }],
+              details: { callId, text, stageIndex: stageIndex ?? undefined, stageTotal: stageTotal ?? undefined, phase },
+            });
+          },
+          (card) => emitLiveRunCard(card),
+        );
+      } finally {
+        if (cardTimer) {
+          clearTimeout(cardTimer);
+          cardTimer = null;
+        }
+      }
       if (result.hasWriteAction) {
         const attempted = result.card?.attemptedWriteTools?.length
           ? result.card.attemptedWriteTools
@@ -317,60 +486,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           ctx.onWriteActionLatched?.();
         }
       }
-      ctx.onRunCard?.(callId, result.card);
+      emitLiveRunCard(result.card, true);
+      const runDir = result.runDirectoryPath;
       const cardStages = result.card?.stages ?? [];
-      const stages = cardStages.flatMap((st) => {
-        const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
-        if (status === "pending") return [];
-        const rawVerdict =
-          st.auditVerdict ?? (st.auditPassed === true ? "pass" : st.auditPassed === false ? "fail" : st.stageStatus ?? null);
-        const verificationState = st.verificationState ?? deriveVerificationState(st);
-        const verdict =
-          verificationState === "executed_unverified" && (rawVerdict === "pass" || rawVerdict === "done")
-            ? "executed_unverified"
-            : rawVerdict;
-        const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
-        const observed = st.auditObserved ?? st.keyPoints?.find((kp) => kp.observed)?.observed ?? null;
-        const evidenceFrame = st.frameRelativePath ?? st.framePaths?.at(-1) ?? null;
-        const stageRec = st as unknown as Record<string, unknown>;
-        const finalReflectionRaw =
-          stageRec.finalReflection ?? stageRec.final_reflection ?? stageRec.finalNote ?? stageRec.final_note;
-        const finalReflection =
-          typeof finalReflectionRaw === "string" && finalReflectionRaw.trim()
-            ? slicePrefixSafe(finalReflectionRaw.trim(), 600)
-            : null;
-        const frameLimit = st.isSuperseded ? 4 : 16;
-        const frames = st.framePaths?.length
-          ? Object.fromEntries(st.framePaths.slice(0, frameLimit).map((p, i) => [`F${i + 1}`, p]))
-          : undefined;
-        const assertions = st.keyPoints?.length
-          ? st.keyPoints.map((kp) => ({
-              point: kp.point,
-              ok: kp.ok,
-              ...(kp.verdict ? { verdict: kp.verdict } : {}),
-              ...(kp.inconclusive ? { inconclusive: true } : {}),
-              ...(kp.observed || kp.evidence ? { evidence: slicePrefixSafe(kp.observed || kp.evidence, 220) } : {}),
-              ...(kp.observed ? { observed: slicePrefixSafe(kp.observed, 600) } : {}),
-              ...(kp.framePath ? { framePath: kp.framePath } : {}),
-            }))
-          : undefined;
-        return [
-          {
-            stageIndex: st.index,
-            name: slicePrefixSafe(st.act || `Stage ${st.index}`, 140),
-            status,
-            verificationState,
-            ...(verdict ? { outcome: verdict } : {}),
-            ...(st.isSuperseded ? { superseded: true } : {}),
-            ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, 400) } : {}),
-            ...(observed ? { observed: slicePrefixSafe(observed, 800) } : {}),
-            ...(evidenceFrame ? { evidenceFrame } : {}),
-            ...(finalReflection ? { finalReflection } : {}),
-            ...(frames ? { frames } : {}),
-            ...(assertions ? { assertions } : {}),
-          },
-        ];
-      });
+      const stages = buildPiStageSummaries(cardStages, runDir);
       const activeCardStages = cardStages.filter((st) => {
         const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
         return !st.isSuperseded && status !== "pending";
@@ -384,29 +503,39 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       const stagesPassed = activeCardStages.length > 0 ? verifiedStages : result.stagesPassed;
       const totalStages = result.totalStages || activeCardStages.length;
       const ledger = result.card?.crossStageLedger?.length
-        ? result.card.crossStageLedger.map((entry) => ({
-            key: entry.key,
-            value: entry.value,
-            stageIndex: entry.stageIndex,
-            ...(entry.framePath ? { framePath: entry.framePath } : {}),
-            ...(entry.source ? { source: entry.source } : {}),
-            ...(entry.verified !== undefined ? { verified: entry.verified } : {}),
-          }))
+        ? result.card.crossStageLedger.map((entry) => {
+            const framePath = entry.framePath ? toLocalFramePath(runDir, entry.framePath) : null;
+            return {
+              key: entry.key,
+              value: entry.value,
+              stageIndex: entry.stageIndex,
+              ...(framePath ? { framePath } : {}),
+              ...(entry.source ? { source: entry.source } : {}),
+              ...(entry.verified !== undefined ? { verified: entry.verified } : {}),
+            };
+          })
         : undefined;
       const failedStages = stages?.filter((stage) =>
-        ["fail", "failed", "error", "impossible", "inconclusive"].includes(stage.outcome ?? stage.status)).slice(0, 8);
+        ["fail", "failed", "error", "impossible", "inconclusive", "max_steps", "timeout", "interrupted"].includes(String(stage.outcome ?? stage.status ?? ""))).slice(0, 8);
       const reviewStages = cardStages
         .filter((st) => st.auditVerdict === "inconclusive" || st.auditVerdict === "fail" || (st.roiCrops?.length ?? 0) > 0)
         .slice(0, 4)
-        .map((st) => ({
-          stageIndex: st.index,
-          name: slicePrefixSafe(st.act, 80),
-          verificationState: st.verificationState ?? deriveVerificationState(st),
-          ...(st.auditVerdict ? { outcome: st.auditVerdict } : {}),
-          ...(st.isSuperseded ? { superseded: true } : {}),
-          ...(st.frameRelativePath ? { framePath: st.frameRelativePath } : {}),
-          ...(st.framePaths?.length ? { framePaths: st.framePaths.slice(-3) } : {}),
-        }));
+        .map((st) => {
+          const framePath = st.frameRelativePath ? toLocalFramePath(runDir, st.frameRelativePath) : null;
+          const framePaths = st.framePaths?.slice(-3).flatMap((p) => {
+            const local = toLocalFramePath(runDir, p);
+            return local ? [local] : [];
+          });
+          return {
+            stageIndex: st.index,
+            name: slicePrefixSafe(st.act, 80),
+            verificationState: st.verificationState ?? deriveVerificationState(st),
+            ...(st.auditVerdict ? { outcome: st.auditVerdict } : {}),
+            ...(st.isSuperseded ? { superseded: true } : {}),
+            ...(framePath ? { framePath } : {}),
+            ...(framePaths?.length ? { framePaths } : {}),
+          };
+        });
       const forensics = result.forensics?.slice(0, 3).map((item) => ({
         stageIndex: item.stageIndex,
         cookie_warnings: item.cookieWarnings?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
@@ -426,6 +555,31 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           : undefined;
       const totalWallSec = result.card?.totalWallSec ?? result.totalWallSec ?? null;
       const taskRemainingSec = computeTaskRemainingSec(taskDeadlineMs);
+      const retry = result.retry;
+      const retryStages = retry
+        ? buildPiStageSummaries(retry.retryStages, retry.retryRunDirectoryPath, {
+            includeFrames: false,
+            includeAssertions: false,
+            evidenceLimit: 300,
+            observedLimit: 400,
+            nameLimit: 120,
+          })
+        : [];
+      const retryFields = retry
+        ? {
+            retryRunId: retry.retryRunId,
+            retryOutcome: retry.retryOutcome,
+            retryStatus: retry.retryStatus,
+            ...(retry.retryFailureKind ? { retryFailureKind: retry.retryFailureKind } : {}),
+            retryStagesPassed: retry.retryStagesPassed,
+            retryTotalStages: retry.retryTotalStages,
+            retryInconclusiveCount: retry.retryInconclusiveCount,
+            retryWallSec: retry.retryWallSec,
+            ...(retry.retryTotalWallSec !== null ? { retryTotalWallSec: retry.retryTotalWallSec } : {}),
+            ...(retry.retryError ? { retryError: slicePrefixSafe(retry.retryError, 300) } : {}),
+            ...(retryStages.length ? { retryStages } : {}),
+          }
+        : null;
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
@@ -444,7 +598,9 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         ...(taskRemainingSec !== null ? { taskRemainingSec: Math.round(taskRemainingSec * 10) / 10 } : {}),
         wallSec: result.wallSec,
         ...(totalWallSec !== null ? { totalWallSec } : {}),
-        runDirectoryPath: result.runDirectoryPath,
+        runDirectoryPath: runDir,
+        ...(runDir ? { framesDir: path.join(runDir, "frames") } : {}),
+        ...(retryFields ?? {}),
         hasVideo: result.hasVideo,
         error: result.error,
         ...(stages?.length ? { stages } : {}),
@@ -464,6 +620,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         ...(totalWallSec !== null ? { totalWallSec } : {}),
         ...(effectiveMaxWallSec !== undefined ? { effectiveMaxWallSec } : {}),
         ...(taskRemainingSec !== null ? { taskRemainingSec: Math.round(taskRemainingSec * 10) / 10 } : {}),
+        ...(retryFields ?? {}),
         runCard: result.card,
       });
     },

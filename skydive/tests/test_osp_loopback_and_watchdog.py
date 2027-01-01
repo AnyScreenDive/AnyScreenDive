@@ -214,6 +214,7 @@ def test_stdin_eof_watchdog_flushes_interrupted_report_within_5s(tmp_path: Path)
             str(tmp_path),
             "--platform",
             "web",
+            "--has-write-action",
             "--quiet",
         ],
         stdin=subprocess.PIPE,
@@ -234,7 +235,9 @@ def test_stdin_eof_watchdog_flushes_interrupted_report_within_5s(tmp_path: Path)
     card = json.loads((tmp_path / "wd_run" / "run-card.json").read_text(encoding="utf-8"))
     assert summary["meta"]["interrupted"] is True
     assert summary["passed"] is False
+    assert summary["has_write_action"] is True
     assert card["status"] == "interrupted"
+    assert card["hasWriteAction"] is True
 
 
 def _generate_loopback_ca_and_leaf(tmp_path: Path, openssl_bin: str) -> tuple[Path, Path, Path]:

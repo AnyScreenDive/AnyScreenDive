@@ -242,13 +242,7 @@ def _parse_audit_json(raw: str, *, expected_key_points: int = 0, require_key_poi
 
 
 def _is_valid_image_bytes(data: bytes | None) -> bool:
-    if not data or len(data) < 4:
-        return False
-    return (
-        (data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9")
-        or data[:8] == b"\x89PNG\r\n\x1a\n"
-        or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
-    )
+    return bool(data and len(data) >= 4 and ((data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9") or data[:8] == b"\x89PNG\r\n\x1a\n" or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")))
 
 
 def _frame_to_data_url(frame: ScreenFrame, *, max_edge: int = 1470, quality: int = 65) -> str:
@@ -285,10 +279,8 @@ def dedup_frames_by_sha1(
             continue
         items = [it for it in items if it[2] != h]
         items.append((fr, labels[i] if has_labels else None, h))
-    kept_frames = [it[0] for it in items]
-    if not has_labels:
-        return kept_frames, None
-    return kept_frames, [str(it[1] or "") for it in items]
+    kept = [it[0] for it in items]
+    return (kept, [str(it[1] or "") for it in items]) if has_labels else (kept, None)
 
 
 def _accumulate_usage(
@@ -430,10 +422,8 @@ class SidecarAuditor:
 
         ap = get_active_extension().auditor_policy
         ext_default = ap.tier2_strong_model if ap is not None else ""
-        return (
-            str(self._tier2_model or os.environ.get("SKYDIVE_AUDIT_TIER2_MODEL") or ext_default or DEFAULT_TIER2_STRONG_MODEL).strip()
-            or primary_model
-        )
+        eff = str(self._tier2_model or os.environ.get("SKYDIVE_AUDIT_TIER2_MODEL") or ext_default or DEFAULT_TIER2_STRONG_MODEL).strip()
+        return eff or primary_model
 
     def _resolve_tier2_fallback_model(self) -> str:
         from skydive_ext.extensions import get_active_extension
@@ -543,15 +533,35 @@ class SidecarAuditor:
         self._tasks.append(task)
         self._tasks_by_stage[stage_index] = task
 
-    async def drain(self) -> list[AuditResult]:
+    async def drain(self, *, timeout_s: float | None = None) -> list[AuditResult]:
+        deadline = (time.monotonic() + max(0.0, float(timeout_s))) if timeout_s is not None else None
+        timed_out = False
         if self._deferred:
             batch, self._deferred = list(self._deferred), []
-            for job in batch:
-                await self._run_audit(**job)
+            if deadline is None:
+                for job in batch:
+                    await self._run_audit(**job)
+            else:
+                self._tasks.extend(asyncio.create_task(self._run_audit(**job)) for job in batch)
         while self._tasks:
             batch, self._tasks = list(self._tasks), []
-            await asyncio.gather(*batch, return_exceptions=True)
+            rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+            done, pending = (set(), batch) if rem == 0.0 else await asyncio.wait(batch, timeout=rem)
+            if done:
+                await asyncio.gather(*done, return_exceptions=True)
+            if pending:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                timed_out = True
+                break
         self._tasks_by_stage.clear()
+        if timed_out:
+            for si in sorted(self._pending_stages - self._cancelled_stages):
+                self._record(AuditResult(
+                    run_id=self.run_id, stage_index=si, ok=False, verdict="inconclusive",
+                    why="audit wall-budget timeout before completion", tier=1, meta={"audit_timeout": True},
+                ))
         return self.completed_results()
 
     async def aclose(self) -> None:

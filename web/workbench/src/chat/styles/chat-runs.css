@@ -121,6 +121,14 @@
     border: 0.75px solid var(--amber-border); background: var(--amber-bg); color: var(--amber-fg);
     font-size: 10.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; flex-shrink: 0;
   }
+  .run-failure-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1.5px 7px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; flex-shrink: 0;
+    border: 0.75px solid transparent;
+    &.is-error { background: var(--red-pill); color: var(--red); border-color: var(--red-border); }
+    &.is-warn { background: var(--amber-pill-bg); color: var(--amber-fg); border-color: var(--amber-border); }
+    &.is-neutral { background: var(--surface-pill); color: var(--orange); border-color: var(--border); }
+  }
   .tick-toggle {
     border: 0; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px;
     font-weight: 500; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; padding: 2px 5px; border-radius: 6px;
@@ -164,6 +172,7 @@
     &.is-passed { background: var(--green-pill); color: var(--green); }
     &.is-auditing { background: var(--accent-soft); color: var(--accent-text); }
     &.is-inconclusive { background: var(--amber-pill-bg); color: var(--amber-fg); border: 0.75px solid var(--amber-border); }
+    &.is-unverified { background: var(--amber-pill-bg); color: var(--amber-fg); border: 0.75px solid var(--amber-border); }
     &.is-roi { background: var(--m4-roi-soft); color: var(--m4-roi-accent); border: 0.75px solid var(--m4-roi-border); }
   }
   .live-ticker {
@@ -277,6 +286,7 @@
     &.is-pass { background: var(--green-pill); color: var(--green); }
     &.is-fail { background: var(--red-pill); color: var(--red); }
     &.is-skip { background: var(--surface-pill); color: var(--text-secondary); }
+    &.is-unverified { background: var(--amber-pill-bg); color: var(--amber-fg); border: 0.75px solid var(--amber-border); }
     &.is-inconclusive { background: var(--amber-pill-bg); color: var(--amber-fg); border: 0.75px solid var(--amber-border); }
   }
   .assert-chip { font-size: 11px; padding: 1.5px 7px; }
@@ -310,6 +320,7 @@
     width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
     &.is-pass { background: var(--green); }
     &.is-fail { background: var(--red); }
+    &.is-unverified { background: var(--amber); }
     &.is-inconclusive { background: var(--amber); }
     &.is-neutral { background: var(--text-tertiary); }
   }

@@ -16,7 +16,7 @@ from skydive_ext.devices.settle import compute_proportional_scroll_span
 from skydive_ext.tools.protocol import AppToolkit, ToolResult
 from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
 
-from ._runtime_alerts import ExtActionResult, format_system_alert_note
+from ._runtime_alerts import ExtActionResult, format_app_tool_observation, format_system_alert_note
 from .credentials import DEFAULT_TOOL_TIMEOUT_S, mask_secret_args, redact_text_secrets
 from .parser_ext import _URL_PLACEHOLDER_RE, resolve_url_placeholder
 
@@ -114,6 +114,7 @@ class CompositeMobileExecutor:
         tool_arg_enricher: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         open_url_dedup_window_s: float = DEFAULT_OPEN_URL_DEDUP_WINDOW_S,
         open_url_dedup_settle_s: float = DEFAULT_OPEN_URL_DEDUP_SETTLE_S,
+        has_write_action: bool | None = None,
     ) -> None:
         self.device, self.registry, self.toolkit = device, registry, toolkit
         self.target_package, self.coord_space, self.global_urls = target_package, coord_space, dict(global_urls or {})
@@ -122,6 +123,8 @@ class CompositeMobileExecutor:
         self.open_url_dedup_window_s = max(0.0, float(open_url_dedup_window_s))
         self.open_url_dedup_settle_s = max(0.0, float(open_url_dedup_settle_s))
         self._last_tap_at, self._stage_opened_urls = 0.0, {}
+        # ``None`` preserves conservative legacy tracking for callers that do not declare task mode.
+        self.task_has_write_action = has_write_action
         self.has_write_action = False
         self.attempted_write_tools: list[str] = []
         self.last_settled_frame: ScreenFrame | None = None
@@ -139,6 +142,9 @@ class CompositeMobileExecutor:
         clean = str(name or "").strip()
         if clean and clean not in self.attempted_write_tools:
             self.attempted_write_tools.append(clean)
+
+    def _tracks_gui_writes(self) -> bool:
+        return self.task_has_write_action is not False
 
     def _resolve_canonical_url(self, raw_url: str) -> str | None:
         if not (cleaned := (raw_url or "").strip()):
@@ -287,7 +293,7 @@ class CompositeMobileExecutor:
     ) -> ActionResult:
         completed_mono = time.monotonic()
         self.last_action_completed_mono, self.last_action_completed_wall = completed_mono, time.time()
-        if ok and verb in _GUI_WRITE_VERBS:
+        if ok and verb in _GUI_WRITE_VERBS and self._tracks_gui_writes():
             self._record_write_action(verb)
         if self.settle_after_action and settle and error not in ("STALE_TARGET_GENERATION", "stale_target_generation") and not outcome_unknown and not fatal:
             self.last_settled_frame = await _try_wait_settled(self.device, verb, pre_ref, is_video_feed=is_video)
@@ -357,8 +363,8 @@ class CompositeMobileExecutor:
         tkey = tool_name.strip().lower()
         if tr.ok and tkey == "open_url" and (opened := self._resolve_canonical_url(str(params.get("url") or ""))):
             self._stage_opened_urls[opened] = time.monotonic()
-        if (self.device.platform == "web" or tkey in _BUILTIN_ALERT_TOOLS) and tr.summary:
-            self.last_action_feedback = tr.summary[:400]
+        if (self.device.platform == "web" or tkey in _BUILTIN_ALERT_TOOLS) and (tr.summary or tr.data):
+            self.last_action_feedback = format_app_tool_observation(tr.summary, tr.data)
         is_unk = (tr.error == "outcome_unknown") or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown")
         is_fat = bool(tr.fatal or is_unk)
         err = "outcome_unknown" if is_unk else (None if tr.ok else (tr.error or tr.summary or "app_tool_failed"))

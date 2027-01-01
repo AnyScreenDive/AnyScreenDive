@@ -36,7 +36,7 @@ export function resolveEffectiveSkydiveMaxWallSec(input: {
   const remainingSec = computeTaskRemainingSec(input.deadlineMs, input.nowMs);
   if (remainingSec === null) {
     return {
-      effectiveMaxWallSec: requestedValid ?? undefined,
+      effectiveMaxWallSec: requestedValid !== null ? Math.max(1, Math.floor(requestedValid)) : undefined,
       requestedMaxWallSec: requested,
       remainingSec: null,
       clamped: false,
@@ -47,7 +47,8 @@ export function resolveEffectiveSkydiveMaxWallSec(input: {
   const budgetSec = Math.max(0, remainingSec - margin);
   const floorSec = Math.min(minWall, Math.max(1, remainingSec));
   const capped = Math.max(floorSec, Math.min(requested, budgetSec));
-  const effectiveMaxWallSec = Math.round(capped * 1000) / 1000;
+  // Skydive CLI `--max-wall-sec` is argparse `type=int`: always return a strict positive integer.
+  const effectiveMaxWallSec = Math.max(1, Math.floor(capped));
   return {
     effectiveMaxWallSec,
     requestedMaxWallSec: requested,

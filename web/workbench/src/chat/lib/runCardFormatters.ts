@@ -1,4 +1,4 @@
-import { chatPick } from "./chatI18n";
+import { chatPick } from "./chatI18n.ts";
 
 export const TIER_LABELS: Record<string, string> = {
   get pi() { return chatPick("Pi Review", "Pi 复核"); },
@@ -92,6 +92,30 @@ export function normalizeLiveLine(raw: string): string {
     .replace(/\bpress[\s_]+enter\b/gi, () => chatPick("Press Enter", "回车确认"));
 }
 
+const LIVE_RUN_PROGRESS_RE =
+  /^Run\s+([A-Za-z]+)\s*·\s*(\d+)\/(\d+)\s+stage(?:\(s\)|s?)(?:\s*·\s*(\d+)\s+tick(?:\(s\)|s?))?$/i;
+
+/** Localizes the core live-progress line (`Run running · 0/2 stage(s) · 15 tick(s)`) for the active UI language. */
+export function localizeLiveRunProgressLine(raw: string): string {
+  const line = normalizeLiveLine(raw);
+  const match = LIVE_RUN_PROGRESS_RE.exec(line.trim());
+  if (!match) return line;
+  const [, statusRaw, passed, total, ticks] = match;
+  const token = normalizeRunStatusToken(statusRaw);
+  const statusLabel =
+    token === "compiling" ? chatPick("Planning", "规划中")
+    : token === "running" ? chatPick("Running", "执行中")
+    : token === "passed" ? chatPick("Passed", "已通过")
+    : token === "failed" ? chatPick("Failed", "未通过")
+    : token === "inconclusive" ? chatPick("Inconclusive", "无法确认")
+    : token === "stopped" ? chatPick("Stopped", "已停止")
+    : token === "interrupted" ? chatPick("Interrupted", "已中断")
+    : statusRaw!;
+  const stagesLabel = chatPick(`${passed}/${total} stage(s)`, `${passed}/${total} 步`);
+  const ticksLabel = ticks ? chatPick(`${ticks} tick(s)`, `${ticks} 次操作`) : "";
+  return [statusLabel, stagesLabel, ticksLabel].filter(Boolean).join(" · ");
+}
+
 export function formatActionLabel(verb: string, summary: string): string {
   const v = verb.trim().toLowerCase();
   const cleaned = normalizeChineseEllipsis(
@@ -167,4 +191,156 @@ export function formatEffortBadge(raw?: string | null): string | null {
   if (!effort || effort === "none" || effort === "off") return null;
   const label = EFFORT_LABELS[effort] ?? effort;
   return chatPick(`${label} thinking`, `${label}思考`);
+}
+
+export type RunStatusToken =
+  | "compiling"
+  | "running"
+  | "passed"
+  | "failed"
+  | "inconclusive"
+  | "stopped"
+  | "interrupted";
+
+const STATUS_TOKEN_ALIASES: Readonly<Record<string, RunStatusToken>> = {
+  compiling: "compiling",
+  planning: "compiling",
+  "planning task": "compiling",
+  running: "running",
+  executing: "running",
+  "in progress": "running",
+  pass: "passed",
+  passed: "passed",
+  ok: "passed",
+  completed: "passed",
+  complete: "passed",
+  success: "passed",
+  succeeded: "passed",
+  done: "passed",
+  fail: "failed",
+  failed: "failed",
+  error: "failed",
+  failure: "failed",
+  inconclusive: "inconclusive",
+  uncertain: "inconclusive",
+  impossible: "inconclusive",
+  unknown: "inconclusive",
+  stopped: "stopped",
+  cancelled: "stopped",
+  canceled: "stopped",
+  interrupted: "interrupted",
+  aborted: "interrupted",
+};
+
+/** Maps both structured status tokens and localized backend status labels to a canonical token. */
+export function normalizeRunStatusToken(raw?: string | null): RunStatusToken | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[…\.]+$/g, "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!cleaned) return null;
+  const exact = STATUS_TOKEN_ALIASES[cleaned];
+  if (exact) return exact;
+  if (/无法判定|无法确认/.test(cleaned)) return "inconclusive";
+  if (/已手动接管|已中断|已手动停止/.test(cleaned)) return "interrupted";
+  if (/正在拆解|规划中/.test(cleaned)) return "compiling";
+  if (/执行中|运行中/.test(cleaned)) return "running";
+  if (/已完成|已通过/.test(cleaned)) return "passed";
+  if (/未通过|失败/.test(cleaned)) return "failed";
+  if (/已停止/.test(cleaned)) return "stopped";
+  if (cleaned.includes("inconclusive")) return "inconclusive";
+  if (cleaned.includes("interrupted")) return "interrupted";
+  if (cleaned.includes("stopped")) return "stopped";
+  if (cleaned.includes("failed") || cleaned.includes("error")) return "failed";
+  if (cleaned.includes("passed")) return "passed";
+  if (cleaned.includes("running")) return "running";
+  if (cleaned.includes("compiling") || cleaned.includes("planning")) return "compiling";
+  return null;
+}
+
+export function localizedRunStatusToken(
+  token: RunStatusToken | null,
+  pick: (en: string, zh: string) => string,
+): string {
+  switch (token) {
+    case "passed":
+      return pick("Passed", "已通过");
+    case "failed":
+      return pick("Failed", "未通过");
+    case "inconclusive":
+      return pick("Inconclusive", "无法确认");
+    case "stopped":
+      return pick("Stopped", "已停止");
+    case "interrupted":
+      return pick("Interrupted", "已中断");
+    case "compiling":
+      return pick("Planning…", "规划中…");
+    case "running":
+      return pick("Running…", "执行中…");
+    default:
+      return "";
+  }
+}
+
+export type RunFailureTone = "error" | "warn" | "neutral";
+
+export interface RunFailureMeta {
+  readonly kind: string;
+  readonly label: string;
+  readonly description: string;
+  readonly tone: RunFailureTone;
+}
+
+export function formatRunFailureKind(kind?: string | null): RunFailureMeta | null {
+  const key = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+  if (!key) return null;
+  switch (key) {
+    case "assertion_failed":
+      return {
+        kind: key,
+        label: chatPick("Assertion failed", "断言未通过"),
+        description: chatPick("One or more assertions did not pass.", "存在未通过的断言项。"),
+        tone: "error",
+      };
+    case "execution_error":
+      return {
+        kind: key,
+        label: chatPick("Execution error", "执行异常"),
+        description: chatPick("The run stopped because an execution error occurred.", "执行过程中发生异常，任务已停止。"),
+        tone: "error",
+      };
+    case "timeout":
+      return {
+        kind: key,
+        label: chatPick("Timed out", "执行超时"),
+        description: chatPick("A step or the run exceeded its timeout.", "步骤或任务执行超时。"),
+        tone: "warn",
+      };
+    case "max_steps":
+      return {
+        kind: key,
+        label: chatPick("Max steps reached", "达到最大步数"),
+        description: chatPick("Stopped after reaching the configured step limit.", "已达到最大步数上限而停止。"),
+        tone: "warn",
+      };
+    case "wall_budget_exceeded":
+      return {
+        kind: key,
+        label: chatPick("Time budget exceeded", "超出时间预算"),
+        description: chatPick("Stopped after exceeding the total wall-clock budget.", "超出总时间预算而停止。"),
+        tone: "warn",
+      };
+    case "interrupted":
+      return {
+        kind: key,
+        label: chatPick("Interrupted", "已中断"),
+        description: chatPick("The run was stopped or interrupted.", "任务已被停止或中断。"),
+        tone: "neutral",
+      };
+    default:
+      return {
+        kind: key,
+        label: key.replace(/[_-]+/g, " "),
+        description: "",
+        tone: "error",
+      };
+  }
 }

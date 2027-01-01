@@ -17,6 +17,7 @@ import {
   LlmEndpointConfigSchema,
   LlmEndpointOverrideSchema,
   MentionSourcesSchema,
+  RunCardSchema,
   OSP_FEATURES,
   OSP_PROFILE_AVATAR_MAX_CHARS,
   OSP_TIMEOUTS_MS,
@@ -500,4 +501,65 @@ test("OSP instance-profiles schemas validate avatars, payloads, and reject SVG o
   const patch = OspUpdateProfileRequestSchema.parse({ name: "My Blank", avatarDataUrl: null, defaultConfig: { viewportWidth: 1440 } });
   assert.equal(patch.avatarDataUrl, null);
   assert.equal(OspUpdateProfileResponseSchema.parse({ ok: true, profile: { ...blank, name: "My Blank" } }).profile.name, "My Blank");
+});
+
+test("RunCardSchema preserves V2/V3 review, failure, and terminal fields without stripping", () => {
+  const card = RunCardSchema.parse({
+    runId: "run-1",
+    title: "Verify",
+    status: "failed",
+    statusLabel: "Failed",
+    isTerminal: true,
+    failureKind: "max_steps",
+    wallSec: 12.5,
+    totalWallSec: 20,
+    inconclusiveCount: 1,
+    attemptedWriteTools: ["click"],
+    runDirectoryPath: "/tmp/run-1",
+    hasReportFile: false,
+    hasVideo: true,
+    stagesPassed: 0,
+    totalStages: 1,
+    stages: [{
+      index: 1,
+      mode: "s1",
+      act: "Open",
+      execDone: true,
+      stageStatus: "max_steps",
+      isSuperseded: true,
+      supersededByReplan: 2,
+      finalReflection: "capped",
+      auditNeedsReview: true,
+      auditReviewReason: "weak",
+      auditObserved: "panel open",
+      verificationState: "executed_unverified",
+      evidenceFrame: "frames/ckpt_S01_settled.jpg",
+    }],
+    piReview: {
+      verdict: "override_pass",
+      overallPassed: true,
+      outcome: "pass",
+      summary: "ok",
+      stages: [{ stageIndex: 1, finalPassed: true, disposition: "override_pass", reason: "confirmed", evidenceFrameURLs: ["/api/v1/reports/run-1/artifacts/frames/a.jpg"] }],
+      retries: [{ retryRunId: "retry-1", stageIndices: [1], passed: true, videoURLString: "/api/v1/reports/run-1/artifacts/recording.mp4", summary: "ok" }],
+    },
+    strongReview: {
+      status: "confirmed",
+      model: "strong",
+      summary: "agree",
+      items: [{ stageIndex: 1, reviewedPassed: true, agrees: true, reason: "ok" }],
+    },
+    segments: [{ segmentIndex: 2, segmentRunId: "seg-2", segmentLabel: "续段", stageIndices: [1], passed: true }],
+  });
+  assert.equal(card.isTerminal, true);
+  assert.equal(card.failureKind, "max_steps");
+  assert.equal(card.wallSec, 12.5);
+  assert.equal(card.inconclusiveCount, 1);
+  assert.equal(card.stages[0]?.supersededByReplan, 2);
+  assert.equal(card.stages[0]?.finalReflection, "capped");
+  assert.equal(card.stages[0]?.auditNeedsReview, true);
+  assert.equal(card.stages[0]?.evidenceFrame, "frames/ckpt_S01_settled.jpg");
+  assert.equal(card.piReview?.stages[0]?.evidenceFrameURLs?.[0], "/api/v1/reports/run-1/artifacts/frames/a.jpg");
+  assert.equal(card.strongReview?.items.length, 1);
+  assert.equal(card.segments?.[0]?.segmentLabel, "续段");
 });

@@ -483,6 +483,7 @@ async def _call_splitter_with_repair(
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    wall_timeout_s: float | None = None,
 ) -> SplitPlan:
     is_replan = error_prefix.strip().lower() == "replan"
     mode, verb, short_model = ("replan" if is_replan else "split"), ("重新规划" if is_replan else "拆解任务"), (resolved_model or "LLM").strip()
@@ -523,7 +524,7 @@ async def _call_splitter_with_repair(
         initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
         max_repair_rounds=max_repair_rounds,
         client=client, timeout_s=timeout_s, error_prefix=error_prefix,
-        provider=provider,
+        provider=provider, wall_timeout_s=wall_timeout_s,
         english_feedback=bool(raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal)),
         extra_repair_hint=(
             'Ensure all string fields are non-null (use "" when absent) and every item in `sub_actions` is a non-empty string.'
@@ -554,6 +555,7 @@ async def split_case_intent(
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    wall_timeout_s: float | None = None,
 ) -> SplitPlan:
     t0, text = time.perf_counter(), raw_goal.strip()
     if not text:
@@ -611,7 +613,7 @@ async def split_case_intent(
             initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
             max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
             allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
-            on_prompt=on_prompt,
+            on_prompt=on_prompt, wall_timeout_s=wall_timeout_s,
         )
         if not (hint := plan_hint(text, plan)):
             break
@@ -641,6 +643,7 @@ async def replan_case_intent(
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    wall_timeout_s: float | None = None,
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
         raise ValueError("Cannot replan empty case text")
@@ -674,4 +677,5 @@ async def replan_case_intent(
         client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
         stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider,
         post_normalize_plan=post_normalize_plan, on_progress=on_progress, on_prompt=on_prompt,
+        wall_timeout_s=wall_timeout_s,
     )

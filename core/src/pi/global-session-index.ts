@@ -29,6 +29,7 @@ export interface GlobalSessionSummaryItem extends SessionSummaryItem {
   readonly sessionDir: string;
   readonly jsonlPath: string | null;
   readonly projectionPath: string;
+  readonly hasProjection: boolean;
   readonly lastOutcome: string | null;
   readonly meta?: Record<string, unknown>;
 }
@@ -274,6 +275,7 @@ export class GlobalSessionIndex {
       sessionDir: cand.dir,
       jsonlPath: cand.jsonl?.fullPath ?? null,
       projectionPath: projPath,
+      hasProjection: cand.proj !== null,
       lastOutcome: extracted?.lastOutcome !== undefined ? extracted.lastOutcome : extractLastOutcome(proj),
       ...(extracted?.meta ? { meta: extracted.meta } : {}),
     };

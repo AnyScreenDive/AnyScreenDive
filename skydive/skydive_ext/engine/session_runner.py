@@ -66,6 +66,7 @@ class SessionCoordinator(SessionStageMixin):
         default_meta: SplitMeta | None = None, split_fn: Callable[..., Awaitable[SplitPlan]] | None = None,
         split_kwargs: dict[str, Any] | None = None, startup_capture: StartupCaptureHandle | None = None,
         stop_event: asyncio.Event | None = None, token_tracker: Any | None = None,
+        run_started_mono: float | None = None,
     ) -> None:
         self._plan_input, self.device, self.cfg = plan, device, cfg
         self._registry, self._toolkit, self._provided_llm = registry, toolkit, llm
@@ -75,7 +76,7 @@ class SessionCoordinator(SessionStageMixin):
         self._split_fn, self._split_kwargs, self._startup_capture = split_fn, split_kwargs, startup_capture
         self._stop_event = stop_event
         self._provided_token_tracker = token_tracker
-        self._run_started_mono = time.monotonic()
+        self._run_started_mono = float(run_started_mono) if run_started_mono is not None else time.monotonic()
         self._early_prompts: list[tuple[str, str]] = []
         self._recording_finalized = False
         self.run_id = cfg.run_id or f"{cfg.case_name}_{uuid.uuid4().hex[:8]}"
@@ -178,6 +179,9 @@ class SessionCoordinator(SessionStageMixin):
             kw["raw_goal"], kw["stage_outline"] = self.plan.raw_goal, done_items + pend_items
         _sh._safe_call(self.active_auditor, "set_run_context", **kw)
 
+    def _wall_deadline(self) -> float | None:
+        return _sh.wall_deadline_monotonic(self._run_started_mono, self.cfg.max_wall_sec)
+
     def _emit_plan(self, stages: Sequence[SplitStep], *, replan_attempt: int | None = None) -> None:
         meta = {**self.base_run_meta, **({"replan_attempt": replan_attempt} if replan_attempt is not None else {})}
         ev = _rs.RunPlanEvent(
@@ -215,6 +219,11 @@ class SessionCoordinator(SessionStageMixin):
             }
             if cancel_targets:
                 _sh._safe_call(self.active_auditor, "cancel_stages", cancel_targets)
+            for out in self.stage_outcomes:
+                if out.stage_index in marked:
+                    _sh._emit_to_reporter(
+                        self.active_reporter, _sh.finalize_stage_outcome(out, superseded_indices=self.superseded_stage_indices)
+                    )
         self.pending_steps = new_steps
         self.next_stage_index += len(self.pending_steps)
         self._register_steps(self.pending_steps)
@@ -280,7 +289,11 @@ class SessionCoordinator(SessionStageMixin):
                 **({"on_prompt": lambda name, content: self._early_prompts.append((name, content))} if self._split_fn is None else {}),
                 **(self._split_kwargs or {}),
             }
-            self.plan = await (self._split_fn or split_case_intent)(goal_txt, **skw)
+            if self._split_fn is None and (rem := _sh.remaining_budget_s(self._wall_deadline())) is not None:
+                skw["wall_timeout_s"] = max(0.5, rem)
+            self.plan = await _sh.await_with_deadline(
+                (self._split_fn or split_case_intent)(goal_txt, **skw), self._wall_deadline()
+            )
         else:
             self.plan = self._plan_input
         if self._provided_llm is None:
@@ -371,6 +384,7 @@ class SessionCoordinator(SessionStageMixin):
             self.device, registry=self._registry, toolkit=self._toolkit, target_package=cfg.target_package,
             coord_space=self.app_cfg.agent.coord_space, global_urls=self.plan.meta.urls,
             tool_timeout_s=cfg.tool_timeout_s, on_tool_event=self._on_tool_event,
+            has_write_action=self.run_has_write_action,
             tool_arg_enricher=lambda name, args: _enrich_tool_args(
                 name, args, self.plan, toolkit=self.active_tk or (self.executor._active_toolkit() if self.executor else None)
             ),
@@ -523,7 +537,10 @@ class SessionCoordinator(SessionStageMixin):
             ns: _rs.StageStatus = out.status
             if out.status == "pass" and ar.verdict != "skipped" and not ar.ok:
                 ns = "impossible" if ar.verdict == "impossible" else "fail"
-            self.stage_outcomes[i] = out.model_copy(update={"audit": ar, "status": ns})
+            self.stage_outcomes[i] = updated = out.model_copy(update={"audit": ar, "status": ns})
+            _sh._emit_to_reporter(
+                self.active_reporter, _sh.finalize_stage_outcome(updated, superseded_indices=self.superseded_stage_indices)
+            )
 
     def _sync_completed_audits(self) -> None:
         if hasattr(self.active_auditor, "completed_results"):
@@ -539,6 +556,10 @@ class SessionCoordinator(SessionStageMixin):
     ) -> str:
         await self._emit_progress_hook("reflection_start", verb="reflect", summary="replanning recovery steps")
         self._sync_completed_audits()
+        deadline = self._wall_deadline()
+        rem = _sh.remaining_budget_s(deadline)
+        if rem is not None and rem <= 0.0:
+            return "none"
         self.replan_count += 1
         self.recovery.record_attempt(replan_reason)
         rb, rk, rm, rd = self._strong_endpoint()
@@ -586,9 +607,11 @@ class SessionCoordinator(SessionStageMixin):
             })
             if self.cfg.thinking_level:
                 rkw["thinking_level"] = self.cfg.thinking_level
+            if rem is not None:
+                rkw.update({"timeout_s": max(1.0, min(45.0, rem)), "wall_timeout_s": max(0.5, rem)})
         new_plan, fseq = None, (settled_frame.seq if settled_frame is not None else 0)
         try:
-            new_plan = await (self._replan_fn or replan_case_intent)(**rkw)
+            new_plan = await _sh.await_with_deadline((self._replan_fn or replan_case_intent)(**rkw), deadline)
         except Exception as exc:
             _log.warning("Replan attempt %d failed at stage S%d: %s", self.replan_count, step.index, exc, exc_info=True)
             err_data = {"attempt": self.replan_count, "reason": replan_reason, "error": str(exc), "error_type": type(exc).__name__}
@@ -628,10 +651,14 @@ class SessionCoordinator(SessionStageMixin):
 
     def _append_synthetic(self, step: SplitStep, status: _rs.StageStatus, error: str) -> None:
         vid = self._video_offset_ms()
-        self.stage_outcomes.append(_rs.StageOutcome(
+        out = _rs.StageOutcome(
             run_id=self.run_id, stage_index=step.index, stage_name=f"S{step.index}", goal=step.action,
             status=status, steps=0, elapsed_ms=0.0, video_start_ms=vid, video_end_ms=vid, error=error,
-        ))
+        )
+        self.stage_outcomes.append(out)
+        _sh._emit_to_reporter(
+            self.active_reporter, _sh.finalize_stage_outcome(out, superseded_indices=self.superseded_stage_indices)
+        )
 
     async def _run_stages(self, startup_peaks: list[_st.PeakSample]) -> None:
         upstream_primary_failed = first_stage_dispatched = False
@@ -660,11 +687,11 @@ class SessionCoordinator(SessionStageMixin):
             self.stage_seen_sigs.clear()
             self.stage_visited_urls.clear()
             self._track_stage_url()
-            if self.cfg.max_wall_sec > 0 and (time.monotonic() - self.post_login_t0) >= self.cfg.max_wall_sec:
+            if self.cfg.max_wall_sec > 0 and (time.monotonic() - self._run_started_mono) >= self.cfg.max_wall_sec:
                 self._append_synthetic(step, "timeout", "wall_budget_exceeded")
                 break
             is_recovery = self.recovery.active_recovery_stage_index == step.index
-            deadline = (self.post_login_t0 + self.cfg.max_wall_sec) if self.cfg.max_wall_sec > 0 else None
+            deadline = self._wall_deadline()
             outcome, s2_reason, settled = await self._execute_stage(
                 step, deadline_monotonic=deadline, is_recovery=is_recovery,
                 startup_peaks=[] if first_stage_dispatched else startup_peaks,
@@ -681,6 +708,9 @@ class SessionCoordinator(SessionStageMixin):
                 outcome = await self._with_forensics(outcome)
             self.stage_outcomes.append(outcome)
             self.total_steps_count += outcome.steps
+            _sh._emit_to_reporter(
+                self.active_reporter, _sh.finalize_stage_outcome(outcome, superseded_indices=self.superseded_stage_indices)
+            )
             is_unknown = bool(outcome.meta.get("outcome_unknown") or outcome.error == "outcome_unknown")
             direct = None if is_unknown else _rp.check_entry_stage_direct_retry(
                 outcome, stage_outcomes=self.stage_outcomes, superseded_stage_indices=self.superseded_stage_indices,
@@ -690,7 +720,7 @@ class SessionCoordinator(SessionStageMixin):
                 self._schedule_entry_retry(direct)
                 continue
             wants_replan, r_reason = bool(s2_reason), s2_reason
-            within_wall = self.cfg.max_wall_sec <= 0 or (time.monotonic() - self.post_login_t0) < self.cfg.max_wall_sec
+            within_wall = self.cfg.max_wall_sec <= 0 or (time.monotonic() - self._run_started_mono) < self.cfg.max_wall_sec
             can_replan = (
                 not is_unknown and self.replan_count < max(0, int(self.cfg.max_replans))
                 and self.recovery.consecutive_attempts < self.recovery.max_consecutive_attempts
@@ -790,7 +820,7 @@ class SessionCoordinator(SessionStageMixin):
                         write_tools.append(clean)
             pending_audits = list(getattr(self.active_auditor, "pending_stage_indices", []) or [])
             await self._emit_progress_hook("audit_drain", verb="audit", pending_stages=pending_audits)
-            self._attach_audits(await self.active_auditor.drain())
+            self._attach_audits(await _sh.drain_auditor(self.active_auditor, timeout_s=_sh.remaining_budget_s(self._wall_deadline())))
             # Tightened post-drain re-audit: ONLY when an earlier read-only/locate stage exited with steps == 0
             # (premature zero-action done) and the immediately following stage interacted on the same page
             # (no navigation/open_url) and passed. Always records the actual re-audited frame path.
@@ -832,7 +862,9 @@ class SessionCoordinator(SessionStageMixin):
                             sub_assertions=step_obj.sub_assertions, sub_actions=step_obj.sub_actions,
                             sub_assertion_anchors=step_obj.sub_assertion_anchors, wait_for_prior=False,
                         )
-                    re_results = await self.active_auditor.drain()
+                    re_results = await _sh.drain_auditor(
+                        self.active_auditor, timeout_s=_sh.remaining_budget_s(self._wall_deadline())
+                    )
                     re_by_st = {ar.stage_index: ar for ar in re_results if ar.ok and ar.verdict == "pass"}
                     for i, out in enumerate(self.stage_outcomes):
                         if (ar := re_by_st.get(out.stage_index)) is not None and (info := enqueued_meta.get(out.stage_index)):
@@ -844,20 +876,10 @@ class SessionCoordinator(SessionStageMixin):
             for i, out in enumerate(self.stage_outcomes):
                 if out.stage_index not in self.superseded_stage_indices and out.status not in ("pass", "skipped") and not out.forensics_path:
                     self.stage_outcomes[i] = await self._with_forensics(out)
-            finalized_outcomes: list[_rs.StageOutcome] = []
-            for out in self.stage_outcomes:
-                upd: dict[str, Any] = {}
-                has_audit = out.audit is not None and str(out.audit.verdict or "").strip().lower() not in ("", "skipped")
-                if (out.stage_index not in self.superseded_stage_indices and out.status != "skipped") or has_audit:
-                    upd["verification_state"] = _vd.resolve_verification_state(
-                        out.audit.verdict if out.audit is not None else None,
-                        audit_ok=out.audit.ok if out.audit is not None else None,
-                        has_audit=out.audit is not None,
-                    )
-                    if out.audit is not None and isinstance(out.audit.meta, dict) and out.audit.meta.get("observed"):
-                        upd["audit_observed"] = str(out.audit.meta["observed"])
-                finalized_outcomes.append(out.model_copy(update=upd) if upd else out)
-            self.stage_outcomes = [_sh._redact_report_model(o) for o in finalized_outcomes]
+            self.stage_outcomes = [
+                _sh._redact_report_model(_sh.finalize_stage_outcome(o, superseded_indices=self.superseded_stage_indices))
+                for o in self.stage_outcomes
+            ]
             for out in self.stage_outcomes:
                 _sh._emit_to_reporter(self.active_reporter, out)
             active_done, expected = _rp.compute_active_stage_totals(self.stage_outcomes, self.pending_steps)

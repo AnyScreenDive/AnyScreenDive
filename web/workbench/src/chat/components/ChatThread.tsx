@@ -328,13 +328,20 @@ function ActiveChatStage(p: {
   const scrollSignal = buildThreadScrollSignal(msgs, state.pendingQuestion?.requestId ?? null);
 
   useEffect(() => {
-    stickRef.current = true;
+    stickRef.current = !readOnly;
     setAway(false);
     const el = vpRef.current;
     if (!el) return;
-    const r = requestAnimationFrame(() => snap(el));
+    const r = requestAnimationFrame(() => {
+      if (readOnly) {
+        el.scrollTop = 0;
+        lastScrollTopRef.current = 0;
+      } else {
+        snap(el);
+      }
+    });
     return () => cancelAnimationFrame(r);
-  }, [state.activeSessionId, snap]);
+  }, [state.activeSessionId, readOnly, snap]);
   useEffect(() => {
     const vp = vpRef.current;
     if (!vp || typeof ResizeObserver === "undefined") return;

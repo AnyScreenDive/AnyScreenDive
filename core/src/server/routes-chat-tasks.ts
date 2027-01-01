@@ -30,6 +30,7 @@ import {
   stripInlineMediaFromMessages,
   writeUiProjectionAtomic,
   type PersistedChatMessage,
+  type PiSessionUIProjection,
 } from "../pi/session-persistence.ts";
 import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
@@ -169,6 +170,7 @@ const AskUserAnswerSchema = z.object({
   requestId: z.string().trim().min(1),
   answer: z.string().optional(),
   answers: z.record(z.unknown()).optional(),
+  selectedIds: z.array(z.string()).optional(),
   cancelled: z.boolean().optional(),
 });
 
@@ -214,35 +216,53 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
   app.get("/api/v1/sessions", async (c) => {
     const rawLimit = c.req.query("limit");
+    const rawOffset = c.req.query("offset");
     const q = c.req.query("q")?.trim() || undefined;
     const pluginFilter = c.req.query("pluginId")?.trim() || undefined;
     const deviceFilter = c.req.query("deviceId")?.trim() || undefined;
     const platformRaw = c.req.query("platform")?.trim().toLowerCase();
     const platformFilter = platformRaw && platformRaw !== "all" ? platformRaw : undefined;
-    const limit = rawLimit ? Math.max(1, Math.min(500, Number.parseInt(rawLimit, 10) || 50)) : 50;
-    const filtered = await getSharedGlobalSessionIndex(deps.paths.piSessionsDir).listAll({
+    const limit = rawLimit ? Math.max(1, Math.min(500, Number.parseInt(rawLimit, 10) || 200)) : 200;
+    const offset = rawOffset ? Math.max(0, Number.parseInt(rawOffset, 10) || 0) : 0;
+    const filtered = (await getSharedGlobalSessionIndex(deps.paths.piSessionsDir).listAll({
       pluginId: pluginFilter,
       deviceId: deviceFilter,
       platform: platformFilter,
       q,
+    })).filter((s) => s.hasProjection);
+    const page = filtered.slice(offset, offset + limit);
+    const sessions = page.map((s) => {
+      const controller = deps.sessionRegistry.get(s.sessionId);
+      const isRunning = controller?.isTurnActive ?? false;
+      const status = isRunning ? (controller?.pendingQuestion ? "needs_input" : "running") : "idle";
+      return {
+        sessionId: s.sessionId,
+        title: s.title,
+        createdAtMs: s.createdAtMs,
+        updatedAtMs: s.updatedAtMs,
+        messageCount: s.messageCount,
+        modelId: s.modelId,
+        thinkingLevel: s.thinkingLevel,
+        pluginId: s.pluginId ?? null,
+        deviceId: s.deviceId,
+        platform: s.platform,
+        deviceLabel: s.deviceLabel,
+        updatedAt: toIsoTimestampUtc(s.updatedAtMs),
+        readOnly: false,
+        status,
+        isRunning,
+        lastOutcome: s.lastOutcome,
+        lastRunOutcome: s.lastOutcome,
+      };
     });
-    const sessions = filtered.slice(0, limit).map((s) => ({
-      sessionId: s.sessionId,
-      title: s.title,
-      createdAtMs: s.createdAtMs,
-      updatedAtMs: s.updatedAtMs,
-      messageCount: s.messageCount,
-      modelId: s.modelId,
-      thinkingLevel: s.thinkingLevel,
-      pluginId: s.pluginId ?? null,
-      deviceId: s.deviceId,
-      platform: s.platform,
-      deviceLabel: s.deviceLabel,
-      updatedAt: toIsoTimestampUtc(s.updatedAtMs),
-      readOnly: false,
-      lastOutcome: s.lastOutcome,
-    }));
-    return c.json({ ok: true, total: filtered.length, sessions });
+    return c.json({
+      ok: true,
+      total: filtered.length,
+      limit,
+      offset,
+      hasMore: offset + sessions.length < filtered.length,
+      sessions,
+    });
   });
 
   app.post("/api/v1/sessions/:sessionId/compact", async (c) => {
@@ -284,11 +304,32 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
 
   app.get("/api/v1/sessions/:sessionId", async (c) => {
     const sessionId = parseSessionIdParam(c);
-    const proj = await readIndexedUiProjection(deps.paths.piSessionsDir, sessionId);
+    const controller = deps.sessionRegistry.get(sessionId);
+    let proj = await readIndexedUiProjection(deps.paths.piSessionsDir, sessionId);
+    if (!proj && controller) {
+      const activeTurn = controller.getActiveTurnSnapshot();
+      proj = {
+        schemaVersion: 2,
+        sessionId,
+        deviceKey: `${controller.pluginId}:${controller.deviceId}`,
+        pluginId: controller.pluginId,
+        deviceId: controller.deviceId,
+        platform: controller.platform,
+        deviceLabel: controller.deviceId,
+        title: sessionId,
+        messages: activeTurn ? [activeTurn.assistantMessage] : [],
+        lastOriginalUserPrompt: "",
+        modelId: controller.currentLlmConfig.model,
+        thinkingLevel: null,
+        pendingQuestion: controller.pendingQuestion,
+        followUpQueue: [],
+        contextWindowState: null,
+        updatedAtMs: Date.now(),
+      } satisfies PiSessionUIProjection;
+    }
     if (!proj) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Session '${sessionId}' not found`);
     }
-    const controller = deps.sessionRegistry.get(sessionId);
     const isRunning = controller?.isTurnActive ?? false;
     const activeTurn = controller?.getActiveTurnSnapshot() ?? null;
     const activeMessageId = activeTurn?.assistantMessage.id ?? null;

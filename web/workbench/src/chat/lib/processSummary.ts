@@ -339,14 +339,56 @@ function targetRunIdFromReviewArgs(item: SwiftToolCallItem): string | null {
   return null;
 }
 
+function runCardCompletenessScore(card: SwiftRunCard): number {
+  return (card.piReview ? 1000 : 0)
+    + (card.strongReview ? 500 : 0)
+    + (card.isTerminal ? 100 : 0)
+    + (card.stages?.length ?? 0) * 10
+    + (card.ticks?.length ?? 0)
+    + (card.segments?.length ?? 0) * 5
+    + (card.activeRetry ? 20 : 0)
+    + (card.activeSegment ? 20 : 0);
+}
+
+function pickPreferredRunCard(cards: readonly SwiftRunCard[]): SwiftRunCard {
+  let best = cards[0]!;
+  let bestScore = runCardCompletenessScore(best);
+  for (let i = 1; i < cards.length; i++) {
+    const candidate = cards[i]!;
+    const score = runCardCompletenessScore(candidate);
+    if (score >= bestScore) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  const piCard = best.piReview ? null : cards.find((c) => c.piReview);
+  const strongCard = best.strongReview ? null : cards.find((c) => c.strongReview);
+  if (!piCard && !strongCard) return best;
+  return {
+    ...best,
+    ...(piCard ? { piReview: piCard.piReview } : {}),
+    ...(strongCard ? { strongReview: strongCard.strongReview } : {}),
+  };
+}
+
 export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: BuildProcessTimelineOptions = {}): ProcessTimelineResult {
   const { thinkingText, thinkingDurationMs, absorbThinking = false, deviceKind, primaryRunCards, isFailedTurn = false } = opts;
   const trimT = (thinkingText ?? "").trim();
   const thinking: ProcessThinkingInfo | null = absorbThinking && trimT
     ? { text: trimT, durationMs: typeof thinkingDurationMs === "number" && Number.isFinite(thinkingDurationMs) && thinkingDurationMs > 0 ? thinkingDurationMs : null }
     : null;
+  const cardsByRunId = new Map<string, SwiftRunCard[]>();
+  const addCard = (card?: SwiftRunCard | null) => {
+    const id = card?.runId?.trim();
+    if (!id) return;
+    const existing = cardsByRunId.get(id);
+    if (existing) existing.push(card!);
+    else cardsByRunId.set(id, [card!]);
+  };
+  for (const c of primaryRunCards ?? []) addCard(c);
+  for (const t of toolCalls) addCard(t.runCard);
   const primaryById = new Map<string, SwiftRunCard>();
-  for (const c of [...(primaryRunCards ?? []), ...toolCalls.map((t) => t.runCard)]) if (c?.runId) primaryById.set(c.runId, c);
+  for (const [id, cards] of cardsByRunId) primaryById.set(id, pickPreferredRunCard(cards));
   const seenRunIds = new Set<string>();
   const forcedMergedKinds = new Map<string, "retry" | "segment">();
   const rawEntries: ProcessTimelineEntry[] = [];
@@ -380,7 +422,11 @@ export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: Build
     if (isSingle) {
       if (runId) seenRunIds.add(runId);
       flush();
-      rawEntries.push({ kind: "single", item });
+      const preferred = runId ? primaryById.get(runId) : undefined;
+      rawEntries.push({
+        kind: "single",
+        item: preferred && preferred !== item.runCard ? { ...item, runCard: preferred } : item,
+      });
     } else buf.push(item);
   }
   flush();

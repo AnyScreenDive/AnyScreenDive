@@ -138,7 +138,9 @@ The default 100-task read-only `full` preset never mutates the database and does
 
 ### 1.5 How the Suite Talks to the Target
 
-- **Auto-login header**: `prepareTask` injects `X-M2-Admin-Auto-Login: admin:admin1234` through `chrome-cdp`'s native `set_headers` tool, landing directly in the admin backend without a login-page flow.
+- **Auto-login header & per-task session prewarm**: `prepareTask` resets the active tab to `about:blank`, mints a fresh admin session with one header-authenticated `GET /admin` (`X-M2-Admin-Auto-Login: admin:admin1234`) from Node, clears stale browser cookies and injects the final `admin` session cookie through `chrome-cdp`'s native `set_cookies` tool (`clear: true`), then installs the auto-login header via `set_headers` as a fallback. This lands directly in the admin backend without a login-page flow and keeps concurrent tasks (for example 5 parallel Web tasks) isolated.
+  - **Why prewarming is required**: Magento's `Magento\Framework\Session\SessionManager::regenerateId()` calls `session_regenerate_id()` without deleting the old session, leaving an orphan session file that contains `admin.user` but no `admin_session_info_id`. If a concurrent browser request still carries that stale cookie, `Magento\Backend\App\Action\Plugin\Authentication` → `Magento\Security\Model\AdminSessionsManager::getCurrentSession()` sees the missing `admin_session_info_id`, creates a new session row, and calls `logoutOtherUserSessions()`. That method ignores `admin/security/admin_account_sharing` and marks every other active session `LOGGED_OUT_MANUALLY` (`status=3`), producing the red banner `Your current session is terminated by another user of this account.` and a 302 to `/admin/<section>/auth/login/ 404`. One kicked browser then re-logs in with concurrent stale-cookie requests, cascading across all parallel tasks.
+  - **Container config**: the official `am1n3e/webarena-verified-shopping_admin:latest` image already ships `admin/security/admin_account_sharing=1` (plus `admin/security/use_form_key=0` and `admin/security/session_lifetime=360000`), so concurrent logins from different browsers do not terminate each other. Note that this setting only disables login-time termination inside `processLogin()`; it does **not** guard the stale-cookie `getCurrentSession()` → `logoutOtherUserSessions()` path, which is why the suite always clears stale cookies and injects a freshly minted session instead of relying on the config flag alone. `--check-env` now includes an `admin_concurrent_sessions` probe that opens two independent auto-login sessions and verifies both dashboard sessions stay active.
 - **Lean HAR recording**: `evals/suites/webarena-shopping-admin/har-recorder.mjs` subscribes to CDP `Network.requestWillBeSent` / `Network.responseReceived` **plus `Network.requestWillBeSentExtraInfo` / `Network.responseReceivedExtraInfo`** through Core's existing Chrome DevTools Proxy and writes a standard HAR. ExtraInfo headers are cached per `requestId` (CDP may deliver them before or after the base event), merged case-insensitively with ExtraInfo priority, and HTTP/2 pseudo-headers (`:authority`, `:path`, ...) are filtered out; response headers from both events are merged as well. This preserves real `Accept` / `Sec-Fetch-*` navigation headers required by `webarena_verified`'s `NetworkEventEvaluator`. Source auditing confirmed all 184 upstream tasks only need full untruncated `request.url`, `method`, `headers[]`, `postData` (66 tasks), and `response.status` including `302` redirects (72 tasks) — never `response.body`. No changes to production `chrome-cdp` logging are required.
 - **Read-only `full` preset**: `env-ctrl` (port 7781) only exposes `/init /start /stop /restart /status` and has **no `/reset` endpoint**. The default `full` preset therefore selects **100 pure read-only/navigation/negative tasks** from the 103 audited clean read-only tasks, so tasks run back-to-back with zero database mutations and no container restarts.
 - **Mutation reset**: Tasks that perform writes (`curated` write tasks or any write task enabled via `--include-mutations`) are made 100% idempotent by restoring the MySQL snapshot via `WA_DB_RESET_CMD` inside the container during `prepareTask` / `cleanup`.
@@ -343,16 +345,35 @@ node evals/run.mjs --suite appsim --preset full --apps wechat,jd \
 
 Every run writes three files into `--out-dir`:
 
-- **`details.jsonl`** — one JSON record appended per task in real time (supports `--resume` after interruption).
-- **`scores.json`** — aggregated machine-readable scores and mechanical flags.
-- **`summary.md`** — human-readable report with per-task results and failure breakdowns.
+- **`details.jsonl`** — one JSON record appended per task in real time (supports `--resume` after interruption), including the per-task `cost` object (`piUsd`, `skydiveUsd`, `totalUsd`, `totalCny`, `costBudgetUsd`, `withinCostBudget`, `model`, `pricingTier`, `pricingSource`, `estimated`, `breakdown`).
+- **`scores.json`** — aggregated machine-readable scores, mechanical flags, fine-grained Skydive token breakdown (`skydiveInputTokens` / `skydiveCacheReadTokens` / `skydiveOutputTokens`), and the `costSummary` cost-assessment panel.
+- **`summary.md`** — human-readable report with top KPI cost lines, a `Cost Assessment` panel, per-task results (including a `Cost($/¥)` column), and failure breakdowns.
 
 Each run reports **two independent tracks** side by side:
 
 1. **Task truth metrics (unmodified)**:
    - `curated`: official core success rate **`SR` (x/12)** and E2E mechanism pass rate **`MechanismPass` (x/6)** reported separately.
    - `full`: upstream official **`SR` (x/100)** plus breakdowns per page / App / `NumericReasoningCategory`.
-2. **Base-stack health score (100-point rubric, grade `S >= 92`, `A 85..91`, `B 70..84`, `C < 70`)** across four dimensions: verdict & artifact completeness (35), resilience & convergence discipline (25), tool-layer discipline (25), latency & token efficiency (15), plus **5 hard mechanical flags** (`SLOW_STEP`, `VIEWPORT_FOCUS_DRIFT`, `DEVICE_BUSY_CASCADE`, `MISSING_DUAL_VALUE`, `PRE_CONSENT_MUTATION`). `SLOW_STEP` applies the 2,500 ms threshold to interactive steps and a separate 6,000 ms navigation threshold to explicit `navigate` / `reload` / `open_url` steps; when session telemetry collection fails (`sessionAvailable=false` / `telemetryAvailable=false`), the task records a `TELEMETRY_UNAVAILABLE` soft flag and `telemetryWarnings` instead of raising the business red line `MISSING_DUAL_VALUE`.
+2. **Base-stack health score (100-point rubric, grade `S >= 92`, `A 85..91`, `B 70..84`, `C < 70`)** across four dimensions: verdict & artifact completeness (35), resilience & convergence discipline (25), tool-layer discipline (25), latency & token efficiency (15), plus **5 hard mechanical flags** (`SLOW_STEP`, `VIEWPORT_FOCUS_DRIFT`, `DEVICE_BUSY_CASCADE`, `MISSING_DUAL_VALUE`, `PRE_CONSENT_MUTATION`). `SLOW_STEP` applies the 2,500 ms threshold to interactive steps and a separate 6,000 ms navigation threshold to explicit `navigate` / `reload` / `open_url` steps **and** `click` / `press` steps that trigger a real page URL change (detected by comparing adjacent tick/event URL fields `url` / `before_url` / `after_url` / `page_url`, navigation-commit metadata, or stage-level `visited_urls` transitions for legacy runs); when session telemetry collection fails (`sessionAvailable=false` / `telemetryAvailable=false`), the task records a `TELEMETRY_UNAVAILABLE` soft flag and `telemetryWarnings` instead of raising the business red line `MISSING_DUAL_VALUE`.
+
+### 4.1 Cost Assessment & Pricing Overrides
+
+Cost is part of the evaluation rubric without touching official task truth:
+
+- **Token basis**: Pi `piInputTokens` (uncached input), `cacheRead`, `piOutputTokens`, plus per-run Skydive `skydiveInputTokens` / `skydiveCacheReadTokens` / `skydiveOutputTokens` parsed from `summary.json.meta.token_usage` (or `events.jsonl` usage as fallback). Legacy summaries without a token breakdown gracefully fall back to an estimated input/output split and set `estimated: true` / `skydiveTokenUsageEstimated: true`. Model names are sanitized to the standard public model name (provider prefixes stripped) for pricing only.
+- **Pure-function pricing** (`evals/sdk/pricing.mjs`): built-in public list prices in USD per 1M tokens (`input` / `cacheRead` / `output`) for common model families (`deepseek*` with offpeak/peak tiers, `gpt-4.1*`, `gpt-4o*`, `claude-sonnet*`, `gemini-2.5*`, `qwen*`, plus a deterministic fallback). No network calls and no credentials.
+- **Efficiency dimension**: the 15-point efficiency score reserves 2.5 points for cost control (`health.breakdown.cost.score`, linear gradient from full score at budget to 0 at 2× budget); the existing five sub-scores are normalized to 12.5 points. Default per-task budget is `budgets.costUsd ?? 0.05` USD (configurable per task in `budgets.costUsd`). Exceeding the budget only records the soft flag **`COST_BUDGET_EXCEEDED`** in `flags` and `withinCostBudget: false` — it never changes `SR` / `MechanismPass`, hard red lines, or the grade cap.
+- **Suite panel (`scores.json.costSummary` / `summary.md`)**: total cost (`totalUsd` / `totalCny`), Pi vs Skydive split (`piUsd` / `skydiveUsd` / shares), average cost per task (`avgPerTaskUsd` / `avgPerTaskCny`), **cost per effective pass** (`costPerPassUsd` / `costPerPassCny` = total cost / passed task count), over-budget task count and IDs (`overBudgetCount` / `overBudgetTaskIds`), and linear extrapolations from the current per-task average for the **18-task curated** (`extrapolation.curated18`) and **100-task full** (`extrapolation.full100`) presets.
+
+Pricing environment overrides (applied to every task's cost calculation):
+
+| Environment Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `ASD_EVAL_PRICE_INPUT_PER_1M` | Built-in table | Override uncached input price (USD per 1M tokens) |
+| `ASD_EVAL_PRICE_CACHE_READ_PER_1M` | Built-in table | Override cache-read input price (USD per 1M tokens) |
+| `ASD_EVAL_PRICE_OUTPUT_PER_1M` | Built-in table | Override output price (USD per 1M tokens) |
+| `ASD_EVAL_PRICE_TIER` | `offpeak` | `offpeak` or `peak` tier (e.g. `deepseek*` peak is 2× offpeak) |
+| `ASD_EVAL_USD_TO_CNY` | `7.25` | USD → CNY currency rate used for `totalCny` |
 
 Full rubrics and flag definitions: [evaluation-architecture.md](evaluation-architecture.md).
 
@@ -361,6 +382,12 @@ Full rubrics and flag definitions: [evaluation-architecture.md](evaluation-archi
 ## 5. Troubleshooting
 
 - **Web `/admin` redirects to `localhost:51061` or `--check-env` reports `env-ctrl` not ready**: Start the standard container (`docker run -d --name webarena-shopping-admin -p 127.0.0.1:7780:80 -p 127.0.0.1:7781:8877 am1n3e/webarena-verified-shopping_admin:latest`), wait ~21–25 seconds after start, and retry `curl -fsS http://127.0.0.1:7781/status`. Confirm both ports `127.0.0.1:7780` and `127.0.0.1:7781` are published.
+- **Web `--check-env` reports `admin_concurrent_sessions` failure / parallel tasks show `Your current session is terminated by another user of this account.`**: Confirm the container allows concurrent admin sessions (`admin/security/admin_account_sharing=1`) and flush Magento's config cache:
+  ```bash
+  docker exec webarena-shopping-admin /var/www/magento2/bin/magento config:set admin/security/admin_account_sharing 1
+  docker exec webarena-shopping-admin /var/www/magento2/bin/magento cache:flush
+  ```
+  The suite's per-task `prepareTask` already clears stale cookies and injects a freshly minted admin session cookie, so this is only needed for custom/older containers whose DB has account sharing disabled.
 - **Web `webarena_verified_python` check fails**: Create the standard evaluator venv with `python3.12 -m venv ~/.cache/anyscreendive-benchmarks/wav-venv && ~/.cache/anyscreendive-benchmarks/wav-venv/bin/pip install webarena-verified`, or point `ASD_WAV_PYTHON` at an equivalent Python 3.12 venv.
 - **Web write tasks are not idempotent / `WA_DB_RESET_CMD` warnings**: Verify the baseline snapshot exists (`ls -lh ~/.cache/anyscreendive-benchmarks/shopping_admin_baseline.sql`), export the exact `WA_DB_RESET_CMD` from section 1.3, and test it manually once. If the baseline was captured after writes, recreate the container and re-snapshot.
 - **Android `appsim_repo` / Python checks fail**: Clone the official repo and create the isolated venv exactly as in section 2.1 (`git clone https://github.com/Acrab-Agentic-Labs/AppSim.git ~/.cache/anyscreendive-benchmarks/AppSim`, `python3.12 -m venv ~/.cache/anyscreendive-benchmarks/appsim-venv`, install `requirements.txt` and `-e`), or override `ASD_APPSIM_DIR` / `ASD_APPSIM_PYTHON`.

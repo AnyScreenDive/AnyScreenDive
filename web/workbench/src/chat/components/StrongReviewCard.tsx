@@ -1,5 +1,6 @@
 import { AlertTriangle, ChevronDown, ChevronUp, Maximize2, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
+import { useHostTransport } from "../transport";
 import { cx } from "../lib/ui";
 import type { SwiftKeyPointReviewItem, SwiftReviewEvidenceFrame, SwiftStageReviewItem, SwiftStrongReview } from "../types";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
@@ -14,6 +15,8 @@ function ReviewEvidenceRow({
   onSeekEvidence?: (si: number, t: number | null, f: string | null) => void;
   onInspectFrame: (p: LightboxPayload) => void;
 }) {
+  const transport = useHostTransport();
+  const resolveUrl = (raw?: string | null) => (raw ? transport.resolveMediaUrl(raw) : null);
   const [showAll, setShowAll] = useState(false);
   const cited = frames.filter((f) => Boolean(f.isCited));
   const hasSubset = cited.length > 0 && frames.length > cited.length + 1;
@@ -22,10 +25,11 @@ function ReviewEvidenceRow({
     const imgs: LightboxImage[] = [];
     let mapped = 0;
     frames.forEach((f, idx) => {
-      if (!f.frameURLString) return;
+      const src = resolveUrl(f.frameURLString);
+      if (!src) return;
       if (idx === targetIdx) mapped = imgs.length;
       imgs.push({
-        src: f.frameURLString, badge: f.isCited ? `S${stageIndex} · 核心证据` : `S${stageIndex}`, label: f.label,
+        src, badge: f.isCited ? `S${stageIndex} · 核心证据` : `S${stageIndex}`, label: f.label,
         timestamp: typeof f.videoTimeSec === "number" && Number.isFinite(f.videoTimeSec) ? `${f.videoTimeSec.toFixed(1)}s` : undefined,
       });
     });
@@ -35,15 +39,16 @@ function ReviewEvidenceRow({
     <div className="review-evidence-row flex flex-nowrap gap-1.5 overflow-x-auto pt-[3px]">
       {visible.map((f, idx) => {
         const hasTime = typeof f.videoTimeSec === "number" && Number.isFinite(f.videoTimeSec);
-        const hasImg = Boolean(f.frameURLString);
+        const resolvedFrame = resolveUrl(f.frameURLString);
+        const hasImg = Boolean(resolvedFrame);
         return (
           <div key={`${f.framePath}-${idx}`} className={cx("review-evidence-chip", f.isCited && "is-cited")} title={hasTime ? `点击跳转到 ${f.videoTimeSec!.toFixed(1)}s${hasImg ? " · 双击放大截图" : ""}` : f.label}>
             <button
               type="button" className="review-evidence-main inline-flex items-center gap-1.5 border-0 bg-transparent text-chat-text p-[3px] pr-1.5 cursor-pointer min-w-0"
-              onClick={() => onSeekEvidence?.(stageIndex, hasTime ? f.videoTimeSec! : null, f.frameURLString ?? null)}
+              onClick={() => onSeekEvidence?.(stageIndex, hasTime ? f.videoTimeSec! : null, resolvedFrame)}
               onDoubleClick={() => hasImg && openAt(idx)}
             >
-              {hasImg && <img className="review-evidence-thumb" src={f.frameURLString!} alt={f.label} loading="lazy" draggable={false} />}
+              {hasImg && <img className="review-evidence-thumb" src={resolvedFrame!} alt={f.label} loading="lazy" draggable={false} />}
               <span className="flex flex-col items-start gap-px min-w-0 pl-0.5">
                 <span className="inline-flex items-center gap-1">
                   {f.isCited && <span className="text-[9.5px] font-semibold px-1 py-px rounded bg-chat-accent text-white leading-[1.3]">核心</span>}
@@ -133,8 +138,9 @@ export function StrongReviewCard({ review, onSeekEvidence }: { review: SwiftStro
     if (review.status === "discrepant") { setExpanded(true); setShowAgree(false); }
     else if (review.status === "confirmed") setExpanded(false);
   }, [review.status]);
-  const diffs = review.items.filter((i) => !i.agrees);
-  const agrees = review.items.filter((i) => i.agrees);
+  const items = review.items ?? [];
+  const diffs = items.filter((i) => !i.agrees);
+  const agrees = items.filter((i) => i.agrees);
   return (
     <div className={`strong-review-card is-${review.status}`}>
       <div className="flex items-center gap-1.5 flex-wrap">
@@ -157,10 +163,10 @@ export function StrongReviewCard({ review, onSeekEvidence }: { review: SwiftStro
       <div className="text-[12px] leading-[1.45] text-chat-text">
         {review.status === "failed" && review.errorText ? `${review.summary}（${review.errorText}）` : review.summary}
       </div>
-      {review.items.length > 0 && (
+      {items.length > 0 && (
         <>
           <button type="button" className="review-toggle tabular" onClick={() => setExpanded((v) => !v)}>
-            <span>{expanded ? "收起逐项复核" : "展开逐项复核"} · 一致 {agrees.length}/{review.items.length} 阶段</span>
+            <span>{expanded ? "收起逐项复核" : "展开逐项复核"} · 一致 {agrees.length}/{items.length} 阶段</span>
             {expanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
           </button>
           {expanded && (
@@ -174,7 +180,7 @@ export function StrongReviewCard({ review, onSeekEvidence }: { review: SwiftStro
                   </button>
                   {showAgree && agrees.map((it) => <ReviewItemRow key={it.stageIndex} item={it} onSeekEvidence={onSeekEvidence} onInspectFrame={setLightbox} />)}
                 </>
-              ) : review.items.map((it) => <ReviewItemRow key={it.stageIndex} item={it} onSeekEvidence={onSeekEvidence} onInspectFrame={setLightbox} />)}
+              ) : items.map((it) => <ReviewItemRow key={it.stageIndex} item={it} onSeekEvidence={onSeekEvidence} onInspectFrame={setLightbox} />)}
             </div>
           )}
         </>

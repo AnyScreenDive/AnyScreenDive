@@ -77,11 +77,16 @@ const FAILURE_KINDS = new Set<RunFailureKind>([
   "execution_error",
   "timeout",
   "interrupted",
+  "max_steps",
+  "wall_budget_exceeded",
 ]);
 
+/** Preserves explicit engine failure kinds (including `max_steps` / `wall_budget_exceeded`) without folding them. */
 export function parseFailureKind(raw: unknown): RunFailureKind | null {
   const key = asStr(raw).trim().toLowerCase();
-  return FAILURE_KINDS.has(key as RunFailureKind) ? (key as RunFailureKind) : null;
+  if (!key) return null;
+  if (key === "wall_budget" || key === "wall-budget-exceeded") return "wall_budget_exceeded";
+  return key;
 }
 
 /** Single source of truth for superseded stages (`isSuperseded` flag or canonical `skipped` status). */
@@ -116,12 +121,21 @@ export function deriveFailureKind(card: {
 }): RunFailureKind | null {
   if (card.status === "interrupted") return "interrupted";
   if (card.status !== "failed") return null;
-  if (card.failureKind && FAILURE_KINDS.has(card.failureKind)) return card.failureKind;
+  const explicit = parseFailureKind(card.failureKind);
+  if (explicit && FAILURE_KINDS.has(explicit) && explicit !== "assertion_failed" && explicit !== "execution_error" && explicit !== "timeout") {
+    return explicit;
+  }
   const active = card.stages.filter((s) => !isStageSuperseded(s));
   const statuses = active.map((s) => asStr(s.stageStatus).trim().toLowerCase());
-  if (statuses.includes("timeout")) return "timeout";
-  if (card.errorText && card.errorText.trim()) return "execution_error";
-  if (statuses.some((s) => s === "error" || s === "max_steps" || s === "interrupted")) return "execution_error";
+  const errText = asStr(card.errorText).trim();
+  const errLower = errText.toLowerCase();
+  // `max_steps` must never be folded into `assertion_failed`; recover it from stage execution status.
+  if (statuses.includes("max_steps")) return "max_steps";
+  if (errLower.includes("wall_budget") || errLower.includes("wall budget")) return "wall_budget_exceeded";
+  if (explicit === "timeout" || statuses.includes("timeout")) return "timeout";
+  if (explicit) return explicit;
+  if (errText) return "execution_error";
+  if (statuses.some((s) => s === "error" || s === "interrupted")) return "execution_error";
   if (active.some((s) => s.auditVerdict === "fail" || s.auditPassed === false)) return "assertion_failed";
   if (statuses.includes("fail")) return "assertion_failed";
   return "execution_error";

@@ -281,13 +281,9 @@ export function useMediaWorkerCanvas({
         if (mainThreadCanvas) {
           const target = sizeMainThreadCanvas();
           const ctx = target ? canvas.getContext("2d") : null;
-          if (target && ctx) {
-            lastMainBitmap?.close();
-            lastMainBitmap = msg.bitmap;
-            ctx.drawImage(msg.bitmap, 0, 0, target.width, target.height);
-          } else {
-            msg.bitmap.close();
-          }
+          lastMainBitmap?.close();
+          lastMainBitmap = msg.bitmap;
+          if (target && ctx) ctx.drawImage(msg.bitmap, 0, 0, target.width, target.height);
         } else {
           msg.bitmap.close();
         }
@@ -334,6 +330,7 @@ export function useMediaWorkerCanvas({
       worker.postMessage({ type: "dispose" });
       worker.terminate();
       workerRef.current = null;
+      for (const resolve of screenshotResolversRef.current.values()) resolve(null);
       screenshotResolversRef.current.clear();
     };
   }, [pluginId, deviceId, canvasEpoch, workerUrl]);

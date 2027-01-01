@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { scoreTaskRun, aggregateSuiteResults, RED_LINE_PENALTY } from "../sdk/scorer.mjs";
 import { collectTelemetry } from "../sdk/telemetry.mjs";
+import { calculateTaskCost, resolveModelPricing } from "../sdk/pricing.mjs";
 import { appendTaskRecord, loadTaskRecords, writeReports, detailsPath } from "../sdk/reporter.mjs";
 
 const baseTask = (overrides = {}) => ({
@@ -125,6 +126,25 @@ test("scoreTaskRun downgrades grades for budget overruns", () => {
   assert.equal(gradeC.grade, "C");
   assert.ok(gradeC.healthScore < 70);
   assert.equal(gradeC.health.breakdown.facts.score, 0);
+});
+
+test("scoreTaskRun penalizes CLI timeout while preserving verified state SR", () => {
+  const rec = score({
+    exec: { timedOut: true, outcome: "fail", exitCode: 1, wallMs: 15_000 },
+    verify: {
+      passed: true, metricName: "SR", metricValue: 1,
+      reason: "official verifier returned True (cliSuccess=false, timedOut=true)",
+      subMetrics: { observedOutcome: "pass", dualValueVerified: true, cliSuccess: false, timedOut: true },
+      antiGamingChecks: { dualValueVerified: true },
+    },
+  });
+  assert.equal(rec.passed, true);
+  assert.equal(rec.officialPass, true);
+  assert.equal(rec.health.breakdown.wall.score, 0);
+  assert.equal(rec.health.breakdown.wall.timedOut, true);
+  assert.equal(rec.health.breakdown.wall.cliSuccess, false);
+  assert.ok(rec.flags.includes("CLI_TIMEOUT"));
+  assert.ok(rec.healthScore < 100);
 });
 
 test("scoreTaskRun deducts forbidden tools and oversized tool results", () => {
@@ -836,13 +856,119 @@ test("reporter writes scores/summary and loadTaskRecords round-trips details.jso
   assert.equal(scores.health.averageScore, 97.5);
   assert.equal(scores.health.grade, "S");
   assert.equal(scores.tokens.piEffectiveTokens, 1000);
+  assert.equal(typeof scores.costSummary.totalUsd, "number");
+  assert.equal(scores.tasks[0].cost.totalUsd, updatedOfficial.cost.totalUsd);
 
   const summary = await fsp.readFile(path.join(outDir, "summary.md"), "utf8");
   assert.ok(summary.includes("# Evaluation Summary: Demo Suite"));
   assert.ok(summary.includes("## Official Track (SR)"));
   assert.ok(summary.includes("## E2E Mechanics Track (MechanismPass)"));
   assert.ok(summary.includes("## Token & Cache Bill"));
+  assert.ok(summary.includes("## Cost Assessment"));
+  assert.ok(summary.includes("Cost($/¥)"));
+  assert.ok(summary.includes("- Cost:"));
+  assert.ok(summary.includes("- Cost per pass:"));
   assert.ok(summary.includes("## Hard Mechanical Red Lines"));
   assert.ok(summary.includes("report-official"));
   assert.ok(summary.includes("report-mechanics"));
+});
+
+test("pricing resolves model families, env overrides, and cache discount precisely", () => {
+  const ds = resolveModelPricing("gateway/deepseek-v4.1-flash-1214", {});
+  assert.equal(ds.model, "deepseek-v4.1-flash-1214");
+  assert.deepEqual([ds.pricingTier, ds.pricingSource, ds.per1mUsd.input, ds.per1mUsd.cacheRead, ds.per1mUsd.output], ["offpeak", "builtin:deepseek", 0.15, 0.003, 0.6]);
+  const peak = resolveModelPricing("deepseek-chat", { ASD_EVAL_PRICE_TIER: "peak" });
+  assert.deepEqual([peak.pricingTier, peak.per1mUsd.input, peak.per1mUsd.cacheRead, peak.per1mUsd.output], ["peak", 0.3, 0.006, 1.2]);
+  for (const [model, source] of [["gpt-4.1-mini", "builtin:gpt-4.1-mini"], ["gpt-4o-2024-11-20", "builtin:gpt-4o"], ["claude-3-7-sonnet-20250219", "builtin:claude-sonnet"], ["gemini-2.5-flash", "builtin:gemini-2.5-flash"], ["qwen-max", "builtin:qwen"], ["mystery-model", "fallback"]]) assert.equal(resolveModelPricing(model, {}).pricingSource, source);
+  const env = { ASD_EVAL_PRICE_INPUT_PER_1M: "10", ASD_EVAL_PRICE_CACHE_READ_PER_1M: "1", ASD_EVAL_PRICE_OUTPUT_PER_1M: "100", ASD_EVAL_USD_TO_CNY: "7" };
+  const overridden = resolveModelPricing("deepseek-chat", env);
+  assert.deepEqual([overridden.pricingSource, overridden.currencyRateCny, overridden.per1mUsd.input, overridden.per1mUsd.cacheRead, overridden.per1mUsd.output], ["env-override", 7, 10, 1, 100]);
+  const cost = calculateTaskCost({ piInputTokens: 1_000_000, cacheRead: 2_000_000, piOutputTokens: 0, skydiveInputTokens: 1_000_000, skydiveCacheReadTokens: 0, skydiveOutputTokens: 1_000_000 }, { model: "deepseek-chat", env });
+  assert.deepEqual([cost.piUsd, cost.skydiveUsd, cost.totalUsd, cost.totalCny, cost.estimated, cost.breakdown.pi.cacheReadUsd, cost.breakdown.pricing.cacheReadPer1MUsd], [12, 110, 122, 854, false, 2, 1]);
+  const estimated = calculateTaskCost({ skydiveTokens: 1_000_000 }, { model: "deepseek-chat", env });
+  assert.deepEqual([estimated.estimated, estimated.breakdown.skydive.inputTokens, estimated.breakdown.skydive.outputTokens, estimated.skydiveUsd], [true, 900_000, 100_000, 19]);
+});
+
+test("collectTelemetry extracts Skydive token breakdown, sanitized model, and legacy estimates", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-cost-telemetry-");
+  const runDir = path.join(dataDir, "runs", "run-cost");
+  await fsp.mkdir(runDir, { recursive: true });
+  await fsp.writeFile(path.join(runDir, "summary.json"), JSON.stringify({ total_steps: 1, passed_stages: 1, total_stages: 1, outcome: "pass", meta: { token_usage: { input: 600, cached: 4000, output: 100, calls: 3 } } }));
+  await fsp.writeFile(path.join(runDir, "events.jsonl"), `${JSON.stringify({ event_type: "tick", elapsed_ms: 100, action_verb: "click", model: "gateway/deepseek-v4.1-flash-1214", meta: { usage: { prompt_tokens: 500, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 300 } } } })}\n`);
+  const tel = await collectTelemetry({ dataDir, runId: "run-cost", sessionJson: { session: { sessionId: "sess-cost", modelId: "gateway/gpt-4.1", messages: [] } } });
+  assert.deepEqual([tel.model, tel.piModel, tel.skydiveModel, tel.skydiveTokens, tel.skydiveInputTokens, tel.skydiveCacheReadTokens, tel.skydiveOutputTokens, tel.skydiveTokenUsageEstimated, tel.runs[0].model], ["gpt-4.1", "gpt-4.1", "deepseek-v4.1-flash-1214", 700, 600, 4000, 100, false, "deepseek-v4.1-flash-1214"]);
+  const legacyDir = await makeTempDir(t, "asd-cost-legacy-");
+  const legacyRun = path.join(legacyDir, "runs", "run-legacy");
+  await fsp.mkdir(legacyRun, { recursive: true });
+  await fsp.writeFile(path.join(legacyRun, "summary.json"), JSON.stringify({ total_steps: 1, passed_stages: 1, total_stages: 1, meta: { token_usage: { total: 1000 } } }));
+  await fsp.writeFile(path.join(legacyRun, "events.jsonl"), "");
+  const legacy = await collectTelemetry({ dataDir: legacyDir, runId: "run-legacy" });
+  assert.deepEqual([legacy.skydiveTokens, legacy.skydiveInputTokens, legacy.skydiveOutputTokens, legacy.skydiveTokenUsageEstimated], [1000, 900, 100, true]);
+  const legacyCost = calculateTaskCost(legacy, { model: "deepseek-v4.1-flash-1214", env: {} });
+  assert.deepEqual([legacyCost.estimated, legacyCost.model], [true, "deepseek-v4.1-flash-1214"]);
+});
+
+test("scoreTaskRun records cost budget and soft COST_BUDGET_EXCEEDED without altering SR", () => {
+  const within = score({ task: { budgets: { ...baseTask().budgets, costUsd: 1 } }, telemetry: { model: "deepseek-v4.1-flash-1214" } });
+  assert.equal(within.cost.model, "deepseek-v4.1-flash-1214");
+  assert.deepEqual([within.cost.costBudgetUsd, within.cost.withinCostBudget, within.cost.currencyRateCny, within.health.breakdown.cost.score, within.health.dimensions.efficiency], [1, true, 7.25, 2.5, 15]);
+  assert.ok(within.cost.totalUsd > 0 && Math.abs(within.cost.totalCny - within.cost.totalUsd * 7.25) < 0.001);
+  assert.ok(!within.flags.includes("COST_BUDGET_EXCEEDED"));
+  const over = score({ task: { budgets: { ...baseTask().budgets, costUsd: 0 } }, telemetry: { model: "deepseek-v4.1-flash-1214" } });
+  assert.deepEqual([over.cost.withinCostBudget, over.cost.costBudgetUsd, over.health.breakdown.cost.score, over.health.dimensions.efficiency], [false, 0, 0, 12.5]);
+  assert.ok(over.flags.includes("COST_BUDGET_EXCEEDED") && !over.redLines.includes("COST_BUDGET_EXCEEDED"));
+  assert.equal(over.passed, true);
+  assert.equal(over.officialPass, true);
+  assert.equal(over.health.gradeCap, null);
+});
+
+test("aggregateSuiteResults builds costSummary, costPerPass, over-budget IDs, and 18/100 extrapolations", () => {
+  const passed = scoreTaskRun({ task: baseTask({ id: "cost-pass", budgets: { ...baseTask().budgets, costUsd: 1 } }), execResult: baseExec(), telemetry: baseTelemetry({ model: "deepseek-v4.1-flash-1214" }), verifyResult: baseVerify() });
+  const failed = scoreTaskRun({
+    task: baseTask({ id: "cost-fail", budgets: { ...baseTask().budgets, costUsd: 0 } }), execResult: baseExec({ outcome: "fail" }),
+    telemetry: baseTelemetry({ model: "deepseek-v4.1-flash-1214", nonDelayedStepLatenciesMs: [2600] }),
+    verifyResult: baseVerify({ passed: false, metricName: "SR", metricValue: 0, reason: "mismatch", subMetrics: { observedOutcome: "fail" }, antiGamingChecks: {} }),
+  });
+  const agg = aggregateSuiteResults([passed, failed], { suiteId: "suite-x" });
+  const totalUsd = passed.cost.totalUsd + failed.cost.totalUsd;
+  const avgUsd = totalUsd / 2;
+  assert.equal(agg.costSummary.totalUsd, Math.round(totalUsd * 1e6) / 1e6);
+  assert.equal(agg.costSummary.passedTasks, 1);
+  assert.equal(agg.costSummary.costPerPassUsd, agg.costSummary.totalUsd);
+  assert.ok(Math.abs(agg.costSummary.avgPerTaskUsd - avgUsd) < 1e-6);
+  assert.ok(Math.abs(agg.costSummary.piUsd + agg.costSummary.skydiveUsd - agg.costSummary.totalUsd) < 2e-6);
+  assert.deepEqual(agg.costSummary.overBudgetTaskIds, ["cost-fail"]);
+  assert.deepEqual([agg.costSummary.overBudgetCount, agg.flags.COST_BUDGET_EXCEEDED, agg.costSummary.extrapolation.curated18.tasks, agg.costSummary.extrapolation.full100.tasks], [1, 1, 18, 100]);
+  assert.ok(Math.abs(agg.costSummary.extrapolation.curated18.totalUsd - agg.costSummary.avgPerTaskUsd * 18) < 2e-6);
+  assert.ok(Math.abs(agg.costSummary.extrapolation.full100.totalUsd - agg.costSummary.avgPerTaskUsd * 100) < 2e-6);
+});
+
+test("collectTelemetry classifies click URL changes as navigation and keeps non-navigation clicks interactive", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-click-nav-");
+  await writeRun(dataDir, "run-url-fields", {
+    steps: 4, passedStages: 1, totalStages: 1, tokens: 100,
+    events: [
+      { event_type: "tick", stage_index: 1, elapsed_ms: 4760, action_verb: "click", before_url: "http://localhost/a/", after_url: "http://localhost/b/" },
+      { event_type: "tick", stage_index: 1, elapsed_ms: 3200, action_verb: "click", before_url: "http://localhost/b/", after_url: "http://localhost/b/" },
+      { event_type: "tick", stage_index: 1, elapsed_ms: 4100, action_verb: "press", meta: { navigation_commit: true } },
+      { event_type: "tick", stage_index: 1, elapsed_ms: 900, action_verb: "click", url: "http://localhost/b/" },
+    ],
+  });
+  const urlTel = await collectTelemetry({ dataDir, runId: "run-url-fields" });
+  assert.deepEqual(urlTel.navigationStepLatenciesMs, [4760, 4100]);
+  assert.deepEqual(urlTel.nonDelayedStepLatenciesMs, [3200, 900]);
+  await writeRun(dataDir, "run-stage-fallback", {
+    steps: 3, passedStages: 1, totalStages: 1, tokens: 100,
+    events: [
+      { event_type: "tick", stage_index: 1, elapsed_ms: 708.54, action_verb: "click" },
+      { event_type: "tick", stage_index: 1, elapsed_ms: 4760.78, action_verb: "click" },
+      { event_type: "tick", stage_index: 1, elapsed_ms: 0.01, action_verb: "done" },
+      { event_type: "checkpoint", stage_index: 1, label: "stage_settled", data: { status: "pass", current_url: "http://localhost/b/", visited_urls: ["http://localhost/a/", "http://localhost/b/"] } },
+    ],
+  });
+  const fallbackTel = await collectTelemetry({ dataDir, runId: "run-stage-fallback" });
+  assert.deepEqual(fallbackTel.navigationStepLatenciesMs, [4760.78]);
+  assert.deepEqual(fallbackTel.nonDelayedStepLatenciesMs, [708.54]);
+  const rec = score({ telemetry: { nonDelayedStepLatenciesMs: fallbackTel.nonDelayedStepLatenciesMs, navigationStepLatenciesMs: fallbackTel.navigationStepLatenciesMs } });
+  assert.ok(!rec.redLines.includes("SLOW_STEP"));
 });

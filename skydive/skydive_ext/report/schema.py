@@ -7,6 +7,8 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from skydive_ext.report.verdict import (
+    FAILURE_KINDS,
+    FailureKind,
     RunOutcome,
     compute_run_outcome,
     normalize_has_write_action,
@@ -155,7 +157,7 @@ class RunSummary(BaseModel):
     total_steps: int = 0
     wall_ms: float = 0.0
     total_wall_sec: float | None = None
-    failure_kind: Literal["assertion_failed", "execution_error", "timeout", "interrupted"] | None = None
+    failure_kind: FailureKind | None = None
     attempted_write_tools: list[str] = Field(default_factory=list)
     recording_path: str | None = None
     report_path: str | None = None
@@ -196,7 +198,7 @@ class RunSummary(BaseModel):
             self.attempted_write_tools = [str(x) for x in self.meta["attempted_write_tools"] if str(x).strip()]
         if self.failure_kind is None and isinstance(self.meta.get("failure_kind"), str):
             fk = self.meta["failure_kind"]
-            if fk in ("assertion_failed", "execution_error", "timeout", "interrupted"):
+            if fk in FAILURE_KINDS:
                 self.failure_kind = fk  # type: ignore[assignment]
         if self.total_wall_sec is None and isinstance(self.meta.get("total_wall_sec"), int | float):
             self.total_wall_sec = float(self.meta["total_wall_sec"])
@@ -216,7 +218,7 @@ class CanonicalRunModel(BaseModel):
     status: RunCardStatus
     statusLabel: str
     outcome: RunOutcome | None = None
-    failureKind: Literal["assertion_failed", "execution_error", "timeout", "interrupted"] | None = None
+    failureKind: FailureKind | None = None
     inconclusiveCount: int | None = 0
     hasWriteAction: bool | None = False
     attemptedWriteTools: list[str] = Field(default_factory=list)

@@ -170,6 +170,7 @@ export const zhCN = {
     openDevTools: "打开开发者工具",
     devToolsUnavailable: "请先启动浏览器画面后再打开开发者工具",
     urlPlaceholder: "输入网址…",
+    addressBar: "地址栏",
     restoreSplit: "恢复分栏视图",
     maximizeCanvas: "放大画布",
     browserNewTabTitle: "输入网址开始浏览",
@@ -270,6 +271,8 @@ export const zhCN = {
     historyAllPlatforms: "全部平台",
     historyOfflineDevice: "设备离线",
     historyLoadFailed: "加载对话历史失败",
+    historyLoadMore: "加载更多",
+    historyShowing: "已显示 {{count}} / {{total}} 条对话",
   },
   reports: {
     title: "报告",

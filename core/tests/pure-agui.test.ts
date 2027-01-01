@@ -959,3 +959,29 @@ test("SessionController applies thinkingLevel off/low/high across turns on real 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("JSON tool output trim shrinks auxiliary arrays before primary text and reports resume offsets", () => {
+  const controls = Array.from({ length: 100 }, (_, i) => ({ tag: "input", type: "text", name: `field_${i}`, label: `Field label ${i}`, value: "x".repeat(120) }));
+  const pageText = "A".repeat(16000);
+  const spec = { toolkitId: "chrome-cdp", toolName: "get_page_text", readOnly: true, idempotent: true, timeoutMs: 10_000 };
+  const bridged = formatBridgedToolResultContent({ ok: true, summary: "16000 char(s) (offset 0/30000, nextOffset 16000), 100 control(s)", data: { text: pageText, totalChars: 30000, offset: 0, truncated: true, nextOffset: 16000, controls } }, spec);
+  const content = bridged.content[0]?.type === "text" ? bridged.content[0].text : "";
+  assert.ok(content.includes(pageText) && content.includes("controlsTruncated") && content.includes("[trimmed get_page_text output:") && content.includes("nextOffset 16000"));
+  assert.equal(content.includes("12104 chars"), false);
+  const huge = formatBridgedToolResultContent({ ok: true, summary: "huge", data: { text: "B".repeat(20000), totalChars: 50000, offset: 100, truncated: true, nextOffset: 20100 } }, spec);
+  const hugeText = huge.content[0]?.type === "text" ? huge.content[0].text : "";
+  const parsed = JSON.parse(hugeText.split("\n")[1] ?? "") as { text: string; nextOffset: number; textTruncated: boolean };
+  assert.equal(parsed.textTruncated, true);
+  assert.equal(parsed.nextOffset, 100 + parsed.text.length);
+  assert.ok(hugeText.includes(`resume at nextOffset ${100 + parsed.text.length}`));
+});
+
+test("TurnEventAccumulator preserves runCard on tool_call_progress updates", () => {
+  const emitted: Array<Record<string, unknown>> = [];
+  const acc = new TurnEventAccumulator({ getThreadId: () => "sess-card", emit: (p) => emitted.push(p), emitStatus: () => {}, onTurnFinalized: () => {}, onCompactionEnd: () => {} });
+  acc.beginTurn("turn-card");
+  acc.handleSessionEvent({ type: "tool_execution_start", toolCallId: "tc-card", toolName: "run_skydive_case", args: {} });
+  acc.handleSessionEvent({ type: "tool_execution_update", toolCallId: "tc-card", partialResult: { content: [{ type: "text", text: "Run running · 0/1 stage(s)" }], details: { callId: "tc-card", text: "Run running · 0/1 stage(s)", phase: "running", runCard: { runId: "run-live", title: "Live", status: "running", stagesPassed: 0, totalStages: 1, runDirectoryPath: "/tmp/run-live", hasReportFile: false, stages: [], ticks: [] } } } });
+  const progress = emitted.find((e) => e.type === "agui" && (e.event as Record<string, unknown>)?.name === "tool_call_progress")?.event as Record<string, unknown> | undefined;
+  assert.equal(((progress?.value as Record<string, unknown> | undefined)?.runCard as { runId?: string } | undefined)?.runId, "run-live");
+});

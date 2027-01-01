@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, MessageSquare, Play, Search, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ReadOnlyThreadReplay } from "../chat/index.ts";
-import { coreApi } from "../store/apiClient.ts";
+import { ApiError, coreApi } from "../store/apiClient.ts";
 import type { ChatSessionStateDTO, ChatSessionSummaryDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { MacDialog, MacTooltip } from "./ui/MacPrimitives.tsx";
 import { formatSessionTitle } from "./SessionDrawerPopover.tsx";
 
 type PlatformFilter = "all" | "android" | "web" | "desktop";
+const HISTORY_PAGE_SIZE = 200;
 const FILTERS: ReadonlyArray<{ readonly id: PlatformFilter; readonly labelKey: string; readonly fallback: string }> = [
   { id: "all", labelKey: "common.all", fallback: "All" },
   { id: "android", labelKey: "devices.platformAndroid", fallback: "Android" },
@@ -56,6 +57,9 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
   const { t } = useTranslation();
   const { resolvedTheme, navigate, addToast } = useWorkbenchStore();
   const [sessions, setSessions] = useState<ChatSessionSummaryDTO[]>([]);
+  const [totalSessions, setTotalSessions] = useState(0);
+  const [hasMoreSessions, setHasMoreSessions] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [listLoading, setListLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -74,6 +78,8 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
 
   const listReqRef = useRef(0);
   const detailReqRef = useRef(0);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
 
   useEffect(() => {
     if (initialSessionId) setSelectedId(initialSessionId);
@@ -87,12 +93,20 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
   useEffect(() => {
     const reqId = ++listReqRef.current;
     setListLoading(true);
+    setLoadingMore(false);
     void coreApi
-      .listSessions({ platform: platformFilter === "all" ? undefined : platformFilter, q: debouncedQuery || undefined })
-      .then((items) => {
+      .listSessionsPage({
+        platform: platformFilter === "all" ? undefined : platformFilter,
+        q: debouncedQuery || undefined,
+        limit: HISTORY_PAGE_SIZE,
+        offset: 0,
+      })
+      .then((page) => {
         if (reqId !== listReqRef.current) return;
-        setSessions(items);
-        setSelectedId((prev) => prev || items[0]?.sessionId || "");
+        setSessions(page.sessions);
+        setTotalSessions(page.total);
+        setHasMoreSessions(page.hasMore);
+        setSelectedId((prev) => prev || page.sessions[0]?.sessionId || "");
       })
       .catch((e) => {
         if (reqId === listReqRef.current) addToast("error", e instanceof Error ? e.message : t("chat.historyLoadFailed"));
@@ -101,6 +115,40 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
         if (reqId === listReqRef.current) setListLoading(false);
       });
   }, [platformFilter, debouncedQuery, addToast, t]);
+
+  const loadMoreSessions = useCallback(() => {
+    if (loadingMore || !hasMoreSessions) return;
+    const reqId = listReqRef.current;
+    setLoadingMore(true);
+    void coreApi
+      .listSessionsPage({
+        platform: platformFilter === "all" ? undefined : platformFilter,
+        q: debouncedQuery || undefined,
+        limit: HISTORY_PAGE_SIZE,
+        offset: sessionsRef.current.length,
+      })
+      .then((page) => {
+        if (reqId !== listReqRef.current) return;
+        setSessions((prev) => {
+          const seen = new Set(prev.map((s) => s.sessionId));
+          const merged = [...prev];
+          for (const item of page.sessions) {
+            if (seen.has(item.sessionId)) continue;
+            seen.add(item.sessionId);
+            merged.push(item);
+          }
+          return merged;
+        });
+        setTotalSessions(page.total);
+        setHasMoreSessions(page.hasMore);
+      })
+      .catch((e) => {
+        if (reqId === listReqRef.current) addToast("error", e instanceof Error ? e.message : t("chat.historyLoadFailed"));
+      })
+      .finally(() => {
+        if (reqId === listReqRef.current) setLoadingMore(false);
+      });
+  }, [loadingMore, hasMoreSessions, platformFilter, debouncedQuery, addToast, t]);
 
   useEffect(() => {
     setConfirmDeleteOpen(false);
@@ -120,15 +168,26 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
         setDetail(res);
       })
       .catch((e) => {
-        if (reqId === detailReqRef.current) {
+        if (reqId !== detailReqRef.current) return;
+        if (e instanceof ApiError && e.status === 404) {
+          const remaining = sessionsRef.current.filter((s) => s.sessionId !== selectedId);
+          setSessions(remaining);
+          setTotalSessions((prev) => Math.max(0, prev - 1));
+          const nextId = remaining[0]?.sessionId ?? "";
+          setSelectedId(nextId);
           setDetail(null);
-          setDetailError(e instanceof Error ? e.message : t("chat.historyLoadFailed"));
+          setDetailError(null);
+          setDetailLoading(false);
+          if (nextId) navigate({ page: "history", sessionId: nextId });
+          return;
         }
+        setDetail(null);
+        setDetailError(e instanceof Error ? e.message : t("chat.historyLoadFailed"));
       })
       .finally(() => {
         if (reqId === detailReqRef.current) setDetailLoading(false);
       });
-  }, [selectedId, detailNonce, t]);
+  }, [selectedId, detailNonce, t, navigate]);
 
   const activeMeta = useMemo(
     () => (detail?.meta?.sessionId === selectedId ? detail.meta : sessions.find((s) => s.sessionId === selectedId) ?? null),
@@ -159,6 +218,7 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
       const nextId = remaining[0]?.sessionId ?? "";
       setConfirmDeleteOpen(false);
       setSessions(remaining);
+      setTotalSessions((prev) => Math.max(0, prev - 1));
       setSelectedId(nextId);
       navigate(nextId ? { page: "history", sessionId: nextId } : { page: "history" });
       addToast("info", t("common.delete"));
@@ -180,7 +240,9 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
           <div className="flex items-center justify-between gap-2">
             <h1 className="m-0 text-[14px] font-semibold tracking-[-0.015em] text-wb-text">{t("chat.historyTitle")}</h1>
             {(!listLoading || sessions.length > 0) && (
-              <span className="text-[11px] font-medium wb-tabular px-1.5 py-px rounded-full text-wb-muted bg-wb-subtle">{sessions.length}</span>
+              <span className="text-[11px] font-medium wb-tabular px-1.5 py-px rounded-full text-wb-muted bg-wb-subtle" title={t("chat.historyShowing", { count: sessions.length, total: totalSessions, defaultValue: `Showing ${sessions.length} of ${totalSessions}` })}>
+                {totalSessions}
+              </span>
             )}
           </div>
           <div className="relative">
@@ -226,38 +288,53 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
             </div>
           ) : visibleSessions.length === 0 ? (
             <div className="px-3 py-8 text-center text-[12px] text-wb-muted">{t("chat.historyEmpty")}</div>
-          ) : visibleSessions.map((item) => {
-            const active = item.sessionId === selectedId;
-            const resolvedOutcome = item.lastOutcome ?? item.lastRunOutcome ?? null;
-            const outcome = resolvedOutcome ? OUTCOME_DOT[resolvedOutcome] : null;
-            return (
-              <button
-                key={item.sessionId}
-                type="button"
-                className={`appearance-none w-full text-left flex flex-col gap-1 px-2.5 py-2 rounded-[9px] border-[0.5px] cursor-pointer transition-colors active:scale-[0.99] ${
-                  active ? "bg-wb-accent-soft border-wb-accent/30" : "bg-transparent border-transparent hover:bg-wb-hover"
-                }`}
-                onClick={() => {
-                  setSelectedId(item.sessionId);
-                  navigate({ page: "history", sessionId: item.sessionId });
-                }}
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  {item.status === "running" && <span className="w-[7px] h-[7px] rounded-full bg-wb-green shrink-0 shadow-[0_0_6px_var(--wb-green)]" />}
-                  <span className="text-[12.5px] font-medium text-wb-text truncate flex-1 min-w-0">
-                    {formatSessionTitle(item.title, item.sessionId, t("chat.newSession", "New session"))}
-                  </span>
-                  <span className="text-[10.5px] text-wb-faint wb-tabular shrink-0">{formatRelativeTime(item.updatedAt)}</span>
-                </div>
-                <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] text-wb-muted wb-tabular">
-                  {item.platform && <span className="wb-badge is-neutral !py-0 !px-1.5 !text-[10px] shrink-0">{item.platform}</span>}
-                  {item.messageCount !== undefined && <span className="shrink-0">{t("sessions.messageCount", { count: item.messageCount })}</span>}
-                  {item.pluginId && item.deviceId && <span className="wb-mono text-wb-faint truncate">{item.pluginId}/{item.deviceId}</span>}
-                  {outcome && <span className={`ml-auto w-1.5 h-1.5 rounded-full shrink-0 ${outcome.cls}`} title={t(outcome.key)} />}
-                </div>
-              </button>
-            );
-          })}
+          ) : (
+            <>
+              {visibleSessions.map((item) => {
+                const active = item.sessionId === selectedId;
+                const resolvedOutcome = item.lastOutcome ?? item.lastRunOutcome ?? null;
+                const outcome = resolvedOutcome ? OUTCOME_DOT[resolvedOutcome] : null;
+                const isRunning = Boolean(item.isRunning || item.status === "running");
+                return (
+                  <button
+                    key={item.sessionId}
+                    type="button"
+                    className={`appearance-none w-full text-left flex flex-col gap-1 px-2.5 py-2 rounded-[9px] border-[0.5px] cursor-pointer transition-colors active:scale-[0.99] ${
+                      active ? "bg-wb-accent-soft border-wb-accent/30" : "bg-transparent border-transparent hover:bg-wb-hover"
+                    }`}
+                    onClick={() => {
+                      setSelectedId(item.sessionId);
+                      navigate({ page: "history", sessionId: item.sessionId });
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {isRunning && <span className="w-[7px] h-[7px] rounded-full bg-wb-green shrink-0 shadow-[0_0_6px_var(--wb-green)]" />}
+                      <span className="text-[12.5px] font-medium text-wb-text truncate flex-1 min-w-0">
+                        {formatSessionTitle(item.title, item.sessionId, t("chat.newSession", "New session"))}
+                      </span>
+                      <span className="text-[10.5px] text-wb-faint wb-tabular shrink-0">{formatRelativeTime(item.updatedAt)}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] text-wb-muted wb-tabular">
+                      {item.platform && <span className="wb-badge is-neutral !py-0 !px-1.5 !text-[10px] shrink-0">{item.platform}</span>}
+                      {item.messageCount !== undefined && <span className="shrink-0">{t("sessions.messageCount", { count: item.messageCount })}</span>}
+                      {item.pluginId && item.deviceId && <span className="wb-mono text-wb-faint truncate">{item.pluginId}/{item.deviceId}</span>}
+                      {outcome && <span className={`ml-auto w-1.5 h-1.5 rounded-full shrink-0 ${outcome.cls}`} title={t(outcome.key)} />}
+                    </div>
+                  </button>
+                );
+              })}
+              {hasMoreSessions && (
+                <button
+                  type="button"
+                  className="wb-pill-btn is-compact w-full mt-1 justify-center active:scale-[0.98]"
+                  disabled={loadingMore}
+                  onClick={loadMoreSessions}
+                >
+                  {loadingMore ? t("common.loading") : t("chat.historyLoadMore", "Load more")}
+                </button>
+              )}
+            </>
+          )}
         </div>
       </aside>
 
@@ -279,9 +356,14 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
           <>
             <header className="min-h-[48px] px-4 py-2 flex items-center gap-2 border-b-[0.5px] border-wb-sep bg-wb-bar shrink-0 min-w-0">
               <div className="flex-1 min-w-0 flex items-center gap-2">
-                <h2 className="m-0 text-[14px] font-semibold tracking-[-0.015em] text-wb-text truncate" title={activeTitle}>{activeTitle}</h2>
+                <h2 className="m-0 min-w-0 flex-1 text-[14px] font-semibold tracking-[-0.015em] text-wb-text truncate" title={activeTitle}>{activeTitle}</h2>
                 {activeMeta.pluginId && activeMeta.deviceId && (
-                  <span className="wb-badge is-green wb-mono shrink-0">{activeMeta.platform || activeMeta.pluginId} · {activeMeta.deviceId}</span>
+                  <span
+                    className="wb-badge is-green wb-mono shrink min-w-0 max-w-[150px] overflow-hidden"
+                    title={`${activeMeta.platform || activeMeta.pluginId} · ${activeMeta.deviceId}`}
+                  >
+                    <span className="min-w-0 truncate">{activeMeta.platform || activeMeta.pluginId} · {activeMeta.deviceId}</span>
+                  </span>
                 )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">

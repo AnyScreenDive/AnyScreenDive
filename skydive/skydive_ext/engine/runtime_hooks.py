@@ -50,7 +50,10 @@ _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_SKIP_VERBS = frozenset({"done", "unreachable", "fail", "wait", "noop", "say", "escalate"})
 _POINTER_VERBS = frozenset({"click", "tap", "double_click", "right_click", "long_press", "move", "hover"})
 _MOBILE_PATCH_VERBS = _POINTER_VERBS | frozenset({"type", "input_text"})
+_WEB_PATCH_VERBS = _MOBILE_PATCH_VERBS | frozenset({"press"})
 _MARKER_VERBS = frozenset({"click", "double_click", "right_click", "long_press", "move", "scroll"})
+_MOBILE_LOCAL_THRESHOLD = 0.002
+_MOBILE_NO_ANCHOR_FULL_THRESHOLD = 0.004
 _FAST_OUTPUT_HINT = 'Emit EXACTLY ONE command line (or `done "ok"` once visually complete). No thinking, prose, or markdown.'
 
 
@@ -134,6 +137,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         self._finalized_turn_idx, self._prior_stages_summary, self._last_stage_goal = 0, "", ""
         self._last_visual_target_gen: int | None = None
         self._last_stage_observation_note = ""
+        self._stage_last_action_point: tuple[int, int] | None = None
 
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         self._frame_seq += 1
@@ -405,18 +409,33 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
 
     def _compute_page_changed(self, pre_jpg: bytes, curr_jpg: bytes, step_results: list[ActionResult]) -> bool:
         if self.platform == "web":
-            anchor = extract_action_point(step_results, verbs=_POINTER_VERBS)
+            prior = getattr(self, "_stage_last_action_point", None)
+            anchor = extract_action_point(step_results, verbs=_WEB_PATCH_VERBS, prior_point=prior)
+            if anchor is not None:
+                self._stage_last_action_point = anchor[0]
             return assess_page_change(
                 pre_jpg, curr_jpg, anchor[0] if anchor is not None else None,
-                full_threshold=0.03, local_threshold=0.008, radius=anchor[1] if anchor is not None else 48,
+                full_threshold=0.03 if anchor is not None else 0.004,
+                local_threshold=_MOBILE_LOCAL_THRESHOLD, radius=anchor[1] if anchor is not None else 48,
             ).changed
         if getattr(self.executor, "last_action_is_video_feed", False):
             return self._chrome_bar_diff_ratio(pre_jpg, curr_jpg) >= 0.08
-        anchor = extract_action_point(step_results, verbs=_MOBILE_PATCH_VERBS, include_drag_endpoint=True)
+        prior = getattr(self, "_stage_last_action_point", None)
+        anchor = extract_action_point(
+            step_results, verbs=_MOBILE_PATCH_VERBS, include_drag_endpoint=True, prior_point=prior
+        )
+        if anchor is not None:
+            self._stage_last_action_point = anchor[0]
         return assess_page_change(
             pre_jpg, curr_jpg, anchor[0] if anchor is not None else None,
-            full_threshold=0.15, local_threshold=0.004, radius=80,
+            full_threshold=0.15 if anchor is not None else _MOBILE_NO_ANCHOR_FULL_THRESHOLD,
+            local_threshold=_MOBILE_LOCAL_THRESHOLD, radius=80,
         ).changed
+
+    def _remember_stage_action_point(self, step_results: list[ActionResult]) -> None:
+        anchor = extract_action_point(step_results, verbs=_POINTER_VERBS)
+        if anchor is not None:
+            self._stage_last_action_point = anchor[0]
 
     async def _build_loop_note(
         self, *, premature: bool, web_zero_later: bool, gui_actions_count: int, stage_sub_count: int,
@@ -504,6 +523,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         active_plan = pending_summary = final_error = replan_reason = ""
         final_status, pending_frame, last_dims = "max_steps", None, None
         last_clean_jpg = initial_frame.jpeg_bytes if (initial_frame and initial_frame.jpeg_bytes) else None
+        self._stage_last_action_point = None
         stage_min_gui, stage_sub_count, override_max_steps, stage_deadline = self._next_stage_bounds
         self._next_stage_bounds = (0, 0, None, None)
         max_steps = max(1, int(override_max_steps if override_max_steps is not None else self.cfg.agent.max_steps_per_task))
@@ -603,6 +623,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     final_status, outcome_unknown_hit = "error", fw[1]
                     final_error = "outcome_unknown" if fw[1] else (str(fw[0].error or "").strip() or "fatal_tool_error")
                     break
+                if step_results:
+                    self._remember_stage_action_point(step_results)
 
                 had_gui = any(r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results)
                 is_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)

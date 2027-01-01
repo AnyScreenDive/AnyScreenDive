@@ -672,6 +672,60 @@ def test_mobile_page_changed_uses_local_patch_diff_alongside_full_screen() -> No
     assert extract_action_point([typed], verbs=frozenset({"click", "tap", "long_press", "type"})) == ((610, 820), 48)
 
 
+def test_mobile_page_changed_handles_small_digits_text_input_and_no_anchor() -> None:
+    from types import SimpleNamespace
+
+    from PIL import ImageDraw
+    from skydive_agent.types import ActionResult
+
+    from skydive_ext.engine._runtime_alerts import extract_action_point, visual_diff_ratio
+    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
+
+    def _jpeg(img: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=70)
+        return buf.getvalue()
+
+    base = Image.new("RGB", (662, 1470), (245, 245, 245))
+    draw = ImageDraw.Draw(base)
+    for y in range(100, 1300, 120):
+        draw.rectangle((50, y, 600, y + 30), fill=(40, 40, 40))
+    small_change = base.copy()
+    ImageDraw.Draw(small_change).rectangle((610, 820, 617, 827), fill=(20, 20, 20))
+    prev_jpg, small_jpg = _jpeg(base), _jpeg(small_change)
+    assert visual_diff_ratio(prev_jpg, small_jpg) < 0.004
+
+    def _runtime() -> Any:
+        rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
+        rt.platform = "android"
+        rt.executor = SimpleNamespace(last_action_is_video_feed=False)
+        return rt
+
+    click = ActionResult(command=ActionCommand(verb="click", args={"x": 610, "y": 820}, raw="click 610 820"), ok=True)
+    typed = ActionResult(command=ActionCommand(verb="type", args={"text": "2"}, raw="type 2"), ok=True)
+    input_text = ActionResult(command=ActionCommand(verb="input_text", args={"text": "2"}, raw="input_text 2"), ok=True)
+    assert extract_action_point([typed], verbs=frozenset({"click", "type"}), prior_point=(610, 820)) == ((610, 820), 48)
+    assert extract_action_point([input_text], verbs=frozenset({"input_text"}), prior_point=(250, 180)) == ((250, 180), 48)
+    assert extract_action_point([typed], verbs=frozenset({"click", "type"})) is None
+
+    rt_digit = _runtime()
+    assert rt_digit._compute_page_changed(prev_jpg, small_jpg, [click]) is True
+    rt_text = _runtime()
+    assert rt_text._compute_page_changed(prev_jpg, small_jpg, [click]) is True
+    assert rt_text._compute_page_changed(prev_jpg, small_jpg, [typed]) is True
+    assert rt_text._compute_page_changed(prev_jpg, small_jpg, [input_text]) is True
+
+    moderate_change = base.copy()
+    ImageDraw.Draw(moderate_change).rectangle((100, 100, 299, 179), fill=(220, 30, 30))
+    moderate_jpg = _jpeg(moderate_change)
+    full_ratio = visual_diff_ratio(prev_jpg, moderate_jpg)
+    assert 0.004 <= full_ratio < 0.15
+    press = ActionResult(command=ActionCommand(verb="press", args={"keys": ["select_all"]}, raw="press select_all"), ok=True)
+    rt_no_anchor = _runtime()
+    assert rt_no_anchor._compute_page_changed(prev_jpg, moderate_jpg, [press]) is True
+    assert rt_no_anchor._compute_page_changed(prev_jpg, prev_jpg, [press]) is False
+
+
 def test_composite_executor_tracks_gui_writes_and_write_action_tools() -> None:
     class _Dev:
         platform = "desktop"
@@ -747,3 +801,70 @@ def test_composite_executor_tracks_gui_writes_and_write_action_tools() -> None:
     ex3 = CompositeMobileExecutor(_Dev(), toolkit=_Tk(fail_write=True), settle_after_action=False)  # type: ignore[arg-type]
     res = asyncio.run(ex3.execute(ActionCommand(verb="app_tool", args={"name": "submit", "params": {}}, raw="app_tool submit"), frame))
     assert res.ok is False and ex3.has_write_action is False and ex3.attempted_write_tools == []
+
+    ex_ro = CompositeMobileExecutor(_Dev(), toolkit=_Tk(), settle_after_action=False, has_write_action=False)  # type: ignore[arg-type]
+    assert asyncio.run(ex_ro.execute(ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10"), frame)).ok
+    assert asyncio.run(ex_ro.execute(ActionCommand(verb="type", args={"text": "3"}, raw="type 3"), frame)).ok
+    assert ex_ro.has_write_action is False and ex_ro.attempted_write_tools == []
+    assert should_retry_session(has_write_action=False, executor=ex_ro) is True
+    assert asyncio.run(ex_ro.execute(ActionCommand(verb="app_tool", args={"name": "submit", "params": {}}, raw="app_tool submit"), frame)).ok
+    assert ex_ro.has_write_action is True and ex_ro.attempted_write_tools == ["submit"]
+    assert should_retry_session(has_write_action=False, executor=ex_ro) is False
+
+    ex_write = CompositeMobileExecutor(_Dev(), toolkit=_Tk(), settle_after_action=False, has_write_action=True)  # type: ignore[arg-type]
+    assert asyncio.run(ex_write.execute(ActionCommand(verb="click", args={"x": 10, "y": 10}, raw="click 10 10"), frame)).ok
+    assert ex_write.has_write_action is True and ex_write.attempted_write_tools == ["click"]
+
+
+def test_web_page_changed_uses_prior_anchor_local_patch_and_light_full_fallback() -> None:
+    from types import SimpleNamespace
+
+    from PIL import ImageDraw
+    from skydive_agent.types import ActionResult
+
+    from skydive_ext.engine._runtime_alerts import visual_diff_ratio
+    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
+
+    def _jpeg(img: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=70)
+        return buf.getvalue()
+
+    base = Image.new("RGB", (1280, 800), (245, 245, 245))
+    draw = ImageDraw.Draw(base)
+    for y in range(80, 760, 100):
+        draw.rectangle((60, y, 1220, y + 24), fill=(40, 40, 40))
+    small = base.copy()
+    ImageDraw.Draw(small).rectangle((474, 410, 482, 418), fill=(20, 20, 20))
+    prev_jpg, small_jpg = _jpeg(base), _jpeg(small)
+    assert visual_diff_ratio(prev_jpg, small_jpg) < 0.004
+
+    def _runtime() -> Any:
+        rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
+        rt.platform = "web"
+        rt.executor = SimpleNamespace(last_action_is_video_feed=False)
+        rt._stage_last_action_point = None
+        return rt
+
+    click = ActionResult(command=ActionCommand(verb="click", args={"x": 471, "y": 414}, raw="click 471 414"), ok=True)
+    press = ActionResult(command=ActionCommand(verb="press", args={"keys": ["m"]}, raw="press m"), ok=True)
+    typed = ActionResult(command=ActionCommand(verb="type", args={"text": "5/1/2022"}, raw="type 5/1/2022"), ok=True)
+    rt = _runtime()
+    assert rt._compute_page_changed(prev_jpg, small_jpg, [click]) is True
+    assert rt._stage_last_action_point == (471, 414)
+    assert rt._compute_page_changed(prev_jpg, small_jpg, [press]) is True
+    assert rt._compute_page_changed(prev_jpg, small_jpg, [typed]) is True
+    assert rt._compute_page_changed(prev_jpg, prev_jpg, [press]) is False
+
+    rt_click = _runtime()
+    assert rt_click._compute_page_changed(prev_jpg, prev_jpg, [click]) is False
+    assert rt_click._compute_page_changed(prev_jpg, small_jpg, [press]) is True
+
+    moderate = base.copy()
+    ImageDraw.Draw(moderate).rectangle((100, 100, 260, 220), fill=(220, 30, 30))
+    moderate_jpg = _jpeg(moderate)
+    full_ratio = visual_diff_ratio(prev_jpg, moderate_jpg)
+    assert 0.004 <= full_ratio < 0.03
+    rt_plain = _runtime()
+    assert rt_plain._compute_page_changed(prev_jpg, moderate_jpg, [press]) is True
+    assert rt_plain._compute_page_changed(prev_jpg, prev_jpg, [press]) is False

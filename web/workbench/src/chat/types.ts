@@ -162,7 +162,8 @@ export type ResolvedStageVerdict =
   | "inconclusive"
   | "skipped"
   | "unexecuted"
-  | "exempt";
+  | "exempt"
+  | "unverified";
 
 export interface TokenUsage extends ProtocolTokenUsage {
   model?: string | null;
@@ -287,7 +288,14 @@ export interface SwiftMergedSegment {
   videoURLString?: string | null;
 }
 
-export interface SwiftRunCard extends Omit<RunCard, "stages" | "setupSteps"> {
+type ProtocolRunCard = {
+  [K in keyof RunCard as string extends K ? never : number extends K ? never : K]: RunCard[K];
+};
+
+export interface SwiftRunCard extends Omit<
+  ProtocolRunCard,
+  "stages" | "setupSteps" | "piReview" | "strongReview" | "segments" | "activeRetry" | "activeSegment"
+> {
   stages: SwiftStageItem[];
   setupSteps?: SwiftSetupStep[];
   isTerminal?: boolean;
@@ -451,21 +459,79 @@ export function isInconclusiveVerdict(raw?: string | null): boolean {
 export const isKeyPointInconclusive = (kp: Pick<SwiftKeyPointItem, "verdict" | "inconclusive">): boolean =>
   kp.inconclusive === true || isInconclusiveVerdict(kp.verdict);
 
+const STAGE_FAILURE_STATUSES = new Set([
+  "fail",
+  "failed",
+  "error",
+  "timeout",
+  "max_steps",
+  "wall_budget_exceeded",
+  "interrupted",
+  "aborted",
+]);
+
+export function isStageFailureStatus(raw?: string | null): boolean {
+  const key = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return Boolean(key) && STAGE_FAILURE_STATUSES.has(key);
+}
+
+/** Single source of truth for replanned/superseded stages (flag, skipped status, or replan marker). */
+export function isStageSuperseded(
+  stage: Pick<SwiftStageItem, "isSuperseded" | "stageStatus" | "supersededByReplan">,
+): boolean {
+  if (stage.isSuperseded === true) return true;
+  const status = typeof stage.stageStatus === "string" ? stage.stageStatus.trim().toLowerCase() : "";
+  if (status === "skipped") return true;
+  return typeof stage.supersededByReplan === "number" && Number.isFinite(stage.supersededByReplan) && stage.supersededByReplan > 0;
+}
+
 export function resolveStageVerdict(
-  stage: Pick<SwiftStageItem, "auditVerdict" | "auditPassed" | "stageStatus" | "isSuperseded" | "execDone">,
+  stage: Pick<
+    SwiftStageItem,
+    "auditVerdict" | "auditPassed" | "stageStatus" | "isSuperseded" | "supersededByReplan" | "execDone" | "verificationState" | "auditTier"
+  >,
 ): ResolvedStageVerdict {
-  if (isInconclusiveVerdict(stage.auditVerdict) || isInconclusiveVerdict(stage.stageStatus)) return "inconclusive";
+  if (isStageSuperseded(stage)) return "skipped";
+  const verification = stage.verificationState;
   const v = typeof stage.auditVerdict === "string" ? stage.auditVerdict.trim().toLowerCase() : "";
+  const status = typeof stage.stageStatus === "string" ? stage.stageStatus.trim().toLowerCase() : "";
+  if (!stage.execDone) {
+    if (
+      verification === "audited_inconclusive" ||
+      isInconclusiveVerdict(stage.auditVerdict) ||
+      isInconclusiveVerdict(stage.stageStatus)
+    ) return "inconclusive";
+    if (
+      verification === "audited_fail" ||
+      isStageFailureStatus(stage.stageStatus) ||
+      isStageFailureStatus(stage.auditVerdict)
+    ) return "fail";
+    return "unexecuted";
+  }
+  if (verification === "executed_unverified") return "unverified";
+  if (
+    verification === "audited_inconclusive" ||
+    isInconclusiveVerdict(stage.auditVerdict) ||
+    isInconclusiveVerdict(stage.stageStatus)
+  ) return "inconclusive";
+  if (verification === "audited_fail") return "fail";
+  if (verification === "audited_pass") return "pass";
   if (v === "fail" || stage.auditPassed === false) return "fail";
   if (v === "pass" || stage.auditPassed === true) return "pass";
-  if (stage.stageStatus === "skipped" || stage.isSuperseded || v === "skipped") return "skipped";
-  return stage.execDone ? "exempt" : "unexecuted";
+  if (isStageFailureStatus(status) || isStageFailureStatus(v)) return "fail";
+  if (status === "skipped" || v === "skipped") return "skipped";
+  if (stage.execDone) {
+    const tier = typeof stage.auditTier === "string" ? stage.auditTier.trim().toLowerCase() : "";
+    if (tier === "tool" || tier === "skip" || tier === "exempt") return "exempt";
+    return "unverified";
+  }
+  return "unexecuted";
 }
 
 export function countInconclusiveStages(card: Pick<SwiftRunCard, "inconclusiveCount" | "stages">): number {
   let count = 0;
   for (const s of card.stages ?? []) {
-    if (!s.isSuperseded && (resolveStageVerdict(s) === "inconclusive" || s.keyPoints?.some(isKeyPointInconclusive))) {
+    if (!isStageSuperseded(s) && (resolveStageVerdict(s) === "inconclusive" || s.keyPoints?.some(isKeyPointInconclusive))) {
       count += 1;
     }
   }
@@ -479,7 +545,7 @@ export function countInconclusiveStages(card: Pick<SwiftRunCard, "inconclusiveCo
 export function resolveRunOutcome(
   card: Pick<SwiftRunCard, "status" | "outcome" | "inconclusiveCount" | "stages" | "piReview">,
 ): RunOutcome | null {
-  const hasFail = (card.stages ?? []).some((s) => !s.isSuperseded && resolveStageVerdict(s) === "fail");
+  const hasFail = (card.stages ?? []).some((s) => !isStageSuperseded(s) && resolveStageVerdict(s) === "fail");
   const incCount = countInconclusiveStages(card);
   const piInc =
     card.piReview?.verdict === "confirm_inconclusive" ||
@@ -512,6 +578,7 @@ export function summarizeRunAssertionCounts(
   let passedCount = 0;
   let failedCount = 0;
   let inconclusiveCount = 0;
+  let unverifiedCount = 0;
   for (const s of activeStages) {
     const verdict = resolveStageVerdict(s);
     if (s.keyPoints && s.keyPoints.length >= 2) {
@@ -529,9 +596,11 @@ export function summarizeRunAssertionCounts(
       }
       if (verdict === "inconclusive" && !hasInc) inconclusiveCount += 1;
       else if (verdict === "fail" && !hasFail) failedCount += 1;
+      else if (verdict === "unverified") unverifiedCount += 1;
     } else if (verdict === "inconclusive") inconclusiveCount += 1;
     else if (verdict === "pass") passedCount += 1;
     else if (verdict === "fail") failedCount += 1;
+    else if (verdict === "unverified") unverifiedCount += 1;
   }
   if (inconclusiveCount === 0 && typeof cardInconclusiveCount === "number" && cardInconclusiveCount > 0) {
     inconclusiveCount = Math.trunc(cardInconclusiveCount);
@@ -540,6 +609,7 @@ export function summarizeRunAssertionCounts(
     passedCount,
     failedCount,
     inconclusiveCount,
+    unverifiedCount,
     skippedCount: activeStages.filter((s) => resolveStageVerdict(s) === "unexecuted").length,
     exemptCount: assertStages.filter((s) => resolveStageVerdict(s) === "exempt").length,
   };

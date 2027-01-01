@@ -14,6 +14,7 @@ from skydive_ext.report.media import probe_video_duration_ms
 from skydive_ext.report.schema import CanonicalRunModel
 from skydive_ext.report.verdict import (
     FAIL_DISPOSITIONS,
+    FAILURE_KINDS,
     RunOutcome,
     StageOutcomeClass,
     collect_inconclusive_entries,
@@ -40,6 +41,10 @@ _STATUS_LABELS = {
 _V_ALIASES = {
     "impossible": "inconclusive", "inconclusive": "inconclusive", "pass": "pass", "passed": "pass",
     "fail": "fail", "failed": "fail", "timeout": "fail", "max_steps": "fail", "error": "fail", "skipped": "skipped",
+}
+_STAGE_STATUS_ALIASES = {
+    **_V_ALIASES,
+    "timeout": "timeout", "max_steps": "max_steps", "error": "error", "interrupted": "interrupted",
 }
 _MISSING_SUMMARY_FATAL = "missing summary.json (crashed or in-progress run)"
 
@@ -486,7 +491,10 @@ def resolve_run_metrics(
             outcome, inc_cnt = "inconclusive", max(inc_cnt, sum_inc, 1)
     else:
         outcome = sum_out
-    tot_ticks, (setup_s, exec_s) = sum(len(v) for v in ticks.values()), extract_setup_exec(eff_sum, events)
+    tot_ticks = sum(
+        1 for v in ticks.values() for t in v if str(t.get("action_verb") or "").strip().lower() != "reflect"
+    )
+    setup_s, exec_s = extract_setup_exec(eff_sum, events)
     ns_aud = [si for si, a in audits.items() if str(a.get("verdict") or "").lower() != "skipped" and (si in active or not active)]
     fails, reviews = _collect_failures_and_reviews(st_ids, outcomes, audits, pi_map)
     raw_wall = meta.get("total_wall_sec") if isinstance(meta.get("total_wall_sec"), int | float) else (eff_sum or {}).get("total_wall_sec")
@@ -494,15 +502,23 @@ def resolve_run_metrics(
     raw_tools = meta.get("attempted_write_tools") if isinstance(meta.get("attempted_write_tools"), list) else (eff_sum or {}).get("attempted_write_tools")
     attempted_tools = [str(x) for x in raw_tools if str(x).strip()] if isinstance(raw_tools, list) else []
     fk_raw = meta.get("failure_kind") if isinstance(meta.get("failure_kind"), str) else (eff_sum or {}).get("failure_kind")
-    if fk_raw in ("assertion_failed", "execution_error", "timeout", "interrupted"):
+    derived_fk = None if incomplete else resolve_failure_kind(
+        outcome=outcome, fatal_error=fatal, interrupted=bool(meta.get("interrupted")),
+        stages=[
+            {"status": outcomes.get(i, {}).get("status"), "error": outcomes.get(i, {}).get("error"), "audit": audits.get(i)}
+            for i in (active or st_ids)
+        ],
+    )
+    if fk_raw in FAILURE_KINDS:
         failure_kind: str | None = str(fk_raw)
+        if failure_kind in ("assertion_failed", "timeout") and derived_fk in ("max_steps", "wall_budget_exceeded", "interrupted"):
+            failure_kind = derived_fk
+        elif failure_kind == "assertion_failed" and bool(meta.get("interrupted")):
+            failure_kind = "interrupted"
     elif incomplete:
         failure_kind = None
     else:
-        failure_kind = resolve_failure_kind(
-            outcome=outcome, fatal_error=fatal, interrupted=bool(meta.get("interrupted")),
-            stages=[{"status": outcomes.get(i, {}).get("status"), "audit": audits.get(i)} for i in (active or st_ids)],
-        )
+        failure_kind = derived_fk
     return ResolvedRunMetrics(
         run_id=run_id, case_name=str((eff_sum or {}).get("case_name") or plan.get("case_name") or run_id),
         platform=str((eff_sum or {}).get("platform") or plan.get("platform") or default_platform),
@@ -588,7 +604,7 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
                 has_audit=has_aud,
             )
         obs = str(am.get("observed") or out.get("audit_observed") or "").strip() or None
-        stage_status = "skipped" if (is_sup and not has_aud) else (eff_cls if rev else _V_ALIASES.get(raw_st, raw_st or None))
+        stage_status = "skipped" if (is_sup and not has_aud) else (eff_cls if rev else _STAGE_STATUS_ALIASES.get(raw_st, raw_st or None))
         final_reflection = str(out.get("final_reflection") or out.get("finalReflection") or "").strip() or None
         stage_doc: dict[str, Any] = {
             "index": si, "mode": str(ps.get("mode") or "vision"), "act": str(out.get("goal") or ps.get("action") or ps.get("goal") or f"Stage {si}"),
@@ -642,12 +658,16 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
             "verdict": pi_raw.get("verdict"), "overallPassed": bool(pi_raw.get("overall_passed")), "outcome": pi_raw.get("outcome") or ("pass" if pi_raw.get("overall_passed") else "fail"),
             "inconclusiveCount": int(pi_raw.get("inconclusive_count") or 0), "summary": str(pi_raw.get("summary") or ""), "rootCause": pi_raw.get("root_cause"), "model": pi_raw.get("model"), "reviewedAtMs": pi_raw.get("reviewed_at_ms"),
             "stages": [{"stageIndex": int(st["stage_index"]), "originalPassed": st.get("original_passed"), "finalPassed": bool(st.get("final_passed")), "finalVerdict": st.get("final_outcome") or ("pass" if st.get("final_passed") else "fail"), "disposition": st.get("disposition"), "reason": str(st.get("reason") or ""), "initialReason": st.get("initial_reason"), "observed": st.get("observed"), "rootCause": st.get("root_cause"), "evidenceFrames": [p for f in (st.get("evidence_frames") or ()) if (p := rp(f))], "retryRunId": st.get("retry_run_id"), "retryVideoPath": rp(st.get("retry_video_path"))} for st in (pi_raw.get("stages") or ()) if isinstance(st, Mapping) and st.get("stage_index") is not None],
-            "retries": [{"retryRunId": str(rt["retry_run_id"]), "stageIndices": list(rt.get("stage_indices") or []), "passed": bool(rt.get("passed")), "wallSec": rt.get("wall_sec"), "videoPath": rp(rt.get("video_path")), "summary": str(rt.get("summary") or "")} for rt in (pi_raw.get("retries") or ()) if isinstance(rt, Mapping) and rt.get("retry_run_id")],
+            "retries": [{"retryRunId": str(rt["retry_run_id"]), "stageIndices": list(rt.get("stage_indices") or []), "passed": bool(rt.get("passed")), "retryOutcome": rt.get("retry_outcome") or ("pass" if rt.get("passed") else "fail"), "retryStages": list(rt.get("retry_stages") or []), "retryWallSec": rt.get("retry_wall_sec", rt.get("wall_sec")), "wallSec": rt.get("wall_sec"), "videoPath": rp(rt.get("video_path")), "summary": str(rt.get("summary") or "")} for rt in (pi_raw.get("retries") or ()) if isinstance(rt, Mapping) and rt.get("retry_run_id")],
         }
     segs_card = [{"segmentIndex": int(s.get("segment_index") or 2), "segmentRunId": str(s.get("segment_run_id") or ""), "segmentLabel": str(s.get("segment_label") or ""), "stageIndices": list(s.get("stage_indices") or []), "passed": bool(s.get("passed")), "wallSec": s.get("wall_sec"), "fatalError": s.get("fatal_error"), "videoPath": rp(s.get("video_path")), "videoDurationMs": s.get("video_duration_ms"), "videoDurationSec": _ms_sec(s.get("video_duration_ms")) if isinstance(s.get("video_duration_ms"), int | float) and float(s["video_duration_ms"]) > 0 else None} for s in segs_raw]
     ledger_p = [{"key": k, "value": str(r.get("value") or ""), "stageIndex": int(r.get("stageIndex") or r.get("stage_index") or 0), "framePath": (fp := rp(r.get("framePath") or r.get("frame_path"))), "frameUrl": fp, "source": str(r.get("source") or "visual"), "verified": bool(r.get("verified"))} for r in collect_ledger_entries_from_run(eff_sum, auds) if isinstance(r, Mapping) and (k := str(r.get("key") or "").strip())]
     pi_fail = isinstance(pi_raw, Mapping) and (pi_raw.get("overall_passed") is False or str(pi_raw.get("verdict") or "").strip().lower() in FAIL_DISPOSITIONS)
-    pi_err = (str(pi_raw.get("root_cause") or pi_raw.get("summary") or "").strip() or None) if pi_fail else None
+    pi_err_src = (
+        pi_raw.get("root_cause") if isinstance(pi_raw, Mapping) and pi_raw.get("retries") else
+        (pi_raw.get("root_cause") or pi_raw.get("summary") if isinstance(pi_raw, Mapping) else "")
+    )
+    pi_err = (str(pi_err_src or "").strip() or None) if pi_fail else None
     err_text = (("" if (m.fatal_error == _MISSING_SUMMARY_FATAL and pi_err) else m.fatal_error) or pi_err or None) if is_term else None
     return CanonicalRunModel(
         runId=m.run_id, status=status, statusLabel=_STATUS_LABELS[status], outcome=m.outcome if is_term else None,
