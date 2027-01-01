@@ -2,7 +2,7 @@
 
 Cross-platform AI screen automation powered by the **Open Screen Protocol (OSP v1)**, a Node 24 control core, a React 19 workbench, and the Model-First **Skydive** visual execution engine.
 
-[简体中文](README.zh-CN.md) | [Architecture](docs/architecture.md) | [OSP v1 Spec](docs/open-screen-protocol.md) | [Development Standards](docs/development-standards.md) | [Plugin Authoring](docs/plugin-authoring.md) | [Remote Auto-HTTPS](docs/remote-https.md) | [Benchmarks](docs/benchmarks.md)
+[简体中文](README.zh-CN.md) | [Architecture](docs/architecture.md) | [Evaluation Architecture](docs/evaluation-architecture.md) | [OSP v1 Spec](docs/open-screen-protocol.md) | [Development Standards](docs/development-standards.md) | [Plugin Authoring](docs/plugin-authoring.md) | [Remote Auto-HTTPS](docs/remote-https.md) | [Benchmarks](docs/benchmarks.md)
 
 ## Overview
 
@@ -28,6 +28,7 @@ AnyScreenDive treats every interactive screen target—USB Android phones, manag
 - `plugins/` — Official built-in OSP v1 plugins: `usb-android`, `chrome-cdp`, `vnc-remote-desktop`
 - `web/workbench/` — React 19 workbench with `MediaWorker` (`OffscreenCanvas` WebCodecs / JPEG / DirtyRect) and `en` / `zh-CN` UI
 - `skydive/` — Python >=3.12 engine (`upstream/` subtree + `skydive_ext/` + `cases/` + `tests/`)
+- `evals/` — Zero-build ESM evaluation harness (`evals/sdk/` + `webarena-shopping-admin` / `appsim` suites, 2 suites × `curated`/`full` presets; see [docs/evaluation-architecture.md](docs/evaluation-architecture.md))
 - `skills/anyscreendive/SKILL.md` — CLI automation skill for external AI agents
 - `scripts/` — Static governance, leak checks, CLI-skill sync verification, and end-to-end harness
 

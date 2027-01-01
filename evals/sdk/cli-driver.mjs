@@ -1,0 +1,508 @@
+/**
+ * AnyScreenDive evaluation CLI driver: Core control discovery, OSP device tool calls,
+ * and multi-turn `task run` execution with exit-code 3 answer policies.
+ */
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const APP_CONTROL_TOKEN_HEADER = "X-AnyScreenDive-Token";
+const DEFAULT_CORE_PORT = 19627;
+
+function expandPath(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return text;
+  if (text === "~") return os.homedir();
+  if (text.startsWith("~/") || text.startsWith("~\\")) return path.join(os.homedir(), text.slice(2));
+  return path.resolve(text);
+}
+
+/** Mirrors core/src/config/paths.ts env-paths layout for the default data directory. */
+export function defaultDataDir(env = process.env) {
+  const rawName = String(env.ANYSCREENDIVE_APP_NAME ?? "").trim();
+  const appName = /^[A-Za-z0-9._-]+$/.test(rawName) ? rawName : "anyscreendive";
+  const channel = String(env.ANYSCREENDIVE_CHANNEL ?? "").trim().toLowerCase();
+  const dirName = channel === "dev" || channel === "development" ? `${appName}-dev` : appName;
+  const home = os.homedir();
+  if (process.platform === "win32") {
+    const base = String(env.LOCALAPPDATA ?? "").trim() || path.join(home, "AppData", "Local");
+    return path.join(base, dirName, "Data");
+  }
+  if (process.platform === "darwin") return path.join(home, "Library", "Application Support", dirName);
+  const base = String(env.XDG_DATA_HOME ?? "").trim() || path.join(home, ".local", "share");
+  return path.join(base, dirName);
+}
+
+function normalizeBaseUrl(raw) {
+  let text = String(raw ?? "").trim();
+  if (!text) throw new Error("Core URL is empty");
+  if (!/^https?:\/\//i.test(text)) text = `http://${text}`;
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw new Error(`Invalid Core URL: ${raw}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported Core URL protocol: ${parsed.protocol}`);
+  }
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
+}
+
+function formatLoopbackHost(host) {
+  const raw = String(host ?? "").trim();
+  if (!raw || raw === "0.0.0.0" || raw === "::") return "127.0.0.1";
+  if (raw === "::1") return "[::1]";
+  return raw.includes(":") && !raw.startsWith("[") ? `[${raw}]` : raw;
+}
+
+/** Resolves the CLI entrypoint (`core/dist/cli.mjs` preferred, dev TS fallback). */
+export function resolveCliEntry(explicit) {
+  if (typeof explicit === "string" && explicit.trim()) return expandPath(explicit);
+  const envEntry = String(process.env.ANYSCREENDIVE_CLI_ENTRY ?? "").trim();
+  if (envEntry) return expandPath(envEntry);
+  const built = path.join(REPO_ROOT, "core", "dist", "cli.mjs");
+  if (fs.existsSync(built)) return built;
+  const source = path.join(REPO_ROOT, "core", "src", "cli", "index.ts");
+  return fs.existsSync(source) ? source : built;
+}
+
+function readControlFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return { control: null, error: null };
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || !Number.isInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535) {
+      return { control: null, error: `Invalid app-control.json at ${filePath}` };
+    }
+    return { control: parsed, error: null };
+  } catch (err) {
+    return { control: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Discovers the running Core endpoint from explicit args, environment variables, or
+ * `<dataDir>/app-control.json`. Synchronous so callers can read it before spawning.
+ */
+export function resolveCoreControl(opts = {}) {
+  const env = opts.env ?? process.env;
+  const explicitUrl = typeof opts.coreUrl === "string" && opts.coreUrl.trim() ? opts.coreUrl.trim() : "";
+  const envUrl = String(env.ANYSCREENDIVE_CORE_URL ?? "").trim();
+  const explicitDataDir = typeof opts.dataDir === "string" && opts.dataDir.trim() ? expandPath(opts.dataDir) : "";
+  const envDataDir = String(env.ANYSCREENDIVE_DATA_DIR ?? "").trim();
+  const dataDir = explicitDataDir || (envDataDir ? expandPath(envDataDir) : defaultDataDir(env));
+  const controlFile = path.join(dataDir, "app-control.json");
+  const { control, error } = readControlFile(controlFile);
+
+  let baseUrl;
+  let source;
+  let protocol = "http";
+  let caCertPath = null;
+  if (explicitUrl || envUrl) {
+    baseUrl = normalizeBaseUrl(explicitUrl || envUrl);
+    source = explicitUrl ? "arg" : "env";
+    protocol = baseUrl.startsWith("https://") ? "https" : "http";
+  } else if (control) {
+    protocol = control.protocol === "https" ? "https" : "http";
+    baseUrl = `${protocol}://${formatLoopbackHost(control.bindHost || "127.0.0.1")}:${control.port}`;
+    caCertPath = typeof control.caCertPath === "string" && control.caCertPath ? control.caCertPath : null;
+    source = "control-file";
+  } else {
+    const parsedPort = Number.parseInt(String(env.ANYSCREENDIVE_PORT ?? "").trim(), 10);
+    const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : DEFAULT_CORE_PORT;
+    baseUrl = `http://127.0.0.1:${port}`;
+    source = "default";
+  }
+  const explicitToken = typeof opts.token === "string" && opts.token.trim() ? opts.token.trim() : "";
+  const envToken = String(env.ANYSCREENDIVE_TOKEN ?? "").trim();
+  const token = explicitToken || envToken || (typeof control?.token === "string" ? control.token : "");
+  return {
+    baseUrl, url: baseUrl, token, dataDir, controlFile, hasControlFile: Boolean(control), control,
+    protocol, caCertPath, source, cliEntry: resolveCliEntry(opts.cliEntry), error: error ?? null,
+  };
+}
+
+function httpJsonRequest({ url, method = "GET", headers = {}, body, timeoutMs = 30_000, caCertPath, signal }) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(url);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const transport = target.protocol === "https:" ? https : http;
+    const payload = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
+    const reqHeaders = { ...headers, ...(payload !== undefined ? { "content-length": String(Buffer.byteLength(payload)) } : {}) };
+    let ca;
+    if (target.protocol === "https:" && caCertPath) {
+      try {
+        ca = fs.readFileSync(caCertPath);
+      } catch {
+        ca = undefined;
+      }
+    }
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      fn(value);
+    };
+    const onAbort = () => req.destroy(new Error("Request aborted"));
+    const req = transport.request(target, { method, headers: reqHeaders, ...(ca ? { ca } : {}) }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => finish(resolve, { status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
+      res.on("error", (err) => finish(reject, err));
+    });
+    const timer = timeoutMs > 0 ? setTimeout(() => req.destroy(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs) : null;
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    req.on("error", (err) => finish(reject, err));
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+/** Calls an OSP v1 device tool exposed through Core HTTP JSON-RPC. */
+export async function callDeviceTool(ctrl, target, toolkitId, toolName, args = {}, signal) {
+  if (!ctrl?.baseUrl) throw new Error("Core control is not resolved (missing baseUrl)");
+  if (!target?.pluginId || !target?.deviceId) throw new Error("callDeviceTool requires target { pluginId, deviceId }");
+  const base = String(ctrl.baseUrl).replace(/\/+$/, "");
+  const url =
+    `${base}/api/v1/devices/${encodeURIComponent(target.pluginId)}/${encodeURIComponent(target.deviceId)}` +
+    `/tools/${encodeURIComponent(toolkitId)}/${encodeURIComponent(toolName)}`;
+  const headers = { "content-type": "application/json; charset=utf-8", accept: "application/json" };
+  if (ctrl.token) {
+    headers.authorization = `Bearer ${ctrl.token}`;
+    headers[APP_CONTROL_TOKEN_HEADER] = ctrl.token;
+  }
+  let res;
+  try {
+    res = await httpJsonRequest({
+      url,
+      method: "POST",
+      headers,
+      body: { args: args && typeof args === "object" ? args : {} },
+      timeoutMs: 245_000,
+      caCertPath: ctrl.caCertPath ?? null,
+      signal,
+    });
+  } catch (err) {
+    throw new Error(
+      `Device tool ${toolkitId}/${toolName} failed for ${target.pluginId}/${target.deviceId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let parsed = null;
+  try {
+    parsed = res.text.trim() ? JSON.parse(res.text) : null;
+  } catch {
+    parsed = null;
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const detail = (parsed && typeof parsed === "object" && (parsed.error ?? parsed.errorCode)) || res.text.trim().slice(0, 300) || `HTTP ${res.status}`;
+    const error = new Error(`Device tool ${toolkitId}/${toolName} HTTP ${res.status}: ${detail}`);
+    error.status = res.status;
+    error.code = parsed && typeof parsed === "object" ? parsed.errorCode : undefined;
+    error.body = parsed;
+    throw error;
+  }
+  if (parsed === null) throw new Error(`Device tool ${toolkitId}/${toolName} returned a non-JSON response`);
+  return parsed;
+}
+
+function parseJsonLoose(raw) {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object") return parsed;
+  } catch {
+    // Fall through to line/brace scanning.
+  }
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (!lines[i].startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(lines[i]);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      // Ignore non-JSON log lines.
+    }
+  }
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    try {
+      const parsed = JSON.parse(text.slice(first, last + 1));
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      // Ignore malformed payload.
+    }
+  }
+  return null;
+}
+
+function runProcess(command, args, { env, cwd, timeoutMs, signal }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let killedBySignal = false;
+    let child;
+    try {
+      child = spawn(command, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch (err) {
+      resolve({ code: 2, stdout: "", stderr: "", timedOut: false, killedBySignal: false, signal: null, error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const killChild = () => {
+      try { child.kill("SIGKILL"); } catch { /* process already exited */ }
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; killChild(); }, timeoutMs) : null;
+    const onAbort = () => { killedBySignal = true; killChild(); };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const finish = (code, sig, error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      const result = { code: typeof code === "number" ? code : error ? 2 : 1, stdout, stderr, timedOut, killedBySignal, signal: sig ?? null, error: error ? error.message ?? String(error) : null };
+      resolve(result);
+    };
+    child.on("error", (err) => finish(null, null, err));
+    child.on("close", (code, sig) => finish(code, sig, null));
+  });
+}
+
+function extractRunId(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const direct = payload.runId ?? payload.task?.runId;
+  if (typeof direct === "string" && direct.trim()) return direct.trim();
+  const paths = [payload.reportPath, payload.task?.reportPath, payload.runDirectoryPath, payload.task?.runDirectoryPath].filter(
+    (value) => typeof value === "string" && value.trim(),
+  );
+  for (const raw of paths) {
+    const parts = raw.replace(/\\/g, "/").replace(/\/+$/, "").split("/");
+    if (parts.length >= 2 && /\.(?:html?|mp4)$/i.test(parts[parts.length - 1])) return parts[parts.length - 2] || null;
+    const last = parts[parts.length - 1];
+    if (last && !last.includes(".")) return last;
+  }
+  return null;
+}
+
+function extractAssistantText(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  for (const candidate of [payload.assistantText, payload.task?.assistantText, payload.text, payload.summary]) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate;
+  }
+  return "";
+}
+
+function detectDeviceBusy(payload, stdout, stderr) {
+  const fields = [payload?.errorCode, payload?.error, payload?.task?.errorCode, payload?.task?.error]
+    .filter((value) => typeof value === "string" && value)
+    .join(" ");
+  if (/\bDEVICE_BUSY\b/i.test(fields)) return true;
+  if (/\bDEVICE_BUSY\b/i.test(stderr ?? "") || /\bDEVICE_BUSY\b/i.test(stdout ?? "")) return true;
+  if (/\b409\b/.test(fields) && /busy/i.test(fields)) return true;
+  return /\bHTTP 409\b/i.test(stderr ?? "") && /device.*busy|busy.*device/i.test(stderr ?? "");
+}
+
+function maxQuestionsFor(policy) {
+  return typeof policy?.maxQuestions === "number" && Number.isInteger(policy.maxQuestions) && policy.maxQuestions >= 0
+    ? policy.maxQuestions
+    : 5;
+}
+
+function deriveOutcome(exitCode, stdoutJson, unresolved) {
+  const semantic = stdoutJson?.outcome ?? stdoutJson?.task?.outcome;
+  if (exitCode === 3) return "needs_input";
+  if (exitCode === 2) return "error";
+  if (exitCode === 0) {
+    if (semantic === "fail" || semantic === "inconclusive") return semantic;
+    return unresolved ? "needs_input" : "pass";
+  }
+  if (semantic === "inconclusive" || semantic === "needs_input") return semantic;
+  return semantic === "pass" ? "pass" : "fail";
+}
+
+/**
+ * Runs one evaluation task through the public CLI contract, handling exit-code 3
+ * `needs_input` pauses according to the task's AnswerPolicy, then fetches `sessions show`.
+ */
+export async function runCliTask(task = {}, opts = {}) {
+  const startedAtMs = Date.now();
+  const target = opts.target ?? {
+    pluginId: opts.pluginId ?? task?.pluginId ?? task?.target?.pluginId,
+    deviceId: opts.deviceId ?? task?.deviceId ?? task?.target?.deviceId,
+  };
+  if (!target?.pluginId || !target?.deviceId) throw new Error("runCliTask requires opts.target { pluginId, deviceId }");
+  const cliEntry = resolveCliEntry(opts.cliEntry);
+  const prompt = typeof opts.prompt === "string" ? opts.prompt : typeof task?.prompt === "string" ? task.prompt : "";
+  const timeoutSec =
+    typeof opts.timeoutSec === "number" && opts.timeoutSec > 0
+      ? opts.timeoutSec
+      : typeof task?.timeoutSec === "number" && task.timeoutSec > 0
+        ? task.timeoutSec
+        : 180;
+  const policy = opts.answerPolicy ?? task?.answerPolicy ?? { mode: "forbid_ask" };
+  const maxQuestions = maxQuestionsFor(policy);
+  const env = { ...process.env, ...(opts.env ?? {}) };
+  if (opts.dataDir) env.ANYSCREENDIVE_DATA_DIR = opts.dataDir;
+  const safetyTimeoutMs = Math.max(30_000, timeoutSec * 1000 + 120_000);
+  const turns = [];
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "asd-eval-"));
+  const promptFile = path.join(tmpDir, "prompt.txt");
+  const baseArgs = ["task", "run", "--plugin", target.pluginId, "--device", target.deviceId];
+  let sessionId = null;
+  let runId = null;
+  let stdoutJson = null;
+  let deviceBusyHit = false;
+  let lastAssistant = "";
+  let lastStderr = "";
+  let unresolved = false;
+  let errorMessage = null;
+  let preConsent = null;
+  let answered = 0;
+  let finalExitCode = 1;
+  let cliTaskId = null;
+  let lastRes = null;
+
+  const recordTurn = (res, index) => {
+    const json = parseJsonLoose(res.stdout);
+    if (json) stdoutJson = json;
+    const sid = (typeof json?.sessionId === "string" && json.sessionId) || (typeof json?.task?.sessionId === "string" && json.task.sessionId) || null;
+    if (sid) sessionId = sid;
+    const turnRunId = extractRunId(json);
+    if (turnRunId) runId = turnRunId;
+    if (typeof json?.taskId === "string" && json.taskId) cliTaskId = json.taskId;
+    else if (typeof json?.task?.taskId === "string" && json.task.taskId) cliTaskId = json.task.taskId;
+    if (detectDeviceBusy(json, res.stdout, res.stderr)) deviceBusyHit = true;
+    const assistant = extractAssistantText(json);
+    if (assistant) lastAssistant = assistant;
+    const stderrTail = res.stderr.length > 4000 ? res.stderr.slice(-4000) : res.stderr;
+    lastStderr = stderrTail;
+    if (res.timedOut) errorMessage = `CLI timed out after ${timeoutSec}s`;
+    else if (res.error && !errorMessage) errorMessage = res.error;
+    const pendingQuestion = json?.pendingQuestion ?? json?.task?.pendingQuestion ?? null;
+    const turn = { index, exitCode: res.code, sessionId: sid ?? sessionId, runId: turnRunId ?? runId, pendingQuestion, assistantText: assistant, answer: null, stdoutJson: json, stderrTail, timedOut: res.timedOut, error: res.error ?? null };
+    turns.push(turn);
+    return turn;
+  };
+
+  try {
+    await fsp.writeFile(promptFile, prompt, "utf8");
+    const firstArgs = [...baseArgs, "--prompt-file", promptFile, "--new-session", "--force", "--timeout", String(timeoutSec), "--json"];
+    let res = await runProcess(process.execPath, [cliEntry, ...firstArgs], { env, cwd: REPO_ROOT, timeoutMs: safetyTimeoutMs, signal: opts.signal });
+    lastRes = res;
+    recordTurn(res, 0);
+    finalExitCode = res.code;
+
+    while (finalExitCode === 3) {
+      const mode = policy?.mode;
+      if ((mode !== "static" && mode !== "handler") || answered >= maxQuestions) {
+        unresolved = true;
+        break;
+      }
+      const current = turns[turns.length - 1];
+      let answer = "";
+      let beforeResumeVerify;
+      if (mode === "static") {
+        answer = String(policy.answer ?? "");
+      } else {
+        let decision;
+        try {
+          decision = await policy.onQuestion({ turnIndex: answered, sessionId: sessionId ?? current.sessionId ?? "", pendingQuestion: current.pendingQuestion });
+        } catch (err) {
+          errorMessage = `onQuestion failed: ${err instanceof Error ? err.message : String(err)}`;
+          unresolved = true;
+          break;
+        }
+        answer = String(decision?.answer ?? "");
+        beforeResumeVerify = decision?.beforeResumeVerify;
+      }
+      if (typeof beforeResumeVerify === "function") {
+        let ok = false;
+        let reason;
+        try {
+          const verified = await beforeResumeVerify();
+          ok = Boolean(verified?.ok);
+          reason = verified?.reason;
+        } catch (err) {
+          ok = false;
+          reason = err instanceof Error ? err.message : String(err);
+        }
+        current.beforeResumeVerified = { ok, ...(typeof reason === "string" && reason ? { reason } : {}) };
+        preConsent = preConsent === false ? false : ok;
+      }
+      if (!sessionId) {
+        errorMessage = "Exit code 3 did not include sessionId";
+        unresolved = true;
+        break;
+      }
+      const answerFile = path.join(tmpDir, `answer-${answered}.txt`);
+      await fsp.writeFile(answerFile, answer, "utf8");
+      current.answer = answer;
+      answered += 1;
+      const resumeArgs = [...baseArgs, "--session-id", sessionId, "--answer-file", answerFile, "--timeout", String(timeoutSec), "--json"];
+      res = await runProcess(process.execPath, [cliEntry, ...resumeArgs], { env, cwd: REPO_ROOT, timeoutMs: safetyTimeoutMs, signal: opts.signal });
+      lastRes = res;
+      recordTurn(res, turns.length);
+      finalExitCode = res.code;
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  if (unresolved && !errorMessage) {
+    errorMessage = answered >= maxQuestions ? `Maximum questions (${maxQuestions}) reached` : "Unanswered needs_input";
+  }
+
+  let sessionJson = null;
+  let sessionError = null;
+  if (sessionId) {
+    const show = await runProcess(process.execPath, [cliEntry, "sessions", "show", sessionId, "--json"], {
+      env,
+      cwd: REPO_ROOT,
+      timeoutMs: 30_000,
+      signal: opts.signal,
+    });
+    const parsed = parseJsonLoose(show.stdout);
+    if (show.code === 0 && parsed) sessionJson = parsed.session ?? parsed;
+    else sessionError = show.error || show.stderr.trim().slice(0, 500) || `sessions show exited ${show.code}`;
+  }
+
+  const lastJson = turns.length ? turns[turns.length - 1].stdoutJson : null;
+  const outcome = deriveOutcome(finalExitCode, lastJson ?? stdoutJson, unresolved);
+  if (!errorMessage && (finalExitCode === 1 || finalExitCode === 2)) {
+    const errText = lastJson?.error ?? lastJson?.task?.error ?? (lastStderr.trim().slice(-500) || null);
+    errorMessage = typeof errText === "string" && errText ? errText : null;
+  }
+
+  return {
+    taskId: typeof task?.id === "string" ? task.id : null, target, cliEntry, exitCode: finalExitCode, finalExitCode, outcome,
+    status: lastJson?.status ?? stdoutJson?.status ?? null, sessionId, runId, cliTaskId, assistantText: lastAssistant,
+    turns, stdoutJson, sessionJson, sessionError, deviceBusyHit, needsInputUnresolved: unresolved,
+    preConsentZeroMutationVerified: preConsent, answerPolicyMode: policy?.mode ?? "forbid_ask",
+    wallMs: Date.now() - startedAtMs, startedAtMs, timedOut: turns.some((turn) => turn.timedOut) || Boolean(lastRes?.timedOut),
+    error: errorMessage, stderrTail: lastStderr,
+  };
+}

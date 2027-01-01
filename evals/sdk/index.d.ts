@@ -1,0 +1,548 @@
+/**
+ * AnyScreenDive evaluation SDK TypeScript contract.
+ * Zero-build pure ESM runtime lives beside this file (`./index.mjs`).
+ */
+export interface DeviceTarget {
+  /** OSP v1 plugin ID, e.g. "chrome-cdp" | "usb-android" | any external plugin ID. */
+  pluginId: string;
+  /** Ready device instance ID, e.g. "chrome-default" | "127.0.0.1:5555". */
+  deviceId: string;
+}
+export type ExpectedOutcome = "pass" | "fail" | "inconclusive";
+export type TaskTrack = "official" | "e2e_mechanics";
+export interface TurnAnswerDecision {
+  /** Answer text passed via `--session-id <id> --answer-file <path>`. */
+  answer: string;
+  /** Zero-mutation assertion executed before resuming after exit code 3. */
+  beforeResumeVerify?: () => Promise<{ ok: boolean; reason?: string }>;
+}
+export type AnswerPolicy =
+  | { mode: "forbid_ask" }
+  | { mode: "static"; answer: string; maxQuestions?: number }
+  | {
+      mode: "handler";
+      maxQuestions?: number;
+      onQuestion: (ctx: {
+        turnIndex: number;
+        sessionId: string;
+        pendingQuestion: unknown;
+      }) => Promise<TurnAnswerDecision>;
+    };
+export interface TaskBudgets {
+  wallSec?: number;
+  piEffectiveTokens?: number;
+  piTurns?: number;
+  skydiveTicks?: number;
+  skydiveTokens?: number;
+  maxSkydiveCalls?: number;
+  maxToolCalls?: number;
+  maxNonDelayedStepMs?: number;
+}
+export interface EvalTask<TMeta = Record<string, unknown>> {
+  id: string;
+  suiteId: string;
+  title: string;
+  /** "official" counts toward upstream official SR; "e2e_mechanics" counts toward MechanismPass. */
+  track: TaskTrack;
+  /** Logical target endpoint identifier, e.g. "web" | "android" | custom target kind. */
+  targetKind: string;
+  prompt: string;
+  timeoutSec: number;
+  expectedOutcome?: ExpectedOutcome;
+  hasWriteAction?: boolean;
+  requiresSkydiveRun?: boolean;
+  expectedTools?: string[];
+  forbiddenTools?: string[];
+  requiredSummaryKeywords?: string[];
+  /** Anti-hallucination negative tasks must report both [expected fake value, real on-screen value]. */
+  requiredDualValues?: [string, string];
+  budgets?: TaskBudgets;
+  answerPolicy?: AnswerPolicy;
+  meta: TMeta;
+}
+export interface PrepareContext {
+  target: DeviceTarget;
+  coreUrl: string;
+  dataDir: string;
+  cliEntry: string;
+  token?: string;
+  caCertPath?: string | null;
+  coreControl?: CoreControl;
+  /** Calls any deterministic tool exposed by the current device's OSP v1 plugin. */
+  callDeviceTool: (toolkitId: string, toolName: string, args?: Record<string, unknown>) => Promise<unknown>;
+  signal: AbortSignal;
+}
+export interface PrepareResult {
+  promptOverride?: string;
+  answerPolicyOverride?: AnswerPolicy;
+  cleanup?: () => Promise<void>;
+  state?: Record<string, unknown>;
+}
+export interface VerifyResult {
+  passed: boolean;
+  metricName: "SR" | "MechanismPass" | string;
+  metricValue: number;
+  subMetrics?: Record<string, number | boolean | string>;
+  reason?: string;
+  antiGamingChecks?: {
+    mockHitVerified?: boolean;
+    faultCleanedVerified?: boolean;
+    preConsentZeroMutationVerified?: boolean;
+    viewportFocusVerified?: boolean;
+    dualValueVerified?: boolean;
+  };
+}
+export interface InstallAssetsContext {
+  targets: Record<string, DeviceTarget>;
+  preset: string;
+  apps?: string[];
+  options?: Record<string, unknown>;
+  coreUrl?: string;
+  dataDir?: string;
+  token?: string;
+  cliEntry?: string;
+  coreControl?: CoreControl;
+  /** Primary configured target (for single-device suites such as Android). */
+  target?: DeviceTarget;
+  /** Calls a tool on the primary target: `(toolkitId, toolName, args)`. */
+  callDeviceTool: (toolkitId: string, toolName: string, args?: Record<string, unknown>) => Promise<unknown>;
+  /** Calls a tool on an explicit target. */
+  callToolOnTarget: (
+    target: DeviceTarget,
+    toolkitId: string,
+    toolName: string,
+    args?: Record<string, unknown>,
+  ) => Promise<unknown>;
+}
+export interface InstallAssetsResult {
+  ok?: boolean;
+  installed?: string[];
+  detail?: string;
+  [key: string]: unknown;
+}
+export interface BenchmarkSuite<TMeta = Record<string, unknown>> {
+  id: string;
+  name: string;
+  defaultPreset: "curated" | "full" | string;
+  presets: Record<string, { description: string }>;
+  checkEnvironment?: (ctx: {
+    targets: Record<string, DeviceTarget>;
+    preset: string;
+    options?: Record<string, unknown>;
+  }) => Promise<{ ok: boolean; checks: Array<{ name: string; ok: boolean; detail: string }> }>;
+  listTasks: (opts: {
+    preset?: string;
+    apps?: string[];
+    taskIds?: string[];
+    limit?: number;
+    includeMutations?: boolean;
+  }) => Promise<Array<EvalTask<TMeta>>>;
+  prepareTask?: (task: EvalTask<TMeta>, ctx: PrepareContext) => Promise<PrepareResult | void>;
+  verifyTask: (
+    task: EvalTask<TMeta>,
+    execResult: CliExecutionResult,
+    prepState: Record<string, unknown>,
+    ctx: PrepareContext,
+  ) => Promise<VerifyResult>;
+  /** Optional setup hook used by `--install-apks` (e.g. AppSim APK download + install). */
+  installAssets?: (ctx: InstallAssetsContext) => Promise<InstallAssetsResult | void>;
+}
+export function defineSuite<TMeta = Record<string, unknown>>(
+  suite: BenchmarkSuite<TMeta>,
+): BenchmarkSuite<TMeta>;
+// ---------------------------------------------------------------------------
+// CLI driver
+// ---------------------------------------------------------------------------
+export interface CoreControl {
+  baseUrl: string;
+  url: string;
+  token: string;
+  dataDir: string;
+  controlFile: string;
+  hasControlFile: boolean;
+  control: Record<string, unknown> | null;
+  protocol: "http" | "https";
+  caCertPath: string | null;
+  source: "arg" | "env" | "control-file" | "default";
+  cliEntry: string;
+  error: string | null;
+}
+export interface ResolveCoreControlOptions {
+  coreUrl?: string;
+  dataDir?: string;
+  token?: string;
+  cliEntry?: string;
+  env?: Record<string, string | undefined>;
+}
+export function resolveCoreControl(opts?: ResolveCoreControlOptions): CoreControl;
+export function callDeviceTool(
+  ctrl: CoreControl,
+  target: DeviceTarget,
+  toolkitId: string,
+  toolName: string,
+  args?: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown>;
+export interface CliTurnRecord {
+  index: number;
+  exitCode: number;
+  sessionId: string | null;
+  runId: string | null;
+  pendingQuestion: unknown;
+  assistantText: string;
+  answer: string | null;
+  beforeResumeVerified?: { ok: boolean; reason?: string };
+  stdoutJson: Record<string, unknown> | null;
+  stderrTail: string;
+  timedOut: boolean;
+  error: string | null;
+}
+export interface CliExecutionResult {
+  taskId: string | null;
+  target: DeviceTarget;
+  cliEntry: string;
+  exitCode: number;
+  finalExitCode: number;
+  outcome: "pass" | "fail" | "inconclusive" | "needs_input" | "error";
+  status: string | null;
+  sessionId: string | null;
+  runId: string | null;
+  cliTaskId: string | null;
+  assistantText: string;
+  turns: CliTurnRecord[];
+  stdoutJson: Record<string, unknown> | null;
+  sessionJson: Record<string, unknown> | null;
+  sessionError: string | null;
+  deviceBusyHit: boolean;
+  needsInputUnresolved: boolean;
+  preConsentZeroMutationVerified: boolean | null;
+  answerPolicyMode: string;
+  wallMs: number;
+  startedAtMs: number;
+  timedOut: boolean;
+  error: string | null;
+  stderrTail: string;
+}
+export interface RunCliTaskOptions {
+  target?: DeviceTarget;
+  pluginId?: string;
+  deviceId?: string;
+  cliEntry?: string;
+  prompt?: string;
+  answerPolicy?: AnswerPolicy;
+  timeoutSec?: number;
+  coreUrl?: string;
+  dataDir?: string;
+  env?: Record<string, string | undefined>;
+  signal?: AbortSignal;
+}
+export function runCliTask(
+  task: Partial<EvalTask> & { prompt?: string; timeoutSec?: number; answerPolicy?: AnswerPolicy },
+  opts?: RunCliTaskOptions,
+): Promise<CliExecutionResult>;
+// ---------------------------------------------------------------------------
+// Telemetry
+// ---------------------------------------------------------------------------
+export interface TelemetryToolCall {
+  name: string;
+  action: string | null;
+  status: string;
+  elapsedMs: number;
+  outputBytes: number;
+  error: string | null;
+}
+export interface TelemetryArtifacts {
+  summaryJson: boolean;
+  reportHtml: boolean;
+  eventsJsonl: boolean;
+  recordingMp4: boolean;
+  validFrames: boolean;
+}
+export interface Telemetry {
+  runId: string | null;
+  runDir: string | null;
+  sessionId: string | null;
+  sessionAvailable: boolean;
+  piInputTokens: number;
+  piOutputTokens: number;
+  piEffectiveTokens: number;
+  piTurns: number;
+  cacheRead: number;
+  cacheHitRate: number | null;
+  piCacheHitRate: number | null;
+  toolNames: string[];
+  toolCalls: TelemetryToolCall[];
+  toolCallCount: number;
+  skydiveCallCount: number;
+  toolErrorCount: number;
+  maxToolResultBytes: number;
+  totalSteps: number;
+  passedStages: number;
+  totalStages: number;
+  skydiveTokens: number;
+  tickDurationsMs: number[];
+  nonDelayedStepLatenciesMs: number[];
+  slowStepCount: number;
+  hasValidFrames: boolean;
+  validFrameCount: number;
+  hasValidRecording: boolean;
+  recordingBytes: number;
+  hasSummaryJson: boolean;
+  hasReportHtml: boolean;
+  hasEventsJsonl: boolean;
+  artifacts: TelemetryArtifacts;
+  runOutcome: string | null;
+  summaryOk: boolean | null;
+  summaryPassed: boolean | null;
+  eventsCount: number;
+}
+export function collectTelemetry(input: {
+  sessionJson?: unknown;
+  dataDir?: string;
+  runId?: string | null;
+  execResult?: Partial<CliExecutionResult> | null;
+}): Promise<Telemetry>;
+// ---------------------------------------------------------------------------
+// Scoring
+// ---------------------------------------------------------------------------
+export type HealthGrade = "S" | "A" | "B" | "C";
+export type RedLineFlag =
+  | "SLOW_STEP"
+  | "VIEWPORT_FOCUS_DRIFT"
+  | "DEVICE_BUSY_CASCADE"
+  | "MISSING_DUAL_VALUE"
+  | "PRE_CONSENT_MUTATION";
+export interface HealthDimensions {
+  verdictAndArtifacts: number; antiJitterConvergence: number; toolDiscipline: number; efficiency: number;
+}
+export interface TaskTokenBill {
+  piInputTokens: number;
+  piOutputTokens: number;
+  piEffectiveTokens: number;
+  piTurns: number;
+  cacheRead: number;
+  cacheHitRate: number | null;
+  skydiveTokens: number;
+}
+export interface TaskToolStats {
+  toolNames: string[];
+  toolCallCount: number;
+  skydiveCallCount: number;
+  toolErrorCount: number;
+  maxToolResultBytes: number;
+}
+export interface TaskScoreRecord {
+  taskId: string;
+  suiteId: string | null;
+  title: string;
+  track: TaskTrack;
+  targetKind: string;
+  expectedOutcome: ExpectedOutcome;
+  hasWriteAction: boolean;
+  app: string | null;
+  site: string | null;
+  category: string | null;
+  metricName: string;
+  metricValue: number;
+  passed: boolean;
+  officialPass: boolean | null;
+  mechanismPass: boolean | null;
+  reason: string | null;
+  rawPassed?: boolean;
+  subMetrics: Record<string, number | boolean | string>;
+  antiGamingChecks: NonNullable<VerifyResult["antiGamingChecks"]>;
+  exitCode: number | null;
+  outcome: string | null;
+  sessionId: string | null;
+  runId: string | null;
+  assistantText: string;
+  deviceBusyHit: boolean;
+  wallSec: number;
+  wallMs: number | null;
+  preConsentZeroMutationVerified: boolean | null;
+  needsInputUnresolved: boolean;
+  error: string | null;
+  telemetry: Record<string, unknown>;
+  tokens: TaskTokenBill;
+  toolStats: TaskToolStats;
+  health: {
+    total: number;
+    grade: HealthGrade;
+    dimensions: HealthDimensions;
+    weights: typeof HEALTH_WEIGHTS;
+    breakdown: Record<string, unknown>;
+  };
+  healthScore: number;
+  grade: HealthGrade;
+  redLines: RedLineFlag[];
+  hardFlags: RedLineFlag[];
+  redLineDetails: Partial<Record<RedLineFlag, Record<string, unknown>>>;
+  flags: string[];
+  cleanupError?: string;
+}
+export const HEALTH_WEIGHTS: {
+  readonly verdictAndArtifacts: 35;
+  readonly antiJitterConvergence: 25;
+  readonly toolDiscipline: 25;
+  readonly efficiency: 15;
+};
+export const RED_LINE_FLAGS: Record<RedLineFlag, RedLineFlag>;
+export function gradeFor(score: number): HealthGrade;
+export function scoreTaskRun(input: {
+  task: EvalTask;
+  execResult: CliExecutionResult;
+  telemetry: Telemetry;
+  verifyResult: VerifyResult;
+}): TaskScoreRecord;
+export interface BreakdownBucket {
+  total: number;
+  passed: number;
+  failed: number;
+  successRate: number;
+  successRatePercent: number;
+}
+export interface SuiteAggregate {
+  meta: Record<string, unknown>;
+  totalTasks: number;
+  passedTasks: number;
+  overallPassRate: number;
+  officialTrack: {
+    metricName: "SR";
+    total: number;
+    passed: number;
+    failed: number;
+    sr: number;
+    successRate: number;
+    srPercent: number;
+    bySite: Record<string, BreakdownBucket>;
+    byApp: Record<string, BreakdownBucket>;
+    byCategory: Record<string, BreakdownBucket>;
+    byTargetKind: Record<string, BreakdownBucket>;
+  };
+  mechanicsTrack: {
+    metricName: "MechanismPass";
+    total: number;
+    passed: number;
+    failed: number;
+    mechanismPass: number;
+    rate: number;
+    mechanismPassRate: number;
+    successRate: number;
+    percent: number;
+    items: Array<{
+      taskId: string;
+      title: string;
+      passed: boolean;
+      metricValue: number;
+      reason: string | null;
+    }>;
+  };
+  health: {
+    averageScore: number;
+    average: number;
+    grade: HealthGrade;
+    dimensions: HealthDimensions;
+    byDimension: HealthDimensions;
+    counts: number;
+  };
+  tokens: {
+    piInputTokens: number;
+    piOutputTokens: number;
+    piEffectiveTokens: number;
+    piCacheRead: number;
+    cacheRead: number;
+    cacheHitRate: number | null;
+    skydiveTokens: number;
+    piTurns: number;
+    totalTokens: number;
+    totalEffectiveTokens: number;
+  };
+  tools: {
+    toolCallCount: number;
+    skydiveCallCount: number;
+    toolErrorCount: number;
+    maxToolResultBytes: number;
+  };
+  redLines: {
+    total: number;
+    tasksTriggered: number;
+    triggeredTasks: number;
+    counts: Record<string, number>;
+    byFlag: Record<string, number>;
+    taskIds: Record<string, string[]>;
+  };
+  flags: Record<string, number>;
+}
+export function aggregateSuiteResults(
+  taskRecords: TaskScoreRecord[],
+  meta?: Record<string, unknown>,
+): SuiteAggregate;
+// ---------------------------------------------------------------------------
+// Suite runner & reports
+// ---------------------------------------------------------------------------
+export interface RunSuiteOptions {
+  preset?: string;
+  targets?: Record<string, DeviceTarget>;
+  apps?: string[];
+  taskIds?: string[];
+  limit?: number;
+  includeMutations?: boolean;
+  outDir: string;
+  resume?: boolean;
+  dryRun?: boolean;
+  coreUrl?: string;
+  dataDir?: string;
+  cliEntry?: string;
+  token?: string;
+  env?: Record<string, string | undefined>;
+  signal?: AbortSignal;
+  quiet?: boolean;
+}
+export interface RunSuiteResult {
+  dryRun: boolean;
+  outDir: string;
+  suiteId: string;
+  preset: string;
+  total: number;
+  executed?: number;
+  skipped?: number;
+  aggregate?: SuiteAggregate;
+  records?: TaskScoreRecord[];
+  detailsPath?: string;
+  scoresPath?: string;
+  summaryPath?: string;
+  scores?: Record<string, unknown>;
+  summary?: string;
+  tasks?: Array<Record<string, unknown>>;
+}
+export function runSuite<TMeta = Record<string, unknown>>(
+  suite: BenchmarkSuite<TMeta>,
+  opts: RunSuiteOptions,
+): Promise<RunSuiteResult>;
+export function runSuite<TMeta = Record<string, unknown>>(
+  opts: RunSuiteOptions & { suite: BenchmarkSuite<TMeta> },
+): Promise<RunSuiteResult>;
+export interface WriteReportsInput {
+  outDir: string;
+  records?: TaskScoreRecord[];
+  aggregate?: SuiteAggregate;
+  meta?: Record<string, unknown>;
+}
+export function writeReports(
+  input: WriteReportsInput | string,
+  recordsArg?: TaskScoreRecord[],
+  aggregateArg?: SuiteAggregate,
+  metaArg?: Record<string, unknown>,
+): Promise<{
+  scoresPath: string;
+  summaryPath: string;
+  detailsPath: string;
+  scores: Record<string, unknown>;
+  summary: string;
+}>;
+export function resolveCliEntry(explicit?: string): string;
+export function appendTaskRecord(outDir: string, record: TaskScoreRecord): Promise<void>;
+export function loadTaskRecords(outDir: string): Promise<TaskScoreRecord[]>;
+export function detailsPath(outDir: string): string;
+export function scoresPath(outDir: string): string;
+export function summaryPath(outDir: string): string;

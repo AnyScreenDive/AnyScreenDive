@@ -2,7 +2,7 @@
 
 基于 **Open Screen Protocol（OSP v1）** 的跨平台 AI 屏幕自动化底座，包含 Node 24 控制核心、React 19 Web 工作台与 Model-First **Skydive** 视觉执行引擎。
 
-[English](README.md) | [架构分层](docs/architecture.md) | [OSP v1 协议](docs/open-screen-protocol.md) | [开发规范](docs/development-standards.md) | [插件开发指南](docs/plugin-authoring.md) | [远程自动 HTTPS](docs/remote-https.md) | [基准评测接入](docs/benchmarks.md)
+[English](README.md) | [架构分层](docs/architecture.md) | [评测体系架构](docs/evaluation-architecture.md) | [OSP v1 协议](docs/open-screen-protocol.md) | [开发规范](docs/development-standards.md) | [插件开发指南](docs/plugin-authoring.md) | [远程自动 HTTPS](docs/remote-https.md) | [基准评测接入](docs/benchmarks.md)
 
 ## 核心特性
 
@@ -26,6 +26,7 @@
 - `plugins/` — 官方内置 OSP v1 插件：`usb-android`、`chrome-cdp`、`vnc-remote-desktop`
 - `web/workbench/` — React 19 工作台（`MediaWorker` `OffscreenCanvas` 离屏解码与脏矩形重绘、默认英文/一键中文）
 - `skydive/` — Python >=3.12 引擎（`upstream/` 子树、`skydive_ext/`、`cases/`、`tests/`）
+- `evals/` — 零编译纯 ESM 统一评测框架（`evals/sdk/` 与 `webarena-shopping-admin` / `appsim` 双套件，`curated`/`full` 两档位，详见 [docs/evaluation-architecture.md](docs/evaluation-architecture.md)）
 - `skills/anyscreendive/SKILL.md` — 供外部 AI Agent 安装的 CLI 驱动 Skill
 - `scripts/` — 静态架构边界、防泄漏、CLI 与 Skill 一致性校验及端到端验证框架
 

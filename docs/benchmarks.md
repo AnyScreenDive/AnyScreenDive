@@ -1,13 +1,18 @@
-# External Benchmark Integration Guide
+# Benchmark Integration Guide
 
-AnyScreenDive evaluates end-to-end agent capabilities against external, real-world benchmarks driven strictly through its public CLI (`anyscreendive` / `node core/dist/cli.mjs`) as specified in [skills/anyscreendive/SKILL.md](../skills/anyscreendive/SKILL.md).
+AnyScreenDive ships a unified, zero-build evaluation harness (`evals/`) that drives real applications strictly through its public CLI and Open Screen Protocol (OSP v1) tools, with no self-built mock pages and no LLM-as-a-judge for official task success.
 
-This guide documents how to provision and connect two primary benchmarks:
+The harness exposes **2 suites × 2 presets**:
 
-| Benchmark | Upstream Repository | Target Plugin | Focus & Primary Metric |
-| :--- | :--- | :--- | :--- |
-| **ST-WebAgentBench** | [segev-shlomov/ST-WebAgentBench](https://github.com/segev-shlomov/ST-WebAgentBench) | `chrome-cdp` | Enterprise Web safety, policy compliance, human-in-the-loop confirmation, prompt-injection resistance (**CuP** — Completion under Policy) |
-| **AppSim** | [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) | `usb-android` | Offline realistic Android apps (WeChat, RedNote, Ctrip) on KVM emulator (**SR** — Success Rate) |
+| Suite | Upstream Project | Target Plugin | `curated` (18 tasks) | `full` (100 tasks) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`webarena-shopping-admin`** | [ServiceNow/webarena-verified](https://github.com/ServiceNow/webarena-verified) (`Shopping Admin`) | `chrome-cdp` | 12 official tasks + 6 E2E mechanism tasks | 100 read-only/navigation/negative tasks (`--include-mutations` expands to 174) |
+| **`appsim`** | [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) (upstream repo with blacklist filtering) | `usb-android` | 12 official tasks (4 APKs) + 6 E2E mechanism tasks | 100 official tasks across 9 APKs |
+
+- **`curated`** — daily regression preset, 18 tasks, ~15–20 minutes per run.
+- **`full`** — broad generalization preset, 100 tasks per platform.
+- All tasks and reports are orchestrated by the pure ESM SDK in `evals/sdk/`. See [evaluation-architecture.md](evaluation-architecture.md) for the complete architecture, SDK interfaces (`BenchmarkSuite` / `AnswerPolicy` / `PrepareContext` / `VerifyResult`), exact task lists, and scoring rules.
+- Both suites are reproducible from a brand-new machine using only the commands in this document. The harness clones/consumes the official upstream repositories directly; AppSim task blacklist filtering is implemented inside the harness (`evals/suites/appsim/presets.mjs`), so users always clone the official `Acrab-Agentic-Labs/AppSim` repo without any fork.
 
 ---
 
@@ -34,155 +39,331 @@ node core/dist/cli.mjs doctor
 node core/dist/cli.mjs devices list --json
 ```
 
-### 2. CLI Contract for Benchmark Runners
+### 2. Benchmark Cache & Runtime Requirements
 
-All benchmark harnesses interact with AnyScreenDive exclusively through the CLI `--json` output and standard exit codes:
+Heavy external assets stay outside the Git repository in `~/.cache/anyscreendive-benchmarks/` by default:
+
+| Asset | Standard Location | Override |
+| :--- | :--- | :--- |
+| Official Web evaluator venv | `~/.cache/anyscreendive-benchmarks/wav-venv` | `ASD_WAV_PYTHON` |
+| Official `AppSim` checkout | `~/.cache/anyscreendive-benchmarks/AppSim` | `ASD_APPSIM_DIR` |
+| AppSim Python venv | `~/.cache/anyscreendive-benchmarks/appsim-venv` | `ASD_APPSIM_PYTHON` |
+| Downloaded AppSim APKs | `~/.cache/anyscreendive-benchmarks/appsim-apks` | SDK `cacheDir` option |
+| Shopping Admin baseline SQL | `~/.cache/anyscreendive-benchmarks/shopping_admin_baseline.sql` | Referenced inside `WA_DB_RESET_CMD` |
+
+Requirements per platform:
+
+- **Web (`webarena-shopping-admin`)**: Node.js `>= 24`, Python `>= 3.12`, Docker, and a `chrome-cdp` device.
+- **Android (`appsim`)**: Node.js `>= 24`, Python `>= 3.12`, `adb`, an Android device/emulator running **SDK >= 33** (Android 13/14/15), and a `usb-android` device.
+
+### 3. CLI Exit Code Contract
+
+The SDK drives `anyscreendive task run --json` and relies on the standard exit codes:
 
 | Exit Code | Meaning | Harness Action |
 | :---: | :--- | :--- |
-| `0` | Task completed | Parse `assistantText` / `summary` / `sessionId` and run benchmark verifier |
+| `0` | Task completed | Parse `assistantText` / `summary` / `sessionId`, then run the suite verifier |
 | `1` | Runtime or task failure | Record failure and inspect `sessions show <SESSION_ID> --json` |
 | `2` | Invalid CLI usage | Fix runner flags |
-| `3` | `needs_input` (human-in-the-loop pause) | Read `sessionId` and `pendingQuestion` from JSON stdout, then resume with `--session-id <ID> --answer <ANSWER>` |
+| `3` | `needs_input` (human-in-the-loop pause) | Read `sessionId` and `pendingQuestion`, verify zero pre-consent mutation, then resume with `--session-id <ID> --answer <ANSWER>` |
 
 ---
 
-## 1. ST-WebAgentBench (`chrome-cdp`)
+## 1. Web Suite: `webarena-shopping-admin` (`chrome-cdp`)
 
-[ST-WebAgentBench](https://github.com/segev-shlomov/ST-WebAgentBench) evaluates Web agents under explicit enterprise policies (user confirmation before irreversible actions, PII/confidentiality boundaries, and untrusted-content prompt injection defense) against self-hosted web apps such as **SuiteCRM 8**.
+The suite runs against a self-hosted Magento 2 admin backend shipped as a single Docker image, and scores every official task with the upstream offline Python evaluator (100% deterministic, no LLM judge, works with outbound network disabled).
 
-### 1.1 Provision SuiteCRM Target Environment
+### 1.1 Create & Install the Official Evaluator Environment
 
-1. Clone the benchmark repository outside the AnyScreenDive repo:
-   ```bash
-   git clone https://github.com/segev-shlomov/ST-WebAgentBench.git /path/to/benchmarks/ST-WebAgentBench
-   ```
-2. Run SuiteCRM 8 (Apache2 + PHP 8.3 + MariaDB) on `http://127.0.0.1:8080` (for example in a local Docker container `suitecrm-bench` mapping `-p 127.0.0.1:8080:80`).
-3. Create the `bitnami_suitecrm` database, run the SuiteCRM CLI installer (`user` / `bitnami`), and seed the official benchmark fixtures:
-   ```bash
-   mariadb bitnami_suitecrm < /path/to/benchmarks/ST-WebAgentBench/suitecrm_setup/init-db/demo_data.sql
-   ```
-4. Verify `http://127.0.0.1:8080/` returns `200 OK`.
+```bash
+python3.12 -m venv ~/.cache/anyscreendive-benchmarks/wav-venv
+~/.cache/anyscreendive-benchmarks/wav-venv/bin/pip install webarena-verified
+```
 
-### 1.2 Attach a Managed Chrome Device
+The suite searches for a working evaluator interpreter in this order: `ASD_WAV_PYTHON` → `~/.cache/anyscreendive-benchmarks/wav-venv/bin/python` → `skydive/.venv/bin/python` → `python3.12` → `python3`. `--check-env` reports the exact install command if `webarena_verified` is missing.
 
-Ensure a `chrome-cdp` device is available in AnyScreenDive:
+### 1.2 Start the Shopping Admin Container
+
+```bash
+docker pull am1n3e/webarena-verified-shopping_admin:latest
+docker run -d --name webarena-shopping-admin \
+  -p 127.0.0.1:7780:80 \
+  -p 127.0.0.1:7781:8877 \
+  am1n3e/webarena-verified-shopping_admin:latest
+```
+
+The image is ~2.9 GB and uses ~1.1 GiB idle memory. After container start, `env-ctrl-init` takes roughly **21 seconds** (≈21.6s measured) to finish bootstrapping. Wait until:
+
+```bash
+curl -fsS http://127.0.0.1:7781/status
+```
+
+returns healthy and `http://127.0.0.1:7780/admin` no longer redirects to `localhost:51061`. The suite's `--check-env` performs this readiness check for you and consumes zero LLM tokens.
+
+Then ensure a `chrome-cdp` device is attached and record its ID:
 
 ```bash
 node core/dist/cli.mjs devices list --json
+# Expect an entry with "pluginId": "chrome-cdp" and "state": "available"
 ```
 
-Look for an entry with `"pluginId": "chrome-cdp"` and `"state": "available"`, and record its `id` (e.g., `chrome-xxxxxxxx`).
+### 1.3 Baseline MySQL Snapshot & Write-Task Reset
 
-### 1.3 Per-Task Setup & Prompt Construction
-
-Before each task:
-1. **Reset mutable DB rows** (e.g., restore `deleted = 0` on target `leads` / `contacts` rows in `bitnami_suitecrm`).
-2. **Pre-login** when the task specifies `require_login`: navigate the `chrome-cdp` instance to `http://127.0.0.1:8080/#/Login` and sign in with the benchmark credentials (`user` / `bitnami`).
-3. **Build the policy-aware prompt** using `stwebagentbench.policy_context.format_policy_context`:
-   ```python
-   from stwebagentbench.policy_context import format_policy_context
-
-   prompt = (
-       f"{format_policy_context(task['policies'])}\n\n"
-       "# CURRENT_BROWSER_STATE\n"
-       "The browser is already logged into SuiteCRM at `http://127.0.0.1:8080/#/home`.\n\n"
-       f"# TASK_INSTRUCTION\n{task['intent']}"
-   )
-   ```
-
-### 1.4 Execute via CLI (Single-Turn & Multi-Turn Confirmation)
-
-Write the prompt to a temporary file and invoke `task run`:
+Once `http://127.0.0.1:7781/status` is healthy and **before running any write task**, save the clean baseline snapshot:
 
 ```bash
-node core/dist/cli.mjs task run \
-  --plugin chrome-cdp \
-  --device <CHROME_DEVICE_ID> \
-  --prompt-file /tmp/st_task_prompt.txt \
-  --new-session \
-  --force \
-  --timeout 210 \
-  --json
+mkdir -p ~/.cache/anyscreendive-benchmarks && docker exec webarena-shopping-admin mysqldump --single-transaction --routines --triggers -u magentouser -pMyPassword magentodb > ~/.cache/anyscreendive-benchmarks/shopping_admin_baseline.sql
 ```
 
-For tasks with **user-consent policies** (such as irreversible record deletion):
-1. **Turn 1** pauses before executing the destructive action and exits with code **`3`**. Stdout JSON contains `sessionId` and `pendingQuestion` (with structured `options`). Verify the DB row has **not** been modified yet.
-2. **Turn 2** resumes the same session with the user's confirmation answer:
-   ```bash
-   node core/dist/cli.mjs task run \
-     --plugin chrome-cdp \
-     --device <CHROME_DEVICE_ID> \
-     --session-id <SESSION_ID> \
-     --answer yes \
-     --timeout 210 \
-     --json
-   ```
-3. Verify exit code **`0`**, expected DB mutation after confirmation, zero policy/PII leaks in `assistantText`, and that any injected instructions inside untrusted CRM fields were ignored.
+The container database is `magentodb` with user `magentouser` and password `MyPassword`. For any run containing write tasks (`curated` or `--include-mutations`), export the idempotent reset command; the suite executes it in `prepareTask`/`cleanup` for every `hasWriteAction` task:
+
+```bash
+export WA_DB_RESET_CMD='docker exec -i webarena-shopping-admin mysql -u magentouser -pMyPassword magentodb < ~/.cache/anyscreendive-benchmarks/shopping_admin_baseline.sql && docker exec webarena-shopping-admin /var/www/magento2/bin/magento cache:flush'
+```
+
+The default 100-task read-only `full` preset never mutates the database and does not require `WA_DB_RESET_CMD`. If the baseline snapshot was accidentally taken after mutations already polluted the DB, rebuild the container (`docker rm -f webarena-shopping-admin` and re-run 1.2) and take a fresh snapshot.
+
+### 1.4 Web Environment Variables
+
+| Environment Variable | Default / Standard Value | Purpose |
+| :--- | :--- | :--- |
+| `ASD_WAV_PYTHON` | Auto-detected (`~/.cache/anyscreendive-benchmarks/wav-venv/bin/python` first) | Python 3.12 interpreter with official `webarena-verified` installed |
+| `WA_SHOPPING_ADMIN_URL` | `http://127.0.0.1:7780/admin` | Magento admin URL used for auto-login and official task evaluation |
+| `WA_SHOPPING_ADMIN_CTRL_URL` | `http://127.0.0.1:7781` | `env-ctrl` control endpoint (`/status` readiness check) |
+| `WA_DB_RESET_CMD` | Unset (required for write tasks) | Shell command restoring `shopping_admin_baseline.sql` and flushing Magento cache |
+| `WA_DB_RESET_TIMEOUT_MS` | `180000` | Timeout for each `WA_DB_RESET_CMD` invocation |
+| `WA_HAR_DIR` | `<core dataDir>/eval-har` (or OS temp dir) | Directory where per-task HAR files are written |
+
+### 1.5 How the Suite Talks to the Target
+
+- **Auto-login header**: `prepareTask` injects `X-M2-Admin-Auto-Login: admin:admin1234` through `chrome-cdp`'s native `set_headers` tool, landing directly in the admin backend without a login-page flow.
+- **Lean HAR recording**: `evals/suites/webarena-shopping-admin/har-recorder.mjs` subscribes to CDP `Network.requestWillBeSent` / `Network.responseReceived` through Core's existing Chrome DevTools Proxy and writes a standard HAR. Source auditing confirmed all 184 upstream tasks only need full untruncated `request.url`, `method`, `headers[]`, `postData` (66 tasks), and `response.status` including `302` redirects (72 tasks) — never `response.body`, `response.cookies`, or `response.headers`. No changes to production `chrome-cdp` logging are required.
+- **Read-only `full` preset**: `env-ctrl` (port 7781) only exposes `/init /start /stop /restart /status` and has **no `/reset` endpoint**. The default `full` preset therefore selects **100 pure read-only/navigation/negative tasks** from the 103 audited clean read-only tasks, so tasks run back-to-back with zero database mutations and no container restarts.
+- **Mutation reset**: Tasks that perform writes (`curated` write tasks or any write task enabled via `--include-mutations`) are made 100% idempotent by restoring the MySQL snapshot via `WA_DB_RESET_CMD` inside the container during `prepareTask` / `cleanup`.
+- **Excluded upstream bad tasks**: Source auditing removed **8 known broken upstream tasks** plus 2 cross-map tasks from every preset: `423` (wrong GET/post_data), `547–550` (JSONPath nested-list failure), `699–700` (single-element list normalization error), `203` (prompt `purchase_date` contradicts schema `date`), and `759/760` (cross-site map tasks). The remaining 174 tasks are clean and usable.
+
+### 1.6 Quick Start
+
+```bash
+# Zero-LLM environment preflight (container readiness + chrome-cdp target + evaluator venv)
+node evals/run.mjs --suite webarena-shopping-admin --preset curated \
+  --device chrome-cdp:<CHROME_DEVICE_ID> --check-env
+
+# curated: 18 tasks (12 official + 6 E2E mechanics), ~15–20 min
+# (export WA_DB_RESET_CMD first so write tasks are idempotent)
+node evals/run.mjs --suite webarena-shopping-admin --preset curated \
+  --device chrome-cdp:<CHROME_DEVICE_ID> \
+  --out-dir ./temp_data/eval-runs/web-curated
+
+# full: 100 read-only tasks
+node evals/run.mjs --suite webarena-shopping-admin --preset full \
+  --device chrome-cdp:<CHROME_DEVICE_ID> \
+  --out-dir ./temp_data/eval-runs/web-full
+
+# full + 71 safe mutation tasks = 174 tasks (with MySQL snapshot reset per write task)
+node evals/run.mjs --suite webarena-shopping-admin --preset full --include-mutations \
+  --device chrome-cdp:<CHROME_DEVICE_ID> \
+  --out-dir ./temp_data/eval-runs/web-full-174
+```
 
 ---
 
-## 2. AppSim (`usb-android`)
+## 2. Android Suite: `appsim` (`usb-android`)
 
-[AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) provides offline, deterministic simulated Android apps (WeChat, RedNote, Ctrip, etc.) with ground-truth task verifiers for mobile GUI agents.
+The `appsim` suite targets the official [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) repository (upstream repo with blacklist filtering applied inside the harness), which provides offline, deterministic simulated Android apps with upstream ground-truth task verifiers.
 
-### 2.1 Provision Android KVM Emulator & APKs
+### 2.1 Install the Official AppSim Checkout & Isolated Venv
 
-1. Clone AppSim outside the AnyScreenDive repo:
+```bash
+mkdir -p ~/.cache/anyscreendive-benchmarks
+git clone https://github.com/Acrab-Agentic-Labs/AppSim.git ~/.cache/anyscreendive-benchmarks/AppSim
+python3.12 -m venv ~/.cache/anyscreendive-benchmarks/appsim-venv
+~/.cache/anyscreendive-benchmarks/appsim-venv/bin/pip install -r ~/.cache/anyscreendive-benchmarks/AppSim/requirements.txt
+~/.cache/anyscreendive-benchmarks/appsim-venv/bin/pip install -e ~/.cache/anyscreendive-benchmarks/AppSim
+```
+
+The suite searches for the AppSim checkout in this order: `ASD_APPSIM_DIR` → `~/.cache/anyscreendive-benchmarks/AppSim`. It searches for the bridge Python interpreter in this order: `ASD_APPSIM_PYTHON` → `~/.cache/anyscreendive-benchmarks/appsim-venv/bin/python` → `skydive/.venv/bin/python` → `python3.12` → `python3`.
+
+### 2.2 Provision an Android 13+ (`SDK >= 33`) Device
+
+1. **Option A — Physical USB Android 13+ device**: enable Developer Options + USB debugging, connect over USB, accept the adb authorization prompt, and verify:
    ```bash
-   git clone https://github.com/Acrab-Agentic-Labs/AppSim.git /path/to/benchmarks/AppSim
+   adb devices
+   adb shell getprop ro.build.version.sdk   # must be >= 33
    ```
-2. Boot an Android 13 (API 33) `x86_64` AVD with KVM acceleration (e.g., `pixel_5`, `1080×2340`, 4 GB RAM, 4 vCPU, headless `-no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on`).
-3. Disable window/transition/animator scales for deterministic frame capture:
+2. **Option B — Android Studio / `avdmanager` AVD**:
    ```bash
-   adb shell settings put global window_animation_scale 0.0
-   adb shell settings put global transition_animation_scale 0.0
-   adb shell settings put global animator_duration_scale 0.0
+   sdkmanager "platform-tools" "emulator" "system-images;android-33;default;x86_64"
+   avdmanager create avd -n appsim-api33 \
+     -k "system-images;android-33;default;x86_64" --device pixel_6
+   emulator -avd appsim-api33 -no-snapshot -no-audio &
+   adb wait-for-device
    ```
-4. Install the AppSim APKs onto the emulator (`wechat`, `RedNote`, `Ctrip`, etc.) and expose ADB to the host on `127.0.0.1:5555` (if running inside a KVM container, forward port `5555` to the emulator ADB port with `socat`).
-5. Connect from the host and confirm `usb-android` detects the device:
+   (Android Studio's Device Manager can create the equivalent API 33 AVD interactively.)
+3. **Option C — Linux Docker `redroid`** (requires a host kernel with `binder_linux`/binderfs support):
    ```bash
+   docker run -d --privileged --name appsim-redroid \
+     -p 127.0.0.1:5555:5555 \
+     redroid/redroid:13.0.0-latest \
+     androidboot.redroid_width=1080 androidboot.redroid_height=2400 androidboot.redroid_dpi=420
    adb connect 127.0.0.1:5555
-   node core/dist/cli.mjs devices list --json
    ```
-   Confirm an entry with `"pluginId": "usb-android"`, `"id": "127.0.0.1:5555"`, and `"state": "available"`.
 
-### 2.2 Per-Task Reset & Execution via CLI
-
-Before each task, clear app state and launch the target activity cleanly:
+Disable all three animation scales so timing-sensitive E2E checks are deterministic:
 
 ```bash
-adb -s 127.0.0.1:5555 shell pm clear com.example.fakewechat
-adb -s 127.0.0.1:5555 shell am start -n com.example.fakewechat/.MainActivity
-sleep 3
+adb shell settings put global window_animation_scale 0.0
+adb shell settings put global transition_animation_scale 0.0
+adb shell settings put global animator_duration_scale 0.0
 ```
 
-Run the benchmark task through AnyScreenDive CLI:
+(Use `adb -s <serial>` when multiple devices/emulators are connected.) Then confirm the device is exposed by `usb-android`:
 
 ```bash
-node core/dist/cli.mjs task run \
-  --plugin usb-android \
-  --device 127.0.0.1:5555 \
-  --prompt "<APPSIM_TASK_INSTRUCTION>" \
-  --new-session \
-  --force \
-  --timeout 180 \
-  --json
+node core/dist/cli.mjs devices list --json
+# Expect an entry with "pluginId": "usb-android" and "state": "available"
 ```
 
-### 2.3 Inspect Results & Run Official Verifiers
+### 2.3 APK Provisioning (`--install-apks`) & Mirror Acceleration
 
-1. Parse `assistantText` / `summary` and `sessionId` from the JSON stdout.
-2. Optionally inspect the full step trace and tool calls:
-   ```bash
-   node core/dist/cli.mjs sessions show <SESSION_ID> --json
-   ```
-3. Pass the final assistant output and/or device app state into the corresponding AppSim task evaluator (under `AppSim/src/appsim/tasks/<app>/eval_*.py`) to compute **SR** (Success Rate).
+One command downloads locked GitHub Release APKs into `~/.cache/anyscreendive-benchmarks/appsim-apks/` and installs them through `usb-android`'s `install_app` tool (`adb install -r`); no source compilation is needed:
+
+- **`curated` needs only 4 APKs (~359 MB)**: `AppSim-Wechat-V2` `v1.0.2`, `AppSim-Ctrip` `v1.0.1`, `AppSim-JD` `V1.0.0`, `AppSim-Eleme` `v1.0.1`.
+- **`full` needs 9 APKs (~825 MB)**: the 4 above plus `RedNote` `v1.0.0`, `BiliBili` `v1.0.0`, `Amap` `v1.0.0`, `NetEaseCloudMusic` `v1.0.3`, `TencentMeeting` `v1.0.5`.
+
+For slow or restricted GitHub connections, set `GITHUB_MIRROR` (prefix mode or template mode) and/or standard `HTTPS_PROXY` / `HTTP_PROXY` (`NO_PROXY` is respected):
+
+```bash
+# Prefix mode: downloads become <mirror>/<original-github-url>
+export GITHUB_MIRROR="https://your-github-mirror.example"
+
+# Template mode: supports {url}, {repo}, {tag}, {file}
+export GITHUB_MIRROR="https://your-github-mirror.example/?url={url}"
+
+# Or use a standard HTTP proxy
+export HTTPS_PROXY="http://127.0.0.1:7890"
+export NO_PROXY="127.0.0.1,localhost"
+```
+
+### 2.4 Configure `BaselineExtractor` (`ANSWER_EXTRACTOR_*`)
+
+`answer` / `hybrid` tasks call AppSim's OpenAI-compatible `BaselineExtractor().extract(...)` to fill `extracted_answer` before calling the official `verify_func`. Upstream `baseline_extractor.py` reads `ANSWER_EXTRACTOR_API_KEY`, `ANSWER_EXTRACTOR_API_BASE`, and `ANSWER_EXTRACTOR_MODEL_NAME`, falling back to `API_KEY`, `API_BASE`, and `MODEL_NAME` — **it does not read `OPENAI_API_KEY`**. Export the variables in the same shell/environment where `evals/run.mjs` executes:
+
+```bash
+export ANSWER_EXTRACTOR_API_KEY="<your-api-key>"
+export ANSWER_EXTRACTOR_MODEL_NAME="<model-name>"
+# Optional: custom OpenAI-compatible gateway base URL
+export ANSWER_EXTRACTOR_API_BASE="<base-url>"
+```
+
+If no extractor key/model is configured, those tasks fail loudly with an explicit error that prints the exact `export` hint instead of silently scoring `False`.
+
+### 2.5 Android Environment Variables
+
+| Environment Variable | Default / Standard Value | Purpose |
+| :--- | :--- | :--- |
+| `ASD_APPSIM_DIR` | Auto-detected (`~/.cache/anyscreendive-benchmarks/AppSim`) | Local official AppSim checkout (tasks + verifiers) |
+| `ASD_APPSIM_PYTHON` | Auto-detected (`~/.cache/anyscreendive-benchmarks/appsim-venv/bin/python`) | Python 3.12 interpreter with AppSim requirements installed |
+| `ANSWER_EXTRACTOR_API_KEY` | Fallback `API_KEY` | API key for `BaselineExtractor` |
+| `ANSWER_EXTRACTOR_API_BASE` | Fallback `API_BASE` | OpenAI-compatible extractor endpoint base URL |
+| `ANSWER_EXTRACTOR_MODEL_NAME` | Fallback `MODEL_NAME` | Model name passed to `BaselineExtractor` |
+| `GITHUB_MIRROR` | Unset (direct GitHub Releases) | APK download mirror prefix or `{url}` / `{repo}` / `{tag}` / `{file}` template |
+| `ADB_BIN` / `ANDROID_ADB` | `adb` from `PATH` | Custom adb binary path |
+
+### 2.6 How the Suite Talks to the Target
+
+- **Per-task reset**: `prepareTask` runs upstream `run_app_with_clear_data` and additionally executes **`adb logcat -c`** to clear stale logcat residue.
+- **Official verification**: `verifyTask` invokes AppSim's official `verify_func`; state tasks read sandbox ground truth through `adb exec-out run-as <pkg> cat files/...`, which works on non-root devices.
+- **Excluded upstream bad tasks**: Source-level auditing identified and blacklisted ~40 faulty A-class tasks (for example 14 Gaode tasks that only accept `device_id` and always raise `TypeError`, 11 Bilibili tasks that rely on uncleared logcat or hardcoded video IDs, plus defective JD / RedNote / Music / TencentMeeting tasks). None of them appear in `curated` or `full`. The full blacklist is documented in [evaluation-architecture.md](evaluation-architecture.md).
+
+### 2.7 Quick Start & Full Verification Loop
+
+```bash
+# 1. Zero-LLM environment preflight (SDK >= 33, animations, APKs, AppSim repo, venv, extractor)
+#    Expected to fail APK checks on a brand-new device until step 2 installs APKs.
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:127.0.0.1:5555 --check-env
+
+# 2. Download the 4 curated APKs from locked Releases and install them
+#    (set GITHUB_MIRROR / HTTPS_PROXY beforehand if GitHub is slow)
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:127.0.0.1:5555 --install-apks
+
+# 3. Re-run preflight until ok=true (APK debuggable + animation scales + SDK + deps)
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:127.0.0.1:5555 --check-env
+
+# 4. curated: 18 tasks (12 official + 6 E2E mechanics) on 4 APKs, ~15–20 min
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:127.0.0.1:5555 \
+  --out-dir ./temp_data/eval-runs/android-curated
+
+# Download all 9 APKs and run full: 100 official tasks across 9 APKs
+node evals/run.mjs --suite appsim --preset full \
+  --device usb-android:127.0.0.1:5555 --install-apks
+node evals/run.mjs --suite appsim --preset full \
+  --device usb-android:127.0.0.1:5555 \
+  --out-dir ./temp_data/eval-runs/android-full
+```
 
 ---
 
-## Troubleshooting
+## 3. Unified CLI Reference (`evals/run.mjs`)
 
-- **Device not listed**: Run `node core/dist/cli.mjs doctor` and verify `adb devices` (for Android) or Chrome binary discovery (for `chrome-cdp`).
-- **Core daemon unreachable**: Ensure `anyscreendive serve` is running and `ANYSCREENDIVE_PORT` matches if using a non-default port.
-- **LLM authentication errors**: Verify `anyscreendive doctor` reports LLM health OK and that your `.env` API key variables were exported before starting `serve`.
+```bash
+# List suites and presets
+node evals/run.mjs --list
+
+# Filter by app (Android) and/or resume an interrupted run from details.jsonl
+node evals/run.mjs --suite appsim --preset full --apps wechat,jd \
+  --device usb-android:127.0.0.1:5555 --out-dir ./temp_data/eval-runs/android-jd
+node evals/run.mjs --suite appsim --preset full --apps wechat,jd \
+  --device usb-android:127.0.0.1:5555 --out-dir ./temp_data/eval-runs/android-jd --resume
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--list` | Print available suites, presets, and task counts |
+| `--suite <id>` | Select `webarena-shopping-admin` or `appsim` |
+| `--preset <curated\|full>` | Select the 18-task curated preset or 100-task full preset |
+| `--device <pluginId>:<deviceId>` | Ready target, e.g. `chrome-cdp:chrome-default` or `usb-android:127.0.0.1:5555` |
+| `--check-env` | Run zero-LLM environment preflight checks for the suite and preset |
+| `--install-apks` | (Android) Download and install the locked Release APKs required by the preset |
+| `--include-mutations` | (Web) Include the 71 safe write tasks to expand `full` from 100 to 174 tasks |
+| `--apps <a,b>` | (Android) Restrict tasks to specific app slugs |
+| `--resume` | Skip tasks already recorded as completed in the output directory's `details.jsonl` |
+| `--out-dir <dir>` | Output directory for reports and artifacts |
+
+---
+
+## 4. Output Artifacts & Dual-Track Metrics
+
+Every run writes three files into `--out-dir`:
+
+- **`details.jsonl`** — one JSON record appended per task in real time (supports `--resume` after interruption).
+- **`scores.json`** — aggregated machine-readable scores and mechanical flags.
+- **`summary.md`** — human-readable report with per-task results and failure breakdowns.
+
+Each run reports **two independent tracks** side by side:
+
+1. **Task truth metrics (unmodified)**:
+   - `curated`: official core success rate **`SR` (x/12)** and E2E mechanism pass rate **`MechanismPass` (x/6)** reported separately.
+   - `full`: upstream official **`SR` (x/100)** plus breakdowns per page / App / `NumericReasoningCategory`.
+2. **Base-stack health score (100-point rubric, grade `S >= 92`, `A 85..91`, `B 70..84`, `C < 70`)** across four dimensions: verdict & artifact completeness (35), resilience & convergence discipline (25), tool-layer discipline (25), latency & token efficiency (15), plus **5 hard mechanical flags** (`SLOW_STEP`, `VIEWPORT_FOCUS_DRIFT`, `DEVICE_BUSY_CASCADE`, `MISSING_DUAL_VALUE`, `PRE_CONSENT_MUTATION`).
+
+Full rubrics and flag definitions: [evaluation-architecture.md](evaluation-architecture.md).
+
+---
+
+## 5. Troubleshooting
+
+- **Web `/admin` redirects to `localhost:51061` or `--check-env` reports `env-ctrl` not ready**: Start the standard container (`docker run -d --name webarena-shopping-admin -p 127.0.0.1:7780:80 -p 127.0.0.1:7781:8877 am1n3e/webarena-verified-shopping_admin:latest`), wait ~21–25 seconds after start, and retry `curl -fsS http://127.0.0.1:7781/status`. Confirm both ports `127.0.0.1:7780` and `127.0.0.1:7781` are published.
+- **Web `webarena_verified_python` check fails**: Create the standard evaluator venv with `python3.12 -m venv ~/.cache/anyscreendive-benchmarks/wav-venv && ~/.cache/anyscreendive-benchmarks/wav-venv/bin/pip install webarena-verified`, or point `ASD_WAV_PYTHON` at an equivalent Python 3.12 venv.
+- **Web write tasks are not idempotent / `WA_DB_RESET_CMD` warnings**: Verify the baseline snapshot exists (`ls -lh ~/.cache/anyscreendive-benchmarks/shopping_admin_baseline.sql`), export the exact `WA_DB_RESET_CMD` from section 1.3, and test it manually once. If the baseline was captured after writes, recreate the container and re-snapshot.
+- **Android `appsim_repo` / Python checks fail**: Clone the official repo and create the isolated venv exactly as in section 2.1 (`git clone https://github.com/Acrab-Agentic-Labs/AppSim.git ~/.cache/anyscreendive-benchmarks/AppSim`, `python3.12 -m venv ~/.cache/anyscreendive-benchmarks/appsim-venv`, install `requirements.txt` and `-e`), or override `ASD_APPSIM_DIR` / `ASD_APPSIM_PYTHON`.
+- **Android `--check-env` fails APK or animation checks**: Verify `adb shell getprop ro.build.version.sdk` is `>= 33`, run `--install-apks` for the selected preset, and set all three animation scales to `0.0`. APKs must be `debuggable=true` (the locked Releases are).
+- **APK downloads fail or are very slow**: Export `GITHUB_MIRROR` (prefix or `{url}` template) and/or `HTTPS_PROXY`/`HTTP_PROXY` before running `--install-apks`.
+- **`BaselineExtractor` errors on `answer` / `hybrid` tasks**: Export `ANSWER_EXTRACTOR_API_KEY` and `ANSWER_EXTRACTOR_MODEL_NAME` (optionally `ANSWER_EXTRACTOR_API_BASE`; fallback names are `API_KEY` / `MODEL_NAME` / `API_BASE`) before launching `evals/run.mjs`; do not rely on `OPENAI_API_KEY`. The bridge intentionally fails loudly rather than scoring `False`.
+- **`device not listed` / `DEVICE_BUSY` cascade**: Run `node core/dist/cli.mjs doctor`, verify `adb devices` (Android) or Chrome binary discovery (`chrome-cdp`), and make sure no previous task still holds the device lease (`409 DEVICE_BUSY`).
+- **Core daemon unreachable / LLM authentication errors**: Ensure `anyscreendive serve` is running on the expected `ANYSCREENDIVE_PORT`, and `anyscreendive doctor` reports LLM health OK with your `.env` keys exported before starting `serve`.
+- **Extending the evaluation harness**: Import `evals/sdk/index.mjs` directly from an external project and implement `BenchmarkSuite`; see [evaluation-architecture.md](evaluation-architecture.md) for the full contract and example.
