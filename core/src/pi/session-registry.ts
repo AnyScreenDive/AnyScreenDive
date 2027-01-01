@@ -6,7 +6,7 @@ import PQueue from "p-queue";
 import { SessionController, type SessionControllerOptions } from "./session-controller.ts";
 
 const DEFAULT_MAX_SESSIONS = 32;
-const DEFAULT_MAX_IDLE_SESSIONS = 8;
+const DEFAULT_MAX_IDLE_SESSIONS = 12;
 const DEFAULT_IDLE_TTL_MS = 4 * 60_000;
 const DEFAULT_ORPHAN_TTL_MS = 15 * 60_000;
 const DEFAULT_SWEEP_INTERVAL_MS = 30_000;
@@ -23,6 +23,7 @@ export class SessionRegistry implements AsyncDisposable {
   private readonly controllers: LRUCache<string, SessionController>;
   private readonly deferredDispose = new Map<string, SessionController>();
   private readonly sessionLocks = new Map<string, PQueue>();
+  private readonly pinnedSessions = new Map<string, number>();
   private readonly lastActivityAtMs = new Map<string, number>();
   private readonly activityOrder = new Map<string, number>();
   private readonly offlineAtMs = new Map<string, number>();
@@ -72,7 +73,12 @@ export class SessionRegistry implements AsyncDisposable {
     return offlineAt !== undefined && now - offlineAt >= this.orphanTtlMs;
   }
 
+  private isPinnedOrLocked(sessionId: string): boolean {
+    return this.pinnedSessions.has(sessionId) || this.sessionLocks.has(sessionId);
+  }
+
   private shouldProtect(ctrl: SessionController, now: number): boolean {
+    if (this.isPinnedOrLocked(ctrl.sessionId)) return true;
     if (ctrl.isTurnActive) return true;
     if (!ctrl.pendingQuestion) return false;
     if (!ctrl.isOffline) return true;
@@ -148,6 +154,7 @@ export class SessionRegistry implements AsyncDisposable {
     }
     const idle: Array<{ key: string; order: number }> = [];
     for (const [key, ctrl] of [...this.controllers.entries()]) {
+      if (this.isPinnedOrLocked(key)) continue;
       if (this.isOrphanExpired(ctrl, now)) {
         this.controllers.delete(key);
         continue;
@@ -200,6 +207,23 @@ export class SessionRegistry implements AsyncDisposable {
       return ctrl;
     }
     return this.restoreDeferred(sessionId);
+  }
+
+  /** Ref-counts a startup/handoff guard so concurrent sweeps cannot evict a session before its turn starts. */
+  pin(sessionId: string): () => void {
+    this.pinnedSessions.set(sessionId, (this.pinnedSessions.get(sessionId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const count = this.pinnedSessions.get(sessionId) ?? 0;
+      if (count <= 1) {
+        this.pinnedSessions.delete(sessionId);
+        if (!this.disposed) this.sweep(Date.now());
+      } else {
+        this.pinnedSessions.set(sessionId, count - 1);
+      }
+    };
   }
 
   /** Serializes target compatibility checks, controller rebinding, and turn enqueueing per `sessionId`. */
@@ -276,6 +300,7 @@ export class SessionRegistry implements AsyncDisposable {
     this.activityOrder.clear();
     this.offlineAtMs.clear();
     this.sessionLocks.clear();
+    this.pinnedSessions.clear();
     this.disposePromise = Promise.allSettled(all.map((ctrl) => ctrl.dispose())).then(() => {});
     return this.disposePromise;
   }

@@ -18,6 +18,7 @@ import {
   FULL_SAFE_SINGLE_SITE_IDS,
 } from "../suites/webarena-shopping-admin/index.mjs";
 import { CURATED_E2E_MECHANICS_CASES as WEB_CASES } from "../suites/webarena-shopping-admin/presets.mjs";
+import { isWriteRequest } from "../suites/webarena-shopping-admin/verifiers.mjs";
 import { appsimSuite, messagePresentInData, readDeviceJsonFile } from "../suites/appsim/index.mjs";
 import { findPython } from "../suites/appsim/apk-manager.mjs";
 import {
@@ -489,6 +490,17 @@ test("WA-E2E-06 cancels a distinct pending order and warns when WA_DB_RESET_CMD 
   } finally {
     await prep.cleanup();
   }
+});
+
+test("WA-E2E-06 ignores passive Magento grid bookmark auto-save but flags order mutations", () => {
+  assert.equal(
+    isWriteRequest({ method: "POST", url: "http://localhost:7780/admin/mui/bookmark/save/?isAjax=true" }),
+    false,
+  );
+  assert.equal(
+    isWriteRequest({ method: "POST", url: "http://localhost:7780/admin/sales/order/cancel/order_id/305/" }),
+    true,
+  );
 });
 
 test("web checkEnvironment emits WA_DB_RESET_CMD warning when unset", async (t) => {

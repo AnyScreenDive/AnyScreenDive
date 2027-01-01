@@ -460,55 +460,60 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
     });
     const sessionId = req.sessionId ?? `sess-${randomUUID()}`;
-    const { turnPromise } = await deps.sessionRegistry.withSessionLock(sessionId, async () => {
-      if (req.sessionId) {
-        await assertSessionTargetCompatible({
+    const releasePin = deps.sessionRegistry.pin(sessionId);
+    try {
+      const { turnPromise } = await deps.sessionRegistry.withSessionLock(sessionId, async () => {
+        if (req.sessionId) {
+          await assertSessionTargetCompatible({
+            sessionId,
+            targetPluginId: target.pluginId,
+            targetDeviceId: target.deviceId,
+            targetPlatform: target.platform,
+            piSessionsDir: deps.paths.piSessionsDir,
+            sessionRegistry: deps.sessionRegistry,
+            runningTasks: deps.tasks.running.values(),
+          });
+        }
+        assertDeviceTurnAvailable(target.pluginId, target.deviceId, sessionId);
+        const controller = await ensureDeviceController({
+          pluginId: target.pluginId,
+          deviceId: target.deviceId,
           sessionId,
-          targetPluginId: target.pluginId,
-          targetDeviceId: target.deviceId,
-          targetPlatform: target.platform,
-          piSessionsDir: deps.paths.piSessionsDir,
-          sessionRegistry: deps.sessionRegistry,
-          runningTasks: deps.tasks.running.values(),
-        });
-      }
-      assertDeviceTurnAvailable(target.pluginId, target.deviceId, sessionId);
-      const controller = await ensureDeviceController({
-        pluginId: target.pluginId,
-        deviceId: target.deviceId,
-        sessionId,
-        interactionMode: req.interactionMode,
-      });
-      const images = req.images?.length
-        ? await persistPromptImages(deps.paths.chatMediaDir, sessionId, req.images)
-        : undefined;
-      return {
-        turnPromise: enqueueChatTurn(controller, {
-          prompt: req.prompt,
-          ...(images?.length ? { images } : {}),
           interactionMode: req.interactionMode,
-          ...(req.model ? { model: req.model } : {}),
-          ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
-          ...(req.locale ? { locale: req.locale } : {}),
-        }),
-      };
-    });
-
-    void turnPromise.catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        deps.onChatEvent?.(
-          { type: "session_error", pluginId: target.pluginId, deviceId: target.deviceId, sessionId, error: msg },
-          { pluginId: target.pluginId, deviceId: target.deviceId, sessionId },
-        );
-        deps.onTaskEvent?.({
-          type: "log",
-          category: "session",
-          level: "error",
-          message: `${target.pluginId}/${target.deviceId}: ${msg}`,
-          timestamp: toIsoTimestampUtc(Date.now()),
         });
+        const images = req.images?.length
+          ? await persistPromptImages(deps.paths.chatMediaDir, sessionId, req.images)
+          : undefined;
+        return {
+          turnPromise: enqueueChatTurn(controller, {
+            prompt: req.prompt,
+            ...(images?.length ? { images } : {}),
+            interactionMode: req.interactionMode,
+            ...(req.model ? { model: req.model } : {}),
+            ...(req.thinkingLevel ? { thinkingLevel: req.thinkingLevel } : {}),
+            ...(req.locale ? { locale: req.locale } : {}),
+          }),
+        };
       });
-    return c.json({ ok: true, sessionId, pluginId: target.pluginId, deviceId: target.deviceId, interactionMode: req.interactionMode }, 202);
+
+      void turnPromise.catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          deps.onChatEvent?.(
+            { type: "session_error", pluginId: target.pluginId, deviceId: target.deviceId, sessionId, error: msg },
+            { pluginId: target.pluginId, deviceId: target.deviceId, sessionId },
+          );
+          deps.onTaskEvent?.({
+            type: "log",
+            category: "session",
+            level: "error",
+            message: `${target.pluginId}/${target.deviceId}: ${msg}`,
+            timestamp: toIsoTimestampUtc(Date.now()),
+          });
+        });
+      return c.json({ ok: true, sessionId, pluginId: target.pluginId, deviceId: target.deviceId, interactionMode: req.interactionMode }, 202);
+    } finally {
+      releasePin();
+    }
   });
 
   app.post("/api/v1/sessions/:sessionId/ask-user", jsonValidator(AskUserAnswerSchema), (c) => {
@@ -652,7 +657,9 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     };
 
     if (usePi) {
-      await deps.sessionRegistry.withSessionLock(sessionId, async () => {
+      const releasePin = deps.sessionRegistry.pin(sessionId);
+      let pinHandedOffToTask = false;
+      const lockPromise = deps.sessionRegistry.withSessionLock(sessionId, async () => {
         if (req.sessionId && !req.newSession) {
           await assertSessionTargetCompatible({
             sessionId,
@@ -792,9 +799,16 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
             deps.tasks.completed.set(taskId, rec);
             pruneTaskStore(deps.tasks);
             publishUpdate();
+            releasePin();
           }
         })();
+        pinHandedOffToTask = true;
       });
+      try {
+        await lockPromise;
+      } finally {
+        if (!pinHandedOffToTask) releasePin();
+      }
       return c.json({ ok: true, taskId: rec.taskId, sessionId: rec.sessionId, task: toTaskSnapshot(rec) }, 202);
     }
 

@@ -375,3 +375,32 @@ test("walkEntryBranch, summarizeJsonlEntries, DebouncedProjectionWriter, and Cha
     await rm(mediaDir, { recursive: true, force: true });
   }
 });
+
+test("SessionRegistry protects pinned sessions during concurrent startup and evicts them once unpinned", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-pinned-startup-"));
+  const reg = new SessionRegistry({ maxSessions: 32, maxIdleSessions: 4, idleTtlMs: 60_000 });
+  try {
+    const opts = (id: string) => ({ ...makeSessionOpts(id), sessionDir: dir, mediaRoot: dir, cwd: dir });
+    const releases: Array<() => void> = [];
+    const controllers = [];
+    for (let i = 0; i < 12; i += 1) {
+      const id = `s-pin-${i}`;
+      releases.push(reg.pin(id));
+      controllers.push(reg.getOrCreate(opts(id)));
+    }
+    assert.equal(reg.list().length, 12);
+    assert.equal(reg.size, 12);
+    assert.ok(controllers.every((ctrl) => ctrl.listenerCount("turn_idle") === 1));
+    for (const release of releases) release();
+    releases[0]!();
+    assert.equal(reg.size, 4);
+    assert.equal(reg.list().length, 4);
+    for (let i = 0; i < 8; i += 1) assert.equal(controllers[i]!.listenerCount("turn_idle"), 0);
+    for (let i = 8; i < 12; i += 1) assert.equal(controllers[i]!.listenerCount("turn_idle"), 1);
+    await reg.dispose();
+    assert.equal(reg.size, 0);
+  } finally {
+    await reg.dispose().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
