@@ -28,6 +28,7 @@ from skydive_agent.types import ActionResult, ReflectionDecision, ScreenFrame, f
 from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 from skydive_ext.devices.protocol import extract_frame_target_meta
 
+from . import _wall_budget as _wb
 from . import anthropic_adapter as _anth
 from . import credentials as _cr
 from . import structured_llm as _sllm
@@ -210,7 +211,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
         self, cfg: LLMConfig, *, profile: ModelProfile | None = None,
         http_client: httpx.AsyncClient | None = None, session_id: str | None = None,
         slot_id: int | None = None, stateful_kv: bool | None = None, max_retries: int = 1,
-        provider: str = "", wall_timeout_s: float | None = None,
+        provider: str = "", wall_timeout_s: float | None = None, deadline_monotonic: float | None = None,
     ) -> None:
         install_upstream_guards()
         self.profile = profile or resolve_profile(cfg.dialect, cfg.model)
@@ -228,6 +229,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
             if wall_timeout_s is not None
             else max(30.0, min(90.0, default_wall))
         )
+        self.deadline_monotonic = float(deadline_monotonic) if deadline_monotonic is not None else None
         self.last_error_code = ""
         from .token_tracker import make_httpx_usage_hook
 
@@ -389,17 +391,28 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         self.last_usage, self.last_ttft_ms, self.last_error_code = {}, None, ""
         t0, endpoint, total_attempts, attempt = time.perf_counter(), self._completions_endpoint(), self._max_retries + 1, 0
-        deadline = time.monotonic() + float(self.wall_timeout_s)
+        eff_timeout = _wb.resolve_call_timeout(float(self.wall_timeout_s), self.deadline_monotonic)
+        if eff_timeout is None:
+            self.last_error_code = _wb.BUDGET_EXHAUSTED
+            raise _sllm.StructuredLLMError(
+                "Fast action LLM wall budget exhausted", error_code=_wb.BUDGET_EXHAUSTED,
+                phase="fast_action", retryable=False, elapsed_ms=0.0, cause="budget_exhausted",
+                provider=self.provider, model=self.cfg.model,
+            )
+        deadline = time.monotonic() + eff_timeout
         is_anth = self._is_anthropic()
         fallback_used = False
         while attempt < total_attempts:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                self.last_error_code = "LLM_TIMEOUT"
+                budget_stop = _wb.budget_exhausted(self.deadline_monotonic)
+                code = _wb.BUDGET_EXHAUSTED if budget_stop else "LLM_TIMEOUT"
+                self.last_error_code = code
                 raise _sllm.StructuredLLMError(
-                    f"Fast action LLM wall-time watchdog expired after {self.wall_timeout_s:.1f}s",
-                    error_code="LLM_TIMEOUT", phase="fast_action", retryable=True,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0, cause="wall_timeout",
+                    "Fast action LLM wall budget exhausted" if budget_stop else f"Fast action LLM wall-time watchdog expired after {self.wall_timeout_s:.1f}s",
+                    error_code=code, phase="fast_action", retryable=not budget_stop,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    cause="budget_exhausted" if budget_stop else "wall_timeout",
                     provider=self.provider, model=self.cfg.model,
                 )
             yielded_any = False
@@ -409,7 +422,7 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                     async with self._client.stream(
                         "POST", endpoint, headers=self._headers(), json=self.build_fast_action_payload(messages)
                     ) as resp:
-                        if _sllm.is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05:
+                        if _sllm.is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05 and not _wb.budget_exhausted(self.deadline_monotonic):
                             await resp.aread()
                             await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
                             attempt += 1
@@ -468,20 +481,23 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
                             record_active_usage(self.last_usage)
                         return
             except (TimeoutError, httpx.TimeoutException) as exc:
-                exhausted = (deadline - time.monotonic()) <= 0.05
+                exhausted = (deadline - time.monotonic()) <= 0.05 or _wb.budget_exhausted(self.deadline_monotonic)
                 if not yielded_any and not exhausted and attempt + 1 < total_attempts:
                     await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
                     attempt += 1
                     continue
-                self.last_error_code = "LLM_TIMEOUT"
+                budget_stop = _wb.budget_exhausted(self.deadline_monotonic)
+                code = _wb.BUDGET_EXHAUSTED if budget_stop else "LLM_TIMEOUT"
+                self.last_error_code = code
                 raise _sllm.StructuredLLMError(
-                    f"Fast action LLM request timed out ({type(exc).__name__})",
-                    error_code="LLM_TIMEOUT", phase="fast_action", retryable=True,
+                    "Fast action LLM wall budget exhausted" if budget_stop else f"Fast action LLM request timed out ({type(exc).__name__})",
+                    error_code=code, phase="fast_action", retryable=not budget_stop,
                     attempts=attempt + 1, elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                    cause=type(exc).__name__, provider=self.provider, model=self.cfg.model,
+                    cause="budget_exhausted" if budget_stop else type(exc).__name__,
+                    provider=self.provider, model=self.cfg.model,
                 ) from exc
             except Exception as exc:
-                if not yielded_any and _sllm.is_transient_httpx_exc(exc) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05:
+                if not yielded_any and _sllm.is_transient_httpx_exc(exc) and attempt + 1 < total_attempts and (deadline - time.monotonic()) > 0.05 and not _wb.budget_exhausted(self.deadline_monotonic):
                     await asyncio.sleep(min(0.35 * (attempt + 1), max(0.0, deadline - time.monotonic())))
                     attempt += 1
                     continue
@@ -491,12 +507,20 @@ class ExtDualModeLLM(UnifiedDualModeLLM):
             attempt += 1
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]], *, repair_attempt: int = 0) -> LLMCallResult:
+        eff_timeout = _wb.resolve_call_timeout(float(self.wall_timeout_s), self.deadline_monotonic)
+        if eff_timeout is None:
+            self.last_error_code = _wb.BUDGET_EXHAUSTED
+            raise _sllm.StructuredLLMError(
+                "Reflection LLM wall budget exhausted", error_code=_wb.BUDGET_EXHAUSTED,
+                phase="reflection", retryable=False, elapsed_ms=0.0, cause="budget_exhausted",
+                provider=self.provider, model=self.cfg.model,
+            )
         content, reasoning, usage, elapsed_ms = await _sllm.post_chat_completion_with_retry(
             self._client, self._completions_endpoint(), headers_fn=self._headers,
             payload_fn=lambda: self.build_low_reflect_payload(messages, repair_attempt=repair_attempt),
             max_retries=self._max_retries, fallback_fn=self._try_http_fallback,
-            error_prefix="Reflection", provider=self.provider, wall_timeout_s=self.wall_timeout_s,
-            model=self.cfg.model,
+            error_prefix="Reflection", provider=self.provider, wall_timeout_s=eff_timeout,
+            deadline_monotonic=self.deadline_monotonic, model=self.cfg.model,
         )
         self.last_usage = usage
         return LLMCallResult(content=content, reasoning_content=reasoning, elapsed_ms=elapsed_ms, usage=usage)

@@ -215,6 +215,39 @@ def _preserve_initial_meta(summary: dict[str, Any]) -> dict[str, Any]:
     return meta
 
 
+def _sync_summary_stages(summary: dict[str, Any], merged: dict[int, dict[str, Any]]) -> None:
+    """Synchronize persisted stage status/audit/verification_state with Pi review/retry resolutions."""
+    from skydive_ext.report.verdict import pi_stage_outcome_class, resolve_verification_state
+
+    stages = summary.get("stages")
+    if not isinstance(stages, list) or not merged:
+        return
+    for st in stages:
+        if not isinstance(st, dict) or st.get("stage_index") is None:
+            continue
+        si = int(st["stage_index"])
+        rev = merged.get(si)
+        if rev is None:
+            continue
+        cls = pi_stage_outcome_class(rev)
+        aud = dict(st["audit"]) if isinstance(st.get("audit"), dict) else {"stage_index": si}
+        why = str(rev.get("reason") or rev.get("root_cause") or aud.get("why") or "").strip()
+        if cls == "pass":
+            aud.update({"verdict": "pass", "ok": True})
+            st["status"] = "pass"
+            st["error"] = None
+        elif cls == "inconclusive":
+            aud.update({"verdict": "inconclusive", "ok": False})
+            st["status"] = "inconclusive"
+        else:
+            aud.update({"verdict": "fail", "ok": False})
+            st["status"] = "fail"
+        if why:
+            aud["why"] = why
+        st["audit"] = aud
+        st["verification_state"] = resolve_verification_state(aud["verdict"], audit_ok=aud["ok"], has_audit=True)
+
+
 def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_report: bool = True) -> dict[str, Any]:
     """Persist Pi's review verdict into `pi-review.json`, update `summary.json`, `run-card.json`, and reports."""
     target_dir = Path(run_dir).expanduser().resolve()
@@ -302,6 +335,7 @@ def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_
         meta = _preserve_initial_meta(summary)
         meta.update({"pi_review_verdict": raw_v, "pi_review_outcome": run_out, "pi_review_overall_passed": ov_p, "pi_review_inconclusive_count": inc_cnt, **({"pi_review_summary": sum_txt} if sum_txt else {}), **({"pi_review_root_cause": rc} if rc else {}), **({"merged_retry_run_ids": list(retries)} if retries else {})})
         has_write = bool(summary.get("has_write_action") or summary.get("hasWriteAction") or payload.get("has_write_action"))
+        _sync_summary_stages(summary, merged)
         summary.update({"ok": ov_p, "passed": ov_p, "outcome": run_out, "inconclusive_count": inc_cnt, "impossible_stages": i_s, "has_write_action": has_write, "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if eff_st else {})})
         atomic_write_json(target_dir / "summary.json", summary)
     warnings = _regenerate_artifacts(target_dir, regenerate_report=regenerate_report)

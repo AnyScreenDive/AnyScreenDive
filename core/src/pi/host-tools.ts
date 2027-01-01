@@ -397,6 +397,21 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         requestedMaxWallSec: maxWallSec,
         deadlineMs: taskDeadlineMs,
       });
+      if (taskDeadlineMs !== null && !budget.sufficient) {
+        const taskRemainingSec = Math.round(Math.max(0, budget.remainingSec ?? 0) * 10) / 10;
+        const minRequiredSec = budget.minRequiredSec;
+        const message =
+          `Insufficient remaining task budget (${taskRemainingSec}s remaining, minimum ${minRequiredSec}s required to start a Skydive run).`;
+        const refusal = {
+          ok: false,
+          outcome: "inconclusive",
+          errorCode: "INSUFFICIENT_TASK_BUDGET",
+          taskRemainingSec,
+          minRequiredSec,
+          message,
+        };
+        return makeTextReply(JSON.stringify(refusal), { ...refusal });
+      }
       const effectiveMaxWallSec = budget.effectiveMaxWallSec;
       const CARD_PUSH_INTERVAL_MS = 150;
       let lastCardPushAt = 0;
@@ -580,6 +595,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
             ...(retryStages.length ? { retryStages } : {}),
           }
         : null;
+      const summaryJsonPath = runDir ? path.resolve(runDir, "summary.json") : undefined;
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
@@ -599,6 +615,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         wallSec: result.wallSec,
         ...(totalWallSec !== null ? { totalWallSec } : {}),
         runDirectoryPath: runDir,
+        ...(summaryJsonPath ? { summaryJsonPath } : {}),
         ...(runDir ? { framesDir: path.join(runDir, "frames") } : {}),
         ...(retryFields ?? {}),
         hasVideo: result.hasVideo,
@@ -620,6 +637,7 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         ...(totalWallSec !== null ? { totalWallSec } : {}),
         ...(effectiveMaxWallSec !== undefined ? { effectiveMaxWallSec } : {}),
         ...(taskRemainingSec !== null ? { taskRemainingSec: Math.round(taskRemainingSec * 10) / 10 } : {}),
+        ...(summaryJsonPath ? { summaryJsonPath } : {}),
         ...(retryFields ?? {}),
         runCard: result.card,
       });

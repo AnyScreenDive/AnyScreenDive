@@ -289,8 +289,10 @@ class SessionCoordinator(SessionStageMixin):
                 **({"on_prompt": lambda name, content: self._early_prompts.append((name, content))} if self._split_fn is None else {}),
                 **(self._split_kwargs or {}),
             }
-            if self._split_fn is None and (rem := _sh.remaining_budget_s(self._wall_deadline())) is not None:
-                skw["wall_timeout_s"] = max(0.5, rem)
+            if self._split_fn is None and (dl := self._wall_deadline()) is not None:
+                skw["deadline_monotonic"] = dl
+                if (rem := _sh.remaining_budget_s(dl)) is not None:
+                    skw["wall_timeout_s"] = max(0.5, rem)
             self.plan = await _sh.await_with_deadline(
                 (self._split_fn or split_case_intent)(goal_txt, **skw), self._wall_deadline()
             )
@@ -352,7 +354,7 @@ class SessionCoordinator(SessionStageMixin):
         )
         self.active_llm = self._provided_llm or ext_llm or _rh.ExtDualModeLLM(
             self.app_cfg.llm, profile=p, session_id=self.run_id, slot_id=cfg.slot_id,
-            stateful_kv=cfg.stateful_kv, provider=cfg.provider,
+            stateful_kv=cfg.stateful_kv, provider=cfg.provider, deadline_monotonic=self._wall_deadline(),
         )
         self.run_context = {"platform": self.device.platform, "env": self.plan.meta.env, "swimlane": self.plan.meta.swimlane}
         self.pending_steps = list(self.plan.steps)
@@ -379,6 +381,7 @@ class SessionCoordinator(SessionStageMixin):
                 on_result=lambda res: _sh._emit_to_reporter(self.active_reporter, res),
                 raw_goal=self.plan.raw_goal, run_context=self.run_context, stage_outline=outline,
                 thinking_level=cfg.thinking_level, reporter=self.active_reporter, run_dir=self.run_dir,
+                deadline_monotonic=self._wall_deadline(),
             )
         self.executor = CompositeMobileExecutor(
             self.device, registry=self._registry, toolkit=self._toolkit, target_package=cfg.target_package,
@@ -608,7 +611,7 @@ class SessionCoordinator(SessionStageMixin):
             if self.cfg.thinking_level:
                 rkw["thinking_level"] = self.cfg.thinking_level
             if rem is not None:
-                rkw.update({"timeout_s": max(1.0, min(45.0, rem)), "wall_timeout_s": max(0.5, rem)})
+                rkw.update({"timeout_s": max(1.0, min(45.0, rem)), "wall_timeout_s": max(0.5, rem), "deadline_monotonic": deadline})
         new_plan, fseq = None, (settled_frame.seq if settled_frame is not None else 0)
         try:
             new_plan = await _sh.await_with_deadline((self._replan_fn or replan_case_intent)(**rkw), deadline)

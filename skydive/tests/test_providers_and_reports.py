@@ -436,3 +436,95 @@ def test_deepseek_fast_extras_gating_and_fast_action_wall_watchdog() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_dual_mode_llm_shared_deadline_budget_exhausted_vs_llm_timeout() -> None:
+    state = {"hits": 0, "sleep": 0.0}
+
+    class _SlowHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["hits"] += 1
+            with contextlib.suppress(Exception):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+            if state["sleep"] > 0:
+                time.sleep(state["sleep"])
+            with contextlib.suppress(Exception):
+                self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+    async def _consume(llm_obj: ExtDualModeLLM) -> _sllm.StructuredLLMError | None:
+        try:
+            async for _ in llm_obj.stream_fast_action([{"role": "user", "content": "hi"}]):
+                pass
+        except _sllm.StructuredLLMError as exc:
+            return exc
+        return None
+
+    def _cfg() -> LLMConfig:
+        return LLMConfig(base_url=base, api_key_value="k", model="deepseek-test", dialect="deepseek", timeout_s=5.0)
+
+    try:
+        # Remaining <= 0.5s: both fast-action and reflection abort cleanly before starting a doomed call.
+        llm = ExtDualModeLLM(
+            _cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0,
+            deadline_monotonic=time.monotonic() + 0.2,
+        )
+        try:
+            exc = asyncio.run(_consume(llm))
+            assert exc is not None and exc.error_code == _sllm.BUDGET_EXHAUSTED and exc.retryable is False
+            with pytest.raises(_sllm.StructuredLLMError) as refl_exc:
+                asyncio.run(llm.reflect_low_thinking([{"role": "user", "content": "hi"}]))
+            assert refl_exc.value.error_code == _sllm.BUDGET_EXHAUSTED and refl_exc.value.retryable is False
+            assert state["hits"] == 0
+        finally:
+            asyncio.run(llm.aclose())
+
+        # Bounded by shared deadline (~0.8s), not the configured 60s wall timeout.
+        state.update({"hits": 0, "sleep": 1.5})
+        llm2 = ExtDualModeLLM(
+            _cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0,
+            deadline_monotonic=time.monotonic() + 0.8,
+        )
+        try:
+            t0 = time.monotonic()
+            exc2 = asyncio.run(_consume(llm2))
+            assert exc2 is not None and exc2.error_code == _sllm.BUDGET_EXHAUSTED and exc2.retryable is False
+            assert (time.monotonic() - t0) < 1.4 and state["hits"] == 1
+        finally:
+            asyncio.run(llm2.aclose())
+
+        state.update({"hits": 0, "sleep": 1.5})
+        llm3 = ExtDualModeLLM(
+            _cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0,
+            deadline_monotonic=time.monotonic() + 0.8,
+        )
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(_sllm.StructuredLLMError) as refl_budget:
+                asyncio.run(llm3.reflect_low_thinking([{"role": "user", "content": "hi"}]))
+            assert refl_budget.value.error_code == _sllm.BUDGET_EXHAUSTED and refl_budget.value.retryable is False
+            assert (time.monotonic() - t0) < 1.2 and state["hits"] == 1
+        finally:
+            asyncio.run(llm3.aclose())
+
+        # Configured wall timeout still surfaces LLM_TIMEOUT when the shared run deadline is absent.
+        state.update({"hits": 0, "sleep": 0.5})
+        llm4 = ExtDualModeLLM(_cfg(), stateful_kv=False, wall_timeout_s=0.15, max_retries=0)
+        try:
+            exc4 = asyncio.run(_consume(llm4))
+            assert exc4 is not None and exc4.error_code == "LLM_TIMEOUT" and exc4.retryable is True
+        finally:
+            asyncio.run(llm4.aclose())
+    finally:
+        srv.shutdown()
+        srv.server_close()

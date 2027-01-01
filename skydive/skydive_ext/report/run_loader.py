@@ -599,10 +599,13 @@ def build_canonical_run_card(run_dir: str | Path, *, status_override: str | None
             kps.append({"index": i, "stageIndex": si, "point": str(kp.get("point") or ""), "ok": False if kv == "inconclusive" else kp_ok, "verdict": kv, "inconclusive": True if kv == "inconclusive" else None, "evidence": str(kp.get("evidence") or ""), "observed": str(kp["observed"]) if kp.get("observed") else None, "framePath": kfp, "frameURLString": kfp, "videoTimeSec": _ms_sec(kp.get("video_time_ms"))})
         vs = None
         if not is_sup or has_aud:
-            vs = str(out.get("verification_state") or "").strip() or resolve_verification_state(
-                aud.get("verdict"), audit_ok=aud.get("ok") if isinstance(aud.get("ok"), bool) else None,
-                has_audit=has_aud,
-            )
+            if rev is not None:
+                vs = resolve_verification_state(eff_cls, audit_ok=(eff_cls == "pass"), has_audit=True)
+            else:
+                vs = str(out.get("verification_state") or "").strip() or resolve_verification_state(
+                    aud.get("verdict"), audit_ok=aud.get("ok") if isinstance(aud.get("ok"), bool) else None,
+                    has_audit=has_aud,
+                )
         obs = str(am.get("observed") or out.get("audit_observed") or "").strip() or None
         stage_status = "skipped" if (is_sup and not has_aud) else (eff_cls if rev else _STAGE_STATUS_ALIASES.get(raw_st, raw_st or None))
         final_reflection = str(out.get("final_reflection") or out.get("finalReflection") or "").strip() or None

@@ -15,6 +15,7 @@ from skydive_ext.devices.protocol import DeviceFrame
 from skydive_ext.report import schema as _rs
 from skydive_ext.tools.protocol import ToolResult, validate_tool_args
 
+from . import _url_tools
 from . import credentials as _cr
 from . import replan_policy as _rp
 from . import session_helpers as _sh
@@ -413,23 +414,31 @@ class SessionStageMixin:
                     frame_seq=pre_frame.seq, frame_path=pre_path, data={"phase": "start"},
                 ))
 
+        url_tool_target = None
+        if self.active_tk is not None and hasattr(self.active_tk, "list_tools"):
+            with contextlib.suppress(Exception):
+                url_tool_target = _url_tools.resolve_target_url_tool_spec(self.active_tk.list_tools())
+        url_tool_norm = _url_tools.normalize_tool_name(url_tool_target[0]) if url_tool_target else ""
+        url_arg_name = url_tool_target[1] if url_tool_target else "url"
         run_vlm, tool_cmd_raw, tool_summary, is_outcome_unknown = True, "", "", False
         if step.tool_call and isinstance(step.tool_call, dict) and not step.conditional:
             tname, raw_args = str(step.tool_call.get("tool") or "").strip(), dict(step.tool_call.get("args") or {})
+            is_url_nav = tname == "open_url" or (bool(url_tool_norm) and _url_tools.normalize_tool_name(tname) == url_tool_norm)
             if tname:
-                lbl_raw = str(raw_args.get("url") or "URL") if tname == "open_url" else tname
+                lbl_raw = str(raw_args.get(url_arg_name) or raw_args.get("url") or "URL") if is_url_nav else tname
                 await self._emit_progress_hook(
                     "tool_start",
                     stage=step.index,
-                    verb="open_url" if tname == "open_url" else tname,
-                    raw=f"open_url {lbl_raw}" if tname == "open_url" else tname,
+                    verb="open_url" if is_url_nav else tname,
+                    raw=f"open_url {lbl_raw}" if is_url_nav else tname,
                     summary=lbl_raw,
                 )
             targs = _enrich_tool_args(tname, raw_args, self.plan, toolkit=self.active_tk)
-            if tname == "open_url":
-                lbl = str(raw_args.get("url") or "URL")
+            if is_url_nav:
+                lbl = str(raw_args.get(url_arg_name) or raw_args.get("url") or "URL")
+                raw_url = str(targs.get(url_arg_name) or targs.get("url") or "")
                 run_vlm, tool_cmd_raw = False, f"open_url {lbl}"
-                cmd = ActionCommand(verb="open_url", args={"text": str(targs.get("url") or "")}, raw=f"open_url {targs.get('url', '')}")
+                cmd = ActionCommand(verb="open_url", args={"text": raw_url}, raw=f"open_url {raw_url}")
                 res = await self.executor.execute(cmd, pre_frame if pre_frame is not None else raw_pre)
                 steps_taken += 1
                 if not res.ok:

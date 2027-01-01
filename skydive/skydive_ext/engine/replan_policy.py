@@ -21,8 +21,12 @@ def build_deeplink_handoff_action(step_action: str) -> str:
 
 
 def _open_url_of(tc: Any) -> str:
-    if isinstance(tc, Mapping) and str(tc.get("tool") or "").strip().lower() == "open_url" and isinstance(args := tc.get("args"), Mapping):
-        return str(args.get("url") or "").strip()
+    if isinstance(tc, Mapping) and isinstance(args := tc.get("args"), Mapping):
+        tool = str(tc.get("tool") or "").strip().lower()
+        for key in ("url", "target_url", "href", "dest", "uri", "link"):
+            val = str(args.get(key) or "").strip()
+            if val and (tool in ("open_url", "navigate") or val.startswith(("http://", "https://", "custom://", "URL"))):
+                return val
     return ""
 
 

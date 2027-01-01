@@ -19,7 +19,10 @@ import {
 import { extractRunForensics, parseForensicsSummary } from "../src/skydive/forensics-summary.ts";
 import { loadRunCardFromDirectory, mergeCanonicalRunCardInto } from "../src/skydive/run-card-loader.ts";
 import { buildSkydiveCliArgs, runSkydiveCase } from "../src/skydive/runner.ts";
-import { resolveEffectiveSkydiveMaxWallSec } from "../src/skydive/budget.ts";
+import {
+  MIN_VIABLE_SKYDIVE_WALL_SEC,
+  resolveEffectiveSkydiveMaxWallSec,
+} from "../src/skydive/budget.ts";
 
 const makeCard = (runId: string, title = runId) =>
   createInitialRunCard({ runId, title, runDirectoryPath: `/tmp/${runId}` });
@@ -84,6 +87,7 @@ test("resolveRunStatus prefers fail over inconclusive when a stage explicitly fa
 test("budget helpers and CLI args always emit strict positive integer --max-wall-sec", () => {
   const fractional = resolveEffectiveSkydiveMaxWallSec({ requestedMaxWallSec: 217.259 });
   assert.equal(fractional.effectiveMaxWallSec, 217);
+  assert.equal(fractional.sufficient, true);
   const clamped = resolveEffectiveSkydiveMaxWallSec({
     requestedMaxWallSec: 600,
     deadlineMs: 1_059_987.4,
@@ -91,8 +95,34 @@ test("budget helpers and CLI args always emit strict positive integer --max-wall
   });
   assert.equal(clamped.effectiveMaxWallSec, 44);
   assert.equal(Number.isInteger(clamped.effectiveMaxWallSec), true);
+  assert.equal(clamped.sufficient, true);
+  assert.equal(clamped.minRequiredSec, MIN_VIABLE_SKYDIVE_WALL_SEC + 15);
   const tiny = resolveEffectiveSkydiveMaxWallSec({ requestedMaxWallSec: 0.2 });
   assert.equal(tiny.effectiveMaxWallSec, 1);
+  assert.equal(tiny.sufficient, true);
+  const doomed = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: 600,
+    deadlineMs: 1_033_000,
+    nowMs: 1_000_000,
+  });
+  assert.equal(doomed.sufficient, false);
+  assert.equal(doomed.minRequiredSec, 35);
+  assert.equal(doomed.remainingSec, 33);
+  const justEnough = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: 600,
+    deadlineMs: 1_035_000,
+    nowMs: 1_000_000,
+  });
+  assert.equal(justEnough.sufficient, true);
+  assert.equal(justEnough.effectiveMaxWallSec, 20);
+  const customViable = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: 600,
+    deadlineMs: 1_030_000,
+    nowMs: 1_000_000,
+    minViableWallSec: 10,
+  });
+  assert.equal(customViable.sufficient, true);
+  assert.equal(customViable.effectiveMaxWallSec, 15);
   const baseReq = {
     prompt: "Check",
     runsDir: "/tmp/runs",

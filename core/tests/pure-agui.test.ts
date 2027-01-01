@@ -327,9 +327,9 @@ test("formatBridgedToolResultContent, formatSkydiveResultSummary, and primitive 
       },
     ],
     ledger: [{ key: "order_id", value: "ORD-77", stageIndex: 1 }],
-  });
-  assert.equal(MAX_SKYDIVE_SUMMARY_BYTES, 4000);
-  assert.ok(Buffer.byteLength(bigSummary, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
+  }, { maxBytes: 4000 });
+  assert.equal(MAX_SKYDIVE_SUMMARY_BYTES, 12_000);
+  assert.ok(Buffer.byteLength(bigSummary, "utf8") <= 4000);
   const bigLines = bigSummary.split("\n");
   assert.notEqual(bigLines[2], SKYDIVE_SUMMARY_NOTE);
   assert.match(bigLines[2] ?? "", /Budget-trimmed summary/);
@@ -560,7 +560,7 @@ test("truncateUtf8, surrogate slicing, ledger cap, precedingText, cumulative usa
   assert.equal(trimmed.trimmed, true);
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(trimmed.text), false);
 
-  // Ledger cap <= 16 entries and field caps.
+  // Ledger entries are preserved up to the summary budget and field caps.
   const manyLedger = Array.from({ length: 24 }, (_, i) => ({
     key: `k${i}_${"x".repeat(80)}`,
     value: `v${i}_${"y".repeat(200)}`,
@@ -576,9 +576,9 @@ test("truncateUtf8, surrogate slicing, ledger cap, precedingText, cumulative usa
     ledger: manyLedger,
   });
   const cappedJson = JSON.parse(capped.split("\n")[1]!) as { ledger: Array<{ key: string; value: string }> };
-  assert.equal(cappedJson.ledger.length, 16);
-  assert.ok(cappedJson.ledger[0]!.key.length <= 64);
-  assert.ok(cappedJson.ledger[0]!.value.length <= 120);
+  assert.equal(cappedJson.ledger.length, 24);
+  assert.ok(cappedJson.ledger[0]!.key.length <= 80);
+  assert.ok(cappedJson.ledger[0]!.value.length <= 256);
 
   // precedingText, trailingText, and cumulative token usage across multiple message_end events.
   const emitted: Array<Record<string, unknown>> = [];

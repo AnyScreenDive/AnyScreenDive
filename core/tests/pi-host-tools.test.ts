@@ -4,7 +4,12 @@ import { parseDeviceId, parsePluginId, type GenerationId, type ToolkitSpec } fro
 import { dispatchDeviceTool } from "../src/pi/device-host-tools.ts";
 import { createBridgedOspPluginTools, createHostTools, type HostToolsContext } from "../src/pi/host-tools.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
-import { formatSkydiveResultSummary, serializedTextBlockBytes, SKYDIVE_SUMMARY_NOTE } from "../src/pi/pure-output-trim.ts";
+import {
+  formatSkydiveResultSummary,
+  MAX_SKYDIVE_SUMMARY_BYTES,
+  serializedTextBlockBytes,
+  SKYDIVE_SUMMARY_NOTE,
+} from "../src/pi/pure-output-trim.ts";
 import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "../src/pi/pure-write-action.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../src/plugins/types.ts";
@@ -100,9 +105,11 @@ test("run_skydive_case summary returns bounded observed evidence, frame map, ver
   const textPart = reply.content[0];
   assert.equal(textPart?.type, "text");
   const summaryText = textPart && textPart.type === "text" ? textPart.text : "";
-  assert.ok(Buffer.byteLength(summaryText, "utf8") <= 4000);
-  assert.ok(serializedTextBlockBytes(summaryText) <= 4096);
+  assert.ok(Buffer.byteLength(summaryText, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
+  assert.ok(serializedTextBlockBytes(summaryText) <= MAX_SKYDIVE_SUMMARY_BYTES + 64);
   const parsed = JSON.parse(summaryText.split("\n")[1]!) as Record<string, unknown>;
+  assert.equal(parsed.summaryJsonPath, "/tmp/run-evidence/summary.json");
+  assert.equal(parsed.framesDir, "/tmp/run-evidence/frames");
   assert.equal(parsed.failureKind, "assertion_failed");
   assert.deepEqual(parsed.attemptedWriteTools, ["tap"]);
   assert.equal(parsed.totalWallSec, 16.2);
@@ -202,7 +209,7 @@ test("run_skydive_case preserves superseded audit evidence, drops pending placeh
   const runTool = createHostTools(makeCtx(runResult)).find((tool) => tool.name === "run_skydive_case")!;
   const reply = await runTool.execute("call-replan", { prompt: "Verify" });
   const summaryText = reply.content[0]?.type === "text" ? reply.content[0].text : "";
-  assert.ok(Buffer.byteLength(summaryText, "utf8") <= 4000);
+  assert.ok(Buffer.byteLength(summaryText, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
   const parsed = JSON.parse(summaryText.split("\n")[1]!) as Record<string, unknown>;
   const stages = parsed.stages as Array<Record<string, unknown>>;
   assert.equal(stages.some((stage) => stage.stageIndex === 3 || stage.status === "pending"), false);
@@ -252,7 +259,7 @@ test("formatSkydiveResultSummary preserves stage core fields over duplicate ledg
     stages,
     ledger,
   });
-  assert.ok(Buffer.byteLength(text, "utf8") <= 4000);
+  assert.ok(Buffer.byteLength(text, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
   const lines = text.split("\n");
   assert.notEqual(lines[2], SKYDIVE_SUMMARY_NOTE);
   assert.match(lines[2] ?? "", /Budget-trimmed summary/);
@@ -552,7 +559,7 @@ test("formatSkydiveResultSummary preserves local evidence paths and retry fields
         evidenceFrame: "/tmp/runs/run-trim-local/frames/ckpt_S02_settled.jpg",
       },
     ],
-  });
+  }, { maxBytes: 4000 });
   assert.ok(Buffer.byteLength(text, "utf8") <= 4000);
   const parsed = JSON.parse(text.split("\n")[1]!) as Record<string, unknown>;
   assert.equal(parsed.retryRunId, "run-trim-retry");
@@ -674,4 +681,138 @@ test("dispatchDeviceTool follows writeAction metadata and skips pre-dispatch lat
   tapResponse = { ok: true, summary: "tapped" };
   await dispatchDeviceTool(ctx, ["tap"], {});
   assert.deepEqual(latched, ["tap"]);
+});
+
+test("formatSkydiveResultSummary preserves full ledger, frames, and summaryJsonPath under trimming", () => {
+  const stages = [1, 2, 3, 4].map((i) => ({
+    stageIndex: i,
+    name: `Stage ${i}`,
+    status: "pass",
+    outcome: "pass",
+    verificationState: "audited_pass",
+    evidence: `Evidence ${i} `.repeat(80),
+    observed: `Observed fact ${i} `.repeat(40),
+    finalReflection: `Reflection ${i} `.repeat(60),
+    evidenceFrame: `/tmp/runs/run-cart/frames/ckpt_S0${i}_settled.jpg`,
+    frames: Object.fromEntries(
+      Array.from({ length: 16 }, (_, j) => [`F${j + 1}`, `/tmp/runs/run-cart/frames/tick_${i}_${j}.jpg`]),
+    ),
+    assertions: [{
+      point: `Check ${i}`,
+      ok: true,
+      verdict: "pass",
+      evidence: "Observed fact",
+      observed: `Observed fact ${i} `.repeat(10),
+      framePath: `/tmp/runs/run-cart/frames/ckpt_S0${i}_settled.jpg`,
+    }],
+  }));
+  const ledger = Array.from({ length: 31 }, (_, i) => ({
+    key: `item_${i}_name`,
+    value: `Item ${i} price ${i}.99`,
+    stageIndex: (i % 4) + 1,
+    framePath: `/tmp/runs/run-cart/frames/ckpt_S0${(i % 4) + 1}_settled.jpg`,
+  }));
+  const text = formatSkydiveResultSummary({
+    ok: true,
+    runId: "run-cart",
+    status: "passed",
+    outcome: "pass",
+    stagesPassed: 4,
+    totalStages: 4,
+    runDirectoryPath: "/tmp/runs/run-cart",
+    framesDir: "/tmp/runs/run-cart/frames",
+    summaryJsonPath: "/tmp/runs/run-cart/summary.json",
+    stages,
+    ledger,
+  });
+  assert.ok(Buffer.byteLength(text, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
+  const parsed = JSON.parse(text.split("\n")[1]!) as Record<string, unknown>;
+  assert.equal((parsed.ledger as unknown[]).length, 31);
+  assert.equal(parsed.summaryJsonPath, "/tmp/runs/run-cart/summary.json");
+  assert.equal(parsed.framesDir, "/tmp/runs/run-cart/frames");
+  assert.equal(parsed.observationsTrimmed, true);
+  const parsedStages = parsed.stages as Array<Record<string, unknown>>;
+  assert.equal(parsedStages.length, 4);
+  assert.equal(parsedStages[3]?.outcome, "pass");
+  assert.equal(parsedStages[3]?.evidenceFrame, "/tmp/runs/run-cart/frames/ckpt_S04_settled.jpg");
+  assert.ok(String(parsedStages[3]?.observed).includes("Observed fact 4"));
+
+  const huge = formatSkydiveResultSummary({
+    ok: false,
+    runId: "run-huge",
+    status: "failed",
+    outcome: "fail",
+    runDirectoryPath: "/tmp/runs/run-huge",
+    framesDir: "/tmp/runs/run-huge/frames",
+    summaryJsonPath: "/tmp/runs/run-huge/summary.json",
+    ledger: Array.from({ length: 80 }, (_, i) => ({ key: `row_${i}`, value: `value_${i}_${"x".repeat(120)}`, stageIndex: 1 })),
+  }, { maxBytes: 2500 });
+  assert.ok(Buffer.byteLength(huge, "utf8") <= 2500);
+  const parsedHuge = JSON.parse(huge.split("\n")[1]!) as Record<string, unknown>;
+  assert.ok((parsedHuge.ledger as unknown[]).length > 0);
+  assert.equal(parsedHuge.observationsTrimmed, true);
+  assert.equal(parsedHuge.summaryJsonPath, "/tmp/runs/run-huge/summary.json");
+  assert.equal(parsedHuge.framesDir, "/tmp/runs/run-huge/frames");
+});
+
+test("run_skydive_case keeps summaryJsonPath and framesDir when observations are trimmed", async () => {
+  const card = {
+    ...createInitialRunCard({ runId: "run-trim-host", title: "Trim", runDirectoryPath: "/tmp/runs/run-trim-host" }),
+    crossStageLedger: Array.from({ length: 80 }, (_, i) => ({
+      key: `row_${i}`,
+      value: `value_${i}_${"y".repeat(120)}`,
+      stageIndex: 1,
+      source: "model",
+    })),
+  } as SkydiveRunCardState;
+  const runResult: SkydiveRunResult = {
+    ok: true,
+    runId: "run-trim-host",
+    status: "passed",
+    outcome: "pass",
+    failureKind: null,
+    inconclusiveCount: 0,
+    hasWriteAction: false,
+    attemptedWriteTools: [],
+    stagesPassed: 1,
+    totalStages: 1,
+    wallSec: 5,
+    totalWallSec: 5,
+    exitCode: 0,
+    error: null,
+    runDirectoryPath: "/tmp/runs/run-trim-host",
+    hasVideo: false,
+    card,
+  };
+  const runTool = createHostTools(makeCtx(runResult)).find((tool) => tool.name === "run_skydive_case")!;
+  const reply = await runTool.execute("call-trim-host", { prompt: "Check" });
+  const text = reply.content[0]?.type === "text" ? reply.content[0].text : "";
+  const parsed = JSON.parse(text.split("\n")[1]!) as Record<string, unknown>;
+  assert.equal(parsed.summaryJsonPath, "/tmp/runs/run-trim-host/summary.json");
+  assert.equal(parsed.framesDir, "/tmp/runs/run-trim-host/frames");
+  assert.equal(parsed.observationsTrimmed, true);
+  assert.ok((parsed.ledger as unknown[]).length > 0);
+  assert.equal((reply.details as Record<string, unknown>).summaryJsonPath, "/tmp/runs/run-trim-host/summary.json");
+});
+
+test("run_skydive_case refuses to start when remaining task budget is below minimum viable", async () => {
+  let invoked = false;
+  const ctx = makeCtx({} as SkydiveRunResult);
+  (ctx as { getTaskDeadlineMs?: () => number | null }).getTaskDeadlineMs = () => Date.now() + 10_000;
+  (ctx as { runSkydive: HostToolsContext["runSkydive"] }).runSkydive = async () => {
+    invoked = true;
+    throw new Error("runSkydive must not be invoked");
+  };
+  const runTool = createHostTools(ctx).find((tool) => tool.name === "run_skydive_case")!;
+  const reply = await runTool.execute("call-budget-refuse", { prompt: "Check", maxWallSec: 600 });
+  assert.equal(invoked, false);
+  const text = reply.content[0]?.type === "text" ? reply.content[0].text : "";
+  const parsed = JSON.parse(text) as Record<string, unknown>;
+  assert.equal(parsed.ok, false);
+  assert.equal(parsed.outcome, "inconclusive");
+  assert.equal(parsed.errorCode, "INSUFFICIENT_TASK_BUDGET");
+  assert.equal(parsed.minRequiredSec, 35);
+  assert.ok(typeof parsed.taskRemainingSec === "number" && parsed.taskRemainingSec > 0 && parsed.taskRemainingSec <= 10.5);
+  assert.ok(String(parsed.message).includes("Insufficient remaining task budget"));
+  assert.equal((reply.details as Record<string, unknown>).errorCode, "INSUFFICIENT_TASK_BUDGET");
 });

@@ -7,7 +7,12 @@ import { fileURLToPath } from "node:url";
 import { parseDeviceId, parseGenerationId, parsePluginId, type ToolkitSpec } from "@anyscreendive/protocol";
 import { createHostTools, resolveSkydivePrompt, RunSkydiveCaseParamsSchema, type HostToolsContext } from "../src/pi/host-tools.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
-import { formatSkydiveResultSummary, serializedTextBlockBytes, summarizeToolArgs } from "../src/pi/pure-output-trim.ts";
+import {
+  formatSkydiveResultSummary,
+  MAX_SKYDIVE_SUMMARY_BYTES,
+  serializedTextBlockBytes,
+  summarizeToolArgs,
+} from "../src/pi/pure-output-trim.ts";
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { recordSkydiveReview, assertWriteRetryAllowed, resolveReviewRun } from "../src/skydive/run-review.ts";
@@ -236,7 +241,7 @@ test("device_control precedence, enum deduplication, non-web back fallback, brid
     runDirectoryPath: "/tmp/r-for",
     forensics: [{ stageIndex: 1, http_errors: ["x".repeat(4500)] }],
     ledger: [{ key: "id", value: "ORD-9", stageIndex: 1 }],
-  }).split("\n")[1]!);
+  }, { maxBytes: 4000 }).split("\n")[1]!);
   assert.equal(bigForensics.runDirectoryPath, "/tmp/r-for");
   assert.equal("forensics" in bigForensics, false);
   assert.deepEqual(bigForensics.ledger, [{ key: "id", value: "ORD-9", stageIndex: 1 }]);
@@ -267,7 +272,7 @@ test("device_control precedence, enum deduplication, non-web back fallback, brid
     "Original user prompt",
   );
 
-  // Serialized [{ type: "text", text }] payload for multi-stage JSON-heavy Skydive runs never exceeds 4096 bytes.
+  // Serialized [{ type: "text", text }] payload for multi-stage JSON-heavy Skydive runs never exceeds the summary budget.
   const multiStageHeavy = formatSkydiveResultSummary({
     ok: true,
     runId: "run-heavy-quotes",
@@ -297,8 +302,8 @@ test("device_control precedence, enum deduplication, non-web back fallback, brid
       stageIndex: (idx % 5) + 1,
     })),
   });
-  assert.ok(Buffer.byteLength(multiStageHeavy, "utf8") <= 4000);
-  assert.ok(serializedTextBlockBytes(multiStageHeavy) <= 4096);
+  assert.ok(Buffer.byteLength(multiStageHeavy, "utf8") <= MAX_SKYDIVE_SUMMARY_BYTES);
+  assert.ok(serializedTextBlockBytes(multiStageHeavy) <= MAX_SKYDIVE_SUMMARY_BYTES + 64);
   assert.equal(JSON.parse(multiStageHeavy.split("\n")[1]!).runId, "run-heavy-quotes");
 });
 
