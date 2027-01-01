@@ -92,6 +92,32 @@ export function encodeRequestKeyframeControl(): string {
   return JSON.stringify({ type: "request_keyframe" });
 }
 
+export interface StableViewportSizeSources {
+  readonly logicalWidth?: number | null;
+  readonly logicalHeight?: number | null;
+  readonly nativeWidth?: number | null;
+  readonly nativeHeight?: number | null;
+  readonly frameWidth?: number | null;
+  readonly frameHeight?: number | null;
+}
+
+/** Resolves stable layout/pointer aspect dimensions: logical viewport first, then native, then frame dims. */
+export function resolveStableViewportSize(
+  sources: StableViewportSizeSources,
+  fallback: { readonly width: number; readonly height: number } = { width: 16, height: 9 },
+): { width: number; height: number } {
+  const pick = (w: unknown, h: unknown): { width: number; height: number } | null => {
+    const nw = Number(w);
+    const nh = Number(h);
+    return Number.isFinite(nw) && nw > 0 && Number.isFinite(nh) && nh > 0 ? { width: nw, height: nh } : null;
+  };
+  return (
+    pick(sources.logicalWidth, sources.logicalHeight) ??
+    pick(sources.nativeWidth, sources.nativeHeight) ??
+    pick(sources.frameWidth, sources.frameHeight) ?? { width: fallback.width, height: fallback.height }
+  );
+}
+
 export function computeLetterboxRect(
   containerW: number,
   containerH: number,

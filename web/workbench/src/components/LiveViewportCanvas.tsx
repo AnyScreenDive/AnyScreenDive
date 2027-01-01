@@ -9,6 +9,7 @@ import {
   encodeTouchPacket,
   extractModifiers,
   mapClientPointToNormalized,
+  resolveStableViewportSize,
   type DeviceInputEvent,
 } from "../lib/input-codec.ts";
 import { coreApi } from "../store/apiClient.ts";
@@ -64,11 +65,11 @@ export function useFittedFrameBox(
   insetY = 0,
 ): { width: number; height: number } | null {
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
+  const ratio = Math.max(0.25, Math.min(4.0, (aspectWidth || 16) / Math.max(1, aspectHeight || 9)));
 
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const ratio = Math.max(0.25, Math.min(4.0, (aspectWidth || 16) / Math.max(1, aspectHeight || 9)));
 
     const update = () => {
       const availW = Math.max(120, el.clientWidth - insetX);
@@ -91,7 +92,7 @@ export function useFittedFrameBox(
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [containerRef, aspectWidth, aspectHeight, insetX, insetY]);
+  }, [containerRef, ratio, insetX, insetY]);
 
   return box;
 }
@@ -204,8 +205,23 @@ export function LiveViewportCanvas({
 
   const defaultAspectW = resolvedVariant === "phone" ? 9 : 16;
   const defaultAspectH = resolvedVariant === "phone" ? 19.5 : 9;
-  const aspectW = telemetry.width > 0 ? telemetry.width : device.capabilities.nativeWidth || defaultAspectW;
-  const aspectH = telemetry.height > 0 ? telemetry.height : device.capabilities.nativeHeight || defaultAspectH;
+  const capLogicalW = Number(device.capabilities.logicalWidth);
+  const capLogicalH = Number(device.capabilities.logicalHeight);
+  const hasCapLogical = Number.isFinite(capLogicalW) && capLogicalW > 0 && Number.isFinite(capLogicalH) && capLogicalH > 0;
+  const stableAspect = resolveStableViewportSize(
+    {
+      logicalWidth: hasCapLogical ? capLogicalW : null,
+      logicalHeight: hasCapLogical ? capLogicalH : null,
+      nativeWidth: Number(device.capabilities.nativeWidth),
+      nativeHeight: Number(device.capabilities.nativeHeight),
+      frameWidth: telemetry.width,
+      frameHeight: telemetry.height,
+    },
+    { width: defaultAspectW, height: defaultAspectH },
+  );
+  const aspectW = stableAspect.width;
+  const aspectH = stableAspect.height;
+  const stableLogicalW = hasCapLogical ? capLogicalW : aspectW;
 
   const insetX = resolvedVariant === "phone" ? 56 : resolvedVariant === "display" ? 52 : 0;
   const insetY = resolvedVariant === "phone" ? 128 : resolvedVariant === "display" ? 142 : 0;
@@ -220,9 +236,7 @@ export function LiveViewportCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const fw = telemetry.width || device.capabilities.nativeWidth || rect.width;
-    const fh = telemetry.height || device.capabilities.nativeHeight || rect.height;
-    return mapClientPointToNormalized(e.clientX, e.clientY, rect, fw, fh, clamp);
+    return mapClientPointToNormalized(e.clientX, e.clientY, rect, aspectW, aspectH, clamp);
   };
 
   const buttonName = (button: number): "left" | "middle" | "right" =>
@@ -328,10 +342,8 @@ export function LiveViewportCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const logicalW = device.capabilities.logicalWidth || telemetry.width || device.capabilities.nativeWidth || rect.width;
-    const fw = telemetry.width || device.capabilities.nativeWidth || rect.width;
-    const fh = telemetry.height || device.capabilities.nativeHeight || rect.height;
-    const mapped = mapClientPointToNormalized(e.clientX, e.clientY, rect, fw, fh, true);
+    const logicalW = stableLogicalW || rect.width;
+    const mapped = mapClientPointToNormalized(e.clientX, e.clientY, rect, aspectW, aspectH, true);
     if (!mapped) return;
     e.preventDefault();
     const modeMul = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? Math.max(120, rect.height) : 1;
@@ -460,7 +472,9 @@ export function LiveViewportCanvas({
   };
 
   const hasFrame = telemetry.decodedFrames > 0;
-  const dims = telemetry.width > 0 && telemetry.height > 0 ? `${telemetry.width}×${telemetry.height}` : "";
+  const displayW = hasCapLogical ? capLogicalW : telemetry.width;
+  const displayH = hasCapLogical ? capLogicalH : telemetry.height;
+  const dims = displayW > 0 && displayH > 0 ? `${Math.round(displayW)}×${Math.round(displayH)}` : "";
 
   const canvasElement = (
     <div className={`relative w-full h-full overflow-hidden bg-wb-card${resolvedVariant === "bare" && className ? ` ${className}` : ""}`}>
@@ -548,7 +562,7 @@ export function LiveViewportCanvas({
         {generation !== null && <span className="opacity-70">· {t("viewport.generationLabel", { gen: generation, defaultValue: `gen ${generation}` })}</span>}
       </div>
       {supportsResize && (() => {
-        const currentSizeValue = telemetry.width > 0 && telemetry.height > 0 ? `${telemetry.width}x${telemetry.height}` : "";
+        const currentSizeValue = displayW > 0 && displayH > 0 ? `${Math.round(displayW)}x${Math.round(displayH)}` : "";
         const presetOptions = [
           { value: "1920x1080", label: t("viewport.resize1080p", "1920×1080") },
           { value: "2560x1440", label: t("viewport.resize1440p", "2560×1440") },

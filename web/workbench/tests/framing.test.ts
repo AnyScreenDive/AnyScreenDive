@@ -23,6 +23,7 @@ import {
   encodeTextPacket,
   encodeTouchPacket,
   mapClientPointToNormalized,
+  resolveStableViewportSize,
 } from "../src/lib/input-codec.ts";
 
 describe("OSP v1 framing & H.264 helpers", () => {
@@ -166,6 +167,28 @@ describe("OSP v1 framing & H.264 helpers", () => {
     assert.deepEqual(box, { x: 250, y: 0, width: 500, height: 500 });
     const pt = mapClientPointToNormalized(500, 250, { left: 0, top: 0, width: 1000, height: 500 }, 500, 500);
     assert.deepEqual(pt, { nx: 0.5, ny: 0.5, inside: true });
+    const bounds = { left: 0, top: 0, width: 1000, height: 500 };
+    assert.deepEqual(
+      mapClientPointToNormalized(750, 250, bounds, 2560, 1440),
+      mapClientPointToNormalized(750, 250, bounds, 1920, 1080),
+    );
+    assert.deepEqual(
+      resolveStableViewportSize({
+        logicalWidth: 1920,
+        logicalHeight: 1080,
+        nativeWidth: 2560,
+        nativeHeight: 1440,
+        frameWidth: 2560,
+        frameHeight: 1440,
+      }),
+      { width: 1920, height: 1080 },
+    );
+    assert.deepEqual(
+      resolveStableViewportSize({ nativeWidth: 1080, nativeHeight: 2400, frameWidth: 720, frameHeight: 1280 }),
+      { width: 1080, height: 2400 },
+    );
+    assert.deepEqual(resolveStableViewportSize({ frameWidth: 640, frameHeight: 480 }), { width: 640, height: 480 });
+    assert.deepEqual(resolveStableViewportSize({}, { width: 9, height: 19.5 }), { width: 9, height: 19.5 });
 
     const tracker = new ActivePointerTracker();
     tracker.pointerDown(1, 0.2, 0.3);

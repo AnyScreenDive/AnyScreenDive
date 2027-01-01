@@ -25,6 +25,7 @@ interface FakeCanvas extends MediaCanvasLike {
   readonly clears: Array<[number, number, number, number]>;
   readonly putImages: Array<{ width: number; height: number; dx: number; dy: number }>;
   readonly blobCalls: number;
+  readonly getContextCalls: number;
 }
 
 function makeFakeCanvas(opts: {
@@ -36,6 +37,7 @@ function makeFakeCanvas(opts: {
   const clears: Array<[number, number, number, number]> = [];
   const putImages: Array<{ width: number; height: number; dx: number; dy: number }> = [];
   let blobCalls = 0;
+  let getContextCalls = 0;
 
   const ctx: MediaCanvasContextLike = {
     drawImage(...args: readonly unknown[]) {
@@ -58,7 +60,11 @@ function makeFakeCanvas(opts: {
     get blobCalls() {
       return blobCalls;
     },
+    get getContextCalls() {
+      return getContextCalls;
+    },
     getContext() {
+      getContextCalls += 1;
       return ctx;
     },
     ...(opts.withConvertToBlob
@@ -126,6 +132,81 @@ describe("createMediaDecoderController", () => {
     assert.equal(controller.getTelemetry().width, 0);
     assert.equal(controller.getTelemetry().height, 0);
 
+    controller.dispose();
+  });
+
+  it("keeps viewport backing fixed across session/frame dimension changes and reports session dims", async () => {
+    const messages: WorkerToMainMessage[] = [];
+    const display = makeFakeCanvas();
+    const bitmapSizes: Array<[number, number]> = [
+      [2560, 1440],
+      [1920, 1080],
+    ];
+    let bitmapIndex = 0;
+    const controller = createMediaDecoderController({
+      postMessage: (msg) => messages.push(msg),
+      isSecureContext: true,
+      hasWebCodecs: false,
+      createCanvas: () => makeFakeCanvas(),
+      createImageBitmap: async () => {
+        const [w, h] = bitmapSizes[Math.min(bitmapIndex, bitmapSizes.length - 1)]!;
+        bitmapIndex += 1;
+        return makeFakeBitmap(w, h);
+      },
+      createImageData: makeFakeImageData,
+    });
+
+    controller.handleMessage({ type: "init", canvas: display, cssWidth: 400, cssHeight: 300, dpr: 2 });
+    assert.equal(display.width, 800);
+    assert.equal(display.height, 600);
+    const ctxCallsAfterInit = display.getContextCalls;
+    assert.equal(ctxCallsAfterInit, 1);
+
+    controller.onBinaryMessage(encodeSessionPacket(2560, 1440, false));
+    controller.onBinaryMessage(encodeSessionPacket(1920, 1080, false));
+    assert.equal(display.width, 800);
+    assert.equal(display.height, 600);
+    assert.equal(display.getContextCalls, ctxCallsAfterInit);
+
+    controller.onBinaryMessage(encodeFramePacket("jpeg", 1000, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+    await flushMicrotasks(8);
+    controller.onBinaryMessage(encodeFramePacket("jpeg", 2000, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+    await flushMicrotasks(8);
+    assert.equal(display.width, 800);
+    assert.equal(display.height, 600);
+    assert.equal(display.getContextCalls, ctxCallsAfterInit);
+    assert.equal(display.clears.length, 0);
+    assert.equal(display.draws.length, 2);
+    assert.equal(controller.getTelemetry().width, 1920);
+    assert.equal(controller.getTelemetry().height, 1080);
+    assert.ok(messages.some((m) => m.type === "telemetry"));
+    controller.dispose();
+  });
+
+  it("waits for viewport resize instead of rebuilding canvas from session dims when viewport size is unknown", () => {
+    const display = makeFakeCanvas();
+    const controller = createMediaDecoderController({
+      postMessage: () => {},
+      isSecureContext: true,
+      hasWebCodecs: false,
+      createCanvas: () => makeFakeCanvas(),
+      createImageBitmap: async () => makeFakeBitmap(16, 16),
+      createImageData: makeFakeImageData,
+    });
+
+    controller.handleMessage({ type: "init", canvas: display });
+    assert.equal(display.width, 0);
+    assert.equal(display.height, 0);
+    const ctxCalls = display.getContextCalls;
+    controller.onBinaryMessage(encodeSessionPacket(2560, 1440, false));
+    controller.onBinaryMessage(encodeSessionPacket(1920, 1080, false));
+    assert.equal(display.width, 0);
+    assert.equal(display.height, 0);
+    assert.equal(display.getContextCalls, ctxCalls);
+
+    controller.handleMessage({ type: "resize", cssWidth: 400, cssHeight: 300, dpr: 2 });
+    assert.equal(display.width, 800);
+    assert.equal(display.height, 600);
     controller.dispose();
   });
 

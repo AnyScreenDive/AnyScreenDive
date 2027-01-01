@@ -194,23 +194,53 @@ export function useMediaWorkerCanvas({
           : 1;
       return { cssWidth, cssHeight, dpr };
     };
+    let mainThreadCanvas = false;
+    let lastMainBitmap: ImageBitmap | null = null;
+    const sizeKeyOf = (size: { cssWidth: number; cssHeight: number; dpr: number }) =>
+      `${Math.round(size.cssWidth * size.dpr)}x${Math.round(size.cssHeight * size.dpr)}@${size.dpr}`;
+    const sizeMainThreadCanvas = () => {
+      const next = readSize();
+      if (next.cssWidth <= 0 || next.cssHeight <= 0) return null;
+      const width = Math.max(1, Math.round(next.cssWidth * next.dpr));
+      const height = Math.max(1, Math.round(next.cssHeight * next.dpr));
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      return { width, height };
+    };
+    const redrawMainThreadLastFrame = () => {
+      if (!mainThreadCanvas) return;
+      const target = sizeMainThreadCanvas();
+      if (!target || !lastMainBitmap) return;
+      const ctx = canvas.getContext("2d");
+      if (ctx) ctx.drawImage(lastMainBitmap, 0, 0, target.width, target.height);
+    };
     const initialSize = readSize();
     const sizeInit =
       initialSize.cssWidth > 0 && initialSize.cssHeight > 0
         ? { cssWidth: initialSize.cssWidth, cssHeight: initialSize.cssHeight, dpr: initialSize.dpr }
         : {};
-    let lastSizeKey = `${initialSize.cssWidth}x${initialSize.cssHeight}@${initialSize.dpr}`;
+    let lastSizeKey = sizeKeyOf(initialSize);
     const postResize = () => {
       const next = readSize();
       if (next.cssWidth <= 0 || next.cssHeight <= 0) return;
-      const key = `${next.cssWidth}x${next.cssHeight}@${next.dpr}`;
+      const key = sizeKeyOf(next);
       if (key === lastSizeKey) return;
       lastSizeKey = key;
       worker.postMessage({ type: "resize", cssWidth: next.cssWidth, cssHeight: next.cssHeight, dpr: next.dpr });
+      redrawMainThreadLastFrame();
     };
     const resizeAbort = new AbortController();
     const ro = typeof ResizeObserver === "function" ? new ResizeObserver(postResize) : null;
     ro?.observe(canvas);
+    let initialResizeFrame: number | null = null;
+    if (!(initialSize.cssWidth > 0 && initialSize.cssHeight > 0)) {
+      initialResizeFrame = window.requestAnimationFrame(() => {
+        initialResizeFrame = null;
+        postResize();
+      });
+    }
     const watchDpr = () => {
       if (resizeAbort.signal.aborted || typeof window === "undefined" || typeof window.matchMedia !== "function") return;
       const dpr = readSize().dpr;
@@ -248,15 +278,19 @@ export function useMediaWorkerCanvas({
         screenshotResolversRef.current.delete(msg.requestId);
         resolver?.(msg.blob, msg.error);
       } else if (msg.type === "frame") {
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          if (canvas.width !== msg.width || canvas.height !== msg.height) {
-            canvas.width = msg.width;
-            canvas.height = msg.height;
+        if (mainThreadCanvas) {
+          const target = sizeMainThreadCanvas();
+          const ctx = target ? canvas.getContext("2d") : null;
+          if (target && ctx) {
+            lastMainBitmap?.close();
+            lastMainBitmap = msg.bitmap;
+            ctx.drawImage(msg.bitmap, 0, 0, target.width, target.height);
+          } else {
+            msg.bitmap.close();
           }
-          ctx.drawImage(msg.bitmap, 0, 0);
+        } else {
+          msg.bitmap.close();
         }
-        msg.bitmap.close();
       } else if (msg.type === "visualCue") {
         const cue = msg.cue;
         if (typeof cue.nx === "number" && typeof cue.ny === "number") {
@@ -279,18 +313,23 @@ export function useMediaWorkerCanvas({
         const offscreen = canvas.transferControlToOffscreen();
         worker.postMessage({ type: "init", canvas: offscreen, wsUrl, ...sizeInit }, [offscreen]);
       } catch {
+        mainThreadCanvas = true;
         setNoOffscreen(true);
         worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
       }
     } else {
+      mainThreadCanvas = true;
       setNoOffscreen(true);
       worker.postMessage({ type: "init", canvas: null, wsUrl, ...sizeInit });
     }
 
     return () => {
       resizeAbort.abort();
+      if (initialResizeFrame !== null) window.cancelAnimationFrame(initialResizeFrame);
       ro?.disconnect();
       for (const timer of cueTimers) window.clearTimeout(timer);
+      lastMainBitmap?.close();
+      lastMainBitmap = null;
       callbacks.current.onDispose?.();
       worker.postMessage({ type: "dispose" });
       worker.terminate();

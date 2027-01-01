@@ -16,6 +16,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
+import { resolveStableViewportSize } from "../lib/input-codec.ts";
 import type { MediaTelemetry, NavigationMeta } from "../workers/media-worker.ts";
 import { LiveStatusDot } from "./BrandLogo.tsx";
 import {
@@ -129,8 +130,19 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
         ? Math.round(tel.height / dsf)
         : p.device.capabilities.nativeHeight || 0;
 
-  const aspectW = tel.width > 0 ? tel.width : logicalW || 1920;
-  const aspectH = tel.height > 0 ? tel.height : logicalH || 1080;
+  const stableAspect = resolveStableViewportSize(
+    {
+      logicalWidth: metaLogicalW,
+      logicalHeight: metaLogicalH,
+      nativeWidth: Number(p.device.capabilities.nativeWidth),
+      nativeHeight: Number(p.device.capabilities.nativeHeight),
+      frameWidth: tel.width,
+      frameHeight: tel.height,
+    },
+    { width: 1920, height: 1080 },
+  );
+  const aspectW = stableAspect.width;
+  const aspectH = stableAspect.height;
   const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28);
 
   useLayoutEffect(() => {

@@ -136,6 +136,8 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
   let droppedPFrames = 0;
   let width = 0;
   let height = 0;
+  let sessionWidth = 0;
+  let sessionHeight = 0;
   let viewportCssWidth = 0;
   let viewportCssHeight = 0;
   let viewportDpr = 1;
@@ -191,11 +193,20 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
 
   const syncDisplayCanvasSize = (frameW: number, frameH: number): { dw: number; dh: number } | null => {
     if (!displayCanvas) return null;
-    const hasViewport =
-      canvasSizingMode === "viewport" && viewportCssWidth > 0 && viewportCssHeight > 0 && viewportDpr > 0;
-    const targetW = hasViewport ? Math.max(1, Math.round(viewportCssWidth * viewportDpr)) : frameW;
-    const targetH = hasViewport ? Math.max(1, Math.round(viewportCssHeight * viewportDpr)) : frameH;
-    if (targetW <= 0 || targetH <= 0) return null;
+    const hasViewport = viewportCssWidth > 0 && viewportCssHeight > 0 && viewportDpr > 0;
+    let targetW: number;
+    let targetH: number;
+    if (canvasSizingMode === "viewport") {
+      // Viewport backing is bound strictly to CSS size x DPR; wait for resize rather than
+      // rebuilding from transient stream frame dimensions.
+      if (!hasViewport) return null;
+      targetW = Math.max(1, Math.round(viewportCssWidth * viewportDpr));
+      targetH = Math.max(1, Math.round(viewportCssHeight * viewportDpr));
+    } else {
+      if (frameW <= 0 || frameH <= 0) return null;
+      targetW = Math.max(1, Math.round(frameW));
+      targetH = Math.max(1, Math.round(frameH));
+    }
     if (displayCanvas.width !== targetW || displayCanvas.height !== targetH) {
       displayCanvas.width = targetW;
       displayCanvas.height = targetH;
@@ -237,8 +248,8 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
 
   const snapshot = (): MediaTelemetry => ({
     fps: currentFps,
-    width,
-    height,
+    width: sessionWidth > 0 ? sessionWidth : width,
+    height: sessionHeight > 0 ? sessionHeight : height,
     tier,
     insecureContext: !isSecure,
     firstFrameAtMs,
@@ -302,19 +313,12 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     if (!displayCanvas || canvasSizingMode !== "viewport") return;
     const targetW = Math.max(1, Math.round(cssWidth * dpr));
     const targetH = Math.max(1, Math.round(cssHeight * dpr));
+    if (displayCanvas.width === targetW && displayCanvas.height === targetH) return;
+    displayCanvas.width = targetW;
+    displayCanvas.height = targetH;
+    displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
     const backing = dirtyRenderer.getBackingCanvas();
-    if (backing && (displayCanvas.width !== targetW || displayCanvas.height !== targetH)) {
-      displayCanvas.width = targetW;
-      displayCanvas.height = targetH;
-      displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
-      displayCtx?.drawImage(backing, 0, 0, targetW, targetH);
-      return;
-    }
-    if (width === 0 && height === 0 && (displayCanvas.width !== targetW || displayCanvas.height !== targetH)) {
-      displayCanvas.width = targetW;
-      displayCanvas.height = targetH;
-      displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
-    }
+    if (backing) displayCtx?.drawImage(backing, 0, 0, targetW, targetH);
   };
 
   const closeDecoder = () => {
@@ -367,10 +371,6 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     }
     if (displayCanvas && displayCtx) {
       try {
-        if (w > 0 && h > 0) {
-          width = w;
-          height = h;
-        }
         const sized = syncDisplayCanvasSize(w, h);
         if (sized && displayCtx) displayCtx.drawImage(src, 0, 0, sized.dw, sized.dh);
       } finally {
@@ -579,14 +579,19 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
     if (pkt.kind === "session") {
       dirtyRenderer.clearQueue();
       if (pkt.width > 0 && pkt.height > 0) {
-        const sameSize = displayCanvas?.width === pkt.width && displayCanvas?.height === pkt.height;
+        const dimsChanged = pkt.width !== sessionWidth || pkt.height !== sessionHeight;
+        sessionWidth = pkt.width;
+        sessionHeight = pkt.height;
         width = pkt.width;
         height = pkt.height;
+        const sameSize = displayCanvas?.width === pkt.width && displayCanvas?.height === pkt.height;
         syncDisplayCanvasSize(pkt.width, pkt.height);
         if (pkt.isClientResize && sameSize && displayCanvas && displayCtx) {
           displayCtx.clearRect(0, 0, displayCanvas.width, displayCanvas.height);
         }
-        dirtyRenderer.handleSessionResize(pkt.width, pkt.height, pkt.isClientResize);
+        if (dimsChanged || pkt.isClientResize) {
+          dirtyRenderer.handleSessionResize(pkt.width, pkt.height, pkt.isClientResize);
+        }
         if (pkt.isClientResize) {
           pendingJpeg = null;
           if (tier === "webcodecs-hw" || tier === "webcodecs-sw") {
@@ -806,9 +811,12 @@ export function createMediaDecoderController(deps: MediaDecoderDeps): MediaDecod
       case "init": {
         if (msg.canvas) {
           displayCanvas = msg.canvas;
-          displayCtx = msg.canvas.getContext("2d", { alpha: false, desynchronized: true });
+          displayCtx = null;
         }
         applyViewportSize(msg.cssWidth, msg.cssHeight, msg.dpr);
+        if (displayCanvas && !displayCtx) {
+          displayCtx = displayCanvas.getContext("2d", { alpha: false, desynchronized: true });
+        }
         const pref = parsePreferredCodec(msg.preferredCodec);
         if (pref) applyPreferredCodec(pref);
         else notifyTier(fallbackReason);
