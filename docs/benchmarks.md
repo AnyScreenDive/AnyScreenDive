@@ -63,9 +63,11 @@ The SDK drives `anyscreendive task run --json` and relies on the standard exit c
 | Exit Code | Meaning | Harness Action |
 | :---: | :--- | :--- |
 | `0` | Task completed | Parse `assistantText` / `summary` / `sessionId`, then run the suite verifier |
-| `1` | Runtime or task failure | Record failure and inspect `sessions show <SESSION_ID> --json` |
+| `1` | Runtime or task failure | Record failure and inspect `sessions show <SESSION_ID> --json --no-media` (auto-falls back to `--json` on older CLI builds) |
 | `2` | Invalid CLI usage | Fix runner flags |
 | `3` | `needs_input` (human-in-the-loop pause) | Read `sessionId` and `pendingQuestion`, verify zero pre-consent mutation, then resume with `--session-id <ID> --answer <ANSWER>` |
+
+The SDK requests lightweight session telemetry via `sessions show <id> --json --no-media` and parses it strictly. Parse/availability failures are never silently collapsed to zeros: `details.jsonl` records `sessionError` / `telemetryError` / `sessionAvailable` / `telemetryAvailable` / `sessionSource`, the console prints a `TELEMETRY_WARNING`, and local `<dataDir>/pi-sessions/<sessionId>.ui.json` or `.jsonl.ref` artifacts are used as a read-only fallback when available.
 
 ---
 
@@ -137,7 +139,7 @@ The default 100-task read-only `full` preset never mutates the database and does
 ### 1.5 How the Suite Talks to the Target
 
 - **Auto-login header**: `prepareTask` injects `X-M2-Admin-Auto-Login: admin:admin1234` through `chrome-cdp`'s native `set_headers` tool, landing directly in the admin backend without a login-page flow.
-- **Lean HAR recording**: `evals/suites/webarena-shopping-admin/har-recorder.mjs` subscribes to CDP `Network.requestWillBeSent` / `Network.responseReceived` through Core's existing Chrome DevTools Proxy and writes a standard HAR. Source auditing confirmed all 184 upstream tasks only need full untruncated `request.url`, `method`, `headers[]`, `postData` (66 tasks), and `response.status` including `302` redirects (72 tasks) — never `response.body`, `response.cookies`, or `response.headers`. No changes to production `chrome-cdp` logging are required.
+- **Lean HAR recording**: `evals/suites/webarena-shopping-admin/har-recorder.mjs` subscribes to CDP `Network.requestWillBeSent` / `Network.responseReceived` **plus `Network.requestWillBeSentExtraInfo` / `Network.responseReceivedExtraInfo`** through Core's existing Chrome DevTools Proxy and writes a standard HAR. ExtraInfo headers are cached per `requestId` (CDP may deliver them before or after the base event), merged case-insensitively with ExtraInfo priority, and HTTP/2 pseudo-headers (`:authority`, `:path`, ...) are filtered out; response headers from both events are merged as well. This preserves real `Accept` / `Sec-Fetch-*` navigation headers required by `webarena_verified`'s `NetworkEventEvaluator`. Source auditing confirmed all 184 upstream tasks only need full untruncated `request.url`, `method`, `headers[]`, `postData` (66 tasks), and `response.status` including `302` redirects (72 tasks) — never `response.body`. No changes to production `chrome-cdp` logging are required.
 - **Read-only `full` preset**: `env-ctrl` (port 7781) only exposes `/init /start /stop /restart /status` and has **no `/reset` endpoint**. The default `full` preset therefore selects **100 pure read-only/navigation/negative tasks** from the 103 audited clean read-only tasks, so tasks run back-to-back with zero database mutations and no container restarts.
 - **Mutation reset**: Tasks that perform writes (`curated` write tasks or any write task enabled via `--include-mutations`) are made 100% idempotent by restoring the MySQL snapshot via `WA_DB_RESET_CMD` inside the container during `prepareTask` / `cleanup`.
 - **Excluded upstream bad tasks**: Source auditing removed **8 known broken upstream tasks** plus 2 cross-map tasks from every preset: `423` (wrong GET/post_data), `547–550` (JSONPath nested-list failure), `699–700` (single-element list normalization error), `203` (prompt `purchase_date` contradicts schema `date`), and `759/760` (cross-site map tasks). The remaining 174 tasks are clean and usable.
@@ -274,7 +276,7 @@ If no extractor key/model is configured, those tasks fail loudly with an explici
 
 - **Per-task reset**: `prepareTask` runs upstream `run_app_with_clear_data` and additionally executes **`adb logcat -c`** to clear stale logcat residue.
 - **Official verification**: `verifyTask` invokes AppSim's official `verify_func`; state tasks read sandbox ground truth through `adb exec-out run-as <pkg> cat files/...`, which works on non-root devices.
-- **Excluded upstream bad tasks**: Source-level auditing identified and blacklisted ~40 faulty A-class tasks (for example 14 Gaode tasks that only accept `device_id` and always raise `TypeError`, 11 Bilibili tasks that rely on uncleared logcat or hardcoded video IDs, plus defective JD / RedNote / Music / TencentMeeting tasks). None of them appear in `curated` or `full`. The full blacklist is documented in [evaluation-architecture.md](evaluation-architecture.md).
+- **Excluded upstream bad tasks**: Source-level auditing identified and blacklisted ~40 faulty A-class tasks (for example 14 Gaode tasks that only accept `device_id` and always raise `TypeError`, 11 Bilibili tasks that rely on uncleared logcat or hardcoded video IDs, plus defective JD / RedNote / Music / TencentMeeting tasks). WeChat `#1` (`eval_1.py` hardcodes nonexistent `user_9_12`) and WeChat `#6` (`eval_6.py` hardcodes nonexistent `user_9_10`/`user_9_11`) are also excluded; WeChat `#2`'s upstream prompt says「工作群」while the APK's `group_2` is actually「工作讨论组」, so `curated` uses clean WeChat `#11` instead and `APP-E2E-06` overrides the prompt to the exact APK group name「工作讨论组」while retaining `eval_2.py`'s `group_2` message check. None of the blacklisted tasks appear in `curated` or `full`. The full blacklist is documented in [evaluation-architecture.md](evaluation-architecture.md).
 
 ### 2.7 Quick Start & Full Verification Loop
 
@@ -350,7 +352,7 @@ Each run reports **two independent tracks** side by side:
 1. **Task truth metrics (unmodified)**:
    - `curated`: official core success rate **`SR` (x/12)** and E2E mechanism pass rate **`MechanismPass` (x/6)** reported separately.
    - `full`: upstream official **`SR` (x/100)** plus breakdowns per page / App / `NumericReasoningCategory`.
-2. **Base-stack health score (100-point rubric, grade `S >= 92`, `A 85..91`, `B 70..84`, `C < 70`)** across four dimensions: verdict & artifact completeness (35), resilience & convergence discipline (25), tool-layer discipline (25), latency & token efficiency (15), plus **5 hard mechanical flags** (`SLOW_STEP`, `VIEWPORT_FOCUS_DRIFT`, `DEVICE_BUSY_CASCADE`, `MISSING_DUAL_VALUE`, `PRE_CONSENT_MUTATION`).
+2. **Base-stack health score (100-point rubric, grade `S >= 92`, `A 85..91`, `B 70..84`, `C < 70`)** across four dimensions: verdict & artifact completeness (35), resilience & convergence discipline (25), tool-layer discipline (25), latency & token efficiency (15), plus **5 hard mechanical flags** (`SLOW_STEP`, `VIEWPORT_FOCUS_DRIFT`, `DEVICE_BUSY_CASCADE`, `MISSING_DUAL_VALUE`, `PRE_CONSENT_MUTATION`). `SLOW_STEP` applies the 2,500 ms threshold to interactive steps and a separate 6,000 ms navigation threshold to explicit `navigate` / `reload` / `open_url` steps; when session telemetry collection fails (`sessionAvailable=false` / `telemetryAvailable=false`), the task records a `TELEMETRY_UNAVAILABLE` soft flag and `telemetryWarnings` instead of raising the business red line `MISSING_DUAL_VALUE`.
 
 Full rubrics and flag definitions: [evaluation-architecture.md](evaluation-architecture.md).
 

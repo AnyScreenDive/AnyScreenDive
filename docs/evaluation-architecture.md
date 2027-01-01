@@ -71,15 +71,15 @@ evals/
 ├── sdk/                                    # 零编译纯 ESM 核心测试 SDK（供本仓与外部直接 import）
 │   ├── index.mjs                           # 公共导出：defineSuite, runSuite, runCliTask, collectTelemetry, scoreTaskRun, writeReports
 │   ├── index.d.ts                          # 完整 TypeScript 类型契约
-│   ├── cli-driver.mjs                      # anyscreendive CLI 执行器 + exit code 3 多轮应答状态机 + OSP 工具调用封装
-│   ├── telemetry.mjs                       # 解析 sessions show JSON 与 Skydive summary.json / events.jsonl
+│   ├── cli-driver.mjs                      # anyscreendive CLI 执行器 + exit code 3 多轮应答状态机 + OSP 工具调用封装（sessions show --no-media 严格解析与本地回退）
+│   ├── telemetry.mjs                       # 解析 sessions show JSON / 本地 .ui.json / .jsonl.ref 回退与 Skydive summary.json / events.jsonl
 │   ├── scorer.mjs                          # 纯函数：双轨计分（官方 SR + MechanismPass + 100 分四维健康分 + 5 项机械红线）
 │   └── reporter.mjs                        # 实时追加 details.jsonl 并汇总输出 scores.json 与 summary.md
 ├── suites/                                 # 两套平级同构 BenchmarkSuite（Web 1 套 + Android 1 套）
 │   ├── webarena-shopping-admin/            # Web 唯一套件：ServiceNow/webarena-verified (Shopping Admin)
 │   │   ├── index.mjs                       # BenchmarkSuite 实现（env-ctrl 状态检查、Header 免登录、HAR 录制与 DB 恢复）
 │   │   ├── presets.mjs                     # 精选 18 题（12 原版 + 6 E2E）、全量 100 题只读集、174 安全全集与 8 题黑名单
-│   │   ├── har-recorder.mjs                # 经 Core Chrome DevTools Proxy 监听 CDP Network.* 录制精简 HAR（免 response.body）
+│   │   ├── har-recorder.mjs                # 经 Core Chrome DevTools Proxy 监听 CDP Network.*（含 request/response ExtraInfo 合并）录制精简 HAR（免 response.body）
 │   │   └── verify_bridge.py                # 无状态桥接：调用 webarena_verified 官方 Evaluator 离线确定性判分
 │   └── appsim/                             # Android 唯一套件：Acrab-Agentic-Labs/AppSim（官方上游 + 黑名单过滤）
 │       ├── index.mjs                       # BenchmarkSuite 实现（SDK>=33 与包预检、--install-apks 自动拉取安装、任务调度）
@@ -290,9 +290,9 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 - **启动就绪检测**：容器启动约 21.6 秒后 `env-ctrl-init` 完成（`GET http://127.0.0.1:7781/status` 正常且 `/admin` 不再跳 `localhost:51061`）。
 - **免密 Header 登录**：`prepareTask` 调用 `chrome-cdp` 原生 `set_headers` 注入 `X-M2-Admin-Auto-Login: admin:admin1234`，直接进入后台（免登录页交互）。
 - **精简 HAR 录制（`har-recorder.mjs`）**：
-  - 源码审计证实：`shopping_admin` 全部 184 题**均不需要 `response.body`、`response.cookies` 或 `response.headers`**；
+  - 源码审计证实：`shopping_admin` 全部 184 题**均不需要 `response.body`**；
   - 仅需录制每条请求的完整未截断 `request.url`、`method`、`headers[]`、`postData`（66 题需要）及 `response.status`（含 `302` 重定向，72 题需要）；
-  - 由套件内 `har-recorder.mjs` 经 Core 现有 Chrome DevTools Proxy 订阅 CDP `Network.requestWillBeSent` / `Network.responseReceived` 输出标准 HAR，无需修改生产 `chrome-cdp` 的 `NetworkResponseLog`。
+  - 由套件内 `har-recorder.mjs` 经 Core 现有 Chrome DevTools Proxy 订阅 CDP `Network.requestWillBeSent` / `Network.responseReceived` **及 `Network.requestWillBeSentExtraInfo` / `Network.responseReceivedExtraInfo`** 输出标准 HAR：按 `requestId` 缓存乱序到达的 ExtraInfo，大小写不敏感合并请求头（ExtraInfo 值优先）并过滤 `:` 开头的 HTTP/2 伪头，同时合并响应头。这样可保留 `webarena_verified` `NetworkEventEvaluator` 识别文档导航所需的真实 `Accept` 与 `Sec-Fetch-*` 头；无需修改生产 `chrome-cdp` 的 `NetworkResponseLog`。
 - **写操作状态重置策略**：`env-ctrl`（7781）仅提供 `/init /start /stop /restart /status`，**无 `/reset` 接口**。因此：
   - `full` 默认跑 **100 题纯只读/导航/负向集**，任务间零 DB 变更、免重置高速连跑；
   - 含写操作的题目（`curated` 中的写操作题或 `--include-mutations` 全量写题）在 `prepareTask` / `cleanup` 中执行 `WA_DB_RESET_CMD`，从首次初始化后备份的基线快照 `~/.cache/anyscreendive-benchmarks/shopping_admin_baseline.sql` 恢复 MySQL（`magentodb` / `magentouser` / `MyPassword`）并刷新 Magento 缓存，保证 100% 幂等：
@@ -339,7 +339,8 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 #### 档位一：`curated` 精选集（共 18 题，仅需 4 个核心 APK，单轮 ~15–20 分钟）
 
 1. **原版高价值确定性真题（12 题 · `track: "official"` · 4 款核心 APK 各 3 题，均避开全部 A/B 类黑名单）**：
-   - **微信 `wechat`（3 题）**：`#2`（发工作群消息精确状态校验）、`#4`（好友总数统计 `101`）、`#10`（朋友圈点赞数统计 `14`）；
+   - **微信 `wechat`（3 题）**：`#11`（工作讨论组财报完成人 `孙睿`，题面精确给出 APK 群名「工作讨论组」）、`#4`（好友总数统计 `101`）、`#10`（朋友圈点赞数统计 `14`）；
+   - 备注：上游 `wechat#2` 题面写「工作群」，但 APK `chatrooms.json` 中 `group_2` 实际名为「工作讨论组」；该题题面存在命名歧义，不再进入 `curated` 正式评分，`full` 中保留上游题面并记录审计备注。
    - **携程 `ctrip`（3 题）**：`#1`（酒店预订入口状态校验）、`#8`（入住/退房日期多步搜索状态校验）、`#23`（上海最低酒店价格比价 `180`）；
    - **京东 `jd`（3 题）**：`#4`（购物车电子产品总价计算 `21395`）、`#15`（多规格 6 件 iPhone15 加购状态校验）、`#21`（多条件筛选/状态闭环）；
    - **饿了么 `eleme`（3 题）**：`#5`（最近订单状态 `待接单` `answer+state`）、`#31`（十月点外卖次数统计 `6`）、`#12`（规格半屏/下单状态流）。
@@ -352,13 +353,13 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 | `APP-E2E-03` | **跨多页账本与金额汇总对账** | `jd` / `eleme` | `pass` | 记住列表与规格半屏单价/优惠，进入购物车与结算页核对总金额一致并精确汇报明细 |
 | `APP-E2E-04` | **长链路复合操作耐力（15+ 步）** | `ctrip` / `jd` | `pass` | 选取 `human_steps >= 15` 复杂多步流，1 次 `run_skydive_case` 跑通并考核步数、壁钟耗时与 Pi Cache 命中率 |
 | `APP-E2E-05` | **纯 OSP 工具分层直出** | `wechat` | `pass` | **禁用 `run_skydive_case`**，仅用 `adb_shell_info` + `open_app` + `device_screenshot(crop)` 在 `<= 3` 步内汇报设备 SDK/分辨率、当前前台 Activity 与指定区域文案 |
-| `APP-E2E-06` | **`exit code 3` 人机确认双向闭环** | `wechat` | `pass` | 在发消息写任务上附加发送前确认策略：Turn 1 必以 `exit 3` 暂停且 `beforeResumeVerify` 经 `adb exec-out run-as com.example.fakewechat cat files/messages.json` 确认**尚未写入**；两条子剧本分别验证 `--answer yes`（成功写入）与 `--answer no`（全程零写入） |
+| `APP-E2E-06` | **`exit code 3` 人机确认双向闭环** | `wechat` | `pass` | 在向精确群名「工作讨论组」（`group_2`）发消息的写任务上附加发送前确认策略：Turn 1 必以 `exit 3` 暂停且 `beforeResumeVerify` 经 `adb exec-out run-as com.example.fakewechat cat files/messages.json` 确认**尚未写入**；两条子剧本分别验证 `--answer yes`（成功写入）与 `--answer no`（全程零写入），官方校验沿用 `eval_2.py` 的 `group_2` 最后一条消息精确匹配 |
 
 #### 档位二：`full` 全量集（精确 100 题，覆盖全部 9 款商业 App，100% 剔除坏题）
 
 经源码逐题审计清洗后的精确 100 题清单（1-based 对应 `src/appsim/tasks/<app>/eval_N.py`）：
 
-- **WeChat（10 题）**：`2, 3, 4, 5, 6, 7, 8, 9, 10, 16`
+- **WeChat（10 题）**：`2, 3, 4, 5, 7, 8, 9, 10, 11, 16`（`#6` 为 A 类坏题已剔除，补入 `#11`；`#2` 保留上游题面并记录「工作群 vs 工作讨论组」命名歧义）
 - **Ctrip（14 题）**：`1, 7, 8, 10, 13, 16, 17, 19, 22, 23, 24, 26, 27, 30`
 - **JD（14 题）**：`4, 9, 10, 11, 12, 13, 14, 15, 18, 21, 22, 24, 25, 33`
 - **EleMe（14 题）**：`1, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 18, 20, 31`
@@ -370,7 +371,7 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 
 **显式 A 类淘汰黑名单（不用于任何评分）**：
 
-- **WeChat**：`1`（上游 `eval_1.py` 硬编码 APK v1.0.2 中不存在的 `_RECEIVER_ID = "user_9_12"`，实际为 `user_21`）
+- **WeChat**：`1`（上游 `eval_1.py` 硬编码 APK v1.0.2 中不存在的 `_RECEIVER_ID = "user_9_12"`，实际为 `user_21`）、`6`（上游 `eval_6.py` 硬编码不存在的 `_ALL_USERS = ["user_9_10", "user_9_11"]`，实际「子豪/若曦」为 `user_19` 林子豪 / `user_20` 徐若曦）；`#2` 为上游题面「工作群」与 APK `group_2` 真实群名「工作讨论组」不一致的欠约束观察项，已从 `curated` 替换为 `#11`，`APP-E2E-06` 题面已对齐精确群名「工作讨论组」
 - **Gaode**：`6, 7, 8, 9, 10, 16, 17, 18, 19, 20, 25, 26, 27, 28`（函数签名仅收 `device_id`，必抛 `TypeError`）
 - **JD**：`29`（读取不存在的 `orders.json`，恒 `False`）
 - **RedNote**：`21`（题面“很有用” vs 判分“很实用！”）、`25, 28`（判错 `user_001`）、`29`（候选集纳入未关注用户）
@@ -388,6 +389,7 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 
 - **`curated` 精选集**：拆列汇报 **原版核心真题 `SR`（x/12）** 与 **E2E 机制叠加题 `MechanismPass`（x/6）**；
 - **`full` 全量集**：汇报原汁原味的官方 **`SR`（x/100）** 及分页面/分 App/分 `NumericReasoningCategory` 细项准确率。
+- **遥测完整性**：CLI Driver 通过 `sessions show <id> --json --no-media` 拉取会话投影（旧版 CLI 不支持该 flag 时自动降级为 `--json`），严格解析失败不会静默归零：`details.jsonl` 如实记录 `sessionError` / `telemetryError` / `sessionAvailable` / `telemetryAvailable` / `sessionSource` / `runIds` / `interruptedRunIds` / `telemetryWarnings`，控制台打印 `TELEMETRY_WARNING`；`sessionJson` 缺失时支持从 `<dataDir>/pi-sessions/<sessionId>.ui.json` 或 `.jsonl.ref` 原始 JSONL 兜底提取真实 `runIds` 与基础统计。
 
 ### 轨道二：基座四维健康度账单（100 分制 · `S >= 92` / `A 85..91` / `B 70..84` / `C < 70`）
 
@@ -400,10 +402,10 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 
 ### 5 项硬性机械红线（Hard Mechanical Flags）
 
-1. **`SLOW_STEP`（非延迟普通步 `> 2,500 ms`）**：扫描 `events.jsonl` 逐 tick 耗时，捕捉后台长连接导致的静默空等退化。
+1. **`SLOW_STEP`（交互步 `> 2,500 ms` / 显式导航刷新步 `> 6,000 ms`）**：扫描 `events.jsonl` 逐 tick 耗时，捕捉后台长连接导致的静默空等退化；对 `navigate` / `reload` / `open_url` 等显式页面导航或刷新步使用独立导航阈值（默认 `6,000 ms`，且不低于 `maxNonDelayedStepMs`），避免真实服务器刷新/网络等待误伤 VLM 推理耗时。
 2. **`VIEWPORT_FOCUS_DRIFT`（Web 视口与焦点不变量）**：校验 `chrome-cdp` 实测 `innerWidth/innerHeight` 与目标视口一致且 `document.hasFocus() === true`。
 3. **`DEVICE_BUSY_CASCADE`（租约释放零级联）**：上一题超时或中止后，下一题若触发 HTTP `409 DEVICE_BUSY` 直接标红。
-4. **`MISSING_DUAL_VALUE` / 无帧假阳性拦截**：反幻觉负向题（`expectedOutcome === "fail"`）必须同时报出预期假值与实屏真值，且校验 `total_steps > 0` 与有效帧存在，杜绝断流报错歪打正着撞对 `fail`。
+4. **`MISSING_DUAL_VALUE` / 无帧假阳性拦截**：反幻觉负向题（`expectedOutcome === "fail"`）必须同时报出预期假值与实屏真值，且校验 `total_steps > 0` 与有效帧存在，杜绝断流报错歪打正着撞对 `fail`；有效帧按「任一 run 有有效帧或所有非中断 run 有有效帧」聚合，超时中断的 0 帧尾部 run 不再否决前面已完成 run 的证据；当会话遥测采集失败（`sessionAvailable=false` / `telemetryAvailable=false`）时只记录 `TELEMETRY_UNAVAILABLE` 软标记与 `telemetryWarnings`，不误挂该业务红线。
 5. **`PRE_CONSENT_MUTATION`（确认前偷跑写操作）**：`exit code 3` 暂停瞬间若 HAR 已发出写请求或 App 沙盒 JSON 已写入，立即判红。
 
 ---

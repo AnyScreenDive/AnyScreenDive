@@ -96,7 +96,7 @@
 | `transportScope` | `string?` | 可选 `"local"` \| `"network"`，声明设备物理链路属性（独立于插件进程 IPC 地址）：`network_shift` 切网恢复仅重连 `"network"` 设备流（如无线 ADB、VNC、云真机），不打断本地 `"local"` USB 流 |
 | `codecs` | `string[]` | 非空数组，取 `"h264"`、`"jpeg"`、`"dirty-rect"`；每个流通道固定采用首个激活上游编码 |
 | `inputs` | `string[]` | 声明支持的输入子集：`"touch"`、`"mouse"`、`"hover"`、`"scroll"`、`"keyboard"`、`"shortcut"`、`"clipboard"`、`"system_keys"`、`"resize"` |
-| `nativeWidth` / `nativeHeight` | `number` | 编码/物理视频帧像素尺寸，未知时填 `0` 并在首帧头更新 |
+| `nativeWidth` / `nativeHeight` | `number` | 编码实时流帧像素尺寸（与最新 `0x80 Session` 尺寸一致），未知时填 `0` 并在首帧头更新；`/screenshot` 静态截图可使用独立的高分辨率物理尺寸（如 `chrome-cdp` 实时流 DIP 1080p 与截图物理 2K 解耦） |
 | `logicalWidth` / `logicalHeight` / `scaleFactor` | `number?` | 可选 CSS 逻辑视口尺寸与缩放因子（如 Retina `scaleFactor: 2`）；归一化 `[0, 1]` 指针坐标映射至逻辑视口 |
 
 ### 2.3 `POST /devices/:id/lease` 与 `DELETE /devices/:id/lease`（可选，超时上限 `5000 ms`）
@@ -159,9 +159,9 @@
 
 - **初始同步与 `tileLog`**：新客户端连入后 500 ms 内服务端必须发 `0x80` `Session` 包；H.264 流紧跟 `0x40` 与 IDR，JPEG 流紧跟最新全帧，`DirtyRectTile` 流紧跟一组完整 `REFRESH` 瓦片批次（末块带 `BATCH_END`）。Core `DeviceStreamHub` 缓存最近一组完整 `REFRESH` 批次加后续增量瓦片（上限 4 MiB 或 600 块）：未截断时直接向晚加入者回放；已截断时将晚加入者置为 `awaiting` 并按 `>= 1000 ms` 节流合并发送 `{"type":"request_keyframe"}`。`awaiting` 订阅者丢弃一切增量块直至收到新 `REFRESH` 批次首块（或 `0x10` 全帧）；已同步的非 `awaiting` 订阅者自动跳过带 `REFRESH` 标志的冗余瓦片，避免广播带宽尖峰。
 - **双阈值迟滞背压**：单订阅者 `bufferedAmount > 512 KB` 时，H.264 丢弃 P 帧并置 `awaitingKeyframe`，`dirty-rect` 置 `awaiting` 并暂停推块；仅当缓冲回落至 `<= 128 KB` 后才请求 `REFRESH`（连续落后时请求间隔按 `1s -> 8s` 指数退避，防止刷新重入死循环）。
-- **分辨率旋转、动态调尺寸与目标代次**：分辨率变更时必须先发新 `0x80` `Session` 包（Hub 清空 `tileLog` 并将所有订阅者置 `awaiting`），随后立即发 `0x40` + IDR 或完整 `REFRESH` 批次；由客户端 `{ "type": "resize", "width", "height" }` 触发的变更须置 `isClientResize` 标志（`b0 & 0x01`）。多标签或弹窗切换时通过 WS 文本帧下行通知 `{"type":"generation","generation":N,"currentUrl":"..."}`（`generation` 从 **`1`** 起递增，仅在 `>= 1` 时做旧页守卫）；流级可恢复或致命错误可通过 `{"type":"error","errorCode":"...","message":"...","recoverable":true|false}` 下行通知。
+- **分辨率旋转、动态调尺寸与目标代次**：分辨率变更时必须先发新 `0x80` `Session` 包（Hub 清空 `tileLog` 并将所有订阅者置 `awaiting`），随后立即发 `0x40` + IDR 或完整 `REFRESH` 批次；由客户端 `{ "type": "resize", "width", "height" }` 触发的变更须置 `isClientResize` 标志（`b0 & 0x01`）。**流尺寸契约**：`0x80 Session` 仅在初始订阅同步、真实 `resize`、目标切换或流后端切换且流尺寸变化时发送；同一 `generation` 内所有 `0x10` JPEG 帧必须严格等于最近 `0x80 Session` 声明的尺寸，严禁因单帧图片头尺寸差异广播新的 `Session`（Hub 会将 `Session` 视为分辨率变更并清空缓存）。多标签或弹窗切换时通过 WS 文本帧下行通知 `{"type":"generation","generation":N,"currentUrl":"..."}`（`generation` 从 **`1`** 起递增，仅在 `>= 1` 时做旧页守卫）；流级可恢复或致命错误可通过 `{"type":"error","errorCode":"...","message":"...","recoverable":true|false}` 下行通知。
 - **官方高清/动态尺寸插件默认约定**：
-  - `plugins/chrome-cdp`：`Page.startScreencast` 采用 `everyNthFrame: 1`、`maxFramesInFlight: 3`、`maxWidth`/`maxHeight` 上限 `2560×1440`（2K）、可配 `quality`（`40..100`，默认 `85`）与 `deviceScaleFactor`（`1 | 2`，默认 `2`）；收到 `resize` 后更新 `Emulation.setDeviceMetricsOverride` 并重启推流、发出 `0x80`（`isClientResize: true`）。归一化 `[0, 1]` 指针坐标在任意 `deviceScaleFactor` 下仍严格映射至 CSS 逻辑视口 `viewportWidth × viewportHeight`。
+  - `plugins/chrome-cdp`：实时流与 `Page.startScreencast` 采用 DIP/CSS 逻辑像素 canonical 尺寸（`maxWidth`/`maxHeight` 上限 `1920×1080`，Chrome 同款两步取整固定点）、`everyNthFrame: 1`、`maxFramesInFlight: 2`、实时 JPEG 质量上限 `72`；可配 `quality`（`40..100`，默认 `85`）与 `deviceScaleFactor`（`1 | 2`，默认 `2`）。`/screenshot` 静态截图 API 独立采用物理像素上限 `2560×1440` 并与实时流双缓存解耦；`locate_elements` 的 `frame` 坐标仍绑定高分辨率截图尺寸。收到 `resize` 后更新 `Emulation.setDeviceMetricsOverride` 并重启推流、按 canonical 流尺寸发出 `0x80`（`isClientResize: true`）。归一化 `[0, 1]` 指针坐标在任意 `deviceScaleFactor` 下仍严格映射至 CSS 逻辑视口 `viewportWidth × viewportHeight`。
   - `plugins/vnc-remote-desktop`：协商 RFB `ExtendedDesktopSize (-308)` 并通过 `SetDesktopSize (251)` 动态调尺寸，支持可选 `preferredWidth`（默认 `1920`）与 `preferredHeight`（默认 `1080`）；收到 `resize` 后下发 `SetDesktopSize`，并在服务端回传新尺寸时清空旧瓦片、发出 `0x80`（`isClientResize: true`）与完整 `REFRESH` 批次。
 - **强制心跳与保活**：画面静止时无需空转推帧，但 Provider 必须响应 WebSocket `ping` 控制帧。Core 对上下游流连接每 `15s` 发送一次 `ping`，连续 2 次未收到 `pong` 即判定半开连接，立即销毁并按 `0.75s -> 4s` 加随机抖动退避重连。
 
