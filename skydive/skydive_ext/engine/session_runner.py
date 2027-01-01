@@ -401,7 +401,11 @@ class SessionCoordinator(SessionStageMixin):
             ch = get_active_extension().coordinator_hooks
             retry_s = float(ch.fresh_frame_retry_timeout_s) if ch is not None else 0.0
             if retry_s > 0.0:
-                dl = time.monotonic() + (0.2 if getattr(self.device, "_stopped", False) else retry_s)
+                reconnected = False
+                cold_start = getattr(self, "_last_valid_frame", None) is None
+                wait_s = max(retry_s, 10.0) if cold_start else retry_s
+                t_start = time.monotonic()
+                dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else wait_s)
                 while fr is None and (rem := dl - time.monotonic()) > 0:
                     t0 = time.monotonic()
                     with contextlib.suppress(Exception):
@@ -409,7 +413,15 @@ class SessionCoordinator(SessionStageMixin):
                     if fr is None and callable(cap := getattr(self.device, "capture_screen_frame", None)):
                         with contextlib.suppress(Exception):
                             fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
-                    if fr is not None or getattr(self.device, "_stopped", False) or (time.monotonic() - t0) < 0.05:
+                    if fr is not None or getattr(self.device, "_stopped", False):
+                        break
+                    if not reconnected and (time.monotonic() - t_start) >= 3.0:
+                        reconnected = True
+                        tk = self.active_tk or (self.executor._active_toolkit() if self.executor else None)
+                        if tk is not None and any(getattr(s, "name", "") == "reconnect" for s in tk.specs()):
+                            with contextlib.suppress(Exception):
+                                await tk.call("reconnect", {}, self.device)
+                    elif not cold_start and (time.monotonic() - t0) < 0.05:
                         break
                     if (rem2 := dl - time.monotonic()) > 0:
                         await asyncio.sleep(min(0.15, rem2))

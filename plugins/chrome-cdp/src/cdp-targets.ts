@@ -301,30 +301,6 @@ export async function applyChromeViewport(
         2_500,
         "Browser.setWindowBounds",
       ).catch(() => {});
-      await withCdpTimeout(client.Page.bringToFront(), 1_500, "Page.bringToFront").catch(() => {});
-      await withCdpTimeout(
-        Promise.resolve(client.send("Emulation.setFocusEmulationEnabled" as Parameters<CdpClient["send"]>[0], { enabled: true } as never)),
-        1_500,
-        "Emulation.setFocusEmulationEnabled",
-      ).catch(() => {});
-      const innerRes = await withCdpTimeout(
-        client.Runtime.evaluate({
-          expression: "({ w: window.innerWidth, h: window.innerHeight })",
-          returnByValue: true,
-        }),
-        1_500,
-        "Runtime.innerViewport",
-      ).catch(() => null);
-      const inner = innerRes?.result?.value as { w?: unknown; h?: unknown } | undefined;
-      if (Number(inner?.w) === width && Number(inner?.h) === height) {
-        await waitForRafCommits(client);
-        return;
-      }
-      await withCdpTimeout(
-        client.Emulation.setDeviceMetricsOverride({ width, height, deviceScaleFactor, mobile: false }),
-        2_500,
-        "Emulation.setDeviceMetricsOverride",
-      ).catch(() => {});
       await waitForRafCommits(client);
       return;
     }
