@@ -403,7 +403,9 @@ class SessionCoordinator(SessionStageMixin):
             if retry_s > 0.0:
                 reconnected = False
                 cold_start = getattr(self, "_last_valid_frame", None) is None
-                wait_s = max(retry_s, 10.0) if cold_start else retry_s
+                platform = str(getattr(self.device, "platform", "") or "").lower()
+                cold_min_s = 20.0 if platform == "harmony" else 10.0
+                wait_s = max(retry_s, cold_min_s) if cold_start else retry_s
                 t_start = time.monotonic()
                 dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else wait_s)
                 while fr is None and (rem := dl - time.monotonic()) > 0:
@@ -428,7 +430,9 @@ class SessionCoordinator(SessionStageMixin):
             else:
                 reconnected = False
                 t_start = time.monotonic()
-                dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else 6.0)
+                platform = str(getattr(self.device, "platform", "") or "").lower()
+                wait_s = 20.0 if platform == "harmony" else 6.0
+                dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else wait_s)
                 while fr is None and (rem := dl - time.monotonic()) > 0:
                     with contextlib.suppress(Exception):
                         fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
@@ -455,7 +459,8 @@ class SessionCoordinator(SessionStageMixin):
         self.frame_seq = max(self.frame_seq, next_seq)
         fr = self._enc(_sh._pick_freshest_frame(self.device, self.executor))
         if fr is None and not getattr(self.device, "_stopped", False):
-            dl = time.monotonic() + 5.0
+            platform = str(getattr(self.device, "platform", "") or "").lower()
+            dl = time.monotonic() + (20.0 if platform == "harmony" else 5.0)
             while fr is None and time.monotonic() < dl and not getattr(self.device, "_stopped", False):
                 time.sleep(0.15)
                 fr = self._enc(_sh._pick_freshest_frame(self.device, self.executor))
