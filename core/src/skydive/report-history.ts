@@ -2,16 +2,25 @@
 
 import { readdir, readFile, rm, stat, statfs } from "node:fs/promises";
 import path from "node:path";
-import { CORE_ERROR_CODES, toIsoTimestampUtc, type RunOutcome } from "@anyscreendive/protocol";
+import {
+  CORE_ERROR_CODES,
+  toIsoTimestampUtc,
+  type RunHistoryEntry,
+  type RunOutcome,
+} from "@anyscreendive/protocol";
 import { deriveTotalWallSec } from "./models.ts";
 import {
   deriveVerificationState,
+  isInconclusiveToken,
   isStageAuditedPass,
   isStageSuperseded,
   normalizeStageStatus,
   normalizeVerdict,
   parseVerificationState,
 } from "./run-card-fields.ts";
+
+export type { RunHistoryEntry } from "@anyscreendive/protocol";
+export type LocalRunHistoryEntry = RunHistoryEntry & { readonly runDir: string };
 
 export const DEFAULT_MAX_RUNS = 200;
 export const DEFAULT_MAX_BYTES = 5 * 1024 * 1024 * 1024;
@@ -26,34 +35,6 @@ export interface DiskSpaceCheckResult {
 
 export interface ListRunHistoryOptions {
   readonly activeRunIds?: ReadonlySet<string>;
-}
-
-export interface RunHistoryEntry {
-  readonly runId: string;
-  readonly runDir: string;
-  readonly title: string | null;
-  readonly platform: string | null;
-  readonly pluginId: string | null;
-  readonly deviceId: string | null;
-  readonly mtimeMs: number;
-  readonly createdAtMs: number;
-  readonly updatedAt: string;
-  readonly sizeBytes: number;
-  readonly outcome: RunOutcome | null;
-  readonly status: string;
-  readonly isTerminal: boolean;
-  readonly stagesPassed: number;
-  readonly verifiedStages: number;
-  readonly executedUnverifiedStages: number;
-  readonly totalStages: number;
-  readonly wallSec: number | null;
-  readonly totalWallSec: number | null;
-  readonly totalWallMs?: number | null;
-  readonly setupWallMs?: number | null;
-  readonly execWallMs?: number | null;
-  readonly durationMs: number | null;
-  readonly hasVideo: boolean;
-  readonly hasReport: boolean;
 }
 
 export interface QuotaEvictionResult {
@@ -148,12 +129,36 @@ function firstStageGoal(obj: Record<string, unknown>, runId: string): string | n
   return null;
 }
 
+const PI_PASS_VERDICTS = new Set(["retry_passed", "override_pass", "confirm_pass"]);
+const PI_NON_PASS_VERDICTS = new Set([
+  "confirm_fail",
+  "retry_failed",
+  "confirm_inconclusive",
+  "retry_inconclusive",
+  "fail",
+  "failed",
+  "inconclusive",
+  "impossible",
+]);
+
+function stageHasInconclusiveKeyPoints(rec: Record<string, unknown>, audit: Record<string, unknown> | null): boolean {
+  const raw = audit?.key_points_checked ?? rec.key_points_checked ?? rec.keyPoints;
+  if (!Array.isArray(raw)) return false;
+  return raw.some((item) => {
+    const kp = asRec(item);
+    return Boolean(kp && (kp.inconclusive === true || isInconclusiveToken(kp.verdict)));
+  });
+}
+
 function computeStageCounts(stages: unknown): {
   activeCount: number;
   auditedPassed: number;
   completedPassed: number;
   verifiedStages: number;
   executedUnverifiedStages: number;
+  passedIndices: number[];
+  failedIndices: number[];
+  inconclusiveIndices: number[];
 } | null {
   if (!Array.isArray(stages)) return null;
   let activeCount = 0;
@@ -161,6 +166,9 @@ function computeStageCounts(stages: unknown): {
   let completedPassed = 0;
   let verifiedStages = 0;
   let executedUnverifiedStages = 0;
+  const passedIndices: number[] = [];
+  const failedIndices: number[] = [];
+  const inconclusiveIndices: number[] = [];
   for (let i = 0; i < stages.length; i += 1) {
     const rec = asRec(stages[i]);
     if (!rec) continue;
@@ -195,19 +203,46 @@ function computeStageCounts(stages: unknown): {
     const vs =
       parseVerificationState(rec.verification_state ?? rec.verificationState) ??
       deriveVerificationState({ auditPassed, auditVerdict, stageStatus });
+    const stageInconclusive =
+      vs === "audited_inconclusive" ||
+      isInconclusiveToken(auditVerdict) ||
+      isInconclusiveToken(stageStatus) ||
+      stageHasInconclusiveKeyPoints(rec, audit);
     if (vs !== "executed_unverified") {
       verifiedStages += 1;
-    } else if (!stageStatus || !EXEC_FAILURE_STATUSES.has(stageStatus)) {
+    } else if (!stageInconclusive && (!stageStatus || !EXEC_FAILURE_STATUSES.has(stageStatus))) {
       executedUnverifiedStages += 1;
     }
-    if (isStageAuditedPass({ auditPassed, auditVerdict, stageStatus, verificationState: vs })) {
+    if (stageInconclusive) {
+      inconclusiveIndices.push(idx);
+    } else if (isStageAuditedPass({ auditPassed, auditVerdict, stageStatus, verificationState: vs })) {
       auditedPassed += 1;
       completedPassed += 1;
+      passedIndices.push(idx);
     } else if (vs === "executed_unverified" && stageStatus !== null && ACTION_PASSED_STATUSES.has(stageStatus)) {
       completedPassed += 1;
+      passedIndices.push(idx);
+    } else {
+      failedIndices.push(idx);
     }
   }
-  return activeCount > 0 ? { activeCount, auditedPassed, completedPassed, verifiedStages, executedUnverifiedStages } : null;
+  return activeCount > 0
+    ? {
+        activeCount,
+        auditedPassed,
+        completedPassed,
+        verifiedStages,
+        executedUnverifiedStages,
+        passedIndices,
+        failedIndices,
+        inconclusiveIndices,
+      }
+    : null;
+}
+
+function collectPositiveStageIndices(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is number => typeof x === "number" && Number.isFinite(x) && x > 0).map(Math.trunc);
 }
 
 async function resolvePiReviewRescue(
@@ -220,6 +255,7 @@ async function resolvePiReviewRescue(
   readonly fallbackPassed: number;
   readonly retryVideoPath: string | null;
   readonly retryStageGoal: string | null;
+  readonly resolvedStageCount: number | null;
 } | null> {
   let piReview = asRec(cardObj.piReview ?? cardObj.pi_review ?? summaryObj.pi_review ?? summaryObj.piReview);
   if (!piReview) {
@@ -232,78 +268,202 @@ async function resolvePiReviewRescue(
   const summaryMeta = asRec(summaryObj.meta) ?? {};
   const cardMeta = asRec(cardObj.meta) ?? {};
   const piVerdict = String(piReview?.verdict ?? summaryMeta.pi_review_verdict ?? cardMeta.pi_review_verdict ?? "").trim().toLowerCase();
-  const piOverallPassed =
-    piReview?.overall_passed === true ||
-    piReview?.overallPassed === true ||
-    summaryMeta.pi_review_overall_passed === true ||
-    cardMeta.pi_review_overall_passed === true;
-  const rawRetries = Array.isArray(piReview?.retries) ? piReview.retries : [];
-  let passedRetry: Record<string, unknown> | null = null;
-  for (let i = rawRetries.length - 1; i >= 0; i -= 1) {
-    const r = asRec(rawRetries[i]);
-    if (!r || r.passed !== true) continue;
-    const ro = String(r.retry_outcome ?? r.retryOutcome ?? "").trim().toLowerCase();
-    if (piVerdict === "retry_passed" || ro === "pass" || ro === "passed" || piOverallPassed) {
-      passedRetry = r;
-      break;
+  const rawOverallPassed =
+    piReview?.overall_passed ??
+    piReview?.overallPassed ??
+    summaryMeta.pi_review_overall_passed ??
+    cardMeta.pi_review_overall_passed;
+  const piOverallPassed = rawOverallPassed === true;
+  const rawPiOutcome = piReview?.outcome ?? summaryMeta.pi_review_outcome ?? cardMeta.pi_review_outcome;
+  const piOutcome =
+    normalizeVerdict(rawPiOutcome) ?? (typeof rawPiOutcome === "string" ? rawPiOutcome.trim().toLowerCase() : "");
+  const piInconclusiveCount =
+    finiteNum(
+      piReview?.inconclusive_count ??
+        piReview?.inconclusiveCount ??
+        summaryMeta.pi_review_inconclusive_count ??
+        cardMeta.pi_review_inconclusive_count,
+    ) ?? 0;
+
+  if (!piOverallPassed || (piOutcome && piOutcome !== "pass") || piInconclusiveCount > 0 || PI_NON_PASS_VERDICTS.has(piVerdict)) {
+    return null;
+  }
+
+  const rawPiStages = Array.isArray(piReview?.stages) ? piReview.stages : [];
+  const piStageResolved = new Set<number>();
+  for (const rawStage of rawPiStages) {
+    const s = asRec(rawStage);
+    if (!s) continue;
+    const disp = String(s.disposition ?? s.verdict ?? "").trim().toLowerCase();
+    const finalOut =
+      normalizeVerdict(s.final_outcome ?? s.finalOutcome ?? s.outcome ?? s.finalVerdict ?? s.verdict) ?? "";
+    const finalPassed = s.final_passed ?? s.finalPassed;
+    if (
+      isInconclusiveToken(disp) ||
+      disp === "confirm_inconclusive" ||
+      disp === "retry_inconclusive" ||
+      finalOut === "inconclusive" ||
+      disp === "confirm_fail" ||
+      disp === "retry_failed" ||
+      finalOut === "fail" ||
+      finalPassed === false
+    ) {
+      return null;
+    }
+    const si = finiteNum(s.stage_index ?? s.stageIndex);
+    if (si !== null && si > 0 && (finalPassed === true || PI_PASS_VERDICTS.has(disp) || finalOut === "pass")) {
+      piStageResolved.add(Math.trunc(si));
     }
   }
-  const rescuedPass =
-    (piVerdict === "retry_passed" && (piOverallPassed || passedRetry !== null)) ||
-    (piVerdict === "override_pass" && piOverallPassed) ||
-    (piOverallPassed && passedRetry !== null);
-  if (!rescuedPass) return null;
 
+  const resolvedRunDir = path.resolve(runDir);
+  const rawRetries = Array.isArray(piReview?.retries) ? piReview.retries : [];
+  const retryResolved = new Set<number>();
+  let passedRetry: Record<string, unknown> | null = null;
   let counts: ReturnType<typeof computeStageCounts> = null;
   let fallbackTotal = 0;
   let fallbackPassed = 0;
   let retryStageGoal: string | null = null;
-  const retryRunId = typeof passedRetry?.retry_run_id === "string"
-    ? passedRetry.retry_run_id.trim()
-    : typeof passedRetry?.retryRunId === "string"
-      ? passedRetry.retryRunId.trim()
-      : "";
-  const resolvedRunDir = path.resolve(runDir);
-  if (retryRunId) {
-    const retryDir = path.resolve(resolvedRunDir, "retries", retryRunId);
-    if (retryDir.startsWith(`${resolvedRunDir}${path.sep}`)) {
-      try {
-        const retrySummary = asRec(JSON.parse(await readFile(path.join(retryDir, "summary.json"), "utf8")));
-        if (retrySummary) {
-          counts = computeStageCounts(retrySummary.stages);
-          retryStageGoal = firstStageGoal(retrySummary, retryRunId);
-          fallbackTotal = finiteNum(retrySummary.total_stages ?? retrySummary.totalStages) ?? 0;
-          fallbackPassed = finiteNum(retrySummary.passed_stages ?? retrySummary.stages_passed) ?? fallbackTotal;
+  let retryVideoPath: string | null = null;
+
+  for (const rawRetry of rawRetries) {
+    const r = asRec(rawRetry);
+    if (!r) continue;
+    const stageIndices = collectPositiveStageIndices(r.stage_indices ?? r.stageIndices);
+    const ro =
+      normalizeVerdict(r.retry_outcome ?? r.retryOutcome) ??
+      String(r.retry_outcome ?? r.retryOutcome ?? "").trim().toLowerCase();
+    const retryInconclusive = finiteNum(r.inconclusive_count ?? r.inconclusiveCount) ?? 0;
+    if (r.passed !== true || (ro && ro !== "pass") || retryInconclusive > 0) {
+      for (const idx of stageIndices) retryResolved.delete(idx);
+      continue;
+    }
+    const retryRunId = typeof r.retry_run_id === "string"
+      ? r.retry_run_id.trim()
+      : typeof r.retryRunId === "string"
+        ? r.retryRunId.trim()
+        : "";
+    let curCounts: ReturnType<typeof computeStageCounts> = null;
+    let curFallbackTotal = 0;
+    let curFallbackPassed = 0;
+    let curGoal: string | null = null;
+    let retryClean = true;
+    if (retryRunId) {
+      const retryDir = path.resolve(resolvedRunDir, "retries", retryRunId);
+      if (retryDir.startsWith(`${resolvedRunDir}${path.sep}`)) {
+        try {
+          const retrySummary = asRec(JSON.parse(await readFile(path.join(retryDir, "summary.json"), "utf8")));
+          if (retrySummary) {
+            const retrySummaryOutcome = normalizeVerdict(retrySummary.outcome);
+            const retrySummaryInc = finiteNum(retrySummary.inconclusive_count ?? retrySummary.impossible_stages) ?? 0;
+            curCounts = computeStageCounts(retrySummary.stages);
+            curGoal = firstStageGoal(retrySummary, retryRunId);
+            curFallbackTotal = finiteNum(retrySummary.total_stages ?? retrySummary.totalStages) ?? 0;
+            curFallbackPassed = finiteNum(retrySummary.passed_stages ?? retrySummary.stages_passed) ?? curFallbackTotal;
+            if (
+              (retrySummaryOutcome && retrySummaryOutcome !== "pass") ||
+              retrySummaryInc > 0 ||
+              (curCounts && (curCounts.failedIndices.length > 0 || curCounts.inconclusiveIndices.length > 0)) ||
+              (!curCounts && curFallbackTotal > 0 && curFallbackPassed < curFallbackTotal)
+            ) {
+              retryClean = false;
+            }
+          }
+        } catch {
+          // Retry summary may not exist on disk; fall back to inline retry metadata.
         }
-      } catch {
-        // Retry summary may not exist on disk; fall back to inline retry metadata.
       }
     }
+    if (!curCounts) {
+      curCounts = computeStageCounts(r.retry_stages ?? r.stages);
+      if (curCounts && (curCounts.failedIndices.length > 0 || curCounts.inconclusiveIndices.length > 0)) {
+        retryClean = false;
+      }
+    }
+    if (!curCounts && curFallbackTotal === 0) {
+      curFallbackPassed = finiteNum(r.passed_stages ?? r.passedStages) ?? stageIndices.length;
+      curFallbackTotal = finiteNum(r.total_stages ?? r.totalStages) ?? Math.max(curFallbackPassed, stageIndices.length);
+      if (curFallbackTotal > 0 && curFallbackPassed < curFallbackTotal) retryClean = false;
+    }
+    if (!retryClean) {
+      for (const idx of stageIndices) retryResolved.delete(idx);
+      continue;
+    }
+    for (const idx of stageIndices) retryResolved.add(idx);
+    if (curCounts) {
+      for (const idx of curCounts.passedIndices) retryResolved.add(idx);
+    }
+    passedRetry = r;
+    counts = curCounts;
+    fallbackTotal = curFallbackTotal;
+    fallbackPassed = curFallbackPassed;
+    retryStageGoal = curGoal;
+    const rawVideoPath = typeof r.video_path === "string"
+      ? r.video_path.trim()
+      : typeof r.videoPath === "string"
+        ? r.videoPath.trim()
+        : "";
+    retryVideoPath = rawVideoPath || (retryRunId ? `retries/${retryRunId}/recording.mp4` : null);
   }
-  if (!counts && passedRetry) {
-    counts = computeStageCounts(passedRetry.retry_stages ?? passedRetry.stages);
+
+  const rescuedPass =
+    (piVerdict === "retry_passed" && (passedRetry !== null || piStageResolved.size > 0)) ||
+    piVerdict === "override_pass" ||
+    (piVerdict === "confirm_pass" && piOverallPassed) ||
+    passedRetry !== null;
+  if (!rescuedPass) return null;
+
+  const parentCounts = computeStageCounts(summaryObj.stages) ?? computeStageCounts(cardObj.stages);
+  const parentInconclusiveCount =
+    finiteNum(
+      summaryObj.inconclusive_count ??
+        summaryObj.impossible_stages ??
+        cardObj.inconclusiveCount ??
+        cardObj.inconclusive_count,
+    ) ?? 0;
+  const resolvedIndices = new Set<number>([...piStageResolved, ...retryResolved]);
+  const isPureRunLevelOverride =
+    piVerdict === "override_pass" &&
+    rawPiStages.length === 0 &&
+    rawRetries.length === 0 &&
+    parentInconclusiveCount === 0 &&
+    (parentCounts?.inconclusiveIndices.length ?? 0) === 0;
+
+  let resolvedStageCount: number | null = null;
+  if (parentCounts) {
+    const unresolved = [...parentCounts.failedIndices, ...parentCounts.inconclusiveIndices].filter(
+      (idx) => !resolvedIndices.has(idx),
+    );
+    if (unresolved.length > 0 && !isPureRunLevelOverride) return null;
+    const totalResolvedPassed = new Set<number>([...parentCounts.passedIndices, ...resolvedIndices]);
+    resolvedStageCount = isPureRunLevelOverride
+      ? parentCounts.activeCount
+      : Math.min(parentCounts.activeCount, totalResolvedPassed.size);
+  } else {
+    const parentTotal =
+      finiteNum(summaryObj.total_stages ?? summaryObj.totalStages ?? cardObj.totalStages ?? cardObj.total_stages) ?? 0;
+    const parentPassed =
+      finiteNum(summaryObj.passed_stages ?? summaryObj.stages_passed ?? cardObj.stagesPassed ?? cardObj.passed_stages) ?? 0;
+    if (parentTotal > 0 && parentPassed < parentTotal) {
+      const missing = parentTotal - parentPassed;
+      if (resolvedIndices.size > 0) {
+        if (resolvedIndices.size < missing) return null;
+        resolvedStageCount = Math.min(parentTotal, parentPassed + resolvedIndices.size);
+      } else if (isPureRunLevelOverride) {
+        resolvedStageCount = parentTotal;
+      } else {
+        return null;
+      }
+    } else if (parentTotal === 0 && passedRetry === null && !isPureRunLevelOverride) {
+      return null;
+    }
   }
-  if (!counts && fallbackTotal === 0 && passedRetry) {
-    const rawIndices = Array.isArray(passedRetry.stage_indices)
-      ? passedRetry.stage_indices
-      : Array.isArray(passedRetry.stageIndices)
-        ? passedRetry.stageIndices
-        : [];
-    const idxLen = rawIndices.filter((x) => typeof x === "number" && Number.isFinite(x) && x > 0).length;
-    fallbackPassed = finiteNum(passedRetry.passed_stages ?? passedRetry.passedStages) ?? idxLen;
-    fallbackTotal = finiteNum(passedRetry.total_stages ?? passedRetry.totalStages) ?? Math.max(fallbackPassed, idxLen);
-  }
-  const rawVideoPath = typeof passedRetry?.video_path === "string"
-    ? passedRetry.video_path.trim()
-    : typeof passedRetry?.videoPath === "string"
-      ? passedRetry.videoPath.trim()
-      : "";
-  const retryVideoPath = rawVideoPath || (retryRunId ? `retries/${retryRunId}/recording.mp4` : null);
-  return { counts, fallbackTotal, fallbackPassed, retryVideoPath, retryStageGoal };
+
+  return { counts, fallbackTotal, fallbackPassed, retryVideoPath, retryStageGoal, resolvedStageCount };
 }
 
 export interface ResolvedRunEntry {
-  readonly entry: RunHistoryEntry;
+  readonly entry: LocalRunHistoryEntry;
   readonly videoRelPath: string | null;
 }
 
@@ -493,13 +653,13 @@ export async function resolveRunEntryWithVideo(
           executedUnverifiedStages = rescue.counts.executedUnverifiedStages;
         } else if (rescue.fallbackTotal > 0) {
           totalStages = rescue.fallbackTotal;
-          stagesPassed = Math.max(rescue.fallbackPassed, rescue.fallbackTotal);
+          stagesPassed = Math.min(rescue.fallbackPassed, rescue.fallbackTotal);
           verifiedStages = stagesPassed;
           executedUnverifiedStages = 0;
         }
-      } else if (stagesPassed < totalStages) {
-        stagesPassed = totalStages;
-        verifiedStages = Math.max(verifiedStages, totalStages - executedUnverifiedStages);
+      } else if (stagesPassed < totalStages && rescue.resolvedStageCount !== null) {
+        stagesPassed = Math.max(stagesPassed, Math.min(totalStages, rescue.resolvedStageCount));
+        verifiedStages = Math.max(verifiedStages, Math.max(0, stagesPassed - executedUnverifiedStages));
       }
       if (!videoRelPath && rescue.retryVideoPath) {
         videoRelPath = await resolveVideo(rescue.retryVideoPath);
@@ -570,7 +730,7 @@ export async function resolveRunEntry(
   runDir: string,
   runId: string,
   opts: ListRunHistoryOptions = {},
-): Promise<RunHistoryEntry | null> {
+): Promise<LocalRunHistoryEntry | null> {
   return (await resolveRunEntryWithVideo(runDir, runId, opts))?.entry ?? null;
 }
 
@@ -578,14 +738,14 @@ export async function listRunHistory(
   runsDir: string,
   limit = DEFAULT_MAX_RUNS,
   opts: ListRunHistoryOptions = {},
-): Promise<RunHistoryEntry[]> {
+): Promise<LocalRunHistoryEntry[]> {
   let entries;
   try {
     entries = await readdir(runsDir, { withFileTypes: true });
   } catch {
     return [];
   }
-  const results: RunHistoryEntry[] = [];
+  const results: LocalRunHistoryEntry[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const resolved = await resolveRunEntry(path.join(runsDir, entry.name), entry.name, opts);

@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { CORE_ERROR_CODES, toIsoTimestampUtc, type DeviceId, type HostToolsMode, type PluginId } from "@anyscreendive/protocol";
+import { z } from "zod";
+import {
+  AppDescriptorSchema,
+  CORE_ERROR_CODES,
+  toIsoTimestampUtc,
+  type DeviceId,
+  type HostToolsMode,
+  type PluginId,
+} from "@anyscreendive/protocol";
 import { resolvePiModelConfig, resolveSkydiveModelConfig } from "../config/settings.ts";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import type { SessionDeviceBinding } from "../pi/session-controller-options.ts";
@@ -41,6 +49,10 @@ export function getDeviceStreamDimensions(
 }
 
 export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
+  const validatedAppCatalog =
+    deps.extHooks?.appCatalog !== undefined
+      ? z.array(AppDescriptorSchema).parse(deps.extHooks.appCatalog)
+      : [];
   const deviceOps = new DeviceOpsService(deps);
   const wiredControllers = new WeakSet<object>();
   const activeTurnLeases = new WeakMap<object, { key: string; release: () => Promise<void> }>();
@@ -153,7 +165,7 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
       ...initialBinding,
       sessionId: opts.sessionId,
       isNewSession: opts.isNewSession,
-      appCatalog: deps.extHooks?.appCatalog ?? [],
+      appCatalog: validatedAppCatalog,
       cwd: deps.paths.dataRoot,
       sessionDir: deps.paths.piSessionsDir,
       mediaRoot: deps.paths.chatMediaDir,

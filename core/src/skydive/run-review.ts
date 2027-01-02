@@ -1,13 +1,20 @@
 import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { execa } from "execa";
 import PQueue from "p-queue";
 import { PARENT_WATCHDOG_ENV } from "@anyscreendive/protocol";
 import { isContainedFile } from "../services/path-containment.ts";
 import { loadRunCardFromDirectory } from "./run-card-loader.ts";
-import { buildSkydiveEnv, resolveSkydiveDir, resolveSkydivePython, type SkydiveChildRegistryHook, type SkydiveRunRequest } from "./runner.ts";
+import {
+  buildSkydiveEnv,
+  computeCmdHash,
+  resolveSkydiveDir,
+  resolveSkydivePython,
+  stopChildGracefully,
+  type SkydiveChildRegistryHook,
+  type SkydiveRunRequest,
+} from "./runner-process.ts";
 
 const reviewsByDir = new Map<string, PQueue>();
 const reviewing = new Set<string>();
@@ -173,20 +180,43 @@ export async function recordSkydiveReview(opts: ReviewOptions): Promise<Record<s
       const python = await resolveSkydivePython(opts.pythonPath, opts.repoRoot, process.platform, opts.baseEnv, cwd);
       const args = ["-m", "skydive_ext", "review", dir, "--payload-file", payload];
       opts.signal?.throwIfAborted();
+      const detached = process.platform !== "win32";
       const child = execa(python, args, {
-        cwd, env: { ...buildSkydiveEnv({ baseEnv: opts.baseEnv, skydiveDir: cwd, llm: { baseUrl: "", model: "" } }), [PARENT_WATCHDOG_ENV]: "1" },
-        stdin: "pipe", stdout: "pipe", stderr: "pipe", reject: false, timeout: 30_000, cancelSignal: opts.signal,
+        cwd,
+        env: { ...buildSkydiveEnv({ baseEnv: opts.baseEnv, skydiveDir: cwd, llm: { baseUrl: "", model: "" } }), [PARENT_WATCHDOG_ENV]: "1" },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached,
+        reject: false,
+        timeout: 30_000,
+        cancelSignal: opts.signal,
       });
       const pid = child.pid;
+      const pgid = detached ? pid : undefined;
       try {
         if (pid && opts.childRegistry) {
           try {
-            const startToken = await opts.childRegistry.probeStartToken?.(pid);
-            if (startToken) await opts.childRegistry.register({
-              kind: "skydive", pid, startToken, cmdHash: createHash("sha256").update([python, ...args].join(" ")).digest("hex").slice(0, 16),
-            });
+            const startToken = opts.childRegistry.probeStartToken
+              ? await opts.childRegistry.probeStartToken(pid)
+              : String(Date.now());
+            if (startToken) {
+              await opts.childRegistry.register({
+                kind: "skydive",
+                pid,
+                ...(pgid !== undefined ? { pgid } : {}),
+                startToken,
+                cmdHash: computeCmdHash([python, ...args]),
+              });
+            }
           } catch (regErr) {
-            try { child.kill("SIGKILL"); } catch {}
+            await stopChildGracefully({
+              pid,
+              pgid,
+              stdin: child.stdin,
+              exitPromise: child,
+              graceMs: 500,
+            }).catch(() => {});
             throw regErr;
           }
         }
@@ -200,7 +230,10 @@ export async function recordSkydiveReview(opts: ReviewOptions): Promise<Record<s
         return { ...output, ...(card ? { card } : {}) };
       } finally {
         child.stdin?.end();
-        await child.catch(() => {});
+        const exitRes = await child.catch(() => null);
+        if (pgid && pgid > 1 && pgid !== process.pid && (opts.signal?.aborted || exitRes?.timedOut)) {
+          try { process.kill(-pgid, "SIGKILL"); } catch {}
+        }
         if (pid) await Promise.resolve(opts.childRegistry?.unregister(pid)).catch(() => {});
       }
     } finally {

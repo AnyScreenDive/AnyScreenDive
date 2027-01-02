@@ -5,6 +5,7 @@ import { matchedRoutes } from "hono/route";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { z } from "zod";
 import type {
+  AppDescriptor,
   AuthStatusResponse,
   BuildChannel,
   CapabilitiesSnapshot,
@@ -14,6 +15,7 @@ import type {
 } from "@anyscreendive/protocol";
 import {
   APP_CONTROL_TOKEN_HEADER,
+  AppDescriptorSchema,
   AuthSessionRequestSchema,
   ChangePasswordRequestSchema,
   CORE_ERROR_CODES,
@@ -201,7 +203,36 @@ function getClientIp(c: Context): string {
   return env?.incoming?.socket?.remoteAddress?.trim() || "unknown";
 }
 
+const AUTH_STATUS_STRIPPED_HEADERS = new Set(["authorization", "cookie", "proxy-authorization"]);
+
+function sanitizeAuthStatusHeaders(
+  rawHeaders: Record<string, string>,
+  extraStripHeaders?: readonly (string | null | undefined)[],
+): Readonly<Record<string, string>> {
+  const blocked = new Set(AUTH_STATUS_STRIPPED_HEADERS);
+  blocked.add(APP_CONTROL_TOKEN_HEADER.toLowerCase());
+  for (const name of extraStripHeaders ?? []) {
+    if (name?.trim()) blocked.add(name.trim().toLowerCase());
+  }
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (blocked.has(key.toLowerCase())) continue;
+    out[key] = value;
+  }
+  return Object.freeze(out);
+}
+
+export function validateExtensionAppCatalog(
+  rawCatalog: readonly AppDescriptor[] | undefined,
+): readonly AppDescriptor[] {
+  if (rawCatalog === undefined) return [];
+  return z.array(AppDescriptorSchema).parse(rawCatalog);
+}
+
 export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionHooks): Hono {
+  if (extHooks?.appCatalog !== undefined) {
+    validateExtensionAppCatalog(extHooks.appCatalog);
+  }
   const app = new Hono();
   installRouteErrorHandler(app);
 
@@ -336,7 +367,7 @@ export function createCoreApp(runtime: CoreAppRuntime, extHooks?: CoreExtensionH
         method: c.req.method.toUpperCase(),
         path: c.req.path,
         authenticated,
-        headers: Object.freeze({ ...c.req.header() }),
+        headers: sanitizeAuthStatusHeaders(c.req.header(), [runtime.compatTokenHeader]),
       });
       const contributed = await extHooks.contributeAuthStatusExtensions(
         reqInfo,

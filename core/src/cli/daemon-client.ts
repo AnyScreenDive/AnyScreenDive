@@ -303,11 +303,12 @@ export class DaemonClient {
     if ((await this.verifyEndpointProcess(ep)) === "stale") return null;
     const health = await this.fetchHealth(ep);
     if (!health || health.pid !== ep.pid) return null;
-    this.rememberEndpoint(ep);
+    const versionMatch = this.matchesVersion(health);
+    if (versionMatch) this.rememberEndpoint(ep);
     return {
       endpoint: ep,
       health,
-      versionMatch: this.matchesVersion(health),
+      versionMatch,
     };
   }
 
@@ -328,13 +329,14 @@ export class DaemonClient {
   }
 
   private async stopRunningCore(ep: CoreEndpointInfo): Promise<boolean> {
-    if (ep.startToken) {
+    const startToken = ep.startToken?.trim();
+    if (startToken) {
       const probe = await probeProcessStartToken(ep.pid);
-      if (probe.status === "dead" || (probe.status === "alive" && probe.startToken !== ep.startToken)) {
+      if (probe.status === "dead" || (probe.status === "alive" && probe.startToken !== startToken)) {
         return true;
       }
     }
-    await loopbackHttpRequest({
+    const shutdownRes = await loopbackHttpRequest({
       protocol: ep.protocol,
       caCertPath: ep.caCertPath,
       host: formatLoopbackHost(ep.bindHost),
@@ -350,14 +352,15 @@ export class DaemonClient {
       timeoutMs: 3_000,
     }).catch(() => null);
 
-    if (await this.waitForExit(ep.pid, OLD_CORE_WAIT_MS)) return true;
-    if (ep.startToken) {
-      const recheck = await probeProcessStartToken(ep.pid);
-      if (recheck.status === "dead" || (recheck.status === "alive" && recheck.startToken !== ep.startToken)) {
-        return true;
-      }
-      if (recheck.status === "unknown") return false;
+    const shutdownAccepted = shutdownRes !== null && shutdownRes.status >= 200 && shutdownRes.status < 300;
+    if (shutdownAccepted && (await this.waitForExit(ep.pid, OLD_CORE_WAIT_MS))) return true;
+    if (!shutdownAccepted && (await this.waitForExit(ep.pid, shutdownRes === null ? 1_000 : 0))) return true;
+    if (!startToken) return false;
+    const recheck = await probeProcessStartToken(ep.pid);
+    if (recheck.status === "dead" || (recheck.status === "alive" && recheck.startToken !== startToken)) {
+      return true;
     }
+    if (recheck.status === "unknown") return false;
     try {
       process.kill(ep.pid, "SIGTERM");
     } catch {
@@ -369,6 +372,7 @@ export class DaemonClient {
   async stopCore(): Promise<boolean> {
     const discovered = await this.discoverRunningCore();
     if (!discovered) return false;
+    this.forgetCachedEndpoint();
     return this.stopRunningCore(discovered.endpoint);
   }
 
@@ -475,7 +479,9 @@ export class DaemonClient {
           if (!stopped) {
             throw new CliExitError(
               EXIT_ERROR,
-              `Existing Core (pid=${ep.pid}, v${health.coreVersion}) did not exit within 10s.`,
+              ep.startToken?.trim()
+                ? `Existing Core (pid=${ep.pid}, v${health.coreVersion}) did not exit within 10s.`
+                : `Refusing to SIGTERM existing Core (pid=${ep.pid}, v${health.coreVersion}) without a verified startToken after graceful shutdown failed.`,
             );
           }
         }

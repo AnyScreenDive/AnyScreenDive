@@ -559,3 +559,43 @@ test("GET /api/v1/devices returns healthy devices despite a hung plugin", async 
   assert.ok(body.devices.some((d) => d.id === "dev-1"));
   assert.ok(elapsedMs < 4_500, `expected bulkhead isolation under 4.5s, got ${elapsedMs}ms`);
 });
+
+test("auth/status strips authorization/cookie headers for extension hook and appCatalog validates via Zod", async () => {
+  const secDir = await mkdtemp(path.join(os.tmpdir(), "asd-srv-sec-hook-"));
+  const paths = resolveCorePaths({
+    baseDirs: { data: path.join(secDir, "data"), config: path.join(secDir, "cfg"), cache: path.join(secDir, "cache") },
+  });
+  let observedHeaders: Readonly<Record<string, string>> | null = null;
+  let srv: CoreServerHandle | null = null;
+  try {
+    await assert.rejects(
+      () => startCoreServer({
+        port: 0, paths, loadPlugins: false, writeAppControl: false, acquireLock: false,
+        extHooks: { appCatalog: [{ appId: "", packages: {} }] },
+      }),
+      (err: unknown) => err instanceof Error && err.name === "ZodError",
+    );
+    srv = await startCoreServer({
+      port: 0, paths, loadPlugins: false, writeAppControl: false, acquireLock: false,
+      extHooks: {
+        appCatalog: [{ appId: "demo-app", packages: { android: "com.demo.app" } }],
+        contributeAuthStatusExtensions(req) {
+          observedHeaders = req.headers;
+          return { probe: req.headers["x-custom-probe"] ?? null };
+        },
+      },
+    });
+    const res = await fetch(`${srv.baseUrl}/api/v1/auth/status`, {
+      headers: { Authorization: `Bearer ${srv.token}`, Cookie: "anyscreendive_session=secret", "X-Custom-Probe": "ok" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).extensions?.probe, "ok");
+    assert.ok(observedHeaders && Object.isFrozen(observedHeaders));
+    const lowerKeys = Object.keys(observedHeaders).map((k) => k.toLowerCase());
+    assert.equal(lowerKeys.includes("authorization") || lowerKeys.includes("cookie"), false);
+    assert.equal(lowerKeys.includes("x-custom-probe"), true);
+  } finally {
+    await srv?.stop();
+    await rm(secDir, { recursive: true, force: true });
+  }
+});

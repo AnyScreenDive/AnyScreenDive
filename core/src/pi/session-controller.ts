@@ -7,7 +7,7 @@ import path from "node:path";
 import type { HostToolsMode, LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
 import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
-import { createPiSummaryReserveRuntime, type PiSummaryReserveRuntime } from "../skydive/budget.ts";
+import { createPiSummaryReserveRuntime, type PiSummaryReserveRuntime } from "./summary-reserve-latch.ts";
 import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
 import { isAskUserReplyText } from "./global-session-index.ts";
 import type { SessionDeviceTarget } from "./host-tools.ts";
@@ -523,7 +523,6 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     await this.hydrateProjection();
     if (input.interactionMode) this.askUserState.setInteractionMode(input.interactionMode);
     this.askUserState.resetForTurn();
-    this.summaryReserveState.resetForTurn();
     this.turnImageReadGuard.reset();
     const tid = input.turnId?.trim() || `turn-${randomUUID()}`;
     this.activeTurnId = tid;

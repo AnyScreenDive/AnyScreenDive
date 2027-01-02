@@ -10,6 +10,7 @@ import {
   type AppDescriptor,
   type DeviceId,
   type GenerationId,
+  type HostToolsMode,
   type PluginId,
   type RunCard,
   type TickItem,
@@ -65,6 +66,7 @@ export interface HostToolsContext {
   readonly deviceId: DeviceId;
   readonly platform: string;
   readonly port: DeviceDriverPort;
+  readonly hostToolsMode?: HostToolsMode;
   readonly toolkits?: readonly ToolkitSpec[];
   readonly appCatalog?: readonly AppDescriptor[];
   /** Changes the active device during tool execution, subject to session and device guards. */

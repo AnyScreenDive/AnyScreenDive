@@ -596,3 +596,35 @@ test("doctor helpers capture stderr/timeout/ENOENT, PEP-668 venv hints, and stan
     }
   }
 });
+
+test("DaemonClient refuses SIGTERM when endpoint startToken is missing", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "asd-cli-notok-"));
+  const victim = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  let port = 0;
+  const srv = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/v1/health") {
+      res.end(JSON.stringify({ ...makeHealth(port), pid: victim.pid, coreVersion: "0.0.1" }));
+      return;
+    }
+    res.statusCode = 503;
+    res.end(JSON.stringify({ ok: false, error: "busy" }));
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  port = (srv.address() as AddressInfo).port;
+  try {
+    await writeControl(tmp, port, { pid: victim.pid, coreVersion: "0.0.1" });
+    const client = new DaemonClient({
+      dataDir: tmp, configDir: tmp, channel: "release", preferredPort: 0,
+      ephemeral: false, expectedCoreVersion: "0.1.0", expectedCoreBuild: "0.1.0",
+    });
+    assert.equal(await client.stopCore(), false);
+    assert.equal(victim.exitCode, null);
+    await assert.rejects(() => client.ensureCoreRunning(), /startToken/i);
+    assert.equal(victim.exitCode, null);
+  } finally {
+    victim.kill("SIGKILL");
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

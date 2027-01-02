@@ -28,6 +28,7 @@ import { loadBuiltinSkills, parseSkillFrontmatter } from "../services/skills/ski
 import { InstalledSkillStore } from "../services/skills/skill-store.ts";
 import { isDisallowedImportDir, readJsonFile, writeJsonAtomic } from "../shared/utils.ts";
 import { checkDiskSpace, listRunHistory, resolveRunEntryWithVideo } from "../skydive/report-history.ts";
+import { sanitizePublicDto } from "./public-dto-sanitizer.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
 import { serveStaticFile } from "./static.ts";
 
@@ -518,16 +519,6 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     return c.json({ ok: true, logs });
   });
 
-  const omitPublicRunCardPaths = (raw: unknown): unknown => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
-    const {
-      runDirectoryPath: _runDirectoryPath,
-      retryRunDirectoryPath: _retryRunDirectoryPath,
-      ...publicCard
-    } = raw as Record<string, unknown>;
-    return publicCard;
-  };
-
   app.get("/api/v1/reports", async (c) => {
     const rawLimit = c.req.query("limit");
     const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : 200;
@@ -535,7 +526,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     const reports = await listRunHistory(deps.paths.runsDir, limit, { activeRunIds: deps.getActiveRunIds?.() });
     return c.json({
       ok: true,
-      reports: reports.map(({ runDir: _runDir, ...publicEntry }) => publicEntry),
+      reports: sanitizePublicDto(reports),
     });
   });
 
@@ -559,12 +550,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     const limit = rawLimit ? Math.max(1, Math.min(2000, Number.parseInt(rawLimit, 10) || 500)) : 500;
     const allEvents = eventsRaw ? parseJsonlTolerant(eventsRaw).entries : [];
     const events = allEvents.slice(offset, offset + limit);
-    const resolved = resolvedWithVideo
-      ? (() => {
-          const { runDir: _runDir, ...publicEntry } = resolvedWithVideo.entry;
-          return publicEntry;
-        })()
-      : null;
+    const resolved = resolvedWithVideo ? sanitizePublicDto(resolvedWithVideo.entry) : null;
     const videoRelPath = resolvedWithVideo?.videoRelPath ?? null;
     const hasVideo = videoRelPath !== null;
     const videoUrl = hasVideo
@@ -573,10 +559,10 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     return c.json({
       ok: true,
       runId,
-      summary,
-      runCard: omitPublicRunCardPaths(runCard),
+      summary: sanitizePublicDto(summary),
+      runCard: sanitizePublicDto(runCard),
       resolved,
-      events,
+      events: sanitizePublicDto(events),
       eventsTotal: allEvents.length,
       eventsOffset: offset,
       eventsLimit: limit,

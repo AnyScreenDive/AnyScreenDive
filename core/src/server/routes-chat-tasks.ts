@@ -46,6 +46,7 @@ import {
   resolveTargetDevice,
 } from "./device-target-guard.ts";
 import type { CoreExtensionHooks } from "./extension-types.ts";
+import { sanitizePublicDto, sanitizeTaskArtifactPath } from "./public-dto-sanitizer.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
 import { collectBusyDeviceKeys, toControlTaskUpdated } from "./task-control-events.ts";
 import { handleCreateTaskRequest } from "./task-orchestration.ts";
@@ -237,12 +238,12 @@ export function toTaskSnapshot(rec: ManagedTaskRecord) {
     status: rec.status,
     outcome: rec.outcome,
     hasWriteAction: rec.hasWriteAction,
-    pendingQuestion: rec.pendingQuestion,
+    pendingQuestion: sanitizePublicDto(rec.pendingQuestion),
     assistantText: rec.assistantText,
     error: rec.error,
     errorCode: rec.errorCode,
-    reportPath: rec.reportPath,
-    videoPath: rec.videoPath,
+    reportPath: sanitizeTaskArtifactPath(rec.reportPath, runId, "report.html"),
+    videoPath: sanitizeTaskArtifactPath(rec.videoPath, runId, "recording.mp4"),
     isTerminal: rec.isTerminal,
   };
 }
@@ -389,7 +390,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     const messages = includeMedia ? refreshedMessages : stripInlineMediaFromMessages(refreshedMessages);
     return c.json({
       ok: true,
-      session: {
+      session: sanitizePublicDto({
         ...proj,
         messages,
         ...(includeMedia ? {} : { mediaOmitted: true }),
@@ -397,7 +398,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
         activeTurnStartedAtMs: activeTurn?.startedAtMs ?? null,
         activeTurnPhase: activeTurn?.phase ?? null,
         activeTurnMessageId: activeMessageId,
-      },
+      }),
     });
   });
 

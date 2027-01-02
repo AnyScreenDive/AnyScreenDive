@@ -6,7 +6,8 @@ import path from "node:path";
 import * as sqlite from "node:sqlite";
 import test from "node:test";
 import { zipSync } from "fflate";
-import { parsePluginId, SessionIdSchema } from "@anyscreendive/protocol";
+import { isSafeChatMediaRelativeUrl, parsePluginId, SessionIdSchema } from "@anyscreendive/protocol";
+import { ChatMediaAssetStore } from "../src/pi/session-persistence.ts";
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { AuthCookieManager, sanitizeRedirectTarget } from "../src/server/auth-cookie.ts";
 import { ProfilePushTicketStore, renderProfilePushPowerShellScript } from "../src/server/profile-push.ts";
@@ -221,4 +222,30 @@ test("isLinkLocalOrMetadataIp blocks IPv6 hex-mapped, metadata, and unspecified 
   assert.ok(store.consume(ticketId, { profiles: [], importedCount: 0, skippedCount: 0, sourceHost: "h" }));
   const ps = renderProfilePushPowerShellScript({ host: "a'b.local", port: 443, protocol: "https", caPemSha256: "a".repeat(64) });
   assert.ok(ps.includes("a''b.local"));
+});
+
+test("ChatMediaAssetStore accepts https/[::1] protocol URLs and rejects symlink writes via lstat", async () => {
+  assert.equal(ChatMediaAssetStore.extractRelativeChatMediaPath("https://remote.example:8443/chat-media/s1/a.png"), "chat-media/s1/a.png");
+  assert.equal(ChatMediaAssetStore.extractRelativeChatMediaPath("https://[::1]:19627/chat-media/s1/a.webp"), "chat-media/s1/a.webp");
+  assert.equal(ChatMediaAssetStore.extractRelativeChatMediaPath("http://[::1]:19627/chat-media/s1/a.jpg"), "chat-media/s1/a.jpg");
+  for (const bad of ["http://evil.example/chat-media/s1/a.png", "https://[::1]/chat-media/s1/%2e%2e/x.png", "/chat-media/s1/a.svg", "/chat-media/s1/sub/a.png"]) {
+    assert.equal(ChatMediaAssetStore.extractRelativeChatMediaPath(bad), null, `expected rejected: ${bad}`);
+  }
+  const root = await mkdtemp(path.join(os.tmpdir(), "asd-sec-media-"));
+  const outside = await mkdtemp(path.join(os.tmpdir(), "asd-sec-media-out-"));
+  try {
+    const store = new ChatMediaAssetStore(root);
+    const bytes = new Uint8Array([137, 80, 78, 71]);
+    const okAsset = await store.putImage("sess-ok", bytes, "image/png");
+    assert.equal(isSafeChatMediaRelativeUrl(okAsset.url ?? ""), true);
+    await symlink(outside, path.join(root, "sess-dir-link"));
+    await assert.rejects(() => store.putImage("sess-dir-link", bytes, "image/png"), /symlink/i);
+    const ref = store.computeImageAssetRef("sess-file-link", bytes, "image/png");
+    await mkdir(path.join(root, ref.safeSession), { recursive: true });
+    await symlink(path.join(outside, "victim.png"), path.join(root, ref.safeSession, ref.filename));
+    await assert.rejects(() => store.putImage("sess-file-link", bytes, "image/png"), /symlink/i);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
 });

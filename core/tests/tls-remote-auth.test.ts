@@ -8,11 +8,15 @@ import path from "node:path";
 import tls from "node:tls";
 import { after, before, test } from "node:test";
 import * as x509 from "@peculiar/x509";
+import { Hono } from "hono";
 import { Agent, fetch as undiciFetch } from "undici";
 import WebSocket from "ws";
 import { resolveCorePaths } from "../src/config/paths.ts";
-import { isPublicIpForAcme, provisionAcmeCert, shouldRenewCertPem } from "../src/server/acme.ts";
+import { buildAcmeDnsHookEnv, isPublicIpForAcme, provisionAcmeCert, shouldRenewCertPem } from "../src/server/acme.ts";
 import { startCoreServer } from "../src/server/index.ts";
+import { ProfilePushTicketStore } from "../src/server/profile-push.ts";
+import { installRouteErrorHandler } from "../src/server/route-helpers.ts";
+import { registerPluginProfileRoutes } from "../src/server/routes-plugin-profiles.ts";
 import { detectRuntimes } from "../src/config/runtimes.ts";
 import {
   collectLocalLanIps,
@@ -843,4 +847,41 @@ test("startCoreServer TLS mux: 308 redirect, Host 403, /tls/ca.crt, auth/session
     await dispatcher.close();
     await handle.stop();
   }
+});
+
+test("ACME DNS hook env strips secrets and profile push routes enforce TLS/loopback and pluginId", async () => {
+  const hookEnv = buildAcmeDnsHookEnv(
+    { domain: "app.example", recordName: "_acme-challenge.app.example", value: "tok-val" },
+    { PATH: "/usr/bin", HOME: "/tmp/h", SSL_CERT_FILE: "/etc/ssl/cert.pem", ASD_DNS_API_KEY: "dns-keep", OPENAI_API_KEY: "sk-strip", AWS_SECRET_ACCESS_KEY: "aws-strip", ANYSCREENDIVE_CORE_TOKEN: "core-strip" },
+  );
+  assert.deepEqual(hookEnv, {
+    PATH: "/usr/bin", HOME: "/tmp/h", SSL_CERT_FILE: "/etc/ssl/cert.pem",
+    ASD_DNS_API_KEY: "dns-keep", ASD_DNS_DOMAIN: "app.example", ASD_DNS_RECORD: "_acme-challenge.app.example", ASD_DNS_VALUE: "tok-val",
+  });
+
+  let protocol: "http" | "https" = "http";
+  const app = new Hono();
+  installRouteErrorHandler(app);
+  registerPluginProfileRoutes(app, {
+    pluginRegistry: { listPluginProfiles: async () => ({ profiles: [] }) } as never,
+    ticketStore: new ProfilePushTicketStore(),
+    isRemoteMode: () => true,
+    getTlsInfo: () => ({ protocol, caPemSha256: null, port: 19627 }),
+  });
+
+  for (const [method, p] of [["POST", "push-ticket"], ["GET", "push-ticket/tok-1"], ["POST", "push"]] as const) {
+    const res = await app.request(`http://198.51.100.10:19627/api/v1/plugins/chrome-cdp/profiles/${p}`, { method, headers: { host: "198.51.100.10:19627" } });
+    assert.equal(res.status, 403);
+    assert.equal(((await res.json()) as { errorCode?: string }).errorCode, "INSECURE_TRANSPORT");
+  }
+  for (const host of ["127.0.0.1:19627", "localhost:19627", "[::1]:19627"]) {
+    const ok = await app.request(`http://${host}/api/v1/plugins/chrome-cdp/profiles/push-ticket`, { method: "POST", headers: { host } });
+    assert.equal(ok.status, 200);
+  }
+  protocol = "https";
+  const httpsOk = await app.request("https://panel.example:19627/api/v1/plugins/chrome-cdp/profiles/push-ticket", { method: "POST", headers: { host: "panel.example:19627" } });
+  assert.equal(httpsOk.status, 200);
+  const badId = await app.request("https://panel.example:19627/api/v1/plugins/BAD:ID/profiles");
+  assert.equal(badId.status, 400);
+  assert.equal(((await badId.json()) as { errorCode?: string }).errorCode, "BAD_REQUEST");
 });

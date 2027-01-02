@@ -1,4 +1,3 @@
-import WebSocket from "ws";
 import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
 import {
   ApiErrorResponseSchema,
@@ -18,16 +17,24 @@ import {
   OspLiveViewEndpointSchema,
   OspManifestSchema,
   OspUpdateProfileResponseSchema,
-  ToolCallResponseSchema, ToolProgressEventSchema, decodeFrameHeader, normalizeScreenshotOptions,
+  ToolCallResponseSchema, ToolProgressEventSchema, normalizeScreenshotOptions,
   type DeviceDTO, type DeviceId, type DeviceInputEvent, type DeviceInputResponse, type DeviceLeaseRequest,
   type DeviceLeaseResponse, type DeviceScreenshotResponse, type GenerationId, type HostResumeEvent,
   type InstanceConfig, type OspCallOptions, type OspImportProfilesResponse, type OspListProfilesResponse,
   type OspLiveViewEndpoint, type OspManifest, type OspProfileImportInput, type OspResolveLiveViewOptions,
-  type OspStreamSession, type OspUpdateProfileRequest, type OspUpdateProfileResponse, type OspStreamSink,
+  type OspStreamSession, type OspStreamSink, type OspUpdateProfileRequest, type OspUpdateProfileResponse,
   type PluginId, type ScreenshotOptions, type ToolCallRequest, type ToolCallResponse, type ToolkitSpec,
 } from "@anyscreendive/protocol";
 import { isLinkLocalOrMetadataIp, isLoopbackUrl, type CoreLogger } from "../shared/utils.ts";
+import {
+  HttpOspStreamBridge,
+  subscribeOspDeviceEvents,
+  type OspStreamStopOptions,
+} from "./http-provider-stream.ts";
+import { sanitizeDeviceLiveView } from "./live-view-sanitize.ts";
 import { OspHttpError, type DeviceDriverPort } from "./types.ts";
+
+export { canonicalLiveViewPath, sanitizeDeviceLiveView } from "./live-view-sanitize.ts";
 
 export interface HttpOspPluginAdapterOptions {
   readonly pluginId: PluginId;
@@ -35,48 +42,6 @@ export interface HttpOspPluginAdapterOptions {
   readonly baseUrl: string;
   readonly token?: string | null;
   readonly logger?: CoreLogger;
-}
-
-const WS_PING_INTERVAL_MS = 15_000;
-const WS_MAX_MISSED_PONGS = 2;
-const RECONNECT_MIN_MS = 750;
-const RECONNECT_MAX_MS = 4_000;
-const OSP_HEADER_BYTES = 12;
-const TERMINAL_WS_CLOSE_CODES = new Set([4404, 4401, 4403, 1008]);
-
-function toWsUrl(baseUrl: string, pathSuffix: string): string {
-  const url = new URL(pathSuffix, baseUrl);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  return url.toString();
-}
-
-function jitteredBackoffMs(attempt: number): number {
-  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.max(0, attempt - 1));
-  const jitter = 0.8 + Math.random() * 0.4;
-  return Math.round(base * jitter);
-}
-
-export function canonicalLiveViewPath(pluginId: string, deviceId: string): string {
-  return `/stream/live/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}/`;
-}
-
-export function sanitizeDeviceLiveView(
-  device: DeviceDTO,
-  pluginId: PluginId,
-  canServeLiveView: boolean,
-): DeviceDTO {
-  const withPlugin: DeviceDTO = { ...device, pluginId: device.pluginId ?? pluginId };
-  if (!withPlugin.liveView) return withPlugin;
-  const expected = canonicalLiveViewPath(pluginId, withPlugin.id);
-  const rawPath = withPlugin.liveView.path.trim();
-  if (!canServeLiveView || (rawPath !== expected && rawPath !== expected.slice(0, -1))) {
-    const { liveView: _stripped, ...rest } = withPlugin;
-    return rest;
-  }
-  return {
-    ...withPlugin,
-    liveView: { ...withPlugin.liveView, path: expected },
-  };
 }
 
 /**
@@ -91,7 +56,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   private readonly token: string | null;
   private readonly logger?: CoreLogger;
   private readonly agent: Agent;
-  private readonly activeSessions = new Map<OspStreamSession, OspStreamSink>();
+  private readonly streamBridge: HttpOspStreamBridge;
   private supportsLiveView: boolean | null = null;
 
   constructor(opts: HttpOspPluginAdapterOptions) {
@@ -113,6 +78,14 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
       connectTimeout: 10_000,
       headersTimeout: maxTimeout,
       bodyTimeout: maxTimeout,
+    });
+    this.streamBridge = new HttpOspStreamBridge({
+      pluginId: this.pluginId,
+      baseUrl: this.baseUrl,
+      authHeaders: (extra) => this.authHeaders(extra),
+      sendInput: (deviceId, events, expectedGeneration, options) =>
+        this.sendInput(deviceId, events, expectedGeneration, options),
+      logger: this.logger,
     });
   }
 
@@ -361,12 +334,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   }
 
   async deleteDevice(deviceId: DeviceId, options?: OspCallOptions): Promise<void> {
-    await this.requestJson(
-      "DELETE",
-      `devices/${encodeURIComponent(deviceId)}`,
-      undefined,
-      options,
-    );
+    await this.requestJson("DELETE", `devices/${encodeURIComponent(deviceId)}`, undefined, options);
   }
 
   async listProfiles(options?: OspCallOptions): Promise<OspListProfilesResponse> {
@@ -383,12 +351,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   }
 
   async deleteProfile(profileId: string, options?: OspCallOptions): Promise<void> {
-    await this.requestJson(
-      "DELETE",
-      `profiles/${encodeURIComponent(profileId)}`,
-      undefined,
-      options,
-    );
+    await this.requestJson("DELETE", `profiles/${encodeURIComponent(profileId)}`, undefined, options);
   }
 
   async updateProfile(
@@ -396,12 +359,7 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     patch: OspUpdateProfileRequest,
     options?: OspCallOptions,
   ): Promise<OspUpdateProfileResponse> {
-    const raw = await this.requestJson(
-      "PATCH",
-      `profiles/${encodeURIComponent(profileId)}`,
-      patch,
-      options,
-    );
+    const raw = await this.requestJson("PATCH", `profiles/${encodeURIComponent(profileId)}`, patch, options);
     return OspUpdateProfileResponseSchema.parse(raw);
   }
 
@@ -547,337 +505,23 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
   }
 
   subscribeDeviceEvents(onChange: () => void, signal: AbortSignal): void {
-    const run = async () => {
-      let attempt = 0;
-      while (!signal.aborted) {
-        try {
-          const url = new URL("events", `${this.baseUrl}/`);
-          const resp = await undiciFetch(url, {
-            method: "GET",
-            headers: this.authHeaders({ Accept: "text/event-stream" }),
-            signal,
-            dispatcher: this.agent,
-          });
-          if (resp.status === 404 || resp.status === 405 || resp.status === 501) return;
-          if (!resp.ok || !resp.body) {
-            throw new Error(`HTTP ${resp.status}`);
-          }
-          attempt = 0;
-          const reader = resp.body.getReader();
-          const decoder = new TextDecoder("utf-8", { fatal: false });
-          let buffer = "";
-          let hasEventData = false;
-          try {
-            while (!signal.aborted) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
-              let nl = buffer.indexOf("\n");
-              while (nl >= 0) {
-                const line = buffer.slice(0, nl).replace(/\r$/, "");
-                buffer = buffer.slice(nl + 1);
-                if (!line) {
-                  if (hasEventData) {
-                    hasEventData = false;
-                    onChange();
-                  }
-                } else if (line.startsWith("data:") || line.startsWith("event:")) {
-                  hasEventData = true;
-                }
-                nl = buffer.indexOf("\n");
-              }
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        } catch {
-          if (signal.aborted) return;
-        }
-        attempt += 1;
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            signal.removeEventListener("abort", onAbort);
-            resolve();
-          }, jitteredBackoffMs(attempt));
-          timer.unref?.();
-          const onAbort = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          signal.addEventListener("abort", onAbort, { once: true });
-        });
-      }
-    };
-    void run();
+    subscribeOspDeviceEvents(
+      {
+        baseUrl: this.baseUrl,
+        agent: this.agent,
+        authHeaders: (extra) => this.authHeaders(extra),
+      },
+      onChange,
+      signal,
+    );
   }
 
-  async openStream(
+  openStream(
     deviceId: DeviceId,
     sink: OspStreamSink,
     options?: OspCallOptions,
   ): Promise<OspStreamSession> {
-    if (options?.signal?.aborted) {
-      sink.close(1001, "aborted");
-      throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
-    }
-    const wsUrl = toWsUrl(`${this.baseUrl}/`, `devices/${encodeURIComponent(deviceId)}/stream`);
-    let closed = false;
-    let initialOpened = false;
-    let ws: WebSocket | null = null;
-    let pingTimer: ReturnType<typeof setInterval> | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let missedPongs = 0;
-    let reconnectAttempt = 0;
-
-    const clearTimers = () => {
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        pingTimer = null;
-      }
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-    };
-
-    let resolveInitial: (() => void) | null = null;
-    let rejectInitial: ((err: Error) => void) | null = null;
-    let latestStreamModeMessage: string | null = null;
-    const initialOpenPromise = new Promise<void>((resolve, reject) => {
-      resolveInitial = resolve;
-      rejectInitial = reject;
-    });
-
-    const connect = () => {
-      if (closed || options?.signal?.aborted) return;
-      const socket = new WebSocket(wsUrl, {
-        headers: this.authHeaders(),
-        handshakeTimeout: 5_000,
-      });
-      ws = socket;
-
-      socket.on("open", () => {
-        const isReconnect = initialOpened;
-        missedPongs = 0;
-        reconnectAttempt = 0;
-        if (!initialOpened) {
-          initialOpened = true;
-          options?.signal?.removeEventListener("abort", onAbort);
-          resolveInitial?.();
-          resolveInitial = null;
-          rejectInitial = null;
-        }
-        if (isReconnect && latestStreamModeMessage && ws === socket && socket.readyState === WebSocket.OPEN) {
-          try {
-            socket.send(latestStreamModeMessage);
-          } catch {
-            socket.terminate();
-            return;
-          }
-        }
-        pingTimer = setInterval(() => {
-          if (socket.readyState !== WebSocket.OPEN) return;
-          if (missedPongs >= WS_MAX_MISSED_PONGS) {
-            socket.terminate();
-            return;
-          }
-          missedPongs += 1;
-          try {
-            socket.ping();
-          } catch {
-            socket.terminate();
-          }
-        }, WS_PING_INTERVAL_MS);
-        pingTimer.unref?.();
-      });
-
-      socket.on("pong", () => {
-        missedPongs = 0;
-      });
-
-      socket.on("message", (data, isBinary) => {
-        if (closed) return;
-        if (isBinary) {
-          const bytes =
-            data instanceof Buffer
-              ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-              : Array.isArray(data)
-                ? new Uint8Array(Buffer.concat(data))
-                : new Uint8Array(data);
-          if (bytes.byteLength < OSP_HEADER_BYTES) {
-            this.logger?.warn(
-              `Dropping short binary OSP frame (${bytes.byteLength}B) from '${this.pluginId}:${deviceId}'`,
-            );
-            return;
-          }
-          try {
-            const header = decodeFrameHeader(bytes, 0);
-            if (OSP_HEADER_BYTES + header.payloadSize !== bytes.byteLength) {
-              this.logger?.warn(
-                `Dropping misaligned binary OSP frame (header=${OSP_HEADER_BYTES + header.payloadSize}B, got=${bytes.byteLength}B) from '${this.pluginId}:${deviceId}'`,
-              );
-              return;
-            }
-          } catch (err) {
-            this.logger?.warn(
-              `Dropping invalid binary OSP frame from '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
-            );
-            return;
-          }
-          try {
-            sink.sendBinary(bytes);
-          } catch (err) {
-            this.logger?.warn(
-              `OSP sink.sendBinary failed for '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-          return;
-        }
-        try {
-          const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
-          try {
-            sink.sendJson(parsed);
-          } catch (err) {
-            this.logger?.warn(
-              `OSP sink.sendJson failed for '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-        } catch (err) {
-          this.logger?.warn(
-            `Dropping malformed JSON frame from '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      });
-
-      socket.on("close", (code, reasonBuf) => {
-        if (pingTimer) {
-          clearInterval(pingTimer);
-          pingTimer = null;
-        }
-        if (ws === socket) ws = null;
-        const reasonStr = reasonBuf?.toString() || "";
-        if (!initialOpened) {
-          const reject = rejectInitial;
-          resolveInitial = null;
-          rejectInitial = null;
-          if (reject) {
-            const msg = reasonStr || `WebSocket closed before open (code=${code})`;
-            reject(new Error(`OSP stream '${this.pluginId}:${deviceId}' handshake failed: ${msg}`));
-          }
-          return;
-        }
-        if (closed) return;
-        if (TERMINAL_WS_CLOSE_CODES.has(code)) {
-          void closeInternal(true, code, reasonStr || `stream closed (${code})`);
-          return;
-        }
-        try {
-          sink.sendJson({
-            type: "error",
-            errorCode: "STREAM_RECONNECTING",
-            message: reasonStr || `Upstream stream dropped (code=${code}); reconnecting`,
-            recoverable: true,
-          });
-        } catch {
-          // Ignore sink errors during transient reconnect notification.
-        }
-        reconnectAttempt += 1;
-        reconnectTimer = setTimeout(connect, jitteredBackoffMs(reconnectAttempt));
-        reconnectTimer.unref?.();
-      });
-
-      socket.on("error", (err) => {
-        if (!initialOpened && rejectInitial) {
-          const reject = rejectInitial;
-          resolveInitial = null;
-          rejectInitial = null;
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
-      });
-    };
-
-    const closeInternal = async (notifySink: boolean, code = 1000, reason = "stream closed") => {
-      if (closed) return;
-      closed = true;
-      clearTimers();
-      options?.signal?.removeEventListener("abort", onAbort);
-      this.activeSessions.delete(session);
-      const socket = ws;
-      ws = null;
-      if (socket && socket.readyState !== WebSocket.CLOSED) {
-        socket.terminate();
-      }
-      if (notifySink) {
-        try {
-          sink.close(code, reason);
-        } catch {
-          // Ignore sink close errors.
-        }
-      }
-    };
-
-    const safeWsSend = (payload: string | Uint8Array, binary = false): void => {
-      const socket = ws;
-      if (!socket || socket.readyState !== WebSocket.OPEN) return;
-      try {
-        if (binary) socket.send(payload, { binary: true });
-        else socket.send(payload);
-      } catch (err) {
-        this.logger?.warn(
-          `OSP ws.send failed for '${this.pluginId}:${deviceId}': ${err instanceof Error ? err.message : String(err)}`,
-        );
-        socket.terminate();
-      }
-    };
-
-    const session: OspStreamSession = {
-      handleInput: async (event, opts) => {
-        if (opts?.signal?.aborted) return;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          safeWsSend(JSON.stringify(event));
-          return;
-        }
-        await this.sendInput(deviceId, [event], undefined, opts);
-      },
-      handleBinaryInput: (packet, opts) => {
-        if (opts?.signal?.aborted) return;
-        safeWsSend(packet, true);
-      },
-      handleControl: (message) => {
-        const serialized = JSON.stringify(message);
-        if (message.type === "set_stream_mode") {
-          latestStreamModeMessage = serialized;
-        }
-        safeWsSend(serialized);
-      },
-      requestKeyframe: () => {
-        safeWsSend(JSON.stringify({ type: "request_keyframe" }));
-      },
-      close: () => closeInternal(false),
-    };
-
-    const onAbort = () => {
-      if (initialOpened) return;
-      if (rejectInitial) {
-        const reject = rejectInitial;
-        resolveInitial = null;
-        rejectInitial = null;
-        reject(options?.signal?.reason ?? new DOMException("Aborted", "AbortError"));
-      }
-      void closeInternal(true, 1001, "aborted");
-    };
-    options?.signal?.addEventListener("abort", onAbort, { once: true });
-    this.activeSessions.set(session, sink);
-    connect();
-
-    try {
-      await initialOpenPromise;
-      options?.signal?.removeEventListener("abort", onAbort);
-      return session;
-    } catch (err) {
-      await closeInternal(false);
-      throw err;
-    }
+    return this.streamBridge.openStream(deviceId, sink, options);
   }
 
   async notifyHostResume(ev: HostResumeEvent): Promise<void> {
@@ -890,33 +534,12 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     }
   }
 
-  async stop(opts?: { closeSinks?: boolean; reconnectingMessage?: string }): Promise<void> {
-    const closeSinks = opts?.closeSinks ?? true;
-    const entries = [...this.activeSessions.entries()];
-    this.activeSessions.clear();
-    await Promise.allSettled(
-      entries.map(async ([session, sink]) => {
-        await session.close();
-        if (closeSinks) {
-          try {
-            sink.close(1000, "adapter stopped");
-          } catch {
-            // Ignore sink close errors during adapter shutdown.
-          }
-        } else if (opts?.reconnectingMessage) {
-          try {
-            sink.sendJson({
-              type: "error",
-              errorCode: "STREAM_RECONNECTING",
-              message: opts.reconnectingMessage,
-              recoverable: true,
-            });
-          } catch {
-            // Ignore sink errors while restarting spawn-provider.
-          }
-        }
-      }),
-    );
+  async stop(opts?: OspStreamStopOptions): Promise<void> {
+    await this.streamBridge.stop(opts);
     await this.agent.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop();
   }
 }

@@ -221,8 +221,13 @@ export function projectSkydiveRetrySummaryPayload(
   };
   if (parentTotal !== 0 || metrics.total <= 0) return base;
 
-  const retryStatus = nonEmpty(payload.retryStatus) ?? nonEmpty(payload.retryOutcome) ?? String(payload.status ?? "unknown");
-  const retryOutcome = nonEmpty(payload.retryOutcome) ?? retryStatus;
+  const explicitRetryOutcome = nonEmpty(payload.retryOutcome);
+  const retryStatus = nonEmpty(payload.retryStatus) ?? explicitRetryOutcome ?? String(payload.status ?? "unknown");
+  const retryOutcome = explicitRetryOutcome ?? retryStatus;
+  const retryInconclusiveCount =
+    typeof payload.retryInconclusiveCount === "number" && Number.isFinite(payload.retryInconclusiveCount)
+      ? payload.retryInconclusiveCount
+      : 0;
   const retryFailedStages = retryStagesArr
     .filter((raw) => {
       const st = asRec(raw);
@@ -231,7 +236,12 @@ export function projectSkydiveRetrySummaryPayload(
     .slice(0, 8);
   const promoted: Record<string, unknown> = {
     ...base,
-    ok: retryOutcome === "pass" || retryStatus === "passed",
+    ok:
+      retryInconclusiveCount > 0
+        ? false
+        : explicitRetryOutcome
+          ? explicitRetryOutcome === "pass"
+          : retryStatus === "passed",
     status: retryStatus,
     outcome: retryOutcome,
     verificationState: deriveRunVerificationState(retryOutcome, retryStagesArr, metrics.unverified),

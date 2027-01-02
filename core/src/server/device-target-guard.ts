@@ -115,15 +115,22 @@ export async function persistPromptImages(
 
 export type SessionDeviceKind = "browser" | "desktop" | "mobile" | "unknown";
 
+const BROWSER_PLATFORMS = new Set(["web", "browser", "chrome", "chromium", "firefox", "safari", "edge"]);
+const DESKTOP_PLATFORMS = new Set(["desktop", "macos", "darwin", "windows", "win32", "linux"]);
+const MOBILE_PLATFORMS = new Set(["android", "ios", "harmony", "harmonyos", "ohos", "mobile", "iphone", "ipad"]);
+const BROWSER_PLUGIN_TOKENS = new Set(["browser", "web", "chrome", "chromium", "cdp", "playwright", "firefox", "webkit", "edge"]);
+const DESKTOP_PLUGIN_TOKENS = new Set(["desktop", "vnc", "rdp", "macos", "windows", "linux"]);
+const MOBILE_PLUGIN_TOKENS = new Set(["mobile", "android", "ios", "harmony", "adb", "iphone", "ipad", "phone"]);
+
 export function classifySessionDeviceKind(platform: string | undefined, pluginId?: string): SessionDeviceKind {
   const norm = (platform ?? "").trim().toLowerCase();
-  if (norm === "web" || norm === "browser") return "browser";
-  if (norm === "desktop") return "desktop";
-  if (norm === "android" || norm === "ios" || norm === "harmony" || norm === "mobile") return "mobile";
-  const plug = (pluginId ?? "").trim().toLowerCase();
-  if (plug === "chrome-cdp") return "browser";
-  if (plug === "vnc-remote-desktop") return "desktop";
-  if (plug === "usb-android") return "mobile";
+  if (BROWSER_PLATFORMS.has(norm)) return "browser";
+  if (DESKTOP_PLATFORMS.has(norm)) return "desktop";
+  if (MOBILE_PLATFORMS.has(norm)) return "mobile";
+  const tokens = (pluginId ?? "").trim().toLowerCase().split(/[-_./:\s]+/).filter(Boolean);
+  if (tokens.some((token) => BROWSER_PLUGIN_TOKENS.has(token))) return "browser";
+  if (tokens.some((token) => DESKTOP_PLUGIN_TOKENS.has(token))) return "desktop";
+  if (tokens.some((token) => MOBILE_PLUGIN_TOKENS.has(token))) return "mobile";
   return "unknown";
 }
 

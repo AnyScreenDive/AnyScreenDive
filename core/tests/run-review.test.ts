@@ -550,3 +550,22 @@ test("GlobalSessionIndex preserves initial prompt title over ask_user reply foll
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("recordSkydiveReview spawns detached process group and registers pgid", { skip: process.platform === "win32" }, async () => {
+  const runsDir = await mkdtemp(path.join(os.tmpdir(), "asd-review-pgid-"));
+  try {
+    const runDir = path.join(runsDir, "run-pgid");
+    const shim = path.join(runsDir, "fake-py.sh");
+    await mkdir(runDir);
+    await writeFile(path.join(runDir, "summary.json"), JSON.stringify({ run_id: "run-pgid", outcome: "pass", stages: [] }));
+    await writeFile(shim, "#!/bin/sh\npgid=$(ps -o pgid= -p $$ | tr -d ' ')\nprintf '{\"ok\":true,\"pgid\":%s}\\n' \"$pgid\"\n", { mode: 0o755 });
+    const regs: Array<{ pid: number; pgid?: number }> = [];
+    const unreg: number[] = [];
+    const out = await recordSkydiveReview({
+      runsDir, pythonPath: shim, input: { runId: "run-pgid", verdict: "override_pass" },
+      childRegistry: { register: (e) => { regs.push(e); }, unregister: (pid) => { unreg.push(pid); } },
+    });
+    assert.ok(regs[0] && regs[0].pid > 1 && regs[0].pgid === regs[0].pid && out.pgid === regs[0].pid);
+    assert.deepEqual(unreg, [regs[0].pid]);
+  } finally { await rm(runsDir, { recursive: true, force: true }); }
+});

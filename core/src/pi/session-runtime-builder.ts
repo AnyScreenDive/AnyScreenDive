@@ -9,7 +9,7 @@ import type { LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { applyPiStreamRequestBounds, createSessionFetch } from "../llm/stream-fetch.ts";
 import { fileExists } from "../shared/utils.ts";
-import { createPiSummaryReserveRuntime, type PiSummaryReserveRuntime } from "../skydive/budget.ts";
+import { createPiSummaryReserveRuntime, type PiSummaryReserveRuntime } from "./summary-reserve-latch.ts";
 import {
   createBridgedOspPluginTools,
   createHostTools,
@@ -221,12 +221,14 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     }
   }
 
+  const hostToolsMode = opts.hostToolsMode ?? "full";
   const hostToolsCtx: HostToolsContext = {
     sessionId: opts.sessionId,
     get pluginId() { return deps.getCurrentBinding().pluginId; },
     get deviceId() { return deps.getCurrentBinding().deviceId; },
     get platform() { return deps.getCurrentBinding().platform; },
     get port() { return deps.getCurrentBinding().port; },
+    hostToolsMode,
     toolkits,
     appCatalog: opts.appCatalog,
     ...(opts.rebindDevice ? { rebindDevice: deps.rebindDevice } : {}),
@@ -302,7 +304,6 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     );
   };
 
-  const hostToolsMode = opts.hostToolsMode ?? "full";
   let bashTool: ReturnType<PiRuntime["createBashToolDefinition"]> | null = null;
   let safeReadTool: ReturnType<PiRuntime["createReadToolDefinition"]> | null = null;
   if (hostToolsMode === "full") {
