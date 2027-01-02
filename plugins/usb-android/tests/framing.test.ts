@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import sharp from "sharp";
 import {
   BINARY_INPUT,
   VIDEO_FRAME_HEADER,
@@ -30,6 +31,7 @@ import {
   reduceTouchContact,
   segmentAsciiTextInput,
 } from "../src/framing.ts";
+import { encodeRawScreencapToJpeg, parseRawScreencapHeader } from "../src/scrcpy-utils.ts";
 
 class BitWriter {
   private readonly bits: number[] = [];
@@ -338,4 +340,50 @@ test("ScrcpyDeviceMessageParser handles fragmented UTF-8 clipboard, ack sequence
 
   assert.throws(() => parser.append(new Uint8Array(200)), RangeError);
   assert.throws(() => parser.append(new Uint8Array([99, 0])), RangeError);
+});
+
+test("parseRawScreencapHeader and encodeRawScreencapToJpeg handle 12B/16B RGBA, bounds, and downscaling", async () => {
+  const makeRaw = (w: number, h: number, format: number, headerBytes: 12 | 16, extra = 0) => {
+    const out = new Uint8Array(extra + headerBytes + w * h * 4);
+    const view = new DataView(out.buffer, extra);
+    view.setUint32(0, w, true);
+    view.setUint32(4, h, true);
+    view.setUint32(8, format, true);
+    if (headerBytes === 16) view.setUint32(12, 1, true);
+    for (let i = extra + headerBytes; i < out.byteLength; i += 4) {
+      out[i] = 40;
+      out[i + 1] = 120;
+      out[i + 2] = 220;
+      out[i + 3] = 255;
+    }
+    return extra > 0 ? out.subarray(extra) : out;
+  };
+
+  assert.equal(parseRawScreencapHeader(new Uint8Array(0)), null);
+  assert.equal(parseRawScreencapHeader(new Uint8Array(11)), null);
+  assert.equal(parseRawScreencapHeader(makeRaw(8, 8, 2, 12)), null);
+  assert.equal(parseRawScreencapHeader(makeRaw(0, 8, 1, 12)), null);
+  assert.equal(parseRawScreencapHeader(makeRaw(8_193, 4, 1, 12)), null);
+  assert.equal(parseRawScreencapHeader(makeRaw(8, 8, 1, 12).subarray(0, 12 + 8 * 8 * 4 - 1)), null);
+
+  const raw12 = makeRaw(64, 32, 1, 12);
+  const hdr12 = parseRawScreencapHeader(raw12);
+  assert.deepEqual(hdr12, { width: 64, height: 32, format: 1, headerBytes: 12 });
+  const smallJpeg = await encodeRawScreencapToJpeg(raw12, hdr12!);
+  assert.equal(smallJpeg.width, 64);
+  assert.equal(smallJpeg.height, 32);
+  const smallBytes = Buffer.from(smallJpeg.dataBase64, "base64");
+  assert.deepEqual([...smallBytes.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+  assert.equal((await sharp(smallBytes).metadata()).format, "jpeg");
+
+  const raw16Offset = makeRaw(1600, 800, 1, 16, 7);
+  const hdr16 = parseRawScreencapHeader(raw16Offset);
+  assert.deepEqual(hdr16, { width: 1600, height: 800, format: 1, headerBytes: 16 });
+  const scaledJpeg = await encodeRawScreencapToJpeg(raw16Offset, hdr16!);
+  assert.equal(scaledJpeg.width, 1470);
+  assert.equal(scaledJpeg.height, 735);
+  const scaledMeta = await sharp(Buffer.from(scaledJpeg.dataBase64, "base64")).metadata();
+  assert.equal(scaledMeta.format, "jpeg");
+  assert.equal(scaledMeta.width, 1470);
+  assert.equal(scaledMeta.height, 735);
 });

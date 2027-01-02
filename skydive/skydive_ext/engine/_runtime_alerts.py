@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import threading
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -89,12 +92,33 @@ def supports_device_system_alert(device: Any) -> bool:
     return getattr(device, "_ios_alert_guard", None) is not None or getattr(device, "_harmony_alert_guard", None) is not None
 
 
+_ALERT_IMG_CACHE: OrderedDict[str, tuple[Image.Image, bytes]] = OrderedDict()
+_ALERT_IMG_LOCK = threading.Lock()
+_ALERT_IMG_MAX = 8
+
+
+def _decode_alert_image(jpg: bytes) -> tuple[Image.Image, bytes]:
+    digest = hashlib.blake2b(jpg, digest_size=12).hexdigest()
+    with _ALERT_IMG_LOCK:
+        if (hit := _ALERT_IMG_CACHE.get(digest)) is not None:
+            _ALERT_IMG_CACHE.move_to_end(digest)
+            return hit
+    with Image.open(io.BytesIO(jpg)) as opened:
+        rgb = opened.convert("RGB")
+    luma64 = rgb.convert("L").resize((64, 36), Image.Resampling.BILINEAR).tobytes()
+    val = (rgb, luma64)
+    with _ALERT_IMG_LOCK:
+        _ALERT_IMG_CACHE[digest] = val
+        _ALERT_IMG_CACHE.move_to_end(digest)
+        while len(_ALERT_IMG_CACHE) > _ALERT_IMG_MAX:
+            _ALERT_IMG_CACHE.popitem(last=False)
+    return val
+
+
 def luma_diff_64x36(prev_jpg: bytes, curr_jpg: bytes) -> bytes:
-    with Image.open(io.BytesIO(prev_jpg)) as a, Image.open(io.BytesIO(curr_jpg)) as b:
-        return ImageChops.difference(
-            a.convert("L").resize((64, 36), Image.Resampling.BILINEAR),
-            b.convert("L").resize((64, 36), Image.Resampling.BILINEAR),
-        ).tobytes()
+    _, la = _decode_alert_image(prev_jpg)
+    _, lb = _decode_alert_image(curr_jpg)
+    return bytes(abs(a - b) for a, b in zip(la, lb, strict=False))
 
 
 def local_patch_diff_ratio(
@@ -104,17 +128,17 @@ def local_patch_diff_ratio(
         return 0.0
     with contextlib.suppress(Exception):
         r, px, py = max(4, int(radius)), int(pt[0]), int(pt[1])
-        with Image.open(io.BytesIO(prev_jpg)) as ia, Image.open(io.BytesIO(curr_jpg)) as ib:
-            ra, rb = ia.convert("RGB"), ib.convert("RGB")
-            wa, ha = ra.size
-            if wa <= 0 or ha <= 0 or rb.size[0] <= 0 or rb.size[1] <= 0:
-                return 0.0
-            if rb.size != (wa, ha):
-                rb = rb.resize((wa, ha), Image.Resampling.BILINEAR)
-            box = (max(0, px - r), max(0, py - r), min(wa, px + r), min(ha, py + r))
-            if box[2] <= box[0] or box[3] <= box[1]:
-                return 0.0
-            raw = ImageChops.difference(ra.crop(box), rb.crop(box)).tobytes()
+        ra, _ = _decode_alert_image(prev_jpg)
+        rb, _ = _decode_alert_image(curr_jpg)
+        wa, ha = ra.size
+        if wa <= 0 or ha <= 0 or rb.size[0] <= 0 or rb.size[1] <= 0:
+            return 0.0
+        if rb.size != (wa, ha):
+            rb = rb.resize((wa, ha), Image.Resampling.BILINEAR)
+        box = (max(0, px - r), max(0, py - r), min(wa, px + r), min(ha, py + r))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return 0.0
+        raw = ImageChops.difference(ra.crop(box), rb.crop(box)).tobytes()
         if (total := len(raw) // 3) > 0:
             return sum(1 for i in range(0, total * 3, 3) if max(raw[i], raw[i + 1], raw[i + 2]) >= channel_threshold) / float(total)
     return 0.0
@@ -128,17 +152,17 @@ def horizontal_band_diff_ratio(
         return 0.0
     with contextlib.suppress(Exception):
         hh, py = max(8, int(half_height)), int(pt[1])
-        with Image.open(io.BytesIO(prev_jpg)) as ia, Image.open(io.BytesIO(curr_jpg)) as ib:
-            ra, rb = ia.convert("RGB"), ib.convert("RGB")
-            wa, ha = ra.size
-            if wa <= 0 or ha <= 0 or rb.size[0] <= 0 or rb.size[1] <= 0:
-                return 0.0
-            if rb.size != (wa, ha):
-                rb = rb.resize((wa, ha), Image.Resampling.BILINEAR)
-            box = (0, max(0, py - hh), wa, min(ha, py + hh))
-            if box[3] <= box[1]:
-                return 0.0
-            raw = ImageChops.difference(ra.crop(box), rb.crop(box)).tobytes()
+        ra, _ = _decode_alert_image(prev_jpg)
+        rb, _ = _decode_alert_image(curr_jpg)
+        wa, ha = ra.size
+        if wa <= 0 or ha <= 0 or rb.size[0] <= 0 or rb.size[1] <= 0:
+            return 0.0
+        if rb.size != (wa, ha):
+            rb = rb.resize((wa, ha), Image.Resampling.BILINEAR)
+        box = (0, max(0, py - hh), wa, min(ha, py + hh))
+        if box[3] <= box[1]:
+            return 0.0
+        raw = ImageChops.difference(ra.crop(box), rb.crop(box)).tobytes()
         if (total := len(raw) // 3) > 0:
             return sum(1 for i in range(0, total * 3, 3) if max(raw[i], raw[i + 1], raw[i + 2]) >= channel_threshold) / float(total)
     return 0.0
@@ -311,3 +335,96 @@ def format_app_tool_observation(summary: Any, data: Any = None, *, max_chars: in
     if len(preview) > room:
         preview = preview[: max(0, room - 1)].rstrip() + "…"
     return f"{head}{sep}{preview}"
+
+
+_OSC_W, _OSC_H = 64, 36
+_OSC_LEN = _OSC_W * _OSC_H
+VISUAL_OSCILLATION_ALERT = (
+    "[Visual Oscillation Alert] Screen alternated between 2 repeating states across recent actions "
+    "without net progress; try a different interaction strategy or escalate."
+)
+
+
+def _gray_thumb_64x36(frame_or_bytes: Any) -> bytes | None:
+    if frame_or_bytes is None:
+        return None
+    if not isinstance(frame_or_bytes, (bytes, bytearray, memoryview)):
+        with contextlib.suppress(Exception):
+            from skydive_ext.devices import settle as _settle
+
+            if callable(fn := getattr(_settle, "get_frame_gray_thumb", None)):
+                res = fn(frame_or_bytes)
+                buf = res[0] if isinstance(res, tuple) and res else res
+                if isinstance(buf, (bytes, bytearray)) and len(buf) == _OSC_LEN:
+                    return bytes(buf)
+        rgb = getattr(frame_or_bytes, "rgb", None)
+        w, h = int(getattr(frame_or_bytes, "width", 0) or 0), int(getattr(frame_or_bytes, "height", 0) or 0)
+        if rgb is not None and w > 0 and h > 0 and len(rgb) == w * h * 3:
+            with contextlib.suppress(Exception):
+                raw_rgb = rgb if isinstance(rgb, bytes) else bytes(rgb)
+                return Image.frombytes("RGB", (w, h), raw_rgb).convert("L").resize((_OSC_W, _OSC_H), Image.Resampling.BILINEAR).tobytes()
+        raw_jpg = getattr(frame_or_bytes, "jpeg_bytes", None)
+    else:
+        raw_jpg = bytes(frame_or_bytes)
+    if not raw_jpg:
+        return None
+    with contextlib.suppress(Exception), Image.open(io.BytesIO(raw_jpg)) as im:
+        return im.convert("L").resize((_OSC_W, _OSC_H), Image.Resampling.BILINEAR).tobytes()
+    return None
+
+
+def _thumb_diff_ratio(a: bytes, b: bytes, *, pixel_delta: int = 15) -> float:
+    if len(a) != len(b) or not a:
+        return 1.0
+    hist = ImageChops.difference(
+        Image.frombytes("L", (_OSC_W, _OSC_H), a),
+        Image.frombytes("L", (_OSC_W, _OSC_H), b),
+    ).histogram()
+    return sum(hist[pixel_delta:]) / float(len(a))
+
+
+class VisualOscillationDetector:
+    """Detect 2-period (``A -> B -> A -> B``) screen alternation per stage without OCR or keyword rules."""
+
+    def __init__(
+        self,
+        *,
+        maxlen: int = 6,
+        same_threshold: float = 0.025,
+        diff_threshold: float = 0.04,
+        pixel_delta: int = 15,
+        cooldown_steps: int = 8,
+    ) -> None:
+        self._history: deque[bytes] = deque(maxlen=max(4, int(maxlen)))
+        self.same_threshold = float(same_threshold)
+        self.diff_threshold = float(diff_threshold)
+        self.pixel_delta = max(1, int(pixel_delta))
+        self.cooldown_steps = max(1, int(cooldown_steps))
+        self._step_count = 0
+        self._last_alert_step: int | None = None
+
+    def reset(self) -> None:
+        self._history.clear()
+        self._step_count = 0
+        self._last_alert_step = None
+
+    def observe(self, frame_or_bytes: Any) -> str | None:
+        thumb = _gray_thumb_64x36(frame_or_bytes)
+        if thumb is None:
+            return None
+        self._history.append(thumb)
+        self._step_count += 1
+        if len(self._history) < 4:
+            return None
+        if self._last_alert_step is not None and (self._step_count - self._last_alert_step) < self.cooldown_steps:
+            return None
+        f_t3, f_t2, f_t1, f_t = self._history[-4], self._history[-3], self._history[-2], self._history[-1]
+        if (
+            _thumb_diff_ratio(f_t, f_t2, pixel_delta=self.pixel_delta) <= self.same_threshold
+            and _thumb_diff_ratio(f_t1, f_t3, pixel_delta=self.pixel_delta) <= self.same_threshold
+            and _thumb_diff_ratio(f_t, f_t1, pixel_delta=self.pixel_delta) >= self.diff_threshold
+            and _thumb_diff_ratio(f_t2, f_t3, pixel_delta=self.pixel_delta) >= self.diff_threshold
+        ):
+            self._last_alert_step = self._step_count
+            return VISUAL_OSCILLATION_ALERT
+        return None

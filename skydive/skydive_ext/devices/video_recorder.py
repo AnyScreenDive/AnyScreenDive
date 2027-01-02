@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import logging
+import os
 import shutil
 import subprocess
 import threading
@@ -22,14 +23,18 @@ _log = logging.getLogger(__name__)
 DEFAULT_VIDEO_PRESET = "fast"
 DEFAULT_VIDEO_CRF = 26
 DEFAULT_VIDEO_MAX_WIDTH = 864
+DEFAULT_VIDEO_GOP = 24
+DEFAULT_FRAG_MOVFLAGS = "+frag_keyframe+empty_moov+default_base_moof"
+FASTSTART_REMUX_TIMEOUT_S = 1.5
 
 
 def stop_subprocess(
     proc: subprocess.Popen[bytes] | None,
     stderr_info: tuple[threading.Thread | None, float] = (None, 0.8),
     *,
-    timeout_s: float = 2.5,
-) -> None:
+    timeout_s: float = 4.5,
+) -> int | None:
+    rc: int | None = None
     if proc is not None:
         if proc.stdin is not None:
             with contextlib.suppress(Exception):
@@ -37,7 +42,7 @@ def stop_subprocess(
             with contextlib.suppress(Exception):
                 proc.stdin.close()
         try:
-            proc.wait(timeout=max(0.5, min(2.5, timeout_s)))
+            proc.wait(timeout=max(0.5, min(4.5, timeout_s)))
         except subprocess.TimeoutExpired:
             with contextlib.suppress(Exception):
                 proc.terminate()
@@ -47,12 +52,14 @@ def stop_subprocess(
                 with contextlib.suppress(Exception):
                     proc.kill()
                     proc.wait(timeout=0.3)
+        rc = proc.returncode
         if proc.stderr is not None:
             with contextlib.suppress(Exception):
                 proc.stderr.close()
     st, join_t = stderr_info
     if st is not None:
         st.join(timeout=min(0.8, max(0.1, join_t)))
+    return rc
 
 
 def _drain_stderr_pipe(proc: subprocess.Popen[bytes], on_error: Callable[[str], None]) -> None:
@@ -87,21 +94,28 @@ def build_compact_video_args(
     crf: int = DEFAULT_VIDEO_CRF,
     max_width: int = DEFAULT_VIDEO_MAX_WIDTH,
     tune: str | None = None,
+    fragmented: bool = True,
+    gop_size: int | None = None,
 ) -> list[str]:
     vf = (
         f"scale=trunc(min({int(max_width)}\\,iw)/2)*2:-2:flags=lanczos"
         if max_width > 0
         else "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=lanczos"
     )
-    extra = ["-tune", tune.strip()] if (tune and tune.strip()) else []
+    clean_tune = tune.strip() if tune else ""
+    extra = ["-tune", clean_tune] if clean_tune else (["-tune", "zerolatency"] if fragmented else [])
+    eff_gop = gop_size if (gop_size is not None and gop_size > 0) else (DEFAULT_VIDEO_GOP if fragmented else None)
+    gop_args = ["-g", str(int(eff_gop))] if eff_gop is not None else []
+    movflags = DEFAULT_FRAG_MOVFLAGS if fragmented else "+faststart"
     return [
         "-vf", vf,
         "-c:v", "libx264",
         "-preset", preset,
         *extra,
+        *gop_args,
         "-crf", str(crf),
         "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
+        "-movflags", movflags,
     ]
 
 
@@ -174,13 +188,26 @@ class _BasePipeVideoRecorder:
             self._thread.start()
             return True
 
-    def _spawn_pipe(self, input_args: list[str]) -> subprocess.Popen[bytes]:
+    def _spawn_pipe(self, input_args: list[str]) -> subprocess.Popen[bytes] | None:
         args = [
             self.ffmpeg_bin, "-y", "-loglevel", "error", *input_args, "-i", "pipe:0",
-            *build_compact_video_args(preset=self.preset, crf=self.crf, max_width=self.max_width, tune=self.tune),
+            *build_compact_video_args(
+                preset=self.preset,
+                crf=self.crf,
+                max_width=self.max_width,
+                tune=self.tune,
+                fragmented=True,
+                gop_size=max(1, self.fps),
+            ),
             self.output_path,
         ]
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError as exc:
+            self.last_error = f"failed to start {self.ffmpeg_bin}: {exc}"
+            _log.warning("Failed to start video recorder %s: %s", self.ffmpeg_bin, exc)
+            self._stop_event.set()
+            return None
         st = threading.Thread(
             target=_drain_stderr_pipe,
             args=(proc, lambda m: setattr(self, "last_error", m)),
@@ -196,14 +223,20 @@ class _BasePipeVideoRecorder:
         raise NotImplementedError
 
     def _write_current_payload(self) -> bool:
-        if (proc := self._proc) is None or proc.stdin is None or self._payload is None or proc.poll() is not None:
+        if (proc := self._proc) is None or proc.stdin is None or self._payload is None:
+            return False
+        if (rc := proc.poll()) is not None:
+            if not self.last_error:
+                self.last_error = f"ffmpeg exited with code {rc}"
             return False
         try:
             proc.stdin.write(self._payload)
             self._stream_start_mono = self._stream_start_mono or time.monotonic()
             self.frames_written += 1
             return True
-        except (BrokenPipeError, OSError, ValueError):
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            if not self.last_error:
+                self.last_error = f"video pipe write failed: {exc}"
             return False
 
     def _notify_observer(self, frame: DeviceFrame | None) -> None:
@@ -241,16 +274,51 @@ class _BasePipeVideoRecorder:
                 break
             self._stop_event.wait(sleep_s)
 
-    def stop(self, timeout_s: float = 2.5) -> str | None:
+    def _remux_faststart(self, out: Path) -> None:
+        from skydive_ext.report.media import probe_video_duration_ms
+
+        tmp = out.with_name(f".{out.stem}.faststart.{os.getpid()}.mp4")
+        try:
+            res = subprocess.run(
+                [
+                    self.ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(out),
+                    "-c", "copy", "-movflags", "+faststart", str(tmp),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=FASTSTART_REMUX_TIMEOUT_S,
+                check=False,
+            )
+            if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                dur = probe_video_duration_ms(tmp)
+                if dur is not None and dur > 0:
+                    os.replace(tmp, out)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log.debug("Skipping faststart remux for %s: %s", out, exc)
+        finally:
+            if tmp.exists():
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+
+    def stop(self, timeout_s: float = 4.5) -> str | None:
         self._stop_event.set()
         if (thread := self._thread) is not None:
             self._thread = None
             thread.join(timeout=min(0.8, timeout_s))
         with self._lock:
             proc, self._proc, st, self._stderr_thread = self._proc, None, self._stderr_thread, None
-        stop_subprocess(proc, (st, min(0.8, max(0.1, timeout_s))), timeout_s=timeout_s)
+        rc = stop_subprocess(proc, (st, min(0.8, max(0.1, timeout_s))), timeout_s=timeout_s)
+        if rc not in (None, 0):
+            if self.last_error:
+                if f"code {rc}" not in self.last_error:
+                    self.last_error = f"ffmpeg exited with code {rc}: {self.last_error}"
+            else:
+                self.last_error = f"ffmpeg exited with code {rc}"
         out = Path(self.output_path)
-        return self.output_path if (self.frames_written > 0 and out.is_file() and out.stat().st_size > 0) else None
+        valid = self.frames_written > 0 and out.is_file() and out.stat().st_size > 0
+        if valid and rc == 0:
+            self._remux_faststart(out)
+        return self.output_path if (valid and out.is_file() and out.stat().st_size > 0) else None
 
 
 def _frame_dedup_key(frame: DeviceFrame, payload: bytes) -> tuple[int, bytes]:
@@ -300,7 +368,8 @@ class StreamVideoRecorder(_BasePipeVideoRecorder):
         rgb, sw, sh = extracted
         if self._proc is None:
             ow, oh = self._target_dims(sw, sh)
-            self._spawn_pipe(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{ow}x{oh}", "-r", str(self.fps)])
+            if self._spawn_pipe(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{ow}x{oh}", "-r", str(self.fps)]) is None:
+                return
             with self._lock:
                 self._out_size = (ow, oh)
         if self._out_size is not None:
@@ -331,5 +400,5 @@ class MjpegPipeVideoRecorder(_BasePipeVideoRecorder):
                 return
             self._payload = frame.jpeg_bytes
             self._last_key = key
-            if self._proc is None:
-                self._spawn_pipe(["-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(self.fps)])
+            if self._proc is None and self._spawn_pipe(["-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(self.fps)]) is None:
+                return

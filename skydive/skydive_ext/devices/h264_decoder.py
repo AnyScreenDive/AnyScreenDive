@@ -138,6 +138,15 @@ def compute_patch_aligned_stream_size(
     return (max(2, tw & ~1), max(2, th & ~1))
 
 
+def compute_decoder_stream_size(native_w: int, native_h: int, *, max_edge: int = 1470) -> tuple[int, int]:
+    """Scale oversized H.264 streams down to patch-aligned bounds without upscaling smaller streams."""
+    if native_w <= 0 or native_h <= 0:
+        return (672, 1470)
+    if max_edge > 0 and max(native_w, native_h) > max_edge:
+        return compute_patch_aligned_stream_size(native_w, native_h, max_edge=max_edge)
+    return (max(2, int(native_w) & ~1), max(2, int(native_h) & ~1))
+
+
 def parse_jpeg_dimensions(jpeg_bytes: bytes) -> tuple[int, int] | None:
     """Return ``(width, height)`` for JPEG (or any Pillow-supported image buffer) without pixel decode."""
     if not jpeg_bytes:
@@ -165,12 +174,45 @@ def encode_rgb_to_jpeg(
     return buf.getvalue(), ow, oh
 
 
+def _jpeg_cache_get(key: tuple[Any, ...]) -> tuple[bytes | None, bytes, int, int] | None:
+    with _JPEG_LOCK:
+        cached = _JPEG_CACHE.get(key)
+        if cached is not None:
+            _JPEG_CACHE.move_to_end(key)
+        return cached
+
+
+def _jpeg_cache_put(key: tuple[Any, ...], pin: bytes | None, jpg: bytes, ow: int, oh: int) -> None:
+    with _JPEG_LOCK:
+        _JPEG_CACHE[key] = (pin, jpg, ow, oh)
+        _JPEG_CACHE.move_to_end(key)
+        while len(_JPEG_CACHE) > 16:
+            _JPEG_CACHE.popitem(last=False)
+
+
 def ensure_jpeg_frame(frame: ScreenFrame, *, max_edge: int = 1470, quality: int = 65) -> ScreenFrame:
     if frame.jpeg_bytes:
         raw_bytes = frame.jpeg_bytes
-        is_jpeg = raw_bytes[:2] == b"\xff\xd8" and str(getattr(frame, "mime_type", "image/jpeg") or "image/jpeg").lower() in ("image/jpeg", "image/jpg")
+        mime_l = str(getattr(frame, "mime_type", "image/jpeg") or "image/jpeg").lower()
+        is_jpeg = raw_bytes[:2] == b"\xff\xd8" and mime_l in ("image/jpeg", "image/jpg")
         act = parse_jpeg_dimensions(raw_bytes) if is_jpeg else None
         if not is_jpeg or (act is not None and max_edge > 0 and max(act) > max_edge):
+            key: tuple[Any, ...] = (
+                "j",
+                hashlib.blake2b(raw_bytes, digest_size=8).hexdigest(),
+                len(raw_bytes),
+                mime_l,
+                int(max_edge),
+                int(quality),
+            )
+            if (cached := _jpeg_cache_get(key)) is not None:
+                _, jpg, ow, oh = cached
+                extra = (
+                    {"rgb": frame.rgb if (isinstance(frame, DeviceFrame) and frame.rgb is not None and len(frame.rgb) == ow * oh * 3) else None, "meta": dict(frame.meta)}
+                    if isinstance(frame, DeviceFrame)
+                    else {}
+                )
+                return dataclasses.replace(frame, jpeg_bytes=jpg, width=ow, height=oh, mime_type="image/jpeg", **extra)
             with contextlib.suppress(Exception), Image.open(io.BytesIO(raw_bytes)) as opened:
                 img = opened.convert("RGB")
                 ow, oh = img.size
@@ -180,12 +222,14 @@ def ensure_jpeg_frame(frame: ScreenFrame, *, max_edge: int = 1470, quality: int 
                     img = img.resize((ow, oh), Image.Resampling.BILINEAR)
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=max(20, min(95, int(quality))))
+                jpg = buf.getvalue()
+                _jpeg_cache_put(key, None, jpg, ow, oh)
                 extra = (
                     {"rgb": frame.rgb if (isinstance(frame, DeviceFrame) and frame.rgb is not None and len(frame.rgb) == ow * oh * 3) else None, "meta": dict(frame.meta)}
                     if isinstance(frame, DeviceFrame)
                     else {}
                 )
-                return dataclasses.replace(frame, jpeg_bytes=buf.getvalue(), width=ow, height=oh, mime_type="image/jpeg", **extra)
+                return dataclasses.replace(frame, jpeg_bytes=jpg, width=ow, height=oh, mime_type="image/jpeg", **extra)
         if act is not None and act != (int(frame.width), int(frame.height)):
             jw, jh = act
             ok_rgb = isinstance(frame, DeviceFrame) and frame.rgb is not None and len(frame.rgb) == jw * jh * 3
@@ -197,20 +241,14 @@ def ensure_jpeg_frame(frame: ScreenFrame, *, max_edge: int = 1470, quality: int 
         return frame
     fh = str(getattr(frame, "frame_hash", "") or "")
     dq = (int(frame.width), int(frame.height), int(max_edge), int(quality))
-    key: tuple[Any, ...] = ("h", fh, *dq) if fh else ("id", id(rgb), len(rgb), *dq)
+    key = ("h", fh, *dq) if fh else ("id", id(rgb), len(rgb), *dq)
     pin = None if fh else (rgb if isinstance(rgb, bytes) else None)
-    with _JPEG_LOCK:
-        if (cached := _JPEG_CACHE.get(key)) is not None:
-            _JPEG_CACHE.move_to_end(key)
+    cached = _jpeg_cache_get(key)
     if cached is not None and (pin is None or cached[0] is pin):
         _, jpg, ow, oh = cached
     else:
         jpg, ow, oh = encode_rgb_to_jpeg(bytes(rgb), int(frame.width), int(frame.height), max_edge=max_edge, quality=quality)
-        with _JPEG_LOCK:
-            _JPEG_CACHE[key] = (pin, jpg, ow, oh)
-            _JPEG_CACHE.move_to_end(key)
-            while len(_JPEG_CACHE) > 16:
-                _JPEG_CACHE.popitem(last=False)
+        _jpeg_cache_put(key, pin, jpg, ow, oh)
     extra = (
         {"rgb": frame.rgb if (ow, oh) == (frame.width, frame.height) else None, "meta": dict(frame.meta)}
         if isinstance(frame, DeviceFrame)
@@ -335,6 +373,14 @@ class H264StreamDecoder:
         self._last_config = b""
         self.last_error = ""
 
+    @property
+    def width(self) -> int:
+        return self.out_w
+
+    @property
+    def height(self) -> int:
+        return self.out_h
+
     def build_ffmpeg_args(self) -> list[str]:
         if (uses_fps := _FFMPEG_FPS_CACHE.get(self.ffmpeg_bin)) is None:
             uses_fps = True
@@ -352,7 +398,7 @@ class H264StreamDecoder:
         return [
             self.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-threads", "1",
             "-probesize", str(PROBE_SIZE_BYTES), "-analyzeduration", "0", "-f", "h264", "-i", "pipe:0",
-            "-vf", f"scale={self.out_w}:{self.out_h}:flags=bilinear",
+            "-vf", f"scale={self.out_w}:{self.out_h}:flags=fast_bilinear",
             "-fps_mode" if uses_fps else "-vsync", "passthrough",
             "-pix_fmt", "rgb24", "-flush_packets", "1", "-f", "rawvideo", "pipe:1",
         ]
@@ -446,10 +492,13 @@ class H264StreamDecoder:
             raise ValueError(f"Decoder dimensions must be positive (got {w}x{h})")
         with self._lock:
             was_running = self._proc is not None and self._proc.poll() is None
+            same_dims = (self.out_w, self.out_h) == (w, h)
             self.out_w, self.out_h = w, h
-            self._primed = False
             if config_annexb is not None:
                 self._last_config = bytes(config_annexb)
+            if same_dims and was_running and config_annexb is None:
+                return True
+            self._primed = False
         if restart and was_running:
             return self.start()
         return True

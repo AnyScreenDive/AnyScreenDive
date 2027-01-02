@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 import math
+import shutil
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -40,6 +42,7 @@ DEFAULT_BURST_MAX_FRAMES = 6
 DEFAULT_BURST_MIN_INTERVAL_MS = 200.0
 DEFAULT_BURST_LUMA_DELTA_THRESHOLD = 2.0
 DEFAULT_BURST_BLOCK_DELTA_THRESHOLD = 8.0
+_log = logging.getLogger(__name__)
 _PEAK_PREFIXES = ("stream_peak", "startup_peak")
 _INTERACT_VERBS = frozenset({"click", "double_click", "long_press", "type", "clear_text", "press"})
 
@@ -471,6 +474,7 @@ class StartupCaptureHandle:
     recorder: Any | None = None
     poll_task: asyncio.Task[None] | None = None
     stop_poll: asyncio.Event | None = None
+    recording_error: str | None = None
     _stopped: bool = False
     _result_path: str | None = None
 
@@ -512,18 +516,28 @@ class StartupCaptureHandle:
 async def begin_startup_capture(device: DeviceBackend, *, out_mp4: str | None = None, max_peaks: int = 8) -> StartupCaptureHandle:
     from skydive_ext.devices.video_recorder import MjpegPipeVideoRecorder, StreamVideoRecorder
 
-    rec_path, rec_started_ms, dev_started = None, None, False
+    rec_path, rec_started_ms, rec_error, dev_started = None, None, None, False
+    rec_errors: list[str] = []
     recorder: Any | None = None
     poll_task: asyncio.Task[None] | None = None
     stop_poll: asyncio.Event | None = None
     if out_mp4:
         Path(out_mp4).parent.mkdir(parents=True, exist_ok=True)
         if hasattr(device, "start_recording"):
-            with contextlib.suppress(Exception):
+            try:
                 if await device.start_recording(out_mp4):  # type: ignore[attr-defined]
                     dev_started, rec_path, rec_started_ms = True, "recording.mp4", int(time.time() * 1000)
+                else:
+                    detail = str(getattr(device, "last_recording_error", "") or "").strip()
+                    msg = f"device.start_recording: {detail or 'returned False'}"
+                    rec_errors.append(msg)
+                    _log.warning("Device recording failed for %s: %s", out_mp4, msg)
+            except Exception as exc:
+                msg = f"device.start_recording: {type(exc).__name__}: {exc}"
+                rec_errors.append(msg)
+                _log.warning("Device recording raised for %s: %s", out_mp4, msg)
         if not dev_started:
-            with contextlib.suppress(Exception):
+            try:
                 codecs = {str(c).lower() for c in (getattr(getattr(device, "capabilities", None), "codecs", ()) or ())}
                 is_jpeg_only = bool(getattr(device, "uses_dirty_rect", False)) or (
                     bool(codecs) and "h264" not in codecs and bool(codecs & {"jpeg", "mjpeg", "dirty-rect"})
@@ -532,6 +546,20 @@ async def begin_startup_capture(device: DeviceBackend, *, out_mp4: str | None = 
                 stream_rec = rec_cls(device.get_latest_frame, out_mp4, fps=12)
                 if stream_rec.start():
                     recorder, rec_path, rec_started_ms = stream_rec, "recording.mp4", int(time.time() * 1000)
+                else:
+                    detail = str(getattr(stream_rec, "last_error", "") or "").strip()
+                    if not detail and shutil.which("ffmpeg") is None:
+                        detail = "ffmpeg not found on PATH"
+                    msg = f"{rec_cls.__name__}: {detail or 'start() returned False'}"
+                    rec_errors.append(msg)
+                    _log.warning("Video recorder failed for %s: %s", out_mp4, msg)
+            except Exception as exc:
+                msg = f"stream recorder: {type(exc).__name__}: {exc}"
+                rec_errors.append(msg)
+                _log.warning("Video recorder raised for %s: %s", out_mp4, msg)
+        if rec_path is None:
+            rec_error = "; ".join(rec_errors) or "recording failed to start"
+            _log.warning("Video recording unavailable for %s: %s", out_mp4, rec_error)
         if (dev_started or recorder is not None) and bool(getattr(device, "uses_dirty_rect", False)) and not bool(getattr(device, "has_screenshot_poll", False)):
             stop_poll = asyncio.Event()
 
@@ -559,4 +587,5 @@ async def begin_startup_capture(device: DeviceBackend, *, out_mp4: str | None = 
     return StartupCaptureHandle(
         device, monitor, rec_path, rec_started_ms, dev_started,
         recorder=recorder, poll_task=poll_task, stop_poll=stop_poll,
+        recording_error=rec_error,
     )

@@ -52,6 +52,7 @@ const PLUGIN_ID = parsePluginId("usb-android");
 const PLUGIN_VERSION = "1.0.0";
 const STOP_DEADLINE_MS = 2_500;
 const OPEN_STREAM_TIMEOUT_MS = 5_000;
+export const IDLE_SESSION_KEEPALIVE_MS = 45_000;
 const ANDROID_INPUT_CAPS = ["touch", "scroll", "keyboard", "clipboard", "system_keys"] as const;
 
 interface ActiveLease {
@@ -219,6 +220,7 @@ export async function createPlugin(
   const store = new WirelessInstanceStore(ctx.dataDir);
   const leases = new Map<string, ActiveLease>();
   const sessions = new Map<string, ScrcpyDeviceSession>();
+  const idleDisposeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const manifest: OspManifest = {
     ospVersion: OSP_VERSION,
     pluginId: PLUGIN_ID,
@@ -249,6 +251,18 @@ export async function createPlugin(
     if (!stopped) ctx.logger.warn(`scrcpy-server pre-warm skipped: ${toErrorMessage(err)}`);
   });
 
+  const isLeased = (serial: string): boolean => {
+    const activeLease = leases.get(serial);
+    return activeLease !== undefined && activeLease.expiresAtMs > Date.now();
+  };
+
+  const cancelIdleDispose = (serial: string): void => {
+    const timer = idleDisposeTimers.get(serial);
+    if (!timer) return;
+    clearTimeout(timer);
+    idleDisposeTimers.delete(serial);
+  };
+
   const getOrCreateSession = (serial: string): ScrcpyDeviceSession => {
     let session = sessions.get(serial);
     if (!session) {
@@ -258,16 +272,39 @@ export async function createPlugin(
         logger: ctx.logger,
         scrcpyServerPath: options.scrcpyServerPath,
       });
+      const created = session;
+      created.onDisconnect(() => {
+        if (sessions.get(serial) === created && created.subscriberCount === 0) {
+          cancelIdleDispose(serial);
+        }
+      });
       sessions.set(serial, session);
     }
     return session;
   };
 
   const disposeSession = async (serial: string): Promise<void> => {
+    cancelIdleDispose(serial);
     const session = sessions.get(serial);
     if (!session) return;
     sessions.delete(serial);
     await session.stop();
+  };
+
+  const scheduleIdleDispose = (serial: string): void => {
+    cancelIdleDispose(serial);
+    if (stopped) return;
+    const timer = setTimeout(() => {
+      idleDisposeTimers.delete(serial);
+      if (stopped) return;
+      const session = sessions.get(serial);
+      if (!session) return;
+      if (session.subscriberCount === 0 && !isLeased(serial)) {
+        void disposeSession(serial);
+      }
+    }, IDLE_SESSION_KEEPALIVE_MS);
+    timer.unref?.();
+    idleDisposeTimers.set(serial, timer);
   };
 
   const handleResume = async (ev: HostResumeEvent): Promise<void> => {
@@ -358,6 +395,7 @@ export async function createPlugin(
     },
 
     async lease(deviceId: DeviceId, req: DeviceLeaseRequest): Promise<DeviceLeaseResponse> {
+      cancelIdleDispose(deviceId);
       const ttlSeconds = req.ttlSeconds ?? OSP_TIMEOUTS_MS.DEFAULT_LEASE_TTL_SECONDS;
       const nowMs = Date.now();
       const expiresAtMs = nowMs + ttlSeconds * 1000;
@@ -373,9 +411,14 @@ export async function createPlugin(
 
     async releaseLease(deviceId: DeviceId): Promise<void> {
       leases.delete(deviceId);
+      const session = sessions.get(deviceId);
+      if (session && session.subscriberCount === 0) {
+        scheduleIdleDispose(deviceId);
+      }
     },
 
     async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
+      cancelIdleDispose(deviceId);
       const session = getOrCreateSession(deviceId);
       const shot = await session.captureScreenshot(options?.signal);
       return {
@@ -402,6 +445,7 @@ export async function createPlugin(
           message: `Device ${deviceId} does not support resize`,
         });
       }
+      cancelIdleDispose(deviceId);
       const session = getOrCreateSession(deviceId);
       if (expectedGeneration !== undefined && expectedGeneration >= 1 && session.generation !== expectedGeneration) {
         throw new OspPluginError({
@@ -429,6 +473,7 @@ export async function createPlugin(
       req: ToolCallRequest,
       options?: OspCallOptions,
     ): Promise<ToolCallResponse> {
+      cancelIdleDispose(deviceId);
       const effGen = req.expectedGeneration ?? req.generation;
       const session = sessions.get(deviceId);
       if (session && effGen !== undefined && effGen >= 1 && session.generation !== effGen) {
@@ -456,6 +501,7 @@ export async function createPlugin(
         throw toAbortError(options.signal.reason);
       }
 
+      cancelIdleDispose(deviceId);
       const session = getOrCreateSession(deviceId);
       let closed = false;
       const startupController = new AbortController();
@@ -491,6 +537,7 @@ export async function createPlugin(
         if (closed) return;
         closed = true;
         cleanupListeners();
+        if (session.subscriberCount === 0) cancelIdleDispose(deviceId);
         sendErrorAndClose(
           reason,
           meta?.errorCode ?? CORE_ERROR_CODES.INTERNAL_ERROR,
@@ -505,7 +552,7 @@ export async function createPlugin(
           for (const pkt of syncPackets) sink.sendBinary(pkt.rawPacket);
           sink.sendJson({ type: "generation", generation: session.generation });
         }
-        if (session.needsKeyframeForSync) {
+        if (session.hasDeltaSinceKeyframe) {
           session.requestKeyframe();
         }
       } else {
@@ -581,10 +628,8 @@ export async function createPlugin(
           if (closed) return;
           closed = true;
           cleanupListeners();
-          const activeLease = leases.get(deviceId);
-          const stillLeased = activeLease !== undefined && activeLease.expiresAtMs > Date.now();
-          if (session.subscriberCount === 0 && !stillLeased) {
-            await disposeSession(deviceId);
+          if (session.subscriberCount === 0 && !isLeased(deviceId)) {
+            scheduleIdleDispose(deviceId);
           }
         },
       };
@@ -596,6 +641,8 @@ export async function createPlugin(
       prewarmAbort.abort();
       stopPromise = (async () => {
         unsubscribeResume?.();
+        for (const timer of idleDisposeTimers.values()) clearTimeout(timer);
+        idleDisposeTimers.clear();
         const activeSessions = [...sessions.values()];
         sessions.clear();
         leases.clear();

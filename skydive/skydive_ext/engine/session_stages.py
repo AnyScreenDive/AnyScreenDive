@@ -140,7 +140,12 @@ class SessionStageMixin:
             lines.append("Executed setup_tools:")
             for it in self.executed_setup_tools:
                 if it.get("ok"):
-                    st = "OK (skipped by caller)" if it.get("skipped_by_caller") else "OK"
+                    if it.get("skipped_already_at_url"):
+                        st = "OK (skipped, already at URL)"
+                    elif it.get("skipped_by_caller"):
+                        st = "OK (skipped by caller)"
+                    else:
+                        st = "OK"
                 else:
                     st = f"ERR({it.get('error') or it.get('summary') or 'failed'})"
                 lines.append(f"- {it.get('tool')}({it.get('args')}) -> {st}")
@@ -393,6 +398,12 @@ class SessionStageMixin:
                 declared_specs = {
                     s: sp for sp in self.active_tk.list_tools() if (s := str(getattr(sp, "name", "")).strip().lower())
                 }
+        url_tool_target = (
+            _url_tools.resolve_target_url_tool_spec(declared_specs.values())
+            if declared_specs is not None else None
+        )
+        url_tool_norm = _url_tools.normalize_tool_name(url_tool_target[0]) if url_tool_target else ""
+        url_arg_name = url_tool_target[1] if url_tool_target else "url"
         for st_tool in tools:
             if not (tname := str(st_tool.get("tool") or "").strip()):
                 continue
@@ -401,9 +412,39 @@ class SessionStageMixin:
                 msg = "skipped (completed by caller)" if tkey in skip_set else f"skipped (not exposed by toolkit: {tname})"
                 self.executed_setup_tools.append({"tool": tname, "args": {}, "ok": True, "skipped_by_caller": True, "summary": msg})
                 continue
-            targs = _enrich_tool_args(tname, dict(st_tool.get("args") or {}), self.plan, toolkit=self.active_tk)
+            raw_args = dict(st_tool.get("args") or {})
+            targs = _enrich_tool_args(tname, raw_args, self.plan, toolkit=self.active_tk)
             if isinstance(raw_u := targs.get("url"), str) and raw_u in self.plan.meta.urls:
                 targs["url"] = self.plan.meta.urls[raw_u]
+            if url_arg_name != "url" and isinstance(raw_ua := targs.get(url_arg_name), str) and raw_ua in self.plan.meta.urls:
+                targs[url_arg_name] = self.plan.meta.urls[raw_ua]
+            is_url_nav = tkey in _url_tools.URL_TOOL_ALIASES or (
+                bool(url_tool_norm) and _url_tools.normalize_tool_name(tname) == url_tool_norm
+            )
+            if is_url_nav and not (raw_args.get("reload") or targs.get("reload")):
+                target_url = str(targs.get(url_arg_name) or targs.get("url") or "").strip()
+                dev = getattr(self, "device", None) or getattr(self.executor, "device", None)
+                cur_url = str(getattr(dev, "current_url", "") or "").strip() if dev is not None else ""
+                if not cur_url and dev is not None and callable(get_fr := getattr(dev, "get_latest_frame", None)):
+                    latest_fr = get_fr()
+                    fmeta = getattr(latest_fr, "meta", None) if latest_fr is not None else None
+                    if isinstance(fmeta, Mapping):
+                        cur_url = str(fmeta.get("currentUrl") or fmeta.get("current_url") or "").strip()
+                norm_target = _url_tools.normalize_url_for_compare(target_url)
+                norm_cur = _url_tools.normalize_url_for_compare(cur_url)
+                if norm_target and norm_cur and norm_target == norm_cur:
+                    msg = f"skipped (already at {mask_secrets(target_url)})"
+                    skip_tr = ToolResult(
+                        ok=True, summary=msg,
+                        data={"url": target_url, "currentUrl": cur_url, "skipped_already_at_url": True},
+                    )
+                    tk_id = str(getattr(self.active_tk, "app_id", "") or "setup")
+                    self._on_tool_event(toolkit=tk_id, tool_name=tname, args=targs, result=skip_tr, elapsed_ms=0.0)
+                    self.executed_setup_tools.append({
+                        "tool": tname, "args": _cr.mask_secret_args(targs), "ok": True,
+                        "skipped_already_at_url": True, "summary": msg, "error": None,
+                    })
+                    continue
             spec = declared_specs.get(tkey) if declared_specs is not None else None
             await self._emit_progress_hook("tool_start", stage=0, verb="app_tool", raw=tname, summary=tname)
             self.forensics.notify_stage_mutation()
@@ -623,9 +664,19 @@ class SessionStageMixin:
         gate = g if isinstance(g := getattr(self.executor, "_motion", None), _st.MotionGate) else _st.MotionGate()
         settled: ScreenFrame | None = None
         if has_assert and stage_status == "pass":
-            settled = await _sh._capture_current_frame(
-                self.device, step.index * 100 + 1, max_edge=max_edge, quality=quality, force_fresh=True
-            )
+            cand = _sh._pick_freshest_frame(self.device, self.executor)
+            if (
+                cand is not None
+                and not bool(getattr(self.device, "uses_dirty_rect", False))
+                and bool(getattr(self.device, "_control_connected", False))
+                and _sh.is_frame_newer_than_stage(cand, raw_pre if raw_pre is not None else pre_frame, self.executor)
+                and not _st.is_blank_transition_frame(cand, gate)
+            ):
+                settled = cand
+            else:
+                settled = await _sh._capture_current_frame(
+                    self.device, step.index * 100 + 1, max_edge=max_edge, quality=quality, force_fresh=True
+                )
         if settled is None:
             settled = _sh._pick_freshest_frame(self.device, self.executor) or await _sh._capture_current_frame(
                 self.device, step.index * 100 + 1, max_edge=max_edge, quality=quality

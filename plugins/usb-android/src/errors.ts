@@ -3,7 +3,11 @@ export function isAbortError(err: unknown): boolean {
 }
 
 export function toAbortError(reason?: unknown): Error {
-  const err = reason instanceof Error ? reason : new Error("Operation aborted");
+  if (reason instanceof Error && (reason.name === "AbortError" || reason.name === "TimeoutError")) {
+    return reason;
+  }
+  const message = reason instanceof Error ? reason.message : "Operation aborted";
+  const err = new Error(message || "Operation aborted", reason instanceof Error ? { cause: reason } : undefined);
   err.name = "AbortError";
   return err;
 }

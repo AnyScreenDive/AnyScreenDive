@@ -453,8 +453,6 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 )
                 return 1
             pre_navigated_url = applied.navigated_url
-        if args.save_video:
-            capture_ref[0] = await begin_startup_capture(device, out_mp4=str(run_dir / "recording.mp4"))
 
         extra_tks: list[AppToolkit] = [toolkit] if toolkit is not None else []
         for factory in ext.toolkit_factories:
@@ -575,6 +573,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         if not plan.steps and not plan.setup_tools:
             print("Error: resolved plan has no executable steps or setup tools", file=sys.stderr)
             return 2
+        if args.save_video and capture_ref[0] is None:
+            capture_ref[0] = await begin_startup_capture(device, out_mp4=str(run_dir / "recording.mp4"))
         from . import session_helpers as _sh
 
         cfg = SessionConfig(

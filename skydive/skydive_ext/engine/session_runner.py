@@ -87,6 +87,8 @@ class SessionCoordinator(SessionStageMixin):
         self.bridge_url = str(getattr(device, "host_bridge_url", "") or getattr(device, "base_url", "") or "").strip()
         self.recording_path: str | None = None
         self.recording_started_at_ms: int | None = None
+        self.recording_error: str | None = None
+        self.setup_band_end_ms: float | None = None
         self.device_recording_started, self.owns_llm, self.owns_auditor = False, llm is None, auditor is None
         self.active_llm = self.active_auditor = self.active_reporter = self.runtime = None
         self.peak_monitor: _StagePeakMonitor | None = None
@@ -334,6 +336,44 @@ class SessionCoordinator(SessionStageMixin):
                     self._target_package_inferred = True
                     self._observe_foreground_package(pkg)
 
+    async def _start_recording(self) -> None:
+        if not self.cfg.save_video or self.recording_path is not None or self.recording_error is not None:
+            return
+        out_mp4 = str(self.run_dir / "recording.mp4")
+        if self._recorder is not None:
+            try:
+                running = bool(getattr(self._recorder, "is_running", False))
+                if running or bool(await _sh._call_recorder(self._recorder, "start", out_mp4)):
+                    self.recording_path, self.recording_started_at_ms = "recording.mp4", _sh._now_ms()
+                    self.recording_error = None
+                else:
+                    detail = str(getattr(self._recorder, "last_error", "") or "recorder.start() returned False")
+                    self.recording_error = detail
+                    _log.warning("Recorder failed to start for %s: %s", out_mp4, detail)
+            except Exception as exc:
+                self.recording_error = f"{type(exc).__name__}: {exc}"
+                _log.warning("Recorder raised on start for %s: %s", out_mp4, self.recording_error)
+            return
+        try:
+            cap = await begin_startup_capture(self.device, out_mp4=out_mp4)
+        except Exception as exc:
+            self.recording_error = f"{type(exc).__name__}: {exc}"
+            _log.warning("begin_startup_capture raised for %s: %s", out_mp4, self.recording_error)
+            return
+        self._startup_capture = cap
+        cap.adopted = True
+        self.peak_monitor = cap.peak_monitor
+        self.peak_monitor._video_offset_fn = self._video_offset_ms
+        if cap.recorder is not None:
+            self._recorder = cap.recorder
+        if cap.recording_path is not None:
+            self.recording_path = cap.recording_path
+            self.recording_started_at_ms = cap.recording_started_at_ms
+            self.device_recording_started = cap.device_recording_started
+            self.recording_error = None
+        else:
+            self.recording_error = cap.recording_error or "recording failed to start"
+
     async def _start_capture_and_resolve_plan(self) -> None:
         await self._infer_initial_android_package()
         cap = self._startup_capture
@@ -347,29 +387,8 @@ class SessionCoordinator(SessionStageMixin):
                 self.recording_path = cap.recording_path
                 self.recording_started_at_ms = cap.recording_started_at_ms
                 self.device_recording_started = cap.device_recording_started
-        if self.cfg.save_video and self.recording_path is None:
-            out_mp4 = str(self.run_dir / "recording.mp4")
-            with contextlib.suppress(Exception):
-                if self._recorder is not None:
-                    running = bool(getattr(self._recorder, "is_running", False))
-                    if running or bool(await _sh._call_recorder(self._recorder, "start", out_mp4)):
-                        self.recording_path, self.recording_started_at_ms = "recording.mp4", _sh._now_ms()
-                else:
-                    cap = await begin_startup_capture(self.device, out_mp4=out_mp4)
-                    self._startup_capture = cap
-                    cap.adopted = True
-                    self.peak_monitor = cap.peak_monitor
-                    self.peak_monitor._video_offset_fn = self._video_offset_ms
-                    if cap.recorder is not None:
-                        self._recorder = cap.recorder
-                    if cap.recording_path is not None:
-                        self.recording_path = cap.recording_path
-                        self.recording_started_at_ms = cap.recording_started_at_ms
-                        self.device_recording_started = cap.device_recording_started
-        if self.peak_monitor is None:
-            rec = self._recorder if self._recorder is not None else getattr(self.device, "_recorder", None)
-            self.peak_monitor = _StagePeakMonitor(self.device, video_offset_fn=self._video_offset_ms)
-            self.peak_monitor.start(active_recorder=rec)
+            elif cap.recording_error:
+                self.recording_error = cap.recording_error
         if inspect.isawaitable(self._plan_input):
             self.plan = await self._plan_input
         elif self._plan_input is None:
@@ -406,6 +425,11 @@ class SessionCoordinator(SessionStageMixin):
             self._splitter_elapsed_ms = round((time.perf_counter() - split_t0) * 1000.0, 1)
         else:
             self.plan = self._plan_input
+        await self._start_recording()
+        if self.peak_monitor is None:
+            rec = self._recorder if self._recorder is not None else getattr(self.device, "_recorder", None)
+            self.peak_monitor = _StagePeakMonitor(self.device, video_offset_fn=self._video_offset_ms)
+            self.peak_monitor.start(active_recorder=rec)
         if self._provided_llm is None:
             self.base_url, self.api_key, self.model = resolve_llm_credentials(
                 api_key=self.cfg.api_key, base_url=self.cfg.base_url, model=self.cfg.model,
@@ -487,17 +511,16 @@ class SessionCoordinator(SessionStageMixin):
             self._sync_auditor_ctx(with_outline=True)
         else:
             ab, ak, am, ad = self._strong_endpoint()
-            res_ab, _, _ = resolve_llm_credentials(api_key=ak, base_url=ab, model=am, dialect=ad, require_key=False)
-            norm_a, norm_b = self.base_url.strip().rstrip("/"), res_ab.strip().rstrip("/")
-            same_stateful = bool(norm_a) and cfg.stateful_kv and norm_b == norm_a
+            # SidecarAuditor runs independent single-turn audits without multi-turn KV coupling to S1.
+            audit_conc = max(1, min(3, int(cfg.audit_concurrency)))
             outline = [
                 {"index": st.index, "action": st.action, "has_assert": bool(st.assert_spec or st.sub_assertions)}
                 for st in self.plan.steps
             ]
             self.active_auditor = SidecarAuditor(
                 run_id=self.run_id, base_url=ab, api_key=ak, model=am, dialect=ad, provider=cfg.provider, slot_id=cfg.slot_id,
-                concurrency=1 if same_stateful else cfg.audit_concurrency, enabled=cfg.enable_audit,
-                max_edge=p.watch_max_edge, quality=p.jpeg_quality, defer_until_drain=same_stateful,
+                concurrency=audit_conc, enabled=cfg.enable_audit,
+                max_edge=p.watch_max_edge, quality=p.jpeg_quality, defer_until_drain=False,
                 stateful_kv=cfg.stateful_kv,
                 on_result=lambda res: _sh._emit_to_reporter(self.active_reporter, res),
                 raw_goal=self.plan.raw_goal, run_context=self.run_context, stage_outline=outline,
@@ -797,6 +820,7 @@ class SessionCoordinator(SessionStageMixin):
 
         token_tracker = self._provided_token_tracker or TokenUsageAccumulator()
         token_ctx = ACTIVE_TOKEN_TRACKER.set(token_tracker)
+        self.started_at_ms = _sh._now_ms()
         self.run_dir.mkdir(parents=True, exist_ok=True)
         try:
             await self._start_capture_and_resolve_plan()
@@ -827,6 +851,7 @@ class SessionCoordinator(SessionStageMixin):
                 else:
                     startup_peaks = self.peak_monitor.drain_peaks()
             self.post_login_t0 = time.monotonic()
+            self.setup_band_end_ms = self._video_offset_ms()
             _sh._safe_call(self.active_reporter, "mark_exec_timer_start", "post_login")
             if self.fatal_error is None:
                 await self._run_stages(startup_peaks)

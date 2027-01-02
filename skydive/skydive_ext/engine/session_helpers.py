@@ -449,6 +449,7 @@ def should_retry_session(*, has_write_action: bool, toolkit: AppToolkit | None =
 class StartupCaptureHandle:
     recorder: Any | None = None
     recording_path: str | None = None
+    recording_error: str | None = None
     poll_task: asyncio.Task[None] | None = None
     stop_poll: asyncio.Event | None = None
     _stopped: bool = False
@@ -574,6 +575,28 @@ async def _capture_current_frame(
     if latest is not None:
         return ensure_jpeg_frame(latest, max_edge=max_edge, quality=quality)
     return None
+
+
+def is_frame_newer_than_stage(cand: Any, pre_frame: Any, executor: Any) -> bool:
+    """Return True when ``cand`` post-dates both the stage baseline frame and last completed action."""
+    if cand is None:
+        return False
+    c_seq = int(getattr(cand, "seq", 0) or 0)
+    c_ts = float(getattr(cand, "ts", 0.0) or 0.0)
+    c_mono = float(getattr(cand, "mono_ts", 0.0) or 0.0)
+    if pre_frame is not None:
+        p_seq = int(getattr(pre_frame, "seq", 0) or 0)
+        p_ts = float(getattr(pre_frame, "ts", 0.0) or 0.0)
+        newer_pre = (c_seq > p_seq) if (c_seq > 0 and p_seq > 0) else (c_ts > p_ts)
+        if not newer_pre:
+            return False
+    act_mono = float(getattr(executor, "last_action_completed_mono", 0.0) or 0.0)
+    act_wall = float(getattr(executor, "last_action_completed_wall", 0.0) or 0.0)
+    if act_mono <= 0.0 and act_wall <= 0.0:
+        return True
+    if c_mono > 0.0 and act_mono > 0.0:
+        return c_mono >= act_mono
+    return c_ts >= act_wall
 
 
 def _pick_freshest_frame(device: DeviceBackend, executor: CompositeMobileExecutor) -> ScreenFrame | None:

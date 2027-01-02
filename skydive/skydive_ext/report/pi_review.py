@@ -215,6 +215,16 @@ def _preserve_initial_meta(summary: dict[str, Any]) -> dict[str, Any]:
     return meta
 
 
+def _clear_failure_kind_on_non_fail(summary: dict[str, Any], meta: dict[str, Any], *, outcome: str) -> None:
+    if outcome not in ("pass", "inconclusive"):
+        return
+    prior_fk = str(summary.get("failure_kind") or meta.get("failure_kind") or "").strip()
+    if prior_fk:
+        meta.setdefault("initial_failure_kind", prior_fk)
+    meta.pop("failure_kind", None)
+    summary["failure_kind"] = None
+
+
 def _sync_summary_stages(summary: dict[str, Any], merged: dict[int, dict[str, Any]]) -> None:
     """Synchronize persisted stage status/audit/verification_state with Pi review/retry resolutions."""
     from skydive_ext.report.verdict import pi_stage_outcome_class, resolve_verification_state
@@ -336,6 +346,7 @@ def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_
         meta.update({"pi_review_verdict": raw_v, "pi_review_outcome": run_out, "pi_review_overall_passed": ov_p, "pi_review_inconclusive_count": inc_cnt, **({"pi_review_summary": sum_txt} if sum_txt else {}), **({"pi_review_root_cause": rc} if rc else {}), **({"merged_retry_run_ids": list(retries)} if retries else {})})
         has_write = bool(summary.get("has_write_action") or summary.get("hasWriteAction") or payload.get("has_write_action"))
         _sync_summary_stages(summary, merged)
+        _clear_failure_kind_on_non_fail(summary, meta, outcome=run_out)
         summary.update({"ok": ov_p, "passed": ov_p, "outcome": run_out, "inconclusive_count": inc_cnt, "impossible_stages": i_s, "has_write_action": has_write, "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if eff_st else {})})
         atomic_write_json(target_dir / "summary.json", summary)
     warnings = _regenerate_artifacts(target_dir, regenerate_report=regenerate_report)
@@ -501,10 +512,12 @@ def append_segment_run(
         if "initial_exec_wall_sec" not in meta and isinstance(meta.get("exec_wall_sec"), int | float):
             meta["initial_exec_wall_sec"] = float(meta["exec_wall_sec"])
         tot_wall = float(meta["initial_wall_ms"]) + sum(float(s.get("wall_ms") or 0.0) for s in updated)
+        tot_wall_sec = round(tot_wall / 1000.0, 2)
         tot_steps = int(meta["initial_total_steps"]) + sum(int(s.get("total_steps") or 0) for s in updated)
-        meta.update({"appended_segment_run_ids": [str(s["segment_run_id"]) for s in updated], "segment_count": 1 + len(updated)})
+        meta.update({"appended_segment_run_ids": [str(s["segment_run_id"]) for s in updated], "segment_count": 1 + len(updated), "total_wall_sec": tot_wall_sec})
         has_write = bool(p_sum.get("has_write_action") or p_sum.get("hasWriteAction") or s_sum.get("has_write_action") or s_sum.get("hasWriteAction"))
-        p_sum.update({"ok": eff_p, "passed": eff_p, "outcome": seg_out, "inconclusive_count": i_s, "impossible_stages": i_s, "has_write_action": has_write, "total_steps": tot_steps, "wall_ms": round(tot_wall, 1), "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if tot_s > 0 else {})})
+        _clear_failure_kind_on_non_fail(p_sum, meta, outcome=seg_out)
+        p_sum.update({"ok": eff_p, "passed": eff_p, "outcome": seg_out, "inconclusive_count": i_s, "impossible_stages": i_s, "has_write_action": has_write, "total_steps": tot_steps, "wall_ms": round(tot_wall, 1), "total_wall_sec": tot_wall_sec, "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if tot_s > 0 else {})})
         merge_segment_evidence_into_summary(p_sum, s_sum, seg_recs, rel_prefix=rp, stage_offset=s_off)
         atomic_write_json(p_dir / "summary.json", p_sum)
     else:

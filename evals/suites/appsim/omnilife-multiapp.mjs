@@ -51,7 +51,7 @@ const OL_MA_01 = attachMultiAppMeta(
     timeoutSec: 380,
     title: "Cross-App Share: OmniLife receipt token -> WeChat (王晨曦) -> OmniLife confirm",
     prompt:
-      "在万象钱包进入“跨应用协同中心”，点击“复制口令并打开微信”获取账单分享口令 OML-SHARE-20270102-8841；在微信（com.example.fakewechat）中打开与“王晨曦”的私聊并发送包含该口令的消息；完成后切回万象生活点击“确认已完成微信分享”。",
+      "在万象钱包首页向下滚动进入“跨应用协同中心”，点击“复制口令并打开微信”获取账单分享口令 OML-SHARE-20270102-8841；在微信（com.example.fakewechat）中打开联系人名称为“王晨曦”本人的私聊（注意不要选错备注为“大学室友”的会话）并发送包含该口令的消息；完成后切回万象生活点击“确认已分享”。",
     check(state, _execResult, prepState) {
       const ca = asObj(state?.crossApp);
       const token = String(ca.shareToken ?? DEFAULT_SHARE_TOKEN);
@@ -103,7 +103,7 @@ const OL_MA_02 = attachMultiAppMeta(
     timeoutSec: 320,
     title: "Cross-App OAuth (en): OmniLife -> AuthSim approve -> omnilife://auth/callback",
     prompt:
-      "In OmniPay Wallet, open 'Cross-App Hub' and tap 'Open External Auth Center' to launch AuthSim (dev.omnilife.authsim). Review the cross-app auto-debit authorization scope, tap 'Approve & Return', and confirm OmniLife displays the authorized grant code returned via callback.",
+      "In OmniPay Wallet, scroll down on the Wallet home screen to open 'Cross-App Hub' and tap 'Open External Auth Center' to launch AuthSim (dev.omnilife.authsim). Review the cross-app auto-debit authorization scope, tap 'Approve & Return', and confirm OmniLife displays the authorized grant code returned via callback.",
     check(state, _execResult, prepState) {
       const ca = asObj(state?.crossApp);
       const grantErr = prepState?.peerReadErrors?.authsim;
@@ -291,17 +291,19 @@ const OL_MA_06 = attachMultiAppMeta(
       const draftNote = String(ca.reconciledNote ?? "").trim();
       const draftKept = draftNote.length > 0;
       const osNotif = prepState?.peerStates?.notificationEnabled;
-      const notifSynced = typeof osNotif === "boolean" ? ca.notificationsEnabled === osNotif : true;
+      const osNotifKnown = typeof osNotif === "boolean";
+      const notifSynced = osNotifKnown ? ca.notificationsEnabled === osNotif : false;
       const ok = visited && openedEvent && draftKept && notifSynced;
       return {
         ok,
         reason: ok
           ? `settings visited, draft preserved (${draftNote.slice(0, 24)}), notifSynced=${notifSynced}`
-          : `lifecycle mismatch: visited=${visited} openedEvent=${openedEvent} draftKept=${draftKept} notifSynced=${notifSynced}`,
+          : `lifecycle mismatch: visited=${visited} openedEvent=${openedEvent} draftKept=${draftKept} osNotifKnown=${osNotifKnown} notifSynced=${notifSynced}`,
         subMetrics: {
           visited,
           openedEvent,
           draftKept,
+          osNotifKnown,
           notifSynced,
           notificationsEnabled: Boolean(ca.notificationsEnabled),
         },

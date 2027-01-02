@@ -7,7 +7,8 @@ import { execa } from "execa";
 import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
 import { z } from "zod";
-import { toErrorMessage, toUtcIsoSecond } from "./errors.ts";
+import { AdbSmartSocketError, resolveAdbServerEndpoint, smartDeviceExecBuffer, smartHostQuery } from "./adb-smartsocket.ts";
+import { isAbortError, toErrorMessage, toUtcIsoSecond } from "./errors.ts";
 
 export type AdbDeviceState = "device" | "unauthorized" | "no permissions" | "offline";
 export type AdbDeviceKind = "usb" | "wireless" | "emulator";
@@ -451,6 +452,14 @@ export class AdbClient {
     this.adbPathResolver = opts.adbPath;
   }
 
+  private shouldUseSmartSocket(): boolean {
+    return (
+      this.adbPathResolver === undefined &&
+      resolveAdbEnvCandidates(process.env).length === 0 &&
+      resolveAdbServerEndpoint(process.env) !== null
+    );
+  }
+
   private async resolveAdb(): Promise<string | null> {
     const custom = await resolveOptionalPath(this.adbPathResolver);
     if (custom) return custom;
@@ -532,7 +541,114 @@ export class AdbClient {
     return this.exec(["-s", serial, ...args], opts);
   }
 
+  async execDeviceCommand(
+    serial: string,
+    service: string,
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: string }> {
+    const timeoutMs = opts.timeoutMs ?? 5_000;
+    if (this.shouldUseSmartSocket()) {
+      try {
+        const stdout = await smartDeviceExecBuffer(serial, service, { timeoutMs, signal: opts.signal });
+        return { exitCode: 0, stdout, stderr: "" };
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        if (err instanceof AdbSmartSocketError && err.kind === "timeout") {
+          throw new OspPluginError({
+            status: 504,
+            errorCode: CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            message: `adb ${service} timed out after ${timeoutMs}ms`,
+            outcomeUnknown: false,
+          });
+        }
+      }
+    }
+    if (service.startsWith("exec:")) {
+      return this.execBuffer(["-s", serial, "exec-out", service.slice(5)], opts);
+    }
+    if (service.startsWith("shell:")) {
+      return this.execBuffer(["-s", serial, "shell", service.slice(6)], opts);
+    }
+    throw new OspPluginError({
+      status: 500,
+      errorCode: "ADB_ERROR",
+      message: `Unsupported ADB device service fallback: ${service}`,
+    });
+  }
+
+  async execRawScreenCap(
+    serial: string,
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: string }> {
+    return this.execDeviceCommand(serial, "exec:screencap", opts);
+  }
+
+  async forwardTcp(
+    serial: string,
+    local: string,
+    remote: string,
+    opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<number> {
+    const timeoutMs = opts.timeoutMs ?? 5_000;
+    if (this.shouldUseSmartSocket()) {
+      try {
+        const reply = await smartHostQuery(`host-serial:${serial}:forward:${local};${remote}`, {
+          timeoutMs,
+          signal: opts.signal,
+          responseMode: "forward",
+        });
+        const port = Number.parseInt(reply.trim(), 10);
+        if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
+        if (local.startsWith("tcp:") && local !== "tcp:0") {
+          const fixed = Number.parseInt(local.slice(4), 10);
+          if (Number.isInteger(fixed) && fixed >= 1 && fixed <= 65535) return fixed;
+        }
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        if (err instanceof AdbSmartSocketError && err.kind === "timeout") {
+          throw new OspPluginError({
+            status: 504,
+            errorCode: CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+            message: `adb forward timed out after ${timeoutMs}ms`,
+            outcomeUnknown: false,
+          });
+        }
+      }
+    }
+    const fwd = await this.execDevice(serial, ["forward", local, remote], { timeoutMs, signal: opts.signal });
+    if (fwd.exitCode !== 0) {
+      throw new OspPluginError({
+        status: 500,
+        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+        message: fwd.stderr.trim() || "adb forward failed",
+      });
+    }
+    const port = Number.parseInt(fwd.stdout.trim(), 10);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
+    if (local.startsWith("tcp:") && local !== "tcp:0") {
+      const fixed = Number.parseInt(local.slice(4), 10);
+      if (Number.isInteger(fixed) && fixed >= 1 && fixed <= 65535) return fixed;
+    }
+    throw new OspPluginError({
+      status: 500,
+      errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
+      message: `Invalid forwarded port: ${fwd.stdout.trim()}`,
+    });
+  }
+
   async listDevices(signal?: AbortSignal): Promise<AdbDiscoveredDevice[]> {
+    if (this.shouldUseSmartSocket()) {
+      try {
+        const raw = await smartHostQuery("host:devices-l", {
+          timeoutMs: 4_000,
+          signal,
+          responseMode: "string",
+        });
+        return parseAdbDevices(raw);
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+      }
+    }
     const adb = await this.resolveAdb();
     if (!adb) return [];
     const res = await execa(adb, ["devices", "-l"], {
@@ -603,9 +719,25 @@ export class AdbClient {
     await this.persistForwards();
   }
 
+  private async removeForwardBestEffort(serial: string, port: number, timeoutMs: number): Promise<boolean> {
+    if (this.shouldUseSmartSocket()) {
+      try {
+        await smartHostQuery(`host-serial:${serial}:killforward:tcp:${port}`, {
+          timeoutMs,
+          responseMode: "status",
+        });
+        return true;
+      } catch {
+        // Fall through to execa CLI removal.
+      }
+    }
+    const res = await this.execDevice(serial, ["forward", "--remove", `tcp:${port}`], { timeoutMs }).catch(() => null);
+    return res !== null && res.exitCode === 0;
+  }
+
   async removeForward(serial: string, port: number): Promise<void> {
     this.activeForwards.delete(forwardKey(serial, port));
-    await this.execDevice(serial, ["forward", "--remove", `tcp:${port}`], { timeoutMs: 2_500 }).catch(() => {});
+    await this.removeForwardBestEffort(serial, port, 2_500);
     await this.persistForwards();
   }
 
@@ -623,8 +755,7 @@ export class AdbClient {
     let removed = 0;
     for (const rec of records) {
       if (this.activeForwards.has(forwardKey(rec.serial, rec.port))) continue;
-      const res = await this.execDevice(rec.serial, ["forward", "--remove", `tcp:${rec.port}`], { timeoutMs: 2_000 }).catch(() => null);
-      if (res && res.exitCode === 0) removed += 1;
+      if (await this.removeForwardBestEffort(rec.serial, rec.port, 2_000)) removed += 1;
     }
     await this.persistForwards();
     return removed;
@@ -634,7 +765,7 @@ export class AdbClient {
     const records = [...this.activeForwards.values()];
     this.activeForwards.clear();
     await Promise.allSettled(
-      records.map((rec) => this.execDevice(rec.serial, ["forward", "--remove", `tcp:${rec.port}`], { timeoutMs: 2_000 })),
+      records.map((rec) => this.removeForwardBestEffort(rec.serial, rec.port, 2_000)),
     );
     await this.persistForwards().catch(() => {});
   }

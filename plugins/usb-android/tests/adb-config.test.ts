@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -20,7 +21,12 @@ import {
   parseWirelessInstanceInput,
   resolveAdbEnvCandidates,
 } from "../src/adb.ts";
-import { buildDeviceList, createPlugin } from "../src/index.ts";
+import {
+  AdbSmartSocketError,
+  smartDeviceExecBuffer,
+  smartHostQuery,
+} from "../src/adb-smartsocket.ts";
+import { IDLE_SESSION_KEEPALIVE_MS, buildDeviceList, createPlugin } from "../src/index.ts";
 import {
   DEFAULT_SCRCPY_SERVER_SHA256,
   ScrcpyDeviceSession,
@@ -581,4 +587,139 @@ test("resolveAdbEnvCandidates respects unified fallback priority", () => {
     }),
     ["/opt/asd/adb", "/opt/android/adb", "/usr/bin/adb"],
   );
+});
+
+test("adb-smartsocket executes real loopback TCP queries, binary exec, FAIL errors, and AbortSignal", async () => {
+  const rawPayload = Buffer.from([0x04, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x0a, 0xff]);
+  const requests: string[] = [];
+  const server = net.createServer((sock) => {
+    let acc = Buffer.alloc(0);
+    let inTransport = false;
+    sock.on("data", (chunk) => {
+      acc = Buffer.concat([acc, chunk]);
+      while (acc.byteLength >= 4) {
+        const len = Number.parseInt(acc.subarray(0, 4).toString("ascii"), 16);
+        if (acc.byteLength < 4 + len) break;
+        const cmd = acc.subarray(4, 4 + len).toString("utf8");
+        acc = acc.subarray(4 + len);
+        requests.push(cmd);
+        if (cmd === "host:devices-l") {
+          const body = "SER1\tdevice model:Pixel_9 transport_id:1\n";
+          const hdr = `OKAY${Buffer.byteLength(body).toString(16).padStart(4, "0")}`;
+          sock.write(hdr.slice(0, 5));
+          setImmediate(() => sock.end(`${hdr.slice(5)}${body}`));
+        } else if (cmd === "host-serial:SER1:forward:tcp:0;localabstract:scrcpy_1") {
+          sock.end("OKAYOKAY000534567");
+        } else if (cmd === "host-serial:SER1:killforward:tcp:34567") {
+          sock.end("OKAYOKAY");
+        } else if (cmd === "host-serial:SER1:killforward:tcp:34568") {
+          sock.end("OKAY");
+        } else if (cmd === "host:fail") {
+          const msg = "device offline";
+          sock.end(`FAIL${msg.length.toString(16).padStart(4, "0")}${msg}`);
+        } else if (cmd === "host:transport:SER1") {
+          inTransport = true;
+          sock.write("OKAY");
+        } else if (inTransport && cmd === "exec:screencap") {
+          sock.write("OKAY");
+          sock.end(rawPayload);
+        } else if (cmd === "host:hang") {
+          // Intentionally keep socket open to verify AbortSignal cancellation.
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as net.AddressInfo;
+
+  const prevHost = process.env.ANDROID_ADB_SERVER_HOST;
+  const prevPort = process.env.ANDROID_ADB_SERVER_PORT;
+  const prevAdb = process.env.ADB_PATH;
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-smart-"));
+  try {
+    const devList = await smartHostQuery("host:devices-l", { host: "127.0.0.1", port });
+    assert.match(devList, /SER1\tdevice/);
+    assert.equal(
+      await smartHostQuery("host-serial:SER1:forward:tcp:0;localabstract:scrcpy_1", { host: "127.0.0.1", port, responseMode: "forward" }),
+      "34567",
+    );
+    assert.equal(await smartHostQuery("host-serial:SER1:killforward:tcp:34567", { host: "127.0.0.1", port, responseMode: "status" }), "");
+    assert.equal(await smartHostQuery("host-serial:SER1:killforward:tcp:34568", { host: "127.0.0.1", port, responseMode: "status" }), "");
+    const bin = await smartDeviceExecBuffer("SER1", "exec:screencap", { host: "127.0.0.1", port });
+    assert.deepEqual(Buffer.from(bin), rawPayload);
+    await assert.rejects(
+      () => smartHostQuery("host:fail", { host: "127.0.0.1", port }),
+      (err: unknown) => err instanceof AdbSmartSocketError && err.kind === "fail" && /device offline/.test(err.message),
+    );
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+    await assert.rejects(
+      () => smartHostQuery("host:hang", { host: "127.0.0.1", port, signal: ac.signal, timeoutMs: 2_000 }),
+      (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
+
+    // Verify AdbClient uses smartsocket when no custom adbPath/ADB_PATH override is set.
+    process.env.ANDROID_ADB_SERVER_HOST = "127.0.0.1";
+    process.env.ANDROID_ADB_SERVER_PORT = String(port);
+    delete process.env.ADB_PATH;
+    const smartClient = new AdbClient(dir);
+    assert.equal((await smartClient.listDevices())[0]?.serial, "SER1");
+    assert.equal(await smartClient.forwardTcp("SER1", "tcp:0", "localabstract:scrcpy_1"), 34567);
+    await smartClient.removeForward("SER1", 34567);
+    assert.deepEqual(Buffer.from((await smartClient.execRawScreenCap("SER1")).stdout), rawPayload);
+    assert.equal(IDLE_SESSION_KEEPALIVE_MS, 45_000);
+
+    // Compatibility guard: explicit adbPath override bypasses smartsocket completely.
+    const reqCountBeforeOverride = requests.length;
+    const stubAdb = path.join(dir, "stub-adb.sh");
+    await writeFile(stubAdb, "#!/bin/sh\nprintf 'List of devices attached\\nSTUB1\\tdevice\\n'\n", { encoding: "utf8", mode: 0o755 });
+    assert.equal((await new AdbClient(dir, { adbPath: stubAdb }).listDevices())[0]?.serial, "STUB1");
+    assert.equal(requests.length, reqCountBeforeOverride);
+    // Compatibility guard: ADB_PATH env override also bypasses smartsocket.
+    process.env.ADB_PATH = stubAdb;
+    assert.equal((await new AdbClient(dir).listDevices())[0]?.serial, "STUB1");
+    assert.equal(requests.length, reqCountBeforeOverride);
+  } finally {
+    if (prevHost === undefined) delete process.env.ANDROID_ADB_SERVER_HOST;
+    else process.env.ANDROID_ADB_SERVER_HOST = prevHost;
+    if (prevPort === undefined) delete process.env.ANDROID_ADB_SERVER_PORT;
+    else process.env.ANDROID_ADB_SERVER_PORT = prevPort;
+    if (prevAdb === undefined) delete process.env.ADB_PATH;
+    else process.env.ADB_PATH = prevAdb;
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("captureScreenshot enforces 422 SCREEN_CAPTURE_EMPTY on empty raw screencap without falling back to -p", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-flag-secure-"));
+  const logFile = path.join(dir, "calls.log");
+  const fakeAdb = path.join(dir, "fake-adb.sh");
+  await writeFile(
+    fakeAdb,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${logFile}"
+exit 0
+`,
+    { encoding: "utf8", mode: 0o755 },
+  );
+  const adb = new AdbClient(dir, { adbPath: fakeAdb });
+  const session = new ScrcpyDeviceSession("SEC1", {
+    adb,
+    dataDir: dir,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  try {
+    assert.equal(session.hasDeltaSinceKeyframe, false);
+    await assert.rejects(
+      () => session.captureScreenshot(),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "SCREEN_CAPTURE_EMPTY" && "status" in err && err.status === 422,
+    );
+    const calls = (await readFile(logFile, "utf8")).trim().split("\n");
+    assert.equal(calls.length, 1);
+    assert.ok(!calls[0]!.includes("-p"), `must not fall back to screencap -p, got: ${calls[0]}`);
+  } finally {
+    await session.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

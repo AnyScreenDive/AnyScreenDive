@@ -148,6 +148,31 @@ async def build_and_write_run_summary(coord: Any, *, token_tracker: Any, write_t
     passed = sum(1 for c in classes if c == "pass")
     inconclusive = sum(1 for c in classes if c == "inconclusive")
     raw_failed = sum(1 for c in classes if c == "fail")
+    active_stages = [o for o in coord.stage_outcomes if not _rp.is_superseded_stage(o) and o.status != "skipped"]
+    v_states = [
+        _vd.resolve_verification_state(
+            o.audit.verdict if o.audit is not None else None,
+            audit_ok=o.audit.ok if o.audit is not None else None,
+            has_audit=o.audit is not None,
+        )
+        for o in active_stages
+    ]
+    verified_count = sum(1 for vs in v_states if vs == "audited_pass")
+    audit_total = sum(1 for vs in v_states if vs != "executed_unverified")
+    unverified_count = sum(1 for vs in v_states if vs == "executed_unverified")
+    unverified_notes = [
+        f"S{o.stage_index}: {note}"
+        for o, vs in zip(active_stages, v_states, strict=True)
+        if vs == "executed_unverified"
+        and (note := str(o.exec_observation or o.final_reflection or o.error or "").strip())
+    ]
+    capture_empty = any(
+        str(o.error or "").strip().upper() == "SCREEN_CAPTURE_EMPTY"
+        or (isinstance(o.meta, dict) and str(o.meta.get("error_code") or "").upper() == "SCREEN_CAPTURE_EMPTY")
+        for o in active_stages
+    )
+    if capture_empty and raw_failed == 0:
+        raw_failed = 1
     failed = max(1, raw_failed) if coord.fatal_error is not None else raw_failed
     run_outcome = _vd.compute_run_outcome(
         passed_stages=passed, failed_stages=failed, inconclusive_stages=inconclusive, total_stages=expected,
@@ -168,6 +193,10 @@ async def build_and_write_run_summary(coord: Any, *, token_tracker: Any, write_t
         **coord.base_run_meta,
         **({"fatal_error": coord.fatal_error} if coord.fatal_error else {}),
         **({"setup_forensics": coord.setup_forensics} if coord.setup_forensics else {}),
+        **({"recording_error": rec_err} if (rec_err := str(getattr(coord, "recording_error", "") or "").strip()) else {}),
+        **({"setup_band_end_ms": round(float(sbe), 1)} if (sbe := getattr(coord, "setup_band_end_ms", None)) is not None else {}),
+        **({"audit_total": audit_total, "verified_stage_count": verified_count, "executed_unverified_count": unverified_count} if active_stages else {}),
+        **({"unverified_stage_notes": unverified_notes} if (audit_total == 0 and unverified_notes) else {}),
         **({"replan_count": coord.replan_count} if coord.replan_count > 0 else {}),
         **({"entry_package": ep} if (ep := str(getattr(coord, "entry_package", "") or "").strip()) else {}),
         **({"foreground_package": fp} if (fp := str(getattr(coord, "foreground_package", "") or "").strip()) else {}),

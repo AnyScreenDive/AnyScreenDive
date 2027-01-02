@@ -160,7 +160,7 @@ def evaluate_prior_audit_early_stop(
         if (aud := out.audit) is None or aud.verdict == "skipped":
             continue
         pm = step_meta_by_index.get(out.stage_index) or {}
-        is_entry = bool(pm.get("is_entry_open_url")) or out.stage_index == active[0].stage_index
+        is_entry = bool(pm.get("is_entry_open_url"))
         if aud.verdict in ("impossible", "inconclusive") or (is_entry and aud.verdict == "fail"):
             reason = (aud.why or out.error or f"S{out.stage_index} 审计判定 {aud.verdict}").strip()
             if is_entry and pos == len(active) - 1 and not entry_retry_used and (rs := pm.get("step")) is not None:

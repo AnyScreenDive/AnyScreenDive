@@ -26,14 +26,15 @@ export function lookupCatalog(app, taskIndex) {
 }
 
 const LONG_TRAVERSAL_BUDGET_OVERRIDES = {
-  "jd:13": { tier: "endurance", minTimeoutSec: 360, skydiveTicks: 34, piTurns: 28 },
+  "jd:13": { tier: "endurance", minTimeoutSec: 360, piTurns: 28 },
+  "jd:15": { tier: "endurance", minTimeoutSec: 420, maxSkydiveCalls: 2 },
   "tencentmeeting:18": {
     tier: "endurance",
     minTimeoutSec: 480,
-    skydiveTicks: 48,
+    skydiveTicks: 68,
     piTurns: 36,
     piEffectiveTokens: 320000,
-    skydiveTokens: 110000,
+    skydiveTokens: 480000,
     costUsd: 0.6,
     maxToolCalls: 44,
   },

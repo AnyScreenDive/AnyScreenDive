@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import io
 import math
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -19,6 +21,11 @@ from skydive_ext.devices.protocol import DeviceFrame, DevicePlatform
 
 _THUMB_W, _THUMB_H, _THUMB_TOP, _THUMB_BOT = 36, 80, 4, 76
 _LAND_W, _LAND_H, _BLK = 72, 42, 6
+_CACHE_LOCK = threading.Lock()
+_MOTION_CACHE: OrderedDict[tuple[Any, ...], Image.Image] = OrderedDict()
+_THUMB_CACHE: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+_MAX_MOTION_CACHE = 32
+_MAX_THUMB_CACHE = 96
 
 
 @dataclass(frozen=True)
@@ -71,18 +78,59 @@ def _valid_plane(buf: Any, w: int, h: int) -> tuple[bytes, int, int] | None:
     return (buf, w, h) if (buf is not None and w > 0 and h > 0 and len(buf) in (w * h * 3, w * h * 4)) else None
 
 
-def _frame_image(
-    frame: Any, *, prefer_motion: bool = True, allow_jpeg: bool = False, scale_motion: bool = True
-) -> Image.Image | None:
+def _frame_source_key(frame: Any, *, prefer_motion: bool = True, allow_jpeg: bool = True) -> tuple[Any, ...] | None:
     if frame is None:
         return None
+    fh = str(getattr(frame, "frame_hash", "") or "")
+    m = _valid_plane(getattr(frame, "motion_rgb", None), int(getattr(frame, "motion_width", 0) or 0), int(getattr(frame, "motion_height", 0) or 0))
+    f = _valid_plane(getattr(frame, "rgb", None), int(getattr(frame, "width", 0) or 0), int(getattr(frame, "height", 0) or 0))
+    if (plane := (m or f) if prefer_motion else (f or m)) is not None:
+        buf, w, h = plane
+        if plane is m:
+            raw = buf if isinstance(buf, bytes) else bytes(buf)
+            return ("m", hashlib.blake2b(raw, digest_size=8).hexdigest(), w, h)
+        if fh:
+            return ("r", fh, w, h)
+        raw = buf if isinstance(buf, bytes) else bytes(buf)
+        return ("r", hashlib.blake2b(raw, digest_size=8).hexdigest(), w, h)
+    if allow_jpeg and (jpeg := getattr(frame, "jpeg_bytes", None)):
+        raw = jpeg if isinstance(jpeg, bytes) else bytes(jpeg)
+        return ("j", hashlib.blake2b(raw, digest_size=8).hexdigest(), len(raw))
+    return None
+
+
+def _lru_put(cache: OrderedDict[tuple[Any, ...], Any], key: tuple[Any, ...], val: Any, limit: int) -> None:
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _populate_caches_from_image(
+    key: tuple[Any, ...], img: Image.Image, *, req_thumb: tuple[int, int] | None = None
+) -> Image.Image:
+    w, h = img.size
+    motion_img = img.resize((64, 128), Image.Resampling.NEAREST) if (w > 96 or h > 160) else img
+    gray = img.convert("L")
+    default_sz = (_LAND_W, _LAND_H) if w >= h else (_THUMB_W, _THUMB_H)
+    thumbs: dict[tuple[int, int], bytes] = {}
+    for sz in {(64, 36), default_sz, *([req_thumb] if req_thumb is not None else [])}:
+        if sz[0] > 0 and sz[1] > 0:
+            thumbs[sz] = gray.resize(sz, Image.Resampling.BILINEAR).tobytes()
+    with _CACHE_LOCK:
+        _lru_put(_MOTION_CACHE, key, motion_img, _MAX_MOTION_CACHE)
+        for sz, buf in thumbs.items():
+            _lru_put(_THUMB_CACHE, (*key, sz), buf, _MAX_THUMB_CACHE)
+    return motion_img
+
+
+def _decode_raw_rgb(frame: Any, *, prefer_motion: bool, allow_jpeg: bool) -> Image.Image | None:
     m = _valid_plane(getattr(frame, "motion_rgb", None), int(getattr(frame, "motion_width", 0) or 0), int(getattr(frame, "motion_height", 0) or 0))
     f = _valid_plane(getattr(frame, "rgb", None), int(getattr(frame, "width", 0) or 0), int(getattr(frame, "height", 0) or 0))
     if (plane := (m or f) if prefer_motion else (f or m)) is not None:
         buf, w, h = plane
         raw = bytes(buf) if not isinstance(buf, bytes) else buf
-        img = Image.frombytes("RGB", (w, h), raw) if len(raw) == w * h * 3 else Image.frombytes("RGBA", (w, h), raw).convert("RGB")
-        return img.resize((64, 128), Image.Resampling.NEAREST) if (scale_motion and (w > 96 or h > 160)) else img
+        return Image.frombytes("RGB", (w, h), raw) if len(raw) == w * h * 3 else Image.frombytes("RGBA", (w, h), raw).convert("RGB")
     if allow_jpeg and (jpeg := getattr(frame, "jpeg_bytes", None)):
         try:
             with Image.open(io.BytesIO(jpeg)) as opened:
@@ -90,6 +138,25 @@ def _frame_image(
         except Exception:
             return None
     return None
+
+
+def _frame_image(
+    frame: Any, *, prefer_motion: bool = True, allow_jpeg: bool = False, scale_motion: bool = True
+) -> Image.Image | None:
+    if frame is None:
+        return None
+    if scale_motion and (key := _frame_source_key(frame, prefer_motion=prefer_motion, allow_jpeg=allow_jpeg)) is not None:
+        with _CACHE_LOCK:
+            if (cached := _MOTION_CACHE.get(key)) is not None:
+                _MOTION_CACHE.move_to_end(key)
+                return cached
+        if (img := _decode_raw_rgb(frame, prefer_motion=prefer_motion, allow_jpeg=allow_jpeg)) is None:
+            return None
+        return _populate_caches_from_image(key, img)
+    img = _decode_raw_rgb(frame, prefer_motion=prefer_motion, allow_jpeg=allow_jpeg)
+    if img is None:
+        return None
+    return img.resize((64, 128), Image.Resampling.NEAREST) if (scale_motion and (img.width > 96 or img.height > 160)) else img
 
 
 def _as_motion_image(frame: DeviceFrame, *, allow_jpeg: bool = False) -> Image.Image | None:
@@ -182,17 +249,63 @@ def _luma_diff_stats(
     return full_mad, top_mad, top_ratio, max_blk, mid_mad
 
 
-def frame_gray_thumb(frame: Any) -> tuple[bytes, int, int, int] | None:
-    img = _frame_image(frame, prefer_motion=True, allow_jpeg=True, scale_motion=False)
-    if img is None:
+def get_frame_gray_thumb(frame: Any, size: tuple[int, int] = (64, 36)) -> bytes | None:
+    """Return cached ``size[0] * size[1]`` grayscale bytes for a frame (single decode per frame)."""
+    tw, th = int(size[0]), int(size[1])
+    if frame is None or tw <= 0 or th <= 0:
         return None
-    w, h = img.size
-    if w >= h:
-        tw, th = _LAND_W, _LAND_H
-    else:
-        tw, th = _THUMB_W, _THUMB_H
-    gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
-    return gray.tobytes(), tw * th, tw, th
+    sz = (tw, th)
+    key = _frame_source_key(frame, prefer_motion=True, allow_jpeg=True)
+    if key is None:
+        return None
+    tkey = (*key, sz)
+    with _CACHE_LOCK:
+        if (cached := _THUMB_CACHE.get(tkey)) is not None:
+            _THUMB_CACHE.move_to_end(tkey)
+            return cached
+        motion_cached = _MOTION_CACHE.get(key)
+    if (img := _decode_raw_rgb(frame, prefer_motion=True, allow_jpeg=True)) is None:
+        if motion_cached is None:
+            return None
+        raw = motion_cached.convert("L").resize(sz, Image.Resampling.BILINEAR).tobytes()
+        with _CACHE_LOCK:
+            _lru_put(_THUMB_CACHE, tkey, raw, _MAX_THUMB_CACHE)
+        return raw
+    _populate_caches_from_image(key, img, req_thumb=sz)
+    with _CACHE_LOCK:
+        return _THUMB_CACHE.get(tkey)
+
+
+def frame_thumb_diff_ratio(
+    a: Any, b: Any, *, size: tuple[int, int] = (64, 36), threshold: int = 12
+) -> float:
+    """Fraction of cached grayscale thumbnail pixels differing by at least ``threshold``."""
+    ta, tb = get_frame_gray_thumb(a, size), get_frame_gray_thumb(b, size)
+    if not ta or not tb or len(ta) != len(tb):
+        return 0.0
+    return sum(1 for x, y in zip(ta, tb, strict=False) if abs(x - y) >= threshold) / float(len(ta))
+
+
+def _resolve_frame_dims(frame: Any) -> tuple[int, int] | None:
+    mw, mh = int(getattr(frame, "motion_width", 0) or 0), int(getattr(frame, "motion_height", 0) or 0)
+    rw, rh = int(getattr(frame, "width", 0) or 0), int(getattr(frame, "height", 0) or 0)
+    w, h = (mw, mh) if (mw > 0 and mh > 0 and getattr(frame, "motion_rgb", None)) else (rw, rh)
+    if w > 0 and h > 0:
+        return w, h
+    if (img := _decode_raw_rgb(frame, prefer_motion=True, allow_jpeg=True)) is None:
+        return None
+    if (key := _frame_source_key(frame, prefer_motion=True, allow_jpeg=True)) is not None:
+        _populate_caches_from_image(key, img)
+    return img.size
+
+
+def frame_gray_thumb(frame: Any) -> tuple[bytes, int, int, int] | None:
+    if frame is None or (dims := _resolve_frame_dims(frame)) is None:
+        return None
+    tw, th = (_LAND_W, _LAND_H) if dims[0] >= dims[1] else (_THUMB_W, _THUMB_H)
+    if (buf := get_frame_gray_thumb(frame, (tw, th))) is None:
+        return None
+    return buf, tw * th, tw, th
 
 
 def thumb_diff_metrics(
@@ -221,6 +334,9 @@ class MotionGate:
         self.cols = max(2, int(cols))
         self.rows = max(2, int(rows))
         self.block_thresh = float(block_thresh)
+
+    def _to_gray(self, frame: DeviceFrame | None, size: tuple[int, int] = (64, 36)) -> bytes | None:
+        return get_frame_gray_thumb(frame, size)
 
     def compare(
         self,
@@ -290,7 +406,12 @@ class MotionGate:
         block_ratio: float = 0.0,
         block_std: float = 8.0,
     ) -> bool:
-        if (img := _frame_image(frame, prefer_motion=motion, allow_jpeg=True, scale_motion=motion)) is None:
+        use_cached = motion or (
+            getattr(frame, "rgb", None) is None
+            and getattr(frame, "motion_rgb", None) is None
+            and bool(getattr(frame, "jpeg_bytes", None))
+        )
+        if (img := _frame_image(frame, prefer_motion=motion or use_cached, allow_jpeg=True, scale_motion=use_cached)) is None:
             return default
         w, h = img.size
         if crop is not None:
@@ -358,14 +479,14 @@ def has_feed_nav_onset(motion: MotionGate, ref_frame: DeviceFrame, next_frame: D
 
 
 _SETTLE_PROFILES = {
-    (True, "type"): (180, 60, 350, 0.005, 0, False),
-    (True, "open"): (1200, 120, 2200, 0.02, 200, True),
-    (True, "tap"): (220, 80, 650, 0.015, 60, True),
-    (True, "scroll"): (260, 80, 650, 0.015, 0, True),
-    (False, "type"): (420, 110, 650, 0.015, 0, False),
-    (False, "open"): (2400, 150, 3600, 0.05, 850, True),
-    (False, "tap"): (720, 100, 1450, 0.05, 240, True),
-    (False, "scroll"): (720, 100, 1450, 0.05, 0, True),
+    (True, "type"): (120, 45, 300, 0.005, 0, False),
+    (True, "open"): (900, 100, 2000, 0.02, 120, True),
+    (True, "tap"): (140, 55, 550, 0.015, 30, True),
+    (True, "scroll"): (180, 65, 550, 0.015, 0, True),
+    (False, "type"): (260, 75, 550, 0.015, 0, False),
+    (False, "open"): (1800, 120, 3200, 0.05, 400, True),
+    (False, "tap"): (280, 75, 1100, 0.05, 60, True),
+    (False, "scroll"): (320, 80, 1150, 0.05, 0, True),
 }
 
 
@@ -373,7 +494,7 @@ def resolve_settle_options(verb: str, is_video_feed: bool = False, platform: Dev
     from skydive_ext.extensions import get_active_extension
 
     if (v := verb.strip().lower()) == "back":
-        opts = SettleOptions(720 if platform == "android" else 780, 100, 1450, 0.05, 0.055, 0, None, is_video_feed)
+        opts = SettleOptions(320 if platform == "android" else 360, 80, 1150, 0.05, 0.055, 0, None, is_video_feed)
     else:
         b = (
             "type" if v in ("type", "clear_text")
@@ -421,26 +542,43 @@ async def wait_for_settled_frame(
     peak_diff = 0.0
     onset = False
     quiet_since: float | None = None
+    last_frame_at = t0
     max_s = max(0.01, cfg.max_total_ms / 1000.0)
     dwell_s = max(0.0, cfg.min_dwell_ms / 1000.0)
     onset_s = max(0.01, cfg.onset_timeout_ms / 1000.0)
     quiet_s = max(0.04, cfg.settle_quiet_ms / 1000.0)
     wait_fn = getattr(device, "wait_for_frame", None)
     has_wait = callable(wait_fn) and bool(inspect.signature(wait_fn).parameters) if callable(wait_fn) else False
-    while (elapsed := time.monotonic() - t0) < max_s:
-        rem_ms = max(25, int((max_s - elapsed) * 1000.0))
-        nxt = await wait_fn(cur.seq, timeout_ms=min(180, rem_ms)) if has_wait else None
-        if nxt is None:
-            await asyncio.sleep(min(0.06, max(0.01, max_s - (time.monotonic() - t0))))
-            nxt = device.get_latest_frame() if callable(getattr(device, "get_latest_frame", None)) else None
+    get_latest = getattr(device, "get_latest_frame", None)
+    while (now := time.monotonic()) - t0 < max_s:
+        elapsed = now - t0
+        if not onset:
+            phase_rem = max(0.0, onset_s - elapsed)
+        else:
+            q_ref = quiet_since if quiet_since is not None else last_frame_at
+            phase_rem = max(0.0, max(quiet_s - (now - q_ref), dwell_s - elapsed))
+        wait_ms = max(15, math.ceil(min(max_s - elapsed, phase_rem) * 1000.0))
+        if has_wait:
+            nxt = await wait_fn(cur.seq, timeout_ms=wait_ms)
+            if nxt is None and callable(get_latest):
+                nxt = get_latest()
+        else:
+            await asyncio.sleep(min(0.04, max(0.01, max_s - elapsed)))
+            nxt = get_latest() if callable(get_latest) else None
         if nxt is None or nxt.seq == cur.seq:
-            if not onset and (time.monotonic() - t0) >= onset_s:
+            now_after = time.monotonic()
+            if not onset and (now_after - t0) >= onset_s:
                 break
-            if onset and quiet_since is not None and (time.monotonic() - quiet_since) >= quiet_s and (time.monotonic() - t0) >= dwell_s:
+            if onset:
+                q_ref = quiet_since if quiet_since is not None else last_frame_at
+                if (now_after - q_ref) >= quiet_s and (now_after - t0) >= dwell_s:
+                    break
+            if has_wait and nxt is None and (getattr(device, "_stopping", False) or getattr(getattr(device, "ring", None), "_closed", False)):
                 break
             continue
         inter = motion.compare(cur, nxt, mode=cfg.mode, top_crop=cfg.top_crop, bottom_crop=cfg.bottom_crop).changed_ratio
         net = motion.compare(ref_frame, nxt, mode=cfg.mode, top_crop=cfg.top_crop, bottom_crop=cfg.bottom_crop).changed_ratio
+        last_frame_at = time.monotonic()
         cur = nxt
         if net > peak_diff:
             peak_diff, peak_frame = net, nxt
@@ -455,16 +593,26 @@ async def wait_for_settled_frame(
                 quiet_since = None
         elif (time.monotonic() - t0) >= onset_s:
             break
+
     def _is_newer(cand: DeviceFrame) -> bool:
         return cand is not ref_frame and (cand.seq != ref_frame.seq or float(getattr(cand, "ts", 0.0) or 0.0) > float(getattr(ref_frame, "ts", 0.0) or 0.0))
 
     if not _is_newer(cur):
-        capture_fn = getattr(device, "capture_screen_frame", None)
-        if callable(capture_fn):
-            with contextlib.suppress(Exception):
-                fresh = await capture_fn(seq=int(getattr(ref_frame, "seq", 0) or 0) + 1)
-                if fresh is not None and _is_newer(fresh):
-                    cur = fresh
+        latest = get_latest() if callable(get_latest) else None
+        stream_healthy = (
+            (not bool(getattr(device, "uses_dirty_rect", False)))
+            and bool(getattr(device, "_control_connected", False))
+            and (latest is not None)
+            and int(getattr(cur, "seq", 0) or 0) > 0
+            and (getattr(cur, "rgb", None) is not None or bool(getattr(cur, "jpeg_bytes", b"")))
+        )
+        if not stream_healthy:
+            capture_fn = getattr(device, "capture_screen_frame", None)
+            if callable(capture_fn):
+                with contextlib.suppress(Exception):
+                    fresh = await capture_fn(seq=int(getattr(ref_frame, "seq", 0) or 0) + 1)
+                    if fresh is not None and _is_newer(fresh):
+                        cur = fresh
     return SettleResult(
         frame=cur,
         diff_from_ref=round(
@@ -520,19 +668,19 @@ class TransientPeakDetector:
         self._peaks: list[tuple[PeakSample, tuple[Image.Image, bool, bool]]] = []
 
     def _to_thumb(self, frame: DeviceFrame | None) -> tuple[Image.Image, bool, bool] | None:
-        if (img := _frame_image(frame, prefer_motion=True, allow_jpeg=True, scale_motion=False)) is None:
+        if frame is None or (dims := _resolve_frame_dims(frame)) is None:
             return None
-        w, h = img.size
-        is_land = w >= h
+        is_land = dims[0] >= dims[1]
         pol = self._policy
         if is_land:
             tw, th = pol.landscape_thumb_size if (pol and pol.landscape_thumb_size) else (_LAND_W, _LAND_H)
-            gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
         else:
             tw, th = pol.portrait_thumb_size if (pol and pol.portrait_thumb_size) else (_THUMB_W, _THUMB_H)
-            gray = img.convert("L").resize((tw, th), Image.Resampling.BILINEAR)
-            if pol and pol.portrait_thumb_crop:
-                gray = gray.crop(pol.portrait_thumb_crop)
+        if (buf := get_frame_gray_thumb(frame, (tw, th))) is None:
+            return None
+        gray = Image.frombytes("L", (tw, th), buf)
+        if not is_land and pol and pol.portrait_thumb_crop:
+            gray = gray.crop(pol.portrait_thumb_crop)
         return gray, _is_uniform_luma(gray), is_land
 
     @staticmethod
