@@ -114,12 +114,6 @@ export interface ChromeCookieImporterOptions {
     getChromeSafeStorageKey?(): Promise<{ derivedKeyBase64: string }>;
   } | null;
   readonly platform?: NodeJS.Platform;
-  readonly snapshotReader?: (req: {
-    dbPath: string;
-    retries?: number;
-    retryDelayMs?: number;
-  }) => Promise<ReadCookiesSqliteResponse>;
-  readonly nowUnix?: () => number;
 }
 
 export class ChromeCookieImporter {
@@ -142,12 +136,12 @@ export class ChromeCookieImporter {
     const dbPath = (await fileExists(p1)) ? p1 : (await fileExists(p2)) ? p2 : null;
     if (!dbPath) return errRep("COOKIES_DB_NOT_FOUND", `未找到 Profile「${p.profileDirectory}」的 Cookies 数据库`);
 
-    const snap = await (this.opts.snapshotReader ?? readCookiesSnapshot)({ dbPath, retries: p.retries, retryDelayMs: p.retryDelayMs });
+    const snap = await readCookiesSnapshot({ dbPath, retries: p.retries, retryDelayMs: p.retryDelayMs });
     if (!snap.ok) {
       const locked = snap.code === "DB_LOCKED_EBUSY";
       return errRep(locked ? "CHROME_LOCKED_EBUSY" : "SQLITE_FAILED", `${locked ? "Chrome 独占锁定" : "读取"} Cookies 失败：${snap.message}`);
     }
-    const nowUnix = this.opts.nowUnix ? this.opts.nowUnix() : Date.now() / 1000;
+    const nowUnix = Date.now() / 1000;
     const cookies: ImportedChromeCookie[] = [];
     let [skippedExpired, decryptedCount, failedDecrypt] = [0, 0, 0];
     let key: Buffer | null = null;

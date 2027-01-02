@@ -233,13 +233,28 @@
   .spacer { flex: 1; }
   .thread-root { display: flex; flex-direction: column; position: relative; width: 100%; height: 100%; }
 
-  .thread-viewport, .empty-stage, .composer-input, .stage-list, .assert-list, .review-list,
+  .empty-stage, .composer-input, .stage-list, .assert-list, .review-list,
   .review-evidence-row, .evidence-lightbox-strip, .thinking-body, .tool-call-json, .tool-call-cmd-bar, .tool-call-output,
   .skill-popover-list, .ed-code-pre, .ed-table-wrap, .agui-gallery-strip, .process-filmstrip,
   .process-thinking-text, .run-video-switcher, .pi-evidence-strip, .followup-queue-list,
   .mention-popover-list, .m4-roi-strip, .m4-ledger-table-wrap {
     scrollbar-width: none;
     &::-webkit-scrollbar { display: none; }
+  }
+  .thread-viewport {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+    &:hover { scrollbar-color: var(--border-strong) transparent; }
+    &::-webkit-scrollbar { width: 6px; }
+    &::-webkit-scrollbar-track { background: transparent; }
+    &::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+    &:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
+  }
+  @media (pointer: coarse) {
+    .thread-viewport {
+      scrollbar-width: none;
+      &::-webkit-scrollbar { display: none; }
+    }
   }
 
   :is(
@@ -356,7 +371,7 @@
     -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent 100%);
     mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent 100%);
   }
-  :is(.m4-ledger-table-wrap, .m4-roi-strip, .pi-evidence-strip, .review-evidence-row, .ed-table-wrap).has-fade-right {
+  :is(.m4-ledger-table-wrap, .m4-roi-strip, .pi-evidence-strip, .review-evidence-row, .ed-table-wrap, .agui-gallery-strip).has-fade-right {
     -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
     mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
   }
@@ -450,7 +465,7 @@
     &:focus-visible { box-shadow: 0 0 0 2px var(--accent-ring); }
   }
   .process-thumb-img {
-    width: 24px; height: 24px; border-radius: 5px; object-fit: cover; display: block; background: #111318; border: 0.5px solid var(--border); flex-shrink: 0;
+    border-radius: 5px; object-fit: cover; display: block; background: #111318; border: 0.5px solid var(--border); flex-shrink: 0;
   }
   .process-capsule-body {
     display: flex; flex-direction: column; gap: 7px; padding: 8px; border-top: 0.5px solid var(--border); background: var(--surface-card);
@@ -519,8 +534,6 @@
     .empty-stage { padding: 16px 16px 24px; }
     .thread-viewport { padding: 14px 16px 12px; }
     .composer-dock { padding: 8px 16px 12px; }
-    .toolbar-left { flex-wrap: wrap; row-gap: 4px; }
-    .skill-trigger-btn .skill-trigger-label { display: none; }
   }
 
   @media (hover: hover) and (pointer: fine) {

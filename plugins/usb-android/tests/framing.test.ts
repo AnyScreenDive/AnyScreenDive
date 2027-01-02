@@ -19,6 +19,7 @@ import {
   computeScrollSegment,
   createScrcpyOptions,
   decodeBinaryInputPacket,
+  isPngBuffer,
   mapSystemKeyToAndroid,
   mapW3cKeyToAndroid,
   normalizePointerCoords,
@@ -201,6 +202,15 @@ test("coordinate mapping, touch reducer, scroll sign, key mapping, and binary in
 
   const scrollDown = computeScrollSegment(0.5, 0.6, 0, 400);
   assert.ok(scrollDown && scrollDown.ny2 < scrollDown.ny1);
+  assert.ok(Math.abs(scrollDown.ny2 - 0.1) < 1e-9);
+  const normDown = computeScrollSegment(0.5, 0.8, 0, 0.6);
+  assert.ok(normDown && Math.abs(normDown.ny2 - 0.2) < 1e-9);
+  const normSmall = computeScrollSegment(0.5, 0.5, 0, -0.05);
+  assert.ok(normSmall && Math.abs(normSmall.ny2 - 0.65) < 1e-9);
+  const normFull = computeScrollSegment(0.5, 0.9, 0, 1.0);
+  assert.ok(normFull && Math.abs(normFull.ny2 - 0.05) < 1e-9);
+  const normHoriz = computeScrollSegment(0.5, 0.5, 0.4, 0);
+  assert.ok(normHoriz && Math.abs(normHoriz.nx2 - 0.1) < 1e-9);
   assert.equal(computeScrollSegment(0.5, 0.5, 0, 0), null);
 
   assert.equal(mapSystemKeyToAndroid("home"), AndroidKeyCode.AndroidHome);
@@ -243,6 +253,8 @@ test("createScrcpyOptions, buildScrcpyServerArgs, and parsePngDimensions", () =>
   const view = new DataView(png.buffer);
   view.setUint32(16, 1080, false);
   view.setUint32(20, 2340, false);
+  assert.equal(isPngBuffer(png), true);
+  assert.equal(isPngBuffer(new Uint8Array([1, 2, 3])), false);
   assert.deepEqual(parsePngDimensions(png), { width: 1080, height: 2340 });
   assert.equal(parsePngDimensions(new Uint8Array([1, 2, 3])), null);
 });

@@ -1,4 +1,4 @@
-import { RunCardSchema, toJsonSchema, type GenerationId, type ToolCallResponse } from "@anyscreendive/protocol";
+import { OSP_TIMEOUTS_MS, RunCardSchema, toJsonSchema, type GenerationId, type ToolCallResponse } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { CorePiExtensionHooks } from "../server/extension-types.ts";
 import { cropImageInWorker } from "../services/image-ops-client.ts";
@@ -18,13 +18,21 @@ export const BROWSER_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   reconnect: ["reconnect"],
 };
 
-export async function dispatchDeviceTool(
+export interface DispatchedDeviceToolMeta {
+  readonly toolkitId: string;
+  readonly toolName: string;
+  readonly readOnly: boolean;
+  readonly idempotent: boolean;
+  readonly timeoutMs: number;
+}
+
+export async function dispatchDeviceToolWithMeta(
   ctx: HostToolsContext,
   names: readonly string[],
   args: Record<string, unknown>,
   signal?: AbortSignal,
   generation = ctx.getGeneration?.() as number | undefined,
-): Promise<ToolCallResponse> {
+): Promise<{ response: ToolCallResponse; meta: DispatchedDeviceToolMeta }> {
   const { port, deviceId } = ctx;
   const toolkits = await port.listTools(deviceId, { signal });
   for (const name of names) {
@@ -45,10 +53,38 @@ export async function dispatchDeviceTool(
         throw err;
       }
       if (writeAction && didToolWriteAction(response)) ctx.onWriteActionLatched?.(name);
-      return response;
+      return {
+        response,
+        meta: {
+          toolkitId: toolkit.toolkitId,
+          toolName: spec.name,
+          readOnly: spec.readOnly === true,
+          idempotent: spec.idempotent === true,
+          timeoutMs: ctx.toolDispatcher.resolveTimeoutMs(spec),
+        },
+      };
     }
   }
-  return { ok: false, summary: "Device does not expose the requested tool", error: "UNKNOWN_TOOL", fatal: false };
+  return {
+    response: { ok: false, summary: "Device does not expose the requested tool", error: "UNKNOWN_TOOL", fatal: false },
+    meta: {
+      toolkitId: ctx.pluginId,
+      toolName: names[0] ?? "unknown",
+      readOnly: false,
+      idempotent: false,
+      timeoutMs: OSP_TIMEOUTS_MS.TOOL_DEFAULT,
+    },
+  };
+}
+
+export async function dispatchDeviceTool(
+  ctx: HostToolsContext,
+  names: readonly string[],
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+  generation = ctx.getGeneration?.() as number | undefined,
+): Promise<ToolCallResponse> {
+  return (await dispatchDeviceToolWithMeta(ctx, names, args, signal, generation)).response;
 }
 
 const screenshotSchema = z.object({
@@ -79,7 +115,11 @@ const reviewSchema = z.object({
 });
 
 function reply(details: Record<string, unknown>) {
-  return { content: [{ type: "text" as const, text: truncateForTextBlock(JSON.stringify(details), 4096) }], details };
+  return {
+    content: [{ type: "text" as const, text: truncateForTextBlock(JSON.stringify(details), 4096) }],
+    details,
+    ...(details.ok === false ? { isError: true } : {}),
+  };
 }
 
 export function createDeviceHostTools(ctx: HostToolsContext, extension?: CorePiExtensionHooks): HostToolDefinition[] {

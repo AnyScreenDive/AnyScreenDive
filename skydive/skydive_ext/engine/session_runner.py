@@ -25,6 +25,7 @@ from skydive_ext.report.forensics import StageForensicsManager
 from skydive_ext.report.recorder import EventReporter
 from skydive_ext.tools.protocol import AppToolkit
 
+from . import _session_ops as _sops
 from . import credentials as _cr
 from . import replan_policy as _rp
 from . import runtime_hooks as _rh
@@ -66,6 +67,7 @@ class SessionCoordinator(SessionStageMixin):
         default_meta: SplitMeta | None = None, split_fn: Callable[..., Awaitable[SplitPlan]] | None = None,
         split_kwargs: dict[str, Any] | None = None, startup_capture: StartupCaptureHandle | None = None,
         stop_event: asyncio.Event | None = None, token_tracker: Any | None = None,
+        run_started_mono: float | None = None,
     ) -> None:
         self._plan_input, self.device, self.cfg = plan, device, cfg
         self._registry, self._toolkit, self._provided_llm = registry, toolkit, llm
@@ -75,8 +77,10 @@ class SessionCoordinator(SessionStageMixin):
         self._split_fn, self._split_kwargs, self._startup_capture = split_fn, split_kwargs, startup_capture
         self._stop_event = stop_event
         self._provided_token_tracker = token_tracker
-        self._run_started_mono = time.monotonic()
+        self._run_started_mono = float(run_started_mono) if run_started_mono is not None else time.monotonic()
         self._early_prompts: list[tuple[str, str]] = []
+        self._early_split_progress: list[tuple[int, dict[str, Any]]] = []
+        self._splitter_elapsed_ms: float | None = None
         self._recording_finalized = False
         self.run_id = cfg.run_id or f"{cfg.case_name}_{uuid.uuid4().hex[:8]}"
         self.started_at_ms, self.run_dir = _sh._now_ms(), Path(cfg.runs_dir) / self.run_id
@@ -178,8 +182,15 @@ class SessionCoordinator(SessionStageMixin):
             kw["raw_goal"], kw["stage_outline"] = self.plan.raw_goal, done_items + pend_items
         _sh._safe_call(self.active_auditor, "set_run_context", **kw)
 
+    def _wall_deadline(self) -> float | None:
+        return _sh.wall_deadline_monotonic(self._run_started_mono, self.cfg.max_wall_sec)
+
     def _emit_plan(self, stages: Sequence[SplitStep], *, replan_attempt: int | None = None) -> None:
-        meta = {**self.base_run_meta, **({"replan_attempt": replan_attempt} if replan_attempt is not None else {})}
+        base_meta = (
+            {k: v for k, v in self.base_run_meta.items() if k != "splitter"}
+            if replan_attempt is not None else self.base_run_meta
+        )
+        meta = {**base_meta, **({"replan_attempt": replan_attempt} if replan_attempt is not None else {})}
         ev = _rs.RunPlanEvent(
             run_id=self.run_id, case_name=self.cfg.case_name, platform=self.device.platform, serial=self.device.serial,
             package_name=self.cfg.target_package, model=self.model, stages=_rp.serialize_plan_stages(stages),
@@ -215,6 +226,11 @@ class SessionCoordinator(SessionStageMixin):
             }
             if cancel_targets:
                 _sh._safe_call(self.active_auditor, "cancel_stages", cancel_targets)
+            for out in self.stage_outcomes:
+                if out.stage_index in marked:
+                    _sh._emit_to_reporter(
+                        self.active_reporter, _sh.finalize_stage_outcome(out, superseded_indices=self.superseded_stage_indices)
+                    )
         self.pending_steps = new_steps
         self.next_stage_index += len(self.pending_steps)
         self._register_steps(self.pending_steps)
@@ -277,10 +293,24 @@ class SessionCoordinator(SessionStageMixin):
                 "platform": self.device.platform, "package_name": self.cfg.target_package, "app_mode": self.cfg.app_mode,
                 "slot_id": self.cfg.slot_id, "chunk_steps": self.cfg.chunk_steps, "stateful_kv": self.cfg.stateful_kv,
                 **({"thinking_level": self.cfg.thinking_level} if self.cfg.thinking_level else {}),
-                **({"on_prompt": lambda name, content: self._early_prompts.append((name, content))} if self._split_fn is None else {}),
+                **(
+                    {
+                        "on_prompt": lambda name, content: self._early_prompts.append((name, content)),
+                        "on_progress": lambda ev_data: self._early_split_progress.append((_sh._now_ms(), dict(ev_data))),
+                    }
+                    if self._split_fn is None else {}
+                ),
                 **(self._split_kwargs or {}),
             }
-            self.plan = await (self._split_fn or split_case_intent)(goal_txt, **skw)
+            if self._split_fn is None and (dl := self._wall_deadline()) is not None:
+                skw["deadline_monotonic"] = dl
+                if (rem := _sh.remaining_budget_s(dl)) is not None:
+                    skw["wall_timeout_s"] = max(0.5, rem)
+            split_t0 = time.perf_counter()
+            self.plan = await _sh.await_with_deadline(
+                (self._split_fn or split_case_intent)(goal_txt, **skw), self._wall_deadline()
+            )
+            self._splitter_elapsed_ms = round((time.perf_counter() - split_t0) * 1000.0, 1)
         else:
             self.plan = self._plan_input
         if self._provided_llm is None:
@@ -313,6 +343,9 @@ class SessionCoordinator(SessionStageMixin):
         if hasattr(self.device, "coord_space"):
             with contextlib.suppress(Exception):
                 self.device.coord_space = p.coord_space  # type: ignore[attr-defined]
+        if hasattr(self.device, "_deadline_monotonic"):
+            with contextlib.suppress(Exception):
+                self.device._deadline_monotonic = self._wall_deadline()  # type: ignore[attr-defined]
         stream_stderr = cfg.stream_digest and os.environ.get("SKYDIVE_STREAM_DIGEST", "1") != "0"
         self.active_reporter = (
             self._provided_reporter if self._provided_reporter is not None
@@ -324,6 +357,13 @@ class SessionCoordinator(SessionStageMixin):
         for pname, pcontent in self._early_prompts:
             _sh._safe_call(self.active_reporter, "record_prompt", pname, pcontent)
         self._early_prompts.clear()
+        if self._early_split_progress:
+            for ts_sp, sp_ev in self._early_split_progress:
+                self._emit_checkpoint(0, "splitter_progress", ts_ms=ts_sp, data=sp_ev)
+            self.base_run_meta.setdefault(
+                "splitter", _sh.summarize_split_progress(self._early_split_progress, elapsed_ms=self._splitter_elapsed_ms)
+            )
+            self._early_split_progress.clear()
         ext_llm = (
             invoke_flexible(
                 ext.llm_client_factory,
@@ -339,7 +379,7 @@ class SessionCoordinator(SessionStageMixin):
         )
         self.active_llm = self._provided_llm or ext_llm or _rh.ExtDualModeLLM(
             self.app_cfg.llm, profile=p, session_id=self.run_id, slot_id=cfg.slot_id,
-            stateful_kv=cfg.stateful_kv, provider=cfg.provider,
+            stateful_kv=cfg.stateful_kv, provider=cfg.provider, deadline_monotonic=self._wall_deadline(),
         )
         self.run_context = {"platform": self.device.platform, "env": self.plan.meta.env, "swimlane": self.plan.meta.swimlane}
         self.pending_steps = list(self.plan.steps)
@@ -366,11 +406,13 @@ class SessionCoordinator(SessionStageMixin):
                 on_result=lambda res: _sh._emit_to_reporter(self.active_reporter, res),
                 raw_goal=self.plan.raw_goal, run_context=self.run_context, stage_outline=outline,
                 thinking_level=cfg.thinking_level, reporter=self.active_reporter, run_dir=self.run_dir,
+                deadline_monotonic=self._wall_deadline(),
             )
         self.executor = CompositeMobileExecutor(
             self.device, registry=self._registry, toolkit=self._toolkit, target_package=cfg.target_package,
             coord_space=self.app_cfg.agent.coord_space, global_urls=self.plan.meta.urls,
             tool_timeout_s=cfg.tool_timeout_s, on_tool_event=self._on_tool_event,
+            has_write_action=self.run_has_write_action,
             tool_arg_enricher=lambda name, args: _enrich_tool_args(
                 name, args, self.plan, toolkit=self.active_tk or (self.executor._active_toolkit() if self.executor else None)
             ),
@@ -404,69 +446,7 @@ class SessionCoordinator(SessionStageMixin):
             ext.coordinator_hooks.on_init_components(self)
 
     async def _fresh_frame_provider(self, next_seq: int) -> ScreenFrame | None:
-        from skydive_ext.extensions import get_active_extension
-
-        assert self.executor is not None
-        self.frame_seq = max(self.frame_seq, next_seq)
-        fr = _sh._pick_freshest_frame(self.device, self.executor)
-        if fr is None:
-            ch = get_active_extension().coordinator_hooks
-            retry_s = float(ch.fresh_frame_retry_timeout_s) if ch is not None else 0.0
-            if retry_s > 0.0:
-                reconnected = False
-                cold_start = getattr(self, "_last_valid_frame", None) is None
-                platform = str(getattr(self.device, "platform", "") or "").lower()
-                harmony = platform == "harmony"
-                cold_min_s = 30.0 if harmony else 10.0
-                wait_s = max(retry_s, cold_min_s) if cold_start else retry_s
-                t_start = time.monotonic()
-                dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else wait_s)
-                while fr is None and (rem := dl - time.monotonic()) > 0:
-                    t0 = time.monotonic()
-                    with contextlib.suppress(Exception):
-                        fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
-                    if fr is None and not harmony and callable(cap := getattr(self.device, "capture_screen_frame", None)):
-                        with contextlib.suppress(Exception):
-                            fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
-                    if fr is not None or getattr(self.device, "_stopped", False):
-                        break
-                    if not reconnected and not harmony and (time.monotonic() - t_start) >= 3.0:
-                        reconnected = True
-                        tk = self.active_tk or (self.executor._active_toolkit() if self.executor else None)
-                        if tk is not None and any(getattr(s, "name", "") == "reconnect" for s in tk.specs()):
-                            with contextlib.suppress(Exception):
-                                await tk.call("reconnect", {}, self.device)
-                    elif not cold_start and (time.monotonic() - t0) < 0.05:
-                        break
-                    if (rem2 := dl - time.monotonic()) > 0:
-                        await asyncio.sleep(min(0.15, rem2))
-            else:
-                reconnected = False
-                t_start = time.monotonic()
-                platform = str(getattr(self.device, "platform", "") or "").lower()
-                harmony = platform == "harmony"
-                wait_s = 30.0 if harmony else 6.0
-                dl = t_start + (0.2 if getattr(self.device, "_stopped", False) else wait_s)
-                while fr is None and (rem := dl - time.monotonic()) > 0:
-                    with contextlib.suppress(Exception):
-                        fr = await self.device.wait_for_frame(after_seq=0, timeout_ms=min(1500, max(200, int(rem * 1000))))
-                    if fr is None and not harmony and callable(cap := getattr(self.device, "capture_screen_frame", None)):
-                        with contextlib.suppress(Exception):
-                            fr = await cap(seq=self.frame_seq, max_edge=self.profile.watch_max_edge, quality=self.profile.jpeg_quality)
-                    if fr is not None or getattr(self.device, "_stopped", False):
-                        break
-                    if not reconnected and not harmony and (time.monotonic() - t_start) >= 1.8:
-                        reconnected = True
-                        tk = self.active_tk or (self.executor._active_toolkit() if self.executor else None)
-                        if tk is not None and any(getattr(s, "name", "") == "reconnect" for s in tk.specs()):
-                            with contextlib.suppress(Exception):
-                                await tk.call("reconnect", {}, self.device)
-                    if (rem2 := dl - time.monotonic()) > 0:
-                        await asyncio.sleep(min(0.2, rem2))
-        enc = self._enc(fr)
-        if enc is not None:
-            self._last_valid_frame = enc
-        return enc
+        return await _sops.fetch_fresh_frame_with_retry(self, next_seq)
 
     def _sync_frame_provider(self, next_seq: int) -> ScreenFrame:
         assert self.executor is not None
@@ -522,8 +502,11 @@ class SessionCoordinator(SessionStageMixin):
                 continue
             ns: _rs.StageStatus = out.status
             if out.status == "pass" and ar.verdict != "skipped" and not ar.ok:
-                ns = "impossible" if ar.verdict == "impossible" else "fail"
-            self.stage_outcomes[i] = out.model_copy(update={"audit": ar, "status": ns})
+                ns = "inconclusive" if _vd.is_inconclusive_verdict(ar.verdict) else "fail"
+            self.stage_outcomes[i] = updated = out.model_copy(update={"audit": ar, "status": ns})
+            _sh._emit_to_reporter(
+                self.active_reporter, _sh.finalize_stage_outcome(updated, superseded_indices=self.superseded_stage_indices)
+            )
 
     def _sync_completed_audits(self) -> None:
         if hasattr(self.active_auditor, "completed_results"):
@@ -539,56 +522,15 @@ class SessionCoordinator(SessionStageMixin):
     ) -> str:
         await self._emit_progress_hook("reflection_start", verb="reflect", summary="replanning recovery steps")
         self._sync_completed_audits()
+        rem = _sh.remaining_budget_s(self._wall_deadline())
+        if rem is not None and rem < _sops.MIN_REPLAN_BUDGET_S:
+            return "none"
         self.replan_count += 1
         self.recovery.record_attempt(replan_reason)
-        rb, rk, rm, rd = self._strong_endpoint()
-        extra_note = f"Triggering stage S{step.index}: status={outcome.status}, error={outcome.error or ''}"
-        rkw: dict[str, Any] = {
-            "raw_goal": self.plan.raw_goal, "replan_reason": replan_reason,
-            "execution_context": self._build_execution_context(extra_note=extra_note),
-            "default_meta": self.plan.meta,
-            "base_url": rb, "api_key": rk, "model": rm, "dialect": rd, "provider": self.cfg.provider, "slot_id": self.cfg.slot_id,
-            "stateful_kv": self.cfg.stateful_kv,
-            **({"chunk_steps": True} if self.cfg.chunk_steps else {}),
-        }
-        if self._registry is not None:
-            if callable(hints_fn := getattr(self._registry, "splitter_hints", None)):
-                rkw["splitter_hints"] = hints_fn()
-            if callable(setup_fn := getattr(self._registry, "setup_tools", None)):
-                rkw["setup_tools"] = setup_fn()
-            if callable(all_fn := getattr(self._registry, "list_all_tools", None)):
-                rkw["declared_tools"] = [sp for specs in all_fn().values() for sp in specs]
-        elif self.active_tk is not None:
-            if callable(hints_fn := getattr(self.active_tk, "splitter_hints", None)):
-                rkw["splitter_hints"] = hints_fn()
-            tools = list(self.active_tk.list_tools())
-            rkw["setup_tools"] = [sp for sp in tools if sp.is_setup_tool]
-            rkw["declared_tools"] = tools
-        if self._replan_fn is None:
-            async def _on_prog(ev_data: dict[str, Any], *, _idx: int = step.index) -> None:
-                ts_now = _sh._now_ms()
-                self._emit_checkpoint(_idx, "replan_progress", ts_ms=ts_now, data=dict(ev_data))
-                await self._emit_progress_hook(
-                    "split_progress",
-                    stage=int(ev_data.get("attempt") or 1),
-                    total_stages=int(ev_data.get("total_attempts") or 1),
-                    verb=str(ev_data.get("kind") or "attempt_start"),
-                    raw=str(ev_data.get("reasoning_effort") or ""),
-                    summary=str(ev_data.get("message") or ""),
-                    stage_goal=str(ev_data.get("detail") or ""),
-                    ts_ms=ts_now,
-                )
-
-            rkw.update({
-                "platform": self.device.platform, "package_name": self.cfg.target_package,
-                "app_mode": self.cfg.app_mode, "on_progress": _on_prog,
-                "on_prompt": lambda name, content: _sh._safe_call(self.active_reporter, "record_prompt", name, content),
-            })
-            if self.cfg.thinking_level:
-                rkw["thinking_level"] = self.cfg.thinking_level
+        rkw, deadline = _sops.build_replan_kwargs(self, step, outcome, replan_reason)
         new_plan, fseq = None, (settled_frame.seq if settled_frame is not None else 0)
         try:
-            new_plan = await (self._replan_fn or replan_case_intent)(**rkw)
+            new_plan = await _sh.await_with_deadline((self._replan_fn or replan_case_intent)(**rkw), deadline)
         except Exception as exc:
             _log.warning("Replan attempt %d failed at stage S%d: %s", self.replan_count, step.index, exc, exc_info=True)
             err_data = {"attempt": self.replan_count, "reason": replan_reason, "error": str(exc), "error_type": type(exc).__name__}
@@ -628,10 +570,14 @@ class SessionCoordinator(SessionStageMixin):
 
     def _append_synthetic(self, step: SplitStep, status: _rs.StageStatus, error: str) -> None:
         vid = self._video_offset_ms()
-        self.stage_outcomes.append(_rs.StageOutcome(
+        out = _rs.StageOutcome(
             run_id=self.run_id, stage_index=step.index, stage_name=f"S{step.index}", goal=step.action,
             status=status, steps=0, elapsed_ms=0.0, video_start_ms=vid, video_end_ms=vid, error=error,
-        ))
+        )
+        self.stage_outcomes.append(out)
+        _sh._emit_to_reporter(
+            self.active_reporter, _sh.finalize_stage_outcome(out, superseded_indices=self.superseded_stage_indices)
+        )
 
     async def _run_stages(self, startup_peaks: list[_st.PeakSample]) -> None:
         upstream_primary_failed = first_stage_dispatched = False
@@ -660,11 +606,11 @@ class SessionCoordinator(SessionStageMixin):
             self.stage_seen_sigs.clear()
             self.stage_visited_urls.clear()
             self._track_stage_url()
-            if self.cfg.max_wall_sec > 0 and (time.monotonic() - self.post_login_t0) >= self.cfg.max_wall_sec:
+            if self.cfg.max_wall_sec > 0 and (time.monotonic() - self._run_started_mono) >= self.cfg.max_wall_sec:
                 self._append_synthetic(step, "timeout", "wall_budget_exceeded")
                 break
             is_recovery = self.recovery.active_recovery_stage_index == step.index
-            deadline = (self.post_login_t0 + self.cfg.max_wall_sec) if self.cfg.max_wall_sec > 0 else None
+            deadline = self._wall_deadline()
             outcome, s2_reason, settled = await self._execute_stage(
                 step, deadline_monotonic=deadline, is_recovery=is_recovery,
                 startup_peaks=[] if first_stage_dispatched else startup_peaks,
@@ -681,6 +627,9 @@ class SessionCoordinator(SessionStageMixin):
                 outcome = await self._with_forensics(outcome)
             self.stage_outcomes.append(outcome)
             self.total_steps_count += outcome.steps
+            _sh._emit_to_reporter(
+                self.active_reporter, _sh.finalize_stage_outcome(outcome, superseded_indices=self.superseded_stage_indices)
+            )
             is_unknown = bool(outcome.meta.get("outcome_unknown") or outcome.error == "outcome_unknown")
             direct = None if is_unknown else _rp.check_entry_stage_direct_retry(
                 outcome, stage_outcomes=self.stage_outcomes, superseded_stage_indices=self.superseded_stage_indices,
@@ -690,13 +639,14 @@ class SessionCoordinator(SessionStageMixin):
                 self._schedule_entry_retry(direct)
                 continue
             wants_replan, r_reason = bool(s2_reason), s2_reason
-            within_wall = self.cfg.max_wall_sec <= 0 or (time.monotonic() - self.post_login_t0) < self.cfg.max_wall_sec
+            rem_wall = _sh.remaining_budget_s(deadline)
+            within_wall = rem_wall is None or rem_wall >= _sops.MIN_REPLAN_BUDGET_S
             can_replan = (
                 not is_unknown and self.replan_count < max(0, int(self.cfg.max_replans))
                 and self.recovery.consecutive_attempts < self.recovery.max_consecutive_attempts
                 and bool(self.plan.raw_goal.strip()) and outcome.status != "timeout" and within_wall
             )
-            if not wants_replan and can_replan and outcome.status in ("impossible", "fail", "max_steps"):
+            if not wants_replan and can_replan and outcome.status in ("impossible", "inconclusive", "fail", "max_steps"):
                 self._sync_completed_audits()
                 with contextlib.suppress(Exception):
                     wants_replan, r_reason = await self.runtime.diagnose_for_replan(
@@ -710,9 +660,9 @@ class SessionCoordinator(SessionStageMixin):
                     break
             if not step.conditional and outcome.status != "pass":
                 upstream_primary_failed = True
-            if outcome.status in ("impossible", "timeout") or is_unknown or (is_recovery and outcome.status != "pass"):
+            if outcome.status in ("impossible", "inconclusive", "timeout") or is_unknown or (is_recovery and outcome.status != "pass"):
                 if is_recovery and outcome.status != "pass" and not is_unknown:
-                    final_st: _rs.StageStatus = "impossible" if outcome.status != "timeout" else "timeout"
+                    final_st: _rs.StageStatus = "inconclusive" if outcome.status != "timeout" else "timeout"
                     err_sum = self.recovery.format_terminal_summary(outcome.error)
                     self.stage_outcomes[-1] = self.stage_outcomes[-1].model_copy(update={"status": final_st, "error": err_sum})
                 break
@@ -776,175 +726,21 @@ class SessionCoordinator(SessionStageMixin):
             _sh._safe_call(self.active_reporter, "mark_exec_timer_start", "post_login")
             if self.fatal_error is None:
                 await self._run_stages(startup_peaks)
-            if self.executor is not None and getattr(self.executor, "has_write_action", False):
-                self.run_has_write_action = True
-            write_tools: list[str] = []
-            for src in (self.executor, self.active_tk, self._toolkit):
-                if src is None:
-                    continue
-                if getattr(src, "has_write_action", False):
-                    self.run_has_write_action = True
-                for name in getattr(src, "attempted_write_tools", ()) or ():
-                    clean = str(name).strip()
-                    if clean and clean not in write_tools:
-                        write_tools.append(clean)
+            write_tools = _sops.collect_write_tools(self)
             pending_audits = list(getattr(self.active_auditor, "pending_stage_indices", []) or [])
             await self._emit_progress_hook("audit_drain", verb="audit", pending_stages=pending_audits)
-            self._attach_audits(await self.active_auditor.drain())
-            # Tightened post-drain re-audit: ONLY when an earlier read-only/locate stage exited with steps == 0
-            # (premature zero-action done) and the immediately following stage interacted on the same page
-            # (no navigation/open_url) and passed. Always records the actual re-audited frame path.
-            active_outcomes = [o for o in self.stage_outcomes if o.stage_index not in self.superseded_stage_indices and o.status != "skipped"]
-            if len(active_outcomes) >= 2 and self.active_auditor is not None and hasattr(self.active_auditor, "enqueue"):
-                reaudit_pairs: list[tuple[_rs.StageOutcome, _rs.StageOutcome, dict[str, Any]]] = []
-                for prev_o, next_o in zip(active_outcomes, active_outcomes[1:], strict=False):
-                    next_meta = self.step_meta_by_index.get(next_o.stage_index) or {}
-                    prev_meta = self.step_meta_by_index.get(prev_o.stage_index) or {}
-                    if (
-                        prev_o.steps == 0
-                        and prev_o.audit is not None
-                        and prev_o.audit.verdict != "skipped"
-                        and not prev_o.audit.ok
-                        and next_o.status == "pass"
-                        and next_o.steps >= 1
-                        and not next_meta.get("open_url")
-                        and (step_obj := prev_meta.get("step")) is not None
-                    ):
-                        reaudit_pairs.append((prev_o, next_o, {"step": step_obj}))
-                final_frame = self._enc(
-                    _sh._pick_freshest_frame(self.device, self.executor) if self.executor is not None else self.device.get_latest_frame()
-                )
-                if reaudit_pairs and final_frame is not None:
-                    enqueued_meta: dict[int, tuple[int, list[str]]] = {}
-                    for prev_o, next_o, meta_d in reaudit_pairs:
-                        step_obj = meta_d["step"]
-                        final_fp = (
-                            self._save_frame(final_frame, "checkpoint", stage_index=prev_o.stage_index, suffix="reaudit")
-                            or next((c.frame_path for c in reversed(next_o.checkpoints) if c.frame_path), None)
-                            or (next_o.audit.frame_paths[-1] if (next_o.audit and next_o.audit.frame_paths) else None)
-                        )
-                        re_paths = [final_fp] if final_fp else list(prev_o.audit.frame_paths if prev_o.audit else ())
-                        enqueued_meta[prev_o.stage_index] = (next_o.stage_index, re_paths)
-                        self.active_auditor.enqueue(
-                            stage_index=prev_o.stage_index, action=step_obj.action, assert_spec=step_obj.assert_spec,
-                            frame=final_frame, context_frames=[], frame_paths=re_paths,
-                            extra_facts={"reaudit": f"same_page_frame_after_S{next_o.stage_index}_from_zero_action_S{prev_o.stage_index}"},
-                            sub_assertions=step_obj.sub_assertions, sub_actions=step_obj.sub_actions,
-                            sub_assertion_anchors=step_obj.sub_assertion_anchors, wait_for_prior=False,
-                        )
-                    re_results = await self.active_auditor.drain()
-                    re_by_st = {ar.stage_index: ar for ar in re_results if ar.ok and ar.verdict == "pass"}
-                    for i, out in enumerate(self.stage_outcomes):
-                        if (ar := re_by_st.get(out.stage_index)) is not None and (info := enqueued_meta.get(out.stage_index)):
-                            next_si, re_paths = info
-                            updated_meta = {**dict(ar.meta or {}), "reaudited_from_stage": next_si, "reaudited_zero_action": True}
-                            why = f"[re-audited on final settled frame after zero-action S{out.stage_index} (post-S{next_si})] {ar.why}"
-                            updated_ar = ar.model_copy(update={"frame_paths": re_paths, "why": why, "meta": updated_meta})
-                            self.stage_outcomes[i] = out.model_copy(update={"audit": updated_ar, "status": "pass"})
+            self._attach_audits(await _sh.drain_auditor(self.active_auditor, timeout_s=_sh.remaining_budget_s(self._wall_deadline())))
+            await _sops.maybe_reaudit_zero_action_stages(self)
             for i, out in enumerate(self.stage_outcomes):
                 if out.stage_index not in self.superseded_stage_indices and out.status not in ("pass", "skipped") and not out.forensics_path:
                     self.stage_outcomes[i] = await self._with_forensics(out)
-            finalized_outcomes: list[_rs.StageOutcome] = []
-            for out in self.stage_outcomes:
-                upd: dict[str, Any] = {}
-                has_audit = out.audit is not None and str(out.audit.verdict or "").strip().lower() not in ("", "skipped")
-                if (out.stage_index not in self.superseded_stage_indices and out.status != "skipped") or has_audit:
-                    upd["verification_state"] = _vd.resolve_verification_state(
-                        out.audit.verdict if out.audit is not None else None,
-                        audit_ok=out.audit.ok if out.audit is not None else None,
-                        has_audit=out.audit is not None,
-                    )
-                    if out.audit is not None and isinstance(out.audit.meta, dict) and out.audit.meta.get("observed"):
-                        upd["audit_observed"] = str(out.audit.meta["observed"])
-                finalized_outcomes.append(out.model_copy(update=upd) if upd else out)
-            self.stage_outcomes = [_sh._redact_report_model(o) for o in finalized_outcomes]
-            for out in self.stage_outcomes:
-                _sh._emit_to_reporter(self.active_reporter, out)
-            active_done, expected = _rp.compute_active_stage_totals(self.stage_outcomes, self.pending_steps)
-            classes = [
-                "skipped" if _rp.is_superseded_stage(o) else _vd.stage_outcome_class(
-                    o.status, o.audit.model_dump() if o.audit is not None else None
-                )
+            self.stage_outcomes = [
+                _sh._redact_report_model(_sh.finalize_stage_outcome(o, superseded_indices=self.superseded_stage_indices))
                 for o in self.stage_outcomes
             ]
-            passed = sum(1 for c in classes if c == "pass")
-            impossible = sum(1 for c in classes if c == "inconclusive")
-            raw_failed = sum(1 for c in classes if c == "fail")
-            failed = max(1, raw_failed) if self.fatal_error is not None else raw_failed
-            run_outcome = _vd.compute_run_outcome(
-                passed_stages=passed, failed_stages=failed, inconclusive_stages=impossible, total_stages=expected,
-                has_fatal_error=self.fatal_error is not None, explicit_ok=(active_done == expected and failed == 0 and impossible == 0),
-            )
-            run_ok = run_outcome == "pass"
-            await _sh._refresh_osp_web_forensics(self.device)
-            failure_kind = _vd.resolve_failure_kind(
-                outcome=run_outcome, fatal_error=self.fatal_error or "",
-                stages=[o.model_dump() for o in self.stage_outcomes],
-            )
-            total_wall = (
-                float(self.active_reporter.total_wall_sec())
-                if callable(getattr(self.active_reporter, "total_wall_sec", None))
-                else round(time.monotonic() - self._run_started_mono, 3)
-            )
-            meta = {
-                **self.base_run_meta,
-                **({"fatal_error": self.fatal_error} if self.fatal_error else {}),
-                **({"setup_forensics": self.setup_forensics} if self.setup_forensics else {}),
-                **({"replan_count": self.replan_count} if self.replan_count > 0 else {}),
-                "total_wall_sec": total_wall,
-                "planned_stage_count": expected,
-                "pending_stage_count": len(self.pending_steps),
-                "superseded_stage_count": len(self.superseded_stage_indices),
-                **({"failure_kind": failure_kind} if failure_kind else {}),
-                **({"attempted_write_tools": write_tools} if write_tools else {}),
-                **({"token_usage": token_tracker.to_dict(), "total_tokens": token_tracker.total_tokens} if token_tracker.has_usage else {}),
-            }
-            if self.device.platform == "web":
-                from skydive_ext.report.forensics import _freeze_web_state
-
-                web_state = _freeze_web_state(self.device)
-                ms = web_state.get("mock_summary")
-                if any(web_state.get(k) for k in ("cookie_warnings", "console_errors", "http_errors", "failed_requests")) or (
-                    isinstance(ms, dict) and (ms.get("total_rules") or ms.get("total_hits"))
-                ):
-                    meta["web_forensics"] = web_state
-            ledger_list = self.active_auditor.ledger.to_list() if hasattr(self.active_auditor, "ledger") else []
-            # Stop recording before write_final so recording.mp4 is flushed and linked into digest/report.html.
-            await self._finalize_recording()
-            summary = _rs.RunSummary(
-                run_id=self.run_id, case_name=self.cfg.case_name, platform=self.device.platform, serial=self.device.serial,
-                ok=run_ok, passed=run_ok, outcome=run_outcome, passed_stages=passed, failed_stages=failed,
-                impossible_stages=impossible, inconclusive_count=impossible, total_stages=active_done,
-                total_steps=self.total_steps_count, wall_ms=round((time.monotonic() - (self.post_login_t0 or time.monotonic())) * 1000.0, 1),
-                total_wall_sec=total_wall, failure_kind=failure_kind, attempted_write_tools=write_tools,
-                recording_path=self.recording_path, stages=self.stage_outcomes, started_at_ms=self.started_at_ms,
-                finished_at_ms=_sh._now_ms(), has_write_action=self.run_has_write_action, cross_stage_ledger=ledger_list, meta=meta,
-            )
-            if hasattr(self.active_reporter, "write_final"):
-                wrote = False
-                write_err: str | None = None
-                try:
-                    wrote = self.active_reporter.write_final(summary) is not None or (self.run_dir / "report.html").exists()
-                except Exception as exc:
-                    write_err = str(exc)
-                    _log.exception("Failed to write final report artifacts for %s", self.run_id)
-                if wrote:
-                    if not summary.report_path:
-                        summary = summary.model_copy(update={"report_path": "report.html"})
-                    if (self.run_dir / "summary.json").exists():
-                        with contextlib.suppress(Exception):
-                            summary = _rs.RunSummary.model_validate_json((self.run_dir / "summary.json").read_text(encoding="utf-8"))
-                else:
-                    err_meta = dict(summary.meta)
-                    err_meta["report_write_error"] = write_err or "write_final returned None without creating report.html"
-                    summary = summary.model_copy(update={"report_path": None, "meta": err_meta})
-                    with contextlib.suppress(OSError):
-                        (self.run_dir / "summary.json").write_text(
-                            summary.model_dump_json(indent=2), encoding="utf-8"
-                        )
-            else:
-                _sh._emit_to_reporter(self.active_reporter, summary)
-            return _sh._redact_report_model(summary)
+            for out in self.stage_outcomes:
+                _sh._emit_to_reporter(self.active_reporter, out)
+            return await _sops.build_and_write_run_summary(self, token_tracker=token_tracker, write_tools=write_tools)
         finally:
             ACTIVE_TOKEN_TRACKER.reset(token_ctx)
             if callable(set_sw_rep := getattr(self.device, "set_target_switch_reporter", None)):

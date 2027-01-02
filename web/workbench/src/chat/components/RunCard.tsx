@@ -8,8 +8,10 @@ import { toRunCardActionDTO } from "../../extensions/types.ts";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import {
   formatActionLabel, formatCompilingDetail, formatCompilingHeadline, formatEffortBadge,
-  formatRunErrorText, formatTickDurationMs, normalizeChineseEllipsis, normalizeLiveLine,
-  stripInconclusiveSuffix, TICK_MODE_LABELS, TIER_LABELS,
+  formatRunErrorText, formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs,
+  localizeLiveRunProgressLine, localizedRunStatusToken, normalizeChineseEllipsis,
+  normalizeLiveLine, normalizeRunStatusToken, stripInconclusiveSuffix, TICK_MODE_LABELS,
+  TIER_LABELS,
 } from "../lib/runCardFormatters";
 import { formatElapsedSec, useLiveElapsedSec } from "../lib/timeFormat";
 import { safeChatUrl } from "../lib/safeUrl.ts";
@@ -17,9 +19,9 @@ import { cx } from "../lib/ui";
 import { computeRunCardHeaderCounts, resolveRunVideoSources } from "../lib/videoSourceResolver";
 import { useHostTransport } from "../transport";
 import {
-  isInconclusiveVerdict, isRunCardInconclusive, resolveRunOutcome,
-  resolveStageVerdict, type SwiftActiveRetry, type SwiftActiveSegment, type SwiftRunCard,
-  type SwiftStageItem, type SwiftTickItem,
+  isInconclusiveVerdict, isRunCardInconclusive, isStageFailureStatus, isStageSuperseded,
+  resolveRunOutcome, resolveStageVerdict, type SwiftActiveRetry, type SwiftActiveSegment,
+  type SwiftRunCard, type SwiftStageItem, type SwiftTickItem,
 } from "../types";
 import { PiReviewCard } from "./PiReviewCard";
 import { RichEditorialText } from "./RichEditorialText";
@@ -29,33 +31,48 @@ import { StrongReviewCard } from "./StrongReviewCard";
 
 export { formatRunErrorText };
 
-const isStagePendingAudit = (st: SwiftStageItem): boolean =>
-  !st.isSuperseded && st.execDone && !isInconclusiveVerdict(st.auditVerdict) &&
-  !isInconclusiveVerdict(st.stageStatus) && st.auditPassed == null && !st.auditTier?.trim() && Boolean(st.assertText?.trim());
+const isStagePendingAudit = (st: SwiftStageItem, cardIsTerminal = false): boolean =>
+  !cardIsTerminal && !isStageSuperseded(st) && st.execDone &&
+  (st.verificationState == null || st.verificationState === "executed_unverified") &&
+  !isInconclusiveVerdict(st.auditVerdict) && !isInconclusiveVerdict(st.stageStatus) &&
+  !isStageFailureStatus(st.stageStatus) && !isStageFailureStatus(st.auditVerdict) &&
+  st.auditPassed == null && !st.auditTier?.trim() &&
+  (Boolean(st.assertText?.trim()) || Boolean(st.keyPoints?.length));
 
 function StageRow({
   stage, isActive = false, isLiveCard = false, rowRef,
 }: { stage: SwiftStageItem; isActive?: boolean; isLiveCard?: boolean; rowRef?: (el: HTMLDivElement | null) => void }) {
   const verdict = resolveStageVerdict(stage);
+  const superseded = isStageSuperseded(stage);
   const isInc = verdict === "inconclusive";
+  const isUnverified = verdict === "unverified";
   const isFail = verdict === "fail";
   const isPass = verdict === "pass";
-  const pending = isLiveCard && isStagePendingAudit(stage);
-  const isDone = isPass || (stage.execDone && !pending && !isFail && !isInc);
-  const isExecuting = isActive && !pending && !isDone && !isFail && !isInc;
+  const pending = isLiveCard && isStagePendingAudit(stage, false);
+  const isDone = isPass;
+  const isExecuting = isActive && !pending && !isDone && !isFail && !isInc && !isUnverified && !superseded;
   const showSubActions = Boolean(stage.subActions && stage.subActions.length >= 2 && (!isLiveCard || isExecuting));
   const dotCls = isInc ? "text-chat-amber"
     : isFail ? "text-chat-red"
       : isPass ? "text-chat-green"
         : pending ? "text-chat-accent-text"
-          : isExecuting || isDone ? "text-(--accent)"
-            : "text-chat-tertiary";
+          : isUnverified ? "text-chat-amber"
+            : isExecuting ? "text-(--accent)"
+              : "text-chat-tertiary";
+  const observed = stage.auditObserved?.trim() ?? "";
+  const auditReason = stage.auditReason?.trim() ?? "";
+  const showObserved = observed.length > 0 && observed !== auditReason;
+  const replanRound = typeof stage.supersededByReplan === "number" && stage.supersededByReplan > 0
+    ? stage.supersededByReplan
+    : null;
+  const specificFailLabel = isFail ? formatStageFailureBadge(stage.stageStatus) : null;
   return (
     <div
       ref={rowRef}
       className={cx(
         "stage-row flex items-start gap-[9px] px-1.5 py-1 rounded-[7px] border-l-2",
         isExecuting ? "bg-chat-accent-soft border-chat-accent" : "border-transparent",
+        superseded && "opacity-65",
         pending && !isInc && !isFail && "is-pending",
         isInc && "bg-(--amber-bg)",
       )}
@@ -71,7 +88,7 @@ function StageRow({
         <div className="stage-title-flow text-[13.5px] leading-normal break-words">
           <span className={cx("font-semibold tabular mr-1", pending ? "text-chat-tertiary" : "text-chat-secondary")}>{stage.index}.</span>
           <span className="stage-title-inline">
-            <RichEditorialText text={stage.act} size="sm" muted={pending} />
+            <RichEditorialText text={stage.act} size="sm" muted={pending || superseded} />
           </span>
           {stage.segmentIndex != null && stage.segmentIndex > 1 && <span className="tier-badge align-middle ml-1.5" title={stage.segmentLabel || chatPick(`Segment ${stage.segmentIndex}`, `续段 ${stage.segmentIndex}`)}>{chatPick(`Seg ${stage.segmentIndex}`, `续段 ${stage.segmentIndex}`)}</span>}
           {stage.subActions && stage.subActions.length >= 2 && <>{"\u2060"}<span className="inline align-middle ml-1.5 text-[10.5px] font-medium text-chat-tertiary bg-(--surface-user) border border-chat-border rounded-full px-1.5 py-[1px] whitespace-nowrap tabular">{chatPick(`${stage.subActions.length} sub-steps`, `${stage.subActions.length} 子步`)}</span></>}
@@ -87,32 +104,49 @@ function StageRow({
             <RichEditorialText text={stage.auditReason} size="xs" muted={!isFail && !isInc} danger={isFail} />
           </div>
         )}
+        {showObserved && (
+          <div className="text-[11px] leading-[1.4] text-chat-tertiary break-words">
+            <span className="font-medium">{chatPick("Observed: ", "所见：")}</span>{observed}
+          </div>
+        )}
       </div>
-      {isInc ? <span className="tier-badge is-inconclusive" title={stage.auditReason || chatPick("Insufficient evidence to judge", "当前条件不足，无法判定")}>{chatPick("Inconclusive", "无法判定")}</span>
-        : stage.auditNeedsReview && isPass ? <span className="review-badge is-discrepant" title={stage.auditReviewReason || chatPick("Weak evidence pass; pending Pi review", "弱证据通过，待 Pi 复核")}>{chatPick("Review", "待复核")}</span>
+      {superseded ? (
+        <span className="tier-badge" title={chatPick("Replaced by a later replanned attempt", "该阶段已被后续重规划的新尝试替代")}>
+          {replanRound ? chatPick(`Replanned #${replanRound}`, `已重规划 #${replanRound}`) : chatPick("Replanned", "已重规划")}
+        </span>
+      ) : isFail && specificFailLabel ? (
+        <span className="tier-badge is-failed" title={stage.auditReason || specificFailLabel}>{specificFailLabel}</span>
+      ) : isInc ? <span className="tier-badge is-inconclusive" title={stage.auditReason || chatPick("Insufficient evidence to judge", "当前条件不足，无法判定")}>{chatPick("Inconclusive", "无法判定")}</span>
+        : pending ? (
+          <span className="tier-badge is-auditing inline-flex items-center gap-1 bg-chat-accent-soft text-chat-accent-text">
+            <span className="mini-spinner mini-spinner-sm" aria-hidden="true" />
+            <span>{chatPick("Verifying", "核验中")}</span>
+          </span>
+        ) : isUnverified ? (
+          <span className="tier-badge is-unverified" title={chatPick("Executed, but not independently audited", "步骤已执行，但尚未经过独立审计")}>
+            {chatPick("Executed · not audited", "已执行·未审计")}
+          </span>
+        ) : stage.auditNeedsReview && (isPass || isInc) ? <span className="review-badge is-discrepant" title={stage.auditReviewReason || chatPick("Weak evidence pass; pending Pi review", "弱证据通过，待 Pi 复核")}>{chatPick("Review", "待复核")}</span>
           : stage.auditTier === "1" && isPass ? <span className="tier-badge is-passed" title={chatPick("Tier 1 review", "Tier 1 初审")}>{chatPick("Passed", "已通过")}</span>
             : stage.auditTier ? <span className="tier-badge" title={stage.auditTier === "1" ? chatPick("Tier 1 review", "Tier 1 初审") : undefined}>{TIER_LABELS[stage.auditTier] ?? chatPick("Visual check", "视觉核验")}</span>
-              : pending ? (
-                <span className="tier-badge is-auditing inline-flex items-center gap-1 bg-chat-accent-soft text-chat-accent-text">
-                  <span className="mini-spinner mini-spinner-sm" aria-hidden="true" />
-                  <span>{chatPick("Verifying", "核验中")}</span>
-                </span>
-              ) : null}
+              : null}
     </div>
   );
 }
 
 function resolveActiveStageIndex(stages: SwiftStageItem[], lastTick?: SwiftTickItem): number {
-  const firstInc = stages.find((s) => !s.isSuperseded && !s.execDone && s.auditPassed == null);
+  const active = stages.filter((s) => !isStageSuperseded(s));
+  const pool = active.length ? active : stages;
+  const firstInc = pool.find((s) => !s.execDone && s.auditPassed == null && !isStageFailureStatus(s.stageStatus));
   if (!firstInc) {
-    const pa = stages.find(isStagePendingAudit);
+    const pa = pool.find((s) => isStagePendingAudit(s, false));
     if (pa) return pa.index;
   }
   if (lastTick) {
-    const ts = stages.find((s) => s.index === lastTick.stage);
+    const ts = pool.find((s) => s.index === lastTick.stage && !isStageFailureStatus(s.stageStatus));
     if (ts && (!(ts.execDone || ts.auditPassed != null) || !firstInc)) return ts.index;
   }
-  return firstInc?.index ?? stages[stages.length - 1]?.index ?? 0;
+  return firstInc?.index ?? pool[pool.length - 1]?.index ?? 0;
 }
 
 function RunningStageList({ stages, activeStageIndex }: { stages: SwiftStageItem[]; activeStageIndex: number }) {
@@ -170,9 +204,9 @@ function RunningStageList({ stages, activeStageIndex }: { stages: SwiftStageItem
 function ActiveSubRunPanel({ subRun, kind }: { subRun: SwiftActiveRetry | SwiftActiveSegment; kind: "retry" | "segment" }) {
   const elapsedSec = useLiveElapsedSec(true, subRun.startedAtMs);
   const lastTick = subRun.ticks[subRun.ticks.length - 1];
-  const active = subRun.stages.filter((s) => !s.isSuperseded);
+  const active = subRun.stages.filter((s) => !isStageSuperseded(s));
   const allDone = subRun.status === "running" && active.length > 0 && (subRun.totalStages <= 0 || active.length >= subRun.totalStages) && active.every((s) => s.execDone);
-  const pending = allDone ? active.filter(isStagePendingAudit) : [];
+  const pending = allDone ? active.filter((s) => isStagePendingAudit(s, false)) : [];
   const prefix = kind === "retry" ? chatPick("Retry", "补跑") : chatPick("Segment", "续段");
   const retryRun = kind === "retry" ? (subRun as SwiftActiveRetry) : null;
   const segRun = kind === "segment" ? (subRun as SwiftActiveSegment) : null;
@@ -202,7 +236,7 @@ function ActiveSubRunPanel({ subRun, kind }: { subRun: SwiftActiveRetry | SwiftA
           {formatCompilingDetail(subRun.compilingDetail) && <span className="text-[11px] text-chat-tertiary">{formatCompilingDetail(subRun.compilingDetail)}</span>}
         </div>
       )}
-      {subRun.stages.length > 0 && <RunningStageList stages={subRun.stages} activeStageIndex={resolveActiveStageIndex(subRun.stages, lastTick)} />}
+      {active.length > 0 && <RunningStageList stages={active} activeStageIndex={resolveActiveStageIndex(active, lastTick)} />}
       {allDone ? (
         <div className="live-ticker">
           <span className="mini-spinner" aria-hidden="true" />
@@ -254,10 +288,12 @@ export const RunCard = memo(function RunCard({
   const seekSeqRef = useRef(0);
   const lastTick = card.ticks[card.ticks.length - 1];
   const liveElapsedSec = useLiveElapsedSec(!card.isTerminal, card.startedAtMs);
-  const activeStages = card.stages.filter((s) => !s.isSuperseded);
+  const realStages = card.stages.filter((s) => s.index > 0);
+  const activeStages = realStages.filter((s) => !isStageSuperseded(s));
+  const supersededStages = realStages.filter((s) => isStageSuperseded(s));
   const allExecDone = !card.isTerminal && card.status === "running" && activeStages.length > 0 && (card.totalStages <= 0 || activeStages.length >= card.totalStages) && activeStages.every((s) => s.execDone);
-  const pendingAudit = activeStages.filter(isStagePendingAudit);
-  const activeStageIndex = resolveActiveStageIndex(card.stages, lastTick);
+  const pendingAudit = activeStages.filter((s) => isStagePendingAudit(s, Boolean(card.isTerminal)));
+  const activeStageIndex = resolveActiveStageIndex(realStages, lastTick);
   const totalSteps = card.totalStages > 0 ? card.totalStages : activeStages.length;
   const execDoneCount = activeStages.filter((s) => s.execDone || s.auditPassed != null).length;
   const progressRatio = totalSteps > 0
@@ -266,16 +302,20 @@ export const RunCard = memo(function RunCard({
   const isSubRunLive = Boolean(card.activeRetry || card.activeSegment);
   const isAwaiting = card.isTerminal && !isSubRunLive && Boolean(isTurnActive);
   const hasExecStarted = card.isTerminal || card.ticks.length > 0 || activeStages.some((s) => s.execDone || s.auditPassed != null);
-  const isInc = card.isTerminal && resolveRunOutcome(card) === "inconclusive";
+  const effectiveOutcome = card.isTerminal ? resolveRunOutcome(card) : null;
+  const isInc = card.isTerminal && effectiveOutcome === "inconclusive";
+  const isEffectivePass = effectiveOutcome === "pass";
   const isZeroStageCrash = card.isTerminal && card.totalStages === 0 && (card.status === "failed" || card.status === "interrupted");
   const hasStartupVideo = useMemo(() => (isZeroStageCrash ? resolveRunVideoSources(card).length > 0 : false), [isZeroStageCrash, card]);
   const latestTailLine = useMemo(() => {
     const raw = (liveTailLines ?? []).filter((l) => l.trim().length > 0).at(-1);
-    return raw ? normalizeLiveLine(raw) : null;
+    return raw ? localizeLiveRunProgressLine(raw) : null;
   }, [liveTailLines, isZh]);
   const lastTickDurationLabel = lastTick ? formatTickDurationMs(lastTick.durationMs) : null;
   const needsReview = card.isTerminal && card.status === "passed" && !isInc && !isSubRunLive
     ? activeStages.filter((s) => resolveStageVerdict(s) === "pass" && s.auditNeedsReview === true).length : 0;
+  const unverifiedStages = card.isTerminal && !isInc && !isSubRunLive && !isAwaiting
+    ? activeStages.filter((s) => resolveStageVerdict(s) === "unverified") : [];
 
   const handleSeekEvidence = useCallback(
     (stageIndex: number, videoTimeSec: number | null, frameURLString: string | null) =>
@@ -332,20 +372,18 @@ export const RunCard = memo(function RunCard({
   }, [card.runId]);
 
   const rawStatusText = stripInconclusiveSuffix(card.statusLabel);
-  const localizedStatus = (raw: string | null | undefined): string => {
-    const key = String(raw ?? "").trim().toLowerCase();
-    if (key === "passed" || key === "pass") return chatPick("Passed", "已通过");
-    if (key === "failed" || key === "fail") return chatPick("Failed", "未通过");
-    if (key === "inconclusive") return chatPick("Inconclusive", "无法确认");
-    if (key === "stopped") return chatPick("Stopped", "已停止");
-    if (key === "interrupted") return chatPick("Interrupted", "已中断");
-    if (key === "compiling") return chatPick("Planning…", "规划中…");
-    if (key === "running") return chatPick("Running…", "执行中…");
-    return String(raw ?? "").trim();
-  };
-  const cleanedStatusLabel = localizedStatus(rawStatusText) || localizedStatus(card.status);
+  const statusToken =
+    normalizeRunStatusToken(card.status) ??
+    normalizeRunStatusToken(rawStatusText) ??
+    normalizeRunStatusToken(card.outcome);
+  const cleanedStatusLabel =
+    localizedRunStatusToken(statusToken, chatPick) ||
+    localizedRunStatusToken(normalizeRunStatusToken(rawStatusText), chatPick) ||
+    (isZh ? rawStatusText : (/[\u4e00-\u9fff]/.test(rawStatusText) ? "" : rawStatusText)) ||
+    localizedRunStatusToken(normalizeRunStatusToken(card.status), chatPick) ||
+    String(card.status ?? "");
   const transitional = isAwaiting
-    ? isRunCardInconclusive(card) ? { label: chatPick("Inconclusive · Pi reviewing", "初审无法确认 · Pi 复核中"), tone: "is-trans-review" }
+    ? isRunCardInconclusive(card) ? { label: chatPick("Inconclusive · Pi reviewing", "初审无法判定 · Pi 复核中"), tone: "is-trans-review" }
       : needsReview > 0 && !card.piReview ? { label: chatPick("Initial pass · Pi reviewing", "初审完成 · Pi 复核中"), tone: "is-trans-review" }
         : card.status === "passed" ? { label: chatPick("Stages done · Pi finalizing", "阶段已完成 · Pi 处理中"), tone: "is-trans-accent" }
           : card.status === "failed" ? { label: chatPick("Failed · Pi inspecting", "初审未通过 · Pi 排查中"), tone: "is-trans-danger" }
@@ -358,7 +396,7 @@ export const RunCard = memo(function RunCard({
       : !card.isTerminal && card.status === "running" && allExecDone
         ? (pendingAudit.length ? chatPick("Verifying assertions…", "断言核验中…") : chatPick("Generating report…", "生成报告中…"))
         : isInc
-          ? (/无法判定|无法确认/.test(rawStatusText) ? chatPick("Inconclusive", rawStatusText) : chatPick("Inconclusive", "无法确认"))
+          ? chatPick("Inconclusive", "无法判定")
           : cleanedStatusLabel,
   );
   const headerCounts = useMemo(() => computeRunCardHeaderCounts(card), [card]);
@@ -366,22 +404,24 @@ export const RunCard = memo(function RunCard({
     ? card.isTerminal
       ? headerCounts.showAssertionBreakdown
         ? chatPick(`${headerCounts.passedAssertions}/${headerCounts.totalAssertions} assertions · ${totalSteps} stages`, `${headerCounts.passedAssertions}/${headerCounts.totalAssertions} 断言 · ${totalSteps} 阶段`)
-        : chatPick(`${card.stagesPassed}/${totalSteps} passed`, `${card.stagesPassed}/${totalSteps} 步通过`)
+        : chatPick(`${card.stagesPassed}/${totalSteps} passed`, `${card.stagesPassed}/${totalSteps} 阶段通过`)
       : pendingAudit.length > 0
-        ? chatPick(`${execDoneCount}/${totalSteps} executed · ${pendingAudit.length} verifying`, `已执行 ${execDoneCount}/${totalSteps} 步 · 核验中 ${pendingAudit.length}`)
+        ? chatPick(`${execDoneCount}/${totalSteps} executed · ${pendingAudit.length} verifying`, `已执行 ${execDoneCount}/${totalSteps} 阶段 · 核验中 ${pendingAudit.length}`)
         : execDoneCount >= totalSteps
-          ? chatPick(`${totalSteps}/${totalSteps} executed`, `已执行 ${totalSteps}/${totalSteps} 步`)
-          : chatPick(`Step ${activeStageIndex > 0 ? Math.min(activeStageIndex, totalSteps) : Math.min(execDoneCount + 1, totalSteps)}/${totalSteps}`, `第 ${activeStageIndex > 0 ? Math.min(activeStageIndex, totalSteps) : Math.min(execDoneCount + 1, totalSteps)}/${totalSteps} 步`)
+          ? chatPick(`${totalSteps}/${totalSteps} executed`, `已执行 ${totalSteps}/${totalSteps} 阶段`)
+          : chatPick(`Stage ${activeStageIndex > 0 ? Math.min(activeStageIndex, totalSteps) : Math.min(execDoneCount + 1, totalSteps)}/${totalSteps}`, `阶段 ${activeStageIndex > 0 ? Math.min(activeStageIndex, totalSteps) : Math.min(execDoneCount + 1, totalSteps)}/${totalSteps}`)
     : null;
-  const liveStatusText = allExecDone
-    ? (pendingAudit.length
-      ? chatPick(`All ${activeStages.length} step(s) executed; verifying step ${pendingAudit.map((s) => s.index).join(", ")}…`, `全部 ${activeStages.length} 步操作已完成，正在核验第 ${pendingAudit.map((s) => s.index).join("、")} 步断言…`)
-      : chatPick(`All ${activeStages.length} step(s) executed; generating report…`, `全部 ${activeStages.length} 步操作已完成，正在生成回放报告…`))
-    : latestTailLine && (card.status !== "compiling" || Boolean(lastTick) || latestTailLine !== normalizeChineseEllipsis(card.compilingMessage?.trim() ?? ""))
-      ? latestTailLine
-      : lastTick
-        ? normalizeLiveLine(`${totalSteps > 0 && lastTick.stage > 0 ? chatPick(`Step ${lastTick.stage}/${totalSteps} · `, `第 ${lastTick.stage}/${totalSteps} 步 · `) : ""}${formatActionLabel(lastTick.verb, lastTick.actionSummary)}`)
-        : null;
+  const liveStatusText = card.status === "compiling"
+    ? null
+    : allExecDone
+      ? (pendingAudit.length
+        ? chatPick(`All ${activeStages.length} stage(s) executed; verifying stage ${pendingAudit.map((s) => s.index).join(", ")}…`, `全部 ${activeStages.length} 阶段操作已完成，正在核验阶段 ${pendingAudit.map((s) => s.index).join("、")} 断言…`)
+        : chatPick(`All ${activeStages.length} stage(s) executed; generating report…`, `全部 ${activeStages.length} 阶段操作已完成，正在生成回放报告…`))
+      : latestTailLine
+        ? latestTailLine
+        : lastTick
+          ? normalizeLiveLine(`${totalSteps > 0 && lastTick.stage > 0 ? chatPick(`Stage ${lastTick.stage}/${totalSteps} · `, `阶段 ${lastTick.stage}/${totalSteps} · `) : ""}${formatActionLabel(lastTick.verb, lastTick.actionSummary)}`)
+          : null;
   const liveStatusMeta = allExecDone
     ? (liveElapsedSec !== null ? formatElapsedSec(liveElapsedSec) : null)
     : lastTick
@@ -414,8 +454,35 @@ export const RunCard = memo(function RunCard({
   const compilingHeadline = formatCompilingHeadline(card.compilingMessage);
   const compilingDetail = formatCompilingDetail(card.compilingDetail);
   const effortBadge = formatEffortBadge(card.compilingReasoningEffort);
-  const errCls = cx("text-[13px] leading-[1.45] select-text", card.status === "interrupted" ? "text-chat-orange" : "text-chat-red");
-  const displayErrorText = card.errorText ? formatRunErrorText(card.errorText) : "";
+  const failureMeta = isEffectivePass ? null : formatRunFailureKind(card.failureKind);
+  const errCls = cx(
+    "text-[13px] leading-[1.45] select-text",
+    failureMeta ? (failureMeta.tone === "error" ? "text-chat-red" : "text-chat-orange") : card.status === "interrupted" ? "text-chat-orange" : "text-chat-red",
+  );
+  const displayErrorText = !isEffectivePass && card.errorText ? formatRunErrorText(card.errorText) : "";
+  const failureSummaryText =
+    card.isTerminal && !isEffectivePass && !displayErrorText && failureMeta?.description ? failureMeta.description : "";
+  const hasTotalWall = typeof card.totalWallSec === "number" && Number.isFinite(card.totalWallSec) && card.totalWallSec >= 0;
+  const hasExecWall = typeof card.wallSec === "number" && Number.isFinite(card.wallSec) && card.wallSec >= 0;
+  const displayWallSec = hasTotalWall ? card.totalWallSec! : hasExecWall ? card.wallSec! : null;
+  const wallBreakdownDiff = hasTotalWall && hasExecWall && Math.abs(card.totalWallSec! - card.wallSec!) > 1.0;
+  const setupSec = wallBreakdownDiff ? Math.max(0, card.totalWallSec! - card.wallSec!) : 0;
+  const fmtWall = (s: number) => (s >= 60 ? formatElapsedSec(s) : `${s.toFixed(1)}s`);
+  const wallLabel = displayWallSec !== null
+    ? wallBreakdownDiff
+      ? chatPick(`Total ${fmtWall(displayWallSec)}`, `总 ${fmtWall(displayWallSec)}`)
+      : fmtWall(displayWallSec)
+    : null;
+  const wallTitle = displayWallSec !== null
+    ? wallBreakdownDiff
+      ? chatPick(
+        `Total ${fmtWall(displayWallSec)} (Setup ${fmtWall(setupSec)} + Exec ${fmtWall(card.wallSec!)})`,
+        `总耗时 ${fmtWall(displayWallSec)}（准备 ${fmtWall(setupSec)} + 执行 ${fmtWall(card.wallSec!)}）`,
+      )
+      : hasTotalWall
+        ? chatPick("Total duration", "总耗时")
+        : chatPick("Execution duration", "执行耗时")
+    : undefined;
 
   return (
     <div ref={cardRef} className={cx("run-card", (!card.isTerminal || isSubRunLive || isAwaiting) && "is-live", isInc && "is-inconclusive")}>
@@ -431,6 +498,20 @@ export const RunCard = memo(function RunCard({
         {!isAwaiting && !isInc && card.isTerminal && card.status === "passed" && !isSubRunLive && needsReview > 0 && <span className="review-badge is-discrepant tabular" title={chatPick("Weak-evidence stage awaiting Pi review", "存在弱证据通过阶段，等待 Pi 复核")}>{chatPick(`Review ${needsReview}`, `待复核 ${needsReview}`)}</span>}
         {!isAwaiting && !isInc && card.isTerminal && card.status === "passed" && !isSubRunLive && !needsReview && card.piReview?.verdict === "confirm_pass" && card.piReview?.overallPassed !== false && (
           <span className="review-badge is-confirmed" title={card.piReview.summary || chatPick("Confirmed by Pi review", "Pi 复核确认通过")}>{chatPick("Pi confirmed", "Pi 复核确认")}</span>
+        )}
+        {failureMeta && card.isTerminal && (
+          <span className={`run-failure-badge is-${failureMeta.tone}`} title={failureMeta.description || failureMeta.label}>
+            <AlertTriangle size={11} strokeWidth={1.8} aria-hidden="true" />
+            <span>{failureMeta.label}</span>
+          </span>
+        )}
+        {unverifiedStages.length > 0 && (
+          <span
+            className="review-badge is-discrepant tabular"
+            title={chatPick("Some steps ran without independent audit", "部分步骤已执行但未经过独立审计")}
+          >
+            {chatPick(`Unverified ${unverifiedStages.length}`, `未审计 ${unverifiedStages.length}`)}
+          </span>
         )}
         {card.hasWriteAction === true && (
           <span
@@ -448,13 +529,17 @@ export const RunCard = memo(function RunCard({
           <span className="text-[12px] text-chat-secondary tabular" title={card.segments.map((s) => chatPick(`Segment ${s.segmentIndex}: ${s.segmentLabel}`, `续段 ${s.segmentIndex}: ${s.segmentLabel}`)).join(" / ")}>{chatPick(`${card.segments.length + 1} segments merged`, `${card.segments.length + 1} 段合并`)}</span>
         )}
         {headerStepLabel && <span className="text-[12px] text-chat-secondary tabular">{headerStepLabel}</span>}
-        {typeof card.wallSec === "number" ? <span className="text-[12px] text-chat-tertiary tabular">{card.wallSec.toFixed(1)}s</span>
+        {wallLabel !== null ? <span className="text-[12px] text-chat-tertiary tabular" title={wallTitle}>{wallLabel}</span>
           : liveElapsedSec !== null ? <span className="text-[12px] text-chat-tertiary tabular">{formatElapsedSec(liveElapsedSec)}</span> : null}
-        {((card.isTerminal && card.stages.length > 0) || card.ticks.length > 0) && (
+        {((card.isTerminal && realStages.length > 0) || card.ticks.length > 0) && (
           <div className="inline-flex items-center gap-1.5 shrink-0 ml-auto">
-            {card.isTerminal && card.stages.length > 0 && (
-              <button type="button" className="tick-toggle tabular whitespace-nowrap" aria-expanded={stepsExpanded} onClick={() => setStepsExpanded((v) => !v)}>
-                <span>{chatPick(`${card.stages.length} stage${card.stages.length === 1 ? "" : "s"}`, `${card.stages.length} 步明细`)}</span>{stepsExpanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
+            {card.isTerminal && realStages.length > 0 && (
+              <button type="button" className="tick-toggle tabular whitespace-nowrap" aria-expanded={stepsExpanded} onClick={() => setStepsExpanded((v) => !v)} title={supersededStages.length > 0 ? chatPick(`${activeStages.length} stage(s), ${supersededStages.length} replanned attempt(s)`, `${activeStages.length} 个阶段，含 ${supersededStages.length} 项已重规划旧尝试`) : undefined}>
+                <span>
+                  {activeStages.length > 0
+                    ? chatPick("Details", "明细")
+                    : chatPick(`${supersededStages.length} replanned`, `${supersededStages.length} 项旧尝试`)}
+                </span>{stepsExpanded ? <ChevronUp size={11} strokeWidth={1.8} /> : <ChevronDown size={11} strokeWidth={1.8} />}
               </button>
             )}
             {card.ticks.length > 0 && (
@@ -469,7 +554,6 @@ export const RunCard = memo(function RunCard({
       {!card.isTerminal && card.status !== "compiling" && (
         <div className="run-progress-track" aria-hidden="true">
           <div className="run-progress-fill" style={{ transform: `scaleX(${progressRatio})` }} />
-          <div className="run-progress-shimmer" />
         </div>
       )}
 
@@ -492,6 +576,7 @@ export const RunCard = memo(function RunCard({
       )}
 
       {card.isTerminal && displayErrorText && <div className={errCls}>{displayErrorText}</div>}
+      {card.isTerminal && failureSummaryText && <div className={cx(errCls, "opacity-90")}>{failureSummaryText}</div>}
       {card.isTerminal && (
         isZeroStageCrash ? (
           hasStartupVideo ? (
@@ -527,7 +612,7 @@ export const RunCard = memo(function RunCard({
       {card.isTerminal && !card.activeRetry && card.activeSegment && <ActiveSubRunPanel subRun={card.activeSegment} kind="segment" />}
       {card.isTerminal && !isSubRunLive && card.piReview && <PiReviewCard review={card.piReview} onSelectRetryVideo={handleSelectRetryVideo} />}
       {card.isTerminal && !isSubRunLive && !card.piReview && card.strongReview && <StrongReviewCard review={card.strongReview} onSeekEvidence={handleSeekEvidence} />}
-      {!card.isTerminal && card.stages.length > 0 && <RunningStageList stages={card.stages} activeStageIndex={activeStageIndex} />}
+      {!card.isTerminal && activeStages.length > 0 && <RunningStageList stages={activeStages} activeStageIndex={activeStageIndex} />}
 
       {!card.isTerminal && liveStatusText && (
         <div
@@ -537,16 +622,26 @@ export const RunCard = memo(function RunCard({
           aria-label={chatPick("Live execution progress", "用例执行实时进度")}
           title={lastTick?.reasonNote || liveStatusText}
         >
-          <span className="mini-spinner" aria-hidden="true" />
+          <span className="w-[6px] h-[6px] rounded-full bg-chat-accent shrink-0" aria-hidden="true" />
           <span className="flex-1 min-w-0 truncate text-chat-text font-medium">{liveStatusText}</span>
           {liveStatusMeta && <span className="text-[11.5px] text-chat-tertiary shrink-0 tabular">{liveStatusMeta}</span>}
         </div>
       )}
 
       {!card.isTerminal && displayErrorText && <div className={errCls}>{displayErrorText}</div>}
-      {card.isTerminal && stepsExpanded && card.stages.length > 0 && (
+      {card.isTerminal && stepsExpanded && realStages.length > 0 && (
         <div className="stage-list border-t border-chat-border pt-[11px] max-h-[320px] overflow-y-auto flex flex-col gap-1.5">
-          {card.stages.map((st) => <StageRow key={st.index} stage={st} />)}
+          {activeStages.map((st) => <StageRow key={st.index} stage={st} />)}
+          {supersededStages.length > 0 && (
+            <details className="mt-0.5">
+              <summary className="cursor-pointer select-none py-0.5 text-[11.5px] font-medium text-chat-tertiary">
+                {chatPick(`Replanned attempts (${supersededStages.length})`, `已重规划旧尝试（${supersededStages.length}）`)}
+              </summary>
+              <div className="flex flex-col gap-1.5 pt-1.5">
+                {supersededStages.map((st) => <StageRow key={st.index} stage={st} />)}
+              </div>
+            </details>
+          )}
         </div>
       )}
       {ticksExpanded && card.ticks.length > 0 && (

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
-import { ArrowUpRight, Check, ChevronDown, Eye, Search, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, Eye, MessageSquare, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { coreApi } from "../store/apiClient.ts";
 import type { ChatSessionSummaryDTO } from "../store/types.ts";
@@ -105,7 +105,7 @@ export function SessionDrawerPopover({
     let cancelled = false;
     setLoadingGlobal(true);
     setGlobalError(null);
-    const loader = loadAllSessions ?? (() => coreApi.listSessions() as Promise<readonly SessionDrawerItem[]>);
+    const loader = loadAllSessions ?? (() => coreApi.listSessions({ limit: 500 }) as Promise<readonly SessionDrawerItem[]>);
     void loader()
       .then((res) => {
         if (!cancelled) setGlobalItems([...res]);
@@ -144,13 +144,14 @@ export function SessionDrawerPopover({
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger
-        className="wb-mac-select-trigger is-compact wb-session-select-trigger !min-w-[28px] @[440px]:!min-w-[112px] max-w-[220px] shrink-0"
+        className="wb-mac-select-trigger is-compact wb-session-select-trigger shrink"
         data-session-select="true"
         data-value={activeSessionId}
         aria-label={t("sessions.switchAria", "Switch session")}
         title={triggerLabel}
       >
-        <span className="hidden @[440px]:inline flex-1 min-w-0 truncate text-left">{triggerLabel}</span>
+        <MessageSquare size={12} strokeWidth={1.8} className="shrink-0 text-wb-muted" aria-hidden="true" />
+        <span className="flex-1 min-w-0 truncate text-left">{triggerLabel}</span>
         <span className="wb-mac-select-icon inline-flex items-center shrink-0 transition-transform text-wb-muted">
           <ChevronDown size={11.5} strokeWidth={2.2} aria-hidden="true" />
         </span>
@@ -181,6 +182,7 @@ export function SessionDrawerPopover({
               <input
                 className="wb-input !h-[26px] !pl-7 !pr-7"
                 placeholder={t("sessions.searchPlaceholder", "Search title, device, or ID…")}
+                aria-label={t("sessions.searchPlaceholder", "Search title, device, or ID…")}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />

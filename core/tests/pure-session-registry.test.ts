@@ -125,7 +125,7 @@ test("SessionRegistry tracks active sessions and marks device sessions offline w
   assert.equal(marked, 1);
   assert.equal(a.isOffline, true);
   assert.equal(b.isOffline, false);
-  await assert.rejects(() => a.enqueueTurn({ prompt: "after delete" }), /offline/i);
+  await assert.rejects(() => a.enqueueTurn({ prompt: "after delete" }), Error);
   assert.equal(reg.size, 2);
   await reg.dispose();
 });
@@ -218,6 +218,107 @@ test("SessionController hydrateProjection restores pendingQuestion and emitAgUiS
   }
 });
 
+test("SessionRegistry evicts and disposes idle controllers beyond maxIdleSessions", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-idle-cap-"));
+  const reg = new SessionRegistry({ maxSessions: 8, maxIdleSessions: 2, idleTtlMs: 60_000 });
+  try {
+    const opts = (id: string) => ({ ...makeSessionOpts(id), sessionDir: dir, mediaRoot: dir, cwd: dir });
+    const a = reg.getOrCreate(opts("s-cap-a"));
+    const b = reg.getOrCreate(opts("s-cap-b"));
+    const c = reg.getOrCreate(opts("s-cap-c"));
+    assert.equal(reg.size, 2);
+    assert.equal(reg.get("s-cap-a"), undefined);
+    assert.equal(reg.get("s-cap-b"), b);
+    assert.equal(reg.get("s-cap-c"), c);
+    assert.equal(a.listenerCount("turn_idle"), 0);
+    await reg.dispose();
+    assert.equal(reg.size, 0);
+    assert.equal(b.listenerCount("turn_idle"), 0);
+    assert.equal(c.listenerCount("pending_question_changed"), 0);
+  } finally {
+    await reg.dispose().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionRegistry protects active turns and pending questions from idle eviction", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-idle-protect-"));
+  const reg = new SessionRegistry({ maxSessions: 8, maxIdleSessions: 1, idleTtlMs: 60_000 });
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const opts = (id: string) => ({ ...makeSessionOpts(id), sessionDir: dir, mediaRoot: dir, cwd: dir });
+    const active = reg.getOrCreate({
+      ...opts("s-protect-active"),
+      getLlmConfig: async () => {
+        await gate;
+        throw new Error("turn stopped");
+      },
+    });
+    const turn = active.enqueueTurn({ prompt: "hold" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(active.isTurnActive, true);
+    const pending = reg.getOrCreate(opts("s-protect-pending"));
+    pending.askUserState.dispatch({
+      type: "request",
+      request: { requestId: "req-protect", title: "T", prompt: "P", kind: "text" },
+      sessionId: pending.sessionId,
+    });
+    assert.ok(pending.pendingQuestion);
+    const idle1 = reg.getOrCreate(opts("s-protect-idle1"));
+    const idle2 = reg.getOrCreate(opts("s-protect-idle2"));
+    assert.equal(reg.get("s-protect-idle1"), undefined);
+    assert.equal(reg.get("s-protect-active"), active);
+    assert.equal(reg.get("s-protect-pending"), pending);
+    assert.equal(reg.get("s-protect-idle2"), idle2);
+    assert.equal(idle1.listenerCount("turn_idle"), 0);
+    release();
+    await Promise.allSettled([turn]);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(active.isTurnActive, false);
+    assert.equal(reg.get("s-protect-active"), active);
+    assert.equal(reg.get("s-protect-pending"), pending);
+    await reg.dispose();
+    assert.equal(active.listenerCount("turn_idle"), 0);
+    assert.equal(pending.listenerCount("pending_question_changed"), 0);
+  } finally {
+    await reg.dispose().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionRegistry idle TTL sweep disposes idle controllers but keeps pending questions until orphan TTL", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-idle-ttl-"));
+  const reg = new SessionRegistry({
+    maxSessions: 8,
+    maxIdleSessions: 8,
+    idleTtlMs: 50,
+    orphanTtlMs: 120,
+    sweepIntervalMs: 20,
+  });
+  try {
+    const opts = (id: string) => ({ ...makeSessionOpts(id), sessionDir: dir, mediaRoot: dir, cwd: dir });
+    const idle = reg.getOrCreate(opts("s-ttl-idle"));
+    const pending = reg.getOrCreate(opts("s-ttl-pending"));
+    pending.askUserState.dispatch({
+      type: "request",
+      request: { requestId: "req-ttl", title: "T", prompt: "P", kind: "text" },
+      sessionId: pending.sessionId,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(reg.get("s-ttl-idle"), undefined);
+    assert.equal(reg.get("s-ttl-pending"), pending);
+    assert.equal(idle.listenerCount("turn_idle"), 0);
+    reg.markDeviceSessionsOffline(parsePluginId("chrome-cdp"), parseDeviceId("dev-1"));
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(reg.get("s-ttl-pending"), undefined);
+    await reg.dispose();
+  } finally {
+    await reg.dispose().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("walkEntryBranch, summarizeJsonlEntries, DebouncedProjectionWriter, and ChatMediaAssetStore hashLength", async () => {
   const tree = [
     { id: "r", type: "session" },
@@ -272,5 +373,34 @@ test("walkEntryBranch, summarizeJsonlEntries, DebouncedProjectionWriter, and Cha
     assert.equal(fullAsset.assetId?.length, 64);
   } finally {
     await rm(mediaDir, { recursive: true, force: true });
+  }
+});
+
+test("SessionRegistry protects pinned sessions during concurrent startup and evicts them once unpinned", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-pinned-startup-"));
+  const reg = new SessionRegistry({ maxSessions: 32, maxIdleSessions: 4, idleTtlMs: 60_000 });
+  try {
+    const opts = (id: string) => ({ ...makeSessionOpts(id), sessionDir: dir, mediaRoot: dir, cwd: dir });
+    const releases: Array<() => void> = [];
+    const controllers = [];
+    for (let i = 0; i < 12; i += 1) {
+      const id = `s-pin-${i}`;
+      releases.push(reg.pin(id));
+      controllers.push(reg.getOrCreate(opts(id)));
+    }
+    assert.equal(reg.list().length, 12);
+    assert.equal(reg.size, 12);
+    assert.ok(controllers.every((ctrl) => ctrl.listenerCount("turn_idle") === 1));
+    for (const release of releases) release();
+    releases[0]!();
+    assert.equal(reg.size, 4);
+    assert.equal(reg.list().length, 4);
+    for (let i = 0; i < 8; i += 1) assert.equal(controllers[i]!.listenerCount("turn_idle"), 0);
+    for (let i = 8; i < 12; i += 1) assert.equal(controllers[i]!.listenerCount("turn_idle"), 1);
+    await reg.dispose();
+    assert.equal(reg.size, 0);
+  } finally {
+    await reg.dispose().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -12,7 +12,7 @@ import type {
 } from "@anyscreendive/protocol";
 import { readJsonFile } from "../shared/utils.ts";
 import { extractRunForensics, type SkydiveForensicsSummary } from "./forensics-summary.ts";
-import { deriveVerificationState, normalizeStageStatus, normalizeVerdict, parseFailureKind, parseVerificationState } from "./live-reducer.ts";
+import { collectRawStageFrames, deriveVerificationState, normalizeStageStatus, normalizeVerdict, parseFailureKind, parseVerificationState } from "./live-reducer.ts";
 
 export type { SkydiveForensicsSummary };
 
@@ -179,6 +179,7 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
     const rec = asRec(entry);
     if (!rec) return [];
     const idx = finiteInt(rec.stage_index ?? rec.stageIndex ?? rec.index) ?? fallbackIndex + 1;
+    if (idx <= 0) return [];
     const audit = asRec(rec.audit);
     const auditMeta = asRec(audit?.meta) ?? {};
     const rawStatus = rec.status ?? rec.stage_status;
@@ -200,11 +201,21 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
               : null;
     const auditObserved =
       asStr(rec.audit_observed ?? rec.auditObserved ?? rec.observed ?? auditMeta.observed ?? audit?.observed) ?? null;
-    const framePathsRaw = firstArray(audit?.frame_paths, rec.frame_paths);
-    const framePaths = framePathsRaw
-      .map((p) => normalizeRunRelativePath(asStr(p), runDir))
-      .filter((p): p is string => Boolean(p));
+    const auditFramePaths = Array.isArray(audit?.frame_paths)
+      ? audit.frame_paths.map((p) => normalizeRunRelativePath(asStr(p), runDir)).filter((p): p is string => Boolean(p))
+      : [];
     const checkpoints = Array.isArray(rec.checkpoints) ? rec.checkpoints : [];
+    const stageFramesRaw = auditFramePaths.length > 0 ? [] : collectRawStageFrames(rec);
+    const fallbackFramePathsRaw =
+      auditFramePaths.length > 0
+        ? []
+        : stageFramesRaw.length > 0
+          ? stageFramesRaw
+          : checkpoints.map((c) => asStr(asRec(c)?.frame_path)).filter((p): p is string => Boolean(p));
+    const framePaths =
+      auditFramePaths.length > 0
+        ? auditFramePaths
+        : [...new Set(fallbackFramePathsRaw.map((p) => normalizeRunRelativePath(p, runDir)).filter((p): p is string => Boolean(p)))];
     const settledCheckpoint = [...checkpoints].reverse().find((c) => {
       const label = (asStr(asRec(c)?.label) ?? "").toLowerCase();
       return label.includes("settled");
@@ -220,31 +231,55 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
     const finalReflection = asStr(
       rec.final_reflection ?? rec.finalReflection ?? rec.final_note ?? rec.finalNote,
     );
-    const stage: StageItem & { finalReflection?: string | null } = {
+    const supersededByReplan = finiteInt(rec.superseded_by_replan ?? rec.supersededByReplan);
+    const auditNeedsReview =
+      typeof rec.auditNeedsReview === "boolean"
+        ? rec.auditNeedsReview
+        : typeof rec.needs_review === "boolean"
+          ? rec.needs_review
+          : typeof auditMeta.needs_review === "boolean"
+            ? auditMeta.needs_review
+            : null;
+    const auditReviewReason =
+      asStr(rec.auditReviewReason ?? rec.review_reason ?? auditMeta.review_reason ?? auditMeta.reviewReason) ?? null;
+    const segmentIndex = finiteInt(rec.segment_index ?? rec.segmentIndex);
+    const segmentLabel = asStr(rec.segment_label ?? rec.segmentLabel) ?? null;
+    const evidenceFrame = asStr(rec.evidenceFrame ?? rec.evidence_frame) ?? frameRelativePath ?? framePaths.at(-1) ?? null;
+    const stage: StageItem = {
       index: idx,
       mode: asStr(rec.mode) || "s1",
       act: asStr(rec.goal ?? rec.stage_name ?? rec.act ?? rec.action) || `Stage ${idx}`,
       assertText: asStr(rec.assert_spec ?? rec.assertText ?? rec.assert) || null,
       execDone: true,
       stageStatus: stageStatus || null,
-      isSuperseded: stageStatus === "skipped" || rec.isSuperseded === true || rec.superseded === true,
+      isSuperseded:
+        stageStatus === "skipped" ||
+        rec.isSuperseded === true ||
+        rec.superseded === true ||
+        supersededByReplan !== null,
+      supersededByReplan,
       auditPassed,
       auditVerdict,
       auditTier: audit?.tier !== undefined && audit?.tier !== null ? String(audit.tier) : null,
       auditReason: asStr(audit?.why ?? rec.auditReason) || asStr(rec.error) || null,
       auditObserved,
+      auditNeedsReview,
+      auditReviewReason,
       verificationState,
       frameRelativePath,
+      evidenceFrame,
       framePaths,
       subActions: Array.isArray(rec.sub_actions)
         ? rec.sub_actions.map((s) => asStr(s)).filter((s): s is string => Boolean(s))
         : [],
       keyPoints: parseSummaryKeyPoints(audit?.key_points_checked ?? rec.key_points_checked, idx, runDir),
       roiCrops: parseRoiCrops(audit?.roi_crops ?? rec.roi_crops, runDir),
+      segmentIndex,
+      segmentLabel,
       tStartSec: finiteNum(rec.video_start_ms) !== null ? finiteNum(rec.video_start_ms)! / 1000 : null,
       ckptTimeSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
       tEndSec: finiteNum(rec.video_end_ms) !== null ? finiteNum(rec.video_end_ms)! / 1000 : null,
-      ...(finalReflection ? { finalReflection } : {}),
+      finalReflection: finalReflection ?? null,
     };
     return [stage];
   });

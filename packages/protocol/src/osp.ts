@@ -30,7 +30,7 @@ export const OSP_TIMEOUTS_MS = {
   CREATE_DEVICE: 120_000,
   DELETE_DEVICE: 30_000,
   LEASE: 5_000,
-  SCREENSHOT: 5_000,
+  SCREENSHOT: 15_000,
   OPEN_STREAM: 5_000,
   OPEN_STREAM_MAX: 30_000,
   LIVE_VIEW_RESOLVE: 60_000,
@@ -406,6 +406,7 @@ export const DeviceInputEventSchema = z.discriminatedUnion("type", [
     y: z.number().min(0).max(1),
     button: z.enum(["left", "middle", "right"]).optional(),
     pointerId: z.number().int().nonnegative().optional(),
+    modifiers: z.array(z.enum(["ctrl", "alt", "shift", "meta"])).optional(),
   }),
   z.object({
     type: z.literal("scroll"),
@@ -625,7 +626,11 @@ export const HttpProviderManifestSchema = z.object({
   ...BasePluginFileManifestFields,
   mode: z.literal("http-provider"),
   baseUrl: HttpUrlSchema,
-  tokenEnv: z.string().min(1).optional(),
+  tokenEnv: z
+    .string()
+    .min(1)
+    .refine(isSafeSecretEnvName, "tokenEnv must be an uppercase env var name (^[A-Z_][A-Z0-9_]*$)")
+    .optional(),
 });
 export type HttpProviderManifest = z.infer<typeof HttpProviderManifestSchema>;
 

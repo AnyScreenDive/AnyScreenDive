@@ -41,9 +41,9 @@ export function formatTokenUsage(usage?: TokenUsage | null): string | null {
   if (input === null && output === null) return null;
   const total = (input ?? 0) + (output ?? 0);
   if (input !== null && output !== null) {
-    return `${fmtCount(total)} tokens (${fmtCount(input)}↑ ${fmtCount(output)}↓)${cached !== null ? chatPick(` · ${fmtCount(cached)} cached`, ` · ${fmtCount(cached)} 缓存`) : ""}`;
+    return `${fmtCount(total)} tok (${fmtCount(input)}↑ ${fmtCount(output)}↓${cached !== null ? chatPick(` · ${fmtCount(cached)} cached`, ` · 缓存 ${fmtCount(cached)}`) : ""})`;
   }
-  return `${fmtCount(total)} tokens`;
+  return `${fmtCount(total)} tok`;
 }
 
 export const resolveModelDisplayFactor = (_modelId?: string | null): number => 1;
@@ -104,7 +104,7 @@ export function summarizeSessionCost(
   const formattedTotal = `${fmtCount(totalTokens, 2)} tokens`;
   const compactSummary = chatPick(
     `${fmtCount(totalTokens, 2)} tok (${fmtCount(totalInput, 2)}↑ ${fmtCount(totalOutput, 2)}↓${cacheHit ? ` · ${cacheHit} cached` : ""})`,
-    `${fmtCount(totalTokens, 2)} tok（${fmtCount(totalInput, 2)}↑ ${fmtCount(totalOutput, 2)}↓${cacheHit ? ` · 缓存 ${cacheHit}` : ""}）`,
+    `${fmtCount(totalTokens, 2)} tok (${fmtCount(totalInput, 2)}↑ ${fmtCount(totalOutput, 2)}↓${cacheHit ? ` · 缓存 ${cacheHit}` : ""})`,
   );
 
   const lines: string[] = [];

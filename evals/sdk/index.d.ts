@@ -34,6 +34,8 @@ export interface TaskBudgets {
   piTurns?: number;
   skydiveTicks?: number;
   skydiveTokens?: number;
+  /** Per-task cost budget in USD (default 0.05). */
+  costUsd?: number;
   maxSkydiveCalls?: number;
   maxToolCalls?: number;
   maxNonDelayedStepMs?: number;
@@ -255,6 +257,8 @@ export interface TelemetryToolCall {
   elapsedMs: number;
   outputBytes: number;
   error: string | null;
+  errorCode?: string;
+  refused?: boolean;
 }
 export interface TelemetryArtifacts {
   summaryJson: boolean;
@@ -272,6 +276,10 @@ export interface Telemetry {
   sessionId: string | null;
   sessionAvailable: boolean;
   sessionSource?: string | null;
+  /** Sanitized standard model name used for pricing (provider prefixes stripped). */
+  model?: string | null;
+  piModel?: string | null;
+  skydiveModel?: string | null;
   telemetryAvailable?: boolean;
   telemetryError?: string | null;
   sessionError?: string | null;
@@ -290,12 +298,17 @@ export interface Telemetry {
   toolCalls: TelemetryToolCall[];
   toolCallCount: number;
   skydiveCallCount: number;
+  refusedSkydiveCallCount?: number;
   toolErrorCount: number;
   maxToolResultBytes: number;
   totalSteps: number;
   passedStages: number;
   totalStages: number;
   skydiveTokens: number;
+  skydiveInputTokens: number;
+  skydiveCacheReadTokens: number;
+  skydiveOutputTokens: number;
+  skydiveTokenUsageEstimated?: boolean;
   tickDurationsMs: number[];
   nonDelayedStepLatenciesMs: number[];
   navigationStepLatenciesMs?: number[];
@@ -344,11 +357,91 @@ export interface TaskTokenBill {
   cacheRead: number;
   cacheHitRate: number | null;
   skydiveTokens: number;
+  skydiveInputTokens?: number;
+  skydiveCacheReadTokens?: number;
+  skydiveOutputTokens?: number;
+  skydiveTokenUsageEstimated?: boolean;
 }
+export interface ModelPricing {
+  model: string | null;
+  pricingTier: "offpeak" | "peak";
+  pricingSource: string;
+  currencyRateCny: number;
+  per1mUsd: { input: number; cacheRead: number; output: number };
+}
+export interface TaskCostBreakdown {
+  pricing: { inputPer1MUsd: number; cacheReadPer1MUsd: number; outputPer1MUsd: number };
+  pi: {
+    inputTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+    inputUsd: number;
+    cacheReadUsd: number;
+    outputUsd: number;
+    totalUsd: number;
+  };
+  skydive: {
+    inputTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+    inputUsd: number;
+    cacheReadUsd: number;
+    outputUsd: number;
+    totalUsd: number;
+    estimated: boolean;
+  };
+}
+export interface TaskCostEstimate {
+  model: string | null;
+  pricingTier: "offpeak" | "peak";
+  pricingSource: string;
+  currencyRateCny: number;
+  piUsd: number;
+  skydiveUsd: number;
+  totalUsd: number;
+  totalCny: number;
+  estimated: boolean;
+  breakdown: TaskCostBreakdown;
+}
+export interface TaskCost extends TaskCostEstimate {
+  costBudgetUsd: number;
+  withinCostBudget: boolean;
+  overBudgetUsd: number;
+}
+export interface SuiteCostSummary {
+  totalUsd: number;
+  totalCny: number;
+  piUsd: number;
+  skydiveUsd: number;
+  piShare: number;
+  skydiveShare: number;
+  taskCount: number;
+  avgPerTaskUsd: number;
+  avgPerTaskCny: number;
+  passedTasks: number;
+  costPerPassUsd: number | null;
+  costPerPassCny: number | null;
+  overBudgetCount: number;
+  overBudgetTaskIds: string[];
+  estimatedTaskCount: number;
+  extrapolation: {
+    curated18: { tasks: number; totalUsd: number; totalCny: number };
+    full100: { tasks: number; totalUsd: number; totalCny: number };
+  };
+}
+export function resolveModelPricing(
+  model?: string | null,
+  env?: Record<string, string | undefined>,
+): ModelPricing;
+export function calculateTaskCost(
+  telemetry: Partial<Telemetry> & Record<string, unknown>,
+  opts?: { model?: string | null; env?: Record<string, string | undefined> },
+): TaskCostEstimate;
 export interface TaskToolStats {
   toolNames: string[];
   toolCallCount: number;
   skydiveCallCount: number;
+  refusedSkydiveCallCount?: number;
   toolErrorCount: number;
   maxToolResultBytes: number;
 }
@@ -385,6 +478,7 @@ export interface TaskScoreRecord {
   error: string | null;
   telemetry: Record<string, unknown>;
   tokens: TaskTokenBill;
+  cost: TaskCost;
   toolStats: TaskToolStats;
   health: {
     total: number;
@@ -418,6 +512,7 @@ export function scoreTaskRun(input: {
   execResult: CliExecutionResult;
   telemetry: Telemetry;
   verifyResult: VerifyResult;
+  env?: Record<string, string | undefined>;
 }): TaskScoreRecord;
 export interface BreakdownBucket {
   total: number;
@@ -478,10 +573,15 @@ export interface SuiteAggregate {
     cacheRead: number;
     cacheHitRate: number | null;
     skydiveTokens: number;
+    skydiveInputTokens: number;
+    skydiveCacheReadTokens: number;
+    skydiveOutputTokens: number;
+    skydiveTokenUsageEstimated: boolean;
     piTurns: number;
     totalTokens: number;
     totalEffectiveTokens: number;
   };
+  costSummary: SuiteCostSummary;
   tools: {
     toolCallCount: number;
     skydiveCallCount: number;

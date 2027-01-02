@@ -377,6 +377,37 @@ async function fetchSessionShow({ cliEntry, sessionId, env, cwd, timeoutMs, sign
   return show;
 }
 
+const TIMEOUT_FLUSH_MAX_ATTEMPTS = 4;
+const TIMEOUT_FLUSH_INTERVAL_MS = 200;
+
+function countSessionActivity(session) {
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  let toolCalls = 0;
+  let tokens = 0;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    if (Array.isArray(msg.toolCalls)) toolCalls += msg.toolCalls.length;
+    const usage = msg.tokenUsage ?? msg.usage;
+    if (usage && typeof usage === "object") {
+      tokens +=
+        (Number(usage.input ?? usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens) || 0) +
+        (Number(usage.output ?? usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens) || 0) +
+        (Number(usage.cached ?? usage.cacheRead ?? usage.cache_read ?? usage.cache_read_input_tokens ?? usage.cached_tokens) || 0);
+    }
+  }
+  return { toolCalls, tokens, messages: messages.length };
+}
+
+function isRicherSession(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  const next = countSessionActivity(candidate);
+  const prev = countSessionActivity(current);
+  if (next.toolCalls !== prev.toolCalls) return next.toolCalls > prev.toolCalls;
+  if (next.tokens !== prev.tokens) return next.tokens > prev.tokens;
+  return next.messages > prev.messages;
+}
+
 async function readLocalUiSession({ dataDir, sessionId }) {
   if (!dataDir || !sessionId) return null;
   const filePath = path.join(expandPath(dataDir), "pi-sessions", `${sessionId}.ui.json`);
@@ -388,6 +419,8 @@ async function readLocalUiSession({ dataDir, sessionId }) {
   }
   return null;
 }
+
+const delayMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Runs one evaluation task through the public CLI contract, handling exit-code 3
@@ -535,6 +568,11 @@ export async function runCliTask(task = {}, opts = {}) {
     errorMessage = answered >= maxQuestions ? `Maximum questions (${maxQuestions}) reached` : "Unanswered needs_input";
   }
 
+  const lastJson = turns.length ? turns[turns.length - 1].stdoutJson : null;
+  const semanticTimeout =
+    ["timeout", "timed_out", "timedout"].includes(String(lastJson?.outcome ?? lastJson?.status ?? "").toLowerCase()) ||
+    /timed out waiting|task timed out|cli timed out|timeout after/i.test(String(lastJson?.error ?? lastJson?.task?.error ?? ""));
+  const isTimedOut = turns.some((turn) => turn.timedOut) || Boolean(lastRes?.timedOut) || semanticTimeout;
   let sessionJson = null;
   let sessionError = null;
   let sessionSource = null;
@@ -571,16 +609,30 @@ export async function runCliTask(task = {}, opts = {}) {
         `sessions show exited ${show.code}${show.timedOut ? " (timed out)" : ""}: ` +
         `${show.error || stderrTail || parsed.error || "no output"}`;
     }
-    if (!sessionJson) {
+    const shouldCheckUiFallback =
+      !sessionJson || isTimedOut || ((a) => a.toolCalls === 0 && a.tokens === 0)(countSessionActivity(sessionJson));
+    if (shouldCheckUiFallback) {
       const fallback = await readLocalUiSession({ dataDir: resolvedDataDir, sessionId });
-      if (fallback) {
+      if (isRicherSession(fallback, sessionJson)) {
         sessionJson = fallback;
         sessionSource = "ui-json-fallback";
       }
     }
+    // On CLI timeout, Core may still be flushing `.ui.json` for a brief window; avoid zeroed telemetry.
+    if (isTimedOut && resolvedDataDir && !opts.signal?.aborted) {
+      let activity = countSessionActivity(sessionJson);
+      for (let attempt = 0; attempt < TIMEOUT_FLUSH_MAX_ATTEMPTS && activity.toolCalls === 0 && activity.tokens === 0; attempt += 1) {
+        await delayMs(TIMEOUT_FLUSH_INTERVAL_MS);
+        const settled = await readLocalUiSession({ dataDir: resolvedDataDir, sessionId });
+        if (isRicherSession(settled, sessionJson)) {
+          sessionJson = settled;
+          sessionSource = "ui-json-fallback";
+          activity = countSessionActivity(sessionJson);
+        }
+      }
+    }
   }
 
-  const lastJson = turns.length ? turns[turns.length - 1].stdoutJson : null;
   const outcome = deriveOutcome(finalExitCode, lastJson ?? stdoutJson, unresolved);
   if (!errorMessage && (finalExitCode === 1 || finalExitCode === 2)) {
     const errText = lastJson?.error ?? lastJson?.task?.error ?? (lastStderr.trim().slice(-500) || null);
@@ -592,7 +644,7 @@ export async function runCliTask(task = {}, opts = {}) {
     status: lastJson?.status ?? stdoutJson?.status ?? null, sessionId, runId, cliTaskId, assistantText: lastAssistant,
     turns, stdoutJson, sessionJson, sessionError, sessionAvailable: Boolean(sessionJson), sessionSource, sessionStdoutBytes, sessionParseError, deviceBusyHit, needsInputUnresolved: unresolved,
     preConsentZeroMutationVerified: preConsent, answerPolicyMode: policy?.mode ?? "forbid_ask",
-    wallMs: Date.now() - startedAtMs, startedAtMs, timedOut: turns.some((turn) => turn.timedOut) || Boolean(lastRes?.timedOut),
+    wallMs: Date.now() - startedAtMs, startedAtMs, timedOut: isTimedOut,
     error: errorMessage, stderrTail: lastStderr,
   };
 }

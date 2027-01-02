@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -19,6 +19,10 @@ import {
 import { extractRunForensics, parseForensicsSummary } from "../src/skydive/forensics-summary.ts";
 import { loadRunCardFromDirectory, mergeCanonicalRunCardInto } from "../src/skydive/run-card-loader.ts";
 import { buildSkydiveCliArgs, runSkydiveCase } from "../src/skydive/runner.ts";
+import {
+  MIN_VIABLE_SKYDIVE_WALL_SEC,
+  resolveEffectiveSkydiveMaxWallSec,
+} from "../src/skydive/budget.ts";
 
 const makeCard = (runId: string, title = runId) =>
   createInitialRunCard({ runId, title, runDirectoryPath: `/tmp/${runId}` });
@@ -53,9 +57,85 @@ test("live-reducer preserves three-state verdicts and latches hasWriteAction", (
   assert.equal(progress.length, 5);
 });
 
+test("live-reducer keeps pending stages free of executed_unverified until execution completes", () => {
+  let card = makeCard("r-pending", "Pending stages");
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_plan",
+    stages: [{ index: 1, action: "Open" }, { index: 2, action: "Verify" }],
+  });
+  assert.equal(card.stages.every((s) => !s.execDone && s.verificationState !== "executed_unverified"), true);
+  card = reduceSkydiveEvent(card, { event_type: "stage_outcome", stage_index: 1, status: "pass" });
+  assert.equal(card.stages[0]?.execDone, true);
+  assert.equal(card.stages[0]?.verificationState, "executed_unverified");
+  assert.equal(card.stages[1]?.execDone, false);
+  assert.notEqual(card.stages[1]?.verificationState, "executed_unverified");
+  card = reduceSkydiveEvent(card, {
+    event_type: "run_summary",
+    ok: false,
+    outcome: "fail",
+    passed_stages: 0,
+    total_stages: 2,
+  });
+  assert.notEqual(card.stages[1]?.verificationState, "executed_unverified");
+});
+
 test("resolveRunStatus prefers fail over inconclusive when a stage explicitly fails", () => {
   assert.equal(resolveRunStatus({ ok: false, rawOutcome: "fail", reportedInconclusiveCount: 1 }), "failed");
   assert.equal(resolveRunStatus({ ok: true, rawOutcome: "pass" }), "passed");
+});
+
+test("budget helpers and CLI args always emit strict positive integer --max-wall-sec", () => {
+  const fractional = resolveEffectiveSkydiveMaxWallSec({ requestedMaxWallSec: 217.259 });
+  assert.equal(fractional.effectiveMaxWallSec, 217);
+  assert.equal(fractional.sufficient, true);
+  const clamped = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: 600,
+    deadlineMs: 1_059_987.4,
+    nowMs: 1_000_000,
+  });
+  assert.equal(clamped.effectiveMaxWallSec, 44);
+  assert.equal(Number.isInteger(clamped.effectiveMaxWallSec), true);
+  assert.equal(clamped.sufficient, true);
+  assert.equal(clamped.minRequiredSec, MIN_VIABLE_SKYDIVE_WALL_SEC + 15);
+  const tiny = resolveEffectiveSkydiveMaxWallSec({ requestedMaxWallSec: 0.2 });
+  assert.equal(tiny.effectiveMaxWallSec, 1);
+  assert.equal(tiny.sufficient, true);
+  const doomed = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: 600,
+    deadlineMs: 1_033_000,
+    nowMs: 1_000_000,
+  });
+  assert.equal(doomed.sufficient, false);
+  assert.equal(doomed.minRequiredSec, 35);
+  assert.equal(doomed.remainingSec, 33);
+  const justEnough = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: 600,
+    deadlineMs: 1_035_000,
+    nowMs: 1_000_000,
+  });
+  assert.equal(justEnough.sufficient, true);
+  assert.equal(justEnough.effectiveMaxWallSec, 20);
+  const customViable = resolveEffectiveSkydiveMaxWallSec({
+    requestedMaxWallSec: 600,
+    deadlineMs: 1_030_000,
+    nowMs: 1_000_000,
+    minViableWallSec: 10,
+  });
+  assert.equal(customViable.sufficient, true);
+  assert.equal(customViable.effectiveMaxWallSec, 15);
+  const baseReq = {
+    prompt: "Check",
+    runsDir: "/tmp/runs",
+    ospBaseUrl: "http://127.0.0.1:19627",
+    pluginId: parsePluginId("chrome-cdp"),
+    deviceId: parseDeviceId("dev-1"),
+    platform: "web",
+    llm: { baseUrl: "https://api.openai.com/v1", model: "gpt-4o" },
+  };
+  const args = buildSkydiveCliArgs({ ...baseReq, maxWallSec: 217.9 }, "/tmp/goal.txt", "r-int");
+  const raw = args[args.indexOf("--max-wall-sec") + 1];
+  assert.match(raw ?? "", /^\d+$/);
+  assert.equal(Number(raw), 217);
 });
 
 test("live-reducer reads canonical run_plan stages[].action and run_summary meta fields", () => {
@@ -383,6 +463,24 @@ test("live-reducer deduplicates ledger and propagates observed, verification, wr
   assert.equal(failed.failureKind, "assertion_failed");
   assert.equal(failed.stages[0]?.verificationState, "audited_fail");
 
+  const maxSteps = reduceSkydiveEvent(makeCard("r-max-steps", "Max steps"), {
+    event_type: "run_summary",
+    ok: false,
+    outcome: "fail",
+    failure_kind: "assertion_failed",
+    stages: [{ stage_index: 1, status: "max_steps" }],
+  });
+  assert.equal(maxSteps.failureKind, "max_steps");
+  assert.equal(maxSteps.isTerminal, true);
+
+  const wallBudget = reduceSkydiveEvent(makeCard("r-wall-budget", "Wall budget"), {
+    event_type: "run_summary",
+    ok: false,
+    outcome: "fail",
+    meta: { fatal_error: "wall_budget_exceeded" },
+  });
+  assert.equal(wallBudget.failureKind, "wall_budget_exceeded");
+
   const timedOut = reduceSkydiveEvent(makeCard("r-timeout", "Timeout"), {
     event_type: "run_summary",
     ok: false,
@@ -622,6 +720,81 @@ test("loadRunCardFromDirectory and mergeCanonicalRunCardInto preserve canonical 
   }
 });
 
+test("loadRunCardFromDirectory preserves canonical V2/V3 review fields, max_steps, and rewrites frame URLs", async () => {
+  const runDir = await mkdtemp(path.join(os.tmpdir(), "asd-run-card-full-"));
+  try {
+    await mkdir(path.join(runDir, "frames"), { recursive: true });
+    await writeFile(path.join(runDir, "frames", "ckpt_S01_settled.jpg"), Buffer.from([1, 2, 3]));
+    await writeFile(path.join(runDir, "report.html"), "<html>ok</html>", "utf8");
+    await writeFile(path.join(runDir, "recording.mp4"), Buffer.alloc(2048, 1));
+    await writeFile(path.join(runDir, "pi-review.json"), JSON.stringify({
+      verdict: "override_pass", overall_passed: true, outcome: "pass", inconclusive_count: 0, summary: "ok",
+      stages: [{ stage_index: 2, original_passed: false, final_passed: true, disposition: "override_pass", reason: "confirmed", evidence_frames: ["frames/ckpt_S01_settled.jpg"], retry_video_path: "recording.mp4" }],
+      retries: [{ retry_run_id: "retry-1", stage_indices: [2], passed: true, wall_sec: 2.5, video_path: "recording.mp4", summary: "retry ok" }],
+    }));
+    await writeFile(path.join(runDir, "strong-review.json"), JSON.stringify({
+      status: "confirmed", model: "strong-m", summary: "agree", overall_correct: true,
+      items: [{ stage_index: 2, reviewed_passed: true, agrees: true, reason: "ok", evidence_frames: [{ frame_path: "frames/ckpt_S01_settled.jpg", label: "S2" }] }],
+    }));
+    await writeFile(path.join(runDir, "run-segments.json"), JSON.stringify({
+      segments: [{ segment_index: 2, segment_run_id: "seg-2", segment_label: "续段", stage_indices: [2], passed: true, wall_sec: 3.2, video_path: "recording.mp4" }],
+    }));
+    await writeFile(path.join(runDir, "summary.json"), JSON.stringify({
+      outcome: "fail", wall_ms: 2000, total_wall_sec: 15.5, failure_kind: "assertion_failed",
+      stages: [
+        { stage_index: 1, goal: "Old attempt", status: "skipped", audit: { verdict: "fail", ok: false, why: "old" } },
+        { stage_index: 2, goal: "Apply filters", status: "max_steps" },
+      ],
+    }));
+    await writeFile(path.join(runDir, "run-card.json"), JSON.stringify({
+      runId: "run-full", title: "Full card", status: "failed", outcome: "fail", failureKind: "assertion_failed",
+      stagesPassed: 0, totalStages: 2, isTerminal: true, statusLabel: "未通过", wallSec: 2, totalWallSec: 15.5,
+      inconclusiveCount: 0, attemptedWriteTools: ["click"], runDirectoryPath: runDir, hasReportFile: true,
+      reportURLString: "report.html", videoURLString: "recording.mp4", posterURLString: "frames/ckpt_S01_settled.jpg",
+      stages: [
+        { index: 1, mode: "s1", act: "Old attempt", execDone: true, stageStatus: "skipped", isSuperseded: true, supersededByReplan: 1, auditVerdict: "fail", auditPassed: false, finalReflection: "old reflect", framePaths: [], subActions: [], keyPoints: [], roiCrops: [] },
+        { index: 2, mode: "s1", act: "Apply filters", execDone: true, stageStatus: "fail", isSuperseded: false, auditPassed: null, auditVerdict: null, verificationState: "executed_unverified", auditObserved: "filters panel open", auditNeedsReview: true, auditReviewReason: "weak evidence", finalReflection: "step cap", frameRelativePath: "frames/ckpt_S01_settled.jpg", frameURLString: "frames/ckpt_S01_settled.jpg", framePaths: ["frames/ckpt_S01_settled.jpg"], keyPoints: [{ index: 1, stageIndex: 2, point: "filtered", ok: false, evidence: "e", framePath: "frames/ckpt_S01_settled.jpg", frameURLString: "frames/ckpt_S01_settled.jpg" }], roiCrops: [{ cropPath: "frames/crop.jpg", framePath: "frames/ckpt_S01_settled.jpg", boxNorm: [0, 0, 1, 1], scale: 1, purpose: "x" }], subActions: [] },
+      ],
+      ticks: [],
+    }));
+    const card = await loadRunCardFromDirectory(runDir, {
+      buildRunFileUrl: (rid, rel) => `/api/v1/reports/${encodeURIComponent(rid)}/artifacts/${rel}`,
+    });
+    assert.ok(card);
+    assert.equal(card.isTerminal, true);
+    assert.equal(card.statusLabel, "未通过");
+    assert.equal(card.wallSec, 2);
+    assert.equal(card.totalWallSec, 15.5);
+    assert.equal(card.inconclusiveCount, 0);
+    assert.equal(card.failureKind, "max_steps");
+    assert.deepEqual(card.attemptedWriteTools, ["click"]);
+    const stageOne = card.stages[0]!;
+    assert.equal(stageOne.supersededByReplan, 1);
+    assert.equal(stageOne.finalReflection, "old reflect");
+    const stageTwo = card.stages[1]!;
+    assert.equal(stageTwo.stageStatus, "max_steps");
+    assert.equal(stageTwo.finalReflection, "step cap");
+    assert.equal(stageTwo.auditObserved, "filters panel open");
+    assert.equal(stageTwo.verificationState, "executed_unverified");
+    assert.equal(stageTwo.auditNeedsReview, true);
+    assert.equal(stageTwo.auditReviewReason, "weak evidence");
+    const frameUrl = "/api/v1/reports/run-full/artifacts/frames/ckpt_S01_settled.jpg";
+    assert.equal(stageTwo.frameURLString, frameUrl);
+    assert.equal(stageTwo.evidenceFrame, frameUrl);
+    assert.equal(stageTwo.keyPoints?.[0]?.frameURLString, frameUrl);
+    assert.equal(card.posterURLString, frameUrl);
+    assert.equal(card.reportURLString, "/api/v1/reports/run-full/artifacts/report.html");
+    assert.equal(card.videoURLString, "/api/v1/reports/run-full/artifacts/recording.mp4");
+    assert.equal(card.piReview?.stages[0]?.evidenceFrameURLs?.[0], frameUrl);
+    assert.equal(card.piReview?.stages[0]?.retryVideoURLString, "/api/v1/reports/run-full/artifacts/recording.mp4");
+    assert.equal(card.piReview?.retries[0]?.videoURLString, "/api/v1/reports/run-full/artifacts/recording.mp4");
+    assert.equal(card.strongReview?.items[0]?.evidenceFrames?.[0]?.frameURLString, frameUrl);
+    assert.equal(card.segments?.[0]?.videoURLString, "/api/v1/reports/run-full/artifacts/recording.mp4");
+  } finally {
+    await rm(runDir, { recursive: true, force: true });
+  }
+});
+
 test("live-reducer marks skipped stages superseded and keeps canonical passed status over stale audit failure", () => {
   let card = makeCard("r-replan-status", "Replan status");
   card = reduceSkydiveEvent(card, {
@@ -755,6 +928,46 @@ test("runSkydiveCase hydrates live card and result with canonical run-card fidel
     assert.equal(result.card.stages[0]?.auditObserved, "screen says 101");
     assert.equal(result.card.stages[0]?.verificationState, "audited_fail");
     assert.equal(result.card.ticks[0]?.id, "S1.T1");
+  } finally {
+    await rm(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("runSkydiveCase preserves tick_frames/checkpoints when audit is null or empty", async () => {
+  const runsDir = await mkdtemp(path.join(os.tmpdir(), "asd-runner-b1-"));
+  try {
+    const childScript = path.join(runsDir, "child.mjs");
+    await writeFile(
+      childScript,
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import path from "node:path";',
+        "const args = process.argv.slice(2);",
+        'const runId = args[args.indexOf("--run-id") + 1];',
+        'const dir = path.join(args[args.indexOf("--runs-dir") + 1], runId);',
+        "mkdirSync(path.join(dir, 'frames'), { recursive: true });",
+        "for (const f of ['tick_001.jpg', 'ckpt_S02_settled.jpg']) writeFileSync(path.join(dir, 'frames', f), 'jpg');",
+        "writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ run_id: runId, outcome: 'inconclusive', passed_stages: 0, total_stages: 2, stages: [",
+        "  { stage_index: 1, goal: 'S1', status: 'error', audit: null, tick_frames: ['frames/tick_001.jpg'] },",
+        "  { stage_index: 2, goal: 'S2', status: 'fail', audit: { verdict: 'inconclusive', ok: false, frame_paths: [] }, checkpoints: [{ label: 'settled', frame_path: 'frames/ckpt_S02_settled.jpg' }] },",
+        "] }));",
+      ].join("\n"),
+      "utf8",
+    );
+    const result = await runSkydiveCase({
+      runsDir,
+      pythonPath: process.execPath,
+      runId: "run-b1-loader",
+      prompt: "Check",
+      platform: "web",
+      ospBaseUrl: "http://127.0.0.1:1",
+      pluginId: parsePluginId("chrome-cdp"),
+      deviceId: parseDeviceId("dev-1"),
+      llm: { baseUrl: "http://127.0.0.1:1/v1", model: "fixture" },
+      resolveLaunch: (req) => ({ python: process.execPath, argv: [childScript, "--runs-dir", req.runsDir, "--run-id", req.runId] }),
+    });
+    assert.deepEqual(result.card.stages[0]?.framePaths, ["frames/tick_001.jpg"]);
+    assert.deepEqual(result.card.stages[1]?.framePaths, ["frames/ckpt_S02_settled.jpg"]);
   } finally {
     await rm(runsDir, { recursive: true, force: true });
   }

@@ -92,8 +92,37 @@ export function renderContextBar(): void {
     const st = stageByIdx.get(state.stageIndex);
     const a = (state.activeAssertionId ? assertById.get(state.activeAssertionId) : null) || st?.assertions?.[0];
     if (!a) {
+      const detailTxt = String(st?.summary || M.fatal_error || "").trim();
+      const stageStatus = String(st?.status || "").toLowerCase();
+      const statusFallback = stageStatus === "timeout"
+        ? L("Timeout", "超时")
+        : stageStatus === "max_steps"
+          ? L("Max steps", "达步数上限")
+          : stageStatus === "error"
+            ? L("Error", "异常")
+            : String(st?.status_label || "");
+      const hasProblem = Boolean(st && (!st.ok && !st.skipped)) || Boolean(M.fatal_error);
+      if (hasProblem) {
+        const tone = st?.inconclusive ? "is-inconclusive" : "is-fail";
+        const glyph = st?.inconclusive ? "?" : "✕";
+        const lbl = st ? L(`Stage ${st.index}`, `阶段 ${st.index}`) : L("Run", "运行");
+        const reason = detailTxt || L("Interrupted before assertions completed.", "任务在断言完成前已中断。");
+        setBar(
+          tone,
+          glyph,
+          "",
+          lbl,
+          `<div class="ctx-kv"><span class="k ${tone}">${esc(statusFallback || L("Interrupted", "执行中断"))}:</span><span class="clamp2 ${st?.inconclusive ? "warn" : "err"}" title="${esc(reason)}">${esc(reason)}</span></div>`,
+          effectiveStageView(st).actions.length ? btn("top-btn press", L("Actions", "查看动作"), 'id="ctxJumpActionsTab"') : "",
+        );
+        on("ctxJumpActionsTab", () => {
+          state.drawerTab = "actions";
+          hooks.syncAll();
+        });
+        return;
+      }
       bar.className = "context-bar";
-      bar.innerHTML = `<span class="muted trunc">${esc(st?.summary ? L(`Stage ${st.index} · ${st.status_label}: ${st.summary}`, `阶段 ${st.index} · ${st.status_label}：${st.summary}`) : L("No assertions recorded for this stage", "当前阶段暂无断言记录"))}</span>`;
+      bar.innerHTML = `<span class="muted trunc">${esc(L("No assertions recorded for this stage", "当前阶段暂无断言记录"))}</span>`;
       return;
     }
     const kpr = reviewForAssertion(a);
@@ -209,7 +238,7 @@ export function renderCanvas(): void {
     updateLiveVideoHud();
     return;
   }
-  stageEl.innerHTML = wrap(M.has_video ? '<div id="liveVideoAnno" class="anno-layer"></div>' : `<div class="media-empty">${L("No recording.mp4 attached for this run", "本次运行未附带录屏文件 (No recording.mp4 attached)")}</div>`, "videoHost");
+  stageEl.innerHTML = wrap(M.has_video ? '<div id="liveVideoAnno" class="anno-layer"></div>' : `<div class="media-empty">${L("No recording.mp4 attached for this run", "本次运行未附带录屏文件（recording.mp4）")}</div>`, "videoHost");
   if (M.has_video) {
     $("videoHost")?.insertBefore(videoEl, $("videoHost")!.firstChild);
     lastLiveHudKey = null;

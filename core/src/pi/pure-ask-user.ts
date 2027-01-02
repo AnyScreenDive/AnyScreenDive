@@ -144,6 +144,48 @@ export function normalizeAskUserRequest(
   };
 }
 
+export interface ResolveAskUserInput {
+  readonly requestId: string;
+  readonly answer?: string;
+  readonly answers?: Record<string, unknown>;
+  readonly selectedIds?: readonly string[];
+  readonly cancelled?: boolean;
+}
+
+/**
+ * Builds a structured `ask_user` response payload preserving multi-select `selectedIds` as an
+ * array (never flattening it into `fieldValues.selectedIds`), while keeping a compatible `text`.
+ */
+export function buildAskUserResultPayload(input: ResolveAskUserInput): AskUserResponse {
+  const status: AskUserResponse["status"] = input.cancelled ? "cancelled" : "submitted";
+  if (input.cancelled) return { requestId: input.requestId, status };
+  const rawSelected = Array.isArray(input.selectedIds)
+    ? input.selectedIds
+    : Array.isArray(input.answers?.selectedIds)
+      ? (input.answers!.selectedIds as unknown[])
+      : null;
+  const selectedIds = rawSelected
+    ? rawSelected.map((value) => String(value ?? "").trim()).filter(Boolean)
+    : undefined;
+  const answerText = typeof input.answer === "string" && input.answer.length > 0 ? input.answer : undefined;
+  const text = answerText ?? (selectedIds && selectedIds.length > 0 ? selectedIds.join(", ") : undefined);
+  const remainingAnswers = input.answers
+    ? Object.fromEntries(
+        Object.entries(input.answers)
+          .filter(([key]) => key !== "selectedIds")
+          .map(([key, value]) => [key, String(value ?? "")]),
+      )
+    : {};
+  const fieldValues = Object.keys(remainingAnswers).length > 0 ? remainingAnswers : undefined;
+  return {
+    requestId: input.requestId,
+    status,
+    ...(selectedIds && selectedIds.length > 0 ? { selectedIds } : {}),
+    ...(text !== undefined ? { text } : {}),
+    ...(fieldValues ? { fieldValues } : {}),
+  };
+}
+
 export function normalizeAskUserResponse(
   requestId: string,
   response: { ok?: boolean; result?: unknown; error?: string } | null | undefined,

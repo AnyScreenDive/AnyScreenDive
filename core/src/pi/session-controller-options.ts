@@ -2,6 +2,7 @@ import type { DeviceCapabilities, DeviceId, GenerationId, LlmEndpointConfig, Plu
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
 import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
+import type { SkydiveRunCardState } from "../skydive/live-reducer.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
 import type { SessionDeviceTarget } from "./host-tools.ts";
 import type { AskUserRequest, InteractionMode } from "./pure-ask-user.ts";
@@ -40,6 +41,7 @@ export interface SessionControllerOptions extends SessionDeviceBinding {
     signal?: AbortSignal,
     onProgress?: (text: string, stageIndex?: number | null, stageTotal?: number | null, phase?: string) => void,
     binding?: SessionDeviceBinding,
+    onCardUpdate?: (card: SkydiveRunCardState) => void,
   ) => Promise<SkydiveRunResult>;
   readonly getDefaultSkydiveConfig: () => Pick<
     SkydiveRunRequest,

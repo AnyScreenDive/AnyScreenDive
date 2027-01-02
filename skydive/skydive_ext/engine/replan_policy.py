@@ -21,8 +21,12 @@ def build_deeplink_handoff_action(step_action: str) -> str:
 
 
 def _open_url_of(tc: Any) -> str:
-    if isinstance(tc, Mapping) and str(tc.get("tool") or "").strip().lower() == "open_url" and isinstance(args := tc.get("args"), Mapping):
-        return str(args.get("url") or "").strip()
+    if isinstance(tc, Mapping) and isinstance(args := tc.get("args"), Mapping):
+        tool = str(tc.get("tool") or "").strip().lower()
+        for key in ("url", "target_url", "href", "dest", "uri", "link"):
+            val = str(args.get(key) or "").strip()
+            if val and (tool in ("open_url", "navigate") or val.startswith(("http://", "https://", "custom://", "URL"))):
+                return val
     return ""
 
 
@@ -72,8 +76,8 @@ def detect_superseded_stage_indices(
     active_ids = {o.stage_index for o in active}
     sup = {
         o.stage_index for o in active
-        if o.stage_index == triggering_stage_index or o.status in ("fail", "impossible", "max_steps")
-        or (o.audit is not None and o.audit.verdict in ("fail", "impossible"))
+        if o.stage_index == triggering_stage_index or o.status in ("fail", "impossible", "inconclusive", "max_steps")
+        or (o.audit is not None and o.audit.verdict in ("fail", "impossible", "inconclusive"))
     }
     for raw_idx in explicit_superseded or ():
         with contextlib.suppress(TypeError, ValueError):
@@ -157,7 +161,7 @@ def evaluate_prior_audit_early_stop(
             continue
         pm = step_meta_by_index.get(out.stage_index) or {}
         is_entry = bool(pm.get("is_entry_open_url")) or out.stage_index == active[0].stage_index
-        if aud.verdict == "impossible" or (is_entry and aud.verdict == "fail"):
+        if aud.verdict in ("impossible", "inconclusive") or (is_entry and aud.verdict == "fail"):
             reason = (aud.why or out.error or f"S{out.stage_index} 审计判定 {aud.verdict}").strip()
             if is_entry and pos == len(active) - 1 and not entry_retry_used and (rs := pm.get("step")) is not None:
                 return PriorAuditDecision("retry_entry", out.stage_index, reason, rs)
@@ -169,7 +173,7 @@ def check_entry_stage_direct_retry(
     outcome: StageOutcome, *, stage_outcomes: Sequence[StageOutcome], superseded_stage_indices: set[int],
     step_meta_by_index: Mapping[int, Mapping[str, Any]], entry_retry_used: bool,
 ) -> PriorAuditDecision | None:
-    if entry_retry_used or _is_outcome_unknown_stage(outcome) or outcome.status not in ("impossible", "fail"):
+    if entry_retry_used or _is_outcome_unknown_stage(outcome) or outcome.status not in ("impossible", "inconclusive", "fail"):
         return None
     active, meta = _active(stage_outcomes, superseded_stage_indices), step_meta_by_index.get(outcome.stage_index) or {}
     if len(active) != 1 or active[0].stage_index != outcome.stage_index or not meta.get("is_entry_open_url") or meta.get("step") is None:

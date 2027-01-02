@@ -238,7 +238,7 @@ export function App({ extension, defaultLocale }: WorkbenchAppProps = {}) {
     };
   }, [setRouteFromHash, setThemePref, syncSystemTheme, toggleLogDrawer, addToast, navigate, openSettingsToSection]);
 
-  const showSidebar = !embedMode && route.page !== "device" && route.page !== "chat" && route.page !== "logs";
+  const showSidebar = !embedMode && route.page !== "device" && route.page !== "chat";
   const showLogDrawer = !embedMode && route.page !== "logs";
   const showCertBypassBanner = shouldShowCertBypassBanner({ tlsTier, caAvailable, embedMode });
   const llmConfigured = Boolean(settings && canUseLlm(settings.llm));

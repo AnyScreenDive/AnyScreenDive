@@ -29,6 +29,7 @@ export interface GlobalSessionSummaryItem extends SessionSummaryItem {
   readonly sessionDir: string;
   readonly jsonlPath: string | null;
   readonly projectionPath: string;
+  readonly hasProjection: boolean;
   readonly lastOutcome: string | null;
   readonly meta?: Record<string, unknown>;
 }
@@ -107,6 +108,11 @@ interface CachedEntry {
 const PROJ_SUFFIX = ".ui.json";
 const TS_JSONL_RE = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)\.jsonl$/i;
 const DEFAULT_HEADER_SCAN_BYTES = 64 * 1024;
+const ASK_USER_REPLY_TITLE_RE = /^(?:user answered\s*:|用户回复\s*[：:])/i;
+
+export function isAskUserReplyText(text: string | null | undefined): boolean {
+  return typeof text === "string" && ASK_USER_REPLY_TITLE_RE.test(text.trim());
+}
 
 /** Reads and parses only the first non-empty JSONL line within a bounded byte window. */
 export async function scanJsonlHeader(
@@ -240,12 +246,26 @@ export class GlobalSessionIndex {
     });
 
     const firstUser = proj?.messages?.find((m) => m.role === "user" && typeof m.text === "string" && m.text.trim());
-    const firstJsonlMsg = jsonlRes?.entries.find((e) => e.type === "message");
-    const fallbackTitle = extractMessageText(firstJsonlMsg?.message);
+    const firstRealUser = proj?.messages?.find(
+      (m) => m.role === "user" && typeof m.text === "string" && m.text.trim() && !isAskUserReplyText(m.text),
+    );
+    const jsonlMsgs = jsonlRes?.entries.filter((e) => e.type === "message") ?? [];
+    const fallbackTitle =
+      jsonlMsgs.map((e) => extractMessageText(e.message)).find((t) => t.trim() && !isAskUserReplyText(t)) ||
+      extractMessageText(jsonlMsgs[0]?.message);
+    const extractedTitle = typeof extracted?.title === "string" ? extracted.title.trim() : "";
+    const projTitle = typeof proj?.title === "string" ? proj.title.trim() : "";
+    const realUserTitle = typeof firstRealUser?.text === "string" ? firstRealUser.text.trim() : "";
+    const anyUserTitle = typeof firstUser?.text === "string" ? firstUser.text.trim() : "";
+    const pickNonAsk = (val: string) => (val && !isAskUserReplyText(val) ? val : "");
     const title = (
-      extracted?.title ||
-      proj?.title ||
-      (typeof firstUser?.text === "string" ? firstUser.text : "") ||
+      pickNonAsk(extractedTitle) ||
+      pickNonAsk(projTitle) ||
+      realUserTitle ||
+      pickNonAsk(fallbackTitle) ||
+      extractedTitle ||
+      projTitle ||
+      anyUserTitle ||
       fallbackTitle ||
       cand.sessionId
     )
@@ -274,6 +294,7 @@ export class GlobalSessionIndex {
       sessionDir: cand.dir,
       jsonlPath: cand.jsonl?.fullPath ?? null,
       projectionPath: projPath,
+      hasProjection: cand.proj !== null,
       lastOutcome: extracted?.lastOutcome !== undefined ? extracted.lastOutcome : extractLastOutcome(proj),
       ...(extracted?.meta ? { meta: extracted.meta } : {}),
     };

@@ -235,24 +235,31 @@ export const StageItemSchema = z.object({
   execDone: z.boolean(),
   stageStatus: z.string().nullable().optional(),
   isSuperseded: z.boolean().optional(),
+  supersededByReplan: z.number().int().nullable().optional(),
   auditPassed: z.boolean().nullable().optional(),
   auditVerdict: z.string().nullable().optional(),
   auditTier: z.string().nullable().optional(),
   auditReason: z.string().nullable().optional(),
   auditObserved: z.string().nullable().optional(),
+  auditNeedsReview: z.boolean().nullable().optional(),
+  auditReviewReason: z.string().nullable().optional(),
+  finalReflection: z.string().nullable().optional(),
   verificationState: z
     .enum(["audited_pass", "audited_fail", "audited_inconclusive", "executed_unverified"])
     .optional(),
   frameRelativePath: z.string().nullable().optional(),
   frameURLString: z.string().nullable().optional(),
+  evidenceFrame: z.string().nullable().optional(),
   framePaths: z.array(z.string()).optional(),
   subActions: z.array(z.string()).optional(),
   keyPoints: z.array(KeyPointItemSchema).optional(),
   roiCrops: z.array(RoiCropItemSchema).optional(),
+  segmentIndex: z.number().int().nullable().optional(),
+  segmentLabel: z.string().nullable().optional(),
   tStartSec: z.number().nullable().optional(),
   ckptTimeSec: z.number().nullable().optional(),
   tEndSec: z.number().nullable().optional(),
-});
+}).passthrough();
 export type StageItem = z.infer<typeof StageItemSchema>;
 
 export const TickItemSchema = z.object({
@@ -273,32 +280,187 @@ export const SetupStepSchema = z.object({
   id: z.string(),
   tool: z.string(),
   label: z.string(),
-  status: z.enum(["running", "done", "error", "skipped"]),
+  status: z.enum(["running", "done", "error", "failed", "skipped"]),
   detail: z.string().nullable().optional(),
+  durationMs: z.number().nullable().optional(),
 });
 export type SetupStep = z.infer<typeof SetupStepSchema>;
+
+export const RunFailureKindSchema = z.enum([
+  "assertion_failed",
+  "execution_error",
+  "timeout",
+  "interrupted",
+  "max_steps",
+  "wall_budget_exceeded",
+]);
+export type RunFailureKind = z.infer<typeof RunFailureKindSchema>;
+
+export const ReviewEvidenceFrameSchema = z.object({
+  framePath: z.string(),
+  frameURLString: z.string().nullable().optional(),
+  videoTimeSec: z.number().nullable().optional(),
+  label: z.string(),
+  isCited: z.boolean().optional(),
+}).passthrough();
+export type ReviewEvidenceFrame = z.infer<typeof ReviewEvidenceFrameSchema>;
+
+export const KeyPointReviewItemSchema = z.object({
+  index: z.number().int(),
+  point: z.string(),
+  originalPassed: z.boolean().nullable().optional(),
+  reviewedPassed: z.boolean().optional().default(false),
+  agrees: z.boolean().optional().default(false),
+  observed: z.string().optional().default(""),
+  reason: z.string().optional().default(""),
+  citedFrameIndices: z.array(z.number().int()).optional(),
+}).passthrough();
+export type KeyPointReviewItem = z.infer<typeof KeyPointReviewItemSchema>;
+
+export const StageReviewItemSchema = z.object({
+  stageIndex: z.number().int(),
+  originalPassed: z.boolean().nullable().optional(),
+  reviewedPassed: z.boolean().optional().default(false),
+  agrees: z.boolean().optional().default(false),
+  reason: z.string().optional().default(""),
+  verdict: z.string().nullable().optional(),
+  observed: z.string().nullable().optional(),
+  citedFrameIndices: z.array(z.number().int()).optional(),
+  keyPointReviews: z.array(KeyPointReviewItemSchema).optional(),
+  evidenceFrames: z.array(ReviewEvidenceFrameSchema).optional(),
+}).passthrough();
+export type StageReviewItem = z.infer<typeof StageReviewItemSchema>;
+
+export const StrongReviewSchema = z.object({
+  status: z.string().optional().default("confirmed"),
+  model: z.string().optional().default(""),
+  summary: z.string().optional().default(""),
+  overallCorrect: z.boolean().nullable().optional(),
+  items: z.array(StageReviewItemSchema).catch([]),
+  elapsedSec: z.number().nullable().optional(),
+  errorText: z.string().nullable().optional(),
+}).passthrough();
+export type StrongReview = z.infer<typeof StrongReviewSchema>;
+
+export const PiStageReviewSchema = z.object({
+  stageIndex: z.number().int(),
+  originalPassed: z.boolean().nullable().optional(),
+  finalPassed: z.boolean().optional().default(false),
+  disposition: z.string().optional().default(""),
+  verdict: z.string().nullable().optional(),
+  originalVerdict: z.string().nullable().optional(),
+  finalVerdict: z.string().nullable().optional(),
+  reason: z.string().optional().default(""),
+  initialReason: z.string().nullable().optional(),
+  observed: z.string().nullable().optional(),
+  rootCause: z.string().nullable().optional(),
+  evidenceFrameURLs: z.array(z.string()).optional(),
+  evidenceFrames: z.array(z.union([z.string(), ReviewEvidenceFrameSchema])).optional(),
+  retryRunId: z.string().nullable().optional(),
+  retryVideoURLString: z.string().nullable().optional(),
+  retryVideoPath: z.string().nullable().optional(),
+}).passthrough();
+export type PiStageReview = z.infer<typeof PiStageReviewSchema>;
+
+export const MergedRetrySchema = z.object({
+  retryRunId: z.string(),
+  stageIndices: z.array(z.number().int()).catch([]),
+  passed: z.boolean().optional().default(false),
+  wallSec: z.number().nullable().optional(),
+  videoURLString: z.string().nullable().optional(),
+  videoPath: z.string().nullable().optional(),
+  summary: z.string().optional().default(""),
+}).passthrough();
+export type MergedRetry = z.infer<typeof MergedRetrySchema>;
+
+export const PiReviewSchema = z.object({
+  verdict: z.string().optional().default(""),
+  overallPassed: z.boolean().optional().default(false),
+  outcome: RunOutcomeSchema.nullable().optional(),
+  inconclusiveCount: z.number().int().nullable().optional(),
+  summary: z.string().optional().default(""),
+  rootCause: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  reviewedAtMs: z.number().nullable().optional(),
+  stages: z.array(PiStageReviewSchema).catch([]),
+  retries: z.array(MergedRetrySchema).catch([]),
+}).passthrough();
+export type PiReview = z.infer<typeof PiReviewSchema>;
+
+export const MergedSegmentSchema = z.object({
+  segmentIndex: z.number().int().optional().default(0),
+  segmentRunId: z.string().optional().default(""),
+  segmentLabel: z.string().optional().default(""),
+  stageIndices: z.array(z.number().int()).catch([]),
+  passed: z.boolean().optional().default(false),
+  wallSec: z.number().nullable().optional(),
+  fatalError: z.string().nullable().optional(),
+  videoURLString: z.string().nullable().optional(),
+  videoPath: z.string().nullable().optional(),
+  videoDurationSec: z.number().nullable().optional(),
+}).passthrough();
+export type MergedSegment = z.infer<typeof MergedSegmentSchema>;
+
+export const ActiveSubRunSchema = z.object({
+  status: SkydiveRunStatusSchema,
+  statusLabel: z.string().nullable().optional(),
+  stages: z.array(StageItemSchema).catch([]),
+  ticks: z.array(TickItemSchema).catch([]),
+  stagesPassed: z.number().int().optional(),
+  totalStages: z.number().int().optional(),
+  startedAtMs: z.number().nullable().optional(),
+  errorText: z.string().nullable().optional(),
+  compilingMessage: z.string().nullable().optional(),
+  compilingDetail: z.string().nullable().optional(),
+  compilingRepairRound: z.number().int().nullable().optional(),
+  compilingMaxRepairRounds: z.number().int().nullable().optional(),
+  compilingReasoningEffort: z.string().nullable().optional(),
+}).passthrough();
+export const ActiveRetrySchema = ActiveSubRunSchema.extend({
+  retryRunId: z.string(),
+  targetStageIndices: z.array(z.number().int()).catch([]),
+  reason: z.string().optional().default(""),
+}).passthrough();
+export type ActiveRetry = z.infer<typeof ActiveRetrySchema>;
+export const ActiveSegmentSchema = ActiveSubRunSchema.extend({
+  segmentRunId: z.string(),
+  segmentIndex: z.number().int().optional().default(0),
+  segmentLabel: z.string().optional().default(""),
+}).passthrough();
+export type ActiveSegment = z.infer<typeof ActiveSegmentSchema>;
 
 export const RunCardSchema = z.object({
   runId: z.string(),
   title: z.string(),
   status: SkydiveRunStatusSchema,
+  statusLabel: z.string().nullable().optional(),
   outcome: RunOutcomeSchema.nullable().optional(),
-  failureKind: z
-    .enum(["assertion_failed", "execution_error", "timeout", "interrupted"])
-    .nullable()
-    .optional(),
+  isTerminal: z.boolean().optional(),
+  failureKind: z.string().nullable().optional(),
   hasWriteAction: z.boolean().optional(),
   attemptedWriteTools: z.array(z.string()).optional(),
   errorText: z.string().nullable().optional(),
+  errorCode: z.string().nullable().optional(),
   stagesPassed: z.number().int(),
   totalStages: z.number().int(),
+  inconclusiveCount: z.number().int().nullable().optional(),
+  wallSec: z.number().nullable().optional(),
   reportURLString: z.string().nullable().optional(),
   videoURLString: z.string().nullable().optional(),
   posterURLString: z.string().nullable().optional(),
   runDirectoryPath: z.string(),
   hasReportFile: z.boolean(),
+  hasVideo: z.boolean().optional(),
+  sharedURLString: z.string().nullable().optional(),
   totalTimelineSec: z.number().nullable().optional(),
   totalWallSec: z.number().nullable().optional(),
+  piReview: PiReviewSchema.nullable().optional(),
+  strongReview: StrongReviewSchema.nullable().optional(),
+  segments: z.array(MergedSegmentSchema).catch([]).optional(),
+  activeRetry: ActiveRetrySchema.nullable().optional(),
+  activeSegment: ActiveSegmentSchema.nullable().optional(),
+  model: z.string().nullable().optional(),
+  modelId: z.string().nullable().optional(),
   stages: z.array(StageItemSchema).default([]),
   ticks: z.array(TickItemSchema).default([]),
   setupSteps: z.array(SetupStepSchema).optional(),
@@ -307,7 +469,7 @@ export const RunCardSchema = z.object({
   startedAtMs: z.number().nullable().optional(),
   tokenUsage: TokenUsageSchema.nullable().optional(),
   extensions: z.record(z.string(), z.unknown()).optional(),
-});
+}).passthrough();
 export type RunCard = z.infer<typeof RunCardSchema>;
 
 export const ChatToolCallItemSchema = z.object({

@@ -18,7 +18,7 @@ import { SessionRegistry } from "../pi/session-controller.ts";
 import { normalizeThinkingLevel, readIndexedUiProjection } from "../pi/session-persistence.ts";
 import { PluginRegistry } from "../plugins/registry.ts";
 import { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
-import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
+import { getActiveRunIds, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy } from "./chrome-devtools-proxy.ts";
@@ -29,7 +29,7 @@ import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfil
 import { registerPluginProfileRoutes } from "./routes-plugin-profiles.ts";
 import { extractSetupHostAndPort } from "./setup-page.ts";
 import { HostEventsDetector } from "./host-events.ts";
-import { createTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
+import { createTaskStore, pruneTaskStore, registerChatTaskRoutes, type TaskStore } from "./routes-chat-tasks.ts";
 import { registerDeviceRoutes } from "./routes-devices.ts";
 import { registerSystemRoutes, type CoreLogEntry } from "./routes-system.ts";
 import { collectBusyDeviceKeys } from "./task-control-events.ts";
@@ -86,6 +86,7 @@ export class CoreRuntime implements AsyncDisposable {
   private logWriteIdx = 0;
   private logCount = 0;
   private nextLogId = 1;
+  private taskSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: CoreRuntimeOptions) {
     this.opts = opts;
@@ -562,7 +563,11 @@ export class CoreRuntime implements AsyncDisposable {
       getCapabilities: () => this.getCapabilities(),
       getRecentLogs: (limit) => this.getRecentLogs(limit),
       getActiveSessionIds: () => this.sessionRegistry.list().map((s) => s.sessionId),
-      getActiveRunIds: () => new Set([...this.tasks.running.values()].filter((t) => !t.isTerminal).map((t) => t.taskId)),
+      getActiveRunIds: () => {
+        const ids = new Set(getActiveRunIds());
+        for (const t of this.tasks.running.values()) if (!t.isTerminal) ids.add(t.taskId);
+        return ids;
+      },
       onSkillsChanged: () => this.opts.wsHub.broadcastControl({ type: "skills_changed" }),
     });
     const devToolsDeps = {
@@ -660,6 +665,8 @@ export class CoreRuntime implements AsyncDisposable {
 
   async startBackgroundServices(): Promise<void> {
     await this.refreshAllowedRemoteHosts();
+    this.taskSweepTimer = setInterval(() => pruneTaskStore(this.tasks), 60_000);
+    this.taskSweepTimer.unref?.();
     await this.childRegistry.init();
     this.hostEvents.start();
     // Reconcile orphans from dead Core owners asynchronously without blocking listen/startup.
@@ -696,6 +703,10 @@ export class CoreRuntime implements AsyncDisposable {
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
+    if (this.taskSweepTimer) {
+      clearInterval(this.taskSweepTimer);
+      this.taskSweepTimer = null;
+    }
     this.unsubscribeSettings?.();
     this.unsubscribeSettings = null;
     this.unsubscribeHostEvents?.();

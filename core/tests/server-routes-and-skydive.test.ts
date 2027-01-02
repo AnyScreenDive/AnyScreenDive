@@ -133,7 +133,20 @@ test("sessions list returns enriched metadata, compact enforces auth/status, ski
           role: "assistantTurn",
           text: "Done",
           createdAt: "2026-01-01T00:00:05Z",
-          runCard: { runId: "r-1", status: "passed", outcome: "pass" },
+          runCard: {
+            runId: "r-1",
+            status: "passed",
+            outcome: "pass",
+            stages: [{
+              index: 1,
+              mode: "s1",
+              act: "Open page",
+              execDone: true,
+              stageStatus: "pass",
+              frameRelativePath: "frames/ckpt_S01_settled.jpg",
+              frameURLString: "frames/ckpt_S01_settled.jpg",
+            }],
+          },
           toolCalls: [
             {
               id: "tc-1",
@@ -180,8 +193,34 @@ test("sessions list returns enriched metadata, compact enforces auth/status, ski
     await fetch(`${handle.baseUrl}/api/v1/sessions/sess-meta-1`, {
       headers: { Authorization: `Bearer ${handle.token}` },
     })
-  ).json()) as { session: { messages: unknown[] } };
+  ).json()) as { session: { messages: Array<Record<string, unknown>> } };
   assert.match(JSON.stringify(fullSession.session.messages), /data:image\/jpeg;base64/);
+  const normalizedCard = fullSession.session.messages[1]?.runCard as {
+    isTerminal?: boolean;
+    stages?: Array<{ frameURLString?: string }>;
+  } | undefined;
+  assert.equal(normalizedCard?.isTerminal, true);
+  assert.equal(normalizedCard?.stages?.[0]?.frameURLString, "/api/v1/reports/r-1/artifacts/frames/ckpt_S01_settled.jpg");
+
+  await writeFile(
+    path.join(handle.paths.piSessionsDir, "sess-orphan-1.jsonl"),
+    '{"type":"session","id":"sess-orphan-1"}\n',
+    "utf8",
+  );
+  const pageResp = await fetch(`${handle.baseUrl}/api/v1/sessions?limit=1&offset=0`, {
+    headers: { Authorization: `Bearer ${handle.token}` },
+  });
+  assert.equal(pageResp.status, 200);
+  const pageBody = (await pageResp.json()) as {
+    total: number;
+    sessions: Array<{ sessionId: string; status: string; isRunning: boolean }>;
+  };
+  assert.equal(pageBody.total, 1);
+  assert.equal(pageBody.sessions.length, 1);
+  assert.equal(pageBody.sessions[0]?.sessionId, "sess-meta-1");
+  assert.equal(pageBody.sessions[0]?.status, "idle");
+  assert.equal(pageBody.sessions[0]?.isRunning, false);
+  assert.equal(pageBody.sessions.some((s) => s.sessionId === "sess-orphan-1"), false);
   const lightSession = (await (
     await fetch(`${handle.baseUrl}/api/v1/sessions/sess-meta-1?includeMedia=false`, {
       headers: { Authorization: `Bearer ${handle.token}` },
@@ -919,17 +958,10 @@ test("static MIME types include .webmanifest, .avif, .log, .md and keep nosniff"
   const runId = "run-mime-check";
   const runDir = path.join(handle.paths.runsDir, runId);
   await mkdir(runDir, { recursive: true });
-  const cases = [
-    ["app.webmanifest", '{"name":"demo"}', "application/manifest+json; charset=utf-8"],
-    ["shot.avif", "avif", "image/avif"],
-    ["trace.log", "line1\n", "text/plain; charset=utf-8"],
-    ["notes.md", "# hi\n", "text/markdown; charset=utf-8"],
-  ] as const;
+  const cases = [["app.webmanifest", '{"name":"demo"}', "application/manifest+json; charset=utf-8"], ["shot.avif", "avif", "image/avif"], ["trace.log", "line1\n", "text/plain; charset=utf-8"], ["notes.md", "# hi\n", "text/markdown; charset=utf-8"]] as const;
   for (const [name, content, expectedMime] of cases) {
     await writeFile(path.join(runDir, name), content, "utf8");
-    const resp = await fetch(`${handle.baseUrl}/api/v1/reports/${runId}/artifacts/${name}`, {
-      headers: { Authorization: `Bearer ${handle.token}` },
-    });
+    const resp = await fetch(`${handle.baseUrl}/api/v1/reports/${runId}/artifacts/${name}`, { headers: { Authorization: `Bearer ${handle.token}` } });
     assert.equal(resp.status, 200, name);
     assert.equal(resp.headers.get("content-type"), expectedMime, name);
     assert.equal(resp.headers.get("x-content-type-options"), "nosniff", name);
@@ -938,31 +970,18 @@ test("static MIME types include .webmanifest, .avif, .log, .md and keep nosniff"
 
 test("CoreRuntime.triggerHostResume coalesces concurrent wakes with 3s cooldown without dropping network_shift", async () => {
   const ctrlWs = await new Promise<WebSocket>((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/control`, {
-      headers: { Authorization: `Bearer ${handle.token}` },
-    });
+    const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/ws/control`, { headers: { Authorization: `Bearer ${handle.token}` } });
     ws.once("open", () => resolve(ws));
     ws.once("error", reject);
   });
   const hostEvents: Array<{ type: string; reason?: string; jumpMs?: number }> = [];
-  ctrlWs.on("message", (raw) => {
-    const msg = JSON.parse(raw.toString()) as { type: string; reason?: string; jumpMs?: number };
-    if (msg.type === "host_wake_jump") hostEvents.push(msg);
-  });
+  ctrlWs.on("message", (raw) => { const msg = JSON.parse(raw.toString()) as { type: string; reason?: string; jumpMs?: number }; if (msg.type === "host_wake_jump") hostEvents.push(msg); });
   try {
-    await Promise.all([
-      handle.runtime.triggerHostResume("wake", 9_100),
-      handle.runtime.triggerHostResume("wake", 9_200),
-    ]);
+    await Promise.all([handle.runtime.triggerHostResume("wake", 9_100), handle.runtime.triggerHostResume("wake", 9_200)]);
     await handle.runtime.triggerHostResume("wake", 9_300);
     await handle.runtime.triggerHostResume("network_shift");
     await new Promise((r) => setTimeout(r, 80));
-    assert.deepEqual(
-      hostEvents.map((e) => e.reason),
-      ["wake", "network_shift"],
-    );
+    assert.deepEqual(hostEvents.map((e) => e.reason), ["wake", "network_shift"]);
     assert.equal(hostEvents[0]?.jumpMs, 9_100);
-  } finally {
-    ctrlWs.close();
-  }
+  } finally { ctrlWs.close(); }
 });

@@ -246,7 +246,7 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
         activeTurnLeases.delete(controller);
         await lease.release().catch(() => {});
       },
-      runSkydive: async (input, signal, onProgress, binding = initialBinding) => {
+      runSkydive: async (input, signal, onProgress, binding = initialBinding, onCardUpdate) => {
         const freshSettings = await deps.settingsStore.load();
         const freshSkyCfg = resolveSkydiveModelConfig(freshSettings);
         const freshResolvedSky = resolveLlmEndpoint(freshSkyCfg, deps.hostEnv);
@@ -290,6 +290,7 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
           onProgress: onProgress
             ? (u) => onProgress(u.text, u.stageIndex, u.stageTotal, u.phase)
             : undefined,
+          ...(onCardUpdate ? { onCardUpdate } : {}),
         });
       },
       getDefaultSkydiveConfig: () => ({

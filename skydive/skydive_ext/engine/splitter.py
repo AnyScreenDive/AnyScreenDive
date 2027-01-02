@@ -8,7 +8,6 @@ import inspect
 import json
 import os
 import re
-import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -20,9 +19,10 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from skydive_ext.tools.protocol import ToolSpec
 
+from . import _url_tools
 from . import structured_llm as _sllm
 from .credentials import resolve_llm_credentials
-from .plan_validation import _missing_guarded_actions, _missing_input_values, plan_hint
+from .plan_validation import validate_plan_structure
 
 DEFAULT_SPLIT_CACHE_DIR = Path(tempfile.gettempdir()) / "anyscreendive-skydive-cache"
 DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
@@ -37,64 +37,50 @@ _GUI_ACTION_TOOL_NAMES = frozenset({
 })
 
 _PLAN_JSON_SCHEMA = (
-    '{\n  "meta": {"phone": "", "password": "", "code": "", "payment_password": "", "accounts": [], '
-    '"swimlane": "", "env": "", "domain": "", "urls": {}},\n'
+    '{\n  "meta": {"phone": "", "password": "", "code": "", "accounts": [], '
+    '"env": "", "domain": "", "urls": {}},\n'
     '  "setup_tools": [{"tool": "<plugin setup tool name>", "args": {}}],\n'
     '  "superseded_stages": [],\n'
-    '  "steps": [{"index": 1, "action": "纯操作指令+最小视觉停止锚点（不含断言校验）", '
-    '"assert_spec": "纯视觉断言验收标准（无断言留空）", "conditional": false, '
+    '  "steps": [{"index": 1, "action": "pure action + minimal visual stop anchor (no assertions)", '
+    '"assert_spec": "visual assertion only (empty if none)", "conditional": false, '
     '"depends_on_prior_stage": false, "tool_call": null}]\n}'
 )
 
 SPLITTER_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「动作/断言分离器」。请把自然语言测试用例拆解为严格 JSON：
 {_PLAN_JSON_SCHEMA}
 规则：
-1. 若某步包含 DeepLink / URL（如 https://... 或 custom://...），将其存入 meta.urls（键名为 URL1、URL2...），并在该步设置 tool_call={{"tool":"open_url","args":{{"url":"URL1"}}}}。仅当某步的 assert_spec 需要跨阶段比对前序页面出现的数值/单号/状态时，才将 `depends_on_prior_stage` 设为 `true`（其余独立视觉核验步骤保持 `false`）。
-2. 仅使用当前设备插件明确声明的 `setup_tools`；若未声明任何前置工具，`setup_tools` 必须为空数组 `[]`。
-3. 普通 UI 交互步骤保持 `tool_call` 为 `null`（仅当某步明确调用已注册工具或打开 URL 时设置 `tool_call`）。
-4. 若原始用例的上下/左右滑动或表格横向滚动步骤明确给出了视觉停止目标或边界（如标题、模块名、底部卡片、最右侧表头列名「…」），**必须**在 action 中原样保留方向、边界与该视觉停止目标，严禁压缩成空泛的「向下滑动浏览」；反之若仅要求有限次数或幅度滑动且未指定底部停止锚点，严禁自行编造无限流中不可达的底部停止条件。
-5. 若某步点击/悬停/返回操作本身预期会触发弹窗、半屏、抽屉、提示气泡出现或回到特定上一级页面，必须在 action 中保留最小视觉停止锚点（如「直到提示弹窗/气泡出现」「返回上一页，直到回到「…」页」），避免执行器过早结束或把目标弹层误判为干扰遮挡而主动关闭；仍严禁将具体文案核对、金额比对等断言细节塞入 action。
-6. 若某一步引用了用例头部或正文中给出的具体参数值（验证码、手机号、密码、金额、搜索关键词等），**必须**将具体字面值原样展开写入该步的 action，严禁只保留「上述验证码/密码/手机号」等未展开的指代。
-7. **严禁编造断言**：仅提取原始用例中**明确写出**的验收/核对要求写入 assert_spec；纯导航、点击、输入、打开页面步骤的 assert_spec **必须**为空字符串 `""`；严禁自行编造「页面正常加载展示」「进入XX页，页面正常展示」等泛化断言。
-8. **异步/终态结果停止锚点与观察窗口内聚**：触发页面跳转、异步状态更新或终态结果页时，**必须**在 action / sub_actions 中写入可观察的**视觉完成条件**（脱离骨架屏/加载占位并渲染稳定），同时将具体文案、金额、数值核对保留在 assert_spec。持续等待/观察异步事件及其伴随的弹窗关闭/返回分支**必须**合并在同一观察阶段内，**严禁**拆成尾随无断言（`assert_spec=""`）步骤；`conditional=true` 仅用于排在前置阶段之后的独立条件分支。
-9. **语言一致**：`action`、`sub_actions`、`assert_spec` 与 `sub_assertions` 必须与用户输入目标使用**同一种语言**（英文目标用英文，中文目标用中文）。
-10. 严格只输出 JSON 对象，禁止 Markdown 代码块或解释文本。所有字符串字段缺失时填 `""`，`sub_actions` 数组内每一项必须是纯字符串。"""
+1. 若某步包含 URL / DeepLink（如 https://... 或 custom://...），存入 meta.urls（URL1、URL2...）并设置 tool_call 指向当前插件声明的 URL 导航工具（参数传占位符如 URL1）；仅当断言需跨阶段比对前序数值/ID/状态时将 `depends_on_prior_stage` 设为 `true`。
+2. 仅使用当前插件声明的 `setup_tools`；未声明时必须为 `[]`。普通 UI 交互保持 `tool_call: null`。
+3. 保留原用例明确给出的滑动方向、边界、视觉停止锚点及具体字面参数值（不要用「上述XX」替代）。若点击/悬停/返回预期弹出弹窗/气泡或回到特定页面，在 action 中保留最小视觉停止锚点。
+4. **严禁编造断言**：仅提取原用例明确写出的核对要求写入 assert_spec；纯操作步骤必须为 `""`。触发跳转或异步更新时在 action 中写明等待加载完成并渲染稳定；持续观察窗口及其伴随关闭/返回留在同一阶段内。
+5. **语言一致**：输出字段语言与用户输入一致。严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 元素均为纯字符串。"""
 
 SPLITTER_WEB_ADDENDUM = """
 
-【桌面 Web 浏览器专项规则】
-当前目标为桌面 Web 浏览器页面（并非手机 App）：
-1. `setup_tools` **必须**为空数组 `[]`（严禁输出移动端工具）。用例开头列出的「前置配置」（视口、Cookie、请求头/泳道、HTTP Mock、初始 URL）已由外部注入，**严禁**拆成 UI 步骤。
-2. 悬停查看提示气泡：在 action / sub_actions 中保留「将鼠标悬停在…上，直到提示气泡出现」，不写气泡具体文案。
-3. 表格横向/纵向滚动：完整保留方向、滚动到底意图与视觉停止列名。
-4. 弹窗/抽屉「打开→核对→关闭」同句步骤：在 `sub_actions` 中拆成相邻两条子动作（先打开直到弹窗出现，再关闭弹窗），并将对应核对分别绑定到各自子动作。
-5. 若需核对页面 URL 路径或查询参数，完整保留在 `assert_spec` / `sub_assertions` 中（独立审计员会结合 `current_url` 核验）。"""
+【桌面 Web 专项规则】
+1. `setup_tools` 仅可使用当前插件声明的工具；用例开头已由外部注入的视口、Cookie、请求头、Mock、初始 URL 不拆成 UI 步骤。
+2. 悬停提示保留「悬停在…上直到提示气泡出现」；表格滚动保留方向与停止列名；同句「打开→核对→关闭」弹层拆成相邻两条 `sub_actions` 并分别绑定断言。
+3. URL 路径或查询参数核对完整保留在 `assert_spec` / `sub_assertions`。"""
 
 SPLITTER_GENERIC_APP_ADDENDUM = """
 
 【通用 App 模式】
-当前目标为通用第三方/系统 App（未声明专属前置工具时）：
-1. 仅可输出当前设备插件显式注册的 `setup_tools`；若未注册则 `setup_tools` **必须**为空数组 `[]`。
-2. 所有步骤使用纯 UI 交互指令（`tool_call` 保持为 `null`，仅当步骤明确给出外部 URL/DeepLink 时可设 `open_url`）。"""
+1. 仅输出插件显式注册的 `setup_tools`（未注册时为 `[]`）。
+2. 所有普通步骤 `tool_call` 保持 `null`（明确 URL/DeepLink 且有声明工具时除外）。"""
 
 SPLITTER_CHUNK_ADDENDUM = """
 
 【长任务语义聚合模式】
-优先将同一语义子流程内连续的纯 GUI 操作步骤聚合为 **4~6 个连续子动作的长任务块**：
-1. **硬切分边界**：遇到包含 `tool_call` 或独立后置 `conditional=true` 分支的步骤时独立成步，严禁跨越合并；同一持续等待/观察窗口内的伴随条件关闭/返回必须保留在该观察阶段内，严禁拆成尾随无断言清理阶段。
-2. **避免 2 步微块与断言过载**：除非被硬边界隔断或整段仅剩 ≤2 步，严禁拆成 2 步微块；单块 `sub_assertions` 控制在 **≤ 6~8 条**。
-3. 长任务块字段：`action` 为 8~24 字纯动作摘要（不含校验词）；`sub_actions` 为 1~6 条纯操作指令字符串（末尾写清可观察的视觉完成条件以及异步或结果跳转过渡的稳定等待，展开所有具体字面参数值）；`sub_assertions` **仅列出原始用例中明确写出**的纯视觉断言（推荐对象 `{"text": "...", "after_step": 1}`，纯操作块必须留空数组 `[]` 且 `assert_spec = ""`，严禁为中间导航页面自行编造断言）；`assert_spec` 为 `sub_assertions` 用 `；` 拼接。
-4. 单个工具步或 1 步块可省略 `sub_actions` / `sub_assertions`。紧跟操作后的纯等待/纯校验步不要单独写入 `sub_actions`，应将其视觉完成条件并入上一条子动作并将验收并入 `sub_assertions`（首步本身为初始等待/首屏核对时保留极简首步）。
-5. **状态切换与离场保护**：会触发异步状态变化或打开待验收新页/弹层的步骤，若紧接关闭/返回等破坏性离场操作，必须将离场拆分到下一阶段或写明等待状态/内容渲染完成后再离场。"""
+将同一子流程内连续的纯 GUI 操作聚合为 4~6 个连续 `sub_actions`（遇 `tool_call` 或独立 `conditional=true` 硬切分；单块 `sub_assertions` ≤ 6~8 条）：
+- `action` 为简洁纯动作摘要；`sub_actions` 为纯操作指令并展开字面参数值与视觉完成锚点；`sub_assertions` 仅提取明确断言（推荐 `{"text":"...","after_step":1}`，纯操作块为 `[]` 且 `assert_spec=""`）；`assert_spec` 用 `；` 拼接。
+- 紧跟操作后的纯等待/校验并入上一条子动作与 `sub_assertions`；含破坏性离场的异步状态变化须等待渲染完成或拆至下一阶段。"""
 
-REPLAN_SYSTEM_PROMPT = f"""你是移动端测试用例「异常诊断重编译规划器」。请根据 [Original User Case]、[Replan Reason] 和 [Execution Context]，输出从当前屏幕恢复并完成原始用例的严格 JSON：
+REPLAN_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「异常诊断重编译规划器」。请根据 [Original User Case]、[Replan Reason] 和 [Execution Context]，输出从当前状态恢复并完成原用例的严格 JSON：
 {_PLAN_JSON_SCHEMA}
 规则：
-1. setup_tools 仅填写缺失或必须补跑且由当前设备插件明确声明的恢复前置工具，不重复已成功的工具；若未声明前置工具，`setup_tools` 必须为空数组 `[]`。
-2. steps 仅输出剩余/修正步骤；若重规划从入口/更早步骤重新覆盖执行了之前已跑过的阶段，必须在 `superseded_stages` 中列出所有被替代作废的旧阶段编号；DeepLink 存入 meta.urls 并设 tool_call={{"tool":"open_url","args":{{"url":"URL1"}}}}；普通 UI 交互的 tool_call 必须为 null。
-3. 所有引用的具体参数值必须原样展开写入对应步骤 action；严格分离 action 与 assert_spec，保留最小视觉停止锚点与视觉完成条件（持续观察窗口及伴随关闭/返回合并在同一阶段内，勿拆出尾随无断言清理步）；**严禁编造断言**，纯操作步骤 assert_spec 必须为空字符串 `""`。
-4. **语言一致**：`action`、`sub_actions`、`assert_spec` 与 `sub_assertions` 必须与用户输入目标使用**同一种语言**（英文目标用英文，中文目标用中文）。
-5. 严格只输出 JSON 对象，禁止 Markdown 代码块或解释文本；字符串缺失填 `""`，`sub_actions` 均为纯字符串。"""
+1. `setup_tools` 仅填写缺失且插件明确声明的恢复工具，不重复已成功工具；`steps` 仅输出剩余/修正步骤，并在 `superseded_stages` 中列出被覆盖作废的旧阶段编号。
+2. URL 存入 `meta.urls` 并指向声明的 URL 导航工具；普通 UI 交互 `tool_call` 为 `null`；展开全部字面参数值，分离 action 与 assert_spec，**严禁编造断言**。
+3. 输出字段语言与用户输入一致；严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 均为纯字符串。"""
 
 
 class SplitMeta(BaseModel):
@@ -194,8 +180,32 @@ def _format_spec_params(spec: ToolSpec) -> str:
     return f" params={blob[:1200]}" if blob else ""
 
 
+def _format_url_tool_context(
+    *, setup_tools: Sequence[ToolSpec] = (), declared_tools: Sequence[ToolSpec] = ()
+) -> str:
+    specs = [*setup_tools, *declared_tools]
+    target = _url_tools.resolve_target_url_tool_spec(specs)
+    if target is None:
+        return ""
+    name, arg_name = target
+    norm = _url_tools.normalize_tool_name(name)
+    spec = next((s for s in specs if _url_tools.normalize_tool_name(s.name) == norm), None)
+    bind_note = (
+        f"参数 `{arg_name}` 绑定 `target_url`"
+        if spec is not None and "target_url" in (spec.meta_arg_bindings or {}).values()
+        else f"参数 `{arg_name}` 接收目标 URL"
+    )
+    setup_ok = any(_url_tools.normalize_tool_name(s.name) == norm and s.is_setup_tool for s in setup_tools)
+    usage = "可用于 setup_tools 与步骤 tool_call" if setup_ok else "仅用于步骤 tool_call"
+    return (
+        f"\n\n【URL 导航工具】\n- {name}: {bind_note}（{usage}）；"
+        "需要打开 URL/DeepLink 时使用该声明工具名与参数键并传入 URL 占位符（如 URL1），不要输出未声明的工具名。"
+    )
+
+
 def _format_plugin_splitter_context(
-    *, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = ()
+    *, splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
+    declared_tools: Sequence[ToolSpec] = (),
 ) -> str:
     parts: list[str] = []
     hints = sorted({str(h).strip() for h in splitter_hints if str(h).strip()})
@@ -208,12 +218,14 @@ def _format_plugin_splitter_context(
             params_txt = _format_spec_params(spec)
             lines.append(f"- {spec.name}: {spec.description.strip()}{bind_txt}{params_txt}")
         parts.append("\n\n【插件声明的 setup_tools】\n" + "\n".join(lines))
+    if url_ctx := _format_url_tool_context(setup_tools=setup_tools, declared_tools=declared_tools):
+        parts.append(url_ctx)
     return "".join(parts)
 
 
 def _build_splitter_system_prompt(
     *, base_prompt: str, chunk_steps: bool = False, platform: str = "", package_name: str = "", app_mode: str = "auto",
-    splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (),
+    splitter_hints: Sequence[str] = (), setup_tools: Sequence[ToolSpec] = (), declared_tools: Sequence[ToolSpec] = (),
 ) -> str:
     from skydive_ext.extensions import get_active_extension
 
@@ -227,7 +239,7 @@ def _build_splitter_system_prompt(
         sys_p = base_prompt
     if chunk_steps:
         sys_p = f"{sys_p}{SPLITTER_CHUNK_ADDENDUM}"
-    return f"{sys_p}{_format_plugin_splitter_context(splitter_hints=splitter_hints, setup_tools=setup_tools)}"
+    return f"{sys_p}{_format_plugin_splitter_context(splitter_hints=splitter_hints, setup_tools=setup_tools, declared_tools=declared_tools)}"
 
 
 def _normalized_cache_urls(urls: Mapping[str, str] | None) -> dict[str, str]:
@@ -355,6 +367,8 @@ def _normalize_plan(
     platform: str = "", package_name: str = "", app_mode: str = "auto",
     allowed_setup_tools: frozenset[str] | None = None,
     declared_tools: frozenset[str] | None = None,
+    setup_tool_specs: Sequence[ToolSpec] = (),
+    declared_tool_specs: Sequence[ToolSpec] = (),
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     override_default_urls: bool = True,
 ) -> SplitPlan:
@@ -389,15 +403,50 @@ def _normalize_plan(
     elif not plan.meta.env and _is_prod_label(plan.meta.swimlane):
         plan.meta.env, plan.meta.swimlane = "prod", ""
 
+    all_specs = [*setup_tool_specs, *declared_tool_specs]
+    norm_specs: dict[str, ToolSpec] = {}
+    for spec in all_specs:
+        if (sn := _url_tools.normalize_tool_name(spec.name)) and sn not in norm_specs:
+            norm_specs[sn] = spec
+    declared_url_target = _url_tools.resolve_target_url_tool_spec(all_specs)
+    if declared_url_target is None:
+        cand_names = (declared_tools if declared_tools is not None else allowed_setup_tools) or frozenset()
+        for cand in ("open_url", "navigate"):
+            if cand in cand_names:
+                declared_url_target = (cand, "url")
+                break
+    allowed_specs = [
+        s for s in all_specs
+        if allowed_setup_tools is None or _url_tools.normalize_tool_name(s.name) in allowed_setup_tools
+    ]
+    url_setup_target = _url_tools.resolve_target_url_tool_spec(allowed_specs) if allowed_specs else None
+    if url_setup_target is None and allowed_setup_tools is not None:
+        for cand in ("open_url", "navigate"):
+            if cand in allowed_setup_tools:
+                url_setup_target = (cand, "url")
+                break
+
     cleaned_setup: list[dict[str, Any]] = []
     for item in plan.setup_tools:
         tname = str(item.get("tool") or "").strip()
-        tnorm = tname.lower().replace("-", "_").replace(" ", "_")
+        tnorm = _url_tools.normalize_tool_name(tname)
         if not tname:
             continue
-        if allowed_setup_tools is not None and tnorm not in allowed_setup_tools:
+        item_spec = norm_specs.get(tnorm)
+        if allowed_setup_tools is not None and tnorm in allowed_setup_tools:
+            cleaned_setup.append({**item, "tool": item_spec.name} if (item_spec is not None and item_spec.name != tname) else item)
             continue
-        cleaned_setup.append(item)
+        if url_setup_target is not None and tnorm in _url_tools.URL_TOOL_ALIASES:
+            target_name, target_arg = url_setup_target
+            raw_args = item.get("args") if isinstance(item.get("args"), dict) else {}
+            new_args = dict(raw_args)
+            if target_arg != "url" and "url" in new_args and target_arg not in new_args:
+                new_args[target_arg] = new_args.pop("url")
+            cleaned_setup.append({**item, "tool": target_name, "args": new_args})
+            continue
+        if allowed_setup_tools is not None:
+            continue
+        cleaned_setup.append({**item, "tool": item_spec.name} if (item_spec is not None and item_spec.name != tname) else item)
     plan.setup_tools = cleaned_setup
 
     eff_declared = declared_tools if declared_tools is not None else allowed_setup_tools
@@ -412,10 +461,19 @@ def _normalize_plan(
         )
         norm_tc = st.tool_call if isinstance(st.tool_call, dict) else None
         if norm_tc is not None:
-            tc_name = str(norm_tc.get("tool") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            tc_name = _url_tools.normalize_tool_name(norm_tc.get("tool"))
             is_declared = eff_declared is not None and tc_name in eff_declared
             if not tc_name or (not is_declared and tc_name in _GUI_ACTION_TOOL_NAMES):
                 norm_tc = None
+            elif declared_url_target is not None:
+                target_name, target_arg = declared_url_target
+                target_norm = _url_tools.normalize_tool_name(target_name)
+                if tc_name in _url_tools.URL_TOOL_ALIASES or tc_name == target_norm:
+                    raw_args = norm_tc.get("args") if isinstance(norm_tc.get("args"), dict) else {}
+                    new_args = dict(raw_args)
+                    if target_arg != "url" and "url" in new_args and target_arg not in new_args:
+                        new_args[target_arg] = new_args.pop("url")
+                    norm_tc = {**norm_tc, "tool": target_name, "args": new_args}
         if not (action_clean := st.action.strip()) and not norm_tc:
             raise ValueError(f"Schema validation failed:\n- steps[{i - 1}].action: must be a non-empty string")
         fixed_steps.append(SplitStep(
@@ -424,8 +482,8 @@ def _normalize_plan(
             tool_call=norm_tc, sub_actions=sub_acts, sub_assertions=sub_asserts, sub_assertion_anchors=norm_anc,
         ))
     plan.steps = fixed_steps
-    if not plan.steps and not plan.setup_tools:
-        raise ValueError("Schema validation failed:\n- steps: must contain at least one step when setup_tools is empty")
+    if issues := validate_plan_structure(plan):
+        raise ValueError("Schema validation failed:\n" + "\n".join(f"- {issue}" for issue in issues))
     from skydive_ext.extensions import get_active_extension, invoke_flexible
 
     ext_norm = get_active_extension().plan_normalizer
@@ -480,9 +538,11 @@ async def _call_splitter_with_repair(
     max_repair_rounds: int, error_prefix: str, package_name: str = "", app_mode: str = "auto",
     stateful_kv: bool = False, allowed_setup_tools: frozenset[str] | None = None,
     declared_tools: frozenset[str] | None = None, provider: str = "",
+    setup_tool_specs: Sequence[ToolSpec] = (), declared_tool_specs: Sequence[ToolSpec] = (),
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    wall_timeout_s: float | None = None, deadline_monotonic: float | None = None,
 ) -> SplitPlan:
     is_replan = error_prefix.strip().lower() == "replan"
     mode, verb, short_model = ("replan" if is_replan else "split"), ("重新规划" if is_replan else "拆解任务"), (resolved_model or "LLM").strip()
@@ -509,6 +569,7 @@ async def _call_splitter_with_repair(
             "kind": ev.stage, "mode": mode, "attempt": ev.attempt, "total_attempts": ev.total_attempts,
             "repair_round": ev.repair_round, "max_repair_rounds": ev.max_repair_rounds, "reasoning_effort": eff,
             "max_tokens": ev.max_tokens, "model": short_model, "elapsed_ms": round(ev.elapsed_ms, 1), "message": msg, "detail": detail,
+            **({"error": _compact_split_error(ev.error, max_len=240)} if ev.error else {}),
         })
 
     result = await _sllm.call_structured_json_with_repair(
@@ -516,14 +577,14 @@ async def _call_splitter_with_repair(
         validator=lambda obj: _normalize_plan(
             obj, default_meta, raw_goal=raw_goal, platform=platform,
             package_name=package_name, app_mode=app_mode, allowed_setup_tools=allowed_setup_tools,
-            declared_tools=declared_tools, post_normalize_plan=post_normalize_plan,
-            override_default_urls=not is_replan,
+            declared_tools=declared_tools, setup_tool_specs=setup_tool_specs, declared_tool_specs=declared_tool_specs,
+            post_normalize_plan=post_normalize_plan, override_default_urls=not is_replan,
         ),
         base_url=resolved_base, api_key=resolved_key, model=resolved_model, dialect=dialect, slot_id=slot_id,
         initial_reasoning=initial_reasoning, initial_max_tokens=initial_max_tokens, stateful_kv=stateful_kv,
         max_repair_rounds=max_repair_rounds,
         client=client, timeout_s=timeout_s, error_prefix=error_prefix,
-        provider=provider,
+        provider=provider, wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
         english_feedback=bool(raw_goal and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_goal)),
         extra_repair_hint=(
             'Ensure all string fields are non-null (use "" when absent) and every item in `sub_actions` is a non-empty string.'
@@ -554,6 +615,7 @@ async def split_case_intent(
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    wall_timeout_s: float | None = None, deadline_monotonic: float | None = None,
 ) -> SplitPlan:
     t0, text = time.perf_counter(), raw_goal.strip()
     if not text:
@@ -571,16 +633,17 @@ async def split_case_intent(
     sys_prompt = _build_splitter_system_prompt(
         base_prompt=base_sys, chunk_steps=eff_chunk, platform=platform,
         package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
+        declared_tools=declared_tools,
     )
     allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
     all_decl_specs = (*setup_tools, *declared_tools)
     declared = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in all_decl_specs) if all_decl_specs else None
     exp_think = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL"))
-    init_reason = exp_think or ("low" if (eff_chunk and len(text) >= 180) else "none")
+    init_reason = exp_think or "none"
     init_tokens = _sllm.recommended_max_tokens(6144 if eff_chunk else 4096, init_reason)
     env_cache = os.environ.get("ANYSCREENDIVE_SPLITTER_CACHE_DIR", "").strip()
     default_cdir = ext.default_split_cache_dir or DEFAULT_SPLIT_CACHE_DIR
-    cdir, hint = (Path(cache_dir) if cache_dir is not None else (Path(env_cache) if env_cache else default_cdir)), plan_hint(text)
+    cdir = Path(cache_dir) if cache_dir is not None else (Path(env_cache) if env_cache else default_cdir)
     cpath = _cache_path(
         cdir, text, rm, system_prompt=sys_prompt, thinking_level=exp_think,
         splitter_hints=splitter_hints, setup_tools=setup_tools, default_meta=default_meta,
@@ -591,11 +654,9 @@ async def split_case_intent(
                 plan = _normalize_plan(
                     cached, default_meta, raw_goal=text, platform=platform, package_name=package_name,
                     app_mode=app_mode, allowed_setup_tools=allowed, declared_tools=declared,
+                    setup_tool_specs=setup_tools, declared_tool_specs=declared_tools,
                     post_normalize_plan=post_normalize_plan,
                 )
-                if missing := plan_hint(text, plan):
-                    hint = missing
-                    raise ValueError("Incomplete cached plan")
                 await _emit_split_progress(on_progress, {
                     "kind": "cache_hit", "mode": "split", "attempt": 1, "total_attempts": 1, "repair_round": 0,
                     "max_repair_rounds": max(0, int(max_repair_rounds)), "reasoning_effort": init_reason, "max_tokens": 0,
@@ -603,26 +664,16 @@ async def split_case_intent(
                     "message": f"命中拆分缓存（{len(plan.steps)} 阶段）", "detail": "",
                 })
                 return plan
-    for _ in range(2):
-        plan = await _call_splitter_with_repair(
-            sys_prompt=sys_prompt, user_content=text + _format_meta_hint(default_meta) + hint, raw_goal=text,
-            default_meta=default_meta, platform=platform, package_name=package_name, app_mode=app_mode,
-            resolved_base=rb, resolved_key=rk, resolved_model=rm, dialect=dialect, slot_id=slot_id,
-            initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
-            max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
-            allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
-            on_prompt=on_prompt,
-        )
-        if not (hint := plan_hint(text, plan)):
-            break
-    else:
-        if not _missing_input_values(text, plan) and plan.steps:
-            print(
-                f"[splitter] WARNING: proceeding after retry with remaining guarded-action diff: {_missing_guarded_actions(text, plan)}",
-                file=sys.stderr,
-            )
-            return post_normalize_plan(plan) if post_normalize_plan is not None else plan
-        raise ValueError("Splitter omitted guarded actions or explicit numeric input values after retry")
+    plan = await _call_splitter_with_repair(
+        sys_prompt=sys_prompt, user_content=text + _format_meta_hint(default_meta), raw_goal=text,
+        default_meta=default_meta, platform=platform, package_name=package_name, app_mode=app_mode,
+        resolved_base=rb, resolved_key=rk, resolved_model=rm, dialect=dialect, slot_id=slot_id,
+        initial_reasoning=init_reason, initial_max_tokens=init_tokens, client=client, timeout_s=timeout_s,
+        max_repair_rounds=max_repair_rounds, error_prefix="Splitter", stateful_kv=stateful_kv,
+        allowed_setup_tools=allowed, declared_tools=declared, provider=provider, on_progress=on_progress,
+        on_prompt=on_prompt, wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
+        setup_tool_specs=setup_tools, declared_tool_specs=declared_tools,
+    )
     if use_cache:
         with contextlib.suppress(OSError):
             cdir.mkdir(parents=True, exist_ok=True)
@@ -641,13 +692,14 @@ async def replan_case_intent(
     post_normalize_plan: Callable[[SplitPlan], SplitPlan] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_prompt: Callable[[str, str], None] | None = None,
+    wall_timeout_s: float | None = None, deadline_monotonic: float | None = None,
 ) -> SplitPlan:
     if not (text := raw_goal.strip()):
         raise ValueError("Cannot replan empty case text")
     rb, rk, rm = resolve_llm_credentials(api_key=api_key, base_url=base_url, model=model, dialect=dialect, provider=provider, require_key=client is None)
     user_content = (
         f"[Original User Case]\n{text}\n\n[Replan Reason]\n{replan_reason.strip() or 'execution went off-track'}\n\n"
-        f"[Execution Context]\n{execution_context.strip() or '(no execution history yet)'}{_format_meta_hint(default_meta)}{plan_hint(text, recovery=True)}"
+        f"[Execution Context]\n{execution_context.strip() or '(no execution history yet)'}{_format_meta_hint(default_meta)}"
     )
     allowed = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in setup_tools) if setup_tools else None
     all_decl_specs = (*setup_tools, *declared_tools)
@@ -666,6 +718,7 @@ async def replan_case_intent(
         sys_prompt=_build_splitter_system_prompt(
             base_prompt=base_replan, chunk_steps=chunk_steps, platform=platform,
             package_name=package_name, app_mode=app_mode, splitter_hints=splitter_hints, setup_tools=setup_tools,
+            declared_tools=declared_tools,
         ),
         user_content=user_content, raw_goal=text, default_meta=default_meta,
         platform=platform, package_name=package_name, app_mode=app_mode, resolved_base=rb, resolved_key=rk, resolved_model=rm,
@@ -673,5 +726,7 @@ async def replan_case_intent(
         initial_max_tokens=_sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason),
         client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
         stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider,
+        setup_tool_specs=setup_tools, declared_tool_specs=declared_tools,
         post_normalize_plan=post_normalize_plan, on_progress=on_progress, on_prompt=on_prompt,
+        wall_timeout_s=wall_timeout_s, deadline_monotonic=deadline_monotonic,
     )

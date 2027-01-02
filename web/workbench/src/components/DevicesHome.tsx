@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, Settings2, Smartphone, Sparkles, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronRight, Download, Globe, Monitor, Plus, Search, Settings2, Smartphone, Sparkles, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useWorkbenchExtension } from "../extensions/context.tsx";
 import { orderHomeSectionIds, type HomeSectionContext } from "../extensions/types.ts";
@@ -17,13 +17,54 @@ import {
   type PluginProfileDTO,
 } from "./PluginProfileSection.tsx";
 import { ProfileAvatarBadge } from "./ProfileAvatarBadge.tsx";
-import { MacDialog, MacMenu, MacTooltip, type MacMenuItemSpec } from "./ui/MacPrimitives.tsx";
+import { MacDialog, MacMenu, MacSegmentedControl, MacTooltip, type MacMenuItemSpec } from "./ui/MacPrimitives.tsx";
 
-function stateBadgeClass(state: string): string {
+type FleetFilter = "all" | "active" | "idle";
+type EffectiveDeviceState = "busy" | "leased" | "available" | "offline";
+
+const STATE_SORT_RANK: Record<EffectiveDeviceState, number> = {
+  busy: 0,
+  leased: 1,
+  available: 2,
+  offline: 3,
+};
+
+function getEffectiveDeviceState(device: DeviceItemDTO, busySet: ReadonlySet<string>): EffectiveDeviceState {
+  if (device.state === "offline") return "offline";
+  if (device.state === "busy" || busySet.has(`${device.pluginId}:${device.id}`)) return "busy";
+  if (device.state === "leased") return "leased";
+  return "available";
+}
+
+function stateBadgeClass(state: EffectiveDeviceState): string {
   if (state === "available") return "is-green";
   if (state === "leased") return "is-accent";
   if (state === "busy") return "is-orange";
   return "is-neutral";
+}
+
+function stateDotColor(state: EffectiveDeviceState): string {
+  if (state === "available") return "var(--wb-green)";
+  if (state === "leased") return "var(--wb-accent)";
+  if (state === "busy") return "var(--wb-orange)";
+  return "var(--wb-text-tertiary)";
+}
+
+function formatFleetDeviceId(raw: string): string {
+  const s = raw.trim();
+  if (s.length <= 28) return s;
+  const colonIdx = s.lastIndexOf(":");
+  if (colonIdx > 0 && colonIdx < s.length - 1 && /^\d+$/.test(s.slice(colonIdx + 1))) {
+    const host = s.slice(0, colonIdx);
+    const port = s.slice(colonIdx + 1);
+    return `${host.slice(0, 14)}…:${port}`;
+  }
+  return `${s.slice(0, 12)}…${s.slice(-10)}`;
+}
+
+function isNetworkAdbDevice(device: DeviceItemDTO): boolean {
+  const conn = typeof device.meta?.connectionType === "string" ? device.meta.connectionType.toLowerCase() : "";
+  return conn === "tcp" || conn === "wireless" || conn === "network" || device.id.includes(":");
 }
 
 function pluginSupportsCrud(plugin: PluginManifestDTO): boolean {
@@ -79,6 +120,7 @@ export function DevicesHome() {
     capabilities,
     plugins,
     devices,
+    busyDeviceKeys,
     skills,
     profilesRevision,
     settings,
@@ -105,6 +147,9 @@ export function DevicesHome() {
   const [profilesByPlugin, setProfilesByPlugin] = useState<Record<string, PluginProfileDTO[]>>({});
   const [creatingProfileKey, setCreatingProfileKey] = useState<string | null>(null);
   const [managePlugin, setManagePlugin] = useState<PluginManifestDTO | null>(null);
+  const [fleetQuery, setFleetQuery] = useState("");
+  const [fleetFilter, setFleetFilter] = useState<FleetFilter>("all");
+  const busySet = useMemo(() => new Set(busyDeviceKeys), [busyDeviceKeys]);
 
   const profilePluginIds = plugins
     .filter((p) => p.features?.includes("instance-profiles"))
@@ -191,6 +236,28 @@ export function DevicesHome() {
     bucket.items.push(device);
     grouped.set(device.pluginId, bucket);
   }
+  for (const bucket of grouped.values()) {
+    bucket.items.sort((a, b) => {
+      const rankDiff = STATE_SORT_RANK[getEffectiveDeviceState(a, busySet)] - STATE_SORT_RANK[getEffectiveDeviceState(b, busySet)];
+      if (rankDiff !== 0) return rankDiff;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+    });
+  }
+
+  const showFleetToolbar = devices.length > 4;
+  const normalizedQuery = showFleetToolbar ? fleetQuery.trim().toLowerCase() : "";
+  const isFilteringFleet = showFleetToolbar && (normalizedQuery.length > 0 || fleetFilter !== "all");
+  const matchesFleet = (device: DeviceItemDTO) => {
+    if (!showFleetToolbar) return true;
+    const effState = getEffectiveDeviceState(device, busySet);
+    if (fleetFilter === "active" && effState !== "busy" && effState !== "leased") return false;
+    if (fleetFilter === "idle" && effState !== "available") return false;
+    if (!normalizedQuery) return true;
+    const profileName = typeof device.meta?.profileName === "string" ? device.meta.profileName : "";
+    const hay = `${device.name} ${device.id} ${device.pluginId} ${device.platform} ${profileName}`.toLowerCase();
+    return hay.includes(normalizedQuery);
+  };
+  const visibleTotal = isFilteringFleet ? devices.filter(matchesFleet).length : devices.length;
 
   const deviceCountByPlugin: Record<string, number> = {};
   for (const [pid, entry] of grouped.entries()) {
@@ -204,8 +271,14 @@ export function DevicesHome() {
     homeSectionOrder: extension?.homeSectionOrder,
   });
   const onlineCount = devices.filter((d) => d.state !== "offline").length;
+  const activeCount = devices.filter((d) => {
+    const s = getEffectiveDeviceState(d, busySet);
+    return s === "busy" || s === "leased";
+  }).length;
   const subtitle = devices.length > 0
-    ? t("devices.homeSummary", { total: devices.length, online: onlineCount, plugins: grouped.size })
+    ? activeCount > 0
+      ? t("devices.homeSummaryWithActive", { total: devices.length, online: onlineCount, active: activeCount, plugins: grouped.size })
+      : t("devices.homeSummary", { total: devices.length, online: onlineCount, plugins: grouped.size })
     : t("devices.subtitle");
 
   const stateLabel = (state: string) => {
@@ -237,11 +310,47 @@ export function DevicesHome() {
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
-      <header className="wb-page-header">
+      <header className="wb-page-header flex-wrap">
         <div className="flex flex-col min-w-0">
           <h1 className="wb-page-title">{t("devices.title")}</h1>
           <span className="wb-page-subtitle wb-tabular">{hydrated ? subtitle : "\u00a0"}</span>
         </div>
+        {hydrated && showFleetToolbar && (
+          <div className="ml-auto flex items-center gap-2 flex-wrap justify-end">
+            <div className="relative w-[180px] sm:w-[210px]">
+              <Search size={12.5} className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none text-wb-faint" />
+              <input
+                type="text"
+                className="wb-input !h-[28px] !pl-7 !pr-7"
+                placeholder={t("devices.searchPlaceholder", "Search devices…")}
+                aria-label={t("devices.searchPlaceholder", "Search devices…")}
+                value={fleetQuery}
+                onChange={(e) => setFleetQuery(e.target.value)}
+              />
+              {fleetQuery && (
+                <button
+                  type="button"
+                  aria-label={t("common.close")}
+                  className="appearance-none border-0 bg-transparent p-0.5 text-wb-faint hover:text-wb-text absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                  onClick={() => setFleetQuery("")}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+            <MacSegmentedControl<FleetFilter>
+              value={fleetFilter}
+              onValueChange={setFleetFilter}
+              ariaLabel={t("devices.title")}
+              style={{ minWidth: 0 }}
+              options={[
+                { value: "all", label: t("devices.filterAll", "All") },
+                { value: "active", label: t("devices.filterActive", "Active") },
+                { value: "idle", label: t("devices.filterIdle", "Idle") },
+              ]}
+            />
+          </div>
+        )}
       </header>
 
       <div className="wb-scroll-page wb-scroll-hidden">
@@ -342,76 +451,59 @@ export function DevicesHome() {
                   }
                   const customProfiles = pluginProfiles.filter((p) => p.source !== "builtin");
                   const builtinProfiles = pluginProfiles.filter((p) => p.source === "builtin");
-                  const quickProfiles = customProfiles.slice(0, 3);
-                  const overflowProfiles = customProfiles.slice(3);
-                  const overflowItems: MacMenuItemSpec[] = overflowProfiles.map((prof) => {
-                    const label = formatProfileDisplayName(prof, t);
-                    return {
-                      id: `prof:${prof.id}`,
-                      label,
-                      description: prof.subtitle,
-                      icon: <ProfileAvatarBadge name={label} avatarDataUrl={prof.avatarDataUrl} size={15} />,
-                      onSelect: () => void handleQuickCreateBrowser(plugin, prof),
-                    };
-                  });
-                  const renderProfilePill = (prof: PluginProfileDTO) => {
+                  const menuItems: MacMenuItemSpec[] = [];
+                  for (const prof of customProfiles) {
                     const label = formatProfileDisplayName(prof, t);
                     const count = getProfileCookieCount(prof);
                     const email = typeof prof.meta?.accountEmail === "string" ? prof.meta.accountEmail : "";
                     const summary = formatProfileSummary(prof);
-                    const tip = [
-                      label,
-                      email,
-                      summary,
-                      count !== null ? t("profiles.cookieCount", { count }) : "",
-                    ]
+                    const desc = [email, summary, count !== null ? t("profiles.cookieCount", { count }) : ""]
                       .filter(Boolean)
                       .join(" · ");
-                    const busy = creatingProfileKey === `${pluginId}:${prof.id}`;
-                    return (
-                      <MacTooltip key={prof.id} content={tip}>
-                        <button
-                          type="button"
-                          disabled={creatingProfileKey !== null}
-                          onClick={() => void handleQuickCreateBrowser(plugin, prof)}
-                          className="wb-pill-btn is-compact !pl-1.5 active:scale-[0.97] max-w-[160px] whitespace-nowrap"
-                        >
-                          {prof.source === "builtin" ? (
-                            <span className="w-[18px] h-[18px] rounded-full inline-flex items-center justify-center bg-wb-subtle border-[0.5px] border-wb-sep text-wb-muted shrink-0">
-                              <Plus size={11} />
-                            </span>
-                          ) : (
-                            <ProfileAvatarBadge name={label} avatarDataUrl={prof.avatarDataUrl} size={18} />
-                          )}
-                          <span className="truncate">{busy ? t("common.saving") : label}</span>
-                        </button>
-                      </MacTooltip>
-                    );
-                  };
+                    menuItems.push({
+                      id: `prof:${prof.id}`,
+                      label,
+                      ...(desc ? { description: desc } : {}),
+                      icon: <ProfileAvatarBadge name={label} avatarDataUrl={prof.avatarDataUrl} size={15} />,
+                      disabled: creatingProfileKey !== null,
+                      onSelect: () => void handleQuickCreateBrowser(plugin, prof),
+                    });
+                  }
+                  if (customProfiles.length > 0 && builtinProfiles.length > 0) {
+                    menuItems.push({ type: "separator", id: "sep-builtin" });
+                  }
+                  for (const prof of builtinProfiles) {
+                    const label = formatProfileDisplayName(prof, t);
+                    menuItems.push({
+                      id: `prof:${prof.id}`,
+                      label: prof.source === "builtin" && prof.name === "Blank" ? t("profiles.newBlankBrowser", "New Blank Browser") : label,
+                      description: prof.subtitle || t("profiles.blankSub", "Clean session"),
+                      icon: <Plus size={12.5} />,
+                      disabled: creatingProfileKey !== null,
+                      onSelect: () => void handleQuickCreateBrowser(plugin, prof),
+                    });
+                  }
+                  if (menuItems.length > 0) menuItems.push({ type: "separator", id: "sep-import" });
+                  menuItems.push({
+                    id: "import-profile",
+                    label: t("profiles.importBtn", "Import Profile"),
+                    icon: <Download size={12.5} />,
+                    onSelect: () => openAddDeviceModal(plugin, "import"),
+                  });
                   return (
-                    <div className="ml-auto flex items-center gap-1.5 flex-wrap justify-end">
-                      {quickProfiles.map(renderProfilePill)}
-                      {overflowItems.length > 0 && (
-                        <MacMenu
-                          trigger={
-                            <>
-                              <span className="wb-tabular">+{overflowItems.length}</span>
-                              <ChevronDown size={11.5} className="opacity-70" />
-                            </>
-                          }
-                          triggerClassName="wb-pill-btn is-compact active:scale-[0.97]"
-                          items={overflowItems}
-                        />
-                      )}
-                      {builtinProfiles.map(renderProfilePill)}
-                      <button
-                        type="button"
-                        className="wb-pill-btn is-compact active:scale-[0.97] whitespace-nowrap"
-                        onClick={() => openAddDeviceModal(plugin, "import")}
-                      >
-                        <Download size={12} />
-                        <span>{t("profiles.importBtn", "Import Profile")}</span>
-                      </button>
+                    <div className="ml-auto flex items-center gap-1.5 justify-end">
+                      <MacMenu
+                        trigger={
+                          <>
+                            <Plus size={12} />
+                            <span>{creatingProfileKey ? t("common.saving") : t("profiles.newBrowser", "New Browser")}</span>
+                            <ChevronDown size={11.5} className="opacity-70" />
+                          </>
+                        }
+                        triggerClassName="wb-pill-btn is-compact active:scale-[0.97] whitespace-nowrap"
+                        disabled={creatingProfileKey !== null}
+                        items={menuItems}
+                      />
                       <MacTooltip content={t("profiles.manageProfiles", "Manage Profiles")}>
                         <button
                           type="button"
@@ -425,6 +517,9 @@ export function DevicesHome() {
                     </div>
                   );
                 };
+
+                const visibleItems = items.filter(matchesFleet);
+                if (isFilteringFleet && visibleItems.length === 0) return null;
 
                 if (items.length === 0) {
                   return (
@@ -447,13 +542,16 @@ export function DevicesHome() {
                   <section key={pluginId} aria-label={displayName}>
                     <div className="wb-section-head">
                       <h2 className="wb-section-title">{displayName}</h2>
-                      <span className="wb-badge is-neutral wb-tabular">{items.length}</span>
+                      <span className="wb-badge is-neutral wb-tabular">
+                        {isFilteringFleet ? `${visibleItems.length}/${items.length}` : items.length}
+                      </span>
                       {renderSectionActions()}
                     </div>
 
                     <div className="wb-card">
-                      {items.map((device) => {
-                        const online = device.state !== "offline";
+                      {visibleItems.map((device) => {
+                        const effectiveState = getEffectiveDeviceState(device, busySet);
+                        const online = effectiveState !== "offline";
                         const dims =
                           device.capabilities.nativeWidth > 0 && device.capabilities.nativeHeight > 0
                             ? `${device.capabilities.nativeWidth}×${device.capabilities.nativeHeight}`
@@ -468,15 +566,20 @@ export function DevicesHome() {
                             : adbState === "no permissions"
                               ? t("devices.adbNoPermissions")
                               : adbState === "offline"
-                                ? t("devices.adbOffline")
+                                ? isNetworkAdbDevice(device)
+                                  ? t("devices.adbOfflineNetwork")
+                                  : t("devices.adbOffline")
                                 : "";
-                        const profileName = typeof device.meta?.profileName === "string" ? device.meta.profileName.trim() : "";
+                        const rawProfileName = typeof device.meta?.profileName === "string" ? device.meta.profileName.trim() : "";
+                        const isBlankProfile = rawProfileName.toLowerCase() === "blank";
+                        const profileName = isBlankProfile ? t("profiles.builtinBlankLabel", "Blank") : rawProfileName;
                         const profileAvatar = typeof device.meta?.profileAvatarDataUrl === "string" ? device.meta.profileAvatarDataUrl : null;
+                        const formattedId = formatFleetDeviceId(device.id);
                         return (
                           <DeviceRow
                             key={`${device.pluginId}:${device.id}`}
                             icon={
-                              profileName ? (
+                              rawProfileName && !isBlankProfile ? (
                                 <ProfileAvatarBadge
                                   name={profileName}
                                   avatarDataUrl={profileAvatar}
@@ -492,9 +595,9 @@ export function DevicesHome() {
                             onOpen={() => navigate({ page: "device", pluginId: device.pluginId, deviceId: device.id })}
                             badges={
                               <>
-                                <span className={`wb-badge ${stateBadgeClass(device.state)}`}>
-                                  <LiveStatusDot color={online ? "var(--wb-green)" : "var(--wb-text-tertiary)"} isActive={online} />
-                                  <span>{stateLabel(device.state)}</span>
+                                <span className={`wb-badge ${stateBadgeClass(effectiveState)}`}>
+                                  <LiveStatusDot color={stateDotColor(effectiveState)} isActive={online} />
+                                  <span>{stateLabel(effectiveState)}</span>
                                 </span>
                                 {device.stale && <span className="wb-badge is-orange">{t("devices.staleBadge")}</span>}
                               </>
@@ -503,9 +606,9 @@ export function DevicesHome() {
                               <>
                                 {profileName && <span className="truncate font-medium text-wb-text/80">{profileName}</span>}
                                 {profileName && <span>·</span>}
-                                <span className="wb-mono truncate">{device.id}</span>
+                                <span className="wb-mono truncate" title={device.id}>{formattedId}</span>
                                 {dims && <span>· {dims}</span>}
-                                {adbHint && <span className="text-wb-orange truncate" title={adbHint}>· {adbHint}</span>}
+                                {adbHint && <span className="text-wb-orange-text truncate" title={adbHint}>· {adbHint}</span>}
                               </>
                             }
                             actions={
@@ -513,7 +616,7 @@ export function DevicesHome() {
                                 <MacTooltip content={t("devices.deletableHint")}>
                                   <button
                                     type="button"
-                                    className="wb-pill-btn is-icon-only is-danger wb-row-subtle-action"
+                                    className="wb-pill-btn is-icon-only wb-row-subtle-action wb-row-delete-muted"
                                     aria-label={t("common.remove")}
                                     onClick={(e) => {
                                       e.stopPropagation();
@@ -532,6 +635,21 @@ export function DevicesHome() {
                   </section>
                 );
               })
+            )}
+            {isFilteringFleet && visibleTotal === 0 && (
+              <div className="wb-card p-6 flex items-center justify-between gap-3">
+                <div className="text-[13px] text-wb-muted">{t("devices.noMatchTitle", "No matching devices")}</div>
+                <button
+                  type="button"
+                  className="wb-link-btn"
+                  onClick={() => {
+                    setFleetQuery("");
+                    setFleetFilter("all");
+                  }}
+                >
+                  {t("devices.clearFilters", "Clear filters")}
+                </button>
+              </div>
             )}
           </div>
         )}

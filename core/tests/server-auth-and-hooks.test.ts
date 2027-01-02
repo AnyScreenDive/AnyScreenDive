@@ -503,6 +503,32 @@ test("POST /api/v1/sessions/:sessionId/ask-user resolves pending prompt and broa
   assert.equal(okBody.cancelled, false);
   assert.equal(ctrl.pendingQuestion, null);
 
+  // Multi-select answers preserve structured selectedIds and do not flatten into fieldValues.
+  ctrl.askUserState.dispatch({
+    type: "request",
+    request: {
+      requestId: "req-43",
+      kind: "multi_select",
+      title: "Pick targets",
+      prompt: "Choose all",
+      options: [{ id: "a", label: "A" }, { id: "b", label: "B" }],
+    },
+    sessionId,
+  });
+  const multiResp = await fetch(`${handle.baseUrl}/api/v1/sessions/${sessionId}/ask-user`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${handle.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ requestId: "req-43", selectedIds: ["a", "b"], answers: { selectedIds: ["a", "b"], note: "x" } }),
+  });
+  assert.equal(multiResp.status, 200);
+  const answered = ctrl.askUserState.getState();
+  assert.equal(answered.phase, "answered");
+  if (answered.phase === "answered") {
+    assert.deepEqual(answered.response.selectedIds, ["a", "b"]);
+    assert.equal(answered.response.text, "a, b");
+    assert.deepEqual(answered.response.fieldValues, { note: "x" });
+  }
+
   await new Promise((r) => setTimeout(r, 80));
   chatWs.close();
   await handle.runtime.sessionRegistry.remove(sessionId);

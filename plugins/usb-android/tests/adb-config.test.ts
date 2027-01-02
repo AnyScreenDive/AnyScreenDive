@@ -22,6 +22,7 @@ import {
 import { buildDeviceList, createPlugin } from "../src/index.ts";
 import {
   DEFAULT_SCRCPY_SERVER_SHA256,
+  ScrcpyDeviceSession,
   buildScrcpyDownloadCandidates,
   computePreFrameBackoffMs,
   isTrustedScrcpyJarFile,
@@ -30,7 +31,14 @@ import {
   summarizeScrcpyFailure,
   truncateUtf8,
 } from "../src/scrcpy-stream.ts";
-import { isAllowedOpenUrl, parseResolvedActivity, validateApkPathInput } from "../src/tools.ts";
+import {
+  executeAndroidTool,
+  isAllowedOpenUrl,
+  parseFocusedWindow,
+  parseInstalledPackages,
+  parseResolvedActivity,
+  validateApkPathInput,
+} from "../src/tools.ts";
 
 test("parseAdbDevices supports macOS, Linux, Windows WinUSB (no usb: token), wireless, and emulator", () => {
   const output = [
@@ -195,6 +203,47 @@ test("isValidScrcpyJar and parseResolvedActivity enforce integrity and avoid mon
     "com.android.settings/.Settings",
   );
   assert.equal(parseResolvedActivity("No activity found"), null);
+  assert.deepEqual(
+    parseFocusedWindow("mCurrentFocus=Window{a1b2c3 u0 com.android.settings/.Settings} mFocusedApp=null"),
+    { packageName: "com.android.settings", activity: ".Settings", component: "com.android.settings/.Settings" },
+  );
+  assert.deepEqual(
+    parseFocusedWindow("mCurrentFocus=null mFocusedApp=AppWindowToken{7a token=Token{12 ActivityRecord{34 u0 com.example.app/.HomeActivity t42}}}"),
+    { packageName: "com.example.app", activity: ".HomeActivity", component: "com.example.app/.HomeActivity" },
+  );
+  assert.equal(parseFocusedWindow("mCurrentFocus=null mFocusedApp=null"), null);
+  assert.deepEqual(
+    parseFocusedWindow(
+      [
+        "mCurrentFocus=null",
+        "mFocusedApp=null",
+        "mCurrentFocus=Window{99 u0 com.example.multi/.MainActivity}",
+        "mFocusedApp=ActivityRecord{88 u0 com.example.multi/.MainActivity t9}",
+      ].join("\n"),
+    ),
+    { packageName: "com.example.multi", activity: ".MainActivity", component: "com.example.multi/.MainActivity" },
+  );
+  assert.deepEqual(
+    parseFocusedWindow(
+      "mCurrentFocus=null mFocusedApp=ActivityRecord{1 u0 com.android.launcher/.Launcher t1} " +
+        "mCurrentFocus=Window{2 u0 com.example.active/.Screen} mFocusedApp=ActivityRecord{3 u0 com.example.active/.Screen t2}",
+    ),
+    { packageName: "com.example.active", activity: ".Screen", component: "com.example.active/.Screen" },
+  );
+  assert.deepEqual(
+    parseInstalledPackages(
+      [
+        "package:com.zeta.app",
+        "package:com.alpha.app",
+        "package:com.alpha.app",
+        "package:android",
+        "not-a-package",
+        "package:com.beta.tools",
+      ].join("\n"),
+      { includeSystem: true, query: "A", limit: 2 },
+    ),
+    { packages: ["android", "com.alpha.app"], total: 4, truncated: true, includeSystem: true },
+  );
 });
 
 test("open_url blocks dangerous schemes and install_app validates .apk path safety", () => {
@@ -354,6 +403,100 @@ test("AdbClient adbPath, resolveScrcpyServer scrcpyServerPath, and createPlugin 
     else process.env.ANYSCREENDIVE_SCRCPY_AUTO_DOWNLOAD = prevAuto;
     if (prevScrcpy === undefined) delete process.env.SCRCPY_SERVER_PATH;
     else process.env.SCRCPY_SERVER_PATH = prevScrcpy;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("executeAndroidTool handles multi-display adb_shell_info, list_installed_apps, and execBuffer timeout", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-usb-tools-"));
+  try {
+    const fakeAdb = path.join(dir, "fake-adb.sh");
+    await writeFile(
+      fakeAdb,
+      `#!/bin/sh
+cmd="$*"
+case "$cmd" in
+  *"dumpsys window"*)
+    printf '%s\n' "MODEL=TestPhone" "RELEASE=14" "SDK=34" "ABI=arm64-v8a" "SIZE=Physical size: 1080x2400" "DENSITY=Physical density: 420" "FOCUS=mCurrentFocus=null  mFocusedApp=null  mCurrentFocus=Window{ab u0 com.example.multi/.MainActivity}  mFocusedApp=ActivityRecord{cd u0 com.example.multi/.MainActivity t7}"
+    ;;
+  *"pm list packages -3"*)
+    printf '%s\n' "package:com.example.beta" "package:com.example.alpha"
+    ;;
+  *"pm list packages"*)
+    printf '%s\n' "package:android" "package:com.example.beta" "package:com.example.alpha"
+    ;;
+  *"screencap"*)
+    printf '%s' "not-a-png"
+    ;;
+  *"slow-cmd"*)
+    sleep 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    const adb = new AdbClient(dir, { adbPath: fakeAdb });
+    const info = await executeAndroidTool({
+      adb,
+      serial: "DEV1",
+      toolkitId: "usb-android",
+      toolName: "adb_shell_info",
+      args: {},
+    });
+    assert.equal(info.ok, true);
+    assert.equal(info.data?.packageName, "com.example.multi");
+    assert.equal(info.data?.activity, ".MainActivity");
+    assert.equal(info.data?.focus, "com.example.multi/.MainActivity");
+
+    const thirdParty = await executeAndroidTool({
+      adb,
+      serial: "DEV1",
+      toolkitId: "usb-android",
+      toolName: "list_installed_apps",
+      args: undefined,
+    });
+    assert.equal(thirdParty.ok, true);
+    assert.deepEqual(thirdParty.data, {
+      packages: ["com.example.alpha", "com.example.beta"],
+      total: 2,
+      truncated: false,
+      includeSystem: false,
+    });
+
+    const filtered = await executeAndroidTool({
+      adb,
+      serial: "DEV1",
+      toolkitId: "usb-android",
+      toolName: "list_installed_apps",
+      args: { includeSystem: true, query: "AND", limit: 1 },
+    });
+    assert.equal(filtered.ok, true);
+    assert.deepEqual(filtered.data, {
+      packages: ["android"],
+      total: 1,
+      truncated: false,
+      includeSystem: true,
+    });
+
+    const session = new ScrcpyDeviceSession("DEV1", {
+      adb,
+      dataDir: dir,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    await assert.rejects(
+      () => session.captureScreenshot(),
+      (err: unknown) => err instanceof Error && /invalid PNG/i.test(err.message),
+    );
+    await session.stop();
+
+    await assert.rejects(
+      () => adb.execBuffer(["-s", "DEV1", "exec-out", "slow-cmd"], { timeoutMs: 80 }),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "PLUGIN_TIMEOUT",
+    );
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

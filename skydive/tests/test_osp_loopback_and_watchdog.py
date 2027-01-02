@@ -214,6 +214,7 @@ def test_stdin_eof_watchdog_flushes_interrupted_report_within_5s(tmp_path: Path)
             str(tmp_path),
             "--platform",
             "web",
+            "--has-write-action",
             "--quiet",
         ],
         stdin=subprocess.PIPE,
@@ -234,7 +235,9 @@ def test_stdin_eof_watchdog_flushes_interrupted_report_within_5s(tmp_path: Path)
     card = json.loads((tmp_path / "wd_run" / "run-card.json").read_text(encoding="utf-8"))
     assert summary["meta"]["interrupted"] is True
     assert summary["passed"] is False
+    assert summary["has_write_action"] is True
     assert card["status"] == "interrupted"
+    assert card["hasWriteAction"] is True
 
 
 def _generate_loopback_ca_and_leaf(tmp_path: Path, openssl_bin: str) -> tuple[Path, Path, Path]:
@@ -248,14 +251,20 @@ def _generate_loopback_ca_and_leaf(tmp_path: Path, openssl_bin: str) -> tuple[Pa
         "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
         encoding="utf-8",
     )
+    ca_cnf = tmp_path / "ca.cnf"
+    ca_cnf.write_text(
+        "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=v3_ca\n"
+        "[dn]\nCN=AnyScreenDive Test CA\n"
+        "[v3_ca]\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n"
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+        encoding="utf-8",
+    )
     subprocess.run(
         [
             openssl_bin, "req", "-x509", "-newkey", "ec",
             "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
             "-keyout", str(ca_key), "-out", str(ca_cert), "-days", "2",
-            "-subj", "/CN=AnyScreenDive Test CA",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-config", str(ca_cnf),
         ],
         check=True,
         capture_output=True,

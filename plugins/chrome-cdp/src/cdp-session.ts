@@ -8,7 +8,7 @@ import {
 } from "@anyscreendive/protocol";
 import CDP, { type Client as CdpClient } from "chrome-remote-interface";
 import PQueue from "p-queue";
-import { normalizeBrowserUrl, type BrowserInstanceRecord } from "./browser-discovery.ts";
+import { type BrowserInstanceRecord } from "./browser-discovery.ts";
 import {
   applyChromeViewport,
   bindCdpClientEvents,
@@ -18,6 +18,7 @@ import {
   nonEmptyStr,
   pickInitialPageTarget,
   probePopupVisible,
+  resolveNavigateTargetUrl,
   runCdpCaptureScreenshot,
   runCdpGetPageText,
   stopPageLoadingSafe,
@@ -772,9 +773,9 @@ export class ChromeCdpSession {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
-    const targetUrl = normalizeBrowserUrl(rawUrl) || this.currentUrl;
+    const targetUrl = resolveNavigateTargetUrl(rawUrl, this.currentUrl, reload);
     this.clearFrameCaches();
-    if (targetUrl === "about:blank") this.network.clearAll();
+    if (!reload && targetUrl === "about:blank") this.network.clearAll();
     const res = await navigateSessionTarget({
       client: attached.client,
       targetUrl,
@@ -883,14 +884,14 @@ export class ChromeCdpSession {
     return { targetId: clean, generation: this.generation, currentUrl: this.currentUrl };
   }
 
-  async locateElements(opts: { text?: string; x?: number; y?: number; radius?: number; limit?: number; coordSpace?: LocateCoordSpace; screenSize?: { readonly width: number; readonly height: number } }): Promise<Array<LocatedElement & { nx: number; ny: number; fx: number; fy: number }>> {
+  async locateElements(opts: { text?: string; tag?: string; x?: number; y?: number; radius?: number; limit?: number; coordSpace?: LocateCoordSpace; screenSize?: { readonly width: number; readonly height: number } }): Promise<Array<LocatedElement & { nx: number; ny: number; fx: number; fy: number }>> {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
     return locateSessionElements({ client: attached.client, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight, frameWidth: this.screenshotWidth, frameHeight: this.screenshotHeight, ...opts });
   }
 
-  async getPageText(opts: { selector?: string; offset: number; maxChars: number }): Promise<PageTextResult> {
+  async getPageText(opts: { selector?: string; offset: number; maxChars: number; includeControls?: boolean }): Promise<PageTextResult> {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");

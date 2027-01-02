@@ -184,6 +184,53 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def wall_deadline_monotonic(run_started_mono: float | None, max_wall_sec: float) -> float | None:
+    """Return the absolute wall deadline covering setup, replan, and audit drain."""
+    if run_started_mono is None or max_wall_sec <= 0:
+        return None
+    return float(run_started_mono) + float(max_wall_sec)
+
+
+def remaining_budget_s(deadline: float | None) -> float | None:
+    return None if deadline is None else max(0.0, float(deadline) - time.monotonic())
+
+
+async def await_with_deadline(coro: Any, deadline: float | None) -> Any:
+    if deadline is None:
+        return await coro
+    rem = remaining_budget_s(deadline)
+    if rem is not None and rem <= 0.0:
+        if inspect.iscoroutine(coro):
+            coro.close()
+        raise TimeoutError("wall_budget_exceeded")
+    return await asyncio.wait_for(coro, timeout=rem)
+
+
+async def drain_auditor(auditor: Any, *, timeout_s: float | None) -> list[Any]:
+    fn = auditor.drain
+    if timeout_s is not None:
+        with contextlib.suppress(ValueError, TypeError):
+            if "timeout_s" in inspect.signature(fn).parameters:
+                return await fn(timeout_s=timeout_s)
+    return await fn()
+
+
+def finalize_stage_outcome(outcome: Any, *, superseded_indices: set[int]) -> Any:
+    from skydive_ext.report import verdict as _vd
+
+    upd: dict[str, Any] = {}
+    has_audit = outcome.audit is not None and str(outcome.audit.verdict or "").strip().lower() not in ("", "skipped")
+    if (outcome.stage_index not in superseded_indices and outcome.status != "skipped") or has_audit:
+        upd["verification_state"] = _vd.resolve_verification_state(
+            outcome.audit.verdict if outcome.audit is not None else None,
+            audit_ok=outcome.audit.ok if outcome.audit is not None else None,
+            has_audit=outcome.audit is not None,
+        )
+        if outcome.audit is not None and isinstance(outcome.audit.meta, dict) and outcome.audit.meta.get("observed"):
+            upd["audit_observed"] = str(outcome.audit.meta["observed"])
+    return outcome.model_copy(update=upd) if upd else outcome
+
+
 def _safe_call(obj: Any, method: str, *args: Any, **kwargs: Any) -> Any:
     if obj is not None and hasattr(obj, method):
         with contextlib.suppress(Exception):
@@ -454,6 +501,71 @@ def _pick_freshest_frame(device: DeviceBackend, executor: CompositeMobileExecuto
     if l_seq == 0 and s_seq == 0:
         return latest if l_ts >= s_ts else settled
     return latest if (l_seq >= s_seq or (l_seq == 0 and l_ts >= s_ts)) else settled
+
+
+def summarize_split_progress(
+    events: Sequence[tuple[int, dict[str, Any]]], *, elapsed_ms: float | None = None, error: str | None = None
+) -> dict[str, Any]:
+    """Summarize splitter progress events into compact run-level observability metadata."""
+    attempts = repairs = stages = 0
+    model = ""
+    cache_hit = False
+    last_elapsed = 0.0
+    last_error = ""
+    for _, ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        kind = str(ev.get("kind") or "").strip().lower()
+        if kind == "attempt_start":
+            attempts += 1
+        elif kind == "repair_retry":
+            repairs += 1
+        elif kind == "cache_hit":
+            cache_hit = True
+        if isinstance(st := ev.get("stages"), int) and not isinstance(st, bool):
+            stages = st
+        if m := str(ev.get("model") or "").strip():
+            model = m
+        if isinstance(ems := ev.get("elapsed_ms"), int | float) and not isinstance(ems, bool):
+            last_elapsed = max(last_elapsed, float(ems))
+        if err := str(ev.get("error") or (ev.get("detail") if kind == "failed" else "") or "").strip():
+            last_error = err[:240]
+    if attempts == 0 and cache_hit:
+        attempts = 1
+    out: dict[str, Any] = {
+        "attempts": attempts,
+        "repairs": repairs,
+        "elapsed_ms": round(float(elapsed_ms) if elapsed_ms is not None else last_elapsed, 1),
+    }
+    if model:
+        out["model"] = model
+    if cache_hit:
+        out["cache_hit"] = True
+    if stages > 0:
+        out["stages"] = stages
+    if err_txt := str(error or last_error or "").strip():
+        out["error"] = err_txt[:240]
+    return out
+
+
+def make_replan_progress_callback(coord: Any, stage_index: int) -> Any:
+    """Create the `on_progress` callback emitting `replan_progress` checkpoints and hook events."""
+
+    async def _on_prog(ev_data: dict[str, Any]) -> None:
+        ts_now = _now_ms()
+        coord._emit_checkpoint(stage_index, "replan_progress", ts_ms=ts_now, data=dict(ev_data))
+        await coord._emit_progress_hook(
+            "split_progress",
+            stage=int(ev_data.get("attempt") or 1),
+            total_stages=int(ev_data.get("total_attempts") or 1),
+            verb=str(ev_data.get("kind") or "attempt_start"),
+            raw=str(ev_data.get("reasoning_effort") or ""),
+            summary=str(ev_data.get("message") or ""),
+            stage_goal=str(ev_data.get("detail") or ""),
+            ts_ms=ts_now,
+        )
+
+    return _on_prog
 
 
 def _sort_stage_timeline(raw_tl: list[dict[str, Any]]) -> list[dict[str, Any]]:

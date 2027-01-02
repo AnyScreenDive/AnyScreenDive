@@ -42,8 +42,9 @@
     &.is-compact { height: 26px; min-width: 26px; padding: 0 9px; border-radius: 7px; }
     &.is-icon-only { padding: 0; width: 26px; height: 26px; }
     &.is-primary { background: var(--wb-action-blue); border-color: transparent; color: #fff; }
-    &.is-danger { color: var(--wb-red); border-color: var(--wb-red-border); }
+    &.is-danger { color: var(--wb-red-text); border-color: var(--wb-red-border); }
     &:active:not(:disabled) { transform: scale(0.97); opacity: 0.9; }
+    &:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 1.5px; box-shadow: 0 0 0 4px var(--wb-accent-soft); }
     &:disabled { opacity: 0.48; cursor: not-allowed; }
   }
 
@@ -81,11 +82,11 @@
     &:focus { border-color: var(--wb-accent); box-shadow: 0 0 0 2.5px var(--wb-accent-soft); }
   }
   .wb-badge {
-    display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; font-weight: 600; padding: 1.5px 7px; border-radius: 999px; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.01em; padding: 1.5px 7px; border-radius: 999px; white-space: nowrap;
     &.is-accent { background: var(--wb-accent-soft); color: var(--wb-accent-text); border: 0.5px solid var(--wb-accent-border); }
-    &.is-green { background: var(--wb-green-soft); color: var(--wb-green); }
-    &.is-red { background: var(--wb-red-soft); color: var(--wb-red); }
-    &.is-orange { background: var(--wb-orange-soft); color: var(--wb-orange); }
+    &.is-green { background: var(--wb-green-soft); color: var(--wb-green-text); }
+    &.is-red { background: var(--wb-red-soft); color: var(--wb-red-text); }
+    &.is-orange { background: var(--wb-orange-soft); color: var(--wb-orange-text); }
     &.is-purple { background: var(--wb-purple-soft); color: var(--wb-purple); }
     &.is-neutral { background: var(--wb-surface-subtle); color: var(--wb-text-secondary); }
   }
@@ -120,9 +121,10 @@
     transition: transform 110ms var(--wb-ease-out), background-color 130ms var(--wb-ease-out), opacity 130ms var(--wb-ease-out);
     &:hover:not(:disabled) { background: var(--wb-accent-soft); }
     &:active:not(:disabled) { transform: scale(0.97); opacity: 0.85; }
+    &:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 1.5px; }
     &:disabled { opacity: 0.45; cursor: not-allowed; }
     &.is-muted { color: var(--wb-text-secondary); &:hover:not(:disabled) { background: var(--wb-surface-hover); color: var(--wb-text-primary); } }
-    &.is-danger { color: var(--wb-red); &:hover:not(:disabled) { background: var(--wb-red-soft); } }
+    &.is-danger { color: var(--wb-red-text); &:hover:not(:disabled) { background: var(--wb-red-soft); } }
   }
   .wb-settings-index {
     flex-shrink: 0; overflow-x: auto; padding: 5px 24px;
@@ -144,6 +146,7 @@
     transition: color 130ms var(--wb-ease-out), background-color 130ms var(--wb-ease-out);
     &:hover { color: var(--wb-text-primary); background: var(--wb-surface-hover); }
     &.is-active { color: var(--wb-text-primary); background: var(--wb-accent-soft); }
+    &:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 1.5px; }
     &:active { transform: scale(0.97); }
   }
   @media (min-width: 1120px) {
@@ -187,8 +190,14 @@
   .wb-row-desc { font-size: 11.5px; line-height: 1.4; color: var(--wb-text-secondary); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
   .wb-row-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .wb-row-hover-action { opacity: 0.72; pointer-events: auto; transition: opacity 140ms var(--wb-ease-out), background-color 140ms var(--wb-ease-out); }
-  .wb-row-subtle-action { opacity: 0.72; pointer-events: auto; transition: opacity 140ms var(--wb-ease-out), background-color 140ms var(--wb-ease-out); }
-  .wb-detail-cta { appearance: none; display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 11px; border-radius: 7px; border: 0.5px solid var(--wb-separator); background: var(--wb-surface-subtle); color: var(--wb-text-secondary); font: inherit; font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color 140ms var(--wb-ease-out), border-color 140ms var(--wb-ease-out), color 140ms var(--wb-ease-out), transform 110ms var(--wb-ease-out); &:active:not(:disabled) { transform: scale(0.97); } & svg { transition: transform 140ms var(--wb-ease-out); } }
+  .wb-row-subtle-action { opacity: 0.42; pointer-events: auto; transition: opacity 140ms var(--wb-ease-out), background-color 140ms var(--wb-ease-out), color 140ms var(--wb-ease-out), border-color 140ms var(--wb-ease-out); }
+  .wb-row-delete-muted {
+    border-color: transparent; background: transparent; color: var(--wb-text-tertiary);
+    &:hover:not(:disabled), &:focus-visible { color: var(--wb-red-text); background: var(--wb-red-soft); border-color: var(--wb-red-border); }
+  }
+  .wb-detail-cta { appearance: none; display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 11px; border-radius: 7px; border: 0.5px solid var(--wb-separator); background: var(--wb-surface-subtle); color: var(--wb-text-secondary); font: inherit; font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color 140ms var(--wb-ease-out), border-color 140ms var(--wb-ease-out), color 140ms var(--wb-ease-out), transform 110ms var(--wb-ease-out); &:active:not(:disabled) { transform: scale(0.97); } &:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 1.5px; } & svg { transition: transform 140ms var(--wb-ease-out); } }
+  aside.wb-sidebar nav button { letter-spacing: 0; }
+  aside.wb-sidebar button:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 1.5px; }
 
   .wb-detail-layout { flex: 1; min-height: 0; display: flex; width: 100%; overflow: hidden; background: var(--wb-canvas); }
   .wb-viewport-host { --surface-canvas: var(--wb-canvas); --surface-card: var(--wb-surface-card); --text-primary: var(--wb-text-primary); --text-secondary: var(--wb-text-secondary); display: flex; flex-direction: column; min-height: 0; }
@@ -412,7 +421,6 @@
     pointer-events: auto; width: 100%; max-width: 680px; max-height: min(88vh, 820px);
     display: flex; flex-direction: column; border-radius: 16px;
     background: var(--wb-popover-bg);
-    backdrop-filter: blur(22px) saturate(180%); -webkit-backdrop-filter: blur(22px) saturate(180%);
     border: 0.5px solid var(--wb-card-border-bottom);
     box-shadow: inset 0 0.5px 0 var(--wb-glass-rim-top), var(--wb-shadow-modal);
     overflow: hidden; outline: none;
@@ -454,8 +462,9 @@
   .wb-mac-switch-root {
     position: relative; display: inline-flex; align-items: center; width: 32px; height: 18px; border-radius: 999px;
     border: none; background: var(--wb-pill-border-hover); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.14);
-    cursor: pointer; padding: 0; flex-shrink: 0; outline: none; transition: background-color 160ms var(--wb-ease-out);
+    cursor: pointer; padding: 0; flex-shrink: 0; outline: none; transition: background-color 160ms var(--wb-ease-out), box-shadow 140ms var(--wb-ease-out);
     &.is-on, &[data-checked] { background: var(--wb-accent); & .wb-mac-switch-thumb { transform: translateX(14px); } }
+    &:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--wb-accent-soft); }
     &[data-disabled] { opacity: 0.45; cursor: not-allowed; }
   }
   .wb-mac-switch-thumb { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.24); transition: transform 180ms var(--wb-ease-spring); }
@@ -467,6 +476,7 @@
 
   @media (hover: hover) and (pointer: fine) {
     .wb-row.is-clickable:hover, .wb-app-tile:hover { background: var(--wb-surface-hover); }
+    .wb-row.is-clickable:active { background: color-mix(in srgb, var(--wb-accent) 7%, var(--wb-surface-hover)); }
     .wb-row:hover .wb-row-hover-action, .wb-row-hover-action:hover,
     .wb-row:hover .wb-row-subtle-action, .wb-row-subtle-action:hover { opacity: 1; }
     .wb-row:hover .wb-detail-cta:not(:disabled) { background: var(--wb-surface-hover); color: var(--wb-text-primary); border-color: var(--wb-pill-border-hover); }

@@ -16,7 +16,6 @@ export interface ChromeAppLaunchOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly browserBin?: string | null;
   readonly existsSync?: (p: string) => boolean;
-  readonly spawnFn?: (command: string, args: string[]) => void;
 }
 
 export interface ChromeAppLaunchResult {
@@ -276,15 +275,11 @@ export async function launchChromeApp(opts: ChromeAppLaunchOptions): Promise<Chr
   }
 
   await fsp.mkdir(profileDir, { recursive: true, mode: 0o700 });
-  if (opts.spawnFn) {
-    opts.spawnFn(browserBin, args);
-  } else {
-    const child = spawn(browserBin, args, {
-      detached: true,
-      stdio: "ignore",
-    });
-    child.unref();
-  }
+  const child = spawn(browserBin, args, {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
   return {
     launched: true,
     browserBin,

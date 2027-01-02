@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -345,3 +346,235 @@ def test_structured_llm_transient_retry_and_structured_error_metadata() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_wall_budget_helpers_clamp_to_remaining_deadline() -> None:
+    from skydive_ext.engine import _wall_budget as _wb
+
+    now = 100.0
+    assert _wb.remaining_wall_s(None, now=now) is None
+    assert _wb.remaining_wall_s(now + 5.0, now=now) == 5.0
+    assert _wb.resolve_call_timeout(45.0, now + 10.0, now=now) == 10.0
+    assert _wb.resolve_call_timeout(45.0, now + 0.8, now=now) == pytest.approx(0.8)
+    assert _wb.resolve_call_timeout(45.0, now + 0.6, now=now) == pytest.approx(0.6)
+    assert _wb.resolve_call_timeout(0.2, now + 10.0, now=now) == 0.2
+    assert _wb.resolve_call_timeout(45.0, now + 0.4, now=now) is None
+    assert _wb.budget_exhausted(now + 0.5, now=now) is True
+    assert _wb.budget_exhausted(now + 1.0, now=now) is False
+
+
+def test_normalize_plan_resolves_declared_url_tool_aliases() -> None:
+    nav = ToolSpec(name="navigate", description="Navigate", is_setup_tool=True, meta_arg_bindings={"url": "target_url"})
+    raw = {
+        "meta": {"urls": {"URL1": "https://example.org/"}},
+        "setup_tools": [{"tool": "open_url", "args": {"url": "URL1"}}],
+        "steps": [{"index": 1, "action": "Open page", "tool_call": {"tool": "open_url", "args": {"url": "URL1"}}}],
+    }
+    plan = _normalize_plan(
+        raw, None, allowed_setup_tools=frozenset({"navigate"}), declared_tools=frozenset({"navigate"}),
+        setup_tool_specs=[nav], declared_tool_specs=[nav],
+    )
+    assert plan.setup_tools == [{"tool": "navigate", "args": {"url": "URL1"}}]
+    assert plan.steps[0].tool_call == {"tool": "navigate", "args": {"url": "URL1"}}
+
+    goto = ToolSpec(name="goto_page", description="Go", is_setup_tool=True, meta_arg_bindings={"dest": "target_url"})
+    plan2 = _normalize_plan(
+        {
+            "setup_tools": [{"tool": "open_url", "args": {"url": "URL1"}}],
+            "steps": [{"index": 1, "action": "Go", "tool_call": {"tool": "open_url", "args": {"url": "URL1"}}}],
+        },
+        None, allowed_setup_tools=frozenset({"goto_page"}), declared_tools=frozenset({"goto_page"}),
+        setup_tool_specs=[goto], declared_tool_specs=[goto],
+    )
+    assert plan2.setup_tools == [{"tool": "goto_page", "args": {"dest": "URL1"}}]
+    assert plan2.steps[0].tool_call == {"tool": "goto_page", "args": {"dest": "URL1"}}
+
+    open_spec = ToolSpec(name="open_url", description="Open", is_setup_tool=True)
+    plan3 = _normalize_plan(
+        {
+            "setup_tools": [{"tool": "navigate", "args": {"url": "URL1"}}],
+            "steps": [{"index": 1, "action": "Open", "tool_call": {"tool": "navigate", "args": {"url": "URL1"}}}],
+        },
+        None, allowed_setup_tools=frozenset({"open_url"}), declared_tools=frozenset({"open_url"}),
+        setup_tool_specs=[open_spec], declared_tool_specs=[open_spec],
+    )
+    assert plan3.setup_tools == [{"tool": "open_url", "args": {"url": "URL1"}}]
+    assert plan3.steps[0].tool_call == {"tool": "open_url", "args": {"url": "URL1"}}
+
+
+def test_structured_llm_shared_deadline_clamps_repairs_and_tags_budget_exhausted() -> None:
+    state = {"hits": 0, "sleep": 0.0, "body": '{"bad": true}'}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["hits"] += 1
+            if state["sleep"] > 0:
+                time.sleep(state["sleep"])
+            raw = json.dumps({"choices": [{"message": {"content": state["body"]}}]}).encode()
+            with contextlib.suppress(Exception):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+    def _validator(obj: dict[str, Any]) -> dict[str, Any]:
+        if obj.get("ok") is not True:
+            raise ValueError("missing ok")
+        return obj
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    try:
+        # Repair rounds share ONE deadline: after the first slow invalid attempt the next round is aborted.
+        state.update({"hits": 0, "sleep": 0.5, "body": '{"bad": true}'})
+        t0 = time.monotonic()
+        with pytest.raises(_sllm.StructuredLLMError) as exc_repair:
+            asyncio.run(_sllm.call_structured_json_with_repair(
+                base_messages=[{"role": "user", "content": "Return JSON"}], validator=_validator,
+                base_url=base, api_key="k", model="m", max_repair_rounds=5, timeout_s=5.0,
+                deadline_monotonic=time.monotonic() + 0.9, http_transient_retries=0,
+            ))
+        assert exc_repair.value.error_code == _sllm.BUDGET_EXHAUSTED and exc_repair.value.retryable is False
+        assert state["hits"] == 1 and (time.monotonic() - t0) < 1.2
+
+        # Remaining <= 0.5s aborts before starting a doomed call.
+        state.update({"hits": 0, "sleep": 0.0, "body": '{"ok": true}'})
+        with pytest.raises(_sllm.StructuredLLMError) as exc_immediate:
+            asyncio.run(_sllm.call_structured_json_with_repair(
+                base_messages=[{"role": "user", "content": "Return JSON"}], validator=_validator,
+                base_url=base, api_key="k", model="m", max_repair_rounds=0, timeout_s=5.0,
+                deadline_monotonic=time.monotonic() + 0.2, http_transient_retries=0,
+            ))
+        assert exc_immediate.value.error_code == _sllm.BUDGET_EXHAUSTED and state["hits"] == 0
+
+        # Per-attempt timeout is clamped to remaining budget (not the configured 5s).
+        state.update({"hits": 0, "sleep": 1.5, "body": '{"ok": true}'})
+        t0 = time.monotonic()
+        with pytest.raises(_sllm.StructuredLLMError) as exc_clamp:
+            asyncio.run(_sllm.call_structured_json_with_repair(
+                base_messages=[{"role": "user", "content": "Return JSON"}], validator=_validator,
+                base_url=base, api_key="k", model="m", max_repair_rounds=0, timeout_s=5.0,
+                deadline_monotonic=time.monotonic() + 0.7, http_transient_retries=0,
+            ))
+        assert exc_clamp.value.error_code == _sllm.BUDGET_EXHAUSTED and exc_clamp.value.retryable is False
+        assert state["hits"] == 1 and (time.monotonic() - t0) < 1.3
+
+        # Without a shared run deadline, legacy wall_timeout_s still reports upstream LLM_TIMEOUT (retryable).
+        state.update({"hits": 0, "sleep": 0.4, "body": '{"ok": true}'})
+        with pytest.raises(_sllm.StructuredLLMError) as exc_legacy:
+            asyncio.run(_sllm.call_structured_json_with_repair(
+                base_messages=[{"role": "user", "content": "Return JSON"}], validator=_validator,
+                base_url=base, api_key="k", model="m", max_repair_rounds=0, timeout_s=5.0,
+                wall_timeout_s=0.15, http_transient_retries=0,
+            ))
+        assert exc_legacy.value.error_code == "LLM_TIMEOUT" and exc_legacy.value.retryable is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_initial_splitter_emits_progress_and_summary_metadata() -> None:
+    from skydive_ext.engine.session_helpers import summarize_split_progress
+    from skydive_ext.engine.splitter import split_case_intent
+
+    state = {"hits": 0}
+
+    class _RepairHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["hits"] += 1
+            if state["hits"] == 1:
+                content = '{"steps": []}'
+            else:
+                content = json.dumps({"steps": [{"index": 1, "action": "Open home", "assert": ""}]})
+            raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RepairHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    events: list[tuple[int, dict[str, Any]]] = []
+    try:
+        plan = asyncio.run(split_case_intent(
+            "Open home screen", base_url=base, api_key="k", model="m-split", use_cache=False,
+            on_progress=lambda ev: events.append((1, dict(ev))),
+        ))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert len(plan.steps) == 1 and state["hits"] == 2
+    kinds = [ev["kind"] for _, ev in events]
+    assert kinds == ["attempt_start", "repair_retry", "attempt_start", "succeeded"]
+    assert events[1][1].get("error")
+    summary = summarize_split_progress(events)
+    assert summary["attempts"] == 2 and summary["repairs"] == 1
+    assert summary["model"] == "m-split" and summary["stages"] == 1
+    assert summary["elapsed_ms"] >= 0.0 and summary.get("error")
+
+
+def test_splitter_no_keyword_gate_defaults_thinking_none_and_replan_strips_meta() -> None:
+    from skydive_ext.engine.plan_validation import plan_hint, validate_plan_structure
+    from skydive_ext.engine.session_runner import SessionConfig, SessionCoordinator
+    from skydive_ext.engine.splitter import SplitStep, split_case_intent
+
+    long_goal = "若弹窗出现则点击确认并填写金额 123.45 元，" + "完成后续界面核验。" * 25
+    assert len(long_goal) >= 180
+    assert plan_hint(long_goal) == ""
+    assert validate_plan_structure(SplitPlan(steps=[])) != []
+    assert validate_plan_structure(SplitPlan(steps=[SplitStep(index=1, action="Tap")])) == []
+
+    captured: list[dict[str, Any]] = []
+
+    class _SplitHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length") or "0")
+            captured.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+            raw = json.dumps({"choices": [{"message": {"content": json.dumps({"steps": [{"index": 1, "action": "Proceed", "assert_spec": ""}]})}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SplitHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        plan = asyncio.run(split_case_intent(
+            long_goal, base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            api_key="k", model="deepseek-chat", dialect="deepseek", chunk_steps=True, use_cache=False,
+        ))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert len(captured) == 1 and len(plan.steps) == 1
+    assert captured[0].get("reasoning_effort") in (None, "none")
+
+    emitted: list[Any] = []
+    coord = SessionCoordinator.__new__(SessionCoordinator)
+    coord.run_id, coord.model, coord.started_at_ms = "r1", "m1", 1
+    coord.run_has_write_action = False
+    coord.cfg = SessionConfig(case_name="c")
+    coord.device = type("D", (), {"platform": "web", "serial": "s"})()
+    coord.plan = SplitPlan()
+    coord.base_run_meta = {"splitter": {"elapsed_ms": 1234.0}, "env": "t"}
+    coord.active_reporter = type("R", (), {"emit_event": lambda _self, ev: emitted.append(ev)})()
+    coord._emit_plan([SplitStep(index=1, action="init")])
+    coord._emit_plan([SplitStep(index=2, action="retry")], replan_attempt=1)
+    assert "splitter" in emitted[0].meta and "splitter" not in emitted[1].meta and emitted[1].meta["replan_attempt"] == 1

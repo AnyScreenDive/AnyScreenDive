@@ -32,6 +32,7 @@ from skydive_ext.report.run_loader import (
     write_run_card,
 )
 from skydive_ext.report.verdict import (
+    INCONCLUSIVE_DISPOSITIONS,
     PASS_DISPOSITIONS,
     StageOutcomeClass,
     compute_run_outcome,
@@ -172,10 +173,35 @@ def _extract_retry_bundle(retry_dir: Path, retry_id: str, rel_prefix: str) -> di
         if not run_ok:
             fails.append(fatal)
     act_st = [st for st in stages if isinstance(st, dict) and not st.get("skipped")]
+    retry_stages = [
+        {
+            "stage_index": int(st.get("index") or i),
+            "status": str(st.get("status") or ("pass" if st.get("ok") else "fail")),
+            "ok": bool(st.get("ok")),
+            "skipped": bool(st.get("skipped")),
+            "steps": int(st.get("action_count") or st.get("steps") or 0),
+            "elapsed_ms": round(float(st.get("elapsed_ms") or 0.0), 1),
+            "summary": str(st.get("summary") or "").strip(),
+        }
+        for i, st in enumerate(stages, start=1) if isinstance(st, dict)
+    ]
+    raw_out = str(summary.get("outcome") or "").strip().lower()
+    if run_ok:
+        retry_outcome = "pass"
+    elif raw_out == "inconclusive" or (
+        raw_out not in ("pass", "fail")
+        and int(summary.get("inconclusive_count") or 0) + int(summary.get("impossible_stages") or 0) > 0
+        and not int(summary.get("failed_stages") or 0)
+    ):
+        retry_outcome = "inconclusive"
+    else:
+        retry_outcome = "fail"
     return {
-        "retry_run_id": retry_id, "passed": run_ok, "total_steps": len(actions), "wall_sec": wall_s,
+        "retry_run_id": retry_id, "passed": run_ok, "outcome": retry_outcome,
+        "total_steps": len(actions), "wall_sec": wall_s,
         "passed_stages": int(meta.get("passed_stages") or sum(bool(st.get("ok")) for st in act_st)),
         "total_stages": int(meta.get("total_stages") or len(act_st)), "fatal_error": fatal or None,
+        "stages": retry_stages,
         "video_path": vrel, "video_duration_ms": vdur, "assertions": assertions, "actions": actions,
         "filmstrip": film, "evidence_frames": ev_f[:16], "auto_observed": obs[-1] if obs else "",
         "auto_reason": (fails[-1] if fails else (reasons[-1] if reasons else "")) if not run_ok else (reasons[-1] if reasons else ""),
@@ -187,6 +213,39 @@ def _preserve_initial_meta(summary: dict[str, Any]) -> dict[str, Any]:
     if "initial_ok" not in meta:
         meta.update({"initial_ok": bool(summary.get("ok", False)), "initial_outcome": str(summary.get("outcome") or ("pass" if summary.get("ok") else "fail")), "initial_passed_stages": int(summary.get("passed_stages") or 0), "initial_failed_stages": int(summary.get("failed_stages") or 0), "initial_impossible_stages": int(summary.get("impossible_stages") or 0)})
     return meta
+
+
+def _sync_summary_stages(summary: dict[str, Any], merged: dict[int, dict[str, Any]]) -> None:
+    """Synchronize persisted stage status/audit/verification_state with Pi review/retry resolutions."""
+    from skydive_ext.report.verdict import pi_stage_outcome_class, resolve_verification_state
+
+    stages = summary.get("stages")
+    if not isinstance(stages, list) or not merged:
+        return
+    for st in stages:
+        if not isinstance(st, dict) or st.get("stage_index") is None:
+            continue
+        si = int(st["stage_index"])
+        rev = merged.get(si)
+        if rev is None:
+            continue
+        cls = pi_stage_outcome_class(rev)
+        aud = dict(st["audit"]) if isinstance(st.get("audit"), dict) else {"stage_index": si}
+        why = str(rev.get("reason") or rev.get("root_cause") or aud.get("why") or "").strip()
+        if cls == "pass":
+            aud.update({"verdict": "pass", "ok": True})
+            st["status"] = "pass"
+            st["error"] = None
+        elif cls == "inconclusive":
+            aud.update({"verdict": "inconclusive", "ok": False})
+            st["status"] = "inconclusive"
+        else:
+            aud.update({"verdict": "fail", "ok": False})
+            st["status"] = "fail"
+        if why:
+            aud["why"] = why
+        st["audit"] = aud
+        st["verification_state"] = resolve_verification_state(aud["verdict"], audit_ok=aud["ok"], has_audit=True)
 
 
 def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_report: bool = True) -> dict[str, Any]:
@@ -263,9 +322,9 @@ def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_
         raise ValueError(f"verdict='confirm_pass' requires all non-skipped stages to pass, but {', '.join(f'S{s}' for s, c in sorted(eff_st.items()) if c != 'pass')} did not pass.")
     blockers = unresolved_scope_blockers(summary, events, segments, init_st, eff_st, merged)
     ov_clr = raw_v == "override_pass" and (bool(sum_txt) or any(str(st.get("reason") or "").strip() for st in merged.values())) and f_s == 0 and i_s == 0
-    if raw_v == "confirm_fail" or f_s > 0 or (blockers and not ov_clr):
+    if raw_v == "confirm_fail" or f_s > 0 or (blockers and not ov_clr and raw_v != "retry_inconclusive"):
         run_out = "fail"
-    elif i_s > 0 or raw_v == "confirm_inconclusive":
+    elif i_s > 0 or raw_v in INCONCLUSIVE_DISPOSITIONS:
         run_out = "inconclusive"
     else:
         run_out = "pass" if (raw_v in PASS_DISPOSITIONS or (bool(eff_st) and bool(summary.get("ok")))) else "fail"
@@ -276,6 +335,7 @@ def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_
         meta = _preserve_initial_meta(summary)
         meta.update({"pi_review_verdict": raw_v, "pi_review_outcome": run_out, "pi_review_overall_passed": ov_p, "pi_review_inconclusive_count": inc_cnt, **({"pi_review_summary": sum_txt} if sum_txt else {}), **({"pi_review_root_cause": rc} if rc else {}), **({"merged_retry_run_ids": list(retries)} if retries else {})})
         has_write = bool(summary.get("has_write_action") or summary.get("hasWriteAction") or payload.get("has_write_action"))
+        _sync_summary_stages(summary, merged)
         summary.update({"ok": ov_p, "passed": ov_p, "outcome": run_out, "inconclusive_count": inc_cnt, "impossible_stages": i_s, "has_write_action": has_write, "meta": meta, **({"passed_stages": p_s, "failed_stages": f_s, "total_stages": tot_s} if eff_st else {})})
         atomic_write_json(target_dir / "summary.json", summary)
     warnings = _regenerate_artifacts(target_dir, regenerate_report=regenerate_report)
@@ -293,18 +353,26 @@ def merge_retry_run(
     p_sum, p_evs = load_summary_and_events(p_dir)
     bundle, (init_st, _, _) = _extract_retry_bundle(r_dir, rt_id, rp), _collect_all_stage_state(p_dir, p_sum, p_evs)
     targets = [i for i in sorted({int(x) for x in (target_stage_indices or ()) if int(x) > 0}) if not init_st or i in init_st] or [i for i, c in sorted(init_st.items()) if c != "pass"] or ([max(init_st)] if init_st else [])
-    rt_ok, disp = bool(bundle["passed"]), ("retry_passed" if bundle["passed"] else "retry_failed")
+    rt_outcome = str(bundle.get("outcome") or ("pass" if bundle["passed"] else "fail"))
+    rt_ok = rt_outcome == "pass"
+    disp = {"pass": "retry_passed", "inconclusive": "retry_inconclusive"}.get(rt_outcome, "retry_failed")
     lbl, diag, bf = ("、".join(f"S{i}" for i in targets) if targets else "失败阶段"), summary.strip() or root_cause.strip(), str(bundle.get("fatal_error") or "").strip()
     abort = (not rt_ok) and bool(bf) and int(bundle.get("total_steps") or 0) == 0
+    retry_root = root_cause.strip() or (bf if abort else "") or str(bundle.get("auto_reason") or "").strip()
+    if not retry_root and not rt_ok:
+        retry_root = "retry_inconclusive" if rt_outcome == "inconclusive" else "retry_failed"
     if abort:
         eff_sum, eff_rsn = f"定向补跑 {lbl} 启动失败（{bf}），已记录到初次报告。", f"补跑启动失败：{bf}"
-    else:
-        eff_sum = (f"Pi 复核诊断（{lbl}）：{diag}；定向补跑（{bundle['passed_stages']}/{bundle['total_stages']} 步 · {bundle['wall_sec'] or 0:.1f}s）已通过并合并入报告。" if (diag and rt_ok) else (f"定向补跑 {lbl} 已通过（{bundle['passed_stages']}/{bundle['total_stages']} 步），结果已合并到初次报告。" if rt_ok else f"定向补跑 {lbl} 仍未通过（{bundle['auto_reason'] or diag or '断言未满足'}），已记录到初次报告。"))
+    elif rt_outcome == "inconclusive":
+        eff_sum = f"定向补跑 {lbl} 结论为无法判定（inconclusive，{bundle['passed_stages']}/{bundle['total_stages']} 步），已记录到初次报告。"
         eff_rsn = bundle["auto_reason"] or eff_sum
-    stages_in = [{"stage_index": si, "original_passed": init_st.get(si) == "pass", "original_outcome": init_st.get(si), "final_passed": rt_ok, "disposition": disp, "reason": eff_rsn, "observed": bundle["auto_observed"] or None, "root_cause": root_cause.strip() or (bf if abort else "") or diag or None, "evidence_frames": bundle["evidence_frames"], "retry_run_id": rt_id, "retry_video_path": bundle["video_path"]} for si in targets]
-    retry_rec = {**{k: bundle.get(k) for k in ("passed_stages", "total_stages", "wall_sec", "video_path", "video_duration_ms", "assertions", "actions", "evidence_frames")}, "retry_run_id": rt_id, "stage_indices": targets, "passed": rt_ok, "total_steps": bundle.get("total_steps", len(bundle["actions"])), "fatal_error": bf or None, "diagnosis": diag, "summary": eff_sum, "filmstrip": bundle.get("filmstrip") or []}
+    else:
+        eff_sum = (f"Pi 复核诊断（{lbl}）：{diag}；定向补跑（{bundle['passed_stages']}/{bundle['total_stages']} 步 · {bundle['wall_sec'] or 0:.1f}s）已通过并合并入报告。" if (diag and rt_ok) else (f"定向补跑 {lbl} 已通过（{bundle['passed_stages']}/{bundle['total_stages']} 步），结果已合并到初次报告。" if rt_ok else f"定向补跑 {lbl} 仍未通过（{bundle['auto_reason'] or '断言未满足'}），已记录到初次报告。"))
+        eff_rsn = bundle["auto_reason"] or eff_sum
+    stages_in = [{"stage_index": si, "original_passed": init_st.get(si) == "pass", "original_outcome": init_st.get(si), "final_passed": rt_ok, "final_outcome": {"pass": "pass", "inconclusive": "inconclusive"}.get(rt_outcome, "fail"), "disposition": disp, "reason": eff_rsn, "observed": bundle["auto_observed"] or None, "root_cause": retry_root or None, "evidence_frames": bundle["evidence_frames"], "retry_run_id": rt_id, "retry_video_path": bundle["video_path"]} for si in targets]
+    retry_rec = {**{k: bundle.get(k) for k in ("passed_stages", "total_stages", "wall_sec", "video_path", "video_duration_ms", "assertions", "actions", "evidence_frames")}, "retry_run_id": rt_id, "retry_outcome": rt_outcome, "retry_stages": bundle.get("stages") or [], "retry_wall_sec": bundle.get("wall_sec"), "stage_indices": targets, "passed": rt_ok, "total_steps": bundle.get("total_steps", len(bundle["actions"])), "fatal_error": bf or None, "diagnosis": diag, "summary": eff_sum, "filmstrip": bundle.get("filmstrip") or []}
     child_has_write = bool(r_sum.get("has_write_action") or r_sum.get("hasWriteAction"))
-    res = apply_pi_review(p_dir, {"verdict": disp, "summary": eff_sum, "root_cause": root_cause.strip() or diag or None, "model": model.strip() or None, "has_write_action": child_has_write, "stages": stages_in, "retries": [retry_rec]}, regenerate_report=regenerate_report)
+    res = apply_pi_review(p_dir, {"verdict": disp, "summary": eff_sum, "root_cause": retry_root or None, "model": model.strip() or None, "has_write_action": child_has_write, "stages": stages_in, "retries": [retry_rec]}, regenerate_report=regenerate_report)
     atomic_write_json(r_dir / MERGED_INTO_MARKER, {"kind": "retry", "primary_run_id": str(p_sum.get("run_id") or p_dir.name), "primary_run_dir": str(p_dir), "retry_run_id": rt_id, "merged_at_ms": int(time.time() * 1000)})
     return res
 

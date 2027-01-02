@@ -1,7 +1,8 @@
 /**
  * Zero-build pure ESM evaluation SDK (Node 24, standard library only).
  * Public exports: defineSuite, runSuite, runCliTask, callDeviceTool, resolveCoreControl,
- * collectTelemetry, scoreTaskRun, aggregateSuiteResults, writeReports.
+ * collectTelemetry, scoreTaskRun, aggregateSuiteResults, writeReports,
+ * resolveModelPricing, calculateTaskCost.
  */
 import path from "node:path";
 import {
@@ -12,6 +13,7 @@ import {
 } from "./cli-driver.mjs";
 import { collectTelemetry } from "./telemetry.mjs";
 import { aggregateSuiteResults, scoreTaskRun } from "./scorer.mjs";
+import { calculateTaskCost, resolveModelPricing } from "./pricing.mjs";
 import {
   appendTaskRecord,
   detailsPath,
@@ -30,6 +32,8 @@ export {
   scoreTaskRun,
   aggregateSuiteResults,
   writeReports,
+  resolveModelPricing,
+  calculateTaskCost,
 };
 
 /** Identity helper with light contract validation for external BenchmarkSuite definitions. */
@@ -275,7 +279,8 @@ export async function runSuite(suite, opts = {}) {
       }
     }
     if (runError) execResult.error = execResult.error ?? (runError instanceof Error ? runError.message : String(runError));
-    const record = scoreTaskRun({ task, execResult, telemetry, verifyResult });
+    const scoringEnv = opts.env ? { ...process.env, ...opts.env } : undefined;
+    const record = scoreTaskRun({ task, execResult, telemetry, verifyResult, env: scoringEnv });
     if (cleanupError) record.cleanupError = cleanupError;
     await appendTaskRecord(outDir, record);
     completed.set(task.id, record);

@@ -63,14 +63,18 @@ const EXPORT_STATUS_LABELS: Record<string, string> = {
   skipped: "已跳过",
 };
 
+function totalWallSecOf(card: SwiftRunCard): number | null {
+  if (typeof card.totalWallSec === "number" && Number.isFinite(card.totalWallSec)) return card.totalWallSec;
+  if (typeof card.wallSec === "number" && Number.isFinite(card.wallSec)) return card.wallSec;
+  return null;
+}
+
 function renderRunCardMd(card: SwiftRunCard): string[] {
-  const wall =
-    typeof card.wallSec === "number" && Number.isFinite(card.wallSec)
-      ? ` · ${card.wallSec.toFixed(1)}s`
-      : "";
+  const wall = totalWallSecOf(card);
   const lines = [
-    `### 自动化回放 \`${card.runId}\`（${card.statusLabel} · ${card.stagesPassed}/${card.totalStages}${wall}）`,
+    `### 自动化回放 \`${card.runId}\`（${card.statusLabel ?? card.status} · ${card.stagesPassed}/${card.totalStages}${wall !== null ? ` · ${wall.toFixed(1)}s` : ""}）`,
   ];
+  if (card.failureKind) lines.push(`- 失败类型：${card.failureKind}`);
   for (const s of card.stages ?? []) {
     lines.push(
       `- Stage ${s.index} [${s.auditPassed === true ? "通过" : s.auditPassed === false ? "失败" : s.execDone ? "已完成" : "待执行"}]: ${s.act}${s.assertText ? ` — 断言：${s.assertText}` : ""}`,

@@ -13,6 +13,7 @@ import type {
   TokenUsage,
 } from "@anyscreendive/protocol";
 import {
+  collectRawStageFrames,
   deriveFailureKind,
   deriveVerificationState,
   isInconclusiveToken,
@@ -25,11 +26,13 @@ import {
   parseFailureKind,
   parseStringList,
   parseVerificationState,
+  sampleRepresentativeItems,
   type RunFailureKind,
   type StageVerificationState,
 } from "./run-card-fields.ts";
 
 export {
+  collectRawStageFrames,
   deriveFailureKind,
   deriveVerificationState,
   isInconclusiveToken,
@@ -42,6 +45,7 @@ export {
   parseFailureKind,
   parseStringList,
   parseVerificationState,
+  sampleRepresentativeItems,
   type RunFailureKind,
   type StageVerificationState,
 } from "./run-card-fields.ts";
@@ -64,6 +68,9 @@ export interface SkydiveRunCardState extends RunCard {
   reportedInconclusiveCount: number | null;
   wallSec: number | null;
   hasVideo: boolean;
+  isTerminal: boolean;
+  statusLabel: string | null;
+  inconclusiveCount: number | null;
   hasLiveActionCues?: boolean;
 }
 
@@ -205,14 +212,17 @@ export function createEmptyStage(index: number, act = "", mode = "s1"): SkydiveS
     execDone: false,
     stageStatus: null,
     isSuperseded: false,
+    supersededByReplan: null,
     auditPassed: null,
     auditVerdict: null,
     auditTier: null,
     auditReason: null,
     auditObserved: null,
-    verificationState: "executed_unverified",
+    auditNeedsReview: null,
+    auditReviewReason: null,
     frameRelativePath: null,
     frameURLString: null,
+    evidenceFrame: null,
     framePaths: [],
     subActions: [],
     keyPoints: [],
@@ -241,7 +251,9 @@ export function createInitialRunCard(opts: {
     runId: opts.runId,
     title: opts.title,
     status: "compiling",
+    statusLabel: STATUS_LABELS.compiling,
     outcome: null,
+    isTerminal: false,
     failureKind: null,
     hasWriteAction: Boolean(opts.hasWriteAction),
     attemptedWriteTools: [],
@@ -261,6 +273,7 @@ export function createInitialRunCard(opts: {
     roiCrops: [],
     crossStageLedger: [],
     reportedInconclusiveCount: null,
+    inconclusiveCount: null,
     startedAtMs: opts.startedAtMs ?? Date.now(),
     tokenUsage: null,
     wallSec: null,
@@ -401,8 +414,22 @@ function applyAuditPayload(
       rawAudit.auditObserved,
   ).trim();
   if (observed) stage.auditObserved = observed;
+  const needsReview =
+    typeof rawAudit.needsReview === "boolean"
+      ? rawAudit.needsReview
+      : typeof rawAudit.needs_review === "boolean"
+        ? rawAudit.needs_review
+        : typeof auditMeta?.needs_review === "boolean"
+          ? auditMeta.needs_review
+          : undefined;
+  if (needsReview !== undefined) stage.auditNeedsReview = needsReview;
+  const reviewReason = asStr(
+    rawAudit.reviewReason ?? rawAudit.review_reason ?? auditMeta?.review_reason ?? auditMeta?.reviewReason,
+  ).trim();
+  if (reviewReason) stage.auditReviewReason = reviewReason;
   if (Array.isArray(rawAudit.frame_paths)) {
-    stage.framePaths = rawAudit.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+    const auditFrames = rawAudit.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+    if (auditFrames.length) stage.framePaths = auditFrames;
   }
   if (Array.isArray(rawAudit.key_points_checked ?? rawAudit.key_points)) {
     stage.keyPoints = parseKeyPoints(rawAudit.key_points_checked ?? rawAudit.key_points, stageIndex);
@@ -459,6 +486,7 @@ export function applySkydiveSummarySnapshot(
       const rec = asRec(rawStage);
       if (!rec) continue;
       const idx = finiteInt(rec.stage_index ?? rec.stageIndex ?? rec.index) ?? 1;
+      if (idx <= 0) continue;
       const stage = ensureStage(card, idx);
       if (!stage.act && (rec.goal || rec.stage_name || rec.act)) {
         stage.act = asStr(rec.goal ?? rec.stage_name ?? rec.act).trim();
@@ -468,20 +496,47 @@ export function applySkydiveSummarySnapshot(
         stage.stageStatus = rawStatus;
         if (rawStatus === "skipped") stage.isSuperseded = true;
       }
+      if (rec.superseded === true || rec.isSuperseded === true) stage.isSuperseded = true;
+      const supersededByReplan = finiteInt(rec.superseded_by_replan ?? rec.supersededByReplan);
+      if (supersededByReplan !== null) {
+        stage.supersededByReplan = supersededByReplan;
+        stage.isSuperseded = true;
+      }
+      const segmentIndex = finiteInt(rec.segment_index ?? rec.segmentIndex);
+      if (segmentIndex !== null) stage.segmentIndex = segmentIndex;
+      const segmentLabel = asStr(rec.segment_label ?? rec.segmentLabel).trim();
+      if (segmentLabel) stage.segmentLabel = segmentLabel;
       const finalReflection = parseFinalReflection(rec);
       if (finalReflection) stage.finalReflection = finalReflection;
       if (rec.error) stage.errorText = asStr(rec.error).trim();
-      if (rec.frame_path) stage.frameRelativePath = asStr(rec.frame_path).trim();
-      else if (!stage.frameRelativePath) {
+      if (rec.frame_path) {
+        stage.frameRelativePath = asStr(rec.frame_path).trim();
+        stage.evidenceFrame = stage.frameRelativePath;
+      } else if (!stage.frameRelativePath) {
         const ckptFrame = settledFramePathFromCheckpoints(rec.checkpoints);
-        if (ckptFrame) stage.frameRelativePath = ckptFrame;
+        if (ckptFrame) {
+          stage.frameRelativePath = ckptFrame;
+          stage.evidenceFrame = ckptFrame;
+        }
       }
+      const evidenceFrame = asStr(rec.evidenceFrame ?? rec.evidence_frame).trim();
+      if (evidenceFrame) stage.evidenceFrame = evidenceFrame;
       const nestedAudit = asRec(rec.audit);
       if (nestedAudit) applyAuditPayload(card, stage, nestedAudit, idx);
       const topObserved = asStr(rec.audit_observed ?? rec.auditObserved ?? rec.observed).trim();
       if (topObserved) stage.auditObserved = topObserved;
-      if (Array.isArray(rec.frame_paths)) {
-        stage.framePaths = rec.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
+      const topNeedsReview =
+        typeof rec.auditNeedsReview === "boolean"
+          ? rec.auditNeedsReview
+          : typeof rec.needs_review === "boolean"
+            ? rec.needs_review
+            : undefined;
+      if (topNeedsReview !== undefined) stage.auditNeedsReview = topNeedsReview;
+      const topReviewReason = asStr(rec.auditReviewReason ?? rec.review_reason).trim();
+      if (topReviewReason) stage.auditReviewReason = topReviewReason;
+      if (!stage.framePaths?.length) {
+        const fallbackFrames = collectRawStageFrames(rec);
+        if (fallbackFrames.length) stage.framePaths = fallbackFrames;
       }
       if (Array.isArray(rec.roi_crops)) {
         const crops = parseRoiCrops(rec.roi_crops, idx);
@@ -491,7 +546,15 @@ export function applySkydiveSummarySnapshot(
       const explicitVerification = parseVerificationState(
         rec.verification_state ?? rec.verificationState,
       );
-      stage.verificationState = explicitVerification ?? deriveVerificationState(stage);
+      const hasStageOutcome =
+        Boolean(rawStatus) ||
+        Boolean(nestedAudit) ||
+        explicitVerification !== null ||
+        stage.auditPassed != null ||
+        stage.auditVerdict != null;
+      if (hasStageOutcome) stage.execDone = true;
+      stage.verificationState =
+        explicitVerification ?? (stage.execDone ? deriveVerificationState(stage) : undefined);
     }
   }
   return card;
@@ -508,7 +571,7 @@ function ensureStage(card: SkydiveRunCardState, index: number): SkydiveStageStat
 }
 
 function recountStages(card: SkydiveRunCardState): void {
-  const active = card.stages.filter((s) => !isStageSuperseded(s));
+  const active = card.stages.filter((s) => s.index > 0 && !isStageSuperseded(s));
   card.totalStages = Math.max(card.totalStages, active.length);
   // `stagesPassed` counts audited passes only; executed_unverified stages are tracked separately.
   card.stagesPassed = active.filter((s) => isStageAuditedPass(s)).length;
@@ -618,22 +681,27 @@ export function applySkydiveEvent(
   switch (kind) {
     case "run_start": {
       if (card.status === "compiling") card.status = "running";
+      card.isTerminal = false;
+      card.statusLabel = STATUS_LABELS.running;
       emitProgress(ctx, event, { text: "Run started", phase: "running" });
       break;
     }
     case "run_plan": {
       const stages = Array.isArray(event.stages) ? event.stages : [];
       if (stages.length > 0) {
-        card.stages = stages.map((raw, i) => {
+        card.stages = stages.flatMap((raw, i) => {
           const rec = asRec(raw) ?? {};
-          const idx = finiteInt(rec.index) ?? i + 1;
+          const idx = finiteInt(rec.index ?? rec.stage_index ?? rec.stageIndex) ?? i + 1;
+          if (idx <= 0) return [];
           const st = createEmptyStage(idx, asStr(rec.act ?? rec.action ?? rec.goal ?? rec.title).trim(), asStr(rec.mode).trim() || "s1");
           st.assertText = asStr(rec.assert_text ?? rec.assert ?? rec.assertText).trim() || null;
-          return st;
+          return [st];
         });
         card.totalStages = card.stages.length;
       }
       card.status = "running";
+      card.isTerminal = false;
+      card.statusLabel = STATUS_LABELS.running;
       emitProgress(ctx, event, { text: `Planned ${card.totalStages} stage(s)`, stageTotal: card.totalStages, phase: "running" });
       break;
     }
@@ -669,6 +737,7 @@ export function applySkydiveEvent(
       if (idx > 0 && fp && (label.includes("settled") || label.includes("final"))) {
         const st = ensureStage(card, idx);
         st.frameRelativePath = fp;
+        st.evidenceFrame = fp;
       }
       break;
     }
@@ -718,6 +787,7 @@ export function applySkydiveEvent(
     }
     case "stage_outcome": {
       const idx = finiteInt(event.stage_index ?? event.index) ?? 1;
+      if (idx <= 0) break;
       const st = ensureStage(card, idx);
       st.execDone = true;
       if (!st.act && (event.goal || event.stage_name)) {
@@ -726,17 +796,33 @@ export function applySkydiveEvent(
       const rawStatus = normalizeStageStatus(event.status ?? event.stage_status);
       st.stageStatus = rawStatus;
       if (rawStatus === "skipped") st.isSuperseded = true;
+      if (event.superseded === true || event.isSuperseded === true) st.isSuperseded = true;
+      const supersededByReplan = finiteInt(event.superseded_by_replan ?? event.supersededByReplan);
+      if (supersededByReplan !== null) {
+        st.supersededByReplan = supersededByReplan;
+        st.isSuperseded = true;
+      }
+      const segmentIndex = finiteInt(event.segment_index ?? event.segmentIndex);
+      if (segmentIndex !== null) st.segmentIndex = segmentIndex;
+      const segmentLabel = asStr(event.segment_label ?? event.segmentLabel).trim();
+      if (segmentLabel) st.segmentLabel = segmentLabel;
       const finalReflection = parseFinalReflection(event);
       if (finalReflection) st.finalReflection = finalReflection;
       if (event.error) st.errorText = asStr(event.error).trim();
-      if (event.frame_path) st.frameRelativePath = asStr(event.frame_path).trim();
-      else if (!st.frameRelativePath) {
+      if (event.frame_path) {
+        st.frameRelativePath = asStr(event.frame_path).trim();
+        st.evidenceFrame = st.frameRelativePath;
+      } else if (!st.frameRelativePath) {
         const ckptFrame = settledFramePathFromCheckpoints(event.checkpoints);
-        if (ckptFrame) st.frameRelativePath = ckptFrame;
+        if (ckptFrame) {
+          st.frameRelativePath = ckptFrame;
+          st.evidenceFrame = ckptFrame;
+        }
       }
-      if (Array.isArray(event.frame_paths)) {
-        st.framePaths = event.frame_paths.map((p) => asStr(p).trim()).filter(Boolean);
-      }
+      const evidenceFrame = asStr(event.evidenceFrame ?? event.evidence_frame).trim();
+      if (evidenceFrame) st.evidenceFrame = evidenceFrame;
+      const stageFrames = collectRawStageFrames(event);
+      if (stageFrames.length) st.framePaths = stageFrames;
       const nestedAudit = asRec(event.audit);
       if (nestedAudit) applyAuditPayload(card, st, nestedAudit, idx);
       const topObserved = asStr(
@@ -762,6 +848,7 @@ export function applySkydiveEvent(
     }
     case "audit_result": {
       const idx = finiteInt(event.stage_index ?? event.index) ?? 1;
+      if (idx <= 0) break;
       const st = ensureStage(card, idx);
       applyAuditPayload(card, st, event, idx);
       st.verificationState =
@@ -829,14 +916,26 @@ export function applySkydiveEvent(
         });
       card.status = status;
       card.outcome = runStatusOutcome(status);
+      card.isTerminal = isRunStatusTerminal(status);
+      card.statusLabel = statusLabelSafe(status);
+      card.inconclusiveCount = countInconclusiveStages(card);
       const explicitFailureKind = parseFailureKind(
         event.failure_kind ?? event.failureKind ?? meta?.failure_kind ?? meta?.failureKind,
       );
       card.failureKind =
         status === "passed" || status === "inconclusive"
           ? null
-          : explicitFailureKind ?? deriveFailureKind(card);
+          : deriveFailureKind({
+              status,
+              errorText: card.errorText ?? null,
+              stages: card.stages,
+              failureKind: explicitFailureKind ?? card.failureKind ?? null,
+            });
       for (const stage of card.stages) {
+        if (!stage.execDone) {
+          if (stage.verificationState === "executed_unverified") stage.verificationState = undefined;
+          continue;
+        }
         if (!stage.verificationState) stage.verificationState = deriveVerificationState(stage);
       }
       card.hasReportFile = true;

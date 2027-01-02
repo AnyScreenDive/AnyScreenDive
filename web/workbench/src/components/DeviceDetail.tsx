@@ -18,7 +18,7 @@ import { computeFitWindowSize } from "../lib/input-codec.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { BrowserStageCard, type BrowserStageAction } from "./BrowserStageCard.tsx";
-import { DeviceDetailTopbar, type DetailTab } from "./DeviceDetailTopbar.tsx";
+import { DeviceDetailTopbar, formatCompactDeviceLabel, type DetailTab } from "./DeviceDetailTopbar.tsx";
 import { DeviceToolsPane } from "./DeviceToolsPane.tsx";
 import { DiveHUD, deriveDiveHUDState, type ChatRunHint } from "./DiveHUD.tsx";
 import type { NavigationMeta } from "../workers/media-worker.ts";
@@ -60,6 +60,20 @@ function isSafeDevToolsUrl(raw: string): boolean {
   }
 }
 
+function cleanUrlDraft(raw: string): string {
+  return raw.trim().toLowerCase() === "about:blank" ? "" : raw;
+}
+
+function readCommittedToolUrl(res: unknown): string {
+  const data = res && typeof res === "object" ? (res as { data?: unknown }).data : null;
+  if (!data || typeof data !== "object") return "";
+  const rec = data as { url?: unknown; currentUrl?: unknown };
+  for (const value of [rec.url, rec.currentUrl]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
 export interface DeviceDetailSecondaryTab {
   readonly id: string;
   readonly label: ReactNode;
@@ -90,6 +104,10 @@ export interface DeviceDetailProps {
   readonly renderViewport?: (ctx: DeviceDetailRenderViewportContext) => ReactNode;
   readonly onRemoveDevice?: () => Promise<void>;
 }
+
+const MIN_SPLIT_RATIO = 0.26;
+const MAX_SPLIT_RATIO = 0.78;
+const WIDE_CANVAS_THRESHOLD = 0.72;
 
 export function DeviceDetail({
   pluginId,
@@ -152,6 +170,9 @@ export function DeviceDetail({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const urlFocusedRef = useRef(false);
+  const currentUrlRef = useRef(currentUrl);
+  currentUrlRef.current = currentUrl;
+  const navSeqRef = useRef(0);
   const resizeInFlightRef = useRef(false);
   const queuedResizeRef = useRef<{ preset: string; rect: { width: number; height: number } } | null>(null);
   const mountedRef = useRef(true);
@@ -220,15 +241,22 @@ export function DeviceDetail({
 
   useEffect(() => {
     if (urlFocusedRef.current) return;
-    const clean = currentUrl === "about:blank" ? "" : currentUrl;
-    setUrlDraft(clean);
+    setUrlDraft(cleanUrlDraft(currentUrl));
   }, [currentUrl]);
+
+  const handleUrlFocusChange = useCallback((focused: boolean) => {
+    urlFocusedRef.current = focused;
+    if (!focused) setUrlDraft(cleanUrlDraft(currentUrlRef.current));
+  }, []);
 
   const handleGeneration = useCallback((gen: number, url?: string, meta?: NavigationMeta) => {
     setGeneration(gen);
     if (url !== undefined) setCurrentUrl(url);
     if (meta?.navigationState) {
       setNavState(meta);
+      if (meta.navigationState !== "loading") navSeqRef.current += 1;
+    } else if (url !== undefined) {
+      navSeqRef.current += 1;
     }
   }, []);
 
@@ -257,11 +285,15 @@ export function DeviceDetail({
 
   const handleSessionChange = useCallback(
     (nextSessionId: string | null) => {
-      if (nextSessionId) userRequestedNewSessionRef.current = false;
-      setActiveSessionId(nextSessionId);
       if (nextSessionId) {
+        userRequestedNewSessionRef.current = false;
+        setActiveSessionId(nextSessionId);
         updateHashSessionId(pluginId, deviceId, nextSessionId);
         void refreshDeviceSessions();
+      } else {
+        userRequestedNewSessionRef.current = true;
+        setActiveSessionId(null);
+        updateHashSessionId(pluginId, deviceId, null);
       }
     },
     [pluginId, deviceId, refreshDeviceSessions],
@@ -356,6 +388,7 @@ export function DeviceDetail({
     const trimmed = raw.trim();
     if (!trimmed) return;
     const normalized = /^(?:https?:\/\/|about:)/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const seq = ++navSeqRef.current;
     setUrlDraft(normalized);
     setNavState({ navigationState: "loading", navigatingUrl: normalized });
     try {
@@ -367,14 +400,17 @@ export function DeviceDetail({
         { url: normalized },
         generation ?? undefined,
       );
+      if (navSeqRef.current !== seq || !mountedRef.current) return;
       if (res && typeof res === "object" && (res as { ok?: boolean }).ok === false) {
         const errText = (res as { error?: string; summary?: string }).error ?? (res as { summary?: string }).summary ?? t("viewport.navFailed", "Failed to open page");
         setNavState({ navigationState: "failed", navigatingUrl: normalized, navigationError: errText });
         return;
       }
-      setCurrentUrl(normalized);
+      const committedUrl = readCommittedToolUrl(res);
+      if (committedUrl) setCurrentUrl(committedUrl);
       setNavState({ navigationState: "idle" });
     } catch (err) {
+      if (navSeqRef.current !== seq || !mountedRef.current) return;
       const msg = err instanceof Error ? err.message : t("tools.failed", "Navigation failed");
       setNavState({ navigationState: "failed", navigatingUrl: normalized, navigationError: msg });
       addToast("error", msg);
@@ -387,18 +423,13 @@ export function DeviceDetail({
       setConfirmRemove(true);
       return;
     }
-    if (action === "reload") {
-      setNavState({ navigationState: "loading", navigatingUrl: currentUrl || undefined });
+    const runNavigationTool = (toolName: "navigate" | "back" | "forward", args: Record<string, unknown>) => {
+      const seq = ++navSeqRef.current;
+      setNavState({ navigationState: "loading", ...(action === "reload" && currentUrlRef.current ? { navigatingUrl: currentUrlRef.current } : {}) });
       void coreApi
-        .invokeDeviceTool(
-          device.pluginId,
-          device.id,
-          device.pluginId,
-          "navigate",
-          { url: currentUrl || "about:blank", reload: true },
-          generation ?? undefined,
-        )
+        .invokeDeviceTool(device.pluginId, device.id, device.pluginId, toolName, args, generation ?? undefined)
         .then((res) => {
+          if (navSeqRef.current !== seq || !mountedRef.current) return;
           if (res && typeof res === "object" && (res as { ok?: boolean }).ok === false) {
             const errObj = res as { error?: string; summary?: string };
             setNavState({
@@ -407,22 +438,26 @@ export function DeviceDetail({
             });
             return;
           }
+          const committedUrl = readCommittedToolUrl(res);
+          if (committedUrl) setCurrentUrl(committedUrl);
           setNavState({ navigationState: "idle" });
         })
         .catch((err) => {
+          if (navSeqRef.current !== seq || !mountedRef.current) return;
           const msg = err instanceof Error ? err.message : t("tools.failed", "Tool execution failed");
           setNavState({ navigationState: "failed", navigationError: msg });
           addToast("error", msg);
         });
+    };
+    if (action === "reload") {
+      runNavigationTool("navigate", { reload: true });
       return;
     }
-    const keyMap = {
-      back: { type: "system_key" as const, key: "back" as const },
-      forward: { type: "key" as const, key: "ArrowRight", modifiers: ["alt" as const] },
-    };
-    void coreApi
-      .sendDeviceInput(device.pluginId, device.id, [keyMap[action]], generation ?? undefined)
-      .catch((err) => addToast("error", err instanceof Error ? err.message : t("tools.failed", "Tool execution failed")));
+    if (action === "back") {
+      runNavigationTool("back", {});
+      return;
+    }
+    runNavigationTool("forward", {});
   };
 
   const handleBrowserResize = (preset: string, rect: { width: number; height: number }) => {
@@ -496,7 +531,7 @@ export function DeviceDetail({
       el.setPointerCapture(pid);
     } catch {}
     const onMove = (ev: PointerEvent) => {
-      setBrowserSplitRatio(Math.max(0.26, Math.min(0.78, startVal + (ev.clientX - startX) / totalW)));
+      setBrowserSplitRatio(Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, startVal + (ev.clientX - startX) / totalW)));
     };
     const cleanup = () => {
       setIsDraggingSplit(false);
@@ -609,10 +644,10 @@ export function DeviceDetail({
             urlDraft={urlDraft}
             navState={navState}
             onDismissNavError={() => setNavState((prev) => (prev?.navigationState === "failed" ? { navigationState: "idle" } : prev))}
-            onUrlFocusChange={(focused) => { urlFocusedRef.current = focused; }}
+            onUrlFocusChange={handleUrlFocusChange}
             onRefreshDevices={() => void refreshDevicesAndPlugins()}
             resizingPreset={resizingPreset}
-            isWideCanvas={browserSplitRatio >= 0.72}
+            isWideCanvas={browserSplitRatio >= WIDE_CANVAS_THRESHOLD}
             isAIActive={hudState.isActive}
             diveHUD={renderHUD()}
             onUrlDraftChange={setUrlDraft}
@@ -624,7 +659,7 @@ export function DeviceDetail({
             onResizePreset={handleBrowserResize}
             onToggleWideCanvas={() => {
               userDraggedSplitRef.current = true;
-              setBrowserSplitRatio((r) => (r >= 0.72 ? 0.6 : 0.78));
+              setBrowserSplitRatio((r) => (r >= WIDE_CANVAS_THRESHOLD ? 0.6 : MAX_SPLIT_RATIO));
             }}
             onGeneration={handleGeneration}
             onScreenshot={handleSaveScreenshot}
@@ -677,23 +712,23 @@ export function DeviceDetail({
           if (e.key === "ArrowLeft") {
             e.preventDefault();
             userDraggedSplitRef.current = true;
-            setBrowserSplitRatio((r) => Math.max(0.26, Number((r - step).toFixed(3))));
+            setBrowserSplitRatio((r) => Math.max(MIN_SPLIT_RATIO, Number((r - step).toFixed(3))));
           } else if (e.key === "ArrowRight") {
             e.preventDefault();
             userDraggedSplitRef.current = true;
-            setBrowserSplitRatio((r) => Math.min(0.68, Number((r + step).toFixed(3))));
+            setBrowserSplitRatio((r) => Math.min(MAX_SPLIT_RATIO, Number((r + step).toFixed(3))));
           }
         }}
         role="separator"
         tabIndex={0}
         aria-orientation="vertical"
         aria-label={t("viewport.resizeSplitPane", "Resize viewport and workspace")}
-        aria-valuemin={26}
-        aria-valuemax={68}
+        aria-valuemin={Math.round(MIN_SPLIT_RATIO * 100)}
+        aria-valuemax={Math.round(MAX_SPLIT_RATIO * 100)}
         aria-valuenow={Math.round(browserSplitRatio * 100)}
       />
 
-      <section className="wb-right-workspace flex-1 min-h-0 flex flex-col bg-wb-card overflow-hidden" aria-label={device.name}>
+      <section className="wb-right-workspace flex-1 min-h-0 flex flex-col bg-wb-card overflow-hidden" aria-label={formatCompactDeviceLabel(device.name)}>
         <DeviceDetailTopbar
           device={device}
           currentUrl={currentUrl || undefined}

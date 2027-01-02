@@ -60,7 +60,7 @@ const NAMED_KEYCODES: Record<string, number> = {
   enter: AndroidKeyCode.Enter,
   return: AndroidKeyCode.Enter,
   backspace: AndroidKeyCode.Backspace,
-  del: AndroidKeyCode.Backspace,
+  del: AndroidKeyCode.Delete,
   delete: AndroidKeyCode.Delete,
   forwarddelete: AndroidKeyCode.Delete,
   forwarddel: AndroidKeyCode.Delete,
@@ -170,49 +170,55 @@ function mapSingleCharKey(key: string, metaState: number): MappedAndroidKey | nu
   return null;
 }
 
-/** Maps OSP `system_key` names (Android navigation keys) to Android keycodes. */
-export function mapSystemKeyToAndroid(key: string): number | null {
+/** Maps OSP `system_key` names (Android navigation/edit aliases) to Android keycode + metastate. */
+export function mapSystemKeyWithMetaToAndroid(key: string): MappedAndroidKey | null {
   switch (normalizeKeyToken(key)) {
     case "home":
-      return AndroidKeyCode.AndroidHome;
+      return { keyCode: AndroidKeyCode.AndroidHome, metaState: 0 };
     case "back":
-      return AndroidKeyCode.AndroidBack;
+      return { keyCode: AndroidKeyCode.AndroidBack, metaState: 0 };
     case "enter":
     case "return":
-      return AndroidKeyCode.Enter;
+      return { keyCode: AndroidKeyCode.Enter, metaState: 0 };
     case "escape":
     case "esc":
-      return AndroidKeyCode.Escape;
+      return { keyCode: AndroidKeyCode.Escape, metaState: 0 };
     case "backspace":
-    case "del":
-      return AndroidKeyCode.Backspace;
+      return { keyCode: AndroidKeyCode.Backspace, metaState: 0 };
     case "appswitch":
-      return ANDROID_KEYCODE_APP_SWITCH;
+      return { keyCode: ANDROID_KEYCODE_APP_SWITCH, metaState: 0 };
     case "tab":
-      return AndroidKeyCode.Tab;
+      return { keyCode: AndroidKeyCode.Tab, metaState: 0 };
+    case "del":
     case "delete":
     case "forwarddelete":
     case "forwarddel":
-      return AndroidKeyCode.Delete;
+      return { keyCode: AndroidKeyCode.Delete, metaState: 0 };
     case "movehome":
-      return AndroidKeyCode.Home;
+      return { keyCode: AndroidKeyCode.Home, metaState: 0 };
     case "moveend":
-      return AndroidKeyCode.End;
+      return { keyCode: AndroidKeyCode.End, metaState: 0 };
     case "pageup":
-      return AndroidKeyCode.PageUp;
+      return { keyCode: AndroidKeyCode.PageUp, metaState: 0 };
     case "pagedown":
-      return AndroidKeyCode.PageDown;
+      return { keyCode: AndroidKeyCode.PageDown, metaState: 0 };
     case "copy":
-      return AndroidKeyCode.AndroidCopy;
+      return EDIT_KEY_ALIASES.copy!;
     case "paste":
-      return AndroidKeyCode.AndroidPaste;
+      return EDIT_KEY_ALIASES.paste!;
     case "cut":
-      return AndroidKeyCode.AndroidCut;
+      return EDIT_KEY_ALIASES.cut!;
     case "selectall":
-      return AndroidKeyCode.KeyA;
+      return EDIT_KEY_ALIASES.selectall!;
     default:
       return null;
   }
+}
+
+/** Maps OSP `system_key` names that require no modifier metastate to Android keycodes. */
+export function mapSystemKeyToAndroid(key: string): number | null {
+  const mapped = mapSystemKeyWithMetaToAndroid(key);
+  return mapped && mapped.metaState === 0 ? mapped.keyCode : null;
 }
 
 /**

@@ -19,10 +19,32 @@ from skydive_ext.engine.credentials import mask_secrets, redact_value
 from skydive_ext.report.digest import format_event_line, write_agent_manifest, write_run_digest
 from skydive_ext.report.html_report import write_html_report
 from skydive_ext.report.run_loader import RUN_CARD_FILENAME, atomic_write_text, write_run_card
-from skydive_ext.report.schema import CheckpointEvent, ReportEvent, RunSummary, StageOutcome
+from skydive_ext.report.schema import (
+    AuditResult,
+    CheckpointEvent,
+    ReportEvent,
+    RunSummary,
+    StageOutcome,
+)
+from skydive_ext.report.verdict import (
+    FAILURE_KINDS,
+    is_inconclusive_verdict,
+    resolve_verification_state,
+)
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARD_EMIT_EVENTS = frozenset({"run_plan", "stage_outcome", "audit_result", "run_summary"})
+_INTERRUPT_WRITE_VERBS = frozenset({
+    "click", "tap", "double_click", "right_click", "long_press",
+    "type", "clear_text", "press", "swipe", "drag",
+})
+
+
+def _summary_is_interrupted(path: Path) -> bool:
+    with contextlib.suppress(Exception):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and isinstance(data.get("meta"), dict) and data["meta"].get("interrupted") is True
+    return False
 
 
 def _encode_jpeg(image: bytes | bytearray | memoryview, *, rgb_size: tuple[int, int] | None = None, quality: int = 80) -> bytes:
@@ -182,6 +204,8 @@ class EventReporter:
         }))
         assert isinstance(clean_summary, RunSummary)
         with self._lock:
+            if _summary_is_interrupted(self.summary_path):
+                return self.report_path
             sec = tuple(self._secrets)
             atomic_write_text(self.summary_path, clean_summary.model_dump_json(indent=2) + "\n")
             if self._prompts and not self.prompts_path.exists():
@@ -208,43 +232,94 @@ class EventReporter:
         elapsed_ms: float | None = None,
         failure_kind: str = "interrupted",
         token_usage: dict[str, Any] | None = None,
+        has_write_action: bool | None = None,
+        attempted_write_tools: Sequence[str] | None = None,
+        report_path: str | None = None,
+        stages: Sequence[StageOutcome] | None = None,
     ) -> Path:
         """Fast synchronous flush invoked by the stdin-EOF watchdog within 5 seconds."""
         plat = platform if platform in ("android", "ios", "harmony", "macos", "desktop", "web") else "desktop"
         now_ms = int(time.time() * 1000)
         stages_by_idx: dict[int, StageOutcome] = {}
+        audits_by_idx: dict[int, AuditResult] = {}
         total_stages = total_steps = 0
         prompt_tokens = completion_tokens = total_tokens = 0
+        event_has_write, derived_write_tools = False, []
         with self._lock:
             if self.events_path.is_file():
-                with contextlib.suppress(Exception):
-                    for line in self.events_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                        if not line.strip():
-                            continue
+                for line in self.events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
                         raw = json.loads(line)
-                        if not isinstance(raw, dict):
-                            continue
-                        et = raw.get("event_type")
-                        if et == "run_plan" and isinstance(raw.get("stages"), list):
-                            total_stages = max(total_stages, len(raw["stages"]))
-                        elif et == "tick":
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(raw, dict):
+                        continue
+                    et = raw.get("event_type")
+                    if et == "run_plan" and isinstance(raw.get("stages"), list):
+                        total_stages = max(total_stages, len(raw["stages"]))
+                        em = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+                        if raw.get("has_write_action") is True or em.get("has_write_action") is True:
+                            event_has_write = True
+                    elif et == "tick":
+                        verb = str(raw.get("action_verb") or "").strip().lower()
+                        if verb != "reflect":
                             total_steps += 1
-                            tu = raw.get("token_usage") or raw.get("usage")
-                            if isinstance(tu, dict):
+                        if verb in _INTERRUPT_WRITE_VERBS and verb not in derived_write_tools:
+                            derived_write_tools.append(verb)
+                        tu = raw.get("token_usage") or raw.get("usage")
+                        if isinstance(tu, dict):
+                            with contextlib.suppress(TypeError, ValueError):
                                 prompt_tokens += int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
                                 completion_tokens += int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
                                 total_tokens += int(tu.get("total_tokens") or 0)
-                        elif et == "stage_outcome":
-                            with contextlib.suppress(Exception):
-                                st = StageOutcome.model_validate(raw)
-                                stages_by_idx[st.stage_index] = st
+                    elif et == "stage_outcome":
+                        with contextlib.suppress(Exception):
+                            st = StageOutcome.model_validate(raw)
+                            stages_by_idx[st.stage_index] = st
+                    elif et in ("audit_result", "audit"):
+                        with contextlib.suppress(Exception):
+                            ar = AuditResult.model_validate(raw)
+                            audits_by_idx[ar.stage_index] = ar
+            for st in stages or ():
+                model = StageOutcome.model_validate(st) if isinstance(st, dict) else st
+                stages_by_idx[model.stage_index] = model
+            for si, ar in audits_by_idx.items():
+                if (st := stages_by_idx.get(si)) is None:
+                    continue
+                ns = st.status
+                if ns == "pass" and ar.verdict != "skipped" and not ar.ok:
+                    ns = "inconclusive" if is_inconclusive_verdict(ar.verdict) else "fail"
+                stages_by_idx[si] = st.model_copy(update={"audit": ar, "status": ns})
+            write_tools: list[str] = []
+            for name in attempted_write_tools or ():
+                clean = str(name).strip()
+                if clean and clean not in write_tools:
+                    write_tools.append(clean)
+            eff_write = bool(
+                has_write_action is True or event_has_write or bool(write_tools)
+                or (has_write_action is None and bool(derived_write_tools))
+            )
+            if eff_write:
+                for verb in derived_write_tools:
+                    if verb not in write_tools:
+                        write_tools.append(verb)
             stages = [stages_by_idx[k] for k in sorted(stages_by_idx)]
+            for i, st in enumerate(stages):
+                has_audit = st.audit is not None and str(st.audit.verdict or "").strip().lower() not in ("", "skipped")
+                if st.verification_state is None and (st.status != "skipped" or has_audit):
+                    vs = resolve_verification_state(
+                        st.audit.verdict if st.audit is not None else None,
+                        audit_ok=st.audit.ok if st.audit is not None else None, has_audit=st.audit is not None,
+                    )
+                    stages[i] = st.model_copy(update={"verification_state": vs})
             total_stages = max(total_stages, len(stages))
             passed_stages = sum(1 for st in stages if st.status == "pass")
             failed_stages = sum(1 for st in stages if st.status == "fail")
-            impossible_stages = sum(1 for st in stages if st.status == "impossible")
+            impossible_stages = sum(1 for st in stages if st.status in ("impossible", "inconclusive"))
             total_wall = self.total_wall_sec()
-            fk = failure_kind if failure_kind in ("assertion_failed", "execution_error", "timeout", "interrupted") else "interrupted"
+            fk = failure_kind if failure_kind in FAILURE_KINDS else "interrupted"
             meta: dict[str, Any] = {
                 "interrupted": True, "fatal_error": reason, "status": "interrupted",
                 "failure_kind": fk, "total_wall_sec": total_wall, "run_started_at_ms": self._process_start_ms,
@@ -260,13 +335,23 @@ class EventReporter:
             if token_usage:
                 meta["token_usage"] = dict(token_usage)
             if total_tokens or prompt_tokens or completion_tokens:
-                meta["token_usage"] = {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": total_tokens or (prompt_tokens + completion_tokens),
-                }
+                merged_tu = dict(meta.get("token_usage") or {})
+                tick_pt = prompt_tokens
+                tick_ct = completion_tokens
+                tick_tot = total_tokens or (prompt_tokens + completion_tokens)
+                prev_pt = int(merged_tu.get("prompt_tokens") or merged_tu.get("input_tokens") or 0)
+                prev_ct = int(merged_tu.get("completion_tokens") or merged_tu.get("output_tokens") or 0)
+                prev_tot = int(merged_tu.get("total_tokens") or 0)
+                merged_tu["prompt_tokens"] = max(prev_pt, tick_pt)
+                merged_tu["completion_tokens"] = max(prev_ct, tick_ct)
+                merged_tu["total_tokens"] = max(prev_tot, tick_tot, merged_tu["prompt_tokens"] + merged_tu["completion_tokens"])
+                meta["token_usage"] = merged_tu
             if web_forensics:
                 meta["web_forensics"] = web_forensics
+            if write_tools:
+                meta["attempted_write_tools"] = write_tools
+            if eff_write:
+                meta["has_write_action"] = True
             summary = RunSummary(
                 run_id=self.run_id,
                 case_name=case_name,
@@ -284,10 +369,13 @@ class EventReporter:
                 wall_ms=self.exec_wall_ms(),
                 total_wall_sec=total_wall,
                 failure_kind=fk,  # type: ignore[arg-type]
+                attempted_write_tools=write_tools,
                 recording_path=recording_path,
+                report_path=report_path or "report.html",
                 stages=stages,
                 started_at_ms=self._process_start_ms,
                 finished_at_ms=now_ms,
+                has_write_action=eff_write,
                 meta=meta,
             )
             sec = tuple(self._secrets)

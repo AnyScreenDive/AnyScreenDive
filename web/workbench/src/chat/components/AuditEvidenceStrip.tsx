@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n.ts";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
-import type { SwiftCrossStageLedgerEntry, SwiftRoiCropItem, SwiftRunCard } from "../types";
+import { isStageSuperseded, type SwiftCrossStageLedgerEntry, type SwiftRoiCropItem, type SwiftRunCard } from "../types";
 import { ImageLightbox, stableImageKey, type LightboxImage } from "./ImageLightbox";
 
 const isValidBox = (b?: readonly number[] | null): b is readonly [number, number, number, number] =>
@@ -30,7 +30,7 @@ export function collectRunRoiCrops(card: Pick<SwiftRunCard, "roiCrops" | "stages
     });
   };
   for (const c of card.roiCrops ?? []) upsert(c);
-  for (const st of card.stages ?? []) if (!st.isSuperseded) for (const c of st.roiCrops ?? []) upsert(c, st.index);
+  for (const st of card.stages ?? []) if (!isStageSuperseded(st)) for (const c of st.roiCrops ?? []) upsert(c, st.index);
   return order.map((p) => byPath.get(p)!);
 }
 

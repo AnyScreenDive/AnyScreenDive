@@ -27,10 +27,28 @@ export interface DeviceDetailTopbarProps<TTab extends string = DetailTab> {
   readonly onInsertSkill: (skillName: string) => void;
 }
 
+function formatCompactDeviceLabel(raw?: string | null): string {
+  const s = (raw ?? "").trim();
+  if (!s) return "";
+  // Shorten embedded host:port serials like "emulator (127.0.0.1:5555)" or "Device (adb.cloud.example.com:22621)"
+  const parenReplaced = s.replace(/\(([^()]*):(\d{2,5})\)/g, (_m, host: string, port: string) =>
+    host.trim().length > 10 ? `(…:${port})` : `(:${port})`,
+  );
+  if (parenReplaced !== s) return parenReplaced;
+  // Shorten bare long host:port serials while preserving the identifying port suffix.
+  const bareHostPort = /^([^\s:]+):(\d{2,5})$/.exec(s);
+  if (bareHostPort && bareHostPort[1]!.length > 12) return `…:${bareHostPort[2]}`;
+  return s;
+}
+
+export { formatCompactDeviceLabel };
+
 export function DeviceDetailTopbar<TTab extends string = DetailTab>(p: DeviceDetailTopbarProps<TTab>) {
   const { t } = useTranslation();
   const isOnline = p.device.state !== "offline";
-  const isBrowser = p.device.platform.toLowerCase() === "web";
+  const platform = p.device.platform.toLowerCase();
+  const isStageNamed = platform === "web" || platform === "desktop";
+  const compactName = formatCompactDeviceLabel(p.device.name);
   const subtitle = `${p.device.name} · ${p.device.pluginId}/${p.device.id}${p.currentUrl ? ` · ${p.currentUrl}` : ""}`;
 
   return (
@@ -54,11 +72,11 @@ export function DeviceDetailTopbar<TTab extends string = DetailTab>(p: DeviceDet
             <ArrowLeft size={12.5} />
           </button>
         </MacTooltip>
-        <div className="hidden @[620px]:flex items-center gap-1.5 min-w-0 shrink" title={subtitle}>
+        <div className={isStageNamed ? "hidden @[620px]:flex items-center gap-1.5 shrink-0" : "hidden @[740px]:flex items-center gap-1.5 min-w-0 shrink"} title={subtitle}>
           <BrandSquircleIcon platform={p.device.platform} size={22} radius={6} />
-          {!isBrowser && (
-            <span className="text-[12.5px] font-semibold tracking-[-0.015em] min-w-0 truncate max-w-[340px] lg:max-w-[420px] text-wb-text">
-              {p.device.name}
+          {!isStageNamed && (
+            <span className="text-[12.5px] font-semibold tracking-[-0.015em] min-w-0 truncate max-w-[168px] text-wb-text">
+              {compactName}
             </span>
           )}
           <LiveStatusDot color={isOnline ? "var(--wb-green)" : "var(--wb-text-tertiary)"} isActive={isOnline} />
@@ -77,7 +95,7 @@ export function DeviceDetailTopbar<TTab extends string = DetailTab>(p: DeviceDet
         />
       </div>
 
-      <div className="wb-topbar-right flex items-center justify-end gap-[5px] min-w-0 flex-1 max-w-[60%] overflow-visible">
+      <div className="wb-topbar-right flex items-center justify-end gap-[5px] min-w-0 flex-1 overflow-visible">
         {p.activeDetailTab === "ai" && (
           <>
             <SessionDrawerPopover

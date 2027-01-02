@@ -16,6 +16,7 @@ import { coreApi } from "../store/apiClient.ts";
 import type { DeviceItemDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import type { MediaDecoderTier, MediaTelemetry, NavigationMeta } from "../workers/media-worker.ts";
+import { formatCompactDeviceLabel } from "./DeviceDetailTopbar.tsx";
 import { MacSelect, MacTooltip } from "./ui/MacPrimitives.tsx";
 import {
   INITIAL_MEDIA_TELEMETRY,
@@ -224,7 +225,8 @@ export function LiveViewportCanvas({
   const stableLogicalW = hasCapLogical ? capLogicalW : aspectW;
 
   const insetX = resolvedVariant === "phone" ? 56 : resolvedVariant === "display" ? 52 : 0;
-  const insetY = resolvedVariant === "phone" ? 128 : resolvedVariant === "display" ? 142 : 0;
+  const hasDockedHud = Boolean((bottomSlot !== undefined ? bottomSlot : isAIActive && diveHUD));
+  const insetY = (resolvedVariant === "phone" ? 128 : resolvedVariant === "display" ? 142 : 0) + (hasDockedHud ? 42 : 0);
   const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, insetX, insetY);
 
   useEffect(() => {
@@ -515,18 +517,38 @@ export function LiveViewportCanvas({
 
       {!hasFrame && (
         <div
-          className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 px-4 text-center pointer-events-none text-wb-muted text-[12px]"
-          style={{ background: "var(--wb-surface-subtle)" }}
+          className="absolute inset-0 flex flex-col items-center justify-center px-4 text-center pointer-events-none bg-wb-canvas"
+          role="status"
+          aria-live="polite"
         >
-          {!errorText && <span className="w-5 h-5 rounded-full border-2 border-wb-sep border-t-wb-accent animate-spin" aria-hidden="true" />}
-          <span className={errorText ? "text-wb-red max-w-[90%] break-words" : undefined}>
-            {errorText ?? (telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for first frame") : t("viewport.connecting", "Connecting"))}
-          </span>
-          {errorText && (
-            <button type="button" className="pointer-events-auto wb-pill-btn is-compact active:scale-[0.97]" onClick={handleReconnect}>
-              {t("viewport.reconnect", "Reconnect")}
-            </button>
-          )}
+          <div
+            className={`inline-flex items-center justify-center text-[12px] font-medium text-wb-text border-[0.5px] border-wb-sep ${
+              errorText
+                ? "flex-col gap-2.5 px-4 py-3 rounded-[14px] max-w-[90%]"
+                : "gap-2 px-3.5 py-2 rounded-full max-w-[90%]"
+            }`}
+            style={{
+              background: "var(--wb-glass-bg)",
+              backdropFilter: "var(--wb-glass-filter)",
+              WebkitBackdropFilter: "var(--wb-glass-filter)",
+              boxShadow: "inset 0 0.5px 0 var(--wb-glass-rim-top), var(--wb-shadow-pill)",
+            }}
+          >
+            {!errorText && (
+              <span
+                className="w-4 h-4 rounded-full border-2 border-wb-text/15 border-t-wb-accent animate-spin shrink-0"
+                aria-hidden="true"
+              />
+            )}
+            <span className={errorText ? "text-wb-red break-words leading-snug" : "truncate"}>
+              {errorText ?? (telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for first frame") : t("viewport.connecting", "Connecting"))}
+            </span>
+            {errorText && (
+              <button type="button" className="pointer-events-auto wb-pill-btn is-compact active:scale-[0.97]" onClick={handleReconnect}>
+                {t("viewport.reconnect", "Reconnect")}
+              </button>
+            )}
+          </div>
         </div>
       )}
     </div>
@@ -538,10 +560,25 @@ export function LiveViewportCanvas({
 
   const isPortraitPhone = resolvedVariant === "phone" && aspectH >= aspectW;
 
+  const compactDeviceName = formatCompactDeviceLabel(device.name);
+  const techDetailsTitle = [
+    device.name,
+    tierLabel(telemetry.tier, t),
+    generation !== null ? t("viewport.generationLabel", { gen: generation, defaultValue: `gen ${generation}` }) : null,
+  ].filter(Boolean).join(" · ");
+  const statusSummary = telemetry.connected && hasFrame
+    ? dims
+    : telemetry.connected
+      ? t("viewport.waitingFirstFrame", "Waiting for frame")
+      : errorText
+        ? t("viewport.disconnected", "Disconnected")
+        : t("viewport.connectingShort", "Connecting");
+
   const topHudPill = (
-    <div className="w-full flex items-center justify-center gap-2 shrink-0 min-h-[26px]">
+    <div className="w-full flex items-center justify-center gap-2 shrink-0 min-h-[26px] max-w-full">
       <div
-        className="inline-flex items-center gap-1.5 h-[24px] px-2.5 rounded-full text-[11px] font-medium wb-tabular border-[0.5px] border-wb-sep text-wb-muted"
+        className="inline-flex items-center gap-1.5 h-[24px] max-w-full min-w-0 px-2.5 rounded-full text-[11px] font-medium wb-tabular border-[0.5px] border-wb-sep text-wb-muted"
+        title={techDetailsTitle}
         style={{
           background: "var(--wb-glass-bg)",
           backdropFilter: "var(--wb-glass-filter)",
@@ -549,17 +586,21 @@ export function LiveViewportCanvas({
           boxShadow: "var(--wb-shadow-pill)",
         }}
       >
-        <span className={`w-1.5 h-1.5 rounded-full ${telemetry.connected ? "bg-wb-green" : errorText ? "bg-wb-red" : "bg-wb-orange"}`} />
-        <span>{telemetry.connected && hasFrame ? dims : telemetry.connected ? t("viewport.waitingFirstFrame", "Waiting for frame") : t("viewport.connecting", "Connecting")}</span>
-        <span className="opacity-70">· {tierLabel(telemetry.tier, t)}</span>
+        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${telemetry.connected ? "bg-wb-green" : errorText ? "bg-wb-red" : "bg-wb-orange"}`} />
+        {compactDeviceName && (
+          <>
+            <span className="text-wb-text font-semibold truncate min-w-0 max-w-[200px]">{compactDeviceName}</span>
+            <span className="opacity-45 shrink-0" aria-hidden="true">·</span>
+          </>
+        )}
+        <span className="whitespace-nowrap shrink-0">{statusSummary}</span>
         {hasFrame && (
-          <span className="opacity-70">
+          <span className="opacity-70 whitespace-nowrap shrink-0">
             · {telemetry.fps > 1 || (telemetry.fps === 1 && !telemetry.tier.startsWith("webcodecs-"))
               ? `${telemetry.fps}fps`
               : t("viewport.live", "Live")}
           </span>
         )}
-        {generation !== null && <span className="opacity-70">· {t("viewport.generationLabel", { gen: generation, defaultValue: `gen ${generation}` })}</span>}
       </div>
       {supportsResize && (() => {
         const currentSizeValue = displayW > 0 && displayH > 0 ? `${Math.round(displayW)}x${Math.round(displayH)}` : "";
@@ -613,7 +654,7 @@ export function LiveViewportCanvas({
                 onClick={() => sendSystemKey("back")}
               >
                 <ChevronLeft size={12} />
-                <span className="hidden @[360px]:inline">{t("viewport.backKey", "Back")}</span>
+                <span className="hidden @[410px]:inline">{t("viewport.backKey", "Back")}</span>
               </button>
             </MacTooltip>
             <MacTooltip content={t("viewport.homeKey", "Home")}>
@@ -624,7 +665,7 @@ export function LiveViewportCanvas({
                 onClick={() => sendSystemKey("home")}
               >
                 <Circle size={10} />
-                <span className="hidden @[360px]:inline">{t("viewport.homeKey", "Home")}</span>
+                <span className="hidden @[410px]:inline">{t("viewport.homeKey", "Home")}</span>
               </button>
             </MacTooltip>
             <MacTooltip content={t("viewport.appSwitchKey", "Recents")}>
@@ -635,7 +676,7 @@ export function LiveViewportCanvas({
                 onClick={() => sendSystemKey("app_switch")}
               >
                 <Layers size={11.5} />
-                <span className="hidden @[400px]:inline">{t("viewport.appSwitchKey", "Recents")}</span>
+                <span className="hidden @[410px]:inline">{t("viewport.appSwitchKey", "Recents")}</span>
               </button>
             </MacTooltip>
             <MacTooltip content={t("viewport.enterKey", "Enter")}>
@@ -646,9 +687,10 @@ export function LiveViewportCanvas({
                 onClick={() => sendSystemKey("enter")}
               >
                 <CornerDownLeft size={11.5} />
-                <span className="hidden @[460px]:inline">{t("viewport.enterKey", "Enter")}</span>
+                <span className="hidden @[410px]:inline">{t("viewport.enterKey", "Enter")}</span>
               </button>
             </MacTooltip>
+            <span className="w-px h-3.5 bg-wb-sep mx-0.5 shrink-0" aria-hidden="true" />
           </>
         )}
         <MacTooltip content={t("viewport.screenshot", "Screenshot")}>
@@ -660,7 +702,7 @@ export function LiveViewportCanvas({
             onClick={() => void handleScreenshot()}
           >
             <Camera size={12} />
-            <span className="hidden @[360px]:inline">{capturing ? t("viewport.capturing", "Saving…") : t("viewport.screenshot", "Screenshot")}</span>
+            <span className="hidden @[410px]:inline">{capturing ? t("viewport.capturing", "Saving…") : t("viewport.screenshot", "Screenshot")}</span>
           </button>
         </MacTooltip>
         <MacTooltip content={t("viewport.reconnect", "Reconnect")}>
@@ -671,7 +713,7 @@ export function LiveViewportCanvas({
             onClick={handleReconnect}
           >
             <RotateCw size={11.5} />
-            <span className="hidden @[360px]:inline">{t("viewport.reconnect", "Reconnect")}</span>
+            <span className="hidden @[410px]:inline">{t("viewport.reconnect", "Reconnect")}</span>
           </button>
         </MacTooltip>
       </div>
@@ -748,6 +790,19 @@ export function LiveViewportCanvas({
             />
           </div>
         )}
+        {bottomSlot !== undefined ? (
+          bottomSlot ? (
+            <div className="mt-3 max-w-full flex items-center justify-center z-20">
+              {bottomSlot}
+            </div>
+          ) : null
+        ) : (
+          isAIActive && diveHUD && (
+            <div className="mt-3 max-w-full flex items-center justify-center z-20">
+              {diveHUD}
+            </div>
+          )
+        )}
       </div>
 
       {canvasFocused && !isAIActive && (
@@ -756,19 +811,6 @@ export function LiveViewportCanvas({
             {t("viewport.releaseFocusHint", "Shift+Esc to release focus")}
           </span>
         </div>
-      )}
-      {bottomSlot !== undefined ? (
-        bottomSlot ? (
-          <div className="pointer-events-none absolute inset-x-4 bottom-[52px] z-20 flex items-center justify-center">
-            <div className="pointer-events-auto">{bottomSlot}</div>
-          </div>
-        ) : null
-      ) : (
-        isAIActive && diveHUD && (
-          <div className="pointer-events-none absolute inset-x-4 bottom-[52px] z-20 flex items-center justify-center">
-            <div className="pointer-events-auto">{diveHUD}</div>
-          </div>
-        )
       )}
       {bottomCapsule}
     </div>

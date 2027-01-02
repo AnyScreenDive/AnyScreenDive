@@ -38,12 +38,19 @@ import {
 } from "../src/input-map.ts";
 import {
   buildLocateElementsJs,
+  compactPageFormControlsForText,
+  DEFAULT_PAGE_TEXT_CONTROL_LIMIT,
   DEFAULT_PAGE_TEXT_MAX_CHARS,
+  MAX_PAGE_SELECT_OPTIONS,
+  MAX_PAGE_SELECT_OPTION_TEXT_CHARS,
+  MAX_PAGE_TEXT_CONTROLS_JSON_CHARS,
   normalizePageFormControls,
   slicePageText,
 } from "../src/dom-helpers.ts";
 import { isCachedJpegFrameValid, type CachedJpegFrame } from "../src/cdp-stream-ops.ts";
-import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS } from "../src/tools.ts";
+import { buildPageDiagnosticsPayload, isScreenshotDimensionMatch, resolveNavigateTargetUrl } from "../src/cdp-targets.ts";
+import { WebNetworkState } from "../src/web-network.ts";
+import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS, executeChromeTool } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLockTarget, shouldDisableChromeSandbox } from "../src/process-safety.ts";
 
@@ -52,6 +59,14 @@ describe("input mapping", () => {
     assert.deepEqual(mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.25, button: "right" }, 1000, 800), [
       { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "right", buttons: 2, clickCount: 1, modifiers: 0 } },
     ]);
+    assert.deepEqual(
+      mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.25, modifiers: ["ctrl", "shift"] } as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
+      [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "left", buttons: 1, clickCount: 1, modifiers: 10 } }],
+    );
+    assert.deepEqual(
+      mapDeviceInputToCdp({ type: "pointer", action: "hover", x: 0.5, y: 0.25, modifiers: ["meta"] } as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
+      [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 500, y: 200, button: "none", modifiers: 4 } }],
+    );
     assert.deepEqual(mapDeviceInputToCdp({ type: "pointer", action: "hover", x: 1.5, y: -0.2 }, 1000, 800), [
       { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 1000, y: 0, button: "none", modifiers: 0 } },
     ]);
@@ -74,6 +89,10 @@ describe("input mapping", () => {
       assert.deepEqual(mapped[0]?.kind === "cdp" ? mapped[0].params.commands : undefined, expected);
     }
     assert.deepEqual(mapDeviceInputToCdp({ type: "system_key", key: "back" }, 1000, 800), [{ kind: "history_back" }]);
+    assert.deepEqual(
+      mapDeviceInputToCdp({ type: "system_key", key: "forward" } as unknown as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
+      [{ kind: "history_forward" }],
+    );
     assert.deepEqual(mapDeviceInputToCdp({ type: "clipboard", text: "hi", paste: true }, 1000, 800), [{ kind: "clipboard", text: "hi", paste: true }]);
     assert.deepEqual(mapBinaryKeycodeToEvent(66), { type: "system_key", key: "enter" });
     assert.deepEqual(mapDeviceInputToCdp({ type: "resize", width: 2560, height: 1440 }, 1920, 1080), [
@@ -258,6 +277,10 @@ describe("input mapping", () => {
     assert.equal(pageTextProps?.offset?.default, 0);
     assert.equal(pageTextProps?.maxChars?.default, 4000);
     assert.equal(pageTextProps?.maxChars?.maximum, 16000);
+    assert.ok(pageTextProps?.includeControls);
+    const locateTool = CHROME_TOOL_SPECS.find((t) => t.name === "locate_elements");
+    const locateProps = locateTool?.params.properties as Record<string, Record<string, unknown>> | undefined;
+    assert.ok(locateProps?.tag);
     const locateJs = buildLocateElementsJs({ query: "PAY-42", hasXY: false, cssX: -1, cssY: -1, cssRadius: 200, scaleX: 1, scaleY: 1, limit: 8 });
     for (const tag of ["strong", "em", "p", "code", "h1", "h6", "footer", "mark", "summary"]) {
       assert.ok(locateJs.includes(tag), `LOCATE_SEL missing ${tag}`);
@@ -267,6 +290,9 @@ describe("input mapping", () => {
     assert.ok(locateJs.includes("IFRAME"));
     assert.ok(locateJs.includes("inert"));
     assert.ok(locateJs.includes("aria-hidden"));
+    const tagLocateJs = buildLocateElementsJs({ query: "", tag: "select", hasXY: false, cssX: -1, cssY: -1, cssRadius: 200, scaleX: 1, scaleY: 1, limit: 8 });
+    assert.ok(tagLocateJs.includes('tagFilter = "select"'));
+    assert.ok(tagLocateJs.includes("selectedText"));
     const navTool = CHROME_TOOL_SPECS.find((t) => t.name === "navigate");
     assert.equal(navTool?.params.required, undefined);
     assert.ok((navTool?.params.properties as Record<string, unknown> | undefined)?.reload);
@@ -542,6 +568,17 @@ describe("page text slicing and scroll-aware frame cache validity", () => {
       false,
     );
     assert.equal(isCachedJpegFrameValid(null, expected), false);
+    assert.equal(isScreenshotDimensionMatch({ width: 2558, height: 1441 }, 2560, 1440), true);
+    assert.equal(isScreenshotDimensionMatch({ width: 2557, height: 1440 }, 2560, 1440), false);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ width: 2559, height: 1441 }), { ...expected, dimensionTolerancePx: 2 }), true);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ width: 2559, height: 1440 }), expected), false);
+    const net = new WebNetworkState();
+    net.recordDialog({ type: "alert", message: "Saved!", handledAt: 123, accepted: true });
+    const diag = buildPageDiagnosticsPayload({ href: "https://example.org/", ready: "complete", len: 10, links: 1, title: "T" }, net, "https://example.org/", 1);
+    assert.equal(diag.dialogsCount, 1);
+    assert.deepEqual(diag.dialogs, [{ type: "alert", message: "Saved!", handledAt: 123, accepted: true }]);
+    net.clearAll();
+    assert.equal(net.dialogs.length, 0);
   });
 
   it("normalizes form-control facts defensively and strips password/hidden values", () => {
@@ -563,5 +600,97 @@ describe("page text slicing and scroll-aware frame cache validity", () => {
       { tag: "select", value: "b", selectedText: "Option B" },
       { tag: "div", role: "checkbox", value: "x".repeat(200), checked: false },
     ]);
+  });
+
+  it("normalizes bounded select options and compacts page-text controls within JSON budget", () => {
+    const rawOptions = Array.from({ length: 30 }, (_, i) => ({
+      text: i === 1 ? `  Long ${"x".repeat(80)}  ` : `Option ${i}`,
+      value: `opt-${i}`,
+      selected: i === 2,
+      disabled: i === 3,
+    }));
+    const normalized = normalizePageFormControls([
+      { tag: "select", name: "pick", value: "opt-2", selectedText: "Option 2", options: rawOptions, optionsTruncated: false },
+      { tag: "input", type: "password", value: "secret" },
+    ]);
+    const select = normalized[0]!;
+    assert.equal(select.selectedText, "Option 2");
+    assert.equal(select.options?.length, MAX_PAGE_SELECT_OPTIONS);
+    assert.equal(select.optionsTruncated, true);
+    assert.equal(select.options?.[1]?.text.length, MAX_PAGE_SELECT_OPTION_TEXT_CHARS);
+    assert.deepEqual(select.options?.[2], { text: "Option 2", value: "opt-2", selected: true });
+    assert.deepEqual(select.options?.[3], { text: "Option 3", value: "opt-3", disabled: true });
+    assert.equal(JSON.stringify(normalized).includes("secret"), false);
+
+    const many = Array.from({ length: 80 }, (_, i) => ({
+      tag: "input",
+      type: "text",
+      name: `field_${i}`,
+      label: `Field number ${i}`,
+      value: "v".repeat(120),
+    }));
+    const compact = compactPageFormControlsForText(many, false, DEFAULT_PAGE_TEXT_CONTROL_LIMIT, MAX_PAGE_TEXT_CONTROLS_JSON_CHARS);
+    assert.ok(compact.controls.length > 0 && compact.controls.length <= DEFAULT_PAGE_TEXT_CONTROL_LIMIT);
+    assert.equal(compact.truncated, true);
+    assert.ok(JSON.stringify(compact.controls).length <= MAX_PAGE_TEXT_CONTROLS_JSON_CHARS);
+    assert.equal(JSON.stringify(compact.controls).includes('""'), false);
+    const manyShort = Array.from({ length: 80 }, (_, i) => ({ tag: "input", name: `f${i}`, value: "v" }));
+    const capped = compactPageFormControlsForText(manyShort, false, DEFAULT_PAGE_TEXT_CONTROL_LIMIT, MAX_PAGE_TEXT_CONTROLS_JSON_CHARS);
+    assert.equal(capped.controls.length, DEFAULT_PAGE_TEXT_CONTROL_LIMIT);
+    assert.equal(capped.truncated, true);
+    assert.ok(JSON.stringify(capped.controls).length <= MAX_PAGE_TEXT_CONTROLS_JSON_CHARS);
+    const tight = compactPageFormControlsForText(many, false, DEFAULT_PAGE_TEXT_CONTROL_LIMIT, 300);
+    assert.ok(JSON.stringify(tight.controls).length <= 300);
+    assert.equal(tight.truncated, true);
+    const noisy = [
+      ...Array.from({ length: 20 }, (_, i) => ({ tag: "input", type: "checkbox", name: "row[]", value: String(i), checked: false })),
+      { tag: "select", name: "status", label: "Status", value: "open", selectedText: "Open" },
+      { tag: "input", type: "text", name: "from", label: "From", value: "5/1/2022" },
+    ];
+    const prioritized = compactPageFormControlsForText(noisy, false, DEFAULT_PAGE_TEXT_CONTROL_LIMIT, MAX_PAGE_TEXT_CONTROLS_JSON_CHARS);
+    assert.equal(prioritized.truncated, true);
+    assert.deepEqual(prioritized.controls.slice(0, 2).map((c) => c.name), ["status", "from"]);
+    assert.equal(prioritized.controls.filter((c) => c.name === "row[]").length, 3);
+  });
+
+  it("always resolves reload to the current URL regardless of stale or empty url", () => {
+    assert.equal(resolveNavigateTargetUrl("about:blank", "https://example.org/page", true), "https://example.org/page");
+    assert.equal(resolveNavigateTargetUrl("", "https://example.org/page", true), "https://example.org/page");
+    assert.equal(resolveNavigateTargetUrl("https://other.example/", "https://example.org/page", true), "https://example.org/page");
+    assert.equal(resolveNavigateTargetUrl("example.org/next", "https://example.org/page", false), "https://example.org/next");
+    assert.equal(resolveNavigateTargetUrl("", "https://example.org/page", false), "https://example.org/page");
+  });
+});
+
+describe("locate_elements observation summary", () => {
+  it("includes concise value/selectedText state without bloating the summary", async () => {
+    const elements = [
+      { tag: "select", text: "Period", cx: 10, cy: 20, nx: 0.1, ny: 0.2, fx: 100, fy: 200, w: 80, h: 24, disabled: false, value: "day", selectedText: "Day" },
+      { tag: "input", text: "From", cx: 11, cy: 21, nx: 0.1, ny: 0.2, fx: 110, fy: 210, w: 80, h: 24, disabled: false, value: "5/1/2022" },
+    ];
+    const session = { currentGeneration: 1, locateElements: async () => elements };
+    const res = await executeChromeTool(
+      session as unknown as Parameters<typeof executeChromeTool>[0],
+      "locate_elements",
+      { tag: "select" },
+    );
+    assert.equal(res.ok, true, res.error ?? res.summary);
+    assert.match(res.summary, /select "Period" @\(100,200\) value="day" selected="Day"/);
+    assert.match(res.summary, /input "From" @\(110,210\) value="5\/1\/2022"/);
+
+    const many = Array.from({ length: 24 }, (_, i) => ({
+      ...elements[0]!,
+      text: `Control number ${i} ${"x".repeat(60)}`,
+      value: `v${i}${"y".repeat(80)}`,
+      selectedText: `Selected ${i} ${"z".repeat(80)}`,
+    }));
+    const capped = await executeChromeTool(
+      { currentGeneration: 1, locateElements: async () => many } as unknown as Parameters<typeof executeChromeTool>[0],
+      "locate_elements",
+      { tag: "select" },
+    );
+    assert.equal(capped.ok, true);
+    assert.ok(capped.summary.length <= 400, `summary too long: ${capped.summary.length}`);
+    assert.match(capped.summary, /value="/);
   });
 });

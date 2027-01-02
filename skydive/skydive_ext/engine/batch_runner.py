@@ -102,6 +102,7 @@ async def run_batch(
         device = release_cb = job_registry = None
         owns_registry = unhealthy = False
         started_ms = int(time.time() * 1000)
+        run_started_mono = time.monotonic()
         run_id = run_id_fn(platform, case, started_ms) if run_id_fn is not None else f"{case.id}_{platform}_{started_ms}"
         try:
             device, release_cb = await device_factory(platform, case)
@@ -164,7 +165,10 @@ async def run_batch(
                 },
             )
             llm_inst = llm_factory() if llm_factory is not None else None
-            summary = await run_session(plan=plan, device=device, cfg=sess_cfg, registry=job_registry, llm=llm_inst)
+            summary = await run_session(
+                plan=plan, device=device, cfg=sess_cfg, registry=job_registry, llm=llm_inst,
+                run_started_mono=run_started_mono,
+            )
             unhealthy = bool((summary.meta or {}).get("device_unhealthy") or (summary.meta or {}).get("fatal_error"))
         except Exception as exc:
             unhealthy = True

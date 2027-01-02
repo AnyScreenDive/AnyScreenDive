@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -180,6 +182,22 @@ def test_extension_registry_scope_and_cli_subcommands() -> None:
     finally:
         set_active_extension(None)
     assert get_active_extension() is DEFAULT_EXTENSION_PACK
+
+
+def test_cli_max_wall_sec_accepts_positive_float_and_rejects_invalid() -> None:
+    from skydive_ext.engine.cli import _build_parser, _positive_int_seconds
+
+    parser = _build_parser()
+    assert parser.parse_args(["run", "--max-wall-sec", "217.259"]).max_wall_sec == 217
+    assert parser.parse_args(["run", "--max-wall-sec", "64.04"]).max_wall_sec == 64
+    assert parser.parse_args(["run", "--max-wall-sec", "0.4"]).max_wall_sec == 1
+    assert _positive_int_seconds(" 217.259 ") == 217
+    for bad in ("-5", "abc", "nan", "inf"):
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["run", f"--max-wall-sec={bad}"])
+        assert exc_info.value.code == 2
+    assert run_cli(["run", "--max-wall-sec=abc"]) == 2
+    assert run_cli(["run", "--max-wall-sec=-3"]) == 2
 
 
 def test_credential_kv_prompt_parser_splitter_and_settle_hooks(tmp_path: Path) -> None:
@@ -884,3 +902,70 @@ def test_cli_custom_backend_and_osp_pre_navigation_web_fixtures(tmp_path: Path) 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_run_start_wall_budget_covers_setup_and_bounds_replan(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from skydive_ext.engine.session_helpers import _RecoveryState
+    from skydive_ext.engine.session_runner import SessionCoordinator
+    from skydive_ext.engine.splitter import SplitPlan, SplitStep
+    from skydive_ext.report.schema import StageOutcome
+
+    calls: list[str] = []
+
+    class _NoLlm:
+        async def stream_fast_action(self, messages: Any):
+            calls.append("called")
+            yield 'done "ok"'
+
+        async def aclose(self) -> None:
+            return None
+
+    dev = _FixtureDevice()
+    cfg = SessionConfig(
+        case_name="wall_case", runs_dir=str(tmp_path / "runs_wall"), enable_audit=False,
+        max_wall_sec=1, stream_digest=False, capture_failure_forensics=False,
+    )
+    summary = asyncio.run(run_session(
+        device=dev, plan=SplitPlan(steps=[SplitStep(index=1, action="Do work")]), cfg=cfg,
+        llm=_NoLlm(), run_started_mono=time.monotonic() - 2.0,
+    ))
+    assert calls == []
+    assert summary.outcome == "fail" and summary.failure_kind == "wall_budget_exceeded"
+    assert summary.stages[0].status == "timeout" and summary.stages[0].error == "wall_budget_exceeded"
+
+    async def _slow_replan(**_kw: Any) -> SplitPlan:
+        await asyncio.sleep(5.0)
+        return SplitPlan(steps=[SplitStep(index=2, action="late")])
+
+    coord = SessionCoordinator.__new__(SessionCoordinator)
+    coord.cfg = SessionConfig(case_name="replan_case", max_wall_sec=1)
+    coord._run_started_mono = time.monotonic() - 0.85
+    coord.run_id = "r"
+    coord.recording_started_at_ms = None
+    coord.active_reporter = None
+    coord.active_auditor = None
+    coord.replan_count = 0
+    coord.recovery = _RecoveryState()
+    coord.plan = SplitPlan(raw_goal="goal")
+    coord.device = SimpleNamespace(platform="web")
+    coord._registry = None
+    coord.active_tk = None
+    coord._replan_fn = _slow_replan
+    coord.runtime = None
+    coord.executor = None
+    coord.stage_outcomes = []
+    coord.superseded_stage_indices = set()
+    coord.step_meta_by_index = {}
+    coord.pending_steps = []
+    coord.next_stage_index = 1
+    coord.current_stage_idx = 0
+    coord.current_total_stages = 1
+    coord._sync_completed_audits = lambda: None
+    coord._strong_endpoint = lambda: (None, None, None, "deepseek")
+    coord._build_execution_context = lambda extra_note="": ""
+    t0 = time.monotonic()
+    outcome = StageOutcome(run_id="r", stage_index=1, goal="g", status="fail", steps=1)
+    result = asyncio.run(coord._handle_replan(SplitStep(index=1, action="g"), outcome, "stuck", None))
+    assert result == "none" and (time.monotonic() - t0) < 0.5

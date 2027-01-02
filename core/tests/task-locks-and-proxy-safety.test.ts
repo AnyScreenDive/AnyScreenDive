@@ -12,7 +12,14 @@ import { resolveCorePaths, startCoreServer } from "../src/extension.ts";
 import { HttpOspPluginAdapter } from "../src/plugins/http-provider-adapter.ts";
 import { SpawnSupervisor } from "../src/plugins/spawn-supervisor.ts";
 import { registerChromeDevToolsProxy } from "../src/server/chrome-devtools-proxy.ts";
-import { registerChatTaskRoutes, toTaskSnapshot } from "../src/server/routes-chat-tasks.ts";
+import {
+  createTaskStore,
+  pruneTaskStore,
+  registerChatTaskRoutes,
+  toTaskSnapshot,
+  type ManagedTaskRecord,
+  type TaskStore,
+} from "../src/server/routes-chat-tasks.ts";
 import {
   applyRunRefToTaskRecord,
   collectRunRefsFromProjection,
@@ -499,6 +506,59 @@ test("task snapshots backfill Pi runId/runIds from runCard events and projection
   assert.equal(snap.videoPath, null);
 });
 
+test("TaskStore bounds terminal tasks and prunes orphaned needs_input records past TTL", () => {
+  const rec = (taskId: string, startedAtMs: number, patch: Partial<ManagedTaskRecord> = {}): ManagedTaskRecord => ({
+    taskId,
+    pluginId: parsePluginId("chrome-cdp"),
+    deviceId: parseDeviceId("dev-1"),
+    sessionId: "sess-task",
+    prompt: "p",
+    interactionMode: "non_interactive",
+    startedAt: new Date(startedAtMs).toISOString(),
+    abortController: new AbortController(),
+    status: "completed",
+    outcome: "pass",
+    hasWriteAction: false,
+    pendingQuestion: null,
+    assistantText: null,
+    error: null,
+    errorCode: null,
+    reportPath: null,
+    videoPath: null,
+    isTerminal: true,
+    ...patch,
+  });
+  const store = createTaskStore(2, 60_000, 50);
+  store.completed.set("t1", rec("t1", 1_000, { finishedAtMs: 1_000 }));
+  store.completed.set("t2", rec("t2", 2_000, { finishedAtMs: 2_000 }));
+  store.completed.set("t3", rec("t3", 3_000, { finishedAtMs: 3_000 }));
+  pruneTaskStore(store, 10_000);
+  assert.equal(store.completed.size, 2);
+  assert.equal(store.completed.has("t1"), false);
+  assert.equal(store.completed.has("t3"), true);
+
+  const overfull = {
+    running: new Map(),
+    completed: new Map(),
+    maxTerminalTasks: 2,
+    needsInputTtlMs: 50,
+  } as unknown as TaskStore;
+  overfull.completed.set("old", rec("old", 1_000, { finishedAtMs: 1_000 }));
+  overfull.completed.set("new", rec("new", 3_000, { finishedAtMs: 3_000 }));
+  overfull.completed.set("mid", rec("mid", 2_000, { finishedAtMs: 2_000 }));
+  pruneTaskStore(overfull, 10_000);
+  assert.deepEqual([...overfull.completed.keys()].sort(), ["mid", "new"]);
+
+  const orphanStore = createTaskStore(10, 60_000, 50);
+  orphanStore.completed.set("wait-old", rec("wait-old", 1_000, { status: "needs_input", isTerminal: false }));
+  orphanStore.completed.set("wait-new", rec("wait-new", 10_000, { status: "needs_input", isTerminal: false }));
+  orphanStore.running.set("run-old", rec("run-old", 1_000, { status: "needs_input", isTerminal: false }));
+  pruneTaskStore(orphanStore, 10_020);
+  assert.equal(orphanStore.completed.has("wait-old"), false);
+  assert.equal(orphanStore.completed.has("wait-new"), true);
+  assert.equal(orphanStore.running.has("run-old"), false);
+});
+
 test("recordSkydiveReview kills subprocess immediately when childRegistry.register throws", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "asd-review-p1-"));
   const runDir = path.join(dir, "run-1");
@@ -530,5 +590,40 @@ test("recordSkydiveReview kills subprocess immediately when childRegistry.regist
     assert.ok(elapsed < 2_500, `Expected quick cleanup (<2.5s), took ${elapsed}ms`);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("derivePiTurnOutcome preserves terminal fail/inconclusive/retry/override_pass and createSessionFetch enforces bodyTimeout/abort", async () => {
+  const { derivePiTurnOutcome, recordTurnRunCardEvent } = await import("../src/server/task-orchestration.ts");
+  const { createSessionFetch } = await import("../src/llm/stream-fetch.ts");
+  const cards = new Map<string, Parameters<typeof derivePiTurnOutcome>[0]["turnRunCards"] extends Iterable<infer T> ? T : never>();
+  assert.deepEqual(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }), { status: "completed", outcome: "pass", error: null });
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "TOOL_CALL_RESULT", runCard: { runId: "r1", status: "failed", outcome: "fail", errorText: "boom", hasWriteAction: true } } });
+  assert.equal(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }).outcome, "fail");
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "CUSTOM", name: "tool_call_progress", value: { runCard: { runId: "r2", status: "running", isTerminal: false } } } });
+  assert.equal(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }).outcome, "fail");
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "TOOL_CALL_RESULT", runCard: { runId: "r2", status: "inconclusive", outcome: "inconclusive" } } });
+  assert.deepEqual(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }), { status: "inconclusive", outcome: "inconclusive", error: null });
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "TOOL_CALL_RESULT", runCard: { runId: "r1", status: "passed", outcome: "pass" } } });
+  assert.equal(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }).outcome, "pass");
+  assert.equal(cards.get("r1")?.hasWriteAction, true);
+  assert.equal(derivePiTurnOutcome({ aborted: true, turnRunCards: cards.values() }).status, "cancelled");
+
+  const srv = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(": keepalive\n\n");
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = (srv.address() as AddressInfo).port;
+  await using sf = createSessionFetch({ bodyTimeoutMs: 120, headersTimeoutMs: 500, connectTimeoutMs: 500, env: {} });
+  try {
+    const resp = await sf.fetch(`http://127.0.0.1:${port}/sse`);
+    await assert.rejects(() => resp.text());
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("user cancel")), 40);
+    await assert.rejects(() => sf.fetch(`http://127.0.0.1:${port}/sse`, { signal: ac.signal }).then((r) => r.text()));
+  } finally {
+    srv.closeAllConnections();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });

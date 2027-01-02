@@ -165,6 +165,48 @@ describe("chat transport AG-UI reducer and persistence", () => {
     assert.equal(msg.toolCalls?.[0]?.stageIndex, 1);
   });
 
+  it("normalizes replay RunCards and preserves caseCheckRejected fields in normalizePersistedMessage", () => {
+    const runCard = {
+      runId: "run-replay",
+      title: "Replay",
+      status: "failed",
+      stagesPassed: 0,
+      totalStages: 1,
+      runDirectoryPath: "/tmp/run-replay",
+      hasReportFile: true,
+      posterURLString: "frames/ckpt_S01_settled.jpg",
+      stages: [{ index: 1, mode: "s1", act: "Check", execDone: true, frameURLString: "frames/ckpt_S01_settled.jpg" }],
+      ticks: [],
+    };
+    const msg = normalizePersistedMessage({
+      id: "m-run",
+      role: "assistantTurn",
+      text: "",
+      runCard,
+      toolCalls: [{ id: "tc-run", toolName: "run_skydive_case", argsSummary: "s", status: "done", runCard }],
+    }, 0);
+    assert.equal(msg.runCard?.isTerminal, true);
+    assert.equal(msg.runCard?.statusLabel, "Failed");
+    assert.equal(msg.runCard?.posterURLString, "/api/v1/reports/run-replay/artifacts/frames/ckpt_S01_settled.jpg");
+    assert.equal(msg.runCard?.stages[0]?.frameURLString, "/api/v1/reports/run-replay/artifacts/frames/ckpt_S01_settled.jpg");
+    assert.equal(msg.toolCalls?.[0]?.runCard?.isTerminal, true);
+
+    const rejected = normalizePersistedMessage({
+      id: "m-rej",
+      role: "caseCheckRejected",
+      text: "Case check failed",
+      checkTitle: "Missing assertion",
+      checkIssues: ["No verification point", "Unclear target"],
+      checkSuggestion: "Add an assertion",
+      originalPrompt: "Run the flow",
+    }, 1);
+    assert.equal(rejected.role, "caseCheckRejected");
+    assert.equal(rejected.checkTitle, "Missing assertion");
+    assert.deepEqual(rejected.checkIssues, ["No verification point", "Unclear target"]);
+    assert.equal(rejected.checkSuggestion, "Add an assertion");
+    assert.equal(rejected.originalPrompt, "Run the flow");
+  });
+
   it("maps submitAskUser action cleanly to HTTP payload and localizes starter prompts", () => {
     assert.deepEqual(buildAskUserHttpPayload({
       type: "submitAskUser",
@@ -183,6 +225,18 @@ describe("chat transport AG-UI reducer and persistence", () => {
       status: "submitted",
       fieldValues: { user: "demo" },
     }), { requestId: "q3", answers: { user: "demo" } });
+    assert.deepEqual(buildAskUserHttpPayload({
+      type: "submitAskUser",
+      requestId: "q4",
+      status: "submitted",
+      selectedIds: ["opt-a", "opt-b"],
+    }), { requestId: "q4", selectedIds: ["opt-a", "opt-b"] });
+    assert.deepEqual(buildAskUserHttpPayload({
+      type: "submitAskUser",
+      requestId: "q5",
+      status: "submitted",
+      selectedIds: ["opt-a"],
+    }), { requestId: "q5", answer: "opt-a", selectedIds: ["opt-a"] });
 
     const enWeb = getPlatformStarterPrompts("web", (en) => en);
     const zhWeb = getPlatformStarterPrompts("web", (_en, zh) => zh);
@@ -225,6 +279,40 @@ describe("chat transport AG-UI reducer and persistence", () => {
       assert.equal(tl.entries[0].cluster.wallMs, 4200);
       assert.equal(tl.entries[0].cluster.totalMs, 4200);
     }
+  });
+
+  it("keeps PiReviewCard data when duplicate tool calls share a runId", () => {
+    const baseCard = {
+      runId: "run-dup",
+      title: "Duplicate run",
+      runDirectoryPath: "/tmp/run-dup",
+      status: "failed",
+      outcome: "fail",
+      isTerminal: true,
+      stagesPassed: 0,
+      totalStages: 1,
+      stages: [],
+      ticks: [],
+      hasReportFile: false,
+      hasVideo: false,
+    };
+    const piReview = {
+      verdict: "retry_failed",
+      overallPassed: false,
+      outcome: "fail",
+      summary: "retry failed",
+      stages: [],
+      retries: [],
+    };
+    const toolCalls = [
+      { id: "tc-0", toolName: "run_skydive_case", argsSummary: "first", status: "done", runCard: { ...baseCard, piReview: null } },
+      { id: "tc-2", toolName: "run_skydive_case", argsSummary: "second", status: "done", runCard: { ...baseCard, piReview } },
+    ];
+    const tl = buildProcessTimeline(toolCalls as never);
+    const singles = tl.entries.filter((entry) => entry.kind === "single");
+    assert.equal(singles.length, 1);
+    const single = singles[0];
+    assert.equal(single?.kind === "single" ? single.item.runCard?.piReview?.verdict : null, "retry_failed");
   });
 
   it("allows raster base64 data URLs only in safeImageUrl and blocks svg/html/data links", () => {

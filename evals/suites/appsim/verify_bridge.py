@@ -407,17 +407,37 @@ def action_verify(payload: dict) -> dict:
         result_payload = {"final_message": str(raw_result or payload.get("finalMessage") or "")}
     if "final_message" not in result_payload and payload.get("finalMessage") is not None:
         result_payload["final_message"] = payload["finalMessage"]
-    if result_payload.get("success") is False:
-        return {
-            "ok": True,
-            "passed": False,
-            "metricName": "SR",
-            "metricValue": 0,
-            "reason": "cli execution reported success=false",
-            "subMetrics": _base_sub_metrics(task_info, False, False),
-        }
 
     eval_type = task_info["evaluation_type"]
+    cli_success = result_payload.get("success") is not False
+    timed_out = bool(
+        result_payload.get("timedOut")
+        or result_payload.get("timed_out")
+        or result_payload.get("timeout")
+    )
+    final_message = result_payload.get("final_message")
+    has_final_message = isinstance(final_message, str) and bool(final_message.strip())
+    if not cli_success and eval_type != "state":
+        # State tasks are judged solely from the final device sandbox state, so they must
+        # still run the official verifier even when the CLI timed out or exited non-zero.
+        # Answer/hybrid tasks still need a final_message for the official extractor; when
+        # it is missing there is nothing meaningful to score.
+        if not (eval_type in {"answer", "hybrid"} and has_final_message):
+            return {
+                "ok": True,
+                "passed": False,
+                "metricName": "SR",
+                "metricValue": 0,
+                "reason": "cli execution reported success=false",
+                "subMetrics": _base_sub_metrics(
+                    task_info,
+                    False,
+                    False,
+                    cli_success=cli_success,
+                    timed_out=timed_out,
+                ),
+            }
+
     extraction_used = eval_type in {"answer", "hybrid"} and bool(item.answer_schema)
     extraction_ok = True
     if extraction_used:
@@ -432,7 +452,13 @@ def action_verify(payload: dict) -> dict:
                 "errorCode": exc.code,
                 "error": {"code": exc.code, "message": exc.message},
                 "reason": f"{exc.code}: {exc.message}",
-                "subMetrics": _base_sub_metrics(task_info, True, False),
+                "subMetrics": _base_sub_metrics(
+                    task_info,
+                    True,
+                    False,
+                    cli_success=cli_success,
+                    timed_out=timed_out,
+                ),
             }
         extraction_info = result_payload.get("answer_extraction") or {}
         extraction_ok = bool(extraction_info.get("success", True))
@@ -465,17 +491,35 @@ def action_verify(payload: dict) -> dict:
                     "message": f"{type(exc).__name__}: {exc}",
                 },
                 "reason": f"verify_func raised {type(exc).__name__}: {exc}",
-                "subMetrics": _base_sub_metrics(task_info, extraction_used, extraction_ok),
+                "subMetrics": _base_sub_metrics(
+                    task_info,
+                    extraction_used,
+                    extraction_ok,
+                    cli_success=cli_success,
+                    timed_out=timed_out,
+                ),
             }
     finally:
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     passed = raw_verify is True
-    sub_metrics = _base_sub_metrics(task_info, extraction_used, extraction_ok)
-    reason = "official verifier returned True" if passed else "official verifier returned False"
+    sub_metrics = _base_sub_metrics(
+        task_info,
+        extraction_used,
+        extraction_ok,
+        cli_success=cli_success,
+        timed_out=timed_out,
+    )
+    cli_suffix_parts = []
+    if not cli_success:
+        cli_suffix_parts.append("cliSuccess=false")
+    if timed_out:
+        cli_suffix_parts.append("timedOut=true")
+    cli_suffix = f" ({', '.join(cli_suffix_parts)})" if cli_suffix_parts else ""
+    reason = ("official verifier returned True" if passed else "official verifier returned False") + cli_suffix
     if not passed and raw_verify is not False and raw_verify is not None:
-        reason = f"official verifier returned non-boolean: {raw_verify!r}"
+        reason = f"official verifier returned non-boolean: {raw_verify!r}{cli_suffix}"
     return {
         "ok": True,
         "passed": passed,
@@ -486,7 +530,13 @@ def action_verify(payload: dict) -> dict:
     }
 
 
-def _base_sub_metrics(task_info: dict, extraction_used: bool, extraction_ok: bool) -> dict:
+def _base_sub_metrics(
+    task_info: dict,
+    extraction_used: bool,
+    extraction_ok: bool,
+    cli_success: bool = True,
+    timed_out: bool = False,
+) -> dict:
     return {
         "app": task_info["app"],
         "appEnum": task_info["appEnum"],
@@ -497,6 +547,8 @@ def _base_sub_metrics(task_info: dict, extraction_used: bool, extraction_ok: boo
         "numericReasoningCategories": ",".join(task_info["numeric_reasoning_categories"]),
         "extractionUsed": extraction_used,
         "extractionSuccess": extraction_ok,
+        "cliSuccess": bool(cli_success),
+        "timedOut": bool(timed_out),
     }
 
 

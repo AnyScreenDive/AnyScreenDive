@@ -868,3 +868,106 @@ def test_objective_action_observations_and_cycle_signal() -> None:
     click_sigs = ["click 10 10"] * 4
     click_verbs = [frozenset({"click"})] * 4
     assert _detect_mobile_cycle(click_sigs, click_verbs, [True, True, True, True]) == 1
+
+
+def test_dom_feedback_preserves_tag_and_in_stage_image_compaction() -> None:
+    from skydive_agent.types import ScreenFrame
+
+    from skydive_ext.devices._feedback import (
+        extract_dom_state_signature,
+        format_dom_element_feedback,
+    )
+    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
+
+    els = [{"tag": "select", "text": "Priority", "value": "p1", "selectedText": "High", "options": [{"label": "Low"}, {"label": "High", "selected": True}]}]
+    fb, rec = format_dom_element_feedback(els, 100, 200, lambda _e, x, y: (x, y), intent="click")
+    assert "<select>" in fb and 'selectedText="High"' in fb and 'value="p1"' in fb and "High*" in fb
+    assert rec is not None and rec["tag"] == "select"
+    assert extract_dom_state_signature(els[0]) != extract_dom_state_signature({**els[0], "value": "p2", "selectedText": "Low"})
+
+    class _Turn:
+        def __init__(self, seq: int) -> None:
+            self.frame = ScreenFrame(jpeg_bytes=b"\xff\xd8\xff\xd9", width=10, height=10, seq=seq, ts=float(seq), mime_type="image/jpeg")
+            self.extra_frames: list[Any] = []
+            self.text = f"step {seq}"
+
+        def all_frames(self) -> list[Any]:
+            return [self.frame] if self.frame is not None else []
+
+    class _Mem:
+        def __init__(self, n: int) -> None:
+            self._turns = [_Turn(i) for i in range(n)]
+            self._prefix_epoch = 0
+
+    rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
+    rt.stateful_kv = False
+    rt.llm = type("L", (), {"stateful_kv": False})()
+    rt.memory = _Mem(12)  # type: ignore[assignment]
+    pruned = rt._compact_in_stage_images(stage_start_turn=0, keep_recent=7)
+    assert pruned == 4 and rt.memory._turns[0].frame is not None
+    assert all(rt.memory._turns[i].frame is None and "[archived img seq=" in rt.memory._turns[i].text for i in range(1, 5))
+    assert all(rt.memory._turns[i].frame is not None for i in range(5, 12))
+
+
+def test_composite_executor_nav_dedup_reload_right_click_and_ro_skip_settle() -> None:
+    from skydive_ext.devices.protocol import ControlResult, DeviceCapabilities, DeviceFrame
+    from skydive_ext.engine.composite_executor import CompositeMobileExecutor
+    from skydive_ext.tools.protocol import ToolResult, ToolSpec
+
+    taps: list[str] = []
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _Dev:
+        platform = "web"
+        serial = "w1"
+        active_target_generation = 1
+        control_connected = True
+        last_input_state_changed = False
+        last_click_feedback = ""
+        capabilities = DeviceCapabilities(platform="web", inputs=("mouse", "keyboard", "scroll"))
+
+        def get_latest_frame(self) -> DeviceFrame:
+            return DeviceFrame(_jpeg_bytes(), 800, 600, seq=1, meta={"target_generation": 1})
+
+        def get_frame_ago(self, delta_ms: float) -> None:
+            del delta_ms
+            return None
+
+        async def tap(self, nx: float, ny: float, hold_ms: int = 80, *, button: str = "left") -> ControlResult:
+            del nx, ny, hold_ms
+            taps.append(button)
+            return ControlResult(True)
+
+    class _Tk:
+        app_id = "web"
+        supported_packages = ("*",)
+        has_write_action = False
+        attempted_write_tools: tuple[str, ...] = ()
+
+        def list_tools(self) -> list[ToolSpec]:
+            return [
+                ToolSpec(name="navigate", description="nav", read_only=False, write_action=False, meta_arg_bindings={"url": "target_url"}),
+                ToolSpec(name="inspect", description="ro", read_only=True),
+            ]
+
+        async def call(self, tool_name: str, args: dict[str, Any], device: Any = None) -> ToolResult:
+            del device
+            calls.append((tool_name, dict(args)))
+            return ToolResult(ok=True, summary="ok")
+
+        def prompt_instructions(self) -> str:
+            return ""
+
+        async def close(self) -> None:
+            return None
+
+    ex = CompositeMobileExecutor(_Dev(), toolkit=_Tk(), settle_after_action=False, open_url_dedup_settle_s=0.0)  # type: ignore[arg-type]
+    fr = ScreenFrame(_jpeg_bytes(), 800, 600, seq=1, ts=time.time(), mime_type="image/jpeg")
+    asyncio.run(ex.execute(ActionCommand(verb="right_click", args={"x": 10, "y": 10}, raw="right_click 10 10"), fr))
+    assert taps == ["right"]
+    asyncio.run(ex.execute(ActionCommand(verb="app_tool", args={"name": "navigate", "params": {"url": "https://example.org/p"}}, raw="app_tool navigate"), fr))
+    asyncio.run(ex.execute(ActionCommand(verb="app_tool", args={"name": "navigate", "params": {"url": "https://example.org/p"}}, raw="app_tool navigate"), fr))
+    asyncio.run(ex.execute(ActionCommand(verb="app_tool", args={"name": "navigate", "params": {"url": "https://example.org/p", "reload": True}}, raw="app_tool navigate reload=true"), fr))
+    assert len([c for c in calls if c[0] == "navigate"]) == 2
+    ro_res = asyncio.run(ex.execute(ActionCommand(verb="app_tool", args={"name": "inspect", "params": {}}, raw="app_tool inspect"), fr))
+    assert getattr(ro_res, "meta", {}).get("read_only") is True

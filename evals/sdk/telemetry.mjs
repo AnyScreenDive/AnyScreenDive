@@ -9,11 +9,13 @@ import {
   collectRunCandidates,
   extractViewportFocusFromText,
   inspectSingleRun,
+  isBudgetRefusedSkydiveCall,
   parseJsonl,
   parseUsage,
   resolveSessionJsonlPath,
   toNum,
 } from "./run-telemetry.mjs";
+import { sanitizeModelName } from "./pricing.mjs";
 
 function extractRawContentText(content) {
   if (typeof content === "string") return content;
@@ -27,6 +29,16 @@ function extractRawContentText(content) {
 }
 
 function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
+  let model = null;
+  for (const entry of entries) {
+    if (model) break;
+    if (entry?.type === "model_change") {
+      model = sanitizeModelName(entry.modelId ?? entry.model);
+    } else if (entry?.type === "message") {
+      const msg = asRecord(entry.message);
+      model = sanitizeModelName(msg?.model);
+    }
+  }
   const toolResults = new Map();
   for (const entry of entries) {
     if (entry?.type !== "message") continue;
@@ -59,6 +71,7 @@ function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
         elapsedMs: toNum(result?.durationMs) ?? 0,
         outputPreview,
         error: result?.isError ? resultText || "tool error" : null,
+        ...(typeof details.errorCode === "string" ? { errorCode: details.errorCode } : {}),
         ...(runCard ? { runCard } : {}),
         ...(typeof details.runId === "string" ? { runId: details.runId } : {}),
         ...(typeof details.runDirectoryPath === "string" ? { runDirectoryPath: details.runDirectoryPath } : {}),
@@ -67,7 +80,7 @@ function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
     messages.push({ role: "assistant", tokenUsage: asRecord(msg.usage) ?? null, toolCalls });
   }
   if (messages.length === 0) return null;
-  return { sessionId: sessionId ?? null, jsonlPath: jsonlPath ?? null, messages, rawJsonlFallback: true };
+  return { sessionId: sessionId ?? null, jsonlPath: jsonlPath ?? null, model, messages, rawJsonlFallback: true };
 }
 
 async function readUiSessionFallback(dataDir, sessionId) {
@@ -78,6 +91,33 @@ async function readUiSessionFallback(dataDir, sessionId) {
   } catch {
     return null;
   }
+}
+
+function sessionActivityScore(session) {
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  let toolCalls = 0;
+  let tokens = 0;
+  for (const msg of messages) {
+    const rec = asRecord(msg);
+    if (!rec) continue;
+    if (Array.isArray(rec.toolCalls)) toolCalls += rec.toolCalls.length;
+    const usageObj = asRecord(rec.tokenUsage) ?? asRecord(rec.usage);
+    if (usageObj) {
+      const usage = parseUsage(usageObj);
+      tokens += usage.input + usage.output + usage.cached;
+    }
+  }
+  return { toolCalls, tokens, messages: messages.length };
+}
+
+function isRicherSession(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  const next = sessionActivityScore(candidate);
+  const prev = sessionActivityScore(current);
+  if (next.toolCalls !== prev.toolCalls) return next.toolCalls > prev.toolCalls;
+  if (next.tokens !== prev.tokens) return next.tokens > prev.tokens;
+  return next.messages > prev.messages;
 }
 
 /** Collects Pi token/tool metrics and Skydive artifact telemetry for one task run. */
@@ -102,20 +142,26 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     (typeof sessionSource === "string" && sessionSource.trim() ? sessionSource.trim() : null) ??
     (typeof execResult?.sessionSource === "string" && execResult.sessionSource.trim() ? execResult.sessionSource.trim() : null) ??
     (session ? "session-json" : null);
-  if (!session && dataDir && resolvedSessionId) {
+  const isTimedOut =
+    execResult?.timedOut === true ||
+    ["timeout", "timed_out", "timedout"].includes(String(execResult?.outcome ?? execResult?.status ?? "").toLowerCase()) ||
+    /timed out waiting|task timed out|cli timed out|timeout after/i.test(String(execResult?.error ?? ""));
+  const initialActivity = session ? sessionActivityScore(session) : { toolCalls: 0, tokens: 0, messages: 0 };
+  const shouldRecoverFromDisk =
+    Boolean(dataDir && resolvedSessionId) &&
+    (!session || isTimedOut || (initialActivity.toolCalls === 0 && initialActivity.tokens === 0));
+  if (shouldRecoverFromDisk) {
     const uiSession = await readUiSessionFallback(dataDir, resolvedSessionId);
-    if (uiSession) {
+    if (isRicherSession(uiSession, session)) {
       session = uiSession;
       effectiveSource = "ui-json-fallback";
     }
-  }
-  if (!session) {
     const jsonlPath = await resolveSessionJsonlPath({ session: null, execResult, dataDir, sessionId: resolvedSessionId });
     if (jsonlPath) {
       try {
         const entries = parseJsonl(await fsp.readFile(jsonlPath, "utf8"));
         const rawSession = buildSessionFromRawJsonl(entries, { sessionId: resolvedSessionId, jsonlPath });
-        if (rawSession) {
+        if (isRicherSession(rawSession, session)) {
           session = rawSession;
           effectiveSource = "raw-jsonl-fallback";
         }
@@ -125,6 +171,20 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     }
   }
   const messages = Array.isArray(session?.messages) ? session.messages.filter((msg) => msg && typeof msg === "object") : [];
+  const sessionModelCandidates = [
+    session?.modelId,
+    session?.model,
+    session?.providerModel,
+    ...messages.flatMap((msg) => [msg.model, asRecord(msg.tokenUsage)?.model]),
+  ];
+  let sessionModel = null;
+  for (const candidate of sessionModelCandidates) {
+    const clean = sanitizeModelName(candidate);
+    if (clean) {
+      sessionModel = clean;
+      break;
+    }
+  }
 
   let piInputTokens = 0;
   let piOutputTokens = 0;
@@ -166,19 +226,23 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
         if (focus) latestViewportFocus = focus;
       }
       const status = String(tc.status ?? (tc.error ? "error" : "done"));
+      const error = typeof tc.error === "string" ? tc.error : null;
+      const refused = isBudgetRefusedSkydiveCall(tc, { outputPreview: output, error });
       toolCalls.push({
         name,
         action,
         status,
         elapsedMs: toNum(tc.elapsedMs) ?? 0,
         outputBytes: Buffer.byteLength(output, "utf8"),
-        error: typeof tc.error === "string" ? tc.error : null,
+        error,
+        ...(refused ? { errorCode: "INSUFFICIENT_TASK_BUDGET", refused: true } : {}),
       });
     }
   }
 
   const toolNames = [...new Set(toolCalls.map((call) => call.name))];
-  const skydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case").length;
+  const refusedSkydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case" && call.refused === true).length;
+  const skydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case" && call.refused !== true).length;
   const toolErrorCount = toolCalls.filter((call) => {
     const status = call.status.toLowerCase();
     return Boolean(call.error) || status === "error" || status === "failed" || status === "failure";
@@ -226,6 +290,12 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
   const passedStages = runResults.reduce((sum, result) => sum + result.passedStages, 0);
   const totalStages = runResults.reduce((sum, result) => sum + result.totalStages, 0);
   const skydiveTokens = runResults.reduce((sum, result) => sum + result.skydiveTokens, 0);
+  const skydiveInputTokens = runResults.reduce((sum, result) => sum + (result.skydiveInputTokens ?? 0), 0);
+  const skydiveCacheReadTokens = runResults.reduce((sum, result) => sum + (result.skydiveCacheReadTokens ?? 0), 0);
+  const skydiveOutputTokens = runResults.reduce((sum, result) => sum + (result.skydiveOutputTokens ?? 0), 0);
+  const skydiveTokenUsageEstimated = runResults.some((result) => result.skydiveTokenUsageEstimated === true);
+  const skydiveModel = primary?.model ?? runResults.find((result) => result.model)?.model ?? null;
+  const model = sessionModel ?? skydiveModel;
   const tickDurationsMs = runResults.flatMap((result) => result.tickDurationsMs);
   const nonDelayedStepLatenciesMs = runResults.flatMap((result) => result.nonDelayedStepLatenciesMs);
   const navigationStepLatenciesMs = runResults.flatMap((result) => result.navigationStepLatenciesMs ?? []);
@@ -262,10 +332,15 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     runs: runResults.map((result) => ({
       runId: result.runId,
       runDir: result.runDir,
+      model: result.model ?? null,
       totalSteps: result.totalSteps,
       passedStages: result.passedStages,
       totalStages: result.totalStages,
       skydiveTokens: result.skydiveTokens,
+      skydiveInputTokens: result.skydiveInputTokens ?? 0,
+      skydiveCacheReadTokens: result.skydiveCacheReadTokens ?? 0,
+      skydiveOutputTokens: result.skydiveOutputTokens ?? 0,
+      skydiveTokenUsageEstimated: Boolean(result.skydiveTokenUsageEstimated),
       hasValidFrames: result.hasValidFrames,
       validFrameCount: result.validFrameCount,
       interrupted: Boolean(result.interrupted),
@@ -278,6 +353,9 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     sessionId: session?.sessionId ?? resolvedSessionId,
     sessionAvailable: Boolean(session),
     sessionSource: effectiveSource,
+    model,
+    piModel: sessionModel,
+    skydiveModel,
     telemetryAvailable,
     telemetryError,
     sessionError: providedSessionError,
@@ -293,12 +371,17 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     toolCalls,
     toolCallCount: toolCalls.length,
     skydiveCallCount,
+    refusedSkydiveCallCount,
     toolErrorCount,
     maxToolResultBytes,
     totalSteps,
     passedStages,
     totalStages,
     skydiveTokens,
+    skydiveInputTokens,
+    skydiveCacheReadTokens,
+    skydiveOutputTokens,
+    skydiveTokenUsageEstimated,
     tickDurationsMs,
     nonDelayedStepLatenciesMs,
     navigationStepLatenciesMs,

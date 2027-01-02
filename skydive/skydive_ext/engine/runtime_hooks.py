@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import io
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -49,9 +49,41 @@ from .prompts import build_mobile_system_prompt
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_SKIP_VERBS = frozenset({"done", "unreachable", "fail", "wait", "noop", "say", "escalate"})
 _POINTER_VERBS = frozenset({"click", "tap", "double_click", "right_click", "long_press", "move", "hover"})
-_MOBILE_PATCH_VERBS = _POINTER_VERBS | frozenset({"type", "input_text"})
+_TEXT_KEY_VERBS = frozenset({"type", "input_text", "press", "clear_text", "paste"})
+_MOBILE_PATCH_VERBS = _POINTER_VERBS | frozenset({"type", "input_text", "clear_text", "paste"})
+_WEB_PATCH_VERBS = _MOBILE_PATCH_VERBS | frozenset({"press"})
 _MARKER_VERBS = frozenset({"click", "double_click", "right_click", "long_press", "move", "scroll"})
+_MOBILE_LOCAL_THRESHOLD = 0.002
+_FULL_CHANGE_THRESHOLD = 0.004
+_TEXT_BAND_HALF_HEIGHT = 48
+_IN_STAGE_IMAGE_KEEP_RECENT = 7
 _FAST_OUTPUT_HINT = 'Emit EXACTLY ONE command line (or `done "ok"` once visually complete). No thinking, prose, or markdown.'
+
+
+def _is_readonly_app_tool_result(result: ActionResult, executor: Any = None) -> bool:
+    """Classify read-only `app_tool` calls strictly from `ToolSpec.read_only` metadata (zero name whitelist)."""
+    if result.command.verb.lower() != "app_tool":
+        return False
+    meta = getattr(result, "meta", None)
+    if isinstance(meta, Mapping) and meta.get("read_only") is True:
+        return True
+    tool_name = str(result.command.args.get("name") or "").strip()
+    if not tool_name or executor is None:
+        return False
+    tk_fn = getattr(executor, "_active_toolkit", None)
+    tk = tk_fn() if callable(tk_fn) else getattr(executor, "toolkit", None)
+    if tk is None:
+        return False
+    if callable(ro_fn := getattr(tk, "is_read_only_tool", None)):
+        with contextlib.suppress(Exception):
+            if ro_fn(tool_name) is True:
+                return True
+    if callable(list_fn := getattr(tk, "list_tools", None)):
+        with contextlib.suppress(Exception):
+            spec = next((s for s in list_fn() if str(getattr(s, "name", "")).strip() == tool_name), None)
+            if spec is not None and bool(getattr(spec, "read_only", False)):
+                return True
+    return False
 
 
 class ExtSkyDiveRuntime(SkyDiveRuntime):
@@ -134,6 +166,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         self._finalized_turn_idx, self._prior_stages_summary, self._last_stage_goal = 0, "", ""
         self._last_visual_target_gen: int | None = None
         self._last_stage_observation_note = ""
+        self._stage_last_action_point: tuple[int, int] | None = None
 
     def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
         self._frame_seq += 1
@@ -170,8 +203,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             f"Stage ended with status={failure_status} ({failure_error or 'no error'}). Inspect the live screenshot "
             "against [Original User Case] and [Execution Progress] (including any [Recovery History]). "
             "Set replan=true ONLY if there is a concrete, immediately actionable UI recovery strategy that has NOT "
-            "already been tried and failed (e.g. switch payment/entry option, inspect an order to cancel if a cancel "
-            "control may exist, or repair a missed prerequisite). Set replan=false immediately if the blocker is an "
+            "already been tried and failed (e.g. use an alternate entry or control, undo/clear a conflicting state, "
+            "or fix a missed prerequisite). Set replan=false immediately if the blocker is an "
             "objective account/permission/asset lock, requires passively waiting or repeatedly refreshing for "
             "multi-minute external/backend settlement, or if no distinct actionable UI alternative remains."
         )
@@ -403,20 +436,91 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
             parsed_cmds = [early_cmd if early_cmd is not None else parsed_cmds[0]]
         return parsed_cmds, raw_chunks, early_cmd, early_task, early_at
 
+    def _compact_in_stage_images(
+        self, *, stage_start_turn: int = 0, keep_recent: int = _IN_STAGE_IMAGE_KEEP_RECENT
+    ) -> int:
+        """Bound in-stage image context with a sliding window (initial frame + most recent N frames).
+
+        Preserves all text/action history and skips stateful KV prefix caches.
+        """
+        if self._is_lan_llm():
+            return 0
+        turns = getattr(self.memory, "_turns", None)
+        if not isinstance(turns, list) or not turns:
+            return 0
+        start = max(0, min(int(stage_start_turn), len(turns)))
+        img_indices = [
+            idx for idx in range(start, len(turns))
+            if (callable(af := getattr(turns[idx], "all_frames", None)) and af())
+            or getattr(turns[idx], "frame", None) is not None
+        ]
+        keep = max(1, int(keep_recent))
+        if len(img_indices) <= keep + 1:
+            return 0
+        protected = {img_indices[0], *img_indices[-keep:]}
+        pruned = 0
+        for idx in img_indices:
+            if idx in protected:
+                continue
+            turn = turns[idx]
+            frames = list(turn.all_frames()) if callable(getattr(turn, "all_frames", None)) else (
+                [turn.frame] if getattr(turn, "frame", None) is not None else []
+            )
+            if not frames:
+                continue
+            seqs = ",".join(str(getattr(f, "seq", "?")) for f in frames)
+            turn.frame = None
+            if hasattr(turn, "extra_frames") and isinstance(turn.extra_frames, list):
+                turn.extra_frames.clear()
+            marker = f"[archived img seq={seqs}]"
+            if isinstance(getattr(turn, "text", None), str) and marker not in turn.text:
+                turn.text = f"{turn.text}\n{marker}"
+            pruned += len(frames)
+        if pruned and hasattr(self.memory, "_prefix_epoch"):
+            self.memory._prefix_epoch += 1
+        return pruned
+
     def _compute_page_changed(self, pre_jpg: bytes, curr_jpg: bytes, step_results: list[ActionResult]) -> bool:
+        for r in step_results:
+            meta = getattr(r, "meta", None)
+            if isinstance(meta, Mapping) and meta.get("dom_state_changed") is True:
+                return True
+        if bool(getattr(getattr(self.executor, "device", None), "last_input_state_changed", False)):
+            return True
+        has_text_key = any(r.command.verb.lower() in _TEXT_KEY_VERBS for r in step_results)
+        band_hh = _TEXT_BAND_HALF_HEIGHT if has_text_key else None
         if self.platform == "web":
-            anchor = extract_action_point(step_results, verbs=_POINTER_VERBS)
+            prior = getattr(self, "_stage_last_action_point", None)
+            anchor = extract_action_point(step_results, verbs=_WEB_PATCH_VERBS, prior_point=prior)
+            if anchor is not None:
+                self._stage_last_action_point = anchor[0]
             return assess_page_change(
                 pre_jpg, curr_jpg, anchor[0] if anchor is not None else None,
-                full_threshold=0.03, local_threshold=0.008, radius=anchor[1] if anchor is not None else 48,
+                full_threshold=_FULL_CHANGE_THRESHOLD,
+                local_threshold=_MOBILE_LOCAL_THRESHOLD,
+                radius=anchor[1] if anchor is not None else 48,
+                horizontal_band_half_height=band_hh,
             ).changed
         if getattr(self.executor, "last_action_is_video_feed", False):
             return self._chrome_bar_diff_ratio(pre_jpg, curr_jpg) >= 0.08
-        anchor = extract_action_point(step_results, verbs=_MOBILE_PATCH_VERBS, include_drag_endpoint=True)
+        prior = getattr(self, "_stage_last_action_point", None)
+        anchor = extract_action_point(
+            step_results, verbs=_MOBILE_PATCH_VERBS, include_drag_endpoint=True, prior_point=prior
+        )
+        if anchor is not None:
+            self._stage_last_action_point = anchor[0]
         return assess_page_change(
             pre_jpg, curr_jpg, anchor[0] if anchor is not None else None,
-            full_threshold=0.15, local_threshold=0.004, radius=80,
+            full_threshold=_FULL_CHANGE_THRESHOLD,
+            local_threshold=_MOBILE_LOCAL_THRESHOLD,
+            radius=80,
+            horizontal_band_half_height=band_hh,
         ).changed
+
+    def _remember_stage_action_point(self, step_results: list[ActionResult]) -> None:
+        anchor = extract_action_point(step_results, verbs=_POINTER_VERBS)
+        if anchor is not None:
+            self._stage_last_action_point = anchor[0]
 
     async def _build_loop_note(
         self, *, premature: bool, web_zero_later: bool, gui_actions_count: int, stage_sub_count: int,
@@ -504,6 +608,8 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
         active_plan = pending_summary = final_error = replan_reason = ""
         final_status, pending_frame, last_dims = "max_steps", None, None
         last_clean_jpg = initial_frame.jpeg_bytes if (initial_frame and initial_frame.jpeg_bytes) else None
+        self._stage_last_action_point = None
+        stage_start_turn = len(self._memory_turns(0))
         stage_min_gui, stage_sub_count, override_max_steps, stage_deadline = self._next_stage_bounds
         self._next_stage_bounds = (0, 0, None, None)
         max_steps = max(1, int(override_max_steps if override_max_steps is not None else self.cfg.agent.max_steps_per_task))
@@ -603,8 +709,15 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     final_status, outcome_unknown_hit = "error", fw[1]
                     final_error = "outcome_unknown" if fw[1] else (str(fw[0].error or "").strip() or "fatal_tool_error")
                     break
+                if step_results:
+                    self._remember_stage_action_point(step_results)
 
-                had_gui = any(r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results)
+                is_readonly_tool = bool(step_results) and all(_is_readonly_app_tool_result(r, self.executor) for r in step_results)
+                had_gui = any(
+                    r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS)
+                    and not _is_readonly_app_tool_result(r, self.executor)
+                    for r in step_results
+                )
                 is_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
                 fast_esc = any(r.command.verb == "escalate" for r in step_results)
                 fast_done = any(r.command.verb == "done" for r in step_results)
@@ -693,17 +806,18 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                 cycle_len = _detect_mobile_cycle(recent_sigs, recent_verbs, recent_trans) if (had_gui and not is_wait and not stale_gen) else 0
                 hit_step_cap = ((action_steps >= max_steps) or (wait_steps >= max_wait_steps)) and not fast_done
                 hit_burst_cap, hit_wait_cap = (burst_steps >= burst_cap) and not fast_done, consecutive_waits >= wait_reflect_thresh
-                if not ((not step_results) or fast_done or fast_esc or (not had_gui) or cycle_len > 0 or hit_burst_cap or hit_wait_cap or hit_step_cap):
-                    pending_frame, from_reflect = post_frame, False
+                if not ((not step_results) or fast_done or fast_esc or (not had_gui and not is_readonly_tool) or cycle_len > 0 or hit_burst_cap or hit_wait_cap or hit_step_cap):
+                    pending_frame, from_reflect = (None if is_readonly_tool else post_frame), False
                     summary = "; ".join(f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results)
                     if marker_pt is not None:
                         summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
-                    if self.platform == "web" and (fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip()):
+                    if (self.platform == "web" or is_readonly_tool) and (fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip()):
                         summary += f" [{fb}]"
                     if gui_effect:
                         summary += f" | page_changed={'true' if page_changed else 'false'} unchanged_frame_count={unchanged_frame_count}"
                     pending_summary = summary
                     all_steps.append(step_rec)
+                    self._compact_in_stage_images(stage_start_turn=stage_start_turn)
                     continue
 
                 web_zero_later = (
@@ -777,6 +891,7 @@ class ExtSkyDiveRuntime(SkyDiveRuntime):
                     pending_frame, last_clean_jpg = _wrap_mobile_frame(live), live.jpeg_bytes
                 else:
                     pending_frame = None
+                self._compact_in_stage_images(stage_start_turn=stage_start_turn)
 
             if final_status != "stopped":
                 self._maybe_prune_images()

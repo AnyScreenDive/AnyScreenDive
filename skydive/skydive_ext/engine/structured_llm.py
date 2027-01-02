@@ -16,11 +16,13 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from . import _wall_budget as _wb
 from . import anthropic_adapter as _anth
 from . import credentials as _cr
 
 DEFAULT_BATCH_MAX_REPAIR_ROUNDS = 5
 DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS = 3
+BUDGET_EXHAUSTED = _wb.BUDGET_EXHAUSTED
 REPAIR_SCHEDULE: tuple[tuple[str, int], ...] = (("low", 8192), ("medium", 10240), ("medium", 12288), ("high", 16384), ("high", 16384))
 _EFFORT_RANK = {"": 0, "none": 0, "off": 0, "low": 1, "medium": 2, "high": 3}
 _EFFORT_MIN_TOKENS = {"low": 8192, "medium": 10240, "high": 16384}
@@ -316,14 +318,30 @@ async def post_chat_completion_with_retry(
     payload_fn: Callable[[], dict[str, Any]], max_retries: int = 0,
     fallback_fn: Callable[[int, str], bool] | None = None, error_prefix: str = "LLM",
     provider: str = "", wall_timeout_s: float | None = None, model: str = "",
+    deadline_monotonic: float | None = None,
 ) -> tuple[str, str, dict[str, Any], float]:
     is_anth = _cr.resolve_llm_provider(provider) == "anthropic"
     t0, total_attempts, attempt, resp = time.perf_counter(), max(0, max_retries) + 1, 0, None
-    deadline = (t0 + float(wall_timeout_s)) if (wall_timeout_s is not None and float(wall_timeout_s) > 0) else None
+    now0 = time.monotonic()
+    wall_deadline = (now0 + float(wall_timeout_s)) if (wall_timeout_s is not None and float(wall_timeout_s) > 0) else None
+    shared_deadline = float(deadline_monotonic) if deadline_monotonic is not None else None
+    deadlines = [d for d in (wall_deadline, shared_deadline) if d is not None]
+    deadline = min(deadlines) if deadlines else None
     phase = str(error_prefix or "structured_llm").strip().lower()
 
     def _remaining() -> float | None:
         return (deadline - time.monotonic()) if deadline is not None else None
+
+    def _shared_exhausted() -> bool:
+        return _wb.budget_exhausted(shared_deadline)
+
+    def _stop_retrying() -> bool:
+        return _shared_exhausted() or (deadline is not None and (deadline - time.monotonic()) <= 0.05)
+
+    def _watchdog_msg() -> str:
+        if wall_timeout_s is not None:
+            return f"{error_prefix} LLM wall-time watchdog expired after {float(wall_timeout_s):.1f}s"
+        return f"{error_prefix} LLM wall-time watchdog expired"
 
     def _err(message: str, *, code: str, retryable: bool, cause: str = "") -> StructuredLLMError:
         return StructuredLLMError(
@@ -331,43 +349,54 @@ async def post_chat_completion_with_retry(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0, cause=cause, provider=provider, model=model,
         )
 
+    def _timeout_err(message: str, cause: str) -> StructuredLLMError:
+        if _shared_exhausted():
+            return _err(
+                f"{error_prefix} LLM wall budget exhausted (remaining <= {_wb.MIN_START_BUDGET_S:.1f}s)",
+                code=_wb.BUDGET_EXHAUSTED, retryable=False, cause="budget_exhausted",
+            )
+        return _err(message, code="LLM_TIMEOUT", retryable=True, cause=cause)
+
     while attempt < total_attempts:
+        if _shared_exhausted():
+            raise _timeout_err(_watchdog_msg(), "wall_timeout")
         rem = _remaining()
         if rem is not None and rem <= 0.0:
-            raise _err(f"{error_prefix} LLM wall-time watchdog expired after {wall_timeout_s:.1f}s", code="LLM_TIMEOUT", retryable=True, cause="wall_timeout")
+            raise _timeout_err(_watchdog_msg(), "wall_timeout")
         try:
             post = client.post(endpoint, headers=headers_fn(), json=payload_fn())
             resp = await (asyncio.wait_for(post, timeout=rem) if rem is not None else post)
         except (TimeoutError, httpx.TimeoutException) as exc:
-            exhausted = deadline is not None and (_remaining() or 0.0) <= 0.05
-            if attempt + 1 < total_attempts and not exhausted:
+            if attempt + 1 < total_attempts and not _stop_retrying():
                 wait_s = 0.35 * (attempt + 1)
                 if (left := _remaining()) is not None:
                     wait_s = min(wait_s, max(0.0, left))
                 await asyncio.sleep(max(0.0, wait_s))
                 attempt += 1
                 continue
-            raise _err(
-                f"{error_prefix} LLM request timed out ({type(exc).__name__})", code="LLM_TIMEOUT",
-                retryable=True, cause=type(exc).__name__,
+            raise _timeout_err(
+                f"{error_prefix} LLM request timed out ({type(exc).__name__})", type(exc).__name__,
             ) from exc
         except Exception as exc:
             if is_transient_httpx_exc(exc):
-                exhausted = deadline is not None and (_remaining() or 0.0) <= 0.05
-                if attempt + 1 < total_attempts and not exhausted:
+                if attempt + 1 < total_attempts and not _stop_retrying():
                     wait_s = 0.35 * (attempt + 1)
                     if (left := _remaining()) is not None:
                         wait_s = min(wait_s, max(0.0, left))
                     await asyncio.sleep(max(0.0, wait_s))
                     attempt += 1
                     continue
+                if isinstance(exc, httpx.TimeoutException):
+                    raise _timeout_err(
+                        f"{error_prefix} LLM transport error ({type(exc).__name__}: {str(exc)[:160]})",
+                        type(exc).__name__,
+                    ) from exc
                 raise _err(
                     f"{error_prefix} LLM transport error ({type(exc).__name__}: {str(exc)[:160]})",
-                    code="LLM_TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "LLM_TRANSPORT_ERROR",
-                    retryable=True, cause=type(exc).__name__,
+                    code="LLM_TRANSPORT_ERROR", retryable=True, cause=type(exc).__name__,
                 ) from exc
             raise
-        if is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and not (deadline is not None and (_remaining() or 0.0) <= 0.05):
+        if is_transient_http_status(resp.status_code) and attempt + 1 < total_attempts and not _stop_retrying():
             wait_s = 0.35 * (attempt + 1)
             if (left := _remaining()) is not None:
                 wait_s = min(wait_s, max(0.0, left))
@@ -376,7 +405,7 @@ async def post_chat_completion_with_retry(
             continue
         if resp.status_code >= 400 and fallback_fn is not None and fallback_fn(resp.status_code, resp.text[:300]):
             if deadline is not None and (_remaining() or 0.0) <= 0.0:
-                raise _err(f"{error_prefix} LLM wall-time watchdog expired during fallback", code="LLM_TIMEOUT", retryable=True, cause="wall_timeout")
+                raise _timeout_err(f"{error_prefix} LLM wall-time watchdog expired during fallback", "wall_timeout")
             continue
         break
     assert resp is not None
@@ -400,6 +429,7 @@ async def call_structured_json_with_repair[T](
     fallback_fn: Callable[[int, str], bool] | None = None,
     on_attempt: Callable[[StructuredAttemptEvent], Awaitable[None] | None] | None = None,
     http_transient_retries: int = 2, wall_timeout_s: float | None = None,
+    deadline_monotonic: float | None = None,
 ) -> StructuredLLMResult[T]:
     eff_provider = _cr.resolve_llm_provider(provider)
     resolved_base = _cr.normalize_llm_base_url(base_url, eff_provider)
@@ -465,19 +495,44 @@ async def call_structured_json_with_repair[T](
             "response_format": {"type": "json_object"}, **rf,
         }
 
+    call_t0_perf, call_start_mono = time.perf_counter(), time.monotonic()
     eff_wall_timeout = wall_timeout_s if wall_timeout_s is not None else max(15.0, min(90.0, float(timeout_s) * 1.5))
+    run_deadline = float(deadline_monotonic) if deadline_monotonic is not None else None
+    shared_deadline = run_deadline if run_deadline is not None else (call_start_mono + float(eff_wall_timeout))
+    phase = str(error_prefix or "structured_llm").strip().lower()
 
     async def _invoke(attempt_messages: list[dict[str, Any]], attempt: int) -> tuple[str, str, dict[str, Any]]:
+        now = time.monotonic()
+        if run_deadline is not None:
+            attempt_timeout = _wb.resolve_call_timeout(float(timeout_s), run_deadline, now=now)
+            if attempt_timeout is None:
+                raise StructuredLLMError(
+                    f"{error_prefix} LLM wall budget exhausted before attempt",
+                    error_code=_wb.BUDGET_EXHAUSTED, phase=phase, retryable=False, attempts=attempt + 1,
+                    elapsed_ms=(time.perf_counter() - call_t0_perf) * 1000.0,
+                    cause="budget_exhausted", provider=eff_provider, model=active_model,
+                )
+        else:
+            rem_shared = shared_deadline - now
+            if rem_shared <= 0.0:
+                raise StructuredLLMError(
+                    f"{error_prefix} LLM wall-time watchdog expired after {float(eff_wall_timeout):.1f}s",
+                    error_code="LLM_TIMEOUT", phase=phase, retryable=True, attempts=attempt + 1,
+                    elapsed_ms=(time.perf_counter() - call_t0_perf) * 1000.0,
+                    cause="wall_timeout", provider=eff_provider, model=active_model,
+                )
+            attempt_timeout = min(float(timeout_s), max(rem_shared, 0.05))
         try:
             raw_content, reasoning, usage, _ = await post_chat_completion_with_retry(
                 http, endpoint, headers_fn=lambda: headers,
                 payload_fn=lambda: _build_payload(attempt_messages, attempt),
                 max_retries=max(0, int(http_transient_retries)), fallback_fn=_eff_fallback,
-                error_prefix=error_prefix, provider=eff_provider, wall_timeout_s=eff_wall_timeout, model=active_model,
+                error_prefix=error_prefix, provider=eff_provider,
+                wall_timeout_s=attempt_timeout, deadline_monotonic=run_deadline, model=active_model,
             )
         except StructuredLLMError as exc:
             if not exc.phase or exc.phase == "structured_llm":
-                exc.phase = str(error_prefix or "structured_llm").strip().lower()
+                exc.phase = phase
             raise
         from .token_tracker import record_active_usage
 
@@ -501,7 +556,7 @@ async def call_structured_model[ModelT: BaseModel](model_cls: type[ModelT], **kw
 
 
 __all__ = [
-    "DEFAULT_BATCH_MAX_REPAIR_ROUNDS", "DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS", "REPAIR_SCHEDULE",
+    "BUDGET_EXHAUSTED", "DEFAULT_BATCH_MAX_REPAIR_ROUNDS", "DEFAULT_INTERACTIVE_MAX_REPAIR_ROUNDS", "REPAIR_SCHEDULE",
     "StructuredAttemptEvent", "StructuredLLMError", "StructuredLLMResult",
     "attempt_reasoning_config", "build_reasoning_payload_fields",
     "build_repair_feedback", "call_structured_json_with_repair", "call_structured_model",

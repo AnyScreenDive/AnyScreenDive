@@ -15,6 +15,7 @@ from skydive_ext.devices.protocol import DeviceFrame
 from skydive_ext.report import schema as _rs
 from skydive_ext.tools.protocol import ToolResult, validate_tool_args
 
+from . import _url_tools
 from . import credentials as _cr
 from . import replan_policy as _rp
 from . import session_helpers as _sh
@@ -89,6 +90,27 @@ class SessionStageMixin:
                 lines.append("- " + " | ".join(parts))
         if self.pending_steps:
             lines.extend(["Remaining planned steps:", *(f"- S{st.index}: {st.action}" for st in self.pending_steps[:8])])
+        if (dev := getattr(self, "device", None)) is not None:
+            if cur_u := str(getattr(dev, "current_url", "") or "").strip():
+                lines.append(f"Current URL: {cur_u}")
+            if (visited := list(getattr(self, "stage_visited_urls", ()) or ())) and len(visited) >= 2:
+                lines.append("Visited URLs: " + " -> ".join(visited[-6:]))
+            if http_errs := list(getattr(dev, "http_errors", ()) or ())[-5:]:
+                parts = [
+                    f"{e.get('status') or e.get('statusCode') or 'ERR'} {str(e.get('url') or '')[:120]}"
+                    if isinstance(e, dict) else str(e)[:120]
+                    for e in http_errs
+                ]
+                lines.append("Recent HTTP errors: " + "; ".join(parts))
+            if failed_reqs := list(getattr(dev, "failed_requests", ()) or ())[-4:]:
+                parts = [
+                    f"{str(e.get('errorText') or e.get('error') or 'failed')} {str(e.get('url') or '')[:100]}"
+                    if isinstance(e, dict) else str(e)[:120]
+                    for e in failed_reqs
+                ]
+                lines.append("Failed network requests: " + "; ".join(parts))
+            if console_errs := list(getattr(dev, "console_errors", ()) or ())[-3:]:
+                lines.append(f"Console errors ({len(console_errs)} recent): " + "; ".join(str(x)[:100] for x in console_errs))
         if extra_note.strip():
             lines.append(extra_note.strip())
         return "\n".join(lines)
@@ -234,6 +256,13 @@ class SessionStageMixin:
             if verb not in ("say", "noop", "escalate"):
                 act_lbl = " ".join(str(ev.data.get("raw") or verb).split())[:48]
                 self._record_timeline_frame(ready_cur, fp, res_vid, action=act_lbl)
+            if verb not in ("say", "noop", "escalate", "done", "pen", "marker", "label", "caption", "clear"):
+                act_log = getattr(self, "_stage_action_log", None)
+                if isinstance(act_log, list):
+                    raw_s = mask_secrets(" ".join(str(ev.data.get("raw") or verb).split())[:120])
+                    st_s = "OK" if bool(ev.data.get("ok", True)) else f"ERR({mask_secrets(str(ev.data.get('error') or 'err'))[:48]})"
+                    fb_s = mask_secrets(str(getattr(self.executor, "last_action_feedback", "") or "")[:80])
+                    act_log.append(f"{raw_s} -> {st_s}" + (f" [{fb_s}]" if fb_s else ""))
             if self.peak_monitor is not None and cur_frame is not None and verb not in ("wait", "say", "noop", "escalate", "done"):
                 self.peak_monitor.set_baseline(cur_frame)
             tk_kw: dict[str, Any] = {
@@ -383,6 +412,7 @@ class SessionStageMixin:
         self._stage_last_reflection = None
         stage_t0, stage_start_ms, video_start_ms = time.perf_counter(), _sh._now_ms(), self._video_offset_ms()
         self.executor.reset_stage_state()
+        self._stage_action_log: list[str] = []
         checkpoints: list[_rs.CheckpointEvent] = []
         steps_taken, stage_status, stage_error, replan_reason = 0, "pass", None, ""
         max_edge, quality = self.runtime.cfg.agent.watch_max_edge, self.runtime.cfg.agent.jpeg_quality
@@ -413,23 +443,31 @@ class SessionStageMixin:
                     frame_seq=pre_frame.seq, frame_path=pre_path, data={"phase": "start"},
                 ))
 
+        url_tool_target = None
+        if self.active_tk is not None and hasattr(self.active_tk, "list_tools"):
+            with contextlib.suppress(Exception):
+                url_tool_target = _url_tools.resolve_target_url_tool_spec(self.active_tk.list_tools())
+        url_tool_norm = _url_tools.normalize_tool_name(url_tool_target[0]) if url_tool_target else ""
+        url_arg_name = url_tool_target[1] if url_tool_target else "url"
         run_vlm, tool_cmd_raw, tool_summary, is_outcome_unknown = True, "", "", False
         if step.tool_call and isinstance(step.tool_call, dict) and not step.conditional:
             tname, raw_args = str(step.tool_call.get("tool") or "").strip(), dict(step.tool_call.get("args") or {})
+            is_url_nav = tname == "open_url" or (bool(url_tool_norm) and _url_tools.normalize_tool_name(tname) == url_tool_norm)
             if tname:
-                lbl_raw = str(raw_args.get("url") or "URL") if tname == "open_url" else tname
+                lbl_raw = str(raw_args.get(url_arg_name) or raw_args.get("url") or "URL") if is_url_nav else tname
                 await self._emit_progress_hook(
                     "tool_start",
                     stage=step.index,
-                    verb="open_url" if tname == "open_url" else tname,
-                    raw=f"open_url {lbl_raw}" if tname == "open_url" else tname,
+                    verb="open_url" if is_url_nav else tname,
+                    raw=f"open_url {lbl_raw}" if is_url_nav else tname,
                     summary=lbl_raw,
                 )
             targs = _enrich_tool_args(tname, raw_args, self.plan, toolkit=self.active_tk)
-            if tname == "open_url":
-                lbl = str(raw_args.get("url") or "URL")
+            if is_url_nav:
+                lbl = str(raw_args.get(url_arg_name) or raw_args.get("url") or "URL")
+                raw_url = str(targs.get(url_arg_name) or targs.get("url") or "")
                 run_vlm, tool_cmd_raw = False, f"open_url {lbl}"
-                cmd = ActionCommand(verb="open_url", args={"text": str(targs.get("url") or "")}, raw=f"open_url {targs.get('url', '')}")
+                cmd = ActionCommand(verb="open_url", args={"text": raw_url}, raw=f"open_url {raw_url}")
                 res = await self.executor.execute(cmd, pre_frame if pre_frame is not None else raw_pre)
                 steps_taken += 1
                 if not res.ok:
@@ -463,6 +501,10 @@ class SessionStageMixin:
                         stage_status = "error" if is_outcome_unknown else "fail"
                         stage_error = tool_summary = "outcome_unknown" if is_outcome_unknown else (tr.error or tr.summary)
         if not run_vlm and tool_cmd_raw:
+            self._stage_action_log.append(
+                f"{mask_secrets(tool_cmd_raw[:120])} -> {'OK' if stage_status == 'pass' else f'ERR({stage_error or stage_status})'}"
+                + (f" [{mask_secrets(tool_summary[:80])}]" if tool_summary else "")
+            )
             _sh._safe_call(
                 self.runtime, "record_tool_stage",
                 goal=f"Step {step.index}/{self.current_total_stages}: {step.action.strip() or tool_cmd_raw}",
@@ -561,6 +603,10 @@ class SessionStageMixin:
                 extra_facts["current_url"] = live_url
             if len(visited) >= 2:
                 extra_facts["visited_urls"] = " -> ".join(visited[-6:])
+            if pre_frame is not None:
+                extra_facts["has_pre_stage_baseline"] = "true"
+            if self._stage_action_log:
+                extra_facts["executed_actions"] = "\n".join(f"- {item}" for item in self._stage_action_log[-12:])[:900]
             self.active_auditor.enqueue(
                 stage_index=step.index, action=step.action, assert_spec=step.assert_spec, frame=settled,
                 context_frames=ctx_frames, frame_paths=all_paths, extra_facts=extra_facts,
@@ -569,12 +615,18 @@ class SessionStageMixin:
                 native_frame=native_frame, native_frame_path=native_path,
                 wait_for_prior=bool(getattr(step, "depends_on_prior_stage", False)),
             )
+        tl_sorted = _sh._sort_stage_timeline(list(self.stage_timeline))
+        tick_frames = _rs.select_representative_stage_frames(
+            [*(str(e["frame_path"]) for e in tl_sorted if e.get("frame_path")), *([ckpt_fp] if ckpt_fp else [])],
+            limit=4,
+        )
         outcome = _rs.StageOutcome(
             run_id=self.run_id, stage_index=step.index, stage_name=f"S{step.index}", goal=step.action,
             status=stage_status, steps=steps_taken, elapsed_ms=round((time.perf_counter() - stage_t0) * 1000.0, 1),
             video_start_ms=video_start_ms, video_end_ms=self._video_offset_ms(), error=stage_error,
             final_reflection=getattr(self, "_stage_last_reflection", None) or None,
-            checkpoints=checkpoints, meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
+            checkpoints=checkpoints, tick_frames=tick_frames,
+            meta=({"outcome_unknown": True} if is_outcome_unknown else {}),
         )
         if self.cfg.capture_failure_forensics:
             await _sh._refresh_osp_web_forensics(self.device)

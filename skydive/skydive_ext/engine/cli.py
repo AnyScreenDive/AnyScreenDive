@@ -6,11 +6,13 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import os
 import queue
 import re
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -33,6 +35,7 @@ from skydive_ext.extensions import (
 from skydive_ext.report.digest import write_run_digest
 from skydive_ext.report.html_report import write_html_report
 from skydive_ext.report.recorder import EventReporter
+from skydive_ext.report.schema import CheckpointEvent
 from skydive_ext.report.verdict import outcome_to_exit_code
 from skydive_ext.tools.protocol import AppToolkit
 from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
@@ -44,6 +47,7 @@ from .session_helpers import (
     StartupCaptureHandle,
     make_run_dir,
     resolve_recording_rel,
+    summarize_split_progress,
 )
 from .session_runner import begin_startup_capture, run_session
 from .splitter import (
@@ -149,8 +153,20 @@ def _resolve_llm_api_key(args: argparse.Namespace) -> str | None:
     return os.environ.get("ANYSCREENDIVE_LLM_API_KEY", "").strip() or None
 
 
+def _positive_int_seconds(value: str) -> int:
+    """Parse positive seconds from int/float strings, flooring to a positive integer."""
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive seconds value: {value!r}") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError(f"invalid positive seconds value: {value!r}")
+    return max(1, int(seconds))
+
+
 async def _cmd_run(args: argparse.Namespace) -> int:
     _cr.sanitize_no_proxy()
+    run_started_mono = time.monotonic()
     run_id = args.run_id or f"run_{uuid.uuid4().hex[:10]}"
     runs_dir = args.runs_dir or str(Path.cwd() / "runs")
     run_dir = make_run_dir(runs_dir, run_id)
@@ -252,6 +268,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     reason="parent_stdin_eof",
                     recording_path=rec_rel,
                     web_forensics=web_forensics,
+                    has_write_action=has_write,
                     token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
                 )
         finally:
@@ -363,6 +380,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
         if isinstance(device, OspDeviceBackend):
             device.web_toolkit = toolkit
+            device.set_app_toolkit(toolkit)
         completed_setup = {t.strip().lower() for t in (getattr(args, "completed_setup_tool", None) or ()) if t.strip()}
         is_mid_flow = bool(args.retry_stage or args.retry_of_run_id or ({"navigate", "open_url"} & completed_setup))
         eff_nav_url = "" if is_mid_flow else target_url
@@ -437,6 +455,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         default_split_dir = ext.default_split_cache_dir or DEFAULT_SPLIT_CACHE_DIR
         splitter_cache_dir = Path(cache_dir_raw) if cache_dir_raw else default_split_dir
         meta = SplitMeta(urls={"URL1": target_url} if target_url else {})
+        split_meta: dict[str, Any] | None = None
         if args.retry_stage and args.retry_of_run_id:
             from skydive_ext.report.run_loader import collect_run_state
 
@@ -467,6 +486,17 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 dialect=args.dialect,
             )
             tok_ctx = ACTIVE_TOKEN_TRACKER.set(token_tracker)
+            split_events: list[tuple[int, dict[str, Any]]] = []
+            split_t0 = time.perf_counter()
+
+            def _on_split_progress(ev_data: dict[str, Any]) -> None:
+                ts_now = int(time.time() * 1000)
+                split_events.append((ts_now, dict(ev_data)))
+                with contextlib.suppress(Exception):
+                    reporter.emit_checkpoint(CheckpointEvent(
+                        run_id=run_id, stage_index=0, label="splitter_progress", ts_ms=ts_now, data=dict(ev_data),
+                    ))
+
             try:
                 plan = await split_case_intent(
                     goal,
@@ -486,9 +516,14 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     declared_tools=[sp for specs in registry.list_all_tools().values() for sp in specs],
                     default_meta=meta,
                     on_prompt=lambda name, content: reporter.record_prompt(name, content),
+                    on_progress=_on_split_progress,
+                    wall_timeout_s=float(args.max_wall_sec),
                 )
             finally:
                 ACTIVE_TOKEN_TRACKER.reset(tok_ctx)
+            split_meta = summarize_split_progress(
+                split_events, elapsed_ms=round((time.perf_counter() - split_t0) * 1000.0, 1),
+            )
         skip_setup = frozenset(args.completed_setup_tool)
         if args.retry_stage:
             wanted = set(args.retry_stage)
@@ -520,6 +555,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             enable_audit=not args.no_audit,
             chunk_steps=not bool(getattr(args, "no_chunk_steps", False)),
             has_write_action=has_write,
+            meta=({"splitter": split_meta} if split_meta else {}),
         )
         if stop_event.is_set() or interrupted_flag.is_set():
             return 1
@@ -533,6 +569,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             stop_event=stop_event,
             startup_capture=capture_ref[0],
             token_tracker=token_tracker,
+            run_started_mono=run_started_mono,
         )
         if interrupted_flag.is_set():
             return 1
@@ -560,6 +597,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                     phase=phase,
                     elapsed_ms=float(elapsed_ms) if isinstance(elapsed_ms, int | float) else None,
                     failure_kind=fk,
+                    has_write_action=has_write,
                     token_usage=token_tracker.to_dict() if token_tracker.has_usage else None,
                 )
         raise
@@ -657,7 +695,7 @@ def _build_parser(ext: SkydiveExtensionPack | None = None) -> argparse.ArgumentP
     r.add_argument("--direct", action="store_true")
     r.add_argument("--no-audit", action="store_true")
     r.add_argument("--has-write-action", action="store_true")
-    r.add_argument("--max-wall-sec", type=int, default=120)
+    r.add_argument("--max-wall-sec", type=_positive_int_seconds, default=120)
     r.add_argument("--max-steps", type=int, default=20)
     r.add_argument("--quiet", action="store_true")
     r.add_argument("--hold-for-watchdog", action="store_true", help=argparse.SUPPRESS)

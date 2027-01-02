@@ -32,7 +32,7 @@
   }
 
   /* === Composer Halo (Ambient Idle Glow) & Card === */
-  .composer-halo { position: relative; width: 100%; }
+  .composer-halo { position: relative; width: 100%; container-type: inline-size; container-name: composer; }
   @media (prefers-reduced-motion: no-preference) and (prefers-contrast: no-preference) {
     .composer-halo::before {
       content: ""; position: absolute; inset: -14px; pointer-events: none;
@@ -47,11 +47,11 @@
     .composer-halo::before { content: none; }
   }
   .composer-card {
-    position: relative; z-index: 30; width: 100%; background: var(--surface-elevated); border: 1px solid var(--composer-edge);
+    position: relative; z-index: 30; width: 100%; background: var(--surface-elevated); border: 0.75px solid var(--composer-border);
     border-radius: var(--radius-composer, 16px); padding: 12px 12px 8px; cursor: text;
-    box-shadow: 0 2px 8px rgb(0 0 0 / 6%); contain: layout style;
+    box-shadow: var(--composer-shadow); contain: layout style;
     transition: border-color 160ms var(--ease-out), box-shadow 180ms var(--ease-out), background-color 160ms var(--ease-out), opacity 160ms var(--ease-out);
-    &:focus-within { border-color: var(--composer-focus-border); box-shadow: 0 2px 10px rgb(0 0 0 / 8%); }
+    &:focus-within { border-color: var(--composer-focus-border); box-shadow: var(--composer-focus-shadow); }
     &:has(.composer-input:focus-visible) { border-color: var(--accent-text); outline: 2px solid color-mix(in srgb, var(--accent) 17%, transparent); outline-offset: 0; }
     &.is-dragover { border-color: var(--accent); border-style: dashed; background: var(--accent-soft); }
   }
@@ -84,10 +84,25 @@
   .model-select, .composer-menu-trigger {
     appearance: none; -webkit-appearance: none; gap: 5px; padding: 0 7px; font-size: 12.5px; font-weight: 450;
   }
-  .toolbar-left { flex: 0 1 auto; }
-  .toolbar-left .composer-menu-wrap { flex-shrink: 0; }
-  .toolbar-left .model-chip { min-width: 96px; max-width: 150px; flex-shrink: 0; }
-  .thinking-select { flex-shrink: 0; margin-left: 2px; }
+  .toolbar-left { flex: 1 1 auto; min-width: 0; }
+  .toolbar-left .composer-menu-wrap { flex-shrink: 1; min-width: 0; }
+  .toolbar-left .composer-menu-wrap:has(.thinking-select) { flex-shrink: 0; }
+  .toolbar-left .model-chip { min-width: 0; max-width: 150px; flex-shrink: 1; }
+  .thinking-select { flex-shrink: 0; margin-left: 1px; }
+  @container composer (max-width: 500px) {
+    .composer-card .composer-toolbar { flex-wrap: nowrap; gap: 6px; }
+    .composer-card .toolbar-left { gap: 2px; flex-wrap: nowrap; }
+    .composer-card .toolbar-left .model-chip { max-width: 132px; padding: 0 6px; }
+    .composer-card .thinking-select { padding: 0 5px; }
+    .composer-card .skill-trigger-btn { min-width: 28px; width: 28px; padding: 0; }
+    .composer-card .skill-trigger-label { display: none; }
+    .composer-card .toolbar-right { gap: 4px; flex-wrap: nowrap; }
+    .composer-card .composer-draft-lines { display: none; }
+  }
+  @container composer (max-width: 340px) {
+    .composer-card .composer-toolbar { flex-wrap: wrap; }
+    .composer-card .toolbar-right { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+  }
   .composer-menu-wrap, .context-usage-wrap { position: relative; display: inline-flex; align-items: center; min-width: 0; }
 
   /* === Popovers: Model/Thinking Dropdowns, Slash/Mention & Context Window === */
@@ -332,11 +347,11 @@
   }
 
   @media (max-width: 520px) {
-    .composer-card .composer-toolbar { flex-wrap: wrap; gap: 6px; }
     .composer-card .toolbar-left { flex: 1 1 auto; min-width: 0; gap: 2px; }
-    .composer-card .toolbar-left .model-chip { min-width: 0; max-width: 112px; flex-shrink: 1; }
-    .composer-card .skill-trigger-btn { min-width: 0; padding: 0 7px; }
-    .composer-card .toolbar-right { gap: 4px; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+    .composer-card .toolbar-left .model-chip { min-width: 0; max-width: 120px; flex-shrink: 1; }
+    .composer-card .skill-trigger-btn { min-width: 28px; width: 28px; padding: 0; }
+    .composer-card .skill-trigger-label { display: none; }
+    .composer-card .toolbar-right { gap: 4px; justify-content: flex-end; }
   }
 
   @media (max-width: 480px) {

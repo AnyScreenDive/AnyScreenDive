@@ -208,12 +208,6 @@ export function ChatWorkbenchView({
 
   const lastMessage = state.messages[state.messages.length - 1] ?? null;
   const isTurnRunning = Boolean(state.isRunning || state.isCheckingPrompt);
-  const runHint = useMemo(() => extractChatRunHint(state, inferredDeviceKind), [state, inferredDeviceKind]);
-  useEffect(() => {
-    if (isSameChatRunHint(lastRunHintRef.current, runHint)) return;
-    lastRunHintRef.current = runHint;
-    onRunHintChangeRef.current?.(runHint);
-  }, [runHint]);
   const isThinkingActive = state.activeTurnPhase === "thinking" || (Boolean(state.isRunning) && lastMessage?.turnPhase === "thinking");
   const activeTurnStartedAtMs = state.activeTurnStartedAtMs ?? null;
   const sessionPrefix = state.activeSessionId ?? "";
@@ -234,6 +228,15 @@ export function ChatWorkbenchView({
     thinkingTimer.key === thinkingAnchorKey ||
     (thinkingTimer.key === pendingThinkingKey && thinkingAnchorKey !== pendingThinkingKey)
   );
+  const runHint = useMemo(
+    () => extractChatRunHint(state, inferredDeviceKind, thinkingMatches ? thinkingTimer.startedAtMs : null),
+    [state, inferredDeviceKind, thinkingMatches, thinkingTimer?.startedAtMs],
+  );
+  useEffect(() => {
+    if (isSameChatRunHint(lastRunHintRef.current, runHint)) return;
+    lastRunHintRef.current = runHint;
+    onRunHintChangeRef.current?.(runHint);
+  }, [runHint]);
   const liveThinkingFloorMs = isTurnRunning || isThinkingActive
     ? thinkingMatches
       ? maxOptionalMs(

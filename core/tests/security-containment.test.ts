@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import * as sqlite from "node:sqlite";
 import test from "node:test";
 import { zipSync } from "fflate";
 import { parsePluginId, SessionIdSchema } from "@anyscreendive/protocol";
@@ -147,48 +148,16 @@ test("AuthCookieManager options, sanitizeRedirectTarget, ChromeCookieImporter ho
   try {
     const profDir = path.join(root, "Default");
     await mkdir(profDir, { recursive: true });
-    await writeFile(path.join(profDir, "Cookies"), "placeholder");
-    const importer = new ChromeCookieImporter({
-      nowUnix: () => 1_700_000_000,
-      snapshotReader: async () => ({
-        ok: true,
-        dbVersion: 24,
-        rows: [
-          {
-            hostKey: "example.com",
-            name: "alive",
-            plainValue: "1",
-            encryptedValue: new Uint8Array(0),
-            path: "/",
-            expiresUtc: (1_700_000_100 + 11_644_473_600) * 1_000_000,
-            isSecure: true,
-            isHttpOnly: true,
-            hasExpires: true,
-            sameSiteRaw: 1,
-            topFrameSiteKey: "",
-            hasCrossSiteAncestor: false,
-          },
-          {
-            hostKey: "example.com",
-            name: "expired",
-            plainValue: "0",
-            encryptedValue: new Uint8Array(0),
-            path: "/",
-            expiresUtc: (1_699_999_900 + 11_644_473_600) * 1_000_000,
-            isSecure: true,
-            isHttpOnly: true,
-            hasExpires: true,
-            sameSiteRaw: 1,
-            topFrameSiteKey: "",
-            hasCrossSiteAncestor: false,
-          },
-        ],
-      }),
-    });
-    const out = await importer.extractCookies({ chromeUserDataRoot: root, profileDirectory: "Default" });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const db = new sqlite.DatabaseSync(path.join(profDir, "Cookies"));
+    db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES ('version','24'); CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, has_expires INTEGER, samesite INTEGER);");
+    const ins = db.prepare("INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?,?)");
+    ins.run("example.com", "alive", "1", Buffer.alloc(0), "/", (nowSec + 3600 + 11_644_473_600) * 1_000_000, 1, 1, 1, 1);
+    ins.run("example.com", "expired", "0", Buffer.alloc(0), "/", (nowSec - 3600 + 11_644_473_600) * 1_000_000, 1, 1, 1, 1);
+    db.close();
+    const out = await new ChromeCookieImporter().extractCookies({ chromeUserDataRoot: root, profileDirectory: "Default" });
     assert.equal(out.error, null);
-    assert.equal(out.cookies.length, 1);
-    assert.equal(out.cookies[0]?.name, "alive");
+    assert.deepEqual(out.cookies.map((c) => c.name), ["alive"]);
     assert.equal(out.skippedExpired, 1);
   } finally {
     await rm(root, { recursive: true, force: true });

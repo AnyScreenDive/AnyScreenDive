@@ -7,13 +7,6 @@ description: Operate USB and wireless ADB Android devices via deterministic tool
 
 This skill applies only to devices managed by the `usb-android` OSP v1 plugin on macOS, Linux, and Windows.
 
-## Execution Routing Rule (Golden Rule)
-
-- Default to calling `run_skydive_case` **ONCE** for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion. Set `hasWriteAction: true` when the task mutates state, and never automatically retry a write task.
-- Use direct `device_control` / `osp_*` tool calls **only** when the user explicitly forbids `run_skydive_case` or for a single-step deterministic diagnostic, setup/cleanup, or screenshot call. Even after a single setup, diagnostic, or cleanup tool (`open_app`, `open_url`, `install_app`, `adb_shell_info`, etc.), any subsequent multi-step UI interaction or visual verification **must** be delegated to `run_skydive_case` rather than looping with `device_control`.
-- For read-only verification prompts, do **not** inject `"Do not modify anything"` into `run_skydive_case` prompts when transient error screens, retry buttons, or blocking popups may need to be clicked or dismissed.
-- Never use `bash` (e.g., `ls`, `cat`, `find`, `python`) to inspect `runDirectoryPath`, `digest.txt`, `summary.json`, or screenshots on disk; all stage verdicts, observed evidence, and cross-stage ledger entries are returned in the summary and `RunCard`. If an extra frame is ever needed on a failed/inconclusive stage, use the `read` tool directly.
-
 ## Deterministic Tools
 
 Prefer the deterministic `usb-android` tools over tapping through launcher icons or typing shell commands:
@@ -21,14 +14,15 @@ Prefer the deterministic `usb-android` tools over tapping through launcher icons
 - `install_app` (`apkPath`, optional `replace`, `grantPermissions`): Install an APK on the device via `adb install`. Use before launching a freshly built app.
 - `open_app` (`packageName`, optional `activity`): Launch an installed Android app directly. Marked as a setup tool (`isSetupTool: true`).
 - `open_url` (`url`): Open an HTTP/HTTPS URL or app deep link via `android.intent.action.VIEW`. Bound to `target_url` metadata when used as a setup step.
+- `list_installed_apps` (optional `includeSystem`, `query`, `limit`): Read-only query listing installed Android package names (third-party by default; max `limit` 200). Use to discover package names before `open_app`.
 - `adb_shell_info` (`{}`): Read-only query returning model, Android release, SDK level, CPU ABI, `wm size`, `wm density`, and the foreground activity.
 
 ## Interaction Notes
 
 - Screen coordinates are normalized floats in `[0.0, 1.0]` with `(0, 0)` at the top-left of the current video frame.
-- Positive `deltaY` scrolls the page down (implemented internally as an upward finger swipe for broad compatibility with WebView and native lists).
+- Positive `deltaY` scrolls the page down (upward touch swipe). Deltas with `|delta| <= 1.0` are treated as normalized viewport fractions (clamped to `[0.15, 0.85]`); larger deltas are treated as CSS pixels.
 - Use `system_key` with `home`, `back`, `enter`, `escape`, `backspace`, or `app_switch` for hardware/navigation keys.
-- Non-ASCII text is pasted through the device clipboard automatically.
+- `clipboard` sets clipboard text and defaults to `paste: true` (pass `paste: false` to copy without pasting). Non-ASCII `text` is pasted through the device clipboard automatically.
 
 ## Setup & `scrcpy-server`
 

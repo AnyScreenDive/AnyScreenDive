@@ -13,10 +13,12 @@ import {
   applyCookiesViaCdp,
   buildPageDiagnosticsPayload,
   executeMappedCdpInput,
+  isScreenshotDimensionMatch,
   readViewportScrollOffset,
   runCdpCaptureScreenshot,
   runCdpLocateElements,
   runCdpNavigate,
+  SCREENSHOT_ROUNDING_TOLERANCE_PX,
 } from "./cdp-targets.ts";
 import { importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 import { buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
@@ -51,14 +53,14 @@ export function isCachedJpegFrameValid(
     readonly frameHeight: number;
     readonly scrollX?: number;
     readonly scrollY?: number;
+    readonly dimensionTolerancePx?: number;
   },
 ): frame is CachedJpegFrame {
   if (
     !frame ||
     frame.generation !== expected.generation ||
     frame.url !== expected.url ||
-    frame.width !== expected.frameWidth ||
-    frame.height !== expected.frameHeight
+    !isScreenshotDimensionMatch(frame, expected.frameWidth, expected.frameHeight, expected.dimensionTolerancePx ?? 0)
   ) {
     return false;
   }
@@ -144,7 +146,7 @@ export async function captureSessionJpegScreenshot(opts: {
     url: opts.currentUrl,
     frameWidth: opts.frameWidth,
     frameHeight: opts.frameHeight,
-    ...(validateScroll ? { scrollX: scroll.scrollX, scrollY: scroll.scrollY } : {}),
+    ...(validateScroll ? { scrollX: scroll.scrollX, scrollY: scroll.scrollY, dimensionTolerancePx: SCREENSHOT_ROUNDING_TOLERANCE_PX } : {}),
   };
   const isStateUnchanged = () => (opts.isCurrentSessionState ? opts.isCurrentSessionState() : true);
   const readValidCache = (): CachedJpegFrame | null => {
@@ -186,6 +188,7 @@ export async function captureSessionJpegScreenshot(opts: {
       deviceScaleFactor: opts.deviceScaleFactor,
       quality: opts.quality,
       scrollOffset: scroll,
+      exactDimensions: !validateScroll,
     });
     const frame: CachedJpegFrame = {
       buf: res.buf,
@@ -197,7 +200,8 @@ export async function captureSessionJpegScreenshot(opts: {
       scrollX: res.scrollX,
       scrollY: res.scrollY,
     };
-    if (isStateUnchanged() && frame.width === opts.frameWidth && frame.height === opts.frameHeight) {
+    const cacheTolerance = validateScroll ? SCREENSHOT_ROUNDING_TOLERANCE_PX : 0;
+    if (isStateUnchanged() && isScreenshotDimensionMatch(frame, opts.frameWidth, opts.frameHeight, cacheTolerance)) {
       opts.setCachedFrame(frame);
     }
     return buildResponse(frame, res.dataBase64);
@@ -359,6 +363,7 @@ export async function locateSessionElements(opts: {
   readonly frameWidth: number;
   readonly frameHeight: number;
   readonly text?: string;
+  readonly tag?: string;
   readonly x?: number;
   readonly y?: number;
   readonly radius?: number;

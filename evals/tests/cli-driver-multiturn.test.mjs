@@ -32,6 +32,10 @@ function main() {
       process.stdout.write('{"session":{"sessionId":"sess-truncated","messages":[{"role":"assistant"');
       return 0;
     }
+    if (sid === "sess-timeout-empty") {
+      process.stdout.write(JSON.stringify({ session: { sessionId: sid, messages: [] } }));
+      return 0;
+    }
     process.stdout.write(JSON.stringify({ session: { sessionId: sid, messages: [{ role: "assistant", tokenUsage: { input: 10, output: 5, cached: 5 }, toolCalls: [] }] } }));
     return 0;
   }
@@ -52,6 +56,7 @@ function main() {
     if (scenario === "busy_stderr") { process.stderr.write("request failed: HTTP 409 device is busy\\n"); process.stdout.write(JSON.stringify({ status: "failed", sessionId: "sess-busy2" })); return 1; }
     if (scenario === "exit3") return emit({ status: "needs_input", sessionId: "sess-3", outcome: "needs_input", pendingQuestion: { id: "q1", prompt: "Proceed with write?" }, assistantText: "waiting for consent", taskId: "cli-task-3" }, 3);
     if (scenario === "truncated") return emit({ status: "completed", sessionId: "sess-truncated", outcome: "pass", assistantText: "completed task" }, 0);
+    if (scenario === "timeout_flush") return emit({ status: "failed", sessionId: "sess-timeout-empty", outcome: "timeout", error: "Timed out waiting 240s for task." }, 1);
     return emit({ status: "completed", sessionId: "sess-0", runId: "run-0", taskId: "cli-task-0", outcome: "pass", assistantText: "completed task", nodeExtraCa: process.env.NODE_EXTRA_CA_CERTS ?? null }, 0);
   }
   console.error("unexpected args", argv);
@@ -905,4 +910,70 @@ test("evals/run.mjs exposes and accepts --retry-failed", async () => {
   const plan = JSON.parse(dry.stdout);
   assert.equal(plan.dryRun, true);
   assert.equal(plan.total, 18);
+});
+
+test("har-recorder auto-attaches child page targets and merges mutations without requestId collision", async (t) => {
+  const closedUrls = [];
+  const server = http.createServer((req, res) => {
+    if (req.url.includes("/devtools/json/list")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([{ type: "page", id: "page-1", url: "http://127.0.0.1:7780/admin/catalog/product/", webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/page/page-1` }]));
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  const sockets = [];
+  server.on("upgrade", (req, socket) => {
+    sockets.push(socket);
+    const accept = crypto.createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.on("close", () => closedUrls.push(req.url));
+    socket.on("error", () => {});
+    attachWsClient(socket, (text) => {
+      const msg = JSON.parse(text);
+      if (msg.method === "Network.enable") {
+        socket.write(wsFrame(0x1, JSON.stringify({ id: msg.id, result: {} })));
+        if (req.url.endsWith("/page-1")) {
+          socket.write(wsFrame(0x1, JSON.stringify({ method: "Network.requestWillBeSent", params: { requestId: "r1", type: "Document", request: { url: "http://127.0.0.1:7780/admin/catalog/product/", method: "GET", headers: {} } } })));
+          socket.write(wsFrame(0x1, JSON.stringify({ method: "Network.responseReceived", params: { requestId: "r1", type: "Document", response: { url: "http://127.0.0.1:7780/admin/catalog/product/", status: 200, statusText: "OK", headers: {} } } })));
+        } else if (req.url.endsWith("/page-2")) {
+          socket.write(wsFrame(0x1, JSON.stringify({ method: "Network.requestWillBeSent", params: { requestId: "r1", type: "XHR", request: { url: "http://127.0.0.1:7780/admin/catalog/product/save/", method: "POST", headers: { "Content-Type": "application/json" }, postData: '{"qty":5}' } } })));
+          socket.write(wsFrame(0x1, JSON.stringify({ method: "Network.responseReceived", params: { requestId: "r1", type: "XHR", response: { url: "http://127.0.0.1:7780/admin/catalog/product/save/", status: 302, statusText: "Found", headers: {} } } })));
+        }
+      } else if (msg.method === "Target.setDiscoverTargets") {
+        socket.write(wsFrame(0x1, JSON.stringify({ id: msg.id, result: {} })));
+        socket.write(wsFrame(0x1, JSON.stringify({ method: "Target.targetCreated", params: { targetInfo: { targetId: "page-1", type: "page", url: "http://127.0.0.1:7780/admin/catalog/product/" } } })));
+        socket.write(wsFrame(0x1, JSON.stringify({ method: "Target.targetCreated", params: { targetInfo: { targetId: "page-2", type: "page", url: "http://127.0.0.1:7780/admin/catalog/product/edit/id/99/" } } })));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => { for (const s of sockets) s.destroy(); server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
+
+  const recorder = await startHarRecording({ coreUrl: `http://127.0.0.1:${server.address().port}`, token: "tok", target: TARGET });
+  await waitFor(() => recorder.getCapturedRequests().length === 2);
+  const har = await recorder.stopAndBuildHar();
+  assert.equal(har.log.entries.length, 2);
+  const childPost = har.log.entries.find((e) => e.request.method === "POST");
+  assert.ok(childPost && childPost.request.url.endsWith("/catalog/product/save/") && childPost.request.postData.text === '{"qty":5}');
+  await waitFor(() => closedUrls.some((u) => u.endsWith("/page-1")) && closedUrls.some((u) => u.endsWith("/page-2")));
+});
+
+test("runCliTask settles late-flushed ui.json on timeout instead of keeping empty cli session", async (t) => {
+  const { cliEntry, dir } = await makeFakeCli(t);
+  const dataDir = path.join(dir, "data");
+  const piDir = path.join(dataDir, "pi-sessions");
+  await fsp.mkdir(piDir, { recursive: true });
+  const writeTimer = setTimeout(() => {
+    void fsp.writeFile(path.join(piDir, "sess-timeout-empty.ui.json"), JSON.stringify({
+      sessionId: "sess-timeout-empty",
+      messages: [{ role: "assistant", tokenUsage: { input: 120, output: 30, cached: 40 }, toolCalls: [{ id: "tc-1", toolName: "osp_chrome_cdp_navigate", status: "done" }] }],
+    }));
+  }, 120);
+  t.after(() => clearTimeout(writeTimer));
+  const res = await runCliTask({ id: "t-to", prompt: "SCENARIO:timeout_flush" }, { target: TARGET, cliEntry, dataDir });
+  assert.equal(res.timedOut, true);
+  assert.equal(res.sessionSource, "ui-json-fallback");
+  assert.equal(res.sessionJson.messages[0].toolCalls.length, 1);
+  assert.equal(res.sessionJson.messages[0].tokenUsage.input, 120);
 });

@@ -55,6 +55,8 @@ export interface PluginManifestDTO {
 }
 
 export interface CapabilitiesDTO {
+  readonly coreVersion?: string;
+  readonly coreBuild?: string;
   readonly version?: string;
   readonly channel?: "stable" | "dev" | string;
   readonly plugins?: readonly PluginManifestDTO[];
@@ -292,6 +294,7 @@ export interface ChatSessionSummaryDTO {
   readonly updatedAt?: string;
   readonly messageCount?: number;
   readonly status?: "running" | "needs_input" | "idle" | string;
+  readonly isRunning?: boolean;
   readonly lastOutcome?: "pass" | "fail" | "inconclusive" | null;
   readonly lastRunOutcome?: "pass" | "fail" | "inconclusive" | null;
 }

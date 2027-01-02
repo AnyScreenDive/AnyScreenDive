@@ -5,6 +5,7 @@ export type InputModifier = "ctrl" | "alt" | "shift" | "meta";
 export type MappedCdpCommand =
   | { readonly kind: "cdp"; readonly method: string; readonly params: Record<string, unknown> }
   | { readonly kind: "history_back" }
+  | { readonly kind: "history_forward" }
   | { readonly kind: "clipboard"; readonly text: string; readonly paste: boolean }
   | { readonly kind: "resize"; readonly width: number; readonly height: number }
   | { readonly kind: "wait"; readonly durationMs: number }
@@ -278,6 +279,11 @@ function keyDownUpParams(
   };
 }
 
+function pointerModifiers(event: Extract<DeviceInputEvent, { type: "pointer" }>): number {
+  const raw = (event as { readonly modifiers?: readonly InputModifier[] }).modifiers;
+  return Array.isArray(raw) ? modifiersBitmask(raw) : 0;
+}
+
 /** Maps an OSP v1 `DeviceInputEvent` to ordered CDP commands. */
 export function mapDeviceInputToCdp(
   event: DeviceInputEvent,
@@ -289,8 +295,9 @@ export function mapDeviceInputToCdp(
   switch (event.type) {
     case "pointer": {
       const { x, y } = mapNormalizedToCssPoint(event.x, event.y, w, h);
+      const modifiers = pointerModifiers(event);
       if (event.action === "move" || event.action === "hover") {
-        return [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, button: "none", modifiers: 0 } }];
+        return [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x, y, button: "none", modifiers } }];
       }
       const button = event.button ?? "left";
       const buttons = event.action === "down" ? (button === "right" ? 2 : button === "middle" ? 4 : 1) : 0;
@@ -305,7 +312,7 @@ export function mapDeviceInputToCdp(
             button,
             buttons,
             clickCount: 1,
-            modifiers: 0,
+            modifiers,
           },
         },
       ];
@@ -343,8 +350,10 @@ export function mapDeviceInputToCdp(
       ];
     }
     case "system_key": {
-      if (event.key === "back") return [{ kind: "history_back" }];
-      if (event.key === "app_switch") return [{ kind: "noop" }];
+      const sysKey = String(event.key ?? "").trim().toLowerCase();
+      if (sysKey === "back") return [{ kind: "history_back" }];
+      if (sysKey === "forward") return [{ kind: "history_forward" }];
+      if (sysKey === "app_switch") return [{ kind: "noop" }];
       const key = normalizeKeyName(event.key);
       if (!isKnownKeyName(key)) return [{ kind: "noop" }];
       return mapDeviceInputToCdp({ type: "key", key, action: "press" }, w, h);

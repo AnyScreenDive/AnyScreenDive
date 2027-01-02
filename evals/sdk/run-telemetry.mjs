@@ -4,9 +4,12 @@
  */
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { sanitizeModelName } from "./pricing.mjs";
 
 const NON_DEVICE_VERBS = new Set(["wait", "wait_for", "sleep", "delay", "reflect", "say", "noop", "escalate", "done"]);
 const NAVIGATION_ACTIONS = new Set(["navigate", "reload", "open_url", "goto", "refresh"]);
+const CLICK_LIKE_VERBS = new Set(["click", "press", "double_click", "long_press", "right_click", "tap"]);
+const FALLBACK_SKYDIVE_OUTPUT_RATIO = 0.1;
 
 export function toNum(value) {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -57,6 +60,51 @@ export function effectiveUsageTokens(usage) {
   return sum > 0 ? sum : usage.total;
 }
 
+/**
+ * Parses raw OpenAI/Anthropic/ASD token usage into uncached input, cache reads, and output.
+ * `prompt_tokens`-style fields include cached tokens and are converted to uncached input.
+ */
+export function parseUsageBreakdown(raw) {
+  const obj = asRecord(raw);
+  if (!obj) {
+    return { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, hasInput: false, hasOutput: false, hasCache: false, totalTokens: 0 };
+  }
+  const promptDetails = asRecord(obj.prompt_tokens_details) ?? {};
+  const inputDetails = asRecord(obj.input_tokens_details) ?? {};
+  const cachedRaw =
+    obj.cached ??
+    obj.cacheRead ??
+    obj.cache_read ??
+    obj.cache_read_input_tokens ??
+    obj.cached_tokens ??
+    promptDetails.cached_tokens ??
+    inputDetails.cached_tokens;
+  const cacheReadTokens = Math.max(0, toNum(cachedRaw) ?? 0);
+  const explicitInput = toNum(obj.input ?? obj.inputTokens ?? obj.input_tokens);
+  const promptTokens = toNum(obj.prompt_tokens);
+  const outputRaw = toNum(obj.output ?? obj.outputTokens ?? obj.output_tokens ?? obj.completion_tokens);
+  const totalTokens = Math.max(0, toNum(obj.total ?? obj.totalTokens ?? obj.total_tokens) ?? 0);
+  let inputTokens = 0;
+  let hasInput = false;
+  if (explicitInput !== null) {
+    inputTokens = Math.max(0, explicitInput);
+    hasInput = true;
+  } else if (promptTokens !== null) {
+    inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+    hasInput = true;
+  }
+  const hasOutput = outputRaw !== null;
+  return {
+    inputTokens,
+    cacheReadTokens,
+    outputTokens: Math.max(0, outputRaw ?? 0),
+    hasInput,
+    hasOutput,
+    hasCache: cachedRaw !== undefined && cachedRaw !== null && String(cachedRaw).trim() !== "",
+    totalTokens,
+  };
+}
+
 async function statSafe(filePath) {
   try {
     return await fsp.stat(filePath);
@@ -75,6 +123,74 @@ function isDelayedTick(event) {
   return explicitDelay !== null && explicitDelay > 0;
 }
 
+function flagTrue(value) {
+  return value === true || value === "true";
+}
+
+function actionVerbOf(event) {
+  const meta = asRecord(event.meta) ?? {};
+  const actionArgs = asRecord(event.action_args ?? event.actionArgs) ?? {};
+  const direct = String(event.action_verb ?? event.actionVerb ?? actionArgs.verb ?? meta.action ?? "").trim().toLowerCase();
+  if (direct) return direct;
+  const raw = String(event.action_raw ?? event.actionRaw ?? "").trim().toLowerCase();
+  return raw ? raw.split(/\s+/)[0] : "";
+}
+
+function actionNameOf(event) {
+  const meta = asRecord(event.meta) ?? {};
+  const actionArgs = asRecord(event.action_args ?? event.actionArgs) ?? {};
+  return String(
+    actionArgs.name ?? actionArgs.tool ?? actionArgs.tool_name ?? actionArgs.action ?? meta.action ?? meta.tool ?? meta.tool_name ?? "",
+  ).trim().toLowerCase();
+}
+
+function firstUrl(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function extractUrlState(event) {
+  const ev = asRecord(event) ?? {};
+  const meta = asRecord(ev.meta) ?? {};
+  const data = asRecord(ev.data) ?? {};
+  const before = firstUrl(
+    ev.before_url, ev.beforeUrl, ev.from_url, ev.fromUrl, ev.url_before, ev.urlBefore,
+    meta.before_url, meta.beforeUrl, meta.from_url, meta.url_before, data.before_url, data.beforeUrl,
+  );
+  const after = firstUrl(
+    ev.after_url, ev.afterUrl, ev.to_url, ev.toUrl, ev.url_after, ev.urlAfter,
+    meta.after_url, meta.afterUrl, meta.to_url, meta.url_after, data.after_url, data.afterUrl,
+  );
+  const current = firstUrl(
+    ev.url, ev.page_url, ev.pageUrl, ev.current_url, ev.currentUrl,
+    meta.url, meta.page_url, meta.pageUrl, meta.current_url, meta.currentUrl,
+    data.url, data.page_url, data.current_url,
+  );
+  const visitedRaw = ev.visited_urls ?? ev.visitedUrls ?? meta.visited_urls ?? meta.visitedUrls ?? data.visited_urls ?? data.visitedUrls;
+  const visited = Array.isArray(visitedRaw)
+    ? visitedRaw.filter((url) => typeof url === "string" && url.trim()).map((url) => url.trim())
+    : [];
+  const navMeta = [
+    meta.navigation, meta.navigated, meta.is_navigation, meta.isNavigation,
+    meta.navigation_commit, meta.navigationCommit, meta.page_navigation,
+    meta.url_changed, meta.urlChanged, meta.committed_navigation, meta.nav_commit,
+    ev.navigation, ev.navigated, ev.navigation_commit, ev.navigationCommit,
+    ev.url_changed, ev.urlChanged, data.navigated, data.url_changed,
+  ].some(flagTrue);
+  return { before, after, current, visited, navMeta };
+}
+
+function urlFromState(state) {
+  if (!state) return null;
+  if (state.after) return state.after;
+  if (state.current) return state.current;
+  if (state.visited.length) return state.visited[state.visited.length - 1];
+  if (state.before) return state.before;
+  return null;
+}
+
 function isNavigationTick(event) {
   const meta = asRecord(event.meta) ?? {};
   const actionArgs = asRecord(event.action_args ?? event.actionArgs) ?? {};
@@ -86,7 +202,187 @@ function isNavigationTick(event) {
   if (NAVIGATION_ACTIONS.has(verb)) return true;
   const raw = String(event.action_raw ?? event.actionRaw ?? "").toLowerCase();
   if (/\b(?:navigate|reload|open_url|goto|refresh)\b/.test(raw)) return true;
-  return meta.reload === true || meta.is_navigation === true || meta.isNavigation === true;
+  if (meta.reload === true || meta.is_navigation === true || meta.isNavigation === true) return true;
+  return extractUrlState(event).navMeta;
+}
+
+function extractStageUrlTransitions(events, summary) {
+  const observed = new Map();
+  const record = (stageIndex, state) => {
+    if (stageIndex === null || !Number.isFinite(stageIndex)) return;
+    const entry = observed.get(stageIndex) ?? { urls: [], settledUrl: null };
+    const urls = [];
+    if (state.visited.length) urls.push(...state.visited);
+    else if (state.before && state.after) urls.push(state.before, state.after);
+    else {
+      const url = urlFromState(state);
+      if (url) urls.push(url);
+    }
+    for (const url of urls) {
+      if (url && entry.urls[entry.urls.length - 1] !== url) entry.urls.push(url);
+    }
+    const settled = state.after ?? state.current ?? (state.visited.length ? state.visited[state.visited.length - 1] : null);
+    if (settled) entry.settledUrl = settled;
+    observed.set(stageIndex, entry);
+  };
+  for (const event of events) {
+    const ev = asRecord(event);
+    if (!ev) continue;
+    const type = String(ev.event_type ?? ev.type ?? "");
+    const state = extractUrlState(ev);
+    if (type !== "checkpoint" && !state.visited.length && !state.current && !state.after && !state.before) continue;
+    record(toNum(ev.stage_index ?? ev.stageIndex), state);
+  }
+  const stages = Array.isArray(asRecord(summary)?.stages) ? summary.stages : [];
+  for (const stage of stages) {
+    const rec = asRecord(stage);
+    if (!rec) continue;
+    const stageIndex = toNum(rec.stage_index ?? rec.stageIndex ?? rec.index);
+    if (observed.has(stageIndex) && observed.get(stageIndex).urls.length > 0) continue;
+    for (const cp of Array.isArray(rec.checkpoints) ? rec.checkpoints : []) {
+      const cpRec = asRecord(cp);
+      if (!cpRec) continue;
+      const state = extractUrlState(cpRec);
+      if (state.visited.length || state.current || state.after || state.before) record(stageIndex, state);
+    }
+  }
+  const result = new Map();
+  let previousSettled = null;
+  for (const [stageIndex, entry] of [...observed.entries()].sort((a, b) => a[0] - b[0])) {
+    const distinct = entry.urls.filter((url, index) => index === 0 || url !== entry.urls[index - 1]);
+    let changed = distinct.length > 1;
+    if (!changed && previousSettled && entry.settledUrl && previousSettled !== entry.settledUrl) changed = true;
+    result.set(stageIndex, {
+      changed,
+      transitions: Math.max(0, distinct.length - 1),
+      urls: distinct,
+      settledUrl: entry.settledUrl,
+    });
+    if (entry.settledUrl) previousSettled = entry.settledUrl;
+    else if (distinct.length) previousSettled = distinct[distinct.length - 1];
+  }
+  return result;
+}
+
+/**
+ * Classifies ticks that trigger page navigation. Besides explicit navigation verbs,
+ * click/press ticks are navigation when adjacent tick/event URL fields change or when
+ * event metadata marks a navigation commit. Legacy runs without per-tick URLs fall back
+ * to stage-level `visited_urls` transitions (last N click candidates in that stage).
+ */
+function classifyNavigationTicks(tickEvents, events, summary) {
+  const tickSet = new Set(tickEvents);
+  const stageTransitions = extractStageUrlTransitions(events, summary);
+  const eventStates = events.map((event) => ({ event, state: extractUrlState(event) }));
+  const tickInfos = [];
+  let lastUrl = null;
+  for (let i = 0; i < eventStates.length; i += 1) {
+    const { event, state } = eventStates[i];
+    if (!tickSet.has(event)) {
+      const observed = urlFromState(state);
+      if (observed) lastUrl = observed;
+      continue;
+    }
+    const stageIndex = toNum(event.stage_index ?? event.stageIndex);
+    const before = state.before ?? lastUrl;
+    let after = state.after ?? state.current ?? (state.visited.length ? state.visited[state.visited.length - 1] : null);
+    let lookaheadUsed = false;
+    if (!after) {
+      for (let j = i + 1; j < eventStates.length; j += 1) {
+        const next = eventStates[j];
+        if (tickSet.has(next.event)) break;
+        const nextType = String(next.event.event_type ?? next.event.type ?? "");
+        if (nextType !== "action_effect" && nextType !== "action_result") break;
+        const nextStage = toNum(next.event.stage_index ?? next.event.stageIndex);
+        if (stageIndex !== null && nextStage !== null && nextStage !== stageIndex) break;
+        const candidate = urlFromState(next.state);
+        if (candidate) {
+          after = candidate;
+          lookaheadUsed = true;
+          break;
+        }
+      }
+    }
+    const explicitUrl = Boolean(state.before || state.after || state.current || state.visited.length || state.navMeta || lookaheadUsed);
+    const verb = actionVerbOf(event);
+    const clickLike = CLICK_LIKE_VERBS.has(verb) || CLICK_LIKE_VERBS.has(actionNameOf(event));
+    const observedOwn = urlFromState(state);
+    if (observedOwn) lastUrl = observedOwn;
+    tickInfos.push({
+      tick: event,
+      stageIndex,
+      clickLike,
+      urlChanged: Boolean(before && after && before !== after),
+      navMeta: state.navMeta,
+      explicitUrl,
+    });
+  }
+  const explicitByStage = new Set();
+  const candidatesByStage = new Map();
+  for (const info of tickInfos) {
+    if (info.stageIndex === null) continue;
+    if (info.explicitUrl) explicitByStage.add(info.stageIndex);
+    if (!info.clickLike) continue;
+    const list = candidatesByStage.get(info.stageIndex) ?? [];
+    list.push(info);
+    candidatesByStage.set(info.stageIndex, list);
+  }
+  const fallbackNav = new Set();
+  for (const [stageIndex, candidates] of candidatesByStage.entries()) {
+    if (explicitByStage.has(stageIndex)) continue;
+    const stageInfo = stageTransitions.get(stageIndex);
+    if (!stageInfo?.changed || candidates.length === 0) continue;
+    const count = Math.min(candidates.length, Math.max(1, stageInfo.transitions || 1));
+    for (const candidate of candidates.slice(candidates.length - count)) fallbackNav.add(candidate.tick);
+  }
+  const navTicks = new Set();
+  for (const info of tickInfos) {
+    if (info.navMeta) navTicks.add(info.tick);
+    else if (info.clickLike && (info.urlChanged || fallbackNav.has(info.tick))) navTicks.add(info.tick);
+  }
+  return navTicks;
+}
+
+function extractRunModel(summary, events) {
+  const summaryRec = asRecord(summary) ?? {};
+  const summaryMeta = asRecord(summaryRec.meta) ?? {};
+  const candidates = [summaryRec.model, summaryMeta.model, summaryMeta.audit_model];
+  for (const event of events) {
+    const ev = asRecord(event) ?? {};
+    const meta = asRecord(ev.meta) ?? {};
+    const usage = asRecord(meta.usage) ?? {};
+    const audit = asRecord(ev.audit) ?? {};
+    const auditMeta = asRecord(audit.meta) ?? {};
+    candidates.push(ev.model, meta.model, meta.audit_model, usage.model, auditMeta.audit_model, asRecord(auditMeta.usage)?.model);
+  }
+  for (const candidate of candidates) {
+    const clean = sanitizeModelName(candidate);
+    if (clean) return clean;
+  }
+  return null;
+}
+
+export function isBudgetRefusedSkydiveCall(toolCall, { details, outputPreview, error } = {}) {
+  const tc = asRecord(toolCall) ?? {};
+  const name = String(tc.toolName ?? tc.name ?? "").trim();
+  if (name !== "run_skydive_case") return false;
+  if (asRecord(tc.runCard) || (typeof tc.runId === "string" && tc.runId.trim())) return false;
+  const det = asRecord(details ?? tc.details);
+  if (det && (asRecord(det.runCard) || (typeof det.runId === "string" && det.runId.trim()))) return false;
+  if (det?.errorCode === "INSUFFICIENT_TASK_BUDGET") return true;
+  if (tc.errorCode === "INSUFFICIENT_TASK_BUDGET") return true;
+  for (const raw of [outputPreview, tc.outputPreview, error, tc.error]) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") || !trimmed.includes("INSUFFICIENT_TASK_BUDGET")) continue;
+    try {
+      const parsed = asRecord(JSON.parse(trimmed));
+      if (parsed?.errorCode === "INSUFFICIENT_TASK_BUDGET" && !parsed.runId && !parsed.runCard) return true;
+    } catch {
+      // Ignore non-JSON preview text.
+    }
+  }
+  return false;
 }
 
 export function isInterruptedSummary(summary) {
@@ -449,6 +745,7 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
     recording = await inspectRecording(runDir);
   }
   const tickEvents = events.filter((event) => event.event_type === "tick" || event.type === "tick");
+  const navTicks = classifyNavigationTicks(tickEvents, events, summary);
   const tickDurationsMs = [];
   const nonDelayedStepLatenciesMs = [];
   const navigationStepLatenciesMs = [];
@@ -458,7 +755,7 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
     if (elapsed !== null && elapsed > 0) {
       tickDurationsMs.push(elapsed);
       if (!isDelayedTick(tick)) {
-        if (isNavigationTick(tick)) navigationStepLatenciesMs.push(elapsed);
+        if (navTicks.has(tick) || isNavigationTick(tick)) navigationStepLatenciesMs.push(elapsed);
         else nonDelayedStepLatenciesMs.push(elapsed);
       }
     }
@@ -472,6 +769,10 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
   const passedStages = toNum(summary?.passed_stages ?? summary?.passedStages) ?? 0;
   const totalStages = toNum(summary?.total_stages ?? summary?.totalStages) ?? 0;
   let skydiveTokens = 0;
+  let skydiveInputTokens = 0;
+  let skydiveCacheReadTokens = 0;
+  let skydiveOutputTokens = 0;
+  let skydiveTokenUsageEstimated = false;
   const summaryUsage =
     asRecord(summary?.meta)?.token_usage ??
     asRecord(summary?.meta)?.tokenUsage ??
@@ -479,14 +780,69 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
     summary?.tokenUsage ??
     summary?.usage ??
     asRecord(summary?.meta)?.usage;
-  if (summaryUsage) skydiveTokens += effectiveUsageTokens(parseUsage(summaryUsage));
+  const summaryBreakdown = summaryUsage ? parseUsageBreakdown(summaryUsage) : null;
+  const summaryEffective = summaryUsage ? effectiveUsageTokens(parseUsage(summaryUsage)) : 0;
+  const hasSummaryBreakdown = Boolean(
+    summaryUsage &&
+      (summaryBreakdown.hasInput ||
+        summaryBreakdown.hasOutput ||
+        summaryBreakdown.totalTokens > 0 ||
+        summaryEffective > 0),
+  );
+  if (hasSummaryBreakdown) {
+    let input = summaryBreakdown.hasInput ? summaryBreakdown.inputTokens : 0;
+    let output = summaryBreakdown.hasOutput ? summaryBreakdown.outputTokens : 0;
+    let estimated = false;
+    const totalEffective = summaryEffective > 0 ? summaryEffective : summaryBreakdown.totalTokens;
+    if (!summaryBreakdown.hasInput || !summaryBreakdown.hasOutput) {
+      if (summaryBreakdown.hasInput) output = Math.max(0, totalEffective - input);
+      else if (summaryBreakdown.hasOutput) input = Math.max(0, totalEffective - output);
+      else {
+        output = Math.round(totalEffective * FALLBACK_SKYDIVE_OUTPUT_RATIO);
+        input = Math.max(0, totalEffective - output);
+      }
+      estimated = totalEffective > 0;
+    }
+    skydiveInputTokens = input;
+    skydiveCacheReadTokens = summaryBreakdown.cacheReadTokens;
+    skydiveOutputTokens = output;
+    skydiveTokens = input + output > 0 ? input + output : totalEffective;
+    skydiveTokenUsageEstimated = estimated;
+  }
   if (!skydiveTokens) {
-    for (const tick of tickEvents) {
-      const meta = asRecord(tick.meta) ?? {};
-      const usage = asRecord(meta.usage) ?? asRecord(meta.token_usage) ?? asRecord(tick.usage);
-      if (usage) skydiveTokens += effectiveUsageTokens(parseUsage(usage));
+    let input = 0;
+    let cache = 0;
+    let output = 0;
+    let found = false;
+    for (const event of events) {
+      const ev = asRecord(event);
+      if (!ev) continue;
+      const type = String(ev.event_type ?? ev.type ?? "");
+      const meta = asRecord(ev.meta) ?? {};
+      let usage = null;
+      if (type === "tick") usage = asRecord(meta.usage) ?? asRecord(meta.token_usage) ?? asRecord(ev.usage);
+      else if (type === "audit_result") {
+        usage = asRecord(asRecord(meta.usage)?.usage) ?? asRecord(meta.usage) ?? asRecord(ev.usage);
+      } else if (type === "reflection" || type === "reflection_result") {
+        usage = asRecord(meta.usage) ?? asRecord(ev.usage);
+      }
+      if (!usage) continue;
+      const breakdown = parseUsageBreakdown(usage);
+      if (!breakdown.hasInput && !breakdown.hasOutput) continue;
+      input += breakdown.inputTokens;
+      cache += breakdown.cacheReadTokens;
+      output += breakdown.outputTokens;
+      found = true;
+    }
+    if (found) {
+      skydiveInputTokens = input;
+      skydiveCacheReadTokens = cache;
+      skydiveOutputTokens = output;
+      skydiveTokens = input + output;
+      skydiveTokenUsageEstimated = true;
     }
   }
+  const model = extractRunModel(summary, events);
   const validFrameCount = await countValidFrames(runDir, framePaths, events);
   const interrupted = isInterruptedSummary(summary);
   return {
@@ -494,6 +850,7 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
     runDir,
     summary,
     events,
+    model,
     interrupted,
     tickDurationsMs,
     nonDelayedStepLatenciesMs,
@@ -502,6 +859,10 @@ export async function inspectSingleRun({ dataDir, runId, runDirHints, execResult
     passedStages,
     totalStages,
     skydiveTokens,
+    skydiveInputTokens,
+    skydiveCacheReadTokens,
+    skydiveOutputTokens,
+    skydiveTokenUsageEstimated,
     validFrameCount,
     hasValidFrames: validFrameCount > 0,
     hasSummaryJson,

@@ -5,7 +5,6 @@ import {
   DeviceInputRequestSchema,
   DeviceLeaseRequestSchema,
   OSP_FEATURES,
-  OSP_TIMEOUTS_MS,
   ToolCallRequestSchema,
   toIsoTimestampUtc,
   type DeviceInputEvent,
@@ -234,10 +233,6 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
       const wantsNdjson = (c.req.header("accept") ?? "").toLowerCase().includes("application/x-ndjson");
       if (wantsNdjson) {
         const encoder = new TextEncoder();
-        const timeoutMs = Math.min(
-          OSP_TIMEOUTS_MS.TOOL_MAX,
-          Math.max(1, Math.trunc(spec?.timeoutMs ?? OSP_TIMEOUTS_MS.TOOL_DEFAULT)),
-        );
         const stream = new ReadableStream({
           async start(controller) {
             const writeLine = (obj: Record<string, unknown>) => {
@@ -248,9 +243,14 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
               }
             };
             try {
-              const result = await plugin.callTool(deviceId, toolkitId, toolName, req, {
+              const result = await deps.toolDispatcher.dispatch({
+                port: plugin,
+                deviceId,
+                toolkitId,
+                toolName,
+                req,
+                spec,
                 signal: c.req.raw.signal,
-                timeoutMs,
                 onProgress: (ev) => writeLine({ type: "progress", ...ev }),
               });
               writeLine(result as unknown as Record<string, unknown>);

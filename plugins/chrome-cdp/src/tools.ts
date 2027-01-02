@@ -76,8 +76,9 @@ const HttpCountArgs = z.object({
 });
 
 const LocateArgs = z.object({
-  text: z.string().optional(),
-  query: z.string().optional(),
+  text: z.string().optional().describe("Visible text, label, or attribute value to match (not a CSS selector)."),
+  query: z.string().optional().describe("Alias for text: matches visible text, labels, aria-label/title/placeholder, or input value (not a CSS selector)."),
+  tag: z.string().trim().min(1).optional().describe("Optional HTML tag filter, e.g. 'select', 'input', or 'button'."),
   x: z.number().finite().optional(),
   y: z.number().finite().optional(),
   radius: z.number().finite().positive().default(200),
@@ -94,6 +95,7 @@ const GetPageTextArgs = z.object({
   selector: z.string().trim().min(1).optional(),
   offset: z.number().int().min(0).default(0),
   maxChars: z.number().int().min(1).max(MAX_PAGE_TEXT_CHARS).default(DEFAULT_PAGE_TEXT_MAX_CHARS),
+  includeControls: z.boolean().optional().describe("Include compact bounded form-control facts (defaults to true only when offset is 0; pass true to include on later pages or false to omit)."),
 });
 
 const SetCookiesArgs = z.object({
@@ -136,7 +138,7 @@ export interface ChromeToolDefinition {
 export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   {
     name: "navigate",
-    description: "Navigate the active browser tab to a URL (reload=true forces reload).",
+    description: "Navigate the active browser tab to a URL. When reload=true, always reloads the current page via Page.reload (url is optional and ignored for navigation).",
     params: toJsonSchema(NavigateArgs),
     timeoutMs: 30_000,
     readOnly: false,
@@ -184,7 +186,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   })),
   {
     name: "locate_elements",
-    description: "Locate visible DOM elements by visible text or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace; includes standard HTML/ARIA checked, selected, and value state (password/hidden values excluded) when applicable.",
+    description: "Locate visible DOM elements by visible text/label/attribute value (text/query; not CSS selectors), optional HTML tag filter (tag, e.g. 'select', 'input', 'button'), or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace. Returns CSS pixels (cx, cy), normalized viewport coordinates (nx, ny in 0..1) for pointer events, frame pixels (fx, fy), and standard HTML/ARIA checked, selected, selectedText, value, and bounded select options/optionsTruncated (password/hidden values excluded).",
     params: toJsonSchema(LocateArgs),
     timeoutMs: 10_000,
     readOnly: true,
@@ -193,7 +195,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "get_page_text",
-    description: "Return a bounded read-only text snapshot slice of the current page body or a CSS selector subtree (offset/maxChars pagination, max 16000 chars), plus objective standard form-control state facts (value/checked/selected; password/hidden values excluded) when controls are present.",
+    description: "Return a bounded read-only text snapshot slice of the current page body or a CSS selector subtree (offset/maxChars pagination, max 16000 chars), plus compact bounded standard form-control state facts (value/checked/selected/selectedText, bounded select options, password/hidden values excluded) on offset 0 by default (override via includeControls); labeled/non-toggle controls are prioritized ahead of repetitive unlabeled toggles and stay within an independent controls share of maxChars.",
     params: toJsonSchema(GetPageTextArgs),
     timeoutMs: 10_000,
     readOnly: true,
@@ -202,7 +204,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "page_diagnostics",
-    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors/warnings, and mock hit summary.",
+    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors/warnings, recent auto-handled JS dialogs, and mock hit summary.",
     params: toJsonSchema(z.object({ sinceMs: z.number().finite().nonnegative().optional() })),
     timeoutMs: 10_000,
     readOnly: true,
@@ -294,7 +296,7 @@ export function getChromeToolkitManifest() {
 const STATEFUL_TOOLS = new Set([
   "navigate",
   "switch_tab",
-  "new_tab", "close_tab", "back", "forward", "resize_viewport", "reconnect",
+  "new_tab", "close_tab", "back", "history_back", "forward", "history_forward", "resize_viewport", "reconnect",
   "set_http_mock",
   "clear_http_mock",
   "clear_network_log",
@@ -330,12 +332,15 @@ export async function executeChromeTool(
   try {
     switch (toolName) {
       case "navigate": {
-        const parsed = NavigateArgs.safeParse(rawArgs);
+        const args = { ...rawArgs };
+        if (typeof args.url === "string" && args.url.trim() === "") delete args.url;
+        const parsed = NavigateArgs.safeParse(args);
         if (!parsed.success || (!parsed.data.url && !parsed.data.reload)) {
           return { ok: false, summary: "navigate requires url or reload=true", error: "INVALID_ARGS", fatal: false };
         }
-        const requestedUrl = parsed.data.url ?? session.url;
-        const res = await session.navigate(parsed.data.url ?? "", parsed.data.reload, signal);
+        const reload = parsed.data.reload;
+        const requestedUrl = reload ? session.url : (parsed.data.url ?? session.url);
+        const res = await session.navigate(parsed.data.url ?? "", reload, signal);
         if (!res.committed) {
           return {
             ok: false,
@@ -347,7 +352,7 @@ export async function executeChromeTool(
         }
         return {
           ok: true,
-          summary: parsed.data.reload && !parsed.data.url ? `Reloaded ${res.url}` : `Navigated to ${res.url}`,
+          summary: reload ? `Reloaded ${res.url}` : `Navigated to ${res.url}`,
           data: { url: res.url, committed: true, generation: session.currentGeneration },
           error: null,
           fatal: false,
@@ -409,8 +414,11 @@ export async function executeChromeTool(
         return { ok: true, summary: `Closed tab ${parsed.data.targetId}`, data: await session.closeTab(parsed.data.targetId), error: null, fatal: false };
       }
       case "back":
-      case "forward": {
-        const data = await session.traverseHistory(toolName === "back" ? -1 : 1, signal);
+      case "history_back":
+      case "forward":
+      case "history_forward": {
+        const offset = toolName === "back" || toolName === "history_back" ? -1 : 1;
+        const data = await session.traverseHistory(offset, signal);
         return { ok: data.committed, summary: data.committed ? `Navigated to ${data.currentUrl}` : "History navigation did not commit", data, error: data.committed ? null : "HISTORY_NAVIGATION_FAILED", fatal: false };
       }
       case "resize_viewport": {
@@ -428,12 +436,14 @@ export async function executeChromeTool(
         const parsed = LocateArgs.safeParse(rawArgs);
         if (!parsed.success) return { ok: false, summary: "Invalid locate_elements args", error: "INVALID_ARGS", fatal: false };
         const text = (parsed.data.text ?? parsed.data.query ?? "").trim();
+        const tag = (parsed.data.tag ?? "").trim();
         const hasXY = parsed.data.x !== undefined && parsed.data.y !== undefined;
-        if (!text && !hasXY) {
-          return { ok: false, summary: "locate_elements requires text or x/y", error: "MISSING_QUERY", fatal: false };
+        if (!text && !tag && !hasXY) {
+          return { ok: false, summary: "locate_elements requires text, tag, or x/y", error: "MISSING_QUERY", fatal: false };
         }
         const elements = await session.locateElements({
           text,
+          tag,
           x: parsed.data.x,
           y: parsed.data.y,
           radius: parsed.data.radius,
@@ -443,8 +453,13 @@ export async function executeChromeTool(
         });
         return {
           ok: true,
-          summary: compactSummary(`Found ${elements.length} visible element(s)`, elements.map((el) =>
-            `${el.tag} "${excerpt(el.text ?? "", 60)}" @(${Math.round(el.fx)},${Math.round(el.fy)})`)),
+          summary: compactSummary(`Found ${elements.length} visible element(s)`, elements.map((el) => {
+            const state = [
+              typeof el.value === "string" && el.value.trim() ? `value="${excerpt(el.value, 40)}"` : "",
+              typeof el.selectedText === "string" && el.selectedText.trim() ? `selected="${excerpt(el.selectedText, 40)}"` : "",
+            ].filter(Boolean).join(" ");
+            return `${el.tag} "${excerpt(el.text ?? "", 60)}" @(${Math.round(el.fx)},${Math.round(el.fy)})${state ? ` ${state}` : ""}`;
+          })),
           data: { count: elements.length, elements },
           error: null,
           fatal: false,
@@ -464,10 +479,12 @@ export async function executeChromeTool(
       case "get_page_text": {
         const parsed = GetPageTextArgs.safeParse(rawArgs);
         if (!parsed.success) return { ok: false, summary: "Invalid get_page_text args", error: "INVALID_ARGS", fatal: false };
+        const includeControls = parsed.data.includeControls ?? parsed.data.offset === 0;
         const res = await session.getPageText({
           selector: parsed.data.selector,
           offset: parsed.data.offset,
           maxChars: parsed.data.maxChars,
+          includeControls,
         });
         if ("error" in res) {
           return {

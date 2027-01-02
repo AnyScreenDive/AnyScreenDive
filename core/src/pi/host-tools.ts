@@ -16,6 +16,7 @@ import {
   type GenerationId,
   type PluginId,
   type RunCard,
+  type TickItem,
   type ToolCallResponse,
   type ToolkitSpec,
   type ToolSpec,
@@ -24,10 +25,11 @@ import { z } from "zod";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
 import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
-import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceTool } from "./device-host-tools.ts";
+import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceToolWithMeta } from "./device-host-tools.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
+import { readExecutedWriteFacts } from "../skydive/run-review.ts";
 import { computeTaskRemainingSec, resolveEffectiveSkydiveMaxWallSec } from "../skydive/budget.ts";
-import { deriveVerificationState } from "../skydive/live-reducer.ts";
+import { collectRawStageFrames, deriveVerificationState, sampleRepresentativeItems, type SkydiveRunCardState, type SkydiveStageState } from "../skydive/live-reducer.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { executeRenderUiParams, type AgUiSurface } from "./pure-agui.ts";
 import {
@@ -50,7 +52,7 @@ export interface HostToolDefinition {
     params: Record<string, unknown>,
     signal?: AbortSignal,
     onUpdate?: (partial: unknown) => void,
-  ) => Promise<{ content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; details: Record<string, unknown> }>;
+  ) => Promise<{ content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; details: Record<string, unknown>; isError?: boolean }>;
 }
 
 export interface SessionDeviceTarget {
@@ -65,6 +67,7 @@ export interface HostToolsContext {
   readonly deviceId: DeviceId;
   readonly platform: string;
   readonly port: DeviceDriverPort;
+  readonly toolkits?: readonly ToolkitSpec[];
   /** Changes the active device during tool execution, subject to session and device guards. */
   readonly rebindDevice?: (target: SessionDeviceTarget) => Promise<void>;
   readonly getOriginalUserPrompt?: () => string;
@@ -78,6 +81,7 @@ export interface HostToolsContext {
     input: Omit<SkydiveRunRequest, "pluginId" | "deviceId" | "platform" | "signal" | "onProgress">,
     signal?: AbortSignal,
     onProgress?: (text: string, stageIndex?: number | null, stageTotal?: number | null, phase?: string) => void,
+    onCardUpdate?: (card: SkydiveRunCardState) => void,
   ) => Promise<SkydiveRunResult>;
   readonly getDefaultSkydiveConfig: () => Pick<
     SkydiveRunRequest,
@@ -104,8 +108,8 @@ const RunId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const HeaderLine = z.string().regex(/^[^:\r\n]+:[^\r\n]*$/);
 
 export const RunSkydiveCaseParamsSchema = z.object({
-  prompt: z.string().trim().min(1).optional().describe("Full goal and verification assertions (put credentials and parameters here or in goal, never split across both)."),
-  goal: z.string().trim().min(1).optional().describe("Complete task goal including credentials and assertions. When url is set, describe only in-page actions/assertions."),
+  prompt: z.string().trim().min(1).optional().describe("Task goal and verification assertions (alias of goal; pass one, not both)."),
+  goal: z.string().trim().min(1).optional().describe("Complete task goal including credentials and assertions (pass goal or prompt, not both). When url is set, describe only in-page actions/assertions."),
   useOriginalUserPrompt: z.boolean().optional().describe("Use the verbatim user message as the goal only when neither goal nor prompt is provided; an explicit goal/prompt always takes precedence."),
   url: z.string().trim().min(1).optional().describe("Optional URL to open automatically before the run starts."),
   viewport: z
@@ -133,9 +137,9 @@ export const RunSkydiveCaseParamsSchema = z.object({
   retryReason: z.string().optional(),
   appendToRunId: RunId.optional().describe("Continue an existing run in the same turn across an external tool call."),
   segmentLabel: z.string().optional(),
-  completedSetupTools: z.array(z.string().trim().min(1)).optional().describe("Setup tool names already completed or intentionally skipped (e.g. switch_swimlane, login)."),
-  targetPackage: z.string().trim().min(1).optional().describe("Optional app package name for non-default target apps."),
-  appMode: z.string().trim().min(1).optional().describe("Optional app mode (e.g. generic for non-default apps)."),
+  completedSetupTools: z.array(z.string().trim().min(1)).optional().describe("Setup tool names already completed or intentionally skipped."),
+  targetPackage: z.string().trim().min(1).optional().describe("Optional target package identifier."),
+  appMode: z.string().trim().min(1).optional().describe("Optional execution mode."),
 }).refine((input) => !(input.retryOfRunId && input.appendToRunId), "Choose retry or continuation");
 
 export const DeviceControlParamsSchema = z.object({
@@ -182,8 +186,11 @@ export function resolveSkydivePrompt(
   const goal = input.goal?.trim() ?? "";
   if (rawPrompt || goal) {
     if (rawPrompt && goal) {
-      if (rawPrompt.includes(goal)) return rawPrompt;
-      if (goal.includes(rawPrompt)) return goal;
+      const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+      const np = norm(rawPrompt);
+      const ng = norm(goal);
+      if (np.includes(ng)) return rawPrompt;
+      if (ng.includes(np)) return goal;
       return `${goal}\n\n${rawPrompt}`;
     }
     return rawPrompt || goal;
@@ -209,16 +216,148 @@ const BROWSER_TAB_ACTIONS = new Set([
   "resize_viewport",
 ]);
 
-function isWebDeviceContext(ctx: Pick<HostToolsContext, "platform" | "pluginId">): boolean {
+function isWebDeviceContext(ctx: Pick<HostToolsContext, "platform">): boolean {
   const platform = ctx.platform.trim().toLowerCase();
-  return platform === "web" || platform === "browser" || ctx.pluginId === "chrome-cdp";
+  return platform === "web" || platform === "browser";
+}
+
+function isPathInside(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/** Converts a run-card artifact URL or run-relative path into a readable local filesystem path. */
+function toLocalFramePath(runDir: string, raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  const root = runDir.trim() ? path.resolve(runDir) : "";
+  const artifact = /^\/api\/v1\/reports\/[^/]+\/artifacts\/(.+)$/.exec(trimmed.split(/[?#]/)[0] ?? "");
+  if (artifact && root) {
+    try {
+      const rel = artifact[1]!.split("/").filter(Boolean).map((segment) => decodeURIComponent(segment)).join("/");
+      const resolved = path.resolve(root, rel);
+      return isPathInside(root, resolved) ? resolved : null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^(?:https?:)?\/\//i.test(trimmed) || /^(?:data|blob):/i.test(trimmed)) return null;
+  if (path.isAbsolute(trimmed)) return path.normalize(trimmed);
+  if (!root) return trimmed;
+  const resolved = path.resolve(root, trimmed.replace(/\\/g, "/"));
+  return isPathInside(root, resolved) ? resolved : null;
+}
+
+function firstLocalFramePath(runDir: string, candidates: readonly (string | null | undefined)[]): string | null {
+  for (const raw of candidates) {
+    const local = toLocalFramePath(runDir, raw);
+    if (local) return local;
+  }
+  return null;
+}
+
+interface PiStageSummaryOptions {
+  readonly includeFrames?: boolean;
+  readonly includeAssertions?: boolean;
+  readonly frameLimit?: number;
+  readonly evidenceLimit?: number;
+  readonly observedLimit?: number;
+  readonly nameLimit?: number;
+  readonly ticks?: readonly TickItem[];
+}
+
+function buildPiStageSummaries(
+  cardStages: readonly SkydiveStageState[],
+  runDir: string,
+  opts: PiStageSummaryOptions = {},
+): Array<Record<string, unknown>> {
+  const includeFrames = opts.includeFrames !== false;
+  const includeAssertions = opts.includeAssertions !== false;
+  const evidenceLimit = opts.evidenceLimit ?? 400;
+  const observedLimit = opts.observedLimit ?? 800;
+  const nameLimit = opts.nameLimit ?? 140;
+  return cardStages.flatMap((st) => {
+    const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
+    if (status === "pending") return [];
+    const rawVerdict =
+      st.auditVerdict ?? (st.auditPassed === true ? "pass" : st.auditPassed === false ? "fail" : st.stageStatus ?? null);
+    const verificationState = st.verificationState ?? deriveVerificationState(st);
+    const verdict =
+      verificationState === "executed_unverified" && (rawVerdict === "pass" || rawVerdict === "done")
+        ? "executed_unverified"
+        : rawVerdict;
+    const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
+    const observed = st.auditObserved ?? st.keyPoints?.find((kp) => kp.observed)?.observed ?? null;
+    const stageRec = st as unknown as Record<string, unknown>;
+    const finalReflectionRaw =
+      stageRec.finalReflection ?? stageRec.final_reflection ?? stageRec.finalNote ?? stageRec.final_note;
+    const finalReflection =
+      typeof finalReflectionRaw === "string" && finalReflectionRaw.trim()
+        ? slicePrefixSafe(finalReflectionRaw.trim(), 600)
+        : null;
+    const isUnauditedOrCancelled =
+      verificationState === "executed_unverified" || verificationState === "audited_inconclusive";
+    const explicitFrames = collectRawStageFrames(stageRec);
+    const usedFallback = !st.framePaths?.length;
+    const frameCandidates =
+      explicitFrames.length > 0
+        ? explicitFrames
+        : (opts.ticks?.filter((t) => t.stage === st.index && t.frameRelativePath).map((t) => t.frameRelativePath!) ?? []);
+    const localFrames: string[] = [];
+    for (const p of frameCandidates) {
+      const local = toLocalFramePath(runDir, p);
+      if (local && !localFrames.includes(local)) localFrames.push(local);
+    }
+    const frameLimit = opts.frameLimit ?? (st.isSuperseded || isUnauditedOrCancelled || usedFallback ? 4 : 16);
+    const sampledFrames = sampleRepresentativeItems(localFrames, frameLimit);
+    const evidenceFrame = firstLocalFramePath(runDir, [st.evidenceFrame, st.frameRelativePath, sampledFrames.at(-1)]);
+    const frames = includeFrames && sampledFrames.length
+      ? Object.fromEntries(sampledFrames.map((local, i) => [`F${i + 1}`, local] as [string, string]))
+      : undefined;
+    const assertions = includeAssertions && st.keyPoints?.length
+      ? st.keyPoints.map((kp) => {
+          const framePath = kp.framePath ? toLocalFramePath(runDir, kp.framePath) : null;
+          return {
+            point: kp.point,
+            ok: kp.ok,
+            ...(kp.verdict ? { verdict: kp.verdict } : {}),
+            ...(kp.inconclusive ? { inconclusive: true } : {}),
+            ...(kp.observed || kp.evidence ? { evidence: slicePrefixSafe(kp.observed || kp.evidence, 220) } : {}),
+            ...(kp.observed ? { observed: slicePrefixSafe(kp.observed, 600) } : {}),
+            ...(framePath ? { framePath } : {}),
+          };
+        })
+      : undefined;
+    return [{
+      stageIndex: st.index,
+      name: slicePrefixSafe(st.act || `Stage ${st.index}`, nameLimit),
+      status,
+      verificationState,
+      ...(verdict ? { outcome: verdict } : {}),
+      ...(st.isSuperseded ? { superseded: true } : {}),
+      ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, evidenceLimit) } : {}),
+      ...(observed ? { observed: slicePrefixSafe(observed, observedLimit) } : {}),
+      ...(evidenceFrame ? { evidenceFrame } : {}),
+      ...(finalReflection ? { finalReflection } : {}),
+      ...(frames && Object.keys(frames).length ? { frames } : {}),
+      ...(assertions ? { assertions } : {}),
+    }];
+  });
 }
 
 export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, extension?: CorePiExtensionHooks): HostToolDefinition[] {
   const extraActions = extension?.extraDeviceControlActions?.(ctx) ?? [];
-  const browserKeys = isWebDeviceContext(ctx)
-    ? Object.keys(BROWSER_ACTIONS)
-    : Object.keys(BROWSER_ACTIONS).filter((key) => !BROWSER_TAB_ACTIONS.has(key));
+  const exposedTools = ctx.toolkits
+    ? new Set(ctx.toolkits.flatMap((tk) => tk.tools.map((t) => t.name)))
+    : null;
+  const browserKeys = Object.keys(BROWSER_ACTIONS).filter((key) => {
+    if (exposedTools) {
+      if (key === "back") return true;
+      return BROWSER_ACTIONS[key]!.some((name) => exposedTools.has(name));
+    }
+    if (key === "reconnect") return isWebDeviceContext(ctx);
+    return isWebDeviceContext(ctx) || !BROWSER_TAB_ACTIONS.has(key);
+  });
   const actions = [...new Set(["input", "screenshot", ...browserKeys, ...extraActions])] as [string, ...string[]];
   const runSkydiveTool: HostToolDefinition = {
     name: "run_skydive_case",
@@ -232,7 +371,18 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         prompt: typeof params.prompt === "string" ? params.prompt.trim() : params.prompt,
       });
       if (!parsed.success) {
-        return makeTextReply("run_skydive_case requires a non-empty prompt", { ok: false, error: "MISSING_PROMPT" });
+        const issues = parsed.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+          code: issue.code,
+        }));
+        return {
+          ...makeTextReply(
+            `Invalid arguments for run_skydive_case: ${issues.map((i) => `${i.path || "(root)"}: ${i.message}`).join("; ")}`,
+            { ok: false, errorCode: "INVALID_ARGS", error: "INVALID_ARGS", issues },
+          ),
+          isError: true,
+        };
       }
       const guard = extension?.validateHostToolCall?.("run_skydive_case", params, ctx);
       if (guard && guard.ok === false) {
@@ -267,7 +417,12 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           if (savedGoal) prompt = savedGoal;
         }
       }
-      if (!prompt) return makeTextReply("run_skydive_case requires a goal or prompt", { ok: false, error: "MISSING_PROMPT" });
+      if (!prompt) {
+        return {
+          ...makeTextReply("run_skydive_case requires a goal or prompt", { ok: false, error: "MISSING_PROMPT" }),
+          isError: true,
+        };
+      }
       const headerMap = Array.isArray(headers) ? Object.fromEntries(headers.map((line) => {
         const separator = line.indexOf(":");
         return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
@@ -282,31 +437,100 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         requestedMaxWallSec: maxWallSec,
         deadlineMs: taskDeadlineMs,
       });
+      if (taskDeadlineMs !== null && !budget.sufficient) {
+        const taskRemainingSec = Math.round(Math.max(0, budget.remainingSec ?? 0) * 10) / 10;
+        const minRequiredSec = budget.minRequiredSec;
+        const message =
+          `Insufficient remaining task budget (${taskRemainingSec}s remaining, minimum ${minRequiredSec}s required to start a Skydive run).`;
+        const refusal = {
+          ok: false,
+          outcome: "inconclusive",
+          errorCode: "INSUFFICIENT_TASK_BUDGET",
+          taskRemainingSec,
+          minRequiredSec,
+          message,
+        };
+        return makeTextReply(JSON.stringify(refusal), { ...refusal });
+      }
       const effectiveMaxWallSec = budget.effectiveMaxWallSec;
-      const result = await ctx.runSkydive(
-        {
-          ...defaults,
-          ...runOptions,
-          prompt,
-          ...(targetGeneration !== undefined ? { targetGeneration } : {}),
-          ...(effectiveMaxWallSec !== undefined ? { maxWallSec: effectiveMaxWallSec } : {}),
-          ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
-          maxSteps,
-          hasWriteAction: Boolean(hasWriteAction),
-          noSidecarAudit: Boolean(noSidecarAudit),
-          ...(cookiesFile ? { cookiesFile } : {}),
-          ...(headersFile ? { headersFile } : {}),
-          ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-          ...(httpMockFiles?.length ? { httpMockFiles } : {}),
-        },
-        signal,
-        (text, stageIndex, stageTotal, phase) => {
+      const CARD_PUSH_INTERVAL_MS = 150;
+      let lastCardPushAt = 0;
+      let cardTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingCard: SkydiveRunCardState | null = null;
+      const emitLiveRunCard = (card: SkydiveRunCardState, force = false): void => {
+        pendingCard = card;
+        const now = Date.now();
+        const elapsed = now - lastCardPushAt;
+        const send = (): void => {
+          if (cardTimer) {
+            clearTimeout(cardTimer);
+            cardTimer = null;
+          }
+          if (!pendingCard) return;
+          const snapshot = structuredClone(pendingCard);
+          pendingCard = null;
+          lastCardPushAt = Date.now();
+          ctx.onRunCard?.(callId, snapshot);
+          const stages = Array.isArray(snapshot.stages) ? snapshot.stages : [];
+          const ticks = Array.isArray(snapshot.ticks) ? snapshot.ticks : [];
+          const activeStage =
+            stages.find((stage) => !stage.isSuperseded && !stage.execDone) ??
+            [...stages].reverse().find((stage) => !stage.isSuperseded);
+          const text =
+            `Run ${snapshot.status} · ${snapshot.stagesPassed ?? 0}/${snapshot.totalStages ?? 0} stage(s)` +
+            (ticks.length ? ` · ${ticks.length} tick(s)` : "");
           onUpdate?.({
             content: [{ type: "text", text }],
-            details: { callId, text, stageIndex: stageIndex ?? undefined, stageTotal: stageTotal ?? undefined, phase },
+            details: {
+              callId,
+              text,
+              stageIndex: activeStage?.index ?? undefined,
+              stageTotal: snapshot.totalStages || undefined,
+              phase: snapshot.isTerminal ? "done" : "running",
+              runCard: snapshot,
+            },
           });
-        },
-      );
+        };
+        if (force || lastCardPushAt === 0 || elapsed >= CARD_PUSH_INTERVAL_MS) {
+          send();
+        } else if (!cardTimer) {
+          cardTimer = setTimeout(send, Math.max(10, CARD_PUSH_INTERVAL_MS - elapsed));
+          cardTimer.unref?.();
+        }
+      };
+      let result: SkydiveRunResult;
+      try {
+        result = await ctx.runSkydive(
+          {
+            ...defaults,
+            ...runOptions,
+            prompt,
+            ...(targetGeneration !== undefined ? { targetGeneration } : {}),
+            ...(effectiveMaxWallSec !== undefined ? { maxWallSec: effectiveMaxWallSec } : {}),
+            ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
+            maxSteps,
+            hasWriteAction: Boolean(hasWriteAction),
+            noSidecarAudit: Boolean(noSidecarAudit),
+            ...(cookiesFile ? { cookiesFile } : {}),
+            ...(headersFile ? { headersFile } : {}),
+            ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+            ...(httpMockFiles?.length ? { httpMockFiles } : {}),
+          },
+          signal,
+          (text, stageIndex, stageTotal, phase) => {
+            onUpdate?.({
+              content: [{ type: "text", text }],
+              details: { callId, text, stageIndex: stageIndex ?? undefined, stageTotal: stageTotal ?? undefined, phase },
+            });
+          },
+          (card) => emitLiveRunCard(card),
+        );
+      } finally {
+        if (cardTimer) {
+          clearTimeout(cardTimer);
+          cardTimer = null;
+        }
+      }
       if (result.hasWriteAction) {
         const attempted = result.card?.attemptedWriteTools?.length
           ? result.card.attemptedWriteTools
@@ -317,60 +541,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           ctx.onWriteActionLatched?.();
         }
       }
-      ctx.onRunCard?.(callId, result.card);
+      emitLiveRunCard(result.card, true);
+      const runDir = result.runDirectoryPath;
       const cardStages = result.card?.stages ?? [];
-      const stages = cardStages.flatMap((st) => {
-        const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
-        if (status === "pending") return [];
-        const rawVerdict =
-          st.auditVerdict ?? (st.auditPassed === true ? "pass" : st.auditPassed === false ? "fail" : st.stageStatus ?? null);
-        const verificationState = st.verificationState ?? deriveVerificationState(st);
-        const verdict =
-          verificationState === "executed_unverified" && (rawVerdict === "pass" || rawVerdict === "done")
-            ? "executed_unverified"
-            : rawVerdict;
-        const rawEvidence = st.auditReason ?? st.errorText ?? st.keyPoints?.[0]?.observed ?? st.keyPoints?.[0]?.evidence;
-        const observed = st.auditObserved ?? st.keyPoints?.find((kp) => kp.observed)?.observed ?? null;
-        const evidenceFrame = st.frameRelativePath ?? st.framePaths?.at(-1) ?? null;
-        const stageRec = st as unknown as Record<string, unknown>;
-        const finalReflectionRaw =
-          stageRec.finalReflection ?? stageRec.final_reflection ?? stageRec.finalNote ?? stageRec.final_note;
-        const finalReflection =
-          typeof finalReflectionRaw === "string" && finalReflectionRaw.trim()
-            ? slicePrefixSafe(finalReflectionRaw.trim(), 600)
-            : null;
-        const frameLimit = st.isSuperseded ? 4 : 16;
-        const frames = st.framePaths?.length
-          ? Object.fromEntries(st.framePaths.slice(0, frameLimit).map((p, i) => [`F${i + 1}`, p]))
-          : undefined;
-        const assertions = st.keyPoints?.length
-          ? st.keyPoints.map((kp) => ({
-              point: kp.point,
-              ok: kp.ok,
-              ...(kp.verdict ? { verdict: kp.verdict } : {}),
-              ...(kp.inconclusive ? { inconclusive: true } : {}),
-              ...(kp.observed || kp.evidence ? { evidence: slicePrefixSafe(kp.observed || kp.evidence, 220) } : {}),
-              ...(kp.observed ? { observed: slicePrefixSafe(kp.observed, 600) } : {}),
-              ...(kp.framePath ? { framePath: kp.framePath } : {}),
-            }))
-          : undefined;
-        return [
-          {
-            stageIndex: st.index,
-            name: slicePrefixSafe(st.act || `Stage ${st.index}`, 140),
-            status,
-            verificationState,
-            ...(verdict ? { outcome: verdict } : {}),
-            ...(st.isSuperseded ? { superseded: true } : {}),
-            ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, 400) } : {}),
-            ...(observed ? { observed: slicePrefixSafe(observed, 800) } : {}),
-            ...(evidenceFrame ? { evidenceFrame } : {}),
-            ...(finalReflection ? { finalReflection } : {}),
-            ...(frames ? { frames } : {}),
-            ...(assertions ? { assertions } : {}),
-          },
-        ];
-      });
+      const stages = buildPiStageSummaries(cardStages, runDir, { ticks: result.card?.ticks });
       const activeCardStages = cardStages.filter((st) => {
         const status = st.stageStatus ?? (st.execDone ? "done" : "pending");
         return !st.isSuperseded && status !== "pending";
@@ -381,32 +555,49 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       const executedUnverifiedStages = activeCardStages.filter(
         (st) => (st.verificationState ?? deriveVerificationState(st)) === "executed_unverified",
       ).length;
-      const stagesPassed = activeCardStages.length > 0 ? verifiedStages : result.stagesPassed;
+      const effectivePassedStages = activeCardStages.filter((st) => {
+        const vs = st.verificationState ?? deriveVerificationState(st);
+        return vs === "audited_pass" || (vs === "executed_unverified" && st.stageStatus === "pass");
+      }).length;
+      const stagesPassed =
+        activeCardStages.length > 0
+          ? Math.max(verifiedStages, Math.min(result.stagesPassed, effectivePassedStages))
+          : result.stagesPassed;
       const totalStages = result.totalStages || activeCardStages.length;
       const ledger = result.card?.crossStageLedger?.length
-        ? result.card.crossStageLedger.map((entry) => ({
-            key: entry.key,
-            value: entry.value,
-            stageIndex: entry.stageIndex,
-            ...(entry.framePath ? { framePath: entry.framePath } : {}),
-            ...(entry.source ? { source: entry.source } : {}),
-            ...(entry.verified !== undefined ? { verified: entry.verified } : {}),
-          }))
+        ? result.card.crossStageLedger.map((entry) => {
+            const framePath = entry.framePath ? toLocalFramePath(runDir, entry.framePath) : null;
+            return {
+              key: entry.key,
+              value: entry.value,
+              stageIndex: entry.stageIndex,
+              ...(framePath ? { framePath } : {}),
+              ...(entry.source ? { source: entry.source } : {}),
+              ...(entry.verified !== undefined ? { verified: entry.verified } : {}),
+            };
+          })
         : undefined;
       const failedStages = stages?.filter((stage) =>
-        ["fail", "failed", "error", "impossible", "inconclusive"].includes(stage.outcome ?? stage.status)).slice(0, 8);
+        ["fail", "failed", "error", "impossible", "inconclusive", "max_steps", "timeout", "interrupted"].includes(String(stage.outcome ?? stage.status ?? ""))).slice(0, 8);
       const reviewStages = cardStages
         .filter((st) => st.auditVerdict === "inconclusive" || st.auditVerdict === "fail" || (st.roiCrops?.length ?? 0) > 0)
         .slice(0, 4)
-        .map((st) => ({
-          stageIndex: st.index,
-          name: slicePrefixSafe(st.act, 80),
-          verificationState: st.verificationState ?? deriveVerificationState(st),
-          ...(st.auditVerdict ? { outcome: st.auditVerdict } : {}),
-          ...(st.isSuperseded ? { superseded: true } : {}),
-          ...(st.frameRelativePath ? { framePath: st.frameRelativePath } : {}),
-          ...(st.framePaths?.length ? { framePaths: st.framePaths.slice(-3) } : {}),
-        }));
+        .map((st) => {
+          const framePath = st.frameRelativePath ? toLocalFramePath(runDir, st.frameRelativePath) : null;
+          const framePaths = st.framePaths?.slice(-3).flatMap((p) => {
+            const local = toLocalFramePath(runDir, p);
+            return local ? [local] : [];
+          });
+          return {
+            stageIndex: st.index,
+            name: slicePrefixSafe(st.act, 80),
+            verificationState: st.verificationState ?? deriveVerificationState(st),
+            ...(st.auditVerdict ? { outcome: st.auditVerdict } : {}),
+            ...(st.isSuperseded ? { superseded: true } : {}),
+            ...(framePath ? { framePath } : {}),
+            ...(framePaths?.length ? { framePaths } : {}),
+          };
+        });
       const forensics = result.forensics?.slice(0, 3).map((item) => ({
         stageIndex: item.stageIndex,
         cookie_warnings: item.cookieWarnings?.slice(0, 2).map((text) => slicePrefixSafe(text, 100)),
@@ -426,16 +617,59 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           : undefined;
       const totalWallSec = result.card?.totalWallSec ?? result.totalWallSec ?? null;
       const taskRemainingSec = computeTaskRemainingSec(taskDeadlineMs);
+      const retry = result.retry;
+      const retryStages = retry
+        ? buildPiStageSummaries(retry.retryStages, retry.retryRunDirectoryPath, {
+            includeFrames: false,
+            includeAssertions: false,
+            evidenceLimit: 300,
+            observedLimit: 400,
+            nameLimit: 120,
+          })
+        : [];
+      const retryFields = retry
+        ? {
+            retryRunId: retry.retryRunId,
+            retryOutcome: retry.retryOutcome,
+            retryStatus: retry.retryStatus,
+            ...(retry.retryFailureKind ? { retryFailureKind: retry.retryFailureKind } : {}),
+            retryStagesPassed: retry.retryStagesPassed,
+            retryTotalStages: retry.retryTotalStages,
+            retryInconclusiveCount: retry.retryInconclusiveCount,
+            retryWallSec: retry.retryWallSec,
+            ...(retry.retryTotalWallSec !== null ? { retryTotalWallSec: retry.retryTotalWallSec } : {}),
+            ...(retry.retryError ? { retryError: slicePrefixSafe(retry.retryError, 300) } : {}),
+            ...(retryStages.length ? { retryStages } : {}),
+          }
+        : null;
+      const effectiveHasWriteAction = result.hasWriteAction || result.card?.hasWriteAction === true;
+      const writeFacts =
+        runDir && effectiveHasWriteAction ? await readExecutedWriteFacts(runDir).catch(() => null) : null;
+      const runVerificationState =
+        result.outcome === "pass"
+          ? activeCardStages.length > 0 && executedUnverifiedStages > 0
+            ? "executed_unverified"
+            : "audited_pass"
+          : result.outcome === "fail"
+            ? activeCardStages.some((st) => (st.verificationState ?? deriveVerificationState(st)) === "audited_fail")
+              ? "audited_fail"
+              : "executed_unverified"
+            : activeCardStages.some((st) => (st.verificationState ?? deriveVerificationState(st)) === "audited_inconclusive")
+              ? "audited_inconclusive"
+              : "executed_unverified";
+      const summaryJsonPath = runDir ? path.resolve(runDir, "summary.json") : undefined;
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
         ...(result.errorCode ? { errorCode: result.errorCode } : {}),
         runId: result.runId,
         status: result.status,
         outcome: result.outcome,
+        verificationState: runVerificationState,
         ...(failureKind ? { failureKind } : {}),
         inconclusiveCount: result.inconclusiveCount,
-        hasWriteAction: result.hasWriteAction,
+        hasWriteAction: effectiveHasWriteAction,
         ...(attemptedWriteTools ? { attemptedWriteTools } : {}),
+        ...(writeFacts?.frames.length ? { writeActionFrames: writeFacts.frames } : {}),
         stagesPassed,
         totalStages,
         verifiedStages,
@@ -444,7 +678,10 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         ...(taskRemainingSec !== null ? { taskRemainingSec: Math.round(taskRemainingSec * 10) / 10 } : {}),
         wallSec: result.wallSec,
         ...(totalWallSec !== null ? { totalWallSec } : {}),
-        runDirectoryPath: result.runDirectoryPath,
+        runDirectoryPath: runDir,
+        ...(summaryJsonPath ? { summaryJsonPath } : {}),
+        ...(runDir ? { framesDir: path.join(runDir, "frames") } : {}),
+        ...(retryFields ?? {}),
         hasVideo: result.hasVideo,
         error: result.error,
         ...(stages?.length ? { stages } : {}),
@@ -458,12 +695,16 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         runId: result.runId,
         status: result.status,
         outcome: result.outcome,
+        verificationState: runVerificationState,
         ...(failureKind ? { failureKind } : {}),
-        hasWriteAction: result.hasWriteAction,
+        hasWriteAction: effectiveHasWriteAction,
         ...(attemptedWriteTools ? { attemptedWriteTools } : {}),
+        ...(writeFacts?.frames.length ? { writeActionFrames: writeFacts.frames } : {}),
         ...(totalWallSec !== null ? { totalWallSec } : {}),
         ...(effectiveMaxWallSec !== undefined ? { effectiveMaxWallSec } : {}),
         ...(taskRemainingSec !== null ? { taskRemainingSec: Math.round(taskRemainingSec * 10) / 10 } : {}),
+        ...(summaryJsonPath ? { summaryJsonPath } : {}),
+        ...(retryFields ?? {}),
         runCard: result.card,
       });
     },
@@ -505,7 +746,13 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       }
       if (parsed.success && Object.hasOwn(BROWSER_ACTIONS, parsed.data.action)) {
         const { action, expectedGeneration, ...args } = parsed.data;
-        const response = await dispatchDeviceTool(ctx, BROWSER_ACTIONS[action]!, args, signal, expectedGeneration);
+        const { response, meta } = await dispatchDeviceToolWithMeta(
+          ctx,
+          BROWSER_ACTIONS[action]!,
+          args,
+          signal,
+          expectedGeneration,
+        );
         if (!response.ok && response.error === "UNKNOWN_TOOL" && action === "back") {
           const expectedGen =
             expectedGeneration !== undefined
@@ -514,17 +761,15 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           const resp = await ctx.port.sendInput(ctx.deviceId, [{ type: "system_key", key: "back" }], expectedGen, { signal });
           return makeTextReply(JSON.stringify(resp), { ...resp });
         }
-        const formatted = formatBridgedToolResultContent(response, {
-          toolkitId: ctx.pluginId,
-          toolName: action,
-          readOnly: action === "list_tabs",
-          idempotent: action !== "new_tab" && action !== "close_tab",
-          timeoutMs: OSP_TIMEOUTS_MS.TOOL_DEFAULT,
-        });
+        const formatted = formatBridgedToolResultContent(response, meta);
         const boundedContent = formatted.content.map((part) =>
           part.type === "text" ? { ...part, text: truncateForTextBlock(part.text, 4096) } : part,
         );
-        return { content: boundedContent, details: { ...(response.data ?? {}), ...formatted.details } };
+        return {
+          content: boundedContent,
+          details: { ...(response.data ?? {}), ...formatted.details },
+          ...(formatted.isError ? { isError: true } : {}),
+        };
       }
       if (!parsed.success || parsed.data.action !== "input" || !parsed.data.events?.length) {
         const message = !parsed.success
@@ -713,21 +958,16 @@ function buildSingleBridgedTool(
         : undefined;
       let response: ToolCallResponse;
       try {
-        response = onProgress
-          ? await ctx.port.callTool(ctx.deviceId, toolkitId, spec.name, req, {
-              signal,
-              timeoutMs,
-              onProgress,
-            })
-          : await ctx.toolDispatcher.dispatch({
-              port: ctx.port,
-              deviceId: ctx.deviceId,
-              toolkitId,
-              toolName: spec.name,
-              spec: { timeoutMs, readOnly, idempotent },
-              req,
-              signal,
-            });
+        response = await ctx.toolDispatcher.dispatch({
+          port: ctx.port,
+          deviceId: ctx.deviceId,
+          toolkitId,
+          toolName: spec.name,
+          spec: { timeoutMs, readOnly, idempotent },
+          req,
+          signal,
+          ...(onProgress ? { onProgress } : {}),
+        });
       } catch (err) {
         if (writeAction && isOutcomeUnknownError(err)) ctx.onWriteActionLatched?.(spec.name);
         throw err;

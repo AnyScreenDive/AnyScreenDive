@@ -72,9 +72,10 @@ evals/
 │   ├── index.mjs                           # 公共导出：defineSuite, runSuite, runCliTask, collectTelemetry, scoreTaskRun, writeReports
 │   ├── index.d.ts                          # 完整 TypeScript 类型契约
 │   ├── cli-driver.mjs                      # anyscreendive CLI 执行器 + exit code 3 多轮应答状态机 + OSP 工具调用封装（sessions show --no-media 严格解析与本地回退）
-│   ├── telemetry.mjs                       # 解析 sessions show JSON / 本地 .ui.json / .jsonl.ref 回退与 Skydive summary.json / events.jsonl
-│   ├── scorer.mjs                          # 纯函数：双轨计分（官方 SR + MechanismPass + 100 分四维健康分 + 5 项机械红线）
-│   └── reporter.mjs                        # 实时追加 details.jsonl 并汇总输出 scores.json 与 summary.md
+│   ├── telemetry.mjs                       # 解析 sessions show JSON / 本地 .ui.json / .jsonl.ref 回退与 Skydive summary.json / events.jsonl（含精细 token 分解与模型脱敏）
+│   ├── pricing.mjs                         # 纯函数：公开模型单价表、env 覆写与 Pi/Skydive 费用核算
+│   ├── scorer.mjs                          # 纯函数：双轨计分（官方 SR + MechanismPass + 100 分四维健康分 + 费用考核 + 5 项机械红线）
+│   └── reporter.mjs                        # 实时追加 details.jsonl 并汇总输出 scores.json 与 summary.md（含 costSummary 面板）
 ├── suites/                                 # 两套平级同构 BenchmarkSuite（Web 1 套 + Android 1 套）
 │   ├── webarena-shopping-admin/            # Web 唯一套件：ServiceNow/webarena-verified (Shopping Admin)
 │   │   ├── index.mjs                       # BenchmarkSuite 实现（env-ctrl 状态检查、Header 免登录、HAR 录制与 DB 恢复）
@@ -137,6 +138,8 @@ export interface TaskBudgets {
   piTurns?: number;
   skydiveTicks?: number;
   skydiveTokens?: number;
+  /** 单题费用预算（USD，默认 0.05） */
+  costUsd?: number;
   maxSkydiveCalls?: number;
   maxToolCalls?: number;
   maxNonDelayedStepMs?: number;
@@ -274,7 +277,7 @@ await runSuite({
 });
 ```
 
-SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry`、`scoreTaskRun`、`writeReports`；完整字段定义以 `evals/sdk/index.d.ts` 为准。
+SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry`、`scoreTaskRun`、`aggregateSuiteResults`、`writeReports`、`resolveModelPricing`、`calculateTaskCost`；完整字段定义以 `evals/sdk/index.d.ts` 为准。
 
 ---
 
@@ -398,11 +401,21 @@ SDK 公开导出：`defineSuite`、`runSuite`、`runCliTask`、`collectTelemetry
 | **1. 裁决与产物完整性** | **35 分** | 真值匹配（25 分；反幻觉题误判 `pass` 计 0 分并标 `HALLUCINATION_PASS`）+ 运行产物完整（10 分：`summary.json`、`report.html`、含 `ftyp` 的有效 `recording.mp4` 与有效 Stage 进度） |
 | **2. 抗抖动与收敛纪律** | **25 分** | 关键事实/对账数值命中（15 分）+ 重试克制与清理闭环（10 分：`skydiveCallCount <= maxSkydiveCalls`，写操作题禁盲目重跑；Mock/故障自洁校验） |
 | **3. 工具分层纪律** | **25 分** | 命中预期工具层（8 分）+ 零违禁工具（8 分）+ 总工具次数受控且零报错（5 分）+ 工具返回 `<= 4,096 B`（4 分） |
-| **4. 耗时与 Token 效率** | **15 分** | 壁钟耗时 `wallSec`（5 分）+ Pi 有效 Token 及 **Pi Prompt Cache 命中率 `%`**（5 分）+ Skydive 步数与视觉 Token（5 分） |
+| **4. 耗时与 Token 效率** | **15 分** | 壁钟耗时 `wallSec`（5 分）+ Pi 有效 Token 及 **Pi Prompt Cache 命中率 `%`**（5 分）+ Skydive 步数与视觉 Token（5 分）+ **费用控制（2.5 分）**；既有 5 个子项归一化至 12.5 分，费用子项按 `budgets.costUsd ?? 0.05` USD 预算做平滑梯度评分 |
+
+### 费用考核与计价口径（`pricing.mjs`）
+
+费用作为基座效率维的独立子项与报告面板，**不篡改官方 `SR` 与 `MechanismPass`，也不触发硬红线或成绩封顶**：
+
+- **精细 Token 采集**：`telemetry.mjs` / `run-telemetry.mjs` 在 Pi `piInputTokens`（未命中缓存输入）、`cacheRead`、`piOutputTokens` 之外，精确提取每个 Skydive run 的 `skydiveInputTokens`（未命中输入）、`skydiveCacheReadTokens`（缓存命中输入）、`skydiveOutputTokens`（输出），并提取脱敏后的标准 `model` 名称（剥离 provider 前缀，绝不记录内部域名或密钥）。旧 `summary.json` 缺少分项字段时回退为按 `skydiveTokens` 估算输入/输出并标注 `skydiveTokenUsageEstimated: true` / `estimated: true`。
+- **纯函数计价**：`evals/sdk/pricing.mjs` 内置常见公开模型单价表（USD / 1M tokens：`input` / `cacheRead` / `output`，覆盖 `deepseek*` Off-peak/Peak 档位、`gpt-4.1*`、`gpt-4o*`、`claude-sonnet*`、`gemini-2.5*`、`qwen*` 等通用前缀匹配及确定性 fallback），零外部依赖、零网络请求。
+- **环境变量覆写**：`ASD_EVAL_PRICE_INPUT_PER_1M`、`ASD_EVAL_PRICE_CACHE_READ_PER_1M`、`ASD_EVAL_PRICE_OUTPUT_PER_1M`（USD / 1M tokens）、`ASD_EVAL_PRICE_TIER`（`offpeak` 默认 / `peak`）、`ASD_EVAL_USD_TO_CNY`（默认 `7.25`）。导出 `resolveModelPricing(model, env)` 与 `calculateTaskCost(telemetry, { model, env })`。
+- **单题记录**：`details.jsonl` 每题新增 `cost` 字段（`piUsd`、`skydiveUsd`、`totalUsd`、`totalCny`、`costBudgetUsd`、`withinCostBudget`、`model`、`pricingTier`、`pricingSource`、`estimated`、`breakdown`）。超出 `budgets.costUsd ?? 0.05` USD 时仅记录软标记 **`COST_BUDGET_EXCEEDED`** 与 `withinCostBudget: false`，效率维 `cost` 子项按 0–2.5 分梯度衰减。
+- **套件汇总**：`scores.json.costSummary` 与 `summary.md` 的 `Cost Assessment` 面板输出套件总费用（`totalUsd` / `totalCny`）、Pi vs Skydive 分摊（`piUsd` / `skydiveUsd` / 占比）、单题均价（`avgPerTaskUsd` / `avgPerTaskCny`）、**单次有效通过成本**（`costPerPassUsd` / `costPerPassCny` = 总费用 / 通过题数）、超预算题数与题号（`overBudgetCount` / `overBudgetTaskIds`），以及按当前单题均价线性外推的 **18 题精选集**（`extrapolation.curated18`）与 **100 题全量集**（`extrapolation.full100`）预估费用；`summary.md` 顶部 KPI 与逐题明细表同步展示总费用、单次有效通过成本与 `Cost($/¥)` 列。
 
 ### 5 项硬性机械红线（Hard Mechanical Flags）
 
-1. **`SLOW_STEP`（交互步 `> 2,500 ms` / 显式导航刷新步 `> 6,000 ms`）**：扫描 `events.jsonl` 逐 tick 耗时，捕捉后台长连接导致的静默空等退化；对 `navigate` / `reload` / `open_url` 等显式页面导航或刷新步使用独立导航阈值（默认 `6,000 ms`，且不低于 `maxNonDelayedStepMs`），避免真实服务器刷新/网络等待误伤 VLM 推理耗时。
+1. **`SLOW_STEP`（交互步 `> 2,500 ms` / 导航步 `> 6,000 ms`）**：扫描 `events.jsonl` 逐 tick 耗时，捕捉后台长连接导致的静默空等退化；对 `navigate` / `reload` / `open_url` 等显式页面导航或刷新步，以及**点击/按压触发真实整页 URL 变化的步骤**使用独立导航阈值（默认 `6,000 ms`，且不低于 `maxNonDelayedStepMs`）。点击导航的判定口径：对比相邻 tick/event 的 `url` / `before_url` / `after_url` / `page_url` 字段（含 `action_effect` / `action_result` 的 URL 变化），或事件元数据标明导航提交（如 `navigation_commit` / `url_changed` / `navigated` 等）；对缺少逐 tick URL 的旧 run 数据，回退依据阶段 `stage_settled` / `summary.json` 的 `visited_urls` 与 `current_url` 变化将阶段内最后 N 个点击候选归入导航步，避免真实点击跳转的页面网络等待误伤 VLM 推理耗时。
 2. **`VIEWPORT_FOCUS_DRIFT`（Web 视口与焦点不变量）**：校验 `chrome-cdp` 实测 `innerWidth/innerHeight` 与目标视口一致且 `document.hasFocus() === true`。
 3. **`DEVICE_BUSY_CASCADE`（租约释放零级联）**：上一题超时或中止后，下一题若触发 HTTP `409 DEVICE_BUSY` 直接标红。
 4. **`MISSING_DUAL_VALUE` / 无帧假阳性拦截**：反幻觉负向题（`expectedOutcome === "fail"`）必须同时报出预期假值与实屏真值，且校验 `total_steps > 0` 与有效帧存在，杜绝断流报错歪打正着撞对 `fail`；有效帧按「任一 run 有有效帧或所有非中断 run 有有效帧」聚合，超时中断的 0 帧尾部 run 不再否决前面已完成 run 的证据；当会话遥测采集失败（`sessionAvailable=false` / `telemetryAvailable=false`）时只记录 `TELEMETRY_UNAVAILABLE` 软标记与 `telemetryWarnings`，不误挂该业务红线。

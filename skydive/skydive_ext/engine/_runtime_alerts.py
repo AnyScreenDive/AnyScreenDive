@@ -120,6 +120,30 @@ def local_patch_diff_ratio(
     return 0.0
 
 
+def horizontal_band_diff_ratio(
+    prev_jpg: bytes | None, curr_jpg: bytes, pt: tuple[int, int] | None, *, half_height: int = 48, channel_threshold: int = 25
+) -> float:
+    """Measure RGB pixel change across a full-width horizontal strip centered on ``pt[1] ± half_height``."""
+    if prev_jpg is None or pt is None or prev_jpg == curr_jpg:
+        return 0.0
+    with contextlib.suppress(Exception):
+        hh, py = max(8, int(half_height)), int(pt[1])
+        with Image.open(io.BytesIO(prev_jpg)) as ia, Image.open(io.BytesIO(curr_jpg)) as ib:
+            ra, rb = ia.convert("RGB"), ib.convert("RGB")
+            wa, ha = ra.size
+            if wa <= 0 or ha <= 0 or rb.size[0] <= 0 or rb.size[1] <= 0:
+                return 0.0
+            if rb.size != (wa, ha):
+                rb = rb.resize((wa, ha), Image.Resampling.BILINEAR)
+            box = (0, max(0, py - hh), wa, min(ha, py + hh))
+            if box[3] <= box[1]:
+                return 0.0
+            raw = ImageChops.difference(ra.crop(box), rb.crop(box)).tobytes()
+        if (total := len(raw) // 3) > 0:
+            return sum(1 for i in range(0, total * 3, 3) if max(raw[i], raw[i + 1], raw[i + 2]) >= channel_threshold) / float(total)
+    return 0.0
+
+
 def visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
     if prev_jpg is None or prev_jpg == curr_jpg:
         return 1.0 if prev_jpg is None else 0.0
@@ -150,17 +174,27 @@ def _action_point_and_verb(result: Any) -> tuple[str, Mapping[str, Any]]:
 
 
 def extract_action_point(
-    step_results: Sequence[Any], *, verbs: frozenset[str], include_drag_endpoint: bool = False
+    step_results: Sequence[Any], *, verbs: frozenset[str], include_drag_endpoint: bool = False,
+    prior_point: tuple[int, int] | None = None,
 ) -> tuple[tuple[int, int], int] | None:
-    """Return the last coordinate-bearing action point and its default local patch radius."""
+    """Return the last coordinate-bearing action point and its default local patch radius.
+
+    Coordinate-less text-entry/key actions (``type`` / ``input_text`` / ``press``) reuse ``prior_point``
+    (the most recent click/focus anchor in the same stage) so small control edits still receive a local patch anchor.
+    """
+    coordless_text = False
     for result in reversed(step_results):
         verb, args = _action_point_and_verb(result)
+        if verb in ("type", "input_text", "press", "clear_text", "paste") and verb in verbs:
+            coordless_text = True
         if verb in verbs and "x" in args and "y" in args:
             with contextlib.suppress(TypeError, ValueError):
                 return (int(args["x"]), int(args["y"])), (120 if verb in ("move", "hover") else 48)
         if include_drag_endpoint and verb == "drag" and "x2" in args and "y2" in args:
             with contextlib.suppress(TypeError, ValueError):
                 return (int(args["x2"]), int(args["y2"])), 48
+    if coordless_text and prior_point is not None:
+        return prior_point, 48
     return None
 
 
@@ -170,6 +204,7 @@ class PageChangeAssessment:
     visual_diff_ratio: float
     local_diff_ratio: float
     local_radius: int
+    band_diff_ratio: float = 0.0
 
 
 def assess_page_change(
@@ -181,16 +216,41 @@ def assess_page_change(
     local_threshold: float,
     radius: int = 48,
     channel_threshold: int = 25,
+    horizontal_band_half_height: int | None = None,
+    band_threshold: float | None = None,
 ) -> PageChangeAssessment:
-    """Combine full-screen diff with local action-patch diff into an objective change signal."""
+    """Combine full-screen diff, local action-patch diff, and optional wide horizontal band diff."""
     full_ratio = visual_diff_ratio(prev_jpg, curr_jpg)
     local_ratio = (
         local_patch_diff_ratio(prev_jpg, curr_jpg, action_point, radius=radius, channel_threshold=channel_threshold)
         if action_point is not None
         else 0.0
     )
-    changed = full_ratio >= full_threshold or (action_point is not None and local_ratio >= local_threshold)
-    return PageChangeAssessment(changed, round(full_ratio, 5), round(local_ratio, 5), radius if action_point is not None else 0)
+    band_ratio = (
+        horizontal_band_diff_ratio(
+            prev_jpg, curr_jpg, action_point, half_height=horizontal_band_half_height, channel_threshold=channel_threshold
+        )
+        if (action_point is not None and horizontal_band_half_height is not None and horizontal_band_half_height > 0)
+        else 0.0
+    )
+    eff_band_thresh = min(local_threshold, 0.001) if band_threshold is None else float(band_threshold)
+    changed = (
+        full_ratio >= full_threshold
+        or (action_point is not None and local_ratio >= local_threshold)
+        or (
+            action_point is not None
+            and horizontal_band_half_height is not None
+            and horizontal_band_half_height > 0
+            and band_ratio >= eff_band_thresh
+        )
+    )
+    return PageChangeAssessment(
+        changed,
+        round(full_ratio, 5),
+        round(local_ratio, 5),
+        radius if action_point is not None else 0,
+        round(band_ratio, 5),
+    )
 
 
 def chrome_bar_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
@@ -200,3 +260,54 @@ def chrome_bar_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
         raw = luma_diff_64x36(prev_jpg, curr_jpg)
         return max(sum(1 for v in raw[64 : 5 * 64] if v >= 15), sum(1 for v in raw[32 * 64 : 36 * 64] if v >= 15)) / 256.0
     return 1.0
+
+
+_OBSERVATION_MAX_CHARS = 1200
+_OBSERVATION_ITEM_KEYS = (
+    "tag", "type", "role", "id", "name", "label", "text", "fx", "fy",
+    "value", "selectedText", "checked", "selected", "options",
+)
+
+
+def _compact_tool_item(item: Any) -> Any:
+    if not isinstance(item, Mapping):
+        return item
+    out = {k: item[k] for k in _OBSERVATION_ITEM_KEYS if k in item and item[k] not in (None, "", [], {})}
+    return out or {k: v for k, v in list(item.items())[:8] if v not in (None, "", [], {})}
+
+
+def _format_tool_data_preview(data: Any) -> str:
+    if not isinstance(data, Mapping):
+        return ""
+    picked: dict[str, Any] = {}
+    for key in ("text", "elements", "controls", "count", "url", "currentUrl", "committedUrl", "status", "error"):
+        if key not in data or data[key] in (None, "", [], {}):
+            continue
+        val = data[key]
+        if isinstance(val, list):
+            picked[key] = [_compact_tool_item(x) for x in val[:16]]
+        elif isinstance(val, (str, int, float, bool)):
+            picked[key] = val
+    if not picked:
+        picked = {k: v for k, v in list(data.items())[:8] if v not in (None, "", [], {})}
+    if not picked:
+        return ""
+    with contextlib.suppress(Exception):
+        return json.dumps(picked, ensure_ascii=False, separators=(",", ":"), default=str)
+    return str(picked)
+
+
+def format_app_tool_observation(summary: Any, data: Any = None, *, max_chars: int = _OBSERVATION_MAX_CHARS) -> str:
+    """Combine a tool summary with a bounded compact structured preview of its data payload."""
+    head = " ".join(str(summary or "").split())
+    preview = _format_tool_data_preview(data)
+    if not preview:
+        return head[:max_chars]
+    head = head[: min(400, max(80, max_chars // 3))]
+    sep = " | data: "
+    room = max_chars - len(head) - len(sep)
+    if room <= 40:
+        return head[:max_chars]
+    if len(preview) > room:
+        preview = preview[: max(0, room - 1)].rstrip() + "…"
+    return f"{head}{sep}{preview}"

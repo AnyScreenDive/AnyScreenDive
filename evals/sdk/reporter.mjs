@@ -65,6 +65,20 @@ function pct(rate) {
   return `${(value * 100).toFixed(1)}%`;
 }
 
+function fmtUsd(value) {
+  const n = typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return `$${n.toFixed(4)}`;
+}
+
+function fmtCny(value) {
+  const n = typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return `¥${n.toFixed(4)}`;
+}
+
+function fmtMoney(usd, cny) {
+  return `${fmtUsd(usd)} / ${fmtCny(cny)}`;
+}
+
 function formatBucketTable(title, buckets) {
   const entries = Object.entries(buckets ?? {});
   if (entries.length === 0) return [];
@@ -81,16 +95,18 @@ function taskRow(record) {
   const tokens = asRecord(record.tokens) ?? {};
   const tel = asRecord(record.telemetry) ?? {};
   const health = asRecord(record.health) ?? {};
+  const cost = asRecord(record.cost) ?? {};
   const verdict = record.passed ? "PASS" : "FAIL";
   const redLines = Array.isArray(record.redLines) && record.redLines.length ? record.redLines.join(", ") : "-";
   const flags = Array.isArray(record.flags) && record.flags.length ? ` [${record.flags.join(", ")}]` : "";
   const title = String(record.title ?? "").length > 64 ? `${String(record.title).slice(0, 61)}...` : String(record.title ?? "");
   const cache = typeof tokens.cacheHitRate === "number" ? `${(tokens.cacheHitRate * 100).toFixed(1)}%` : "-";
+  const costCell = typeof cost.totalUsd === "number" ? fmtMoney(cost.totalUsd, cost.totalCny) : "-";
   return (
     `| ${escapeCell(record.taskId)} | ${escapeCell(title)} | ${escapeCell(record.track)} | ${verdict}${flags} | ` +
     `${record.healthScore ?? health.total ?? 0} | ${record.grade ?? gradeFor(record.healthScore)} | ${escapeCell(redLines)} | ` +
     `${tokens.piEffectiveTokens ?? tel.piEffectiveTokens ?? 0} | ${cache} | ${tel.totalSteps ?? 0} | ` +
-    `${tokens.skydiveTokens ?? tel.skydiveTokens ?? 0} |`
+    `${tokens.skydiveTokens ?? tel.skydiveTokens ?? 0} | ${costCell} |`
   );
 }
 
@@ -99,6 +115,7 @@ function buildSummary(aggregate, records, meta) {
   const mechanics = asRecord(aggregate.mechanicsTrack) ?? {};
   const health = asRecord(aggregate.health) ?? {};
   const tokens = asRecord(aggregate.tokens) ?? {};
+  const cost = asRecord(aggregate.costSummary) ?? {};
   const redLinesAgg = asRecord(aggregate.redLines) ?? {};
   const flags = asRecord(aggregate.flags) ?? {};
   const dimensions = asRecord(health.dimensions) ?? {};
@@ -109,6 +126,14 @@ function buildSummary(aggregate, records, meta) {
   if (meta.startedAt) lines.push(`- Started: ${escapeCell(meta.startedAt)}`);
   if (meta.finishedAt) lines.push(`- Finished: ${escapeCell(meta.finishedAt)}`);
   lines.push(`- Tasks: ${aggregate.totalTasks ?? records.length} (passed ${aggregate.passedTasks ?? 0})`);
+  lines.push(
+    `- Cost: ${fmtMoney(cost.totalUsd, cost.totalCny)} (Pi ${fmtUsd(cost.piUsd)} / Skydive ${fmtUsd(cost.skydiveUsd)})`,
+  );
+  lines.push(
+    `- Cost per pass: ${
+      typeof cost.costPerPassUsd === "number" ? fmtMoney(cost.costPerPassUsd, cost.costPerPassCny) : "-"
+    }`,
+  );
   const telemetryWarned = records.filter(
     (record) =>
       record.telemetryAvailable === false ||
@@ -165,7 +190,35 @@ function buildSummary(aggregate, records, meta) {
   lines.push(`| Prompt cache reads | ${tokens.cacheRead ?? 0} |`);
   lines.push(`| Prompt cache hit rate | ${typeof tokens.cacheHitRate === "number" ? pct(tokens.cacheHitRate) : "-"} |`);
   lines.push(`| Skydive tokens | ${tokens.skydiveTokens ?? 0} |`);
+  lines.push(`| Skydive input (uncached) tokens | ${tokens.skydiveInputTokens ?? 0} |`);
+  lines.push(`| Skydive cache-read tokens | ${tokens.skydiveCacheReadTokens ?? 0} |`);
+  lines.push(`| Skydive output tokens | ${tokens.skydiveOutputTokens ?? 0} |`);
   lines.push(`| Total effective tokens | ${tokens.totalTokens ?? 0} |`, "");
+
+  lines.push("## Cost Assessment", "");
+  lines.push("| Metric | Value |", "| :--- | ---: |");
+  lines.push(`| Total cost | ${fmtMoney(cost.totalUsd, cost.totalCny)} |`);
+  lines.push(`| Pi cost | ${fmtUsd(cost.piUsd)} (${pct(cost.piShare)}) |`);
+  lines.push(`| Skydive cost | ${fmtUsd(cost.skydiveUsd)} (${pct(cost.skydiveShare)}) |`);
+  lines.push(`| Average cost per task | ${fmtMoney(cost.avgPerTaskUsd, cost.avgPerTaskCny)} |`);
+  lines.push(
+    `| Cost per effective pass | ${
+      typeof cost.costPerPassUsd === "number" ? fmtMoney(cost.costPerPassUsd, cost.costPerPassCny) : "-"
+    } |`,
+  );
+  const overBudgetIds = Array.isArray(cost.overBudgetTaskIds) ? cost.overBudgetTaskIds : [];
+  lines.push(
+    `| Over-budget tasks | ${cost.overBudgetCount ?? 0}${overBudgetIds.length ? ` (${escapeCell(overBudgetIds.join(", "))})` : ""} |`,
+  );
+  const extrapolation = asRecord(cost.extrapolation) ?? {};
+  const curated18 = asRecord(extrapolation.curated18) ?? {};
+  const full100 = asRecord(extrapolation.full100) ?? {};
+  lines.push(`| Estimated cost (18-task curated) | ${fmtMoney(curated18.totalUsd, curated18.totalCny)} |`);
+  lines.push(`| Estimated cost (100-task full) | ${fmtMoney(full100.totalUsd, full100.totalCny)} |`);
+  if (typeof cost.estimatedTaskCount === "number" && cost.estimatedTaskCount > 0) {
+    lines.push(`| Tasks with estimated token split | ${cost.estimatedTaskCount} |`);
+  }
+  lines.push("");
 
   lines.push("## Hard Mechanical Red Lines", "");
   const counts = asRecord(redLinesAgg.counts) ?? {};
@@ -187,8 +240,8 @@ function buildSummary(aggregate, records, meta) {
 
   lines.push("## Per-Task Results", "");
   lines.push(
-    "| Task | Title | Track | Verdict | Health | Grade | Red Lines | Pi Tokens | Cache | Steps | Skydive Tokens |",
-    "| :--- | :--- | :--- | :--- | ---: | :---: | :--- | ---: | ---: | ---: | ---: |",
+    "| Task | Title | Track | Verdict | Health | Grade | Red Lines | Pi Tokens | Cache | Steps | Skydive Tokens | Cost($/¥) |",
+    "| :--- | :--- | :--- | :--- | ---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: |",
   );
   for (const record of records) lines.push(taskRow(record));
   lines.push("");
@@ -217,6 +270,7 @@ function compactTaskRow(record) {
     redLines: Array.isArray(record.redLines) ? record.redLines : [],
     flags: Array.isArray(record.flags) ? record.flags : [],
     tokens,
+    cost: record.cost ?? null,
     toolStats: asRecord(record.toolStats) ?? {},
     totalSteps: tel.totalSteps ?? 0,
     sessionId: record.sessionId ?? null,

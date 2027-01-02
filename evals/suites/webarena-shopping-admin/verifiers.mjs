@@ -14,9 +14,14 @@ function normalizeToolName(raw) {
 const KNOWN_CHROME_TOOLS = new Set([...CHROME_TOOLS].map((name) => normalizeToolName(name)));
 
 function safeDecode(url) { try { return decodeURIComponent(String(url || "")); } catch { return String(url || ""); } }
+const PASSIVE_UI_PERSISTENCE_RE = /\/mui\/bookmark\/save(?:\/|\?|$)/i;
 export function isWriteRequest(req) {
   const method = String(req?.method || "GET").toUpperCase();
-  return method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && /^https?:\/\//i.test(String(req?.url || ""));
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
+  const url = String(req?.url || "");
+  if (!/^https?:\/\//i.test(url)) return false;
+  if (method === "POST" && PASSIVE_UI_PERSISTENCE_RE.test(url)) return false;
+  return true;
 }
 export function extractJsonFromText(text) {
   if (typeof text !== "string" || !text.trim()) return null;

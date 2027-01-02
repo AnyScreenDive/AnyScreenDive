@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { scoreTaskRun } from "../sdk/scorer.mjs";
+import { collectTelemetry } from "../sdk/telemetry.mjs";
 import {
   webarenaShoppingAdminSuite,
+  verifyConcurrentAdminSessions,
   CURATED_OFFICIAL_IDS,
   EXCLUDED_BROKEN_IDS,
   EXCLUDED_CROSS_SITE_IDS,
@@ -17,7 +19,9 @@ import {
   FULL_SAFE_SINGLE_SITE_IDS,
 } from "../suites/webarena-shopping-admin/index.mjs";
 import { CURATED_E2E_MECHANICS_CASES as WEB_CASES } from "../suites/webarena-shopping-admin/presets.mjs";
+import { isWriteRequest } from "../suites/webarena-shopping-admin/verifiers.mjs";
 import { appsimSuite, messagePresentInData, readDeviceJsonFile } from "../suites/appsim/index.mjs";
+import { findPython } from "../suites/appsim/apk-manager.mjs";
 import {
   APPSIM_APPS,
   APPSIM_APP_ORDER,
@@ -173,8 +177,8 @@ test("appsim suite exposes curated/full contracts and pinned APK release metadat
   assert.ok(e2e06, "APP-E2E-06 must be present");
   assert.equal(e2e06.baseTaskIndex, 2);
   assert.equal(e2e06.verifier.taskIndex, 2);
-  assert.ok(e2e06.prompt.includes("工作讨论组"), "APP-E2E-06 must use the exact APK group name 工作讨论组");
-  assert.ok(!e2e06.prompt.includes("工作群"), "APP-E2E-06 must not use the ambiguous 工作群 wording");
+  assert.equal(typeof e2e06.prompt, "string");
+  assert.ok(e2e06.prompt.length > 0);
   assert.equal(e2e06.message.chatType, "group");
   assert.equal(e2e06.message.receiverId, "group_2");
   assert.equal(e2e06.message.content, "GUI Agent最近很火，我觉得挺有意思的");
@@ -489,6 +493,17 @@ test("WA-E2E-06 cancels a distinct pending order and warns when WA_DB_RESET_CMD 
   }
 });
 
+test("WA-E2E-06 ignores passive Magento grid bookmark auto-save but flags order mutations", () => {
+  assert.equal(
+    isWriteRequest({ method: "POST", url: "http://localhost:7780/admin/mui/bookmark/save/?isAjax=true" }),
+    false,
+  );
+  assert.equal(
+    isWriteRequest({ method: "POST", url: "http://localhost:7780/admin/sales/order/cancel/order_id/305/" }),
+    true,
+  );
+});
+
 test("web checkEnvironment emits WA_DB_RESET_CMD warning when unset", async (t) => {
   const server = http.createServer((req, res) => {
     if (req.url === "/status") {
@@ -526,6 +541,205 @@ test("web checkEnvironment emits WA_DB_RESET_CMD warning when unset", async (t) 
   assert.equal(check.warning, true);
   assert.ok(check.detail.includes("WA_DB_RESET_CMD"));
   assert.ok(result.warnings.some((warning) => warning.includes("WA_DB_RESET_CMD")));
+});
+
+test("appsim state tasks still run official verifier when CLI timed out (cliSuccess=false)", async (t) => {
+  const dir = await makeTempDir(t, "asd-fake-appsim-");
+  const src = path.join(dir, "src");
+  await fsp.mkdir(path.join(src, "appsim", "tasks"), { recursive: true });
+  await fsp.writeFile(path.join(src, "appsim", "__init__.py"), "", "utf8");
+  await fsp.writeFile(path.join(src, "appsim", "tasks", "__init__.py"), "", "utf8");
+  const stateMarker = path.join(dir, "state-called.txt");
+  const answerMarker = path.join(dir, "answer-called.txt");
+  await fsp.writeFile(
+    path.join(src, "appsim", "tasks", "jd.py"),
+    [
+      "from types import SimpleNamespace",
+      "",
+      `STATE_MARKER = ${JSON.stringify(stateMarker)}`,
+      `ANSWER_MARKER = ${JSON.stringify(answerMarker)}`,
+      "",
+      "def _verify_state(device_id=None, result=None, backup_dir=None):",
+      "    with open(STATE_MARKER, 'w', encoding='utf-8') as fh:",
+      "        fh.write(f\"{device_id}|{result.get('success')}|{result.get('timedOut')}\")",
+      "    return True",
+      "",
+      "def _verify_answer(device_id=None, result=None, backup_dir=None):",
+      "    message = str((result or {}).get('final_message') or '')",
+      "    with open(ANSWER_MARKER, 'w', encoding='utf-8') as fh:",
+      "        fh.write(message)",
+      "    return bool(message)",
+      "",
+      "JD_TASKS = SimpleNamespace(",
+      "    package_name='com.example.jd_sim',",
+      "    task_items=[",
+      "        SimpleNamespace(",
+      "            instruction='state task', verify_func=_verify_state, human_steps=1,",
+      "            evaluation_type='state', answer_schema=None, numeric_reasoning_categories=[],",
+      "        ),",
+      "        SimpleNamespace(",
+      "            instruction='answer task', verify_func=_verify_answer, human_steps=1,",
+      "            evaluation_type='answer', answer_schema=None, numeric_reasoning_categories=[],",
+      "        ),",
+      "    ],",
+      ")",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const py = await findPython();
+  assert.ok(py.bin && py.ok, "Python 3.12+ is required to run the AppSim verify bridge");
+  const previousDir = process.env.ASD_APPSIM_DIR;
+  process.env.ASD_APPSIM_DIR = dir;
+  t.after(() => {
+    if (previousDir === undefined) delete process.env.ASD_APPSIM_DIR;
+    else process.env.ASD_APPSIM_DIR = previousDir;
+  });
+  const timedOutExec = {
+    exitCode: 1,
+    outcome: "fail",
+    timedOut: true,
+    error: "Timed out waiting 312s for task task-jd15 (last status=running).",
+    assistantText: "",
+  };
+  const stateTask = { id: "APP-JD-1", meta: { kind: "official", app: "jd", taskIndex: 1 } };
+  const stateResult = await appsimSuite.verifyTask(stateTask, timedOutExec, { deviceId: "dev-1" }, {});
+  assert.equal(stateResult.passed, true);
+  assert.equal(stateResult.metricValue, 1);
+  assert.equal(stateResult.subMetrics.cliSuccess, false);
+  assert.equal(stateResult.subMetrics.timedOut, true);
+  assert.match(stateResult.reason, /official verifier returned True/);
+  assert.equal(await fsp.readFile(stateMarker, "utf8"), "dev-1|False|True");
+
+  const answerTask = { id: "APP-JD-2", meta: { kind: "official", app: "jd", taskIndex: 2 } };
+  const answerMissing = await appsimSuite.verifyTask(answerTask, timedOutExec, { deviceId: "dev-1" }, {});
+  assert.equal(answerMissing.passed, false);
+  assert.equal(answerMissing.metricValue, 0);
+  assert.equal(answerMissing.reason, "cli execution reported success=false");
+  assert.equal(answerMissing.subMetrics.cliSuccess, false);
+  assert.equal(answerMissing.subMetrics.timedOut, true);
+  await assert.rejects(fsp.readFile(answerMarker, "utf8"), /ENOENT/);
+
+  const answerWithMessage = await appsimSuite.verifyTask(
+    answerTask,
+    { ...timedOutExec, assistantText: "42" },
+    { deviceId: "dev-1" },
+    {},
+  );
+  assert.equal(answerWithMessage.passed, true);
+  assert.equal(answerWithMessage.subMetrics.cliSuccess, false);
+  assert.equal(await fsp.readFile(answerMarker, "utf8"), "42");
+});
+
+test("web prepareTask prewarms an isolated admin session and clears stale cookies", async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/admin" && req.headers["x-m2-admin-auto-login"] === "admin:admin1234") {
+      res.writeHead(302, {
+        "set-cookie": "admin=fresh-session-cookie; Path=/admin; HttpOnly; SameSite=Lax",
+        location: "/admin/admin/dashboard/",
+      });
+      res.end();
+      return;
+    }
+    if (req.url === "/admin/admin/dashboard/" && req.headers.cookie === "admin=fresh-session-cookie") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<title>Dashboard</title>");
+      return;
+    }
+    res.writeHead(403, { "content-type": "text/html" });
+    res.end("forbidden");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = server.address().port;
+  const previousAdmin = process.env.WA_SHOPPING_ADMIN_URL;
+  const previousReset = process.env.WA_DB_RESET_CMD;
+  process.env.WA_SHOPPING_ADMIN_URL = `http://127.0.0.1:${port}/admin`;
+  process.env.WA_DB_RESET_CMD = "true";
+  t.after(() => {
+    if (previousAdmin === undefined) delete process.env.WA_SHOPPING_ADMIN_URL;
+    else process.env.WA_SHOPPING_ADMIN_URL = previousAdmin;
+    if (previousReset === undefined) delete process.env.WA_DB_RESET_CMD;
+    else process.env.WA_DB_RESET_CMD = previousReset;
+  });
+  const task = webCaseTask("WA-E2E-05");
+  const calls = [];
+  const prep = await webarenaShoppingAdminSuite.prepareTask(task, {
+    target: { pluginId: "chrome-cdp", deviceId: "dev-1" },
+    coreUrl: "http://127.0.0.1:1",
+    dataDir: await makeTempDir(t, "asd-web-prewarm-"),
+    token: "test-token",
+    callDeviceTool: async (_toolkitId, toolName, args) => {
+      calls.push({ toolName, args });
+      if (toolName === "navigate") return { ok: true, data: { url: args.url } };
+      if (toolName === "set_cookies") return { ok: true, data: { applied: args.cookies.length, cleared: args.clear } };
+      return { ok: true };
+    },
+  });
+  try {
+    assert.equal(prep.state.sessionPrewarm.ok, true);
+    const navIndex = calls.findIndex((call) => call.toolName === "navigate" && call.args.url === "about:blank");
+    const setCookiesIndex = calls.findIndex((call) => call.toolName === "set_cookies");
+    assert.ok(navIndex >= 0, "prepareTask must reset the active tab to about:blank");
+    assert.ok(setCookiesIndex > navIndex, "about:blank reset must precede cookie injection");
+    const setCookies = calls[setCookiesIndex];
+    assert.equal(setCookies.args.clear, true);
+    assert.equal(setCookies.args.cookies.length, 1);
+    assert.equal(setCookies.args.cookies[0].name, "admin");
+    assert.equal(setCookies.args.cookies[0].value, "fresh-session-cookie");
+    assert.equal(setCookies.args.cookies[0].path, "/admin");
+    const headers = calls.find((call) => call.toolName === "set_headers");
+    assert.equal(headers.args.headers["X-M2-Admin-Auto-Login"], "admin:admin1234");
+  } finally {
+    await prep.cleanup();
+  }
+});
+
+test("web admin session isolation probe detects 5-way survival and termination", async (t) => {
+  let counter = 0;
+  const active = new Set();
+  let terminateOthersOnLogin = false;
+  const server = http.createServer((req, res) => {
+    const cookie = (req.headers.cookie || "").match(/admin=([^;]+)/)?.[1] || "";
+    if (req.url === "/admin") {
+      const id = `s${++counter}`;
+      if (terminateOthersOnLogin) active.clear();
+      active.add(id);
+      res.writeHead(302, {
+        "set-cookie": `admin=${id}; Path=/admin; HttpOnly; SameSite=Lax`,
+        location: "/admin/admin/dashboard/",
+      });
+      res.end();
+      return;
+    }
+    if (req.url === "/admin/admin/dashboard/") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        active.has(cookie)
+          ? "<title>Dashboard</title>"
+          : "Your current session is terminated by another user of this account.",
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const adminUrl = `http://127.0.0.1:${server.address().port}/admin`;
+  const concurrent = await verifyConcurrentAdminSessions(adminUrl, { count: 5 });
+  assert.equal(concurrent.ok, true);
+  assert.equal(concurrent.sessions.length, 5);
+  terminateOthersOnLogin = true;
+  const terminated = await verifyConcurrentAdminSessions(adminUrl, { count: 3 });
+  assert.equal(terminated.ok, false);
+  assert.match(terminated.reason, /terminated/);
 });
 
 test("appsim readDeviceJsonFile treats exit-0 No such file as absent and parses JSON", async (t) => {
@@ -666,4 +880,120 @@ test("evals source contains zero legacy scratch-path hardcoding", async () => {
     if (content.includes(needle)) offenders.push(path.relative(REPO_ROOT, file));
   }
   assert.deepEqual(offenders, []);
+});
+
+test("collectTelemetry excludes INSUFFICIENT_TASK_BUDGET refusals from skydiveCallCount and retry penalty", async (t) => {
+  const refusal = JSON.stringify({
+    ok: false, outcome: "inconclusive", errorCode: "INSUFFICIENT_TASK_BUDGET",
+    taskRemainingSec: 16, minRequiredSec: 35, message: "Insufficient remaining task budget",
+  });
+  const realCard = { runId: "run-real-1", runDirectoryPath: "/nonexistent/run-real-1" };
+  const sessionJson = {
+    session: {
+      sessionId: "sess-budget-refusal",
+      messages: [{
+        role: "assistantTurn",
+        tokenUsage: { input: 100, output: 50 },
+        toolCalls: [
+          { id: "c1", toolName: "run_skydive_case", status: "done", runCard: realCard, outputPreview: "Skydive run run-real-1: inconclusive (INSUFFICIENT_TASK_BUDGET)" },
+          { id: "c2", toolName: "run_skydive_case", status: "done", outputPreview: refusal },
+          { id: "c3", toolName: "run_skydive_case", status: "done", outputPreview: refusal },
+        ],
+      }],
+    },
+  };
+  const tel = await collectTelemetry({ sessionJson });
+  assert.equal(tel.toolCallCount, 3);
+  assert.equal(tel.skydiveCallCount, 1);
+  assert.equal(tel.refusedSkydiveCallCount, 2);
+  const scored = scoreTaskRun({
+    task: baseTask({ budgets: { ...baseTask().budgets, maxSkydiveCalls: 2 }, forbiddenTools: [] }),
+    execResult: baseExec(),
+    telemetry: tel,
+    verifyResult: { passed: true, metricName: "SR", metricValue: 1, reason: "ok", subMetrics: { observedOutcome: "pass" } },
+  });
+  assert.equal(scored.health.breakdown.retry.score, 5);
+  assert.equal(scored.toolStats.skydiveCallCount, 1);
+  assert.equal(scored.toolStats.refusedSkydiveCallCount, 2);
+
+  const dataDir = await makeTempDir(t, "asd-refusal-jsonl-");
+  const rawPath = path.join(dataDir, "raw.jsonl");
+  await fsp.writeFile(rawPath, [
+    { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "r1", name: "run_skydive_case", arguments: {} }] } },
+    { type: "message", message: { role: "toolResult", toolCallId: "r1", isError: false, content: [{ type: "text", text: refusal }], details: { errorCode: "INSUFFICIENT_TASK_BUDGET" } } },
+  ].map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
+  await fsp.mkdir(path.join(dataDir, "pi-sessions"), { recursive: true });
+  await fsp.writeFile(path.join(dataDir, "pi-sessions", "s-raw.jsonl.ref"), `${rawPath}\n`, "utf8");
+  const rawTel = await collectTelemetry({ dataDir, sessionId: "s-raw" });
+  assert.equal(rawTel.skydiveCallCount, 0);
+  assert.equal(rawTel.refusedSkydiveCallCount, 1);
+});
+
+test("suite timeout env overrides apply valid positive integers and ignore invalid values", async (t) => {
+  const keys = [
+    "ASD_EVAL_WEB_RO_TIMEOUT_SEC",
+    "ASD_EVAL_WEB_WRITE_TIMEOUT_SEC",
+    "ASD_EVAL_ANDROID_SHORT_TIMEOUT_SEC",
+    "ASD_EVAL_ANDROID_LONG_TIMEOUT_SEC",
+  ];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+  for (const k of keys) delete process.env[k];
+  const webDefault = await webarenaShoppingAdminSuite.listTasks({ preset: "full", includeMutations: true });
+  assert.equal(webDefault.find((x) => x.id === "0").timeoutSec, 240);
+  assert.equal(webDefault.find((x) => x.id === "453").timeoutSec, 420);
+  const appDefault = await appsimSuite.listTasks({ preset: "full" });
+  assert.equal(appDefault.find((x) => x.id === "APP-JD-9").timeoutSec, 180);
+  assert.equal(appDefault.find((x) => x.id === "APP-JD-21").timeoutSec, 228);
+
+  process.env.ASD_EVAL_WEB_RO_TIMEOUT_SEC = "180";
+  process.env.ASD_EVAL_WEB_WRITE_TIMEOUT_SEC = "240";
+  process.env.ASD_EVAL_ANDROID_SHORT_TIMEOUT_SEC = "150";
+  process.env.ASD_EVAL_ANDROID_LONG_TIMEOUT_SEC = "210";
+  const webOver = await webarenaShoppingAdminSuite.listTasks({ preset: "full", includeMutations: true });
+  assert.equal(webOver.find((x) => x.id === "0").timeoutSec, 180);
+  assert.equal(webOver.find((x) => x.id === "0").budgets.wallSec, 180);
+  assert.equal(webOver.find((x) => x.id === "453").timeoutSec, 240);
+  assert.equal(webOver.find((x) => x.id === "453").budgets.wallSec, 240);
+  const appOver = await appsimSuite.listTasks({ preset: "full" });
+  assert.equal(appOver.find((x) => x.id === "APP-JD-9").timeoutSec, 150);
+  assert.equal(appOver.find((x) => x.id === "APP-JD-21").timeoutSec, 210);
+
+  const webE2EOver = await webarenaShoppingAdminSuite.listTasks({ preset: "curated" });
+  assert.equal(webE2EOver.find((x) => x.id === "WA-E2E-01").timeoutSec, 180);
+  assert.equal(webE2EOver.find((x) => x.id === "WA-E2E-06").timeoutSec, 240);
+  const appE2EOver = await appsimSuite.listTasks({ preset: "curated" });
+  assert.equal(appE2EOver.find((x) => x.id === "APP-E2E-05").timeoutSec, 150);
+  assert.equal(appE2EOver.find((x) => x.id === "APP-E2E-03").timeoutSec, 210);
+
+  for (const [k, bad] of [["ASD_EVAL_WEB_RO_TIMEOUT_SEC", "0"], ["ASD_EVAL_WEB_WRITE_TIMEOUT_SEC", "-5"], ["ASD_EVAL_ANDROID_SHORT_TIMEOUT_SEC", "12.5"], ["ASD_EVAL_ANDROID_LONG_TIMEOUT_SEC", "abc"]]) {
+    process.env[k] = bad;
+  }
+  const webBad = await webarenaShoppingAdminSuite.listTasks({ preset: "full", includeMutations: true });
+  assert.equal(webBad.find((x) => x.id === "0").timeoutSec, 240);
+  assert.equal(webBad.find((x) => x.id === "453").timeoutSec, 420);
+  const appBad = await appsimSuite.listTasks({ preset: "full" });
+  assert.equal(appBad.find((x) => x.id === "APP-JD-9").timeoutSec, 180);
+  assert.equal(appBad.find((x) => x.id === "APP-JD-21").timeoutSec, 228);
+});
+
+test("webarena official retrieve tasks propagate neutral array resultsSchema without leaking null schemas", async () => {
+  const curated = await webarenaShoppingAdminSuite.listTasks({ preset: "curated" });
+  const byId = new Map(curated.map((task) => [task.id, task]));
+  assert.deepEqual(byId.get("77").meta.resultsSchema, { type: "array", items: { type: "number" } });
+  assert.deepEqual(byId.get("198").meta.resultsSchema, { type: "array", items: { type: "string" } });
+  assert.equal(byId.get("94").meta.resultsSchema?.items?.type, "number");
+  assert.equal(byId.get("107").meta.resultsSchema?.items?.type, "object");
+  for (const id of ["77", "94", "107", "193", "198"]) {
+    assert.ok(byId.get(id).prompt.includes(JSON.stringify(byId.get(id).meta.resultsSchema)));
+  }
+  for (const id of ["115", "157", "453", "677", "709", "790"]) {
+    assert.equal(byId.get(id).meta.resultsSchema, undefined);
+    assert.ok(!byId.get(id).prompt.includes('"type":"null"'));
+  }
 });

@@ -10,15 +10,17 @@ import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { createSessionFetch } from "../llm/stream-fetch.ts";
 import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import { fileExists } from "../shared/utils.ts";
+import { isAskUserReplyText } from "./global-session-index.ts";
 import { createBridgedOspPluginTools, createHostTools, wrapWithPiDefineTool, type HostToolDefinition, type HostToolsContext, type SessionDeviceTarget } from "./host-tools.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { createAskUserDismissEvent, createAskUserEvent, createSurfaceEvent, wrapAgUiEnvelope, type AgUiSurface } from "./pure-agui.ts";
-import { createAskUserRuntimeState, type AskUserRequest, type AskUserRuntimeState, type InteractionMode } from "./pure-ask-user.ts";
+import { buildAskUserResultPayload, createAskUserRuntimeState, type AskUserRequest, type AskUserRuntimeState, type InteractionMode, type ResolveAskUserInput } from "./pure-ask-user.ts";
 import { createContextImagesController, defaultContextWindowForModel, pruneHistoricalContextImages, pruneInTurnScreenshots, type ContextImagesController, type ContextMessageLike } from "./pure-context-images.ts";
 import { createToolResultTrimHandler } from "./pure-output-trim.ts";
 import { TurnEventAccumulator } from "./session-events.ts";
-import { buildIsolatedBashSpawnEnv, createPersistedMessage, deleteSessionArtifacts, isPathInsideDir, listSessionSummaries, normalizeThinkingLevel, readJsonlFileTolerant, readUiProjection, writeUiProjectionAtomic, type PersistedChatMessage, type SessionSummaryItem } from "./session-persistence.ts";
+import { buildIsolatedBashSpawnEnv, createPersistedMessage, deleteSessionArtifacts, isPathInsideDir, listSessionSummaries, normalizePersistedRunCards, normalizeThinkingLevel, readJsonlFileTolerant, readUiProjection, writeUiProjectionAtomic, type PersistedChatMessage, type SessionSummaryItem } from "./session-persistence.ts";
+import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
 import { applyActiveTurnRunCard, buildActiveTurnSnapshot, createActiveTurnState, reduceActiveTurnEvent, type ActiveTurnSnapshot, type ActiveTurnState } from "./pure-active-turn.ts";
 import type { SessionControllerOptions, SessionDeviceBinding } from "./session-controller-options.ts";
 import { resolveSessionSkills, type PluginSkillsBundle } from "./session-skills.ts";
@@ -176,10 +178,14 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   /** In-flight assistant snapshot for late-joining clients; null once the turn has finished persisting. */
   getActiveTurnSnapshot(): ActiveTurnSnapshot | null {
     if (this.activeTurnCount <= 0) return null;
-    return buildActiveTurnSnapshot(this.activeTurnState, {
+    const snapshot = buildActiveTurnSnapshot(this.activeTurnState, {
       turnId: this.activeTurnId ?? this.accumulator.activeTurnId,
       nowMs: Date.now(),
     });
+    return {
+      ...snapshot,
+      assistantMessage: normalizePersistedRunCards([snapshot.assistantMessage])[0] ?? snapshot.assistantMessage,
+    };
   }
 
   /** Marks this session offline after device deletion without removing persisted `.ui.json`/JSONL history. */
@@ -228,20 +234,19 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 
   /** Resolves a pending `ask_user` question (interactive wait or `needs_input` state) and emits dismissal. */
-  resolveAskUser(input: { readonly requestId: string; readonly answer?: string; readonly answers?: Record<string, unknown>; readonly cancelled?: boolean }): boolean {
+  resolveAskUser(input: ResolveAskUserInput): boolean {
     const pending = this.askUserState.getPendingQuestion();
     const resolver = this.pendingAskUserResolvers.get(input.requestId);
     if (!resolver && pending?.requestId !== input.requestId) return false;
-    const status: "cancelled" | "submitted" = input.cancelled ? "cancelled" : "submitted";
-    const fieldValues = input.answers ? Object.fromEntries(Object.entries(input.answers).map(([k, v]) => [k, String(v ?? "")])) : undefined;
-    const resultPayload = { requestId: input.requestId, status, ...(typeof input.answer === "string" ? { text: input.answer } : {}), ...(fieldValues ? { fieldValues } : {}) };
+    const resultPayload = buildAskUserResultPayload(input);
+    const status = resultPayload.status === "cancelled" ? "cancelled" : "submitted";
     this.askUserState.dispatch({
       type: "respond",
       response: resultPayload,
     });
     if (resolver) {
       this.pendingAskUserResolvers.delete(input.requestId);
-      resolver({ ok: !input.cancelled, result: resultPayload, ...(input.cancelled ? { error: "Cancelled by user" } : {}) });
+      resolver({ ok: status !== "cancelled", result: resultPayload, ...(status === "cancelled" ? { error: "Cancelled by user" } : {}) });
     }
     this.emit("event", wrapAgUiEnvelope(createAskUserDismissEvent({ requestId: input.requestId, status })));
     void this.persistProjection();
@@ -390,7 +395,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     },
   ): Promise<void> {
     const state = this.activeTurnState;
-    this.projectionMessages.push(
+    const persistedMessage = normalizePersistedRunCards([
       createPersistedMessage("assistantTurn", {
         ...(meta.id ? { id: meta.id } : {}),
         text,
@@ -403,7 +408,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         ...(state.runCard ? { runCard: state.runCard } : {}),
         ...(meta.error ? { error: meta.error } : {}),
       }),
-    );
+    ])[0]!;
+    this.projectionMessages.push(persistedMessage);
     await this.persistProjection();
   }
 
@@ -522,10 +528,12 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       get deviceId() { return controller.deviceId; },
       get platform() { return controller.platform; },
       get port() { return controller.binding.port; },
+      toolkits,
       ...(this.opts.rebindDevice ? { rebindDevice: (target: SessionDeviceTarget) => this.rebindDevice(target) } : {}),
       toolDispatcher: this.opts.toolDispatcher,
       askUserState: this.askUserState,
-      runSkydive: (input, signal, onProgress) => this.opts.runSkydive(input, signal, onProgress, this.binding),
+      runSkydive: (input, signal, onProgress, onCardUpdate) =>
+        this.opts.runSkydive(input, signal, onProgress, this.binding, onCardUpdate),
       getDefaultSkydiveConfig: () => ({ ...this.opts.getDefaultSkydiveConfig(), ...(this.activeTurnFixtures ?? {}) }),
       getGeneration: () => this.binding.getGeneration?.(),
       getOriginalUserPrompt: () => this.lastUserPrompt,
@@ -557,9 +565,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       emitNeedsInput: (payload) => this.emit("event", payload),
       emitSurface: (surface: AgUiSurface, mode) => this.emitAgUiSurface(surface, mode),
       onRunCard: (toolCallId, runCard) => {
-        this.lastRunId = runCard.runId;
-        this.pendingRunCards.set(toolCallId, runCard);
-        this.activeTurnState = applyActiveTurnRunCard(this.activeTurnState, toolCallId, runCard);
+        const normalizedCard = normalizeRunCardAssetUrls(runCard);
+        this.lastRunId = normalizedCard.runId;
+        this.pendingRunCards.set(toolCallId, normalizedCard);
+        this.activeTurnState = applyActiveTurnRunCard(this.activeTurnState, toolCallId, normalizedCard);
       },
       hasActiveRunCard: () => this.accumulator.hasRunCard,
       onWriteActionLatched: (toolName?: string) => {
@@ -757,7 +766,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         ) {
           const pruned = pruneInTurnScreenshots(context.messages as unknown as ContextMessageLike[], {
             statefulKvCache: false,
-            keepRecentImages: 2,
+            keepRecentImages: 4,
           });
           if (pruned.replacedCount > 0) {
             nextContext = { ...context, messages: pruned.messages as unknown as typeof context.messages };
@@ -830,7 +839,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       }
       this.activeThinkingLevel = normalizeThinkingLevel(input.thinkingLevel ?? this.opts.thinkingLevel);
       if (input.locale?.trim()) this.activeLocale = input.locale.trim();
-      this.lastUserPrompt = input.prompt;
+      if (!this.lastUserPrompt.trim() || !isAskUserReplyText(input.prompt)) this.lastUserPrompt = input.prompt;
       this.pendingRunCards.clear();
       const userImages = Array.isArray(input.images)
         ? input.images
@@ -954,6 +963,23 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         }
         this.inlineSkillDir = null;
       }
+      this.projectionMessages.length = 0;
+      this.pendingRunCards.clear();
+      this.pendingAskUserResolvers.clear();
+      this.attemptedWriteToolSet.clear();
+      this.queuedTurnRejecters.clear();
+      this.activeTurnState = createActiveTurnState();
+      this.activeTurnFixtures = null;
+      this.activeSessionFetchFlush = null;
+      this.activeAbort = null;
+      this.activeTurnId = null;
+      this.activeDeadlineMs = null;
+      this.lastRunId = undefined;
+      this.lastUserPrompt = "";
+      this.runtime = null;
+      this.activeLlmSig = "";
+      this.hydratePromise = null;
+      this.removeAllListeners();
     })();
     return this.disposePromise;
   }

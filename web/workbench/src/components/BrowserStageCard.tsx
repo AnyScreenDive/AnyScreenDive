@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   Camera,
@@ -10,7 +10,6 @@ import {
   Maximize2,
   Minimize2,
   RotateCw,
-  WifiOff,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -79,6 +78,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const [tel, setTel] = useState<MediaTelemetry>(INITIAL_MEDIA_TELEMETRY);
   const [capturing, setCapturing] = useState(false);
   const [isUrlFocused, setIsUrlFocused] = useState(false);
+  const handleLiveHandleReady = useCallback((h: LiveViewportHandle | null) => {
+    handleRef.current = h;
+  }, []);
 
   const liveView = p.device.liveView ?? null;
   const liveViewPath =
@@ -143,7 +145,8 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   );
   const aspectW = stableAspect.width;
   const aspectH = stableAspect.height;
-  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28);
+  const hasDockedHud = Boolean(p.isAIActive && p.diveHUD);
+  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28 + (hasDockedHud ? 42 : 0));
 
   useLayoutEffect(() => {
     if (!liveViewPath || logicalW <= 0 || logicalH <= 0) return;
@@ -154,7 +157,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   const connected = liveViewPath ? isLiveReady && liveConnected : tel.connected;
   const trimmedUrl = (p.currentUrl || "").trim();
   const isBlank =
-    isLiveReady && !isNavLoading && connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl === "about:blank";
+    isLiveReady && !isNavLoading && connected && (liveViewPath || tel.decodedFrames > 0) && trimmedUrl.toLowerCase() === "about:blank";
 
   const statusColor = liveViewPath && viewState === "preparing"
     ? "var(--wb-accent)"
@@ -225,12 +228,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             WebkitBackdropFilter: "var(--wb-glass-filter)",
           }}
         >
-          <div className="hidden @[320px]:flex items-center gap-[6px] pr-1 shrink-0" aria-hidden="true">
-            <span className="w-[10px] h-[10px] rounded-full bg-[#ff5f57] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
-            <span className="w-[10px] h-[10px] rounded-full bg-[#febc2e] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
-            <span className="w-[10px] h-[10px] rounded-full bg-[#28c840] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
-          </div>
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 pl-0.5">
             <LiveStatusDot color={statusColor} isActive={connected} />
             <span className="text-[12.5px] font-semibold truncate min-w-0" title={p.device.name}>
               {p.device.name}
@@ -295,7 +293,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             <button
               type="button"
               className={`hidden @[340px]:inline-flex ${ICON_BTN_BASE}`}
-              disabled={!connected || !isLiveReady}
+              disabled={!connected || !isLiveReady || isNavLoading}
               onClick={() => p.onAction("back")}
               title={t("viewport.browserBack", "Back")}
               aria-label={t("viewport.browserBack", "Back")}
@@ -305,7 +303,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             <button
               type="button"
               className={`hidden @[340px]:inline-flex ${ICON_BTN_BASE}`}
-              disabled={!connected || !isLiveReady}
+              disabled={!connected || !isLiveReady || isNavLoading}
               onClick={() => p.onAction("forward")}
               title={t("viewport.browserForward", "Forward")}
               aria-label={t("viewport.browserForward", "Forward")}
@@ -333,8 +331,6 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             <span className="inline-flex items-center shrink-0 text-wb-muted" aria-hidden="true">
               {liveViewPath && (viewState === "unavailable" || viewState === "unauthorized") ? (
                 <AlertCircle size={11} className="text-wb-red" />
-              ) : !connected && isLiveReady ? (
-                <WifiOff size={11} className="text-wb-orange" />
               ) : displayedUrl.startsWith("https://") ? (
                 <Lock size={10.5} className="text-wb-green" />
               ) : (
@@ -345,6 +341,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               ref={urlInputRef}
               className="flex-1 min-w-0 h-full border-0 outline-none bg-transparent text-[11.5px] wb-mono text-wb-text truncate disabled:cursor-not-allowed"
               placeholder={t("viewport.urlPlaceholder", "Enter URL…")}
+              aria-label={t("viewport.addressBar", "Address bar")}
               title={displayedUrl || undefined}
               disabled={!isLiveReady}
               value={displayedUrl}
@@ -356,26 +353,29 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
                 setIsUrlFocused(false);
                 p.onUrlFocusChange?.(false);
               }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsUrlFocused(false);
+                  p.onUrlFocusChange?.(false);
+                  e.currentTarget.blur();
+                }
+              }}
               onChange={(e) => p.onUrlDraftChange(e.target.value)}
               spellCheck={false}
             />
             {liveViewPath ? (
-              viewState === "ready" ? (
-                <span className="hidden @[400px]:inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
-                  <span className={`w-[5.5px] h-[5.5px] rounded-full ${liveConnected ? "bg-wb-green" : "bg-wb-orange"}`} />
-                  <span>{liveConnected ? t("viewport.live", "Live") : t("viewport.connectingShort", "Connecting")}</span>
+              viewState === "ready" && liveConnected ? (
+                <span className="hidden @[420px]:inline-flex items-center px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+                  {t("viewport.live", "Live")}
                 </span>
               ) : null
-            ) : tel.decodedFrames > 0 || connected ? (
-              <span className="hidden @[400px]:inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
-                <span className={`w-[5.5px] h-[5.5px] rounded-full ${tel.decodedFrames > 0 ? "bg-wb-green" : "bg-wb-orange"}`} />
-                <span>
-                  {tel.decodedFrames > 0
-                    ? tel.fps > 1 || (tel.fps === 1 && !tel.tier.startsWith("webcodecs-"))
-                      ? `${tel.fps}fps`
-                      : t("viewport.live", "Live")
-                    : t("viewport.connectingShort", "Connecting")}
-                </span>
+            ) : tel.decodedFrames > 0 ? (
+              <span className="hidden @[420px]:inline-flex items-center px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+                {tel.fps > 1 || (tel.fps === 1 && !tel.tier.startsWith("webcodecs-"))
+                  ? `${tel.fps}fps`
+                  : t("viewport.live", "Live")}
               </span>
             ) : null}
           </div>
@@ -522,9 +522,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               variant="bare"
               onGeneration={p.onGeneration}
               onTelemetry={setTel}
-              onHandleReady={(h) => {
-                handleRef.current = h;
-              }}
+              onHandleReady={handleLiveHandleReady}
             />
           )}
           {navError && (
@@ -567,9 +565,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           )}
         </div>
       </div>
-      {p.isAIActive && p.diveHUD && (
-        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex items-center justify-center">
-          <div className="pointer-events-auto">{p.diveHUD}</div>
+      {hasDockedHud && (
+        <div className="mt-3 max-w-full flex items-center justify-center z-20 shrink-0">
+          {p.diveHUD}
         </div>
       )}
     </div>

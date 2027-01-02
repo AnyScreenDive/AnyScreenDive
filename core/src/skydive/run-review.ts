@@ -29,6 +29,77 @@ export async function resolveReviewRun(runsDir: string, id: unknown): Promise<st
   return dir;
 }
 
+export interface ExecutedWriteFramePair {
+  readonly preFrame?: string;
+  readonly postFrame?: string;
+}
+
+export interface ExecutedWriteFacts {
+  readonly hasWriteAction: boolean;
+  readonly attemptedWriteTools: string[];
+  readonly frames: ExecutedWriteFramePair[];
+}
+
+function resolveContainedFrame(dir: string, raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  const abs = path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(dir, trimmed.replace(/\\/g, "/"));
+  const rel = path.relative(dir, abs);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel) ? abs : undefined;
+}
+
+/** Reads executed write-action facts and pre/post frame paths from a run's `summary.json`. */
+export async function readExecutedWriteFacts(runDir: string): Promise<ExecutedWriteFacts | null> {
+  if (!runDir.trim()) return null;
+  const dir = path.resolve(runDir);
+  const summaryPath = path.join(dir, "summary.json");
+  if (
+    !(await lstat(summaryPath).catch(() => null))?.isFile() ||
+    !(await isContainedFile(dir, summaryPath))
+  ) {
+    return null;
+  }
+  let summary: Record<string, unknown>;
+  try {
+    summary = JSON.parse(await readFile(summaryPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const meta = summary.meta && typeof summary.meta === "object" ? (summary.meta as Record<string, unknown>) : {};
+  const hasWriteAction =
+    summary.has_write_action === true || summary.hasWriteAction === true || meta.has_write_action === true;
+  const rawTools = Array.isArray(summary.attempted_write_tools)
+    ? summary.attempted_write_tools
+    : Array.isArray(summary.attemptedWriteTools)
+      ? summary.attemptedWriteTools
+      : Array.isArray(meta.attempted_write_tools)
+        ? meta.attempted_write_tools
+        : [];
+  const attemptedWriteTools = [...new Set(rawTools.filter((t): t is string => typeof t === "string" && t.trim().length > 0))];
+  const frames: ExecutedWriteFramePair[] = [];
+  const stages = Array.isArray(summary.stages) ? summary.stages : [];
+  for (const rawStage of stages) {
+    if (!rawStage || typeof rawStage !== "object") continue;
+    const stage = rawStage as Record<string, unknown>;
+    const entries = [
+      ...(Array.isArray(stage.actions) ? stage.actions : []),
+      ...(Array.isArray(stage.ticks) ? stage.ticks : []),
+      stage,
+    ];
+    for (const raw of entries) {
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as Record<string, unknown>;
+      const preFrame = resolveContainedFrame(dir, rec.pre_frame_rel ?? rec.pre_frame ?? rec.preFramePath);
+      const postFrame = resolveContainedFrame(dir, rec.post_frame_rel ?? rec.post_frame ?? rec.postFramePath);
+      if (!preFrame && !postFrame) continue;
+      frames.push({ ...(preFrame ? { preFrame } : {}), ...(postFrame ? { postFrame } : {}) });
+      if (frames.length >= 4) break;
+    }
+    if (frames.length >= 4) break;
+  }
+  return { hasWriteAction, attemptedWriteTools, frames };
+}
+
 export async function assertWriteRetryAllowed(runsDir: string, id: string, allow?: boolean): Promise<void> {
   if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) {
     throw new Error("Specify a valid completed run ID");

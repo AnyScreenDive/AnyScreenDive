@@ -1,5 +1,6 @@
+import { chatPick } from "./chatI18n.ts";
 import {
-  summarizeRunAssertionCounts, type SwiftMergedRetry, type SwiftMergedSegment,
+  isStageSuperseded, summarizeRunAssertionCounts, type SwiftMergedRetry, type SwiftMergedSegment,
   type SwiftPiStageReview, type SwiftRunCard, type SwiftStageItem,
 } from "../types.ts";
 
@@ -19,7 +20,7 @@ const normIndices = (xs: Iterable<number>): number[] =>
   Array.from(new Set(Array.from(xs).filter(isPos).map(Math.trunc))).sort((a, b) => a - b);
 
 function formatSegmentLabels(idx: number, raw?: string | null) {
-  const shortLabel = `续段 ${idx}`;
+  const shortLabel = chatPick(`Seg ${idx}`, `续段 ${idx}`);
   const esc = String(idx).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const stripped = (raw ?? "").trim().replace(new RegExp(`^(?:续段|segment)\\s*${esc}\\s*[:：·\\-—]?\\s*`, "i"), "").trim();
   if (!stripped) return { label: shortLabel, shortLabel, detailLabel: null };
@@ -29,9 +30,11 @@ function formatSegmentLabels(idx: number, raw?: string | null) {
 }
 
 function formatRetryLabels(indices: number[]) {
-  if (!indices.length) return { label: "补跑录屏", shortLabel: "补跑", detailLabel: null };
-  const shortLabel = indices.length <= 2 ? `补跑 S${indices.join(",")}` : `补跑 ${indices.length}步`;
-  return { label: `补跑 S${indices.join(",")}`, shortLabel, detailLabel: null };
+  if (!indices.length) return { label: chatPick("Retry clip", "补跑录屏"), shortLabel: chatPick("Retry", "补跑"), detailLabel: null };
+  const shortLabel = indices.length <= 2
+    ? chatPick(`Retry S${indices.join(",")}`, `补跑 S${indices.join(",")}`)
+    : chatPick(`Retry ${indices.length} stages`, `补跑 ${indices.length} 阶段`);
+  return { label: chatPick(`Retry S${indices.join(",")}`, `补跑 S${indices.join(",")}`), shortLabel, detailLabel: null };
 }
 
 export function resolveStageTargetSec(stage: SwiftStageItem, target?: RunVideoSource | null): number | null {
@@ -103,7 +106,7 @@ export function resolveRunVideoSources(card: SwiftRunCard): RunVideoSource[] {
       sources.push(s);
     }
   };
-  const active = (card.stages ?? []).filter((s) => !s.isSuperseded);
+  const active = (card.stages ?? []).filter((s) => s.index > 0 && !isStageSuperseded(s));
   const segs = Array.isArray(card.segments) ? [...card.segments].sort((a, b) => a.segmentIndex - b.segmentIndex) : [];
   const segOwned = new Set<number>();
   const segMap = new Map<number, number[]>();
@@ -116,7 +119,7 @@ export function resolveRunVideoSources(card: SwiftRunCard): RunVideoSource[] {
   const primaryUrl = normUrl(card.videoURLString);
   if (primaryUrl) {
     push({
-      id: "primary", label: "主录屏", shortLabel: "主录屏", detailLabel: null, url: primaryUrl, kind: "primary",
+      id: "primary", label: chatPick("Primary", "主录屏"), shortLabel: chatPick("Primary", "主录屏"), detailLabel: null, url: primaryUrl, kind: "primary",
       stageIndices: normIndices(primaryStages.map((s) => s.index)), segmentIndex: 1,
       timelineSec: estimatePrimaryTimelineSec(card, primaryStages, segs), passed: card.status === "passed", posterUrl: normUrl(card.posterURLString),
     });
@@ -156,7 +159,7 @@ export function resolveVideoTargetForStage(
   const sources = precomputed ?? resolveRunVideoSources(card);
   if (!sources.length) return null;
   const stages = card.stages ?? [];
-  const stage = stages.find((s) => !s.isSuperseded && s.index === stageIndex) ?? stages.find((s) => s.index === stageIndex);
+  const stage = stages.find((s) => !isStageSuperseded(s) && s.index === stageIndex) ?? stages.find((s) => s.index === stageIndex);
   const primary = sources.find((s) => s.kind === "primary") ?? null;
   const segs = sources.filter((s) => s.kind === "segment");
   const segment =
@@ -192,8 +195,8 @@ export const hasMaskedMultiKeyPointFailure = (st: SwiftStageItem): boolean =>
   Boolean(st.keyPoints && st.keyPoints.length >= 2 && st.auditPassed === false && st.keyPoints.every((kp) => kp.ok));
 
 export function collectAssertionDisplayRows(card: SwiftRunCard) {
-  const all = card.stages ?? [];
-  const normalActive = all.filter((s) => !s.isSuperseded && s.stageStatus !== "skipped");
+  const all = (card.stages ?? []).filter((s) => s.index > 0);
+  const normalActive = all.filter((s) => !isStageSuperseded(s) && s.stageStatus !== "skipped");
   const activeSet = new Set(normalActive.map((s) => s.index));
   const rescued: SwiftStageItem[] = [];
   const segIndices = new Set<number>();
@@ -209,7 +212,12 @@ export function collectAssertionDisplayRows(card: SwiftRunCard) {
     const owned = ownedBySeg.get(si);
     const belongs = (s: SwiftStageItem) => s.segmentIndex === si || Boolean(owned?.has(s.index));
     if (!normalActive.some(belongs)) {
-      for (const s of all) if (belongs(s) && !activeSet.has(s.index)) { activeSet.add(s.index); rescued.push(s); }
+      for (const s of all) {
+        if (belongs(s) && !activeSet.has(s.index) && !isStageSuperseded(s)) {
+          activeSet.add(s.index);
+          rescued.push(s);
+        }
+      }
     }
   }
   const activeStages = rescued.length ? [...normalActive, ...rescued].sort((a, b) => a.index - b.index) : normalActive;
@@ -226,13 +234,15 @@ export function collectAssertionDisplayRows(card: SwiftRunCard) {
 export function computeRunCardHeaderCounts(card: SwiftRunCard) {
   const { activeStages, displayRows, assertStages } = collectAssertionDisplayRows(card);
   const counts = summarizeRunAssertionCounts(displayRows, assertStages, card.inconclusiveCount);
-  const totalAssertions = counts.passedCount + counts.failedCount + counts.inconclusiveCount + counts.skippedCount;
+  const totalAssertions =
+    counts.passedCount + counts.failedCount + counts.inconclusiveCount + counts.skippedCount + counts.unverifiedCount;
   const totalSteps = card.totalStages > 0 ? card.totalStages : activeStages.length;
   const hasPureActionStages = assertStages.length > 0 && assertStages.length < totalSteps;
   const showAssertionBreakdown = totalAssertions > 0 && (hasPureActionStages || totalAssertions !== totalSteps);
   return {
     passedAssertions: counts.passedCount,
     totalAssertions,
+    unverifiedAssertions: counts.unverifiedCount,
     totalSteps,
     showAssertionBreakdown,
   };
