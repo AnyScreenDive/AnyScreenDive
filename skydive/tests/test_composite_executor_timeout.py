@@ -98,3 +98,58 @@ def test_app_tool_feedback_surfaces_bounded_structured_data() -> None:
     assert res2.ok is True
     assert "Orders Report page body" in ex.last_action_feedback and "Specified" in ex.last_action_feedback
     assert len(ex.last_action_feedback) <= 1200
+
+
+def test_android_relaunch_package_inference_and_open_app_latch() -> None:
+    from skydive_ext.devices.protocol import ControlResult
+    from skydive_ext.engine.session_helpers import SessionConfig, extract_resumable_android_package
+    from skydive_ext.engine.session_runner import SessionCoordinator
+
+    assert extract_resumable_android_package({"packageName": "com.example.demo_app"}) == "com.example.demo_app"
+    assert extract_resumable_android_package({"focus": "com.example.demo_app/.MainActivity"}) == "com.example.demo_app"
+    assert extract_resumable_android_package({"packageName": "com.android.launcher3"}) == ""
+    assert extract_resumable_android_package({"packageName": "com.android.systemui"}) == ""
+    assert extract_resumable_android_package({}) == ""
+
+    opened: list[tuple[str, bool]] = []
+
+    class _AndroidDev:
+        platform = "android"
+        serial = "emu-1"
+        control_connected = True
+
+        def get_latest_frame(self) -> None:
+            return None
+
+        async def open_app(self, package_name: str, restart: bool = False, schema: str | None = None) -> ControlResult:
+            del schema
+            opened.append((package_name, restart))
+            return ControlResult(True)
+
+    class _AndroidTk(_DummyToolkit):
+        def list_tools(self) -> list[Any]:
+            return [
+                _NullableTimeoutSpec(name="adb_shell_info", read_only=True, timeout_ms=5000),
+                _NullableTimeoutSpec(name="open_app", read_only=False, timeout_ms=5000),
+            ]
+
+        async def call(self, tool_name: str, args: dict[str, Any], device: Any = None) -> ToolResult:
+            del device
+            if tool_name == "adb_shell_info":
+                return ToolResult(ok=True, summary="ok", data={"packageName": "com.example.shop_sim"})
+            return ToolResult(ok=True, summary=f"opened:{args.get('packageName')}", data={"ok": True})
+
+    dev = _AndroidDev()
+    tk = _AndroidTk()
+    coord = SessionCoordinator(device=dev, cfg=SessionConfig(case_name="infer-pkg"), toolkit=tk)  # type: ignore[arg-type]
+    asyncio.run(coord._infer_initial_android_package())
+    assert coord.cfg.target_package == "com.example.shop_sim"
+    assert coord._target_package_inferred is True
+
+    ex = CompositeMobileExecutor(device=dev, toolkit=tk, settle_after_action=False)  # type: ignore[arg-type]
+    assert ex.target_package == ""
+    res_open = asyncio.run(ex.execute(ActionCommand(verb="app_tool", args={"name": "open_app", "params": {"packageName": "com.example.notes_sim"}}, raw="app_tool open_app"), frame=None))
+    assert res_open.ok is True and ex.target_package == "com.example.notes_sim"
+    res_relaunch = asyncio.run(ex.execute(ActionCommand(verb="relaunch", args={}, raw="relaunch"), frame=None))
+    assert res_relaunch.ok is True
+    assert opened == [("com.example.notes_sim", True)]

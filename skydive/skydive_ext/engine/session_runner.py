@@ -108,6 +108,7 @@ class SessionCoordinator(SessionStageMixin):
         self.stage_tick_counter = self.global_tick_counter = self.frame_seq = 0
         self.total_steps_count = self.replan_count = 0
         self.ran_login = self.ran_disable_interference = self.had_mutating_setup = self.entry_retry_used = False
+        self._target_package_inferred = False
         self.last_action_emit_vid_ms: float | None = None
         self.post_login_t0: float | None = None
         self.fatal_error: str | None = None
@@ -247,7 +248,28 @@ class SessionCoordinator(SessionStageMixin):
         _sh._safe_call(self.runtime, "reset_stage_context", summary_brief, clear_turns=True)
         self._emit_plan(self.pending_steps, replan_attempt=self.replan_count)
 
+    async def _infer_initial_android_package(self) -> None:
+        if self.device.platform != "android" or self.cfg.target_package:
+            return
+        tk = self._toolkit or getattr(self.device, "app_toolkit", None)
+        if tk is None or not hasattr(tk, "list_tools") or not hasattr(tk, "call"):
+            return
+        try:
+            specs = tk.list_tools() or ()
+        except Exception:
+            return
+        if not any(getattr(s, "name", "") == "adb_shell_info" for s in specs):
+            return
+        with contextlib.suppress(Exception):
+            res = await asyncio.wait_for(tk.call("adb_shell_info", {}, self.device), timeout=3.0)
+            if getattr(res, "ok", False):
+                pkg = _sh.extract_resumable_android_package(getattr(res, "data", None))
+                if pkg:
+                    self.cfg.target_package = pkg
+                    self._target_package_inferred = True
+
     async def _start_capture_and_resolve_plan(self) -> None:
+        await self._infer_initial_android_package()
         cap = self._startup_capture
         if cap is not None and cap.device is self.device:
             cap.adopted = True
@@ -704,7 +726,7 @@ class SessionCoordinator(SessionStageMixin):
             await self._start_capture_and_resolve_plan()
             self._init_components()
             self._emit_plan(self.plan.steps)
-            if self.cfg.target_package and self.cfg.pre_open_app:
+            if self.cfg.target_package and self.cfg.pre_open_app and not self._target_package_inferred:
                 with contextlib.suppress(Exception):
                     await self.device.open_app(self.cfg.target_package, restart=False, schema=None)
                 if not self.plan.setup_tools and self.cfg.pre_setup_settle_s > 0:

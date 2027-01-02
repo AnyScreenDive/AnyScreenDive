@@ -127,6 +127,39 @@ async def _refresh_osp_web_forensics(device: Any, timeout_s: float = 0.8) -> Non
             await asyncio.wait_for(device.diagnose_page_health(timeout=timeout_s), timeout=timeout_s)
 
 
+_ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
+_NON_APP_ANDROID_PACKAGES = frozenset({
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.packageinstaller",
+    "com.android.permissioncontroller",
+    "com.google.android.permissioncontroller",
+    "com.google.android.packageinstaller",
+    "com.android.documentsui",
+    "com.miui.home",
+    "com.huawei.android.launcher",
+    "com.sec.android.app.launcher",
+})
+
+
+def extract_resumable_android_package(payload: Any) -> str:
+    """Extract a launchable foreground Android package name, excluding system/launcher surfaces."""
+    raw = ""
+    if isinstance(payload, dict):
+        raw = str(payload.get("packageName") or payload.get("package") or "").strip()
+        if not raw and (focus := str(payload.get("focus") or "").strip()):
+            raw = focus.split("/", 1)[0].strip()
+    elif isinstance(payload, str):
+        raw = payload.strip().split("/", 1)[0].strip()
+    if not raw or not _ANDROID_PACKAGE_RE.fullmatch(raw):
+        return ""
+    low = raw.lower()
+    if low in _NON_APP_ANDROID_PACKAGES or ".launcher" in low or low.endswith("launcher"):
+        return ""
+    return raw
+
+
 def _default_session_target_package() -> str:
     from skydive_ext.extensions import get_active_extension
 

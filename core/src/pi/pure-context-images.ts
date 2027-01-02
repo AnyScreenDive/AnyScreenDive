@@ -1,6 +1,7 @@
 /** Pure context-window telemetry, explicit statefulKvCache handling, and turn-boundary image pruning. */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import type { ContextWindowState } from "@anyscreendive/protocol";
 
 export type { ContextWindowState };
@@ -82,6 +83,26 @@ function formatTimestamp(raw: unknown): string | null {
   return compactValue(raw, 48);
 }
 
+const READ_IMAGE_FILE_RE = /\bRead image file\s+(.+?)(?:\s+\[[^\]\n]+\])?(?:\r?\n|$)/i;
+
+function extractReadImagePath(msg: ContextMessageLike, inputPath?: unknown): string | null {
+  const fromInput = nonEmpty(inputPath);
+  if (fromInput) return fromInput;
+  if (!Array.isArray(msg.content)) return null;
+  for (const part of msg.content) {
+    if (part?.type !== "text" || typeof part.text !== "string") continue;
+    const match = READ_IMAGE_FILE_RE.exec(part.text);
+    if (match?.[1]?.trim()) return match[1].trim();
+  }
+  return null;
+}
+
+function compactFrameLabel(rawPath: string | null): string | null {
+  if (!rawPath) return null;
+  const base = path.basename(rawPath.replace(/\\/g, "/"));
+  return compactValue(base || rawPath, 96);
+}
+
 function buildOmittedImagePlaceholder(
   kind: "earlier screenshot" | "historical image",
   msg: ContextMessageLike,
@@ -105,7 +126,9 @@ function buildOmittedImagePlaceholder(
   const frame =
     compactValue(block.framePath, 120) ??
     compactValue(block.path, 120) ??
-    compactValue(block.label, 80);
+    compactValue(block.label, 80) ??
+    compactValue(details?.path, 120) ??
+    compactFrameLabel(extractReadImagePath(msg));
   const at = formatTimestamp(block.timestamp ?? block.ts ?? msg.timestamp ?? msg.createdAt);
   const provenance = [
     tool ? `tool=${tool}` : role ? `role=${role}` : "",
@@ -115,7 +138,59 @@ function buildOmittedImagePlaceholder(
     at ? `at=${at}` : "",
   ].filter(Boolean);
   const suffix = provenance.length ? `; ${provenance.join(" ")}` : "";
-  return `[${kind} omitted: ${mime}${suffix}; already shown earlier in this conversation]`;
+  const antiLoop = tool === "read" && kind === "earlier screenshot" ? "; do not re-read unchanged frame" : "";
+  return `[${kind} omitted: ${mime}${suffix}; already shown earlier in this conversation${antiLoop}]`;
+}
+
+export interface TurnImageReadGuard {
+  reset(): void;
+  onToolResult(ev: {
+    toolName?: string;
+    input?: Record<string, unknown>;
+    content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string; [k: string]: unknown }>;
+  }): { content: Array<{ type?: string; text?: string; [k: string]: unknown }> } | undefined;
+}
+
+/**
+ * Pure per-turn guard against repetitive `read` calls on the exact same unchanged image file
+ * (breaks amnesia loops caused by `keepRecentImages` eviction while still allowing up to
+ * `maxReadsPerImage` inspections per unique `(path, sha256)` within a single turn).
+ */
+export function createTurnImageReadGuard(opts: { maxReadsPerImage?: number } = {}): TurnImageReadGuard {
+  const maxReads = Math.max(1, Math.trunc(opts.maxReadsPerImage ?? 2));
+  const counts = new Map<string, number>();
+
+  return {
+    reset() {
+      counts.clear();
+    },
+    onToolResult(ev) {
+      if (!ev || ev.toolName !== "read" || !Array.isArray(ev.content) || ev.content.length === 0) {
+        return undefined;
+      }
+      const imageBlocks = ev.content.filter((b) => b?.type === "image" && typeof b.data === "string" && b.data.length > 0);
+      if (imageBlocks.length === 0) return undefined;
+      const rawPath = extractReadImagePath(ev as ContextMessageLike, ev.input?.path);
+      if (!rawPath) return undefined;
+      const normalizedPath = rawPath.replace(/\\/g, "/").trim();
+      const digest = createHash("sha256")
+        .update(imageBlocks.map((b) => String(b.data ?? "")).join("|"))
+        .digest("hex")
+        .slice(0, 16);
+      const key = `${normalizedPath}|${digest}`;
+      const seen = (counts.get(key) ?? 0) + 1;
+      counts.set(key, seen);
+      if (seen <= maxReads) return undefined;
+      const label = compactFrameLabel(normalizedPath) ?? normalizedPath;
+      const notice =
+        `[Duplicate image read skipped (${seen}x in this turn): ${label} is unchanged and was already ` +
+        `inspected ${maxReads} times earlier in this turn. Reuse your prior observations instead of re-reading the same frame.]`;
+      const content = ev.content.map((block) =>
+        block?.type === "image" ? { type: "text", text: notice } : block,
+      );
+      return { content };
+    },
+  };
 }
 
 export function defaultContextWindowForModel(modelId: unknown): number {

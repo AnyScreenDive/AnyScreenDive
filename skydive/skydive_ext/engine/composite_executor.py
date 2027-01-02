@@ -257,6 +257,11 @@ class CompositeMobileExecutor:
                     self._record_write_action(tool_name)
                 if getattr(tk, "has_write_action", False):
                     self.has_write_action = True
+                if res.ok and tool_name == "open_app" and not self.target_package and self.device.platform == "android":
+                    from .session_helpers import extract_resumable_android_package
+
+                    if inferred := extract_resumable_android_package(args):
+                        self.target_package = inferred
         if self._on_tool_event is not None:
             with contextlib.suppress(Exception):
                 self._on_tool_event(toolkit=tk_id, tool_name=tool_name, args=safe_args, result=res, elapsed_ms=elapsed_ms)

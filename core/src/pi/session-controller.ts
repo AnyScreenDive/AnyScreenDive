@@ -16,7 +16,7 @@ import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { createAskUserDismissEvent, createAskUserEvent, createSurfaceEvent, wrapAgUiEnvelope, type AgUiSurface } from "./pure-agui.ts";
 import { buildAskUserResultPayload, createAskUserRuntimeState, type AskUserRequest, type AskUserRuntimeState, type InteractionMode, type ResolveAskUserInput } from "./pure-ask-user.ts";
-import { createContextImagesController, defaultContextWindowForModel, pruneHistoricalContextImages, pruneInTurnScreenshots, type ContextImagesController, type ContextMessageLike } from "./pure-context-images.ts";
+import { createContextImagesController, createTurnImageReadGuard, defaultContextWindowForModel, pruneHistoricalContextImages, pruneInTurnScreenshots, type ContextImagesController, type ContextMessageLike } from "./pure-context-images.ts";
 import { createToolResultTrimHandler } from "./pure-output-trim.ts";
 import { TurnEventAccumulator } from "./session-events.ts";
 import { buildIsolatedBashSpawnEnv, createPersistedMessage, deleteSessionArtifacts, isPathInsideDir, listSessionSummaries, normalizePersistedRunCards, normalizeThinkingLevel, readJsonlFileTolerant, readUiProjection, writeUiProjectionAtomic, type PersistedChatMessage, type SessionSummaryItem } from "./session-persistence.ts";
@@ -102,6 +102,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private lastRunId: string | undefined;
   private readonly pendingRunCards = new Map<string, RunCard>();
   private readonly pendingAskUserResolvers = new Map<string, (reply: { ok: boolean; result?: unknown; error?: string }) => void>();
+  private readonly turnImageReadGuard = createTurnImageReadGuard({ maxReadsPerImage: 2 });
   private lastUserPrompt = "";
 
   constructor(opts: SessionControllerOptions) {
@@ -688,9 +689,11 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         on?: (event: string, fn: (...args: unknown[]) => unknown) => void;
       }) => {
         pi.on?.("before_tool_call", () => this.askUserState.onBeforeToolCall());
-        pi.on?.("tool_result", (ev: unknown) =>
-          trimHandler(ev as Parameters<typeof trimHandler>[0]),
-        );
+        pi.on?.("tool_result", (ev: unknown) => {
+          const rec = ev as Parameters<typeof trimHandler>[0];
+          const guarded = this.turnImageReadGuard.onToolResult(rec);
+          return trimHandler(guarded ? { ...rec, ...guarded } : rec) ?? guarded;
+        });
       },
     };
 
@@ -766,7 +769,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         ) {
           const pruned = pruneInTurnScreenshots(context.messages as unknown as ContextMessageLike[], {
             statefulKvCache: false,
-            keepRecentImages: 4,
+            keepRecentImages: 6,
           });
           if (pruned.replacedCount > 0) {
             nextContext = { ...context, messages: pruned.messages as unknown as typeof context.messages };
@@ -821,6 +824,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       this.askUserState.setInteractionMode(input.interactionMode);
     }
     this.askUserState.resetForTurn();
+    this.turnImageReadGuard.reset();
     const tid = input.turnId?.trim() || `turn-${randomUUID()}`;
     this.activeTurnId = tid;
     this.activeDeadlineMs =
