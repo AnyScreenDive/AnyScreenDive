@@ -4,6 +4,8 @@
  * public model families (USD per 1M tokens: input / cacheRead / output) and can be
  * overridden with ASD_EVAL_PRICE_* environment variables.
  */
+import { asRecord, nonNeg, num, round4, round6 } from "./guards.mjs";
+
 export const DEFAULT_USD_TO_CNY = 7.25;
 export const DEFAULT_COST_BUDGET_USD = 0.05;
 export const SUITE_EXTRAPOLATION_PRESETS = {
@@ -12,20 +14,6 @@ export const SUITE_EXTRAPOLATION_PRESETS = {
 };
 const DEFAULT_EXTRAPOLATION_PRESET = { curatedCount: 25, fullCount: 100 };
 const FALLBACK_SKYDIVE_OUTPUT_RATIO = 0.1;
-const roundTo = (value, digits) => {
-  const n = Number.isFinite(value) ? value : 0;
-  const factor = 10 ** digits;
-  return Math.round(n * factor) / factor;
-};
-const round6 = (value) => roundTo(value, 6);
-const round4 = (value) => roundTo(value, 4);
-const num = (value) => {
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
-};
-const nonNeg = (value) => Math.max(0, num(value));
-const asRecord = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : null);
 
 function parseEnvNumber(raw) {
   if (raw === undefined || raw === null) return null;

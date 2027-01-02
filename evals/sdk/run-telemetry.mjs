@@ -4,25 +4,15 @@
  */
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { asRecord, toNum } from "./guards.mjs";
 import { sanitizeModelName } from "./pricing.mjs";
+
+export { asRecord, toNum };
 
 const NON_DEVICE_VERBS = new Set(["wait", "wait_for", "sleep", "delay", "reflect", "say", "noop", "escalate", "done"]);
 const NAVIGATION_ACTIONS = new Set(["navigate", "reload", "open_url", "goto", "refresh"]);
 const CLICK_LIKE_VERBS = new Set(["click", "press", "double_click", "long_press", "right_click", "tap"]);
 const FALLBACK_SKYDIVE_OUTPUT_RATIO = 0.1;
-
-export function toNum(value) {
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-export function asRecord(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
 
 export function parseJsonl(raw) {
   const out = [];

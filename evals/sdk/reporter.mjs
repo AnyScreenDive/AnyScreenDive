@@ -4,6 +4,7 @@
  */
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { asRecord } from "./guards.mjs";
 import { HEALTH_WEIGHTS, RED_LINE_DIMENSION_MAP, aggregateSuiteResults, gradeFor } from "./scorer.mjs";
 
 export function detailsPath(outDir) {
@@ -16,10 +17,6 @@ export function scoresPath(outDir) {
 
 export function summaryPath(outDir) {
   return path.join(outDir, "summary.md");
-}
-
-function asRecord(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
 /** Appends one task record as a single JSONL line (real-time persistence for --resume). */

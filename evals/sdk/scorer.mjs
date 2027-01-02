@@ -2,6 +2,7 @@
  * Pure scoring core v2 (zero I/O): dual-track verdict preservation (official SR / MechanismPass),
  * five-dimensional radar (each 0-100), and isolated single-dimension red-line caps.
  */
+import { asRecord, num, round2, round4, round6 } from "./guards.mjs";
 import { DEFAULT_COST_BUDGET_USD, calculateTaskCost, summarizeSuiteCost } from "./pricing.mjs";
 
 export const HEALTH_WEIGHTS = {
@@ -49,15 +50,7 @@ const SEVERE_RED_LINES = new Set([
 ]);
 const GRADE_RANK = { C: 0, B: 1, A: 2, S: 3 };
 const COST_EFFICIENCY_MAX = 20;
-const round2 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
-const round4 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 10000) / 10000;
-const round6 = (value) => Math.round((Number.isFinite(value) ? value : 0) * 1000000) / 1000000;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-const num = (value) => {
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
-};
 /** Piecewise-linear efficiency score: full at/below budget, linear decay to 0 at 2x budget. */
 function gradientScore(value, budget, maxScore) {
   if (typeof budget !== "number" || !Number.isFinite(budget)) return maxScore;
@@ -69,9 +62,6 @@ function gradientScore(value, budget, maxScore) {
 function capGrade(grade, maxGrade) {
   if (!maxGrade) return grade;
   return (GRADE_RANK[grade] ?? 0) > (GRADE_RANK[maxGrade] ?? 0) ? maxGrade : grade;
-}
-function asRecord(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 function firstString(...values) {
   for (const value of values) {
