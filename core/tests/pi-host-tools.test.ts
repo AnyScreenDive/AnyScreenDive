@@ -14,7 +14,13 @@ import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } fro
 import { createInitializedPiSession } from "../src/pi/session-runtime-builder.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { PluginTimeoutError, type DeviceDriverPort } from "../src/plugins/types.ts";
-import { shouldEnterPiSummaryWrapUp } from "../src/skydive/budget.ts";
+import {
+  createInitialPiSummaryReserveState,
+  createPiSummaryReserveRuntime,
+  evaluatePiSummaryReserveToolCall,
+  reducePiSummaryReserveLatch,
+  shouldEnterPiSummaryWrapUp,
+} from "../src/skydive/budget.ts";
 import { createInitialRunCard, reduceSkydiveEvent, type SkydiveRunCardState } from "../src/skydive/live-reducer.ts";
 import type { SkydiveRunResult } from "../src/skydive/runner.ts";
 
@@ -410,12 +416,15 @@ test("appCatalog resolves open_app/stop_app/run_skydive_case args and forwards C
   assert.equal(capReply.details.hint, "use tap");
 });
 
-test("shouldEnterPiSummaryWrapUp enforces [15, 22]s reserve and device_screenshot stores mediaUrl", async () => {
+test("shouldEnterPiSummaryWrapUp enforces [18, 30]s reserve and device_screenshot stores mediaUrl", async () => {
   assert.deepEqual(shouldEnterPiSummaryWrapUp(null, 120, 1_000), { active: false, remainingSec: Number.POSITIVE_INFINITY, reserveSec: 0 });
-  assert.deepEqual([shouldEnterPiSummaryWrapUp(1_060_000, 60, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_120_000, 120, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_180_000, 180, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_220_000, 220, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_300_000, 300, 1_000_000).reserveSec], [15, 15, 18, 22, 22]);
-  assert.equal(shouldEnterPiSummaryWrapUp(1_015_000, 120, 1_000_000).active, true);
-  assert.equal(shouldEnterPiSummaryWrapUp(1_016_000, 120, 1_000_000).active, false);
-  for (const tinySec of [2, 10, 30]) {
+  assert.deepEqual(
+    [60, 120, 180, 220, 250, 300].map((s) => shouldEnterPiSummaryWrapUp(1_000_000 + s * 1000, s, 1_000_000).reserveSec),
+    [18, 18, 22, 26, 30, 30],
+  );
+  assert.equal(shouldEnterPiSummaryWrapUp(1_018_000, 120, 1_000_000).active, true);
+  assert.equal(shouldEnterPiSummaryWrapUp(1_019_000, 120, 1_000_000).active, false);
+  for (const tinySec of [2, 10, 30, 45]) {
     const res = shouldEnterPiSummaryWrapUp(1_000 + tinySec * 1000, tinySec, 1_000);
     assert.ok(res.reserveSec < tinySec * 0.4 && res.active === false, `tinySec=${tinySec} reserve=${res.reserveSec}`);
   }
@@ -606,6 +615,142 @@ test("real createAgentSession enforces hostToolsMode=artifacts-only and hostTool
       await none.stack.disposeAsync();
     }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("summary-reserve latch reducer and real createInitializedPiSession tool_call hook close the 65s-22s dead zone", async () => {
+  // Pure reducer transitions (zero mocks).
+  let s = createInitialPiSummaryReserveState();
+  assert.deepEqual(s, { phase: "inactive", skydiveRunCount: 0 });
+  s = reducePiSummaryReserveLatch(s, { type: "skydive_completed", remainingSec: 90, taskTimeoutSec: 180 });
+  assert.deepEqual(s, { phase: "inactive", skydiveRunCount: 1 });
+  const dynHeavy = evaluatePiSummaryReserveToolCall(s, {
+    toolName: "device_control", isReadOnlyProbe: false, deadlineMs: 1_040_000, taskTimeoutSec: 180, nowMs: 1_000_000,
+  });
+  assert.equal(dynHeavy.block, true);
+  assert.match(dynHeavy.reason ?? "", /^TASK_SUMMARY_RESERVE_ACTIVE:/);
+  assert.equal(dynHeavy.nextState.phase, "latched");
+  const dynRead1 = evaluatePiSummaryReserveToolCall(dynHeavy.nextState, {
+    toolName: "read", isReadOnlyProbe: true, deadlineMs: 1_040_000, taskTimeoutSec: 180, nowMs: 1_000_000,
+  });
+  assert.equal(dynRead1.block, false);
+  const dynRead2 = evaluatePiSummaryReserveToolCall(dynRead1.nextState, {
+    toolName: "device_screenshot", isReadOnlyProbe: true, deadlineMs: 1_040_000, taskTimeoutSec: 180, nowMs: 1_000_000,
+  });
+  assert.equal(dynRead2.block, true);
+  assert.match(dynRead2.reason ?? "", /^TASK_SUMMARY_RESERVE_ACTIVE:/);
+  assert.deepEqual(reducePiSummaryReserveLatch(dynRead2.nextState, { type: "reset_turn" }), { phase: "inactive", skydiveRunCount: 0 });
+  const refused = reducePiSummaryReserveLatch(createInitialPiSummaryReserveState(), { type: "skydive_budget_refused" });
+  assert.equal(evaluatePiSummaryReserveToolCall(refused, {
+    toolName: "read", isReadOnlyProbe: true, deadlineMs: 1_020_000, taskTimeoutSec: 180, nowMs: 1_000_000,
+  }).block, true);
+
+  // Real createInitializedPiSession + Pi SDK tool_call / before_agent_start hooks.
+  const root = await mkdtemp(path.join(os.tmpdir(), "asd-latch-"));
+  const dataRoot = path.join(root, "data");
+  const sessionDir = path.join(dataRoot, "pi-sessions");
+  const mediaRoot = path.join(dataRoot, "chat-media");
+  const runsDir = path.join(dataRoot, "skydive-runs");
+  await Promise.all([mkdir(sessionDir, { recursive: true }), mkdir(mediaRoot, { recursive: true }), mkdir(runsDir, { recursive: true })]);
+  const runtime = await loadPiRuntime();
+  const stack = new AsyncDisposableStack();
+  const summaryReserveState = createPiSummaryReserveRuntime();
+  let deadlineMs: number | null = Date.now() + 50_000;
+  let taskTimeoutSec: number | null = 180;
+  const toolkits: ToolkitSpec[] = [{
+    toolkitId: "chrome-cdp",
+    tools: [
+      { name: "set_http_mock", description: "mock", params: {}, timeoutMs: 1000, readOnly: false, idempotent: true, writeAction: true },
+      { name: "navigate", description: "nav", params: {}, timeoutMs: 1000, readOnly: false, idempotent: true, writeAction: false },
+      { name: "get_page_text", description: "text", params: {}, timeoutMs: 1000, readOnly: true, idempotent: true, writeAction: false },
+    ],
+  }];
+  const port = { listDevices: async () => [], listTools: async () => toolkits, callTool: async () => ({ ok: true, summary: "ok" }) } as unknown as DeviceDriverPort;
+  const card = createInitialRunCard({ runId: "run-latch", title: "Latch", runDirectoryPath: path.join(runsDir, "run-latch") });
+  try {
+    const built = await createInitializedPiSession({
+      opts: {
+        sessionId: "sess-latch",
+        pluginId: parsePluginId("chrome-cdp"),
+        deviceId: parseDeviceId("dev-1"),
+        platform: "web",
+        port, cwd: dataRoot, sessionDir, mediaRoot,
+        toolDispatcher: new ToolDispatcher(),
+        llmConfig: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", model: "fixture", apiKey: "k", statefulKvCache: false },
+        hostToolsMode: "artifacts-only",
+        hostEnv: {},
+        runSkydive: async () => {
+          // Simulate a 30s Skydive run leaving 40s (<= computePiSummaryReserveSec(180)=45s).
+          deadlineMs = Date.now() + 40_000;
+          return makeRunResult(card, { ok: true, status: "passed", outcome: "pass" });
+        },
+        getDefaultSkydiveConfig: () => ({ runsDir, ospBaseUrl: "http://127.0.0.1:9", ospToken: "t", llm: { baseUrl: "http://127.0.0.1:9/v1", model: "fixture" }, repoRoot: root, baseEnv: {} }),
+      },
+      runtime, stack,
+      llmCfg: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", model: "fixture", apiKey: "k", statefulKvCache: false },
+      activeThinkingLevel: "off", activeLocale: "en",
+      initialBinding: { pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("dev-1"), platform: "web", port },
+      jsonlPath: null,
+      askUserState: createAskUserRuntimeState("interactive"),
+      summaryReserveState,
+      getCurrentBinding: () => ({ pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("dev-1"), platform: "web", port }),
+      getActiveTurnFixtures: () => null, getLastUserPrompt: () => "check",
+      getActiveDeadlineMs: () => deadlineMs, getActiveTaskTimeoutSec: () => taskTimeoutSec,
+      getLastPriorRunId: () => undefined, hasActiveRunCard: () => false,
+      rebindDevice: async () => {}, promptAskUser: async () => ({ ok: false }),
+      emitNeedsInput: () => {}, emitSurface: () => {}, onRunCard: () => {},
+      onWriteActionLatched: () => {}, onToolResultGuard: () => undefined, onSessionEvent: () => {},
+      getStatefulKvCache: () => false,
+    });
+    const session = built.session as unknown as {
+      agent: {
+        beforeToolCall: (ctx: { toolCall: { id: string; name: string }; args: Record<string, unknown> }) => Promise<{ block?: boolean; reason?: string } | undefined>;
+        state: { tools: Array<{ name: string; execute: (id: string, params: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean }> }> };
+      };
+      _extensionRunner?: { emitBeforeAgentStart: (ev: Record<string, unknown>, opts: Record<string, unknown>) => Promise<unknown> };
+    };
+    const runTool = session.agent.state.tools.find((t) => t.name === "run_skydive_case")!;
+    const callHook = (name: string) => session.agent.beforeToolCall({ toolCall: { id: `tc-${name}`, name }, args: {} });
+
+    // (a) INSUFFICIENT_TASK_BUDGET in 31s-64s window (50s left of 180s task).
+    const refusedRes = await runTool.execute("c-refuse", { prompt: "check" });
+    assert.equal(refusedRes.isError, true);
+    assert.match(refusedRes.content[0]?.text ?? "", /INSUFFICIENT_TASK_BUDGET/);
+    for (const blocked of ["device_control", "run_skydive_case", "osp_chrome_cdp_set_http_mock", "osp_chrome_cdp_navigate", "bash", "ask_user"]) {
+      const res = await callHook(blocked);
+      assert.equal(res?.block, true, `expected ${blocked} blocked after refusal`);
+      assert.match(res?.reason ?? "", /^TASK_SUMMARY_RESERVE_ACTIVE:/);
+    }
+    assert.equal(await callHook("record_run_review"), undefined);
+    const secondRead = await callHook("device_screenshot");
+    assert.equal(secondRead?.block, true);
+    assert.match(secondRead?.reason ?? "", /^TASK_SUMMARY_RESERVE_ACTIVE:/);
+
+    // (c) Starting a new user turn resets the latch via real before_agent_start hook (custom trigger does not).
+    assert.ok(session._extensionRunner, "expected real Pi _extensionRunner");
+    await session._extensionRunner.emitBeforeAgentStart({ type: "before_agent_start", messageType: "custom", message: { role: "custom", customType: "note", content: "hi", display: false, timestamp: 1 } }, { selectedTools: [] });
+    assert.equal((await callHook("device_control"))?.block, true);
+    await session._extensionRunner.emitBeforeAgentStart({ type: "before_agent_start", messageType: "user", prompt: "turn 2" }, { selectedTools: [] });
+    assert.equal(await callHook("device_control"), undefined);
+
+    // (b) Completed run_skydive_case finishes with 40s left (<= computePiSummaryReserveSec(180)=45s) and latches.
+    deadlineMs = Date.now() + 70_000;
+    const completedRes = await runTool.execute("c-complete", { prompt: "check" });
+    assert.equal(completedRes.isError, undefined);
+    assert.equal(summaryReserveState.getState().phase, "latched");
+    assert.equal((await callHook("device_control"))?.block, true);
+    assert.equal((await callHook("osp_chrome_cdp_set_http_mock"))?.block, true);
+    assert.equal(await callHook("osp_chrome_cdp_get_page_text"), undefined);
+    const readBlocked = await callHook("read");
+    assert.equal(readBlocked?.block, true);
+    assert.match(readBlocked?.reason ?? "", /^TASK_SUMMARY_RESERVE_ACTIVE:/);
+
+    summaryReserveState.resetForTurn();
+    deadlineMs = Date.now() + 180_000;
+    assert.equal(await callHook("device_control"), undefined);
+  } finally {
+    await stack.disposeAsync();
     await rm(root, { recursive: true, force: true });
   }
 });

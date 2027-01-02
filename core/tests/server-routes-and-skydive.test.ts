@@ -900,3 +900,63 @@ test("screenshot route forwards bounded maxEdge/quality through resilience and h
     stub.close();
   }
 });
+
+test("GET /api/v1/reports/:runId returns same-source resolved summary without runDir and aligns retry/custom video", async () => {
+  const rescueRunId = "run-detail-rescued";
+  const rescueDir = path.join(handle.paths.runsDir, rescueRunId);
+  const retryDir = path.join(rescueDir, "retries", "rt-pass-1");
+  await mkdir(retryDir, { recursive: true });
+  // Empty root recording.mp4 must not spoof hasVideo when rescued retry video is the real non-empty recording.
+  await writeFile(path.join(rescueDir, "recording.mp4"), Buffer.alloc(0));
+  await writeFile(path.join(rescueDir, "summary.json"), JSON.stringify({
+    run_id: rescueRunId, outcome: "fail", status: "timeout", total_stages: 0, passed_stages: 0, stages: [],
+  }), "utf8");
+  await writeFile(path.join(rescueDir, "pi-review.json"), JSON.stringify({
+    verdict: "retry_passed", overall_passed: true,
+    retries: [{ retry_run_id: "rt-pass-1", passed: true, retry_outcome: "pass", stage_indices: [1] }],
+  }), "utf8");
+  await writeFile(path.join(retryDir, "summary.json"), JSON.stringify({
+    run_id: "rt-pass-1", outcome: "pass", total_stages: 1, passed_stages: 1,
+    stages: [{ stage_index: 1, goal: "Complete rescued check", status: "pass", audit: { verdict: "pass", ok: true } }],
+  }), "utf8");
+  await writeFile(path.join(retryDir, "recording.mp4"), Buffer.from("retry-mp4-bytes"));
+
+  const listJson = (await (
+    await fetch(`${handle.baseUrl}/api/v1/reports`, { headers: { Authorization: `Bearer ${handle.token}` } })
+  ).json()) as { reports: Array<Record<string, unknown>> };
+  const listMatch = listJson.reports.find((r) => r.runId === rescueRunId);
+  assert.ok(listMatch);
+  const { runDir: _listRunDir, ...expectedResolved } = listMatch;
+
+  const detailResp = await fetch(`${handle.baseUrl}/api/v1/reports/${rescueRunId}`, {
+    headers: { Authorization: `Bearer ${handle.token}` },
+  });
+  assert.equal(detailResp.status, 200);
+  const detail = (await detailResp.json()) as {
+    resolved: Record<string, unknown>;
+    hasVideo: boolean;
+    videoUrl: string | null;
+  };
+  assert.equal("runDir" in detail.resolved, false);
+  assert.deepEqual(detail.resolved, expectedResolved);
+  assert.equal(detail.resolved.outcome, "pass");
+  assert.equal(detail.resolved.status, "passed");
+  assert.equal(detail.resolved.totalStages, 1);
+  assert.equal(detail.resolved.stagesPassed, 1);
+  assert.equal(detail.hasVideo, true);
+  assert.equal(detail.videoUrl, `/api/v1/reports/${rescueRunId}/artifacts/retries/rt-pass-1/recording.mp4`);
+
+  const customRunId = "run-detail-custom-video";
+  const customDir = path.join(handle.paths.runsDir, customRunId);
+  await mkdir(path.join(customDir, "media"), { recursive: true });
+  await writeFile(path.join(customDir, "summary.json"), JSON.stringify({
+    run_id: customRunId, outcome: "pass", total_stages: 1, passed_stages: 1, recording_path: "media/cap.mp4",
+  }), "utf8");
+  await writeFile(path.join(customDir, "media", "cap.mp4"), Buffer.from("custom-mp4-bytes"));
+  const customDetail = (await (
+    await fetch(`${handle.baseUrl}/api/v1/reports/${customRunId}`, { headers: { Authorization: `Bearer ${handle.token}` } })
+  ).json()) as { resolved: Record<string, unknown>; hasVideo: boolean; videoUrl: string | null };
+  assert.equal("runDir" in customDetail.resolved, false);
+  assert.equal(customDetail.hasVideo, true);
+  assert.equal(customDetail.videoUrl, `/api/v1/reports/${customRunId}/artifacts/media/cap.mp4`);
+});

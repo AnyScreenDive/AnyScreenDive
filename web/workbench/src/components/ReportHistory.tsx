@@ -7,10 +7,11 @@ import { ReportDetailViewer } from "./ReportDetailViewer.tsx";
 import { ReportHistorySidebar } from "./ReportHistorySidebar.tsx";
 import {
   beginReportDetailRequest,
+  buildActiveReportFromDetail,
   createReportDetailState,
   formatReportTitle,
+  mergeReportItemWithDetail,
   nextSelectedRunIdAfterDelete,
-  pickGoalText,
   pruneDeletedSelection,
   pruneSelectionToExisting,
   resolveBatchDeleteOutcome,
@@ -150,39 +151,9 @@ export function ReportHistory({ initialReportId }: { readonly initialReportId?: 
     !loading && selectedRunId && !activeFromList && selectedDetail?.runId === selectedRunId,
   );
   const active: ReportListItem | null = useMemo(() => {
-    if (activeFromList) return activeFromList;
+    if (activeFromList) return mergeReportItemWithDetail(activeFromList, selectedDetail);
     if (selectedRunId && selectedDetail) {
-      const sum = selectedDetail.summary ?? {};
-      const card = selectedDetail.runCard ?? {};
-      const rawOutcome =
-        typeof sum.outcome === "string"
-          ? sum.outcome
-          : typeof card.outcome === "string"
-            ? card.outcome
-            : null;
-      const rawStatus =
-        typeof sum.status === "string"
-          ? sum.status
-          : typeof card.status === "string"
-            ? card.status
-            : "unknown";
-      const goalTitle =
-        pickGoalText(selectedDetail.summary) ||
-        pickGoalText(selectedDetail.runCard) ||
-        selectedRunId;
-      return {
-        id: selectedRunId,
-        runId: selectedRunId,
-        title: goalTitle,
-        verdict: rawOutcome ?? "",
-        outcome: rawOutcome,
-        status: rawStatus,
-        platform: typeof sum.platform === "string" ? sum.platform : undefined,
-        pluginId: typeof sum.pluginId === "string" ? sum.pluginId : undefined,
-        deviceId: typeof sum.deviceId === "string" ? sum.deviceId : undefined,
-        hasVideo: selectedDetail.hasVideo,
-        videoUrl: selectedDetail.videoUrl ?? undefined,
-      };
+      return buildActiveReportFromDetail(selectedRunId, selectedDetail);
     }
     return filtered[0] ?? null;
   }, [activeFromList, selectedRunId, selectedDetail, filtered]);

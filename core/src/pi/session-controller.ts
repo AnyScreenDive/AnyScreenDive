@@ -7,6 +7,7 @@ import path from "node:path";
 import type { HostToolsMode, LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
 import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
+import { createPiSummaryReserveRuntime, type PiSummaryReserveRuntime } from "../skydive/budget.ts";
 import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
 import { isAskUserReplyText } from "./global-session-index.ts";
 import type { SessionDeviceTarget } from "./host-tools.ts";
@@ -62,6 +63,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   private readonly allowedArtifactDirs = new Set<string>();
   private readonly pendingMediaWrites = new Set<Promise<void>>();
   readonly askUserState: AskUserRuntimeState;
+  readonly summaryReserveState: PiSummaryReserveRuntime = createPiSummaryReserveRuntime();
   readonly contextImages: ContextImagesController;
   readonly accumulator: TurnEventAccumulator;
 
@@ -444,6 +446,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         opts: this.opts, runtime, stack, llmCfg,
         activeThinkingLevel: this.activeThinkingLevel, activeLocale: this.activeLocale,
         initialBinding: this.binding, jsonlPath: this.jsonlPath, askUserState: this.askUserState,
+        summaryReserveState: this.summaryReserveState,
         getCurrentBinding: () => this.binding,
         getActiveTurnFixtures: () => this.activeTurnFixtures as Record<string, unknown> | null,
         getLastUserPrompt: () => this.lastUserPrompt,
@@ -520,6 +523,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     await this.hydrateProjection();
     if (input.interactionMode) this.askUserState.setInteractionMode(input.interactionMode);
     this.askUserState.resetForTurn();
+    this.summaryReserveState.resetForTurn();
     this.turnImageReadGuard.reset();
     const tid = input.turnId?.trim() || `turn-${randomUUID()}`;
     this.activeTurnId = tid;
@@ -659,6 +663,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       this.activeTurnId = null;
       this.activeDeadlineMs = null;
       this.activeTaskTimeoutSec = null;
+      this.summaryReserveState.resetForTurn();
       this.lastRunId = undefined;
       this.lastUserPrompt = "";
       this.runtime = null;

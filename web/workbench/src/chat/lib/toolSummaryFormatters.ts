@@ -17,6 +17,7 @@ const CANONICAL_OSP_TOOL_NAMES = [
   "get_foreground_app",
   "get_clipboard",
   "set_clipboard",
+  "install_app",
   "open_app",
   "stop_app",
   "list_installed_apps",
@@ -27,6 +28,11 @@ const CANONICAL_OSP_TOOL_NAMES = [
   "get_page_text",
   "read_page_text",
   "extract_text",
+  "http_count",
+  "clear_network_log",
+  "seed_storage",
+  "set_headers",
+  "set_file_input",
   "set_http_mock",
   "clear_http_mock",
   "mock_http",
@@ -39,15 +45,23 @@ const CANONICAL_OSP_TOOL_NAMES = [
   "switch_tab",
   "new_tab",
   "close_tab",
+  "resize_viewport",
+  "history_back",
+  "history_forward",
   "sync_cookies",
   "set_cookies",
   "set_cookie",
   "import_cookies",
   "clear_cookies",
+  "clipboard_paste",
+  "send_shortcut",
+  "reconnect",
   "capture_screen",
   "open_url",
   "navigate",
   "goto",
+  "back",
+  "forward",
   "click",
   "tap",
   "type",
@@ -61,13 +75,14 @@ const CANONICAL_OSP_SUFFIX_RE = new RegExp(
   "i",
 );
 
-const READ_ONLY_OSP_PROBE_RE = /^osp_[a-z0-9_]+_(?:(?:get|list)_[a-z0-9_]+|adb_shell_info|page_diagnostics)$/i;
+const READ_ONLY_OSP_PROBE_RE = /^osp_[a-z0-9_]+_(?:(?:get|list)_[a-z0-9_]+|adb_shell_info|page_diagnostics|http_count)$/i;
 const READ_ONLY_PROBE_BARE_NAMES = new Set([
   "get_foreground_app",
   "get_clipboard",
   "list_installed_apps",
   "adb_shell_info",
   "page_diagnostics",
+  "http_count",
   "get_page_text",
   "read_page_text",
   "list_tabs",
@@ -88,6 +103,21 @@ const ANDROID_AND_APP_TOOL_LABELS: Readonly<Record<string, readonly [string, str
 
 const KNOWN_DIRECT_TOOLS = new Set([
   ...Object.keys(ANDROID_AND_APP_TOOL_LABELS),
+  "install_app",
+  "http_count",
+  "clear_network_log",
+  "seed_storage",
+  "set_headers",
+  "set_file_input",
+  "page_diagnostics",
+  "clipboard_paste",
+  "send_shortcut",
+  "reconnect",
+  "back",
+  "history_back",
+  "forward",
+  "history_forward",
+  "resize_viewport",
   "locate_elements",
   "locate_element",
   "get_page_text",
@@ -238,6 +268,13 @@ export function stripHostFilesystemPaths(text: string): string {
     .trim();
 }
 
+export function extractSafeFileName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 1] ?? "";
+}
+
 export function extractToolImageUrl(item: Pick<SwiftToolCallItem, "mediaUrl" | "outputPreview">): string | null {
   const direct = safeImageUrl(item.mediaUrl);
   if (direct) return direct;
@@ -308,6 +345,125 @@ export function formatHumanOspTool(
     };
   }
 
+  if (normalized === "install_app") {
+    const rawApk = pickStr(args, ["apkPath", "apk_path", "apk", "path", "file"]) ?? (!hideRawParamKeys ? rawSum : null);
+    const safeApk = rawApk ? extractSafeFileName(rawApk) : "";
+    return {
+      label: chatPick("Install app", "安装应用"),
+      summary: safeApk ? clampLabel(safeApk, 32) : "",
+    };
+  }
+  if (normalized === "http_count") {
+    const method = pickStr(args, ["method"])?.toUpperCase() ?? "";
+    const pattern = pickStr(args, ["urlPattern", "url_pattern", "pattern", "url"]);
+    const statusNum = args && typeof args.status === "number" && Number.isFinite(args.status) ? String(args.status) : "";
+    const parts = [method, pattern ?? "", statusNum].filter(Boolean);
+    const summary = parts.length > 0
+      ? clampLabel(parts.join(" "), 38)
+      : !hideRawParamKeys && rawSum
+        ? clampLabel(stripHostFilesystemPaths(rawSum), 34)
+        : "";
+    return { label: chatPick("Count HTTP requests", "统计 HTTP 请求"), summary };
+  }
+  if (normalized === "clear_network_log") {
+    return { label: chatPick("Clear network log", "清空网络日志"), summary: "" };
+  }
+  if (normalized === "seed_storage") {
+    const origins = Array.isArray(args?.origins) ? args.origins : [];
+    const clearOrigins = Array.isArray(args?.clearOrigins)
+      ? args.clearOrigins.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : [];
+    let summary = "";
+    if (origins.length === 1 && origins[0] && typeof origins[0] === "object" && !Array.isArray(origins[0])) {
+      const origin = pickStr(origins[0] as Record<string, unknown>, ["origin"]);
+      summary = origin ? clampLabel(origin, 32) : chatPick("1 origin", "1 个来源");
+    } else if (origins.length > 1) {
+      summary = chatPick(`${origins.length} origins`, `${origins.length} 个来源`);
+    } else if (clearOrigins.length === 1) {
+      const target = clampLabel(clearOrigins[0]!, 26);
+      summary = chatPick(`Clear ${target}`, `清理 ${target}`);
+    } else if (clearOrigins.length > 1) {
+      summary = chatPick(`Clear ${clearOrigins.length} origins`, `清理 ${clearOrigins.length} 个来源`);
+    }
+    return { label: chatPick("Seed web storage", "预置浏览器存储"), summary };
+  }
+  if (normalized === "set_headers") {
+    let headerCount = 0;
+    const topHeaders = args?.headers;
+    if (topHeaders && typeof topHeaders === "object" && !Array.isArray(topHeaders)) {
+      headerCount += Object.keys(topHeaders as Record<string, unknown>).length;
+    }
+    const rules = Array.isArray(args?.rules) ? args.rules : [];
+    for (const rule of rules) {
+      if (rule && typeof rule === "object" && !Array.isArray(rule)) {
+        const rh = (rule as Record<string, unknown>).headers;
+        if (rh && typeof rh === "object" && !Array.isArray(rh)) {
+          headerCount += Object.keys(rh as Record<string, unknown>).length;
+        }
+      }
+    }
+    const summary = headerCount > 0
+      ? chatPick(`${headerCount} header${headerCount === 1 ? "" : "s"}`, `${headerCount} 项请求头`)
+      : rules.length > 0
+        ? chatPick(`${rules.length} rule${rules.length === 1 ? "" : "s"}`, `${rules.length} 条规则`)
+        : "";
+    return { label: chatPick("Set request headers", "设置请求头"), summary };
+  }
+  if (normalized === "set_file_input") {
+    const label = chatPick("Upload file", "上传文件");
+    const rawFiles = Array.isArray(args?.files)
+      ? args.files.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : [];
+    if (rawFiles.length === 1) {
+      const name = extractSafeFileName(rawFiles[0]!);
+      return { label, summary: name ? clampLabel(name, 32) : "" };
+    }
+    if (rawFiles.length > 1) {
+      const first = extractSafeFileName(rawFiles[0]!);
+      return {
+        label,
+        summary: first
+          ? `${clampLabel(first, 24)} (+${rawFiles.length - 1})`
+          : chatPick(`${rawFiles.length} files`, `${rawFiles.length} 个文件`),
+      };
+    }
+    const fallback = !hideRawParamKeys && rawSum ? extractSafeFileName(rawSum) : "";
+    return { label, summary: fallback ? clampLabel(fallback, 32) : "" };
+  }
+  if (normalized === "page_diagnostics") {
+    return { label: chatPick("Check page diagnostics", "诊断页面环境"), summary: "" };
+  }
+  if (normalized === "clipboard_paste") {
+    const text = pickStr(args, ["text"]);
+    return {
+      label: chatPick("Paste clipboard text", "粘贴剪贴板文本"),
+      summary: text ? `"${clampLabel(stripHostFilesystemPaths(text), 24)}"` : "",
+    };
+  }
+  if (normalized === "send_shortcut") {
+    const shortcut = pickStr(args, ["shortcut"]) ?? (!hideRawParamKeys ? rawSum : null);
+    return {
+      label: chatPick("Send shortcut", "发送快捷键"),
+      summary: shortcut ? clampLabel(shortcut, 28) : "",
+    };
+  }
+  if (normalized === "reconnect") {
+    return { label: chatPick("Reconnect device", "重连设备"), summary: "" };
+  }
+  if (normalized === "back" || normalized === "history_back") {
+    return { label: chatPick("Go back", "返回上一页"), summary: "" };
+  }
+  if (normalized === "forward" || normalized === "history_forward") {
+    return { label: chatPick("Go forward", "前进下一页"), summary: "" };
+  }
+  if (normalized === "resize_viewport") {
+    const w = args && typeof args.width === "number" && Number.isFinite(args.width) ? args.width : null;
+    const h = args && typeof args.height === "number" && Number.isFinite(args.height) ? args.height : null;
+    return {
+      label: chatPick("Resize viewport", "调整视口尺寸"),
+      summary: w !== null && h !== null ? `${Math.round(w)}×${Math.round(h)}` : "",
+    };
+  }
   if (normalized === "locate_elements" || normalized === "locate_element") {
     const q = pickStr(args, ["text", "query", "label", "selector", "name", "role"]);
     if (q) {

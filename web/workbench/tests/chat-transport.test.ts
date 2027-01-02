@@ -13,8 +13,10 @@ import { buildProcessTimeline, formatProcessFailureSummary, isExploratoryTool } 
 import { formatActionLabel } from "../src/chat/lib/runCardFormatters.ts";
 import { safeChatUrl, safeImageUrl } from "../src/chat/lib/safeUrl.ts";
 import { getPlatformStarterPrompts } from "../src/chat/lib/starterPrompts.ts";
+import { resolveStepLabel } from "../src/chat/components/setupStepFormatters.ts";
 import {
   describeProbeFallback,
+  extractSafeFileName,
   extractToolImageUrl,
   formatHumanOspTool,
   formatUserReplyDisplay,
@@ -634,5 +636,231 @@ describe("chat transport AG-UI reducer and persistence", () => {
       assert.equal(tl.entries[0].cluster.errorCount, 0);
     }
     assert.equal(formatProcessFailureSummary({ items: [clipMiss, capMiss] }), null);
+  });
+
+  it("localizes install_app and all remaining plugin OSP tools across formatters, RunCard, and setup steps", async () => {
+    assert.equal(isReadOnlyOspProbeTool("osp_chrome_cdp_http_count"), true);
+    assert.equal(isReadOnlyOspProbeTool("http_count"), true);
+    assert.equal(isReadOnlyOspProbeTool("page_diagnostics"), true);
+    assert.equal(isReadOnlyOspProbeTool("osp_chrome_cdp_clear_network_log"), false);
+    assert.equal(isReadOnlyOspProbeTool("osp_usb_android_install_app"), false);
+    assert.equal(isReadOnlyOspProbeTool("osp_vnc_remote_desktop_send_shortcut"), false);
+
+    assert.equal(extractSafeFileName("/opt/builds/demo-app.apk"), "demo-app.apk");
+    assert.equal(extractSafeFileName("/tmp/demo.apk"), "demo.apk");
+    assert.equal(extractSafeFileName("C:\\uploads\\invoice.pdf"), "invoice.pdf");
+
+    const cases: ReadonlyArray<{
+      readonly tool: string;
+      readonly bare: string;
+      readonly argsJson: string;
+      readonly enLabel: string;
+      readonly zhLabel: string;
+      readonly enSummary: string;
+      readonly zhSummary: string;
+      readonly enSetupRun: string;
+      readonly zhSetupRun: string;
+      readonly enSetupDone: string;
+      readonly zhSetupDone: string;
+    }> = [
+      {
+        tool: "osp_usb_android_install_app",
+        bare: "install_app",
+        argsJson: JSON.stringify({ apkPath: "/opt/builds/demo-app.apk" }),
+        enLabel: "Install app",
+        zhLabel: "安装应用",
+        enSummary: "demo-app.apk",
+        zhSummary: "demo-app.apk",
+        enSetupRun: "Installing app",
+        zhSetupRun: "安装应用中",
+        enSetupDone: "App installed",
+        zhSetupDone: "已安装应用",
+      },
+      {
+        tool: "osp_chrome_cdp_http_count",
+        bare: "http_count",
+        argsJson: JSON.stringify({ method: "get", urlPattern: "/api/v1/orders", status: 200 }),
+        enLabel: "Count HTTP requests",
+        zhLabel: "统计 HTTP 请求",
+        enSummary: "GET /api/v1/orders 200",
+        zhSummary: "GET /api/v1/orders 200",
+        enSetupRun: "Counting HTTP requests",
+        zhSetupRun: "统计 HTTP 请求中",
+        enSetupDone: "HTTP requests checked",
+        zhSetupDone: "已校验 HTTP 请求",
+      },
+      {
+        tool: "osp_chrome_cdp_clear_network_log",
+        bare: "clear_network_log",
+        argsJson: "{}",
+        enLabel: "Clear network log",
+        zhLabel: "清空网络日志",
+        enSummary: "",
+        zhSummary: "",
+        enSetupRun: "Clearing network log",
+        zhSetupRun: "清空网络日志中",
+        enSetupDone: "Network log cleared",
+        zhSetupDone: "已清空网络日志",
+      },
+      {
+        tool: "osp_chrome_cdp_seed_storage",
+        bare: "seed_storage",
+        argsJson: JSON.stringify({ origins: [{ origin: "https://demo.example.com", localStorage: [{ name: "token", value: "secret-val" }] }] }),
+        enLabel: "Seed web storage",
+        zhLabel: "预置浏览器存储",
+        enSummary: "https://demo.example.com",
+        zhSummary: "https://demo.example.com",
+        enSetupRun: "Seeding web storage",
+        zhSetupRun: "预置浏览器存储中",
+        enSetupDone: "Web storage seeded",
+        zhSetupDone: "已预置浏览器存储",
+      },
+      {
+        tool: "osp_chrome_cdp_set_headers",
+        bare: "set_headers",
+        argsJson: JSON.stringify({ headers: { Authorization: "Bearer super-secret", "X-Test": "1" } }),
+        enLabel: "Set request headers",
+        zhLabel: "设置请求头",
+        enSummary: "2 headers",
+        zhSummary: "2 项请求头",
+        enSetupRun: "Setting request headers",
+        zhSetupRun: "注入请求头中",
+        enSetupDone: "Headers configured",
+        zhSetupDone: "已注入请求头",
+      },
+      {
+        tool: "osp_chrome_cdp_set_file_input",
+        bare: "set_file_input",
+        argsJson: JSON.stringify({ selector: "input[type=file]", files: ["/var/uploads/report.csv", "/var/uploads/notes.txt"] }),
+        enLabel: "Upload file",
+        zhLabel: "上传文件",
+        enSummary: "report.csv (+1)",
+        zhSummary: "report.csv (+1)",
+        enSetupRun: "Uploading file",
+        zhSetupRun: "上传文件中",
+        enSetupDone: "File attached",
+        zhSetupDone: "已上传文件",
+      },
+      {
+        tool: "osp_chrome_cdp_page_diagnostics",
+        bare: "page_diagnostics",
+        argsJson: "{}",
+        enLabel: "Check page diagnostics",
+        zhLabel: "诊断页面环境",
+        enSummary: "",
+        zhSummary: "",
+        enSetupRun: "Checking page",
+        zhSetupRun: "诊断页面环境",
+        enSetupDone: "Page ready",
+        zhSetupDone: "页面环境就绪",
+      },
+      {
+        tool: "osp_vnc_remote_desktop_clipboard_paste",
+        bare: "clipboard_paste",
+        argsJson: JSON.stringify({ text: "hello world" }),
+        enLabel: "Paste clipboard text",
+        zhLabel: "粘贴剪贴板文本",
+        enSummary: '"hello world"',
+        zhSummary: '"hello world"',
+        enSetupRun: "Pasting clipboard text",
+        zhSetupRun: "粘贴剪贴板文本中",
+        enSetupDone: "Clipboard pasted",
+        zhSetupDone: "已粘贴剪贴板文本",
+      },
+      {
+        tool: "osp_vnc_remote_desktop_send_shortcut",
+        bare: "send_shortcut",
+        argsJson: JSON.stringify({ shortcut: "Ctrl+Shift+T" }),
+        enLabel: "Send shortcut",
+        zhLabel: "发送快捷键",
+        enSummary: "Ctrl+Shift+T",
+        zhSummary: "Ctrl+Shift+T",
+        enSetupRun: "Sending shortcut",
+        zhSetupRun: "发送快捷键中",
+        enSetupDone: "Shortcut sent",
+        zhSetupDone: "已发送快捷键",
+      },
+      {
+        tool: "osp_vnc_remote_desktop_reconnect",
+        bare: "reconnect",
+        argsJson: "{}",
+        enLabel: "Reconnect device",
+        zhLabel: "重连设备",
+        enSummary: "",
+        zhSummary: "",
+        enSetupRun: "Reconnecting device",
+        zhSetupRun: "重连设备中",
+        enSetupDone: "Device reconnected",
+        zhSetupDone: "已重连设备",
+      },
+      {
+        tool: "osp_chrome_cdp_history_back",
+        bare: "history_back",
+        argsJson: "{}",
+        enLabel: "Go back",
+        zhLabel: "返回上一页",
+        enSummary: "",
+        zhSummary: "",
+        enSetupRun: "Going back",
+        zhSetupRun: "返回上一页中",
+        enSetupDone: "Went back",
+        zhSetupDone: "已返回上一页",
+      },
+      {
+        tool: "osp_chrome_cdp_history_forward",
+        bare: "history_forward",
+        argsJson: "{}",
+        enLabel: "Go forward",
+        zhLabel: "前进下一页",
+        enSummary: "",
+        zhSummary: "",
+        enSetupRun: "Going forward",
+        zhSetupRun: "前进下一页中",
+        enSetupDone: "Went forward",
+        zhSetupDone: "已前进下一页",
+      },
+      {
+        tool: "osp_chrome_cdp_resize_viewport",
+        bare: "resize_viewport",
+        argsJson: JSON.stringify({ width: 1280, height: 720 }),
+        enLabel: "Resize viewport",
+        zhLabel: "调整视口尺寸",
+        enSummary: "1280×720",
+        zhSummary: "1280×720",
+        enSetupRun: "Resizing viewport",
+        zhSetupRun: "调整视口尺寸中",
+        enSetupDone: "Viewport resized",
+        zhSetupDone: "已调整视口尺寸",
+      },
+    ];
+
+    try {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+      for (const tc of cases) {
+        assert.deepEqual(formatHumanOspTool(tc.tool, "", tc.argsJson), { label: tc.enLabel, summary: tc.enSummary });
+        assert.deepEqual(formatHumanOspTool(tc.bare, "", tc.argsJson), { label: tc.enLabel, summary: tc.enSummary });
+        assert.equal(formatActionLabel("app_tool", `app_tool ${tc.bare}`), tc.enLabel);
+        assert.equal(formatActionLabel("app_tool", `app_tool ${tc.tool}`), tc.enLabel);
+        assert.equal(formatActionLabel(tc.bare, tc.bare), tc.enLabel);
+        assert.equal(resolveStepLabel({ id: "s1", tool: tc.tool, label: "", status: "running" }), tc.enSetupRun);
+        assert.equal(resolveStepLabel({ id: "s1", tool: tc.bare, label: "", status: "done" }), tc.enSetupDone);
+      }
+
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      for (const tc of cases) {
+        assert.deepEqual(formatHumanOspTool(tc.tool, "", tc.argsJson), { label: tc.zhLabel, summary: tc.zhSummary });
+        assert.deepEqual(formatHumanOspTool(tc.bare, "", tc.argsJson), { label: tc.zhLabel, summary: tc.zhSummary });
+        assert.equal(formatActionLabel("app_tool", `app_tool ${tc.bare}`), tc.zhLabel);
+        assert.equal(formatActionLabel("app_tool", `app_tool ${tc.tool}`), tc.zhLabel);
+        assert.equal(formatActionLabel(tc.bare, tc.bare), tc.zhLabel);
+        assert.equal(resolveStepLabel({ id: "s1", tool: tc.tool, label: "", status: "running" }), tc.zhSetupRun);
+        assert.equal(resolveStepLabel({ id: "s1", tool: tc.bare, label: "", status: "done" }), tc.zhSetupDone);
+      }
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
   });
 });

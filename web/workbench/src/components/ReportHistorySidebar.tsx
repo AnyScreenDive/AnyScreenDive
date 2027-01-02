@@ -16,6 +16,7 @@ import {
   fmtBytes,
   fmtTime,
   formatReportTitle,
+  mergeReportItemWithDetail,
   resolveOutcome,
   resolveReportWallDisplay,
   resolveStageRatio,
@@ -178,19 +179,15 @@ export function ReportHistorySidebar({
               const item = filtered[vRow.index];
               if (!item) return null;
               const itemRunId = item.runId || item.id;
-              const outcome = resolveOutcome(item);
+              const matchedItemDetail = selectDetailForActiveRun(activeDetail, itemRunId);
+              const displayItem = mergeReportItemWithDetail(item, matchedItemDetail);
+              const outcome = resolveOutcome(displayItem);
               const meta = OUTCOME_META[outcome];
               const isActive = itemRunId === activeRunId;
-              const sizeLabel = fmtBytes(item.diskSizeBytes);
-              const timeLabel = fmtTime(item);
-              const titleInfo = formatReportTitle(
-                item,
-                selectDetailForActiveRun(activeDetail, itemRunId),
-              );
-              const stageRatio = resolveStageRatio(
-                item,
-                selectDetailForActiveRun(activeDetail, itemRunId),
-              );
+              const sizeLabel = fmtBytes(displayItem.diskSizeBytes);
+              const timeLabel = fmtTime(displayItem);
+              const titleInfo = formatReportTitle(displayItem, matchedItemDetail);
+              const stageRatio = resolveStageRatio(displayItem, matchedItemDetail);
               return (
                 <div
                   key={item.id}
@@ -229,7 +226,7 @@ export function ReportHistorySidebar({
                       >
                         {titleInfo.title}
                       </span>
-                      {(item.hasVideo || item.hasRecording || item.videoUrl) && (
+                      {(displayItem.hasVideo || displayItem.hasRecording || displayItem.videoUrl) && (
                         <Film size={12} className="shrink-0 text-wb-faint" />
                       )}
                     </div>
@@ -237,8 +234,8 @@ export function ReportHistorySidebar({
                       <span className={`${meta.cls} font-medium whitespace-nowrap`}>
                         {outcomeLabel(outcome)}
                       </span>
-                      {item.platform && (
-                        <span className="whitespace-nowrap">{platformLabel(item.platform)}</span>
+                      {displayItem.platform && (
+                        <span className="whitespace-nowrap">{platformLabel(displayItem.platform)}</span>
                       )}
                       {stageRatio && (
                         <span
@@ -253,16 +250,16 @@ export function ReportHistorySidebar({
                         </span>
                       )}
                       {(() => {
-                        const wall = resolveReportWallDisplay(item);
+                        const wall = resolveReportWallDisplay(displayItem, matchedItemDetail);
                         return wall ? (
                           <span className="whitespace-nowrap" title={wall.breakdown}>
                             {wall.label}
                           </span>
                         ) : null;
                       })()}
-                      {(sizeLabel || fmtBytes(item.sizeBytes)) && (
+                      {(sizeLabel || fmtBytes(displayItem.sizeBytes)) && (
                         <span className="whitespace-nowrap">
-                          {sizeLabel || fmtBytes(item.sizeBytes)}
+                          {sizeLabel || fmtBytes(displayItem.sizeBytes)}
                         </span>
                       )}
                       {timeLabel && <span className="whitespace-nowrap">{timeLabel}</span>}

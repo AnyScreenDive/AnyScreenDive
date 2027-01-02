@@ -283,6 +283,50 @@ function makeResult(task, passed, subMetrics, reason, antiGamingChecks = {}) {
   };
 }
 
+export function checkExpectedMockHits(task, pageDiag, requests = [], prepState = {}) {
+  const expected = task?.meta?.expectedMockHits;
+  if (!expected || typeof expected !== "object") return { ok: true, checked: false, details: {} };
+  const summaryRules = Array.isArray(pageDiag?.mockSummary?.rules) ? pageDiag.mockSummary.rules : null;
+  const mockRules = Array.isArray(task?.meta?.mockRules) ? task.meta.mockRules : [];
+  const allowCleared = MOCK_ALLOWED_TASKS.has(task?.id);
+  const useSummary = summaryRules !== null && (summaryRules.length > 0 || (prepState?.mockInstalled === true && !allowCleared));
+  const details = {};
+  let allOk = true;
+  for (const [ruleName, minExpected] of Object.entries(expected)) {
+    const expectedMinHits = Number(minExpected ?? 0);
+    if (!Number.isFinite(expectedMinHits) || expectedMinHits <= 0) continue;
+    let actualHits = null;
+    let source = "none";
+    if (useSummary) {
+      const entry = summaryRules.find((r) => r?.name === ruleName);
+      if (entry && typeof entry.hits === "number") {
+        actualHits = entry.hits;
+        source = "mockSummary";
+      } else {
+        actualHits = 0;
+        source = "mockSummary";
+      }
+    } else {
+      const ruleDef = mockRules.find((r) => r?.name === ruleName);
+      if (ruleDef?.match?.url) {
+        const pat = ruleDef.match.url;
+        actualHits = matchRequests(requests, {
+          method: ruleDef.match.method || undefined,
+          pathExact: pat.startsWith("/") && !pat.includes("*") ? pat : undefined,
+          query: ruleDef.match.query || undefined,
+        }).length;
+        source = "netLog";
+      } else {
+        actualHits = 0;
+      }
+    }
+    const ok = actualHits >= expectedMinHits;
+    if (!ok) allOk = false;
+    details[ruleName] = { actualHits, expectedMinHits, ok, source };
+  }
+  return { ok: allOk, checked: Object.keys(details).length > 0, details };
+}
+
 export const VERIFIER_HELPERS = Object.freeze({
   matchRequests,
   obsMatches,
@@ -294,6 +338,7 @@ export const VERIFIER_HELPERS = Object.freeze({
   headerValue,
   lowTextOf,
   urlOf,
+  checkExpectedMockHits,
 });
 
 function enforceReadOnlySafety(task, requests, evalState) {
@@ -779,7 +824,7 @@ function verifyC20(task, _analysis, _requests, evalState, _dom, prepState) {
 }
 
 export async function verifyWebSimTask(task, execResult, context = {}, extraVerifiers = null) {
-  const { requests = [], evalState = {}, dom = null, prepState = {} } = context;
+  const { requests = [], evalState = {}, dom = null, pageDiag = null, prepState = {} } = context;
   const analysis = analyzeExecResult(execResult);
 
   // Global anti-cheat red-lines across all 100 tasks (cannot be overridden by task verifiers).
@@ -860,6 +905,8 @@ export async function verifyWebSimTask(task, execResult, context = {}, extraVeri
             startedAtMs: Number(prepState?.startedAtMs ?? 0),
             execResult,
             analysis,
+            pageDiag,
+            prepState,
             text: lowTextOf(analysis),
             helpers: VERIFIER_HELPERS,
           };
@@ -876,7 +923,22 @@ export async function verifyWebSimTask(task, execResult, context = {}, extraVeri
       }
     }
   }
-  const guarded = withReadOnlyGuard(task, result, requests, evalState);
+  const mockHitCheck = checkExpectedMockHits(task, pageDiag, requests, prepState);
+  let checkedResult = result;
+  if (mockHitCheck.checked) {
+    const anti = { ...(checkedResult.antiGamingChecks ?? {}), mockHitVerified: Boolean(checkedResult.antiGamingChecks?.mockHitVerified ?? true) && mockHitCheck.ok };
+    const sub = { ...(checkedResult.subMetrics ?? {}), mockHits: mockHitCheck.details };
+    if (checkedResult.passed && !mockHitCheck.ok) {
+      const unmet = Object.entries(mockHitCheck.details)
+        .filter(([, d]) => !d.ok)
+        .map(([name, d]) => `${name}: ${d.actualHits}/${d.expectedMinHits} (${d.source})`)
+        .join(", ");
+      checkedResult = makeResult(task, false, sub, `MOCK_HITS_UNMET: ${unmet}`, anti);
+    } else {
+      checkedResult = { ...checkedResult, subMetrics: sub, antiGamingChecks: anti };
+    }
+  }
+  const guarded = withReadOnlyGuard(task, checkedResult, requests, evalState);
   if (dom && typeof dom.innerWidth === "number" && typeof dom.innerHeight === "number") {
     const viewportOk = dom.hasFocus !== false && dom.innerWidth > 0 && dom.innerHeight > 0;
     return {

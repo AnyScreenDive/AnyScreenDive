@@ -109,6 +109,8 @@ export interface HostToolsContext {
   readonly hasActiveRunCard?: () => boolean;
   readonly onRunCard?: (toolCallId: string, runCard: RunCard) => void;
   readonly onWriteActionLatched?: (toolName?: string) => void;
+  readonly onSkydiveBudgetRefused?: () => void;
+  readonly onSkydiveCompleted?: (info: { readonly remainingSec: number | null; readonly taskTimeoutSec: number | null }) => void;
   readonly getGeneration?: () => GenerationId | undefined;
 }
 
@@ -368,13 +370,17 @@ export function createBridgedOspPluginTools(
   return defs;
 }
 
+export function toBridgedOspToolName(toolkitId: string, toolName: string): string {
+  return `osp_${toolkitId}_${toolName}`.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 64);
+}
+
 function buildSingleBridgedTool(
   toolkitId: string,
   spec: ToolSpec,
   ctx: Pick<HostToolsContext, "deviceId" | "port" | "toolDispatcher" | "onWriteActionLatched" | "getGeneration">,
   runtime?: PiRuntime,
 ): HostToolDefinition {
-  const safeName = `osp_${toolkitId}_${spec.name}`.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 64);
+  const safeName = toBridgedOspToolName(toolkitId, spec.name);
   const readOnly = spec.readOnly === true;
   const idempotent = spec.idempotent === true;
   const writeAction = resolveToolWriteAction(spec);

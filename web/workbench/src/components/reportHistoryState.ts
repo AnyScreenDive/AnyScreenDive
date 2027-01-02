@@ -5,8 +5,36 @@ export type PlatformFilter = "all" | "android" | "ios" | "web" | "desktop";
 export type DetailTab = "overview" | "digest" | "timeline" | "artifacts";
 export type OutcomeKey = "pass" | "fail" | "running" | "inconclusive" | "interrupted";
 
+export interface ResolvedReportEntryDTO {
+  readonly runId: string;
+  readonly title: string | null;
+  readonly platform: string | null;
+  readonly pluginId: string | null;
+  readonly deviceId: string | null;
+  readonly mtimeMs: number;
+  readonly createdAtMs: number;
+  readonly updatedAt: string;
+  readonly sizeBytes: number;
+  readonly outcome: "pass" | "fail" | "inconclusive" | null;
+  readonly status: string;
+  readonly isTerminal: boolean;
+  readonly stagesPassed: number;
+  readonly verifiedStages: number;
+  readonly executedUnverifiedStages: number;
+  readonly totalStages: number;
+  readonly wallSec: number | null;
+  readonly totalWallSec: number | null;
+  readonly totalWallMs?: number | null;
+  readonly setupWallMs?: number | null;
+  readonly execWallMs?: number | null;
+  readonly durationMs: number | null;
+  readonly hasVideo: boolean;
+  readonly hasReport: boolean;
+}
+
 export interface ReportDetailPayload {
   readonly runId: string;
+  readonly resolved?: ResolvedReportEntryDTO | null;
   readonly summary?: Record<string, unknown> | null;
   readonly runCard?: Record<string, unknown> | null;
   readonly events?: readonly Record<string, unknown>[];
@@ -126,6 +154,124 @@ export function selectDetailForActiveRun(
 ): ReportDetailPayload | null {
   if (!detail || !activeRunId) return null;
   return detail.runId === activeRunId ? detail : null;
+}
+
+function cleanResolvedTitle(raw: string | null | undefined, runId: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed && trimmed !== runId && trimmed.toLowerCase() !== "adhoc") return trimmed;
+  return "";
+}
+
+export function buildActiveReportFromDetail(
+  runId: string,
+  detail: ReportDetailPayload,
+): ReportListItem {
+  const res = detail.resolved;
+  if (res) {
+    const resolvedRunId = res.runId || runId;
+    const title =
+      cleanResolvedTitle(res.title, resolvedRunId) ||
+      pickGoalText(detail.summary) ||
+      pickGoalText(detail.runCard) ||
+      resolvedRunId;
+    return {
+      id: runId,
+      runId: resolvedRunId,
+      title,
+      verdict: res.outcome ?? "",
+      outcome: res.outcome,
+      status: res.status,
+      platform: res.platform ?? undefined,
+      pluginId: res.pluginId ?? undefined,
+      deviceId: res.deviceId ?? undefined,
+      stagesPassed: res.stagesPassed,
+      passedStages: res.stagesPassed,
+      verifiedStages: res.verifiedStages,
+      executedUnverifiedStages: res.executedUnverifiedStages,
+      totalStages: res.totalStages,
+      wallSec: res.wallSec ?? undefined,
+      totalWallSec: res.totalWallSec ?? undefined,
+      totalWallMs: res.totalWallMs ?? undefined,
+      setupWallMs: res.setupWallMs ?? undefined,
+      execWallMs: res.execWallMs ?? undefined,
+      durationMs: res.durationMs ?? undefined,
+      sizeBytes: res.sizeBytes,
+      diskSizeBytes: res.sizeBytes,
+      createdAtMs: res.createdAtMs,
+      updatedAt: res.updatedAt,
+      hasVideo: Boolean(res.hasVideo || detail.hasVideo),
+      videoUrl: detail.videoUrl ?? undefined,
+    };
+  }
+  const sum = detail.summary ?? {};
+  const card = detail.runCard ?? {};
+  const rawOutcome =
+    typeof sum.outcome === "string"
+      ? sum.outcome
+      : typeof card.outcome === "string"
+        ? card.outcome
+        : null;
+  const rawStatus =
+    typeof sum.status === "string"
+      ? sum.status
+      : typeof card.status === "string"
+        ? card.status
+        : "unknown";
+  const goalTitle =
+    pickGoalText(detail.summary) ||
+    pickGoalText(detail.runCard) ||
+    runId;
+  return {
+    id: runId,
+    runId,
+    title: goalTitle,
+    verdict: rawOutcome ?? "",
+    outcome: rawOutcome,
+    status: rawStatus,
+    platform: typeof sum.platform === "string" ? sum.platform : undefined,
+    pluginId: typeof sum.pluginId === "string" ? sum.pluginId : undefined,
+    deviceId: typeof sum.deviceId === "string" ? sum.deviceId : undefined,
+    hasVideo: detail.hasVideo,
+    videoUrl: detail.videoUrl ?? undefined,
+  };
+}
+
+export function mergeReportItemWithDetail(
+  item: ReportListItem,
+  detail?: ReportDetailPayload | null,
+): ReportListItem {
+  const runId = item.runId || item.id || "";
+  const matched = selectDetailForActiveRun(detail, runId);
+  const res = matched?.resolved;
+  if (!matched || !res) return item;
+  const title = cleanResolvedTitle(res.title, runId) || item.title;
+  return {
+    ...item,
+    title,
+    verdict: res.outcome ?? "",
+    outcome: res.outcome,
+    status: res.status,
+    platform: res.platform ?? item.platform,
+    pluginId: res.pluginId ?? item.pluginId,
+    deviceId: res.deviceId ?? item.deviceId,
+    stagesPassed: res.stagesPassed,
+    passedStages: res.stagesPassed,
+    verifiedStages: res.verifiedStages,
+    executedUnverifiedStages: res.executedUnverifiedStages,
+    totalStages: res.totalStages,
+    wallSec: res.wallSec ?? undefined,
+    totalWallSec: res.totalWallSec ?? undefined,
+    totalWallMs: res.totalWallMs ?? undefined,
+    setupWallMs: res.setupWallMs ?? undefined,
+    execWallMs: res.execWallMs ?? undefined,
+    durationMs: res.durationMs ?? undefined,
+    sizeBytes: res.sizeBytes,
+    diskSizeBytes: res.sizeBytes,
+    createdAtMs: res.createdAtMs,
+    updatedAt: res.updatedAt,
+    hasVideo: Boolean(res.hasVideo || matched.hasVideo),
+    videoUrl: matched.videoUrl ?? item.videoUrl,
+  };
 }
 
 export function pruneDeletedSelection(
@@ -264,11 +410,15 @@ export function formatReportTitle(
   detail?: ReportDetailPayload | null,
 ): { title: string; isFallbackId: boolean } {
   const runId = item.runId || item.id || "";
+  const matchedDetail = selectDetailForActiveRun(detail, runId);
+  const resolvedTitle = cleanResolvedTitle(matchedDetail?.resolved?.title, runId);
+  if (resolvedTitle) {
+    return { title: resolvedTitle, isFallbackId: false };
+  }
   const rawItemTitle = (item.title ?? "").trim();
   if (rawItemTitle && rawItemTitle !== runId && rawItemTitle.toLowerCase() !== "adhoc") {
     return { title: rawItemTitle, isFallbackId: false };
   }
-  const matchedDetail = selectDetailForActiveRun(detail, runId);
   if (matchedDetail) {
     const fromDetail = pickGoalText(matchedDetail.summary) || pickGoalText(matchedDetail.runCard);
     if (fromDetail && fromDetail !== runId) return { title: fromDetail, isFallbackId: false };
@@ -324,7 +474,15 @@ export function resolveReportWallDisplay(
 ): { label: string; breakdown?: string } | null {
   const runId = item.runId || item.id || "";
   const matched = selectDetailForActiveRun(detail, runId);
-  const srcs = [matched?.summary, matched?.runCard, item as unknown as Record<string, unknown>];
+  const resolvedObj = matched?.resolved ? (matched.resolved as unknown as Record<string, unknown>) : null;
+  const resolvedHasWall = Boolean(
+    resolvedObj &&
+      (readPositiveNum(resolvedObj, ["totalWallMs", "setupWallMs", "execWallMs", "durationMs"]) !== undefined ||
+        readPositiveNum(resolvedObj, ["totalWallSec", "wallSec"]) !== undefined),
+  );
+  const srcs = resolvedHasWall
+    ? [resolvedObj]
+    : [resolvedObj, matched?.summary, matched?.runCard, item as unknown as Record<string, unknown>];
   const pickMs = (msKeys: readonly string[], secKeys: readonly string[]): number | undefined => {
     for (const src of srcs) {
       const ms = readPositiveNum(src, msKeys);
@@ -355,8 +513,27 @@ export function resolveStageRatio(
   item: ReportListItem,
   detail?: ReportDetailPayload | null,
 ): { passed: number; total: number; unverified: number } | null {
-  const outcome = resolveOutcome(item);
   const matched = selectDetailForActiveRun(detail, item.runId || item.id || "");
+  const res = matched?.resolved;
+  if (res) {
+    const resolvedOutcome = resolveOutcome(res);
+    const total = typeof res.totalStages === "number" && Number.isFinite(res.totalStages) ? res.totalStages : 0;
+    if (total > 0) {
+      const passed = typeof res.stagesPassed === "number" && Number.isFinite(res.stagesPassed) && res.stagesPassed >= 0
+        ? Math.min(total, res.stagesPassed)
+        : 0;
+      const unverified =
+        resolvedOutcome === "pass" &&
+        typeof res.executedUnverifiedStages === "number" &&
+        Number.isFinite(res.executedUnverifiedStages) &&
+        res.executedUnverifiedStages > 0
+          ? Math.min(total, res.executedUnverifiedStages)
+          : 0;
+      return { passed, total, unverified };
+    }
+    return null;
+  }
+  const outcome = resolveOutcome(item);
   const rawStages = Array.isArray(matched?.runCard?.stages) ? matched.runCard.stages : Array.isArray(matched?.summary?.stages) ? matched.summary.stages : null;
   if (rawStages && rawStages.length > 0) {
     let [total, passed, unverified] = [0, 0, 0];

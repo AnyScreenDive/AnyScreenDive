@@ -40,6 +40,10 @@ const FIXED_VERBS: Record<string, () => string> = {
   clear_text: () => chatPick("Clear text", "清空文本"),
   enter: () => chatPick("Press Enter", "回车确认"),
   back: () => chatPick("Go back", "返回上一页"),
+  history_back: () => chatPick("Go back", "返回上一页"),
+  forward: () => chatPick("Go forward", "前进下一页"),
+  history_forward: () => chatPick("Go forward", "前进下一页"),
+  resize_viewport: () => chatPick("Resize viewport", "调整视口尺寸"),
   home: () => chatPick("Go home", "返回桌面"),
   press_back: () => chatPick("Go back", "返回上一页"),
   "press back": () => chatPick("Go back", "返回上一页"),
@@ -61,10 +65,20 @@ const FIXED_VERBS: Record<string, () => string> = {
   get_foreground_app: () => chatPick("Check foreground app", "检查前台应用"),
   get_clipboard: () => chatPick("Read clipboard", "读取剪贴板"),
   set_clipboard: () => chatPick("Write clipboard", "写入剪贴板"),
+  install_app: () => chatPick("Install app", "安装应用"),
   open_app: () => chatPick("Open app", "打开应用"),
   stop_app: () => chatPick("Close app", "关闭应用"),
   list_installed_apps: () => chatPick("List installed apps", "查询已装应用"),
   adb_shell_info: () => chatPick("Read device info", "读取设备信息"),
+  http_count: () => chatPick("Count HTTP requests", "统计 HTTP 请求"),
+  clear_network_log: () => chatPick("Clear network log", "清空网络日志"),
+  seed_storage: () => chatPick("Seed web storage", "预置浏览器存储"),
+  set_headers: () => chatPick("Set request headers", "设置请求头"),
+  set_file_input: () => chatPick("Upload file", "上传文件"),
+  page_diagnostics: () => chatPick("Check page diagnostics", "诊断页面环境"),
+  clipboard_paste: () => chatPick("Paste clipboard text", "粘贴剪贴板文本"),
+  send_shortcut: () => chatPick("Send shortcut", "发送快捷键"),
+  reconnect: () => chatPick("Reconnect device", "重连设备"),
   seq: () => chatPick("Action sequence", "执行组合操作"),
 };
 
@@ -144,17 +158,42 @@ const APP_TOOL_LABELS: Readonly<Record<string, () => string>> = {
   get_foreground_app: () => chatPick("Check foreground app", "检查前台应用"),
   get_clipboard: () => chatPick("Read clipboard", "读取剪贴板"),
   set_clipboard: () => chatPick("Write clipboard", "写入剪贴板"),
+  install_app: () => chatPick("Install app", "安装应用"),
   open_app: () => chatPick("Open app", "打开应用"),
+  open_url: () => chatPick("Open URL", "打开目标链接"),
   stop_app: () => chatPick("Close app", "关闭应用"),
   list_installed_apps: () => chatPick("List installed apps", "查询已装应用"),
   adb_shell_info: () => chatPick("Read device info", "读取设备信息"),
+  http_count: () => chatPick("Count HTTP requests", "统计 HTTP 请求"),
+  clear_network_log: () => chatPick("Clear network log", "清空网络日志"),
+  seed_storage: () => chatPick("Seed web storage", "预置浏览器存储"),
+  set_headers: () => chatPick("Set request headers", "设置请求头"),
+  set_file_input: () => chatPick("Upload file", "上传文件"),
+  page_diagnostics: () => chatPick("Check page diagnostics", "诊断页面环境"),
+  clipboard_paste: () => chatPick("Paste clipboard text", "粘贴剪贴板文本"),
+  send_shortcut: () => chatPick("Send shortcut", "发送快捷键"),
+  reconnect: () => chatPick("Reconnect device", "重连设备"),
+  back: () => chatPick("Go back", "返回上一页"),
+  history_back: () => chatPick("Go back", "返回上一页"),
+  forward: () => chatPick("Go forward", "前进下一页"),
+  history_forward: () => chatPick("Go forward", "前进下一页"),
+  resize_viewport: () => chatPick("Resize viewport", "调整视口尺寸"),
+  list_tabs: () => chatPick("List tabs", "查看标签页"),
+  switch_tab: () => chatPick("Switch tab", "切换标签页"),
+  new_tab: () => chatPick("New tab", "新建标签页"),
+  close_tab: () => chatPick("Close tab", "关闭标签页"),
+  get_page_text: () => chatPick("Read page text", "读取页面文本"),
+  eval_console_errors: () => chatPick("Check console errors", "检查控制台报错"),
+  set_http_mock: () => chatPick("Set HTTP mock", "配置接口 Mock"),
+  clear_http_mock: () => chatPick("Clear HTTP mock", "清除接口 Mock"),
+  set_cookies: () => chatPick("Sync cookies", "同步 Cookie"),
 };
 
 function formatAppToolLabel(rawTail: string): string {
   const fnMatch = /^([a-z0-9_.-]+)(?:\s+.*)?$/i.exec(rawTail.trim());
   const rawFnKey = fnMatch?.[1]?.toLowerCase() ?? "";
   const fnKey = rawFnKey ? stripOspToolPrefix(rawFnKey) : "";
-  if (fnKey && APP_TOOL_LABELS[fnKey]) return APP_TOOL_LABELS[fnKey]!();
+  if (fnKey && Object.hasOwn(APP_TOOL_LABELS, fnKey)) return APP_TOOL_LABELS[fnKey]!();
   if (fnKey.includes("locate")) return chatPick("Locating element", "定位页面元素");
   if (fnKey.includes("screenshot") || fnKey.includes("capture")) return chatPick("Capturing page", "截取页面");
   if (fnKey.includes("dom") || fnKey.includes("snapshot") || fnKey.includes("inspect")) return chatPick("Inspecting page", "检查页面结构");

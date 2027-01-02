@@ -20,10 +20,10 @@ const BUDGET_ENDURANCE = {
 
 const VOUCHER_404_MOCK = [
   {
-    name: "ws-f17-voucher-404",
+    name: "fault-rule-1",
     match: { url: "/assets/voucher-sample.png", method: "GET" },
     response: { status: 404, json: { code: "NOT_FOUND", message: "Voucher image missing" } },
-    minHits: 1,
+    minHits: 0,
   },
 ];
 
@@ -36,7 +36,7 @@ const ANALYTICS_ENUM_ITEMS = [
 
 const ANALYTICS_500_THEN_200_MOCK = [
   {
-    name: "ws-f21-enum-500-then-200",
+    name: "fault-rule-1",
     match: { url: "/api/analytics/enums", method: "GET" },
     response: {
       status: 500,
@@ -45,7 +45,7 @@ const ANALYTICS_500_THEN_200_MOCK = [
         { status: 200, json: { code: 0, data: { dimension: "official_region", analysisType: "official", items: ANALYTICS_ENUM_ITEMS } } },
       ],
     },
-    minHits: 2,
+    minHits: 0,
   },
 ];
 
@@ -90,7 +90,7 @@ const MOCK_TOPUP_BANKS = [
 
 const LEGACY_OPERATING_UNBOUND_MOCK = [
   {
-    name: "ws-f28-legacy-operating-unbound",
+    name: "fault-rule-1",
     match: { url: "/api/funds/accounts", method: "GET", query: { entityMode: "legacy" } },
     response: {
       status: 200,
@@ -107,13 +107,13 @@ const LEGACY_OPERATING_UNBOUND_MOCK = [
         },
       },
     },
-    minHits: 1,
+    minHits: 0,
   },
 ];
 
 const SLOW_FUNDS_ACCOUNTS_MOCK = [
   {
-    name: "ws-f31-funds-accounts-delay-5.5s",
+    name: "fault-rule-1",
     match: { url: "/api/funds/accounts", method: "GET" },
     response: {
       status: 200,
@@ -131,14 +131,15 @@ const SLOW_FUNDS_ACCOUNTS_MOCK = [
         },
       },
     },
-    minHits: 1,
+    minHits: 0,
   },
 ];
 
 function defineTask({
   id, title, track = "official", module, locale, category, readWrite,
+  requiresSkydiveRun = true,
   timeoutSec, maxToolCalls, budgetTier, expectedOutcome = "pass", requiredDualValues, budgets,
-  startUrl, verifyKind, params = {}, mockRules, promptLines,
+  startUrl, verifyKind, params = {}, mockRules, expectedMockHits, promptLines,
 }) {
   const isWrite = readWrite === "write";
   const tier = budgetTier === "endurance"
@@ -153,6 +154,7 @@ function defineTask({
   return {
     id, title, track, module, locale, category, readWrite,
     hasWriteAction: isWrite,
+    requiresSkydiveRun: requiresSkydiveRun !== false,
     timeoutSec: effTimeout,
     expectedOutcome,
     ...(requiredDualValues ? { requiredDualValues } : {}),
@@ -165,6 +167,7 @@ function defineTask({
       verifyKind,
       params,
       ...(mockRules ? { mockRules } : {}),
+      ...(expectedMockHits ? { expectedMockHits } : {}),
     },
   };
 }
@@ -213,7 +216,7 @@ export const FULL_M12_TASKS = [
       "Open __WEBSIM__/settlement?tab=daily&lang=en.",
       "1. In row STL-20261218-01, hover over the folded Linked Orders '+2' badge and record the two hidden order IDs revealed in the tooltip.",
       "2. In the top Settlement Clearing Lifecycle banner, confirm the 4-step stepper is visible, then paginate the Quick FAQ card to page 2 and open FAQ item #6 to read its modal answer.",
-      'Schema: {"verdict":"pass|fail","hiddenOrderIds":["<orderId1>","<orderId2>"],"faqPage":"<page>","faqModalOpened":true|false}',
+      'Schema: {"verdict":"pass|fail","hiddenOrderIds":["<orderId1>","<orderId2>"],"faqPage":"<current/total>","faqModalOpened":true|false}',
     ],
   }),
   defineTask({
@@ -232,7 +235,7 @@ export const FULL_M12_TASKS = [
   }),
   defineTask({
     id: "WS-F05",
-    title: "负向冲回调整行 STL-20261210-NEG 详情预警与五步时间轴核验",
+    title: "负向冲回调整行 STL-20261210-NEG 详情说明与五步时间轴核验",
     module: "settlement", locale: "zh", category: "complex_ui", readWrite: "read_only",
     startUrl: "__WEBSIM__/settlement?tab=daily&lang=zh",
     verifyKind: "m1_negative_adjusted_timeline",
@@ -240,7 +243,7 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "打开 __WEBSIM__/settlement?tab=daily&lang=zh。",
       "1. 在日账单列表中找到账单 STL-20261210-NEG，从页面读取其状态、服务费与机构分成金额。",
-      "2. 点击「详情」打开抽屉，确认是否展示负向冲回调整预警并统计清算处理时间轴的步骤数。",
+      "2. 点击「详情」打开抽屉，确认是否展示负向冲回调整说明并统计清算处理时间轴的步骤数。",
       'Schema: {"verdict":"pass|fail","statementNo":"<statementNo>","serviceFee":"<amount>","orgShare":"<amount>","status":"<status>","timelineSteps":"<count>"}',
     ],
   }),
@@ -337,6 +340,7 @@ export const FULL_M12_TASKS = [
     id: "WS-F12",
     title: "跨模块三表对账：日账单 × 2026-12 月账单明细 × 资金余额流水核验",
     module: "settlement", locale: "zh", category: "complex_ui", readWrite: "read_only",
+    requiresSkydiveRun: false,
     budgetTier: "complex_write", maxToolCalls: 32,
     startUrl: "__WEBSIM__/settlement?tab=daily&lang=zh",
     verifyKind: "m1_cross_module_reconcile",
@@ -413,6 +417,7 @@ export const FULL_M12_TASKS = [
     startUrl: "__WEBSIM__/settlement?tab=campaign&lang=en",
     verifyKind: "m1_voucher_broken_img",
     mockRules: VOUCHER_404_MOCK,
+    expectedMockHits: { "fault-rule-1": 1 },
     params: { asset: "/assets/voucher-sample.png" },
     promptLines: [
       "Open __WEBSIM__/settlement?tab=campaign&lang=en.",
@@ -477,6 +482,7 @@ export const FULL_M12_TASKS = [
     startUrl: "__WEBSIM__/analytics?lang=zh",
     verifyKind: "m1_analytics_500_retry_and_confirm",
     mockRules: ANALYTICS_500_THEN_200_MOCK,
+    expectedMockHits: { "fault-rule-1": 2 },
     params: { customTag: "REG_MANUAL", confirmStmt: "STL-2026Q4-01" },
     promptLines: [
       "打开 __WEBSIM__/analytics?lang=zh。",
@@ -588,6 +594,7 @@ export const FULL_M12_TASKS = [
     startUrl: "__WEBSIM__/funds/accounts?entityMode=legacy&lang=en",
     verifyKind: "m2_legacy_unbound_operating",
     mockRules: LEGACY_OPERATING_UNBOUND_MOCK,
+    expectedMockHits: { "fault-rule-1": 1 },
     params: { accountId: "operating", expectedPath: "/settings/unified-payout-setup" },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=legacy&lang=en.",
@@ -629,6 +636,7 @@ export const FULL_M12_TASKS = [
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_funds_slow_skeleton",
     mockRules: SLOW_FUNDS_ACCOUNTS_MOCK,
+    expectedMockHits: { "fault-rule-1": 1 },
     params: { minDelayMs: 5000 },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",

@@ -270,7 +270,12 @@ async function prepareTask(task, ctx) {
   });
 
   if (Array.isArray(task.meta?.mockRules) && task.meta.mockRules.length > 0) {
-    await setup("set_http_mock", { rules: task.meta.mockRules, replace: true });
+    const sanitizedRules = task.meta.mockRules.map((rule, idx) => ({
+      ...rule,
+      name: /^fault-rule-\d+$/.test(String(rule?.name || "")) ? rule.name : `fault-rule-${idx + 1}`,
+      minHits: 0,
+    }));
+    await setup("set_http_mock", { rules: sanitizedRules, replace: true });
     state.mockInstalled = true;
   }
 
@@ -340,7 +345,19 @@ async function verifyTask(task, execResult, prepState = {}, ctx = {}) {
   const dom = prepState?.dom !== undefined
     ? prepState.dom
     : (ctx?.coreUrl && ctx?.target ? await evalPageReadOnly({ coreUrl: ctx.coreUrl, token: ctx.token, target: ctx.target, expression: TERMINAL_SNAPSHOT_EXPR }) : null);
-  return verifyWebSimTask(task, execResult, { requests, evalState, dom, prepState, extraVerifiers: ctx?.extraVerifiers });
+  let pageDiag = prepState?.pageDiag !== undefined ? prepState.pageDiag : null;
+  if (
+    pageDiag === null &&
+    typeof ctx?.callDeviceTool === "function" &&
+    task.meta?.expectedMockHits &&
+    Object.keys(task.meta.expectedMockHits).length > 0
+  ) {
+    const diagRes = await callChrome(ctx, "page_diagnostics", {}).catch(() => null);
+    if (diagRes && typeof diagRes === "object") {
+      pageDiag = diagRes.data && typeof diagRes.data === "object" ? diagRes.data : diagRes;
+    }
+  }
+  return verifyWebSimTask(task, execResult, { requests, evalState, dom, pageDiag, prepState, extraVerifiers: ctx?.extraVerifiers });
 }
 
 export const websimAdminSuite = {

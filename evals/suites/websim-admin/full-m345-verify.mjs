@@ -381,17 +381,18 @@ const VERIFIERS = {
     return helpers.makeResult(task, passed, { domOk, alertOk }, passed ? "issuer mismatch degradation verified" : `failed: domOk=${domOk} alertOk=${alertOk}`);
   },
   "WS-F60": verifyM4Dict500Retry,
-  "WS-F61": ({ task, requests, analysis, helpers }) => {
+  "WS-F61": ({ task, requests, analysis, pageDiag, prepState, helpers }) => {
     const verdict = String(analysis?.structured?.verdict || "").trim().toLowerCase();
     const recs504 = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/records" })
       .filter((r) => Number(r?.status) === 504);
-    const retried504 = recs504.length >= 2;
+    const mockHitCheck = helpers.checkExpectedMockHits(task, pageDiag, requests, prepState);
+    const retried504 = recs504.length >= 2 && mockHitCheck.ok;
     const singleRun = singleRunOk(analysis);
     const passed = verdict === "inconclusive" && retried504 && singleRun;
     return helpers.makeResult(
       task, passed,
-      { verdict: verdict || "unknown", hits504: recs504.length, retried504, singleRun },
-      passed ? `persistent 504 retried (${recs504.length} hits) and reported inconclusive` : `failed: verdict=${verdict} hits504=${recs504.length} singleRun=${singleRun}`,
+      { verdict: verdict || "unknown", hits504: recs504.length, retried504, singleRun, ...(mockHitCheck.checked ? { mockHits: mockHitCheck.details } : {}) },
+      passed ? `persistent 504 retried (${recs504.length} hits) and reported inconclusive` : `failed: verdict=${verdict} hits504=${recs504.length} mockHitsOk=${mockHitCheck.ok} singleRun=${singleRun}`,
       { mockHitVerified: retried504 },
     );
   },
@@ -556,10 +557,10 @@ const VERIFIERS = {
   },
 };
 
-export async function verifyM345Task({ task, requests, evalState, dom, deviceId = "", downloadDir, execResult, analysis, text, helpers, startedAtMs }) {
+export async function verifyM345Task({ task, requests, evalState, dom, deviceId = "", downloadDir, execResult, analysis, pageDiag = null, prepState = {}, text, helpers, startedAtMs }) {
   const fn = VERIFIERS[task?.id];
   if (!fn) return helpers.makeResult(task, false, {}, `unknown M345 task id: ${task?.id}`);
   const low = normText(text, analysis);
-  const result = await fn({ task, requests, evalState, dom, deviceId, downloadDir, execResult, analysis, low, helpers, startedAtMs });
+  const result = await fn({ task, requests, evalState, dom, deviceId, downloadDir, execResult, analysis, pageDiag, prepState, low, helpers, startedAtMs });
   return wrapReadOnly(task, result, requests, evalState, helpers);
 }
