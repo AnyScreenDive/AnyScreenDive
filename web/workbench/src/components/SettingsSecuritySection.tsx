@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { buildSetupGuideUrl, buildTrustInstallCommand, detectClientOs } from "../lib/certSetup.ts";
+import { copyTextSafely } from "../lib/clipboard.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 
@@ -157,23 +158,14 @@ export function SettingsSecuritySection({
                     className="wb-pill-btn is-compact"
                     onClick={() => {
                       const cmd = buildTrustInstallCommand(window.location, detectClientOs());
-                      const done = () => addToast("success", t("auth.trustCommandCopiedToast"));
-                      const fallbackCopy = () => {
-                        const ta = document.createElement("textarea");
-                        ta.value = cmd;
-                        ta.style.position = "fixed";
-                        ta.style.opacity = "0";
-                        document.body.appendChild(ta);
-                        ta.select();
-                        document.execCommand("copy");
-                        ta.remove();
-                        done();
-                      };
-                      if (navigator.clipboard?.writeText) {
-                        void navigator.clipboard.writeText(cmd).then(done, fallbackCopy);
-                      } else {
-                        fallbackCopy();
-                      }
+                      void copyTextSafely(cmd).then((ok) => {
+                        addToast(
+                          ok ? "success" : "error",
+                          ok
+                            ? t("auth.trustCommandCopiedToast")
+                            : t("common.copyFailed", "Copy failed — select text manually"),
+                        );
+                      });
                     }}
                   >
                     {t("auth.copyTrustCommand")}

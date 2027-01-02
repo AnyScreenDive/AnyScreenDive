@@ -9,6 +9,12 @@ import {
   encodeSessionPacket,
 } from "../src/lib/framing.ts";
 import {
+  createDirtyRectRenderer,
+} from "../src/workers/dirty-rect-renderer.ts";
+import {
+  parseStreamTextMessage,
+} from "../src/workers/media-worker-protocol.ts";
+import {
   createMediaDecoderController,
   type MediaCanvasContextLike,
   type MediaCanvasLike,
@@ -656,6 +662,238 @@ describe("createMediaDecoderController", () => {
       await new Promise((resolve) => setTimeout(resolve, 750));
       assert.equal(connections, 1);
       assert.equal(controller.getTelemetry().connected, false);
+    } finally {
+      controller.dispose();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("dirty-rect renderer preserves previous pixels across non-client resize without clearing", async () => {
+    const created: FakeCanvas[] = [];
+    let size = { width: 0, height: 0 };
+    const renderer = createDirtyRectRenderer({
+      isDisposed: () => false,
+      isDirtyTierActive: () => true,
+      getSize: () => size,
+      setSize: (w, h) => {
+        size = { width: w, height: h };
+      },
+      onFlush: async () => {},
+      onError: (msg) => {
+        throw new Error(msg);
+      },
+      sendControl: () => {},
+      createCanvas: () => {
+        const c = makeFakeCanvas();
+        created.push(c);
+        return c;
+      },
+      createImageBitmap: async () => makeFakeBitmap(4, 2),
+      createImageData: makeFakeImageData,
+    });
+
+    const initialPkt = {
+      kind: "dirty-rect" as const,
+      ptsUs: 1000,
+      isRefresh: true,
+      isBatchEnd: true,
+      x: 0,
+      y: 0,
+      width: 4,
+      height: 2,
+      codec: DIRTY_RECT_CODEC.RAW_RGBA,
+      tileData: new Uint8Array(4 * 2 * 4).fill(128),
+    };
+    renderer.enqueue(initialPkt);
+    await renderer.drain();
+    assert.equal(created.length, 1);
+    const backing = created[0]!;
+    assert.equal(backing.width, 4);
+    assert.equal(backing.height, 2);
+    assert.equal(backing.clears.length, 0);
+
+    // Expanding tile must snapshot existing 4x2 pixels and restore them after resizing to 8x6.
+    const expandPkt = {
+      kind: "dirty-rect" as const,
+      ptsUs: 2000,
+      isRefresh: false,
+      isBatchEnd: true,
+      x: 4,
+      y: 4,
+      width: 4,
+      height: 2,
+      codec: DIRTY_RECT_CODEC.RAW_RGBA,
+      tileData: new Uint8Array(4 * 2 * 4).fill(200),
+    };
+    renderer.enqueue(expandPkt);
+    await renderer.drain();
+    assert.equal(created.length, 2, "Expected scratch snapshot canvas on resize");
+    const snapshotCanvas = created[1]!;
+    assert.equal(snapshotCanvas.width, 4);
+    assert.equal(snapshotCanvas.height, 2);
+    assert.deepEqual(snapshotCanvas.draws[0]?.args, [backing, 0, 0, 4, 2]);
+    assert.equal(backing.width, 8);
+    assert.equal(backing.height, 6);
+    assert.deepEqual(backing.draws[0]?.args, [snapshotCanvas, 0, 0, 4, 2]);
+    assert.equal(backing.clears.length, 0);
+
+    // Non-client session resize also preserves pixels without clearing.
+    renderer.handleSessionResize(10, 8, false);
+    assert.equal(created.length, 3);
+    const sessionSnapshot = created[2]!;
+    assert.equal(sessionSnapshot.width, 8);
+    assert.equal(sessionSnapshot.height, 6);
+    assert.deepEqual(sessionSnapshot.draws[0]?.args, [backing, 0, 0, 8, 6]);
+    assert.deepEqual(backing.draws[1]?.args, [sessionSnapshot, 0, 0, 8, 6]);
+    assert.equal(backing.clears.length, 0);
+
+    renderer.dispose();
+  });
+
+  it("dirty-rect renderer requests keyframe once per corrupt bitmap batch without tearing down stream", async () => {
+    const controls: string[] = [];
+    const errors: string[] = [];
+    let shouldFail = true;
+    let size = { width: 0, height: 0 };
+    const renderer = createDirtyRectRenderer({
+      isDisposed: () => false,
+      isDirtyTierActive: () => true,
+      getSize: () => size,
+      setSize: (w, h) => {
+        size = { width: w, height: h };
+      },
+      onFlush: async () => {},
+      onError: (msg) => errors.push(msg),
+      sendControl: (txt) => controls.push(txt),
+      createCanvas: () => makeFakeCanvas(),
+      createImageBitmap: async () => {
+        if (shouldFail) throw new Error("Invalid JPEG payload");
+        return makeFakeBitmap(4, 4);
+      },
+      createImageData: makeFakeImageData,
+    });
+
+    const corruptTile = (x: number, isBatchEnd: boolean) => ({
+      kind: "dirty-rect" as const,
+      ptsUs: 1000,
+      isRefresh: false,
+      isBatchEnd,
+      x,
+      y: 0,
+      width: 4,
+      height: 4,
+      codec: DIRTY_RECT_CODEC.JPEG,
+      tileData: new Uint8Array([0xff, 0xd8, 0x00]),
+    });
+
+    renderer.enqueue(corruptTile(0, false));
+    renderer.enqueue(corruptTile(4, true));
+    await renderer.drain();
+    assert.equal(controls.length, 1, "Multiple corrupt tiles in one batch must emit one request_keyframe");
+    assert.deepEqual(JSON.parse(controls[0]!), { type: "request_keyframe" });
+    assert.equal(errors.length, 0, "Recoverable corrupt tile must not emit fatal error");
+    assert.equal(renderer.getTileCount(), 0);
+
+    // Immediate second corrupt batch within cooldown is suppressed against spam.
+    renderer.enqueue(corruptTile(0, true));
+    await renderer.drain();
+    assert.equal(controls.length, 1);
+
+    // Recovery after a valid bitmap resets the cooldown so a later corrupt batch can request again.
+    shouldFail = false;
+    renderer.enqueue(corruptTile(0, true));
+    await renderer.drain();
+    assert.equal(renderer.getTileCount(), 1);
+
+    shouldFail = true;
+    renderer.enqueue(corruptTile(0, true));
+    await renderer.drain();
+    assert.equal(controls.length, 2);
+
+    renderer.dispose();
+  });
+
+  it("parseStreamTextMessage classifies SCREEN_CAPTURE_EMPTY as protected_screen even when recoverable", () => {
+    const parsed = parseStreamTextMessage(
+      JSON.stringify({
+        type: "error",
+        errorCode: "SCREEN_CAPTURE_EMPTY",
+        message: "capture blocked",
+        recoverable: true,
+      }),
+    );
+    assert.deepEqual(parsed, { kind: "protected_screen", message: "capture blocked" });
+
+    assert.equal(
+      parseStreamTextMessage(JSON.stringify({ type: "error", errorCode: "OTHER", message: "temp", recoverable: true })),
+      null,
+    );
+    assert.deepEqual(
+      parseStreamTextMessage(JSON.stringify({ type: "error", message: "fatal stream error", recoverable: false })),
+      { kind: "error", message: "fatal stream error" },
+    );
+  });
+
+  it("emits protected_screen streamStatus over loopback WS on SCREEN_CAPTURE_EMPTY and clears on next frame", async () => {
+    const sockets = new Set<import("node:stream").Duplex>();
+    const messages: WorkerToMainMessage[] = [];
+    const server = http.createServer();
+    server.on("upgrade", (req, socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("end", () => socket.destroy());
+      const key = req.headers["sec-websocket-key"];
+      const accept = createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      const sendTextFrame = (text: string) => {
+        const body = Buffer.from(text, "utf8");
+        const header = Buffer.from([0x81, body.length]);
+        socket.write(Buffer.concat([header, body]));
+      };
+      setTimeout(() => {
+        sendTextFrame(
+          JSON.stringify({
+            type: "error",
+            errorCode: "SCREEN_CAPTURE_EMPTY",
+            message: "FLAG_SECURE active",
+            recoverable: true,
+          }),
+        );
+      }, 20);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const controller = createMediaDecoderController({
+      postMessage: (msg) => messages.push(msg),
+      isSecureContext: true,
+      hasWebCodecs: false,
+      createCanvas: () => makeFakeCanvas(),
+      createImageBitmap: async () => makeFakeBitmap(8, 8),
+      createImageData: makeFakeImageData,
+    });
+    try {
+      controller.handleMessage({ type: "init", canvas: makeFakeCanvas(), cssWidth: 320, cssHeight: 180, dpr: 1 });
+      controller.handleMessage({ type: "connect", wsUrl: `ws://127.0.0.1:${address.port}/ws/stream/test/dev` });
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal(controller.getTelemetry().streamStatus, "protected_screen");
+      assert.ok(messages.some((m) => m.type === "streamStatus" && m.status === "protected_screen"));
+
+      controller.onBinaryMessage(encodeFramePacket("jpeg", 1000, new Uint8Array([0xff, 0xd8, 0xff, 0xd9])));
+      await flushMicrotasks(8);
+      assert.equal(controller.getTelemetry().streamStatus, null);
+      assert.equal(messages.filter((m) => m.type === "streamStatus").at(-1)?.status, null);
     } finally {
       controller.dispose();
       for (const s of sockets) s.destroy();

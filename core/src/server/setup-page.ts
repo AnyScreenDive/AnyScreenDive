@@ -423,6 +423,7 @@ h1 { margin: 0; font-size: 21px; line-height: 1.25; font-weight: 650; letter-spa
 .copy-primary:hover { background: var(--accent-hover); }
 .copy-primary:active { transform: scale(0.97); }
 .copy-primary.ok { background: var(--green); }
+.copy-primary.err { background: var(--svg-err); }
 .cmd-hint { margin: 0; font-size: 12.5px; color: var(--muted); }
 .enter-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; width: 100%; border: 0.75px solid var(--border); text-decoration: none; background: var(--svg-bg); color: var(--text); font-size: 14px; font-weight: 600; padding: 11px 18px; border-radius: 12px; cursor: pointer; transition: transform 0.12s ease, border-color 0.15s ease; }
 .enter-btn:hover { border-color: var(--accent); }
@@ -448,6 +449,7 @@ details.manual summary:hover { color: var(--text); }
 .fp-box code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; user-select: all; }
 .copy-mini { appearance: none; border: 0.75px solid var(--border); background: var(--svg-bg); color: var(--text); border-radius: 6px; padding: 2px 9px; font-size: 11px; cursor: pointer; }
 .copy-mini.ok { color: var(--green); border-color: var(--green); }
+.copy-mini.err { color: var(--svg-err); border-color: var(--svg-err); }
 .svg-wrap { border-radius: 12px; overflow: hidden; }
 .svg-wrap svg { display: block; width: 100%; height: auto; }
 .steps { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 12.5px; color: var(--muted); }
@@ -540,6 +542,7 @@ details.manual summary:hover { color: var(--text); }
       trustIntro: "复制下面命令到终端运行一次，以后打开不再弹安全警告：",
       copyCmd: "复制命令",
       copied: "已复制",
+      copyFailed: "复制失败，请按 Ctrl/Cmd+C",
       enterBtn: "我已运行，进入工作台 →",
       enterReadyBtn: "进入工作台 →",
       checking: "正在检测 HTTPS…",
@@ -572,6 +575,7 @@ details.manual summary:hover { color: var(--text); }
       trustIntro: "Run this once in your terminal so your browser stops showing warnings:",
       copyCmd: "Copy Command",
       copied: "Copied",
+      copyFailed: "Copy failed — press Ctrl/Cmd+C",
       enterBtn: "I've run it — Open Workbench →",
       enterReadyBtn: "Open Workbench →",
       checking: "Checking HTTPS…",
@@ -647,22 +651,33 @@ details.manual summary:hover { color: var(--text); }
     setText("cmdCode", DATA.commands[os] || DATA.commands.macos);
   };
 
-  const copyText = async (text, btn, baseLabel) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
+  const copyTimers = new WeakMap();
+  const selectSource = (el) => {
+    if (!el || typeof window.getSelection !== "function" || typeof document.createRange !== "function") return;
+    try { const r = document.createRange(); r.selectNodeContents(el); const s = window.getSelection(); if (s) { s.removeAllRanges(); s.addRange(r); } } catch {}
+  };
+  const copyText = async (text, btn, labelKey, sourceEl) => {
+    let ok = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext !== false) {
+      try { await navigator.clipboard.writeText(text); ok = true; } catch {}
     }
-    btn.textContent = COPY[lang].copied;
-    btn.classList.add("ok");
-    setTimeout(() => { btn.textContent = baseLabel; btn.classList.remove("ok"); }, 1400);
+    if (!ok) {
+      const ta = document.createElement("textarea");
+      ta.value = text; ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;pointer-events:none";
+      try {
+        document.body.appendChild(ta); ta.select();
+        if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, ta.value.length);
+        ok = typeof document.execCommand === "function" && document.execCommand("copy") === true;
+      } catch { ok = false; } finally { ta.remove(); }
+    }
+    const prevTimer = copyTimers.get(btn); if (prevTimer) clearTimeout(prevTimer);
+    if (ok) {
+      btn.textContent = COPY[lang].copied; btn.classList.remove("err"); btn.classList.add("ok");
+    } else {
+      selectSource(sourceEl); btn.textContent = COPY[lang].copyFailed; btn.classList.remove("ok"); btn.classList.add("err");
+    }
+    copyTimers.set(btn, setTimeout(() => { btn.textContent = COPY[lang][labelKey]; btn.classList.remove("ok", "err"); copyTimers.delete(btn); }, ok ? 1400 : 2600));
   };
 
   const probeHttps = async (manual, redirectOnOk) => {
@@ -727,9 +742,9 @@ details.manual summary:hover { color: var(--text); }
   });
 
   const copyCmdBtn = document.getElementById("copyCmdBtn");
-  copyCmdBtn.addEventListener("click", () => void copyText(DATA.commands[os] || DATA.commands.macos, copyCmdBtn, COPY[lang].copyCmd));
+  copyCmdBtn.addEventListener("click", () => void copyText(DATA.commands[os] || DATA.commands.macos, copyCmdBtn, "copyCmd", document.getElementById("cmdCode")));
   const copyFpBtn = document.getElementById("copyFpBtn");
-  if (copyFpBtn) copyFpBtn.addEventListener("click", () => void copyText(DATA.fpDisplay, copyFpBtn, COPY[lang].copyBtn));
+  if (copyFpBtn) copyFpBtn.addEventListener("click", () => void copyText(DATA.fpDisplay, copyFpBtn, "copyBtn", document.getElementById("fpCode")));
   document.getElementById("checkBtn").addEventListener("click", () => void probeHttps(true, true));
 
   applyLang();

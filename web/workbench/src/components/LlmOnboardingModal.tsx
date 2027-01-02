@@ -15,7 +15,7 @@ import {
   type SkydiveProviderKind,
 } from "../lib/llmCatalog.ts";
 import { coreApi } from "../store/apiClient.ts";
-import type { LlmTestTargetDTO } from "../store/types.ts";
+import type { LlmListModelsResponseDTO, LlmTestTargetDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { ModelComboboxField } from "./ModelComboboxField.tsx";
 import { MacSelect, MacSwitch } from "./ui/MacPrimitives.tsx";
@@ -44,6 +44,8 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
   const [piFetching, setPiFetching] = useState(false);
   const [piFetchFailed, setPiFetchFailed] = useState(false);
   const lastPiFetchKeyRef = useRef("");
+  const piFetchAbortRef = useRef<AbortController | null>(null);
+  const piPasteTimerRef = useRef<number | null>(null);
 
   const [shareWithPi, setShareWithPi] = useState(true);
   const [skyProvider, setSkyProvider] = useState<SkydiveProviderKind>("deepseek");
@@ -56,6 +58,8 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
   const [skyFetching, setSkyFetching] = useState(false);
   const [skyFetchFailed, setSkyFetchFailed] = useState(false);
   const lastSkyFetchKeyRef = useRef("");
+  const skyFetchAbortRef = useRef<AbortController | null>(null);
+  const skyPasteTimerRef = useRef<number | null>(null);
 
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -64,15 +68,50 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
   const [probeFailed, setProbeFailed] = useState(false);
   const [confirmNonAdapted, setConfirmNonAdapted] = useState(false);
 
+  const cancelTargetFetch = useCallback((target: "pi" | "skydive") => {
+    const abortRef = target === "pi" ? piFetchAbortRef : skyFetchAbortRef;
+    const timerRef = target === "pi" ? piPasteTimerRef : skyPasteTimerRef;
+    const lastKeyRef = target === "pi" ? lastPiFetchKeyRef : lastSkyFetchKeyRef;
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    lastKeyRef.current = "";
+    if (target === "pi") setPiFetching(false);
+    else setSkyFetching(false);
+  }, []);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      cancelTargetFetch("pi");
+      cancelTargetFetch("skydive");
+      return;
+    }
     setPiResult(null);
     setSkyResult(null);
     setProbeFailed(false);
     setConfirmNonAdapted(false);
     setPiFetchFailed(false);
     setSkyFetchFailed(false);
-  }, [open]);
+    return () => {
+      if (piPasteTimerRef.current !== null) {
+        window.clearTimeout(piPasteTimerRef.current);
+        piPasteTimerRef.current = null;
+      }
+      if (skyPasteTimerRef.current !== null) {
+        window.clearTimeout(skyPasteTimerRef.current);
+        skyPasteTimerRef.current = null;
+      }
+      piFetchAbortRef.current?.abort();
+      piFetchAbortRef.current = null;
+      skyFetchAbortRef.current?.abort();
+      skyFetchAbortRef.current = null;
+    };
+  }, [open, cancelTargetFetch]);
 
   const effectiveSkyProvider: SkydiveProviderKind = shareWithPi
     ? mapPiProviderForSkydive(piProvider)
@@ -95,65 +134,87 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
       const url = (target === "pi" ? piBaseUrl : skyBaseUrl).trim();
       const key = (target === "pi" ? piApiKey : skyApiKey).trim();
       const keyOptional = prov === "ollama";
+      const abortRef = target === "pi" ? piFetchAbortRef : skyFetchAbortRef;
+      const lastKeyRef = target === "pi" ? lastPiFetchKeyRef : lastSkyFetchKeyRef;
+      const setModels = target === "pi" ? setPiModels : setSkyModels;
+      const setFetching = target === "pi" ? setPiFetching : setSkyFetching;
+      const setFetchFailed = target === "pi" ? setPiFetchFailed : setSkyFetchFailed;
+
       if (!url || (!key && !keyOptional)) {
+        cancelTargetFetch(target);
         if (force) addToast("info", t("llm.fetchFailedManualHint"));
         return;
       }
       const sig = `${prov}|${url}|${key}`;
-      if (target === "pi") {
-        if (!force && lastPiFetchKeyRef.current === sig) return;
-        lastPiFetchKeyRef.current = sig;
-        setPiFetching(true);
-        setPiFetchFailed(false);
-        try {
-          const res = await coreApi.listLlmModels({
-            target: "pi",
+      if (!force && lastKeyRef.current === sig) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      lastKeyRef.current = sig;
+      setFetching(true);
+      setFetchFailed(false);
+      try {
+        const response = await fetch("/api/v1/settings/list-models", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target,
             provider: prov,
             baseUrl: url,
             ...(key ? { apiKey: key } : {}),
-          });
-          if (res.ok && res.models.length > 0) {
-            setPiModels(res.models);
-            setPiFetchFailed(false);
-          } else {
-            setPiModels([]);
-            setPiFetchFailed(true);
-          }
-        } catch {
-          setPiModels([]);
-          setPiFetchFailed(true);
-        } finally {
-          setPiFetching(false);
-        }
-        return;
-      }
-      if (!force && lastSkyFetchKeyRef.current === sig) return;
-      lastSkyFetchKeyRef.current = sig;
-      setSkyFetching(true);
-      setSkyFetchFailed(false);
-      try {
-        const res = await coreApi.listLlmModels({
-          target: "skydive",
-          provider: prov,
-          baseUrl: url,
-          ...(key ? { apiKey: key } : {}),
+          }),
+          signal: controller.signal,
         });
-        if (res.ok && res.models.length > 0) {
-          setSkyModels(res.models);
-          setSkyFetchFailed(false);
-        } else {
-          setSkyModels([]);
-          setSkyFetchFailed(true);
+        if (controller.signal.aborted || abortRef.current !== controller) return;
+        const raw = await response.text();
+        let parsed: Partial<LlmListModelsResponseDTO> | null = null;
+        if (raw) {
+          try {
+            parsed = JSON.parse(raw) as Partial<LlmListModelsResponseDTO>;
+          } catch {
+            parsed = null;
+          }
         }
-      } catch {
-        setSkyModels([]);
-        setSkyFetchFailed(true);
+        if (controller.signal.aborted || abortRef.current !== controller) return;
+        const models = Array.isArray(parsed?.models) ? parsed.models : [];
+        if (response.ok && parsed?.ok && models.length > 0) {
+          setModels(models);
+          setFetchFailed(false);
+        } else {
+          setModels([]);
+          setFetchFailed(true);
+          if (lastKeyRef.current === sig) lastKeyRef.current = "";
+        }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          abortRef.current !== controller ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setModels([]);
+        setFetchFailed(true);
+        if (lastKeyRef.current === sig) lastKeyRef.current = "";
       } finally {
-        setSkyFetching(false);
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          setFetching(false);
+        }
       }
     },
-    [piProvider, piBaseUrl, piApiKey, skyProvider, skyBaseUrl, skyApiKey, addToast, t],
+    [piProvider, piBaseUrl, piApiKey, skyProvider, skyBaseUrl, skyApiKey, cancelTargetFetch, addToast, t],
   );
+
+  const schedulePasteFetch = (target: "pi" | "skydive") => {
+    const timerRef = target === "pi" ? piPasteTimerRef : skyPasteTimerRef;
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      void fetchModelsFor(target);
+    }, 50);
+  };
 
   const buildDrafts = () => ({
     pi: {
@@ -208,16 +269,23 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
     setSaving(true);
     try {
       const mergedAvailable = [...new Set([resolvedPiModel, ...piModels].filter(Boolean))].slice(0, 200);
+      const savedDefaultKv = settings?.llm?.default?.statefulKvCache ?? settings?.llm?.statefulKvCache;
+      const savedPiKv = settings?.llm?.pi?.statefulKvCache ?? savedDefaultKv;
+      const savedSkyKv = settings?.llm?.skydive?.statefulKvCache ?? savedDefaultKv;
       const defPatch: Record<string, unknown> = {
         provider: drafts.pi.provider,
         baseUrl: drafts.pi.baseUrl,
         model: resolvedPiModel,
-        statefulKvCache: false,
+        ...(savedDefaultKv !== undefined ? { statefulKvCache: savedDefaultKv } : {}),
         ...(drafts.pi.apiKey ? { apiKey: drafts.pi.apiKey } : {}),
       };
       const piPatch: Record<string, unknown> = {
-        ...defPatch,
+        provider: drafts.pi.provider,
+        baseUrl: drafts.pi.baseUrl,
+        model: resolvedPiModel,
         thinkingLevel: settings?.llm?.pi?.thinkingLevel ?? "high",
+        ...(savedPiKv !== undefined ? { statefulKvCache: savedPiKv } : {}),
+        ...(drafts.pi.apiKey ? { apiKey: drafts.pi.apiKey } : {}),
         ...(mergedAvailable.length > 0 ? { availableModels: mergedAvailable } : {}),
       };
       const skyPatch: Record<string, unknown> = {
@@ -225,7 +293,7 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
         baseUrl: drafts.skydive.baseUrl,
         model: resolvedSkyModel,
         dialect: skyDialect,
-        statefulKvCache: false,
+        ...(savedSkyKv !== undefined ? { statefulKvCache: savedSkyKv } : {}),
         ...(drafts.skydive.apiKey ? { apiKey: drafts.skydive.apiKey } : {}),
       };
       await coreApi.patchSettings({ llm: { default: defPatch, pi: piPatch, skydive: skyPatch } });
@@ -329,11 +397,11 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
                     onValueChange={(v) => {
                       const next = v as PiProviderKind;
                       const opt = PI_PROVIDER_OPTIONS.find((o) => o.value === next);
+                      cancelTargetFetch("pi");
                       setPiProvider(next);
                       if (opt && !piUrlEdited) setPiBaseUrl(opt.defaultBaseUrl);
                       setPiModels([]);
                       setPiFetchFailed(false);
-                      lastPiFetchKeyRef.current = "";
                       setPiResult(null);
                       setProbeFailed(false);
                     }}
@@ -350,6 +418,7 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
                       className="wb-input wb-mono min-w-0"
                       value={piBaseUrl}
                       onChange={(e) => {
+                        cancelTargetFetch("pi");
                         setPiBaseUrl(e.target.value);
                         setPiUrlEdited(true);
                         setPiResult(null);
@@ -370,9 +439,14 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
                       className="wb-input wb-mono min-w-0"
                       placeholder={piKeyOptional ? t("llm.apiKeyOptional") : t("llm.apiKeyPlaceholder")}
                       value={piApiKey}
-                      onChange={(e) => { setPiApiKey(e.target.value); setPiResult(null); setProbeFailed(false); }}
+                      onChange={(e) => {
+                        cancelTargetFetch("pi");
+                        setPiApiKey(e.target.value);
+                        setPiResult(null);
+                        setProbeFailed(false);
+                      }}
                       onBlur={() => void fetchModelsFor("pi")}
-                      onPaste={() => window.setTimeout(() => void fetchModelsFor("pi"), 50)}
+                      onPaste={() => schedulePasteFetch("pi")}
                     />
                   </label>
                 </div>
@@ -410,6 +484,7 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
                       <MacSwitch
                         checked={shareWithPi}
                         onCheckedChange={(checked) => {
+                          cancelTargetFetch("skydive");
                           setShareWithPi(checked);
                           setSkyResult(null);
                           setProbeFailed(false);
@@ -432,11 +507,11 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
                         onValueChange={(v) => {
                           const next = v as SkydiveProviderKind;
                           const opt = SKYDIVE_PROVIDER_OPTIONS.find((o) => o.value === next);
+                          cancelTargetFetch("skydive");
                           setSkyProvider(next);
                           if (opt && !skyUrlEdited) setSkyBaseUrl(opt.defaultBaseUrl);
                           setSkyModels([]);
                           setSkyFetchFailed(false);
-                          lastSkyFetchKeyRef.current = "";
                           setSkyResult(null);
                           setProbeFailed(false);
                         }}
@@ -449,7 +524,13 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
                         type="url"
                         className="wb-input wb-mono min-w-0"
                         value={skyBaseUrl}
-                        onChange={(e) => { setSkyBaseUrl(e.target.value); setSkyUrlEdited(true); setSkyResult(null); setProbeFailed(false); }}
+                        onChange={(e) => {
+                          cancelTargetFetch("skydive");
+                          setSkyBaseUrl(e.target.value);
+                          setSkyUrlEdited(true);
+                          setSkyResult(null);
+                          setProbeFailed(false);
+                        }}
                         onBlur={() => void fetchModelsFor("skydive")}
                       />
                     </label>
@@ -464,9 +545,14 @@ export function LlmOnboardingModal({ open }: LlmOnboardingModalProps) {
                         className="wb-input wb-mono min-w-0"
                         placeholder={skyKeyOptional ? t("llm.apiKeyOptional") : t("llm.apiKeyPlaceholder")}
                         value={skyApiKey}
-                        onChange={(e) => { setSkyApiKey(e.target.value); setSkyResult(null); setProbeFailed(false); }}
+                        onChange={(e) => {
+                          cancelTargetFetch("skydive");
+                          setSkyApiKey(e.target.value);
+                          setSkyResult(null);
+                          setProbeFailed(false);
+                        }}
                         onBlur={() => void fetchModelsFor("skydive")}
-                        onPaste={() => window.setTimeout(() => void fetchModelsFor("skydive"), 50)}
+                        onPaste={() => schedulePasteFetch("skydive")}
                       />
                     </label>
                   </div>

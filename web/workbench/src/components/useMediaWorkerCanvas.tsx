@@ -6,6 +6,7 @@ import type {
   MediaDecoderTier,
   MediaTelemetry,
   NavigationMeta,
+  WorkerStreamStatus,
   WorkerToMainMessage,
 } from "../workers/media-worker.ts";
 
@@ -22,6 +23,7 @@ export const INITIAL_MEDIA_TELEMETRY: MediaTelemetry = {
   dirtyRectTiles: 0,
   renderPath: "offscreen",
   fallbackReason: null,
+  streamStatus: null,
 };
 
 export interface ViewportVisualCue {
@@ -98,12 +100,15 @@ export interface MediaWorkerCanvasState {
   readonly workerRef: React.RefObject<Worker | null>;
   readonly canvasEpoch: number;
   readonly telemetry: MediaTelemetry;
+  readonly streamStatus: WorkerStreamStatus | null;
+  readonly hasRenderedFrame: boolean;
   readonly errorText: string | null;
   readonly noOffscreen: boolean;
   readonly cues: readonly ViewportVisualCue[];
   readonly sendWorker: (msg: MainToWorkerMessage, transfer?: Transferable[]) => void;
   readonly sendJsonEvent: (event: DeviceInputEvent) => void;
   readonly handleReconnect: () => void;
+  readonly requestRefresh: () => void;
   readonly captureScreenshot: () => Promise<Blob | null>;
 }
 
@@ -126,10 +131,15 @@ export function useMediaWorkerCanvas({
     ...INITIAL_MEDIA_TELEMETRY,
     tier: initialTier,
   }));
+  const [streamStatus, setStreamStatus] = useState<WorkerStreamStatus | null>(null);
+  const [hasRenderedFrame, setHasRenderedFrame] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [noOffscreen, setNoOffscreen] = useState(false);
   const [cues, setCues] = useState<ViewportVisualCue[]>([]);
   const cueSeqRef = useRef(0);
+  const hasRenderedFrameRef = useRef(false);
+  const telemetryConnectedRef = useRef(false);
+  telemetryConnectedRef.current = telemetry.connected;
   const callbacks = useRef({ onGeneration, onTelemetry, onDispose, initialTier });
 
   useEffect(() => {
@@ -149,6 +159,16 @@ export function useMediaWorkerCanvas({
 
   const handleReconnect = useCallback(() => {
     setErrorText(null);
+    sendWorker({ type: "connect", wsUrl: buildStreamWsUrl(pluginId, deviceId) });
+    sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
+  }, [pluginId, deviceId, sendWorker]);
+
+  const requestRefresh = useCallback(() => {
+    setErrorText(null);
+    if (telemetryConnectedRef.current) {
+      sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
+      return;
+    }
     sendWorker({ type: "connect", wsUrl: buildStreamWsUrl(pluginId, deviceId) });
     sendWorker({ type: "sendControl", message: encodeRequestKeyframeControl() });
   }, [pluginId, deviceId, sendWorker]);
@@ -181,6 +201,9 @@ export function useMediaWorkerCanvas({
     workerRef.current = worker;
     setCues([]);
     setNoOffscreen(false);
+    hasRenderedFrameRef.current = false;
+    setHasRenderedFrame(false);
+    setStreamStatus(null);
     setTelemetry({ ...INITIAL_MEDIA_TELEMETRY, tier: callbacks.current.initialTier });
     setErrorText(null);
 
@@ -263,10 +286,18 @@ export function useMediaWorkerCanvas({
       if (msg.type === "telemetry") {
         setTelemetry(msg.telemetry);
         callbacks.current.onTelemetry?.(msg.telemetry);
-        if (msg.telemetry.decodedFrames > lastDecodedFrames) {
+        if (msg.telemetry.decodedFrames === 0) {
+          lastDecodedFrames = 0;
+        } else if (msg.telemetry.decodedFrames > lastDecodedFrames) {
           lastDecodedFrames = msg.telemetry.decodedFrames;
           setErrorText(null);
+          if (!hasRenderedFrameRef.current) {
+            hasRenderedFrameRef.current = true;
+            setHasRenderedFrame(true);
+          }
         }
+      } else if (msg.type === "streamStatus") {
+        setStreamStatus(msg.status);
       } else if (msg.type === "generation") {
         callbacks.current.onGeneration?.(msg.generation, msg.currentUrl, {
           ...(msg.navigatingUrl !== undefined ? { navigatingUrl: msg.navigatingUrl } : {}),
@@ -340,12 +371,15 @@ export function useMediaWorkerCanvas({
     workerRef,
     canvasEpoch,
     telemetry,
+    streamStatus,
+    hasRenderedFrame,
     errorText,
     noOffscreen,
     cues,
     sendWorker,
     sendJsonEvent,
     handleReconnect,
+    requestRefresh,
     captureScreenshot,
   };
 }
