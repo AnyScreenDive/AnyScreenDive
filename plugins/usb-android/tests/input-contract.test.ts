@@ -204,4 +204,6 @@ test("usb-android toolkit separates writeAction metadata from readOnly and setup
       info: [true, false],
     },
   );
+  assert.equal(byName.get("get_foreground_app")?.diagnosticRole, "foreground_app");
+  assert.equal(byName.get("adb_shell_info")?.diagnosticRole, "device_info");
 });

@@ -16,7 +16,7 @@ Prefer the deterministic `usb-android` tools over tapping through launcher icons
 - `open_url` (`url`): Open an HTTP/HTTPS URL or app deep link via `android.intent.action.VIEW`. Bound to `target_url` metadata when used as a setup step.
 - `list_installed_apps` (optional `includeSystem`, `query`, `limit`): Read-only query listing installed Android package names (third-party by default; max `limit` 200). Use to discover package names before `open_app`.
 - `get_foreground_app` (`{}`): Read-only single-call query returning `packageName`, `activity`, `component`, `focusedWindow`, `focusedApp`, `isKeyguardShowing`, `isSecureWindow` (`FLAG_SECURE`), and `imeShown` (soft-keyboard visibility, e.g. to tell whether `system_key: "back"` dismisses the IME or navigates back).
-- `get_clipboard` (`{}`): Read-only query returning the latest scrcpy-synced clipboard text (capped at 64 KiB, with `updatedAtMs`, `byteLength`, `truncated`, `source`). Returns `CLIPBOARD_UNAVAILABLE` with a neutral `hint` when no synced clipboard is available (e.g. inactive stream or OS background clipboard restriction).
+- `get_clipboard` (`{}`): Read-only query returning the latest scrcpy-synced clipboard text (capped at 64 KiB, with `updatedAtMs`, `byteLength`, `truncated`, `source`). Returns `CAPABILITY_UNSUPPORTED` with a neutral `hint` when no synced clipboard is available (e.g. inactive stream or OS background clipboard restriction).
 - `adb_shell_info` (`{}`): Read-only query returning model, Android release, SDK level, CPU ABI, `wm size`, `wm density`, `focus`, `focusedWindow`, `focusedApp`, `packageName`, `activity`, `isKeyguardShowing`, `isSecureWindow`, and `imeShown`.
 
 ## Interaction Notes

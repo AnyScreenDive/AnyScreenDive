@@ -353,6 +353,7 @@ export class InstanceSession {
     this.cancelIdleRelease();
     const prev = this.client;
     this.client = null;
+    this.connectPromise = null;
     this.resolveFirstFrame?.();
     this.resolveFirstFrame = null;
     this.firstFramePromise = null;
@@ -389,6 +390,7 @@ function waitWithSignal(durationMs: number, signal?: AbortSignal): Promise<void>
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, durationMs);
+    timer.unref?.();
     const onAbort = () => {
       clearTimeout(timer);
       reject(

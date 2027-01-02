@@ -12,7 +12,6 @@ Use this skill only when controlling devices provided by the `vnc-remote-desktop
 - **Default to calling `run_skydive_case` once** for any multi-step UI interaction, form operation, scrolling discovery, verification, or assertion. Set `hasWriteAction: true` on state-changing tasks and never retry them blindly.
 - Even after a single deterministic setup, diagnostic, or cleanup tool (such as `reconnect`, `clipboard_paste`, or `send_shortcut`), delegate any subsequent multi-step UI interaction or visual verification to `run_skydive_case` rather than looping with `device_control`.
 - Use direct `device_control`, `osp_*`, or deterministic VNC tools only when the user explicitly forbids `run_skydive_case`, or for single-step diagnostics, cleanup, clipboard/shortcut calls, or screenshots.
-- For read-only verification tasks, do NOT inject `"Do not modify anything"` into `run_skydive_case` prompts when transient error screens, retry buttons, or blocking popups may need to be clicked or dismissed.
 - Never use `bash` to inspect `runDirectoryPath`, `digest.txt`, `summary.json`, or screenshots on disk.
 
 ## Connection & Security

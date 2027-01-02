@@ -94,7 +94,7 @@ type RfbLifecycleState =
       ext: DesktopExtensionState;
       pendingResize: ResizeSyncState;
     }
-  | { status: "closing"; socket: Socket; notified: boolean }
+  | { status: "closing"; socket: Socket; notified: boolean; promise: Promise<void> }
   | { status: "closed"; notified: boolean };
 
 export class RfbClient {
@@ -704,18 +704,26 @@ export class RfbClient {
       this.state = { status: "closed", notified: true };
       return;
     }
-    if (this.state.status === "closing") return;
+    if (this.state.status === "closing") return this.state.promise;
     const prev = this.state;
-    this.state = { status: "closing", socket: prev.socket, notified: true };
-    this.abortController.abort(new Error("RfbClient disposed"));
-    this.writeQueue.clear();
-    this.zlib.dispose();
-    await new Promise<void>((resolve) => {
-      prev.socket.removeAllListeners();
-      prev.socket.once("close", () => resolve());
-      prev.socket.destroy();
-      if (prev.socket.destroyed) resolve();
+    let resolveDispose!: () => void;
+    const closePromise = new Promise<void>((resolve) => {
+      resolveDispose = resolve;
     });
-    this.state = { status: "closed", notified: true };
+    this.state = { status: "closing", socket: prev.socket, notified: true, promise: closePromise };
+    try {
+      this.abortController.abort(new Error("RfbClient disposed"));
+      this.writeQueue.clear();
+      this.zlib.dispose();
+      await new Promise<void>((resolve) => {
+        prev.socket.removeAllListeners();
+        prev.socket.once("close", () => resolve());
+        prev.socket.destroy();
+        if (prev.socket.destroyed) resolve();
+      });
+      this.state = { status: "closed", notified: true };
+    } finally {
+      resolveDispose();
+    }
   }
 }

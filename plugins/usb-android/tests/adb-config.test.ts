@@ -4,7 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { validateInstanceConfig } from "@anyscreendive/protocol";
+import { parseDeviceId, parseGenerationId, validateInstanceConfig } from "@anyscreendive/protocol";
 import {
   ADB_NO_PERMISSIONS_HINT,
   ADB_OFFLINE_HINT,
@@ -472,7 +472,7 @@ esac
       args: {},
     });
     assert.equal(noClip.ok, false);
-    assert.equal(noClip.errorCode, "CLIPBOARD_UNAVAILABLE");
+    assert.equal(noClip.errorCode, "CAPABILITY_UNSUPPORTED");
     assert.ok(typeof noClip.hint === "string" && noClip.hint.length > 0);
 
     const withClip = await executeAndroidTool({
@@ -791,6 +791,40 @@ test("open_url blocks device loopback and unspecified network URLs before invoki
     const calls = (await readFile(logFile, "utf8")).trim().split("\n");
     assert.equal(calls.length, allowedUrls.length);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("listDevices propagates transient ADB_ERROR, callTool skips gen guard for readOnly, and stopped waitReady rejects fast", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-usb-contract-"));
+  const fakeAdb = path.join(dir, "fake-adb.sh");
+  await writeFile(fakeAdb, "#!/bin/sh\necho 'daemon unreachable' >&2\nexit 1\n", { encoding: "utf8", mode: 0o755 });
+  const logger = { info() {}, warn() {}, error() {} };
+  const plugin = await createPlugin({ dataDir: dir, configDir: dir, logger }, { adbPath: fakeAdb });
+  const session = new ScrcpyDeviceSession("STOP1", { adb: new AdbClient(dir, { adbPath: fakeAdb }), dataDir: dir, logger });
+  try {
+    await assert.rejects(
+      () => plugin.listDevices(),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "ADB_ERROR",
+    );
+    const devId = parseDeviceId("DEV1");
+    await plugin.screenshot(devId).catch(() => {});
+    const readOnlyRes = await plugin.callTool!(devId, "usb-android", "get_clipboard", { args: {}, expectedGeneration: parseGenerationId(99) });
+    assert.equal(readOnlyRes.errorCode, "CAPABILITY_UNSUPPORTED");
+    await assert.rejects(
+      () => plugin.callTool!(devId, "usb-android", "open_app", { args: { packageName: "com.example.app" }, expectedGeneration: parseGenerationId(99) }),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "STALE_TARGET_GENERATION",
+    );
+    await session.stop();
+    const startMs = Date.now();
+    await assert.rejects(
+      () => session.waitReady(2_500),
+      (err: unknown) => err instanceof Error && "errorCode" in err && err.errorCode === "SERVICE_UNAVAILABLE",
+    );
+    assert.ok(Date.now() - startMs < 500, "stopped waitReady must reject promptly");
+  } finally {
+    await session.stop();
+    await plugin.stop?.();
     await rm(dir, { recursive: true, force: true });
   }
 });

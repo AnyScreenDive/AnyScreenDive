@@ -1,46 +1,48 @@
 import {
   encodeFramePacket,
   encodeSessionPacket,
-  normalizeScreenshotOptions,
   OspPluginError,
   type DeviceInputEvent,
   type DeviceInputResponse,
   type DeviceScreenshotResponse,
   type ScreenshotOptions,
 } from "@anyscreendive/protocol";
-import CDP, { type Client as CdpClient } from "chrome-remote-interface";
+import type { Client as CdpClient } from "chrome-remote-interface";
 import PQueue from "p-queue";
-import { type BrowserInstanceRecord } from "./browser-discovery.ts";
-import {
-  applyChromeViewport,
-  listDebuggableTabs,
-  pickInitialPageTarget,
-  recordOpenedTab,
-  resolveNavigateTargetUrl,
-  runCdpCaptureScreenshot,
-  runCdpGetPageText,
-  stopPageLoadingSafe,
-  type ChromeTabInfo,
-  type OpenedTabSummary,
-} from "./cdp-targets.ts";
-import { setFileInputViaCdp } from "./cdp-upload.ts";
+import type { BrowserInstanceRecord } from "./browser-discovery.ts";
+import { CdpDownloadManager } from "./cdp-downloads.ts";
 import { createSessionClipboardBuffer } from "./cdp-input.ts";
 import {
+  runRecoverChromeTarget,
+  runSessionCaptureScreenshot,
+  runSessionCloseTab,
+  runSessionDispatchInput,
+  runSessionNavigate,
+  runSessionNewTab,
+  runSessionReconnect,
+  runSessionRequestKeyframe,
+  runSessionResize,
+  runSessionStop,
+  runSessionSwitchTab,
+  runSessionTraverseHistory,
+  terminateManagedProcess,
+  type ChromeAttached,
+  type ChromeProcess,
+  type ChromeSessionOpsHost,
+  type ChromeState,
+  type ChromeStreamBackend,
+  type ChromeTargetSwitchEvent,
+  type ChromeTargetSwitchHook,
+} from "./cdp-session-ops.ts";
+import {
   bindSessionClientEvents,
-  captureSessionJpegScreenshot,
   connectCdpPageTarget,
   createSessionStreamSubscription,
   diagnoseSessionHealth,
-  dispatchSessionInputBatch,
   enableCdpDomains,
   importSessionCookies,
   isCachedJpegFrameValid,
   locateSessionElements,
-  navigateSessionTarget,
-  performSessionResize,
-  recoverSessionToSurvivingTarget,
-  requestSessionStreamKeyframe,
-  restartScreencastAfterResize,
   setSessionCookies,
   startCdpPageScreencast,
   streamScreencastQuality,
@@ -48,55 +50,27 @@ import {
   type CachedJpegFrame,
   type StreamEventCallbacks,
 } from "./cdp-stream-ops.ts";
-import { CdpDownloadManager } from "./cdp-downloads.ts";
-import { type CdpCookieInput } from "./cookie-import.ts";
-import { type LocatedElement, type PageTextResult } from "./dom-helpers.ts";
 import {
-  clampViewportSize,
-  computeScreenshotSize,
-  computeScreenshotTargetSize,
-  computeStreamFrameSize,
-  type FrameDimensions,
-  type LocateCoordSpace,
-} from "./input-map.ts";
+  listDebuggableTabs,
+  pickInitialPageTarget,
+  recordOpenedTab,
+  runCdpCaptureScreenshot,
+  runCdpGetPageText,
+  type ChromeTabInfo,
+  type OpenedTabSummary,
+} from "./cdp-targets.ts";
+import { setFileInputViaCdp } from "./cdp-upload.ts";
+import type { CdpCookieInput } from "./cookie-import.ts";
+import type { LocatedElement, PageTextResult } from "./dom-helpers.ts";
+import { computeScreenshotSize, computeStreamFrameSize, type FrameDimensions, type LocateCoordSpace } from "./input-map.ts";
+import type { ManagedChromeRuntime } from "./process-safety.ts";
+import { acquireOrLaunchChromeRuntime } from "./selkies-lifecycle.ts";
+import { buildSelkiesBasePath, SelkiesFramePump, type SelkiesWaylandHandle } from "./selkies-session.ts";
+import { attachReady, beginConnecting, evaluateResizeGuard, patchAttached, releaseToIdle, setConnectingProcess } from "./session-state.ts";
 import { applyStorageSeed, type StorageSeedOriginInput } from "./storage-seed.ts";
-import {
-  isChildAlive,
-  terminateChildTreeAsync,
-  withCdpTimeout,
-  type ManagedChromeRuntime,
-  type ManagedSubprocess,
-} from "./process-safety.ts";
-import {
-  acquireOrLaunchChromeRuntime,
-} from "./selkies-lifecycle.ts";
-import {
-  buildSelkiesBasePath,
-  SelkiesFramePump,
-  type SelkiesWaylandHandle,
-} from "./selkies-session.ts";
-import {
-  attachReady,
-  beginClosing,
-  beginConnecting,
-  evaluateResizeGuard,
-  finishClosed,
-  patchAttached,
-  releaseToIdle,
-  setConnectingProcess,
-  type AttachedSessionState,
-  type ManagedProcessHandle,
-  type SessionLifecycleState,
-} from "./session-state.ts";
-import {
-  normalizeMockRules,
-  WebNetworkState,
-  type CookieInput,
-  type HeaderRule,
-  type HttpMockRuleInput,
-} from "./web-network.ts";
+import { normalizeMockRules, WebNetworkState, type CookieInput, type HeaderRule, type HttpMockRuleInput } from "./web-network.ts";
 
-export type ChromeStreamBackend = "selkies" | "screencast";
+export type { ChromeStreamBackend, ChromeTargetSwitchEvent, ChromeTargetSwitchHook };
 export type { ChromeTabInfo } from "./cdp-targets.ts";
 export type { StreamEventCallbacks } from "./cdp-stream-ops.ts";
 export { OspPluginError } from "@anyscreendive/protocol";
@@ -106,12 +80,6 @@ export interface SessionLogger {
   warn(msg: string): void;
   error(msg: string): void;
 }
-
-export type ChromeTargetSwitchEvent = { fromTargetId: string | null; toTargetId: string; currentUrl: string; generation: number };
-export type ChromeTargetSwitchHook = (event: ChromeTargetSwitchEvent) => Promise<{ ok: boolean; errorCode?: string; message?: string } | void>;
-type ChromeState = SessionLifecycleState<CdpClient, AsyncDisposableStack, ManagedSubprocess>;
-type ChromeAttached = AttachedSessionState<CdpClient, AsyncDisposableStack, ManagedSubprocess>;
-type ChromeProcess = ManagedProcessHandle<ManagedSubprocess>;
 
 export class ChromeCdpSession {
   readonly record: BrowserInstanceRecord;
@@ -125,7 +93,6 @@ export class ChromeCdpSession {
   private readonly readRuntime: () => Promise<ManagedChromeRuntime | null>;
   private readonly writeRuntime: (runtime: ManagedChromeRuntime | null) => Promise<void>;
   private readonly lifecycleQueue = new PQueue({ concurrency: 1 });
-  private readonly resizeQueue = new PQueue({ concurrency: 1 });
   private readonly viewportCaptureQueue = new PQueue({ concurrency: 1, intervalCap: 1, interval: 300 });
   private readonly subscribers = new Set<StreamEventCallbacks>();
   private readonly abortController = new AbortController();
@@ -133,7 +100,7 @@ export class ChromeCdpSession {
 
   private state: ChromeState = { phase: "idle" };
   private generation = 1;
-  private currentUrl: string;
+  private currentUrl = "about:blank";
   private viewportWidth: number;
   private viewportHeight: number;
   private streamWidth: number;
@@ -156,6 +123,7 @@ export class ChromeCdpSession {
   private readonly downloads: CdpDownloadManager;
   private readonly clipboard = createSessionClipboardBuffer();
   private storageSeedScriptId: string | null = null;
+  private readonly opsHost: ChromeSessionOpsHost;
 
   constructor(opts: {
     record: BrowserInstanceRecord;
@@ -182,7 +150,6 @@ export class ChromeCdpSession {
     this.beforeInitialNavigate = opts.beforeInitialNavigate;
     this.readRuntime = opts.readRuntime;
     this.writeRuntime = opts.writeRuntime;
-    this.currentUrl = "about:blank";
     this.viewportWidth = opts.record.viewportWidth;
     this.viewportHeight = opts.record.viewportHeight;
     this.deviceScaleFactor = this.backend === "selkies" ? 1 : opts.record.deviceScaleFactor === 1 ? 1 : 2;
@@ -193,72 +160,80 @@ export class ChromeCdpSession {
     [this.screenshotWidth, this.screenshotHeight] = [screenshotDims.width, screenshotDims.height];
     this.selkiesPump = new SelkiesFramePump({
       onSession: () => this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, false)),
-      onFrame: (buf, dims) => {
-        if (dims.generation !== undefined && dims.generation !== this.generation) return;
-        this.publishJpeg(buf, dims);
-      },
+      onFrame: (buf, dims) => { if (dims.generation === undefined || dims.generation === this.generation) this.publishJpeg(buf, dims); },
       capture: async () => {
         const a = this.getAttached();
         if (!a || this.backend !== "selkies") return null;
         const captureGen = this.generation;
         const shot = await runCdpCaptureScreenshot({
-          client: a.client,
-          viewportWidth: this.viewportWidth,
-          viewportHeight: this.viewportHeight,
-          frameWidth: this.streamWidth,
-          frameHeight: this.streamHeight,
-          deviceScaleFactor: 1,
-          quality: streamScreencastQuality(this.quality),
+          client: a.client, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight,
+          frameWidth: this.streamWidth, frameHeight: this.streamHeight, deviceScaleFactor: 1, quality: streamScreencastQuality(this.quality),
         });
-        if (captureGen !== this.generation) return null;
-        return { ...shot, generation: captureGen };
+        return captureGen === this.generation ? { ...shot, generation: captureGen } : null;
       },
     });
+    this.opsHost = {
+      deviceId: this.record.id, network: this.network, downloads: this.downloads, lifecycleQueue: this.lifecycleQueue,
+      subscribers: this.subscribers, abortController: this.abortController, navWaiters: this.navWaiters,
+      selkiesPump: this.selkiesPump, logger: this.logger, onViewportChanged: this.onViewportChanged,
+      onTargetSwitch: this.onTargetSwitch, writeRuntime: this.writeRuntime, quality: this.quality,
+      getState: () => this.state, setState: (next) => { this.state = next; },
+      getAttached: () => this.getAttached(), isCurrentClient: (c) => this.isCurrentClient(c), isStopped: () => this.isStopped(),
+      getGeneration: () => this.generation, bumpGeneration: () => { this.generation += 1; },
+      getUrl: () => this.currentUrl, applyUrl: (u) => this.applyUrl(u),
+      getBackend: () => this.backend, getSelkies: () => this.selkies, getDeviceScaleFactor: () => this.deviceScaleFactor,
+      getViewers: () => ({ hasControlViewer: this.hasControlViewer, hasMediaViewer: this.hasMediaViewer }),
+      clearViewers: () => { this.hasControlViewer = false; this.hasMediaViewer = false; },
+      getViewportDims: () => ({ width: this.viewportWidth, height: this.viewportHeight }),
+      getStreamDims: () => ({ width: this.streamWidth, height: this.streamHeight }),
+      getScreenshotDims: () => ({ width: this.screenshotWidth, height: this.screenshotHeight }),
+      setDimensions: (vp, stream, shot) => {
+        this.viewportWidth = vp.width; this.viewportHeight = vp.height;
+        this.streamWidth = stream.width; this.streamHeight = stream.height;
+        this.screenshotWidth = shot.width; this.screenshotHeight = shot.height;
+      },
+      computeStreamDims: (w, h) => this.computeStreamDims(w, h),
+      computeScreenshotDims: (w, h) => this.computeScreenshotDims(w, h),
+      getTabState: () => ({ activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, generation: this.generation }),
+      getCachedStreamFrame: () => this.cachedStreamFrame, setCachedStreamFrame: (f) => { this.cachedStreamFrame = f; },
+      getCachedScreenshotFrame: () => this.cachedScreenshotFrame, setCachedScreenshotFrame: (f) => { this.cachedScreenshotFrame = f; },
+      ensureStarted: () => this.ensureStarted(), startScreencast: () => this.startScreencast(), stopScreencast: () => this.stopScreencast(),
+      clearFrameCaches: () => this.clearFrameCaches(),
+      broadcastJson: (ev) => this.broadcastJson(ev), broadcastBinary: (f) => this.broadcastBinary(f),
+      publishJpeg: (b, d) => this.publishJpeg(b, d),
+      waitForNavCommit: (g, ms, s) => waitForGenerationNavCommit(this.navWaiters, g, ms, s),
+      attachToTarget: (p, t, u, sw, pr) => this.attachToTarget(p, t, u, sw, pr),
+      stopSelkies: () => this.stopSelkies(), listTabs: () => this.listTabs(),
+    };
   }
 
-  private computeStreamDims(width: number, height: number): FrameDimensions {
-    return this.backend === "selkies" ? computeScreenshotSize(width, height, 1) : computeStreamFrameSize(width, height);
+  private computeStreamDims(w: number, h: number): FrameDimensions {
+    return this.backend === "selkies" ? computeScreenshotSize(w, h, 1) : computeStreamFrameSize(w, h);
   }
-  private computeScreenshotDims(width: number, height: number): FrameDimensions {
-    return computeScreenshotSize(width, height, this.deviceScaleFactor);
-  }
-
-  setStreamDemand(demand: { readonly hasMediaViewers: boolean; readonly hasControlViewers: boolean }): void {
-    this.hasMediaViewer = demand.hasMediaViewers;
-    this.hasControlViewer = demand.hasControlViewers;
+  private computeScreenshotDims(w: number, h: number): FrameDimensions { return computeScreenshotSize(w, h, this.deviceScaleFactor); }
+  setStreamDemand(d: { readonly hasMediaViewers: boolean; readonly hasControlViewers: boolean }): void {
+    this.hasMediaViewer = d.hasMediaViewers; this.hasControlViewer = d.hasControlViewers;
     if (this.backend !== "selkies") return;
-    if (demand.hasMediaViewers) this.selkiesPump.start();
-    else this.selkiesPump.stop();
+    if (d.hasMediaViewers) this.selkiesPump.start(); else this.selkiesPump.stop();
   }
-
-  setStreamMode(mode: "media" | "control"): void {
-    this.setStreamDemand({
-      hasMediaViewers: mode === "media",
-      hasControlViewers: mode === "control",
-    });
-  }
-
+  setStreamMode(mode: "media" | "control"): void { this.setStreamDemand({ hasMediaViewers: mode === "media", hasControlViewers: mode === "control" }); }
   get streamBackend(): ChromeStreamBackend { return this.backend; }
   get selkiesPort(): number { return this.selkies?.port ?? 0; }
   get selkiesBasePath(): string { return this.selkies?.basePath ?? buildSelkiesBasePath(this.record.id); }
   private setBackend(next: ChromeStreamBackend): void {
-    const changed = this.backend !== next;
-    const prevStreamW = this.streamWidth, prevStreamH = this.streamHeight;
+    const changed = this.backend !== next, prevW = this.streamWidth, prevH = this.streamHeight;
     this.backend = next;
     this.deviceScaleFactor = next === "selkies" ? 1 : this.record.deviceScaleFactor === 1 ? 1 : 2;
-    const streamDims = this.computeStreamDims(this.viewportWidth, this.viewportHeight);
-    const screenshotDims = this.computeScreenshotDims(this.viewportWidth, this.viewportHeight);
-    [this.streamWidth, this.streamHeight] = [streamDims.width, streamDims.height];
-    [this.screenshotWidth, this.screenshotHeight] = [screenshotDims.width, screenshotDims.height];
+    const s = this.computeStreamDims(this.viewportWidth, this.viewportHeight);
+    const sh = this.computeScreenshotDims(this.viewportWidth, this.viewportHeight);
+    [this.streamWidth, this.streamHeight, this.screenshotWidth, this.screenshotHeight] = [s.width, s.height, sh.width, sh.height];
     this.clearFrameCaches();
     if (changed) {
-      if (prevStreamW !== this.streamWidth || prevStreamH !== this.streamHeight) this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
+      if (prevW !== this.streamWidth || prevH !== this.streamHeight) this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, false));
       this.onBackendChanged?.();
     }
   }
-
   private clearFrameCaches(): void { this.cachedStreamFrame = null; this.cachedScreenshotFrame = null; }
-
   get currentGeneration(): number { return this.generation; }
   get url(): string { return this.currentUrl; }
   get width(): number { return this.viewportWidth; }
@@ -272,22 +247,10 @@ export class ChromeCdpSession {
   get cdpPort(): number { return this.state.phase === "attached" ? this.state.cdpPort : 0; }
   get activeTargetId(): string | null { return this.state.phase === "attached" ? this.state.targetId : null; }
   get isScreencasting(): boolean { return this.state.phase === "attached" && this.backend === "screencast" && this.state.screencast === "running"; }
-
-  private getAttached(): ChromeAttached | null {
-    return this.state.phase === "attached" ? this.state : null;
-  }
-
-  private isCurrentClient(client: CdpClient): boolean {
-    return this.state.phase === "attached" && this.state.client === client;
-  }
-
-  private isStopped(): boolean {
-    return this.state.phase === "closing" || this.state.phase === "closed";
-  }
-
-  private stoppedError(): OspPluginError {
-    return new OspPluginError({ status: 404, errorCode: "DEVICE_NOT_FOUND", message: "Chrome session has been stopped" });
-  }
+  private getAttached(): ChromeAttached | null { return this.state.phase === "attached" ? this.state : null; }
+  private isCurrentClient(c: CdpClient): boolean { return this.state.phase === "attached" && this.state.client === c; }
+  private isStopped(): boolean { return this.state.phase === "closing" || this.state.phase === "closed"; }
+  private stoppedError(): OspPluginError { return new OspPluginError({ status: 404, errorCode: "DEVICE_NOT_FOUND", message: "Chrome session has been stopped" }); }
 
   async ensureStarted(timeoutMs = 15_000): Promise<void> {
     if (this.state.phase === "attached") return;
@@ -297,9 +260,8 @@ export class ChromeCdpSession {
       if (this.isStopped()) throw this.stoppedError();
       return;
     }
-    let resolveStart!: () => void;
-    let rejectStart!: (err: unknown) => void;
-    const startPromise = new Promise<void>((resolve, reject) => { resolveStart = resolve; rejectStart = reject; });
+    let resolveStart!: () => void, rejectStart!: (err: unknown) => void;
+    const startPromise = new Promise<void>((res, rej) => { resolveStart = res; rejectStart = rej; });
     this.state = beginConnecting(this.state, startPromise);
     void this.lifecycleQueue.add(() => this.startInternal(timeoutMs)).then(resolveStart, rejectStart);
     try { await startPromise; } catch (err) {
@@ -311,47 +273,35 @@ export class ChromeCdpSession {
 
   private isStartCancelled(): boolean { return this.abortController.signal.aborted || this.state.phase !== "connecting"; }
   private async cleanupOwnedLaunch(procHandle: ChromeProcess, clearRuntime: boolean): Promise<void> {
-    if (procHandle.ownership === "owned") { await this.terminateProcess(procHandle, 1_500); await this.stopSelkies(); }
+    if (procHandle.ownership === "owned") { await terminateManagedProcess(procHandle, 1_500); await this.stopSelkies(); }
     if (clearRuntime) await this.writeRuntime(null).catch(() => {});
   }
   private async stopSelkies(): Promise<void> {
-    const sk = this.selkies;
-    const legacyCleanup = this.legacySelkiesCleanup;
-    this.selkies = null;
-    this.legacySelkiesCleanup = null;
+    const sk = this.selkies, legacyCleanup = this.legacySelkiesCleanup;
+    this.selkies = null; this.legacySelkiesCleanup = null;
     if (sk) await sk.stop().catch(() => {});
     if (legacyCleanup) await legacyCleanup().catch(() => {});
   }
 
   private async startInternal(timeoutMs: number): Promise<void> {
     const acquired = await acquireOrLaunchChromeRuntime({
-      record: this.record,
-      backend: this.backend,
-      viewportWidth: this.viewportWidth,
-      viewportHeight: this.viewportHeight,
-      pluginDataDir: this.pluginDataDir,
-      timeoutMs,
-      signal: this.abortController.signal,
-      isCancelled: () => this.isStartCancelled(),
-      logger: this.logger,
-      readRuntime: this.readRuntime,
-      writeRuntime: this.writeRuntime,
-      onProcessProgress: (proc, port) => {
-        this.state = setConnectingProcess(this.state, proc, port);
-      },
-      terminateOwnedProcess: (proc) => this.terminateProcess(proc, 1_500),
+      record: this.record, backend: this.backend, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight,
+      pluginDataDir: this.pluginDataDir, timeoutMs, signal: this.abortController.signal,
+      isCancelled: () => this.isStartCancelled(), logger: this.logger,
+      readRuntime: this.readRuntime, writeRuntime: this.writeRuntime,
+      onProcessProgress: (proc, port) => { this.state = setConnectingProcess(this.state, proc, port); },
+      terminateOwnedProcess: (proc) => terminateManagedProcess(proc, 1_500),
     });
     if (!acquired) return;
     this.selkies = acquired.selkies;
     this.legacySelkiesCleanup = acquired.legacySelkiesCleanup ?? null;
     this.setBackend(acquired.backend);
-    const { procHandle, cdpPort } = acquired;
     try {
-      const target = await pickInitialPageTarget(cdpPort);
-      if (this.isStartCancelled()) return this.cleanupOwnedLaunch(procHandle, true);
-      await this.attachToTarget(cdpPort, target.targetId, target.url, false, procHandle);
+      const target = await pickInitialPageTarget(acquired.cdpPort);
+      if (this.isStartCancelled()) return this.cleanupOwnedLaunch(acquired.procHandle, true);
+      await this.attachToTarget(acquired.cdpPort, target.targetId, target.url, false, acquired.procHandle);
     } catch (err) {
-      if (!this.abortController.signal.aborted) await this.cleanupOwnedLaunch(procHandle, procHandle.ownership === "owned");
+      if (!this.abortController.signal.aborted) await this.cleanupOwnedLaunch(acquired.procHandle, acquired.procHandle.ownership === "owned");
       throw err;
     }
     if (this.abortController.signal.aborted || this.state.phase !== "attached") return;
@@ -362,18 +312,14 @@ export class ChromeCdpSession {
     cdpPort: number, targetId: string, targetUrl: string, isSwitch: boolean, processOverride?: ChromeProcess,
   ): Promise<void> {
     if (this.abortController.signal.aborted || this.isStopped()) return;
+    const previousAttached = this.state.phase === "attached" ? this.state : null;
     const procHandle = processOverride ?? (this.state.phase === "attached" || this.state.phase === "connecting" ? this.state.process : null);
     if (!procHandle) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "No managed Chrome process available" });
-    const previousStack = this.state.phase === "attached" ? this.state.stack : null;
     let resolveAttach = (): void => {};
     if (this.state.phase !== "connecting") {
       this.state = beginConnecting(this.state, new Promise<void>((r) => { resolveAttach = r; }), { process: procHandle, cdpPort });
-    } else {
-      this.state = setConnectingProcess(this.state, procHandle, cdpPort);
-    }
+    } else this.state = setConnectingProcess(this.state, procHandle, cdpPort);
     try {
-      if (previousStack) await previousStack.disposeAsync().catch(() => {});
-      this.storageSeedScriptId = null;
       let client: CdpClient;
       try {
         client = await connectCdpPageTarget({
@@ -381,10 +327,21 @@ export class ChromeCdpSession {
           deviceScaleFactor: this.deviceScaleFactor, isSelkies: this.backend === "selkies",
         });
       } catch (err) {
-        if (this.state.phase === "connecting" && isSwitch) this.state = releaseToIdle(this.state);
+        if (this.abortController.signal.aborted || this.state.phase !== "connecting") {
+          await previousAttached?.stack.disposeAsync().catch(() => {});
+        } else if (isSwitch && previousAttached) {
+          // Keep the surviving attached session and managed Chrome process handle on tab-switch failure.
+          this.state = previousAttached;
+        }
         throw err;
       }
-      if (this.abortController.signal.aborted || this.state.phase !== "connecting") { await client.close().catch(() => {}); return; }
+      if (this.abortController.signal.aborted || this.state.phase !== "connecting") {
+        await client.close().catch(() => {});
+        await previousAttached?.stack.disposeAsync().catch(() => {});
+        return;
+      }
+      await previousAttached?.stack.disposeAsync().catch(() => {});
+      this.storageSeedScriptId = null;
       const stack = new AsyncDisposableStack();
       stack.defer(async () => { await client.close().catch(() => {}); });
       this.state = attachReady(this.state, { cdpPort, targetId, client, stack, process: procHandle });
@@ -406,12 +363,10 @@ export class ChromeCdpSession {
 
   private wireClientEvents(client: CdpClient, cdpPort: number, targetId: string): void {
     bindSessionClientEvents({
-      client, cdpPort, targetId, network: this.network, downloads: this.downloads,
-      signal: this.abortController.signal,
+      client, cdpPort, targetId, network: this.network, downloads: this.downloads, signal: this.abortController.signal,
       isCurrentClient: () => this.isCurrentClient(client),
       isScreencastRunning: () => this.state.phase === "attached" && this.state.screencast === "running",
-      hasSubscribers: () => this.subscribers.size > 0,
-      getActiveTargetId: () => this.activeTargetId,
+      hasSubscribers: () => this.subscribers.size > 0, getActiveTargetId: () => this.activeTargetId,
       getViewport: () => ({ width: this.viewportWidth, height: this.viewportHeight }),
       onScreencastPayload: (decoded) => {
         if (this.state.phase !== "attached" || !decoded.dims) return;
@@ -421,10 +376,10 @@ export class ChromeCdpSession {
           if (evaluated.drop) return;
         }
         if (decoded.dims.width !== this.streamWidth || decoded.dims.height !== this.streamHeight) {
-          const queue = this.viewportCaptureQueue;
-          if (!queue.size && !queue.pending) {
+          const q = this.viewportCaptureQueue;
+          if (!q.size && !q.pending) {
             this.logger.warn(`Non-canonical screencast frame ${decoded.dims.width}x${decoded.dims.height} (expected ${this.streamWidth}x${this.streamHeight}) for ${this.record.id}; requesting stream keyframe`);
-            void queue.add(async () => this.subscribers.size > 0 ? this.requestKeyframe(true) : undefined);
+            void q.add(async () => this.subscribers.size > 0 ? this.requestKeyframe(true) : undefined);
           }
           return;
         }
@@ -434,46 +389,12 @@ export class ChromeCdpSession {
       onNavigated: (url, clearInflight) => {
         this.applyUrl(url);
         if (clearInflight) this.network.clearInflight();
-        this.resolveNavWaiters(url);
+        for (const w of [...this.navWaiters]) { if (w.gen === this.generation) { this.navWaiters.delete(w); w.resolve(url); } }
       },
       updateTabs: (updater) => { this.tabs = updater(this.tabs); },
-      onTabObserved: (entry, isCreated) => {
-        if (entry.targetId === this.activeTargetId) return;
-        this.recentOpenedTabs = recordOpenedTab(this.recentOpenedTabs, entry, isCreated);
-      },
-      onTabDestroyed: (tid) => {
-        this.recentOpenedTabs = this.recentOpenedTabs.filter((t) => t.targetId !== tid);
-      },
-      onRecoverTarget: (port, deadId) => { void this.recoverToSurvivingTarget(port, deadId); },
-    });
-  }
-
-  private async recoverToSurvivingTarget(cdpPort: number, deadTargetId: string): Promise<void> {
-    if (this.state.phase !== "attached") return;
-    await this.lifecycleQueue.add(async () => {
-      const attached = this.getAttached();
-      if (!attached) return;
-      await recoverSessionToSurvivingTarget({
-        cdpPort,
-        deadTargetId,
-        attachNext: (tid, url) => this.attachToTarget(cdpPort, tid, url, true, attached.process),
-        cleanupEmptyBrowser: async () => {
-          this.clearFrameCaches();
-          this.network.clearInflight();
-          this.generation += 1;
-          this.state = releaseToIdle(this.state);
-          await attached.stack.disposeAsync().catch(() => {});
-          await this.terminateProcess(attached.process, 1_500);
-          this.selkiesPump.stop();
-          this.hasControlViewer = false;
-          this.hasMediaViewer = false;
-          await this.stopSelkies();
-          await this.writeRuntime(null).catch(() => {});
-          const subs = [...this.subscribers];
-          this.subscribers.clear();
-          for (const sub of subs) { try { sub.onError?.(1011, "All browser targets closed"); } catch {} }
-        },
-      });
+      onTabObserved: (entry, isCreated) => { if (entry.targetId !== this.activeTargetId) this.recentOpenedTabs = recordOpenedTab(this.recentOpenedTabs, entry, isCreated); },
+      onTabDestroyed: (tid) => { this.recentOpenedTabs = this.recentOpenedTabs.filter((t) => t.targetId !== tid); },
+      onRecoverTarget: (port, deadId) => { void runRecoverChromeTarget(this.opsHost, port, deadId); },
     });
   }
 
@@ -484,16 +405,6 @@ export class ChromeCdpSession {
     this.clearFrameCaches();
     if (clean !== "about:blank") this.onUrlChanged(clean);
     this.broadcastJson({ type: "generation", generation: this.generation, activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, navigationState: "idle" });
-  }
-
-  private resolveNavWaiters(url: string): void {
-    for (const w of [...this.navWaiters]) {
-      if (w.gen === this.generation) { this.navWaiters.delete(w); w.resolve(url); }
-    }
-  }
-
-  private waitForNavCommit(gen: number, timeoutMs: number, signal?: AbortSignal): Promise<string | null> {
-    return waitForGenerationNavCommit(this.navWaiters, gen, timeoutMs, signal);
   }
 
   private async syncFetchInterception(): Promise<void> {
@@ -513,36 +424,20 @@ export class ChromeCdpSession {
 
   subscribe(callbacks: StreamEventCallbacks, startupSignal?: AbortSignal): { unsubscribe: () => void; ready: Promise<void> } {
     return createSessionStreamSubscription({
-      deviceId: this.record.id,
-      subscribers: this.subscribers,
-      callbacks,
-      startupSignal,
-      ensureStarted: () => this.ensureStarted(),
-      startScreencast: () => this.startScreencast(),
-      onZeroSubscribers: () => {
-        this.hasControlViewer = false;
-        this.hasMediaViewer = false;
-        this.selkiesPump.stop();
-        void this.stopScreencast();
-      },
+      deviceId: this.record.id, subscribers: this.subscribers, callbacks, startupSignal,
+      ensureStarted: () => this.ensureStarted(), startScreencast: () => this.startScreencast(),
+      onZeroSubscribers: () => { this.hasControlViewer = false; this.hasMediaViewer = false; this.selkiesPump.stop(); void this.stopScreencast(); },
       getSnapshot: () => ({
-        backend: this.backend,
-        generation: this.generation,
-        activeTargetId: this.activeTargetId,
-        currentUrl: this.currentUrl,
-        streamWidth: this.streamWidth,
-        streamHeight: this.streamHeight,
-        cachedFrame: this.cachedStreamFrame && this.isCachedStreamFrameValid(this.cachedStreamFrame) ? this.cachedStreamFrame : null,
+        backend: this.backend, generation: this.generation, activeTargetId: this.activeTargetId, currentUrl: this.currentUrl,
+        streamWidth: this.streamWidth, streamHeight: this.streamHeight,
+        cachedFrame: this.cachedStreamFrame && isCachedJpegFrameValid(this.cachedStreamFrame, { generation: this.generation, url: this.currentUrl, frameWidth: this.streamWidth, frameHeight: this.streamHeight }) ? this.cachedStreamFrame : null,
       }),
-      publishCachedFrame: (frame) => this.publishJpeg(frame.buf, frame),
-      warn: (msg) => this.logger.warn(msg),
+      publishCachedFrame: (frame) => this.publishJpeg(frame.buf, frame), warn: (msg) => this.logger.warn(msg),
     });
   }
 
-  private broadcastBinary(frame: Uint8Array): void {
-    for (const sub of this.subscribers) { try { sub.onBinaryFrame(frame); } catch {} }
-  }
-
+  private broadcastBinary(frame: Uint8Array): void { for (const sub of this.subscribers) { try { sub.onBinaryFrame(frame); } catch {} } }
+  private broadcastJson(ev: Record<string, unknown>): void { for (const sub of this.subscribers) { try { sub.onJsonEvent(ev); } catch {} } }
   private publishJpeg(buf: Uint8Array, { width, height }: { width: number; height: number }): void {
     if (width !== this.streamWidth || height !== this.streamHeight) {
       this.logger.warn(`Dropping out-of-contract JPEG frame ${width}x${height} (expected ${this.streamWidth}x${this.streamHeight}) for ${this.record.id}`);
@@ -551,159 +446,35 @@ export class ChromeCdpSession {
     this.broadcastBinary(encodeFramePacket("jpeg", Math.floor(performance.now() * 1000), buf));
   }
 
-  private broadcastJson(ev: Record<string, unknown>): void {
-    for (const sub of this.subscribers) { try { sub.onJsonEvent(ev); } catch {} }
-  }
-
   async startScreencast(): Promise<void> {
     const attached = this.getAttached();
     if (!attached || attached.screencast === "running" || this.backend === "selkies") return;
     this.state = patchAttached(this.state, { screencast: "running" });
-    try {
-      await startCdpPageScreencast({ client: attached.client, maxWidth: this.streamWidth, maxHeight: this.streamHeight, quality: this.quality });
-    } catch (err) {
-      if (this.isCurrentClient(attached.client)) this.state = patchAttached(this.state, { screencast: "stopped" });
-      throw err;
-    }
+    try { await startCdpPageScreencast({ client: attached.client, maxWidth: this.streamWidth, maxHeight: this.streamHeight, quality: this.quality }); }
+    catch (err) { if (this.isCurrentClient(attached.client)) this.state = patchAttached(this.state, { screencast: "stopped" }); throw err; }
   }
 
   async stopScreencast(): Promise<void> {
     const attached = this.getAttached();
     if (!attached || attached.screencast !== "running") return;
     this.state = patchAttached(this.state, { screencast: "stopped" });
-    if (this.backend === "selkies") return;
-    await attached.client.Page.stopScreencast().catch(() => {});
+    if (this.backend !== "selkies") await attached.client.Page.stopScreencast().catch(() => {});
   }
 
-  resize(width: number, height: number): Promise<void> {
-    return this.resizeQueue.add(async () => {
-      if (this.abortController.signal.aborted || this.isStopped()) return;
-      await this.ensureStarted();
-      const attached = this.getAttached();
-      if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "CDP client unavailable", generation: this.generation });
-      const prevStreamW = this.streamWidth, prevStreamH = this.streamHeight;
-      const clamped = clampViewportSize(width, height);
-      const applied = await performSessionResize({
-        deviceId: this.record.id, client: attached.client, width: clamped.width, height: clamped.height,
-        deviceScaleFactor: this.deviceScaleFactor, backend: this.backend, selkies: this.selkies,
-        hasControlViewer: this.hasControlViewer, hasMediaViewer: this.hasMediaViewer,
-        isSelkiesPumpRunning: this.selkiesPump.isRunning, generation: this.generation,
-        signal: this.abortController.signal, logger: this.logger,
-        isCurrentClient: () => this.isCurrentClient(attached.client),
-        broadcastJson: (ev) => this.broadcastJson(ev),
-      });
-      if (!applied) return;
-      const nextStream = this.computeStreamDims(applied.width, applied.height);
-      const nextScreenshot = this.computeScreenshotDims(applied.width, applied.height);
-      this.viewportWidth = applied.width; this.viewportHeight = applied.height;
-      [this.streamWidth, this.streamHeight] = [nextStream.width, nextStream.height];
-      [this.screenshotWidth, this.screenshotHeight] = [nextScreenshot.width, nextScreenshot.height];
-      this.generation += 1;
-      const guard = this.backend === "screencast" && (prevStreamW !== this.streamWidth || prevStreamH !== this.streamHeight)
-        ? { prevWidth: prevStreamW, prevHeight: prevStreamH, expiresAtMs: Date.now() + 1_500 } : null;
-      this.state = patchAttached(this.state, { pendingResizeGuard: guard });
-      this.clearFrameCaches();
-      const wasRunning = this.state.phase === "attached" && this.state.screencast === "running";
-      if (wasRunning) await this.stopScreencast();
-      this.broadcastJson({ type: "generation", generation: this.generation, activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, navigationState: "idle" });
-      if (this.backend === "selkies") {
-        if (this.selkiesPump.isRunning) { this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, true)); this.selkiesPump.triggerNow(); }
-      } else {
-        this.broadcastBinary(encodeSessionPacket(this.streamWidth, this.streamHeight, true));
-        if (wasRunning || this.subscribers.size > 0) await restartScreencastAfterResize({ start: () => this.startScreencast(), signal: this.abortController.signal, logger: this.logger, subscribers: this.subscribers });
-      }
-      await this.onViewportChanged(this.viewportWidth, this.viewportHeight);
-    }, { throwOnTimeout: true });
+  resize(width: number, height: number): Promise<void> { return runSessionResize(this.opsHost, width, height); }
+  navigate(rawUrl: string, reload = false, signal?: AbortSignal) { return runSessionNavigate(this.opsHost, rawUrl, reload, signal); }
+  newTab(url?: string, signal?: AbortSignal) { return runSessionNewTab(this.opsHost, url, signal); }
+  closeTab(targetId: string) { return runSessionCloseTab(this.opsHost, targetId); }
+  traverseHistory(offset: -1 | 1, signal?: AbortSignal) { return runSessionTraverseHistory(this.opsHost, offset, signal); }
+  reconnect() { return runSessionReconnect(this.opsHost); }
+  switchTab(targetId: string) { return runSessionSwitchTab(this.opsHost, targetId); }
+  stop(opts: { killProcess?: boolean } = {}): Promise<void> { return runSessionStop(this.opsHost, opts); }
+  requestKeyframe(refresh = false): Promise<void> { return runSessionRequestKeyframe(this.opsHost, refresh); }
+  captureScreenshot(signal?: AbortSignal, options?: Pick<ScreenshotOptions, "maxEdge" | "quality">): Promise<DeviceScreenshotResponse> {
+    return runSessionCaptureScreenshot(this.opsHost, signal, options);
   }
-
-  async requestKeyframe(refresh = false): Promise<void> {
-    if (!this.isReady) return;
-    if (this.backend === "selkies") {
-      if (this.selkiesPump.isRunning) this.selkiesPump.triggerNow();
-      return;
-    }
-    if (!refresh && this.cachedStreamFrame && this.isCachedStreamFrameValid(this.cachedStreamFrame)) {
-      this.publishJpeg(this.cachedStreamFrame.buf, this.cachedStreamFrame);
-      return;
-    }
-    const attached = this.getAttached();
-    if (!attached) return;
-    const snapGen = this.generation, snapUrl = this.currentUrl;
-    const snapVw = this.viewportWidth, snapVh = this.viewportHeight;
-    const snapStreamW = this.streamWidth, snapStreamH = this.streamHeight;
-    await requestSessionStreamKeyframe({
-      deviceId: this.record.id, client: attached.client, viewportWidth: snapVw, viewportHeight: snapVh,
-      streamWidth: snapStreamW, streamHeight: snapStreamH, deviceScaleFactor: this.deviceScaleFactor,
-      quality: this.quality, generation: snapGen, activeTargetId: attached.targetId, currentUrl: snapUrl,
-      cachedFrame: this.cachedStreamFrame, getCachedFrame: () => this.cachedStreamFrame,
-      isCurrentSessionState: () => this.isCurrentClient(attached.client) && this.generation === snapGen && this.currentUrl === snapUrl &&
-        this.viewportWidth === snapVw && this.viewportHeight === snapVh && this.streamWidth === snapStreamW && this.streamHeight === snapStreamH,
-      setCachedFrame: (frame) => { this.cachedStreamFrame = frame; },
-      isCurrent: () => this.isReady && snapGen === this.generation && snapUrl === this.currentUrl && this.streamWidth === snapStreamW && this.streamHeight === snapStreamH,
-      publish: (buf, dims) => this.publishJpeg(buf, dims),
-      warn: (msg) => this.logger.warn(msg),
-    });
-  }
-
-  private isCachedStreamFrameValid(f: CachedJpegFrame): boolean {
-    return isCachedJpegFrameValid(f, { generation: this.generation, url: this.currentUrl, frameWidth: this.streamWidth, frameHeight: this.streamHeight });
-  }
-
-  async captureScreenshot(
-    signal?: AbortSignal,
-    options?: Pick<ScreenshotOptions, "maxEdge" | "quality">,
-  ): Promise<DeviceScreenshotResponse> {
-    await this.ensureStarted();
-    const attached = this.getAttached();
-    if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "Chrome CDP client not connected" });
-    const norm = normalizeScreenshotOptions(options);
-    const snapGen = this.generation, snapUrl = this.currentUrl;
-    const snapVw = this.viewportWidth, snapVh = this.viewportHeight;
-    const target = computeScreenshotTargetSize(this.screenshotWidth, this.screenshotHeight, norm.maxEdge);
-    const quality = norm.quality ?? this.quality;
-    return captureSessionJpegScreenshot({
-      deviceId: this.record.id, client: attached.client, viewportWidth: snapVw, viewportHeight: snapVh,
-      frameWidth: target.width, frameHeight: target.height, deviceScaleFactor: this.deviceScaleFactor, quality,
-      generation: snapGen, activeTargetId: attached.targetId, currentUrl: snapUrl,
-      cachedFrame: this.cachedScreenshotFrame, getCachedFrame: () => this.cachedScreenshotFrame,
-      isCurrentSessionState: () => this.isCurrentClient(attached.client) && this.generation === snapGen && this.currentUrl === snapUrl &&
-        this.viewportWidth === snapVw && this.viewportHeight === snapVh,
-      setCachedFrame: (frame) => { this.cachedScreenshotFrame = frame; },
-      warn: (msg) => this.logger.warn(msg),
-      signal,
-    });
-  }
-
-  async dispatchInput(events: readonly DeviceInputEvent[], opts: { expectedGeneration?: number; signal?: AbortSignal } = {}): Promise<DeviceInputResponse> {
-    if (!this.isReady) await this.ensureStarted();
-    const attached = this.getAttached();
-    if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "CDP client unavailable", generation: this.generation });
-    return dispatchSessionInputBatch({
-      client: attached.client, events, expectedGeneration: opts.expectedGeneration, signal: opts.signal, clipboard: this.clipboard,
-      getGeneration: () => this.generation, getViewport: () => ({ width: this.viewportWidth, height: this.viewportHeight }),
-      onResize: (w, h) => this.resize(w, h),
-      onInputApplied: () => { this.clearFrameCaches(); if (this.backend === "selkies") this.selkiesPump.triggerNow(); },
-    });
-  }
-
-  async navigate(rawUrl: string, reload = false, signal?: AbortSignal): Promise<{ url: string; committed: boolean; pendingUrl?: string; error?: string }> {
-    await this.ensureStarted();
-    const attached = this.getAttached();
-    if (!attached) throw new Error("CDP client unavailable");
-    const targetUrl = resolveNavigateTargetUrl(rawUrl, this.currentUrl, reload);
-    this.clearFrameCaches();
-    if (!reload && targetUrl === "about:blank") this.network.clearAll();
-    const res = await navigateSessionTarget({
-      client: attached.client, targetUrl, reload, waitCommit: this.waitForNavCommit(this.generation, 15_000, signal), signal,
-      isCurrentClient: () => this.isCurrentClient(attached.client), getCurrentUrl: () => this.currentUrl,
-      getGeneration: () => this.generation, getActiveTargetId: () => this.activeTargetId,
-      broadcastJson: (ev) => this.broadcastJson(ev), applyUrl: (url) => this.applyUrl(url),
-    });
-    if (res.committed) {
-      this.clearFrameCaches();
-      if (this.subscribers.size > 0) void this.requestKeyframe(true);
-    }
-    return res;
+  dispatchInput(events: readonly DeviceInputEvent[], opts: { expectedGeneration?: number; signal?: AbortSignal } = {}): Promise<DeviceInputResponse> {
+    return runSessionDispatchInput(this.opsHost, events, this.clipboard, opts);
   }
 
   async listTabs(): Promise<ChromeTabInfo[]> {
@@ -712,144 +483,37 @@ export class ChromeCdpSession {
     if (list) this.tabs = list;
     return this.tabs;
   }
-
-  async newTab(url?: string, signal?: AbortSignal) {
-    await this.ensureStarted();
-    signal?.throwIfAborted();
-    const port = this.cdpPort;
-    const { id } = await withCdpTimeout(CDP.New({ host: "127.0.0.1", port, url: "about:blank" }), 2_500, "CDP.New");
-    try {
-      await this.switchTab(id);
-    } catch (err) {
-      await withCdpTimeout(CDP.Close({ host: "127.0.0.1", port, id }), 2_500, "CDP.Close").catch(() => {});
-      throw err;
-    }
-    const navigation = url ? await this.navigate(url, false, signal) : { committed: true };
-    return { ...navigation, targetId: id, currentUrl: this.currentUrl, generation: this.generation };
-  }
-
-  async closeTab(targetId: string) {
-    const tabs = await this.listTabs();
-    if (!tabs.some((tab) => tab.targetId === targetId)) return this.tabState();
-    const other = tabs.find((tab) => tab.targetId !== targetId);
-    if (targetId === this.activeTargetId) {
-      if (other) await this.switchTab(other.targetId);
-      else await this.newTab();
-    }
-    await withCdpTimeout(CDP.Close({ host: "127.0.0.1", port: this.cdpPort, id: targetId }), 2_500, "CDP.Close");
-    return this.tabState();
-  }
-
-  async traverseHistory(offset: -1 | 1, signal?: AbortSignal) {
-    await this.ensureStarted();
-    return this.lifecycleQueue.add(async () => {
-      const attached = this.getAttached();
-      if (!attached) throw new Error("CDP client unavailable");
-      const { entries, currentIndex } = await withCdpTimeout(attached.client.Page.getNavigationHistory(), 2_500, "Page.getNavigationHistory");
-      const entry = entries[currentIndex + offset];
-      if (!entry) return { ...this.tabState(), committed: false };
-      signal?.throwIfAborted();
-      this.clearFrameCaches();
-      const commit = this.waitForNavCommit(this.generation, 8_000, signal);
-      await withCdpTimeout(attached.client.Page.navigateToHistoryEntry({ entryId: entry.id }), 3_000, "Page.navigateToHistoryEntry");
-      const committed = (await commit) !== null;
-      if (!committed) await stopPageLoadingSafe(attached.client);
-      return { ...this.tabState(), committed };
-    }, { throwOnTimeout: true });
-  }
-
-  async reconnect() {
-    await this.ensureStarted();
-    return this.lifecycleQueue.add(async () => {
-      const attached = this.getAttached();
-      if (!attached) throw new Error("CDP client unavailable");
-      const list = await withCdpTimeout(listDebuggableTabs(this.cdpPort, null), 4_000, "listDebuggableTabs");
-      const liveTab = list?.find((t) => t.targetId === attached.targetId);
-      await withCdpTimeout(
-        this.attachToTarget(this.cdpPort, attached.targetId, liveTab?.url ?? this.currentUrl, true, attached.process),
-        8_000,
-        "attachToTarget",
-      );
-      return this.tabState();
-    }, { throwOnTimeout: true });
-  }
-
-  private tabState() {
-    return { activeTargetId: this.activeTargetId, currentUrl: this.currentUrl, generation: this.generation };
-  }
-
-  async switchTab(targetId: string): Promise<{ targetId: string; generation: number; currentUrl: string }> {
-    await this.ensureStarted();
-    const clean = targetId.trim();
-    if (!clean) throw new Error("Missing targetId");
-    const ack = await this.onTargetSwitch?.({ fromTargetId: this.activeTargetId, toTargetId: clean, currentUrl: this.currentUrl, generation: this.generation });
-    if (ack && ack.ok === false) throw new OspPluginError({ status: 409, errorCode: ack.errorCode ?? "TARGET_SWITCH_REJECTED", message: ack.message ?? "Target switch rejected", generation: this.generation });
-    const port = this.cdpPort;
-    await this.lifecycleQueue.add(async () => {
-      await withCdpTimeout(CDP.Activate({ host: "127.0.0.1", port, id: clean }), 2_500, "CDP.Activate").catch(() => {});
-      const list = await listDebuggableTabs(port, null);
-      const tab = list?.find((t) => t.targetId === clean);
-      await this.attachToTarget(port, clean, tab?.url ?? this.currentUrl, true);
-    });
-    return { targetId: clean, generation: this.generation, currentUrl: this.currentUrl };
-  }
-
   async locateElements(opts: { text?: string; tag?: string; x?: number; y?: number; radius?: number; limit?: number; coordSpace?: LocateCoordSpace; screenSize?: { readonly width: number; readonly height: number } }): Promise<Array<LocatedElement & { nx: number; ny: number; fx: number; fy: number }>> {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
     return locateSessionElements({ client: attached.client, viewportWidth: this.viewportWidth, viewportHeight: this.viewportHeight, frameWidth: this.screenshotWidth, frameHeight: this.screenshotHeight, ...opts });
   }
-
   async getPageText(opts: { selector?: string; offset: number; maxChars: number; includeControls?: boolean }): Promise<PageTextResult> {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
     return runCdpGetPageText(attached.client, opts);
   }
-
   async diagnosePageHealth(sinceMs?: number): Promise<Record<string, unknown>> {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
-    return {
-      ...(await diagnoseSessionHealth({
-        client: attached.client,
-        network: this.network,
-        downloads: this.downloads,
-        tabInfo: { openTabsCount: this.tabs.length, recentOpenedTabs: this.recentOpenedTabs },
-        currentUrl: this.currentUrl,
-        generation: this.generation,
-        sinceMs,
-      })),
-      activeTargetId: attached.targetId,
-    };
+    return { ...(await diagnoseSessionHealth({ client: attached.client, network: this.network, downloads: this.downloads, tabInfo: { openTabsCount: this.tabs.length, recentOpenedTabs: this.recentOpenedTabs }, currentUrl: this.currentUrl, generation: this.generation, sinceMs })), activeTargetId: attached.targetId };
   }
-
   async setFileInput(selector: string, files: readonly string[]) {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
-    return setFileInputViaCdp({
-      client: attached.client,
-      pluginDataDir: this.pluginDataDir,
-      selector,
-      files,
-    });
+    return setFileInputViaCdp({ client: attached.client, pluginDataDir: this.pluginDataDir, selector, files });
   }
-
   async setHttpMocks(rules: readonly HttpMockRuleInput[], replace = true) {
     this.network.setMocks(normalizeMockRules(rules), replace);
     await this.ensureStarted();
     await this.syncFetchInterception();
     return this.network.getMockSummary();
   }
-
-  async clearHttpMocks(): Promise<void> {
-    this.network.clearMocks();
-    if (this.state.phase === "attached") await this.syncFetchInterception();
-  }
-
+  async clearHttpMocks(): Promise<void> { this.network.clearMocks(); if (this.state.phase === "attached") await this.syncFetchInterception(); }
   async setCookies(cookies: readonly CookieInput[], clear = false) {
     await this.ensureStarted();
     const a = this.getAttached();
@@ -875,39 +539,5 @@ export class ChromeCdpSession {
     await this.ensureStarted();
     await this.syncFetchInterception();
     return { fetchPatterns: this.network.getFetchPatterns().length };
-  }
-  private async terminateProcess(procHandle: ChromeProcess, timeoutMs: number): Promise<void> {
-    if (procHandle.proc && isChildAlive(procHandle.proc, process.platform)) await terminateChildTreeAsync(procHandle.proc, process.platform, timeoutMs);
-    else if (!procHandle.proc && procHandle.pid > 1) try { process.kill(procHandle.pid, "SIGTERM"); } catch {}
-  }
-  async stop(opts: { killProcess?: boolean } = {}): Promise<void> {
-    if (this.state.phase === "closed") return;
-    if (this.state.phase === "closing") return this.state.promise;
-    let resolveStop!: () => void;
-    const stopPromise = new Promise<void>((resolve) => { resolveStop = resolve; });
-    const pendingConnect = this.state.phase === "connecting" ? this.state.promise : null;
-    const clientToFlush = this.state.phase === "attached" ? this.state.client : null;
-    const { nextState, stackToDispose, processToHandle } = beginClosing(this.state, stopPromise);
-    this.state = nextState;
-    try {
-      this.abortController.abort();
-      this.selkiesPump.stop();
-      this.hasControlViewer = false;
-      this.hasMediaViewer = false;
-      for (const w of [...this.navWaiters]) { this.navWaiters.delete(w); w.resolve(null); }
-      if (pendingConnect) await withCdpTimeout(pendingConnect, 5_000, "pendingConnect").catch(() => {});
-      const shouldKill = Boolean(processToHandle && (opts.killProcess ?? processToHandle.ownership === "owned"));
-      if (clientToFlush && processToHandle && shouldKill) {
-        await withCdpTimeout(clientToFlush.Browser.close(), 1_500, "Browser.close").catch(() => {});
-        if (processToHandle.proc) for (let i = 0; i < 15 && isChildAlive(processToHandle.proc, process.platform); i += 1) await new Promise((r) => setTimeout(r, 100));
-      }
-      if (stackToDispose) await stackToDispose.disposeAsync().catch(() => {});
-      if (processToHandle && shouldKill) { await this.terminateProcess(processToHandle, 2_000); await this.stopSelkies(); }
-      if (!processToHandle || shouldKill) await this.writeRuntime(null).catch(() => {});
-      await this.downloads.cleanup();
-    } finally {
-      this.state = finishClosed(this.state);
-      resolveStop();
-    }
   }
 }

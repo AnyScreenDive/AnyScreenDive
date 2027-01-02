@@ -1,10 +1,9 @@
 import { access, realpath, stat } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
-import { OspPluginError, toJsonSchema, type ToolCallResponse, type ToolkitSpec } from "@anyscreendive/protocol";
+import { OSP_TOOL_ERROR_CODES, OspPluginError, toJsonSchema, type ToolCallResponse, type ToolkitSpec } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { AdbClient } from "./adb.ts";
-import { ANDROID_INPUT_ERROR_CODES } from "./input.ts";
 import type { DeviceClipboardSnapshot } from "./scrcpy-stream.ts";
 
 export const TOOLKIT_ID = "usb-android";
@@ -386,6 +385,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       readOnly: true,
       idempotent: true,
       writeAction: false,
+      diagnosticRole: "foreground_app",
     },
     {
       name: "get_clipboard",
@@ -405,6 +405,7 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       readOnly: true,
       idempotent: true,
       writeAction: false,
+      diagnosticRole: "device_info",
     },
   ],
 };
@@ -644,7 +645,7 @@ export async function executeAndroidTool(opts: {
           ok: false,
           summary: "Clipboard unavailable",
           data: {},
-          errorCode: ANDROID_INPUT_ERROR_CODES.CLIPBOARD_UNAVAILABLE,
+          errorCode: OSP_TOOL_ERROR_CODES.CAPABILITY_UNSUPPORTED,
           error: "No synced clipboard content is available for this device or session.",
           hint: CLIPBOARD_UNAVAILABLE_HINT,
           fatal: false,
