@@ -10,7 +10,7 @@ import {
 } from "../src/report-viewer/timeline-math.ts";
 import { normalizeRunCard } from "../src/chat/lib/evidenceNormalizer.ts";
 import {
-  formatBudgetReasonText, formatRunErrorText, formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs,
+  formatBudgetReasonText, formatPiReviewText, formatRunErrorText, formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs,
   localizeLiveRunProgressLine, localizedRunStatusToken, normalizeRunStatusToken,
 } from "../src/chat/lib/runCardFormatters.ts";
 import { collapseAppTransitions, hasMultipleDistinctApps } from "../src/chat/lib/toolSummaryFormatters.ts";
@@ -845,6 +845,55 @@ describe("retry video dedup, real duration, 0-100% retry timeline, and supersede
       assert.equal(formatReportBudgetReason("wall_budget_exceeded", "en"), "Execution time budget reached");
       assert.equal(formatReportBudgetReason("Row count matched 12 items", "zh"), "Row count matched 12 items");
       assert.equal(formatReportBudgetReason("Row count matched 12 items", "en"), "Row count matched 12 items");
+
+      const retryStartSample =
+        "定向补跑 S1 启动失败（BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)），已记录到初次报告。";
+      const retryShortSample =
+        "补跑启动失败：BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)";
+      const retryPassSample = "定向补跑 S1、S2 已通过（2/2 步），结果已合并到初次报告。";
+      const retryFailBudgetSample = "定向补跑 S2 仍未通过（wall_budget_exceeded），已记录到初次报告。";
+      const retryFailCountSample = "定向补跑 S1 未通过（1/2 步），已记录到初次报告。";
+      const retryIncSample = "定向补跑 S2 结论为无法判定（inconclusive，1/2 步），已记录到初次报告。";
+      const retryDiagPassSample = "Pi 复核诊断（S1）：transient timeout；定向补跑（1/1 步 · 4.2s）已通过并合并入报告。";
+
+      await setAppLanguage("zh-CN");
+      assert.equal(
+        formatPiReviewText(retryStartSample),
+        "定向补跑 S1 启动失败（任务规划阶段耗时达到预算上限），已记录到初次报告。",
+      );
+      assert.equal(formatPiReviewText(retryShortSample), "补跑启动失败：任务规划阶段耗时达到预算上限");
+      assert.equal(formatPiReviewText(retryPassSample), retryPassSample);
+      assert.equal(
+        formatPiReviewText(retryFailBudgetSample),
+        "定向补跑 S2 仍未通过（执行总耗时达到预算上限），已记录到初次报告。",
+      );
+      for (const s of [retryStartSample, retryShortSample, retryFailBudgetSample]) {
+        const out = formatPiReviewText(s);
+        assert.equal(out.includes("BUDGET_EXHAUSTED") || out.includes("wall_budget_exceeded"), false);
+        assert.equal(formatPiReviewText(out), out);
+      }
+
+      await setAppLanguage("en");
+      const enOutputs = [
+        [retryStartSample, "Targeted retry S1 failed to start (Task planning time budget reached); recorded on the initial report."],
+        [retryShortSample, "Retry failed to start: Task planning time budget reached"],
+        [retryPassSample, "Targeted retry S1, S2 passed (2/2 steps) and was merged into the initial report."],
+        [retryFailBudgetSample, "Targeted retry S2 failed (Execution time budget reached); recorded on the initial report."],
+        [retryFailCountSample, "Targeted retry S1 failed (1/2 steps); recorded on the initial report."],
+        [retryIncSample, "Targeted retry S2 was inconclusive (1/2 steps); recorded on the initial report."],
+        [retryDiagPassSample, "Pi review diagnosis (S1): transient timeout; targeted retry (1/1 steps · 4.2s) passed and was merged into the report."],
+      ] as const;
+      for (const [sample, expected] of enOutputs) {
+        const out = formatPiReviewText(sample);
+        assert.equal(out, expected);
+        assert.equal(out.includes("BUDGET_EXHAUSTED") || out.includes("wall_budget_exceeded"), false);
+        assert.equal(/[\u4e00-\u9fff]/.test(out), false, `unexpected CJK residue in en-US output: ${out}`);
+        assert.equal(formatPiReviewText(out), out);
+      }
+      assert.equal(
+        formatBudgetReasonText("Stage aborted: BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)"),
+        "Stage aborted: Task planning time budget reached",
+      );
     } finally {
       await setAppLanguage(prevLang);
     }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -11,8 +11,9 @@ import { parseDeviceId, parsePluginId } from "@anyscreendive/protocol";
 import { resolveCorePaths } from "../src/config/paths.ts";
 import { classifySessionDeviceKind } from "../src/server/device-target-guard.ts";
 import { startCoreServer } from "../src/server/index.ts";
-import { sanitizePublicDto } from "../src/server/public-dto-sanitizer.ts";
+import { sanitizePublicDto, sanitizePublicString } from "../src/server/public-dto-sanitizer.ts";
 import { toTaskSnapshot, type ManagedTaskRecord } from "../src/server/routes-chat-tasks.ts";
+import { serveStaticFile } from "../src/server/static.ts";
 import { makeDriver, rawHttpGet } from "./test-helpers.ts";
 
 test("sanitizePublicDto strips nested host paths without mutating input and preserves safe URLs", () => {
@@ -61,6 +62,124 @@ test("sanitizePublicDto strips nested host paths without mutating input and pres
     { frameURLString: "/api/v1/reports/r-1/artifacts/frames/e3.jpg", label: "S1" },
     { framePath: "frames/e4.jpg", label: "S2" },
   ]);
+});
+
+test("sanitizePublicString scrubs embedded JSON, truncated previews, and host paths without breaking web routes", () => {
+  const skillArgs = JSON.stringify({
+    runDir: "/srv/host-root/data/skydive-runs/run-123",
+    path: "/var/lib/asd/plugins/chrome-cdp/skills/web-browser-automation/SKILL.md",
+  });
+  assert.equal(
+    sanitizePublicString(skillArgs),
+    JSON.stringify({ path: ".../skills/web-browser-automation/SKILL.md" }),
+  );
+  assert.equal(
+    sanitizePublicString(JSON.stringify({ path: "/srv/host-root/data/skydive-runs/run-123/frames/a.jpg" })),
+    JSON.stringify({ path: "skydive-runs/run-123/frames/a.jpg" }),
+  );
+  assert.equal(
+    sanitizePublicString(JSON.stringify({ path: "/srv/host-root/etc/local.conf" })),
+    JSON.stringify({ path: ".../local.conf" }),
+  );
+  assert.equal(
+    sanitizePublicString(JSON.stringify({ url: "/funds/accounts" })),
+    JSON.stringify({ url: "/funds/accounts" }),
+  );
+
+  const truncated =
+    '{"ok":true,"runDir":"/srv/host-root/a","runDirectoryPath":"/srv/host-root/data/skydive-runs/run-12';
+  const cleanedTruncated = sanitizePublicString(truncated);
+  assert.equal(cleanedTruncated, '{"ok":true');
+  assert.equal(cleanedTruncated.includes("runDirectoryPath"), false);
+  assert.equal(cleanedTruncated.includes("/srv/host-root"), false);
+
+  const consecutiveEnd = '{"ok":true,"runDir":"/srv/a","summaryPath":"/srv/b"}';
+  assert.equal(sanitizePublicString(consecutiveEnd), '{"ok":true}');
+
+  const samples: ReadonlyArray<readonly [string, string]> = [
+    [
+      "Read image file /srv/host-root/data/skydive-runs/run-123/frames/x.jpg",
+      "Read image file skydive-runs/run-123/frames/x.jpg",
+    ],
+    [
+      "Artifacts saved to /srv/host-root/data/skydive-runs/run-123. Inspect ~/tmp/debug.log or file:///srv/host-root/secret.txt.",
+      "Artifacts saved to skydive-runs/run-123. Inspect .../debug.log or .../secret.txt.",
+    ],
+    [
+      "Windows clip C:\\asd\\data\\skydive-runs\\run-123\\frames\\w.jpg and log C:\\asd\\logs\\err.log",
+      "Windows clip skydive-runs/run-123/frames/w.jpg and log .../err.log",
+    ],
+    [
+      "Visit /funds/accounts, /subapp/invoice/, /billing/invoices, /skills/intro, /api/v1/reports/run-123/artifacts/report.html, /runs/run-123/recording.mp4, /chat-media/sess-1/shot.jpg, and https://example.com/home/alice/skills/guide",
+      "Visit /funds/accounts, /subapp/invoice/, /billing/invoices, /skills/intro, /api/v1/reports/run-123/artifacts/report.html, /runs/run-123/recording.mp4, /chat-media/sess-1/shot.jpg, and https://example.com/home/alice/skills/guide",
+    ],
+  ];
+  for (const [raw, expected] of samples) {
+    const onceCleaned = sanitizePublicString(raw);
+    assert.equal(onceCleaned, expected);
+    assert.equal(sanitizePublicString(onceCleaned), expected);
+  }
+});
+
+test("serveStaticFile upgrades legacy report.html inline viewer bundle while preserving data bootstraps and CSP nonce", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-report-upgrade-"));
+  try {
+    const reportPath = path.join(tmpDir, "report.html");
+    const viewerPath = path.join(tmpDir, "report-viewer.js");
+    const legacyHtml =
+      '<!doctype html><html><body>' +
+      '<script id="anyscreendive-report-data" type="application/json">{"meta":{"title":"Archived"}}</script>' +
+      '<script id="anyscreendive-strong-review-data" type="application/json">{"verdict":"pass"}</script>' +
+      '<script data-asd-viewer="1">' +
+      "window.__SKYDIVE_REPORT_DATA__ = JSON.parse(document.getElementById('anyscreendive-report-data').textContent || '{}');\n" +
+      "window.__STRONG_REVIEW__ = JSON.parse(document.getElementById('anyscreendive-strong-review-data').textContent || 'null');\n\n" +
+      '(()=>{window.__VIEWER_VER__="v1";})();</script></body></html>';
+    await writeFile(reportPath, legacyHtml, "utf8");
+    await writeFile(viewerPath, '(()=>{window.__VIEWER_VER__="v2";const t="</script>";void t;})();', "utf8");
+
+    const respV2 = await serveStaticFile(new Request("http://127.0.0.1/report.html"), tmpDir, "report.html", {
+      securityMode: "report",
+      reportDepth: 1,
+      reportViewerJsPath: viewerPath,
+    });
+    assert.equal(respV2.status, 200);
+    const csp = respV2.headers.get("content-security-policy") ?? "";
+    const nonce = /script-src 'nonce-([^']+)'/.exec(csp)?.[1];
+    assert.ok(nonce);
+    const bodyV2 = await respV2.text();
+    assert.ok(bodyV2.includes(`<script nonce="${nonce}" data-asd-viewer="1">`));
+    assert.ok(bodyV2.includes('{"meta":{"title":"Archived"}}'));
+    assert.ok(bodyV2.includes('{"verdict":"pass"}'));
+    assert.ok(bodyV2.includes("window.__SKYDIVE_REPORT_DATA__ ="));
+    assert.ok(bodyV2.includes("window.__STRONG_REVIEW__ ="));
+    assert.ok(bodyV2.includes('window.__VIEWER_VER__="v2"'));
+    assert.ok(bodyV2.includes('"<\\/script>"'));
+    assert.equal(bodyV2.includes('window.__VIEWER_VER__="v1"'), false);
+    assert.equal(await readFile(reportPath, "utf8"), legacyHtml);
+
+    await writeFile(viewerPath, '(()=>{window.__VIEWER_VER__="v3-updated";})();', "utf8");
+    const future = new Date(Date.now() + 5_000);
+    await utimes(viewerPath, future, future);
+    const bodyV3 = await (
+      await serveStaticFile(new Request("http://127.0.0.1/report.html"), tmpDir, "report.html", {
+        securityMode: "report",
+        reportDepth: 1,
+        reportViewerJsPath: viewerPath,
+      })
+    ).text();
+    assert.ok(bodyV3.includes('window.__VIEWER_VER__="v3-updated"'));
+
+    const fallbackResp = await serveStaticFile(new Request("http://127.0.0.1/report.html"), tmpDir, "report.html", {
+      securityMode: "report",
+      reportDepth: 1,
+      reportViewerJsPath: path.join(tmpDir, "missing-viewer.js"),
+    });
+    assert.equal(fallbackResp.status, 200);
+    const fallbackBody = await fallbackResp.text();
+    assert.ok(fallbackBody.includes('window.__VIEWER_VER__="v1"'));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("toTaskSnapshot sanitizes host paths to safe artifact URLs without mutating record", () => {

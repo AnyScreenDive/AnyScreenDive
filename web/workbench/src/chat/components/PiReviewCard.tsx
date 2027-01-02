@@ -3,6 +3,7 @@ import type { TFunction } from "i18next";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { i18n } from "../../i18n/index.ts";
+import { formatPiReviewText } from "../lib/runCardFormatters";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import { isInconclusiveVerdict, type SwiftPiReview, type SwiftPiStageReview } from "../types";
@@ -103,7 +104,7 @@ function PiEvidenceFilmstrip({
   }, [urls.length, updateFade]);
   if (!urls.length) return null;
   const obs = stage.observed?.trim() || "";
-  const rsn = stage.reason?.trim() || "";
+  const rsn = formatPiReviewText(stage.reason);
   const caption = obs && rsn && obs !== rsn
     ? t("piReview.observedCaption", { observed: obs, reason: rsn })
     : obs || rsn || undefined;
@@ -169,15 +170,17 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
   const [expanded, setExpanded] = useState(stages.length <= 2 || !review.overallPassed || meta.tone === "inconclusive");
   const [lightbox, setLightbox] = useState<LightboxPayload | null>(null);
   const singleStage = stages.length === 1 ? stages[0] : null;
-  const normSummary = normalizeConclusionText(review.summary);
-  const normSingleReason = normalizeConclusionText(singleStage?.reason);
+  const formattedSummary = formatPiReviewText(review.summary);
+  const formattedSingleReason = formatPiReviewText(singleStage?.reason);
+  const normSummary = normalizeConclusionText(formattedSummary);
+  const normSingleReason = normalizeConclusionText(formattedSingleReason);
   const isDuplicateSingleConclusion = Boolean(
-    singleStage && isOverlappingText(review.summary, singleStage.reason),
+    singleStage && isOverlappingText(formattedSummary, formattedSingleReason),
   );
   const overviewSummary =
     isDuplicateSingleConclusion && normSingleReason.length > normSummary.length
-      ? singleStage!.reason
-      : review.summary;
+      ? formattedSingleReason
+      : formattedSummary;
   return (
     <div className={`strong-review-card is-${meta.tone}`}>
       <div className="flex items-center gap-1.5 flex-wrap">
@@ -212,17 +215,20 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
                   : outcome === "pass"
                     ? (st.disposition === "retry_passed" ? t("piReview.dispositionRetryPassed") : st.disposition === "confirm_pass" || st.originalPassed === true ? t("piReview.dispositionConfirmedPass") : t("piReview.dispositionOverriddenPass"))
                     : (st.disposition === "retry_failed" ? t("piReview.dispositionRetryFailed") : st.originalPassed === true ? t("piReview.dispositionOverriddenFail") : t("piReview.dispositionConfirmedFail"));
-                const initialReason = st.initialReason || (isInconclusiveVerdict(st.originalVerdict)
+                const formattedInitialReason = formatPiReviewText(st.initialReason);
+                const formattedRootCause = formatPiReviewText(st.rootCause);
+                const formattedStageReason = formatPiReviewText(st.reason);
+                const initialReason = formattedInitialReason || (isInconclusiveVerdict(st.originalVerdict)
                   ? t("piReview.initialInconclusive")
                   : st.originalPassed === true ? t("piReview.initialPassWeak") : t("piReview.initialFail"));
                 const reviewAction = retryId
-                  ? `${t("piReview.actionRetry")}${retryMeta?.wallSec ? t("piReview.actionRetryDuration", { sec: retryMeta.wallSec.toFixed(1) }) : ""}${st.rootCause ? t("piReview.actionRetryCause", { cause: st.rootCause }) : ""}`
+                  ? `${t("piReview.actionRetry")}${retryMeta?.wallSec ? t("piReview.actionRetryDuration", { sec: retryMeta.wallSec.toFixed(1) }) : ""}${formattedRootCause ? t("piReview.actionRetryCause", { cause: formattedRootCause }) : ""}`
                   : outcome === "inconclusive"
-                    ? (st.rootCause ? t("piReview.actionInconclusiveBlocked", { cause: st.rootCause }) : t("piReview.actionInconclusive"))
+                    ? (formattedRootCause ? t("piReview.actionInconclusiveBlocked", { cause: formattedRootCause }) : t("piReview.actionInconclusive"))
                     : outcome === "pass"
                       ? (st.disposition === "confirm_pass" || st.originalPassed === true ? t("piReview.actionMaintainPass") : t("piReview.actionOverturnPass"))
-                      : (st.rootCause ? t("piReview.actionFailCause", { cause: st.rootCause }) : t("piReview.actionFail"));
-                const finalReason = st.reason || (outcome === "inconclusive" ? t("piReview.finalInconclusive") : outcome === "pass" ? t("piReview.finalPass") : t("piReview.finalFail"));
+                      : (formattedRootCause ? t("piReview.actionFailCause", { cause: formattedRootCause }) : t("piReview.actionFail"));
+                const finalReason = formattedStageReason || (outcome === "inconclusive" ? t("piReview.finalInconclusive") : outcome === "pass" ? t("piReview.finalPass") : t("piReview.finalFail"));
                 const skipFinal =
                   isDuplicateSingleConclusion ||
                   isOverlappingText(reviewAction, finalReason) ||
