@@ -290,10 +290,15 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   }
 
   /** Hydrates `.ui.json` projection (messages, `jsonlPath`, and pending `ask_user`) once per controller lifetime. */
-  hydrateProjection(): Promise<void> {
+  hydrateProjection(opts?: { readonly isNewSession?: boolean }): Promise<void> {
     if (this.projectionHydrated) return Promise.resolve();
+    const isNewSession = opts?.isNewSession ?? this.opts.isNewSession ?? false;
     if (!this.hydratePromise) {
       this.hydratePromise = (async () => {
+        if (isNewSession) {
+          this.projectionHydrated = true;
+          return;
+        }
         const existing = await readUiProjection(this.sessionDir, this.sessionId);
         this.projectionHydrated = true;
         if (!existing) {

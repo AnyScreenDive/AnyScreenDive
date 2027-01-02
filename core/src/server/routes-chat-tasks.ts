@@ -477,6 +477,7 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
           deviceId: target.deviceId,
           sessionId,
           interactionMode: req.interactionMode,
+          isNewSession: !req.sessionId,
         });
         const images = req.images?.length
           ? await persistPromptImages(deps.paths.chatMediaDir, sessionId, req.images)

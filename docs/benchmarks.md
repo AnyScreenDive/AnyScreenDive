@@ -7,7 +7,7 @@ The harness uses a symmetric **2-Suite Architecture** backed by independent open
 | Suite | Upstream Benchmark Repo | Target Plugin | `curated` | `full` |
 | :--- | :--- | :--- | :--- | :--- |
 | **`websim-admin`** | [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim) (MIT, Node 24 `node:sqlite`) | `chrome-cdp` | 25 tasks (15 official + 10 E2E mechanics; 17 en + 8 zh; 16 RO + 9 write) | 100 tasks (`curated 25 ⊂ full 100`, [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)) |
-| **`appsim`** | [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (Apache-2.0, KMP/CMP Android + iOS, `v2.1.0` commercial bilingual UI) + cleaned [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4 | `usb-android` | 30 tasks (`24` OmniLife [`18 zh + 6 en`] + `6` upstream; 16 official + 14 E2E mechanics) | 100 tasks (`curated 30 ⊂ full 100`: `60` OmniLife [`45 zh + 15 en`] + `40` upstream Top-4; 100/100 8-field tiered budgets, [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)) |
+| **`appsim`** | [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (Apache-2.0, KMP/CMP Android + iOS, `v2.2.0` commercial bilingual UI + companion `dev.omnilife.authsim` OAuth host) + cleaned [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4 | `usb-android` | 34 tasks (`28` OmniLife [`24` single-app (`18 zh + 6 en`) + `4` cross-app from `OL-MA-01`..`OL-MA-06`] + `6` upstream Top-4) | 106 tasks (`curated 34 ⊂ full 106`: `66` OmniLife [`60` single-app (`45 zh + 15 en`) + `6` cross-app `OL-MA-01`..`OL-MA-06`] + `40` upstream Top-4; `106/106` 8-field tiered budgets, [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)) |
 
 - All suites run on the pure ESM SDK in `evals/sdk/` with **Five-Dimensional Radar v2** scoring and single-dimension red-line caps. See [evaluation-architecture.md](evaluation-architecture.md) for the complete architecture, SDK contracts, task tables, and scoring formulas.
 - Both suites are reproducible from a clean machine using only the commands in this document. AppSim blacklist filtering lives inside `evals/suites/appsim/presets.mjs`, so always clone the official upstream `Acrab-Agentic-Labs/AppSim` repo without any fork.
@@ -84,7 +84,7 @@ npm install && npm run build
 Start the server in evaluation mode (native Node 24, no Docker required):
 
 ```bash
-node --no-warnings=ExperimentalWarning server.mjs --port 7890 --db :memory: --eval-mode
+node --no-warnings=ExperimentalWarning server/index.mjs --port 7890 --db :memory: --eval-mode
 ```
 
 Wait until health returns `ok: true` and `evalMode: true`:
@@ -138,7 +138,7 @@ node evals/run.mjs --suite websim-admin --preset curated \
 
 ## 2. Android Suite: `appsim` (`usb-android`)
 
-The `appsim` v2 suite combines the open-source flagship [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (Apache-2.0, Kotlin Multiplatform + Compose Multiplatform for Android + iOS, SQLDelight single source of truth, Ktor CIO loopback control plane on `127.0.0.1:18765`, and real `WebView`/`WKWebView` H5 sub-apps) with a cleaned Top-4 subset of [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) (`JD`, `WeChat`, `EleMe`, `TencentMeeting`) filtered by `evals/suites/appsim/presets.mjs`. Full design details live in [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md).
+The `appsim` v2.2 suite combines the open-source flagship [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (`v2.2.0`, Apache-2.0, Kotlin Multiplatform + Compose Multiplatform for Android + iOS, SQLDelight single source of truth, Ktor CIO loopback control plane on `127.0.0.1:18765`, real `WebView`/`WKWebView` H5 sub-apps, plus companion `dev.omnilife.authsim` OAuth host for the 6 deterministic cross-App collaboration tasks `OL-MA-01`..`OL-MA-06`) with a cleaned Top-4 subset of [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) (`JD`, `WeChat`, `EleMe`, `TencentMeeting`) filtered by `evals/suites/appsim/presets.mjs`. Full design details live in [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md).
 
 ### 2.1 Install the Official AppSim Checkout & Isolated Venv
 
@@ -195,7 +195,7 @@ node core/dist/cli.mjs devices list --json
 
 One command downloads locked GitHub Release APKs into `~/.cache/anyscreendive-benchmarks/appsim-apks/` and installs them through `usb-android`'s `install_app` tool (`adb install -r`):
 
-- **`curated` & `full` default set needs 5 APKs (~366 MB)**: `AnyScreenDive/OmniLife-AppSim` `v2.1.0` (`omnilife-debug.apk`, 11.7 MB, `minSdk 26`, bilingual `zh`/`en` commercial UI) + cleaned Top-4 upstream APKs (`AppSim-JD` `V1.0.0`, `AppSim-Wechat-V2` `v1.0.2`, `AppSim-Eleme` `v1.0.1`, `AppSim-TencentMeeting` `v1.0.5`).
+- **`curated` & `full` default set needs 6 APKs**: `AnyScreenDive/OmniLife-AppSim` `v2.2.0` (`omnilife-debug.apk`, `minSdk 26`, bilingual `zh`/`en` commercial UI) + companion `dev.omnilife.authsim` OAuth host APK + cleaned Top-4 upstream APKs (`AppSim-JD` `V1.0.0`, `AppSim-Wechat-V2` `v1.0.2`, `AppSim-Eleme` `v1.0.1`, `AppSim-TencentMeeting` `v1.0.5`).
 - **`upstream-557` legacy passthrough** still supports all 9 upstream APKs via `--apps`.
 - **Local APK override (zero Release round-trip during development)**: pass `--local-apk omnilife=/path/to/androidApp-debug.apk` (repeatable or comma-separated) or export `ASD_APPSIM_LOCAL_APK_OMNILIFE=/path/to/androidApp-debug.apk`.
 - **48-way Redroid concurrency**: `evals/suites/appsim/omnilife-client.mjs` dynamically binds `adb -s <serial> forward tcp:0 tcp:18765`, polls `/__eval/health`, cleans up `forward --remove`, and falls back to `adb exec-out run-as dev.omnilife.app cat files/eval_state.json` if the app process terminates.
@@ -222,7 +222,7 @@ export ANSWER_EXTRACTOR_API_BASE="<base-url>"
 | `ANSWER_EXTRACTOR_API_BASE` | Fallback `API_BASE` | OpenAI-compatible extractor endpoint base URL |
 | `ANSWER_EXTRACTOR_MODEL_NAME` | Fallback `MODEL_NAME` | Model name passed to `BaselineExtractor` |
 | `GITHUB_MIRROR` | Unset (direct GitHub Releases) | APK download mirror prefix or `{url}` / `{repo}` / `{tag}` / `{file}` template |
-| `ADB_BIN` / `ANDROID_ADB` | `adb` from `PATH` | Custom adb binary path |
+| `ADB_PATH` / `ANYSCREENDIVE_ADB_PATH` / `ANDROID_ADB_BIN` / `ADB_BIN` | `adb` from `PATH` | Unified custom adb binary precedence (`ADB_PATH \|\| ANYSCREENDIVE_ADB_PATH \|\| ANDROID_ADB_BIN \|\| ADB_BIN`; legacy `ANDROID_ADB` fallback in `verify_bridge.py` / `adb-bridge.mjs`) |
 
 ### 2.6 Quick Start & Full Verification Loop
 
@@ -231,19 +231,19 @@ export ANSWER_EXTRACTOR_API_BASE="<base-url>"
 node evals/run.mjs --suite appsim --preset curated \
   --device usb-android:127.0.0.1:5555 --check-env
 
-# 2. Download & install the 5 v2 APKs (or override OmniLife locally with --local-apk)
+# 2. Download & install the 6 v2.2 APKs (or override OmniLife locally with --local-apk)
 node evals/run.mjs --suite appsim --preset curated \
   --device usb-android:127.0.0.1:5555 --install-apks
 
 # 3. Deterministic non-LLM Golden Sanity Gate for OmniLife-AppSim (15 checks)
 node <workspace>/OmniLife-AppSim/golden-scripts/run-golden-sanity.mjs --device 127.0.0.1:5555
 
-# 4. curated: 30 tasks (24 OmniLife [18 zh + 6 en] + 6 upstream; 16 official + 14 E2E mechanics)
+# 4. curated: 34 tasks (28 OmniLife [24 single-app (18 zh + 6 en) + 4 cross-app from OL-MA-01..06] + 6 upstream Top-4)
 node evals/run.mjs --suite appsim --preset curated \
   --device usb-android:127.0.0.1:5555 \
   --out-dir ./temp_data/eval-runs/android-curated
 
-# 5. full: 100 tasks (60 OmniLife [45 zh + 15 en] + 40 upstream Top-4; 100/100 8-field tiered budgets)
+# 5. full: 106 tasks (66 OmniLife [60 single-app (45 zh + 15 en) + 6 cross-app OL-MA-01..06] + 40 upstream Top-4; 106/106 8-field tiered budgets)
 node evals/run.mjs --suite appsim --preset full \
   --device usb-android:127.0.0.1:5555 \
   --out-dir ./temp_data/eval-runs/android-full
@@ -290,7 +290,7 @@ node evals/run.mjs --suite appsim --preset full --apps wechat,jd \
 
 Every run writes three files into `--out-dir`:
 
-- **`details.jsonl`** — one JSON record appended per task in real time (supports `--resume` / `--retry-failed`), including `radar`, `dimensionCaps`, `redLines`, `module`/`locale`/`readWrite` facets, and per-task `cost`.
+- **`details.jsonl`** — one JSON record appended per task in real time (supports `--resume` / `--retry-failed`), including `radar`, `dimensionCaps`, `redLines`, `module`/`locale`/`readWrite` facets, cross-App telemetry (`appTransitions`, `distinctAppsVisited`), and per-task `cost`.
 - **`scores.json`** — aggregated dual-track metrics, `radar`, `redLinesByDimension`, multi-facet breakdowns (`bySite`, `byApp`, `byModule`, `byLocale`, `byCategory`, `byReadWrite`), fine-grained Skydive token breakdown, and `costSummary`.
 - **`summary.md`** — human-readable report with `Official Track (SR)`, `E2E Mechanics Track (MechanismPass)`, `Suite Breakdowns`, `Five-Dimensional Radar (0-100 each)`, `Token & Cache Bill`, `Cost Assessment`, `Hard Mechanical Red Lines`, and `Per-Task Results`.
 
@@ -320,7 +320,7 @@ Pricing environment overrides (`evals/sdk/pricing.mjs`):
 
 ## 5. Troubleshooting
 
-- **Web `--check-env` reports `websim_health` / `websim_reset` unreachable**: Confirm `WebSim` is running in evaluation mode (`node --no-warnings=ExperimentalWarning server.mjs --port 7890 --db :memory: --eval-mode`) and `curl -fsS http://127.0.0.1:7890/api/health` returns `{"ok":true,"evalMode":true,...}`, or point `WEBSIM_ADMIN_URL` at the active instance URL.
+- **Web `--check-env` reports `websim_health` / `websim_reset` unreachable**: Confirm `WebSim` is running in evaluation mode (`node --no-warnings=ExperimentalWarning server/index.mjs --port 7890 --db :memory: --eval-mode`) and `curl -fsS http://127.0.0.1:7890/api/health` returns `{"ok":true,"evalMode":true,...}`, or point `WEBSIM_ADMIN_URL` at the active instance URL.
 - **Web parallel tasks interfere with each other's SQLite state**: Never share one `WebSim` port across concurrent workers calling `/api/__eval/reset`; start a dedicated process and `:memory:` database per worker on its own port.
 - **Web `WS-C15` CSV download check skips disk verification**: Export `ANYSCREENDIVE_CHROME_DOWNLOAD_DIR` pointing at Chrome's configured download directory before running the suite.
 - **Android `appsim_repo` / Python checks fail**: Clone `Acrab-Agentic-Labs/AppSim` into `~/.cache/anyscreendive-benchmarks/AppSim`, create `~/.cache/anyscreendive-benchmarks/appsim-venv`, and install `requirements.txt` and `-e` (or override `ASD_APPSIM_DIR` / `ASD_APPSIM_PYTHON`).

@@ -170,7 +170,7 @@ export function parseMissingSharedLibs(lddOutput: string): string[] {
   return [...missing].sort();
 }
 
-async function checkMissingSharedLibs(browserPath: string): Promise<string[]> {
+export async function checkMissingSharedLibs(browserPath: string): Promise<string[]> {
   const res = await execa("ldd", [browserPath], { reject: false, timeout: 5_000, windowsHide: true }).catch(() => null);
   if (!res || (!res.stdout && !res.stderr)) return [];
   return parseMissingSharedLibs(`${res.stdout}\n${res.stderr}`);

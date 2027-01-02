@@ -8,7 +8,8 @@ Thank you for contributing! Please review [AGENTS.md](AGENTS.md), [docs/architec
 npm run setup
 npm run build
 python3.12 -m venv skydive/.venv
-skydive/.venv/bin/pip install -e skydive/upstream -e "skydive[dev]"
+skydive/.venv/bin/pip install --no-deps -e skydive/upstream
+skydive/.venv/bin/pip install -e "skydive[dev]"
 ```
 
 ## Before Submitting a PR

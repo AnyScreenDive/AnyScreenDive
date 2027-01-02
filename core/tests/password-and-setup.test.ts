@@ -323,7 +323,14 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
     });
     assert.equal(setupAgain.status, 409);
 
-    // 6. Change passcode requires auth + valid current password.
+    // 6. Change passcode requires auth + valid current password and revokes other sessions.
+    const secondLogin = await undiciFetch(`${originUrl}/api/v1/auth/session`, {
+      method: "POST",
+      dispatcher,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "pass1234" }),
+    });
+    const otherCookie = (secondLogin.headers.get("set-cookie") ?? "").split(";")[0]!;
     const changeBad = await undiciFetch(`${originUrl}/api/v1/auth/change-password`, {
       method: "POST",
       dispatcher,
@@ -339,6 +346,8 @@ test("local-ca HTTP /setup + /tls/ca.crt, first-run passcode setup/lock/change/r
       body: JSON.stringify({ currentPassword: "pass1234", newPassword: "newpass9", confirmPassword: "newpass9" }),
     });
     assert.equal(changeOk.status, 200);
+    assert.equal((await undiciFetch(`${originUrl}/api/v1/auth/session`, { dispatcher, headers: { Cookie: otherCookie } })).status, 401);
+    assert.equal((await undiciFetch(`${originUrl}/api/v1/auth/session`, { dispatcher, headers: { Cookie: cookie } })).status, 200);
 
     // 7. Old passcode fails; new passcode and machine token both work on /api/v1/auth/session.
     const oldLogin = await undiciFetch(`${originUrl}/api/v1/auth/session`, {

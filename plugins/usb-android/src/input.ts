@@ -96,8 +96,16 @@ export function serializeClipboardPacket(
   source: "text" | "clipboard",
 ): Uint8Array {
   try {
-    const packet = serializer.setClipboard(params);
-    return Array.isArray(packet) ? packet[0] : packet;
+    // Always pass 0n to @yume-chan/scrcpy so its internal AckClipboardHandler never leaks resolvers;
+    // patch the big-endian uint64 sequence header ourselves when tracking acks on controlSocket.
+    const packet = serializer.setClipboard({ ...params, sequence: 0n });
+    const raw = Array.isArray(packet) ? packet[0] : packet;
+    if (params.sequence !== 0n) {
+      const out = raw.slice();
+      new DataView(out.buffer, out.byteOffset, out.byteLength).setBigUint64(1, params.sequence, false);
+      return out;
+    }
+    return raw;
   } catch (err) {
     throw new OspPluginError({
       status: 503,

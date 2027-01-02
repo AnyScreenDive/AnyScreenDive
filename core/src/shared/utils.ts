@@ -113,13 +113,21 @@ export function formatLoopbackHost(bindHost?: string | null): string {
 }
 
 export function isLinkLocalOrMetadataIp(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%", 1)[0] ?? "";
   if (!host) return false;
   if (host === "metadata.google.internal" || host === "metadata.goog") return true;
-  if (host.startsWith("169.254.")) return true;
-  const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
-  if (v4Mapped && v4Mapped[1]!.startsWith("169.254.")) return true;
-  if (/^fe[89ab][0-9a-f]?:/i.test(host)) return true;
+  if (host === "0.0.0.0" || host === "100.100.100.200" || host.startsWith("169.254.")) return true;
+  if (host === "::" || /^(?:0+:)+0+$/.test(host)) return true;
+  if (host === "fd00:ec2::254" || /^fd00:0*ec2:(?:0+:){1,5}0*254$/.test(host)) return true;
+  const v4MappedDotted = /^(?:::ffff:|(?:0+:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
+  if (v4MappedDotted) return isLinkLocalOrMetadataIp(v4MappedDotted[1]!);
+  const v4MappedHex = /^(?:::ffff:|(?:0+:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (v4MappedHex) {
+    const hi = Number.parseInt(v4MappedHex[1]!, 16);
+    const lo = Number.parseInt(v4MappedHex[2]!, 16);
+    return isLinkLocalOrMetadataIp(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+  }
+  if (/^fe[89ab][0-9a-f]{0,2}:/i.test(host)) return true;
   return false;
 }
 

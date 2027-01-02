@@ -160,6 +160,12 @@ class SessionStageMixin:
         if self.pending_steps:
             lines.extend(["Remaining planned steps:", *(f"- S{st.index}: {st.action}" for st in self.pending_steps[:8])])
         if (dev := getattr(self, "device", None)) is not None:
+            if cur_fg := str(getattr(self, "foreground_package", "") or "").strip():
+                lines.append(f"Foreground package: {cur_fg}")
+            if (transitions := list(getattr(self, "app_transitions", ()) or ())) and len(transitions) >= 2:
+                lines.append("App transitions: " + " -> ".join(transitions[-8:]))
+            if fg_evs := list(getattr(self, "foreground_events", ()) or ())[-5:]:
+                lines.extend(fg_evs)
             if cur_u := str(getattr(dev, "current_url", "") or "").strip():
                 lines.append(f"Current URL: {cur_u}")
             if (visited := list(getattr(self, "stage_visited_urls", ()) or ())) and len(visited) >= 2:
@@ -314,6 +320,10 @@ class SessionStageMixin:
                 meta["error_details"] = dict(ev_meta["error_details"])
             if fb := str(getattr(self.executor, "last_action_feedback", "") or "").strip():
                 meta["feedback"] = fb[:160]
+            if fg_note := str(getattr(self.executor, "last_foreground_change", "") or "").strip():
+                meta["foreground_changed"] = fg_note
+            elif hasattr(self, "_sync_foreground_state"):
+                await self._sync_foreground_state(refresh=False)
             res_vid = self._video_offset_ms()
             if self.last_action_emit_vid_ms is not None:
                 vid_ms, self.last_action_emit_vid_ms = self.last_action_emit_vid_ms, None
@@ -498,6 +508,9 @@ class SessionStageMixin:
         stage_t0, stage_start_ms, video_start_ms = time.perf_counter(), _sh._now_ms(), self._video_offset_ms()
         self.executor.reset_stage_state()
         self._stage_action_log: list[str] = []
+        self._stage_foreground_events = []
+        if hasattr(self, "_sync_foreground_state"):
+            await self._sync_foreground_state(refresh=False)
         checkpoints: list[_rs.CheckpointEvent] = []
         steps_taken, stage_status, stage_error, replan_reason = 0, "pass", None, ""
         max_edge, quality = self.runtime.cfg.agent.watch_max_edge, self.runtime.cfg.agent.jpeg_quality
@@ -681,6 +694,8 @@ class SessionStageMixin:
         ))
         if has_assert and stage_status == "pass":
             self._record_timeline_frame(settled, ckpt_fp, cp_vid_ms, action="stage_settled")
+            if hasattr(self, "_sync_foreground_state"):
+                await self._sync_foreground_state(refresh=True)
             tl_list = _sh._sort_stage_timeline(list(self.stage_timeline))
             all_paths = list(dict.fromkeys([*(e["frame_path"] for e in tl_list if e.get("frame_path")), *([ckpt_fp] if ckpt_fp else [])]))
             extra_facts: dict[str, str] = {}
@@ -688,6 +703,15 @@ class SessionStageMixin:
                 extra_facts["current_url"] = live_url
             if len(visited) >= 2:
                 extra_facts["visited_urls"] = " -> ".join(visited[-6:])
+            transitions = list(getattr(self, "app_transitions", ()) or ())
+            fg_pkg = str(getattr(self, "foreground_package", "") or "").strip()
+            entry_pkg = str(getattr(self, "entry_package", "") or "").strip()
+            if len(transitions) >= 2 or (fg_pkg and entry_pkg and fg_pkg != entry_pkg):
+                extra_facts["app_transitions"] = " -> ".join(transitions[-8:])
+                if fg_pkg:
+                    extra_facts["foreground_package"] = fg_pkg
+            if stage_fg := list(getattr(self, "_stage_foreground_events", ()) or ()):
+                extra_facts["foreground_changes"] = "; ".join(stage_fg[-6:])
             if pre_frame is not None:
                 extra_facts["has_pre_stage_baseline"] = "true"
             if self._stage_action_log:
@@ -719,6 +743,8 @@ class SessionStageMixin:
         )
         if self.cfg.capture_failure_forensics:
             await _sh._refresh_osp_web_forensics(self.device)
+            if hasattr(self, "_sync_foreground_state"):
+                await self._sync_foreground_state(refresh=True)
             self.forensics.freeze_stage_boundary(step.index, self.device, run_context=self.run_context, current_url=live_url)
             self.forensics.start_out_of_band_supplement(step.index, self.device)
         return outcome, replan_reason, settled

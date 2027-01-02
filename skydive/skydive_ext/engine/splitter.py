@@ -45,7 +45,7 @@ _PLAN_JSON_SCHEMA = (
     '  "steps": [{"index": 1, "action": "pure action + minimal visual stop anchor (no assertions)", '
     '"assert_spec": "visual assertion only (empty if none)", "conditional": false, '
     '"depends_on_prior_stage": false, "tool_call": null, '
-    '"sub_actions": [], "sub_assertions": [], "sub_assertion_anchors": []}]\n}'
+    '"sub_actions": [], "sub_assertions": [], "sub_assertion_anchors": [1]}]\n}'
 )
 
 SPLITTER_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「动作/断言分离器」。请把自然语言测试用例拆解为严格 JSON：
@@ -55,7 +55,7 @@ SPLITTER_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「动作/断言分离�
 2. 仅使用当前插件声明的 `setup_tools`；未声明时必须为 `[]`。普通 UI 交互保持 `tool_call: null`。
 3. 保留原用例明确给出的滑动方向、边界、视觉停止锚点及具体字面参数值（不要用「上述XX」替代）。若点击/悬停/返回预期弹出弹窗/气泡或回到特定页面，在 action 中保留最小视觉停止锚点。
 4. **严禁编造断言**：仅提取原用例明确写出的核对要求写入 assert_spec；纯操作步骤必须为 `""`。触发跳转或异步更新时在 action 中写明等待加载完成并渲染稳定；持续观察窗口及其伴随关闭/返回留在同一阶段内。
-5. **语言一致**：输出字段语言与用户输入一致。严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 元素均为纯字符串。"""
+5. **语言一致**：输出字段语言与用户输入一致。严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 元素均为纯字符串，`sub_assertion_anchors` 为 1-based 整数子步索引数组（无则填 `[]`）。"""
 
 SPLITTER_WEB_ADDENDUM = """
 
@@ -82,7 +82,7 @@ REPLAN_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「异常诊断重编译�
 规则：
 1. `setup_tools` 仅填写缺失且插件明确声明的恢复工具，不重复已成功工具；`steps` 仅输出剩余/修正步骤，并在 `superseded_stages` 中列出被覆盖作废的旧阶段编号。
 2. URL 存入 `meta.urls` 并指向声明的 URL 导航工具；普通 UI 交互 `tool_call` 为 `null`；展开全部字面参数值，分离 action 与 assert_spec，**严禁编造断言**。
-3. 输出字段语言与用户输入一致；严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 均为纯字符串。"""
+3. 输出字段语言与用户输入一致；严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 均为纯字符串，`sub_assertion_anchors` 为 1-based 整数子步索引数组（无则填 `[]`）。"""
 
 
 class SplitMeta(BaseModel):
@@ -337,13 +337,9 @@ def _parse_raw_sub_assertions(raw_items: Any, raw_anchors: Any = None, *, step_i
     if not isinstance(raw_items, list):
         raise ValueError(f"steps[{step_idx}].sub_assertions must be a list (got {type(raw_items).__name__}: {raw_items!r})")
     exp_anc: list[int] = []
-    if raw_anchors is not None:
-        if not isinstance(raw_anchors, list):
-            raise ValueError(f"steps[{step_idx}].sub_assertion_anchors must be a list of integers (got {type(raw_anchors).__name__})")
-        for i, a in enumerate(raw_anchors):
-            if isinstance(a, bool) or not isinstance(a, int):
-                raise ValueError(f"steps[{step_idx}].sub_assertion_anchors[{i}] must be an integer (got {a!r})")
-            exp_anc.append(max(0, a))
+    # Non-integer optional anchor entries are discarded non-fatally to avoid regenerating valid plans.
+    if isinstance(raw_anchors, list) and all(not isinstance(a, bool) and isinstance(a, int) for a in raw_anchors):
+        exp_anc = [max(0, a) for a in raw_anchors]
     texts, anchors = [], []
     for i, item in enumerate(raw_items):
         if isinstance(item, dict):
@@ -351,10 +347,9 @@ def _parse_raw_sub_assertions(raw_items: Any, raw_anchors: Any = None, *, step_i
             if not isinstance(raw_txt, str) or not raw_txt.strip():
                 raise ValueError(f"steps[{step_idx}].sub_assertions[{i}] object must contain non-empty string 'text' (got {item!r})")
             raw_step = next((item[k] for k in ("after_step", "step", "sub_action_index") if item.get(k) is not None), None)
-            if raw_step is not None and (isinstance(raw_step, bool) or not isinstance(raw_step, int)):
-                raise ValueError(f"steps[{step_idx}].sub_assertions[{i}].after_step must be an integer (got {raw_step!r})")
+            step_anchor = raw_step if (not isinstance(raw_step, bool) and isinstance(raw_step, int)) else None
             texts.append(raw_txt.strip())
-            anchors.append(max(0, raw_step) if raw_step is not None else (exp_anc[i] if i < len(exp_anc) else 0))
+            anchors.append(max(0, step_anchor) if step_anchor is not None else (exp_anc[i] if i < len(exp_anc) else 0))
         elif isinstance(item, str):
             if txt := item.strip():
                 texts.append(txt)
@@ -381,6 +376,8 @@ def _normalize_plan(
             if isinstance(st, dict) and "sub_assertions" in st:
                 t, a = _parse_raw_sub_assertions(st.get("sub_assertions"), st.get("sub_assertion_anchors"), step_idx=idx)
                 norm_raw_steps.append({**st, "sub_assertions": t, "sub_assertion_anchors": a if any(x > 0 for x in a) else []})
+            elif isinstance(st, dict) and "sub_assertion_anchors" in st:
+                norm_raw_steps.append({**st, "sub_assertion_anchors": []})
             else:
                 norm_raw_steps.append(st)
         prep["steps"] = norm_raw_steps

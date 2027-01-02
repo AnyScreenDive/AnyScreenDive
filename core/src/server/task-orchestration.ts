@@ -262,6 +262,7 @@ export async function handleCreateTaskRequest(
         deviceId,
         sessionId,
         interactionMode: "non_interactive",
+        isNewSession: Boolean(req.newSession || !req.sessionId),
       });
       deps.tasks.running.set(taskId, rec);
       if (rawAnswer && controller.pendingQuestion) {

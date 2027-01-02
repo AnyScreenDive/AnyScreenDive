@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import type {
+  AppDescriptor,
   CapabilitiesSnapshot,
   CoreEndpointInfo,
   DeviceId,
@@ -135,6 +136,9 @@ export interface SkydiveRunOptions extends SkydiveWebFixtureContext {
   readonly segmentLabel?: string;
   readonly completedSetupTools?: readonly string[];
   readonly targetPackage?: string;
+  readonly targetApp?: string;
+  readonly involvedApps?: readonly string[];
+  readonly preOpenApp?: boolean;
   readonly appMode?: string;
 }
 
@@ -213,4 +217,5 @@ export interface CoreExtensionHooks {
   readonly piExtension?: CorePiExtensionHooks;
   readonly skydiveExtension?: CoreSkydiveExtensionHooks;
   readonly wsExtension?: CoreWsExtensionHooks;
+  readonly appCatalog?: readonly AppDescriptor[];
 }

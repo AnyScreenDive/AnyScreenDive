@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   OSP_TIMEOUTS_MS,
   OspPluginError,
+  type AppDescriptor,
   type DeviceId,
   type GenerationId,
   type PluginId,
@@ -65,6 +66,7 @@ export interface HostToolsContext {
   readonly platform: string;
   readonly port: DeviceDriverPort;
   readonly toolkits?: readonly ToolkitSpec[];
+  readonly appCatalog?: readonly AppDescriptor[];
   /** Changes the active device during tool execution, subject to session and device guards. */
   readonly rebindDevice?: (target: SessionDeviceTarget) => Promise<void>;
   readonly getOriginalUserPrompt?: () => string;

@@ -6,12 +6,18 @@ import asyncio
 import contextlib
 import inspect
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from skydive_agent.types import ActionCommand, ActionResult, ScreenFrame
 
-from skydive_ext.devices.protocol import DeviceBackend, SystemAlertAware, extract_frame_target_meta
+from skydive_ext.devices.protocol import (
+    DeviceBackend,
+    ForegroundAppAware,
+    ForegroundTracker,
+    SystemAlertAware,
+    extract_frame_target_meta,
+)
 from skydive_ext.devices.settle import compute_proportional_scroll_span
 from skydive_ext.tools.protocol import AppToolkit, ToolResult
 from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
@@ -19,6 +25,7 @@ from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
 from ._runtime_alerts import ExtActionResult, format_app_tool_observation, format_system_alert_note
 from .credentials import DEFAULT_TOOL_TIMEOUT_S, mask_secret_args, redact_text_secrets
 from .parser_ext import _URL_PLACEHOLDER_RE, resolve_url_placeholder
+from .replan_policy import should_block_implicit_relaunch
 
 _INTER_TAP_SPACING_S = 0.180
 _OPEN_URL_DWELL_S = 0.850
@@ -112,9 +119,15 @@ class CompositeMobileExecutor:
         open_url_dedup_window_s: float = DEFAULT_OPEN_URL_DEDUP_WINDOW_S,
         open_url_dedup_settle_s: float = DEFAULT_OPEN_URL_DEDUP_SETTLE_S,
         has_write_action: bool | None = None,
+        entry_package: str | None = None,
+        foreground_tracker: ForegroundTracker | None = None,
+        involved_apps: Sequence[str] | None = None,
     ) -> None:
         self.device, self.registry, self.toolkit = device, registry, toolkit
         self.target_package, self.coord_space, self.global_urls = target_package, coord_space, dict(global_urls or {})
+        self.entry_package = str(target_package if entry_package is None else entry_package).strip()
+        self.foreground_tracker = foreground_tracker if foreground_tracker is not None else ForegroundTracker()
+        self.involved_apps: tuple[str, ...] | None = tuple(involved_apps) if involved_apps is not None else None
         self.tool_timeout_s, self.inter_tap_spacing_s, self.settle_after_action = tool_timeout_s, inter_tap_spacing_s, settle_after_action
         self._on_tool_event, self._tool_arg_enricher = on_tool_event, tool_arg_enricher
         self.open_url_dedup_window_s = max(0.0, float(open_url_dedup_window_s))
@@ -126,6 +139,7 @@ class CompositeMobileExecutor:
         self.attempted_write_tools: list[str] = []
         self.last_settled_frame: ScreenFrame | None = None
         self.last_action_is_video_feed, self.last_action_feedback = False, ""
+        self.last_foreground_change = ""
         self.observation_frame: ScreenFrame | None = None
         self.last_action_completed_mono, self.last_action_completed_wall = 0.0, 0.0
 
@@ -139,9 +153,38 @@ class CompositeMobileExecutor:
 
     def reset_stage_state(self) -> None:
         self.last_settled_frame, self.last_action_is_video_feed, self.last_action_feedback = None, False, ""
+        self.last_foreground_change = ""
         self.last_action_completed_mono, self.last_action_completed_wall = 0.0, 0.0
         self._stage_opened_urls.clear()
         self._reset_device_scroll_state()
+
+    def _observe_foreground(self, package_name: str | None) -> str:
+        note = self.foreground_tracker.observe(package_name)
+        if note:
+            self.last_foreground_change = note
+        return note
+
+    def _current_foreground_package(self) -> str:
+        if isinstance(self.device, ForegroundAppAware):
+            with contextlib.suppress(Exception):
+                fg = self.device.get_foreground_app()
+                if isinstance(fg, Mapping) and (pkg := str(fg.get("packageName") or "").strip()):
+                    self._observe_foreground(pkg)
+                    return pkg
+        return self.foreground_tracker.current_package
+
+    def prompt_instructions(self) -> str:
+        if self.registry is not None and callable(fn := getattr(self.registry, "prompt_instructions", None)):
+            with contextlib.suppress(TypeError):
+                return str(
+                    fn(
+                        involved_apps=self.involved_apps,
+                        entry_package=self.entry_package or self.target_package,
+                        foreground_package=self._current_foreground_package(),
+                    )
+                )
+            return str(fn())
+        return self.toolkit.prompt_instructions() if self.toolkit is not None else ""
 
     def _record_write_action(self, name: str) -> None:
         self.has_write_action = True
@@ -164,14 +207,39 @@ class CompositeMobileExecutor:
     def _is_recent_stage_open_url(self, url: str) -> bool:
         return bool(self.open_url_dedup_window_s > 0 and url and (t := self._stage_opened_urls.get(url)) is not None and (time.monotonic() - t) <= self.open_url_dedup_window_s)
 
-    def _active_toolkit(self) -> AppToolkit | None:
-        if self.toolkit is not None:
-            return self.toolkit
-        if self.registry is None or not self.target_package:
-            return None
-        if hasattr(self.registry, "resolve"):
-            return self.registry.resolve(package_name=self.target_package) or self.registry.resolve(app_id=self.target_package)
-        return self.registry.for_package(self.target_package) if hasattr(self.registry, "for_package") else None
+    def _active_toolkit(self, tool_name: str = "", args: dict[str, Any] | None = None) -> AppToolkit | None:
+        if self.registry is not None:
+            exp_app = str((args or {}).get("app") or "").strip() or None
+            exp_pkg = str((args or {}).get("package") or "").strip() or None
+            fg_pkg = self._current_foreground_package() or None
+            entry_pkg = (self.entry_package or self.target_package).strip() or None
+            if callable(focus_fn := getattr(self.registry, "resolve_for_focus", None)):
+                hit = focus_fn(
+                    explicit_app=exp_app,
+                    explicit_package=exp_pkg,
+                    foreground_package=fg_pkg,
+                    entry_package=entry_pkg,
+                    tool_name=tool_name or None,
+                    fallback_toolkit=self.toolkit,
+                )
+                if hit is not None:
+                    return hit
+            elif hasattr(self.registry, "resolve"):
+                for cand_app, cand_pkg in (
+                    (exp_app, exp_pkg),
+                    (None, fg_pkg),
+                    (None, entry_pkg),
+                    (entry_pkg, None),
+                ):
+                    if (cand_app or cand_pkg) and (hit := self.registry.resolve(app_id=cand_app, package_name=cand_pkg)) is not None:
+                        return hit
+            elif (
+                hasattr(self.registry, "for_package")
+                and (pkg := exp_pkg or fg_pkg or entry_pkg)
+                and (hit := self.registry.for_package(pkg)) is not None
+            ):
+                return hit
+        return self.toolkit
 
     async def _call_builtin_alert_tool(self, name: str, args: dict[str, Any]) -> ToolResult:
         timeout_s = float(args.get("timeout_s") or 5.0)
@@ -230,7 +298,7 @@ class CompositeMobileExecutor:
                 res = ToolResult(ok=False, summary="tool error", error=redact_text_secrets(str(exc)))
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         else:
-            tk = self._active_toolkit()
+            tk = self._active_toolkit(tool_name, args)
             if tk is None:
                 res, elapsed_ms, tk_id = ToolResult(ok=False, summary="no toolkit registered", error=f"no_toolkit_for:{tool_name}"), 0.0, "none"
             else:
@@ -266,11 +334,16 @@ class CompositeMobileExecutor:
                     self._record_write_action(tool_name)
                 if getattr(tk, "has_write_action", False):
                     self.has_write_action = True
-                if res.ok and tool_name == "open_app" and not self.target_package and self.device.platform == "android":
-                    from .session_helpers import extract_resumable_android_package
+                if res.ok and tool_name == "open_app":
+                    opened_pkg = str(args.get("packageName") or args.get("package") or "").strip()
+                    if opened_pkg:
+                        self._observe_foreground(opened_pkg)
+                    if not self.target_package and self.device.platform == "android":
+                        from .session_helpers import extract_resumable_android_package
 
-                    if inferred := extract_resumable_android_package(args):
-                        self.target_package = inferred
+                        if inferred := extract_resumable_android_package(args):
+                            self.target_package = inferred
+                self._current_foreground_package()
         if self._on_tool_event is not None:
             with contextlib.suppress(Exception):
                 self._on_tool_event(toolkit=tk_id, tool_name=tool_name, args=safe_args, result=res, elapsed_ms=elapsed_ms)
@@ -330,6 +403,7 @@ class CompositeMobileExecutor:
             with contextlib.suppress(Exception):
                 if obs_note := format_system_alert_note(consume_obs()):
                     self.last_action_feedback = obs_note
+        self._current_foreground_package()
         elapsed = (time.perf_counter() - t0) * 1000.0
         if fatal or outcome_unknown or eff_meta:
             return ExtActionResult(command=cmd, ok=ok, error=error, elapsed_ms=elapsed, fatal=fatal, outcome_unknown=outcome_unknown, meta=eff_meta)
@@ -345,11 +419,11 @@ class CompositeMobileExecutor:
         self.last_settled_frame = self.device.get_latest_frame()
         return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
-    def _is_readonly_tool(self, tool_name: str) -> bool:
+    def _is_readonly_tool(self, tool_name: str, args: dict[str, Any] | None = None) -> bool:
         tkey = (tool_name or "").strip().lower()
         if tkey in _BUILTIN_READONLY_ALERT_TOOLS and isinstance(self.device, SystemAlertAware):
             return True
-        tk = self._active_toolkit()
+        tk = self._active_toolkit(tool_name, args)
         if tk is None:
             return False
         if callable(ro_fn := getattr(tk, "is_read_only_tool", None)):
@@ -373,7 +447,7 @@ class CompositeMobileExecutor:
         if self._tool_arg_enricher is not None:
             with contextlib.suppress(Exception):
                 params = self._tool_arg_enricher(tool_name, params)
-        target_url_tool = _resolve_target_url_tool(self._active_toolkit())
+        target_url_tool = _resolve_target_url_tool(self._active_toolkit(tool_name, params))
         is_reload = bool(params.get("reload") is True)
         url_tool_norm = target_url_tool[0].strip().lower() if target_url_tool is not None else ""
         url_arg_name = target_url_tool[1] if target_url_tool is not None else "url"
@@ -397,7 +471,7 @@ class CompositeMobileExecutor:
                     if self._tool_arg_enricher is not None:
                         with contextlib.suppress(Exception):
                             params = self._tool_arg_enricher(tool_name, params)
-        is_ro = self._is_readonly_tool(tool_name)
+        is_ro = self._is_readonly_tool(tool_name, params)
         pre_ref, is_video = self._snapshot_pre_action(frame) if not is_ro else (frame, False)
         act_mono = time.monotonic()
         tr = await self.call_app_tool(tool_name, params, frame)
@@ -407,6 +481,9 @@ class CompositeMobileExecutor:
             self._stage_opened_urls[opened] = time.monotonic()
         if (self.device.platform == "web" or tkey in _BUILTIN_ALERT_TOOLS) and (tr.summary or tr.data):
             self.last_action_feedback = format_app_tool_observation(tr.summary, tr.data)
+        if hint := str(getattr(tr, "hint", "") or "").strip():
+            hint_note = f"hint: {hint}"
+            self.last_action_feedback = f"{self.last_action_feedback} | {hint_note}" if self.last_action_feedback else hint_note
         is_unk = (tr.error == "outcome_unknown") or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown")
         is_fat = bool(tr.fatal or is_unk)
         err = "outcome_unknown" if is_unk else (None if tr.ok else (tr.error or tr.summary or "app_tool_failed"))
@@ -447,7 +524,7 @@ class CompositeMobileExecutor:
     async def _execute_inner(
         self, cmd: ActionCommand, frame: ScreenFrame | None = None, expected_target_generation: int | None = None
     ) -> ActionResult:
-        t0, self.last_action_feedback = time.perf_counter(), ""
+        t0, self.last_action_feedback, self.last_foreground_change = time.perf_counter(), "", ""
         self._reset_device_scroll_state()
         verb, args = cmd.verb.lower(), cmd.args
         if verb in ("done", "noop", "say", "escalate"):
@@ -470,10 +547,27 @@ class CompositeMobileExecutor:
                 return ExtActionResult(command=cmd, ok=res.ok, error=res.error, elapsed_ms=elapsed, fatal=res.fatal, outcome_unknown=res.outcome_unknown, meta=dict(res.meta))
             return ActionResult(command=cmd, ok=res.ok, error=res.error, elapsed_ms=elapsed)
         if verb == "relaunch":
-            if not (pkg := str(args.get("package") or self.target_package)):
+            if not (pkg := str(args.get("package") or self.target_package or self.entry_package)):
                 return ActionResult(command=cmd, ok=False, error="missing_package")
+            raw_cmd = (cmd.raw or "").strip()
+            raw_parts = raw_cmd.split(None, 1)
+            explicit_pkg = (
+                (len(raw_parts) > 1 and bool(raw_parts[1].strip()))
+                if raw_cmd.lower().startswith("relaunch")
+                else bool(str(args.get("package") or "").strip())
+            )
+            fg_pkg = self._current_foreground_package()
+            if should_block_implicit_relaunch(pkg, fg_pkg, explicit_package=explicit_pkg):
+                return ActionResult(
+                    command=cmd,
+                    ok=False,
+                    error=f"anti_yank_back: foreground is {fg_pkg}, refusing implicit relaunch of {pkg}",
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             pre_ref, is_video = self._snapshot_pre_action(frame)
             ctrl = await self.device.open_app(pkg, restart=True, schema=None)
+            if ctrl.ok:
+                self._observe_foreground(pkg)
             await asyncio.sleep(_OPEN_URL_DWELL_S)
             if not self.device.control_connected and hasattr(self.device, "reconnect_control") and inspect.isawaitable(rc_res := self.device.reconnect_control()):  # type: ignore[attr-defined]
                 await rc_res
@@ -602,7 +696,7 @@ class CompositeMobileExecutor:
                 return ExtActionResult(command=cmd, ok=False, error=err, fatal=True, outcome_unknown=is_unk, meta={"fatal": True, "outcome_unknown": is_unk})
             if self.device.platform == "ios":
                 return ActionResult(command=cmd, ok=False, error=tr.error or "ios_open_url_failed")
-        ctrl = await self.device.open_app(self.target_package, restart=False, schema=(None if self.device.platform == "ios" else url))
+        ctrl = await self.device.open_app(self.entry_package or self.target_package, restart=False, schema=(None if self.device.platform == "ios" else url))
         if self.device.platform != "ios" and self.settle_after_action:
             self.last_settled_frame = await _try_wait_settled(self.device, "open_url", prev_frame, is_video_feed=is_video_feed)
         return ActionResult(command=cmd, ok=ctrl.ok, error=ctrl.error)

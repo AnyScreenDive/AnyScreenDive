@@ -4,6 +4,8 @@ import path from "node:path";
 import { OspPluginError, toJsonSchema, type ToolCallResponse, type ToolkitSpec } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { AdbClient } from "./adb.ts";
+import { ANDROID_INPUT_ERROR_CODES } from "./input.ts";
+import type { DeviceClipboardSnapshot } from "./scrcpy-stream.ts";
 
 export const TOOLKIT_ID = "usb-android";
 
@@ -94,6 +96,132 @@ export function parseInstalledPackages(
 }
 
 const AdbShellInfoArgsSchema = z.object({});
+const GetForegroundAppArgsSchema = z.object({});
+const GetClipboardArgsSchema = z.object({});
+
+export const FOREGROUND_SNAPSHOT_MARKERS = {
+  window: "---ASD_WINDOW---",
+  ime: "---ASD_IME---",
+} as const;
+
+export const FOREGROUND_DUMP_CMD = [
+  `echo ${FOREGROUND_SNAPSHOT_MARKERS.window}`,
+  "dumpsys window 2>/dev/null | grep -E 'Window #[0-9]+ |mCurrentFocus=|mFocusedApp=|mHoldScreenWindow=|FLAG_SECURE|isStatusBarKeyguard=|isKeyguardShowing=|mShowingLockscreen=|mKeyguardShowing=|KeyguardServiceDelegate|showing=|mShowing=|mAttrs='",
+  `echo ${FOREGROUND_SNAPSHOT_MARKERS.ime}`,
+  "dumpsys input_method 2>/dev/null | grep -E 'mInputShown=' | head -n 8",
+].join("; ");
+
+const CLIPBOARD_UNAVAILABLE_HINT =
+  "Clipboard read is unavailable on this device or session; inspect visible screen text instead.";
+
+export interface ForegroundAndImeSnapshot {
+  readonly packageName: string | null;
+  readonly activity: string | null;
+  readonly component: string | null;
+  readonly focusedWindow: string | null;
+  readonly focusedApp: string | null;
+  readonly isKeyguardShowing: boolean;
+  readonly isSecureWindow: boolean;
+  readonly imeShown: boolean;
+}
+
+const FLAG_SECURE_RE = /\bFLAG_SECURE\b|\bfl=[^\r\n]*\bSECURE\b|\bisSecure\s*=\s*true\b/i;
+const FLAG_HEX_RE = /\bfl=(?:0x)?([0-9a-f]{4,8})(?=\s|$|[)}])/gi;
+const KEYGUARD_TRUE_RE = /\b(?:isKeyguardShowing|isStatusBarKeyguard|mShowingLockscreen|mKeyguardShowing)\s*=\s*true\b/i;
+const KEYGUARD_FALSE_RE = /\b(?:isKeyguardShowing|isStatusBarKeyguard|mShowingLockscreen|mKeyguardShowing)\s*=\s*false\b/i;
+
+function hasSecureFlag(text: string): boolean {
+  if (FLAG_SECURE_RE.test(text)) return true;
+  for (const match of text.matchAll(FLAG_HEX_RE)) {
+    const bits = Number.parseInt(match[1]!, 16);
+    if ((bits & 0x2000) !== 0) return true;
+  }
+  return false;
+}
+
+function detectKeyguard(windowSection: string, focusedWindow: string | null): boolean {
+  if (KEYGUARD_TRUE_RE.test(windowSection)) return true;
+  const lines = windowSection.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!/KeyguardServiceDelegate/.test(lines[i]!)) continue;
+    const block = lines.slice(i, i + 8).join("\n");
+    if (/\bm?showing\s*=\s*true\b/i.test(block)) return true;
+  }
+  if (!KEYGUARD_FALSE_RE.test(windowSection) && focusedWindow && /keyguard/i.test(focusedWindow)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure parser for combined `dumpsys window` + `dumpsys input_method` output separated by
+ * `FOREGROUND_SNAPSHOT_MARKERS`. Safe when markers are absent (single-string inputs).
+ */
+export function parseForegroundAndImeSnapshot(output: string): ForegroundAndImeSnapshot {
+  const windowIdx = output.indexOf(FOREGROUND_SNAPSHOT_MARKERS.window);
+  const imeIdx = output.indexOf(FOREGROUND_SNAPSHOT_MARKERS.ime);
+
+  const windowSection =
+    imeIdx >= 0
+      ? output.slice(windowIdx >= 0 ? windowIdx + FOREGROUND_SNAPSHOT_MARKERS.window.length : 0, imeIdx)
+      : windowIdx >= 0
+        ? output.slice(windowIdx + FOREGROUND_SNAPSHOT_MARKERS.window.length)
+        : output;
+  const imeSection = imeIdx >= 0 ? output.slice(imeIdx + FOREGROUND_SNAPSHOT_MARKERS.ime.length) : output;
+
+  const focusMatches = [...windowSection.matchAll(FOCUS_ENTRY_RE)];
+  const nonNullFocusValues = (kind: "mCurrentFocus" | "mFocusedApp") =>
+    focusMatches
+      .filter((m) => m[1] === kind)
+      .map((m) => (m[2] ?? "").split(/\r?\n/, 1)[0]!.trim())
+      .filter((v) => v.length > 0 && v.toLowerCase() !== "null");
+
+  const currentValues = nonNullFocusValues("mCurrentFocus");
+  const appValues = nonNullFocusValues("mFocusedApp");
+  const focusedWindow = currentValues[0] ?? null;
+  const focusedApp = appValues[0] ?? null;
+  const focusSource =
+    focusMatches.length > 0
+      ? [...currentValues.map((v) => `mCurrentFocus=${v}`), ...appValues.map((v) => `mFocusedApp=${v}`)].join(" ")
+      : windowSection;
+  const focused = parseFocusedWindow(focusSource);
+
+  const focusedWinToken = focusedWindow ? /Window\{([0-9a-fA-F]+)\b/.exec(focusedWindow)?.[1] ?? null : null;
+  const windowBlockMatches = [...windowSection.matchAll(/^[^\S\r\n]*Window #\d+\b[^\r\n]*/gm)];
+  let isSecureWindow = false;
+  if (windowBlockMatches.length > 0) {
+    for (let i = 0; i < windowBlockMatches.length; i++) {
+      const start = windowBlockMatches[i]!.index ?? 0;
+      const end = windowBlockMatches[i + 1]?.index ?? windowSection.length;
+      const block = windowSection.slice(start, end);
+      const matchesTarget =
+        (focusedWinToken !== null && block.includes(`Window{${focusedWinToken}`)) ||
+        (focusedWinToken === null && focused !== null && block.includes(focused.component));
+      if (matchesTarget && hasSecureFlag(block)) {
+        isSecureWindow = true;
+        break;
+      }
+    }
+  } else {
+    isSecureWindow = hasSecureFlag(windowSection);
+  }
+
+  let imeShown = false;
+  for (const match of imeSection.matchAll(/\bmInputShown\s*=\s*(true|false)\b/gi)) {
+    if (match[1]!.toLowerCase() === "true") imeShown = true;
+  }
+
+  return {
+    packageName: focused?.packageName ?? null,
+    activity: focused?.activity ?? null,
+    component: focused?.component ?? null,
+    focusedWindow,
+    focusedApp,
+    isKeyguardShowing: detectKeyguard(windowSection, focusedWindow),
+    isSecureWindow,
+    imeShown,
+  };
+}
 
 export function parseResolvedActivity(stdout: string): string | null {
   const lines = stdout
@@ -154,11 +282,13 @@ function formatZodIssues(issues: readonly { path: readonly (string | number)[]; 
 export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
   toolkitId: TOOLKIT_ID,
   promptInstructions:
-    "Prefer install_app, open_app, open_url, list_installed_apps, and adb_shell_info for deterministic Android setup and inspection before falling back to UI taps.",
+    "Prefer install_app, open_app, open_url, list_installed_apps, get_foreground_app, get_clipboard, and adb_shell_info for deterministic Android setup and inspection before falling back to UI taps.",
   splitterHints: [
     "When a task specifies a URL or deep link to open, prefer open_url",
     "When a task asks to launch an app by package name, prefer open_app",
     "When checking installed apps or resolving a package name, use list_installed_apps",
+    "When verifying the active package, activity, lockscreen, FLAG_SECURE, or soft keyboard state, use get_foreground_app",
+    "When reading synced clipboard text during an active session, use get_clipboard",
     "When inspecting device model, Android version, screen size, or foreground activity, use adb_shell_info",
   ],
   tools: [
@@ -203,8 +333,28 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       writeAction: false,
     },
     {
+      name: "get_foreground_app",
+      description:
+        "Return active foreground package, activity, keyguard state, FLAG_SECURE status, and IME visibility in a single adb shell call",
+      params: toJsonSchema(GetForegroundAppArgsSchema),
+      timeoutMs: 5_000,
+      readOnly: true,
+      idempotent: true,
+      writeAction: false,
+    },
+    {
+      name: "get_clipboard",
+      description: "Read the latest scrcpy-synced Android clipboard text (capped at 64 KiB)",
+      params: toJsonSchema(GetClipboardArgsSchema),
+      timeoutMs: 5_000,
+      readOnly: true,
+      idempotent: true,
+      writeAction: false,
+    },
+    {
       name: "adb_shell_info",
-      description: "Return Android model, release, SDK level, ABI, screen size, density, and foreground activity",
+      description:
+        "Return Android model, release, SDK level, ABI, screen size, density, foreground activity, keyguard, FLAG_SECURE, and IME state",
       params: toJsonSchema(AdbShellInfoArgsSchema),
       timeoutMs: 10_000,
       readOnly: true,
@@ -221,6 +371,7 @@ export async function executeAndroidTool(opts: {
   toolName: string;
   args: unknown;
   signal?: AbortSignal;
+  getClipboard?: () => DeviceClipboardSnapshot | null;
 }): Promise<ToolCallResponse> {
   if (opts.toolkitId !== TOOLKIT_ID) {
     throw new OspPluginError({ status: 404, errorCode: "TOOLKIT_NOT_FOUND", message: `Unknown toolkit: ${opts.toolkitId}` });
@@ -407,6 +558,54 @@ export async function executeAndroidTool(opts: {
       };
     }
 
+    case "get_foreground_app": {
+      const res = await opts.adb.execDevice(opts.serial, ["shell", FOREGROUND_DUMP_CMD], {
+        timeoutMs: 4_500,
+        signal: opts.signal,
+      });
+      if (res.exitCode !== 0) {
+        return {
+          ok: false,
+          summary: "Failed to query get_foreground_app",
+          data: {},
+          error: res.stderr.trim() || `get_foreground_app exited ${res.exitCode}`,
+          fatal: false,
+        };
+      }
+      const snapshot = parseForegroundAndImeSnapshot(res.stdout);
+      return {
+        ok: true,
+        summary: snapshot.component ?? (snapshot.isKeyguardShowing ? "keyguard" : "unknown"),
+        data: { ...snapshot },
+        error: null,
+        fatal: false,
+      };
+    }
+
+    case "get_clipboard": {
+      const clip = opts.getClipboard?.() ?? null;
+      if (!clip) {
+        return {
+          ok: false,
+          summary: "Clipboard unavailable",
+          data: {},
+          errorCode: ANDROID_INPUT_ERROR_CODES.CLIPBOARD_UNAVAILABLE,
+          error: "No synced clipboard content is available for this device or session.",
+          hint: CLIPBOARD_UNAVAILABLE_HINT,
+          fatal: false,
+        };
+      }
+      return {
+        ok: true,
+        summary: clip.truncated
+          ? `Read clipboard (${clip.byteLength} bytes, truncated)`
+          : `Read clipboard (${clip.byteLength} bytes)`,
+        data: { ...clip },
+        error: null,
+        fatal: false,
+      };
+    }
+
     case "adb_shell_info": {
       const infoCmd = [
         "echo MODEL=$(getprop ro.product.model)",
@@ -415,7 +614,7 @@ export async function executeAndroidTool(opts: {
         "echo ABI=$(getprop ro.product.cpu.abi)",
         "echo SIZE=$(wm size | tail -n 1)",
         "echo DENSITY=$(wm density | tail -n 1)",
-        "echo \"FOCUS=$(dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 24 | tr '\\r\\n' '  ')\"",
+        FOREGROUND_DUMP_CMD,
       ].join("; ");
       const res = await opts.adb.execDevice(opts.serial, ["shell", infoCmd], {
         timeoutMs: 9_000,
@@ -430,21 +629,35 @@ export async function executeAndroidTool(opts: {
           fatal: false,
         };
       }
+      const markerIdx = [
+        res.stdout.indexOf(FOREGROUND_SNAPSHOT_MARKERS.window),
+        res.stdout.indexOf(FOREGROUND_SNAPSHOT_MARKERS.ime),
+      ]
+        .filter((i) => i >= 0)
+        .reduce((min, i) => Math.min(min, i), Number.POSITIVE_INFINITY);
+      const headerText = Number.isFinite(markerIdx) ? res.stdout.slice(0, markerIdx) : res.stdout;
       const fields: Record<string, string> = {};
-      for (const line of res.stdout.split(/\r?\n/)) {
+      for (const line of headerText.split(/\r?\n/)) {
         const eq = line.indexOf("=");
         if (eq > 0) fields[line.slice(0, eq).trim().toLowerCase()] = line.slice(eq + 1).trim();
       }
       const { focus: rawFocus, ...restFields } = fields;
-      const focused = parseFocusedWindow(rawFocus ?? "");
+      const snapshot = parseForegroundAndImeSnapshot(
+        Number.isFinite(markerIdx) ? res.stdout.slice(markerIdx) : rawFocus ?? "",
+      );
       return {
         ok: true,
-        summary: `${fields.model || "Android"} (Android ${fields.release || "?"}, SDK ${fields.sdk || "?"})${focused ? ` · ${focused.component}` : ""}`,
+        summary: `${fields.model || "Android"} (Android ${fields.release || "?"}, SDK ${fields.sdk || "?"})${snapshot.component ? ` · ${snapshot.component}` : ""}`,
         data: {
           ...restFields,
-          focus: focused ? focused.component : null,
-          packageName: focused?.packageName ?? null,
-          activity: focused?.activity ?? null,
+          focus: snapshot.component,
+          focusedWindow: restFields.focusedwindow ?? snapshot.focusedWindow,
+          focusedApp: restFields.focusedapp ?? snapshot.focusedApp,
+          packageName: snapshot.packageName,
+          activity: snapshot.activity,
+          isKeyguardShowing: snapshot.isKeyguardShowing,
+          isSecureWindow: snapshot.isSecureWindow,
+          imeShown: snapshot.imeShown,
         },
         error: null,
         fatal: false,

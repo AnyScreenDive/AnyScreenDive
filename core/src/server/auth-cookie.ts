@@ -353,6 +353,17 @@ export class AuthCookieManager {
     return { revokedSessionId, clearCookieHeaders };
   }
 
+  revokeOtherSessions(keepSessionId?: string | null): number {
+    let revoked = 0;
+    for (const id of [...this.sessions.keys()]) {
+      if (keepSessionId && id === keepSessionId) continue;
+      this.sessions.delete(id);
+      revoked += 1;
+    }
+    this.tickets.clear();
+    return revoked;
+  }
+
   revokeAllSessions(): number {
     const count = this.sessions.size;
     this.sessions.clear();

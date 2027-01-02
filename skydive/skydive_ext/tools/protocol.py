@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import inspect
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
 from skydive_ext.devices.protocol import DeviceBackend
@@ -135,6 +137,7 @@ class ToolResult:
     error: str | None = None
     fatal: bool = False
     outcome_unknown: bool = False
+    hint: str | None = None
 
 
 @runtime_checkable
@@ -146,3 +149,128 @@ class AppToolkit(Protocol):
     async def call(self, tool_name: str, args: dict[str, Any], device: DeviceBackend | None = None) -> ToolResult: ...
     def prompt_instructions(self) -> str: ...
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class CapabilityPlugin(Protocol):
+    """App-scoped or cross-app capability plugin declaring ``app_ids`` and ``packages``."""
+
+    app_id: str
+    app_ids: tuple[str, ...]
+    packages: tuple[str, ...]
+
+    def supports(self, *, app_id: str | None = None, package_name: str | None = None) -> bool: ...
+    def list_tools(self) -> list[ToolSpec]: ...
+    async def call(self, tool_name: str, args: dict[str, Any], device: DeviceBackend | None = None) -> ToolResult: ...
+    def prompt_instructions(self) -> str: ...
+    async def close(self) -> None: ...
+
+
+def tool_spec(
+    name: str,
+    description: str = "",
+    *,
+    params: dict[str, Any] | None = None,
+    timeout_ms: int = DEFAULT_TOOL_TIMEOUT_MS,
+    read_only: bool = False,
+    idempotent: bool = False,
+    is_setup_tool: bool = False,
+    write_action: bool | None = None,
+    meta_arg_bindings: dict[str, str] | None = None,
+) -> Callable[[Any], Any]:
+    """Attach declarative ``ToolSpec`` metadata to a toolkit handler method."""
+    spec = ToolSpec(
+        name=name,
+        description=description,
+        params=dict(params or {}),
+        timeout_ms=timeout_ms,
+        read_only=read_only,
+        idempotent=idempotent,
+        is_setup_tool=is_setup_tool,
+        write_action=write_action,
+        meta_arg_bindings=dict(meta_arg_bindings or {}),
+    )
+
+    def _decorator(fn: Any) -> Any:
+        fn._declarative_tool_spec = spec
+        return fn
+
+    return _decorator
+
+
+class DeclarativeToolkitMixin:
+    """Lightweight mixin binding declared ``ToolSpec`` metadata on methods or ``TOOL_SPECS``."""
+
+    app_id: str = ""
+    app_ids: tuple[str, ...] = ()
+    packages: tuple[str, ...] = ()
+    supported_packages: tuple[str, ...] = ()
+    TOOL_SPECS: tuple[ToolSpec, ...] = ()
+    _instructions: str = ""
+
+    def _declared_app_ids(self) -> tuple[str, ...]:
+        vals = (*(self.app_ids or ()), *((self.app_id,) if self.app_id else ()))
+        return tuple(dict.fromkeys(str(v).strip().lower() for v in vals if str(v).strip()))
+
+    def _declared_packages(self) -> tuple[str, ...]:
+        vals = (*(self.packages or ()), *(self.supported_packages or ()))
+        return tuple(dict.fromkeys(str(v).strip().lower() for v in vals if str(v).strip()))
+
+    def supports(self, *, app_id: str | None = None, package_name: str | None = None) -> bool:
+        if app_id and app_id.strip().lower() in self._declared_app_ids():
+            return True
+        if package_name:
+            pkg = package_name.strip().lower()
+            pkgs = self._declared_packages()
+            if pkg in pkgs or "*" in pkgs:
+                return True
+        return False
+
+    def _declared_tool_map(self) -> dict[str, tuple[ToolSpec, Any]]:
+        mapping: dict[str, tuple[ToolSpec, Any]] = {}
+        for cls in reversed(type(self).__mro__):
+            for attr_name, raw in vars(cls).items():
+                if attr_name.startswith("__"):
+                    continue
+                spec = getattr(raw, "_declarative_tool_spec", None)
+                if isinstance(spec, ToolSpec) and spec.name:
+                    tk_id = spec.toolkit_id or self.app_id
+                    bound_spec = spec if spec.toolkit_id == tk_id else replace(spec, toolkit_id=tk_id)
+                    mapping[bound_spec.name] = (bound_spec, getattr(self, attr_name))
+        for spec in getattr(self, "TOOL_SPECS", ()) or ():
+            if isinstance(spec, ToolSpec) and spec.name and spec.name not in mapping:
+                target = getattr(self, spec.name, None)
+                if callable(target):
+                    tk_id = spec.toolkit_id or self.app_id
+                    bound_spec = spec if spec.toolkit_id == tk_id else replace(spec, toolkit_id=tk_id)
+                    mapping[bound_spec.name] = (bound_spec, target)
+        return mapping
+
+    def list_tools(self) -> list[ToolSpec]:
+        return [spec for spec, _ in self._declared_tool_map().values()]
+
+    def get_tool_spec(self, tool_name: str) -> ToolSpec | None:
+        hit = self._declared_tool_map().get(tool_name.strip())
+        return hit[0] if hit is not None else None
+
+    async def call(self, tool_name: str, args: dict[str, Any], device: DeviceBackend | None = None) -> ToolResult:
+        hit = self._declared_tool_map().get(tool_name.strip())
+        if hit is None:
+            return ToolResult(ok=False, summary=f"Unknown tool: {tool_name}", error="UNKNOWN_TOOL")
+        _, handler = hit
+        res = handler(args, device)
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+
+    def prompt_instructions(self) -> str:
+        if self._instructions.strip():
+            return self._instructions.strip()
+        return "\n".join(
+            f"- {spec.name}{' [read-only]' if spec.read_only else ''}"
+            + (f": {spec.description}" if spec.description else "")
+            for spec in self.list_tools()
+        )
+
+    async def close(self) -> None:
+        return None

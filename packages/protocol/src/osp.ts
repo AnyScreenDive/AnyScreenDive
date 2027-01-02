@@ -12,6 +12,8 @@ import {
   type PluginId,
 } from "./common.ts";
 
+export * from "./app-catalog.ts";
+
 export const OSP_VERSION = "1" as const;
 
 export const OSP_FEATURES = {
@@ -460,12 +462,23 @@ export const DeviceInputRequestSchema = z.union([
 ]);
 export type DeviceInputRequest = z.infer<typeof DeviceInputRequestSchema>;
 
+export const DeviceForegroundStateSchema = z.object({
+  packageName: z.string().min(1),
+  activity: z.string().optional(),
+  appId: z.string().optional(),
+  isKeyguardShowing: z.boolean().optional(),
+  isSecureWindow: z.boolean().optional(),
+  imeShown: z.boolean().optional(),
+});
+export type DeviceForegroundState = z.infer<typeof DeviceForegroundStateSchema>;
+
 export const DeviceInputResponseSchema = z.object({
   ok: z.literal(true),
   generation: GenerationIdSchema.optional(),
   observedAlert: z.string().optional(),
   scrollFeedback: z.string().optional(),
   scrollMoved: z.boolean().optional(),
+  foreground: DeviceForegroundStateSchema.optional(),
 });
 export type DeviceInputResponse = z.infer<typeof DeviceInputResponseSchema>;
 
@@ -543,6 +556,11 @@ export const ToolProgressEventSchema = z.object({
 });
 export type ToolProgressEvent = z.infer<typeof ToolProgressEventSchema>;
 
+export const OSP_TOOL_ERROR_CODES = {
+  CAPABILITY_UNSUPPORTED: "CAPABILITY_UNSUPPORTED",
+} as const;
+export type OspToolErrorCode = (typeof OSP_TOOL_ERROR_CODES)[keyof typeof OSP_TOOL_ERROR_CODES];
+
 export const ToolCallResponseSchema = z.object({
   ok: z.boolean(),
   summary: z.string().optional(),
@@ -551,6 +569,7 @@ export const ToolCallResponseSchema = z.object({
   ledgerEntries: z.array(z.record(z.unknown())).optional(),
   errorCode: z.string().min(1).optional(),
   error: z.string().nullable().optional(),
+  hint: z.string().optional(),
   outcomeUnknown: z.boolean().optional(),
   fatal: z.boolean().optional(),
 });

@@ -594,3 +594,34 @@ test("collectTelemetry parses session, artifacts, MP4 ftyp, multi-run, fallbacks
   const stageTel = await collectTelemetry({ dataDir: fbDir, runId: "run-stage" });
   assert.deepEqual([stageTel.navigationStepLatenciesMs, stageTel.nonDelayedStepLatenciesMs], [[4760.78], [708.54]]);
 });
+
+test("collectTelemetry extracts deduplicated appTransitions and distinctAppsVisited across Pi and Skydive", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-crossapp-tel-");
+  const runDir = await writeRun(dataDir, "run-ma", {
+    steps: 2, passedStages: 1, totalStages: 1, tokens: 80,
+    events: [
+      { event_type: "tick", elapsed_ms: 400, action_verb: "tap", note: "[Foreground changed: dev.omnilife.app -> com.example.fakewechat]" },
+      { event_type: "tick", elapsed_ms: 450, action_verb: "tap", meta: { app_transitions: ["com.example.fakewechat", "dev.omnilife.app"] } },
+    ],
+  });
+  const tel = await collectTelemetry({
+    dataDir,
+    sessionJson: {
+      session: {
+        sessionId: "sess-ma",
+        messages: [{
+          role: "assistantTurn",
+          toolCalls: [
+            { id: "m1", toolName: "osp_usb_android_open_app", argsJson: JSON.stringify({ packageName: "dev.omnilife.app" }), status: "done" },
+            { id: "m2", toolName: "osp_usb_android_get_foreground_app", status: "done", outputPreview: JSON.stringify({ packageName: "dev.omnilife.app" }) },
+            { id: "m3", toolName: "run_skydive_case", status: "done", runCard: { runId: "run-ma", runDirectoryPath: runDir } },
+            { id: "m4", toolName: "osp_usb_android_adb_shell_info", status: "done", outputPreview: "mCurrentFocus=Window{abc u0 com.android.settings/.Settings}" },
+            { id: "m5", toolName: "osp_usb_android_adb_shell_info", status: "done", outputPreview: "eval_state.json recording.mp4" },
+          ],
+        }],
+      },
+    },
+  });
+  assert.deepEqual(tel.appTransitions, ["dev.omnilife.app", "com.example.fakewechat", "dev.omnilife.app", "com.android.settings"]);
+  assert.equal(tel.distinctAppsVisited, 3);
+});

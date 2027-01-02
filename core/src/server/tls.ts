@@ -16,7 +16,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import * as x509 from "@peculiar/x509";
 import { writeTextAtomic, type CoreLogger } from "../shared/utils.ts";
 import type { AcmeDnsProvider } from "./acme.ts";
-import { renderProfilePushPowerShellScript, renderProfilePushShellScript } from "./profile-push.ts";
 import {
   extractSetupHostAndPort,
   renderLocalCaSetupHtml,
@@ -722,15 +721,12 @@ function handlePlainHttpRedirect(
         );
         return true;
       }
-      if (parsed.pathname === "/tls/trust.sh" || parsed.pathname === "/tls/trust.ps1" || parsed.pathname === "/profiles/push.sh" || parsed.pathname === "/profiles/push.ps1") {
+      if (parsed.pathname === "/tls/trust.sh" || parsed.pathname === "/tls/trust.ps1") {
         const { host, port } = extractSetupHostAndPort(hostHeader, getListenPort());
         const isPs = parsed.pathname.endsWith(".ps1");
         const caPemSha256 = opts.caCertPem ? computePemFileSha256(opts.caCertPem) : null;
         const scriptOpts = { host, port, caFingerprintSha256: opts.caFingerprintSha256 ?? null, caPemSha256, certFileName: opts.certFileName };
-        const pluginId = parsed.searchParams.get("pluginId")?.trim() || undefined;
-        const scriptBody = parsed.pathname.startsWith("/profiles/")
-          ? (isPs ? renderProfilePushPowerShellScript({ ...scriptOpts, protocol: "https", pluginId }) : renderProfilePushShellScript({ ...scriptOpts, protocol: "https", pluginId }))
-          : (isPs ? renderTrustPowerShellScript(scriptOpts) : renderTrustShellScript(scriptOpts));
+        const scriptBody = isPs ? renderTrustPowerShellScript(scriptOpts) : renderTrustShellScript(scriptOpts);
         respondPlainHttp(
           socket,
           200,

@@ -18,7 +18,7 @@ from skydive_agent.types import ScreenFrame
 
 from skydive_ext.devices import settle as _st
 from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
-from skydive_ext.devices.protocol import DeviceBackend
+from skydive_ext.devices.protocol import DeviceBackend, ForegroundAppAware, ForegroundTracker
 from skydive_ext.report import schema as _rs
 from skydive_ext.report import verdict as _vd
 from skydive_ext.report.forensics import StageForensicsManager
@@ -108,7 +108,11 @@ class SessionCoordinator(SessionStageMixin):
         self.stage_tick_counter = self.global_tick_counter = self.frame_seq = 0
         self.total_steps_count = self.replan_count = 0
         self.ran_login = self.ran_disable_interference = self.had_mutating_setup = self.entry_retry_used = False
+        self.entry_package: str = str(cfg.target_package or "").strip()
+        self.involved_apps: tuple[str, ...] = tuple(cfg.involved_apps or ())
+        self.foreground_tracker = ForegroundTracker(on_change=self._record_foreground_note)
         self._target_package_inferred = False
+        self._stage_foreground_events: list[str] = []
         self.last_action_emit_vid_ms: float | None = None
         self.post_login_t0: float | None = None
         self.fatal_error: str | None = None
@@ -165,7 +169,63 @@ class SessionCoordinator(SessionStageMixin):
             self.step_meta_by_index[st.index] = _rp.record_step_metadata(st)
             self.stage_has_assert[st.index] = bool(st.assert_spec or st.sub_assertions)
 
+    @property
+    def foreground_package(self) -> str:
+        return self.foreground_tracker.current_package
+
+    @property
+    def app_transitions(self) -> list[str]:
+        return list(self.foreground_tracker.transitions)
+
+    @property
+    def foreground_events(self) -> list[str]:
+        return list(self.foreground_tracker.events)
+
+    def _sync_run_context_apps(self) -> None:
+        if self.entry_package:
+            self.run_context["entry_package"] = self.entry_package
+        if self.foreground_tracker.current_package:
+            self.run_context["foreground_package"] = self.foreground_tracker.current_package
+        if self.foreground_tracker.transitions:
+            self.run_context["app_transitions"] = list(self.foreground_tracker.transitions)
+        if self.foreground_tracker.events:
+            self.run_context["foreground_events"] = list(self.foreground_tracker.events)
+
+    def _record_foreground_note(self, note: str, prev_pkg: str, next_pkg: str) -> None:
+        if not note:
+            return
+        self._stage_foreground_events.append(note)
+        act_log = getattr(self, "_stage_action_log", None)
+        if isinstance(act_log, list) and (not act_log or act_log[-1] != note):
+            act_log.append(note)
+        self._sync_run_context_apps()
+        if self.active_auditor is not None:
+            _sh._safe_call(self.active_auditor, "set_run_context", run_context=dict(self.run_context))
+        self._emit_checkpoint(
+            self.current_stage_idx, "foreground_changed",
+            data={"from": prev_pkg, "to": next_pkg, "note": note},
+        )
+
+    def _observe_foreground_package(self, package_name: str | None) -> str:
+        note = self.foreground_tracker.observe(package_name)
+        if not note:
+            self._sync_run_context_apps()
+        return note
+
+    async def _sync_foreground_state(self, *, refresh: bool = False) -> str:
+        if refresh and callable(refresh_fn := getattr(self.device, "refresh_foreground_app", None)):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(refresh_fn(), timeout=2.0)
+        if isinstance(self.device, ForegroundAppAware):
+            with contextlib.suppress(Exception):
+                fg = self.device.get_foreground_app()
+                if isinstance(fg, dict) and (pkg := str(fg.get("packageName") or "").strip()):
+                    return self._observe_foreground_package(pkg)
+        self._sync_run_context_apps()
+        return ""
+
     def _sync_auditor_ctx(self, *, with_outline: bool = False) -> None:
+        self._sync_run_context_apps()
         kw: dict[str, Any] = {"run_context": dict(self.run_context)}
         if with_outline:
             done_items = [
@@ -272,6 +332,7 @@ class SessionCoordinator(SessionStageMixin):
                 if pkg:
                     self.cfg.target_package = pkg
                     self._target_package_inferred = True
+                    self._observe_foreground_package(pkg)
 
     async def _start_capture_and_resolve_plan(self) -> None:
         await self._infer_initial_android_package()
@@ -445,6 +506,8 @@ class SessionCoordinator(SessionStageMixin):
             )
         self.executor = CompositeMobileExecutor(
             self.device, registry=self._registry, toolkit=self._toolkit, target_package=cfg.target_package,
+            entry_package=self.entry_package, foreground_tracker=self.foreground_tracker,
+            involved_apps=cfg.involved_apps,
             coord_space=self.app_cfg.agent.coord_space, global_urls=self.plan.meta.urls,
             tool_timeout_s=cfg.tool_timeout_s, on_tool_event=self._on_tool_event,
             has_write_action=self.run_has_write_action,
@@ -453,7 +516,7 @@ class SessionCoordinator(SessionStageMixin):
             ),
         )
         self.active_tk = self.executor._active_toolkit()
-        tk_instr = self.active_tk.prompt_instructions() if self.active_tk is not None else ""
+        tk_instr = self.executor.prompt_instructions()
         self.history = _rh.RedactedHistoryStore(
             str(self.run_dir / "_runtime_history"), session_id="runtime", include_legacy_sessions=False
         )
@@ -739,11 +802,16 @@ class SessionCoordinator(SessionStageMixin):
             await self._start_capture_and_resolve_plan()
             self._init_components()
             self._emit_plan(self.plan.steps)
-            if self.cfg.target_package and self.cfg.pre_open_app and not self._target_package_inferred:
+            if self.entry_package and self.cfg.pre_open_app and not self._target_package_inferred:
                 with contextlib.suppress(Exception):
-                    await self.device.open_app(self.cfg.target_package, restart=False, schema=None)
+                    open_res = await self.device.open_app(self.entry_package, restart=False, schema=None)
+                    if getattr(open_res, "ok", False):
+                        self._observe_foreground_package(self.entry_package)
+                await self._sync_foreground_state(refresh=True)
                 if not self.plan.setup_tools and self.cfg.pre_setup_settle_s > 0:
                     await asyncio.sleep(min(self.cfg.pre_setup_settle_s, 0.4))
+            else:
+                await self._sync_foreground_state(refresh=True)
             self.current_stage_idx = 0
             self.fatal_error = await self._run_setup_tools(self.plan.setup_tools)
             if self.fatal_error is not None and self.cfg.capture_failure_forensics:

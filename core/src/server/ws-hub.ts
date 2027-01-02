@@ -573,6 +573,7 @@ export class CoreWsHub implements AsyncDisposable {
 
   closeAuthenticatedBrowserSockets(opts: {
     readonly sessionId?: string;
+    readonly excludeSessionId?: string;
     readonly code?: number;
     readonly reason?: string;
   } = {}): number {
@@ -583,6 +584,7 @@ export class CoreWsHub implements AsyncDisposable {
       const meta = this.socketAuth.get(ws);
       if (meta?.authMethod !== "cookie") continue;
       if (opts.sessionId && meta.sessionId !== opts.sessionId) continue;
+      if (opts.excludeSessionId && meta.sessionId === opts.excludeSessionId) continue;
       safeClose(ws, code, reason);
       this.dropSocket(ws);
       closed += 1;
@@ -590,6 +592,7 @@ export class CoreWsHub implements AsyncDisposable {
     for (const [rawSocket, meta] of [...this.rawBrowserSockets.entries()]) {
       if (meta.authMethod !== "cookie") continue;
       if (opts.sessionId && meta.sessionId !== opts.sessionId) continue;
+      if (opts.excludeSessionId && meta.sessionId === opts.excludeSessionId) continue;
       this.rawBrowserSockets.delete(rawSocket);
       if (rawSocket.destroyed) continue;
       const bytesWritten = (rawSocket as Duplex & { bytesWritten?: number }).bytesWritten ?? 0;

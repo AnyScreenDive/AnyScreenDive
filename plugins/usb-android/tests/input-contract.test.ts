@@ -130,10 +130,11 @@ test("input errors expose structured errorCode and concrete messages", () => {
   const packet = serializeClipboardPacket(
     "dev-1",
     serializer,
-    { sequence: 0n, paste: true, content: "中文" },
+    { sequence: 42n, paste: true, content: "中文" },
     "text",
   );
   assert.equal(packet[0], 9);
+  assert.equal(new DataView(packet.buffer, packet.byteOffset, packet.byteLength).getBigUint64(1, false), 42n);
 });
 
 test("classifyScreencapOutput distinguishes empty FLAG_SECURE, invalid PNG, and non-zero exit failures", () => {
@@ -179,6 +180,18 @@ test("usb-android toolkit separates writeAction metadata from readOnly and setup
         byName.get("list_installed_apps")?.writeAction,
         byName.get("list_installed_apps")?.timeoutMs,
       ],
+      foreground: [
+        byName.get("get_foreground_app")?.readOnly,
+        byName.get("get_foreground_app")?.idempotent,
+        byName.get("get_foreground_app")?.writeAction,
+        byName.get("get_foreground_app")?.timeoutMs,
+      ],
+      clipboard: [
+        byName.get("get_clipboard")?.readOnly,
+        byName.get("get_clipboard")?.idempotent,
+        byName.get("get_clipboard")?.writeAction,
+        byName.get("get_clipboard")?.timeoutMs,
+      ],
       info: [byName.get("adb_shell_info")?.readOnly, byName.get("adb_shell_info")?.writeAction],
     },
     {
@@ -186,6 +199,8 @@ test("usb-android toolkit separates writeAction metadata from readOnly and setup
       openApp: [false, false],
       openUrl: [false, false],
       listApps: [true, true, false, 10_000],
+      foreground: [true, true, false, 5_000],
+      clipboard: [true, true, false, 5_000],
       info: [true, false],
     },
   );

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -105,6 +105,65 @@ class TargetGenerationAware(Protocol):
     def active_target_generation(self) -> int: ...
     @property
     def active_target_id(self) -> str: ...
+
+
+def normalize_foreground_state(raw: Any) -> dict[str, Any] | None:
+    """Normalize an OSP foreground payload into objective fields or ``None``."""
+    if not isinstance(raw, Mapping):
+        return None
+    pkg = str(raw.get("packageName") or raw.get("package") or "").strip()
+    if not pkg:
+        return None
+    raw_act = raw.get("activity")
+    act = str(raw_act).strip() if isinstance(raw_act, str) and raw_act.strip() else None
+
+    def _opt_bool(*keys: str) -> bool | None:
+        for key in keys:
+            if key in raw and isinstance(raw[key], bool):
+                return raw[key]
+        return None
+
+    return {
+        "packageName": pkg,
+        "activity": act,
+        "isKeyguardShowing": _opt_bool("isKeyguardShowing", "is_keyguard_showing"),
+        "isSecureWindow": _opt_bool("isSecureWindow", "is_secure_window"),
+        "imeShown": _opt_bool("imeShown", "ime_shown"),
+    }
+
+
+@dataclass
+class ForegroundTracker:
+    """Pure tracker emitting ``[Foreground changed: prev -> next]`` only on real transitions."""
+
+    current_package: str = ""
+    transitions: list[str] = field(default_factory=list)
+    events: list[str] = field(default_factory=list)
+    on_change: Callable[[str, str, str], None] | None = field(default=None, repr=False, compare=False)
+
+    def observe(self, package_name: str | Mapping[str, Any] | None) -> str:
+        raw = package_name.get("packageName") if isinstance(package_name, Mapping) else package_name
+        next_pkg = str(raw or "").strip()
+        if not next_pkg:
+            return ""
+        prev_pkg = self.current_package
+        if next_pkg not in self.transitions:
+            self.transitions.append(next_pkg)
+        if prev_pkg == next_pkg:
+            return ""
+        self.current_package = next_pkg
+        if prev_pkg:
+            note = f"[Foreground changed: {prev_pkg} -> {next_pkg}]"
+            self.events.append(note)
+            if self.on_change is not None:
+                self.on_change(note, prev_pkg, next_pkg)
+            return note
+        return ""
+
+
+@runtime_checkable
+class ForegroundAppAware(Protocol):
+    def get_foreground_app(self) -> dict[str, Any] | None: ...
 
 
 @runtime_checkable

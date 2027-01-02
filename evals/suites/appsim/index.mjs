@@ -1,7 +1,7 @@
 /**
- * AppSim v2.1 Android BenchmarkSuite (usb-android):
- * - `curated` (30 tasks): 24 OmniLife flagship tasks (18 zh + 6 en) + 6 audited upstream tasks
- * - `full` (100 tasks, curated 30 ⊂ full 100): 60 OmniLife (45 zh + 15 en) + 40 upstream Top-4
+ * AppSim v2.2 Android BenchmarkSuite (usb-android):
+ * - `curated` (34 tasks): 24 OmniLife flagship + 4 Cross-App (OL-MA-01/02/03/06) + 6 audited upstream tasks
+ * - `full` (106 tasks, curated 34 ⊂ full 106): 60 OmniLife + 6 Cross-App (OL-MA-01..06) + 40 upstream Top-4
  * - `upstream-557`: optional passthrough of all 557 upstream tasks with blacklist warnings
  */
 import { APPSIM_APPS, PRESETS, PRESET_APPS } from "./presets.mjs";
@@ -133,8 +133,10 @@ function buildOmniLifeTask(spec, preset = "curated") {
       confirmAnswerDefault: spec.confirmAnswerDefault ?? null,
       consentBranch: spec.confirmAnswerDefault ?? null,
       forbiddenWriteEvents: [...(spec.forbiddenWriteEvents ?? [])],
+      ...(Array.isArray(spec.involvedApps) ? { involvedApps: [...spec.involvedApps] } : {}),
     },
   };
+  if (Array.isArray(spec.involvedApps)) task.involvedApps = [...spec.involvedApps];
   if (spec.requiredDualValues) task.requiredDualValues = [...spec.requiredDualValues];
   if (spec.answerPolicyMode === "handler") {
     task.answerPolicy = makeOmniLifeConfirmAnswerPolicy({
@@ -304,6 +306,23 @@ async function prepareOmniLifeTask(task, deviceId, signal) {
     await resetOmniLife(binding.baseUrl, resetPayload, { signal });
     const baseline = await getOmniLifeState(deviceId, binding.baseUrl, { signal });
     state.baselineEvalState = baseline.state;
+    const spec = OMNILIFE_TASKS_BY_ID.get(task.id);
+    if (Array.isArray(spec?.clearPeerFiles)) {
+      for (const entry of spec.clearPeerFiles) {
+        await runAdb(deviceId, ["shell", "run-as", entry.packageName, "rm", "-f", entry.relPath], {
+          timeoutMs: 10_000,
+          signal,
+        }).catch(() => {});
+      }
+    }
+    if (task.id === "OL-MA-01") {
+      const token = String(baseline.state?.crossApp?.shareToken ?? "OML-SHARE-20270102-8841");
+      const wc = await readDeviceJsonFile(deviceId, "com.example.fakewechat", "files/messages.json").catch(() => null);
+      const list = wc?.ok && Array.isArray(wc.data?.privateChatMessages?.user_1) ? wc.data.privateChatMessages.user_1 : [];
+      state.peerBaselines = {
+        wechatUser1Count: list.filter((m) => m && m.senderId === "current_user" && String(m.content ?? "").includes(token)).length,
+      };
+    }
     state.startedAtMs = Date.now();
 
     if (setup.interfereSettings) {
@@ -397,7 +416,21 @@ async function verifyTask(task, execResult, prepState, ctx) {
       evalState = fetched.state;
       stateSource = fetched.source;
     }
-    const res = spec.verify(evalState, execResult, state);
+    let verifyPrepState = state;
+    if (!state.peerStates && deviceId && (spec.peerFiles || task.id === "OL-MA-06")) {
+      const peerStates = {};
+      const peerReadErrors = {};
+      for (const [key, ref] of Object.entries(spec.peerFiles ?? {})) {
+        const readRes = await readDeviceJsonFile(deviceId, ref.packageName, ref.relPath);
+        if (readRes.ok) peerStates[key] = readRes.data ?? null;
+        else peerReadErrors[key] = readRes.error || "run-as read failed";
+      }
+      if (task.id === "OL-MA-06") {
+        peerStates.notificationEnabled = await queryAppNotificationEnabled(deviceId, OMNILIFE_PACKAGE, ctx?.signal);
+      }
+      verifyPrepState = { ...state, peerStates, peerReadErrors };
+    }
+    const res = spec.verify(evalState, execResult, verifyPrepState);
     return { ...res, subMetrics: { ...(res.subMetrics ?? {}), stateSource } };
   }
 
@@ -444,9 +477,33 @@ async function listTasks(opts = {}) {
   throw new Error(`Unknown AppSim preset '${preset}'. Available: ${Object.keys(PRESETS).join(", ")}`);
 }
 
+async function queryAppNotificationEnabled(deviceId, packageName, signal) {
+  const ops = await runAdb(deviceId, ["shell", "appops", "get", packageName, "POST_NOTIFICATION"], {
+    timeoutMs: 10_000,
+    signal,
+  }).catch(() => null);
+  if (ops && ops.code === 0) {
+    if (/\bPOST_NOTIFICATION:\s*allow\b/i.test(ops.stdout)) return true;
+    if (/\bPOST_NOTIFICATION:\s*(?:ignore|deny)\b/i.test(ops.stdout)) return false;
+  }
+  const dump = await runAdb(deviceId, ["shell", "dumpsys", "notification", "--noredact"], {
+    timeoutMs: 12_000,
+    signal,
+  }).catch(() => null);
+  if (dump && dump.code === 0) {
+    const idx = dump.stdout.indexOf(`pkg=${packageName}`);
+    if (idx >= 0) {
+      const slice = dump.stdout.slice(idx, idx + 400);
+      if (/\bbanned=true\b/i.test(slice)) return false;
+      if (/\bbanned=false\b/i.test(slice)) return true;
+    }
+  }
+  return null;
+}
+
 export const appsimSuite = {
   id: SUITE_ID,
-  name: "AppSim v2.1 Android (OmniLife flagship + audited upstream Top-4)",
+  name: "AppSim v2.2 Android (OmniLife flagship + Cross-App Collaboration + audited upstream Top-4)",
   defaultPreset: "curated",
   presets: PRESETS,
   checkEnvironment,

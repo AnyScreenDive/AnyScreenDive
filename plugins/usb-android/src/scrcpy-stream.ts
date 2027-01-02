@@ -30,10 +30,13 @@ import {
   summarizeScrcpyFailure,
 } from "./scrcpy-utils.ts";
 import {
+  SCRCPY_CLIPBOARD_MAX_BYTES,
+  ScrcpyDeviceMessageParser,
   ScrcpyStreamNormalizer,
   androidDigitKeycode,
   androidKeyEventAction,
   buildScrcpyServerArgs,
+  capUtf8Text,
   computeScrollSegment,
   createScrcpyOptions,
   isAllDigits,
@@ -49,9 +52,18 @@ import {
   type TouchContactState,
 } from "./framing.ts";
 
+export interface DeviceClipboardSnapshot {
+  readonly text: string;
+  readonly updatedAtMs: number;
+  readonly byteLength: number;
+  readonly truncated: boolean;
+  readonly source: "device_sync" | "host_write";
+}
+
 export const READY_WAIT_TIMEOUT_MS = OSP_TIMEOUTS_MS.INPUT_BASE;
 const HANDSHAKE_TIMEOUT_MS = 4_500;
 const STOP_TIMEOUT_MS = 2_500;
+const CLIPBOARD_ACK_TIMEOUT_MS = 5_000;
 const SCROLL_SWIPE_STEPS = 12;
 const SCROLL_SWIPE_STEP_MS = 20;
 
@@ -162,11 +174,13 @@ function tryConnectVideoDummyByte(port: number, signal?: AbortSignal): Promise<{
  */
 export class ScrcpyDeviceSession {
   private readonly normalizer = new ScrcpyStreamNormalizer(monotonicUs());
+  private readonly deviceMessageParser = new ScrcpyDeviceMessageParser();
   private readonly lifecycleQueue = new PQueue({ concurrency: 1 });
   private readonly inputQueue = new PQueue({ concurrency: 1 });
   private readonly packetListeners = new Set<PacketListener>();
   private readonly dimensionListeners = new Set<DimensionListener>();
   private readonly disconnectListeners = new Set<DisconnectListener>();
+  private readonly pendingClipboardAcks = new Map<bigint, { resolve: (acked: boolean) => void; timer: ReturnType<typeof setTimeout> }>();
 
   private active: ActiveTransport | null = null;
   private disposingPromise: Promise<void> | null = null;
@@ -182,6 +196,8 @@ export class ScrcpyDeviceSession {
   private nextRetryAtMs = 0;
   private lastPreFrameError: string | null = null;
   private lastPreFrameErrorCode: string | null = null;
+  private nextClipboardSequence = 1n;
+  private deviceClipboard: DeviceClipboardSnapshot | null = null;
   private targetGeneration = 1;
   private disposed = false;
 
@@ -210,6 +226,10 @@ export class ScrcpyDeviceSession {
 
   get isReady(): boolean {
     return this.active !== null && !this.active.videoSocket.destroyed && !this.active.controlSocket.destroyed;
+  }
+
+  getClipboard(): DeviceClipboardSnapshot | null {
+    return this.isReady && this.deviceClipboard ? { ...this.deviceClipboard } : null;
   }
 
   onPacket(listener: PacketListener): () => void {
@@ -399,6 +419,9 @@ export class ScrcpyDeviceSession {
     if (this.disposingPromise) await this.disposingPromise;
     if (this.disposed || this.isReady) return;
     this.normalizer.reset();
+    this.deviceMessageParser.reset();
+    this.clearPendingClipboardAcks();
+    this.deviceClipboard = null;
     this.latestSession = this.latestConfig = this.latestKeyframe = null;
     this.hasDeltaSinceKeyframe = false;
     this.contact = { phase: "idle", generation: this.contact.generation + 1 };
@@ -515,7 +538,9 @@ export class ScrcpyDeviceSession {
           const controlSocket = net.createConnection({ host: "127.0.0.1", port });
           controlSocket.setNoDelay(true);
           controlSocket.on("error", () => {});
-          controlSocket.resume();
+          const earlyControlChunks: Buffer[] = [];
+          const bufferControl = (chunk: Buffer) => earlyControlChunks.push(chunk);
+          controlSocket.on("data", bufferControl);
           try {
             await waitSocketConnect(controlSocket, combinedSignal);
           } catch (err) {
@@ -523,7 +548,7 @@ export class ScrcpyDeviceSession {
             destroySocket(attempt.socket);
             throw err;
           }
-          return { videoSocket: attempt.socket, controlSocket, initialBytes: attempt.remainder };
+          return { videoSocket: attempt.socket, controlSocket, initialBytes: attempt.remainder, bufferControl, earlyControlChunks };
         },
         { retries: 100, factor: 1, minTimeout: 60, maxTimeout: 60, maxRetryTime: HANDSHAKE_TIMEOUT_MS, signal: combinedSignal },
       );
@@ -543,6 +568,9 @@ export class ScrcpyDeviceSession {
         if (this.active !== active) return;
         transportAlive = false;
         this.active = null;
+        this.deviceMessageParser.reset();
+        this.clearPendingClipboardAcks();
+        this.deviceClipboard = null;
         this.contact = { phase: "idle", generation: this.contact.generation + 1 };
         const preFrame = !sawFirstVideoPacket;
         const notify = async () => {
@@ -582,8 +610,13 @@ export class ScrcpyDeviceSession {
       });
       handshake.videoSocket.on("close", onDisconnect);
       handshake.videoSocket.on("error", onDisconnect);
+      handshake.controlSocket.off("data", handshake.bufferControl);
+      handshake.controlSocket.on("data", (chunk: Buffer) => {
+        if (this.active === active) this.consumeControlBytes(chunk);
+      });
       handshake.controlSocket.on("close", onDisconnect);
       handshake.controlSocket.on("error", onDisconnect);
+      for (const chunk of handshake.earlyControlChunks) this.consumeControlBytes(chunk);
 
       if (handshake.initialBytes.byteLength > 0) {
         sawFirstVideoPacket = true;
@@ -641,6 +674,9 @@ export class ScrcpyDeviceSession {
   private async teardownActive(): Promise<void> {
     const active = this.active;
     this.active = null;
+    this.deviceMessageParser.reset();
+    this.clearPendingClipboardAcks();
+    this.deviceClipboard = null;
     if (active && this.contact.phase === "down") {
       this.releaseTouchBestEffort(this.contact.x, this.contact.y, active);
     }
@@ -648,6 +684,72 @@ export class ScrcpyDeviceSession {
     if (active) {
       await Promise.race([active.stack.disposeAsync().catch(() => {}), delay(STOP_TIMEOUT_MS, undefined, { ref: false })]);
     }
+  }
+
+  private clearPendingClipboardAcks(): void {
+    for (const pending of this.pendingClipboardAcks.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(false);
+    }
+    this.pendingClipboardAcks.clear();
+  }
+
+  private consumeControlBytes(chunk: Uint8Array): void {
+    let messages;
+    try {
+      messages = this.deviceMessageParser.append(chunk);
+    } catch (err) {
+      this.opts.logger.warn(`Resetting scrcpy device message parser for ${this.serial}: ${toErrorMessage(err)}`);
+      return;
+    }
+    for (const msg of messages) {
+      if (msg.type === "clipboard") {
+        this.deviceClipboard = {
+          text: msg.text,
+          updatedAtMs: Date.now(),
+          byteLength: msg.byteLength,
+          truncated: msg.truncated,
+          source: "device_sync",
+        };
+      } else if (msg.type === "ack_clipboard") {
+        const pending = this.pendingClipboardAcks.get(msg.sequence);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingClipboardAcks.delete(msg.sequence);
+          pending.resolve(true);
+        }
+      }
+    }
+  }
+
+  private sendClipboardPacket(content: string, paste: boolean, source: "text" | "clipboard", signal?: AbortSignal): void {
+    const sequence = this.nextClipboardSequence++;
+    const packet = serializeClipboardPacket(this.serial, this.getSerializer(), { sequence, paste, content }, source);
+    const timer = setTimeout(() => {
+      const pending = this.pendingClipboardAcks.get(sequence);
+      if (pending) {
+        this.pendingClipboardAcks.delete(sequence);
+        pending.resolve(false);
+      }
+    }, CLIPBOARD_ACK_TIMEOUT_MS);
+    timer.unref?.();
+    this.pendingClipboardAcks.set(sequence, {
+      resolve: (acked) => {
+        if (acked && this.deviceClipboard?.source === "host_write") {
+          this.deviceClipboard = { ...this.deviceClipboard, updatedAtMs: Date.now() };
+        }
+      },
+      timer,
+    });
+    try {
+      this.writeControl(packet, signal);
+    } catch (err) {
+      clearTimeout(timer);
+      this.pendingClipboardAcks.delete(sequence);
+      throw err;
+    }
+    const capped = capUtf8Text(content, SCRCPY_CLIPBOARD_MAX_BYTES);
+    this.deviceClipboard = { ...capped, updatedAtMs: Date.now(), source: "host_write" };
   }
 
   private consumeVideoBytes(chunk: Uint8Array): void {
@@ -738,13 +840,7 @@ export class ScrcpyDeviceSession {
           }
           return;
         }
-        const packet = serializeClipboardPacket(
-          this.serial,
-          this.getSerializer(),
-          { sequence: 0n, paste: true, content: event.text },
-          "text",
-        );
-        this.writeControl(packet, signal);
+        this.sendClipboardPacket(event.text, true, "text", signal);
         return;
       }
       case "key": {
@@ -765,13 +861,7 @@ export class ScrcpyDeviceSession {
         return;
       }
       case "clipboard": {
-        const packet = serializeClipboardPacket(
-          this.serial,
-          this.getSerializer(),
-          { sequence: 0n, paste: event.paste ?? true, content: event.text },
-          "clipboard",
-        );
-        this.writeControl(packet, signal);
+        this.sendClipboardPacket(event.text, event.paste ?? true, "clipboard", signal);
         return;
       }
       case "wait": {

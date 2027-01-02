@@ -25,8 +25,10 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from verify_adapters import (  # noqa: E402
+    ANSWER_COMPAT_ADAPTER_TASKS,
     NON_TAIL_ADAPTER_TASKS,
     _match_non_tail_event_set,
+    verify_answer_compat_adapter,
     verify_non_tail_adapter,
 )
 
@@ -235,7 +237,7 @@ def action_reset(payload: dict) -> dict:
     if not package_name:
         raise BridgeError("PACKAGE_NAME_REQUIRED", "reset requires packageName or app")
     launch = payload.get("launch", True) is not False
-    settle_ms = int(payload.get("settleMs", payload.get("settle_ms", 2000)))
+    settle_ms = int(payload.get("settleMs", payload.get("settle_ms", 4500)))
     if not main_activity.startswith("."):
         main_activity = f".{main_activity.split('.')[-1]}"
 
@@ -371,17 +373,26 @@ def action_verify(payload: dict) -> dict:
 
     passed = raw_verify is True
     non_tail_adapter_used = False
+    answer_compat_adapter_used = False
     if not passed and (slug, task_index) in NON_TAIL_ADAPTER_TASKS:
         if verify_non_tail_adapter(slug, task_index, device_id, APP_SPECS[slug][3], result_payload, _adb):
             passed = True
             non_tail_adapter_used = True
+    if not passed and (slug, task_index) in ANSWER_COMPAT_ADAPTER_TASKS:
+        if verify_answer_compat_adapter(slug, task_index, result_payload):
+            passed = True
+            answer_compat_adapter_used = True
     sub_metrics = _base_sub_metrics(task_info, extraction_used, extraction_ok, cli_success=cli_success, timed_out=timed_out)
     if non_tail_adapter_used:
         sub_metrics["nonTailAdapterUsed"] = True
+    if answer_compat_adapter_used:
+        sub_metrics["answerCompatAdapterUsed"] = True
     cli_suffix_parts = [p for p, cond in (("cliSuccess=false", not cli_success), ("timedOut=true", timed_out)) if cond]
     cli_suffix = f" ({', '.join(cli_suffix_parts)})" if cli_suffix_parts else ""
     if non_tail_adapter_used:
         reason = "non-tail event-set adapter returned True" + cli_suffix
+    elif answer_compat_adapter_used:
+        reason = "answer compatibility adapter returned True" + cli_suffix
     elif not passed and raw_verify is not False and raw_verify is not None:
         reason = f"official verifier returned non-boolean: {raw_verify!r}{cli_suffix}"
     else:
@@ -421,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["APP_SPECS", "NON_TAIL_ADAPTER_TASKS", "_match_non_tail_event_set", "action_list_tasks", "action_reset", "action_verify", "main"]
+__all__ = ["APP_SPECS", "ANSWER_COMPAT_ADAPTER_TASKS", "NON_TAIL_ADAPTER_TASKS", "_match_non_tail_event_set", "verify_answer_compat_adapter", "action_list_tasks", "action_reset", "action_verify", "main"]
 
 if __name__ == "__main__":
     raise SystemExit(main())

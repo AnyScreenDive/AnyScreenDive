@@ -14,6 +14,7 @@ export interface ProfilePushTicketRecord {
   readonly pluginId: string;
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
+  claimed?: boolean;
   consumed: boolean;
   completion?: ProfilePushCompletion;
 }
@@ -58,7 +59,15 @@ export class ProfilePushTicketStore {
     const rec = this.tickets.get(ticketId.trim());
     if (!rec) return null;
     if (expectedPluginId && rec.pluginId !== expectedPluginId) return null;
-    if (rec.consumed || rec.expiresAtMs <= this.nowMs()) return null;
+    if (rec.consumed || rec.claimed || rec.expiresAtMs <= this.nowMs()) return null;
+    return rec;
+  }
+
+  /** Synchronously claims a single-use ticket to eliminate TOCTOU replay across concurrent uploads. */
+  claim(ticketId: string | null | undefined, expectedPluginId?: string): ProfilePushTicketRecord | null {
+    const rec = this.peek(ticketId, expectedPluginId);
+    if (!rec) return null;
+    rec.claimed = true;
     return rec;
   }
 
@@ -78,8 +87,11 @@ export class ProfilePushTicketStore {
   }
 
   consume(ticketId: string, completion: Omit<ProfilePushCompletion, "completedAt">): ProfilePushTicketRecord | null {
-    const rec = this.peek(ticketId);
-    if (!rec) return null;
+    if (!ticketId || !ticketId.trim()) return null;
+    this.prune();
+    const rec = this.tickets.get(ticketId.trim());
+    if (!rec || rec.consumed || rec.expiresAtMs <= this.nowMs()) return null;
+    rec.claimed = true;
     rec.consumed = true;
     rec.completion = { ...completion, completedAt: toIsoTimestampUtc(this.nowMs()) };
     return rec;
@@ -109,8 +121,7 @@ export function buildProfilePushCommands(opts: ProfilePushScriptOptions & { tick
   powershell: string;
   scriptProto: "http" | "https";
 } {
-  const fpHex = normalizeFpHex(opts.caPemSha256);
-  const scriptProto: "http" | "https" = fpHex ? "http" : opts.protocol;
+  const scriptProto: "http" | "https" = opts.protocol;
   const base = formatBaseUrl(scriptProto, opts.host, opts.port);
   const safeTicket = opts.ticketId.replaceAll("'", "'\\''");
   const pluginParam = opts.pluginId && opts.pluginId !== "chrome-cdp" ? `?pluginId=${encodeURIComponent(opts.pluginId)}` : "";
@@ -491,6 +502,8 @@ export function renderProfilePushPowerShellScript(opts: ProfilePushScriptOptions
   const uploadBase = formatBaseUrl(opts.protocol, opts.host, opts.port);
   const caUrl = `http://${opts.host.trim()}:${opts.port}/tls/ca.crt`;
   const uploadUrl = `${uploadBase}/api/v1/plugins/${encodeURIComponent(pluginId)}/profiles/push`;
+  const psCaUrl = caUrl.replaceAll("'", "''");
+  const psUploadUrl = uploadUrl.replaceAll("'", "''");
 
   return `param([Parameter(Mandatory=$true)][string]$Ticket)
 $ErrorActionPreference = 'Stop'
@@ -700,7 +713,7 @@ try {
   $Handler = New-Object System.Net.Http.HttpClientHandler
   ${
     fpHex
-      ? `$CaBytes = (New-Object System.Net.WebClient).DownloadData('${caUrl}')
+      ? `$CaBytes = (New-Object System.Net.WebClient).DownloadData('${psCaUrl}')
   $Sha = [System.Security.Cryptography.SHA256]::Create()
   $ActualHex = ([BitConverter]::ToString($Sha.ComputeHash($CaBytes))).Replace('-', '').ToLowerInvariant()
   if ($ActualHex -ne '${fpHex}') { throw "CA SHA-256 指纹校验失败 / CA fingerprint mismatch" }
@@ -720,7 +733,7 @@ try {
   $Client = New-Object System.Net.Http.HttpClient($Handler)
   $Client.DefaultRequestHeaders.Add('X-Profile-Push-Ticket', $Ticket)
   $Content = New-Object System.Net.Http.StringContent($Payload, [System.Text.Encoding]::UTF8, 'application/json')
-  $Resp = $Client.PostAsync('${uploadUrl}', $Content).Result
+  $Resp = $Client.PostAsync('${psUploadUrl}', $Content).Result
   $RespBody = $Resp.Content.ReadAsStringAsync().Result
   if (-not $Resp.IsSuccessStatusCode) { throw "Upload failed ($($Resp.StatusCode)): $RespBody" }
   Write-Host "完成 / Done: $RespBody" -ForegroundColor Green

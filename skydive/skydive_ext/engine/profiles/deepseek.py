@@ -36,14 +36,12 @@ class ModelProfile:
 
 @dataclass(frozen=True)
 class DeepSeekProfile(ModelProfile):
-    def build_fast_extras(self) -> dict[str, Any]:
+    def _chat_extras(self) -> dict[str, Any]:
+        # Keep thinking mode aligned across fast and S2 reflect to avoid busting upstream KV prefix shards.
         return {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False, "thinking_mode": "chat"}}
 
-    def build_reflect_extras(self) -> dict[str, Any]:
-        return {
-            "reasoning_effort": "low", "thinking": {"type": "enabled"},
-            "chat_template_kwargs": {"enable_thinking": True, "thinking_mode": "thinking", "reasoning_effort": "low"},
-        }
+    build_fast_extras = _chat_extras
+    build_reflect_extras = _chat_extras
 
 
 DEEPSEEK_PROFILE = DeepSeekProfile()

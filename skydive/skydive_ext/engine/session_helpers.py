@@ -184,6 +184,19 @@ def _default_session_runs_dir() -> str:
     return str(Path(tempfile.gettempdir()) / "anyscreendive-skydive-runs")
 
 
+def parse_involved_apps(raw: Sequence[str] | str | None) -> tuple[str, ...] | None:
+    """Parse comma-separated or repeated ``--involved-apps`` values into deduplicated order."""
+    if raw is None:
+        return None
+    items = (raw,) if isinstance(raw, str) else raw
+    out: list[str] = []
+    for entry in items:
+        for part in str(entry or "").split(","):
+            if (clean := part.strip()) and clean not in out:
+                out.append(clean)
+    return tuple(out) if out else None
+
+
 @dataclass
 class SessionConfig:
     case_name: str
@@ -213,6 +226,7 @@ class SessionConfig:
     shutdown_timeout_s: float = DEFAULT_SHUTDOWN_TIMEOUT_S
     pre_setup_settle_s: float = 1.0
     pre_open_app: bool = True
+    involved_apps: tuple[str, ...] | None = None
     capture_failure_forensics: bool = True
     max_replans: int = 2
     chunk_steps: bool = True

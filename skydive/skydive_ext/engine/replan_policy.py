@@ -217,3 +217,45 @@ def merge_replan_plan_meta(plan: Any, new_plan: Any) -> None:
 def compute_active_stage_totals(stage_outcomes: Sequence[StageOutcome], pending_steps: Sequence[Any]) -> tuple[int, int]:
     active = _active(stage_outcomes)
     return (len(active), len(active) + len(pending_steps)) if (active or pending_steps) else (len(stage_outcomes), len(stage_outcomes))
+
+
+_LAUNCHER_PACKAGES = frozenset({
+    "com.miui.home",
+    "com.huawei.android.launcher",
+    "com.sec.android.app.launcher",
+    "com.google.android.apps.nexuslauncher",
+    "com.android.launcher",
+    "com.android.launcher2",
+    "com.android.launcher3",
+    "com.oppo.launcher",
+    "com.bbk.launcher2",
+    "com.huawei.ohos.launcher",
+    "com.ohos.sceneboard",
+    "com.oneplus.launcher",
+    "com.teslacoilsw.launcher",
+    "com.apple.springboard",
+})
+
+
+def is_launcher_package(package_name: str | None) -> bool:
+    """Return True when ``package_name`` is an OS home/launcher crash-recovery surface."""
+    low = str(package_name or "").strip().lower()
+    if not low:
+        return False
+    return low in _LAUNCHER_PACKAGES or ".launcher" in low or low.endswith("launcher")
+
+
+def should_block_implicit_relaunch(
+    target_package: str | None,
+    foreground_package: str | None,
+    *,
+    explicit_package: bool = False,
+) -> bool:
+    """Anti-yank-back guard: block implicit relaunch when a collaborating app holds focus."""
+    if explicit_package:
+        return False
+    target = str(target_package or "").strip().lower()
+    fg = str(foreground_package or "").strip().lower()
+    if not target or not fg or fg == target:
+        return False
+    return not is_launcher_package(fg)

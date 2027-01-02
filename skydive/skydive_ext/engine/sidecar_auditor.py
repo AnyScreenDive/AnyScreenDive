@@ -417,7 +417,7 @@ class SidecarAuditor:
         self._record_prompt(f"{pname}_system", sys_prompt, stage_index=stage_index, meta={"tier": 2 if is_tier2 else 1})
         self._record_prompt(f"{pname}_prompt", f"{prompt_text}\n\n{output_instr}", stage_index=stage_index, meta={"tier": 2 if is_tier2 else 1})
         base_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": content}]
-        base_out = max_tokens if max_tokens is not None else (1024 if is_tier2 else 512)
+        base_out = max_tokens if max_tokens is not None else 1024
         cfg_think = self._thinking_level or _sllm.normalize_thinking_level(os.environ.get("SKYDIVE_THINKING_LEVEL"))
         if cfg_think:
             init_reason = "low" if (not is_tier2 and cfg_think in ("high", "medium")) else cfg_think

@@ -94,6 +94,12 @@ test("budget helpers reserve Pi summary headroom and always emit strict positive
   assert.equal(buildSkydiveCliArgs(baseCliReq, "/tmp/goal.txt", "r-2").includes("--save-video"), true);
   assert.equal(buildSkydiveCliArgs({ ...baseCliReq, saveVideo: false }, "/tmp/goal.txt", "r-2").includes("--save-video"), false);
   assert.equal(buildSkydiveCliArgs({ ...baseCliReq, maxWallSec: 600, deadlineMs: 1_060_000 }, "/tmp/goal.txt", "r-2", 1_000_000).at(buildSkydiveCliArgs({ ...baseCliReq, maxWallSec: 600, deadlineMs: 1_060_000 }, "/tmp/goal.txt", "r-2", 1_000_000).indexOf("--max-wall-sec") + 1), "45");
+  const multiArgs = buildSkydiveCliArgs({ ...baseCliReq, targetPackage: "com.example.a", involvedApps: ["com.example.a", "com.example.b"], preOpenApp: true }, "/tmp/goal.txt", "r-m");
+  assert.equal(multiArgs[multiArgs.indexOf("--package") + 1], "com.example.a");
+  assert.equal(multiArgs[multiArgs.indexOf("--involved-apps") + 1], "com.example.a,com.example.b");
+  assert.equal(multiArgs.includes("--pre-open-app"), true);
+  assert.equal(buildSkydiveCliArgs({ ...baseCliReq, preOpenApp: false }, "/tmp/goal.txt", "r-np").includes("--no-pre-open-app"), true);
+  assert.equal(buildSkydiveCliArgs({ ...baseCliReq, targetPackage: "" }, "/tmp/goal.txt", "r-w").includes("--package"), false);
 });
 
 test("canonical run_plan/meta fields, forensics-summary, visual cues, and extension hooks work cleanly", () => {

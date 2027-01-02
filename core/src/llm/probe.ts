@@ -6,6 +6,7 @@ import {
   type LlmProviderKind,
 } from "@anyscreendive/protocol";
 import { resolvePiModelConfig, resolveSkydiveModelConfig } from "../config/settings.ts";
+import { isLinkLocalOrMetadataIp } from "../shared/utils.ts";
 import { resolveLlmEndpoint } from "./registry.ts";
 
 export type LlmProbeErrorCode =
@@ -173,7 +174,7 @@ async function probeSingleHealth(
     await res.body?.cancel().catch(() => {});
     return {
       configured: true,
-      status: "ok",
+      status: res.status >= 400 ? "error" : "ok",
       host,
       latencyMs: Math.max(0, Date.now() - startedAt),
       code: String(res.status),
@@ -300,6 +301,21 @@ function mergeDraftWithSaved(
   };
 }
 
+function assertSafeProbeUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return `Unsupported LLM URL protocol '${parsed.protocol}'`;
+    }
+    if (isLinkLocalOrMetadataIp(parsed.hostname)) {
+      return `Refusing link-local/metadata LLM host '${parsed.hostname}'`;
+    }
+    return null;
+  } catch {
+    return `Invalid LLM URL: ${rawUrl}`;
+  }
+}
+
 export async function testLlmEndpoint(
   target: "pi" | "skydive",
   draft: LlmEndpointDraft | undefined,
@@ -373,10 +389,16 @@ export async function testLlmEndpoint(
     body = { model: resolved.model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 };
   }
 
+  const urlError = assertSafeProbeUrl(url);
+  if (urlError) {
+    return { ok: false, latencyMs: 0, errorCode: "BAD_REQUEST", detail: urlError };
+  }
+
   const startedAt = Date.now();
   try {
     const res = await fetch(url, {
       method: "POST",
+      redirect: "manual",
       headers: resolved.headers,
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
@@ -487,10 +509,18 @@ export async function listLlmModels(
   const reqHeaders: Record<string, string> = { ...resolved.headers };
   delete reqHeaders["Content-Type"];
 
+  const primaryUrlError = assertSafeProbeUrl(primaryUrl);
+  if (primaryUrlError) {
+    return { ok: false, models: [], latencyMs: 0, errorCode: "BAD_REQUEST", detail: primaryUrlError };
+  }
+
   const startedAt = Date.now();
   const fetchIds = async (url: string) => {
+    const err = assertSafeProbeUrl(url);
+    if (err) return { ok: false as const, status: 400, txt: err };
     const res = await fetch(url, {
       method: "GET",
+      redirect: "manual",
       headers: { Accept: "application/json", ...reqHeaders },
       signal: AbortSignal.timeout(LIST_MODELS_TIMEOUT_MS),
     });

@@ -28,6 +28,111 @@ function extractRawContentText(content) {
   return parts.join("\n");
 }
 
+const ANDROID_PKG_RE = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+){2,}$/i;
+const FOREGROUND_CHANGED_RE = /\[Foreground changed:\s*([^\s\]/]+)(?:\/[^\s\]]*)?\s*->\s*([^\s\]/]+)(?:\/[^\s\]]*)?\]/gi;
+const DUMPSYS_FOCUS_RE = /(?:mCurrentFocus|mFocusedApp)[^\n]*?\s([a-z][a-z0-9_]*(?:\.[a-z0-9_]+){2,})\/[A-Za-z0-9_.$]+/gi;
+const NON_PACKAGE_EXT_RE = /\.(?:json|jsonl|html?|mp4|jpe?g|png|webp|mjs|js|ts|py|kt|xml|txt|apk)$/i;
+
+function cleanPackageName(raw) {
+  if (typeof raw !== "string") return null;
+  let token = raw.trim().replace(/^["'`]+|["'`,;.)\]]+$/g, "");
+  if (!token) return null;
+  if (token.includes("/")) token = token.split("/")[0].trim();
+  if (!ANDROID_PKG_RE.test(token) || NON_PACKAGE_EXT_RE.test(token)) return null;
+  return token;
+}
+
+function pushTransition(list, raw) {
+  const pkg = cleanPackageName(raw);
+  if (!pkg) return;
+  if (list[list.length - 1] !== pkg) list.push(pkg);
+}
+
+function normalizeAndroidToolSuffix(name) {
+  return String(name ?? "")
+    .trim()
+    .replace(/^(?:osp_)?(?:usb_android|android)_/i, "")
+    .replace(/^osp_[^_]+_/i, "")
+    .toLowerCase();
+}
+
+function pushForegroundChangesFromText(list, text) {
+  if (typeof text !== "string" || !text) return;
+  for (const m of text.matchAll(FOREGROUND_CHANGED_RE)) {
+    pushTransition(list, m[1]);
+    pushTransition(list, m[2]);
+  }
+  for (const m of text.matchAll(DUMPSYS_FOCUS_RE)) {
+    pushTransition(list, m[1]);
+  }
+}
+
+function collectTransitionsFromRun(runResult) {
+  const out = [];
+  const pushList = (raw) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (typeof item === "string") pushTransition(out, item);
+      else {
+        const rec = asRecord(item);
+        if (!rec) continue;
+        pushTransition(out, rec.from ?? rec.from_package ?? rec.fromPackage);
+        pushTransition(out, rec.to ?? rec.to_package ?? rec.toPackage ?? rec.package ?? rec.packageName);
+      }
+    }
+  };
+  const summary = asRecord(runResult?.summary);
+  const summaryMeta = asRecord(summary?.meta);
+  pushList(summary?.app_transitions ?? summary?.appTransitions);
+  pushList(summaryMeta?.app_transitions ?? summaryMeta?.appTransitions);
+  for (const ev of Array.isArray(runResult?.events) ? runResult.events : []) {
+    const rec = asRecord(ev);
+    if (!rec) continue;
+    const meta = asRecord(rec.meta);
+    pushList(rec.app_transitions ?? rec.appTransitions ?? meta?.app_transitions ?? meta?.appTransitions);
+    pushTransition(
+      out,
+      rec.foreground_package ?? rec.foregroundPackage ?? rec.package_name ?? rec.packageName ??
+        meta?.foreground_package ?? meta?.foregroundPackage ?? meta?.package_name ?? meta?.packageName,
+    );
+    for (const field of [rec.message, rec.reason, rec.note, rec.label, rec.summary, rec.action_raw, rec.observation, rec.payload, meta?.message, meta?.note, meta?.foreground_change]) {
+      if (typeof field === "string") pushForegroundChangesFromText(out, field);
+    }
+  }
+  return out;
+}
+
+function extractTransitionsFromToolCall(tc) {
+  const out = [];
+  const suffix = normalizeAndroidToolSuffix(tc.toolName ?? tc.name);
+  const output = typeof tc.outputPreview === "string" ? tc.outputPreview : "";
+  if (suffix === "open_app" && typeof tc.argsJson === "string" && tc.argsJson.trim()) {
+    try {
+      const args = asRecord(JSON.parse(tc.argsJson));
+      if (args) pushTransition(out, args.packageName ?? args.package ?? args.pkg ?? args.app ?? args.component);
+    } catch {
+      // Ignore malformed args JSON.
+    }
+  }
+  if (suffix === "get_foreground_app" || suffix === "adb_shell_info" || suffix === "open_app") {
+    pushForegroundChangesFromText(out, output);
+    const trimmed = output.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = asRecord(JSON.parse(trimmed));
+        for (const node of [parsed, asRecord(parsed?.data), asRecord(parsed?.result)]) {
+          if (!node) continue;
+          pushTransition(out, node.packageName ?? node.package ?? node.foregroundPackage ?? node.foreground ?? node.component ?? node.focus);
+          if (typeof node.stdout === "string") pushForegroundChangesFromText(out, node.stdout);
+        }
+      } catch {
+        // Ignore non-JSON preview text.
+      }
+    }
+  }
+  return out;
+}
+
 function buildSessionFromRawJsonl(entries, { sessionId, jsonlPath }) {
   let model = null;
   for (const entry of entries) {
@@ -191,6 +296,7 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
   let cacheRead = 0;
   let piTurns = 0;
   const toolCalls = [];
+  const toolCallRecords = [];
   const seenToolIds = new Set();
   let latestViewportFocus = null;
 
@@ -228,6 +334,11 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
       const status = String(tc.status ?? (tc.error ? "error" : "done"));
       const error = typeof tc.error === "string" ? tc.error : null;
       const refused = isBudgetRefusedSkydiveCall(tc, { outputPreview: output, error });
+      toolCallRecords.push({
+        name,
+        runId: (typeof tc.runId === "string" && tc.runId.trim()) || (typeof asRecord(tc.runCard)?.runId === "string" ? tc.runCard.runId.trim() : null),
+        transitions: extractTransitionsFromToolCall(tc),
+      });
       toolCalls.push({
         name,
         action,
@@ -319,6 +430,22 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     (summary?.viewport || typeof summary?.hasFocus === "boolean"
       ? extractViewportFocusFromText(JSON.stringify({ viewport: summary.viewport, hasFocus: summary.hasFocus }))
       : null);
+  const runTransitionsById = new Map(runResults.map((result) => [result.runId, collectTransitionsFromRun(result)]));
+  const appTransitions = [];
+  const consumedRunIds = new Set();
+  for (const rec of toolCallRecords) {
+    for (const pkg of rec.transitions) pushTransition(appTransitions, pkg);
+    if (rec.runId && runTransitionsById.has(rec.runId) && !consumedRunIds.has(rec.runId)) {
+      consumedRunIds.add(rec.runId);
+      for (const pkg of runTransitionsById.get(rec.runId)) pushTransition(appTransitions, pkg);
+    }
+  }
+  for (const result of runResults) {
+    if (consumedRunIds.has(result.runId)) continue;
+    for (const pkg of runTransitionsById.get(result.runId) ?? []) pushTransition(appTransitions, pkg);
+  }
+  const distinctAppsVisited = new Set(appTransitions).size;
+
   const telemetryAvailable = Boolean(session) || runResults.length > 0;
   const telemetryError =
     providedSessionError ??
@@ -412,5 +539,7 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     summaryOk: typeof summary?.ok === "boolean" ? summary.ok : null,
     summaryPassed: typeof summary?.passed === "boolean" ? summary.passed : null,
     eventsCount,
+    appTransitions,
+    distinctAppsVisited,
   };
 }

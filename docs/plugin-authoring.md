@@ -139,9 +139,16 @@ Supported subset: top-level `type: "object"`, property types `"string"`, `"numbe
 - **Stream**: One active codec per channel (`codecs[0]`): `h264`, `jpeg`, or `dirty-rect` (`0x30` tiles with `REFRESH = 0x01`, `BATCH_END = 0x02`, no `copy-rect` inside `REFRESH` batches). Always use the 12-byte header with 53-bit safe PTS (`<= 0x001F_FFFF_FFFF_FFFF`) and emit `0x80` `Session` within 500 ms of connect and on every resize. For `dirty-rect` plugins, synthesize full frames for `GET /devices/:id/screenshot` in `worker_threads` or a child process.
 - **Tools (`GET /devices/:id/tools`)**:
   - `timeoutMs`: optional integer, default `30000`, hard max `240000` (callers wait `timeoutMs + 5000` ms).
-  - `readOnly`: optional boolean, default `false`. Omitting it safely treats the tool as state-mutating—attempting any non-`readOnly` tool (even on timeout) latches `has_write_action = true` in Skydive to prevent blind retries.
+  - `readOnly`: optional boolean, default `false`. Omitting it safely treats the tool as non-read-only.
+  - `writeAction`: optional boolean explicitly separating business-data/external-state writes (`writeAction: true`) from navigation, viewport, reconnect, and app-launch tools (`writeAction: false`, e.g., `navigate`, `switch_tab`, `open_app`, `open_url`, `reconnect`). When `writeAction` is omitted, Core and Skydive fall back to `!readOnly`. Attempting a `writeAction` tool whose outcome is unknown (e.g., timeout) or succeeds latches `has_write_action = true` to prevent blind retries.
   - `idempotent`: optional boolean, default `false`. Automatic retries are permitted only when `readOnly || idempotent` is `true`.
   - `isSetupTool`, `metaArgBindings`, and `splitterHints`: help Skydive's splitter wire setup steps into plan cache hashes.
+- **Tool response hints & unsupported capabilities (`ToolCallResponse`)**:
+  - `hint`: optional string providing concise, actionable guidance to the model or caller when a tool fails, degrades, or requires an alternative path (without polluting `error`).
+  - `CAPABILITY_UNSUPPORTED` (`OSP_TOOL_ERROR_CODES.CAPABILITY_UNSUPPORTED`): standard `errorCode` to return when a target device, OS version, or transport does not support an optional capability (pair with `ok: false`, a descriptive `error`, and optionally `hint`).
+- **Optional focus & clipboard tools (Multi-App collaboration)**:
+  - `get_foreground_app` (read-only, `writeAction: false`): returns objective `ForegroundAppAware` focus telemetry matching `DeviceForegroundState` (`packageName`, plus optional `activity`, `appId`, `isKeyguardShowing`, `isSecureWindow`, and `imeShown`). On Android, single-call `adb_shell_info` also exposes `isKeyguardShowing`, `isSecureWindow`, and `imeShown`.
+  - `get_clipboard` (read-only, `writeAction: false`): reads the current device clipboard text (for example via scrcpy `DeviceMessage` on Android). Return `errorCode: "CAPABILITY_UNSUPPORTED"` when the active transport or OS version forbids clipboard reads.
 
 ## 6. Per-Device Skills Isolation
 

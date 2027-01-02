@@ -275,6 +275,9 @@ export function buildSkydiveCliArgs(
   if (req.url) args.push("--url", req.url);
   if (req.viewport) args.push("--viewport", req.viewport);
   if (req.targetPackage) args.push("--package", req.targetPackage);
+  if (req.involvedApps?.length) args.push("--involved-apps", req.involvedApps.join(","));
+  if (req.preOpenApp === true) args.push("--pre-open-app");
+  else if (req.preOpenApp === false) args.push("--no-pre-open-app");
   if (req.appMode) args.push("--app-mode", req.appMode);
   for (const name of req.completedSetupTools ?? []) args.push("--completed-setup-tool", name);
   for (const index of req.retryStageIndices ?? []) args.push("--retry-stage", String(index));

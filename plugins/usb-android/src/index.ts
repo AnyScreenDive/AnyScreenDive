@@ -446,6 +446,7 @@ export async function createPlugin(
         toolName,
         args: req.args,
         signal: options?.signal,
+        getClipboard: () => sessions.get(deviceId)?.getClipboard() ?? null,
       });
     },
 

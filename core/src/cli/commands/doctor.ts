@@ -5,11 +5,12 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { execa } from "execa";
 import { resolveRepoRoot } from "../../config/paths.ts";
-import { detectRuntimes } from "../../config/runtimes.ts";
+import { detectRuntimes, resolveAdbEnvCandidates } from "../../config/runtimes.ts";
 import { SettingsStore } from "../../config/settings.ts";
 import { stripUrlUserinfo } from "../../shared/utils.ts";
 import { resolveSkydiveDir, resolveSkydivePython } from "../../skydive/runner.ts";
 import { findChromeOrEdgeBinary } from "../chrome-app.ts";
+import { checkMissingSharedLibs } from "./browser.ts";
 import { CliExitError, EXIT_ERROR, emitResult, type CliContext } from "../cli-io.ts";
 
 interface DoctorCheck {
@@ -57,8 +58,7 @@ function detectLinuxChromeSandboxStatus(platform: NodeJS.Platform, env: NodeJS.P
 
 async function resolveAdbCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, detected: string | null): Promise<string[]> {
   const out = new Set<string>();
-  const explicit = env.ADB_PATH?.trim() || env.ANYSCREENDIVE_ADB_PATH?.trim();
-  if (explicit) out.add(explicit);
+  for (const explicit of resolveAdbEnvCandidates(env)) out.add(explicit);
   if (detected) out.add(detected);
   out.add("adb");
   const sdkRoots = [
@@ -182,6 +182,25 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
       ? { hint: "Run: anyscreendive browser install (or set ANYSCREENDIVE_BROWSER_BIN)" }
       : {}),
   });
+
+  if (ctx.platform === "linux") {
+    if (chromeBin) {
+      const missingLibs = await checkMissingSharedLibs(chromeBin);
+      checks.push({
+        id: "chrome-libs",
+        ok: missingLibs.length === 0,
+        detail: missingLibs.length === 0 ? "ok" : `missing: ${missingLibs.join(", ")}`,
+        ...(missingLibs.length > 0 ? { hint: "sudo npx playwright install-deps chromium" } : {}),
+      });
+    }
+    const zhFont = await probeBinary("fc-list", [":lang=zh"]);
+    checks.push({
+      id: "zh-fonts",
+      ok: Boolean(zhFont),
+      detail: zhFont ? "installed" : "not found (CJK text may render as boxes)",
+      ...(!zhFont ? { hint: "Install Chinese fonts (e.g. fonts-noto-cjk)" } : {}),
+    });
+  }
 
   let adbVer: string | null = null;
   let adbFound: string | null = null;

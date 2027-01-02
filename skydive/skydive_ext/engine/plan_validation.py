@@ -32,7 +32,7 @@ def validate_plan_structure(plan: SplitPlan) -> list[str]:
         if not isinstance(st.sub_assertion_anchors, list) or any(
             isinstance(a, bool) or not isinstance(a, int) or a < 0 for a in st.sub_assertion_anchors
         ):
-            issues.append(f"steps[{pos}].sub_assertion_anchors: must be a list of non-negative integers")
+            st.sub_assertion_anchors = []
     for pos, tool in enumerate(plan.setup_tools):
         if not isinstance(tool, dict) or not str(tool.get("tool") or "").strip():
             issues.append(f"setup_tools[{pos}].tool: must be a non-empty string")

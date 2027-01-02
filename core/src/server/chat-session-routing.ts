@@ -133,6 +133,7 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
     deviceId: DeviceId;
     sessionId: string;
     interactionMode: "interactive" | "non_interactive";
+    isNewSession?: boolean;
   }) => {
     const plugin = deps.pluginRegistry.getPlugin(opts.pluginId);
     if (!plugin) {
@@ -150,6 +151,8 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
     const controller = deps.sessionRegistry.getOrCreate({
       ...initialBinding,
       sessionId: opts.sessionId,
+      isNewSession: opts.isNewSession,
+      appCatalog: deps.extHooks?.appCatalog ?? [],
       cwd: deps.paths.dataRoot,
       sessionDir: deps.paths.piSessionsDir,
       mediaRoot: deps.paths.chatMediaDir,
@@ -362,7 +365,7 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
         );
       });
     }
-    await controller.hydrateProjection();
+    await controller.hydrateProjection({ isNewSession: opts.isNewSession });
     return controller;
   };
 

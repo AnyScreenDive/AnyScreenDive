@@ -28,7 +28,7 @@ AnyScreenDive treats every interactive screen target—USB Android phones, manag
 - `plugins/` — Official built-in OSP v1 plugins: `usb-android`, `chrome-cdp`, `vnc-remote-desktop`
 - `web/workbench/` — React 19 workbench with `MediaWorker` (`OffscreenCanvas` WebCodecs / JPEG / DirtyRect) and `en` / `zh-CN` UI
 - `skydive/` — Python >=3.12 engine (`upstream/` subtree + `skydive_ext/` + `cases/` + `tests/`)
-- `evals/` — Zero-build ESM evaluation harness (`evals/sdk/` + `websim-admin` / `appsim` suites, 2 suites × `curated`/`full` presets; see [docs/evaluation-architecture.md](docs/evaluation-architecture.md) and [docs/benchmarks.md](docs/benchmarks.md))
+- `evals/` — Zero-build ESM evaluation harness (`evals/sdk/` + `websim-admin` [`curated 25 / full 100`] & `appsim` [`curated 34 / full 106`]; see [docs/evaluation-architecture.md](docs/evaluation-architecture.md) and [docs/benchmarks.md](docs/benchmarks.md))
 - `skills/anyscreendive/SKILL.md` — CLI automation skill for external AI agents
 - `scripts/` — Static governance, leak checks, CLI-skill sync verification, and end-to-end harness
 
@@ -148,6 +148,46 @@ anyscreendive open --print-url
 ```
 
 In `local-ca` mode, `http://<host>:<port>` redirects (`302 /setup?from=root`) to a minimal dual-tab `/setup` guide (auto-jumping straight to `https://` without flashing once your browser trusts the cert, while opening `http://<host>:<port>/setup` directly always stays put). Install the root CA with one command (`curl -fsSL http://<host>:<port>/tls/trust.sh | bash` on macOS/Linux, `irm http://<host>:<port>/tls/trust.ps1 | iex` on Windows), or continue directly via the inline Chrome warning walkthrough (`?cert=bypass` shows a dismissible banner inside the Workbench, and **Settings → Access** keeps a permanent cert-trust row). First-run HTTPS visits prompt you to set a sign-in password (`>= 6` chars, persisted as salted `scrypt` in `<configDir>/remote-auth.json`; reset anytime with `anyscreendive auth reset-password`). `install.sh` supports `--version`, `--dir`, `--from-source`, `--branch`, `--repo-url`, `--install-browser`, `--no-browser`, `--remote`, and `--dev`. `open` automatically prints the bootstrap URL on headless Linux (`DISPLAY` and `WAYLAND_DISPLAY` unset). Browser discovery checks `ANYSCREENDIVE_BROWSER_BIN`, `CHROME_PATH`, system Chrome/Chromium (`/snap/bin/chromium`), Edge, and Playwright's Chromium cache. Android `scrcpy-server` auto-download supports `SCRCPY_SERVER_PATH` and `ANYSCREENDIVE_SCRCPY_MIRROR_URL`. See [docs/remote-https.md](docs/remote-https.md) for Cloudflare DNS-01, `systemd --user` setup, and SHA-256-verified CA trust details.
+
+## Multi-App Collaboration Architecture
+
+AnyScreenDive supports cross-application workflows across mobile and hybrid targets without hardcoding app-specific rules into the open-source core:
+
+- **Vendor-neutral `AppCatalog`**: `AppDescriptor` and `resolveAppDescriptor` (`packages/protocol/src/app-catalog.ts`) map `appId`, `aliases`, and platform-specific package names/URI schemes. Hosts inject catalogs via `CoreExtensionHooks.appCatalog` (defaults to `[]` in open source), while unknown names pass through verbatim.
+- **Objective `ForegroundAppAware` focus telemetry**: Targets expose live focus state via `get_foreground_app` and single-call `adb_shell_info` (including `isKeyguardShowing`, `isSecureWindow`, and `imeShown`), plus device clipboard reads via scrcpy `DeviceMessage` `get_clipboard` (returning `CAPABILITY_UNSUPPORTED` when unavailable).
+- **Anti-yank-back lifecycle guard**: Execution tracks the initial `entry_package` separately from dynamic runtime `foreground_package` and records `app_transitions`, preventing automatic relaunch logic from pulling an agent out of a legitimate cross-App target (such as OAuth or system verification hosts).
+- **4-level dynamic focus tool routing & prompt pruning**: Tool dispatch resolves in strict order: `explicit args.app/package > foreground_package > wildcard/RemoteHttpToolkit > entry_package`, and prompt assembly prunes tool instructions to `involved_apps` to stay concise across multi-App sessions.
+
+## Flagship Benchmark Quickstarts
+
+Run both independent open-source evaluation suites strictly through the public CLI and OSP v1 tools (zero LLM-as-a-judge for official task success). See [docs/benchmarks.md](docs/benchmarks.md) for prerequisites and full flags.
+
+### 1. Web: `WebSim` (`websim-admin`: `curated 25 / full 100`)
+
+```bash
+git clone https://github.com/AnyScreenDive/WebSim.git ~/.cache/anyscreendive-benchmarks/WebSim
+(cd ~/.cache/anyscreendive-benchmarks/WebSim && npm install && npm run build)
+node --no-warnings=ExperimentalWarning ~/.cache/anyscreendive-benchmarks/WebSim/server/index.mjs \
+  --port 7890 --db :memory: --eval-mode &
+
+node evals/run.mjs --suite websim-admin --preset curated \
+  --device chrome-cdp:<CHROME_DEVICE_ID> --check-env
+node evals/run.mjs --suite websim-admin --preset curated \
+  --device chrome-cdp:<CHROME_DEVICE_ID> --out-dir ./temp_data/eval-runs/websim-curated
+```
+
+### 2. Mobile: `OmniLife-AppSim v2.2` (`appsim`: `curated 34 / full 106`)
+
+Includes 6 deterministic cross-App collaboration tasks (`OL-MA-01`..`OL-MA-06`), companion `dev.omnilife.authsim` OAuth host, `106/106` 8-field tiered budgets, and `appTransitions` / `distinctAppsVisited` telemetry (plus cleaned upstream Top-4 AppSim breadth tasks).
+
+```bash
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:<ANDROID_SERIAL> --check-env
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:<ANDROID_SERIAL> --install-apks
+node evals/run.mjs --suite appsim --preset curated \
+  --device usb-android:<ANDROID_SERIAL> --out-dir ./temp_data/eval-runs/android-curated
+```
 
 ## Quick Checks
 

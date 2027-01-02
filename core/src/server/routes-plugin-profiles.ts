@@ -164,7 +164,7 @@ export function registerPluginProfileRoutes(app: Hono, deps: PluginProfileRoutes
   app.post("/api/v1/plugins/:pluginId/profiles/push", async (c) => {
     const pluginId = c.req.param("pluginId");
     const ticketHeader = c.req.header(PROFILE_PUSH_TICKET_HEADER)?.trim();
-    const ticket = deps.ticketStore.peek(ticketHeader, pluginId);
+    const ticket = deps.ticketStore.claim(ticketHeader, pluginId);
     if (!ticket || !ticketHeader) {
       return jsonError(c, 401, CORE_ERROR_CODES.INVALID_TICKET, "Profile push ticket is missing, invalid, or expired.");
     }

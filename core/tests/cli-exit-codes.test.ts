@@ -10,6 +10,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 import { readBundledCoreVersion, writeAppControl } from "../src/config/paths.ts";
+import { resolveAdbEnvCandidates } from "../src/config/runtimes.ts";
 import { EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE, runCli } from "../src/cli/index.ts";
 import { DaemonClient, isTransientTransportError } from "../src/cli/daemon-client.ts";
 
@@ -179,6 +180,11 @@ test("CLI returns exact exit codes 0, 1, 2, 3 with structured JSON", async () =>
 
   const badUsage = await invokeCli(["devices", "add", "--plugin", "BAD:ID", "--config-json", "{", "--json"]);
   assert.equal(badUsage.code, EXIT_USAGE);
+  assert.equal(JSON.parse(badUsage.stdout).ok, false);
+  const st = await invokeCli(["status", "--json"]);
+  assert.equal(st.code, EXIT_OK);
+  assert.equal(JSON.parse(st.stdout).ok, true);
+  assert.deepEqual(resolveAdbEnvCandidates({ ADB_PATH: "/1", ANYSCREENDIVE_ADB_PATH: "/2", ANDROID_ADB_BIN: "/3", ADB_BIN: "/4" }), ["/1", "/2", "/3", "/4"]);
 
   mode = "needs_input";
   const needs = await invokeCli(["task", "run", "--plugin", "demo-plug", "--device", "dev-1", "--prompt", "hi", "--json"]);

@@ -18,6 +18,7 @@ import {
   parseAdbDevices,
   parseWirelessHostPort,
   parseWirelessInstanceInput,
+  resolveAdbEnvCandidates,
 } from "../src/adb.ts";
 import { buildDeviceList, createPlugin } from "../src/index.ts";
 import {
@@ -32,9 +33,11 @@ import {
   truncateUtf8,
 } from "../src/scrcpy-stream.ts";
 import {
+  FOREGROUND_SNAPSHOT_MARKERS,
   executeAndroidTool,
   isAllowedOpenUrl,
   parseFocusedWindow,
+  parseForegroundAndImeSnapshot,
   parseInstalledPackages,
   parseResolvedActivity,
   validateApkPathInput,
@@ -450,6 +453,31 @@ esac
     assert.equal(info.data?.packageName, "com.example.multi");
     assert.equal(info.data?.activity, ".MainActivity");
     assert.equal(info.data?.focus, "com.example.multi/.MainActivity");
+    assert.equal(info.data?.isKeyguardShowing, false);
+    assert.equal(info.data?.isSecureWindow, false);
+    assert.equal(info.data?.imeShown, false);
+
+    const noClip = await executeAndroidTool({
+      adb,
+      serial: "DEV1",
+      toolkitId: "usb-android",
+      toolName: "get_clipboard",
+      args: {},
+    });
+    assert.equal(noClip.ok, false);
+    assert.equal(noClip.errorCode, "CLIPBOARD_UNAVAILABLE");
+    assert.ok(typeof noClip.hint === "string" && noClip.hint.length > 0);
+
+    const withClip = await executeAndroidTool({
+      adb,
+      serial: "DEV1",
+      toolkitId: "usb-android",
+      toolName: "get_clipboard",
+      args: {},
+      getClipboard: () => ({ text: "同步文本", updatedAtMs: 123, byteLength: 12, truncated: false, source: "device_sync" }),
+    });
+    assert.equal(withClip.ok, true);
+    assert.equal(withClip.data?.text, "同步文本");
 
     const thirdParty = await executeAndroidTool({
       adb,
@@ -499,4 +527,58 @@ esac
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("parseForegroundAndImeSnapshot handles normal, secure, keyguard, IME, and multi-display output", () => {
+  const { window: wMark, ime: iMark } = FOREGROUND_SNAPSHOT_MARKERS;
+  assert.deepEqual(
+    parseForegroundAndImeSnapshot(
+      [
+        wMark,
+        "  Window #0 Window{aa11 u0 com.example.bg/.Hidden}:",
+        "    mAttrs={(0,0) fl=FLAG_SECURE}",
+        "  Window #1 Window{bb22 u0 com.example.app/.Home}:",
+        "    mAttrs={(0,0) fl=LAYOUT_IN_SCREEN}",
+        "  mCurrentFocus=Window{bb22 u0 com.example.app/.Home}",
+        "  mFocusedApp=ActivityRecord{cc33 u0 com.example.app/.Home t4}",
+        iMark,
+        "  mInputShown=true",
+      ].join("\n"),
+    ),
+    {
+      packageName: "com.example.app",
+      activity: ".Home",
+      component: "com.example.app/.Home",
+      focusedWindow: "Window{bb22 u0 com.example.app/.Home}",
+      focusedApp: "ActivityRecord{cc33 u0 com.example.app/.Home t4}",
+      isKeyguardShowing: false,
+      isSecureWindow: false,
+      imeShown: true,
+    },
+  );
+  const secure = parseForegroundAndImeSnapshot(
+    `${wMark}\nWindow #0 Window{dd44 u0 com.example.secure/.Gate}:\n  mAttrs={(0,0) fl=81812100}\nmCurrentFocus=Window{dd44 u0 com.example.secure/.Gate}\nisStatusBarKeyguard=true\n${iMark}\nmInputShown=false\n`,
+  );
+  assert.equal(secure.isSecureWindow, true);
+  assert.equal(secure.isKeyguardShowing, true);
+  assert.equal(secure.imeShown, false);
+
+  const keyguardDelegate = parseForegroundAndImeSnapshot(
+    `${wMark}\nKeyguardServiceDelegate\n  showing=true\nmCurrentFocus=null\nmFocusedApp=null\nmCurrentFocus=Window{ee55 u0 com.example.d2/.Main}\n${iMark}\n`,
+  );
+  assert.equal(keyguardDelegate.isKeyguardShowing, true);
+  assert.equal(keyguardDelegate.packageName, "com.example.d2");
+  assert.equal(keyguardDelegate.activity, ".Main");
+});
+
+test("resolveAdbEnvCandidates respects unified fallback priority", () => {
+  assert.deepEqual(
+    resolveAdbEnvCandidates({
+      ADB_PATH: "  ",
+      ANYSCREENDIVE_ADB_PATH: "/opt/asd/adb",
+      ANDROID_ADB_BIN: "/opt/android/adb",
+      ADB_BIN: "/usr/bin/adb",
+    }),
+    ["/opt/asd/adb", "/opt/android/adb", "/usr/bin/adb"],
+  );
 });
