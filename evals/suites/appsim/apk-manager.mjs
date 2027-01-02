@@ -30,6 +30,56 @@ export function expandHome(rawPath) {
   return path.resolve(text);
 }
 export const resolveCacheDir = (cacheDir) => expandHome(cacheDir || APPSIM_DEFAULT_APK_CACHE);
+
+/**
+ * Resolves local APK overrides from env (`ASD_APPSIM_LOCAL_APK_<SLUG_UPPER>`)
+ * and explicit CLI/options entries (`slug=path` strings, arrays, or slug->path map).
+ */
+export function parseLocalApkOverrides(input, env = process.env) {
+  const overrides = {};
+  if (env && typeof env === "object") {
+    for (const slug of Object.keys(APPSIM_APPS)) {
+      const envKey = `ASD_APPSIM_LOCAL_APK_${slug.toUpperCase()}`;
+      const raw = String(env[envKey] ?? "").trim();
+      if (raw) overrides[slug] = expandHome(raw);
+    }
+  }
+  const addPair = (rawSlug, rawPath) => {
+    const slug = normalizeAppSlug(rawSlug);
+    const trimmed = String(rawPath ?? "").trim();
+    if (!slug || !APPSIM_APPS[slug]) throw new Error(`Unknown app slug in --local-apk: '${rawSlug}'`);
+    if (!trimmed) throw new Error(`Missing APK path in --local-apk for '${rawSlug}'`);
+    overrides[slug] = expandHome(trimmed);
+  };
+  const addSpec = (spec) => {
+    for (const token of String(spec ?? "").split(",")) {
+      const trimmed = token.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0 || eq === trimmed.length - 1) {
+        throw new Error(`Invalid --local-apk '${trimmed}'; expected <slug>=<path>`);
+      }
+      addPair(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+    }
+  };
+  if (typeof input === "string") {
+    addSpec(input);
+  } else if (Array.isArray(input)) {
+    for (const item of input) addSpec(item);
+  } else if (input && typeof input === "object") {
+    for (const [k, v] of Object.entries(input)) {
+      if (v !== undefined && v !== null && String(v).trim()) addPair(k, v);
+    }
+  }
+  return overrides;
+}
+
+export function resolveLocalApkPath(meta, { localApks, env = process.env } = {}) {
+  const slug = typeof meta === "string" ? normalizeAppSlug(meta) : meta?.slug;
+  if (!slug) return null;
+  const overrides = parseLocalApkOverrides(localApks, env);
+  return overrides[slug] ?? null;
+}
 export function resolveAppMeta(app) {
   if (app && typeof app === "object" && app.packageName) return app;
   const slug = normalizeAppSlug(typeof app === "object" ? app?.slug || app?.app : app);
@@ -369,10 +419,11 @@ export async function installApk({ deviceId, apkPath, packageName, callDeviceToo
     ...(debug.debuggable ? {} : { error: "installed APK is not debuggable" }),
   };
 }
-export async function ensureApksInstalled({ deviceId, apps, cacheDir, callDeviceTool, force = false, signal, adbBin, env = process.env } = {}) {
+export async function ensureApksInstalled({ deviceId, apps, cacheDir, callDeviceTool, force = false, signal, adbBin, env = process.env, localApks } = {}) {
   if (!deviceId) throw new Error("ensureApksInstalled requires deviceId");
   const appList = resolveAppList(apps);
   const dir = resolveCacheDir(cacheDir);
+  const localOverrides = parseLocalApkOverrides(localApks, env);
   let installedPackages;
   try {
     installedPackages = await listInstalledPackages(deviceId, { adbBin, env, signal });
@@ -392,19 +443,33 @@ export async function ensureApksInstalled({ deviceId, apps, cacheDir, callDevice
   const skippedSlugs = [];
   const failed = [];
   for (const app of appList) {
-    if (installedPackages.has(app.packageName) && !force) {
+    const localPath = localOverrides[app.slug] ?? null;
+    if (installedPackages.has(app.packageName) && !force && !localPath) {
       skippedSlugs.push(app.slug);
       results.push({ app: app.slug, packageName: app.packageName, status: "skipped", reason: "already installed" });
       continue;
     }
     let cached;
-    try {
-      cached = await ensureCachedApk(app, { cacheDir: dir, signal, env });
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      failed.push({ app: app.slug, packageName: app.packageName, error });
-      results.push({ app: app.slug, packageName: app.packageName, status: "failed", error });
-      continue;
+    if (localPath) {
+      try {
+        const st = await stat(localPath);
+        if (!st.isFile() || st.size <= 0) throw new Error(`Local APK is not a non-empty file: ${localPath}`);
+        cached = { path: localPath, cached: true, size: st.size, source: "local" };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        failed.push({ app: app.slug, packageName: app.packageName, error });
+        results.push({ app: app.slug, packageName: app.packageName, status: "failed", source: "local", error });
+        continue;
+      }
+    } else {
+      try {
+        cached = await ensureCachedApk(app, { cacheDir: dir, signal, env });
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        failed.push({ app: app.slug, packageName: app.packageName, error });
+        results.push({ app: app.slug, packageName: app.packageName, status: "failed", error });
+        continue;
+      }
     }
     const install = await installApk({ deviceId, apkPath: cached.path, packageName: app.packageName, callDeviceTool, signal, adbBin, env });
     const entry = {
@@ -412,6 +477,7 @@ export async function ensureApksInstalled({ deviceId, apps, cacheDir, callDevice
       packageName: app.packageName,
       apkPath: cached.path,
       cached: cached.cached,
+      source: cached.source ?? "release",
       method: install.method,
     };
     if (install.ok) {

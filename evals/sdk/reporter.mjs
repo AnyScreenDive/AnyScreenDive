@@ -180,12 +180,24 @@ function buildSummary(aggregate, records, meta) {
   }
 
   lines.push("## Five-Dimensional Radar (0-100 each)", "");
-  lines.push(`- **Composite**: ${health.averageScore ?? 0}/100 · Grade **${health.grade ?? "C"}**`, "");
+  lines.push(`- **Composite**: ${radar.composite ?? health.averageScore ?? 0}/100 · Grade **${health.grade ?? "C"}**`, "");
   lines.push("| Dimension | Average (0-100) | Weight | Single-Dim Red-Line Cap |", "| :--- | ---: | ---: | :--- |");
   for (const [key, label, weight, capNote] of RADAR_ROWS) {
     lines.push(`| ${label} | ${radar[key] ?? 0} | ${weight}% | ${capNote} |`);
   }
   lines.push("");
+
+  const qaMatrix = asRecord(aggregate.qaConfusionMatrix);
+  if (qaMatrix) {
+    const outcomes = ["pass", "fail", "inconclusive"];
+    lines.push("## QA Three-State Confusion Matrix", "");
+    lines.push("| Expected \\ Observed | pass | fail | inconclusive |", "| :--- | ---: | ---: | ---: |");
+    for (const exp of outcomes) {
+      const row = asRecord(qaMatrix[exp]) ?? {};
+      lines.push(`| ${exp} | ${row.pass ?? 0} | ${row.fail ?? 0} | ${row.inconclusive ?? 0} |`);
+    }
+    lines.push("");
+  }
 
   lines.push("## Token & Cache Bill", "");
   lines.push("| Metric | Value |", "| :--- | ---: |");

@@ -23,7 +23,23 @@ export const APPSIM_APP_ORDER = [
   "tencentmeeting",
 ];
 
-function defineApp(slug, displayName, chineseName, upstreamApp, appEnum, packageName, minSdk, repo, releaseTag, commit, apkFileName, sizeMb, sha256) {
+function defineApp(
+  slug,
+  displayName,
+  chineseName,
+  upstreamApp,
+  appEnum,
+  packageName,
+  minSdk,
+  repo,
+  releaseTag,
+  commit,
+  apkFileName,
+  sizeMb,
+  sha256,
+  mainActivity = ".MainActivity",
+) {
+  const fullRepo = repo.includes("/") ? repo : `Acrab-Agentic-Labs/${repo}`;
   return {
     slug,
     displayName,
@@ -31,19 +47,35 @@ function defineApp(slug, displayName, chineseName, upstreamApp, appEnum, package
     upstreamApp,
     appEnum,
     packageName,
-    mainActivity: ".MainActivity",
+    mainActivity,
     minSdk,
-    repo: `Acrab-Agentic-Labs/${repo}`,
+    repo: fullRepo,
     releaseTag,
     commit,
     apkFileName,
     sizeMb,
     sha256,
-    downloadUrl: `https://github.com/Acrab-Agentic-Labs/${repo}/releases/download/${releaseTag}/${apkFileName}`,
+    downloadUrl: `https://github.com/${fullRepo}/releases/download/${releaseTag}/${apkFileName}`,
   };
 }
 
 export const APPSIM_APPS = {
+  omnilife: defineApp(
+    "omnilife",
+    "OmniLife",
+    "万象生活",
+    "OmniLife",
+    "OMNILIFE",
+    "dev.omnilife.app",
+    26,
+    "AnyScreenDive/OmniLife-AppSim",
+    "v2.0.0",
+    "3203e1077484cb4d85325b7f289e2d5d01585f39",
+    "omnilife-debug.apk",
+    11.7,
+    "e1724ded5bb16b257e105e2b758544199f6f3e597d728e9aa18314d1462faf3a",
+    "dev.omnilife.android.MainActivity",
+  ),
   wechat: defineApp("wechat", "WeChat", "微信", "Wechat", "WECHAT", "com.example.fakewechat", 33, "AppSim-Wechat-V2", "v1.0.2", "a5018e355d64843d8ae9fe78b4817091bd5d94bc", "wechat-v1.0.2.apk", 115.8, "0b8dfbc887003da5b9f820ee44c0f4b0364db3002e2f537a8ba32f94e51cc3fe"),
   ctrip: defineApp("ctrip", "Ctrip", "携程", "ctrip_sim", "CTRIP", "com.example.ctrip_sim", 24, "AppSim-Ctrip", "v1.0.1", "a6e50fbd80cedf82a8feb8ff4abeddd9d8157a57", "Ctrip-v1.0.1.apk", 21.8, "27a91b21a1c5f9d06ecf18b3e55c3c50d40f5346433512e272d1140f7bf448f4"),
   jd: defineApp("jd", "JD", "京东", "MyJD", "MYJD", "com.example.jd_sim", 33, "AppSim-JD", "V1.0.0", "23a9606879a8711a560ff8fa9d2282c8d3b3f310", "JD-v1.0.0.apk", 95.7, "51e4d40c7e896112e0bf0cebb45bd2155eb7fc3b12d4b87a7c523ddc106fe39c"),
@@ -57,6 +89,8 @@ export const APPSIM_APPS = {
 
 /** GitHub repo directory + enum name lookup used by verify_bridge.py. */
 export const APPSIM_APP_ALIASES = {
+  omnilife: "omnilife",
+  万象生活: "omnilife",
   wechat: "wechat",
   weixin: "wechat",
   ctrip: "ctrip",
@@ -80,29 +114,24 @@ export function normalizeAppSlug(raw) {
 }
 
 export const PRESET_APPS = {
-  curated: ["wechat", "ctrip", "jd", "eleme"],
-  full: [...APPSIM_APP_ORDER],
+  curated: ["omnilife", "jd", "wechat", "eleme", "tencentmeeting"],
+  full: ["omnilife", "jd", "wechat", "eleme", "tencentmeeting"],
   "upstream-557": [...APPSIM_APP_ORDER],
 };
 
 /**
- * Source-audited 100-task clean full preset (1-based upstream task indexes).
- * 46 state + 54 answer/hybrid tasks; all A-class evaluator defects removed.
+ * Audited Top-4 upstream task pool (40 tasks) paired with 60 OmniLife tasks in `full` (100 total).
+ * Breakdown: JD 14 + WeChat 9 + EleMe 10 + TencentMeeting 7 = 40.
  */
-export const FULL_CLEAN_100_MAP = {
-  // WeChat #6 removed (A-class eval_6.py hardcodes nonexistent user_9_10/user_9_11);
-  // #11 added to keep 100 clean tasks. Upstream #2 prompt says "工作群" while APK group_2
-  // is "工作讨论组": retained in full for upstream parity, curated uses clean #11 instead.
-  wechat: [2, 3, 4, 5, 7, 8, 9, 10, 11, 16],
-  ctrip: [1, 7, 8, 10, 13, 16, 17, 19, 22, 23, 24, 26, 27, 30],
+export const UPSTREAM_CLEAN_40_MAP = {
   jd: [4, 9, 10, 11, 12, 13, 14, 15, 18, 21, 22, 24, 25, 33],
-  eleme: [1, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 18, 20, 31],
-  rednote: [1, 4, 5, 6, 8, 10, 13, 16, 24],
-  bilibili: [1, 3, 5, 7, 8, 11, 14, 18, 20, 26],
-  gaode: [1, 2, 3, 4, 5, 11, 12, 14, 21, 22],
-  music: [5, 6, 8, 13, 16, 18, 20, 33, 36, 37],
-  tencentmeeting: [3, 4, 5, 8, 11, 18, 19, 20, 21],
+  wechat: [3, 4, 5, 7, 8, 9, 10, 11, 16],
+  eleme: [1, 6, 7, 9, 11, 12, 13, 15, 20, 31],
+  tencentmeeting: [3, 8, 11, 18, 19, 20, 21],
 };
+
+/** Upstream portion of the v2 `full` 100-task preset (paired with 60 OmniLife tasks). */
+export const FULL_CLEAN_100_MAP = UPSTREAM_CLEAN_40_MAP;
 
 /** Exact upstream instructions/types/steps for the 100 clean tasks. */
 export const FULL_TASK_CATALOG = {
@@ -147,7 +176,7 @@ export const FULL_TASK_CATALOG = {
     {"taskIndex": 21, "evaluationType": "answer", "humanSteps": 9, "numeric": ["count", "threshold_filter"], "instruction": "在Apple官方旗舰店筛选出价格在6000.0至8000.0的手机类别商品有多少个，给出一个阿拉伯数字即可。"},
     {"taskIndex": 22, "evaluationType": "answer", "humanSteps": 5, "numeric": ["count"], "instruction": "查看评价iPhone15电池续航强的评论有多少,给出一个阿拉伯数字即可。"},
     {"taskIndex": 24, "evaluationType": "answer", "humanSteps": 6, "numeric": ["count"], "instruction": "查看我的订单中，待使用的电子产品共有多少件，给出一个阿拉伯数字即可。"},
-    {"taskIndex": 25, "evaluationType": "answer", "humanSteps": 7, "numeric": ["calculate"], "instruction": "统计首页前10个商品中不是手机商品的平均评分,保留2位小数。"},
+    {"taskIndex": 25, "evaluationType": "answer", "humanSteps": 7, "numeric": ["calculate"], "instruction": "先取首页前10个商品，再排除手机类商品统计平均评分，保留2位小数。"},
     {"taskIndex": 33, "evaluationType": "answer", "humanSteps": 8, "numeric": ["compare_select"], "instruction": "比较Apple官方旗舰店和华为官方旗舰店的粉丝数，直接告诉我粉丝量更高的店铺名。"},
   ],
   eleme: [
@@ -219,7 +248,7 @@ export const FULL_TASK_CATALOG = {
     {"taskIndex": 5, "evaluationType": "answer", "humanSteps": 1, "numeric": ["count"], "instruction": "数一下会议列表中的会议数目"},
     {"taskIndex": 8, "evaluationType": "answer", "humanSteps": 15, "numeric": ["count"], "instruction": "数一下周姓的人数"},
     {"taskIndex": 11, "evaluationType": "state", "humanSteps": 3, "numeric": [], "instruction": "在技术讨论会议（会议号Meeting_3d7e91）中关闭所有人的麦克风"},
-    {"taskIndex": 18, "evaluationType": "answer", "humanSteps": 39, "numeric": ["calculate"], "instruction": "帮我计算一下，所有已结束会议的平均时长是多少分钟？"},
+    {"taskIndex": 18, "evaluationType": "answer", "humanSteps": 39, "numeric": ["calculate"], "instruction": "帮我计算一下，所有已结束会议的平均时长是多少分钟（忽略超过24小时的异常记录）？"},
     {"taskIndex": 19, "evaluationType": "answer", "humanSteps": 4, "numeric": ["compare_select"], "instruction": "帮我看看，技术讨论会议中，谁发送的消息最多？"},
     {"taskIndex": 20, "evaluationType": "state", "humanSteps": 9, "numeric": [], "instruction": "设置我的个人会议室，设置会议密码为\"648723\"，启用等候室，将成员入会时静音设置为\"始终关闭\""},
     {"taskIndex": 21, "evaluationType": "state", "humanSteps": 20, "numeric": [], "instruction": "进入个人会议室，邀请所有周姓好友参加"},
@@ -234,18 +263,12 @@ function official(app, taskIndex, summary, expected, hasWriteAction = false) {
 }
 
 export const CURATED_OFFICIAL_TASKS = [
-  official("wechat", 11, "Who completed the financial report in 工作讨论组 = 孙睿", "extracted_answer.person_name == 孙睿"),
-  official("wechat", 4, "WeChat friend count = 101", "friend_count == 101"),
-  official("wechat", 10, "Latest friend moment like count = 14", "like_count == 14"),
-  official("ctrip", 1, "Open hotel booking page", "click event icon=酒店 page=酒店预订页面"),
-  official("ctrip", 8, "Hotel search Oct 20 -> Oct 21", "hotel_search checkIn=2025-10-20 checkOut=2025-10-21 list_shown=true"),
-  official("ctrip", 23, "Cheapest Shanghai hotel = 180", "min_price == 180"),
-  official("jd", 4, "Cart electronics total = 21395", "total_price == 21395"),
   official("jd", 15, "Add 6 iPhones (3 variants) to cart", "cart_items contain 1/2/3 quantities by color+storage", true),
   official("jd", 21, "Filter Apple phones 6000-8000 count", "product_count equals dynamic count from apple_shop_data.json"),
-  official("eleme", 5, "Latest order status = 待接单", "orders page tab=全部 + extracted order_status contains 待接单"),
+  official("wechat", 11, "Who completed the financial report in 工作讨论组 = 孙睿", "extracted_answer.person_name == 孙睿"),
+  official("wechat", 16, "Send cat/dog compliments to two Moments authors (non-tail adapter)", "messages to user_1 and user_3 present in privateChatMessages", true),
   official("eleme", 12, "KFC套餐 order with first coupon", "complete_order at checkout with coupon+payment success", true),
-  official("eleme", 31, "October takeout order count = 6", "count == 6"),
+  official("tencentmeeting", 21, "Invite all Zhou-surnamed contacts to personal meeting room", "all Zhou contacts invited in meeting participants", true),
 ];
 
 /**
@@ -444,6 +467,18 @@ export const EXCLUDED_BLACKLIST_A = [
   { app: "bilibili", taskIndex: 28, reason: "relies on uncleaned logcat" },
   { app: "bilibili", taskIndex: 29, reason: "relies on logcat" },
   { app: "eleme", taskIndex: 26, reason: "prompt asks time window but evaluator only checks ratio=0.75; under-constrained" },
+  { app: "tencentmeeting", taskIndex: 5, reason: "UI meeting count drifts from hardcoded JSON expectation" },
+  { app: "music", taskIndex: 33, reason: "UI liked-songs count drifts from evaluator expectation" },
+  { app: "music", taskIndex: 36, reason: "UI follower count drifts from hardcoded evaluator value" },
+  { app: "eleme", taskIndex: 16, reason: "merchant chat target state diverges from delivered order UI" },
+  { app: "ctrip", taskIndex: 1, reason: "1-step trivial click coupled to brittle trailing event check" },
+  { app: "ctrip", taskIndex: 27, reason: "flight booking verifier couples to stale date/event sequence" },
+  { app: "ctrip", taskIndex: 30, reason: "train booking time-window filter drifts from APK schedule data" },
+  { app: "gaode", taskIndex: 4, reason: "nearest hotel depends on hardcoded GPS coordinate drift" },
+  { app: "gaode", taskIndex: 11, reason: "walking duration to nearest hotel depends on hardcoded GPS drift" },
+  { app: "gaode", taskIndex: 21, reason: "nearest 4-star hotel depends on hardcoded GPS drift" },
+  { app: "rednote", taskIndex: 24, reason: "DM message count drifts between rendered UI and JSON asset" },
+  { app: "wechat", taskIndex: 2, reason: "prompt asks 工作群 while APK group_2 is named 工作讨论组" },
 ];
 
 export const BLACKLIST_A_INDEX = new Set(
@@ -453,10 +488,11 @@ export const BLACKLIST_A_INDEX = new Set(
 export const PRESETS = {
   curated: {
     description:
-      "18 tasks: 12 deterministic official tasks across 4 core APKs (WeChat/Ctrip/JD/EleMe) + 6 E2E mechanics cases",
+      "24 tasks: 18 OmniLife flagship tasks (7 execution + 4 visual-QA + 3 resilience + 4 reconciliation/safety) + 6 audited upstream AppSim tasks",
   },
   full: {
-    description: "100 audited clean official tasks across all 9 domestic AppSim APKs (blacklist-cleaned)",
+    description:
+      "100 tasks: 60 OmniLife flagship tasks + 40 audited upstream AppSim Top-4 tasks (JD 14 + WeChat 9 + EleMe 10 + TencentMeeting 7)",
   },
   "upstream-557": {
     description:
