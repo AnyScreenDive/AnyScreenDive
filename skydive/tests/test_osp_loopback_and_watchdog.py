@@ -523,7 +523,7 @@ def test_osp_device_foreground_send_input_and_tool_loopback() -> None:
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             calls.append(("GET", path))
             if path.endswith("/tools"):
@@ -536,7 +536,7 @@ def test_osp_device_foreground_send_input_and_tool_loopback() -> None:
                 return
             self._send(404, {"ok": False})
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or "0")
             if length > 0:
                 self.rfile.read(length)

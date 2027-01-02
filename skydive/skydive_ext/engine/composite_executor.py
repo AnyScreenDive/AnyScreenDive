@@ -233,9 +233,12 @@ class CompositeMobileExecutor:
                 ):
                     if (cand_app or cand_pkg) and (hit := self.registry.resolve(app_id=cand_app, package_name=cand_pkg)) is not None:
                         return hit
-            elif hasattr(self.registry, "for_package") and (pkg := exp_pkg or fg_pkg or entry_pkg):
-                if (hit := self.registry.for_package(pkg)) is not None:
-                    return hit
+            elif (
+                hasattr(self.registry, "for_package")
+                and (pkg := exp_pkg or fg_pkg or entry_pkg)
+                and (hit := self.registry.for_package(pkg)) is not None
+            ):
+                return hit
         return self.toolkit
 
     async def _call_builtin_alert_tool(self, name: str, args: dict[str, Any]) -> ToolResult:

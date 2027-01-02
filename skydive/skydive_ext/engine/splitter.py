@@ -337,10 +337,9 @@ def _parse_raw_sub_assertions(raw_items: Any, raw_anchors: Any = None, *, step_i
     if not isinstance(raw_items, list):
         raise ValueError(f"steps[{step_idx}].sub_assertions must be a list (got {type(raw_items).__name__}: {raw_items!r})")
     exp_anc: list[int] = []
-    if isinstance(raw_anchors, list):
-        if all(not isinstance(a, bool) and isinstance(a, int) for a in raw_anchors):
-            exp_anc = [max(0, a) for a in raw_anchors]
-        # Non-integer optional anchor entries are discarded non-fatally to avoid regenerating valid plans.
+    # Non-integer optional anchor entries are discarded non-fatally to avoid regenerating valid plans.
+    if isinstance(raw_anchors, list) and all(not isinstance(a, bool) and isinstance(a, int) for a in raw_anchors):
+        exp_anc = [max(0, a) for a in raw_anchors]
     texts, anchors = [], []
     for i, item in enumerate(raw_items):
         if isinstance(item, dict):

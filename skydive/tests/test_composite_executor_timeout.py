@@ -200,7 +200,7 @@ def test_tool_result_hint_and_declarative_capability_plugin() -> None:
         def log_message(self, _fmt: str, *_args: Any) -> None:
             return None
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             if self.path.endswith("/timeout_op"):
                 status, payload = 504, {
                     "ok": False, "errorCode": "TOOL_TIMEOUT", "outcomeUnknown": True,
