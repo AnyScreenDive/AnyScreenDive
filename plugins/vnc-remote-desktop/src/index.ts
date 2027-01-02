@@ -19,6 +19,7 @@ import {
   type GenerationId,
   type InstanceConfig,
   isSafeSecretEnvName,
+  normalizeScreenshotOptions,
   OSP_FEATURES,
   OSP_VERSION,
   type OspCallOptions,
@@ -28,6 +29,7 @@ import {
   type OspStreamSession,
   type OspStreamSink,
   parseDeviceId,
+  type ScreenshotOptions,
   toIsoTimestampUtc,
   type ToolCallRequest,
   type ToolCallResponse,
@@ -299,12 +301,13 @@ export function createVncPlugin(pluginOptions: VncPluginOptions = {}): CreateInP
       await persistInstances();
     },
 
-    async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
+    async screenshot(deviceId: DeviceId, options?: ScreenshotOptions): Promise<DeviceScreenshotResponse> {
       const session = getSession(deviceId);
+      const norm = normalizeScreenshotOptions(options);
       try {
         await session.ensureConnected(options?.signal);
         await session.waitForFirstFrame(READY_WAIT_TIMEOUT_MS, options?.signal);
-        const shot = await session.stream.captureScreenshot(82, options?.signal);
+        const shot = await session.stream.captureScreenshot(norm.quality ?? 82, options?.signal, norm.maxEdge);
         return {
           ok: true,
           mimeType: "image/jpeg",

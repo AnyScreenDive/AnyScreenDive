@@ -20,6 +20,7 @@ import sharp from "sharp";
 import { fileURLToPath } from "node:url";
 import { DirtyRectStream } from "../src/dirty-rect-stream.ts";
 import { createVncPlugin } from "../src/index.ts";
+import { RfbClient } from "../src/rfb-client.ts";
 import { RFB_ENCODINGS, vncAuthResponse } from "../src/rfb-codec.ts";
 
 const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
@@ -101,6 +102,7 @@ async function startMockRfbServer(
   let width = opts?.initialWidth ?? 64;
   let height = opts?.initialHeight ?? 48;
   let sentInitial = false;
+  let fburCount = 0;
   let supportsExtDesktop = false;
   const emitExt = opts?.emitExtendedDesktopSize ?? false;
 
@@ -196,6 +198,7 @@ async function startMockRfbServer(
             buf = buf.subarray(4 + count * 4);
           } else if (msgType === 3) {
             if (buf.length < 10) return;
+            fburCount += 1;
             const incremental = buf[1] === 1;
             buf = buf.subarray(10);
             if (!incremental || !sentInitial) {
@@ -253,6 +256,9 @@ async function startMockRfbServer(
 
   return {
     port,
+    get fburCount() {
+      return fburCount;
+    },
     receivedPointers,
     receivedKeys,
     receivedKeyTimes,
@@ -557,6 +563,9 @@ describe("vnc-remote-desktop loopback integration", () => {
     const shot1080 = await plugin.screenshot(device.id);
     assert.equal(shot1080.width, 1920);
     assert.equal(shot1080.height, 1080);
+    const shotScaled = await plugin.screenshot(device.id, { maxEdge: 960, quality: 70 });
+    assert.deepEqual([shotScaled.width, shotScaled.height], [960, 540]);
+    assert(shotScaled.dataBase64.length < shot1080.dataBase64.length, "expected downscaled JPEG to be smaller");
 
     // Explicit OSP resize event transitions 1920x1080 -> 2560x1440 with isClientResize=true (ignoring reason=0 old-size echo)
     const countBefore = sessions.length;
@@ -758,14 +767,49 @@ describe("vnc-remote-desktop loopback integration", () => {
       viaSharp.emitSession(16, 16, false);
       await viaSharp.pushUpdate({
         isRefresh: true,
-        rects: [{ kind: "fill", x: 0, y: 0, w: 16, h: 16, r: 200, g: 40, b: 40 }],
+        rects: [
+          { kind: "fill", x: 0, y: 0, w: 16, h: 4, r: 220, g: 20, b: 20 },
+          { kind: "fill", x: 0, y: 4, w: 16, h: 4, r: 20, g: 220, b: 20 },
+          { kind: "fill", x: 0, y: 8, w: 16, h: 8, r: 20, g: 20, b: 220 },
+        ],
       });
-      const sharpShot = await viaSharp.captureScreenshot(80);
+      // Overlapping downward copy-rect (y=0..8 -> y=4..12) must preserve red@y=4..7 and green@y=8..11
+      await viaSharp.pushUpdate({
+        isRefresh: false,
+        rects: [{ kind: "copy-rect", x: 0, y: 4, w: 16, h: 8, srcX: 0, srcY: 0 }],
+      });
+      const sharpShot = await viaSharp.captureScreenshot(95);
       assert.equal(viaSharp.hasActiveWorker, false);
       assert.equal(sharpShot.width, 16);
       const sharpRaw = await sharp(Buffer.from(sharpShot.data)).raw().toBuffer({ resolveWithObject: true });
-      const px = (8 * sharpRaw.info.width + 8) * sharpRaw.info.channels;
-      assert(sharpRaw.data[px]! > 150 && sharpRaw.data[px + 1]! < 90, "expected red in-process sharpImpl frame");
+      const row6 = (6 * sharpRaw.info.width + 8) * sharpRaw.info.channels;
+      const row10 = (10 * sharpRaw.info.width + 8) * sharpRaw.info.channels;
+      assert(sharpRaw.data[row6]! > 150 && sharpRaw.data[row6 + 1]! < 90, "expected downward copy-rect red band");
+      assert(sharpRaw.data[row10 + 1]! > 150 && sharpRaw.data[row10]! < 90, "expected downward copy-rect green band");
+
+      // RfbClient FBUR backpressure: waits for async onUpdate before sending next FBUR.
+      const bpMock = await startMockRfbServer("bpPw", await makeJpeg(16, 16, 40, 80, 120));
+      let releaseUpdate: (() => void) | null = null;
+      const bpClient = new RfbClient({
+        host: "127.0.0.1",
+        port: bpMock.port,
+        password: "bpPw",
+        logger: silentLogger,
+        onUpdate: () => new Promise<void>((r) => { releaseUpdate = r; }),
+        onResize: () => {},
+        onClose: () => {},
+      });
+      try {
+        await bpClient.connect();
+        await waitFor(() => releaseUpdate !== null, "first FBU received");
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(bpMock.fburCount, 1);
+        releaseUpdate!();
+        await waitFor(() => bpMock.fburCount >= 2, "next FBUR after onUpdate resolves");
+      } finally {
+        await bpClient.dispose();
+        await bpMock.close();
+      }
 
       const pluginFactory = createVncPlugin({ workerPath: builtWorkerPath, sharpImpl: sharp });
       assert.equal(typeof pluginFactory, "function");

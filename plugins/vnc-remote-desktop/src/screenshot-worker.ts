@@ -19,6 +19,20 @@ const port = maybePort;
 const queue = new PQueue({ concurrency: 1 });
 const compositor = createScreenshotCompositor(sharp);
 
+function toTransferableUint8Array(buf: Uint8Array): { view: Uint8Array; transfer: ArrayBuffer } {
+  if (
+    !Buffer.isBuffer(buf) &&
+    buf.buffer instanceof ArrayBuffer &&
+    buf.byteOffset === 0 &&
+    buf.byteLength === buf.buffer.byteLength
+  ) {
+    return { view: buf, transfer: buf.buffer };
+  }
+  const owned = new Uint8Array(buf.byteLength);
+  owned.set(buf);
+  return { view: owned, transfer: owned.buffer };
+}
+
 async function handleMessage(msg: WorkerRequest): Promise<void> {
   if (msg.type === "resize") {
     compositor.resize(msg.width, msg.height);
@@ -33,12 +47,16 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
   if (msg.type === "encode-png") {
     try {
       const data = await compositor.encodePng(msg.width, msg.height, msg.payload);
-      port.postMessage({
-        type: "encoded-png",
-        requestId: msg.requestId,
-        ok: true,
-        data,
-      } satisfies WorkerResponse);
+      const { view, transfer } = toTransferableUint8Array(data);
+      port.postMessage(
+        {
+          type: "encoded-png",
+          requestId: msg.requestId,
+          ok: true,
+          data: view,
+        } satisfies WorkerResponse,
+        [transfer],
+      );
     } catch (err) {
       port.postMessage({
         type: "error",
@@ -51,15 +69,19 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
 
   if (msg.type === "screenshot") {
     try {
-      const shot = await compositor.screenshot(msg.quality ?? 82);
-      port.postMessage({
-        type: "screenshot",
-        requestId: msg.requestId,
-        ok: true,
-        width: shot.width,
-        height: shot.height,
-        data: shot.data,
-      } satisfies WorkerResponse);
+      const shot = await compositor.screenshot(msg.quality ?? 82, msg.maxEdge);
+      const { view, transfer } = toTransferableUint8Array(shot.data);
+      port.postMessage(
+        {
+          type: "screenshot",
+          requestId: msg.requestId,
+          ok: true,
+          width: shot.width,
+          height: shot.height,
+          data: view,
+        } satisfies WorkerResponse,
+        [transfer],
+      );
     } catch (err) {
       port.postMessage({
         type: "error",

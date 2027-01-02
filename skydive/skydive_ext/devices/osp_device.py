@@ -69,6 +69,7 @@ from skydive_ext.devices.osp_wire import (
     decode_dirty_rect_payload,
     decode_osp_frame,
     encode_osp_frame,
+    peek_dirty_rect_flags,
 )
 from skydive_ext.devices.protocol import (
     ControlResult,
@@ -83,39 +84,19 @@ from skydive_ext.engine.credentials import is_loopback_url, resolve_http_proxy, 
 _log = logging.getLogger(__name__)
 OSP_LEASE_TTL_SECONDS = 120
 OSP_SCREENSHOT_TIMEOUT_S = 16.0
+OSP_DIRTY_POLL_IDLE_S = 3.0
+OSP_DIRTY_MIN_INTERVAL_S = 0.04
 _norm_platform = norm_platform
 
 __all__ = [
-    "DIRTY_BATCH_END",
-    "DIRTY_CODEC_COPY_RECT",
-    "DIRTY_CODEC_JPEG",
-    "DIRTY_CODEC_PNG",
-    "DIRTY_CODEC_RAW_RGBA",
-    "DIRTY_REFRESH",
-    "FRAME_DIRTY_RECT",
-    "FRAME_H264_CONFIG",
-    "FRAME_H264_DELTA",
-    "FRAME_H264_KEY",
-    "FRAME_HEADER_BYTES",
-    "FRAME_JPEG",
-    "FRAME_SESSION",
-    "MAX_FRAME_PAYLOAD",
-    "OSP_LEASE_TTL_SECONDS",
-    "OSP_SCREENSHOT_TIMEOUT_S",
-    "PTS53_MAX",
-    "SESSION_CLIENT_RESIZE",
-    "DirtyRectPayload",
-    "OspDeviceBackend",
-    "OspFrame",
-    "OspMockTracker",
-    "ScreenCaptureEmptyError",
-    "build_core_ssl_context",
-    "build_device_http_url",
-    "build_device_ws_url",
-    "compute_input_timeout_s",
-    "decode_dirty_rect_payload",
-    "decode_osp_frame",
-    "encode_osp_frame",
+    "DIRTY_BATCH_END", "DIRTY_CODEC_COPY_RECT", "DIRTY_CODEC_JPEG", "DIRTY_CODEC_PNG", "DIRTY_CODEC_RAW_RGBA",
+    "DIRTY_REFRESH", "FRAME_DIRTY_RECT", "FRAME_H264_CONFIG", "FRAME_H264_DELTA", "FRAME_H264_KEY",
+    "FRAME_HEADER_BYTES", "FRAME_JPEG", "FRAME_SESSION", "MAX_FRAME_PAYLOAD",
+    "OSP_DIRTY_MIN_INTERVAL_S", "OSP_DIRTY_POLL_IDLE_S", "OSP_LEASE_TTL_SECONDS", "OSP_SCREENSHOT_TIMEOUT_S",
+    "PTS53_MAX", "SESSION_CLIENT_RESIZE", "DirtyRectPayload", "OspDeviceBackend", "OspFrame",
+    "OspMockTracker", "ScreenCaptureEmptyError", "build_core_ssl_context", "build_device_http_url",
+    "build_device_ws_url", "compute_input_timeout_s", "decode_dirty_rect_payload", "decode_osp_frame",
+    "encode_osp_frame", "peek_dirty_rect_flags",
 ]
 
 
@@ -158,6 +139,8 @@ class OspDeviceBackend:
         self.capabilities = DeviceCapabilities(platform=self.platform)
         self._generation = max(0, int(initial_target_generation))
         self._target_id = device_id
+        self._dirty_wake = asyncio.Event()
+        self._last_poll_capture_mono: float = 0.0
         self._current_url = ""
         self.cookie_warnings: list[str] = []
         self.console_errors: list[Any] = []
@@ -358,11 +341,27 @@ class OspDeviceBackend:
     def has_screenshot_poll(self) -> bool:
         return self._poll_task is not None and not self._poll_task.done()
 
-    async def _screenshot_poll_loop(self, interval_s: float = 0.5) -> None:
+    async def _screenshot_poll_loop(self, interval_s: float | None = None) -> None:
+        idle_s = (OSP_DIRTY_POLL_IDLE_S if self.uses_dirty_rect else 0.5) if interval_s is None else interval_s
         while not self._stopping:
+            if self.uses_dirty_rect:
+                woke = False
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._dirty_wake.wait(), timeout=idle_s)
+                    woke = True
+                self._dirty_wake.clear()
+                if self._stopping:
+                    break
+                if woke and (gap := OSP_DIRTY_MIN_INTERVAL_S - (time.monotonic() - self._last_poll_capture_mono)) > 0.0:
+                    await asyncio.sleep(gap)
+                    self._dirty_wake.clear()
+            else:
+                await asyncio.sleep(idle_s)
+            if self._stopping:
+                break
+            self._last_poll_capture_mono = time.monotonic()
             with contextlib.suppress(Exception):
                 await self.capture_screen_frame(seq=0, max_edge=self.max_edge, quality=self.jpeg_quality)
-            await asyncio.sleep(interval_s)
 
     def _ensure_screenshot_poll(self) -> None:
         if not self._stopping and (self._poll_task is None or self._poll_task.done()):
@@ -409,6 +408,7 @@ class OspDeviceBackend:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._dirty_wake.set()
         self._control_connected = False
         self.ring.close()
         for task in (self._stream_task, self._poll_task, self._lease_task):
@@ -435,6 +435,10 @@ class OspDeviceBackend:
         self.ring.push(rgb=rgb, width=width, height=height, jpeg_bytes=b"", source="osp-h264", meta=meta)
 
     def _handle_binary_frame(self, raw: bytes) -> None:
+        if (dirty_flags := peek_dirty_rect_flags(raw)) is not None:
+            if dirty_flags & (DIRTY_BATCH_END | DIRTY_REFRESH):
+                self._dirty_wake.set()
+            return
         fr = decode_osp_frame(raw)
         if fr is None:
             return

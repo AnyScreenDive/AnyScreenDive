@@ -66,7 +66,7 @@ export interface RfbClientOptions {
   preferredHeight?: number;
   connectTimeoutMs?: number;
   logger: RfbLogger;
-  onUpdate: (update: RfbFramebufferUpdate) => void;
+  onUpdate: (update: RfbFramebufferUpdate) => void | Promise<void>;
   onResize: (width: number, height: number, isClientResize: boolean) => void;
   onCutText?: (text: string) => void;
   onClose: (error?: Error) => void;
@@ -454,7 +454,10 @@ export class RfbClient {
     if (isRefresh) {
       this.state.refreshPending = false;
     }
-    if (rects.length > 0) this.opts.onUpdate({ rects, isRefresh });
+    if (rects.length > 0) {
+      await this.opts.onUpdate({ rects, isRefresh });
+    }
+    if (this.state.status !== "ready" || signal.aborted) return;
 
     // TigerVNC replies to FBUR(inc=false) with a pseudo-only ExtendedDesktopSize FBU (0 pixel rects).
     // Sending inc=false again causes an infinite livelock; send inc=true so TigerVNC flushes the
