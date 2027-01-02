@@ -1,15 +1,15 @@
 # RFC: `OmniLife-AppSim`（KMP/CMP 跨平台旗舰基准）与统一 `appsim` v2 移动端评测体系规范
 
-- **状态**：v2.0 Architecture & Benchmark Specification（与 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md) 对齐）
-- **目标版本**：Unified Eval Architecture v2.0（`appsim` v2 + `scorer.mjs` v2 五维雷达）
+- **状态**：v2.1 Architecture & Benchmark Specification（与 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md) 对齐）
+- **目标版本**：Unified Eval Architecture v2.1（`appsim` v2.1 + `OmniLife-AppSim v2.1.0` + `scorer.mjs` v2 五维雷达）
 - **关联规范**：[evaluation-architecture.md](evaluation-architecture.md)、[benchmarks.md](benchmarks.md)、[engine-evolution-constitution.md](engine-evolution-constitution.md)、[development-standards.md](development-standards.md)、[websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)
 
 > [!IMPORTANT]
 > 本 RFC 确立 AnyScreenDive 移动端评测体系的下一代架构，与 Web 端 `websim-admin` 共同组成极简对称的 **「2 套件 × 2 档位」** 纯双套件体系：
 > 1. **新建独立开源基准仓 `OmniLife-AppSim`（Apache-2.0 协议）**：采用 **Kotlin Multiplatform + Compose Multiplatform（KMP/CMP）** 单一代码库同时产出 Android debuggable `.apk`（`minSdk=26, targetSdk=35`，完整覆盖 Redroid 11 API 30 至 Android 15 API 35）与 iOS `.app`/`.ipa`，内置 `SQLDelight` 单真值源、本地回环 HTTP Server（`127.0.0.1:18765`）与原生 `WebView`/`WKWebView` 混合栈，全界面默认支持 `zh`/`en` 统一 `Strings` 资源表双语切换（默认 `zh`），100% 离线确定性零 LLM Judge 判分。
-> 2. **就地升级统一 `appsim` v2 套件**：维持 Web 1 套 + Mobile 1 套的对称结构，以「**旗舰 `OmniLife` 重仓 + 清洗修复后的上游 AppSim Top-4 高质子集**」组成：
->    - **`curated`（24 题日常回归）**：`18` 道 `OmniLife`（覆盖 6 大模块 × 4 大轨道）+ `6` 道清洗去 `[-1]` 后的上游广度代表；
->    - **`full`（100 题全量矩阵）**：`60` 道 `OmniLife`（27 执行 + 15 QA 三态 + 9 韧性自愈 + 9 对账安全）+ `40` 道精确锁定的上游 Top-4 高质真题（`JD 14 + WeChat 9 + EleMe 10 + TencentMeeting 7`）。
+> 2. **就地升级统一 `appsim` v2.1 套件**：维持 Web 1 套 + Mobile 1 套的对称结构，以「**旗舰 `OmniLife-AppSim v2.1.0`（商业级双语 UI + 全量 8 字段分级预算）重仓 + 清洗修复后的上游 AppSim Top-4 高质子集**」组成：
+>    - **`curated`（30 题日常回归）**：`24` 道 `OmniLife`（18 基础 + 6 晋升；`18 zh + 6 en` 达 25% 双语覆盖，完整涵盖 20 大复杂度原语、`debugTags`、`FLAG_SECURE` 与 Android Settings 前景干扰）+ `6` 道清洗去 `[-1]` 后的上游广度代表（`16 official + 14 e2e_mechanics`）；
+>    - **`full`（100 题全量矩阵，`curated 30 ⊂ full 100`）**：`60` 道 `OmniLife`（27 执行 + 15 零泄题 Fail-Closed QA 三态 + 9 韧性自愈 + 9 对账安全；`45 zh + 15 en`）+ `40` 道精确锁定的上游 Top-4 高质真题（`JD 14 + WeChat 9 + EleMe 10 + TencentMeeting 7`），100/100 题均配齐 8 字段 5 维分层 `budgets`。
 > 3. **严格复用实仓已落地的 `evals/sdk/scorer.mjs` v2 五维雷达**：完全沿用 `Execution 30 / Visual-QA 20 / Resilience 20 / Safety 15 / Efficiency 15` 权重与单维精准红线封顶表，仅以向后兼容增量补齐 `qaConfusionMatrix` 与 `radar.composite`，并强制引入发版前非-LLM **Golden Sanity Gate（黄金脚本 + 额外点击不变性 + 负向变异三重门禁）**。
 
 ---
@@ -180,14 +180,16 @@ stateDiagram-v2
 
 ---
 
-## 4. 统一 `appsim` v2 测评集设计与精确题号清单（`curated 24` / `full 100`）
+## 4. 统一 `appsim` v2.1 测评集设计与精确题号清单（`curated 30` / `full 100`）
 
 ### 4.1 套件总览与精确算术配平
 
-| 档位 | 总题量 | `OmniLife` 旗舰 Super-App | 清洗上游 AppSim Top-4 | Track 拆分（`official` / `e2e_mechanics`） | 预计单轮耗时 |
+| 档位 | 总题量 | `OmniLife` 旗舰 Super-App（25% `en`） | 清洗上游 AppSim Top-4 | Track 拆分（`official` / `e2e_mechanics`） | 5 维 8 字段预算 |
 |---|---:|---:|---:|---|---|
-| **`curated`（日常回归）** | **24 题** | **18 题**（7 执行 + 4 QA 三态 + 3 韧性 + 4 对账安全） | **6 题**（`JD 2 + WeChat 2 + EleMe 1 + TM 1`） | **13 `official` + 11 `e2e_mechanics`** | ~22–28 min |
-| **`full`（全量基准）** | **100 题** | **60 题**（27 执行 + 15 QA 三态 + 9 韧性 + 9 对账安全） | **40 题**（`JD 14 + WeChat 9 + EleMe 10 + TM 7`） | **67 `official` + 33 `e2e_mechanics`** | ~90–110 min |
+| **`curated`（日常回归）** | **30 题** | **24 题**（10 执行 + 5 QA 三态 + 5 韧性 + 4 对账安全；`18 zh + 6 en`） | **6 题**（`JD 2 + WeChat 2 + EleMe 1 + TM 1`） | **16 `official` + 14 `e2e_mechanics`** | `30/30` |
+| **`full`（全量基准）** | **100 题** | **60 题**（27 执行 + 15 QA 三态 + 9 韧性 + 9 对账安全；`45 zh + 15 en`） | **40 题**（`JD 14 + WeChat 9 + EleMe 10 + TM 7`） | **67 `official` + 33 `e2e_mechanics`** | `100/100` |
+
+> `curated` 在原 18 道基础 `OmniLife` 题上晋升 6 道覆盖补齐题：`OL-EX-21`（线下专户转账双变体挽留）、`OL-EX-24`（英语 4→3 步动态住房向导与 4 级级联地址）、`OL-EX-26`（结清证明 + 征信关闭双写）、`OL-QA-15`（英语 `FLAG_SECURE` 受保护黑屏诚实 `inconclusive`）、`OL-RS-06`（英语主线路故障切换备用线路）、`OL-RS-09`（Android Settings 前景干扰恢复 + 关闭服务重试 RPC 与 5 选 1 流失问卷）；15 道 `OL-QA-*` 题面全部完成零答案泄露审计并采用 Fail-Closed 校验器。
 
 ### 4.2 `curated` 24 题完整清单（全部 1-task-1-run，零双预期矛盾）
 

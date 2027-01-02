@@ -1,6 +1,7 @@
 import { OspPluginError, type DeviceInputEvent } from "@anyscreendive/protocol";
 import type { ScrcpyControlMessageSerializer } from "@yume-chan/scrcpy";
 import { toConcreteErrorMessage } from "./errors.ts";
+import { isPngBuffer } from "./framing.ts";
 
 export const ANDROID_INPUT_ERROR_CODES = {
   UNSUPPORTED_KEY: "UNSUPPORTED_KEY",
@@ -8,6 +9,46 @@ export const ANDROID_INPUT_ERROR_CODES = {
   CLIPBOARD_UNAVAILABLE: "CLIPBOARD_UNAVAILABLE",
   DEVICE_OFFLINE: "DEVICE_OFFLINE",
 } as const;
+
+export const ANDROID_SCREENSHOT_ERROR_CODES = {
+  SCREEN_CAPTURE_EMPTY: "SCREEN_CAPTURE_EMPTY",
+  SCREEN_CAPTURE_INVALID_IMAGE: "SCREEN_CAPTURE_INVALID_IMAGE",
+  SCREEN_CAPTURE_FAILED: "SCREEN_CAPTURE_FAILED",
+} as const;
+
+export function classifyScreencapOutput(
+  serial: string,
+  res: { readonly exitCode: number; readonly stdout: Uint8Array; readonly stderr: string },
+): OspPluginError | null {
+  const stderr = res.stderr.replace(/\s+/g, " ").trim().slice(0, 320);
+  if (res.exitCode !== 0) {
+    return new OspPluginError({
+      status: 500,
+      errorCode: ANDROID_SCREENSHOT_ERROR_CODES.SCREEN_CAPTURE_FAILED,
+      message: stderr
+        ? `screencap failed (exit ${res.exitCode}) for ${serial}: ${stderr}`
+        : `screencap failed (exit ${res.exitCode}) for ${serial}`,
+    });
+  }
+  if (res.stdout.byteLength === 0) {
+    return new OspPluginError({
+      status: 422,
+      errorCode: ANDROID_SCREENSHOT_ERROR_CODES.SCREEN_CAPTURE_EMPTY,
+      message:
+        `screencap returned empty image output for ${serial} ` +
+        `(the active window may block screen capture, e.g. FLAG_SECURE)${stderr ? `: ${stderr}` : ""}`,
+    });
+  }
+  if (!isPngBuffer(res.stdout)) {
+    const preview = Buffer.from(res.stdout.subarray(0, 120)).toString("utf8").replace(/\s+/g, " ").trim();
+    return new OspPluginError({
+      status: 502,
+      errorCode: ANDROID_SCREENSHOT_ERROR_CODES.SCREEN_CAPTURE_INVALID_IMAGE,
+      message: `screencap returned invalid PNG data for ${serial}${preview ? `: ${preview}` : ""}`,
+    });
+  }
+  return null;
+}
 
 export function deviceOfflineError(serial: string, message: string): OspPluginError {
   return new OspPluginError({

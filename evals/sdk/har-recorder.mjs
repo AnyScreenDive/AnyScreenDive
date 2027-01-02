@@ -188,33 +188,27 @@ export async function startHarRecording({
   const base = String(coreUrl).replace(/\/+$/, "");
   const pluginId = target.pluginId || "chrome-cdp";
   const deviceId = String(target.deviceId);
-  const discoveryUrls = [
-    `${base}/api/v1/devices/${encodeURIComponent(pluginId)}/${encodeURIComponent(deviceId)}/devtools/json/list`,
-    `${base}/devtools/chrome/${encodeURIComponent(deviceId)}/json/list`,
-  ];
+  const discoveryUrl = `${base}/devtools/chrome/${encodeURIComponent(deviceId)}/json/list`;
   let pageTarget = null;
-  const discoveryErrors = [];
-  for (const url of discoveryUrls) {
-    try {
-      const res = await fetchJson(url, token, timeoutMs, ca);
-      if (!res.ok) {
-        discoveryErrors.push(`${url} -> HTTP ${res.status}`);
-        continue;
-      }
+  let discoveryError = null;
+  try {
+    const res = await fetchJson(discoveryUrl, token, timeoutMs, ca);
+    if (!res.ok) {
+      discoveryError = `${discoveryUrl} -> HTTP ${res.status}`;
+    } else {
       pageTarget = pickPageTarget(
         normalizeTargetList(res.body),
         deviceId,
         preferredTargetId ?? target.pageTargetId,
         preferredUrlPattern,
       );
-      if (pageTarget) break;
-      discoveryErrors.push(`${url} -> no page target`);
-    } catch (err) {
-      discoveryErrors.push(`${url} -> ${err instanceof Error ? err.message : String(err)}`);
+      if (!pageTarget) discoveryError = `${discoveryUrl} -> no page target`;
     }
+  } catch (err) {
+    discoveryError = `${discoveryUrl} -> ${err instanceof Error ? err.message : String(err)}`;
   }
   if (!pageTarget) {
-    throw new Error(`Unable to discover Chrome page target via Core DevTools Proxy: ${discoveryErrors.join("; ")}`);
+    throw new Error(`Unable to discover Chrome page target via Core DevTools Proxy: ${discoveryError}`);
   }
 
   const wsUrl = resolveWebSocketUrl(pageTarget.webSocketDebuggerUrl, coreUrl, deviceId);

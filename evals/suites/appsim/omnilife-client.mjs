@@ -3,16 +3,24 @@
  *
  * Uses dynamic `adb -s <serial> forward tcp:0 tcp:18765` per device/task so concurrent
  * Redroid instances never collide on host ports, polls `/__eval/health` after launch,
- * and falls back to `adb exec-out run-as dev.omnilife.app cat files/eval_state.json`
- * if the app process crashes or refuses loopback HTTP connections.
+ * resets persistent faults cleanly before releasing port forwards, and falls back to
+ * `adb exec-out run-as dev.omnilife.app cat files/eval_state.json` on HTTP disconnect.
  */
 import http from "node:http";
-import { runAdb } from "./apk-manager.mjs";
+import { runAdb } from "./adb-bridge.mjs";
 
 export const OMNILIFE_PACKAGE = "dev.omnilife.app";
 export const OMNILIFE_MAIN_ACTIVITY = "dev.omnilife.android.MainActivity";
 export const OMNILIFE_DEVICE_PORT = 18765;
 export const OMNILIFE_STATE_REL_PATH = "files/eval_state.json";
+
+export const PERSISTENT_FAULT_RESET = Object.freeze({
+  flagSecureEnabled: false,
+  debugTags: false,
+  floatingOrb: "none",
+  primaryRouteDown: false,
+  qaFault: "NONE",
+});
 
 const CONNECTION_ERROR_CODES = new Set([
   "ECONNREFUSED",
@@ -221,8 +229,8 @@ export async function resetOmniLife(baseUrl, resetPayload = {}, opts = {}) {
   return res.data ?? { ok: true };
 }
 
-export async function applyOmniLifeFault(baseUrl, faultPayload = {}, opts = {}) {
-  if (!baseUrl) throw new Error("applyOmniLifeFault requires baseUrl");
+export async function setOmniLifeFault(baseUrl, faultPayload = {}, opts = {}) {
+  if (!baseUrl) throw new Error("setOmniLifeFault requires baseUrl");
   const url = `${baseUrl.replace(/\/+$/, "")}/__eval/fault`;
   const res = await httpJson(url, {
     method: "POST",
@@ -234,6 +242,22 @@ export async function applyOmniLifeFault(baseUrl, faultPayload = {}, opts = {}) 
     throw new Error(`OmniLife /__eval/fault failed (HTTP ${res.status}): ${res.raw.slice(0, 300)}`);
   }
   return res.data ?? { ok: true };
+}
+
+export const applyOmniLifeFault = setOmniLifeFault;
+
+export async function getOmniLifeEvents(baseUrl, opts = {}) {
+  if (!baseUrl) throw new Error("getOmniLifeEvents requires baseUrl");
+  const url = `${baseUrl.replace(/\/+$/, "")}/__eval/events`;
+  const res = await httpJson(url, {
+    method: "GET",
+    timeoutMs: opts.timeoutMs ?? 8_000,
+    signal: opts.signal,
+  });
+  if (!res.ok || !Array.isArray(res.data)) {
+    throw new Error(`OmniLife /__eval/events failed (HTTP ${res.status}): ${res.raw.slice(0, 200)}`);
+  }
+  return res.data;
 }
 
 /** Crash-recovery state reader via `adb exec-out run-as dev.omnilife.app cat files/eval_state.json`. */

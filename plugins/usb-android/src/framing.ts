@@ -439,6 +439,38 @@ export function isPrintableAscii(text: string): boolean {
   return /^[\x20-\x7e]+$/.test(text);
 }
 
+export type AsciiTextSegment =
+  | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "key"; readonly key: "enter" | "tab"; readonly keyCode: number };
+
+/**
+ * Segments pure printable ASCII text containing optional `\n`, `\r\n`, and `\t` into
+ * ordered `injectText` chunks and Enter/Tab key presses, avoiding clipboard overwrites.
+ * Returns `null` when the string contains non-ASCII or other control characters.
+ */
+export function segmentAsciiTextInput(text: string): AsciiTextSegment[] | null {
+  if (!text.length) return [];
+  const normalized = text.replace(/\r\n/g, "\n");
+  if (!/^[\x20-\x7e\n\t]+$/.test(normalized)) return null;
+  const segments: AsciiTextSegment[] = [];
+  let chunkStart = 0;
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (ch !== "\n" && ch !== "\t") continue;
+    if (i > chunkStart) segments.push({ kind: "text", value: normalized.slice(chunkStart, i) });
+    segments.push(
+      ch === "\n"
+        ? { kind: "key", key: "enter", keyCode: AndroidKeyCode.Enter }
+        : { kind: "key", key: "tab", keyCode: AndroidKeyCode.Tab },
+    );
+    chunkStart = i + 1;
+  }
+  if (chunkStart < normalized.length) {
+    segments.push({ kind: "text", value: normalized.slice(chunkStart) });
+  }
+  return segments;
+}
+
 export function androidDigitKeycode(ch: string): number | null {
   if (ch.length !== 1 || ch < "0" || ch > "9") return null;
   return AndroidKeyCode.Digit0 + (ch.charCodeAt(0) - 48);

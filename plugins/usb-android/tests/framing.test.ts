@@ -26,6 +26,7 @@ import {
   parsePngDimensions,
   parseScrcpyPacketHeader,
   reduceTouchContact,
+  segmentAsciiTextInput,
 } from "../src/framing.ts";
 
 class BitWriter {
@@ -198,6 +199,10 @@ test("coordinate mapping, touch reducer, scroll sign, key mapping, and binary in
   const s1 = reduceTouchContact(s0, { type: "down", x: 0.2, y: 0.3 });
   assert.equal(s1.accept, true);
   assert.equal(reduceTouchContact(s1.nextState, { type: "down", x: 0.4, y: 0.5 }).accept, false);
+  const resetAfterAbort = reduceTouchContact(s1.nextState, { type: "reset" });
+  assert.equal(resetAfterAbort.nextState.phase, "idle");
+  assert.equal(resetAfterAbort.nextState.generation, s1.nextState.generation + 1);
+  assert.equal(reduceTouchContact(resetAfterAbort.nextState, { type: "down", x: 0.4, y: 0.5 }).accept, true);
   assert.equal(reduceTouchContact(s1.nextState, { type: "up", x: 0.2, y: 0.3 }).nextState.phase, "idle");
 
   const scrollDown = computeScrollSegment(0.5, 0.6, 0, 400);
@@ -282,4 +287,23 @@ test("setClipboard serializes UTF-8 and Chinese text into valid control message 
   // Explicit clipboard path uses setClipboard with paste=false.
   const clipboardPacket = serializer.setClipboard({ sequence: 0n, paste: false, content: chinese });
   assert.equal(decodeSetClipboard(clipboardPacket, 0), chinese);
+});
+
+test("segmentAsciiTextInput splits ASCII newlines/tabs into injectText and key segments without clipboard fallback", () => {
+  assert.deepEqual(segmentAsciiTextInput(""), []);
+  assert.deepEqual(segmentAsciiTextInput("hello world"), [{ kind: "text", value: "hello world" }]);
+  assert.deepEqual(segmentAsciiTextInput("a\r\nb\tc\n"), [
+    { kind: "text", value: "a" },
+    { kind: "key", key: "enter", keyCode: AndroidKeyCode.Enter },
+    { kind: "text", value: "b" },
+    { kind: "key", key: "tab", keyCode: AndroidKeyCode.Tab },
+    { kind: "text", value: "c" },
+    { kind: "key", key: "enter", keyCode: AndroidKeyCode.Enter },
+  ]);
+  assert.deepEqual(segmentAsciiTextInput("\n\t"), [
+    { kind: "key", key: "enter", keyCode: AndroidKeyCode.Enter },
+    { kind: "key", key: "tab", keyCode: AndroidKeyCode.Tab },
+  ]);
+  assert.equal(segmentAsciiTextInput("hello 中文\nline2"), null);
+  assert.equal(segmentAsciiTextInput("lone\rcarriage"), null);
 });

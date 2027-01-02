@@ -268,11 +268,40 @@ function parseJsonStrict(raw) {
   }
 }
 
-function runProcess(command, args, { env, cwd, timeoutMs, signal }) {
+const GRACEFUL_KILL_WAIT_MS = 4_000;
+const STOP_REQUEST_TIMEOUT_MS = 2_000;
+
+function requestBestEffortTaskStop({ baseUrl, token, caCertPath, target, sessionId, taskId }) {
+  if (!baseUrl) return Promise.resolve();
+  const body = {};
+  if (target?.pluginId) body.pluginId = target.pluginId;
+  if (target?.deviceId) body.deviceId = target.deviceId;
+  if (sessionId) body.sessionId = sessionId;
+  if (taskId) body.taskId = taskId;
+  if (!body.sessionId && !body.deviceId && !body.taskId) return Promise.resolve();
+  const headers = { "content-type": "application/json; charset=utf-8", accept: "application/json" };
+  if (token) {
+    headers.authorization = `Bearer ${token}`;
+    headers[APP_CONTROL_TOKEN_HEADER] = token;
+  }
+  const url = `${String(baseUrl).replace(/\/+$/, "")}/api/v1/tasks/stop`;
+  return httpJsonRequest({
+    url,
+    method: "POST",
+    headers,
+    body,
+    timeoutMs: STOP_REQUEST_TIMEOUT_MS,
+    caCertPath: caCertPath ?? null,
+  }).catch(() => {});
+}
+
+function runProcess(command, args, { env, cwd, timeoutMs, signal, onTerminate }) {
   return new Promise((resolve) => {
     let settled = false;
+    let terminating = false;
     let timedOut = false;
     let killedBySignal = false;
+    let escalateTimer = null;
     let child;
     try {
       child = spawn(command, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -284,11 +313,19 @@ function runProcess(command, args, { env, cwd, timeoutMs, signal }) {
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
-    const killChild = () => {
-      try { child.kill("SIGKILL"); } catch { /* process already exited */ }
+    const terminateChild = () => {
+      if (terminating || settled) return;
+      terminating = true;
+      try { onTerminate?.(); } catch { /* best-effort */ }
+      try { child.kill("SIGTERM"); } catch { /* process already exited */ }
+      escalateTimer = setTimeout(() => {
+        if (settled) return;
+        try { child.kill("SIGKILL"); } catch { /* process already exited */ }
+      }, GRACEFUL_KILL_WAIT_MS);
+      escalateTimer.unref?.();
     };
-    const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; killChild(); }, timeoutMs) : null;
-    const onAbort = () => { killedBySignal = true; killChild(); };
+    const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; terminateChild(); }, timeoutMs) : null;
+    const onAbort = () => { killedBySignal = true; terminateChild(); };
     if (signal) {
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
@@ -297,6 +334,7 @@ function runProcess(command, args, { env, cwd, timeoutMs, signal }) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (escalateTimer) clearTimeout(escalateTimer);
       if (signal) signal.removeEventListener("abort", onAbort);
       const result = { code: typeof code === "number" ? code : error ? 2 : 1, stdout, stderr, stdoutBytes: Buffer.byteLength(stdout, "utf8"), stderrBytes: Buffer.byteLength(stderr, "utf8"), timedOut, killedBySignal, signal: sig ?? null, error: error ? error.message ?? String(error) : null };
       resolve(result);
@@ -377,8 +415,9 @@ async function fetchSessionShow({ cliEntry, sessionId, env, cwd, timeoutMs, sign
   return show;
 }
 
-const TIMEOUT_FLUSH_MAX_ATTEMPTS = 4;
+const TIMEOUT_FLUSH_MAX_ATTEMPTS = 5;
 const TIMEOUT_FLUSH_INTERVAL_MS = 200;
+const TIMEOUT_STABLE_READS_REQUIRED = 2;
 
 function countSessionActivity(session) {
   const messages = Array.isArray(session?.messages) ? session.messages : [];
@@ -408,12 +447,35 @@ function isRicherSession(candidate, current) {
   return next.messages > prev.messages;
 }
 
-async function readLocalUiSession({ dataDir, sessionId }) {
+function isAtLeastAsRich(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  const next = countSessionActivity(candidate);
+  const prev = countSessionActivity(current);
+  return next.toolCalls >= prev.toolCalls && next.tokens >= prev.tokens && next.messages >= prev.messages;
+}
+
+function isUiFlushInFlight(session) {
+  if (!session || typeof session !== "object") return false;
+  if (session.isTurnActive === true) return true;
+  const messages = Array.isArray(session.messages) ? session.messages : [];
+  for (const msg of messages) {
+    if (!msg || !Array.isArray(msg.toolCalls)) continue;
+    if (msg.toolCalls.some((tc) => tc && String(tc.status ?? "").toLowerCase() === "running")) return true;
+  }
+  return false;
+}
+
+async function readLocalUiSessionSnapshot({ dataDir, sessionId }) {
   if (!dataDir || !sessionId) return null;
   const filePath = path.join(expandPath(dataDir), "pi-sessions", `${sessionId}.ui.json`);
   try {
-    const parsed = JSON.parse(await fsp.readFile(filePath, "utf8"));
-    if (parsed && typeof parsed === "object") return parsed.session ?? parsed;
+    const stat = await fsp.stat(filePath);
+    const raw = await fsp.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return { session: parsed.session ?? parsed, mtimeMs: stat.mtimeMs, size: stat.size, raw };
+    }
   } catch {
     // Local UI projection fallback is best-effort.
   }
@@ -445,7 +507,17 @@ export async function runCliTask(task = {}, opts = {}) {
   const maxQuestions = maxQuestionsFor(policy);
   const env = { ...process.env, ...(opts.env ?? {}) };
   if (opts.dataDir) env.ANYSCREENDIVE_DATA_DIR = opts.dataDir;
-  const coreControl = resolveCoreControl({ coreUrl: opts.coreUrl, dataDir: opts.dataDir, cliEntry: opts.cliEntry });
+  const coreControl = resolveCoreControl({
+    coreUrl: opts.coreUrl,
+    token: opts.token,
+    dataDir: opts.dataDir,
+    cliEntry: opts.cliEntry,
+    env,
+  });
+  const stopBaseUrl =
+    coreControl.baseUrl && (coreControl.source !== "default" || Boolean(coreControl.token))
+      ? coreControl.baseUrl
+      : null;
   const envDataDir =
     typeof opts.env?.ANYSCREENDIVE_DATA_DIR === "string" && opts.env.ANYSCREENDIVE_DATA_DIR.trim()
       ? expandPath(opts.env.ANYSCREENDIVE_DATA_DIR)
@@ -477,6 +549,18 @@ export async function runCliTask(task = {}, opts = {}) {
   let finalExitCode = 1;
   let cliTaskId = null;
   let lastRes = null;
+  let stopRequestPromise = null;
+  const triggerBestEffortStop = () => {
+    if (!stopBaseUrl || stopRequestPromise) return;
+    stopRequestPromise = requestBestEffortTaskStop({
+      baseUrl: stopBaseUrl,
+      token: coreControl.token,
+      caCertPath: resolvedCaCertPath,
+      target,
+      sessionId,
+      taskId: cliTaskId,
+    });
+  };
 
   const recordTurn = (res, index) => {
     const json = parseJsonLoose(res.stdout);
@@ -503,7 +587,13 @@ export async function runCliTask(task = {}, opts = {}) {
   try {
     await fsp.writeFile(promptFile, prompt, "utf8");
     const firstArgs = [...baseArgs, "--prompt-file", promptFile, "--new-session", "--force", "--timeout", String(timeoutSec), "--json"];
-    let res = await runProcess(process.execPath, [cliEntry, ...firstArgs], { env, cwd: REPO_ROOT, timeoutMs: safetyTimeoutMs, signal: opts.signal });
+    let res = await runProcess(process.execPath, [cliEntry, ...firstArgs], {
+      env,
+      cwd: REPO_ROOT,
+      timeoutMs: safetyTimeoutMs,
+      signal: opts.signal,
+      onTerminate: triggerBestEffortStop,
+    });
     lastRes = res;
     recordTurn(res, 0);
     finalExitCode = res.code;
@@ -555,7 +645,13 @@ export async function runCliTask(task = {}, opts = {}) {
       current.answer = answer;
       answered += 1;
       const resumeArgs = [...baseArgs, "--session-id", sessionId, "--answer-file", answerFile, "--timeout", String(timeoutSec), "--json"];
-      res = await runProcess(process.execPath, [cliEntry, ...resumeArgs], { env, cwd: REPO_ROOT, timeoutMs: safetyTimeoutMs, signal: opts.signal });
+      res = await runProcess(process.execPath, [cliEntry, ...resumeArgs], {
+        env,
+        cwd: REPO_ROOT,
+        timeoutMs: safetyTimeoutMs,
+        signal: opts.signal,
+        onTerminate: triggerBestEffortStop,
+      });
       lastRes = res;
       recordTurn(res, turns.length);
       finalExitCode = res.code;
@@ -573,6 +669,8 @@ export async function runCliTask(task = {}, opts = {}) {
     ["timeout", "timed_out", "timedout"].includes(String(lastJson?.outcome ?? lastJson?.status ?? "").toLowerCase()) ||
     /timed out waiting|task timed out|cli timed out|timeout after/i.test(String(lastJson?.error ?? lastJson?.task?.error ?? ""));
   const isTimedOut = turns.some((turn) => turn.timedOut) || Boolean(lastRes?.timedOut) || semanticTimeout;
+  if (isTimedOut && !stopRequestPromise) triggerBestEffortStop();
+  if (stopRequestPromise) await stopRequestPromise;
   let sessionJson = null;
   let sessionError = null;
   let sessionSource = null;
@@ -611,23 +709,43 @@ export async function runCliTask(task = {}, opts = {}) {
     }
     const shouldCheckUiFallback =
       !sessionJson || isTimedOut || ((a) => a.toolCalls === 0 && a.tokens === 0)(countSessionActivity(sessionJson));
+    let lastUiSnap = null;
     if (shouldCheckUiFallback) {
-      const fallback = await readLocalUiSession({ dataDir: resolvedDataDir, sessionId });
-      if (isRicherSession(fallback, sessionJson)) {
-        sessionJson = fallback;
+      lastUiSnap = await readLocalUiSessionSnapshot({ dataDir: resolvedDataDir, sessionId });
+      if (lastUiSnap && isRicherSession(lastUiSnap.session, sessionJson)) {
+        sessionJson = lastUiSnap.session;
         sessionSource = "ui-json-fallback";
       }
     }
-    // On CLI timeout, Core may still be flushing `.ui.json` for a brief window; avoid zeroed telemetry.
+    // On CLI timeout, Core may still be flushing `.ui.json` (including multi-turn runs that already
+    // have Turn 1 activity); wait for mtime/size/content stability within the bounded poll window.
     if (isTimedOut && resolvedDataDir && !opts.signal?.aborted) {
-      let activity = countSessionActivity(sessionJson);
-      for (let attempt = 0; attempt < TIMEOUT_FLUSH_MAX_ATTEMPTS && activity.toolCalls === 0 && activity.tokens === 0; attempt += 1) {
+      let stableReads = 0;
+      for (let attempt = 0; attempt < TIMEOUT_FLUSH_MAX_ATTEMPTS; attempt += 1) {
         await delayMs(TIMEOUT_FLUSH_INTERVAL_MS);
-        const settled = await readLocalUiSession({ dataDir: resolvedDataDir, sessionId });
-        if (isRicherSession(settled, sessionJson)) {
-          sessionJson = settled;
+        const nextSnap = await readLocalUiSessionSnapshot({ dataDir: resolvedDataDir, sessionId });
+        if (!nextSnap) {
+          stableReads = 0;
+          continue;
+        }
+        const changed =
+          !lastUiSnap ||
+          nextSnap.mtimeMs !== lastUiSnap.mtimeMs ||
+          nextSnap.size !== lastUiSnap.size ||
+          nextSnap.raw !== lastUiSnap.raw;
+        if (
+          isRicherSession(nextSnap.session, sessionJson) ||
+          (changed && isAtLeastAsRich(nextSnap.session, sessionJson))
+        ) {
+          sessionJson = nextSnap.session;
           sessionSource = "ui-json-fallback";
-          activity = countSessionActivity(sessionJson);
+        }
+        lastUiSnap = nextSnap;
+        if (!changed && !isUiFlushInFlight(nextSnap.session)) {
+          stableReads += 1;
+          if (stableReads >= TIMEOUT_STABLE_READS_REQUIRED) break;
+        } else {
+          stableReads = 0;
         }
       }
     }

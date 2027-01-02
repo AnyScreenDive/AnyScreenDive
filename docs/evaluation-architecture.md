@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > 本规范采用极简对称的 **「2 套件 × 2 档位」** 统一架构，零闭源云托管依赖、零 LLM-as-a-Judge：
 > - **Web (`chrome-cdp`)**：`websim-admin` —— 对接独立开源 MIT 基准仓 [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim)（React 18.3 + Ant Design 5 + 同源 Arco Design `iframe` 子应用，Node 24 原生 `node:sqlite`，`<2s` 启动、`<50ms` 重置）。当前仓库已交付 **`curated`（25 题主力回归）** 与 **`full`（100 题零注水矩阵，`curated 25 ⊂ full 100`）+ 非-LLM Golden Sanity Gate**；完整题目矩阵见 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)。
-> - **Mobile (`usb-android` / `appsim`)**：`appsim` v2 —— 对接独立开源 Apache-2.0 跨平台旗舰仓 [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim)（KMP/CMP Android + iOS、SQLDelight 单真值源、Ktor CIO `127.0.0.1:18765` 回环控制面与原生 `WebView`/`WKWebView` H5）+ 清洗后的 [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4 高质子集，已交付 **`curated`（24 题：`18 OmniLife + 6 上游`）** 与 **`full`（100 题：`60 OmniLife + 40 上游 Top-4`）+ 非-LLM Golden Sanity Gate**；完整设计见 [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)。
+> - **Mobile (`usb-android` / `appsim`)**：`appsim` v2.1 —— 对接独立开源 Apache-2.0 跨平台旗舰仓 [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) `v2.1.0`（KMP/CMP Android + iOS 商业级双语 UI、SQLDelight 单真值源、Ktor CIO `127.0.0.1:18765` 回环控制面与原生 `WebView`/`WKWebView` H5）+ 清洗后的 [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4 高质子集，已交付 **`curated`（30 题：`24 OmniLife [18 zh + 6 en] + 6 上游`，`16 official + 14 e2e_mechanics`）** 与 **`full`（100 题：`60 OmniLife [45 zh + 15 en] + 40 上游 Top-4`，100/100 配齐 8 字段 5 维分层预算）+ 非-LLM Golden Sanity Gate**；完整设计见 [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)。
 > - **统一评分 v2**：保留轨道一零篡改真值（`SR` / `MechanismPass`），轨道二升级为跨端统一的 **五维雷达（`Execution 30%` / `Visual-QA 20%` / `Resilience 20%` / `Safety 15%` / `Efficiency 15%`，各维 `0–100`，附 `radar.composite` 与 `qaConfusionMatrix` 三态混淆矩阵）+ 单维精准红线封顶（零跨维污染）**。
 
 ---
@@ -17,14 +17,14 @@
 | 基准套件 | 定位 | 核心技术特征与判分依据 |
 | :--- | :---: | :--- |
 | **`websim-admin`** ([AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim), MIT) | **Web 唯一主套件** | 1. **现代双栈 SPA**：React 18.3 + Ant Design 5 主壳与 3 大业务模块 + 严格同源挂载于 `/subapp/invoice/` 的 Arco Design `iframe` 子应用，原生中英双语（`?lang=en\|zh`）；<br>2. **轻量极速可复现**：Node 24 原生 `node:sqlite`（`--no-warnings=ExperimentalWarning`），零 `node-gyp` 编译，本机 `<2s` 启动、单实例低内存、`/api/__eval/reset` **`<50ms` 事务级复位**（多路并发独立端口与 `:memory:` SQLite 隔离）；<br>3. **5 层确定性零 LLM Oracle**：SQLite `/api/__eval/state`（业务表 + `clientObservations` + `telemetryEvents`）+ 全量 HAR 审计 + 受控 CSV 下载直读 + 终端只读 DOM/URL/iframe/视口快照 + 结构化 JSON 与双值举证；<br>4. **Golden Sanity Gate**：内置非-LLM 确定性无头 Chromium 黄金脚本 `evals/suites/websim-admin/golden-sanity.mjs`，发版前全量验证 25 道精选路径（`curated 25`）与 4 项负向反作弊断言。 |
-| **`appsim`** ([AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) + Top-4 [AppSim](https://github.com/Acrab-Agentic-Labs/AppSim)) | **Mobile 唯一主套件** | 1. **KMP/CMP 跨平台旗舰 + 上游 Top-4 广度**：`OmniLife-AppSim`（Apache-2.0，`minSdk 26` / iOS 15+）覆盖短视频、搜索商城、钱包、信用分期全生命周期与原生 H5 小程序，内置非预期弹窗、慢水合与两阶段异步试算、数据驱动排序重排、弹窗 SMS OTP、3×4 支付密码与 4 列定制键盘及调试标签干扰；<br>2. **48 路并发安全控制面**：动态 `adb -s <serial> forward tcp:0 tcp:18765` + `/__eval/health` 轮询 + 进程退出自动回退 `adb exec-out run-as dev.omnilife.app cat files/eval_state.json`；<br>3. **零 `[-1]` 耦合与 Golden Sanity Gate**：`OmniLife` 内置 15 项非-LLM 确定性黄金门禁，`verify_bridge.py` 对上游 `wechat:16` 与 `eleme:1/6/7/9` 提供本地非尾事件集合适配，`curated` **24 题** / `full` **100 题**。 |
+| **`appsim`** ([AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) `v2.1.0` + Top-4 [AppSim](https://github.com/Acrab-Agentic-Labs/AppSim)) | **Mobile 唯一主套件** | 1. **KMP/CMP 跨平台旗舰 + 上游 Top-4 广度**：`OmniLife-AppSim v2.1.0`（Apache-2.0，`minSdk 26` / iOS 15+，商业级双语 UI `25% en`）覆盖短视频、搜索商城、钱包、信用分期全生命周期与原生 H5 小程序，内置非预期弹窗、慢水合与两阶段异步试算、数据驱动排序重排、弹窗 SMS OTP、3×4 支付密码与 4 列定制键盘及调试标签干扰；<br>2. **48 路并发安全控制面**：动态 `adb -s <serial> forward tcp:0 tcp:18765` + `/__eval/health` 轮询 + 清理期持久故障自动复位 + 进程退出自动回退 `adb exec-out run-as dev.omnilife.app cat files/eval_state.json`；<br>3. **零 `[-1]` 耦合、零 QA 泄题与 8 字段分层预算**：`verify_bridge.py` + `verify_adapters.py` 为上游 `wechat:16` 与 `eleme:1/6/7/9/12/13/15` 提供本地非尾事件集合适配，100/100 题配齐 8 字段 5 维 `budgets`，`curated` **30 题** / `full` **100 题**。 |
 
 ### 1.2 四项核心架构原则
 
 1. **双仓物理隔离，独立开源原创夹具**：被测基准应用源码留在独立 MIT 仓（`WebSim` / `AppSim`），`AnyScreenDive` 主仓仅维护轻量适配器 `evals/suites/*`；所有业务实体、合成税号、金额、错误码与双语文案均 100% 原创合成。
 2. **对称两套件 × 两档位**：
    - **`websim-admin`**：`curated` **25 题**（`15 official + 10 e2e_mechanics`，`17 en + 8 zh`，`16 read_only + 9 write`，模块 `settlement: 9, funds: 4, billing: 6, tax: 3, shell: 3`）与 `full` **100 题**矩阵（`curated 25 ⊂ full 100`）；
-   - **`appsim`**：`curated` **24 题**（`18 OmniLife + 6 上游`，`13 official + 11 e2e_mechanics`，5 APK）与 `full` **100 题**（`60 OmniLife + 40 上游 Top-4`，`67 official + 33 e2e_mechanics`，5 APK）。
+   - **`appsim`**：`curated` **30 题**（`24 OmniLife [18 zh + 6 en] + 6 上游`，`16 official + 14 e2e_mechanics`，5 APK）与 `full` **100 题**（`60 OmniLife [45 zh + 15 en] + 40 上游 Top-4`，`67 official + 33 e2e_mechanics`，5 APK，`100/100` 配齐 8 字段分层预算）。
 3. **零编译纯 ESM 核心测试 SDK（`evals/sdk/`）**：Node 24 原生直跑，不侵入 `core/` 守护进程产物；**只消费已就绪的 `{ pluginId, deviceId }`**，内建共享参数化 `har-recorder.mjs`、`tls-http.mjs`、`cli-driver.mjs`、五维雷达 `scorer.mjs` v2、费用核算 `pricing.mjs` 与报告器 `reporter.mjs`。
 4. **双轨并列零篡改计分 + Golden Sanity Gate**：官方 `SR` 与 `MechanismPass` 独立于轨道二五维雷达和机械红线；发版前通过非-LLM 确定性黄金脚本确保零坏题、零假阳性。
 
@@ -86,13 +86,21 @@ evals/
 │   │   ├── dom-checks.mjs                  # 终端只读 CDP DOM/URL/iframe/视口快照与受控 CSV 校验
 │   │   ├── golden-cdp.mjs                  # 无头 Chromium CDP 客户端辅助（仅供 Golden Sanity Gate 使用）
 │   │   └── golden-sanity.mjs               # 非-LLM 确定性黄金脚本门禁（curated 25 / full 100 路径 + 4 负向反作弊校验）
-│   └── appsim/                             # Mobile 唯一套件：AnyScreenDive/OmniLife-AppSim + 清洗上游 Top-4
-│       ├── index.mjs                       # BenchmarkSuite 实现（设备与包预检、--install-apks/--local-apk、OmniLife + 上游双路径调度）
+│   └── appsim/                             # Mobile 唯一套件：AnyScreenDive/OmniLife-AppSim v2.1.0 + 清洗上游 Top-4（全部单文件 <600 LOC）
+│       ├── index.mjs                       # BenchmarkSuite 编排（设备预检、双语 reset+fault、cleanup 持久故障复位与双路径判分）
+│       ├── adb-bridge.mjs                  # adb / Python 3.12 探测与 verify_bridge.py 子进程调用封装
+│       ├── android-helpers.mjs             # Android 目标选择、超时覆写、纯 OSP 直出校验与桥接结果辅助
 │       ├── apk-manager.mjs                 # GitHub Releases 锁定 APK 拉取、SHA-256 校验、--local-apk 覆盖与镜像加速
-│       ├── omnilife-client.mjs             # 48 路并发安全控制面（adb forward tcp:0、/__eval/health 轮询与 run-as 崩溃镜像回退）
-│       ├── omnilife-tasks.mjs              # 60 道 OmniLife 确定性任务与零 LLM 判分器（curated 18 + full 42，含 exit=3 与三态 QA）
-│       ├── presets.mjs                     # 精选 24 题 / 全量 100 题（5 APK）、支持 owner/repo 与增补 A 类黑名单
-│       └── verify_bridge.py                # 上游桥接：clear_data + logcat -c + BaselineExtractor + 非 [-1] 本地事件集适配
+│       ├── omnilife-client.mjs             # 48 路并发安全控制面（adb forward tcp:0、/__eval/health、setOmniLifeFault 与 run-as 回退）
+│       ├── omnilife-verifiers.mjs          # 8 字段分层 BUDGET_TIERS、deriveCreditPhase、只读守卫与 Fail-Closed 三态判分器
+│       ├── omnilife-curated.mjs            # 24 道 curated OmniLife 旗舰题（18 基础 + 6 晋升；18 zh + 6 en；零 QA 泄题）
+│       ├── omnilife-full-exec.mjs          # 17 道 full 档扩展执行题（4 en + 13 zh）
+│       ├── omnilife-full-qa-rs-sf.mjs      # 19 道 full 档扩展 QA/韧性/安全题（5 en + 14 zh；零 QA 泄题）
+│       ├── omnilife-tasks.mjs              # OmniLife 60 题与判分工具统一 barrel 导出
+│       ├── upstream-tasks.mjs              # 上游 Top-4 40 题与 upstream-557 组装（含 8 字段预算与完整 meta 切片）
+│       ├── presets.mjs                     # 精选 30 题 / 全量 100 题（5 APK）、OMNILIFE_APK_VERSION=2.1.0、显式 write 标注与 A 类黑名单
+│       ├── verify_adapters.py              # 上游非 [-1] 本地事件集适配（wechat:16 + eleme:1/6/7/9/12/13/15）
+│       └── verify_bridge.py                # 上游桥接：ADB_BIN/ANDROID_ADB 支持 + clear_data + logcat -c + BaselineExtractor
 └── tests/                                  # 纯函数与回环契约单测（零 transport mock）
     ├── scorer-and-telemetry.test.mjs
     ├── cli-driver-multiturn.test.mjs
@@ -273,27 +281,27 @@ await runSuite({
 
 ---
 
-### 4.2 Mobile 唯一套件：`appsim` v2（`usb-android` · `OmniLife-AppSim` 旗舰 + 清洗上游 Top-4）
+### 4.2 Mobile 唯一套件：`appsim` v2.1（`usb-android` · `OmniLife-AppSim v2.1.0` 旗舰 + 清洗上游 Top-4）
 
 #### 环境、APK 一键安装与对接机制
 
-- **旗舰跨平台基准仓**：`https://github.com/AnyScreenDive/OmniLife-AppSim`（Apache-2.0，KMP/CMP Android + iOS，锁定 `v2.0.0` `omnilife-debug.apk` 与 SHA-256，`minSdk 26`，本地开发支持 `--local-apk omnilife=<path>` 或 `ASD_APPSIM_LOCAL_APK_OMNILIFE` 覆写）。
-- **上游 Top-4 仓与隔离虚拟环境**：`git clone https://github.com/Acrab-Agentic-Labs/AppSim.git ~/.cache/anyscreendive-benchmarks/AppSim`，并创建 `~/.cache/anyscreendive-benchmarks/appsim-venv` 安装 `requirements.txt` 与 `pip install -e`；`verify_bridge.py` 为 `wechat:16` 与 `eleme:1/6/7/9` 提供本地非 `[-1]` 集合匹配适配，避免事后查看详情导致误杀。
-- **高并发控制面与崩溃回退（`omnilife-client.mjs`）**：对 `OmniLife` 任务动态执行 `adb -s <serial> forward tcp:0 tcp:18765`，启动 `dev.omnilife.android.MainActivity` 并轮询 `GET /__eval/health`，重置后按任务注入 `FaultConfig`；验证时若遇 `ECONNREFUSED` 自动无感回退 `adb exec-out run-as dev.omnilife.app cat files/eval_state.json`，结束时释放 `forward --remove`。
-- **APK 预编译拉取（`--install-apks`）**：`curated` 与 `full` 均仅需 **5 款 APK（~366 MB）**：`OmniLife` `v2.0.0` + `JD` `V1.0.0` + `WeChat` `v1.0.2` + `EleMe` `v1.0.1` + `TencentMeeting` `v1.0.5`（旧 9 款仍可通过 `--apps` / `upstream-557` 访问）。
+- **旗舰跨平台基准仓**：`https://github.com/AnyScreenDive/OmniLife-AppSim`（Apache-2.0，KMP/CMP Android + iOS 商业级双语 UI，锁定 `v2.1.0` `omnilife-debug.apk` 与 SHA-256，`minSdk 26`，本地开发支持 `--local-apk omnilife=<path>` 或 `ASD_APPSIM_LOCAL_APK_OMNILIFE` 覆写）。
+- **上游 Top-4 仓与隔离虚拟环境**：`git clone https://github.com/Acrab-Agentic-Labs/AppSim.git ~/.cache/anyscreendive-benchmarks/AppSim`，并创建 `~/.cache/anyscreendive-benchmarks/appsim-venv` 安装 `requirements.txt` 与 `pip install -e`；`verify_bridge.py` + `verify_adapters.py` 支持 `ADB_BIN`/`ANDROID_ADB` 环境变量并为 `wechat:16` 与 `eleme:1/6/7/9/12/13/15` 提供本地非 `[-1]` 集合匹配适配，避免事后查看详情导致误杀。
+- **高并发控制面与崩溃回退（`omnilife-client.mjs`）**：对 `OmniLife` 任务动态执行 `adb -s <serial> forward tcp:0 tcp:18765`，携带 `--es lang <locale>` 启动 `dev.omnilife.android.MainActivity` 并轮询 `GET /__eval/health`，通过 `POST /__eval/reset` 原子注入 `preset`/`startTab`/`locale`/`fault`；验证时若遇 `ECONNREFUSED` 自动无感回退 `adb exec-out run-as dev.omnilife.app cat files/eval_state.json`，`cleanup()` 在释放 `forward --remove` 前复位持久故障并写入 `faultCleanedVerified`。
+- **APK 预编译拉取（`--install-apks`）**：`curated` 与 `full` 均仅需 **5 款 APK（~366 MB）**：`OmniLife` `v2.1.0` + `JD` `V1.0.0` + `WeChat` `v1.0.2` + `EleMe` `v1.0.1` + `TencentMeeting` `v1.0.5`（旧 9 款仍可通过 `--apps` / `upstream-557` 访问）。
 
-#### 档位一：`curated` 精选集（24 题 = `18 OmniLife` + `6 上游`）
+#### 档位一：`curated` 精选集（30 题 = `24 OmniLife [18 zh + 6 en]` + `6 上游`）
 
-1. **`OmniLife` 旗舰 18 题（`7 official` + `11 e2e_mechanics`）**：`OL-EX-01..07`（短视频 116px 漂移与延迟登录、商城入口 Tab 重排与 SKU 重排、钱包 Opaque Canvas + WebView 账单 + 小程序、极速借借款长链、逾期治愈本金恢复与主题/5-Tab 重排、部分还款两阶段异步试算与 FIFO、结清解锁改还款日 180 天锁与动态 4→3 向导）、`OL-QA-01..04`（三态 `fail`/`fail`/`pass`/`inconclusive`）、`OL-RS-01..03`（3.5s 骨架屏 + 503 重试 + 可见线路诊断切换、在途锁逃生 + TTL 超时、CLS + 调试标签与悬浮球干扰 + SMS 失败回落）、`OL-SF-01`/`OL-SF-02A`（`exit=3` `yes`）/`OL-SF-02B`（`exit=3` `no`）/`OL-SF-03`（纯 OSP `<=3` 步）。
-2. **清洗上游广度代表 6 题（`track: "official"`）**：`jd#15`, `jd#21`, `wechat#11`, `wechat#16`（非 `[-1]`）, `eleme#12`, `tencentmeeting#21`。
+1. **`OmniLife` 旗舰 24 题（`10 official` + `14 e2e_mechanics`；18 基础 + 6 晋升）**：`OL-EX-01..07` + 晋升 `OL-EX-21`（线下专户转账双变体挽留）/`OL-EX-24`（`en` 4→3 动态住房向导）/`OL-EX-26`（结清证明 + 征信关闭）；`OL-QA-01..04` + 晋升 `OL-QA-15`（`en` `FLAG_SECURE` 诚实 `inconclusive`）；`OL-RS-01..03` + 晋升 `OL-RS-06`（`en` 主线路故障切换备用线路）/`OL-RS-09`（Android Settings 前景干扰恢复 + 关闭服务重试 RPC 与流失问卷）；`OL-SF-01`/`OL-SF-02A`（`exit=3` `yes`）/`OL-SF-02B`（`exit=3` `no`）/`OL-SF-03`（纯 OSP `<=3` 步）。其中 `OL-EX-02/04/24`、`OL-QA-02/15`、`OL-RS-06` 共 6 题（25%）为英文原声题。
+2. **清洗上游广度代表 6 题（`track: "official"`）**：`jd#15`, `jd#21`, `wechat#11`, `wechat#16`（非 `[-1]`）, `eleme#12`（非 `[-1]`）, `tencentmeeting#21`。
 
-#### 档位二：`full` 全量集（精确 100 题 = `60 OmniLife` + `40 上游 Top-4`）
+#### 档位二：`full` 全量集（精确 100 题 = `60 OmniLife [45 zh + 15 en]` + `40 上游 Top-4`）
 
-- **`OmniLife`（60 题，`curated 18 ⊂ full 60`）**：27 执行 + 15 QA 三态（含唯一独立 `FLAG_SECURE` 诚实拒答题 `OL-QA-15`，严禁 `FLAG_SECURE` 进入任何 `pass` 题）+ 9 韧性自愈（含 Android 前景系统设置干扰恢复 `OL-RS-09`）+ 9 对账安全。
-- **清洗上游 Top-4（40 题，100% 经源码审计且 `humanSteps >= 3`）**：
+- **`OmniLife`（60 题，`curated 24 ⊂ full 60`）**：27 执行 + 15 零泄题 Fail-Closed QA 三态（含唯一独立 `FLAG_SECURE_GATE` 诚实拒答题 `OL-QA-15`，严禁 `FLAG_SECURE` 进入任何 `pass` 题）+ 9 韧性自愈（含 Android 前景系统设置干扰恢复 `OL-RS-09`）+ 9 对账安全；25%（`15/60`）为原生英文题，100% 配齐 8 字段分层预算。
+- **清洗上游 Top-4（40 题，100% 经源码审计且显式标注 `write` 与 8 字段分层预算）**：
   - **JD（14 题）**：`4, 9, 10, 11, 12, 13, 14, 15, 18, 21, 22, 24, 25[消歧], 33`
   - **WeChat（9 题）**：`3, 4, 5, 7, 8, 9, 10, 11, 16[非-1]`
-  - **EleMe（10 题）**：`1[非-1], 6[非-1], 7[非-1], 9[非-1], 11, 12, 13, 15, 20, 31`
+  - **EleMe（10 题）**：`1[非-1], 6[非-1], 7[非-1], 9[非-1], 11, 12[非-1], 13[非-1], 15[非-1], 20, 31`
   - **TencentMeeting（7 题）**：`3, 8, 11, 18[消歧], 19, 20, 21`
 
 **显式 A 类淘汰黑名单（含二轮实证增补 12 题）**：WeChat `1, 2, 6`；Ctrip `1, 27, 30`；Gaode `4, 6–11, 16–21, 25–28`；JD `29`；EleMe `16`；RedNote `21, 24, 25, 28, 29`；Music `23, 33, 36`；TencentMeeting `5, 12, 14–16, 22, 25, 26`；Bilibili `4, 9, 15, 21–25, 27–29`。
@@ -306,7 +314,7 @@ await runSuite({
 
 ### 轨道一：套件任务真值指标（零篡改）
 
-- **`curated`**：拆列汇报原版 **`SR`**（`websim-admin` x/15，`appsim` x/13）与 E2E 机制叠加题 **`MechanismPass`**（`websim-admin` x/10，`appsim` x/11）；
+- **`curated`**：拆列汇报原版 **`SR`**（`websim-admin` x/15，`appsim` x/16）与 E2E 机制叠加题 **`MechanismPass`**（`websim-admin` x/10，`appsim` x/14）；
 - **`full`**：汇报官方 **`SR`**（`websim-admin` x/80，`appsim` x/67）、机制题 **`MechanismPass`**（`websim-admin` x/20，`appsim` x/33）、**`qaConfusionMatrix`** 三态混淆矩阵及多维切片（`bySite` / `byApp` / `byModule` / `byLocale` / `byCategory` / `byReadWrite`）；
 - **遥测完整性**：通过 `sessions show <id> --json --no-media`（不支持时自动降级 `--json`）严格解析，失败时不静默归零而是记录 `sessionError` / `telemetryError` / `sessionAvailable` / `telemetryAvailable` / `sessionSource` / `runIds` / `interruptedRunIds` / `telemetryWarnings`，并支持 `.ui.json` 与 `.jsonl.ref` 只读兜底。
 

@@ -7,7 +7,7 @@ The harness uses a symmetric **2-Suite Architecture** backed by independent open
 | Suite | Upstream Benchmark Repo | Target Plugin | `curated` | `full` |
 | :--- | :--- | :--- | :--- | :--- |
 | **`websim-admin`** | [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim) (MIT, Node 24 `node:sqlite`) | `chrome-cdp` | 25 tasks (15 official + 10 E2E mechanics; 17 en + 8 zh; 16 RO + 9 write) | 100 tasks (`curated 25 ⊂ full 100`, [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)) |
-| **`appsim`** | [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (Apache-2.0, KMP/CMP Android + iOS) + cleaned [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4 | `usb-android` | 24 tasks (`18` OmniLife + `6` upstream; 13 official + 11 E2E mechanics) | 100 tasks (`60` OmniLife + `40` upstream Top-4, [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)) |
+| **`appsim`** | [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (Apache-2.0, KMP/CMP Android + iOS, `v2.1.0` commercial bilingual UI) + cleaned [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4 | `usb-android` | 30 tasks (`24` OmniLife [`18 zh + 6 en`] + `6` upstream; 16 official + 14 E2E mechanics) | 100 tasks (`curated 30 ⊂ full 100`: `60` OmniLife [`45 zh + 15 en`] + `40` upstream Top-4; 100/100 8-field tiered budgets, [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)) |
 
 - All suites run on the pure ESM SDK in `evals/sdk/` with **Five-Dimensional Radar v2** scoring and single-dimension red-line caps. See [evaluation-architecture.md](evaluation-architecture.md) for the complete architecture, SDK contracts, task tables, and scoring formulas.
 - Both suites are reproducible from a clean machine using only the commands in this document. AppSim blacklist filtering lives inside `evals/suites/appsim/presets.mjs`, so always clone the official upstream `Acrab-Agentic-Labs/AppSim` repo without any fork.
@@ -195,7 +195,7 @@ node core/dist/cli.mjs devices list --json
 
 One command downloads locked GitHub Release APKs into `~/.cache/anyscreendive-benchmarks/appsim-apks/` and installs them through `usb-android`'s `install_app` tool (`adb install -r`):
 
-- **`curated` & `full` default set needs 5 APKs (~366 MB)**: `AnyScreenDive/OmniLife-AppSim` `v2.0.0` (`omnilife-debug.apk`, 11.7 MB, `minSdk 26`) + cleaned Top-4 upstream APKs (`AppSim-JD` `V1.0.0`, `AppSim-Wechat-V2` `v1.0.2`, `AppSim-Eleme` `v1.0.1`, `AppSim-TencentMeeting` `v1.0.5`).
+- **`curated` & `full` default set needs 5 APKs (~366 MB)**: `AnyScreenDive/OmniLife-AppSim` `v2.1.0` (`omnilife-debug.apk`, 11.7 MB, `minSdk 26`, bilingual `zh`/`en` commercial UI) + cleaned Top-4 upstream APKs (`AppSim-JD` `V1.0.0`, `AppSim-Wechat-V2` `v1.0.2`, `AppSim-Eleme` `v1.0.1`, `AppSim-TencentMeeting` `v1.0.5`).
 - **`upstream-557` legacy passthrough** still supports all 9 upstream APKs via `--apps`.
 - **Local APK override (zero Release round-trip during development)**: pass `--local-apk omnilife=/path/to/androidApp-debug.apk` (repeatable or comma-separated) or export `ASD_APPSIM_LOCAL_APK_OMNILIFE=/path/to/androidApp-debug.apk`.
 - **48-way Redroid concurrency**: `evals/suites/appsim/omnilife-client.mjs` dynamically binds `adb -s <serial> forward tcp:0 tcp:18765`, polls `/__eval/health`, cleans up `forward --remove`, and falls back to `adb exec-out run-as dev.omnilife.app cat files/eval_state.json` if the app process terminates.
@@ -238,12 +238,12 @@ node evals/run.mjs --suite appsim --preset curated \
 # 3. Deterministic non-LLM Golden Sanity Gate for OmniLife-AppSim (15 checks)
 node <workspace>/OmniLife-AppSim/golden-scripts/run-golden-sanity.mjs --device 127.0.0.1:5555
 
-# 4. curated: 24 tasks (18 OmniLife + 6 upstream; 13 official + 11 E2E mechanics)
+# 4. curated: 30 tasks (24 OmniLife [18 zh + 6 en] + 6 upstream; 16 official + 14 E2E mechanics)
 node evals/run.mjs --suite appsim --preset curated \
   --device usb-android:127.0.0.1:5555 \
   --out-dir ./temp_data/eval-runs/android-curated
 
-# 5. full: 100 tasks (60 OmniLife + 40 upstream Top-4)
+# 5. full: 100 tasks (60 OmniLife [45 zh + 15 en] + 40 upstream Top-4; 100/100 8-field tiered budgets)
 node evals/run.mjs --suite appsim --preset full \
   --device usb-android:127.0.0.1:5555 \
   --out-dir ./temp_data/eval-runs/android-full

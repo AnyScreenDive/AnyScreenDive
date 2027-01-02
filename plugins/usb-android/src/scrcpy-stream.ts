@@ -16,6 +16,7 @@ import { type AdbClient, type PathResolver, getAdbStateHint } from "./adb.ts";
 import { isAbortError, raceCallerAbort, throwIfAborted, toAbortError, toErrorMessage } from "./errors.ts";
 import {
   ANDROID_INPUT_ERROR_CODES,
+  classifyScreencapOutput,
   deviceOfflineError,
   inputDispatchError,
   serializeClipboardPacket,
@@ -36,14 +37,13 @@ import {
   computeScrollSegment,
   createScrcpyOptions,
   isAllDigits,
-  isPngBuffer,
-  isPrintableAscii,
   mapPointerButton,
   mapSystemKeyWithMetaToAndroid,
   mapW3cKeyToAndroid,
   normalizePointerCoords,
   parsePngDimensions,
   reduceTouchContact,
+  segmentAsciiTextInput,
   type OspVideoPacket,
   type ScrcpyQualityPreset,
   type TouchContactState,
@@ -383,21 +383,8 @@ export class ScrcpyDeviceSession {
       signal,
     });
     throwIfAborted(signal);
-    if (res.exitCode !== 0 || res.stdout.byteLength === 0) {
-      throw new OspPluginError({
-        status: 500,
-        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
-        message: res.stderr.trim() || `screencap failed for ${this.serial}`,
-      });
-    }
-    if (!isPngBuffer(res.stdout)) {
-      const preview = Buffer.from(res.stdout.subarray(0, 120)).toString("utf8").replace(/\s+/g, " ").trim();
-      throw new OspPluginError({
-        status: 500,
-        errorCode: CORE_ERROR_CODES.INTERNAL_ERROR,
-        message: `screencap returned invalid PNG data for ${this.serial}${preview ? `: ${preview}` : ""}`,
-      });
-    }
+    const captureErr = classifyScreencapOutput(this.serial, res);
+    if (captureErr) throw captureErr;
     const dims = parsePngDimensions(res.stdout);
     return {
       mimeType: "image/png",
@@ -629,28 +616,33 @@ export class ScrcpyDeviceSession {
     }
   }
 
+  private releaseTouchBestEffort(nx: number, ny: number, transport: ActiveTransport | null = this.active): void {
+    if (!transport || transport.controlSocket.destroyed || !transport.controlSocket.writable) return;
+    try {
+      const pt = normalizePointerCoords(nx, ny, this.width || 1080, this.height || 2400);
+      transport.controlSocket.write(
+        transport.serializer.injectTouch({
+          action: AndroidMotionEventAction.Up,
+          pointerId: 0n,
+          pointerX: pt.x,
+          pointerY: pt.y,
+          videoWidth: pt.videoWidth,
+          videoHeight: pt.videoHeight,
+          pressure: 0,
+          actionButton: 0,
+          buttons: 0,
+        }),
+      );
+    } catch {
+      // Best-effort pointer release; never mask caller or teardown errors.
+    }
+  }
+
   private async teardownActive(): Promise<void> {
     const active = this.active;
     this.active = null;
-    if (active && this.contact.phase === "down" && !active.controlSocket.destroyed && active.controlSocket.writable) {
-      try {
-        const pt = normalizePointerCoords(this.contact.x, this.contact.y, this.width || 1080, this.height || 2400);
-        active.controlSocket.write(
-          active.serializer.injectTouch({
-            action: AndroidMotionEventAction.Up,
-            pointerId: 0n,
-            pointerX: pt.x,
-            pointerY: pt.y,
-            videoWidth: pt.videoWidth,
-            videoHeight: pt.videoHeight,
-            pressure: 0,
-            actionButton: 0,
-            buttons: 0,
-          }),
-        );
-      } catch {
-        // Ignore teardown write failures.
-      }
+    if (active && this.contact.phase === "down") {
+      this.releaseTouchBestEffort(this.contact.x, this.contact.y, active);
     }
     this.contact = { phase: "idle", generation: this.contact.generation + 1 };
     if (active) {
@@ -708,7 +700,6 @@ export class ScrcpyDeviceSession {
         if (event.action === "hover") return;
         const reduced = reduceTouchContact(this.contact, { type: event.action, x: event.x, y: event.y });
         if (!reduced.accept || reduced.action === undefined) return;
-        this.contact = reduced.nextState;
         const coords = normalizePointerCoords(event.x, event.y, this.width || 1080, this.height || 2400);
         const pressed = event.action === "down" || event.action === "move";
         const btn = mapPointerButton(event.button);
@@ -716,6 +707,7 @@ export class ScrcpyDeviceSession {
           this.getSerializer().injectTouch({ action: reduced.action, pointerId: BigInt(event.pointerId ?? 0), pointerX: coords.x, pointerY: coords.y, videoWidth: coords.videoWidth, videoHeight: coords.videoHeight, pressure: pressed ? 1 : 0, actionButton: btn, buttons: pressed ? btn : 0 }),
           signal,
         );
+        this.contact = reduced.nextState;
         return;
       }
       case "scroll": {
@@ -734,8 +726,16 @@ export class ScrcpyDeviceSession {
           }
           return;
         }
-        if (isPrintableAscii(event.text)) {
-          this.writeControl(this.getSerializer().injectText(event.text), signal);
+        const asciiSegments = segmentAsciiTextInput(event.text);
+        if (asciiSegments) {
+          for (const seg of asciiSegments) {
+            throwIfAborted(signal);
+            if (seg.kind === "text") {
+              this.writeControl(this.getSerializer().injectText(seg.value), signal);
+            } else {
+              await this.pressKeyCode(seg.keyCode, 0, 30, signal);
+            }
+          }
           return;
         }
         const packet = serializeClipboardPacket(
@@ -793,11 +793,28 @@ export class ScrcpyDeviceSession {
   private async performSwipe(nx1: number, ny1: number, nx2: number, ny2: number, signal?: AbortSignal): Promise<void> {
     const startGen = this.contact.generation;
     await this.dispatchSingleInput({ type: "pointer", action: "down", x: nx1, y: ny1 }, signal);
-    for (let i = 1; i <= SCROLL_SWIPE_STEPS; i++) {
-      await delay(SCROLL_SWIPE_STEP_MS, undefined, { signal });
-      if (this.contact.generation !== startGen + 1) return;
-      const t = i / SCROLL_SWIPE_STEPS;
-      await this.dispatchSingleInput({ type: "pointer", action: i === SCROLL_SWIPE_STEPS ? "up" : "move", x: nx1 + (nx2 - nx1) * t, y: ny1 + (ny2 - ny1) * t }, signal);
+    let lastX = nx1;
+    let lastY = ny1;
+    let released = false;
+    try {
+      for (let i = 1; i <= SCROLL_SWIPE_STEPS; i++) {
+        await delay(SCROLL_SWIPE_STEP_MS, undefined, { signal });
+        if (this.contact.generation !== startGen + 1) {
+          released = true;
+          return;
+        }
+        const t = i / SCROLL_SWIPE_STEPS;
+        lastX = nx1 + (nx2 - nx1) * t;
+        lastY = ny1 + (ny2 - ny1) * t;
+        const isFinal = i === SCROLL_SWIPE_STEPS;
+        await this.dispatchSingleInput({ type: "pointer", action: isFinal ? "up" : "move", x: lastX, y: lastY }, signal);
+        if (isFinal) released = true;
+      }
+    } finally {
+      if (!released) {
+        this.releaseTouchBestEffort(lastX, lastY);
+        this.contact = reduceTouchContact(this.contact, { type: "reset" }).nextState;
+      }
     }
   }
 }
