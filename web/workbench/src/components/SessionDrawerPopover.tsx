@@ -24,13 +24,9 @@ export function getPlatformBadge(
   return { label: platform?.trim() || t("common.unknown", "Unknown"), cls: "is-neutral" };
 }
 
-const GENERIC_SESSION_ID_RE = /^(?:sess-[0-9a-f-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+import { formatSessionTitle } from "./sessionHelpers.ts";
 
-export function formatSessionTitle(rawTitle: string | undefined, sessionId: string, fallback: string): string {
-  const trimmed = rawTitle?.trim() ?? "";
-  if (!trimmed || trimmed === sessionId || GENERIC_SESSION_ID_RE.test(trimmed)) return fallback;
-  return trimmed;
-}
+export { formatSessionTitle };
 
 export function formatShortDeviceId(raw?: string | null): string {
   const s = (raw ?? "").trim();

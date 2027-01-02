@@ -31,6 +31,7 @@ import {
   type OspStreamSession,
   type OspStreamSink,
   type PluginId,
+  type ScreenshotOptions,
   type SpawnProviderManifest,
   type ToolCallRequest,
   type ToolCallResponse,
@@ -333,7 +334,7 @@ export class SpawnSupervisor implements DeviceDriverPort {
   async releaseLease(deviceId: DeviceId, options?: OspCallOptions): Promise<void> {
     return this.requireAdapter().releaseLease(deviceId, options);
   }
-  async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
+  async screenshot(deviceId: DeviceId, options?: ScreenshotOptions): Promise<DeviceScreenshotResponse> {
     return this.requireAdapter().screenshot(deviceId, options);
   }
   async createDevice(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO> {

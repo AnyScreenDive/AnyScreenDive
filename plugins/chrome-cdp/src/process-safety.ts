@@ -494,6 +494,37 @@ export function shouldDisableChromeSandbox(
   return { disable: false, reason: "default" };
 }
 
+export function mergeChromeDisableFeatures(args: readonly string[], features: readonly string[]): string[] {
+  const merged = new Set<string>();
+  for (const arg of args) {
+    if (!arg.startsWith("--disable-features=")) continue;
+    for (const item of arg.slice("--disable-features=".length).split(",")) {
+      const trimmed = item.trim();
+      if (trimmed) merged.add(trimmed);
+    }
+  }
+  for (const feature of features) {
+    const trimmed = feature.trim();
+    if (trimmed) merged.add(trimmed);
+  }
+  if (merged.size === 0) return [...args];
+  const flag = `--disable-features=${[...merged].join(",")}`;
+  let emitted = false;
+  const out: string[] = [];
+  for (const arg of args) {
+    if (arg.startsWith("--disable-features=")) {
+      if (!emitted) {
+        out.push(flag);
+        emitted = true;
+      }
+    } else {
+      out.push(arg);
+    }
+  }
+  if (!emitted) out.push(flag);
+  return out;
+}
+
 export function buildManagedChromeLaunchArgs(opts: {
   userDataDir: string;
   profileDirectory?: string;
@@ -513,39 +544,43 @@ export function buildManagedChromeLaunchArgs(opts: {
     opts.logger?.warn(`Launching Chromium with --no-sandbox (reason=${sandbox.reason})`);
   }
   const initialUrl = opts.initialUrl || "about:blank";
-  return [
-    ...(opts.waylandKiosk
-      ? [
-          "--ozone-platform=wayland",
-          "--enable-features=UseOzonePlatform",
-          "--kiosk",
-          "--test-type",
-          "--disable-infobars",
-          "--disable-session-crashed-bubble",
-          "--hide-crash-restore-bubble",
-          "--disable-gpu",
-        ]
-      : opts.headless !== false
-        ? ["--headless=new"]
-        : []),
-    "--disable-smooth-scrolling",
-    "--remote-debugging-port=0",
-    "--remote-debugging-address=127.0.0.1",
-    `--user-data-dir=${opts.userDataDir}`,
-    `--profile-directory=${opts.profileDirectory || "Default"}`,
-    `--window-size=${opts.viewportWidth},${opts.viewportHeight}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--no-service-autorun",
-    "--disable-sync",
-    "--disable-dev-shm-usage",
-    ...(platform === "linux" ? ["--password-store=basic"] : []),
-    `--proxy-bypass-list=${DEFAULT_PROXY_BYPASS}`,
-    ...(sandbox.disable ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
-    initialUrl,
-  ];
+  const flags = mergeChromeDisableFeatures(
+    [
+      ...(opts.waylandKiosk
+        ? [
+            "--ozone-platform=wayland",
+            "--enable-features=UseOzonePlatform",
+            "--kiosk",
+            "--test-type",
+            "--disable-infobars",
+            "--disable-session-crashed-bubble",
+            "--hide-crash-restore-bubble",
+            "--disable-gpu",
+          ]
+        : opts.headless !== false
+          ? ["--headless=new"]
+          : []),
+      "--disable-smooth-scrolling",
+      "--overscroll-history-navigation=0",
+      "--remote-debugging-port=0",
+      "--remote-debugging-address=127.0.0.1",
+      `--user-data-dir=${opts.userDataDir}`,
+      `--profile-directory=${opts.profileDirectory || "Default"}`,
+      `--window-size=${opts.viewportWidth},${opts.viewportHeight}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--no-service-autorun",
+      "--disable-sync",
+      "--disable-dev-shm-usage",
+      ...(platform === "linux" ? ["--password-store=basic"] : []),
+      `--proxy-bypass-list=${DEFAULT_PROXY_BYPASS}`,
+      ...(sandbox.disable ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
+    ],
+    ["OverscrollHistoryNavigation"],
+  );
+  return [...flags, initialUrl];
 }
 
 export async function spawnManagedChromeProcess(opts: {

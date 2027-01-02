@@ -1,4 +1,4 @@
-import { L, type Rec, isEn } from "./store.ts";
+import { ACTIVE_STAGES, L, M, type Rec, STAGES, isEn } from "./store.ts";
 
 const STATUS_ZH: Record<string, string> = {
   pass: "通过", fail: "失败", impossible: "无法判定", inconclusive: "无法判定",
@@ -197,12 +197,36 @@ export function verdictPillInfo(meta: Rec): [string, string] {
   return ["is-pass", L("✓ All passed", "✓ 全部通过")];
 }
 
+export function resolveRunTitle(): string {
+  const candidates = [metaTitle(M), M.goal, M.prompt, M.case_name];
+  for (const c of candidates) {
+    const t = String(c ?? "").trim();
+    if (t && t.toLowerCase() !== "adhoc") return t;
+  }
+  const firstStage = ACTIVE_STAGES[0] ?? STAGES[0];
+  const stageGoal = stageTitle(firstStage);
+  if (stageGoal && !/^(?:阶段|Stage)\s+\d+$/i.test(stageGoal)) return stageGoal;
+  const rid = String(M.run_id ?? "").trim();
+  if (rid) {
+    const m = rid.match(/^run-\d+-([0-9a-f]{6,})$/i);
+    return m ? `run-…${m[1]}` : rid;
+  }
+  return L("Ad-hoc run", "即时任务");
+}
+
 export function localizeForensicsHtml(rawHtml: string): string {
-  if (!isEn()) return rawHtml;
-  return rawHtml
-    .replace(/DevTool 失败取证/g, "DevTool failure forensics")
-    .replace(/1:1 高清裁切复核（(\d+)）/g, "1:1 HD crop review ($1)")
-    .replace(/1:1 高清裁切 #(\d+)/g, "1:1 HD crop #$1");
+  const en = isEn();
+  let out = rawHtml.replace(
+    /(<span\b[^>]*\bdata-i18n-en="([^"]*)"[^>]*\bdata-i18n-zh="([^"]*)"[^>]*>)[\s\S]*?(<\/span>)/g,
+    (_, open: string, enTxt: string, zhTxt: string, close: string) => `${open}${en ? enTxt : zhTxt}${close}`,
+  );
+  if (en) {
+    out = out
+      .replace(/DevTool 失败取证/g, "DevTools Failure Forensics")
+      .replace(/1:1 高清裁切复核（(\d+)）/g, "1:1 HD crop review ($1)")
+      .replace(/1:1 高清裁切 #(\d+)/g, "1:1 HD crop #$1");
+  }
+  return out;
 }
 
 export function videoErrorMessage(code: string | null): { title: string; detail: string } {

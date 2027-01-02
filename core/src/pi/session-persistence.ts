@@ -591,17 +591,38 @@ export class ChatMediaAssetStore {
     return path.join(this.mediaRoot, ChatMediaAssetStore.sanitizeSessionComponent(sessionId));
   }
 
+  computeImageAssetRef(
+    sessionId: string,
+    bytes: Uint8Array,
+    mimeType: string,
+  ): {
+    readonly normMime: string;
+    readonly safeSession: string;
+    readonly hash: string;
+    readonly filename: string;
+    readonly relativePath: string;
+    readonly url: string;
+  } {
+    const normMime = ChatMediaAssetStore.normalizedMimeType(mimeType);
+    const ext = MIME_EXT[normMime] ?? "jpg";
+    const safeSession = ChatMediaAssetStore.sanitizeSessionComponent(sessionId);
+    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, this.hashLength);
+    const filename = `${hash}.${ext}`;
+    const relativePath = `${MEDIA_PREFIX}/${safeSession}/${filename}`;
+    return { normMime, safeSession, hash, filename, relativePath, url: `/${relativePath}` };
+  }
+
   async putImage(
     sessionId: string,
     bytes: Uint8Array,
     mimeType: string,
     name = "image",
   ): Promise<ChatImageAttachment> {
-    const normMime = ChatMediaAssetStore.normalizedMimeType(mimeType);
-    const ext = MIME_EXT[normMime] ?? "jpg";
-    const safeSession = ChatMediaAssetStore.sanitizeSessionComponent(sessionId);
-    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, this.hashLength);
-    const filename = `${hash}.${ext}`;
+    const { normMime, safeSession, hash, filename, relativePath, url } = this.computeImageAssetRef(
+      sessionId,
+      bytes,
+      mimeType,
+    );
     const dir = path.join(this.mediaRoot, safeSession);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const fullPath = path.join(dir, filename);
@@ -615,14 +636,13 @@ export class ChatMediaAssetStore {
     } catch {
       await writeFile(fullPath, bytes, { mode: 0o600 });
     }
-    const relativePath = `${MEDIA_PREFIX}/${safeSession}/${filename}`;
     return {
       id: randomUUID(),
       name,
       mimeType: normMime,
       assetId: hash,
       relativePath,
-      url: `/${relativePath}`,
+      url,
       byteSize: bytes.byteLength,
     };
   }

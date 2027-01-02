@@ -18,6 +18,7 @@ import {
   formatReportTitle,
   resolveOutcome,
   resolveReportWallDisplay,
+  resolveStageRatio,
   selectDetailForActiveRun,
   type OutcomeKey,
   type PlatformFilter,
@@ -186,8 +187,10 @@ export function ReportHistorySidebar({
                 item,
                 selectDetailForActiveRun(activeDetail, itemRunId),
               );
-              const showStageRatio =
-                item.totalStages !== undefined && !(outcome === "running" && item.totalStages === 0);
+              const stageRatio = resolveStageRatio(
+                item,
+                selectDetailForActiveRun(activeDetail, itemRunId),
+              );
               return (
                 <div
                   key={item.id}
@@ -237,10 +240,16 @@ export function ReportHistorySidebar({
                       {item.platform && (
                         <span className="whitespace-nowrap">{platformLabel(item.platform)}</span>
                       )}
-                      {showStageRatio && (
-                        <span className="whitespace-nowrap">
-                          {item.passedStages ?? item.passed_stages ?? item.stagesPassed ?? 0}/
-                          {item.totalStages}
+                      {stageRatio && (
+                        <span
+                          className="whitespace-nowrap"
+                          title={
+                            stageRatio.unverified > 0
+                              ? `${stageRatio.passed}/${stageRatio.total} (${stageRatio.unverified} unverified)`
+                              : undefined
+                          }
+                        >
+                          {stageRatio.passed}/{stageRatio.total}
                         </span>
                       )}
                       {(() => {

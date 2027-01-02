@@ -18,34 +18,13 @@ import {
   OspLiveViewEndpointSchema,
   OspManifestSchema,
   OspUpdateProfileResponseSchema,
-  ToolCallResponseSchema,
-  ToolProgressEventSchema,
-  decodeFrameHeader,
-  type DeviceDTO,
-  type DeviceId,
-  type DeviceInputEvent,
-  type DeviceInputResponse,
-  type DeviceLeaseRequest,
-  type DeviceLeaseResponse,
-  type DeviceScreenshotResponse,
-  type GenerationId,
-  type HostResumeEvent,
-  type InstanceConfig,
-  type OspCallOptions,
-  type OspImportProfilesResponse,
-  type OspListProfilesResponse,
-  type OspLiveViewEndpoint,
-  type OspManifest,
-  type OspProfileImportInput,
-  type OspResolveLiveViewOptions,
-  type OspStreamSession,
-  type OspUpdateProfileRequest,
-  type OspUpdateProfileResponse,
-  type OspStreamSink,
-  type PluginId,
-  type ToolCallRequest,
-  type ToolCallResponse,
-  type ToolkitSpec,
+  ToolCallResponseSchema, ToolProgressEventSchema, decodeFrameHeader, normalizeScreenshotOptions,
+  type DeviceDTO, type DeviceId, type DeviceInputEvent, type DeviceInputResponse, type DeviceLeaseRequest,
+  type DeviceLeaseResponse, type DeviceScreenshotResponse, type GenerationId, type HostResumeEvent,
+  type InstanceConfig, type OspCallOptions, type OspImportProfilesResponse, type OspListProfilesResponse,
+  type OspLiveViewEndpoint, type OspManifest, type OspProfileImportInput, type OspResolveLiveViewOptions,
+  type OspStreamSession, type OspUpdateProfileRequest, type OspUpdateProfileResponse, type OspStreamSink,
+  type PluginId, type ScreenshotOptions, type ToolCallRequest, type ToolCallResponse, type ToolkitSpec,
 } from "@anyscreendive/protocol";
 import { isLinkLocalOrMetadataIp, isLoopbackUrl, type CoreLogger } from "../shared/utils.ts";
 import { OspHttpError, type DeviceDriverPort } from "./types.ts";
@@ -357,13 +336,13 @@ export class HttpOspPluginAdapter implements DeviceDriverPort {
     );
   }
 
-  async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
-    const raw = await this.requestJson(
-      "GET",
-      `devices/${encodeURIComponent(deviceId)}/screenshot`,
-      undefined,
-      options,
-    );
+  async screenshot(deviceId: DeviceId, options?: ScreenshotOptions): Promise<DeviceScreenshotResponse> {
+    const qs = new URLSearchParams();
+    const norm = normalizeScreenshotOptions(options);
+    if (norm.maxEdge !== undefined) qs.set("maxEdge", String(norm.maxEdge));
+    if (norm.quality !== undefined) qs.set("quality", String(norm.quality));
+    const q = qs.toString();
+    const raw = await this.requestJson("GET", `devices/${encodeURIComponent(deviceId)}/screenshot${q ? `?${q}` : ""}`, undefined, options);
     return DeviceScreenshotResponseSchema.parse(raw);
   }
 

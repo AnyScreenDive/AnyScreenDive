@@ -12,6 +12,7 @@ import {
   type AgUiEvent,
   type AgUiEventType,
   type GalleryItem,
+  type InlineImageUrlResolver,
   type TokenUsage,
   type TurnPhase,
 } from "./pure-agui.ts";
@@ -36,6 +37,7 @@ export interface TurnEventAccumulatorOptions {
   readonly localizeStatus?: (key: "compacting" | "compaction_failed", detail?: string) => string;
   readonly summarizeToolArgs?: (toolName: string, args: unknown) => string;
   readonly synthesizeSurfaces?: typeof synthesizeSurfacesForToolOutcome;
+  readonly resolveInlineImageUrl?: InlineImageUrlResolver;
 }
 
 function asRec(value: unknown): Record<string, unknown> | null {
@@ -405,6 +407,7 @@ export class TurnEventAccumulator {
         ok,
         result: ev.result,
         existingGalleryItems: this.state.gallery,
+        resolveImageUrl: this.deps.resolveInlineImageUrl,
       });
       this.state.gallery = synthesized.nextGalleryItems;
       for (const surface of synthesized.surfaces) {

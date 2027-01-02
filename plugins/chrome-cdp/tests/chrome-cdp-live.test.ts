@@ -860,4 +860,57 @@ describe("chrome-cdp live headless integration", async () => {
     await assert.rejects(() => tool("set_file_input", { selector: "#not-file", files: ["sample.txt"] }), (e: unknown) => e instanceof OspPluginError && e.errorCode === "INVALID_FILE_INPUT");
     await plugin.deleteDevice!(device.id);
   });
+
+  it("prevents horizontal overscroll navigation drift on wide tables", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const cells = Array.from({ length: 24 }, (_, i) => `<th style="min-width:160px;padding:12px">Col ${i}</th>`).join("");
+    const { plugin, baseUrl, device, tool } = await startFixture(cleanup, "asd-chrome-overscroll-", (req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      if (req.url === "/wide-table") {
+        res.end(`<!doctype html><html><body style="margin:0"><div id="wrap" style="width:100vw;overflow-x:auto"><table style="border-collapse:collapse"><thead><tr>${cells}</tr></thead></table></div></body></html>`);
+        return;
+      }
+      res.end("<html><body>Start</body></html>");
+    }, { viewportWidth: 800, viewportHeight: 600 }, false);
+    assert.ok((await tool("navigate", { url: `${baseUrl}/wide-table` })).data?.committed);
+    const ep = plugin.getDebugEndpoint(device.id)!;
+    const cdp = await CDP({ host: "127.0.0.1", port: ep.cdpPort, target: ep.activeTargetId!, local: true });
+    cleanup.defer(() => cdp.close());
+    const histLen = (await cdp.Runtime.evaluate({ expression: "history.length", returnByValue: true })).result?.value as number;
+    assert.ok(histLen >= 2, `Expected history entry behind /wide-table, got ${histLen}`);
+    for (let i = 0; i < 10; i += 1) {
+      await plugin.sendInput(device.id, [{ type: "scroll", x: 0.5, y: 0.05, deltaX: i % 2 === 0 ? -1200 : 1200, deltaY: 0 }]);
+    }
+    await plugin.sendInput(device.id, [
+      { type: "pointer", action: "down", x: 0.1, y: 0.05, button: "left" },
+      { type: "pointer", action: "move", x: 0.9, y: 0.05 },
+      { type: "pointer", action: "up", x: 0.9, y: 0.05, button: "left" },
+      { type: "pointer", action: "down", x: 0.9, y: 0.05, button: "left" },
+      { type: "pointer", action: "move", x: 0.1, y: 0.05 },
+      { type: "pointer", action: "up", x: 0.1, y: 0.05, button: "left" },
+    ]);
+    const href = (await cdp.Runtime.evaluate({ expression: "location.href", returnByValue: true })).result?.value;
+    assert.equal(href, `${baseUrl}/wide-table`);
+    await plugin.deleteDevice!(device.id);
+  });
+
+  it("scales screenshots natively via CDP clip.scale and applies requested quality", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const rows = Array.from({ length: 40 }, (_, r) => `<tr>${Array.from({ length: 10 }, (_, c) => `<td style="padding:8px;border:1px solid #cbd5e1;background:${(r + c) % 2 ? "#e2e8f0" : "#fff"}">R${r}C${c}</td>`).join("")}</tr>`).join("");
+    const { plugin, device } = await startFixture(cleanup, "asd-chrome-scaled-shot-", (_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><html><body style="margin:0;font-family:sans-serif"><table style="border-collapse:collapse">${rows}</table></body></html>`);
+    }, { viewportWidth: 1920, viewportHeight: 1080, deviceScaleFactor: 2 });
+    const full = await plugin.screenshot(device.id);
+    const s1280q60 = await plugin.screenshot(device.id, { maxEdge: 1280, quality: 60 });
+    const s1280q90 = await plugin.screenshot(device.id, { maxEdge: 1280, quality: 90 });
+    const s1024q60 = await plugin.screenshot(device.id, { maxEdge: 1024, quality: 60 });
+    const noUpscale = await plugin.screenshot(device.id, { maxEdge: 4096 });
+    assert.deepEqual([full.width, full.height], [2560, 1440]);
+    assert.deepEqual([s1280q60.width, s1280q60.height, s1280q60.meta?.logicalWidth, s1280q60.meta?.logicalHeight], [1280, 720, 1920, 1080]);
+    assert.deepEqual([s1024q60.width, s1024q60.height], [1024, 576]);
+    assert.deepEqual([noUpscale.width, noUpscale.height], [2560, 1440]);
+    assert.ok(s1280q60.dataBase64.length < full.dataBase64.length * 0.5, `Expected scaled shot <50% bytes (${s1280q60.dataBase64.length} vs ${full.dataBase64.length})`);
+    assert.ok(s1280q90.dataBase64.length > s1280q60.dataBase64.length, "Expected q90 larger than q60");
+    await plugin.deleteDevice!(device.id);
+  });
 });

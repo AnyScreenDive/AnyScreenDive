@@ -11,6 +11,7 @@ import { formatBridgedToolResultContent, formatSkydiveResultSummary, MAX_SKYDIVE
 import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "../src/pi/pure-write-action.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { PluginTimeoutError, type DeviceDriverPort } from "../src/plugins/types.ts";
+import { shouldEnterPiSummaryWrapUp } from "../src/skydive/budget.ts";
 import { createInitialRunCard, reduceSkydiveEvent, type SkydiveRunCardState } from "../src/skydive/live-reducer.ts";
 import type { SkydiveRunResult } from "../src/skydive/runner.ts";
 
@@ -404,4 +405,22 @@ test("appCatalog resolves open_app/stop_app/run_skydive_case args and forwards C
   assert.ok(text.includes("No write side effects occurred; visual fallback is safe."));
   assert.ok(text.includes("hint: use tap"));
   assert.equal(capReply.details.hint, "use tap");
+});
+
+test("shouldEnterPiSummaryWrapUp enforces [15, 22]s reserve and device_screenshot stores mediaUrl", async () => {
+  assert.deepEqual(shouldEnterPiSummaryWrapUp(null, 120, 1_000), { active: false, remainingSec: Number.POSITIVE_INFINITY, reserveSec: 0 });
+  assert.deepEqual([shouldEnterPiSummaryWrapUp(1_060_000, 60, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_120_000, 120, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_180_000, 180, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_220_000, 220, 1_000_000).reserveSec, shouldEnterPiSummaryWrapUp(1_300_000, 300, 1_000_000).reserveSec], [15, 15, 18, 22, 22]);
+  assert.equal(shouldEnterPiSummaryWrapUp(1_015_000, 120, 1_000_000).active, true);
+  assert.equal(shouldEnterPiSummaryWrapUp(1_016_000, 120, 1_000_000).active, false);
+  for (const tinySec of [2, 10, 30]) {
+    const res = shouldEnterPiSummaryWrapUp(1_000 + tinySec * 1000, tinySec, 1_000);
+    assert.ok(res.reserveSec < tinySec * 0.4 && res.active === false, `tinySec=${tinySec} reserve=${res.reserveSec}`);
+  }
+  const seenBytes: number[] = [];
+  const shotCtx = makeCtx(makeRunResult(createInitialRunCard({ runId: "r-img", title: "Img", runDirectoryPath: "/tmp/r-img" })), {
+    port: { listDevices: async () => [], listTools: async () => [], screenshot: async () => ({ ok: true, mimeType: "image/jpeg", width: 100, height: 80, timestampMs: 1, generation: 1, dataBase64: Buffer.alloc(16, 7).toString("base64") }) },
+    persistImage: async (bytes: Uint8Array) => { seenBytes.push(bytes.byteLength); return "/chat-media/sess-evidence/abc123.jpg"; },
+  });
+  const reply = await createHostTools(shotCtx).find((t) => t.name === "device_screenshot")!.execute("c-shot", {});
+  assert.deepEqual([seenBytes, reply.details.mediaUrl, reply.content[1]?.type], [[16], "/chat-media/sess-evidence/abc123.jpg", "image"]);
 });

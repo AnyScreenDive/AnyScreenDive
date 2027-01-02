@@ -877,3 +877,26 @@ test("CoreRuntime.triggerHostResume coalesces concurrent wakes with 3s cooldown 
     assert.equal(hostEvents[0]?.jumpMs, 9_100);
   } finally { ctrlWs.close(); }
 });
+
+test("screenshot route forwards bounded maxEdge/quality through resilience and http adapter", async () => {
+  const seenUrls: string[] = [];
+  const stub = http.createServer((req, res) => {
+    seenUrls.push(req.url ?? "");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/manifest") return void res.end(JSON.stringify({ ospVersion: "1", pluginId: "shot-plug", name: "Shot", version: "1.0.0", providerKind: "http-provider", features: [] }));
+    if (req.url === "/devices") return void res.end(JSON.stringify({ devices: [] }));
+    res.end(JSON.stringify({ ok: true, mimeType: "image/jpeg", width: 800, height: 600, timestampMs: 1, dataBase64: "AA==" }));
+  });
+  await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+  const port = (stub.address() as { port: number }).port;
+  const pluginId = parsePluginId("shot-plug");
+  try {
+    await handle.runtime.pluginRegistry.registerDynamicPlugin({ ospVersion: "1", id: pluginId, name: "Shot", baseUrl: `http://127.0.0.1:${port}` });
+    const resp = await fetch(`${handle.baseUrl}/api/v1/devices/shot-plug/dev-1/screenshot?maxEdge=800&quality=70`, { headers: { Authorization: `Bearer ${handle.token}` } });
+    assert.equal(resp.status, 200);
+    assert.ok(seenUrls.includes("/devices/dev-1/screenshot?maxEdge=800&quality=70"), `got ${JSON.stringify(seenUrls)}`);
+  } finally {
+    await handle.runtime.pluginRegistry.unregisterPlugin(pluginId);
+    stub.close();
+  }
+});

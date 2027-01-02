@@ -387,11 +387,19 @@ const RUNNERS = {
     await selectAntd(env, ".ws-filter-grid > :nth-child(3)", "MERIDIAN_WEST_01");
     await selectAntd(env, ".ws-filter-grid > :nth-child(4)", "MERIDIAN_WEST_01_B");
     await clickBtn(env, "Search");
-    await env.sleep(250);
+    await env.waitFor(() => env.evalJs(`(() => {
+      const txt = document.querySelector('[data-testid="billing-rules-table"] tbody')?.innerText || "";
+      return txt.includes("RULE-001") && !txt.includes("RULE-002");
+    })()`), { label: "filtered RULE-001 visible" });
+    await env.sleep(150);
     await selectAntd(env, ".ws-filter-grid > :nth-child(3)", "PACIFIC_EAST_02");
     await selectAntd(env, ".ws-filter-grid > :nth-child(4)", "PACIFIC_EAST_02_A");
     await clickBtn(env, "Search");
-    await env.sleep(250);
+    await env.waitFor(() => env.evalJs(`(() => {
+      const txt = document.querySelector('[data-testid="billing-rules-table"] tbody')?.innerText || "";
+      return txt.includes("RULE-002") && !txt.includes("RULE-001");
+    })()`), { label: "filtered RULE-002 visible" });
+    await env.sleep(150);
     await clickBtn(env, "Reset");
     await env.waitText("RULE-001");
     return ok({ verdict: "pass", firstSubCode: "MERIDIAN_WEST_01_B", secondSubCode: "PACIFIC_EAST_02_A", resetDone: true });

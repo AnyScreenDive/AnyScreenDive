@@ -438,9 +438,10 @@ test("listRunHistory marks running/unwritten runs, resolves goal titles, wall to
     assert.equal(byId.get("run-done")?.status, "running");
     assert.equal(byId.get("run-done")?.isTerminal, false);
     assert.equal(byId.get("run-done")?.title, "Open page");
-    assert.equal(byId.get("run-done")?.stagesPassed, 1);
+    assert.equal(byId.get("run-done")?.stagesPassed, 2);
     assert.equal(byId.get("run-done")?.verifiedStages, 1);
     assert.equal(byId.get("run-done")?.executedUnverifiedStages, 1);
+    assert.equal(byId.get("run-done")?.durationMs, 38827);
     assert.equal(byId.get("run-done")?.wallSec, 5.457);
     assert.equal(byId.get("run-done")?.totalWallSec, 38.827);
     assert.equal(byId.get("run-stage-title")?.title, "Submit order form");

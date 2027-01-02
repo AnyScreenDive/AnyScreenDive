@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { stat, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -310,4 +310,51 @@ test("GET /api/v1/sessions/:sessionId merges the in-flight assistant snapshot wi
   assert.equal(settledSession.activeTurnMessageId, null);
   assert.equal(settledSession.messages.filter((m) => m.id === "asst-turn-snap-1").length, 1);
   assert.equal(settledSession.messages.length, 2);
+});
+
+test("screenshot tool results persist bytes to chat-media and keep .ui.json under 10 KB", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-media-ui-"));
+  const paths = resolveCorePaths({
+    baseDirs: { data: path.join(tmpDir, "data"), config: path.join(tmpDir, "cfg"), cache: path.join(tmpDir, "cache") },
+  });
+  const handle = await startCoreServer({ port: 0, paths, loadPlugins: false, writeAppControl: false, acquireLock: false });
+  try {
+    const sessionId = "sess-media-slim";
+    const ctrl = await handle.runtime.sessionRegistry.getOrCreate({
+      sessionId, pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("dev-1"), platform: "web",
+      cwd: tmpDir, sessionDir: paths.piSessionsDir, mediaRoot: paths.chatMediaDir,
+      port: { listDevices: async () => [], listTools: async () => [] } as never,
+      toolDispatcher: {} as never,
+      llmConfig: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:19999/v1", model: "m", apiKey: "k", statefulKvCache: false },
+      runSkydive: async () => { throw new Error("unused"); },
+      getDefaultSkydiveConfig: () => ({ runsDir: paths.runsDir, ospBaseUrl: "http://127.0.0.1:19999", llm: { baseUrl: "http://127.0.0.1:19999/v1", model: "m" } }),
+    });
+    const emitted: Array<Record<string, unknown>> = [];
+    ctrl.on("event", (ev) => emitted.push(ev as Record<string, unknown>));
+    ctrl.accumulator.beginTurn("turn-img");
+    for (let i = 0; i < 4; i += 1) {
+      const bytes = Buffer.alloc(200_000, i + 1);
+      const id = `tc-shot-${i}`;
+      ctrl.accumulator.handleSessionEvent({ type: "tool_execution_start", toolCallId: id, toolName: "device_screenshot", args: {} });
+      ctrl.accumulator.handleSessionEvent({
+        type: "tool_execution_end", toolCallId: id, toolName: "device_screenshot",
+        result: { content: [{ type: "image", mimeType: "image/jpeg", data: bytes.toString("base64") }], details: { ok: true, width: 800, height: 600 } },
+      });
+    }
+    ctrl.accumulator.finalizeTurn();
+    const snap = ctrl.getActiveTurnSnapshot();
+    const serializedEvents = JSON.stringify(emitted);
+    assert.ok(serializedEvents.includes(`/chat-media/${sessionId}/`) && !serializedEvents.includes("data:image/"));
+    await (ctrl as unknown as { persistAssistantTurn(t: string, m: Record<string, unknown>): Promise<void> }).persistAssistantTurn("Done", { id: "asst-turn-img" });
+    const uiInfo = await stat(path.join(paths.piSessionsDir, `${sessionId}.ui.json`));
+    assert.ok(uiInfo.size < 10_240, `Expected .ui.json < 10 KB, got ${uiInfo.size}`);
+    const proj = await readUiProjection(paths.piSessionsDir, sessionId);
+    const mediaUrl = proj?.messages[0]?.toolCalls?.[0]?.mediaUrl ?? "";
+    assert.ok(mediaUrl.startsWith(`/chat-media/${sessionId}/`) && mediaUrl.endsWith(".jpg"));
+    assert.equal((await stat(path.join(paths.chatMediaDir, mediaUrl.slice("/chat-media/".length)))).size, 200_000);
+    assert.equal(snap, null);
+  } finally {
+    await handle.stop();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

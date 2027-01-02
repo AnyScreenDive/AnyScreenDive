@@ -6,6 +6,7 @@ import {
   DeviceLeaseRequestSchema,
   OSP_FEATURES,
   ToolCallRequestSchema,
+  normalizeScreenshotOptions,
   toIsoTimestampUtc,
   type DeviceInputEvent,
   type GenerationId,
@@ -166,7 +167,11 @@ export function registerDeviceRoutes(app: Hono, deps: DeviceRoutesDeps): void {
     const pluginId = parsePluginParam(c);
     const deviceId = parseDeviceParam(c);
     const plugin = requirePlugin(deps.pluginRegistry, pluginId);
-    const shot = await plugin.screenshot(deviceId, { signal: c.req.raw.signal });
+    const shotOpts = normalizeScreenshotOptions({
+      maxEdge: c.req.query("maxEdge"),
+      quality: c.req.query("quality"),
+    });
+    const shot = await plugin.screenshot(deviceId, { ...shotOpts, signal: c.req.raw.signal });
     return c.json(shot);
   });
 

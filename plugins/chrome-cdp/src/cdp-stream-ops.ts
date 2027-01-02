@@ -51,6 +51,7 @@ export interface CachedJpegFrame {
   readonly height: number;
   readonly generation: number;
   readonly url: string;
+  readonly quality?: number;
   readonly scrollX?: number;
   readonly scrollY?: number;
 }
@@ -62,6 +63,7 @@ export function isCachedJpegFrameValid(
     readonly url: string;
     readonly frameWidth: number;
     readonly frameHeight: number;
+    readonly quality?: number;
     readonly scrollX?: number;
     readonly scrollY?: number;
     readonly dimensionTolerancePx?: number;
@@ -73,6 +75,9 @@ export function isCachedJpegFrameValid(
     frame.url !== expected.url ||
     !isScreenshotDimensionMatch(frame, expected.frameWidth, expected.frameHeight, expected.dimensionTolerancePx ?? 0)
   ) {
+    return false;
+  }
+  if (expected.quality !== undefined && frame.quality !== expected.quality) {
     return false;
   }
   if (expected.scrollX !== undefined && (frame.scrollX === undefined || Math.abs(frame.scrollX - expected.scrollX) > 0.5)) {
@@ -157,7 +162,14 @@ export async function captureSessionJpegScreenshot(opts: {
     url: opts.currentUrl,
     frameWidth: opts.frameWidth,
     frameHeight: opts.frameHeight,
-    ...(validateScroll ? { scrollX: scroll.scrollX, scrollY: scroll.scrollY, dimensionTolerancePx: SCREENSHOT_ROUNDING_TOLERANCE_PX } : {}),
+    ...(validateScroll
+      ? {
+          quality: opts.quality,
+          scrollX: scroll.scrollX,
+          scrollY: scroll.scrollY,
+          dimensionTolerancePx: SCREENSHOT_ROUNDING_TOLERANCE_PX,
+        }
+      : {}),
   };
   const isStateUnchanged = () => (opts.isCurrentSessionState ? opts.isCurrentSessionState() : true);
   const readValidCache = (): CachedJpegFrame | null => {
@@ -208,6 +220,7 @@ export async function captureSessionJpegScreenshot(opts: {
       height: res.height,
       generation: opts.generation,
       url: opts.currentUrl,
+      quality: opts.quality,
       scrollX: res.scrollX,
       scrollY: res.scrollY,
     };

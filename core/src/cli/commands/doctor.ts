@@ -232,14 +232,37 @@ export async function runDoctorCommand(args: string[], ctx: CliContext): Promise
       : {}),
   });
 
-  const ffmpegVer = runtimes.ffmpegPath
-    ? await probeBinary(runtimes.ffmpegPath, ["-version"])
-    : await probeBinary("ffmpeg", ["-version"]);
+  const ffmpegBin = runtimes.ffmpegPath ?? "ffmpeg";
+  const ffmpegVer = await probeBinary(ffmpegBin, ["-version"]);
+  let h264Encoders: string[] = [];
+  if (ffmpegVer) {
+    const encRes = await execa(ffmpegBin, ["-encoders"], {
+      reject: false,
+      timeout: 3_000,
+      windowsHide: true,
+    }).catch(() => null);
+    if (encRes && encRes.exitCode === 0) {
+      const found = new Set<string>();
+      for (const match of encRes.stdout.matchAll(/^\s*V[A-Z.]{5}\s+(libx264|libopenh264|h264_[a-z0-9_]+)\b/gm)) {
+        if (match[1]) found.add(match[1]);
+      }
+      h264Encoders = [...found];
+    }
+  }
+  const hasH264 = h264Encoders.length > 0;
   checks.push({
     id: "ffmpeg",
-    ok: Boolean(ffmpegVer),
-    detail: ffmpegVer ?? "not found",
-    ...(!ffmpegVer ? { hint: "Install ffmpeg for --save-video MP4 recording" } : {}),
+    ok: Boolean(ffmpegVer) && hasH264,
+    detail: !ffmpegVer
+      ? "not found"
+      : hasH264
+        ? `${ffmpegVer} (${ffmpegBin}, encoders=${h264Encoders.join(",")})`
+        : `${ffmpegVer} (${ffmpegBin}, h264=missing)`,
+    ...(!ffmpegVer
+      ? { hint: "Install ffmpeg with libx264/h264 support (e.g. 'brew install ffmpeg' or 'sudo apt install ffmpeg') for --save-video MP4 recording" }
+      : !hasH264
+        ? { hint: "Reinstall ffmpeg with libx264 or h264 encoder support (e.g. 'sudo apt install ffmpeg' or 'brew install ffmpeg') for browser-playable MP4 recording" }
+        : {}),
   });
 
   const { inspectTlsMaterial } = await import("../../server/tls.ts");

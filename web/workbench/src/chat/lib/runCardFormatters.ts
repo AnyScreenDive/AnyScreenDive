@@ -148,8 +148,39 @@ function formatAppToolLabel(rawTail: string): string {
 const RAW_COORD_KV_RE = /\b[xy]\s*=\s*-?\d+(?:\.\d+)?/i;
 const RAW_DONE_PAYLOAD_RE = /^done(?:\s+(?:"[^"]*"|'[^']*'|ok|true|success))?$/i;
 const RAW_APP_TOOL_RE = /^app_tool(?:\s+([\s\S]*))?$/i;
-const RAW_CLICK_COORDS_RE = /^(click|tap|double_click|long_press|hover)\s+(?:\d+(?:\.\d+)?\s+\d+(?:\.\d+)?|x\s*=\s*[\d.]+\s*,?\s*y\s*=\s*[\d.]+.*)$/i;
+const RAW_CLICK_COORDS_RE = /^(click|tap|double_click|long_press|hover|scroll|swipe|drag)\s+(?:-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?)+|x\s*=\s*-?[\d.]+\s*,?\s*y\s*=\s*-?[\d.]+.*)$/i;
+const RAW_SCROLL_VEC_RE = /^scroll\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s.*)?$/i;
+const RAW_SWIPE_VEC_RE = /^swipe\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s.*)?$/i;
+const RAW_WAIT_MS_RE = /^wait(?:\s+|_?)(\d+(?:\.\d+)?)(?:\s*ms)?$/i;
+const RAW_DRAG_COORDS_RE = /^drag\s+-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?)+(?:\s.*)?$/i;
 const RAW_RUN_ECHO_RE = /^Run\s+[A-Za-z]+\s*·\s*\d+\/\d+\s+stage/i;
+const REFLECT_DEBUG_RE = /\s*(?:\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)|\b(?:page_changed|scroll_moved)\s*=\s*(?:true|false)\b|\bd[xy]\s*=\s*-?\d+(?:\.\d+)?)/gi;
+
+function formatScrollDirection(dx: number, dy: number): string {
+  if (Math.abs(dx) >= Math.abs(dy) && dx !== 0) {
+    return dx > 0 ? chatPick("Scroll right", "向右滚动表格") : chatPick("Scroll left", "向左滚动表格");
+  }
+  if (dy !== 0) {
+    return dy > 0 ? chatPick("Scroll down", "向下滚动列表") : chatPick("Scroll up", "向上滚动");
+  }
+  return chatPick("Scroll page", "滚动页面");
+}
+
+function formatSwipeDirection(dx: number, dy: number): string {
+  if (Math.abs(dx) >= Math.abs(dy) && dx !== 0) {
+    return dx < 0 ? chatPick("Swipe left", "向左滑动") : chatPick("Swipe right", "向右滑动");
+  }
+  if (dy !== 0) {
+    return dy < 0 ? chatPick("Swipe up", "向上滑动") : chatPick("Swipe down", "向下滑动");
+  }
+  return chatPick("Swipe page", "滑动页面");
+}
+
+function formatWaitDuration(ms: number): string {
+  const sec = Math.max(0.1, ms / 1000);
+  const label = sec >= 1 ? `${sec.toFixed(1).replace(/\.0$/, "")}s` : `${sec.toFixed(1)}s`;
+  return chatPick(`Wait ${label}`, `等待页面稳定 ${label}`);
+}
 
 export function formatHudActionSummary(
   raw?: string | null,
@@ -170,11 +201,16 @@ export function formatHudActionSummary(
   if (RAW_DONE_PAYLOAD_RE.test(stripped)) return chatPick("Step complete", "本步完成");
   const appMatch = RAW_APP_TOOL_RE.exec(stripped);
   if (appMatch) return formatAppToolLabel(appMatch[1] ?? "");
+  const waitMatch = RAW_WAIT_MS_RE.exec(stripped);
+  if (waitMatch) return formatWaitDuration(Number(waitMatch[1]));
   const clickMatch = RAW_CLICK_COORDS_RE.exec(stripped);
   if (clickMatch) return formatActionLabel(clickMatch[1]!, stripped);
   if (RAW_COORD_KV_RE.test(stripped)) {
     const verb = /^([a-z_]+)\b/i.exec(stripped)?.[1] ?? "tap";
     return formatActionLabel(verb, verb);
+  }
+  if (/^reflect\s*[:：]/i.test(stripped)) {
+    return formatActionLabel("reflect", stripped);
   }
   return normalizeLiveLine(stripped);
 }
@@ -193,6 +229,14 @@ export function formatActionLabel(verb: string, summary: string): string {
   if (v === "done" || RAW_DONE_PAYLOAD_RE.test(cleaned)) return FIXED_VERBS.done!();
   const appMatch = RAW_APP_TOOL_RE.exec(cleaned);
   if (v === "app_tool" || appMatch) return formatAppToolLabel(appMatch ? (appMatch[1] ?? "") : cleaned);
+  const waitMatch = RAW_WAIT_MS_RE.exec(cleaned);
+  if (waitMatch) return formatWaitDuration(Number(waitMatch[1]));
+  if (v === "wait" && /^\d+(?:\.\d+)?$/.test(cleaned)) return formatWaitDuration(Number(cleaned));
+  const scrollVec = RAW_SCROLL_VEC_RE.exec(cleaned);
+  if (scrollVec) return formatScrollDirection(Number(scrollVec[3]), Number(scrollVec[4]));
+  const swipeVec = RAW_SWIPE_VEC_RE.exec(cleaned);
+  if (swipeVec) return formatSwipeDirection(Number(swipeVec[3]) - Number(swipeVec[1]), Number(swipeVec[4]) - Number(swipeVec[2]));
+  if (RAW_DRAG_COORDS_RE.test(cleaned)) return FIXED_VERBS.drag!();
   const pressMatch = PRESS_ACTION_RE.exec(cleaned);
   if (pressMatch) return FIXED_VERBS[pressMatch[1]!.toLowerCase()]!();
   if ((v === "press" || v === "key" || v === "press_key") && /^(?:back|home|enter)$/i.test(cleaned)) {
@@ -210,6 +254,11 @@ export function formatActionLabel(verb: string, summary: string): string {
   if (/^hover\s+(?:\d+(?:\.\d+)?\s+\d+(?:\.\d+)?|x\s*=\s*[\d.]+\s*,?\s*y\s*=\s*[\d.]+.*)$/i.test(cleaned)) {
     return chatPick("Hover target", "悬停目标元素");
   }
+  if (/^(?:scroll|swipe)\s+(?:-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?)+)/i.test(cleaned)) {
+    return v === "swipe" || /^swipe\b/i.test(cleaned)
+      ? chatPick("Swipe page", "滑动页面")
+      : chatPick("Scroll page", "滚动页面");
+  }
   if (RAW_COORD_KV_RE.test(cleaned)) {
     return FIXED_VERBS[v] ? FIXED_VERBS[v]!() : chatPick("Interact with page", "操作页面元素");
   }
@@ -223,7 +272,13 @@ export function formatActionLabel(verb: string, summary: string): string {
   if (v === "tap" || v === "click") return short ? chatPick(`Click "${short}"`, `点击「${short}」`) : chatPick("Tap coordinates", "点击页面元素");
   if (v === "double_click") return short ? chatPick(`Double-click "${short}"`, `双击「${short}」`) : chatPick("Double-click target", "双击目标元素");
   if (v === "long_press") return short ? chatPick(`Long-press "${short}"`, `长按「${short}」`) : chatPick("Long-press target", "长按目标元素");
-  if (v === "scroll") return isUp ? chatPick("Scroll up", "向上滚动") : isDown ? chatPick("Scroll down", "向下滚动") : chatPick("Scroll page", "滚动页面");
+  if (v === "scroll") {
+    return /left|左/i.test(cleaned)
+      ? chatPick("Scroll left", "向左滚动表格")
+      : /right|右/i.test(cleaned)
+        ? chatPick("Scroll right", "向右滚动表格")
+        : isUp ? chatPick("Scroll up", "向上滚动") : isDown ? chatPick("Scroll down", "向下滚动列表") : chatPick("Scroll page", "滚动页面");
+  }
   if (v === "swipe") {
     return /left|左/i.test(cleaned)
       ? chatPick("Swipe left", "向左滑动")
@@ -233,7 +288,11 @@ export function formatActionLabel(verb: string, summary: string): string {
   }
   if (v === "type") return short ? chatPick(`Type "${short}"`, `输入「${short}」`) : chatPick("Type text", "输入文本");
   if (v === "reflect") {
-    const r = cleaned.replace(/^reflect\s*[:：]?\s*/i, "").trim();
+    const r = cleaned
+      .replace(/^reflect\s*[:：]?\s*/i, "")
+      .replace(REFLECT_DEBUG_RE, " ")
+      .replace(/[;,，；\s]+/g, " ")
+      .trim();
     if (!r || r.toLowerCase() === "reflect") return chatPick("Planning next step", "正在反思规划");
     const n = r.toLowerCase() === "done" ? chatPick("Stage complete", "确认本阶段已完成") : r;
     const truncated = n.length > 48 ? `${n.slice(0, 47)}…` : n;

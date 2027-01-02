@@ -6,8 +6,9 @@ import {
   formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs, localizeLiveRunProgressLine,
   localizedRunStatusToken, normalizeRunStatusToken,
 } from "../src/chat/lib/runCardFormatters.ts";
+import { collapseAppTransitions, hasMultipleDistinctApps } from "../src/chat/lib/toolSummaryFormatters.ts";
 import {
-  resolveStageVerdict, summarizeRunAssertionCounts, type SwiftRunCard, type SwiftStageItem,
+  isStageSuperseded, resolveActiveStageIndex, resolveStageVerdict, summarizeRunAssertionCounts, type SwiftRunCard, type SwiftStageItem,
 } from "../src/chat/types.ts";
 import {
   clampTimeSec,
@@ -234,11 +235,35 @@ describe("run card stage verification, status, failure, and asset normalization"
       auditVerdict: "fail",
       auditPassed: false,
     });
+    const boolSuperseded = stage({
+      index: 1,
+      stageStatus: "running",
+      supersededByReplan: true,
+      execDone: false,
+    });
     assert.equal(resolveStageVerdict(replanned), "skipped");
     assert.equal(resolveStageVerdict(replanMarkerOnly), "skipped");
+    assert.equal(isStageSuperseded(boolSuperseded), true);
+    assert.equal(resolveActiveStageIndex([boolSuperseded, stage({ index: 2, execDone: false })]), 2);
     assert.equal(resolveStageVerdict(stage({ stageStatus: "max_steps", execDone: true })), "fail");
     assert.equal(resolveStageVerdict(stage({ stageStatus: "timeout", execDone: true })), "fail");
     assert.equal(resolveStageVerdict(stage({ auditTier: "tool", auditPassed: null })), "exempt");
+
+    assert.deepEqual(collapseAppTransitions(["OmniLife", "OmniLife", "QuickAuth", "QuickAuth", "OmniLife"]), ["OmniLife", "QuickAuth", "OmniLife"]);
+    assert.equal(hasMultipleDistinctApps(["OmniLife", "QuickAuth", "OmniLife"]), true);
+    assert.equal(hasMultipleDistinctApps(["OmniLife"]), false);
+    const withTransitions = normalizeRunCard({
+      runId: "run-apps",
+      title: "Cross-app",
+      runDirectoryPath: "/tmp/run-apps",
+      status: "passed",
+      stagesPassed: 1,
+      totalStages: 1,
+      stages: [],
+      ticks: [],
+      app_transitions: ["OmniLife", "OmniLife", "QuickAuth", "OmniLife"],
+    } as unknown as SwiftRunCard);
+    assert.deepEqual(withTransitions?.appTransitions, ["OmniLife", "QuickAuth", "OmniLife"]);
   });
 
   it("counts unverified assertions separately and includes them in totalAssertions", () => {

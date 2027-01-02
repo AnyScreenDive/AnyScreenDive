@@ -763,7 +763,7 @@ export async function runM12Golden(task, env) {
       await env.waitFor(() => env.evalJs(`location.pathname === "/settings/direct-payout-setup"`), { label: "direct setup redirect" });
       return {
         outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", account: "escrow", popconfirmKey: "unbound_escrow", finalPath: "/settings/direct-payout-setup" }),
+        assistantText: JSON.stringify({ verdict: "pass", account: "escrow", finalPath: "/settings/direct-payout-setup" }),
       };
     }
 

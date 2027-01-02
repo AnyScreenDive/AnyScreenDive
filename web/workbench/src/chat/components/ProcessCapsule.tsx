@@ -2,6 +2,7 @@ import { Check, ChevronRight, CircleDot, X } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { useChatLang } from "../lib/chatI18n";
 import { formatProcessFailureSummary, type ProcessCluster } from "../lib/processSummary";
+import { isAskUserConfirmationPause } from "../lib/toolSummaryFormatters";
 import { cx } from "../lib/ui";
 import { formatDurationMs } from "./aguiNormalizer";
 import { ImageLightbox, isEllipsisPrefixOf, type LightboxImage } from "./ImageLightbox";
@@ -15,11 +16,11 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const isThinkingOnly = cluster.items.length === 0 && Boolean(cluster.thinking?.text);
   const hasRunning = cluster.hasRunning ?? cluster.items.some((i) => i.status === "running");
-  const errorCount = cluster.errorCount ?? cluster.items.filter((i) => i.status === "error" && !cluster.mergedSubRunIds?.includes(i.id)).length;
+  const errorCount = cluster.errorCount ?? cluster.items.filter((i) => i.status === "error" && !isAskUserConfirmationPause(i) && !cluster.mergedSubRunIds?.includes(i.id)).length;
   const failureSummary = formatProcessFailureSummary(cluster, pick);
   const hasError = cluster.hasError ?? errorCount > 0;
   const runningKinds = useMemo(() => new Set(cluster.runningKinds ?? []), [cluster.runningKinds]);
-  const isAwaitingUser = runningKinds.has("ask_user");
+  const isAwaitingUser = runningKinds.has("ask_user") || cluster.items.some((i) => isAskUserConfirmationPause(i));
   const isAskUserOnlyDone = !hasRunning && !hasError && cluster.items.length > 0 && cluster.items.every((i) => (i.toolName || "").trim().toLowerCase() === "ask_user");
   const rawActiveLabel = hasRunning ? (cluster.activeLabel ?? pick("Running…", "执行中…")) : null;
   const activeLabel = rawActiveLabel && deviceKind === "browser"

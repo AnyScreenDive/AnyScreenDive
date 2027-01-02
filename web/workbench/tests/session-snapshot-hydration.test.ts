@@ -1,11 +1,15 @@
+import crypto from "node:crypto";
+import http from "node:http";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   applyAgUiEventToState,
   hydrateSessionSnapshotState,
+  reconcileSessionSnapshotState,
   resolveSessionSnapshotActiveAssistantMsgId,
   type SessionSnapshotDTO,
 } from "../src/chat/lib/coreWsEventReducer.ts";
+import { CoreWSTransport } from "../src/chat/lib/coreWsTransport.ts";
 import { advanceThinkingTimer } from "../src/chat/lib/thinkingTimer.ts";
 import { extractChatRunHint } from "../src/components/diveHudState.ts";
 import { INITIAL_STATE } from "../src/chat/types.ts";
@@ -175,5 +179,104 @@ describe("late-joiner Pi session live snapshot hydration", () => {
       activeTurnStartedAtMs: eventTimestamp,
     });
     assert.equal(hint.startedAtMs, eventTimestamp);
+  });
+
+  it("merges HTTP snapshot when WS tool_call_progress arrives before fetchSessionSnapshot resolves", async () => {
+    // Pure reducer check: shell assistant turn inserted by early WS progress never discards snapshot.
+    const early = applyAgUiEventToState(
+      INITIAL_STATE,
+      null,
+      { type: "TOOL_CALL_PROGRESS", toolCallId: "tc-live", text: "Stage 2/3", stageIndex: 2, stageTotal: 3 },
+      "turn-race",
+      5000,
+    );
+    const snapshot: SessionSnapshotDTO = {
+      isRunning: true,
+      activeTurnStartedAtMs: 4000,
+      activeTurnPhase: "automating",
+      activeTurnMessageId: "asst-turn-race",
+      messages: [
+        { id: "u-race", role: "user", text: "Run checkout check", createdAtMs: 3900 },
+        {
+          id: "asst-turn-race",
+          role: "assistantTurn",
+          createdAtMs: 4000,
+          text: "Running verification.",
+          toolCalls: [{ id: "tc-live", toolName: "run_skydive_case", argsSummary: "Checkout", status: "running", stageIndex: 1, stageTotal: 3 }],
+        },
+      ],
+    };
+    const reconciled = reconcileSessionSnapshotState(early.state, early.activeAssistantMsgId, snapshot);
+    assert.equal(reconciled.state.messages.length, 2);
+    assert.equal(reconciled.state.messages[0]?.text, "Run checkout check");
+    assert.equal(reconciled.state.messages[1]?.text, "Running verification.");
+    assert.equal(reconciled.state.messages[1]?.toolCalls?.[0]?.toolName, "run_skydive_case");
+
+    // Loopback CoreWSTransport check reproducing the exact WS-before-HTTP race.
+    const sendWsText = (socket: import("node:stream").Duplex, text: string) => {
+      const payload = Buffer.from(text, "utf8");
+      const header = payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      socket.write(Buffer.concat([header, payload]));
+    };
+    const sockets = new Set<import("node:stream").Duplex>();
+    const server = http.createServer((req, res) => {
+      if (req.url === "/api/v1/sessions/sess-race") {
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ session: snapshot }));
+        }, 120);
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    server.on("upgrade", (req, socket) => {
+      const key = String(req.headers["sec-websocket-key"] ?? "");
+      const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      sendWsText(socket, JSON.stringify({
+        type: "CUSTOM",
+        sessionId: "sess-race",
+        turnId: "turn-race",
+        name: "tool_call_progress",
+        value: { toolCallId: "tc-live", text: "Stage 2/3 live", stageIndex: 2, stageTotal: 3 },
+      }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const transport = new CoreWSTransport({
+      serial: "usb-android/dev-r",
+      pluginId: "usb-android",
+      deviceId: "dev-r",
+      sessionId: "sess-race",
+      baseUrl: `http://127.0.0.1:${port}`,
+      autoReconnect: false,
+    });
+    let latest = INITIAL_STATE;
+    transport.subscribeState((s) => { latest = s; });
+    try {
+      transport.connect();
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline && latest.messages.length < 2) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(latest.messages.length, 2);
+      assert.equal(latest.messages[0]?.text, "Run checkout check");
+      assert.equal(latest.messages[1]?.toolCalls?.[0]?.toolName, "run_skydive_case");
+      assert.equal(latest.isRunning, true);
+    } finally {
+      transport.disconnect();
+      for (const s of sockets) s.destroy();
+      server.close();
+    }
   });
 });

@@ -30,6 +30,7 @@ import {
   type OspUpdateProfileResponse,
   type OspStreamSink,
   type PluginId,
+  type ScreenshotOptions,
   type ToolCallRequest,
   type ToolCallResponse,
   type ToolkitSpec,
@@ -64,6 +65,7 @@ export type {
   OspUpdateProfileResponse,
   OspStreamSink,
   PluginId,
+  ScreenshotOptions,
   ToolCallRequest,
   ToolCallResponse,
   ToolkitSpec,
@@ -92,7 +94,7 @@ export interface DeviceDriverPort {
     options?: OspCallOptions,
   ): Promise<DeviceLeaseResponse>;
   releaseLease(deviceId: DeviceId, options?: OspCallOptions): Promise<void>;
-  screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse>;
+  screenshot(deviceId: DeviceId, options?: ScreenshotOptions): Promise<DeviceScreenshotResponse>;
   createDevice?(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO>;
   deleteDevice?(deviceId: DeviceId, options?: OspCallOptions): Promise<void>;
   listProfiles?(options?: OspCallOptions): Promise<OspListProfilesResponse>;

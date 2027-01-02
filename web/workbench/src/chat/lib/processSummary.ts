@@ -1,4 +1,10 @@
 import { chatPick } from "./chatI18n.ts";
+import {
+  extractToolImageUrl,
+  formatHumanOspTool,
+  isAskUserConfirmationPause,
+  stripHostFilesystemPaths,
+} from "./toolSummaryFormatters.ts";
 import type { SwiftChatMessage, SwiftRunCard, SwiftToolCallItem } from "../types";
 
 export type ProcessIntentKind =
@@ -21,6 +27,7 @@ export type ProcessTimelineEntry =
 export interface BuildProcessTimelineOptions {
   thinkingText?: string | null; thinkingDurationMs?: number | null; absorbThinking?: boolean;
   deviceKind?: "mobile" | "browser" | "desktop"; primaryRunCards?: SwiftRunCard[]; isFailedTurn?: boolean;
+  suppressedRunIds?: ReadonlySet<string>;
 }
 export interface ProcessTimelineResult { entries: ProcessTimelineEntry[]; thinkingAbsorbed: boolean }
 
@@ -216,7 +223,12 @@ function formatSingleOtherChipLabel(item: SwiftToolCallItem): string {
   const key = (item.toolName || "").trim().toLowerCase();
   const mapped = readableToolLabel(key);
   if (mapped) return mapped;
-  const summary = (item.argsSummary || "").trim().replace(/\s+/g, " ");
+  const humanOsp = formatHumanOspTool(item.toolName, item.argsSummary, item.argsJson);
+  if (humanOsp) {
+    const joined = humanOsp.summary ? `${humanOsp.label} · ${humanOsp.summary}` : humanOsp.label;
+    return joined.length > 28 ? `${joined.slice(0, 27)}…` : joined;
+  }
+  const summary = stripHostFilesystemPaths((item.argsSummary || "").trim().replace(/\s+/g, " "));
   if (summary) return summary.length > 22 ? `${summary.slice(0, 21)}…` : summary;
   const rawName = (item.toolName || "").trim();
   if (rawName && rawName.toLowerCase() !== "tool") return rawName.length > 22 ? `${rawName.slice(0, 21)}…` : rawName;
@@ -269,8 +281,9 @@ function buildCluster(
       ? (forced === "segment" ? "merged_segment" : "merged_retry")
       : classifyToolIntent(item, primaryById);
     const isMerged = kind === "merged_retry" || kind === "merged_segment";
+    const isAskPause = isAskUserConfirmationPause(item);
     if (isMerged) mergedIds.push(item.id);
-    if (item.status === "running") {
+    if (item.status === "running" || isAskPause) {
       runningCount++;
       lastRunning = kind;
       if (!runningKinds.includes(kind)) runningKinds.push(kind);
@@ -288,14 +301,14 @@ function buildCluster(
         : item.startedAtMs + (typeof item.elapsedMs === "number" && item.elapsedMs > 0 ? item.elapsedMs : 0);
       maxEndMs = Math.max(maxEndMs, endMs);
     }
-    const url = item.mediaUrl?.trim();
+    const url = extractToolImageUrl(item);
     if (url && !seen.has(url)) {
       seen.add(url);
       const isLive = (item.toolName || "").trim().toLowerCase() === "device_screenshot";
       mediaItems.push({
         id: `${item.id}-media`, url,
         label: deriveMediaLabel(item, isLive ? ++shotSeq : mediaItems.length + 1),
-        caption: (item.argsSummary || "").trim() || undefined, toolName: item.toolName,
+        caption: stripHostFilesystemPaths(item.argsSummary || "") || undefined, toolName: item.toolName,
       });
     }
   }
@@ -306,7 +319,9 @@ function buildCluster(
     chips: order.map((k) => {
       const count = counts.get(k) ?? 1;
       const label = k === "ask_user" && runningKinds.includes("ask_user")
-        ? chatPick("Awaiting user input", "等待用户确认")
+        ? chatPick("Waiting for confirmation", "等待用户确认")
+        : k === "ask_user"
+          ? chatPick("Confirmed", "已确认")
         : k === "other" && count === 1 && singleOtherByKind.has(k)
           ? formatSingleOtherChipLabel(singleOtherByKind.get(k)!)
           : formatIntentChipLabel(k, count, deviceKind);
@@ -325,7 +340,7 @@ export function formatProcessFailureSummary(
 ): string | null {
   const executed = cluster.items.filter((item) => item.status !== "running").length;
   const failed = cluster.errorCount ?? cluster.items.filter(
-    (item) => item.status === "error" && !cluster.mergedSubRunIds?.includes(item.id),
+    (item) => item.status === "error" && !isAskUserConfirmationPause(item) && !cluster.mergedSubRunIds?.includes(item.id),
   ).length;
   if (!failed) return null;
   return pick(`Ran ${executed} ${executed === 1 ? "tool" : "tools"} · ${failed} failed`, `已执行 ${executed} 项工具 · ${failed} 项失败`);
@@ -372,7 +387,7 @@ function pickPreferredRunCard(cards: readonly SwiftRunCard[]): SwiftRunCard {
 }
 
 export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: BuildProcessTimelineOptions = {}): ProcessTimelineResult {
-  const { thinkingText, thinkingDurationMs, absorbThinking = false, deviceKind, primaryRunCards, isFailedTurn = false } = opts;
+  const { thinkingText, thinkingDurationMs, absorbThinking = false, deviceKind, primaryRunCards, isFailedTurn = false, suppressedRunIds } = opts;
   const trimT = (thinkingText ?? "").trim();
   const thinking: ProcessThinkingInfo | null = absorbThinking && trimT
     ? { text: trimT, durationMs: typeof thinkingDurationMs === "number" && Number.isFinite(thinkingDurationMs) && thinkingDurationMs > 0 ? thinkingDurationMs : null }
@@ -380,7 +395,7 @@ export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: Build
   const cardsByRunId = new Map<string, SwiftRunCard[]>();
   const addCard = (card?: SwiftRunCard | null) => {
     const id = card?.runId?.trim();
-    if (!id) return;
+    if (!id || suppressedRunIds?.has(id)) return;
     const existing = cardsByRunId.get(id);
     if (existing) existing.push(card!);
     else cardsByRunId.set(id, [card!]);
@@ -389,7 +404,7 @@ export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: Build
   for (const t of toolCalls) addCard(t.runCard);
   const primaryById = new Map<string, SwiftRunCard>();
   for (const [id, cards] of cardsByRunId) primaryById.set(id, pickPreferredRunCard(cards));
-  const seenRunIds = new Set<string>();
+  const seenRunIds = new Set<string>(suppressedRunIds ?? []);
   const forcedMergedKinds = new Map<string, "retry" | "segment">();
   const rawEntries: ProcessTimelineEntry[] = [];
   let buf: SwiftToolCallItem[] = [];
@@ -404,18 +419,21 @@ export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: Build
     if (item.precedingText?.trim()) flush();
     const runId = item.runCard?.runId?.trim() || "";
     if (runId && seenRunIds.has(runId)) {
-      const subKind = extractSubRunRef(item)?.kind === "segment" ? "segment" : "retry";
-      forcedMergedKinds.set(item.id, subKind);
+      const subRef = extractSubRunRef(item);
+      if (subRef) forcedMergedKinds.set(item.id, subRef.kind);
       buf.push({ ...item, runCard: null });
       continue;
     }
     const isFinalToolCall = i === toolCalls.length - 1;
+    const isAskPause = isAskUserConfirmationPause(item);
     const isStandaloneError =
       item.status === "error" &&
+      !isAskPause &&
       !isMergedSubRunToolCall(item, primaryById) &&
       (!isExploratoryTool(item.toolName) || (isFinalToolCall && isFailedTurn));
     const isSingle = Boolean(
       item.runCard ||
+      isAskPause ||
       ((item.toolName || "").trim().toLowerCase() === "run_skydive_case" && item.status === "running") ||
       isStandaloneError,
     );

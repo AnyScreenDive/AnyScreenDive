@@ -138,7 +138,11 @@ export type SwiftKeyPointItem = KeyPointItem;
 export type SwiftRoiCropItem = RoiCropItem;
 export type CrossStageLedgerSource = "model_visual" | "tool" | string;
 export type SwiftCrossStageLedgerEntry = CrossStageLedgerEntry;
-export interface SwiftStageItem extends StageItem {
+type ProtocolStageItem = {
+  [K in keyof StageItem as string extends K ? never : number extends K ? never : K]: StageItem[K];
+};
+export interface SwiftStageItem extends Omit<ProtocolStageItem, "supersededByReplan"> {
+  supersededByReplan?: number | boolean | null;
   segmentIndex?: number | null;
   segmentLabel?: string | null;
   auditNeedsReview?: boolean | null;
@@ -320,6 +324,7 @@ export interface SwiftRunCard extends Omit<
   compilingMaxRepairRounds?: number | null;
   compilingReasoningEffort?: string | null;
   activeStageIndex?: number | null;
+  appTransitions?: readonly string[];
 }
 
 export interface SwiftToolCallItem extends Omit<ChatToolCallItem, "runCard"> {
@@ -480,9 +485,33 @@ export function isStageSuperseded(
   stage: Pick<SwiftStageItem, "isSuperseded" | "stageStatus" | "supersededByReplan">,
 ): boolean {
   if (stage.isSuperseded === true) return true;
+  if (stage.supersededByReplan === true) return true;
   const status = typeof stage.stageStatus === "string" ? stage.stageStatus.trim().toLowerCase() : "";
   if (status === "skipped") return true;
   return typeof stage.supersededByReplan === "number" && Number.isFinite(stage.supersededByReplan) && stage.supersededByReplan > 0;
+}
+
+export const isStagePendingAudit = (st: SwiftStageItem, cardIsTerminal = false): boolean =>
+  !cardIsTerminal && !isStageSuperseded(st) && st.execDone &&
+  (st.verificationState == null || st.verificationState === "executed_unverified") &&
+  !isInconclusiveVerdict(st.auditVerdict) && !isInconclusiveVerdict(st.stageStatus) &&
+  !isStageFailureStatus(st.stageStatus) && !isStageFailureStatus(st.auditVerdict) &&
+  st.auditPassed == null && !st.auditTier?.trim() &&
+  (Boolean(st.assertText?.trim()) || Boolean(st.keyPoints?.length));
+
+export function resolveActiveStageIndex(stages: SwiftStageItem[], lastTick?: SwiftTickItem): number {
+  const active = stages.filter((s) => !isStageSuperseded(s));
+  const pool = active.length ? active : stages;
+  const firstInc = pool.find((s) => !s.execDone && s.auditPassed == null && !isStageFailureStatus(s.stageStatus));
+  if (!firstInc) {
+    const pa = pool.find((s) => isStagePendingAudit(s, false));
+    if (pa) return pa.index;
+  }
+  if (lastTick) {
+    const ts = pool.find((s) => s.index === lastTick.stage && !isStageFailureStatus(s.stageStatus));
+    if (ts && (!(ts.execDone || ts.auditPassed != null) || !firstInc)) return ts.index;
+  }
+  return firstInc?.index ?? pool[pool.length - 1]?.index ?? 0;
 }
 
 export function resolveStageVerdict(

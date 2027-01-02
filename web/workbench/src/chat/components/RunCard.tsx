@@ -11,6 +11,7 @@ import {
 } from "../lib/runCardFormatters";
 import { formatElapsedSec, useLiveElapsedSec } from "../lib/timeFormat";
 import { safeChatUrl } from "../lib/safeUrl.ts";
+import { collapseAppTransitions, hasMultipleDistinctApps } from "../lib/toolSummaryFormatters.ts";
 import { cx } from "../lib/ui";
 import { computeRunCardHeaderCounts, resolveRunVideoSources } from "../lib/videoSourceResolver";
 import { useHostTransport } from "../transport";
@@ -251,8 +252,27 @@ export const RunCard = memo(function RunCard({
         : chatPick("Execution duration", "执行耗时")
     : undefined;
 
+  const collapsedTransitions = useMemo(
+    () => collapseAppTransitions(card.appTransitions) ?? [],
+    [card.appTransitions],
+  );
+  const showAppTransitions = hasMultipleDistinctApps(collapsedTransitions);
+
   return (
     <div ref={cardRef} className={cx("run-card", (!card.isTerminal || isSubRunLive || isAwaiting) && "is-live", isInc && "is-inconclusive")}>
+      {showAppTransitions && (
+        <div
+          className="run-app-transitions"
+          aria-label={chatPick("App transition path", "跨应用切换路径")}
+        >
+          {collapsedTransitions.map((appName, idx) => (
+            <span key={`${idx}-${appName}`} className="inline-flex items-center gap-1.5 shrink-0">
+              {idx > 0 && <span className="text-chat-tertiary select-none" aria-hidden="true">→</span>}
+              <span className="run-app-transition-chip">{appName}</span>
+            </span>
+          ))}
+        </div>
+      )}
       <div className="flex items-center gap-2 flex-wrap">
         {transitional ? (
           <span className={`run-status is-transitional ${transitional.tone}`}><span className="mini-spinner mini-spinner-sm" aria-hidden="true" />{transitional.label}</span>

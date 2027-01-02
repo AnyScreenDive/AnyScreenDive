@@ -74,6 +74,7 @@ export interface HostToolsContext {
   readonly getTaskDeadlineMs?: () => number | null;
   /** Original task timeout in seconds when known, for stable Pi summary headroom calculation. */
   readonly getTaskTimeoutSec?: () => number | null;
+  readonly persistImage?: (bytes: Uint8Array, mimeType: string, name?: string) => Promise<string | null>;
   readonly recordRunReview?: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>>;
   readonly diagnoseDevice?: (
     input: { scope?: "summary" | "dom" | "full"; forceRefresh?: boolean },

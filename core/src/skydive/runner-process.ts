@@ -3,7 +3,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { access, readFile, stat } from "node:fs/promises";
+import { access, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import treeKill from "tree-kill";
 import {
@@ -476,6 +476,64 @@ export async function hasNonEmptyFile(filePath: string, minBytes = 1024): Promis
     return info.isFile() && info.size >= minBytes;
   } catch {
     return false;
+  }
+}
+
+const MP4_BOX_TYPE_RE = /^[\x20-\x7e]{4}$/;
+const MP4_LEADING_BOXES = new Set(["ftyp", "wide", "free"]);
+const MP4_MAX_TOP_LEVEL_BOXES = 10_000;
+
+/**
+ * Validates that an MP4 file contains both a valid `ftyp` and `moov` top-level box
+ * by reading only bounded box headers (handles 64-bit `largesize` boxes without loading `mdat`).
+ */
+export async function hasValidMp4MoovBox(filePath: string): Promise<boolean> {
+  let fh;
+  try {
+    fh = await open(filePath, "r");
+    const info = await fh.stat();
+    if (!info.isFile() || info.size < 32) return false;
+    const fileSize = BigInt(info.size);
+    const header = Buffer.allocUnsafe(16);
+    let offset = 0n;
+    let hasFtyp = false;
+    let hasMoov = false;
+    for (let i = 0; i < MP4_MAX_TOP_LEVEL_BOXES && offset < fileSize; i += 1) {
+      if (offset + 8n > fileSize) return false;
+      const toRead = offset + 16n <= fileSize ? 16 : 8;
+      const { bytesRead } = await fh.read(header, 0, toRead, Number(offset));
+      if (bytesRead < 8) return false;
+      const size32 = header.readUInt32BE(0);
+      const boxType = header.toString("ascii", 4, 8);
+      if (!MP4_BOX_TYPE_RE.test(boxType)) return false;
+      if (offset === 0n && !MP4_LEADING_BOXES.has(boxType)) return false;
+      let boxSize: bigint;
+      if (size32 === 0) {
+        boxSize = fileSize - offset;
+      } else if (size32 === 1) {
+        if (bytesRead < 16) return false;
+        boxSize = header.readBigUInt64BE(8);
+        if (boxSize < 16n) return false;
+      } else if (size32 >= 8) {
+        boxSize = BigInt(size32);
+      } else {
+        return false;
+      }
+      if (offset + boxSize > fileSize) return false;
+      if (boxType === "ftyp") {
+        if (boxSize < 16n) return false;
+        hasFtyp = true;
+      } else if (boxType === "moov") {
+        if (boxSize < 16n) return false;
+        hasMoov = true;
+      }
+      offset += boxSize;
+    }
+    return hasFtyp && hasMoov;
+  } catch {
+    return false;
+  } finally {
+    await fh?.close().catch(() => {});
   }
 }
 

@@ -26,6 +26,8 @@ export type ReportListItem = Omit<ReportSummaryDTO, "outcome"> & {
   readonly totalSteps?: number;
   readonly stagesPassed?: number;
   readonly passed_stages?: number;
+  readonly verifiedStages?: number;
+  readonly executedUnverifiedStages?: number;
   readonly diskSizeBytes?: number;
   readonly sizeBytes?: number;
   readonly wallSec?: number;
@@ -342,4 +344,92 @@ export function resolveReportWallDisplay(
       ? `Setup ${(setupMs / 1000).toFixed(1)}s + Exec ${(execMs / 1000).toFixed(1)}s`
       : undefined;
   return { label: `${(primaryMs / 1000).toFixed(1)}s`, ...(breakdown ? { breakdown } : {}) };
+}
+
+function asObj(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+export function resolveStageRatio(
+  item: ReportListItem,
+  detail?: ReportDetailPayload | null,
+): { passed: number; total: number; unverified: number } | null {
+  const outcome = resolveOutcome(item);
+  const matched = selectDetailForActiveRun(detail, item.runId || item.id || "");
+  const rawStages = Array.isArray(matched?.runCard?.stages) ? matched.runCard.stages : Array.isArray(matched?.summary?.stages) ? matched.summary.stages : null;
+  if (rawStages && rawStages.length > 0) {
+    let [total, passed, unverified] = [0, 0, 0];
+    for (let i = 0; i < rawStages.length; i += 1) {
+      const st = asObj(rawStages[i]);
+      if (!st) continue;
+      const idx = Number(st.stage_index ?? st.stageIndex ?? st.index ?? i + 1);
+      const stStatus = String(st.stageStatus ?? st.status ?? "").trim().toLowerCase();
+      if (!Number.isFinite(idx) || idx <= 0 || st.isSuperseded === true || st.superseded === true || stStatus === "skipped") continue;
+      total += 1;
+      const audit = asObj(st.audit);
+      const vs = String(st.verificationState ?? st.verification_state ?? "").trim().toLowerCase();
+      const av = String(audit?.verdict ?? st.auditVerdict ?? st.audit_verdict ?? "").trim().toLowerCase();
+      const aOk = typeof audit?.ok === "boolean" ? audit.ok : typeof st.auditPassed === "boolean" ? st.auditPassed : null;
+      if (vs === "audited_pass" || av === "pass" || aOk === true) passed += 1;
+      else if ((vs === "executed_unverified" || vs === "") && stStatus === "pass" && av !== "fail" && av !== "inconclusive" && av !== "impossible" && aOk !== false) {
+        passed += 1;
+        unverified += 1;
+      }
+    }
+    if (total > 0) return { passed, total, unverified };
+  }
+  const total = item.totalStages ?? readPositiveNum(matched?.summary, ["total_stages", "totalStages"]) ?? readPositiveNum(matched?.runCard, ["totalStages", "total_stages"]);
+  if (total === undefined || (outcome === "running" && total === 0)) return null;
+  const cands = [item.passedStages, item.stagesPassed, item.passed_stages, matched?.summary?.passed_stages, matched?.runCard?.stagesPassed].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  let passed = cands.find((n) => n > 0) ?? cands[0] ?? 0;
+  const unv = typeof item.executedUnverifiedStages === "number" && item.executedUnverifiedStages > 0 ? item.executedUnverifiedStages : 0;
+  if (outcome === "pass" && unv > 0) passed = Math.min(total || passed + unv, passed + unv);
+  return { passed, total, unverified: outcome === "pass" ? unv : 0 };
+}
+
+export interface TimelineRow {
+  readonly type: string;
+  readonly stageIndex: number | null;
+  readonly timeLabel: string;
+  readonly message: string;
+  readonly error: string;
+  readonly badge: { readonly label: string; readonly cls: string } | null;
+}
+
+const fmtRelMs = (ms: number): string => {
+  const s = Math.max(0, ms / 1000);
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${(s % 60).toFixed(1).padStart(4, "0")}`;
+};
+
+export function formatTimelineEvent(ev: Record<string, unknown>, baseTsMs: number): TimelineRow {
+  const type = String(ev.event_type ?? ev.type ?? ev.kind ?? "event").trim() || "event";
+  const rawIdx = ev.stage_index ?? ev.stageIndex;
+  const parsedIdx = typeof rawIdx === "number" && Number.isFinite(rawIdx) ? rawIdx : null;
+  const stageIndex = parsedIdx !== null && parsedIdx > 0 ? parsedIdx : null;
+  const vMs = typeof ev.video_time_ms === "number" ? ev.video_time_ms : typeof ev.video_end_ms === "number" ? ev.video_end_ms : null;
+  const tsMs = typeof ev.ts_ms === "number" && ev.ts_ms > 0 ? ev.ts_ms : null;
+  const elMs = typeof ev.elapsed_ms === "number" && ev.elapsed_ms > 0 ? ev.elapsed_ms : null;
+  const timeLabel = vMs !== null ? fmtRelMs(vMs) : tsMs !== null && baseTsMs > 0 && tsMs >= baseTsMs ? fmtRelMs(tsMs - baseTsMs) : elMs !== null ? `${Math.round(elMs)}ms` : "";
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const parts = [
+    str(ev.label), str(ev.goal), str(ev.action_raw), str(ev.action_verb), str(ev.tool_name),
+    str(ev.summary), str(ev.why), str(ev.action), str(ev.message), str(ev.case_name),
+  ].filter(Boolean);
+  let message = parts[0] ?? "";
+  if (type === "tool" && str(ev.tool_name) && str(ev.summary)) message = `${str(ev.tool_name)} · ${str(ev.summary)}`;
+  else if (type === "run_plan" && Array.isArray(ev.stages)) message = `${str(ev.case_name) || "plan"} · ${ev.stages.length} stages`;
+  else if (type === "run_summary" && typeof ev.total_stages === "number") message = `${str(ev.outcome) || "summary"} · ${Number(ev.passed_stages ?? 0)}/${ev.total_stages}${str(ev.failure_kind) ? ` · ${str(ev.failure_kind)}` : ""}`;
+  else if (type === "stage_outcome" && str(ev.goal) && typeof ev.steps === "number" && ev.steps > 0) message = `${str(ev.goal)} · ${ev.steps} steps`;
+  else if (type === "checkpoint" && str(ev.label) && asObj(ev.data)?.phase) message = `${str(ev.label)} · ${str(asObj(ev.data)?.phase)}`;
+  const error = str(ev.error) || str(ev.action_error);
+  const rawVerdict = (str(ev.verdict) || str(ev.status) || str(ev.outcome)).toLowerCase();
+  const badge: TimelineRow["badge"] =
+    rawVerdict === "pass" || rawVerdict === "passed" ? { label: rawVerdict, cls: "is-green" }
+      : ["fail", "failed", "error", "timeout", "max_steps"].includes(rawVerdict) ? { label: rawVerdict, cls: "is-red" }
+        : ["inconclusive", "impossible", "interrupted"].includes(rawVerdict) ? { label: rawVerdict, cls: "is-orange" }
+          : rawVerdict === "skipped" ? { label: rawVerdict, cls: "is-neutral" }
+            : typeof ev.action_ok === "boolean" ? { label: ev.action_ok ? "ok" : "fail", cls: ev.action_ok ? "is-green" : "is-red" }
+              : typeof ev.ok === "boolean" ? { label: ev.ok ? "pass" : "fail", cls: ev.ok ? "is-green" : "is-red" }
+                : error ? { label: "error", cls: "is-red" } : null;
+  return { type, stageIndex, timeLabel, message, error, badge };
 }

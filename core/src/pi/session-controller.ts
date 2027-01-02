@@ -25,6 +25,7 @@ import { createContextImagesController, createTurnImageReadGuard, pruneHistorica
 import type { SessionControllerOptions, SessionDeviceBinding } from "./session-controller-options.ts";
 import { TurnEventAccumulator } from "./session-events.ts";
 import {
+  ChatMediaAssetStore,
   createPersistedMessage,
   deleteSessionArtifacts,
   isPathInsideDir,
@@ -54,8 +55,10 @@ export { SessionRegistry, type SessionRegistryOptions } from "./session-registry
 
 export class SessionController extends EventEmitter implements AsyncDisposable {
   readonly sessionId: string;
-  readonly sessionDir: string;
-  readonly mediaRoot: string;
+  private readonly sessionDir: string;
+  private readonly mediaRoot: string;
+  private readonly mediaStore: ChatMediaAssetStore;
+  private readonly pendingMediaWrites = new Set<Promise<void>>();
   readonly askUserState: AskUserRuntimeState;
   readonly contextImages: ContextImagesController;
   readonly accumulator: TurnEventAccumulator;
@@ -105,6 +108,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.binding = opts;
     this.sessionDir = opts.sessionDir;
     this.mediaRoot = opts.mediaRoot;
+    this.mediaStore = new ChatMediaAssetStore(opts.mediaRoot);
     this.askUserState = createAskUserRuntimeState(opts.interactionMode ?? "interactive", () => this.emit("pending_question_changed"));
     this.serialQueue.on("idle", () => {
       if (!this.isTurnActive) this.emit("turn_idle", this.sessionId);
@@ -123,6 +127,23 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         this.contextImages.handleCompactionEnd(event);
       },
       getPendingRunCard: (toolCallId) => this.pendingRunCards.get(toolCallId),
+      resolveInlineImageUrl: ({ data, mimeType, name }) => {
+        try {
+          const bytes = Buffer.from(data, "base64");
+          if (bytes.byteLength === 0) return null;
+          const ref = this.mediaStore.computeImageAssetRef(this.sessionId, bytes, mimeType);
+          const task = this.mediaStore
+            .putImage(this.sessionId, bytes, mimeType, name ?? "screenshot")
+            .then(() => undefined, () => undefined)
+            .finally(() => {
+              this.pendingMediaWrites.delete(task);
+            });
+          this.pendingMediaWrites.add(task);
+          return ref.url;
+        } catch {
+          return null;
+        }
+      },
     });
     this.contextImages = createContextImagesController({
       getSession: () => this.session as Parameters<typeof createContextImagesController>[0]["getSession"] extends () => infer R ? R : never,
@@ -376,6 +397,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       updatedAtMs: Date.now(),
     };
     return this.persistQueue.add(async () => {
+      if (this.pendingMediaWrites.size > 0) await Promise.all([...this.pendingMediaWrites]);
       await writeUiProjectionAtomic(this.sessionDir, snapshot).catch(() => {});
     });
   }
@@ -450,6 +472,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
           }
         },
         getStatefulKvCache: () => this.activeLlmConfig.statefulKvCache === true,
+        persistImage: async (bytes, mimeType, name) =>
+          (await this.mediaStore.putImage(this.sessionId, bytes, mimeType, name ?? "screenshot")).url ?? null,
       });
       this.activeSessionFetchFlush = built.fetchFlush;
       this.jsonlPath = built.jsonlPath;
@@ -595,6 +619,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       await this.abortActiveTurn().catch(() => {});
       this.serialQueue.clear();
       await this.serialQueue.onIdle().catch(() => {});
+      if (this.pendingMediaWrites.size > 0) await Promise.all([...this.pendingMediaWrites]);
       await this.persistQueue.onIdle().catch(() => {});
       await this.releaseActiveSessionRuntime();
       if (this.inlineSkillDir) {

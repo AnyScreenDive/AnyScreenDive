@@ -1,7 +1,7 @@
 import {
   actionBadge, actionTitle, assertionEvidence, assertionPoint, localizeForensicsHtml,
-  metaFatalError, metaPlatformLabel, metaTitle, piDispositionLabel, piReviewStepTexts,
-  roundLabel, stageSegmentLabel, stageStatusLabel, stageSummary, stageTitle,
+  metaFatalError, metaPlatformLabel, piDispositionLabel, piReviewStepTexts,
+  resolveRunTitle, roundLabel, stageSegmentLabel, stageStatusLabel, stageSummary, stageTitle,
   verdictPillInfo, videoSourceLabel,
 } from "./i18n.ts";
 import { buildAnnotationSvg } from "./render-stage.ts";
@@ -29,9 +29,38 @@ export function renderLedger(): void {
   slot.innerHTML = `<details class="forensics-box ledger-panel"><summary>${L(`Cross-stage ledger (${rows.length})`, `跨页账本核对（${rows.length} 条记录）`)}</summary><div class="ledger-scroll"><table class="ledger-table"><thead><tr><th>${L("Stage", "阶段")}</th><th>${L("Key", "字段")}</th><th>${L("Value", "记录值")}</th><th>${L("Source", "来源")}</th><th>${L("Frame", "参考帧")}</th></tr></thead><tbody>${trs}</tbody></table></div></details>`;
 }
 
+function renderAppBreadcrumbs(): void {
+  let slot = $("appBreadcrumbSlot");
+  if (!slot) {
+    const anchor = $("strongReviewSlot") || $("ledgerSlot");
+    if (!anchor?.parentElement) return;
+    slot = document.createElement("div");
+    slot.id = "appBreadcrumbSlot";
+    slot.className = "hidden";
+    anchor.insertAdjacentElement("afterend", slot);
+  }
+  const raw = Array.isArray(M.app_transitions) ? M.app_transitions : [];
+  const seq: string[] = [];
+  for (const item of raw) {
+    const s = String(item ?? "").trim();
+    if (s && seq[seq.length - 1] !== s) seq.push(s);
+  }
+  if (new Set(seq).size < 2) {
+    slot.className = "hidden";
+    slot.innerHTML = "";
+    return;
+  }
+  const crumbs = seq
+    .map((app) => `<span class="app-crumb" title="${esc(app)}">${esc(app)}</span>`)
+    .join('<span class="app-crumb-sep" aria-hidden="true">→</span>');
+  slot.className = "app-breadcrumb-bar";
+  slot.innerHTML = `<div class="app-breadcrumb-pill" role="navigation" aria-label="${L("Cross-app navigation", "跨应用切换路径")}" title="${esc(seq.join(" → "))}">${crumbs}</div>`;
+}
+
 export function renderBanners(): void {
   const fatal = metaFatalError(M);
   setHtml("fatalBannerSlot", fatal ? bannerHtml("is-fatal", L("Interrupted", "执行中断"), fatal) : "");
+  renderAppBreadcrumbs();
   const pr: Rec | null = REPORT.pi_review || null;
   let spec: [string, string, string, string, string, number | null, string] | null = null;
   if (pr?.verdict && !(M.ok && pr.verdict === "confirm_pass")) {
@@ -67,23 +96,6 @@ export function renderBanners(): void {
   const [cls, tag, txt, title, meta, jumpIdx, jumpLbl] = spec;
   setHtml("strongReviewSlot", bannerHtml(cls, tag, txt, title, meta, jumpIdx != null ? btn("nav-pill press", `${jumpLbl} ${jumpIdx}`, 'id="revJumpBtn"') : ""));
   if (jumpIdx != null) on("revJumpBtn", () => hooks.syncStageSelection(jumpIdx));
-}
-
-function resolveRunTitle(): string {
-  const candidates = [metaTitle(M), M.goal, M.prompt, M.case_name];
-  for (const c of candidates) {
-    const t = String(c ?? "").trim();
-    if (t && t.toLowerCase() !== "adhoc") return t;
-  }
-  const firstStage = ACTIVE_STAGES[0] ?? STAGES[0];
-  const stageGoal = stageTitle(firstStage);
-  if (stageGoal && !/^(?:阶段|Stage)\s+\d+$/i.test(stageGoal)) return stageGoal;
-  const rid = String(M.run_id ?? "").trim();
-  if (rid) {
-    const m = rid.match(/^run-\d+-([0-9a-f]{6,})$/i);
-    return m ? `run-…${m[1]}` : rid;
-  }
-  return L("Ad-hoc run", "即时任务");
 }
 
 function formatTopDuration(): string {
@@ -247,6 +259,12 @@ export function renderDrawer(): void {
   const [st, scroll] = [stageByIdx.get(state.stageIndex) || STAGES[0], $("drawerScroll")];
   if (!scroll) return;
   if (!st) {
+    $("assertFilters")?.classList.add("hidden");
+    setHtml("stagePills", "");
+    setText("stageHeadlineTxt", "");
+    setText("stageHeadlineMeta", "");
+    setText("assertTabBadge", "0");
+    setText("actionTabBadge", L("0 steps", "0 步"));
     scroll.innerHTML = `<div class="done-footer">${L("No stage records", "暂无阶段记录")}</div>`;
     return;
   }

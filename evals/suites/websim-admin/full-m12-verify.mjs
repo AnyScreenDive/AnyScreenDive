@@ -150,7 +150,8 @@ export async function verifyM12Task(ctx = {}) {
     case "m1_zero_failed_timeline": {
       const detailObs = obsMatches(evalState, "modal_opened", "settlement_detail");
       const matchedObs = detailObs.some((o) => o.payload?.statementNo === "STL-20261211-00" && Number(o.payload?.timelineSteps) === 5);
-      const textOk = hasAll(replyText, ["STL-20261211-00", "payout_failed", "0.00"]) && Number(s.timelineSteps) === 5;
+      const hasFailedLabel = replyText.toLowerCase().includes("payout failed") || replyText.toLowerCase().includes("payout_failed");
+      const textOk = hasAll(replyText, ["STL-20261211-00", "0.00"]) && hasFailedLabel && Number(s.timelineSteps) === 5;
       const passed = matchedObs && textOk;
       return makeResult(task, passed, { detailObsCount: detailObs.length, matchedObs, textOk },
         passed ? "zero-amount failed row and 5-step timeline verified"

@@ -43,6 +43,7 @@ import {
   ToolCallRequestSchema,
   ToolCallResponseSchema,
   ToolContentBlockSchema,
+  normalizeScreenshotOptions,
   ToolProgressEventSchema,
   ToolSpecSchema,
   computeInputTimeoutMs,
@@ -618,4 +619,8 @@ test("AppCatalog resolves appId, aliases, reverse package lookup, and passes thr
   });
   assert.equal(toolErr.errorCode, "CAPABILITY_UNSUPPORTED");
   assert.equal(toolErr.hint, "No write occurred; continue with visual grounding.");
+
+  assert.deepEqual(normalizeScreenshotOptions({ maxEdge: "1080", quality: 65 }), { maxEdge: 1080, quality: 65 });
+  assert.deepEqual(normalizeScreenshotOptions({ maxEdge: 99999, quality: 3 }), { maxEdge: 4096, quality: 10 });
+  assert.deepEqual(normalizeScreenshotOptions({ maxEdge: "bad", quality: -5 }), {});
 });

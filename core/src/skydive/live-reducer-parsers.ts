@@ -278,7 +278,9 @@ export function settledFramePathFromCheckpoints(raw: unknown): string | null {
 }
 
 export function ensureStage(card: SkydiveRunCardState, index: number): SkydiveStageState {
-  let stage = card.stages.find((s) => s.index === index);
+  let stage =
+    card.stages.find((s) => s.index === index && !isStageSuperseded(s)) ??
+    card.stages.find((s) => s.index === index);
   if (!stage) {
     stage = createEmptyStage(index);
     card.stages.push(stage);
