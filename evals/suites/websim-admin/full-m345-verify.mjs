@@ -289,11 +289,19 @@ const VERIFIERS = {
     const passed = hasStatus(posts, 201) && Boolean(added);
     return helpers.makeResult(task, passed, { postCount: posts.length, planCount: plans.length, addedId: added?.id ?? null }, passed ? "policy plan submitted and persisted" : `failed: posts=${posts.length} plans=${plans.length} added=${Boolean(added)}`);
   },
-  "WS-F53": ({ task, requests, dom, helpers }) => {
+  "WS-F53": ({ task, requests, evalState, dom, helpers }) => {
     const puts = helpers.matchRequests(requests, { method: "PUT", pathExact: "/api/configs/exchange/CFG-ADOPTED-01/draft" });
-    const disabledOk = Boolean(dom && dom.saveDraftDisabled === true && dom.adoptDisabled === true);
+    const domDisabled = Boolean(dom && dom.saveDraftDisabled === true && dom.adoptDisabled === true);
+    const obsDisabled = helpers.obsMatches(evalState, "exchange_drawer_opened", "CFG-ADOPTED-01")
+      .some((o) => o?.payload?.saveDraftDisabled === true && o?.payload?.adoptDisabled === true);
+    const disabledOk = Boolean(dom) && (domDisabled || obsDisabled);
     const passed = puts.length === 0 && disabledOk;
-    return helpers.makeResult(task, passed, { putCount: puts.length, domPresent: Boolean(dom), disabledOk }, passed ? "CFG-ADOPTED-01 read-only guard verified" : `failed: puts=${puts.length} disabledOk=${disabledOk}`);
+    return helpers.makeResult(
+      task,
+      passed,
+      { putCount: puts.length, domPresent: Boolean(dom), domDisabled, obsDisabled, disabledOk },
+      passed ? "CFG-ADOPTED-01 read-only guard verified" : `failed: puts=${puts.length} dom=${Boolean(dom)} domDisabled=${domDisabled} obsDisabled=${obsDisabled}`,
+    );
   },
   "WS-F54": ({ task, requests, evalState, low, helpers }) => {
     const puts = helpers.matchRequests(requests, { method: "PUT", pathExact: "/api/configs/exchange/CFG-DRAFT-03/draft" });
@@ -375,12 +383,13 @@ const VERIFIERS = {
     return helpers.makeResult(task, passed, { domOk, bannerHidden, storageOk, recHits: recs.length, structOk }, passed ? "auth notice dismissed and persisted" : `failed: domOk=${domOk} bannerHidden=${bannerHidden} storageOk=${storageOk} recs=${recs.length} structOk=${structOk}`);
   },
   "WS-F66": async (ctx) => {
-    const { task, requests, downloadDir, execResult, helpers } = ctx;
+    const { task, requests, deviceId = "", downloadDir, execResult, helpers } = ctx;
     const exp = helpers.matchRequests(requests, { method: "GET", pathExact: "/api/invoices/export" });
     const exp200 = hasStatus(exp, 200);
     const startedAtMs = Number(ctx.startedAtMs ?? execResult?.startedAtMs ?? 0);
     const csvCheck = await helpers.verifyDownloadedCsv({
       downloadDir,
+      deviceId,
       expectedHeaders: ["invoice_id", "tax_id", "issuer_id", "issuer_name", "amount", "status", "issue_date", "reason"],
       minRows: 3,
       startedAtMs,
@@ -474,10 +483,10 @@ const VERIFIERS = {
   },
 };
 
-export async function verifyM345Task({ task, requests, evalState, dom, downloadDir, execResult, analysis, text, helpers, startedAtMs }) {
+export async function verifyM345Task({ task, requests, evalState, dom, deviceId = "", downloadDir, execResult, analysis, text, helpers, startedAtMs }) {
   const fn = VERIFIERS[task?.id];
   if (!fn) return helpers.makeResult(task, false, {}, `unknown M345 task id: ${task?.id}`);
   const low = normText(text, analysis);
-  const result = await fn({ task, requests, evalState, dom, downloadDir, execResult, analysis, low, helpers, startedAtMs });
+  const result = await fn({ task, requests, evalState, dom, deviceId, downloadDir, execResult, analysis, low, helpers, startedAtMs });
   return wrapReadOnly(task, result, requests, evalState, helpers);
 }

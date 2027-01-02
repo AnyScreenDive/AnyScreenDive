@@ -5,8 +5,8 @@ import {
   cleanStaleSingletonLocks,
   hasExactSelkiesSubfolderArg,
   isPidAlive,
-  listSystemProcesses,
   probeLiveManagedChrome,
+  readProcessRowByPid,
   spawnManagedChromeProcess,
   type ManagedChromeRuntime,
   type ManagedSubprocess,
@@ -34,9 +34,7 @@ export async function verifyReattachedSelkies(
 ): Promise<boolean> {
   if (!opts.pid || opts.pid <= 1 || !isPidAlive(opts.pid)) return false;
   if (!(await isOwnedNonSymlinkDir(opts.xdgRuntimeDir))) return false;
-  const procs = await listSystemProcesses(platform);
-  if (!procs) return false;
-  const row = procs.find((r) => r.pid === opts.pid);
+  const row = await readProcessRowByPid(opts.pid, platform);
   if (
     !row ||
     !row.command.includes("selkies") ||

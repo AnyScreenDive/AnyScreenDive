@@ -13,12 +13,15 @@ import {
   applyChromeViewport,
   listDebuggableTabs,
   pickInitialPageTarget,
+  recordOpenedTab,
   resolveNavigateTargetUrl,
   runCdpCaptureScreenshot,
   runCdpGetPageText,
   stopPageLoadingSafe,
   type ChromeTabInfo,
+  type OpenedTabSummary,
 } from "./cdp-targets.ts";
+import { setFileInputViaCdp } from "./cdp-upload.ts";
 import { createSessionClipboardBuffer } from "./cdp-input.ts";
 import {
   bindSessionClientEvents,
@@ -124,7 +127,6 @@ export class ChromeCdpSession {
   private readonly subscribers = new Set<StreamEventCallbacks>();
   private readonly abortController = new AbortController();
   private readonly navWaiters = new Set<{ gen: number; resolve: (url: string | null) => void }>();
-  private readonly popupProbing = new Set<string>();
 
   private state: ChromeState = { phase: "idle" };
   private generation = 1;
@@ -146,8 +148,8 @@ export class ChromeCdpSession {
   private readonly selkiesPump: SelkiesFramePump;
   private cachedStreamFrame: CachedJpegFrame | null = null;
   private cachedScreenshotFrame: CachedJpegFrame | null = null;
-  private lastInputAtMs = 0;
   private tabs: ChromeTabInfo[] = [];
+  private recentOpenedTabs: OpenedTabSummary[] = [];
   private readonly downloads: CdpDownloadManager;
   private readonly clipboard = createSessionClipboardBuffer();
   private storageSeedScriptId: string | null = null;
@@ -262,7 +264,7 @@ export class ChromeCdpSession {
   get encodedHeight(): number { return this.streamHeight; }
   get downloadDir(): string | null { return this.downloads.downloadDir; }
   getDownloads() { return this.downloads.getRecords(); }
-  clearNetworkLog(): void { this.network.clearAll(); this.downloads.clear(); }
+  clearNetworkLog(): void { this.network.clearAll(); this.downloads.clear(); this.recentOpenedTabs = []; }
   get isReady(): boolean { return this.state.phase === "attached"; }
   get cdpPort(): number { return this.state.phase === "attached" ? this.state.cdpPort : 0; }
   get activeTargetId(): string | null { return this.state.phase === "attached" ? this.state.targetId : null; }
@@ -401,14 +403,12 @@ export class ChromeCdpSession {
 
   private wireClientEvents(client: CdpClient, cdpPort: number, targetId: string): void {
     bindSessionClientEvents({
-      client, cdpPort, targetId, network: this.network, downloads: this.downloads, popupProbing: this.popupProbing,
+      client, cdpPort, targetId, network: this.network, downloads: this.downloads,
       signal: this.abortController.signal,
       isCurrentClient: () => this.isCurrentClient(client),
       isScreencastRunning: () => this.state.phase === "attached" && this.state.screencast === "running",
       hasSubscribers: () => this.subscribers.size > 0,
       getActiveTargetId: () => this.activeTargetId,
-      getLastInputAtMs: () => this.lastInputAtMs,
-      isAttached: () => this.state.phase === "attached",
       getViewport: () => ({ width: this.viewportWidth, height: this.viewportHeight }),
       onScreencastPayload: (decoded) => {
         if (this.state.phase !== "attached" || !decoded.dims) return;
@@ -434,7 +434,13 @@ export class ChromeCdpSession {
         this.resolveNavWaiters(url);
       },
       updateTabs: (updater) => { this.tabs = updater(this.tabs); },
-      onAutoSwitchTab: (tid) => this.switchTab(tid),
+      onTabObserved: (entry, isCreated) => {
+        if (entry.targetId === this.activeTargetId) return;
+        this.recentOpenedTabs = recordOpenedTab(this.recentOpenedTabs, entry, isCreated);
+      },
+      onTabDestroyed: (tid) => {
+        this.recentOpenedTabs = this.recentOpenedTabs.filter((t) => t.targetId !== tid);
+      },
       onRecoverTarget: (port, deadId) => { void this.recoverToSurvivingTarget(port, deadId); },
     });
   }
@@ -668,7 +674,7 @@ export class ChromeCdpSession {
       client: attached.client, events, expectedGeneration: opts.expectedGeneration, signal: opts.signal, clipboard: this.clipboard,
       getGeneration: () => this.generation, getViewport: () => ({ width: this.viewportWidth, height: this.viewportHeight }),
       onResize: (w, h) => this.resize(w, h),
-      onInputApplied: () => { this.lastInputAtMs = Date.now(); this.clearFrameCaches(); if (this.backend === "selkies") this.selkiesPump.triggerNow(); },
+      onInputApplied: () => { this.clearFrameCaches(); if (this.backend === "selkies") this.selkiesPump.triggerNow(); },
     });
   }
 
@@ -799,9 +805,29 @@ export class ChromeCdpSession {
     const attached = this.getAttached();
     if (!attached) throw new Error("CDP client unavailable");
     return {
-      ...(await diagnoseSessionHealth({ client: attached.client, network: this.network, downloads: this.downloads, currentUrl: this.currentUrl, generation: this.generation, sinceMs })),
+      ...(await diagnoseSessionHealth({
+        client: attached.client,
+        network: this.network,
+        downloads: this.downloads,
+        tabInfo: { openTabsCount: this.tabs.length, recentOpenedTabs: this.recentOpenedTabs },
+        currentUrl: this.currentUrl,
+        generation: this.generation,
+        sinceMs,
+      })),
       activeTargetId: attached.targetId,
     };
+  }
+
+  async setFileInput(selector: string, files: readonly string[]) {
+    await this.ensureStarted();
+    const attached = this.getAttached();
+    if (!attached) throw new Error("CDP client unavailable");
+    return setFileInputViaCdp({
+      client: attached.client,
+      pluginDataDir: this.pluginDataDir,
+      selector,
+      files,
+    });
   }
 
   async setHttpMocks(rules: readonly HttpMockRuleInput[], replace = true) {

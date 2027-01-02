@@ -104,11 +104,11 @@ const LEGACY_OPERATING_UNBOUND_MOCK = [
 
 const SLOW_FUNDS_ACCOUNTS_MOCK = [
   {
-    name: "ws-f31-funds-accounts-delay-3s",
+    name: "ws-f31-funds-accounts-delay-5.5s",
     match: { url: "/api/funds/accounts", method: "GET" },
     response: {
       status: 200,
-      delayMs: 3000,
+      delayMs: 5500,
       json: {
         code: 0,
         data: {
@@ -610,15 +610,15 @@ export const FULL_M12_TASKS = [
   }),
   defineTask({
     id: "WS-F31",
-    title: "Slow 3s /api/funds/accounts skeleton loading resilience and post-load mask check",
+    title: "Slow 5.5s /api/funds/accounts skeleton loading resilience and post-load mask check",
     track: "e2e_mechanics", module: "funds", locale: "en", category: "async_race", readWrite: "read_only",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_funds_slow_skeleton",
     mockRules: SLOW_FUNDS_ACCOUNTS_MOCK,
-    params: { minDelayMs: 2800 },
+    params: { minDelayMs: 5000 },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",
-      "1. Confirm loading skeleton placeholders appear while GET /api/funds/accounts is delayed ~3s.",
+      "1. Confirm loading skeleton placeholders appear while GET /api/funds/accounts is delayed ~5.5s.",
       "2. Wait for the real account cards to render, count them, and record Operating Account's available balance.",
       "3. Toggle the balance privacy mask off and back on to confirm controls work cleanly post-load.",
       'Schema: {"verdict":"pass|fail","skeletonObserved":true|false,"operatingBalance":"<amount>","cardCount":"<count>","maskToggled":true|false}',

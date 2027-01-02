@@ -237,6 +237,10 @@ export async function hoverElement(cdp, selector) {
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
 }
 
+export async function clearBrowserCache(cdp) {
+  await cdp.send("Network.clearBrowserCache").catch(() => {});
+}
+
 export async function waitText(cdp, needle, timeoutMs = 12_000) {
   await waitFor(() => evalJs(cdp, `document.body && document.body.innerText.includes(${JSON.stringify(needle)})`), { timeoutMs, label: `text "${needle}"` });
 }

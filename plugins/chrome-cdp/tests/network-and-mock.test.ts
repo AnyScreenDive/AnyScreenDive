@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { CdpDownloadManager, MAX_DOWNLOAD_RECORDS } from "../src/cdp-downloads.ts";
+import { CdpDownloadManager, MAX_DOWNLOAD_RECORDS, resolveDownloadDirTarget } from "../src/cdp-downloads.ts";
 import { buildPageDiagnosticsPayload } from "../src/cdp-targets.ts";
 import { createPlugin, discoverBrowserBuilds } from "../src/index.ts";
 import {
@@ -160,7 +160,9 @@ describe("URL matching and HTTP mock selection", () => {
     process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR = extDir;
     try {
       const mgr = new CdpDownloadManager("dev/1");
-      assert.equal(await mgr.ensureDir(), path.resolve(extDir));
+      const expectedDir = path.join(path.resolve(extDir), "dev_1");
+      assert.equal(await mgr.ensureDir(), expectedDir);
+      assert.deepEqual(resolveDownloadDirTarget("dev/1", expectedDir), { dir: expectedDir, owned: false });
       for (let i = 0; i < MAX_DOWNLOAD_RECORDS + 4; i += 1) {
         mgr.recordWillBegin({ guid: `g-${i}`, suggestedFilename: `f-${i}.csv`, url: `http://127.0.0.1/d/${i}?tok=${"z".repeat(200)}` });
         mgr.recordProgress({ guid: `g-${i}`, state: "completed", receivedBytes: i + 10, totalBytes: i + 10 });
@@ -170,7 +172,7 @@ describe("URL matching and HTTP mock selection", () => {
       assert.equal(summary.length, 5);
       assert.deepEqual(Object.keys(summary[0]!).sort(), ["receivedBytes", "state", "suggestedFilename"]);
       assert.equal(summary[4]?.suggestedFilename, `f-${MAX_DOWNLOAD_RECORDS + 3}.csv`);
-      assert.ok(mgr.getRecords().at(-1)?.savedPath?.startsWith(path.resolve(extDir)));
+      assert.ok(mgr.getRecords().at(-1)?.savedPath?.startsWith(expectedDir));
       mgr.clear();
       assert.equal(mgr.count, 0);
       await mgr.cleanup();

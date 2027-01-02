@@ -3,12 +3,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-/**
- * Evaluates a read-only JS expression against the active Chrome page via Core's CDP proxy.
- * Uses only Node 24 global WebSocket. Fails softly with null when proxy/target is unavailable.
- */
-export async function evalPageReadOnly({ coreUrl, token, target, expression, timeoutMs = 4_000 }) {
-  if (!coreUrl || !target?.deviceId || !expression) return null;
+async function sendCdpCommandReadOnly({ coreUrl, token, target, method, params = {}, timeoutMs = 4_000 }) {
+  if (!coreUrl || !target?.deviceId || !method) return null;
   const base = String(coreUrl).replace(/\/+$/, "");
   const pluginId = target.pluginId || "chrome-cdp";
   const deviceId = String(target.deviceId);
@@ -65,14 +61,14 @@ export async function evalPageReadOnly({ coreUrl, token, target, expression, tim
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
     ws.addEventListener("open", () => {
-      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: false } }));
+      ws.send(JSON.stringify({ id: 1, method, params }));
     });
     ws.addEventListener("message", (event) => {
       try {
         const msg = JSON.parse(String(event.data));
         if (msg.id !== 1) return;
-        if (msg.error || msg.result?.exceptionDetails) return finish(null);
-        finish(msg.result?.result?.value ?? null);
+        if (msg.error) return finish(null);
+        finish(msg.result ?? {});
       } catch {
         finish(null);
       }
@@ -80,6 +76,40 @@ export async function evalPageReadOnly({ coreUrl, token, target, expression, tim
     ws.addEventListener("error", () => finish(null));
     ws.addEventListener("close", () => finish(null));
   });
+}
+
+/**
+ * Evaluates a read-only JS expression against the active Chrome page via Core's CDP proxy.
+ * Uses only Node 24 global WebSocket. Fails softly with null when proxy/target is unavailable.
+ */
+export async function evalPageReadOnly({ coreUrl, token, target, expression, timeoutMs = 4_000 }) {
+  if (!expression) return null;
+  const res = await sendCdpCommandReadOnly({
+    coreUrl,
+    token,
+    target,
+    method: "Runtime.evaluate",
+    params: { expression, returnByValue: true, awaitPromise: false },
+    timeoutMs,
+  });
+  if (!res || res.exceptionDetails) return null;
+  return res.result?.value ?? null;
+}
+
+/**
+ * Clears Chromium's HTTP cache via Core's CDP proxy so cached assets cannot bypass HTTP mocks.
+ * Fails softly with false when proxy/target is unavailable.
+ */
+export async function clearBrowserCacheReadOnly({ coreUrl, token, target, timeoutMs = 3_000 }) {
+  const res = await sendCdpCommandReadOnly({
+    coreUrl,
+    token,
+    target,
+    method: "Network.clearBrowserCache",
+    params: {},
+    timeoutMs,
+  });
+  return res !== null;
 }
 
 export const TERMINAL_SNAPSHOT_EXPR = `(() => {
@@ -99,6 +129,12 @@ export const TERMINAL_SNAPSHOT_EXPR = `(() => {
   const batchPayBtn = document.querySelector('[data-testid="batch-pay-btn"]');
   const saveDraftBtn = document.querySelector('[data-testid="save-draft-btn"]');
   const adoptBtn = document.querySelector('[data-testid="adopt-config-btn"]');
+  const reportButtonStates = {};
+  for (const btn of document.querySelectorAll('[data-testid^="download-report-"]')) {
+    const id = (btn.getAttribute("data-testid") || "").slice("download-report-".length);
+    if (!id) continue;
+    reportButtonStates[id] = { present: true, disabled: Boolean(btn.disabled) };
+  }
   return {
     href: location.href,
     origin: location.origin,
@@ -121,6 +157,7 @@ export const TERMINAL_SNAPSHOT_EXPR = `(() => {
     batchPayBtnDisabled: batchPayBtn ? Boolean(batchPayBtn.disabled) : null,
     saveDraftDisabled: saveDraftBtn ? Boolean(saveDraftBtn.disabled) : null,
     adoptDisabled: adoptBtn ? Boolean(adoptBtn.disabled) : null,
+    reportButtonStates,
     setupPageTitle: document.querySelector('[data-testid="setup-page-title"]')?.textContent?.trim() || "",
     committedEntityBadge: document.querySelector('[data-testid="committed-entity-badge"]')?.textContent?.trim() || "",
   };
@@ -169,20 +206,37 @@ export function parseCsv(text) {
   return { headers, rows };
 }
 
+export function sanitizeDownloadSegment(value) {
+  return String(value ?? "").replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48) || "chrome";
+}
+
 /**
  * Layer 3 CSV download verifier: reads real CSV files from the controlled download directory
  * (ANYSCREENDIVE_CHROME_DOWNLOAD_DIR or explicit prepState.downloadDir) and validates headers/rows.
+ * When deviceId is provided and a per-device subdir exists under downloadDir, searches ONLY that subdir.
  */
 export async function verifyDownloadedCsv({
   downloadDir,
+  deviceId = "",
   expectedHeaders,
   minRows = 1,
   startedAtMs = 0,
   expectedFilenamePattern = null,
 }) {
-  const dir = downloadDir || process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR || "";
-  if (!dir) {
+  const rootDir = downloadDir || process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR || "";
+  if (!rootDir) {
     return { ok: false, checked: false, reason: "no controlled download directory configured" };
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  let dir = resolvedRoot;
+  const rawDeviceId = String(deviceId || "").trim();
+  if (rawDeviceId) {
+    const seg = sanitizeDownloadSegment(rawDeviceId);
+    if (path.basename(resolvedRoot) !== seg) {
+      const scopedDir = path.join(resolvedRoot, seg);
+      const scopedStat = await fs.stat(scopedDir).catch(() => null);
+      if (scopedStat?.isDirectory()) dir = scopedDir;
+    }
   }
   let entries;
   try {

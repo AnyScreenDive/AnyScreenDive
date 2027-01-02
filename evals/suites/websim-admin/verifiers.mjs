@@ -559,6 +559,7 @@ async function verifyC15(task, analysis, requests, evalState, _dom, prepState) {
   const exportTelemetry = telemetryMatches(evalState, "settlement_export").length > 0;
   const csvCheck = await verifyDownloadedCsv({
     downloadDir: prepState?.downloadDir,
+    deviceId: prepState?.deviceId || "",
     expectedHeaders: ["date", "shop_id", "partner_id", "partner_name", "order_count", "service_fee", "org_share", "status"],
     minRows: 1,
     startedAtMs: prepState?.startedAtMs ?? 0,
@@ -707,6 +708,7 @@ export async function verifyWebSimTask(task, execResult, context = {}, extraVeri
             requests,
             evalState,
             dom,
+            deviceId: prepState?.deviceId || "",
             downloadDir: prepState?.downloadDir || "",
             startedAtMs: Number(prepState?.startedAtMs ?? 0),
             execResult,

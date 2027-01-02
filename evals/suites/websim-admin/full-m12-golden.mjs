@@ -794,14 +794,14 @@ export async function runM12Golden(task, env) {
       const navPromise = env.navigateAndWait(startUrl);
       let skeletonObserved = false;
       try {
-        await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="fund-account-skeleton"]'))`), { timeoutMs: 2500, label: "skeleton" });
+        await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="fund-account-skeleton"]'))`), { timeoutMs: 4500, label: "skeleton" });
         skeletonObserved = true;
       } catch {
         skeletonObserved = false;
       }
       await navPromise;
       await waitObs(env, "skeleton_shown", "fund_accounts");
-      await env.waitText("418.25", 10_000);
+      await env.waitText("418.25", 12_000);
       const cardCount = await env.evalJs(`document.querySelectorAll('[data-testid^="fund-card-"]').length`);
       await env.clickSel('[data-testid="toggle-balance-mask"]');
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("******")`), { label: "masked balance" });

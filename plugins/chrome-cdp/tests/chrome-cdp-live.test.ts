@@ -812,4 +812,52 @@ describe("chrome-cdp live headless integration", async () => {
     assert.equal(((await tool("get_page_text", { selector: "#ftxt" })).data?.controls as Array<{ value?: string }>)?.[0]?.value, `${multi}\nappended`);
     await plugin.deleteDevice!(device.id);
   });
+
+  it("keeps active generation stable on popup open, surfaces recentOpenedTabs, and uploads via sandboxed set_file_input", { skip: !hasBrowser, timeout: 35_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const { dataDir, plugin, device, tool } = await startFixture(cleanup, "asd-chrome-popup-upload-", (req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      if (req.url === "/popup") {
+        res.end(`<!doctype html><html><head><title>PopupPage</title></head><body>Popup Content</body></html>`);
+        return;
+      }
+      if (req.url === "/upframe") {
+        res.end(`<!doctype html><html><body><input id="frame-file" type="file" /><div id="frame-picked"></div><script>document.getElementById("frame-file").onchange=(e)=>{document.getElementById("frame-picked").textContent=Array.from(e.target.files).map(f=>f.name+":"+f.size).join(",");};</script></body></html>`);
+        return;
+      }
+      res.end(`<!doctype html><html><body><button id="open-pop" style="position:fixed;left:20px;top:20px;width:120px;height:36px" onclick="window.open('/popup','_blank')">OpenPop</button><input id="top-file" type="file" /><div id="top-picked"></div><div id="not-file">Plain</div><iframe src="/upframe" style="position:fixed;left:20px;top:80px;width:260px;height:120px"></iframe><script>document.getElementById("top-file").onchange=(e)=>{document.getElementById("top-picked").textContent=Array.from(e.target.files).map(f=>f.name+":"+f.size).join(",");};</script></body></html>`);
+    });
+    const diag0 = await tool("page_diagnostics");
+    const gen0 = parseGenerationId(diag0.data?.generation as number);
+    const active0 = diag0.data?.activeTargetId;
+    await plugin.sendInput(device.id, [
+      { type: "pointer", action: "down", x: 80 / 800, y: 38 / 600, button: "left" },
+      { type: "pointer", action: "up", x: 80 / 800, y: 38 / 600, button: "left" },
+    ], gen0);
+    await new Promise((r) => setTimeout(r, 350));
+    const afterPop = await plugin.sendInput(device.id, [{ type: "pointer", action: "hover", x: 0.5, y: 0.5 }], gen0);
+    assert.equal(afterPop.generation, gen0);
+    const diag1 = await tool("page_diagnostics");
+    assert.equal(diag1.data?.activeTargetId, active0);
+    assert.ok(Number(diag1.data?.openTabsCount) >= 2);
+    const recent = (diag1.data?.recentOpenedTabs as Array<{ targetId: string; url: string; openerId?: string }>) ?? [];
+    assert.ok(recent.some((t) => t.openerId === active0 && t.url.includes("/popup")), JSON.stringify(recent));
+    assert.equal(JSON.stringify(diag1.data).length < 4096, true);
+    await tool("clear_network_log");
+    assert.deepEqual((await tool("page_diagnostics")).data?.recentOpenedTabs, []);
+
+    const uploadsDir = path.join(dataDir, "uploads");
+    await fs.mkdir(uploadsDir, { recursive: true });
+    await fs.writeFile(path.join(uploadsDir, "sample.txt"), "hello-upload");
+    const topRes = await tool("set_file_input", { selector: "#top-file", files: ["sample.txt"] });
+    assert.equal(topRes.ok, true, topRes.error ?? topRes.summary);
+    assert.deepEqual(topRes.data, { ok: true, count: 1, files: ["sample.txt"] });
+    assert.equal(JSON.stringify(topRes).includes(dataDir), false);
+    assert.ok(String((await tool("get_page_text", { selector: "#top-picked" })).data?.text ?? "").includes("sample.txt:12"));
+    const frameRes = await tool("set_file_input", { selector: "#frame-file", files: [path.join(uploadsDir, "sample.txt")] });
+    assert.deepEqual(frameRes.data, { ok: true, count: 1, files: ["sample.txt"] });
+    assert.ok(String((await tool("get_page_text", { selector: "#frame-picked" })).data?.text ?? "").includes("sample.txt:12"));
+    await assert.rejects(() => tool("set_file_input", { selector: "#not-file", files: ["sample.txt"] }), (e: unknown) => e instanceof OspPluginError && e.errorCode === "INVALID_FILE_INPUT");
+    await plugin.deleteDevice!(device.id);
+  });
 });

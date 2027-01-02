@@ -1,4 +1,5 @@
 import { Socket } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import PQueue from "p-queue";
 import {
   keyToKeySym,
@@ -14,11 +15,12 @@ import {
   clampDesktopSize,
   coversFullFrame,
   decodeTightRect,
-  encodeClientCutText,
+  encodeClientCutTextBytes,
   encodeFramebufferUpdateRequest,
   encodeKeyEvent,
   encodePixelFormatMessage,
   encodePointerEvent,
+  encodeRfbLatin1,
   encodeSetDesktopSizeMessage,
   encodeSetEncodingsMessage,
   isLoopbackHost,
@@ -39,6 +41,7 @@ export type { RfbRect, RfbScreenInfo } from "./rfb-codec.ts";
 export { isLoopbackHost, RFB_ENCODINGS, RFB_SECURITY } from "./rfb-codec.ts";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const CLIPBOARD_PASTE_SYNC_MS = 25;
 
 export type PointerButton = "left" | "middle" | "right";
 
@@ -318,7 +321,7 @@ export class RfbClient {
           (await this.queue.readExact(4, signal)).readUInt32BE(0),
           MAX_RFB_CUT_TEXT_LEN,
         );
-        const cutText = (await this.queue.readExact(len, signal)).toString("utf8");
+        const cutText = (await this.queue.readExact(len, signal)).toString("latin1");
         this.opts.onCutText?.(cutText);
       } else {
         throw new Error(`Unsupported RFB server message type: ${msgType}`);
@@ -515,8 +518,10 @@ export class RfbClient {
     };
   }
 
-  private enqueueWrite(fn: (socket: Socket) => void, signal?: AbortSignal): Promise<void> {
-    return this.writeQueue.add(() => fn(this.assertCanWrite(signal)));
+  private enqueueWrite(fn: (socket: Socket) => void | Promise<void>, signal?: AbortSignal): Promise<void> {
+    return this.writeQueue.add(async () => {
+      await fn(this.assertCanWrite(signal));
+    });
   }
 
   sendPointer(
@@ -625,14 +630,25 @@ export class RfbClient {
   }
 
   sendClipboard(text: string, paste = false, signal?: AbortSignal): Promise<void> {
-    return this.enqueueWrite((socket) => {
-      socket.write(encodeClientCutText(text));
+    const { buffer, hasNonLatin1 } = encodeRfbLatin1(text);
+    if (hasNonLatin1) {
+      this.opts.logger.warn(
+        "RFB ClientCutText only supports ISO 8859-1 (latin1); non-Latin-1 characters were replaced with '?'. Use text input for full Unicode text.",
+      );
+    }
+    return this.enqueueWrite(async (socket) => {
+      socket.write(encodeClientCutTextBytes(buffer));
       if (paste) {
+        const waitSignal = signal
+          ? AbortSignal.any([signal, this.abortController.signal])
+          : this.abortController.signal;
+        await delay(CLIPBOARD_PASTE_SYNC_MS, undefined, { signal: waitSignal });
+        const activeSocket = this.assertCanWrite(signal);
         const ctrl = modifierToKeySym("ctrl");
-        socket.write(encodeKeyEvent(true, ctrl));
-        socket.write(encodeKeyEvent(true, 0x76));
-        socket.write(encodeKeyEvent(false, 0x76));
-        socket.write(encodeKeyEvent(false, ctrl));
+        activeSocket.write(encodeKeyEvent(true, ctrl));
+        activeSocket.write(encodeKeyEvent(true, 0x76));
+        activeSocket.write(encodeKeyEvent(false, 0x76));
+        activeSocket.write(encodeKeyEvent(false, ctrl));
       }
     }, signal);
   }

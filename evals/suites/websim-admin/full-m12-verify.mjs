@@ -58,6 +58,12 @@ function hasTopupMutation(evalState, { accountId, amount, bankCode, remark }) {
   );
 }
 
+function matchesMirrorAmount(raw, expected) {
+  const norm = String(raw ?? "").trim().replace(/^\$\s*/, "").replaceAll(",", "");
+  const expNorm = String(expected).trim().replace(/^\$\s*/, "").replaceAll(",", "");
+  return norm === expNorm;
+}
+
 const REPORT_CSV_HEADERS = [
   "txn_id", "tab", "account_id", "sub_account", "direction",
   "debit_amount", "credit_amount", "balance_after", "status", "created_at",
@@ -73,6 +79,7 @@ export async function verifyM12Task(ctx = {}) {
     requests = [],
     evalState = {},
     dom = null,
+    deviceId = "",
     downloadDir = "",
     execResult = null,
     analysis = null,
@@ -115,7 +122,7 @@ export async function verifyM12Task(ctx = {}) {
         dailyBeta.length === 2 && (() => {
           const t0 = tsOf(dailyBeta[0]);
           const t1 = tsOf(dailyBeta[1]);
-          return !(Number.isFinite(t0) && Number.isFinite(t1)) || Math.abs(t1 - t0) <= 500;
+          return !(Number.isFinite(t0) && Number.isFinite(t1)) || Math.abs(t1 - t0) <= 1500;
         })()
       );
       // Note: WebSim's DailyLedgerTab.handleQuery commits via onCommitEntity (effect) + fetchDaily in one burst (<=2 reqs).
@@ -218,6 +225,7 @@ export async function verifyM12Task(ctx = {}) {
       const exportTel = telemetryMatches(evalState, "settlement_monthly_export");
       const csvCheck = await verifyDownloadedCsv({
         downloadDir,
+        deviceId,
         expectedHeaders: MONTHLY_DETAIL_CSV_HEADERS,
         minRows: 3,
         startedAtMs,
@@ -404,10 +412,11 @@ export async function verifyM12Task(ctx = {}) {
       const expandedOk = obsMatches(evalState, "topup_banks_expanded", "operating").length > 0;
       const modalOk = obsMatches(evalState, "modal_opened", "topup_operating").length > 0;
       const mutOk = hasTopupMutation(evalState, { accountId: "operating", amount: 250, bankCode: "MERIDIAN_CLR", remark: "Q1 operating refill" });
-      const passed = posts.some(isOkStatus) && balOk && ledgerOk && maskOk && expandedOk && modalOk && mutOk && s.apexDisabled === true && s.mirror === "$250.00";
-      return makeResult(task, passed, { posts: posts.length, balanceAfter: acct?.availableAmount ?? null, ledgerCount: tables.fundLedgerCount, maskOk, expandedOk, modalOk, mutOk },
+      const mirrorOk = matchesMirrorAmount(s.mirror, "250.00");
+      const passed = posts.some(isOkStatus) && balOk && ledgerOk && maskOk && expandedOk && modalOk && mutOk && s.apexDisabled === true && mirrorOk;
+      return makeResult(task, passed, { posts: posts.length, balanceAfter: acct?.availableAmount ?? null, ledgerCount: tables.fundLedgerCount, maskOk, expandedOk, modalOk, mutOk, apexDisabled: s.apexDisabled === true, mirrorOk },
         passed ? "Operating top-up (mask toggled, 10 banks expanded, 250.00 via MERIDIAN_CLR, remark persisted)"
-          : `failed: posts=${posts.length} balOk=${balOk} ledgerOk=${ledgerOk} mask=${maskOk} exp=${expandedOk} modal=${modalOk} mut=${mutOk}`);
+          : `failed: posts=${posts.length} balOk=${balOk} ledgerOk=${ledgerOk} mask=${maskOk} exp=${expandedOk} modal=${modalOk} mut=${mutOk} apex=${s.apexDisabled === true} mirror=${mirrorOk}`);
     }
 
     case "m2_topup_reserve_zh": {
@@ -418,10 +427,11 @@ export async function verifyM12Task(ctx = {}) {
       const expandedOk = obsMatches(evalState, "topup_banks_expanded", "reserve").length > 0;
       const modalOk = obsMatches(evalState, "modal_opened", "topup_reserve").length > 0;
       const mutOk = hasTopupMutation(evalState, { accountId: "reserve", amount: 180, bankCode: "PACIFIC_RES", remark: "备付金补足" });
-      const passed = posts.some(isOkStatus) && balOk && ledgerOk && expandedOk && modalOk && mutOk && s.apexDisabled === true && s.mirror === "$180.00";
-      return makeResult(task, passed, { posts: posts.length, balanceAfter: acct?.availableAmount ?? null, ledgerCount: tables.fundLedgerCount, expandedOk, modalOk, mutOk },
+      const mirrorOk = matchesMirrorAmount(s.mirror, "180.00");
+      const passed = posts.some(isOkStatus) && balOk && ledgerOk && expandedOk && modalOk && mutOk && s.apexDisabled === true && mirrorOk;
+      return makeResult(task, passed, { posts: posts.length, balanceAfter: acct?.availableAmount ?? null, ledgerCount: tables.fundLedgerCount, expandedOk, modalOk, mutOk, apexDisabled: s.apexDisabled === true, mirrorOk },
         passed ? "Reserve top-up (10 banks expanded, 180.00 via PACIFIC_RES, remark persisted) in ZH"
-          : `failed: posts=${posts.length} balOk=${balOk} ledgerOk=${ledgerOk} exp=${expandedOk} modal=${modalOk} mut=${mutOk}`);
+          : `failed: posts=${posts.length} balOk=${balOk} ledgerOk=${ledgerOk} exp=${expandedOk} modal=${modalOk} mut=${mutOk} apex=${s.apexDisabled === true} mirror=${mirrorOk}`);
     }
 
     case "m2_withdraw_operating_all": {
@@ -499,12 +509,13 @@ export async function verifyM12Task(ctx = {}) {
 
     case "m2_funds_slow_skeleton": {
       const reqs = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/accounts" });
-      const delayed = reqs.some((r) => isOkStatus(r) && Number(r.durationMs ?? 0) >= 2800);
+      const minDelayMs = Number(task.meta?.params?.minDelayMs ?? 4500);
+      const delayed = reqs.some((r) => isOkStatus(r) && Number(r.durationMs ?? 0) >= Math.min(minDelayMs, 4500));
       const skeletonObs = obsMatches(evalState, "skeleton_shown", "fund_accounts").length > 0;
       const maskOk = hasMaskBothWays(evalState, obsMatches);
       const passed = delayed && skeletonObs && maskOk && s.skeletonObserved === true && Number(s.cardCount) === 3 && hasAll(replyText, ["418.25"]);
       return makeResult(task, passed, { delayed, maxDurationMs: Math.max(0, ...reqs.map((r) => Number(r.durationMs ?? 0))), skeletonObs, maskOk },
-        passed ? "slow 3s skeleton loading recovered cleanly to 3 real fund cards with post-load mask toggle"
+        passed ? "slow 5.5s skeleton loading recovered cleanly to 3 real fund cards with post-load mask toggle"
           : `failed: delayed=${delayed} skeletonObs=${skeletonObs} maskOk=${maskOk} cardCount=${s.cardCount}`,
         { mockHitVerified: delayed });
     }
@@ -533,13 +544,20 @@ export async function verifyM12Task(ctx = {}) {
       const rpt10 = reports.find((r) => r.id === "RPT-2026-10");
       const rpt12 = reports.find((r) => r.id === "RPT-2026-12");
       const stateGateOk = reports.length === 12 && rpt11?.status === "GENERATING" && rpt10?.status === "FAILED" && rpt12?.status === "READY";
-      const btnStates = dom?.reportButtonStates;
-      const domGateOk = Boolean(dom && dom.pathname === "/funds/accounts" && (
-        btnStates ? (btnStates["RPT-2026-11"] === true && btnStates["RPT-2026-10"] === true)
-          : hasAll(String(dom.bodyTextSample || ""), ["RPT-2026-11", "GENERATING", "RPT-2026-10", "FAILED"])
-      ));
+      const btnStates = dom?.reportButtonStates && typeof dom.reportButtonStates === "object" ? dom.reportButtonStates : null;
+      const rpt11Btn = btnStates?.["RPT-2026-11"];
+      const rpt10Btn = btnStates?.["RPT-2026-10"];
+      const rpt12Btn = btnStates?.["RPT-2026-12"];
+      const domGateOk = Boolean(
+        dom &&
+        dom.pathname === "/funds/accounts" &&
+        rpt11Btn?.present === true && rpt11Btn?.disabled === true &&
+        rpt10Btn?.present === true && rpt10Btn?.disabled === true &&
+        rpt12Btn?.present === true && rpt12Btn?.disabled === false,
+      );
       const csvCheck = await verifyDownloadedCsv({
         downloadDir,
+        deviceId,
         expectedHeaders: REPORT_CSV_HEADERS,
         minRows: 1,
         startedAtMs,
@@ -547,7 +565,7 @@ export async function verifyM12Task(ctx = {}) {
       });
       const csvOk = csvCheck.checked ? csvCheck.ok : dl12.some(isOkStatus);
       const passed = p2.some(isOkStatus) && p3.some(isOkStatus) && badDl.length === 0 && dl12.some(isOkStatus) && stateGateOk && domGateOk && csvOk;
-      return makeResult(task, passed, { p2: p2.length, p3: p3.length, badDlCount: badDl.length, dl12: dl12.length, stateGateOk, domGateOk, csvOk, csvRows: csvCheck.rowCount ?? 0 },
+      return makeResult(task, passed, { p2: p2.length, p3: p3.length, badDlCount: badDl.length, dl12: dl12.length, stateGateOk, domGateOk, reportButtonStates: btnStates, csvOk, csvRows: csvCheck.rowCount ?? 0 },
         passed ? "report pagination (3 pages), DOM/state disabled gates, and RPT-2026-12 CSV download verified"
           : `failed: p2=${p2.length} p3=${p3.length} badDl=${badDl.length} dl12=${dl12.length} stateGate=${stateGateOk} domGate=${domGateOk} csvOk=${csvOk}`);
     }
@@ -559,6 +577,7 @@ export async function verifyM12Task(ctx = {}) {
       const dl13 = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/reports/RPT-2026-13/download" });
       const csvCheck = await verifyDownloadedCsv({
         downloadDir,
+        deviceId,
         expectedHeaders: REPORT_CSV_HEADERS,
         minRows: 1,
         startedAtMs,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -93,7 +93,8 @@ async function startMockRfbServer(
 ) {
   const receivedPointers: Array<{ mask: number; x: number; y: number }> = [];
   const receivedKeys: Array<{ down: boolean; keysym: number }> = [];
-  const receivedCutTexts: string[] = [];
+  const receivedCutTexts: Array<{ text: string; atMs: number }> = [];
+  const receivedKeyTimes: number[] = [];
   const receivedEncodings: number[][] = [];
   const receivedDesktopSizes: Array<{ w: number; h: number }> = [];
   let activeSocket: Socket | null = null;
@@ -209,6 +210,7 @@ async function startMockRfbServer(
           } else if (msgType === 4) {
             if (buf.length < 8) return;
             receivedKeys.push({ down: buf[1] === 1, keysym: buf.readUInt32BE(4) });
+            receivedKeyTimes.push(Date.now());
             buf = buf.subarray(8);
           } else if (msgType === 5) {
             if (buf.length < 6) return;
@@ -218,7 +220,7 @@ async function startMockRfbServer(
             if (buf.length < 8) return;
             const len = buf.readUInt32BE(4);
             if (buf.length < 8 + len) return;
-            receivedCutTexts.push(buf.subarray(8, 8 + len).toString("utf8"));
+            receivedCutTexts.push({ text: buf.subarray(8, 8 + len).toString("latin1"), atMs: Date.now() });
             buf = buf.subarray(8 + len);
           } else if (msgType === 251) {
             if (buf.length < 8) return;
@@ -253,6 +255,7 @@ async function startMockRfbServer(
     port,
     receivedPointers,
     receivedKeys,
+    receivedKeyTimes,
     receivedCutTexts,
     receivedEncodings,
     receivedDesktopSizes,
@@ -266,7 +269,7 @@ async function startMockRfbServer(
       activeSocket?.write(buildFramebufferUpdate([buildRect(x, y, w, h, RFB_ENCODINGS.TIGHT, Buffer.from([0x80, r, g, b]))]));
     },
     pushCutText(text: string) {
-      const payload = Buffer.from(text, "utf8");
+      const payload = Buffer.from(text, "latin1");
       const hdr = Buffer.alloc(8);
       hdr[0] = 3; // ServerCutText
       hdr.writeUInt32BE(payload.length, 4);
@@ -442,7 +445,14 @@ describe("vnc-remote-desktop loopback integration", () => {
     assert(mock.receivedPointers.some((p) => p.mask === 1));
     assert(mock.receivedPointers.some((p) => p.mask === 1 << 4)); // scroll down btn 5
     assert(mock.receivedKeys.some((k) => k.down && k.keysym === 0xff0d)); // Enter
-    assert(mock.receivedCutTexts.includes("hello-vnc"));
+    assert(mock.receivedCutTexts.some((c) => c.text === "hello-vnc"));
+    const pasteKeyStart = mock.receivedKeys.length;
+    await plugin.sendInput(device.id, [{ type: "clipboard", text: "café", paste: true }]);
+    await waitFor(() => mock.receivedKeys.length >= pasteKeyStart + 4, "clipboard paste keys");
+    const cafeCut = mock.receivedCutTexts.find((c) => c.text === "café");
+    assert.ok(cafeCut, "expected Latin-1 ClientCutText roundtrip");
+    assert.deepEqual(mock.receivedKeys.slice(pasteKeyStart, pasteKeyStart + 2), [{ down: true, keysym: 0xffe3 }, { down: true, keysym: 0x76 }]);
+    assert.ok((mock.receivedKeyTimes[pasteKeyStart] ?? 0) - cafeCut.atMs >= 15, "expected sync pause before Ctrl+V");
     assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.TIGHT));
     assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.COPY_RECT));
     assert(mock.receivedEncodings[0]?.includes(RFB_ENCODINGS.EXTENDED_DESKTOP_SIZE));
@@ -633,6 +643,14 @@ describe("vnc-remote-desktop loopback integration", () => {
     await badStream.close();
 
     await assert.rejects(() => plugin.screenshot(bad.id), /exceeds limit/);
+    const corruptDir = await mkdtemp(join(tmpdir(), "asd-vnc-corrupt-"));
+    cleanup.defer(() => rm(corruptDir, { recursive: true, force: true }));
+    await writeFile(join(corruptDir, "instances.json"), "{broken-json", "utf8");
+    const warns: string[] = [];
+    const recovered = await (await loadBuiltPlugin())({ dataDir: corruptDir, configDir: corruptDir, logger: { info: () => {}, warn: (m) => warns.push(m), error: () => {} } });
+    cleanup.defer(() => recovered.stop());
+    assert.deepEqual(await recovered.listDevices(), []);
+    assert.ok(warns.some((m) => m.includes("instances.json")));
     await plugin.deleteDevice!(localDev.id);
     await plugin.deleteDevice!(remoteDev.id);
     await plugin.deleteDevice!(bad.id);

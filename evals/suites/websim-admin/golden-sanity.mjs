@@ -21,6 +21,7 @@ import {
 import { TERMINAL_SNAPSHOT_EXPR } from "./dom-checks.mjs";
 import {
   attachNetworkRecorder,
+  clearBrowserCache,
   clickSel,
   evalJs,
   hoverElement,
@@ -831,6 +832,7 @@ async function main() {
         await resetServer(baseUrl);
         net.clear();
         await cdp.send("Network.clearBrowserCookies");
+        await clearBrowserCache(cdp);
         await evalJs(cdp, `try { localStorage.clear(); sessionStorage.clear(); } catch {}`);
         await fsp.rm(downloadDir, { recursive: true, force: true });
         await fsp.mkdir(downloadDir, { recursive: true });

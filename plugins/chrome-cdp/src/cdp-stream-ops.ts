@@ -18,7 +18,6 @@ import {
   isScreenshotDimensionMatch,
   listDebuggableTabs,
   nonEmptyStr,
-  probePopupVisible,
   readViewportScrollOffset,
   runCdpCaptureScreenshot,
   runCdpLocateElements,
@@ -26,6 +25,7 @@ import {
   SCREENSHOT_ROUNDING_TOLERANCE_PX,
   upsertTab,
   type ChromeTabInfo,
+  type OpenedTabSummary,
 } from "./cdp-targets.ts";
 import { executeMappedCdpInput, type SessionClipboardBuffer } from "./cdp-input.ts";
 import { type CdpDownloadManager } from "./cdp-downloads.ts";
@@ -391,6 +391,7 @@ export async function diagnoseSessionHealth(opts: {
   readonly client: CdpClient;
   readonly network: WebNetworkState;
   readonly downloads?: CdpDownloadManager;
+  readonly tabInfo?: { readonly openTabsCount: number; readonly recentOpenedTabs: readonly OpenedTabSummary[] };
   readonly currentUrl: string;
   readonly generation: number;
   readonly sinceMs?: number;
@@ -406,7 +407,7 @@ export async function diagnoseSessionHealth(opts: {
     links: 0,
     title: "",
   }) as PageStateSnapshot;
-  return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation, opts.sinceMs, opts.downloads);
+  return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation, opts.sinceMs, opts.downloads, opts.tabInfo);
 }
 
 export async function setSessionCookies(client: CdpClient, cookies: readonly CookieInput[], currentUrl: string, clear = false) {
@@ -514,19 +515,17 @@ export function bindSessionClientEvents(opts: {
   readonly targetId: string;
   readonly network: WebNetworkState;
   readonly downloads: CdpDownloadManager;
-  readonly popupProbing: Set<string>;
   readonly signal: AbortSignal;
   readonly isCurrentClient: () => boolean;
   readonly isScreencastRunning: () => boolean;
   readonly hasSubscribers: () => boolean;
   readonly getActiveTargetId: () => string | null;
-  readonly getLastInputAtMs: () => number;
-  readonly isAttached: () => boolean;
   readonly onScreencastPayload: (decoded: NonNullable<ReturnType<typeof decodeScreencastPayload>>) => void;
   readonly getViewport: () => { readonly width: number; readonly height: number };
   readonly onNavigated: (url: string, clearInflight: boolean) => void;
   readonly updateTabs: (updater: (tabs: ChromeTabInfo[]) => ChromeTabInfo[]) => void;
-  readonly onAutoSwitchTab: (targetId: string) => Promise<unknown>;
+  readonly onTabObserved: (entry: { readonly targetId: string; readonly url: string; readonly title: string; readonly openerId?: string; readonly openedAtMs: number }, isCreated: boolean) => void;
+  readonly onTabDestroyed: (targetId: string) => void;
   readonly onRecoverTarget: (cdpPort: number, deadTargetId: string) => void;
 }): void {
   bindCdpClientEvents({
@@ -548,30 +547,24 @@ export function bindSessionClientEvents(opts: {
     onFetchPaused: (params) => {
       void handleFetchRequestPaused({ client: opts.client, params, network: opts.network, isCurrentClient: opts.isCurrentClient, signal: opts.signal });
     },
-    onTargetUpsert: (info, tid, url) => {
+    onTargetUpsert: (info, tid, url, isCreated) => {
       const openerId = nonEmptyStr(info.openerId);
+      const title = String(info.title ?? "");
       opts.updateTabs((tabs) => upsertTab(tabs, {
-        targetId: tid, url, title: String(info.title ?? ""), active: tid === opts.getActiveTargetId(),
+        targetId: tid, url, title, active: tid === opts.getActiveTargetId(),
         ...(openerId ? { openerId } : {}),
       }));
-      const active = opts.getActiveTargetId();
-      const lastInputAtMs = opts.getLastInputAtMs();
-      if (!active || tid === active || opts.popupProbing.has(tid) || openerId !== active) return;
-      if (lastInputAtMs <= 0 || Date.now() - lastInputAtMs > 5_000) return;
-      opts.popupProbing.add(tid);
-      void (async () => {
-        try {
-          if ((await probePopupVisible(opts.cdpPort, tid)) && opts.getActiveTargetId() !== tid && opts.isAttached()) {
-            await opts.onAutoSwitchTab(tid);
-          }
-        } catch {
-        } finally {
-          opts.popupProbing.delete(tid);
-        }
-      })();
+      opts.onTabObserved({
+        targetId: tid,
+        url,
+        title,
+        ...(openerId ? { openerId } : {}),
+        openedAtMs: Date.now(),
+      }, isCreated);
     },
     onTargetDestroyed: (tid) => {
       opts.updateTabs((tabs) => tabs.filter((t) => t.targetId !== tid));
+      opts.onTabDestroyed(tid);
       if (tid === opts.targetId && opts.isCurrentClient()) opts.onRecoverTarget(opts.cdpPort, tid);
     },
     onTargetLost: () => { opts.onRecoverTarget(opts.cdpPort, opts.targetId); },

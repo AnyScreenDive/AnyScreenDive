@@ -76,9 +76,17 @@ export {
 export {
   cleanStaleSingletonLocks,
   hasExactUserDataDirArg,
+  listSystemProcesses,
+  parseLinuxProcStat,
   parseSingletonLockTarget,
   probeLiveManagedChrome,
+  readProcessRowByPid,
 } from "./process-safety.ts";
+export {
+  MAX_UPLOAD_FILE_BYTES,
+  MAX_UPLOAD_FILES,
+  resolveSandboxedUploadFiles,
+} from "./cdp-upload.ts";
 export {
   CdpDownloadManager,
   MAX_DIAGNOSTIC_DOWNLOADS,
@@ -574,6 +582,7 @@ export const createPlugin = async (
       sessions.clear();
       leases.clear();
       await Promise.allSettled(active.map((s) => s.stop({ killProcess: true })));
+      await store.flush().catch(() => {});
     },
 
     async resolveLiveView(deviceId: DeviceId, options?: OspResolveLiveViewOptions): Promise<OspLiveViewEndpoint | null> {
