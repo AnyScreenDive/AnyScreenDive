@@ -95,9 +95,8 @@ test("parseCookiesInputText auto-detects JSON, Copy as cURL, and Netscape cookie
   assert.equal(netscape.cookies[0]?.httpOnly, true);
 });
 
-test("ProfilePushTicketStore enforces single-use, TTL expiry, and plugin binding", () => {
-  let now = 1_000_000;
-  const store = new ProfilePushTicketStore({ ttlMs: 5_000, nowMs: () => now });
+test("ProfilePushTicketStore enforces single-use, TTL expiry, and plugin binding", async () => {
+  const store = new ProfilePushTicketStore();
   const issued = store.issue("chrome-cdp");
   assert.equal(store.peek(issued.ticketId, "other-plugin"), null);
   assert.ok(store.peek(issued.ticketId, "chrome-cdp"));
@@ -113,10 +112,11 @@ test("ProfilePushTicketStore enforces single-use, TTL expiry, and plugin binding
   assert.equal(store.peek(issued.ticketId, "chrome-cdp"), null);
   assert.equal(store.getStatus("chrome-cdp", issued.ticketId).state, "completed");
 
-  const exp = store.issue("chrome-cdp");
-  now += 6_000;
-  assert.equal(store.peek(exp.ticketId, "chrome-cdp"), null);
-  assert.equal(store.getStatus("chrome-cdp", exp.ticketId).state, "expired");
+  const shortStore = new ProfilePushTicketStore({ ttlMs: 30 });
+  const exp = shortStore.issue("chrome-cdp");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(shortStore.peek(exp.ticketId, "chrome-cdp"), null);
+  assert.equal(shortStore.getStatus("chrome-cdp", exp.ticketId).state, "expired");
 });
 
 test("HttpOspPluginAdapter maps listProfiles, importProfiles, and deleteProfile over HTTP", async () => {

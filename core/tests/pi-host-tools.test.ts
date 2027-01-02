@@ -754,3 +754,40 @@ test("summary-reserve latch reducer and real createInitializedPiSession tool_cal
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("run_skydive_case blocks fixture file args under hostToolsMode=artifacts-only/none and allows full", async () => {
+  const card = createInitialRunCard({ runId: "run-sb", title: "Sandbox", runDirectoryPath: "/tmp/run-sb" });
+  const okResult = makeRunResult(card, { ok: true, status: "passed", outcome: "pass" });
+  for (const mode of ["artifacts-only", "none"] as const) {
+    let runs = 0;
+    const tool = createHostTools(makeCtx(okResult, {
+      hostToolsMode: mode,
+      runSkydive: async () => { runs += 1; return okResult; },
+    })).find((t) => t.name === "run_skydive_case")!;
+    for (const args of [
+      { prompt: "Check", cookiesFile: "/etc/passwd" },
+      { prompt: "Check", headersFile: "/tmp/h.json" },
+      { prompt: "Check", httpMockFiles: ["/tmp/m.json"] },
+    ]) {
+      const reply = await tool.execute("c-deny", args);
+      assert.equal(reply.isError, true);
+      assert.equal(reply.details.errorCode, "SANDBOX_DENIED");
+    }
+    assert.equal(runs, 0);
+    const emptyMocks = await tool.execute("c-empty", { prompt: "Check", httpMockFiles: [] });
+    assert.equal(emptyMocks.isError, undefined);
+    assert.equal(runs, 1);
+  }
+  let captured: Record<string, unknown> | null = null;
+  const fullTool = createHostTools(makeCtx(okResult, {
+    hostToolsMode: "full",
+    runSkydive: async (input: Record<string, unknown>) => { captured = input; return okResult; },
+  })).find((t) => t.name === "run_skydive_case")!;
+  const fullReply = await fullTool.execute("c-full", {
+    prompt: "Check", cookiesFile: "/tmp/c.json", headersFile: "/tmp/h.json", httpMockFiles: ["/tmp/m.json"],
+  });
+  assert.equal(fullReply.isError, undefined);
+  assert.equal(captured?.["cookiesFile"], "/tmp/c.json");
+  assert.equal(captured?.["headersFile"], "/tmp/h.json");
+  assert.deepEqual(captured?.["httpMockFiles"], ["/tmp/m.json"]);
+});

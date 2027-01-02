@@ -33,11 +33,12 @@ const MAX_TICKETS = 128;
 export class ProfilePushTicketStore {
   private readonly tickets = new Map<string, ProfilePushTicketRecord>();
   private readonly ttlMs: number;
-  private readonly nowMs: () => number;
 
-  constructor(opts: { ttlMs?: number; nowMs?: () => number } = {}) {
-    this.ttlMs = Math.max(1_000, opts.ttlMs ?? TICKET_TTL_MS);
-    this.nowMs = opts.nowMs ?? (() => Date.now());
+  constructor(opts: { ttlMs?: number } = {}) {
+    this.ttlMs =
+      opts.ttlMs !== undefined && Number.isFinite(opts.ttlMs)
+        ? Math.max(1, Math.trunc(opts.ttlMs))
+        : TICKET_TTL_MS;
   }
 
   issue(pluginId: string): { ticketId: string; expiresAt: string } {
@@ -47,7 +48,7 @@ export class ProfilePushTicketStore {
       if (oldest !== undefined) this.tickets.delete(oldest);
     }
     const ticketId = randomBytes(24).toString("base64url");
-    const createdAtMs = this.nowMs();
+    const createdAtMs = Date.now();
     const expiresAtMs = createdAtMs + this.ttlMs;
     this.tickets.set(ticketId, { ticketId, pluginId, createdAtMs, expiresAtMs, consumed: false });
     return { ticketId, expiresAt: toIsoTimestampUtc(expiresAtMs) };
@@ -59,7 +60,7 @@ export class ProfilePushTicketStore {
     const rec = this.tickets.get(ticketId.trim());
     if (!rec) return null;
     if (expectedPluginId && rec.pluginId !== expectedPluginId) return null;
-    if (rec.consumed || rec.claimed || rec.expiresAtMs <= this.nowMs()) return null;
+    if (rec.consumed || rec.claimed || rec.expiresAtMs <= Date.now()) return null;
     return rec;
   }
 
@@ -82,7 +83,7 @@ export class ProfilePushTicketStore {
     const rec = this.tickets.get(ticketId.trim());
     if (!rec || rec.pluginId !== pluginId) return { state: "not_found" };
     if (rec.consumed && rec.completion) return { state: "completed", completion: rec.completion };
-    if (rec.expiresAtMs <= this.nowMs()) return { state: "expired" };
+    if (rec.expiresAtMs <= Date.now()) return { state: "expired" };
     return { state: "pending", expiresAt: toIsoTimestampUtc(rec.expiresAtMs) };
   }
 
@@ -90,17 +91,18 @@ export class ProfilePushTicketStore {
     if (!ticketId || !ticketId.trim()) return null;
     this.prune();
     const rec = this.tickets.get(ticketId.trim());
-    if (!rec || rec.consumed || rec.expiresAtMs <= this.nowMs()) return null;
+    if (!rec || rec.consumed || rec.expiresAtMs <= Date.now()) return null;
     rec.claimed = true;
     rec.consumed = true;
-    rec.completion = { ...completion, completedAt: toIsoTimestampUtc(this.nowMs()) };
+    rec.completion = { ...completion, completedAt: toIsoTimestampUtc(Date.now()) };
     return rec;
   }
 
   private prune(): void {
-    const now = this.nowMs();
+    const now = Date.now();
+    const retainMs = Math.max(1_000, this.ttlMs);
     for (const [id, rec] of this.tickets) {
-      if (rec.expiresAtMs + this.ttlMs <= now) this.tickets.delete(id);
+      if (rec.expiresAtMs + retainMs <= now) this.tickets.delete(id);
     }
   }
 }

@@ -1,8 +1,11 @@
 import type { Hono } from "hono";
 import type { RawData } from "ws";
+import { z } from "zod";
 import {
+  AppDescriptorSchema,
   DeviceInputEventSchema,
   SkydiveBackendSchema,
+  toIsoTimestampUtc,
   type BuildChannel,
   type CapabilitiesSnapshot,
   type DeviceId,
@@ -19,13 +22,14 @@ import { normalizeThinkingLevel, readIndexedUiProjection } from "../pi/session-p
 import { PluginRegistry } from "../plugins/registry.ts";
 import { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import { getActiveRunIds, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
-import type { CoreLogger } from "../shared/utils.ts";
+import { isLoopbackHostname, type CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy } from "./chrome-devtools-proxy.ts";
 import { classifySessionDeviceKind } from "./device-target-guard.ts";
 import type { CoreExtensionHooks } from "./extension-types.ts";
 import { createLiveViewWsUpgradeHandler, registerLiveViewProxy } from "./live-view-proxy.ts";
 import { ProfilePushTicketStore, renderProfilePushPowerShellScript, renderProfilePushShellScript } from "./profile-push.ts";
+import { sanitizePublicDto } from "./public-dto-sanitizer.ts";
 import { registerPluginProfileRoutes } from "./routes-plugin-profiles.ts";
 import { extractSetupHostAndPort } from "./setup-page.ts";
 import { HostEventsDetector } from "./host-events.ts";
@@ -34,7 +38,6 @@ import { registerDeviceRoutes } from "./routes-devices.ts";
 import { registerSystemRoutes, type CoreLogEntry } from "./routes-system.ts";
 import { collectBusyDeviceKeys } from "./task-control-events.ts";
 import type { ChatSocketTarget, CoreWsHub } from "./ws-hub.ts";
-import { toIsoTimestampUtc } from "@anyscreendive/protocol";
 
 export interface CoreRuntimeOptions {
   readonly paths: CorePaths;
@@ -89,7 +92,14 @@ export class CoreRuntime implements AsyncDisposable {
   private taskSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: CoreRuntimeOptions) {
-    this.opts = opts;
+    const validatedAppCatalog =
+      opts.extHooks?.appCatalog !== undefined
+        ? z.array(AppDescriptorSchema).parse(opts.extHooks.appCatalog)
+        : undefined;
+    this.opts =
+      validatedAppCatalog !== undefined && opts.extHooks
+        ? { ...opts, extHooks: { ...opts.extHooks, appCatalog: validatedAppCatalog } }
+        : opts;
     this.paths = opts.paths;
     this.repoRoot = opts.repoRoot;
     this.settingsStore = opts.settingsStore;
@@ -355,7 +365,7 @@ export class CoreRuntime implements AsyncDisposable {
     const mentionCtx = this.opts.extHooks?.resolveMentionContext
       ? await this.opts.extHooks.resolveMentionContext()
       : null;
-    return {
+    return sanitizePublicDto({
       type: "snapshot",
       pluginId: pluginId ?? projection?.pluginId,
       deviceId: deviceId ?? projection?.deviceId,
@@ -389,7 +399,7 @@ export class CoreRuntime implements AsyncDisposable {
         mentionSources: mentionCtx?.mentionSources ?? null,
         goldenCases: mentionCtx?.goldenCases ?? [],
       },
-    };
+    });
   }
 
   getActiveTaskCount(): number {
@@ -571,8 +581,15 @@ export class CoreRuntime implements AsyncDisposable {
       onSkillsChanged: () => this.opts.wsHub.broadcastControl({ type: "skills_changed" }),
     });
     const devToolsDeps = {
-      resolveEndpoint: (instanceId: string) =>
-        this.pluginRegistry.getPlugin("chrome-cdp")?.getLoopbackDebugEndpoint?.(instanceId as DeviceId) ?? null,
+      resolveEndpoint: (instanceId: string) => {
+        for (const summary of this.pluginRegistry.listPluginSummaries()) {
+          const endpoint = this.pluginRegistry
+            .getPlugin(summary.pluginId)
+            ?.getLoopbackDebugEndpoint?.(instanceId as DeviceId);
+          if (endpoint) return endpoint;
+        }
+        return null;
+      },
       isHttps: () => this.opts.protocol === "https",
     };
     registerChromeDevToolsProxy(app, devToolsDeps);
@@ -589,8 +606,25 @@ export class CoreRuntime implements AsyncDisposable {
     this.opts.wsHub.registerWsUpgrade(createLiveViewWsUpgradeHandler(liveViewDeps));
     const serveProfilePushScript = (isPs: boolean, hostHeader: string | undefined, pluginId?: string) => {
       const port = this.opts.getPort();
-      const { host, port: effPort } = extractSetupHostAndPort(hostHeader ?? `127.0.0.1:${port}`, port);
+      const { host, port: effPort } = extractSetupHostAndPort(hostHeader ?? `${this.opts.bindHost}:${port}`, port);
       const protocol: "http" | "https" = this.opts.protocol === "https" ? "https" : "http";
+      if (protocol !== "https" && !isLoopbackHostname(host)) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            errorCode: "HTTPS_REQUIRED",
+            error: "Profile push scripts over plain HTTP are only allowed on loopback hosts; use HTTPS for remote hosts.",
+          }),
+          {
+            status: 403,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+            },
+          },
+        );
+      }
       const opts = { host, port: effPort, protocol, pluginId, caPemSha256: this.opts.caPemSha256 ?? null };
       const body = isPs ? renderProfilePushPowerShellScript(opts) : renderProfilePushShellScript(opts);
       return new Response(body, {
@@ -639,7 +673,7 @@ export class CoreRuntime implements AsyncDisposable {
         }
         this.opts.wsHub.broadcastControl(ev);
       },
-      onChatEvent: (ev, target) => this.opts.wsHub.broadcastChat(ev, target),
+      onChatEvent: (ev, target) => this.opts.wsHub.broadcastChat(sanitizePublicDto(ev), target),
       onVisualCue: (pluginId, deviceId, cue) => this.streamHub.broadcastJson(pluginId, deviceId, cue),
       onTurnLease: async (pluginId, deviceId) => {
         const driver = this.pluginRegistry.getPlugin(pluginId);

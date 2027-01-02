@@ -2,10 +2,10 @@
 
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { RunCardSchema, type RunCard, type SkydiveRunStatus, type StageItem } from "@anyscreendive/protocol";
+import { RunCardSchema, type PiReview, type RunCard, type SkydiveRunStatus, type StageItem } from "@anyscreendive/protocol";
 import { LRUCache } from "lru-cache";
 import { readJsonFile } from "../shared/utils.ts";
-import { collectRawStageFrames, deriveFailureKind, isInconclusiveToken, isRunStatusTerminal, isStageAuditedPass, isStageSuperseded, normalizeVerdict, resolveRunStatus, runStatusLabel, runStatusOutcome } from "./live-reducer.ts";
+import { collectRawStageFrames, deriveFailureKind, isInconclusiveToken, isRunStatusTerminal, isStageAuditedPass, isStageInconclusive, isStageSuperseded, normalizeVerdict, resolveRunStatus, runStatusLabel, runStatusOutcome } from "./live-reducer.ts";
 import {
   finiteInt,
   isBlockedUriScheme,
@@ -299,6 +299,79 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
   } as StageItem;
 }
 
+const PI_INCONCLUSIVE_VERDICTS = new Set(["confirm_inconclusive", "retry_inconclusive", "inconclusive", "impossible"]);
+const PI_FAIL_VERDICTS = new Set(["confirm_fail", "retry_failed", "fail", "failed"]);
+const PI_PASS_VERDICTS = new Set(["confirm_pass", "override_pass", "retry_passed", "pass", "passed"]);
+
+function isPiInconclusiveToken(value: unknown): boolean {
+  const token = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return isInconclusiveToken(token) || PI_INCONCLUSIVE_VERDICTS.has(token);
+}
+
+function inspectPiReviewStages(piReview: PiReview | null | undefined): {
+  readonly resolvedPassIndices: Set<number>;
+  readonly hasInconclusiveStage: boolean;
+  readonly hasFailedStage: boolean;
+} {
+  const resolvedPassIndices = new Set<number>();
+  let hasInconclusiveStage = false;
+  let hasFailedStage = false;
+  for (const stage of piReview?.stages ?? []) {
+    const disp = (stage.disposition ?? "").trim().toLowerCase();
+    const verdict = (stage.finalVerdict ?? stage.verdict ?? "").trim().toLowerCase();
+    if (isPiInconclusiveToken(disp) || isPiInconclusiveToken(verdict)) {
+      hasInconclusiveStage = true;
+      continue;
+    }
+    if (PI_FAIL_VERDICTS.has(disp) || PI_FAIL_VERDICTS.has(verdict) || stage.finalPassed === false) {
+      hasFailedStage = true;
+      continue;
+    }
+    if (stage.finalPassed === true || PI_PASS_VERDICTS.has(disp) || PI_PASS_VERDICTS.has(verdict)) {
+      resolvedPassIndices.add(stage.stageIndex);
+    }
+  }
+  return { resolvedPassIndices, hasInconclusiveStage, hasFailedStage };
+}
+
+function isStageCardInconclusive(stage: StageItem): boolean {
+  return stage.verificationState === "audited_inconclusive" || isStageInconclusive(stage);
+}
+
+function countUnresolvedInconclusiveStages(
+  stages: readonly StageItem[],
+  piReview: PiReview | null | undefined,
+): number {
+  const { resolvedPassIndices } = inspectPiReviewStages(piReview);
+  let count = 0;
+  for (const stage of stages) {
+    if (isStageSuperseded(stage)) continue;
+    if (isStageCardInconclusive(stage) && !resolvedPassIndices.has(stage.index)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function hasPiReviewInconclusiveSignal(piReview: PiReview | null | undefined): boolean {
+  if (!piReview) return false;
+  if ((piReview.inconclusiveCount ?? 0) > 0) return true;
+  if (piReview.outcome === "inconclusive") return true;
+  if (isPiInconclusiveToken(piReview.verdict)) return true;
+  return inspectPiReviewStages(piReview).hasInconclusiveStage;
+}
+
+function isPiReviewCleanPass(piReview: PiReview | null | undefined, stages: readonly StageItem[]): boolean {
+  if (!piReview || piReview.overallPassed !== true) return false;
+  if (piReview.outcome === "fail" || piReview.outcome === "inconclusive") return false;
+  const verdict = (piReview.verdict ?? "").trim().toLowerCase();
+  if (PI_FAIL_VERDICTS.has(verdict) || isPiInconclusiveToken(verdict)) return false;
+  if ((piReview.inconclusiveCount ?? 0) > 0) return false;
+  const stageCheck = inspectPiReviewStages(piReview);
+  if (stageCheck.hasInconclusiveStage || stageCheck.hasFailedStage) return false;
+  return countUnresolvedInconclusiveStages(stages, piReview) === 0;
+}
+
 /** Merges canonical disk facts onto a live run-card state without dropping live-only telemetry. */
 export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): RunCard {
   const summaryByIndex = new Map(canonical.stages.map((stage) => [stage.index, stage]));
@@ -350,12 +423,45 @@ export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): Ru
       return canonicalStage ?? liveStage!;
     })
     .filter(Boolean);
+  const effectivePiReview = canonical.piReview ?? live.piReview ?? null;
+  const unresolvedInconclusiveStages = countUnresolvedInconclusiveStages(stages, effectivePiReview);
+  const piInconclusiveSignal = hasPiReviewInconclusiveSignal(effectivePiReview);
+  const piReviewCleanPass = isPiReviewCleanPass(effectivePiReview, stages);
+  const canonicalInconclusive = canonical.inconclusiveCount ?? 0;
+  const liveInconclusive =
+    canonical.inconclusiveCount === undefined || canonical.inconclusiveCount === null
+      ? (live.inconclusiveCount ?? 0)
+      : 0;
+  const maxInconclusive = Math.max(
+    unresolvedInconclusiveStages,
+    canonicalInconclusive,
+    liveInconclusive,
+    effectivePiReview?.inconclusiveCount ?? 0,
+    piInconclusiveSignal ? 1 : 0,
+  );
+  const effectiveInconclusiveCount =
+    piReviewCleanPass && unresolvedInconclusiveStages === 0 && !piInconclusiveSignal && canonicalInconclusive === 0
+      ? 0
+      : maxInconclusive > 0
+        ? maxInconclusive
+        : (canonical.inconclusiveCount ?? live.inconclusiveCount ?? null);
+  const hasInconclusive =
+    unresolvedInconclusiveStages > 0 ||
+    piInconclusiveSignal ||
+    (effectiveInconclusiveCount !== null && effectiveInconclusiveCount > 0);
   const effectivePassed =
-    canonical.outcome === "pass" ||
-    canonical.status === "passed" ||
-    (canonical.piReview?.overallPassed === true && canonical.piReview?.outcome !== "fail" && canonical.piReview?.outcome !== "inconclusive");
-  const effectiveStatus: SkydiveRunStatus = effectivePassed ? "passed" : canonical.status;
-  const effectiveOutcome = effectivePassed ? "pass" : canonical.outcome;
+    !hasInconclusive &&
+    (canonical.outcome === "pass" || canonical.status === "passed" || piReviewCleanPass);
+  const effectiveStatus: SkydiveRunStatus = effectivePassed
+    ? "passed"
+    : hasInconclusive && (canonical.status === "passed" || canonical.outcome === "pass")
+      ? "inconclusive"
+      : canonical.status;
+  const effectiveOutcome = effectivePassed
+    ? "pass"
+    : hasInconclusive && (canonical.status === "passed" || canonical.outcome === "pass")
+      ? "inconclusive"
+      : canonical.outcome;
   const merged: RunCard = {
     ...live,
     ...canonical,
@@ -363,10 +469,12 @@ export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): Ru
     outcome: effectiveOutcome,
     statusLabel: effectivePassed
       ? (canonical.status === "passed" && canonical.statusLabel ? canonical.statusLabel : runStatusLabel("passed"))
-      : (canonical.statusLabel ?? live.statusLabel ?? null),
+      : effectiveStatus !== canonical.status
+        ? runStatusLabel(effectiveStatus)
+        : (canonical.statusLabel ?? live.statusLabel ?? null),
     isTerminal: effectivePassed ? true : (canonical.isTerminal ?? live.isTerminal ?? isRunStatusTerminal(effectiveStatus)),
     wallSec: canonical.wallSec ?? live.wallSec ?? null,
-    inconclusiveCount: effectivePassed ? 0 : (canonical.inconclusiveCount ?? live.inconclusiveCount ?? null),
+    inconclusiveCount: effectivePassed ? 0 : effectiveInconclusiveCount,
     failureKind: effectivePassed ? null : (canonical.failureKind ?? live.failureKind ?? null),
     errorText: effectivePassed ? null : (canonical.errorText ?? live.errorText ?? null),
     errorCode: effectivePassed ? null : (canonical.errorCode ?? live.errorCode ?? null),
@@ -485,23 +593,6 @@ export async function loadRunCardFromDirectory(
     readJsonFile<Record<string, unknown>>(path.join(absDir, "summary.json")),
   ]);
   const summaryMeta = asRec(rawSummary?.meta);
-  const summaryPiPass =
-    (rawSummary?.outcome === "pass" || summaryMeta?.pi_review_overall_passed === true) &&
-    rawSummary?.outcome !== "fail" &&
-    rawSummary?.outcome !== "inconclusive";
-  const rawStatus = normalizeVerdict(rawCard?.status ?? meta.outcome);
-  const status: SkydiveRunStatus = summaryPiPass
-    ? "passed"
-    : rawCard?.status === "interrupted" || rawCard?.status === "stopped"
-      ? (rawCard.status as SkydiveRunStatus)
-      : isInconclusiveToken(rawCard?.status) || rawStatus === "inconclusive"
-        ? "inconclusive"
-        : resolveRunStatus({
-            ok: typeof rawCard?.ok === "boolean" ? rawCard.ok : undefined,
-            rawOutcome: meta.outcome ?? rawCard?.outcome ?? rawCard?.status,
-            reportedInconclusiveCount: meta.inconclusiveCount,
-          });
-  const isPassed = status === "passed";
   const rawStages = Array.isArray(rawCard?.stages) ? rawCard.stages : [];
   const summaryByIndex = new Map(meta.stages.map((stage) => [stage.index, stage]));
   const validCardStages = rawStages
@@ -518,6 +609,54 @@ export async function loadRunCardFromDirectory(
     })
     .filter((stage): stage is StageItem => Boolean(stage));
   const mergedStages = (validCardStages.length ? validCardStages : meta.stages).filter((stage) => stage.index > 0);
+  const piReview = normalizePiReviewPayload(rawCard?.piReview ?? rawCard?.pi_review ?? piFile);
+  const unresolvedInconclusiveStages = countUnresolvedInconclusiveStages(mergedStages, piReview);
+  const piInconclusiveSignal = hasPiReviewInconclusiveSignal(piReview);
+  const cardInconclusive = finiteInt(rawCard?.inconclusiveCount ?? rawCard?.inconclusive_count);
+  const summaryInconclusive = finiteInt(
+    rawSummary?.inconclusive_count ??
+      rawSummary?.inconclusiveCount ??
+      rawSummary?.impossible_stages ??
+      summaryMeta?.pi_review_inconclusive_count,
+  );
+  const maxInconclusive = Math.max(
+    unresolvedInconclusiveStages,
+    cardInconclusive ?? 0,
+    summaryInconclusive ?? 0,
+    meta.inconclusiveCount ?? 0,
+    piReview?.inconclusiveCount ?? 0,
+    piInconclusiveSignal ? 1 : 0,
+  );
+  const effectiveInconclusiveCount =
+    maxInconclusive > 0 ? maxInconclusive : (cardInconclusive ?? meta.inconclusiveCount ?? null);
+  const summaryMetaOutcome = normalizeVerdict(summaryMeta?.pi_review_outcome);
+  const hasInconclusive =
+    unresolvedInconclusiveStages > 0 ||
+    piInconclusiveSignal ||
+    (effectiveInconclusiveCount !== null && effectiveInconclusiveCount > 0) ||
+    summaryMetaOutcome === "inconclusive" ||
+    isPiInconclusiveToken(summaryMeta?.pi_review_verdict);
+  const summaryPiPass =
+    !hasInconclusive &&
+    (rawSummary?.outcome === "pass" ||
+      (summaryMeta?.pi_review_overall_passed === true && (!summaryMetaOutcome || summaryMetaOutcome === "pass"))) &&
+    rawSummary?.outcome !== "fail" &&
+    rawSummary?.outcome !== "inconclusive" &&
+    piReview?.outcome !== "fail" &&
+    piReview?.outcome !== "inconclusive";
+  const rawStatus = normalizeVerdict(rawCard?.status ?? meta.outcome);
+  const status: SkydiveRunStatus = summaryPiPass
+    ? "passed"
+    : rawCard?.status === "interrupted" || rawCard?.status === "stopped"
+      ? (rawCard.status as SkydiveRunStatus)
+      : isInconclusiveToken(rawCard?.status) || rawStatus === "inconclusive"
+        ? "inconclusive"
+        : resolveRunStatus({
+            ok: typeof rawCard?.ok === "boolean" ? rawCard.ok : undefined,
+            rawOutcome: meta.outcome ?? rawCard?.outcome ?? rawCard?.status,
+            reportedInconclusiveCount: effectiveInconclusiveCount,
+          });
+  const isPassed = status === "passed";
   const metaRec = asRec(rawCard?.meta) ?? {};
   const rawSegments = Array.isArray(rawCard?.segments)
     ? rawCard.segments
@@ -531,7 +670,6 @@ export async function loadRunCardFromDirectory(
     const allowed = ["compiling", "running", "passed", "failed", "inconclusive", "stopped", "interrupted"];
     return { ...rec, status: allowed.includes(rawStatusValue) ? rawStatusValue : "running" };
   };
-  const piReview = normalizePiReviewPayload(rawCard?.piReview ?? rawCard?.pi_review ?? piFile);
   const rawErrorText =
     typeof rawCard?.errorText === "string" ? rawCard.errorText : typeof rawCard?.error === "string" ? rawCard.error : null;
   const errorText = resolveCanonicalErrorText(rawErrorText, piReview, extractSummaryErrorText(rawSummary));
@@ -584,8 +722,7 @@ export async function loadRunCardFromDirectory(
         : typeof rawCard?.total_stages === "number"
           ? rawCard.total_stages
           : meta.stages.filter((stage) => stage.index > 0 && !isStageSuperseded(stage)).length,
-    inconclusiveCount:
-      finiteInt(rawCard?.inconclusiveCount ?? rawCard?.inconclusive_count) ?? meta.inconclusiveCount ?? null,
+    inconclusiveCount: effectiveInconclusiveCount,
     wallSec: finiteNum(rawCard?.wallSec ?? rawCard?.wall_sec) ?? meta.wallSec,
     runDirectoryPath: absDir,
     hasReportFile: await defaultFileProbe(path.join(absDir, "report.html"), 1),

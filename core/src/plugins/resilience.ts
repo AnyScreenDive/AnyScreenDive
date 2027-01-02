@@ -25,7 +25,7 @@ import {
   type ToolCallResponse,
   type ToolkitSpec,
 } from "@anyscreendive/protocol";
-import { sanitizeDeviceLiveView } from "./http-provider-adapter.ts";
+import { sanitizeDeviceLiveView } from "./live-view-sanitize.ts";
 import { PluginTimeoutError, type DeviceDriverPort } from "./types.ts";
 
 // Pure discriminated-union discovery state reducer

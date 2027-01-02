@@ -248,6 +248,50 @@ async function deleteCloudflareTxt(handle: CloudflareRecordHandle): Promise<void
   }).catch(() => {});
 }
 
+const ACME_DNS_HOOK_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "Path",
+  "HOME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "COMSPEC",
+  "ComSpec",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+]);
+
+export function buildAcmeDnsHookEnv(
+  params: {
+    readonly domain: string;
+    readonly recordName: string;
+    readonly value: string;
+    readonly extraEnvNames?: readonly string[];
+  },
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const extraNames = new Set((params.extraEnvNames ?? []).map((n) => n.trim()).filter(Boolean));
+  const env: Record<string, string> = {};
+  for (const [key, val] of Object.entries(baseEnv)) {
+    if (typeof val !== "string" || val.length === 0) continue;
+    if (ACME_DNS_HOOK_ENV_ALLOWLIST.has(key) || key.startsWith("ASD_DNS_") || extraNames.has(key)) {
+      env[key] = val;
+    }
+  }
+  env.ASD_DNS_DOMAIN = params.domain;
+  env.ASD_DNS_RECORD = params.recordName;
+  env.ASD_DNS_VALUE = params.value;
+  return env;
+}
+
 async function runDnsHook(
   hookCmd: string,
   action: "present" | "cleanup",
@@ -256,12 +300,8 @@ async function runDnsHook(
   value: string,
 ): Promise<void> {
   await execa(hookCmd, [action], {
-    env: {
-      ...process.env,
-      ASD_DNS_DOMAIN: domain,
-      ASD_DNS_RECORD: recordName,
-      ASD_DNS_VALUE: value,
-    },
+    env: buildAcmeDnsHookEnv({ domain, recordName, value }),
+    extendEnv: false,
     timeout: 60_000,
     reject: true,
   });

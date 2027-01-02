@@ -1,5 +1,5 @@
 import os from "node:os";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { z } from "zod";
 import {
   CORE_ERROR_CODES,
@@ -9,8 +9,9 @@ import {
 } from "@anyscreendive/protocol";
 import type { PluginRegistry } from "../plugins/registry.ts";
 import { parseCookiesInputText } from "../services/chrome-cookie-profiles.ts";
+import { isLoopbackHostname } from "../shared/utils.ts";
 import { buildProfilePushCommands, type ProfilePushTicketStore } from "./profile-push.ts";
-import { HttpRouteError, jsonError } from "./route-helpers.ts";
+import { HttpRouteError, jsonError, parsePluginParam } from "./route-helpers.ts";
 import { extractSetupHostAndPort } from "./setup-page.ts";
 
 export const MAX_PROFILE_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -95,9 +96,46 @@ function toImportInputs(rawBody: unknown): { sourceHost: string; inputs: OspProf
   throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "Provide profiles[] or rawText");
 }
 
+function extractRequestHostname(c: Context, fallbackPort: number): string {
+  const hostHeader = c.req.header("host")?.trim();
+  if (hostHeader) {
+    if (!hostHeader.startsWith("[") && hostHeader.indexOf(":") !== hostHeader.lastIndexOf(":")) {
+      return hostHeader;
+    }
+    return extractSetupHostAndPort(hostHeader, fallbackPort).host;
+  }
+  try {
+    return new URL(c.req.url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function getPeerRemoteAddress(c: Context): string | null {
+  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  const raw = env?.incoming?.socket?.remoteAddress?.trim();
+  return raw || null;
+}
+
+function assertPushTransportAllowed(c: Context, deps: PluginProfileRoutesDeps): Response | null {
+  const tls = deps.getTlsInfo();
+  if (tls.protocol === "https") return null;
+  const host = extractRequestHostname(c, tls.port);
+  const peer = getPeerRemoteAddress(c);
+  const hostOk = Boolean(host) && isLoopbackHostname(host);
+  const peerOk = !peer || isLoopbackHostname(peer.replace(/^::ffff:/i, ""));
+  if (hostOk && peerOk) return null;
+  return jsonError(
+    c,
+    403,
+    "INSECURE_TRANSPORT",
+    "Profile push endpoints require HTTPS on non-loopback hosts; plaintext HTTP is only allowed on loopback.",
+  );
+}
+
 export function registerPluginProfileRoutes(app: Hono, deps: PluginProfileRoutesDeps): void {
   app.get("/api/v1/plugins/:pluginId/profiles", async (c) => {
-    const pluginId = c.req.param("pluginId");
+    const pluginId = parsePluginParam(c);
     const res = await deps.pluginRegistry.listPluginProfiles(pluginId);
     return c.json({
       ok: true,
@@ -110,14 +148,14 @@ export function registerPluginProfileRoutes(app: Hono, deps: PluginProfileRoutes
   });
 
   app.post("/api/v1/plugins/:pluginId/profiles/import", async (c) => {
-    const pluginId = c.req.param("pluginId");
+    const pluginId = parsePluginParam(c);
     const { sourceHost, inputs } = toImportInputs(await readBoundedJson(c.req.raw));
     const res = await deps.pluginRegistry.importPluginProfiles(pluginId, inputs);
     return c.json({ ...res, sourceHost });
   });
 
   app.patch("/api/v1/plugins/:pluginId/profiles/:profileId", async (c) => {
-    const pluginId = c.req.param("pluginId");
+    const pluginId = parsePluginParam(c);
     const profileId = c.req.param("profileId");
     const parsed = OspUpdateProfileRequestSchema.safeParse(await readBoundedJson(c.req.raw, 256 * 1024));
     if (!parsed.success) {
@@ -128,14 +166,16 @@ export function registerPluginProfileRoutes(app: Hono, deps: PluginProfileRoutes
   });
 
   app.delete("/api/v1/plugins/:pluginId/profiles/:profileId", async (c) => {
-    const pluginId = c.req.param("pluginId");
+    const pluginId = parsePluginParam(c);
     const profileId = c.req.param("profileId");
     await deps.pluginRegistry.deletePluginProfile(pluginId, profileId);
     return c.json({ ok: true });
   });
 
   app.post("/api/v1/plugins/:pluginId/profiles/push-ticket", (c) => {
-    const pluginId = c.req.param("pluginId");
+    const denied = assertPushTransportAllowed(c, deps);
+    if (denied) return denied;
+    const pluginId = parsePluginParam(c);
     const issued = deps.ticketStore.issue(pluginId);
     const tls = deps.getTlsInfo();
     const { host, port } = extractSetupHostAndPort(c.req.header("host") ?? `127.0.0.1:${tls.port}`, tls.port);
@@ -157,12 +197,17 @@ export function registerPluginProfileRoutes(app: Hono, deps: PluginProfileRoutes
   });
 
   app.get("/api/v1/plugins/:pluginId/profiles/push-ticket/:ticketId", (c) => {
-    const status = deps.ticketStore.getStatus(c.req.param("pluginId"), c.req.param("ticketId"));
+    const denied = assertPushTransportAllowed(c, deps);
+    if (denied) return denied;
+    const pluginId = parsePluginParam(c);
+    const status = deps.ticketStore.getStatus(pluginId, c.req.param("ticketId"));
     return c.json({ ok: true, ...status });
   });
 
   app.post("/api/v1/plugins/:pluginId/profiles/push", async (c) => {
-    const pluginId = c.req.param("pluginId");
+    const denied = assertPushTransportAllowed(c, deps);
+    if (denied) return denied;
+    const pluginId = parsePluginParam(c);
     const ticketHeader = c.req.header(PROFILE_PUSH_TICKET_HEADER)?.trim();
     const ticket = deps.ticketStore.claim(ticketHeader, pluginId);
     if (!ticket || !ticketHeader) {

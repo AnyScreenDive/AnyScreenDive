@@ -13,6 +13,7 @@ import {
   toJsonSchema,
   type AppPlatform,
   type GenerationId,
+  type HostToolsMode,
 } from "@anyscreendive/protocol";
 import { z } from "zod";
 import type { CorePiExtensionHooks } from "../server/extension-types.ts";
@@ -238,6 +239,24 @@ export function createHostTools(
         httpMockFiles,
         ...runOptions
       } = parsed.data;
+      const hostToolsMode: HostToolsMode = ctx.hostToolsMode ?? "full";
+      if (hostToolsMode !== "full") {
+        const blockedArgs = [
+          ...(cookiesFile ? ["cookiesFile"] : []),
+          ...(headersFile ? ["headersFile"] : []),
+          ...(httpMockFiles && httpMockFiles.length > 0 ? ["httpMockFiles"] : []),
+        ];
+        if (blockedArgs.length > 0) {
+          const message = `Sandbox denied: run_skydive_case argument(s) ${blockedArgs.join(", ")} are disabled under hostToolsMode=${hostToolsMode}.`;
+          return makeTextReply(message, {
+            ok: false,
+            errorCode: "SANDBOX_DENIED",
+            error: message,
+            hostToolsMode,
+            blockedArgs,
+          });
+        }
+      }
       const defaults = ctx.getDefaultSkydiveConfig();
       let prompt = resolveSkydivePrompt(
         { prompt: rawPrompt, goal, useOriginalUserPrompt },

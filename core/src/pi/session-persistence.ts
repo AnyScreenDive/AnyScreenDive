@@ -5,9 +5,11 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  CHAT_MEDIA_URL_PREFIX,
+  isSafeChatMediaRelativeUrl,
   PiThinkingLevelSchema,
   SESSION_ID_REGEX,
   toIsoTimestampUtc,
@@ -24,7 +26,8 @@ import { getSharedGlobalSessionIndex, resolveSessionLocation } from "./global-se
 import type { AskUserRequest } from "./pure-ask-user.ts";
 import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
 
-const MEDIA_PREFIX = "chat-media";
+const MEDIA_PREFIX = CHAT_MEDIA_URL_PREFIX.slice(1, -1);
+const LOOPBACK_MEDIA_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const PROJ_SUFFIX = ".ui.json";
 const THINKING_LEVELS = new Set<string>(PiThinkingLevelSchema.options);
 const SESSION_ID_RE = SESSION_ID_REGEX;
@@ -368,8 +371,8 @@ export async function deleteSessionArtifacts(opts: {
   const sessionMediaDir = mediaStore.sessionDir(opts.sessionId);
   if (isPathInsideDir(sessionMediaDir, mediaStore.mediaRoot)) {
     try {
-      const info = await stat(sessionMediaDir);
-      if (info.isDirectory()) {
+      const info = await lstat(sessionMediaDir);
+      if (!info.isSymbolicLink() && info.isDirectory()) {
         await rm(sessionMediaDir, { recursive: true, force: true });
         removedMediaDir = sessionMediaDir;
       }
@@ -565,23 +568,27 @@ export class ChatMediaAssetStore {
   static extractRelativeChatMediaPath(raw: string | null | undefined): string | null {
     const trimmed = raw?.trim();
     if (!trimmed) return null;
-    let candidate = "";
-    if (trimmed.startsWith("http://127.0.0.1:") || trimmed.startsWith("http://localhost:")) {
+    let relativeUrl = "";
+    if (/^https?:\/\//i.test(trimmed)) {
       try {
         const u = new URL(trimmed);
-        if (!u.pathname.startsWith(`/${MEDIA_PREFIX}/`)) return null;
-        candidate = decodeURIComponent(u.pathname.slice(1));
+        if (u.username || u.password) return null;
+        const isAllowedOrigin =
+          u.protocol === "https:" || (u.protocol === "http:" && LOOPBACK_MEDIA_HOSTS.has(u.hostname.toLowerCase()));
+        if (!isAllowedOrigin) return null;
+        relativeUrl = decodeURIComponent(u.pathname);
       } catch {
         return null;
       }
-    } else if (trimmed.startsWith(`/${MEDIA_PREFIX}/`)) {
-      candidate = trimmed.slice(1);
+    } else if (trimmed.startsWith(CHAT_MEDIA_URL_PREFIX)) {
+      relativeUrl = trimmed;
     } else if (trimmed.startsWith(`${MEDIA_PREFIX}/`)) {
-      candidate = trimmed;
+      relativeUrl = `/${trimmed}`;
     } else {
       return null;
     }
-    const parts = candidate.split("/");
+    if (!isSafeChatMediaRelativeUrl(relativeUrl)) return null;
+    const parts = relativeUrl.slice(1).split("/");
     return parts.length === 3 && parts[0] === MEDIA_PREFIX && isSafeSegment(parts[1]!) && isSafeSegment(parts[2]!)
       ? `${MEDIA_PREFIX}/${parts[1]}/${parts[2]}`
       : null;
@@ -609,7 +616,7 @@ export class ChatMediaAssetStore {
     const hash = createHash("sha256").update(bytes).digest("hex").slice(0, this.hashLength);
     const filename = `${hash}.${ext}`;
     const relativePath = `${MEDIA_PREFIX}/${safeSession}/${filename}`;
-    return { normMime, safeSession, hash, filename, relativePath, url: `/${relativePath}` };
+    return { normMime, safeSession, hash, filename, relativePath, url: `${CHAT_MEDIA_URL_PREFIX}${safeSession}/${filename}` };
   }
 
   async putImage(
@@ -623,18 +630,58 @@ export class ChatMediaAssetStore {
       bytes,
       mimeType,
     );
+    const rootInfo = await lstat(this.mediaRoot).catch((err: NodeJS.ErrnoException) =>
+      err.code === "ENOENT" ? null : Promise.reject(err),
+    );
+    if (rootInfo?.isSymbolicLink()) {
+      throw new Error("Refusing to write chat media through symlinked mediaRoot");
+    }
+    await mkdir(this.mediaRoot, { recursive: true, mode: 0o700 });
     const dir = path.join(this.mediaRoot, safeSession);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const dirInfo = await lstat(dir).catch((err: NodeJS.ErrnoException) =>
+      err.code === "ENOENT" ? null : Promise.reject(err),
+    );
+    if (dirInfo?.isSymbolicLink()) {
+      throw new Error("Refusing to write chat media into symlinked session directory");
+    }
+    if (dirInfo && !dirInfo.isDirectory()) {
+      throw new Error("Chat media session path is not a directory");
+    }
+    if (!dirInfo) {
+      await mkdir(dir, { recursive: false, mode: 0o700 }).catch(async (err: NodeJS.ErrnoException) => {
+        if (err.code !== "EEXIST") throw err;
+        const raced = await lstat(dir);
+        if (raced.isSymbolicLink() || !raced.isDirectory()) {
+          throw new Error("Refusing to write chat media into symlinked session directory");
+        }
+      });
+    }
     const fullPath = path.join(dir, filename);
-    const realRoot = await realpath(this.mediaRoot).catch(() => this.mediaRoot);
-    const realDir = await realpath(dir).catch(() => dir);
+    const realRoot = await realpath(this.mediaRoot);
+    const realDir = await realpath(dir);
     if (!isPathInsideDir(path.join(realDir, filename), realRoot)) {
       throw new Error("Resolved chat media path escapes mediaRoot");
     }
-    try {
-      await stat(fullPath);
-    } catch {
-      await writeFile(fullPath, bytes, { mode: 0o600 });
+    const targetInfo = await lstat(fullPath).catch((err: NodeJS.ErrnoException) =>
+      err.code === "ENOENT" ? null : Promise.reject(err),
+    );
+    if (targetInfo) {
+      if (targetInfo.isSymbolicLink()) {
+        throw new Error("Refusing to write chat media to symlink target");
+      }
+      if (!targetInfo.isFile()) {
+        throw new Error("Chat media target path is not a regular file");
+      }
+    } else {
+      try {
+        await writeFile(fullPath, bytes, { mode: 0o600, flag: "wx" });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        const raced = await lstat(fullPath);
+        if (raced.isSymbolicLink() || !raced.isFile()) {
+          throw new Error("Refusing to write chat media to symlink target");
+        }
+      }
     }
     return {
       id: randomUUID(),
