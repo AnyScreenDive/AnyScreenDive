@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowLeft, ChevronUp, Copy, Search, Terminal, Trash2, WrapText } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { copyTextSafely } from "../lib/clipboard.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import type { LogEntryDTO } from "../store/types.ts";
 
@@ -128,10 +129,11 @@ export function LogDrawer({
   const handleCopyAll = async () => {
     if (!filtered.length) return;
     const text = filtered.map((l) => `${formatLogTime(l.ts)} [${l.category}] ${l.message}`).join("\n");
-    const ok = onCopyAll
-      ? await onCopyAll(text)
-      : await navigator.clipboard.writeText(text).then(() => true, () => false);
-    addToast(ok ? "info" : "error", ok ? t("common.copied") : t("common.copyFailed"));
+    const ok = onCopyAll ? await onCopyAll(text) : await copyTextSafely(text);
+    addToast(
+      ok ? "info" : "error",
+      ok ? t("common.copied") : t("common.copyFailed", "Copy failed — select text manually"),
+    );
   };
 
   const handleScroll = () => {

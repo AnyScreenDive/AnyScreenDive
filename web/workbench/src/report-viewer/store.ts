@@ -1,30 +1,51 @@
 export type Rec = Record<string, any>;
+export type ReportLang = "en" | "zh";
 
+const LANG_STORAGE_KEY = "anyscreendive.lang";
+const normalizeLang = (raw?: string | null): ReportLang | null => {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return null;
+  if (s.startsWith("zh")) return "zh";
+  if (s.startsWith("en")) return "en";
+  return null;
+};
+
+const win = typeof window !== "undefined" ? (window as unknown as Rec) : ({} as Rec);
 const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
-const resolveInitialLang = (): string => {
-  const fromQuery = urlParams?.get("lang")?.trim();
+
+export const $ = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
+  typeof document !== "undefined" ? (document.getElementById(id) as T | null) : null;
+
+export const REPORT: Rec = win.__SKYDIVE_REPORT_DATA__ ?? JSON.parse($("anyscreendive-report-data")?.textContent || "{}");
+export const M: Rec = REPORT.meta || {};
+
+const resolveInitialLang = (): ReportLang => {
+  const fromQuery = normalizeLang(urlParams?.get("lang"));
   if (fromQuery) return fromQuery;
   try {
-    const saved = window.localStorage?.getItem("anyscreendive.lang")?.trim();
+    const saved = normalizeLang(window.localStorage?.getItem(LANG_STORAGE_KEY));
     if (saved) return saved;
-  } catch {}
-  if (typeof navigator !== "undefined" && navigator.language?.trim().toLowerCase().startsWith("zh")) {
-    return "zh-CN";
+  } catch {
+    // Storage may be blocked under restricted file:// origins.
   }
-  return (typeof document !== "undefined" ? document.documentElement.lang : "") || "en";
+  const fromMeta = normalizeLang(M.defaultLang);
+  if (fromMeta) return fromMeta;
+  const fromDoc = normalizeLang(typeof document !== "undefined" ? document.documentElement.lang : "");
+  if (fromDoc) return fromDoc;
+  if (typeof navigator !== "undefined") {
+    const fromNav = normalizeLang(navigator.language);
+    if (fromNav) return fromNav;
+  }
+  return "en";
 };
-const initLang = resolveInitialLang();
+
+const initLang: ReportLang = resolveInitialLang();
 if (typeof document !== "undefined") {
-  document.documentElement.lang = initLang;
+  document.documentElement.lang = initLang === "zh" ? "zh-CN" : "en";
   const fromTheme = urlParams?.get("theme")?.trim();
   if (fromTheme === "dark" || fromTheme === "light") document.documentElement.dataset.theme = fromTheme;
 }
-export const isEn = (): boolean =>
-  !(typeof document !== "undefined" ? (document.documentElement.lang || initLang) : initLang).toLowerCase().startsWith("zh");
-export const L = (en: string, zh: string): string => (isEn() ? en : zh);
 
-export const $ = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
-  document.getElementById(id) as T | null;
 export const esc = (s: unknown): string =>
   String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 export const fmtTime = (ms?: number | null): string => {
@@ -63,9 +84,6 @@ export const placeAbove = (el: HTMLElement, anchor: HTMLElement, width: number):
   el.style.bottom = `${window.innerHeight - r.top + 10}px`;
 };
 
-const win = window as unknown as Rec;
-export const REPORT: Rec = win.__SKYDIVE_REPORT_DATA__ ?? JSON.parse($("anyscreendive-report-data")?.textContent || "{}");
-export const M: Rec = REPORT.meta || {};
 export const STAGES: Rec[] = REPORT.stages || [];
 export const ACTIVE_STAGES = STAGES.filter((s) => !s.skipped);
 export const SKIPPED_STAGES = STAGES.filter((s) => s.skipped);
@@ -77,7 +95,7 @@ export const ASPECT = (M.fw || 1470) / Math.max(1, M.fh || 882);
 export const VIDEO_SOURCES: Rec[] = Array.isArray(M.video_sources) && M.video_sources.length
   ? M.video_sources
   : M.has_video && M.video_url
-    ? [{ id: "primary", label: L("Primary recording", "初次录屏"), url: M.video_url, duration_ms: DURATION, stage_indices: [] }]
+    ? [{ id: "primary", label: "初次录屏", labelEn: "Primary recording", url: M.video_url, duration_ms: DURATION, stage_indices: [] }]
     : [];
 export const stageByIdx = new Map<number, Rec>(STAGES.map((s) => [s.index, s]));
 export const assertById = new Map<string, Rec>([...(REPORT.round_assertions || []), ...ALL_ASSERTIONS].map((a) => [a.id, a]));
@@ -90,7 +108,8 @@ const initVid = initA?.video_source_id && VIDEO_SOURCES.some((v) => v.id === ini
   : VIDEO_SOURCES[0]?.id || "primary";
 
 export const state = {
-  theme: (document.documentElement.dataset.theme === "dark" ? "dark" : "light") as "light" | "dark",
+  lang: initLang as ReportLang,
+  theme: (typeof document !== "undefined" && document.documentElement.dataset.theme === "dark" ? "dark" : "light") as "light" | "dark",
   drawerOpen: typeof window === "undefined" ? true : window.innerWidth > 820,
   showSuperseded: false,
   stageRoundByIdx: {} as Record<number, string>,
@@ -109,8 +128,12 @@ export const state = {
   speed: 1,
   currentMs: (initA?.video_time_ms || 0) as number,
   liveHud: true,
+  videoError: null as string | null,
   strongReview: (win.__STRONG_REVIEW__ ?? REPORT.strong_review ?? null) as Rec | null,
 };
+
+export const isEn = (): boolean => state.lang !== "zh";
+export const L = (en: string, zh: string): string => (isEn() ? en : zh);
 
 export const pct = (ms?: number): number => Math.max(0, Math.min(100, ((ms || 0) / DURATION) * 100));
 export const visibleStages = (): Rec[] => (state.showSuperseded || !ACTIVE_STAGES.length ? STAGES : ACTIVE_STAGES);
@@ -147,13 +170,78 @@ export const hooks = {
   renderContextBar: () => {},
   updateLiveVideoHud: () => {},
   updateTransportButtons: () => {},
+  onVideoError: () => {},
+  onLangChange: () => {},
   openLightbox: (_mode?: string) => {},
   syncStageSelection: (_sIdx: number, _roundId?: string) => {},
   selectAssertion: (_aId: string) => {},
   selectAction: (_actId: string, _mode?: string) => {},
 };
 
+const langSegMarkup = (): string =>
+  `<div class="lang-seg" id="langSeg" role="group" aria-label="${L("Language", "语言")}">`
+  + btn(`press${isEn() ? " is-active" : ""}`, "EN", `data-lang="en" aria-pressed="${isEn()}"`)
+  + btn(`press${!isEn() ? " is-active" : ""}`, "中文", `data-lang="zh" aria-pressed="${!isEn()}"`)
+  + "</div>";
+
+function ensureLangToggle(): void {
+  if ($("langSeg")) return;
+  const topRight = document.querySelector<HTMLElement>(".topbar .top-right");
+  if (!topRight) return;
+  const wrap = document.createElement("div");
+  wrap.innerHTML = langSegMarkup();
+  const node = wrap.firstElementChild;
+  if (!node) return;
+  const themeBtn = $("themeBtn");
+  if (themeBtn && themeBtn.parentElement === topRight) topRight.insertBefore(node, themeBtn);
+  else topRight.prepend(node);
+}
+
+export function setLang(lang: ReportLang): void {
+  const next: ReportLang = lang === "zh" ? "zh" : "en";
+  state.lang = next;
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+  }
+  try {
+    window.localStorage?.setItem(LANG_STORAGE_KEY, next === "zh" ? "zh-CN" : "en");
+  } catch {
+    // Ignore storage denial under file:// or private browsing.
+  }
+  applyShellTranslations();
+  hooks.onLangChange();
+}
+
 export function applyShellTranslations(): void {
+  ensureLangToggle();
+  const langSeg = $("langSeg");
+  if (langSeg) {
+    langSeg.setAttribute("aria-label", L("Language", "语言"));
+    langSeg.querySelectorAll<HTMLButtonElement>("button[data-lang]").forEach((b) => {
+      const active = b.dataset.lang === state.lang;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
+  }
+  const themeBtn = $("themeBtn");
+  if (themeBtn) {
+    const lbl = state.theme === "dark" ? L("Switch to light theme", "切换浅色主题") : L("Switch to dark theme", "切换深色主题");
+    themeBtn.setAttribute("aria-label", lbl);
+    themeBtn.title = lbl;
+  }
+  const playBtn = $("playBtn");
+  if (playBtn) {
+    const lbl = state.playing ? L("Pause (Space)", "暂停（空格）") : L("Play (Space)", "播放（空格）");
+    playBtn.setAttribute("aria-label", lbl);
+    playBtn.title = lbl;
+  }
+  const track = $("trackHit");
+  if (track) {
+    track.setAttribute("role", "slider");
+    track.setAttribute("tabindex", "0");
+    track.setAttribute("aria-label", L("Timeline scrubber", "回放进度条"));
+    track.setAttribute("aria-valuemin", "0");
+  }
   setText("drawerToggleBtn", L("Inspector", "详情侧栏"));
   setText("metaBtn", L("Metadata", "元信息"));
   setText("prevAssertBtn", L("← Prev assertion", "← 上一断言"));
@@ -182,7 +270,10 @@ export function applyShellTranslations(): void {
 }
 
 export function mountShellIfNeeded(): void {
-  if ($("canvasStage")) return;
+  if ($("canvasStage")) {
+    ensureLangToggle();
+    return;
+  }
   const host = $("report-root") || document.body;
   if (!host) return;
   const seg = (items: [string, string][], attr: string, act: string) =>
@@ -198,14 +289,14 @@ export function mountShellIfNeeded(): void {
     '<header class="topbar"><div class="top-left"><span class="platform-pill" id="platformPill"></span>',
     '<h1 class="run-title" id="runTitle"></h1><span class="verdict-pill" id="verdictPill"></span>',
     `<span class="top-stats tnum" id="topStats"></span></div><div class="top-right">${btn("fail-jumper press hidden", "", 'id="failJumper"')}`,
-    `${btn("top-btn icon-only press", "☾", 'id="themeBtn"')}${btn(`top-btn press${state.drawerOpen ? " is-active" : ""}`, L("Inspector", "详情侧栏"), 'id="drawerToggleBtn"')}`,
+    `${langSegMarkup()}${btn("top-btn icon-only press", "☾", 'id="themeBtn"')}${btn(`top-btn press${state.drawerOpen ? " is-active" : ""}`, L("Inspector", "详情侧栏"), 'id="drawerToggleBtn"')}`,
     `${btn("top-btn press", L("Metadata", "元信息"), 'id="metaBtn"')}</div></header><div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="ledgerSlot"></div>`,
     '<main class="workspace"><section class="cinema"><div class="canvas-stage" id="canvasStage"></div><div class="context-bar" id="contextBar"></div>',
     `<div class="filmstrip-wrap hidden" id="filmstripWrap"><div class="filmstrip-label">${L("Keyframes", "关键画面")}<span id="filmstripCount" class="tnum"></span></div>`,
     '<div class="filmstrip-scroll" id="filmstripScroll"></div></div><div class="dock" id="dock"><div class="dock-sources hidden" id="dockSources"></div>',
     '<div class="timeline-box" id="timelineBox"><div class="pins-layer" id="pinsLayer"></div>',
-    '<div class="track-hit" id="trackHit"><div class="playhead" id="playhead" style="left:0%"></div></div><div class="chapter-labels" id="chapterLabels"></div></div>',
-    `<div class="transport"><div class="transport-left">${btn("play-btn", "▶", 'id="playBtn"')}<div class="time-readout tnum" id="timeReadout">00:00.0 <span>/ 00:00.0</span></div>`,
+    `<div class="track-hit" id="trackHit" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="${L("Timeline scrubber", "回放进度条")}"><div class="playhead" id="playhead" style="left:0%"></div></div><div class="chapter-labels" id="chapterLabels"></div></div>`,
+    `<div class="transport"><div class="transport-left">${btn("play-btn press", "▶", 'id="playBtn"')}<div class="time-readout tnum" id="timeReadout">00:00.0 <span>/ 00:00.0</span></div>`,
     `<div class="speed-seg" id="speedSeg">${spds}</div></div><div class="transport-mid">${navs}</div>`,
     `<div class="transport-right"><div class="mode-seg" id="modeSeg">${mds}</div></div></div></div></section>`,
     '<aside class="drawer" id="drawer"><div class="drawer-top"><div class="stage-pills" id="stagePills"></div>',

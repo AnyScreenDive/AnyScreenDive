@@ -4,7 +4,8 @@
 @layer chat {
   /* === 1. Theme Tokens (Light / Dark / macOS Desktop Transparency) === */
   .chat-root,
-  .evidence-lightbox-backdrop {
+  .evidence-lightbox-backdrop,
+  .evidence-lightbox-viewport {
     color-scheme: light;
     --ease-out: var(--ease-chat-out, cubic-bezier(0.23, 1, 0.32, 1));
     --ease-spring: var(--ease-chat-spring, cubic-bezier(0.22, 1, 0.36, 1));
@@ -113,7 +114,9 @@
   html[data-theme="dark"] .chat-root,
   .chat-root[data-theme="dark"],
   html[data-theme="dark"] .evidence-lightbox-backdrop,
-  .evidence-lightbox-backdrop[data-theme="dark"] {
+  .evidence-lightbox-backdrop[data-theme="dark"],
+  html[data-theme="dark"] .evidence-lightbox-viewport,
+  .evidence-lightbox-viewport[data-theme="dark"] {
     color-scheme: dark;
     --bg: #1e1e1e;
     --surface: #2c2c30;
@@ -202,14 +205,16 @@
 
   /* === 2. Base Shell, Zero-Specificity Button Reset, Hidden Scrollbars & Tactile Press === */
   .chat-root, .chat-root *, .chat-root *::before, .chat-root *::after,
-  .evidence-lightbox-backdrop, .evidence-lightbox-backdrop * { box-sizing: border-box; }
+  .evidence-lightbox-backdrop, .evidence-lightbox-backdrop *,
+  .evidence-lightbox-viewport, .evidence-lightbox-viewport * { box-sizing: border-box; }
 
-  :where(.chat-root button, .evidence-lightbox-backdrop button) {
+  :where(.chat-root button, .evidence-lightbox-backdrop button, .evidence-lightbox-viewport button) {
     appearance: none; -webkit-appearance: none; font: inherit; color: inherit;
     background: transparent; border: 0; padding: 0; margin: 0;
   }
   .chat-root button:focus-visible,
-  .evidence-lightbox-backdrop button:focus-visible {
+  .evidence-lightbox-backdrop button:focus-visible,
+  .evidence-lightbox-viewport button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
@@ -536,7 +541,48 @@
     .composer-dock { padding: 8px 16px 12px; }
   }
 
+  .evidence-lightbox-media.is-zoomable { cursor: zoom-in; }
+  .evidence-lightbox-media.is-zoomed { cursor: grab; touch-action: none; }
+  .evidence-lightbox-media.is-dragging { cursor: grabbing; touch-action: none; }
+  .evidence-lightbox-img {
+    transform-origin: center center;
+    transition: transform 180ms var(--ease-spring);
+    will-change: transform;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .evidence-lightbox-img.is-dragging { transition: none; }
+  .evidence-lightbox-zoom-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    border: 0.75px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+  }
+  .evidence-lightbox-zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 24px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 999px;
+    color: rgba(255, 255, 255, 0.9);
+    font-size: 11px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 110ms var(--ease-out);
+  }
+  .evidence-lightbox-zoom-btn.is-readout { min-width: 46px; }
+  .evidence-lightbox-zoom-btn:active:not(:disabled) { transform: scale(0.95); }
+  .evidence-lightbox-zoom-btn:disabled { opacity: 0.38; cursor: default; }
+
   @media (hover: hover) and (pointer: fine) {
+    .evidence-lightbox-zoom-btn:hover:not(:disabled) { background-color: rgba(255, 255, 255, 0.18); color: #ffffff; }
     .starter-card:hover {
       border-color: var(--border-strong); background-color: var(--surface-card);
       box-shadow: var(--specular-top), var(--shadow-card);
@@ -598,6 +644,7 @@
     .chat-root * { transition-duration: 0.01ms !important; }
     .composer-menu, .composer-menu.is-open, .context-popover, .context-popover.is-open, .pi-evidence-thumb-btn:hover, .m4-roi-card:active { transform: none; }
     .evidence-lightbox-backdrop, .evidence-lightbox-card { animation: none; transition: opacity 120ms var(--ease-out) !important; }
+    .evidence-lightbox-img { transition: none !important; }
     .evidence-lightbox-card[data-starting-style], .evidence-lightbox-card[data-ending-style] { transform: none; }
     .mini-spinner, .run-video-spinner { animation-duration: 2.2s; }
     .compiling-progress-bar { animation-duration: 3.2s; }
@@ -615,7 +662,7 @@
   }
 
   @media (prefers-contrast: more) {
-    .chat-root, .evidence-lightbox-backdrop {
+    .chat-root, .evidence-lightbox-backdrop, .evidence-lightbox-viewport {
       --surface-user: #e4ebf2; --surface-user-border: rgba(29, 29, 31, 0.34);
       --border: rgba(0, 0, 0, 0.28); --border-strong: rgba(0, 0, 0, 0.44);
       --text-secondary: rgba(29, 29, 31, 0.86); --text-tertiary: rgba(29, 29, 31, 0.68);
@@ -623,7 +670,8 @@
       --accent-ring: rgba(0, 122, 255, 0.45); --run-card-border: var(--border-strong);
     }
     html[data-theme="dark"] .chat-root, .chat-root[data-theme="dark"],
-    html[data-theme="dark"] .evidence-lightbox-backdrop, .evidence-lightbox-backdrop[data-theme="dark"] {
+    html[data-theme="dark"] .evidence-lightbox-backdrop, .evidence-lightbox-backdrop[data-theme="dark"],
+    html[data-theme="dark"] .evidence-lightbox-viewport, .evidence-lightbox-viewport[data-theme="dark"] {
       --surface-user: #333b45; --surface-user-border: rgba(255, 255, 255, 0.38);
       --border: rgba(255, 255, 255, 0.3); --border-strong: rgba(255, 255, 255, 0.48);
       --text-secondary: rgba(245, 245, 247, 0.88); --text-tertiary: rgba(245, 245, 247, 0.72);

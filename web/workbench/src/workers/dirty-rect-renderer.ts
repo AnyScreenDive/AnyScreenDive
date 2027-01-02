@@ -7,6 +7,7 @@ import { encodeRequestKeyframeControl } from "../lib/input-codec.ts";
 
 const MAX_DIRTY_QUEUE = 600;
 const MAX_DIRTY_BYTES = 16 * 1024 * 1024;
+const KEYFRAME_RETRY_COOLDOWN_MS = 1_000;
 
 export interface MediaCanvasContextLike {
   drawImage(...args: readonly unknown[]): void;
@@ -71,17 +72,41 @@ export function createDirtyRectRenderer(deps: DirtyRectRendererDeps): DirtyRectR
   let drainingDirty = false;
   let dirtyEpoch = 0;
   let dirtyRectTiles = 0;
+  let lastKeyframeRequestAtMs = -Infinity;
 
-  const ensureBackingCanvas = (w: number, h: number): MediaCanvasContextLike | null => {
+  const ensureBackingCanvas = (
+    w: number,
+    h: number,
+    preserveExisting = true,
+  ): MediaCanvasContextLike | null => {
     if (w <= 0 || h <= 0) return null;
     if (!backingCanvas) {
       backingCanvas = deps.createCanvas(w, h);
       backingCtx = backingCanvas?.getContext("2d", { alpha: false }) ?? null;
     }
     if (backingCanvas && (backingCanvas.width !== w || backingCanvas.height !== h)) {
+      const prevW = backingCanvas.width;
+      const prevH = backingCanvas.height;
+      let snapshot: MediaCanvasLike | null = null;
+      if (preserveExisting && prevW > 0 && prevH > 0) {
+        snapshot = deps.createCanvas(prevW, prevH);
+        if (snapshot && (snapshot.width !== prevW || snapshot.height !== prevH)) {
+          snapshot.width = prevW;
+          snapshot.height = prevH;
+        }
+        const snapshotCtx = snapshot?.getContext("2d", { alpha: false }) ?? null;
+        if (snapshot && snapshotCtx) {
+          snapshotCtx.drawImage(backingCanvas, 0, 0, prevW, prevH);
+        } else {
+          snapshot = null;
+        }
+      }
       backingCanvas.width = w;
       backingCanvas.height = h;
       backingCtx = backingCanvas.getContext("2d", { alpha: false });
+      if (backingCtx && snapshot) {
+        backingCtx.drawImage(snapshot, 0, 0, prevW, prevH);
+      }
     }
     return backingCtx;
   };
@@ -116,9 +141,14 @@ export function createDirtyRectRenderer(deps: DirtyRectRendererDeps): DirtyRectR
     }
   };
 
+  const needsBitmapDecode = (tile: DirtyRectPacket): boolean =>
+    tile.width > 0 &&
+    tile.height > 0 &&
+    tile.codec !== DIRTY_RECT_CODEC.COPY_RECT &&
+    tile.codec !== DIRTY_RECT_CODEC.RAW_RGBA;
+
   const decodeTileBitmap = async (tile: DirtyRectPacket): Promise<ImageBitmap | null> => {
-    if (tile.width <= 0 || tile.height <= 0) return null;
-    if (tile.codec === DIRTY_RECT_CODEC.COPY_RECT || tile.codec === DIRTY_RECT_CODEC.RAW_RGBA) return null;
+    if (!needsBitmapDecode(tile)) return null;
     const mime = tile.codec === DIRTY_RECT_CODEC.PNG ? "image/png" : "image/jpeg";
     const copy = new Uint8Array(tile.tileData);
     return deps.createImageBitmap(new Blob([copy], { type: mime }));
@@ -152,12 +182,37 @@ export function createDirtyRectRenderer(deps: DirtyRectRendererDeps): DirtyRectR
         const batch = dirtyQueue.splice(0, endIdx + 1);
         for (const t of batch) dirtyQueueBytes = Math.max(0, dirtyQueueBytes - t.tileData.byteLength);
 
+        let hadDecodeError = false;
+        let decodedBitmapCount = 0;
         const decoded: Array<ImageBitmap | null> = await Promise.all(
-          batch.map((t) => decodeTileBitmap(t).catch(() => null)),
+          batch.map(async (t) => {
+            if (!needsBitmapDecode(t)) return null;
+            try {
+              const bm = await decodeTileBitmap(t);
+              if (!bm) {
+                hadDecodeError = true;
+                return null;
+              }
+              decodedBitmapCount += 1;
+              return bm;
+            } catch {
+              hadDecodeError = true;
+              return null;
+            }
+          }),
         );
         if (deps.isDisposed() || epoch !== dirtyEpoch) {
           for (const bm of decoded) bm?.close();
           continue;
+        }
+        if (hadDecodeError) {
+          const now = performance.now();
+          if (now - lastKeyframeRequestAtMs >= KEYFRAME_RETRY_COOLDOWN_MS) {
+            lastKeyframeRequestAtMs = now;
+            deps.sendControl(encodeRequestKeyframeControl());
+          }
+        } else if (decodedBitmapCount > 0) {
+          lastKeyframeRequestAtMs = -Infinity;
         }
         try {
           for (let i = 0; i < batch.length; i++) {
@@ -183,6 +238,7 @@ export function createDirtyRectRenderer(deps: DirtyRectRendererDeps): DirtyRectR
             deps.setSize(neededW, neededH);
 
             if (tile.width > 0 && tile.height > 0) {
+              let painted = false;
               if (tile.codec === DIRTY_RECT_CODEC.COPY_RECT) {
                 if (!tile.isRefresh) {
                   applyCopyRect(
@@ -196,20 +252,23 @@ export function createDirtyRectRenderer(deps: DirtyRectRendererDeps): DirtyRectR
                     tile.height,
                   );
                 }
+                painted = true;
               } else if (tile.codec === DIRTY_RECT_CODEC.RAW_RGBA) {
                 const expectedLen = tile.width * tile.height * 4;
                 if (tile.tileData.byteLength >= expectedLen && ctx.putImageData) {
                   const copy = new Uint8ClampedArray(tile.tileData.subarray(0, expectedLen));
                   ctx.putImageData(deps.createImageData(copy, tile.width, tile.height), tile.x, tile.y);
                 }
+                painted = true;
               } else if (bm) {
                 try {
                   ctx.drawImage(bm, tile.x, tile.y, tile.width, tile.height);
+                  painted = true;
                 } finally {
                   bm.close();
                 }
               }
-              dirtyRectTiles += 1;
+              if (painted) dirtyRectTiles += 1;
             } else {
               bm?.close();
             }
@@ -234,7 +293,7 @@ export function createDirtyRectRenderer(deps: DirtyRectRendererDeps): DirtyRectR
 
   const handleSessionResize = (width: number, height: number, isClientResize: boolean) => {
     if (backingCanvas || deps.isDirtyTierActive()) {
-      const bCtx = ensureBackingCanvas(width, height);
+      const bCtx = ensureBackingCanvas(width, height, !isClientResize);
       if (isClientResize && bCtx) {
         bCtx.clearRect(0, 0, width, height);
       }

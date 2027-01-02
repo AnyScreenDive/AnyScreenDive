@@ -398,14 +398,12 @@ function useRunVideoPlayer(
     }
   }, [clearPoster, patch]);
 
-  const handleScrub = useCallback((e: MouseEvent<HTMLDivElement>) => {
-    e.stopPropagation();
+  const handleScrub = useCallback((_timeSec: number, rawRatio: number) => {
     patch({ hasInteracted: true });
     const el = videoRef.current;
     const src = activeSourceRef.current;
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (!el || !src || rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    if (!el || !src) return;
+    const ratio = Math.max(0, Math.min(1, rawRatio));
     const tl = getSourceTimelineSec(src);
     if (el.readyState < 1 || !Number.isFinite(el.duration) || el.duration <= 0) {
       if (tl > 0) {
@@ -616,7 +614,6 @@ export function RunAssertionSummary({
               isPlaying={isPlaying}
               currentTimeSec={p.currentTimeSec}
               displayDuration={p.displayDuration}
-              progressPct={p.progressPct}
               onScrub={p.handleScrub}
               onTogglePlay={p.togglePlay}
             />

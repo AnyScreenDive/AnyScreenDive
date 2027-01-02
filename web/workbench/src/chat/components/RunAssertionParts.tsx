@@ -1,5 +1,5 @@
 import { ChevronDown, Pause, Play } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import { formatStageFailureBadge } from "../lib/runCardFormatters";
 import { cx } from "../lib/ui";
@@ -14,6 +14,7 @@ import {
 } from "../types";
 import { AuditEvidenceStrip } from "./AuditEvidenceStrip";
 import { RichEditorialText } from "./RichEditorialText";
+import { VideoScrubber } from "./VideoScrubber";
 
 export type SeekHandler = (
   rowKey: string,
@@ -295,28 +296,24 @@ export function buildAssertionEntries(params: {
 }
 
 export function RunVideoControlsBar({
-  isPlaying, currentTimeSec, displayDuration, progressPct, onScrub, onTogglePlay,
+  isPlaying, currentTimeSec, displayDuration, onScrub, onTogglePlay,
 }: {
   isPlaying: boolean;
   currentTimeSec: number;
   displayDuration: number;
-  progressPct: number;
-  onScrub: (e: MouseEvent<HTMLDivElement>) => void;
+  onScrub: (timeSec: number, ratio: number) => void;
   onTogglePlay: () => void;
 }) {
   return (
     <div className="run-video-bar" onClick={(e) => e.stopPropagation()}>
-      <div
+      <VideoScrubber
         className="run-video-scrub"
-        onClick={onScrub}
-        role="slider"
-        aria-label={chatPick("Playback progress", "回放进度")}
-        aria-valuemin={0}
-        aria-valuemax={Math.round(displayDuration)}
-        aria-valuenow={Math.round(currentTimeSec)}
-      >
-        <div className="run-video-scrub-fill" style={{ width: `${progressPct}%` }} />
-      </div>
+        currentTimeSec={currentTimeSec}
+        durationSec={displayDuration}
+        ariaLabel={chatPick("Playback progress", "回放进度")}
+        onScrub={onScrub}
+        onTogglePlay={onTogglePlay}
+      />
       <div className="flex items-center gap-1.5">
         <button
           type="button"

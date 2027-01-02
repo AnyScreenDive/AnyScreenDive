@@ -9,6 +9,26 @@ import {
 import {
   resolveStageVerdict, summarizeRunAssertionCounts, type SwiftRunCard, type SwiftStageItem,
 } from "../src/chat/types.ts";
+import {
+  clampTimeSec,
+  computeProgressPct,
+  isInteractiveSpaceTarget,
+  isSpaceKeyEvent,
+  ratioFromPointer,
+  resolveScrubKeyTarget,
+} from "../src/chat/components/videoScrubberMath.ts";
+import {
+  beginReportDetailRequest,
+  createReportDetailState,
+  formatReportTitle,
+  nextSelectedRunIdAfterDelete,
+  pruneDeletedSelection,
+  pruneSelectionToExisting,
+  resolveBatchDeleteOutcome,
+  resolveReportDetailFailure,
+  resolveReportDetailSuccess,
+  selectDetailForActiveRun,
+} from "../src/components/reportHistoryState.ts";
 import { i18n, setAppLanguage } from "../src/i18n/index.ts";
 
 function makeCard(stages: SwiftRunCard["stages"], totalStages: number, stagesPassed: number): SwiftRunCard {
@@ -345,5 +365,146 @@ describe("run card stage verification, status, failure, and asset normalization"
     assert.equal(normalized.strongReview?.items[0]?.evidenceFrames?.[0]?.frameURLString, artifact("frames/strong.jpg"));
     assert.equal(normalized.segments?.[0]?.videoURLString, artifact("seg.mp4"));
     assert.equal(normalizeRunCard(normalized, normalized), normalized);
+  });
+});
+
+describe("videoScrubberMath", () => {
+  it("clamps time, progress percentage, and pointer ratio within safe bounds", () => {
+    assert.equal(clampTimeSec(-2, 10), 0);
+    assert.equal(clampTimeSec(4.5, 10), 4.5);
+    assert.equal(clampTimeSec(14, 10), 10);
+    assert.equal(clampTimeSec(5, 0), 0);
+    assert.equal(clampTimeSec(Number.NaN, 10), 0);
+    assert.equal(computeProgressPct(2.5, 10), 25);
+    assert.equal(computeProgressPct(15, 10), 100);
+    assert.equal(computeProgressPct(3, 0), 0);
+    assert.equal(ratioFromPointer(50, 100, 200), 0);
+    assert.equal(ratioFromPointer(150, 100, 200), 0.25);
+    assert.equal(ratioFromPointer(400, 100, 200), 1);
+    assert.equal(ratioFromPointer(150, 100, 0), 0);
+  });
+
+  it("resolves keyboard scrub steps for arrows, shift+arrows, Home, and End", () => {
+    assert.equal(resolveScrubKeyTarget({ key: "ArrowRight", currentTimeSec: 4, durationSec: 12 }), 5);
+    assert.equal(resolveScrubKeyTarget({ key: "ArrowLeft", currentTimeSec: 4, durationSec: 12 }), 3);
+    assert.equal(resolveScrubKeyTarget({ key: "ArrowRight", shiftKey: true, currentTimeSec: 4, durationSec: 12 }), 9);
+    assert.equal(resolveScrubKeyTarget({ key: "ArrowLeft", shiftKey: true, currentTimeSec: 4, durationSec: 12 }), 0);
+    assert.equal(resolveScrubKeyTarget({ key: "ArrowRight", shiftKey: true, currentTimeSec: 10, durationSec: 12 }), 12);
+    assert.equal(resolveScrubKeyTarget({ key: "Home", currentTimeSec: 7, durationSec: 12 }), 0);
+    assert.equal(resolveScrubKeyTarget({ key: "End", currentTimeSec: 1, durationSec: 12 }), 12);
+    assert.equal(resolveScrubKeyTarget({ key: "KeyA", currentTimeSec: 3, durationSec: 12 }), null);
+    assert.equal(resolveScrubKeyTarget({ key: "ArrowRight", currentTimeSec: 0, durationSec: 0 }), null);
+  });
+
+  it("detects Space key events and skips interactive controls from hijack", () => {
+    assert.equal(isSpaceKeyEvent({ key: " " }), true);
+    assert.equal(isSpaceKeyEvent({ key: "Unidentified", code: "Space" }), true);
+    assert.equal(isSpaceKeyEvent({ key: "Enter", code: "Enter" }), false);
+
+    const makeClosestTarget = (match: string | null) => ({
+      closest: (selector: string) => (match && selector.includes(match) ? {} : null),
+    }) as unknown as EventTarget;
+
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget("button")), true);
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget("a")), true);
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget("input")), true);
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget("textarea")), true);
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget("select")), true);
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget('[role="button"]')), true);
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget('[contenteditable="true"]')), true);
+    assert.equal(isInteractiveSpaceTarget(makeClosestTarget(null)), false);
+    assert.equal(isInteractiveSpaceTarget(null), false);
+    assert.equal(isInteractiveSpaceTarget({ tagName: "BUTTON" } as unknown as EventTarget), true);
+    assert.equal(
+      isInteractiveSpaceTarget({ tagName: "DIV", getAttribute: (n: string) => (n === "role" ? "slider" : null) } as unknown as EventTarget),
+      false,
+    );
+  });
+});
+
+describe("reportHistoryState guards", () => {
+  it("immediately invalidates prior detail metadata and rejects out-of-order responses", () => {
+    const initial = createReportDetailState();
+    const reqA = beginReportDetailRequest(initial, "run-a");
+    assert.equal(reqA.requestSeq, 1);
+    assert.equal(reqA.loading, true);
+    assert.equal(reqA.detail, null);
+
+    const loadedA = resolveReportDetailSuccess(reqA, reqA.requestSeq, "run-a", {
+      runId: "run-a",
+      digest: "Report A summary",
+      artifacts: ["a.png"],
+    });
+    assert.equal(loadedA.loading, false);
+    assert.equal(loadedA.detail?.digest, "Report A summary");
+
+    const reqB = beginReportDetailRequest(loadedA, "run-b");
+    assert.equal(reqB.requestSeq, 2);
+    assert.equal(reqB.activeRunId, "run-b");
+    assert.equal(reqB.detail, null);
+    assert.equal(reqB.loading, true);
+
+    const staleA = resolveReportDetailSuccess(reqB, reqA.requestSeq, "run-a", {
+      runId: "run-a",
+      digest: "Stale A payload",
+    });
+    assert.equal(staleA, reqB);
+    assert.equal(staleA.detail, null);
+
+    const mismatchedPayload = resolveReportDetailSuccess(reqB, reqB.requestSeq, "run-b", {
+      runId: "run-a",
+      digest: "Wrong run payload",
+    });
+    assert.equal(mismatchedPayload, reqB);
+    assert.equal(mismatchedPayload.detail, null);
+
+    const staleFail = resolveReportDetailFailure(reqB, reqA.requestSeq, "run-a", "boom");
+    assert.equal(staleFail, reqB);
+    assert.equal(staleFail.loading, true);
+
+    const failedB = resolveReportDetailFailure(reqB, reqB.requestSeq, "run-b", "HTTP 500");
+    assert.equal(failedB.loading, false);
+    assert.equal(failedB.detail, null);
+    assert.equal(failedB.error, "HTTP 500");
+
+    assert.equal(selectDetailForActiveRun(loadedA.detail, "run-b"), null);
+    assert.equal(selectDetailForActiveRun(loadedA.detail, "run-a")?.runId, "run-a");
+    assert.equal(
+      formatReportTitle({ id: "run-b", title: "adhoc", verdict: "pass", createdAt: "" }, loadedA.detail).title,
+      "run-b",
+    );
+  });
+
+  it("prunes deleted and stale selections cleanly across full and partial batch deletes", () => {
+    const items = [
+      { id: "r1", runId: "run-1" },
+      { id: "r2", runId: "run-2" },
+      { id: "r3", runId: "run-3" },
+    ];
+    const partialOutcome = resolveBatchDeleteOutcome(items, [
+      { status: "fulfilled", value: undefined },
+      { status: "rejected", reason: new Error("locked") },
+      { status: "fulfilled", value: undefined },
+    ]);
+    assert.equal(partialOutcome.succeededCount, 2);
+    assert.equal(partialOutcome.failedCount, 1);
+    assert.deepEqual(partialOutcome.failedIds, ["r2"]);
+
+    const selected = new Set(["r1", "r2", "r3", "ghost"]);
+    const afterPartial = pruneDeletedSelection(selected, partialOutcome.deletedIds);
+    assert.deepEqual([...afterPartial], ["r2", "ghost"]);
+
+    const afterReload = pruneSelectionToExisting(afterPartial, [{ id: "r2", runId: "run-2" }]);
+    assert.deepEqual([...afterReload], ["r2"]);
+
+    assert.equal(nextSelectedRunIdAfterDelete("run-1", partialOutcome.deletedIds), "");
+    assert.equal(nextSelectedRunIdAfterDelete("run-2", partialOutcome.deletedIds), "run-2");
+
+    const fullOutcome = resolveBatchDeleteOutcome(
+      [{ id: "r2", runId: "run-2" }],
+      [{ status: "fulfilled", value: undefined }],
+    );
+    const afterFull = pruneDeletedSelection(afterReload, fullOutcome.deletedIds);
+    assert.equal(afterFull.size, 0);
   });
 });

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, CheckCircle2, Copy, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { copyTextSafely } from "../lib/clipboard.ts";
 import { ProfileAvatarBadge } from "./ProfileAvatarBadge.tsx";
 import { MacSegmentedControl } from "./ui/MacPrimitives.tsx";
 
@@ -270,12 +271,13 @@ export function ProfileImportPanel({
   const activeCmd = ticket ? (osFamily === "windows" ? ticket.commands.powershell : ticket.commands.shell) : "";
   const copyCommand = async () => {
     if (!activeCmd) return;
-    try {
-      await navigator.clipboard.writeText(activeCmd);
+    const copiedOk = await copyTextSafely(activeCmd);
+    if (copiedOk) {
       setCopied(true);
+      setErrorMsg(null);
       window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      /* clipboard blocked */
+    } else {
+      setErrorMsg(t("common.copyFailed", "Copy failed — select text manually"));
     }
   };
 

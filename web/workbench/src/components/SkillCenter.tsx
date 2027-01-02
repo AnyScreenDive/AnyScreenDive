@@ -3,6 +3,7 @@ import { ArrowUpRight, FolderPlus, Puzzle, Sparkles, Trash2 } from "lucide-react
 import { useTranslation } from "react-i18next";
 import { useWorkbenchExtension } from "../extensions/context.tsx";
 import type { WorkbenchContext } from "../extensions/types.ts";
+import { copyTextSafely } from "../lib/clipboard.ts";
 import { readHashOrSearchParam } from "../lib/routes.ts";
 import { coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
@@ -69,15 +70,12 @@ export function SkillCenter() {
       return;
     }
     const token = `/skill:${skillName} `;
-    const copied = await navigator.clipboard.writeText(token).then(
-      () => true,
-      () => false,
-    );
+    const copied = await copyTextSafely(token);
     addToast(
-      copied ? "success" : "info",
+      copied ? "success" : "error",
       copied
         ? t("skillsCenter.useCopiedOpening", { name: skillName })
-        : t("skillsCenter.useFallback", { name: skillName }),
+        : `${t("common.copyFailed", "Copy failed — select text manually")} — ${t("skillsCenter.useFallback", { name: skillName })}`,
     );
   };
 

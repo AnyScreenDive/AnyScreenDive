@@ -1,18 +1,20 @@
 import { bindFrameLens } from "./frame-lens.ts";
-import { bindScrubber, hideClusterMenu, renderBanners, renderDrawer, renderLedger, renderTimeline, renderTopbar } from "./render-panels.ts";
+import { actionTitle, copyTextSafely, metaGoal, metaPlatformLabel, toolLabel } from "./i18n.ts";
+import { hideClusterMenu, renderBanners, renderDrawer, renderLedger, renderTimeline, renderTopbar } from "./render-panels.ts";
 import { buildAnnotationSvg, currentAssertionFrameInfo, renderCanvas, renderContextBar, renderFilmstrip, smartWipeForAction, updateLiveVideoHud } from "./render-stage.ts";
 import {
   $, ALL_ACTIONS, ALL_ASSERTIONS, ASPECT, FAILED_ASSERTIONS, L, M, type Rec, actionById,
-  assertById, btn, effectiveStageView, esc, hooks, mountShellIfNeeded, on, onAll,
-  setText, stageByIdx, state, applyShellTranslations,
+  applyShellTranslations, assertById, btn, effectiveStageView, esc, hooks,
+  mountShellIfNeeded, on, onAll, setLang, setText, stageByIdx, state,
 } from "./store.ts";
-import { bindVideoEvents, ensureVideoSource, probeInitialVideo, videoEl } from "./video-sync.ts";
+import { bindScrubber, bindVideoEvents, ensureVideoSource, probeInitialVideo, retryVideo, videoEl } from "./video-sync.ts";
 
 mountShellIfNeeded();
 applyShellTranslations();
 let lightboxOpen = false;
 let lightboxMode = "primary";
 let disposeLens: (() => void) | undefined;
+let copyFeedbackTimer: number | undefined;
 
 const stepBy = (arr: Rec[], id: string | null, fn: (nextId: string) => void, dir: number): void => {
   const next = arr[arr.findIndex((x) => x.id === id) + dir];
@@ -66,13 +68,13 @@ function renderLightbox(): void {
     const act = (state.activeActionId ? actionById.get(state.activeActionId) : null) || ALL_ACTIONS[0];
     if (!act) return;
     const post = lightboxMode === "post";
-    title = `${act.title} · ${post ? L("After frame", "操作后结果帧") : L("Before target frame", "操作前落点帧")}`;
+    title = `${actionTitle(act)} · ${post ? L("After frame", "操作后结果帧") : L("Before target frame", "操作前落点帧")}`;
     imgUrl = (post ? act.post_frame || act.pre_frame : act.pre_frame || act.post_frame) || "";
     svg = post ? "" : buildAnnotationSvg(act);
     toggle = btn(`lb-btn ${!post ? "is-active" : ""}`, L("Target", "落点帧"), 'id="lbPre"') + btn(`lb-btn ${post ? "is-active" : ""}`, L("Result", "结果帧"), 'id="lbPost"');
   }
   const lensBtn = imgUrl ? btn("lb-btn", L("Lens", "放大镜"), 'id="lbLens" aria-pressed="false"') : "";
-  const controls = `${lensBtn}${toggle}${btn("lb-btn", "←", 'id="lbPrev"')}${btn("lb-btn", "→", 'id="lbNext"')}${btn("lb-btn", L("Close (Esc)", "关闭 (Esc)"), 'id="lbClose"')}`;
+  const controls = `${lensBtn}${toggle}${btn("lb-btn", "←", `id="lbPrev" aria-label="${L("Previous", "上一项")}"`)}${btn("lb-btn", "→", `id="lbNext" aria-label="${L("Next", "下一项")}"`)}${btn("lb-btn", L("Close (Esc)", "关闭 (Esc)"), 'id="lbClose"')}`;
   lb.innerHTML = `<div class="row jb lb-top"><div class="b trunc">${esc(title)}</div><div class="row lb-controls">${controls}</div></div>`
     + `<div class="canvas-stage"><div class="media-frame lb-media">${imgUrl ? `<img src="${esc(imgUrl)}" alt="" style="width:100%;height:100%;object-fit:contain"/>` : `<div class="media-empty">${L("No image", "无图片")}</div>`}${svg}</div></div>`;
   openDialog(lb);
@@ -96,25 +98,63 @@ function renderLightbox(): void {
 function openMetaModal(): void {
   const m = $("metaModal");
   if (!m) return;
+  const agentHint = L(
+    "Do not parse report.html. Read agent-manifest.json and digest.txt directly (and pi-review.json / summary.json / events.jsonl only if needed).",
+    "请不要解析 report.html，直接读取同级目录的 agent-manifest.json 和 digest.txt（如需复核与合并细节再读 pi-review.json / summary.json / events.jsonl）。",
+  );
   const kv = (k: string, v: string) => `<div class="panel-card"><div class="xs muted">${k}</div><div class="b brk">${v}</div></div>`;
   const sec = (t: string, body: string) => (body ? `<div class="col g4"><div class="b">${t}</div>${body}</div>` : "");
-  const tools = (M.tools || []).map((t: Rec) => kv(`${esc(t.tool)} · ${t.ok ? L("OK", "成功") : L("Failed", "失败")} (${(t.elapsed_ms / 1000).toFixed(1)}s)`, esc(t.summary || t.raw_tool))).join("");
+  const tools = (M.tools || []).map((t: Rec) => kv(`${esc(toolLabel(t))} · ${t.ok ? L("OK", "成功") : L("Failed", "失败")} (${(t.elapsed_ms / 1000).toFixed(1)}s)`, esc(t.summary || t.raw_tool))).join("");
   const prompts = (M.prompts || []).map((p: Rec) => sec(esc(p.name), `<pre class="modal-pre">${esc(p.content)}</pre>`)).join("");
   const chips = ["agent-manifest.json", "digest.txt", "summary.json", "pi-review.json", "events.jsonl"].map((f) => `<span class="pill mono xs">${f}</span>`).join("");
+  const goal = metaGoal(M);
+  const totalWallMs = typeof M.total_wall_ms === "number" && M.total_wall_ms > 0 ? M.total_wall_ms : (M.wall_ms || 0);
+  const setupWallMs = typeof M.setup_wall_ms === "number" && M.setup_wall_ms >= 500 ? M.setup_wall_ms : 0;
+  const execWallMs = typeof M.exec_wall_ms === "number" && M.exec_wall_ms > 0 ? M.exec_wall_ms : (M.wall_ms || 0);
+  const durLabel = setupWallMs > 0 && execWallMs > 0
+    ? `${(totalWallMs / 1000).toFixed(1)}s (${L("Setup", "准备")} ${(setupWallMs / 1000).toFixed(1)}s + ${L("Exec", "执行")} ${(execWallMs / 1000).toFixed(1)}s)`
+    : `${(totalWallMs / 1000).toFixed(1)}s`;
   const kvs = [
-    kv(L("Run ID", "运行 ID"), esc(M.run_id)), kv(L("Platform", "平台"), esc(M.platform_label)), kv(L("Model", "模型"), esc(M.model || "—")),
-    kv(L("Device", "目标设备"), esc(M.serial || "—")), kv(L("Resolution", "分辨率"), `${M.fw} × ${M.fh}`), kv(L("Duration", "总耗时"), `${((M.wall_ms || 0) / 1000).toFixed(1)}s`),
+    kv(L("Run ID", "运行 ID"), esc(M.run_id)), kv(L("Platform", "平台"), esc(metaPlatformLabel(M))), kv(L("Model", "模型"), esc(M.model || "—")),
+    kv(L("Device", "目标设备"), esc(M.serial || "—")), kv(L("Resolution", "分辨率"), `${M.fw} × ${M.fh}`), kv(L("Duration", "总耗时"), durLabel),
     ...(M.total_tokens > 0 ? [kv(L("Total tokens", "总 Tokens"), Number(M.total_tokens).toLocaleString())] : []),
   ].join("");
-  m.innerHTML = `<div class="modal-card"><div class="modal-head"><h2>${L("Run Metadata & Agent Files", "运行元信息与 Agent 直读入口")}</h2>${btn("top-btn", L("Close", "关闭"), 'id="metaClose"')}</div>`
-    + `<div class="modal-body"><div class="panel-card"><div class="row jb"><b>${L("Agent-readable files (skip HTML parsing)", "Agent 直读数据入口（免读网页）")}</b>${btn("nav-pill press", L("Copy agent hint", "复制 Agent 提示"), 'id="copyAgentHintBtn"')}</div><div class="row wrap">${chips}</div></div>`
+  m.innerHTML = `<div class="modal-card"><div class="modal-head"><h2>${L("Run Metadata & Agent Files", "运行元信息与 Agent 直读入口")}</h2>${btn("top-btn press", L("Close", "关闭"), 'id="metaClose"')}</div>`
+    + `<div class="modal-body"><div class="panel-card"><div class="row jb wrap"><b>${L("Agent-readable files (skip HTML parsing)", "Agent 直读数据入口（免读网页）")}</b>${btn("nav-pill press", L("Copy agent hint", "复制 Agent 提示"), 'id="copyAgentHintBtn"')}</div><div class="row wrap">${chips}</div><code class="copy-fallback hidden xs" id="agentHintFallback">${esc(agentHint)}</code></div>`
     + `<div class="kv-grid">${kvs}</div>${sec(L("Setup", "前置准备"), tools ? `<div class="kv-grid">${tools}</div>` : "")}`
-    + `${sec(L("Goal", "原始用例"), M.goal ? `<pre class="modal-pre">${esc(M.goal)}</pre>` : "")}${sec("Prompts", prompts)}</div></div>`;
+    + `${sec(L("Goal", "原始用例"), goal ? `<pre class="modal-pre">${esc(goal)}</pre>` : "")}${sec(L("Prompts", "提示词"), prompts)}</div></div>`;
   openDialog(m);
   on("metaClose", () => closeDialog(m));
   on("copyAgentHintBtn", () => {
-    navigator.clipboard?.writeText?.(L("Do not parse report.html. Read agent-manifest.json and digest.txt directly (and pi-review.json / summary.json / events.jsonl only if needed).", "请不要解析 report.html，直接读取同级目录的 agent-manifest.json 和 digest.txt（如需复核与合并细节再读 pi-review.json / summary.json / events.jsonl）。")).catch(() => {});
-    setText("copyAgentHintBtn", L("Copied", "已复制"));
+    void (async () => {
+      const ok = await copyTextSafely(agentHint);
+      const btnEl = $("copyAgentHintBtn");
+      if (!btnEl) return;
+      if (copyFeedbackTimer != null) window.clearTimeout(copyFeedbackTimer);
+      if (ok) {
+        setText("copyAgentHintBtn", L("Copied", "已复制"));
+        btnEl.classList.add("is-active");
+        $("agentHintFallback")?.classList.add("hidden");
+        copyFeedbackTimer = window.setTimeout(() => {
+          setText("copyAgentHintBtn", L("Copy agent hint", "复制 Agent 提示"));
+          $("copyAgentHintBtn")?.classList.remove("is-active");
+        }, 2500);
+      } else {
+        setText("copyAgentHintBtn", L("Copy failed — select manually", "复制失败，请手动复制"));
+        btnEl.classList.remove("is-active");
+        const fallback = $("agentHintFallback");
+        if (fallback) {
+          fallback.classList.remove("hidden");
+          const sel = window.getSelection?.();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(fallback);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      }
+    })();
   });
   m.onclick = (e) => {
     if (e.target === m) closeDialog(m);
@@ -206,6 +246,21 @@ Object.assign(hooks, {
   renderContextBar,
   updateLiveVideoHud,
   updateTransportButtons,
+  onVideoError: () => {
+    if (state.canvasMode === "video") {
+      renderCanvas();
+      renderContextBar();
+    }
+  },
+  onLangChange: () => {
+    hideClusterMenu();
+    $("pinPopover")?.classList.add("hidden");
+    renderLedger();
+    syncAll();
+    if (lightboxOpen) renderLightbox();
+    const metaEl = $("metaModal");
+    if (metaEl && ("showModal" in metaEl ? (metaEl as HTMLDialogElement).open : !metaEl.classList.contains("hidden"))) openMetaModal();
+  },
   openLightbox: (mode?: string) => {
     if (mode) lightboxMode = mode;
     lightboxOpen = true;
@@ -229,6 +284,7 @@ const clickMap: Record<string, () => void> = {
   themeBtn: () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = state.theme;
+    applyShellTranslations();
     renderTopbar();
   },
   drawerToggleBtn: () => {
@@ -250,6 +306,10 @@ const clickMap: Record<string, () => void> = {
       state.canvasMode = "video";
       syncAll();
     }
+    if (state.videoError) {
+      retryVideo();
+      return;
+    }
     if (videoEl.paused) {
       videoEl.playbackRate = state.speed;
       videoEl.play().catch(() => {});
@@ -262,6 +322,9 @@ const clickMap: Record<string, () => void> = {
 };
 for (const [id, fn] of Object.entries(clickMap)) on(id, fn);
 
+onAll(document, "#langSeg button[data-lang]", (b) => {
+  setLang(b.dataset.lang === "zh" ? "zh" : "en");
+});
 onAll($("assertFilters"), ".sub-filter", (b) => {
   state.assertFilter = b.dataset.filter || "stage";
   renderDrawer();
@@ -301,8 +364,9 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  const tag = (e.target as HTMLElement | null)?.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  const target = e.target as HTMLElement | null;
+  const tag = target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
   if (e.key === "Escape") {
     if (lightboxOpen) closeLightbox();
     else if (!$("metaModal")?.classList.contains("hidden")) closeDialog($("metaModal"));
@@ -311,10 +375,16 @@ document.addEventListener("keydown", (e) => {
       $("drawerToggleBtn")?.focus();
     } else hideClusterMenu();
   } else if (e.key === " ") {
+    if (target?.closest?.('button, a, select, input, textarea, [role="button"], [role="slider"], summary')) return;
     e.preventDefault?.();
     $("playBtn")?.click();
-  } else if (e.key === "ArrowLeft") $("prevAssertBtn")?.click();
-  else if (e.key === "ArrowRight") $("nextAssertBtn")?.click();
+  } else if (e.key === "ArrowLeft") {
+    if (target?.closest?.('[role="slider"]')) return;
+    $("prevAssertBtn")?.click();
+  } else if (e.key === "ArrowRight") {
+    if (target?.closest?.('[role="slider"]')) return;
+    $("nextAssertBtn")?.click();
+  }
 });
 
 renderLedger();

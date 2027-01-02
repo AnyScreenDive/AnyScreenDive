@@ -474,6 +474,66 @@
     100% { transform: translateX(340%); }
   }
 
+  .wb-video-scrubber {
+    position: relative;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    outline: none;
+    border-radius: 999px;
+    &.is-disabled { opacity: 0.48; cursor: default; }
+    &:focus-visible { box-shadow: 0 0 0 2px var(--wb-accent), 0 0 0 4px var(--wb-accent-soft); }
+  }
+  .wb-video-scrubber-track {
+    position: relative;
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.28);
+    transition: transform 140ms var(--wb-ease-out);
+  }
+  .wb-video-scrubber.is-light .wb-video-scrubber-track {
+    background: color-mix(in srgb, var(--wb-text-primary) 16%, transparent);
+  }
+  .wb-video-scrubber-fill {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: #ffffff;
+    transform-origin: left center;
+    will-change: transform;
+    pointer-events: none;
+  }
+  .wb-video-scrubber.is-light .wb-video-scrubber-fill {
+    background: var(--wb-accent);
+  }
+  .wb-video-scrubber-thumb {
+    position: absolute;
+    top: 50%;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 0.5px solid rgba(0, 0, 0, 0.22);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    transform: translate(-50%, -50%) scale(1);
+    transition: transform 140ms var(--wb-ease-out), box-shadow 140ms var(--wb-ease-out);
+    pointer-events: none;
+  }
+  .wb-video-scrubber.is-dragging {
+    cursor: grabbing;
+    & .wb-video-scrubber-track { transform: scaleY(1.35); }
+    & .wb-video-scrubber-thumb {
+      transform: translate(-50%, -50%) scale(1.28);
+      box-shadow: 0 0 0 3px var(--wb-accent-soft), 0 1.5px 5px rgba(0, 0, 0, 0.32);
+    }
+  }
+
   @media (hover: hover) and (pointer: fine) {
     .wb-row.is-clickable:hover, .wb-app-tile:hover { background: var(--wb-surface-hover); }
     .wb-row.is-clickable:active { background: color-mix(in srgb, var(--wb-accent) 7%, var(--wb-surface-hover)); }
@@ -484,6 +544,7 @@
     .wb-pill-btn:hover:not(:disabled):not(.is-primary), .wb-mac-select-trigger:hover:not(:disabled) { background: var(--wb-surface-hover); border-color: var(--wb-pill-border-hover); }
     .wb-pill-btn.is-primary:hover:not(:disabled) { filter: brightness(1.06); }
     .wb-quick-lease-card:hover:not(:disabled) { background: var(--wb-surface-hover); border-color: var(--wb-accent-border); }
+    .wb-video-scrubber:not(.is-disabled):hover .wb-video-scrubber-thumb { transform: translate(-50%, -50%) scale(1.18); }
   }
   @media (max-width: 640px) {
     aside.wb-sidebar { width: 56px; min-width: 56px; max-width: 56px; }
@@ -524,5 +585,14 @@
       width: 100%;
       opacity: 0.65;
     }
+    .wb-video-scrubber-track,
+    .wb-video-scrubber-thumb {
+      transition: none !important;
+    }
+    .wb-video-scrubber.is-dragging .wb-video-scrubber-thumb,
+    .wb-video-scrubber:hover .wb-video-scrubber-thumb {
+      transform: translate(-50%, -50%);
+    }
+    .wb-video-scrubber.is-dragging .wb-video-scrubber-track { transform: none; }
   }
 }
