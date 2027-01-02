@@ -207,31 +207,32 @@ export function nextSelectedRunIdAfterDelete(
   return currentSelectedRunId;
 }
 
+const INTERRUPTED_OUTCOME_TOKENS = new Set(["interrupted", "stopped", "timeout", "timed_out"]);
+
 export const resolveOutcome = (
-  input: Pick<ReportListItem, "verdict" | "outcome" | "status"> | string | undefined,
+  input: Partial<Pick<ReportListItem, "verdict" | "outcome" | "status">> | string | undefined,
 ): OutcomeKey => {
   if (typeof input === "string") {
     const v = input.trim().toLowerCase();
     if (v === "pass" || v === "passed") return "pass";
+    if (INTERRUPTED_OUTCOME_TOKENS.has(v)) return "interrupted";
     if (v === "fail" || v === "failed" || v === "error") return "fail";
     if (v === "running" || v === "in_progress" || v === "pending") return "running";
-    if (v === "interrupted") return "interrupted";
     return "inconclusive";
   }
   const rawPrimary = input?.verdict ?? input?.outcome ?? null;
   const statusVal = String(input?.status ?? "").trim().toLowerCase();
-  if (rawPrimary == null || String(rawPrimary).trim() === "") {
+  const v = rawPrimary == null ? "" : String(rawPrimary).trim().toLowerCase();
+  if (v === "pass" || v === "passed") return "pass";
+  if (INTERRUPTED_OUTCOME_TOKENS.has(statusVal) || INTERRUPTED_OUTCOME_TOKENS.has(v)) return "interrupted";
+  if (!v) {
     if (statusVal === "pass" || statusVal === "passed") return "pass";
     if (statusVal === "fail" || statusVal === "failed" || statusVal === "error") return "fail";
-    if (statusVal === "interrupted") return "interrupted";
     if (statusVal === "inconclusive") return "inconclusive";
     return "running";
   }
-  const v = String(rawPrimary).trim().toLowerCase();
-  if (v === "pass" || v === "passed") return "pass";
   if (v === "fail" || v === "failed" || v === "error") return "fail";
   if (v === "running" || v === "in_progress" || v === "pending") return "running";
-  if (v === "interrupted") return "interrupted";
   return "inconclusive";
 };
 
@@ -364,7 +365,21 @@ export function resolveStageRatio(
       if (!st) continue;
       const idx = Number(st.stage_index ?? st.stageIndex ?? st.index ?? i + 1);
       const stStatus = String(st.stageStatus ?? st.status ?? "").trim().toLowerCase();
-      if (!Number.isFinite(idx) || idx <= 0 || st.isSuperseded === true || st.superseded === true || stStatus === "skipped") continue;
+      const hasReplanSuperseded =
+        st.supersededByReplan === true ||
+        st.superseded_by_replan === true ||
+        (typeof st.supersededByReplan === "number" && Number.isFinite(st.supersededByReplan) && st.supersededByReplan > 0) ||
+        (typeof st.superseded_by_replan === "number" && Number.isFinite(st.superseded_by_replan) && st.superseded_by_replan > 0);
+      if (
+        !Number.isFinite(idx) ||
+        idx <= 0 ||
+        st.isSuperseded === true ||
+        st.is_superseded === true ||
+        st.superseded === true ||
+        st.skipped === true ||
+        hasReplanSuperseded ||
+        stStatus === "skipped"
+      ) continue;
       total += 1;
       const audit = asObj(st.audit);
       const vs = String(st.verificationState ?? st.verification_state ?? "").trim().toLowerCase();

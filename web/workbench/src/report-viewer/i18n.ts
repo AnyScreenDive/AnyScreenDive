@@ -105,8 +105,8 @@ export const videoSourceLabel = (vs?: Rec | null): string => {
     if (raw === "补跑录屏") return "Retry clip";
     const segM = raw.match(/^续段\s+(\d+)(?:\s*·\s*(.+))?$/);
     if (segM) return segM[2] ? `Seg ${segM[1]} · ${segM[2]}` : `Segment ${segM[1]}`;
-    const rtM = raw.match(/^(.+?)\s*补跑录屏$/);
-    if (rtM) return `${rtM[1].replace(/、/g, ", ")} retry clip`;
+    const rtM = raw.match(/^(.+?)\s*补跑(?:录屏)?(?:\s*#(\d+))?$/);
+    if (rtM) return `${rtM[1].replace(/、/g, ", ")} retry${rtM[2] ? ` #${rtM[2]}` : " clip"}`;
     return raw || "Primary recording";
   }
   return String(vs.label || vs.labelEn || "初次录屏");

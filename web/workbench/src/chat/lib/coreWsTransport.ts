@@ -163,7 +163,7 @@ export class CoreWSTransport implements HostTransport {
   private async fetchSessionSnapshot(targetSessionId: string, forceReconcile = false): Promise<void> {
     const epoch = this.sessionEpoch;
     try {
-      const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, { credentials: "same-origin" });
+      const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(targetSessionId)}?includeMedia=false`, { credentials: "same-origin" });
       if (!res.ok) return;
       const json = (await res.json()) as { session?: SessionSnapshotDTO };
       const proj = json.session;
@@ -250,7 +250,7 @@ export class CoreWSTransport implements HostTransport {
           ? fetch(`${this.apiBase()}/api/v1/skills?pluginId=${encodeURIComponent(this.pluginId)}`, { credentials: "same-origin" }).catch(() => null)
           : Promise.resolve(null),
         initialSid
-          ? fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(initialSid)}`, { credentials: "same-origin" }).catch(() => null)
+          ? fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(initialSid)}?includeMedia=false`, { credentials: "same-origin" }).catch(() => null)
           : Promise.resolve(null),
       ]);
       if (srSettings?.ok) {

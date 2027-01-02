@@ -9,6 +9,95 @@ const RASTER_DATA_URL_IN_TEXT_RE = /data:image\/(?:png|jpeg|jpg|webp|gif);base64
 const RAW_PARAM_KEY_LIST_RE = /^[a-z_][a-z0-9_]*(?:\s*,\s*[a-z_][a-z0-9_]*)+$/i;
 const ABS_POSIX_PATH_RE = /(?:^|(?<=[\s"'`(=:]))\/(?:[A-Za-z0-9._-]+\/){2,}([A-Za-z0-9._-]+(?:\.[A-Za-z0-9]{1,8})?)/g;
 const USER_ANSWERED_RE = /^User answered:\s*([\s\S]*)$/i;
+const ERROR_CODE_TAG_RE = /\[errorCode=([A-Z0-9_]+)(?:\s+outcomeUnknown=(true|false))?\]\s*/i;
+const HINT_PREFIX_RE = /(?:^|\s)hint:\s*/i;
+const NOISY_ANDROID_DUMP_RE = /\b(?:Window\{|ActivityRecord\{|mCurrentFocus=|mFocusedApp=|dumpsys\b)/;
+
+const CANONICAL_OSP_TOOL_NAMES = [
+  "get_foreground_app",
+  "get_clipboard",
+  "set_clipboard",
+  "open_app",
+  "stop_app",
+  "list_installed_apps",
+  "adb_shell_info",
+  "page_diagnostics",
+  "locate_elements",
+  "locate_element",
+  "get_page_text",
+  "read_page_text",
+  "extract_text",
+  "set_http_mock",
+  "clear_http_mock",
+  "mock_http",
+  "http_mock",
+  "reset_http_mock",
+  "eval_console_errors",
+  "get_console_errors",
+  "list_tabs",
+  "get_tabs",
+  "switch_tab",
+  "new_tab",
+  "close_tab",
+  "sync_cookies",
+  "set_cookies",
+  "set_cookie",
+  "import_cookies",
+  "clear_cookies",
+  "capture_screen",
+  "open_url",
+  "navigate",
+  "goto",
+  "click",
+  "tap",
+  "type",
+  "input",
+  "fill",
+  "screenshot",
+] as const;
+
+const CANONICAL_OSP_SUFFIX_RE = new RegExp(
+  `^osp_[a-z0-9_]+?_(${CANONICAL_OSP_TOOL_NAMES.join("|")})$`,
+  "i",
+);
+
+const READ_ONLY_OSP_PROBE_RE = /^osp_[a-z0-9_]+_(?:(?:get|list)_[a-z0-9_]+|adb_shell_info|page_diagnostics)$/i;
+const READ_ONLY_PROBE_BARE_NAMES = new Set([
+  "get_foreground_app",
+  "get_clipboard",
+  "list_installed_apps",
+  "adb_shell_info",
+  "page_diagnostics",
+  "get_page_text",
+  "read_page_text",
+  "list_tabs",
+  "get_tabs",
+  "eval_console_errors",
+  "get_console_errors",
+]);
+
+const ANDROID_AND_APP_TOOL_LABELS: Readonly<Record<string, readonly [string, string]>> = {
+  get_foreground_app: ["Check foreground app", "检查前台应用"],
+  get_clipboard: ["Read clipboard", "读取剪贴板"],
+  set_clipboard: ["Write clipboard", "写入剪贴板"],
+  open_app: ["Open app", "打开应用"],
+  stop_app: ["Close app", "关闭应用"],
+  list_installed_apps: ["List installed apps", "查询已装应用"],
+  adb_shell_info: ["Read device info", "读取设备信息"],
+};
+
+const KNOWN_DIRECT_TOOLS = new Set([
+  ...Object.keys(ANDROID_AND_APP_TOOL_LABELS),
+  "locate_elements",
+  "locate_element",
+  "get_page_text",
+  "read_page_text",
+  "navigate",
+  "set_http_mock",
+  "clear_http_mock",
+  "eval_console_errors",
+  "list_tabs",
+]);
 
 export function parseJsonArgs(raw?: string | null): Record<string, unknown> | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
@@ -44,10 +133,91 @@ function humanizeActionSlug(slug: string): string {
 
 export function stripOspToolPrefix(toolName: string): string {
   const clean = (toolName ?? "").trim();
-  const match = /^osp_[a-z0-9]+_(?:cdp_|adb_|vnc_|ios_|web_|desktop_)?([a-z0-9_]+)$/i.exec(clean);
+  const canonical = CANONICAL_OSP_SUFFIX_RE.exec(clean);
+  if (canonical?.[1]) return canonical[1].toLowerCase();
+  const match = /^osp_[a-z0-9]+_(?:usb_android_|android_|chrome_cdp_|cdp_|adb_|vnc_|ios_|web_|desktop_)?([a-z0-9_]+)$/i.exec(clean);
   if (match?.[1]) return match[1].toLowerCase();
   const fallback = /^osp_[a-z0-9_]+?_([a-z0-9]+(?:_[a-z0-9]+){0,2})$/i.exec(clean);
   return fallback?.[1] ? fallback[1].toLowerCase() : clean.toLowerCase();
+}
+
+export function isReadOnlyOspProbeTool(toolName?: string | null): boolean {
+  const clean = (toolName ?? "").trim().toLowerCase();
+  if (!clean) return false;
+  return READ_ONLY_OSP_PROBE_RE.test(clean) || READ_ONLY_PROBE_BARE_NAMES.has(clean);
+}
+
+export function stripToolErrorMetadataPrefix(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(ERROR_CODE_TAG_RE, "")
+    .replace(HINT_PREFIX_RE, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export interface ProbeFallbackInfo {
+  readonly errorCode: string;
+  readonly label: string;
+}
+
+export function describeProbeFallback(
+  item: Pick<SwiftToolCallItem, "toolName" | "status" | "outputPreview">,
+): ProbeFallbackInfo | null {
+  if (item.status !== "error" || !isReadOnlyOspProbeTool(item.toolName)) return null;
+  const out = (item.outputPreview ?? "").trim();
+  if (!out) return null;
+  const tagMatch = ERROR_CODE_TAG_RE.exec(out);
+  const tagOutcomeUnknown = tagMatch?.[2]?.toLowerCase();
+  if (tagOutcomeUnknown === "true") return null;
+  let errorCode = tagMatch?.[1]?.toUpperCase() ?? "";
+  if (!errorCode && (out.startsWith("{") || out.startsWith("["))) {
+    const parsed = parseSingleLineJsonObject(out);
+    if (parsed) {
+      if (parsed.outcomeUnknown === true) return null;
+      if (typeof parsed.errorCode === "string" && parsed.errorCode.trim()) {
+        errorCode = parsed.errorCode.trim().toUpperCase();
+      }
+    }
+  }
+  if (!errorCode) {
+    if (/\bCLIPBOARD_UNAVAILABLE\b/i.test(out)) errorCode = "CLIPBOARD_UNAVAILABLE";
+    else if (/\bCAPABILITY_UNSUPPORTED\b/i.test(out)) errorCode = "CAPABILITY_UNSUPPORTED";
+  }
+  if (errorCode === "CLIPBOARD_UNAVAILABLE") {
+    return {
+      errorCode,
+      label: chatPick("Clipboard empty, falling back to screen", "剪贴板暂无同步内容，已回退视觉读取"),
+    };
+  }
+  if (errorCode === "CAPABILITY_UNSUPPORTED") {
+    return {
+      errorCode,
+      label: chatPick("Capability unsupported, using screen flow", "该能力暂不支持，已回退视觉操作"),
+    };
+  }
+  return null;
+}
+
+export function isNoisyRawToolOutput(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (NOISY_ANDROID_DUMP_RE.test(trimmed)) return true;
+  return trimmed.startsWith("{") || trimmed.startsWith("[");
+}
+
+export function extractCrispToolSummary(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    const candidate = pickStr(rec, ["summary", "component", "packageName", "package", "message", "error"]);
+    return candidate ? stripToolErrorMetadataPrefix(candidate) : null;
+  } catch {
+    return null;
+  }
 }
 
 export function isNeedsInputText(raw?: string | null): boolean {
@@ -121,8 +291,21 @@ export function formatHumanOspTool(
 
   const normalized = stripOspToolPrefix(rawName);
   const isOspPrefixed = lower.startsWith("osp_");
-  if (!isOspPrefixed && !["locate_elements", "locate_element", "get_page_text", "read_page_text", "navigate", "set_http_mock", "clear_http_mock", "eval_console_errors", "list_tabs"].includes(normalized)) {
+  if (!isOspPrefixed && !KNOWN_DIRECT_TOOLS.has(normalized)) {
     return null;
+  }
+
+  const appToolLabel = Object.hasOwn(ANDROID_AND_APP_TOOL_LABELS, normalized)
+    ? ANDROID_AND_APP_TOOL_LABELS[normalized]
+    : undefined;
+  if (appToolLabel) {
+    const appTarget = normalized === "open_app" || normalized === "stop_app"
+      ? (pickStr(args, ["appName", "app", "packageName", "package", "bundleId"]) ?? (!hideRawParamKeys ? rawSum : null))
+      : null;
+    return {
+      label: chatPick(...appToolLabel),
+      summary: appTarget ? clampLabel(stripHostFilesystemPaths(appTarget), 32) : "",
+    };
   }
 
   if (normalized === "locate_elements" || normalized === "locate_element") {
@@ -191,7 +374,7 @@ export function formatHumanOspTool(
   if (normalized === "screenshot" || normalized === "capture_screen") {
     return { label: chatPick("Capture screen", "截取画面"), summary: "" };
   }
-  const cleanSummary = hideRawParamKeys ? "" : stripHostFilesystemPaths(rawSum);
+  const cleanSummary = hideRawParamKeys ? "" : stripToolErrorMetadataPrefix(stripHostFilesystemPaths(rawSum));
   return {
     label: humanizeActionSlug(normalized),
     summary: cleanSummary ? clampLabel(cleanSummary, 34) : "",

@@ -1,5 +1,12 @@
 import { parseArgs } from "node:util";
-import { parseDeviceId, parsePluginId, resolveAppDescriptor, type AskUserRequest } from "@anyscreendive/protocol";
+import {
+  HostToolsModeSchema,
+  parseDeviceId,
+  parsePluginId,
+  resolveAppDescriptor,
+  type AskUserRequest,
+  type HostToolsMode,
+} from "@anyscreendive/protocol";
 import {
   CliExitError,
   EXIT_ERROR,
@@ -118,6 +125,7 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
         url: { type: "string" },
         app: { type: "string" },
         "session-id": { type: "string" },
+        "host-tools": { type: "string" },
         answer: { type: "string" },
         "answer-file": { type: "string" },
         timeout: { type: "string" },
@@ -133,6 +141,15 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
     const timeoutSec = timeoutRaw ? Number(timeoutRaw) : 900;
     if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
       throw new CliExitError(EXIT_USAGE, `Invalid --timeout '${timeoutRaw}'`);
+    }
+    const hostToolsRaw = parsed.values["host-tools"];
+    let hostToolsMode: HostToolsMode | undefined;
+    if (hostToolsRaw !== undefined) {
+      const check = HostToolsModeSchema.safeParse(hostToolsRaw.trim());
+      if (!check.success) {
+        throw new CliExitError(EXIT_USAGE, `Invalid --host-tools '${hostToolsRaw}'. Expected: full, artifacts-only, none.`);
+      }
+      hostToolsMode = check.data;
     }
 
     const answer = await readTextOption(parsed.values["answer-file"], parsed.values.answer, ctx);
@@ -173,6 +190,7 @@ export async function runTaskCommand(args: string[], ctx: CliContext): Promise<v
         force: Boolean(parsed.values.force),
         timeoutSec,
         interactionMode: "non_interactive",
+        ...(hostToolsMode ? { hostToolsMode } : {}),
       },
       allowErrorPayload: true,
     });

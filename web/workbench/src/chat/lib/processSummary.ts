@@ -1,8 +1,10 @@
 import { chatPick } from "./chatI18n.ts";
 import {
+  describeProbeFallback,
   extractToolImageUrl,
   formatHumanOspTool,
   isAskUserConfirmationPause,
+  isReadOnlyOspProbeTool,
   stripHostFilesystemPaths,
 } from "./toolSummaryFormatters.ts";
 import type { SwiftChatMessage, SwiftRunCard, SwiftToolCallItem } from "../types";
@@ -35,7 +37,7 @@ const EXPLORATORY_TOOLS = new Set([
   "bash", "read", "grep", "find", "ls", "device_diagnose", "device_screenshot", "get_app_context",
 ]);
 export const isExploratoryTool = (toolName?: string | null): boolean =>
-  EXPLORATORY_TOOLS.has((toolName ?? "").trim().toLowerCase());
+  EXPLORATORY_TOOLS.has((toolName ?? "").trim().toLowerCase()) || isReadOnlyOspProbeTool(toolName);
 
 const readableToolLabel = (name: string): string | null => {
   switch (name) {
@@ -282,12 +284,13 @@ function buildCluster(
       : classifyToolIntent(item, primaryById);
     const isMerged = kind === "merged_retry" || kind === "merged_segment";
     const isAskPause = isAskUserConfirmationPause(item);
+    const isProbeFallback = describeProbeFallback(item) !== null;
     if (isMerged) mergedIds.push(item.id);
     if (item.status === "running" || isAskPause) {
       runningCount++;
       lastRunning = kind;
       if (!runningKinds.includes(kind)) runningKinds.push(kind);
-    } else if (item.status === "error" && !isMerged) errorCount++;
+    } else if (item.status === "error" && !isMerged && !isProbeFallback) errorCount++;
     if (!counts.has(kind)) {
       order.push(kind);
       if (kind === "other") singleOtherByKind.set(kind, item);
@@ -340,7 +343,11 @@ export function formatProcessFailureSummary(
 ): string | null {
   const executed = cluster.items.filter((item) => item.status !== "running").length;
   const failed = cluster.errorCount ?? cluster.items.filter(
-    (item) => item.status === "error" && !isAskUserConfirmationPause(item) && !cluster.mergedSubRunIds?.includes(item.id),
+    (item) =>
+      item.status === "error" &&
+      !isAskUserConfirmationPause(item) &&
+      !describeProbeFallback(item) &&
+      !cluster.mergedSubRunIds?.includes(item.id),
   ).length;
   if (!failed) return null;
   return pick(`Ran ${executed} ${executed === 1 ? "tool" : "tools"} · ${failed} failed`, `已执行 ${executed} 项工具 · ${failed} 项失败`);
@@ -426,9 +433,11 @@ export function buildProcessTimeline(toolCalls: SwiftToolCallItem[], opts: Build
     }
     const isFinalToolCall = i === toolCalls.length - 1;
     const isAskPause = isAskUserConfirmationPause(item);
+    const isProbeFallback = describeProbeFallback(item) !== null;
     const isStandaloneError =
       item.status === "error" &&
       !isAskPause &&
+      !isProbeFallback &&
       !isMergedSubRunToolCall(item, primaryById) &&
       (!isExploratoryTool(item.toolName) || (isFinalToolCall && isFailedTurn));
     const isSingle = Boolean(

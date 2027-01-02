@@ -28,6 +28,7 @@ function extractRawContentText(content) {
   return parts.join("\n");
 }
 
+const FORBIDDEN_HOST_TOOLS = new Set(["bash", "edit", "write", "powershell", "sh"]);
 const ANDROID_PKG_RE = /^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+){2,}$/i;
 const FOREGROUND_CHANGED_RE = /\[Foreground changed:\s*([^\s\]/]+)(?:\/[^\s\]]*)?\s*->\s*([^\s\]/]+)(?:\/[^\s\]]*)?\]/gi;
 const DUMPSYS_FOCUS_RE = /(?:mCurrentFocus|mFocusedApp)[^\n]*?\s([a-z][a-z0-9_]*(?:\.[a-z0-9_]+){2,})\/[A-Za-z0-9_.$]+/gi;
@@ -352,6 +353,11 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
   }
 
   const toolNames = [...new Set(toolCalls.map((call) => call.name))];
+  const hostToolViolationList = toolCalls
+    .map((call) => String(call.name ?? "").trim().toLowerCase())
+    .filter((name) => FORBIDDEN_HOST_TOOLS.has(name));
+  const hostToolViolations = hostToolViolationList.length;
+  const hostToolViolationNames = [...new Set(hostToolViolationList)];
   const refusedSkydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case" && call.refused === true).length;
   const skydiveCallCount = toolCalls.filter((call) => call.name === "run_skydive_case" && call.refused !== true).length;
   const toolErrorCount = toolCalls.filter((call) => {
@@ -497,6 +503,8 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     toolNames,
     toolCalls,
     toolCallCount: toolCalls.length,
+    hostToolViolations,
+    hostToolViolationNames,
     skydiveCallCount,
     refusedSkydiveCallCount,
     toolErrorCount,

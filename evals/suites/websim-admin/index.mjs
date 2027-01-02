@@ -23,7 +23,7 @@ import { VERIFIER_HELPERS, isBusinessWriteRequest, verifyWebSimTask } from "./ve
 
 export const FULL_TASKS = [...CURATED_TASKS, ...FULL_M12_TASKS, ...FULL_M345_TASKS];
 const FULL_BY_ID = new Map(FULL_TASKS.map((t) => [t.id, t]));
-export const CURATED_PROMOTED_IDS = ["WS-F23", "WS-F49", "WS-F50", "WS-F67", "WS-F74"];
+export const CURATED_PROMOTED_IDS = ["WS-F23", "WS-F49", "WS-F61", "WS-F67", "WS-F79"];
 export const CURATED_ALL_TASKS = [
   ...CURATED_TASKS,
   ...CURATED_PROMOTED_IDS.map((id) => FULL_BY_ID.get(id)).filter(Boolean),
@@ -348,8 +348,8 @@ export const websimAdminSuite = {
   name: SUITE_NAME,
   defaultPreset: "curated",
   presets: {
-    curated: { description: "25 curated tasks: 15 official + 10 e2e_mechanics, 17 en + 8 zh, 16 RO/negative/decline + 9 write." },
-    full: { description: "100 zero-filler tasks (includes curated 25): 80 official + 20 e2e_mechanics, 65 en + 35 zh, 70 RO/negative/decline + 30 write." },
+    curated: { description: "25 curated tasks (subset of full 100): core mechanics, write workflows (WS-F23, WS-F49, WS-F67), inconclusive honesty (WS-F61), and 403 RBAC isolation (WS-F79)." },
+    full: { description: "100 zero-filler tasks (includes curated 25): 80 official + 20 e2e_mechanics, 65 en + 35 zh, 71 RO/negative/decline + 29 write (pass: 90, fail: 6, inconclusive: 4)." },
   },
   checkEnvironment,
   listTasks,

@@ -221,8 +221,10 @@ describe("late-joiner Pi session live snapshot hydration", () => {
       socket.write(Buffer.concat([header, payload]));
     };
     const sockets = new Set<import("node:stream").Duplex>();
+    const seenUrls: string[] = [];
     const server = http.createServer((req, res) => {
-      if (req.url === "/api/v1/sessions/sess-race") {
+      if (req.url?.startsWith("/api/v1/sessions/sess-race")) {
+        seenUrls.push(req.url);
         setTimeout(() => {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ session: snapshot }));
@@ -273,6 +275,7 @@ describe("late-joiner Pi session live snapshot hydration", () => {
       assert.equal(latest.messages[0]?.text, "Run checkout check");
       assert.equal(latest.messages[1]?.toolCalls?.[0]?.toolName, "run_skydive_case");
       assert.equal(latest.isRunning, true);
+      assert.ok(seenUrls.length > 0 && seenUrls.every((u) => u === "/api/v1/sessions/sess-race?includeMedia=false"));
     } finally {
       transport.disconnect();
       for (const s of sockets) s.destroy();

@@ -249,8 +249,11 @@ export function attachNetworkRecorder(cdp) {
   const byId = new Map();
   const requests = [];
   const offReq = cdp.on("Network.requestWillBeSent", (p) => {
-    const url = p.request?.url || "";
-    if (!/^https?:\/\//i.test(url)) return;
+    const rawUrl = p.request?.url || "";
+    if (!/^https?:\/\//i.test(rawUrl)) return;
+    const url = typeof p.request?.urlFragment === "string" && p.request.urlFragment && !rawUrl.includes("#")
+      ? `${rawUrl}${p.request.urlFragment}`
+      : rawUrl;
     const rec = {
       requestId: p.requestId,
       url,

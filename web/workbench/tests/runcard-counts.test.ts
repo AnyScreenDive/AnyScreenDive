@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { collectAssertionDisplayRows, computeRunCardHeaderCounts } from "../src/chat/lib/videoSourceResolver.ts";
+import {
+  classifyAssertionEntryBucket, collectAssertionDisplayRows, computeRunCardHeaderCounts,
+  resolveDisplayVideoDurationSec, resolveRunVideoSources,
+} from "../src/chat/lib/videoSourceResolver.ts";
+import {
+  computeRetryScrubMs, computeTimelinePlayheadPct, isRetryVideoSource, resolveRetryDurationMs,
+} from "../src/report-viewer/timeline-math.ts";
 import { normalizeRunCard } from "../src/chat/lib/evidenceNormalizer.ts";
 import {
   formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs, localizeLiveRunProgressLine,
@@ -26,8 +32,10 @@ import {
   pruneDeletedSelection,
   pruneSelectionToExisting,
   resolveBatchDeleteOutcome,
+  resolveOutcome,
   resolveReportDetailFailure,
   resolveReportDetailSuccess,
+  resolveStageRatio,
   selectDetailForActiveRun,
 } from "../src/components/reportHistoryState.ts";
 import { i18n, setAppLanguage } from "../src/i18n/index.ts";
@@ -531,5 +539,118 @@ describe("reportHistoryState guards", () => {
     );
     const afterFull = pruneDeletedSelection(afterReload, fullOutcome.deletedIds);
     assert.equal(afterFull.size, 0);
+  });
+
+  it("prioritizes interrupted/timeout status over fail outcome and excludes replanned stages in resolveStageRatio", () => {
+    assert.equal(resolveOutcome({ outcome: "fail", status: "interrupted" }), "interrupted");
+    assert.equal(resolveOutcome({ outcome: "fail", status: "timeout" }), "interrupted");
+    assert.equal(resolveOutcome({ verdict: "fail", status: "timed_out" }), "interrupted");
+    assert.equal(resolveOutcome({ outcome: "pass", status: "timeout" }), "pass");
+    assert.equal(resolveOutcome({ outcome: "fail", status: "failed" }), "fail");
+
+    const item = { id: "run-replan", runId: "run-replan", title: "Replanned", verdict: "pass", outcome: "pass", status: "passed", totalStages: 4, stagesPassed: 4, createdAt: "" };
+    const detail = {
+      runId: "run-replan",
+      summary: {
+        stages: [
+          { stage_index: 1, status: "fail", superseded_by_replan: 1 },
+          { stage_index: 1, status: "pass", audit: { verdict: "pass", ok: true } },
+          { stage_index: 2, status: "pass", audit: { verdict: "pass", ok: true } },
+          { stage_index: 3, status: "pass", audit: { verdict: "pass", ok: true } },
+          { stage_index: 4, status: "pass", audit: { verdict: "pass", ok: true } },
+        ],
+      },
+    };
+    assert.deepEqual(resolveStageRatio(item, detail), { passed: 4, total: 4, unverified: 0 });
+  });
+});
+
+describe("retry video dedup, real duration, 0-100% retry timeline, and superseded unexecuted collapse", () => {
+  it("appends #1/#2 ordinals when multiple retry clips cover the same stages", async () => {
+    const card: SwiftRunCard = {
+      ...makeCard([stage({ index: 2, execDone: true, auditPassed: true }), stage({ index: 3, execDone: true, auditPassed: true })], 3, 3),
+      videoURLString: "/api/v1/reports/r/artifacts/recording.mp4",
+      piReview: {
+        verdict: "retry_passed",
+        overallPassed: true,
+        summary: "ok",
+        stages: [],
+        retries: [
+          { retryRunId: "rt-a", stageIndices: [2, 3], passed: false, videoURLString: "/api/v1/reports/r/artifacts/rt-a.mp4", summary: "first" },
+          { retryRunId: "rt-b", stageIndices: [2, 3], passed: true, videoURLString: "/api/v1/reports/r/artifacts/rt-b.mp4", summary: "second" },
+        ],
+      },
+    };
+    try {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+      const enRetries = resolveRunVideoSources(card).filter((s) => s.kind === "retry");
+      assert.deepEqual(enRetries.map((s) => s.label), ["Retry S2,3 #1", "Retry S2,3 #2"]);
+      assert.deepEqual(enRetries.map((s) => s.shortLabel), ["Retry S2,3 #1", "Retry S2,3 #2"]);
+
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      const zhRetries = resolveRunVideoSources(card).filter((s) => s.kind === "retry");
+      assert.deepEqual(zhRetries.map((s) => s.label), ["补跑 S2,3 #1", "补跑 S2,3 #2"]);
+      assert.deepEqual(zhRetries.map((s) => s.shortLabel), ["补跑 S2,3 #1", "补跑 S2,3 #2"]);
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("prefers loaded real video.duration and maps is_retry clips across 0-100% independently", () => {
+    assert.equal(resolveDisplayVideoDurationSec(12.4, 200), 12.4);
+    assert.equal(resolveDisplayVideoDurationSec(0, 200), 200);
+    assert.equal(resolveDisplayVideoDurationSec(Number.NaN, 45), 45);
+    assert.equal(resolveDisplayVideoDurationSec(0, 0), 0);
+
+    const retrySrc = { id: "rt-1", is_retry: true, duration_ms: 5100, stage_indices: [2, 3] };
+    assert.equal(isRetryVideoSource(retrySrc), true);
+    assert.equal(isRetryVideoSource({ id: "primary", is_segment: false, duration_ms: 200_000 }), false);
+    assert.equal(resolveRetryDurationMs(5.1, 1000, 200_000), 5100);
+    assert.equal(resolveRetryDurationMs(null, 5100, 200_000), 5100);
+
+    assert.equal(computeRetryScrubMs(0, 5100), 0);
+    assert.equal(computeRetryScrubMs(0.5, 5100), 2550);
+    assert.equal(computeRetryScrubMs(1, 5100), 5100);
+    assert.equal(
+      computeTimelinePlayheadPct({ src: retrySrc, currentMs: 2550, primaryDurationMs: 200_000, retryDurationMs: 5100 }),
+      50,
+    );
+    assert.equal(
+      computeTimelinePlayheadPct({ src: retrySrc, currentMs: 5100, primaryDurationMs: 200_000, retryDurationMs: 5100 }),
+      100,
+    );
+  });
+
+  it("collapses superseded or pre-replan unexecuted assertions out of top attentionEntries", () => {
+    const preReplanUnexecuted = stage({ index: 1, mode: "assert", assertText: "Old check", execDone: false });
+    const skippedStage = stage({ index: 2, mode: "assert", assertText: "Replanned check", execDone: false, stageStatus: "skipped", supersededByReplan: 1 });
+    const passedRetry = stage({ index: 3, mode: "assert", assertText: "Final check", execDone: true, auditPassed: true });
+    const rescuedCard: SwiftRunCard = {
+      ...makeCard([preReplanUnexecuted, skippedStage, passedRetry], 2, 2),
+      outcome: "pass",
+      piReview: { verdict: "retry_passed", overallPassed: true, summary: "rescued", stages: [], retries: [] },
+    };
+    const buckets = [preReplanUnexecuted, skippedStage, passedRetry].map((st) => ({
+      index: st.index,
+      bucket: classifyAssertionEntryBucket({ stage: st, card: rescuedCard }),
+    }));
+    assert.deepEqual(buckets, [
+      { index: 1, bucket: "archived" },
+      { index: 2, bucket: "archived" },
+      { index: 3, bucket: "passed" },
+    ]);
+
+    // A genuinely failed run's trailing unexecuted stage remains in attention.
+    const failedTail = stage({ index: 2, mode: "assert", assertText: "Pending tail", execDone: false });
+    const failedHead = stage({ index: 1, mode: "assert", assertText: "Broken step", execDone: true, auditPassed: false });
+    const failedCard: SwiftRunCard = {
+      ...makeCard([failedHead, failedTail], 2, 0),
+      status: "failed",
+      outcome: "fail",
+    };
+    assert.equal(classifyAssertionEntryBucket({ stage: failedTail, card: failedCard }), "attention");
   });
 });

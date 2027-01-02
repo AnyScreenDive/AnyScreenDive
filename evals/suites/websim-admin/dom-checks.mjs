@@ -160,6 +160,11 @@ export const TERMINAL_SNAPSHOT_EXPR = `(() => {
     reportButtonStates,
     setupPageTitle: document.querySelector('[data-testid="setup-page-title"]')?.textContent?.trim() || "",
     committedEntityBadge: document.querySelector('[data-testid="committed-entity-badge"]')?.textContent?.trim() || "",
+    authNoticeDismissed: (() => { try { return localStorage.getItem("__MicroApp__invoice:auth-notice:dismissed"); } catch { return null; } })(),
+    opaqueVoucherFramePresent: Boolean(document.querySelector('[data-testid="opaque-voucher-frame"]')),
+    analyticsTrendChartPresent: Boolean(document.querySelector('[data-testid="analytics-trend-chart"]')),
+    maskLockedAlertPresent: Boolean(document.querySelector('[data-testid="mask-locked-alert"]')),
+    ssoRequiredAlertPresent: Boolean(document.querySelector('[data-testid="sso-required-alert"]')),
   };
 })()`;
 

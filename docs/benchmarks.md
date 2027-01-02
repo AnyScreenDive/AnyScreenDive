@@ -6,8 +6,8 @@ The harness uses a symmetric **2-Suite Architecture** backed by independent open
 
 | Suite | Upstream Benchmark Repo | Target Plugin | `curated` | `full` |
 | :--- | :--- | :--- | :--- | :--- |
-| **`websim-admin`** | [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim) (MIT, Node 24 `node:sqlite`) | `chrome-cdp` | 25 tasks (15 official + 10 E2E mechanics; 17 en + 8 zh; 16 RO + 9 write) | 100 tasks (`curated 25 ⊂ full 100`, [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)) |
-| **`appsim`** | [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (Apache-2.0, KMP/CMP Android + iOS, `v2.2.0` commercial bilingual UI + companion `dev.omnilife.authsim` OAuth host) + cleaned [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4 | `usb-android` | 34 tasks (`28` OmniLife [`24` single-app (`18 zh + 6 en`) + `4` cross-app from `OL-MA-01`..`OL-MA-06`] + `6` upstream Top-4) | 106 tasks (`curated 34 ⊂ full 106`: `66` OmniLife [`60` single-app (`45 zh + 15 en`) + `6` cross-app `OL-MA-01`..`OL-MA-06`] + `40` upstream Top-4; `106/106` 8-field tiered budgets, [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)) |
+| **`websim-admin`** | [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim) (MIT, Node 24 `node:sqlite`) | `chrome-cdp` | 25 tasks (15 official + 10 E2E mechanics; 17 en + 8 zh; 16 RO + 9 write) | 100 tasks (`v2.3`: `curated 25 ⊂ full 100`, three-state `{ pass: 90, fail: 6, inconclusive: 4 }`, `hostToolsMode: "artifacts-only"` & `MOCK_TAMPERING` red-line, [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)) |
+| **`appsim`** | [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (Apache-2.0, KMP/CMP Android + iOS, 6-APK: `OmniLife` + companion `dev.omnilife.authsim` OAuth host + cleaned [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) Top-4) | `usb-android` | 34 tasks (`28` OmniLife [`24` single-app (`18 zh + 6 en`) + `4` cross-app from `OL-MA-01`..`OL-MA-06`] + `6` upstream Top-4) | 106 tasks (`v2.3`, `curated 34 ⊂ full 106`: `66` OmniLife [`60` single-app (`45 zh + 15 en`) + `6` cross-app `OL-MA-01`..`OL-MA-06`] + `40` upstream Top-4; `106/106` 8-field tiered budgets, [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md)) |
 
 - All suites run on the pure ESM SDK in `evals/sdk/` with **Five-Dimensional Radar v2** scoring and single-dimension red-line caps. See [evaluation-architecture.md](evaluation-architecture.md) for the complete architecture, SDK contracts, task tables, and scoring formulas.
 - Both suites are reproducible from a clean machine using only the commands in this document. AppSim blacklist filtering lives inside `evals/suites/appsim/presets.mjs`, so always clone the official upstream `Acrab-Agentic-Labs/AppSim` repo without any fork.
@@ -36,6 +36,8 @@ In another terminal, verify daemon, LLM health, and attached devices:
 node core/dist/cli.mjs doctor
 node core/dist/cli.mjs devices list --json
 ```
+
+`anyscreendive doctor` checks Linux `chrome-libs` (missing shared `.so` libraries), Linux `zh-fonts` (CJK rendering), and `ffmpeg` with H.264 encoder support (`libx264` / `libopenh264` / `h264_*`) for crash-safe segmented MP4 recordings; the Workbench automatically falls back to an adaptive JPEG screenshot frame pump on HTTP LAN / non-WebCodecs browsers. For direct CLI task runs, pass `anyscreendive task run --app <app> --host-tools <full|artifacts-only|none>` to resolve catalog apps and sandbox host tools (`evals/` defaults to `artifacts-only` to prevent mock tampering).
 
 ### 2. Benchmark Cache & Runtime Requirements
 
@@ -113,7 +115,7 @@ node core/dist/cli.mjs devices list --json
 
 ### 1.3 How the Suite Talks to the Target
 
-- **Fast deterministic reset & isolation**: On every task, `prepareTask` calls `POST /api/__eval/reset` (`<50ms`), clears extra tabs, navigates to `about:blank`, clears cookies, `localStorage`, network logs, and HTTP mocks, and installs `X-Eval-Auto-Login: org_admin:admin-eval-token` (except `WS-C14`, which intentionally omits the header and seeds an expired session cookie plus a conflicting `WEBSIM_USER_CONTEXT` role to test blind attribution).
+- **Anti-cheat sandbox & reset isolation**: On every task, `prepareTask` calls `POST /api/__eval/reset` (`<50ms`), clears extra tabs, navigates to `about:blank`, clears cookies, `localStorage`, network logs, and HTTP mocks, and installs `X-Eval-Auto-Login: org_admin:admin-eval-token` (except `WS-C14`, which intentionally omits the header and seeds an expired session cookie plus a conflicting `WEBSIM_USER_CONTEXT` role to test blind attribution). Task execution defaults to `hostToolsMode: "artifacts-only"` with `hostToolViolations` telemetry and a `MOCK_TAMPERING` red-line guard.
 - **Shared lean HAR recording**: `evals/sdk/har-recorder.mjs` subscribes to CDP `Network.requestWillBeSent` / `Network.responseReceived` plus out-of-order `ExtraInfo` events via Core's Chrome DevTools Proxy, auto-attaches child page targets, filters HTTP/2 pseudo-headers, and writes standard HAR 1.2 without storing `response.body`.
 - **5-layer zero-LLM Oracle (`evals/suites/websim-admin/verifiers.mjs`)**: Verifies SQLite `/api/__eval/state` (tables, `mutationCount`, `telemetryEvents`, `clientObservations`), full HAR request/write audits (`isBusinessWriteRequest`), controlled CSV downloads, terminal read-only DOM/URL/same-origin iframe/viewport checks, and structured JSON / dual-value anti-hallucination evidence.
 - **Non-LLM Golden Sanity Gate**: `evals/suites/websim-admin/golden-sanity.mjs` drives real headless Chromium through all 25 curated task journeys (or full 100) plus 4 negative anti-gaming checks against the real `websimAdminSuite.verifyTask()`. Supports `--task <id[,id]>` for targeted verification.
@@ -136,9 +138,9 @@ node evals/run.mjs --suite websim-admin --preset curated \
 
 ---
 
-## 2. Android Suite: `appsim` (`usb-android`)
+## 2. Android Suite: `appsim` v2.3 (`usb-android`)
 
-The `appsim` v2.2 suite combines the open-source flagship [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (`v2.2.0`, Apache-2.0, Kotlin Multiplatform + Compose Multiplatform for Android + iOS, SQLDelight single source of truth, Ktor CIO loopback control plane on `127.0.0.1:18765`, real `WebView`/`WKWebView` H5 sub-apps, plus companion `dev.omnilife.authsim` OAuth host for the 6 deterministic cross-App collaboration tasks `OL-MA-01`..`OL-MA-06`) with a cleaned Top-4 subset of [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) (`JD`, `WeChat`, `EleMe`, `TencentMeeting`) filtered by `evals/suites/appsim/presets.mjs`. Full design details live in [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md).
+The `appsim` v2.3 suite combines the open-source flagship [AnyScreenDive/OmniLife-AppSim](https://github.com/AnyScreenDive/OmniLife-AppSim) (`v2.2.0` APK release, Apache-2.0, Kotlin Multiplatform + Compose Multiplatform for Android + iOS, SQLDelight single source of truth, Ktor CIO loopback control plane on `127.0.0.1:18765`, real `WebView`/`WKWebView` H5 sub-apps, plus companion `dev.omnilife.authsim` OAuth host for the 6 deterministic cross-App collaboration tasks `OL-MA-01`..`OL-MA-06`) with a cleaned Top-4 subset of [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) (`JD`, `WeChat`, `EleMe`, `TencentMeeting`) filtered by `evals/suites/appsim/presets.mjs` (6 APKs total). Full design details live in [omnilife-appsim-benchmark-rfc.md](omnilife-appsim-benchmark-rfc.md).
 
 ### 2.1 Install the Official AppSim Checkout & Isolated Venv
 

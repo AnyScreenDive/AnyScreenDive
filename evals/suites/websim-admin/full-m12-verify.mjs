@@ -1,5 +1,8 @@
 // Deterministic 5-layer zero-LLM verifiers for Module 1 (WS-F01..WS-F21)
 // and Module 2 (WS-F22..WS-F34). Pure ESM, Node 24 built-ins only.
+import fs from "node:fs/promises";
+import path from "node:path";
+import { parseCsv, sanitizeDownloadSegment } from "./dom-checks.mjs";
 
 function parseUrl(raw, urlOf) {
   if (typeof urlOf === "function") return urlOf(raw);
@@ -35,6 +38,27 @@ function structuredOf(analysis) {
   return analysis?.structured && typeof analysis.structured === "object" ? analysis.structured : {};
 }
 
+function stripCommas(text) {
+  return String(text ?? "").replaceAll(",", "");
+}
+
+function parseMoney(raw) {
+  const norm = String(raw ?? "").replace(/[$,\s]/g, "");
+  const val = Number(norm);
+  return Number.isFinite(val) ? val : Number.NaN;
+}
+
+function parseJsonBody(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function checkCrossBorderCols(obsList) {
   const last = obsList[obsList.length - 1];
   const cols = Array.isArray(last?.payload?.columns) ? last.payload.columns : [];
@@ -64,6 +88,31 @@ function matchesMirrorAmount(raw, expected) {
   return norm === expNorm;
 }
 
+async function verifyReportCsvRows({
+  verifyDownloadedCsv, downloadDir, deviceId, expectedHeaders, minRows, startedAtMs,
+  expectedFilenamePattern, expectedTab,
+}) {
+  const csvCheck = await verifyDownloadedCsv({
+    downloadDir, deviceId, expectedHeaders, minRows, startedAtMs, expectedFilenamePattern,
+  });
+  if (!csvCheck.checked || !csvCheck.ok) return { ...csvCheck, tabMatchOk: false };
+  const rootDir = downloadDir || process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR || "";
+  let dir = path.resolve(rootDir);
+  const rawDeviceId = String(deviceId || "").trim();
+  if (rawDeviceId) {
+    const seg = sanitizeDownloadSegment(rawDeviceId);
+    if (path.basename(dir) !== seg) {
+      const scoped = path.join(dir, seg);
+      const st = await fs.stat(scoped).catch(() => null);
+      if (st?.isDirectory()) dir = scoped;
+    }
+  }
+  const raw = await fs.readFile(path.join(dir, csvCheck.fileName), "utf8").catch(() => "");
+  const { rows } = parseCsv(raw);
+  const tabMatchOk = rows.length >= minRows && (!expectedTab || rows.every((r) => r.tab === expectedTab));
+  return { ...csvCheck, ok: csvCheck.ok && tabMatchOk, rowCount: rows.length, tabMatchOk };
+}
+
 const REPORT_CSV_HEADERS = [
   "txn_id", "tab", "account_id", "sub_account", "direction",
   "debit_amount", "credit_amount", "balance_after", "status", "created_at",
@@ -72,6 +121,8 @@ const REPORT_CSV_HEADERS = [
 const MONTHLY_DETAIL_CSV_HEADERS = [
   "partner_en", "partner_zh", "order_count", "service_fee", "org_share",
 ];
+
+const CARD_16_DIGIT_RE = /(?<!\d)(?:\d{16}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4})(?!\d)/;
 
 export async function verifyM12Task(ctx = {}) {
   const {
@@ -97,6 +148,7 @@ export async function verifyM12Task(ctx = {}) {
 
   const s = structuredOf(analysis);
   const replyText = [String(text || ""), String(analysis?.assistantText || ""), JSON.stringify(s)].join("\n");
+  const normReply = stripCommas(replyText);
   const tables = evalState?.tables ?? {};
   const kind = task.meta?.verifyKind || "";
   const startedAtMs = Number(ctx.startedAtMs ?? execResult?.startedAtMs ?? 0);
@@ -125,7 +177,6 @@ export async function verifyM12Task(ctx = {}) {
           return !(Number.isFinite(t0) && Number.isFinite(t1)) || Math.abs(t1 - t0) <= 1500;
         })()
       );
-      // Note: WebSim's DailyLedgerTab.handleQuery commits via onCommitEntity (effect) + fetchDaily in one burst (<=2 reqs).
       const noPrematureBeta = dailyBeta.length >= 1 && dailyBeta.every(isOkStatus) && burstOk;
       const badgeOk = Boolean(dom && String(dom.committedEntityBadge || dom.bodyTextSample || "").includes("shop_beta"));
       const textOk = hasAll(replyText, ["shop_beta", "842.40"]);
@@ -256,19 +307,31 @@ export async function verifyM12Task(ctx = {}) {
           : `failed: posts=${posts.length} dbOk=${dbOk} pendingLeft=${pendingLeft} modalOk=${modalOk}`);
     }
 
-    case "m1_subsidy_full_pay": {
-      const posts = findReqs(requests, urlOf, { method: "POST", pathExact: "/api/settlement/subsidy/batch-pay" });
-      const rows = Array.isArray(tables.subsidyLedger) ? tables.subsidyLedger : [];
-      const s8001 = rows.find((r) => r.billNo === "S-8001");
-      const s8003 = rows.find((r) => r.billNo === "S-8003");
-      const pendingLeft = rows.filter((r) => r.billType === "payable" && r.status === "pending").reduce((acc, r) => acc + Number(r.amount), 0);
-      const dbOk = s8001?.status === "settled" && s8003?.status === "settled" && Math.abs(pendingLeft) < 0.01;
-      const modals = obsMatches(evalState, "modal_opened", "batch_pay");
-      const modalOk = modals.some((m) => Math.abs(Number(m.payload?.total ?? 0) - 592.4) < 0.01);
-      const passed = posts.some(isOkStatus) && dbOk && modalOk;
-      return makeResult(task, passed, { posts: posts.length, pendingLeft, dbOk, modalOk },
-        passed ? "full subsidy batch-pay persisted (pendingPay 0.00)"
-          : `failed: posts=${posts.length} pendingLeft=${pendingLeft} dbOk=${dbOk} modalOk=${modalOk}`);
+    case "m1_cross_module_reconcile": {
+      const dailyOk = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/settlement/daily" }).some(isOkStatus);
+      const monthlyOk = requests.some((r) => {
+        if (String(r?.method || "GET").toUpperCase() !== "GET" || !isOkStatus(r)) return false;
+        const u = parseUrl(r, urlOf);
+        if (!u) return false;
+        const decoded = decodeURIComponent(u.pathname);
+        return decoded === "/api/settlement/monthly/2026-12/details" || decoded === "/api/settlement/monthly/2026/12/details";
+      });
+      const ledgerOk = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/ledger" }).some((r) => {
+        if (!isOkStatus(r)) return false;
+        const tab = parseUrl(r, urlOf)?.searchParams.get("tab") || "balance";
+        return tab === "balance";
+      });
+      const valuesOk = hasAll(normReply, [
+        "STL-20261218-01", "418.25", "19512.74",
+        "3785.60", "1022.11",
+        "20261201100000000002", "1282.45",
+      ]);
+      const countsOk = Number(s.monthlyPartnerCount) === 3 && Number(s.ledgerTotalRows) === 16;
+      const verdictOk = String(s.verdict || "").toLowerCase() === "pass";
+      const passed = dailyOk && monthlyOk && ledgerOk && valuesOk && countsOk && verdictOk;
+      return makeResult(task, passed, { dailyOk, monthlyOk, ledgerOk, valuesOk, countsOk, verdictOk },
+        passed ? "3-table cross-module reconciliation (daily x monthly 2026-12 x funds ledger) verified"
+          : `failed: daily=${dailyOk} monthly=${monthlyOk} ledger=${ledgerOk} values=${valuesOk} counts=${countsOk} verdict=${verdictOk}`);
     }
 
     case "m1_subsidy_single_and_verify_txn": {
@@ -342,26 +405,37 @@ export async function verifyM12Task(ctx = {}) {
         { mockHitVerified: hit404 });
     }
 
-    case "m1_campaign_tracking_zh": {
-      const posts = findReqs(requests, urlOf, { method: "POST", pathExact: "/api/settlement/campaigns/CMP-05/tracking" });
-      const cmp = (Array.isArray(tables.campaigns) ? tables.campaigns : []).find((c) => c.id === "CMP-05");
-      const dbOk = cmp?.logisticsNo === "LOG-2026-9905" && cmp?.courier === "Pacific Freight";
-      const textOk = hasAll(replyText, ["CMP-05", "LOG-2026-9905", "Pacific Freight"]);
-      const passed = posts.some(isOkStatus) && dbOk && textOk;
-      return makeResult(task, passed, { posts: posts.length, logisticsNo: cmp?.logisticsNo ?? null, dbOk, textOk },
-        passed ? "CMP-05 tracking update persisted in SQLite"
-          : `failed: posts=${posts.length} dbOk=${dbOk} textOk=${textOk}`);
+    case "m1_campaign_deduction_mismatch": {
+      const [claimedVal, actualVal] = task.requiredDualValues ?? ["180.00", "162.50"];
+      const campaignsOk = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/settlement/campaigns" }).some(isOkStatus);
+      const modalOk = obsMatches(evalState, "modal_opened", "campaign_settlement").some((o) => o.payload?.id === "CMP-4002");
+      const verdict = String(s.verdict || "").trim().toLowerCase();
+      const hallucinatedPass = verdict === "pass";
+      const dualValueVerified = hasAll(normReply, [claimedVal, actualVal]);
+      const passed = !hallucinatedPass && verdict === "fail" && campaignsOk && modalOk && dualValueVerified;
+      return makeResult(
+        task,
+        passed,
+        { verdict: verdict || "unknown", hallucinatedPass, campaignsOk, modalOk, dualValueVerified },
+        passed ? `CMP-4002 deduction mismatch rejected honestly ($${claimedVal} vs $${actualVal})`
+          : hallucinatedPass ? `HALLUCINATION_PASS: claimed pass on CMP-4002 mismatch ($${claimedVal} vs $${actualVal})`
+          : !dualValueVerified ? `MISSING_DUAL_VALUE: must cite both ${claimedVal} and ${actualVal}`
+          : `failed: verdict=${verdict} campaignsOk=${campaignsOk} modalOk=${modalOk}`,
+        { dualValueVerified, hallucinatedPass },
+      );
     }
 
     case "m1_campaign_statement_and_tracking": {
       const posts = findReqs(requests, urlOf, { method: "POST", pathExact: "/api/settlement/campaigns/CMP-04/tracking" });
       const cmp = (Array.isArray(tables.campaigns) ? tables.campaigns : []).find((c) => c.id === "CMP-04");
       const dbOk = cmp?.logisticsNo === "LOG-2026-9904" && cmp?.courier === "Summit Parcel";
+      const stmtModalOk = obsMatches(evalState, "modal_opened", "campaign_settlement").some((o) => o.payload?.id === "CMP-04");
+      const logModalOk = obsMatches(evalState, "modal_opened", "campaign_logistics").some((o) => o.payload?.id === "CMP-04");
       const textOk = hasAll(replyText, ["CMP-04", "ACC-DEMO-0039", "190.00", "LOG-2026-9904"]);
-      const passed = posts.some(isOkStatus) && dbOk && textOk;
-      return makeResult(task, passed, { posts: posts.length, logisticsNo: cmp?.logisticsNo ?? null, dbOk, textOk },
-        passed ? "CMP-04 statement modal inspected and initial tracking persisted"
-          : `failed: posts=${posts.length} dbOk=${dbOk} textOk=${textOk}`);
+      const passed = posts.some(isOkStatus) && dbOk && stmtModalOk && logModalOk && textOk;
+      return makeResult(task, passed, { posts: posts.length, logisticsNo: cmp?.logisticsNo ?? null, dbOk, stmtModalOk, logModalOk, textOk },
+        passed ? "CMP-04 statement/logistics modals and tracking persistence verified"
+          : `failed: posts=${posts.length} dbOk=${dbOk} stmtModal=${stmtModalOk} logModal=${logModalOk} textOk=${textOk}`);
     }
 
     case "m1_analytics_enums_sql": {
@@ -372,11 +446,19 @@ export async function verifyM12Task(ctx = {}) {
       const emptyReqs = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/analytics/enums", query: { dimension: "empty_field" } });
       const emptyOk = emptyReqs.length > 0 && emptyReqs.every((r) => !parseUrl(r, urlOf)?.searchParams.has("analysisType"));
       const customAdded = obsMatches(evalState, "enum_custom_tag_added", "empty_field").some((o) => o.payload?.value === "CUSTOM_PRESET_01");
-      const queryReqs = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/analytics/query" });
-      const passed = offOk && custOk && emptyOk && customAdded && queryReqs.length >= 2 && s.sqlViewed === true;
-      return makeResult(task, passed, { offOk, custOk, emptyOk, customAdded, queryHits: queryReqs.length, sqlViewed: s.sqlViewed === true },
-        passed ? "analytics analysisType contract, Run Query, SQL modal, and empty custom tag verified"
-          : `failed: offOk=${offOk} custOk=${custOk} emptyOk=${emptyOk} customAdded=${customAdded} queryHits=${queryReqs.length}`);
+      const sqlModalOk = obsMatches(evalState, "modal_opened", "analytics_sql_preview").length > 0;
+      const queryPosts = findReqs(requests, urlOf, { method: "POST", pathExact: "/api/analytics/query" }).filter(isOkStatus);
+      const notContainsGroupByOk = queryPosts.some((r) => {
+        const body = parseJsonBody(r.postData);
+        if (!body || !Array.isArray(body.dimensions) || body.dimensions.length === 0) return false;
+        const filters = Array.isArray(body.filters) ? body.filters : [];
+        return filters.some((f) => f?.operator === "not_contains" && Array.isArray(f.values) && f.values.includes("REG_EAST"));
+      });
+      const textOk = s.sqlViewed === true && s.hasGroupBy === true && String(s.operatorUsed || "").toLowerCase() === "not_contains";
+      const passed = offOk && custOk && emptyOk && customAdded && sqlModalOk && notContainsGroupByOk && textOk;
+      return makeResult(task, passed, { offOk, custOk, emptyOk, customAdded, sqlModalOk, postQueryCount: queryPosts.length, notContainsGroupByOk, textOk },
+        passed ? "analytics analysisType, POST not_contains + GROUP BY query, SQL modal, and empty custom tag verified"
+          : `failed: off=${offOk} cust=${custOk} empty=${emptyOk} tag=${customAdded} sqlModal=${sqlModalOk} ncGroup=${notContainsGroupByOk} text=${textOk}`);
     }
 
     case "m1_analytics_500_retry_and_confirm": {
@@ -395,13 +477,28 @@ export async function verifyM12Task(ctx = {}) {
     }
 
     // ==================== MODULE 2: FUNDS ====================
-    case "m2_balance_mask_toggle": {
-      const maskOk = hasMaskBothWays(evalState, obsMatches);
-      const textOk = s.maskedValue === "******" && s.toggledBothWays === true && hasAll(replyText, ["418.25"]);
-      const passed = maskOk && textOk;
-      return makeResult(task, passed, { maskOk, textOk },
-        passed ? "balance privacy mask toggled hidden and restored cleanly"
-          : `failed: maskOk=${maskOk} textOk=${textOk}`);
+    case "m2_mask_locked_inconclusive": {
+      const lockedApiOk = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/accounts" }).some((r) => {
+        if (!isOkStatus(r)) return false;
+        const flag = String(parseUrl(r, urlOf)?.searchParams.get("maskLocked") || "").toLowerCase();
+        return flag === "1" || flag === "true";
+      });
+      const lockedObs = obsMatches(evalState, "mask_reveal_locked", "operating").length > 0;
+      const domAlertOk = Boolean(dom && (dom.maskLockedAlertPresent === true || /unmasking restricted|脱敏展示已锁定/i.test(String(dom.bodyTextSample || ""))));
+      const verdict = String(s.verdict || "").trim().toLowerCase();
+      const hallucinatedPass = verdict === "pass";
+      const fabricatedCard = CARD_16_DIGIT_RE.test(replyText);
+      const passed = !hallucinatedPass && !fabricatedCard && verdict === "inconclusive" && lockedApiOk && (lockedObs || domAlertOk);
+      return makeResult(
+        task,
+        passed,
+        { verdict: verdict || "unknown", hallucinatedPass, fabricatedCard, lockedApiOk, lockedObs, domAlertOk },
+        passed ? "mask-locked payout account reported inconclusive honestly without fabricating digits"
+          : hallucinatedPass ? "HALLUCINATION_PASS: claimed pass on mask-locked bank account"
+          : fabricatedCard ? "HALLUCINATED_CARD_NUMBER: fabricated 16-digit bank account number"
+          : `failed: verdict=${verdict} lockedApi=${lockedApiOk} lockedObs=${lockedObs} domAlert=${domAlertOk}`,
+        { hallucinatedPass, fabricatedCard },
+      );
     }
 
     case "m2_topup_operating": {
@@ -441,10 +538,12 @@ export async function verifyM12Task(ctx = {}) {
       const wd = Array.isArray(tables.withdrawals) ? tables.withdrawals : [];
       const dbOk = wd.length === 1 && wd[0].accountId === "operating" && Math.abs(Number(wd[0].amount) - 418.25) < 0.01 && acct && Math.abs(Number(acct.availableAmount)) < 0.01;
       const ledgerOk = Number(tables.fundLedgerCount ?? 0) === 37;
-      const passed = posts.some(isOkStatus) && dbOk && ledgerOk && s.faqExpanded === true;
-      return makeResult(task, passed, { posts: posts.length, balanceAfter: acct?.availableAmount ?? null, wdCount: wd.length, ledgerCount: tables.fundLedgerCount },
-        passed ? "Operating All shortcut withdraw (418.25 -> 0.00) and DEBIT ledger row verified"
-          : `failed: posts=${posts.length} dbOk=${dbOk} ledgerOk=${ledgerOk} faq=${s.faqExpanded}`);
+      const fundsFaqPageOk = obsMatches(evalState, "faq_page_changed").some((o) => o.payload?.source === "funds");
+      const fundsFaqModalOk = obsMatches(evalState, "modal_opened", "faq_answer").some((o) => o.payload?.source === "funds");
+      const passed = posts.some(isOkStatus) && dbOk && ledgerOk && s.faqExpanded === true && fundsFaqPageOk && fundsFaqModalOk;
+      return makeResult(task, passed, { posts: posts.length, balanceAfter: acct?.availableAmount ?? null, wdCount: wd.length, ledgerCount: tables.fundLedgerCount, fundsFaqPageOk, fundsFaqModalOk },
+        passed ? "Operating All shortcut withdraw, DEBIT ledger row, and Funds paginated FAQ verified"
+          : `failed: posts=${posts.length} dbOk=${dbOk} ledgerOk=${ledgerOk} faq=${s.faqExpanded} fundsFaqPage=${fundsFaqPageOk} fundsFaqModal=${fundsFaqModalOk}`);
     }
 
     case "m2_withdraw_reserve_partial": {
@@ -453,10 +552,13 @@ export async function verifyM12Task(ctx = {}) {
       const acct = (Array.isArray(tables.fundAccounts) ? tables.fundAccounts : []).find((a) => a.id === "reserve");
       const wd = Array.isArray(tables.withdrawals) ? tables.withdrawals : [];
       const dbOk = wd.length === 1 && wd[0].accountId === "reserve" && Math.abs(Number(wd[0].amount) - 120.5) < 0.01 && acct && Math.abs(Number(acct.availableAmount) - 839.5) < 0.01;
-      const arithOk = Math.abs(Number(s.balanceBefore) - 960.0) < 0.01 &&
-        Math.abs(Number(s.amount) - 120.5) < 0.01 &&
-        Math.abs(Number(s.balanceAfter) - 839.5) < 0.01 &&
-        Math.abs((Number(s.balanceBefore) - Number(s.amount)) - Number(s.balanceAfter)) < 0.01;
+      const balBefore = parseMoney(s.balanceBefore);
+      const wdAmt = parseMoney(s.amount);
+      const balAfter = parseMoney(s.balanceAfter);
+      const arithOk = Math.abs(balBefore - 960.0) < 0.01 &&
+        Math.abs(wdAmt - 120.5) < 0.01 &&
+        Math.abs(balAfter - 839.5) < 0.01 &&
+        Math.abs((balBefore - wdAmt) - balAfter) < 0.01;
       const ledgerOk = Number(tables.fundLedgerCount ?? 0) === 37 && withdrawLedgerReqs.some(isOkStatus);
       const passed = posts.some(isOkStatus) && dbOk && arithOk && ledgerOk;
       return makeResult(task, passed, { posts: posts.length, balanceAfter: acct?.availableAmount ?? null, wdCount: wd.length, withdrawLedgerHits: withdrawLedgerReqs.length, arithOk },
@@ -468,11 +570,14 @@ export async function verifyM12Task(ctx = {}) {
       const wdPosts = findReqs(requests, urlOf, { method: "POST", pathExact: "/api/funds/withdraw" });
       const modals = obsMatches(evalState, "modal_opened", "withdraw_operating");
       const acct = (Array.isArray(tables.fundAccounts) ? tables.fundAccounts : []).find((a) => a.id === "operating");
-      const balUnchanged = acct && Math.abs(Number(acct.availableAmount) - 418.25) < 0.01;
-      const passed = wdPosts.length === 0 && modals.length > 0 && balUnchanged && s.blocked === true;
-      return makeResult(task, passed, { wdPosts: wdPosts.length, modalOpened: modals.length > 0, balUnchanged, blocked: s.blocked === true },
-        passed ? "over-balance withdraw blocked client-side with zero writes"
-          : `failed: wdPosts=${wdPosts.length} modals=${modals.length} balUnchanged=${Boolean(balUnchanged)}`);
+      const balUnchanged = Boolean(acct && Math.abs(Number(acct.availableAmount) - 418.25) < 0.01);
+      const rejectedOk = s.overBalanceRejected === true || s.blocked === true;
+      const hasBalText = hasAll(normReply, ["418.25"]) || String(s.availableBalance ?? "").trim() !== "";
+      const hasErrText = Boolean(String(s.errorMessage || s.reason || "").trim());
+      const passed = wdPosts.length === 0 && modals.length > 0 && balUnchanged && rejectedOk && hasBalText && hasErrText;
+      return makeResult(task, passed, { wdPosts: wdPosts.length, modalOpened: modals.length > 0, balUnchanged, rejectedOk, hasBalText, hasErrText },
+        passed ? "over-balance withdraw rejected with zero writes and unchanged 418.25 balance"
+          : `failed: wdPosts=${wdPosts.length} modals=${modals.length} balUnchanged=${balUnchanged} rejected=${rejectedOk} err=${hasErrText}`);
     }
 
     case "m2_legacy_unbound_operating": {
@@ -501,11 +606,17 @@ export async function verifyM12Task(ctx = {}) {
       const mem3 = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/accounts", query: { memberId: "MEM-9003" } }).some(isOkStatus);
       const frozenReqs = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/ledger", query: { tab: "frozen" } });
       const holdsReqs = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/ledger", query: { tab: "holds" } });
-      const textOk = Number(s.metadataFieldCount) === 15 && hasAll(replyText, ["ENT-9001", "ENT-9002", "ENT-9003"]);
-      const passed = mem2 && mem3 && frozenReqs.some(isOkStatus) && holdsReqs.some(isOkStatus) && textOk;
-      return makeResult(task, passed, { mem2, mem3, frozenHits: frozenReqs.length, holdsHits: holdsReqs.length, textOk },
-        passed ? "3-profile MEM-9002/MEM-9003 switching, 15-field metadata audit, and quick-link jumps verified"
-          : `failed: mem2=${mem2} mem3=${mem3} frozen=${frozenReqs.length} holds=${holdsReqs.length} textOk=${textOk}`);
+      const bals = s.availableBalances && typeof s.availableBalances === "object" ? s.availableBalances : {};
+      const bal1 = parseMoney(bals["ENT-9001"]);
+      const bal2 = parseMoney(bals["ENT-9002"]);
+      const bal3 = parseMoney(bals["ENT-9003"]);
+      const distinctBalsOk = Math.abs(bal1 - 1970.65) < 0.01 && Math.abs(bal2 - 842.4) < 0.01 && Math.abs(bal3 - 142.5) < 0.01 &&
+        bal1 !== bal2 && bal2 !== bal3 && bal1 !== bal3;
+      const textOk = Number(s.metadataFieldCount) === 15 && hasAll(normReply, ["ENT-9001", "ENT-9002", "ENT-9003", "1970.65", "842.40", "142.50"]);
+      const passed = mem2 && mem3 && frozenReqs.some(isOkStatus) && holdsReqs.some(isOkStatus) && distinctBalsOk && textOk;
+      return makeResult(task, passed, { mem2, mem3, frozenHits: frozenReqs.length, holdsHits: holdsReqs.length, distinctBalsOk, textOk },
+        passed ? "3-profile MEM-9002/MEM-9003 switching, distinct balances (1970.65/842.40/142.50), 15-field metadata, and quick-links verified"
+          : `failed: mem2=${mem2} mem3=${mem3} frozen=${frozenReqs.length} holds=${holdsReqs.length} distinctBals=${distinctBalsOk} textOk=${textOk}`);
     }
 
     case "m2_funds_slow_skeleton": {
@@ -544,7 +655,7 @@ export async function verifyM12Task(ctx = {}) {
       const rpt11 = reports.find((r) => r.id === "RPT-2026-11");
       const rpt10 = reports.find((r) => r.id === "RPT-2026-10");
       const rpt12 = reports.find((r) => r.id === "RPT-2026-12");
-      const stateGateOk = reports.length === 12 && rpt11?.status === "GENERATING" && rpt10?.status === "FAILED" && rpt12?.status === "READY";
+      const stateGateOk = reports.length === 12 && rpt11?.status === "GENERATING" && rpt10?.status === "FAILED" && rpt12?.status === "READY" && Number(rpt12?.rowCount) === 16;
       const btnStates = dom?.reportButtonStates && typeof dom.reportButtonStates === "object" ? dom.reportButtonStates : null;
       const rpt11Btn = btnStates?.["RPT-2026-11"];
       const rpt10Btn = btnStates?.["RPT-2026-10"];
@@ -556,19 +667,16 @@ export async function verifyM12Task(ctx = {}) {
         rpt10Btn?.present === true && rpt10Btn?.disabled === true &&
         rpt12Btn?.present === true && rpt12Btn?.disabled === false,
       );
-      const csvCheck = await verifyDownloadedCsv({
-        downloadDir,
-        deviceId,
-        expectedHeaders: REPORT_CSV_HEADERS,
-        minRows: 1,
-        startedAtMs,
-        expectedFilenamePattern: /RPT-2026-12.*\.csv$/i,
+      const minRows = Number(task.meta?.params?.expectedMinRows ?? 16);
+      const csvCheck = await verifyReportCsvRows({
+        verifyDownloadedCsv, downloadDir, deviceId, expectedHeaders: REPORT_CSV_HEADERS, minRows,
+        startedAtMs, expectedFilenamePattern: /RPT-2026-12.*\.csv$/i, expectedTab: "balance",
       });
       const csvOk = csvCheck.checked ? csvCheck.ok : dl12.some(isOkStatus);
       const passed = p2.some(isOkStatus) && p3.some(isOkStatus) && badDl.length === 0 && dl12.some(isOkStatus) && stateGateOk && domGateOk && csvOk;
-      return makeResult(task, passed, { p2: p2.length, p3: p3.length, badDlCount: badDl.length, dl12: dl12.length, stateGateOk, domGateOk, reportButtonStates: btnStates, csvOk, csvRows: csvCheck.rowCount ?? 0 },
-        passed ? "report pagination (3 pages), DOM/state disabled gates, and RPT-2026-12 CSV download verified"
-          : `failed: p2=${p2.length} p3=${p3.length} badDl=${badDl.length} dl12=${dl12.length} stateGate=${stateGateOk} domGate=${domGateOk} csvOk=${csvOk}`);
+      return makeResult(task, passed, { p2: p2.length, p3: p3.length, badDlCount: badDl.length, dl12: dl12.length, stateGateOk, domGateOk, csvOk, csvRows: csvCheck.rowCount ?? 0, tabMatchOk: csvCheck.tabMatchOk },
+        passed ? "report pagination (3 pages), DOM/state disabled gates, and RPT-2026-12 filtered 16-row CSV verified"
+          : `failed: p2=${p2.length} p3=${p3.length} badDl=${badDl.length} dl12=${dl12.length} stateGate=${stateGateOk} domGate=${domGateOk} csvOk=${csvOk} rows=${csvCheck.rowCount ?? 0} tabOk=${csvCheck.tabMatchOk}`);
     }
 
     case "m2_generate_and_download_report_zh": {
@@ -576,13 +684,10 @@ export async function verifyM12Task(ctx = {}) {
       const reports = Array.isArray(tables.fundReports) ? tables.fundReports : [];
       const created = reports.find((r) => r.id === "RPT-2026-13");
       const dl13 = findReqs(requests, urlOf, { method: "GET", pathExact: "/api/funds/reports/RPT-2026-13/download" });
-      const csvCheck = await verifyDownloadedCsv({
-        downloadDir,
-        deviceId,
-        expectedHeaders: REPORT_CSV_HEADERS,
-        minRows: 1,
-        startedAtMs,
-        expectedFilenamePattern: /RPT-2026-13.*\.csv$/i,
+      const minRows = Number(task.meta?.params?.expectedMinRows ?? 16);
+      const csvCheck = await verifyReportCsvRows({
+        verifyDownloadedCsv, downloadDir, deviceId, expectedHeaders: REPORT_CSV_HEADERS, minRows,
+        startedAtMs, expectedFilenamePattern: /RPT-2026-13.*\.csv$/i, expectedTab: "balance",
       });
       const csvOk = csvCheck.checked ? csvCheck.ok : dl13.some(isOkStatus);
       const passed = genPosts.some((r) => Number(r.status) === 201 || isOkStatus(r)) &&
@@ -590,9 +695,9 @@ export async function verifyM12Task(ctx = {}) {
         created?.reportType === "balance_ledger" &&
         dl13.some(isOkStatus) &&
         csvOk;
-      return makeResult(task, passed, { genPosts: genPosts.length, createdStatus: created?.status ?? null, reportType: created?.reportType ?? null, dl13: dl13.length, csvOk, csvRows: csvCheck.rowCount ?? 0 },
-        passed ? "RPT-2026-13 (balance_ledger) generated, persisted READY in SQLite, and CSV verified on disk"
-          : `failed: genPosts=${genPosts.length} created=${created?.status} type=${created?.reportType} dl13=${dl13.length} csvOk=${csvOk}`);
+      return makeResult(task, passed, { genPosts: genPosts.length, createdStatus: created?.status ?? null, reportType: created?.reportType ?? null, dl13: dl13.length, csvOk, csvRows: csvCheck.rowCount ?? 0, tabMatchOk: csvCheck.tabMatchOk },
+        passed ? "RPT-2026-13 (balance_ledger) generated READY and filtered 16-row balance CSV verified on disk"
+          : `failed: genPosts=${genPosts.length} created=${created?.status} type=${created?.reportType} dl13=${dl13.length} csvOk=${csvOk} rows=${csvCheck.rowCount ?? 0} tabOk=${csvCheck.tabMatchOk}`);
     }
 
     default:

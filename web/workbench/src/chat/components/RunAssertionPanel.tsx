@@ -4,7 +4,7 @@ import { cx } from "../lib/ui";
 import {
   buildSeekEntries, collectAssertionDisplayRows, computeScaledVideoSec, decideVideoSeekAction,
   findClosestRowKey, findNextSegmentSource, getSourceTimelineSec, putBlobCacheEntry,
-  resolveRunVideoSources, resolveVideoTargetForStage, touchBlobCacheEntry,
+  resolveDisplayVideoDurationSec, resolveRunVideoSources, resolveVideoTargetForStage, touchBlobCacheEntry,
   type RunVideoSource, type SeekTargetEntry,
 } from "../lib/videoSourceResolver";
 import { useHostTransport } from "../transport";
@@ -317,9 +317,9 @@ function useRunVideoPlayer(
       return;
     }
     const wasPlaying = Boolean(el && !el.paused && !el.ended);
-    patch({ currentTimeSec: effSec });
     if (el && el.readyState >= 1 && Number.isFinite(el.duration) && el.duration > 0) {
       const target = computeScaledVideoSec(effSec, getSourceTimelineSec(targetSrc), el.duration);
+      patch({ currentTimeSec: target });
       if (deferOrUpgradeSeek(el, targetSrc, effSec, target, true, wasPlaying)) return;
       pendingSeekRef.current = null;
       if (Math.abs(el.currentTime - target) < 0.05 && el.readyState >= 2) {
@@ -331,6 +331,7 @@ function useRunVideoPlayer(
       patch({ isBuffering: true });
       return seekElement(el, target, true);
     }
+    patch({ currentTimeSec: effSec });
     pendingSeekRef.current = { sourceId: targetSrc.id, sec: effSec, resumePlay: wasPlaying };
     patch({ isBuffering: true });
   }, [card, clearPending, clearPoster, deferOrUpgradeSeek, patch, resolveMediaUrl, seekElement, sources, switchSource]);
@@ -357,7 +358,7 @@ function useRunVideoPlayer(
     const settled = exp === null || Math.abs(el.currentTime - exp) < 0.8 || (!el.seeking && el.readyState >= 2);
     if (settled) expectedTargetRef.current = null;
     patch({
-      currentTimeSec: toTimelineSec(el, src),
+      currentTimeSec: Number.isFinite(el.duration) && el.duration > 0 ? el.currentTime : toTimelineSec(el, src),
       ...(settled ? { isBuffering: false, isSwitchingSource: false } : {}),
       ...(exp === null || Math.abs(el.currentTime - exp) < 0.8 ? { previewFrameUrl: null } : {}),
     });
@@ -367,12 +368,13 @@ function useRunVideoPlayer(
     const el = videoRef.current;
     const src = activeSourceRef.current;
     if (!el || !src || !Number.isFinite(el.duration) || el.duration <= 0 || expectedTargetRef.current || pendingSeekRef.current) return;
-    const t = toTimelineSec(el, src);
-    if (el.paused || nudgingRef.current) return patch({ currentTimeSec: t });
-    const closest = findClosestRowKey(seekEntries, t, undefined, src.id);
+    const curSec = el.currentTime;
+    const timelineSec = toTimelineSec(el, src);
+    if (el.paused || nudgingRef.current) return patch({ currentTimeSec: curSec });
+    const closest = findClosestRowKey(seekEntries, timelineSec, undefined, src.id);
     setVs((cur) => ({
       ...cur,
-      currentTimeSec: t,
+      currentTimeSec: curSec,
       previewFrameUrl: null,
       activeRowKey: closest && closest !== cur.activeRowKey ? closest : cur.activeRowKey,
     }));
@@ -415,7 +417,7 @@ function useRunVideoPlayer(
     const vTarget = ratio * el.duration;
     const tTarget = tl > 0 ? ratio * tl : vTarget;
     clearPoster(el);
-    patch({ previewFrameUrl: null, currentTimeSec: tTarget });
+    patch({ previewFrameUrl: null, currentTimeSec: vTarget });
     if (deferOrUpgradeSeek(el, src, tTarget, vTarget, true, !el.paused && !el.ended)) return;
     pendingSeekRef.current = null;
     expectedTargetRef.current = { sourceId: src.id, videoSec: vTarget };
@@ -487,7 +489,7 @@ function useRunVideoPlayer(
     if (!nudgingRef.current && !initialPosterSeekRef.current) patch({ isBuffering: true });
   }, [patch]);
 
-  const displayDuration = getSourceTimelineSec(activeSource) || vs.durationSec;
+  const displayDuration = resolveDisplayVideoDurationSec(vs.durationSec, getSourceTimelineSec(activeSource));
   return {
     ...vs, videoRef, activeSource, resolvedVideoSrc, videoError, displayDuration,
     progressPct: displayDuration > 0 ? Math.max(0, Math.min(100, (vs.currentTimeSec / displayDuration) * 100)) : 0,
@@ -544,9 +546,9 @@ export function RunAssertionSummary({
   const p = useRunVideoPlayer(card, videoSources, seekEntries, resolveMediaUrl, externalSeek);
   const { activeRowKey, handleSeek, isPlaying, hasInteracted, applyPendingOrInitial, handleEnded, handleRetryVideo } = p;
 
-  const { attentionEntries, passedEntries } = useMemo(
-    () => buildAssertionEntries({ displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, onSeek: handleSeek }),
-    [displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, handleSeek],
+  const { attentionEntries, passedEntries, archivedEntries } = useMemo(
+    () => buildAssertionEntries({ displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, onSeek: handleSeek, card }),
+    [displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, handleSeek, card],
   );
 
   const fallbackStagePoster = useMemo(() => {
@@ -623,7 +625,7 @@ export function RunAssertionSummary({
       <RunAssertionListPanel
         card={card} displayRows={displayRows} assertStages={assertStages} toolNotes={toolNotes}
         targetByStage={targetByStage} counts={counts} abortedBeforeFirst={abortedBeforeFirst}
-        attentionEntries={attentionEntries} passedEntries={passedEntries}
+        attentionEntries={attentionEntries} passedEntries={passedEntries} archivedEntries={archivedEntries}
         activeRowKey={activeRowKey} canSeek={canSeek} onSeek={handleSeek}
       />
     </div>

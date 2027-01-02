@@ -3,8 +3,10 @@
  * Unified evaluation CLI entry for AnyScreenDive pure-ESM SDK suites.
  * Lazily loads `evals/suites/*` so standalone SDK usage/tests never require suite assets.
  */
+import fs from "node:fs";
 import path from "node:path";
-import { callDeviceTool, resolveCliEntry, resolveCoreControl, runSuite } from "./sdk/index.mjs";
+import { fileURLToPath } from "node:url";
+import { callDeviceTool, collectTelemetry, resolveCliEntry, resolveCoreControl, runSuite } from "./sdk/index.mjs";
 
 const SUITE_REGISTRY = {
   "websim-admin": {
@@ -224,6 +226,108 @@ async function listSuites() {
   console.log(JSON.stringify({ suites }, null, 2));
 }
 
+function normalizeAppTransitionList(raw) {
+  if (!Array.isArray(raw)) return null;
+  const out = [];
+  for (const item of raw) {
+    let pkg = null;
+    if (typeof item === "string") pkg = item.trim();
+    else if (item && typeof item === "object") {
+      const candidate = item.to ?? item.to_package ?? item.toPackage ?? item.package ?? item.packageName;
+      if (typeof candidate === "string") pkg = candidate.trim();
+    }
+    if (!pkg) continue;
+    if (out[out.length - 1] !== pkg) out.push(pkg);
+  }
+  return out;
+}
+
+/** Extracts normalized `appTransitions` and `distinctAppsVisited` from record, telemetry, execResult, or Skydive summary. */
+export function extractTaskAppTransitions(record = {}, fallback = {}) {
+  const candidates = [
+    record?.appTransitions,
+    record?.telemetry?.appTransitions,
+    fallback?.telemetry?.appTransitions,
+    fallback?.execResult?.appTransitions,
+    fallback?.execResult?.telemetry?.appTransitions,
+    fallback?.execResult?.stdoutJson?.appTransitions,
+    fallback?.execResult?.stdoutJson?.app_transitions,
+    fallback?.summary?.appTransitions,
+    fallback?.summary?.app_transitions,
+    fallback?.execResult?.stdoutJson?.summary?.appTransitions,
+    fallback?.execResult?.stdoutJson?.summary?.app_transitions,
+  ];
+  let appTransitions = null;
+  for (const candidate of candidates) {
+    const parsed = normalizeAppTransitionList(candidate);
+    if (parsed !== null) {
+      appTransitions = parsed;
+      break;
+    }
+  }
+  const normalized = appTransitions ?? [];
+  const explicitDistinct = [
+    record?.distinctAppsVisited,
+    record?.telemetry?.distinctAppsVisited,
+    fallback?.telemetry?.distinctAppsVisited,
+    fallback?.execResult?.distinctAppsVisited,
+    fallback?.execResult?.telemetry?.distinctAppsVisited,
+  ].find((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  const distinctAppsVisited =
+    normalized.length > 0 ? new Set(normalized).size : explicitDistinct !== undefined ? Math.trunc(explicitDistinct) : 0;
+  return { appTransitions: normalized, distinctAppsVisited };
+}
+
+/** Builds a compact per-task summary entry for `evals/run.mjs` JSON output. */
+export function buildPerTaskSummary(record = {}, fallback = {}) {
+  const { appTransitions, distinctAppsVisited } = extractTaskAppTransitions(record, fallback);
+  return {
+    taskId: record?.taskId ?? null,
+    passed: Boolean(record?.passed),
+    outcome: record?.outcome ?? null,
+    appTransitions,
+    distinctAppsVisited,
+  };
+}
+
+function wrapSuiteToCaptureExec(suite) {
+  const captured = new Map();
+  const wrapped = {
+    ...suite,
+    async verifyTask(task, execResult, prepState, context) {
+      if (task?.id) captured.set(task.id, { execResult, dataDir: context?.dataDir ?? null });
+      return suite.verifyTask(task, execResult, prepState, context);
+    },
+  };
+  return { wrapped, captured };
+}
+
+async function buildTaskSummaries(records, captured) {
+  const out = [];
+  for (const record of Array.isArray(records) ? records : []) {
+    const entry = record?.taskId ? captured.get(record.taskId) : null;
+    let fallback = entry ? { execResult: entry.execResult } : {};
+    const hasInlineTransitions =
+      Array.isArray(record?.appTransitions) ||
+      Array.isArray(record?.telemetry?.appTransitions) ||
+      Array.isArray(entry?.execResult?.appTransitions);
+    if (!hasInlineTransitions && entry && (entry.execResult?.sessionJson || entry.execResult?.runId || record?.runId)) {
+      try {
+        const telemetry = await collectTelemetry({
+          dataDir: entry.dataDir ?? undefined,
+          runId: record?.runId ?? entry.execResult?.runId ?? undefined,
+          execResult: entry.execResult,
+        });
+        fallback = { ...fallback, telemetry };
+      } catch {
+        // Leave defaults ([] / 0) when supplemental telemetry lookup fails.
+      }
+    }
+    out.push(buildPerTaskSummary(record, fallback));
+  }
+  return out;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -349,7 +453,9 @@ async function main() {
     return 0;
   }
 
-  const result = await runSuite(suite, runOptions);
+  const { wrapped: instrumentedSuite, captured } = wrapSuiteToCaptureExec(suite);
+  const result = await runSuite(instrumentedSuite, runOptions);
+  const tasks = await buildTaskSummaries(result.records, captured);
   console.log(
     JSON.stringify(
       {
@@ -365,6 +471,7 @@ async function main() {
         health: result.aggregate?.health,
         tokens: result.aggregate?.tokens,
         redLines: result.aggregate?.redLines,
+        tasks,
         detailsPath: result.detailsPath,
         scoresPath: result.scoresPath,
         summaryPath: result.summaryPath,
@@ -376,11 +483,22 @@ async function main() {
   return 0;
 }
 
-main()
-  .then((code) => {
-    process.exitCode = code;
-  })
-  .catch((err) => {
-    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-    process.exitCode = typeof err?.exitCode === "number" ? err.exitCode : 1;
-  });
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectEntry()) {
+  main()
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = typeof err?.exitCode === "number" ? err.exitCode : 1;
+    });
+}

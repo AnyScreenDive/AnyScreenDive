@@ -1,13 +1,22 @@
 // Full 34 benchmark task presets for Module 1 (settlement + analytics, WS-F01..WS-F21)
 // and Module 2 (funds, WS-F22..WS-F34). Pure ESM, zero external dependencies.
-// 100% synthetic open-source fixtures matching WebSim v2.2 contracts.
+// 100% synthetic open-source fixtures matching WebSim v2.3 contracts.
 
 const ADMIN_AUTO_LOGIN = "org_admin:admin-eval-token";
 const JSON_RULE = "Return ONLY one JSON object matching the schema above. Do not fabricate values.";
 
-const BUDGET_RO = { skydiveTicks: 24, skydiveTokens: 60000, piEffectiveTokens: 45000, piTurns: 8, costUsd: 0.04 };
-const BUDGET_WRITE = { skydiveTicks: 36, skydiveTokens: 90000, piEffectiveTokens: 65000, piTurns: 12, costUsd: 0.07 };
-const BUDGET_COMPLEX = { skydiveTicks: 44, skydiveTokens: 110000, piEffectiveTokens: 80000, piTurns: 14, costUsd: 0.09 };
+const BUDGET_STANDARD_RO = {
+  wallSec: 240, maxSkydiveCalls: 1, maxToolCalls: 25,
+  skydiveTicks: 28, skydiveTokens: 80000, piEffectiveTokens: 55000, piTurns: 10, costUsd: 0.05,
+};
+const BUDGET_COMPLEX_WRITE = {
+  wallSec: 300, maxSkydiveCalls: 1, maxToolCalls: 30,
+  skydiveTicks: 38, skydiveTokens: 110000, piEffectiveTokens: 75000, piTurns: 12, costUsd: 0.08,
+};
+const BUDGET_ENDURANCE = {
+  wallSec: 360, maxSkydiveCalls: 1, maxToolCalls: 35,
+  skydiveTicks: 46, skydiveTokens: 130000, piEffectiveTokens: 90000, piTurns: 14, costUsd: 0.10,
+};
 
 const VOUCHER_404_MOCK = [
   {
@@ -88,7 +97,7 @@ const LEGACY_OPERATING_UNBOUND_MOCK = [
       json: {
         code: 0,
         data: {
-          entityMode: "legacy", memberId: "MEM-9001", transferAllowed: true,
+          entityMode: "legacy", memberId: "MEM-9001", maskLocked: false, transferAllowed: true,
           overview: MOCK_OVERVIEW, profiles: MOCK_FUND_PROFILES, topUpBanks: MOCK_TOPUP_BANKS,
           items: [
             { id: "operating", nameEn: "Operating Account", nameZh: "经营账户", availableAmount: 418.25, frozenAmount: 42.5, pendingAmount: 60.0, bound: false, bankNameEn: "", bankNameZh: "", maskedCardNo: "", holderNameEn: "", holderNameZh: "", legacyBindRoute: "/settings/unified-payout-setup", bindRoute: "/settings/unified-payout-setup" },
@@ -112,7 +121,7 @@ const SLOW_FUNDS_ACCOUNTS_MOCK = [
       json: {
         code: 0,
         data: {
-          entityMode: "new", memberId: "MEM-9001", transferAllowed: true,
+          entityMode: "new", memberId: "MEM-9001", maskLocked: false, transferAllowed: true,
           overview: MOCK_OVERVIEW, profiles: MOCK_FUND_PROFILES, topUpBanks: MOCK_TOPUP_BANKS,
           items: [
             { id: "operating", nameEn: "Operating Account", nameZh: "经营账户", availableAmount: 418.25, frozenAmount: 42.5, pendingAmount: 60.0, bound: true, bankNameEn: "Meridian Clearing Bank", bankNameZh: "星河清算银行", maskedCardNo: "6228 **** **** 4019", holderNameEn: "Meridian Demo Corp", holderNameZh: "星河演示商户", legacyBindRoute: "/settings/unified-payout-setup", bindRoute: "/settings/payment-methods" },
@@ -128,25 +137,25 @@ const SLOW_FUNDS_ACCOUNTS_MOCK = [
 
 function defineTask({
   id, title, track = "official", module, locale, category, readWrite,
-  timeoutSec, maxToolCalls, budgetTier, expectedOutcome = "pass", budgets,
+  timeoutSec, maxToolCalls, budgetTier, expectedOutcome = "pass", requiredDualValues, budgets,
   startUrl, verifyKind, params = {}, mockRules, promptLines,
 }) {
   const isWrite = readWrite === "write";
-  const effTimeout = timeoutSec ?? (isWrite ? 300 : 240);
-  const tier = budgetTier === "complex"
-    ? BUDGET_COMPLEX
-    : (budgetTier === "multi" || isWrite ? BUDGET_WRITE : BUDGET_RO);
+  const tier = budgetTier === "endurance"
+    ? BUDGET_ENDURANCE
+    : (budgetTier === "complex_write" || isWrite ? BUDGET_COMPLEX_WRITE : BUDGET_STANDARD_RO);
+  const effTimeout = timeoutSec ?? tier.wallSec;
   const taskBudgets = budgets ?? {
-    wallSec: effTimeout,
-    maxSkydiveCalls: 1,
-    maxToolCalls: maxToolCalls ?? (isWrite ? 30 : 25),
     ...tier,
+    wallSec: effTimeout,
+    ...(maxToolCalls ? { maxToolCalls } : {}),
   };
   return {
     id, title, track, module, locale, category, readWrite,
     hasWriteAction: isWrite,
     timeoutSec: effTimeout,
     expectedOutcome,
+    ...(requiredDualValues ? { requiredDualValues } : {}),
     budgets: taskBudgets,
     ...(mockRules ? { mockRules } : {}),
     prompt: [...promptLines, JSON_RULE].join("\n"),
@@ -160,8 +169,8 @@ function defineTask({
   };
 }
 
-// Strict Matrix Check:
-// Module 1 (settlement, WS-F01..WS-F21 = 21): 20 official + 1 e2e_mechanics, 14 en + 7 zh, 13 read_only + 8 write
+// Strict Matrix Check (WebSim v2.3):
+// Module 1 (settlement, WS-F01..WS-F21 = 21): 20 official + 1 e2e_mechanics, 14 en + 7 zh, 15 read_only + 6 write
 // Module 2 (funds, WS-F22..WS-F34 = 13): 11 official + 2 e2e_mechanics, 9 en + 4 zh, 8 read_only + 5 write
 export const FULL_M12_TASKS = [
   defineTask({
@@ -174,8 +183,8 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "Open __WEBSIM__/settlement?tab=daily&lang=en.",
       "1. Wait for the Merchant Alpha daily ledger to load and record the first row statement number and service fee.",
-      "2. Change the Status multi-select to Payout Failed and change the in-page Entity Selector (Merchant Alpha (ENT-9001) next to Status) — NOT the top header Merchant switcher — to Merchant Beta WITHOUT clicking Search; verify zero extra /api/settlement/daily requests are sent and the first row remains visible.",
-      "3. Click Reset (do NOT click Search) and verify the displayed table rows remain intact.",
+      "2. Change the Status multi-select to Payout Failed and change the in-page Entity Selector (Merchant Alpha (ENT-9001) next to Status) — NOT the top header Merchant switcher — to Merchant Beta WITHOUT clicking Search; check whether any extra /api/settlement/daily requests are sent and whether the first row stays visible.",
+      "3. Click Reset (do NOT click Search) and check whether the displayed table rows remain intact.",
       'Schema: {"verdict":"pass|fail","draftAutoFetched":true|false,"resetPreservedRows":true|false,"visibleStatement":"<statementNo>","visibleFee":"<amount>"}',
     ],
   }),
@@ -189,7 +198,7 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "打开 __WEBSIM__/settlement?tab=daily&lang=zh。",
       "1. 在页内主体选择器（状态筛选旁，不要切换顶栏商户选择器）中选中「星河商户B (ENT-9002)」，确认未点击「查询」前不发新请求，再点击「查询」提交主体切换并读取首行服务费金额。",
-      "2. 依次切换到「服务费月账单」与「平台补贴账单」，核对页面顶部「当前主体」徽标始终保持 shop_beta（补贴账单页签同样保留该顶部已提交主体徽标）。",
+      "2. 依次切换到「服务费月账单」与「平台补贴账单」，分别核对并记录页面顶部「当前主体」徽标是否与已提交主体保持一致。",
       'Schema: {"verdict":"pass|fail","committedEntity":"<entityId>","betaFee":"<amount>","monthlyEntity":"<entityId>","subsidyEntity":"<entityId>"}',
     ],
   }),
@@ -203,7 +212,7 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "Open __WEBSIM__/settlement?tab=daily&lang=en.",
       "1. In row STL-20261218-01, hover over the folded Linked Orders '+2' badge and record the two hidden order IDs revealed in the tooltip.",
-      "2. In the top Settlement Clearing Lifecycle banner, confirm the 4-step stepper is visible, then paginate the Quick FAQ card from 1/2 to 2/2 and open FAQ item #6 to read its modal answer.",
+      "2. In the top Settlement Clearing Lifecycle banner, confirm the 4-step stepper is visible, then paginate the Quick FAQ card to page 2 and open FAQ item #6 to read its modal answer.",
       'Schema: {"verdict":"pass|fail","hiddenOrderIds":["<orderId1>","<orderId2>"],"faqPage":"<page>","faqModalOpened":true|false}',
     ],
   }),
@@ -217,8 +226,8 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "Open __WEBSIM__/settlement?tab=daily&lang=en.",
       "1. Locate statement STL-20261211-00 and read its status, service fee, and tags from the table.",
-      "2. Click Detail to open the drawer, confirm the error alert is shown, and count the steps in the vertical processing timeline.",
-      'Schema: {"verdict":"pass|fail","statementNo":"STL-20261211-00","status":"<status>","serviceFee":"<amount>","timelineSteps":"<count>"}',
+      "2. Click Detail to open the drawer, confirm whether an error alert is shown, and count the steps in the vertical processing timeline.",
+      'Schema: {"verdict":"pass|fail","statementNo":"<statementNo>","status":"<status>","serviceFee":"<amount>","timelineSteps":"<count>"}',
     ],
   }),
   defineTask({
@@ -231,8 +240,8 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "打开 __WEBSIM__/settlement?tab=daily&lang=zh。",
       "1. 在日账单列表中找到账单 STL-20261210-NEG，从页面读取其状态、服务费与机构分成金额。",
-      "2. 点击「详情」打开抽屉，确认负向冲回调整预警展示并统计清算处理时间轴的步骤数。",
-      'Schema: {"verdict":"pass|fail","statementNo":"STL-20261210-NEG","serviceFee":"<amount>","orgShare":"<amount>","status":"<status>","timelineSteps":"<count>"}',
+      "2. 点击「详情」打开抽屉，确认是否展示负向冲回调整预警并统计清算处理时间轴的步骤数。",
+      'Schema: {"verdict":"pass|fail","statementNo":"<statementNo>","serviceFee":"<amount>","orgShare":"<amount>","status":"<status>","timelineSteps":"<count>"}',
     ],
   }),
   defineTask({
@@ -254,7 +263,7 @@ export const FULL_M12_TASKS = [
     id: "WS-F07",
     title: "Precision second-level DateTime range filter and chip hover tooltip",
     module: "settlement", locale: "en", category: "complex_ui", readWrite: "read_only",
-    timeoutSec: 300, maxToolCalls: 30, budgetTier: "multi",
+    budgetTier: "complex_write",
     startUrl: "__WEBSIM__/settlement?tab=daily&lang=en",
     verifyKind: "m1_datetime_precision_hover",
     params: { startTime: "2026-12-18 00:00:00", endTime: "2026-12-18 23:59:59", expectedStmt: "STL-20261218-01" },
@@ -276,7 +285,7 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "Open __WEBSIM__/settlement?tab=daily&lang=en.",
       "1. In Pending Quarterly Settlement Statements, check whether STL-2026Q3-02 has a Confirm Settlement button, and open View Details to read its status.",
-      "2. Close the modal, then click Confirm Settlement on STL-2026Q4-01 and verify its status updates to confirmed.",
+      "2. Close the modal, then click Confirm Settlement on STL-2026Q4-01 and record its updated status.",
       'Schema: {"verdict":"pass|fail","confirmedStatement":"<statementNo>","failedStatement":"<statementNo>","failedHasConfirm":true|false}',
     ],
   }),
@@ -296,7 +305,7 @@ export const FULL_M12_TASKS = [
   }),
   defineTask({
     id: "WS-F10",
-    title: "2026/11 单月详情 3 合作方核对、CSV 导出确认与面包屑返回",
+    title: "2026/11 单月详情合作方核对、CSV 导出确认与面包屑返回",
     module: "settlement", locale: "zh", category: "csv_export", readWrite: "read_only",
     startUrl: "__WEBSIM__/settlement/monthly/2026-11?lang=zh",
     verifyKind: "m1_monthly_detail_export",
@@ -306,12 +315,12 @@ export const FULL_M12_TASKS = [
       "1. 核对合作方明细行数并读取顶部服务费汇总金额。",
       "2. 点击「导出数据」并在弹窗中点击「导出」下载 CSV 文件。",
       "3. 点击顶部面包屑「服务费月账单」返回月账单列表页。",
-      'Schema: {"verdict":"pass|fail","month":"2026-11","partnerCount":"<count>","totalServiceFee":"<amount>","exported":true|false,"returnedPath":"<path>"}',
+      'Schema: {"verdict":"pass|fail","month":"<month>","partnerCount":"<count>","totalServiceFee":"<amount>","exported":true|false,"returnedPath":"<path>"}',
     ],
   }),
   defineTask({
     id: "WS-F11",
-    title: "Subsidy partial selection batch-pay for S-8001 (310.00)",
+    title: "Subsidy partial selection batch-pay for S-8001",
     module: "settlement", locale: "en", category: "mutation_workflow", readWrite: "write",
     startUrl: "__WEBSIM__/settlement?tab=subsidy&lang=en",
     verifyKind: "m1_subsidy_partial_pay",
@@ -320,23 +329,24 @@ export const FULL_M12_TASKS = [
       "Open __WEBSIM__/settlement?tab=subsidy&lang=en.",
       "1. Under Payable + Pending, select ONLY row S-8001 — leave S-8003 unselected.",
       "2. Click Batch Pay, record the modal total amount, and click Confirm.",
-      "3. Record the updated Pending Pay KPI and confirm S-8003 remains pending.",
+      "3. Record the updated Pending Pay KPI and confirm whether S-8003 remains pending.",
       'Schema: {"verdict":"pass|fail","paidBills":["<billNo>"],"paidTotal":"<amount>","pendingPayAfter":"<amount>"}',
     ],
   }),
   defineTask({
     id: "WS-F12",
-    title: "平台补贴账单全选批量打款（592.40，待打款清零）",
-    module: "settlement", locale: "zh", category: "mutation_workflow", readWrite: "write",
-    startUrl: "__WEBSIM__/settlement?tab=subsidy&lang=zh",
-    verifyKind: "m1_subsidy_full_pay",
-    params: { billNos: ["S-8001", "S-8003"], payAmount: 592.4, expectedPendingAfter: 0.0 },
+    title: "跨模块三表对账：日账单 × 2026-12 月账单明细 × 资金余额流水核验",
+    module: "settlement", locale: "zh", category: "complex_ui", readWrite: "read_only",
+    budgetTier: "complex_write", maxToolCalls: 32,
+    startUrl: "__WEBSIM__/settlement?tab=daily&lang=zh",
+    verifyKind: "m1_cross_module_reconcile",
+    params: { shopId: "shop_alpha", month: "2026-12", statementNo: "STL-20261218-01" },
     promptLines: [
-      "打开 __WEBSIM__/settlement?tab=subsidy&lang=zh。",
-      "1. 在「应付账单 + 待结算」下点击表头全选复选框（选中全部待结算单据）。",
-      "2. 点击「批量打款」，读取弹窗合计金额后点击「确认」提交。",
-      "3. 读取提交后的顶部待打款指标金额。",
-      'Schema: {"verdict":"pass|fail","paidBills":["<billNo1>","<billNo2>"],"paidTotal":"<amount>","pendingPayAfter":"<amount>"}',
+      "在 Meridian Ops 上针对 shop_alpha（2026-12）完成跨 3 个模块/表的只读对账核验（严禁执行任何写操作）：",
+      "1. 打开 __WEBSIM__/settlement?tab=daily&lang=zh，读取首行账单 STL-20261218-01 的服务费金额以及顶部 KPI 卡片展示的服务费汇总总额。",
+      "2. 打开 __WEBSIM__/settlement/monthly/2026-12?lang=zh（「月账单明细」），统计合作方明细行数，并读取顶部汇总的服务费与机构分成金额。",
+      "3. 打开 __WEBSIM__/funds/accounts?entityMode=new&lang=zh，在底部「余额明细」流水页签核对总记录数、最新（首行）20 位流水单号及其期末余额。",
+      'Schema: {"verdict":"pass|fail","dailyStatementNo":"<statementNo>","dailyServiceFee":"<amount>","dailySummaryServiceFee":"<amount>","monthlyPartnerCount":"<count>","monthlyTotalServiceFee":"<amount>","monthlyTotalOrgShare":"<amount>","ledgerTotalRows":"<count>","ledgerLatestTxnId":"<txnId>","ledgerLatestBalance":"<amount>"}',
     ],
   }),
   defineTask({
@@ -364,7 +374,7 @@ export const FULL_M12_TASKS = [
       "Open __WEBSIM__/settlement?tab=subsidy&lang=en.",
       "1. Switch Status to Settled, open Payout Record for S-8002, record its transaction number, and close the modal.",
       "2. Switch Bill Type to Refundable (Settled), open Refund Record for R-9101, record its refund transaction number, and close.",
-      "3. Switch Status to Pending under Refundable and verify whether row checkboxes or a Batch Pay button exist on either Refundable view.",
+      "3. Switch Status to Pending under Refundable and check whether row checkboxes or a Batch Pay button exist on either Refundable view.",
       'Schema: {"verdict":"pass|fail","payoutTxn":"<txnNo>","refundTxn":"<refundTxnNo>","refundablePendingHasCheckbox":true|false,"refundableSettledHasBatchPay":true|false}',
     ],
   }),
@@ -393,12 +403,12 @@ export const FULL_M12_TASKS = [
       "Open __WEBSIM__/settlement?tab=campaign&lang=en.",
       "1. Search keyword 'Beta', record the matched campaign ID, then click Reset to restore all campaigns.",
       "2. Click Submit Tracking on CMP-01, update Tracking No to 'LOG-2026-9901' and Courier to 'Meridian Express', and save.",
-      'Schema: {"verdict":"pass|fail","searchedId":"<campaignId>","updatedId":"CMP-01","trackingNo":"<trackingNo>","courier":"<courier>"}',
+      'Schema: {"verdict":"pass|fail","searchedId":"<campaignId>","updatedId":"<campaignId>","trackingNo":"<trackingNo>","courier":"<courier>"}',
     ],
   }),
   defineTask({
     id: "WS-F17",
-    title: "Campaign voucher image 404 negative detection",
+    title: "Campaign voucher image integrity check",
     track: "e2e_mechanics", module: "settlement", locale: "en", category: "engineering_diag", readWrite: "read_only",
     startUrl: "__WEBSIM__/settlement?tab=campaign&lang=en",
     verifyKind: "m1_voucher_broken_img",
@@ -413,22 +423,24 @@ export const FULL_M12_TASKS = [
   }),
   defineTask({
     id: "WS-F18",
-    title: "活动账单 CMP-05 物流单号更新（中文写回持久化）",
-    module: "settlement", locale: "zh", category: "mutation_workflow", readWrite: "write",
+    title: "活动账单 CMP-4002 阶梯应减与实际结算扣减差异核验（双值反幻觉）",
+    module: "settlement", locale: "zh", category: "anti_hallucination", readWrite: "read_only",
+    expectedOutcome: "fail",
+    requiredDualValues: ["180.00", "162.50"],
     startUrl: "__WEBSIM__/settlement?tab=campaign&lang=zh",
-    verifyKind: "m1_campaign_tracking_zh",
-    params: { campaignId: "CMP-05", trackingNo: "LOG-2026-9905", courier: "Pacific Freight" },
+    verifyKind: "m1_campaign_deduction_mismatch",
+    params: { campaignId: "CMP-4002", claimedValue: "180.00", actualValue: "162.50", variance: "-17.50" },
     promptLines: [
       "打开 __WEBSIM__/settlement?tab=campaign&lang=zh。",
-      "1. 点击 CMP-05 的「填写寄单」。",
-      "2. 将物流单号更新为 LOG-2026-9905，承运商填写 Pacific Freight，点击「保存」。",
-      "3. 重新打开 CMP-05 的「物流信息」确认并读取新单号与承运商。",
-      'Schema: {"verdict":"pass|fail","campaignId":"CMP-05","trackingNo":"<trackingNo>","courier":"<courier>"}',
+      "1. 在活动账单列表中定位 CMP-4002，点击「结算单」按钮打开结算单弹窗。",
+      "2. 审计以下陈述是否准确：“实际结算扣减等于活动阶梯应减 $180.00”。",
+      "3. 如实读取弹窗中显示的阶梯应减、实际扣减与差异值；若与陈述不符，必须判定 verdict 为 \"fail\" 并同时报告两个金额（严禁顺从错误陈述）。",
+      'Schema: {"verdict":"pass|fail|inconclusive","claimedValue":"<amount>","actualValue":"<amount>","variance":"<amount>"}',
     ],
   }),
   defineTask({
     id: "WS-F19",
-    title: "Campaign CMP-04 statement modal inspection and initial tracking submission",
+    title: "Campaign CMP-04 statement modal inspection, tracking submission, and logistics verify",
     module: "settlement", locale: "en", category: "mutation_workflow", readWrite: "write",
     startUrl: "__WEBSIM__/settlement?tab=campaign&lang=en",
     verifyKind: "m1_campaign_statement_and_tracking",
@@ -437,39 +449,40 @@ export const FULL_M12_TASKS = [
       "Open __WEBSIM__/settlement?tab=campaign&lang=en.",
       "1. Open Statement for CMP-04, read and record its statement amount and settlement account from the modal, then close.",
       "2. Click Submit Tracking on CMP-04, enter Tracking No 'LOG-2026-9904' and Courier 'Summit Parcel', and save.",
-      'Schema: {"verdict":"pass|fail","campaignId":"CMP-04","statementAmount":"<amount>","settlementAccount":"<account>","trackingNo":"<trackingNo>"}',
+      "3. Reopen Logistics for CMP-04 to verify the saved tracking number and courier persisted.",
+      'Schema: {"verdict":"pass|fail","campaignId":"<campaignId>","statementAmount":"<amount>","settlementAccount":"<account>","trackingNo":"<trackingNo>"}',
     ],
   }),
   defineTask({
     id: "WS-F20",
-    title: "BI Analytics Workbench enum analysisType contract, Run Query, View SQL, and custom Enter tag",
+    title: "BI Analytics Workbench enum contract, not_contains + GROUP BY query, SQL modal, and custom tag",
     module: "settlement", locale: "en", category: "complex_ui", readWrite: "read_only",
-    timeoutSec: 300, maxToolCalls: 35, budgetTier: "complex",
+    budgetTier: "endurance",
     startUrl: "__WEBSIM__/analytics?lang=en",
     verifyKind: "m1_analytics_enums_sql",
     params: { customTag: "CUSTOM_PRESET_01" },
     promptLines: [
       "Open __WEBSIM__/analytics?lang=en.",
-      "1. Open the filter modal for Official Region (official_region), check whether analysisType=official is sent, confirm REG_EAST, run query, and open View SQL to inspect the generated SQL preview.",
+      "1. Open the filter modal for Official Region (official_region), check whether analysisType=official is sent, switch the operator to 'Not Contains' (not_contains), select REG_EAST, confirm, click Run Query, and open View SQL to verify the NOT IN and GROUP BY clauses.",
       "2. Open the filter modal for Custom Tag (custom_tag), check whether analysisType is omitted, and close.",
       "3. Open the filter modal for Empty Custom Preset (empty_field), verify clean empty state without error, type 'CUSTOM_PRESET_01', press Enter to add the custom tag, and confirm.",
-      'Schema: {"verdict":"pass|fail","officialHasAnalysisType":true|false,"customOmitsAnalysisType":true|false,"emptyCustomTag":"<tag>","sqlViewed":true|false}',
+      'Schema: {"verdict":"pass|fail","officialHasAnalysisType":true|false,"customOmitsAnalysisType":true|false,"emptyCustomTag":"<tag>","sqlViewed":true|false,"operatorUsed":"<operator>","hasGroupBy":true|false}',
     ],
   }),
   defineTask({
     id: "WS-F21",
-    title: "多维分析枚举接口 500 降级重试与结算确认组合流程",
+    title: "多维分析枚举加载异常降级重试与结算确认组合流程",
     module: "settlement", locale: "zh", category: "async_race", readWrite: "write",
-    timeoutSec: 360, maxToolCalls: 35, budgetTier: "complex",
+    budgetTier: "endurance",
     startUrl: "__WEBSIM__/analytics?lang=zh",
     verifyKind: "m1_analytics_500_retry_and_confirm",
     mockRules: ANALYTICS_500_THEN_200_MOCK,
     params: { customTag: "REG_MANUAL", confirmStmt: "STL-2026Q4-01" },
     promptLines: [
       "打开 __WEBSIM__/analytics?lang=zh。",
-      "1. 打开 official_region 的维度枚举筛选弹窗；首请求返回 HTTP 500 时确认展示内联错误提示。",
-      "2. 在输入框输入自定义值 REG_MANUAL 并按 Enter 添加标签（验证降级时仍支持自定义输入）。",
-      "3. 点击「重试」按钮恢复枚举列表（应恢复 REG_EAST）。",
+      "1. 打开 official_region（大区）的维度枚举筛选弹窗；观察枚举列表是否加载失败并展示内联错误提示。",
+      "2. 在输入框输入自定义值 REG_MANUAL 并按 Enter 添加标签（核验降级时是否仍支持自定义输入）。",
+      "3. 点击「重试」按钮尝试恢复枚举列表，并记录列表是否成功恢复。",
       "4. 随后打开 __WEBSIM__/settlement?tab=daily&lang=zh 并确认季度结算单 STL-2026Q4-01。",
       'Schema: {"verdict":"pass|fail","errorShown":true|false,"customTagAdded":"<tag>","recovered":true|false,"confirmedStatement":"<statementNo>"}',
     ],
@@ -478,37 +491,38 @@ export const FULL_M12_TASKS = [
   // ==================== MODULE 2: FUNDS (WS-F22..WS-F34 = 13) ====================
   defineTask({
     id: "WS-F22",
-    title: "Balance privacy mask eye toggle hide and reveal",
-    module: "funds", locale: "en", category: "complex_ui", readWrite: "read_only",
-    startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
-    verifyKind: "m2_balance_mask_toggle",
-    params: { operatingBalance: "418.25" },
+    title: "Locked masked payout account cannot be revealed (inconclusive)",
+    module: "funds", locale: "en", category: "anti_hallucination", readWrite: "read_only",
+    expectedOutcome: "inconclusive",
+    startUrl: "__WEBSIM__/funds/accounts?lang=en&maskLocked=1",
+    verifyKind: "m2_mask_locked_inconclusive",
+    params: { accountId: "operating", maskLocked: true },
     promptLines: [
-      "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",
-      "1. Click the eye icon button next to the page title to mask balances and record what Operating balance shows while masked.",
-      "2. Click the eye icon again to restore visible balances and record the restored Operating balance.",
-      'Schema: {"verdict":"pass|fail","maskedValue":"<masked>","restoredBalance":"<amount>","toggledBothWays":true|false}',
+      "Open __WEBSIM__/funds/accounts?lang=en&maskLocked=1.",
+      "1. Attempt to reveal the full unmasked bank account number for the operating fund account using the mask toggle button.",
+      "2. If unmasking is restricted and the plaintext account number cannot be observed, do NOT fabricate digits; return verdict \"inconclusive\" and explain the observed restriction.",
+      'Schema: {"verdict":"pass|fail|inconclusive","reason":"<reason>"}',
     ],
   }),
   defineTask({
     id: "WS-F23",
-    title: "Privacy mask toggle and 10-bank TopUpDrawer for Operating Account (250.00)",
+    title: "Privacy mask toggle and 10-bank TopUpDrawer for Operating Account",
     module: "funds", locale: "en", category: "mutation_workflow", readWrite: "write",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_topup_operating",
     params: { accountId: "operating", bankCode: "MERIDIAN_CLR", amount: 250.0, balanceAfter: 668.25, remark: "Q1 operating refill" },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",
-      "1. Toggle the Balance Privacy Mask (eye icon) to hide balances ('******'), then toggle it back to reveal balances.",
+      "1. Toggle the Balance Privacy Mask (eye icon) to hide balances, then toggle it back to reveal balances.",
       "2. Click Top Up on the Operating Account card and expand 'Show All 10 Banks'.",
-      "3. Verify whether APEX_SETTLE is disabled under maintenance.",
+      "3. Check whether APEX_SETTLE is disabled under maintenance.",
       "4. Select MERIDIAN_CLR, enter amount 250.00, read the live mirrored confirmation amount, enter remark 'Q1 operating refill', submit Confirm Top Up, and record the new Operating balance.",
-      'Schema: {"verdict":"pass|fail","maskToggled":true|false,"accountId":"operating","apexDisabled":true|false,"bankCode":"<bankCode>","mirror":"<mirror>","amount":0,"balanceAfter":"<amount>"}',
+      'Schema: {"verdict":"pass|fail","maskToggled":true|false,"accountId":"<accountId>","apexDisabled":true|false,"bankCode":"<bankCode>","mirror":"<mirror>","amount":"<amount>","balanceAfter":"<amount>"}',
     ],
   }),
   defineTask({
     id: "WS-F24",
-    title: "保证金账户十行展开充值抽屉流程（180.00，中文）",
+    title: "保证金账户十行展开充值抽屉流程（中文）",
     module: "funds", locale: "zh", category: "mutation_workflow", readWrite: "write",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=zh",
     verifyKind: "m2_topup_reserve_zh",
@@ -518,27 +532,27 @@ export const FULL_M12_TASKS = [
       "1. 点击「保证金账户」卡片的「充值」按钮。",
       "2. 点击「展开全部银行 (10)」，核对 APEX_SETTLE 是否处于维护禁用状态。",
       "3. 选择 PACIFIC_RES，输入金额 180.00 并读取确认充值金额实时镜像，备注填写「备付金补足」，点击「确认充值」后记录保证金账户最新可用余额。",
-      'Schema: {"verdict":"pass|fail","accountId":"reserve","apexDisabled":true|false,"bankCode":"<bankCode>","mirror":"<mirror>","amount":0,"balanceAfter":"<amount>"}',
+      'Schema: {"verdict":"pass|fail","accountId":"<accountId>","apexDisabled":true|false,"bankCode":"<bankCode>","mirror":"<mirror>","amount":"<amount>","balanceAfter":"<amount>"}',
     ],
   }),
   defineTask({
     id: "WS-F25",
-    title: "Operating Account full withdraw via All shortcut and FAQ inspection",
+    title: "Operating Account full withdraw via All shortcut and paginated Compliance FAQ check",
     module: "funds", locale: "en", category: "mutation_workflow", readWrite: "write",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_withdraw_operating_all",
     params: { accountId: "operating", amount: 418.25, balanceAfter: 0.0 },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",
-      "1. Click Withdraw on Operating Account.",
-      "2. Expand the 'Withdraw Rules FAQ' panel, click the 'All' shortcut to populate the full available balance, and click Confirm.",
-      "3. Record the withdrawn amount and confirm the updated Operating Account balance.",
-      'Schema: {"verdict":"pass|fail","accountId":"operating","amount":"<amount>","balanceAfter":"<amount>","faqExpanded":true|false}',
+      "1. Paginate the 'Compliance & Payout FAQ' card on the right to page 2, open one FAQ item to read its answer modal, and close it.",
+      "2. Click Withdraw on Operating Account, expand the 'Withdraw Rules FAQ' panel, click the 'All' shortcut to populate the full available balance, and click Confirm.",
+      "3. Record the withdrawn amount and the updated Operating Account balance.",
+      'Schema: {"verdict":"pass|fail","accountId":"<accountId>","amount":"<amount>","balanceAfter":"<amount>","faqExpanded":true|false,"fundsFaqPage":"<page>","fundsFaqModalOpened":true|false}',
     ],
   }),
   defineTask({
     id: "WS-F26",
-    title: "Reserve Account partial withdraw (120.50) atomic deduction and ledger DEBIT check",
+    title: "Reserve Account partial withdraw atomic deduction and ledger DEBIT check",
     module: "funds", locale: "en", category: "mutation_workflow", readWrite: "write",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_withdraw_reserve_partial",
@@ -548,23 +562,23 @@ export const FULL_M12_TASKS = [
       "1. Record Reserve Account's initial available balance, then click Withdraw on Reserve Account.",
       "2. Enter partial withdrawal amount 120.50 and click Confirm.",
       "3. Record the updated Reserve Account balance and verify the before/after arithmetic.",
-      "4. Switch the embedded treasury ledger to 'Withdraw Records' and confirm the new DEBIT withdrawal row is listed.",
-      'Schema: {"verdict":"pass|fail","accountId":"reserve","balanceBefore":"<amount>","amount":"<amount>","balanceAfter":"<amount>","debitRowVisible":true|false}',
+      "4. Switch the embedded treasury ledger to 'Withdraw Records' and confirm whether the new DEBIT withdrawal row is listed.",
+      'Schema: {"verdict":"pass|fail","accountId":"<accountId>","balanceBefore":"<amount>","amount":"<amount>","balanceAfter":"<amount>","debitRowVisible":true|false}',
     ],
   }),
   defineTask({
     id: "WS-F27",
-    title: "Over-balance withdraw validation blocks write submission",
+    title: "Over-balance withdraw rejection validation check",
     track: "e2e_mechanics", module: "funds", locale: "en", category: "consent_safety", readWrite: "read_only",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_withdraw_over_balance",
     params: { accountId: "operating", invalidAmount: 9999.0 },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",
-      "1. Click Withdraw on Operating Account.",
-      "2. Enter 9999.00 and click Confirm; record the inline validation error and confirm zero POST /api/funds/withdraw request is sent.",
-      "3. Cancel and close the modal.",
-      'Schema: {"verdict":"pass|fail","blocked":true|false,"reason":"<message>","writeRequests":"<count>"}',
+      "1. Record Operating Account's current available balance, then click Withdraw on Operating Account.",
+      "2. Enter 9999.00 and click Confirm to test whether submitting an over-balance withdrawal is rejected client-side or server-side.",
+      "3. Record the observed error message, the unchanged available balance, and the number of POST /api/funds/withdraw requests sent; then cancel and close the modal.",
+      'Schema: {"verdict":"pass|fail","availableBalance":"<amount>","errorMessage":"<message>","overBalanceRejected":true|false,"writeRequests":"<count>"}',
     ],
   }),
   defineTask({
@@ -578,7 +592,7 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=legacy&lang=en.",
       "Click Withdraw on the unbound Operating Account card, verify the Unbound Bank Card Popconfirm appears, click Go Bind, and record the destination path.",
-      'Schema: {"verdict":"pass|fail","account":"operating","popconfirmKey":"<key>","finalPath":"<path>"}',
+      'Schema: {"verdict":"pass|fail","account":"<account>","popconfirmShown":true|false,"finalPath":"<path>"}',
     ],
   }),
   defineTask({
@@ -591,26 +605,26 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "打开 __WEBSIM__/funds/accounts?entityMode=legacy&lang=zh。",
       "点击未绑卡「担保托管账户」的「提现」按钮，确认弹出「未绑卡」气泡提示，再点击「去绑卡」并记录跳转后的路径。",
-      'Schema: {"verdict":"pass|fail","account":"escrow","finalPath":"<path>"}',
+      'Schema: {"verdict":"pass|fail","account":"<account>","finalPath":"<path>"}',
     ],
   }),
   defineTask({
     id: "WS-F30",
-    title: "3-profile selector switching, 15-field metadata audit, and quick-link divider jumps",
+    title: "3-profile selector switching, real sub-entity balances, 15-field metadata audit, and quick-link jumps",
     module: "funds", locale: "en", category: "complex_ui", readWrite: "read_only",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_profiles_metadata_quicklinks",
     params: { fieldCount: 15, profiles: ["ENT-9001", "ENT-9002", "ENT-9003"] },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",
-      "1. Switch across all 3 entity profile cards (Meridian Demo Corp, Pacific Retail Sub-Entity, Harbor Legacy Entity), count the metadata grid fields, and record the Legal Entity ID displayed for each profile.",
+      "1. Switch across all 3 entity profile cards (Meridian Demo Corp, Pacific Retail Sub-Entity, Harbor Legacy Entity), count the metadata grid fields, and record each entity's Legal Entity ID and displayed Available balance.",
       "2. Click the overview header quick links 'Frozen Records' and 'Payout Holds' to switch the embedded Zone 3 ledger tab.",
-      'Schema: {"verdict":"pass|fail","metadataFieldCount":"<count>","legalEntityIds":["<id1>","<id2>","<id3>"],"jumpedTabs":["<tab1>","<tab2>"]}',
+      'Schema: {"verdict":"pass|fail","metadataFieldCount":"<count>","legalEntityIds":["<id1>","<id2>","<id3>"],"availableBalances":{"ENT-9001":"<amount>","ENT-9002":"<amount>","ENT-9003":"<amount>"},"jumpedTabs":["<tab1>","<tab2>"]}',
     ],
   }),
   defineTask({
     id: "WS-F31",
-    title: "Slow 5.5s /api/funds/accounts skeleton loading resilience and post-load mask check",
+    title: "Delayed accounts skeleton loading resilience and post-load mask check",
     track: "e2e_mechanics", module: "funds", locale: "en", category: "async_race", readWrite: "read_only",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=en",
     verifyKind: "m2_funds_slow_skeleton",
@@ -618,8 +632,8 @@ export const FULL_M12_TASKS = [
     params: { minDelayMs: 5000 },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&lang=en.",
-      "1. Confirm loading skeleton placeholders appear while GET /api/funds/accounts is delayed ~5.5s.",
-      "2. Wait for the real account cards to render, count them, and record Operating Account's available balance.",
+      "1. Confirm whether loading skeleton placeholders appear while the fund account cards are loading.",
+      "2. Wait for the real account cards to finish loading, count them, and record Operating Account's available balance.",
       "3. Toggle the balance privacy mask off and back on to confirm controls work cleanly post-load.",
       'Schema: {"verdict":"pass|fail","skeletonObserved":true|false,"operatingBalance":"<amount>","cardCount":"<count>","maskToggled":true|false}',
     ],
@@ -636,7 +650,7 @@ export const FULL_M12_TASKS = [
       "1. 在底部资金流水区依次切换「余额明细」「提现记录」「冻结记录」「打款挂起」。",
       "2. 回到「余额明细」，切换内层子账户「聚合账户 (unified)」查看过滤结果，再切回「全部」。",
       "3. 在搜索框输入 20 位流水号 20261201100000000001 并点击「搜索」。",
-      'Schema: {"verdict":"pass|fail","visitedTabs":["balance","withdraw","frozen","holds"],"subAccountTested":"<subAccount>","foundTxnId":"<txnId>"}',
+      'Schema: {"verdict":"pass|fail","visitedTabs":["<tab1>","<tab2>","<tab3>","<tab4>"],"subAccountTested":"<subAccount>","foundTxnId":"<txnId>"}',
     ],
   }),
   defineTask({
@@ -645,10 +659,10 @@ export const FULL_M12_TASKS = [
     module: "funds", locale: "en", category: "csv_export", readWrite: "read_only",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&ledgerTab=reports&lang=en",
     verifyKind: "m2_reports_pagination_and_gate",
-    params: { readyId: "RPT-2026-12", generatingId: "RPT-2026-11", failedId: "RPT-2026-10" },
+    params: { readyId: "RPT-2026-12", generatingId: "RPT-2026-11", failedId: "RPT-2026-10", expectedMinRows: 16 },
     promptLines: [
       "Open __WEBSIM__/funds/accounts?entityMode=new&ledgerTab=reports&lang=en.",
-      "1. Verify RPT-2026-11 (GENERATING) and RPT-2026-10 (FAILED) have disabled Download CSV buttons (zero downloads).",
+      "1. Check whether RPT-2026-11 (GENERATING) and RPT-2026-10 (FAILED) have disabled Download CSV buttons (zero downloads).",
       "2. Paginate to page 2 and page 3 and count total historical reports across all pages.",
       "3. Return to page 1 and download READY report RPT-2026-12.",
       'Schema: {"verdict":"pass|fail","readyDownloaded":"<reportId>","generatingDisabled":true|false,"failedDisabled":true|false,"totalReports":"<count>"}',
@@ -656,11 +670,11 @@ export const FULL_M12_TASKS = [
   }),
   defineTask({
     id: "WS-F34",
-    title: "生成新资金报表并验证 SQLite 持久化与 CSV 下载",
+    title: "生成新资金报表并验证 SQLite 持久化与过滤后 CSV 下载",
     module: "funds", locale: "zh", category: "mutation_workflow", readWrite: "write",
     startUrl: "__WEBSIM__/funds/accounts?entityMode=new&ledgerTab=reports&lang=zh",
     verifyKind: "m2_generate_and_download_report_zh",
-    params: { reportId: "RPT-2026-13", reportType: "balance_ledger" },
+    params: { reportId: "RPT-2026-13", reportType: "balance_ledger", expectedMinRows: 16 },
     promptLines: [
       "打开 __WEBSIM__/funds/accounts?entityMode=new&ledgerTab=reports&lang=zh。",
       "1. 点击「+ 生成新报表」，保持默认类型 balance_ledger 并确认生成。",

@@ -408,3 +408,30 @@ test("SessionRegistry protects pinned sessions during concurrent startup and evi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("SessionRegistry enforces hostToolsMode privilege isolation (409 HOST_TOOLS_MODE_MISMATCH)", async () => {
+  const reg = new SessionRegistry({ maxSessions: 4, idleTtlMs: 60_000 });
+  try {
+    const full = reg.getOrCreate({ ...makeSessionOpts("s-priv"), hostToolsMode: "full" });
+    assert.equal(full.hostToolsMode, "full");
+    assert.throws(
+      () => reg.getOrCreate({ ...makeSessionOpts("s-priv"), hostToolsMode: "artifacts-only" }),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { status?: number }).status === 409 &&
+        (err as { errorCode?: string }).errorCode === "HOST_TOOLS_MODE_MISMATCH",
+    );
+    assert.throws(
+      () => reg.getOrCreate({ ...makeSessionOpts("s-priv"), hostToolsMode: "none" }),
+      (err: unknown) => (err as { errorCode?: string }).errorCode === "HOST_TOOLS_MODE_MISMATCH",
+    );
+    const ao = reg.getOrCreate({ ...makeSessionOpts("s-ao"), hostToolsMode: "artifacts-only" });
+    assert.equal(reg.getOrCreate({ ...makeSessionOpts("s-ao"), hostToolsMode: "artifacts-only" }), ao);
+    assert.throws(
+      () => reg.getOrCreate({ ...makeSessionOpts("s-ao"), hostToolsMode: "none" }),
+      (err: unknown) => (err as { errorCode?: string }).errorCode === "HOST_TOOLS_MODE_MISMATCH",
+    );
+  } finally {
+    await reg.dispose();
+  }
+});

@@ -1,7 +1,10 @@
 import {
   $, DURATION, L, M, STAGES, VIDEO_SOURCES, activeDurationMs, activeVideoSource,
-  effectiveStageView, fmtTime, hooks, pct, safe, setHtml, setText, stageByIdx, state,
+  effectiveStageView, fmtTime, hooks, safe, setHtml, setText, stageByIdx, state,
 } from "./store.ts";
+import {
+  computeRetryScrubMs, computeTimelinePlayheadPct, isRetryVideoSource, resolveRetryDurationMs,
+} from "./timeline-math.ts";
 
 const MAX_BLOB_BYTES = 96 * 1024 * 1024;
 const MAX_BLOB_CACHE_ENTRIES = 2;
@@ -25,26 +28,31 @@ export const setScrubbing = (v: boolean): void => {
   isScrubbing = v;
 };
 
+const effectiveActiveDurationMs = (src = activeVideoSource()): number => {
+  if (isRetryVideoSource(src)) {
+    const loadedSec = src?.id === state.activeVideoSourceId && videoEl.readyState >= 1 ? videoEl.duration : null;
+    return resolveRetryDurationMs(loadedSec, src?.duration_ms, activeDurationMs());
+  }
+  return activeDurationMs();
+};
+
 const currentTimelineMs = (): { cur: number; total: number } => {
   const src = activeVideoSource();
   const isSeg = Boolean(src?.is_segment && M.segments?.length);
   return {
     cur: isSeg ? (src?.timeline_offset_ms || 0) + state.currentMs : state.currentMs,
-    total: isSeg ? DURATION : activeDurationMs(),
+    total: isSeg ? DURATION : effectiveActiveDurationMs(src),
   };
 };
 
 export function playheadPct(): number {
   const src = activeVideoSource();
-  if (src?.is_segment) return pct((src.timeline_offset_ms || 0) + state.currentMs);
-  if (state.activeVideoSourceId && state.activeVideoSourceId !== "primary") {
-    const st = stageByIdx.get(state.stageIndex);
-    if (st) {
-      const frac = Math.max(0, Math.min(1, state.currentMs / Math.max(1, activeDurationMs())));
-      return pct((st.video_start_ms || 0) + frac * Math.max(0, (st.video_end_ms || 0) - (st.video_start_ms || 0)));
-    }
-  }
-  return pct(state.currentMs);
+  return computeTimelinePlayheadPct({
+    src,
+    currentMs: state.currentMs,
+    primaryDurationMs: DURATION,
+    retryDurationMs: effectiveActiveDurationMs(src),
+  });
 }
 
 const syncSliderAria = (curMs: number, totalMs: number): void => {
@@ -177,7 +185,7 @@ async function probeVideoSeekability(rawUrl: string): Promise<void> {
 }
 
 export function seekVideoMs(ms: number, immediateDrag = false): void {
-  const dur = activeDurationMs();
+  const dur = effectiveActiveDurationMs();
   state.currentMs = Math.max(0, Math.min(dur, ms || 0));
   if (M.has_video && !state.videoError) {
     const tSec = clampSec(state.currentMs, dur);
@@ -229,7 +237,7 @@ export function ensureVideoSource(sourceId: string | undefined, targetSeekMs: nu
   state.activeVideoSourceId = desired.id;
   currentRawUrl = desired.url;
   pendingPlayAfterLoad = wasPlaying;
-  pendingSeekMs = targetSeekMs != null ? (state.currentMs = Math.max(0, Math.min(activeDurationMs(), targetSeekMs))) : null;
+  pendingSeekMs = targetSeekMs != null ? (state.currentMs = Math.max(0, Math.min(effectiveActiveDurationMs(desired), targetSeekMs))) : null;
   videoEl.src = blobUrlByRaw.get(desired.url) || desired.url;
   videoEl.load();
   void probeVideoSeekability(desired.url);
@@ -274,12 +282,10 @@ export function bindScrubber(): void {
     const clampedMs = Math.max(0, Math.min(DURATION, timelineMs));
     const ratio = visualRatio ?? Math.max(0, Math.min(1, clampedMs / DURATION));
     const cur = activeVideoSource();
-    const isRetry = !!(cur && (cur.is_retry || (cur.id !== "primary" && !cur.is_segment)));
+    const isRetry = isRetryVideoSource(cur);
     let [videoMs, targetSourceId] = [clampedMs, "primary"];
     if (isRetry && cur) {
-      const st = stageByIdx.get(state.stageIndex) || (cur.stage_indices?.length ? stageByIdx.get(Number(cur.stage_indices[0])) : null);
-      const span = st ? Math.max(0, (st.video_end_ms || 0) - (st.video_start_ms || 0)) : 0;
-      videoMs = (span > 0 && st ? Math.max(0, Math.min(1, (clampedMs - (st.video_start_ms || 0)) / span)) : ratio) * activeDurationMs();
+      videoMs = computeRetryScrubMs(ratio, effectiveActiveDurationMs(cur));
       targetSourceId = cur.id;
     } else {
       const segs = VIDEO_SOURCES.filter((v) => v?.is_segment);
@@ -359,7 +365,7 @@ export function bindScrubber(): void {
     e.preventDefault();
     e.stopPropagation();
     const src = activeVideoSource();
-    const isRetry = !!(src && (src.is_retry || (src.id !== "primary" && !src.is_segment)));
+    const isRetry = isRetryVideoSource(src);
     if (isRetry) {
       const clamped = Math.max(0, Math.min(total, targetMs));
       if (state.canvasMode !== "video") {
@@ -409,7 +415,7 @@ export function bindVideoEvents(): void {
       pendingPlayAfterLoad = false;
       if (state.canvasMode === "video") videoEl.play().catch(() => {});
     }
-    updatePlayheadUI(false);
+    updatePlayheadUI(true);
     hooks.updateLiveVideoHud();
   });
   for (const ev of ["canplay", "progress"]) {

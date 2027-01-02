@@ -6,6 +6,11 @@
  */
 export const DEFAULT_USD_TO_CNY = 7.25;
 export const DEFAULT_COST_BUDGET_USD = 0.05;
+export const SUITE_EXTRAPOLATION_PRESETS = {
+  "websim-admin": { curatedCount: 25, fullCount: 100 },
+  appsim: { curatedCount: 34, fullCount: 106 },
+};
+const DEFAULT_EXTRAPOLATION_PRESET = { curatedCount: 25, fullCount: 100 };
 const FALLBACK_SKYDIVE_OUTPUT_RATIO = 0.1;
 const roundTo = (value, digits) => {
   const n = Number.isFinite(value) ? value : 0;
@@ -188,9 +193,46 @@ export function calculateTaskCost(telemetry, opts = {}) {
   };
 }
 
-/** Aggregates per-task cost records into suite totals, pass cost, and 18/100 extrapolations. */
-export function summarizeSuiteCost(records = [], passedTasks = 0, env = process.env) {
+function resolveExtrapolationCounts(records, opts = {}) {
+  const posInt = (value) =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+  const explicitSuiteId = typeof opts.suiteId === "string" && opts.suiteId.trim() ? opts.suiteId.trim() : null;
+  let inferredSuiteId = explicitSuiteId;
+  if (!inferredSuiteId) {
+    for (const record of records) {
+      const id = typeof record?.suiteId === "string" ? record.suiteId.trim() : "";
+      if (id && id in SUITE_EXTRAPOLATION_PRESETS) {
+        inferredSuiteId = id;
+        break;
+      }
+      if (!inferredSuiteId && id) inferredSuiteId = id;
+    }
+  }
+  const preset =
+    (inferredSuiteId && SUITE_EXTRAPOLATION_PRESETS[inferredSuiteId]) || DEFAULT_EXTRAPOLATION_PRESET;
+  return {
+    curatedCount: posInt(opts.curatedCount) ?? preset.curatedCount,
+    fullCount: posInt(opts.fullCount) ?? preset.fullCount,
+  };
+}
+
+function isExtrapolationOpts(value) {
+  const rec = asRecord(value);
+  return Boolean(
+    rec &&
+      ("curatedCount" in rec || "fullCount" in rec || "suiteId" in rec || "env" in rec),
+  );
+}
+
+/**
+ * Aggregates per-task cost records into suite totals, pass cost, and dynamic suite-aware extrapolations.
+ * Accepts legacy `(records, passedTasks, env)` or `(records, passedTasks, env, opts)` / `(records, passedTasks, opts)`
+ * where `opts` may include `{ curatedCount, fullCount, suiteId, env }`.
+ */
+export function summarizeSuiteCost(records = [], passedTasks = 0, envOrOpts = process.env, opts = undefined) {
   const list = Array.isArray(records) ? records.filter((record) => record && typeof record === "object") : [];
+  const resolvedOpts = isExtrapolationOpts(envOrOpts) ? envOrOpts : (asRecord(opts) ?? {});
+  const env = isExtrapolationOpts(envOrOpts) ? (resolvedOpts.env ?? process.env) : (envOrOpts ?? process.env);
   let piUsd = 0;
   let skydiveUsd = 0;
   let totalUsd = 0;
@@ -221,6 +263,11 @@ export function summarizeSuiteCost(records = [], passedTasks = 0, env = process.
   const avgUsd = taskCount > 0 ? totalUsd / taskCount : 0;
   const avgCny = taskCount > 0 ? totalCny / taskCount : 0;
   const extrapolate = (tasks) => ({ tasks, totalUsd: round6(avgUsd * tasks), totalCny: round4(avgCny * tasks) });
+  const { curatedCount, fullCount } = resolveExtrapolationCounts(list, resolvedOpts);
+  const curated = extrapolate(curatedCount);
+  const full = extrapolate(fullCount);
+  const curatedKey = `curated${curatedCount}`;
+  const fullKey = `full${fullCount}`;
   return {
     totalUsd: round6(totalUsd),
     totalCny: round4(totalCny),
@@ -238,8 +285,13 @@ export function summarizeSuiteCost(records = [], passedTasks = 0, env = process.
     overBudgetTaskIds,
     estimatedTaskCount: estimatedTasks,
     extrapolation: {
-      curated18: extrapolate(18),
-      full100: extrapolate(100),
+      curated,
+      full,
+      [curatedKey]: curated,
+      [fullKey]: full,
+      // Backward-compatible legacy aliases for older callers and type definitions.
+      ...(curatedKey !== "curated18" ? { curated18: extrapolate(18) } : {}),
+      ...(fullKey !== "full100" ? { full100: extrapolate(100) } : {}),
     },
   };
 }

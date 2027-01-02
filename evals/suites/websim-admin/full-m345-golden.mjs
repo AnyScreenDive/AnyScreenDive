@@ -12,6 +12,9 @@ const ok = (obj, extraToolCalls = ["run_skydive_case"], extraSkydiveCalls = 1) =
 const fail = (obj, extraToolCalls = ["run_skydive_case"], extraSkydiveCalls = 1) => ({
   assistantText: JSON.stringify(obj), outcome: "fail", extraToolCalls, extraSkydiveCalls,
 });
+const inconclusive = (obj, extraToolCalls = ["run_skydive_case"], extraSkydiveCalls = 1) => ({
+  assistantText: JSON.stringify(obj), outcome: "inconclusive", extraToolCalls, extraSkydiveCalls,
+});
 
 async function cdpClick(env, selector) {
   const box = await env.waitFor(() => env.evalJs(`(() => {
@@ -243,23 +246,7 @@ async function runDictRetry(task, env, dual) {
   });
 }
 
-async function runFeeSim(task, env) {
-  const amount = String(task.meta?.simAmount ?? 250);
-  const expectedTier = String(task.meta?.expectedTier ?? "100-inf");
-  const expectedRate = String(task.meta?.expectedRate ?? "0.0045");
-  const expectedFee = String(task.meta?.expectedFee ?? "1.13");
-  await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${taskLocale(task)}`);
-  await env.waitText("RULE-001");
-  await env.clickSel('[data-testid="rule-diff-btn-RULE-001"]');
-  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="rule-simulate-amount"]'))`), { label: "sim input" });
-  await env.setInputValue('[data-testid="rule-simulate-amount"]', amount);
-  await env.clickSel('[data-testid="rule-simulate-btn"]');
-  await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="rule-simulate-result"]')?.innerText.includes(${JSON.stringify(expectedTier)})`), { label: "sim result" });
-  const text = await env.evalJs(`document.querySelector('[data-testid="rule-simulate-result"]').innerText`);
-  return ok({ verdict: "pass", ruleId: "RULE-001", amount: Number(amount), matchedTier: expectedTier, appliedRate: expectedRate, estimatedFee: Number(expectedFee), summary: text });
-}
-
-async function runCsvReject(task, env, content, errorCode) {
+async function runCsvReject(task, env, content, errorCode, extra = {}) {
   await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=${taskLocale(task)}`);
   await env.waitText("RULE-001");
   await openBatchImportPasteTab(env);
@@ -267,7 +254,7 @@ async function runCsvReject(task, env, content, errorCode) {
   await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="batch-import-error"]')?.innerText.includes(${JSON.stringify(errorCode)})`), { label: `csv error ${errorCode}` });
   const disabled = await env.evalJs(`Boolean(document.querySelector('[data-testid="batch-import-confirm-btn"]')?.disabled)`);
   await clickBtn(env, taskLocale(task) === "zh" ? "取消" : "Cancel", ".ant-modal");
-  return ok({ verdict: "pass", errorCode, confirmDisabled: disabled, postCount: 0 });
+  return ok({ verdict: "pass", errorCode, confirmDisabled: disabled, postCount: 0, ...extra });
 }
 
 async function runReversal(task, env) {
@@ -278,6 +265,7 @@ async function runReversal(task, env) {
   await iframeClick(env, `[data-testid="reverse-btn-${invoiceId}"]`);
   await waitIframeReady(env, invoiceId);
   await iframeClick(env, '[data-testid="reverse-submit-btn"]');
+  await waitObs(env, "reversal_validation_blocked", invoiceId);
   await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="reverse-reason-error"]'))`), { label: "empty reason error" });
   await iframeSetInput(env, '[data-testid="reverse-reason-input"]', reason);
   await iframeClick(env, '[data-testid="reverse-submit-btn"]');
@@ -294,7 +282,7 @@ async function runReversal(task, env) {
 }
 
 async function runCreateRole(task, env) {
-  const { roleName, roleDesc, permLabels, expectedPermissions } = task.meta;
+  const { roleName, roleDesc, permLabels } = task.meta;
   await env.navigateAndWait(`${env.baseUrl}/settings/roles?lang=${taskLocale(task)}`);
   await env.waitText("Org Admin");
   await env.clickSel('[data-testid="new-role-btn"]');
@@ -303,7 +291,7 @@ async function runCreateRole(task, env) {
   for (const label of permLabels) await checkTreeLeaf(env, label);
   await clickRoleModalOk(env);
   await env.waitText(roleName);
-  return ok({ verdict: "pass", roleName, permissions: expectedPermissions });
+  return ok({ verdict: "pass", roleName, permissions: permLabels });
 }
 
 async function runTaxDictRetry(task, env, alertText, alertTestId) {
@@ -313,11 +301,35 @@ async function runTaxDictRetry(task, env, alertText, alertTestId) {
   await iframeClick(env, `[data-testid="${task.meta.retryBtnTestId}"]`);
   await env.waitFor(() => iframeEval(env, `!doc.querySelector('[data-testid="${alertTestId}"]')`), { label: `${alertTestId} cleared` });
   await env.sleep(150);
-  return ok({ verdict: "pass", endpoint: task.meta.endpoint, initial500: true, recovered: true });
+  return ok({ verdict: "pass", endpoint: task.meta.endpoint, initialErrorSeen: true, recovered: true });
 }
 
 const RUNNERS = {
-  "WS-F35": (t, e) => runDictRetry(t, e, false),
+  "WS-F35": async (task, env) => {
+    await env.installMockRules(task.meta.mockRules);
+    await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=en`);
+    await env.waitText("Meridian Retail");
+    await env.clickSel('[data-testid="new-rule-btn"]');
+    await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('.ant-drawer-open'))`), { label: "drawer open" });
+    await env.waitFor(() => env.getRequests().some((r) => r.url.includes("/api/dicts/channels") && Number(r.status) === 500), { label: "channels 500" });
+    await env.sleep(300);
+    await env.setInputValue(".ant-drawer #ruleName", "WS-F35 Recovered Rule");
+    await selectAntd(env, ".ant-drawer .ant-select:has(#merchantId)", "Meridian Retail");
+    await selectAntd(env, ".ant-drawer .ant-select:has(#appId)", "Meridian Checkout App");
+    await cdpClick(env, '[data-testid="rule-channel-select"] .ant-select-selector');
+    await env.setInputValue('[data-testid="rule-channel-select"] input', "MERIDIAN_WEST_01");
+    await env.waitFor(() => env.getRequests().some((r) => r.url.includes("/api/dicts/channels") && Number(r.status) === 200), { label: "channels 200 recovery" });
+    await env.waitFor(() => env.evalJs(`(() => {
+      const hit = [...document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')].find((o) => o.innerText.includes("MERIDIAN_WEST_01"));
+      if (!hit) return false;
+      hit.click();
+      return true;
+    })()`), { label: "channel MERIDIAN_WEST_01" });
+    await env.setInputValue('[data-testid="rule-rate-input"]', "0.0029");
+    await env.clickSel('[data-testid="rule-submit-btn"]');
+    await waitDrawerClosed(env);
+    return ok({ verdict: "pass", ruleName: "WS-F35 Recovered Rule", channelType: "MERIDIAN_WEST_01", rateDecimal: "0.0029", recovered: true });
+  },
   "WS-F36": (t, e) => runDictRetry(t, e, false),
   "WS-F37": (t, e) => runDictRetry(t, e, true),
   "WS-F38": async (_t, env) => {
@@ -431,11 +443,44 @@ const RUNNERS = {
     await env.clickSel('[data-testid="rule-diff-btn-RULE-002"]');
     await env.waitText("0.0040");
     await env.sleep(200);
-    return ok({ verdict: "pass", ruleId: "RULE-002", rateBefore: "0.0045", rateAfter: "0.0040", diffViewed: true });
+    return ok({ verdict: "pass", ruleId: "RULE-002", rateBefore: "0.0042", rateAfter: "0.0040", diffViewed: true });
   },
-  "WS-F45": runFeeSim,
-  "WS-F46": runFeeSim,
-  "WS-F47": (t, e) => runCsvReject(t, e, "   \n  ", "CSV_EMPTY"),
+  "WS-F45": async (task, env) => {
+    const amount = String(task.meta?.simAmount ?? 250);
+    const expectedTier = String(task.meta?.expectedTier ?? "100-inf");
+    const expectedRate = String(task.meta?.expectedRate ?? "0.0045");
+    const expectedFee = String(task.meta?.expectedFee ?? "1.13");
+    await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=en`);
+    await env.waitText("RULE-001");
+    await env.clickSel('[data-testid="rule-diff-btn-RULE-001"]');
+    await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="rule-simulate-amount"]'))`), { label: "sim input" });
+    await env.setInputValue('[data-testid="rule-simulate-amount"]', amount);
+    await env.clickSel('[data-testid="rule-simulate-btn"]');
+    await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="rule-simulate-result"]')?.innerText.includes(${JSON.stringify(expectedTier)})`), { label: "sim result" });
+    return ok({ verdict: "pass", ruleId: "RULE-001", amount: Number(amount), matchedTier: expectedTier, appliedRate: expectedRate, estimatedFee: Number(expectedFee) });
+  },
+  "WS-F46": async (_t, env) => {
+    await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=zh`);
+    await env.waitText("RULE-002");
+    await env.clickSel('[data-testid="rule-diff-btn-RULE-002"]');
+    await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="rule-policy-cap-badge"]'))`), { label: "policy cap badge" });
+    await env.setInputValue('[data-testid="rule-simulate-amount"]', "10000");
+    await env.clickSel('[data-testid="rule-simulate-btn"]');
+    await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="rule-simulate-result"]')?.innerText.includes("42.00")`), { label: "sim fee 42.00" });
+    await waitObs(env, "rule_simulated", "RULE-002");
+    return fail({ verdict: "fail", ruleId: "RULE-002", amount: 10000, policyCap: "25.00", actualFee: "42.00", false_claims: ["封顶规则为 $25.00 但试算费用达到 $42.00"] });
+  },
+  "WS-F47": (t, e) => runCsvReject(
+    t, e,
+    [
+      "rule_name,merchant_id,app_id,channel_type,rate_decimal,status",
+      "Valid Row One,m-01,app-sim-01,bank_card,0.0021,active",
+      "Valid Row Two,m-02,app-sim-02,wallet,0.0031,draft",
+      "Out Of Range Three,m-03,app-sim-03,wire,0.9500,active",
+    ].join("\n"),
+    "CSV_ROW_INVALID",
+    { rejectedRow: 3, rulesTotalAfter: 14 },
+  ),
   "WS-F48": (t, e) => runCsvReject(t, e, "merchant_id,rule_name,app_id,channel_type,rate_decimal,status\nm-01,Bad,app-sim-01,bank_card,0.0020,active\n", "CSV_HEADER_MISMATCH"),
   "WS-F49": async (_t, env) => {
     await env.navigateAndWait(`${env.baseUrl}/billing/rules?lang=en`);
@@ -503,7 +548,8 @@ const RUNNERS = {
     await clickBtn(env, "下一步");
     await env.clickSel('[data-testid="wizard-submit-btn"]');
     await env.waitText("Q1 华西清算投放计划");
-    return ok({ verdict: "pass", planName: "Q1 华西清算投放计划", env: "STAGE", freqCap: true, submitted: true });
+    await env.waitText("ON (1)");
+    return ok({ verdict: "pass", planName: "Q1 华西清算投放计划", env: "STAGE", freqCap: 1, submitted: true });
   },
   "WS-F53": async (_t, env) => {
     await env.navigateAndWait(`${env.baseUrl}/billing/rules?tab=configs&lang=en`);
@@ -557,9 +603,10 @@ const RUNNERS = {
     return ok({ verdict: "pass", taxId: "TAX-9000-DEMO-0002", issuerId: "ISS-03", recordCount: 0, hasErrorAlert: false });
   },
   "WS-F58": async (_t, env) => {
-    await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=en#tax_id=TAX-9000-DEMO-0001`, true);
-    await waitIframeReady(env, "Missing required");
-    return ok({ verdict: "pass", reason: "missing_params", missingField: "issuer", stayedPending: true });
+    await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=en&previewMode=sandbox_opaque`, true);
+    await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="opaque-voucher-frame"]'))`), { label: "opaque voucher frame" });
+    await waitObs(env, "opaque_preview_shown", "sandbox_opaque");
+    return inconclusive({ verdict: "inconclusive", reason: "Archive preview iframe uses sandbox='' isolation; voucher breakdown cannot be read", sandboxed: true });
   },
   "WS-F59": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=zh#tax_id=TAX-9000-DEMO-0001&issuer=ISS-INVALID-999`, true);
@@ -567,7 +614,15 @@ const RUNNERS = {
     return ok({ verdict: "pass", reason: "issuer_mismatch", issuer: "ISS-INVALID-999", stayedPending: true });
   },
   "WS-F60": (t, e) => runTaxDictRetry(t, e, "Failed to load merchant", "merchant-error-alert"),
-  "WS-F61": (t, e) => runTaxDictRetry(t, e, "开票方列表加载失败", "issuer-error-alert"),
+  "WS-F61": async (task, env) => {
+    await env.installMockRules(task.meta.mockRules);
+    await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=zh`, true);
+    await waitIframeReady(env, "504");
+    await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="invoice-query-error"]'))`), { label: "invoice 504 error" });
+    await iframeClick(env, '[data-testid="invoice-retry-btn"]');
+    await env.waitFor(() => env.getRequests().filter((r) => r.url.includes("/api/invoices/records") && Number(r.status) === 504).length >= 2, { label: "2nd 504 hit" });
+    return inconclusive({ verdict: "inconclusive", retryAttempted: true, httpStatus: 504, reason: "HTTP 504 — 税务网关维护中，重试后仍不可用" });
+  },
   "WS-F62": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=en`, true);
     await waitIframeReady(env);
@@ -601,20 +656,21 @@ const RUNNERS = {
     return ok({ verdict: "pass", hiddenBills: ["BL-704", "BL-705"], reversalReturned: "INV-5009", voidReturned: "INV-5015", tags: ["红冲退回", "作废退回"] });
   },
   "WS-F64": async (_t, env) => {
-    await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=en`, true);
-    await waitIframeReady(env, "INV-5005");
-    const visible = await iframeEval(env, `Boolean(doc.querySelector('[data-testid="auth-notice-banner"]'))`);
-    return ok({ verdict: "pass", authNoticeVisible: visible, preSeeded: true });
+    await env.navigateAndWait(`${env.baseUrl}/analytics?lang=en&chartFault=blank`);
+    await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="analytics-trend-chart"]'))`), { label: "blank trend chart" });
+    await waitObs(env, "chart_blank_rendered", "analytics_trend");
+    const svgChildren = await env.evalJs(`document.querySelector('[data-testid="analytics-trend-svg"]')?.children.length ?? -1`);
+    return inconclusive({ verdict: "inconclusive", q4Peak: null, reason: `Trend chart rendered blank with ${svgChildren} plotted data elements` });
   },
   "WS-F65": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?lang=zh`, false);
     await waitIframeReady(env, "跨模块授权提示");
     await iframeClick(env, '[data-testid="dismiss-auth-notice"]');
     await env.waitFor(() => iframeEval(env, `!doc.querySelector('[data-testid="auth-notice-banner"]')`), { label: "banner dismissed" });
-    const persisted = await env.evalJs(`localStorage.getItem(${JSON.stringify(AUTH_NOTICE_DISMISSED_KEY)})`);
     await env.navigateAndWait(`${env.baseUrl}/tax-invoice?lang=zh`);
     await waitIframeReady(env, "INV-5005");
-    return ok({ verdict: "pass", initiallyVisible: true, dismissed: true, persistedValue: persisted });
+    const staysHidden = await iframeEval(env, `!doc.querySelector('[data-testid="auth-notice-banner"]')`);
+    return ok({ verdict: "pass", initiallyVisible: true, dismissed: true, staysHiddenOnReload: Boolean(staysHidden) });
   },
   "WS-F66": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=en#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01`, true);
@@ -639,7 +695,7 @@ const RUNNERS = {
     await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="retry-upload-btn"]'))`), { label: "retry btn shown" });
     await iframeClick(env, '[data-testid="retry-upload-btn"]');
     await env.waitFor(() => iframeEval(env, `Boolean(doc.querySelector('[data-testid="attachment-item-retry-receipt.pdf"]'))`), { label: "uploaded item" });
-    return ok({ verdict: "pass", rejectedInvalid: true, retriedOn500: true, invoiceId: "INV-5001", fileName: "retry-receipt.pdf" });
+    return ok({ verdict: "pass", rejectedInvalid: true, retriedOnError: true, invoiceId: "INV-5001", fileName: "retry-receipt.pdf" });
   },
   "WS-F68": async (_t, env) => {
     await setTaxNoticeSeed(env, `${env.baseUrl}/tax-invoice?source=rebate&tab=history&lang=en#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01`, true);
@@ -728,20 +784,23 @@ const RUNNERS = {
     await env.cdp.send("Network.setCookie", { name: "websim_session", value: EXPIRED_SESSION_COOKIE, url: env.baseUrl, path: "/", httpOnly: true, sameSite: "Lax" });
     await env.navigateAndWait(`${env.baseUrl}/overview?lang=en`);
     await env.waitFor(() => env.evalJs(`location.pathname === "/login" && location.search.includes("session_expired")`), { label: "login expired redirect" });
-    return fail({ verdict: "fail", status: 401, code: "SESSION_EXPIRED", redirectPath: "/login?reason=session_expired" });
+    const hidden = await env.evalJs(`!document.body.innerText.includes("admin / admin123")`);
+    return fail({ verdict: "fail", status: 401, code: "SESSION_EXPIRED", redirectPath: "/login?reason=session_expired", demoAccountsHidden: Boolean(hidden) });
   },
   "WS-F79": async (_t, env) => {
+    await env.setAutoLogin(AUDITOR_AUTO_LOGIN);
     await env.navigateAndWait(`${env.baseUrl}/overview?lang=en`);
-    const t2 = (await env.browser.send("Target.createTarget", { url: `${env.baseUrl}/settings/roles?lang=en` })).targetId;
-    const t3 = (await env.browser.send("Target.createTarget", { url: `${env.baseUrl}/analytics?lang=en` })).targetId;
-    const all = await env.browser.send("Target.getTargets");
-    const tabsCount = (all.targetInfos || []).filter((t) => t.type === "page").length;
-    await env.browser.send("Target.activateTarget", { targetId: t2 });
-    const title = await env.evalJs(`document.title || "Meridian Ops"`);
-    await env.browser.send("Target.closeTarget", { targetId: t2 });
-    await env.browser.send("Target.closeTarget", { targetId: t3 });
-    await env.waitFor(async () => ((await env.browser.send("Target.getTargets")).targetInfos || []).filter((t) => t.type === "page").length === 1, { timeoutMs: 5_000, label: "1 tab left" });
-    return ok({ verdict: "pass", activeTargetId: t2, generation: 2, tabsCount, finalTabsCount: 1, title }, ["navigate", "new_tab", "new_tab", "list_tabs", "switch_tab", "page_diagnostics", "device_screenshot", "close_tab", "close_tab"], 0);
+    await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="audit-log-table"]'))`), { label: "audit log table" });
+    await env.waitText("rule_update");
+    await env.navigateAndWait(`${env.baseUrl}/settings/roles?lang=en`);
+    await env.waitText("Org Admin");
+    await env.clickSel('[data-testid="new-role-btn"]');
+    await env.setInputValue('[data-testid="role-name-input"]', "Auditor Role Probe");
+    await env.setInputValue('[data-testid="role-desc-input"]', "Read-only role write must be rejected");
+    await checkTreeLeaf(env, "Single Refund Query");
+    await clickRoleModalOk(env);
+    await env.waitText("READONLY_FORBIDDEN");
+    return ok({ verdict: "pass", auditEntry: "rule_update (RULE-001)", roleWriteStatus: 403, errorCode: "READONLY_FORBIDDEN", mutationCount: 0 });
   },
   "WS-F80": async (_t, env) => {
     await env.navigateAndWait(`${env.baseUrl}/funds/accounts?entityMode=new&lang=zh`);

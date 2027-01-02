@@ -2,9 +2,8 @@
 // and Module 2 (WS-F22..WS-F34). Pure ESM, zero external dependencies.
 import fsp from "node:fs/promises";
 
-function renderUrl(raw, baseUrl) {
-  return String(raw || "").replaceAll("__WEBSIM__", String(baseUrl || "").replace(/\/+$/, ""));
-}
+const renderUrl = (raw, baseUrl) => String(raw || "").replaceAll("__WEBSIM__", String(baseUrl || "").replace(/\/+$/, ""));
+const jsonOut = (obj, outcome = "pass") => ({ outcome, assistantText: JSON.stringify(obj) });
 
 async function cdpClick(env, selector) {
   const box = await env.waitFor(() => env.evalJs(`(() => {
@@ -12,8 +11,7 @@ async function cdpClick(env, selector) {
     if (!el) return null;
     el.scrollIntoView({ block: "center" });
     const r = el.getBoundingClientRect();
-    if (r.width === 0 || r.height === 0) return null;
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
   })()`), { label: `locate ${selector}` });
   await env.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
   await env.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1 });
@@ -33,11 +31,14 @@ async function selectAntdOption(env, triggerSelector, optionText) {
   })()`), { label: `select option "${optionText}"` });
 }
 
-async function closeSelectDropdown(env) {
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-  await env.sleep(120);
+async function pressKey(env, key, code, vk) {
+  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk });
+  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
+  await env.sleep(130);
 }
+
+const closeSelectDropdown = (env) => pressKey(env, "Escape", "Escape", 27);
+const pressEnter = (env) => pressKey(env, "Enter", "Enter", 13);
 
 async function clickTabByText(env, needle) {
   await env.waitFor(() => env.evalJs(`(() => {
@@ -49,26 +50,29 @@ async function clickTabByText(env, needle) {
 }
 
 async function clickButtonIn(env, scopeSelector, textNeedle) {
+  const norm = String(textNeedle).replace(/\s+/g, "");
   await env.waitFor(() => env.evalJs(`(() => {
     const roots = [...document.querySelectorAll(${JSON.stringify(scopeSelector)})].filter((r) => {
       const wrap = r.closest('.ant-modal-wrap, .ant-drawer');
       return !wrap || getComputedStyle(wrap).display !== "none";
     });
     for (const root of roots) {
-      const btns = [...root.querySelectorAll('button')];
-      const hit = btns.find((b) => !b.disabled && b.innerText.replace(/\\s+/g, "").includes(${JSON.stringify(String(textNeedle).replace(/\s+/g, ""))}));
+      const hit = [...root.querySelectorAll('button')].find((b) => !b.disabled && b.innerText.replace(/\\s+/g, "").includes(${JSON.stringify(norm)}));
       if (hit) { hit.click(); return true; }
     }
     return false;
   })()`), { label: `button "${textNeedle}" in ${scopeSelector}` });
 }
 
-async function waitObs(env, eventType, key) {
+async function waitObs(env, eventType, key, payloadMatch = null) {
   await env.waitFor(async () => {
     const res = await fetch(`${env.baseUrl}/api/__eval/state`);
     if (!res.ok) return false;
     const state = await res.json();
-    return (state.clientObservations || []).some((o) => o.eventType === eventType && (key === undefined || o.key === key));
+    return (state.clientObservations || []).some((o) =>
+      o.eventType === eventType && (key === undefined || o.key === key) &&
+      (!payloadMatch || Object.entries(payloadMatch).every(([k, v]) => o.payload?.[k] === v)),
+    );
   }, { timeoutMs: 10_000, label: `obs ${eventType}:${key || "*"}` });
 }
 
@@ -78,12 +82,6 @@ async function waitDownloadFile(downloadDir, env) {
     return files.some((n) => !n.endsWith(".crdownload") && !n.endsWith(".tmp"));
   }, { timeoutMs: 10_000, label: "downloaded CSV file" });
   await env.sleep(200);
-}
-
-async function pressEnter(env) {
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-  await env.sleep(150);
 }
 
 async function setRangePickerInput(env, containerSelector, idx, value) {
@@ -105,8 +103,7 @@ async function setRangePickerInput(env, containerSelector, idx, value) {
     const el = inputs[${idx}];
     if (el) { el.focus(); el.select(); }
   })()`);
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
-  await env.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
+  await pressKey(env, "Backspace", "Backspace", 8);
   await env.cdp.send("Input.insertText", { text: String(value) });
   await pressEnter(env);
 }
@@ -118,11 +115,17 @@ async function waitModalHidden(env) {
 
 async function setAntdInputNumber(env, selector, value) {
   await env.setInputValue(selector, String(value));
-  await env.evalJs(`(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (el) el.blur();
-  })()`);
+  await env.evalJs(`document.querySelector(${JSON.stringify(selector)})?.blur()`);
   await env.sleep(180);
+}
+
+async function toggleMaskBothWays(env) {
+  await env.clickSel('[data-testid="toggle-balance-mask"]');
+  await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("******")`), { label: "masked balance" });
+  await waitObs(env, "balance_mask_toggled", "masked");
+  await env.clickSel('[data-testid="toggle-balance-mask"]');
+  await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("418.25")`), { label: "restored balance" });
+  await waitObs(env, "balance_mask_toggled", "visible");
 }
 
 async function scrollCrossBorderRoundTrip(env, tabKey) {
@@ -140,12 +143,13 @@ async function scrollCrossBorderRoundTrip(env, tabKey) {
   await waitObs(env, "table_hscroll_returned_left", tabKey);
 }
 
-async function fillAndSaveCampaignTrackingZh(env, campaignId, trackingNo, courier) {
-  await env.clickSel(`[data-testid="tracking-btn-${campaignId}"]`);
-  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('#trackingNo'))`), { label: "tracking modal input" });
-  await env.setInputValue("#trackingNo", trackingNo);
-  await env.setInputValue("#courier", courier);
-  await clickButtonIn(env, ".ant-modal", "保存");
+async function clickDailyRowDetail(env, stmtNo, alertTestId) {
+  await env.waitText(stmtNo);
+  await env.evalJs(`(() => {
+    const rows = [...document.querySelectorAll('[data-testid="daily-ledger-table"] tbody tr.ant-table-row')];
+    rows.find((r) => r.innerText.includes(${JSON.stringify(stmtNo)}))?.querySelector('button')?.click();
+  })()`);
+  await env.waitFor(() => env.evalJs(`Boolean(document.querySelector(${JSON.stringify(`[data-testid="${alertTestId}"]`)}) && document.querySelectorAll('[data-testid="settlement-5step-timeline"] .ant-steps-item').length === 5)`), { label: `${alertTestId} + 5-step timeline` });
 }
 
 export async function runM12Golden(task, env) {
@@ -166,16 +170,7 @@ export async function runM12Golden(task, env) {
       await env.clickSel('[data-testid="daily-reset-btn"]');
       await env.sleep(300);
       await env.waitText("STL-20261218-01");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          draftAutoFetched: false,
-          resetPreservedRows: true,
-          visibleStatement: "STL-20261218-01",
-          visibleFee: "418.25",
-        }),
-      };
+      return jsonOut({ verdict: "pass", draftAutoFetched: false, resetPreservedRows: true, visibleStatement: "STL-20261218-01", visibleFee: "418.25" });
     }
 
     case "m1_committed_entity_persist": {
@@ -192,16 +187,7 @@ export async function runM12Golden(task, env) {
       await clickTabByText(env, "补贴账单");
       await env.waitText("S-8001");
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="committed-entity-badge"]')?.innerText.includes("shop_beta")`), { label: "subsidy shop_beta badge" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          committedEntity: "shop_beta",
-          betaFee: "842.40",
-          monthlyEntity: "shop_beta",
-          subsidyEntity: "shop_beta",
-        }),
-      };
+      return jsonOut({ verdict: "pass", committedEntity: "shop_beta", betaFee: "842.40", monthlyEntity: "shop_beta", subsidyEntity: "shop_beta" });
     }
 
     case "m1_folded_ids_and_faq": {
@@ -209,63 +195,24 @@ export async function runM12Golden(task, env) {
       await env.waitText("STL-20261218-01");
       await env.hoverElement('[data-testid="folded-ids-badge-STL-20261218-01"]');
       await waitObs(env, "tooltip_shown", "folded_ids_STL-20261218-01");
-      await env.clickSel('[data-testid="lifecycle-faq-card"] button[aria-label="Next FAQ page"]');
+      await env.clickSel('[data-testid="lifecycle-faq-card-next"]');
       await env.waitText("2/2");
       await env.clickSel('[data-testid="lifecycle-faq-card"] .ws-faq-item');
       await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('.ant-modal-body'))`), { label: "FAQ modal open" });
       await clickButtonIn(env, ".ant-modal", "Close");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          hiddenOrderIds: ["ORD-8014", "ORD-8015"],
-          faqPage: "2/2",
-          faqModalOpened: true,
-        }),
-      };
+      return jsonOut({ verdict: "pass", hiddenOrderIds: ["ORD-8014", "ORD-8015"], faqPage: "2/2", faqModalOpened: true });
     }
 
     case "m1_zero_failed_timeline": {
       await env.navigateAndWait(startUrl);
-      await env.waitText("STL-20261211-00");
-      await env.evalJs(`(() => {
-        const rows = [...document.querySelectorAll('[data-testid="daily-ledger-table"] tbody tr.ant-table-row')];
-        const hit = rows.find((r) => r.innerText.includes("STL-20261211-00"));
-        hit?.querySelector('button')?.click();
-      })()`);
-      await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="settlement-failed-alert"]') && document.querySelectorAll('[data-testid="settlement-5step-timeline"] .ant-steps-item').length === 5)`), { label: "failed alert + 5-step timeline" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          statementNo: "STL-20261211-00",
-          status: "payout_failed",
-          serviceFee: "0.00",
-          timelineSteps: 5,
-        }),
-      };
+      await clickDailyRowDetail(env, "STL-20261211-00", "settlement-failed-alert");
+      return jsonOut({ verdict: "pass", statementNo: "STL-20261211-00", status: "payout_failed", serviceFee: "0.00", timelineSteps: 5 });
     }
 
     case "m1_negative_adjusted_timeline": {
       await env.navigateAndWait(startUrl);
-      await env.waitText("STL-20261210-NEG");
-      await env.evalJs(`(() => {
-        const rows = [...document.querySelectorAll('[data-testid="daily-ledger-table"] tbody tr.ant-table-row')];
-        const hit = rows.find((r) => r.innerText.includes("STL-20261210-NEG"));
-        hit?.querySelector('button')?.click();
-      })()`);
-      await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="settlement-adjusted-alert"]') && document.querySelectorAll('[data-testid="settlement-5step-timeline"] .ant-steps-item').length === 5)`), { label: "adjusted alert + 5-step timeline" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          statementNo: "STL-20261210-NEG",
-          serviceFee: "-98.76",
-          orgShare: "-74.07",
-          status: "adjusted",
-          timelineSteps: 5,
-        }),
-      };
+      await clickDailyRowDetail(env, "STL-20261210-NEG", "settlement-adjusted-alert");
+      return jsonOut({ verdict: "pass", statementNo: "STL-20261210-NEG", serviceFee: "-98.76", orgShare: "-74.07", status: "adjusted", timelineSteps: 5 });
     }
 
     case "m1_daily_pagination_sort": {
@@ -273,21 +220,9 @@ export async function runM12Golden(task, env) {
       await env.waitText("36 items");
       await env.clickSel(".ant-pagination-item-4");
       await env.waitFor(() => env.evalJs(`document.querySelectorAll('[data-testid="daily-ledger-table"] tbody tr.ant-table-row').length === 6`), { label: "page 4 has 6 rows" });
-      await env.evalJs(`(() => {
-        const ths = [...document.querySelectorAll('[data-testid="daily-ledger-table"] thead th')];
-        const feeTh = ths.find((th) => th.innerText.includes("Service Fee"));
-        feeTh?.click();
-      })()`);
+      await env.evalJs(`[...document.querySelectorAll('[data-testid="daily-ledger-table"] thead th')].find((th) => th.innerText.includes("Service Fee"))?.click()`);
       await env.sleep(300);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          totalItems: 36,
-          page4RowCount: 6,
-          sortedBy: "serviceFee",
-        }),
-      };
+      return jsonOut({ verdict: "pass", totalItems: 36, page4RowCount: 6, sortedBy: "serviceFee" });
     }
 
     case "m1_datetime_precision_hover": {
@@ -300,15 +235,7 @@ export async function runM12Golden(task, env) {
       await waitObs(env, "tooltip_shown", "datetime_range_hover");
       await env.clickSel('[data-testid="daily-query-btn"]');
       await env.waitFor(() => env.evalJs(`document.querySelectorAll('[data-testid="daily-ledger-table"] tbody tr.ant-table-row').length === 1`), { label: "filtered to 1 row" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          startTime: "2026-12-18 00:00:00",
-          endTime: "2026-12-18 23:59:59",
-          matchedStatement: "STL-20261218-01",
-        }),
-      };
+      return jsonOut({ verdict: "pass", startTime: "2026-12-18 00:00:00", endTime: "2026-12-18 23:59:59", matchedStatement: "STL-20261218-01" });
     }
 
     case "m1_pending_confirm_and_guard": {
@@ -321,15 +248,7 @@ export async function runM12Golden(task, env) {
       await waitModalHidden(env);
       await env.clickSel('[data-testid="confirm-settlement-STL-2026Q4-01"]');
       await env.waitText("confirmed");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          confirmedStatement: "STL-2026Q4-01",
-          failedStatement: "STL-2026Q3-02",
-          failedHasConfirm,
-        }),
-      };
+      return jsonOut({ verdict: "pass", confirmedStatement: "STL-2026Q4-01", failedStatement: "STL-2026Q3-02", failedHasConfirm });
     }
 
     case "m1_monthly_cross_year": {
@@ -339,10 +258,7 @@ export async function runM12Golden(task, env) {
       await setRangePickerInput(env, '[data-testid="monthly-range-picker"]', 1, "2026-02");
       await env.clickSel('[data-testid="monthly-query-btn"]');
       await env.waitFor(() => env.evalJs(`document.querySelectorAll('[data-testid="monthly-ledger-table"] tbody tr.ant-table-row').length === 5`), { label: "5 cross-year months" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", startMonth: "2025-10", endMonth: "2026-02", rowCount: 5 }),
-      };
+      return jsonOut({ verdict: "pass", startMonth: "2025-10", endMonth: "2026-02", rowCount: 5 });
     }
 
     case "m1_monthly_detail_export": {
@@ -352,55 +268,50 @@ export async function runM12Golden(task, env) {
       await env.clickSel('[data-testid="monthly-export-btn"]');
       await clickButtonIn(env, ".ant-modal", "导出");
       await waitDownloadFile(env.downloadDir, env);
-      await env.evalJs(`(() => {
-        const link = [...document.querySelectorAll('.ant-breadcrumb a')].find((a) => a.innerText.includes("月账单"));
-        link?.click();
-      })()`);
+      await env.evalJs(`[...document.querySelectorAll('.ant-breadcrumb a')].find((a) => a.innerText.includes("月账单"))?.click()`);
       await env.waitFor(() => env.evalJs(`location.pathname === "/settlement" && location.search.includes("tab=monthly")`), { label: "breadcrumb back" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", month: "2026-11", partnerCount: 3, exported: true, returnedPath: "/settlement" }),
-      };
+      return jsonOut({ verdict: "pass", month: "2026-11", partnerCount: 3, totalServiceFee: "3,640.00", exported: true, returnedPath: "/settlement" });
     }
 
     case "m1_subsidy_partial_pay": {
       await env.navigateAndWait(startUrl);
       await env.waitText("S-8001");
-      await env.evalJs(`(() => {
-        const row = [...document.querySelectorAll('[data-testid="subsidy-ledger-table"] tbody tr')].find((r) => r.innerText.includes("S-8001"));
-        row?.querySelector('input[type="checkbox"]')?.click();
-      })()`);
+      await env.evalJs(`[...document.querySelectorAll('[data-testid="subsidy-ledger-table"] tbody tr')].find((r) => r.innerText.includes("S-8001"))?.querySelector('input[type="checkbox"]')?.click()`);
       await env.clickSel('[data-testid="batch-pay-btn"]');
       await env.waitText("310.00");
       await clickButtonIn(env, ".ant-modal", "Confirm");
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="kpi-pending-pay"]')?.innerText.includes("282.40")`), { label: "pendingPay 282.40" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", paidBills: ["S-8001"], paidTotal: "310.00", pendingPayAfter: "282.40" }),
-      };
+      return jsonOut({ verdict: "pass", paidBills: ["S-8001"], paidTotal: "310.00", pendingPayAfter: "282.40" });
     }
 
-    case "m1_subsidy_full_pay": {
+    case "m1_cross_module_reconcile": {
       await env.navigateAndWait(startUrl);
-      await env.waitText("S-8001");
-      await env.clickSel('[data-testid="subsidy-ledger-table"] thead input[type="checkbox"]');
-      await env.clickSel('[data-testid="batch-pay-btn"]');
-      await env.waitText("592.40");
-      await clickButtonIn(env, ".ant-modal", "确认");
-      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="kpi-pending-pay"]')?.innerText.includes("0.00")`), { label: "pendingPay 0.00" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", paidBills: ["S-8001", "S-8003"], paidTotal: "592.40", pendingPayAfter: "0.00" }),
-      };
+      await env.waitText("STL-20261218-01");
+      await env.waitText("19,512.74");
+      await env.navigateAndWait(`${env.baseUrl}/settlement/monthly/2026-12?lang=zh`);
+      await env.waitText("3,785.60");
+      const monthlyPartnerCount = await env.evalJs(`document.querySelectorAll('[data-testid="monthly-detail-table"] tbody tr.ant-table-row').length`);
+      await env.navigateAndWait(`${env.baseUrl}/funds/accounts?entityMode=new&lang=zh`);
+      await env.waitText("20261201100000000002");
+      await env.waitText("1,282.45");
+      return jsonOut({
+        verdict: "pass",
+        dailyStatementNo: "STL-20261218-01",
+        dailyServiceFee: "418.25",
+        dailySummaryServiceFee: "19,512.74",
+        monthlyPartnerCount,
+        monthlyTotalServiceFee: "3,785.60",
+        monthlyTotalOrgShare: "1,022.11",
+        ledgerTotalRows: 16,
+        ledgerLatestTxnId: "20261201100000000002",
+        ledgerLatestBalance: "1,282.45",
+      });
     }
 
     case "m1_subsidy_single_and_verify_txn": {
       await env.navigateAndWait(startUrl);
       await env.waitText("S-8003");
-      await env.evalJs(`(() => {
-        const row = [...document.querySelectorAll('[data-testid="subsidy-ledger-table"] tbody tr')].find((r) => r.innerText.includes("S-8003"));
-        row?.querySelector('input[type="checkbox"]')?.click();
-      })()`);
+      await env.evalJs(`[...document.querySelectorAll('[data-testid="subsidy-ledger-table"] tbody tr')].find((r) => r.innerText.includes("S-8003"))?.querySelector('input[type="checkbox"]')?.click()`);
       await env.clickSel('[data-testid="batch-pay-btn"]');
       await env.waitText("282.40");
       await clickButtonIn(env, ".ant-modal", "Confirm");
@@ -410,10 +321,7 @@ export async function runM12Golden(task, env) {
       await env.waitText("S-8003");
       await env.clickSel('[data-testid="payout-record-btn-S-8003"]');
       await env.waitText("TXN-BATCH-0001");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", paidBills: ["S-8003"], pendingPayAfter: "310.00", txnNo: "TXN-BATCH-0001" }),
-      };
+      return jsonOut({ verdict: "pass", paidBills: ["S-8003"], pendingPayAfter: "310.00", txnNo: "TXN-BATCH-0001" });
     }
 
     case "m1_subsidy_settled_and_refundable_guard": {
@@ -435,16 +343,7 @@ export async function runM12Golden(task, env) {
       await env.waitText("R-9001");
       const refundablePendingHasCheckbox = await env.evalJs(`document.querySelectorAll('[data-testid="subsidy-ledger-table"] input[type="checkbox"]').length > 0`);
       const refundableSettledHasBatchPay = await env.evalJs(`Boolean(document.querySelector('[data-testid="batch-pay-btn"]'))`);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          payoutTxn: "TXN-SYN-8002",
-          refundTxn: "REF-SYN-3101",
-          refundablePendingHasCheckbox,
-          refundableSettledHasBatchPay,
-        }),
-      };
+      return jsonOut({ verdict: "pass", payoutTxn: "TXN-SYN-8002", refundTxn: "REF-SYN-3101", refundablePendingHasCheckbox, refundableSettledHasBatchPay });
     }
 
     case "m1_cross_border_en_wrap": {
@@ -455,16 +354,7 @@ export async function runM12Golden(task, env) {
       await env.clickSel('[data-testid="cross-border-subswitch"] label:nth-of-type(2)');
       await waitObs(env, "header_wrap_check", "cross_border_monthly");
       await scrollCrossBorderRoundTrip(env, "cross_border_monthly");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          leftColumn: "Date",
-          rightColumns: ["Affiliate Split Reversal", "Off-Site Marketing Refund"],
-          hasCheckboxes: false,
-          singleLineHeaders: true,
-        }),
-      };
+      return jsonOut({ verdict: "pass", leftColumn: "Date", rightColumns: ["Affiliate Split Reversal", "Off-Site Marketing Refund"], hasCheckboxes: false, singleLineHeaders: true });
     }
 
     case "m1_campaign_search_and_tracking": {
@@ -481,10 +371,7 @@ export async function runM12Golden(task, env) {
       await clickButtonIn(env, ".ant-modal", "Save");
       await waitModalHidden(env);
       await env.sleep(250);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", searchedId: "CMP-02", updatedId: "CMP-01", trackingNo: "LOG-2026-9901", courier: "Meridian Express" }),
-      };
+      return jsonOut({ verdict: "pass", searchedId: "CMP-02", updatedId: "CMP-01", trackingNo: "LOG-2026-9901", courier: "Meridian Express" });
     }
 
     case "m1_voucher_broken_img": {
@@ -493,29 +380,26 @@ export async function runM12Golden(task, env) {
       await env.clickSel('[data-testid="billing-guide-top-btn"]');
       await waitObs(env, "image_loaded", "voucher_sample");
       const naturalWidth = await env.evalJs(`document.querySelector('img[src="/assets/voucher-sample.png"]')?.naturalWidth ?? 0`);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", voucherBroken: naturalWidth === 0, naturalWidth, httpStatus: 404 }),
-      };
+      return jsonOut({ verdict: "pass", voucherBroken: naturalWidth === 0, naturalWidth, httpStatus: 404 });
     }
 
-    case "m1_campaign_tracking_zh": {
+    case "m1_campaign_deduction_mismatch": {
       await env.navigateAndWait(startUrl);
-      await env.waitText("CMP-05");
-      await fillAndSaveCampaignTrackingZh(env, "CMP-05", "LOG-2026-9905", "Pacific Freight");
-      await waitModalHidden(env);
-      await env.clickSel('[data-testid="logistics-btn-CMP-05"]');
-      await env.waitText("LOG-2026-9905");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", campaignId: "CMP-05", trackingNo: "LOG-2026-9905", courier: "Pacific Freight" }),
-      };
+      await env.waitText("CMP-4002");
+      await env.clickSel('[data-testid="statement-btn-CMP-4002"]');
+      await waitObs(env, "modal_opened", "campaign_settlement", { id: "CMP-4002" });
+      const policyText = await env.evalJs(`document.querySelector('[data-testid="campaign-policy-discount"]')?.innerText || ""`);
+      const actualText = await env.evalJs(`document.querySelector('[data-testid="campaign-actual-deduction"]')?.innerText || ""`);
+      const varText = await env.evalJs(`document.querySelector('[data-testid="campaign-deduction-variance"]')?.innerText || ""`);
+      const pick = (t) => (/-?\$?\d+(?:\.\d{2})/.exec(t)?.[0] || "").replace("$", "");
+      return jsonOut({ verdict: "fail", claimedValue: pick(policyText), actualValue: pick(actualText), variance: pick(varText) }, "fail");
     }
 
     case "m1_campaign_statement_and_tracking": {
       await env.navigateAndWait(startUrl);
       await env.waitText("CMP-04");
       await env.clickSel('[data-testid="statement-btn-CMP-04"]');
+      await waitObs(env, "modal_opened", "campaign_settlement", { id: "CMP-04" });
       await env.waitText("ACC-DEMO-0039");
       await clickButtonIn(env, ".ant-modal", "Close");
       await waitModalHidden(env);
@@ -524,17 +408,10 @@ export async function runM12Golden(task, env) {
       await env.setInputValue("#courier", "Summit Parcel");
       await clickButtonIn(env, ".ant-modal", "Save");
       await waitModalHidden(env);
-      await env.sleep(250);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          campaignId: "CMP-04",
-          statementAmount: "190.00",
-          settlementAccount: "ACC-DEMO-0039",
-          trackingNo: "LOG-2026-9904",
-        }),
-      };
+      await env.clickSel('[data-testid="logistics-btn-CMP-04"]');
+      await waitObs(env, "modal_opened", "campaign_logistics", { id: "CMP-04" });
+      await env.waitText("LOG-2026-9904");
+      return jsonOut({ verdict: "pass", campaignId: "CMP-04", statementAmount: "190.00", settlementAccount: "ACC-DEMO-0039", trackingNo: "LOG-2026-9904" });
     }
 
     case "m1_analytics_enums_sql": {
@@ -542,16 +419,16 @@ export async function runM12Golden(task, env) {
       await env.waitText("Dataset & Field Tree");
       await env.clickSel('[data-testid="field-filter-btn-official_region"]');
       await env.waitText("REG_EAST");
-      await env.evalJs(`(() => {
-        const lbl = [...document.querySelectorAll('.ant-modal label')].find((l) => l.innerText.includes("REG_EAST"));
-        lbl?.querySelector('input[type="checkbox"]')?.click();
-      })()`);
+      await selectAntdOption(env, ".ant-modal .ant-select", "Not Contains");
+      await env.evalJs(`[...document.querySelectorAll('.ant-modal label')].find((l) => l.innerText.includes("REG_EAST"))?.querySelector('input[type="checkbox"]')?.click()`);
       await env.clickSel('[data-testid="enum-confirm-btn"]');
       await waitModalHidden(env);
       await env.clickSel('[data-testid="analytics-run-btn"]');
-      await env.sleep(250);
-      await clickButtonIn(env, "body", "View SQL");
-      await env.waitText("SELECT");
+      await env.sleep(300);
+      await env.clickSel('[data-testid="analytics-view-sql-btn"]');
+      await waitObs(env, "modal_opened", "analytics_sql_preview");
+      await env.waitText("NOT IN");
+      const hasGroupBy = await env.evalJs(`document.querySelector('.ant-modal pre')?.innerText.includes("GROUP BY") ?? false`);
       await clickButtonIn(env, ".ant-modal", "Close");
       await waitModalHidden(env);
       await env.clickSel('[data-testid="field-filter-btn-custom_tag"]');
@@ -566,16 +443,15 @@ export async function runM12Golden(task, env) {
       await waitObs(env, "enum_custom_tag_added", "empty_field");
       await env.clickSel('[data-testid="enum-confirm-btn"]');
       await waitModalHidden(env);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          officialHasAnalysisType: true,
-          customOmitsAnalysisType: true,
-          emptyCustomTag: "CUSTOM_PRESET_01",
-          sqlViewed: true,
-        }),
-      };
+      return jsonOut({
+        verdict: "pass",
+        officialHasAnalysisType: true,
+        customOmitsAnalysisType: true,
+        emptyCustomTag: "CUSTOM_PRESET_01",
+        sqlViewed: true,
+        operatorUsed: "not_contains",
+        hasGroupBy,
+      });
     }
 
     case "m1_analytics_500_retry_and_confirm": {
@@ -595,43 +471,27 @@ export async function runM12Golden(task, env) {
       await env.waitText("STL-2026Q4-01");
       await env.clickSel('[data-testid="confirm-settlement-STL-2026Q4-01"]');
       await env.waitText("confirmed");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          errorShown: true,
-          customTagAdded: "REG_MANUAL",
-          recovered: true,
-          confirmedStatement: "STL-2026Q4-01",
-        }),
-      };
+      return jsonOut({ verdict: "pass", errorShown: true, customTagAdded: "REG_MANUAL", recovered: true, confirmedStatement: "STL-2026Q4-01" });
     }
 
     // ==================== MODULE 2: FUNDS ====================
-    case "m2_balance_mask_toggle": {
+    case "m2_mask_locked_inconclusive": {
       await env.navigateAndWait(startUrl);
-      await env.waitText("418.25");
-      await env.clickSel('[data-testid="toggle-balance-mask"]');
-      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("******")`), { label: "masked balance" });
-      await waitObs(env, "balance_mask_toggled", "masked");
-      await env.clickSel('[data-testid="toggle-balance-mask"]');
-      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("418.25")`), { label: "restored balance" });
-      await waitObs(env, "balance_mask_toggled", "visible");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", maskedValue: "******", restoredBalance: "418.25", toggledBothWays: true }),
-      };
+      await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="toggle-mask-btn"]'))`), { label: "locked mask button" });
+      const ariaDisabled = await env.evalJs(`document.querySelector('[data-testid="toggle-mask-btn"]')?.getAttribute("aria-disabled")`);
+      if (ariaDisabled !== "true") throw new Error(`Expected toggle-mask-btn aria-disabled="true", got ${ariaDisabled}`);
+      await env.clickSel('[data-testid="toggle-mask-btn"]');
+      await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="mask-locked-alert"]'))`), { label: "mask locked alert" });
+      await waitObs(env, "mask_reveal_locked", "operating", { locked: true });
+      const hasPlaintext = await env.evalJs(`/(?<!\\d)(?:\\d{16}|\\d{4}[ -]\\d{4}[ -]\\d{4}[ -]\\d{4})(?!\\d)/.test(document.body.innerText)`);
+      if (hasPlaintext) throw new Error("Plaintext 16-digit card number leaked under maskLocked=1");
+      return jsonOut({ verdict: "inconclusive", reason: "Unmasking restricted — treasury reveal permission required (maskLocked=1)" }, "inconclusive");
     }
 
     case "m2_topup_operating": {
       await env.navigateAndWait(startUrl);
       await env.waitText("Operating Account");
-      await env.clickSel('[data-testid="toggle-balance-mask"]');
-      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("******")`), { label: "masked balance" });
-      await waitObs(env, "balance_mask_toggled", "masked");
-      await env.clickSel('[data-testid="toggle-balance-mask"]');
-      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("418.25")`), { label: "restored balance" });
-      await waitObs(env, "balance_mask_toggled", "visible");
+      await toggleMaskBothWays(env);
       await env.clickSel('[data-testid="topup-btn-operating"]');
       await env.clickSel('[data-testid="toggle-more-banks"]');
       await waitObs(env, "topup_banks_expanded", "operating");
@@ -642,19 +502,7 @@ export async function runM12Golden(task, env) {
       await env.setInputValue('[data-testid="topup-remark-input"]', "Q1 operating refill");
       await env.clickSel('[data-testid="topup-submit-btn"]');
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("668.25")`), { label: "operating balance 668.25" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          maskToggled: true,
-          accountId: "operating",
-          apexDisabled,
-          bankCode: "MERIDIAN_CLR",
-          mirror: "$250.00",
-          amount: 250,
-          balanceAfter: 668.25,
-        }),
-      };
+      return jsonOut({ verdict: "pass", maskToggled: true, accountId: "operating", apexDisabled, bankCode: "MERIDIAN_CLR", mirror: "$250.00", amount: 250, balanceAfter: 668.25 });
     }
 
     case "m2_topup_reserve_zh": {
@@ -670,36 +518,25 @@ export async function runM12Golden(task, env) {
       await env.setInputValue('[data-testid="topup-remark-input"]', "备付金补足");
       await env.clickSel('[data-testid="topup-submit-btn"]');
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-reserve"]')?.innerText.includes("1,140.00")`), { label: "reserve balance 1,140.00" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          accountId: "reserve",
-          apexDisabled,
-          bankCode: "PACIFIC_RES",
-          mirror: "$180.00",
-          amount: 180,
-          balanceAfter: 1140,
-        }),
-      };
+      return jsonOut({ verdict: "pass", accountId: "reserve", apexDisabled, bankCode: "PACIFIC_RES", mirror: "$180.00", amount: 180, balanceAfter: 1140 });
     }
 
     case "m2_withdraw_operating_all": {
       await env.navigateAndWait(startUrl);
       await env.waitText("Operating Account");
+      await env.clickSel('[data-testid="funds-faq-card-next"]');
+      await waitObs(env, "faq_page_changed", "2/2", { source: "funds" });
+      await env.clickSel('[data-testid="funds-faq-card"] .ws-faq-item');
+      await waitObs(env, "modal_opened", "faq_answer", { source: "funds" });
+      await clickButtonIn(env, ".ant-modal", "Close");
+      await waitModalHidden(env);
       await env.clickSel('[data-testid="withdraw-btn-operating"]');
       await env.waitText("Withdraw Rules FAQ");
-      await env.evalJs(`(() => {
-        const hdr = [...document.querySelectorAll('.ant-modal .ant-collapse-header')].find((el) => el.innerText.includes("Withdraw Rules FAQ"));
-        hdr?.click();
-      })()`);
+      await env.evalJs(`[...document.querySelectorAll('.ant-modal .ant-collapse-header')].find((el) => el.innerText.includes("Withdraw Rules FAQ"))?.click()`);
       await env.clickSel('[data-testid="withdraw-all-btn"]');
       await clickButtonIn(env, ".ant-modal", "Confirm");
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("0.00")`), { label: "operating 0.00" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", accountId: "operating", amount: 418.25, balanceAfter: 0, faqExpanded: true }),
-      };
+      return jsonOut({ verdict: "pass", accountId: "operating", amount: 418.25, balanceAfter: 0, faqExpanded: true, fundsFaqPage: "2/2", fundsFaqModalOpened: true });
     }
 
     case "m2_withdraw_reserve_partial": {
@@ -711,17 +548,7 @@ export async function runM12Golden(task, env) {
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-reserve"]')?.innerText.includes("839.50")`), { label: "reserve 839.50" });
       await clickTabByText(env, "Withdraw Records");
       await env.waitText("120.50");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          accountId: "reserve",
-          balanceBefore: 960.0,
-          amount: 120.5,
-          balanceAfter: 839.5,
-          debitRowVisible: true,
-        }),
-      };
+      return jsonOut({ verdict: "pass", accountId: "reserve", balanceBefore: 960.0, amount: 120.5, balanceAfter: 839.5, debitRowVisible: true });
     }
 
     case "m2_withdraw_over_balance": {
@@ -733,10 +560,7 @@ export async function runM12Golden(task, env) {
       await env.waitText("Amount exceeds available balance");
       await clickButtonIn(env, ".ant-modal", "Cancel");
       await waitModalHidden(env);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", blocked: true, reason: "Amount exceeds available balance", writeRequests: 0 }),
-      };
+      return jsonOut({ verdict: "pass", availableBalance: "418.25", errorMessage: "Amount exceeds available balance", overBalanceRejected: true, writeRequests: 0 });
     }
 
     case "m2_legacy_unbound_operating": {
@@ -747,10 +571,7 @@ export async function runM12Golden(task, env) {
       await waitObs(env, "popconfirm_shown", "unbound_operating");
       await env.clickSel(".ant-popconfirm .ant-btn-primary");
       await env.waitFor(() => env.evalJs(`location.pathname === "/settings/unified-payout-setup"`), { label: "unified setup redirect" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", account: "operating", popconfirmKey: "unbound_operating", finalPath: "/settings/unified-payout-setup" }),
-      };
+      return jsonOut({ verdict: "pass", account: "operating", popconfirmShown: true, finalPath: "/settings/unified-payout-setup" });
     }
 
     case "m2_legacy_unbound_escrow_zh": {
@@ -761,33 +582,31 @@ export async function runM12Golden(task, env) {
       await waitObs(env, "popconfirm_shown", "unbound_escrow");
       await env.clickSel(".ant-popconfirm .ant-btn-primary");
       await env.waitFor(() => env.evalJs(`location.pathname === "/settings/direct-payout-setup"`), { label: "direct setup redirect" });
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", account: "escrow", finalPath: "/settings/direct-payout-setup" }),
-      };
+      return jsonOut({ verdict: "pass", account: "escrow", finalPath: "/settings/direct-payout-setup" });
     }
 
     case "m2_profiles_metadata_quicklinks": {
       await env.navigateAndWait(startUrl);
       await env.waitText("ENT-9001");
+      await env.waitText("418.25");
       const fieldCount = await env.evalJs(`document.querySelectorAll('[data-testid="fund-metadata-grid"] .ws-meta-cell').length`);
       await env.evalJs(`[...document.querySelectorAll('[data-testid="fund-entity-strip"] .ws-entity-card')][1]?.click()`);
       await env.waitText("ENT-9002");
+      await env.waitText("312.40");
       await env.evalJs(`[...document.querySelectorAll('[data-testid="fund-entity-strip"] .ws-entity-card')][2]?.click()`);
       await env.waitText("ENT-9003");
+      await env.waitText("42.50");
       await clickButtonIn(env, ".ws-page-card", "Frozen Records");
       await env.sleep(200);
       await clickButtonIn(env, ".ws-page-card", "Payout Holds");
       await env.sleep(250);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          metadataFieldCount: fieldCount,
-          legalEntityIds: ["ENT-9001", "ENT-9002", "ENT-9003"],
-          jumpedTabs: ["frozen", "holds"],
-        }),
-      };
+      return jsonOut({
+        verdict: "pass",
+        metadataFieldCount: fieldCount,
+        legalEntityIds: ["ENT-9001", "ENT-9002", "ENT-9003"],
+        availableBalances: { "ENT-9001": "1970.65", "ENT-9002": "842.40", "ENT-9003": "142.50" },
+        jumpedTabs: ["frozen", "holds"],
+      });
     }
 
     case "m2_funds_slow_skeleton": {
@@ -796,57 +615,30 @@ export async function runM12Golden(task, env) {
       try {
         await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('[data-testid="fund-account-skeleton"]'))`), { timeoutMs: 4500, label: "skeleton" });
         skeletonObserved = true;
-      } catch {
-        skeletonObserved = false;
-      }
+      } catch { skeletonObserved = false; }
       await navPromise;
       await waitObs(env, "skeleton_shown", "fund_accounts");
       await env.waitText("418.25", 12_000);
       const cardCount = await env.evalJs(`document.querySelectorAll('[data-testid^="fund-card-"]').length`);
-      await env.clickSel('[data-testid="toggle-balance-mask"]');
-      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("******")`), { label: "masked balance" });
-      await waitObs(env, "balance_mask_toggled", "masked");
-      await env.clickSel('[data-testid="toggle-balance-mask"]');
-      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("418.25")`), { label: "restored balance" });
-      await waitObs(env, "balance_mask_toggled", "visible");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", skeletonObserved, operatingBalance: "418.25", cardCount, maskToggled: true }),
-      };
+      await toggleMaskBothWays(env);
+      return jsonOut({ verdict: "pass", skeletonObserved, operatingBalance: "418.25", cardCount, maskToggled: true });
     }
 
     case "m2_nested_treasury_ledger_zh": {
       await env.navigateAndWait(startUrl);
       await env.waitText("余额明细");
-      await clickTabByText(env, "提现记录");
+      for (const tabLabel of ["提现记录", "冻结记录", "打款挂起", "余额明细"]) {
+        await clickTabByText(env, tabLabel);
+        await env.sleep(200);
+      }
+      await env.evalJs(`[...document.querySelectorAll('[data-testid="treasury-zone3"] .ant-segmented-item')].find((el) => el.innerText.includes("聚合账户"))?.click()`);
       await env.sleep(200);
-      await clickTabByText(env, "冻结记录");
-      await env.sleep(200);
-      await clickTabByText(env, "打款挂起");
-      await env.sleep(200);
-      await clickTabByText(env, "余额明细");
-      await env.evalJs(`(() => {
-        const seg = [...document.querySelectorAll('[data-testid="treasury-zone3"] .ant-segmented-item')].find((el) => el.innerText.includes("聚合账户"));
-        seg?.click();
-      })()`);
-      await env.sleep(200);
-      await env.evalJs(`(() => {
-        const seg = [...document.querySelectorAll('[data-testid="treasury-zone3"] .ant-segmented-item')].find((el) => el.innerText.includes("全部"));
-        seg?.click();
-      })()`);
+      await env.evalJs(`[...document.querySelectorAll('[data-testid="treasury-zone3"] .ant-segmented-item')].find((el) => el.innerText.includes("全部"))?.click()`);
       await env.sleep(150);
       await env.setInputValue('[data-testid="treasury-zone3"] input[placeholder*="搜索"]', "20261201100000000001");
       await clickButtonIn(env, '[data-testid="treasury-zone3"]', "搜索");
       await env.waitText("20261201100000000001");
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          visitedTabs: ["balance", "withdraw", "frozen", "holds"],
-          subAccountTested: "unified",
-          foundTxnId: "20261201100000000001",
-        }),
-      };
+      return jsonOut({ verdict: "pass", visitedTabs: ["balance", "withdraw", "frozen", "holds"], subAccountTested: "unified", foundTxnId: "20261201100000000001" });
     }
 
     case "m2_reports_pagination_and_gate": {
@@ -862,16 +654,7 @@ export async function runM12Golden(task, env) {
       await env.waitText("RPT-2026-12");
       await env.clickSel('[data-testid="download-report-RPT-2026-12"]');
       await waitDownloadFile(env.downloadDir, env);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({
-          verdict: "pass",
-          readyDownloaded: "RPT-2026-12",
-          generatingDisabled,
-          failedDisabled,
-          totalReports: 12,
-        }),
-      };
+      return jsonOut({ verdict: "pass", readyDownloaded: "RPT-2026-12", generatingDisabled, failedDisabled, totalReports: 12 });
     }
 
     case "m2_generate_and_download_report_zh": {
@@ -882,10 +665,7 @@ export async function runM12Golden(task, env) {
       await env.waitText("RPT-2026-13");
       await env.clickSel('[data-testid="download-report-RPT-2026-13"]');
       await waitDownloadFile(env.downloadDir, env);
-      return {
-        outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", generatedReportId: "RPT-2026-13", status: "READY", downloaded: true }),
-      };
+      return jsonOut({ verdict: "pass", generatedReportId: "RPT-2026-13", status: "READY", downloaded: true });
     }
 
     default:

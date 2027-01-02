@@ -938,3 +938,43 @@ test("runCliTask polls ui.json until stable on multi-turn timeout even when Turn
   assert.equal(res.sessionJson.messages.length, 2);
   assert.equal(res.sessionJson.messages[1].toolCalls[0].id, "t2");
 });
+
+test("runCliTask passes --host-tools artifacts-only by default on first and resume turns and allows override", async (t) => {
+  const dir = await makeTempDir(t, "asd-ht-args-");
+  const argsFile = path.join(dir, "args.jsonl");
+  const cliEntry = path.join(dir, "cli.mjs");
+  await fsp.writeFile(
+    cliEntry,
+    `import fs from "node:fs";
+const argv = process.argv.slice(2);
+if (argv[0] === "task" && argv[1] === "run") {
+  fs.appendFileSync(${JSON.stringify(argsFile)}, JSON.stringify(argv) + "\\n");
+  if (!argv.includes("--session-id")) {
+    process.stdout.write(JSON.stringify({ status: "needs_input", sessionId: "sess-ht", outcome: "needs_input", pendingQuestion: { id: "q1" } }));
+    process.exitCode = 3;
+  } else {
+    process.stdout.write(JSON.stringify({ status: "completed", sessionId: "sess-ht", outcome: "pass" }));
+    process.exitCode = 0;
+  }
+} else if (argv[0] === "sessions" && argv[1] === "show") {
+  process.stdout.write(JSON.stringify({ session: { sessionId: "sess-ht", messages: [] } }));
+}
+`,
+    "utf8",
+  );
+  await runCliTask(
+    { id: "ht-default", prompt: "check" },
+    { target: TARGET, cliEntry, dataDir: dir, answerPolicy: { mode: "static", answer: "yes" } },
+  );
+  await runCliTask(
+    { id: "ht-none", prompt: "check" },
+    { target: TARGET, cliEntry, dataDir: dir, hostToolsMode: "none" },
+  );
+  const lines = (await fsp.readFile(argsFile, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(lines.length, 3);
+  for (const [idx, expected] of [[0, "artifacts-only"], [1, "artifacts-only"], [2, "none"]]) {
+    const pos = lines[idx].indexOf("--host-tools");
+    assert.ok(pos >= 0, `turn ${idx} missing --host-tools`);
+    assert.equal(lines[idx][pos + 1], expected);
+  }
+});

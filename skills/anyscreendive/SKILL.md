@@ -50,14 +50,14 @@ anyscreendive devices remove --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 ```bash
 anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --prompt "Verify home page loads" --url https://example.com --timeout 900 --json
 anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --app <APP_ID_OR_PACKAGE> --prompt "Verify main screen" --json
-anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --prompt-file ./case.txt --new-session --force --async --json
+anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --prompt-file ./case.txt --host-tools artifacts-only --new-session --force --async --json
 anyscreendive task run --plugin <PLUGIN_ID> --device <DEVICE_ID> --session-id <SESSION_ID> --answer "value" --json
 anyscreendive task status --plugin <PLUGIN_ID> --device <DEVICE_ID> --task-id <TASK_ID> --json
 anyscreendive task stop --plugin <PLUGIN_ID> --device <DEVICE_ID> --json
 ```
 
 - Always pass `--json` for structured automation output on `stdout` (progress logs stream to `stderr`); errors exit non-zero and still emit `{ ok: false, errorCode, error }` JSON on `stdout`.
-- `--timeout` is in **seconds** (default `900`), with a `+10s` client polling buffer before calling `task stop` and fetching the flushed snapshot. Pass `--url <URL>` to append a target URL when absent from the prompt, `--app <APP_ID_OR_PACKAGE>` to resolve an app identifier via the configured `appCatalog`, `--new-session` to start a fresh conversation, or `--force` to supersede an active run on the same device.
+- `--timeout` is in **seconds** (default `900`), with a `+10s` client polling buffer before calling `task stop` and fetching the flushed snapshot. Pass `--url <URL>` to append a target URL when absent from the prompt, `--app <APP_ID_OR_PACKAGE>` to resolve an app identifier via the configured `appCatalog`, `--host-tools <full|artifacts-only|none>` to sandbox Pi host tools (default `full`), `--new-session` to start a fresh conversation, or `--force` to supersede an active run on the same device.
 - On exit code `3`, read `pendingQuestion` and resume with `--session-id <SESSION_ID> --answer <TEXT>` (or `--answer-file <PATH>`).
 - In Pi, use `run_skydive_case` with `goal` (or `prompt`) and optional `url` / `viewport` for web setup. Use `record_run_review` to persist a completed run review. The Skydive engine exposes this persistence through `python -m skydive_ext review <RUN_DIR> --payload-file <JSON_FILE>`, which returns `0` on success or `1` on a review failure.
 - Do not blindly retry tasks when `hasWriteAction` is `true` or after a `504` `outcomeUnknown: true` timeout.
@@ -109,5 +109,5 @@ anyscreendive doctor --json
 - `serve --remote` defaults to `--host 0.0.0.0 --tls auto` (custom -> ACME HTTP-01/DNS-01 -> Tailscale -> auto Local CA). In `local-ca` mode, plaintext HTTP `/` redirects (`302`) to the built-in `/setup` onboarding page and serves `/tls/ca.crt` directly. Pass optional `--password <pw>` (or `ANYSCREENDIVE_PASSWORD`); otherwise the first remote HTTPS browser visit prompts to create a passcode (`>= 6` chars).
 - `auth set-password` / `auth reset-password` manage the persisted scrypt passcode hash (`<configDir>/remote-auth.json`, `0o600`); `reset-password` returns the server to first-run setup.
 - `tls trust-cmd` prints the CA SHA-256 fingerprint and ready-to-paste client trust one-liners (remote `/tls/ca.crt` fetch+verify when Core is running).
-- `doctor` checks Node 24, Core status, Python 3.12+ (`.venv` + imports), `chrome` (incl. `CHROME_PATH`, Playwright cache, and Linux userns sandbox auto-mode), `adb` (incl. `unauthorized`/`no permissions` udev hints), `scrcpy-server`, `ffmpeg`, `tls` (tier, SANs, expiry, SHA-256 fingerprint), and LLM configuration, exiting `1` on required blockers (`node < 24` or missing Python/Skydive).
+- `doctor` checks Node 24, Core status, Python 3.12+ (`.venv` + imports), `chrome` (incl. `CHROME_PATH`, Playwright cache, and Linux userns sandbox auto-mode), Linux `chrome-libs` (missing shared `.so` libs), Linux `zh-fonts` (CJK rendering), `adb` (incl. `unauthorized`/`no permissions` udev hints), `scrcpy-server`, `ffmpeg` with H.264 encoder availability (`libx264` / `libopenh264` / `h264_*` for browser-playable crash-safe segmented MP4 recording), `tls` (tier, SANs, expiry, SHA-256 fingerprint), and LLM configuration, exiting `1` on required blockers (`node < 24` or missing Python/Skydive). On HTTP LAN or non-WebCodecs browsers, the Workbench automatically falls back to an adaptive JPEG frame pump.
 - `asd` is a drop-in alias for `anyscreendive` across all commands above.

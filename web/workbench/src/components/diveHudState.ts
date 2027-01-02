@@ -1,4 +1,4 @@
-import type { SwiftChatState, SwiftRunCard, SwiftToolCallItem } from "../chat/types.ts";
+import { isStageSuperseded, resolveActiveStageIndex, type SwiftChatState, type SwiftRunCard, type SwiftToolCallItem } from "../chat/types.ts";
 import { formatActionLabel, formatHudActionSummary } from "../chat/lib/runCardFormatters.ts";
 
 export interface DerivedDiveHUDState {
@@ -17,6 +17,7 @@ export interface ChatRunHint {
   readonly hasPendingQuestion?: boolean;
   readonly pendingQuestionTitle?: string | null;
   readonly activeRunStatus?: string | null;
+  readonly activeStageIndex?: number | null;
   readonly stagesPassed?: number;
   readonly totalStages?: number;
   readonly compilingRepairRound?: number | null;
@@ -101,8 +102,26 @@ export function extractChatRunHint(
     toolProgress ||
     null;
   const toolStageTotal = typeof activeTool?.stageTotal === "number" && activeTool.stageTotal > 0 ? activeTool.stageTotal : 0;
-  const toolStagePassed =
-    typeof activeTool?.stageIndex === "number" && activeTool.stageIndex >= 1 ? activeTool.stageIndex - 1 : 0;
+  const toolStageIndex =
+    typeof activeTool?.stageIndex === "number" && activeTool.stageIndex >= 1 ? Math.trunc(activeTool.stageIndex) : null;
+  const toolStagePassed = toolStageIndex !== null ? toolStageIndex - 1 : 0;
+  let activeStageIndex: number | null = toolStageIndex;
+  if (activeCard) {
+    const realStages = (activeCard.stages ?? []).filter((s) => s.index > 0);
+    const activeNonSuperseded = realStages.filter((s) => !isStageSuperseded(s));
+    const resolvedIdx = realStages.length > 0 ? resolveActiveStageIndex(realStages, lastTick) : 0;
+    let maxActiveExecIdx = 0;
+    for (const s of activeNonSuperseded) {
+      if ((s.execDone || s.auditPassed != null) && s.index > maxActiveExecIdx) maxActiveExecIdx = s.index;
+    }
+    const lastTickIdx =
+      lastTick && typeof lastTick.stage === "number" && lastTick.stage > 0
+        && (!activeNonSuperseded.length || activeNonSuperseded.some((s) => s.index === lastTick.stage))
+        ? Math.trunc(lastTick.stage)
+        : 0;
+    const candidate = Math.max(resolvedIdx, maxActiveExecIdx, lastTickIdx);
+    activeStageIndex = candidate > 0 ? candidate : null;
+  }
   const fallbackThinkingStart =
     typeof state.activeThinkingDurationMs === "number" && Number.isFinite(state.activeThinkingDurationMs) && state.activeThinkingDurationMs > 0
       ? Date.now() - state.activeThinkingDurationMs
@@ -115,6 +134,7 @@ export function extractChatRunHint(
     hasPendingQuestion: Boolean(state.pendingQuestion),
     pendingQuestionTitle: state.pendingQuestion?.title ?? state.pendingQuestion?.prompt ?? null,
     activeRunStatus: activeCard?.status ?? (activeTool?.phase === "compiling" ? "compiling" : null),
+    activeStageIndex,
     stagesPassed: activeCard?.totalStages ? (activeCard.stagesPassed ?? 0) : toolStagePassed,
     totalStages: activeCard?.totalStages || toolStageTotal,
     compilingRepairRound: activeCard?.compilingRepairRound ?? null,
@@ -137,6 +157,7 @@ export function isSameChatRunHint(a: ChatRunHint | null, b: ChatRunHint | null):
     a.hasPendingQuestion === b.hasPendingQuestion &&
     a.pendingQuestionTitle === b.pendingQuestionTitle &&
     a.activeRunStatus === b.activeRunStatus &&
+    a.activeStageIndex === b.activeStageIndex &&
     a.stagesPassed === b.stagesPassed &&
     a.totalStages === b.totalStages &&
     a.compilingRepairRound === b.compilingRepairRound &&
@@ -203,7 +224,11 @@ export function deriveDiveHUDState(
   }
   const totalStages = chatHint?.totalStages ?? 0;
   if (totalStages > 0) {
-    const current = Math.min(totalStages, (chatHint?.stagesPassed ?? 0) + 1);
+    const resolvedCurrent =
+      typeof chatHint?.activeStageIndex === "number" && Number.isFinite(chatHint.activeStageIndex) && chatHint.activeStageIndex >= 1
+        ? Math.trunc(chatHint.activeStageIndex)
+        : (chatHint?.stagesPassed ?? 0) + 1;
+    const current = Math.max(1, Math.min(totalStages, resolvedCurrent));
     const cleanedAction =
       formatHudActionSummary(chatHint?.latestTickSummary, { dropRunProgressEcho: true }) ??
       formatHudActionSummary(chatHint?.harnessStatus, { dropRunProgressEcho: true });

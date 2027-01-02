@@ -4,12 +4,12 @@ import { chatPick, useChatLang } from "../lib/chatI18n";
 import { formatStageFailureBadge } from "../lib/runCardFormatters";
 import { cx } from "../lib/ui";
 import {
-  formatCompactTime, getSourceTimelineSec, hasMaskedMultiKeyPointFailure,
+  classifyAssertionEntryBucket, formatCompactTime, getSourceTimelineSec, hasMaskedMultiKeyPointFailure,
   resolveKeyPointTargetSec, resolveStageTargetSec, type RunVideoSource,
 } from "../lib/videoSourceResolver";
 import {
-  isInconclusiveVerdict, isKeyPointInconclusive, isRunCardInconclusive, resolveStageVerdict,
-  type SwiftKeyPointItem, type SwiftKeyPointReviewItem, type SwiftRunCard,
+  isInconclusiveVerdict, isKeyPointInconclusive, isRunCardInconclusive,
+  resolveStageVerdict, type SwiftKeyPointItem, type SwiftKeyPointReviewItem, type SwiftRunCard,
   type SwiftStageItem, type SwiftStageReviewItem,
 } from "../types";
 import { AuditEvidenceStrip } from "./AuditEvidenceStrip";
@@ -199,10 +199,12 @@ export function buildAssertionEntries(params: {
   activeRowKey: string | null;
   canSeek: boolean;
   onSeek: SeekHandler;
+  card?: Pick<SwiftRunCard, "status" | "outcome" | "stages" | "piReview">;
 }) {
-  const { displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, onSeek } = params;
+  const { displayRows, reviewByStage, targetByStage, activeRowKey, canSeek, onSeek, card } = params;
   const attentionEntries: Array<{ key: string; node: ReactNode }> = [];
   const passedEntries: Array<{ key: string; node: ReactNode }> = [];
+  const archivedEntries: Array<{ key: string; node: ReactNode }> = [];
 
   const mkStage = (
     rowKey: string,
@@ -288,11 +290,18 @@ export function buildAssertionEntries(params: {
       }
     } else {
       const k = `stage:${st.index}`;
-      (resolveStageVerdict(st) === "pass" && (!rev || rev.agrees) ? passedEntries : attentionEntries)
+      const bucket = classifyAssertionEntryBucket({
+        stage: st,
+        source: src,
+        reviewAgrees: !rev || rev.agrees,
+        card,
+        allStages: displayRows,
+      });
+      (bucket === "passed" ? passedEntries : bucket === "archived" ? archivedEntries : attentionEntries)
         .push({ key: k, node: mkStage(k, st, rev, src) });
     }
   }
-  return { attentionEntries, passedEntries };
+  return { attentionEntries, passedEntries, archivedEntries };
 }
 
 export function RunVideoControlsBar({
@@ -352,17 +361,19 @@ export function RunAssertionListPanel(props: {
   abortedBeforeFirst: boolean;
   attentionEntries: ReadonlyArray<{ key: string; node: ReactNode }>;
   passedEntries: ReadonlyArray<{ key: string; node: ReactNode }>;
+  archivedEntries?: ReadonlyArray<{ key: string; node: ReactNode }>;
   activeRowKey: string | null;
   canSeek: boolean;
   onSeek: SeekHandler;
 }) {
   const {
     card, displayRows, assertStages, toolNotes, targetByStage, counts,
-    abortedBeforeFirst, attentionEntries, passedEntries, activeRowKey, canSeek, onSeek,
+    abortedBeforeFirst, attentionEntries, passedEntries, archivedEntries = [], activeRowKey, canSeek, onSeek,
   } = props;
   const assertListRef = useRef<HTMLDivElement | null>(null);
   const [hasMoreBelow, setHasMoreBelow] = useState(false);
   const [showPassedRows, setShowPassedRows] = useState(false);
+  const [showArchivedRows, setShowArchivedRows] = useState(false);
 
   const updateScrollFade = useCallback(() => {
     const el = assertListRef.current;
@@ -383,6 +394,12 @@ export function RunAssertionListPanel(props: {
       setShowPassedRows(true);
     }
   }, [shouldCollapsePassed, activeRowKey, showPassedRows, passedEntries]);
+
+  useEffect(() => {
+    if (archivedEntries.length > 0 && activeRowKey && !showArchivedRows && archivedEntries.some((e) => e.key === activeRowKey)) {
+      setShowArchivedRows(true);
+    }
+  }, [archivedEntries, activeRowKey, showArchivedRows]);
 
   const isZeroStageCrash =
     card.totalStages === 0 && (card.status === "failed" || card.status === "interrupted");
@@ -459,6 +476,23 @@ export function RunAssertionListPanel(props: {
                 {showPassedRows && passedEntries.map((e) => e.node)}
               </>
             ) : passedEntries.map((e) => e.node)}
+            {archivedEntries.length > 0 && (
+              <details
+                className="mt-0.5"
+                open={showArchivedRows}
+                onToggle={(e) => setShowArchivedRows(e.currentTarget.open)}
+              >
+                <summary className="cursor-pointer select-none py-0.5 text-[11.5px] font-medium text-chat-tertiary tabular">
+                  {chatPick(
+                    `Show ${archivedEntries.length} superseded / not-run item${archivedEntries.length === 1 ? "" : "s"}`,
+                    `展开 ${archivedEntries.length} 项已覆盖或未执行记录`,
+                  )}
+                </summary>
+                <div className="flex flex-col gap-[7px] pt-1.5">
+                  {archivedEntries.map((e) => e.node)}
+                </div>
+              </details>
+            )}
           </>
         ) : (
           <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">

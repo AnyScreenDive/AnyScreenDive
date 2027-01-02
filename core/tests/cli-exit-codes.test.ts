@@ -19,6 +19,7 @@ let server: http.Server;
 let mode: "pass" | "inconclusive" | "needs_input" | "stuck" = "pass";
 let stopHits = 0;
 let lastSessionShowUrl = "";
+let lastTaskPostBody: Record<string, unknown> | null = null;
 
 function makeHealth(port: number) {
   return {
@@ -98,44 +99,53 @@ before(async () => {
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/tasks") {
-      if (mode === "needs_input") {
+      let bodyText = "";
+      req.on("data", (chunk) => { bodyText += String(chunk); });
+      req.on("end", () => {
+        try {
+          lastTaskPostBody = JSON.parse(bodyText) as Record<string, unknown>;
+        } catch {
+          lastTaskPostBody = null;
+        }
+        if (mode === "needs_input") {
+          res.statusCode = 202;
+          res.end(
+            JSON.stringify({
+              ok: true,
+              task: {
+                taskId: "t-3",
+                pluginId: "demo-plug",
+                deviceId: "dev-1",
+                sessionId: "sess-3",
+                status: "needs_input",
+                pendingQuestion: {
+                  requestId: "q-1",
+                  kind: "text",
+                  title: "OTP",
+                  prompt: "Enter verification code",
+                },
+                isTerminal: false,
+              },
+            }),
+          );
+          return;
+        }
         res.statusCode = 202;
         res.end(
           JSON.stringify({
             ok: true,
             task: {
-              taskId: "t-3",
+              taskId: mode === "pass" ? "t-0" : mode === "stuck" ? "t-stuck" : "t-1",
               pluginId: "demo-plug",
               deviceId: "dev-1",
-              sessionId: "sess-3",
-              status: "needs_input",
-              pendingQuestion: {
-                requestId: "q-1",
-                kind: "text",
-                title: "OTP",
-                prompt: "Enter verification code",
-              },
-              isTerminal: false,
+              sessionId: "sess-1",
+              status: mode === "pass" ? "completed" : mode === "stuck" ? "running" : "inconclusive",
+              ...(mode === "stuck" ? {} : { outcome: mode === "pass" ? "pass" : "inconclusive" }),
+              isTerminal: mode !== "stuck",
             },
           }),
         );
-        return;
-      }
-      res.statusCode = 202;
-      res.end(
-        JSON.stringify({
-          ok: true,
-          task: {
-            taskId: mode === "pass" ? "t-0" : mode === "stuck" ? "t-stuck" : "t-1",
-            pluginId: "demo-plug",
-            deviceId: "dev-1",
-            sessionId: "sess-1",
-            status: mode === "pass" ? "completed" : mode === "stuck" ? "running" : "inconclusive",
-            ...(mode === "stuck" ? {} : { outcome: mode === "pass" ? "pass" : "inconclusive" }),
-            isTerminal: mode !== "stuck",
-          },
-        }),
-      );
+      });
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/tasks/stop") {
@@ -473,4 +483,14 @@ test("task run polling tolerates transient poll failures and completes cleanly",
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("CLI validates --host-tools and forwards hostToolsMode to POST /api/v1/tasks", async () => {
+  const invalid = await invokeCli(["task", "run", "--plugin", "demo-plug", "--device", "dev-1", "--prompt", "hi", "--host-tools", "bogus", "--json"]);
+  assert.equal(invalid.code, EXIT_USAGE);
+  mode = "pass";
+  lastTaskPostBody = null;
+  const ok = await invokeCli(["task", "run", "--plugin", "demo-plug", "--device", "dev-1", "--prompt", "hi", "--host-tools", "artifacts-only", "--json"]);
+  assert.equal(ok.code, EXIT_OK);
+  assert.equal((lastTaskPostBody as Record<string, unknown> | null)?.hostToolsMode, "artifacts-only");
 });

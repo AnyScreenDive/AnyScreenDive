@@ -688,6 +688,17 @@ def build_unified_report_data(
             r_sids = list(rt.get("stage_indices") or []) or ([int(s["index"]) for s in stages_out] if rescued_rt and rid == str(rescued_rt.get("retry_run_id") or "") else [])
             rl, rl_en = "、".join(f"S{i}" for i in r_sids), ", ".join(f"S{i}" for i in r_sids)
             v_srcs.append({"id": rid, "label": f"{rl} 补跑录屏" if rl else "补跑录屏", "labelEn": f"{rl_en} retry clip" if rl_en else "Retry clip", "url": _url(asset_prefix, vp), "duration_ms": _f1(_probe_video_duration_ms(run_dir / vp) or rt.get("video_duration_ms") or 1000.0), "stage_indices": r_sids, "is_retry": True})
+    rt_totals: dict[str, int] = {}
+    for s in v_srcs:
+        if s.get("is_retry"):
+            k = str(s.get("label") or "")
+            rt_totals[k] = rt_totals.get(k, 0) + 1
+    rt_seen: dict[str, int] = {}
+    for s in v_srcs:
+        if s.get("is_retry") and rt_totals.get(k := str(s.get("label") or ""), 0) > 1:
+            n = rt_seen.get(k, 0) + 1
+            rt_seen[k] = n
+            s["label"], s["labelEn"] = f"{s['label'].removesuffix('录屏').strip()} #{n}", f"{s['labelEn'].removesuffix(' clip').strip()} #{n}"
 
     inc_as, fail_as = [k for k in all_as if not k["ok"] and k.get("inconclusive")], [k for k in all_as if not k["ok"] and not k.get("inconclusive")]
     spool = [s for s in stages_out if not s.get("skipped")] or stages_out

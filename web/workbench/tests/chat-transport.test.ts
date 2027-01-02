@@ -9,16 +9,21 @@ import {
   normalizePersistedMessage,
 } from "../src/chat/lib/coreWsTransport.ts";
 import { createWebShellCapabilities, dispatchToShell } from "../src/chat/lib/hostShell.ts";
-import { buildProcessTimeline, formatProcessFailureSummary } from "../src/chat/lib/processSummary.ts";
+import { buildProcessTimeline, formatProcessFailureSummary, isExploratoryTool } from "../src/chat/lib/processSummary.ts";
+import { formatActionLabel } from "../src/chat/lib/runCardFormatters.ts";
 import { safeChatUrl, safeImageUrl } from "../src/chat/lib/safeUrl.ts";
 import { getPlatformStarterPrompts } from "../src/chat/lib/starterPrompts.ts";
 import {
+  describeProbeFallback,
   extractToolImageUrl,
   formatHumanOspTool,
   formatUserReplyDisplay,
   isAskUserConfirmationPause,
+  isNoisyRawToolOutput,
+  isReadOnlyOspProbeTool,
   parseSingleLineJsonObject,
   stripHostFilesystemPaths,
+  stripToolErrorMetadataPrefix,
 } from "../src/chat/lib/toolSummaryFormatters.ts";
 import { formatSessionTitle } from "../src/components/sessionHelpers.ts";
 import { i18n, setAppLanguage } from "../src/i18n/index.ts";
@@ -412,9 +417,11 @@ describe("chat transport AG-UI reducer and persistence", () => {
     };
     let serverRunning = true;
     let wsConnCount = 0;
+    const requestedSessionUrls: string[] = [];
     const sockets = new Set<import("node:stream").Duplex>();
     const server = http.createServer((req, res) => {
-      if (req.url === "/api/v1/sessions/sess-recon-1") {
+      if (req.url?.startsWith("/api/v1/sessions/sess-recon-1")) {
+        requestedSessionUrls.push(req.url);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({
           session: {
@@ -476,6 +483,7 @@ describe("chat transport AG-UI reducer and persistence", () => {
         await new Promise((r) => setTimeout(r, 30));
       }
       assert.ok(wsConnCount >= 2, `Expected reconnect, got ${wsConnCount}`);
+      assert.ok(requestedSessionUrls.length > 0 && requestedSessionUrls.every((u) => u === "/api/v1/sessions/sess-recon-1?includeMedia=false"));
       assert.ok(states.some((s) => s.isRunning), "Expected running state before disconnect");
       assert.equal(states.at(-1)?.isRunning, false);
       assert.equal(states.at(-1)?.messages.at(-1)?.text, "Completed while WS was offline!");
@@ -549,5 +557,82 @@ describe("chat transport AG-UI reducer and persistence", () => {
     assert.equal(extractToolImageUrl({ outputPreview: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" }), null);
     assert.deepEqual(parseSingleLineJsonObject('{"verdict":"pass","count":2}'), { verdict: "pass", count: 2 });
     assert.equal(parseSingleLineJsonObject("Plain summary text"), null);
+  });
+
+  it("treats read-only OSP probes as calm fallbacks and localizes multi-app/Android primitives", async () => {
+    assert.equal(isReadOnlyOspProbeTool("osp_usb_android_get_clipboard"), true);
+    assert.equal(isReadOnlyOspProbeTool("osp_usb_android_list_installed_apps"), true);
+    assert.equal(isReadOnlyOspProbeTool("osp_usb_android_adb_shell_info"), true);
+    assert.equal(isReadOnlyOspProbeTool("osp_chrome_cdp_page_diagnostics"), true);
+    assert.equal(isReadOnlyOspProbeTool("osp_usb_android_set_clipboard"), false);
+    assert.equal(isExploratoryTool("osp_usb_android_get_clipboard"), true);
+
+    const clipMiss = {
+      id: "tc-clip",
+      toolName: "osp_usb_android_get_clipboard",
+      argsSummary: "{}",
+      status: "error" as const,
+      outputPreview: "[errorCode=CLIPBOARD_UNAVAILABLE outcomeUnknown=false] Clipboard unavailable. hint: inspect screen text instead.",
+    };
+    const capMiss = {
+      id: "tc-cap",
+      toolName: "osp_chrome_cdp_page_diagnostics",
+      argsSummary: "{}",
+      status: "error" as const,
+      outputPreview: "[errorCode=CAPABILITY_UNSUPPORTED outcomeUnknown=false] Not supported on target.",
+    };
+    const unknownOutcome = {
+      ...clipMiss,
+      outputPreview: "[errorCode=CLIPBOARD_UNAVAILABLE outcomeUnknown=true] Timeout.",
+    };
+
+    try {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+      assert.equal(describeProbeFallback(clipMiss)?.label, "Clipboard empty, falling back to screen");
+      assert.equal(describeProbeFallback(capMiss)?.label, "Capability unsupported, using screen flow");
+      assert.equal(describeProbeFallback(unknownOutcome), null);
+      assert.equal(stripToolErrorMetadataPrefix("[errorCode=CLIPBOARD_UNAVAILABLE outcomeUnknown=false] hint: inspect screen"), "inspect screen");
+      assert.equal(isNoisyRawToolOutput("mCurrentFocus=Window{a1b2 u0 com.example/.Main}"), true);
+      assert.equal(isNoisyRawToolOutput("ActivityRecord{9c1 u0 com.example/.Main}"), true);
+      assert.equal(isNoisyRawToolOutput('{"package":"com.example"}'), true);
+      assert.equal(isNoisyRawToolOutput("ok"), false);
+
+      assert.equal(formatHumanOspTool("osp_usb_android_get_foreground_app", "", "{}")?.label, "Check foreground app");
+      assert.equal(formatHumanOspTool("osp_usb_android_get_clipboard", "", "{}")?.label, "Read clipboard");
+      assert.equal(formatHumanOspTool("osp_usb_android_set_clipboard", "", "{}")?.label, "Write clipboard");
+      assert.equal(formatHumanOspTool("osp_usb_android_open_app", "", "{}")?.label, "Open app");
+      assert.equal(formatHumanOspTool("osp_usb_android_stop_app", "", "{}")?.label, "Close app");
+      assert.equal(formatHumanOspTool("osp_usb_android_list_installed_apps", "", "{}")?.label, "List installed apps");
+      assert.equal(formatHumanOspTool("osp_usb_android_adb_shell_info", "", "{}")?.label, "Read device info");
+      assert.equal(formatActionLabel("app_tool", "app_tool get_foreground_app"), "Check foreground app");
+      assert.equal(formatActionLabel("app_tool", "app_tool custom_unknown_tool"), "Using app tool");
+
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      assert.equal(describeProbeFallback(clipMiss)?.label, "剪贴板暂无同步内容，已回退视觉读取");
+      assert.equal(describeProbeFallback(capMiss)?.label, "该能力暂不支持，已回退视觉操作");
+      assert.equal(formatHumanOspTool("osp_usb_android_get_foreground_app", "", "{}")?.label, "检查前台应用");
+      assert.equal(formatHumanOspTool("osp_usb_android_get_clipboard", "", "{}")?.label, "读取剪贴板");
+      assert.equal(formatHumanOspTool("osp_usb_android_set_clipboard", "", "{}")?.label, "写入剪贴板");
+      assert.equal(formatHumanOspTool("osp_usb_android_open_app", "", "{}")?.label, "打开应用");
+      assert.equal(formatHumanOspTool("osp_usb_android_stop_app", "", "{}")?.label, "关闭应用");
+      assert.equal(formatHumanOspTool("osp_usb_android_list_installed_apps", "", "{}")?.label, "查询已装应用");
+      assert.equal(formatHumanOspTool("osp_usb_android_adb_shell_info", "", "{}")?.label, "读取设备信息");
+      assert.equal(formatActionLabel("app_tool", "app_tool get_foreground_app"), "检查前台应用");
+      assert.equal(formatActionLabel("app_tool", "app_tool custom_unknown_tool"), "调用应用工具");
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
+
+    const tl = buildProcessTimeline([clipMiss, capMiss], { isFailedTurn: true });
+    assert.equal(tl.entries.length, 1);
+    assert.equal(tl.entries[0]?.kind, "cluster");
+    if (tl.entries[0]?.kind === "cluster") {
+      assert.equal(tl.entries[0].cluster.hasError, false);
+      assert.equal(tl.entries[0].cluster.errorCount, 0);
+    }
+    assert.equal(formatProcessFailureSummary({ items: [clipMiss, capMiss] }), null);
   });
 });

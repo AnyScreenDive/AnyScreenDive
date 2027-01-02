@@ -26,7 +26,7 @@
     &.is-error { border-color: var(--red-border); background: var(--red-bg); }
     &.is-awaiting { border-color: var(--amber-border); background: var(--amber-bg); }
     &.is-confirmed { border-color: color-mix(in srgb, var(--accent) 28%, var(--border)); background: var(--accent-soft); }
-    &.is-merged { background: var(--surface); }
+    &.is-merged, &.is-probe-fallback { background: var(--surface); }
   }
   .tool-call-header {
     width: 100%; min-height: 30px; display: flex; align-items: center; gap: 7px; padding: 5px 10px; border: 0;

@@ -111,6 +111,8 @@ node core/dist/cli.mjs doctor
 node core/dist/cli.mjs open
 ```
 
+`anyscreendive doctor` verifies Linux Chromium shared libraries (`chrome-libs`), CJK fonts (`zh-fonts`), and `ffmpeg` with H.264 encoder support (`libx264` / `libopenh264` / `h264_*`) alongside Node, Core, Python, `adb`, `scrcpy-server`, TLS, and LLM readiness. Recordings use crash-safe segmented MP4 output validated for `moov` integrity, and the Workbench automatically falls back to an adaptive JPEG screenshot frame pump on HTTP LAN (`insecure_context`) or non-WebCodecs browsers.
+
 ### 5. Run your first Chrome task
 
 ```bash
@@ -118,9 +120,13 @@ node core/dist/cli.mjs devices list --json
 node core/dist/cli.mjs task run \
   --plugin chrome-cdp \
   --device <DEVICE_ID> \
+  --app <APP_ID_OR_PACKAGE> \
+  --host-tools <full|artifacts-only|none> \
   --prompt "Open https://example.org and verify the heading is visible" \
   --json
 ```
+
+Pass `--app <app>` to resolve target identifiers via the configured `appCatalog` and `--host-tools <full|artifacts-only|none>` (default `full`) to sandbox Pi host tools during evaluations.
 
 ## Remote Auto-HTTPS
 
@@ -176,9 +182,9 @@ node evals/run.mjs --suite websim-admin --preset curated \
   --device chrome-cdp:<CHROME_DEVICE_ID> --out-dir ./temp_data/eval-runs/websim-curated
 ```
 
-### 2. Mobile: `OmniLife-AppSim v2.2` (`appsim`: `curated 34 / full 106`)
+### 2. Mobile: `OmniLife-AppSim v2.3` (`appsim`: `curated 34 / full 106`)
 
-Includes 6 deterministic cross-App collaboration tasks (`OL-MA-01`..`OL-MA-06`), companion `dev.omnilife.authsim` OAuth host, `106/106` 8-field tiered budgets, and `appTransitions` / `distinctAppsVisited` telemetry (plus cleaned upstream Top-4 AppSim breadth tasks).
+Uses a 6-APK setup (`OmniLife` + companion `dev.omnilife.authsim` OAuth host + cleaned upstream Top-4 AppSim breadth apps), including 6 deterministic cross-App collaboration tasks (`OL-MA-01`..`OL-MA-06`), `106/106` 8-field tiered budgets, and `appTransitions` / `distinctAppsVisited` telemetry.
 
 ```bash
 node evals/run.mjs --suite appsim --preset curated \

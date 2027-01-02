@@ -109,6 +109,8 @@ node core/dist/cli.mjs doctor
 node core/dist/cli.mjs open
 ```
 
+`anyscreendive doctor` 会检查 Linux Chromium 动态库（`chrome-libs`）、中文字体（`zh-fonts`）以及带 H.264 编码器（`libx264` / `libopenh264` / `h264_*`）的 `ffmpeg`，并同时核验 Node、Core、Python、`adb`、`scrcpy-server`、TLS 与 LLM 配置。录屏支持崩溃安全分段 MP4 输出与 `moov` 完整性校验，工作台在 HTTP 局域网（`insecure_context`）或不支持 WebCodecs 的浏览器下自动回退至自适应 JPEG 截屏帧泵。
+
 ### 5. 执行首个 Chrome 任务
 
 ```bash
@@ -116,9 +118,13 @@ node core/dist/cli.mjs devices list --json
 node core/dist/cli.mjs task run \
   --plugin chrome-cdp \
   --device <DEVICE_ID> \
+  --app <APP_ID_OR_PACKAGE> \
+  --host-tools <full|artifacts-only|none> \
   --prompt "Open https://example.org and verify the heading is visible" \
   --json
 ```
+
+可通过 `--app <app>` 经 `appCatalog` 解析目标应用标识，并通过 `--host-tools <full|artifacts-only|none>`（默认 `full`）控制评测期 Pi 宿主机工具沙箱权限。
 
 ## 远程自动 HTTPS
 
@@ -174,9 +180,9 @@ node evals/run.mjs --suite websim-admin --preset curated \
   --device chrome-cdp:<CHROME_DEVICE_ID> --out-dir ./temp_data/eval-runs/websim-curated
 ```
 
-### 2. Mobile 旗舰：`OmniLife-AppSim v2.2`（`appsim`：`curated 34 / full 106`）
+### 2. Mobile 旗舰：`OmniLife-AppSim v2.3`（`appsim`：`curated 34 / full 106`）
 
-包含 6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）、伴随 OAuth 宿主 `dev.omnilife.authsim`、`106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测（并搭配清洗后的上游 Top-4 AppSim 子集）。
+采用 6-APK 组合（`OmniLife` + 伴随 `dev.omnilife.authsim` OAuth 宿主 + 清洗后的上游 Top-4 AppSim 子集），包含 6 道确定性跨应用协同任务（`OL-MA-01`..`OL-MA-06`）、`106/106` 八字段分层预算与 `appTransitions` / `distinctAppsVisited` 遥测。
 
 ```bash
 node evals/run.mjs --suite appsim --preset curated \

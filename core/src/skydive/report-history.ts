@@ -175,6 +175,9 @@ function computeStageCounts(stages: unknown): {
     if (idx <= 0) continue;
     const stageStatus = normalizeStageStatus(rec.status ?? rec.stage_status ?? rec.stageStatus);
     const hasReplanSuperseded =
+      rec.superseded_by_replan === true ||
+      rec.supersededByReplan === true ||
+      rec.is_superseded === true ||
       (typeof rec.superseded_by_replan === "number" && rec.superseded_by_replan > 0) ||
       (typeof rec.supersededByReplan === "number" && rec.supersededByReplan > 0);
     if (isStageSuperseded({ isSuperseded: rec.isSuperseded === true || rec.superseded === true || hasReplanSuperseded, stageStatus })) continue;
@@ -205,6 +208,98 @@ function computeStageCounts(stages: unknown): {
     }
   }
   return activeCount > 0 ? { activeCount, auditedPassed, completedPassed, verifiedStages, executedUnverifiedStages } : null;
+}
+
+async function resolvePiReviewRescue(
+  runDir: string,
+  summaryObj: Record<string, unknown>,
+  cardObj: Record<string, unknown>,
+): Promise<{
+  readonly counts: ReturnType<typeof computeStageCounts>;
+  readonly fallbackTotal: number;
+  readonly fallbackPassed: number;
+  readonly retryVideoPath: string | null;
+  readonly retryStageGoal: string | null;
+} | null> {
+  let piReview = asRec(cardObj.piReview ?? cardObj.pi_review ?? summaryObj.pi_review ?? summaryObj.piReview);
+  if (!piReview) {
+    try {
+      piReview = asRec(JSON.parse(await readFile(path.join(runDir, "pi-review.json"), "utf8")));
+    } catch {
+      piReview = null;
+    }
+  }
+  const summaryMeta = asRec(summaryObj.meta) ?? {};
+  const cardMeta = asRec(cardObj.meta) ?? {};
+  const piVerdict = String(piReview?.verdict ?? summaryMeta.pi_review_verdict ?? cardMeta.pi_review_verdict ?? "").trim().toLowerCase();
+  const piOverallPassed =
+    piReview?.overall_passed === true ||
+    piReview?.overallPassed === true ||
+    summaryMeta.pi_review_overall_passed === true ||
+    cardMeta.pi_review_overall_passed === true;
+  const rawRetries = Array.isArray(piReview?.retries) ? piReview.retries : [];
+  let passedRetry: Record<string, unknown> | null = null;
+  for (let i = rawRetries.length - 1; i >= 0; i -= 1) {
+    const r = asRec(rawRetries[i]);
+    if (!r || r.passed !== true) continue;
+    const ro = String(r.retry_outcome ?? r.retryOutcome ?? "").trim().toLowerCase();
+    if (piVerdict === "retry_passed" || ro === "pass" || ro === "passed" || piOverallPassed) {
+      passedRetry = r;
+      break;
+    }
+  }
+  const rescuedPass =
+    (piVerdict === "retry_passed" && (piOverallPassed || passedRetry !== null)) ||
+    (piVerdict === "override_pass" && piOverallPassed) ||
+    (piOverallPassed && passedRetry !== null);
+  if (!rescuedPass) return null;
+
+  let counts: ReturnType<typeof computeStageCounts> = null;
+  let fallbackTotal = 0;
+  let fallbackPassed = 0;
+  let retryStageGoal: string | null = null;
+  const retryRunId = typeof passedRetry?.retry_run_id === "string"
+    ? passedRetry.retry_run_id.trim()
+    : typeof passedRetry?.retryRunId === "string"
+      ? passedRetry.retryRunId.trim()
+      : "";
+  const resolvedRunDir = path.resolve(runDir);
+  if (retryRunId) {
+    const retryDir = path.resolve(resolvedRunDir, "retries", retryRunId);
+    if (retryDir.startsWith(`${resolvedRunDir}${path.sep}`)) {
+      try {
+        const retrySummary = asRec(JSON.parse(await readFile(path.join(retryDir, "summary.json"), "utf8")));
+        if (retrySummary) {
+          counts = computeStageCounts(retrySummary.stages);
+          retryStageGoal = firstStageGoal(retrySummary, retryRunId);
+          fallbackTotal = finiteNum(retrySummary.total_stages ?? retrySummary.totalStages) ?? 0;
+          fallbackPassed = finiteNum(retrySummary.passed_stages ?? retrySummary.stages_passed) ?? fallbackTotal;
+        }
+      } catch {
+        // Retry summary may not exist on disk; fall back to inline retry metadata.
+      }
+    }
+  }
+  if (!counts && passedRetry) {
+    counts = computeStageCounts(passedRetry.retry_stages ?? passedRetry.stages);
+  }
+  if (!counts && fallbackTotal === 0 && passedRetry) {
+    const rawIndices = Array.isArray(passedRetry.stage_indices)
+      ? passedRetry.stage_indices
+      : Array.isArray(passedRetry.stageIndices)
+        ? passedRetry.stageIndices
+        : [];
+    const idxLen = rawIndices.filter((x) => typeof x === "number" && Number.isFinite(x) && x > 0).length;
+    fallbackPassed = finiteNum(passedRetry.passed_stages ?? passedRetry.passedStages) ?? idxLen;
+    fallbackTotal = finiteNum(passedRetry.total_stages ?? passedRetry.totalStages) ?? Math.max(fallbackPassed, idxLen);
+  }
+  const rawVideoPath = typeof passedRetry?.video_path === "string"
+    ? passedRetry.video_path.trim()
+    : typeof passedRetry?.videoPath === "string"
+      ? passedRetry.videoPath.trim()
+      : "";
+  const retryVideoPath = rawVideoPath || (retryRunId ? `retries/${retryRunId}/recording.mp4` : null);
+  return { counts, fallbackTotal, fallbackPassed, retryVideoPath, retryStageGoal };
 }
 
 export async function listRunHistory(
@@ -388,6 +483,37 @@ export async function listRunHistory(
       }
     } catch {
       // run-card.json optional
+    }
+    if (outcome !== "pass" || totalStages === 0 || stagesPassed < totalStages) {
+      const rescue = await resolvePiReviewRescue(runDir, summaryObj, cardObj);
+      if (rescue) {
+        outcome = "pass";
+        status = "passed";
+        hasCardTerminal = true;
+        stageGoalFallback ??= rescue.retryStageGoal;
+        if (totalStages === 0) {
+          if (rescue.counts) {
+            totalStages = rescue.counts.activeCount;
+            stagesPassed = rescue.counts.completedPassed;
+            verifiedStages = rescue.counts.verifiedStages;
+            executedUnverifiedStages = rescue.counts.executedUnverifiedStages;
+          } else if (rescue.fallbackTotal > 0) {
+            totalStages = rescue.fallbackTotal;
+            stagesPassed = Math.max(rescue.fallbackPassed, rescue.fallbackTotal);
+            verifiedStages = stagesPassed;
+            executedUnverifiedStages = 0;
+          }
+        } else if (stagesPassed < totalStages) {
+          stagesPassed = totalStages;
+          verifiedStages = Math.max(verifiedStages, totalStages - executedUnverifiedStages);
+        }
+        if (!hasVideo && rescue.retryVideoPath) {
+          const rv = path.resolve(runDir, rescue.retryVideoPath);
+          if (rv.startsWith(`${path.resolve(runDir)}${path.sep}`)) {
+            hasVideo = await nonEmptyFileExists(rv);
+          }
+        }
+      }
     }
     const isActive = Boolean(opts.activeRunIds?.has(entry.name));
     const lowerStatus = status.toLowerCase();
