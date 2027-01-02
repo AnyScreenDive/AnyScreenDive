@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 
 from skydive_ext.engine.credentials import resolve_http_proxy
-from skydive_ext.tools.protocol import AppToolkit, ToolResult
+from skydive_ext.tools.protocol import AppToolkit, ToolResult, ToolSpec, resolve_tool_by_role
 
 
 def resolve_fixture_source(raw: str, *, label: str = "fixture") -> str:
@@ -311,13 +311,30 @@ def _resolve_navigation_tool(toolkit: AppToolkit) -> tuple[str, str] | None:
     return None
 
 
+def _resolve_fixture_tool_name(
+    specs: Sequence[ToolSpec],
+    role: str,
+    fallback_names: tuple[str, ...],
+) -> str:
+    if (spec := resolve_tool_by_role(specs, web_fixture_role=role)) is not None:
+        return spec.name
+    by_name = {spec.name for spec in specs}
+    for name in fallback_names:
+        if name in by_name:
+            return name
+    return fallback_names[0]
+
+
 async def _call_required_fixture_tool(
     toolkit: AppToolkit,
     tool_name: str,
     args: dict[str, Any],
     device: Any | None,
+    *,
+    specs: Sequence[ToolSpec] | None = None,
 ) -> ToolResult:
-    if not any(spec.name == tool_name for spec in toolkit.list_tools()):
+    available = specs if specs is not None else toolkit.list_tools()
+    if not any(spec.name == tool_name for spec in available):
         raise RuntimeError(f"OSP device plugin does not expose required fixture tool {tool_name!r}")
     res = await toolkit.call(tool_name, args, device)
     if not res.ok:
@@ -345,52 +362,64 @@ async def apply_osp_web_fixtures(
     )
     global_headers, header_rules = parse_header_fixtures(headers=headers, headers_file=headers_file)
     mock_rules = load_http_mock_fixtures(http_mock_files)
+    specs = list(toolkit.list_tools())
     executed: list[str] = []
     if viewport:
         width, sep, height = viewport.lower().strip().partition("x")
         if not sep or not width.isdecimal() or not height.isdecimal() or not (320 <= int(width) <= 3840 and 240 <= int(height) <= 2160):
             raise ValueError("Viewport must be WxH within 320x240 and 3840x2160")
-        await _call_required_fixture_tool(toolkit, "resize_viewport", {"width": int(width), "height": int(height)}, device)
+        await _call_required_fixture_tool(
+            toolkit, "resize_viewport", {"width": int(width), "height": int(height)}, device, specs=specs
+        )
         executed.append("resize_viewport")
         if callable(capture := getattr(device, "capture_screen_frame", None)):
             await capture(seq=0)
 
     if cookies:
-        result = await _call_required_fixture_tool(toolkit, "set_cookies", {"cookies": cookies, "clear": True}, device)
+        cookies_tool = _resolve_fixture_tool_name(specs, "cookies", ("set_cookies",))
+        result = await _call_required_fixture_tool(
+            toolkit, cookies_tool, {"cookies": cookies, "clear": True}, device, specs=specs
+        )
         if isinstance(warnings := getattr(device, "cookie_warnings", None), list):
             data = result.data or {}
             for key in ("expired", "rejected", "invalid"):
                 if value := data.get(key):
                     warnings.append(f"{key} cookies: {value}"[:240])
-        executed.append("set_cookies")
+        executed.append(cookies_tool)
     if cookies or storage_origins:
         clear_origins = derive_cookie_clear_origins(cookies, target_url=eff_default_url) if cookies else []
         for item in storage_origins:
             if item["origin"] not in clear_origins:
                 clear_origins.append(item["origin"])
+        storage_tool = _resolve_fixture_tool_name(specs, "storage", ("seed_storage", "set_storage"))
         await _call_required_fixture_tool(
             toolkit,
-            "seed_storage",
+            storage_tool,
             {"origins": storage_origins, "clearOrigins": clear_origins},
             device,
+            specs=specs,
         )
-        executed.append("seed_storage")
+        executed.append(storage_tool)
     if global_headers or header_rules:
+        headers_tool = _resolve_fixture_tool_name(specs, "headers", ("set_headers",))
         await _call_required_fixture_tool(
             toolkit,
-            "set_headers",
+            headers_tool,
             {"headers": global_headers, "rules": header_rules},
             device,
+            specs=specs,
         )
-        executed.append("set_headers")
+        executed.append(headers_tool)
     if mock_rules:
+        mock_tool = _resolve_fixture_tool_name(specs, "http_mock", ("set_http_mock",))
         await _call_required_fixture_tool(
             toolkit,
-            "set_http_mock",
+            mock_tool,
             {"rules": mock_rules, "replace": True},
             device,
+            specs=specs,
         )
-        executed.append("set_http_mock")
+        executed.append(mock_tool)
 
     nav_done = ""
     clean_nav = navigate_url.strip()

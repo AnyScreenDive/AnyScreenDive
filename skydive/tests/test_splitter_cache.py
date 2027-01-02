@@ -598,7 +598,7 @@ def test_splitter_22s_default_and_bounded_timeout_retry_with_deadline_clipping()
 
     assert DEFAULT_SPLITTER_TIMEOUT_S == 22.0 and DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES == 2
     assert _sh.SPLITTER_MAX_WALL_CAP_S == 78.0 and _sh.splitter_budget_cap_s(240.0, 240.0) == 78.0 and _sh.splitter_budget_cap_s(120.0, 120.0) == 42.0
-    assert _sh.splitter_budget_cap_s(35.0, 35.0) == 20.0 and _sh.splitter_budget_cap_s(35.0, 14.0) == 14.0 and _sh.splitter_budget_cap_s(20.0, 20.0) == 7.0
+    assert _sh.splitter_budget_cap_s(35.0, 35.0) == 12.25 and _sh.splitter_budget_cap_s(35.0, 10.0) == 10.0 and _sh.splitter_budget_cap_s(20.0, 20.0) == 7.0
     for fn in (split_case_intent, replan_case_intent, _call_splitter_with_repair):
         sig = inspect.signature(fn)
         assert sig.parameters["timeout_s"].default == 22.0

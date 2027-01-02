@@ -10,10 +10,17 @@ from urllib.parse import quote
 
 import httpx
 
-from skydive_ext.devices.osp_device import build_core_ssl_context
+from skydive_ext.devices._feedback import build_core_ssl_context
 from skydive_ext.devices.protocol import DeviceBackend
 from skydive_ext.engine.credentials import resolve_http_proxy, sanitize_no_proxy
-from skydive_ext.tools.protocol import ToolkitSpec, ToolResult, ToolSpec, clamp_tool_timeout_ms
+from skydive_ext.tools.protocol import (
+    ToolkitSpec,
+    ToolResult,
+    ToolSpec,
+    clamp_tool_timeout_ms,
+    resolve_tool_by_role,
+    tool_accepts_screen_size,
+)
 
 
 def should_retry_tool(spec: ToolSpec | None) -> bool:
@@ -215,6 +222,17 @@ class RemoteHttpToolkit:
         spec = self.get_tool_spec(tool_name)
         return bool(spec.read_only) if spec is not None else False
 
+    def resolve_diagnostic_tool(self, role: str) -> str | None:
+        spec = resolve_tool_by_role(self.list_tools(), diagnostic_role=role)
+        return spec.name if spec is not None else None
+
+    def resolve_web_fixture_tool(self, role: str) -> str | None:
+        spec = resolve_tool_by_role(self.list_tools(), web_fixture_role=role)
+        return spec.name if spec is not None else None
+
+    def accepts_screen_size(self, tool_name: str) -> bool:
+        return tool_accepts_screen_size(self.get_tool_spec(tool_name), fallback_name=tool_name)
+
     def splitter_hints(self) -> list[str]:
         hints: list[str] = []
         for tk in self._toolkits:
@@ -253,15 +271,20 @@ class RemoteHttpToolkit:
         is_write = bool(spec.is_write_action)
 
         url = build_tool_call_url(self.base_url, self.plugin_id, self.device_id, tk.toolkit_id, spec.name)
-        frame = device.get_latest_frame() if device is not None else None
-        is_norm = device is not None and str(getattr(device, "coord_space", "") or "").strip().lower() == "normalized"
-        if screen_size is not None and int(screen_size[0]) > 0 and int(screen_size[1]) > 0:
-            screen_w, screen_h = int(screen_size[0]), int(screen_size[1])
-        elif is_norm:
-            screen_w, screen_h = 1000, 1000
-        else:
-            screen_w = int(frame.width) if frame is not None and frame.width > 0 else 0
-            screen_h = int(frame.height) if frame is not None and frame.height > 0 else 0
+        wants_screen_size = tool_accepts_screen_size(spec) or (
+            screen_size is not None and spec.accepts_screen_size is not False
+        )
+        screen_w = screen_h = 0
+        if wants_screen_size:
+            frame = device.get_latest_frame() if device is not None else None
+            is_norm = device is not None and str(getattr(device, "coord_space", "") or "").strip().lower() == "normalized"
+            if screen_size is not None and int(screen_size[0]) > 0 and int(screen_size[1]) > 0:
+                screen_w, screen_h = int(screen_size[0]), int(screen_size[1])
+            elif is_norm:
+                screen_w, screen_h = 1000, 1000
+            else:
+                screen_w = int(frame.width) if frame is not None and frame.width > 0 else 0
+                screen_h = int(frame.height) if frame is not None and frame.height > 0 else 0
         gen = getattr(device, "active_target_generation", None) if device is not None else None
         body: dict[str, Any] = {"args": dict(args or {})}
         if screen_w > 0 and screen_h > 0:
@@ -332,7 +355,7 @@ class RemoteHttpToolkit:
             if ok and entries and self._on_ledger_entries is not None:
                 self._on_ledger_entries(spec.name, entries)
             summary = str(payload.get("summary") or ("ok" if ok else f"HTTP {resp.status_code}"))
-            if ok and spec.name == "locate_elements" and screen_w and screen_h and isinstance(data.get("elements"), list):
+            if ok and (spec.diagnostic_role == "dom_locate" or tool_accepts_screen_size(spec)) and screen_w and screen_h and isinstance(data.get("elements"), list):
                 descriptions, space_meta = align_locate_elements(data, screen_w, screen_h)
                 data.update(space_meta)
                 if descriptions:

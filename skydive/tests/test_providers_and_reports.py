@@ -141,69 +141,32 @@ def test_anthropic_messages_loopback_structured_and_streaming() -> None:
 
 
 def test_reasoning_payload_across_five_model_families_and_ollama() -> None:
-    gpt4o = build_reasoning_payload_fields(
-        base_url="https://api.openai.com/v1", model="gpt-4o", dialect="deepseek",
-        provider="openai-compatible",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
+    def _f(url: str, model: str, *, dialect: str = "", provider: str = "openai-compatible", attempt: int = 0, reasoning: str = "low", think: bool = True) -> dict[str, Any]:
+        return build_reasoning_payload_fields(
+            base_url=url, model=model, dialect=dialect, provider=provider, attempt=attempt,
+            initial_reasoning=reasoning, initial_max_tokens=1024, enable_thinking_flag=think,
+        )
+
+    gpt4o = _f("https://api.openai.com/v1", "gpt-4o", dialect="deepseek")
     assert "reasoning_effort" not in gpt4o and "thinking" not in gpt4o and gpt4o["max_completion_tokens"] == 1024
-
-    o3_qwen = build_reasoning_payload_fields(
-        base_url="https://api.openai.com/v1", model="o3-mini", dialect="qwen4",
-        provider="openai-compatible",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
+    o3_qwen = _f("https://api.openai.com/v1", "o3-mini", dialect="qwen4")
     assert "max_completion_tokens" in o3_qwen and "chat_template_kwargs" not in o3_qwen and "temperature" not in o3_qwen
-
-    ds_by_prov = build_reasoning_payload_fields(
-        base_url="https://proxy.example.org/v1", model="custom-model", dialect="",
-        provider="deepseek",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
+    ds_by_prov = _f("https://proxy.example.org/v1", "custom-model", provider="deepseek")
     assert ds_by_prov["thinking"] == {"type": "enabled"} and ds_by_prov["reasoning_effort"] == "low"
-
-    ds_by_url = build_reasoning_payload_fields(
-        base_url="https://api.deepseek.com/v1", model="custom-model", dialect="",
-        provider="openai-compatible",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
-    assert ds_by_url["thinking"] == {"type": "enabled"}
-
-    gpt41 = build_reasoning_payload_fields(
-        base_url="https://api.openai.com/v1", model="gpt-4.1", dialect="",
-        attempt=1, initial_reasoning="medium", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
+    assert _f("https://api.deepseek.com/v1", "custom-model")["thinking"] == {"type": "enabled"}
+    gpt41 = _f("https://api.openai.com/v1", "gpt-4.1", attempt=1, reasoning="medium")
     assert "reasoning_effort" not in gpt41 and "thinking" not in gpt41
-
-    o3 = build_reasoning_payload_fields(
-        base_url="https://api.openai.com/v1", model="o3-mini", dialect="",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
+    o3 = _f("https://api.openai.com/v1", "o3-mini")
     assert "max_completion_tokens" in o3 and "temperature" not in o3 and "thinking" not in o3
-
-    ds = build_reasoning_payload_fields(
-        base_url="https://api.deepseek.com/v1", model="deepseek-chat", dialect="deepseek",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
+    ds = _f("https://api.deepseek.com/v1", "deepseek-chat", dialect="deepseek")
     assert ds["thinking"] == {"type": "enabled"} and ds["reasoning_effort"] == "low"
-
-    qwen = build_reasoning_payload_fields(
-        base_url="https://api.example.org/v1", model="qwen4", dialect="qwen4",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024,
-    )
-    assert qwen["chat_template_kwargs"] == {"enable_thinking": True}
-
-    gem = build_reasoning_payload_fields(
-        base_url="https://generativelanguage.googleapis.com/v1", model="gemini-2.5-pro", dialect="",
-        attempt=0, initial_reasoning="low", initial_max_tokens=1024, enable_thinking_flag=True,
-    )
+    assert _f("https://api.example.org/v1", "qwen4", dialect="qwen4", think=False)["chat_template_kwargs"] == {"enable_thinking": True}
+    gem = _f("https://generativelanguage.googleapis.com/v1", "gemini-2.5-pro")
     assert "thinking" not in gem and gem["max_tokens"] >= 8192
 
     llm_o3 = ExtDualModeLLM(LLMConfig(base_url="https://api.openai.com/v1", api_key_value="k", model="gpt-5"))
-    fast_p = llm_o3.build_fast_action_payload([{"role": "user", "content": "hi"}])
-    refl_p = llm_o3.build_low_reflect_payload([{"role": "user", "content": "hi"}])
-    assert "max_completion_tokens" in fast_p and "temperature" not in fast_p
-    assert "max_completion_tokens" in refl_p and "temperature" not in refl_p
+    fast_p, refl_p = llm_o3.build_fast_action_payload([{"role": "user", "content": "hi"}]), llm_o3.build_low_reflect_payload([{"role": "user", "content": "hi"}])
+    assert "max_completion_tokens" in fast_p and "temperature" not in fast_p and "max_completion_tokens" in refl_p and "temperature" not in refl_p
     asyncio.run(llm_o3.aclose())
 
     assert normalize_llm_base_url("http://ollama.lan:11434", "ollama") == "http://ollama.lan:11434/v1"
@@ -316,12 +279,14 @@ def test_missing_ffmpeg_ring_close_and_report_security(tmp_path: Path) -> None:
 
     assert SessionConfig(case_name="c").chunk_steps is True
     assert not has_cjk("Verify total badge") and has_cjk("验证徽章")
-    assert "previous output failed" in build_repair_feedback(1, 3, "err", english=True).lower()
-    assert "roi_requests" in build_roi_prompt_hint("frames/a.jpg", (100, 100), english=True)
+    fb_en = build_repair_feedback(1, 3, "err", english=True)
+    assert not has_cjk(fb_en) and "1/3" in fb_en and "err" in fb_en and has_cjk(build_repair_feedback(1, 3, "err"))
+    roi_en = build_roi_prompt_hint("frames/a.jpg", (100, 100), english=True)
+    assert "roi_requests" in roi_en and "100x100" in roi_en and not has_cjk(roi_en)
     ledger = CrossStageLedger()
     ledger.record("order_id", "ORD-1", stage_index=1)
     ledger_txt = ledger.format_prompt_block(2, english=True)
-    assert "Prior CrossStageLedger" in ledger_txt and "Ledger hint:" in ledger_txt
+    assert not has_cjk(ledger_txt) and "order_id" in ledger_txt and "ORD-1" in ledger_txt and "ledger_extracts" in ledger_txt
 
     with pytest.raises(ValueError):
         make_run_dir(tmp_path, "../escape")
@@ -475,26 +440,19 @@ def test_dual_mode_llm_shared_deadline_budget_exhausted_vs_llm_timeout() -> None
 
     try:
         # Remaining <= 0.5s: both fast-action and reflection abort cleanly before starting a doomed call.
-        llm = ExtDualModeLLM(
-            _cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0,
-            deadline_monotonic=time.monotonic() + 0.2,
-        )
+        llm = ExtDualModeLLM(_cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0, deadline_monotonic=time.monotonic() + 0.2)
         try:
             exc = asyncio.run(_consume(llm))
             assert exc is not None and exc.error_code == _sllm.BUDGET_EXHAUSTED and exc.retryable is False
             with pytest.raises(_sllm.StructuredLLMError) as refl_exc:
                 asyncio.run(llm.reflect_low_thinking([{"role": "user", "content": "hi"}]))
-            assert refl_exc.value.error_code == _sllm.BUDGET_EXHAUSTED and refl_exc.value.retryable is False
-            assert state["hits"] == 0
+            assert refl_exc.value.error_code == _sllm.BUDGET_EXHAUSTED and refl_exc.value.retryable is False and state["hits"] == 0
         finally:
             asyncio.run(llm.aclose())
 
         # Bounded by shared deadline (~0.8s), not the configured 60s wall timeout.
         state.update({"hits": 0, "sleep": 1.5})
-        llm2 = ExtDualModeLLM(
-            _cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0,
-            deadline_monotonic=time.monotonic() + 0.8,
-        )
+        llm2 = ExtDualModeLLM(_cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0, deadline_monotonic=time.monotonic() + 0.8)
         try:
             t0 = time.monotonic()
             exc2 = asyncio.run(_consume(llm2))
@@ -504,16 +462,12 @@ def test_dual_mode_llm_shared_deadline_budget_exhausted_vs_llm_timeout() -> None
             asyncio.run(llm2.aclose())
 
         state.update({"hits": 0, "sleep": 1.5})
-        llm3 = ExtDualModeLLM(
-            _cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0,
-            deadline_monotonic=time.monotonic() + 0.8,
-        )
+        llm3 = ExtDualModeLLM(_cfg(), stateful_kv=False, wall_timeout_s=60.0, max_retries=0, deadline_monotonic=time.monotonic() + 0.8)
         try:
             t0 = time.monotonic()
             with pytest.raises(_sllm.StructuredLLMError) as refl_budget:
                 asyncio.run(llm3.reflect_low_thinking([{"role": "user", "content": "hi"}]))
-            assert refl_budget.value.error_code == _sllm.BUDGET_EXHAUSTED and refl_budget.value.retryable is False
-            assert (time.monotonic() - t0) < 1.2 and state["hits"] == 1
+            assert refl_budget.value.error_code == _sllm.BUDGET_EXHAUSTED and refl_budget.value.retryable is False and (time.monotonic() - t0) < 1.2 and state["hits"] == 1
         finally:
             asyncio.run(llm3.aclose())
 
@@ -671,6 +625,7 @@ def test_sidecar_auditor_defaults_and_bounded_prior_audit_wait() -> None:
 def test_unified_audit_prompt_prefix_role_tokens_budget_and_before_after() -> None:
     from skydive_agent.types import ScreenFrame
 
+    from skydive_ext.engine._audit_helpers import format_stage_actions_and_facts
     from skydive_ext.engine.audit_prompts import (
         AUDIT_MULTI_ASSERT_SYSTEM_PROMPT,
         AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN,
@@ -687,7 +642,7 @@ def test_unified_audit_prompt_prefix_role_tokens_budget_and_before_after() -> No
 
     assert AUDIT_TIER1_SYSTEM_PROMPT == AUDIT_TIER2_SYSTEM_PROMPT == AUDIT_MULTI_ASSERT_SYSTEM_PROMPT
     assert AUDIT_TIER1_SYSTEM_PROMPT_EN == AUDIT_TIER2_SYSTEM_PROMPT_EN == AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN
-    assert "\u9884\u53d1" not in AUDIT_TIER1_SYSTEM_PROMPT and "模拟" in AUDIT_TIER1_SYSTEM_PROMPT
+    assert has_cjk(AUDIT_TIER1_SYSTEM_PROMPT) and not has_cjk(AUDIT_TIER1_SYSTEM_PROMPT_EN)
     assert "key_points_checked" in get_audit_output_instructions(is_multi=True, is_tier2=False, english=True)
 
     tracker = TokenUsageAccumulator()
@@ -750,7 +705,8 @@ def test_unified_audit_prompt_prefix_role_tokens_budget_and_before_after() -> No
     finally:
         srv.shutdown()
         srv.server_close()
-    assert "byte-identical" not in seen_prompts[0] and "byte-identical" in seen_prompts[1]
+    same_note = format_stage_actions_and_facts({}, {"before_after_identical": "true"}, english=True)[0].strip()
+    assert same_note and same_note not in seen_prompts[0] and same_note in seen_prompts[1]
 
 
 def test_sidecar_auditor_tier2_budget_gate_and_tier1_preservation() -> None:

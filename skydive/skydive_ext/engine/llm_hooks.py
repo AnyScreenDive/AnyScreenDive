@@ -57,9 +57,9 @@ _REPLAN_REFLECT_GUIDANCE = (
     "[Recovery History]). Set replan=true ONLY when there is a concrete, immediately actionable UI "
     "recovery path from the current screen that is STRICTLY DISTINCT from any prior failed recovery "
     "attempt (e.g. use an alternate entry or control, undo/clear a conflicting state, or "
-    "fix a missed prerequisite). NEVER set replan=true to passively wait or repeatedly "
-    "pull-to-refresh/poll for multi-minute external or backend async settlement (e.g. 'try again in "
-    "2-5 minutes'), and NEVER repeat a strategy that already failed; when no distinct immediately "
+    "fix a missed prerequisite). NEVER set replan=true to passively wait or poll through an external "
+    "async cooldown or backend settlement window, and NEVER repeat a strategy that already failed; "
+    "when no distinct immediately "
     'actionable UI recovery exists, return {{"task_completed": false, "should_continue": false, '
     '"next_action_plan": "<concise blocker reason>", "replan": false}}. When a distinct actionable '
     'UI recovery DOES exist, return {{"task_completed": false, "should_continue": false, '

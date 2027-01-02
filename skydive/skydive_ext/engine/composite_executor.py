@@ -19,7 +19,7 @@ from skydive_ext.devices.protocol import (
     extract_frame_target_meta,
 )
 from skydive_ext.devices.settle import compute_proportional_scroll_span
-from skydive_ext.tools.protocol import AppToolkit, ToolResult
+from skydive_ext.tools.protocol import AppToolkit, ToolResult, ToolSpec, tool_accepts_screen_size
 from skydive_ext.tools.remote_http_toolkit import RemoteHttpToolkit
 
 from ._runtime_alerts import ExtActionResult, format_app_tool_observation, format_system_alert_note
@@ -313,7 +313,9 @@ class CompositeMobileExecutor:
                 t0, tk_id = time.perf_counter(), tk.app_id
                 eff_frame = frame or self.observation_frame
                 try:
-                    if isinstance(tk, RemoteHttpToolkit):
+                    if isinstance(tk, RemoteHttpToolkit) and tool_accepts_screen_size(
+                        spec if isinstance(spec, ToolSpec) else None, tool_name
+                    ):
                         if self.coord_space == "normalized":
                             call = tk.call(tool_name, args, self.device, screen_size=(1000, 1000))
                         elif eff_frame is not None and eff_frame.width > 0 and eff_frame.height > 0:
