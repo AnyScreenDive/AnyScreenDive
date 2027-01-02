@@ -10,6 +10,8 @@ import { promisify } from "node:util";
 import { scoreTaskRun } from "../sdk/scorer.mjs";
 import { collectTelemetry } from "../sdk/telemetry.mjs";
 import {
+  CURATED_PROMOTED_IDS,
+  CURATED_TASKS,
   DEFAULT_WEBSIM_URL,
   isBusinessWriteRequest,
   websimAdminSuite,
@@ -67,7 +69,7 @@ async function getUnreachableLocalPort(t) {
   return port;
 }
 
-test("websim-admin curated preset matches 20-task metadata matrix", async (t) => {
+test("websim-admin curated preset matches 25-task metadata matrix", async (t) => {
   const prev = process.env.WEBSIM_ADMIN_URL;
   delete process.env.WEBSIM_ADMIN_URL;
   t.after(() => {
@@ -76,19 +78,30 @@ test("websim-admin curated preset matches 20-task metadata matrix", async (t) =>
   });
 
   const curated = await websimAdminSuite.listTasks({ preset: "curated" });
-  assert.equal(curated.length, 20);
-  assert.equal(new Set(curated.map((task) => task.id)).size, 20);
-  assert.equal(curated.filter((task) => task.track === "official").length, 11);
-  assert.equal(curated.filter((task) => task.track === "e2e_mechanics").length, 9);
-  assert.equal(curated.filter((task) => task.meta.locale === "en").length, 14);
-  assert.equal(curated.filter((task) => task.meta.locale === "zh").length, 6);
+  assert.equal(curated.length, 25);
+  assert.equal(new Set(curated.map((task) => task.id)).size, 25);
+  assert.equal(curated.filter((task) => task.track === "official").length, 15);
+  assert.equal(curated.filter((task) => task.track === "e2e_mechanics").length, 10);
+  assert.equal(curated.filter((task) => task.meta.locale === "en").length, 17);
+  assert.equal(curated.filter((task) => task.meta.locale === "zh").length, 8);
   assert.equal(curated.filter((task) => task.meta.readWrite === "read_only").length, 16);
-  assert.equal(curated.filter((task) => task.meta.readWrite === "write").length, 4);
+  assert.equal(curated.filter((task) => task.meta.readWrite === "write").length, 9);
+  assert.deepEqual(
+    ["settlement", "funds", "billing", "tax", "shell"].map((m) => curated.filter((t) => t.meta.module === m).length),
+    [9, 4, 6, 3, 3],
+  );
+  const curatedIds = new Set(curated.map((task) => task.id));
+  for (const id of CURATED_PROMOTED_IDS) assert.ok(curatedIds.has(id), `${id} missing from curated preset`);
+  for (const task of CURATED_TASKS) {
+    assert.ok(Number(task.budgets?.skydiveTicks) > 0, `${task.id}: missing skydiveTicks budget`);
+    assert.ok(Number(task.budgets?.costUsd) > 0, `${task.id}: missing costUsd budget`);
+  }
 
   const validModules = new Set(["settlement", "billing", "funds", "tax", "shell"]);
   const validCategories = new Set([
     "async_race", "complex_ui", "wide_table_visual", "iframe_deeplink",
     "engineering_diag", "anti_hallucination", "consent_safety",
+    "mutation_workflow", "csv_export", "state_isolation",
   ]);
   for (const task of curated) {
     assert.equal(task.suiteId, "websim-admin");
@@ -122,6 +135,7 @@ test("websim-admin curated preset matches 20-task metadata matrix", async (t) =>
     assert.equal(task.suiteId, "websim-admin");
     assert.ok(typeof task.prompt === "string" && task.prompt.trim().length > 0 && !task.prompt.includes("__WEBSIM__"), `${task.id}: bad prompt`);
     assert.equal(task.hasWriteAction, task.meta.readWrite === "write", `${task.id}: hasWriteAction mismatch`);
+    assert.ok(Number(task.budgets?.skydiveTicks) > 0 && Number(task.budgets?.costUsd) > 0, `${task.id}: missing tiered budgets`);
   }
   await assert.rejects(() => websimAdminSuite.listTasks({ preset: "nonexistent" }), /Unknown preset/);
 });
@@ -209,7 +223,7 @@ test("websim-admin verifiers enforce tool prefixes, viewport drift cap, dual val
   const rejected = await websimAdminSuite.verifyTask(
     c17,
     { assistantText: JSON.stringify({ verdict: "fail", alphaFee: "418.25", claimedBetaFee: "842.30", actualBetaFee: "842.40" }) },
-    { requests: [], evalState: { mutationCount: 0 }, dom: null },
+    { requests: [{ method: "GET", url: `${DEFAULT_WEBSIM_URL}/api/settlement/daily?shopId=shop_beta`, status: 200 }], evalState: { mutationCount: 0 }, dom: null },
     {},
   );
   assert.equal(rejected.passed, true);
@@ -297,7 +311,7 @@ test("evals/run.mjs --list and both suite dry-runs emit valid JSON contracts", a
   assert.equal(byId.get("websim-admin").targetKind, "web");
   assert.equal(byId.get("appsim").targetKind, "android");
 
-  for (const [suiteId, expectedTotal] of [["websim-admin", 20], ["appsim", 18]]) {
+  for (const [suiteId, expectedTotal] of [["websim-admin", 25], ["appsim", 18]]) {
     const run = await execFileAsync(
       process.execPath,
       [RUN_SCRIPT, "--suite", suiteId, "--preset", "curated", "--dry-run"],

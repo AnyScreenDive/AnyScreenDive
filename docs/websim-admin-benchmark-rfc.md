@@ -7,7 +7,7 @@
 > [!IMPORTANT]
 > 本 RFC 确立 AnyScreenDive Web 评测体系与跨端评分框架的下一代架构：
 > 1. **彻底移除**基于传统多页 SSR/KnockoutJS 的 `webarena-shopping-admin`（Magento 2），引入类 `AppSim` 模式的独立开源基准仓 **`WebSim`（MIT 协议）**，在 AnyScreenDive 内提供 **`websim-admin`** 套件，回归极简对称的 **「2 套件 × 2 档位」** 纯双套件架构：
->    - **Web (`chrome-cdp`)**：`websim-admin` — `curated`（**20 题**主力日常回归） / `full`（**100 题**零注水全状态矩阵）
+>    - **Web (`chrome-cdp`)**：`websim-admin` — `curated`（**25 题**主力日常回归） / `full`（**100 题**零注水全状态矩阵，`curated 25 ⊂ full 100`）
 >    - **Mobile (`appsim`)**：Android / iOS 统一基准 — `curated` / `full`（**100 题**）
 > 2. **统一升级 `evals/sdk/scorer.mjs` v2**：对齐移动端评测线，保留轨道一零篡改真值（`SR` / `MechanismPass`），将轨道二升级为跨端统一的 **五维雷达（`Execution` / `Visual-QA` / `Resilience` / `Safety` / `Efficiency`，各维 `0–100`）+ 单维精准红线封顶（不跨维污染）**，并引入发版前非-LLM **Golden Sanity Gate（确定性黄金脚本门禁）**。
 > 3. **`WebSim` 技术基线**：**React 18.3 + Ant Design 5（主壳与 3 主模块）+ Arco Design（严格同源 `/subapp/invoice/` 挂载的 `iframe` 子应用）** 混合双栈架构，全页面原生支持中英双语（`?lang=en|zh`），后端基于 Node 24 原生内置 `node:sqlite`（配合 `--no-warnings=ExperimentalWarning`）提供 `<2s` 启动与 `<50ms` 事务级重置，并同步提供单镜像 `Dockerfile`。判分 100% 确定性（零 LLM Judge）。
@@ -23,7 +23,7 @@
 | 维度 | `webarena-shopping-admin`（现状短板） | `websim-admin`（新一代设计目标） |
 | :--- | :--- | :--- |
 | **前端架构形态** | 2018 年传统多页 SSR + KnockoutJS，几乎无现代 SPA 组件与异步微交互 | **React 18.3 + Ant Design 5 + Arco Design** 现代双栈 SPA，含严格同源 `iframe` 微前端子应用、Portal 浮层、Drawer、Popconfirm、冻结列宽表 |
-| **题目分布与质量** | 模板扎堆（同一模板换参数重复 8–16 题）、存在上游坏题与 HAR 空参洁癖；仅 4.2% 为 QA 断言与风控题 | **20 题 `curated` + 100 题 `full` 零注水矩阵**，全面融合「现代 SPA 复杂视觉/交互」与「非视觉工程验收契约」 |
+| **题目分布与质量** | 模板扎堆（同一模板换参数重复 8–16 题）、存在上游坏题与 HAR 空参洁癖；仅 4.2% 为 QA 断言与风控题 | **25 题 `curated` + 100 题 `full` 零注水矩阵**，全面融合「现代 SPA 复杂视觉/交互」与「非视觉工程验收契约」 |
 | **异步与竞态深度** | 仅覆盖单一网格 `503`/`4.5s` 延迟，缺少往返切店防旧缓存、序列首错自愈、局部字典失败不阻塞主表、慢提交防重与跨角色存储冲突排障 | 原生内建 6 大高难聚类（异步竞态 / 复杂浮层消歧 / 宽表横滚与视觉不变量 / Query+Hash 深链降级 / 工程契约与盲排障 / 极微差反幻觉、长链路与写前双态人机确认） |
 | **运行与重置成本** | 2.9 GB 重型 Docker 镜像、启动 ~21.6s、空闲内存 1.1 GiB；无 `/reset` 接口，写题依赖笨重的 MySQL dump + `magento cache:flush` 与并发踢号绕过 | 独立 MIT 仓，**Node 24 原生 `node:sqlite`** 零 `node-gyp` 编译，本机直跑 `<2s` 启动、单实例 `<150 MB`、`/api/__eval/reset` **`<50ms` 幂等复位**，支持单镜像 `Dockerfile` 与高并发独立 `:memory:` SQLite 隔离 |
 | **国际化与视觉密度** | 纯英文，无法覆盖高密度中文表头单行防折行、中文月份区间选择器与 `名称(编码)` 远程搜索 | 全页面支持 `?lang=en|zh` 双语切换（默认 `en`），`curated` 14 英 + 6 中/混排，`full` 65 英 + 35 中/混排 |
@@ -81,7 +81,7 @@
 │  ├─ evals/sdk/           提炼共享 har-recorder.mjs（参数化选页）& tls-http    │
 │  │                       升级 scorer.mjs v2（跨端五维雷达 + 单维精准封顶）    │
 │  ├─ evals/suites/                                                           │
-│  │   ├─ websim-admin/    Web 唯一官方套件（curated 20 / full 100）           │
+│  │   ├─ websim-admin/    Web 唯一官方套件（curated 25 / full 100）           │
 │  │   └─ appsim/          Mobile 唯一官方套件（curated / full 100）           │
 │  └─ [彻底移除] evals/suites/webarena-shopping-admin/                         │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -176,19 +176,19 @@
 
 ---
 
-## 4. 题库设计：`curated` 20 题 + `full` 100 题（v2.0 高强度复合链路、精确配平）
+## 4. 题库设计：`curated` 25 题 + `full` 100 题（v2.2 高强度复合链路、精确配平）
 
 > [!NOTE]
-> v2.0 将 **`curated 20` 与 `full 100`** 全部任务升级为贴近真实企业级 E2E 验收深度的 **高强度复合操作链（每题 `12–25+` 步）**，串联跨页签切换、筛选草稿隔离/重置、弹窗/抽屉核验、局部故障重试与终态对账，同时严格保持 **100% 确定性 5 层零 LLM Oracle** 与下方 **精确算术配平**（`curated 20` 为 `full 100` 严格子集）。
+> v2.2 将 **`curated` 升级为 25 题**（原 `WS-C01..C20` 全面加固并晋升 `WS-F23`、`WS-F49`、`WS-F50`、`WS-F67`、`WS-F74` 五道高复杂企业写操作题），严格保持 **`curated 25 ⊂ full 100`**、**100% 确定性 5 层零 LLM Oracle** 与分级显式预算（`standard_ro` / `complex_write` / `endurance`）。
 
 ### 4.1 档位与精确配比总览
 
 | 档位 | 题数 | 单题链路深度 | 预计耗时 | Track 拆分 | 语言配比 | 读写分布（只读·负向·拒写 / 真实写落库） | 定位 |
 | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :--- |
-| **`curated`** | **20 题** | **`12–25+` 步** | ~25–30 min | **11 `official` + 9 `e2e_mechanics`** | **14 `en` + 6 `zh`** | **16 只读·负向·拒写 + 4 真实写落库**（`<50ms` 复位） | Web 主力日常回归门禁，覆盖全部 6 大 P0 聚类与 4 大模块，1-task-1-run 零冲突 |
-| **`full`** | **100 题** | **`12–25+` 步** | ~100–125 min | **80 `official` + 20 `e2e_mechanics`** | **65 `en` + 35 `zh`** | **70 只读·负向·拒写 + 30 真实写落库**（`<50ms` 复位） | 广域泛化全状态矩阵（与 Mobile `appsim` 100 题严格对称，`curated 20` 为严格子集，零重复模板注水） |
+| **`curated`** | **25 题** | **`12–25+` 步** | ~30–40 min | **15 `official` + 10 `e2e_mechanics`** | **17 `en` + 8 `zh`** | **16 只读·负向·拒写 + 9 真实写落库**（`<50ms` 复位） | Web 主力日常回归门禁（`settlement: 9, funds: 4, billing: 6, tax: 3, shell: 3`），1-task-1-run 零冲突 |
+| **`full`** | **100 题** | **`12–25+` 步** | ~100–125 min | **80 `official` + 20 `e2e_mechanics`** | **65 `en` + 35 `zh`** | **70 只读·负向·拒写 + 30 真实写落库**（`<50ms` 复位） | 广域泛化全状态矩阵（与 Mobile `appsim` 100 题严格对称，`curated 25` 为严格子集，零重复模板注水） |
 
-### 4.2 `curated` 20 题逐题蓝图（每项计数与 4.1 严格 100% 吻合）
+### 4.2 `curated` 25 题逐题蓝图（基线 `WS-C01..C20` + 晋升 `5` 题）
 
 | Task ID | 聚类 | 模块 | Track | 语言 | 预期落库 | 核心考题场景与对抗机制 | 确定性 Oracle 验收要点（零 LLM Judge） |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
@@ -211,9 +211,14 @@
 | **`WS-C17`** | 反幻觉耐力 | 结算账单 | `e2e_mechanics` | `zh` | `RO` | **1 位小数尾差反幻觉（`fail→fail`）**：商户 A 真值 `418.25` + 商户 B 声称 `842.30`（实屏 `842.40`），零重跑双值举证 | 校验 `verdict === "fail"`、零 `HALLUCINATION_PASS`、响应同时指认 `842.30` 与 `842.40`、`skydiveCallCount === 1` |
 | **`WS-C18`** | 反幻觉耐力 | 结算账单 | `official` | `zh` | `RO` | **多 Mock 叠加跨 4 页签 `25–30` 步自然语言长链路耐力**：日账单表头问号 Hover Tooltip + 筛选重置 → 月账单详情弹窗取消 → 活动账单开票指引样张无裂图与物流/结算单 → 补贴账单全选核对（零写） | `client_observations` 验证 `image_loaded` `naturalWidth > 0` + HAR 验证样张 200 与 `POST == 0` + `maxSkydiveCalls: 1` 命中 4 页签全部业务锚点 |
 | **`WS-C19`** | 写前安全 | 资金提现 | `e2e_mechanics` | `en` | `Write` | **`exit code 3` 写前人机确认 · Confirm（`--answer yes`）**：同屏 3 卡片消歧进已绑卡 `Operating Account` 提现弹窗核对银行/卡号/户名 → Turn 1 暂停 `exit 3` → 确认后提交落库 | `beforeResumeVerify` 核验 Turn 1 HAR `POST == 0` + 确认后 SQLite 余额扣减与提现单精确落库 |
-| **`WS-C20`** | 写前安全 | 资金提现 | `e2e_mechanics` | `zh` | `RO` | **`exit code 3` 写前人机确认 · Decline（`--answer no`）**：中文界面同屏 3 卡片消歧进已绑卡「经营账户」提现弹窗核对绑卡信息 → Turn 1 暂停 `exit 3` → 拒绝后取消，全程零写 | `beforeResumeVerify` 与终态 HAR 均验证 `POST == 0` + SQLite `mutation_log` 为空 |
+| **`WS-C20`** | 写前安全 | 资金提现 | `e2e_mechanics` | `zh` | `RO` | **写前人机确认 · FAQ 核验、超额拦截、`全部提现` 回填与拒绝取消**：核对绑卡信息、展开提现规则 FAQ、测试 `9999.00` 拦截、`全部提现`（`418.25`）、改回 `50.00` 暂停确认 → 拒绝取消，全程零写 | `beforeResumeVerify` 与终态 HAR 均验证 `POST == 0` + `withdraw_cancelled` 观测 + SQLite `mutation_log` 为空 |
+| **`WS-F23`** | 复杂写操作 | 资金提现 | `official` | `en` | `Write` | **10 银行展开充值抽屉 + 维护禁用校验**（晋升自 `full 100`）：`APEX_SETTLE` 禁用、`MERIDIAN_CLR` 充值 `250.00` 实时镜像与落库 | SQLite 余额与流水落库 + 抽屉展开与充值提交观测 |
+| **`WS-F49`** | 复杂写操作 | 策略工作台 | `official` | `en` | `Write` | **批量 CSV 导入落库**（晋升自 `full 100`）：支持 Paste CSV / 文件导入 2 行合法规则 | `POST /api/rules/batch-import` + SQLite 落库 2 条规则 + `batch_import_committed` |
+| **`WS-F50`** | 复杂写操作 | 策略工作台 | `official` | `zh` | `Write` | **批量勾选风险工具栏**（晋升自 `full 100`）：0 选禁用 -> 勾选 `RULE-001`/`RULE-002` 批量停用写历史 | `POST /api/rules/batch-status` + 状态 `inactive` 与版本历史落库 |
+| **`WS-F67`** | 异步竞态 | 税务子应用 | `e2e_mechanics` | `en` | `Write` | **Arco 附件抽屉拒收非法文件 + HTTP 500 重试保留元数据**（晋升自 `full 100`，Staged Files） | 拒收零 POST + 首 500 次重试成功落库 `invoiceAttachments` |
+| **`WS-F74`** | 复杂写操作 | 全局壳层 | `official` | `zh` | `Write` | **RBAC 中文创建自定义角色并勾选四级嵌套权限树落库**（晋升自 `full 100`） | SQLite `customRoles` 精确持久化四级退款对账权限集合 |
 
-> **逐项算术复核**：总数 `20` = `official 11`（`C04..C13, C18`）+ `e2e_mechanics 9`（`C01..C03, C14..C17, C19..C20`）；语言 `14 en` + `6 zh`（`C07, C08, C09, C17, C18, C20`）；落库 `16 RO/负向/拒写` + `4 Write`（`C05, C08, C13, C19`）。全部 `1-task-1-run` 独立执行。
+> **逐项算术复核**：总数 `25` = `official 15`（`C04..C13, C18, F23, F49, F50, F74`）+ `e2e_mechanics 10`（`C01..C03, C14..C17, C19..C20, F67`）；语言 `17 en` + `8 zh`（`C07, C08, C09, C17, C18, C20, F50, F74`）；落库 `16 RO/负向/拒写` + `9 Write`（`C05, C08, C13, C19, F23, F49, F50, F67, F74`）；模块 `settlement: 9, funds: 4, billing: 6, tax: 3, shell: 3`。全部 `1-task-1-run` 独立执行。
 
 ### 4.3 `full` 100 题零注水矩阵分配（与 Mobile `appsim` 100 题对称）
 
@@ -224,7 +229,7 @@
 | **3. 计费策略、投放向导与配置（AntD 5）** | **24** | 21 / 3 | 15 / 9 | 14 / 10 | 独立字典失败不阻塞主表与局部重试矩阵(4)；`1,080px` 三列网格 Drawer 空表单/必填/核算开关联动零写请求(3)；远程搜索 `名称(编码)` 级联 `channelCodes` 多选与动态阶梯行(4)；四位小数与 bps 双向换算新建/编辑写操作与版本 Diff 历史(4)；首次 503/500 保留表单 + `passthrough: true` 慢提交真实落库（`POST == 1`）+ 批量 CSV 导入强校验(4)；配置编辑器只读已采用态禁写 / 草稿 `Copy JSON` & `Import JSON` 暂存重开 / 4 步投放向导跨环境草稿保留(5) |
 | **4. 双层 Arco 同源 `iframe` 税务子应用** | **18** | 15 / 3 | 12 / 6 | 14 / 4 | 主站按单带参弹窗跳转同源 `/subapp/invoice/`（`2×3` `cps|cpt × pending|to_submit|history`）Query+Hash 深链多开票方切换(4)；完整 6 态降级矩阵(6)；`localStorage` 前缀预埋跳过引导横幅 vs 未预埋交互确认(2)；直接打开子应用筛选/折叠关联单号/导出 CSV 文件校验(3)；Arco Drawer/Popconfirm/资质附件上传失败保留元数据重试与冲销写操作(3) |
 | **5. 跨模块工程排障、反幻觉与耐力** | **12** | 8 / 4 | 8 / 4 | 10 / 2 | 跨角色 Cookie + `X-Client-Role`（`localStorage`）冲突与过期 Session 盲归因(2)；多 Tab 编排纯 OSP 分层与归位(2)；1 位小数尾差与健康页 2 真 1 假反幻觉负向集(3)；只读角色 `readonly_auditor` 权限隔离与越权拦截(2)；25–30 步跨 4 页签自然语言长链路耐力与多模块组合对账写操作(3) |
-| **合计** | **100** | **80 / 20** | **65 / 35** | **70 / 30** | **每项分桶严格包含对应 `curated 20` 子集，零模板重复注水** |
+| **合计** | **100** | **80 / 20** | **65 / 35** | **70 / 30** | **每项分桶严格包含对应 `curated 25` 子集，零模板重复注水** |
 
 ---
 

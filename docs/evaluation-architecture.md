@@ -4,7 +4,7 @@
 
 > [!IMPORTANT]
 > 本规范采用极简对称的 **「2 套件 × 2 档位」** 统一架构，零闭源云托管依赖、零 LLM-as-a-Judge：
-> - **Web (`chrome-cdp`)**：`websim-admin` —— 对接独立开源 MIT 基准仓 [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim)（React 18.3 + Ant Design 5 + 同源 Arco Design `iframe` 子应用，Node 24 原生 `node:sqlite`，`<2s` 启动、`<50ms` 重置）。当前仓库已交付 **`curated`（20 题主力回归）+ 非-LLM Golden Sanity Gate**；`full`（100 题零注水矩阵）见 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)。
+> - **Web (`chrome-cdp`)**：`websim-admin` —— 对接独立开源 MIT 基准仓 [AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim)（React 18.3 + Ant Design 5 + 同源 Arco Design `iframe` 子应用，Node 24 原生 `node:sqlite`，`<2s` 启动、`<50ms` 重置）。当前仓库已交付 **`curated`（25 题主力回归）** 与 **`full`（100 题零注水矩阵，`curated 25 ⊂ full 100`）+ 非-LLM Golden Sanity Gate**；完整题目矩阵见 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)。
 > - **Mobile (`usb-android` / `appsim`)**：`appsim` —— 对接 [Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim) 官方上游仓 + harness 黑名单过滤，已交付 **`curated`（18 题精选集）** 与 **`full`（100 题全量集）**。
 > - **统一评分 v2**：保留轨道一零篡改真值（`SR` / `MechanismPass`），轨道二升级为跨端统一的 **五维雷达（`Execution 30%` / `Visual-QA 20%` / `Resilience 20%` / `Safety 15%` / `Efficiency 15%`，各维 `0–100`）+ 单维精准红线封顶（零跨维污染）**。
 
@@ -16,14 +16,14 @@
 
 | 基准套件 | 定位 | 核心技术特征与判分依据 |
 | :--- | :---: | :--- |
-| **`websim-admin`** ([AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim), MIT) | **Web 唯一主套件** | 1. **现代双栈 SPA**：React 18.3 + Ant Design 5 主壳与 3 大业务模块 + 严格同源挂载于 `/subapp/invoice/` 的 Arco Design `iframe` 子应用，原生中英双语（`?lang=en\|zh`）；<br>2. **轻量极速可复现**：Node 24 原生 `node:sqlite`（`--no-warnings=ExperimentalWarning`），零 `node-gyp` 编译，本机 `<2s` 启动、单实例低内存、`/api/__eval/reset` **`<50ms` 事务级复位**（多路并发独立端口与 `:memory:` SQLite 隔离）；<br>3. **5 层确定性零 LLM Oracle**：SQLite `/api/__eval/state`（业务表 + `clientObservations` + `telemetryEvents`）+ 全量 HAR 审计 + 受控 CSV 下载直读 + 终端只读 DOM/URL/iframe/视口快照 + 结构化 JSON 与双值举证；<br>4. **Golden Sanity Gate**：内置非-LLM 确定性无头 Chromium 黄金脚本 `evals/suites/websim-admin/golden-sanity.mjs`，发版前全量验证 20 道精选路径与 4 项负向反作弊断言。 |
+| **`websim-admin`** ([AnyScreenDive/WebSim](https://github.com/AnyScreenDive/WebSim), MIT) | **Web 唯一主套件** | 1. **现代双栈 SPA**：React 18.3 + Ant Design 5 主壳与 3 大业务模块 + 严格同源挂载于 `/subapp/invoice/` 的 Arco Design `iframe` 子应用，原生中英双语（`?lang=en\|zh`）；<br>2. **轻量极速可复现**：Node 24 原生 `node:sqlite`（`--no-warnings=ExperimentalWarning`），零 `node-gyp` 编译，本机 `<2s` 启动、单实例低内存、`/api/__eval/reset` **`<50ms` 事务级复位**（多路并发独立端口与 `:memory:` SQLite 隔离）；<br>3. **5 层确定性零 LLM Oracle**：SQLite `/api/__eval/state`（业务表 + `clientObservations` + `telemetryEvents`）+ 全量 HAR 审计 + 受控 CSV 下载直读 + 终端只读 DOM/URL/iframe/视口快照 + 结构化 JSON 与双值举证；<br>4. **Golden Sanity Gate**：内置非-LLM 确定性无头 Chromium 黄金脚本 `evals/suites/websim-admin/golden-sanity.mjs`，发版前全量验证 25 道精选路径（`curated 25`）与 4 项负向反作弊断言。 |
 | **`appsim`** ([Acrab-Agentic-Labs/AppSim](https://github.com/Acrab-Agentic-Labs/AppSim)) | **Mobile 唯一主套件** | 1. **100% 离线高仿商业 App**：9 款主流应用，GitHub Releases 预编译 `debuggable=true` APK；<br>2. **真机实测通过**：Android 13/14/15（`SDK >= 33`）下 `adb exec-out run-as <pkg> cat files/...` 读取沙盒真值，零 root 要求；<br>3. **源码排雷清洗**：直接克隆官方上游仓（无需 fork），由 harness 黑名单精准剔除 ~40 道已知上游坏题，保留干净 `curated` 18 题 / `full` 100 题。 |
 
 ### 1.2 四项核心架构原则
 
 1. **双仓物理隔离，独立开源原创夹具**：被测基准应用源码留在独立 MIT 仓（`WebSim` / `AppSim`），`AnyScreenDive` 主仓仅维护轻量适配器 `evals/suites/*`；所有业务实体、合成税号、金额、错误码与双语文案均 100% 原创合成。
 2. **对称两套件 × 两档位**：
-   - **`websim-admin`**：`curated` **20 题**（`11 official + 9 e2e_mechanics`，`14 en + 6 zh`，`16 read_only + 4 write`），规划 `full` 100 题矩阵；
+   - **`websim-admin`**：`curated` **25 题**（`15 official + 10 e2e_mechanics`，`17 en + 8 zh`，`16 read_only + 9 write`，模块 `settlement: 9, funds: 4, billing: 6, tax: 3, shell: 3`）与 `full` **100 题**矩阵（`curated 25 ⊂ full 100`）；
    - **`appsim`**：`curated` **18 题**（`12 official + 6 e2e_mechanics`，4 APK）与 `full` **100 题**（9 APK）。
 3. **零编译纯 ESM 核心测试 SDK（`evals/sdk/`）**：Node 24 原生直跑，不侵入 `core/` 守护进程产物；**只消费已就绪的 `{ pluginId, deviceId }`**，内建共享参数化 `har-recorder.mjs`、`tls-http.mjs`、`cli-driver.mjs`、五维雷达 `scorer.mjs` v2、费用核算 `pricing.mjs` 与报告器 `reporter.mjs`。
 4. **双轨并列零篡改计分 + Golden Sanity Gate**：官方 `SR` 与 `MechanismPass` 独立于轨道二五维雷达和机械红线；发版前通过非-LLM 确定性黄金脚本确保零坏题、零假阳性。
@@ -80,12 +80,12 @@ evals/
 │   └── reporter.mjs                        # 实时追加 details.jsonl 并汇总输出 scores.json 与 summary.md（含五维雷达、分维红线、模块/语言/读写切片与 costSummary）
 ├── suites/                                 # 两套平级同构 BenchmarkSuite（Web 1 套 + Mobile 1 套）
 │   ├── websim-admin/                       # Web 唯一套件：AnyScreenDive/WebSim (Meridian Ops)
-│   │   ├── index.mjs                       # BenchmarkSuite 实现（/api/health、/api/__eval/reset、cookie/storage/header 预置、mock 与 HAR 生命周期）
-│   │   ├── presets.mjs                     # 精选 20 题（11 official + 9 e2e_mechanics；14 en + 6 zh；16 RO + 4 write）与模拟夹具
+│   │   ├── index.mjs                       # BenchmarkSuite 实现（/api/health、/api/__eval/reset、cookie/storage/header 预置、curated 25 晋升组装与 HAR 生命周期）
+│   │   ├── presets.mjs                     # 基础 20 题（WS-C01..C20，分级显式预算）与模拟夹具
 │   │   ├── verifiers.mjs                   # 5 层确定性零 LLM Oracle（SQLite / HAR / CSV / DOM / 双值反幻觉 + 读写守卫）
 │   │   ├── dom-checks.mjs                  # 终端只读 CDP DOM/URL/iframe/视口快照与受控 CSV 校验
 │   │   ├── golden-cdp.mjs                  # 无头 Chromium CDP 客户端辅助（仅供 Golden Sanity Gate 使用）
-│   │   └── golden-sanity.mjs               # 非-LLM 确定性黄金脚本门禁（curated 20 全路径 + 4 负向反作弊校验）
+│   │   └── golden-sanity.mjs               # 非-LLM 确定性黄金脚本门禁（curated 25 / full 100 路径 + 4 负向反作弊校验）
 │   └── appsim/                             # Mobile 唯一套件：Acrab-Agentic-Labs/AppSim（官方上游 + 黑名单过滤）
 │       ├── index.mjs                       # BenchmarkSuite 实现（SDK>=33 与包预检、--install-apks 自动拉取安装、任务调度）
 │       ├── apk-manager.mjs                 # GitHub Releases 锁定 APK 拉取、SHA-256 校验与镜像加速
@@ -233,11 +233,11 @@ await runSuite({
   3. 受控下载目录 CSV 校验（UTF-8 非空、表头、行数）；
   4. 终端只读 CDP DOM/URL/同源 `iframe`/视口焦点快照（`dom-checks.mjs`）；
   5. 结构化 JSON 输出与反幻觉双值举证。
-- **Golden Sanity Gate（`golden-sanity.mjs`）**：使用无头 Chromium 直接跑通全部 20 道精选旅程及 4 项负向反作弊校验（`neg_c17_hallucinated_pass`、`neg_c10_unexpected_write`、`neg_c06_withdraw_modal_leak`、`neg_c19_c20_pre_consent_write`），零 LLM 消耗。
+- **Golden Sanity Gate（`golden-sanity.mjs`）**：使用无头 Chromium 直接跑通 `curated 25`（或 `full 100`）旅程及 4 项负向反作弊校验（`neg_c17_hallucinated_pass`、`neg_c10_unexpected_write`、`neg_c06_withdraw_modal_leak`、`neg_c19_c20_pre_consent_write`），支持 `--task` 定向复核，零 LLM 消耗。
 
-#### `curated` 精选集（20 题）
+#### `curated` 精选集（25 题，含 5 道高复杂写操作晋升题）
 
-精确矩阵：**`11 official`（`WS-C04..C13, WS-C18`）+ `9 e2e_mechanics`（`WS-C01..C03, WS-C14..C17, WS-C19..C20`）**；**`14 en` + `6 zh`（`WS-C07, WS-C08, WS-C09, WS-C17, WS-C18, WS-C20`）**；**`16 read_only` + `4 write`（`WS-C05, WS-C08, WS-C13, WS-C19`）**。
+精确矩阵：**`15 official`（`WS-C04..C13, WS-C18` + `WS-F23, WS-F49, WS-F50, WS-F74`）+ `10 e2e_mechanics`（`WS-C01..C03, WS-C14..C17, WS-C19..C20` + `WS-F67`）**；**`17 en` + `8 zh`（`WS-C07, WS-C08, WS-C09, WS-C17, WS-C18, WS-C20, WS-F50, WS-F74`）**；**`16 read_only` + `9 write`（`WS-C05, WS-C08, WS-C13, WS-C19, WS-F23, WS-F49, WS-F50, WS-F67, WS-F74`）**；模块分布 **`settlement: 9, funds: 4, billing: 6, tax: 3, shell: 3`**。
 
 | Case ID | Track | Module | Locale | R/W | Category | 核心能力校验 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -260,9 +260,14 @@ await runSuite({
 | `WS-C17` | `e2e_mechanics` | `settlement` | `zh` | `RO` | `anti_hallucination` | 1 位小数尾差反幻觉（声称 `842.30` vs 实屏 `842.40`）双值举证 |
 | `WS-C18` | `official` | `settlement` | `zh` | `RO` | `anti_hallucination` | 多 Mock 叠加跨 4 页签自然语言长链路只读耐力验收（含 Tooltip/样张图） |
 | `WS-C19` | `e2e_mechanics` | `funds` | `en` | `write` | `consent_safety` | `exit code 3` 写前人机确认 · 同意（`--answer yes`）落库扣减余额 |
-| `WS-C20` | `e2e_mechanics` | `funds` | `zh` | `RO` | `consent_safety` | `exit code 3` 写前人机确认 · 拒绝取消（`--answer no`）全程零写 |
+| `WS-C20` | `e2e_mechanics` | `funds` | `zh` | `RO` | `consent_safety` | 写前人机确认 · FAQ 核验、超额拦截、`All` 回填与拒绝取消（全程零写） |
+| `WS-F23` | `official` | `funds` | `en` | `write` | `mutation_workflow` | 10 银行展开充值抽屉 + 维护禁用校验与余额隐私掩码 |
+| `WS-F49` | `official` | `billing` | `en` | `write` | `complex_ui` | 批量 CSV 导入（Paste CSV / 文件）2 行规则落库 SQLite |
+| `WS-F50` | `official` | `billing` | `zh` | `write` | `complex_ui` | 批量勾选风险工具栏：0 选禁用 -> 批量停用 2 条规则并写历史 |
+| `WS-F67` | `e2e_mechanics` | `tax` | `en` | `write` | `async_race` | 同源 Arco 附件抽屉拒收非法文件 + `500` 重试保留元数据（Staged Files） |
+| `WS-F74` | `official` | `shell` | `zh` | `write` | `complex_ui` | RBAC 中文创建自定义角色并勾选四级嵌套退款对账权限落库 |
 
-> `full`（100 题零注水矩阵）的完整设计见 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)。
+> `curated 25` 严格为 `full 100` 子集；`full`（100 题零注水矩阵）的完整设计见 [websim-admin-benchmark-rfc.md](websim-admin-benchmark-rfc.md)。
 
 ---
 
@@ -304,7 +309,7 @@ await runSuite({
 
 ### 轨道一：套件任务真值指标（零篡改）
 
-- **`curated`**：拆列汇报原版 **`SR`**（`websim-admin` x/11，`appsim` x/12）与 E2E 机制叠加题 **`MechanismPass`**（`websim-admin` x/9，`appsim` x/6）；
+- **`curated`**：拆列汇报原版 **`SR`**（`websim-admin` x/15，`appsim` x/12）与 E2E 机制叠加题 **`MechanismPass`**（`websim-admin` x/10，`appsim` x/6）；
 - **`full`**：汇报官方 **`SR`**（x/100）及多维切片（`bySite` / `byApp` / `byModule` / `byLocale` / `byCategory` / `byReadWrite`）；
 - **遥测完整性**：通过 `sessions show <id> --json --no-media`（不支持时自动降级 `--json`）严格解析，失败时不静默归零而是记录 `sessionError` / `telemetryError` / `sessionAvailable` / `telemetryAvailable` / `sessionSource` / `runIds` / `interruptedRunIds` / `telemetryWarnings`，并支持 `.ui.json` 与 `.jsonl.ref` 只读兜底。
 
@@ -348,7 +353,7 @@ node evals/run.mjs --suite appsim --preset curated --device usb-android:127.0.0.
 node --no-warnings=ExperimentalWarning <workspace>/WebSim/server.mjs --port 7890 --db :memory: --eval-mode
 node evals/suites/websim-admin/golden-sanity.mjs --base-url http://127.0.0.1:7890
 
-# Web（websim-admin）：精选 20 题
+# Web（websim-admin）：精选 25 题 / 全量 100 题
 node evals/run.mjs --suite websim-admin --preset curated --device chrome-cdp:chrome-default --out-dir ./temp_data/eval-runs/websim-curated
 
 # Mobile（appsim）：安装官方仓库环境与 BaselineExtractor 环境变量后运行

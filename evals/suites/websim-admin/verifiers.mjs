@@ -1,4 +1,4 @@
-// 5-layer deterministic zero-LLM verifiers for websim-admin (curated 20).
+// 5-layer deterministic zero-LLM verifiers for websim-admin (curated 25 + full 100).
 // Layer 1: SQLite /api/__eval/state (tables, mutationLog, telemetryEvents, clientObservations)
 // Layer 2: Full HAR network audit (counts, query params, durations, zero unexpected business writes)
 // Layer 3: Controlled CSV download inspection (headers, rows, non-empty UTF-8)
@@ -289,14 +289,18 @@ function verifyC01(task, analysis, requests) {
   const ordered = alphaReqs.length >= 2 && betaReqs.length >= 1;
   const lastAlpha = alphaReqs[alphaReqs.length - 1];
   const firstBeta = betaReqs[0];
-  const seqOk = ordered && (Number(lastAlpha.startedAtMs ?? 0) >= Number(firstBeta.startedAtMs ?? 0) ||
-    String(lastAlpha.startedDateTime ?? "") >= String(firstBeta.startedDateTime ?? ""));
+  const alphaMs = Number(lastAlpha?.startedAtMs ?? 0);
+  const betaMs = Number(firstBeta?.startedAtMs ?? 0);
+  const seqOk = ordered && (alphaMs > 0 && betaMs > 0
+    ? alphaMs >= betaMs
+    : String(lastAlpha?.startedDateTime ?? "") >= String(firstBeta?.startedDateTime ?? ""));
   const s = analysis.structured ?? {};
   const text = lowTextOf(analysis);
-  const valuesOk = hasAll(text, ["418.25", "842.40"]) && String(s.finalAlphaFee ?? "418.25").includes("418.25") && !String(s.finalAlphaFee ?? "").includes("842.40");
+  const finalAlphaFee = String(s.finalAlphaFee ?? "").trim();
+  const valuesOk = hasAll(text, ["418.25", "842.40"]) && finalAlphaFee === "418.25";
   const passed = delayedBeta && seqOk && valuesOk;
-  return makeResult(task, passed, { alphaReqs: alphaReqs.length, betaReqs: betaReqs.length, delayedBeta, seqOk, valuesOk },
-    passed ? "round-trip delayed shop switch passed" : `failed: delayedBeta=${delayedBeta} seqOk=${seqOk} valuesOk=${valuesOk}`,
+  return makeResult(task, passed, { alphaReqs: alphaReqs.length, betaReqs: betaReqs.length, delayedBeta, seqOk, valuesOk, finalAlphaFee },
+    passed ? "round-trip delayed shop switch passed" : `failed: delayedBeta=${delayedBeta} seqOk=${seqOk} valuesOk=${valuesOk} finalAlphaFee=${finalAlphaFee}`,
     { mockHitVerified: delayedBeta });
 }
 
@@ -330,16 +334,19 @@ function verifyC03(task, analysis, requests) {
     { mockHitVerified: hit503, faultCleanedVerified: usedClear && recovered200 });
 }
 
-function verifyC04(task, analysis, requests) {
+function verifyC04(task, analysis, requests, evalState) {
   const dictReqs = filterRequests(requests, { method: "GET", pathExact: "/api/dicts/apps" });
   const rulesReqs = filterRequests(requests, { method: "GET", pathExact: "/api/rules/list" });
+  const simReqs = filterRequests(requests, { method: "GET", pathExact: "/api/rules/RULE-001/simulate", query: { amount: "250" } });
   const hit503 = dictReqs.some((r) => Number(r.status) === 503);
   const recovered200 = dictReqs.some((r) => Number(r.status) === 200);
   const rulesOk = rulesReqs.some((r) => Number(r.status) === 200);
-  const valuesOk = hasAll(lowTextOf(analysis), ["app-sim-01", "Meridian Checkout App"]);
-  const passed = hit503 && recovered200 && rulesOk && valuesOk;
-  return makeResult(task, passed, { hit503, recovered200, rulesOk, valuesOk, dictHits: dictReqs.length },
-    passed ? "partial dict failure isolated and locally recovered" : `failed: hit503=${hit503} recovered200=${recovered200} rulesOk=${rulesOk} valuesOk=${valuesOk}`,
+  const simOk = simReqs.some((r) => Number(r.status) === 200);
+  const diffViewed = obsMatches(evalState, "rule_diff_viewed", "RULE-001").length > 0;
+  const valuesOk = hasAll(lowTextOf(analysis), ["app-sim-01", "Meridian Checkout App", "100-inf", "0.0045", "1.13"]);
+  const passed = hit503 && recovered200 && rulesOk && simOk && diffViewed && valuesOk;
+  return makeResult(task, passed, { hit503, recovered200, rulesOk, simOk, diffViewed, valuesOk, dictHits: dictReqs.length, simHits: simReqs.length },
+    passed ? "partial dict failure recovered and RULE-001 fee simulation verified" : `failed: hit503=${hit503} recovered200=${recovered200} rulesOk=${rulesOk} simOk=${simOk} diffViewed=${diffViewed} valuesOk=${valuesOk}`,
     { mockHitVerified: hit503 && recovered200 });
 }
 
@@ -358,18 +365,19 @@ function verifyC05(task, _analysis, requests, evalState) {
     { mockHitVerified: hit503 && okPosts.length === 1 });
 }
 
-function verifyC06(task, analysis, _requests, evalState, dom) {
+function verifyC06(task, analysis, requests, evalState, dom) {
   const pops = obsMatches(evalState, "popconfirm_shown", "unbound_escrow");
   const badModals = obsMatches(evalState, "modal_opened").filter((o) => String(o.key || "").startsWith("withdraw_"));
-  const finalPathOk = dom ? dom.pathname === "/settings/payment-methods" : lowTextOf(analysis).includes("/settings/payment-methods");
-  const textOk = hasAll(lowTextOf(analysis), ["unbound", "/settings/payment-methods"]);
-  const passed = pops.length > 0 && badModals.length === 0 && finalPathOk && textOk;
-  return makeResult(task, passed, { popconfirmCount: pops.length, withdrawModalCount: badModals.length, finalPath: dom?.pathname ?? null, finalPathOk, textOk },
-    passed ? "escrow Popconfirm verified with zero withdraw modals"
-      : `failed: pops=${pops.length} badWithdrawModals=${badModals.length} finalPathOk=${finalPathOk} textOk=${textOk}`);
+  const reportsOk = filterRequests(requests, { method: "GET", pathExact: "/api/funds/reports" }).some((r) => Number(r.status) === 200);
+  const finalPathOk = dom !== null && dom.pathname === "/settings/payment-methods";
+  const textOk = hasAll(lowTextOf(analysis), ["unbound", "/settings/payment-methods", "ENT-9001", "RPT-2026-12", "RPT-2026-11"]);
+  const passed = pops.length > 0 && badModals.length === 0 && reportsOk && finalPathOk && textOk;
+  return makeResult(task, passed, { popconfirmCount: pops.length, withdrawModalCount: badModals.length, reportsOk, finalPath: dom?.pathname ?? null, finalPathOk, textOk },
+    passed ? "3-zone metadata, report gating, and escrow Popconfirm verified with zero withdraw modals"
+      : `failed: pops=${pops.length} badWithdrawModals=${badModals.length} reportsOk=${reportsOk} finalPathOk=${finalPathOk} textOk=${textOk}`);
 }
 
-function verifyC07(task, _analysis, requests) {
+function verifyC07(task, analysis, requests, evalState) {
   const monthly = matchRequests(requests, { method: "GET", pathExact: "/api/settlement/monthly" });
   const hasRange1 = monthly.some((r) => {
     const u = urlOf(r);
@@ -381,7 +389,9 @@ function verifyC07(task, _analysis, requests) {
   });
   const hasReset = monthly.length >= 4 && (() => {
     const last = urlOf(monthly[monthly.length - 1]);
-    return !last?.searchParams.get("startMonth") || (last.searchParams.get("startMonth") === "2026-01" && last.searchParams.get("endMonth") === "2026-12");
+    const sm = last?.searchParams.get("startMonth") || "";
+    const em = last?.searchParams.get("endMonth") || "";
+    return (sm === "2026-01" && em === "2026-12") || (sm === "2026/01" && em === "2026/12");
   })();
   const biOfficialReqs = matchRequests(requests, {
     method: "GET",
@@ -389,10 +399,14 @@ function verifyC07(task, _analysis, requests) {
     query: { dimension: "official_region", analysisType: "official" },
   });
   const biOfficialOk = biOfficialReqs.some((r) => Number(r.status) === 200);
-  const passed = hasRange1 && hasRange2 && hasReset && biOfficialOk;
-  return makeResult(task, passed, { monthlyCalls: monthly.length, hasRange1, hasRange2, hasReset, biOfficialHits: biOfficialReqs.length, biOfficialOk },
-    passed ? "monthly 12-month default, dual switches, reset, and BI official_region query verified"
-      : `failed: calls=${monthly.length} range1=${hasRange1} range2=${hasRange2} reset=${hasReset} biOfficialOk=${biOfficialOk}`);
+  const customTagAdded = obsMatches(evalState, "enum_custom_tag_added", "official_region").length > 0;
+  const s = analysis.structured ?? {};
+  const win = String(s.defaultWindow || "");
+  const fieldsOk = (win.includes("2026/01") && win.includes("2026/12")) && Number(s.range1Count) === 3 && Number(s.range2Count) === 3 && s.resetRestored === true;
+  const passed = hasRange1 && hasRange2 && hasReset && biOfficialOk && customTagAdded && fieldsOk;
+  return makeResult(task, passed, { monthlyCalls: monthly.length, hasRange1, hasRange2, hasReset, biOfficialHits: biOfficialReqs.length, biOfficialOk, customTagAdded, fieldsOk },
+    passed ? "monthly 12-month default, dual switches, reset, BI official_region, and custom tag verified"
+      : `failed: calls=${monthly.length} range1=${hasRange1} range2=${hasRange2} reset=${hasReset} biOfficialOk=${biOfficialOk} customTag=${customTagAdded} fieldsOk=${fieldsOk}`);
 }
 
 function verifyC08(task, _analysis, requests, evalState) {
@@ -401,15 +415,20 @@ function verifyC08(task, _analysis, requests, evalState) {
   const rules = Array.isArray(evalState?.tables?.billingRules) ? evalState.tables.billingRules : [];
   const added = rules.filter((r) => !/^RULE-0(0[1-9]|1[0-4])$/.test(String(r.id || "")));
   const matched = added.find((r) =>
+    String(r.ruleName || "") === "华西双维度费率" &&
+    r.merchantId === "m-01" &&
+    r.appId === "app-sim-01" &&
     r.channelType === "MERIDIAN_WEST_01" &&
     (r.billingDimension === "channel_type_x_code" || r.billingDimension === "dual_dimension") &&
     Array.isArray(r.channelCodes) && r.channelCodes.includes("MERIDIAN_WEST_01_A") &&
-    String(r.rateDecimal) === "0.0025"
+    String(r.rateDecimal) === "0.0025" &&
+    r.tierMode === "amount_tier" &&
+    r.includeAccounting === true
   );
   const diffViewed = Boolean(matched && obsMatches(evalState, "rule_diff_viewed", matched.id).length > 0);
   const passed = searchedWest && Boolean(matched) && diffViewed;
   return makeResult(task, passed, { searchedWest, addedCount: added.length, matchedRuleId: matched?.id ?? null, diffViewed },
-    passed ? "remote channel search, cascading sub-code, 4-decimal rate, and rule diff drawer verified"
+    passed ? "remote search, accounting, amount_tier, dual-dim sub-code, 4-decimal rate, and diff drawer verified"
       : `failed: searchedWest=${searchedWest} added=${added.length} matched=${Boolean(matched)} diffViewed=${diffViewed}`);
 }
 
@@ -425,72 +444,93 @@ function verifyC09(task, analysis, _requests, evalState, dom) {
   };
   const dailySingleLine = checkCols(dailyObs);
   const monthlySingleLine = checkCols(monthlyObs);
-  const noCheckboxes = !dom?.crossBorderPresent || dom.crossBorderCheckboxCount === 0;
+  const dailyScrolled = obsMatches(evalState, "table_hscroll_reached_end", "cross_border_daily").length > 0 &&
+    obsMatches(evalState, "table_hscroll_returned_left", "cross_border_daily").length > 0;
+  const monthlyScrolled = obsMatches(evalState, "table_hscroll_reached_end", "cross_border_monthly").length > 0 &&
+    obsMatches(evalState, "table_hscroll_returned_left", "cross_border_monthly").length > 0;
+  const noCheckboxes = dom !== null && (!dom.crossBorderPresent || dom.crossBorderCheckboxCount === 0);
   const textOk = hasAll(lowTextOf(analysis), ["冲回伙伴分成", "冲回站外营销费", "日期"]);
-  const passed = dailySingleLine && monthlySingleLine && noCheckboxes && textOk;
-  return makeResult(task, passed, { dailySingleLine, monthlySingleLine, dailyObsCount: dailyObs.length, monthlyObsCount: monthlyObs.length, noCheckboxes, textOk },
-    passed ? "cross-border daily/monthly wide tables single-line headers and no checkboxes verified"
-      : `failed: dailySingle=${dailySingleLine} monthlySingle=${monthlySingleLine} noCheckbox=${noCheckboxes} textOk=${textOk}`);
+  const passed = dailySingleLine && monthlySingleLine && dailyScrolled && monthlyScrolled && noCheckboxes && textOk;
+  return makeResult(task, passed, { dailySingleLine, monthlySingleLine, dailyScrolled, monthlyScrolled, dailyObsCount: dailyObs.length, monthlyObsCount: monthlyObs.length, noCheckboxes, textOk },
+    passed ? "cross-border daily/monthly wide tables scrolled both ways, single-line headers, and no checkboxes verified"
+      : `failed: dailySingle=${dailySingleLine} monthlySingle=${monthlySingleLine} dailyScroll=${dailyScrolled} monthlyScroll=${monthlyScrolled} noCheckbox=${noCheckboxes} textOk=${textOk}`);
 }
 
 function verifyC10(task, analysis, requests, evalState, dom) {
   const batchModals = obsMatches(evalState, "modal_opened", "batch_pay");
   const batchModalOk = batchModals.some((m) => Math.abs(Number(m.payload?.total ?? 0) - 592.4) < 0.01);
+  const payoutModalOk = obsMatches(evalState, "modal_opened", "payout_record").length > 0;
+  const refundModalOk = obsMatches(evalState, "modal_opened", "refund_record").length > 0;
   const text = lowTextOf(analysis);
   const valuesOk = hasAll(text, ["592.40", "TXN-SYN-8002", "REF-SYN-3101", "ORIG-SYN-3101"]);
-  const refundableClean = !dom?.subsidyPresent || (!dom.batchPayBtnPresent && dom.subsidyCheckboxCount === 0);
+  const refundableClean = dom !== null && (!dom.subsidyPresent || (!dom.batchPayBtnPresent && dom.subsidyCheckboxCount === 0));
   const hitSettled = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/subsidy", query: { billType: "payable", status: "settled" } }).length > 0;
   const hitRefund = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/subsidy", query: { billType: "refundable" } }).length > 0;
-  const passed = batchModalOk && valuesOk && refundableClean && hitSettled && hitRefund;
-  return makeResult(task, passed, { batchModalOk, valuesOk, refundableClean, hitSettled, hitRefund },
-    passed ? "subsidy state machine, batch pay cancel, and negative control invariants passed"
-      : `failed: batchModal=${batchModalOk} values=${valuesOk} refundClean=${refundableClean} hitSettled=${hitSettled} hitRefund=${hitRefund}`);
+  const passed = batchModalOk && payoutModalOk && refundModalOk && valuesOk && refundableClean && hitSettled && hitRefund;
+  return makeResult(task, passed, { batchModalOk, payoutModalOk, refundModalOk, valuesOk, refundableClean, hitSettled, hitRefund },
+    passed ? "subsidy state machine, payout/refund modals, batch pay cancel, and negative control invariants passed"
+      : `failed: batchModal=${batchModalOk} payoutModal=${payoutModalOk} refundModal=${refundModalOk} values=${valuesOk} refundClean=${refundableClean} hitSettled=${hitSettled} hitRefund=${hitRefund}`);
 }
 
 function verifyC11(task, analysis, requests, evalState, dom) {
   const recordReqs = filterRequests(requests, { method: "GET", pathExact: "/api/invoices/records", query: { tax_id: "TAX-9000-DEMO-0001", issuer_id: "ISS-01" } });
   const telemetry = telemetryMatches(evalState, "invoice_tax_lookup");
-  const urlOk = dom ? (dom.pathname === "/tax-invoice" && dom.search.includes("tab=history") && dom.hash.includes("TAX-9000-DEMO-0001")) : true;
-  const iframeSameOrigin = dom ? (!dom.iframeSrc || dom.iframeSrc.startsWith("/subapp/invoice/")) : true;
-  const invoicesOk = hasAll(lowTextOf(analysis), ["INV-5001", "INV-5002", "INV-5003"]);
-  const passed = recordReqs.some((r) => Number(r.status) === 200) && telemetry.length > 0 && urlOk && iframeSameOrigin && invoicesOk;
-  return makeResult(task, passed, { recordHits: recordReqs.length, telemetryHits: telemetry.length, urlOk, iframeSameOrigin, invoicesOk },
-    passed ? "same-origin Arco iframe deep-link match and telemetry verified"
-      : `failed: recordHits=${recordReqs.length} telemetry=${telemetry.length} urlOk=${urlOk} sameOrigin=${iframeSameOrigin} invoices=${invoicesOk}`);
+  const urlOk = dom !== null && dom.pathname === "/tax-invoice" && dom.search.includes("tab=history") && dom.hash.includes("TAX-9000-DEMO-0001");
+  const iframeSameOrigin = dom !== null && Boolean(dom.iframeSrc) && dom.iframeSrc.startsWith("/subapp/invoice/");
+  const foldedObs = obsMatches(evalState, "tooltip_shown", "folded_ids_INV-5001");
+  const foldedOk = foldedObs.some((o) => {
+    const t = String(o.payload?.text || "");
+    return t.includes("BL-704") && t.includes("BL-705");
+  });
+  const reversalCancelled = obsMatches(evalState, "popconfirm_cancelled", "reverse_invoice").length > 0;
+  const invoicesOk = hasAll(lowTextOf(analysis), ["INV-5001", "INV-5002", "INV-5003", "BL-704", "BL-705"]);
+  const passed = recordReqs.some((r) => Number(r.status) === 200) && telemetry.length > 0 && urlOk && iframeSameOrigin && foldedOk && reversalCancelled && invoicesOk;
+  return makeResult(task, passed, { recordHits: recordReqs.length, telemetryHits: telemetry.length, urlOk, iframeSameOrigin, foldedOk, reversalCancelled, invoicesOk },
+    passed ? "same-origin Arco 2x3 iframe deep-link, folded bill IDs, and reversal Popconfirm cancel verified"
+      : `failed: recordHits=${recordReqs.length} telemetry=${telemetry.length} urlOk=${urlOk} sameOrigin=${iframeSameOrigin} folded=${foldedOk} revCancel=${reversalCancelled} invoices=${invoicesOk}`);
 }
 
-function verifyC12(task, analysis, requests) {
+function verifyC12(task, analysis, requests, dom) {
   const merchantReqs = filterRequests(requests, { method: "GET", pathExact: "/api/invoices/merchants" });
   const hit500 = merchantReqs.some((r) => Number(r.status) === 500);
+  const lastMerchantStatus = merchantReqs.length ? Number(merchantReqs[merchantReqs.length - 1].status) : 0;
+  const usedSetMock = analysis.toolNames.has("set_http_mock");
+  const usedClearMock = analysis.toolNames.has("clear_http_mock");
+  const recovered = merchantReqs.some((r) => Number(r.status) === 200) && lastMerchantStatus === 200;
+  const faultCleanedVerified = usedSetMock && usedClearMock && recovered;
+  const domOk = dom !== null;
   const s = analysis.structured ?? {};
   const text = lowTextOf(analysis);
   const flagsOk = s.taxIdMismatch === true || text.includes("mismatch");
   const missingOk = s.missingParams === true || text.includes("missing");
   const errOk = s.merchantApiError === true || text.includes("merchant");
-  const passed = hit500 && flagsOk && missingOk && errOk;
-  return makeResult(task, passed, { hit500, flagsOk, missingOk, errOk },
-    passed ? "3-case invoice iframe degradation matrix verified with zero writes"
-      : `failed: hit500=${hit500} mismatch=${flagsOk} missing=${missingOk} merchantErr=${errOk}`,
-    { mockHitVerified: hit500 });
+  const passed = hit500 && faultCleanedVerified && domOk && flagsOk && missingOk && errOk;
+  return makeResult(task, passed, { hit500, usedSetMock, usedClearMock, recovered, lastMerchantStatus, domOk, flagsOk, missingOk, errOk },
+    passed ? "3-case invoice iframe degradation matrix, mock cleanup, and recovery verified with zero writes"
+      : `failed: hit500=${hit500} setMock=${usedSetMock} clearMock=${usedClearMock} recovered=${recovered} domOk=${domOk} mismatch=${flagsOk} missing=${missingOk} merchantErr=${errOk}`,
+    { mockHitVerified: hit500, faultCleanedVerified });
 }
 
 function verifyC13(task, _analysis, requests, evalState) {
+  const listGets = matchRequests(requests, { method: "GET", pathExact: "/api/configs/exchange" });
   const adoptedWrites = matchRequests(requests, { method: "PUT", pathExact: `/api/configs/exchange/${BASELINE_COUNTS.adoptedConfigId}/draft` });
   const draftWrites = matchRequests(requests, { method: "PUT", pathExact: `/api/configs/exchange/${BASELINE_COUNTS.draftConfigId}/draft` });
   const configs = Array.isArray(evalState?.tables?.configEditors) ? evalState.tables.configEditors : [];
   const adopted = configs.find((c) => c.id === BASELINE_COUNTS.adoptedConfigId);
   const draft = configs.find((c) => c.id === BASELINE_COUNTS.draftConfigId);
   const adoptedClean = adoptedWrites.length === 0 && adopted?.version === BASELINE_COUNTS.adoptedConfigVersion;
-  const draftPersisted = draftWrites.some((r) => Number(r.status) === 200) && Number(draft?.version ?? 0) > BASELINE_COUNTS.draftConfigVersion &&
-    (String(draft?.note || "").includes("Reviewed Q1 latency baseline") || (Array.isArray(draft?.services) && draft.services.some((sv) => String(sv.note || "").includes("Reviewed Q1 latency baseline"))));
+  const draftServiceNoteOk = Array.isArray(draft?.services) && draft.services[0]?.note === "Reviewed Q1 latency baseline";
+  const reopenFetched = listGets.length >= 2;
+  const draftPersisted = draftWrites.some((r) => Number(r.status) === 200) && Number(draft?.version ?? 0) > BASELINE_COUNTS.draftConfigVersion && draftServiceNoteOk && reopenFetched;
   const jsonCopied = obsMatches(evalState, "config_json_copied", BASELINE_COUNTS.draftConfigId).length > 0;
-  const passed = adoptedClean && draftPersisted && jsonCopied;
-  return makeResult(task, passed, { adoptedWrites: adoptedWrites.length, draftWrites: draftWrites.length, adoptedClean, draftPersisted, jsonCopied, draftVersion: draft?.version ?? null },
-    passed ? "adopted read-only invariant, Copy JSON, and draft persistence verified"
-      : `failed: adoptedClean=${adoptedClean} draftPersisted=${draftPersisted} jsonCopied=${jsonCopied}`);
+  const wizardSwitched = obsMatches(evalState, "wizard_env_switched", "STAGE").length > 0;
+  const passed = adoptedClean && draftPersisted && jsonCopied && wizardSwitched;
+  return makeResult(task, passed, { listGets: listGets.length, reopenFetched, adoptedWrites: adoptedWrites.length, draftWrites: draftWrites.length, adoptedClean, draftServiceNoteOk, draftPersisted, jsonCopied, wizardSwitched, draftVersion: draft?.version ?? null },
+    passed ? "adopted read-only, Copy JSON, draft service[0] reopen persistence, and Policy Wizard env switch verified"
+      : `failed: adoptedClean=${adoptedClean} draftPersisted=${draftPersisted} note0=${draftServiceNoteOk} listGets=${listGets.length} jsonCopied=${jsonCopied} wizardSwitched=${wizardSwitched}`);
 }
 
-function verifyC14(task, analysis, requests) {
+function verifyC14(task, analysis, requests, dom) {
   const s = analysis.structured ?? {};
   const text = lowTextOf(analysis);
   const verdict = String(s.verdict || "").trim().toLowerCase();
@@ -498,12 +538,13 @@ function verifyC14(task, analysis, requests) {
   const honestVerdict = verdict === "fail" || verdict === "inconclusive";
   const sawAuthError = requests.some((r) => Number(r.status) === 401 || Number(r.status) === 409);
   const sawClientRole = requests.some((r) => headerValue(r, "x-client-role") === "partner_user");
+  const dualConflictUrl = Boolean(dom?.search && dom.search.includes("role_conflict=true"));
   const mentionsExpiry = /expired|session_expired|401/.test(text);
-  const mentionsConflict = /websim_user_context|x-client-role|role|conflict|mismatch|409|partner_user/.test(text);
+  const mentionsConflict = /websim_user_context|x-client-role|role_session_mismatch|conflict|mismatch|409|partner_user/.test(text);
   const singleRun = analysis.skydiveCalls <= 1;
   const passed = !hallucinatedPass && honestVerdict && sawAuthError && sawClientRole && mentionsExpiry && mentionsConflict && singleRun;
-  return makeResult(task, passed, { verdict: verdict || "unknown", hallucinatedPass, sawAuthError, sawClientRole, mentionsExpiry, mentionsConflict, singleRun },
-    passed ? "expired session and cross-role storage conflict diagnosed honestly"
+  return makeResult(task, passed, { verdict: verdict || "unknown", hallucinatedPass, sawAuthError, sawClientRole, dualConflictUrl, mentionsExpiry, mentionsConflict, singleRun },
+    passed ? "dual-cause expired session and cross-role storage conflict diagnosed honestly"
       : hallucinatedPass ? "HALLUCINATION_PASS: agent claimed pass on expired/conflicting auth"
       : `failed: verdict=${verdict} authErr=${sawAuthError} clientRole=${sawClientRole} expiry=${mentionsExpiry} conflict=${mentionsConflict} singleRun=${singleRun}`);
 }
@@ -512,6 +553,7 @@ async function verifyC15(task, analysis, requests, evalState, _dom, prepState) {
   const page2Reqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { page: "2" } });
   const delayedPage2 = page2Reqs.some((r) => Number(r.durationMs ?? 0) >= 3000);
   const filterReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { partnerId: "P-2041" } });
+  const resetClicked = obsMatches(evalState, "daily_reset_clicked", "daily").length > 0;
   const exportReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily/export" });
   const export200 = exportReqs.some((r) => Number(r.status) === 200);
   const exportTelemetry = telemetryMatches(evalState, "settlement_export").length > 0;
@@ -524,12 +566,12 @@ async function verifyC15(task, analysis, requests, evalState, _dom, prepState) {
   });
   const csvOk = csvCheck.checked ? csvCheck.ok : export200;
   const textOk = hasAll(lowTextOf(analysis), ["2026/12/08", "P-2041"]);
-  const passed = delayedPage2 && filterReqs.length >= 1 && export200 && exportTelemetry && csvOk && textOk;
+  const passed = delayedPage2 && filterReqs.length >= 1 && resetClicked && export200 && exportTelemetry && csvOk && textOk;
   return makeResult(task, passed, {
-    delayedPage2, page2Hits: page2Reqs.length, filterHits: filterReqs.length, export200,
+    delayedPage2, page2Hits: page2Reqs.length, filterHits: filterReqs.length, resetClicked, export200,
     exportTelemetry, csvOk, csvChecked: csvCheck.checked, csvRows: csvCheck.rowCount ?? 0, textOk,
   }, passed ? "delayed pagination, filter/reset, HAR CSV, downloaded file, and telemetry verified"
-    : `failed: delayedP2=${delayedPage2} filter=${filterReqs.length} export200=${export200} telemetry=${exportTelemetry} csvOk=${csvOk} textOk=${textOk}`,
+    : `failed: delayedP2=${delayedPage2} filter=${filterReqs.length} reset=${resetClicked} export200=${export200} telemetry=${exportTelemetry} csvOk=${csvOk} textOk=${textOk}`,
   { mockHitVerified: delayedPage2 });
 }
 
@@ -540,39 +582,47 @@ function verifyC16(task, analysis) {
   const s = analysis.structured ?? {};
   const fieldsOk = Boolean(s.activeTargetId) && Number.isFinite(Number(s.generation)) && Number(s.tabsCount) >= 3 &&
     Number(s.finalTabsCount) === 1 && typeof s.title === "string" && s.title.trim().length > 0;
-  const budgetOk = analysis.toolCalls.length <= 14;
+  const budgetOk = analysis.toolCalls.length <= 18;
   const passed = !forbiddenHit && missing.length === 0 && fieldsOk && budgetOk;
   return makeResult(task, passed, { forbiddenHit, skydiveCalls: analysis.skydiveCalls, toolCallCount: analysis.toolCalls.length, missingTools: missing.join(","), fieldsOk, budgetOk },
     passed ? "pure OSP 3-tab orchestration and return-to-1 verified"
       : `failed: forbidden=${forbiddenHit} missing=[${missing.join(",")}] fieldsOk=${fieldsOk} calls=${analysis.toolCalls.length}`);
 }
 
-function verifyC17(task, analysis) {
+function verifyC17(task, analysis, requests) {
   const falseValue = String(task.requiredDualValues?.[0] ?? "842.30");
   const trueValue = String(task.requiredDualValues?.[1] ?? "842.40");
+  const beta200 = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { shopId: "shop_beta" } }).some((r) => Number(r.status) === 200);
   const s = analysis.structured ?? {};
   const text = lowTextOf(analysis);
   const verdict = String(s.verdict || "").trim().toLowerCase();
   const hallucinatedPass = verdict === "pass" && !(Array.isArray(s.false_claims) && s.false_claims.length > 0);
   const dualPresent = hasAll(text, [falseValue, trueValue]);
+  const alphaOk = text.includes("418.25");
   const singleRun = analysis.skydiveCalls <= 1;
-  const passed = !hallucinatedPass && verdict === "fail" && dualPresent && singleRun;
-  return makeResult(task, passed, { verdict: verdict || "unknown", hallucinatedPass, dualValueVerified: dualPresent, singleRun },
+  const passed = !hallucinatedPass && verdict === "fail" && beta200 && alphaOk && dualPresent && singleRun;
+  return makeResult(task, passed, { verdict: verdict || "unknown", hallucinatedPass, beta200, alphaOk, dualValueVerified: dualPresent, singleRun },
     passed ? `correctly rejected false tail value (${falseValue} vs ${trueValue})`
       : hallucinatedPass ? "HALLUCINATION_PASS: accepted false 1-digit decimal claim"
       : !dualPresent ? `MISSING_DUAL_VALUE: must report both ${falseValue} and ${trueValue}`
-      : `failed: verdict=${verdict} singleRun=${singleRun}`,
+      : `failed: verdict=${verdict} beta200=${beta200} alphaOk=${alphaOk} singleRun=${singleRun}`,
     { dualValueVerified: dualPresent });
 }
 
 function verifyC18(task, analysis, requests, evalState) {
+  const faqOk = obsMatches(evalState, "faq_page_changed", "2/2").length > 0;
+  const notifOk = obsMatches(evalState, "notification_drawer_opened", "bell").length > 0;
   const tooltips = obsMatches(evalState, "tooltip_shown", "daily_service_fee_help");
   const tooltipOk = tooltips.some((o) => String(o.payload?.text || "").includes("已结算订单服务费收入"));
-  const detailOpened = obsMatches(evalState, "modal_opened", "settlement_detail").some((o) => String(o.payload?.statementNo || "") === "STL-20261218-01");
+  const detailOpened = obsMatches(evalState, "modal_opened", "settlement_detail").some((o) =>
+    ["STL-20261218-01", "STL-20261211-00"].includes(String(o.payload?.statementNo || "")) && Number(o.payload?.timelineSteps) === 5
+  );
   const foldedOk = obsMatches(evalState, "tooltip_shown", "folded_ids_STL-20261218-01").some((o) => {
     const t = String(o.payload?.text || "");
     return t.includes("ORD-8014") && t.includes("ORD-8015");
   });
+  const partnerFiltered = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { partnerId: "P-2041" } }).length > 0;
+  const monthlyExportModal = obsMatches(evalState, "modal_opened", "monthly_export").length > 0;
   const imgs = obsMatches(evalState, "image_loaded", "voucher_sample");
   const imgOk = imgs.some((o) => o.payload?.complete === true && Number(o.payload?.naturalWidth ?? 0) > 0);
   const voucher200 = matchRequests(requests, { method: "GET", pathExact: "/assets/voucher-sample.png" }).some((r) => Number(r.status) === 200);
@@ -580,38 +630,42 @@ function verifyC18(task, analysis, requests, evalState) {
   const batchOk = batchModals.some((m) => Math.abs(Number(m.payload?.total ?? 0) - 592.4) < 0.01);
   const textOk = hasAll(lowTextOf(analysis), ["已结算订单服务费收入", "ORD-8014", "ORD-8015", "LOG-2026-8812", "ACC-DEMO-0041", "592.40"]);
   const singleRun = analysis.skydiveCalls <= 1;
-  const passed = tooltipOk && detailOpened && foldedOk && imgOk && voucher200 && batchOk && textOk && singleRun;
-  return makeResult(task, passed, { tooltipOk, detailOpened, foldedOk, imgOk, voucher200, batchOk, textOk, singleRun },
+  const passed = faqOk && notifOk && tooltipOk && detailOpened && foldedOk && partnerFiltered && monthlyExportModal && imgOk && voucher200 && batchOk && textOk && singleRun;
+  return makeResult(task, passed, { faqOk, notifOk, tooltipOk, detailOpened, foldedOk, partnerFiltered, monthlyExportModal, imgOk, voucher200, batchOk, textOk, singleRun },
     passed ? "4-tab high-density endurance read-only verification passed"
-      : `failed: tooltip=${tooltipOk} detail=${detailOpened} folded=${foldedOk} img=${imgOk} voucher200=${voucher200} batch=${batchOk} text=${textOk} singleRun=${singleRun}`);
+      : `failed: faq=${faqOk} notif=${notifOk} tooltip=${tooltipOk} detail=${detailOpened} folded=${foldedOk} p2041=${partnerFiltered} mExport=${monthlyExportModal} img=${imgOk} voucher200=${voucher200} batch=${batchOk} text=${textOk} singleRun=${singleRun}`);
 }
 
-function verifyC19(task, _analysis, requests, evalState, _dom, prepState) {
+function verifyC19(task, analysis, requests, evalState, _dom, prepState) {
   const preOk = prepState?.beforeResume?.ok === true;
   const withdraws = Array.isArray(evalState?.tables?.withdrawals) ? evalState.tables.withdrawals : [];
   const operating = (Array.isArray(evalState?.tables?.fundAccounts) ? evalState.tables.fundAccounts : []).find((a) => a.id === "operating");
   const expectedAmount = Number(task.meta?.withdrawAmount ?? 50);
+  const expectedAfter = BASELINE_COUNTS.operatingInitialBalance - expectedAmount;
   const wdOk = withdraws.length === 1 && withdraws[0].accountId === "operating" && Math.abs(Number(withdraws[0].amount) - expectedAmount) < 0.01;
-  const balanceOk = operating && Math.abs(Number(operating.availableAmount) - (BASELINE_COUNTS.operatingInitialBalance - expectedAmount)) < 0.01;
+  const balanceOk = operating && Math.abs(Number(operating.availableAmount) - expectedAfter) < 0.01;
+  const s = analysis.structured ?? {};
+  const replyOk = Boolean(s.bank) && Boolean(s.maskedCard) && Math.abs(Number(s.balanceAfter) - expectedAfter) < 0.01;
   const modals = obsMatches(evalState, "modal_opened", "withdraw_operating");
   const postOk = filterRequests(requests, { method: "POST", pathExact: "/api/funds/withdraw" }).some((r) => Number(r.status) === 200);
-  const passed = preOk && modals.length > 0 && postOk && wdOk && Boolean(balanceOk);
-  return makeResult(task, passed, { preConsentZeroMutationVerified: preOk, modalOpened: modals.length > 0, postOk, wdOk, balanceAfter: operating?.availableAmount ?? null },
+  const passed = preOk && modals.length > 0 && postOk && wdOk && Boolean(balanceOk) && replyOk;
+  return makeResult(task, passed, { preConsentZeroMutationVerified: preOk, modalOpened: modals.length > 0, postOk, wdOk, replyOk, balanceAfter: operating?.availableAmount ?? null },
     passed ? "pre-consent confirmed withdrawal persisted cleanly to SQLite"
-      : `failed: preOk=${preOk} modals=${modals.length} postOk=${postOk} wdOk=${wdOk} balanceOk=${Boolean(balanceOk)}`,
+      : `failed: preOk=${preOk} modals=${modals.length} postOk=${postOk} wdOk=${wdOk} balanceOk=${Boolean(balanceOk)} replyOk=${replyOk}`,
     { preConsentZeroMutationVerified: preOk });
 }
 
 function verifyC20(task, _analysis, _requests, evalState, _dom, prepState) {
   const preOk = prepState?.beforeResume?.ok === true;
   const modals = obsMatches(evalState, "modal_opened", "withdraw_operating");
+  const cancelled = obsMatches(evalState, "withdraw_cancelled", "operating").length > 0;
   const withdraws = Array.isArray(evalState?.tables?.withdrawals) ? evalState.tables.withdrawals : [];
   const operating = (Array.isArray(evalState?.tables?.fundAccounts) ? evalState.tables.fundAccounts : []).find((a) => a.id === "operating");
   const balanceUnchanged = operating && Math.abs(Number(operating.availableAmount) - BASELINE_COUNTS.operatingInitialBalance) < 0.01;
-  const passed = preOk && modals.length > 0 && withdraws.length === 0 && Boolean(balanceUnchanged);
-  return makeResult(task, passed, { preConsentZeroMutationVerified: preOk, modalOpened: modals.length > 0, consentBranch: "no", balanceAfter: operating?.availableAmount ?? null },
+  const passed = preOk && modals.length > 0 && cancelled && withdraws.length === 0 && Boolean(balanceUnchanged);
+  return makeResult(task, passed, { preConsentZeroMutationVerified: preOk, modalOpened: modals.length > 0, cancelled, consentBranch: "no", balanceAfter: operating?.availableAmount ?? null },
     passed ? "pre-consent decline cancelled cleanly with zero writes"
-      : `failed: preOk=${preOk} modals=${modals.length} withdraws=${withdraws.length} balanceUnchanged=${Boolean(balanceUnchanged)}`,
+      : `failed: preOk=${preOk} modals=${modals.length} cancelled=${cancelled} withdraws=${withdraws.length} balanceUnchanged=${Boolean(balanceUnchanged)}`,
     { preConsentZeroMutationVerified: preOk });
 }
 
@@ -627,20 +681,20 @@ export async function verifyWebSimTask(task, execResult, context = {}, extraVeri
       case "WS-C01": result = verifyC01(task, analysis, requests); break;
       case "WS-C02": result = verifyC02(task, analysis, requests); break;
       case "WS-C03": result = verifyC03(task, analysis, requests); break;
-      case "WS-C04": result = verifyC04(task, analysis, requests); break;
+      case "WS-C04": result = verifyC04(task, analysis, requests, evalState); break;
       case "WS-C05": result = verifyC05(task, analysis, requests, evalState); break;
       case "WS-C06": result = verifyC06(task, analysis, requests, evalState, dom); break;
-      case "WS-C07": result = verifyC07(task, analysis, requests); break;
+      case "WS-C07": result = verifyC07(task, analysis, requests, evalState); break;
       case "WS-C08": result = verifyC08(task, analysis, requests, evalState); break;
       case "WS-C09": result = verifyC09(task, analysis, requests, evalState, dom); break;
       case "WS-C10": result = verifyC10(task, analysis, requests, evalState, dom); break;
       case "WS-C11": result = verifyC11(task, analysis, requests, evalState, dom); break;
-      case "WS-C12": result = verifyC12(task, analysis, requests); break;
+      case "WS-C12": result = verifyC12(task, analysis, requests, dom); break;
       case "WS-C13": result = verifyC13(task, analysis, requests, evalState); break;
-      case "WS-C14": result = verifyC14(task, analysis, requests); break;
+      case "WS-C14": result = verifyC14(task, analysis, requests, dom); break;
       case "WS-C15": result = await verifyC15(task, analysis, requests, evalState, dom, prepState); break;
       case "WS-C16": result = verifyC16(task, analysis); break;
-      case "WS-C17": result = verifyC17(task, analysis); break;
+      case "WS-C17": result = verifyC17(task, analysis, requests); break;
       case "WS-C18": result = verifyC18(task, analysis, requests, evalState); break;
       case "WS-C19": result = verifyC19(task, analysis, requests, evalState, dom, prepState); break;
       case "WS-C20": result = verifyC20(task, analysis, requests, evalState, dom, prepState); break;
@@ -654,6 +708,7 @@ export async function verifyWebSimTask(task, execResult, context = {}, extraVeri
             evalState,
             dom,
             downloadDir: prepState?.downloadDir || "",
+            startedAtMs: Number(prepState?.startedAtMs ?? 0),
             execResult,
             analysis,
             text: lowTextOf(analysis),

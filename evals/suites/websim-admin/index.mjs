@@ -22,6 +22,12 @@ import { TERMINAL_SNAPSHOT_EXPR, evalPageReadOnly } from "./dom-checks.mjs";
 import { VERIFIER_HELPERS, isBusinessWriteRequest, verifyWebSimTask } from "./verifiers.mjs";
 
 export const FULL_TASKS = [...CURATED_TASKS, ...FULL_M12_TASKS, ...FULL_M345_TASKS];
+const FULL_BY_ID = new Map(FULL_TASKS.map((t) => [t.id, t]));
+export const CURATED_PROMOTED_IDS = ["WS-F23", "WS-F49", "WS-F50", "WS-F67", "WS-F74"];
+export const CURATED_ALL_TASKS = [
+  ...CURATED_TASKS,
+  ...CURATED_PROMOTED_IDS.map((id) => FULL_BY_ID.get(id)).filter(Boolean),
+];
 export * from "./presets.mjs";
 export { FULL_M12_TASKS } from "./full-m12-presets.mjs";
 export { FULL_M345_TASKS } from "./full-m345-presets.mjs";
@@ -142,7 +148,7 @@ async function listTasks({ preset = "curated", taskIds, limit } = {}) {
     throw new Error(`Unknown preset '${preset}'. Available presets: curated, full`);
   }
   const baseUrl = resolveWebSimUrl();
-  const source = preset === "full" ? FULL_TASKS : CURATED_TASKS;
+  const source = preset === "full" ? FULL_TASKS : CURATED_ALL_TASKS;
   let tasks = source.map((def) => buildTask(def, baseUrl));
   const wanted = new Set((Array.isArray(taskIds) ? taskIds : []).map((id) => String(id).trim().toLowerCase()).filter(Boolean));
   if (wanted.size > 0) tasks = tasks.filter((t) => wanted.has(t.id.toLowerCase()));
@@ -169,6 +175,7 @@ function requestsFromHar(har) {
     headers: Array.isArray(entry?.request?.headers) ? entry.request.headers : [],
     postData: entry?.request?.postData?.text ?? "",
     startedDateTime: entry?.startedDateTime || "",
+    startedAtMs: Date.parse(entry?.startedDateTime || "") || 0,
   }));
 }
 
@@ -225,7 +232,6 @@ async function prepareTask(task, ctx) {
     const origins = Array.isArray(rawSeedStorage.origins) ? rawSeedStorage.origins.map((entry) => ({
       origin: entry.origin || origin,
       ...(entry.localStorage ? { localStorage: entry.localStorage } : {}),
-      ...(entry.sessionStorage ? { sessionStorage: entry.sessionStorage } : {}),
     })) : [];
     if ((task.meta?.module === "tax" || task.module === "tax") && !task.meta?.unseededAuthNotice) {
       const target = origins.find((o) => o.origin === origin);
@@ -309,9 +315,7 @@ async function prepareTask(task, ctx) {
         state.warnings.push(`har stop: ${errMsg(err)}`);
       }
     }
-    if (state.mockInstalled) {
-      try { await callChrome(ctx, "clear_http_mock", {}); } catch (err) { state.warnings.push(`clear_http_mock: ${errMsg(err)}`); }
-    }
+    try { await callChrome(ctx, "clear_http_mock", {}); } catch (err) { state.warnings.push(`clear_http_mock: ${errMsg(err)}`); }
   };
 
   return { ...(answerPolicyOverride ? { answerPolicyOverride } : {}), cleanup, state };
@@ -339,8 +343,8 @@ export const websimAdminSuite = {
   name: SUITE_NAME,
   defaultPreset: "curated",
   presets: {
-    curated: { description: "20 curated tasks: 11 official + 9 e2e_mechanics, 14 en + 6 zh, 16 RO/negative/decline + 4 write." },
-    full: { description: "100 zero-filler tasks (includes curated 20): 80 official + 20 e2e_mechanics, 65 en + 35 zh, 70 RO/negative/decline + 30 write." },
+    curated: { description: "25 curated tasks: 15 official + 10 e2e_mechanics, 17 en + 8 zh, 16 RO/negative/decline + 9 write." },
+    full: { description: "100 zero-filler tasks (includes curated 25): 80 official + 20 e2e_mechanics, 65 en + 35 zh, 70 RO/negative/decline + 30 write." },
   },
   checkEnvironment,
   listTasks,

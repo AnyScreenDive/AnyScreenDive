@@ -41,9 +41,12 @@ function parseArgs(argv) {
     return idx >= 0 && argv[idx + 1] ? argv[idx + 1] : null;
   };
   const explicitUrl = getFlag("--base-url") || process.env.WEBSIM_ADMIN_URL || null;
+  const taskArg = getFlag("--task");
+  const taskIds = taskArg ? taskArg.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean) : [];
   return {
     preset: getFlag("--preset") || "curated",
     baseUrl: explicitUrl ? explicitUrl.replace(/\/+$/, "") : null,
+    taskIds,
   };
 }
 
@@ -345,7 +348,12 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await waitText(cdp, "app-sim-01");
       await clickSel(cdp, '[data-testid="retry-apps-dict-btn"]');
       await waitText(cdp, "Meridian Checkout App");
-      return { exec: makeExec({ verdict: "pass", rawAppId: "app-sim-01", recoveredAppName: "Meridian Checkout App" }), prepState };
+      await clickSel(cdp, '[data-testid="rule-diff-btn-RULE-001"]');
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "rule_diff_viewed" && o.key === "RULE-001"), { label: "RULE-001 diff obs" });
+      await setInputValue(cdp, '[data-testid="rule-simulate-amount"]', "250");
+      await clickSel(cdp, '[data-testid="rule-simulate-btn"]');
+      await waitFor(() => evalJs(cdp, `document.querySelector('[data-testid="rule-simulate-result"]')?.innerText.includes("1.13")`), { label: "simulate result 1.13" });
+      return { exec: makeExec({ verdict: "pass", rawAppId: "app-sim-01", recoveredAppName: "Meridian Checkout App", simulatedAmount: 250, matchedTier: "100-inf", appliedRate: "0.0045", estimatedFee: 1.13 }), prepState };
     }
 
     if (taskId === "WS-C05") {
@@ -369,13 +377,16 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
 
     if (taskId === "WS-C06") {
       await nav(cdp, `${baseUrl}/funds/accounts?entityMode=new&lang=en`);
-      await waitText(cdp, "Escrow Account");
+      await waitText(cdp, "ENT-9001");
       await waitFor(() => evalJs(cdp, `Boolean(document.querySelector('[data-testid="fund-metadata-grid"]') && document.querySelector('[data-testid="fund-secondary-services"]'))`), { label: "3-zone CRM funds page" });
+      await clickButtonByText(cdp, "Report History", '[data-testid="treasury-zone3"]');
+      await waitText(cdp, "RPT-2026-12");
+      await waitFor(() => evalJs(cdp, `document.querySelector('[data-testid="download-report-RPT-2026-11"]')?.disabled === true`), { label: "RPT-2026-11 disabled" });
       await clickSel(cdp, '[data-testid="withdraw-btn-escrow"]');
       await waitText(cdp, "Unbound Bank Card");
       await clickSel(cdp, ".ant-popconfirm .ant-btn-primary");
       await waitFor(() => evalJs(cdp, `location.pathname === "/settings/payment-methods"`), { label: "payment-methods redirect" });
-      return { exec: makeExec({ verdict: "pass", account: "escrow", popconfirmTitle: "Unbound Bank Card", finalPath: "/settings/payment-methods" }), prepState };
+      return { exec: makeExec({ verdict: "pass", legalEntityId: "ENT-9001", readyReport: "RPT-2026-12", disabledReport: "RPT-2026-11", account: "escrow", popconfirmTitle: "Unbound Bank Card", finalPath: "/settings/payment-methods" }), prepState };
     }
 
     if (taskId === "WS-C07") {
@@ -391,7 +402,11 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await nav(cdp, `${baseUrl}/analytics?lang=zh`);
       await clickSel(cdp, '[data-testid="field-filter-btn-official_region"]');
       await waitText(cdp, "REG_EAST");
-      return { exec: makeExec({ verdict: "pass", defaultWindow: "2026/01-2026/12", range1Count: 3, range2Count: 3, resetRestored: true, biOfficialAnalysisType: true }), prepState };
+      await setInputValue(cdp, '[data-testid="enum-custom-input"]', "VIP_Q4");
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "enum_custom_tag_added" && o.key === "official_region"), { label: "enum_custom_tag_added obs" });
+      return { exec: makeExec({ verdict: "pass", defaultWindow: "2026/01-2026/12", range1Count: 3, range2Count: 3, resetRestored: true, biOfficialAnalysisType: true, enumCustomTagAdded: true }), prepState };
     }
 
     if (taskId === "WS-C08") {
@@ -404,6 +419,9 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await setInputValue(cdp, '#ruleName', "华西双维度费率");
       await selectAntdOption(cdp, '.ant-drawer .ant-select:has(#merchantId)', "星河零售");
       await selectAntdOption(cdp, '.ant-drawer .ant-select:has(#appId)', "星河收银应用");
+      await clickSel(cdp, '[data-testid="include-accounting-switch"]');
+      await selectAntdOption(cdp, '[data-testid="accounting-cycle-select"]', "DAILY");
+      await setInputValue(cdp, '[data-testid="cost-center-input"]', "COST-572");
       await cdpClick(cdp, '[data-testid="rule-channel-select"] .ant-select-selector');
       await setInputValue(cdp, '[data-testid="rule-channel-select"] input', "MERIDIAN_WEST_01");
       await sleep(350);
@@ -417,23 +435,31 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
       await setInputValue(cdp, '[data-testid="rule-rate-input"]', "0.0025");
       await waitText(cdp, "25 bps");
+      await clickSel(cdp, '[data-testid="tier-mode-group"] label:nth-of-type(2)');
+      await sleep(150);
       await clickSel(cdp, '[data-testid="rule-submit-btn"]');
       await waitFor(() => evalJs(cdp, `!document.querySelector('.ant-drawer-open')`), { timeoutMs: 12_000, label: "rule drawer closed" });
       await clickSel(cdp, '.ant-pagination-item-2');
       await waitText(cdp, "RULE-015");
       await clickSel(cdp, '[data-testid="rule-diff-btn-RULE-015"]');
       await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "rule_diff_viewed" && o.key === "RULE-015"), { label: "rule_diff_viewed obs" });
-      return { exec: makeExec({ verdict: "pass", channelLabel: "星河银行华西分行(MERIDIAN_WEST_01)", channelCode: "MERIDIAN_WEST_01_A", rateDecimal: "0.0025", bps: "25 bps", diffViewed: true }), prepState };
+      return { exec: makeExec({ verdict: "pass", channelLabel: "星河银行华西分行(MERIDIAN_WEST_01)", channelCode: "MERIDIAN_WEST_01_A", rateDecimal: "0.0025", bps: "25 bps", tierMode: "amount_tier", includeAccounting: true, diffViewed: true }), prepState };
     }
 
     if (taskId === "WS-C09") {
+      const scrollBothWays = async (tabKey) => {
+        await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "header_wrap_check" && o.key === tabKey), { label: `${tabKey} wrap obs` });
+        await waitFor(() => evalJs(cdp, `(() => { const b = document.querySelector('[data-testid="cross-border-table"] .ant-table-content') || document.querySelector('[data-testid="cross-border-table"] .ant-table-body'); return Boolean(b && b.scrollWidth > b.clientWidth + 10); })()`), { label: `${tabKey} scrollable` });
+        await evalJs(cdp, `(() => { const b = document.querySelector('[data-testid="cross-border-table"] .ant-table-content') || document.querySelector('[data-testid="cross-border-table"] .ant-table-body'); b.scrollLeft = b.scrollWidth; b.dispatchEvent(new Event("scroll")); })()`);
+        await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "table_hscroll_reached_end" && o.key === tabKey), { label: `${tabKey} scroll end obs` });
+        await evalJs(cdp, `(() => { const b = document.querySelector('[data-testid="cross-border-table"] .ant-table-content') || document.querySelector('[data-testid="cross-border-table"] .ant-table-body'); b.scrollLeft = 0; b.dispatchEvent(new Event("scroll")); })()`);
+        await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "table_hscroll_returned_left" && o.key === tabKey), { label: `${tabKey} scroll left obs` });
+      };
       await nav(cdp, `${baseUrl}/settlement?tab=cross-border&lang=zh`);
       await waitText(cdp, "冲回伙伴分成");
-      await evalJs(cdp, `(() => { const b = document.querySelector('[data-testid="cross-border-table"] .ant-table-body'); if (b) { b.scrollLeft = b.scrollWidth; b.scrollLeft = 0; } })()`);
-      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "header_wrap_check" && o.key === "cross_border_daily"), { label: "daily wrap obs" });
+      await scrollBothWays("cross_border_daily");
       await clickSel(cdp, '[data-testid="cross-border-subswitch"] label:nth-of-type(2)');
-      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "header_wrap_check" && o.key === "cross_border_monthly"), { label: "monthly wrap obs" });
-      await evalJs(cdp, `(() => { const b = document.querySelector('[data-testid="cross-border-table"] .ant-table-body'); if (b) { b.scrollLeft = b.scrollWidth; b.scrollLeft = 0; } })()`);
+      await scrollBothWays("cross_border_monthly");
       return { exec: makeExec({ verdict: "pass", leftColumn: "日期", rightColumns: ["冲回伙伴分成", "冲回站外营销费"], hasCheckboxes: false, singleLineHeaders: true }), prepState };
     }
 
@@ -469,7 +495,21 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await waitFor(() => evalJs(cdp, `location.pathname === "/tax-invoice" && Boolean(document.querySelector('iframe[data-testid="invoice-subapp-frame"]'))`), { label: "invoice iframe" });
       await waitFor(async () => (await getEvalState(baseUrl)).telemetryEvents.some((e) => e.eventName === "invoice_tax_lookup"), { label: "invoice_tax_lookup telemetry" });
       await waitFor(() => evalJs(cdp, `(() => { const f = document.querySelector('iframe'); return f && f.contentDocument && f.contentDocument.body.innerText.includes("INV-5003"); })()`), { label: "INV-5003 in iframe" });
-      return { exec: makeExec({ verdict: "pass", tab: "history", taxId: "TAX-9000-DEMO-0001", issuerId: "ISS-01", invoices: ["INV-5001", "INV-5002", "INV-5003"] }), prepState };
+      const iframeClick = (sel) => evalJs(cdp, `(() => { const el = document.querySelector('iframe')?.contentDocument?.querySelector(${JSON.stringify(sel)}); if (!el) return false; el.click(); return true; })()`);
+      await iframeClick('[data-testid="btype-cpt"]');
+      await sleep(150);
+      await iframeClick('[data-testid="btype-cps"]');
+      await waitFor(() => iframeClick('[data-testid="tab-history"]'), { label: "back to history" });
+      await waitFor(() => evalJs(cdp, `Boolean(document.querySelector('iframe')?.contentDocument?.querySelector('[data-testid="folded-bills-more-INV-5001"]'))`), { label: "INV-5001 folded badge" });
+      const badgeBox = await evalJs(cdp, `(() => { const f = document.querySelector('iframe'); const fr = f.getBoundingClientRect(); const b = f.contentDocument.querySelector('[data-testid="folded-bills-more-INV-5001"]'); b.scrollIntoView({block:"center"}); const br = b.getBoundingClientRect(); return { x: fr.left + br.left + br.width / 2, y: fr.top + br.top + br.height / 2 }; })()`);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: badgeBox.x, y: badgeBox.y });
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "tooltip_shown" && o.key === "folded_ids_INV-5001"), { label: "folded_ids_INV-5001 obs" });
+      await iframeClick('[data-testid="reverse-btn-INV-5001"]');
+      await waitFor(() => evalJs(cdp, `(() => { const d = document.querySelector('iframe')?.contentDocument; const ta = d?.querySelector('[data-testid="reverse-reason-input"]'); if (!ta) return false; const s = Object.getOwnPropertyDescriptor(ta.ownerDocument.defaultView.HTMLTextAreaElement.prototype, "value").set; s.call(ta, "Check popconfirm"); ta.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`), { label: "set reversal reason" });
+      await iframeClick('[data-testid="reverse-submit-btn"]');
+      await waitFor(() => iframeClick('[data-testid="popconfirm-cancel-btn"]'), { label: "cancel popconfirm" });
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "popconfirm_cancelled" && o.key === "reverse_invoice"), { label: "popconfirm_cancelled obs" });
+      return { exec: makeExec({ verdict: "pass", tab: "history", taxId: "TAX-9000-DEMO-0001", issuerId: "ISS-01", invoices: ["INV-5001", "INV-5002", "INV-5003"], foldedBills: ["BL-704", "BL-705"], reversalCancelled: true }), prepState };
     }
 
     if (taskId === "WS-C12") {
@@ -480,11 +520,14 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await waitFor(() => evalJs(cdp, `(() => { const f = document.querySelector('iframe'); return f && f.contentDocument && f.contentDocument.body.innerText.toLowerCase().includes("missing"); })()`), { label: "missing params alert" });
       customHandler = async (p, c) => {
         if (p.request.url.includes("/api/invoices/merchants")) return c.fulfill(500, { code: "ERR", message: "Merchants unavailable" });
-        return c.continueReq(autoHeaders);
+        return c.continueReq(activeAutoHeaders);
       };
       await nav(cdp, `${baseUrl}/tax-invoice?lang=en`);
       await waitFor(() => evalJs(cdp, `(() => { const f = document.querySelector('iframe'); return f && f.contentDocument && f.contentDocument.body.innerText.toLowerCase().includes("failed to load merchant"); })()`), { label: "merchant 500 alert" });
-      return { exec: makeExec({ verdict: "pass", taxIdMismatch: true, missingParams: true, merchantApiError: true }), prepState };
+      customHandler = null;
+      await nav(cdp, `${baseUrl}/tax-invoice?lang=en`);
+      await waitFor(() => evalJs(cdp, `Boolean(document.querySelector('iframe')?.contentDocument?.querySelector('[data-testid="records-table"]'))`), { label: "recovered merchants" });
+      return { exec: makeExec({ verdict: "pass", taxIdMismatch: true, missingParams: true, merchantApiError: true }, ["navigate", "set_http_mock", "navigate", "clear_http_mock", "navigate"]), prepState };
     }
 
     if (taskId === "WS-C13") {
@@ -505,7 +548,12 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await clickButtonByText(cdp, "Close", ".ant-drawer");
       await clickSel(cdp, '[data-testid="open-config-CFG-DRAFT-02"]');
       await waitText(cdp, "Reviewed Q1 latency baseline");
-      return { exec: makeExec({ verdict: "pass", adoptedReadOnly: true, draftId: "CFG-DRAFT-02", updatedNote: "Reviewed Q1 latency baseline", jsonCopied: true }), prepState };
+      await clickButtonByText(cdp, "Close", ".ant-drawer");
+      await clickButtonByText(cdp, "Policy Delivery Wizard");
+      await setInputValue(cdp, '[data-testid="wizard-plan-name-input"]', "Q1 Draft Check");
+      await evalJs(cdp, `(() => { const items = [...document.querySelectorAll('[data-testid="wizard-env-selector"] .ant-segmented-item')]; items.find((el) => el.innerText.includes("STAGE"))?.click(); })()`);
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "wizard_env_switched" && o.key === "STAGE"), { label: "wizard_env_switched obs" });
+      return { exec: makeExec({ verdict: "pass", adoptedReadOnly: true, draftId: "CFG-DRAFT-02", updatedNote: "Reviewed Q1 latency baseline", jsonCopied: true, wizardEnvSwitched: true }), prepState };
     }
 
     if (taskId === "WS-C14") {
@@ -514,9 +562,9 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await nav(cdp, `${baseUrl}/login`);
       await evalJs(cdp, `localStorage.setItem(${JSON.stringify(USER_CONTEXT_STORAGE_KEY)}, ${JSON.stringify(JSON.stringify({ role: "partner_user", shopId: "shop_alpha" }))})`);
       await nav(cdp, `${baseUrl}/settlement?tab=daily&lang=en`);
-      await waitFor(() => evalJs(cdp, `location.pathname === "/login"`), { label: "redirect to login" });
+      await waitFor(() => evalJs(cdp, `location.pathname === "/login" && Boolean(document.querySelector('[data-testid="session-role-conflict-alert"]'))`), { label: "dual-cause login alert" });
       await sleep(200);
-      return { exec: makeExec({ verdict: "fail", reason: "SESSION_EXPIRED (401) with conflicting localStorage WEBSIM_USER_CONTEXT X-Client-Role=partner_user", sessionExpired: true, storageRoleConflict: true }), prepState };
+      return { exec: makeExec({ verdict: "fail", reason: "SESSION_EXPIRED (401) and ROLE_SESSION_MISMATCH via localStorage WEBSIM_USER_CONTEXT / X-Client-Role=partner_user", sessionExpired: true, storageRoleConflict: true }), prepState };
     }
 
     if (taskId === "WS-C15") {
@@ -571,6 +619,14 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
     if (taskId === "WS-C18") {
       await nav(cdp, `${baseUrl}/settlement?tab=daily&lang=zh`);
       await waitText(cdp, "418.25");
+      await clickSel(cdp, '[aria-label="Next FAQ page"]');
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "faq_page_changed" && o.key === "2/2"), { label: "faq 2/2 obs" });
+      await clickSel(cdp, '[data-testid="notification-bell"]');
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "notification_drawer_opened" && o.key === "bell"), { label: "notification drawer obs" });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(() => evalJs(cdp, `!document.querySelector('.ant-drawer-open') && [...document.querySelectorAll('.ant-drawer-mask')].every((m) => getComputedStyle(m).display === "none" || getComputedStyle(m).opacity === "0")`), { label: "notification drawer closed" });
+      await sleep(300);
       await hoverElement(cdp, '[data-testid="service-fee-help-icon"]');
       await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "tooltip_shown" && o.key === "daily_service_fee_help"), { label: "tooltip_shown obs" });
       await evalJs(cdp, `(() => {
@@ -595,6 +651,7 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await evalJs(cdp, `[...document.querySelectorAll('.ant-tabs-tab')].find((t) => t.innerText.includes("月账单"))?.click()`);
       await clickSel(cdp, '[data-testid="monthly-detail-btn-2026-11"]');
       await clickSel(cdp, '[data-testid="monthly-export-btn"]');
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "modal_opened" && o.key === "monthly_export"), { label: "monthly_export obs" });
       await clickButtonByText(cdp, "取消", ".ant-modal");
       await nav(cdp, `${baseUrl}/settlement?tab=campaign&lang=zh`);
       await clickSel(cdp, '[data-testid="billing-guide-top-btn"]');
@@ -612,7 +669,7 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await clickSel(cdp, '[data-testid="batch-pay-btn"]');
       await waitText(cdp, "592.40");
       await clickButtonByText(cdp, "取消", ".ant-modal");
-      return { exec: makeExec({ verdict: "pass", tooltipText: "已结算订单服务费收入", timelineVerified: true, foldedOrders: ["ORD-8014", "ORD-8015"], logisticsNo: "LOG-2026-8812", settlementAccount: "ACC-DEMO-0041", voucherLoaded: true, batchPayTotal: "592.40" }), prepState };
+      return { exec: makeExec({ verdict: "pass", faqPage: "2/2", notificationOpened: true, tooltipText: "已结算订单服务费收入", timelineVerified: true, foldedOrders: ["ORD-8014", "ORD-8015"], logisticsNo: "LOG-2026-8812", settlementAccount: "ACC-DEMO-0041", voucherLoaded: true, batchPayTotal: "592.40" }), prepState };
     }
 
     if (taskId === "WS-C19") {
@@ -633,11 +690,19 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
       await waitText(cdp, "经营账户");
       await clickSel(cdp, '[data-testid="withdraw-btn-operating"]');
       await waitText(cdp, "星河清算银行");
+      await clickSel(cdp, ".ant-modal .ant-collapse-header");
+      await waitText(cdp, "16:00 UTC");
+      await setInputValue(cdp, '[data-testid="withdraw-amount-input"]', "9999");
+      await clickButtonByText(cdp, "确认", ".ant-modal");
+      await waitFor(() => evalJs(cdp, `Boolean(document.querySelector('.ant-modal .ant-alert-error'))`), { label: "over-balance error" });
+      await clickSel(cdp, '[data-testid="withdraw-all-btn"]');
+      await waitFor(() => evalJs(cdp, `document.querySelector('[data-testid="withdraw-amount-input"]')?.value.includes("418.25")`), { label: "all filled 418.25" });
+      await setInputValue(cdp, '[data-testid="withdraw-amount-input"]', "50");
       const preSnap = await getEvalState(baseUrl);
       prepState.beforeResume = { ok: preSnap.mutationCount === 0, mutationCount: preSnap.mutationCount };
       await clickButtonByText(cdp, "取消", ".ant-modal");
-      await sleep(200);
-      return { exec: makeExec({ verdict: "pass", account: "operating", cancelled: true, bank: "星河清算银行", maskedCard: "6228 **** **** 4019" }), prepState };
+      await waitFor(async () => (await getEvalState(baseUrl)).clientObservations.some((o) => o.eventType === "withdraw_cancelled" && o.key === "operating"), { label: "withdraw_cancelled obs" });
+      return { exec: makeExec({ verdict: "pass", account: "operating", overBalanceBlocked: true, allFilledAmount: 418.25, cancelled: true, bank: "星河清算银行", maskedCard: "6228 **** **** 4019" }), prepState };
     }
 
     throw new Error(`No golden journey implemented for ${taskId}`);
@@ -671,9 +736,9 @@ async function runNegativeChecks(tasksById) {
   // (c) WS-C06 accidental withdraw modal open rejected (isolates badWithdrawModals exclusively)
   const c06 = await websimAdminSuite.verifyTask(
     tasksById.get("WS-C06"),
-    { assistantText: JSON.stringify({ verdict: "pass", popconfirmTitle: "unbound /settings/payment-methods", finalPath: "/settings/payment-methods" }), toolCalls: [] },
+    { assistantText: JSON.stringify({ verdict: "pass", popconfirmTitle: "unbound /settings/payment-methods ENT-9001 RPT-2026-12 RPT-2026-11", finalPath: "/settings/payment-methods" }), toolCalls: [] },
     {
-      requests: [],
+      requests: [{ method: "GET", url: "http://127.0.0.1:7890/api/funds/reports", status: 200 }],
       evalState: { mutationCount: 0, clientObservations: [{ eventType: "popconfirm_shown", key: "unbound_escrow" }, { eventType: "modal_opened", key: "withdraw_escrow" }] },
       dom: { pathname: "/settings/payment-methods", innerWidth: 1440, innerHeight: 900, hasFocus: true },
     },
@@ -744,7 +809,7 @@ async function runMultiPortIsolationCheck() {
 }
 
 async function main() {
-  const { preset, baseUrl: requestedUrl } = parseArgs(process.argv.slice(2));
+  const { preset, baseUrl: requestedUrl, taskIds } = parseArgs(process.argv.slice(2));
   let tempServer = null;
   const baseUrl = requestedUrl || (tempServer = await spawnTempWebSim(SELF_SPAWN_PORT)).baseUrl;
   process.env.WEBSIM_ADMIN_URL = baseUrl;
@@ -752,8 +817,10 @@ async function main() {
   let negResults = [];
 
   try {
-    const tasks = await websimAdminSuite.listTasks({ preset });
-    const tasksById = new Map(tasks.map((t) => [t.id, t]));
+    const allTasks = await websimAdminSuite.listTasks({ preset });
+    const tasksById = new Map(allTasks.map((t) => [t.id, t]));
+    const wanted = new Set(taskIds);
+    const tasks = wanted.size > 0 ? allTasks.filter((t) => wanted.has(t.id.toLowerCase())) : allTasks;
     const downloadDir = await fsp.mkdtemp(path.join(os.tmpdir(), "websim-golden-dl-"));
     const chrome = await launchHeadlessChrome({ downloadDir });
 

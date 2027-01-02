@@ -125,6 +125,21 @@ async function setAntdInputNumber(env, selector, value) {
   await env.sleep(180);
 }
 
+async function scrollCrossBorderRoundTrip(env, tabKey) {
+  await env.evalJs(`(() => {
+    const c = document.querySelector('[data-testid="cross-border-table"] .ant-table-content') ||
+      document.querySelector('[data-testid="cross-border-table"] .ant-table-body');
+    if (c) c.scrollLeft = c.scrollWidth;
+  })()`);
+  await waitObs(env, "table_hscroll_reached_end", tabKey);
+  await env.evalJs(`(() => {
+    const c = document.querySelector('[data-testid="cross-border-table"] .ant-table-content') ||
+      document.querySelector('[data-testid="cross-border-table"] .ant-table-body');
+    if (c) c.scrollLeft = 0;
+  })()`);
+  await waitObs(env, "table_hscroll_returned_left", tabKey);
+}
+
 async function fillAndSaveCampaignTrackingZh(env, campaignId, trackingNo, courier) {
   await env.clickSel(`[data-testid="tracking-btn-${campaignId}"]`);
   await env.waitFor(() => env.evalJs(`Boolean(document.querySelector('#trackingNo'))`), { label: "tracking modal input" });
@@ -167,6 +182,9 @@ export async function runM12Golden(task, env) {
       await env.navigateAndWait(startUrl);
       await env.waitText("418.25");
       await selectAntdOption(env, '[data-testid="entity-selector"]', "星河商户B");
+      await env.sleep(250);
+      const premature = (env.getRequests?.() || []).some((r) => String(r?.url || "").includes("/api/settlement/daily") && String(r?.url || "").includes("shopId=shop_beta"));
+      if (premature) throw new Error("Premature GET /api/settlement/daily?shopId=shop_beta before Search");
       await env.clickSel('[data-testid="daily-query-btn"]');
       await env.waitText("842.40");
       await clickTabByText(env, "月账单");
@@ -409,6 +427,10 @@ export async function runM12Golden(task, env) {
       await waitModalHidden(env);
       await selectAntdOption(env, '[data-testid="subsidy-bill-type"]', "Refundable");
       await env.waitText("R-9101");
+      await env.clickSel('[data-testid="refund-record-btn-R-9101"]');
+      await env.waitText("REF-SYN-3101");
+      await clickButtonIn(env, ".ant-modal", "Close");
+      await waitModalHidden(env);
       await selectAntdOption(env, '[data-testid="subsidy-status"]', "Pending");
       await env.waitText("R-9001");
       const refundablePendingHasCheckbox = await env.evalJs(`document.querySelectorAll('[data-testid="subsidy-ledger-table"] input[type="checkbox"]').length > 0`);
@@ -418,6 +440,7 @@ export async function runM12Golden(task, env) {
         assistantText: JSON.stringify({
           verdict: "pass",
           payoutTxn: "TXN-SYN-8002",
+          refundTxn: "REF-SYN-3101",
           refundablePendingHasCheckbox,
           refundableSettledHasBatchPay,
         }),
@@ -427,11 +450,11 @@ export async function runM12Golden(task, env) {
     case "m1_cross_border_en_wrap": {
       await env.navigateAndWait(startUrl);
       await env.waitText("Off-Site Marketing Refund");
-      await env.evalJs(`(() => { const b = document.querySelector('[data-testid="cross-border-table"] .ant-table-body'); if (b) { b.scrollLeft = b.scrollWidth; b.scrollLeft = 0; } })()`);
       await waitObs(env, "header_wrap_check", "cross_border_daily");
+      await scrollCrossBorderRoundTrip(env, "cross_border_daily");
       await env.clickSel('[data-testid="cross-border-subswitch"] label:nth-of-type(2)');
       await waitObs(env, "header_wrap_check", "cross_border_monthly");
-      await env.evalJs(`(() => { const b = document.querySelector('[data-testid="cross-border-table"] .ant-table-body'); if (b) { b.scrollLeft = b.scrollWidth; b.scrollLeft = 0; } })()`);
+      await scrollCrossBorderRoundTrip(env, "cross_border_monthly");
       return {
         outcome: "pass",
         assistantText: JSON.stringify({
@@ -603,19 +626,27 @@ export async function runM12Golden(task, env) {
     case "m2_topup_operating": {
       await env.navigateAndWait(startUrl);
       await env.waitText("Operating Account");
+      await env.clickSel('[data-testid="toggle-balance-mask"]');
+      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("******")`), { label: "masked balance" });
+      await waitObs(env, "balance_mask_toggled", "masked");
+      await env.clickSel('[data-testid="toggle-balance-mask"]');
+      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("418.25")`), { label: "restored balance" });
+      await waitObs(env, "balance_mask_toggled", "visible");
       await env.clickSel('[data-testid="topup-btn-operating"]');
       await env.clickSel('[data-testid="toggle-more-banks"]');
+      await waitObs(env, "topup_banks_expanded", "operating");
       const apexDisabled = await env.evalJs(`Boolean(document.querySelector('[data-testid="topup-bank-APEX_SETTLE"]')?.disabled)`);
       await env.clickSel('[data-testid="topup-bank-MERIDIAN_CLR"]');
       await setAntdInputNumber(env, '[data-testid="topup-amount-input"]', "250.00");
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="topup-confirm-mirror"]')?.innerText.includes("$250.00")`), { label: "mirror $250.00" });
-      await env.setInputValue('[data-testid="topup-remark-input"]', "Q1 ops float");
+      await env.setInputValue('[data-testid="topup-remark-input"]', "Q1 operating refill");
       await env.clickSel('[data-testid="topup-submit-btn"]');
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("668.25")`), { label: "operating balance 668.25" });
       return {
         outcome: "pass",
         assistantText: JSON.stringify({
           verdict: "pass",
+          maskToggled: true,
           accountId: "operating",
           apexDisabled,
           bankCode: "MERIDIAN_CLR",
@@ -631,6 +662,7 @@ export async function runM12Golden(task, env) {
       await env.waitText("保证金账户");
       await env.clickSel('[data-testid="topup-btn-reserve"]');
       await env.clickSel('[data-testid="toggle-more-banks"]');
+      await waitObs(env, "topup_banks_expanded", "reserve");
       const apexDisabled = await env.evalJs(`Boolean(document.querySelector('[data-testid="topup-bank-APEX_SETTLE"]')?.disabled)`);
       await env.clickSel('[data-testid="topup-bank-PACIFIC_RES"]');
       await setAntdInputNumber(env, '[data-testid="topup-amount-input"]', "180.00");
@@ -677,9 +709,18 @@ export async function runM12Golden(task, env) {
       await setAntdInputNumber(env, '[data-testid="withdraw-amount-input"]', "120.50");
       await clickButtonIn(env, ".ant-modal", "Confirm");
       await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-reserve"]')?.innerText.includes("839.50")`), { label: "reserve 839.50" });
+      await clickTabByText(env, "Withdraw Records");
+      await env.waitText("120.50");
       return {
         outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", accountId: "reserve", amount: 120.5, balanceAfter: 839.5 }),
+        assistantText: JSON.stringify({
+          verdict: "pass",
+          accountId: "reserve",
+          balanceBefore: 960.0,
+          amount: 120.5,
+          balanceAfter: 839.5,
+          debitRowVisible: true,
+        }),
       };
     }
 
@@ -728,12 +769,12 @@ export async function runM12Golden(task, env) {
 
     case "m2_profiles_metadata_quicklinks": {
       await env.navigateAndWait(startUrl);
-      await env.waitText("LE-SYN-202403-01");
+      await env.waitText("ENT-9001");
       const fieldCount = await env.evalJs(`document.querySelectorAll('[data-testid="fund-metadata-grid"] .ws-meta-cell').length`);
       await env.evalJs(`[...document.querySelectorAll('[data-testid="fund-entity-strip"] .ws-entity-card')][1]?.click()`);
-      await env.waitText("LE-SYN-202501-02");
+      await env.waitText("ENT-9002");
       await env.evalJs(`[...document.querySelectorAll('[data-testid="fund-entity-strip"] .ws-entity-card')][2]?.click()`);
-      await env.waitText("LE-SYN-202207-03");
+      await env.waitText("ENT-9003");
       await clickButtonIn(env, ".ws-page-card", "Frozen Records");
       await env.sleep(200);
       await clickButtonIn(env, ".ws-page-card", "Payout Holds");
@@ -743,7 +784,7 @@ export async function runM12Golden(task, env) {
         assistantText: JSON.stringify({
           verdict: "pass",
           metadataFieldCount: fieldCount,
-          legalEntityIds: ["LE-SYN-202403-01", "LE-SYN-202501-02", "LE-SYN-202207-03"],
+          legalEntityIds: ["ENT-9001", "ENT-9002", "ENT-9003"],
           jumpedTabs: ["frozen", "holds"],
         }),
       };
@@ -759,11 +800,18 @@ export async function runM12Golden(task, env) {
         skeletonObserved = false;
       }
       await navPromise;
+      await waitObs(env, "skeleton_shown", "fund_accounts");
       await env.waitText("418.25", 10_000);
       const cardCount = await env.evalJs(`document.querySelectorAll('[data-testid^="fund-card-"]').length`);
+      await env.clickSel('[data-testid="toggle-balance-mask"]');
+      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("******")`), { label: "masked balance" });
+      await waitObs(env, "balance_mask_toggled", "masked");
+      await env.clickSel('[data-testid="toggle-balance-mask"]');
+      await env.waitFor(() => env.evalJs(`document.querySelector('[data-testid="fund-balance-operating"]')?.innerText.includes("418.25")`), { label: "restored balance" });
+      await waitObs(env, "balance_mask_toggled", "visible");
       return {
         outcome: "pass",
-        assistantText: JSON.stringify({ verdict: "pass", skeletonObserved, operatingBalance: "418.25", cardCount }),
+        assistantText: JSON.stringify({ verdict: "pass", skeletonObserved, operatingBalance: "418.25", cardCount, maskToggled: true }),
       };
     }
 
