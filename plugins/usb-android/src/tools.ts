@@ -13,6 +13,7 @@ const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
 const INSTALLED_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const ACTIVITY_RE = /^[A-Za-z0-9_.$]+$/;
 const BLOCKED_URL_SCHEMES = new Set(["intent:", "file:", "content:", "javascript:", "data:", "vbscript:"]);
+const NETWORK_OPEN_URL_SCHEMES = new Set(["http:", "https:", "ws:", "wss:"]);
 
 export function isAllowedOpenUrl(raw: string): boolean {
   try {
@@ -22,6 +23,50 @@ export function isAllowedOpenUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isBlockedLoopbackOpenUrl(rawUrl: string): { blocked: boolean; reason?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { blocked: false };
+  }
+  if (!NETWORK_OPEN_URL_SCHEMES.has(parsed.protocol.toLowerCase())) {
+    return { blocked: false };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return { blocked: true, reason: "localhost loopback host" };
+  }
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) {
+    return { blocked: true, reason: "IPv4 loopback address" };
+  }
+  if (host === "0.0.0.0") {
+    return { blocked: true, reason: "IPv4 unspecified address" };
+  }
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return { blocked: true, reason: "IPv6 loopback address" };
+  }
+  if (host === "::" || host === "0:0:0:0:0:0:0:0") {
+    return { blocked: true, reason: "IPv6 unspecified address" };
+  }
+  const mappedPrefix = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(.+)$/.exec(host);
+  if (mappedPrefix) {
+    const tail = mappedPrefix[1] ?? "";
+    if (tail === "0.0.0.0" || /^127(?:\.\d{1,3}){3}$/.test(tail)) {
+      return { blocked: true, reason: "IPv4-mapped IPv6 loopback/unspecified address" };
+    }
+    const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hexPair) {
+      const hi = Number.parseInt(hexPair[1] ?? "", 16);
+      const lo = Number.parseInt(hexPair[2] ?? "", 16);
+      if ((hi >= 0x7f00 && hi <= 0x7fff) || (hi === 0 && lo === 0)) {
+        return { blocked: true, reason: "IPv4-mapped IPv6 loopback/unspecified address" };
+      }
+    }
+  }
+  return { blocked: false };
 }
 
 export function validateApkPathInput(rawPath: string): { ok: true; resolved: string } | { ok: false; error: string } {
@@ -501,6 +546,16 @@ export async function executeAndroidTool(opts: {
           summary: "Invalid open_url arguments",
           data: {},
           error: formatZodIssues(parsed.error.issues),
+          fatal: false,
+        };
+      }
+      if (isBlockedLoopbackOpenUrl(parsed.data.url).blocked) {
+        return {
+          ok: false,
+          summary: "Blocked loopback URL in open_url",
+          data: { url: parsed.data.url },
+          error: "LOOPBACK_URL_BLOCKED: Refusing to open device loopback/control-plane URL via open_url",
+          hint: "Device loopback HTTP/control-plane URLs cannot be opened via open_url; interact through the visible app UI instead.",
           fatal: false,
         };
       }

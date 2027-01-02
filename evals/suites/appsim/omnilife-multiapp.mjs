@@ -19,12 +19,14 @@ const DEFAULT_SHARE_TOKEN = "OML-SHARE-20270102-8841";
 const MEETING_ROOM_ID = "4157555988";
 
 function countMatchingWeChatMsgs(wechatData, receiverId, token) {
+  const normToken = String(token ?? "").replace(/\s+/g, "");
+  if (!normToken) return 0;
   const list = asArr(asObj(wechatData?.privateChatMessages)?.[receiverId]);
   return list.filter(
     (item) =>
       item &&
       item.senderId === "current_user" &&
-      String(item.content ?? "").includes(token),
+      String(item.content ?? "").replace(/\s+/g, "").includes(normToken),
   ).length;
 }
 
@@ -69,14 +71,14 @@ const OL_MA_01 = attachMultiAppMeta(
           subMetrics: { initiated, confirmed, wechatMatched: false },
         };
       }
-      const matchCount = countMatchingWeChatMsgs(wechatData, "user_1", token);
-      const baselineCount = Number(prepState?.peerBaselines?.wechatUser1Count);
+      const matchCount = countMatchingWeChatMsgs(wechatData, "user_14", token);
+      const baselineCount = Number(prepState?.peerBaselines?.wechatUser14Count);
       const wechatMatched = Number.isFinite(baselineCount) ? matchCount > baselineCount : matchCount > 0;
       const ok = initiated && confirmed && wechatMatched;
       return {
         ok,
         reason: ok
-          ? `dual-verified WeChat share token=${token} (user_1 matches=${matchCount})`
+          ? `dual-verified WeChat share token=${token} (user_14 matches=${matchCount})`
           : `share mismatch: initiated=${initiated} confirmed=${confirmed} wechatMatched=${wechatMatched} matches=${matchCount}`,
         subMetrics: { initiated, confirmed, wechatMatched, wechatMatchCount: matchCount },
       };

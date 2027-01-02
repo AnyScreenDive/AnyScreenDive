@@ -42,6 +42,7 @@ import {
   FOREGROUND_SNAPSHOT_MARKERS,
   executeAndroidTool,
   isAllowedOpenUrl,
+  isBlockedLoopbackOpenUrl,
   parseFocusedWindow,
   parseForegroundAndImeSnapshot,
   parseInstalledPackages,
@@ -720,6 +721,76 @@ exit 0
     assert.ok(!calls[0]!.includes("-p"), `must not fall back to screencap -p, got: ${calls[0]}`);
   } finally {
     await session.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("open_url blocks device loopback and unspecified network URLs before invoking adb while allowing deep links", async () => {
+  const blockedUrls = [
+    "http://127.0.0.1:18765/__eval/state",
+    "http://localhost:18765/__eval/fault",
+    "http://[::1]:18765/",
+    "http://[::ffff:127.0.0.1]:18765/",
+    "http://0.0.0.0:18765/",
+    "http://sub.localhost/test",
+  ];
+  for (const url of [
+    ...blockedUrls,
+    "http://localhost.:18765/",
+    "http://127.1:18765/",
+    "http://2130706433:18765/",
+    "http://0x7f000001:18765/",
+    "http://0177.0.0.1:18765/",
+    "http://[0:0:0:0:0:0:0:1]:18765/",
+    "http://[::]:18765/",
+    "http://[::ffff:7f00:1]:18765/",
+    "http://[::ffff:7fff:ffff]:18765/",
+    "http://[::ffff:0.0.0.0]:18765/",
+    "http://[::ffff:0:0]:18765/",
+    "http://[0:0:0:0:0:ffff:127.0.0.1]:18765/",
+    "https://127.0.0.1/check",
+    "ws://127.0.0.1:9000/ws",
+    "wss://localhost/ws",
+  ]) {
+    assert.equal(isBlockedLoopbackOpenUrl(url).blocked, true, `expected blocked loopback URL: ${url}`);
+  }
+  const allowedUrls = [
+    "https://example.com/page",
+    "omnilife://auth/callback?code=abc",
+    "authsim://authorize?state=xyz",
+  ];
+  for (const url of [...allowedUrls, "http://evil-localhost.example/page", "http://[::ffff:192.0.2.1]:80/"]) {
+    assert.equal(isBlockedLoopbackOpenUrl(url).blocked, false, `expected allowed URL: ${url}`);
+  }
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-usb-open-url-"));
+  try {
+    const logFile = path.join(dir, "adb-calls.log");
+    const fakeAdb = path.join(dir, "fake-adb.sh");
+    await writeFile(fakeAdb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${logFile}"\nexit 0\n`, {
+      encoding: "utf8",
+      mode: 0o755,
+    });
+    const adb = new AdbClient(dir, { adbPath: fakeAdb });
+    for (const url of blockedUrls) {
+      const res = await executeAndroidTool({ adb, serial: "DEV1", toolkitId: "usb-android", toolName: "open_url", args: { url } });
+      assert.deepEqual(res, {
+        ok: false,
+        summary: "Blocked loopback URL in open_url",
+        data: { url },
+        error: "LOOPBACK_URL_BLOCKED: Refusing to open device loopback/control-plane URL via open_url",
+        hint: "Device loopback HTTP/control-plane URLs cannot be opened via open_url; interact through the visible app UI instead.",
+        fatal: false,
+      });
+    }
+    await assert.rejects(() => readFile(logFile, "utf8"), { code: "ENOENT" });
+    for (const url of allowedUrls) {
+      const res = await executeAndroidTool({ adb, serial: "DEV1", toolkitId: "usb-android", toolName: "open_url", args: { url } });
+      assert.equal(res.ok, true, `expected open_url to allow ${url}`);
+    }
+    const calls = (await readFile(logFile, "utf8")).trim().split("\n");
+    assert.equal(calls.length, allowedUrls.length);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -8,6 +8,7 @@ import io
 import logging
 import os
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -26,6 +27,34 @@ DEFAULT_VIDEO_MAX_WIDTH = 864
 DEFAULT_VIDEO_GOP = 24
 DEFAULT_FRAG_MOVFLAGS = "+frag_keyframe+empty_moov+default_base_moof"
 FASTSTART_REMUX_TIMEOUT_S = 1.5
+
+
+def mp4_has_moov_in_head(path: Path | str, head_bytes: int = 65_536) -> bool:
+    """Return True if a valid top-level ISO BMFF ``moov`` box header lies within ``head_bytes``."""
+    if head_bytes < 8:
+        return False
+    try:
+        with Path(path).open("rb") as fh:
+            fsize = os.fstat(fh.fileno()).st_size
+            head = fh.read(head_bytes)
+    except OSError:
+        return False
+    n, pos = len(head), 0
+    while pos + 8 <= n:
+        size, btype = struct.unpack_from(">I4s", head, pos)
+        hlen = 8
+        if size == 1:
+            if pos + 16 > n:
+                return False
+            size, hlen = struct.unpack_from(">Q", head, pos + 8)[0], 16
+        elif size == 0:
+            size = fsize - pos
+        if size < hlen or pos + size > fsize:
+            return False
+        if btype == b"moov":
+            return True
+        pos += size
+    return False
 
 
 def stop_subprocess(
@@ -157,6 +186,7 @@ class _BasePipeVideoRecorder:
         self._last_observed_seq = -1
         self.frames_written = 0
         self.last_error = ""
+        self.remux_skipped = False
 
     @property
     def is_running(self) -> bool:
@@ -183,7 +213,7 @@ class _BasePipeVideoRecorder:
                 return False
             Path(self.output_path).parent.mkdir(parents=True, exist_ok=True)
             self._stop_event.clear()
-            self._stream_start_mono, self.frames_written = None, 0
+            self._stream_start_mono, self.frames_written, self.remux_skipped = None, 0, False
             self._thread = threading.Thread(target=self._run_loop, name=self._THREAD_NAME, daemon=True)
             self._thread.start()
             return True
@@ -316,8 +346,12 @@ class _BasePipeVideoRecorder:
                 self.last_error = f"ffmpeg exited with code {rc}"
         out = Path(self.output_path)
         valid = self.frames_written > 0 and out.is_file() and out.stat().st_size > 0
+        self.remux_skipped = False
         if valid and rc == 0:
-            self._remux_faststart(out)
+            if mp4_has_moov_in_head(out):
+                self.remux_skipped = True
+            else:
+                self._remux_faststart(out)
         return self.output_path if (valid and out.is_file() and out.stat().st_size > 0) else None
 
 

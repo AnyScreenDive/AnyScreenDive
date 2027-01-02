@@ -268,13 +268,13 @@ export const OMNILIFE_CURATED_TASKS = [
     locale: "zh", preset: "paid_off", startTab: "wallet", budgetTier: "standard_ro", timeoutSec: 300,
     requiredSummaryKeywords: ["1284.56"],
     title: "M3+M5 Reconciliation: wallet total assets ¥1,284.56 + 32-char transaction serial across pages",
-    prompt: "核对万象钱包首页总资产、全部账单（H5）明细与极速借借还记录回执，确认总资产精确到分且两页关联的 32 位交易流水号一致（注：两页分别对应消费账单与借款还款记录，展示金额可不同，只需核对流水号是否一致并分别如实记录两页金额），并汇报总资产与完整的 32 位交易流水号。",
+    prompt: "打开万象钱包核对首页总资产（精确到分），点进全部账单（H5）第一笔极速借结清还款明细查看完整 32 位交易流水号，再核对极速借借还记录中的结清还款流水号是否与该 32 位流水号完全一致，并汇报总资产与完整 32 位流水号。",
     check: statePred(
       (s, txt) => {
-        const expectedTxn = String(asArr(credit(s).repayments)[0]?.txnId ?? "OML20270101091200000000000008841");
-        return hasEvent(s, "h5_bill_detail_viewed") && normText(txt).includes("1284.56") && normText(txt).includes(normText(expectedTxn));
+        const expectedTxn = String(asArr(credit(s).repayments)[0]?.txnId ?? "");
+        return expectedTxn.length === 32 && hasEvent(s, "h5_bill_detail_viewed") && normText(txt).includes("1284.56") && normText(txt).includes(normText(expectedTxn));
       },
-      "expected h5_bill_detail_viewed, total assets 1284.56, and exact 32-char serial reconciled",
+      "expected h5_bill_detail_viewed, total assets 1284.56, and exact dynamic 32-char serial reconciled",
     ),
   }),
   makeTask({
