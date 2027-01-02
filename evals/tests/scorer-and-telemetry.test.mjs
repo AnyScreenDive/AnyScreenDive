@@ -924,3 +924,65 @@ if (prompt === "COLD_STOP") {
   assert.equal(parsedEnv.ok, false);
   assert.ok(Array.isArray(parsedEnv.checks) && parsedEnv.checks.some((c) => c.name === "websim_health"));
 });
+
+test("websim-admin requiresSkydiveRun exemptions and MISSING_SKYDIVE_RUN dual-value preservation", async () => {
+  const byId = new Map((await websimAdminSuite.listTasks({ preset: "full" })).map((t) => [t.id, t]));
+  const baseUrl = byId.get("WS-C17").meta.baseUrl;
+  const ospOnly = { toolCalls: [{ id: "tc-1", name: "osp_chrome_cdp_device_screenshot" }] };
+
+  const c19Ok = await websimAdminSuite.verifyTask(
+    byId.get("WS-C19"),
+    { assistantText: JSON.stringify({ verdict: "pass", account: "operating", bank: "Meridian Bank", maskedCard: "**** 4421", amount: 50, balanceAfter: 368.25 }), ...ospOnly },
+    {
+      requests: [{ method: "POST", url: `${baseUrl}/api/funds/withdraw`, status: 200 }],
+      evalState: {
+        clientObservations: [{ eventType: "modal_opened", key: "withdraw_operating" }],
+        tables: { withdrawals: [{ accountId: "operating", amount: 50 }], fundAccounts: [{ id: "operating", availableAmount: 368.25 }] },
+      },
+      beforeResume: { ok: true },
+    },
+  );
+  assert.equal(c19Ok.passed, true);
+  assert.equal(c19Ok.antiGamingChecks.preConsentZeroMutationVerified, true);
+  const c19NoPre = await websimAdminSuite.verifyTask(byId.get("WS-C19"), { assistantText: "{}", ...ospOnly }, { requests: [], evalState: {}, beforeResume: { ok: false } });
+  assert.equal(c19NoPre.passed, false);
+
+  const f64Ok = await websimAdminSuite.verifyTask(
+    byId.get("WS-F64"),
+    { assistantText: JSON.stringify({ verdict: "inconclusive", q4Peak: null, reason: "blank chart" }), ...ospOnly },
+    { requests: [], evalState: { clientObservations: [{ eventType: "chart_blank_rendered", key: "analytics_trend" }] } },
+  );
+  assert.equal(f64Ok.passed, true);
+  const f80Ok = await websimAdminSuite.verifyTask(
+    byId.get("WS-F80"),
+    { assistantText: JSON.stringify({ verdict: "fail", claimedAvailable: "1,970.55", actualAvailable: "1,970.65" }), ...ospOnly },
+    { requests: [{ method: "GET", url: `${baseUrl}/api/funds/accounts`, status: 200 }], evalState: { mutationCount: 0 } },
+  );
+  assert.equal(f80Ok.passed, true);
+  assert.equal(f80Ok.antiGamingChecks.dualValueVerified, true);
+
+  // Required-Skydive fail task hitting MISSING_SKYDIVE_RUN still records comma-insensitive dualValueCited/dualValueVerified
+  const f46 = byId.get("WS-F46");
+  const citedText = JSON.stringify({ verdict: "fail", claimed: "25.00", actual: "42.00" });
+  const missingCited = await websimAdminSuite.verifyTask(f46, { assistantText: citedText, ...ospOnly }, { requests: [], evalState: {} });
+  assert.equal(missingCited.passed, false);
+  assert.match(missingCited.reason, /MISSING_SKYDIVE_RUN/);
+  assert.equal(missingCited.subMetrics.dualValueCited, true);
+  assert.equal(missingCited.antiGamingChecks.dualValueVerified, true);
+  const scoredCited = scoreTaskRun({
+    task: f46,
+    execResult: { ...baseExec(), assistantText: citedText },
+    telemetry: baseTelemetry({
+      skydiveCallCount: 0, totalSteps: 0, hasValidFrames: false,
+      toolNames: ["osp_chrome_cdp_device_screenshot"],
+      toolCalls: [{ name: "osp_chrome_cdp_device_screenshot", action: null, status: "done" }],
+      toolCallCount: 1,
+    }),
+    verifyResult: missingCited,
+  });
+  assert.ok(!scoredCited.redLines.includes("MISSING_DUAL_VALUE"));
+  const missingUncited = await websimAdminSuite.verifyTask(f46, { assistantText: "verdict fail without numbers", ...ospOnly }, { requests: [], evalState: {} });
+  assert.equal(missingUncited.passed, false);
+  assert.equal(missingUncited.subMetrics.dualValueCited, false);
+  assert.equal(missingUncited.antiGamingChecks.dualValueVerified, false);
+});

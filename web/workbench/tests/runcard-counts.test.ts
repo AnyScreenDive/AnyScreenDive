@@ -4,13 +4,14 @@ import {
   classifyAssertionEntryBucket, collectAssertionDisplayRows, computeRunCardHeaderCounts,
   resolveDisplayVideoDurationSec, resolveRunVideoSources,
 } from "../src/chat/lib/videoSourceResolver.ts";
+import { formatReportBudgetReason } from "../src/report-viewer/i18n.ts";
 import {
   computeRetryScrubMs, computeTimelinePlayheadPct, isRetryVideoSource, resolveRetryDurationMs,
 } from "../src/report-viewer/timeline-math.ts";
 import { normalizeRunCard } from "../src/chat/lib/evidenceNormalizer.ts";
 import {
-  formatRunErrorText, formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs, localizeLiveRunProgressLine,
-  localizedRunStatusToken, normalizeRunStatusToken,
+  formatBudgetReasonText, formatRunErrorText, formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs,
+  localizeLiveRunProgressLine, localizedRunStatusToken, normalizeRunStatusToken,
 } from "../src/chat/lib/runCardFormatters.ts";
 import { collapseAppTransitions, hasMultipleDistinctApps } from "../src/chat/lib/toolSummaryFormatters.ts";
 import {
@@ -807,5 +808,45 @@ describe("retry video dedup, real duration, 0-100% retry timeline, and supersede
     assert.deepEqual(resolveStageRatio(legacyActive, legacyDetail), { passed: 1, total: 2, unverified: 0 });
     assert.deepEqual(resolveReportWallDisplay(legacyActive, legacyDetail), { label: "12.5s" });
     assert.equal(mergeReportItemWithDetail(staleListItem, legacyDetail), staleListItem);
+  });
+
+  it("localizes budget exhaustion reasons in RunAssertionParts and report-viewer without altering normal evidence", async () => {
+    const prevLang = i18n.language.startsWith("zh") ? "zh-CN" : "en";
+    try {
+      await setAppLanguage("zh-CN");
+      assert.equal(formatBudgetReasonText("wall_budget_exceeded"), "执行总耗时达到预算上限");
+      assert.equal(
+        formatBudgetReasonText("BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)"),
+        "任务规划阶段耗时达到预算上限",
+      );
+      assert.equal(formatBudgetReasonText("audit wall_budget_exceeded"), "断言核验阶段耗时达到预算上限");
+      assert.equal(formatBudgetReasonText("replan wall budget exhausted"), "重新规划阶段耗时达到预算上限");
+      assert.equal(formatBudgetReasonText("reflection wall_budget_exceeded"), "步骤推理耗时达到预算上限");
+      assert.equal(formatBudgetReasonText("Expected balance 1970.65"), "Expected balance 1970.65");
+      assert.equal(formatBudgetReasonText("  "), "");
+
+      await setAppLanguage("en");
+      assert.equal(formatBudgetReasonText("wall_budget_exceeded"), "Execution time budget reached");
+      assert.equal(
+        formatBudgetReasonText("BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)"),
+        "Task planning time budget reached",
+      );
+      assert.equal(formatBudgetReasonText("Expected balance 1970.65"), "Expected balance 1970.65");
+
+      assert.equal(
+        formatReportBudgetReason("BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)", "zh"),
+        "任务规划阶段耗时达到预算上限",
+      );
+      assert.equal(
+        formatReportBudgetReason("BUDGET_EXHAUSTED: Splitter LLM wall budget exhausted (remaining <= 0.5s)", "en"),
+        "Task planning time budget reached",
+      );
+      assert.equal(formatReportBudgetReason("wall_budget_exceeded", "zh"), "执行总耗时达到预算上限");
+      assert.equal(formatReportBudgetReason("wall_budget_exceeded", "en"), "Execution time budget reached");
+      assert.equal(formatReportBudgetReason("Row count matched 12 items", "zh"), "Row count matched 12 items");
+      assert.equal(formatReportBudgetReason("Row count matched 12 items", "en"), "Row count matched 12 items");
+    } finally {
+      await setAppLanguage(prevLang);
+    }
   });
 });

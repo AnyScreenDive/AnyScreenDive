@@ -1,7 +1,7 @@
 import { ChevronDown, Pause, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
-import { formatStageFailureBadge } from "../lib/runCardFormatters";
+import { formatBudgetReasonText, formatStageFailureBadge } from "../lib/runCardFormatters";
 import { cx } from "../lib/ui";
 import {
   classifyAssertionEntryBucket, formatCompactTime, getSourceTimelineSec, hasMaskedMultiKeyPointFailure,
@@ -123,6 +123,9 @@ export function EvidenceAssertionRow(p: EvidenceRowProps) {
     hasDiff && "is-review-diff",
     p.isInconclusive && "is-inconclusive",
   );
+  const displayObserved = formatBudgetReasonText(p.observed);
+  const displayReason = formatBudgetReasonText(p.reasonText);
+  const displayReviewReason = formatBudgetReasonText(p.reviewReason);
   const content = (
     <>
       <div className="assert-item-top">
@@ -168,14 +171,14 @@ export function EvidenceAssertionRow(p: EvidenceRowProps) {
           )}
         </div>
       </div>
-      {p.observed && <div className="pl-[11px] text-[11px] leading-[1.38] text-chat-tertiary">{chatPick(`Observed: ${p.observed}`, `所见：${p.observed}`)}</div>}
-      {p.reasonText && (
+      {displayObserved && <div className="pl-[11px] text-[11px] leading-[1.38] text-chat-tertiary">{chatPick(`Observed: ${displayObserved}`, `所见：${displayObserved}`)}</div>}
+      {displayReason && (
         <div className={cx("pl-[11px] assert-item-reason", p.isInconclusive && "is-inconclusive")}>
-          <RichEditorialText text={p.reasonText} size="xs" muted={!p.isFailed && !p.isInconclusive} danger={p.isFailed} />
+          <RichEditorialText text={displayReason} size="xs" muted={!p.isFailed && !p.isInconclusive} danger={p.isFailed} />
         </div>
       )}
-      {hasDiff && p.reviewReason && (
-        <div className="pl-[11px] text-[11px] leading-[1.4] text-chat-orange font-medium">{chatPick(`Final review: ${p.reviewReason}`, `终审：${p.reviewReason}`)}</div>
+      {hasDiff && displayReviewReason && (
+        <div className="pl-[11px] text-[11px] leading-[1.4] text-chat-orange font-medium">{chatPick(`Final review: ${displayReviewReason}`, `终审：${displayReviewReason}`)}</div>
       )}
     </>
   );
@@ -222,8 +225,8 @@ export function buildAssertionEntries(params: {
             : verdict === "unverified" ? "unverified"
               : "neutral";
     const meta = assertStatusMeta(st);
-    const observed = st.auditObserved?.trim() ?? "";
-    const auditReason = st.auditReason?.trim() ?? "";
+    const observed = formatBudgetReasonText(st.auditObserved);
+    const auditReason = formatBudgetReasonText(st.auditReason);
     const diff = Boolean(rev && !rev.agrees);
     const diffLbl = diff && rev
       ? (isInconclusiveVerdict(rev.verdict) ? chatPick("Inconclusive", "无法判定") : rev.reviewedPassed ? chatPick("Pass", "通过") : chatPick("Fail", "未通过"))
@@ -235,7 +238,7 @@ export function buildAssertionEntries(params: {
         badgeCls={meta.cls} badgeLabel={meta.label} statusTone={statusTone} isNonExecutable={isNonExecutable}
         isFailed={verdict === "fail"} isInconclusive={verdict === "inconclusive"}
         observed={observed && observed !== auditReason ? observed : null}
-        reasonText={auditReason || fb || ""} reviewDiffLabel={diffLbl} reviewReason={diff ? rev?.reason : null}
+        reasonText={auditReason || fb || ""} reviewDiffLabel={diffLbl} reviewReason={diff ? formatBudgetReasonText(rev?.reason) || null : null}
         isActive={activeRowKey === rowKey} canSeek={canSeek}
         targetSec={isNonExecutable ? null : resolveStageTargetSec(st, src)}
         frameUrl={isNonExecutable ? null : (st.frameURLString ?? null)}
@@ -253,6 +256,8 @@ export function buildAssertionEntries(params: {
   ) => {
     const inc = isKeyPointInconclusive(kp);
     const diff = Boolean(rev && !rev.agrees);
+    const kpObserved = formatBudgetReasonText(kp.observed);
+    const kpEvidence = formatBudgetReasonText(kp.evidence);
     return (
       <EvidenceAssertionRow
         key={rowKey} rowKey={rowKey} stageTag={chatPick(`Stage ${st.index}.${kp.index}`, `阶段 ${st.index}.${kp.index}`)} stageIndex={st.index}
@@ -261,9 +266,9 @@ export function buildAssertionEntries(params: {
         badgeLabel={inc ? chatPick("Inconclusive", "无法判定") : kp.ok ? chatPick("Pass", "通过") : chatPick("Fail", "未通过")}
         statusTone={inc ? "inconclusive" : kp.ok ? "pass" : "fail"}
         isFailed={!kp.ok && !inc} isInconclusive={inc}
-        observed={kp.observed?.trim() && kp.observed.trim() !== kp.evidence.trim() ? kp.observed : null}
-        reasonText={kp.evidence} reviewDiffLabel={diff && rev ? (rev.reviewedPassed ? chatPick("Pass", "通过") : chatPick("Fail", "未通过")) : null}
-        reviewReason={diff ? rev?.reason : null} isActive={activeRowKey === rowKey} canSeek={canSeek}
+        observed={kpObserved && kpObserved !== kpEvidence ? kpObserved : null}
+        reasonText={kpEvidence} reviewDiffLabel={diff && rev ? (rev.reviewedPassed ? chatPick("Pass", "通过") : chatPick("Fail", "未通过")) : null}
+        reviewReason={diff ? formatBudgetReasonText(rev?.reason) || null : null} isActive={activeRowKey === rowKey} canSeek={canSeek}
         targetSec={resolveKeyPointTargetSec(st, kp, src)} frameUrl={kp.frameURLString ?? st.frameURLString ?? null}
         isRetryTarget={src?.kind === "retry"} onSeek={onSeek}
       />
@@ -516,7 +521,7 @@ export function RunAssertionListPanel(props: {
                 <span className="assert-status-dot is-neutral" aria-hidden="true" />
                 <span>{chatPick(`Stage ${st.index}`, `阶段 ${st.index}`)}</span>
               </span>
-              <span className="flex-1 min-w-0 break-words">{st.auditReason}</span>
+              <span className="flex-1 min-w-0 break-words">{formatBudgetReasonText(st.auditReason)}</span>
               {st.segmentIndex != null && st.segmentIndex > 1 && (
                 <span className="assert-segment-tag tabular" title={st.segmentLabel || chatPick(`Segment ${st.segmentIndex}`, `续段 ${st.segmentIndex}`)}>
                   {chatPick(`Seg ${st.segmentIndex}`, `续段 ${st.segmentIndex}`)}

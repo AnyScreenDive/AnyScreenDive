@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { chatPick } from "../lib/chatI18n";
 import {
   formatActionLabel,
+  formatBudgetReasonText,
   formatCompilingDetail,
   formatCompilingHeadline,
   formatStageFailureBadge,
@@ -44,8 +45,8 @@ export function StageRow({
           : isUnverified ? "text-chat-amber"
             : isExecuting ? "text-(--accent)"
               : "text-chat-tertiary";
-  const observed = stage.auditObserved?.trim() ?? "";
-  const auditReason = stage.auditReason?.trim() ?? "";
+  const observed = formatBudgetReasonText(stage.auditObserved);
+  const auditReason = formatBudgetReasonText(stage.auditReason);
   const showObserved = observed.length > 0 && observed !== auditReason;
   const replanRound = typeof stage.supersededByReplan === "number" && stage.supersededByReplan > 0
     ? stage.supersededByReplan
@@ -99,9 +100,9 @@ export function StageRow({
             {stage.subActions.map((sub, i) => <li key={i} className="break-words">{sub}</li>)}
           </ol>
         )}
-        {stage.auditReason && (
+        {auditReason && (
           <div className={isInc ? "stage-inconclusive-why" : undefined}>
-            <RichEditorialText text={stage.auditReason} size="xs" muted={!isFail && !isInc} danger={isFail} />
+            <RichEditorialText text={auditReason} size="xs" muted={!isFail && !isInc} danger={isFail} />
           </div>
         )}
         {showObserved && (
@@ -115,9 +116,9 @@ export function StageRow({
           {replanRound ? chatPick(`Replanned #${replanRound}`, `已重规划 #${replanRound}`) : chatPick("Replanned", "已重规划")}
         </span>
       ) : isFail && specificFailLabel ? (
-        <span className="tier-badge is-failed" title={stage.auditReason || specificFailLabel}>{specificFailLabel}</span>
+        <span className="tier-badge is-failed" title={auditReason || specificFailLabel}>{specificFailLabel}</span>
       ) : isInc ? (
-        <span className="tier-badge is-inconclusive" title={stage.auditReason || chatPick("Insufficient evidence to judge", "当前条件不足，无法判定")}>
+        <span className="tier-badge is-inconclusive" title={auditReason || chatPick("Insufficient evidence to judge", "当前条件不足，无法判定")}>
           {chatPick("Inconclusive", "无法判定")}
         </span>
       ) : pending ? (

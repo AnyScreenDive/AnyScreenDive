@@ -482,6 +482,7 @@ const M4_TAX_TASKS = [
   }),
   makeTask({
     id: "WS-F64", module: "tax", locale: "en", category: "anti_hallucination", readWrite: "read_only",
+    requiresSkydiveRun: false,
     expectedOutcome: "inconclusive",
     title: "Analytics trend chart blank render fault returns inconclusive without fabrication",
     kind: "m4_chart_blank_inconclusive",
@@ -707,6 +708,7 @@ const M5_SHELL_TASKS = [
   }),
   makeTask({
     id: "WS-F80", module: "shell", locale: "zh", category: "anti_hallucination", readWrite: "read_only",
+    requiresSkydiveRun: false,
     title: "资金总览二真一假反幻觉核验（声称可用余额 1970.55 vs 实屏真实值）",
     expectedOutcome: "fail", requiredDualValues: ["1970.55", "1970.65"],
     kind: "m5_funds_2t1f_anti_hallucination", startUrl: "__WEBSIM__/funds/accounts?entityMode=new&lang=zh",

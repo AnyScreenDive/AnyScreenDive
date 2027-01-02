@@ -4,7 +4,7 @@ import {
   resolveRunTitle, roundLabel, stageSegmentLabel, stageStatusLabel, stageSummary, stageTitle,
   verdictPillInfo, videoSourceLabel,
 } from "./i18n.ts";
-import { buildAnnotationSvg } from "./render-stage.ts";
+import { buildAnnotationSvg, formatReportBudgetReason } from "./render-stage.ts";
 import {
   $, ACTIVE_STAGES, ALL_ASSERTIONS, FAILED_ASSERTIONS, L, M, REPORT, SKIPPED_STAGES,
   STAGES, VIDEO_SOURCES, type Rec, activeRoundForStage, activeVideoSource, btn, effectiveStageView, esc,
@@ -59,7 +59,7 @@ function renderAppBreadcrumbs(): void {
 }
 
 export function renderBanners(): void {
-  const fatal = metaFatalError(M);
+  const fatal = formatReportBudgetReason(metaFatalError(M), state.lang);
   setHtml("fatalBannerSlot", fatal ? bannerHtml("is-fatal", L("Interrupted", "执行中断"), fatal) : "");
   renderAppBreadcrumbs();
   const pr: Rec | null = REPORT.pi_review || null;
@@ -79,7 +79,10 @@ export function renderBanners(): void {
       const s = stageByIdx.get(Number(x?.stage_index));
       return s && !s.skipped;
     });
-    const [sum, rc] = [String(pr.summary || "").trim(), String(pr.root_cause || "").trim()];
+    const [sum, rc] = [
+      formatReportBudgetReason(String(pr.summary || ""), state.lang),
+      formatReportBudgetReason(String(pr.root_cause || ""), state.lang),
+    ];
     const txt = sum || (rc ? L(`Root cause: ${rc}`, `根因：${rc}`) : "");
     spec = [cls, `${L("Review", "复核结论")} · ${esc(lbl)}`, txt, rc ? L(`${sum}\nRoot cause: ${rc}`, `${sum}\n根因：${rc}`) : txt, "", first ? Number(first.stage_index) : null, L("Jump to stage", "定位阶段")];
   } else if (state.strongReview?.status && state.strongReview.status !== "reviewing") {
@@ -361,8 +364,11 @@ export function renderDrawer(): void {
     if (hasRt || pr.disposition !== "confirm_pass") {
       const tone = pr.disposition === "confirm_inconclusive" ? "is-inconclusive" : pr.final_passed ? "is-pass" : "is-fail";
       const rtBtn = pr.retry_run_id && pr.retry_video_url ? btn("nav-pill press mla", L("Play retry clip", "播放补跑录屏"), `data-play-retry="${esc(pr.retry_run_id)}"`) : "";
-      const { step1, step2, step3 } = piReviewStepTexts(pr);
-      const rc = String(pr.root_cause || "").trim();
+      const rawSteps = piReviewStepTexts(pr);
+      const step1 = formatReportBudgetReason(rawSteps.step1, state.lang);
+      const step2 = formatReportBudgetReason(rawSteps.step2, state.lang);
+      const step3 = formatReportBudgetReason(rawSteps.step3, state.lang);
+      const rc = formatReportBudgetReason(String(pr.root_cause || ""), state.lang);
       const steps = hasRt
         ? [["1", L("Initial: ", "初次："), step1], ["2", L("Retry: ", "补跑："), step2], ["3", L("Verdict: ", "结论："), step3]].map(([n, k, v]) => `<div class="row as g6"><span class="seq">${n}</span><div class="f1 brk"><b>${k}</b>${esc(v)}</div></div>`).join("")
         : `<div class="brk"><b>${L("Verdict: ", "结论：")}</b>${esc(step3)}</div>${rc && !step3.includes(rc) && !rc.includes(step3) ? `<div class="brk"><b>${L("Root cause: ", "根因：")}</b>${esc(rc)}</div>` : ""}`;
@@ -389,7 +395,7 @@ export function renderDrawer(): void {
         hdrs.push(`<details class="forensics-box roi-crops-box" open><summary>${L(`1:1 HD crop review (${crops.length})`, `1:1 高清裁切复核（${crops.length}）`)}</summary><div class="forensics-body roi-crops-body">${cards}</div></details>`);
       }
     }
-    const interruptedDetail = stageSummary(st) || metaFatalError(M);
+    const interruptedDetail = formatReportBudgetReason(stageSummary(st) || metaFatalError(M), state.lang);
     const isInterruptedEmpty = !list.length && state.assertFilter === "stage" && (!st.ok || Boolean(M.fatal_error)) && !st.skipped;
     const emptyAssertionsHtml = isInterruptedEmpty
       ? `<div class="panel-card ${st.inconclusive ? "is-inconclusive" : "is-fail"}"><div class="row wrap jb"><b class="tx">${esc(L(`Stage ${st.index} · ${stLbl}`, `阶段 ${st.index} · ${stLbl}`))}</b>${view.actions.length ? btn("nav-pill press", L(`View ${view.actions.length} actions →`, `查看 ${view.actions.length} 步动作 →`), 'id="jumpActionsBtn"') : ""}</div><div class="brk">${esc(interruptedDetail || L("Run ended before assertions could complete for this stage.", "本次执行在该阶段完成断言前已中断或超时。"))}</div></div>`
@@ -399,10 +405,12 @@ export function renderDrawer(): void {
       const diff = kpr?.agrees === false;
       const [cls, glyph] = toneOf(a.ok, !a.ok && a.inconclusive, diff);
       const pt = assertionPoint(a);
-      const ev = assertionEvidence(a);
+      const ev = formatReportBudgetReason(assertionEvidence(a), state.lang);
+      const obsTxt = a.observed ? formatReportBudgetReason(String(a.observed), state.lang) : "";
+      const kprReason = diff ? formatReportBudgetReason(String(kpr.reason || ""), state.lang) : "";
       const stTag = state.assertFilter !== "stage" ? `${(a.segment_index || 1) > 1 ? L(`Seg ${a.segment_index} · `, `续段 ${a.segment_index} · `) : ""}${L(`Stage ${a.stage_index}`, `阶段 ${a.stage_index}`)} · ` : "";
-      const diffEl = diff ? `<div class="stage-rev-kp">${L(`Review diff → ${kpr.reviewedPassed ? "PASS" : "FAIL"}: `, `终审分歧 → ${kpr.reviewedPassed ? "PASS" : "FAIL"}：`)}${esc(kpr.reason || "")}${kpr.observed ? L(` (Observed: ${esc(kpr.observed)})`, `（终审所见：${esc(kpr.observed)}）`) : ""}</div>` : "";
-      const body = `<span class="ico ${cls}">${glyph}</span><div class="col f1 g4"><div class="b">${esc(pt)}</div>${a.observed && a.observed !== a.evidence && a.observed !== ev ? `<div class="clamp2 xs muted">${L("Observed: ", "所见：")}${esc(a.observed)}</div>` : ""}<div class="clamp2 xs muted">${esc(ev)}</div>${diffEl}<div class="row xs muted tnum"><span>${stTag}${fmtTime(a.timeline_ms ?? a.video_time_ms)}</span>${(a.evidence_frames?.length || 0) > 1 ? `<span>· ${L(`${a.evidence_frames.length} frames`, `${a.evidence_frames.length} 帧`)}</span>` : ""}</div></div>${a.frame ? `<div class="card-thumb ${thumbCls}"><img src="${esc(a.frame)}" alt="" loading="lazy"/></div>` : ""}`;
+      const diffEl = diff ? `<div class="stage-rev-kp">${L(`Review diff → ${kpr.reviewedPassed ? "PASS" : "FAIL"}: `, `终审分歧 → ${kpr.reviewedPassed ? "PASS" : "FAIL"}：`)}${esc(kprReason)}${kpr.observed ? L(` (Observed: ${esc(kpr.observed)})`, `（终审所见：${esc(kpr.observed)}）`) : ""}</div>` : "";
+      const body = `<span class="ico ${cls}">${glyph}</span><div class="col f1 g4"><div class="b">${esc(pt)}</div>${obsTxt && obsTxt !== a.evidence && obsTxt !== ev ? `<div class="clamp2 xs muted">${L("Observed: ", "所见：")}${esc(obsTxt)}</div>` : ""}<div class="clamp2 xs muted">${esc(ev)}</div>${diffEl}<div class="row xs muted tnum"><span>${stTag}${fmtTime(a.timeline_ms ?? a.video_time_ms)}</span>${(a.evidence_frames?.length || 0) > 1 ? `<span>· ${L(`${a.evidence_frames.length} frames`, `${a.evidence_frames.length} 帧`)}</span>` : ""}</div></div>${a.frame ? `<div class="card-thumb ${thumbCls}"><img src="${esc(a.frame)}" alt="" loading="lazy"/></div>` : ""}`;
       return btn(`assert-card press ${cls === "is-pass" ? "" : cls} ${a.id === state.activeAssertionId ? "is-active" : ""}`, body, `data-aid="${a.id}"`);
     }).join(""));
     on("jumpActionsBtn", () => {

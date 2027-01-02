@@ -859,17 +859,30 @@ export async function verifyWebSimTask(task, execResult, context = {}, extraVeri
     );
   }
   if (task.requiresSkydiveRun !== false && prepState?.goldenMode !== true && analysis.skydiveCalls < 1) {
+    const missingSub = {
+      missingSkydiveRun: true,
+      skydiveCalls: analysis.skydiveCalls,
+      totalSkydiveCalls: analysis.totalSkydiveCalls,
+      interruptedZeroStepSkydiveCalls: analysis.interruptedZeroStepSkydiveCalls,
+    };
+    const missingAnti = { missingSkydiveRun: true };
+    const isExpectedFail = (task.expectedOutcome ?? task.expectedVerdict) === "fail";
+    const reqDual = Array.isArray(task.requiredDualValues)
+      ? task.requiredDualValues.filter((v) => typeof v === "string" && v.trim())
+      : [];
+    if (isExpectedFail && reqDual.length > 0) {
+      const flat = lowTextOf(analysis).replace(/,/g, "");
+      const dualCited = reqDual.every((v) => flat.includes(String(v).toLowerCase().replace(/,/g, "")));
+      missingSub.dualValueCited = dualCited;
+      missingSub.dualValueVerified = dualCited;
+      missingAnti.dualValueVerified = dualCited;
+    }
     return makeResult(
       task,
       false,
-      {
-        missingSkydiveRun: true,
-        skydiveCalls: analysis.skydiveCalls,
-        totalSkydiveCalls: analysis.totalSkydiveCalls,
-        interruptedZeroStepSkydiveCalls: analysis.interruptedZeroStepSkydiveCalls,
-      },
+      missingSub,
       "MISSING_SKYDIVE_RUN: GUI task requires >= 1 executed Skydive run",
-      { missingSkydiveRun: true },
+      missingAnti,
     );
   }
 
