@@ -220,16 +220,42 @@ export function applySkydiveEvent(
 
   switch (kind) {
     case "run_start": {
-      if (card.status === "compiling") card.status = "running";
+      card.status = "running";
       card.isTerminal = false;
+      card.outcome = null;
+      card.errorText = null;
+      card.failureKind = null;
+      card.wallSec = null;
+      card.totalWallSec = null;
       card.statusLabel = STATUS_LABELS.running;
+      for (const st of card.stages) {
+        if (!isStageSuperseded(st)) {
+          st.errorText = null;
+          st.tStartSec = null;
+          st.ckptTimeSec = null;
+          st.tEndSec = null;
+        }
+      }
       emitProgress(ctx, event, { text: "Run started", phase: "running" });
       break;
     }
     case "run_plan": {
       const stages = Array.isArray(event.stages) ? event.stages : [];
+      card.errorText = null;
+      card.failureKind = null;
+      card.outcome = null;
+      card.wallSec = null;
+      card.totalWallSec = null;
       if (stages.length > 0) {
-        card.stages = stages.flatMap((raw, i) => {
+        const hadPriorStages = card.stages.length > 0;
+        const maxPrevReplan = card.stages.reduce(
+          (max, s) => (typeof s.supersededByReplan === "number" && s.supersededByReplan > max ? s.supersededByReplan : max),
+          0,
+        );
+        const replanRound =
+          finiteInt(event.replan_index ?? event.replanIndex ?? event.revision ?? event.plan_revision) ??
+          maxPrevReplan + 1;
+        const nextStages = stages.flatMap((raw, i) => {
           const rec = asRec(raw) ?? {};
           const idx = finiteInt(rec.index ?? rec.stage_index ?? rec.stageIndex) ?? i + 1;
           if (idx <= 0) return [];
@@ -239,9 +265,44 @@ export function applySkydiveEvent(
             asStr(rec.mode).trim() || "s1",
           );
           st.assertText = asStr(rec.assert_text ?? rec.assert ?? rec.assertText).trim() || null;
+          const explicitSuperseded = finiteInt(rec.superseded_by_replan ?? rec.supersededByReplan);
+          if (rec.superseded === true || rec.isSuperseded === true || explicitSuperseded !== null) {
+            st.isSuperseded = true;
+            st.supersededByReplan = explicitSuperseded ?? Math.max(1, replanRound);
+            st.stageStatus = "skipped";
+          }
           return [st];
         });
-        card.totalStages = card.stages.length;
+        if (hadPriorStages) {
+          const incomingIndices = new Set(nextStages.map((s) => s.index));
+          const supersededPrior = card.stages
+            .filter((s) => !incomingIndices.has(s.index))
+            .map((s) => ({
+              ...s,
+              isSuperseded: true,
+              supersededByReplan:
+                typeof s.supersededByReplan === "number" && s.supersededByReplan > 0
+                  ? s.supersededByReplan
+                  : Math.max(1, replanRound),
+              stageStatus: s.stageStatus ?? "skipped",
+              errorText: null,
+              tStartSec: null,
+              ckptTimeSec: null,
+              tEndSec: null,
+            }));
+          card.stages = [...supersededPrior, ...nextStages].sort((a, b) => a.index - b.index);
+        } else {
+          card.stages = nextStages;
+        }
+        card.totalStages = nextStages.filter((s) => !isStageSuperseded(s)).length;
+        recountStages(card);
+      } else {
+        for (const st of card.stages) {
+          st.errorText = null;
+          st.tStartSec = null;
+          st.ckptTimeSec = null;
+          st.tEndSec = null;
+        }
       }
       card.status = "running";
       card.isTerminal = false;

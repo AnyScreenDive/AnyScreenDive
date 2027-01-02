@@ -376,6 +376,40 @@ export const wrapAgUiEnvelope = (event: AgUiEvent, turnId?: string | null) =>
     ? { type: "agui" as const, event, turnId: nonEmpty(turnId)! }
     : { type: "agui" as const, event };
 
+const INLINE_IMG_DATA_URL_RE = /^data:(image\/[A-Za-z0-9.+-]+);base64,([\s\S]+)$/i;
+
+export type InlineImageUrlResolver = (input: {
+  readonly data: string;
+  readonly mimeType: string;
+  readonly name?: string;
+}) => string | null | undefined;
+
+function resolveMediaUrlForToolImage(
+  rawUrl: string | null,
+  img: Record<string, unknown> | null,
+  toolName: string,
+  resolveImageUrl?: InlineImageUrlResolver,
+): string | null {
+  if (rawUrl && !rawUrl.startsWith("data:")) return rawUrl;
+  if (resolveImageUrl) {
+    const match = rawUrl ? INLINE_IMG_DATA_URL_RE.exec(rawUrl) : null;
+    if (match) {
+      const resolved = resolveImageUrl({ mimeType: match[1]!, data: match[2]!.trim(), name: toolName });
+      if (resolved) return resolved;
+    }
+    const imgData = img ? nonEmpty(img.data) : null;
+    if (imgData) {
+      const resolved = resolveImageUrl({
+        mimeType: nonEmpty(img?.mimeType) || "image/jpeg",
+        data: imgData,
+        name: toolName,
+      });
+      if (resolved) return resolved;
+    }
+  }
+  return rawUrl ?? (img ? `data:${nonEmpty(img.mimeType) || "image/jpeg"};base64,${nonEmpty(img.data)}` : null);
+}
+
 export function synthesizeSurfacesForToolOutcome(
   opts: {
     toolName?: string;
@@ -383,6 +417,7 @@ export function synthesizeSurfacesForToolOutcome(
     result?: unknown;
     existingGalleryItems?: GalleryItem[];
     timestampLabel?: string;
+    resolveImageUrl?: InlineImageUrlResolver;
   } = {},
 ) {
   const surfaces: AgUiSurface[] = [];
@@ -392,11 +427,14 @@ export function synthesizeSurfacesForToolOutcome(
 
   if (opts.toolName === "device_screenshot") {
     const img = Array.isArray(resObj?.content)
-      ? resObj.content.map(asRec).find((b) => b?.type === "image" && nonEmpty(b.data))
+      ? resObj.content.map(asRec).find((b) => b?.type === "image" && nonEmpty(b.data)) ?? null
       : null;
-    const mediaUrl =
-      nonEmpty(details?.mediaUrl) ??
-      (img ? `data:${nonEmpty(img.mimeType) || "image/jpeg"};base64,${nonEmpty(img.data)}` : null);
+    const mediaUrl = resolveMediaUrlForToolImage(
+      nonEmpty(details?.mediaUrl),
+      img,
+      opts.toolName,
+      opts.resolveImageUrl,
+    );
     if (opts.ok && mediaUrl) {
       const ts =
         opts.timestampLabel ??
@@ -423,11 +461,22 @@ export function synthesizeSurfacesForToolOutcome(
           items: nextGalleryItems,
         },
         "",
-        { allowRasterDataUrl: true },
+        { allowRasterDataUrl: nextGalleryItems.some((item) => item.imageUrl.startsWith("data:")) },
       );
       if (built.ok) surfaces.push(built.surface);
     }
     return { mediaUrl, surfaces, nextGalleryItems };
+  }
+
+  if (opts.resolveImageUrl) {
+    const img = Array.isArray(resObj?.content)
+      ? resObj.content.map(asRec).find((b) => b?.type === "image" && nonEmpty(b.data)) ?? null
+      : null;
+    const rawUrl = nonEmpty(details?.mediaUrl);
+    if (img || (rawUrl && INLINE_IMG_DATA_URL_RE.test(rawUrl))) {
+      const mediaUrl = resolveMediaUrlForToolImage(rawUrl, img, opts.toolName || "tool", opts.resolveImageUrl);
+      if (mediaUrl && !mediaUrl.startsWith("data:")) return { mediaUrl, surfaces, nextGalleryItems };
+    }
   }
 
   if (opts.toolName === "device_diagnose" && opts.ok && details) {

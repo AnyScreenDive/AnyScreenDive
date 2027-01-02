@@ -11,7 +11,9 @@ import {
   deriveFailureKind, deriveVerificationState, extractVisualCueFromTickEvent, mergeCrossStageLedgerEntries,
   reduceSkydiveEvent, resolveRunStatus,
 } from "../src/skydive/live-reducer.ts";
+import { listRunHistory } from "../src/skydive/report-history.ts";
 import { loadRunCardFromDirectory, mergeCanonicalRunCardInto } from "../src/skydive/run-card-loader.ts";
+import { hasValidMp4MoovBox } from "../src/skydive/runner-process.ts";
 import { buildSkydiveCliArgs, runSkydiveCase } from "../src/skydive/runner.ts";
 
 const makeCard = (runId: string, title = runId) => createInitialRunCard({ runId, title, runDirectoryPath: `/tmp/${runId}` });
@@ -224,4 +226,75 @@ test("runSkydiveCase honors canonical run-card status, fidelity fields, and fall
     'writeFileSync(path.join(dir, "summary.json"), JSON.stringify({ run_id: runId, outcome: "inconclusive", total_wall_sec: 12.5, attempted_write_tools: ["tap"], total_stages: 2, stages: [{ stage_index: 1, goal: "S1", status: "error", audit: null, tick_frames: ["frames/tick_001.jpg"] }, { stage_index: 2, goal: "S2", status: "fail", audit: { verdict: "inconclusive", ok: false, frame_paths: [] }, checkpoints: [{ label: "settled", frame_path: "frames/ckpt_S02_settled.jpg" }] }] }));',
   ]);
   assert.deepEqual([b1Res.totalWallSec, b1Res.attemptedWriteTools, b1Res.card.stages[0]?.framePaths, b1Res.card.stages[1]?.framePaths], [12.5, ["tap"], ["frames/tick_001.jpg"], ["frames/ckpt_S02_settled.jpg"]]);
+});
+
+test("replan clears stale errors/durations, hasValidMp4MoovBox checks ftyp+moov, and listRunHistory stays accurate", async () => {
+  // Replan cleanliness
+  let card = reduceSkydiveEvent(makeCard("r-rp"), { event_type: "run_plan", stages: [{ index: 1, action: "Old A" }, { index: 2, action: "Old B" }] });
+  card.errorText = "stale error";
+  card.stages[0]!.errorText = "s1 boom";
+  card.stages[0]!.tEndSec = 9.5;
+  card.stages[1]!.tStartSec = 9.5;
+  card = reduceSkydiveEvent(card, { event_type: "run_plan", replan_index: 2, stages: [{ index: 1, action: "New A" }, { index: 3, action: "New C" }] });
+  assert.deepEqual([card.errorText, card.totalStages, card.stages.find((s) => s.index === 1)?.errorText, card.stages.find((s) => s.index === 1)?.tEndSec], [null, 2, null, null]);
+  const oldS2 = card.stages.find((s) => s.index === 2);
+  assert.deepEqual([oldS2?.isSuperseded, oldS2?.supersededByReplan, oldS2?.errorText, oldS2?.tStartSec], [true, 2, null, null]);
+
+  // Real MP4 box validation (including 64-bit largesize mdat)
+  const makeBox = (type: string, payloadLen: number, large = false): Buffer => {
+    if (!large) {
+      const b = Buffer.alloc(8 + payloadLen);
+      b.writeUInt32BE(b.length, 0);
+      b.write(type, 4, "ascii");
+      return b;
+    }
+    const b = Buffer.alloc(16 + payloadLen);
+    b.writeUInt32BE(1, 0);
+    b.write(type, 4, "ascii");
+    b.writeBigUInt64BE(BigInt(b.length), 8);
+    return b;
+  };
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "asd-mp4-hist-"));
+  try {
+    const fValid = path.join(tmpDir, "valid.mp4");
+    const fLarge = path.join(tmpDir, "large.mp4");
+    const fNoMoov = path.join(tmpDir, "nomoov.mp4");
+    const fEmptyMoov = path.join(tmpDir, "empty-moov.mp4");
+    const fGarbage = path.join(tmpDir, "garbage.mp4");
+    await writeFile(fValid, Buffer.concat([makeBox("ftyp", 16), makeBox("mdat", 32), makeBox("moov", 24)]));
+    await writeFile(fLarge, Buffer.concat([makeBox("ftyp", 16), makeBox("mdat", 32, true), makeBox("moov", 24)]));
+    await writeFile(fNoMoov, Buffer.concat([makeBox("ftyp", 16), makeBox("mdat", 32)]));
+    await writeFile(fEmptyMoov, Buffer.concat([makeBox("ftyp", 16), makeBox("moov", 0)]));
+    await writeFile(fGarbage, Buffer.alloc(2048, 1));
+    assert.deepEqual(
+      await Promise.all([fValid, fLarge, fNoMoov, fEmptyMoov, fGarbage].map(hasValidMp4MoovBox)),
+      [true, true, false, false, false],
+    );
+
+    // Report history accuracy
+    const runsDir = path.join(tmpDir, "runs");
+    const rPass = path.join(runsDir, "run-action-pass");
+    const rInt = path.join(runsDir, "run-interrupted");
+    await mkdir(rPass, { recursive: true });
+    await mkdir(rInt, { recursive: true });
+    await writeFile(path.join(rPass, "goal.txt"), "Complete full checkout flow\n", "utf8");
+    await writeFile(path.join(rPass, "summary.json"), JSON.stringify({
+      outcome: "pass", wall_ms: 10_000, total_wall_sec: 14.5, serial: "127.0.0.1:5561",
+      meta: { setup_sec: 4.5 },
+      stages: [1, 2, 3, 4].map((i) => ({ stage_index: i, goal: `Partial stage ${i}`, status: "pass" })),
+    }));
+    await writeFile(path.join(rInt, "summary.json"), JSON.stringify({
+      outcome: "fail", wall_ms: 5_000, total_wall_ms: 7_200, serial: "localhost:5555",
+      meta: { status: "interrupted" },
+      stages: [{ stage_index: 1, status: "fail" }],
+    }));
+    const list = await listRunHistory(runsDir, 10);
+    const passEntry = list.find((e) => e.runId === "run-action-pass")!;
+    const intEntry = list.find((e) => e.runId === "run-interrupted")!;
+    assert.deepEqual([passEntry.title, passEntry.stagesPassed, passEntry.totalStages, passEntry.verifiedStages, passEntry.executedUnverifiedStages], ["Complete full checkout flow", 4, 4, 0, 4]);
+    assert.deepEqual([passEntry.durationMs, passEntry.totalWallMs, passEntry.setupWallMs, passEntry.execWallMs, passEntry.pluginId, passEntry.deviceId], [14_500, 14_500, 4_500, 10_000, null, "127.0.0.1:5561"]);
+    assert.deepEqual([intEntry.status, intEntry.outcome, intEntry.stagesPassed, intEntry.durationMs, intEntry.pluginId, intEntry.deviceId], ["interrupted", "fail", 0, 7_200, null, "localhost:5555"]);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

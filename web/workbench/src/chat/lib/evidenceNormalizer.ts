@@ -2,6 +2,7 @@ import {
   mapArr, num, omitNull, reuseByKey, reuseEqualSubtree, str, val,
 } from "./structuralShare.ts";
 import { normalizeRunCardAssetUrls } from "./runCardAssets.ts";
+import { collapseAppTransitions } from "./toolSummaryFormatters.ts";
 import type {
   SwiftCrossStageLedgerEntry, SwiftRoiCropItem, SwiftRunCard, SwiftStageItem,
 } from "../types.ts";
@@ -84,9 +85,11 @@ export function normalizeRunCard(
     roi_crops?: unknown;
     cross_stage_ledger?: unknown;
     is_terminal?: unknown;
+    app_transitions?: unknown;
   };
   const rawCrops = o.roiCrops ?? o.roi_crops;
   const rawLedger = o.crossStageLedger ?? o.cross_stage_ledger;
+  const appTransitions = collapseAppTransitions(o.appTransitions ?? o.app_transitions);
   const hasStageCrops = Array.isArray(o.stages) && o.stages.some((s) =>
     Boolean((s as StageWithSnake)?.roiCrops ?? (s as StageWithSnake)?.roi_crops),
   );
@@ -107,10 +110,20 @@ export function normalizeRunCard(
         return { ...rest, ...omitNull({ roiCrops: normalizeRoiCrops(rc) }) } as SwiftStageItem;
       }), prev?.stages, (s) => String(s.index))
     : o.stages;
-  const { roi_crops: _a, cross_stage_ledger: _b, roiCrops: _c, crossStageLedger: _d, is_terminal: _e, ...rest } = o;
+  const {
+    roi_crops: _a,
+    cross_stage_ledger: _b,
+    roiCrops: _c,
+    crossStageLedger: _d,
+    is_terminal: _e,
+    app_transitions: _f,
+    appTransitions: _g,
+    ...rest
+  } = o;
   const extra = omitNull({
     roiCrops: normalizeRoiCrops(rawCrops, prev?.roiCrops),
     crossStageLedger: normalizeCrossStageLedger(rawLedger, prev?.crossStageLedger),
+    ...(appTransitions ? { appTransitions } : {}),
     ...(statusLabel ? { statusLabel } : {}),
   });
   const base = { ...rest, isTerminal, stages, ...extra } as SwiftRunCard;

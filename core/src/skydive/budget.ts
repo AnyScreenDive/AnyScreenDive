@@ -6,6 +6,14 @@ export const SKYDIVE_MIN_MAX_WALL_SEC = 5;
 export const MIN_VIABLE_SKYDIVE_WALL_SEC = 20;
 export const PI_SUMMARY_MIN_RESERVE_SEC = 30;
 export const PI_SUMMARY_MAX_RESERVE_SEC = 45;
+export const PI_HARD_WRAPUP_MIN_RESERVE_SEC = 15;
+export const PI_HARD_WRAPUP_MAX_RESERVE_SEC = 22;
+
+export interface PiSummaryWrapUpState {
+  readonly active: boolean;
+  readonly remainingSec: number;
+  readonly reserveSec: number;
+}
 
 /**
  * Reserves headroom for Pi's final summary turn inside a bounded task deadline.
@@ -18,6 +26,41 @@ export function computePiSummaryReserveSec(totalSec: number): number {
     return Math.round(PI_SUMMARY_MIN_RESERVE_SEC + ((totalSec - 120) / 60) * (PI_SUMMARY_MAX_RESERVE_SEC - PI_SUMMARY_MIN_RESERVE_SEC));
   }
   return Math.round(SKYDIVE_TASK_SAFETY_MARGIN_SEC + ((totalSec - 60) / 60) * (PI_SUMMARY_MIN_RESERVE_SEC - SKYDIVE_TASK_SAFETY_MARGIN_SEC));
+}
+
+/**
+ * Evaluates whether Pi's tool loop has entered its hard wrap-up reserve window `[15, 22]s`.
+ * Always keeps `reserveSec < taskTimeoutSec * 0.4` so tiny test timeouts never block immediately.
+ */
+export function shouldEnterPiSummaryWrapUp(
+  deadlineMs: number | null | undefined,
+  taskTimeoutSec: number | null | undefined,
+  nowMs: number = Date.now(),
+): PiSummaryWrapUpState {
+  const remainingSec = computeTaskRemainingSec(deadlineMs, nowMs);
+  if (remainingSec === null) {
+    return { active: false, remainingSec: Number.POSITIVE_INFINITY, reserveSec: 0 };
+  }
+  const timeoutSec =
+    typeof taskTimeoutSec === "number" && Number.isFinite(taskTimeoutSec) && taskTimeoutSec > 0
+      ? taskTimeoutSec
+      : null;
+  const rawReserve =
+    timeoutSec === null
+      ? PI_HARD_WRAPUP_MIN_RESERVE_SEC
+      : Math.max(
+          PI_HARD_WRAPUP_MIN_RESERVE_SEC,
+          Math.min(PI_HARD_WRAPUP_MAX_RESERVE_SEC, Math.round(timeoutSec * 0.1)),
+        );
+  const reserveSec =
+    timeoutSec !== null && rawReserve >= timeoutSec * 0.4
+      ? Math.max(0, Math.round(timeoutSec * 0.35 * 100) / 100)
+      : rawReserve;
+  return {
+    active: remainingSec <= reserveSec,
+    remainingSec,
+    reserveSec,
+  };
 }
 
 export function computeTaskRemainingSec(

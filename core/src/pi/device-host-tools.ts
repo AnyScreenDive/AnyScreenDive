@@ -171,7 +171,11 @@ export function createDeviceHostTools(ctx: HostToolsContext, extension?: CorePiE
         const image = crop ? await cropImageInWorker({ inputBytes: Buffer.from(shot.dataBase64, "base64"), crop }) : null;
         if (image?.ok === false) return reply({ ok: false, error: image.error });
         const { width, height, mimeType } = image ?? shot;
+        const bytes = image ? image.data : Buffer.from(shot.dataBase64, "base64");
         const data = image ? Buffer.from(image.data).toString("base64") : shot.dataBase64;
+        const mediaUrl = ctx.persistImage
+          ? await ctx.persistImage(bytes, mimeType, "screenshot").catch(() => null)
+          : null;
         return {
           content: [{ type: "text", text: `Captured ${width}x${height} ${mimeType}` }, { type: "image", mimeType, data }],
           details: {
@@ -180,6 +184,7 @@ export function createDeviceHostTools(ctx: HostToolsContext, extension?: CorePiE
             height,
             mimeType,
             generation: shot.generation,
+            ...(mediaUrl ? { mediaUrl } : {}),
             ...(image ? { appliedCrop: image.appliedCrop } : {}),
           },
         };

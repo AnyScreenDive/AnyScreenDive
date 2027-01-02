@@ -1,7 +1,13 @@
-import { Activity, Camera, Check, ChevronRight, Copy, FileText, LayoutGrid, Smartphone, Terminal, User, X, Zap } from "lucide-react";
+import { Activity, Camera, Check, ChevronRight, Clock, Copy, FileText, LayoutGrid, Smartphone, Terminal, User, X, Zap } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import { describeMergedSubRun, isExploratoryTool } from "../lib/processSummary";
+import {
+  extractToolImageUrl,
+  formatHumanOspTool,
+  isAskUserConfirmationPause,
+  stripHostFilesystemPaths,
+} from "../lib/toolSummaryFormatters";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import type { SwiftToolCallItem, ToolCallCategory } from "../types";
@@ -190,7 +196,10 @@ export const ToolCallCard = memo(function ToolCallCard({
   const { pick } = useChatLang();
   const transport = useHostTransport();
   const isMerged = useMemo(() => Boolean(isMergedSubRun || describeMergedSubRun(item)), [isMergedSubRun, item]);
-  const isUnmergedErr = item.status === "error" && !isMerged;
+  const isAskUser = (item.toolName || "").trim().toLowerCase() === "ask_user";
+  const isAskPause = isAskUserConfirmationPause(item);
+  const isAskConfirmed = isAskUser && !isAskPause;
+  const isUnmergedErr = item.status === "error" && !isMerged && !isAskUser;
   const shouldAutoExpand = isUnmergedErr && !isExploratoryTool(item.toolName);
   const [expanded, setExpanded] = useState(shouldAutoExpand);
   const [copiedTarget, setCopiedTarget] = useState<"args" | "output" | null>(null);
@@ -246,6 +255,15 @@ export const ToolCallCard = memo(function ToolCallCard({
     };
   }, [expanded, formattedOutput, output, updateOutputFade]);
 
+  const humanOsp = useMemo(
+    () => (isAskUser ? null : formatHumanOspTool(item.toolName, item.argsSummary, item.argsJson)),
+    [isAskUser, item.toolName, item.argsSummary, item.argsJson],
+  );
+  const resolvedMedia = useMemo(() => {
+    const extracted = extractToolImageUrl(item);
+    return extracted ? transport.resolveMediaUrl(extracted) : null;
+  }, [item, transport]);
+
   if (item.runCard) {
     return (
       <RunCard
@@ -256,13 +274,29 @@ export const ToolCallCard = memo(function ToolCallCard({
   }
 
   const category = inferToolCategory(item.toolName ?? "", item.category);
-  const label = item.toolName === "ask_user"
-    ? (item.status === "running" ? pick("Awaiting user input", "等待用户确认") : item.status === "done" ? pick("User confirmed", "已确认需求") : pick("User input failed", "用户确认失败"))
-    : toolLabel(item.toolName, deviceKind);
+  const label = isAskPause
+    ? pick("Waiting for confirmation", "等待用户确认")
+    : isAskConfirmed
+      ? pick("Confirmed", "已确认")
+      : humanOsp
+        ? humanOsp.label
+        : toolLabel(item.toolName, deviceKind);
   const elapsed = formatDurationMs(item.elapsedMs);
-  const args = localizeToolArgsSummary(item.toolName, item.argsSummary, deviceKind, item.argsJson);
-  const mediaUrl = item.mediaUrl?.trim() ? transport.resolveMediaUrl(item.mediaUrl.trim()) : null;
-  const liveTail = item.status === "running" ? extractLiveTailLines(item.liveTailLines, item.progressText, item.outputPreview, 3) : [];
+  const rawLocalizedArgs = localizeToolArgsSummary(item.toolName, item.argsSummary, deviceKind, item.argsJson);
+  const args = humanOsp
+    ? humanOsp.summary
+    : stripHostFilesystemPaths(rawLocalizedArgs);
+  const mediaUrl = resolvedMedia;
+  const cardStateClass = isMerged
+    ? "merged"
+    : isAskPause
+      ? "awaiting"
+      : isAskConfirmed
+        ? "confirmed"
+        : item.status;
+  const liveTail = item.status === "running" && !isAskPause
+    ? extractLiveTailLines(item.liveTailLines, item.progressText, item.outputPreview, 3)
+    : [];
   const copy = (t: "args" | "output", v: string) => {
     void transport.shell.copyText(v);
     setCopiedTarget(t);
@@ -270,9 +304,17 @@ export const ToolCallCard = memo(function ToolCallCard({
   };
 
   return (
-    <div className={`tool-call-card is-${isMerged ? "merged" : item.status}`}>
+    <div className={`tool-call-card is-${cardStateClass}`}>
       <button type="button" className="tool-call-header" aria-expanded={expanded} onClick={() => setExpanded((p) => !p)}>
-        {item.status === "running" ? (
+        {isAskPause ? (
+          <span className="w-[14px] h-[14px] rounded-full inline-flex items-center justify-center shrink-0 bg-(--amber-pill-bg) text-(--amber-fg)" aria-label={pick("Waiting for confirmation", "等待用户确认")}>
+            <Clock size={10} strokeWidth={2.2} />
+          </span>
+        ) : isAskConfirmed ? (
+          <span className="w-[14px] h-[14px] rounded-full inline-flex items-center justify-center shrink-0 bg-chat-accent-soft text-chat-accent-text" aria-label={pick("Confirmed", "已确认")}>
+            <Check size={10} strokeWidth={2.2} />
+          </span>
+        ) : item.status === "running" ? (
           <span className="w-[14px] h-[14px] inline-flex items-center justify-center shrink-0" aria-label={pick("Running", "执行中")}>
             <span className="mini-spinner mini-spinner-sm" aria-hidden="true" />
           </span>

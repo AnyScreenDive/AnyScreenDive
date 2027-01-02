@@ -12,24 +12,17 @@ import {
 import { formatElapsedSec, useLiveElapsedSec } from "../lib/timeFormat";
 import { cx } from "../lib/ui";
 import {
-  isInconclusiveVerdict,
-  isStageFailureStatus,
+  isStagePendingAudit,
   isStageSuperseded,
+  resolveActiveStageIndex,
   resolveStageVerdict,
   type SwiftActiveRetry,
   type SwiftActiveSegment,
   type SwiftStageItem,
-  type SwiftTickItem,
 } from "../types";
 import { RichEditorialText } from "./RichEditorialText";
 
-export const isStagePendingAudit = (st: SwiftStageItem, cardIsTerminal = false): boolean =>
-  !cardIsTerminal && !isStageSuperseded(st) && st.execDone &&
-  (st.verificationState == null || st.verificationState === "executed_unverified") &&
-  !isInconclusiveVerdict(st.auditVerdict) && !isInconclusiveVerdict(st.stageStatus) &&
-  !isStageFailureStatus(st.stageStatus) && !isStageFailureStatus(st.auditVerdict) &&
-  st.auditPassed == null && !st.auditTier?.trim() &&
-  (Boolean(st.assertText?.trim()) || Boolean(st.keyPoints?.length));
+export { isStagePendingAudit, resolveActiveStageIndex };
 
 export function StageRow({
   stage, isActive = false, isLiveCard = false, rowRef,
@@ -149,21 +142,6 @@ export function StageRow({
       ) : null}
     </div>
   );
-}
-
-export function resolveActiveStageIndex(stages: SwiftStageItem[], lastTick?: SwiftTickItem): number {
-  const active = stages.filter((s) => !isStageSuperseded(s));
-  const pool = active.length ? active : stages;
-  const firstInc = pool.find((s) => !s.execDone && s.auditPassed == null && !isStageFailureStatus(s.stageStatus));
-  if (!firstInc) {
-    const pa = pool.find((s) => isStagePendingAudit(s, false));
-    if (pa) return pa.index;
-  }
-  if (lastTick) {
-    const ts = pool.find((s) => s.index === lastTick.stage && !isStageFailureStatus(s.stageStatus));
-    if (ts && (!(ts.execDone || ts.auditPassed != null) || !firstInc)) return ts.index;
-  }
-  return firstInc?.index ?? pool[pool.length - 1]?.index ?? 0;
 }
 
 export function RunningStageList({ stages, activeStageIndex }: { stages: SwiftStageItem[]; activeStageIndex: number }) {

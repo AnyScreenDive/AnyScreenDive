@@ -760,6 +760,31 @@ export interface OspResolveLiveViewOptions extends OspCallOptions {
   readonly ensureStarted?: boolean;
 }
 
+export interface ScreenshotOptions extends OspCallOptions {
+  /** Optional target maximum edge in pixels (clamped 64..4096) for direct driver downscaling. */
+  readonly maxEdge?: number;
+  /** Optional target JPEG quality (clamped 10..100) for direct driver encoding. */
+  readonly quality?: number;
+}
+
+export function normalizeScreenshotOptions(raw?: {
+  readonly maxEdge?: unknown;
+  readonly quality?: unknown;
+}): { readonly maxEdge?: number; readonly quality?: number } {
+  if (!raw) return {};
+  const parseBoundedInt = (val: unknown, min: number, max: number): number | undefined => {
+    const n = typeof val === "number" ? val : typeof val === "string" && val.trim() ? Number(val) : Number.NaN;
+    if (!Number.isFinite(n) || n <= 0) return undefined;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+  const maxEdge = parseBoundedInt(raw.maxEdge, 64, 4096);
+  const quality = parseBoundedInt(raw.quality, 10, 100);
+  return {
+    ...(maxEdge !== undefined ? { maxEdge } : {}),
+    ...(quality !== undefined ? { quality } : {}),
+  };
+}
+
 export interface OspStreamSink {
   sendBinary(frame: Uint8Array): void;
   sendJson(message: Record<string, unknown>): void;
@@ -856,7 +881,7 @@ export interface OspDevicePlugin {
     options?: OspCallOptions,
   ): Promise<DeviceLeaseResponse>;
   releaseLease(deviceId: DeviceId, options?: OspCallOptions): Promise<void>;
-  screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse>;
+  screenshot(deviceId: DeviceId, options?: ScreenshotOptions): Promise<DeviceScreenshotResponse>;
   createDevice?(config: Record<string, unknown>, options?: OspCallOptions): Promise<DeviceDTO>;
   deleteDevice?(deviceId: DeviceId, options?: OspCallOptions): Promise<void>;
   listProfiles?(options?: OspCallOptions): Promise<OspListProfilesResponse>;

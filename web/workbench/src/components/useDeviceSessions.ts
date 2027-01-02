@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { readInitialSessionIdFromHash, updateHashSessionId } from "./DeviceDetailPaneLayout.tsx";
 import type { SessionDrawerItem } from "./SessionDrawerPopover.tsx";
+import { pickInitialDeviceSessionId } from "./sessionHelpers.ts";
+
+export { pickInitialDeviceSessionId };
 
 export interface UseDeviceSessionsOptions {
   readonly pluginId: string;
@@ -24,6 +27,16 @@ export function useDeviceSessions({
   const skillSeqRef = useRef(0);
   const userRequestedNewSessionRef = useRef(false);
   const initialSessionCheckedRef = useRef(false);
+  const prevTargetKeyRef = useRef(`${pluginId}\0${deviceId}`);
+
+  useEffect(() => {
+    const nextKey = `${pluginId}\0${deviceId}`;
+    if (prevTargetKeyRef.current === nextKey) return;
+    prevTargetKeyRef.current = nextKey;
+    initialSessionCheckedRef.current = false;
+    userRequestedNewSessionRef.current = false;
+    setActiveSessionId(initialSessionId?.trim() || readInitialSessionIdFromHash());
+  }, [pluginId, deviceId, initialSessionId]);
 
   const pendingSkillInsert = useWorkbenchStore((s) => s.pendingSkillInsert);
   const clearPendingSkillInsert = useWorkbenchStore((s) => s.clearPendingSkillInsert);
@@ -46,12 +59,12 @@ export function useDeviceSessions({
       if (!initialSessionCheckedRef.current) {
         initialSessionCheckedRef.current = true;
         if (!initialSessionId && !readInitialSessionIdFromHash() && !userRequestedNewSessionRef.current && list.length > 0) {
-          const firstId = list[0]?.sessionId;
-          if (firstId) {
+          const pickedId = pickInitialDeviceSessionId(list);
+          if (pickedId) {
             setActiveSessionId((prev) => {
               if (prev !== null || userRequestedNewSessionRef.current) return prev;
-              updateHashSessionId(pluginId, deviceId, firstId);
-              return firstId;
+              updateHashSessionId(pluginId, deviceId, pickedId);
+              return pickedId;
             });
           }
         }

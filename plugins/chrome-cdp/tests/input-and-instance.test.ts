@@ -27,6 +27,7 @@ import {
 import {
   clampViewportSize,
   computeScreenshotSize,
+  computeScreenshotTargetSize,
   computeScreencastSize,
   computeStreamFrameSize,
   mapBinaryKeycodeToEvent,
@@ -53,7 +54,7 @@ import { MAX_UPLOAD_FILE_BYTES, resolveSandboxedUploadFiles } from "../src/cdp-u
 import { WebNetworkState } from "../src/web-network.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS, executeChromeTool } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
-import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, listSystemProcesses, parseLinuxProcStat, parseSingletonLockTarget, readProcessRowByPid, shouldDisableChromeSandbox } from "../src/process-safety.ts";
+import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, listSystemProcesses, mergeChromeDisableFeatures, parseLinuxProcStat, parseSingletonLockTarget, readProcessRowByPid, shouldDisableChromeSandbox } from "../src/process-safety.ts";
 
 describe("input mapping", () => {
   it("maps pointer, hover, scroll, text, modifiers, system_key, and clipboard to CDP commands", () => {
@@ -199,6 +200,21 @@ describe("browser config and process safety helpers", () => {
     const linuxDefault = launchArgs();
     assert.equal(linuxDefault.includes("--remote-allow-origins=*"), false);
     assert.ok(linuxDefault.includes("--remote-debugging-address=127.0.0.1"));
+    assert.ok(linuxDefault.includes("--overscroll-history-navigation=0"));
+    const disableFlags = linuxDefault.filter((a) => a.startsWith("--disable-features="));
+    assert.equal(disableFlags.length, 1);
+    assert.ok(disableFlags[0]!.slice("--disable-features=".length).split(",").includes("OverscrollHistoryNavigation"));
+    assert.equal(linuxDefault.at(-1), "about:blank");
+    assert.deepEqual(
+      mergeChromeDisableFeatures(["--a", "--disable-features=Foo,Bar", "--disable-features=Bar,Baz"], ["OverscrollHistoryNavigation", "Foo"]),
+      ["--a", "--disable-features=Foo,Bar,Baz,OverscrollHistoryNavigation"],
+    );
+    assert.deepEqual(computeScreenshotTargetSize(2560, 1440, 1280), { width: 1280, height: 720 });
+    assert.deepEqual(computeScreenshotTargetSize(2560, 1440, 4096), { width: 2560, height: 1440 });
+    assert.deepEqual(computeScreenshotTargetSize(2560, 1440), { width: 2560, height: 1440 });
+    const cachedQ85: CachedJpegFrame = { buf: new Uint8Array([1]), atMs: 100, width: 1280, height: 720, generation: 1, url: "http://a", quality: 85 };
+    assert.equal(isCachedJpegFrameValid(cachedQ85, { generation: 1, url: "http://a", frameWidth: 1280, frameHeight: 720, quality: 85 }), true);
+    assert.equal(isCachedJpegFrameValid(cachedQ85, { generation: 1, url: "http://a", frameWidth: 1280, frameHeight: 720, quality: 60 }), false);
     assert.equal(linuxDefault.includes("--no-sandbox"), shouldDisableChromeSandbox("linux", {}).disable);
     const linuxForcedSandbox = launchArgs({ ANYSCREENDIVE_CHROME_FORCE_SANDBOX: "1" });
     assert.equal(linuxForcedSandbox.includes("--no-sandbox"), false);

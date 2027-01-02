@@ -1,6 +1,6 @@
 import {
   actionAnnotationLabel, actionTitle, assertionEvidence, assertionPoint, filmLabel,
-  metaFatalError, metaTitle, stageStatusLabel, stageSummary, stageTitle, videoErrorMessage, videoSourceLabel,
+  metaFatalError, resolveRunTitle, stageStatusLabel, stageSummary, stageTitle, videoErrorMessage, videoSourceLabel,
 } from "./i18n.ts";
 import {
   $, ALL_ACTIONS, ASPECT, L, M, REPORT, STAGES, VIDEO_SOURCES, type Rec, actionById,
@@ -171,7 +171,7 @@ export function renderContextBar(): void {
     : M.has_video
       ? L("Play or scrub the timeline to sync action overlays and assertions", "播放或拖动下方章节进度条，实时联动落点标注与断言")
       : L("No recording attached; inspect keyframes or action overlays instead", "本次运行未附带录屏文件，请使用断言帧或落点标注查看");
-  setBar(errMsg ? "is-fail" : "", errMsg ? "!" : "▶", "liveHudStageTag", st ? L(`Stage ${st.index}`, `阶段 ${st.index}`) : L("Replay", "回放"), `<span class="b trunc" id="liveHudTitle">${esc(st ? stageTitle(st) : metaTitle(M))}</span><span class="muted xs">·</span><span class="muted trunc f1" id="liveHudDetail">${esc(hint)}</span>`, `${vidSeg}${btn(`top-btn press ${state.liveHud ? "is-active" : ""}`, L("⊕ Live overlay", "⊕ 实时标注"), 'id="liveHudBtn"')}`);
+  setBar(errMsg ? "is-fail" : "", errMsg ? "!" : "▶", "liveHudStageTag", st ? L(`Stage ${st.index}`, `阶段 ${st.index}`) : L("Replay", "回放"), `<span class="b trunc" id="liveHudTitle">${esc(st ? stageTitle(st) : resolveRunTitle())}</span><span class="muted xs">·</span><span class="muted trunc f1" id="liveHudDetail">${esc(hint)}</span>`, `${vidSeg}${btn(`top-btn press ${state.liveHud ? "is-active" : ""}`, L("⊕ Live overlay", "⊕ 实时标注"), 'id="liveHudBtn"')}`);
   onAll(bar, "[data-vid-src]", (b) => pickVideoSource(b.dataset.vidSrc, false));
   on("liveHudBtn", () => {
     state.liveHud = !state.liveHud;

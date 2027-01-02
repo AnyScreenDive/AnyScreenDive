@@ -1,10 +1,12 @@
 import {
   encodeFramePacket,
   encodeSessionPacket,
+  normalizeScreenshotOptions,
   OspPluginError,
   type DeviceInputEvent,
   type DeviceInputResponse,
   type DeviceScreenshotResponse,
+  type ScreenshotOptions,
 } from "@anyscreendive/protocol";
 import CDP, { type Client as CdpClient } from "chrome-remote-interface";
 import PQueue from "p-queue";
@@ -52,6 +54,7 @@ import { type LocatedElement, type PageTextResult } from "./dom-helpers.ts";
 import {
   clampViewportSize,
   computeScreenshotSize,
+  computeScreenshotTargetSize,
   computeStreamFrameSize,
   type FrameDimensions,
   type LocateCoordSpace,
@@ -646,20 +649,25 @@ export class ChromeCdpSession {
     return isCachedJpegFrameValid(f, { generation: this.generation, url: this.currentUrl, frameWidth: this.streamWidth, frameHeight: this.streamHeight });
   }
 
-  async captureScreenshot(signal?: AbortSignal): Promise<DeviceScreenshotResponse> {
+  async captureScreenshot(
+    signal?: AbortSignal,
+    options?: Pick<ScreenshotOptions, "maxEdge" | "quality">,
+  ): Promise<DeviceScreenshotResponse> {
     await this.ensureStarted();
     const attached = this.getAttached();
     if (!attached) throw new OspPluginError({ status: 503, errorCode: "DEVICE_NOT_READY", message: "Chrome CDP client not connected" });
+    const norm = normalizeScreenshotOptions(options);
     const snapGen = this.generation, snapUrl = this.currentUrl;
     const snapVw = this.viewportWidth, snapVh = this.viewportHeight;
-    const snapSw = this.screenshotWidth, snapSh = this.screenshotHeight;
+    const target = computeScreenshotTargetSize(this.screenshotWidth, this.screenshotHeight, norm.maxEdge);
+    const quality = norm.quality ?? this.quality;
     return captureSessionJpegScreenshot({
       deviceId: this.record.id, client: attached.client, viewportWidth: snapVw, viewportHeight: snapVh,
-      frameWidth: snapSw, frameHeight: snapSh, deviceScaleFactor: this.deviceScaleFactor, quality: this.quality,
+      frameWidth: target.width, frameHeight: target.height, deviceScaleFactor: this.deviceScaleFactor, quality,
       generation: snapGen, activeTargetId: attached.targetId, currentUrl: snapUrl,
       cachedFrame: this.cachedScreenshotFrame, getCachedFrame: () => this.cachedScreenshotFrame,
       isCurrentSessionState: () => this.isCurrentClient(attached.client) && this.generation === snapGen && this.currentUrl === snapUrl &&
-        this.viewportWidth === snapVw && this.viewportHeight === snapVh && this.screenshotWidth === snapSw && this.screenshotHeight === snapSh,
+        this.viewportWidth === snapVw && this.viewportHeight === snapVh,
       setCachedFrame: (frame) => { this.cachedScreenshotFrame = frame; },
       warn: (msg) => this.logger.warn(msg),
       signal,

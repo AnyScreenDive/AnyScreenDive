@@ -85,11 +85,19 @@ export function VisualCueOverlay({ cues }: { readonly cues: readonly ViewportVis
   );
 }
 
+import {
+  createAdaptiveScreenshotPump,
+  isH264OnlyCodecs,
+  isImmediatePumpFallbackReason,
+  shouldStartScreenshotPump,
+} from "./screenshotPump.ts";
+
 export interface UseMediaWorkerCanvasOptions {
   readonly pluginId: string;
   readonly deviceId: string;
   readonly workerUrl: string;
   readonly initialTier: MediaDecoderTier;
+  readonly codecs?: readonly string[];
   readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
   readonly onTelemetry?: (telemetry: MediaTelemetry) => void;
   readonly onDispose?: () => void;
@@ -117,6 +125,7 @@ export function useMediaWorkerCanvas({
   deviceId,
   workerUrl,
   initialTier,
+  codecs,
   onGeneration,
   onTelemetry,
   onDispose,
@@ -139,12 +148,13 @@ export function useMediaWorkerCanvas({
   const cueSeqRef = useRef(0);
   const hasRenderedFrameRef = useRef(false);
   const telemetryConnectedRef = useRef(false);
+  const pumpBlobGetterRef = useRef<(() => Blob | null) | null>(null);
   telemetryConnectedRef.current = telemetry.connected;
-  const callbacks = useRef({ onGeneration, onTelemetry, onDispose, initialTier });
+  const callbacks = useRef({ onGeneration, onTelemetry, onDispose, initialTier, codecs });
 
   useEffect(() => {
-    callbacks.current = { onGeneration, onTelemetry, onDispose, initialTier };
-  }, [onGeneration, onTelemetry, onDispose, initialTier]);
+    callbacks.current = { onGeneration, onTelemetry, onDispose, initialTier, codecs };
+  }, [onGeneration, onTelemetry, onDispose, initialTier, codecs]);
 
   const sendWorker = useCallback((msg: MainToWorkerMessage, transfer?: Transferable[]) => {
     workerRef.current?.postMessage(msg, transfer ?? []);
@@ -175,7 +185,7 @@ export function useMediaWorkerCanvas({
 
   const captureScreenshot = useCallback(async (): Promise<Blob | null> => {
     const requestId = `shot-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    return new Promise<Blob | null>((resolve) => {
+    const blob = await new Promise<Blob | null>((resolve) => {
       screenshotResolversRef.current.set(requestId, (b) => resolve(b));
       sendWorker({ type: "screenshot", requestId });
       window.setTimeout(() => {
@@ -185,6 +195,7 @@ export function useMediaWorkerCanvas({
         }
       }, 4500);
     });
+    return blob ?? pumpBlobGetterRef.current?.() ?? null;
   }, [sendWorker]);
 
   useEffect(() => {
@@ -219,6 +230,98 @@ export function useMediaWorkerCanvas({
     };
     let mainThreadCanvas = false;
     let lastMainBitmap: ImageBitmap | null = null;
+    let pumpOverlayCanvas: HTMLCanvasElement | null = null;
+    let wsFrameRendered = false;
+    let connectedSinceMs: number | null = null;
+    let pumpArmTimer: number | null = null;
+    const clearPumpOverlay = () => {
+      if (pumpOverlayCanvas) {
+        pumpOverlayCanvas.remove();
+        pumpOverlayCanvas = null;
+      }
+    };
+    const clearPumpArmTimer = () => {
+      if (pumpArmTimer !== null) {
+        window.clearTimeout(pumpArmTimer);
+        pumpArmTimer = null;
+      }
+    };
+    const paintPumpBitmap = (bitmap: ImageBitmap) => {
+      if (wsFrameRendered) {
+        bitmap.close();
+        return;
+      }
+      if (mainThreadCanvas) {
+        const target = sizeMainThreadCanvas();
+        const ctx = target ? canvas.getContext("2d") : null;
+        lastMainBitmap?.close();
+        lastMainBitmap = bitmap;
+        if (target && ctx) ctx.drawImage(bitmap, 0, 0, target.width, target.height);
+      } else {
+        if (!pumpOverlayCanvas && canvas.parentElement) {
+          const ov = document.createElement("canvas");
+          ov.dataset.screenshotPump = "true";
+          ov.className = "pointer-events-none absolute inset-0 z-[1] w-full h-full object-contain";
+          ov.setAttribute("aria-hidden", "true");
+          canvas.after(ov);
+          pumpOverlayCanvas = ov;
+        }
+        const ov = pumpOverlayCanvas;
+        if (ov) {
+          if (ov.width !== bitmap.width || ov.height !== bitmap.height) {
+            ov.width = bitmap.width;
+            ov.height = bitmap.height;
+          }
+          const ctx = ov.getContext("2d");
+          if (ctx) ctx.drawImage(bitmap, 0, 0);
+        }
+        bitmap.close();
+      }
+      setErrorText(null);
+      if (!hasRenderedFrameRef.current) {
+        hasRenderedFrameRef.current = true;
+        setHasRenderedFrame(true);
+      }
+    };
+    const screenshotPump = createAdaptiveScreenshotPump({
+      pluginId,
+      deviceId,
+      onFrame: (bitmap) => paintPumpBitmap(bitmap),
+      onStop: () => clearPumpOverlay(),
+    });
+    pumpBlobGetterRef.current = () => screenshotPump.getLastBlob();
+    const syncPumpForTelemetry = (tel: MediaTelemetry) => {
+      if (wsFrameRendered || tel.tier !== "jpeg" || !tel.connected) {
+        if (!tel.connected) connectedSinceMs = null;
+        clearPumpArmTimer();
+        screenshotPump.stop();
+        return;
+      }
+      if (connectedSinceMs === null) connectedSinceMs = performance.now();
+      const elapsed = performance.now() - connectedSinceMs;
+      const activeCodecs = callbacks.current.codecs;
+      if (
+        shouldStartScreenshotPump({
+          tier: tel.tier,
+          connected: tel.connected,
+          wsFramesRendered: tel.decodedFrames,
+          codecs: activeCodecs,
+          fallbackReason: tel.fallbackReason,
+          elapsedMsSinceConnect: elapsed,
+        })
+      ) {
+        clearPumpArmTimer();
+        screenshotPump.start();
+        return;
+      }
+      if (!screenshotPump.isActive() && pumpArmTimer === null && !isH264OnlyCodecs(activeCodecs) && !isImmediatePumpFallbackReason(tel.fallbackReason)) {
+        const remaining = Math.max(0, 1_200 - elapsed);
+        pumpArmTimer = window.setTimeout(() => {
+          pumpArmTimer = null;
+          if (!wsFrameRendered) screenshotPump.start();
+        }, remaining);
+      }
+    };
     const sizeKeyOf = (size: { cssWidth: number; cssHeight: number; dpr: number }) =>
       `${Math.round(size.cssWidth * size.dpr)}x${Math.round(size.cssHeight * size.dpr)}@${size.dpr}`;
     const sizeMainThreadCanvas = () => {
@@ -290,12 +393,16 @@ export function useMediaWorkerCanvas({
           lastDecodedFrames = 0;
         } else if (msg.telemetry.decodedFrames > lastDecodedFrames) {
           lastDecodedFrames = msg.telemetry.decodedFrames;
+          wsFrameRendered = true;
+          clearPumpArmTimer();
+          screenshotPump.stop();
           setErrorText(null);
           if (!hasRenderedFrameRef.current) {
             hasRenderedFrameRef.current = true;
             setHasRenderedFrame(true);
           }
         }
+        syncPumpForTelemetry(msg.telemetry);
       } else if (msg.type === "streamStatus") {
         setStreamStatus(msg.status);
       } else if (msg.type === "generation") {
@@ -355,6 +462,10 @@ export function useMediaWorkerCanvas({
       if (initialResizeFrame !== null) window.cancelAnimationFrame(initialResizeFrame);
       ro?.disconnect();
       for (const timer of cueTimers) window.clearTimeout(timer);
+      clearPumpArmTimer();
+      screenshotPump.stop();
+      clearPumpOverlay();
+      pumpBlobGetterRef.current = null;
       lastMainBitmap?.close();
       lastMainBitmap = null;
       callbacks.current.onDispose?.();

@@ -48,6 +48,9 @@ export interface RunHistoryEntry {
   readonly totalStages: number;
   readonly wallSec: number | null;
   readonly totalWallSec: number | null;
+  readonly totalWallMs?: number | null;
+  readonly setupWallMs?: number | null;
+  readonly execWallMs?: number | null;
   readonly durationMs: number | null;
   readonly hasVideo: boolean;
   readonly hasReport: boolean;
@@ -107,7 +110,17 @@ export async function checkDiskSpace(
 }
 
 const GENERIC_STAGE_RE = /^(?:stage\s*\d+|s\d+)$/i;
-const EXEC_FAILURE_STATUSES = new Set(["timeout", "max_steps", "error", "interrupted"]);
+const EXEC_FAILURE_STATUSES = new Set(["timeout", "max_steps", "error", "interrupted", "fail", "failed"]);
+const ACTION_PASSED_STATUSES = new Set(["pass", "passed", "done", "completed", "ok"]);
+const VALID_PLUGIN_ID_PREFIX_RE = /^[a-z][a-z0-9-]*$/;
+
+function finiteNum(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function isHostPortSerial(prefix: string, rest: string): boolean {
+  return /^\d{1,5}$/.test(rest) && (prefix === "localhost" || prefix.includes("."));
+}
 
 function asRec(val: unknown): Record<string, unknown> | null {
   return val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
@@ -138,12 +151,14 @@ function firstStageGoal(obj: Record<string, unknown>, runId: string): string | n
 function computeStageCounts(stages: unknown): {
   activeCount: number;
   auditedPassed: number;
+  completedPassed: number;
   verifiedStages: number;
   executedUnverifiedStages: number;
 } | null {
   if (!Array.isArray(stages)) return null;
   let activeCount = 0;
   let auditedPassed = 0;
+  let completedPassed = 0;
   let verifiedStages = 0;
   let executedUnverifiedStages = 0;
   for (let i = 0; i < stages.length; i += 1) {
@@ -159,7 +174,10 @@ function computeStageCounts(stages: unknown): {
             : i + 1;
     if (idx <= 0) continue;
     const stageStatus = normalizeStageStatus(rec.status ?? rec.stage_status ?? rec.stageStatus);
-    if (isStageSuperseded({ isSuperseded: rec.isSuperseded === true || rec.superseded === true, stageStatus })) continue;
+    const hasReplanSuperseded =
+      (typeof rec.superseded_by_replan === "number" && rec.superseded_by_replan > 0) ||
+      (typeof rec.supersededByReplan === "number" && rec.supersededByReplan > 0);
+    if (isStageSuperseded({ isSuperseded: rec.isSuperseded === true || rec.superseded === true || hasReplanSuperseded, stageStatus })) continue;
     activeCount += 1;
     const audit = asRec(rec.audit);
     const auditVerdict = normalizeVerdict(audit?.verdict ?? rec.auditVerdict ?? rec.audit_verdict);
@@ -179,9 +197,14 @@ function computeStageCounts(stages: unknown): {
     } else if (!stageStatus || !EXEC_FAILURE_STATUSES.has(stageStatus)) {
       executedUnverifiedStages += 1;
     }
-    if (isStageAuditedPass({ auditPassed, auditVerdict, stageStatus, verificationState: vs })) auditedPassed += 1;
+    if (isStageAuditedPass({ auditPassed, auditVerdict, stageStatus, verificationState: vs })) {
+      auditedPassed += 1;
+      completedPassed += 1;
+    } else if (vs === "executed_unverified" && stageStatus !== null && ACTION_PASSED_STATUSES.has(stageStatus)) {
+      completedPassed += 1;
+    }
   }
-  return activeCount > 0 ? { activeCount, auditedPassed, verifiedStages, executedUnverifiedStages } : null;
+  return activeCount > 0 ? { activeCount, auditedPassed, completedPassed, verifiedStages, executedUnverifiedStages } : null;
 }
 
 export async function listRunHistory(
@@ -240,10 +263,16 @@ export async function listRunHistory(
       deviceId ??= pickStr(obj, "deviceId", "device_id") ?? pickStr(meta, "deviceId", "device_id");
       if (pluginId === null || deviceId === null) {
         const serial = pickStr(obj, "serial") ?? pickStr(meta, "serial");
-        const sepIdx = serial ? serial.indexOf(":") : -1;
-        if (serial && sepIdx > 0 && sepIdx < serial.length - 1) {
-          pluginId ??= serial.slice(0, sepIdx).trim() || null;
-          deviceId ??= serial.slice(sepIdx + 1).trim() || null;
+        if (serial) {
+          const sepIdx = serial.indexOf(":");
+          const prefix = sepIdx > 0 ? serial.slice(0, sepIdx).trim() : "";
+          const rest = sepIdx > 0 && sepIdx < serial.length - 1 ? serial.slice(sepIdx + 1).trim() : "";
+          if (prefix && rest && VALID_PLUGIN_ID_PREFIX_RE.test(prefix) && !isHostPortSerial(prefix, rest)) {
+            pluginId ??= prefix;
+            deviceId ??= rest;
+          } else {
+            deviceId ??= serial;
+          }
         }
       }
       if (createdAtMs === null) {
@@ -264,7 +293,7 @@ export async function listRunHistory(
       const counts = computeStageCounts(obj.stages);
       if (counts) {
         hasStageBreakdown = true;
-        stagesPassed = counts.auditedPassed;
+        stagesPassed = counts.completedPassed;
         verifiedStages = counts.verifiedStages;
         executedUnverifiedStages = counts.executedUnverifiedStages;
         if (totalStages === 0) totalStages = counts.activeCount;
@@ -276,11 +305,25 @@ export async function listRunHistory(
       if (parsed) {
         hasSummary = true;
         summaryObj = parsed;
+        const parsedMeta = asRec(parsed.meta);
         if (parsed.outcome === "pass" || parsed.outcome === "fail" || parsed.outcome === "inconclusive") {
           outcome = parsed.outcome;
+        } else if (parsed.outcome === "interrupted") {
+          outcome = "fail";
+          status = "interrupted";
         }
-        if (typeof parsed.status === "string" && parsed.status.trim()) status = parsed.status.trim();
-        else if (outcome) status = outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed";
+        const metaStatus = typeof parsedMeta?.status === "string" ? parsedMeta.status.trim() : "";
+        const topStatus = typeof parsed.status === "string" ? parsed.status.trim() : "";
+        if (metaStatus.toLowerCase() === "interrupted" || topStatus.toLowerCase() === "interrupted") {
+          status = "interrupted";
+          outcome ??= "fail";
+        } else if (topStatus) {
+          status = topStatus;
+        } else if (metaStatus) {
+          status = metaStatus;
+        } else if (outcome) {
+          status = outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed";
+        }
         if (typeof parsed.total_stages === "number") totalStages = parsed.total_stages;
         else if (typeof parsed.totalStages === "number") totalStages = parsed.totalStages;
         applyStageCounts(parsed);
@@ -354,22 +397,49 @@ export async function listRunHistory(
       lowerStatus !== "running" &&
       lowerStatus !== "compiling" &&
       lowerStatus !== "unknown" &&
-      outcome !== null;
+      (outcome !== null || lowerStatus === "interrupted" || lowerStatus === "stopped");
     if (!isTerminal) {
       status = "running";
       outcome = null;
+    } else if (outcome === null) {
+      outcome = "fail";
     }
-    title ??= stageGoalFallback;
     if (title === null) {
       const goalRaw = await readFile(path.join(runDir, "goal.txt"), "utf8").catch(() => "");
       title = cleanTitle(goalRaw, entry.name);
     }
-    const totalWallSec = deriveTotalWallSec(
-      cardObj,
-      asRec(cardObj.meta) ?? {},
-      summaryObj,
-      asRec(summaryObj.meta) ?? {},
+    title ??= stageGoalFallback;
+    const summaryMeta = asRec(summaryObj.meta) ?? {};
+    const cardMeta = asRec(cardObj.meta) ?? {};
+    const explicitTotalWallMs = finiteNum(
+      summaryObj.total_wall_ms ??
+        summaryObj.totalWallMs ??
+        summaryMeta.total_wall_ms ??
+        summaryMeta.totalWallMs ??
+        cardObj.total_wall_ms ??
+        cardObj.totalWallMs ??
+        cardMeta.total_wall_ms ??
+        cardMeta.totalWallMs,
     );
+    const derivedTotalWallSec = deriveTotalWallSec(cardObj, cardMeta, summaryObj, summaryMeta);
+    const totalWallSec = derivedTotalWallSec ?? (explicitTotalWallMs !== null ? explicitTotalWallMs / 1000 : null);
+    const totalWallMs = explicitTotalWallMs !== null
+      ? Math.round(explicitTotalWallMs)
+      : totalWallSec !== null
+        ? Math.round(totalWallSec * 1000)
+        : null;
+    const setupWallSec = finiteNum(
+      summaryMeta.setup_sec ?? summaryMeta.setup_wall_sec ?? summaryObj.setup_sec ?? cardMeta.setup_sec ?? cardObj.setup_sec,
+    );
+    const explicitSetupWallMs = finiteNum(
+      summaryObj.setup_wall_ms ?? summaryMeta.setup_wall_ms ?? cardObj.setup_wall_ms ?? cardMeta.setup_wall_ms,
+    );
+    const setupWallMs = explicitSetupWallMs !== null
+      ? Math.round(explicitSetupWallMs)
+      : setupWallSec !== null
+        ? Math.round(setupWallSec * 1000)
+        : null;
+    const execWallMs = wallSec !== null ? Math.round(wallSec * 1000) : null;
     const [hasReport, sizeBytes] = await Promise.all([
       nonEmptyFileExists(path.join(runDir, "report.html")),
       cardSizeBytes !== null ? Promise.resolve(cardSizeBytes) : computeDirSizeBytes(runDir),
@@ -394,7 +464,10 @@ export async function listRunHistory(
       totalStages,
       wallSec,
       totalWallSec,
-      durationMs: wallSec !== null ? Math.round(wallSec * 1000) : null,
+      ...(totalWallMs !== null ? { totalWallMs } : {}),
+      ...(setupWallMs !== null ? { setupWallMs } : {}),
+      ...(execWallMs !== null ? { execWallMs } : {}),
+      durationMs: totalWallMs ?? execWallMs,
       hasVideo,
       hasReport,
     });

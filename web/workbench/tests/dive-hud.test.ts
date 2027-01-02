@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { formatActionLabel, formatHudActionSummary } from "../src/chat/lib/runCardFormatters.ts";
 import { INITIAL_STATE, type SwiftChatState, type SwiftRunCard } from "../src/chat/types.ts";
 import { deriveDiveHUDState, extractChatRunHint, isSameChatRunHint } from "../src/components/diveHudState.ts";
 import { i18n, setAppLanguage } from "../src/i18n/index.ts";
@@ -253,6 +254,33 @@ describe("DiveHUD live intent derivation", () => {
       const enHud = deriveDiveHUDState(hint, 1);
       assert.equal(enHud.intentText, "Running");
       assert.equal(enHud.actionText, "0/2 stage(s) · 15 tick(s)");
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
+  });
+
+  it("translates scroll/swipe/drag vectors, wait ms, and strips reflect debug tokens", async () => {
+    try {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+      assert.equal(formatActionLabel("scroll", "scroll 800 620 -400 0"), "Scroll left");
+      assert.equal(formatActionLabel("scroll", "scroll 800 620 400 0"), "Scroll right");
+      assert.equal(formatActionLabel("scroll", "scroll 500 500 0 320"), "Scroll down");
+      assert.equal(formatActionLabel("scroll", "scroll 500 500 0 -240"), "Scroll up");
+      assert.equal(formatHudActionSummary("scroll 800 620 -400 0"), "Scroll left");
+      assert.equal(formatActionLabel("swipe", "swipe 500 1200 500 300"), "Swipe up");
+      assert.equal(formatActionLabel("drag", "drag 100 200 400 500"), "Drag");
+      assert.equal(formatActionLabel("wait", "wait 600"), "Wait 0.6s");
+      assert.equal(formatHudActionSummary("wait 600"), "Wait 0.6s");
+      assert.equal(formatActionLabel("reflect", "reflect: check button (652,929) page_changed=false"), "Reflect: check button");
+
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      assert.equal(formatActionLabel("scroll", "scroll 800 620 -400 0"), "向左滚动表格");
+      assert.equal(formatActionLabel("scroll", "scroll 500 500 0 320"), "向下滚动列表");
+      assert.equal(formatActionLabel("wait", "wait 600"), "等待页面稳定 0.6s");
+      assert.equal(formatActionLabel("reflect", "reflect: 检查弹窗 (652,929) page_changed=false"), "反思：检查弹窗");
     } finally {
       setAppLanguage("en");
       await i18n.changeLanguage("en");

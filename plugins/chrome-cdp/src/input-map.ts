@@ -144,6 +144,25 @@ export function computeScreenshotSize(
   return fitFrameSize(logicalWidth * dsf, logicalHeight * dsf, SCREENSHOT_MAX_WIDTH, SCREENSHOT_MAX_HEIGHT);
 }
 
+/** Constrains screenshot dimensions so the longest edge never exceeds `maxEdge` (without upscaling). */
+export function computeScreenshotTargetSize(
+  baseWidth: number,
+  baseHeight: number,
+  maxEdge?: number,
+): FrameDimensions {
+  const w = Math.max(2, Math.round(baseWidth));
+  const h = Math.max(2, Math.round(baseHeight));
+  if (maxEdge === undefined) return { width: w, height: h };
+  const cap = Math.max(2, Math.round(maxEdge));
+  const longest = Math.max(w, h);
+  if (longest <= cap) return { width: w, height: h };
+  const scale = cap / longest;
+  return {
+    width: Math.max(2, Math.round(w * scale)),
+    height: Math.max(2, Math.round(h * scale)),
+  };
+}
+
 /** @deprecated Use computeScreenshotSize for high-resolution screenshots or computeStreamFrameSize for live streams. */
 export function computeScreencastSize(
   logicalWidth: number,

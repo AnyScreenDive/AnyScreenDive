@@ -2,6 +2,7 @@ import { Check, ChevronDown, Copy } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import { extractPromptSummary } from "../lib/promptSummary";
+import { formatUserReplyDisplay } from "../lib/toolSummaryFormatters";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import { resolveChatImageSrc, type SwiftChatMessage } from "../types";
@@ -22,7 +23,8 @@ export const UserPromptCard = memo(function UserPromptCard({ msg, onEditInCompos
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [lbIdx, setLbIdx] = useState<number | null>(null);
-  const summary = useMemo(() => extractPromptSummary(msg.text), [msg.text]);
+  const displayText = useMemo(() => formatUserReplyDisplay(msg.text), [msg.text]);
+  const summary = useMemo(() => extractPromptSummary(displayText), [displayText]);
   const envDisplay = useMemo(
     () => (summary.envBadge ? (formatEnvBadge ?? defaultFormatEnvBadge)(summary.envBadge) : null),
     [summary.envBadge, formatEnvBadge],
@@ -52,7 +54,7 @@ export const UserPromptCard = memo(function UserPromptCard({ msg, onEditInCompos
 
       {msg.text && !summary.isLong && (
         <>
-          <div className="msg-user-bubble"><RichEditorialText text={msg.text} size="md" emphasizePlaceholders /></div>
+          <div className="msg-user-bubble"><RichEditorialText text={displayText} size="md" emphasizePlaceholders /></div>
           <div className="msg-user-actions inline-flex items-center gap-1">
             <button type="button" className={cx("hover-action-btn inline-flex items-center gap-1", copied && "is-copied text-chat-green")} onClick={handleCopy} title={pick("Copy message", "复制消息")}>
               {copied ? <Check size={11} strokeWidth={2.2} className="text-chat-green" aria-hidden="true" /> : <Copy size={11} strokeWidth={1.7} aria-hidden="true" />}
@@ -81,7 +83,7 @@ export const UserPromptCard = memo(function UserPromptCard({ msg, onEditInCompos
           )}
           {expanded && (
             <div className="px-3.5 pt-1.5 pb-2.5 border-t border-chat-border">
-              <RichEditorialText text={msg.text} size="md" emphasizePlaceholders />
+              <RichEditorialText text={displayText} size="md" emphasizePlaceholders />
             </div>
           )}
           <div className="flex items-center gap-1.5 py-[5px] pb-1.5 pl-3 pr-2.5 border-t border-chat-border bg-chat-surface/45">

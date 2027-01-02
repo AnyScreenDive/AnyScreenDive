@@ -20,6 +20,7 @@ import {
   type OspUpdateProfileResponse,
   type OspStreamSession,
   type OspStreamSink,
+  type ScreenshotOptions,
   type ToolCallRequest,
   type ToolCallResponse,
   type ToolkitSpec,
@@ -541,13 +542,17 @@ export function withDriverResilience(
       );
     },
 
-    screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
+    screenshot(deviceId: DeviceId, options?: ScreenshotOptions): Promise<DeviceScreenshotResponse> {
+      const forwarded: ScreenshotOptions = {
+        ...(options?.maxEdge !== undefined ? { maxEdge: options.maxEdge } : {}),
+        ...(options?.quality !== undefined ? { quality: options.quality } : {}),
+      };
       return runTimed(
         screenshotTimeoutMs,
         options?.signal,
         CORE_ERROR_CODES.PLUGIN_TIMEOUT,
         `screenshot(${inner.pluginId}:${deviceId})`,
-        (signal) => inner.screenshot(deviceId, { signal }),
+        (signal) => inner.screenshot(deviceId, { ...forwarded, signal }),
       );
     },
 

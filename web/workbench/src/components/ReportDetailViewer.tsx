@@ -10,6 +10,7 @@ import {
   artifactUrl,
   fmtTime,
   formatReportTitle,
+  formatTimelineEvent,
   isImageArtifact,
   resolveReportWallDisplay,
   type DetailTab,
@@ -89,6 +90,13 @@ export function ReportDetailViewer({
     [activeRunId, activeTitleInfo.title, imageArtifacts],
   );
   const events = detail?.events ?? [];
+  const timelineBaseTsMs = useMemo(() => {
+    for (const ev of events) {
+      const ts = ev.ts_ms ?? ev.started_at_ms;
+      if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) return ts;
+    }
+    return 0;
+  }, [events]);
   const effectiveTab: DetailTab = detailTab === "digest" && !detail?.digest ? "overview" : detailTab;
 
   if (!active) {
@@ -268,25 +276,27 @@ export function ReportDetailViewer({
             </div>
           ) : (
             events.map((ev, idx) => {
-              const evType = String(ev.type ?? ev.kind ?? "event");
-              const msg = String(ev.summary ?? ev.why ?? ev.action ?? ev.message ?? "");
-              const stageIdx = ev.stage_index ?? ev.stageIndex;
-              const ok = typeof ev.ok === "boolean" ? ev.ok : undefined;
+              const row = formatTimelineEvent(ev, timelineBaseTsMs);
+              const showErr = row.error && row.error !== row.message;
               return (
-                <div key={idx} className="px-4 py-2.5 flex items-start gap-3 text-[12px]">
-                  <span className="wb-badge is-neutral wb-mono shrink-0">{evType}</span>
+                <div key={idx} className="px-4 py-2.5 flex items-start gap-2.5 text-[12px]">
+                  <span className="wb-mono wb-tabular text-[11px] text-wb-faint shrink-0 w-[52px] text-right pt-0.5">
+                    {row.timeLabel}
+                  </span>
+                  <span className="wb-badge is-neutral wb-mono shrink-0">{row.type}</span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      {stageIdx !== undefined && (
-                        <span className="wb-mono text-[11px] text-wb-muted">S{String(stageIdx)}</span>
+                      {row.stageIndex !== null && (
+                        <span className="wb-mono text-[11px] text-wb-muted">S{row.stageIndex}</span>
                       )}
-                      {ok !== undefined && (
-                        <span className={`wb-badge ${ok ? "is-green" : "is-red"}`}>
-                          {ok ? t("reports.timelineOk", "Pass") : t("reports.timelineFail", "Fail")}
-                        </span>
+                      {row.badge && (
+                        <span className={`wb-badge ${row.badge.cls}`}>{row.badge.label}</span>
                       )}
-                      {msg && <span className="text-wb-text break-words">{msg}</span>}
+                      {row.message && <span className="text-wb-text break-words">{row.message}</span>}
                     </div>
+                    {showErr && (
+                      <div className="mt-0.5 text-[11px] text-wb-red-text break-words">{row.error}</div>
+                    )}
                   </div>
                 </div>
               );

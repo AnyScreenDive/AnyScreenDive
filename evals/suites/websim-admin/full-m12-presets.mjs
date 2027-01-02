@@ -591,7 +591,7 @@ export const FULL_M12_TASKS = [
     promptLines: [
       "打开 __WEBSIM__/funds/accounts?entityMode=legacy&lang=zh。",
       "点击未绑卡「担保托管账户」的「提现」按钮，确认弹出「未绑卡」气泡提示，再点击「去绑卡」并记录跳转后的路径。",
-      'Schema: {"verdict":"pass|fail","account":"escrow","popconfirmKey":"<key>","finalPath":"<path>"}',
+      'Schema: {"verdict":"pass|fail","account":"escrow","finalPath":"<path>"}',
     ],
   }),
   defineTask({

@@ -45,6 +45,7 @@ import {
   computeCmdHash,
   extractSummaryErrorText,
   hasNonEmptyFile,
+  hasValidMp4MoovBox,
   readSummaryMetadata,
   resolveSkydiveDir,
   resolveSkydivePython,
@@ -446,7 +447,7 @@ export async function runSkydiveCase(req: SkydiveRunRequest): Promise<SkydiveRun
     const videoRel = meta.recordingPath ?? "recording.mp4";
     const resolvedVideo = path.resolve(runDir, videoRel);
     const isInsideRun = resolvedVideo.startsWith(`${runDir}${path.sep}`);
-    card.hasVideo = isInsideRun ? await hasNonEmptyFile(resolvedVideo, 1024) : false;
+    card.hasVideo = isInsideRun ? await hasValidMp4MoovBox(resolvedVideo) : false;
     card.wallSec ??= Math.max(0, (Date.now() - startedAtMs) / 1000);
     card.outcome = runStatusOutcome(card.status);
     const rewritten = await rewriteRunCardUrls(card, runDir, {

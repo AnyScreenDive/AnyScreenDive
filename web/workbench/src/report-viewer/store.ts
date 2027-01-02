@@ -290,7 +290,7 @@ export function mountShellIfNeeded(): void {
     '<h1 class="run-title" id="runTitle"></h1><span class="verdict-pill" id="verdictPill"></span>',
     `<span class="top-stats tnum" id="topStats"></span></div><div class="top-right">${btn("fail-jumper press hidden", "", 'id="failJumper"')}`,
     `${langSegMarkup()}${btn("top-btn icon-only press", "☾", 'id="themeBtn"')}${btn(`top-btn press${state.drawerOpen ? " is-active" : ""}`, L("Inspector", "详情侧栏"), 'id="drawerToggleBtn"')}`,
-    `${btn("top-btn press", L("Metadata", "元信息"), 'id="metaBtn"')}</div></header><div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="ledgerSlot"></div>`,
+    `${btn("top-btn press", L("Metadata", "元信息"), 'id="metaBtn"')}</div></header><div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="appBreadcrumbSlot" class="hidden"></div><div id="ledgerSlot"></div>`,
     '<main class="workspace"><section class="cinema"><div class="canvas-stage" id="canvasStage"></div><div class="context-bar" id="contextBar"></div>',
     `<div class="filmstrip-wrap hidden" id="filmstripWrap"><div class="filmstrip-label">${L("Keyframes", "关键画面")}<span id="filmstripCount" class="tnum"></span></div>`,
     '<div class="filmstrip-scroll" id="filmstripScroll"></div></div><div class="dock" id="dock"><div class="dock-sources hidden" id="dockSources"></div>',

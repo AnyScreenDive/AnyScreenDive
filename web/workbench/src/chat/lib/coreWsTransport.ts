@@ -16,9 +16,8 @@ import {
   applyMicroPatch,
   asRec,
   buildAskUserHttpPayload,
-  hydrateSessionSnapshotState,
   normalizePersistedMessage,
-  resolveSessionSnapshotActiveAssistantMsgId,
+  reconcileSessionSnapshotState,
   type AgUiReductionResult,
   type ChatStateMicroPatch,
   type SessionSnapshotDTO,
@@ -95,6 +94,7 @@ export class CoreWSTransport implements HostTransport {
   private currentState: SwiftChatState;
   private activeAssistantMsgId: string | null = null;
   private sessionEpoch = 0;
+  private snapshotHydratedForSession = false;
   private pendingNewSessionEpoch: number | null = null;
   private lastErrorNotifyAt = 0;
   private lastErrorNotifyText = "";
@@ -142,6 +142,7 @@ export class CoreWSTransport implements HostTransport {
     const normalized = sessionId ?? null;
     if (normalized && normalized === this.currentState.activeSessionId) return;
     this.sessionEpoch += 1;
+    this.snapshotHydratedForSession = false;
     this.activeAssistantMsgId = null;
     this.emitState({
       ...this.currentState,
@@ -167,15 +168,15 @@ export class CoreWSTransport implements HostTransport {
       const json = (await res.json()) as { session?: SessionSnapshotDTO };
       const proj = json.session;
       if (!proj || this.disposed || this.sessionEpoch !== epoch || this.currentState.activeSessionId !== targetSessionId) return;
-      if (!forceReconcile && this.currentState.isRunning) return;
-      if (!forceReconcile && this.currentState.messages.length > 0) return;
-      const hydrated = hydrateSessionSnapshotState(this.currentState, proj);
-      if (forceReconcile && hydrated.messages.length < this.currentState.messages.length) return;
-      this.activeAssistantMsgId = resolveSessionSnapshotActiveAssistantMsgId(proj, hydrated.messages);
-      this.emitState(hydrated);
+      if (!forceReconcile && this.snapshotHydratedForSession) return;
+      const reconciled = reconcileSessionSnapshotState(this.currentState, this.activeAssistantMsgId, proj, { force: forceReconcile });
+      if (forceReconcile && reconciled.state.messages.length < this.currentState.messages.length) return;
+      this.snapshotHydratedForSession = true;
+      this.activeAssistantMsgId = reconciled.activeAssistantMsgId;
+      this.emitState(reconciled.state);
       this.onRunStatusChange?.(
-        hydrated.pendingQuestion ? "needs_input" : hydrated.isRunning ? "running" : "idle",
-        hydrated.isRunning ? { startedAtMs: hydrated.activeTurnStartedAtMs ?? null } : undefined,
+        reconciled.state.pendingQuestion ? "needs_input" : reconciled.state.isRunning ? "running" : "idle",
+        reconciled.state.isRunning ? { startedAtMs: reconciled.state.activeTurnStartedAtMs ?? null } : undefined,
       );
     } catch {
       /* keep local state if offline */
@@ -243,8 +244,16 @@ export class CoreWSTransport implements HostTransport {
     let skills: SwiftSkillDescriptor[] | null = null;
     let loadedSession: SessionSnapshotDTO | null = null;
     try {
-      const srSettings = await fetch(`${this.apiBase()}/api/v1/settings`, { credentials: "same-origin" });
-      if (srSettings.ok) {
+      const [srSettings, srSkills, srSession] = await Promise.all([
+        fetch(`${this.apiBase()}/api/v1/settings`, { credentials: "same-origin" }).catch(() => null),
+        this.pluginId
+          ? fetch(`${this.apiBase()}/api/v1/skills?pluginId=${encodeURIComponent(this.pluginId)}`, { credentials: "same-origin" }).catch(() => null)
+          : Promise.resolve(null),
+        initialSid
+          ? fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(initialSid)}`, { credentials: "same-origin" }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (srSettings?.ok) {
         const raw = (await srSettings.json()) as {
           settings?: { llm?: LlmModelConfigDTO };
           llm?: LlmModelConfigDTO;
@@ -257,30 +266,23 @@ export class CoreWSTransport implements HostTransport {
         if (primary) configuredPiModel = primary;
         if (merged.length > 0) availablePiModels = merged;
       }
-      if (this.pluginId) {
-        const sr = await fetch(`${this.apiBase()}/api/v1/skills?pluginId=${encodeURIComponent(this.pluginId)}`, { credentials: "same-origin" });
-        if (sr.ok) {
-          const sj = (await sr.json()) as {
-            skills?: Array<{ name?: string; description?: string; source?: string; sourcePath?: string | null }>;
-          };
-          skills = (sj.skills ?? [])
-            .filter((s) => typeof s.name === "string" && s.name.trim())
-            .map((s) => ({
-              name: s.name!,
-              description: s.description?.trim() || `${this.pluginId} skill`,
-              source: (s.source as SwiftSkillDescriptor["source"]) ?? "plugin",
-              command: `/${s.name!}`,
-              pluginId: this.pluginId as SwiftSkillDescriptor["pluginId"],
-            }));
-        }
+      if (srSkills?.ok) {
+        const sj = (await srSkills.json()) as {
+          skills?: Array<{ name?: string; description?: string; source?: string; sourcePath?: string | null }>;
+        };
+        skills = (sj.skills ?? [])
+          .filter((s) => typeof s.name === "string" && s.name.trim())
+          .map((s) => ({
+            name: s.name!,
+            description: s.description?.trim() || `${this.pluginId} skill`,
+            source: (s.source as SwiftSkillDescriptor["source"]) ?? "plugin",
+            command: `/${s.name!}`,
+            pluginId: this.pluginId as SwiftSkillDescriptor["pluginId"],
+          }));
       }
-      if (initialSid) {
-        const res = await fetch(`${this.apiBase()}/api/v1/sessions/${encodeURIComponent(initialSid)}`, { credentials: "same-origin" });
-        if (res.ok) {
-          const json = (await res.json()) as { session?: SessionSnapshotDTO };
-          const proj = json.session;
-          if (proj) loadedSession = proj;
-        }
+      if (srSession?.ok) {
+        const json = (await srSession.json()) as { session?: SessionSnapshotDTO };
+        if (json.session) loadedSession = json.session;
       }
     } catch {
       /* keep local state if offline */
@@ -292,9 +294,11 @@ export class CoreWSTransport implements HostTransport {
     if (configuredPiModel && !next.piModel) next = { ...next, piModel: configuredPiModel };
     if (skills) next = { ...next, skills };
     let appliedSessionSnapshot = false;
-    if (loadedSession && next.activeSessionId === initialSid && !next.isRunning && next.messages.length === 0) {
-      next = hydrateSessionSnapshotState(next, loadedSession);
-      this.activeAssistantMsgId = resolveSessionSnapshotActiveAssistantMsgId(loadedSession, next.messages);
+    if (loadedSession && next.activeSessionId === initialSid && !this.snapshotHydratedForSession) {
+      const reconciled = reconcileSessionSnapshotState(next, this.activeAssistantMsgId, loadedSession);
+      next = reconciled.state;
+      this.activeAssistantMsgId = reconciled.activeAssistantMsgId;
+      this.snapshotHydratedForSession = true;
       appliedSessionSnapshot = true;
     }
     this.emitState(next);
@@ -502,7 +506,10 @@ export class CoreWSTransport implements HostTransport {
     const existingSessionId = this.activeSessionId;
     // Assign the session before sending so socket events can be routed as soon as they arrive.
     const sessionId = existingSessionId ?? `sess-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
-    if (!existingSessionId) this.pendingNewSessionEpoch = epoch;
+    if (!existingSessionId) {
+      this.pendingNewSessionEpoch = epoch;
+      this.snapshotHydratedForSession = true;
+    }
     this.activeAssistantMsgId = null;
     const turnStartedAtMs = Date.now();
     const nextMessages = skipUserAppend ? this.currentState.messages : [...this.currentState.messages, userMsg];

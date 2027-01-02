@@ -33,6 +33,7 @@ import {
   type OspStreamSink,
   type OspUpdateProfileRequest,
   type OspUpdateProfileResponse,
+  type ScreenshotOptions,
   type ToolCallRequest,
   type ToolCallResponse,
   type ToolkitSpec,
@@ -447,8 +448,8 @@ export const createPlugin = async (
       leases.delete(deviceId);
     },
 
-    async screenshot(deviceId: DeviceId, options?: OspCallOptions): Promise<DeviceScreenshotResponse> {
-      return getOrCreateSession(deviceId).captureScreenshot(options?.signal);
+    async screenshot(deviceId: DeviceId, options?: ScreenshotOptions): Promise<DeviceScreenshotResponse> {
+      return getOrCreateSession(deviceId).captureScreenshot(options?.signal, options);
     },
 
     async sendInput(

@@ -7,6 +7,7 @@ import type {
   SwiftToolCallItem,
 } from "../types.ts";
 import { normalizeRunCard } from "./evidenceNormalizer.ts";
+import { isNeedsInputText } from "./toolSummaryFormatters.ts";
 
 export interface ChatStateMicroPatch {
   fields?: Partial<SwiftChatState>;
@@ -164,6 +165,158 @@ export function resolveSessionSnapshotActiveAssistantMsgId(
   const last = messages[messages.length - 1];
   if (last && last.role === "assistantTurn" && typeof proj.activeTurnStartedAtMs === "number") return last.id;
   return null;
+}
+
+function runCardScore(card?: SwiftRunCard | null): number {
+  if (!card) return -1;
+  return (
+    (card.piReview ? 1000 : 0) +
+    (card.strongReview ? 500 : 0) +
+    (card.isTerminal ? 100 : 0) +
+    (card.stages?.length ?? 0) * 10 +
+    (card.ticks?.length ?? 0) +
+    (card.segments?.length ?? 0) * 5 +
+    (card.activeRetry ? 20 : 0) +
+    (card.activeSegment ? 20 : 0)
+  );
+}
+
+function mergeToolCallsById(
+  baseList: readonly SwiftToolCallItem[] | undefined,
+  liveList: readonly SwiftToolCallItem[] | undefined,
+): SwiftToolCallItem[] {
+  const out = (baseList ?? []).map((t) => ({ ...t }));
+  const indexById = new Map(out.map((t, i) => [t.id, i]));
+  for (const live of liveList ?? []) {
+    const idx = indexById.get(live.id);
+    if (idx === undefined) {
+      indexById.set(live.id, out.length);
+      out.push(live);
+      continue;
+    }
+    const base = out[idx]!;
+    const preferLiveStatus = base.status === "running" && (live.status === "done" || live.status === "error");
+    const liveCard = live.runCard ?? null;
+    const baseCard = base.runCard ?? null;
+    const bestCard = liveCard && runCardScore(liveCard) >= runCardScore(baseCard) ? liveCard : baseCard;
+    out[idx] = {
+      ...base,
+      ...(live.argsJson && (!base.argsJson || live.argsJson.length > base.argsJson.length) ? { argsJson: live.argsJson } : {}),
+      ...(live.argsSummary && !base.argsSummary ? { argsSummary: live.argsSummary } : {}),
+      ...(live.precedingText && !base.precedingText ? { precedingText: live.precedingText } : {}),
+      ...(preferLiveStatus ? { status: live.status } : {}),
+      ...(live.progressText !== undefined ? { progressText: live.progressText } : {}),
+      ...(live.stageIndex !== undefined ? { stageIndex: live.stageIndex } : {}),
+      ...(live.stageTotal !== undefined ? { stageTotal: live.stageTotal } : {}),
+      ...(live.phase !== undefined ? { phase: live.phase } : {}),
+      ...(live.liveTailLines && live.liveTailLines.length > 0 ? { liveTailLines: live.liveTailLines } : {}),
+      ...(live.outputPreview && !base.outputPreview ? { outputPreview: live.outputPreview } : {}),
+      ...(live.mediaUrl && !base.mediaUrl ? { mediaUrl: live.mediaUrl } : {}),
+      ...(typeof live.elapsedMs === "number" && base.elapsedMs == null ? { elapsedMs: live.elapsedMs } : {}),
+      ...(typeof live.finishedAtMs === "number" && base.finishedAtMs == null ? { finishedAtMs: live.finishedAtMs } : {}),
+      ...(bestCard ? { runCard: bestCard } : {}),
+    };
+  }
+  return out;
+}
+
+function mergeSingleMessage(base: SwiftChatMessage, live: SwiftChatMessage): SwiftChatMessage {
+  const text = (live.text ?? "").length > (base.text ?? "").length ? live.text : base.text;
+  const thinkingText =
+    (live.thinkingText ?? "").length > (base.thinkingText ?? "").length ? live.thinkingText : base.thinkingText;
+  const toolCalls = mergeToolCallsById(base.toolCalls, live.toolCalls);
+  const surfaceMap = new Map<string, NonNullable<SwiftChatMessage["aguiSurfaces"]>[number]>();
+  for (const s of base.aguiSurfaces ?? []) surfaceMap.set(s.id, s);
+  for (const s of live.aguiSurfaces ?? []) surfaceMap.set(s.id, s);
+  const bestCard = live.runCard && runCardScore(live.runCard) >= runCardScore(base.runCard) ? live.runCard : base.runCard;
+  return {
+    ...base,
+    text,
+    thinkingText,
+    toolCalls,
+    ...(bestCard !== undefined ? { runCard: bestCard } : {}),
+    ...(surfaceMap.size > 0 ? { aguiSurfaces: Array.from(surfaceMap.values()) } : {}),
+    ...(live.turnPhase && (!base.turnPhase || base.turnPhase === "idle") ? { turnPhase: live.turnPhase } : {}),
+    ...(typeof live.thinkingDurationMs === "number" && (base.thinkingDurationMs == null || live.thinkingDurationMs > base.thinkingDurationMs)
+      ? { thinkingDurationMs: live.thinkingDurationMs }
+      : {}),
+    ...(typeof live.turnDurationMs === "number" && base.turnDurationMs == null ? { turnDurationMs: live.turnDurationMs } : {}),
+    ...(live.tokenUsage && !base.tokenUsage ? { tokenUsage: live.tokenUsage } : {}),
+  };
+}
+
+function isEmptyAssistantShell(msg: SwiftChatMessage): boolean {
+  return (
+    msg.role === "assistantTurn" &&
+    !(msg.text ?? "").trim() &&
+    !(msg.thinkingText ?? "").trim() &&
+    (msg.toolCalls?.length ?? 0) === 0 &&
+    !msg.runCard &&
+    (msg.aguiSurfaces?.length ?? 0) === 0
+  );
+}
+
+/**
+ * Reconciles an HTTP session snapshot with any in-flight WS deltas that arrived before the fetch resolved.
+ * Never discards the snapshot just because a shell assistant turn was already inserted by WS progress.
+ */
+export function reconcileSessionSnapshotState(
+  current: SwiftChatState,
+  currentActiveAssistantMsgId: string | null,
+  proj: SessionSnapshotDTO,
+  opts?: { readonly force?: boolean },
+): { readonly state: SwiftChatState; readonly activeAssistantMsgId: string | null } {
+  const hydrated = hydrateSessionSnapshotState(current, proj);
+  const snapshotActiveId = resolveSessionSnapshotActiveAssistantMsgId(proj, hydrated.messages);
+  if (current.messages.length === 0) {
+    return { state: hydrated, activeAssistantMsgId: snapshotActiveId };
+  }
+  const merged = hydrated.messages.slice();
+  const matchedBaseIdx = new Map<string, number>();
+  for (let i = 0; i < merged.length; i += 1) matchedBaseIdx.set(merged[i]!.id, i);
+  const hasHydratedAssistant = merged.some(
+    (m) => m.role === "assistantTurn" || m.role === "assistantRun" || m.role === "assistant" || m.role === "assistantText",
+  );
+
+  let resolvedActiveId = snapshotActiveId;
+  for (const live of current.messages) {
+    let targetIdx = matchedBaseIdx.get(live.id);
+    if (targetIdx === undefined && live.toolCalls?.length) {
+      const liveTcIds = new Set(live.toolCalls.map((t) => t.id));
+      const found = merged.findIndex((m) => m.toolCalls?.some((t) => liveTcIds.has(t.id)));
+      if (found >= 0) targetIdx = found;
+    }
+    if (targetIdx === undefined && live.role === "assistantTurn" && live.id === currentActiveAssistantMsgId && snapshotActiveId) {
+      const found = merged.findIndex((m) => m.id === snapshotActiveId);
+      if (found >= 0) targetIdx = found;
+    }
+    if (targetIdx !== undefined) {
+      merged[targetIdx] = mergeSingleMessage(merged[targetIdx]!, live);
+      if (live.id === currentActiveAssistantMsgId && !resolvedActiveId) resolvedActiveId = merged[targetIdx]!.id;
+      continue;
+    }
+    if (isEmptyAssistantShell(live) && hasHydratedAssistant) continue;
+    merged.push(live);
+  }
+
+  const isRunning = opts?.force ? hydrated.isRunning : Boolean(current.isRunning || hydrated.isRunning);
+  const activeTurnStartedAtMs = isRunning ? (hydrated.activeTurnStartedAtMs ?? current.activeTurnStartedAtMs ?? null) : null;
+  const activeTurnPhase = isRunning
+    ? (current.activeTurnPhase && current.activeTurnPhase !== "idle" ? current.activeTurnPhase : hydrated.activeTurnPhase)
+    : "idle";
+  return {
+    state: {
+      ...hydrated,
+      messages: merged,
+      isRunning,
+      pendingQuestion: opts?.force ? hydrated.pendingQuestion : (current.pendingQuestion ?? hydrated.pendingQuestion),
+      contextWindowState: hydrated.contextWindowState ?? current.contextWindowState,
+      activeTurnStartedAtMs,
+      activeTurnPhase,
+      activeThinkingDurationMs: isRunning ? (hydrated.activeThinkingDurationMs ?? current.activeThinkingDurationMs ?? null) : null,
+    },
+    activeAssistantMsgId: isRunning ? (resolvedActiveId ?? currentActiveAssistantMsgId) : null,
+  };
 }
 
 export function buildAskUserHttpPayload(action: Extract<ChatAction, { type: "submitAskUser" }>): {
@@ -364,17 +517,49 @@ export function applyAgUiEventToState(
       ? { state: inputState, msg: holder, msgId: activeAssistantMsgId ?? holder.id }
       : ensureMsgInState(inputState, activeAssistantMsgId, turnId, nowMs);
     const existing = ensured.msg.toolCalls?.find((t) => t.id === id);
-    const runCardRec = asRec(ev.runCard) ?? asRec(asRec(ev.details)?.runCard);
+    const detailsRec = asRec(ev.details);
+    const runCardRec = asRec(ev.runCard) ?? asRec(detailsRec?.runCard);
     const runCard = runCardRec ? (runCardRec as unknown as SwiftRunCard) : undefined;
     if (!existing && !runCard) return { state: ensured.state, activeAssistantMsgId: ensured.msgId };
+    const toolName = existing?.toolName ?? String(ev.toolCallName ?? (runCard ? "run_skydive_case" : "tool"));
+    const contentText = typeof ev.content === "string" ? ev.content : existing?.outputPreview ?? null;
+    const isAskNeedsInput =
+      toolName.trim().toLowerCase() === "ask_user" &&
+      (detailsRec?.status === "needs_input" ||
+        detailsRec?.exitCode === 3 ||
+        ev.status === "needs_input" ||
+        isNeedsInputText(contentText));
+    const existingOwner = runCard?.runId
+      ? ensured.state.messages.find(
+          (m) =>
+            m.id !== ensured.msg.id &&
+            (m.runCard?.runId === runCard.runId || m.toolCalls?.some((t) => t.runCard?.runId === runCard.runId)),
+        )
+      : undefined;
+    const ownerCard = existingOwner
+      ? existingOwner.runCard?.runId === runCard?.runId
+        ? existingOwner.runCard
+        : existingOwner.toolCalls?.find((t) => t.runCard?.runId === runCard?.runId)?.runCard ?? null
+      : null;
+    const shouldPatchOwner = Boolean(runCard && existingOwner && runCardScore(runCard) >= runCardScore(ownerCard));
+    const mergedOwnerPatch =
+      shouldPatchOwner && runCard
+        ? {
+            ...ownerCard,
+            ...runCard,
+            ...(ownerCard?.piReview && !runCard.piReview ? { piReview: ownerCard.piReview } : {}),
+            ...(ownerCard?.strongReview && !runCard.strongReview ? { strongReview: ownerCard.strongReview } : {}),
+          }
+        : null;
+    const attachCardToThisTurn = Boolean(runCard && !existingOwner);
     const nextToolCall: SwiftToolCallItem = {
       ...(existing ?? {
         id: id || `tc-${nowMs}`,
-        toolName: String(ev.toolCallName ?? (runCard ? "run_skydive_case" : "tool")),
+        toolName,
         argsSummary: "",
       }),
-      status: ev.ok === false ? "error" : "done",
-      outputPreview: typeof ev.content === "string" ? ev.content : existing?.outputPreview ?? null,
+      status: isAskNeedsInput ? "done" : ev.ok === false ? "error" : "done",
+      outputPreview: contentText,
       finishedAtMs: nowMs,
       elapsedMs:
         typeof ev.elapsedMs === "number"
@@ -384,15 +569,23 @@ export function applyAgUiEventToState(
             : typeof existing?.startedAtMs === "number"
               ? Math.max(0, nowMs - existing.startedAtMs)
               : undefined,
+      ...(isAskNeedsInput ? { phase: "needs_input" } : {}),
       ...(typeof ev.mediaUrl === "string" ? { mediaUrl: ev.mediaUrl } : {}),
-      ...(runCard ? { runCard } : {}),
+      ...(attachCardToThisTurn && runCard ? { runCard } : {}),
     };
+    const stateAfterOwnerPatch =
+      mergedOwnerPatch && runCard
+        ? applyMicroPatch(ensured.state, {
+            runCardPatch: { runId: runCard.runId, patch: mergedOwnerPatch },
+          })
+        : ensured.state;
+    const ownerMsg = stateAfterOwnerPatch.messages.find((m) => m.id === ensured.msg.id) ?? ensured.msg;
     return {
-      state: applyMicroPatch(ensured.state, {
-        ...(runCard
-          ? { messageUpsert: { ...ensured.msg, turnPhase: "calling_tool", needsParagraphBreak: true, runCard: ensured.msg.runCard ?? runCard } }
-          : { messageUpsert: { ...ensured.msg, turnPhase: "calling_tool", needsParagraphBreak: true } }),
-        toolCallUpsert: { messageId: ensured.msg.id, toolCall: nextToolCall },
+      state: applyMicroPatch(stateAfterOwnerPatch, {
+        ...(attachCardToThisTurn && runCard
+          ? { messageUpsert: { ...ownerMsg, turnPhase: "calling_tool", needsParagraphBreak: true, runCard: ownerMsg.runCard ?? runCard } }
+          : { messageUpsert: { ...ownerMsg, turnPhase: "calling_tool", needsParagraphBreak: true } }),
+        toolCallUpsert: { messageId: ownerMsg.id, toolCall: nextToolCall },
       }),
       activeAssistantMsgId: ensured.msgId,
     };

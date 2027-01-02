@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from skydive_ext.engine.credentials import mask_secrets
+from skydive_ext.engine.credentials import has_cjk, mask_secrets
 from skydive_ext.report.media import probe_video_duration_ms as _probe_video_duration_ms
 from skydive_ext.report.report_hygiene import (
     ICON_LABEL_MAP,
@@ -209,7 +209,16 @@ def _sem_action(tick: dict[str, Any], fw: int, fh: int) -> dict[str, Any]:
     return {"kind": "done", "badge": "完成", "badge_en": "Done", "title": "本阶段操作完成", "title_en": "Stage actions complete", "target_label": "阶段完成", "target_label_en": "Stage complete", "dom_hit": False, "pt": None} if verb == "done" else {"kind": "other", "badge": "操作", "badge_en": "Action", "title": raw or "执行操作", "title_en": raw or "Execute action", "target_label": raw or "执行操作", "target_label_en": raw or "Execute action", "dom_hit": False, "pt": None}
 
 
-def _forensics_html(os_: dict[str, Any], ok: bool, roi: list[dict[str, Any]], ap: str) -> str:
+def _norm_app_transitions(raw: Any) -> list[str]:
+    items = raw.split("->") if isinstance(raw, str) else (raw if isinstance(raw, list | tuple) else ())
+    out: list[str] = []
+    for x in items:
+        if (s := mask_secrets(str(x or "").strip())) and (not out or out[-1] != s):
+            out.append(s)
+    return out
+
+
+def _forensics_html(os_: dict[str, Any], ok: bool, roi: list[dict[str, Any]], ap: str, *, is_en: bool = True) -> str:
     out = ""
     if not ok and (os_.get("forensics_summary") or os_.get("forensics_path")):
         fs = os_.get("forensics_summary") if isinstance(os_.get("forensics_summary"), dict) else {}
@@ -220,7 +229,8 @@ def _forensics_html(os_: dict[str, Any], ok: bool, roi: list[dict[str, Any]], ap
         errs = "\n".join(str(e) for e in (fs.get("console_errors") or ())) if isinstance(fs.get("console_errors"), list) else ""
         pres = "".join(f"<pre>{html.escape(mask_secrets(p), quote=True)}</pre>" for p in (str(fs.get("snapshot_excerpt") or "").strip(), errs, str(fs.get("init_data_excerpt") or "").strip()) if p)
         lsfx, mdiv = (f' · <a href="{ep}">{ep}</a>' if safe_fp else ""), (f'<div class="forensics-meta">{" · ".join(bits)}</div>' if bits else "")
-        out = f'<details class="forensics-box"><summary>DevTool 失败取证{lsfx}</summary><div class="forensics-body">{mdiv}{pres}</div></details>'
+        lbl = "DevTools Failure Forensics" if is_en else "DevTool 失败取证"
+        out = f'<details class="forensics-box"><summary><span data-i18n-en="DevTools Failure Forensics" data-i18n-zh="DevTool 失败取证">{lbl}</span>{lsfx}</summary><div class="forensics-body">{mdiv}{pres}</div></details>'
     if roi:
         from skydive_ext.engine.roi_review import render_roi_crops_html
 
@@ -244,6 +254,61 @@ def _make_assertion(
         "timeline_ms": _f1(tl_ms if tl_ms is not None else vms), "video_source_id": vid_src, "segment_index": seg_idx,
         "fw": fw, "fh": fh, "linked_action_id": linked, **(extra or {}),
     }
+
+
+def _rescue_from_retry(
+    run_dir: Path, pi: dict[str, Any] | None, ap: str, sfat: str, dfw: int, dfh: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], float, dict[str, Any] | None] | None:
+    if not isinstance(pi, dict):
+        return None
+    rt = next((dict(x) for x in reversed(pi.get("retries") or ()) if isinstance(x, dict) and x.get("retry_run_id") and x.get("passed") is True and (str(pi.get("verdict") or "").strip().lower() == "retry_passed" or str(x.get("retry_outcome") or "").strip().lower() == "pass")), None)
+    if not rt:
+        return None
+    rid = str(rt["retry_run_id"]).strip()
+    rp = normalize_run_relative_path(f"retries/{rid}", run_dir)
+    rvr = normalize_run_relative_path(str(rt.get("video_path") or f"retries/{rid}/recording.mp4").strip(), run_dir)
+    hvid = bool(rvr and (run_dir / rvr).is_file())
+    rvu, rdur = (_url(ap, rvr) if hvid else None), float((_probe_video_duration_ms(run_dir / rvr) if hvid else None) or rt.get("video_duration_ms") or 0.0)
+    rsn = mask_secrets(clean_human_evidence(str(rt.get("summary") or pi.get("summary") or "定向补跑已通过")))
+    rsn_en = mask_secrets(clean_human_evidence(str(rt.get("summary") or pi.get("summary") or "Targeted retry passed")))
+    pi_blk = {"disposition": "retry_passed", "verdictLabelEn": "Retry passed", "final_passed": True, "reason": rsn, "observed": "", "root_cause": mask_secrets(str(pi.get("root_cause") or sfat or "")), "step1_initial": mask_secrets(sfat or "初次未执行"), "step1InitialEn": mask_secrets(sfat or "Initial run did not execute"), "step2_action": mask_secrets(f"定向补跑 {rid}"), "step2ActionEn": mask_secrets(f"Targeted retry {rid}"), "step3_result": rsn, "step3ResultEn": rsn_en, "retry_run_id": rid, "retry_video_url": rvu, "retry_wall_sec": rt.get("wall_sec"), "retry_action_count": int(rt.get("total_steps") or 0), "evidence_frames": []}
+    if rp and (rdir := run_dir / rp).is_dir() and ((rdir / "summary.json").is_file() or (rdir / "events.jsonl").is_file()):
+        rd = build_unified_report_data(rdir, asset_prefix=_url(ap, rp) or rp, include_segments=False)
+        rst = [s for s in rd["stages"] if not s.get("skipped")] or list(rd["stages"])
+        if rst and all(bool(s.get("ok")) for s in rst):
+            m_st, m_ac, m_as = [], [], []
+            for s in rst:
+                r_ac = [{**a, "video_source_id": rid if hvid else "primary", "pre_frame_rel": prefix_rel_path(a.get("pre_frame_rel"), rp), "post_frame_rel": prefix_rel_path(a.get("post_frame_rel"), rp)} for a in s.get("actions") or ()]
+                r_as = [{**a, "video_source_id": rid if hvid else "primary", "frame_rel": prefix_rel_path(a.get("frame_rel"), rp), "evidence_frames": [{**ef, "rel": prefix_rel_path(ef.get("rel"), rp) or ef.get("rel")} for ef in (a.get("evidence_frames") or ()) if isinstance(ef, dict)]} for a in s.get("assertions") or ()]
+                r_fl = [{**fi, "rel": prefix_rel_path(fi.get("rel"), rp) or fi.get("rel"), "video_source_id": rid if hvid else "primary"} for fi in (s.get("filmstrip") or ()) if isinstance(fi, dict)]
+                m_ac.extend(r_ac)
+                m_as.extend(r_as)
+                m_st.append({**s, "ok": True, "inconclusive": False, "skipped": False, "status": "pass", "status_label": "补跑通过", "statusLabelEn": "Retry passed", "video_source_id": rid if hvid else "primary", "actions": r_ac, "action_count": len(r_ac), "assertions": r_as, "filmstrip": r_fl, "pi_review": pi_blk})
+            return m_st, m_ac, m_as, max(rdur, float(rd["meta"].get("duration_ms") or 0.0)), rt
+    raw_sts = [s for s in (rt.get("retry_stages") or rt.get("stages") or ()) if isinstance(s, dict) and not s.get("skipped")]
+    if not raw_sts:
+        sids = [int(x) for x in (rt.get("stage_indices") or ()) if isinstance(x, int | float) and int(x) > 0] or list(range(1, int(rt.get("passed_stages") or 0) + 1))
+        raw_sts = [{"stage_index": i, "ok": True, "status": "pass", "summary": rsn} for i in sids]
+    if not raw_sts or not all(bool(s.get("ok", str(s.get("status") or "").lower() == "pass")) for s in raw_sts):
+        return None
+    m_st, m_ac, m_as, aid, act_i = [], [], [], 0, 0
+    for pos, rs in enumerate(raw_sts, start=1):
+        si = int(rs.get("stage_index") or pos)
+        st_ac = []
+        for ra in (rt.get("actions") or ()):
+            if isinstance(ra, dict) and int(ra.get("retry_stage_index") or ra.get("stage_index") or si) == si:
+                act_i += 1
+                st_ac.append({**ra, "id": f"act_r_{act_i}", "global_index": act_i, "stage_index": si, "video_source_id": rid if hvid else "primary", "fw": int(ra.get("fw") or dfw), "fh": int(ra.get("fh") or dfh)})
+        raw_as = [a for a in (rt.get("assertions") or ()) if isinstance(a, dict) and int(a.get("stage_index") or si) == si] or [{"ok": True, "text": str(rs.get("goal") or f"Stage {si}"), "evidence": str(rs.get("summary") or rsn)}]
+        st_as = []
+        for kpi, ra in enumerate(raw_as, start=1):
+            aid += 1
+            st_as.append(_make_assertion(aid, si, kpi, True, str(ra.get("text") or f"Stage {si}"), str(ra.get("evidence") or rsn), str(ra.get("observed") or ""), str(ra.get("frame_path") or "") or None, list(ra.get("evidence_frames") or []), float(ra.get("video_ms") or 0.0), dfw, dfh, ap, st_ac[-1]["id"] if st_ac else None, vid_src=rid if hvid else "primary", extra={"from_retry": True, "evidenceEn": rsn_en}))
+        m_ac.extend(st_ac)
+        m_as.extend(st_as)
+        gt = mask_secrets(str(rs.get("goal") or rs.get("summary") or f"阶段 {si}"))
+        m_st.append({"index": si, "title": gt, "titleEn": mask_secrets(str(rs.get("goal") or rs.get("summary") or f"Stage {si}")), "goal": gt, "assert_spec": "", "ok": True, "inconclusive": False, "skipped": False, "status": "pass", "status_label": "补跑通过", "statusLabelEn": "Retry passed", "forensics_path": "", "has_forensics": False, "elapsed_ms": _f1(rs.get("elapsed_ms")), "video_start_ms": 0.0, "video_end_ms": _f1(rdur or 1000.0), "local_video_start_ms": 0.0, "local_video_end_ms": _f1(rdur or 1000.0), "video_source_id": rid if hvid else "primary", "segment_index": 1, "segment_run_id": None, "segment_label": "", "segmentLabelEn": "", "is_segment_start": False, "summary": str(rs.get("summary") or rsn), "summaryEn": str(rs.get("summary") or rsn_en), "audit_observed": "", "audit_model": "", "audit_tier": 1, "needs_review": False, "review_reason": "", "passed_assertions": len(st_as), "failed_assertions": 0, "total_assertions": len(st_as), "assertions": st_as, "actions": st_ac, "action_count": len(st_ac), "done_folded": 0, "filmstrip": [], "roi_crops": [], "pi_review": pi_blk})
+    return m_st, m_ac, m_as, rdur, rt
 
 
 def _apply_segments_and_pi(
@@ -302,6 +367,9 @@ def _apply_segments_and_pi(
         cum += sdur
 
     pi_map = pi_review_stage_map(pi)
+    if not pi_map and isinstance(pi, dict) and str(pi.get("verdict") or "").strip().lower() == "override_pass" and pi.get("overall_passed") is True:
+        ov_rsn = str(pi.get("summary") or "Pi review override pass").strip()
+        pi_map = {int(s["index"]): {"stage_index": int(s["index"]), "original_passed": False, "final_passed": True, "final_outcome": "pass", "disposition": "override_pass", "reason": ov_rsn} for s in stages if not s.get("skipped") and not s.get("ok")}
     pi_rets = {str(rt["retry_run_id"]): dict(rt) for rt in ((pi or {}).get("retries") or ()) if isinstance(rt, dict) and rt.get("retry_run_id")}
     r_as, r_acts, active_as, ret_p, ov_p, conf_p = [], [], [], 0, 0, 0
     for st in stages:
@@ -392,6 +460,9 @@ def _apply_segments_and_pi(
                 uv = "inconclusive" if u.get("inconclusive") else ("pass" if u.get("ok") else "fail")
                 u.setdefault("verdictLabelEn", _STATUS_EN[uv])
                 u["evidenceEn"] = _ev_en(str(u.get("evidence") or ""))
+        if fp_ok and any(not a["ok"] for a in rev_as):
+            r_as.extend({**a, "round_id": a.get("round_id") or "review_superseded"} for a in rev_as if not a["ok"] and not any(x.get("id") == a.get("id") for x in ias))
+            rev_as = [({**a, "ok": True, "inconclusive": False, "verdict": "pass", "verdictLabelEn": "Pass", "pi_overridden": True, "initial_evidence": a.get("initial_evidence") or a.get("evidence") or "", "evidence": f"复核改判通过：{s3}", "evidenceEn": f"Override pass: {s3_en}"} if not a["ok"] else a) for a in rev_as]
         r_as.extend(ias)
         rlbl = "第 2 次 · 补跑通过" if disp == "retry_passed" else ("第 2 次 · 补跑未通过" if disp == "retry_failed" else ("Pi 复核（无法判定）" if is_inc else (("Pi 复核（确认通过）" if iok else "Pi 复核改判（通过）") if fp_ok else ("Pi 复核改判（失败）" if iok else "Pi 复核（确认失败）"))))
         rlbl_en = "Attempt 2 · Retry passed" if disp == "retry_passed" else ("Attempt 2 · Retry failed" if disp == "retry_failed" else ("Review (Inconclusive)" if is_inc else (("Review (Confirmed pass)" if iok else "Review override (Pass)") if fp_ok else ("Review override (Fail)" if iok else "Review (Confirmed fail)"))))
@@ -468,6 +539,8 @@ def build_unified_report_data(
     iw = float(sm["initial_wall_ms"]) if isinstance(sm.get("initial_wall_ms"), int | float) and float(sm["initial_wall_ms"]) > 0 else float(r_sum.get("wall_ms") or 1000.0)
     dur = max(max_vms + 500.0, iw) if not dur else (max_vms + 200.0 if dur < max_vms else float(dur))
 
+    exp_lang = str(r_sum.get("lang") or sm.get("lang") or r_plan.get("lang") or "").strip().lower()
+    init_en = (not exp_lang.startswith("zh")) if exp_lang else (not has_cjk(goal_t)) if goal_t else True
     stages_out, all_acts, all_as, prev_f, g_act, g_aid, cum_no_vid_ms = [], [], [], None, 0, 0, 0.0
     for si in sorted(set(pmap) | set(outs) | set(tmap)):
         ps, os_ = pmap.get(si, {}), outs.get(si, {})
@@ -576,7 +649,7 @@ def build_unified_report_data(
         rst = str(os_.get("status") or "").strip().lower() or ("skipped" if (not has_a and not st_acts) else ("fail" if fkp > 0 else "pass"))
         skp, inc = rst == "skipped", (rst != "skipped") and (rst in ("impossible", "inconclusive") or (av_low in ("impossible", "inconclusive") and rst != "pass"))
         rst, sok, roi_c = ("inconclusive" if inc else rst), (not skp) and ("inconclusive" if inc else rst) == "pass" and fkp == 0, list(as_.get("roi_crops") or ())
-        gfull, fh_str, nrev = mask_secrets(str(os_.get("goal") or ps.get("action") or ps.get("name") or "")), _forensics_html(os_, sok, roi_c, asset_prefix), bool(am.get("needs_review") is True) and sok
+        gfull, fh_str, nrev = mask_secrets(str(os_.get("goal") or ps.get("action") or ps.get("name") or "")), _forensics_html(os_, sok, roi_c, asset_prefix, is_en=init_en), bool(am.get("needs_review") is True) and sok
         st_title, st_sum = re.sub(r"\s+", " ", gfull).strip(), mask_secrets(clean_human_evidence(str(as_.get("why") or "")))
         stages_out.append({"index": si, "title": st_title or f"阶段 {si}", "titleEn": st_title or f"Stage {si}", "goal": gfull, "assert_spec": mask_secrets(spec), "ok": sok, "inconclusive": inc, "skipped": skp, "status": rst, "status_label": _STATUS_ZH.get(rst, rst or "未知"), "statusLabelEn": _STATUS_EN.get(rst, rst or "Unknown"), "forensics_path": str(os_.get("forensics_path") or "") if not sok else "", "has_forensics": bool(fh_str), "elapsed_ms": _f1(os_.get("elapsed_ms") or max(0.0, float(ve) - float(vs))), "video_start_ms": _f1(vs), "video_end_ms": _f1(ve), "local_video_start_ms": _f1(vs), "local_video_end_ms": _f1(ve), "video_source_id": "primary", "segment_index": 1, "segment_run_id": None, "segment_label": "", "segmentLabelEn": "", "is_segment_start": False, "summary": st_sum, "summaryEn": st_sum, "audit_observed": a_obs, "audit_model": mask_secrets(str(am.get("audit_model") or "").strip()), "audit_tier": int(as_.get("tier") or 0), "needs_review": nrev, "review_reason": mask_secrets(str(am.get("review_reason") or "").strip()) if nrev else "", "passed_assertions": pkp, "failed_assertions": fkp, "total_assertions": len(st_as), "assertions": sorted(st_as, key=lambda k: k["stage_kp_index"]), "actions": st_acts, "action_count": len(st_acts), "done_folded": dfold, "filmstrip": film, "roi_crops": roi_c, "_forensics_html": fh_str})
 
@@ -602,28 +675,35 @@ def build_unified_report_data(
         dur = max(dur, cum_no_vid_ms)
     pdur = float(dur)
     cum, svids, smeta, stools, sgoals, sfatals, all_as, r_as, r_acts, ret_p, ov_p, conf_p = _apply_segments_and_pi(run_dir, segs, pi, asset_prefix, stages_out, all_acts, all_as, pdur, g_act, g_aid, dfw, dfh)
+    rescued_rt = None
+    act_now = [s for s in stages_out if not s.get("skipped")]
+    if ((not act_now) or (all(int(s.get("action_count") or 0) == 0 for s in act_now) and bool(sfat))) and (res := _rescue_from_retry(run_dir, pi, asset_prefix, sfat, dfw, dfh)):
+        m_st, m_ac, m_as, m_dur, rescued_rt = res
+        r_as.extend(a for s in stages_out for a in s.get("assertions") or () if not a.get("ok"))
+        stages_out, all_acts, all_as, ret_p, cum = m_st, m_ac, m_as, len(m_st), max(cum, m_dur)
     dur, pi_smap = max(dur, cum), pi_review_stage_map(pi)
     v_srcs = [*([{"id": "primary", "label": "第 1 段 · 主录屏" if svids else "初次录屏", "labelEn": "Segment 1 · Primary" if svids else "Primary recording", "url": _url(asset_prefix, vrel), "duration_ms": _f1(pdur), "timeline_offset_ms": 0.0, "stage_indices": [int(s["index"]) for s in stages_out if int(s.get("segment_index") or 1) == 1], "is_segment": bool(svids)}] if hvid else []), *svids]
     for rt in (pi or {}).get("retries") or ():
-        if isinstance(rt, dict) and (rid := str(rt.get("retry_run_id") or "")) and (vp := normalize_run_relative_path(str(rt.get("video_path") or "").strip(), run_dir)) and (run_dir / vp).is_file():
-            rl, rl_en = "、".join(f"S{i}" for i in (rt.get("stage_indices") or ())), ", ".join(f"S{i}" for i in (rt.get("stage_indices") or ()))
-            v_srcs.append({"id": rid, "label": f"{rl} 补跑录屏" if rl else "补跑录屏", "labelEn": f"{rl_en} retry clip" if rl_en else "Retry clip", "url": _url(asset_prefix, vp), "duration_ms": _f1(_probe_video_duration_ms(run_dir / vp) or rt.get("video_duration_ms") or 1000.0), "stage_indices": list(rt.get("stage_indices") or []), "is_retry": True})
+        if isinstance(rt, dict) and (rid := str(rt.get("retry_run_id") or "")) and (vp := normalize_run_relative_path(str(rt.get("video_path") or (f"retries/{rid}/recording.mp4" if rescued_rt and rid == str(rescued_rt.get("retry_run_id") or "") else "")).strip(), run_dir)) and (run_dir / vp).is_file():
+            r_sids = list(rt.get("stage_indices") or []) or ([int(s["index"]) for s in stages_out] if rescued_rt and rid == str(rescued_rt.get("retry_run_id") or "") else [])
+            rl, rl_en = "、".join(f"S{i}" for i in r_sids), ", ".join(f"S{i}" for i in r_sids)
+            v_srcs.append({"id": rid, "label": f"{rl} 补跑录屏" if rl else "补跑录屏", "labelEn": f"{rl_en} retry clip" if rl_en else "Retry clip", "url": _url(asset_prefix, vp), "duration_ms": _f1(_probe_video_duration_ms(run_dir / vp) or rt.get("video_duration_ms") or 1000.0), "stage_indices": r_sids, "is_retry": True})
 
     inc_as, fail_as = [k for k in all_as if not k["ok"] and k.get("inconclusive")], [k for k in all_as if not k["ok"] and not k.get("inconclusive")]
     spool = [s for s in stages_out if not s.get("skipped")] or stages_out
     p_st, i_st, f_st = sum(s["ok"] for s in spool), sum(not s["ok"] and s.get("inconclusive") for s in spool), sum(not s["ok"] and not s.get("inconclusive") for s in spool)
     pi_ov = isinstance(pi, dict) and str(pi.get("verdict") or "").strip().lower() == "override_pass" and pi.get("overall_passed") is True and f_st == 0 and not fail_as
+    rescued = rescued_rt is not None and f_st == 0 and not fail_as and not inc_as and bool(spool)
     unres_s = (not pi_ov) and any(((m.get("passed") is False) or bool(m.get("fatal_error"))) and (not (so := [s for s in spool if int(s["index"]) in {int(x) for x in (m.get("stage_indices") or ())}]) or not all(s["ok"] for s in so) or not any(int(s["index"]) in pi_smap and bool(pi_smap[int(s["index"])].get("final_passed")) for s in so)) for m in smeta)
     pobjs = [s for s in spool if int(s.get("segment_index") or 1) == 1]
-    unres_p = (not pi_ov) and ((not pobjs and (bool(sfat) or siok is False)) or (bool(sfat) and (not all(s["ok"] for s in pobjs) or not any(int(s["index"]) in pi_smap and bool(pi_smap[int(s["index"])].get("final_passed")) for s in pobjs))))
+    unres_p = (not pi_ov and not rescued) and ((not pobjs and (bool(sfat) or siok is False)) or (bool(sfat) and (not all(s["ok"] for s in pobjs) or not any(int(s["index"]) in pi_smap and bool(pi_smap[int(s["index"])].get("final_passed")) for s in pobjs))))
     all_ok, pi_vl = (not fail_as and not inc_as and f_st == 0 and i_st == 0 and bool(spool) and not unres_s and not unres_p), str((pi or {}).get("verdict") or "").strip().lower()
     hfail = f_st > 0 or bool(fail_as) or unres_s or unres_p or pi_vl == "confirm_fail"
     inc_arg = max(i_st, len(inc_as)) or (1 if (pi_vl == "confirm_inconclusive" or str(r_sum.get("outcome") or "").lower() == "inconclusive") else 0)
-    exp_ok = bool(pi["overall_passed"]) and all_ok if isinstance(pi, dict) and pi.get("overall_passed") is not None else (bool(r_sum.get("ok", all_ok)) and all_ok if r_sum else all_ok)
+    exp_ok = True if (rescued and all_ok) else (bool(pi["overall_passed"]) and all_ok if isinstance(pi, dict) and pi.get("overall_passed") is not None else (bool(r_sum.get("ok", all_ok)) and all_ok if r_sum else all_ok))
     run_out = compute_run_outcome(passed_stages=p_st, failed_stages=1 if hfail else 0, inconclusive_stages=inc_arg, total_stages=len(spool), has_fatal_error=hfail, explicit_ok=exp_ok)
     init_a = fail_as[0] if fail_as else (inc_as[0] if inc_as else (all_as[0] if all_as else None))
     init_si = init_a["stage_index"] if init_a else next((s["index"] for s in spool if not s["ok"]), spool[0]["index"] if spool else 1)
-    from skydive_ext.engine.credentials import has_cjk
     from skydive_ext.extensions import get_active_extension
 
     rb = get_active_extension().report_branding
@@ -651,35 +731,12 @@ def build_unified_report_data(
     exp_lang = str(r_sum.get("lang") or sm.get("lang") or r_plan.get("lang") or "").strip().lower()
     default_lang = "zh-CN" if exp_lang.startswith("zh") else ("en" if exp_lang.startswith("en") else ("zh-CN" if has_cjk(str(goal_t or resolved_t or "")) else "en"))
     fs_ms = stages_out[0]["video_start_ms"] if stages_out else 0.0
-    exec_wall_ms = float(
-        r_sum.get("exec_wall_ms")
-        or sm.get("exec_wall_ms")
-        or (float(r_sum["exec_wall_sec"]) * 1000.0 if isinstance(r_sum.get("exec_wall_sec"), int | float) else 0.0)
-        or (float(sm["exec_wall_sec"]) * 1000.0 if isinstance(sm.get("exec_wall_sec"), int | float) else 0.0)
-        or r_sum.get("wall_ms")
-        or (float(r_sum["wall_sec"]) * 1000.0 if isinstance(r_sum.get("wall_sec"), int | float) else 0.0)
-        or dur
-    )
-    setup_wall_ms = float(
-        r_sum.get("setup_wall_ms")
-        or sm.get("setup_wall_ms")
-        or (float(r_sum["setup_wall_sec"]) * 1000.0 if isinstance(r_sum.get("setup_wall_sec"), int | float) else 0.0)
-        or (float(sm["setup_wall_sec"]) * 1000.0 if isinstance(sm.get("setup_wall_sec"), int | float) else 0.0)
-        or 0.0
-    )
-    raw_tot_wall = (
-        r_sum.get("total_wall_ms")
-        or sm.get("total_wall_ms")
-        or (float(r_sum["total_wall_sec"]) * 1000.0 if isinstance(r_sum.get("total_wall_sec"), int | float) else None)
-        or (float(sm["total_wall_sec"]) * 1000.0 if isinstance(sm.get("total_wall_sec"), int | float) else None)
-    )
-    total_wall_ms = (
-        float(raw_tot_wall)
-        if isinstance(raw_tot_wall, int | float) and float(raw_tot_wall) > 0
-        else max(exec_wall_ms + setup_wall_ms, exec_wall_ms)
-    )
-    if setup_wall_ms <= 0.0 and total_wall_ms > exec_wall_ms + 500.0:
-        setup_wall_ms = total_wall_ms - exec_wall_ms
+    _w = lambda s_k, ms_k: float(r_sum.get(ms_k) or sm.get(ms_k) or (float(r_sum[s_k]) * 1000.0 if isinstance(r_sum.get(s_k), int | float) else 0.0) or (float(sm[s_k]) * 1000.0 if isinstance(sm.get(s_k), int | float) else 0.0) or 0.0)  # noqa: E731
+    exec_wall_ms = _w("exec_wall_sec", "exec_wall_ms") or float(r_sum.get("wall_ms") or (float(r_sum["wall_sec"]) * 1000.0 if isinstance(r_sum.get("wall_sec"), int | float) else 0.0) or dur)
+    setup_wall_ms, raw_tot_wall = _w("setup_wall_sec", "setup_wall_ms"), _w("total_wall_sec", "total_wall_ms")
+    total_wall_ms = raw_tot_wall if raw_tot_wall > 0 else max(exec_wall_ms + setup_wall_ms, exec_wall_ms)
+    setup_wall_ms = (total_wall_ms - exec_wall_ms) if (setup_wall_ms <= 0.0 and total_wall_ms > exec_wall_ms + 500.0) else setup_wall_ms
+    app_tr = _norm_app_transitions(r_sum.get("app_transitions") or sm.get("app_transitions"))
     meta_d: dict[str, Any] = {
         "run_id": mask_secrets(run_id), "case_name": mask_secrets(case_name), "title": mask_secrets(resolved_t), "titleEn": mask_secrets(resolved_t_en),
         "defaultLang": default_lang, "platform": plat, "platform_label": eff_plat_map.get(plat, plat.upper()), "platformLabelEn": eff_plat_map.get(plat, plat.upper()),
@@ -687,7 +744,8 @@ def build_unified_report_data(
         "ok": run_out == "pass", "outcome": run_out, "inconclusive_count": i_st if i_st > 0 else (1 if run_out == "inconclusive" else 0),
         "inconclusive_stages": i_st, "inconclusive_assertions": len(inc_as), "has_write_action": normalize_has_write_action(sm, explicit=r_sum.get("has_write_action")),
         "retried_passed_count": ret_p, "overridden_count": ov_p, "confirmed_pass_count": conf_p, "needs_review_stages": sum(bool(s.get("needs_review")) for s in spool),
-        "fatal_error": "；".join([*([sfat] if sfat else []), *(z for z, _ in sfatals)]), "fatalErrorEn": "; ".join([*([sfat] if sfat else []), *(e for _, e in sfatals)]),
+        "fatal_error": "" if rescued else "；".join([*([sfat] if sfat else []), *(z for z, _ in sfatals)]), "fatalErrorEn": "" if rescued else "; ".join([*([sfat] if sfat else []), *(e for _, e in sfatals)]),
+        **({"initial_fatal_error": sfat} if rescued and sfat else {}), "app_transitions": app_tr,
         "total_tokens": extract_total_tokens(sm), "wall_ms": _f1(exec_wall_ms), "exec_wall_ms": _f1(exec_wall_ms), "setup_wall_ms": _f1(setup_wall_ms),
         "total_wall_ms": _f1(total_wall_ms), "total_wall_sec": round(total_wall_ms / 1000.0, 2), "duration_ms": _f1(dur),
         "setup_band_end_ms": _f1(fs_ms) if (fs_ms > 1500.0 and tools_sum) else 0.0, "fw": dfw, "fh": dfh,
@@ -738,7 +796,7 @@ _SHELL_HTML = (
     '<div class="app" data-layout="unified-cinema" data-platform="__PLATFORM__" data-outcome="__OUTCOME__">'
     '<header class="topbar"><div class="top-left">__BRAND_BADGE__<span class="platform-pill" id="platformPill"></span><h1 class="run-title" id="runTitle"></h1><span class="verdict-pill __VERDICT_CLS__" id="verdictPill">__VERDICT_TEXT__</span><span class="top-stats tnum" id="topStats"></span></div>'
     '<div class="top-right"><button type="button" class="fail-jumper press hidden" id="failJumper"></button><div class="lang-seg" id="langSeg" role="group" aria-label="Language"><button type="button" class="press" data-lang="en">EN</button><button type="button" class="press" data-lang="zh">中文</button></div><button type="button" class="top-btn icon-only press" id="themeBtn">☾</button><button type="button" class="top-btn press is-active" id="drawerToggleBtn">__LBL_DRAWER__</button><button type="button" class="top-btn press" id="metaBtn">__LBL_META__</button></div></header>'
-    '<div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="ledgerSlot">__LEDGER_HTML__</div>'
+    '<div id="fatalBannerSlot"></div><div id="strongReviewSlot"></div><div id="appBreadcrumbSlot" class="hidden"></div><div id="ledgerSlot">__LEDGER_HTML__</div>'
     '<main class="workspace"><section class="cinema"><div class="canvas-stage" id="canvasStage"></div><div class="context-bar" id="contextBar"></div>'
     '<div class="filmstrip-wrap hidden" id="filmstripWrap"><div class="filmstrip-label">__LBL_FILM__<span id="filmstripCount" class="tnum"></span></div><div class="filmstrip-scroll" id="filmstripScroll"></div></div>'
     '<div class="dock" id="dock"><div class="dock-sources hidden" id="dockSources"></div><div class="timeline-box" id="timelineBox"><div class="pins-layer" id="pinsLayer"></div><div class="track-hit" id="trackHit" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Timeline scrubber"><div class="playhead" id="playhead" style="left:0%"></div></div><div class="chapter-labels" id="chapterLabels"></div></div>'
@@ -831,78 +889,40 @@ def render_unified_html_report(
 
     ext = get_active_extension()
     rb = ext.report_branding
-    ext_theme = (
-        ReportBrandTheme(
-            report_title_suffix=rb.report_title_suffix or _DEFAULT_BRAND_THEME.report_title_suffix,
-            default_report_title=rb.default_report_title or _DEFAULT_BRAND_THEME.default_report_title,
-            default_theme=rb.default_theme,
-            extra_css=rb.extra_css,
-            brand_label=rb.brand_label,
-        )
-        if rb is not None
-        else None
-    )
-    theme = brand_theme or _REGISTERED_BRAND_THEME or ext_theme or _DEFAULT_BRAND_THEME
-    run_path = Path(run_dir)
-    data = build_unified_report_data(
-        run_path,
-        title=title,
-        asset_prefix=asset_prefix,
-        default_title=theme.default_report_title,
-    )
+    ext_theme = ReportBrandTheme(
+        report_title_suffix=rb.report_title_suffix or _DEFAULT_BRAND_THEME.report_title_suffix,
+        default_report_title=rb.default_report_title or _DEFAULT_BRAND_THEME.default_report_title,
+        default_theme=rb.default_theme, extra_css=rb.extra_css, brand_label=rb.brand_label,
+    ) if rb is not None else None
+    theme, run_path = brand_theme or _REGISTERED_BRAND_THEME or ext_theme or _DEFAULT_BRAND_THEME, Path(run_dir)
+    data = build_unified_report_data(run_path, title=title, asset_prefix=asset_prefix, default_title=theme.default_report_title)
     forensics = "".join(f'<div data-forensics-stage="{int(s["index"])}">{b}</div>' for s in data["stages"] if (b := s.pop("_forensics_html", "")))
     vid_url = _safe_href(data["meta"]["video_url"])
     vid_slot = f'<div class="hidden"><video id="run-video" preload="metadata" playsinline muted src="{html.escape(vid_url, quote=True)}"></video></div>' if (data["meta"]["has_video"] and vid_url) else ""
     vcls, vtxt = format_report_verdict_pill(data["meta"])
-    sr = data.get("strong_review")
-    sr_json = _safe_embed_json(sr) if isinstance(sr, dict) and sr else ""
-    sr_data_tag = (
-        f'<script id="anyscreendive-strong-review-data" type="application/json">{sr_json}</script>\n'
-        if sr_json else ""
-    )
-    sr_bootstrap = (
-        "window.__STRONG_REVIEW__ = JSON.parse(document.getElementById('anyscreendive-strong-review-data').textContent || 'null');\n"
-        if sr_json else ""
-    )
-    alt_links = (
-        ('<link rel="alternate" type="application/json" title="Pi Review" href="./pi-review.json" />' if (run_path / "pi-review.json").is_file() else "")
-        + ('<link rel="alternate" type="application/json" title="Strong Review" href="./strong-review.json" />' if (run_path / "strong-review.json").is_file() else "")
-    )
+    sr_json = _safe_embed_json(sr) if isinstance(sr := data.get("strong_review"), dict) and sr else ""
+    sr_data_tag = f'<script id="anyscreendive-strong-review-data" type="application/json">{sr_json}</script>\n' if sr_json else ""
+    sr_bootstrap = "window.__STRONG_REVIEW__ = JSON.parse(document.getElementById('anyscreendive-strong-review-data').textContent || 'null');\n" if sr_json else ""
+    alt_links = ('<link rel="alternate" type="application/json" title="Pi Review" href="./pi-review.json" />' if (run_path / "pi-review.json").is_file() else "") + ('<link rel="alternate" type="application/json" title="Strong Review" href="./strong-review.json" />' if (run_path / "strong-review.json").is_file() else "")
     html_lang = str(data["meta"].get("defaultLang") or ("zh-CN" if has_cjk(str(data["meta"].get("goal") or data["meta"].get("title") or "")) else "en"))
     is_en = not html_lang.lower().startswith("zh")
-    if is_en:
-        vtxt = str(data["meta"].get("verdictLabelEn") or vtxt)
+    vtxt = str(data["meta"].get("verdictLabelEn") or vtxt) if is_en else vtxt
     vcss, vjs = _load_report_viewer_assets()
-    if theme.extra_css.strip():
-        vcss = f"{vcss}\n{re.sub(r'</style', r'<\\/style', theme.extra_css, flags=re.IGNORECASE)}"
-    suffix = theme.report_title_suffix.strip()
-    base_title = str((data["meta"].get("titleEn") if is_en else data["meta"].get("title")) or data["meta"]["title"])
-    page_title = f"{base_title} · {suffix}" if suffix else base_title
-    default_theme = "dark" if theme.default_theme == "dark" else "light"
+    vcss = f"{vcss}\n{re.sub(r'</style', r'<\\/style', theme.extra_css, flags=re.IGNORECASE)}" if theme.extra_css.strip() else vcss
+    suffix, base_title = theme.report_title_suffix.strip(), str((data["meta"].get("titleEn") if is_en else data["meta"].get("title")) or data["meta"]["title"])
+    page_title, default_theme = (f"{base_title} · {suffix}" if suffix else base_title), ("dark" if theme.default_theme == "dark" else "light")
     brand_badge = f'<span class="brand-badge">{html.escape(theme.brand_label.strip(), quote=True)}</span>' if theme.brand_label.strip() else ""
     tokens = {
-        "__HTML_LANG__": html_lang,
-        "__DEFAULT_THEME__": default_theme,
-        "__BRAND_BADGE__": brand_badge,
-        "__PAGE_TITLE__": html.escape(page_title, quote=True),
-        "__OPTIONAL_ALT_LINKS__": alt_links,
-        "__VIEWER_CSS__": vcss,
+        "__HTML_LANG__": html_lang, "__DEFAULT_THEME__": default_theme, "__BRAND_BADGE__": brand_badge,
+        "__PAGE_TITLE__": html.escape(page_title, quote=True), "__OPTIONAL_ALT_LINKS__": alt_links, "__VIEWER_CSS__": vcss,
         "__PLATFORM__": html.escape(str(data["meta"]["platform"] or "unknown"), quote=True),
         "__OUTCOME__": html.escape(str(data["meta"].get("outcome") or "fail"), quote=True),
-        "__VERDICT_CLS__": vcls,
-        "__VERDICT_TEXT__": html.escape(vtxt, quote=True),
-        "__LBL_DRAWER__": "Inspector" if is_en else "详情侧栏",
-        "__LBL_META__": "Metadata" if is_en else "元信息",
-        "__LBL_FILM__": "Keyframes" if is_en else "关键画面",
-        "__LBL_TAB_AS__": "Assertions" if is_en else "断言核验",
-        "__LBL_TAB_AC__": "AI Actions" if is_en else "AI 动作",
-        "__VIDEO_PRELOAD_SLOT__": vid_slot,
-        "__FORENSICS_HTML__": forensics,
-        "__LEDGER_HTML__": render_ledger_html(data["meta"].get("cross_stage_ledger") or [], asset_prefix=asset_prefix),
-        "__REPORT_JSON__": _safe_embed_json(data),
-        "__STRONG_REVIEW_DATA__": sr_data_tag,
-        "__STRONG_REVIEW_BOOTSTRAP__": sr_bootstrap,
-        "__VIEWER_JS__": vjs,
+        "__VERDICT_CLS__": vcls, "__VERDICT_TEXT__": html.escape(vtxt, quote=True),
+        "__LBL_DRAWER__": "Inspector" if is_en else "详情侧栏", "__LBL_META__": "Metadata" if is_en else "元信息",
+        "__LBL_FILM__": "Keyframes" if is_en else "关键画面", "__LBL_TAB_AS__": "Assertions" if is_en else "断言核验",
+        "__LBL_TAB_AC__": "AI Actions" if is_en else "AI 动作", "__VIDEO_PRELOAD_SLOT__": vid_slot,
+        "__FORENSICS_HTML__": forensics, "__LEDGER_HTML__": render_ledger_html(data["meta"].get("cross_stage_ledger") or [], asset_prefix=asset_prefix),
+        "__REPORT_JSON__": _safe_embed_json(data), "__STRONG_REVIEW_DATA__": sr_data_tag, "__STRONG_REVIEW_BOOTSTRAP__": sr_bootstrap, "__VIEWER_JS__": vjs,
     }
     doc = re.sub(r"__[A-Z0-9_]+__", lambda m: tokens.get(m.group(0), m.group(0)), _SHELL_HTML)
     if rb is not None and rb.transform_report_html is not None:

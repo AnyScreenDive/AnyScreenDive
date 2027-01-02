@@ -9,6 +9,7 @@ import type { LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { applyPiStreamRequestBounds, createSessionFetch } from "../llm/stream-fetch.ts";
 import { fileExists } from "../shared/utils.ts";
+import { shouldEnterPiSummaryWrapUp } from "../skydive/budget.ts";
 import {
   createBridgedOspPluginTools,
   createHostTools,
@@ -153,6 +154,7 @@ export interface BuildPiSessionDeps {
     | undefined;
   readonly onSessionEvent: (event: Record<string, unknown>) => void;
   readonly getStatefulKvCache: () => boolean;
+  readonly persistImage?: HostToolsContext["persistImage"];
 }
 
 export interface BuiltPiSession {
@@ -223,6 +225,7 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     getOriginalUserPrompt: deps.getLastUserPrompt,
     getTaskDeadlineMs: deps.getActiveDeadlineMs,
     getTaskTimeoutSec: deps.getActiveTaskTimeoutSec,
+    ...(deps.persistImage ? { persistImage: deps.persistImage } : {}),
     diagnoseDevice: opts.diagnoseDevice && ((input, signal) => opts.diagnoseDevice!(deps.getCurrentBinding(), input, signal)),
     recordRunReview: opts.recordRunReview && ((input, signal) =>
       opts.recordRunReview!({ ...input, runId: input.runId ?? deps.getLastPriorRunId() }, signal)),
@@ -346,7 +349,18 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     id: "anyscreendive-session-hooks",
     name: "anyscreendive-session-hooks",
     factory: (pi: { on?: (event: string, fn: (...args: unknown[]) => unknown) => void }) => {
-      pi.on?.("before_tool_call", () => deps.askUserState.onBeforeToolCall());
+      pi.on?.("before_tool_call", () => {
+        const askBlock = deps.askUserState.onBeforeToolCall();
+        if (askBlock) return askBlock;
+        const wrapUp = shouldEnterPiSummaryWrapUp(deps.getActiveDeadlineMs(), deps.getActiveTaskTimeoutSec());
+        if (wrapUp.active) {
+          return {
+            block: true,
+            reason: `TASK_SUMMARY_RESERVE_ACTIVE: Only ${Math.ceil(wrapUp.remainingSec)}s remain (reserve=${wrapUp.reserveSec}s). Stop calling tools immediately and produce your final non-empty summary from already-gathered evidence before the deadline.`,
+          };
+        }
+        return undefined;
+      });
       pi.on?.("tool_result", (ev: unknown) => {
         const rec = ev as Parameters<typeof trimHandler>[0];
         const guarded = deps.onToolResultGuard(rec);

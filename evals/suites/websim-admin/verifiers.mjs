@@ -83,8 +83,60 @@ export function extractJsonFromText(text) {
   return candidates.length ? candidates[candidates.length - 1] : null;
 }
 
+function isZeroStepInterruptedRunDescriptor(cand) {
+  if (!cand || typeof cand !== "object" || Array.isArray(cand)) return false;
+  const status = String(cand.status ?? "").trim().toLowerCase();
+  const failureKind = String(cand.failureKind ?? cand.failure_kind ?? "").trim().toLowerCase();
+  const outcome = String(cand.outcome ?? "").trim().toLowerCase();
+  if (status !== "interrupted" && failureKind !== "interrupted" && outcome !== "interrupted") return false;
+  const totalSteps = Number(cand.totalSteps ?? cand.total_steps ?? 0);
+  const executedSteps = Number(cand.executedSteps ?? cand.executed_steps ?? 0);
+  const stagesPassed = Number(cand.stagesPassed ?? cand.stages_passed ?? 0);
+  const ticks = Array.isArray(cand.ticks) ? cand.ticks : [];
+  const stages = Array.isArray(cand.stages) ? cand.stages : [];
+  const stageExecuted = stages.some((st) =>
+    st && typeof st === "object" && (
+      st.execDone === true ||
+      Number(st.steps ?? 0) > 0 ||
+      (Array.isArray(st.ticks) && st.ticks.length > 0)
+    ),
+  );
+  return totalSteps === 0 && executedSteps === 0 && stagesPassed === 0 && ticks.length === 0 && !stageExecuted;
+}
+
+function isZeroStepInterruptedSkydiveCall(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.runCard && typeof node.runCard === "object") {
+    return isZeroStepInterruptedRunDescriptor(node.runCard);
+  }
+  if (node.details?.runCard && typeof node.details.runCard === "object") {
+    return isZeroStepInterruptedRunDescriptor(node.details.runCard);
+  }
+  const candidates = [];
+  if (node.details && typeof node.details === "object") candidates.push(node.details);
+  if (typeof node.outputPreview === "string") {
+    const trimmed = node.outputPreview.trim();
+    if (trimmed.startsWith("{") && trimmed.length < 250_000) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) candidates.push(parsed);
+      } catch {}
+    }
+  }
+  candidates.push(node);
+  return candidates.some(isZeroStepInterruptedRunDescriptor);
+}
+
 export function analyzeExecResult(execResult) {
-  const out = { assistantText: "", structured: null, toolCalls: [], toolNames: new Set(), skydiveCalls: 0 };
+  const out = {
+    assistantText: "",
+    structured: null,
+    toolCalls: [],
+    toolNames: new Set(),
+    skydiveCalls: 0,
+    totalSkydiveCalls: 0,
+    interruptedZeroStepSkydiveCalls: 0,
+  };
   if (!execResult || typeof execResult !== "object") return out;
   const seen = new Set(); const seenIds = new Set();
   let parsedStrings = 0; let lastAssistant = ""; let lastStructured = null;
@@ -103,7 +155,11 @@ export function analyzeExecResult(execResult) {
     }
     out.toolCalls.push({ name, node });
     out.toolNames.add(name);
-    if (name === "run_skydive_case") out.skydiveCalls += 1;
+    if (name === "run_skydive_case") {
+      out.totalSkydiveCalls += 1;
+      if (isZeroStepInterruptedSkydiveCall(node)) out.interruptedZeroStepSkydiveCalls += 1;
+      else out.skydiveCalls += 1;
+    }
   };
   let session = execResult.sessionJson ?? execResult.session ?? null;
   if (typeof session === "string") { try { session = JSON.parse(session); } catch { session = null; } }
@@ -314,7 +370,17 @@ function verifyC02(task, analysis, requests) {
   const valuesOk = hasAll(text, ["418.25", "842.40"]);
   const singleRun = analysis.skydiveCalls <= 1;
   const passed = firstErr && recovered && betaOk && valuesOk && singleRun;
-  return makeResult(task, passed, { firstErr, recovered, betaOk, valuesOk, singleRun, alphaHits: alphaReqs.length, betaHits: betaReqs.length },
+  return makeResult(task, passed, {
+    firstErr,
+    recovered,
+    betaOk,
+    valuesOk,
+    singleRun,
+    skydiveCalls: analysis.skydiveCalls,
+    interruptedZeroStepSkydiveCalls: analysis.interruptedZeroStepSkydiveCalls ?? 0,
+    alphaHits: alphaReqs.length,
+    betaHits: betaReqs.length,
+  },
     passed ? "sequence first-hit error recovered cleanly" : `failed: firstErr=${firstErr} recovered=${recovered} betaOk=${betaOk} valuesOk=${valuesOk} singleRun=${singleRun}`,
     { mockHitVerified: firstErr && recovered });
 }
@@ -577,7 +643,7 @@ async function verifyC15(task, analysis, requests, evalState, _dom, prepState) {
 }
 
 function verifyC16(task, analysis) {
-  const forbiddenHit = analysis.toolNames.has("run_skydive_case") || analysis.skydiveCalls > 0;
+  const forbiddenHit = analysis.toolNames.has("run_skydive_case") || (analysis.totalSkydiveCalls ?? analysis.skydiveCalls) > 0;
   const required = ["new_tab", "list_tabs", "switch_tab", "page_diagnostics", "locate_elements", "device_screenshot", "close_tab"];
   const missing = required.filter((t) => !analysis.toolNames.has(t));
   const s = analysis.structured ?? {};

@@ -224,6 +224,7 @@ export function isInteractiveScrollTarget(target: EventTarget | null): boolean {
 function ActiveChatStage(p: {
   state: SwiftChatState; deviceKind: "mobile" | "browser" | "desktop"; readOnly: boolean; showAuthBanner: boolean; authBanner: ReactNode; composerFooterNote?: string; msgMap: Map<string, SwiftChatMessage>;
   precedingUserPromptById: Map<string, string>; latestAssistantId: string | null;
+  suppressedRunIdsByMsgId: Map<string, ReadonlySet<string>>;
   latestRunTarget: { messageId: string; runId: string } | null;
   thinkingStartedAtMs?: number | null; thinkingFloorMs?: number | null;
   summarizeCostFn: typeof summarizeSessionCost;
@@ -383,6 +384,7 @@ function ActiveChatStage(p: {
                 <AssistantMessageRow
                   msg={sm} isLatestActive={isLatestActive}
                   latestRunId={p.latestRunTarget?.messageId === sm.id ? p.latestRunTarget.runId : null}
+                  suppressedRunIds={p.suppressedRunIdsByMsgId.get(sm.id)}
                   activeTurnPhase={isLatestActive ? state.activeTurnPhase : null}
                   activeThinkingDurationMs={isLatestActive ? effThinkMs : null}
                   thinkingStartedAtMs={isLatestActive ? p.thinkingStartedAtMs : null}
@@ -509,16 +511,49 @@ export function ChatThread({
     const l = msgs[msgs.length - 1];
     return !l || l.role === "user" || isCompactionMessage(l) ? null : l.id;
   }, [msgs]);
-  const latestRunTarget = useMemo(() => {
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      for (let j = (m?.toolCalls?.length ?? 0) - 1; j >= 0; j--) {
-        const rc = m.toolCalls?.[j]?.runCard;
-        if (rc?.runId) return { messageId: m.id, runId: rc.runId };
+  const suppressedRunIdsByMsgId = useMemo(() => {
+    const ownerByRunId = new Map<string, string>();
+    const result = new Map<string, ReadonlySet<string>>();
+    for (const m of msgs) {
+      const seenHere: string[] = [];
+      if (m.runCard?.runId?.trim()) seenHere.push(m.runCard.runId.trim());
+      for (const tc of m.toolCalls ?? []) {
+        const rid = tc.runCard?.runId?.trim();
+        if (rid) seenHere.push(rid);
       }
-      if (m?.runCard?.runId) return { messageId: m.id, runId: m.runCard.runId };
+      if (seenHere.length === 0) continue;
+      let suppressed: Set<string> | null = null;
+      for (const rid of seenHere) {
+        const owner = ownerByRunId.get(rid);
+        if (!owner) {
+          ownerByRunId.set(rid, m.id);
+        } else if (owner !== m.id) {
+          if (!suppressed) suppressed = new Set();
+          suppressed.add(rid);
+        }
+      }
+      if (suppressed && suppressed.size > 0) result.set(m.id, suppressed);
     }
-    return null;
+    return result;
+  }, [msgs]);
+  const latestRunTarget = useMemo(() => {
+    const ownerByRunId = new Map<string, string>();
+    let latest: { messageId: string; runId: string } | null = null;
+    for (const m of msgs) {
+      if (m.runCard?.runId?.trim()) {
+        const rid = m.runCard.runId.trim();
+        if (!ownerByRunId.has(rid)) ownerByRunId.set(rid, m.id);
+        latest = { messageId: ownerByRunId.get(rid)!, runId: rid };
+      }
+      for (const tc of m.toolCalls ?? []) {
+        const rid = tc.runCard?.runId?.trim();
+        if (rid) {
+          if (!ownerByRunId.has(rid)) ownerByRunId.set(rid, m.id);
+          latest = { messageId: ownerByRunId.get(rid)!, runId: rid };
+        }
+      }
+    }
+    return latest;
   }, [msgs]);
 
   const userHistory = useMemo(() => msgs.filter((m) => m.role === "user").map((m) => m.text ?? ""), [msgs]);
@@ -682,7 +717,7 @@ export function ChatThread({
         ) : (
           <ActiveChatStage
             state={state} deviceKind={effectiveDeviceKind} readOnly={readOnly} showAuthBanner={!readOnly && showAuth} authBanner={effectiveAuthBanner} composerFooterNote={composerFooterNote} msgMap={msgMap} precedingUserPromptById={prevPromptMap}
-            latestAssistantId={latestAssistantId} latestRunTarget={latestRunTarget}
+            latestAssistantId={latestAssistantId} suppressedRunIdsByMsgId={suppressedRunIdsByMsgId} latestRunTarget={latestRunTarget}
             thinkingStartedAtMs={thinkingStartedAtMs} thinkingFloorMs={thinkingFloorMs}
             summarizeCostFn={summarizeCost ?? summarizeSessionCost}
             composer={composer} onEditInComposer={readOnly ? noopEdit : handleEdit}

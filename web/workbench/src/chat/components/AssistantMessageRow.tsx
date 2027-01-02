@@ -3,6 +3,7 @@ import { memo, useMemo, useState } from "react";
 import { useChatLang } from "../lib/chatI18n";
 import { formatCompactionTokenDelta } from "../lib/contextUsage";
 import { buildProcessTimeline } from "../lib/processSummary";
+import { parseSingleLineJsonObject } from "../lib/toolSummaryFormatters";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
 import type { SwiftChatMessage, TurnPhase } from "../types";
@@ -11,6 +12,7 @@ import { formatDurationMs, formatTokenUsage } from "./aguiNormalizer";
 import { RejectedCard } from "./RejectedCard";
 import { RichEditorialText } from "./RichEditorialText";
 import { RunCard } from "./RunCard";
+import { StructuredJsonSummary } from "./StructuredJsonSummary";
 import { maxOptionalMs, ThinkingDrawer } from "./ThinkingDrawer";
 import { ToolTimeline } from "./ToolTimeline";
 
@@ -80,6 +82,7 @@ export const CompactionDividerRow = memo(function CompactionDividerRow({ msg }: 
 
 export const AssistantMessageRow = memo(function AssistantMessageRow(p: {
   msg: SwiftChatMessage; isLatestActive: boolean; latestRunId?: string | null;
+  suppressedRunIds?: ReadonlySet<string>;
   activeTurnPhase?: TurnPhase | null; activeThinkingDurationMs?: number | null;
   thinkingStartedAtMs?: number | null; deviceKind?: "mobile" | "browser" | "desktop";
   canRetry: boolean; retryPrompt?: string;
@@ -95,15 +98,23 @@ export const AssistantMessageRow = memo(function AssistantMessageRow(p: {
   const isThinkingNow = isLatestActive && effectivePhase === "thinking";
   const isStreamingNow = isLatestActive && (effectivePhase === "streaming" || p.activeTurnPhase === "streaming") && hasText;
   const thinkingMs = isLatestActive ? maxOptionalMs(msg.thinkingDurationMs, p.activeThinkingDurationMs) : msg.thinkingDurationMs;
+  const structuredJson = useMemo(
+    () => (hasText && !isStreamingNow ? parseSingleLineJsonObject(msg.text) : null),
+    [hasText, isStreamingNow, msg.text],
+  );
+  const isRunCardSuppressed = Boolean(msg.runCard?.runId && p.suppressedRunIds?.has(msg.runCard.runId.trim()));
   const timeline = useMemo(
     () => (msg.role === "assistantTurn" ? buildProcessTimeline(toolCalls, {
       absorbThinking: false,
-      deviceKind: p.deviceKind, isFailedTurn, primaryRunCards: msg.runCard ? [msg.runCard] : undefined,
+      deviceKind: p.deviceKind, isFailedTurn,
+      primaryRunCards: msg.runCard && !isRunCardSuppressed ? [msg.runCard] : undefined,
+      suppressedRunIds: p.suppressedRunIds,
     }) : null),
-    [msg.role, toolCalls, p.deviceKind, isFailedTurn, msg.runCard],
+    [msg.role, toolCalls, p.deviceKind, isFailedTurn, msg.runCard, isRunCardSuppressed, p.suppressedRunIds],
   );
   if (msg.role === "caseCheckRejected") return <RejectedCard message={msg} onEditInComposer={p.onEditInComposer} />;
   if (msg.role === "assistantRun" && msg.runCard) {
+    if (isRunCardSuppressed) return null;
     return <RunCard card={msg.runCard} isTurnActive={isLatestActive} isLatestRun={Boolean(p.latestRunId && msg.runCard.runId === p.latestRunId)} />;
   }
   const body = (
@@ -111,7 +122,11 @@ export const AssistantMessageRow = memo(function AssistantMessageRow(p: {
       {msg.role !== "assistantTurn" && surfaces.length > 0 && <AgUiSurfaceList surfaces={surfaces} onEditInComposer={p.onEditInComposer} />}
       {hasText && (
         <div className="w-full px-0.5">
-          <RichEditorialText text={msg.text} size="md" richSemantics isStreaming={isStreamingNow} />
+          {structuredJson ? (
+            <StructuredJsonSummary data={structuredJson} />
+          ) : (
+            <RichEditorialText text={msg.text} size="md" richSemantics isStreaming={isStreamingNow} />
+          )}
         </div>
       )}
       {!isLatestActive && <AssistantFooterBar msg={msg} canRetry={p.canRetry} retryPrompt={p.retryPrompt} onRetry={p.onRetry} />}

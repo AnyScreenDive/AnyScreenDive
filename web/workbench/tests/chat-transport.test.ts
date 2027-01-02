@@ -9,9 +9,19 @@ import {
   normalizePersistedMessage,
 } from "../src/chat/lib/coreWsTransport.ts";
 import { createWebShellCapabilities, dispatchToShell } from "../src/chat/lib/hostShell.ts";
-import { buildProcessTimeline } from "../src/chat/lib/processSummary.ts";
+import { buildProcessTimeline, formatProcessFailureSummary } from "../src/chat/lib/processSummary.ts";
 import { safeChatUrl, safeImageUrl } from "../src/chat/lib/safeUrl.ts";
 import { getPlatformStarterPrompts } from "../src/chat/lib/starterPrompts.ts";
+import {
+  extractToolImageUrl,
+  formatHumanOspTool,
+  formatUserReplyDisplay,
+  isAskUserConfirmationPause,
+  parseSingleLineJsonObject,
+  stripHostFilesystemPaths,
+} from "../src/chat/lib/toolSummaryFormatters.ts";
+import { formatSessionTitle } from "../src/components/sessionHelpers.ts";
+import { i18n, setAppLanguage } from "../src/i18n/index.ts";
 import { INITIAL_STATE, type SwiftChatState } from "../src/chat/types.ts";
 
 it("forwards direct and dispatched report, settings, and transcript actions once to the embedded host", () => {
@@ -474,5 +484,70 @@ describe("chat transport AG-UI reducer and persistence", () => {
       for (const s of sockets) s.destroy();
       server.close();
     }
+  });
+
+  it("formats clean session titles, human tool labels, ask_user pauses, cross-turn run dedup, and JSON summaries", async () => {
+    assert.equal(
+      formatSessionTitle("https://example.org/orders?tab=all\nCheck payout ledger balance. Extra details here.", "sess-1", "New"),
+      "Check payout ledger balance.",
+    );
+    assert.equal(
+      formatSessionTitle("Verify multi-word truncation boundary never slices inside finalwordtoken", "sess-2", "New"),
+      "Verify multi-word truncation boundary never…",
+    );
+    assert.equal(formatSessionTitle("https://example.org/dashboard", "sess-3", "New"), "example.org/dashboard");
+
+    // W2-02: Cross-turn runId never clones a duplicate RunCard onto Turn 2.
+    const card = { runId: "run-cross", status: "passed", isTerminal: true, stagesPassed: 1, totalStages: 1, stages: [], ticks: [] };
+    let r = applyAgUiEventToState(INITIAL_STATE, null, { type: "TOOL_CALL_START", toolCallId: "tc-1", toolCallName: "run_skydive_case" }, "turn-1", 100);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TOOL_CALL_RESULT", toolCallId: "tc-1", ok: true, runCard: card }, "turn-1", 200);
+    r = applyAgUiEventToState(r.state, null, { type: "RUN_FINISHED" }, "turn-1", 210);
+    r = applyAgUiEventToState(r.state, null, { type: "TOOL_CALL_START", toolCallId: "tc-2", toolCallName: "record_run_review" }, "turn-2", 300);
+    r = applyAgUiEventToState(r.state, r.activeAssistantMsgId, { type: "TOOL_CALL_RESULT", toolCallId: "tc-2", ok: true, runCard: card }, "turn-2", 400);
+    assert.equal(r.state.messages[0]?.runCard?.runId, "run-cross");
+    assert.equal(r.state.messages[1]?.runCard, undefined);
+    assert.equal(r.state.messages[1]?.toolCalls?.[0]?.runCard, undefined);
+    const suppressedTl = buildProcessTimeline(
+      [{ id: "tc-dup", toolName: "record_run_review", argsSummary: "review", status: "done", runCard: card }] as never,
+      { suppressedRunIds: new Set(["run-cross"]) },
+    );
+    assert.equal(suppressedTl.entries[0]?.kind, "cluster");
+
+    // W2-03: ask_user NEEDS_INPUT exit=3 is a confirmation pause, not an error.
+    let askState = applyAgUiEventToState(INITIAL_STATE, null, { type: "TOOL_CALL_START", toolCallId: "tc-ask", toolCallName: "ask_user" }, "t-ask", 10);
+    askState = applyAgUiEventToState(askState.state, askState.activeAssistantMsgId, {
+      type: "TOOL_CALL_RESULT",
+      toolCallId: "tc-ask",
+      ok: false,
+      content: "NEEDS_INPUT: waiting for caller via --session-id and --answer",
+      details: { ok: false, status: "needs_input", exitCode: 3 },
+    }, "t-ask", 20);
+    const askTc = askState.state.messages[0]?.toolCalls?.[0]!;
+    assert.equal(askTc.status, "done");
+    assert.equal(askTc.phase, "needs_input");
+    assert.equal(isAskUserConfirmationPause(askTc), true);
+    assert.equal(formatProcessFailureSummary({ items: [{ ...askTc, status: "error" }] }), null);
+
+    try {
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      assert.equal(formatUserReplyDisplay("User answered: yes"), "用户回复：是");
+      assert.equal(formatUserReplyDisplay("User answered: no"), "用户回复：否");
+      assert.deepEqual(
+        formatHumanOspTool("osp_chrome_cdp_locate_elements", "limit, text", JSON.stringify({ text: "Entity Selector", limit: 5 })),
+        { label: '定位元素 "Entity Selector"', summary: "" },
+      );
+      assert.deepEqual(formatHumanOspTool("device_control", "input", "{}"), { label: "点击 / 输入文本", summary: "" });
+      assert.deepEqual(formatHumanOspTool("osp_chrome_cdp_get_page_text", "", "{}"), { label: "读取页面文本", summary: "" });
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
+
+    assert.equal(stripHostFilesystemPaths("Saved [image/jpeg] /opt/runner/shots/frame_01.jpg"), "Saved frame_01.jpg");
+    assert.equal(extractToolImageUrl({ outputPreview: "Image: /chat-media/abc123.jpg" }), "/chat-media/abc123.jpg");
+    assert.equal(extractToolImageUrl({ outputPreview: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" }), null);
+    assert.deepEqual(parseSingleLineJsonObject('{"verdict":"pass","count":2}'), { verdict: "pass", count: 2 });
+    assert.equal(parseSingleLineJsonObject("Plain summary text"), null);
   });
 });

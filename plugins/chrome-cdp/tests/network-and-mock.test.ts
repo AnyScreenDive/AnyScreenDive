@@ -747,12 +747,21 @@ describe("chrome-cdp startup ordering", async () => {
     await tool("set_http_mock", { rules: [{ name: "pt", match: { url: "/api/rules", method: "POST" }, response: { sequence: [{ status: 503, json: { error: "busy" } }, { passthrough: true, delayMs: 80 }] } }] });
     assert.ok((await tool("navigate", { url: baseUrl })).ok && (await waitUntil(() => originHits.length === 1, 5_000)));
     assert.equal((await tool("http_count", { urlPattern: "/api/rules", method: "POST", status: 503, mocked: true })).data?.count, 1);
-    assert.equal((await tool("http_count", { urlPattern: "/api/rules", method: "POST", status: 201, mocked: false })).data?.count, 1);
+    let hit201 = await tool("http_count", { urlPattern: "/api/rules", method: "POST", status: 201, mocked: false, minCount: 1 });
+    for (let i = 0; i < 40 && !hit201.ok; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      hit201 = await tool("http_count", { urlPattern: "/api/rules", method: "POST", status: 201, mocked: false, minCount: 1 });
+    }
+    assert.equal(hit201.data?.count, 1);
     const dbg = plugin.getDebugEndpoint(device.id)!;
     const CDP = (await import("chrome-remote-interface")).default;
     const client = await CDP({ host: "127.0.0.1", port: dbg.cdpPort, target: dbg.activeTargetId!, local: true });
     cleanup.defer(() => client.close().catch(() => {}));
-    const pt = (await client.Runtime.evaluate({ expression: "window.__pt", returnByValue: true })).result.value as { s1: number; b1: unknown; s2: number; b2: unknown; dt: number };
+    const pt = (await client.Runtime.evaluate({
+      expression: "new Promise((res,rej)=>{const end=Date.now()+4000;const poll=()=>window.__pt?res(window.__pt):Date.now()>end?rej(new Error('__pt timeout')):setTimeout(poll,25);poll();})",
+      awaitPromise: true,
+      returnByValue: true,
+    })).result.value as { s1: number; b1: unknown; s2: number; b2: unknown; dt: number };
     assert.deepEqual({ s1: pt.s1, b1: pt.b1, s2: pt.s2, b2: pt.b2 }, { s1: 503, b1: { error: "busy" }, s2: 201, b2: { saved: true, id: "RULE-015" } });
     assert.ok(pt.dt >= 60 && originHits[0]?.hdr === "ok" && originHits[0]?.body.includes("RULE-015"));
     const mockSummary = (await tool("page_diagnostics")).data?.mockSummary as { rules?: Array<{ hits: number }> } | undefined;

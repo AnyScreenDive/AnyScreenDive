@@ -92,6 +92,7 @@ export function LiveViewportCanvas({
     deviceId: device.id,
     workerUrl,
     initialTier,
+    codecs: device.capabilities.codecs,
     onGeneration,
     onTelemetry,
     onDispose: onDisposeCanvas,
