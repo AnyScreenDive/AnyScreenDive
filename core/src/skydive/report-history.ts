@@ -3,6 +3,15 @@
 import { readdir, readFile, rm, stat, statfs } from "node:fs/promises";
 import path from "node:path";
 import { CORE_ERROR_CODES, toIsoTimestampUtc, type RunOutcome } from "@anyscreendive/protocol";
+import { deriveTotalWallSec } from "./models.ts";
+import {
+  deriveVerificationState,
+  isStageAuditedPass,
+  isStageSuperseded,
+  normalizeStageStatus,
+  normalizeVerdict,
+  parseVerificationState,
+} from "./run-card-fields.ts";
 
 export const DEFAULT_MAX_RUNS = 200;
 export const DEFAULT_MAX_BYTES = 5 * 1024 * 1024 * 1024;
@@ -13,6 +22,10 @@ export interface DiskSpaceCheckResult {
   readonly errorCode?: typeof CORE_ERROR_CODES.DISK_LOW;
   readonly freeBytes: number;
   readonly minFreeBytes: number;
+}
+
+export interface ListRunHistoryOptions {
+  readonly activeRunIds?: ReadonlySet<string>;
 }
 
 export interface RunHistoryEntry {
@@ -28,9 +41,13 @@ export interface RunHistoryEntry {
   readonly sizeBytes: number;
   readonly outcome: RunOutcome | null;
   readonly status: string;
+  readonly isTerminal: boolean;
   readonly stagesPassed: number;
+  readonly verifiedStages: number;
+  readonly executedUnverifiedStages: number;
   readonly totalStages: number;
   readonly wallSec: number | null;
+  readonly totalWallSec: number | null;
   readonly durationMs: number | null;
   readonly hasVideo: boolean;
   readonly hasReport: boolean;
@@ -89,7 +106,89 @@ export async function checkDiskSpace(
   }
 }
 
-export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS): Promise<RunHistoryEntry[]> {
+const GENERIC_STAGE_RE = /^(?:stage\s*\d+|s\d+)$/i;
+const EXEC_FAILURE_STATUSES = new Set(["timeout", "max_steps", "error", "interrupted"]);
+
+function asRec(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+}
+
+function cleanTitle(raw: string | null, runId: string): string | null {
+  if (!raw) return null;
+  const line = raw.split(/\r?\n/).map((s) => s.trim()).find(Boolean) ?? "";
+  if (!line || line === runId || line.toLowerCase() === "adhoc") return null;
+  return line.slice(0, 120);
+}
+
+function firstStageGoal(obj: Record<string, unknown>, runId: string): string | null {
+  if (!Array.isArray(obj.stages)) return null;
+  for (const raw of obj.stages) {
+    const rec = asRec(raw);
+    if (!rec) continue;
+    const idx = typeof rec.stage_index === "number" ? rec.stage_index : typeof rec.index === "number" ? rec.index : 1;
+    if (idx <= 0) continue;
+    for (const key of ["goal", "act", "action", "stage_name"]) {
+      const val = typeof rec[key] === "string" ? cleanTitle(rec[key], runId) : null;
+      if (val && !GENERIC_STAGE_RE.test(val)) return val;
+    }
+  }
+  return null;
+}
+
+function computeStageCounts(stages: unknown): {
+  activeCount: number;
+  auditedPassed: number;
+  verifiedStages: number;
+  executedUnverifiedStages: number;
+} | null {
+  if (!Array.isArray(stages)) return null;
+  let activeCount = 0;
+  let auditedPassed = 0;
+  let verifiedStages = 0;
+  let executedUnverifiedStages = 0;
+  for (let i = 0; i < stages.length; i += 1) {
+    const rec = asRec(stages[i]);
+    if (!rec) continue;
+    const idx =
+      typeof rec.stage_index === "number"
+        ? rec.stage_index
+        : typeof rec.stageIndex === "number"
+          ? rec.stageIndex
+          : typeof rec.index === "number"
+            ? rec.index
+            : i + 1;
+    if (idx <= 0) continue;
+    const stageStatus = normalizeStageStatus(rec.status ?? rec.stage_status ?? rec.stageStatus);
+    if (isStageSuperseded({ isSuperseded: rec.isSuperseded === true || rec.superseded === true, stageStatus })) continue;
+    activeCount += 1;
+    const audit = asRec(rec.audit);
+    const auditVerdict = normalizeVerdict(audit?.verdict ?? rec.auditVerdict ?? rec.audit_verdict);
+    const auditPassed =
+      typeof audit?.ok === "boolean"
+        ? audit.ok
+        : typeof audit?.passed === "boolean"
+          ? audit.passed
+          : typeof rec.auditPassed === "boolean"
+            ? rec.auditPassed
+            : null;
+    const vs =
+      parseVerificationState(rec.verification_state ?? rec.verificationState) ??
+      deriveVerificationState({ auditPassed, auditVerdict, stageStatus });
+    if (vs !== "executed_unverified") {
+      verifiedStages += 1;
+    } else if (!stageStatus || !EXEC_FAILURE_STATUSES.has(stageStatus)) {
+      executedUnverifiedStages += 1;
+    }
+    if (isStageAuditedPass({ auditPassed, auditVerdict, stageStatus, verificationState: vs })) auditedPassed += 1;
+  }
+  return activeCount > 0 ? { activeCount, auditedPassed, verifiedStages, executedUnverifiedStages } : null;
+}
+
+export async function listRunHistory(
+  runsDir: string,
+  limit = DEFAULT_MAX_RUNS,
+  opts: ListRunHistoryOptions = {},
+): Promise<RunHistoryEntry[]> {
   let entries;
   try {
     entries = await readdir(runsDir, { withFileTypes: true });
@@ -103,13 +202,20 @@ export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS):
     const info = await stat(runDir).catch(() => null);
     if (!info) continue;
     let outcome: RunOutcome | null = null;
-    let status = "unknown";
+    let status = "running";
+    let hasSummary = false;
+    let summaryObj: Record<string, unknown> = {};
+    let cardObj: Record<string, unknown> = {};
     let title: string | null = null;
+    let stageGoalFallback: string | null = null;
     let platform: string | null = null;
     let pluginId: string | null = null;
     let deviceId: string | null = null;
     let createdAtMs: number | null = null;
     let stagesPassed = 0;
+    let verifiedStages = 0;
+    let executedUnverifiedStages = 0;
+    let hasStageBreakdown = false;
     let totalStages = 0;
     let wallSec: number | null = null;
     let recordingRel = "recording.mp4";
@@ -121,14 +227,14 @@ export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS):
       return null;
     };
     const pickMeta = (obj: Record<string, unknown>) => {
-      const meta = obj.meta && typeof obj.meta === "object" && !Array.isArray(obj.meta)
-        ? (obj.meta as Record<string, unknown>)
-        : {};
-      title ??= pickStr(obj, "title", "goal", "prompt") ?? pickStr(meta, "title", "goal", "prompt");
-      if (title === null) {
-        const caseName = pickStr(obj, "case_name", "caseName") ?? pickStr(meta, "case_name", "caseName");
-        if (caseName && caseName.toLowerCase() !== "adhoc") title = caseName;
-      }
+      const meta = asRec(obj.meta) ?? {};
+      const goalOrTitle =
+        cleanTitle(pickStr(obj, "goal", "case_goal", "caseGoal", "prompt", "title"), entry.name) ??
+        cleanTitle(pickStr(meta, "goal", "case_goal", "caseGoal", "prompt", "title"), entry.name) ??
+        cleanTitle(pickStr(obj, "case_name", "caseName"), entry.name) ??
+        cleanTitle(pickStr(meta, "case_name", "caseName"), entry.name);
+      title ??= goalOrTitle;
+      stageGoalFallback ??= firstStageGoal(obj, entry.name);
       platform ??= pickStr(obj, "platform") ?? pickStr(meta, "platform");
       pluginId ??= pickStr(obj, "pluginId", "plugin_id") ?? pickStr(meta, "pluginId", "plugin_id");
       deviceId ??= pickStr(obj, "deviceId", "device_id") ?? pickStr(meta, "deviceId", "device_id");
@@ -148,48 +254,122 @@ export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS):
         if (typeof obj.wall_sec === "number") wallSec = obj.wall_sec;
         else if (typeof obj.wallSec === "number") wallSec = obj.wallSec;
         else if (typeof obj.wall_ms === "number") wallSec = obj.wall_ms / 1000;
+        else if (typeof meta.exec_wall_sec === "number") wallSec = meta.exec_wall_sec;
         else if (typeof obj.durationMs === "number") wallSec = obj.durationMs / 1000;
         else if (typeof obj.duration_ms === "number") wallSec = obj.duration_ms / 1000;
       }
     };
+    const applyStageCounts = (obj: Record<string, unknown>) => {
+      if (hasStageBreakdown) return;
+      const counts = computeStageCounts(obj.stages);
+      if (counts) {
+        hasStageBreakdown = true;
+        stagesPassed = counts.auditedPassed;
+        verifiedStages = counts.verifiedStages;
+        executedUnverifiedStages = counts.executedUnverifiedStages;
+        if (totalStages === 0) totalStages = counts.activeCount;
+      }
+    };
     try {
       const raw = await readFile(path.join(runDir, "summary.json"), "utf8");
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (parsed.outcome === "pass" || parsed.outcome === "fail" || parsed.outcome === "inconclusive") {
-        outcome = parsed.outcome;
+      const parsed = asRec(JSON.parse(raw));
+      if (parsed) {
+        hasSummary = true;
+        summaryObj = parsed;
+        if (parsed.outcome === "pass" || parsed.outcome === "fail" || parsed.outcome === "inconclusive") {
+          outcome = parsed.outcome;
+        }
+        if (typeof parsed.status === "string" && parsed.status.trim()) status = parsed.status.trim();
+        else if (outcome) status = outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed";
+        if (typeof parsed.total_stages === "number") totalStages = parsed.total_stages;
+        else if (typeof parsed.totalStages === "number") totalStages = parsed.totalStages;
+        applyStageCounts(parsed);
+        if (!hasStageBreakdown) {
+          if (typeof parsed.passed_stages === "number") stagesPassed = parsed.passed_stages;
+          else if (typeof parsed.stages_passed === "number") stagesPassed = parsed.stages_passed;
+          verifiedStages = stagesPassed;
+        }
+        if (typeof parsed.recording_path === "string" && parsed.recording_path.trim()) {
+          recordingRel = parsed.recording_path.trim();
+        }
+        pickMeta(parsed);
       }
-      if (typeof parsed.status === "string") status = parsed.status;
-      else if (outcome) status = outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed";
-      if (typeof parsed.passed_stages === "number") stagesPassed = parsed.passed_stages;
-      else if (typeof parsed.stages_passed === "number") stagesPassed = parsed.stages_passed;
-      if (typeof parsed.total_stages === "number") totalStages = parsed.total_stages;
-      if (typeof parsed.recording_path === "string" && parsed.recording_path.trim()) {
-        recordingRel = parsed.recording_path.trim();
-      }
-      pickMeta(parsed);
     } catch {
-      // summary.json may not exist for interrupted/in-progress runs
+      // summary.json may not exist for in-progress runs
     }
     const resolvedVideo = path.resolve(runDir, recordingRel);
     const safeVideo = resolvedVideo.startsWith(`${path.resolve(runDir)}${path.sep}`) ? resolvedVideo : null;
     let hasVideo = safeVideo ? await nonEmptyFileExists(safeVideo) : false;
+    let hasCardTerminal = false;
     let cardSizeBytes: number | null = null;
     try {
       const cardRaw = await readFile(path.join(runDir, "run-card.json"), "utf8");
-      const card = JSON.parse(cardRaw) as Record<string, unknown>;
-      pickMeta(card);
-      if (typeof card.size_bytes === "number" && Number.isFinite(card.size_bytes) && card.size_bytes >= 0) {
-        cardSizeBytes = Math.trunc(card.size_bytes);
-      }
-      if (!hasVideo && card.has_video === true && typeof card.recording_path === "string" && card.recording_path.trim()) {
-        const cardVideo = path.resolve(runDir, card.recording_path.trim());
-        if (cardVideo.startsWith(`${path.resolve(runDir)}${path.sep}`)) {
-          hasVideo = await nonEmptyFileExists(cardVideo);
+      const card = asRec(JSON.parse(cardRaw));
+      if (card) {
+        cardObj = card;
+        pickMeta(card);
+        if (totalStages === 0) {
+          if (typeof card.totalStages === "number") totalStages = card.totalStages;
+          else if (typeof card.total_stages === "number") totalStages = card.total_stages;
+        }
+        applyStageCounts(card);
+        if (!hasSummary && !hasStageBreakdown) {
+          if (typeof card.stagesPassed === "number") stagesPassed = card.stagesPassed;
+          else if (typeof card.passed_stages === "number") stagesPassed = card.passed_stages;
+          verifiedStages = stagesPassed;
+        }
+        const cardStatus = typeof card.status === "string" ? card.status.trim().toLowerCase() : "";
+        const cardOutcome = card.outcome === "pass" || card.outcome === "fail" || card.outcome === "inconclusive"
+          ? card.outcome
+          : null;
+        if (
+          !hasSummary &&
+          card.isTerminal !== false &&
+          cardStatus !== "running" &&
+          cardStatus !== "compiling" &&
+          (cardOutcome !== null || cardStatus === "interrupted" || cardStatus === "stopped")
+        ) {
+          hasCardTerminal = true;
+          outcome = cardOutcome ?? "fail";
+          status = cardStatus || (outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed");
+        }
+        if (typeof card.size_bytes === "number" && Number.isFinite(card.size_bytes) && card.size_bytes >= 0) {
+          cardSizeBytes = Math.trunc(card.size_bytes);
+        }
+        if (!hasVideo && card.has_video === true && typeof card.recording_path === "string" && card.recording_path.trim()) {
+          const cardVideo = path.resolve(runDir, card.recording_path.trim());
+          if (cardVideo.startsWith(`${path.resolve(runDir)}${path.sep}`)) {
+            hasVideo = await nonEmptyFileExists(cardVideo);
+          }
         }
       }
     } catch {
       // run-card.json optional
     }
+    const isActive = Boolean(opts.activeRunIds?.has(entry.name));
+    const lowerStatus = status.toLowerCase();
+    const isTerminal =
+      !isActive &&
+      (hasSummary || hasCardTerminal) &&
+      lowerStatus !== "running" &&
+      lowerStatus !== "compiling" &&
+      lowerStatus !== "unknown" &&
+      outcome !== null;
+    if (!isTerminal) {
+      status = "running";
+      outcome = null;
+    }
+    title ??= stageGoalFallback;
+    if (title === null) {
+      const goalRaw = await readFile(path.join(runDir, "goal.txt"), "utf8").catch(() => "");
+      title = cleanTitle(goalRaw, entry.name);
+    }
+    const totalWallSec = deriveTotalWallSec(
+      cardObj,
+      asRec(cardObj.meta) ?? {},
+      summaryObj,
+      asRec(summaryObj.meta) ?? {},
+    );
     const [hasReport, sizeBytes] = await Promise.all([
       nonEmptyFileExists(path.join(runDir, "report.html")),
       cardSizeBytes !== null ? Promise.resolve(cardSizeBytes) : computeDirSizeBytes(runDir),
@@ -207,9 +387,13 @@ export async function listRunHistory(runsDir: string, limit = DEFAULT_MAX_RUNS):
       sizeBytes,
       outcome,
       status,
+      isTerminal,
       stagesPassed,
+      verifiedStages,
+      executedUnverifiedStages,
       totalStages,
       wallSec,
+      totalWallSec,
       durationMs: wallSec !== null ? Math.round(wallSec * 1000) : null,
       hasVideo,
       hasReport,

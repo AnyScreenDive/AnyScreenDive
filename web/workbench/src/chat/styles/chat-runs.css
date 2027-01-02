@@ -62,7 +62,7 @@
   .run-card {
     background: var(--run-card-bg, var(--surface-card)); border: 0.75px solid var(--run-card-border, var(--border)); border-radius: var(--radius-panel, 12px);
     padding: 13px 15px; display: flex; flex-direction: column; gap: 12px;
-    box-shadow: none;
+    box-shadow: none; container-type: inline-size; container-name: run-card;
     &.is-inconclusive { border-color: var(--amber-border); }
   }
   .compiling-panel { box-shadow: var(--specular-subtle); }
@@ -167,9 +167,10 @@
   .stage-fail { color: var(--red); }
   .stage-inconclusive-why .ed-text, .assert-item-reason.is-inconclusive .ed-text { color: var(--amber-fg); }
   .tier-badge {
-    display: inline-flex; align-items: center; font-size: 10.5px; font-weight: 500; line-height: 1.35; color: var(--text-secondary); background: var(--surface-pill);
+    display: inline-flex; align-items: center; font-size: 11px; font-weight: 500; line-height: 1.35; color: var(--text-secondary); background: var(--surface-pill);
     padding: 2px 7px; border-radius: 999px; white-space: nowrap; flex-shrink: 0;
     &.is-passed { background: var(--green-pill); color: var(--green); }
+    &.is-failed { background: var(--red-pill); color: var(--red); border: 0.75px solid var(--red-border); }
     &.is-auditing { background: var(--accent-soft); color: var(--accent-text); }
     &.is-inconclusive { background: var(--amber-pill-bg); color: var(--amber-fg); border: 0.75px solid var(--amber-border); }
     &.is-unverified { background: var(--amber-pill-bg); color: var(--amber-fg); border: 0.75px solid var(--amber-border); }
@@ -262,6 +263,16 @@
     & .run-video-tab.is-active .run-video-tab-detail { color: var(--text-secondary); }
     & .review-evidence-thumb { width: 48px; height: 27px; }
     & .pi-evidence-thumb-btn { width: 84px; height: 48px; }
+  }
+
+  @container run-card (max-width: 540px) {
+    .run-summary-grid.has-video { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    .run-summary-grid.has-video > .run-video-column { width: min(172px, 100%); margin-inline: auto; }
+    .thread-root[data-device-kind="browser"] .run-summary-grid.has-video > .run-video-column,
+    .thread-root[data-device-kind="desktop"] .run-summary-grid.has-video > .run-video-column { width: 100%; }
+    .assert-item-top { flex-wrap: wrap; row-gap: 4px; }
+    .assert-item-top > div:nth-child(2) { flex-basis: calc(100% - 68px); min-width: 140px; }
+    .assert-item-top > div:nth-child(3) { margin-left: auto; }
   }
 
   @media (max-width: 520px) {

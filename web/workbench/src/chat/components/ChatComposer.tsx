@@ -520,8 +520,8 @@ export function ChatComposer(props: ChatComposerProps) {
           }}
           onKeyDown={onKeyDown}
         />
-        <div className="composer-toolbar flex items-center justify-between gap-x-2 gap-y-1.5 flex-wrap min-w-0">
-          <div className="toolbar-left flex items-center gap-1.5 flex-nowrap min-w-0">
+        <div className="composer-toolbar flex items-center justify-between gap-x-1.5 gap-y-1.5 flex-wrap min-w-0">
+          <div className="toolbar-left flex items-center gap-1 flex-nowrap min-w-0">
             <button type="button" className="composer-icon-btn w-7 shrink-0 p-0" title={pick("Attach images or text files (.png/.jpg/.webp/.txt/.md)", "添加图片或用例文件 (.png/.jpg/.webp/.txt/.md)")} aria-label={pick("Attach file", "添加附件")} onMouseDown={(e) => e.preventDefault()} onClick={() => fileInputRef.current?.click()}>
               <Paperclip size={15} strokeWidth={1.6} aria-hidden="true" />
             </button>

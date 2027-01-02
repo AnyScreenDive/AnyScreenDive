@@ -1,7 +1,7 @@
 import {
   AlertTriangle, ArrowRight, Check, CheckCircle2, ChevronRight, Copy, ExternalLink, Info, Minus, X, XCircle,
 } from "lucide-react";
-import { memo, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
@@ -106,6 +106,93 @@ function AssertionMatrixRow({ item, onOpenFrame }: { item: AgUiAssertionItem; on
         </div>
       )}
     </div>
+  );
+}
+
+function localizeGalleryTitle(raw?: string | null): string {
+  const t = (raw ?? "").trim();
+  if (!t) return chatPick("Key screenshots", "关键截图");
+  const m = /^Screenshots\s*\((\d+)\)$/i.exec(t);
+  if (m) return chatPick(`Screenshots (${m[1]})`, `关键截图（${m[1]}）`);
+  return t;
+}
+
+function localizeGalleryItemLabel(raw?: string | null): string {
+  const t = (raw ?? "").trim();
+  if (!t) return "";
+  if (/^Current Screenshot$/i.test(t)) return chatPick("Current screenshot", "当前截图");
+  const m = /^Screenshot\s*#?(\d+)$/i.exec(t);
+  if (m) return chatPick(`Screenshot #${m[1]}`, `截图 #${m[1]}`);
+  return t;
+}
+
+function ScreenshotGallerySection({
+  surface, onOpenLightbox,
+}: {
+  surface: Extract<AgUiSurface, { kind: "screenshot_gallery" }>;
+  onOpenLightbox: (imgs: LightboxImage[], i: number) => void;
+}) {
+  const { isZh, pick } = useChatLang();
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const [hasFadeRight, setHasFadeRight] = useState(false);
+  const updateFade = useCallback(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    const next = el.scrollWidth - el.scrollLeft - el.clientWidth > 2;
+    setHasFadeRight((cur) => (cur === next ? cur : next));
+  }, []);
+  useEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    updateFade();
+    const raf = window.requestAnimationFrame(updateFade);
+    window.addEventListener("resize", updateFade);
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(updateFade) : null;
+    ro?.observe(el);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("resize", updateFade);
+      ro?.disconnect();
+    };
+  }, [surface.items.length, updateFade]);
+
+  const title = useMemo(() => localizeGalleryTitle(surface.title), [surface.title, isZh]);
+  const localizedItems = useMemo(
+    () => surface.items.map((it) => ({ ...it, label: localizeGalleryItemLabel(it.label) })),
+    [surface.items, isZh],
+  );
+  const imgs: LightboxImage[] = localizedItems.map((it) => ({
+    src: it.imageUrl, label: it.label, caption: it.caption ?? undefined, timestamp: it.timestamp ?? undefined,
+  }));
+  return (
+    <section className={CARD_CLS} aria-label={title}>
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="text-[13px] font-semibold text-chat-text">{title}</div>
+        <span className="text-[11px] font-medium text-chat-tertiary tabular">{pick(`${localizedItems.length} image${localizedItems.length === 1 ? "" : "s"}`, `${localizedItems.length} 张`)}</span>
+      </div>
+      <div
+        ref={stripRef}
+        onScroll={updateFade}
+        className={cx("agui-gallery-strip flex gap-[9px] overflow-x-auto pb-0.5", hasFadeRight && "has-fade-right")}
+      >
+        {localizedItems.map((it, i) => (
+          <button key={`${surface.id}-s-${i}`} type="button" className="agui-gallery-tile" onClick={() => onOpenLightbox(imgs, i)} title={pick(`Inspect ${it.label}`, `点击放大查看 ${it.label}`)}>
+            <div className="w-fit max-w-full rounded-[7px] overflow-hidden bg-chat-card border border-chat-border flex items-center justify-center mx-auto">
+              <img className="w-auto h-auto max-w-[232px] max-h-[176px] min-h-[64px] object-contain block" src={it.imageUrl} alt={it.label} loading="lazy" draggable={false} />
+            </div>
+            <div className="flex flex-col gap-px px-0.5 min-w-0">
+              <span className="text-[11.5px] font-medium truncate text-chat-text">{it.label}</span>
+              {(it.caption || it.timestamp) && (
+                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                  {it.caption && <span className="text-[11px] truncate text-chat-secondary min-w-0">{it.caption}</span>}
+                  {it.timestamp && <span className="text-[11px] font-medium text-chat-tertiary whitespace-nowrap shrink-0 tabular">{it.timestamp}</span>}
+                </div>
+              )}
+            </div>
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -232,37 +319,8 @@ export const AgUiSurfaceRenderer = memo(function AgUiSurfaceRenderer({
         </section>
       );
     }
-    case "screenshot_gallery": {
-      const imgs: LightboxImage[] = surface.items.map((it) => ({
-        src: it.imageUrl, label: it.label, caption: it.caption ?? undefined, timestamp: it.timestamp ?? undefined,
-      }));
-      return (
-        <section className={CARD_CLS} aria-label={surface.title || chatPick("Screenshot gallery", "截图画廊")}>
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="text-[13px] font-semibold text-chat-text">{surface.title || chatPick("Key screenshots", "关键截图")}</div>
-            <span className="text-[11px] font-medium text-chat-tertiary tabular">{chatPick(`${surface.items.length} image${surface.items.length === 1 ? "" : "s"}`, `${surface.items.length} 张`)}</span>
-          </div>
-          <div className="agui-gallery-strip flex gap-[9px] overflow-x-auto pb-0.5">
-            {surface.items.map((it, i) => (
-              <button key={`${surface.id}-s-${i}`} type="button" className="agui-gallery-tile" onClick={() => onOpenLightbox(imgs, i)} title={chatPick(`Inspect ${it.label}`, `点击放大查看 ${it.label}`)}>
-                <div className="w-fit max-w-full rounded-[7px] overflow-hidden bg-chat-card border border-chat-border flex items-center justify-center mx-auto">
-                  <img className="w-auto h-auto max-w-[232px] max-h-[176px] min-h-[64px] object-contain block" src={it.imageUrl} alt={it.label} loading="lazy" draggable={false} />
-                </div>
-                <div className="flex flex-col gap-px px-0.5 min-w-0">
-                  <span className="text-[11.5px] font-medium truncate text-chat-text">{it.label}</span>
-                  {(it.caption || it.timestamp) && (
-                    <div className="flex items-center justify-between gap-1.5 min-w-0">
-                      {it.caption && <span className="text-[10.5px] truncate text-chat-secondary min-w-0">{it.caption}</span>}
-                      {it.timestamp && <span className="text-[10px] font-medium text-chat-tertiary whitespace-nowrap shrink-0 tabular">{it.timestamp}</span>}
-                    </div>
-                  )}
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      );
-    }
+    case "screenshot_gallery":
+      return <ScreenshotGallerySection surface={surface} onOpenLightbox={onOpenLightbox} />;
     case "callout": {
       const Icon = CALLOUT_ICONS[surface.tone];
       return (

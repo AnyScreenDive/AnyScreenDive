@@ -262,7 +262,7 @@ def collect_run_state(
         elif et == "checkpoint":
             si = int(ev.get("stage_index", -1))
             ckpts_all.setdefault(si, []).append(ev)
-            if ev.get("label") != "exec_timer_start" and si >= 0:
+            if ev.get("label") not in ("exec_timer_start", "splitter_progress") and si > 0:
                 ckpts.setdefault(si, []).append(ev)
         elif et == "tool":
             tools.append(ev)
@@ -331,7 +331,7 @@ def collect_run_state(
         "plan": plan, "summary": eff_sum, "plan_stages": plan_st, "outcomes_by_stage": outcomes,
         "audits_by_stage": audits, "ticks_by_stage": ticks, "ckpts_by_stage": ckpts, "ckpts_all": ckpts_all,
         "tools": tools, "segment_by_stage": seg_by_st,
-        "stage_indices": sorted(i for i in (set(plan_st) | set(outcomes) | set(audits) | set(ticks) | set(ckpts)) if i >= 0),
+        "stage_indices": sorted(i for i in (set(plan_st) | set(outcomes) | set(audits) | set(ticks) | set(ckpts)) if i > 0),
         "primary_fatal": p_fatal, "primary_initial_ok": p_iok, "primary_active_indices": p_act,
     }
 

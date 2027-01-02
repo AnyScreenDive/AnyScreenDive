@@ -1,5 +1,5 @@
 import type { SwiftChatState, SwiftRunCard, SwiftToolCallItem } from "../chat/types.ts";
-import { localizeLiveRunProgressLine } from "../chat/lib/runCardFormatters.ts";
+import { formatActionLabel, formatHudActionSummary } from "../chat/lib/runCardFormatters.ts";
 
 export interface DerivedDiveHUDState {
   readonly isActive: boolean;
@@ -23,6 +23,7 @@ export interface ChatRunHint {
   readonly compilingMaxRepairRounds?: number | null;
   readonly latestTickSummary?: string | null;
   readonly startedAtMs?: number | null;
+  readonly thinkingStartedAtMs?: number | null;
   readonly deviceKind?: "mobile" | "browser" | "desktop";
 }
 
@@ -72,9 +73,10 @@ function findLatestRunningToolCall(messages: SwiftChatState["messages"]): SwiftT
 export function extractChatRunHint(
   state: Pick<
     SwiftChatState,
-    "messages" | "isRunning" | "isCheckingPrompt" | "activeTurnPhase" | "activeTurnStartedAtMs" | "harnessStatus" | "pendingQuestion" | "deviceKind"
+    "messages" | "isRunning" | "isCheckingPrompt" | "activeTurnPhase" | "activeTurnStartedAtMs" | "activeThinkingDurationMs" | "harnessStatus" | "pendingQuestion" | "deviceKind"
   >,
   fallbackDeviceKind?: "mobile" | "browser" | "desktop",
+  thinkingStartedAtMs?: number | null,
 ): ChatRunHint {
   const isLive = Boolean(state.isRunning || state.isCheckingPrompt);
   const activeCard = isLive ? findLatestActiveRunCard(state.messages) : null;
@@ -88,15 +90,23 @@ export function extractChatRunHint(
     typeof activeTool?.progressText === "string" && activeTool.progressText.trim()
       ? activeTool.progressText.trim()
       : null;
+  const formattedLastTick = lastTick
+    ? (lastTick.actionSummary?.trim() || lastTick.verb?.trim()
+      ? formatActionLabel(lastTick.verb ?? "", lastTick.actionSummary ?? lastTick.verb ?? "")
+      : null)
+    : null;
   const latestTickSummary =
-    (typeof lastTick?.actionSummary === "string" && lastTick.actionSummary.trim()) ||
-    (typeof lastTick?.verb === "string" && lastTick.verb.trim()) ||
+    (formattedLastTick && formattedLastTick.trim()) ||
     latestTail ||
     toolProgress ||
     null;
   const toolStageTotal = typeof activeTool?.stageTotal === "number" && activeTool.stageTotal > 0 ? activeTool.stageTotal : 0;
   const toolStagePassed =
     typeof activeTool?.stageIndex === "number" && activeTool.stageIndex >= 1 ? activeTool.stageIndex - 1 : 0;
+  const fallbackThinkingStart =
+    typeof state.activeThinkingDurationMs === "number" && Number.isFinite(state.activeThinkingDurationMs) && state.activeThinkingDurationMs > 0
+      ? Date.now() - state.activeThinkingDurationMs
+      : null;
   return {
     isRunning: Boolean(state.isRunning),
     isCheckingPrompt: Boolean(state.isCheckingPrompt),
@@ -111,6 +121,7 @@ export function extractChatRunHint(
     compilingMaxRepairRounds: activeCard?.compilingMaxRepairRounds ?? null,
     latestTickSummary,
     startedAtMs: posMs(activeCard?.startedAtMs) ?? posMs(activeTool?.startedAtMs) ?? posMs(state.activeTurnStartedAtMs),
+    thinkingStartedAtMs: posMs(thinkingStartedAtMs) ?? posMs(fallbackThinkingStart),
     deviceKind: state.deviceKind ?? fallbackDeviceKind,
   };
 }
@@ -132,6 +143,7 @@ export function isSameChatRunHint(a: ChatRunHint | null, b: ChatRunHint | null):
     a.compilingMaxRepairRounds === b.compilingMaxRepairRounds &&
     a.latestTickSummary === b.latestTickSummary &&
     a.startedAtMs === b.startedAtMs &&
+    a.thinkingStartedAtMs === b.thinkingStartedAtMs &&
     a.deviceKind === b.deviceKind
   );
 }
@@ -155,7 +167,10 @@ export function deriveDiveHUDState(
       startedAtMs: null,
     };
   }
-  const startedAtMs = posMs(chatHint?.startedAtMs) ?? fallbackStartedAtMs;
+  const startedAtMs =
+    chatHint?.activeTurnPhase === "thinking" && !chatHint.activeRunStatus && !(chatHint.totalStages && chatHint.totalStages > 0)
+      ? (posMs(chatHint.thinkingStartedAtMs) ?? posMs(chatHint.startedAtMs) ?? fallbackStartedAtMs)
+      : (posMs(chatHint?.startedAtMs) ?? fallbackStartedAtMs);
   const auto = Boolean(chatHint?.activeTurnPhase === "automating");
   const phaseSpec = chatHint?.activeTurnPhase ? PHASE_HEADLINES[chatHint.activeTurnPhase] : undefined;
   const phase = chatHint?.activeTurnPhase === "automating" && chatHint.deviceKind === "desktop"
@@ -177,28 +192,28 @@ export function deriveDiveHUDState(
   if (chatHint?.activeRunStatus === "compiling") {
     const r = chatHint.compilingRepairRound ?? 0;
     const max = chatHint.compilingMaxRepairRounds ?? 5;
+    const cleanedSub = formatHudActionSummary(chatHint.harnessStatus, { dropRunProgressEcho: true });
     return mk(
       r > 0
         ? tr("hud.repairingPlan", "Repairing plan {{round}}/{{max}}", { round: r, max })
         : tr("hud.planningTask", "Planning task"),
-      clampText(chatHint.harnessStatus, 36),
+      clampText(cleanedSub, 36),
       false,
     );
   }
   const totalStages = chatHint?.totalStages ?? 0;
   if (totalStages > 0) {
     const current = Math.min(totalStages, (chatHint?.stagesPassed ?? 0) + 1);
+    const cleanedAction =
+      formatHudActionSummary(chatHint?.latestTickSummary, { dropRunProgressEcho: true }) ??
+      formatHudActionSummary(chatHint?.harnessStatus, { dropRunProgressEcho: true });
     return mk(
       tr("hud.stage", "Stage {{current}}/{{total}}", { current, total: totalStages }),
-      clampText(chatHint?.latestTickSummary ?? chatHint?.harnessStatus, 36),
+      clampText(cleanedAction, 36),
       true,
     );
   }
-  const rawHarnessStatus =
-    typeof chatHint?.harnessStatus === "string" &&
-    /^Run\s+[A-Za-z]+\s*·\s*\d+\/\d+\s+stage/i.test(chatHint.harnessStatus.trim())
-      ? localizeLiveRunProgressLine(chatHint.harnessStatus.trim())
-      : chatHint?.harnessStatus;
+  const rawHarnessStatus = formatHudActionSummary(chatHint?.harnessStatus, { dropRunProgressEcho: false });
   const raw = clampText(rawHarnessStatus, 48);
   if (raw) {
     const sep = raw.indexOf(" · ");

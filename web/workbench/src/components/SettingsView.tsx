@@ -37,6 +37,9 @@ function isBlankOrKnownDefaultBaseUrl(
   );
 }
 
+const scrollBehavior = (): ScrollBehavior =>
+  typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+
 const fmtBytes = (b?: number) =>
   !b || !Number.isFinite(b) || b <= 0 ? "0 MB" : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : b < 1073741824 ? `${(b / 1048576).toFixed(1)} MB` : `${(b / 1073741824).toFixed(2)} GB`;
 
@@ -143,6 +146,8 @@ export function SettingsView({
   const [dirty, setDirty] = useState(false);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const ignoreSpyUntilRef = useRef(0);
 
   useEffect(() => {
     void refreshSettingsAndStorage();
@@ -153,8 +158,9 @@ export function SettingsView({
     const { sectionId } = settingsFocusRequest;
     setActiveGroup(sectionId);
     setHighlightedSection(sectionId);
+    ignoreSpyUntilRef.current = Date.now() + 700;
     const raf = requestAnimationFrame(() => {
-      document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.getElementById(sectionId)?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
     });
     const timer = window.setTimeout(() => setHighlightedSection((cur) => (cur === sectionId ? null : cur)), 1500);
     clearSettingsFocusRequest();
@@ -219,8 +225,46 @@ export function SettingsView({
 
   const jumpTo = (id: string) => {
     setActiveGroup(id);
-    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    ignoreSpyUntilRef.current = Date.now() + 700;
+    document.getElementById(id)?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   };
+
+  useEffect(() => {
+    const root = scrollContainerRef.current;
+    if (!root || indexGroups.length === 0) return;
+    const ids = indexGroups.map((g) => g.id);
+    const els = ids.map((id) => document.getElementById(id)).filter((el): el is HTMLElement => Boolean(el));
+    if (els.length === 0) return;
+    const visibleIds = new Set<string>();
+    const pickActive = () => {
+      if (Date.now() < ignoreSpyUntilRef.current) return;
+      if (root.scrollHeight - root.scrollTop - root.clientHeight <= 24) {
+        setActiveGroup(ids[ids.length - 1]!);
+        return;
+      }
+      const firstVisible = ids.find((id) => visibleIds.has(id));
+      if (firstVisible) setActiveGroup(firstVisible);
+    };
+    const observer =
+      typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver(
+            (entries) => {
+              for (const entry of entries) {
+                if (entry.isIntersecting) visibleIds.add(entry.target.id);
+                else visibleIds.delete(entry.target.id);
+              }
+              pickActive();
+            },
+            { root, rootMargin: "-10% 0px -60% 0px", threshold: [0, 0.2] },
+          )
+        : null;
+    for (const el of els) observer?.observe(el);
+    root.addEventListener("scroll", pickActive, { passive: true });
+    return () => {
+      observer?.disconnect();
+      root.removeEventListener("scroll", pickActive);
+    };
+  }, [indexGroups]);
 
   const handleTestTarget = async (target: "pi" | "skydive") => {
     if (target === "pi") {
@@ -385,7 +429,13 @@ export function SettingsView({
   const hasSkydiveApiKey = Boolean(settings?.llm?.skydive?.hasApiKey ?? settings?.llm?.hasSkydiveApiKey);
   const keyOptional = provider === "ollama";
   const maxReportBytes = quota?.maxBytes ?? quota?.maxReportsBytes;
+  const coreVersion = capabilities?.coreVersion ?? capabilities?.version;
   const coreOnline = wsConnected && Boolean(capabilities);
+  const reportMaxRuns = quota?.maxRuns ?? 200;
+  const reportRatio =
+    quota?.reportsCount !== undefined && reportMaxRuns > 0
+      ? Math.min(1, Math.max(0, quota.reportsCount / reportMaxRuns))
+      : null;
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -406,7 +456,7 @@ export function SettingsView({
           ))}
         </div>
       </nav>
-      <div className="wb-scroll-page wb-scroll-hidden">
+      <div ref={scrollContainerRef} className="wb-scroll-page wb-scroll-hidden">
         <div className="wb-settings-layout pb-8">
           <nav className="wb-settings-rail" aria-label={t("settings.title")}>
             {indexGroups.map((g) => (
@@ -506,7 +556,7 @@ export function SettingsView({
                   right={
                     <input
                       type="url"
-                      className="wb-input wb-mono !w-[220px]"
+                      className="wb-input wb-mono !w-[clamp(220px,34vw,380px)] max-w-[58%] shrink-0"
                       placeholder={PI_PROVIDER_OPTIONS.find((o) => o.value === provider)?.defaultBaseUrl ?? "https://api.openai.com/v1"}
                       value={baseUrl}
                       onChange={(e) => { setBaseUrl(e.target.value); setPiTestResult(null); }}
@@ -528,7 +578,7 @@ export function SettingsView({
                     <input
                       type="password"
                       autoComplete="new-password"
-                      className="wb-input wb-mono !w-[220px]"
+                      className="wb-input wb-mono !w-[clamp(220px,34vw,380px)] max-w-[58%] shrink-0"
                       placeholder={hasDefaultApiKey ? "••••••••" : keyOptional ? "" : "sk-..."}
                       value={apiKeyDraft}
                       onChange={(e) => { setApiKeyDraft(e.target.value); setPiTestResult(null); }}
@@ -541,7 +591,7 @@ export function SettingsView({
                   title={t("settings.piModel")}
                   meta={t("settings.piModelHint")}
                   right={
-                    <div className="w-[220px] max-w-full">
+                    <div className="w-[clamp(220px,34vw,380px)] max-w-[58%] shrink-0">
                       <ModelComboboxField
                         value={piModel}
                         onChange={(val) => { setPiModel(val); setPiTestResult(null); setDirty(true); }}
@@ -654,7 +704,7 @@ export function SettingsView({
                       right={
                         <input
                           type="url"
-                          className="wb-input wb-mono !w-[220px]"
+                          className="wb-input wb-mono !w-[clamp(220px,34vw,380px)] max-w-[58%] shrink-0"
                           placeholder={baseUrl || "https://api.deepseek.com/v1"}
                           value={skydiveBaseUrl}
                           onChange={(e) => { setSkydiveBaseUrl(e.target.value); setSkyTestResult(null); }}
@@ -675,7 +725,7 @@ export function SettingsView({
                         <input
                           type="password"
                           autoComplete="new-password"
-                          className="wb-input wb-mono !w-[220px]"
+                          className="wb-input wb-mono !w-[clamp(220px,34vw,380px)] max-w-[58%] shrink-0"
                           placeholder={hasSkydiveApiKey ? "••••••••" : effectiveSkyProvider === "ollama" ? "" : "sk-..."}
                           value={skydiveApiKeyDraft}
                           onChange={(e) => { setSkydiveApiKeyDraft(e.target.value); setSkyTestResult(null); }}
@@ -688,7 +738,7 @@ export function SettingsView({
                 <SettingRow
                   title={t("settings.skydiveModel")}
                   right={
-                    <div className="w-[220px] max-w-full">
+                    <div className="w-[clamp(220px,34vw,380px)] max-w-[58%] shrink-0">
                       <ModelComboboxField
                         value={skydiveModel}
                         onChange={(val) => {
@@ -807,7 +857,19 @@ export function SettingsView({
             <Section id="settings-storage" title={t("settings.sectionStorage")}>
               <SettingRow
                 title={t("settings.reportsUsage")}
-                meta={`${fmtBytes(quota?.reportsBytes)}${quota?.reportsCount !== undefined ? ` · ${quota.reportsCount} / ${quota.maxRuns ?? 200}` : ""}${maxReportBytes ? ` · max ${fmtBytes(maxReportBytes)}` : ""}`}
+                meta={
+                  <div className="flex flex-col gap-1.5 w-full max-w-[340px]">
+                    <span>{`${fmtBytes(quota?.reportsBytes)}${quota?.reportsCount !== undefined ? ` · ${quota.reportsCount} / ${reportMaxRuns}` : ""}${maxReportBytes ? ` · max ${fmtBytes(maxReportBytes)}` : ""}`}</span>
+                    {reportRatio !== null && (
+                      <div className="h-[4px] w-full rounded-full bg-wb-subtle overflow-hidden" aria-hidden="true">
+                        <div
+                          className={`h-full rounded-full transition-[width] duration-200 ${reportRatio >= 1 ? "bg-wb-red" : reportRatio >= 0.85 ? "bg-wb-orange" : "bg-wb-accent"}`}
+                          style={{ width: `${Math.round(reportRatio * 100)}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                }
                 metaClass="wb-tabular"
                 right={
                   <button type="button" className="wb-link-btn is-danger" disabled={cleaning !== null} onClick={() => void handleCleanup("reports")}>
@@ -843,7 +905,7 @@ export function SettingsView({
             <Section id="settings-runtime" title={t("settings.sectionCore")}>
               <SettingRow
                 title={t("settings.coreStatus")}
-                meta={capabilities?.version ? `v${capabilities.version} · ${capabilities.channel ?? "stable"}` : "—"}
+                meta={coreVersion ? `v${coreVersion} · ${capabilities?.channel ?? "stable"}` : "—"}
                 metaClass="wb-mono wb-tabular"
                 right={
                   <span className={`inline-flex items-center gap-1.5 wb-badge ${coreOnline ? "is-green" : "is-orange"}`}>

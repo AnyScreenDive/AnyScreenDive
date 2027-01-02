@@ -69,6 +69,32 @@ export function parseResolvedActivity(stdout: string): string | null {
   return null;
 }
 
+const COMPONENT_RE = /([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\/([A-Za-z0-9_.$]+)/;
+
+export interface ParsedFocusInfo {
+  readonly packageName: string;
+  readonly activity: string;
+  readonly component: string;
+}
+
+export function parseFocusedWindow(rawFocus: string): ParsedFocusInfo | null {
+  const text = rawFocus.trim();
+  if (!text) return null;
+  const segments: string[] = [];
+  const currentMatch = /mCurrentFocus=([\s\S]*?)(?=\bmFocusedApp=|$)/.exec(text);
+  const appMatch = /mFocusedApp=([\s\S]*)$/.exec(text);
+  if (currentMatch?.[1]) segments.push(currentMatch[1]);
+  if (appMatch?.[1]) segments.push(appMatch[1]);
+  if (!segments.length) segments.push(text);
+  for (const seg of segments) {
+    const m = COMPONENT_RE.exec(seg);
+    if (m?.[1] && m[2]) {
+      return { packageName: m[1], activity: m[2], component: `${m[1]}/${m[2]}` };
+    }
+  }
+  return null;
+}
+
 function quotePosixArg(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
@@ -313,10 +339,17 @@ export async function executeAndroidTool(opts: {
         const eq = line.indexOf("=");
         if (eq > 0) fields[line.slice(0, eq).trim().toLowerCase()] = line.slice(eq + 1).trim();
       }
+      const { focus: rawFocus, ...restFields } = fields;
+      const focused = parseFocusedWindow(rawFocus ?? "");
       return {
         ok: true,
-        summary: `${fields.model || "Android"} (Android ${fields.release || "?"}, SDK ${fields.sdk || "?"})`,
-        data: fields,
+        summary: `${fields.model || "Android"} (Android ${fields.release || "?"}, SDK ${fields.sdk || "?"})${focused ? ` · ${focused.component}` : ""}`,
+        data: {
+          ...restFields,
+          focus: focused ? focused.component : null,
+          packageName: focused?.packageName ?? null,
+          activity: focused?.activity ?? null,
+        },
         error: null,
         fatal: false,
       };

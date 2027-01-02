@@ -179,6 +179,7 @@ function parseSummaryStages(raw: unknown, runDir: string): StageItem[] {
     const rec = asRec(entry);
     if (!rec) return [];
     const idx = finiteInt(rec.stage_index ?? rec.stageIndex ?? rec.index) ?? fallbackIndex + 1;
+    if (idx <= 0) return [];
     const audit = asRec(rec.audit);
     const auditMeta = asRec(audit?.meta) ?? {};
     const rawStatus = rec.status ?? rec.stage_status;

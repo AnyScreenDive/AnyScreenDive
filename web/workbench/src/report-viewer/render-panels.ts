@@ -53,7 +53,7 @@ export function renderBanners(): void {
       retry_passed: [pr.overall_passed === false ? "is-discrepant" : "is-confirmed", L("Retry passed (merged)", "补跑通过（已合并）")],
       override_pass: [pr.overall_passed === false ? "is-discrepant" : "is-confirmed", L("Override pass", "复核改判通过")],
       confirm_fail: ["is-fatal", L("Confirmed fail", "复核确认失败")],
-      confirm_inconclusive: ["is-discrepant", L("Confirmed INCONCLUSIVE", "复核无法判定 (INCONCLUSIVE)")],
+      confirm_inconclusive: ["is-discrepant", L("Confirmed inconclusive", "复核无法判定")],
       retry_failed: ["is-fatal", L("Retry failed", "补跑仍未通过")],
     };
     const [cls, lbl] = map[pr.verdict] || ["is-discrepant", String(pr.verdict)];
@@ -81,10 +81,40 @@ export function renderBanners(): void {
   if (jumpIdx != null) on("revJumpBtn", () => hooks.syncStageSelection(jumpIdx));
 }
 
+function resolveRunTitle(): string {
+  const candidates = [M.title, M.goal, M.prompt, M.case_name];
+  for (const c of candidates) {
+    const t = String(c ?? "").trim();
+    if (t && t.toLowerCase() !== "adhoc") return t;
+  }
+  const firstStage = ACTIVE_STAGES[0] ?? STAGES[0];
+  const stageGoal = String(firstStage?.goal || firstStage?.title || "").replace(/\s+/g, " ").trim();
+  if (stageGoal && !/^(?:阶段|Stage)\s+\d+$/i.test(stageGoal)) return stageGoal;
+  const rid = String(M.run_id ?? "").trim();
+  if (rid) {
+    const m = rid.match(/^run-\d+-([0-9a-f]{6,})$/i);
+    return m ? `run-…${m[1]}` : rid;
+  }
+  return L("Ad-hoc run", "即时任务");
+}
+
+function formatTopDuration(): string {
+  const execMs = typeof M.wall_ms === "number" ? M.wall_ms : typeof M.wall_sec === "number" ? M.wall_sec * 1000 : 0;
+  const totalMs = typeof M.total_wall_ms === "number"
+    ? M.total_wall_ms
+    : typeof M.total_wall_sec === "number"
+      ? M.total_wall_sec * 1000
+      : 0;
+  if (totalMs > 0 && execMs > 0 && Math.abs(totalMs - execMs) >= 1000) {
+    return L(`Total ${(totalMs / 1000).toFixed(1)}s · Exec ${(execMs / 1000).toFixed(1)}s`, `总 ${(totalMs / 1000).toFixed(1)}s · 执行 ${(execMs / 1000).toFixed(1)}s`);
+  }
+  const primary = totalMs > 0 ? totalMs : execMs;
+  return `${(primary / 1000).toFixed(1)}s`;
+}
+
 export function renderTopbar(): void {
   setText("platformPill", M.platform_label || "");
-  const rawTitle = String(M.title || M.run_id || "").trim();
-  setText("runTitle", rawTitle.toLowerCase() === "adhoc" ? L("Ad-hoc run", "即时任务") : rawTitle);
+  setText("runTitle", resolveRunTitle());
   const vp = $("verdictPill");
   if (vp) {
     const passLbl = M.retried_passed_count > 0
@@ -95,7 +125,7 @@ export function renderTopbar(): void {
           ? L("✓ All passed (Pi confirmed)", "✓ 全部通过（Pi 复核确认）")
           : L("✓ All passed", "✓ 全部通过");
     const [cls, txt] = M.outcome === "inconclusive"
-      ? ["is-inconclusive", M.inconclusive_count > 0 ? L(`? INCONCLUSIVE (${M.inconclusive_count})`, `? INCONCLUSIVE · 无法判定 (${M.inconclusive_count})`) : L("? INCONCLUSIVE", "? INCONCLUSIVE · 无法判定")]
+      ? ["is-inconclusive", M.inconclusive_count > 0 ? L(`? Inconclusive (${M.inconclusive_count})`, `无法判定 (${M.inconclusive_count})`) : L("? Inconclusive", "无法判定")]
       : M.failed_assertions > 0 || !M.ok
         ? ["is-fail", M.failed_assertions > 0 ? L(`✕ Failed · ${M.failed_assertions}`, `✕ 未通过 · ${M.failed_assertions} 项失败`) : L("✕ Failed", "✕ 未通过")]
         : ["is-pass", passLbl];
@@ -105,7 +135,7 @@ export function renderTopbar(): void {
   setText("topStats", [
     L(`${M.passed_assertions || 0}/${M.total_assertions || 0} assertions`, `${M.passed_assertions || 0}/${M.total_assertions || 0} 断言`),
     L(`${M.passed_stages || 0}/${M.total_stages || 0} stages`, `${M.passed_stages || 0}/${M.total_stages || 0} 阶段`),
-    `${((M.wall_ms || 0) / 1000).toFixed(1)}s`,
+    formatTopDuration(),
     ...(M.has_write_action ? [L("mutating", "含写操作")] : []),
     ...(M.segments?.length ? [L(`${M.segments.length + 1} segments`, `${M.segments.length + 1} 段合并`)] : []),
     ...(M.total_tokens > 0 ? [`${Number(M.total_tokens).toLocaleString()} tok`] : []),
@@ -139,19 +169,22 @@ export function renderTimeline(): void {
     onAll(dBar, "[data-dock-src]", (b) => pickVideoSource(b.dataset.dockSrc, true));
   }
   let [segHtml, lblHtml] = ["", ""];
-  if (M.setup_band_end_ms > 0) {
-    const w = pct(M.setup_band_end_ms);
-    segHtml += `<div class="chapter-seg is-setup" style="left:0%;width:${w}%" title="${L(`Setup (${(M.setup_band_end_ms / 1000).toFixed(1)}s)`, `环境准备 (${(M.setup_band_end_ms / 1000).toFixed(1)}s)`)}"></div>`;
+  const visStages = visibleStages();
+  const minVisStart = visStages.length ? Math.min(...visStages.map((s) => Number(s.video_start_ms || 0))) : 0;
+  const setupEndMs = M.setup_band_end_ms > 0 ? M.setup_band_end_ms : minVisStart > 1500 ? minVisStart : 0;
+  if (setupEndMs > 0) {
+    const w = pct(setupEndMs);
+    segHtml += `<div class="chapter-seg is-setup" style="left:0%;width:${w}%" title="${L(`Setup (${(setupEndMs / 1000).toFixed(1)}s)`, `环境准备 (${(setupEndMs / 1000).toFixed(1)}s)`)}"></div>`;
     if (w >= 4.5) lblHtml += `<span class="chapter-lbl" style="left:${w / 2}%">${L("Setup", "准备")}</span>`;
   }
-  for (const st of visibleStages()) {
+  for (const st of visStages) {
     const s = pct(st.video_start_ms);
     const w = Math.min(100 - s, Math.max(0.8, pct(st.video_end_ms) - s));
     const act = st.index === state.stageIndex ? "is-active" : "";
     const [tCls, mark] = toneOf(st.ok, st.inconclusive, false, st.skipped);
     const pref = (st.segment_index || 1) > 1 ? L(`Seg ${st.segment_index}${st.segment_label ? ` (${st.segment_label})` : ""} · `, `续段 ${st.segment_index}${st.segment_label ? `（${st.segment_label}）` : ""} · `) : "";
     segHtml += `<div class="chapter-seg ${tCls} ${act}" style="left:${s}%;width:${w}%;${st.is_segment_start ? "border-left:2px solid var(--accent);" : ""}" data-stage="${st.index}" title="${esc(pref)}${L(`Stage ${st.index}`, `阶段 ${st.index}`)} · ${esc(stageStatusLabel(st))} · ${esc(st.title)}"></div>`;
-    lblHtml += `<span class="chapter-lbl ${st.ok && !st.skipped ? "" : tCls} ${act}" style="left:${Math.max(2, Math.min(98, s + w / 2))}%" data-stage="${st.index}">${st.index}${st.ok ? "" : mark}</span>`;
+    lblHtml += `<span class="chapter-lbl ${st.ok && !st.skipped ? "" : tCls} ${act}" style="left:${Math.max(2, Math.min(98, s + w / 2))}%" data-stage="${st.index}">S${st.index}${st.ok || st.skipped ? "" : ` ${mark}`}</span>`;
   }
   for (const seg of M.segments || []) {
     if (seg?.timeline_offset_ms > 0) segHtml += `<span class="seg-boundary-mark" style="left:${pct(seg.timeline_offset_ms)}%" title="${L(`Segment ${seg.segment_index} start`, `续段 ${seg.segment_index} 起始`)}"></span>`;
@@ -297,7 +330,7 @@ export function renderDrawer(): void {
     const [cls, mark] = toneOf(s.ok, s.inconclusive, reviewForStage(s.index)?.agrees === false, s.skipped);
     const div = s.is_segment_start ? `<span class="pill xs is-active">${L(`Seg ${s.segment_index}`, `续段 ${s.segment_index}`)}${s.segment_label ? ` · ${esc(s.segment_label)}` : ""}</span>` : "";
     const pCls = cls === "is-pass" ? "" : cls;
-    return div + btn(`stage-pill ${pCls} ${s.index === state.stageIndex ? "is-active" : ""}`, `${s.index}${pCls ? mark : ""}`, `data-sidx="${s.index}" title="${esc(stageStatusLabel(s))} · ${esc(s.title)}"`);
+    return div + btn(`stage-pill ${pCls} ${s.index === state.stageIndex ? "is-active" : ""}`, `S${s.index}${pCls ? ` ${mark}` : ""}`, `data-sidx="${s.index}" title="${esc(stageStatusLabel(s))} · ${esc(s.title)}"`);
   }).join("") + skipBtn);
   onAll(pills, ".stage-pill", (b) => {
     if (b.dataset.sidx) hooks.syncStageSelection(Number(b.dataset.sidx));
@@ -375,7 +408,12 @@ export function renderDrawer(): void {
         hdrs.push(`<details class="forensics-box roi-crops-box" open><summary>${L(`1:1 HD crop review (${crops.length})`, `1:1 高清裁切复核（${crops.length}）`)}</summary><div class="forensics-body roi-crops-body">${cards}</div></details>`);
       }
     }
-    scroll.innerHTML = hdrs.join("") + (!list.length ? `<div class="done-footer">${L("No assertions match filter", "当前筛选无断言记录")}</div>` : list.map((a) => {
+    const interruptedDetail = String(st.summary || M.fatal_error || "").trim();
+    const isInterruptedEmpty = !list.length && state.assertFilter === "stage" && (!st.ok || Boolean(M.fatal_error)) && !st.skipped;
+    const emptyAssertionsHtml = isInterruptedEmpty
+      ? `<div class="panel-card ${st.inconclusive ? "is-inconclusive" : "is-fail"}"><div class="row wrap jb"><b class="tx">${esc(L(`Stage ${st.index} · ${stLbl}`, `阶段 ${st.index} · ${stLbl}`))}</b>${view.actions.length ? btn("nav-pill press", L(`View ${view.actions.length} actions →`, `查看 ${view.actions.length} 步动作 →`), 'id="jumpActionsBtn"') : ""}</div><div class="brk">${esc(interruptedDetail || L("Run ended before assertions could complete for this stage.", "本次执行在该阶段完成断言前已中断或超时。"))}</div></div>`
+      : `<div class="done-footer">${L("No assertions match filter", "当前筛选无断言记录")}</div>`;
+    scroll.innerHTML = hdrs.join("") + (!list.length ? emptyAssertionsHtml : list.map((a) => {
       const kpr = reviewForAssertion(a);
       const diff = kpr?.agrees === false;
       const [cls, glyph] = toneOf(a.ok, !a.ok && a.inconclusive, diff);
@@ -384,12 +422,16 @@ export function renderDrawer(): void {
       const body = `<span class="ico ${cls}">${glyph}</span><div class="col f1 g4"><div class="b">${esc(a.point)}</div>${a.observed && a.observed !== a.evidence ? `<div class="clamp2 xs muted">${L("Observed: ", "所见：")}${esc(a.observed)}</div>` : ""}<div class="clamp2 xs muted">${esc(a.evidence)}</div>${diffEl}<div class="row xs muted tnum"><span>${stTag}${fmtTime(a.timeline_ms ?? a.video_time_ms)}</span>${(a.evidence_frames?.length || 0) > 1 ? `<span>· ${L(`${a.evidence_frames.length} frames`, `${a.evidence_frames.length} 帧`)}</span>` : ""}</div></div>${a.frame ? `<div class="card-thumb ${thumbCls}"><img src="${esc(a.frame)}" alt="" loading="lazy"/></div>` : ""}`;
       return btn(`assert-card press ${cls === "is-pass" ? "" : cls} ${a.id === state.activeAssertionId ? "is-active" : ""}`, body, `data-aid="${a.id}"`);
     }).join(""));
+    on("jumpActionsBtn", () => {
+      state.drawerTab = "actions";
+      renderDrawer();
+    });
     onAll(scroll, ".assert-card", (b) => {
       if (b.dataset.aid) hooks.selectAssertion(b.dataset.aid);
     });
   } else {
     scroll.innerHTML = hdrs.join("") + view.actions.map((act) => {
-      const body = `<span class="seq tnum">${act.step_index}</span><div class="col f1 g4"><div class="b trunc">${esc(act.title)}</div><div class="row xs muted tnum"><span>${esc(act.badge)}</span><span>· ${Math.round(act.elapsed_ms)}ms</span><span>· ${fmtTime(act.timeline_ms ?? act.video_time_ms)}</span></div>${act.is_reflect && act.note ? `<div class="stage-rev-kp">Reasoning / Reflection · ${esc(act.note)}</div>` : ""}</div>${act.pre_frame ? `<div class="card-thumb ${thumbCls}"><img src="${esc(act.pre_frame)}" alt="" loading="lazy"/>${buildAnnotationSvg(act, true)}</div>` : ""}`;
+      const body = `<span class="seq tnum">${act.step_index}</span><div class="col f1 g4"><div class="b trunc">${esc(act.title)}</div><div class="row xs muted tnum"><span>${esc(act.badge)}</span><span>· ${Math.round(act.elapsed_ms)}ms</span><span>· ${fmtTime(act.timeline_ms ?? act.video_time_ms)}</span></div>${act.is_reflect && act.note ? `<div class="stage-rev-kp">${L("Reasoning / Reflection · ", "推理与反思 · ")}${esc(act.note)}</div>` : ""}</div>${act.pre_frame ? `<div class="card-thumb ${thumbCls}"><img src="${esc(act.pre_frame)}" alt="" loading="lazy"/>${buildAnnotationSvg(act, true)}</div>` : ""}`;
       return btn(`action-card press ${act.mode === "S2" || act.is_reflect ? "mode-s2" : ""} ${act.id === state.activeActionId ? "is-active" : ""}`, body, `data-actid="${act.id}"`);
     }).join("") + (!view.round && st.done_folded ? `<div class="done-footer">${L(`Collapsed ${st.done_folded} stage-complete markers`, `已折叠 ${st.done_folded} 条阶段完成标记`)}</div>` : "");
     onAll(scroll, ".action-card", (b) => {

@@ -30,7 +30,7 @@ import {
   summarizeScrcpyFailure,
   truncateUtf8,
 } from "../src/scrcpy-stream.ts";
-import { isAllowedOpenUrl, parseResolvedActivity, validateApkPathInput } from "../src/tools.ts";
+import { isAllowedOpenUrl, parseFocusedWindow, parseResolvedActivity, validateApkPathInput } from "../src/tools.ts";
 
 test("parseAdbDevices supports macOS, Linux, Windows WinUSB (no usb: token), wireless, and emulator", () => {
   const output = [
@@ -195,6 +195,15 @@ test("isValidScrcpyJar and parseResolvedActivity enforce integrity and avoid mon
     "com.android.settings/.Settings",
   );
   assert.equal(parseResolvedActivity("No activity found"), null);
+  assert.deepEqual(
+    parseFocusedWindow("mCurrentFocus=Window{a1b2c3 u0 com.android.settings/.Settings} mFocusedApp=null"),
+    { packageName: "com.android.settings", activity: ".Settings", component: "com.android.settings/.Settings" },
+  );
+  assert.deepEqual(
+    parseFocusedWindow("mCurrentFocus=null mFocusedApp=AppWindowToken{7a token=Token{12 ActivityRecord{34 u0 com.example.app/.HomeActivity t42}}}"),
+    { packageName: "com.example.app", activity: ".HomeActivity", component: "com.example.app/.HomeActivity" },
+  );
+  assert.equal(parseFocusedWindow("mCurrentFocus=null mFocusedApp=null"), null);
 });
 
 test("open_url blocks dangerous schemes and install_app validates .apk path safety", () => {

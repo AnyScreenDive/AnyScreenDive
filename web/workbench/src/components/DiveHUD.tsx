@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { formatElapsedSec } from "../chat/lib/timeFormat.ts";
 import { AnyScreenDiveOrbLogo } from "./BrandLogo.tsx";
 
 export {
@@ -18,7 +19,7 @@ function ElapsedClock({ startedAtMs }: { readonly startedAtMs: number }) {
     return () => window.clearInterval(id);
   }, []);
   const sec = Math.max(0, Math.floor((now - startedAtMs) / 1000));
-  return <span className="text-[10.5px] font-medium text-white/60 whitespace-nowrap shrink-0 wb-tabular">{sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`}</span>;
+  return <span className="text-[11px] font-medium text-white/68 whitespace-nowrap shrink-0 wb-tabular">{formatElapsedSec(sec)}</span>;
 }
 
 export interface DiveHUDProps {
@@ -46,11 +47,11 @@ export function DiveHUD({ intentText, actionText, isActive, startedAtMs, maxWidt
         {isActive && <span className="wb-hud-orbit absolute inset-0 rounded-full border-[1.6px] border-white/15 border-t-[#8ee6ff] border-r-white" />}
         <AnyScreenDiveOrbLogo size={15} />
       </span>
-      <span className="text-[11.5px] font-semibold wb-tabular text-white truncate min-w-0">{intentText}</span>
+      <span className="text-[11.5px] font-semibold wb-tabular text-white truncate min-w-0 shrink-0 max-w-[160px]">{intentText}</span>
       {act && (
         <>
           <span className="w-px h-2.5 bg-white/25 shrink-0" aria-hidden="true" />
-          <span className="text-[11.5px] font-medium text-white/80 truncate min-w-0 flex-1">{act}</span>
+          <span className="text-[11.5px] font-medium text-white/82 truncate min-w-0 flex-1 wb-tabular">{act}</span>
         </>
       )}
       {isActive && typeof startedAtMs === "number" && Number.isFinite(startedAtMs) && <ElapsedClock startedAtMs={startedAtMs} />}

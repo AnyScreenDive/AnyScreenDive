@@ -110,10 +110,10 @@ function PiEvidenceFilmstrip({
   return (
     <div className="pi-evidence-section flex flex-col gap-[5px] mt-1.5 pt-1.5 border-t border-chat-border">
       <div className="flex items-center justify-between gap-1.5">
-        <span className="text-[10.5px] text-chat-tertiary tabular">
+        <span className="text-[11px] text-chat-tertiary tabular">
           {t("piReview.evidenceFrameCounter", { current: (hoverIdx ?? 0) + 1, total: urls.length })}
         </span>
-        <span className="text-[10.5px] text-chat-tertiary">{t("piReview.clickToZoom")}</span>
+        <span className="text-[11px] text-chat-tertiary">{t("piReview.clickToZoom")}</span>
       </div>
       <div
         ref={stripRef}
@@ -142,7 +142,7 @@ function PiEvidenceFilmstrip({
               title={`${frameLabel}${caption ? ` · ${caption}` : ""}`}
             >
               <img className="w-full h-full block object-cover bg-[#0d1117]" src={url} alt={t("piReview.stageEvidenceFrameAlt", { stage: stage.stageIndex, current: idx + 1 })} loading="lazy" draggable={false} />
-              <span className="absolute right-0.5 bottom-0.5 px-[3.5px] rounded bg-[#0d1117]/74 text-white/92 text-[9px] font-semibold leading-[13px] pointer-events-none tabular" aria-hidden="true">{idx + 1}</span>
+              <span className="absolute right-0.5 bottom-0.5 px-[3.5px] rounded bg-[#0d1117]/78 text-white/95 text-[11px] font-semibold leading-[14px] pointer-events-none tabular" aria-hidden="true">{idx + 1}</span>
             </button>
           );
         })}
@@ -151,12 +151,20 @@ function PiEvidenceFilmstrip({
   );
 }
 
-const normalizeConclusionText = (raw?: string | null): string => (raw ?? "").replace(/\s+/g, " ").trim();
+const normalizeConclusionText = (raw?: string | null): string =>
+  (raw ?? "").replace(/\s+/g, " ").replace(/[。；，、.!?;,:]+$/g, "").trim().toLowerCase();
+
+function isOverlappingText(a?: string | null, b?: string | null): boolean {
+  const na = normalizeConclusionText(a);
+  const nb = normalizeConclusionText(b);
+  if (!na || !nb) return false;
+  return na === nb || na.includes(nb) || nb.includes(na);
+}
 
 export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiReview; onSelectRetryVideo?: (retryRunId: string) => void }) {
   const { t } = useTranslation();
   const meta = resolvePiReviewMeta(review, t);
-  const stages = review.stages ?? [];
+  const stages = (review.stages ?? []).filter((st) => st.stageIndex > 0);
   const retries = review.retries ?? [];
   const [expanded, setExpanded] = useState(stages.length <= 2 || !review.overallPassed || meta.tone === "inconclusive");
   const [lightbox, setLightbox] = useState<LightboxPayload | null>(null);
@@ -164,12 +172,7 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
   const normSummary = normalizeConclusionText(review.summary);
   const normSingleReason = normalizeConclusionText(singleStage?.reason);
   const isDuplicateSingleConclusion = Boolean(
-    singleStage &&
-      normSummary &&
-      normSingleReason &&
-      (normSingleReason === normSummary ||
-        normSummary.includes(normSingleReason) ||
-        normSingleReason.includes(normSummary)),
+    singleStage && isOverlappingText(review.summary, singleStage.reason),
   );
   const overviewSummary =
     isDuplicateSingleConclusion && normSingleReason.length > normSummary.length
@@ -180,11 +183,11 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
       <div className="flex items-center gap-1.5 flex-wrap">
         <Sparkles className="review-icon shrink-0" size={14} strokeWidth={1.6} aria-hidden="true" />
         <span className="text-[12px] font-semibold text-chat-text">{meta.title}</span>
-        {review.model && <span className="text-[10.5px] text-chat-secondary bg-chat-pill px-1.5 py-px rounded-[5px] font-chat-mono">{review.model}</span>}
+        {review.model && <span className="text-[11px] text-chat-secondary bg-chat-pill px-1.5 py-px rounded-[5px] font-chat-mono">{review.model}</span>}
         <span className={`review-badge is-${meta.tone}`}>{meta.badge}</span>
         <div className="spacer" />
         {retries.length > 0 && (
-          <span className="text-[10.5px] text-chat-tertiary tabular">
+          <span className="text-[11px] text-chat-tertiary tabular">
             {t("piReview.mergedRetries", { count: retries.length })}
           </span>
         )}
@@ -220,10 +223,15 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
                       ? (st.disposition === "confirm_pass" || st.originalPassed === true ? t("piReview.actionMaintainPass") : t("piReview.actionOverturnPass"))
                       : (st.rootCause ? t("piReview.actionFailCause", { cause: st.rootCause }) : t("piReview.actionFail"));
                 const finalReason = st.reason || (outcome === "inconclusive" ? t("piReview.finalInconclusive") : outcome === "pass" ? t("piReview.finalPass") : t("piReview.finalFail"));
+                const skipFinal =
+                  isDuplicateSingleConclusion ||
+                  isOverlappingText(reviewAction, finalReason) ||
+                  isOverlappingText(initialReason, finalReason) ||
+                  isOverlappingText(overviewSummary, finalReason);
                 const steps: [string, string][] = [
                   [t("piReview.stepInitial"), initialReason],
                   [t("piReview.stepAction"), reviewAction],
-                  ...(!isDuplicateSingleConclusion
+                  ...(!skipFinal
                     ? [[t("piReview.stepFinal"), finalReason] as [string, string]]
                     : []),
                 ];
@@ -234,12 +242,12 @@ export function PiReviewCard({ review, onSelectRetryVideo }: { review: SwiftPiRe
                       <span className={`review-verdict is-${outcome}`}>{disp}</span>
                       {retryId && (onSelectRetryVideo && (retryMeta?.videoURLString || st.retryVideoURLString) ? (
                         <button type="button" className="review-retry-jump-btn" onClick={() => onSelectRetryVideo(retryId)} title={t("piReview.switchToRetry")}>{t("piReview.switchToRetryShort")}</button>
-                      ) : <span className="text-[10.5px] text-chat-tertiary">{t("piReview.retrySwitchHint")}</span>)}
+                      ) : <span className="text-[11px] text-chat-tertiary">{t("piReview.retrySwitchHint")}</span>)}
                     </div>
                     <div className="flex flex-col gap-[5px] mt-1.5">
                       {steps.map(([k, v], i) => (
                         <div key={k} className="flex items-start gap-[7px] text-[12px] leading-[1.45] text-chat-secondary">
-                          <span className="w-4 h-4 rounded-full border border-chat-border-strong bg-chat-surface text-chat-text text-[10px] font-bold inline-flex items-center justify-center shrink-0 mt-px">{i + 1}</span>
+                          <span className="w-[18px] h-[18px] rounded-full border border-chat-border-strong bg-chat-surface text-chat-text text-[11px] font-semibold inline-flex items-center justify-center shrink-0 mt-px tabular">{i + 1}</span>
                           <span className="flex-1 min-w-0 break-words"><strong className="text-chat-text font-semibold">{k}</strong>{v}</span>
                         </div>
                       ))}

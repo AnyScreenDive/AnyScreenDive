@@ -508,17 +508,20 @@ export function resolveStageVerdict(
     ) return "fail";
     return "unexecuted";
   }
-  if (verification === "executed_unverified") return "unverified";
   if (
     verification === "audited_inconclusive" ||
     isInconclusiveVerdict(stage.auditVerdict) ||
     isInconclusiveVerdict(stage.stageStatus)
   ) return "inconclusive";
-  if (verification === "audited_fail") return "fail";
+  if (
+    verification === "audited_fail" ||
+    isStageFailureStatus(status) ||
+    isStageFailureStatus(v)
+  ) return "fail";
+  if (verification === "executed_unverified") return "unverified";
   if (verification === "audited_pass") return "pass";
   if (v === "fail" || stage.auditPassed === false) return "fail";
   if (v === "pass" || stage.auditPassed === true) return "pass";
-  if (isStageFailureStatus(status) || isStageFailureStatus(v)) return "fail";
   if (status === "skipped" || v === "skipped") return "skipped";
   if (stage.execDone) {
     const tier = typeof stage.auditTier === "string" ? stage.auditTier.trim().toLowerCase() : "";

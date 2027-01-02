@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseDeviceId, parseGenerationId, parsePluginId, type ToolkitSpec } from "@anyscreendive/protocol";
+import { GlobalSessionIndex, isAskUserReplyText } from "../src/pi/global-session-index.ts";
 import { createHostTools, resolveSkydivePrompt, RunSkydiveCaseParamsSchema, type HostToolsContext } from "../src/pi/host-tools.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
 import {
@@ -15,8 +16,10 @@ import {
 } from "../src/pi/pure-output-trim.ts";
 import { resolveSessionSkills } from "../src/pi/session-skills.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
+import { createInitialRunCard, reduceSkydiveEvent, applySkydiveSummarySnapshot } from "../src/skydive/live-reducer.ts";
+import { listRunHistory } from "../src/skydive/report-history.ts";
 import { recordSkydiveReview, assertWriteRetryAllowed, resolveReviewRun } from "../src/skydive/run-review.ts";
-import { loadRunCardFromDirectory } from "../src/skydive/run-card-loader.ts";
+import { loadRunCardFromDirectory, mergeCanonicalRunCardInto, refreshPersistedRunCardsFromDisk } from "../src/skydive/run-card-loader.ts";
 import { runSkydiveCase } from "../src/skydive/runner.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -401,5 +404,122 @@ test("resolveSessionSkills applies filterSessionSkill to plugin, inline, and use
     await assert.rejects(access(path.join(res.inlineSkillDir!, "inline-drop")));
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("listRunHistory marks running/unwritten runs, resolves goal titles, wall totals, and audited counts", async () => {
+  const runsDir = await mkdtemp(path.join(os.tmpdir(), "asd-hist-"));
+  try {
+    const runningDir = path.join(runsDir, "run-active");
+    const doneDir = path.join(runsDir, "run-done");
+    const stageOnlyDir = path.join(runsDir, "run-stage-title");
+    await Promise.all([mkdir(runningDir), mkdir(doneDir), mkdir(stageOnlyDir)]);
+    await writeFile(path.join(runningDir, "goal.txt"), "Check wallet balance\nSecond line", "utf8");
+    await writeFile(path.join(doneDir, "summary.json"), JSON.stringify({
+      run_id: "run-done", case_name: "adhoc", outcome: "pass", passed_stages: 2, total_stages: 3, wall_ms: 5457,
+      meta: { setup_sec: 33.37, exec_wall_sec: 5.457 },
+      stages: [
+        { stage_index: 0, status: "pass" },
+        { stage_index: 1, goal: "Open page", status: "pass" },
+        { stage_index: 2, goal: "Verify total", status: "pass", audit: { verdict: "pass", ok: true } },
+        { stage_index: 3, goal: "Wait load", status: "timeout" },
+      ],
+    }));
+    await writeFile(path.join(stageOnlyDir, "summary.json"), JSON.stringify({
+      run_id: "run-stage-title", case_name: "adhoc", outcome: "fail", total_stages: 1,
+      stages: [{ stage_index: 1, goal: "Submit order form", status: "fail" }],
+    }));
+    const list = await listRunHistory(runsDir, 20, { activeRunIds: new Set(["run-done"]) });
+    const byId = new Map(list.map((r) => [r.runId, r]));
+    assert.equal(byId.get("run-active")?.status, "running");
+    assert.equal(byId.get("run-active")?.outcome, null);
+    assert.equal(byId.get("run-active")?.isTerminal, false);
+    assert.equal(byId.get("run-active")?.title, "Check wallet balance");
+    assert.equal(byId.get("run-done")?.status, "running");
+    assert.equal(byId.get("run-done")?.isTerminal, false);
+    assert.equal(byId.get("run-done")?.title, "Open page");
+    assert.equal(byId.get("run-done")?.stagesPassed, 1);
+    assert.equal(byId.get("run-done")?.verifiedStages, 1);
+    assert.equal(byId.get("run-done")?.executedUnverifiedStages, 1);
+    assert.equal(byId.get("run-done")?.wallSec, 5.457);
+    assert.equal(byId.get("run-done")?.totalWallSec, 38.827);
+    assert.equal(byId.get("run-stage-title")?.title, "Submit order form");
+    const doneTerm = (await listRunHistory(runsDir, 20)).find((r) => r.runId === "run-done")!;
+    assert.equal(doneTerm.isTerminal, true);
+    assert.equal(doneTerm.outcome, "pass");
+  } finally {
+    await rm(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("override_pass and retry_passed clear stale failures, sync replay cards, and drop Stage 0", async () => {
+  const runsDir = await mkdtemp(path.join(os.tmpdir(), "asd-replay-sync-"));
+  try {
+    const dir = path.join(runsDir, "run-ov");
+    await mkdir(dir);
+    await writeFile(path.join(dir, "summary.json"), JSON.stringify({
+      run_id: "run-ov", outcome: "pass", ok: true, passed_stages: 1, total_stages: 1,
+      meta: { pi_review_verdict: "override_pass", pi_review_overall_passed: true },
+      stages: [{ stage_index: 0, goal: "Stage 0" }, { stage_index: 1, goal: "Verify", status: "pass", audit: { verdict: "pass", ok: true } }],
+    }));
+    await writeFile(path.join(dir, "run-card.json"), JSON.stringify({
+      runId: "run-ov", title: "OV", status: "failed", statusLabel: "未通过", outcome: "fail",
+      failureKind: "assertion_failed", errorText: "stale error", errorCode: "E_OLD",
+      stagesPassed: 0, totalStages: 1, runDirectoryPath: dir, hasReportFile: false, ticks: [],
+      stages: [{ index: 0, mode: "s1", act: "Stage 0", execDone: false, framePaths: [], keyPoints: [], roiCrops: [], subActions: [] }],
+    }));
+    const canonical = await loadRunCardFromDirectory(dir);
+    assert.ok(canonical);
+    assert.equal(canonical.status, "passed");
+    assert.equal(canonical.outcome, "pass");
+    assert.equal(canonical.statusLabel, "Passed");
+    assert.equal(canonical.failureKind, null);
+    assert.equal(canonical.errorText, null);
+    assert.equal(canonical.errorCode, null);
+    assert.deepEqual(canonical.stages.map((s) => s.index), [1]);
+
+    const staleLive = createInitialRunCard({ runId: "run-ov", title: "OV", runDirectoryPath: dir });
+    staleLive.status = "failed";
+    staleLive.failureKind = "assertion_failed";
+    staleLive.errorText = "stale live error";
+    const merged = mergeCanonicalRunCardInto(staleLive, canonical);
+    assert.equal(merged.outcome, "pass");
+    assert.equal(merged.failureKind, null);
+    assert.equal(merged.errorText, null);
+
+    const refreshed = await refreshPersistedRunCardsFromDisk([{ runCard: staleLive, toolCalls: [{ id: "tc-1", runCard: staleLive }] }], runsDir);
+    assert.equal(refreshed[0]?.runCard?.outcome, "pass");
+    assert.equal(refreshed[0]?.runCard?.failureKind, null);
+    assert.equal(refreshed[0]?.toolCalls?.[0]?.runCard?.outcome, "pass");
+
+    let liveCard = createInitialRunCard({ runId: "r0", title: "No Stage 0", runDirectoryPath: dir });
+    liveCard = reduceSkydiveEvent(liveCard, { event_type: "run_plan", stages: [{ index: 0, action: "meta" }, { index: 1, action: "real" }] });
+    liveCard = reduceSkydiveEvent(liveCard, { event_type: "stage_outcome", stage_index: 0, status: "pass" });
+    liveCard = reduceSkydiveEvent(liveCard, { event_type: "audit_result", stage_index: 0, verdict: "pass" });
+    applySkydiveSummarySnapshot(liveCard, { stages: [{ stage_index: 0, goal: "meta" }] });
+    assert.deepEqual(liveCard.stages.map((s) => s.index), [1]);
+  } finally {
+    await rm(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("GlobalSessionIndex preserves initial prompt title over ask_user reply follow-ups", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asd-idx-title-"));
+  try {
+    assert.equal(isAskUserReplyText("User answered: yes"), true);
+    assert.equal(isAskUserReplyText("用户回复：确定"), true);
+    assert.equal(isAskUserReplyText("Check Magento order status"), false);
+    await writeFile(path.join(dir, "sess-ask.ui.json"), JSON.stringify({
+      schemaVersion: 2, sessionId: "sess-ask", deviceKey: "p:d", title: "User answered: yes", updatedAtMs: 1000,
+      lastOriginalUserPrompt: "User answered: yes",
+      messages: [
+        { role: "user", text: "Check Magento order status", createdAt: "2027-01-01T00:00:00Z", createdAtMs: 100 },
+        { role: "user", text: "User answered: yes", createdAt: "2027-01-01T00:01:00Z", createdAtMs: 200 },
+      ],
+    }));
+    const [item] = await new GlobalSessionIndex(dir).scan();
+    assert.equal(item?.title, "Check Magento order status");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

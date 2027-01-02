@@ -10,6 +10,7 @@ import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { createSessionFetch } from "../llm/stream-fetch.ts";
 import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import { fileExists } from "../shared/utils.ts";
+import { isAskUserReplyText } from "./global-session-index.ts";
 import { createBridgedOspPluginTools, createHostTools, wrapWithPiDefineTool, type HostToolDefinition, type HostToolsContext, type SessionDeviceTarget } from "./host-tools.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
@@ -837,7 +838,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       }
       this.activeThinkingLevel = normalizeThinkingLevel(input.thinkingLevel ?? this.opts.thinkingLevel);
       if (input.locale?.trim()) this.activeLocale = input.locale.trim();
-      this.lastUserPrompt = input.prompt;
+      if (!this.lastUserPrompt.trim() || !isAskUserReplyText(input.prompt)) this.lastUserPrompt = input.prompt;
       this.pendingRunCards.clear();
       const userImages = Array.isArray(input.images)
         ? input.images

@@ -168,6 +168,10 @@ export interface SkydiveRunResult {
 
 const activeRunDirs = new Set<string>();
 
+export function getActiveRunIds(): ReadonlySet<string> {
+  return new Set([...activeRunDirs].map((dir) => path.basename(dir)));
+}
+
 function computeCmdHash(args: readonly string[]): string {
   return createHash("sha256").update(args.join(" "), "utf8").digest("hex").slice(0, 16);
 }

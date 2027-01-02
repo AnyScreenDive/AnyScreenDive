@@ -292,9 +292,9 @@ function mergeStageWithSummary(rawStage: unknown, summaryStage: StageItem | unde
 export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): RunCard {
   const summaryByIndex = new Map(canonical.stages.map((stage) => [stage.index, stage]));
   const liveByIndex = new Map(live.stages.map((stage) => [stage.index, stage]));
-  const stageIndices = [...new Set([...live.stages, ...canonical.stages].map((stage) => stage.index))].sort(
-    (a, b) => a - b,
-  );
+  const stageIndices = [...new Set([...live.stages, ...canonical.stages].map((stage) => stage.index))]
+    .filter((index) => index > 0)
+    .sort((a, b) => a - b);
   const stages = stageIndices
     .map((index) => {
       const liveStage = liveByIndex.get(index);
@@ -338,14 +338,26 @@ export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): Ru
       return canonicalStage ?? liveStage!;
     })
     .filter(Boolean);
+  const effectivePassed =
+    canonical.outcome === "pass" ||
+    canonical.status === "passed" ||
+    (canonical.piReview?.overallPassed === true && canonical.piReview?.outcome !== "fail" && canonical.piReview?.outcome !== "inconclusive");
+  const effectiveStatus: SkydiveRunStatus = effectivePassed ? "passed" : canonical.status;
+  const effectiveOutcome = effectivePassed ? "pass" : canonical.outcome;
   const merged: RunCard = {
     ...live,
     ...canonical,
-    statusLabel: canonical.statusLabel ?? live.statusLabel ?? null,
-    isTerminal: canonical.isTerminal ?? live.isTerminal ?? isRunStatusTerminal(canonical.status),
+    status: effectiveStatus,
+    outcome: effectiveOutcome,
+    statusLabel: effectivePassed
+      ? (canonical.status === "passed" && canonical.statusLabel ? canonical.statusLabel : runStatusLabel("passed"))
+      : (canonical.statusLabel ?? live.statusLabel ?? null),
+    isTerminal: effectivePassed ? true : (canonical.isTerminal ?? live.isTerminal ?? isRunStatusTerminal(effectiveStatus)),
     wallSec: canonical.wallSec ?? live.wallSec ?? null,
-    inconclusiveCount: canonical.inconclusiveCount ?? live.inconclusiveCount ?? null,
-    failureKind: canonical.failureKind ?? live.failureKind ?? null,
+    inconclusiveCount: effectivePassed ? 0 : (canonical.inconclusiveCount ?? live.inconclusiveCount ?? null),
+    failureKind: effectivePassed ? null : (canonical.failureKind ?? live.failureKind ?? null),
+    errorText: effectivePassed ? null : (canonical.errorText ?? live.errorText ?? null),
+    errorCode: effectivePassed ? null : (canonical.errorCode ?? live.errorCode ?? null),
     attemptedWriteTools:
       canonical.attemptedWriteTools?.length ? canonical.attemptedWriteTools : live.attemptedWriteTools,
     piReview: canonical.piReview ?? live.piReview ?? null,
@@ -367,6 +379,72 @@ export function mergeCanonicalRunCardInto(live: RunCard, canonical: RunCard): Ru
   return merged;
 }
 
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+type RunCardCarrierMessage = {
+  readonly runCard?: RunCard | null;
+  readonly toolCalls?: ReadonlyArray<{ readonly runCard?: RunCard | null }>;
+};
+
+/** Refreshes persisted replay run cards against canonical disk artifacts (e.g. post-run `override_pass`). */
+export async function refreshPersistedRunCardsFromDisk<T extends RunCardCarrierMessage>(
+  messages: readonly T[],
+  runsDir: string,
+  opts: RunCardBuildOptions = {},
+): Promise<T[]> {
+  const resolvedRoot = path.resolve(runsDir);
+  const runIds = new Set<string>();
+  const collect = (card: RunCard | null | undefined) => {
+    if (card?.runId && SAFE_RUN_ID_RE.test(card.runId)) runIds.add(card.runId);
+  };
+  for (const msg of messages) {
+    collect(msg.runCard);
+    if (Array.isArray(msg.toolCalls)) for (const tc of msg.toolCalls) collect(tc.runCard);
+  }
+  if (runIds.size === 0) return [...messages];
+  const buildRunFileUrl: RunFileUrlBuilder =
+    opts.buildRunFileUrl ?? ((rid, rel) => `/api/v1/reports/${encodeURIComponent(rid)}/artifacts/${rel}`);
+  const loaded = new Map<string, RunCard | null>();
+  await Promise.all(
+    [...runIds].map(async (runId) => {
+      const runDir = path.resolve(resolvedRoot, runId);
+      if (!runDir.startsWith(`${resolvedRoot}${path.sep}`)) return;
+      const card = await loadRunCardFromDirectory(runDir, { ...opts, buildRunFileUrl }).catch(() => null);
+      loaded.set(runId, card);
+    }),
+  );
+  const refreshCard = (card: RunCard): RunCard => {
+    const canonical = loaded.get(card.runId);
+    if (canonical) return mergeCanonicalRunCardInto(card, canonical);
+    const hasStageZero = card.stages.some((s) => s.index <= 0);
+    const isPassed = card.outcome === "pass" || card.status === "passed";
+    if (!hasStageZero && (!isPassed || (!card.failureKind && !card.errorText && !card.errorCode))) return card;
+    return {
+      ...card,
+      stages: hasStageZero ? card.stages.filter((s) => s.index > 0) : card.stages,
+      ...(isPassed ? { failureKind: null, errorText: null, errorCode: null } : {}),
+    };
+  };
+  return messages.map((msg) => {
+    let changed = false;
+    const nextRunCard = msg.runCard ? refreshCard(msg.runCard) : msg.runCard;
+    if (nextRunCard !== msg.runCard) changed = true;
+    let nextToolCalls = msg.toolCalls;
+    if (Array.isArray(msg.toolCalls)) {
+      let tcChanged = false;
+      nextToolCalls = msg.toolCalls.map((tc) => {
+        if (!tc.runCard) return tc;
+        const refreshed = refreshCard(tc.runCard);
+        if (refreshed === tc.runCard) return tc;
+        tcChanged = true;
+        return { ...tc, runCard: refreshed };
+      });
+      if (tcChanged) changed = true;
+    }
+    return changed ? { ...msg, ...(nextRunCard !== undefined ? { runCard: nextRunCard } : {}), ...(nextToolCalls ? { toolCalls: nextToolCalls } : {}) } : msg;
+  });
+}
+
 /** Loads a validated `RunCard` from canonical `run-card.json` (with `summary.json` fallback). */
 export async function loadRunCardFromDirectory(
   runDir: string,
@@ -382,34 +460,6 @@ export async function loadRunCardFromDirectory(
     : typeof rawCard?.runId === "string" && rawCard.runId.trim()
       ? rawCard.runId.trim()
       : path.basename(absDir);
-  const rawStatus = normalizeVerdict(rawCard?.status ?? meta.outcome);
-  const status: SkydiveRunStatus =
-    rawCard?.status === "interrupted" || rawCard?.status === "stopped"
-      ? (rawCard.status as SkydiveRunStatus)
-      : isInconclusiveToken(rawCard?.status) || rawStatus === "inconclusive"
-        ? "inconclusive"
-        : resolveRunStatus({
-            ok: typeof rawCard?.ok === "boolean" ? rawCard.ok : undefined,
-            rawOutcome: meta.outcome ?? rawCard?.outcome ?? rawCard?.status,
-            reportedInconclusiveCount: meta.inconclusiveCount,
-          });
-  const rawStages = Array.isArray(rawCard?.stages) ? rawCard.stages : [];
-  const summaryByIndex = new Map(meta.stages.map((stage) => [stage.index, stage]));
-  const mergedStages = rawStages.length
-    ? rawStages
-        .map((rawStage, i) => {
-          const rec = asRec(rawStage);
-          const index =
-            typeof rec?.index === "number"
-              ? rec.index
-              : typeof rec?.stageIndex === "number"
-                ? rec.stageIndex
-                : i + 1;
-          return mergeStageWithSummary(rawStage, summaryByIndex.get(index));
-        })
-        .filter((stage): stage is StageItem => Boolean(stage))
-    : meta.stages;
-  const metaRec = asRec(rawCard?.meta) ?? {};
   const [piFile, strongFile, segmentsFile, rawSummary] = await Promise.all([
     rawCard?.piReview == null && rawCard?.pi_review == null
       ? readJsonFile<Record<string, unknown>>(path.join(absDir, "pi-review.json"))
@@ -422,6 +472,41 @@ export async function loadRunCardFromDirectory(
       : Promise.resolve(null),
     readJsonFile<Record<string, unknown>>(path.join(absDir, "summary.json")),
   ]);
+  const summaryMeta = asRec(rawSummary?.meta);
+  const summaryPiPass =
+    (rawSummary?.outcome === "pass" || summaryMeta?.pi_review_overall_passed === true) &&
+    rawSummary?.outcome !== "fail" &&
+    rawSummary?.outcome !== "inconclusive";
+  const rawStatus = normalizeVerdict(rawCard?.status ?? meta.outcome);
+  const status: SkydiveRunStatus = summaryPiPass
+    ? "passed"
+    : rawCard?.status === "interrupted" || rawCard?.status === "stopped"
+      ? (rawCard.status as SkydiveRunStatus)
+      : isInconclusiveToken(rawCard?.status) || rawStatus === "inconclusive"
+        ? "inconclusive"
+        : resolveRunStatus({
+            ok: typeof rawCard?.ok === "boolean" ? rawCard.ok : undefined,
+            rawOutcome: meta.outcome ?? rawCard?.outcome ?? rawCard?.status,
+            reportedInconclusiveCount: meta.inconclusiveCount,
+          });
+  const isPassed = status === "passed";
+  const rawStages = Array.isArray(rawCard?.stages) ? rawCard.stages : [];
+  const summaryByIndex = new Map(meta.stages.map((stage) => [stage.index, stage]));
+  const validCardStages = rawStages
+    .map((rawStage, i) => {
+      const rec = asRec(rawStage);
+      const index =
+        typeof rec?.index === "number"
+          ? rec.index
+          : typeof rec?.stageIndex === "number"
+            ? rec.stageIndex
+            : i + 1;
+      if (index <= 0) return null;
+      return mergeStageWithSummary(rawStage, summaryByIndex.get(index));
+    })
+    .filter((stage): stage is StageItem => Boolean(stage));
+  const mergedStages = (validCardStages.length ? validCardStages : meta.stages).filter((stage) => stage.index > 0);
+  const metaRec = asRec(rawCard?.meta) ?? {};
   const rawSegments = Array.isArray(rawCard?.segments)
     ? rawCard.segments
     : Array.isArray(segmentsFile?.segments)
@@ -443,16 +528,21 @@ export async function loadRunCardFromDirectory(
     title: typeof rawCard?.title === "string" ? rawCard.title : typeof rawCard?.case_name === "string" ? rawCard.case_name : runId,
     status,
     statusLabel:
-      typeof rawCard?.statusLabel === "string" && rawCard.statusLabel.trim()
+      !summaryPiPass && typeof rawCard?.statusLabel === "string" && rawCard.statusLabel.trim()
         ? rawCard.statusLabel.trim()
         : runStatusLabel(status),
     outcome: runStatusOutcome(status),
     isTerminal:
-      typeof rawCard?.isTerminal === "boolean" ? rawCard.isTerminal : isRunStatusTerminal(status),
-    failureKind:
-      meta.failureKind ??
-      (typeof rawCard?.failureKind === "string" ? rawCard.failureKind : null) ??
-      (typeof rawCard?.failure_kind === "string" ? rawCard.failure_kind : null),
+      summaryPiPass
+        ? true
+        : typeof rawCard?.isTerminal === "boolean"
+          ? rawCard.isTerminal
+          : isRunStatusTerminal(status),
+    failureKind: isPassed
+      ? null
+      : (meta.failureKind ??
+        (typeof rawCard?.failureKind === "string" ? rawCard.failureKind : null) ??
+        (typeof rawCard?.failure_kind === "string" ? rawCard.failure_kind : null)),
     hasWriteAction: meta.hasWriteAction,
     attemptedWriteTools:
       parseAttemptedWriteTools(
@@ -462,8 +552,14 @@ export async function loadRunCardFromDirectory(
             rawCard?.attemptedWriteTools ?? rawCard?.attempted_write_tools ?? metaRec.attempted_write_tools,
           )
         : meta.attemptedWriteTools,
-    errorText,
-    errorCode: typeof rawCard?.errorCode === "string" ? rawCard.errorCode : typeof rawCard?.error_code === "string" ? rawCard.error_code : null,
+    errorText: isPassed ? null : errorText,
+    errorCode: isPassed
+      ? null
+      : (typeof rawCard?.errorCode === "string"
+          ? rawCard.errorCode
+          : typeof rawCard?.error_code === "string"
+            ? rawCard.error_code
+            : null),
     stagesPassed: typeof rawCard?.stagesPassed === "number" ? rawCard.stagesPassed : typeof rawCard?.passed_stages === "number" ? rawCard.passed_stages : 0,
     totalStages: typeof rawCard?.totalStages === "number" ? rawCard.totalStages : typeof rawCard?.total_stages === "number" ? rawCard.total_stages : 0,
     inconclusiveCount:
@@ -501,12 +597,15 @@ export async function loadRunCardFromDirectory(
   if (!parsed.success) return null;
   const normalizedCard: RunCard = {
     ...parsed.data,
-    failureKind: deriveFailureKind({
-      status,
-      errorText: parsed.data.errorText ?? null,
-      stages: parsed.data.stages,
-      failureKind: parsed.data.failureKind ?? meta.failureKind ?? null,
-    }),
+    failureKind: isPassed
+      ? null
+      : deriveFailureKind({
+          status,
+          errorText: parsed.data.errorText ?? null,
+          stages: parsed.data.stages,
+          failureKind: parsed.data.failureKind ?? meta.failureKind ?? null,
+        }),
+    ...(isPassed ? { errorText: null, errorCode: null } : {}),
   };
   return rewriteRunCardUrls(normalizedCard, absDir, opts);
 }

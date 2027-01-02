@@ -486,6 +486,7 @@ export function applySkydiveSummarySnapshot(
       const rec = asRec(rawStage);
       if (!rec) continue;
       const idx = finiteInt(rec.stage_index ?? rec.stageIndex ?? rec.index) ?? 1;
+      if (idx <= 0) continue;
       const stage = ensureStage(card, idx);
       if (!stage.act && (rec.goal || rec.stage_name || rec.act)) {
         stage.act = asStr(rec.goal ?? rec.stage_name ?? rec.act).trim();
@@ -570,7 +571,7 @@ function ensureStage(card: SkydiveRunCardState, index: number): SkydiveStageStat
 }
 
 function recountStages(card: SkydiveRunCardState): void {
-  const active = card.stages.filter((s) => !isStageSuperseded(s));
+  const active = card.stages.filter((s) => s.index > 0 && !isStageSuperseded(s));
   card.totalStages = Math.max(card.totalStages, active.length);
   // `stagesPassed` counts audited passes only; executed_unverified stages are tracked separately.
   card.stagesPassed = active.filter((s) => isStageAuditedPass(s)).length;
@@ -688,12 +689,13 @@ export function applySkydiveEvent(
     case "run_plan": {
       const stages = Array.isArray(event.stages) ? event.stages : [];
       if (stages.length > 0) {
-        card.stages = stages.map((raw, i) => {
+        card.stages = stages.flatMap((raw, i) => {
           const rec = asRec(raw) ?? {};
-          const idx = finiteInt(rec.index) ?? i + 1;
+          const idx = finiteInt(rec.index ?? rec.stage_index ?? rec.stageIndex) ?? i + 1;
+          if (idx <= 0) return [];
           const st = createEmptyStage(idx, asStr(rec.act ?? rec.action ?? rec.goal ?? rec.title).trim(), asStr(rec.mode).trim() || "s1");
           st.assertText = asStr(rec.assert_text ?? rec.assert ?? rec.assertText).trim() || null;
-          return st;
+          return [st];
         });
         card.totalStages = card.stages.length;
       }
@@ -785,6 +787,7 @@ export function applySkydiveEvent(
     }
     case "stage_outcome": {
       const idx = finiteInt(event.stage_index ?? event.index) ?? 1;
+      if (idx <= 0) break;
       const st = ensureStage(card, idx);
       st.execDone = true;
       if (!st.act && (event.goal || event.stage_name)) {
@@ -845,6 +848,7 @@ export function applySkydiveEvent(
     }
     case "audit_result": {
       const idx = finiteInt(event.stage_index ?? event.index) ?? 1;
+      if (idx <= 0) break;
       const st = ensureStage(card, idx);
       applyAuditPayload(card, st, event, idx);
       st.verificationState =

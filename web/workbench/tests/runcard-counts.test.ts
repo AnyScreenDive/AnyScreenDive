@@ -3,7 +3,8 @@ import { describe, it } from "node:test";
 import { collectAssertionDisplayRows, computeRunCardHeaderCounts } from "../src/chat/lib/videoSourceResolver.ts";
 import { normalizeRunCard } from "../src/chat/lib/evidenceNormalizer.ts";
 import {
-  formatRunFailureKind, localizeLiveRunProgressLine, localizedRunStatusToken, normalizeRunStatusToken,
+  formatRunFailureKind, formatStageFailureBadge, formatTickDurationMs, localizeLiveRunProgressLine,
+  localizedRunStatusToken, normalizeRunStatusToken,
 } from "../src/chat/lib/runCardFormatters.ts";
 import {
   resolveStageVerdict, summarizeRunAssertionCounts, type SwiftRunCard, type SwiftStageItem,
@@ -123,14 +124,51 @@ const stage = (overrides: Partial<SwiftStageItem>): SwiftStageItem => ({
 });
 
 describe("run card stage verification, status, failure, and asset normalization", () => {
-  it("treats executed_unverified stages as unverified instead of pass/exempt", () => {
+  it("prioritizes failure and inconclusive statuses ahead of executed_unverified", () => {
     const passStage = stage({ stageStatus: "pass", auditPassed: null, verificationState: "executed_unverified" });
     const failStage = stage({ stageStatus: "fail", auditPassed: null, verificationState: "executed_unverified" });
+    const timeoutStage = stage({ stageStatus: "timeout", auditPassed: null, verificationState: "executed_unverified" });
+    const maxStepsStage = stage({ stageStatus: "max_steps", auditPassed: null, verificationState: "executed_unverified" });
+    const errorStage = stage({ stageStatus: "error", auditPassed: null, verificationState: "executed_unverified" });
+    const inconclusiveStage = stage({ stageStatus: "inconclusive", auditPassed: null, verificationState: "executed_unverified" });
     assert.equal(resolveStageVerdict(passStage), "unverified");
-    assert.equal(resolveStageVerdict(failStage), "unverified");
+    assert.equal(resolveStageVerdict(failStage), "fail");
+    assert.equal(resolveStageVerdict(timeoutStage), "fail");
+    assert.equal(resolveStageVerdict(maxStepsStage), "fail");
+    assert.equal(resolveStageVerdict(errorStage), "fail");
+    assert.equal(resolveStageVerdict(inconclusiveStage), "inconclusive");
 
     const audited = stage({ stageStatus: "pass", auditPassed: true, auditVerdict: "pass", verificationState: "audited_pass" });
     assert.equal(resolveStageVerdict(audited), "pass");
+  });
+
+  it("filters phantom Stage 0 rows and formats tick durations cleanly", async () => {
+    const card = makeCard(
+      [
+        stage({ index: 0, act: "splitter_progress", execDone: false, stageStatus: "running" }),
+        stage({ index: 1, act: "Verify header", mode: "assert", assertText: "Header visible", execDone: true, auditPassed: true }),
+      ],
+      1,
+      1,
+    );
+    const { activeStages, displayRows } = collectAssertionDisplayRows(card);
+    assert.deepEqual(activeStages.map((s) => s.index), [1]);
+    assert.deepEqual(displayRows.map((s) => s.index), [1]);
+    assert.equal(formatTickDurationMs(891), "891ms");
+    assert.equal(formatTickDurationMs(2383), "2.4s");
+    try {
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      assert.equal(formatStageFailureBadge("timeout"), "执行超时");
+      assert.equal(formatStageFailureBadge("max_steps"), "达步数上限");
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+      assert.equal(formatStageFailureBadge("timeout"), "Timed out");
+      assert.equal(formatStageFailureBadge("max_steps"), "Max steps");
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
   });
 
   it("keeps pending stages unexecuted even with stale executed_unverified state", () => {
@@ -148,7 +186,7 @@ describe("run card stage verification, status, failure, and asset normalization"
       await i18n.changeLanguage("zh-CN");
       assert.equal(
         localizeLiveRunProgressLine("Run running · 0/2 stage(s) · 15 tick(s)"),
-        "执行中 · 0/2 步 · 15 次操作",
+        "执行中 · 0/2 阶段 · 15 次操作",
       );
       setAppLanguage("en");
       await i18n.changeLanguage("en");

@@ -898,3 +898,20 @@ def test_stage_tick_frames_and_run_loader_fallback_for_unaudited_and_cancelled_s
         "frames/ckpt_S02_start.jpg", "frames/tick_s2_4.jpg", "frames/tick_s2_5.jpg", "frames/ckpt_S02_settled.jpg",
     ]
     assert card.stages[2]["framePaths"] == ["frames/aud_s3.jpg"]
+
+
+def test_build_run_card_excludes_stage_zero_splitter_progress_checkpoints(tmp_path: Path) -> None:
+    run_dir = tmp_path / "stage_zero"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(json.dumps({
+        "run_id": "r_s0", "case_name": "adhoc", "platform": "web", "ok": True, "outcome": "pass",
+        "passed_stages": 1, "total_stages": 1,
+        "stages": [{"stage_index": 1, "goal": "Open home", "status": "pass", "audit": {"verdict": "pass", "ok": True}}],
+    }), encoding="utf-8")
+    events = [
+        {"event_type": "checkpoint", "run_id": "r_s0", "stage_index": 0, "label": "splitter_progress", "data": {"phase": "split"}},
+        {"event_type": "checkpoint", "run_id": "r_s0", "stage_index": 1, "label": "stage_settled", "frame_path": "frames/ckpt_S01.jpg"},
+    ]
+    (run_dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    card = build_run_card(run_dir)
+    assert [s["index"] for s in card.stages] == [1]

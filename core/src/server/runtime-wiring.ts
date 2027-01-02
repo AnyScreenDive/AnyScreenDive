@@ -18,7 +18,7 @@ import { SessionRegistry } from "../pi/session-controller.ts";
 import { normalizeThinkingLevel, readIndexedUiProjection } from "../pi/session-persistence.ts";
 import { PluginRegistry } from "../plugins/registry.ts";
 import { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
-import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
+import { getActiveRunIds, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import type { CoreLogger } from "../shared/utils.ts";
 import { ChildRegistry, probeProcessStartToken } from "./child-registry.ts";
 import { createDevToolsWsUpgradeHandler, registerChromeDevToolsProxy } from "./chrome-devtools-proxy.ts";
@@ -563,7 +563,11 @@ export class CoreRuntime implements AsyncDisposable {
       getCapabilities: () => this.getCapabilities(),
       getRecentLogs: (limit) => this.getRecentLogs(limit),
       getActiveSessionIds: () => this.sessionRegistry.list().map((s) => s.sessionId),
-      getActiveRunIds: () => new Set([...this.tasks.running.values()].filter((t) => !t.isTerminal).map((t) => t.taskId)),
+      getActiveRunIds: () => {
+        const ids = new Set(getActiveRunIds());
+        for (const t of this.tasks.running.values()) if (!t.isTerminal) ids.add(t.taskId);
+        return ids;
+      },
       onSkillsChanged: () => this.opts.wsHub.broadcastControl({ type: "skills_changed" }),
     });
     const devToolsDeps = {

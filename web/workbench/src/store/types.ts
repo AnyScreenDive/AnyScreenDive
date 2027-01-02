@@ -55,6 +55,8 @@ export interface PluginManifestDTO {
 }
 
 export interface CapabilitiesDTO {
+  readonly coreVersion?: string;
+  readonly coreBuild?: string;
   readonly version?: string;
   readonly channel?: "stable" | "dev" | string;
   readonly plugins?: readonly PluginManifestDTO[];

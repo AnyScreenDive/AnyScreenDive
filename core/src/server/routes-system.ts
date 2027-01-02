@@ -522,7 +522,7 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     const rawLimit = c.req.query("limit");
     const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : 200;
     const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(500, parsedLimit) : 200;
-    const reports = await listRunHistory(deps.paths.runsDir, limit);
+    const reports = await listRunHistory(deps.paths.runsDir, limit, { activeRunIds: deps.getActiveRunIds?.() });
     return c.json({ ok: true, reports });
   });
 

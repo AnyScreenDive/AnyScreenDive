@@ -3,9 +3,11 @@
 @import "./workbench-base.css";
 @import "tailwindcss/utilities.css" layer(workbench) source("../components");
 @source "../App.tsx";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
 @theme inline {
   --color-wb-canvas: var(--wb-canvas);
+  --color-wb-sidebar: var(--wb-surface-sidebar);
   --color-wb-card: var(--wb-surface-card);
   --color-wb-bar: var(--wb-surface-bar);
   --color-wb-control: var(--wb-surface-control);
@@ -22,11 +24,14 @@
   --color-wb-accent-soft: var(--wb-accent-soft);
   --color-wb-accent-border: var(--wb-accent-border);
   --color-wb-green: var(--wb-green);
+  --color-wb-green-text: var(--wb-green-text);
   --color-wb-green-soft: var(--wb-green-soft);
   --color-wb-red: var(--wb-red);
+  --color-wb-red-text: var(--wb-red-text);
   --color-wb-red-soft: var(--wb-red-soft);
   --color-wb-red-border: var(--wb-red-border);
   --color-wb-orange: var(--wb-orange);
+  --color-wb-orange-text: var(--wb-orange-text);
   --color-wb-orange-soft: var(--wb-orange-soft);
   --color-wb-purple: var(--wb-purple);
   --color-wb-purple-soft: var(--wb-purple-soft);

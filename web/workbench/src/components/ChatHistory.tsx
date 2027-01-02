@@ -6,7 +6,7 @@ import { ApiError, coreApi } from "../store/apiClient.ts";
 import type { ChatSessionStateDTO, ChatSessionSummaryDTO } from "../store/types.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { MacDialog, MacTooltip } from "./ui/MacPrimitives.tsx";
-import { formatSessionTitle } from "./SessionDrawerPopover.tsx";
+import { formatRelativeTime, formatSessionTitle, formatShortDeviceId, getPlatformBadge } from "./SessionDrawerPopover.tsx";
 
 type PlatformFilter = "all" | "android" | "web" | "desktop";
 const HISTORY_PAGE_SIZE = 200;
@@ -40,17 +40,6 @@ function formatSessionMarkdown(meta: ChatSessionSummaryDTO, state: ChatSessionSt
     lines.push(`## ${m.role.toUpperCase()}`, "", m.text ?? "", "");
   }
   return lines.join("\n");
-}
-
-function formatRelativeTime(iso?: string): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return `${diffSec}s`;
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
-  return `${Math.floor(diffSec / 86400)}d`;
 }
 
 export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: string }) {
@@ -206,7 +195,7 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
     if (!detail) return;
     const displayTitle = formatSessionTitle(detail.meta.title, detail.meta.sessionId, t("chat.newSession", "New session"));
     downloadMd(formatSessionMarkdown(detail.meta, detail.state, displayTitle), displayTitle, detail.meta.sessionId);
-    addToast("success", t("common.copied"));
+    addToast("success", t("chat.historyExported", "Exported Markdown"));
   }, [detail, addToast, t]);
 
   const handleConfirmDelete = async () => {
@@ -221,7 +210,7 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
       setTotalSessions((prev) => Math.max(0, prev - 1));
       setSelectedId(nextId);
       navigate(nextId ? { page: "history", sessionId: nextId } : { page: "history" });
-      addToast("info", t("common.delete"));
+      addToast("info", t("chat.historyDeleted", "Session deleted"));
     } catch (e) {
       addToast("error", e instanceof Error ? e.message : t("chat.historyLoadFailed"));
     } finally {
@@ -229,13 +218,18 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
     }
   };
 
+  const tr = (key: string, optionsOrDefault: string | Record<string, unknown>) =>
+    typeof optionsOrDefault === "string" ? t(key, optionsOrDefault) : t(key, optionsOrDefault);
+
   const activeTitle = activeMeta
     ? formatSessionTitle(activeMeta.title, activeMeta.sessionId, t("chat.newSession", "New session"))
     : "";
+  const activePlatformBadge = activeMeta?.platform ? getPlatformBadge(activeMeta.platform, (k, fb) => t(k, fb)) : null;
+  const activeShortDeviceId = activeMeta?.deviceId ? formatShortDeviceId(activeMeta.deviceId) : "";
 
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden bg-wb-canvas">
-      <aside className="w-[300px] shrink-0 flex flex-col min-h-0 border-r-[0.5px] border-wb-sep bg-wb-canvas" aria-label={t("chat.historyTitle")}>
+      <aside className="w-[256px] xl:w-[300px] shrink-0 flex flex-col min-h-0 border-r-[0.5px] border-wb-sep bg-wb-sidebar" aria-label={t("chat.historyTitle")}>
         <div className="px-3.5 pt-3 pb-2.5 flex flex-col gap-2 border-b-[0.5px] border-wb-sep bg-wb-bar shrink-0">
           <div className="flex items-center justify-between gap-2">
             <h1 className="m-0 text-[14px] font-semibold tracking-[-0.015em] text-wb-text">{t("chat.historyTitle")}</h1>
@@ -295,11 +289,13 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
                 const resolvedOutcome = item.lastOutcome ?? item.lastRunOutcome ?? null;
                 const outcome = resolvedOutcome ? OUTCOME_DOT[resolvedOutcome] : null;
                 const isRunning = Boolean(item.isRunning || item.status === "running");
+                const pm = item.platform ? getPlatformBadge(item.platform, (k, fb) => t(k, fb)) : null;
+                const shortDevId = formatShortDeviceId(item.deviceId);
                 return (
                   <button
                     key={item.sessionId}
                     type="button"
-                    className={`appearance-none w-full text-left flex flex-col gap-1 px-2.5 py-2 rounded-[9px] border-[0.5px] cursor-pointer transition-colors active:scale-[0.99] ${
+                    className={`appearance-none w-full text-left flex flex-col gap-1 px-2.5 py-2 rounded-[9px] border-[0.5px] cursor-pointer transition-colors active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-wb-accent focus-visible:outline-offset-1 ${
                       active ? "bg-wb-accent-soft border-wb-accent/30" : "bg-transparent border-transparent hover:bg-wb-hover"
                     }`}
                     onClick={() => {
@@ -308,16 +304,20 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
                     }}
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {isRunning && <span className="w-[7px] h-[7px] rounded-full bg-wb-green shrink-0 shadow-[0_0_6px_var(--wb-green)]" />}
+                      {isRunning && <span className="w-[7px] h-[7px] rounded-full bg-wb-accent shrink-0" />}
                       <span className="text-[12.5px] font-medium text-wb-text truncate flex-1 min-w-0">
                         {formatSessionTitle(item.title, item.sessionId, t("chat.newSession", "New session"))}
                       </span>
-                      <span className="text-[10.5px] text-wb-faint wb-tabular shrink-0">{formatRelativeTime(item.updatedAt)}</span>
+                      <span className="text-[10.5px] text-wb-faint wb-tabular shrink-0">{formatRelativeTime(item.updatedAt, tr)}</span>
                     </div>
                     <div className="flex items-center gap-1.5 min-w-0 text-[10.5px] text-wb-muted wb-tabular">
-                      {item.platform && <span className="wb-badge is-neutral !py-0 !px-1.5 !text-[10px] shrink-0">{item.platform}</span>}
+                      {pm && <span className="wb-badge is-neutral !py-0 !px-1.5 !text-[10px] shrink-0">{pm.label}</span>}
                       {item.messageCount !== undefined && <span className="shrink-0">{t("sessions.messageCount", { count: item.messageCount })}</span>}
-                      {item.pluginId && item.deviceId && <span className="wb-mono text-wb-faint truncate">{item.pluginId}/{item.deviceId}</span>}
+                      {shortDevId && (
+                        <span className="wb-mono text-wb-faint truncate" title={`${item.pluginId ?? ""}/${item.deviceId ?? ""}`}>
+                          {shortDevId}
+                        </span>
+                      )}
                       {outcome && <span className={`ml-auto w-1.5 h-1.5 rounded-full shrink-0 ${outcome.cls}`} title={t(outcome.key)} />}
                     </div>
                   </button>
@@ -359,10 +359,12 @@ export function ChatHistory({ initialSessionId }: { readonly initialSessionId?: 
                 <h2 className="m-0 min-w-0 flex-1 text-[14px] font-semibold tracking-[-0.015em] text-wb-text truncate" title={activeTitle}>{activeTitle}</h2>
                 {activeMeta.pluginId && activeMeta.deviceId && (
                   <span
-                    className="wb-badge is-green wb-mono shrink min-w-0 max-w-[150px] overflow-hidden"
-                    title={`${activeMeta.platform || activeMeta.pluginId} · ${activeMeta.deviceId}`}
+                    className="wb-badge is-neutral wb-mono shrink-0 max-w-[220px] overflow-hidden"
+                    title={`${activePlatformBadge?.label || activeMeta.pluginId} · ${activeMeta.deviceId}`}
                   >
-                    <span className="min-w-0 truncate">{activeMeta.platform || activeMeta.pluginId} · {activeMeta.deviceId}</span>
+                    <span className="min-w-0 truncate">
+                      {activePlatformBadge?.label || activeMeta.pluginId} · {activeShortDeviceId}
+                    </span>
                   </span>
                 )}
               </div>

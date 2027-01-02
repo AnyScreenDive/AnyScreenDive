@@ -23,7 +23,9 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
   const isAskUserOnlyDone = !hasRunning && !hasError && cluster.items.length > 0 && cluster.items.every((i) => (i.toolName || "").trim().toLowerCase() === "ask_user");
   const rawActiveLabel = hasRunning ? (cluster.activeLabel ?? pick("Running…", "执行中…")) : null;
   const activeLabel = rawActiveLabel && deviceKind === "browser"
-    ? (rawActiveLabel === "正在截取画面…" ? "正在截取页面…" : rawActiveLabel === "Capturing screen…" ? "Capturing page…" : localizeScreenshotSummary(rawActiveLabel, deviceKind))
+    ? (rawActiveLabel === "正在截取画面…" || rawActiveLabel === "Capturing screen…"
+      ? pick("Capturing page…", "正在截取页面…")
+      : localizeScreenshotSummary(rawActiveLabel, deviceKind))
     : rawActiveLabel;
   const thinkingDur = formatDurationMs(cluster.thinking?.durationMs ?? null);
   const thinkingChip = cluster.thinking?.text
@@ -58,10 +60,11 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
     const isShot = (m.toolName || "").trim().toLowerCase() === "device_screenshot";
     let label = localizeScreenshotSummary(m.label, deviceKind);
     if (isShot) {
-      if (label === "实时画面") label = "截取当前页面";
-      else if (label === "Live screen") label = "Current page";
-      else if (/^画面\s+\d+$/.test(label)) label = label.replace(/^画面/, "页面");
-      else if (/^Screen\s+\d+$/.test(label)) label = label.replace(/^Screen/, "Page");
+      if (label === "实时画面" || label === "Live screen") label = pick("Current page", "截取当前页面");
+      else if (/^(?:画面|Screen)\s+(\d+)$/.test(label)) {
+        const n = /^(?:画面|Screen)\s+(\d+)$/.exec(label)![1];
+        label = pick(`Page ${n}`, `页面 ${n}`);
+      }
     }
     const caption = m.caption ? localizeScreenshotSummary(m.caption, deviceKind) : undefined;
     return { ...m, label, caption };
@@ -114,8 +117,14 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
                 : pick(`Open ${m.label}`, `放大查看 ${m.label}`);
               return (
                 <button key={m.id} type="button" role="listitem" className="process-thumb-btn" onClick={() => setLightboxIndex(idx)} title={thumbTitle}>
-                  <img className="process-thumb-img w-6 h-6 rounded-[5px] object-cover block bg-[#111318] shrink-0" src={m.url} alt={m.label} loading="lazy" draggable={false} />
-                  <span className="block font-chat-mono text-[10.5px] font-medium leading-[1.2] max-w-[116px] truncate tabular">{m.label}</span>
+                  <img
+                    className={cx(
+                      "process-thumb-img rounded-[5px] object-cover block bg-[#111318] shrink-0",
+                      deviceKind === "browser" || deviceKind === "desktop" ? "w-[34px] h-[22px]" : "w-6 h-6",
+                    )}
+                    src={m.url} alt={m.label} loading="lazy" draggable={false}
+                  />
+                  <span className="block font-chat-mono text-[11px] font-medium leading-[1.2] max-w-[116px] truncate tabular">{m.label}</span>
                 </button>
               );
             })}

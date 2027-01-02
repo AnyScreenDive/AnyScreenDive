@@ -18,7 +18,7 @@ import { computeFitWindowSize } from "../lib/input-codec.ts";
 import { ApiError, coreApi } from "../store/apiClient.ts";
 import { useWorkbenchStore } from "../store/workbenchStore.ts";
 import { BrowserStageCard, type BrowserStageAction } from "./BrowserStageCard.tsx";
-import { DeviceDetailTopbar, type DetailTab } from "./DeviceDetailTopbar.tsx";
+import { DeviceDetailTopbar, formatCompactDeviceLabel, type DetailTab } from "./DeviceDetailTopbar.tsx";
 import { DeviceToolsPane } from "./DeviceToolsPane.tsx";
 import { DiveHUD, deriveDiveHUDState, type ChatRunHint } from "./DiveHUD.tsx";
 import type { NavigationMeta } from "../workers/media-worker.ts";
@@ -104,6 +104,10 @@ export interface DeviceDetailProps {
   readonly renderViewport?: (ctx: DeviceDetailRenderViewportContext) => ReactNode;
   readonly onRemoveDevice?: () => Promise<void>;
 }
+
+const MIN_SPLIT_RATIO = 0.26;
+const MAX_SPLIT_RATIO = 0.78;
+const WIDE_CANVAS_THRESHOLD = 0.72;
 
 export function DeviceDetail({
   pluginId,
@@ -527,7 +531,7 @@ export function DeviceDetail({
       el.setPointerCapture(pid);
     } catch {}
     const onMove = (ev: PointerEvent) => {
-      setBrowserSplitRatio(Math.max(0.26, Math.min(0.78, startVal + (ev.clientX - startX) / totalW)));
+      setBrowserSplitRatio(Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, startVal + (ev.clientX - startX) / totalW)));
     };
     const cleanup = () => {
       setIsDraggingSplit(false);
@@ -643,7 +647,7 @@ export function DeviceDetail({
             onUrlFocusChange={handleUrlFocusChange}
             onRefreshDevices={() => void refreshDevicesAndPlugins()}
             resizingPreset={resizingPreset}
-            isWideCanvas={browserSplitRatio >= 0.72}
+            isWideCanvas={browserSplitRatio >= WIDE_CANVAS_THRESHOLD}
             isAIActive={hudState.isActive}
             diveHUD={renderHUD()}
             onUrlDraftChange={setUrlDraft}
@@ -655,7 +659,7 @@ export function DeviceDetail({
             onResizePreset={handleBrowserResize}
             onToggleWideCanvas={() => {
               userDraggedSplitRef.current = true;
-              setBrowserSplitRatio((r) => (r >= 0.72 ? 0.6 : 0.78));
+              setBrowserSplitRatio((r) => (r >= WIDE_CANVAS_THRESHOLD ? 0.6 : MAX_SPLIT_RATIO));
             }}
             onGeneration={handleGeneration}
             onScreenshot={handleSaveScreenshot}
@@ -708,23 +712,23 @@ export function DeviceDetail({
           if (e.key === "ArrowLeft") {
             e.preventDefault();
             userDraggedSplitRef.current = true;
-            setBrowserSplitRatio((r) => Math.max(0.26, Number((r - step).toFixed(3))));
+            setBrowserSplitRatio((r) => Math.max(MIN_SPLIT_RATIO, Number((r - step).toFixed(3))));
           } else if (e.key === "ArrowRight") {
             e.preventDefault();
             userDraggedSplitRef.current = true;
-            setBrowserSplitRatio((r) => Math.min(0.68, Number((r + step).toFixed(3))));
+            setBrowserSplitRatio((r) => Math.min(MAX_SPLIT_RATIO, Number((r + step).toFixed(3))));
           }
         }}
         role="separator"
         tabIndex={0}
         aria-orientation="vertical"
         aria-label={t("viewport.resizeSplitPane", "Resize viewport and workspace")}
-        aria-valuemin={26}
-        aria-valuemax={68}
+        aria-valuemin={Math.round(MIN_SPLIT_RATIO * 100)}
+        aria-valuemax={Math.round(MAX_SPLIT_RATIO * 100)}
         aria-valuenow={Math.round(browserSplitRatio * 100)}
       />
 
-      <section className="wb-right-workspace flex-1 min-h-0 flex flex-col bg-wb-card overflow-hidden" aria-label={device.name}>
+      <section className="wb-right-workspace flex-1 min-h-0 flex flex-col bg-wb-card overflow-hidden" aria-label={formatCompactDeviceLabel(device.name)}>
         <DeviceDetailTopbar
           device={device}
           currentUrl={currentUrl || undefined}

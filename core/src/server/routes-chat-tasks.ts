@@ -36,6 +36,7 @@ import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import { renderChatMarkdown } from "../skydive/markdown-export.ts";
 import { resolveMentionPrompt } from "../skydive/mention-resolver.ts";
+import { refreshPersistedRunCardsFromDisk } from "../skydive/run-card-loader.ts";
 import { runSkydiveCase, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
 import { formatLoopbackHost } from "../shared/utils.ts";
 import { createChatSessionRouting, getDeviceStreamDimensions, resolveDevicePlatform } from "./chat-session-routing.ts";
@@ -391,7 +392,8 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
       activeTurn && !alreadyPersisted ? [...proj.messages, activeTurn.assistantMessage] : proj.messages;
     const includeMediaRaw = c.req.query("includeMedia")?.trim().toLowerCase();
     const includeMedia = includeMediaRaw !== "false" && includeMediaRaw !== "0";
-    const messages = includeMedia ? rawMessages : stripInlineMediaFromMessages(rawMessages);
+    const refreshedMessages = await refreshPersistedRunCardsFromDisk(rawMessages, deps.paths.runsDir);
+    const messages = includeMedia ? refreshedMessages : stripInlineMediaFromMessages(refreshedMessages);
     return c.json({
       ok: true,
       session: {

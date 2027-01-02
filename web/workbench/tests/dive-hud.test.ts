@@ -149,9 +149,91 @@ describe("DiveHUD live intent derivation", () => {
     }));
     const hud = deriveDiveHUDState(hint, 1);
     assert.equal(hud.intentText, "Stage 2/4");
-    assert.equal(hud.actionText, "click 840 120");
+    assert.equal(hud.actionText, "Tap coordinates");
     assert.equal(hud.startedAtMs, 5000);
     assert.equal(hud.isDeviceUIAutomationRunning, true);
+  });
+
+  it("sanitizes raw coordinates, app_tool prefixes, done payloads, and compiling 0/0 echoes", async () => {
+    try {
+      setAppLanguage("zh-CN");
+      await i18n.changeLanguage("zh-CN");
+      const compilingHint = extractChatRunHint(makeState({
+        isRunning: true,
+        harnessStatus: "Run compiling · 0/0 stage(s)",
+        messages: [{ id: "m1", role: "assistant", createdAtMs: 1, text: "", runCard: makeRunCard({ status: "compiling", totalStages: 0 }) }],
+      }));
+      const compHud = deriveDiveHUDState(compilingHint, 1);
+      assert.equal(compHud.intentText, "Planning task");
+      assert.equal(compHud.actionText, null);
+
+      const appToolHint = extractChatRunHint(makeState({
+        isRunning: true,
+        messages: [{
+          id: "m2",
+          role: "assistant",
+          createdAtMs: 2,
+          text: "",
+          runCard: makeRunCard({
+            stagesPassed: 0,
+            totalStages: 3,
+            ticks: [{ id: "t1", tick: 1, stage: 1, mode: "s1", verb: "app_tool", actionSummary: "app_tool locate_elements x=0.85 y=0.2", durationMs: 240, isSkip: false }],
+          }),
+        }],
+      }));
+      const toolHud = deriveDiveHUDState(appToolHint, 1);
+      assert.equal(toolHud.actionText, "定位页面元素");
+
+      const doneHint = extractChatRunHint(makeState({
+        isRunning: true,
+        messages: [{
+          id: "m3",
+          role: "assistant",
+          createdAtMs: 3,
+          text: "",
+          runCard: makeRunCard({
+            stagesPassed: 0,
+            totalStages: 2,
+            ticks: [{ id: "t2", tick: 2, stage: 1, mode: "s1", verb: "done", actionSummary: "done \"ok\"", durationMs: 100, isSkip: false }],
+          }),
+        }],
+      }));
+      assert.equal(deriveDiveHUDState(doneHint, 1).actionText, "确认步骤完成");
+
+      const coordsTailHint = extractChatRunHint(makeState({
+        isRunning: true,
+        messages: [{
+          id: "m4",
+          role: "assistant",
+          createdAtMs: 4,
+          text: "",
+          toolCalls: [{
+            id: "tc3",
+            toolName: "run_skydive_case",
+            argsSummary: "run",
+            status: "running",
+            stageIndex: 1,
+            stageTotal: 2,
+            liveTailLines: ["click 1390 287"],
+          }],
+        }],
+      }));
+      assert.equal(deriveDiveHUDState(coordsTailHint, 1).actionText, "点击页面元素");
+
+      const thinkingSynced = extractChatRunHint(
+        makeState({
+          isRunning: true,
+          activeTurnPhase: "thinking",
+          activeTurnStartedAtMs: 1000,
+        }),
+        "browser",
+        29000,
+      );
+      assert.equal(deriveDiveHUDState(thinkingSynced, 1000).startedAtMs, 29000);
+    } finally {
+      setAppLanguage("en");
+      await i18n.changeLanguage("en");
+    }
   });
 
   it("localizes the live run progress caption for zh-CN and en", async () => {
@@ -164,7 +246,7 @@ describe("DiveHUD live intent derivation", () => {
       await i18n.changeLanguage("zh-CN");
       const zhHud = deriveDiveHUDState(hint, 1);
       assert.equal(zhHud.intentText, "执行中");
-      assert.equal(zhHud.actionText, "0/2 步 · 15 次操作");
+      assert.equal(zhHud.actionText, "0/2 阶段 · 15 次操作");
 
       setAppLanguage("en");
       await i18n.changeLanguage("en");

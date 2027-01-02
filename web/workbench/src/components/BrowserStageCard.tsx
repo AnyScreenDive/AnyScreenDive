@@ -10,7 +10,6 @@ import {
   Maximize2,
   Minimize2,
   RotateCw,
-  WifiOff,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -146,7 +145,8 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
   );
   const aspectW = stableAspect.width;
   const aspectH = stableAspect.height;
-  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28);
+  const hasDockedHud = Boolean(p.isAIActive && p.diveHUD);
+  const fitted = useFittedFrameBox(stageRef, aspectW, aspectH, 28, CHROME_HEADERS_H + 28 + (hasDockedHud ? 42 : 0));
 
   useLayoutEffect(() => {
     if (!liveViewPath || logicalW <= 0 || logicalH <= 0) return;
@@ -228,12 +228,7 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             WebkitBackdropFilter: "var(--wb-glass-filter)",
           }}
         >
-          <div className="hidden @[320px]:flex items-center gap-[6px] pr-1 shrink-0" aria-hidden="true">
-            <span className="w-[10px] h-[10px] rounded-full bg-[#ff5f57] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
-            <span className="w-[10px] h-[10px] rounded-full bg-[#febc2e] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
-            <span className="w-[10px] h-[10px] rounded-full bg-[#28c840] border-[0.5px]" style={{ borderColor: "var(--wb-traffic-border)" }} />
-          </div>
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 pl-0.5">
             <LiveStatusDot color={statusColor} isActive={connected} />
             <span className="text-[12.5px] font-semibold truncate min-w-0" title={p.device.name}>
               {p.device.name}
@@ -336,8 +331,6 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
             <span className="inline-flex items-center shrink-0 text-wb-muted" aria-hidden="true">
               {liveViewPath && (viewState === "unavailable" || viewState === "unauthorized") ? (
                 <AlertCircle size={11} className="text-wb-red" />
-              ) : !connected && isLiveReady ? (
-                <WifiOff size={11} className="text-wb-orange" />
               ) : displayedUrl.startsWith("https://") ? (
                 <Lock size={10.5} className="text-wb-green" />
               ) : (
@@ -373,22 +366,16 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
               spellCheck={false}
             />
             {liveViewPath ? (
-              viewState === "ready" ? (
-                <span className="hidden @[400px]:inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
-                  <span className={`w-[5.5px] h-[5.5px] rounded-full ${liveConnected ? "bg-wb-green" : "bg-wb-orange"}`} />
-                  <span>{liveConnected ? t("viewport.live", "Live") : t("viewport.connectingShort", "Connecting")}</span>
+              viewState === "ready" && liveConnected ? (
+                <span className="hidden @[420px]:inline-flex items-center px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+                  {t("viewport.live", "Live")}
                 </span>
               ) : null
-            ) : tel.decodedFrames > 0 || connected ? (
-              <span className="hidden @[400px]:inline-flex items-center gap-1 px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
-                <span className={`w-[5.5px] h-[5.5px] rounded-full ${tel.decodedFrames > 0 ? "bg-wb-green" : "bg-wb-orange"}`} />
-                <span>
-                  {tel.decodedFrames > 0
-                    ? tel.fps > 1 || (tel.fps === 1 && !tel.tier.startsWith("webcodecs-"))
-                      ? `${tel.fps}fps`
-                      : t("viewport.live", "Live")
-                    : t("viewport.connectingShort", "Connecting")}
-                </span>
+            ) : tel.decodedFrames > 0 ? (
+              <span className="hidden @[420px]:inline-flex items-center px-1.5 py-[1.5px] rounded-full text-[10.5px] font-medium whitespace-nowrap shrink-0 wb-tabular bg-wb-subtle text-wb-muted">
+                {tel.fps > 1 || (tel.fps === 1 && !tel.tier.startsWith("webcodecs-"))
+                  ? `${tel.fps}fps`
+                  : t("viewport.live", "Live")}
               </span>
             ) : null}
           </div>
@@ -578,9 +565,9 @@ export function BrowserStageCard(p: BrowserStageCardProps) {
           )}
         </div>
       </div>
-      {p.isAIActive && p.diveHUD && (
-        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex items-center justify-center">
-          <div className="pointer-events-auto">{p.diveHUD}</div>
+      {hasDockedHud && (
+        <div className="mt-3 max-w-full flex items-center justify-center z-20 shrink-0">
+          {p.diveHUD}
         </div>
       )}
     </div>

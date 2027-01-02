@@ -1,3 +1,4 @@
+import { chatPick } from "./chatI18n.ts";
 import {
   isStageSuperseded, summarizeRunAssertionCounts, type SwiftMergedRetry, type SwiftMergedSegment,
   type SwiftPiStageReview, type SwiftRunCard, type SwiftStageItem,
@@ -19,7 +20,7 @@ const normIndices = (xs: Iterable<number>): number[] =>
   Array.from(new Set(Array.from(xs).filter(isPos).map(Math.trunc))).sort((a, b) => a - b);
 
 function formatSegmentLabels(idx: number, raw?: string | null) {
-  const shortLabel = `续段 ${idx}`;
+  const shortLabel = chatPick(`Seg ${idx}`, `续段 ${idx}`);
   const esc = String(idx).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const stripped = (raw ?? "").trim().replace(new RegExp(`^(?:续段|segment)\\s*${esc}\\s*[:：·\\-—]?\\s*`, "i"), "").trim();
   if (!stripped) return { label: shortLabel, shortLabel, detailLabel: null };
@@ -29,9 +30,11 @@ function formatSegmentLabels(idx: number, raw?: string | null) {
 }
 
 function formatRetryLabels(indices: number[]) {
-  if (!indices.length) return { label: "补跑录屏", shortLabel: "补跑", detailLabel: null };
-  const shortLabel = indices.length <= 2 ? `补跑 S${indices.join(",")}` : `补跑 ${indices.length}步`;
-  return { label: `补跑 S${indices.join(",")}`, shortLabel, detailLabel: null };
+  if (!indices.length) return { label: chatPick("Retry clip", "补跑录屏"), shortLabel: chatPick("Retry", "补跑"), detailLabel: null };
+  const shortLabel = indices.length <= 2
+    ? chatPick(`Retry S${indices.join(",")}`, `补跑 S${indices.join(",")}`)
+    : chatPick(`Retry ${indices.length} stages`, `补跑 ${indices.length} 阶段`);
+  return { label: chatPick(`Retry S${indices.join(",")}`, `补跑 S${indices.join(",")}`), shortLabel, detailLabel: null };
 }
 
 export function resolveStageTargetSec(stage: SwiftStageItem, target?: RunVideoSource | null): number | null {
@@ -103,7 +106,7 @@ export function resolveRunVideoSources(card: SwiftRunCard): RunVideoSource[] {
       sources.push(s);
     }
   };
-  const active = (card.stages ?? []).filter((s) => !isStageSuperseded(s));
+  const active = (card.stages ?? []).filter((s) => s.index > 0 && !isStageSuperseded(s));
   const segs = Array.isArray(card.segments) ? [...card.segments].sort((a, b) => a.segmentIndex - b.segmentIndex) : [];
   const segOwned = new Set<number>();
   const segMap = new Map<number, number[]>();
@@ -116,7 +119,7 @@ export function resolveRunVideoSources(card: SwiftRunCard): RunVideoSource[] {
   const primaryUrl = normUrl(card.videoURLString);
   if (primaryUrl) {
     push({
-      id: "primary", label: "主录屏", shortLabel: "主录屏", detailLabel: null, url: primaryUrl, kind: "primary",
+      id: "primary", label: chatPick("Primary", "主录屏"), shortLabel: chatPick("Primary", "主录屏"), detailLabel: null, url: primaryUrl, kind: "primary",
       stageIndices: normIndices(primaryStages.map((s) => s.index)), segmentIndex: 1,
       timelineSec: estimatePrimaryTimelineSec(card, primaryStages, segs), passed: card.status === "passed", posterUrl: normUrl(card.posterURLString),
     });
@@ -192,7 +195,7 @@ export const hasMaskedMultiKeyPointFailure = (st: SwiftStageItem): boolean =>
   Boolean(st.keyPoints && st.keyPoints.length >= 2 && st.auditPassed === false && st.keyPoints.every((kp) => kp.ok));
 
 export function collectAssertionDisplayRows(card: SwiftRunCard) {
-  const all = card.stages ?? [];
+  const all = (card.stages ?? []).filter((s) => s.index > 0);
   const normalActive = all.filter((s) => !isStageSuperseded(s) && s.stageStatus !== "skipped");
   const activeSet = new Set(normalActive.map((s) => s.index));
   const rescued: SwiftStageItem[] = [];

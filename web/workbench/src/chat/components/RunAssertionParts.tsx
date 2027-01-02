@@ -1,6 +1,7 @@
 import { ChevronDown, Pause, Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
+import { formatStageFailureBadge } from "../lib/runCardFormatters";
 import { cx } from "../lib/ui";
 import {
   formatCompactTime, getSourceTimelineSec, hasMaskedMultiKeyPointFailure,
@@ -68,7 +69,15 @@ const STATUS_META = {
   unverified: { cls: "assert-badge is-unverified", get label() { return chatPick("Not audited", "未审计"); } },
 } as const;
 
-export const assertStatusMeta = (stage: SwiftStageItem) => STATUS_META[resolveStageVerdict(stage)];
+export const assertStatusMeta = (stage: SwiftStageItem) => {
+  const verdict = resolveStageVerdict(stage);
+  const base = STATUS_META[verdict];
+  if (verdict === "fail") {
+    const specific = formatStageFailureBadge(stage.stageStatus);
+    if (specific) return { cls: base.cls, label: specific };
+  }
+  return base;
+};
 
 export type EvidenceDotTone = "pass" | "fail" | "inconclusive" | "unverified" | "neutral";
 
@@ -415,7 +424,7 @@ export function RunAssertionListPanel(props: {
         onScroll={updateScrollFade}
       >
         {abortedBeforeFirst ? (
-          <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">{chatPick(`Earlier stage failed; ${card.stages.length} remaining step(s) did not run.`, `前置阶段失败，后续 ${card.stages.length} 个步骤未执行`)}</div>
+          <div className="text-[12.5px] text-chat-secondary py-1.5 px-0.5">{chatPick(`Earlier stage failed; ${card.stages.filter((s) => s.index > 0).length} remaining step(s) did not run.`, `前置阶段失败，后续 ${card.stages.filter((s) => s.index > 0).length} 个步骤未执行`)}</div>
         ) : displayRows.length > 0 ? (
           <>
             {attentionEntries.map((e) => e.node)}
