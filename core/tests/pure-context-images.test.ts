@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildContextWindowState,
+  createTurnImageReadGuard,
   defaultContextWindowForModel,
   isStatefulKvCacheEnabled,
   pruneHistoricalContextImages,
@@ -135,4 +136,44 @@ test("omitted screenshot placeholders preserve compact source provenance", () =>
   assert.ok(historicalText.text?.includes("role=user"));
   assert.ok(historicalText.text?.includes("at=2023-11-14T22:13:20.000Z"));
   assert.ok(historicalText.text?.includes("already shown earlier in this conversation"));
+});
+
+test("pruneInTurnScreenshots extracts read image basename and createTurnImageReadGuard blocks 3rd identical read", () => {
+  const pruned = pruneInTurnScreenshots(
+    [
+      { role: "assistant", content: "reading frames" },
+      {
+        role: "toolResult",
+        toolName: "read",
+        content: [
+          { type: "text", text: "Read image file /tmp/run-1/frames/tick_011.jpg [image/jpeg]" },
+          { type: "image", mimeType: "image/jpeg", data: "aaa" },
+        ],
+      },
+      { role: "assistant", content: "next" },
+      { role: "toolResult", toolName: "read", content: [{ type: "image", mimeType: "image/jpeg", data: "bbb" }] },
+    ],
+    { statefulKvCache: false, keepRecentImages: 1 },
+  );
+  const omitted = (pruned.messages[1]!.content as Array<{ type: string; text?: string }>)[1]!;
+  assert.equal(omitted.type, "text");
+  assert.ok(omitted.text?.includes("frame=tick_011.jpg"));
+  assert.ok(omitted.text?.includes("do not re-read unchanged frame"));
+
+  const guard = createTurnImageReadGuard({ maxReadsPerImage: 2 });
+  const makeEv = (data: string) => ({
+    toolName: "read",
+    input: { path: "/tmp/run-1/frames/tick_011.jpg" },
+    content: [
+      { type: "text", text: "Read image file /tmp/run-1/frames/tick_011.jpg [image/jpeg]" },
+      { type: "image", mimeType: "image/jpeg", data },
+    ],
+  });
+  assert.equal(guard.onToolResult(makeEv("img-v1")), undefined);
+  assert.equal(guard.onToolResult(makeEv("img-v1")), undefined);
+  const blocked = guard.onToolResult(makeEv("img-v1"));
+  assert.ok(blocked && blocked.content[1]?.type === "text" && blocked.content[1].text?.includes("tick_011.jpg"));
+  assert.equal(guard.onToolResult(makeEv("img-v2")), undefined);
+  guard.reset();
+  assert.equal(guard.onToolResult(makeEv("img-v1")), undefined);
 });
