@@ -26,8 +26,8 @@ from .plan_validation import validate_plan_structure
 
 DEFAULT_SPLIT_CACHE_DIR = Path(tempfile.gettempdir()) / "anyscreendive-skydive-cache"
 DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
-DEFAULT_SPLITTER_TIMEOUT_S = 30.0
-DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES = 1
+DEFAULT_SPLITTER_TIMEOUT_S = 22.0
+DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES = 2
 
 _PROD_ENV_TOKENS = frozenset({"prod", "product", "production", "online", "线上", "生产", "线上环境", "生产环境"})
 _PROD_PHRASE_TOKENS = _PROD_ENV_TOKENS | frozenset({"环境", "正式", "主线"})
@@ -359,6 +359,23 @@ def _parse_raw_sub_assertions(raw_items: Any, raw_anchors: Any = None, *, step_i
     return texts, anchors
 
 
+def _sanitize_raw_meta_urls(raw_meta: Any) -> Any:
+    if not isinstance(raw_meta, dict) or not isinstance(raw_urls := raw_meta.get("urls"), dict):
+        return raw_meta
+    clean_urls = {
+        k.strip(): v.strip()
+        for k, v in raw_urls.items()
+        if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+    }
+    return {**raw_meta, "urls": clean_urls}
+
+
+def _initial_splitter_max_tokens(chunk_steps: bool, init_reason: str) -> int:
+    if (init_reason or "").strip().lower() in ("none", "off", ""):
+        return 3072 if chunk_steps else 2048
+    return _sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason)
+
+
 def _normalize_plan(
     raw_obj: dict[str, Any], defaults: SplitMeta | None, *, raw_goal: str = "",
     platform: str = "", package_name: str = "", app_mode: str = "auto",
@@ -370,6 +387,8 @@ def _normalize_plan(
     override_default_urls: bool = True,
 ) -> SplitPlan:
     prep = dict(raw_obj)
+    if isinstance(raw_meta := prep.get("meta"), dict):
+        prep["meta"] = _sanitize_raw_meta_urls(raw_meta)
     if isinstance(raw_steps := prep.get("steps"), list):
         norm_raw_steps = []
         for idx, st in enumerate(raw_steps):
@@ -564,6 +583,10 @@ async def _call_splitter_with_repair(
             msg, detail = f"第 {ev.repair_round}/{ev.max_repair_rounds} 次格式自修复（{eff or 'low'} 思考）…", _compact_split_error(ev.error)
         elif ev.stage == "repair_retry":
             msg, detail = f"校验未通过，准备第 {ev.repair_round}/{ev.max_repair_rounds} 次自修复（{eff or 'low'} 思考）…", _compact_split_error(ev.error)
+        elif ev.stage == "transient_retry":
+            retry_total = max(1, ev.total_attempts - 1)
+            msg = f"{verb}请求瞬态失败，准备第 {ev.attempt}/{retry_total} 次重试（{ev.elapsed_ms / 1000.0:.1f}s）…"
+            detail = _compact_split_error(ev.error)
         else:
             if ev.repair_round == 0:
                 msg = f"首轮{verb}请求失败（第 {ev.attempt} 次尝试，{ev.elapsed_ms / 1000.0:.1f}s）"
@@ -650,7 +673,7 @@ async def split_case_intent(
     declared = frozenset(s.name.strip().lower().replace("-", "_").replace(" ", "_") for s in all_decl_specs) if all_decl_specs else None
     exp_think = _sllm.normalize_thinking_level(thinking_level if thinking_level is not None else os.environ.get("SKYDIVE_THINKING_LEVEL"))
     init_reason = exp_think or "none"
-    init_tokens = _sllm.recommended_max_tokens(6144 if eff_chunk else 4096, init_reason)
+    init_tokens = _initial_splitter_max_tokens(eff_chunk, init_reason)
     env_cache = os.environ.get("ANYSCREENDIVE_SPLITTER_CACHE_DIR", "").strip()
     default_cdir = ext.default_split_cache_dir or DEFAULT_SPLIT_CACHE_DIR
     cdir = Path(cache_dir) if cache_dir is not None else (Path(env_cache) if env_cache else default_cdir)
@@ -745,7 +768,7 @@ async def replan_case_intent(
         user_content=user_content, raw_goal=text, default_meta=default_meta,
         platform=platform, package_name=package_name, app_mode=app_mode, resolved_base=rb, resolved_key=rk, resolved_model=rm,
         dialect=dialect, slot_id=slot_id, initial_reasoning=init_reason,
-        initial_max_tokens=_sllm.recommended_max_tokens(6144 if chunk_steps else 4096, init_reason),
+        initial_max_tokens=_initial_splitter_max_tokens(bool(chunk_steps), init_reason),
         client=client, timeout_s=timeout_s, max_repair_rounds=max_repair_rounds, error_prefix="Replan",
         stateful_kv=stateful_kv, allowed_setup_tools=allowed, declared_tools=declared, provider=provider,
         setup_tool_specs=setup_tools, declared_tool_specs=declared_tools,

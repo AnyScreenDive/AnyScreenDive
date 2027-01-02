@@ -42,7 +42,7 @@ STATUS_MAP: dict[str, StageStatus] = {
     "paused": "fail",
 }
 SPLITTER_MAX_WALL_SHARE = 0.35
-SPLITTER_MAX_WALL_CAP_S = 60.0
+SPLITTER_MAX_WALL_CAP_S = 78.0
 AUDIT_DRAIN_RESERVE_SHARE = 0.15
 AUDIT_DRAIN_RESERVE_MAX_S = 25.0
 AUDIT_DRAIN_RESERVE_MIN_S = 5.0
@@ -614,7 +614,7 @@ def summarize_split_progress(
     events: Sequence[tuple[int, dict[str, Any]]], *, elapsed_ms: float | None = None, error: str | None = None
 ) -> dict[str, Any]:
     """Summarize splitter progress events into compact run-level observability metadata."""
-    attempts = repairs = stages = 0
+    attempts = repairs = transient_retries = stages = 0
     model = ""
     cache_hit = False
     last_elapsed = 0.0
@@ -627,6 +627,8 @@ def summarize_split_progress(
             attempts += 1
         elif kind == "repair_retry":
             repairs += 1
+        elif kind == "transient_retry":
+            transient_retries += 1
         elif kind == "cache_hit":
             cache_hit = True
         if isinstance(st := ev.get("stages"), int) and not isinstance(st, bool):
@@ -650,6 +652,8 @@ def summarize_split_progress(
         out["cache_hit"] = True
     if stages > 0:
         out["stages"] = stages
+    if transient_retries > 0:
+        out["transient_retries"] = transient_retries
     if err_txt := str(error or last_error or "").strip():
         out["error"] = err_txt[:240]
     return out
