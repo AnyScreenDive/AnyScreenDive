@@ -3,6 +3,7 @@
 import type { DeviceId, PluginId } from "@anyscreendive/protocol";
 import { LRUCache } from "lru-cache";
 import PQueue from "p-queue";
+import { assertHostToolsModeCompatible } from "./safe-read-tool.ts";
 import { SessionController, type SessionControllerOptions } from "./session-controller.ts";
 
 const DEFAULT_MAX_SESSIONS = 48;
@@ -257,6 +258,7 @@ export class SessionRegistry implements AsyncDisposable {
           `Session '${opts.sessionId}' is bound to '${existing.pluginId}:${existing.deviceId}', cannot bind to '${opts.pluginId}:${opts.deviceId}'.`,
         );
       }
+      assertHostToolsModeCompatible(opts.sessionId, existing.hostToolsMode, opts.hostToolsMode ?? "full");
       this.controllers.set(opts.sessionId, existing);
       this.touch(opts.sessionId, Date.now());
       this.sweep(Date.now());

@@ -448,6 +448,32 @@ test("listRunHistory marks running/unwritten runs, resolves goal titles, wall to
     const doneTerm = (await listRunHistory(runsDir, 20)).find((r) => r.runId === "run-done")!;
     assert.equal(doneTerm.isTerminal, true);
     assert.equal(doneTerm.outcome, "pass");
+
+    // 0-step timeout parent rescued by retry_passed aggregates pass outcome and retry stage counts.
+    const rescueDir = path.join(runsDir, "run-zero-rescued");
+    const retrySubDir = path.join(rescueDir, "retries", "rt-pass-1");
+    await mkdir(retrySubDir, { recursive: true });
+    await writeFile(path.join(rescueDir, "summary.json"), JSON.stringify({
+      run_id: "run-zero-rescued", outcome: "fail", status: "timeout", total_stages: 0, passed_stages: 0, stages: [],
+    }));
+    await writeFile(path.join(rescueDir, "pi-review.json"), JSON.stringify({
+      verdict: "retry_passed", overall_passed: true,
+      retries: [{ retry_run_id: "rt-pass-1", passed: true, retry_outcome: "pass", stage_indices: [1, 2] }],
+    }));
+    await writeFile(path.join(retrySubDir, "summary.json"), JSON.stringify({
+      run_id: "rt-pass-1", outcome: "pass", total_stages: 2, passed_stages: 2,
+      stages: [
+        { stage_index: 1, goal: "Open checkout", status: "pass", audit: { verdict: "pass", ok: true } },
+        { stage_index: 2, goal: "Verify receipt", status: "pass", audit: { verdict: "pass", ok: true } },
+      ],
+    }));
+    const rescued = (await listRunHistory(runsDir, 20)).find((r) => r.runId === "run-zero-rescued")!;
+    assert.equal(rescued.outcome, "pass");
+    assert.equal(rescued.status, "passed");
+    assert.equal(rescued.totalStages, 2);
+    assert.equal(rescued.stagesPassed, 2);
+    assert.equal(rescued.verifiedStages, 2);
+    assert.equal(rescued.title, "Open checkout");
   } finally {
     await rm(runsDir, { recursive: true, force: true });
   }

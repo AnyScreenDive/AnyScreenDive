@@ -503,6 +503,10 @@ export async function runCliTask(task = {}, opts = {}) {
       : typeof task?.timeoutSec === "number" && task.timeoutSec > 0
         ? task.timeoutSec
         : 180;
+  const hostToolsMode =
+    typeof opts.hostToolsMode === "string" && opts.hostToolsMode.trim()
+      ? opts.hostToolsMode.trim()
+      : "artifacts-only";
   const policy = opts.answerPolicy ?? task?.answerPolicy ?? { mode: "forbid_ask" };
   const maxQuestions = maxQuestionsFor(policy);
   const env = { ...process.env, ...(opts.env ?? {}) };
@@ -586,7 +590,18 @@ export async function runCliTask(task = {}, opts = {}) {
 
   try {
     await fsp.writeFile(promptFile, prompt, "utf8");
-    const firstArgs = [...baseArgs, "--prompt-file", promptFile, "--new-session", "--force", "--timeout", String(timeoutSec), "--json"];
+    const firstArgs = [
+      ...baseArgs,
+      "--prompt-file",
+      promptFile,
+      "--new-session",
+      "--force",
+      "--timeout",
+      String(timeoutSec),
+      "--host-tools",
+      hostToolsMode,
+      "--json",
+    ];
     let res = await runProcess(process.execPath, [cliEntry, ...firstArgs], {
       env,
       cwd: REPO_ROOT,
@@ -644,7 +659,18 @@ export async function runCliTask(task = {}, opts = {}) {
       await fsp.writeFile(answerFile, answer, "utf8");
       current.answer = answer;
       answered += 1;
-      const resumeArgs = [...baseArgs, "--session-id", sessionId, "--answer-file", answerFile, "--timeout", String(timeoutSec), "--json"];
+      const resumeArgs = [
+        ...baseArgs,
+        "--session-id",
+        sessionId,
+        "--answer-file",
+        answerFile,
+        "--timeout",
+        String(timeoutSec),
+        "--host-tools",
+        hostToolsMode,
+        "--json",
+      ];
       res = await runProcess(process.execPath, [cliEntry, ...resumeArgs], {
         env,
         cwd: REPO_ROOT,

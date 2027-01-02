@@ -12,6 +12,9 @@ export const CLI_EXIT_CODES = {
 } as const;
 export type CliExitCode = (typeof CLI_EXIT_CODES)[keyof typeof CLI_EXIT_CODES];
 
+export const HostToolsModeSchema = z.enum(["full", "artifacts-only", "none"]);
+export type HostToolsMode = z.infer<typeof HostToolsModeSchema>;
+
 export const TaskStatusSchema = z.enum([
   "idle",
   "running",
@@ -46,6 +49,7 @@ export const TaskRunRequestSchema = z.object({
   async: z.boolean().optional(),
   timeoutSec: z.number().positive().optional(),
   interactionMode: InteractionModeSchema.default("non_interactive"),
+  hostToolsMode: HostToolsModeSchema.optional(),
   cookiesFile: z.string().min(1).optional(),
   headersFile: z.string().min(1).optional(),
   headers: z.record(z.string(), z.string()).optional(),

@@ -1,4 +1,4 @@
-import type { AppDescriptor, DeviceCapabilities, DeviceId, GenerationId, LlmEndpointConfig, PluginId } from "@anyscreendive/protocol";
+import type { AppDescriptor, DeviceCapabilities, DeviceId, GenerationId, HostToolsMode, LlmEndpointConfig, PluginId } from "@anyscreendive/protocol";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
 import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
@@ -33,6 +33,7 @@ export interface SessionControllerOptions extends SessionDeviceBinding {
     | (LlmEndpointConfig & { readonly availableModels?: readonly string[] });
   readonly thinkingLevel?: string;
   readonly interactionMode?: InteractionMode;
+  readonly hostToolsMode?: HostToolsMode;
   /** Explicit host env snapshot supplied by Core server (never read from `process.env` inside `core/src/pi/`). */
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
   readonly allowedDeviceEnvKeys?: readonly string[];

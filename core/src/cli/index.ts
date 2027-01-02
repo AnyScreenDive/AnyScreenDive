@@ -53,6 +53,7 @@ export const SUPPORTED_CLI_FLAGS = [
   "--url",
   "--app",
   "--session-id",
+  "--host-tools",
   "--answer",
   "--answer-file",
   "--timeout",

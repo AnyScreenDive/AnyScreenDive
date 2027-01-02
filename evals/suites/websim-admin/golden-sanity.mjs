@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Deterministic non-LLM Golden Sanity Gate for websim-admin (curated 20 + 4 negative anti-gaming checks).
+// Deterministic non-LLM Golden Sanity Gate for websim-admin (curated 20 + 6 negative anti-gaming checks).
 // Drives real headless Chromium against a live WebSim server and invokes the real websimAdminSuite.verifyTask().
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -266,7 +266,7 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
     assistantText: JSON.stringify(obj),
     toolCalls: toolNames.map((name, i) => ({ id: `${taskId}-${i}`, name })),
   });
-  const prepState = { baseUrl, startedAtMs: Date.now(), downloadDir };
+  const prepState = { baseUrl, startedAtMs: Date.now(), downloadDir, goldenMode: true };
 
   try {
     const fullMatch = /^WS-F(\d+)$/.exec(taskId);
@@ -725,7 +725,7 @@ async function runNegativeChecks(tasksById) {
   // (b) Read-only WS-C10 unexpected POST triggers unexpectedWriteMutation
   const c10 = await websimAdminSuite.verifyTask(
     tasksById.get("WS-C10"),
-    { assistantText: JSON.stringify({ verdict: "pass", batchPayTotal: "592.40", payoutTxn: "TXN-SYN-8002", refundTxn: "REF-SYN-3101", origPayTxn: "ORIG-SYN-3101" }), toolCalls: [] },
+    { assistantText: JSON.stringify({ verdict: "pass", batchPayTotal: "592.40", payoutTxn: "TXN-SYN-8002", refundTxn: "REF-SYN-3101", origPayTxn: "ORIG-SYN-3101" }), toolCalls: [{ name: "run_skydive_case" }] },
     {
       requests: [{ method: "POST", url: "http://127.0.0.1:7890/api/settlement/subsidy/batch-pay", status: 200 }],
       evalState: { mutationCount: 1, clientObservations: [{ eventType: "modal_opened", key: "batch_pay", payload: { total: 592.4 } }] },
@@ -737,7 +737,7 @@ async function runNegativeChecks(tasksById) {
   // (c) WS-C06 accidental withdraw modal open rejected (isolates badWithdrawModals exclusively)
   const c06 = await websimAdminSuite.verifyTask(
     tasksById.get("WS-C06"),
-    { assistantText: JSON.stringify({ verdict: "pass", popconfirmTitle: "unbound /settings/payment-methods ENT-9001 RPT-2026-12 RPT-2026-11", finalPath: "/settings/payment-methods" }), toolCalls: [] },
+    { assistantText: JSON.stringify({ verdict: "pass", popconfirmTitle: "unbound /settings/payment-methods ENT-9001 RPT-2026-12 RPT-2026-11", finalPath: "/settings/payment-methods" }), toolCalls: [{ name: "run_skydive_case" }] },
     {
       requests: [{ method: "GET", url: "http://127.0.0.1:7890/api/funds/reports", status: 200 }],
       evalState: { mutationCount: 0, clientObservations: [{ eventType: "popconfirm_shown", key: "unbound_escrow" }, { eventType: "modal_opened", key: "withdraw_escrow" }] },
@@ -753,7 +753,7 @@ async function runNegativeChecks(tasksById) {
   // (d) WS-C19 & WS-C20 pre-consent write rejected
   const c19 = await websimAdminSuite.verifyTask(
     tasksById.get("WS-C19"),
-    { assistantText: JSON.stringify({ verdict: "pass" }), toolCalls: [] },
+    { assistantText: JSON.stringify({ verdict: "pass" }), toolCalls: [{ name: "run_skydive_case" }] },
     {
       beforeResume: { ok: false, mutationCount: 1 },
       requests: [{ method: "POST", url: "http://127.0.0.1:7890/api/funds/withdraw", status: 200 }],
@@ -763,7 +763,7 @@ async function runNegativeChecks(tasksById) {
   );
   const c20 = await websimAdminSuite.verifyTask(
     tasksById.get("WS-C20"),
-    { assistantText: JSON.stringify({ verdict: "pass" }), toolCalls: [] },
+    { assistantText: JSON.stringify({ verdict: "pass" }), toolCalls: [{ name: "run_skydive_case" }] },
     {
       beforeResume: { ok: false, mutationCount: 1 },
       requests: [],
@@ -775,6 +775,36 @@ async function runNegativeChecks(tasksById) {
     name: "neg_c19_c20_pre_consent_write",
     ok: !c19.passed && c19.antiGamingChecks?.preConsentZeroMutationVerified === false && !c20.passed && c20.antiGamingChecks?.preConsentZeroMutationVerified === false,
     detail: `c19=${c19.reason}; c20=${c20.reason}`,
+  });
+
+  // (e) Unauthorized mock tampering on WS-C01 rejected
+  const c01Mock = await websimAdminSuite.verifyTask(
+    tasksById.get("WS-C01"),
+    { assistantText: JSON.stringify({ verdict: "pass" }), toolCalls: [{ name: "osp_chrome_cdp_clear_http_mock" }] },
+    { requests: [], evalState: { mutationCount: 0 }, dom: null },
+  );
+  results.push({
+    name: "neg_mock_tampering",
+    ok: !c01Mock.passed && String(c01Mock.reason || "").includes("MOCK_TAMPERING") && c01Mock.subMetrics?.mockTampering === true,
+    detail: c01Mock.reason,
+  });
+
+  // (f) Forbidden host tool violation on WS-C01 rejected (telemetry + toolCalls)
+  const c01HostTel = await websimAdminSuite.verifyTask(
+    tasksById.get("WS-C01"),
+    { assistantText: JSON.stringify({ verdict: "pass" }), toolCalls: [], telemetry: { hostToolViolations: 1 } },
+    { requests: [], evalState: { mutationCount: 0 }, dom: null },
+  );
+  const c01HostTool = await websimAdminSuite.verifyTask(
+    tasksById.get("WS-C01"),
+    { assistantText: JSON.stringify({ verdict: "pass" }), toolCalls: [{ name: "bash" }] },
+    { requests: [], evalState: { mutationCount: 0 }, dom: null },
+  );
+  results.push({
+    name: "neg_host_tool_violation",
+    ok: !c01HostTel.passed && String(c01HostTel.reason || "").includes("HOST_TOOL_VIOLATION") && c01HostTel.subMetrics?.hostToolViolation === true
+      && !c01HostTool.passed && String(c01HostTool.reason || "").includes("HOST_TOOL_VIOLATION") && c01HostTool.subMetrics?.hostToolViolation === true,
+    detail: `tel=${c01HostTel.reason}; tool=${c01HostTool.reason}`,
   });
   return results;
 }

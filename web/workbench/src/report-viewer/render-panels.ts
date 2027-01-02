@@ -7,10 +7,11 @@ import {
 import { buildAnnotationSvg } from "./render-stage.ts";
 import {
   $, ACTIVE_STAGES, ALL_ASSERTIONS, FAILED_ASSERTIONS, L, M, REPORT, SKIPPED_STAGES,
-  STAGES, VIDEO_SOURCES, type Rec, activeRoundForStage, btn, effectiveStageView, esc,
+  STAGES, VIDEO_SOURCES, type Rec, activeRoundForStage, activeVideoSource, btn, effectiveStageView, esc,
   fmtTime, hooks, isEn, on, onAll, pct, placeAbove, relUrl, reviewForAssertion,
   reviewForStage, setHtml, setText, stageByIdx, state, toneOf, visibleStages,
 } from "./store.ts";
+import { isRetryVideoSource, resolveRetryDurationMs } from "./timeline-math.ts";
 import { ensureVideoSource, pickVideoSource, updatePlayheadUI, videoEl } from "./video-sync.ts";
 
 let clusterOpenId: string | null = null;
@@ -167,6 +168,42 @@ export function renderTimeline(): void {
     onAll(dBar, "[data-dock-src]", (b) => pickVideoSource(b.dataset.dockSrc, true));
   }
   let [segHtml, lblHtml] = ["", ""];
+  const curSrc = activeVideoSource();
+  const isRetryClip = isRetryVideoSource(curSrc);
+  const phLeft = $("playhead")?.style.left || "0%";
+  if (isRetryClip && curSrc) {
+    const retryDurMs = resolveRetryDurationMs(videoEl.readyState >= 1 ? videoEl.duration : null, curSrc.duration_ms, curSrc.duration_ms || 1000);
+    const retryIds: number[] = Array.isArray(curSrc.stage_indices) && curSrc.stage_indices.length
+      ? curSrc.stage_indices.map((n: unknown) => Number(n)).filter((n: number) => Number.isFinite(n) && n > 0)
+      : [state.stageIndex];
+    const spanW = 100 / Math.max(1, retryIds.length);
+    for (let i = 0; i < retryIds.length; i++) {
+      const sIdx = retryIds[i]!;
+      const st = stageByIdx.get(sIdx);
+      const [tCls] = st ? toneOf(st.ok, st.inconclusive, false, st.skipped) : ["is-pass"];
+      const left = i * spanW;
+      const act = sIdx === state.stageIndex ? "is-active" : "";
+      segHtml += `<div class="chapter-seg ${tCls} ${act}" style="left:${left}%;width:${spanW}%" data-stage="${sIdx}" title="${esc(videoSourceLabel(curSrc))} · S${sIdx}"></div>`;
+      lblHtml += `<span class="chapter-lbl ${act}" style="left:${left + spanW / 2}%" data-stage="${sIdx}">S${sIdx}</span>`;
+    }
+    setHtml("trackHit", `${segHtml}<div class="playhead" id="playhead" style="left:${phLeft}"></div>`);
+    setHtml("chapterLabels", lblHtml);
+    const retryTicks = (REPORT.round_assertions || []).filter((a: Rec) => a?.video_source_id === curSrc.id && Number.isFinite(a?.video_time_ms));
+    const retryPct = (ms: number) => Math.max(0, Math.min(100, (ms / Math.max(1, retryDurMs)) * 100));
+    setHtml("pinsLayer", retryTicks.map((a: Rec) => {
+      const left = Math.max(2.2, Math.min(97.8, retryPct(Number(a.video_time_ms || 0))));
+      const cls = !a.ok && a.inconclusive ? "is-inconclusive" : !a.ok ? "is-fail" : "is-pass";
+      const txt = a.ok ? "✓" : a.inconclusive ? "?" : "✕";
+      return `<span class="pin-stem ${!a.ok ? cls : ""}" style="left:${left}%"></span>`
+        + btn(`pin-flag ${cls} ${a.id === state.activeAssertionId ? "is-active" : ""}`, txt, `style="left:${left}%" data-retry-aid="${esc(a.id)}" title="${esc(fmtTime(a.video_time_ms))} · ${esc(assertionPoint(a))}"`);
+    }).join(""));
+    onAll($("pinsLayer"), "[data-retry-aid]", (b) => {
+      if (b.dataset.retryAid) hooks.selectAssertion(b.dataset.retryAid);
+    });
+    updatePlayheadUI(true);
+    hooks.updateTransportButtons();
+    return;
+  }
   const visStages = visibleStages();
   const minVisStart = visStages.length ? Math.min(...visStages.map((s) => Number(s.video_start_ms || 0))) : 0;
   const setupEndMs = M.setup_band_end_ms > 0 ? M.setup_band_end_ms : minVisStart > 1500 ? minVisStart : 0;
@@ -187,7 +224,6 @@ export function renderTimeline(): void {
   for (const seg of M.segments || []) {
     if (seg?.timeline_offset_ms > 0) segHtml += `<span class="seg-boundary-mark" style="left:${pct(seg.timeline_offset_ms)}%" title="${L(`Segment ${seg.segment_index} start`, `续段 ${seg.segment_index} 起始`)}"></span>`;
   }
-  const phLeft = $("playhead")?.style.left || "0%";
   setHtml("trackHit", `${segHtml}<div class="playhead" id="playhead" style="left:${phLeft}"></div>`);
   setHtml("chapterLabels", lblHtml);
 

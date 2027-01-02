@@ -274,16 +274,75 @@ describe("DiveHUD live intent derivation", () => {
       assert.equal(formatActionLabel("wait", "wait 600"), "Wait 0.6s");
       assert.equal(formatHudActionSummary("wait 600"), "Wait 0.6s");
       assert.equal(formatActionLabel("reflect", "reflect: check button (652,929) page_changed=false"), "Reflect: check button");
+      assert.equal(formatActionLabel("reflect", "reflect: drag 420 1050 420 850"), "Reflect: Drag");
 
       setAppLanguage("zh-CN");
       await i18n.changeLanguage("zh-CN");
       assert.equal(formatActionLabel("scroll", "scroll 800 620 -400 0"), "向左滚动表格");
       assert.equal(formatActionLabel("scroll", "scroll 500 500 0 320"), "向下滚动列表");
+      assert.equal(formatActionLabel("swipe", "swipe up"), "向上滑动");
+      assert.equal(formatActionLabel("swipe", "swipe down"), "向下滑动");
+      assert.equal(formatActionLabel("swipe", "swipe left"), "向左滑动");
+      assert.equal(formatActionLabel("swipe", "swipe right"), "向右滑动");
       assert.equal(formatActionLabel("wait", "wait 600"), "等待页面稳定 0.6s");
       assert.equal(formatActionLabel("reflect", "reflect: 检查弹窗 (652,929) page_changed=false"), "反思：检查弹窗");
+      assert.equal(formatActionLabel("reflect", "reflect: drag 420 1050 420 850"), "反思：拖拽操作");
+      assert.equal(formatHudActionSummary("reflect: drag 420 1050 420 850"), "反思：拖拽操作");
     } finally {
       setAppLanguage("en");
       await i18n.changeLanguage("en");
     }
+  });
+
+  it("derives active stage index from card.stages instead of regressing to stagesPassed + 1", () => {
+    const sevenStages = Array.from({ length: 7 }, (_, i) => {
+      const idx = i + 1;
+      return {
+        index: idx,
+        mode: "s1",
+        act: `Step ${idx}`,
+        execDone: idx <= 6,
+        auditPassed: idx <= 2 ? true : null,
+        verificationState: idx <= 2 ? "audited_pass" as const : idx <= 6 ? "executed_unverified" as const : undefined,
+      };
+    });
+    const runningHint = extractChatRunHint(makeState({
+      isRunning: true,
+      activeTurnPhase: "automating",
+      messages: [{
+        id: "m-7",
+        role: "assistant",
+        createdAtMs: 100,
+        text: "",
+        runCard: makeRunCard({
+          stagesPassed: 2,
+          totalStages: 7,
+          stages: sevenStages,
+          ticks: [{ id: "t7", tick: 7, stage: 7, mode: "s1", verb: "tap", actionSummary: "Tap submit", durationMs: 100, isSkip: false }],
+        }),
+      }],
+    }));
+    assert.equal(runningHint.activeStageIndex, 7);
+    assert.equal(deriveDiveHUDState(runningHint, 1).intentText, "Stage 7/7");
+
+    // Also holds when all 7 stages are executed and stages 3..7 are still pending audit.
+    const pendingAuditStages = sevenStages.map((s) => ({
+      ...s,
+      execDone: true,
+      verificationState: s.index <= 2 ? "audited_pass" as const : "executed_unverified" as const,
+    }));
+    const pendingHint = extractChatRunHint(makeState({
+      isRunning: true,
+      messages: [{
+        id: "m-7b",
+        role: "assistant",
+        createdAtMs: 200,
+        text: "",
+        runCard: makeRunCard({ stagesPassed: 2, totalStages: 7, stages: pendingAuditStages }),
+      }],
+    }));
+    assert.equal(pendingHint.activeStageIndex, 7);
+    assert.equal(deriveDiveHUDState(pendingHint, 1).intentText, "Stage 7/7");
+    assert.equal(isSameChatRunHint(pendingHint, { ...pendingHint, activeStageIndex: 3 }), false);
   });
 });

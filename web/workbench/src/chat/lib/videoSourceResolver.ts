@@ -1,7 +1,7 @@
 import { chatPick } from "./chatI18n.ts";
 import {
-  isStageSuperseded, summarizeRunAssertionCounts, type SwiftMergedRetry, type SwiftMergedSegment,
-  type SwiftPiStageReview, type SwiftRunCard, type SwiftStageItem,
+  isStageSuperseded, resolveStageVerdict, summarizeRunAssertionCounts, type SwiftMergedRetry,
+  type SwiftMergedSegment, type SwiftPiStageReview, type SwiftRunCard, type SwiftStageItem,
 } from "../types.ts";
 
 export type RunVideoSourceKind = "primary" | "segment" | "retry";
@@ -150,6 +150,28 @@ export function resolveRunVideoSources(card: SwiftRunCard): RunVideoSource[] {
     const ids = normIndices(piStages.filter((it) => (st.retryRunId && it.retryRunId === st.retryRunId) || normUrl(it.retryVideoURLString) === url).map((it) => it.stageIndex));
     push({ id: `retry-${rid}`, ...formatRetryLabels(ids), url, kind: "retry", stageIndices: ids, retryRunId: rid, timelineSec: null, passed: st.finalPassed, posterUrl: null });
   }
+  const retryLabelTotals = new Map<string, number>();
+  const retryShortTotals = new Map<string, number>();
+  for (const s of sources) {
+    if (s.kind !== "retry") continue;
+    retryLabelTotals.set(s.label, (retryLabelTotals.get(s.label) ?? 0) + 1);
+    retryShortTotals.set(s.shortLabel, (retryShortTotals.get(s.shortLabel) ?? 0) + 1);
+  }
+  const retryLabelSeen = new Map<string, number>();
+  const retryShortSeen = new Map<string, number>();
+  for (const s of sources) {
+    if (s.kind !== "retry") continue;
+    if ((retryLabelTotals.get(s.label) ?? 0) > 1) {
+      const n = (retryLabelSeen.get(s.label) ?? 0) + 1;
+      retryLabelSeen.set(s.label, n);
+      s.label = `${s.label} #${n}`;
+    }
+    if ((retryShortTotals.get(s.shortLabel) ?? 0) > 1) {
+      const n = (retryShortSeen.get(s.shortLabel) ?? 0) + 1;
+      retryShortSeen.set(s.shortLabel, n);
+      s.shortLabel = `${s.shortLabel} #${n}`;
+    }
+  }
   return sources;
 }
 
@@ -191,6 +213,47 @@ export function findNextSegmentSource(sources: RunVideoSource[], cur: RunVideoSo
 }
 
 export const getSourceTimelineSec = (src: RunVideoSource | null | undefined): number => (src && isPos(src.timelineSec) ? src.timelineSec : 0);
+export const resolveDisplayVideoDurationSec = (
+  loadedDurationSec: number | null | undefined,
+  fallbackTimelineSec: number | null | undefined,
+): number => (isPos(loadedDurationSec) ? loadedDurationSec : isPos(fallbackTimelineSec) ? fallbackTimelineSec : 0);
+
+export type AssertionEntryBucket = "attention" | "passed" | "archived";
+
+/** Classifies a stage assertion row into attention, passed, or collapsed archived buckets. */
+export function classifyAssertionEntryBucket(params: {
+  stage: SwiftStageItem;
+  source?: RunVideoSource | null;
+  reviewAgrees?: boolean;
+  card?: Pick<SwiftRunCard, "status" | "outcome" | "stages" | "piReview">;
+  allStages?: readonly SwiftStageItem[];
+}): AssertionEntryBucket {
+  const { stage: st, source: src, reviewAgrees = true, card, allStages } = params;
+  const verdict = resolveStageVerdict(st);
+  if (verdict === "pass" && reviewAgrees) return "passed";
+  if (!reviewAgrees) return "attention";
+  if (verdict === "skipped" || isStageSuperseded(st)) return "archived";
+  if (verdict === "unexecuted") {
+    const pool = card?.stages ?? allStages ?? [];
+    const cardRescuedOrPassed = Boolean(
+      card && (
+        card.outcome === "pass"
+        || card.status === "passed"
+        || card.piReview?.verdict === "retry_passed"
+        || card.piReview?.overallPassed === true
+      ),
+    );
+    const hasSupersededReplan = pool.some((s) => isStageSuperseded(s) || Boolean(s.supersededByReplan));
+    const hasLaterProgressed = pool.some(
+      (other) => other.index > st.index && (other.execDone || resolveStageVerdict(other) === "pass"),
+    );
+    if (cardRescuedOrPassed || hasSupersededReplan || src?.kind === "retry" || hasLaterProgressed) {
+      return "archived";
+    }
+  }
+  return "attention";
+}
+
 export const hasMaskedMultiKeyPointFailure = (st: SwiftStageItem): boolean =>
   Boolean(st.keyPoints && st.keyPoints.length >= 2 && st.auditPassed === false && st.keyPoints.every((kp) => kp.ok));
 

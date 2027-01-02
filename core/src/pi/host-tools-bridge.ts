@@ -294,7 +294,7 @@ export function buildPiStageSummaries(
         name: slicePrefixSafe(st.act || `Stage ${st.index}`, nameLimit),
         status,
         verificationState,
-        ...(verdict ? { outcome: verdict } : {}),
+        ...(verdict ? { outcome: verdict, verdict } : {}),
         ...(st.isSuperseded ? { superseded: true } : {}),
         ...(rawEvidence ? { evidence: slicePrefixSafe(rawEvidence, evidenceLimit) } : {}),
         ...(observed ? { observed: slicePrefixSafe(observed, observedLimit) } : {}),

@@ -132,10 +132,10 @@
 
 ### 7.4 端到端基准测评（`evals/`）四条设计准绳
 
-1. **真载体 + 新机零假设可复现**：不自建假 HTML 页面，不绑定闭源不可控托管站；旗舰双套件基线为 `websim-admin`（`curated 25 / full 100`，`server/index.mjs`）与 `appsim` v2.2（`OmniLife-AppSim v2.2.0` + 伴随 `dev.omnilife.authsim` + Top-4 上游：`curated 34 / full 106`，`106/106` 八字段预算，含 6 道跨应用协同题 `OL-MA-01`..`OL-MA-06` 及 `appTransitions`/`distinctAppsVisited` 遥测）；所有容器、APK、venv 与环境变量按文档在新电脑从零可重建，零 `/tmp/*` 或宿主机路径残留。
+1. **真载体 + 新机零假设可复现**：不自建假 HTML 页面，不绑定闭源不可控托管站；旗舰双套件基线为 `websim-admin` v2.3（`curated 25 / full 100`，`server/index.mjs`）与 `appsim` v2.3（6-APK：`OmniLife-AppSim` + 伴随 `dev.omnilife.authsim` + Top-4 上游：`curated 34 / full 106`，`106/106` 八字段预算，含 6 道跨应用协同题 `OL-MA-01`..`OL-MA-06` 及 `appTransitions`/`distinctAppsVisited` 遥测）；所有容器、APK、venv 与环境变量按文档在新电脑从零可重建，零 `/tmp/*` 或宿主机路径残留。
 2. **上游题库双准入（源码审计 + 真机实跑）**：先逐题审判分器源码、固化黑名单剔除坏题，再在真机/真容器跑通 `setup -> run -> verify -> reset` 闭环。
 3. **双轨隔离 + 过程反作弊取证**：官方 `SR` 原样走上游判分器，不与机制分混淆；机制题必须同时验证结果与过程证据（负向题须 `fail->fail` + 双值证据 + 有效帧；503 自愈须 HAR 先命中 503 再恢复 200；`exit 3` 确认题须验证确认前零写入并覆盖 `yes`/`no` 双分支）；官方失败或高危红线必须封顶健康分评级。
-4. **强隔离与非侵入执行**：读写题分离，写题必配确定性重置（`pm clear` / `WA_DB_RESET_CMD`），未配置重置时强告警不静默跳过；评测客户端严禁抢锁干扰运行中的 Core，并确保云设备租约用完即释。
+4. **强隔离与非侵入执行**：读写题分离，写题必配确定性重置（Android 侧 `pm clear` / `OmniLife-AppSim` `POST /__eval/reset`，Web 侧 `WebSim` `POST /api/__eval/reset` 事务级内存/SQLite 毫秒复位），未配置重置时强告警不静默跳过；评测客户端严禁抢锁干扰运行中的 Core，并确保云设备租约用完即释。
 
 ## 8. 自动化门禁与验证标准
 

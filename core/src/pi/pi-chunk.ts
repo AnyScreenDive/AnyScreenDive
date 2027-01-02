@@ -4,11 +4,14 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import * as PiCodingAgent from "@earendil-works/pi-coding-agent";
 
+export type { ReadOperations } from "@earendil-works/pi-coding-agent";
+
 export interface PiRuntime {
   readonly version: string;
   readonly createAgentSession: typeof PiCodingAgent.createAgentSession;
   readonly createAgentSessionRuntime: typeof PiCodingAgent.createAgentSessionRuntime;
   readonly createBashToolDefinition: typeof PiCodingAgent.createBashToolDefinition;
+  readonly createReadToolDefinition: typeof PiCodingAgent.createReadToolDefinition;
   readonly defineTool: typeof PiCodingAgent.defineTool;
   readonly DefaultResourceLoader: typeof PiCodingAgent.DefaultResourceLoader;
   readonly loadSkillsFromDir: typeof PiCodingAgent.loadSkillsFromDir;
@@ -43,6 +46,7 @@ export async function loadPiRuntime(): Promise<PiRuntime> {
     createAgentSession: PiCodingAgent.createAgentSession,
     createAgentSessionRuntime: PiCodingAgent.createAgentSessionRuntime,
     createBashToolDefinition: PiCodingAgent.createBashToolDefinition,
+    createReadToolDefinition: PiCodingAgent.createReadToolDefinition,
     defineTool: PiCodingAgent.defineTool,
     DefaultResourceLoader: PiCodingAgent.DefaultResourceLoader,
     loadSkillsFromDir: PiCodingAgent.loadSkillsFromDir,

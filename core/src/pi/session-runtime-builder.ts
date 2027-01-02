@@ -20,6 +20,7 @@ import {
 } from "./host-tools.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
+import { createSafeReadTool } from "./safe-read-tool.ts";
 import type { AgUiSurface } from "./pure-agui.ts";
 import type { AskUserRequest, AskUserRuntimeState } from "./pure-ask-user.ts";
 import { defaultContextWindowForModel, pruneInTurnScreenshots, type ContextMessageLike } from "./pure-context-images.ts";
@@ -154,6 +155,8 @@ export interface BuildPiSessionDeps {
     | undefined;
   readonly onSessionEvent: (event: Record<string, unknown>) => void;
   readonly getStatefulKvCache: () => boolean;
+  readonly getAllowedArtifactDirs?: () => Iterable<string>;
+  readonly onArtifactDir?: (dirPath: string | null | undefined) => void;
   readonly persistImage?: HostToolsContext["persistImage"];
 }
 
@@ -218,8 +221,15 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     ...(opts.rebindDevice ? { rebindDevice: deps.rebindDevice } : {}),
     toolDispatcher: opts.toolDispatcher,
     askUserState: deps.askUserState,
-    runSkydive: (input, signal, onProgress, onCardUpdate) =>
-      opts.runSkydive(input, signal, onProgress, deps.getCurrentBinding(), onCardUpdate),
+    runSkydive: async (input, signal, onProgress, onCardUpdate) => {
+      const result = await opts.runSkydive(input, signal, onProgress, deps.getCurrentBinding(), (card) => {
+        deps.onArtifactDir?.(card.runDirectoryPath);
+        onCardUpdate?.(card);
+      });
+      deps.onArtifactDir?.(result.runDirectoryPath);
+      if (result.retry?.retryRunDirectoryPath) deps.onArtifactDir?.(result.retry.retryRunDirectoryPath);
+      return result;
+    },
     getDefaultSkydiveConfig: () => ({ ...opts.getDefaultSkydiveConfig(), ...(deps.getActiveTurnFixtures() ?? {}) }),
     getGeneration: () => deps.getCurrentBinding().getGeneration?.(),
     getOriginalUserPrompt: deps.getLastUserPrompt,
@@ -278,14 +288,31 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     );
   };
 
-  const bashCwd = opts.bashCwd ?? path.join(opts.cwd, "scratch");
-  await mkdir(bashCwd, { recursive: true, mode: 0o700 });
-  const bashTool = runtime.createBashToolDefinition(bashCwd, {
-    spawnHook: (spawnCtx) => ({ ...spawnCtx, env: isolatedEnv() }),
-  });
+  const hostToolsMode = opts.hostToolsMode ?? "full";
+  let bashTool: ReturnType<PiRuntime["createBashToolDefinition"]> | null = null;
+  let safeReadTool: ReturnType<PiRuntime["createReadToolDefinition"]> | null = null;
+  if (hostToolsMode === "full") {
+    const bashCwd = opts.bashCwd ?? path.join(opts.cwd, "scratch");
+    await mkdir(bashCwd, { recursive: true, mode: 0o700 });
+    bashTool = runtime.createBashToolDefinition(bashCwd, {
+      spawnHook: (spawnCtx) => ({ ...spawnCtx, env: isolatedEnv() }),
+    });
+  } else if (hostToolsMode === "artifacts-only") {
+    const allowedSkillFiles = loadedSkills
+      .map((skill) => skill.filePath)
+      .filter((filePath): filePath is string => typeof filePath === "string" && filePath.length > 0 && path.basename(filePath) === "SKILL.md");
+    safeReadTool = createSafeReadTool(runtime, {
+      cwd: opts.cwd,
+      allowedFiles: allowedSkillFiles,
+      allowedDirs: () => deps.getAllowedArtifactDirs?.() ?? [],
+    });
+  }
 
   const trimHandler = createToolResultTrimHandler({ customPolicy: opts.piExtension?.outputTrimPolicy });
-  const toolNames = allCustomTools.map((t) => t.name);
+  const toolNames =
+    hostToolsMode === "artifacts-only" && safeReadTool
+      ? [safeReadTool.name, ...allCustomTools.map((t) => t.name)]
+      : allCustomTools.map((t) => t.name);
   const deviceName = initialBinding.deviceName ?? matchedDevice?.name;
   const appendix = opts.piExtension?.buildSystemPromptAppendix
     ? await opts.piExtension.buildSystemPromptAppendix({
@@ -313,6 +340,7 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     toolNames,
     skillNames,
     locale: deps.activeLocale,
+    hostToolsMode,
     appendix,
   });
 
@@ -413,13 +441,21 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     defaultThinkingLevel: deps.activeThinkingLevel,
   } as unknown as Parameters<PiRuntime["SettingsManager"]["inMemory"]>[0]);
 
+  const sessionCustomTools =
+    hostToolsMode === "full"
+      ? [bashTool!, ...allCustomTools]
+      : hostToolsMode === "artifacts-only"
+        ? [safeReadTool!, ...allCustomTools]
+        : [...allCustomTools];
+
   const created = await runtime.createAgentSession({
     cwd: opts.cwd,
     agentDir,
     sessionManager,
     settingsManager,
     resourceLoader,
-    customTools: [bashTool, ...allCustomTools] as unknown as Parameters<PiRuntime["createAgentSession"]>[0] extends {
+    ...(hostToolsMode !== "full" ? { noTools: "builtin" as const } : {}),
+    customTools: sessionCustomTools as unknown as Parameters<PiRuntime["createAgentSession"]>[0] extends {
       customTools?: infer T;
     }
       ? T

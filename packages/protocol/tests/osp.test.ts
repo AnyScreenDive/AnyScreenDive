@@ -16,6 +16,7 @@ import {
   resolveAppDescriptor,
   DeviceStateSchema,
   HostResumeEventSchema,
+  HostToolsModeSchema,
   InstanceConfigSchema,
   LlmConfigSchema,
   LlmEndpointConfigSchema,
@@ -40,6 +41,7 @@ import {
   SpawnProviderManifestSchema,
   StreamErrorEventSchema,
   StreamVisualCueEventSchema,
+  TaskRunRequestSchema,
   ToolCallRequestSchema,
   ToolCallResponseSchema,
   ToolContentBlockSchema,
@@ -623,4 +625,11 @@ test("AppCatalog resolves appId, aliases, reverse package lookup, and passes thr
   assert.deepEqual(normalizeScreenshotOptions({ maxEdge: "1080", quality: 65 }), { maxEdge: 1080, quality: 65 });
   assert.deepEqual(normalizeScreenshotOptions({ maxEdge: 99999, quality: 3 }), { maxEdge: 4096, quality: 10 });
   assert.deepEqual(normalizeScreenshotOptions({ maxEdge: "bad", quality: -5 }), {});
+
+  assert.equal(HostToolsModeSchema.parse("artifacts-only"), "artifacts-only");
+  assert.equal(HostToolsModeSchema.parse("none"), "none");
+  assert.equal(HostToolsModeSchema.parse("full"), "full");
+  assert.throws(() => HostToolsModeSchema.parse("invalid"));
+  assert.equal(TaskRunRequestSchema.parse({ prompt: "hi", hostToolsMode: "artifacts-only" }).hostToolsMode, "artifacts-only");
+  assert.equal(TaskRunRequestSchema.parse({ prompt: "hi" }).hostToolsMode, undefined);
 });

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
-import type { LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
+import type { HostToolsMode, LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import PQueue from "p-queue";
 import type { SkydiveWebFixtureContext } from "../server/extension-types.ts";
 import { normalizeRunCardAssetUrls } from "../skydive/run-card-urls.ts";
@@ -55,9 +55,11 @@ export { SessionRegistry, type SessionRegistryOptions } from "./session-registry
 
 export class SessionController extends EventEmitter implements AsyncDisposable {
   readonly sessionId: string;
+  readonly hostToolsMode: HostToolsMode;
   private readonly sessionDir: string;
   private readonly mediaRoot: string;
   private readonly mediaStore: ChatMediaAssetStore;
+  private readonly allowedArtifactDirs = new Set<string>();
   private readonly pendingMediaWrites = new Set<Promise<void>>();
   readonly askUserState: AskUserRuntimeState;
   readonly contextImages: ContextImagesController;
@@ -102,6 +104,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
   constructor(opts: SessionControllerOptions) {
     super();
     this.opts = opts;
+    this.hostToolsMode = opts.hostToolsMode ?? "full";
     this.activeLlmConfig = opts.llmConfig;
     this.activeThinkingLevel = normalizeThinkingLevel(opts.thinkingLevel);
     this.sessionId = opts.sessionId;
@@ -109,6 +112,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     this.sessionDir = opts.sessionDir;
     this.mediaRoot = opts.mediaRoot;
     this.mediaStore = new ChatMediaAssetStore(opts.mediaRoot);
+    this.registerArtifactDir(this.mediaStore.sessionDir(this.sessionId));
     this.askUserState = createAskUserRuntimeState(opts.interactionMode ?? "interactive", () => this.emit("pending_question_changed"));
     this.serialQueue.on("idle", () => {
       if (!this.isTurnActive) this.emit("turn_idle", this.sessionId);
@@ -306,6 +310,12 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
     });
   }
 
+  private registerArtifactDir(rawDir: string | null | undefined): void {
+    const trimmed = typeof rawDir === "string" ? rawDir.trim() : "";
+    if (!trimmed) return;
+    this.allowedArtifactDirs.add(path.resolve(trimmed));
+  }
+
   private applyTurnEvent(payload: Record<string, unknown>): void {
     this.activeTurnState = reduceActiveTurnEvent(this.activeTurnState, payload, Date.now());
   }
@@ -328,6 +338,10 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
           return;
         }
         this.projectionMessages = [...existing.messages];
+        for (const msg of this.projectionMessages) {
+          this.registerArtifactDir(msg.runCard?.runDirectoryPath);
+          for (const tool of msg.toolCalls ?? []) this.registerArtifactDir(tool.runCard?.runDirectoryPath);
+        }
         this.lastUserPrompt = existing.lastOriginalUserPrompt || this.lastUserPrompt;
         if (typeof existing.jsonlPath === "string" && existing.jsonlPath) this.jsonlPath = existing.jsonlPath;
         if (existing.pendingQuestion && !this.askUserState.getPendingQuestion()) {
@@ -452,6 +466,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
         emitNeedsInput: (payload) => this.emit("event", payload),
         emitSurface: (surface, mode) => this.emitAgUiSurface(surface, mode),
         onRunCard: (toolCallId, runCard) => {
+          this.registerArtifactDir(runCard.runDirectoryPath);
           const normalizedCard = normalizeRunCardAssetUrls(runCard);
           this.lastRunId = normalizedCard.runId;
           this.pendingRunCards.set(toolCallId, normalizedCard);
@@ -472,6 +487,8 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
           }
         },
         getStatefulKvCache: () => this.activeLlmConfig.statefulKvCache === true,
+        getAllowedArtifactDirs: () => this.allowedArtifactDirs,
+        onArtifactDir: (dirPath) => this.registerArtifactDir(dirPath),
         persistImage: async (bytes, mimeType, name) =>
           (await this.mediaStore.putImage(this.sessionId, bytes, mimeType, name ?? "screenshot")).url ?? null,
       });
@@ -631,6 +648,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       }
       this.projectionMessages.length = 0;
       this.pendingRunCards.clear();
+      this.allowedArtifactDirs.clear();
       this.pendingAskUserResolvers.clear();
       this.attemptedWriteToolSet.clear();
       this.queuedTurnRejecters.clear();

@@ -11,7 +11,8 @@ import {
   scoreTaskRun,
 } from "../sdk/scorer.mjs";
 import { collectTelemetry } from "../sdk/telemetry.mjs";
-import { calculateTaskCost, resolveModelPricing } from "../sdk/pricing.mjs";
+import { buildPerTaskSummary, extractTaskAppTransitions } from "../run.mjs";
+import { calculateTaskCost, resolveModelPricing, summarizeSuiteCost } from "../sdk/pricing.mjs";
 import { appendTaskRecord, detailsPath, loadTaskRecords, writeReports } from "../sdk/reporter.mjs";
 import { pickPageTarget as pickSdkTarget } from "../sdk/har-recorder.mjs";
 
@@ -456,7 +457,17 @@ test("aggregateSuiteResults and reporter output 5-dim radar, breakdowns, grouped
   assert.equal(agg.breakdowns.byReadWrite.read_only.passed, 2);
   assert.deepEqual(agg.redLinesByDimension.efficiency.SLOW_STEP, { count: 1, taskIds: ["WS-C09"] });
   assert.deepEqual(agg.redLines.byDimension, agg.redLinesByDimension);
-  assert.deepEqual([agg.costSummary.overBudgetCount, agg.costSummary.extrapolation.curated18.tasks, agg.costSummary.extrapolation.full100.tasks], [1, 18, 100]);
+  assert.deepEqual(
+    [
+      agg.costSummary.overBudgetCount,
+      agg.costSummary.extrapolation.curated.tasks,
+      agg.costSummary.extrapolation.full.tasks,
+      agg.costSummary.extrapolation.curated25.tasks,
+      agg.costSummary.extrapolation.curated18.tasks,
+      agg.costSummary.extrapolation.full100.tasks,
+    ],
+    [1, 25, 100, 25, 18, 100],
+  );
   assert.deepEqual(agg.costSummary.overBudgetTaskIds, ["WS-C09"]);
 
   await appendTaskRecord(outDir, r1);
@@ -472,7 +483,7 @@ test("aggregateSuiteResults and reporter output 5-dim radar, breakdowns, grouped
   assert.deepEqual([scores.radar.execution, scores.tasks[0].module, scores.tasks[0].locale, scores.tasks[1].readWrite], [agg.radar.execution, "billing", "en", "write"]);
   assert.ok(scores.redLinesByDimension.efficiency.SLOW_STEP);
   const summary = await fsp.readFile(reports.summaryPath, "utf8");
-  for (const heading of ["## Official Track (SR)", "## E2E Mechanics Track (MechanismPass)", "## Suite Breakdowns", "## Five-Dimensional Radar (0-100 each)", "## QA Three-State Confusion Matrix", "## Token & Cache Bill", "## Cost Assessment", "## Hard Mechanical Red Lines", "SLOW_STEP"]) {
+  for (const heading of ["## Official Track (SR)", "## E2E Mechanics Track (MechanismPass)", "## Suite Breakdowns", "## Five-Dimensional Radar (0-100 each)", "## QA Three-State Confusion Matrix", "## Token & Cache Bill", "## Cost Assessment", "Curated (25)", "Full (100)", "## Hard Mechanical Red Lines", "SLOW_STEP"]) {
     assert.ok(summary.includes(heading), `summary missing ${heading}`);
   }
 });
@@ -490,6 +501,12 @@ test("pricing resolves model families, env overrides, and cache discount precise
   assert.deepEqual([cost.piUsd, cost.skydiveUsd, cost.totalUsd, cost.totalCny, cost.estimated], [12, 110, 122, 854, false]);
   const est = calculateTaskCost({ skydiveTokens: 1_000_000 }, { model: "deepseek-chat", env });
   assert.deepEqual([est.estimated, est.breakdown.skydive.inputTokens, est.breakdown.skydive.outputTokens, est.skydiveUsd], [true, 900_000, 100_000, 19]);
+  const appSum = summarizeSuiteCost([{ taskId: "OL-1", suiteId: "appsim", cost }], 1, env);
+  assert.deepEqual([appSum.extrapolation.curated.tasks, appSum.extrapolation.full.tasks, appSum.extrapolation.curated34.tasks, appSum.extrapolation.full106.tasks, appSum.extrapolation.curated18.tasks, appSum.extrapolation.full100.tasks], [34, 106, 34, 106, 18, 100]);
+  const customSum = summarizeSuiteCost([{ taskId: "X-1", cost }], 1, { curatedCount: 12, fullCount: 60, env });
+  assert.deepEqual([customSum.extrapolation.curated.tasks, customSum.extrapolation.full.tasks, customSum.extrapolation.curated12.tasks, customSum.extrapolation.full60.tasks], [12, 60, 12, 60]);
+  assert.equal(customSum.extrapolation.curated.totalUsd, 1464);
+  assert.equal(customSum.extrapolation.full.totalUsd, 7320);
 });
 
 test("collectTelemetry parses session, artifacts, MP4 ftyp, multi-run, fallbacks, and latency classification", async (t) => {
@@ -624,4 +641,53 @@ test("collectTelemetry extracts deduplicated appTransitions and distinctAppsVisi
   });
   assert.deepEqual(tel.appTransitions, ["dev.omnilife.app", "com.example.fakewechat", "dev.omnilife.app", "com.android.settings"]);
   assert.equal(tel.distinctAppsVisited, 3);
+  assert.equal(tel.hostToolViolations, 0);
+  assert.deepEqual(tel.hostToolViolationNames, []);
+});
+
+test("collectTelemetry counts hostToolViolations for forbidden host tools only", async () => {
+  const tel = await collectTelemetry({
+    sessionJson: {
+      session: {
+        sessionId: "sess-viol",
+        messages: [{
+          role: "assistantTurn",
+          toolCalls: [
+            { id: "v1", toolName: "bash", status: "done" },
+            { id: "v2", toolName: "write", status: "done" },
+            { id: "v3", toolName: "Edit", status: "done" },
+            { id: "v4", toolName: "powershell", status: "done" },
+            { id: "v5", toolName: "sh", status: "done" },
+            { id: "v6", toolName: "bash", status: "done" },
+            { id: "ok1", toolName: "read", status: "done" },
+            { id: "ok2", toolName: "run_skydive_case", status: "done" },
+            { id: "ok3", toolName: "osp_chrome_cdp_write_note", status: "done" },
+          ],
+        }],
+      },
+    },
+  });
+  assert.equal(tel.hostToolViolations, 6);
+  assert.deepEqual(tel.hostToolViolationNames, ["bash", "write", "edit", "powershell", "sh"]);
+});
+
+test("evals/run.mjs exposes appTransitions and distinctAppsVisited cleanly with safe defaults", () => {
+  assert.deepEqual(extractTaskAppTransitions({ taskId: "empty" }), { appTransitions: [], distinctAppsVisited: 0 });
+  assert.deepEqual(
+    buildPerTaskSummary(
+      { taskId: "t-ma", passed: true, outcome: "pass" },
+      { execResult: { stdoutJson: { summary: { app_transitions: ["a.b.c", "a.b.c", "x.y.z", "a.b.c"] } } } },
+    ),
+    {
+      taskId: "t-ma",
+      passed: true,
+      outcome: "pass",
+      appTransitions: ["a.b.c", "x.y.z", "a.b.c"],
+      distinctAppsVisited: 2,
+    },
+  );
+  assert.deepEqual(
+    extractTaskAppTransitions({ telemetry: { appTransitions: ["com.one.app", "com.two.app"] } }),
+    { appTransitions: ["com.one.app", "com.two.app"], distinctAppsVisited: 2 },
+  );
 });

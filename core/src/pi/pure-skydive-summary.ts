@@ -17,7 +17,7 @@ const FAILED_STAGE_TOKENS = new Set([
   "interrupted",
 ]);
 export const SKYDIVE_SUMMARY_NOTE =
-  "Verdicts, observed evidence, frames, and ledger are above and in the RunCard; use read (not bash) on extra frames or summary.json.";
+  "All stage verdicts, observations, and ledger entries are completely inlined above; do not call read on summary.json. Use read only on specific frames/*.jpg if visual confirmation is needed.";
 
 export interface SkydiveSummaryOptions {
   readonly maxBytes?: number;
@@ -321,7 +321,7 @@ export function formatSkydiveResultSummary(
     if (omissions.size === 0 && shortened.size === 0) return SKYDIVE_SUMMARY_NOTE;
     const details = [...omissions, ...shortened];
     const pointer = summaryJsonPath
-      ? `full observations remain in ${summaryJsonPath} (read directly, not bash).`
+      ? `use read (not bash) on ${summaryJsonPath} for full observations.`
       : "full details remain in the RunCard.";
     return `Budget-trimmed summary (${details.join(", ")}); ${pointer}`;
   };
@@ -456,6 +456,7 @@ export function formatSkydiveResultSummary(
         outcome: stage?.outcome,
         name: cap(stage?.name, 60, "stage.name"),
         ...(typeof stage?.verificationState === "string" ? { verificationState: stage.verificationState } : {}),
+        ...(typeof stage?.verdict === "string" ? { verdict: stage.verdict } : {}),
         ...(typeof stage?.evidenceFrame === "string" ? { evidenceFrame: stage.evidenceFrame } : {}),
         ...(typeof stage?.observed === "string" ? { observed: cap(stage.observed, 240, "stage.observed") } : {}),
         ...(typeof stage?.execObservation === "string" ? { execObservation: cap(stage.execObservation, 240, "stage.execObservation") } : {}),
@@ -703,7 +704,7 @@ export function formatSkydiveResultSummary(
   if (compactStageList.length) {
     for (const st of compactStageList) {
       const compactStage: Record<string, unknown> = {};
-      for (const key of ["stageIndex", "status", "verificationState", "outcome", "superseded", "evidenceFrame"]) {
+      for (const key of ["stageIndex", "status", "verificationState", "outcome", "verdict", "superseded", "evidenceFrame"]) {
         if (st[key] !== undefined) compactStage[key] = st[key];
       }
       if (typeof st.name === "string" && st.name) compactStage.name = capText(st.name, 80);

@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { OspPluginError, parseDeviceId, parsePluginId, type GenerationId, type ToolkitSpec } from "@anyscreendive/protocol";
 import { dispatchDeviceTool } from "../src/pi/device-host-tools.ts";
-import { createBridgedOspPluginTools, createHostTools, type HostToolsContext } from "../src/pi/host-tools.ts";
+import { createBridgedOspPluginTools, createHostTools, RunSkydiveCaseParamsSchema, type HostToolsContext } from "../src/pi/host-tools.ts";
+import { loadPiRuntime } from "../src/pi/pi-chunk.ts";
+import { buildSystemPrompt } from "../src/pi/prompt.ts";
 import { createAskUserRuntimeState } from "../src/pi/pure-ask-user.ts";
 import { formatBridgedToolResultContent, formatSkydiveResultSummary, MAX_SKYDIVE_SUMMARY_BYTES, serializedTextBlockBytes, SKYDIVE_SUMMARY_NOTE } from "../src/pi/pure-output-trim.ts";
 import { didToolWriteAction, isOutcomeUnknownError, resolveToolWriteAction } from "../src/pi/pure-write-action.ts";
+import { createInitializedPiSession } from "../src/pi/session-runtime-builder.ts";
 import { ToolDispatcher } from "../src/plugins/tool-dispatcher.ts";
 import { PluginTimeoutError, type DeviceDriverPort } from "../src/plugins/types.ts";
 import { shouldEnterPiSummaryWrapUp } from "../src/skydive/budget.ts";
@@ -423,4 +426,186 @@ test("shouldEnterPiSummaryWrapUp enforces [15, 22]s reserve and device_screensho
   });
   const reply = await createHostTools(shotCtx).find((t) => t.name === "device_screenshot")!.execute("c-shot", {});
   assert.deepEqual([seenBytes, reply.details.mediaUrl, reply.content[1]?.type], [[16], "/chat-media/sess-evidence/abc123.jpg", "image"]);
+});
+
+test("SKYDIVE_SUMMARY_NOTE omits summary.json hint when untrimmed, includes it when trimmed, and keeps verdict", () => {
+  const untrimmed = formatSkydiveResultSummary({
+    ok: true, runId: "run-ok", status: "passed", outcome: "pass", stagesPassed: 1, totalStages: 1,
+    runDirectoryPath: "/tmp/runs/run-ok", summaryJsonPath: "/tmp/runs/run-ok/summary.json",
+    stages: [{ stageIndex: 1, name: "Check", status: "pass", verdict: "pass", verificationState: "audited_pass", outcome: "pass", observed: "Visible", execObservation: "Clicked", evidenceFrame: "/tmp/runs/run-ok/frames/s1.jpg" }],
+  });
+  const untrimmedLines = untrimmed.split("\n");
+  assert.equal(untrimmedLines[2], SKYDIVE_SUMMARY_NOTE);
+  assert.match(untrimmedLines[2]!, /do not call read on summary\.json/i);
+  assert.equal(JSON.parse(untrimmedLines[1]!).observationsTrimmed, undefined);
+
+  const trimmed = formatSkydiveResultSummary({
+    ok: false, runId: "run-big", status: "failed", outcome: "fail", stagesPassed: 0, totalStages: 2,
+    runDirectoryPath: "/tmp/runs/run-big", summaryJsonPath: "/tmp/runs/run-big/summary.json",
+    stages: [1, 2].map((i) => ({
+      stageIndex: i, name: `Stage ${i}`, status: "fail", verdict: "fail", verificationState: "audited_fail",
+      outcome: "fail", evidence: "E".repeat(1400), observed: `Obs ${i} ${"x".repeat(400)}`, execObservation: `Exec ${i}`,
+      evidenceFrame: `/tmp/runs/run-big/frames/s${i}.jpg`,
+    })),
+  }, { maxBytes: 1800 });
+  const trimmedLines = trimmed.split("\n");
+  assert.match(trimmedLines[2]!, /use read \(not bash\) on \/tmp\/runs\/run-big\/summary\.json/i);
+  const trimmedBody = JSON.parse(trimmedLines[1]!) as { observationsTrimmed?: boolean; stages?: Array<Record<string, unknown>> };
+  assert.equal(trimmedBody.observationsTrimmed, true);
+  assert.equal(trimmedBody.stages?.[0]?.verdict, "fail");
+  assert.equal(trimmedBody.stages?.[0]?.verificationState, "audited_fail");
+  assert.equal(trimmedBody.stages?.[0]?.evidenceFrame, "/tmp/runs/run-big/frames/s1.jpg");
+});
+
+test("real createAgentSession enforces hostToolsMode=artifacts-only and hostToolsMode=none sandbox", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "asd-sandbox-"));
+  const dataRoot = path.join(root, "data");
+  const sessionDir = path.join(dataRoot, "pi-sessions");
+  const mediaRoot = path.join(dataRoot, "chat-media");
+  const runsDir = path.join(dataRoot, "skydive-runs");
+  const allowedSkillDir = path.join(root, "plugins", "chrome-cdp", "skills");
+  const allowedSkillFile = path.join(allowedSkillDir, "allowed-web", "SKILL.md");
+  const siblingSkillFile = path.join(root, "plugins", "chrome-cdp", "SKILL.md");
+  const pluginSrcFile = path.join(root, "plugins", "chrome-cdp", "src", "index.ts");
+  const runDir = path.join(runsDir, "run-own");
+  const retryDir = path.join(runDir, "retries", "r1");
+  const otherRunDir = path.join(runsDir, "run-other");
+  const secretFile = path.join(root, "secret.txt");
+  const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+  await Promise.all([
+    mkdir(path.dirname(allowedSkillFile), { recursive: true }),
+    mkdir(path.dirname(pluginSrcFile), { recursive: true }),
+    mkdir(path.join(retryDir, "frames"), { recursive: true }),
+    mkdir(path.join(runDir, "frames"), { recursive: true }),
+    mkdir(otherRunDir, { recursive: true }),
+    mkdir(sessionDir, { recursive: true }),
+    mkdir(mediaRoot, { recursive: true }),
+  ]);
+  await Promise.all([
+    writeFile(allowedSkillFile, "---\nname: allowed-web\ndescription: Allowed test skill\n---\n# Allowed\n"),
+    writeFile(siblingSkillFile, "---\nname: sibling\ndescription: Sibling skill\n---\n# Forbidden\n"),
+    writeFile(pluginSrcFile, "export const secret = true;\n"),
+    writeFile(path.join(runDir, "summary.json"), JSON.stringify({ runId: "run-own", outcome: "pass" })),
+    writeFile(path.join(retryDir, "summary.json"), JSON.stringify({ runId: "r1", outcome: "pass" })),
+    writeFile(path.join(runDir, "frames", "s1.png"), pngBytes),
+    writeFile(path.join(otherRunDir, "summary.json"), JSON.stringify({ runId: "run-other" })),
+    writeFile(secretFile, "TOP_SECRET"),
+  ]);
+  await symlink(secretFile, path.join(runDir, "evil.txt"));
+
+  const runtime = await loadPiRuntime();
+  const buildForMode = async (mode: "artifacts-only" | "none", sessionId: string) => {
+    const stack = new AsyncDisposableStack();
+    const allowedArtifactDirs = new Set<string>([path.join(mediaRoot, sessionId)]);
+    const card = createInitialRunCard({ runId: "run-own", title: "Own", runDirectoryPath: runDir });
+    const built = await createInitializedPiSession({
+      opts: {
+        sessionId,
+        pluginId: parsePluginId("chrome-cdp"),
+        deviceId: parseDeviceId("dev-1"),
+        platform: "web",
+        port: { listDevices: async () => [], listTools: async () => [] } as unknown as DeviceDriverPort,
+        cwd: dataRoot,
+        sessionDir,
+        mediaRoot,
+        toolDispatcher: new ToolDispatcher(),
+        llmConfig: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", model: "fixture", apiKey: "k", statefulKvCache: false },
+        hostToolsMode: mode,
+        hostEnv: {},
+        getPluginSkills: async (pluginId) => ({ pluginId, skillsDir: allowedSkillDir }),
+        runSkydive: async () => makeRunResult(card, { ok: true, status: "passed", outcome: "pass" }),
+        getDefaultSkydiveConfig: () => ({ runsDir, ospBaseUrl: "http://127.0.0.1:9", ospToken: "t", llm: { baseUrl: "http://127.0.0.1:9/v1", model: "fixture" }, repoRoot: root, baseEnv: {} }),
+      },
+      runtime,
+      stack,
+      llmCfg: { provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", model: "fixture", apiKey: "k", statefulKvCache: false },
+      activeThinkingLevel: "off",
+      activeLocale: "en",
+      initialBinding: { pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("dev-1"), platform: "web", port: { listDevices: async () => [], listTools: async () => [] } as unknown as DeviceDriverPort },
+      jsonlPath: null,
+      askUserState: createAskUserRuntimeState("non_interactive"),
+      getCurrentBinding: () => ({ pluginId: parsePluginId("chrome-cdp"), deviceId: parseDeviceId("dev-1"), platform: "web", port: { listDevices: async () => [], listTools: async () => [] } as unknown as DeviceDriverPort }),
+      getActiveTurnFixtures: () => null,
+      getLastUserPrompt: () => "test",
+      getActiveDeadlineMs: () => null,
+      getActiveTaskTimeoutSec: () => null,
+      getLastPriorRunId: () => undefined,
+      hasActiveRunCard: () => false,
+      rebindDevice: async () => {},
+      promptAskUser: async () => ({ ok: false }),
+      emitNeedsInput: () => {},
+      emitSurface: () => {},
+      onRunCard: (_id, c) => { allowedArtifactDirs.add(path.resolve(c.runDirectoryPath)); },
+      onWriteActionLatched: () => {},
+      onToolResultGuard: () => undefined,
+      onSessionEvent: () => {},
+      getStatefulKvCache: () => false,
+      getAllowedArtifactDirs: () => allowedArtifactDirs,
+      onArtifactDir: (d) => { if (d) allowedArtifactDirs.add(path.resolve(d)); },
+    });
+    return { stack, built, allowedArtifactDirs };
+  };
+
+  try {
+    const ao = await buildForMode("artifacts-only", "sess-ao");
+    const none = await buildForMode("none", "sess-none");
+    try {
+      const activeNames = (sess: unknown) => {
+        const s = sess as { getActiveToolNames?: () => string[]; agent?: { state?: { tools?: Array<{ name: string }> } } };
+        return s.getActiveToolNames ? s.getActiveToolNames() : (s.agent?.state?.tools ?? []).map((t) => t.name);
+      };
+      const aoNames = activeNames(ao.built.session);
+      const noneNames = activeNames(none.built.session);
+      for (const forbidden of ["bash", "edit", "write"]) {
+        assert.equal(aoNames.includes(forbidden), false, `artifacts-only leaked ${forbidden}`);
+        assert.equal(noneNames.includes(forbidden), false, `none leaked ${forbidden}`);
+      }
+      assert.equal(aoNames.includes("read"), true);
+      assert.equal(aoNames.includes("run_skydive_case"), true);
+      assert.equal(noneNames.includes("read"), false);
+      assert.equal(noneNames.includes("run_skydive_case"), true);
+
+      const tools = (ao.built.session as unknown as { agent: { state: { tools: Array<{ name: string; execute: (id: string, params: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text?: string; mimeType?: string }> }> }> } } }).agent.state.tools;
+      const runTool = tools.find((t) => t.name === "run_skydive_case")!;
+      const readTool = tools.find((t) => t.name === "read")!;
+
+      // Before run_skydive_case registers runDir, reading run-own is denied; after it runs, allowed.
+      await assert.rejects(() => readTool.execute("r0", { path: path.join(runDir, "summary.json") }), /EACCES/);
+      await runTool.execute("run1", { prompt: "Check own run" });
+
+      const skillOut = await readTool.execute("r1", { path: allowedSkillFile });
+      assert.match(skillOut.content[0]?.text ?? "", /allowed-web/);
+      const sumOut = await readTool.execute("r2", { path: path.join(runDir, "summary.json") });
+      assert.match(sumOut.content[0]?.text ?? "", /run-own/);
+      const retryOut = await readTool.execute("r3", { path: path.join(retryDir, "summary.json") });
+      assert.match(retryOut.content[0]?.text ?? "", /"r1"/);
+      const imgOut = await readTool.execute("r4", { path: path.join(runDir, "frames", "s1.png") });
+      assert.equal(imgOut.content[1]?.type, "image", `unexpected read image output: ${JSON.stringify(imgOut.content)}`);
+      assert.equal(imgOut.content[1]?.mimeType, "image/png");
+
+      for (const denied of [
+        pluginSrcFile,
+        siblingSkillFile,
+        path.join(otherRunDir, "summary.json"),
+        path.join(runDir, "..", "run-other", "summary.json"),
+        path.join(runDir, "evil.txt"),
+      ]) {
+        await assert.rejects(() => readTool.execute("deny", { path: denied }), /EACCES/, `expected EACCES for ${denied}`);
+      }
+
+      assert.match(buildSystemPrompt({ hostToolsMode: "artifacts-only" }), /hostToolsMode=artifacts-only/);
+      assert.match(buildSystemPrompt({ hostToolsMode: "none" }), /hostToolsMode=none/);
+
+      const normEmpty = RunSkydiveCaseParamsSchema.parse({ goal: "check", appendToRunId: "", retryOfRunId: "   " });
+      assert.equal(normEmpty.appendToRunId, undefined);
+      assert.equal(normEmpty.retryOfRunId, undefined);
+      assert.equal(RunSkydiveCaseParamsSchema.parse({ goal: "check", appendToRunId: " run-1 " }).appendToRunId, "run-1");
+      assert.throws(() => RunSkydiveCaseParamsSchema.parse({ goal: "check", appendToRunId: "../bad" }));
+    } finally {
+      await ao.stack.disposeAsync();
+      await none.stack.disposeAsync();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

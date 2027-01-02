@@ -1,12 +1,16 @@
-import { Activity, Camera, Check, ChevronRight, Clock, Copy, FileText, LayoutGrid, Smartphone, Terminal, User, X, Zap } from "lucide-react";
+import { Activity, Camera, Check, ChevronRight, Clock, Copy, FileText, Info, LayoutGrid, Smartphone, Terminal, User, X, Zap } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import { describeMergedSubRun, isExploratoryTool } from "../lib/processSummary";
 import {
+  describeProbeFallback,
+  extractCrispToolSummary,
   extractToolImageUrl,
   formatHumanOspTool,
   isAskUserConfirmationPause,
+  isNoisyRawToolOutput,
   stripHostFilesystemPaths,
+  stripToolErrorMetadataPrefix,
 } from "../lib/toolSummaryFormatters";
 import { cx } from "../lib/ui";
 import { useHostTransport } from "../transport";
@@ -68,6 +72,7 @@ const CONTROL_ACTION_LABELS: Record<string, [string, string]> = {
   open_url: ["Open link", "打开链接"], new_tab: ["New tab", "新建标签页"], switch_tab: ["Switch tab", "切换标签页"], close_tab: ["Close tab", "关闭标签页"],
   reload: ["Reload page", "刷新页面"], go_back: ["Go back", "返回上一页"], launch_app: ["Launch app", "启动应用"], relaunch_app: ["Relaunch app", "重启应用"],
   reconnect: ["Reconnect device", "重连设备"], clear_cookies: ["Clear cookies", "清理 Cookie"], sync_cookies: ["Sync cookies", "同步 Cookie"],
+  open_app: ["Open app", "打开应用"], stop_app: ["Close app", "关闭应用"],
   press_home: ["Go to home screen", "返回桌面"], dismiss_alert: ["Dismiss alert", "关闭系统弹窗"], dismiss_system_alert: ["Dismiss alert", "关闭系统弹窗"],
 };
 
@@ -199,7 +204,8 @@ export const ToolCallCard = memo(function ToolCallCard({
   const isAskUser = (item.toolName || "").trim().toLowerCase() === "ask_user";
   const isAskPause = isAskUserConfirmationPause(item);
   const isAskConfirmed = isAskUser && !isAskPause;
-  const isUnmergedErr = item.status === "error" && !isMerged && !isAskUser;
+  const probeFallback = useMemo(() => describeProbeFallback(item), [item]);
+  const isUnmergedErr = item.status === "error" && !isMerged && !isAskUser && !probeFallback;
   const shouldAutoExpand = isUnmergedErr && !isExploratoryTool(item.toolName);
   const [expanded, setExpanded] = useState(shouldAutoExpand);
   const [copiedTarget, setCopiedTarget] = useState<"args" | "output" | null>(null);
@@ -283,17 +289,23 @@ export const ToolCallCard = memo(function ToolCallCard({
         : toolLabel(item.toolName, deviceKind);
   const elapsed = formatDurationMs(item.elapsedMs);
   const rawLocalizedArgs = localizeToolArgsSummary(item.toolName, item.argsSummary, deviceKind, item.argsJson);
-  const args = humanOsp
-    ? humanOsp.summary
-    : stripHostFilesystemPaths(rawLocalizedArgs);
+  const args = probeFallback
+    ? probeFallback.label
+    : humanOsp
+      ? humanOsp.summary
+      : stripToolErrorMetadataPrefix(stripHostFilesystemPaths(rawLocalizedArgs));
   const mediaUrl = resolvedMedia;
+  const tuckRawOutput = Boolean(output && (probeFallback || isNoisyRawToolOutput(output)));
+  const crispSummary = probeFallback ? probeFallback.label : (tuckRawOutput ? extractCrispToolSummary(output) : null);
   const cardStateClass = isMerged
     ? "merged"
-    : isAskPause
-      ? "awaiting"
-      : isAskConfirmed
-        ? "confirmed"
-        : item.status;
+    : probeFallback
+      ? "probe-fallback"
+      : isAskPause
+        ? "awaiting"
+        : isAskConfirmed
+          ? "confirmed"
+          : item.status;
   const liveTail = item.status === "running" && !isAskPause
     ? extractLiveTailLines(item.liveTailLines, item.progressText, item.outputPreview, 3)
     : [];
@@ -317,6 +329,10 @@ export const ToolCallCard = memo(function ToolCallCard({
         ) : item.status === "running" ? (
           <span className="w-[14px] h-[14px] inline-flex items-center justify-center shrink-0" aria-label={pick("Running", "执行中")}>
             <span className="mini-spinner mini-spinner-sm" aria-hidden="true" />
+          </span>
+        ) : probeFallback ? (
+          <span className="w-[14px] h-[14px] rounded-full inline-flex items-center justify-center shrink-0 bg-chat-pill text-chat-secondary" aria-label={probeFallback.label}>
+            <Info size={10} strokeWidth={2.1} />
           </span>
         ) : isMerged || item.status === "done" ? (
           <span className={cx("w-[14px] h-[14px] rounded-full inline-flex items-center justify-center shrink-0", isMerged ? "bg-chat-accent-soft text-chat-accent-text" : "bg-(--green-pill) text-chat-green")} aria-label={isMerged ? pick("Merged into report", "已并入主报告") : pick("Done", "已完成")}>
@@ -390,31 +406,68 @@ export const ToolCallCard = memo(function ToolCallCard({
             </div>
           )}
           {output ? (
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[10.5px] font-semibold text-chat-tertiary shrink-0">{pick("Output", "输出")}</span>
-                <button
-                  type="button"
-                  className={cx("tool-call-copy-btn inline-flex items-center gap-1", copiedTarget === "output" && "is-copied text-chat-green")}
-                  onClick={() => copy("output", output.length <= MAX_OUTPUT_FORMAT_CHARS ? formattedOutput : output)}
-                >
-                  {copiedTarget === "output" ? <Check size={11} strokeWidth={2.2} className="text-chat-green" aria-hidden="true" /> : <Copy size={11} strokeWidth={1.7} aria-hidden="true" />}
-                  <span>{copiedTarget === "output" ? pick("Copied", "已复制") : pick("Copy", "复制")}</span>
-                </button>
+            tuckRawOutput ? (
+              <div className="flex flex-col gap-1">
+                {crispSummary && (
+                  <div className="text-[11.5px] leading-[1.45] text-chat-secondary break-words">{crispSummary}</div>
+                )}
+                <details className="flex flex-col gap-1">
+                  <summary className="cursor-pointer select-none inline-flex items-center gap-1.5 text-[10.5px] font-semibold text-chat-tertiary py-0.5">
+                    <span>{pick("Raw output", "原始输出")}</span>
+                  </summary>
+                  <div className="flex flex-col gap-1 pt-1">
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        className={cx("tool-call-copy-btn inline-flex items-center gap-1", copiedTarget === "output" && "is-copied text-chat-green")}
+                        onClick={() => copy("output", output.length <= MAX_OUTPUT_FORMAT_CHARS ? formattedOutput : output)}
+                      >
+                        {copiedTarget === "output" ? <Check size={11} strokeWidth={2.2} className="text-chat-green" aria-hidden="true" /> : <Copy size={11} strokeWidth={1.7} aria-hidden="true" />}
+                        <span>{copiedTarget === "output" ? pick("Copied", "已复制") : pick("Copy", "复制")}</span>
+                      </button>
+                    </div>
+                    <div className="tool-call-output-wrap rounded-[7px] border border-chat-border bg-chat-card overflow-hidden">
+                      <pre
+                        ref={outputRef}
+                        onScroll={updateOutputFade}
+                        className={cx(
+                          "tool-call-output m-0 px-[9px] pt-[7px] pb-3.5 text-chat-text font-chat-mono text-[11px] leading-[1.48] max-h-[260px] whitespace-pre-wrap break-words overflow-y-auto select-text",
+                          outputFadeBottom && "has-fade-bottom",
+                        )}
+                      >
+                        {formattedOutput}
+                      </pre>
+                    </div>
+                  </div>
+                </details>
               </div>
-              <div className="tool-call-output-wrap rounded-[7px] border border-chat-border bg-chat-card overflow-hidden">
-                <pre
-                  ref={outputRef}
-                  onScroll={updateOutputFade}
-                  className={cx(
-                    "tool-call-output m-0 px-[9px] pt-[7px] pb-3.5 text-chat-text font-chat-mono text-[11px] leading-[1.48] max-h-[260px] whitespace-pre-wrap break-words overflow-y-auto select-text",
-                    outputFadeBottom && "has-fade-bottom",
-                  )}
-                >
-                  {formattedOutput}
-                </pre>
+            ) : (
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-semibold text-chat-tertiary shrink-0">{pick("Output", "输出")}</span>
+                  <button
+                    type="button"
+                    className={cx("tool-call-copy-btn inline-flex items-center gap-1", copiedTarget === "output" && "is-copied text-chat-green")}
+                    onClick={() => copy("output", output.length <= MAX_OUTPUT_FORMAT_CHARS ? formattedOutput : output)}
+                  >
+                    {copiedTarget === "output" ? <Check size={11} strokeWidth={2.2} className="text-chat-green" aria-hidden="true" /> : <Copy size={11} strokeWidth={1.7} aria-hidden="true" />}
+                    <span>{copiedTarget === "output" ? pick("Copied", "已复制") : pick("Copy", "复制")}</span>
+                  </button>
+                </div>
+                <div className="tool-call-output-wrap rounded-[7px] border border-chat-border bg-chat-card overflow-hidden">
+                  <pre
+                    ref={outputRef}
+                    onScroll={updateOutputFade}
+                    className={cx(
+                      "tool-call-output m-0 px-[9px] pt-[7px] pb-3.5 text-chat-text font-chat-mono text-[11px] leading-[1.48] max-h-[260px] whitespace-pre-wrap break-words overflow-y-auto select-text",
+                      outputFadeBottom && "has-fade-bottom",
+                    )}
+                  >
+                    {formattedOutput}
+                  </pre>
+                </div>
               </div>
-            </div>
+            )
           ) : !args && !formattedArgs && !bashCommand && !mediaUrl ? <div className="text-[11.5px] text-chat-tertiary">{pick("No output", "暂无输出")}</div> : null}
         </div>
       )}

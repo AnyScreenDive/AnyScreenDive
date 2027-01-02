@@ -2,6 +2,7 @@ import { Check, ChevronDown, Info, X } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { chatPick, useChatLang } from "../lib/chatI18n";
 import { formatDurationMs } from "../lib/timeFormat";
+import { stripOspToolPrefix } from "../lib/toolSummaryFormatters";
 import { cx } from "../lib/ui";
 import type { SwiftSetupStep } from "../types";
 
@@ -38,6 +39,13 @@ const FIXED_SETUP: Record<string, () => string> = {
   launch_app: () => chatPick("App launched", "已启动应用"),
   relaunch: () => chatPick("App relaunched", "已重启应用"),
   relaunch_app: () => chatPick("App relaunched", "已重启应用"),
+  get_foreground_app: () => chatPick("Check foreground app", "检查前台应用"),
+  get_clipboard: () => chatPick("Read clipboard", "读取剪贴板"),
+  set_clipboard: () => chatPick("Write clipboard", "写入剪贴板"),
+  open_app: () => chatPick("Open app", "打开应用"),
+  stop_app: () => chatPick("Close app", "关闭应用"),
+  list_installed_apps: () => chatPick("List installed apps", "查询已装应用"),
+  adb_shell_info: () => chatPick("Read device info", "读取设备信息"),
 };
 const RUNNING_SETUP: Record<string, () => string> = {
   switch_env: () => chatPick("Switching env", "切换环境"),
@@ -70,13 +78,20 @@ const RUNNING_SETUP: Record<string, () => string> = {
   launch_app: () => chatPick("Launching app", "启动应用"),
   relaunch: () => chatPick("Relaunching app", "重启应用"),
   relaunch_app: () => chatPick("Relaunching app", "重启应用"),
+  get_foreground_app: () => chatPick("Checking foreground app", "检查前台应用"),
+  get_clipboard: () => chatPick("Reading clipboard", "读取剪贴板"),
+  set_clipboard: () => chatPick("Writing clipboard", "写入剪贴板"),
+  open_app: () => chatPick("Opening app", "打开应用"),
+  stop_app: () => chatPick("Closing app", "关闭应用"),
+  list_installed_apps: () => chatPick("Listing installed apps", "查询已装应用"),
+  adb_shell_info: () => chatPick("Reading device info", "读取设备信息"),
 };
 const isIosAlertTool = (t: string) => t === "ios_alert" || t.includes("ios_system_alert") || t === "dismiss_ios_alert";
 
 function resolveStepLabel(step: SwiftSetupStep): string {
   const raw = (step.label ?? "").trim();
-  const tool = (step.tool ?? "").trim().toLowerCase();
-  const rawKey = raw.replace(/^执行\s+/, "").trim().toLowerCase();
+  const tool = stripOspToolPrefix((step.tool ?? "").trim().toLowerCase());
+  const rawKey = stripOspToolPrefix(raw.replace(/^执行\s+/, "").trim().toLowerCase());
   const key = FIXED_SETUP[rawKey] ? rawKey : !raw || rawKey === tool ? tool : null;
   if (key && FIXED_SETUP[key]) {
     return (step.status === "running" || step.status === "failed" ? RUNNING_SETUP[key] : FIXED_SETUP[key])?.() ?? FIXED_SETUP[key]!();
@@ -86,7 +101,7 @@ function resolveStepLabel(step: SwiftSetupStep): string {
 
 function compactStepToken(step: SwiftSetupStep): string | null {
   const label = resolveStepLabel(step);
-  const tool = (step.tool ?? "").trim().toLowerCase();
+  const tool = stripOspToolPrefix((step.tool ?? "").trim().toLowerCase());
   if (step.status === "failed") {
     if (!label) return chatPick("Setup step failed", "前置步骤失败");
     return /(?:失败|failed)$/i.test(label) ? label : chatPick(`${label} failed`, `${label}失败`);

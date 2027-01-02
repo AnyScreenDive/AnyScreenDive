@@ -58,6 +58,10 @@ export {
 };
 
 const RunId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+const OptionalRunId = z.preprocess(
+  (v) => (typeof v === "string" ? (v.trim() || undefined) : v),
+  RunId.optional(),
+);
 const HeaderLine = z.string().regex(/^[^:\r\n]+:[^\r\n]*$/);
 
 export const RunSkydiveCaseParamsSchema = z
@@ -86,10 +90,10 @@ export const RunSkydiveCaseParamsSchema = z
     httpMockFiles: z.array(z.string().min(1)).optional().describe("Optional HTTP mock rule files to apply."),
     prependContext: z.string().optional(),
     allowWriteRetry: z.boolean().optional().describe("Allow retrying a run whose previous attempt recorded write actions."),
-    retryOfRunId: RunId.optional().describe("Prior run ID to retry (keep original assertions; do not expand them)."),
+    retryOfRunId: OptionalRunId.describe("Prior run ID to retry (keep original assertions; do not expand them)."),
     retryStageIndices: z.array(z.number().int().positive()).optional(),
     retryReason: z.string().optional(),
-    appendToRunId: RunId.optional().describe("Continue an existing run in the same turn across an external tool call."),
+    appendToRunId: OptionalRunId.describe("Continue an existing run in the same turn across an external tool call."),
     segmentLabel: z.string().optional(),
     completedSetupTools: z.array(z.string().trim().min(1)).optional().describe("Setup tool names already completed or intentionally skipped."),
     targetPackage: z.string().trim().optional().describe("Optional target package identifier (empty string for whole-device sessions)."),

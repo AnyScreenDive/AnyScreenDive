@@ -1,5 +1,6 @@
 import { chatPick } from "./chatI18n.ts";
 import { formatDurationMs } from "./timeFormat.ts";
+import { stripOspToolPrefix } from "./toolSummaryFormatters.ts";
 
 export const TIER_LABELS: Record<string, string> = {
   get pi() { return chatPick("Pi Review", "Pi 复核"); },
@@ -57,6 +58,13 @@ const FIXED_VERBS: Record<string, () => string> = {
   login_password: () => chatPick("Sign in", "登录账号"),
   switch_env: () => chatPick("Switch environment", "切换环境"),
   swimlane: () => chatPick("Switch environment", "切换环境"),
+  get_foreground_app: () => chatPick("Check foreground app", "检查前台应用"),
+  get_clipboard: () => chatPick("Read clipboard", "读取剪贴板"),
+  set_clipboard: () => chatPick("Write clipboard", "写入剪贴板"),
+  open_app: () => chatPick("Open app", "打开应用"),
+  stop_app: () => chatPick("Close app", "关闭应用"),
+  list_installed_apps: () => chatPick("List installed apps", "查询已装应用"),
+  adb_shell_info: () => chatPick("Read device info", "读取设备信息"),
   seq: () => chatPick("Action sequence", "执行组合操作"),
 };
 
@@ -133,16 +141,24 @@ const APP_TOOL_LABELS: Readonly<Record<string, () => string>> = {
   click: () => chatPick("Clicking element", "点击页面元素"),
   type: () => chatPick("Typing text", "输入文本"),
   scroll: () => chatPick("Scrolling page", "滚动页面"),
+  get_foreground_app: () => chatPick("Check foreground app", "检查前台应用"),
+  get_clipboard: () => chatPick("Read clipboard", "读取剪贴板"),
+  set_clipboard: () => chatPick("Write clipboard", "写入剪贴板"),
+  open_app: () => chatPick("Open app", "打开应用"),
+  stop_app: () => chatPick("Close app", "关闭应用"),
+  list_installed_apps: () => chatPick("List installed apps", "查询已装应用"),
+  adb_shell_info: () => chatPick("Read device info", "读取设备信息"),
 };
 
 function formatAppToolLabel(rawTail: string): string {
   const fnMatch = /^([a-z0-9_.-]+)(?:\s+.*)?$/i.exec(rawTail.trim());
-  const fnKey = fnMatch?.[1]?.toLowerCase() ?? "";
+  const rawFnKey = fnMatch?.[1]?.toLowerCase() ?? "";
+  const fnKey = rawFnKey ? stripOspToolPrefix(rawFnKey) : "";
   if (fnKey && APP_TOOL_LABELS[fnKey]) return APP_TOOL_LABELS[fnKey]!();
   if (fnKey.includes("locate")) return chatPick("Locating element", "定位页面元素");
   if (fnKey.includes("screenshot") || fnKey.includes("capture")) return chatPick("Capturing page", "截取页面");
   if (fnKey.includes("dom") || fnKey.includes("snapshot") || fnKey.includes("inspect")) return chatPick("Inspecting page", "检查页面结构");
-  return chatPick("Using page tool", "调用页面工具");
+  return chatPick("Using app tool", "调用应用工具");
 }
 
 const RAW_COORD_KV_RE = /\b[xy]\s*=\s*-?\d+(?:\.\d+)?/i;
@@ -203,14 +219,18 @@ export function formatHudActionSummary(
   if (appMatch) return formatAppToolLabel(appMatch[1] ?? "");
   const waitMatch = RAW_WAIT_MS_RE.exec(stripped);
   if (waitMatch) return formatWaitDuration(Number(waitMatch[1]));
+  if (/^reflect\s*[:：]/i.test(stripped)) {
+    return formatActionLabel("reflect", stripped);
+  }
   const clickMatch = RAW_CLICK_COORDS_RE.exec(stripped);
   if (clickMatch) return formatActionLabel(clickMatch[1]!, stripped);
   if (RAW_COORD_KV_RE.test(stripped)) {
     const verb = /^([a-z_]+)\b/i.exec(stripped)?.[1] ?? "tap";
     return formatActionLabel(verb, verb);
   }
-  if (/^reflect\s*[:：]/i.test(stripped)) {
-    return formatActionLabel("reflect", stripped);
+  if (/^(?:scroll|swipe)\s+(?:up|down|left|right)\b/i.test(stripped)) {
+    const verb = /^([a-z_]+)\b/i.exec(stripped)?.[1] ?? "swipe";
+    return formatActionLabel(verb, stripped);
   }
   return normalizeLiveLine(stripped);
 }
@@ -262,30 +282,30 @@ export function formatActionLabel(verb: string, summary: string): string {
   if (RAW_COORD_KV_RE.test(cleaned)) {
     return FIXED_VERBS[v] ? FIXED_VERBS[v]!() : chatPick("Interact with page", "操作页面元素");
   }
-  if (/^(?:Click|Double-click|Long-press|Hover|Type|Scroll|Swipe)\s+\S/i.test(cleaned)) {
-    return cleaned.length > 36 ? `${cleaned.slice(0, 35)}…` : cleaned;
-  }
-  const target = cleaned.toLowerCase() === v ? "" : cleaned;
-  const short = target.length > 14 ? `${target.slice(0, 13)}…` : target;
   const isUp = /up|上/i.test(cleaned);
   const isDown = /down|下/i.test(cleaned);
-  if (v === "tap" || v === "click") return short ? chatPick(`Click "${short}"`, `点击「${short}」`) : chatPick("Tap coordinates", "点击页面元素");
-  if (v === "double_click") return short ? chatPick(`Double-click "${short}"`, `双击「${short}」`) : chatPick("Double-click target", "双击目标元素");
-  if (v === "long_press") return short ? chatPick(`Long-press "${short}"`, `长按「${short}」`) : chatPick("Long-press target", "长按目标元素");
-  if (v === "scroll") {
+  if (v === "scroll" || /^scroll\s+(?:up|down|left|right)$/i.test(cleaned)) {
     return /left|左/i.test(cleaned)
       ? chatPick("Scroll left", "向左滚动表格")
       : /right|右/i.test(cleaned)
         ? chatPick("Scroll right", "向右滚动表格")
         : isUp ? chatPick("Scroll up", "向上滚动") : isDown ? chatPick("Scroll down", "向下滚动列表") : chatPick("Scroll page", "滚动页面");
   }
-  if (v === "swipe") {
+  if (v === "swipe" || /^swipe\s+(?:up|down|left|right)$/i.test(cleaned)) {
     return /left|左/i.test(cleaned)
       ? chatPick("Swipe left", "向左滑动")
       : /right|右/i.test(cleaned)
         ? chatPick("Swipe right", "向右滑动")
         : isUp ? chatPick("Swipe up", "向上滑动") : isDown ? chatPick("Swipe down", "向下滑动") : chatPick("Swipe page", "滑动页面");
   }
+  if (/^(?:Click|Double-click|Long-press|Hover|Type|Scroll|Swipe)\s+\S/i.test(cleaned)) {
+    return cleaned.length > 36 ? `${cleaned.slice(0, 35)}…` : cleaned;
+  }
+  const target = cleaned.toLowerCase() === v ? "" : cleaned;
+  const short = target.length > 14 ? `${target.slice(0, 13)}…` : target;
+  if (v === "tap" || v === "click") return short ? chatPick(`Click "${short}"`, `点击「${short}」`) : chatPick("Tap coordinates", "点击页面元素");
+  if (v === "double_click") return short ? chatPick(`Double-click "${short}"`, `双击「${short}」`) : chatPick("Double-click target", "双击目标元素");
+  if (v === "long_press") return short ? chatPick(`Long-press "${short}"`, `长按「${short}」`) : chatPick("Long-press target", "长按目标元素");
   if (v === "type") return short ? chatPick(`Type "${short}"`, `输入「${short}」`) : chatPick("Type text", "输入文本");
   if (v === "reflect") {
     const r = cleaned
@@ -294,8 +314,26 @@ export function formatActionLabel(verb: string, summary: string): string {
       .replace(/[;,，；\s]+/g, " ")
       .trim();
     if (!r || r.toLowerCase() === "reflect") return chatPick("Planning next step", "正在反思规划");
-    const n = r.toLowerCase() === "done" ? chatPick("Stage complete", "确认本阶段已完成") : r;
-    const truncated = n.length > 48 ? `${n.slice(0, 47)}…` : n;
+    const innerVerb = /^([a-z_]+)\b/i.exec(r)?.[1]?.toLowerCase() ?? "";
+    const humanized = r.toLowerCase() === "done"
+      ? chatPick("Stage complete", "确认本阶段已完成")
+      : innerVerb && innerVerb !== "reflect" && (
+          RAW_CLICK_COORDS_RE.test(r) ||
+          RAW_SCROLL_VEC_RE.test(r) ||
+          RAW_SWIPE_VEC_RE.test(r) ||
+          RAW_DRAG_COORDS_RE.test(r) ||
+          RAW_WAIT_MS_RE.test(r) ||
+          RAW_APP_TOOL_RE.test(r) ||
+          PRESS_ACTION_RE.test(r) ||
+          RAW_COORD_KV_RE.test(r) ||
+          /^(?:scroll|swipe)\s+(?:up|down|left|right)$/i.test(r)
+        )
+        ? formatActionLabel(innerVerb, r)
+        : r.replace(
+            /\b(click|tap|double_click|long_press|hover|scroll|swipe|drag)\s+-?\d+(?:\.\d+)?(?:\s+-?\d+(?:\.\d+)?)+/gi,
+            (match, mVerb: string) => formatActionLabel(mVerb, match),
+          );
+    const truncated = humanized.length > 48 ? `${humanized.slice(0, 47)}…` : humanized;
     return chatPick(`Reflect: ${truncated}`, `反思：${truncated}`);
   }
   return FIXED_VERBS[v]?.() ?? (short || v);

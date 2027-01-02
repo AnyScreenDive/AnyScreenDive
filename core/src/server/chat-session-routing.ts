@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { CORE_ERROR_CODES, toIsoTimestampUtc, type DeviceId, type PluginId } from "@anyscreendive/protocol";
+import { CORE_ERROR_CODES, toIsoTimestampUtc, type DeviceId, type HostToolsMode, type PluginId } from "@anyscreendive/protocol";
 import { resolvePiModelConfig, resolveSkydiveModelConfig } from "../config/settings.ts";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import type { SessionDeviceBinding } from "../pi/session-controller-options.ts";
@@ -133,6 +133,7 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
     deviceId: DeviceId;
     sessionId: string;
     interactionMode: "interactive" | "non_interactive";
+    hostToolsMode?: HostToolsMode;
     isNewSession?: boolean;
   }) => {
     const plugin = deps.pluginRegistry.getPlugin(opts.pluginId);
@@ -161,6 +162,7 @@ export function createChatSessionRouting(deps: ChatTaskRoutesDeps) {
       getLlmConfig: async () => resolvePiModelConfig(await deps.settingsStore.load()),
       thinkingLevel: piCfg.thinkingLevel,
       interactionMode: opts.interactionMode,
+      ...(opts.hostToolsMode ? { hostToolsMode: opts.hostToolsMode } : {}),
       hostEnv: deps.hostEnv,
       onWriteActionLatched: () => deviceOps.invalidateWriteGen(controller.pluginId, controller.deviceId),
       diagnoseDevice: async (binding, input, signal) => {

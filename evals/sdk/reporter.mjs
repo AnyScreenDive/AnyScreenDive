@@ -223,10 +223,31 @@ function buildSummary(aggregate, records, meta) {
   const overBudgetIds = Array.isArray(cost.overBudgetTaskIds) ? cost.overBudgetTaskIds : [];
   lines.push(`| Over-budget tasks | ${cost.overBudgetCount ?? 0}${overBudgetIds.length ? ` (${escapeCell(overBudgetIds.join(", "))})` : ""} |`);
   const extrapolation = asRecord(cost.extrapolation) ?? {};
-  const curated18 = asRecord(extrapolation.curated18) ?? {};
-  const full100 = asRecord(extrapolation.full100) ?? {};
-  lines.push(`| Estimated cost (18-task curated) | ${fmtMoney(curated18.totalUsd, curated18.totalCny)} |`);
-  lines.push(`| Estimated cost (100-task full) | ${fmtMoney(full100.totalUsd, full100.totalCny)} |`);
+  const fallbackPreset =
+    meta.suiteId === "appsim"
+      ? { curatedTasks: 34, fullTasks: 106 }
+      : { curatedTasks: 25, fullTasks: 100 };
+  const curatedEst =
+    asRecord(extrapolation.curated) ??
+    asRecord(extrapolation.curated25) ??
+    asRecord(extrapolation.curated34) ??
+    asRecord(extrapolation.curated18) ??
+    {};
+  const fullEst =
+    asRecord(extrapolation.full) ??
+    asRecord(extrapolation.full106) ??
+    asRecord(extrapolation.full100) ??
+    {};
+  const curatedTasks =
+    typeof curatedEst.tasks === "number" && Number.isFinite(curatedEst.tasks) && curatedEst.tasks > 0
+      ? Math.trunc(curatedEst.tasks)
+      : fallbackPreset.curatedTasks;
+  const fullTasks =
+    typeof fullEst.tasks === "number" && Number.isFinite(fullEst.tasks) && fullEst.tasks > 0
+      ? Math.trunc(fullEst.tasks)
+      : fallbackPreset.fullTasks;
+  lines.push(`| Estimated cost (Curated (${curatedTasks})) | ${fmtMoney(curatedEst.totalUsd, curatedEst.totalCny)} |`);
+  lines.push(`| Estimated cost (Full (${fullTasks})) | ${fmtMoney(fullEst.totalUsd, fullEst.totalCny)} |`);
   if (typeof cost.estimatedTaskCount === "number" && cost.estimatedTaskCount > 0) {
     lines.push(`| Tasks with estimated token split | ${cost.estimatedTaskCount} |`);
   }
