@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
 import {
   PLAYWRIGHT_MIRROR_CANDIDATES,
   parseMissingSharedLibs,
+  probeMirrorReachability,
   rankMirrorsByThroughput,
   resolveMirrorOverrideOrProbe,
   resolveSiblingNpxCommand,
@@ -83,5 +86,62 @@ describe("browser install mirror selection", () => {
         }),
       /No reachable Playwright CDN mirror found.*PLAYWRIGHT_DOWNLOAD_HOST/,
     );
+  });
+
+  it("falls back to default mirror when fallbackOnProbeFailure is enabled and probes CDN reachability across HTTP codes", async () => {
+    const fallbackSel = await resolveMirrorOverrideOrProbe({
+      label: "Playwright CDN",
+      envHint: "PLAYWRIGHT_DOWNLOAD_HOST",
+      candidates: PLAYWRIGHT_MIRROR_CANDIDATES,
+      probe: async (url) => ({ url, ok: false, status: 0, bytes: 0, elapsedMs: 100, bytesPerSec: 0 }),
+      fallbackOnProbeFailure: true,
+    });
+    assert.equal(fallbackSel.selected, "https://cdn.playwright.dev");
+    assert.equal(fallbackSel.fromEnv, false);
+    assert.equal(fallbackSel.usedFallback, true);
+    assert.deepEqual(fallbackSel.probes, []);
+
+    const server = http.createServer((req, res) => {
+      if (req.url === "/edge-400/") {
+        res.statusCode = 400;
+        res.end();
+        return;
+      }
+      if (req.url === "/head-405/") {
+        if (req.method === "HEAD") {
+          res.statusCode = 405;
+          res.end();
+          return;
+        }
+        res.statusCode = 200;
+        res.end("ok");
+        return;
+      }
+      res.statusCode = req.url === "/rate-429/" ? 429 : 502;
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const base = `http://127.0.0.1:${port}`;
+      const edge400 = await probeMirrorReachability(`${base}/edge-400`);
+      assert.equal(edge400.ok, true);
+      assert.equal(edge400.status, 400);
+      assert.ok(edge400.bytesPerSec > 0);
+
+      const head405 = await probeMirrorReachability(`${base}/head-405`);
+      assert.equal(head405.ok, true);
+      assert.equal(head405.status, 200);
+
+      const rate429 = await probeMirrorReachability(`${base}/rate-429`);
+      assert.equal(rate429.ok, false);
+      assert.equal(rate429.status, 429);
+
+      const bad502 = await probeMirrorReachability(`${base}/bad-502`);
+      assert.equal(bad502.ok, false);
+      assert.equal(bad502.status, 502);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

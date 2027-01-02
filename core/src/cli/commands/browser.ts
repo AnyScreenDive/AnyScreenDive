@@ -17,9 +17,8 @@ export const NPM_REGISTRY_CANDIDATES = [
   "https://registry.npmmirror.com",
 ] as const;
 
-export const PLAYWRIGHT_RANGE_PROBE_PATH = "/builds/cft/161.0.8219.4/linux64/chrome-linux64.zip";
-const RANGE_PROBE_BYTES = 262_144;
 const PROBE_TIMEOUT_MS = 4_500;
+const EDGE_REACHABLE_SCORE_NUMERATOR = 1_000_000;
 
 export interface MirrorProbeResult {
   readonly url: string;
@@ -34,6 +33,7 @@ export interface MirrorSelection {
   readonly selected: string;
   readonly fromEnv: boolean;
   readonly probes: readonly MirrorProbeResult[];
+  readonly usedFallback?: boolean;
 }
 
 export type MirrorProbeFn = (url: string) => Promise<MirrorProbeResult>;
@@ -54,6 +54,7 @@ export async function resolveMirrorOverrideOrProbe(params: {
   readonly envHint: string;
   readonly candidates: readonly string[];
   readonly probe: MirrorProbeFn;
+  readonly fallbackOnProbeFailure?: boolean;
 }): Promise<MirrorSelection> {
   const override = params.envValue?.trim();
   if (override) {
@@ -62,12 +63,64 @@ export async function resolveMirrorOverrideOrProbe(params: {
   const probes = await Promise.all(params.candidates.map((cand) => params.probe(cand)));
   const ranked = rankMirrorsByThroughput(probes);
   if (!ranked[0]) {
+    if (params.fallbackOnProbeFailure && params.candidates[0]) {
+      return {
+        selected: stripTrailingSlashes(params.candidates[0]),
+        fromEnv: false,
+        probes: [],
+        usedFallback: true,
+      };
+    }
     throw new CliExitError(
       EXIT_ERROR,
       `No reachable ${params.label} mirror found (${params.candidates.join(", ")}). Check network/proxy or set ${params.envHint}.`,
     );
   }
   return { selected: stripTrailingSlashes(ranked[0].url), fromEnv: false, probes: ranked };
+}
+
+/**
+ * Version- and OS-agnostic CDN edge reachability/latency probe.
+ * Avoids hardcoding a historical Chromium build path that can rotate or fail on non-Linux hosts.
+ * Object-store CDNs (e.g. Azure Front Door / Blob Storage) legitimately return 400/403/404 on `/`,
+ * which proves full TLS+HTTP edge connectivity while measuring RTT cleanly.
+ */
+export async function probeMirrorReachability(
+  baseUrl: string,
+  opts: { readonly suffix?: string; readonly timeoutMs?: number } = {},
+): Promise<MirrorProbeResult> {
+  const target = `${stripTrailingSlashes(baseUrl)}${opts.suffix ?? "/"}`;
+  const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const start = performance.now();
+  try {
+    let res = await fetch(target, {
+      method: "HEAD",
+      redirect: "follow",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 405 || res.status === 501) {
+      await res.body?.cancel().catch(() => {});
+      res = await fetch(target, {
+        method: "GET",
+        redirect: "follow",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { Range: "bytes=0-16383" },
+      });
+    }
+    await res.body?.cancel().catch(() => {});
+    const elapsedMs = Math.max(1, Math.round(performance.now() - start));
+    const reachable = res.status >= 200 && res.status < 500 && res.status !== 407 && res.status !== 429;
+    return {
+      url: baseUrl,
+      ok: reachable,
+      status: res.status,
+      bytes: 0,
+      elapsedMs,
+      bytesPerSec: reachable ? Math.round(EDGE_REACHABLE_SCORE_NUMERATOR / elapsedMs) : 0,
+    };
+  } catch {
+    return { url: baseUrl, ok: false, status: 0, bytes: 0, elapsedMs: Math.round(performance.now() - start), bytesPerSec: 0 };
+  }
 }
 
 async function probeMirrorUrl(baseUrl: string, suffix: string, rangeBytes?: number): Promise<MirrorProbeResult> {
@@ -311,11 +364,19 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
       envValue: ctx.env.PLAYWRIGHT_DOWNLOAD_HOST,
       envHint: "PLAYWRIGHT_DOWNLOAD_HOST or HTTPS_PROXY",
       candidates: PLAYWRIGHT_MIRROR_CANDIDATES,
-      probe: (url) => probeMirrorUrl(url, PLAYWRIGHT_RANGE_PROBE_PATH, RANGE_PROBE_BYTES),
+      probe: (url) => probeMirrorReachability(url),
+      fallbackOnProbeFailure: true,
     }),
   ]);
 
-  const pwCandidates = pwSel.fromEnv ? [pwSel.selected] : pwSel.probes.map((p) => stripTrailingSlashes(p.url));
+  if (pwSel.usedFallback) {
+    log("Playwright CDN probe inconclusive; falling back to default mirror order...");
+  }
+  const pwCandidates = pwSel.fromEnv
+    ? [pwSel.selected]
+    : pwSel.probes.length > 0
+      ? pwSel.probes.map((p) => stripTrailingSlashes(p.url))
+      : PLAYWRIGHT_MIRROR_CANDIDATES.map((u) => stripTrailingSlashes(u));
   const npmNote = npmSel.fromEnv ? " (env)" : "";
   log(`Selected npm registry: ${npmSel.selected}${npmNote}`);
 
@@ -327,7 +388,13 @@ export async function runBrowserCommand(args: string[], ctx: CliContext): Promis
     selectedDownloadHost = candidate;
     childEnv = buildExecEnv(ctx.env, nodeBinDir, { PLAYWRIGHT_DOWNLOAD_HOST: candidate });
     const probeMatch = pwSel.probes.find((p) => stripTrailingSlashes(p.url) === candidate);
-    const pwSpeed = probeMatch ? ` (${Math.round(probeMatch.bytesPerSec / 1024)} KB/s)` : " (env)";
+    const pwSpeed = probeMatch
+      ? probeMatch.bytes > 0
+        ? ` (${Math.round(probeMatch.bytesPerSec / 1024)} KB/s)`
+        : ` (${probeMatch.elapsedMs}ms RTT)`
+      : pwSel.fromEnv
+        ? " (env)"
+        : " (fallback)";
     log(`Selected Playwright mirror: ${candidate}${pwSpeed}`);
     installCode = await runStreamingCommand(
       npxCmd,

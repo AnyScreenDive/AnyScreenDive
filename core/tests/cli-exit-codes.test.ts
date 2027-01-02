@@ -13,6 +13,7 @@ import { readBundledCoreVersion, writeAppControl } from "../src/config/paths.ts"
 import { resolveAdbEnvCandidates } from "../src/config/runtimes.ts";
 import { EXIT_ERROR, EXIT_NEEDS_INPUT, EXIT_OK, EXIT_USAGE, runCli } from "../src/cli/index.ts";
 import { DaemonClient, isTransientTransportError } from "../src/cli/daemon-client.ts";
+import { formatPythonImportHint, probeBinary, resolveDoctorLlmStatus } from "../src/cli/commands/doctor.ts";
 
 let tmpDir = "";
 let server: http.Server;
@@ -493,4 +494,105 @@ test("CLI validates --host-tools and forwards hostToolsMode to POST /api/v1/task
   const ok = await invokeCli(["task", "run", "--plugin", "demo-plug", "--device", "dev-1", "--prompt", "hi", "--host-tools", "artifacts-only", "--json"]);
   assert.equal(ok.code, EXIT_OK);
   assert.equal((lastTaskPostBody as Record<string, unknown> | null)?.hostToolsMode, "artifacts-only");
+});
+
+test("ensureCoreRunning rejects recycled-PID startToken immediately and refuses dead loopback endpoints", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "asd-cli-stale-token-"));
+  const probe = net.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
+  const closedPort = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  try {
+    // 1. Mismatched startToken on live PID (PID reuse) must fail fast without 15.5s stall and clean stale control file.
+    await writeControl(tmp, closedPort, { startToken: "stale-recycled-pid-token" });
+    const staleClient = new DaemonClient({
+      dataDir: tmp,
+      configDir: tmp,
+      channel: "release",
+      preferredPort: 0,
+      ephemeral: true,
+      expectedCoreVersion: "0.1.0",
+      expectedCoreBuild: "0.1.0",
+    });
+    const t0 = performance.now();
+    assert.equal(await staleClient.discoverRunningCore(), null);
+    await assert.rejects(() => staleClient.ensureCoreRunning(), /Core is not running/);
+    assert.ok(performance.now() - t0 < 2_500, "recycled-PID startToken check must fail fast");
+    assert.equal(existsSync(path.join(tmp, "app-control.json")), false);
+
+    // 2. Unresponsive plain loopback HTTP endpoint (without startToken) must NOT be returned as healthy.
+    await writeControl(tmp, closedPort);
+    const deadLoopback = new DaemonClient({
+      dataDir: tmp,
+      configDir: tmp,
+      channel: "release",
+      preferredPort: 0,
+      ephemeral: false,
+      expectedCoreVersion: "0.1.0",
+      expectedCoreBuild: "0.1.0",
+    });
+    await assert.rejects(() => deadLoopback.ensureCoreRunning(), /unresponsive/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("doctor helpers capture stderr/timeout/ENOENT, PEP-668 venv hints, and standard provider env vars", async () => {
+  const missing = await probeBinary("definitely-not-a-real-binary-xyz-v14b", ["--version"]);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.notFound, true);
+  assert.equal(missing.timedOut, false);
+
+  const failed = await probeBinary(process.execPath, ["-e", 'console.error("ModuleNotFoundError: No module named skydive_ext"); process.exit(1);']);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.notFound, false);
+  assert.equal(failed.timedOut, false);
+  assert.match(failed.errorSummary ?? "", /ModuleNotFoundError: No module named skydive_ext/);
+
+  const slow = await probeBinary(process.execPath, ["-e", "setTimeout(() => {}, 2000)"], undefined, 150);
+  assert.equal(slow.ok, false);
+  assert.equal(slow.timedOut, true);
+
+  assert.match(formatPythonImportHint("linux"), /python3 -m venv skydive\/\.venv && skydive\/\.venv\/bin\/pip install/);
+  assert.match(formatPythonImportHint("win32"), /python -m venv skydive\\\.venv/);
+
+  const openaiEnv = resolveDoctorLlmStatus(null, { OPENAI_API_KEY: "sk-test-demo", OPENAI_MODEL: "gpt-4o-mini" });
+  assert.equal(openaiEnv.ok, true);
+  assert.match(openaiEnv.detail, /env: OPENAI_API_KEY.*gpt-4o-mini/);
+
+  const anthropicEnv = resolveDoctorLlmStatus(null, { ANTHROPIC_API_KEY: "sk-ant-demo" });
+  assert.equal(anthropicEnv.ok, true);
+  assert.match(anthropicEnv.detail, /anthropic.*ANTHROPIC_API_KEY/);
+
+  const ollamaEnv = resolveDoctorLlmStatus(null, { OLLAMA_HOST: "http://127.0.0.1:11434" });
+  assert.equal(ollamaEnv.ok, true);
+  assert.match(ollamaEnv.detail, /OLLAMA_HOST/);
+
+  const unconfigured = resolveDoctorLlmStatus(null, {});
+  assert.equal(unconfigured.ok, false);
+  assert.equal(unconfigured.detail, "not configured");
+
+  // Running doctor with empty PATH (no fc-list) reports fc-list unavailable instead of false "not found".
+  if (process.platform === "linux") {
+    const emptyBinDir = await mkdtemp(path.join(os.tmpdir(), "asd-doctor-nofclist-"));
+    try {
+      let stdout = "";
+      await runCli(["doctor", "--json"], {
+        dataDir: emptyBinDir,
+        configDir: emptyBinDir,
+        ephemeral: true,
+        platform: "linux",
+        env: { PATH: emptyBinDir, OPENAI_API_KEY: "sk-test-demo" },
+        stdout: (s) => { stdout += s; },
+        stderr: () => {},
+      });
+      const parsed = JSON.parse(stdout) as { checks: Array<{ id: string; ok: boolean; detail: string }> };
+      const zhFonts = parsed.checks.find((c) => c.id === "zh-fonts");
+      const llm = parsed.checks.find((c) => c.id === "llm");
+      assert.ok(zhFonts && /fc-list unavailable/i.test(zhFonts.detail), `unexpected zh-fonts detail: ${zhFonts?.detail}`);
+      assert.ok(llm && llm.ok === true && /OPENAI_API_KEY/.test(llm.detail), `unexpected llm check: ${JSON.stringify(llm)}`);
+    } finally {
+      await rm(emptyBinDir, { recursive: true, force: true });
+    }
+  }
 });
