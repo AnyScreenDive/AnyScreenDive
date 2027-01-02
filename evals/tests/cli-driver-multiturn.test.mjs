@@ -770,14 +770,15 @@ test("evals/run.mjs exposes and accepts --retry-failed", async () => {
     cwd: REPO_ROOT, maxBuffer: 1_000_000,
   });
   assert.ok(help.stdout.includes("--retry-failed"));
+  assert.ok(help.stdout.includes("--local-apk"));
   const dry = await execFileAsync(
     process.execPath,
-    [path.join(REPO_ROOT, "evals", "run.mjs"), "--suite", "appsim", "--preset", "curated", "--dry-run", "--resume", "--retry-failed"],
+    [path.join(REPO_ROOT, "evals", "run.mjs"), "--suite", "appsim", "--preset", "curated", "--dry-run", "--resume", "--retry-failed", "--local-apk", "omnilife=/tmp/omnilife-debug.apk"],
     { cwd: REPO_ROOT, maxBuffer: 2_000_000 },
   );
   const plan = JSON.parse(dry.stdout);
   assert.equal(plan.dryRun, true);
-  assert.equal(plan.total, 18);
+  assert.equal(plan.total, 24);
 });
 
 test("har-recorder auto-attaches child page targets and merges mutations without requestId collision", async (t) => {

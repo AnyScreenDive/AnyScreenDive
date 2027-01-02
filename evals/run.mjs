@@ -42,6 +42,7 @@ function helpText() {
     "  --include-mutations           Include write/mutation tasks in full presets",
     "  --check-env                   Run zero-LLM environment preflight checks",
     "  --install-apks                Download/install suite assets (e.g. AppSim APKs)",
+    "  --local-apk <slug>=<path>     Override APK download with local file (repeatable or comma-separated)",
     "  --dry-run                     List selected tasks without executing or writing reports",
     "  --resume                      Skip taskIds already present in details.jsonl",
     "  --retry-failed                With --resume, re-run previously failed taskIds instead of skipping them",
@@ -73,6 +74,7 @@ function parseArgs(rawArgv) {
     retryFailed: false,
     apps: [],
     taskIds: [],
+    localApks: [],
   };
   const valueFlags = new Map([
     ["--suite", "suite"],
@@ -101,13 +103,22 @@ function parseArgs(rawArgv) {
       opts.resume = true;
     } else if (arg === "--retry-failed") {
       opts.retryFailed = true;
-    } else if (arg === "--apps" || arg === "--task") {
+    } else if (arg === "--apps" || arg === "--task" || arg === "--local-apk") {
       const value = argv[i + 1];
       if (value === undefined) throw usageError(`Missing value for ${arg}`);
       i += 1;
       const items = value.split(",").map((item) => item.trim()).filter(Boolean);
       if (arg === "--apps") opts.apps.push(...items);
-      else opts.taskIds.push(...items);
+      else if (arg === "--task") opts.taskIds.push(...items);
+      else {
+        for (const item of items) {
+          const eq = item.indexOf("=");
+          if (eq <= 0 || eq === item.length - 1) {
+            throw usageError(`Invalid --local-apk '${item}'; expected <slug>=<path>`);
+          }
+          opts.localApks.push(item);
+        }
+      }
     } else if (valueFlags.has(arg)) {
       const value = argv[i + 1];
       if (value === undefined) throw usageError(`Missing value for ${arg}`);
@@ -245,6 +256,7 @@ async function main() {
   const listOptions = {
     apps: opts.apps,
     taskIds: opts.taskIds,
+    localApks: opts.localApks,
     includeMutations: opts.includeMutations,
     coreUrl: opts.coreUrl,
     dataDir: opts.dataDir,
@@ -292,6 +304,7 @@ async function main() {
       targets,
       preset,
       apps: opts.apps,
+      localApks: opts.localApks,
       options: {
         ...listOptions,
         coreUrl: ctrl.baseUrl,

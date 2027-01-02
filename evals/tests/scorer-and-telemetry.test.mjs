@@ -338,6 +338,21 @@ test("aggregateSuiteResults and reporter output 5-dim radar, breakdowns, grouped
   const agg = aggregateSuiteResults([r1, r2, r3], { suiteId: "websim-admin" });
   assert.deepEqual([agg.totalTasks, agg.passedTasks, agg.officialTrack.total, agg.officialTrack.passed, agg.mechanicsTrack.total, agg.mechanicsTrack.passed], [3, 2, 2, 1, 1, 1]);
   assert.deepEqual(agg.radar, agg.health.dimensions);
+  assert.equal(agg.radar.composite, agg.health.averageScore);
+  assert.deepEqual(agg.qaConfusionMatrix, {
+    pass: { pass: 1, fail: 1, inconclusive: 0 },
+    fail: { pass: 0, fail: 1, inconclusive: 0 },
+    inconclusive: { pass: 0, fail: 0, inconclusive: 0 },
+  });
+  const hallucAgg = aggregateSuiteResults([
+    { expectedOutcome: "fail", verdict: "pass", passed: false, healthScore: 40 },
+    { expectedOutcome: "inconclusive", actualOutcome: "inconclusive", passed: true, healthScore: 95 },
+  ]);
+  assert.deepEqual(hallucAgg.qaConfusionMatrix, {
+    pass: { pass: 0, fail: 0, inconclusive: 0 },
+    fail: { pass: 1, fail: 0, inconclusive: 0 },
+    inconclusive: { pass: 0, fail: 0, inconclusive: 1 },
+  });
   assert.equal(agg.officialTrack.bySite.shop.passed, 1);
   assert.equal(agg.officialTrack.byModule.billing.passed, 1);
   assert.equal(agg.officialTrack.byLocale.zh.failed, 1);
@@ -363,7 +378,7 @@ test("aggregateSuiteResults and reporter output 5-dim radar, breakdowns, grouped
   assert.deepEqual([scores.radar.execution, scores.tasks[0].module, scores.tasks[0].locale, scores.tasks[1].readWrite], [agg.radar.execution, "billing", "en", "write"]);
   assert.ok(scores.redLinesByDimension.efficiency.SLOW_STEP);
   const summary = await fsp.readFile(reports.summaryPath, "utf8");
-  for (const heading of ["## Official Track (SR)", "## E2E Mechanics Track (MechanismPass)", "## Suite Breakdowns", "## Five-Dimensional Radar (0-100 each)", "## Token & Cache Bill", "## Cost Assessment", "## Hard Mechanical Red Lines", "SLOW_STEP"]) {
+  for (const heading of ["## Official Track (SR)", "## E2E Mechanics Track (MechanismPass)", "## Suite Breakdowns", "## Five-Dimensional Radar (0-100 each)", "## QA Three-State Confusion Matrix", "## Token & Cache Bill", "## Cost Assessment", "## Hard Mechanical Red Lines", "SLOW_STEP"]) {
     assert.ok(summary.includes(heading), `summary missing ${heading}`);
   }
 });

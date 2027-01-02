@@ -665,14 +665,36 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
       }
     }
   }
-  const radar = Object.fromEntries(
-    dimensionKeys.map((key) => [key, dimensionSums[key].count > 0 ? round2(dimensionSums[key].sum / dimensionSums[key].count) : 0]),
-  );
+  const radar = {
+    ...Object.fromEntries(
+      dimensionKeys.map((key) => [key, dimensionSums[key].count > 0 ? round2(dimensionSums[key].sum / dimensionSums[key].count) : 0]),
+    ),
+    composite: 0,
+  };
   const averageScore = healthCount > 0 ? round2(healthSum / healthCount) : 0;
+  radar.composite = averageScore;
   const health = {
     averageScore, average: averageScore, score: averageScore, grade: gradeFor(averageScore),
     dimensions: radar, byDimension: radar, radar, ...radar, counts: healthCount,
   };
+  const normalizeOutcomeKey = (value) => {
+    const key = normalizeText(value);
+    return key === "pass" || key === "fail" || key === "inconclusive" ? key : null;
+  };
+  const qaConfusionMatrix = {
+    pass: { pass: 0, fail: 0, inconclusive: 0 },
+    fail: { pass: 0, fail: 0, inconclusive: 0 },
+    inconclusive: { pass: 0, fail: 0, inconclusive: 0 },
+  };
+  for (const record of records) {
+    const expected = normalizeOutcomeKey(record.expectedOutcome) ?? "pass";
+    const sub = asRecord(record.subMetrics) ?? {};
+    const verdictAcc = asRecord(asRecord(asRecord(record.health)?.breakdown)?.verdictAccuracy) ?? {};
+    const observed =
+      normalizeOutcomeKey(record.verdict ?? record.actualOutcome ?? sub.observedOutcome ?? verdictAcc.observedOutcome) ??
+      (isRecordPassed(record) ? expected : "fail");
+    qaConfusionMatrix[expected][observed] += 1;
+  }
   const tokenSums = {
     piInputTokens: 0, piOutputTokens: 0, piEffectiveTokens: 0, piCacheRead: 0,
     skydiveTokens: 0, skydiveInputTokens: 0, skydiveCacheReadTokens: 0, skydiveOutputTokens: 0, piTurns: 0,
@@ -743,7 +765,7 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
     meta: meta && typeof meta === "object" ? meta : {},
     totalTasks, passedTasks, overallPassRate: totalTasks > 0 ? round4(passedTasks / totalTasks) : 0,
     officialTrack, mechanicsTrack, breakdowns: buildBreakdowns(records),
-    radar, health, tokens, costSummary, tools: toolSums,
+    radar, health, qaConfusionMatrix, tokens, costSummary, tools: toolSums,
     redLines, redLinesByDimension, flags: flagCounts,
   };
 }
