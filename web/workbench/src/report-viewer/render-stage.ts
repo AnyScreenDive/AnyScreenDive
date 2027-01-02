@@ -1,5 +1,5 @@
 import {
-  actionAnnotationLabel, actionTitle, assertionEvidence, assertionPoint, filmLabel,
+  actionAnnotationLabel, actionTitle, assertionEvidence, assertionPoint, filmLabel, formatReportBudgetReason,
   metaFatalError, resolveRunTitle, stageStatusLabel, stageSummary, stageTitle, videoErrorMessage, videoSourceLabel,
 } from "./i18n.ts";
 import {
@@ -9,19 +9,9 @@ import {
 } from "./store.ts";
 import { pickVideoSource, retryVideo, seekVideoMs, videoEl } from "./video-sync.ts";
 
+export { formatReportBudgetReason };
+
 let lastLiveHudKey: string | null = null;
-
-const BUDGET_EXHAUSTED_RE = /\bwall_budget_exceeded\b|\bBUDGET_EXHAUSTED\b|wall[_\s-]*budget\s*(?:exhausted|exceeded)/i;
-
-function formatReportBudgetReason(raw: string): string {
-  const text = raw.trim();
-  if (!text || !BUDGET_EXHAUSTED_RE.test(text)) return text;
-  if (/\bsplitter\b/i.test(text)) return L("Task planning time budget reached", "任务规划阶段耗时达到预算上限");
-  if (/\breplan\b/i.test(text)) return L("Re-planning time budget reached", "重新规划阶段耗时达到预算上限");
-  if (/\baudit\b/i.test(text)) return L("Verification time budget reached", "断言核验阶段耗时达到预算上限");
-  if (/\b(?:fast\s+action|reflection)\b/i.test(text)) return L("Step reasoning time budget reached", "步骤推理耗时达到预算上限");
-  return L("Execution time budget reached", "执行总耗时达到预算上限");
-}
 
 export function buildAnnotationSvg(action?: Rec | null, isThumb = false): string {
   const anno = action?.annotation;
@@ -115,8 +105,8 @@ export function renderContextBar(): void {
         const tone = st?.inconclusive ? "is-inconclusive" : "is-fail";
         const glyph = st?.inconclusive ? "?" : "✕";
         const lbl = st ? L(`Stage ${st.index}`, `阶段 ${st.index}`) : L("Run", "运行");
-        const reason = formatReportBudgetReason(detailTxt) || L("Interrupted before assertions completed.", "任务在断言完成前已中断。");
-        const statusText = formatReportBudgetReason(statusFallback) || L("Interrupted", "执行中断");
+        const reason = formatReportBudgetReason(detailTxt, state.lang) || L("Interrupted before assertions completed.", "任务在断言完成前已中断。");
+        const statusText = formatReportBudgetReason(statusFallback, state.lang) || L("Interrupted", "执行中断");
         setBar(
           tone,
           glyph,
@@ -139,10 +129,12 @@ export function renderContextBar(): void {
     const [diff, inc] = [kpr?.agrees === false, !a.ok && !!a.inconclusive];
     const [cls, glyph] = toneOf(a.ok, inc, diff);
     const pt = assertionPoint(a);
-    const baseEv = formatReportBudgetReason(assertionEvidence(a));
+    const baseEv = formatReportBudgetReason(assertionEvidence(a), state.lang);
     const ev = state.filmOverride?.label ? `[${state.filmOverride.label}] ${baseEv}` : baseEv;
-    const obs = a.observed && a.observed !== a.evidence && a.observed !== baseEv ? `<span class="k">${L("Observed:", "所见：")}</span><span class="clamp2 muted" title="${esc(a.observed)}">${esc(a.observed)}</span>` : "";
-    const diffRow = diff && kpr ? `<span class="k is-diff">${L("Final review:", "终审分歧：")}</span><span class="clamp2 warn">→ ${kpr.reviewedPassed ? L("Pass", "通过") : L("Fail", "未通过")}: ${esc(kpr.reason || "")}${kpr.observed ? L(` (Observed: ${esc(kpr.observed)})`, `（终审所见：${esc(kpr.observed)}）`) : ""}</span>` : "";
+    const obsTxt = a.observed ? formatReportBudgetReason(String(a.observed), state.lang) : "";
+    const obs = obsTxt && obsTxt !== a.evidence && obsTxt !== baseEv ? `<span class="k">${L("Observed:", "所见：")}</span><span class="clamp2 muted" title="${esc(obsTxt)}">${esc(obsTxt)}</span>` : "";
+    const kprReason = diff && kpr ? formatReportBudgetReason(String(kpr.reason || ""), state.lang) : "";
+    const diffRow = diff && kpr ? `<span class="k is-diff">${L("Final review:", "终审分歧：")}</span><span class="clamp2 warn">→ ${kpr.reviewedPassed ? L("Pass", "通过") : L("Fail", "未通过")}: ${esc(kprReason)}${kpr.observed ? L(` (Observed: ${esc(kpr.observed)})`, `（终审所见：${esc(kpr.observed)}）`) : ""}</span>` : "";
     const kv = `<div class="ctx-kv"><span class="k">${L("Expected:", "预期：")}</span><span class="clamp2 b" title="${esc(pt)}">${esc(pt)}</span><span class="k ${cls}">${a.ok ? L("Evidence:", "核验依据：") : inc ? L("Why inconclusive:", "无法判定原因：") : L("Failure:", "失败原因：")}</span><span class="clamp2 ${a.ok ? "muted" : inc ? "warn" : "err"}" title="${esc(ev)}">${esc(ev)}</span>${obs}${diffRow}</div>`;
     setBar(cls, glyph, "", L(`Stage ${a.stage_index}`, `阶段 ${a.stage_index}`), kv, `${a.linked_action_id ? btn("top-btn press", L("⊕ Action", "⊕ 落点"), 'id="ctxJumpAction"') : ""}${btn("top-btn press", L("⤢ Zoom", "⤢ 放大"), 'id="ctxZoom"')}`);
     on("ctxJumpAction", () => hooks.selectAction(a.linked_action_id, "action"));

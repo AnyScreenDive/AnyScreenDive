@@ -1,4 +1,17 @@
-import { ACTIVE_STAGES, L, M, type Rec, STAGES, isEn } from "./store.ts";
+import { ACTIVE_STAGES, L, M, type Rec, type ReportLang, STAGES, isEn } from "./store.ts";
+
+const BUDGET_EXHAUSTED_RE = /\bwall_budget_exceeded\b|\bBUDGET_EXHAUSTED\b|wall[_\s-]*budget\s*(?:exhausted|exceeded)/i;
+
+export function formatReportBudgetReason(raw: string, lang?: ReportLang): string {
+  const text = raw.trim();
+  if (!text || !BUDGET_EXHAUSTED_RE.test(text)) return text;
+  const pick = (en: string, zh: string) => (lang ? (lang === "en" ? en : zh) : L(en, zh));
+  if (/\bsplitter\b/i.test(text)) return pick("Task planning time budget reached", "任务规划阶段耗时达到预算上限");
+  if (/\breplan\b/i.test(text)) return pick("Re-planning time budget reached", "重新规划阶段耗时达到预算上限");
+  if (/\baudit\b/i.test(text)) return pick("Verification time budget reached", "断言核验阶段耗时达到预算上限");
+  if (/\b(?:fast\s+action|reflection)\b/i.test(text)) return pick("Step reasoning time budget reached", "步骤推理耗时达到预算上限");
+  return pick("Execution time budget reached", "执行总耗时达到预算上限");
+}
 
 const STATUS_ZH: Record<string, string> = {
   pass: "通过", fail: "失败", impossible: "无法判定", inconclusive: "无法判定",

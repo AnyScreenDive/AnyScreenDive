@@ -106,6 +106,12 @@ function formatBudgetErrorText(text: string): string | null {
   return chatPick("Execution time budget reached", "执行总耗时达到预算上限");
 }
 
+export function formatBudgetReasonText(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  return formatBudgetErrorText(trimmed) ?? trimmed;
+}
+
 export function formatRunErrorText(raw: string): string {
   const trimmed = raw.trim();
   if (/parent_stdin_eof/i.test(trimmed)) return chatPick("Stopped by user", "已手动停止");

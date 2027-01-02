@@ -136,6 +136,13 @@ test("websim-admin curated preset matches 25-task metadata matrix", async (t) =>
     assert.equal(task.hasWriteAction, task.meta.readWrite === "write", `${task.id}: hasWriteAction mismatch`);
     assert.ok((task.requiresSkydiveRun === false || Number(task.budgets?.skydiveTicks) > 0) && Number(task.budgets?.costUsd) > 0, `${task.id}: missing tiered budgets`);
   }
+  const fullById = new Map(full.map((x) => [x.id, x]));
+  for (const id of ["WS-C17", "WS-C19", "WS-C20", "WS-F64", "WS-F80"]) {
+    assert.equal(fullById.get(id)?.requiresSkydiveRun, false, `${id} should exempt requiresSkydiveRun`);
+  }
+  for (const id of ["WS-F07", "WS-F77"]) {
+    assert.equal(fullById.get(id)?.requiresSkydiveRun, true, `${id} must remain requiresSkydiveRun=true`);
+  }
   await assert.rejects(() => websimAdminSuite.listTasks({ preset: "nonexistent" }), /Unknown preset/);
 });
 
