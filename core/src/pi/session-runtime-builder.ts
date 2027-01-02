@@ -9,7 +9,7 @@ import type { LlmEndpointConfig, RunCard } from "@anyscreendive/protocol";
 import { resolveLlmEndpoint } from "../llm/registry.ts";
 import { applyPiStreamRequestBounds, createSessionFetch } from "../llm/stream-fetch.ts";
 import { fileExists } from "../shared/utils.ts";
-import { shouldEnterPiSummaryWrapUp } from "../skydive/budget.ts";
+import { createPiSummaryReserveRuntime, type PiSummaryReserveRuntime } from "../skydive/budget.ts";
 import {
   createBridgedOspPluginTools,
   createHostTools,
@@ -18,6 +18,7 @@ import {
   type HostToolsContext,
   type SessionDeviceTarget,
 } from "./host-tools.ts";
+import { toBridgedOspToolName } from "./host-tools-bridge.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { createSafeReadTool } from "./safe-read-tool.ts";
@@ -137,6 +138,7 @@ export interface BuildPiSessionDeps {
   readonly initialBinding: SessionDeviceBinding;
   readonly jsonlPath: string | null;
   readonly askUserState: AskUserRuntimeState;
+  readonly summaryReserveState?: PiSummaryReserveRuntime;
   readonly getCurrentBinding: () => SessionDeviceBinding;
   readonly getActiveTurnFixtures: () => Record<string, unknown> | null;
   readonly getLastUserPrompt: () => string;
@@ -209,6 +211,15 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     filterSessionSkill: opts.piExtension?.filterSessionSkill?.bind(opts.piExtension),
   });
   const toolkits = await initialBinding.port.listTools(initialBinding.deviceId).catch(() => []);
+  const summaryReserve = deps.summaryReserveState ?? createPiSummaryReserveRuntime();
+  const readOnlyOspToolNames = new Set<string>();
+  for (const toolkit of toolkits) {
+    for (const spec of toolkit.tools) {
+      if (spec.readOnly === true && spec.writeAction !== true) {
+        readOnlyOspToolNames.add(toBridgedOspToolName(toolkit.toolkitId, spec.name));
+      }
+    }
+  }
 
   const hostToolsCtx: HostToolsContext = {
     sessionId: opts.sessionId,
@@ -245,6 +256,9 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
     onRunCard: deps.onRunCard,
     hasActiveRunCard: deps.hasActiveRunCard,
     onWriteActionLatched: deps.onWriteActionLatched,
+    onSkydiveBudgetRefused: () => summaryReserve.onSkydiveBudgetRefused(),
+    onSkydiveCompleted: ({ remainingSec, taskTimeoutSec }) =>
+      summaryReserve.onSkydiveCompleted(remainingSec, taskTimeoutSec),
   };
 
   const hostTools = createHostTools(hostToolsCtx, runtime, opts.piExtension);
@@ -373,21 +387,27 @@ export async function createInitializedPiSession(deps: BuildPiSessionDeps): Prom
   });
   const resolvedModel = modelRuntime.getModel(resolvedLlm.provider, resolvedLlm.model);
 
+  const readOnlyHostTools = new Set(["record_run_review", "read", "device_screenshot", "device_diagnose"]);
   const hostHooksExt = {
     id: "anyscreendive-session-hooks",
     name: "anyscreendive-session-hooks",
     factory: (pi: { on?: (event: string, fn: (...args: unknown[]) => unknown) => void }) => {
-      pi.on?.("before_tool_call", () => {
+      pi.on?.("before_agent_start", (ev: unknown) => {
+        const rec = ev && typeof ev === "object" ? (ev as { messageType?: unknown }) : null;
+        if (rec?.messageType === "user") summaryReserve.resetForTurn();
+      });
+      pi.on?.("tool_call", (ev: unknown) => {
         const askBlock = deps.askUserState.onBeforeToolCall();
         if (askBlock) return askBlock;
-        const wrapUp = shouldEnterPiSummaryWrapUp(deps.getActiveDeadlineMs(), deps.getActiveTaskTimeoutSec());
-        if (wrapUp.active) {
-          return {
-            block: true,
-            reason: `TASK_SUMMARY_RESERVE_ACTIVE: Only ${Math.ceil(wrapUp.remainingSec)}s remain (reserve=${wrapUp.reserveSec}s). Stop calling tools immediately and produce your final non-empty summary from already-gathered evidence before the deadline.`,
-          };
-        }
-        return undefined;
+        const rec = ev && typeof ev === "object" ? (ev as { toolName?: unknown }) : null;
+        const toolName = typeof rec?.toolName === "string" ? rec.toolName : "";
+        const isReadOnlyProbe = readOnlyHostTools.has(toolName) || readOnlyOspToolNames.has(toolName);
+        return summaryReserve.onBeforeToolCall({
+          toolName,
+          isReadOnlyProbe,
+          deadlineMs: deps.getActiveDeadlineMs(),
+          taskTimeoutSec: deps.getActiveTaskTimeoutSec(),
+        });
       });
       pi.on?.("tool_result", (ev: unknown) => {
         const rec = ev as Parameters<typeof trimHandler>[0];

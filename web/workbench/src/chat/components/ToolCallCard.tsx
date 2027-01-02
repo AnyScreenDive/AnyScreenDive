@@ -5,6 +5,7 @@ import { describeMergedSubRun, isExploratoryTool } from "../lib/processSummary";
 import {
   describeProbeFallback,
   extractCrispToolSummary,
+  extractSafeFileName,
   extractToolImageUrl,
   formatHumanOspTool,
   isAskUserConfirmationPause,
@@ -70,9 +71,15 @@ const DIAGNOSE_SCOPE_LABELS: Record<string, [string, string]> = {
 };
 const CONTROL_ACTION_LABELS: Record<string, [string, string]> = {
   open_url: ["Open link", "打开链接"], new_tab: ["New tab", "新建标签页"], switch_tab: ["Switch tab", "切换标签页"], close_tab: ["Close tab", "关闭标签页"],
-  reload: ["Reload page", "刷新页面"], go_back: ["Go back", "返回上一页"], launch_app: ["Launch app", "启动应用"], relaunch_app: ["Relaunch app", "重启应用"],
+  reload: ["Reload page", "刷新页面"], go_back: ["Go back", "返回上一页"], back: ["Go back", "返回上一页"],
+  go_forward: ["Go forward", "前进下一页"], forward: ["Go forward", "前进下一页"], resize_viewport: ["Resize viewport", "调整视口尺寸"],
+  install_app: ["Install app", "安装应用"], launch_app: ["Launch app", "启动应用"], relaunch_app: ["Relaunch app", "重启应用"],
   reconnect: ["Reconnect device", "重连设备"], clear_cookies: ["Clear cookies", "清理 Cookie"], sync_cookies: ["Sync cookies", "同步 Cookie"],
   open_app: ["Open app", "打开应用"], stop_app: ["Close app", "关闭应用"],
+  http_count: ["Count HTTP requests", "统计 HTTP 请求"], clear_network_log: ["Clear network log", "清空网络日志"],
+  seed_storage: ["Seed web storage", "预置浏览器存储"], set_headers: ["Set request headers", "设置请求头"],
+  set_file_input: ["Upload file", "上传文件"], page_diagnostics: ["Check page diagnostics", "诊断页面环境"],
+  clipboard_paste: ["Paste clipboard text", "粘贴剪贴板文本"], send_shortcut: ["Send shortcut", "发送快捷键"],
   press_home: ["Go to home screen", "返回桌面"], dismiss_alert: ["Dismiss alert", "关闭系统弹窗"], dismiss_system_alert: ["Dismiss alert", "关闭系统弹窗"],
 };
 
@@ -112,7 +119,8 @@ function localizeToolArgsSummary(
       const key = match[1]!.toLowerCase();
       const label = Object.hasOwn(CONTROL_ACTION_LABELS, key) ? CONTROL_ACTION_LABELS[key] : undefined;
       if (label) {
-        const target = (match[2] ?? "").trim();
+        const rawTarget = (match[2] ?? "").trim();
+        const target = key === "install_app" || key === "set_file_input" ? extractSafeFileName(rawTarget) : rawTarget;
         const action = chatPick(...label);
         return target ? chatPick(`${action}: ${target}`, `${action}：${target}`) : action;
       }

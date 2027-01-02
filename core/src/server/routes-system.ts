@@ -27,7 +27,7 @@ import { StorageBreakdownService } from "../services/storage-breakdown.ts";
 import { loadBuiltinSkills, parseSkillFrontmatter } from "../services/skills/skill-archive.ts";
 import { InstalledSkillStore } from "../services/skills/skill-store.ts";
 import { isDisallowedImportDir, readJsonFile, writeJsonAtomic } from "../shared/utils.ts";
-import { checkDiskSpace, listRunHistory } from "../skydive/report-history.ts";
+import { checkDiskSpace, listRunHistory, resolveRunEntryWithVideo } from "../skydive/report-history.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
 import { serveStaticFile } from "./static.ts";
 
@@ -529,12 +529,13 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
   app.get("/api/v1/reports/:runId", async (c) => {
     const runId = parseDecodedParam(c, "runId");
     const runDir = resolveRunDir(deps.paths.runsDir, runId);
-    const [summary, runCard, eventsRaw, digest, artifacts] = await Promise.all([
+    const [summary, runCard, eventsRaw, digest, artifacts, resolvedWithVideo] = await Promise.all([
       readJsonOptional(path.join(runDir, "summary.json")),
       readJsonOptional(path.join(runDir, "run-card.json")),
       readFile(path.join(runDir, "events.jsonl"), "utf8").catch(() => null),
       readFile(path.join(runDir, "digest.txt"), "utf8").catch(() => null),
       listRunArtifacts(runDir),
+      resolveRunEntryWithVideo(runDir, runId, { activeRunIds: deps.getActiveRunIds?.() }),
     ]);
     if (summary === null && runCard === null && eventsRaw === null && digest === null && artifacts.length === 0) {
       throw new HttpRouteError(404, CORE_ERROR_CODES.NOT_FOUND, `Report '${runId}' not found`);
@@ -545,15 +546,23 @@ export function registerSystemRoutes(app: Hono, deps: SystemRoutesDeps): void {
     const limit = rawLimit ? Math.max(1, Math.min(2000, Number.parseInt(rawLimit, 10) || 500)) : 500;
     const allEvents = eventsRaw ? parseJsonlTolerant(eventsRaw).entries : [];
     const events = allEvents.slice(offset, offset + limit);
-    const hasVideo = artifacts.includes("recording.mp4");
+    const resolved = resolvedWithVideo
+      ? (() => {
+          const { runDir: _runDir, ...publicEntry } = resolvedWithVideo.entry;
+          return publicEntry;
+        })()
+      : null;
+    const videoRelPath = resolvedWithVideo?.videoRelPath ?? null;
+    const hasVideo = videoRelPath !== null;
     const videoUrl = hasVideo
-      ? `/api/v1/reports/${encodeURIComponent(runId)}/artifacts/recording.mp4`
+      ? `/api/v1/reports/${encodeURIComponent(runId)}/artifacts/${videoRelPath.split("/").map(encodeURIComponent).join("/")}`
       : null;
     return c.json({
       ok: true,
       runId,
       summary,
       runCard,
+      resolved,
       events,
       eventsTotal: allEvents.length,
       eventsOffset: offset,

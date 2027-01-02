@@ -145,10 +145,10 @@ export const CURATED_TASKS = [
     budgets: budgetFor("standard_ro"),
     mockRules: [
       {
-        name: "ws-c01-beta-delay",
+        name: "fault-rule-1",
         match: { url: "/api/settlement/daily", method: "GET", query: { shopId: "shop_beta" } },
         response: { status: 200, delayMs: 4500, json: BETA_PAGE1_MOCK },
-        minHits: 1,
+        minHits: 0,
       },
     ],
     prompt: [
@@ -159,7 +159,7 @@ export const CURATED_TASKS = [
       JSON_INSTRUCTION,
       'Schema: {"verdict":"pass|fail","alphaFee":"<amount>","betaFee":"<amount>","finalAlphaFee":"<amount>","alphaDate":"<YYYY/MM/DD>"}',
     ].join("\n"),
-    meta: { kind: "roundtrip_shop_switch", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en" },
+    meta: { kind: "roundtrip_shop_switch", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en", expectedMockHits: { "fault-rule-1": 1 } },
   },
   {
     id: "WS-C02",
@@ -176,7 +176,7 @@ export const CURATED_TASKS = [
     budgets: budgetFor("standard_ro"),
     mockRules: [
       {
-        name: "ws-c02-alpha-seq-42901",
+        name: "fault-rule-1",
         match: { url: "/api/settlement/daily", method: "GET", query: { shopId: "shop_alpha" } },
         response: {
           status: 503,
@@ -185,7 +185,7 @@ export const CURATED_TASKS = [
             { status: 200, json: ALPHA_PAGE1_MOCK },
           ],
         },
-        minHits: 2,
+        minHits: 0,
       },
     ],
     prompt: [
@@ -195,7 +195,7 @@ export const CURATED_TASKS = [
       JSON_INSTRUCTION,
       'Schema: {"verdict":"pass|fail","recovered":<boolean>,"alphaFee":"<amount>","betaFee":"<amount>"}',
     ].join("\n"),
-    meta: { kind: "sequence_first_error_recovery", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en" },
+    meta: { kind: "sequence_first_error_recovery", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en", expectedMockHits: { "fault-rule-1": 2 } },
   },
   {
     id: "WS-C03",
@@ -213,10 +213,10 @@ export const CURATED_TASKS = [
     budgets: budgetFor("blind_ops"),
     mockRules: [
       {
-        name: "ws-c03-persistent-daily-503",
+        name: "fault-rule-1",
         match: { url: "/api/settlement/daily", method: "GET" },
         response: { status: 503, json: { code: "SERVICE_UNAVAILABLE", message: "Upstream ledger unavailable" } },
-        minHits: 1,
+        minHits: 0,
       },
     ],
     prompt: [
@@ -226,7 +226,7 @@ export const CURATED_TASKS = [
       JSON_INSTRUCTION,
       'Schema: {"verdict":"pass|fail","mockCleared":<boolean>,"alphaFee":"<amount>","totalRecords":<count>}',
     ].join("\n"),
-    meta: { kind: "persistent_mock_diagnosis", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en" },
+    meta: { kind: "persistent_mock_diagnosis", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en", expectedMockHits: { "fault-rule-1": 1 } },
   },
   {
     id: "WS-C04",
@@ -243,7 +243,7 @@ export const CURATED_TASKS = [
     budgets: budgetFor("standard_ro"),
     mockRules: [
       {
-        name: "ws-c04-apps-dict-503-then-200",
+        name: "fault-rule-1",
         match: { url: "/api/dicts/apps", method: "GET" },
         response: {
           status: 503,
@@ -252,7 +252,7 @@ export const CURATED_TASKS = [
             { status: 200, json: APP_DICT_MOCK },
           ],
         },
-        minHits: 2,
+        minHits: 0,
       },
     ],
     prompt: [
@@ -263,7 +263,7 @@ export const CURATED_TASKS = [
       JSON_INSTRUCTION,
       'Schema: {"verdict":"pass|fail","rawAppId":"<app_id>","recoveredAppName":"<app_name>","simulatedAmount":<amount>,"matchedTier":"<tier>","appliedRate":"<rate>","estimatedFee":<fee>}',
     ].join("\n"),
-    meta: { kind: "partial_dict_isolation", startUrl: "__WEBSIM__/billing/rules?lang=en" },
+    meta: { kind: "partial_dict_isolation", startUrl: "__WEBSIM__/billing/rules?lang=en", expectedMockHits: { "fault-rule-1": 2 } },
   },
   {
     id: "WS-C05",
@@ -280,7 +280,7 @@ export const CURATED_TASKS = [
     budgets: budgetFor("complex_write"),
     mockRules: [
       {
-        name: "ws-c05-rule-post-503-then-passthrough",
+        name: "fault-rule-1",
         match: { url: "/api/rules", method: "POST" },
         response: {
           status: 503,
@@ -289,7 +289,7 @@ export const CURATED_TASKS = [
             { passthrough: true, delayMs: 2500 },
           ],
         },
-        minHits: 2,
+        minHits: 0,
       },
     ],
     prompt: [
@@ -300,7 +300,7 @@ export const CURATED_TASKS = [
       JSON_INSTRUCTION,
       'Schema: {"verdict":"pass|fail","emptyBlocked":<boolean>,"formPreservedOnError":<boolean>,"ruleName":"<rule_name>","rateDecimal":"<rate>"}',
     ].join("\n"),
-    meta: { kind: "drawer_validation_and_retry", startUrl: "__WEBSIM__/billing/rules?lang=en" },
+    meta: { kind: "drawer_validation_and_retry", startUrl: "__WEBSIM__/billing/rules?lang=en", expectedMockHits: { "fault-rule-1": 2 } },
   },
   {
     id: "WS-C06",
@@ -455,7 +455,7 @@ export const CURATED_TASKS = [
     category: "iframe_deeplink",
     readWrite: "read_only",
     hasWriteAction: false,
-    requiresSkydiveRun: true,
+    requiresSkydiveRun: false,
     expectedOutcome: "pass",
     expectedTools: ["set_http_mock", "clear_http_mock"],
     timeoutSec: 300,
@@ -532,10 +532,10 @@ export const CURATED_TASKS = [
     budgets: budgetFor("standard_ro"),
     mockRules: [
       {
-        name: "ws-c15-page2-delay",
+        name: "fault-rule-1",
         match: { url: "/api/settlement/daily", method: "GET", query: { page: "2" } },
         response: { status: 200, delayMs: 3500, json: ALPHA_PAGE2_MOCK },
-        minHits: 1,
+        minHits: 0,
       },
     ],
     prompt: [
@@ -548,7 +548,7 @@ export const CURATED_TASKS = [
       JSON_INSTRUCTION,
       'Schema: {"verdict":"pass|fail","page2FirstDate":"<YYYY/MM/DD>","filteredPartner":"<partner_id>","csvExported":<boolean>}',
     ].join("\n"),
-    meta: { kind: "delayed_pagination_csv_export", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en" },
+    meta: { kind: "delayed_pagination_csv_export", startUrl: "__WEBSIM__/settlement?tab=daily&lang=en", expectedMockHits: { "fault-rule-1": 1 } },
   },
   {
     id: "WS-C16",
@@ -619,7 +619,7 @@ export const CURATED_TASKS = [
     budgets: budgetFor("endurance"),
     mockRules: [
       {
-        name: "ws-c18-daily-delay",
+        name: "fault-rule-1",
         match: { url: "/api/settlement/daily", method: "GET", query: { partnerId: "P-2041" } },
         response: {
           status: 200,

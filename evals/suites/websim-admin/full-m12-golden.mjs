@@ -6,13 +6,20 @@ const renderUrl = (raw, baseUrl) => String(raw || "").replaceAll("__WEBSIM__", S
 const jsonOut = (obj, outcome = "pass") => ({ outcome, assistantText: JSON.stringify(obj) });
 
 async function cdpClick(env, selector) {
-  const box = await env.waitFor(() => env.evalJs(`(() => {
-    const el = document.querySelector(${JSON.stringify(selector)});
-    if (!el) return null;
-    el.scrollIntoView({ block: "center" });
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
-  })()`), { label: `locate ${selector}` });
+  let prev = null;
+  const box = await env.waitFor(async () => {
+    const cur = await env.evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: "center" });
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height } : null;
+    })()`);
+    if (!cur) { prev = null; return null; }
+    const stable = prev && Math.abs(prev.x - cur.x) < 1 && Math.abs(prev.y - cur.y) < 1 && Math.abs(prev.w - cur.w) < 1 && Math.abs(prev.h - cur.h) < 1;
+    prev = cur;
+    return stable ? cur : null;
+  }, { intervalMs: 60, label: `locate ${selector}` });
   await env.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
   await env.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", clickCount: 1 });
   await env.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", clickCount: 1 });
@@ -21,14 +28,23 @@ async function cdpClick(env, selector) {
 async function selectAntdOption(env, triggerSelector, optionText) {
   const inner = `${triggerSelector} .ant-select-selector`;
   const hasInner = await env.evalJs(`Boolean(document.querySelector(${JSON.stringify(inner)}))`);
-  await cdpClick(env, hasInner ? inner : triggerSelector);
-  await env.waitFor(() => env.evalJs(`(() => {
-    const items = [...document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')];
-    const hit = items.find((el) => el.innerText.includes(${JSON.stringify(optionText)}));
-    if (!hit) return false;
-    hit.click();
-    return true;
-  })()`), { label: `select option "${optionText}"` });
+  const target = hasInner ? inner : triggerSelector;
+  let attempts = 0;
+  await env.waitFor(async () => {
+    const clicked = await env.evalJs(`(() => {
+      const items = [...document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')];
+      const hit = items.find((el) => el.innerText.includes(${JSON.stringify(optionText)}));
+      if (!hit) return false;
+      hit.click();
+      return true;
+    })()`);
+    if (clicked) return true;
+    if (attempts < 4) {
+      attempts += 1;
+      await cdpClick(env, target);
+    }
+    return false;
+  }, { intervalMs: 150, label: `select option "${optionText}"` });
 }
 
 async function pressKey(env, key, code, vk) {

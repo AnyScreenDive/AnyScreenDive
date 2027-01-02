@@ -149,6 +149,30 @@ function createMockRulesHandler(rules, autoHeaders) {
   return {
     handler,
     disable: () => { enabled = false; },
+    getMockSummary: () => {
+      if (!enabled || !Array.isArray(rules) || rules.length === 0) {
+        return { totalRules: 0, totalHits: 0, fetchEnabled: false, rules: [] };
+      }
+      let totalHits = 0;
+      const summaryRules = rules.map((r) => {
+        const key = r.name || `${String(r.match?.method ?? r.method ?? "").trim().toUpperCase()}:${r.match?.url ?? r.urlPattern}`;
+        const ruleHits = hits.get(key) ?? 0;
+        const minHits = Number(r.minHits ?? 0);
+        const hasExpectation = minHits > 0;
+        totalHits += ruleHits;
+        return {
+          name: r.name || key,
+          hits: ruleHits,
+          minHits,
+          satisfied: hasExpectation ? ruleHits >= minHits : true,
+          expectationMet: hasExpectation ? ruleHits >= minHits : null,
+          active: true,
+          match: { url: String(r.match?.url ?? r.urlPattern ?? ""), method: String(r.match?.method ?? r.method ?? "").trim().toUpperCase(), query: { ...(r.match?.query ?? r.query ?? {}) } },
+          response: { status: Number(r.response?.status ?? 200), delayMs: Number(r.response?.delayMs ?? 0), abort: Boolean(r.response?.abort) },
+        };
+      });
+      return { totalRules: summaryRules.length, totalHits, fetchEnabled: summaryRules.length > 0, rules: summaryRules };
+    },
   };
 }
 
@@ -708,6 +732,9 @@ async function runGoldenJourney(task, { baseUrl, cdp, browser, downloadDir, net 
 
     throw new Error(`No golden journey implemented for ${taskId}`);
   } finally {
+    if (task.meta?.expectedMockHits && !customHandler) {
+      prepState.pageDiag = { mockSummary: mockCtrl.getMockSummary() };
+    }
     await detachFetch();
   }
 }

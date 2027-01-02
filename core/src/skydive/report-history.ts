@@ -302,6 +302,278 @@ async function resolvePiReviewRescue(
   return { counts, fallbackTotal, fallbackPassed, retryVideoPath, retryStageGoal };
 }
 
+export interface ResolvedRunEntry {
+  readonly entry: RunHistoryEntry;
+  readonly videoRelPath: string | null;
+}
+
+function toSafeRelPath(resolvedRunDir: string, candidate: string): string | null {
+  const resolved = path.resolve(resolvedRunDir, candidate);
+  if (!resolved.startsWith(`${resolvedRunDir}${path.sep}`)) return null;
+  return path.relative(resolvedRunDir, resolved).split(path.sep).join("/");
+}
+
+function pickStr(obj: Record<string, unknown>, ...keys: string[]): string | null {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+export async function resolveRunEntryWithVideo(
+  runDir: string,
+  runId: string,
+  opts: ListRunHistoryOptions = {},
+): Promise<ResolvedRunEntry | null> {
+  const info = await stat(runDir).catch(() => null);
+  if (!info?.isDirectory()) return null;
+  const resolvedRunDir = path.resolve(runDir);
+  let outcome: RunOutcome | null = null;
+  let status = "running";
+  let hasSummary = false;
+  let summaryObj: Record<string, unknown> = {};
+  let cardObj: Record<string, unknown> = {};
+  let title: string | null = null;
+  let stageGoalFallback: string | null = null;
+  let platform: string | null = null;
+  let pluginId: string | null = null;
+  let deviceId: string | null = null;
+  let createdAtMs: number | null = null;
+  let stagesPassed = 0;
+  let verifiedStages = 0;
+  let executedUnverifiedStages = 0;
+  let hasStageBreakdown = false;
+  let totalStages = 0;
+  let wallSec: number | null = null;
+  let recordingRel = "recording.mp4";
+  const pickMeta = (obj: Record<string, unknown>) => {
+    const meta = asRec(obj.meta) ?? {};
+    title ??=
+      cleanTitle(pickStr(obj, "goal", "case_goal", "caseGoal", "prompt", "title"), runId) ??
+      cleanTitle(pickStr(meta, "goal", "case_goal", "caseGoal", "prompt", "title"), runId) ??
+      cleanTitle(pickStr(obj, "case_name", "caseName"), runId) ??
+      cleanTitle(pickStr(meta, "case_name", "caseName"), runId);
+    stageGoalFallback ??= firstStageGoal(obj, runId);
+    platform ??= pickStr(obj, "platform") ?? pickStr(meta, "platform");
+    pluginId ??= pickStr(obj, "pluginId", "plugin_id") ?? pickStr(meta, "pluginId", "plugin_id");
+    deviceId ??= pickStr(obj, "deviceId", "device_id") ?? pickStr(meta, "deviceId", "device_id");
+    if (pluginId === null || deviceId === null) {
+      const serial = pickStr(obj, "serial") ?? pickStr(meta, "serial");
+      const sepIdx = serial ? serial.indexOf(":") : -1;
+      const prefix = serial && sepIdx > 0 ? serial.slice(0, sepIdx).trim() : "";
+      const rest = serial && sepIdx > 0 && sepIdx < serial.length - 1 ? serial.slice(sepIdx + 1).trim() : "";
+      if (prefix && rest && VALID_PLUGIN_ID_PREFIX_RE.test(prefix) && !isHostPortSerial(prefix, rest)) {
+        pluginId ??= prefix;
+        deviceId ??= rest;
+      } else if (serial) {
+        deviceId ??= serial;
+      }
+    }
+    if (createdAtMs === null) {
+      const rawTs = obj.createdAtMs ?? obj.startedAtMs ?? obj.started_at_ms ?? meta.started_at_ms;
+      if (typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 0) createdAtMs = Math.trunc(rawTs);
+    }
+    wallSec ??=
+      finiteNum(obj.wall_sec ?? obj.wallSec ?? meta.exec_wall_sec) ??
+      ((finiteNum(obj.wall_ms ?? obj.durationMs ?? obj.duration_ms) ?? Number.NaN) / 1000);
+    if (wallSec !== null && !Number.isFinite(wallSec)) wallSec = null;
+  };
+  const applyStageCounts = (obj: Record<string, unknown>) => {
+    if (hasStageBreakdown) return;
+    const counts = computeStageCounts(obj.stages);
+    if (counts) {
+      hasStageBreakdown = true;
+      stagesPassed = counts.completedPassed;
+      verifiedStages = counts.verifiedStages;
+      executedUnverifiedStages = counts.executedUnverifiedStages;
+      if (totalStages === 0) totalStages = counts.activeCount;
+    }
+  };
+  const resolveVideo = async (rel: string): Promise<string | null> => {
+    const safeRel = toSafeRelPath(resolvedRunDir, rel);
+    if (!safeRel) return null;
+    return (await nonEmptyFileExists(path.join(resolvedRunDir, safeRel))) ? safeRel : null;
+  };
+  try {
+    const parsed = asRec(JSON.parse(await readFile(path.join(runDir, "summary.json"), "utf8")));
+    if (parsed) {
+      hasSummary = true;
+      summaryObj = parsed;
+      const parsedMeta = asRec(parsed.meta);
+      if (parsed.outcome === "pass" || parsed.outcome === "fail" || parsed.outcome === "inconclusive") {
+        outcome = parsed.outcome;
+      } else if (parsed.outcome === "interrupted") {
+        outcome = "fail";
+        status = "interrupted";
+      }
+      const metaStatus = typeof parsedMeta?.status === "string" ? parsedMeta.status.trim() : "";
+      const topStatus = typeof parsed.status === "string" ? parsed.status.trim() : "";
+      if (metaStatus.toLowerCase() === "interrupted" || topStatus.toLowerCase() === "interrupted") {
+        status = "interrupted";
+        outcome ??= "fail";
+      } else if (topStatus) {
+        status = topStatus;
+      } else if (metaStatus) {
+        status = metaStatus;
+      } else if (outcome) {
+        status = outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed";
+      }
+      if (typeof parsed.total_stages === "number") totalStages = parsed.total_stages;
+      else if (typeof parsed.totalStages === "number") totalStages = parsed.totalStages;
+      applyStageCounts(parsed);
+      if (!hasStageBreakdown) {
+        if (typeof parsed.passed_stages === "number") stagesPassed = parsed.passed_stages;
+        else if (typeof parsed.stages_passed === "number") stagesPassed = parsed.stages_passed;
+        verifiedStages = stagesPassed;
+      }
+      if (typeof parsed.recording_path === "string" && parsed.recording_path.trim()) {
+        recordingRel = parsed.recording_path.trim();
+      }
+      pickMeta(parsed);
+    }
+  } catch {
+    // summary.json may not exist for in-progress runs
+  }
+  let videoRelPath = await resolveVideo(recordingRel);
+  let hasCardTerminal = false;
+  let cardSizeBytes: number | null = null;
+  try {
+    const card = asRec(JSON.parse(await readFile(path.join(runDir, "run-card.json"), "utf8")));
+    if (card) {
+      cardObj = card;
+      pickMeta(card);
+      if (totalStages === 0) {
+        if (typeof card.totalStages === "number") totalStages = card.totalStages;
+        else if (typeof card.total_stages === "number") totalStages = card.total_stages;
+      }
+      applyStageCounts(card);
+      if (!hasSummary && !hasStageBreakdown) {
+        if (typeof card.stagesPassed === "number") stagesPassed = card.stagesPassed;
+        else if (typeof card.passed_stages === "number") stagesPassed = card.passed_stages;
+        verifiedStages = stagesPassed;
+      }
+      const cardStatus = typeof card.status === "string" ? card.status.trim().toLowerCase() : "";
+      const cardOutcome = card.outcome === "pass" || card.outcome === "fail" || card.outcome === "inconclusive"
+        ? card.outcome
+        : null;
+      if (
+        !hasSummary &&
+        card.isTerminal !== false &&
+        cardStatus !== "running" &&
+        cardStatus !== "compiling" &&
+        (cardOutcome !== null || cardStatus === "interrupted" || cardStatus === "stopped")
+      ) {
+        hasCardTerminal = true;
+        outcome = cardOutcome ?? "fail";
+        status = cardStatus || (outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed");
+      }
+      if (typeof card.size_bytes === "number" && Number.isFinite(card.size_bytes) && card.size_bytes >= 0) {
+        cardSizeBytes = Math.trunc(card.size_bytes);
+      }
+      if (!videoRelPath && card.has_video === true && typeof card.recording_path === "string" && card.recording_path.trim()) {
+        videoRelPath = await resolveVideo(card.recording_path.trim());
+      }
+    }
+  } catch {
+    // run-card.json optional
+  }
+  if (outcome !== "pass" || totalStages === 0 || stagesPassed < totalStages) {
+    const rescue = await resolvePiReviewRescue(runDir, summaryObj, cardObj);
+    if (rescue) {
+      outcome = "pass";
+      status = "passed";
+      hasCardTerminal = true;
+      stageGoalFallback ??= rescue.retryStageGoal;
+      if (totalStages === 0) {
+        if (rescue.counts) {
+          totalStages = rescue.counts.activeCount;
+          stagesPassed = rescue.counts.completedPassed;
+          verifiedStages = rescue.counts.verifiedStages;
+          executedUnverifiedStages = rescue.counts.executedUnverifiedStages;
+        } else if (rescue.fallbackTotal > 0) {
+          totalStages = rescue.fallbackTotal;
+          stagesPassed = Math.max(rescue.fallbackPassed, rescue.fallbackTotal);
+          verifiedStages = stagesPassed;
+          executedUnverifiedStages = 0;
+        }
+      } else if (stagesPassed < totalStages) {
+        stagesPassed = totalStages;
+        verifiedStages = Math.max(verifiedStages, totalStages - executedUnverifiedStages);
+      }
+      if (!videoRelPath && rescue.retryVideoPath) {
+        videoRelPath = await resolveVideo(rescue.retryVideoPath);
+      }
+    }
+  }
+  const isActive = Boolean(opts.activeRunIds?.has(runId));
+  const lowerStatus = status.toLowerCase();
+  const isTerminal =
+    !isActive &&
+    (hasSummary || hasCardTerminal) &&
+    lowerStatus !== "running" &&
+    lowerStatus !== "compiling" &&
+    lowerStatus !== "unknown" &&
+    (outcome !== null || lowerStatus === "interrupted" || lowerStatus === "stopped");
+  if (!isTerminal) {
+    status = "running";
+    outcome = null;
+  } else if (outcome === null) {
+    outcome = "fail";
+  }
+  if (title === null) {
+    const goalRaw = await readFile(path.join(runDir, "goal.txt"), "utf8").catch(() => "");
+    title = cleanTitle(goalRaw, runId);
+  }
+  title ??= stageGoalFallback;
+  const summaryMeta = asRec(summaryObj.meta) ?? {};
+  const cardMeta = asRec(cardObj.meta) ?? {};
+  const explicitTotalWallMs = finiteNum(
+    summaryObj.total_wall_ms ?? summaryObj.totalWallMs ?? summaryMeta.total_wall_ms ?? summaryMeta.totalWallMs ??
+      cardObj.total_wall_ms ?? cardObj.totalWallMs ?? cardMeta.total_wall_ms ?? cardMeta.totalWallMs,
+  );
+  const derivedTotalWallSec = deriveTotalWallSec(cardObj, cardMeta, summaryObj, summaryMeta);
+  const totalWallSec = derivedTotalWallSec ?? (explicitTotalWallMs !== null ? explicitTotalWallMs / 1000 : null);
+  const totalWallMs = explicitTotalWallMs !== null
+    ? Math.round(explicitTotalWallMs)
+    : totalWallSec !== null ? Math.round(totalWallSec * 1000) : null;
+  const setupWallSec = finiteNum(
+    summaryMeta.setup_sec ?? summaryMeta.setup_wall_sec ?? summaryObj.setup_sec ?? cardMeta.setup_sec ?? cardObj.setup_sec,
+  );
+  const explicitSetupWallMs = finiteNum(
+    summaryObj.setup_wall_ms ?? summaryMeta.setup_wall_ms ?? cardObj.setup_wall_ms ?? cardMeta.setup_wall_ms,
+  );
+  const setupWallMs = explicitSetupWallMs !== null
+    ? Math.round(explicitSetupWallMs)
+    : setupWallSec !== null ? Math.round(setupWallSec * 1000) : null;
+  const execWallMs = wallSec !== null ? Math.round(wallSec * 1000) : null;
+  const [hasReport, sizeBytes] = await Promise.all([
+    nonEmptyFileExists(path.join(runDir, "report.html")),
+    cardSizeBytes !== null ? Promise.resolve(cardSizeBytes) : computeDirSizeBytes(runDir),
+  ]);
+  return {
+    videoRelPath,
+    entry: {
+      runId, runDir, title: title ?? runId, platform, pluginId, deviceId,
+      mtimeMs: info.mtimeMs, createdAtMs: createdAtMs ?? Math.trunc(info.mtimeMs),
+      updatedAt: toIsoTimestampUtc(info.mtimeMs), sizeBytes, outcome, status, isTerminal,
+      stagesPassed, verifiedStages, executedUnverifiedStages, totalStages, wallSec, totalWallSec,
+      ...(totalWallMs !== null ? { totalWallMs } : {}),
+      ...(setupWallMs !== null ? { setupWallMs } : {}),
+      ...(execWallMs !== null ? { execWallMs } : {}),
+      durationMs: totalWallMs ?? execWallMs, hasVideo: videoRelPath !== null, hasReport,
+    },
+  };
+}
+
+export async function resolveRunEntry(
+  runDir: string,
+  runId: string,
+  opts: ListRunHistoryOptions = {},
+): Promise<RunHistoryEntry | null> {
+  return (await resolveRunEntryWithVideo(runDir, runId, opts))?.entry ?? null;
+}
+
 export async function listRunHistory(
   runsDir: string,
   limit = DEFAULT_MAX_RUNS,
@@ -316,287 +588,8 @@ export async function listRunHistory(
   const results: RunHistoryEntry[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const runDir = path.join(runsDir, entry.name);
-    const info = await stat(runDir).catch(() => null);
-    if (!info) continue;
-    let outcome: RunOutcome | null = null;
-    let status = "running";
-    let hasSummary = false;
-    let summaryObj: Record<string, unknown> = {};
-    let cardObj: Record<string, unknown> = {};
-    let title: string | null = null;
-    let stageGoalFallback: string | null = null;
-    let platform: string | null = null;
-    let pluginId: string | null = null;
-    let deviceId: string | null = null;
-    let createdAtMs: number | null = null;
-    let stagesPassed = 0;
-    let verifiedStages = 0;
-    let executedUnverifiedStages = 0;
-    let hasStageBreakdown = false;
-    let totalStages = 0;
-    let wallSec: number | null = null;
-    let recordingRel = "recording.mp4";
-    const pickStr = (obj: Record<string, unknown>, ...keys: string[]): string | null => {
-      for (const key of keys) {
-        const val = obj[key];
-        if (typeof val === "string" && val.trim()) return val.trim();
-      }
-      return null;
-    };
-    const pickMeta = (obj: Record<string, unknown>) => {
-      const meta = asRec(obj.meta) ?? {};
-      const goalOrTitle =
-        cleanTitle(pickStr(obj, "goal", "case_goal", "caseGoal", "prompt", "title"), entry.name) ??
-        cleanTitle(pickStr(meta, "goal", "case_goal", "caseGoal", "prompt", "title"), entry.name) ??
-        cleanTitle(pickStr(obj, "case_name", "caseName"), entry.name) ??
-        cleanTitle(pickStr(meta, "case_name", "caseName"), entry.name);
-      title ??= goalOrTitle;
-      stageGoalFallback ??= firstStageGoal(obj, entry.name);
-      platform ??= pickStr(obj, "platform") ?? pickStr(meta, "platform");
-      pluginId ??= pickStr(obj, "pluginId", "plugin_id") ?? pickStr(meta, "pluginId", "plugin_id");
-      deviceId ??= pickStr(obj, "deviceId", "device_id") ?? pickStr(meta, "deviceId", "device_id");
-      if (pluginId === null || deviceId === null) {
-        const serial = pickStr(obj, "serial") ?? pickStr(meta, "serial");
-        if (serial) {
-          const sepIdx = serial.indexOf(":");
-          const prefix = sepIdx > 0 ? serial.slice(0, sepIdx).trim() : "";
-          const rest = sepIdx > 0 && sepIdx < serial.length - 1 ? serial.slice(sepIdx + 1).trim() : "";
-          if (prefix && rest && VALID_PLUGIN_ID_PREFIX_RE.test(prefix) && !isHostPortSerial(prefix, rest)) {
-            pluginId ??= prefix;
-            deviceId ??= rest;
-          } else {
-            deviceId ??= serial;
-          }
-        }
-      }
-      if (createdAtMs === null) {
-        const rawTs = obj.createdAtMs ?? obj.startedAtMs ?? obj.started_at_ms ?? meta.started_at_ms;
-        if (typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 0) createdAtMs = Math.trunc(rawTs);
-      }
-      if (wallSec === null) {
-        if (typeof obj.wall_sec === "number") wallSec = obj.wall_sec;
-        else if (typeof obj.wallSec === "number") wallSec = obj.wallSec;
-        else if (typeof obj.wall_ms === "number") wallSec = obj.wall_ms / 1000;
-        else if (typeof meta.exec_wall_sec === "number") wallSec = meta.exec_wall_sec;
-        else if (typeof obj.durationMs === "number") wallSec = obj.durationMs / 1000;
-        else if (typeof obj.duration_ms === "number") wallSec = obj.duration_ms / 1000;
-      }
-    };
-    const applyStageCounts = (obj: Record<string, unknown>) => {
-      if (hasStageBreakdown) return;
-      const counts = computeStageCounts(obj.stages);
-      if (counts) {
-        hasStageBreakdown = true;
-        stagesPassed = counts.completedPassed;
-        verifiedStages = counts.verifiedStages;
-        executedUnverifiedStages = counts.executedUnverifiedStages;
-        if (totalStages === 0) totalStages = counts.activeCount;
-      }
-    };
-    try {
-      const raw = await readFile(path.join(runDir, "summary.json"), "utf8");
-      const parsed = asRec(JSON.parse(raw));
-      if (parsed) {
-        hasSummary = true;
-        summaryObj = parsed;
-        const parsedMeta = asRec(parsed.meta);
-        if (parsed.outcome === "pass" || parsed.outcome === "fail" || parsed.outcome === "inconclusive") {
-          outcome = parsed.outcome;
-        } else if (parsed.outcome === "interrupted") {
-          outcome = "fail";
-          status = "interrupted";
-        }
-        const metaStatus = typeof parsedMeta?.status === "string" ? parsedMeta.status.trim() : "";
-        const topStatus = typeof parsed.status === "string" ? parsed.status.trim() : "";
-        if (metaStatus.toLowerCase() === "interrupted" || topStatus.toLowerCase() === "interrupted") {
-          status = "interrupted";
-          outcome ??= "fail";
-        } else if (topStatus) {
-          status = topStatus;
-        } else if (metaStatus) {
-          status = metaStatus;
-        } else if (outcome) {
-          status = outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed";
-        }
-        if (typeof parsed.total_stages === "number") totalStages = parsed.total_stages;
-        else if (typeof parsed.totalStages === "number") totalStages = parsed.totalStages;
-        applyStageCounts(parsed);
-        if (!hasStageBreakdown) {
-          if (typeof parsed.passed_stages === "number") stagesPassed = parsed.passed_stages;
-          else if (typeof parsed.stages_passed === "number") stagesPassed = parsed.stages_passed;
-          verifiedStages = stagesPassed;
-        }
-        if (typeof parsed.recording_path === "string" && parsed.recording_path.trim()) {
-          recordingRel = parsed.recording_path.trim();
-        }
-        pickMeta(parsed);
-      }
-    } catch {
-      // summary.json may not exist for in-progress runs
-    }
-    const resolvedVideo = path.resolve(runDir, recordingRel);
-    const safeVideo = resolvedVideo.startsWith(`${path.resolve(runDir)}${path.sep}`) ? resolvedVideo : null;
-    let hasVideo = safeVideo ? await nonEmptyFileExists(safeVideo) : false;
-    let hasCardTerminal = false;
-    let cardSizeBytes: number | null = null;
-    try {
-      const cardRaw = await readFile(path.join(runDir, "run-card.json"), "utf8");
-      const card = asRec(JSON.parse(cardRaw));
-      if (card) {
-        cardObj = card;
-        pickMeta(card);
-        if (totalStages === 0) {
-          if (typeof card.totalStages === "number") totalStages = card.totalStages;
-          else if (typeof card.total_stages === "number") totalStages = card.total_stages;
-        }
-        applyStageCounts(card);
-        if (!hasSummary && !hasStageBreakdown) {
-          if (typeof card.stagesPassed === "number") stagesPassed = card.stagesPassed;
-          else if (typeof card.passed_stages === "number") stagesPassed = card.passed_stages;
-          verifiedStages = stagesPassed;
-        }
-        const cardStatus = typeof card.status === "string" ? card.status.trim().toLowerCase() : "";
-        const cardOutcome = card.outcome === "pass" || card.outcome === "fail" || card.outcome === "inconclusive"
-          ? card.outcome
-          : null;
-        if (
-          !hasSummary &&
-          card.isTerminal !== false &&
-          cardStatus !== "running" &&
-          cardStatus !== "compiling" &&
-          (cardOutcome !== null || cardStatus === "interrupted" || cardStatus === "stopped")
-        ) {
-          hasCardTerminal = true;
-          outcome = cardOutcome ?? "fail";
-          status = cardStatus || (outcome === "pass" ? "passed" : outcome === "inconclusive" ? "inconclusive" : "failed");
-        }
-        if (typeof card.size_bytes === "number" && Number.isFinite(card.size_bytes) && card.size_bytes >= 0) {
-          cardSizeBytes = Math.trunc(card.size_bytes);
-        }
-        if (!hasVideo && card.has_video === true && typeof card.recording_path === "string" && card.recording_path.trim()) {
-          const cardVideo = path.resolve(runDir, card.recording_path.trim());
-          if (cardVideo.startsWith(`${path.resolve(runDir)}${path.sep}`)) {
-            hasVideo = await nonEmptyFileExists(cardVideo);
-          }
-        }
-      }
-    } catch {
-      // run-card.json optional
-    }
-    if (outcome !== "pass" || totalStages === 0 || stagesPassed < totalStages) {
-      const rescue = await resolvePiReviewRescue(runDir, summaryObj, cardObj);
-      if (rescue) {
-        outcome = "pass";
-        status = "passed";
-        hasCardTerminal = true;
-        stageGoalFallback ??= rescue.retryStageGoal;
-        if (totalStages === 0) {
-          if (rescue.counts) {
-            totalStages = rescue.counts.activeCount;
-            stagesPassed = rescue.counts.completedPassed;
-            verifiedStages = rescue.counts.verifiedStages;
-            executedUnverifiedStages = rescue.counts.executedUnverifiedStages;
-          } else if (rescue.fallbackTotal > 0) {
-            totalStages = rescue.fallbackTotal;
-            stagesPassed = Math.max(rescue.fallbackPassed, rescue.fallbackTotal);
-            verifiedStages = stagesPassed;
-            executedUnverifiedStages = 0;
-          }
-        } else if (stagesPassed < totalStages) {
-          stagesPassed = totalStages;
-          verifiedStages = Math.max(verifiedStages, totalStages - executedUnverifiedStages);
-        }
-        if (!hasVideo && rescue.retryVideoPath) {
-          const rv = path.resolve(runDir, rescue.retryVideoPath);
-          if (rv.startsWith(`${path.resolve(runDir)}${path.sep}`)) {
-            hasVideo = await nonEmptyFileExists(rv);
-          }
-        }
-      }
-    }
-    const isActive = Boolean(opts.activeRunIds?.has(entry.name));
-    const lowerStatus = status.toLowerCase();
-    const isTerminal =
-      !isActive &&
-      (hasSummary || hasCardTerminal) &&
-      lowerStatus !== "running" &&
-      lowerStatus !== "compiling" &&
-      lowerStatus !== "unknown" &&
-      (outcome !== null || lowerStatus === "interrupted" || lowerStatus === "stopped");
-    if (!isTerminal) {
-      status = "running";
-      outcome = null;
-    } else if (outcome === null) {
-      outcome = "fail";
-    }
-    if (title === null) {
-      const goalRaw = await readFile(path.join(runDir, "goal.txt"), "utf8").catch(() => "");
-      title = cleanTitle(goalRaw, entry.name);
-    }
-    title ??= stageGoalFallback;
-    const summaryMeta = asRec(summaryObj.meta) ?? {};
-    const cardMeta = asRec(cardObj.meta) ?? {};
-    const explicitTotalWallMs = finiteNum(
-      summaryObj.total_wall_ms ??
-        summaryObj.totalWallMs ??
-        summaryMeta.total_wall_ms ??
-        summaryMeta.totalWallMs ??
-        cardObj.total_wall_ms ??
-        cardObj.totalWallMs ??
-        cardMeta.total_wall_ms ??
-        cardMeta.totalWallMs,
-    );
-    const derivedTotalWallSec = deriveTotalWallSec(cardObj, cardMeta, summaryObj, summaryMeta);
-    const totalWallSec = derivedTotalWallSec ?? (explicitTotalWallMs !== null ? explicitTotalWallMs / 1000 : null);
-    const totalWallMs = explicitTotalWallMs !== null
-      ? Math.round(explicitTotalWallMs)
-      : totalWallSec !== null
-        ? Math.round(totalWallSec * 1000)
-        : null;
-    const setupWallSec = finiteNum(
-      summaryMeta.setup_sec ?? summaryMeta.setup_wall_sec ?? summaryObj.setup_sec ?? cardMeta.setup_sec ?? cardObj.setup_sec,
-    );
-    const explicitSetupWallMs = finiteNum(
-      summaryObj.setup_wall_ms ?? summaryMeta.setup_wall_ms ?? cardObj.setup_wall_ms ?? cardMeta.setup_wall_ms,
-    );
-    const setupWallMs = explicitSetupWallMs !== null
-      ? Math.round(explicitSetupWallMs)
-      : setupWallSec !== null
-        ? Math.round(setupWallSec * 1000)
-        : null;
-    const execWallMs = wallSec !== null ? Math.round(wallSec * 1000) : null;
-    const [hasReport, sizeBytes] = await Promise.all([
-      nonEmptyFileExists(path.join(runDir, "report.html")),
-      cardSizeBytes !== null ? Promise.resolve(cardSizeBytes) : computeDirSizeBytes(runDir),
-    ]);
-    results.push({
-      runId: entry.name,
-      runDir,
-      title: title ?? entry.name,
-      platform,
-      pluginId,
-      deviceId,
-      mtimeMs: info.mtimeMs,
-      createdAtMs: createdAtMs ?? Math.trunc(info.mtimeMs),
-      updatedAt: toIsoTimestampUtc(info.mtimeMs),
-      sizeBytes,
-      outcome,
-      status,
-      isTerminal,
-      stagesPassed,
-      verifiedStages,
-      executedUnverifiedStages,
-      totalStages,
-      wallSec,
-      totalWallSec,
-      ...(totalWallMs !== null ? { totalWallMs } : {}),
-      ...(setupWallMs !== null ? { setupWallMs } : {}),
-      ...(execWallMs !== null ? { execWallMs } : {}),
-      durationMs: totalWallMs ?? execWallMs,
-      hasVideo,
-      hasReport,
-    });
+    const resolved = await resolveRunEntry(path.join(runsDir, entry.name), entry.name, opts);
+    if (resolved) results.push(resolved);
   }
   results.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return limit > 0 ? results.slice(0, limit) : results;

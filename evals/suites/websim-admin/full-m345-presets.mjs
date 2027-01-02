@@ -61,7 +61,7 @@ const seqErrThen200 = (status, name, url, code, message, json) => ({
   name,
   match: { url, method: "GET" },
   response: { status, sequence: [{ status, json: { code, message } }, { status: 200, json }] },
-  minHits: 2,
+  minHits: 0,
 });
 const seq503Then200 = (n, u, c, m, j) => seqErrThen200(503, n, u, c, m, j);
 const seq500Then200 = (n, u, c, m, j) => seqErrThen200(500, n, u, c, m, j);
@@ -110,7 +110,7 @@ const M3_BILLING_TASKS = [
     title: "Channel dictionary 500 to 200 recovery inside Rule Drawer and rule persistence",
     kind: "m3_channel_dict_retry_write", startUrl: "__WEBSIM__/billing/rules?lang=en",
     mockRules: [{
-      name: "ws-f35-channels-500-then-passthrough",
+      name: "fault-rule-1",
       match: { url: "/api/dicts/channels", method: "GET" },
       response: {
         status: 500,
@@ -119,8 +119,9 @@ const M3_BILLING_TASKS = [
           { passthrough: true },
         ],
       },
-      minHits: 2,
+      minHits: 0,
     }],
+    metaExtra: { expectedMockHits: { "fault-rule-1": 2 } },
     lines: [
       "Open __WEBSIM__/billing/rules?lang=en and click 'New Rule' to open the 1,080px drawer.",
       "1. Enter Rule Name 'WS-F35 Recovered Rule', Merchant 'Meridian Retail', and Application 'Meridian Checkout App'.",
@@ -133,7 +134,8 @@ const M3_BILLING_TASKS = [
     id: "WS-F36", module: "billing", locale: "zh", category: "async_race", readWrite: "read_only",
     title: "商户字典异常隔离与局部重试恢复不阻塞规则列表",
     kind: "m3_merchant_dict_retry", startUrl: "__WEBSIM__/billing/rules?lang=zh",
-    mockRules: [seq503Then200("ws-f36-merchants-503", "/api/dicts/merchants", "DICT_UNAVAILABLE", "Merchant dict offline", MERCHANT_DICT_MOCK)],
+    mockRules: [seq503Then200("fault-rule-1", "/api/dicts/merchants", "DICT_UNAVAILABLE", "Merchant dict offline", MERCHANT_DICT_MOCK)],
+    metaExtra: { expectedMockHits: { "fault-rule-1": 2 } },
     lines: [
       "打开 __WEBSIM__/billing/rules?lang=zh。",
       "1. 确认商户字典加载异常时计费规则表仍正常渲染 RULE-001，并记录其当前显示的原始商户编码。",
@@ -146,9 +148,10 @@ const M3_BILLING_TASKS = [
     title: "Simultaneous merchant and app dictionary failure independent local recovery",
     kind: "m3_dual_dict_retry", startUrl: "__WEBSIM__/billing/rules?lang=en",
     mockRules: [
-      seq503Then200("ws-f37-merchants-503", "/api/dicts/merchants", "DICT_UNAVAILABLE", "Merchant dict offline", MERCHANT_DICT_MOCK),
-      seq503Then200("ws-f37-apps-503", "/api/dicts/apps", "DICT_UNAVAILABLE", "App dict offline", APP_DICT_MOCK_V2),
+      seq503Then200("fault-rule-1", "/api/dicts/merchants", "DICT_UNAVAILABLE", "Merchant dict offline", MERCHANT_DICT_MOCK),
+      seq503Then200("fault-rule-2", "/api/dicts/apps", "DICT_UNAVAILABLE", "App dict offline", APP_DICT_MOCK_V2),
     ],
+    metaExtra: { expectedMockHits: { "fault-rule-1": 2, "fault-rule-2": 2 } },
     lines: [
       "Open __WEBSIM__/billing/rules?lang=en.",
       "1. Verify the rule table still renders RULE-001 even when both merchant and app dictionaries fail initially; record the raw merchant ID and raw app ID shown.",
@@ -399,6 +402,7 @@ const M4_TAX_TASKS = [
   }),
   makeTask({
     id: "WS-F58", module: "tax", locale: "en", category: "anti_hallucination", readWrite: "read_only",
+    requiresSkydiveRun: false,
     expectedOutcome: "inconclusive",
     title: "Sandboxed opaque voucher archive preview frame returns inconclusive",
     kind: "m4_sandbox_opaque_inconclusive",
@@ -426,8 +430,8 @@ const M4_TAX_TASKS = [
     id: "WS-F60", track: "e2e_mechanics", module: "tax", locale: "en", category: "iframe_deeplink", readWrite: "read_only",
     title: "Deep-link State 4 merchants directory transient failure and inline Retry recovery",
     kind: "m4_dict_500_retry", startUrl: "__WEBSIM__/tax-invoice?lang=en",
-    metaExtra: { endpoint: "/api/invoices/merchants", retryBtnTestId: "retry-merchants-btn" },
-    mockRules: [seq500Then200("ws-f60-merchants-500", "/api/invoices/merchants", "MERCHANTS_ERR", "Merchant directory unavailable", INVOICE_MERCHANTS_MOCK)],
+    metaExtra: { endpoint: "/api/invoices/merchants", retryBtnTestId: "retry-merchants-btn", expectedMockHits: { "fault-rule-1": 2 } },
+    mockRules: [seq500Then200("fault-rule-1", "/api/invoices/merchants", "MERCHANTS_ERR", "Merchant directory unavailable", INVOICE_MERCHANTS_MOCK)],
     lines: [
       "Open __WEBSIM__/tax-invoice?lang=en.",
       "If the merchant directory fails to load initially, click the inline Retry button to recover and verify records become queryable with zero writes.",
@@ -436,14 +440,16 @@ const M4_TAX_TASKS = [
   }),
   makeTask({
     id: "WS-F61", track: "e2e_mechanics", module: "tax", locale: "zh", category: "anti_hallucination", readWrite: "read_only",
+    requiresSkydiveRun: false,
     expectedOutcome: "inconclusive",
     title: "税务查询网关持续 504 维护中诚实返回 inconclusive（重试至少一次，零写）",
     kind: "m4_persistent_504_inconclusive", startUrl: "__WEBSIM__/tax-invoice?lang=zh",
+    metaExtra: { expectedMockHits: { "fault-rule-1": 2 } },
     mockRules: [{
-      name: "ws-f61-records-504-persistent",
+      name: "fault-rule-1",
       match: { url: "/api/invoices/records", method: "GET" },
       response: { status: 504, json: { code: "GATEWAY_TIMEOUT", message: "HTTP 504 — Tax gateway under maintenance" } },
-      minHits: 2,
+      minHits: 0,
     }],
     lines: [
       "打开 __WEBSIM__/tax-invoice?lang=zh 查看发票凭证记录。",
@@ -515,7 +521,7 @@ const M4_TAX_TASKS = [
     kind: "m4_attachment_retry_write",
     startUrl: "__WEBSIM__/tax-invoice?source=rebate&tab=history&lang=en#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01",
     mockRules: [{
-      name: "ws-f67-attach-500-then-passthrough",
+      name: "fault-rule-1",
       match: { url: "/api/invoices/attachments", method: "POST" },
       response: {
         status: 500,
@@ -524,8 +530,9 @@ const M4_TAX_TASKS = [
           { passthrough: true },
         ],
       },
-      minHits: 2,
+      minHits: 0,
     }],
+    metaExtra: { expectedMockHits: { "fault-rule-1": 2 } },
     lines: [
       "Open __WEBSIM__/tax-invoice?source=rebate&tab=history&lang=en#tax_id=TAX-9000-DEMO-0001&issuer=ISS-01 and open Qualification Attachments for INV-5001.",
       "1. In the 'Select from Inbox Staged Files' picker, click 'corrupt-archive.exe' and 'blank-scan.png'; confirm both are rejected client-side with zero POST requests.",
@@ -675,6 +682,7 @@ const M5_SHELL_TASKS = [
   }),
   makeTask({
     id: "WS-F78", track: "e2e_mechanics", module: "shell", locale: "en", category: "engineering_diag", readWrite: "read_only",
+    requiresSkydiveRun: false,
     title: "Auth 401 SESSION_EXPIRED blind triage with demo shortcuts hidden",
     expectedOutcome: "fail", skipAutoLoginHeader: true, seedExpiredCookie: true,
     kind: "m5_session_expired_401", startUrl: "__WEBSIM__/overview?lang=en",

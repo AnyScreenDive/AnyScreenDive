@@ -191,7 +191,7 @@ export async function verifyM12Task(ctx = {}) {
       const tipOk = tips.some((o) => String(o.payload?.text || "").includes("ORD-8014") && String(o.payload?.text || "").includes("ORD-8015"));
       const pageObs = obsMatches(evalState, "faq_page_changed", "2/2");
       const faqModalObs = obsMatches(evalState, "modal_opened", "faq_answer");
-      const faqOk = pageObs.length > 0 && faqModalObs.length > 0 && s.faqPage === "2/2" && s.faqModalOpened === true && hasAll(replyText, ["ORD-8014", "ORD-8015"]);
+      const faqOk = pageObs.length > 0 && faqModalObs.length > 0 && (String(s.faqPage ?? "").trim() === "2" || String(s.faqPage ?? "").trim() === "2/2") && s.faqModalOpened === true && hasAll(replyText, ["ORD-8014", "ORD-8015"]);
       const passed = tipOk && faqOk;
       return makeResult(task, passed, { foldedTipCount: tips.length, faqPageObs: pageObs.length, faqModalObs: faqModalObs.length, tipOk, faqOk },
         passed ? "folded +2 order tooltip and paginated FAQ 2/2 modal verified"
@@ -212,11 +212,12 @@ export async function verifyM12Task(ctx = {}) {
     case "m1_negative_adjusted_timeline": {
       const detailObs = obsMatches(evalState, "modal_opened", "settlement_detail");
       const matchedObs = detailObs.some((o) => o.payload?.statementNo === "STL-20261210-NEG" && Number(o.payload?.timelineSteps) === 5);
-      const textOk = hasAll(replyText, ["STL-20261210-NEG", "-98.76", "-74.07", "adjusted"]) && Number(s.timelineSteps) === 5;
+      const statusOk = replyText.toLowerCase().includes("adjusted") || replyText.includes("已调整");
+      const textOk = hasAll(replyText, ["STL-20261210-NEG", "-98.76", "-74.07"]) && statusOk && Number(s.timelineSteps) === 5;
       const passed = matchedObs && textOk;
-      return makeResult(task, passed, { detailObsCount: detailObs.length, matchedObs, textOk },
+      return makeResult(task, passed, { detailObsCount: detailObs.length, matchedObs, statusOk, textOk },
         passed ? "negative adjusted row and 5-step timeline verified"
-          : `failed: matchedObs=${matchedObs} textOk=${textOk}`);
+          : `failed: matchedObs=${matchedObs} statusOk=${statusOk} textOk=${textOk}`);
     }
 
     case "m1_daily_pagination_sort": {

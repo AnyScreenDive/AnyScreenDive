@@ -280,6 +280,7 @@ export function createHostTools(
         taskTimeoutSec,
       });
       if (taskDeadlineMs !== null && !budget.sufficient) {
+        ctx.onSkydiveBudgetRefused?.();
         const taskRemainingSec = Math.round(Math.max(0, budget.remainingSec ?? 0) * 10) / 10;
         const minRequiredSec = budget.minRequiredSec;
         const message = `Insufficient remaining task budget (${taskRemainingSec}s remaining, minimum ${minRequiredSec}s required to start a Skydive run).`;
@@ -404,6 +405,10 @@ export function createHostTools(
           clearTimeout(cardTimer);
           cardTimer = null;
         }
+        ctx.onSkydiveCompleted?.({
+          remainingSec: computeTaskRemainingSec(ctx.getTaskDeadlineMs?.() ?? taskDeadlineMs),
+          taskTimeoutSec: ctx.getTaskTimeoutSec?.() ?? taskTimeoutSec,
+        });
       }
       if (result.hasWriteAction) {
         const attempted = result.card?.attemptedWriteTools?.length

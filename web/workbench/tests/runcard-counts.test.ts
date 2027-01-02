@@ -26,8 +26,10 @@ import {
 } from "../src/chat/components/videoScrubberMath.ts";
 import {
   beginReportDetailRequest,
+  buildActiveReportFromDetail,
   createReportDetailState,
   formatReportTitle,
+  mergeReportItemWithDetail,
   nextSelectedRunIdAfterDelete,
   pruneDeletedSelection,
   pruneSelectionToExisting,
@@ -35,8 +37,10 @@ import {
   resolveOutcome,
   resolveReportDetailFailure,
   resolveReportDetailSuccess,
+  resolveReportWallDisplay,
   resolveStageRatio,
   selectDetailForActiveRun,
+  type ReportDetailPayload,
 } from "../src/components/reportHistoryState.ts";
 import { i18n, setAppLanguage } from "../src/i18n/index.ts";
 
@@ -652,5 +656,122 @@ describe("retry video dedup, real duration, 0-100% retry timeline, and supersede
       outcome: "fail",
     };
     assert.equal(classifyAssertionEntryBucket({ stage: failedTail, card: failedCard }), "attention");
+  });
+
+  it("prioritizes detail.resolved over stale raw summary/runCard for rescued runs and falls back when absent", () => {
+    const rescuedDetail: ReportDetailPayload = {
+      runId: "run-rescued",
+      hasVideo: true,
+      videoUrl: "/api/v1/reports/run-rescued/artifacts/recording.mp4",
+      resolved: {
+        runId: "run-rescued",
+        title: "Rescued checkout flow",
+        platform: "web",
+        pluginId: "chrome-cdp",
+        deviceId: "browser-1",
+        mtimeMs: 1700000100000,
+        createdAtMs: 1700000000000,
+        updatedAt: "2027-01-01T00:00:00.000Z",
+        sizeBytes: 2048,
+        outcome: "pass",
+        status: "passed",
+        isTerminal: true,
+        stagesPassed: 3,
+        verifiedStages: 2,
+        executedUnverifiedStages: 1,
+        totalStages: 3,
+        wallSec: 37,
+        totalWallSec: 42,
+        totalWallMs: 42_000,
+        setupWallMs: 5_000,
+        execWallMs: 37_000,
+        durationMs: 37_000,
+        hasVideo: true,
+        hasReport: true,
+      },
+      summary: {
+        title: "adhoc",
+        outcome: "fail",
+        status: "failed",
+        passed_stages: 0,
+        total_stages: 0,
+        totalWallMs: 99_000,
+        stages: [
+          { stage_index: 1, status: "fail" },
+          { stage_index: 2, status: "fail" },
+        ],
+      },
+      runCard: {
+        outcome: "fail",
+        status: "failed",
+        stages: [{ stage_index: 1, status: "fail" }],
+      },
+    };
+
+    const active = buildActiveReportFromDetail("run-rescued", rescuedDetail);
+    assert.equal(resolveOutcome(active), "pass");
+    assert.equal(active.title, "Rescued checkout flow");
+    assert.equal(active.platform, "web");
+    assert.equal(active.stagesPassed, 3);
+    assert.equal(active.totalStages, 3);
+    assert.deepEqual(resolveStageRatio(active, rescuedDetail), { passed: 3, total: 3, unverified: 1 });
+    assert.deepEqual(resolveReportWallDisplay(active, rescuedDetail), {
+      label: "42.0s",
+      breakdown: "Setup 5.0s + Exec 37.0s",
+    });
+
+    const staleListItem = {
+      id: "run-rescued",
+      runId: "run-rescued",
+      title: "adhoc",
+      verdict: "fail",
+      outcome: "fail",
+      status: "failed",
+      stagesPassed: 0,
+      totalStages: 2,
+      createdAt: "",
+    };
+    assert.deepEqual(formatReportTitle(staleListItem, rescuedDetail), {
+      title: "Rescued checkout flow",
+      isFallbackId: false,
+    });
+    const merged = mergeReportItemWithDetail(staleListItem, rescuedDetail);
+    assert.equal(resolveOutcome(merged), "pass");
+    assert.equal(merged.stagesPassed, 3);
+    assert.equal(merged.totalStages, 3);
+    assert.equal(mergeReportItemWithDetail(staleListItem, { runId: "other-run", resolved: rescuedDetail.resolved }), staleListItem);
+
+    const zeroStageRescued: ReportDetailPayload = {
+      ...rescuedDetail,
+      resolved: { ...rescuedDetail.resolved!, totalStages: 0, stagesPassed: 0, executedUnverifiedStages: 0 },
+    };
+    assert.equal(resolveStageRatio(active, zeroStageRescued), null);
+
+    const execOnlyWall: ReportDetailPayload = {
+      ...rescuedDetail,
+      resolved: { ...rescuedDetail.resolved!, totalWallMs: null, totalWallSec: null, setupWallMs: null, execWallMs: 5_000 },
+    };
+    assert.deepEqual(resolveReportWallDisplay(active, execOnlyWall), { label: "5.0s" });
+
+    const legacyDetail: ReportDetailPayload = {
+      runId: "run-legacy",
+      hasVideo: false,
+      summary: {
+        goal: "Legacy failed checkout",
+        outcome: "fail",
+        status: "failed",
+        platform: "android",
+        total_stages: 2,
+        passed_stages: 1,
+        wallSec: 12.5,
+      },
+    };
+    const legacyActive = buildActiveReportFromDetail("run-legacy", legacyDetail);
+    assert.equal(resolveOutcome(legacyActive), "fail");
+    assert.equal(legacyActive.title, "Legacy failed checkout");
+    assert.equal(legacyActive.platform, "android");
+    assert.deepEqual(resolveStageRatio(legacyActive, legacyDetail), { passed: 1, total: 2, unverified: 0 });
+    assert.deepEqual(resolveReportWallDisplay(legacyActive, legacyDetail), { label: "12.5s" });
+    assert.equal(mergeReportItemWithDetail(staleListItem, legacyDetail), staleListItem);
   });
 });
