@@ -538,6 +538,11 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
     toolErrorCount,
     maxToolResultBytes,
   };
+  const appTransitions = Array.isArray(tel.appTransitions) ? tel.appTransitions : [];
+  const distinctAppsVisited =
+    typeof tel.distinctAppsVisited === "number" && Number.isFinite(tel.distinctAppsVisited) && tel.distinctAppsVisited >= 0
+      ? Math.trunc(tel.distinctAppsVisited)
+      : new Set(appTransitions).size;
   return {
     taskId: t.id ?? "unknown", suiteId: t.suiteId ?? null, title: t.title ?? "", track, targetKind: t.targetKind ?? "",
     expectedOutcome, hasWriteAction, app: facets.app, site: facets.site, module: facets.module,
@@ -564,6 +569,7 @@ export function scoreTaskRun({ task, execResult, telemetry, verifyResult, env } 
       navigationStepLatenciesMs: navigationLatencies.slice(0, 200),
       hasValidFrames, hasValidRecording: Boolean(tel.hasValidRecording),
       runOutcome: tel.runOutcome ?? null, artifacts,
+      appTransitions, distinctAppsVisited,
       sessionAvailable, telemetryAvailable, telemetryError, sessionError, sessionSource,
       runIds, runCount, interruptedRunIds, telemetryWarnings,
     },
@@ -782,7 +788,7 @@ export function aggregateSuiteResults(taskRecords = [], meta = {}) {
   };
   const totalTasks = records.length;
   const passedTasks = records.filter(isRecordPassed).length;
-  const costSummary = summarizeSuiteCost(records, passedTasks);
+  const costSummary = summarizeSuiteCost(records, passedTasks, process.env, { suiteId: meta?.suiteId });
   return {
     meta: meta && typeof meta === "object" ? meta : {},
     totalTasks, passedTasks, overallPassRate: totalTasks > 0 ? round4(passedTasks / totalTasks) : 0,

@@ -1,8 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   HEALTH_WEIGHTS,
   RED_LINE_DIMENSION_CAPS,
@@ -11,10 +15,15 @@ import {
   scoreTaskRun,
 } from "../sdk/scorer.mjs";
 import { collectTelemetry } from "../sdk/telemetry.mjs";
-import { buildPerTaskSummary, extractTaskAppTransitions } from "../run.mjs";
+import { buildPerTaskSummary, buildTaskSummaries, extractTaskAppTransitions } from "../run.mjs";
 import { calculateTaskCost, resolveModelPricing, summarizeSuiteCost } from "../sdk/pricing.mjs";
 import { appendTaskRecord, detailsPath, loadTaskRecords, writeReports } from "../sdk/reporter.mjs";
 import { pickPageTarget as pickSdkTarget } from "../sdk/har-recorder.mjs";
+import { runCliTask, runSuite } from "../sdk/index.mjs";
+import { websimAdminSuite } from "../suites/websim-admin/index.mjs";
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const baseTask = (overrides = {}) => ({
   id: "task-1", suiteId: "suite-x", title: "Base task", track: "official", targetKind: "web",
@@ -690,4 +699,228 @@ test("evals/run.mjs exposes appTransitions and distinctAppsVisited cleanly with 
     extractTaskAppTransitions({ telemetry: { appTransitions: ["com.one.app", "com.two.app"] } }),
     { appTransitions: ["com.one.app", "com.two.app"], distinctAppsVisited: 2 },
   );
+});
+
+test("scoreTaskRun persists appTransitions in telemetry and buildTaskSummaries skips disk rescan", async () => {
+  const rec = scoreTaskRun({
+    task: baseTask({ id: "t-inline" }),
+    execResult: baseExec({ taskId: "t-inline", runId: "run-nonexistent" }),
+    telemetry: baseTelemetry({ appTransitions: ["dev.omnilife.app", "com.example.fakewechat"], distinctAppsVisited: 2 }),
+    verifyResult: baseVerify(),
+  });
+  assert.deepEqual(rec.telemetry.appTransitions, ["dev.omnilife.app", "com.example.fakewechat"]);
+  assert.equal(rec.telemetry.distinctAppsVisited, 2);
+
+  // Even if captured execResult carries contradictory sessionJson, inline record.telemetry wins without rescanning.
+  const emptyRec = scoreTaskRun({
+    task: baseTask({ id: "t-empty" }),
+    execResult: baseExec({ taskId: "t-empty", runId: "run-skip" }),
+    telemetry: baseTelemetry({ appTransitions: [], distinctAppsVisited: 0 }),
+    verifyResult: baseVerify(),
+  });
+  const captured = new Map([
+    ["t-empty", {
+      dataDir: "/nonexistent-dir-should-not-be-read",
+      execResult: {
+        runId: "run-skip",
+        sessionJson: { messages: [{ role: "assistant", toolCalls: [{ toolName: "osp_usb_android_open_app", args: { package: "should.not.scan" } }] }] },
+      },
+    }],
+  ]);
+  const summaries = await buildTaskSummaries([rec, emptyRec], captured);
+  assert.deepEqual(summaries[0].appTransitions, ["dev.omnilife.app", "com.example.fakewechat"]);
+  assert.equal(summaries[0].distinctAppsVisited, 2);
+  assert.deepEqual(summaries[1].appTransitions, []);
+  assert.equal(summaries[1].distinctAppsVisited, 0);
+});
+
+test("runSuite aborts cleanly with cleanup, supports standalone retryFailed, and forwards hostToolsMode & onQuestion signal", async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "asd-v14c-"));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const dataDir = path.join(tmpDir, "data");
+  await fsp.mkdir(dataDir, { recursive: true });
+  const fakeCli = path.join(tmpDir, "fake-cli.mjs");
+  const argsLog = path.join(tmpDir, "args.jsonl");
+  await fsp.writeFile(
+    fakeCli,
+    `import fs from "node:fs";
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "sessions") {
+  console.log(JSON.stringify({ ok: true, session: { id: "s1", messages: [] } }));
+  process.exit(0);
+}
+if (args.includes("--answer-file")) {
+  console.log(JSON.stringify({ ok: true, status: "done", sessionId: "s1", assistantText: "confirmed" }));
+  process.exit(0);
+}
+const pf = args[args.indexOf("--prompt-file") + 1];
+const prompt = fs.readFileSync(pf, "utf8");
+if (prompt === "ASK_ME") {
+  console.log(JSON.stringify({ ok: true, status: "needs_input", sessionId: "s1", pendingQuestion: { prompt: "ok?" } }));
+  process.exit(3);
+}
+if (prompt === "COLD_STOP") {
+  // Simulate cold-start Core writing app-control.json AFTER runCliTask started
+  fs.writeFileSync(
+    process.env.TEST_CONTROL_FILE,
+    JSON.stringify({ bindHost: "127.0.0.1", port: Number(process.env.TEST_STOP_PORT), protocol: "http", token: "cold-tok" }),
+  );
+  setTimeout(() => process.exit(0), 10000);
+} else {
+  console.log(JSON.stringify({ ok: true, status: "done", sessionId: "s1", assistantText: prompt }));
+  process.exit(0);
+}
+`,
+    "utf8",
+  );
+
+  // 1. Cold-start timeout/abort re-reads app-control.json and fires /api/v1/tasks/stop
+  let stopHits = 0;
+  let stopAuth = "";
+  let cleanupToolHits = 0;
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/api/v1/tasks/stop" && req.method === "POST") {
+      stopHits += 1;
+      stopAuth = String(req.headers.authorization ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/api/v1/devices/chrome-cdp/d1/tools/chrome-cdp/clear_http_mock" && req.method === "POST") {
+      cleanupToolHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: { cleared: true } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => srv.close());
+  const stopPort = srv.address().port;
+  const controlFile = path.join(dataDir, "app-control.json");
+  const acCold = new AbortController();
+  const coldPromise = runCliTask(
+    { id: "cold-1", prompt: "COLD_STOP", timeoutSec: 5 },
+    {
+      target: { pluginId: "chrome-cdp", deviceId: "d1" },
+      cliEntry: fakeCli,
+      dataDir,
+      signal: acCold.signal,
+      env: { TEST_CONTROL_FILE: controlFile, TEST_STOP_PORT: String(stopPort) },
+    },
+  );
+  for (let i = 0; i < 60; i += 1) {
+    try {
+      await fsp.access(controlFile);
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+  acCold.abort(new Error("stop now"));
+  await coldPromise;
+  assert.equal(stopHits, 1);
+  assert.equal(stopAuth, "Bearer cold-tok");
+
+  // 2. onQuestion receives signal + task.hostToolsMode overrides opts.hostToolsMode + abort stops scheduling with cleanup
+  const seenQuestionSignals = [];
+  const cleaned = [];
+  const started = [];
+  const acSuite = new AbortController();
+  const outDir = path.join(tmpDir, "out");
+  const suite = {
+    id: "v14c-suite",
+    name: "V14C Test",
+    defaultPreset: "curated",
+    presets: { curated: { description: "test" } },
+    async listTasks() {
+      return [
+        {
+          id: "T1", suiteId: "v14c-suite", title: "T1", track: "official", targetKind: "web",
+          prompt: "ASK_ME", timeoutSec: 15, requiresSkydiveRun: false, hostToolsMode: "none",
+          answerPolicy: {
+            mode: "handler",
+            async onQuestion(qCtx) {
+              seenQuestionSignals.push(qCtx.signal);
+              return { answer: "yes" };
+            },
+          },
+          meta: {},
+        },
+        {
+          id: "T2", suiteId: "v14c-suite", title: "T2", track: "official", targetKind: "web",
+          prompt: "SHOULD_NOT_RUN", timeoutSec: 15, requiresSkydiveRun: false, meta: {},
+        },
+      ];
+    },
+    async prepareTask(task, ctx) {
+      started.push(task.id);
+      return {
+        cleanup: async () => {
+          cleaned.push(task.id);
+          acSuite.abort(new Error("halt after T1"));
+          await ctx.callDeviceTool("chrome-cdp", "clear_http_mock", {});
+        },
+      };
+    },
+    async verifyTask(task) {
+      return { passed: task.id === "T1", metricName: "SR", metricValue: task.id === "T1" ? 1 : 0 };
+    },
+  };
+  const res1 = await runSuite(suite, {
+    preset: "curated",
+    targets: { web: { pluginId: "chrome-cdp", deviceId: "d1" } },
+    outDir,
+    cliEntry: fakeCli,
+    dataDir,
+    hostToolsMode: "full",
+    signal: acSuite.signal,
+    quiet: true,
+  });
+  assert.deepEqual(started, ["T1"]);
+  assert.deepEqual(cleaned, ["T1"]);
+  assert.equal(cleanupToolHits, 1);
+  assert.equal(seenQuestionSignals.length, 1);
+  assert.equal(seenQuestionSignals[0], acSuite.signal);
+  assert.equal(res1.executed, 1);
+  const loggedArgs = (await fsp.readFile(argsLog, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+  const t1Args = loggedArgs.filter((a) => a[0] === "task" && a.includes("--host-tools"));
+  assert.ok(t1Args.some((a) => a[a.indexOf("--host-tools") + 1] === "none"));
+
+  // 3. Standalone retryFailed (without resume: true) preserves passed T1 and runs only remaining T2
+  started.length = 0;
+  const res2 = await runSuite(suite, {
+    preset: "curated",
+    targets: { web: { pluginId: "chrome-cdp", deviceId: "d1" } },
+    outDir,
+    cliEntry: fakeCli,
+    dataDir,
+    retryFailed: true,
+    quiet: true,
+  });
+  assert.deepEqual(started, ["T2"]);
+  assert.equal(res2.executed, 1);
+  assert.equal(res2.skipped, 1);
+
+  // 4. evals/run.mjs CLI: --host-tools validation, device-less --check-env, and websimAdminSuite.listTasks({ websimUrl })
+  const badHostTools = await execFileAsync(
+    process.execPath,
+    [path.join(REPO_ROOT, "evals", "run.mjs"), "--suite", "websim-admin", "--dry-run", "--host-tools", "bogus"],
+  ).then(() => null, (err) => err);
+  assert.equal(badHostTools?.code, 2);
+
+  const wsTasks = await websimAdminSuite.listTasks({ preset: "curated", limit: 1, websimUrl: "http://127.0.0.1:49999" });
+  assert.ok(wsTasks[0].meta.baseUrl === "http://127.0.0.1:49999");
+
+  const checkEnvRes = await execFileAsync(
+    process.execPath,
+    [path.join(REPO_ROOT, "evals", "run.mjs"), "--suite", "websim-admin", "--check-env"],
+    { env: { ...process.env, WEBSIM_ADMIN_URL: "http://127.0.0.1:1" } },
+  ).then((r) => ({ code: 0, stdout: r.stdout }), (err) => ({ code: err.code, stdout: err.stdout }));
+  assert.equal(checkEnvRes.code, 1);
+  const parsedEnv = JSON.parse(checkEnvRes.stdout);
+  assert.equal(parsedEnv.ok, false);
+  assert.ok(Array.isArray(parsedEnv.checks) && parsedEnv.checks.some((c) => c.name === "websim_health"));
 });
