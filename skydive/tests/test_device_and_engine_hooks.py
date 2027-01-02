@@ -873,7 +873,10 @@ def test_objective_action_observations_and_cycle_signal() -> None:
 def test_dom_feedback_preserves_tag_and_in_stage_image_compaction() -> None:
     from skydive_agent.types import ScreenFrame
 
-    from skydive_ext.devices._feedback import extract_dom_state_signature, format_dom_element_feedback
+    from skydive_ext.devices._feedback import (
+        extract_dom_state_signature,
+        format_dom_element_feedback,
+    )
     from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime
 
     els = [{"tag": "select", "text": "Priority", "value": "p1", "selectedText": "High", "options": [{"label": "Low"}, {"label": "High", "selected": True}]}]

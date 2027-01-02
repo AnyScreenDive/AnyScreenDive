@@ -1,11 +1,5 @@
 /** JSON-aware tool-data trimming: shrinks auxiliary arrays/fields before touching primary text slices. */
 
-function asRec(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function jsonLength(value: unknown): number {
   try {
     return JSON.stringify(value)?.length ?? 0;

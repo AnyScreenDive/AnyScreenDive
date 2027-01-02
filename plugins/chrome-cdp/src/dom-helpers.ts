@@ -451,7 +451,7 @@ export function extractPageFormControls(root: any): { controls: PageFormControlS
     }
     return undefined;
   };
-  const valueOf = (el: any, control: any) => {
+  const controlValueOf = (el: any, control: any) => {
     const target = control || el;
     if (!target || target.nodeType !== 1) return undefined;
     const t = tagOf(target);
@@ -546,7 +546,7 @@ export function extractPageFormControls(root: any): { controls: PageFormControlS
       }
       repeatCounts.set(rKey, seenCount + 1);
     }
-    const value = valueOf(el, control);
+    const value = controlValueOf(el, control);
     if (value !== undefined) item.value = value;
     const checked = checkedOf(el, control);
     if (typeof checked === "boolean") item.checked = checked;

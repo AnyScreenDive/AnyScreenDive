@@ -357,7 +357,7 @@ test("run_skydive_case relays live runCard progress and reports max_steps withou
     .map((u) => u.details as Record<string, unknown> | undefined)
     .find((d) => d && d.runCard && (d.runCard as { status?: string }).status === "running");
   assert.ok(liveDetails, "expected a live tool_call_progress update carrying runCard");
-  assert.equal((liveDetails?.runCard as { runId?: string }).runId, "run-live");
+  assert.equal((liveDetails.runCard as { runId?: string } | undefined)?.runId, "run-live");
   assert.ok(pushedCards.length >= 2);
   assert.equal(pushedCards.at(-1)?.runId, "run-live");
   const summaryText = reply.content[0]?.type === "text" ? reply.content[0].text : "";
@@ -502,8 +502,8 @@ test("run_skydive_case exposes local frame paths and honest retry facts while ke
   assert.equal(parsed.retryWallSec, 5.5);
   const stages = parsed.stages as Array<Record<string, unknown>>;
   assert.equal(stages[0]?.evidenceFrame, "/tmp/runs/run-parent/frames/ckpt_S01_settled.jpg");
-  assert.equal((stages[0]?.frames as Record<string, string>).F1, "/tmp/runs/run-parent/frames/ckpt_S01_settled.jpg");
-  assert.equal((stages[0]?.assertions as Array<Record<string, unknown>>)[0]?.framePath, "/tmp/runs/run-parent/frames/kp_S01.jpg");
+  assert.equal((stages[0]?.frames as Record<string, string> | undefined)?.F1, "/tmp/runs/run-parent/frames/ckpt_S01_settled.jpg");
+  assert.equal((stages[0]?.assertions as Array<Record<string, unknown>> | undefined)?.[0]?.framePath, "/tmp/runs/run-parent/frames/kp_S01.jpg");
   assert.equal((parsed.ledger as Array<Record<string, unknown>>)[0]?.framePath, "/tmp/runs/run-parent/frames/ledger.jpg");
   const retryStages = parsed.retryStages as Array<Record<string, unknown>>;
   assert.equal(retryStages.length, 2);

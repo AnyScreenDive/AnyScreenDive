@@ -18,9 +18,6 @@ type Rec = Record<string, unknown>;
 const isRec = (value: unknown): value is Rec =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
 
-const asStr = (value: unknown): string | null =>
-  typeof value === "string" && value.trim() ? value.trim() : null;
-
 /** Root-relative paths, protocol URLs, and data/blob URLs are already resolved. */
 export function isExternalOrAbsoluteAssetUrl(raw: string): boolean {
   const trimmed = raw.trim();

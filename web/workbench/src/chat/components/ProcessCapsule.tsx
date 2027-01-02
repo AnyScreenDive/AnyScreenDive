@@ -68,7 +68,7 @@ export const ProcessCapsule = memo(function ProcessCapsule({ cluster, deviceKind
     }
     const caption = m.caption ? localizeScreenshotSummary(m.caption, deviceKind) : undefined;
     return { ...m, label, caption };
-  }), [cluster.mediaItems, deviceKind]);
+  }), [cluster.mediaItems, deviceKind, pick]);
   const lightboxImages = useMemo<LightboxImage[]>(
     () => mediaItems.map((m) => ({ src: m.url, label: m.label, caption: m.caption })),
     [mediaItems],

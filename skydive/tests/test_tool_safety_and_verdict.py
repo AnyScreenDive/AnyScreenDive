@@ -876,7 +876,11 @@ def test_page_changed_global_diff_wide_band_dom_state_and_readonly_tool() -> Non
     from PIL import ImageDraw
     from skydive_agent.types import ActionResult
 
-    from skydive_ext.engine._runtime_alerts import ExtActionResult, assess_page_change, visual_diff_ratio
+    from skydive_ext.engine._runtime_alerts import (
+        ExtActionResult,
+        assess_page_change,
+        visual_diff_ratio,
+    )
     from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime, _is_readonly_app_tool_result
 
     def _jpeg(img: Image.Image) -> bytes:
@@ -917,7 +921,10 @@ def test_page_changed_global_diff_wide_band_dom_state_and_readonly_tool() -> Non
 def test_inconclusive_consistency_and_auditor_parse_failure() -> None:
     from skydive_agent.types import ScreenFrame
 
-    from skydive_ext.engine._audit_helpers import format_frame_label_items, format_stage_actions_and_facts
+    from skydive_ext.engine._audit_helpers import (
+        format_frame_label_items,
+        format_stage_actions_and_facts,
+    )
     from skydive_ext.engine.replan_policy import detect_superseded_stage_indices
     from skydive_ext.engine.sidecar_auditor import SidecarAuditor
     from skydive_ext.report.schema import AuditResult, StageOutcome

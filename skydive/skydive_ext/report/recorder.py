@@ -26,7 +26,11 @@ from skydive_ext.report.schema import (
     RunSummary,
     StageOutcome,
 )
-from skydive_ext.report.verdict import FAILURE_KINDS, is_inconclusive_verdict, resolve_verification_state
+from skydive_ext.report.verdict import (
+    FAILURE_KINDS,
+    is_inconclusive_verdict,
+    resolve_verification_state,
+)
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CARD_EMIT_EVENTS = frozenset({"run_plan", "stage_outcome", "audit_result", "run_summary"})
