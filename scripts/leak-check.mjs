@@ -73,13 +73,28 @@ const INTERNAL_CI_TERMS = [
   j("gpt-6.1", "-sol"),
   j("gpt-6.2", "-astra"),
   j("qwen4-35b-a3b", "-skydive-q8"),
+  j("e2e-", "insight"),
+  j("e2e_", "insight"),
+  j("gar", "fish"),
+  j("tt", "net"),
+  j("byte", "gecko"),
+  j("cai", "jing"),
+  j("fxg-", "boe"),
+  j("fin", "growth"),
+  j("fop-", "boe"),
+  j("QIC", "账户"),
+  j("BANK_", "CCB_CQ"),
+  j("9288888", "22222222222"),
 ];
 const INTERNAL_CI_RE = new RegExp(`(${INTERNAL_CI_TERMS.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "i");
 const INTERNAL_WORD_RE = new RegExp(`\\b(${j("buy", "in")})\\b`, "i");
 const INTERNAL_ENV_RE = new RegExp(`\\b(${j("B", "OE")}|${j("P", "PE")})\\b`);
 
 const TRAILER_PREFIX_RE = new RegExp(`\\b${j("by", "ted")}-[a-z0-9][a-z0-9-]*`, "gi");
-const AI_CONTRIB_RE = new RegExp(`AI-Contribution:\\s*${j("by", "ted")}-`, "i");
+const AI_CONTRIB_RE = /\bAI-Contribution\b/i;
+const HOST_CLUSTER_PATH_RE = /\/data00\/|file:\/\/\/(?:data00|home|Users|root|mnt)\/|\]\(file:\/\/\//i;
+const LOCAL_USER_PATH_RE = /\/(?:home|Users)\/(?!(?:user|ubuntu|runner|node|dev|alice|bob|mv|very-long-username|example|test|admin|runneradmin)\b)[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\b|\/Users\/(?!(?:user|runner|dev|alice|bob|example|test)\b)[A-Za-z0-9._-]+\//;
+const CLUSTER_HOST_RE = /\bn\d{2}-\d{3}-\d{3}\b/i;
 const CORP_EMAIL_RE = new RegExp(`@(${CORP_DOMAINS.map((d) => d.replaceAll(".", "\\.")).join("|")})`, "i");
 const CORP_DOMAIN_RE = new RegExp(`\\b(${CORP_DOMAINS.map((d) => d.replaceAll(".", "\\.")).join("|")})\\b`, "i");
 const PRIVATE_REGISTRY_RE = new RegExp(`(${PRIVATE_REGISTRIES.map((d) => d.replaceAll(".", "\\.")).join("|")})`, "i");
@@ -173,6 +188,9 @@ function scanGitHistory(findings) {
       if (CORP_DOMAIN_RE.test(body)) {
         findings.push(`git:${sha.slice(0, 12)}: corporate domain in commit message`);
       }
+      if (HOST_CLUSTER_PATH_RE.test(body) || CLUSTER_HOST_RE.test(body)) {
+        findings.push(`git:${sha.slice(0, 12)}: local/internal host path or hostname in commit message`);
+      }
     }
   }
 
@@ -244,6 +262,18 @@ function scanFiles(findings) {
         const envHit = INTERNAL_ENV_RE.exec(line);
         if (envHit) {
           findings.push(`${loc}: internal environment term '${envHit[1]}'`);
+        }
+        const hostPathHit = HOST_CLUSTER_PATH_RE.exec(line);
+        if (hostPathHit) {
+          findings.push(`${loc}: forbidden host/local absolute path or file:// link '${hostPathHit[0]}'`);
+        }
+        const localUserHit = LOCAL_USER_PATH_RE.exec(line);
+        if (localUserHit) {
+          findings.push(`${loc}: forbidden developer home path '${localUserHit[0]}'`);
+        }
+        const clusterHostHit = CLUSTER_HOST_RE.exec(line);
+        if (clusterHostHit) {
+          findings.push(`${loc}: internal cluster hostname '${clusterHostHit[0]}'`);
         }
       }
 

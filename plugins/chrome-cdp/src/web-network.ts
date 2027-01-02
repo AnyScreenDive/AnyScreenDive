@@ -2,6 +2,7 @@ import {
   buildFetchPatterns,
   matchHttpMock,
   urlMatchesPattern,
+  urlQueryMatches,
   type HeaderRule,
   type HttpMockRule,
 } from "./network-matcher.ts";
@@ -54,7 +55,7 @@ interface InflightEntry {
   readonly startedAtMs: number;
 }
 
-function capString(value: unknown, max = 300): string {
+export function capString(value: unknown, max = 300): string {
   const s = typeof value === "string" ? value.trim() : "";
   return s.length <= max ? s : `${s.slice(0, max - 1)}…`;
 }
@@ -82,7 +83,13 @@ export class NetworkResponseLog {
     }
   }
 
-  query(filter: { urlPattern?: string; method?: string; status?: number; mocked?: boolean } = {}): NetworkResponseRecord[] {
+  query(filter: {
+    urlPattern?: string;
+    method?: string;
+    status?: number;
+    mocked?: boolean;
+    query?: Readonly<Record<string, string>>;
+  } = {}): NetworkResponseRecord[] {
     const pat = filter.urlPattern?.trim() ?? "";
     const meth = filter.method?.trim().toUpperCase() ?? "";
     return this.records.filter(
@@ -90,11 +97,18 @@ export class NetworkResponseLog {
         (!pat || urlMatchesPattern(r.url, pat)) &&
         (!meth || r.method.toUpperCase() === meth) &&
         (filter.status === undefined || r.status === filter.status) &&
-        (filter.mocked === undefined || r.mocked === filter.mocked),
+        (filter.mocked === undefined || r.mocked === filter.mocked) &&
+        urlQueryMatches(r.url, filter.query),
     );
   }
 
-  count(filter: { urlPattern?: string; method?: string; status?: number; mocked?: boolean } = {}): number {
+  count(filter: {
+    urlPattern?: string;
+    method?: string;
+    status?: number;
+    mocked?: boolean;
+    query?: Readonly<Record<string, string>>;
+  } = {}): number {
     return this.query(filter).length;
   }
 }
@@ -115,7 +129,7 @@ export class WebNetworkState {
   private readonly pendingMockedResponses = new Map<string, number[]>();
 
   private mockKey(url: string, method: string): string {
-    return `${method.toUpperCase()} ${capString(url, 300)}`;
+    return `${method.toUpperCase()} ${url.trim()}`;
   }
 
   markMockedResponse(url: string, method: string, nowMs = Date.now()): void {
@@ -304,7 +318,7 @@ export class WebNetworkState {
     }
     this.lastActivityMonoMs = performance.now();
     this.inflight.set(requestId, {
-      url: capString(req.url, 300),
+      url: typeof req.url === "string" ? req.url.trim() : "",
       method: String(req.method ?? "GET").toUpperCase(),
       resourceType: typeof params.type === "string" ? params.type : "Other",
       startedAtMonoMs: this.lastActivityMonoMs,
@@ -318,7 +332,8 @@ export class WebNetworkState {
     if (!requestId || !resp) return;
     const inf = this.inflight.get(requestId);
     const status = typeof resp.status === "number" ? resp.status : 0;
-    const url = capString(resp.url ?? inf?.url ?? "", 300);
+    const respUrl = typeof resp.url === "string" ? resp.url.trim() : "";
+    const url = respUrl || inf?.url || "";
     const method = inf?.method ?? "GET";
     this.lastActivityMonoMs = performance.now();
     if (this.consumeMockedResponse(url, method, nowMs)) return;
@@ -346,7 +361,7 @@ export class WebNetworkState {
     this.pushBounded(
       this.failedRequests,
       {
-        url: inf?.url ?? "",
+        url: capString(inf?.url ?? "", 300),
         method: inf?.method ?? "GET",
         resourceType: typeof params.type === "string" ? params.type : (inf?.resourceType ?? "Other"),
         errorText: capString(params.errorText ?? "loadingFailed", 160),

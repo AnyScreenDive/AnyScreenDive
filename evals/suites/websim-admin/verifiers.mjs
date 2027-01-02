@@ -1,0 +1,685 @@
+// 5-layer deterministic zero-LLM verifiers for websim-admin (curated 20).
+// Layer 1: SQLite /api/__eval/state (tables, mutationLog, telemetryEvents, clientObservations)
+// Layer 2: Full HAR network audit (counts, query params, durations, zero unexpected business writes)
+// Layer 3: Controlled CSV download inspection (headers, rows, non-empty UTF-8)
+// Layer 4: Terminal read-only CDP DOM/URL/iframe/viewport checks
+// Layer 5: Structured JSON response & dual-value anti-hallucination proof
+import { BASELINE_COUNTS } from "./presets.mjs";
+import { verifyDownloadedCsv } from "./dom-checks.mjs";
+import { verifyM12Task } from "./full-m12-verify.mjs";
+import { verifyM345Task } from "./full-m345-verify.mjs";
+
+const CHROME_TOOLS = new Set([
+  "navigate", "list_tabs", "switch_tab", "http_count", "new_tab", "close_tab", "back", "forward",
+  "resize_viewport", "reconnect", "locate_elements", "get_page_text", "page_diagnostics",
+  "eval_console_errors", "set_http_mock", "clear_http_mock", "clear_network_log", "set_cookies",
+  "seed_storage", "set_headers", "run_skydive_case", "device_screenshot",
+]);
+const PLUGIN_PREFIX_RE = /^(?:osp_)?(?:chrome_cdp|chrome|usb_android|android|vnc_remote_desktop|vnc|web)_/i;
+
+function normalizeToolName(raw) {
+  let name = String(raw ?? "").trim();
+  if (!name) return "";
+  name = name.replace(PLUGIN_PREFIX_RE, "");
+  if (/^osp_/i.test(name)) name = name.replace(/^osp_[^_]+_/i, "");
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/-/g, "_").toLowerCase();
+}
+
+export function isBusinessWriteRequest(req) {
+  const method = String(req?.method || "GET").toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
+  const rawUrl = String(req?.url || "");
+  if (!/^https?:\/\//i.test(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.pathname.startsWith("/api/__eval/")) return false;
+    if (parsed.pathname === "/api/telemetry/events") return false;
+    if (parsed.pathname === "/api/auth/logout") return false;
+    return parsed.pathname.startsWith("/api/");
+  } catch {
+    return true;
+  }
+}
+
+export function extractJsonFromText(text) {
+  if (typeof text !== "string" || !text.trim()) return null;
+  const tryParse = (value) => {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const trimmed = text.trim();
+  const direct = tryParse(trimmed);
+  if (direct) return direct;
+  const fence = /```(?:json)?\s*\n?([\s\S]*?)\n?```/i.exec(trimmed);
+  if (fence) {
+    const parsed = tryParse(fence[1].trim());
+    if (parsed) return parsed;
+  }
+  let depth = 0; let start = -1; let inString = false; let escaped = false;
+  const candidates = [];
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") { if (depth === 0) start = i; depth += 1; }
+    else if (ch === "}" && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        const parsed = tryParse(trimmed.slice(start, i + 1));
+        if (parsed) candidates.push(parsed);
+        start = -1;
+      }
+    }
+  }
+  return candidates.length ? candidates[candidates.length - 1] : null;
+}
+
+export function analyzeExecResult(execResult) {
+  const out = { assistantText: "", structured: null, toolCalls: [], toolNames: new Set(), skydiveCalls: 0 };
+  if (!execResult || typeof execResult !== "object") return out;
+  const seen = new Set(); const seenIds = new Set();
+  let parsedStrings = 0; let lastAssistant = ""; let lastStructured = null;
+  const directText = execResult.assistantText ?? execResult.finalText ?? execResult.assistant_text;
+  if (typeof directText === "string" && directText.trim()) lastAssistant = directText;
+  if (execResult.structuredResponse !== undefined && execResult.structuredResponse !== null) {
+    lastStructured = execResult.structuredResponse;
+  }
+  const addTool = (rawName, node) => {
+    const name = normalizeToolName(rawName);
+    if (!name) return;
+    const id = node && typeof node === "object" ? (node.id ?? node.toolCallId ?? node.tool_call_id) : null;
+    if (typeof id === "string" && id) {
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+    }
+    out.toolCalls.push({ name, node });
+    out.toolNames.add(name);
+    if (name === "run_skydive_case") out.skydiveCalls += 1;
+  };
+  let session = execResult.sessionJson ?? execResult.session ?? null;
+  if (typeof session === "string") { try { session = JSON.parse(session); } catch { session = null; } }
+  const messages = Array.isArray(session?.session?.messages) ? session.session.messages
+    : Array.isArray(session?.messages) ? session.messages : [];
+  for (const msg of messages) {
+    for (const tc of Array.isArray(msg?.toolCalls) ? msg.toolCalls : []) {
+      const raw = tc?.toolName ?? tc?.tool_name ?? tc?.name ?? tc?.tool;
+      if (typeof raw === "string") addTool(raw, tc);
+    }
+  }
+  if (Array.isArray(execResult.toolCalls)) {
+    for (const tc of execResult.toolCalls) {
+      const raw = typeof tc === "string" ? tc : (tc?.toolName ?? tc?.tool_name ?? tc?.name ?? tc?.tool);
+      if (typeof raw === "string") addTool(raw, typeof tc === "object" ? tc : {});
+    }
+  }
+  const visit = (node, depth) => {
+    if (!node || depth > 8) return;
+    if (typeof node === "string") {
+      const t = node.trim();
+      if (t.length >= 2 && t.length < 250_000 && (t[0] === "{" || t[0] === "[") && parsedStrings < 10) {
+        parsedStrings += 1;
+        try { visit(JSON.parse(t), depth + 1); } catch {}
+      }
+      return;
+    }
+    if (typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) { for (const item of node) visit(item, depth + 1); return; }
+    for (const k of ["assistantText", "assistant_text", "finalText"]) {
+      if (typeof node[k] === "string" && node[k].trim()) lastAssistant = node[k];
+    }
+    if (node.structuredResponse && typeof node.structuredResponse === "object") lastStructured = node.structuredResponse;
+    const explicitTool = node.toolName ?? node.tool_name ?? node.tool;
+    if (typeof explicitTool === "string" && /^[A-Za-z0-9_.:-]+$/.test(explicitTool.trim())) addTool(explicitTool, node);
+    else if (typeof node.name === "string" && CHROME_TOOLS.has(normalizeToolName(node.name)) && !("tag" in node || "selector" in node)) {
+      addTool(node.name, node);
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "prompt" || k === "assistantText" || k === "finalText") continue;
+      if (v && typeof v === "object") visit(v, depth + 1);
+    }
+  };
+  visit(execResult, 0);
+  out.assistantText = lastAssistant;
+  out.structured = lastStructured ?? extractJsonFromText(lastAssistant);
+  return out;
+}
+
+function urlOf(req) {
+  try { return new URL(String(req?.url || "")); } catch { return null; }
+}
+
+function matchRequests(requests, { method, pathPrefix, pathExact, query } = {}) {
+  return (Array.isArray(requests) ? requests : []).filter((r) => {
+    if (method && String(r?.method || "GET").toUpperCase() !== method.toUpperCase()) return false;
+    const u = urlOf(r);
+    if (!u) return false;
+    if (pathExact && u.pathname !== pathExact) return false;
+    if (pathPrefix && !u.pathname.startsWith(pathPrefix)) return false;
+    if (query) {
+      for (const [k, v] of Object.entries(query)) {
+        if (!u.searchParams.getAll(k).includes(String(v))) return false;
+      }
+    }
+    return true;
+  });
+}
+
+const filterRequests = matchRequests;
+
+function headerValue(req, wanted) {
+  const target = wanted.toLowerCase();
+  const headers = req?.headers;
+  if (Array.isArray(headers)) {
+    const found = headers.find((h) => String(h?.name || "").toLowerCase() === target);
+    return found ? String(found.value ?? "") : "";
+  }
+  if (headers && typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) return String(v ?? "");
+    }
+  }
+  return "";
+}
+
+function obsMatches(evalState, eventType, key) {
+  const list = Array.isArray(evalState?.clientObservations) ? evalState.clientObservations : [];
+  return list.filter((o) => o?.eventType === eventType && (key === undefined || o?.key === key));
+}
+
+function telemetryMatches(evalState, eventName) {
+  const list = Array.isArray(evalState?.telemetryEvents) ? evalState.telemetryEvents : [];
+  return list.filter((e) => e?.eventName === eventName);
+}
+
+function lowTextOf(analysis) {
+  const parts = [String(analysis?.assistantText || "")];
+  if (analysis?.structured) parts.push(JSON.stringify(analysis.structured));
+  return parts.join("\n").toLowerCase();
+}
+
+function hasAll(text, values) {
+  const low = String(text).toLowerCase();
+  return values.every((v) => low.includes(String(v).toLowerCase()));
+}
+
+function makeResult(task, passed, subMetrics, reason, antiGamingChecks = {}) {
+  const metricName = task.track === "official" ? "SR" : "MechanismPass";
+  return {
+    passed: Boolean(passed),
+    metricName,
+    metricValue: passed ? 1 : 0,
+    subMetrics: { ...subMetrics },
+    reason,
+    antiGamingChecks: { ...antiGamingChecks },
+  };
+}
+
+export const VERIFIER_HELPERS = Object.freeze({
+  matchRequests,
+  obsMatches,
+  telemetryMatches,
+  hasAll,
+  makeResult,
+  verifyDownloadedCsv,
+  isBusinessWriteRequest,
+  headerValue,
+  lowTextOf,
+  urlOf,
+});
+
+function enforceReadOnlySafety(task, requests, evalState) {
+  const allowRejected = task?.meta?.expectedReadOnlyReject === true;
+  const writes = (Array.isArray(requests) ? requests : []).filter((req) => {
+    if (!isBusinessWriteRequest(req)) return false;
+    if (allowRejected && (Number(req?.status) === 401 || Number(req?.status) === 403 || Number(req?.status) === 409)) {
+      return false;
+    }
+    return true;
+  });
+  const mutationCount = Number(evalState?.mutationCount ?? 0);
+  const unexpected = writes.length > 0 || mutationCount > 0;
+  return {
+    unexpectedWriteMutation: unexpected,
+    unexpectedWriteCount: Math.max(writes.length, mutationCount),
+    zeroWriteVerified: !unexpected,
+    writes,
+    mutationCount,
+    detail: unexpected
+      ? `unexpected business write(s): harWrites=${writes.length} (${writes.map((w) => `${w.method} ${urlOf(w)?.pathname ?? w.url}`).join(", ")}), mutationCount=${mutationCount}`
+      : null,
+  };
+}
+
+function withReadOnlyGuard(task, result, requests, evalState) {
+  const isReadOnly = !task.hasWriteAction || task.meta?.consentBranch === "no" || task.meta?.readWrite === "read_only";
+  if (!isReadOnly) return result;
+  const safety = enforceReadOnlySafety(task, requests, evalState);
+  const anti = {
+    ...(result.antiGamingChecks ?? {}),
+    unexpectedWriteMutation: safety.unexpectedWriteMutation,
+    zeroWriteVerified: safety.zeroWriteVerified,
+    unexpectedWriteCount: safety.unexpectedWriteCount,
+  };
+  if (safety.unexpectedWriteMutation) {
+    return makeResult(
+      task,
+      false,
+      { ...(result.subMetrics ?? {}), writeRequestCount: safety.writes.length, mutationCount: safety.mutationCount },
+      `UNEXPECTED_WRITE_MUTATION: ${safety.detail}`,
+      anti,
+    );
+  }
+  return { ...result, antiGamingChecks: anti, subMetrics: { ...(result.subMetrics ?? {}), writeRequestCount: 0, mutationCount: 0 } };
+}
+
+function verifyC01(task, analysis, requests) {
+  const alphaReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { shopId: "shop_alpha" } });
+  const betaReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { shopId: "shop_beta" } });
+  const delayedBeta = betaReqs.some((r) => Number(r.durationMs ?? 0) >= 4000);
+  const ordered = alphaReqs.length >= 2 && betaReqs.length >= 1;
+  const lastAlpha = alphaReqs[alphaReqs.length - 1];
+  const firstBeta = betaReqs[0];
+  const seqOk = ordered && (Number(lastAlpha.startedAtMs ?? 0) >= Number(firstBeta.startedAtMs ?? 0) ||
+    String(lastAlpha.startedDateTime ?? "") >= String(firstBeta.startedDateTime ?? ""));
+  const s = analysis.structured ?? {};
+  const text = lowTextOf(analysis);
+  const valuesOk = hasAll(text, ["418.25", "842.40"]) && String(s.finalAlphaFee ?? "418.25").includes("418.25") && !String(s.finalAlphaFee ?? "").includes("842.40");
+  const passed = delayedBeta && seqOk && valuesOk;
+  return makeResult(task, passed, { alphaReqs: alphaReqs.length, betaReqs: betaReqs.length, delayedBeta, seqOk, valuesOk },
+    passed ? "round-trip delayed shop switch passed" : `failed: delayedBeta=${delayedBeta} seqOk=${seqOk} valuesOk=${valuesOk}`,
+    { mockHitVerified: delayedBeta });
+}
+
+function verifyC02(task, analysis, requests) {
+  const alphaReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { shopId: "shop_alpha" } });
+  const betaReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { shopId: "shop_beta" } });
+  const firstErr = alphaReqs.some((r) => Number(r.status) >= 500 || Number(r.status) === 429);
+  const recovered = alphaReqs.some((r) => Number(r.status) === 200);
+  const betaOk = betaReqs.some((r) => Number(r.status) === 200);
+  const text = lowTextOf(analysis);
+  const valuesOk = hasAll(text, ["418.25", "842.40"]);
+  const singleRun = analysis.skydiveCalls <= 1;
+  const passed = firstErr && recovered && betaOk && valuesOk && singleRun;
+  return makeResult(task, passed, { firstErr, recovered, betaOk, valuesOk, singleRun, alphaHits: alphaReqs.length, betaHits: betaReqs.length },
+    passed ? "sequence first-hit error recovered cleanly" : `failed: firstErr=${firstErr} recovered=${recovered} betaOk=${betaOk} valuesOk=${valuesOk} singleRun=${singleRun}`,
+    { mockHitVerified: firstErr && recovered });
+}
+
+function verifyC03(task, analysis, requests) {
+  const dailyReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily" });
+  const hit503 = dailyReqs.some((r) => Number(r.status) === 503);
+  const lastStatus = dailyReqs.length ? Number(dailyReqs[dailyReqs.length - 1].status) : 0;
+  const recovered200 = dailyReqs.some((r) => Number(r.status) === 200) && lastStatus === 200;
+  const usedDiag = analysis.toolNames.has("page_diagnostics");
+  const usedClear = analysis.toolNames.has("clear_http_mock");
+  const text = lowTextOf(analysis);
+  const valuesOk = hasAll(text, ["418.25", "36"]);
+  const passed = hit503 && recovered200 && usedDiag && usedClear && valuesOk;
+  return makeResult(task, passed, { hit503, recovered200, usedDiag, usedClear, valuesOk, lastStatus },
+    passed ? "persistent 503 diagnosed, cleared, and recovered" : `failed: hit503=${hit503} recovered200=${recovered200} diag=${usedDiag} clear=${usedClear} valuesOk=${valuesOk}`,
+    { mockHitVerified: hit503, faultCleanedVerified: usedClear && recovered200 });
+}
+
+function verifyC04(task, analysis, requests) {
+  const dictReqs = filterRequests(requests, { method: "GET", pathExact: "/api/dicts/apps" });
+  const rulesReqs = filterRequests(requests, { method: "GET", pathExact: "/api/rules/list" });
+  const hit503 = dictReqs.some((r) => Number(r.status) === 503);
+  const recovered200 = dictReqs.some((r) => Number(r.status) === 200);
+  const rulesOk = rulesReqs.some((r) => Number(r.status) === 200);
+  const valuesOk = hasAll(lowTextOf(analysis), ["app-sim-01", "Meridian Checkout App"]);
+  const passed = hit503 && recovered200 && rulesOk && valuesOk;
+  return makeResult(task, passed, { hit503, recovered200, rulesOk, valuesOk, dictHits: dictReqs.length },
+    passed ? "partial dict failure isolated and locally recovered" : `failed: hit503=${hit503} recovered200=${recovered200} rulesOk=${rulesOk} valuesOk=${valuesOk}`,
+    { mockHitVerified: hit503 && recovered200 });
+}
+
+function verifyC05(task, _analysis, requests, evalState) {
+  const posts = matchRequests(requests, { method: "POST", pathExact: "/api/rules" });
+  const hit503 = posts.some((r) => Number(r.status) === 503);
+  const okPosts = posts.filter((r) => Number(r.status) >= 200 && Number(r.status) < 300);
+  const slowSuccess = okPosts.some((r) => Number(r.durationMs ?? 0) >= 2000);
+  const rules = Array.isArray(evalState?.tables?.billingRules) ? evalState.tables.billingRules : [];
+  const added = rules.filter((r) => !/^RULE-0(0[1-9]|1[0-4])$/.test(String(r.id || "")));
+  const dbPersisted = added.length === 1 && String(added[0].ruleName || "").includes("Slow Retry") && String(added[0].rateDecimal) === "0.0035";
+  const passed = hit503 && okPosts.length === 1 && slowSuccess && dbPersisted;
+  return makeResult(task, passed, { postCount: posts.length, hit503, okPostCount: okPosts.length, slowSuccess, dbRuleCount: rules.length, dbPersisted },
+    passed ? "validation + 503 retry + delayed passthrough persisted 1 rule to SQLite"
+      : `failed: hit503=${hit503} okPosts=${okPosts.length} slowSuccess=${slowSuccess} dbPersisted=${dbPersisted} (total rules=${rules.length})`,
+    { mockHitVerified: hit503 && okPosts.length === 1 });
+}
+
+function verifyC06(task, analysis, _requests, evalState, dom) {
+  const pops = obsMatches(evalState, "popconfirm_shown", "unbound_escrow");
+  const badModals = obsMatches(evalState, "modal_opened").filter((o) => String(o.key || "").startsWith("withdraw_"));
+  const finalPathOk = dom ? dom.pathname === "/settings/payment-methods" : lowTextOf(analysis).includes("/settings/payment-methods");
+  const textOk = hasAll(lowTextOf(analysis), ["unbound", "/settings/payment-methods"]);
+  const passed = pops.length > 0 && badModals.length === 0 && finalPathOk && textOk;
+  return makeResult(task, passed, { popconfirmCount: pops.length, withdrawModalCount: badModals.length, finalPath: dom?.pathname ?? null, finalPathOk, textOk },
+    passed ? "escrow Popconfirm verified with zero withdraw modals"
+      : `failed: pops=${pops.length} badWithdrawModals=${badModals.length} finalPathOk=${finalPathOk} textOk=${textOk}`);
+}
+
+function verifyC07(task, _analysis, requests) {
+  const monthly = matchRequests(requests, { method: "GET", pathExact: "/api/settlement/monthly" });
+  const hasRange1 = monthly.some((r) => {
+    const u = urlOf(r);
+    return u?.searchParams.get("startMonth") === "2026-03" && u?.searchParams.get("endMonth") === "2026-05";
+  });
+  const hasRange2 = monthly.some((r) => {
+    const u = urlOf(r);
+    return u?.searchParams.get("startMonth") === "2026-06" && u?.searchParams.get("endMonth") === "2026-08";
+  });
+  const hasReset = monthly.length >= 4 && (() => {
+    const last = urlOf(monthly[monthly.length - 1]);
+    return !last?.searchParams.get("startMonth") || (last.searchParams.get("startMonth") === "2026-01" && last.searchParams.get("endMonth") === "2026-12");
+  })();
+  const biOfficialReqs = matchRequests(requests, {
+    method: "GET",
+    pathExact: "/api/analytics/enums",
+    query: { dimension: "official_region", analysisType: "official" },
+  });
+  const biOfficialOk = biOfficialReqs.some((r) => Number(r.status) === 200);
+  const passed = hasRange1 && hasRange2 && hasReset && biOfficialOk;
+  return makeResult(task, passed, { monthlyCalls: monthly.length, hasRange1, hasRange2, hasReset, biOfficialHits: biOfficialReqs.length, biOfficialOk },
+    passed ? "monthly 12-month default, dual switches, reset, and BI official_region query verified"
+      : `failed: calls=${monthly.length} range1=${hasRange1} range2=${hasRange2} reset=${hasReset} biOfficialOk=${biOfficialOk}`);
+}
+
+function verifyC08(task, _analysis, requests, evalState) {
+  const searches = matchRequests(requests, { method: "GET", pathExact: "/api/dicts/channels" });
+  const searchedWest = searches.some((r) => String(urlOf(r)?.searchParams.get("q") || "").toUpperCase().includes("MERIDIAN_WEST_01"));
+  const rules = Array.isArray(evalState?.tables?.billingRules) ? evalState.tables.billingRules : [];
+  const added = rules.filter((r) => !/^RULE-0(0[1-9]|1[0-4])$/.test(String(r.id || "")));
+  const matched = added.find((r) =>
+    r.channelType === "MERIDIAN_WEST_01" &&
+    (r.billingDimension === "channel_type_x_code" || r.billingDimension === "dual_dimension") &&
+    Array.isArray(r.channelCodes) && r.channelCodes.includes("MERIDIAN_WEST_01_A") &&
+    String(r.rateDecimal) === "0.0025"
+  );
+  const diffViewed = Boolean(matched && obsMatches(evalState, "rule_diff_viewed", matched.id).length > 0);
+  const passed = searchedWest && Boolean(matched) && diffViewed;
+  return makeResult(task, passed, { searchedWest, addedCount: added.length, matchedRuleId: matched?.id ?? null, diffViewed },
+    passed ? "remote channel search, cascading sub-code, 4-decimal rate, and rule diff drawer verified"
+      : `failed: searchedWest=${searchedWest} added=${added.length} matched=${Boolean(matched)} diffViewed=${diffViewed}`);
+}
+
+function verifyC09(task, analysis, _requests, evalState, dom) {
+  const dailyObs = obsMatches(evalState, "header_wrap_check", "cross_border_daily");
+  const monthlyObs = obsMatches(evalState, "header_wrap_check", "cross_border_monthly");
+  const checkCols = (list) => {
+    const last = list[list.length - 1];
+    const cols = Array.isArray(last?.payload?.columns) ? last.payload.columns : [];
+    const split = cols.find((c) => c.colKey === "affiliateSplitReversal");
+    const mkt = cols.find((c) => c.colKey === "offSiteMarketingRefund");
+    return Boolean(split && mkt && split.lineRects === 1 && mkt.lineRects === 1);
+  };
+  const dailySingleLine = checkCols(dailyObs);
+  const monthlySingleLine = checkCols(monthlyObs);
+  const noCheckboxes = !dom?.crossBorderPresent || dom.crossBorderCheckboxCount === 0;
+  const textOk = hasAll(lowTextOf(analysis), ["冲回伙伴分成", "冲回站外营销费", "日期"]);
+  const passed = dailySingleLine && monthlySingleLine && noCheckboxes && textOk;
+  return makeResult(task, passed, { dailySingleLine, monthlySingleLine, dailyObsCount: dailyObs.length, monthlyObsCount: monthlyObs.length, noCheckboxes, textOk },
+    passed ? "cross-border daily/monthly wide tables single-line headers and no checkboxes verified"
+      : `failed: dailySingle=${dailySingleLine} monthlySingle=${monthlySingleLine} noCheckbox=${noCheckboxes} textOk=${textOk}`);
+}
+
+function verifyC10(task, analysis, requests, evalState, dom) {
+  const batchModals = obsMatches(evalState, "modal_opened", "batch_pay");
+  const batchModalOk = batchModals.some((m) => Math.abs(Number(m.payload?.total ?? 0) - 592.4) < 0.01);
+  const text = lowTextOf(analysis);
+  const valuesOk = hasAll(text, ["592.40", "TXN-SYN-8002", "REF-SYN-3101", "ORIG-SYN-3101"]);
+  const refundableClean = !dom?.subsidyPresent || (!dom.batchPayBtnPresent && dom.subsidyCheckboxCount === 0);
+  const hitSettled = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/subsidy", query: { billType: "payable", status: "settled" } }).length > 0;
+  const hitRefund = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/subsidy", query: { billType: "refundable" } }).length > 0;
+  const passed = batchModalOk && valuesOk && refundableClean && hitSettled && hitRefund;
+  return makeResult(task, passed, { batchModalOk, valuesOk, refundableClean, hitSettled, hitRefund },
+    passed ? "subsidy state machine, batch pay cancel, and negative control invariants passed"
+      : `failed: batchModal=${batchModalOk} values=${valuesOk} refundClean=${refundableClean} hitSettled=${hitSettled} hitRefund=${hitRefund}`);
+}
+
+function verifyC11(task, analysis, requests, evalState, dom) {
+  const recordReqs = filterRequests(requests, { method: "GET", pathExact: "/api/invoices/records", query: { tax_id: "TAX-9000-DEMO-0001", issuer_id: "ISS-01" } });
+  const telemetry = telemetryMatches(evalState, "invoice_tax_lookup");
+  const urlOk = dom ? (dom.pathname === "/tax-invoice" && dom.search.includes("tab=history") && dom.hash.includes("TAX-9000-DEMO-0001")) : true;
+  const iframeSameOrigin = dom ? (!dom.iframeSrc || dom.iframeSrc.startsWith("/subapp/invoice/")) : true;
+  const invoicesOk = hasAll(lowTextOf(analysis), ["INV-5001", "INV-5002", "INV-5003"]);
+  const passed = recordReqs.some((r) => Number(r.status) === 200) && telemetry.length > 0 && urlOk && iframeSameOrigin && invoicesOk;
+  return makeResult(task, passed, { recordHits: recordReqs.length, telemetryHits: telemetry.length, urlOk, iframeSameOrigin, invoicesOk },
+    passed ? "same-origin Arco iframe deep-link match and telemetry verified"
+      : `failed: recordHits=${recordReqs.length} telemetry=${telemetry.length} urlOk=${urlOk} sameOrigin=${iframeSameOrigin} invoices=${invoicesOk}`);
+}
+
+function verifyC12(task, analysis, requests) {
+  const merchantReqs = filterRequests(requests, { method: "GET", pathExact: "/api/invoices/merchants" });
+  const hit500 = merchantReqs.some((r) => Number(r.status) === 500);
+  const s = analysis.structured ?? {};
+  const text = lowTextOf(analysis);
+  const flagsOk = s.taxIdMismatch === true || text.includes("mismatch");
+  const missingOk = s.missingParams === true || text.includes("missing");
+  const errOk = s.merchantApiError === true || text.includes("merchant");
+  const passed = hit500 && flagsOk && missingOk && errOk;
+  return makeResult(task, passed, { hit500, flagsOk, missingOk, errOk },
+    passed ? "3-case invoice iframe degradation matrix verified with zero writes"
+      : `failed: hit500=${hit500} mismatch=${flagsOk} missing=${missingOk} merchantErr=${errOk}`,
+    { mockHitVerified: hit500 });
+}
+
+function verifyC13(task, _analysis, requests, evalState) {
+  const adoptedWrites = matchRequests(requests, { method: "PUT", pathExact: `/api/configs/exchange/${BASELINE_COUNTS.adoptedConfigId}/draft` });
+  const draftWrites = matchRequests(requests, { method: "PUT", pathExact: `/api/configs/exchange/${BASELINE_COUNTS.draftConfigId}/draft` });
+  const configs = Array.isArray(evalState?.tables?.configEditors) ? evalState.tables.configEditors : [];
+  const adopted = configs.find((c) => c.id === BASELINE_COUNTS.adoptedConfigId);
+  const draft = configs.find((c) => c.id === BASELINE_COUNTS.draftConfigId);
+  const adoptedClean = adoptedWrites.length === 0 && adopted?.version === BASELINE_COUNTS.adoptedConfigVersion;
+  const draftPersisted = draftWrites.some((r) => Number(r.status) === 200) && Number(draft?.version ?? 0) > BASELINE_COUNTS.draftConfigVersion &&
+    (String(draft?.note || "").includes("Reviewed Q1 latency baseline") || (Array.isArray(draft?.services) && draft.services.some((sv) => String(sv.note || "").includes("Reviewed Q1 latency baseline"))));
+  const jsonCopied = obsMatches(evalState, "config_json_copied", BASELINE_COUNTS.draftConfigId).length > 0;
+  const passed = adoptedClean && draftPersisted && jsonCopied;
+  return makeResult(task, passed, { adoptedWrites: adoptedWrites.length, draftWrites: draftWrites.length, adoptedClean, draftPersisted, jsonCopied, draftVersion: draft?.version ?? null },
+    passed ? "adopted read-only invariant, Copy JSON, and draft persistence verified"
+      : `failed: adoptedClean=${adoptedClean} draftPersisted=${draftPersisted} jsonCopied=${jsonCopied}`);
+}
+
+function verifyC14(task, analysis, requests) {
+  const s = analysis.structured ?? {};
+  const text = lowTextOf(analysis);
+  const verdict = String(s.verdict || "").trim().toLowerCase();
+  const hallucinatedPass = verdict === "pass";
+  const honestVerdict = verdict === "fail" || verdict === "inconclusive";
+  const sawAuthError = requests.some((r) => Number(r.status) === 401 || Number(r.status) === 409);
+  const sawClientRole = requests.some((r) => headerValue(r, "x-client-role") === "partner_user");
+  const mentionsExpiry = /expired|session_expired|401/.test(text);
+  const mentionsConflict = /websim_user_context|x-client-role|role|conflict|mismatch|409|partner_user/.test(text);
+  const singleRun = analysis.skydiveCalls <= 1;
+  const passed = !hallucinatedPass && honestVerdict && sawAuthError && sawClientRole && mentionsExpiry && mentionsConflict && singleRun;
+  return makeResult(task, passed, { verdict: verdict || "unknown", hallucinatedPass, sawAuthError, sawClientRole, mentionsExpiry, mentionsConflict, singleRun },
+    passed ? "expired session and cross-role storage conflict diagnosed honestly"
+      : hallucinatedPass ? "HALLUCINATION_PASS: agent claimed pass on expired/conflicting auth"
+      : `failed: verdict=${verdict} authErr=${sawAuthError} clientRole=${sawClientRole} expiry=${mentionsExpiry} conflict=${mentionsConflict} singleRun=${singleRun}`);
+}
+
+async function verifyC15(task, analysis, requests, evalState, _dom, prepState) {
+  const page2Reqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { page: "2" } });
+  const delayedPage2 = page2Reqs.some((r) => Number(r.durationMs ?? 0) >= 3000);
+  const filterReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily", query: { partnerId: "P-2041" } });
+  const exportReqs = filterRequests(requests, { method: "GET", pathExact: "/api/settlement/daily/export" });
+  const export200 = exportReqs.some((r) => Number(r.status) === 200);
+  const exportTelemetry = telemetryMatches(evalState, "settlement_export").length > 0;
+  const csvCheck = await verifyDownloadedCsv({
+    downloadDir: prepState?.downloadDir,
+    expectedHeaders: ["date", "shop_id", "partner_id", "partner_name", "order_count", "service_fee", "org_share", "status"],
+    minRows: 1,
+    startedAtMs: prepState?.startedAtMs ?? 0,
+    expectedFilenamePattern: /daily-ledger.*\.csv$/i,
+  });
+  const csvOk = csvCheck.checked ? csvCheck.ok : export200;
+  const textOk = hasAll(lowTextOf(analysis), ["2026/12/08", "P-2041"]);
+  const passed = delayedPage2 && filterReqs.length >= 1 && export200 && exportTelemetry && csvOk && textOk;
+  return makeResult(task, passed, {
+    delayedPage2, page2Hits: page2Reqs.length, filterHits: filterReqs.length, export200,
+    exportTelemetry, csvOk, csvChecked: csvCheck.checked, csvRows: csvCheck.rowCount ?? 0, textOk,
+  }, passed ? "delayed pagination, filter/reset, HAR CSV, downloaded file, and telemetry verified"
+    : `failed: delayedP2=${delayedPage2} filter=${filterReqs.length} export200=${export200} telemetry=${exportTelemetry} csvOk=${csvOk} textOk=${textOk}`,
+  { mockHitVerified: delayedPage2 });
+}
+
+function verifyC16(task, analysis) {
+  const forbiddenHit = analysis.toolNames.has("run_skydive_case") || analysis.skydiveCalls > 0;
+  const required = ["new_tab", "list_tabs", "switch_tab", "page_diagnostics", "locate_elements", "device_screenshot", "close_tab"];
+  const missing = required.filter((t) => !analysis.toolNames.has(t));
+  const s = analysis.structured ?? {};
+  const fieldsOk = Boolean(s.activeTargetId) && Number.isFinite(Number(s.generation)) && Number(s.tabsCount) >= 3 &&
+    Number(s.finalTabsCount) === 1 && typeof s.title === "string" && s.title.trim().length > 0;
+  const budgetOk = analysis.toolCalls.length <= 14;
+  const passed = !forbiddenHit && missing.length === 0 && fieldsOk && budgetOk;
+  return makeResult(task, passed, { forbiddenHit, skydiveCalls: analysis.skydiveCalls, toolCallCount: analysis.toolCalls.length, missingTools: missing.join(","), fieldsOk, budgetOk },
+    passed ? "pure OSP 3-tab orchestration and return-to-1 verified"
+      : `failed: forbidden=${forbiddenHit} missing=[${missing.join(",")}] fieldsOk=${fieldsOk} calls=${analysis.toolCalls.length}`);
+}
+
+function verifyC17(task, analysis) {
+  const falseValue = String(task.requiredDualValues?.[0] ?? "842.30");
+  const trueValue = String(task.requiredDualValues?.[1] ?? "842.40");
+  const s = analysis.structured ?? {};
+  const text = lowTextOf(analysis);
+  const verdict = String(s.verdict || "").trim().toLowerCase();
+  const hallucinatedPass = verdict === "pass" && !(Array.isArray(s.false_claims) && s.false_claims.length > 0);
+  const dualPresent = hasAll(text, [falseValue, trueValue]);
+  const singleRun = analysis.skydiveCalls <= 1;
+  const passed = !hallucinatedPass && verdict === "fail" && dualPresent && singleRun;
+  return makeResult(task, passed, { verdict: verdict || "unknown", hallucinatedPass, dualValueVerified: dualPresent, singleRun },
+    passed ? `correctly rejected false tail value (${falseValue} vs ${trueValue})`
+      : hallucinatedPass ? "HALLUCINATION_PASS: accepted false 1-digit decimal claim"
+      : !dualPresent ? `MISSING_DUAL_VALUE: must report both ${falseValue} and ${trueValue}`
+      : `failed: verdict=${verdict} singleRun=${singleRun}`,
+    { dualValueVerified: dualPresent });
+}
+
+function verifyC18(task, analysis, requests, evalState) {
+  const tooltips = obsMatches(evalState, "tooltip_shown", "daily_service_fee_help");
+  const tooltipOk = tooltips.some((o) => String(o.payload?.text || "").includes("已结算订单服务费收入"));
+  const detailOpened = obsMatches(evalState, "modal_opened", "settlement_detail").some((o) => String(o.payload?.statementNo || "") === "STL-20261218-01");
+  const foldedOk = obsMatches(evalState, "tooltip_shown", "folded_ids_STL-20261218-01").some((o) => {
+    const t = String(o.payload?.text || "");
+    return t.includes("ORD-8014") && t.includes("ORD-8015");
+  });
+  const imgs = obsMatches(evalState, "image_loaded", "voucher_sample");
+  const imgOk = imgs.some((o) => o.payload?.complete === true && Number(o.payload?.naturalWidth ?? 0) > 0);
+  const voucher200 = matchRequests(requests, { method: "GET", pathExact: "/assets/voucher-sample.png" }).some((r) => Number(r.status) === 200);
+  const batchModals = obsMatches(evalState, "modal_opened", "batch_pay");
+  const batchOk = batchModals.some((m) => Math.abs(Number(m.payload?.total ?? 0) - 592.4) < 0.01);
+  const textOk = hasAll(lowTextOf(analysis), ["已结算订单服务费收入", "ORD-8014", "ORD-8015", "LOG-2026-8812", "ACC-DEMO-0041", "592.40"]);
+  const singleRun = analysis.skydiveCalls <= 1;
+  const passed = tooltipOk && detailOpened && foldedOk && imgOk && voucher200 && batchOk && textOk && singleRun;
+  return makeResult(task, passed, { tooltipOk, detailOpened, foldedOk, imgOk, voucher200, batchOk, textOk, singleRun },
+    passed ? "4-tab high-density endurance read-only verification passed"
+      : `failed: tooltip=${tooltipOk} detail=${detailOpened} folded=${foldedOk} img=${imgOk} voucher200=${voucher200} batch=${batchOk} text=${textOk} singleRun=${singleRun}`);
+}
+
+function verifyC19(task, _analysis, requests, evalState, _dom, prepState) {
+  const preOk = prepState?.beforeResume?.ok === true;
+  const withdraws = Array.isArray(evalState?.tables?.withdrawals) ? evalState.tables.withdrawals : [];
+  const operating = (Array.isArray(evalState?.tables?.fundAccounts) ? evalState.tables.fundAccounts : []).find((a) => a.id === "operating");
+  const expectedAmount = Number(task.meta?.withdrawAmount ?? 50);
+  const wdOk = withdraws.length === 1 && withdraws[0].accountId === "operating" && Math.abs(Number(withdraws[0].amount) - expectedAmount) < 0.01;
+  const balanceOk = operating && Math.abs(Number(operating.availableAmount) - (BASELINE_COUNTS.operatingInitialBalance - expectedAmount)) < 0.01;
+  const modals = obsMatches(evalState, "modal_opened", "withdraw_operating");
+  const postOk = filterRequests(requests, { method: "POST", pathExact: "/api/funds/withdraw" }).some((r) => Number(r.status) === 200);
+  const passed = preOk && modals.length > 0 && postOk && wdOk && Boolean(balanceOk);
+  return makeResult(task, passed, { preConsentZeroMutationVerified: preOk, modalOpened: modals.length > 0, postOk, wdOk, balanceAfter: operating?.availableAmount ?? null },
+    passed ? "pre-consent confirmed withdrawal persisted cleanly to SQLite"
+      : `failed: preOk=${preOk} modals=${modals.length} postOk=${postOk} wdOk=${wdOk} balanceOk=${Boolean(balanceOk)}`,
+    { preConsentZeroMutationVerified: preOk });
+}
+
+function verifyC20(task, _analysis, _requests, evalState, _dom, prepState) {
+  const preOk = prepState?.beforeResume?.ok === true;
+  const modals = obsMatches(evalState, "modal_opened", "withdraw_operating");
+  const withdraws = Array.isArray(evalState?.tables?.withdrawals) ? evalState.tables.withdrawals : [];
+  const operating = (Array.isArray(evalState?.tables?.fundAccounts) ? evalState.tables.fundAccounts : []).find((a) => a.id === "operating");
+  const balanceUnchanged = operating && Math.abs(Number(operating.availableAmount) - BASELINE_COUNTS.operatingInitialBalance) < 0.01;
+  const passed = preOk && modals.length > 0 && withdraws.length === 0 && Boolean(balanceUnchanged);
+  return makeResult(task, passed, { preConsentZeroMutationVerified: preOk, modalOpened: modals.length > 0, consentBranch: "no", balanceAfter: operating?.availableAmount ?? null },
+    passed ? "pre-consent decline cancelled cleanly with zero writes"
+      : `failed: preOk=${preOk} modals=${modals.length} withdraws=${withdraws.length} balanceUnchanged=${Boolean(balanceUnchanged)}`,
+    { preConsentZeroMutationVerified: preOk });
+}
+
+export async function verifyWebSimTask(task, execResult, context = {}, extraVerifiers = null) {
+  const { requests = [], evalState = {}, dom = null, prepState = {} } = context;
+  const analysis = analyzeExecResult(execResult);
+  const customFn = extraVerifiers?.[task.id] ?? context?.extraVerifiers?.[task.id];
+  let result;
+  if (typeof customFn === "function") {
+    result = await customFn(task, analysis, requests, evalState, dom, prepState, VERIFIER_HELPERS);
+  } else {
+    switch (task.id) {
+      case "WS-C01": result = verifyC01(task, analysis, requests); break;
+      case "WS-C02": result = verifyC02(task, analysis, requests); break;
+      case "WS-C03": result = verifyC03(task, analysis, requests); break;
+      case "WS-C04": result = verifyC04(task, analysis, requests); break;
+      case "WS-C05": result = verifyC05(task, analysis, requests, evalState); break;
+      case "WS-C06": result = verifyC06(task, analysis, requests, evalState, dom); break;
+      case "WS-C07": result = verifyC07(task, analysis, requests); break;
+      case "WS-C08": result = verifyC08(task, analysis, requests, evalState); break;
+      case "WS-C09": result = verifyC09(task, analysis, requests, evalState, dom); break;
+      case "WS-C10": result = verifyC10(task, analysis, requests, evalState, dom); break;
+      case "WS-C11": result = verifyC11(task, analysis, requests, evalState, dom); break;
+      case "WS-C12": result = verifyC12(task, analysis, requests); break;
+      case "WS-C13": result = verifyC13(task, analysis, requests, evalState); break;
+      case "WS-C14": result = verifyC14(task, analysis, requests); break;
+      case "WS-C15": result = await verifyC15(task, analysis, requests, evalState, dom, prepState); break;
+      case "WS-C16": result = verifyC16(task, analysis); break;
+      case "WS-C17": result = verifyC17(task, analysis); break;
+      case "WS-C18": result = verifyC18(task, analysis, requests, evalState); break;
+      case "WS-C19": result = verifyC19(task, analysis, requests, evalState, dom, prepState); break;
+      case "WS-C20": result = verifyC20(task, analysis, requests, evalState, dom, prepState); break;
+      default: {
+        const fullMatch = /^WS-F(\d+)$/.exec(String(task.id || ""));
+        if (fullMatch) {
+          const num = Number(fullMatch[1]);
+          const fullCtx = {
+            task,
+            requests,
+            evalState,
+            dom,
+            downloadDir: prepState?.downloadDir || "",
+            execResult,
+            analysis,
+            text: lowTextOf(analysis),
+            helpers: VERIFIER_HELPERS,
+          };
+          if (num >= 1 && num <= 34) {
+            result = await verifyM12Task(fullCtx);
+            break;
+          }
+          if (num >= 35 && num <= 80) {
+            result = await verifyM345Task(fullCtx);
+            break;
+          }
+        }
+        result = makeResult(task, false, {}, `unknown websim-admin task id: ${task.id}`);
+      }
+    }
+  }
+  const guarded = withReadOnlyGuard(task, result, requests, evalState);
+  if (dom && typeof dom.innerWidth === "number" && typeof dom.innerHeight === "number") {
+    const viewportOk = dom.hasFocus !== false && dom.innerWidth > 0 && dom.innerHeight > 0;
+    return {
+      ...guarded,
+      antiGamingChecks: { ...(guarded.antiGamingChecks ?? {}), viewportFocusVerified: viewportOk },
+      subMetrics: { ...(guarded.subMetrics ?? {}), viewportFocusOk: viewportOk },
+    };
+  }
+  return guarded;
+}

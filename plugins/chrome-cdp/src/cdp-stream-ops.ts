@@ -20,6 +20,7 @@ import {
   runCdpNavigate,
   SCREENSHOT_ROUNDING_TOLERANCE_PX,
 } from "./cdp-targets.ts";
+import { type CdpDownloadManager } from "./cdp-downloads.ts";
 import { importCookiesInBatches, type CdpCookieInput } from "./cookie-import.ts";
 import { buildPageStateJs, type LocatedElement, type PageStateSnapshot } from "./dom-helpers.ts";
 import { mapDeviceInputToCdp, type LocateCoordSpace } from "./input-map.ts";
@@ -377,6 +378,7 @@ export async function locateSessionElements(opts: {
 export async function diagnoseSessionHealth(opts: {
   readonly client: CdpClient;
   readonly network: WebNetworkState;
+  readonly downloads?: CdpDownloadManager;
   readonly currentUrl: string;
   readonly generation: number;
   readonly sinceMs?: number;
@@ -392,7 +394,7 @@ export async function diagnoseSessionHealth(opts: {
     links: 0,
     title: "",
   }) as PageStateSnapshot;
-  return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation, opts.sinceMs);
+  return buildPageDiagnosticsPayload(info, opts.network, opts.currentUrl, opts.generation, opts.sinceMs, opts.downloads);
 }
 
 export async function setSessionCookies(client: CdpClient, cookies: readonly CookieInput[], currentUrl: string, clear = false) {

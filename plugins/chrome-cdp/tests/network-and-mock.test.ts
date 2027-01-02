@@ -4,16 +4,19 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { CdpDownloadManager, MAX_DOWNLOAD_RECORDS } from "../src/cdp-downloads.ts";
 import { buildPageDiagnosticsPayload } from "../src/cdp-targets.ts";
 import { createPlugin, discoverBrowserBuilds } from "../src/index.ts";
 import {
   buildFetchPatterns,
   matchHttpMock,
   MAX_NETWORK_LOG_ENTRIES,
+  MockSequenceStepSchema,
   NetworkResponseLog,
   normalizeMockRules,
   partitionCookiesForCdp,
   resolveMockPayload,
+  resolveMockStep,
   urlMatchesPattern,
   WebNetworkState,
 } from "../src/web-network.ts";
@@ -69,6 +72,114 @@ describe("URL matching and HTTP mock selection", () => {
     assert.deepEqual(resolveMockPayload(rule!, 1), { body: '{"step":1}', contentType: "application/json; charset=utf-8" });
     assert.deepEqual(resolveMockPayload(rule!, 2), { body: "done", contentType: "text/plain; charset=utf-8" });
     assert.deepEqual(resolveMockPayload(rule!, 99), { body: "done", contentType: "text/plain; charset=utf-8" });
+  });
+
+  it("distinguishes strict sequence step envelopes from plain JSON bodies", () => {
+    const [rule] = normalizeMockRules([
+      {
+        name: "mixed_seq",
+        match: { url: "/retry" },
+        response: {
+          status: 200,
+          headers: { "X-Base": "1", "X-Step": "base" },
+          json: { fallback: true },
+          delayMs: 5,
+          abort: false,
+          sequence: [
+            { status: 503, delayMs: 25, headers: { "X-Step": "s1" }, json: { err: "busy" } },
+            { abort: true, delayMs: 10 },
+            { status: 201 },
+            { status: 42901, message: "temp error" },
+            { status: 42901 },
+            { status: 200, message: "ok" },
+            { text: 123 },
+            {},
+          ],
+        },
+        minHits: 0,
+      },
+    ]);
+    assert.deepEqual(resolveMockStep(rule!, 1), {
+      status: 503,
+      delayMs: 25,
+      abort: false,
+      passthrough: false,
+      headers: { "X-Base": "1", "X-Step": "s1" },
+      body: '{"err":"busy"}',
+      contentType: "application/json; charset=utf-8",
+    });
+    assert.equal(resolveMockStep(rule!, 2).abort, true);
+    assert.equal(resolveMockStep(rule!, 2).delayMs, 10);
+    assert.equal(resolveMockStep(rule!, 3).status, 201);
+    assert.equal(resolveMockStep(rule!, 3).body, '{"fallback":true}');
+    for (const [hit, expected] of [
+      [4, '{"status":42901,"message":"temp error"}'],
+      [5, '{"status":42901}'],
+      [6, '{"status":200,"message":"ok"}'],
+      [7, '{"text":123}'],
+      [8, "{}"],
+    ] as const) {
+      const resolved = resolveMockStep(rule!, hit);
+      assert.equal(resolved.status, 200);
+      assert.equal(resolved.delayMs, 5);
+      assert.equal(resolved.abort, false);
+      assert.equal(resolved.passthrough, false);
+      assert.equal(resolved.body, expected);
+    }
+    const [ptRule] = normalizeMockRules([{
+      name: "pt_seq", match: { url: "/api/rules", method: "POST" },
+      response: { status: 503, delayMs: 5, abort: true, sequence: [{ passthrough: true, delayMs: 80 }, { passthrough: true }, { passthrough: true, message: "plain" }, { passthrough: true, status: 503 }] }, minHits: 0,
+    }]);
+    assert.deepEqual([1, 2, 3, 4].map((h) => { const s = resolveMockStep(ptRule!, h); return [s.passthrough, s.abort, s.delayMs]; }), [[true, false, 80], [true, false, 5], [false, true, 5], [false, true, 5]]);
+    for (const [input, ok] of [[{ passthrough: true }, true], [{ passthrough: true, delayMs: 2500 }, true], [{ passthrough: true, status: 503 }, false], [{ passthrough: true, abort: true }, false], [{ passthrough: true, headers: { "X-A": "1" } }, false], [{ passthrough: true, json: { ok: 1 } }, false], [{ passthrough: true, text: "x" }, false]] as const) {
+      assert.equal(MockSequenceStepSchema.safeParse(input).success, ok);
+    }
+  });
+
+  it("preserves full >350-char URLs internally for query matching and truncates only diagnostics", () => {
+    const pad = "a".repeat(340);
+    const urlA = `http://127.0.0.1/api/ledger?pad=${pad}&shop=alpha&tag=x&tag=y`;
+    const urlB = `http://127.0.0.1/api/ledger?pad=${pad}&shop=beta&tag=x`;
+    const state = new WebNetworkState();
+    state.markMockedResponse(urlA, "GET", 1_000);
+    state.recordRequestWillBeSent({ requestId: "ra", type: "Fetch", request: { url: urlA, method: "GET" } });
+    state.recordResponseReceived({ requestId: "ra", type: "Fetch", response: { url: urlA, status: 200 } }, 1_010);
+    state.recordRequestWillBeSent({ requestId: "rb", type: "Fetch", request: { url: urlB, method: "GET" } });
+    state.recordResponseReceived({ requestId: "rb", type: "Fetch", response: { url: urlB, status: 503 } }, 1_020);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/ledger", query: { shop: "beta", tag: "x" } }), 1);
+    assert.equal(state.networkLog.count({ urlPattern: "/api/ledger", query: { shop: "alpha", tag: "y" } }), 0);
+    const diag = buildPageDiagnosticsPayload({ href: "http://127.0.0.1/", ready: "complete", len: 10, links: 1, title: "T" }, state, "http://127.0.0.1/", 1);
+    const httpErrors = diag.httpErrors as Array<{ url: string }>;
+    assert.ok(httpErrors[0]!.url.length <= 300);
+    assert.equal(state.networkLog.query({ status: 503 })[0]?.url, urlB);
+  });
+
+  it("bounds download records, strips savedPath/url in diagnostics, and preserves external download dir", async () => {
+    const extDir = await fs.mkdtemp(path.join(os.tmpdir(), "asd-ext-dl-"));
+    const prev = process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR;
+    process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR = extDir;
+    try {
+      const mgr = new CdpDownloadManager("dev/1");
+      assert.equal(await mgr.ensureDir(), path.resolve(extDir));
+      for (let i = 0; i < MAX_DOWNLOAD_RECORDS + 4; i += 1) {
+        mgr.recordWillBegin({ guid: `g-${i}`, suggestedFilename: `f-${i}.csv`, url: `http://127.0.0.1/d/${i}?tok=${"z".repeat(200)}` });
+        mgr.recordProgress({ guid: `g-${i}`, state: "completed", receivedBytes: i + 10, totalBytes: i + 10 });
+      }
+      assert.equal(mgr.count, MAX_DOWNLOAD_RECORDS);
+      const summary = mgr.getDiagnosticSummary(5);
+      assert.equal(summary.length, 5);
+      assert.deepEqual(Object.keys(summary[0]!).sort(), ["receivedBytes", "state", "suggestedFilename"]);
+      assert.equal(summary[4]?.suggestedFilename, `f-${MAX_DOWNLOAD_RECORDS + 3}.csv`);
+      assert.ok(mgr.getRecords().at(-1)?.savedPath?.startsWith(path.resolve(extDir)));
+      mgr.clear();
+      assert.equal(mgr.count, 0);
+      await mgr.cleanup();
+      assert.equal((await fs.stat(extDir)).isDirectory(), true);
+    } finally {
+      if (prev === undefined) delete process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR;
+      else process.env.ANYSCREENDIVE_CHROME_DOWNLOAD_DIR = prev;
+      await fs.rm(extDir, { recursive: true, force: true });
+    }
   });
 
   it("probes mock preflights by URL, method, and query without recording a sequence hit", () => {
@@ -461,5 +572,188 @@ describe("chrome-cdp startup ordering", async () => {
     ]);
     const pasted = await tool("get_page_text", { selector: "#from-date" });
     assert.ok((pasted.data?.controls as ControlFact[] | undefined)?.[0]?.value?.includes("-OK"));
+  });
+
+  it("supports per-step sequence status/delay and long >350-char URL http_count query matching", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const pad = "p".repeat(360);
+    const baseUrl = await listen(cleanup, http.createServer((req, res) => {
+      if (req.url?.startsWith("/api/long")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<script>
+        (async () => {
+          const t0 = performance.now();
+          const r1 = await fetch('/api/seq');
+          const dt = performance.now() - t0;
+          const r2 = await fetch('/api/seq');
+          const r3 = await fetch('/api/biz');
+          await fetch('/api/long?pad=${pad}&shop=alpha&env=prod');
+          window.__seq = {
+            s1: r1.status, h1: r1.headers.get('x-step'), b1: await r1.json(), dt,
+            s2: r2.status, b2: await r2.json(),
+            s3: r3.status, b3: await r3.json(),
+          };
+        })();
+      </script>`);
+    }));
+    const plugin = await setupPlugin(cleanup, "asd-chrome-seq-long-");
+    const device = await plugin.createDevice!({ name: "Seq and long URL", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
+    await tool("set_http_mock", {
+      rules: [
+        {
+          name: "seq_retry",
+          match: { url: "/api/seq" },
+          response: { sequence: [{ status: 503, delayMs: 120, headers: { "X-Step": "retry" }, json: { err: "busy" } }, { status: 200, json: { ok: true } }] },
+        },
+        { name: "biz_body", match: { url: "/api/biz" }, response: { sequence: [{ status: 42901, message: "temp error" }] } },
+      ],
+    });
+    const nav = await tool("navigate", { url: baseUrl });
+    assert.ok(nav.ok && nav.data?.committed, nav.error ?? nav.summary);
+    let hit = await tool("http_count", { urlPattern: "/api/long", query: { shop: "alpha", env: "prod" }, minCount: 1 });
+    for (let i = 0; i < 40 && !hit.ok; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      hit = await tool("http_count", { urlPattern: "/api/long", query: { shop: "alpha", env: "prod" }, minCount: 1 });
+    }
+    assert.equal(hit.data?.count, 1);
+    const hitRecs = hit.data?.records as Array<{ url: string }>;
+    assert.ok(hitRecs[0]!.url.length <= 200 && JSON.stringify(hit.data).length <= 4_096);
+    assert.equal((await tool("http_count", { urlPattern: "/api/long", query: { shop: "beta" } })).data?.count, 0);
+    assert.equal((await tool("http_count", { urlPattern: "/api/seq", status: 503 })).data?.count, 1);
+    assert.equal((await tool("http_count", { urlPattern: "/api/seq", status: 200 })).data?.count, 1);
+    assert.equal((await tool("http_count", { urlPattern: "/api/biz", status: 200 })).data?.count, 1);
+    const dbg = plugin.getDebugEndpoint(device.id)!;
+    const CDP = (await import("chrome-remote-interface")).default;
+    const client = await CDP({ host: "127.0.0.1", port: dbg.cdpPort, target: dbg.activeTargetId!, local: true });
+    cleanup.defer(() => client.close().catch(() => {}));
+    const evalRes = await client.Runtime.evaluate({ expression: "window.__seq", returnByValue: true });
+    const seq = evalRes.result.value as { s1: number; h1: string; b1: unknown; dt: number; s2: number; b2: unknown; s3: number; b3: unknown };
+    assert.equal(seq.s1, 503);
+    assert.equal(seq.h1, "retry");
+    assert.deepEqual(seq.b1, { err: "busy" });
+    assert.ok(seq.dt >= 100, `Expected step 1 delay >= 100ms, got ${seq.dt}`);
+    assert.equal(seq.s2, 200);
+    assert.deepEqual(seq.b2, { ok: true });
+    assert.equal(seq.s3, 200);
+    assert.deepEqual(seq.b3, { status: 42901, message: "temp error" });
+  });
+
+  const waitUntil = async (fn: () => boolean, timeoutMs: number): Promise<boolean> => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (fn()) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return fn();
+  };
+
+  it("observes controlled file downloads across tabs and cleans up owned dir on stop", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const plugin = await setupPlugin(cleanup, "asd-chrome-dl-");
+    const csvPayload = "id,amount\n1,418.25\n";
+    const baseUrl = await listen(cleanup, http.createServer((req, res) => {
+      if (req.url === "/download") {
+        res.writeHead(200, { "content-type": "text/csv; charset=utf-8", "content-disposition": 'attachment; filename="report.csv"' });
+        res.end(csvPayload);
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<a id="dl" href="/download" style="position:fixed;left:20px;top:20px;width:120px;height:40px">Export CSV</a>`);
+    }));
+    const device = await plugin.createDevice!({ name: "Download fixture", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
+    assert.ok((await tool("navigate", { url: baseUrl })).ok);
+    await plugin.sendInput(device.id, [
+      { type: "pointer", action: "down", x: 0.1, y: 0.06, button: "left" },
+      { type: "pointer", action: "up", x: 0.1, y: 0.06, button: "left" },
+    ]);
+    assert.equal(await waitUntil(() => plugin.getDebugEndpoint(device.id)?.downloads?.some((d) => d.state === "completed") === true, 8_000), true);
+    const dbg = plugin.getDebugEndpoint(device.id)!;
+    assert.ok(dbg.downloadDir);
+    if (process.platform !== "win32") assert.equal((await fs.stat(dbg.downloadDir)).mode & 0o777, 0o700);
+    const dl = dbg.downloads![0]!;
+    assert.equal(dl.suggestedFilename, "report.csv");
+    assert.ok(dl.savedPath && (await fs.readFile(dl.savedPath, "utf8")) === csvPayload);
+
+    const diag = await tool("page_diagnostics");
+    const serialized = JSON.stringify(diag.data);
+    assert.ok(serialized.length <= 4_096 && !serialized.includes("savedPath") && !serialized.includes(dbg.downloadDir));
+    assert.deepEqual(diag.data?.downloads, [{ suggestedFilename: "report.csv", state: "completed", receivedBytes: Buffer.byteLength(csvPayload) }]);
+
+    await tool("new_tab", { url: "about:blank" });
+    assert.equal((await fs.stat(dbg.downloadDir)).isDirectory(), true);
+    await tool("clear_network_log");
+    assert.equal((await tool("page_diagnostics")).data?.downloadsCount, 0);
+    await plugin.deleteDevice!(device.id);
+    await assert.rejects(() => fs.stat(dbg.downloadDir));
+  });
+
+  it("extracts text and form controls recursively from same-origin iframes in get_page_text", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const plugin = await setupPlugin(cleanup, "asd-chrome-iframe-text-");
+    const crossUrl = await listen(cleanup, http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" }).end("<body>Cross Origin Secret</body>");
+    }));
+    const baseUrl = await listen(cleanup, http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      if (req.url === "/nested") { res.end("<body><p>Nested Leaf</p></body>"); return; }
+      if (req.url === "/hidden") { res.end("<body><p>Hidden Frame</p></body>"); return; }
+      if (req.url === "/sub") {
+        res.end(`<body><h2>SubApp Header</h2><input id="sub-inp" value="TAX-01"><select id="sub-sel"><option value="h" selected>History</option></select><iframe src="/nested"></iframe></body>`);
+        return;
+      }
+      res.end(`<body><p>Main Shell</p><iframe id="sub" src="/sub"></iframe><iframe src="/hidden" style="display:none"></iframe><iframe src="${crossUrl}"></iframe></body>`);
+    }));
+    const device = await plugin.createDevice!({ name: "Iframe text", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
+    assert.ok((await tool("navigate", { url: baseUrl })).ok);
+    await new Promise((r) => setTimeout(r, 250));
+    const page = await tool("get_page_text", { maxChars: 4_000 });
+    assert.equal(page.ok, true, page.error ?? page.summary);
+    const text = String(page.data?.text ?? "");
+    assert.ok(text.includes("Main Shell") && text.includes("SubApp Header") && text.includes("Nested Leaf"), text);
+    assert.equal(text.includes("Hidden Frame") || text.includes("Cross Origin Secret"), false);
+    const controls = (page.data?.controls as Array<{ id?: string; value?: string; selectedText?: string }> | undefined) ?? [];
+    assert.equal(controls.find((c) => c.id === "sub-inp")?.value, "TAX-01");
+    assert.equal(controls.find((c) => c.id === "sub-sel")?.selectedText, "History");
+    assert.ok(String((await tool("get_page_text", { selector: "#sub", maxChars: 4_000 })).data?.text ?? "").includes("SubApp Header"));
+    await plugin.deleteDevice!(device.id);
+  });
+
+  it("forwards passthrough sequence steps to the live origin after prior mocked failures", { skip: !hasBrowser, timeout: 30_000 }, async () => {
+    await using cleanup = new AsyncDisposableStack();
+    const plugin = await setupPlugin(cleanup, "asd-chrome-passthrough-");
+    const originHits: Array<{ hdr: string; body: string }> = [];
+    const baseUrl = await listen(cleanup, http.createServer(async (req, res) => {
+      if (req.url === "/api/rules" && req.method === "POST") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        originHits.push({ hdr: String(req.headers["x-eval-hdr"] ?? ""), body });
+        res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ saved: true, id: "RULE-015" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" }).end(`<script>(async()=>{const p=()=>fetch("/api/rules",{method:"POST",headers:{"content-type":"application/json"},body:'{"id":"RULE-015"}'});const r1=await p(),t0=performance.now(),r2=await p();window.__pt={s1:r1.status,b1:await r1.json(),s2:r2.status,b2:await r2.json(),dt:performance.now()-t0};})();</script>`);
+    }));
+    const device = await plugin.createDevice!({ name: "Passthrough", viewportWidth: 800, viewportHeight: 600, deviceScaleFactor: 1, headless: true });
+    const tool = (name: string, args: Record<string, unknown> = {}) => plugin.callTool(device.id, "chrome-cdp", name, { args });
+    await tool("set_headers", { headers: { "X-Eval-Hdr": "ok" }, rules: [] });
+    await tool("set_http_mock", { rules: [{ name: "pt", match: { url: "/api/rules", method: "POST" }, response: { sequence: [{ status: 503, json: { error: "busy" } }, { passthrough: true, delayMs: 80 }] } }] });
+    assert.ok((await tool("navigate", { url: baseUrl })).ok && (await waitUntil(() => originHits.length === 1, 5_000)));
+    assert.equal((await tool("http_count", { urlPattern: "/api/rules", method: "POST", status: 503, mocked: true })).data?.count, 1);
+    assert.equal((await tool("http_count", { urlPattern: "/api/rules", method: "POST", status: 201, mocked: false })).data?.count, 1);
+    const dbg = plugin.getDebugEndpoint(device.id)!;
+    const CDP = (await import("chrome-remote-interface")).default;
+    const client = await CDP({ host: "127.0.0.1", port: dbg.cdpPort, target: dbg.activeTargetId!, local: true });
+    cleanup.defer(() => client.close().catch(() => {}));
+    const pt = (await client.Runtime.evaluate({ expression: "window.__pt", returnByValue: true })).result.value as { s1: number; b1: unknown; s2: number; b2: unknown; dt: number };
+    assert.deepEqual({ s1: pt.s1, b1: pt.b1, s2: pt.s2, b2: pt.b2 }, { s1: 503, b1: { error: "busy" }, s2: 201, b2: { saved: true, id: "RULE-015" } });
+    assert.ok(pt.dt >= 60 && originHits[0]?.hdr === "ok" && originHits[0]?.body.includes("RULE-015"));
+    const mockSummary = (await tool("page_diagnostics")).data?.mockSummary as { rules?: Array<{ hits: number }> } | undefined;
+    assert.equal(mockSummary?.rules?.[0]?.hits, 2);
   });
 });

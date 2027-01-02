@@ -16,11 +16,12 @@ import {
   type PageTextResult,
   type ScrollContainerSnapshot,
 } from "./dom-helpers.ts";
+import { type CdpDownloadManager } from "./cdp-downloads.ts";
 import { normalizeBrowserUrl } from "./browser-discovery.ts";
 import { resolveLocateQueryCoords, type LocateCoordSpace } from "./input-map.ts";
 import { parseImageDimensions } from "./jpeg-size.ts";
 import { withCdpTimeout } from "./process-safety.ts";
-import { partitionCookiesForCdp, resolveMockPayload, type CookieInput, type WebNetworkState } from "./web-network.ts";
+import { capString, partitionCookiesForCdp, resolveMockStep, type CookieInput, type WebNetworkState } from "./web-network.ts";
 
 export { OspPluginError } from "@anyscreendive/protocol";
 
@@ -98,6 +99,7 @@ export async function handleFetchRequestPaused(opts: {
   client: CdpClient;
   params: Record<string, unknown>;
   network: WebNetworkState;
+  downloads?: CdpDownloadManager;
   isCurrentClient: () => boolean;
   signal: AbortSignal;
 }): Promise<void> {
@@ -153,25 +155,27 @@ export async function handleFetchRequestPaused(opts: {
   const mockMatch = opts.network.matchMockAndRecord(url, method, postData);
   if (mockMatch) {
     const { rule, hitIndex } = mockMatch;
-    if (rule.response.delayMs > 0) await abortableDelay(rule.response.delayMs, opts.signal);
+    const step = resolveMockStep(rule, hitIndex);
+    if (step.delayMs > 0) await abortableDelay(step.delayMs, opts.signal);
     if (!opts.isCurrentClient()) return;
-    if (rule.response.abort) {
-      opts.network.networkLog.record({ url, method, status: 0, resourceType, mocked: true, tsMs: Date.now() });
-      await opts.client.Fetch.failRequest({ requestId, errorReason: "Aborted" }).catch(() => {});
+    if (!step.passthrough) {
+      if (step.abort) {
+        opts.network.networkLog.record({ url, method, status: 0, resourceType, mocked: true, tsMs: Date.now() });
+        await opts.client.Fetch.failRequest({ requestId, errorReason: "Aborted" }).catch(() => {});
+        return;
+      }
+      const headers = new Map([["content-type", { name: "content-type", value: step.contentType }]]);
+      if (origin) {
+        headers.set("access-control-allow-origin", { name: "access-control-allow-origin", value: origin });
+        headers.set("access-control-allow-credentials", { name: "access-control-allow-credentials", value: "true" });
+        headers.set("vary", { name: "vary", value: "Origin" });
+      }
+      for (const [name, value] of Object.entries(step.headers)) {
+        headers.set(name.toLowerCase(), { name, value });
+      }
+      await fulfill(step.status, [...headers.values()], step.body);
       return;
     }
-    const { body, contentType } = resolveMockPayload(rule, hitIndex);
-    const headers = new Map([["content-type", { name: "content-type", value: contentType }]]);
-    if (origin) {
-      headers.set("access-control-allow-origin", { name: "access-control-allow-origin", value: origin });
-      headers.set("access-control-allow-credentials", { name: "access-control-allow-credentials", value: "true" });
-      headers.set("vary", { name: "vary", value: "Origin" });
-    }
-    for (const [name, value] of Object.entries(rule.response.headers)) {
-      headers.set(name.toLowerCase(), { name, value });
-    }
-    await fulfill(rule.response.status, [...headers.values()], body);
-    return;
   }
 
   const mergedHeaders = opts.network.computeMergedHeaders(url, requestHeaders);
@@ -187,6 +191,7 @@ export function buildPageDiagnosticsPayload(
   currentUrl: string,
   generation: number,
   sinceMs?: number,
+  downloads?: Pick<CdpDownloadManager, "count" | "getDiagnosticSummary">,
 ): Record<string, unknown> {
   const inflight = network.getActiveInflight();
   const allResponses = network.networkLog.query();
@@ -230,7 +235,8 @@ export function buildPageDiagnosticsPayload(
     dialogsCount: network.dialogs.length,
     dialogs: network.dialogs.slice(-10),
     httpErrorsCount: httpErrors.length,
-    httpErrors: httpErrors.slice(-5),
+    httpErrors: httpErrors.slice(-5).map((r) => ({ ...r, url: capString(r.url, 300) })),
+    ...(downloads ? { downloadsCount: downloads.count, downloads: downloads.getDiagnosticSummary(5) } : {}),
     mockSummary: network.getMockSummary(),
     generation,
   };
@@ -656,6 +662,7 @@ export function bindCdpClientEvents(opts: {
   cdpPort: number;
   targetId: string;
   network: WebNetworkState;
+  downloads?: CdpDownloadManager;
   isCurrentClient: () => boolean;
   onScreencastFrame: (params: Record<string, unknown>) => void;
   onNavigated: (url: string, clearInflight: boolean) => void;
@@ -697,6 +704,8 @@ export function bindCdpClientEvents(opts: {
   on("Network.responseReceived", (p) => opts.network.recordResponseReceived(p));
   on("Network.loadingFinished", (p) => opts.network.recordLoadingFinished(p));
   on("Network.loadingFailed", (p) => opts.network.recordLoadingFailed(p));
+  on("Browser.downloadWillBegin", (p) => opts.downloads?.recordWillBegin(p));
+  on("Browser.downloadProgress", (p) => opts.downloads?.recordProgress(p));
   on("Fetch.requestPaused", opts.onFetchPaused);
   const onTarget = (params: Record<string, unknown>) => {
     const info = asRecord(params.targetInfo);

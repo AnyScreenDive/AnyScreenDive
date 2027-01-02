@@ -79,6 +79,75 @@ export interface HeaderRule {
   readonly headers: Readonly<Record<string, string>>;
 }
 
+export const MockSequenceStepSchema = z
+  .object({
+    status: z.number().int().min(100).max(599).optional(),
+    delayMs: z.number().int().min(0).max(30_000).optional(),
+    abort: z.boolean().optional(),
+    passthrough: z.boolean().optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    json: z.unknown().optional(),
+    text: z.string().optional(),
+  })
+  .strict()
+  .refine((obj) => Object.values(obj).some((v) => v !== undefined), {
+    message: "Mock sequence step must include at least one response field",
+  })
+  .refine(
+    (obj) =>
+      obj.passthrough !== true ||
+      (obj.status === undefined &&
+        obj.abort === undefined &&
+        obj.headers === undefined &&
+        obj.json === undefined &&
+        obj.text === undefined),
+    { message: "Mock sequence step with passthrough=true cannot include response fields" },
+  );
+
+export type MockSequenceStep = z.infer<typeof MockSequenceStepSchema>;
+
+export interface ResolvedMockStep {
+  readonly status: number;
+  readonly delayMs: number;
+  readonly abort: boolean;
+  readonly passthrough: boolean;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+  readonly contentType: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function parseMockSequenceStep(entry: unknown): MockSequenceStep | null {
+  if (!isPlainObject(entry) || Object.keys(entry).length === 0) return null;
+  const parsed = MockSequenceStepSchema.safeParse(entry);
+  return parsed.success ? parsed.data : null;
+}
+
+export function urlQueryMatches(
+  urlOrParams: string | URLSearchParams,
+  expected?: Readonly<Record<string, string>>,
+): boolean {
+  if (!expected) return true;
+  const entries = Object.entries(expected);
+  if (entries.length === 0) return true;
+  let searchParams: URLSearchParams;
+  if (urlOrParams instanceof URLSearchParams) {
+    searchParams = urlOrParams;
+  } else {
+    try {
+      searchParams = new URL(urlOrParams).searchParams;
+    } catch {
+      searchParams = new URLSearchParams();
+    }
+  }
+  return entries.every(([k, v]) => searchParams.getAll(k).includes(v));
+}
+
 export const HttpMockRuleSchema = z.object({
   name: z.string().trim().optional(),
   match: z.object({
@@ -249,7 +318,7 @@ export function matchHttpMock(
     if (req.requireExplicitMethod ? rule.match.method !== rm : (rule.match.method && rule.match.method !== rm)) continue;
     if (!urlMatchesPattern(req.url, rule.match.url)) continue;
     const queryEntries = Object.entries(rule.match.query);
-    if (!queryEntries.every(([k, v]) => searchParams.getAll(k).includes(v))) continue;
+    if (!urlQueryMatches(searchParams, rule.match.query)) continue;
     // A preflight carries no body. Only grant it when the rule covers every possible body.
     if (req.preflight && rule.match.body !== null) continue;
     if (!bodyMatches(rule.match.body, req.postData ?? "")) continue;
@@ -273,13 +342,47 @@ export function matchHttpMock(
   return best?.rule ?? null;
 }
 
-export function resolveMockPayload(rule: HttpMockRule, hitIndex: number): { body: string; contentType: string } {
+function formatMockBody(jsonBody: unknown, textBody: string | null): { body: string; contentType: string } {
+  if (textBody !== null) return { body: textBody, contentType: "text/plain; charset=utf-8" };
+  if (jsonBody !== null && jsonBody !== undefined) {
+    return { body: JSON.stringify(jsonBody), contentType: "application/json; charset=utf-8" };
+  }
+  return { body: "", contentType: "text/plain; charset=utf-8" };
+}
+
+export function resolveMockStep(rule: HttpMockRule, hitIndex: number): ResolvedMockStep {
+  let status = rule.response.status;
+  let delayMs = rule.response.delayMs;
+  let abort = rule.response.abort;
+  let passthrough = false;
+  let headers: Readonly<Record<string, string>> = rule.response.headers;
   let jsonBody = rule.response.jsonBody;
   let textBody = rule.response.textBody;
+
   if (rule.response.sequence.length > 0) {
     const idx = Math.min(Math.max(0, hitIndex - 1), rule.response.sequence.length - 1);
     const entry = rule.response.sequence[idx];
-    if (typeof entry === "string") {
+    const step = parseMockSequenceStep(entry);
+    if (step) {
+      if (step.delayMs !== undefined) delayMs = step.delayMs;
+      if (step.passthrough === true) {
+        passthrough = true;
+        abort = false;
+      } else {
+        if (step.status !== undefined) status = step.status;
+        if (step.abort !== undefined) abort = step.abort;
+        if (step.headers !== undefined) headers = { ...headers, ...step.headers };
+        const hasJson = Object.hasOwn(step, "json") && step.json !== undefined;
+        const hasText = step.text !== undefined;
+        if (hasText) {
+          textBody = step.text ?? null;
+          jsonBody = null;
+        } else if (hasJson) {
+          jsonBody = step.json;
+          textBody = null;
+        }
+      }
+    } else if (typeof entry === "string") {
       jsonBody = null;
       textBody = entry;
     } else {
@@ -287,11 +390,13 @@ export function resolveMockPayload(rule: HttpMockRule, hitIndex: number): { body
       textBody = null;
     }
   }
-  if (textBody !== null) return { body: textBody, contentType: "text/plain; charset=utf-8" };
-  if (jsonBody !== null && jsonBody !== undefined) {
-    return { body: JSON.stringify(jsonBody), contentType: "application/json; charset=utf-8" };
-  }
-  return { body: "", contentType: "text/plain; charset=utf-8" };
+
+  return { status, delayMs, abort, passthrough, headers, ...formatMockBody(jsonBody, textBody) };
+}
+
+export function resolveMockPayload(rule: HttpMockRule, hitIndex: number): { body: string; contentType: string } {
+  const { body, contentType } = resolveMockStep(rule, hitIndex);
+  return { body, contentType };
 }
 
 export function buildFetchPatterns(

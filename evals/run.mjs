@@ -7,9 +7,9 @@ import path from "node:path";
 import { callDeviceTool, resolveCliEntry, resolveCoreControl, runSuite } from "./sdk/index.mjs";
 
 const SUITE_REGISTRY = {
-  "webarena-shopping-admin": {
-    module: "./suites/webarena-shopping-admin/index.mjs",
-    exportName: "webarenaShoppingAdminSuite",
+  "websim-admin": {
+    module: "./suites/websim-admin/index.mjs",
+    exportName: "websimAdminSuite",
     targetKind: "web",
   },
   appsim: {
@@ -29,7 +29,7 @@ function helpText() {
   return [
     "Usage: node evals/run.mjs [options]",
     "",
-    "Suites: webarena-shopping-admin (Web / chrome-cdp), appsim (Android / usb-android)",
+    "Suites: websim-admin (Web / chrome-cdp), appsim (Android / usb-android)",
     "",
     "Options:",
     "  --list                        List available suites and presets",
@@ -166,7 +166,7 @@ function buildTargets(suiteId, entry, device) {
   };
   add(device.pluginId);
   add(entry.targetKind);
-  if (suiteId === "webarena-shopping-admin" || device.pluginId === "chrome-cdp") add("web");
+  if (suiteId === "websim-admin" || device.pluginId === "chrome-cdp") add("web");
   if (suiteId === "appsim" || device.pluginId === "usb-android") add("android");
   return targets;
 }
