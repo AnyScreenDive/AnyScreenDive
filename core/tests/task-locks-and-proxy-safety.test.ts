@@ -592,3 +592,38 @@ test("recordSkydiveReview kills subprocess immediately when childRegistry.regist
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("derivePiTurnOutcome preserves terminal fail/inconclusive/retry/override_pass and createSessionFetch enforces bodyTimeout/abort", async () => {
+  const { derivePiTurnOutcome, recordTurnRunCardEvent } = await import("../src/server/task-orchestration.ts");
+  const { createSessionFetch } = await import("../src/llm/stream-fetch.ts");
+  const cards = new Map<string, Parameters<typeof derivePiTurnOutcome>[0]["turnRunCards"] extends Iterable<infer T> ? T : never>();
+  assert.deepEqual(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }), { status: "completed", outcome: "pass", error: null });
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "TOOL_CALL_RESULT", runCard: { runId: "r1", status: "failed", outcome: "fail", errorText: "boom", hasWriteAction: true } } });
+  assert.equal(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }).outcome, "fail");
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "CUSTOM", name: "tool_call_progress", value: { runCard: { runId: "r2", status: "running", isTerminal: false } } } });
+  assert.equal(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }).outcome, "fail");
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "TOOL_CALL_RESULT", runCard: { runId: "r2", status: "inconclusive", outcome: "inconclusive" } } });
+  assert.deepEqual(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }), { status: "inconclusive", outcome: "inconclusive", error: null });
+  recordTurnRunCardEvent(cards, { type: "agui", event: { type: "TOOL_CALL_RESULT", runCard: { runId: "r1", status: "passed", outcome: "pass" } } });
+  assert.equal(derivePiTurnOutcome({ aborted: false, turnRunCards: cards.values() }).outcome, "pass");
+  assert.equal(cards.get("r1")?.hasWriteAction, true);
+  assert.equal(derivePiTurnOutcome({ aborted: true, turnRunCards: cards.values() }).status, "cancelled");
+
+  const srv = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(": keepalive\n\n");
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = (srv.address() as AddressInfo).port;
+  await using sf = createSessionFetch({ bodyTimeoutMs: 120, headersTimeoutMs: 500, connectTimeoutMs: 500, env: {} });
+  try {
+    const resp = await sf.fetch(`http://127.0.0.1:${port}/sse`);
+    await assert.rejects(() => resp.text());
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("user cancel")), 40);
+    await assert.rejects(() => sf.fetch(`http://127.0.0.1:${port}/sse`, { signal: ac.signal }).then((r) => r.text()));
+  } finally {
+    srv.closeAllConnections();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});

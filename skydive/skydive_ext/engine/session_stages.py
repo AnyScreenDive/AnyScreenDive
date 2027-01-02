@@ -90,6 +90,27 @@ class SessionStageMixin:
                 lines.append("- " + " | ".join(parts))
         if self.pending_steps:
             lines.extend(["Remaining planned steps:", *(f"- S{st.index}: {st.action}" for st in self.pending_steps[:8])])
+        if (dev := getattr(self, "device", None)) is not None:
+            if cur_u := str(getattr(dev, "current_url", "") or "").strip():
+                lines.append(f"Current URL: {cur_u}")
+            if (visited := list(getattr(self, "stage_visited_urls", ()) or ())) and len(visited) >= 2:
+                lines.append("Visited URLs: " + " -> ".join(visited[-6:]))
+            if http_errs := list(getattr(dev, "http_errors", ()) or ())[-5:]:
+                parts = [
+                    f"{e.get('status') or e.get('statusCode') or 'ERR'} {str(e.get('url') or '')[:120]}"
+                    if isinstance(e, dict) else str(e)[:120]
+                    for e in http_errs
+                ]
+                lines.append("Recent HTTP errors: " + "; ".join(parts))
+            if failed_reqs := list(getattr(dev, "failed_requests", ()) or ())[-4:]:
+                parts = [
+                    f"{str(e.get('errorText') or e.get('error') or 'failed')} {str(e.get('url') or '')[:100]}"
+                    if isinstance(e, dict) else str(e)[:120]
+                    for e in failed_reqs
+                ]
+                lines.append("Failed network requests: " + "; ".join(parts))
+            if console_errs := list(getattr(dev, "console_errors", ()) or ())[-3:]:
+                lines.append(f"Console errors ({len(console_errs)} recent): " + "; ".join(str(x)[:100] for x in console_errs))
         if extra_note.strip():
             lines.append(extra_note.strip())
         return "\n".join(lines)
@@ -235,6 +256,13 @@ class SessionStageMixin:
             if verb not in ("say", "noop", "escalate"):
                 act_lbl = " ".join(str(ev.data.get("raw") or verb).split())[:48]
                 self._record_timeline_frame(ready_cur, fp, res_vid, action=act_lbl)
+            if verb not in ("say", "noop", "escalate", "done", "pen", "marker", "label", "caption", "clear"):
+                act_log = getattr(self, "_stage_action_log", None)
+                if isinstance(act_log, list):
+                    raw_s = mask_secrets(" ".join(str(ev.data.get("raw") or verb).split())[:120])
+                    st_s = "OK" if bool(ev.data.get("ok", True)) else f"ERR({mask_secrets(str(ev.data.get('error') or 'err'))[:48]})"
+                    fb_s = mask_secrets(str(getattr(self.executor, "last_action_feedback", "") or "")[:80])
+                    act_log.append(f"{raw_s} -> {st_s}" + (f" [{fb_s}]" if fb_s else ""))
             if self.peak_monitor is not None and cur_frame is not None and verb not in ("wait", "say", "noop", "escalate", "done"):
                 self.peak_monitor.set_baseline(cur_frame)
             tk_kw: dict[str, Any] = {
@@ -384,6 +412,7 @@ class SessionStageMixin:
         self._stage_last_reflection = None
         stage_t0, stage_start_ms, video_start_ms = time.perf_counter(), _sh._now_ms(), self._video_offset_ms()
         self.executor.reset_stage_state()
+        self._stage_action_log: list[str] = []
         checkpoints: list[_rs.CheckpointEvent] = []
         steps_taken, stage_status, stage_error, replan_reason = 0, "pass", None, ""
         max_edge, quality = self.runtime.cfg.agent.watch_max_edge, self.runtime.cfg.agent.jpeg_quality
@@ -472,6 +501,10 @@ class SessionStageMixin:
                         stage_status = "error" if is_outcome_unknown else "fail"
                         stage_error = tool_summary = "outcome_unknown" if is_outcome_unknown else (tr.error or tr.summary)
         if not run_vlm and tool_cmd_raw:
+            self._stage_action_log.append(
+                f"{mask_secrets(tool_cmd_raw[:120])} -> {'OK' if stage_status == 'pass' else f'ERR({stage_error or stage_status})'}"
+                + (f" [{mask_secrets(tool_summary[:80])}]" if tool_summary else "")
+            )
             _sh._safe_call(
                 self.runtime, "record_tool_stage",
                 goal=f"Step {step.index}/{self.current_total_stages}: {step.action.strip() or tool_cmd_raw}",
@@ -570,6 +603,10 @@ class SessionStageMixin:
                 extra_facts["current_url"] = live_url
             if len(visited) >= 2:
                 extra_facts["visited_urls"] = " -> ".join(visited[-6:])
+            if pre_frame is not None:
+                extra_facts["has_pre_stage_baseline"] = "true"
+            if self._stage_action_log:
+                extra_facts["executed_actions"] = "\n".join(f"- {item}" for item in self._stage_action_log[-12:])[:900]
             self.active_auditor.enqueue(
                 stage_index=step.index, action=step.action, assert_spec=step.assert_spec, frame=settled,
                 context_frames=ctx_frames, frame_paths=all_paths, extra_facts=extra_facts,

@@ -5,10 +5,12 @@ import {
   buildPageTextJs,
   buildScrollSnapshotJs,
   compactPageFormControlsForText,
+  computePageTextControlsBudget,
   DEFAULT_PAGE_TEXT_CONTROL_LIMIT,
   formatScrollFeedback,
-  MAX_PAGE_TEXT_CONTROLS_JSON_CHARS,
+  MAX_PAGE_TEXT_PAYLOAD_JSON_CHARS,
   normalizePageFormControls,
+  normalizeSelectOptions,
   type LocatedElement,
   type PageStateSnapshot,
   type PageTextResult,
@@ -225,6 +227,8 @@ export function buildPageDiagnosticsPayload(
     consoleWarnings: network.consoleWarnings.slice(-5),
     failedRequestsCount: network.failedRequests.length,
     failedRequests: network.failedRequests.slice(-5),
+    dialogsCount: network.dialogs.length,
+    dialogs: network.dialogs.slice(-10),
     httpErrorsCount: httpErrors.length,
     httpErrors: httpErrors.slice(-5),
     mockSummary: network.getMockSummary(),
@@ -395,13 +399,19 @@ export async function runCdpLocateElements(opts: {
   const fxScale = targetW / vw;
   const fyScale = targetH / vh;
   return raw.map((el) => {
-    const { checked, selected, value, selectedText, ...rest } = el;
+    const { checked, selected, value, selectedText, options, optionsTruncated, ...rest } = el;
+    const normalizedOpts =
+      options !== undefined || optionsTruncated === true
+        ? normalizeSelectOptions(options, optionsTruncated === true)
+        : null;
     return {
       ...rest,
       ...(typeof checked === "boolean" ? { checked } : {}),
       ...(typeof selected === "boolean" ? { selected } : {}),
       ...(typeof value === "string" ? { value: value.slice(0, 200) } : {}),
       ...(typeof selectedText === "string" ? { selectedText: selectedText.slice(0, 120) } : {}),
+      ...(normalizedOpts?.options ? { options: normalizedOpts.options } : {}),
+      ...(normalizedOpts?.optionsTruncated ? { optionsTruncated: true } : {}),
       nx: Number((el.cx / vw).toFixed(4)),
       ny: Number((el.cy / vh).toFixed(4)),
       fx: Math.round(el.cx * fxScale),
@@ -435,6 +445,15 @@ export async function readViewportScrollOffset(client: CdpClient): Promise<Viewp
   }
 }
 
+function slicePrefixSafe(str: string, maxUnits: number): string {
+  if (maxUnits <= 0 || str.length === 0) return "";
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  const prev = str.charCodeAt(end - 1);
+  if (prev >= 0xd800 && prev <= 0xdbff) end -= 1;
+  return str.slice(0, end);
+}
+
 export async function runCdpGetPageText(
   client: CdpClient,
   opts: { selector?: string; offset: number; maxChars: number; includeControls?: boolean },
@@ -452,10 +471,7 @@ export async function runCdpGetPageText(
   let text = typeof value.text === "string" ? value.text : "";
   const normalizedControls = normalizePageFormControls(value.controls);
   const maxChars = Math.max(1, Math.trunc(opts.maxChars));
-  const controlsBudget = Math.min(
-    MAX_PAGE_TEXT_CONTROLS_JSON_CHARS,
-    Math.max(0, Math.floor(maxChars / 2)),
-  );
+  const controlsBudget = computePageTextControlsBudget(maxChars);
   const bounded = compactPageFormControlsForText(
     normalizedControls,
     value.controlsTruncated === true,
@@ -479,32 +495,30 @@ export async function runCdpGetPageText(
     ...(ctrls.length ? { controls: ctrls } : {}),
     ...(ctrlTrunc ? { controlsTruncated: true } : {}),
   });
-  if (controls.length) {
-    if (JSON.stringify(buildSnapshot(text, controls, controlsTruncated)).length > maxChars) {
+  const fitLimit = controls.length ? Math.min(maxChars, MAX_PAGE_TEXT_PAYLOAD_JSON_CHARS) : MAX_PAGE_TEXT_PAYLOAD_JSON_CHARS;
+  if (JSON.stringify(buildSnapshot(text, controls, controlsTruncated)).length > fitLimit) {
+    if (controls.length) {
       const baseSize = JSON.stringify(buildSnapshot("", [], controlsTruncated)).length;
-      if (baseSize + JSON.stringify(controls).length > maxChars) {
+      if (baseSize + JSON.stringify(controls).length > fitLimit) {
         const refit = compactPageFormControlsForText(
           controls,
           controlsTruncated,
           DEFAULT_PAGE_TEXT_CONTROL_LIMIT,
-          Math.max(0, maxChars - baseSize),
+          Math.max(0, fitLimit - baseSize),
         );
         controls = refit.controls;
         controlsTruncated = refit.truncated;
       }
-      if (controls.length) {
-        let lo = 0;
-        let hi = text.length;
-        while (lo < hi) {
-          const mid = Math.ceil((lo + hi) / 2);
-          if (JSON.stringify(buildSnapshot(text.slice(0, mid), controls, controlsTruncated)).length <= maxChars) lo = mid;
-          else hi = mid - 1;
-        }
-        text = text.slice(0, lo);
-      } else {
-        text = "";
-      }
     }
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = slicePrefixSafe(text, mid);
+      if (JSON.stringify(buildSnapshot(candidate, controls, controlsTruncated)).length <= fitLimit) lo = mid;
+      else hi = mid - 1;
+    }
+    text = slicePrefixSafe(text, lo);
   }
   const nextOffset = offset + text.length;
   return {
@@ -520,6 +534,20 @@ export async function runCdpGetPageText(
   };
 }
 
+export const SCREENSHOT_ROUNDING_TOLERANCE_PX = 2;
+
+export function isScreenshotDimensionMatch(
+  actual: { readonly width: number; readonly height: number },
+  expectedWidth: number,
+  expectedHeight: number,
+  tolerancePx = SCREENSHOT_ROUNDING_TOLERANCE_PX,
+): boolean {
+  return (
+    Math.abs(actual.width - expectedWidth) <= tolerancePx &&
+    Math.abs(actual.height - expectedHeight) <= tolerancePx
+  );
+}
+
 export async function runCdpCaptureScreenshot(opts: {
   client: CdpClient;
   viewportWidth: number;
@@ -529,6 +557,7 @@ export async function runCdpCaptureScreenshot(opts: {
   deviceScaleFactor: number;
   quality: number;
   scrollOffset?: ViewportScrollOffset;
+  exactDimensions?: boolean;
 }): Promise<{ buf: Uint8Array; dataBase64: string; width: number; height: number; atMs: number; scrollX: number; scrollY: number }> {
   const physW = opts.viewportWidth * opts.deviceScaleFactor;
   const physH = opts.viewportHeight * opts.deviceScaleFactor;
@@ -545,7 +574,8 @@ export async function runCdpCaptureScreenshot(opts: {
   let shot = await withCdpTimeout(opts.client.Page.captureScreenshot(captureOptsFor(scroll)), 3_500, "Page.captureScreenshot");
   let buf = Buffer.from(shot.data, "base64");
   let dims = parseImageDimensions(buf);
-  if (dims && (dims.width !== opts.frameWidth || dims.height !== opts.frameHeight)) {
+  const tolerancePx = opts.exactDimensions ? 0 : SCREENSHOT_ROUNDING_TOLERANCE_PX;
+  if (dims && !isScreenshotDimensionMatch(dims, opts.frameWidth, opts.frameHeight, tolerancePx)) {
     await waitForRafCommits(opts.client, 300);
     scroll = await readViewportScrollOffset(opts.client);
     shot = await withCdpTimeout(opts.client.Page.captureScreenshot(captureOptsFor(scroll)), 3_500, "Page.captureScreenshot");
@@ -652,10 +682,12 @@ export function bindCdpClientEvents(opts: {
     const type = nonEmptyStr(params.type) ?? "alert";
     const message = typeof params.message === "string" ? params.message : "";
     const accept = type === "alert" || type === "beforeunload";
+    const handledAt = Date.now();
+    opts.network.recordDialog({ type, message, handledAt, accepted: accept });
     opts.network.recordConsoleApi({
       type: "warning",
       args: [{ type: "string", value: `[dialog:${type}] ${message} (${accept ? "accepted" : "dismissed"})` }],
-      timestamp: Date.now(),
+      timestamp: handledAt,
     });
     void opts.client.Page.handleJavaScriptDialog({ accept }).catch(() => {});
   });
@@ -772,8 +804,9 @@ export async function executeMappedCdpInput(
       } else if (cmd.method === "Input.dispatchMouseEvent" && cmd.params.type === "mousePressed") {
         const mx = typeof cmd.params.x === "number" ? cmd.params.x : 0;
         const my = typeof cmd.params.y === "number" ? cmd.params.y : 0;
+        const modifiers = typeof cmd.params.modifiers === "number" ? cmd.params.modifiers : 0;
         await withCdpTimeout(
-          client.Input.dispatchMouseEvent({ type: "mouseMoved", x: mx, y: my } as never),
+          client.Input.dispatchMouseEvent({ type: "mouseMoved", x: mx, y: my, modifiers } as never),
           1_000,
           "Input.mouseMovedBeforePress",
         ).catch(() => {});
@@ -788,7 +821,15 @@ export async function executeMappedCdpInput(
       if (target) await client.Page.navigateToHistoryEntry({ entryId: target.id });
       dispatched = true;
     } else if (cmd.kind === "clipboard" && cmd.paste && cmd.text) {
-      await client.Input.insertText({ text: cmd.text });
+      const pasteExpr = `((text)=>{try{const el=document.activeElement;if(!el||typeof ClipboardEvent!=='function'||typeof DataTransfer!=='function')return false;const dt=new DataTransfer();dt.setData('text/plain',text);const ev=new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true});return !el.dispatchEvent(ev);}catch{return false;}})(${JSON.stringify(cmd.text)})`;
+      const handled = await withCdpTimeout(
+        client.Runtime.evaluate({ expression: pasteExpr, returnByValue: true }),
+        1_000,
+        "Runtime.dispatchPaste",
+      ).catch(() => null);
+      if (handled?.result?.value !== true) {
+        await withCdpTimeout(client.Input.insertText({ text: cmd.text }), 2_000, "Input.clipboardInsertText");
+      }
       dispatched = true;
     } else if (cmd.kind === "resize" && onResize) {
       await onResize(cmd.width, cmd.height);

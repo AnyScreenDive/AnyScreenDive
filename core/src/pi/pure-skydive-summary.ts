@@ -6,10 +6,8 @@ export const MAX_SKYDIVE_SUMMARY_BYTES = 12_000;
 const MAX_LEDGER_SUMMARY_ENTRIES = 256;
 const MAX_LEDGER_KEY_CHARS = 80;
 const MAX_LEDGER_VALUE_CHARS = 256;
-const DO_NOT_RUN_BASH_NOTE =
-  "Do NOT run bash (ls/cat/find/python) on runDirectoryPath, summaryJsonPath, or digest.txt; use read directly for any extra frame or summary.json.";
 export const SKYDIVE_SUMMARY_NOTE =
-  `All stage verdicts, verification states, observed evidence, evidence frames (F# -> path), and cross-stage ledger entries are included above and shown in the RunCard. ${DO_NOT_RUN_BASH_NOTE}`;
+  "Verdicts, observed evidence, frames, and ledger are above and in the RunCard; use read (not bash) on extra frames or summary.json.";
 
 export interface SkydiveSummaryOptions {
   readonly maxBytes?: number;
@@ -84,7 +82,14 @@ export function formatSkydiveResultSummary(
   const passed = typeof payload.stagesPassed === "number" ? payload.stagesPassed : 0;
   const total = typeof payload.totalStages === "number" ? payload.totalStages : 0;
   const outcome = typeof payload.outcome === "string" ? payload.outcome : status;
-  const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total})`;
+  const rawVerified = typeof payload.verifiedStages === "number" ? payload.verifiedStages : null;
+  const rawUnverified = typeof payload.executedUnverifiedStages === "number" ? payload.executedUnverifiedStages : null;
+  const stageDetail =
+    rawVerified !== null && rawUnverified !== null && rawUnverified > 0
+      ? `, verified=${rawVerified}, unverified=${rawUnverified}`
+      : "";
+  const writeDetail = payload.hasWriteAction === true ? ", writeAction=true" : "";
+  const header = `Skydive run ${String(payload.runId ?? "")}: ${status} (outcome=${outcome}, stages=${passed}/${total}${stageDetail}${writeDetail})`;
   const runDirectoryPath = nonEmpty(payload.runDirectoryPath);
   const summaryJsonPath =
     nonEmpty(payload.summaryJsonPath) ??
@@ -97,9 +102,9 @@ export function formatSkydiveResultSummary(
     if (omissions.size === 0 && shortened.size === 0) return SKYDIVE_SUMMARY_NOTE;
     const details = [...omissions, ...shortened];
     const pointer = summaryJsonPath
-      ? `full observations remain in ${summaryJsonPath} (read it directly).`
-      : "only fields shown above are included, full details remain in the RunCard.";
-    return `Budget-trimmed summary (${details.join(", ")}); ${pointer} ${DO_NOT_RUN_BASH_NOTE}`;
+      ? `full observations remain in ${summaryJsonPath} (read directly, not bash).`
+      : "full details remain in the RunCard.";
+    return `Budget-trimmed summary (${details.join(", ")}); ${pointer}`;
   };
   const render = (body: Record<string, unknown>): string => {
     const trimmed = omissions.size > 0 || shortened.size > 0;

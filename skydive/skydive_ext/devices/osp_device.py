@@ -10,16 +10,30 @@ import json
 import logging
 import os
 import shutil
-import ssl
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote
 
 import httpx
 import websockets
 
 from skydive_ext.devices._dispatch import dispatch_mobile_action
+from skydive_ext.devices._feedback import (
+    OspMockTracker,
+    build_core_ssl_context,
+    build_device_http_url,
+    build_device_ws_url,
+    build_page_diagnostics_result,
+    compute_input_timeout_s,
+    extract_dom_state_signature,
+    extract_page_readiness_sig,
+    format_dom_element_feedback,
+    format_recent_click_diagnostics,
+    frame_strictly_after_mono,
+    norm_platform,
+    wait_initial_web_ready,
+)
 from skydive_ext.devices.h264_decoder import (
     FrameRingBuffer,
     H264StreamDecoder,
@@ -65,7 +79,8 @@ from skydive_ext.engine.credentials import is_loopback_url, resolve_http_proxy, 
 
 _log = logging.getLogger(__name__)
 OSP_LEASE_TTL_SECONDS = 120
-_VALID_PLATFORMS = frozenset({"android", "ios", "harmony", "macos", "desktop", "web"})
+OSP_SCREENSHOT_TIMEOUT_S = 16.0
+_norm_platform = norm_platform
 
 __all__ = [
     "DIRTY_BATCH_END",
@@ -83,6 +98,7 @@ __all__ = [
     "FRAME_SESSION",
     "MAX_FRAME_PAYLOAD",
     "OSP_LEASE_TTL_SECONDS",
+    "OSP_SCREENSHOT_TIMEOUT_S",
     "PTS53_MAX",
     "SESSION_CLIENT_RESIZE",
     "DirtyRectPayload",
@@ -97,71 +113,6 @@ __all__ = [
     "decode_osp_frame",
     "encode_osp_frame",
 ]
-
-
-def compute_input_timeout_s(events: list[dict[str, Any]]) -> float:
-    """Match OSP v1 input timeout formula plus 2s client margin (scroll >= 8s, text + clipboard + wait)."""
-    text_len = sum(len(str(ev.get("text") or "")) for ev in events if ev.get("type") in ("text", "clipboard"))
-    wait_ms = sum(max(0, int(ev.get("durationMs") or 0)) for ev in events if ev.get("type") == "wait")
-    has_scroll = any(ev.get("type") == "scroll" for ev in events)
-    base_s = min(15.0, 2.5 + 1.0 + 0.02 * text_len)
-    if has_scroll:
-        base_s = max(base_s, 8.0)
-    return min(120.0, base_s + (wait_ms / 1000.0) + 2.0)
-
-
-def build_device_http_url(base_url: str, plugin_id: str, device_id: str, suffix: str = "") -> str:
-    root = base_url.rstrip("/")
-    path = f"{root}/api/v1/devices/{quote(plugin_id, safe='')}/{quote(device_id, safe='')}"
-    return f"{path}{suffix}" if suffix else path
-
-
-def build_device_ws_url(base_url: str, plugin_id: str, device_id: str, *, tier: str = "") -> str:
-    parsed = urlparse(base_url)
-    scheme = "wss" if parsed.scheme == "https" else "ws"
-    path = f"/ws/stream/{quote(plugin_id, safe='')}/{quote(device_id, safe='')}"
-    query = f"tier={quote(tier, safe='')}" if tier else ""
-    return urlunparse((scheme, parsed.netloc, path, "", query, ""))
-
-
-def _norm_platform(raw: Any) -> DevicePlatform:
-    val = str(raw or "desktop").strip().lower()
-    return val if val in _VALID_PLATFORMS else "desktop"  # type: ignore[return-value]
-
-
-def build_core_ssl_context(base_url: str, core_ca_cert: str | None = None) -> ssl.SSLContext | None:
-    """Build a scoped TLS context for Core https/wss endpoints without mutating process env."""
-    if not base_url.strip().lower().startswith(("https://", "wss://")):
-        return None
-    ca_path = (
-        core_ca_cert if core_ca_cert is not None else os.environ.get("ANYSCREENDIVE_CORE_CA_CERT", "")
-    ).strip()
-    if not ca_path:
-        return None
-    return ssl.create_default_context(cafile=ca_path)
-
-
-class OspMockTracker:
-    def __init__(self) -> None:
-        self.total_rules = 0
-        self.total_hits = 0
-        self.rules: list[dict[str, Any]] = []
-
-    @property
-    def unmet_rules(self) -> list[dict[str, Any]]:
-        return [rule for rule in self.rules if rule.get("satisfied") is False]
-
-    def update(self, raw: Any) -> None:
-        data = raw if isinstance(raw, dict) else {}
-        self.rules = [rule for rule in (data.get("rules") or []) if isinstance(rule, dict)]
-        self.total_rules = data.get("totalRules", len(self.rules))
-        self.total_hits = data.get("totalHits", 0)
-
-    def summary(self) -> dict[str, Any]:
-        return {
-            "total_rules": self.total_rules, "total_hits": self.total_hits,
-            "unmet_rules": self.unmet_rules, "rules": self.rules,
-        }
 
 
 class OspDeviceBackend:
@@ -219,8 +170,12 @@ class OspDeviceBackend:
         self.last_click_feedback = ""
         self.last_scroll_feedback = ""
         self.last_scroll_moved = True
+        self.last_input_state_changed = False
+        self._last_pointer_xy: tuple[float, float] | None = None
+        self._last_focused_state: tuple[Any, ...] | None = None
         self._recent_click_targets: list[dict[str, Any]] = []
         self._pending_alert: dict[str, Any] | None = None
+        self._deadline_monotonic: float | None = None
         self._lease_id: str | None = None
         self._control_connected = False
         self._stopping = False
@@ -527,7 +482,9 @@ class OspDeviceBackend:
             return self.get_latest_frame()
         return await self.ring.wait_for_frame(after_seq, timeout_ms=timeout_ms)
 
-    async def capture_screen_frame(self, seq: int = 0, max_edge: int = 1470, quality: int = 65) -> DeviceFrame:
+    async def capture_screen_frame(
+        self, seq: int = 0, max_edge: int = 1470, quality: int = 65, *, timeout_s: float | None = None
+    ) -> DeviceFrame:
         del seq
         url = build_device_http_url(self.base_url, self.plugin_id, self.device_id, "/screenshot")
         params: dict[str, int] = {}
@@ -535,7 +492,12 @@ class OspDeviceBackend:
             params["maxEdge"] = int(max_edge)
         if quality > 0:
             params["quality"] = int(quality)
-        resp = await self._client.get(url, headers=self._headers(), params=params or None, timeout=5.0)
+        eff_timeout = OSP_SCREENSHOT_TIMEOUT_S if timeout_s is None else max(0.5, float(timeout_s))
+        if self._deadline_monotonic is not None:
+            rem = max(0.0, self._deadline_monotonic - time.monotonic())
+            if rem > 0.0:
+                eff_timeout = max(0.5, min(eff_timeout, rem))
+        resp = await self._client.get(url, headers=self._headers(), params=params or None, timeout=eff_timeout)
         resp.raise_for_status()
         payload = resp.json()
         raw_b64 = str(payload.get("dataBase64") or "")
@@ -616,10 +578,12 @@ class OspDeviceBackend:
             )
         return ControlResult(True, None, elapsed_ms=(time.perf_counter() - t0) * 1000.0, raw=data)
 
-    async def _inspect_click_target(self, nx: float, ny: float, *, intent: str = "click", timeout: float = 0.35) -> None:
+    async def _inspect_click_target(
+        self, nx: float, ny: float, *, intent: str = "click", timeout: float = 0.35
+    ) -> tuple[Any, ...] | None:
         self.last_click_feedback = ""
         if self.platform != "web" or self.web_toolkit is None:
-            return
+            return None
         fr = self.get_latest_frame()
         raw_w = int(fr.width) if fr and getattr(fr, "width", 0) > 0 else (self.capabilities.native_width or 1470)
         raw_h = int(fr.height) if fr and getattr(fr, "height", 0) > 0 else (self.capabilities.native_height or 882)
@@ -634,13 +598,10 @@ class OspDeviceBackend:
                 except TypeError:
                     res = await self.web_toolkit.call("locate_elements", args, self)
         except Exception:
-            return
+            return None
         els = (res.data or {}).get("elements") if res.ok and isinstance(res.data, dict) else None
         if not isinstance(els, list) or not els:
-            return
-        top = els[0]
-        if not isinstance(top, dict):
-            return
+            return None
         data_dict = res.data if isinstance(res.data, dict) else {}
         vw = float(data_dict.get("viewportWidth") or self.capabilities.native_width or fw or 1)
         vh = float(data_dict.get("viewportHeight") or self.capabilities.native_height or fh or 1)
@@ -654,44 +615,46 @@ class OspDeviceBackend:
                 return round(float(item["cx"]) * fw / vw), round(float(item["cy"]) * fh / vh)
             return fx_def, fy_def
 
-        cx, cy = _frame_xy(top, px, py)
-        txt, tag = str(top.get("text") or "").strip(), str(top.get("tag") or "node").strip()
-        near = []
-        for e in els[1:5]:
-            if isinstance(e, dict) and e.get("text"):
-                ex, ey = _frame_xy(e, px, py)
-                near.append(f'"{str(e.get("text") or "").strip()}"@({ex},{ey})')
-        label = f'"{txt}"@({cx},{cy})' if txt else f"<{tag}>@({cx},{cy})"
-        self.last_click_feedback = f"DOM hit: {label}" + (f" [near {', '.join(near)}]" if near else "")
-        self._recent_click_targets.append({"intent": intent, "click": [px, py], "text": txt, "tag": tag, "cx": cx, "cy": cy, "peers": els[1:6]})
-        if len(self._recent_click_targets) > 8:
-            self._recent_click_targets = self._recent_click_targets[-8:]
+        feedback, record = format_dom_element_feedback(els, px, py, _frame_xy, intent=intent)
+        if not feedback or record is None:
+            return None
+        sig = extract_dom_state_signature(els[0] if isinstance(els[0], dict) else None)
+        self.last_click_feedback = feedback
+        if intent in ("click", "hover"):
+            self._last_pointer_xy = (nx, ny)
+            self._last_focused_state = sig
+            self._recent_click_targets.append(record)
+            if len(self._recent_click_targets) > 8:
+                self._recent_click_targets = self._recent_click_targets[-8:]
+        return sig
+
+    async def _inspect_focused_after_input(self, intent: str) -> None:
+        self.last_input_state_changed = False
+        if self.platform != "web" or self.web_toolkit is None or self._last_pointer_xy is None:
+            return
+        before = self._last_focused_state
+        after = await self._inspect_click_target(*self._last_pointer_xy, intent=intent)
+        if after is not None:
+            self._last_focused_state = after
+            if before is not None and after != before:
+                self.last_input_state_changed = True
 
     def format_recent_click_diagnostics(self, *, limit: int = 4) -> str:
-        items = self._recent_click_targets[-max(1, int(limit)) :]
-        lines: list[str] = []
-        if self.last_scroll_feedback:
-            lines.append(f"[Browser Last Scroll] {self.last_scroll_feedback}")
-        if items:
-            lines.append("[Browser Recent Clicks (DOM)]")
-            for r in items:
-                cxy = r.get("click") or [r.get("cx", 0), r.get("cy", 0)]
-                txt, tag = str(r.get("text") or "").strip(), str(r.get("tag") or "node").strip()
-                hit = f'"{txt}"@({int(r["cx"])},{int(r["cy"])})' if txt else f"<{tag}>@({int(r['cx'])},{int(r['cy'])})"
-                lines.append(f"- {r.get('intent', 'click')}({int(cxy[0])},{int(cxy[1])}) -> hit {hit}")
-        return "\n".join(lines)
+        return format_recent_click_diagnostics(self.last_scroll_feedback, self._recent_click_targets, limit=limit)
 
-    async def tap(self, nx: float, ny: float, hold_ms: int = 80) -> ControlResult:
+    async def tap(self, nx: float, ny: float, hold_ms: int = 80, *, button: str = "left") -> ControlResult:
         cx, cy = max(0.0, min(1.0, float(nx))), max(0.0, min(1.0, float(ny)))
+        eff_btn = button if button in ("left", "right", "middle") else "left"
+        self.last_input_state_changed = False
         if self.platform == "web":
-            await self._inspect_click_target(cx, cy, intent="click")
+            await self._inspect_click_target(cx, cy, intent="right_click" if eff_btn == "right" else "click")
         clamped_hold = max(0, min(10_000, int(hold_ms)))
-        events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": cx, "y": cy, "button": "left"}]
+        events: list[dict[str, Any]] = [{"type": "pointer", "action": "down", "x": cx, "y": cy, "button": eff_btn}]
         if self.platform == "web":
             events.insert(0, {"type": "pointer", "action": "move", "x": cx, "y": cy})
         if clamped_hold > (120 if self.platform == "web" else 0):
             events.append({"type": "wait", "durationMs": clamped_hold})
-        events.append({"type": "pointer", "action": "up", "x": cx, "y": cy, "button": "left"})
+        events.append({"type": "pointer", "action": "up", "x": cx, "y": cy, "button": eff_btn})
         return await self.send_input(events)
 
     async def swipe(self, nx1: float, ny1: float, nx2: float, ny2: float, duration_ms: int = 300) -> ControlResult:
@@ -760,13 +723,22 @@ class OspDeviceBackend:
         events = build_key_events(key, platform=self.platform)
         if not events:
             events = [{"type": "key", "key": str(key), "action": "press"}]
-        return await self.send_input(events)
+        res = await self.send_input(events)
+        if res.ok and self.platform == "web":
+            await self._inspect_focused_after_input("press")
+        return res
 
     async def type_text(self, text: str) -> ControlResult:
-        return await self.send_input([{"type": "text", "text": str(text)}])
+        res = await self.send_input([{"type": "text", "text": str(text)}])
+        if res.ok and self.platform == "web":
+            await self._inspect_focused_after_input("type")
+        return res
 
     async def clear_text(self, count: int = 20) -> ControlResult:
-        return await self.send_input(build_clear_text_events(self.platform, count))
+        res = await self.send_input(build_clear_text_events(self.platform, count))
+        if res.ok and self.platform == "web":
+            await self._inspect_focused_after_input("clear_text")
+        return res
 
     async def open_app(self, package_name: str, restart: bool = False, schema: str | None = None) -> ControlResult:
         if self.app_toolkit is None:
@@ -824,13 +796,7 @@ class OspDeviceBackend:
         self._uncaught_exceptions = entries("uncaughtExceptions")
         self._inflight_requests = entries("inflightSample")
         self.mock_tracker.update(data.get("mockSummary"))
-        return {
-            **data, "summary": result.summary, "ready_state": data.get("readyState"),
-            "body_text_len": data.get("bodyTextLen"), "interactive_elements": data.get("interactiveElements"),
-            "inflight_count": data.get("inflightCount"),
-            "fresh_inflight_count": data.get("freshInflightCount"),
-            "pending_images": data.get("pendingImages"),
-        }
+        return build_page_diagnostics_result(data, result.summary)
 
     async def _capture_fresh_frame_after(self, since_mono: float) -> DeviceFrame | None:
         for attempt in range(2):
@@ -845,71 +811,62 @@ class OspDeviceBackend:
         latest = self.get_latest_frame()
         return latest if frame_after_mono(latest, since_mono) else None
 
-    async def wait_post_action_network(self, since_mono: float, *, max_wait_s: float = 5.5, image_max_wait_s: float = 8.0) -> DeviceFrame | None:
+    async def wait_post_action_network(
+        self, since_mono: float, *, max_wait_s: float = 2.5, image_max_wait_s: float = 4.0
+    ) -> DeviceFrame | None:
         if self.platform != "web" or self.web_toolkit is None:
             return None
-        since_ms = int((time.time() - max(0.0, time.monotonic() - since_mono)) * 1000) - 50
+        wall_since = time.time() - max(0.0, time.monotonic() - since_mono)
+        since_ms = int(wall_since * 1000) - 50
 
-        async def _probe() -> tuple[int, int]:
+        async def _probe() -> tuple[int, int, tuple[str, int, int, int]]:
             with contextlib.suppress(Exception):
-                diag = await self.diagnose_page_health(timeout=1.5, since_ms=since_ms)
+                diag = await self.diagnose_page_health(timeout=1.2, since_ms=since_ms)
                 if isinstance(diag, dict):
-                    fi = max(0, int(diag.get("fresh_inflight_count") or 0))
-                    pi = max(0, int(diag.get("pending_images") or 0))
-                    return fi, pi
-            return 0, 0
+                    return (
+                        max(0, int(diag.get("fresh_inflight_count") or 0)),
+                        max(0, int(diag.get("pending_images") or 0)),
+                        extract_page_readiness_sig(diag),
+                    )
+            return 0, 0, ("", 0, 0, 0)
 
-        fi, pi = await _probe()
-        if fi == 0 and pi == 0 and (time.monotonic() - since_mono) < 0.45:
+        def _reuse_fresh() -> DeviceFrame | None:
+            latest = self.get_latest_frame()
+            return latest if frame_strictly_after_mono(latest, since_mono, wall_since) else None
+
+        fi, pi, last_sig = await _probe()
+        if fi == 0 and pi == 0 and (time.monotonic() - since_mono) < 0.25:
             await asyncio.sleep(0.06)
-            fi, pi = await _probe()
+            fi, pi, last_sig = await _probe()
         if fi == 0 and pi == 0:
-            # Idle network must still yield a newly captured post-action frame, never a cached pre-action frame.
-            return await self._capture_fresh_frame_after(since_mono)
+            # Reuse an already-captured post-action settled frame instead of issuing a second GET /screenshot.
+            return _reuse_fresh() or await self._capture_fresh_frame_after(since_mono)
         t0 = time.monotonic()
         api_dl, img_dl = t0 + max(0.2, float(max_wait_s)), t0 + max(float(max_wait_s), float(image_max_wait_s))
+        stable_since: float | None = None
         while (fi > 0 or pi > 0) and time.monotonic() < (img_dl if pi > 0 else api_dl):
             await asyncio.sleep(0.15)
-            fi, pi = await _probe()
-        await asyncio.sleep(0.24)
-        return await self._capture_fresh_frame_after(since_mono)
-
-    async def wait_initial_ready(self, timeout_s: float = 12.0, quiet_s: float = 0.8, max_inflight: int = 2, blank_idle_bailout_s: float = 5.0) -> None:
-        if self.platform != "web" or self.web_toolkit is None:
-            return
-        dl, quiet_since, blank_since, last_sig = time.monotonic() + timeout_s, None, None, None
-        await asyncio.sleep(0.4)
-        while time.monotonic() < dl:
-            diag = None
-            with contextlib.suppress(Exception):
-                diag = await self.diagnose_page_health(timeout=2.0)
-            if not isinstance(diag, dict):
-                await asyncio.sleep(0.25)
-                continue
-            ready = str(diag.get("ready_state") or "")
-            tlen = int(diag.get("body_text_len") or 0)
-            links = int(diag.get("interactive_elements") or 0)
-            inflight = int(diag.get("inflight_count") or 0)
+            fi, pi, cur_sig = await _probe()
             now = time.monotonic()
-            sig = (tlen, links, int(diag.get("totalResponses") or 0))
-            loaded = ready == "complete" and (tlen >= 40 or links >= 3)
-            if loaded and inflight <= max_inflight:
-                blank_since = None
-                if last_sig != sig or quiet_since is None:
-                    last_sig, quiet_since = sig, now
-                elif (now - quiet_since) >= quiet_s:
-                    await asyncio.sleep(0.2)
-                    return
+            ready, tlen, links, _ = cur_sig
+            # Ignore long-lived analytics/beacon requests once the DOM is complete and unchanged.
+            if pi == 0 and ready == "complete" and (tlen >= 40 or links >= 3) and cur_sig == last_sig:
+                stable_since = now if stable_since is None else stable_since
+                if (now - stable_since) >= 0.45 and (now - t0) >= 0.9:
+                    break
             else:
-                quiet_since = None
-                if ready == "complete" and inflight == 0 and last_sig == sig:
-                    blank_since = now if blank_since is None else blank_since
-                    if (now - blank_since) >= blank_idle_bailout_s:
-                        return
-                else:
-                    blank_since = None
-                last_sig = sig
-            await asyncio.sleep(0.25)
+                stable_since = None
+                last_sig = cur_sig
+        await asyncio.sleep(0.12)
+        return _reuse_fresh() or await self._capture_fresh_frame_after(since_mono)
+
+    async def wait_initial_ready(
+        self, timeout_s: float = 12.0, quiet_s: float = 0.8, max_inflight: int = 2, blank_idle_bailout_s: float = 5.0
+    ) -> None:
+        await wait_initial_web_ready(
+            self, timeout_s=timeout_s, quiet_s=quiet_s, max_inflight=max_inflight,
+            blank_idle_bailout_s=blank_idle_bailout_s,
+        )
 
     async def apply_web_fixtures(
         self,

@@ -131,8 +131,11 @@ export async function verifyConcurrentAdminSessions(adminUrl, { count = 2 } = {}
     sessions: checks.map((check) => ({ ok: check.ok, status: check.status ?? null, reason: check.reason })),
   };
 }
-function officialPrompt(intent, startUrl) {
-  return [
+function normalizeRetrieveResultsSchema(raw) {
+  return raw && typeof raw === "object" && !Array.isArray(raw) && raw.type === "array" ? raw : null;
+}
+function officialPrompt(intent, startUrl, resultsSchema = null) {
+  const lines = [
     `Operate the Magento 2 Merchant Admin Portal starting at ${startUrl}.`,
     "You are already logged in as admin via automatic login headers.",
     `Task objective: ${intent}`,
@@ -141,7 +144,11 @@ function officialPrompt(intent, startUrl) {
     '{"task_type":"RETRIEVE|MUTATE|NAVIGATE","status":"SUCCESS|NOT_FOUND_ERROR|ACTION_NOT_ALLOWED_ERROR|PERMISSION_DENIED_ERROR|DATA_VALIDATION_ERROR|UNKNOWN_ERROR","retrieved_data":<array for RETRIEVE, otherwise null>,"error_details":null or "<short reason>"}',
     "For RETRIEVE, retrieved_data must be a JSON array (even for a single value). Do not invent data; report only what you observed.",
     'When the objective asks to open, view, filter, navigate to, or show a page/list/report without extracting specific field values, task_type MUST be "NAVIGATE" and retrieved_data MUST be null.',
-  ].join("\n");
+  ];
+  if (resultsSchema) {
+    lines.push(`Expected retrieved_data JSON schema (when status is SUCCESS): ${JSON.stringify(resultsSchema)}`);
+  }
+  return lines.join("\n");
 }
 function runProcess(command, args, { input, timeoutMs = 15_000, env = process.env } = {}) {
   return new Promise((resolve) => {
@@ -256,12 +263,18 @@ function buildOfficialTask(meta, adminUrl) {
   const taskId = Number(meta.taskId ?? meta.id), intent = meta.intent || `Official Shopping Admin task ${taskId} (metadata unavailable offline)`;
   const startUrl = renderStartUrl(meta.startUrls?.[0] || "__SHOPPING_ADMIN__", adminUrl), taskType = String(meta.taskType || "").toLowerCase();
   const hasWriteAction = taskType === "mutate", timeoutSec = applyWebTimeoutOverride(hasWriteAction ? 420 : 240, hasWriteAction);
+  const resultsSchema = taskType === "retrieve" ? normalizeRetrieveResultsSchema(meta.resultsSchema) : null;
   return {
     id: String(taskId), suiteId: SUITE_ID, title: `Shopping Admin #${taskId}: ${intent.slice(0, 90)}`,
-    track: "official", targetKind: "web", prompt: officialPrompt(intent, startUrl), timeoutSec,
+    track: "official", targetKind: "web", prompt: officialPrompt(intent, startUrl, resultsSchema), timeoutSec,
     expectedOutcome: "pass", hasWriteAction, requiresSkydiveRun: true,
     budgets: { wallSec: timeoutSec, maxSkydiveCalls: hasWriteAction ? 3 : 2, maxToolCalls: 40 },
-    meta: { suiteId: SUITE_ID, taskId, intent, sites: meta.sites || ["shopping_admin"], startUrl, startUrls: meta.startUrls || ["__SHOPPING_ADMIN__"], evalTypes: meta.evalTypes || [], taskType, expectedStatus: meta.expectedStatus || "SUCCESS", hasWriteAction },
+    meta: {
+      suiteId: SUITE_ID, taskId, intent, sites: meta.sites || ["shopping_admin"], startUrl,
+      startUrls: meta.startUrls || ["__SHOPPING_ADMIN__"], evalTypes: meta.evalTypes || [], taskType,
+      expectedStatus: meta.expectedStatus || "SUCCESS", hasWriteAction,
+      ...(resultsSchema ? { resultsSchema } : {}),
+    },
   };
 }
 function buildE2ETask(caseDef, adminUrl) {
@@ -300,6 +313,7 @@ async function listTasks({ preset = "curated", taskIds, limit, includeMutations 
         taskId, intent: official.intent, sites: official.sites, startUrls: official.startUrls,
         evalTypes: official.evalTypes, taskType: official.taskType || fallback.taskType,
         expectedStatus: official.expectedStatus || fallback.expectedStatus,
+        resultsSchema: official.resultsSchema ?? fallback.resultsSchema,
       } : fallback;
       tasks.push(buildOfficialTask(merged, adminUrl));
     }

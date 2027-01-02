@@ -48,7 +48,8 @@ import {
   slicePageText,
 } from "../src/dom-helpers.ts";
 import { isCachedJpegFrameValid, type CachedJpegFrame } from "../src/cdp-stream-ops.ts";
-import { resolveNavigateTargetUrl } from "../src/cdp-targets.ts";
+import { buildPageDiagnosticsPayload, isScreenshotDimensionMatch, resolveNavigateTargetUrl } from "../src/cdp-targets.ts";
+import { WebNetworkState } from "../src/web-network.ts";
 import { CHROME_CDP_PROMPT_INSTRUCTIONS, CHROME_TOOL_SPECS, executeChromeTool } from "../src/tools.ts";
 import { parseImageDimensions } from "../src/jpeg-size.ts";
 import { buildManagedChromeLaunchArgs, hasExactUserDataDirArg, parseSingletonLockTarget, shouldDisableChromeSandbox } from "../src/process-safety.ts";
@@ -58,6 +59,14 @@ describe("input mapping", () => {
     assert.deepEqual(mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.25, button: "right" }, 1000, 800), [
       { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "right", buttons: 2, clickCount: 1, modifiers: 0 } },
     ]);
+    assert.deepEqual(
+      mapDeviceInputToCdp({ type: "pointer", action: "down", x: 0.5, y: 0.25, modifiers: ["ctrl", "shift"] } as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
+      [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: 500, y: 200, button: "left", buttons: 1, clickCount: 1, modifiers: 10 } }],
+    );
+    assert.deepEqual(
+      mapDeviceInputToCdp({ type: "pointer", action: "hover", x: 0.5, y: 0.25, modifiers: ["meta"] } as Parameters<typeof mapDeviceInputToCdp>[0], 1000, 800),
+      [{ kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 500, y: 200, button: "none", modifiers: 4 } }],
+    );
     assert.deepEqual(mapDeviceInputToCdp({ type: "pointer", action: "hover", x: 1.5, y: -0.2 }, 1000, 800), [
       { kind: "cdp", method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: 1000, y: 0, button: "none", modifiers: 0 } },
     ]);
@@ -559,6 +568,17 @@ describe("page text slicing and scroll-aware frame cache validity", () => {
       false,
     );
     assert.equal(isCachedJpegFrameValid(null, expected), false);
+    assert.equal(isScreenshotDimensionMatch({ width: 2558, height: 1441 }, 2560, 1440), true);
+    assert.equal(isScreenshotDimensionMatch({ width: 2557, height: 1440 }, 2560, 1440), false);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ width: 2559, height: 1441 }), { ...expected, dimensionTolerancePx: 2 }), true);
+    assert.equal(isCachedJpegFrameValid(cachedFrame({ width: 2559, height: 1440 }), expected), false);
+    const net = new WebNetworkState();
+    net.recordDialog({ type: "alert", message: "Saved!", handledAt: 123, accepted: true });
+    const diag = buildPageDiagnosticsPayload({ href: "https://example.org/", ready: "complete", len: 10, links: 1, title: "T" }, net, "https://example.org/", 1);
+    assert.equal(diag.dialogsCount, 1);
+    assert.deepEqual(diag.dialogs, [{ type: "alert", message: "Saved!", handledAt: 123, accepted: true }]);
+    net.clearAll();
+    assert.equal(net.dialogs.length, 0);
   });
 
   it("normalizes form-control facts defensively and strips password/hidden values", () => {
@@ -622,6 +642,15 @@ describe("page text slicing and scroll-aware frame cache validity", () => {
     const tight = compactPageFormControlsForText(many, false, DEFAULT_PAGE_TEXT_CONTROL_LIMIT, 300);
     assert.ok(JSON.stringify(tight.controls).length <= 300);
     assert.equal(tight.truncated, true);
+    const noisy = [
+      ...Array.from({ length: 20 }, (_, i) => ({ tag: "input", type: "checkbox", name: "row[]", value: String(i), checked: false })),
+      { tag: "select", name: "status", label: "Status", value: "open", selectedText: "Open" },
+      { tag: "input", type: "text", name: "from", label: "From", value: "5/1/2022" },
+    ];
+    const prioritized = compactPageFormControlsForText(noisy, false, DEFAULT_PAGE_TEXT_CONTROL_LIMIT, MAX_PAGE_TEXT_CONTROLS_JSON_CHARS);
+    assert.equal(prioritized.truncated, true);
+    assert.deepEqual(prioritized.controls.slice(0, 2).map((c) => c.name), ["status", "from"]);
+    assert.equal(prioritized.controls.filter((c) => c.name === "row[]").length, 3);
   });
 
   it("always resolves reload to the current URL regardless of stale or empty url", () => {

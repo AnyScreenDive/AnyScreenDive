@@ -25,8 +25,9 @@ import { z } from "zod";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import type { DeviceDriverPort } from "../plugins/types.ts";
 import type { CorePiExtensionHooks, SkydiveWebFixtureContext } from "../server/extension-types.ts";
-import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceTool } from "./device-host-tools.ts";
+import { createDeviceHostTools, BROWSER_ACTIONS, dispatchDeviceToolWithMeta } from "./device-host-tools.ts";
 import type { SkydiveRunRequest, SkydiveRunResult } from "../skydive/runner.ts";
+import { readExecutedWriteFacts } from "../skydive/run-review.ts";
 import { computeTaskRemainingSec, resolveEffectiveSkydiveMaxWallSec } from "../skydive/budget.ts";
 import { collectRawStageFrames, deriveVerificationState, sampleRepresentativeItems, type SkydiveRunCardState, type SkydiveStageState } from "../skydive/live-reducer.ts";
 import type { PiRuntime } from "./pi-chunk.ts";
@@ -51,7 +52,7 @@ export interface HostToolDefinition {
     params: Record<string, unknown>,
     signal?: AbortSignal,
     onUpdate?: (partial: unknown) => void,
-  ) => Promise<{ content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; details: Record<string, unknown> }>;
+  ) => Promise<{ content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>; details: Record<string, unknown>; isError?: boolean }>;
 }
 
 export interface SessionDeviceTarget {
@@ -66,6 +67,7 @@ export interface HostToolsContext {
   readonly deviceId: DeviceId;
   readonly platform: string;
   readonly port: DeviceDriverPort;
+  readonly toolkits?: readonly ToolkitSpec[];
   /** Changes the active device during tool execution, subject to session and device guards. */
   readonly rebindDevice?: (target: SessionDeviceTarget) => Promise<void>;
   readonly getOriginalUserPrompt?: () => string;
@@ -106,8 +108,8 @@ const RunId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const HeaderLine = z.string().regex(/^[^:\r\n]+:[^\r\n]*$/);
 
 export const RunSkydiveCaseParamsSchema = z.object({
-  prompt: z.string().trim().min(1).optional().describe("Full goal and verification assertions (put credentials and parameters here or in goal, never split across both)."),
-  goal: z.string().trim().min(1).optional().describe("Complete task goal including credentials and assertions. When url is set, describe only in-page actions/assertions."),
+  prompt: z.string().trim().min(1).optional().describe("Task goal and verification assertions (alias of goal; pass one, not both)."),
+  goal: z.string().trim().min(1).optional().describe("Complete task goal including credentials and assertions (pass goal or prompt, not both). When url is set, describe only in-page actions/assertions."),
   useOriginalUserPrompt: z.boolean().optional().describe("Use the verbatim user message as the goal only when neither goal nor prompt is provided; an explicit goal/prompt always takes precedence."),
   url: z.string().trim().min(1).optional().describe("Optional URL to open automatically before the run starts."),
   viewport: z
@@ -135,9 +137,9 @@ export const RunSkydiveCaseParamsSchema = z.object({
   retryReason: z.string().optional(),
   appendToRunId: RunId.optional().describe("Continue an existing run in the same turn across an external tool call."),
   segmentLabel: z.string().optional(),
-  completedSetupTools: z.array(z.string().trim().min(1)).optional().describe("Setup tool names already completed or intentionally skipped (e.g. switch_swimlane, login)."),
-  targetPackage: z.string().trim().min(1).optional().describe("Optional app package name for non-default target apps."),
-  appMode: z.string().trim().min(1).optional().describe("Optional app mode (e.g. generic for non-default apps)."),
+  completedSetupTools: z.array(z.string().trim().min(1)).optional().describe("Setup tool names already completed or intentionally skipped."),
+  targetPackage: z.string().trim().min(1).optional().describe("Optional target package identifier."),
+  appMode: z.string().trim().min(1).optional().describe("Optional execution mode."),
 }).refine((input) => !(input.retryOfRunId && input.appendToRunId), "Choose retry or continuation");
 
 export const DeviceControlParamsSchema = z.object({
@@ -184,8 +186,11 @@ export function resolveSkydivePrompt(
   const goal = input.goal?.trim() ?? "";
   if (rawPrompt || goal) {
     if (rawPrompt && goal) {
-      if (rawPrompt.includes(goal)) return rawPrompt;
-      if (goal.includes(rawPrompt)) return goal;
+      const norm = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
+      const np = norm(rawPrompt);
+      const ng = norm(goal);
+      if (np.includes(ng)) return rawPrompt;
+      if (ng.includes(np)) return goal;
       return `${goal}\n\n${rawPrompt}`;
     }
     return rawPrompt || goal;
@@ -211,9 +216,9 @@ const BROWSER_TAB_ACTIONS = new Set([
   "resize_viewport",
 ]);
 
-function isWebDeviceContext(ctx: Pick<HostToolsContext, "platform" | "pluginId">): boolean {
+function isWebDeviceContext(ctx: Pick<HostToolsContext, "platform">): boolean {
   const platform = ctx.platform.trim().toLowerCase();
-  return platform === "web" || platform === "browser" || ctx.pluginId === "chrome-cdp";
+  return platform === "web" || platform === "browser";
 }
 
 function isPathInside(root: string, candidate: string): boolean {
@@ -342,9 +347,17 @@ function buildPiStageSummaries(
 
 export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, extension?: CorePiExtensionHooks): HostToolDefinition[] {
   const extraActions = extension?.extraDeviceControlActions?.(ctx) ?? [];
-  const browserKeys = isWebDeviceContext(ctx)
-    ? Object.keys(BROWSER_ACTIONS)
-    : Object.keys(BROWSER_ACTIONS).filter((key) => !BROWSER_TAB_ACTIONS.has(key));
+  const exposedTools = ctx.toolkits
+    ? new Set(ctx.toolkits.flatMap((tk) => tk.tools.map((t) => t.name)))
+    : null;
+  const browserKeys = Object.keys(BROWSER_ACTIONS).filter((key) => {
+    if (exposedTools) {
+      if (key === "back") return true;
+      return BROWSER_ACTIONS[key]!.some((name) => exposedTools.has(name));
+    }
+    if (key === "reconnect") return isWebDeviceContext(ctx);
+    return isWebDeviceContext(ctx) || !BROWSER_TAB_ACTIONS.has(key);
+  });
   const actions = [...new Set(["input", "screenshot", ...browserKeys, ...extraActions])] as [string, ...string[]];
   const runSkydiveTool: HostToolDefinition = {
     name: "run_skydive_case",
@@ -358,7 +371,18 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         prompt: typeof params.prompt === "string" ? params.prompt.trim() : params.prompt,
       });
       if (!parsed.success) {
-        return makeTextReply("run_skydive_case requires a non-empty prompt", { ok: false, error: "MISSING_PROMPT" });
+        const issues = parsed.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+          code: issue.code,
+        }));
+        return {
+          ...makeTextReply(
+            `Invalid arguments for run_skydive_case: ${issues.map((i) => `${i.path || "(root)"}: ${i.message}`).join("; ")}`,
+            { ok: false, errorCode: "INVALID_ARGS", error: "INVALID_ARGS", issues },
+          ),
+          isError: true,
+        };
       }
       const guard = extension?.validateHostToolCall?.("run_skydive_case", params, ctx);
       if (guard && guard.ok === false) {
@@ -393,7 +417,12 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           if (savedGoal) prompt = savedGoal;
         }
       }
-      if (!prompt) return makeTextReply("run_skydive_case requires a goal or prompt", { ok: false, error: "MISSING_PROMPT" });
+      if (!prompt) {
+        return {
+          ...makeTextReply("run_skydive_case requires a goal or prompt", { ok: false, error: "MISSING_PROMPT" }),
+          isError: true,
+        };
+      }
       const headerMap = Array.isArray(headers) ? Object.fromEntries(headers.map((line) => {
         const separator = line.indexOf(":");
         return [line.slice(0, separator).trim(), line.slice(separator + 1).trim()];
@@ -613,6 +642,21 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
             ...(retryStages.length ? { retryStages } : {}),
           }
         : null;
+      const effectiveHasWriteAction = result.hasWriteAction || result.card?.hasWriteAction === true;
+      const writeFacts =
+        runDir && effectiveHasWriteAction ? await readExecutedWriteFacts(runDir).catch(() => null) : null;
+      const runVerificationState =
+        result.outcome === "pass"
+          ? activeCardStages.length > 0 && executedUnverifiedStages > 0
+            ? "executed_unverified"
+            : "audited_pass"
+          : result.outcome === "fail"
+            ? activeCardStages.some((st) => (st.verificationState ?? deriveVerificationState(st)) === "audited_fail")
+              ? "audited_fail"
+              : "executed_unverified"
+            : activeCardStages.some((st) => (st.verificationState ?? deriveVerificationState(st)) === "audited_inconclusive")
+              ? "audited_inconclusive"
+              : "executed_unverified";
       const summaryJsonPath = runDir ? path.resolve(runDir, "summary.json") : undefined;
       const summary = formatSkydiveResultSummary({
         ok: result.ok,
@@ -620,10 +664,12 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         runId: result.runId,
         status: result.status,
         outcome: result.outcome,
+        verificationState: runVerificationState,
         ...(failureKind ? { failureKind } : {}),
         inconclusiveCount: result.inconclusiveCount,
-        hasWriteAction: result.hasWriteAction,
+        hasWriteAction: effectiveHasWriteAction,
         ...(attemptedWriteTools ? { attemptedWriteTools } : {}),
+        ...(writeFacts?.frames.length ? { writeActionFrames: writeFacts.frames } : {}),
         stagesPassed,
         totalStages,
         verifiedStages,
@@ -649,9 +695,11 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
         runId: result.runId,
         status: result.status,
         outcome: result.outcome,
+        verificationState: runVerificationState,
         ...(failureKind ? { failureKind } : {}),
-        hasWriteAction: result.hasWriteAction,
+        hasWriteAction: effectiveHasWriteAction,
         ...(attemptedWriteTools ? { attemptedWriteTools } : {}),
+        ...(writeFacts?.frames.length ? { writeActionFrames: writeFacts.frames } : {}),
         ...(totalWallSec !== null ? { totalWallSec } : {}),
         ...(effectiveMaxWallSec !== undefined ? { effectiveMaxWallSec } : {}),
         ...(taskRemainingSec !== null ? { taskRemainingSec: Math.round(taskRemainingSec * 10) / 10 } : {}),
@@ -698,7 +746,13 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
       }
       if (parsed.success && Object.hasOwn(BROWSER_ACTIONS, parsed.data.action)) {
         const { action, expectedGeneration, ...args } = parsed.data;
-        const response = await dispatchDeviceTool(ctx, BROWSER_ACTIONS[action]!, args, signal, expectedGeneration);
+        const { response, meta } = await dispatchDeviceToolWithMeta(
+          ctx,
+          BROWSER_ACTIONS[action]!,
+          args,
+          signal,
+          expectedGeneration,
+        );
         if (!response.ok && response.error === "UNKNOWN_TOOL" && action === "back") {
           const expectedGen =
             expectedGeneration !== undefined
@@ -707,17 +761,15 @@ export function createHostTools(ctx: HostToolsContext, runtime?: PiRuntime, exte
           const resp = await ctx.port.sendInput(ctx.deviceId, [{ type: "system_key", key: "back" }], expectedGen, { signal });
           return makeTextReply(JSON.stringify(resp), { ...resp });
         }
-        const formatted = formatBridgedToolResultContent(response, {
-          toolkitId: ctx.pluginId,
-          toolName: action,
-          readOnly: action === "list_tabs",
-          idempotent: action !== "new_tab" && action !== "close_tab",
-          timeoutMs: OSP_TIMEOUTS_MS.TOOL_DEFAULT,
-        });
+        const formatted = formatBridgedToolResultContent(response, meta);
         const boundedContent = formatted.content.map((part) =>
           part.type === "text" ? { ...part, text: truncateForTextBlock(part.text, 4096) } : part,
         );
-        return { content: boundedContent, details: { ...(response.data ?? {}), ...formatted.details } };
+        return {
+          content: boundedContent,
+          details: { ...(response.data ?? {}), ...formatted.details },
+          ...(formatted.isError ? { isError: true } : {}),
+        };
       }
       if (!parsed.success || parsed.data.action !== "input" || !parsed.data.events?.length) {
         const message = !parsed.success
@@ -906,21 +958,16 @@ function buildSingleBridgedTool(
         : undefined;
       let response: ToolCallResponse;
       try {
-        response = onProgress
-          ? await ctx.port.callTool(ctx.deviceId, toolkitId, spec.name, req, {
-              signal,
-              timeoutMs,
-              onProgress,
-            })
-          : await ctx.toolDispatcher.dispatch({
-              port: ctx.port,
-              deviceId: ctx.deviceId,
-              toolkitId,
-              toolName: spec.name,
-              spec: { timeoutMs, readOnly, idempotent },
-              req,
-              signal,
-            });
+        response = await ctx.toolDispatcher.dispatch({
+          port: ctx.port,
+          deviceId: ctx.deviceId,
+          toolkitId,
+          toolName: spec.name,
+          spec: { timeoutMs, readOnly, idempotent },
+          req,
+          signal,
+          ...(onProgress ? { onProgress } : {}),
+        });
       } catch (err) {
         if (writeAction && isOutcomeUnknownError(err)) ctx.onWriteActionLatched?.(spec.name);
         throw err;

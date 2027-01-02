@@ -186,7 +186,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   })),
   {
     name: "locate_elements",
-    description: "Locate visible DOM elements by visible text/label/attribute value (text/query; not CSS selectors), optional HTML tag filter (tag, e.g. 'select', 'input', 'button'), or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace; includes standard HTML/ARIA checked, selected, selectedText, and value state (password/hidden values excluded) when applicable.",
+    description: "Locate visible DOM elements by visible text/label/attribute value (text/query; not CSS selectors), optional HTML tag filter (tag, e.g. 'select', 'input', 'button'), or near viewport coordinates (x, y); accepts normalized [0,1], frame pixels, or CSS pixels via coordSpace. Returns CSS pixels (cx, cy), normalized viewport coordinates (nx, ny in 0..1) for pointer events, frame pixels (fx, fy), and standard HTML/ARIA checked, selected, selectedText, value, and bounded select options/optionsTruncated (password/hidden values excluded).",
     params: toJsonSchema(LocateArgs),
     timeoutMs: 10_000,
     readOnly: true,
@@ -195,7 +195,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "get_page_text",
-    description: "Return a bounded read-only text snapshot slice of the current page body or a CSS selector subtree (offset/maxChars pagination, max 16000 chars), plus compact bounded standard form-control state facts (value/checked/selected/selectedText, bounded select options, password/hidden values excluded) on offset 0 by default (override via includeControls); text+controls stay within maxChars.",
+    description: "Return a bounded read-only text snapshot slice of the current page body or a CSS selector subtree (offset/maxChars pagination, max 16000 chars), plus compact bounded standard form-control state facts (value/checked/selected/selectedText, bounded select options, password/hidden values excluded) on offset 0 by default (override via includeControls); labeled/non-toggle controls are prioritized ahead of repetitive unlabeled toggles and stay within an independent controls share of maxChars.",
     params: toJsonSchema(GetPageTextArgs),
     timeoutMs: 10_000,
     readOnly: true,
@@ -204,7 +204,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
   },
   {
     name: "page_diagnostics",
-    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors/warnings, and mock hit summary.",
+    description: "Return DOM readiness, inflight network requests, HTTP errors, console errors/warnings, recent auto-handled JS dialogs, and mock hit summary.",
     params: toJsonSchema(z.object({ sinceMs: z.number().finite().nonnegative().optional() })),
     timeoutMs: 10_000,
     readOnly: true,
@@ -296,7 +296,7 @@ export function getChromeToolkitManifest() {
 const STATEFUL_TOOLS = new Set([
   "navigate",
   "switch_tab",
-  "new_tab", "close_tab", "back", "history_back", "forward", "history_forward", "go_forward", "resize_viewport", "reconnect",
+  "new_tab", "close_tab", "back", "history_back", "forward", "history_forward", "resize_viewport", "reconnect",
   "set_http_mock",
   "clear_http_mock",
   "clear_network_log",
@@ -416,8 +416,7 @@ export async function executeChromeTool(
       case "back":
       case "history_back":
       case "forward":
-      case "history_forward":
-      case "go_forward": {
+      case "history_forward": {
         const offset = toolName === "back" || toolName === "history_back" ? -1 : 1;
         const data = await session.traverseHistory(offset, signal);
         return { ok: data.committed, summary: data.committed ? `Navigated to ${data.currentUrl}` : "History navigation did not commit", data, error: data.committed ? null : "HISTORY_NAVIGATION_FAILED", fatal: false };

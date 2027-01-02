@@ -33,13 +33,14 @@ def resolve_call_timeout(
     now: float | None = None,
 ) -> float | None:
     """Clamp one call timeout to ``min(configured, remaining)``; ``None`` means budget cannot start a call."""
+    del floor_s
     rem = remaining_wall_s(deadline_monotonic, now=now)
     configured = max(0.05, float(configured_timeout_s))
     if rem is None:
         return configured
     if rem <= float(min_start_s):
         return None
-    return min(configured, max(float(floor_s), rem))
+    return max(0.1, min(configured, rem))
 
 
 __all__ = [

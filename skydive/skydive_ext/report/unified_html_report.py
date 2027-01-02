@@ -453,7 +453,7 @@ def build_unified_report_data(
             if fpr and fpr not in sf_k:
                 efs.insert(0, {"url": _url(asset_prefix, fpr), "rel": fpr, "index": 0, "is_primary": True})
             vms, kok = float(kp["video_time_ms"] if kp.get("video_time_ms") is not None else ve), bool(kp.get("ok", True))
-            kinc = (not kok) and (str(kp.get("verdict") or "").strip().lower() in ("impossible", "inconclusive") or av_low == "impossible")
+            kinc = (not kok) and (str(kp.get("verdict") or "").strip().lower() in ("impossible", "inconclusive") or av_low in ("impossible", "inconclusive"))
             st_as.append(_make_assertion(g_aid, si, kpi, kok, str(kp.get("point") or "").strip(), str(kp.get("evidence") or ""), str(kp.get("observed") or "").strip(), fpr, efs, vms, dfw, dfh, asset_prefix, next((a["id"] for a in st_acts if fpr and a["post_frame_rel"] == fpr), None), inc=kinc))
         spec = str(ps.get("assert") or ps.get("assert_spec") or "").strip()
         if not st_as and (spec or has_a):
@@ -475,7 +475,7 @@ def build_unified_report_data(
         pkp, fkp = sum(k["ok"] for k in st_as), sum(not k["ok"] for k in st_as)
         rst = str(os_.get("status") or "").strip().lower() or ("skipped" if (not has_a and not st_acts) else ("fail" if fkp > 0 else "pass"))
         skp, inc = rst == "skipped", (rst != "skipped") and (rst in ("impossible", "inconclusive") or (av_low in ("impossible", "inconclusive") and rst != "pass"))
-        rst, sok, roi_c = ("impossible" if inc else rst), (not skp) and ("impossible" if inc else rst) == "pass" and fkp == 0, list(as_.get("roi_crops") or ())
+        rst, sok, roi_c = ("inconclusive" if inc else rst), (not skp) and ("inconclusive" if inc else rst) == "pass" and fkp == 0, list(as_.get("roi_crops") or ())
         gfull, fh_str, nrev = mask_secrets(str(os_.get("goal") or ps.get("action") or ps.get("name") or "")), _forensics_html(os_, sok, roi_c, asset_prefix), bool(am.get("needs_review") is True) and sok
         stages_out.append({"index": si, "title": re.sub(r"\s+", " ", gfull).strip() or f"阶段 {si}", "goal": gfull, "assert_spec": mask_secrets(spec), "ok": sok, "inconclusive": inc, "skipped": skp, "status": rst, "status_label": _STATUS_ZH.get(rst, rst or "未知"), "forensics_path": str(os_.get("forensics_path") or "") if not sok else "", "has_forensics": bool(fh_str), "elapsed_ms": _f1(os_.get("elapsed_ms") or max(0.0, float(ve) - float(vs))), "video_start_ms": _f1(vs), "video_end_ms": _f1(ve), "local_video_start_ms": _f1(vs), "local_video_end_ms": _f1(ve), "video_source_id": "primary", "segment_index": 1, "segment_run_id": None, "segment_label": "", "is_segment_start": False, "summary": mask_secrets(clean_human_evidence(str(as_.get("why") or ""))), "audit_observed": a_obs, "audit_model": mask_secrets(str(am.get("audit_model") or "").strip()), "audit_tier": int(as_.get("tier") or 0), "needs_review": nrev, "review_reason": mask_secrets(str(am.get("review_reason") or "").strip()) if nrev else "", "passed_assertions": pkp, "failed_assertions": fkp, "total_assertions": len(st_as), "assertions": sorted(st_as, key=lambda k: k["stage_kp_index"]), "actions": st_acts, "action_count": len(st_acts), "done_folded": dfold, "filmstrip": film, "roi_crops": roi_c, "_forensics_html": fh_str})
 

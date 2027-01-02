@@ -13,8 +13,8 @@ _NAV_RULES = {
     "web": "Web browser navigation: there is NO mobile system navigation bar — interact directly with in-page links, tabs, buttons, and menus, and use `press back` for browser history back.",
 }
 _ANDROID_NAV = {
-    "normalized": "Android navigation bar warning: the bottom-most black Android system bar (◁ ○ □, y>950 in 0..1000) is NEVER the app tab bar — app bottom tabs sit strictly above it (y≈910-930 in 0..1000). Use `press back` for system back.",
-    "pixel": "Android navigation bar warning: the bottom-most black Android system bar (◁ ○ □, bottom 5%, e.g. y>1400 on 1470px) is NEVER the app tab bar — app bottom tabs sit strictly above it (~91-93%, e.g. y≈1350 on 1470px). Use `press back` for system back.",
+    "normalized": "Android navigation bar warning: the bottom-most OS system navigation bar (◁ ○ □) is NEVER the app tab bar — app bottom tabs sit strictly above it. Use `press back` for system back.",
+    "pixel": "Android navigation bar warning: the bottom-most OS system navigation bar (◁ ○ □) is NEVER the app tab bar — app bottom tabs sit strictly above it. Use `press back` for system back.",
 }
 _WEB_READINESS = (
     "Judge screen readiness strictly from the live screenshot: post-action network & visible-image settle runs automatically after every action. "
@@ -62,9 +62,9 @@ def build_mobile_system_prompt(
     os_label = _OS_LABELS.get(platform, "Android")
     nav_rule = _NAV_RULES.get(platform) or _ANDROID_NAV["normalized" if coord_space == "normalized" else "pixel"]
     coord_rule = (
-        "Coordinates: normalized 0..1000 (`0 0` = top-left, `1000 1000` = bottom-right). After each pointer action, a red crosshair marks where the last action landed."
+        "Coordinates: normalized 0..1000 (`0 0` = top-left, `1000 1000` = bottom-right). Tool coordinate outputs report `[nx, ny]` in 0..1 alongside frame pixels `(fx, fy)` matching the current screenshot. After each pointer action, a red crosshair marks where the last action landed."
         if coord_space == "normalized"
-        else "Coordinates: exact screenshot pixel coordinates matching the stated `W×H` resolution (`0 0` = top-left, `W H` = bottom-right). After each pointer action, a red crosshair marks where the last action landed."
+        else "Coordinates: exact screenshot pixel coordinates matching the stated `W×H` resolution (`0 0` = top-left, `W H` = bottom-right). Tool coordinate outputs align `(fx, fy)` to the current screenshot pixel space. After each pointer action, a red crosshair marks where the last action landed."
     )
     url_block = ("Registered URL placeholders (call `open_url URL1`, do NOT spell out full URLs):\n" + "\n".join(f"- {k}" for k in sorted(urls)) + "\n") if urls else ""
     inc_alert = (platform in ("ios", "harmony")) if supports_system_alert is None else bool(supports_system_alert)

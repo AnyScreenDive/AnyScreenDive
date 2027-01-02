@@ -915,3 +915,21 @@ def test_build_run_card_excludes_stage_zero_splitter_progress_checkpoints(tmp_pa
     (run_dir / "events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
     card = build_run_card(run_dir)
     assert [s["index"] for s in card.stages] == [1]
+
+
+def test_write_interrupted_tolerates_corrupt_tail_and_merges_token_usage(tmp_path: Path) -> None:
+    rep = EventReporter(run_id="r_tail", output_dir=tmp_path / "tail")
+    rep.events_path.write_text(
+        json.dumps({"event_type": "run_plan", "run_id": "r_tail", "stages": [{"index": 1, "action": "a"}], "has_write_action": True}) + "\n"
+        + json.dumps({"event_type": "tick", "run_id": "r_tail", "stage_index": 1, "action_verb": "click", "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}}) + "\n"
+        + '{"event_type":"tick","truncated":',
+        encoding="utf-8",
+    )
+    sp = rep.write_interrupted(
+        case_name="c", platform="web", reason="sigkill",
+        token_usage={"prompt_tokens": 150, "completion_tokens": 30, "cached_tokens": 60, "total_tokens": 180},
+    )
+    data = json.loads(sp.read_text(encoding="utf-8"))
+    assert data["total_stages"] == 1 and data["total_steps"] == 1
+    tu = data["meta"]["token_usage"]
+    assert tu["cached_tokens"] == 60 and tu["prompt_tokens"] == 150 and tu["total_tokens"] == 180

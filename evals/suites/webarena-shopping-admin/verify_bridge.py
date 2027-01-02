@@ -92,8 +92,9 @@ def _to_camel_task_meta(task: Any, task_id: int) -> dict[str, Any]:
     eval_types = [str(cfg.get("evaluator")) for cfg in eval_cfgs if cfg.get("evaluator")]
     agent_cfg = next((cfg for cfg in eval_cfgs if cfg.get("evaluator") == "AgentResponseEvaluator"), {})
     expected = agent_cfg.get("expected") or {}
+    results_schema = agent_cfg.get("results_schema")
     sites = [str(getattr(site, "value", site)) for site in task.sites]
-    return {
+    meta: dict[str, Any] = {
         "taskId": task_id,
         "intent": str(task.intent),
         "sites": sites,
@@ -102,6 +103,9 @@ def _to_camel_task_meta(task: Any, task_id: int) -> dict[str, Any]:
         "taskType": str(expected.get("task_type") or "").lower() or None,
         "expectedStatus": expected.get("status"),
     }
+    if isinstance(results_schema, dict):
+        meta["resultsSchema"] = results_schema
+    return meta
 
 
 def action_list_tasks(payload: dict[str, Any]) -> dict[str, Any]:

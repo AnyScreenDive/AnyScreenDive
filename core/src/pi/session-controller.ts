@@ -528,6 +528,7 @@ export class SessionController extends EventEmitter implements AsyncDisposable {
       get deviceId() { return controller.deviceId; },
       get platform() { return controller.platform; },
       get port() { return controller.binding.port; },
+      toolkits,
       ...(this.opts.rebindDevice ? { rebindDevice: (target: SessionDeviceTarget) => this.rebindDevice(target) } : {}),
       toolDispatcher: this.opts.toolDispatcher,
       askUserState: this.askUserState,

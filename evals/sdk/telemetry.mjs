@@ -93,6 +93,33 @@ async function readUiSessionFallback(dataDir, sessionId) {
   }
 }
 
+function sessionActivityScore(session) {
+  const messages = Array.isArray(session?.messages) ? session.messages : [];
+  let toolCalls = 0;
+  let tokens = 0;
+  for (const msg of messages) {
+    const rec = asRecord(msg);
+    if (!rec) continue;
+    if (Array.isArray(rec.toolCalls)) toolCalls += rec.toolCalls.length;
+    const usageObj = asRecord(rec.tokenUsage) ?? asRecord(rec.usage);
+    if (usageObj) {
+      const usage = parseUsage(usageObj);
+      tokens += usage.input + usage.output + usage.cached;
+    }
+  }
+  return { toolCalls, tokens, messages: messages.length };
+}
+
+function isRicherSession(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  const next = sessionActivityScore(candidate);
+  const prev = sessionActivityScore(current);
+  if (next.toolCalls !== prev.toolCalls) return next.toolCalls > prev.toolCalls;
+  if (next.tokens !== prev.tokens) return next.tokens > prev.tokens;
+  return next.messages > prev.messages;
+}
+
 /** Collects Pi token/tool metrics and Skydive artifact telemetry for one task run. */
 export async function collectTelemetry({ sessionJson, dataDir, runId, execResult, sessionError, sessionId, sessionSource } = {}) {
   let sessionInput = sessionJson ?? execResult?.sessionJson ?? null;
@@ -115,20 +142,26 @@ export async function collectTelemetry({ sessionJson, dataDir, runId, execResult
     (typeof sessionSource === "string" && sessionSource.trim() ? sessionSource.trim() : null) ??
     (typeof execResult?.sessionSource === "string" && execResult.sessionSource.trim() ? execResult.sessionSource.trim() : null) ??
     (session ? "session-json" : null);
-  if (!session && dataDir && resolvedSessionId) {
+  const isTimedOut =
+    execResult?.timedOut === true ||
+    ["timeout", "timed_out", "timedout"].includes(String(execResult?.outcome ?? execResult?.status ?? "").toLowerCase()) ||
+    /timed out waiting|task timed out|cli timed out|timeout after/i.test(String(execResult?.error ?? ""));
+  const initialActivity = session ? sessionActivityScore(session) : { toolCalls: 0, tokens: 0, messages: 0 };
+  const shouldRecoverFromDisk =
+    Boolean(dataDir && resolvedSessionId) &&
+    (!session || isTimedOut || (initialActivity.toolCalls === 0 && initialActivity.tokens === 0));
+  if (shouldRecoverFromDisk) {
     const uiSession = await readUiSessionFallback(dataDir, resolvedSessionId);
-    if (uiSession) {
+    if (isRicherSession(uiSession, session)) {
       session = uiSession;
       effectiveSource = "ui-json-fallback";
     }
-  }
-  if (!session) {
     const jsonlPath = await resolveSessionJsonlPath({ session: null, execResult, dataDir, sessionId: resolvedSessionId });
     if (jsonlPath) {
       try {
         const entries = parseJsonl(await fsp.readFile(jsonlPath, "utf8"));
         const rawSession = buildSessionFromRawJsonl(entries, { sessionId: resolvedSessionId, jsonlPath });
-        if (rawSession) {
+        if (isRicherSession(rawSession, session)) {
           session = rawSession;
           effectiveSource = "raw-jsonl-fallback";
         }

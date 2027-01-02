@@ -10,6 +10,8 @@ export interface LocatedElement {
   readonly selected?: boolean;
   readonly value?: string;
   readonly selectedText?: string;
+  readonly options?: readonly PageSelectOptionSnapshot[];
+  readonly optionsTruncated?: boolean;
 }
 
 export interface PageStateSnapshot {
@@ -31,26 +33,46 @@ const tagRole=(n)=>{const t=tagUp(n).toLowerCase(),r=roleOf(n);return r?\`\${t}[
 const selectTextOf=(n)=>{
   try{const opts=n&&n.selectedOptions?Array.from(n.selectedOptions):[];const out=[];for(const o of opts){const t=clean(o.text||o.label||o.textContent||'');if(t)out.push(t);}return out.join(', ').slice(0,120);}catch{return '';}
 };
+const assocLabelText=(n)=>{
+  const aria=clean(n.getAttribute&&n.getAttribute('aria-label')||'');
+  if(aria)return aria;
+  const ids=String((n.getAttribute&&n.getAttribute('aria-labelledby'))||'').split(/\\s+/).filter(Boolean);
+  if(ids.length&&n.ownerDocument&&n.ownerDocument.getElementById){
+    const parts=[];
+    for(const id of ids){const ref=n.ownerDocument.getElementById(id);if(ref)parts.push(clean(ref.innerText||ref.textContent||''));}
+    const joined=clean(parts.join(' '));
+    if(joined)return joined;
+  }
+  try{
+    const l=(n.labels&&Array.from(n.labels).find((x)=>x&&x!==n))||(n.closest&&n.closest('label'));
+    if(l&&l!==n){const lt=clean(l.innerText||l.textContent||'');if(lt)return lt;}
+  }catch{}
+  return '';
+};
 const labelOf=(n,w=false)=>{
   if(!n||n.nodeType!==1)return '';
   const tUp=tagUp(n);
   if(tUp==='SELECT'){
-    const aria=clean(n.getAttribute('aria-label')||n.getAttribute('title')||'');
-    if(aria)return aria;
-    const l=(n.labels&&n.labels[0])||(n.closest&&n.closest('label'));
-    if(l&&l!==n){const lt=clean(l.innerText||l.textContent||'');if(lt)return lt;}
+    const al=assocLabelText(n)||clean(n.getAttribute('title')||'');
+    if(al)return al;
     const nm=clean(n.getAttribute('name')||n.getAttribute('id')||'');
     if(nm)return nm;
     return selectTextOf(n);
   }
+  if(tUp==='INPUT'||tUp==='TEXTAREA'){
+    const ty=String((n.getAttribute&&n.getAttribute('type'))||'').toLowerCase();
+    const isSecret=tUp==='INPUT'&&(ty==='password'||ty==='hidden');
+    const isBtnInput=tUp==='INPUT'&&(ty==='submit'||ty==='button'||ty==='reset');
+    const v=!isSecret&&typeof n.value==='string'&&(!w||!['on','off'].includes(n.value.toLowerCase()))?clean(n.value):'';
+    if(isBtnInput)return v||assocLabelText(n)||clean(n.getAttribute('title')||n.getAttribute('name')||'');
+    const al=assocLabelText(n)||clean(n.getAttribute('title')||n.getAttribute('placeholder')||'');
+    if(al)return al;
+    const nm=clean(n.getAttribute('name')||n.getAttribute('id')||'');
+    if(nm)return nm;
+    return v;
+  }
   const t=clean(n.innerText||n.textContent||''); if(t)return t;
-  const ty=String((n.getAttribute&&n.getAttribute('type'))||'').toLowerCase();
-  const isSecret=tagUp(n)==='INPUT'&&(ty==='password'||ty==='hidden');
-  const v=!isSecret&&typeof n.value==='string'&&(!w||!['on','off'].includes(n.value.toLowerCase()))?n.value:'';
-  const d=clean(n.getAttribute('aria-label')||n.getAttribute('title')||n.getAttribute('placeholder')||v);
-  if(d||!w||tagUp(n)!=='INPUT')return d;
-  const l=(n.labels&&n.labels[0])||(n.closest&&n.closest('label'));
-  return l&&l!==n?clean(l.innerText||l.textContent||''):'';
+  return clean(n.getAttribute('aria-label')||n.getAttribute('title')||n.getAttribute('placeholder')||'');
 };
 const isDis=(n)=>Boolean(n&&n.nodeType===1&&(n.disabled===true||n.getAttribute('aria-disabled')==='true'));
 const isVis=(n,c,w)=>{if(!n||n.nodeType!==1)return false;const s=c||(w||window).getComputedStyle(n);return s.visibility!=='hidden'&&s.display!=='none'&&parseFloat(s.opacity||'1')>0.05;};
@@ -132,6 +154,7 @@ const query = ${JSON.stringify(opts.query.trim())}.toLowerCase(), tagFilter = ${
 const qx = ${opts.cssX.toFixed(2)}, qy = ${opts.cssY.toFixed(2)}, rad = ${Math.max(16, opts.cssRadius).toFixed(2)};
 const scaleX = ${opts.scaleX.toFixed(6)}, scaleY = ${opts.scaleY.toFixed(6)}, cap = ${cap};
 ${DOM_LIB_JS}
+const readSelectOptions=${readSelectOptions.toString()};
 const seen=new Map();
 const LOCATE_SEL='button,a,input,select,textarea,td,th,li,label,option,span,div,strong,b,em,small,code,p,h1,h2,h3,h4,h5,h6,footer,mark,summary,[role],svg,i,img,[aria-describedby],[aria-haspopup],[title]';
 const visit=(n,ox,oy,win)=>{
@@ -157,9 +180,28 @@ const visit=(n,ox,oy,win)=>{
         if(!lbl&&hasXY&&!query&&inter){const bt=nt.toLowerCase();lbl=isToggleInput?\`\${bt}[\${it}]:\${st.checked?'checked':'unchecked'}\`:typeof st.checked==='boolean'?\`\${bt}:\${st.checked?'checked':'unchecked'}\`:(['svg','i','img'].includes(bt)||roleOf(n)==='img')?\`<\${bt}>(icon)\`:\`<\${bt}>(interactive)\`;}
         if(!lbl&&tagFilter&&!query){const bt=nt.toLowerCase();lbl=typeof st.selectedText==='string'&&st.selectedText?\`select:\${st.selectedText}\`:\`<\${bt}>\`;}
         if(lbl){
-          const low=lbl.toLowerCase(); let ex=false;
-          const okLen=query?(low===query?(ex=true,true):low.includes(query))&&lbl.length<=Math.max(80,query.length*4):lbl.length<=(tagFilter?120:40);
-          const childMatch=okLen&&n.children&&Array.from(n.children).some((ch)=>{if(tagUp(ch)==='OPTION'||ch.hasAttribute('inert')||ch.getAttribute('aria-hidden')==='true'||!ch.matches||!ch.matches(LOCATE_SEL))return false;const t=labelOf(ch,true);if(!t)return false;if(!query)return t!==lbl;const cr=ch.getBoundingClientRect();return t.toLowerCase().includes(query)&&t.length<=lbl.length&&cr.width>=6&&cr.height>=6;});
+          const low=lbl.toLowerCase(); let ex=false, okLen=false;
+          if(!query){
+            okLen=lbl.length<=(tagFilter?120:40);
+          }else if((low===query?(ex=true,true):low.includes(query))&&lbl.length<=Math.max(80,query.length*4)){
+            okLen=true;
+          }else if(nt==='INPUT'||nt==='TEXTAREA'||nt==='SELECT'){
+            const cands=[st.value,st.selectedText,n.getAttribute('placeholder'),n.getAttribute('aria-label'),n.getAttribute('title'),n.getAttribute('name'),n.getAttribute('id')];
+            for(const cv of cands){
+              if(typeof cv!=='string')continue;
+              const cc=clean(cv);
+              if(cc&&cc.length<=Math.max(80,query.length*4)&&cc.toLowerCase().includes(query)){okLen=true;break;}
+            }
+          }
+          const childMatch=okLen&&n.children&&Array.from(n.children).some((ch)=>{
+            if(tagUp(ch)==='OPTION'||tagUp(ch)==='OPTGROUP'||ch.hasAttribute('inert')||ch.getAttribute('aria-hidden')==='true'||!ch.matches||!ch.matches(LOCATE_SEL))return false;
+            if(tagFilter&&tagUp(ch).toLowerCase()!==tagFilter)return false;
+            if(!isVis(ch,null,win))return false;
+            const t=labelOf(ch,true);if(!t)return false;
+            if(!query)return t!==lbl;
+            const cr=ch.getBoundingClientRect();
+            return t.toLowerCase().includes(query)&&t.length<=lbl.length&&cr.width>=6&&cr.height>=6;
+          });
           if(okLen&&!childMatch){
             const cx=r.left+r.width/2,cy=r.top+r.height/2,d=hasXY?Math.hypot(cx-qx,cy-qy):0;
             if(!hasXY||d<=rad){
@@ -168,6 +210,11 @@ const visit=(n,ox,oy,win)=>{
               if(typeof st.selected==='boolean')e.selected=st.selected;
               if(typeof st.value==='string')e.value=st.value;
               if(typeof st.selectedText==='string')e.selectedText=st.selectedText;
+              if(nt==='SELECT'){
+                const sf=readSelectOptions(n,${MAX_PAGE_SELECT_OPTIONS},${MAX_PAGE_SELECT_OPTION_TEXT_CHARS});
+                if(sf.options)e.options=sf.options;
+                if(sf.truncated)e.optionsTruncated=true;
+              }
               dedup(seen,cx,cy,10,e,(a,b)=>a.rank<b.rank||(a.rank===b.rank&&a.area<b.area));
             }
           }
@@ -238,6 +285,78 @@ export const MAX_PAGE_SELECT_OPTIONS = 25;
 export const MAX_PAGE_SELECT_OPTION_TEXT_CHARS = 60;
 export const DEFAULT_PAGE_TEXT_CONTROL_LIMIT = 40;
 export const MAX_PAGE_TEXT_CONTROLS_JSON_CHARS = 3_000;
+export const MAX_REPETITIVE_UNLABELED_CONTROLS = 3;
+export const MAX_PAGE_TEXT_CONTROLS_SHARE = 0.35;
+export const MAX_PAGE_TEXT_PAYLOAD_JSON_CHARS = MAX_PAGE_TEXT_CHARS;
+
+export function computePageTextControlsBudget(maxChars: number): number {
+  const safeMax = Number.isFinite(maxChars) ? Math.max(0, Math.trunc(maxChars)) : DEFAULT_PAGE_TEXT_MAX_CHARS;
+  return Math.min(MAX_PAGE_TEXT_CONTROLS_JSON_CHARS, Math.floor(safeMax * MAX_PAGE_TEXT_CONTROLS_SHARE));
+}
+
+/** Shared self-contained `<select>` option extractor (reused in locate_elements and get_page_text). */
+export function readSelectOptions(
+  target: any,
+  maxOptions = MAX_PAGE_SELECT_OPTIONS,
+  maxOptionText = MAX_PAGE_SELECT_OPTION_TEXT_CHARS,
+): { options?: PageSelectOptionSnapshot[]; truncated: boolean } {
+  if (!target || target.nodeType !== 1 || String(target.tagName || "").toLowerCase() !== "select") {
+    return { options: undefined, truncated: false };
+  }
+  try {
+    const raw = target.options;
+    const total = raw && typeof raw.length === "number" ? raw.length : 0;
+    const options: PageSelectOptionSnapshot[] = [];
+    let truncated = false;
+    for (let i = 0; i < total; i += 1) {
+      if (options.length >= maxOptions) {
+        truncated = true;
+        break;
+      }
+      const opt = raw[i];
+      if (!opt) continue;
+      const cleaned = String(opt.text || opt.label || opt.textContent || "").replace(/\s+/g, " ").trim();
+      const text = cleaned.length > maxOptionText ? cleaned.slice(0, maxOptionText) : cleaned;
+      if (!text) continue;
+      const item: any = { text };
+      const rawVal = typeof opt.value === "string" ? opt.value : String(opt.value == null ? "" : opt.value);
+      if (rawVal !== text) item.value = rawVal.length > maxOptionText ? rawVal.slice(0, maxOptionText) : rawVal;
+      if (opt.selected === true) item.selected = true;
+      if (opt.disabled === true) item.disabled = true;
+      options.push(item as PageSelectOptionSnapshot);
+    }
+    return { options: options.length ? options : undefined, truncated };
+  } catch {
+    return { options: undefined, truncated: false };
+  }
+}
+
+/** Normalizes raw `<select>` options into a bounded list. */
+export function normalizeSelectOptions(
+  rawOptions: unknown,
+  rawTruncated = false,
+): { options?: PageSelectOptionSnapshot[]; optionsTruncated: boolean } {
+  const options: PageSelectOptionSnapshot[] = [];
+  let optionsTruncated = rawTruncated === true;
+  const list = Array.isArray(rawOptions) ? rawOptions : [];
+  for (const rawOption of list) {
+    if (options.length >= MAX_PAGE_SELECT_OPTIONS) {
+      optionsTruncated = true;
+      break;
+    }
+    const opt = typeof rawOption === "string" ? { text: rawOption } : rawOption;
+    if (!opt || typeof opt !== "object") continue;
+    const optRec = opt as Record<string, unknown>;
+    const optText = typeof optRec.text === "string" ? optRec.text.trim().slice(0, MAX_PAGE_SELECT_OPTION_TEXT_CHARS) : "";
+    if (!optText) continue;
+    const optItem: Record<string, unknown> = { text: optText };
+    if (typeof optRec.value === "string") optItem.value = optRec.value.slice(0, MAX_PAGE_SELECT_OPTION_TEXT_CHARS);
+    if (optRec.selected === true) optItem.selected = true;
+    if (optRec.disabled === true) optItem.disabled = true;
+    options.push(optItem as unknown as PageSelectOptionSnapshot);
+  }
+  return { options: options.length ? options : undefined, optionsTruncated };
+}
 
 /**
  * Self-contained DOM extractor injected into Runtime.evaluate via Function.toString().
@@ -368,32 +487,7 @@ export function extractPageFormControls(root: any): { controls: PageFormControlS
       return undefined;
     }
   };
-  const selectOptionsOf = (el: any, control: any) => {
-    const target = control || el;
-    if (!target || target.nodeType !== 1 || tagOf(target) !== "select") return { options: undefined as any[] | undefined, truncated: false };
-    try {
-      const raw = target.options;
-      const total = raw && typeof raw.length === "number" ? raw.length : 0;
-      const options: any[] = [];
-      let truncated = false;
-      for (let i = 0; i < total; i += 1) {
-        if (options.length >= MAX_OPTIONS) { truncated = true; break; }
-        const opt = raw[i];
-        if (!opt) continue;
-        const text = cap(clean(opt.text || opt.label || opt.textContent || ""), MAX_OPTION_TEXT);
-        if (!text) continue;
-        const item: any = { text };
-        const optValue = typeof opt.value === "string" ? opt.value : String(opt.value == null ? "" : opt.value);
-        if (optValue !== text) item.value = cap(optValue, MAX_OPTION_TEXT);
-        if (opt.selected === true) item.selected = true;
-        if (opt.disabled === true) item.disabled = true;
-        options.push(item);
-      }
-      return { options: options.length ? options : undefined, truncated };
-    } catch {
-      return { options: undefined as any[] | undefined, truncated: false };
-    }
-  };
+  const selectOptionsOf = (el: any, control: any) => readSelectOptions(control || el, MAX_OPTIONS, MAX_OPTION_TEXT);
   const nodes: any[] = [];
   const seen = new Set<any>();
   const addNode = (n: any) => {
@@ -417,16 +511,15 @@ export function extractPageFormControls(root: any): { controls: PageFormControlS
     const labels = root.querySelectorAll("label");
     for (let i = 0; i < labels.length; i += 1) addNode(labels[i]);
   }
-  const controls: PageFormControlSnapshot[] = [];
+  const MAX_REPEAT_UNLABELED = 3;
+  const primary: PageFormControlSnapshot[] = [];
+  const fallback: PageFormControlSnapshot[] = [];
+  const repeatCounts = new Map<string, number>();
   let truncated = false;
   for (let i = 0; i < nodes.length; i += 1) {
     const el = nodes[i];
     const t = tagOf(el);
     if (t === "input" && inputTypeOf(el) === "hidden") continue;
-    if (controls.length >= MAX_CONTROLS) {
-      truncated = true;
-      break;
-    }
     const control = associatedControl(el) || el;
     const item: any = { tag: t };
     if (t === "input") item.type = inputTypeOf(el);
@@ -438,6 +531,21 @@ export function extractPageFormControls(root: any): { controls: PageFormControlS
     if (id) item.id = cap(clean(id), MAX_LABEL);
     const label = labelOf(el);
     if (label) item.label = label;
+    const isToggle =
+      (t === "input" && (item.type === "checkbox" || item.type === "radio")) ||
+      role === "checkbox" ||
+      role === "radio" ||
+      role === "switch";
+    const isUnlabeledToggle = isToggle && !label;
+    if (isUnlabeledToggle) {
+      const rKey = `${t}|${item.type || ""}|${role}|${item.name || ""}`;
+      const seenCount = repeatCounts.get(rKey) ?? 0;
+      if (seenCount >= MAX_REPEAT_UNLABELED) {
+        truncated = true;
+        continue;
+      }
+      repeatCounts.set(rKey, seenCount + 1);
+    }
     const value = valueOf(el, control);
     if (value !== undefined) item.value = value;
     const checked = checkedOf(el, control);
@@ -452,7 +560,17 @@ export function extractPageFormControls(root: any): { controls: PageFormControlS
       if (selectFacts.truncated) item.optionsTruncated = true;
     }
     if (el.disabled === true || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) item.disabled = true;
-    controls.push(item as PageFormControlSnapshot);
+    if (isUnlabeledToggle) fallback.push(item as PageFormControlSnapshot);
+    else primary.push(item as PageFormControlSnapshot);
+  }
+  const controls: PageFormControlSnapshot[] = [];
+  for (let i = 0; i < primary.length; i += 1) {
+    if (controls.length >= MAX_CONTROLS) { truncated = true; break; }
+    controls.push(primary[i]!);
+  }
+  for (let i = 0; i < fallback.length; i += 1) {
+    if (controls.length >= MAX_CONTROLS) { truncated = true; break; }
+    controls.push(fallback[i]!);
   }
   return { controls, truncated };
 }
@@ -492,27 +610,9 @@ export function normalizePageFormControls(raw: unknown): PageFormControlSnapshot
     if (selectedText) item.selectedText = selectedText;
     if (rec.disabled === true) item.disabled = true;
     if (Array.isArray(rec.options) || rec.optionsTruncated === true) {
-      const options: PageSelectOptionSnapshot[] = [];
-      let optionsTruncated = rec.optionsTruncated === true;
-      const rawOptions = Array.isArray(rec.options) ? rec.options : [];
-      for (const rawOption of rawOptions) {
-        if (options.length >= MAX_PAGE_SELECT_OPTIONS) {
-          optionsTruncated = true;
-          break;
-        }
-        const opt = typeof rawOption === "string" ? { text: rawOption } : rawOption;
-        if (!opt || typeof opt !== "object") continue;
-        const optRec = opt as Record<string, unknown>;
-        const optText = typeof optRec.text === "string" ? optRec.text.trim().slice(0, MAX_PAGE_SELECT_OPTION_TEXT_CHARS) : "";
-        if (!optText) continue;
-        const optItem: Record<string, unknown> = { text: optText };
-        if (typeof optRec.value === "string") optItem.value = optRec.value.slice(0, MAX_PAGE_SELECT_OPTION_TEXT_CHARS);
-        if (optRec.selected === true) optItem.selected = true;
-        if (optRec.disabled === true) optItem.disabled = true;
-        options.push(optItem as unknown as PageSelectOptionSnapshot);
-      }
-      if (options.length) item.options = options;
-      if (optionsTruncated) item.optionsTruncated = true;
+      const normalizedOpts = normalizeSelectOptions(rec.options, rec.optionsTruncated === true);
+      if (normalizedOpts.options) item.options = normalizedOpts.options;
+      if (normalizedOpts.optionsTruncated) item.optionsTruncated = true;
     }
     out.push(item as unknown as PageFormControlSnapshot);
   }
@@ -539,16 +639,45 @@ export function compactPageFormControlsForText(
     return s.length > max ? s.slice(0, max) : s;
   };
   const list = Array.isArray(rawControls) ? rawControls : [];
-  const out: PageFormControlSnapshot[] = [];
+  const primary: any[] = [];
+  const fallback: any[] = [];
+  const repeatCounts = new Map<string, number>();
   let truncated = rawTruncated === true;
-  let used = 2;
-  const maxCount = Math.max(0, Math.trunc(maxControls));
-  const maxJson = Math.max(0, Math.trunc(maxJsonChars));
   for (let i = 0; i < list.length; i += 1) {
     const raw = list[i] as any;
     if (!raw || typeof raw !== "object") continue;
     const tag = capText(raw.tag, 24);
     if (!tag) continue;
+    const type = typeof raw.type === "string" && raw.type ? capText(raw.type, 32) : "";
+    const role = typeof raw.role === "string" && raw.role ? capText(raw.role, 32) : "";
+    const name = typeof raw.name === "string" && raw.name ? capText(raw.name, 120) : "";
+    const label = typeof raw.label === "string" && raw.label ? capText(raw.label, 120) : "";
+    const isToggle =
+      (tag === "input" && (type === "checkbox" || type === "radio")) ||
+      role === "checkbox" ||
+      role === "radio" ||
+      role === "switch";
+    if (isToggle && !label) {
+      const rKey = `${tag}|${type}|${role}|${name}`;
+      const seenCount = repeatCounts.get(rKey) ?? 0;
+      if (seenCount >= 3) {
+        truncated = true;
+        continue;
+      }
+      repeatCounts.set(rKey, seenCount + 1);
+      fallback.push(raw);
+    } else {
+      primary.push(raw);
+    }
+  }
+  const ordered = primary.concat(fallback);
+  const out: PageFormControlSnapshot[] = [];
+  let used = 2;
+  const maxCount = Math.max(0, Math.trunc(maxControls));
+  const maxJson = Math.max(0, Math.trunc(maxJsonChars));
+  for (let i = 0; i < ordered.length; i += 1) {
+    const raw = ordered[i] as any;
+    const tag = capText(raw.tag, 24);
     if (out.length >= maxCount) {
       truncated = true;
       break;
@@ -627,9 +756,11 @@ export function buildPageTextJs(opts: {
   const selector = JSON.stringify(opts.selector ?? "");
   const offset = Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
   const maxChars = Number.isFinite(opts.maxChars) ? Math.max(1, Math.trunc(opts.maxChars)) : DEFAULT_PAGE_TEXT_MAX_CHARS;
+  const controlsBudget = computePageTextControlsBudget(maxChars);
   const includeControls = opts.includeControls !== false;
   return `(()=>{
 const slicePageText=${slicePageText.toString()};
+const readSelectOptions=${readSelectOptions.toString()};
 const extractPageFormControls=${extractPageFormControls.toString()};
 const compactPageFormControlsForText=${compactPageFormControlsForText.toString()};
 const sel=${selector};
@@ -643,8 +774,7 @@ if(wantControls){try{formFacts=extractPageFormControls(root);}catch{}}
 let bounded={controls:[],truncated:false};
 let controlsJsonLen=0;
 if(wantControls&&formFacts.controls.length){
-  const controlsBudget=Math.min(${MAX_PAGE_TEXT_CONTROLS_JSON_CHARS},Math.max(0,Math.floor(maxChars/2)));
-  bounded=compactPageFormControlsForText(formFacts.controls,formFacts.truncated,${DEFAULT_PAGE_TEXT_CONTROL_LIMIT},controlsBudget);
+  bounded=compactPageFormControlsForText(formFacts.controls,formFacts.truncated,${DEFAULT_PAGE_TEXT_CONTROL_LIMIT},${controlsBudget});
   controlsJsonLen=bounded.controls.length?JSON.stringify(bounded.controls).length:0;
 }
 const sliced=slicePageText(raw,offset,Math.max(1,maxChars-controlsJsonLen));

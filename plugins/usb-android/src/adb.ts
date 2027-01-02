@@ -2,7 +2,7 @@ import { access, mkdir, readFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { OspPluginError, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
+import { CORE_ERROR_CODES, OspPluginError, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
 import { execa } from "execa";
 import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
@@ -483,13 +483,22 @@ export class AdbClient {
     stderr: string;
   }> {
     const adb = await this.requireAdbPath();
+    const timeoutMs = opts.timeoutMs ?? 5_000;
     const res = await execa(adb, args, {
-      timeout: opts.timeoutMs ?? 5_000,
+      timeout: timeoutMs,
       cancelSignal: opts.signal,
       reject: false,
       windowsHide: true,
       encoding: "buffer",
     });
+    if (res.timedOut) {
+      throw new OspPluginError({
+        status: 504,
+        errorCode: CORE_ERROR_CODES.PLUGIN_TIMEOUT,
+        message: `adb ${args.slice(0, 4).join(" ")} timed out after ${timeoutMs}ms`,
+        outcomeUnknown: false,
+      });
+    }
     if (res.isCanceled) {
       const err = new Error(`adb ${args[0] ?? ""} aborted`);
       err.name = "AbortError";

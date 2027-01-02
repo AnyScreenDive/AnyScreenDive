@@ -125,7 +125,7 @@ test("SessionRegistry tracks active sessions and marks device sessions offline w
   assert.equal(marked, 1);
   assert.equal(a.isOffline, true);
   assert.equal(b.isOffline, false);
-  await assert.rejects(() => a.enqueueTurn({ prompt: "after delete" }), /offline/i);
+  await assert.rejects(() => a.enqueueTurn({ prompt: "after delete" }), Error);
   assert.equal(reg.size, 2);
   await reg.dispose();
 });

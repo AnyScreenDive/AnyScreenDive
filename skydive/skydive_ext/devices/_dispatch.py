@@ -53,14 +53,22 @@ async def dispatch_mobile_action(
             await asyncio.sleep(max(0, min(3_000, int(args.get("ms", 250)))) / 1000.0)
             ctrl = ControlResult(True)
         elif verb in ("click", "tap", "right_click", "long_press"):
+            is_right = verb == "right_click" or str(args.get("button", "left")).lower() == "right"
             hold = (
-                650
-                if (verb == "right_click" or str(args.get("button", "left")).lower() == "right")
+                40
+                if is_right
                 else max(250, min(3_000, int(args.get("duration_ms", args.get("hold_ms", 650)))))
                 if verb == "long_press"
                 else int(args.get("hold_ms", 80))
             )
-            ctrl = await backend.tap(*_xy(), hold_ms=hold)
+            nx, ny = _xy()
+            if is_right:
+                try:
+                    ctrl = await backend.tap(nx, ny, hold_ms=hold, button="right")
+                except TypeError:
+                    ctrl = await backend.tap(nx, ny, hold_ms=hold)
+            else:
+                ctrl = await backend.tap(nx, ny, hold_ms=hold)
         elif verb == "double_click":
             nx, ny = _xy()
             hold = 65 if getattr(backend, "platform", "") in ("ios", "harmony") else 40

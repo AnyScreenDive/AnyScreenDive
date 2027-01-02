@@ -56,7 +56,7 @@ _REPLAN_REFLECT_GUIDANCE = (
     "If execution hit a blocker or went off-track, first check [Execution Progress] (including any "
     "[Recovery History]). Set replan=true ONLY when there is a concrete, immediately actionable UI "
     "recovery path from the current screen that is STRICTLY DISTINCT from any prior failed recovery "
-    "attempt (e.g. switch method/entry, inspect an order to cancel if a cancel control may exist, "
+    "attempt (e.g. use an alternate entry or control, undo/clear a conflicting state, or "
     "fix a missed prerequisite). NEVER set replan=true to passively wait or repeatedly "
     "pull-to-refresh/poll for multi-minute external or backend async settlement (e.g. 'try again in "
     "2-5 minutes'), and NEVER repeat a strategy that already failed; when no distinct immediately "

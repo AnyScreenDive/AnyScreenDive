@@ -3,21 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
-import hashlib
 import logging
 import os
-import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import httpx
 from skydive_agent.types import ScreenFrame
 
-from skydive_ext.devices import settle as _st
 from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 from skydive_ext.report.schema import AuditResult
 
@@ -27,6 +23,20 @@ from . import cross_stage_ledger as _csl
 from . import roi_review as _roi
 from . import structured_llm as _sllm
 from . import temporal_audit as _ta
+from ._audit_helpers import (
+    accumulate_usage as _accumulate_usage,
+    build_global_context_block as _build_global_context_block,
+    build_stage_audit_prompt as _build_stage_audit_prompt,
+    dedup_frames_by_sha1,
+    enrich_kps_with_timeline as _enrich_kps_with_timeline,
+    extract_facts as _extract_facts,
+    format_frame_label_items as _format_frame_label_items,
+    format_stage_actions_and_facts as _format_stage_actions_and_facts,
+    frame_content_sha1,
+    frame_to_data_url as _frame_to_data_url,
+    is_valid_image_bytes as _is_valid_image_bytes,
+    record_audit_ledger_extracts as _record_audit_ledger_extracts,
+)
 from ._audit_payload import _is_retryable_audit_exc, _parse_audit_json, validate_audit_payload
 from .audit_prompts import (
     AUDIT_MULTI_ASSERT_SYSTEM_PROMPT,
@@ -51,116 +61,7 @@ DEFAULT_TIER2_STRONG_MODEL = ""
 DEFAULT_TIER2_FALLBACK_MODEL = ""
 _log = logging.getLogger(__name__)
 
-_LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{10,36}(?!\d)")
-_MONEY_RE = re.compile(r"(?:¥\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*元)")
 _WEB_AUDIT_URL_RULE = WEB_AUDIT_URL_RULE_ZH
-
-
-def _extract_facts(text: str) -> list[str]:
-    return list(dict.fromkeys([*_LONG_DIGITS_RE.findall(text), *(m.replace(" ", "") for m in _MONEY_RE.findall(text))]))
-
-
-def _normalize_fact_text(text: Any) -> str:
-    return "".join(ch for ch in str(text or "").lower() if ch.isalnum())
-
-
-def _fact_verified_by_key_points(
-    extract: Mapping[str, Any], kps: Sequence[Mapping[str, Any]] | None, *, stage_verified: bool = False
-) -> bool:
-    """Decide one ledger fact's verification independently from the whole-stage verdict."""
-    if stage_verified:
-        return True
-    value = _normalize_fact_text(extract.get("value"))
-    if not value:
-        return False
-    for kp in kps or ():
-        if kp.get("ok") is not True:
-            continue
-        hay = _normalize_fact_text(" ".join(str(kp.get(k) or "") for k in ("point", "observed", "evidence")))
-        if value.isdigit():
-            if re.search(rf"(?<!\d){re.escape(value)}(?!\d)", hay):
-                return True
-        elif value in hay:
-            return True
-    return False
-
-
-def _is_blank_observed_frame(frame: ScreenFrame | None) -> bool:
-    if frame is None:
-        return True
-    with contextlib.suppress(Exception):
-        gate = _st.MotionGate()
-        return bool(gate.is_interior_blank_screen(frame) or gate.is_visual_blank_screen(frame))
-    return False
-
-
-def _pick_ledger_frame_path(
-    usable_frames: Sequence[tuple[int, str, ScreenFrame | None]],
-    kps: Sequence[Mapping[str, Any]] | None,
-    frame_index: int | None,
-    fallback: str,
-) -> tuple[str, ScreenFrame | None]:
-    if isinstance(frame_index, int) and not isinstance(frame_index, bool):
-        for idx, fp, fr in usable_frames:
-            if idx == frame_index and fp:
-                return fp, fr
-    for kp in reversed(list(kps or ())):
-        fp = str(kp.get("frame_path") or "").strip()
-        if not fp:
-            continue
-        for _, path, fr in usable_frames:
-            if path == fp:
-                return fp, fr
-    if usable_frames:
-        _, fp, fr = usable_frames[-1]
-        return fp, fr
-    return str(fallback or "").strip(), None
-
-
-def _is_valid_image_bytes(data: bytes | None) -> bool:
-    return bool(data and len(data) >= 4 and ((data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9") or data[:8] == b"\x89PNG\r\n\x1a\n" or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")))
-
-
-def _frame_to_data_url(frame: ScreenFrame, *, max_edge: int = 1470, quality: int = 65) -> str:
-    ready = ensure_jpeg_frame(frame, max_edge=max_edge, quality=quality)
-    return f"data:{ready.mime_type or 'image/jpeg'};base64,{base64.b64encode(ready.jpeg_bytes).decode('ascii')}"
-
-
-def frame_content_sha1(frame: ScreenFrame, *, max_edge: int = 1470, quality: int = 65) -> str:
-    ready = ensure_jpeg_frame(frame, max_edge=max_edge, quality=quality)
-    return hashlib.sha1(getattr(ready, "jpeg_bytes", b"") or b"").hexdigest()
-
-
-def dedup_frames_by_sha1(
-    frames: list[ScreenFrame], labels: list[str] | None, *, max_edge: int = 1470, quality: int = 65,
-    drop_hash: str | None = None,
-) -> tuple[list[ScreenFrame], list[str] | None]:
-    """Drop duplicate image payloads by content SHA1 while keeping the LAST occurrence (final frame wins)."""
-    has_labels = labels is not None and len(labels) == len(frames)
-    items: list[tuple[ScreenFrame, str | None, str]] = []
-    for i, fr in enumerate(frames):
-        h = frame_content_sha1(fr, max_edge=max_edge, quality=quality)
-        if drop_hash and h == drop_hash:
-            continue
-        items = [it for it in items if it[2] != h]
-        items.append((fr, labels[i] if has_labels else None, h))
-    kept = [it[0] for it in items]
-    return (kept, [str(it[1] or "") for it in items]) if has_labels else (kept, None)
-
-
-def _accumulate_usage(
-    sink: dict[str, Any] | None, usage: dict[str, Any] | None, elapsed_ms: float, model: str = ""
-) -> None:
-    if sink is None:
-        return
-    totals = sink.setdefault("usage", {})
-    for key, val in (usage or {}).items():
-        if isinstance(val, int | float) and not isinstance(val, bool):
-            totals[key] = totals.get(key, 0) + val
-    sink["elapsed_ms"] = round(float(sink.get("elapsed_ms") or 0.0) + float(elapsed_ms or 0.0), 1)
-    sink["calls"] = int(sink.get("calls") or 0) + 1
-    if model:
-        sink["model"] = model
 
 
 class SidecarAuditor:
@@ -250,41 +151,14 @@ class SidecarAuditor:
         return bool(ref and not _cr.has_cjk(ref))
 
     def _build_global_context_block(self, current_stage_index: int) -> str:
-        en = self._is_english()
-        sections: list[str] = []
-        if self._run_context:
-            parts = [str(self._run_context.get("platform") or "").strip()]
-            parts.extend(f"{k}={v}" for k in ("env", "swimlane") if (v := str(self._run_context.get(k) or "").strip()))
-            if clean := [p for p in parts if p]:
-                sections.append(("Environment: " if en else "运行环境：") + " · ".join(clean))
-        if self._raw_goal:
-            g = self._raw_goal.strip()
-            sections.append(f"{'Original goal: ' if en else '原始用例：'}{g[:600].rstrip() + '…' if len(g) > 600 else g}")
-        if self._stage_outline:
-            lines = [
-                f"- S{it.get('index')} {('[assert]' if en else '[含断言]') if it.get('has_assert') else ('[action]' if en else '[操作]')} "
-                f"{str(it.get('action') or '').strip()}{(' <- current' if en else ' ← 当前') if it.get('index') == current_stage_index else ''}"
-                for it in self._stage_outline
-            ]
-            sections.append(("Stage outline:\n" if en else "全局阶段概览：\n") + "\n".join(lines))
-        return "\n".join(sections)
+        return _build_global_context_block(
+            run_context=self._run_context, raw_goal=self._raw_goal, stage_outline=self._stage_outline,
+            current_stage_index=current_stage_index, english=self._is_english(),
+        )
 
     @staticmethod
-    def _format_frame_label_items(selected_timeline: list[dict[str, Any]]) -> list[str]:
-        out: list[str] = []
-        for i, e in enumerate(selected_timeline):
-            bits: list[str] = []
-            if isinstance(off_ms := e.get("offset_ms"), (int, float)):
-                bits.append(f"+{max(0.0, float(off_ms)) / 1000.0:.1f}s")
-            else:
-                if isinstance(vts := e.get("video_time_ms"), (int, float)):
-                    bits.append(f"t={vts / 1000.0:.1f}s")
-                if act := str(e.get("action") or "").strip():
-                    bits.append(act)
-            if url := str(e.get("url") or "").strip():
-                bits.append(url if len(url) <= 40 else "…" + url[-39:])
-            out.append(f"F{i + 1}({' · '.join(bits)})" if bits else f"F{i + 1}")
-        return out
+    def _format_frame_label_items(selected_timeline: list[dict[str, Any]], *, english: bool = False) -> list[str]:
+        return _format_frame_label_items(selected_timeline, english=english)
 
     def _record_prompt(self, name: str, content: str, *, stage_index: int | None = None, meta: dict[str, Any] | None = None) -> None:
         if self._reporter is None or not callable(rec := getattr(self._reporter, "record_prompt", None)):
@@ -397,7 +271,7 @@ class SidecarAuditor:
         ready_main = _ready(frame)
         if ready_main is None and not safe_tl:
             self._record(AuditResult(
-                run_id=self.run_id, stage_index=stage_index, ok=False, verdict="fail",
+                run_id=self.run_id, stage_index=stage_index, ok=False, verdict="inconclusive",
                 why="missing settled checkpoint frame for audit", tier=1, frame_paths=fpaths,
             ))
             return
@@ -622,27 +496,7 @@ class SidecarAuditor:
 
     @staticmethod
     def _enrich_kps_with_timeline(kps: list[dict[str, Any]], selected_timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not selected_timeline:
-            return kps
-        n, enriched = len(selected_timeline), []
-        for idx, kp in enumerate(kps):
-            item = dict(kp)
-            raw_list = item.get("frame_indices") if isinstance(item.get("frame_indices"), list) else ()
-            fidxs = list(dict.fromkeys(max(1, min(n, fi)) for fi in raw_list if isinstance(fi, int) and not isinstance(fi, bool)))
-            raw_fi = item.get("frame_index")
-            clamped = (
-                max(1, min(n, raw_fi)) if (isinstance(raw_fi, int) and not isinstance(raw_fi, bool))
-                else (fidxs[-1] if fidxs else min(n, idx + 1))
-            )
-            entry = selected_timeline[clamped - 1]
-            item["frame_index"] = clamped
-            if fidxs:
-                item["frame_indices"] = fidxs
-            for k in ("frame_path", "video_time_ms"):
-                if entry.get(k) is not None and entry.get(k) != "":
-                    item[k] = entry[k]
-            enriched.append(item)
-        return enriched
+        return _enrich_kps_with_timeline(kps, selected_timeline)
 
     def _finalize_audit_result(
         self, *, stage_index: int, parsed: dict[str, Any] | None, raw_fallback: str, tier: int,
@@ -662,7 +516,7 @@ class SidecarAuditor:
         if extra_meta:
             meta.update(extra_meta)
         if parsed is None:
-            ok_out, verdict, why, out_kps = False, "fail", f"audit validation failed: {raw_fallback[:160]}", []
+            ok_out, verdict, why, out_kps = False, "inconclusive", f"audit validation failed: {raw_fallback[:160]}", []
         else:
             ok_out, verdict, why = bool(parsed["ok"]), parsed["verdict"], parsed["why"]
             out_kps = list(kps if kps is not None else (parsed["key_points_checked"] or ()))
@@ -676,32 +530,10 @@ class SidecarAuditor:
         verified = bool(ok_out and verdict == "pass")
         raw_ext = (parsed or {}).get("ledger_extracts") or fallback_ledger_extracts
         if raw_ext:
-            usable_frames: list[tuple[int, str, ScreenFrame | None]] = []
-            for idx, fp, fr in observed_frames:
-                path = str(fp or "").strip()
-                if path and (fr is None or not _is_blank_observed_frame(fr)):
-                    usable_frames.append((int(idx), path, fr))
-            fallback_fp = frame_paths[-1] if frame_paths else (settled_frame.saved_path or f"frames/ckpt_S{stage_index:02d}.jpg")
-            default_fp, default_fr = _pick_ledger_frame_path(usable_frames, out_kps, None, fallback_fp)
-            if not default_fp:
-                default_fp = fallback_fp
-            if default_fr is None:
-                default_fr = settled_frame
-            for it in _csl.parse_ledger_extracts(raw_ext):
-                raw_fi = it.get("frame_index")
-                fi = raw_fi if isinstance(raw_fi, int) and not isinstance(raw_fi, bool) else None
-                fp, fr = (
-                    _pick_ledger_frame_path(usable_frames, out_kps, fi, default_fp) if fi is not None else (default_fp, default_fr)
-                )
-                if not fp:
-                    fp = default_fp
-                if fr is None:
-                    fr = default_fr
-                fact_verified = _fact_verified_by_key_points(it, out_kps, stage_verified=verified)
-                self.ledger.record(
-                    it["key"], it["value"], stage_index=stage_index, frame_path=fp,
-                    source="model_visual", frame=fr, verified=fact_verified,
-                )
+            _record_audit_ledger_extracts(
+                self.ledger, raw_ext, stage_index=stage_index, observed_frames=observed_frames,
+                out_kps=out_kps, frame_paths=frame_paths, settled_frame=settled_frame, stage_verified=verified,
+            )
         if verified:
             self.ledger.mark_stage_verification(stage_index, True)
         stage_ledger = [e.to_dict() for e in self.ledger.entries_for_stage(stage_index)]
@@ -751,24 +583,32 @@ class SidecarAuditor:
                 if is_multi and not tl:
                     tl = [{"frame": frame, "frame_path": frame_paths[-1] if frame_paths else None, "video_time_ms": None}]
                 en = self._is_english(f"{action} {assert_spec}")
-                facts = {**self._verified_facts, **extra_facts}
-                facts_block = (
-                    (f"\n{'Prior recorded facts (for cross-step matching):' if en else '前序已记录事实（供跨步数值/单号对照）：'}\n" + "\n".join(f"- {k}: {v}" for k, v in list(facts.items())[-12:]))
-                    if facts else ""
-                )
                 ledger_block, ref_frames, ref_labels = _csl.prepare_ledger_prompt_and_refs(self.ledger, stage_index, english=en)
                 global_prefix = f"{ctx}\n" if (ctx := self._build_global_context_block(stage_index)) else ""
                 sub_acts = [s.strip() for s in (sub_actions or ()) if s.strip()]
                 max_tl = 16 if (is_multi or any(_is_explicit_peak_entry(e) for e in tl)) else 12
                 selected_tl = _sample_timeline_frames(tl, max_frames=max_tl) if (is_multi or len(tl) >= 2) else []
+                eff_extra_facts = dict(extra_facts)
                 if selected_tl:
+                    if tl and str(tl[0].get("action") or "").strip() == "stage_start" and str(selected_tl[0].get("action") or "").strip() != "stage_start":
+                        selected_tl = [tl[0], *selected_tl[-(max_tl - 1) :]] if max_tl >= 2 else selected_tl
                     stage_ctx, eff_last = [e["frame"] for e in selected_tl[:-1]], selected_tl[-1]["frame"]
-                    stage_labels: list[str] | None = self._format_frame_label_items(selected_tl)
+                    stage_labels: list[str] | None = self._format_frame_label_items(selected_tl, english=en)
                     eff_paths = list(dict.fromkeys(e["frame_path"] for e in selected_tl if e.get("frame_path"))) or (
                         [] if is_multi else list(frame_paths)
                     )
                 else:
-                    stage_ctx, eff_last, stage_labels, eff_paths = context_frames, frame, None, list(frame_paths)
+                    stage_ctx, eff_last, eff_paths = context_frames, frame, list(frame_paths)
+                    if stage_ctx:
+                        start_lbl = "BEFORE · pre-stage initial state" if en else "BEFORE·操作前初态"
+                        end_lbl = "AFTER · settled final state" if en else "AFTER·终态"
+                        stage_labels = [
+                            f"F1({start_lbl})",
+                            *(f"F{i + 2}" for i in range(max(0, len(stage_ctx) - 1))),
+                            f"F{len(stage_ctx) + 1}({end_lbl})",
+                        ]
+                    else:
+                        stage_labels = None
                 self._stage_frame_paths[stage_index] = list(eff_paths)
                 eff_ctx = [*ref_frames, *stage_ctx]
                 if ref_labels:
@@ -782,10 +622,15 @@ class SidecarAuditor:
                 dedup_payload, dedup_labels = dedup_frames_by_sha1(
                     raw_payload, raw_labels, max_edge=self._max_edge, quality=self._effective_jpeg_quality()
                 )
+                if raw_labels and dedup_labels and any("BEFORE" in x for x in raw_labels) and not any("BEFORE" in x for x in dedup_labels):
+                    eff_extra_facts["before_after_identical"] = "true"
                 if dedup_payload:
                     eff_ctx, eff_last = dedup_payload[:-1], dedup_payload[-1]
                     if dedup_labels is not None:
                         call_labels = dedup_labels
+                actions_block, facts_block = _format_stage_actions_and_facts(
+                    self._verified_facts, eff_extra_facts, english=en
+                )
                 if selected_tl:
                     observed_frames = [
                         (i, str(e.get("frame_path") or "").strip(), e.get("frame"))
@@ -796,55 +641,14 @@ class SidecarAuditor:
                     fp0 = str(eff_paths[-1]).strip() if eff_paths else str(getattr(eff_last, "saved_path", "") or "").strip()
                     observed_frames = [(1, fp0, eff_last)] if fp0 else []
                 n_ref_kept = sum(1 for f in eff_ctx if any(f is r for r in ref_frames))
-
-                def _anchor_tag(anc: int) -> str:
-                    if anc <= 0:
-                        return ""
-                    sa = f" ({sub_acts[anc - 1][:24]})" if (en and 1 <= anc <= len(sub_acts)) else (f"（{sub_acts[anc - 1][:24]}）" if 1 <= anc <= len(sub_acts) else "")
-                    return f" [after sub-step {anc}{sa}]" if en else f" [对应子步 {anc}{sa}]"
-
-                anchors_valid = (
-                    sub_assertion_anchors if (is_multi and sub_assertion_anchors and len(sub_assertion_anchors) == len(clean_subs)) else []
+                base_prompt, exp_kps, req_kps, t1_tok, t2_tok, t1_think, anchors_valid = _build_stage_audit_prompt(
+                    stage_index=stage_index, action=action, assert_spec=assert_spec, clean_subs=clean_subs,
+                    sub_acts=sub_acts, sub_assertion_anchors=sub_assertion_anchors, selected_tl=selected_tl,
+                    stage_labels=stage_labels, eff_ctx_len=len(eff_ctx), n_ref_kept=n_ref_kept,
+                    global_prefix=global_prefix, actions_block=actions_block, facts_block=facts_block,
+                    ledger_block=ledger_block, is_multi=is_multi, en=en,
                 )
-                sub_acts_block = (
-                    (f"{'Sub-action order:' if en else '本阶段子步骤顺序：'}\n" + "\n".join(f"{i + 1}. {sa}" for i, sa in enumerate(sub_acts)) + "\n")
-                    if (sub_acts if is_multi else len(sub_acts) >= 2) else ""
-                )
-                if is_multi:
-                    ref_note = (
-                        (f" (first {n_ref_kept} `[Frame REF_S...]` are prior ledger refs; stage frames stay `F1..F{len(selected_tl)}`)" if en else f"（前 {n_ref_kept} 张 `[截图 REF_S...]` 为前序阶段账本参考帧，本阶段帧号仍以 `F1..F{len(selected_tl)}` 为准）")
-                        if n_ref_kept else ""
-                    )
-                    assert_lines = "\n".join(
-                        f"A{i + 1}{_anchor_tag(anchors_valid[i] if i < len(anchors_valid) else 0)}: {a}"
-                        for i, a in enumerate(clean_subs)
-                    )
-                    base_prompt = (
-                        f"{global_prefix}Stage S{stage_index}\nSummary: {action}\n{sub_acts_block}"
-                        f"Keyframes ({len(selected_tl)} chronological frames{ref_note}): "
-                        f"{', '.join(stage_labels or ())}\nAssertions ({len(clean_subs)} items):\n{assert_lines}{facts_block}{ledger_block}"
-                        if en else
-                        f"{global_prefix}长任务阶段 S{stage_index}\n阶段概要：{action}\n{sub_acts_block}"
-                        f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，每张图上方均已标明 `[截图 Fi(...)]`{ref_note}）："
-                        f"{', '.join(stage_labels or ())}\n待核验断言清单（共 {len(clean_subs)} 条）：\n{assert_lines}{facts_block}{ledger_block}"
-                    )
-                    sys_p: str | None = AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN if en else AUDIT_MULTI_ASSERT_SYSTEM_PROMPT
-                    exp_kps, req_kps, t1_think = len(clean_subs), True, True
-                    t1_tok: int | None = min(6144, max(4096, 1536 + 260 * len(clean_subs)))
-                    t2_tok: int | None = min(8192, max(6144, 2048 + 320 * len(clean_subs)))
-                else:
-                    frames_line = (
-                        (f"Keyframes ({len(selected_tl)} chronological frames; last is settled final frame): {', '.join(stage_labels or ())}" if en else f"关键帧序列（按时间顺序共 {len(selected_tl)} 张，最后一张为本步稳定后终态帧）：{', '.join(stage_labels or ())}")
-                        if selected_tl else (f"{len(eff_ctx) + 1} screenshot(s) attached; last is settled final frame." if en else f"共附 {len(eff_ctx) + 1} 张截图，最后一张为本步稳定后终态帧。")
-                    )
-                    sa_sec = f"\n{sub_acts_block.rstrip()}" if sub_acts_block else ""
-                    anc0 = sub_assertion_anchors[0] if sub_assertion_anchors else 0
-                    base_prompt = (
-                        f"{global_prefix}Stage S{stage_index}\nAction: {action}{sa_sec}\nAssertion{_anchor_tag(anc0)}: {assert_spec}{facts_block}{ledger_block}\n{frames_line}"
-                        if en else
-                        f"{global_prefix}步骤 S{stage_index}\n操作动作：{action}{sa_sec}\n断言要求{_anchor_tag(anc0)}：{assert_spec}{facts_block}{ledger_block}\n{frames_line}"
-                    )
-                    sys_p, exp_kps, req_kps, t1_tok, t2_tok, t1_think = None, 0, False, None, None, (len(eff_ctx) + 1) >= 4
+                sys_p: str | None = (AUDIT_MULTI_ASSERT_SYSTEM_PROMPT_EN if en else AUDIT_MULTI_ASSERT_SYSTEM_PROMPT) if is_multi else None
                 dims = (native_frame.width, native_frame.height) if native_frame is not None else None
                 prompt_text = f"{base_prompt}{_roi.build_roi_prompt_hint(native_frame_path, dims, english=en)}"
                 has_native = native_frame is not None and bool(native_frame_path)
@@ -970,7 +774,7 @@ class SidecarAuditor:
                     )
                     res = AuditResult(
                         run_id=self.run_id, stage_index=stage_index, ok=False,
-                        verdict="inconclusive" if budget_stop else "fail",
+                        verdict="inconclusive",
                         why=why, tier=tier, elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 1),
                         frame_paths=eff_paths, meta=meta_err,
                     )

@@ -397,7 +397,9 @@ export class TurnEventAccumulator {
       const elapsedMs = start ? Math.max(0, Math.round(Date.now() - start)) : 0;
       this.state.activeTools.delete(toolCallId);
       this.state.toolStarts.delete(toolCallId);
-      const ok = !ev.isError;
+      const resRec = asRec(ev.result);
+      const detailsRec = asRec(resRec?.details);
+      const ok = !ev.isError && resRec?.isError !== true;
       const synthesized = (this.deps.synthesizeSurfaces ?? synthesizeSurfacesForToolOutcome)({
         toolName,
         ok,
@@ -408,8 +410,6 @@ export class TurnEventAccumulator {
       for (const surface of synthesized.surfaces) {
         this.deps.emit(wrapAgUiEnvelope(createSurfaceEvent({ surface }), this.activeTurnId));
       }
-      const resRec = asRec(ev.result);
-      const detailsRec = asRec(resRec?.details);
       const runCard = detailsRec?.runCard ?? this.deps.getPendingRunCard?.(toolCallId) ?? null;
       const preview = truncateUtf8(extractTextFromContent(resRec?.content ?? ev.result));
       this.emitAgUi(AGUI_EVENT_TYPES.TOOL_CALL_END, { toolCallId });

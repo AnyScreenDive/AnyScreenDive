@@ -93,12 +93,12 @@ def validate_audit_payload(
         raise ValueError(_sllm.format_pydantic_error(exc)) from None
     norm_v = _norm_verdict_token(model.verdict)
     if norm_v not in ("pass", "fail", "inconclusive"):
-        raise ValueError(f"Field `verdict` must be 'pass', 'fail', 'impossible', or 'inconclusive' (got {model.verdict!r}).")
+        raise ValueError(f"Field `verdict` must be 'pass', 'fail', or 'inconclusive' (legacy alias: 'impossible') (got {model.verdict!r}).")
     verdict: AuditVerdict = norm_v  # type: ignore[assignment]
     # Three-state safety invariant: inconclusive/impossible verdicts are never ok=True.
-    eff_ok = False if verdict == "inconclusive" else model.ok
-    if verdict != "inconclusive" and (verdict == "pass") != eff_ok:
+    if verdict != "inconclusive" and (verdict == "pass") != model.ok:
         raise ValueError(f"Self-consistency error: ok={model.ok} contradicts verdict='{verdict}'.")
+    eff_ok = verdict == "pass"
     if not (why := model.why.strip()):
         raise ValueError("Field `why` must be a non-empty string.")
     if expected_key_points > 0 or require_key_points:
@@ -137,6 +137,14 @@ def validate_audit_payload(
         out["ledger_extracts"] = ledger_ext
     if ap is not None and ap.normalize_payload is not None:
         out = ap.normalize_payload(obj, out)
+    # Post-hook defense-in-depth: ok strictly follows verdict=="pass" and zero failed key points.
+    final_v = _norm_verdict_token(out.get("verdict"))
+    final_kps = out.get("key_points_checked") if isinstance(out.get("key_points_checked"), list) else ()
+    any_kp_fail = any(isinstance(kp, dict) and not kp.get("ok") for kp in final_kps)
+    if final_v != "pass" or any_kp_fail:
+        out["ok"] = False
+        if any_kp_fail and final_v == "pass":
+            out["verdict"] = "fail"
     return out
 
 

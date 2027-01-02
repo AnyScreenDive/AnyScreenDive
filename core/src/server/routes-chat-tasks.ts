@@ -19,8 +19,7 @@ import {
   type StreamVisualCueEvent,
 } from "@anyscreendive/protocol";
 import type { CorePaths } from "../config/paths.ts";
-import { resolveSkydiveModelConfig, type SettingsStore } from "../config/settings.ts";
-import { resolveLlmEndpoint } from "../llm/registry.ts";
+import type { SettingsStore } from "../config/settings.ts";
 import { getSharedGlobalSessionIndex } from "../pi/global-session-index.ts";
 import type { SessionRegistry } from "../pi/session-controller.ts";
 import {
@@ -35,15 +34,12 @@ import {
 import type { PluginRegistry } from "../plugins/registry.ts";
 import type { ToolDispatcher } from "../plugins/tool-dispatcher.ts";
 import { renderChatMarkdown } from "../skydive/markdown-export.ts";
-import { resolveMentionPrompt } from "../skydive/mention-resolver.ts";
 import { refreshPersistedRunCardsFromDisk } from "../skydive/run-card-loader.ts";
-import { runSkydiveCase, type SkydiveChildRegistryHook } from "../skydive/runner.ts";
-import { formatLoopbackHost } from "../shared/utils.ts";
-import { createChatSessionRouting, getDeviceStreamDimensions, resolveDevicePlatform } from "./chat-session-routing.ts";
+import type { SkydiveChildRegistryHook } from "../skydive/runner.ts";
+import { createChatSessionRouting } from "./chat-session-routing.ts";
 import {
   assertSessionTargetCompatible,
   ChatImageInputSchema,
-  extractSkydiveWebFixtures,
   MAX_IMAGES_PER_SEND,
   persistPromptImages,
   resolveStopTargetDevice,
@@ -52,12 +48,8 @@ import {
 import type { CoreExtensionHooks } from "./extension-types.ts";
 import { HttpRouteError, installRouteErrorHandler, jsonValidator, parseDecodedParam } from "./route-helpers.ts";
 import { collectBusyDeviceKeys, toControlTaskUpdated } from "./task-control-events.ts";
-import {
-  applyRunRefToTaskRecord,
-  collectRunRefsFromProjection,
-  deriveRunIdFromReportPath,
-  extractRunRefFromTaskEvent,
-} from "./task-run-metadata.ts";
+import { handleCreateTaskRequest } from "./task-orchestration.ts";
+import { deriveRunIdFromReportPath } from "./task-run-metadata.ts";
 
 export { toControlTaskUpdated };
 
@@ -266,7 +258,8 @@ function parseSessionIdParam(c: Context): string {
 
 export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): void {
   installRouteErrorHandler(app);
-  const { activeDeviceTurns, assertDeviceTurnAvailable, ensureDeviceController, enqueueChatTurn, splitterCacheDir } = createChatSessionRouting(deps);
+  const routing = createChatSessionRouting(deps);
+  const { assertDeviceTurnAvailable, ensureDeviceController, enqueueChatTurn } = routing;
 
   app.get("/api/v1/sessions", async (c) => {
     const rawLimit = c.req.query("limit");
@@ -569,373 +562,9 @@ export function registerChatTaskRoutes(app: Hono, deps: ChatTaskRoutesDeps): voi
     return c.json({ ok: true, task: toTaskSnapshot(rec) });
   });
 
-  app.post("/api/v1/tasks", jsonValidator(TaskRunRequestSchema), async (c) => {
-    deps.onActivity?.();
-    const req = c.req.valid("json");
-    if (!req.deviceId) {
-      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "deviceId is required");
-    }
-    const target = await resolveTargetDevice({
-      pluginId: req.pluginId,
-      deviceId: req.deviceId,
-      pluginRegistry: deps.pluginRegistry,
-      resolveDeviceAlias: deps.extHooks?.resolveDeviceAlias,
-    });
-    const { pluginId, deviceId, plugin } = target;
-    const rawPrompt = req.prompt?.trim() || "";
-    const rawAnswer = req.answer?.trim() || "";
-    const prompt = rawPrompt || rawAnswer;
-    if (!prompt) {
-      throw new HttpRouteError(400, CORE_ERROR_CODES.BAD_REQUEST, "prompt or answer is required");
-    }
-
-    const settings = await deps.settingsStore.load();
-    const usePi = settings.usePiHarness || Boolean(req.sessionId) || Boolean(rawAnswer);
-    const taskId = `task-${randomUUID()}`;
-    const sessionId = req.newSession || !req.sessionId ? `sess-${randomUUID()}` : req.sessionId;
-    const skydiveFixtures = extractSkydiveWebFixtures(req);
-    const abortController = new AbortController();
-    const rec: ManagedTaskRecord = {
-      taskId,
-      pluginId,
-      deviceId,
-      sessionId,
-      prompt: rawPrompt || `[answer] ${rawAnswer}`,
-      interactionMode: "non_interactive",
-      startedAt: toIsoTimestampUtc(Date.now()),
-      abortController,
-      status: "running",
-      outcome: null,
-      hasWriteAction: false,
-      pendingQuestion: null,
-      assistantText: null,
-      error: null,
-      errorCode: null,
-      reportPath: null,
-      videoPath: null,
-      runId: null,
-      runIds: [],
-      isTerminal: false,
-    };
-
-    const publishUpdate = () => {
-      deps.onTaskEvent?.(toControlTaskUpdated(rec, collectBusyDeviceKeys(deps.tasks, deps.sessionRegistry)));
-      deps.onChatEvent?.(
-        { type: "task_updated", task: toTaskSnapshot(rec) },
-        { pluginId: rec.pluginId, deviceId: rec.deviceId, sessionId: rec.sessionId },
-      );
-    };
-
-    const timeoutSec =
-      typeof req.timeoutSec === "number" && Number.isFinite(req.timeoutSec) && req.timeoutSec > 0
-        ? req.timeoutSec
-        : null;
-    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-    let timeoutMessage: string | null = null;
-    let taskDeadlineMs: number | null = null;
-    const clearTaskTimeout = () => {
-      if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer);
-        timeoutTimer = null;
-      }
-    };
-    const armTaskTimeout = () => {
-      if (timeoutSec === null || timeoutTimer !== null) return;
-      taskDeadlineMs = Date.now() + Math.max(1, Math.round(timeoutSec * 1000));
-      const message = `Task timed out after ${timeoutSec}s`;
-      timeoutTimer = setTimeout(() => {
-        timeoutTimer = null;
-        timeoutMessage = message;
-        const timeoutError = new Error(message);
-        timeoutError.name = "TimeoutError";
-        rec.abortController.abort(timeoutError);
-      }, Math.max(1, taskDeadlineMs - Date.now()));
-      timeoutTimer.unref?.();
-    };
-    const timedOutErrorMessage = (): string | null => {
-      const reason = rec.abortController.signal.reason;
-      if (reason instanceof Error && reason.name === "TimeoutError" && reason.message) return reason.message;
-      return timeoutMessage;
-    };
-
-    if (usePi) {
-      const releasePin = deps.sessionRegistry.pin(sessionId);
-      let pinHandedOffToTask = false;
-      const lockPromise = deps.sessionRegistry.withSessionLock(sessionId, async () => {
-        if (req.sessionId && !req.newSession) {
-          await assertSessionTargetCompatible({
-            sessionId,
-            newSession: req.newSession,
-            targetPluginId: pluginId,
-            targetDeviceId: deviceId,
-            targetPlatform: target.platform,
-            piSessionsDir: deps.paths.piSessionsDir,
-            sessionRegistry: deps.sessionRegistry,
-            runningTasks: deps.tasks.running.values(),
-          });
-        }
-        assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
-        const controller = await ensureDeviceController({
-          pluginId,
-          deviceId,
-          sessionId,
-          interactionMode: "non_interactive",
-        });
-        deps.tasks.running.set(taskId, rec);
-        if (rawAnswer && controller.pendingQuestion) {
-          controller.resolveAskUser({
-            requestId: controller.pendingQuestion.requestId,
-            answer: rawAnswer,
-          });
-        }
-        const turnPrompt =
-          rawAnswer && rawPrompt
-            ? `User answered: ${rawAnswer}\n\n${rawPrompt}`
-            : rawPrompt || `User answered: ${rawAnswer}`;
-        let needsInput = false;
-        let turnError: string | null = null;
-        const onEvent = (ev: Record<string, unknown>) => {
-          const agui =
-            ev.type === "agui" && ev.event && typeof ev.event === "object"
-              ? (ev.event as Record<string, unknown>)
-              : null;
-          if (ev.type === "needs_input" && ev.pendingQuestion && typeof ev.pendingQuestion === "object") {
-            needsInput = true;
-            clearTaskTimeout();
-            rec.status = "needs_input";
-            rec.pendingQuestion = ev.pendingQuestion as AskUserRequest;
-            rec.isTerminal = false;
-          } else if (
-            (ev.type === "CUSTOM" && ev.name === "ask_user" && ev.value && typeof ev.value === "object") ||
-            (agui?.type === "CUSTOM" && agui.name === "ask_user" && agui.value && typeof agui.value === "object")
-          ) {
-            const val = ((agui ?? ev).value as { request?: AskUserRequest }) ?? {};
-            if (val.request) {
-              needsInput = true;
-              clearTaskTimeout();
-              rec.status = "needs_input";
-              rec.pendingQuestion = val.request;
-              rec.isTerminal = false;
-            }
-          }
-          if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
-            rec.assistantText = (rec.assistantText ?? "") + ev.delta;
-          } else if (agui?.type === "TEXT_MESSAGE_CONTENT" && typeof agui.delta === "string") {
-            rec.assistantText = (rec.assistantText ?? "") + agui.delta;
-          } else if (ev.type === "turn_end") {
-            if (!rec.assistantText && typeof ev.text === "string" && ev.text) {
-              rec.assistantText = ev.text;
-            }
-            if (typeof ev.error === "string" && ev.error) {
-              turnError = ev.error;
-            }
-          }
-          const runRef = extractRunRefFromTaskEvent(ev);
-          if (runRef) applyRunRefToTaskRecord(rec, runRef);
-        };
-        const onAbort = () => {
-          void controller.abortActiveTurn();
-        };
-        abortController.signal.addEventListener("abort", onAbort, { once: true });
-        controller.on("event", onEvent);
-        publishUpdate();
-
-        const mentionCtx = turnPrompt.includes("@") && deps.extHooks?.resolveMentionContext
-          ? await Promise.resolve(deps.extHooks.resolveMentionContext()).catch(() => null)
-          : null;
-        const resolvedTurnPrompt = mentionCtx?.mentionSources
-          ? await resolveMentionPrompt({
-              prompt: turnPrompt,
-              sources: mentionCtx.mentionSources as unknown as Parameters<typeof resolveMentionPrompt>[0]["sources"],
-              runsRoot: deps.paths.runsDir,
-            }).catch(() => turnPrompt)
-          : turnPrompt;
-        armTaskTimeout();
-        const turnPromise = controller.enqueueTurn({
-          turnId: taskId,
-          prompt: resolvedTurnPrompt,
-          interactionMode: "non_interactive",
-          ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
-          ...(skydiveFixtures ? { skydiveFixtures } : {}),
-        });
-        rec.done = (async () => {
-          try {
-            await turnPromise;
-            rec.hasWriteAction = controller.writeActionLatched;
-            const timeoutError = timedOutErrorMessage();
-            if (timeoutError && !needsInput) {
-              rec.status = "failed";
-              rec.outcome = "fail";
-              rec.error = timeoutError;
-              rec.isTerminal = true;
-            } else if (!needsInput && controller.pendingQuestion) {
-              needsInput = true;
-              rec.status = "needs_input";
-              rec.pendingQuestion = controller.pendingQuestion;
-              rec.isTerminal = false;
-            } else if (!needsInput && turnError) {
-              rec.status = "failed";
-              rec.outcome = "fail";
-              rec.error = turnError;
-              rec.isTerminal = true;
-            } else if (!needsInput) {
-              rec.status = abortController.signal.aborted ? "cancelled" : "completed";
-              rec.outcome = abortController.signal.aborted ? "fail" : "pass";
-              rec.isTerminal = true;
-            }
-          } catch (err) {
-            rec.hasWriteAction = controller.writeActionLatched;
-            const timeoutError = timedOutErrorMessage();
-            rec.status = "failed";
-            rec.outcome = "fail";
-            rec.error = timeoutError ?? (err instanceof Error ? err.message : String(err));
-            rec.isTerminal = true;
-          } finally {
-            clearTaskTimeout();
-            abortController.signal.removeEventListener("abort", onAbort);
-            controller.off("event", onEvent);
-            const proj = await readIndexedUiProjection(deps.paths.piSessionsDir, sessionId).catch(() => null);
-            for (const ref of collectRunRefsFromProjection(proj)) applyRunRefToTaskRecord(rec, ref);
-            deps.tasks.running.delete(taskId);
-            rec.finishedAtMs = Date.now();
-            deps.tasks.completed.set(taskId, rec);
-            pruneTaskStore(deps.tasks);
-            publishUpdate();
-            releasePin();
-          }
-        })();
-        pinHandedOffToTask = true;
-      });
-      try {
-        await lockPromise;
-      } finally {
-        if (!pinHandedOffToTask) releasePin();
-      }
-      return c.json({ ok: true, taskId: rec.taskId, sessionId: rec.sessionId, task: toTaskSnapshot(rec) }, 202);
-    }
-
-    const deviceKey = `${pluginId}:${deviceId}`;
-    await deps.sessionRegistry.withSessionLock(sessionId, async () => {
-      if (req.sessionId && !req.newSession) {
-        await assertSessionTargetCompatible({
-          sessionId,
-          newSession: req.newSession,
-          targetPluginId: pluginId,
-          targetDeviceId: deviceId,
-          targetPlatform: target.platform,
-          piSessionsDir: deps.paths.piSessionsDir,
-          sessionRegistry: deps.sessionRegistry,
-          runningTasks: deps.tasks.running.values(),
-        });
-      }
-      assertDeviceTurnAvailable(pluginId, deviceId, sessionId);
-      deps.tasks.running.set(taskId, rec);
-      activeDeviceTurns.set(deviceKey, sessionId);
-    });
-
-    let skyCfg: ReturnType<typeof resolveSkydiveModelConfig>;
-    let resolvedSky: ReturnType<typeof resolveLlmEndpoint>;
-    let ep: ReturnType<typeof deps.getServerEndpoint>;
-    let ospBaseUrl: string;
-    let platform: Awaited<ReturnType<typeof resolveDevicePlatform>>;
-    try {
-      skyCfg = resolveSkydiveModelConfig(settings);
-      resolvedSky = resolveLlmEndpoint(skyCfg, deps.hostEnv);
-      ep = deps.getServerEndpoint();
-      ospBaseUrl = `${ep.protocol ?? "http"}://${formatLoopbackHost(ep.bindHost)}:${ep.port}`;
-      platform = target.platform !== "unknown" ? target.platform : await resolveDevicePlatform(plugin, deviceId);
-    } catch (err) {
-      deps.tasks.running.delete(taskId);
-      if (activeDeviceTurns.get(deviceKey) === sessionId) activeDeviceTurns.delete(deviceKey);
-      throw err;
-    }
-    publishUpdate();
-    armTaskTimeout();
-    rec.done = (async () => {
-      let releaseTurnLease: (() => Promise<void>) | null = null;
-      try {
-        releaseTurnLease = deps.onTurnLease ? await deps.onTurnLease(pluginId, deviceId) : null;
-        const result = await runSkydiveCase({
-          runId: taskId,
-          prompt,
-          runsDir: deps.paths.runsDir,
-          splitterCacheDir,
-          repoRoot: deps.repoRoot,
-          skydiveDir: deps.skydiveDir,
-          ospBaseUrl,
-          ospToken: ep.token,
-          ...(ep.caCertPath ? { ospCaCertPath: ep.caCertPath } : {}),
-          pluginId,
-          deviceId,
-          platform,
-          ...(req.targetGeneration !== undefined ? { targetGeneration: req.targetGeneration } : {}),
-          ...(req.cookiesFile ? { cookiesFile: req.cookiesFile } : {}),
-          ...(req.headersFile ? { headersFile: req.headersFile } : {}),
-          ...(req.headers ? { headers: req.headers } : {}),
-          ...(req.httpMockFiles?.length ? { httpMockFiles: req.httpMockFiles } : {}),
-          maxWallSec: req.timeoutSec,
-          ...(taskDeadlineMs !== null ? { deadlineMs: taskDeadlineMs } : {}),
-          llm: {
-            provider: resolvedSky.provider,
-            baseUrl: resolvedSky.baseUrl,
-            model: resolvedSky.model,
-            apiKey: resolvedSky.apiKey,
-            dialect: skyCfg.dialect,
-            statefulKvCache: resolvedSky.statefulKvCache,
-            headers: resolvedSky.headers,
-          },
-          baseEnv: deps.hostEnv,
-          minFreeBytes: settings.storage.minFreeBytes,
-          maxRuns: settings.storage.maxRuns,
-          maxBytes: settings.storage.maxBytes,
-          childRegistry: deps.childRegistryHook,
-          resolveLaunch: deps.extHooks?.skydiveExtension?.resolveLaunch,
-          signal: abortController.signal,
-          getStreamDimensions: () => getDeviceStreamDimensions(plugin, deviceId),
-          onVisualCue: (cue) => {
-            deps.onVisualCue?.(pluginId, deviceId, {
-              type: "visual_cue",
-              kind: cue.kind,
-              nx: cue.nx,
-              ny: cue.ny,
-              ...(cue.nx2 !== undefined ? { nx2: cue.nx2 } : {}),
-              ...(cue.ny2 !== undefined ? { ny2: cue.ny2 } : {}),
-              ...(cue.label ? { label: cue.label } : {}),
-            });
-          },
-        });
-        const timeoutError = timedOutErrorMessage();
-        rec.status = timeoutError ? "failed" : result.status;
-        rec.outcome = timeoutError ? "fail" : result.outcome;
-        rec.hasWriteAction = result.hasWriteAction;
-        rec.error = timeoutError ?? result.error;
-        rec.errorCode = result.errorCode ?? null;
-        applyRunRefToTaskRecord(rec, {
-          runId: result.runId,
-          runDirectoryPath: result.runDirectoryPath,
-          hasVideo: result.hasVideo,
-        });
-        rec.isTerminal = true;
-      } catch (err) {
-        const timeoutError = timedOutErrorMessage();
-        rec.status = "failed";
-        rec.outcome = "fail";
-        rec.error = timeoutError ?? (err instanceof Error ? err.message : String(err));
-        rec.isTerminal = true;
-      } finally {
-        clearTaskTimeout();
-        if (activeDeviceTurns.get(deviceKey) === sessionId) activeDeviceTurns.delete(deviceKey);
-        deps.tasks.running.delete(taskId);
-        rec.finishedAtMs = Date.now();
-        deps.tasks.completed.set(taskId, rec);
-        pruneTaskStore(deps.tasks);
-        void releaseTurnLease?.();
-        publishUpdate();
-      }
-    })();
-
-    return c.json({ ok: true, taskId: rec.taskId, sessionId: rec.sessionId, task: toTaskSnapshot(rec) }, 202);
-  });
+  app.post("/api/v1/tasks", jsonValidator(TaskRunRequestSchema), (c) =>
+    handleCreateTaskRequest(c, c.req.valid("json"), deps, routing),
+  );
 
   app.post("/api/v1/tasks/stop", jsonValidator(StopTaskSchema), async (c) => {
     const raw = c.req.valid("json");

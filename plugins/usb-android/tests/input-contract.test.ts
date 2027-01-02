@@ -9,7 +9,7 @@ import {
   serializeClipboardPacket,
   unsupportedKeyError,
 } from "../src/input.ts";
-import { mapSystemKeyToAndroid, mapW3cKeyToAndroid } from "../src/keys.ts";
+import { mapSystemKeyToAndroid, mapSystemKeyWithMetaToAndroid, mapW3cKeyToAndroid } from "../src/keys.ts";
 import { ANDROID_USB_TOOLKIT } from "../src/tools.ts";
 
 test("normalized key aliases map navigation and editing keys to Android keycodes", () => {
@@ -31,7 +31,7 @@ test("normalized key aliases map navigation and editing keys to Android keycodes
     ["Enter", AndroidKeyCode.Enter],
     ["return", AndroidKeyCode.Enter],
     ["Backspace", AndroidKeyCode.Backspace],
-    ["del", AndroidKeyCode.Backspace],
+    ["del", AndroidKeyCode.Delete],
     ["Delete", AndroidKeyCode.Delete],
     ["ForwardDelete", AndroidKeyCode.Delete],
     ["forward_del", AndroidKeyCode.Delete],
@@ -93,9 +93,19 @@ test("editing aliases and ctrl chords emit ctrl metastate or Android edit keycod
 
   assert.equal(mapW3cKeyToAndroid("definitely_not_a_key"), null);
   assert.equal(mapSystemKeyToAndroid("home"), AndroidKeyCode.AndroidHome);
+  assert.equal(mapSystemKeyToAndroid("del"), AndroidKeyCode.Delete);
+  assert.equal(mapSystemKeyToAndroid("backspace"), AndroidKeyCode.Backspace);
   assert.equal(mapSystemKeyToAndroid("app_switch"), 187);
   assert.equal(mapSystemKeyToAndroid("paste"), AndroidKeyCode.AndroidPaste);
+  assert.equal(mapSystemKeyToAndroid("select_all"), null);
   assert.equal(mapSystemKeyToAndroid("unknown_system_key"), null);
+
+  const sysSelectAll = mapSystemKeyWithMetaToAndroid("select_all");
+  assert.ok(sysSelectAll);
+  assert.equal(sysSelectAll.keyCode, AndroidKeyCode.KeyA);
+  assert.ok((sysSelectAll.metaState & AndroidKeyEventMeta.Ctrl) !== 0);
+  assert.deepEqual(mapSystemKeyWithMetaToAndroid("del"), { keyCode: AndroidKeyCode.Delete, metaState: 0 });
+  assert.deepEqual(mapSystemKeyWithMetaToAndroid("backspace"), { keyCode: AndroidKeyCode.Backspace, metaState: 0 });
 });
 
 test("input errors expose structured errorCode and concrete messages", () => {
@@ -132,12 +142,19 @@ test("usb-android toolkit separates writeAction metadata from readOnly and setup
       install: [byName.get("install_app")?.readOnly, byName.get("install_app")?.writeAction],
       openApp: [byName.get("open_app")?.readOnly, byName.get("open_app")?.writeAction],
       openUrl: [byName.get("open_url")?.readOnly, byName.get("open_url")?.writeAction],
+      listApps: [
+        byName.get("list_installed_apps")?.readOnly,
+        byName.get("list_installed_apps")?.idempotent,
+        byName.get("list_installed_apps")?.writeAction,
+        byName.get("list_installed_apps")?.timeoutMs,
+      ],
       info: [byName.get("adb_shell_info")?.readOnly, byName.get("adb_shell_info")?.writeAction],
     },
     {
       install: [false, true],
       openApp: [false, false],
       openUrl: [false, false],
+      listApps: [true, true, false, 10_000],
       info: [true, false],
     },
   );

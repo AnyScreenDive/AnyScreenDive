@@ -868,3 +868,78 @@ def test_web_page_changed_uses_prior_anchor_local_patch_and_light_full_fallback(
     rt_plain = _runtime()
     assert rt_plain._compute_page_changed(prev_jpg, moderate_jpg, [press]) is True
     assert rt_plain._compute_page_changed(prev_jpg, prev_jpg, [press]) is False
+
+
+def test_page_changed_global_diff_wide_band_dom_state_and_readonly_tool() -> None:
+    from types import SimpleNamespace
+
+    from PIL import ImageDraw
+    from skydive_agent.types import ActionResult
+
+    from skydive_ext.engine._runtime_alerts import ExtActionResult, assess_page_change, visual_diff_ratio
+    from skydive_ext.engine.runtime_hooks import ExtSkyDiveRuntime, _is_readonly_app_tool_result
+
+    def _jpeg(img: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=75)
+        return buf.getvalue()
+
+    base = Image.new("RGB", (1280, 800), (245, 245, 245))
+    shifted_band = base.copy()
+    ImageDraw.Draw(shifted_band).rectangle((420, 394, 444, 406), fill=(25, 25, 25))
+    prev_jpg, band_jpg = _jpeg(base), _jpeg(shifted_band)
+    assert visual_diff_ratio(prev_jpg, band_jpg) < 0.004
+    band_res = assess_page_change(prev_jpg, band_jpg, (200, 400), full_threshold=0.004, local_threshold=0.002, radius=48, horizontal_band_half_height=48)
+    assert band_res.changed is True and band_res.local_diff_ratio == 0.0 and band_res.band_diff_ratio >= 0.001
+
+    global_mod = base.copy()
+    ImageDraw.Draw(global_mod).rectangle((900, 620, 1080, 740), fill=(220, 40, 40))
+    mod_jpg = _jpeg(global_mod)
+    assert 0.004 <= visual_diff_ratio(prev_jpg, mod_jpg) < 0.03
+    rt = ExtSkyDiveRuntime.__new__(ExtSkyDiveRuntime)
+    rt.platform = "web"
+    rt._stage_last_action_point = (200, 400)
+    rt.executor = SimpleNamespace(last_action_is_video_feed=False, device=SimpleNamespace(last_input_state_changed=False))
+    click = ActionResult(command=ActionCommand(verb="click", args={"x": 200, "y": 400}, raw="click 200 400"), ok=True)
+    typed = ActionResult(command=ActionCommand(verb="type", args={"text": "hello"}, raw="type hello"), ok=True)
+    assert rt._compute_page_changed(prev_jpg, mod_jpg, [click]) is True
+    assert rt._compute_page_changed(prev_jpg, band_jpg, [typed]) is True
+
+    dom_changed = ExtActionResult(command=typed.command, ok=True, meta={"dom_state_changed": True})
+    assert rt._compute_page_changed(prev_jpg, prev_jpg, [dom_changed]) is True
+
+    ro_res = ExtActionResult(command=ActionCommand(verb="app_tool", args={"name": "custom_read"}, raw="app_tool custom_read"), ok=True, meta={"read_only": True})
+    rw_res = ActionResult(command=ActionCommand(verb="app_tool", args={"name": "custom_write"}, raw="app_tool custom_write"), ok=True)
+    assert _is_readonly_app_tool_result(ro_res) is True
+    assert _is_readonly_app_tool_result(rw_res) is False
+
+
+def test_inconclusive_consistency_and_auditor_parse_failure() -> None:
+    from skydive_agent.types import ScreenFrame
+
+    from skydive_ext.engine._audit_helpers import format_frame_label_items, format_stage_actions_and_facts
+    from skydive_ext.engine.replan_policy import detect_superseded_stage_indices
+    from skydive_ext.engine.sidecar_auditor import SidecarAuditor
+    from skydive_ext.report.schema import AuditResult, StageOutcome
+    from skydive_ext.report.verdict import count_effective_assertions
+
+    aud_err = SidecarAuditor(enabled=False, client=None)  # type: ignore[arg-type]
+    fr = ScreenFrame(jpeg_bytes=_jpeg_bytes(), width=100, height=100, seq=1, ts=1.0, mime_type="image/jpeg")
+    res = aud_err._finalize_audit_result(
+        stage_index=1, parsed=None, raw_fallback="bad json", tier=1, used_model="m",
+        t0=time.perf_counter(), frame_paths=[], settled_frame=fr,
+    )
+    assert res.verdict == "inconclusive" and res.ok is False
+
+    labels = format_frame_label_items([{"action": "stage_start"}, {"action": "stage_settled"}], english=True)
+    assert "BEFORE" in labels[0] and "AFTER" in labels[1]
+    ab, _ = format_stage_actions_and_facts({}, {"executed_actions": "- click 1 2 -> OK", "has_pre_stage_baseline": "true"}, english=True)
+    assert "Executed actions" in ab and "BEFORE" in ab
+
+    s1 = StageOutcome(run_id="r", stage_index=1, goal="g", status="pass", audit=AuditResult(run_id="r", stage_index=1, ok=False, verdict="inconclusive", why="x"))
+    assert 1 in detect_superseded_stage_indices([s1], triggering_stage_index=2, new_plan_steps=[], step_meta_by_index={})
+    tot, p_c, f_c, i_c = count_effective_assertions(
+        [1], {1: {"status": "pass"}},
+        {1: {"verdict": "inconclusive", "ok": False, "key_points_checked": [{"ok": False, "point": "p"}]}}, {},
+    )
+    assert (tot, p_c, f_c, i_c) == (1, 0, 0, 1)

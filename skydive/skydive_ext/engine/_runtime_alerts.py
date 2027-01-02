@@ -120,6 +120,30 @@ def local_patch_diff_ratio(
     return 0.0
 
 
+def horizontal_band_diff_ratio(
+    prev_jpg: bytes | None, curr_jpg: bytes, pt: tuple[int, int] | None, *, half_height: int = 48, channel_threshold: int = 25
+) -> float:
+    """Measure RGB pixel change across a full-width horizontal strip centered on ``pt[1] ± half_height``."""
+    if prev_jpg is None or pt is None or prev_jpg == curr_jpg:
+        return 0.0
+    with contextlib.suppress(Exception):
+        hh, py = max(8, int(half_height)), int(pt[1])
+        with Image.open(io.BytesIO(prev_jpg)) as ia, Image.open(io.BytesIO(curr_jpg)) as ib:
+            ra, rb = ia.convert("RGB"), ib.convert("RGB")
+            wa, ha = ra.size
+            if wa <= 0 or ha <= 0 or rb.size[0] <= 0 or rb.size[1] <= 0:
+                return 0.0
+            if rb.size != (wa, ha):
+                rb = rb.resize((wa, ha), Image.Resampling.BILINEAR)
+            box = (0, max(0, py - hh), wa, min(ha, py + hh))
+            if box[3] <= box[1]:
+                return 0.0
+            raw = ImageChops.difference(ra.crop(box), rb.crop(box)).tobytes()
+        if (total := len(raw) // 3) > 0:
+            return sum(1 for i in range(0, total * 3, 3) if max(raw[i], raw[i + 1], raw[i + 2]) >= channel_threshold) / float(total)
+    return 0.0
+
+
 def visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
     if prev_jpg is None or prev_jpg == curr_jpg:
         return 1.0 if prev_jpg is None else 0.0
@@ -161,7 +185,7 @@ def extract_action_point(
     coordless_text = False
     for result in reversed(step_results):
         verb, args = _action_point_and_verb(result)
-        if verb in ("type", "input_text", "press") and verb in verbs:
+        if verb in ("type", "input_text", "press", "clear_text", "paste") and verb in verbs:
             coordless_text = True
         if verb in verbs and "x" in args and "y" in args:
             with contextlib.suppress(TypeError, ValueError):
@@ -180,6 +204,7 @@ class PageChangeAssessment:
     visual_diff_ratio: float
     local_diff_ratio: float
     local_radius: int
+    band_diff_ratio: float = 0.0
 
 
 def assess_page_change(
@@ -191,16 +216,41 @@ def assess_page_change(
     local_threshold: float,
     radius: int = 48,
     channel_threshold: int = 25,
+    horizontal_band_half_height: int | None = None,
+    band_threshold: float | None = None,
 ) -> PageChangeAssessment:
-    """Combine full-screen diff with local action-patch diff into an objective change signal."""
+    """Combine full-screen diff, local action-patch diff, and optional wide horizontal band diff."""
     full_ratio = visual_diff_ratio(prev_jpg, curr_jpg)
     local_ratio = (
         local_patch_diff_ratio(prev_jpg, curr_jpg, action_point, radius=radius, channel_threshold=channel_threshold)
         if action_point is not None
         else 0.0
     )
-    changed = full_ratio >= full_threshold or (action_point is not None and local_ratio >= local_threshold)
-    return PageChangeAssessment(changed, round(full_ratio, 5), round(local_ratio, 5), radius if action_point is not None else 0)
+    band_ratio = (
+        horizontal_band_diff_ratio(
+            prev_jpg, curr_jpg, action_point, half_height=horizontal_band_half_height, channel_threshold=channel_threshold
+        )
+        if (action_point is not None and horizontal_band_half_height is not None and horizontal_band_half_height > 0)
+        else 0.0
+    )
+    eff_band_thresh = min(local_threshold, 0.001) if band_threshold is None else float(band_threshold)
+    changed = (
+        full_ratio >= full_threshold
+        or (action_point is not None and local_ratio >= local_threshold)
+        or (
+            action_point is not None
+            and horizontal_band_half_height is not None
+            and horizontal_band_half_height > 0
+            and band_ratio >= eff_band_thresh
+        )
+    )
+    return PageChangeAssessment(
+        changed,
+        round(full_ratio, 5),
+        round(local_ratio, 5),
+        radius if action_point is not None else 0,
+        round(band_ratio, 5),
+    )
 
 
 def chrome_bar_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:

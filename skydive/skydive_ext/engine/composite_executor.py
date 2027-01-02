@@ -24,10 +24,7 @@ _INTER_TAP_SPACING_S = 0.180
 _OPEN_URL_DWELL_S = 0.850
 DEFAULT_OPEN_URL_DEDUP_WINDOW_S = 6.0
 DEFAULT_OPEN_URL_DEDUP_SETTLE_S = 0.8
-_READONLY_APP_TOOLS = frozenset({
-    "get_app_context", "inspect_system_alert", "locate_elements", "page_diagnostics",
-    "query_network_log", "read_dom_text", "get_tabs", "list_tabs",
-})
+_BUILTIN_READONLY_ALERT_TOOLS = frozenset({"inspect_system_alert"})
 _BUILTIN_ALERT_TOOLS = frozenset({"inspect_system_alert", "dismiss_system_alert"})
 _GUI_WRITE_VERBS = frozenset({
     "click", "tap", "double_click", "right_click", "long_press",
@@ -207,11 +204,6 @@ class CompositeMobileExecutor:
     async def call_app_tool(
         self, tool_name: str, args: dict[str, Any], frame: ScreenFrame | None = None, *, navigation: bool = False
     ) -> ToolResult:
-        from skydive_ext.extensions import get_active_extension
-
-        ch = get_active_extension().composite_action_hooks
-        extra_ro = {str(x).strip().lower() for x in (ch.extra_readonly_tools if ch else ()) if str(x).strip()}
-        ro_tools = _READONLY_APP_TOOLS | extra_ro
         tkey = (tool_name or "").strip().lower()
         safe_args = mask_secret_args({k: v for k, v in args.items() if not k.startswith("_")})
         # Forward alert tools to RemoteHttpToolkit when the device is not SystemAlertAware (e.g. OspDeviceBackend).
@@ -222,7 +214,7 @@ class CompositeMobileExecutor:
             except TimeoutError:
                 res = (
                     ToolResult(ok=False, summary="tool timeout", error="timeout")
-                    if tkey in ro_tools
+                    if tkey in _BUILTIN_READONLY_ALERT_TOOLS
                     else ToolResult(ok=False, summary="tool timeout (outcome_unknown)", error="outcome_unknown", data={"status": "outcome_unknown", "timeout": True}, fatal=True)
                 )
             except Exception as exc:
@@ -235,7 +227,7 @@ class CompositeMobileExecutor:
             else:
                 specs = tk.list_tools() if hasattr(tk, "list_tools") else ()
                 spec = next((s for s in specs if s.name == tool_name), None)
-                is_ro = bool(spec.read_only) if spec is not None and hasattr(spec, "read_only") else (tkey in ro_tools)
+                is_ro = bool(spec.read_only) if spec is not None and hasattr(spec, "read_only") else False
                 if spec is not None and getattr(spec, "write_action", None) is not None:
                     is_write = bool(spec.write_action)
                 else:
@@ -329,6 +321,24 @@ class CompositeMobileExecutor:
         self.last_settled_frame = self.device.get_latest_frame()
         return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
+    def _is_readonly_tool(self, tool_name: str) -> bool:
+        tkey = (tool_name or "").strip().lower()
+        if tkey in _BUILTIN_READONLY_ALERT_TOOLS and isinstance(self.device, SystemAlertAware):
+            return True
+        tk = self._active_toolkit()
+        if tk is None:
+            return False
+        if callable(ro_fn := getattr(tk, "is_read_only_tool", None)):
+            with contextlib.suppress(Exception):
+                if ro_fn(tool_name) is True:
+                    return True
+        if hasattr(tk, "list_tools"):
+            with contextlib.suppress(Exception):
+                spec = next((s for s in tk.list_tools() if s.name == tool_name), None)
+                if spec is not None and hasattr(spec, "read_only"):
+                    return bool(spec.read_only)
+        return False
+
     async def _execute_app_tool(self, cmd: ActionCommand, frame: ScreenFrame | None, t0: float) -> ActionResult:
         from skydive_ext.extensions import get_active_extension, maybe_await
 
@@ -339,17 +349,23 @@ class CompositeMobileExecutor:
         if self._tool_arg_enricher is not None:
             with contextlib.suppress(Exception):
                 params = self._tool_arg_enricher(tool_name, params)
-        if tool_name.strip().lower() == "open_url":
-            raw_u = str(params.get("url") or "")
+        target_url_tool = _resolve_target_url_tool(self._active_toolkit())
+        is_reload = bool(params.get("reload") is True)
+        url_tool_norm = target_url_tool[0].strip().lower() if target_url_tool is not None else ""
+        url_arg_name = target_url_tool[1] if target_url_tool is not None else "url"
+        init_key = tool_name.strip().lower()
+        is_url_tool = init_key == "open_url" or (bool(url_tool_norm) and init_key == url_tool_norm)
+        if is_url_tool and not is_reload:
+            raw_u = str(params.get(url_arg_name) or params.get("url") or "")
             resolved_u = self._resolve_canonical_url(raw_u)
             if raw_u.strip() and not resolved_u:
                 return ActionResult(command=cmd, ok=False, error="url_not_registered", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
             if resolved_u and self._is_recent_stage_open_url(resolved_u):
                 return await self._dedup_open_url(cmd, t0)
             if resolved_u:
-                params["url"] = resolved_u
-            if (target := _resolve_target_url_tool(self._active_toolkit())) is not None:
-                bound_name, bound_arg = target
+                params[url_arg_name if init_key == url_tool_norm and url_tool_norm else "url"] = resolved_u
+            if init_key == "open_url" and target_url_tool is not None:
+                bound_name, bound_arg = target_url_tool
                 if bound_name != tool_name:
                     tool_name = bound_name
                     if bound_arg != "url" and "url" in params:
@@ -357,19 +373,28 @@ class CompositeMobileExecutor:
                     if self._tool_arg_enricher is not None:
                         with contextlib.suppress(Exception):
                             params = self._tool_arg_enricher(tool_name, params)
-        pre_ref, is_video = self._snapshot_pre_action(frame)
+        is_ro = self._is_readonly_tool(tool_name)
+        pre_ref, is_video = self._snapshot_pre_action(frame) if not is_ro else (frame, False)
         act_mono = time.monotonic()
         tr = await self.call_app_tool(tool_name, params, frame)
         tkey = tool_name.strip().lower()
-        if tr.ok and tkey == "open_url" and (opened := self._resolve_canonical_url(str(params.get("url") or ""))):
+        is_nav_done = (tkey == "open_url" or (bool(url_tool_norm) and tkey == url_tool_norm)) and not is_reload
+        if tr.ok and is_nav_done and (opened := self._resolve_canonical_url(str(params.get(url_arg_name) or params.get("url") or ""))):
             self._stage_opened_urls[opened] = time.monotonic()
         if (self.device.platform == "web" or tkey in _BUILTIN_ALERT_TOOLS) and (tr.summary or tr.data):
             self.last_action_feedback = format_app_tool_observation(tr.summary, tr.data)
         is_unk = (tr.error == "outcome_unknown") or (isinstance(tr.data, dict) and tr.data.get("status") == "outcome_unknown")
         is_fat = bool(tr.fatal or is_unk)
         err = "outcome_unknown" if is_unk else (None if tr.ok else (tr.error or tr.summary or "app_tool_failed"))
-        meta = {"fatal": True, "outcome_unknown": is_unk} if is_fat else None
-        res = await self._finish(cmd, t0, "app_tool", pre_ref, is_video, tr.ok, err, fatal=is_fat, outcome_unknown=is_unk, meta=meta)
+        meta: dict[str, Any] = {}
+        if is_fat:
+            meta.update({"fatal": True, "outcome_unknown": is_unk})
+        if is_ro:
+            meta["read_only"] = True
+        res = await self._finish(
+            cmd, t0, "app_tool", pre_ref, is_video, tr.ok, err, settle=(not is_ro),
+            fatal=is_fat, outcome_unknown=is_unk, meta=meta or None,
+        )
         if ch is not None and ch.after_app_tool is not None:
             await maybe_await(ch.after_app_tool(self, tool_name, res, act_mono))
         return res
@@ -452,12 +477,19 @@ class CompositeMobileExecutor:
                     ok, err = (r1.ok and r2.ok), (None if (r1.ok and r2.ok) else (r2.error or r1.error))
                     ctrl = r1 if not r1.ok else r2
                 else:
+                    btn = str(args.get("button", "left")).lower()
+                    is_right = verb == "right_click" or btn == "right"
                     if verb == "long_press":
                         action_mono, h_ms = None, max(250, min(3000, int(args.get("duration_ms", 650))))
                     else:
-                        btn = str(args.get("button", "left")).lower()
-                        action_mono, h_ms = time.monotonic(), (650 if (verb == "right_click" or btn == "right") else int(args.get("hold_ms", 75 if is_ios_hm else 40)))
-                    ctrl = await self.device.tap(nx, ny, hold_ms=h_ms)
+                        action_mono, h_ms = time.monotonic(), int(args.get("hold_ms", 75 if is_ios_hm else 40))
+                    if is_right:
+                        try:
+                            ctrl = await self.device.tap(nx, ny, hold_ms=h_ms, button="right")
+                        except TypeError:
+                            ctrl = await self.device.tap(nx, ny, hold_ms=h_ms)
+                    else:
+                        ctrl = await self.device.tap(nx, ny, hold_ms=h_ms)
                     self._capture_web_click_feedback()
                     ok, err = ctrl.ok, ctrl.error
                 return await self._finish(cmd, t0, verb, pre_ref, is_video, ok, err, action_mono=action_mono, control=ctrl)
@@ -489,7 +521,9 @@ class CompositeMobileExecutor:
 
             if verb == "clear_text":
                 ctrl = await self.device.clear_text(max(1, min(64, int(args.get("count", 24)))))
-                return await self._finish(cmd, t0, "clear_text", pre_ref, is_video, ctrl.ok, ctrl.error, control=ctrl)
+                self._capture_web_click_feedback()
+                cmeta = {"dom_state_changed": True} if bool(getattr(self.device, "last_input_state_changed", False)) else None
+                return await self._finish(cmd, t0, "clear_text", pre_ref, is_video, ctrl.ok, ctrl.error, control=ctrl, meta=cmeta)
 
             action_mono = time.monotonic()
             res, skip_settle = await self.device.execute(cmd, frame), False
@@ -497,9 +531,11 @@ class CompositeMobileExecutor:
                 if scroll_fb := str(getattr(self.device, "last_scroll_feedback", "") or "").strip():
                     self.last_action_feedback = scroll_fb
                 skip_settle = not bool(getattr(self.device, "last_scroll_moved", True))
-            elif self.device.platform == "web" and verb in ("move", "hover"):
+            elif self.device.platform == "web" and verb in ("move", "hover", "type", "press"):
                 self._capture_web_click_feedback()
             res_meta = dict(getattr(res, "meta", {}) or {})
+            if verb in ("type", "press") and bool(getattr(self.device, "last_input_state_changed", False)):
+                res_meta["dom_state_changed"] = True
             return await self._finish(
                 res.command, t0, verb, pre_ref, is_video, res.ok, res.error, settle=not skip_settle,
                 action_mono=action_mono, fatal=bool(getattr(res, "fatal", False)),

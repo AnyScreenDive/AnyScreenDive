@@ -400,6 +400,8 @@ export interface ScrollSwipeSegment {
 /**
  * Converts OSP v1 scroll deltas into a touch swipe segment.
  * Positive `deltaY` scrolls the page down, so the finger swipes upward (`ny2 < ny1`).
+ * Deltas with `|delta| <= 1.0` are treated as normalized viewport fractions (clamped to `[0.15, 0.85]`);
+ * larger deltas are treated as CSS pixel/wheel deltas.
  */
 export function computeScrollSegment(nx: number, ny: number, deltaX: number, deltaY: number): ScrollSwipeSegment | null {
   const dx = Number.isFinite(deltaX) ? deltaX : 0;
@@ -408,7 +410,8 @@ export function computeScrollSegment(nx: number, ny: number, deltaX: number, del
   const nx1 = clamp(Number.isFinite(nx) ? nx : 0.5, 0.05, 0.95);
   const ny1 = clamp(Number.isFinite(ny) ? ny : 0.5, 0.05, 0.95);
   const vertical = Math.abs(dy) >= Math.abs(dx);
-  const span = clamp(Math.abs(vertical ? dy : dx) / 800, 0.06, 0.35);
+  const absDelta = Math.abs(vertical ? dy : dx);
+  const span = absDelta <= 1 ? clamp(absDelta, 0.15, 0.85) : clamp(absDelta / 800, 0.06, 0.65);
   return vertical
     ? { nx1, ny1, nx2: nx1, ny2: clamp(ny1 + (dy > 0 ? -1 : 1) * span, 0.05, 0.95) }
     : { nx1, ny1, nx2: clamp(nx1 + (dx > 0 ? -1 : 1) * span, 0.05, 0.95), ny2: ny1 };
@@ -417,6 +420,7 @@ export function computeScrollSegment(nx: number, ny: number, deltaX: number, del
 export {
   ANDROID_KEYCODE_APP_SWITCH,
   mapSystemKeyToAndroid,
+  mapSystemKeyWithMetaToAndroid,
   mapW3cKeyToAndroid,
   type MappedAndroidKey,
   type OspKeyModifier,
@@ -438,6 +442,16 @@ export function isPrintableAscii(text: string): boolean {
 export function androidDigitKeycode(ch: string): number | null {
   if (ch.length !== 1 || ch < "0" || ch > "9") return null;
   return AndroidKeyCode.Digit0 + (ch.charCodeAt(0) - 48);
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+export function isPngBuffer(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < PNG_SIGNATURE.length) return false;
+  for (let i = 0; i < PNG_SIGNATURE.length; i++) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) return false;
+  }
+  return true;
 }
 
 /** Reads width and height from an image buffer (PNG/JPEG/WebP) via `image-size` without decoding pixels. */

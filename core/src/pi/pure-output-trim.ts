@@ -372,6 +372,7 @@ export interface BridgedToolReplyContent {
     | { type: "image"; data: string; mimeType: string }
   >;
   readonly details: Record<string, unknown>;
+  readonly isError?: boolean;
 }
 
 /**
@@ -447,6 +448,7 @@ export function formatBridgedToolResultContent(
 
   return {
     content: [{ type: "text", text: finalText }, ...contentBlocks],
+    ...(response.ok ? {} : { isError: true }),
     details: {
       ok: response.ok,
       toolkitId: meta.toolkitId,

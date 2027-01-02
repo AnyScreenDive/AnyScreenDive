@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-CaseEnv = Literal["boe", "ppe", "prod"]
+CaseEnv = str
 CasePlatform = Literal["android", "ios", "harmony", "macos", "web"]
 _HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
 _CASE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
@@ -61,9 +61,9 @@ def _pos_int(raw: object, fallback: int) -> int:
 
 def _build_entry(case_id: str, meta: dict[str, str], steps: str, source_file: str) -> CaseEntry:
     swimlane, env_raw = _clean(meta.get("swimlane") or meta.get("lane")), _clean(meta.get("env")).lower()
-    env: CaseEnv = env_raw if env_raw in ("boe", "ppe", "prod") else ("boe" if swimlane.lower().startswith("boe") else ("ppe" if swimlane.lower().startswith("ppe") else "prod"))  # type: ignore[assignment]
-    domain, tier_raw = _clean(meta.get("domain")) or ("wallet" if env == "prod" else "general"), _clean(meta.get("tier")).lower()
-    tier = "evergreen" if tier_raw in ("evergreen", "core") else ("real-world" if tier_raw in ("real-world", "real_world", "realworld") else ("evergreen" if (env == "prod" and domain in ("wallet", "general")) else "real-world"))
+    env: CaseEnv = env_raw or "default"
+    domain, tier_raw = _clean(meta.get("domain")) or "general", _clean(meta.get("tier")).lower()
+    tier = "evergreen" if tier_raw in ("evergreen", "core") else "real-world"
     raw_p = meta.get("platforms") or meta.get("platform") or "android"
     parts = [str(x).strip().lower() for x in raw_p] if isinstance(raw_p, list) else [s.strip().lower() for s in re.split(r"[,，/\s]+", str(raw_p)) if s.strip()]
     plats = tuple(dict.fromkeys(n for p in parts if (n := _PLAT_MAP.get(p, p)) in ("android", "ios", "harmony", "macos", "web"))) or ("android",)
@@ -145,12 +145,9 @@ def extract_has_write_action_flag(content: str) -> bool:
 
 def parse_case_txt(content: str, *, case_id: str, source_file: str = "") -> CaseEntry:
     title = next((s.lstrip("#").strip() or case_id for ln in content.splitlines() if (s := ln.strip()).startswith("#")), case_id)
-    pm = re.search(r"手机号\s*(1[2-9]\d{9})", content)
-    wm = re.search(r"密码\s*([A-Za-z0-9_!@#$%^&*.-]{4,32})", content)
     return CaseEntry(
         id=case_id, title=title, raw_goal=content.strip() + "\n",
-        domain="general", env="prod",
-        phone=pm.group(1) if pm else "", password=wm.group(1) if wm else "", platforms=("android", "ios"),
+        domain="general", env="default", platforms=("android", "ios"),
         max_wall_sec=120, max_ticks=60, tier="evergreen", family=case_id,
         has_write_action=extract_has_write_action_flag(content), source_file=source_file,
     )

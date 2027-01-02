@@ -245,7 +245,7 @@ def count_effective_assertions(
         if isinstance(kps, list) and kps:
             valid = [kp for kp in kps if isinstance(kp, Mapping)]
             o_all, rcls = all(kp.get("ok") is True for kp in valid), (pi_stage_outcome_class(rev) if rev is not None else None)
-            aimp = _low((aud or {}).get("verdict")) == "impossible"
+            aimp = _low((aud or {}).get("verdict")) in ("impossible", "inconclusive")
             for pos, kp in enumerate(valid, start=1):
                 oki = kp.get("ok") is True
                 if pos in upd:

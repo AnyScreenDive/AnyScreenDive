@@ -10,6 +10,7 @@ export * from "./network-matcher.ts";
 
 export const MAX_NETWORK_LOG_ENTRIES = 2_000;
 export const MAX_CONSOLE_ERRORS = 100;
+export const MAX_DIALOG_ENTRIES = 50;
 export const MAX_INFLIGHT_REQUESTS = 200;
 const CODE_RESOURCE_TYPES = new Set(["Document", "Script", "Stylesheet"]);
 
@@ -36,6 +37,13 @@ export interface FailedRequestEntry {
   readonly resourceType: string;
   readonly errorText: string;
   readonly tsMs: number;
+}
+
+export interface DialogEntry {
+  readonly type: string;
+  readonly message: string;
+  readonly handledAt: number;
+  readonly accepted: boolean;
 }
 
 interface InflightEntry {
@@ -97,6 +105,7 @@ export class WebNetworkState {
   readonly consoleWarnings: ConsoleErrorEntry[] = [];
   readonly uncaughtExceptions: string[] = [];
   readonly failedRequests: FailedRequestEntry[] = [];
+  readonly dialogs: DialogEntry[] = [];
   readonly inflight = new Map<string, InflightEntry>();
   private lastActivityMonoMs = performance.now();
   private mockRules: HttpMockRule[] = [];
@@ -347,6 +356,19 @@ export class WebNetworkState {
     );
   }
 
+  recordDialog(entry: DialogEntry): void {
+    this.pushBounded(
+      this.dialogs,
+      {
+        type: capString(entry.type, 32) || "alert",
+        message: typeof entry.message === "string" ? entry.message.trim().slice(0, 300) : "",
+        handledAt: entry.handledAt,
+        accepted: entry.accepted,
+      },
+      MAX_DIALOG_ENTRIES,
+    );
+  }
+
   clearInflight(): void {
     this.inflight.clear();
     this.pendingMockedResponses.clear();
@@ -358,6 +380,7 @@ export class WebNetworkState {
     this.consoleWarnings.length = 0;
     this.uncaughtExceptions.length = 0;
     this.failedRequests.length = 0;
+    this.dialogs.length = 0;
     this.inflight.clear();
     this.pendingMockedResponses.clear();
   }

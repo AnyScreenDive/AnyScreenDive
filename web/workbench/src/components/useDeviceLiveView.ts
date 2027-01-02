@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import ReconnectingWebSocket from "reconnecting-websocket";
 import { buildStreamWsUrl } from "../lib/routes.ts";
 import type { NavigationMeta } from "../workers/media-worker.ts";
 import type { ViewportVisualCue } from "./LiveViewportCanvas.tsx";
+
+const RwsCtor =
+  (ReconnectingWebSocket as unknown as { default?: typeof ReconnectingWebSocket }).default ??
+  ReconnectingWebSocket;
 
 export type DeviceLiveViewStatus = "ready" | "preparing" | "unavailable" | "unauthorized";
 
@@ -72,6 +77,7 @@ export interface UseDeviceLiveViewOptions {
   readonly onGeneration?: (generation: number, currentUrl?: string, meta?: NavigationMeta) => void;
   readonly onLiveViewResize?: (width: number, height: number) => void;
   readonly onRefreshDevices?: () => void;
+  readonly onConnectionChange?: (connected: boolean, retryCount: number) => void;
 }
 
 export interface UseDeviceLiveViewResult {
@@ -100,6 +106,8 @@ export function useDeviceLiveView(opts: UseDeviceLiveViewOptions): UseDeviceLive
   onResizeRef.current = opts.onLiveViewResize;
   const onRefreshRef = useRef(opts.onRefreshDevices);
   onRefreshRef.current = opts.onRefreshDevices;
+  const onConnChangeRef = useRef(opts.onConnectionChange);
+  onConnChangeRef.current = opts.onConnectionChange;
 
   const retryProbe = useCallback(() => {
     setViewState("preparing");
@@ -169,97 +177,97 @@ export function useDeviceLiveView(opts: UseDeviceLiveViewOptions): UseDeviceLive
     if (!liveViewPath || viewState !== "ready") return;
 
     let closed = false;
-    let retryDelayMs = 1_000;
-    let reconnectTimer: number | null = null;
-    let ws: WebSocket | null = null;
     const cueTimers = new Set<number>();
+    const socket = new RwsCtor(`${buildStreamWsUrl(pluginId, deviceId)}?mode=control`, undefined, {
+      minReconnectionDelay: 1_000,
+      maxReconnectionDelay: 4_000,
+      reconnectionDelayGrowFactor: 2,
+    });
+    socket.binaryType = "arraybuffer";
 
-    const connect = () => {
+    const handleOpen = () => {
       if (closed) return;
-      const socket = new WebSocket(`${buildStreamWsUrl(pluginId, deviceId)}?mode=control`);
-      ws = socket;
-      socket.addEventListener("open", () => {
-        if (closed || ws !== socket) return;
-        retryDelayMs = 1_000;
-        setLiveConnected(true);
-      });
-      socket.addEventListener("close", () => {
-        if (ws === socket) ws = null;
-        if (closed) return;
-        setLiveConnected(false);
-        const delay = retryDelayMs;
-        retryDelayMs = Math.min(4_000, retryDelayMs * 2);
-        reconnectTimer = window.setTimeout(() => {
-          reconnectTimer = null;
-          connect();
-        }, delay);
-      });
-      socket.addEventListener("message", (ev) => {
-        if (closed || typeof ev.data !== "string") return;
-        try {
-          const msg = JSON.parse(ev.data) as Record<string, unknown>;
-          if (msg.type === "generation" && typeof msg.generation === "number") {
-            onGenRef.current?.(
-              msg.generation,
-              typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
-              {
-                ...(typeof msg.navigatingUrl === "string" ? { navigatingUrl: msg.navigatingUrl } : {}),
-                ...(msg.navigationState === "loading" || msg.navigationState === "idle" || msg.navigationState === "failed"
-                  ? { navigationState: msg.navigationState }
-                  : {}),
-                ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
-              },
-            );
-          } else if (
-            msg.type === "live_view_resize" &&
-            typeof msg.width === "number" &&
-            typeof msg.height === "number"
-          ) {
-            onResizeRef.current?.(msg.width, msg.height);
-          } else if (
-            msg.type === "visual_cue" &&
-            (msg.kind === "tap" || msg.kind === "swipe") &&
-            typeof msg.nx === "number" &&
-            typeof msg.ny === "number"
-          ) {
-            cueSeqRef.current += 1;
-            const id = cueSeqRef.current;
-            setCues((prev) => [
-              ...prev.slice(-5),
-              {
-                id,
-                kind: msg.kind as "tap" | "swipe",
-                x: msg.nx as number,
-                y: msg.ny as number,
-                ...(typeof msg.nx2 === "number" ? { x2: msg.nx2 } : {}),
-                ...(typeof msg.ny2 === "number" ? { y2: msg.ny2 } : {}),
-              },
-            ]);
-            const timer = window.setTimeout(() => {
-              cueTimers.delete(timer);
-              setCues((prev) => prev.filter((item) => item.id !== id));
-            }, msg.kind === "swipe" ? 860 : 720);
-            cueTimers.add(timer);
-          }
-        } catch {
-          // Ignore malformed control payloads.
+      setLiveConnected(true);
+      onConnChangeRef.current?.(true, socket.retryCount);
+    };
+    const handleClose = () => {
+      if (closed) return;
+      setLiveConnected(false);
+      onConnChangeRef.current?.(false, socket.retryCount);
+    };
+    const handleError = () => {
+      if (closed) return;
+      setLiveConnected(false);
+      onConnChangeRef.current?.(false, socket.retryCount);
+    };
+    const handleMessage = (ev: MessageEvent) => {
+      if (closed || typeof ev.data !== "string") return;
+      try {
+        const msg = JSON.parse(ev.data) as Record<string, unknown>;
+        if (msg.type === "generation" && typeof msg.generation === "number") {
+          onGenRef.current?.(
+            msg.generation,
+            typeof msg.currentUrl === "string" ? msg.currentUrl : undefined,
+            {
+              ...(typeof msg.navigatingUrl === "string" ? { navigatingUrl: msg.navigatingUrl } : {}),
+              ...(msg.navigationState === "loading" || msg.navigationState === "idle" || msg.navigationState === "failed"
+                ? { navigationState: msg.navigationState }
+                : {}),
+              ...(typeof msg.navigationError === "string" ? { navigationError: msg.navigationError } : {}),
+            },
+          );
+        } else if (
+          msg.type === "live_view_resize" &&
+          typeof msg.width === "number" &&
+          typeof msg.height === "number"
+        ) {
+          onResizeRef.current?.(msg.width, msg.height);
+        } else if (
+          msg.type === "visual_cue" &&
+          (msg.kind === "tap" || msg.kind === "swipe") &&
+          typeof msg.nx === "number" &&
+          typeof msg.ny === "number"
+        ) {
+          cueSeqRef.current += 1;
+          const id = cueSeqRef.current;
+          setCues((prev) => [
+            ...prev.slice(-5),
+            {
+              id,
+              kind: msg.kind as "tap" | "swipe",
+              x: msg.nx as number,
+              y: msg.ny as number,
+              ...(typeof msg.nx2 === "number" ? { x2: msg.nx2 } : {}),
+              ...(typeof msg.ny2 === "number" ? { y2: msg.ny2 } : {}),
+            },
+          ]);
+          const timer = window.setTimeout(() => {
+            cueTimers.delete(timer);
+            setCues((prev) => prev.filter((item) => item.id !== id));
+          }, msg.kind === "swipe" ? 860 : 720);
+          cueTimers.add(timer);
         }
-      });
+      } catch {
+        // Ignore malformed control payloads.
+      }
     };
 
-    connect();
+    socket.addEventListener("open", handleOpen);
+    socket.addEventListener("close", handleClose);
+    socket.addEventListener("error", handleError);
+    socket.addEventListener("message", handleMessage);
     return () => {
       closed = true;
       setLiveConnected(false);
       setCues([]);
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      onConnChangeRef.current?.(false, socket.retryCount);
       for (const timer of cueTimers) window.clearTimeout(timer);
       cueTimers.clear();
-      try { ws?.close(1000, "stage_unmount"); } catch {}
-      ws = null;
+      socket.removeEventListener("open", handleOpen);
+      socket.removeEventListener("close", handleClose);
+      socket.removeEventListener("error", handleError);
+      socket.removeEventListener("message", handleMessage);
+      try { socket.close(1000, "stage_unmount"); } catch {}
     };
   }, [liveViewPath, viewState, pluginId, deviceId]);
 

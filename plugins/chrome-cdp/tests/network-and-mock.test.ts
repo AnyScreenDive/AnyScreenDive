@@ -350,6 +350,7 @@ describe("chrome-cdp startup ordering", async () => {
     const optionHtml = Array.from({ length: 30 }, (_, i) =>
       `<option value="opt-${i}"${i === 7 ? " selected" : ""}>${i === 1 ? `VeryLongOptionName${"Z".repeat(80)}` : `Option ${i}`}</option>`).join("");
     const manyInputs = Array.from({ length: 60 }, (_, i) => `<input name="field_${i}" value="v${i}">`).join("");
+    const rowChecks = Array.from({ length: 20 }, (_, i) => `<input type="checkbox" name="row_ids[]" value="${i}">`).join("");
     const baseUrl = await listen(cleanup, http.createServer((req, res) => {
       hits.push(req.url ?? "");
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -358,6 +359,9 @@ describe("chrome-cdp startup ordering", async () => {
         return;
       }
       res.end(`<!doctype html><html><head><title>Budget Fixture</title></head><body>
+        <button id="save-btn" type="button"><span>Save Order</span></button>
+        <label for="from-date">From</label><input id="from-date" name="from" type="text" value="5/1/2022">
+        ${rowChecks}
         <label for="status">Status</label>
         <select id="status" name="status">${optionHtml}</select>
         <select id="multi" name="multi" multiple>
@@ -434,9 +438,28 @@ describe("chrome-cdp startup ordering", async () => {
 
     const located = await tool("locate_elements", { tag: "select" });
     assert.equal(located.ok, true, located.error ?? located.summary);
-    const elements = (located.data?.elements as Array<{ tag: string; value?: string; selectedText?: string }> | undefined) ?? [];
+    const elements = (located.data?.elements as Array<{ tag: string; value?: string; selectedText?: string; options?: unknown[]; optionsTruncated?: boolean }> | undefined) ?? [];
     const statusEl = elements.find((el) => el.tag === "select" && el.selectedText === "Option 7");
     assert.ok(statusEl, `Expected select with selectedText/value, got ${JSON.stringify(elements)}`);
     assert.equal(statusEl?.value, "opt-7");
+    assert.equal(statusEl?.options?.length, 25);
+    assert.equal(statusEl?.optionsTruncated, true);
+    const saveBtn = await tool("locate_elements", { tag: "button", text: "Save Order" });
+    assert.ok((saveBtn.data?.elements as Array<{ tag: string }> | undefined)?.some((el) => el.tag === "button"));
+    const fromInput = await tool("locate_elements", { tag: "input", text: "From" });
+    const fromEl = (fromInput.data?.elements as Array<{ text: string; value?: string; nx: number; ny: number }> | undefined)?.[0];
+    assert.equal(fromEl?.value, "5/1/2022");
+    assert.equal(fromEl?.text, "From");
+    const densePage = await tool("get_page_text", { offset: 0, maxChars: 4000 });
+    const denseData = densePage.data as { text: string; controls?: Array<{ name?: string }> };
+    assert.ok(denseData.text.length >= 2000, `text starved by controls: ${denseData.text.length}`);
+    assert.ok((denseData.controls?.filter((c) => c.name === "row_ids[]").length ?? 0) <= 3);
+    await plugin.sendInput(device.id, [
+      { type: "pointer", action: "down", x: fromEl!.nx, y: fromEl!.ny, button: "left" },
+      { type: "pointer", action: "up", x: fromEl!.nx, y: fromEl!.ny, button: "left" },
+      { type: "clipboard", text: "-OK", paste: true },
+    ]);
+    const pasted = await tool("get_page_text", { selector: "#from-date" });
+    assert.ok((pasted.data?.controls as ControlFact[] | undefined)?.[0]?.value?.includes("-OK"));
   });
 });

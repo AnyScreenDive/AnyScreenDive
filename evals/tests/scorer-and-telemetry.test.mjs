@@ -943,6 +943,29 @@ test("aggregateSuiteResults builds costSummary, costPerPass, over-budget IDs, an
   assert.ok(Math.abs(agg.costSummary.extrapolation.full100.totalUsd - agg.costSummary.avgPerTaskUsd * 100) < 2e-6);
 });
 
+test("collectTelemetry prefers richer ui.json over empty session snapshot or incomplete raw jsonl on timeout", async (t) => {
+  const dataDir = await makeTempDir(t, "asd-timeout-richer-");
+  const piDir = path.join(dataDir, "pi-sessions");
+  await fsp.mkdir(piDir, { recursive: true });
+  await fsp.writeFile(path.join(piDir, "s-timeout.ui.json"), JSON.stringify({
+    sessionId: "s-timeout",
+    messages: [{ role: "assistant", tokenUsage: { input: 500, output: 100 }, toolCalls: [{ id: "t1", toolName: "osp_chrome_cdp_navigate", status: "done" }, { id: "t2", toolName: "osp_chrome_cdp_click", status: "done" }] }],
+  }));
+  const rawPath = path.join(dataDir, "partial.jsonl");
+  await fsp.writeFile(rawPath, `${JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "osp_chrome_cdp_navigate", arguments: {} }] } })}\n`);
+  await fsp.writeFile(path.join(piDir, "s-timeout.jsonl.ref"), `${rawPath}\n`);
+  const tel = await collectTelemetry({
+    dataDir,
+    sessionId: "s-timeout",
+    sessionJson: { session: { sessionId: "s-timeout", messages: [] } },
+    execResult: { timedOut: true, outcome: "timeout" },
+  });
+  assert.equal(tel.sessionSource, "ui-json-fallback");
+  assert.equal(tel.toolCallCount, 2);
+  assert.equal(tel.piInputTokens, 500);
+  assert.equal(tel.piOutputTokens, 100);
+});
+
 test("collectTelemetry classifies click URL changes as navigation and keeps non-navigation clicks interactive", async (t) => {
   const dataDir = await makeTempDir(t, "asd-click-nav-");
   await writeRun(dataDir, "run-url-fields", {

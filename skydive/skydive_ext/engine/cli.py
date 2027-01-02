@@ -380,6 +380,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
         if isinstance(device, OspDeviceBackend):
             device.web_toolkit = toolkit
+            device.set_app_toolkit(toolkit)
         completed_setup = {t.strip().lower() for t in (getattr(args, "completed_setup_tool", None) or ()) if t.strip()}
         is_mid_flow = bool(args.retry_stage or args.retry_of_run_id or ({"navigate", "open_url"} & completed_setup))
         eff_nav_url = "" if is_mid_flow else target_url

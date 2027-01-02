@@ -913,3 +913,51 @@ test("run_skydive_case surfaces capped local frames for unaudited/cancelled stag
     F2: "/tmp/runs/run-b1-b6/frames/s3_2.jpg",
   });
 });
+
+test("host-tools enforce INVALID_ARGS, toolkit filtering, declared spec metadata, isError, dispatcher routing, and writeActionFrames", async () => {
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const runDir = await mkdtemp(path.join(os.tmpdir(), "asd-wf-"));
+  try {
+    await writeFile(path.join(runDir, "summary.json"), JSON.stringify({
+      has_write_action: true, attempted_write_tools: ["submit"],
+      stages: [{ stage_index: 1, actions: [{ pre_frame_rel: "frames/pre.jpg", post_frame_rel: "frames/post.jpg" }] }],
+    }));
+    const card = createInitialRunCard({ runId: "run-wf", title: "Write", runDirectoryPath: runDir });
+    const ctx = makeCtx({ ok: true, runId: "run-wf", status: "passed", outcome: "pass", failureKind: null, inconclusiveCount: 0, hasWriteAction: true, attemptedWriteTools: ["submit"], stagesPassed: 1, totalStages: 1, wallSec: 1, totalWallSec: 1, exitCode: 0, error: null, runDirectoryPath: runDir, hasVideo: false, card: { ...card, hasWriteAction: true, stages: [{ index: 1, mode: "s1", act: "Submit", execDone: true, stageStatus: "pass", errorText: null }] } });
+    const dispatched: string[] = [];
+    const disp = new ToolDispatcher();
+    const orig = disp.dispatch.bind(disp);
+    disp.dispatch = (opts) => { dispatched.push(`${opts.toolName}:${Boolean(opts.onProgress)}`); return orig(opts); };
+    const tk: ToolkitSpec = { toolkitId: "custom-tk", tools: [{ name: "list_tabs", description: "tabs", params: {}, timeoutMs: 7777, readOnly: false, idempotent: false }] };
+    const androidTools = createHostTools({ ...ctx, platform: "android", pluginId: parsePluginId("usb-android"), toolkits: [], toolDispatcher: disp });
+    const androidEnum = (androidTools.find((t) => t.name === "device_control")!.parameters as { properties: { action: { enum: string[] } } }).properties.action.enum;
+    assert.equal(androidEnum.includes("reconnect"), false);
+    assert.equal(androidEnum.includes("list_tabs"), false);
+
+    const runTool = createHostTools(ctx).find((t) => t.name === "run_skydive_case")!;
+    const bad = await runTool.execute("c-bad", { prompt: "x", viewport: "100x100" });
+    assert.equal(bad.isError, true);
+    assert.equal(bad.details.errorCode, "INVALID_ARGS");
+    assert.ok(Array.isArray(bad.details.issues) && bad.details.issues.length > 0);
+    const wf = await runTool.execute("c-wf", { prompt: "Submit" });
+    assert.equal(wf.details.verificationState, "executed_unverified");
+    assert.deepEqual(wf.details.writeActionFrames, [{ preFrame: path.join(runDir, "frames/pre.jpg"), postFrame: path.join(runDir, "frames/post.jpg") }]);
+
+    const ctrlCtx = { ...ctx, toolkits: [tk], toolDispatcher: disp, port: { listDevices: async () => [], listTools: async () => [tk], callTool: async () => ({ ok: false, summary: "denied", error: "DENIED", fatal: false }) } as unknown as DeviceDriverPort };
+    const ctrl = createHostTools(ctrlCtx).find((t) => t.name === "device_control")!;
+    const ctrlRes = await ctrl.execute("c-ctrl", { action: "list_tabs" });
+    assert.equal(ctrlRes.isError, true);
+    assert.equal(ctrlRes.details.toolkitId, "custom-tk");
+    assert.equal(ctrlRes.details.readOnly, false);
+    assert.equal(ctrlRes.details.idempotent, false);
+    assert.equal(ctrlRes.details.timeoutMs, 7777);
+
+    const bridged = createBridgedOspPluginTools([tk], { deviceId: ctx.deviceId, port: ctrlCtx.port, toolDispatcher: disp })[0]!;
+    await bridged.execute("c-b", {}, undefined, () => {});
+    assert.ok(dispatched.includes("list_tabs:true"));
+  } finally {
+    await rm(runDir, { recursive: true, force: true });
+  }
+});

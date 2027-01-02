@@ -355,7 +355,8 @@ def test_wall_budget_helpers_clamp_to_remaining_deadline() -> None:
     assert _wb.remaining_wall_s(None, now=now) is None
     assert _wb.remaining_wall_s(now + 5.0, now=now) == 5.0
     assert _wb.resolve_call_timeout(45.0, now + 10.0, now=now) == 10.0
-    assert _wb.resolve_call_timeout(45.0, now + 0.8, now=now) == 1.0
+    assert _wb.resolve_call_timeout(45.0, now + 0.8, now=now) == pytest.approx(0.8)
+    assert _wb.resolve_call_timeout(45.0, now + 0.6, now=now) == pytest.approx(0.6)
     assert _wb.resolve_call_timeout(0.2, now + 10.0, now=now) == 0.2
     assert _wb.resolve_call_timeout(45.0, now + 0.4, now=now) is None
     assert _wb.budget_exhausted(now + 0.5, now=now) is True
@@ -523,3 +524,57 @@ def test_initial_splitter_emits_progress_and_summary_metadata() -> None:
     assert summary["attempts"] == 2 and summary["repairs"] == 1
     assert summary["model"] == "m-split" and summary["stages"] == 1
     assert summary["elapsed_ms"] >= 0.0 and summary.get("error")
+
+
+def test_splitter_no_keyword_gate_defaults_thinking_none_and_replan_strips_meta() -> None:
+    from skydive_ext.engine.plan_validation import plan_hint, validate_plan_structure
+    from skydive_ext.engine.session_runner import SessionConfig, SessionCoordinator
+    from skydive_ext.engine.splitter import SplitStep, split_case_intent
+
+    long_goal = "若弹窗出现则点击确认并填写金额 123.45 元，" + "完成后续界面核验。" * 25
+    assert len(long_goal) >= 180
+    assert plan_hint(long_goal) == ""
+    assert validate_plan_structure(SplitPlan(steps=[])) != []
+    assert validate_plan_structure(SplitPlan(steps=[SplitStep(index=1, action="Tap")])) == []
+
+    captured: list[dict[str, Any]] = []
+
+    class _SplitHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            ln = int(self.headers.get("Content-Length") or "0")
+            captured.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+            raw = json.dumps({"choices": [{"message": {"content": json.dumps({"steps": [{"index": 1, "action": "Proceed", "assert_spec": ""}]})}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SplitHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        plan = asyncio.run(split_case_intent(
+            long_goal, base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            api_key="k", model="deepseek-chat", dialect="deepseek", chunk_steps=True, use_cache=False,
+        ))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert len(captured) == 1 and len(plan.steps) == 1
+    assert captured[0].get("reasoning_effort") in (None, "none")
+
+    emitted: list[Any] = []
+    coord = SessionCoordinator.__new__(SessionCoordinator)
+    coord.run_id, coord.model, coord.started_at_ms = "r1", "m1", 1
+    coord.run_has_write_action = False
+    coord.cfg = SessionConfig(case_name="c")
+    coord.device = type("D", (), {"platform": "web", "serial": "s"})()
+    coord.plan = SplitPlan()
+    coord.base_run_meta = {"splitter": {"elapsed_ms": 1234.0}, "env": "t"}
+    coord.active_reporter = type("R", (), {"emit_event": lambda _self, ev: emitted.append(ev)})()
+    coord._emit_plan([SplitStep(index=1, action="init")])
+    coord._emit_plan([SplitStep(index=2, action="retry")], replan_attempt=1)
+    assert "splitter" in emitted[0].meta and "splitter" not in emitted[1].meta and emitted[1].meta["replan_attempt"] == 1

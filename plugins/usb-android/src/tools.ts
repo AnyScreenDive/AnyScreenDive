@@ -8,6 +8,7 @@ import type { AdbClient } from "./adb.ts";
 export const TOOLKIT_ID = "usb-android";
 
 const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
+const INSTALLED_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/;
 const ACTIVITY_RE = /^[A-Za-z0-9_.$]+$/;
 const BLOCKED_URL_SCHEMES = new Set(["intent:", "file:", "content:", "javascript:", "data:", "vbscript:"]);
 
@@ -53,6 +54,45 @@ export const OpenUrlArgsSchema = z.object({
     .refine(isAllowedOpenUrl, "Must be a valid URL or safe deep link (blocked: intent/file/content/javascript/data/vbscript)"),
 });
 
+export const ListInstalledAppsArgsSchema = z.object({
+  includeSystem: z.boolean().default(false),
+  query: z.string().trim().optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+
+export interface ParsedPackageList {
+  readonly packages: string[];
+  readonly total: number;
+  readonly truncated: boolean;
+  readonly includeSystem: boolean;
+}
+
+export function parseInstalledPackages(
+  stdout: string,
+  opts: { includeSystem?: boolean; query?: string; limit?: number } = {},
+): ParsedPackageList {
+  const includeSystem = opts.includeSystem ?? false;
+  const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 50)));
+  const normalizedQuery = opts.query?.trim().toLowerCase() ?? "";
+  const seen = new Set<string>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("package:")) continue;
+    const pkg = line.slice("package:".length).trim();
+    if (!pkg || !INSTALLED_PACKAGE_RE.test(pkg)) continue;
+    if (normalizedQuery && !pkg.toLowerCase().includes(normalizedQuery)) continue;
+    seen.add(pkg);
+  }
+  const sorted = [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const packages = sorted.slice(0, limit);
+  return {
+    packages,
+    total: sorted.length,
+    truncated: sorted.length > packages.length,
+    includeSystem,
+  };
+}
+
 const AdbShellInfoArgsSchema = z.object({});
 
 export function parseResolvedActivity(stdout: string): string | null {
@@ -77,15 +117,21 @@ export interface ParsedFocusInfo {
   readonly component: string;
 }
 
+const FOCUS_ENTRY_RE = /\b(mCurrentFocus|mFocusedApp)=([\s\S]*?)(?=\b(?:mCurrentFocus|mFocusedApp)=|$)/g;
+
 export function parseFocusedWindow(rawFocus: string): ParsedFocusInfo | null {
   const text = rawFocus.trim();
   if (!text) return null;
-  const segments: string[] = [];
-  const currentMatch = /mCurrentFocus=([\s\S]*?)(?=\bmFocusedApp=|$)/.exec(text);
-  const appMatch = /mFocusedApp=([\s\S]*)$/.exec(text);
-  if (currentMatch?.[1]) segments.push(currentMatch[1]);
-  if (appMatch?.[1]) segments.push(appMatch[1]);
-  if (!segments.length) segments.push(text);
+  const currentSegments: string[] = [];
+  const appSegments: string[] = [];
+  for (const match of text.matchAll(FOCUS_ENTRY_RE)) {
+    const value = match[2]?.trim();
+    if (!value) continue;
+    if (match[1] === "mCurrentFocus") currentSegments.push(value);
+    else appSegments.push(value);
+  }
+  const segments =
+    currentSegments.length > 0 || appSegments.length > 0 ? [...currentSegments, ...appSegments] : [text];
   for (const seg of segments) {
     const m = COMPONENT_RE.exec(seg);
     if (m?.[1] && m[2]) {
@@ -108,10 +154,11 @@ function formatZodIssues(issues: readonly { path: readonly (string | number)[]; 
 export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
   toolkitId: TOOLKIT_ID,
   promptInstructions:
-    "Prefer install_app, open_app, open_url, and adb_shell_info for deterministic Android setup and inspection before falling back to UI taps.",
+    "Prefer install_app, open_app, open_url, list_installed_apps, and adb_shell_info for deterministic Android setup and inspection before falling back to UI taps.",
   splitterHints: [
     "When a task specifies a URL or deep link to open, prefer open_url",
     "When a task asks to launch an app by package name, prefer open_app",
+    "When checking installed apps or resolving a package name, use list_installed_apps",
     "When inspecting device model, Android version, screen size, or foreground activity, use adb_shell_info",
   ],
   tools: [
@@ -144,6 +191,16 @@ export const ANDROID_USB_TOOLKIT: ToolkitSpec = {
       writeAction: false,
       isSetupTool: true,
       metaArgBindings: { url: "target_url" },
+    },
+    {
+      name: "list_installed_apps",
+      description:
+        "List installed Android package names (third-party by default, optionally including system apps) with optional substring filter",
+      params: toJsonSchema(ListInstalledAppsArgsSchema),
+      timeoutMs: 10_000,
+      readOnly: true,
+      idempotent: true,
+      writeAction: false,
     },
     {
       name: "adb_shell_info",
@@ -311,6 +368,45 @@ export async function executeAndroidTool(opts: {
       };
     }
 
+    case "list_installed_apps": {
+      const parsed = ListInstalledAppsArgsSchema.safeParse(opts.args ?? {});
+      if (!parsed.success) {
+        return {
+          ok: false,
+          summary: "Invalid list_installed_apps arguments",
+          data: {},
+          error: formatZodIssues(parsed.error.issues),
+          fatal: false,
+        };
+      }
+      const { includeSystem, query, limit } = parsed.data;
+      const cmd = includeSystem ? ["shell", "pm", "list", "packages"] : ["shell", "pm", "list", "packages", "-3"];
+      const res = await opts.adb.execDevice(opts.serial, cmd, {
+        timeoutMs: 9_000,
+        signal: opts.signal,
+      });
+      if (res.exitCode !== 0) {
+        return {
+          ok: false,
+          summary: "Failed to list installed apps",
+          data: {},
+          error: res.stderr.trim() || res.stdout.trim() || `pm list packages exited ${res.exitCode}`,
+          fatal: false,
+        };
+      }
+      const result = parseInstalledPackages(res.stdout, { includeSystem, query, limit });
+      const scopeLabel = includeSystem ? "" : "third-party ";
+      const filterLabel = query ? ` matching "${query}"` : "";
+      const truncLabel = result.truncated ? ` (showing ${result.packages.length})` : "";
+      return {
+        ok: true,
+        summary: `${result.total} ${scopeLabel}app(s)${filterLabel}${truncLabel}`,
+        data: { ...result },
+        error: null,
+        fatal: false,
+      };
+    }
+
     case "adb_shell_info": {
       const infoCmd = [
         "echo MODEL=$(getprop ro.product.model)",
@@ -319,7 +415,7 @@ export async function executeAndroidTool(opts: {
         "echo ABI=$(getprop ro.product.cpu.abi)",
         "echo SIZE=$(wm size | tail -n 1)",
         "echo DENSITY=$(wm density | tail -n 1)",
-        "echo FOCUS=$(dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2)",
+        "echo \"FOCUS=$(dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 24 | tr '\\r\\n' '  ')\"",
       ].join("; ");
       const res = await opts.adb.execDevice(opts.serial, ["shell", infoCmd], {
         timeoutMs: 9_000,
