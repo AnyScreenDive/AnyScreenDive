@@ -646,3 +646,105 @@ def test_osp_device_foreground_send_input_and_tool_loopback() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_osp_capability_role_routing_for_diagnostics_and_web_fixtures(tmp_path: Path) -> None:
+    from skydive_ext.devices import osp_device, osp_diagnostics, osp_stream
+    from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
+    from skydive_ext.tools.protocol import ToolkitSpec, ToolSpec
+
+    for sym in (
+        "OspDeviceBackend", "OspMockTracker", "ScreenCaptureEmptyError", "build_core_ssl_context",
+        "build_device_http_url", "build_device_ws_url", "compute_input_timeout_s",
+    ):
+        assert hasattr(osp_device, sym)
+    assert hasattr(osp_stream, "OspStreamSession") and hasattr(osp_diagnostics, "wait_web_post_action")
+
+    invoked: list[tuple[str, dict[str, Any]]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return None
+
+        def _send(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path.endswith("/tools"):
+                return self._send(200, {"toolkits": [{"toolkitId": "custom", "tools": [
+                    {"name": "dom_probe", "diagnosticRole": "dom_locate", "acceptsScreenSize": True, "readOnly": True, "idempotent": True},
+                    {"name": "health_probe", "diagnosticRole": "page_diagnostics", "readOnly": True, "idempotent": True},
+                    {"name": "fg_probe", "diagnosticRole": "foreground_app", "readOnly": True, "idempotent": True},
+                    {"name": "custom_cookies", "webFixtureRole": "cookies", "readOnly": False, "idempotent": True},
+                    {"name": "custom_storage", "webFixtureRole": "storage", "readOnly": False, "idempotent": True},
+                    {"name": "custom_headers", "webFixtureRole": "headers", "readOnly": False, "idempotent": True},
+                    {"name": "custom_mocks", "webFixtureRole": "http_mock", "readOnly": False, "idempotent": True},
+                ]}]})
+            return self._send(404, {"ok": False})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            name = self.path.rsplit("/", 1)[-1]
+            invoked.append((name, body))
+            if name == "dom_probe":
+                return self._send(200, {"ok": True, "summary": "dom", "data": {"elements": [{"tag": "button", "text": "Go", "nx": 0.5, "ny": 0.25}]}})
+            if name == "health_probe":
+                return self._send(200, {"ok": True, "summary": "ok", "data": {"readyState": "complete", "consoleErrors": ["e1"]}})
+            if name == "fg_probe":
+                return self._send(200, {"ok": True, "summary": "fg", "data": {"packageName": "com.custom.app"}})
+            return self._send(200, {"ok": True, "summary": f"{name}:ok", "data": {}})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    cookies_file = tmp_path / "cookies.json"
+    cookies_file.write_text(json.dumps({"cookies": [{"name": "s", "value": "1"}], "origins": [{"origin": "https://a.test", "localStorage": [{"name": "k", "value": "v"}]}]}), encoding="utf-8")
+    mock_file = tmp_path / "mock.json"
+    mock_file.write_text(json.dumps({"rules": [{"match": {"url": "https://a.test/api"}, "response": {"status": 200}}]}), encoding="utf-8")
+    try:
+        async def _run() -> None:
+            tk = RemoteHttpToolkit(base_url=base, plugin_id="web", device_id="w1")
+            dev = OspDeviceBackend(base_url=base, plugin_id="web", device_id="w1", platform="web", app_toolkit=tk)
+            try:
+                await tk.fetch_manifest()
+                dev.web_toolkit = tk
+                assert await dev._inspect_click_target(0.5, 0.25) is not None
+                assert '<button> "Go"' in dev.last_click_feedback
+                diag = await dev.diagnose_page_health()
+                assert diag is not None and dev.console_errors == ["e1"]
+                fg = await dev.refresh_foreground_app()
+                assert fg is not None and fg["packageName"] == "com.custom.app"
+                applied = await apply_osp_web_fixtures(
+                    tk, device=dev, default_url="https://a.test", cookies_file=cookies_file,
+                    headers=("X-Test: 1",), http_mock_files=(mock_file,),
+                )
+                assert applied.tool_calls == ("custom_cookies", "custom_storage", "custom_headers", "custom_mocks")
+            finally:
+                await tk.close()
+                await dev.stop()
+
+        asyncio.run(_run())
+        assert [n for n, _ in invoked] == [
+            "dom_probe", "health_probe", "fg_probe",
+            "custom_cookies", "custom_storage", "custom_headers", "custom_mocks",
+        ]
+        assert invoked[0][1].get("screenSize") == {"width": 1470, "height": 882}
+
+        tk_sync = RemoteHttpToolkit(
+            base_url=base, plugin_id="web", device_id="w1",
+            toolkits=(ToolkitSpec(toolkit_id="custom", tools=(ToolSpec(name="fg_probe", description="fg", read_only=True, diagnostic_role="foreground_app"),)),),
+        )
+        dev_sync = OspDeviceBackend(base_url=base, plugin_id="web", device_id="w1", app_toolkit=tk_sync)
+        got = dev_sync.get_foreground_app()
+        assert got is not None and got["packageName"] == "com.custom.app"
+        asyncio.run(tk_sync.close())
+        asyncio.run(dev_sync.stop())
+    finally:
+        srv.shutdown()
+        srv.server_close()

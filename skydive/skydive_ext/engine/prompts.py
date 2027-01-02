@@ -17,9 +17,8 @@ _ANDROID_NAV = {
     "pixel": "Android navigation bar warning: the bottom-most OS system navigation bar (◁ ○ □) is NEVER the app tab bar — app bottom tabs sit strictly above it. Use `press back` for system back.",
 }
 _WEB_READINESS = (
-    "Judge screen readiness strictly from the live screenshot: post-action network & visible-image settle runs automatically after every action. "
-    "When the live screenshot already shows rendered content, proceed directly to the next action or `done` — do NOT emit precautionary `wait 600`; "
-    "only emit `wait 600` when the live screenshot visibly shows an active loading spinner, skeleton placeholder, or blank container."
+    "Judge readiness strictly from the live screenshot: post-action network & image settle runs automatically. "
+    "Proceed directly when content is visible without precautionary `wait 600`; only `wait 600` for an active spinner, skeleton, or blank container."
 )
 _DESKTOP_READINESS = (
     "Judge window readiness strictly from the live screenshot: if a transition, loading spinner, or blank window is still rendering — "
@@ -123,9 +122,7 @@ def build_step_goal_prompt(
     url_hint = f" (available placeholders: {', '.join(sorted(urls))})" if (urls and "URL" in joined) else ""
     if len(clean_subs) >= 2:
         preamble = (
-            f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; post-action network & visible-image settle runs automatically — when content is already visible, proceed directly without precautionary `wait 600`, and only emit `wait 600` if an active loading spinner, skeleton placeholder, or blank container is visible):"
-            if platform == "web"
-            else f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; if a sub-step's view is still loading or showing skeleton placeholders, emit `wait 600` until its content renders before advancing to the next sub-step):"
+            f"Execute ALL {len(clean_subs)} sub-steps in strict order (1 GUI action per turn; ensure each sub-step's view has rendered before advancing):"
         )
         checklist = "\n".join(f"{i}. {item}" for i, item in enumerate(clean_subs, start=1))
         out = (

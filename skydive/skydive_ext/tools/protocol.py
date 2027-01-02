@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
@@ -36,6 +36,9 @@ class ToolSpec:
     meta_arg_bindings: dict[str, str] = field(default_factory=dict)
     toolkit_id: str = ""
     write_action: bool | None = None
+    accepts_screen_size: bool | None = None
+    diagnostic_role: str = ""
+    web_fixture_role: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "timeout_ms", clamp_tool_timeout_ms(self.timeout_ms))
@@ -44,6 +47,10 @@ class ToolSpec:
         object.__setattr__(self, "is_setup_tool", bool(self.is_setup_tool))
         if self.write_action is not None:
             object.__setattr__(self, "write_action", bool(self.write_action))
+        if self.accepts_screen_size is not None:
+            object.__setattr__(self, "accepts_screen_size", bool(self.accepts_screen_size))
+        object.__setattr__(self, "diagnostic_role", str(self.diagnostic_role or "").strip().lower())
+        object.__setattr__(self, "web_fixture_role", str(self.web_fixture_role or "").strip().lower())
 
     @property
     def is_write_action(self) -> bool:
@@ -56,6 +63,10 @@ class ToolSpec:
         bindings_raw = raw.get("metaArgBindings") or raw.get("meta_arg_bindings") or {}
         write_raw = raw.get("writeAction", raw.get("write_action"))
         write_action = bool(write_raw) if isinstance(write_raw, bool) else None
+        ss_raw = raw.get("acceptsScreenSize", raw.get("accepts_screen_size"))
+        accepts_screen_size = bool(ss_raw) if isinstance(ss_raw, bool) else None
+        diag_role = str(raw.get("diagnosticRole") or raw.get("diagnostic_role") or "").strip().lower()
+        fixture_role = str(raw.get("webFixtureRole") or raw.get("web_fixture_role") or "").strip().lower()
         return cls(
             name=str(raw.get("name") or "").strip(),
             description=str(raw.get("description") or "").strip(),
@@ -71,7 +82,62 @@ class ToolSpec:
             ),
             toolkit_id=toolkit_id or str(raw.get("toolkitId") or "").strip(),
             write_action=write_action,
+            accepts_screen_size=accepts_screen_size,
+            diagnostic_role=diag_role,
+            web_fixture_role=fixture_role,
         )
+
+
+DIAGNOSTIC_ROLE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "dom_locate": ("locate_elements",),
+    "device_info": ("adb_shell_info",),
+    "foreground_app": ("get_foreground_app",),
+    "page_diagnostics": ("page_diagnostics",),
+}
+WEB_FIXTURE_ROLE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "cookies": ("set_cookies",),
+    "storage": ("seed_storage", "set_storage", "set_local_storage"),
+    "headers": ("set_headers",),
+    "http_mock": ("set_http_mock",),
+}
+_SCREEN_SIZE_FALLBACK_TOOLS = frozenset({"locate_elements"})
+
+
+def resolve_tool_by_role(
+    specs: Sequence[ToolSpec],
+    *,
+    diagnostic_role: str = "",
+    web_fixture_role: str = "",
+) -> ToolSpec | None:
+    """Resolve a declared tool by explicit OSP capability role, falling back to legacy names when undeclared."""
+    if d_role := diagnostic_role.strip().lower():
+        for spec in specs:
+            if spec.diagnostic_role == d_role:
+                return spec
+        for fallback_name in DIAGNOSTIC_ROLE_FALLBACKS.get(d_role, ()):
+            for spec in specs:
+                if spec.name == fallback_name:
+                    return spec
+    if w_role := web_fixture_role.strip().lower():
+        for spec in specs:
+            if spec.web_fixture_role == w_role:
+                return spec
+        for fallback_name in WEB_FIXTURE_ROLE_FALLBACKS.get(w_role, ()):
+            for spec in specs:
+                if spec.name == fallback_name:
+                    return spec
+    return None
+
+
+def tool_accepts_screen_size(spec: ToolSpec | None, fallback_name: str = "") -> bool:
+    """Return True when a tool accepts OSP ``screenSize`` coordinates (explicit metadata wins over legacy fallback)."""
+    if spec is not None:
+        if spec.accepts_screen_size is not None:
+            return bool(spec.accepts_screen_size)
+        if spec.diagnostic_role == "dom_locate":
+            return True
+        return spec.name in _SCREEN_SIZE_FALLBACK_TOOLS
+    return fallback_name.strip() in _SCREEN_SIZE_FALLBACK_TOOLS
 
 
 def validate_tool_args(spec: ToolSpec, args: dict[str, Any]) -> list[str]:
@@ -177,6 +243,9 @@ def tool_spec(
     is_setup_tool: bool = False,
     write_action: bool | None = None,
     meta_arg_bindings: dict[str, str] | None = None,
+    accepts_screen_size: bool | None = None,
+    diagnostic_role: str = "",
+    web_fixture_role: str = "",
 ) -> Callable[[Any], Any]:
     """Attach declarative ``ToolSpec`` metadata to a toolkit handler method."""
     spec = ToolSpec(
@@ -189,6 +258,9 @@ def tool_spec(
         is_setup_tool=is_setup_tool,
         write_action=write_action,
         meta_arg_bindings=dict(meta_arg_bindings or {}),
+        accepts_screen_size=accepts_screen_size,
+        diagnostic_role=diagnostic_role,
+        web_fixture_role=web_fixture_role,
     )
 
     def _decorator(fn: Any) -> Any:

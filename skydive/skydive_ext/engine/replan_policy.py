@@ -14,7 +14,7 @@ def build_deeplink_handoff_action(step_action: str) -> str:
     return (
         'The DeepLink for this step has ALREADY been opened. Wait for the target page to render and emit done "ok" '
         "ONLY when the target page or sheet itself is visibly rendered and ready (do NOT call open_url or app_tool "
-        "open_url again unless the app clearly stayed on the home feed). If the screen clearly renders an "
+        "open_url again unless navigation clearly did not leave the previous screen). If the screen clearly renders an "
         'error/unavailable/blocked page or failure dialog instead of the target page, emit unreachable "<brief visible reason>" '
         f'immediately instead of done "ok". Step context: {step_action}'
     )
@@ -219,7 +219,7 @@ def compute_active_stage_totals(stage_outcomes: Sequence[StageOutcome], pending_
     return (len(active), len(active) + len(pending_steps)) if (active or pending_steps) else (len(stage_outcomes), len(stage_outcomes))
 
 
-_LAUNCHER_PACKAGES = frozenset({
+LAUNCHER_PACKAGES = frozenset({
     "com.miui.home",
     "com.huawei.android.launcher",
     "com.sec.android.app.launcher",
@@ -235,6 +235,18 @@ _LAUNCHER_PACKAGES = frozenset({
     "com.teslacoilsw.launcher",
     "com.apple.springboard",
 })
+SYSTEM_ANDROID_PACKAGES = frozenset({
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.packageinstaller",
+    "com.android.permissioncontroller",
+    "com.google.android.permissioncontroller",
+    "com.google.android.packageinstaller",
+    "com.android.documentsui",
+})
+NON_APP_ANDROID_PACKAGES = LAUNCHER_PACKAGES | SYSTEM_ANDROID_PACKAGES
+_LAUNCHER_PACKAGES = LAUNCHER_PACKAGES
 
 
 def is_launcher_package(package_name: str | None) -> bool:
@@ -242,7 +254,7 @@ def is_launcher_package(package_name: str | None) -> bool:
     low = str(package_name or "").strip().lower()
     if not low:
         return False
-    return low in _LAUNCHER_PACKAGES or ".launcher" in low or low.endswith("launcher")
+    return low in LAUNCHER_PACKAGES or ".launcher" in low or low.endswith("launcher")
 
 
 def should_block_implicit_relaunch(

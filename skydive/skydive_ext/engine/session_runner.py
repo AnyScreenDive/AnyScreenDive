@@ -23,7 +23,7 @@ from skydive_ext.report import schema as _rs
 from skydive_ext.report import verdict as _vd
 from skydive_ext.report.forensics import StageForensicsManager
 from skydive_ext.report.recorder import EventReporter
-from skydive_ext.tools.protocol import AppToolkit
+from skydive_ext.tools.protocol import AppToolkit, ToolSpec, resolve_tool_by_role
 
 from . import _session_ops as _sops
 from . import credentials as _cr
@@ -325,10 +325,35 @@ class SessionCoordinator(SessionStageMixin):
             specs = tk.list_tools() or ()
         except Exception:
             return
-        if not any(getattr(s, "name", "") == "adb_shell_info" for s in specs):
+        tool_name = ""
+        if callable(res_fn := getattr(tk, "resolve_diagnostic_tool", None)):
+            with contextlib.suppress(Exception):
+                tool_name = str(res_fn("device_info") or res_fn("foreground_app") or "").strip()
+        if not tool_name:
+            real_specs = [s for s in specs if isinstance(s, ToolSpec)]
+            resolved = (
+                resolve_tool_by_role(real_specs, diagnostic_role="device_info")
+                or resolve_tool_by_role(real_specs, diagnostic_role="foreground_app")
+            )
+            if resolved is not None:
+                tool_name = resolved.name
+            else:
+                for role in ("device_info", "foreground_app"):
+                    if hit := next(
+                        (s for s in specs if str(getattr(s, "diagnostic_role", "") or "").strip().lower() == role),
+                        None,
+                    ):
+                        tool_name = str(getattr(hit, "name", "")).strip()
+                        break
+                if not tool_name:
+                    for legacy_name in ("adb_shell_info", "get_foreground_app"):
+                        if any(getattr(s, "name", "") == legacy_name for s in specs):
+                            tool_name = legacy_name
+                            break
+        if not tool_name:
             return
         with contextlib.suppress(Exception):
-            res = await asyncio.wait_for(tk.call("adb_shell_info", {}, self.device), timeout=3.0)
+            res = await asyncio.wait_for(tk.call(tool_name, {}, self.device), timeout=3.0)
             if getattr(res, "ok", False):
                 pkg = _sh.extract_resumable_android_package(getattr(res, "data", None))
                 if pkg:

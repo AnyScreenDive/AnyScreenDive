@@ -36,6 +36,8 @@ from skydive_ext.report.verdict import (
     PASS_DISPOSITIONS,
     StageOutcomeClass,
     compute_run_outcome,
+    has_explicit_stage_evidence,
+    is_explicit_stage_pass,
     pi_stage_outcome_class,
     resolve_pi_stage_disposition,
     stage_outcome_class,
@@ -285,6 +287,7 @@ def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_
     rc = str(payload.get("root_cause") or payload.get("rootCause") or existing.get("root_cause") or "").strip() or None
     model = str(payload.get("model") or existing.get("model") or "").strip() or None
     merged = {si: dict(st) for si, st in ex_map.items()}
+    explicit_stage_ids: set[int] = {si for si, st in ex_map.items() if has_explicit_stage_evidence(st)}
     incoming = payload.get("stages") or payload.get("stageUpdates") or payload.get("stage_updates") or []
 
     for raw in incoming:
@@ -294,47 +297,70 @@ def apply_pi_review(run_dir: str | Path, payload: dict[str, Any], *, regenerate_
         o_st: StageOutcomeClass | None = raw.get("original_outcome") or prev.get("original_outcome") or init_st.get(si)
         o_ok = raw["original_passed"] if raw.get("original_passed") is not None else (prev["original_passed"] if prev.get("original_passed") is not None else (o_st == "pass" if o_st is not None else None))
         f_ok, disp, f_out = resolve_pi_stage_disposition(raw_stage=raw, prev_stage=prev, top_verdict=raw_v, orig_state=o_st)
+        rf = raw.get("evidence_frames") if "evidence_frames" in raw else raw.get("evidenceFrames")
+        norm_ef = list(dict.fromkeys(nf for f in rf if (nf := normalize_run_relative_path(f, target_dir)))) if isinstance(rf, list) else list(prev.get("evidence_frames") or [])
+        raw_au = raw.get("assertion_updates") if "assertion_updates" in raw else raw.get("assertionUpdates")
+        norm_au = normalize_assertion_updates(raw_au) if raw_au is not None else list(prev.get("assertion_updates") or [])
+        raw_rsn, raw_obs = str(raw.get("reason") or "").strip(), str(raw.get("observed") or "").strip()
+        raw_ev = {"reason": raw_rsn, "observed": raw_obs, "evidence": raw.get("evidence"), "evidence_frames": norm_ef if isinstance(rf, list) else [], "assertion_updates": norm_au if raw_au is not None else []}
+        was_inc = o_st == "inconclusive" or init_st.get(si) == "inconclusive" or (bool(prev) and pi_stage_outcome_class(prev) == "inconclusive")
+        prev_pass_ev = bool(prev) and pi_stage_outcome_class(prev) == "pass" and has_explicit_stage_evidence(prev)
+        has_inc_pass_ev = has_explicit_stage_evidence(raw_ev) or prev_pass_ev
+        if was_inc and f_out == "pass" and not has_inc_pass_ev:
+            f_ok, disp, f_out = False, "confirm_inconclusive", "inconclusive"
         if raw_v == "confirm_pass":
             if f_out != "pass":
                 raise ValueError(f"verdict='confirm_pass' requires stage S{si} to have final_passed=true; use verdict='confirm_fail' or 'confirm_inconclusive' otherwise.")
             if o_st is not None and o_st != "pass" and ex_st.get(si) != "pass":
                 raise ValueError(f"verdict='confirm_pass' cannot confirm stage S{si} which did not pass initially; use verdict='override_pass' to overturn.")
-        rf = raw.get("evidence_frames") if "evidence_frames" in raw else raw.get("evidenceFrames")
         ir = str((raw.get("initial_reason") if "initial_reason" in raw else raw.get("initialReason")) or prev.get("initial_reason") or "").strip() or None
         if ir is None and o_ok is True and si in needs_rev:
             ir = f"初审通过（待复核：{needs_rev[si]}）" if needs_rev[si] else "初审通过（弱证据待复核）"
-        raw_au = raw.get("assertion_updates") if "assertion_updates" in raw else raw.get("assertionUpdates")
-        norm_au = normalize_assertion_updates(raw_au) if raw_au is not None else list(prev.get("assertion_updates") or [])
         rtv = raw.get("retry_video_path") or prev.get("retry_video_path")
+        prev_rsn = str(prev.get("reason") or "").strip()
+        eff_rsn = raw_rsn or (prev_rsn if (not was_inc or f_out != "pass" or prev_pass_ev) else "") or ("" if (was_inc and raw_v == "override_pass") else sum_txt)
         merged[si] = {
             "stage_index": si, "original_passed": o_ok, "original_outcome": o_st, "final_passed": f_ok, "final_outcome": f_out,
-            "disposition": disp, "reason": str(raw.get("reason") or prev.get("reason") or sum_txt).strip(), "initial_reason": ir,
-            "observed": str(raw.get("observed") or prev.get("observed") or "").strip() or None,
+            "disposition": disp, "reason": eff_rsn, "initial_reason": ir,
+            "observed": str(raw_obs or prev.get("observed") or "").strip() or None,
             "root_cause": str(raw.get("root_cause") or raw.get("rootCause") or prev.get("root_cause") or ("" if f_ok else (rc or ""))).strip() or None,
-            "evidence_frames": list(dict.fromkeys(nf for f in rf if (nf := normalize_run_relative_path(f, target_dir)))) if isinstance(rf, list) else list(prev.get("evidence_frames") or []),
+            "evidence_frames": norm_ef,
             "retry_run_id": raw.get("retry_run_id") or prev.get("retry_run_id"), "retry_video_path": normalize_run_relative_path(rtv, target_dir) if rtv else None,
             **({"assertion_updates": norm_au} if norm_au else {}),
         }
+        if has_explicit_stage_evidence(merged[si]):
+            explicit_stage_ids.add(si)
     if not incoming:
         if raw_v == "confirm_pass":
             for si, rsn in needs_rev.items():
                 merged.setdefault(si, {"stage_index": si, "original_passed": True, "original_outcome": "pass", "final_passed": True, "final_outcome": "pass", "disposition": "confirm_pass", "reason": sum_txt or "Pi 复核关键帧确认已满足断言", "initial_reason": f"初审通过（待复核：{rsn}）" if rsn else "初审通过（弱证据待复核）", "observed": None, "root_cause": None, "evidence_frames": [], "retry_run_id": None, "retry_video_path": None})
-        elif raw_v in ("override_pass", "confirm_inconclusive"):
-            is_i = raw_v == "confirm_inconclusive"
+        elif raw_v == "confirm_inconclusive":
             for si, ic in init_st.items():
                 if ic != "pass":
-                    merged.setdefault(si, {"stage_index": si, "original_passed": False, "original_outcome": ic, "final_passed": not is_i, "final_outcome": "inconclusive" if is_i else "pass", "disposition": raw_v, "reason": sum_txt or ("Pi 复核确认环境/前置不可判定" if is_i else "Pi 复核截图确认已满足断言"), "observed": None, "root_cause": rc if is_i else None, "evidence_frames": [], "retry_run_id": None, "retry_video_path": None})
+                    merged.setdefault(si, {"stage_index": si, "original_passed": False, "original_outcome": ic, "final_passed": False, "final_outcome": "inconclusive", "disposition": raw_v, "reason": sum_txt or "Pi 复核确认环境/前置不可判定", "observed": None, "root_cause": rc, "evidence_frames": [], "retry_run_id": None, "retry_video_path": None})
+        elif raw_v == "override_pass" and not unresolved_scope_blockers(summary, events, segments, init_st, init_st, ex_map):
+            for si, ic in init_st.items():
+                if ic == "fail":
+                    merged.setdefault(si, {"stage_index": si, "original_passed": False, "original_outcome": ic, "final_passed": True, "final_outcome": "pass", "disposition": raw_v, "reason": sum_txt or "Pi 复核截图确认已满足断言", "observed": None, "root_cause": None, "evidence_frames": [], "retry_run_id": None, "retry_video_path": None})
 
     retries = {str(rt["retry_run_id"]): dict(rt) for src in (existing.get("retries") or (), payload.get("retries") or ()) for rt in src if isinstance(rt, dict) and rt.get("retry_run_id")}
     eff_st = {**init_st, **{si: pi_stage_outcome_class(st) for si, st in merged.items() if si in init_st or not init_st}}
     tot_s, p_s, i_s, f_s = (len(eff_st) if eff_st else int(summary.get("total_stages") or 0)), sum(v == "pass" for v in eff_st.values()), sum(v == "inconclusive" for v in eff_st.values()), sum(v == "fail" for v in eff_st.values())
     if raw_v == "confirm_pass" and (f_s > 0 or i_s > 0):
         raise ValueError(f"verdict='confirm_pass' requires all non-skipped stages to pass, but {', '.join(f'S{s}' for s, c in sorted(eff_st.items()) if c != 'pass')} did not pass.")
-    blockers = unresolved_scope_blockers(summary, events, segments, init_st, eff_st, merged)
-    ov_clr = raw_v == "override_pass" and (bool(sum_txt) or any(str(st.get("reason") or "").strip() for st in merged.values())) and f_s == 0 and i_s == 0
-    if raw_v == "confirm_fail" or f_s > 0 or (blockers and not ov_clr and raw_v != "retry_inconclusive"):
+    explicit_map = {si: merged[si] for si in explicit_stage_ids if si in merged}
+    blockers = unresolved_scope_blockers(summary, events, segments, init_st, eff_st, explicit_map)
+    has_explicit_pass = any(is_explicit_stage_pass(st) for st in explicit_map.values())
+    has_passing_retry = any(bool(rt.get("passed")) for rt in retries.values())
+    ov_clr = raw_v == "override_pass" and has_explicit_pass and f_s == 0 and i_s == 0
+    sum_was_inc = (not eff_st) and (
+        str(summary.get("outcome") or "").strip().lower() == "inconclusive"
+        or int(summary.get("inconclusive_count") or 0) > 0
+        or int(summary.get("impossible_stages") or 0) > 0
+    )
+    if raw_v == "confirm_fail" or f_s > 0 or (blockers and not ov_clr and not (raw_v == "retry_passed" and has_passing_retry) and raw_v != "retry_inconclusive"):
         run_out = "fail"
-    elif i_s > 0 or raw_v in INCONCLUSIVE_DISPOSITIONS:
+    elif i_s > 0 or raw_v in INCONCLUSIVE_DISPOSITIONS or (sum_was_inc and not has_explicit_pass and not (raw_v == "retry_passed" and has_passing_retry)):
         run_out = "inconclusive"
     else:
         run_out = "pass" if (raw_v in PASS_DISPOSITIONS or (bool(eff_st) and bool(summary.get("ok")))) else "fail"

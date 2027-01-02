@@ -15,11 +15,10 @@ from skydive_ext.devices import settle as _st
 from skydive_ext.devices.h264_decoder import ensure_jpeg_frame
 
 _LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{10,36}(?!\d)")
-_MONEY_RE = re.compile(r"(?:¥\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*元)")
 
 
 def extract_facts(text: str) -> list[str]:
-    return list(dict.fromkeys([*_LONG_DIGITS_RE.findall(text), *(m.replace(" ", "") for m in _MONEY_RE.findall(text))]))
+    return list(dict.fromkeys(_LONG_DIGITS_RE.findall(text)))
 
 
 def normalize_fact_text(text: Any) -> str:

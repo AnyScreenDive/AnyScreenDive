@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -103,12 +104,75 @@ def compute_run_outcome(
     return "fail" if (explicit_ok is False or (int(total_stages) > 0 and int(passed_stages) == 0 and explicit_ok is None)) else "pass"
 
 
+def _is_superseded(st: Mapping[str, Any]) -> bool:
+    meta = st.get("meta") if isinstance(st.get("meta"), Mapping) else {}
+    return bool(
+        st.get("superseded") is True
+        or st.get("isSuperseded") is True
+        or st.get("superseded_by_replan") is not None
+        or meta.get("superseded_by_replan")
+    )
+
+
+def has_explicit_stage_evidence(stage_rev: Mapping[str, Any] | None) -> bool:
+    """Return True when a per-stage Pi review entry supplies concrete non-empty reason or evidence."""
+    if not isinstance(stage_rev, Mapping):
+        return False
+    if any(str(stage_rev.get(k) or "").strip() for k in ("reason", "observed", "evidence")):
+        return True
+    ef = stage_rev.get("evidence_frames") if "evidence_frames" in stage_rev else stage_rev.get("evidenceFrames")
+    if isinstance(ef, Sequence) and not isinstance(ef, str | bytes) and any(str(f or "").strip() for f in ef):
+        return True
+    au = stage_rev.get("assertion_updates") if "assertion_updates" in stage_rev else stage_rev.get("assertionUpdates")
+    if isinstance(au, Sequence) and not isinstance(au, str | bytes):
+        for item in au:
+            if isinstance(item, Mapping) and any(str(item.get(k) or "").strip() for k in ("reason", "observed", "evidence")):
+                return True
+    return False
+
+
+def is_explicit_stage_pass(stage_rev: Mapping[str, Any] | None) -> bool:
+    """Return True when a per-stage Pi review entry explicitly adjudicates a stage to pass with evidence."""
+    return isinstance(stage_rev, Mapping) and pi_stage_outcome_class(stage_rev) == "pass" and has_explicit_stage_evidence(stage_rev)
+
+
 def count_inconclusive_stages(stages: Sequence[Mapping[str, Any]] | None) -> int:
     return sum(
         isinstance(st, Mapping)
+        and not _is_superseded(st)
         and stage_outcome_class(st.get("status"), st.get("audit") if isinstance(st.get("audit"), Mapping) else None, ok=st.get("ok") if isinstance(st.get("ok"), bool) else None) == "inconclusive"
         for st in (stages or ())
     )
+
+
+def unresolved_inconclusive_count(
+    stages: Sequence[Mapping[str, Any]] | None, pi_review: Mapping[str, Any] | None = None
+) -> int:
+    """Count non-superseded inconclusive stages not explicitly adjudicated to pass with evidence in `pi_review.stages`."""
+    pi_by_idx: dict[int, Mapping[str, Any]] = {}
+    if isinstance(pi_review, Mapping):
+        raw_ps = pi_review.get("stages")
+        if isinstance(raw_ps, Sequence) and not isinstance(raw_ps, str | bytes):
+            for pst in raw_ps:
+                if isinstance(pst, Mapping) and (ri := pst.get("stage_index", pst.get("stageIndex"))) is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        pi_by_idx[int(ri)] = pst
+    unresolved = 0
+    for st in (stages or ()):
+        if not isinstance(st, Mapping) or _is_superseded(st):
+            continue
+        aud = st.get("audit") if isinstance(st.get("audit"), Mapping) else None
+        ok = st.get("ok") if isinstance(st.get("ok"), bool) else None
+        if stage_outcome_class(st.get("status"), aud, ok=ok) != "inconclusive":
+            continue
+        raw_idx = st.get("stage_index", st.get("index"))
+        try:
+            si = int(raw_idx) if raw_idx is not None else None
+        except (TypeError, ValueError):
+            si = None
+        if si is None or not is_explicit_stage_pass(pi_by_idx.get(si)):
+            unresolved += 1
+    return unresolved
 
 
 def resolve_summary_outcome(
@@ -120,15 +184,33 @@ def resolve_summary_outcome(
     has_fatal = bool(str(meta.get("fatal_error") or meta.get("error") or "").strip())
     f_st, p_st = int(summary.get("failed_stages") or 0), int(summary.get("passed_stages") or 0)
     raw_st = stages if stages is not None else summary.get("stages")
-    s_inc = count_inconclusive_stages(raw_st if isinstance(raw_st, Sequence) else None)
+    raw_seq = raw_st if isinstance(raw_st, Sequence) and not isinstance(raw_st, str | bytes) else None
+    s_inc = count_inconclusive_stages(raw_seq)
     sum_inc = max(int(summary.get("inconclusive_count") or 0), int(summary.get("impossible_stages") or 0))
     if isinstance(pi_review, Mapping):
         pv, po, pinc = _low(pi_review.get("verdict")), _low(pi_review.get("outcome")), int(pi_review.get("inconclusive_count") or 0)
+        unres_inc = unresolved_inconclusive_count(raw_seq, pi_review)
+        raw_ps = pi_review.get("stages")
+        has_ev_pass = (
+            isinstance(raw_ps, Sequence)
+            and not isinstance(raw_ps, str | bytes)
+            and any(is_explicit_stage_pass(pst) for pst in raw_ps)
+        )
+        raw_rt = pi_review.get("retries")
+        has_passing_retry = (
+            isinstance(raw_rt, Sequence)
+            and not isinstance(raw_rt, str | bytes)
+            and any(isinstance(rt, Mapping) and rt.get("passed") is True for rt in raw_rt)
+        )
         if pv == "confirm_fail" or po == "fail" or f_st > 0:
-            return "fail", max(pinc, sum_inc)
-        if pv == "confirm_inconclusive" or po == "inconclusive" or pinc > 0:
-            return "inconclusive", max(pinc, sum_inc, 1)
+            return "fail", max(pinc, sum_inc, unres_inc)
+        if pv == "confirm_inconclusive" or po == "inconclusive" or pinc > 0 or unres_inc > 0:
+            return "inconclusive", max(pinc, sum_inc, unres_inc, 1)
         if po == "pass" and bool(pi_review.get("overall_passed")):
+            if has_fatal and pv == "override_pass" and not has_ev_pass and not has_passing_retry:
+                return "fail", max(pinc, sum_inc, unres_inc)
+            if s_inc == 0 and (sum_inc > 0 or _low(summary.get("outcome")) == "inconclusive") and not has_ev_pass and not has_passing_retry:
+                return "inconclusive", max(sum_inc, 1)
             return "pass", 0
     ro = _low(summary.get("outcome"))
     if ro == "fail" or (ro in ("pass", "inconclusive") and (has_fatal or f_st > 0)):

@@ -53,16 +53,15 @@ SPLITTER_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「动作/断言分离�
 规则：
 1. 若某步包含 URL / DeepLink（如 https://... 或 custom://...），存入 meta.urls（URL1、URL2...）并设置 tool_call 指向当前插件声明的 URL 导航工具（参数传占位符如 URL1）；仅当断言需跨阶段比对前序数值/ID/状态时将 `depends_on_prior_stage` 设为 `true`。
 2. 仅使用当前插件声明的 `setup_tools`；未声明时必须为 `[]`。普通 UI 交互保持 `tool_call: null`。
-3. 保留原用例明确给出的滑动方向、边界、视觉停止锚点及具体字面参数值（不要用「上述XX」替代）。若点击/悬停/返回预期弹出弹窗/气泡或回到特定页面，在 action 中保留最小视觉停止锚点；当原用例包含多个顺序子句且末尾子句要求执行状态变更（如提交、确认、保存、删除、开启、关闭）时，最终阶段的 `action` 与 `sub_actions` 必须完整保留该终态动作及其成功态核验，不得退化为仅打开或浏览。
+3. 忠实保留全部顺序动作、具体字面参数值（禁用「上述XX」代指）及最小视觉停止锚点；连续交互中的中间态核对须按序拆为相邻 `sub_actions` 并分别绑定断言，末尾终态动作不得遗漏或退化。
 4. **严禁编造断言**：仅提取原用例明确写出的核对要求写入 assert_spec；纯操作步骤必须为 `""`。触发跳转或异步更新时在 action 中写明等待加载完成并渲染稳定；持续观察窗口及其伴随关闭/返回留在同一阶段内。
 5. **语言一致**：输出字段语言与用户输入一致。严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 元素均为纯字符串，`sub_assertion_anchors` 为 1-based 整数子步索引数组（无则填 `[]`）。"""
 
 SPLITTER_WEB_ADDENDUM = """
 
-【桌面 Web 专项规则】
-1. `setup_tools` 仅可使用当前插件声明的工具；用例开头已由外部注入的视口、Cookie、请求头、Mock、初始 URL 不拆成 UI 步骤。
-2. 悬停提示保留「悬停在…上直到提示气泡出现」；表格滚动保留方向与停止列名；同句「打开→核对→关闭」弹层拆成相邻两条 `sub_actions` 并分别绑定断言。
-3. URL 路径或查询参数核对完整保留在 `assert_spec` / `sub_assertions`。"""
+【Web 专项规则】
+1. 用例开头已由外部注入的前置条件（视口、Cookie、请求头、Mock、初始 URL）不重复拆为 UI 步骤。
+2. 涉及 URL 路径或查询参数的核对完整保留在 `assert_spec` / `sub_assertions`。"""
 
 SPLITTER_GENERIC_APP_ADDENDUM = """
 

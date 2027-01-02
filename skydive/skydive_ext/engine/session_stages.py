@@ -424,15 +424,8 @@ class SessionStageMixin:
             if is_url_nav and not (raw_args.get("reload") or targs.get("reload")):
                 target_url = str(targs.get(url_arg_name) or targs.get("url") or "").strip()
                 dev = getattr(self, "device", None) or getattr(self.executor, "device", None)
-                cur_url = str(getattr(dev, "current_url", "") or "").strip() if dev is not None else ""
-                if not cur_url and dev is not None and callable(get_fr := getattr(dev, "get_latest_frame", None)):
-                    latest_fr = get_fr()
-                    fmeta = getattr(latest_fr, "meta", None) if latest_fr is not None else None
-                    if isinstance(fmeta, Mapping):
-                        cur_url = str(fmeta.get("currentUrl") or fmeta.get("current_url") or "").strip()
-                norm_target = _url_tools.normalize_url_for_compare(target_url)
-                norm_cur = _url_tools.normalize_url_for_compare(cur_url)
-                if norm_target and norm_cur and norm_target == norm_cur:
+                cur_url = _url_tools.read_device_current_url(dev)
+                if _url_tools.is_device_at_url(dev, target_url, current_url=cur_url):
                     msg = f"skipped (already at {mask_secrets(target_url)})"
                     skip_tr = ToolResult(
                         ok=True, summary=msg,

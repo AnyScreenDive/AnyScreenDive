@@ -24,6 +24,7 @@ from skydive_ext.tools.protocol import AppToolkit
 from .composite_executor import CompositeMobileExecutor
 from .credentials import DEFAULT_MAX_STEPS_PER_TASK, DEFAULT_TOOL_TIMEOUT_S, redact_value
 from .profiles import ModelProfile
+from .replan_policy import NON_APP_ANDROID_PACKAGES, is_launcher_package
 from .splitter import SplitPlan, bind_setup_tool_args
 
 DEFAULT_SHUTDOWN_TIMEOUT_S = 5.0
@@ -136,19 +137,7 @@ async def _refresh_osp_web_forensics(device: Any, timeout_s: float = 0.8) -> Non
 
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
-_NON_APP_ANDROID_PACKAGES = frozenset({
-    "android",
-    "com.android.systemui",
-    "com.android.settings",
-    "com.android.packageinstaller",
-    "com.android.permissioncontroller",
-    "com.google.android.permissioncontroller",
-    "com.google.android.packageinstaller",
-    "com.android.documentsui",
-    "com.miui.home",
-    "com.huawei.android.launcher",
-    "com.sec.android.app.launcher",
-})
+_NON_APP_ANDROID_PACKAGES = NON_APP_ANDROID_PACKAGES
 
 
 def extract_resumable_android_package(payload: Any) -> str:
@@ -163,7 +152,7 @@ def extract_resumable_android_package(payload: Any) -> str:
     if not raw or not _ANDROID_PACKAGE_RE.fullmatch(raw):
         return ""
     low = raw.lower()
-    if low in _NON_APP_ANDROID_PACKAGES or ".launcher" in low or low.endswith("launcher"):
+    if low in NON_APP_ANDROID_PACKAGES or is_launcher_package(low):
         return ""
     return raw
 
@@ -247,13 +236,11 @@ def wall_deadline_monotonic(run_started_mono: float | None, max_wall_sec: float)
 
 
 def splitter_budget_cap_s(max_wall_sec: float, remaining_s: float) -> float:
-    """Cap splitter's wall-clock share so it never consumes the full run budget."""
+    """Cap splitter's wall-clock share continuously so it never consumes the full run budget."""
     rem = max(0.5, float(remaining_s))
     if max_wall_sec <= 0:
         return rem
-    wall = float(max_wall_sec)
-    floor_s = 20.0 if wall >= 28.0 else 1.0
-    share_cap = min(SPLITTER_MAX_WALL_CAP_S, max(floor_s, wall * SPLITTER_MAX_WALL_SHARE))
+    share_cap = min(SPLITTER_MAX_WALL_CAP_S, max(1.0, float(max_wall_sec) * SPLITTER_MAX_WALL_SHARE))
     return min(rem, share_cap)
 
 

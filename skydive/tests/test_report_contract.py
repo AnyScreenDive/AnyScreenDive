@@ -149,8 +149,9 @@ def test_audit_and_splitter_llm_calls_record_usage_prompts_and_dedup_frames(tmp_
 
         def do_POST(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
-            sys_msg = str((body.get("messages") or [{}])[0].get("content") or "")
-            if "动作/断言分离器" in sys_msg or "Splitter" in sys_msg:
+            user_content = (body.get("messages") or [{}])[-1].get("content")
+            has_img = isinstance(user_content, list) and any(isinstance(b, dict) and b.get("type") == "image_url" for b in user_content)
+            if not has_img:
                 content = json.dumps({"meta": {}, "setup_tools": [], "steps": [{"index": 1, "action": "Check", "assert_spec": "ok"}]})
             else:
                 state["audit_bodies"].append(body)
@@ -681,6 +682,8 @@ def test_merge_retry_run_syncs_stage_status_audit_and_verification_state(tmp_pat
 
 def test_apply_pi_review_override_pass_syncs_stage_and_card_counts(tmp_path: Path) -> None:
     from skydive_ext.report.pi_review import apply_pi_review
+    from skydive_ext.report.unified_html_report import build_unified_report_data
+    from skydive_ext.report.verdict import resolve_summary_outcome
 
     run_dir = _write_summary(tmp_path / "run_override", RunSummary(
         run_id="r_override", case_name="c", platform="android", ok=False, outcome="fail",
@@ -701,6 +704,42 @@ def test_apply_pi_review_override_pass_syncs_stage_and_card_counts(tmp_path: Pat
     card = build_run_card(run_dir)
     assert card.outcome == "pass" and card.stagesPassed == 1 and card.totalStages == 1
     assert card.stages[0]["stageStatus"] == "pass" and card.stages[0]["auditVerdict"] == "pass" and card.stages[0]["verificationState"] == "audited_pass"
+
+    # Guardrail: stages=[] or evidence-free override_pass NEVER whitewashes inconclusive stages or scope blockers.
+    inc_sum = {
+        "run_id": "r_inc", "case_name": "c", "platform": "web", "ok": False, "outcome": "inconclusive",
+        "passed_stages": 0, "failed_stages": 0, "inconclusive_count": 1, "impossible_stages": 1, "total_stages": 1,
+        "stages": [{"stage_index": 1, "goal": "verify", "status": "inconclusive", "audit": {"verdict": "inconclusive", "ok": False, "why": "obscured"}}],
+    }
+    assert resolve_summary_outcome(inc_sum, pi_review={"verdict": "override_pass", "outcome": "pass", "overall_passed": True, "stages": []}) == ("inconclusive", 1)
+    assert resolve_summary_outcome(inc_sum, pi_review={"verdict": "override_pass", "outcome": "pass", "overall_passed": True, "stages": [{"stage_index": 1, "final_passed": True, "disposition": "override_pass", "reason": ""}]}) == ("inconclusive", 1)
+    assert resolve_summary_outcome(inc_sum, pi_review={"verdict": "override_pass", "outcome": "pass", "overall_passed": True, "stages": [{"stage_index": 1, "final_passed": True, "disposition": "override_pass", "reason": "verified badge=3"}]}) == ("pass", 0)
+
+    inc_dir = _write_summary(tmp_path / "run_inc_no_whitewash", inc_sum)
+    r_empty = apply_pi_review(inc_dir, {"verdict": "override_pass", "summary": "looks good", "stages": []}, regenerate_report=False)
+    assert r_empty["outcome"] == "inconclusive" and r_empty["overall_passed"] is False and r_empty["pi_review"]["stages"] == []
+    r_no_ev = apply_pi_review(inc_dir, {"verdict": "override_pass", "summary": "looks good", "stages": [{"stage_index": 1, "final_passed": True, "disposition": "override_pass"}]}, regenerate_report=False)
+    assert r_no_ev["outcome"] == "inconclusive" and r_no_ev["overall_passed"] is False
+    # Hand-crafted poisoned pi-review.json with stages=[] still cannot whitewash report or run-card.
+    (inc_dir / "pi-review.json").write_text(json.dumps({"verdict": "override_pass", "outcome": "pass", "overall_passed": True, "inconclusive_count": 0, "summary": "forced", "stages": []}), encoding="utf-8")
+    rep_inc = build_unified_report_data(inc_dir)
+    assert rep_inc["meta"]["outcome"] == "inconclusive" and rep_inc["meta"]["ok"] is False and rep_inc["stages"][0]["inconclusive"] is True
+    assert build_run_card(inc_dir).outcome == "inconclusive"
+    # Explicit per-stage adjudication with concrete evidence DOES resolve inconclusive -> pass.
+    r_ok = apply_pi_review(inc_dir, {"verdict": "override_pass", "summary": "confirmed", "stages": [{"stage_index": 1, "final_passed": True, "disposition": "override_pass", "reason": "settled frame shows badge=3"}]}, regenerate_report=False)
+    assert r_ok["outcome"] == "pass" and r_ok["overall_passed"] is True
+    assert build_run_card(inc_dir).outcome == "pass" and build_unified_report_data(inc_dir)["meta"]["outcome"] == "pass"
+
+    # Guardrail: stages=[] + non-empty top-level summary NEVER clears unresolved_scope_blockers.
+    blk_dir = _write_summary(tmp_path / "run_blocker", {
+        "run_id": "r_blk", "case_name": "c", "platform": "web", "ok": False, "outcome": "fail",
+        "passed_stages": 1, "failed_stages": 0, "total_stages": 1, "meta": {"fatal_error": "browser crashed"},
+        "stages": [{"stage_index": 1, "goal": "open", "status": "pass", "audit": {"verdict": "pass", "ok": True}}],
+    })
+    r_blk = apply_pi_review(blk_dir, {"verdict": "override_pass", "summary": "looks ok overall", "stages": []}, regenerate_report=False)
+    assert r_blk["outcome"] == "fail" and r_blk["overall_passed"] is False
+    (blk_dir / "pi-review.json").write_text(json.dumps({"verdict": "override_pass", "outcome": "pass", "overall_passed": True, "summary": "forced", "stages": []}), encoding="utf-8")
+    assert build_unified_report_data(blk_dir)["meta"]["outcome"] == "fail" and build_unified_report_data(blk_dir)["meta"]["ok"] is False
 
 
 def test_run_loader_pi_review_override_ignores_stale_verification_state(tmp_path: Path) -> None:
