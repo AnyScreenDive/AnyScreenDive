@@ -594,10 +594,10 @@ def test_splitter_25s_default_and_bounded_timeout_retry_with_deadline_clipping()
     )
     from skydive_ext.report.schema import StageOutcome
 
-    assert DEFAULT_SPLITTER_TIMEOUT_S == 25.0 and DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES == 1
+    assert DEFAULT_SPLITTER_TIMEOUT_S == 30.0 and DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES == 1
     for fn in (split_case_intent, replan_case_intent, _call_splitter_with_repair):
         sig = inspect.signature(fn)
-        assert sig.parameters["timeout_s"].default == 25.0
+        assert sig.parameters["timeout_s"].default == 30.0
         assert sig.parameters["http_transient_retries"].default == 1
 
     coord_stub = SimpleNamespace(
@@ -613,22 +613,24 @@ def test_splitter_25s_default_and_bounded_timeout_retry_with_deadline_clipping()
         coord_stub, SplitStep(index=1, action="Check"),
         StageOutcome(run_id="r", stage_index=1, goal="Check", status="fail", steps=1), "retry",
     )
-    assert rkw["timeout_s"] == 25.0
+    assert rkw["timeout_s"] == 30.0
 
-    state = {"hits": 0, "hang_hits": {1}, "sleep": 0.45}
+    state: dict[str, Any] = {"hits": 0, "hang_hits": {1}, "sleep": 0.45, "bodies": [], "raw_content": None}
 
     class _TimeoutRetryHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             del format, args
 
         def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            raw_req = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state["bodies"].append(json.loads(raw_req.decode("utf-8")))
             state["hits"] += 1
             if state["hits"] in state["hang_hits"]:
                 time.sleep(state["sleep"])
-            raw = json.dumps({
-                "choices": [{"message": {"content": json.dumps({"steps": [{"index": 1, "action": "Open home", "assert_spec": ""}]})}}]
-            }).encode()
+            content = state["raw_content"] if state["raw_content"] is not None else json.dumps(
+                {"steps": [{"index": 1, "action": "Open home", "assert_spec": ""}]}
+            )
+            raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
             with contextlib.suppress(Exception):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -640,13 +642,43 @@ def test_splitter_25s_default_and_bounded_timeout_retry_with_deadline_clipping()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
     try:
-        # Attempt 1 times out at timeout_s=0.18; outer wall budget allows 1 bounded fast retry -> recovers on hit 2.
-        state.update({"hits": 0, "hang_hits": {1}, "sleep": 0.45})
+        # Attempt 1 times out at timeout_s=0.18 with high reasoning; retry #2 downgrades to low and recovers.
+        state.update({"hits": 0, "hang_hits": {1}, "sleep": 0.45, "bodies": [], "raw_content": None})
         plan = asyncio.run(split_case_intent(
-            "Open home", base_url=base, api_key="k", model="m", use_cache=False,
-            timeout_s=0.18, max_repair_rounds=0,
+            "Open home", base_url=base, api_key="k", model="gemini-2.5-pro", use_cache=False,
+            timeout_s=0.18, max_repair_rounds=0, thinking_level="high",
         ))
         assert len(plan.steps) == 1 and state["hits"] == 2
+        assert state["bodies"][0]["reasoning_effort"] == "high"
+        assert state["bodies"][1]["reasoning_effort"] == "low"
+
+        # Pure payload downgrade covers OpenAI/DeepSeek/Anthropic/Qwen4 thinking extensions.
+        assert _sllm.downgrade_payload_reasoning({"reasoning_effort": "xhigh", "thinking": {"type": "enabled", "budget_tokens": 2048}}) == {
+            "reasoning_effort": "low", "temperature": 0.0,
+        }
+        assert _sllm.downgrade_payload_reasoning({"chat_template_kwargs": {"enable_thinking": True}})["chat_template_kwargs"]["enable_thinking"] is False
+
+        # Round-0 HTTP timeout reports first-round failure (never fake "已自修复 5 次"); real repair failure reports actual rounds.
+        progress_timeout: list[dict[str, Any]] = []
+        state.update({"hits": 0, "hang_hits": {1, 2}, "sleep": 0.45, "bodies": [], "raw_content": None})
+        with pytest.raises(_sllm.StructuredLLMError):
+            asyncio.run(split_case_intent(
+                "Open home", base_url=base, api_key="k", model="m", use_cache=False,
+                timeout_s=0.18, max_repair_rounds=5, on_progress=progress_timeout.append,
+            ))
+        failed_to = [e for e in progress_timeout if e["kind"] == "failed"]
+        assert failed_to and "首轮拆解任务请求失败" in failed_to[-1]["message"] and "已自修复 5 次" not in failed_to[-1]["message"]
+
+        progress_repair: list[dict[str, Any]] = []
+        state.update({"hits": 0, "hang_hits": set(), "sleep": 0.0, "bodies": [], "raw_content": "not json"})
+        with pytest.raises(ValueError):
+            asyncio.run(split_case_intent(
+                "Open home", base_url=base, api_key="k", model="m", use_cache=False,
+                timeout_s=1.0, max_repair_rounds=1, on_progress=progress_repair.append,
+            ))
+        failed_rep = [e for e in progress_repair if e["kind"] == "failed"]
+        assert failed_rep and "已格式自修复 1 次" in failed_rep[-1]["message"]
+        state["raw_content"] = None
 
         # With shared deadline leaving ample room, transient timeout still retries once and recovers.
         state.update({"hits": 0, "hang_hits": {1}, "sleep": 0.45})

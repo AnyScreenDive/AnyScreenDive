@@ -26,7 +26,7 @@ from .plan_validation import validate_plan_structure
 
 DEFAULT_SPLIT_CACHE_DIR = Path(tempfile.gettempdir()) / "anyscreendive-skydive-cache"
 DEFAULT_MAX_REPAIR_ROUNDS = _sllm.DEFAULT_BATCH_MAX_REPAIR_ROUNDS
-DEFAULT_SPLITTER_TIMEOUT_S = 25.0
+DEFAULT_SPLITTER_TIMEOUT_S = 30.0
 DEFAULT_SPLITTER_HTTP_TRANSIENT_RETRIES = 1
 
 _PROD_ENV_TOKENS = frozenset({"prod", "product", "production", "online", "线上", "生产", "线上环境", "生产环境"})
@@ -53,7 +53,7 @@ SPLITTER_SYSTEM_PROMPT = f"""你是跨端 UI 测试用例「动作/断言分离�
 规则：
 1. 若某步包含 URL / DeepLink（如 https://... 或 custom://...），存入 meta.urls（URL1、URL2...）并设置 tool_call 指向当前插件声明的 URL 导航工具（参数传占位符如 URL1）；仅当断言需跨阶段比对前序数值/ID/状态时将 `depends_on_prior_stage` 设为 `true`。
 2. 仅使用当前插件声明的 `setup_tools`；未声明时必须为 `[]`。普通 UI 交互保持 `tool_call: null`。
-3. 保留原用例明确给出的滑动方向、边界、视觉停止锚点及具体字面参数值（不要用「上述XX」替代）。若点击/悬停/返回预期弹出弹窗/气泡或回到特定页面，在 action 中保留最小视觉停止锚点。
+3. 保留原用例明确给出的滑动方向、边界、视觉停止锚点及具体字面参数值（不要用「上述XX」替代）。若点击/悬停/返回预期弹出弹窗/气泡或回到特定页面，在 action 中保留最小视觉停止锚点；当原用例包含多个顺序子句且末尾子句要求执行状态变更（如提交、确认、保存、删除、开启、关闭）时，最终阶段的 `action` 与 `sub_actions` 必须完整保留该终态动作及其成功态核验，不得退化为仅打开或浏览。
 4. **严禁编造断言**：仅提取原用例明确写出的核对要求写入 assert_spec；纯操作步骤必须为 `""`。触发跳转或异步更新时在 action 中写明等待加载完成并渲染稳定；持续观察窗口及其伴随关闭/返回留在同一阶段内。
 5. **语言一致**：输出字段语言与用户输入一致。严格只输出 JSON 对象（禁 Markdown），缺失字符串填 `""`，`sub_actions` 元素均为纯字符串，`sub_assertion_anchors` 为 1-based 整数子步索引数组（无则填 `[]`）。"""
 
@@ -565,7 +565,11 @@ async def _call_splitter_with_repair(
         elif ev.stage == "repair_retry":
             msg, detail = f"校验未通过，准备第 {ev.repair_round}/{ev.max_repair_rounds} 次自修复（{eff or 'low'} 思考）…", _compact_split_error(ev.error)
         else:
-            msg, detail = f"{verb}失败（已自修复 {ev.max_repair_rounds} 次）", _compact_split_error(ev.error)
+            if ev.repair_round == 0:
+                msg = f"首轮{verb}请求失败（第 {ev.attempt} 次尝试，{ev.elapsed_ms / 1000.0:.1f}s）"
+            else:
+                msg = f"{verb}失败（已格式自修复 {ev.repair_round} 次）"
+            detail = _compact_split_error(ev.error)
         await _emit_split_progress(on_progress, {
             "kind": ev.stage, "mode": mode, "attempt": ev.attempt, "total_attempts": ev.total_attempts,
             "repair_round": ev.repair_round, "max_repair_rounds": ev.max_repair_rounds, "reasoning_effort": eff,
