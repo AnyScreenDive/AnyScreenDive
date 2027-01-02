@@ -47,13 +47,19 @@ function delay(ms, signal) {
   });
 }
 
+function buildEvalHeaders(opts) {
+  const token = typeof opts?.evalToken === "string" ? opts.evalToken.trim() : "";
+  return token ? { "X-Eval-Token": token } : undefined;
+}
+
 /** Direct loopback HTTP JSON helper using node:http (never routed through HTTP_PROXY). */
-export function httpJson(urlString, { method = "GET", body, timeoutMs = 8_000, signal } = {}) {
+export function httpJson(urlString, { method = "GET", body, headers: extraHeaders, timeoutMs = 8_000, signal } = {}) {
   return new Promise((resolve, reject) => {
     const url = new URL(urlString);
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), "utf8");
     const headers = {
       accept: "application/json",
+      ...(extraHeaders && typeof extraHeaders === "object" ? extraHeaders : {}),
       ...(payload ? { "content-type": "application/json", "content-length": String(payload.length) } : {}),
     };
     let settled = false;
@@ -220,6 +226,7 @@ export async function resetOmniLife(baseUrl, resetPayload = {}, opts = {}) {
   const res = await httpJson(url, {
     method: "POST",
     body: resetPayload ?? {},
+    headers: buildEvalHeaders(opts),
     timeoutMs: opts.timeoutMs ?? 10_000,
     signal: opts.signal,
   });
@@ -235,6 +242,7 @@ export async function setOmniLifeFault(baseUrl, faultPayload = {}, opts = {}) {
   const res = await httpJson(url, {
     method: "POST",
     body: faultPayload ?? {},
+    headers: buildEvalHeaders(opts),
     timeoutMs: opts.timeoutMs ?? 10_000,
     signal: opts.signal,
   });
@@ -251,6 +259,7 @@ export async function getOmniLifeEvents(baseUrl, opts = {}) {
   const url = `${baseUrl.replace(/\/+$/, "")}/__eval/events`;
   const res = await httpJson(url, {
     method: "GET",
+    headers: buildEvalHeaders(opts),
     timeoutMs: opts.timeoutMs ?? 8_000,
     signal: opts.signal,
   });
@@ -297,6 +306,7 @@ export async function getOmniLifeState(deviceId, baseUrl, opts = {}) {
     try {
       const res = await httpJson(url, {
         method: "GET",
+        headers: buildEvalHeaders(opts),
         timeoutMs: opts.timeoutMs ?? 8_000,
         signal: opts.signal,
       });

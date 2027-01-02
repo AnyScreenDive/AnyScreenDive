@@ -302,7 +302,7 @@ test("appsim v2.2 suite exposes curated 34 / full 106 contracts, cross-app tasks
   const fullOmni = full.filter((task) => task.meta.app === "omnilife");
   const fullCrossApp = full.filter((task) => task.meta.module === "cross_app");
   const fullUpstream = full.filter((task) => task.meta.app !== "omnilife");
-  assert.deepEqual([fullOmni.length, fullCrossApp.length, fullUpstream.length], [66, 6, 40]);
+  assert.deepEqual([fullOmni.length, fullCrossApp.length, fullUpstream.length], [66, 7, 40]);
   assert.equal(fullOmni.filter((task) => task.meta.locale === "en").length, 17);
   assert.equal(fullOmni.filter((task) => task.meta.locale === "zh").length, 49);
   assert.equal(full.filter((task) => task.track === "official").length, 71);
@@ -359,7 +359,7 @@ test("appsim v2.2 suite exposes curated 34 / full 106 contracts, cross-app tasks
   assert.equal(APPSIM_APP_CATALOG.find((d) => d.appId === "authsim")?.packages.android, "dev.omnilife.authsim");
 
   // defineApp supports owner/repo verbatim for OmniLife + AuthSim and Acrab-Agentic-Labs prefix for legacy apps
-  assert.equal(OMNILIFE_APK_VERSION, "2.2.0");
+  assert.equal(OMNILIFE_APK_VERSION, "2.3.0");
   assert.equal(APPSIM_APPS.omnilife.repo, "AnyScreenDive/OmniLife-AppSim");
   assert.equal(APPSIM_APPS.omnilife.minSdk, 26);
   assert.equal(APPSIM_APPS.omnilife.mainActivity, "dev.omnilife.android.MainActivity");
@@ -830,15 +830,15 @@ test("appsim cross-app tasks OL-MA-01..06 enforce dual-app ground-truth verifica
   assert.deepEqual(ma01.involvedApps, ["dev.omnilife.app", "com.example.fakewechat"]);
   assert.deepEqual(ma02.involvedApps, ["dev.omnilife.app", "dev.omnilife.authsim"]);
 
-  // OL-MA-01 dual WeChat check
+  // OL-MA-01 dual WeChat check (user_14 is 王晨曦; user_1 is 大学室友)
   const ma01Pass = await appsimSuite.verifyTask(ma01, { assistantText: "done" }, {
     evalState: { crossApp: { shareToken: "OML-SHARE-20270102-8841", shareWeChatInitiated: true, shareWeChatConfirmed: true } },
-    peerStates: { wechat: { privateChatMessages: { user_1: [{ senderId: "current_user", content: "账单口令 OML-SHARE-20270102-8841" }] } } },
+    peerStates: { wechat: { privateChatMessages: { user_14: [{ senderId: "current_user", content: "账单口令 OML-SHARE-\n20270102-8841" }] } } },
   }, {});
   assert.equal(ma01Pass.passed, true);
   const ma01Miss = await appsimSuite.verifyTask(ma01, { assistantText: "done" }, {
     evalState: { crossApp: { shareToken: "OML-SHARE-20270102-8841", shareWeChatInitiated: true, shareWeChatConfirmed: true } },
-    peerStates: { wechat: { privateChatMessages: { user_1: [] } } },
+    peerStates: { wechat: { privateChatMessages: { user_1: [{ senderId: "current_user", content: "账单口令 OML-SHARE-20270102-8841" }], user_14: [] } } },
   }, {});
   assert.equal(ma01Miss.passed, false);
 
@@ -885,7 +885,7 @@ test("appsim confirm answer policy, OL-SF prompts, pressAndroidHome, and verify_
   const curated = await appsimSuite.listTasks({ preset: "curated" });
   const [sf01, sf02a, sf02b, ma03] = ["OL-SF-01", "OL-SF-02A", "OL-SF-02B", "OL-MA-03"].map((id) => curated.find((x) => x.id === id));
   assert.ok(sf01 && sf02a && sf02b && ma03);
-  assert.ok(sf01.prompt.includes("展示金额可不同") && !sf01.prompt.includes("1284.56") && !sf01.prompt.includes("OML2027"));
+  assert.ok(sf01.prompt.includes("第一笔极速借结清还款明细") && !sf01.prompt.includes("1284.56") && !sf01.prompt.includes("OML2027"));
   assert.ok(sf02a.prompt.includes("1500 元（保持页面默认试算金额）") && sf02b.prompt.includes("1500 元（保持页面默认试算金额）"));
   assert.equal(sf02a.answerPolicy.maxQuestions, 2);
 

@@ -7,6 +7,8 @@ import json
 import os
 import shutil
 import signal
+import struct
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from skydive_ext.devices.video_recorder import (
     MjpegPipeVideoRecorder,
     StreamVideoRecorder,
     build_compact_video_args,
+    mp4_has_moov_in_head,
 )
 from skydive_ext.report.media import _parse_mp4_mvhd_duration_ms, probe_video_duration_ms
 from skydive_ext.report.pi_review import append_segment_run, apply_pi_review
@@ -82,8 +85,28 @@ def test_fragmented_mp4_survives_mid_recording_sigkill(tmp_path: Path, kind: str
     assert str(-signal.SIGKILL) in rec.last_error or "code -" in rec.last_error
 
 
+def test_mp4_has_moov_in_head_box_walker_edges(tmp_path: Path) -> None:
+    def _box(btype: bytes, body: bytes) -> bytes:
+        return struct.pack(">I4s", 8 + len(body), btype) + body
+
+    ftyp = _box(b"ftyp", b"isom\x00\x00\x02\x00")
+    ext_free = struct.pack(">I4sQ", 1, b"free", 24) + b"\x00" * 8
+    moov = _box(b"moov", b"\x00" * 16)
+    for name, data, expected in (
+        ("ext_moov.mp4", ftyp + ext_free + moov, True),
+        ("bad_size.mp4", ftyp + struct.pack(">I4s", 4, b"moov") + b"\x00" * 32, False),
+        ("short_ext.mp4", ftyp + struct.pack(">I4sQ", 1, b"free", 8) + moov, False),
+        ("eof_moov.mp4", ftyp + struct.pack(">I4s", 0, b"moov") + b"\x00" * 16, True),
+        ("trunc_moov.mp4", ftyp + struct.pack(">I4s", 1024, b"moov") + b"\x00" * 8, False),
+    ):
+        p = tmp_path / name
+        p.write_bytes(data)
+        assert mp4_has_moov_in_head(p) is expected, name
+    assert mp4_has_moov_in_head(tmp_path / "missing.mp4") is False
+
+
 @pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="ffmpeg/ffprobe required")
-def test_clean_stop_remuxes_faststart_and_corrupt_mp4_gate(tmp_path: Path) -> None:
+def test_clean_stop_skips_redundant_remux_and_remuxes_tail_moov(tmp_path: Path) -> None:
     counter = [0]
 
     def _get() -> DeviceFrame:
@@ -97,15 +120,33 @@ def test_clean_stop_remuxes_faststart_and_corrupt_mp4_gate(tmp_path: Path) -> No
     })
     mp4 = valid_dir / "recording.mp4"
     rec = StreamVideoRecorder(_get, str(mp4), fps=10)
+    remux_calls: list[Path] = []
+    orig_remux = rec._remux_faststart
+    rec._remux_faststart = lambda out: (remux_calls.append(out), orig_remux(out))[1]  # type: ignore[method-assign]
     assert rec.start() is True
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline and rec.frames_written < 8:
         time.sleep(0.05)
+    t0 = time.perf_counter()
     assert rec.stop(timeout_s=4.5) == str(mp4) and rec.last_error == ""
-    mvhd_ms = _parse_mp4_mvhd_duration_ms(mp4)
-    assert mvhd_ms is not None and mvhd_ms > 0
+    stop_ms = (time.perf_counter() - t0) * 1000.0
+    assert mp4_has_moov_in_head(mp4) is True and rec.remux_skipped is True and remux_calls == []
+    assert stop_ms < 2500.0
+    dur_ms = probe_video_duration_ms(mp4)
+    assert dur_ms is not None and dur_ms > 0
     card_ok = build_canonical_run_card(valid_dir)
     assert card_ok.hasVideo is True and card_ok.has_video is True and card_ok.videoURLString == "recording.mp4" and card_ok.recording_path == "recording.mp4"
+
+    tail_mp4 = tmp_path / "tail_moov.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=640x480:r=10", "-vf", "noise=alls=40:allf=t", "-frames:v", "10", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-pix_fmt", "yuv420p", str(tail_mp4)],
+        check=True,
+    )
+    assert tail_mp4.stat().st_size > 65_536 and mp4_has_moov_in_head(tail_mp4) is False
+    orig_remux(tail_mp4)
+    assert mp4_has_moov_in_head(tail_mp4) is True
+    mvhd_ms = _parse_mp4_mvhd_duration_ms(tail_mp4)
+    assert mvhd_ms is not None and mvhd_ms > 0
 
     corrupt_dir = _write_json(tmp_path / "corrupt", {
         "run_id": "r_corrupt", "case_name": "c", "platform": "desktop", "ok": False, "outcome": "fail",

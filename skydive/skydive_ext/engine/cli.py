@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -163,6 +163,44 @@ def _positive_int_seconds(value: str) -> int:
     if not math.isfinite(seconds) or seconds < 0:
         raise argparse.ArgumentTypeError(f"invalid positive seconds value: {value!r}")
     return max(1, int(seconds))
+
+
+async def _cancel_tasks(*tasks: asyncio.Task[Any]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _await_startup_and_split(
+    ready_coro: Coroutine[Any, Any, tuple[str, int | None]],
+    split_coro: Coroutine[Any, Any, SplitPlan],
+    *,
+    device_start_task: asyncio.Task[Any],
+) -> tuple[tuple[str, int | None], SplitPlan | None]:
+    ready_task = asyncio.create_task(ready_coro, name="skydive-device-ready")
+    split_task = asyncio.create_task(split_coro, name="skydive-splitter")
+    try:
+        done, pending = await asyncio.wait({ready_task, split_task}, return_when=asyncio.FIRST_COMPLETED)
+        if ready_task in done:
+            if (ready_exc := ready_task.exception()) is not None:
+                await _cancel_tasks(split_task, device_start_task)
+                raise ready_exc
+            ready_res = ready_task.result()
+            if ready_res[1] is not None:
+                await _cancel_tasks(split_task, device_start_task)
+                return ready_res, None
+            return ready_res, (await split_task if pending else split_task.result())
+        if (split_exc := split_task.exception()) is not None:
+            await _cancel_tasks(ready_task, device_start_task)
+            raise split_exc
+        plan = split_task.result()
+        ready_res = await ready_task
+        return ready_res, (None if ready_res[1] is not None else plan)
+    except BaseException:
+        await _cancel_tasks(ready_task, split_task, device_start_task)
+        raise
 
 
 async def _cmd_run(args: argparse.Namespace) -> int:
@@ -374,6 +412,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
     eff_http_mocks = [*extra_http_mocks, *(str(m).strip() for m in (getattr(args, "http_mock", None) or ()) if str(m).strip())]
     has_web_fixtures = bool(eff_cookies_file or eff_headers_file or eff_headers or eff_http_mocks or args.viewport)
     pre_navigated_url = ""
+    device_start_task: asyncio.Task[Any] | None = None
 
     try:
         if stop_event.is_set() or interrupted_flag.is_set():
@@ -388,7 +427,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 return 1
             return 0
 
-        await device.start()
+        device_start_task = asyncio.create_task(device.start(), name="skydive-device-start")
         if isinstance(toolkit, RemoteHttpToolkit):
             try:
                 await toolkit.fetch_manifest()
@@ -400,59 +439,75 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 print(f"Warning: failed to fetch tool manifest (HTTP {code}): {exc}", file=sys.stderr)
             except Exception as exc:
                 print(f"Warning: failed to fetch tool manifest: {exc}", file=sys.stderr)
-        if isinstance(device, OspDeviceBackend):
-            device.web_toolkit = toolkit
-            device.set_app_toolkit(toolkit)
         completed_setup = {t.strip().lower() for t in (getattr(args, "completed_setup_tool", None) or ()) if t.strip()}
         is_mid_flow = bool(args.retry_stage or args.retry_of_run_id or ({"navigate", "open_url"} & completed_setup))
         eff_nav_url = "" if is_mid_flow else target_url
-        cur_device_url = str(getattr(device, "current_url", "") or "").strip()
         goal_mentions_url = bool(target_url and (target_url in goal or "URL1" in goal))
-        if device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url == eff_nav_url:
-            pre_navigated_url = eff_nav_url
-        need_direct_prenav = bool(
-            device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url != eff_nav_url and not goal_mentions_url
-        )
-        if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or (device.platform == "web" and (need_direct_prenav or (eff_nav_url and not args.direct)))):
-            from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
-            from skydive_ext.report.schema import RunSummary
 
-            try:
-                applied = await apply_osp_web_fixtures(
-                    toolkit,
-                    device=device,
-                    default_url=target_url,
-                    cookies_file=eff_cookies_file,
-                    headers_file=eff_headers_file,
-                    headers=eff_headers,
-                    http_mock_files=eff_http_mocks,
-                    navigate_url=eff_nav_url,
-                    viewport=args.viewport,
-                )
-            except (RuntimeError, OSError, ValueError, httpx.HTTPError) as exc:
-                err_msg = reporter.redact(f"Failed to apply web fixtures: {exc}")
-                print(f"Error: {err_msg}", file=sys.stderr)
-                plat_lit = (
-                    device.platform
-                    if device.platform in ("android", "ios", "harmony", "macos", "desktop", "web")
-                    else "web"
-                )
-                reporter.write_final(
-                    RunSummary(
-                        run_id=run_id,
-                        case_name=case_name,
-                        platform=plat_lit,  # type: ignore[arg-type]
-                        serial=device.serial,
-                        ok=False,
-                        passed=False,
-                        outcome="fail",
-                        wall_ms=reporter.exec_wall_ms(),
-                        has_write_action=has_write,
-                        meta={"fatal_error": err_msg, "error": err_msg, "status": "failed"},
+        async def _prepare_device_and_fixtures() -> tuple[str, int | None]:
+            await device_start_task
+            if isinstance(device, OspDeviceBackend):
+                device.web_toolkit = toolkit
+                device.set_app_toolkit(toolkit)
+            cur_device_url = str(getattr(device, "current_url", "") or "").strip()
+            if device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url == eff_nav_url:
+                return eff_nav_url, None
+            need_direct_prenav = bool(
+                device.platform == "web" and args.direct and eff_nav_url and not has_web_fixtures and cur_device_url != eff_nav_url and not goal_mentions_url
+            )
+            if eff_backend == "osp" and toolkit is not None and (has_web_fixtures or (device.platform == "web" and (need_direct_prenav or (eff_nav_url and not args.direct)))):
+                from skydive_ext.devices.osp_fixtures import apply_osp_web_fixtures
+                from skydive_ext.report.schema import RunSummary
+
+                try:
+                    applied = await apply_osp_web_fixtures(
+                        toolkit,
+                        device=device,
+                        default_url=target_url,
+                        cookies_file=eff_cookies_file,
+                        headers_file=eff_headers_file,
+                        headers=eff_headers,
+                        http_mock_files=eff_http_mocks,
+                        navigate_url=eff_nav_url,
+                        viewport=args.viewport,
                     )
-                )
-                return 1
-            pre_navigated_url = applied.navigated_url
+                except (RuntimeError, OSError, ValueError, httpx.HTTPError) as exc:
+                    err_msg = reporter.redact(f"Failed to apply web fixtures: {exc}")
+                    print(f"Error: {err_msg}", file=sys.stderr)
+                    plat_lit = (
+                        device.platform
+                        if device.platform in ("android", "ios", "harmony", "macos", "desktop", "web")
+                        else "web"
+                    )
+                    reporter.write_final(
+                        RunSummary(
+                            run_id=run_id,
+                            case_name=case_name,
+                            platform=plat_lit,  # type: ignore[arg-type]
+                            serial=device.serial,
+                            ok=False,
+                            passed=False,
+                            outcome="fail",
+                            wall_ms=reporter.exec_wall_ms(),
+                            has_write_action=has_write,
+                            meta={"fatal_error": err_msg, "error": err_msg, "status": "failed"},
+                        )
+                    )
+                    return "", 1
+                return applied.navigated_url, None
+            return "", None
+
+        known_platform = bool(str(getattr(device, "platform", "") or "").strip())
+        overlap_split = bool(
+            not (args.retry_stage and args.retry_of_run_id)
+            and not args.direct
+            and not ext.toolkit_factories
+            and known_platform
+        )
+        if not overlap_split:
+            pre_navigated_url, ready_rc = await _prepare_device_and_fixtures()
+            if ready_rc is not None:
+                return ready_rc
 
         extra_tks: list[AppToolkit] = [toolkit] if toolkit is not None else []
         for factory in ext.toolkit_factories:
@@ -476,29 +531,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         splitter_cache_dir = Path(cache_dir_raw) if cache_dir_raw else default_split_dir
         meta = SplitMeta(urls={"URL1": target_url} if target_url else {})
         split_meta: dict[str, Any] | None = None
-        if args.retry_stage and args.retry_of_run_id:
-            from skydive_ext.report.run_loader import collect_run_state
 
-            previous = collect_run_state(previous_summary, previous_events)
-            steps = []
-            for index in dict.fromkeys(args.retry_stage):
-                item = previous["plan_stages"].get(index)
-                if item is None:
-                    print(f"Error: previous run has no stage {index}", file=sys.stderr)
-                    return 2
-                steps.append(SplitStep(
-                    index=index, action=item["action"], assert_spec=item.get("assert") or "",
-                    sub_actions=item.get("sub_actions") or [], sub_assertions=item.get("sub_assertions") or [],
-                    sub_assertion_anchors=item.get("sub_assertion_anchors") or [], tool_call=item.get("tool_call"),
-                ))
-            meta.urls = {**((previous["plan"] or {}).get("urls") or {}), **meta.urls}
-            if steps:
-                steps[0].action = f"{steps[0].action}\n\nAdditional context for this retry:\n{goal}"
-            plan = SplitPlan(meta=meta, steps=steps, raw_goal=goal)
-        elif args.direct:
-            direct_meta = SplitMeta() if (pre_navigated_url and pre_navigated_url == target_url and not goal_mentions_url) else meta
-            plan = make_direct_plan(goal, meta=direct_meta)
-        else:
+        async def _run_split() -> SplitPlan:
             sb, sk, sm, sd = _cr.resolve_strong_endpoint_args(
                 base_url=args.base_url,
                 api_key=llm_api_key,
@@ -525,7 +559,7 @@ async def _cmd_run(args: argparse.Namespace) -> int:
             split_dl = min(run_dl, time.monotonic() + split_cap) if run_dl is not None else None
             split_err: str | None = None
             try:
-                plan = await split_case_intent(
+                return await split_case_intent(
                     goal,
                     base_url=sb,
                     api_key=sk,
@@ -552,12 +586,46 @@ async def _cmd_run(args: argparse.Namespace) -> int:
                 raise
             finally:
                 ACTIVE_TOKEN_TRACKER.reset(tok_ctx)
-                split_meta = summarize_split_progress(
+                split_meta_ref[0] = summarize_split_progress(
                     split_events,
                     elapsed_ms=round((time.perf_counter() - split_t0) * 1000.0, 1),
                     error=split_err,
                 )
-                split_meta_ref[0] = split_meta
+
+        if args.retry_stage and args.retry_of_run_id:
+            from skydive_ext.report.run_loader import collect_run_state
+
+            previous = collect_run_state(previous_summary, previous_events)
+            steps = []
+            for index in dict.fromkeys(args.retry_stage):
+                item = previous["plan_stages"].get(index)
+                if item is None:
+                    print(f"Error: previous run has no stage {index}", file=sys.stderr)
+                    return 2
+                steps.append(SplitStep(
+                    index=index, action=item["action"], assert_spec=item.get("assert") or "",
+                    sub_actions=item.get("sub_actions") or [], sub_assertions=item.get("sub_assertions") or [],
+                    sub_assertion_anchors=item.get("sub_assertion_anchors") or [], tool_call=item.get("tool_call"),
+                ))
+            meta.urls = {**((previous["plan"] or {}).get("urls") or {}), **meta.urls}
+            if steps:
+                steps[0].action = f"{steps[0].action}\n\nAdditional context for this retry:\n{goal}"
+            plan = SplitPlan(meta=meta, steps=steps, raw_goal=goal)
+        elif args.direct:
+            direct_meta = SplitMeta() if (pre_navigated_url and pre_navigated_url == target_url and not goal_mentions_url) else meta
+            plan = make_direct_plan(goal, meta=direct_meta)
+        elif overlap_split:
+            (pre_navigated_url, ready_rc), maybe_plan = await _await_startup_and_split(
+                _prepare_device_and_fixtures(), _run_split(), device_start_task=device_start_task,
+            )
+            split_meta = split_meta_ref[0]
+            if ready_rc is not None:
+                return ready_rc
+            assert maybe_plan is not None
+            plan = maybe_plan
+        else:
+            plan = await _run_split()
+            split_meta = split_meta_ref[0]
         skip_setup = frozenset(args.completed_setup_tool)
         if args.retry_stage:
             wanted = set(args.retry_stage)
@@ -659,6 +727,8 @@ async def _cmd_run(args: argparse.Namespace) -> int:
         if watchdog is not None:
             watchdog.mark_flushed()
             watchdog.stop()
+        if device_start_task is not None:
+            await _cancel_tasks(device_start_task)
         with contextlib.suppress(Exception):
             await device.stop()
         if toolkit is not None:

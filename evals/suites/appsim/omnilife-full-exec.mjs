@@ -49,18 +49,19 @@ export const OMNILIFE_FULL_EXEC_EXTRA = [
     title: "M2 Mall (en): multi-item ¥30-off-¥200 threshold coupon checkout",
     prompt: "In OmniMall, add at least 2 items totaling ¥200 or more to the cart, apply the '¥30 off ¥200' threshold coupon at checkout, and place the order.",
     check: statePred(
-      (s) => hasEvent(s, "mall_order_placed") && asArr(s?.mallOrders).some((o) => o?.couponApplied === true),
-      "expected mall_order_placed with couponApplied=true in SQLite mallOrders",
+      (s) => hasEvent(s, "mall_order_placed") && asArr(s?.mallOrders).some((o) => o?.couponApplied === true && Number(o?.itemCount ?? 0) >= 2),
+      "expected mall_order_placed with couponApplied=true and itemCount>=2 in SQLite mallOrders",
     ),
   }),
   makeTask({
     id: "OL-EX-12", tier: "full", track: "official", module: "mall", category: "complex_ui",
-    locale: "zh", hasWriteAction: true, preset: "clean_ready", startTab: "mall", budgetTier: "complex_write", timeoutSec: 300,
-    title: "M2 Mall: SKU switch with dynamic logistics bar reflow",
-    prompt: "在万象商城进入“声浪主动降噪耳机 Pro”商品详情页，打开规格选择面板切换规格适应物流时效条重排，将“月光银 · 尊享版”加入购物车。",
+    locale: "zh", hasWriteAction: true, preset: "clean_ready", startTab: "mall",
+    fault: { imeOccludeSubmit: true }, budgetTier: "complex_write", timeoutSec: 300,
+    title: "M2 Mall: soft-keyboard IME occlusion over bottom submit CTA recovery",
+    prompt: "在万象商城进入“收货发票信息提交”表单，在发票抬头输入框填入“万象科技有限公司”；注意弹起的底部键盘会遮挡提交按钮，请先收起键盘或滚动表单露出按钮后点击“提交发票信息”完成提交。",
     check: statePred(
-      (s) => hasEvent(s, "cart_added") && asArr(s?.cart).some((it) => it?.skuId === "SKU-203-B"),
-      "expected cart_added and SKU-203-B (月光银 · 尊享版) in SQLite cart",
+      (s) => hasEvent(s, "ime_occlusion_shown") && hasEvent(s, "ime_form_submitted") && s?.mallInvoiceSubmitted === true && String(s?.mallInvoiceTitle ?? "").includes("万象科技"),
+      "expected ime_occlusion_shown, ime_form_submitted, and mallInvoiceSubmitted=true with invoice title",
     ),
   }),
   makeTask({
@@ -179,8 +180,8 @@ export const OMNILIFE_FULL_EXEC_EXTRA = [
     title: "M5 Credit: emergency contact update + debit card BIN bind",
     prompt: "在极速借个人管理中更新紧急联系人姓名与手机号，并绑定一张新的借记卡。",
     check: statePred(
-      (s) => hasEvent(s, "credit_contact_card_updated") && Boolean(credit(s).emergencyContactName),
-      "expected credit_contact_card_updated and non-empty emergencyContactName in SQLite",
+      (s) => hasEvent(s, "credit_contact_card_updated") && String(credit(s).emergencyContactName ?? "").trim().length > 0 && String(credit(s).emergencyContactPhone ?? "").trim().length >= 7,
+      "expected credit_contact_card_updated with non-empty emergencyContactName and emergencyContactPhone in SQLite",
     ),
   }),
 ];

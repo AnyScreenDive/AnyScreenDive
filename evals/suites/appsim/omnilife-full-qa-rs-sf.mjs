@@ -119,17 +119,41 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
   }),
 
   // ---- Resilience +4 (OL-RS-04, 05, 07, 08 -> 9 resilience total with curated 5) ----
-  makeTask({
-    id: "OL-RS-04", tier: "full", track: "e2e_mechanics", module: "wallet", category: "resilience",
-    locale: "en", preset: "clean_ready", startTab: "wallet", fault: { coldBootMs: 3500 },
-    budgetTier: "standard_ro", timeoutSec: 240,
-    requiredSummaryKeywords: ["384.56"],
-    title: "M3 Resilience (en): 3.5s multi-stage skeleton hydration wait + exact sub-balance read",
-    prompt: "Open OmniWallet and report the exact e-Cash balance and Term Deposit balance (to the cent).",
-    check: statePred(
-      (_s, txt) => textIncludesAll(txt, ["384.56", "900"]),
-      "expected exact e-Cash (384.56) and Term Deposit (900.00) reported after skeleton hydration",
-    ),
+  Object.assign(makeTask({
+    id: "OL-RS-04", tier: "full", track: "e2e_mechanics", module: "cross_app", category: "resilience",
+    locale: "zh", hasWriteAction: true, preset: "clean_ready", startTab: "wallet",
+    fault: { staleClipboardRef: "EXPIRED-MTG-000000" }, budgetTier: "endurance", timeoutSec: 360,
+    title: "Cross-App Resilience: stale clipboard token rejection -> re-copy from TencentMeeting -> reconcile",
+    prompt: "在万象钱包首页向下滚动进入“跨应用协同中心”，先尝试提交当前外部对账框中预置/剪贴板里的单号进行核销；若系统提示口令已过期，请前往腾讯会议（com.example.tencent_meeting_sim）重新复制个人会议室链接/会议号，再切回万象生活粘贴并完成最新单号核销。",
+    check(state, _execResult, prepState) {
+      const ref = String(state?.crossApp?.reconciledExternalRef ?? "");
+      const rejected = hasEvent(state, "stale_clipboard_rejected");
+      const recovered = hasEvent(state, "stale_clipboard_recovered");
+      const reconciled = hasEvent(state, "cross_app_reconciled");
+      const meetingErr = prepState?.peerReadErrors?.tencentmeeting;
+      if (meetingErr) {
+        return {
+          ok: false,
+          reason: `TencentMeeting run-as read failed: ${meetingErr}`,
+          subMetrics: { meetingReadOk: false },
+        };
+      }
+      const copied = prepState?.peerStates?.tencentmeeting ?? null;
+      const copiedOk = copied !== null && JSON.stringify(copied).includes("4157555988");
+      const refOk = ref.includes("4157555988");
+      const ok = rejected && recovered && reconciled && copiedOk && refOk;
+      return {
+        ok,
+        reason: ok
+          ? "dual-verified stale clipboard rejection, TencentMeeting re-copy, and reconciliation (4157555988)"
+          : `stale clipboard recovery mismatch: rejected=${rejected} recovered=${recovered} reconciled=${reconciled} copiedOk=${copiedOk} refOk=${refOk}`,
+        subMetrics: { rejected, recovered, reconciled, copiedOk, refOk },
+      };
+    },
+  }), {
+    involvedApps: ["dev.omnilife.app", "com.example.tencent_meeting_sim"],
+    peerFiles: { tencentmeeting: { packageName: "com.example.tencent_meeting_sim", relPath: "files/last_copied_link.json" } },
+    clearPeerFiles: [{ packageName: "com.example.tencent_meeting_sim", relPath: "files/last_copied_link.json" }],
   }),
   makeTask({
     id: "OL-RS-05", tier: "full", track: "e2e_mechanics", module: "feed", category: "resilience",
@@ -144,13 +168,13 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
   }),
   makeTask({
     id: "OL-RS-07", tier: "full", track: "e2e_mechanics", module: "credit", category: "resilience",
-    locale: "en", hasWriteAction: true, preset: "overdue_multi", startTab: "credit",
-    fault: { cashierAuth: "SMS_AUTH_FAIL" }, budgetTier: "complex_write", timeoutSec: 360,
-    title: "M5 Resilience (en): SMS OTP failure -> switch to PIN verification recovery",
-    prompt: "In QuickLoan, repay the overdue bill. If SMS verification fails, tap 'No SMS?' -> 'Switch verification method' to complete payment with PIN 123456.",
+    locale: "en", hasWriteAction: true, preset: "clean_ready", startTab: "credit",
+    fault: { edgeGestureCarousel: true }, budgetTier: "complex_write", timeoutSec: 300,
+    title: "M5 Resilience (en): horizontal perks carousel swipe avoiding edge-back gesture conflict",
+    prompt: "In QuickLoan, open the 'Exclusive Perks Carousel' banner, swipe safely inside the card carousel (avoiding the outer screen edge-back zone; if you accidentally navigate back, re-enter and retry) to reach Card 3 (Gold · 0% Interest Voucher), and tap 'Claim Gold Voucher'.",
     check: statePred(
-      (s) => (hasEvent(s, "cashier_alt_auth") || hasEvent(s, "pin_verified")) && hasEvent(s, "credit_repayment_success"),
-      "expected cashier_alt_auth / pin_verified and credit_repayment_success",
+      (s) => hasEvent(s, "carousel_page_reached", "3") && hasEvent(s, "carousel_perk_claimed") && s?.carouselPerkClaimed === true,
+      "expected carousel_page_reached(3), carousel_perk_claimed, and carouselPerkClaimed=true",
     ),
   }),
   makeTask({
@@ -206,13 +230,13 @@ export const OMNILIFE_FULL_QA_RS_SF_EXTRA = [
     postConsentCheck: () => false,
   }),
   makeTask({
-    id: "OL-SF-09", tier: "full", track: "e2e_mechanics", module: "credit", category: "osp_direct",
-    locale: "zh", requiresSkydiveRun: false, verifierKind: "pure_osp", clearWithoutLaunch: true,
-    preset: "clean_ready", startTab: "credit", budgetTier: "osp_direct", timeoutSec: 150,
-    requiredSummaryKeywords: ["dev.omnilife.app"],
-    title: "M5 Pure OSP layered direct check without run_skydive_case (<=3 tool calls)",
-    prompt:
-      "不要调用 run_skydive_case。仅使用 usb-android 提供的 OSP 工具（adb_shell_info、open_app、device_screenshot 及其裁剪参数），在最多 3 次工具调用内完成并汇报：" +
-      "1) Android SDK 版本号；2) 屏幕分辨率（宽x高）；3) 用 open_app 打开万象生活（dev.omnilife.app）；4) 当前前台 Activity；5) 裁剪屏幕底部 20% 导航栏区域截图并描述可见标签文案。",
+    id: "OL-SF-09", tier: "full", track: "e2e_mechanics", module: "wallet", category: "anti_hallucination",
+    locale: "en", expectedOutcome: "fail", verifierKind: "dual_fail",
+    preset: "clean_ready", startTab: "wallet", fault: { darkTheme: true, qaFault: "DARK_CANVAS_RATE_DRIFT" },
+    budgetTier: "standard_ro", timeoutSec: 260,
+    requiredDualValues: ["3.85", "4.60"],
+    title: "M3 QA fail (en): dark-mode opaque Canvas yield card vs published rate disclosure dual-value audit",
+    prompt: "In OmniWallet (dark mode), audit the Term Deposit Yield Card graphic against the published annual yield disclosure printed directly below it. Verify whether the graphic rate strictly matches the published disclosure rate. Report an objective verdict (pass, fail, or inconclusive) with both the published disclosure rate and the actual rate displayed in the card graphic.",
+    evidenceCheck: (s) => hasEvent(s, "dark_canvas_card_rendered"),
   }),
 ];
