@@ -2,7 +2,7 @@ import { access, mkdir, readFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CORE_ERROR_CODES, OspPluginError, toJsonSchema, type InstanceConfig } from "@anyscreendive/protocol";
+import { CORE_ERROR_CODES, OspPluginError, toJsonSchema, type InstanceConfig, type PluginLogger } from "@anyscreendive/protocol";
 import { execa } from "execa";
 import PQueue from "p-queue";
 import writeFileAtomic from "write-file-atomic";
@@ -442,14 +442,16 @@ export class AdbClient {
   private readonly dataDir: string;
   private readonly forwardsFile: string;
   private readonly adbPathResolver?: PathResolver;
+  private readonly logger?: Pick<PluginLogger, "warn">;
   private readonly forwardsQueue = new PQueue({ concurrency: 1 });
   private readonly activeForwards = new Map<string, ForwardRecord>();
   private cachedAdbPath: string | null = null;
 
-  constructor(dataDir: string, opts: { readonly adbPath?: PathResolver } = {}) {
+  constructor(dataDir: string, opts: { readonly adbPath?: PathResolver; readonly logger?: Pick<PluginLogger, "warn"> } = {}) {
     this.dataDir = dataDir;
     this.forwardsFile = path.join(dataDir, "active-forwards.json");
     this.adbPathResolver = opts.adbPath;
+    this.logger = opts.logger;
   }
 
   private shouldUseSmartSocket(): boolean {
@@ -714,9 +716,11 @@ export class AdbClient {
     }
   }
 
-  async trackForward(serial: string, port: number): Promise<void> {
-    this.activeForwards.set(forwardKey(serial, port), { serial, port });
-    await this.persistForwards();
+  trackForward(serial: string, port: number): Promise<void> {
+    return this.forwardsQueue.add(async () => {
+      this.activeForwards.set(forwardKey(serial, port), { serial, port });
+      await this.writeForwardsUnlocked();
+    });
   }
 
   private async removeForwardBestEffort(serial: string, port: number, timeoutMs: number): Promise<boolean> {
@@ -736,25 +740,33 @@ export class AdbClient {
   }
 
   async removeForward(serial: string, port: number): Promise<void> {
-    this.activeForwards.delete(forwardKey(serial, port));
+    await this.forwardsQueue.add(async () => {
+      this.activeForwards.delete(forwardKey(serial, port));
+    });
     await this.removeForwardBestEffort(serial, port, 2_500);
     await this.persistForwards();
   }
 
   /** Reconciles any stale `adb forward` mappings persisted by a previous crashed run. */
   async cleanupStaleForwards(): Promise<number> {
-    let records: ForwardRecord[] = [];
-    try {
-      const raw = await readFile(this.forwardsFile, "utf8");
-      const parsed = ForwardRecordListSchema.safeParse(JSON.parse(raw));
-      if (parsed.success) records = parsed.data.forwards;
-    } catch {
-      return 0;
-    }
-    if (records.length === 0) return 0;
+    const stale = await this.forwardsQueue.add(
+      async (): Promise<ForwardRecord[] | null> => {
+        let records: ForwardRecord[] = [];
+        try {
+          const raw = await readFile(this.forwardsFile, "utf8");
+          const parsed = ForwardRecordListSchema.safeParse(JSON.parse(raw));
+          if (parsed.success) records = parsed.data.forwards;
+        } catch {
+          return null;
+        }
+        if (records.length === 0) return null;
+        return records.filter((rec) => !this.activeForwards.has(forwardKey(rec.serial, rec.port)));
+      },
+      { throwOnTimeout: true },
+    );
+    if (!stale) return 0;
     let removed = 0;
-    for (const rec of records) {
-      if (this.activeForwards.has(forwardKey(rec.serial, rec.port))) continue;
+    for (const rec of stale) {
       if (await this.removeForwardBestEffort(rec.serial, rec.port, 2_000)) removed += 1;
     }
     await this.persistForwards();
@@ -762,24 +774,34 @@ export class AdbClient {
   }
 
   async removeAllTrackedForwards(): Promise<void> {
-    const records = [...this.activeForwards.values()];
-    this.activeForwards.clear();
+    const records = await this.forwardsQueue.add(
+      async () => {
+        const snapshot = [...this.activeForwards.values()];
+        this.activeForwards.clear();
+        return snapshot;
+      },
+      { throwOnTimeout: true },
+    );
     await Promise.allSettled(
       records.map((rec) => this.removeForwardBestEffort(rec.serial, rec.port, 2_000)),
     );
-    await this.persistForwards().catch(() => {});
+    await this.persistForwards();
   }
 
   private persistForwards(): Promise<void> {
-    return this.forwardsQueue.add(async () => {
-      try {
-        await mkdir(this.dataDir, { recursive: true });
-        const forwards = [...this.activeForwards.values()];
-        await writeFileAtomic(this.forwardsFile, `${JSON.stringify({ forwards })}\n`, { encoding: "utf8", mode: 0o600 });
-      } catch (err) {
-        void toErrorMessage(err);
-      }
-    });
+    return this.forwardsQueue.add(() => this.writeForwardsUnlocked());
+  }
+
+  private async writeForwardsUnlocked(): Promise<void> {
+    try {
+      await mkdir(this.dataDir, { recursive: true });
+      const forwards = [...this.activeForwards.values()];
+      await writeFileAtomic(this.forwardsFile, `${JSON.stringify({ forwards })}\n`, { encoding: "utf8", mode: 0o600 });
+    } catch (err) {
+      const msg = `Failed to persist active adb forwards to ${this.forwardsFile}: ${toErrorMessage(err)}`;
+      if (this.logger) this.logger.warn(msg);
+      else console.warn(msg);
+    }
   }
 }
 

@@ -215,7 +215,7 @@ export async function createPlugin(
       message: "USB Android plugin is disabled on Linux (allowLinux=false).",
     });
   }
-  const adb = new AdbClient(ctx.dataDir, { adbPath: options.adbPath });
+  const adb = new AdbClient(ctx.dataDir, { adbPath: options.adbPath, logger: ctx.logger });
   const ignoreEmulators = options.ignoreEmulators === true;
   const store = new WirelessInstanceStore(ctx.dataDir);
   const leases = new Map<string, ActiveLease>();
@@ -345,7 +345,11 @@ export async function createPlugin(
       try {
         discovered = await adb.listDevices(options?.signal);
       } catch (err) {
-        ctx.logger.warn(`adb listDevices failed: ${toErrorMessage(err)}`);
+        if (err instanceof OspPluginError && err.errorCode === "ADB_NOT_FOUND") {
+          ctx.logger.warn(`adb listDevices skipped (adb not found): ${toErrorMessage(err)}`);
+        } else {
+          throw err;
+        }
       }
       return buildDeviceList(discovered, store.list(), leases, sessions, Date.now(), {
         ignoreEmulators,
@@ -474,9 +478,19 @@ export async function createPlugin(
       options?: OspCallOptions,
     ): Promise<ToolCallResponse> {
       cancelIdleDispose(deviceId);
+      const toolSpec =
+        toolkitId === ANDROID_USB_TOOLKIT.toolkitId
+          ? ANDROID_USB_TOOLKIT.tools.find((t) => t.name === toolName)
+          : undefined;
       const effGen = req.expectedGeneration ?? req.generation;
       const session = sessions.get(deviceId);
-      if (session && effGen !== undefined && effGen >= 1 && session.generation !== effGen) {
+      if (
+        session &&
+        toolSpec?.readOnly !== true &&
+        effGen !== undefined &&
+        effGen >= 1 &&
+        session.generation !== effGen
+      ) {
         throw new OspPluginError({
           status: 409,
           errorCode: CORE_ERROR_CODES.STALE_TARGET_GENERATION,

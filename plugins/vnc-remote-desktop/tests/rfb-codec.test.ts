@@ -368,6 +368,8 @@ describe("ExtendedDesktopSize & SetDesktopSize", () => {
     assert.equal(clipProps.text?.type, "string");
     assert.equal(clipProps.paste?.type, "boolean");
     assert.equal(clipProps.paste?.default, true);
+    assert.equal(clip.writeAction, true);
+    assert.equal(VNC_TOOLKIT_MANIFEST.tools.find((t) => t.name === "send_shortcut")?.writeAction, true);
     assert.equal(VNC_TOOLKIT_MANIFEST.tools.find((t) => t.name === "reconnect")?.writeAction, false);
   });
 

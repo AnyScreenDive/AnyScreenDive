@@ -165,6 +165,8 @@ describe("input mapping", () => {
     assert.ok(tagLocateJs.includes('tagFilter = "select"') && tagLocateJs.includes("selectedText"));
     assert.equal(byName("navigate").params.required, undefined);
     assert.ok((byName("navigate").params.properties as Record<string, unknown>).reload && (byName("navigate").params.properties as Record<string, unknown>).url);
+    assert.deepEqual([byName("locate_elements").acceptsScreenSize, byName("locate_elements").diagnosticRole], [true, "dom_locate"]);
+    assert.deepEqual([byName("set_cookies").webFixtureRole, byName("seed_storage").webFixtureRole, byName("set_headers").webFixtureRole, byName("set_http_mock").webFixtureRole], ["cookies", "storage", "headers", "http_mock"]);
     assert.deepEqual(byName("set_http_mock").params.required, ["rules"]);
   });
 });

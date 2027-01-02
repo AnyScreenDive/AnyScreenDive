@@ -1,4 +1,9 @@
-import { OspPluginError, toJsonSchema } from "@anyscreendive/protocol";
+import {
+  OspPluginError,
+  toJsonSchema,
+  type ToolDiagnosticRole,
+  type ToolWebFixtureRole,
+} from "@anyscreendive/protocol";
 import { z } from "zod";
 import { normalizeBrowserUrl } from "./browser-discovery.ts";
 import type { ChromeCdpSession } from "./cdp-session.ts";
@@ -140,6 +145,9 @@ export interface ChromeToolDefinition {
   readonly writeAction: boolean;
   readonly isSetupTool?: boolean;
   readonly metaArgBindings?: Record<string, string>;
+  readonly acceptsScreenSize?: boolean;
+  readonly diagnosticRole?: ToolDiagnosticRole;
+  readonly webFixtureRole?: ToolWebFixtureRole;
 }
 
 export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
@@ -199,6 +207,8 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     readOnly: true,
     idempotent: true,
     writeAction: false,
+    acceptsScreenSize: true,
+    diagnosticRole: "dom_locate",
   },
   {
     name: "get_page_text",
@@ -235,6 +245,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     readOnly: false,
     idempotent: true,
     writeAction: true,
+    webFixtureRole: "http_mock",
   },
   {
     name: "clear_http_mock",
@@ -262,6 +273,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     readOnly: false,
     idempotent: true,
     writeAction: true,
+    webFixtureRole: "cookies",
   },
   {
     name: "seed_storage",
@@ -271,6 +283,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     readOnly: false,
     idempotent: true,
     writeAction: true,
+    webFixtureRole: "storage",
   },
   {
     name: "set_headers",
@@ -280,6 +293,7 @@ export const CHROME_TOOL_SPECS: readonly ChromeToolDefinition[] = [
     readOnly: false,
     idempotent: true,
     writeAction: true,
+    webFixtureRole: "headers",
   },
   {
     name: "set_file_input",

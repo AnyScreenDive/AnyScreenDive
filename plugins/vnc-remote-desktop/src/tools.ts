@@ -43,6 +43,7 @@ export const VNC_TOOLKIT_MANIFEST = {
       timeoutMs: 10000,
       readOnly: false,
       idempotent: false,
+      writeAction: true,
     },
     {
       name: "send_shortcut",
@@ -51,6 +52,7 @@ export const VNC_TOOLKIT_MANIFEST = {
       timeoutMs: 10000,
       readOnly: false,
       idempotent: false,
+      writeAction: true,
     },
     {
       name: "reconnect",
